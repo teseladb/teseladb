@@ -90,6 +90,21 @@ impl MemCursor {
     fn key(&self) -> Option<&[u8]> {
         self.slot.as_ref().and_then(|_| self.mem.at(&self.place)).map(|(key, _)| key)
     }
+
+    /// Whether the memtable may still give a version of a logical key in `[lo, hi]`, for a scan
+    /// that stands before `lo`: the cursor stands at its next version at or after where the
+    /// scan is, and one at or past `lo` answers. Only a cursor before `lo`, or at no version,
+    /// searches the tree from its root.
+    fn may_give(&self, lo: &[u8], hi: &[u8]) -> bool {
+        match self.key().map(entry::logical) {
+            Some(k) if k > hi => false,
+            Some(k) if k >= lo => true,
+            _ => self
+                .mem
+                .seek(&entry::first_version(lo))
+                .is_some_and(|(_, k, _)| entry::logical(k) <= hi),
+        }
+    }
 }
 
 /// Whether the entry `c` moved to is another version of `logical`, a version of which the entry
@@ -205,18 +220,6 @@ impl Cursor {
         Ok(())
     }
 
-    /// Whether the source may hold a version of a logical key in `[lo, hi]`: `false` is certain.
-    pub(crate) fn may_hold(&self, lo: &[u8], hi: &[u8]) -> bool {
-        match self {
-            Cursor::Mem(m) => m
-                .mem
-                .seek(&entry::first_version(lo))
-                .is_some_and(|(_, k, _)| entry::logical(k) <= hi),
-            Cursor::Table { pos: Pos::Done, .. } => false,
-            Cursor::Table { table, .. } => table.may_hold(lo, hi),
-        }
-    }
-
     /// Whether the cursor may still give a key of `[lo, hi]`, for a scan that stands before `lo`
     /// (010 FR-033): a cursor at an entry gives keys from it on, so one past `hi` gives none,
     /// and one about to load a block gives keys from that block's first on. A history file left
@@ -225,7 +228,7 @@ impl Cursor {
     /// `block_file` itself are of keys its versions do not have.
     pub(crate) fn may_give(&self, lo: &[u8], hi: &[u8], block_file: &Table) -> bool {
         match self {
-            Cursor::Mem(_) => self.may_hold(lo, hi),
+            Cursor::Mem(m) => m.may_give(lo, hi),
             Cursor::Table { pos: Pos::Ready(_, c), .. } => entry::logical(c.key()) <= hi,
             Cursor::Table { table, pos: Pos::Block(i), .. } => {
                 *i < table.blocks() && table.block_span(*i).0 <= hi
@@ -577,6 +580,37 @@ mod tests {
         all.seek(entry::first_version(b""));
         assert_eq!(rest(&mut all).len(), 7);
         assert_eq!(all.passed(), 0);
+    }
+
+    #[test]
+    fn a_memtable_s_cursor_says_what_it_may_give_from_where_it_stands() {
+        // 010 FR-033: a scan that asks for columns asks every other source, at each block of
+        // each file, whether it may give a key of the block. The memtable's cursor stands at its
+        // next version at or after where the scan is, so that version answers. Searched from
+        // the tree's root each time, the question cost a walk of the tree for every four
+        // documents an aggregation folded (002 run `c2n1x2`: 36 million questions for 135
+        // million documents).
+        let m = Arc::new(Memtable::default());
+        for (i, k) in [&b"b"[..], b"d", b"f", b"h"].into_iter().enumerate() {
+            m.insert(GroupId(1), i as u64 + 1, k, ts(1), Kind::Put, b"v");
+        }
+        let mut c = Cursor::Mem(MemCursor::new(m.clone()));
+        c.seek(entry::first_version(b"c"));
+        let Cursor::Mem(at_d) = &c else { unreachable!("a memtable's cursor") };
+        let before = crate::memtable::searches();
+        // It stands at `d`: a block of `c` to `e` holds it, one that ends at `ca` does not.
+        assert!(at_d.may_give(b"c", b"e"));
+        assert!(at_d.may_give(b"d", b"d"));
+        assert!(!at_d.may_give(b"c", b"ca"));
+        assert_eq!(crate::memtable::searches(), before, "no search from the root");
+        // A block that starts past where it stands: the tree says, as before.
+        assert!(at_d.may_give(b"e", b"g"));
+        assert!(!at_d.may_give(b"da", b"e"));
+        assert_eq!(crate::memtable::searches(), before + 2);
+        // Past its last version it stands nowhere, and the tree says.
+        c.seek(entry::first_version(b"i"));
+        let Cursor::Mem(done) = &c else { unreachable!("a memtable's cursor") };
+        assert!(!done.may_give(b"i", b"z"));
     }
 
     #[test]
