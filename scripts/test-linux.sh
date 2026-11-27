@@ -6,7 +6,8 @@
 # inside a container for `<arch>-unknown-linux-gnu`, the target of the release binaries (023 R10):
 # the engine is tested and measured with glibc. The image (`TESELADB_LINUX_IMAGE`, by default
 # `teseladb-linux-test:1.98.0`) has the pinned Rust toolchain, glibc and the libraries the engine's
-# battery links; the build goes to the volume `TESELADB_LINUX_VOLUME` (default
+# battery links, and the default one is built from `scripts/docker/linux-test.Dockerfile` when the
+# engine does not have it; the build goes to the volume `TESELADB_LINUX_VOLUME` (default
 # `teseladb-linux-target`) under `TESELADB_LINUX_TARGET_DIR`, and the crates come from the host's
 # Cargo registry (offline). `TESELADB_LINUX_CPUS` pins the container to a cpuset, and
 # `TESELADB_LINUX_FREE_GIB` (50) is the room a build of tests wants on the volume's disk and
@@ -60,6 +61,14 @@ case $(uname -m) in
   *) TARGET=x86_64-unknown-linux-gnu ;;
 esac
 IMAGE=${TESELADB_LINUX_IMAGE:-teseladb-linux-test:1.98.0}
+# The default image is built from its Dockerfile when the Docker engine does not have it: a
+# cleanup of the engine's images took it away and nothing in the repository made it again
+# (27-11-2026). An image given by the caller is the caller's to provide.
+if [[ -z ${TESELADB_LINUX_IMAGE:-} ]] && ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+  TOOLCHAIN=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+  docker build -q -t "$IMAGE" --build-arg "RUST_IMAGE=rust:$TOOLCHAIN-bookworm" \
+    -f scripts/docker/linux-test.Dockerfile scripts/docker >/dev/null
+fi
 VOLUME=${TESELADB_LINUX_VOLUME:-teseladb-linux-target}
 TARGET_DIR=${TESELADB_LINUX_TARGET_DIR:-/target/test-linux}
 # The room a build of tests wants on the volume's disk, in GiB: with less, the executables of
