@@ -459,6 +459,28 @@ pub fn collection_of(key: &[u8]) -> Option<&[u8]> {
     key.get(..COLLECTION_PREFIX_LEN).filter(|p| p[0] == DATA)
 }
 
+/// The `01 · tenant · collection · 0` that `key` starts with when it is in the documents of a
+/// collection ([`in_documents`]): what the documents of one collection share.
+#[must_use]
+pub fn documents_prefix(key: &[u8]) -> Option<&[u8]> {
+    in_documents(key).then(|| &key[..DOC_PREFIX])
+}
+
+/// The interval of the documents of the collection that every key of `[start, end)` is of,
+/// `[01 · tenant · collection · 0, 01 · tenant · collection · 1)`: what a summary of a
+/// collection's documents speaks of (004 FR-039). `None` when the interval reaches beyond one
+/// collection or is not of the data space.
+#[must_use]
+pub fn documents_span(start: &[u8], end: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let collection = collection_of(start)?;
+    let after = crate::next_prefix(collection)?;
+    if end > after.as_slice() {
+        return None;
+    }
+    let of_index = |index: u32| [collection, &index.to_be_bytes()[..]].concat();
+    Some((of_index(DOCUMENTS), of_index(DOCUMENTS + 1)))
+}
+
 /// The identifier of the collection of data key `key`.
 #[must_use]
 pub fn collection_id_of(key: &[u8]) -> Option<u32> {

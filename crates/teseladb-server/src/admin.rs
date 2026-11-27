@@ -717,6 +717,15 @@ fn lsm_metrics(out: &mut String, cores: &[(usize, crate::data::LsmSizes)]) {
     for (choice, n) in teseladb_lsm::ColumnChoice::ALL.iter().zip(teseladb_lsm::column_choices()) {
         let _ = writeln!(out, "{name}{{choice=\"{}\"}} {n}", choice.label());
     }
+    let name = "teseladb_lsm_scan_plans_total";
+    let _ = writeln!(
+        out,
+        "# HELP {name} Scans with a filter that looked for the spans of keys where a source may hold a match, by what they found."
+    );
+    let _ = writeln!(out, "# TYPE {name} counter");
+    for (plan, n) in teseladb_lsm::ScanPlan::ALL.iter().zip(teseladb_lsm::scan_plans()) {
+        let _ = writeln!(out, "{name}{{plan=\"{}\"}} {n}", plan.label());
+    }
     let (gets, probes) = teseladb_lsm::outside_probes();
     let scans = teseladb_lsm::scan_totals();
     let took = teseladb_lsm::scan_breakdown();

@@ -17,6 +17,14 @@
 //! Flag bit 0: the block is summarised, every version in it is a document, the history of one or
 //! a deletion. Flag bit 1: the logical key of its last version goes on in the next block.
 //!
+//! The last name of a zone map is [`MARK`], which is no field of a document (a name holds no
+//! zero byte): its bounds in a summarised block are both the highest mark of the block's
+//! versions, in 12 bytes. A file holds the keys of every range of its core, so its own highest
+//! mark says little of one block: a read above every version of a block is often below a
+//! newer version of another range in the same file (002 run m1: three plans in four read
+//! their whole interval for it). A reader from before the marks takes the name for one more
+//! field, which no filter names; a file from before them has none.
+//!
 //! The bounds are encodings of `teseladb_keys::encode_value` and cover every version of the
 //! block, old ones too, since a read below the newest version of a key sees an older one. A
 //! deletion and a history value match no filter and leave the bounds as they are. A block with
@@ -26,7 +34,7 @@
 
 use teseladb_bson::{RawDoc, RawValue};
 use teseladb_keys::zone::{Bounds, Zones};
-use teseladb_keys::{Direction, TypeBits, encode_value, space};
+use teseladb_keys::{Direction, Hlc, TypeBits, VERSION_LEN, encode_value, space};
 
 use super::{Bad, get_bytes, get_varint, put_bytes, put_varint};
 use crate::entry::{self, Kind};
@@ -36,8 +44,11 @@ use crate::{DOCUMENT_VALUE, HISTORY_VALUE};
 pub(crate) const MAX_VALUE: usize = 64;
 /// Distinct top-level fields a file counts: the first ones its documents bring.
 const MAX_TRACKED: usize = 64;
-/// Fields a file keeps zones for, those most of its documents hold.
+/// Names a zone map holds at the most: the fields a file keeps zones for, those most of its
+/// documents hold, and [`MARK`].
 const MAX_FIELDS: usize = 16;
+/// The name under which a zone map keeps the highest mark of each summarised block.
+pub(crate) const MARK: &str = "\0mark";
 
 const SUMMARISED: u8 = 1;
 const CONTINUES: u8 = 2;
@@ -52,9 +63,10 @@ const ABSENT: u8 = 1;
 const WITHIN: u8 = 2;
 const AMONG: u8 = 3;
 
-/// What a block knows of one field.
+/// What a block, or a memtable's summary of a collection ([`crate::mem_zone`]), knows of one
+/// field.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Field {
+pub(crate) enum Field {
     Unknown,
     Absent,
     /// Its distinct values, ascending: at most [`MAX_SET`], of [`MAX_SET_BYTES`] in all.
@@ -62,8 +74,45 @@ enum Field {
     Within(Box<[u8]>, Box<[u8]>),
 }
 
+/// The encoding of `value` a zone keeps as a bound, written to `buf`: `None` for an array and
+/// for a value that encodes to more than [`MAX_VALUE`] bytes, which leave their field unknown.
+pub(crate) fn bound<'a>(value: RawValue<'_>, buf: &'a mut Vec<u8>) -> Option<&'a [u8]> {
+    match value {
+        RawValue::Array(_) => None,
+        // A string encodes to its bytes at least: a long one is not encoded to be dropped.
+        RawValue::String(s) if s.len() > MAX_VALUE => None,
+        v => {
+            buf.clear();
+            encode_value(buf, v, Direction::Ascending, &mut TypeBits::default());
+            (buf.len() <= MAX_VALUE).then_some(buf.as_slice())
+        }
+    }
+}
+
 impl Field {
-    fn widen(&mut self, encoded: Option<&[u8]>) {
+    /// What the field says to a filter.
+    pub(crate) fn bounds(&self) -> Bounds<'_> {
+        match self {
+            Field::Unknown => Bounds::Unknown,
+            Field::Absent => Bounds::Absent,
+            Field::Among(values) => Bounds::Among(values),
+            Field::Within(min, max) => Bounds::Within { min, max },
+        }
+    }
+
+    /// The bytes the field holds from the allocator.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        match self {
+            Field::Unknown | Field::Absent => 0,
+            Field::Among(values) => {
+                values.capacity() * size_of::<Box<[u8]>>()
+                    + values.iter().map(|v| v.len()).sum::<usize>()
+            }
+            Field::Within(min, max) => min.len() + max.len(),
+        }
+    }
+
+    pub(crate) fn widen(&mut self, encoded: Option<&[u8]>) {
         let Some(v) = encoded else {
             *self = Field::Unknown;
             return;
@@ -102,6 +151,8 @@ struct Open {
     continues: bool,
     /// By tracked field; a field beyond the end is absent from every version so far.
     fields: Vec<Field>,
+    /// The highest mark of its versions so far.
+    mark: Option<Hlc>,
 }
 
 /// Builds the zone map of a file as its versions go in.
@@ -138,7 +189,8 @@ impl ZoneBuilder {
         if !self.open.summarised {
             return;
         }
-        let logical = entry::logical(ikey);
+        let (logical, ts) = entry::split(ikey);
+        self.open.mark = Some(self.open.mark.map_or(ts, |m| m.max(ts)));
         let tag = value.and_then(|v| v.first().copied());
         match (kind, tag) {
             (Kind::Delete, _) => {}
@@ -170,20 +222,7 @@ impl ZoneBuilder {
             if self.open.fields.len() <= at {
                 self.open.fields.resize(at + 1, Field::Absent);
             }
-            let encoded = match value {
-                RawValue::Array(_) => None,
-                v => {
-                    self.encoded.clear();
-                    encode_value(
-                        &mut self.encoded,
-                        v,
-                        Direction::Ascending,
-                        &mut TypeBits::default(),
-                    );
-                    (self.encoded.len() <= MAX_VALUE).then_some(self.encoded.as_slice())
-                }
-            };
-            self.open.fields[at].widen(encoded);
+            self.open.fields[at].widen(bound(value, &mut self.encoded));
         }
     }
 
@@ -209,15 +248,16 @@ impl ZoneBuilder {
         let mut kept: Vec<usize> =
             (0..self.names.len()).filter(|&i| 2 * self.counts[i] > self.docs).collect();
         kept.sort_by_key(|&i| std::cmp::Reverse(self.counts[i]));
-        kept.truncate(MAX_FIELDS);
+        kept.truncate(MAX_FIELDS - 1);
         if kept.is_empty() {
             return None;
         }
         let mut out = Vec::new();
-        put_varint(&mut out, kept.len() as u64);
+        put_varint(&mut out, kept.len() as u64 + 1);
         for &i in &kept {
             put_bytes(&mut out, self.names[i].as_bytes());
         }
+        put_bytes(&mut out, MARK.as_bytes());
         put_varint(&mut out, self.blocks.len() as u64);
         for b in &self.blocks {
             let flags = (u8::from(b.summarised) * SUMMARISED) | (u8::from(b.continues) * CONTINUES);
@@ -243,6 +283,14 @@ impl ZoneBuilder {
                     }
                 }
             }
+            match b.mark {
+                None => out.push(UNKNOWN),
+                Some(ts) => {
+                    out.push(WITHIN);
+                    put_bytes(&mut out, &ts.to_be_bytes());
+                    put_bytes(&mut out, &ts.to_be_bytes());
+                }
+            }
         }
         Some(out)
     }
@@ -260,6 +308,9 @@ struct Block {
 pub(crate) struct ZoneMap {
     names: Box<[Box<str>]>,
     blocks: Box<[Block]>,
+    /// The highest mark of the versions of each summarised block, by block; empty in a file
+    /// written before the marks.
+    marks: Box<[Option<Hlc>]>,
 }
 
 impl ZoneMap {
@@ -270,7 +321,7 @@ impl ZoneMap {
         if n == 0 || n > MAX_FIELDS {
             return Err(Bad);
         }
-        let mut names = Vec::with_capacity(n);
+        let mut names: Vec<Box<str>> = Vec::with_capacity(n);
         for _ in 0..n {
             let name = std::str::from_utf8(get_bytes(b, &mut at)?).map_err(|_| Bad)?;
             names.push(Box::from(name));
@@ -278,6 +329,12 @@ impl ZoneMap {
         if get_varint(b, &mut at)? != blocks as u64 {
             return Err(Bad);
         }
+        // The marks go apart from the fields: no filter asks for them by name.
+        let mark_at = names.iter().position(|n| &**n == MARK);
+        if let Some(i) = mark_at {
+            names.swap_remove(i);
+        }
+        let mut marks = Vec::with_capacity(if mark_at.is_some() { blocks } else { 0 });
         let mut out = Vec::with_capacity(blocks);
         for _ in 0..blocks {
             let flags = *b.get(at).ok_or(Bad)?;
@@ -322,12 +379,22 @@ impl ZoneMap {
                     });
                 }
             }
+            if let Some(i) = mark_at {
+                let mark = match (flags & SUMMARISED != 0).then(|| fields.swap_remove(i)) {
+                    Some(Field::Within(_, max)) => {
+                        let bytes: [u8; VERSION_LEN] = (&*max).try_into().map_err(|_| Bad)?;
+                        Some(Hlc::from_be_bytes(bytes))
+                    }
+                    _ => None,
+                };
+                marks.push(mark);
+            }
             out.push(Block { flags, fields: fields.into() });
         }
         if at != b.len() {
             return Err(Bad);
         }
-        Ok(ZoneMap { names: names.into(), blocks: out.into() })
+        Ok(ZoneMap { names: names.into(), blocks: out.into(), marks: marks.into() })
     }
 
     /// The zones of block `i`, when it was summarised and its last key does not go on in the
@@ -335,6 +402,25 @@ impl ZoneMap {
     pub(crate) fn block(&self, i: usize) -> Option<BlockZones<'_>> {
         let b = self.blocks.get(i)?;
         (b.flags == SUMMARISED).then_some(BlockZones { map: self, block: b })
+    }
+
+    /// The zones of block `i` when it was summarised, also when its last key goes on in the
+    /// next block: what a scan that passes over a span of keys in every source at once asks,
+    /// since the zones cover every version of the block.
+    pub(crate) fn summary(&self, i: usize) -> Option<BlockZones<'_>> {
+        let b = self.blocks.get(i)?;
+        (b.flags & SUMMARISED != 0).then_some(BlockZones { map: self, block: b })
+    }
+
+    /// The highest mark of the versions of block `i`, when the block was summarised and its
+    /// file keeps the marks: `None` says nothing of them.
+    pub(crate) fn mark(&self, i: usize) -> Option<Hlc> {
+        self.marks.get(i).copied().flatten()
+    }
+
+    /// Whether the logical key of the last version of block `i` goes on in the next block.
+    pub(crate) fn continues(&self, i: usize) -> bool {
+        self.blocks.get(i).is_some_and(|b| b.flags & CONTINUES != 0)
     }
 }
 
@@ -350,12 +436,7 @@ impl Zones for BlockZones<'_> {
         let Some(i) = self.map.names.iter().position(|n| &**n == name) else {
             return Bounds::Unknown;
         };
-        match &self.block.fields[i] {
-            Field::Unknown => Bounds::Unknown,
-            Field::Absent => Bounds::Absent,
-            Field::Among(values) => Bounds::Among(values),
-            Field::Within(min, max) => Bounds::Within { min, max },
-        }
+        self.block.fields[i].bounds()
     }
 }
 
@@ -380,6 +461,45 @@ mod tests {
         let mut out = Vec::new();
         encode_value(&mut out, v, Direction::Ascending, &mut TypeBits::default());
         out
+    }
+
+    #[test]
+    fn a_zone_map_keeps_the_highest_mark_of_each_summarised_block() {
+        let at = |ts: u64| Hlc { physical: ts, logical: 0 };
+        let mut z = ZoneBuilder::default();
+        z.add(&ikey(1, 5), Kind::Put, Some(&stored(Document::new().with("a", 1))));
+        z.add(&ikey(1, 3), Kind::Put, Some(&stored(Document::new().with("a", 2))));
+        z.end_block();
+        z.add(&ikey(2, 9), Kind::Delete, None);
+        z.add(&ikey(2, 7), Kind::Put, Some(&stored(Document::new().with("a", 3))));
+        z.end_block();
+        z.add(&ikey(3, 4), Kind::Intent, Some(b"x"));
+        z.end_block();
+        let map = ZoneMap::decode(&z.finish().unwrap(), 3).unwrap();
+        assert_eq!(map.mark(0), Some(at(5)));
+        assert_eq!(map.mark(1), Some(at(9)), "a deletion's mark counts");
+        assert_eq!(map.mark(2), None, "a block that is not summarised keeps none");
+        assert_eq!(map.mark(3), None, "no such block");
+        // The marks are no field of the documents: the fields read as they did.
+        let b = map.block(0).unwrap();
+        assert_eq!(
+            b.field("a").span(),
+            Some((&enc(RawValue::Int32(1))[..], &enc(RawValue::Int32(2))[..]))
+        );
+        assert_eq!(b.field(MARK), Bounds::Unknown);
+    }
+
+    #[test]
+    fn a_zone_map_written_before_the_marks_has_none() {
+        // One field, one summarised block that holds no document with it.
+        let mut old = Vec::new();
+        put_varint(&mut old, 1);
+        put_bytes(&mut old, b"a");
+        put_varint(&mut old, 1);
+        old.extend([SUMMARISED, ABSENT]);
+        let map = ZoneMap::decode(&old, 1).unwrap();
+        assert_eq!(map.mark(0), None);
+        assert_eq!(map.block(0).unwrap().field("a"), Bounds::Absent);
     }
 
     #[test]
@@ -499,8 +619,10 @@ mod tests {
         assert!(ZoneMap::decode(&good[..good.len() - 1], 1).is_err());
         assert!(ZoneMap::decode(&[good.clone(), vec![0]].concat(), 1).is_err());
         let mut flags = good.clone();
-        // The block's flags come before its one field: a tag, a count and a value.
-        let at = good.len() - 2 - (1 + enc(RawValue::Int32(1)).len()) - 1;
+        // The block's flags come before its one field, a tag, a count and a value, and its
+        // mark: a tag and the mark twice, each with its length.
+        let mark = 1 + 2 * (1 + VERSION_LEN);
+        let at = good.len() - mark - 2 - (1 + enc(RawValue::Int32(1)).len()) - 1;
         flags[at] = 0x80;
         assert!(ZoneMap::decode(&flags, 1).is_err());
     }

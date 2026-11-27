@@ -21,6 +21,7 @@ use teseladb_raftlog::{IoErrno, IoOp};
 use teseladb_types::Bytes;
 
 use crate::cache::BlockCache;
+use crate::candidates::{self, Plan, Span};
 use crate::columnar::{self, ColumnStep};
 use crate::cursor::{Choice, Cursor, MemCursor, Pos, Readahead};
 use crate::entry::{self, Kind, RangeTombstone};
@@ -302,9 +303,18 @@ pub(crate) trait Blocks {
     fn finish(&mut self) {}
     /// Counts a point read that searched `probes` files.
     fn counted(&mut self, _probes: u64) {}
+    /// Whether these reads run on the core that writes the memtables: only there may a scan
+    /// ask a memtable for what is the core's, as the zones of its collections (FR-039).
+    fn of_the_core(&self) -> bool {
+        false
+    }
 }
 
 impl Blocks for Reader {
+    fn of_the_core(&self) -> bool {
+        true
+    }
+
     fn block(&mut self, table: &Arc<Table>, i: usize) -> Result<Fetch, LsmError> {
         Reader::block(self, table, i)
     }
@@ -854,6 +864,8 @@ impl View {
             entries: 0,
             items: 0,
             passed: 0,
+            planned: false,
+            rest: None,
         }
     }
 }
@@ -968,8 +980,10 @@ pub struct Scan {
     /// (FR-031): a read at or above the file's highest mark needs it only for a key whose
     /// version in the file it passes over, and opens it then.
     asleep: Vec<Option<usize>>,
-    /// A history file's cursor that a key woke: once at its entry it joins the heap.
-    joining: Option<usize>,
+    /// A history file's cursor that a key woke: once at its entry it joins the heap. 32 bits,
+    /// as the counts below: a scan has tens of cursors, and its size is the size of the enums
+    /// that hold it beside a backward scan.
+    joining: Option<u32>,
     tombstones: Vec<RangeTombstone>,
     current: Option<KeyState>,
     /// A decided item whose value is still in its value file (FR-034); boxed, since few scans
@@ -989,7 +1003,28 @@ pub struct Scan {
     /// wider pair made `Scan` too large beside a backward scan in the enums that hold either.
     entries: u32,
     items: u32,
+    /// Its first step looked for the spans with candidates of its interval, when it has a
+    /// filter (FR-039).
+    planned: bool,
+    /// The spans with candidates the scan has still to read after the one it is in, the last
+    /// one first. A scan that reads its whole interval has none. Behind a pointer: few scans
+    /// have any, and every scan carries the field.
+    rest: Option<Box<Spans>>,
 }
+
+/// What a scan that reads spans with candidates has still to read after the one it is in.
+#[derive(Debug)]
+struct Spans {
+    /// The spans of the piece of its interval it planned, the last one first.
+    spans: Vec<Span>,
+    /// What of its interval comes after that piece, still to plan.
+    then: Option<Span>,
+}
+
+/// The most pieces of its interval a scan plans in one go when the ones before hold nothing to
+/// read: what comes after them is read whole, as far as the caller's step goes, and the scan
+/// that goes on from there plans again. A plan runs on the core, tens of microseconds a piece.
+const MOST_PIECES: usize = 16;
 
 /// A scan's entries taken from its sources, the items it gave, and how many scans: the
 /// process's totals ([`scan_totals`]) or one scan's ([`Scan::counts`]).
@@ -1236,6 +1271,67 @@ impl Scan {
         cursors
     }
 
+    /// Looks for the spans of the scan's interval where a source may hold a version that
+    /// `may_match` accepts (FR-039), and leaves the scan at the first one, with the others to
+    /// read after it. `false` when there is none: the scan has nothing to read.
+    fn plan(&mut self, core: bool, may_match: &dyn Fn(&dyn Zones) -> bool) -> bool {
+        for _ in 0..MOST_PIECES {
+            let interval = (self.start.as_slice(), self.end.as_slice());
+            let (mut spans, skipped, next) =
+                match candidates::plan(&self.version, interval, self.read, core, may_match) {
+                    Plan::Whole => return true,
+                    Plan::Spans { spans, skipped, next } => (spans, skipped, next),
+                };
+            self.skipped += skipped;
+            spans.reverse();
+            // What comes after the piece planned, up to the end of the scan's interval.
+            let then = next.map(|from| (from, std::mem::take(&mut self.end)));
+            match (spans.pop(), then) {
+                (Some((start, end)), then) => {
+                    (self.start, self.end) = (start, end);
+                    if !spans.is_empty() || then.is_some() {
+                        self.rest = Some(Box::new(Spans { spans, then }));
+                    }
+                    return true;
+                }
+                // Nothing to read in the piece: the next one is planned.
+                (None, Some((start, end))) => (self.start, self.end) = (start, end),
+                (None, None) => return false,
+            }
+        }
+        true
+    }
+
+    /// Leaves the scan at its next span with candidates, or at the piece of its interval still
+    /// to plan; `false` when it has read them all.
+    fn next_span(&mut self) -> bool {
+        let Some(rest) = self.rest.as_mut() else { return false };
+        match (rest.spans.pop(), rest.then.take()) {
+            (Some(span), then) => {
+                rest.then = then;
+                self.goes_to(span);
+            }
+            (None, Some(piece)) => {
+                self.rest = None;
+                self.planned = false;
+                self.goes_to(piece);
+            }
+            (None, None) => return false,
+        }
+        true
+    }
+
+    /// Leaves the scan at the start of `span`, its sources to be opened there.
+    fn goes_to(&mut self, (start, end): (Vec<u8>, Vec<u8>)) {
+        (self.start, self.end) = (start, end);
+        self.cursors = None;
+        self.heap = None;
+        self.moved = false;
+        self.asleep.clear();
+        self.joining = None;
+        self.tombstones.clear();
+    }
+
     /// The decided key's item, if it shows: ready, or waiting for its value (FR-034).
     fn emit(&mut self, st: KeyState) -> Option<Item> {
         let f = st.found?;
@@ -1399,6 +1495,16 @@ impl Scan {
         if self.finished {
             return ColumnStep::Step(Step::Done);
         }
+        if !self.planned {
+            // Its first step: with a filter, the spans where a source may hold a match.
+            self.planned = true;
+            if let Some(may_match) = prune
+                && !self.plan(r.of_the_core(), may_match)
+            {
+                self.finished = true;
+                return ColumnStep::Step(Step::Done);
+            }
+        }
         if self.cursors.is_none() {
             let c = self.open();
             self.cursors = Some(c);
@@ -1443,7 +1549,7 @@ impl Scan {
                 }
                 sift_down(heap, cursors, 0);
             }
-            if let Some(j) = self.joining {
+            if let Some(j) = self.joining.map(|j| j as usize) {
                 // A history file a key woke: at its entry, it takes its place among the others.
                 match self.ready_at(j, r, prune) {
                     Err(e) => return ColumnStep::Step(Step::Failed(e)),
@@ -1487,13 +1593,17 @@ impl Scan {
                 (logical < self.end.as_slice()).then_some((i, ts, same))
             });
             let Some((i, ts, same)) = head else {
-                self.finished = true;
+                // The end of the span it reads: the key being decided goes out, and the scan
+                // goes on at its next span with candidates, or ends.
                 let st = self.current.take();
-                return ColumnStep::Step(match st.and_then(|s| self.emit(s)) {
-                    Some(item) => Step::Item(item),
-                    None if self.ready.is_some() => self.deliver(r),
-                    None => Step::Done,
-                });
+                let item = st.and_then(|s| self.emit(s));
+                self.finished = !self.next_span();
+                return match item {
+                    Some(item) => ColumnStep::Step(Step::Item(item)),
+                    None if self.ready.is_some() => ColumnStep::Step(self.deliver(r)),
+                    None if self.finished => ColumnStep::Step(Step::Done),
+                    None => self.step(r, prune),
+                };
             };
             if same == Some(false) {
                 let st = self.current.take().expect("checked");
@@ -1523,7 +1633,7 @@ impl Scan {
                 let j = self.asleep[m].take().expect("found closed");
                 took_one(Took::HistoryWoken);
                 cursors[j].seek(entry::internal_key(&st.key, read));
-                self.joining = Some(j);
+                self.joining = Some(j as u32);
                 continue;
             }
             self.moved = true;
@@ -1540,7 +1650,7 @@ impl Scan {
                 if let Some(j) = self.asleep[i].take() {
                     took_one(Took::HistoryWoken);
                     cursors[j].seek(entry::internal_key(&st.key, read));
-                    self.joining = Some(j);
+                    self.joining = Some(j as u32);
                 }
                 continue;
             }
@@ -1589,7 +1699,7 @@ impl Scan {
                 self.asleep[i] = None;
                 took_one(Took::HistoryWoken);
                 cursors[j].seek(entry::internal_key(&st.key, read));
-                self.joining = Some(j);
+                self.joining = Some(j as u32);
             }
             if let Err(e) = cursors[i].advance() {
                 return ColumnStep::Step(Step::Failed(e));

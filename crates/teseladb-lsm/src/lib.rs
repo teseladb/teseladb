@@ -45,6 +45,7 @@
 
 mod art;
 mod cache;
+mod candidates;
 mod columnar;
 mod compaction;
 mod concurrent;
@@ -58,6 +59,7 @@ mod ingest;
 mod jobs;
 mod lsm;
 mod manifest;
+mod mem_zone;
 mod memtable;
 mod metrics;
 mod range_tombstone;
@@ -123,6 +125,7 @@ pub(crate) fn serves_history(key: &[u8], kind: entry::Kind, value: &[u8]) -> boo
 /// First byte of the stored value of a document of a collection (and the type of a change
 /// stream's document, 014): what the zone maps summarise (FR-039).
 pub const DOCUMENT_VALUE: u8 = 1;
+pub use candidates::{ScanPlan, scan_plans};
 pub use columnar::{ColumnChoice, ColumnStep, Columns, column_choices};
 pub use entry::{Kind, RangeTombstone};
 pub use error::LsmError;

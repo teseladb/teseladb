@@ -313,6 +313,14 @@ impl Table {
 
     /// Whether the file may hold a version of a logical key in `[lo, hi]`, from its index alone:
     /// `false` is certain.
+    /// The data blocks that may hold a version of a logical key in `[start, end)`: from the
+    /// first whose last version is at or after `start` to the last that begins before `end`.
+    pub(crate) fn blocks_over(&self, start: &[u8], end: &[u8]) -> std::ops::Range<usize> {
+        let Some(first) = self.find_block(&entry::first_version(start)) else { return 0..0 };
+        let past = (first..self.blocks()).find(|&k| self.block_span(k).0 >= end);
+        first..past.unwrap_or(self.blocks())
+    }
+
     pub(crate) fn may_hold(&self, lo: &[u8], hi: &[u8]) -> bool {
         if self.props.hi.as_slice() < lo || hi < self.props.lo.as_slice() {
             return false;

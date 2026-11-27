@@ -275,3 +275,37 @@ fn in_documents_tells_documents_from_indexes_and_other_spaces() {
     assert!(!space::in_documents(&[space::DATA, 0, 0]));
     assert!(!space::in_documents(&[]));
 }
+
+/// The documents of the collection an interval lies in (004 FR-039): what a memtable's summary
+/// of a collection speaks of.
+#[test]
+fn an_interval_of_one_collection_names_the_interval_of_its_documents() {
+    use teseladb_keys::space::documents_span;
+    let docs = (
+        KeyBuilder::index_prefix(1, 7, 0).as_bytes().to_vec(),
+        KeyBuilder::index_prefix(1, 7, 1).as_bytes().to_vec(),
+    );
+    let start = KeyBuilder::collection_start(1, 7);
+    let end = KeyBuilder::collection_end(1, 7);
+    assert_eq!(documents_span(start.as_bytes(), end.as_bytes()), Some(docs.clone()));
+    // Part of its documents, and its index entries alone.
+    let a = KeyBuilder::document(1, 7, RawValue::Int32(3));
+    let b = KeyBuilder::document(1, 7, RawValue::Int32(900));
+    let (lo, hi) = if a.as_bytes() < b.as_bytes() { (a, b) } else { (b, a) };
+    assert_eq!(documents_span(lo.as_bytes(), hi.as_bytes()), Some(docs.clone()));
+    let index = KeyBuilder::index_prefix(1, 7, 2);
+    assert_eq!(documents_span(index.as_bytes(), end.as_bytes()), Some(docs));
+    // Two collections, another tenant's, another space and a key too short to name one.
+    let next = KeyBuilder::collection_end(1, 8);
+    assert_eq!(documents_span(start.as_bytes(), next.as_bytes()), None);
+    let other = KeyBuilder::collection_end(2, 7);
+    assert_eq!(documents_span(start.as_bytes(), other.as_bytes()), None);
+    let local = KeyBuilder::range_local(1, 2, b"x");
+    assert_eq!(documents_span(local.as_bytes(), end.as_bytes()), None);
+    assert_eq!(documents_span(&start.as_bytes()[..5], end.as_bytes()), None);
+    // What the documents of the collection share, which no index entry does.
+    let prefix = space::documents_prefix(lo.as_bytes()).unwrap();
+    assert_eq!(prefix, KeyBuilder::index_prefix(1, 7, 0).as_bytes());
+    assert_eq!(space::documents_prefix(index.as_bytes()), None);
+    assert_eq!(space::documents_prefix(local.as_bytes()), None);
+}

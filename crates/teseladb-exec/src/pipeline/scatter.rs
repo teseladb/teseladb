@@ -252,8 +252,12 @@ impl Program {
     /// then hands over every document.
     pub fn row_filter(&self) -> Option<RowFilter> {
         match self.matches.is_empty() {
-            true => Some(RowFilter { filter: None }),
-            false => Some(RowFilter { filter: Some(self.filter()?) }),
+            true => Some(RowFilter { filter: None, zones: None }),
+            false => {
+                let filter = self.filter()?;
+                let zones = Some(crate::zone::ZoneFilter::new(filter.expr(), false));
+                Some(RowFilter { filter: Some(filter), zones })
+            }
         }
     }
 
@@ -294,6 +298,9 @@ impl Program {
 pub struct RowFilter {
     /// `None`: the program has no `$match`, every document goes to it.
     filter: Option<teseladb_mql::Filter>,
+    /// The filter as the zone maps see it, read once: a scan asks about every block of its
+    /// interval. A program runs with no collation.
+    zones: Option<crate::zone::ZoneFilter>,
 }
 
 impl RowFilter {
@@ -325,7 +332,7 @@ impl RowFilter {
     /// Whether a data block whose zone maps are `zones` may hold a document the program keeps
     /// (004 FR-039); a program runs with no collation.
     pub fn block_may_match(&self, zones: &dyn teseladb_keys::zone::Zones) -> bool {
-        self.filter.as_ref().is_none_or(|f| crate::zone::block_may_match(f.expr(), false, zones))
+        self.zones.as_ref().is_none_or(|f| f.may_match(zones))
     }
 }
 

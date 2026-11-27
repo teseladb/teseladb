@@ -18,10 +18,12 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use teseladb_keys::Hlc;
+use teseladb_keys::zone::Zones;
 use teseladb_types::{Bytes, GroupId};
 
 use crate::art::{Art, BYTES_ORDER, Order, Place, WriterCell};
 use crate::entry::{self, Kind, RangeTombstone};
+use crate::mem_zone::MemZones;
 
 /// The order of the versions' tree: the bytes of [`entry::byte_order`].
 const VERSION_ORDER: Order =
@@ -80,6 +82,8 @@ struct Meta {
     /// The bytes it holds besides those the trees count.
     bytes: u64,
     tombstones: u64,
+    /// What its versions hold of each collection's documents (FR-039).
+    zones: MemZones,
 }
 
 /// A memtable.
@@ -255,12 +259,25 @@ impl Memtable {
         let ikey = ikey.into_boxed_slice();
         self.meta.with(|m| {
             // The time first: a reader that finds the version also finds the memtable may hold
-            // it.
+            // it. And its collection's zones, which a scan asks before it reads the tree.
             self.note(m, range, index, ts);
+            m.bytes += m.zones.note(entry::logical(&ikey), slot.kind, &slot.value);
             // A replaced version stays until the memtable drops: its bytes stay counted.
             self.versions.insert_owned(ikey, slot);
             m.bytes += value_heap(value_len);
         });
+    }
+
+    /// Whether a version of the documents under `prefix` (a collection's, FR-039) may be one
+    /// `may_match` accepts, by the summary of that collection (the core's).
+    pub(crate) fn may_match(&self, prefix: &[u8], may_match: &dyn Fn(&dyn Zones) -> bool) -> bool {
+        self.meta.with(|m| m.zones.may_match(prefix, may_match))
+    }
+
+    /// Whether it holds a version of a logical key in `[lo, hi)`.
+    pub(crate) fn holds_in(&self, lo: &[u8], hi: &[u8]) -> bool {
+        let first = self.versions.seek(&entry::first_version(lo));
+        first.is_some_and(|e| entry::logical(e.key()) < hi)
     }
 
     /// Adds a range tombstone.

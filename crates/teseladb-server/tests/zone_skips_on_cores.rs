@@ -79,9 +79,6 @@ fn a_core_skips_the_blocks_that_hold_none_of_the_values_an_aggregation_asks_for(
     let update =
         Document::new().with("update", "c").with("updates", Value::Array(vec![all.into()]));
     assert!(ok(&c.run("app", update)));
-    // The compaction writes the files whose blocks have their zones.
-    let compact = Document::new().with("compact", "c").with("force", true);
-    assert!(ok(&c.run("app", compact.clone())));
 
     // Once the partitions are on several cores, an aggregation sends them all its parts at
     // once and reads none from a view: one more split run, and no part read outside the cores.
@@ -94,6 +91,10 @@ fn a_core_skips_the_blocks_that_hold_none_of_the_values_an_aggregation_asks_for(
         let all_there = after.0 == before.0 + 1 && after.1 == before.1 && after.2 > before.2;
         all_there.then(|| fold_documents() - read)
     };
+    // The compaction writes the files whose blocks have their zones.
+    let compact = Document::new().with("compact", "c").with("force", true);
+    assert!(ok(&c.run("app", compact.clone())));
+
     // A value some documents hold is in every block: the cores read the collection.
     let held = aggregate(&mut c, &of_kind(4), true);
     assert_eq!(held.len(), 1, "{held:?}");
@@ -114,6 +115,24 @@ fn a_core_skips_the_blocks_that_hold_none_of_the_values_an_aggregation_asks_for(
     // A scan adds the blocks it skipped to the count when it ends, after its answer.
     until("the blocks skipped, counted", || {
         (teseladb_lsm::scan_totals().skipped > skipped).then_some(())
+    });
+    // Every document written again: its newest version is in a memtable, over the one in the
+    // files. No source holds a `k` of 5: the memtables say so by their summary of the
+    // collection and the files by their zones, and the cores read no span of keys but those
+    // of the blocks without zones, with no compaction first (004 FR-039, spans with
+    // candidates). Block by block they read every document from the memtables.
+    let touch = Document::new().with("$set", Document::new().with("touched", true));
+    let all = Document::new().with("q", Document::new()).with("u", touch).with("multi", true);
+    let update =
+        Document::new().with("update", "c").with("updates", Value::Array(vec![all.into()]));
+    assert!(ok(&c.run("app", update)));
+    until("a run on the cores that reads the spans with candidates alone", || {
+        on_cores(&mut c, 5, &[]).filter(|read| *read < MOST_SKIPPED)
+    });
+    // The value every block holds is still read from every source.
+    let held = aggregate(&mut c, &of_kind(4), true);
+    until("a run of a value held, after the documents were written again", || {
+        on_cores(&mut c, 4, &held).filter(|read| *read > MOST_SKIPPED)
     });
     node.stop();
 }

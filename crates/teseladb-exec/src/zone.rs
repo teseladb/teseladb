@@ -15,6 +15,11 @@
 //!
 //! Under a collation, a string, a symbol and a document or array literal are left out: the zone
 //! orders strings by their bytes. Anything else may match.
+//!
+//! A scan asks about every block of its interval, hundreds of them, so the filter is read once
+//! into a [`ZoneFilter`], with each literal already encoded as the zones keep their values: read
+//! from the expression at every block, encoding the literals took 3 % of a node's CPU (002 run
+//! m1p).
 
 use teseladb_bson::RawValue;
 use teseladb_keys::zone::{Bounds, Zones};
@@ -24,16 +29,65 @@ use teseladb_mql::{CmpOp, Expr, InItem, Pred};
 /// Whether a block whose zones are `zones` may hold a document `filter` accepts; `collated`:
 /// the filter compares strings under a collation.
 pub fn block_may_match(filter: &Expr, collated: bool, zones: &dyn Zones) -> bool {
-    !rules_out(filter, collated, zones)
+    ZoneFilter::new(filter, collated).may_match(zones)
 }
 
-fn rules_out(e: &Expr, collated: bool, zones: &dyn Zones) -> bool {
+/// What of a filter the zones of a block can decide, its literals encoded once.
+#[derive(Debug)]
+pub struct ZoneFilter(Node);
+
+/// A filter's expression, as the zones see it.
+#[derive(Debug)]
+enum Node {
+    /// A conjunction: ruled out when one of its parts is.
+    Each(Vec<Node>),
+    /// A disjunction with a branch at least: ruled out when every branch is.
+    Either(Vec<Node>),
+    /// `$alwaysFalse`: always ruled out.
+    Never,
+    /// A predicate on a top-level field.
+    Field(Box<str>, Test),
+    /// What the zones do not decide: never ruled out.
+    Open,
+}
+
+/// A predicate on one field, as the zones see it.
+#[derive(Debug)]
+enum Test {
+    /// A conjunction: ruled out when one of its parts is.
+    Each(Vec<Test>),
+    /// Equal to this encoded literal.
+    Equal(Vec<u8>),
+    /// On one side of this encoded literal.
+    Compare(CmpOp, Vec<u8>),
+    /// Equal to one of these encoded literals, one at least.
+    Among(Vec<Vec<u8>>),
+    /// What the zones do not decide.
+    Open,
+}
+
+impl ZoneFilter {
+    /// `filter` as the zones see it; `collated`: it compares strings under a collation.
+    #[must_use]
+    pub fn new(filter: &Expr, collated: bool) -> ZoneFilter {
+        ZoneFilter(node(filter, collated))
+    }
+
+    /// Whether a block whose zones are `zones` may hold a document the filter accepts.
+    #[must_use]
+    pub fn may_match(&self, zones: &dyn Zones) -> bool {
+        !rules_out(&self.0, zones)
+    }
+}
+
+fn node(e: &Expr, collated: bool) -> Node {
     match e {
-        Expr::And(items) => items.iter().any(|e| rules_out(e, collated, zones)),
-        Expr::Or(items) => !items.is_empty() && items.iter().all(|e| rules_out(e, collated, zones)),
-        Expr::False => true,
+        Expr::And(items) => Node::Each(items.iter().map(|e| node(e, collated)).collect()),
+        Expr::Or(items) if items.is_empty() => Node::Open,
+        Expr::Or(items) => Node::Either(items.iter().map(|e| node(e, collated)).collect()),
+        Expr::False => Node::Never,
         Expr::Field { path, pred } if !path.contains('.') => {
-            pred_rules_out(pred, collated, zones.field(path))
+            Node::Field(path.as_str().into(), test(pred, collated))
         }
         Expr::Field { .. }
         | Expr::Nor(_)
@@ -42,39 +96,57 @@ fn rules_out(e: &Expr, collated: bool, zones: &dyn Zones) -> bool {
         | Expr::Text(_)
         | Expr::JsonSchema(_)
         | Expr::SampleRate(_)
-        | Expr::True => false,
+        | Expr::True => Node::Open,
     }
 }
 
-/// Whether a literal lies outside a block's interval: `(literal, min, max)`.
-type Outside<'f> = &'f dyn Fn(&[u8], &[u8], &[u8]) -> bool;
-
-fn pred_rules_out(p: &Pred, collated: bool, b: Bounds<'_>) -> bool {
-    let ordered = |v: RawValue<'_>, out: Outside<'_>| {
-        literal(v, collated).is_some_and(|x| match (b, b.span()) {
-            (Bounds::Absent, _) => true,
-            (_, Some((min, max))) => out(&x, min, max),
-            (_, None) => false,
-        })
-    };
-    let equal = |v: RawValue<'_>| literal(v, collated).is_some_and(|x| !b.may_hold(&x));
+fn test(p: &Pred, collated: bool) -> Test {
     match p {
-        Pred::And(preds) => preds.iter().any(|p| pred_rules_out(p, collated, b)),
-        Pred::Eq(v) => equal(v.get()),
-        Pred::Cmp(op, v) => ordered(v.get(), &|x, min, max| match op {
-            CmpOp::Gt => max <= x,
-            CmpOp::Gte => max < x,
-            CmpOp::Lt => min >= x,
-            CmpOp::Lte => min > x,
-        }),
-        Pred::In(items) => {
-            !items.is_empty()
-                && items.iter().all(|i| match i {
-                    InItem::Value(v) => equal(v.get()),
-                    InItem::Regex(_) => false,
-                })
+        Pred::And(preds) => Test::Each(preds.iter().map(|p| test(p, collated)).collect()),
+        Pred::Eq(v) => literal(v.get(), collated).map_or(Test::Open, Test::Equal),
+        Pred::Cmp(op, v) => {
+            literal(v.get(), collated).map_or(Test::Open, |x| Test::Compare(*op, x))
         }
-        _ => false,
+        // A regular expression, or a value the zones do not order, may match any block; so
+        // does an empty list, which the filter itself decides.
+        Pred::In(items) if !items.is_empty() => items
+            .iter()
+            .map(|i| match i {
+                InItem::Value(v) => literal(v.get(), collated),
+                InItem::Regex(_) => None,
+            })
+            .collect::<Option<Vec<_>>>()
+            .map_or(Test::Open, Test::Among),
+        _ => Test::Open,
+    }
+}
+
+fn rules_out(n: &Node, zones: &dyn Zones) -> bool {
+    match n {
+        Node::Each(parts) => parts.iter().any(|n| rules_out(n, zones)),
+        Node::Either(branches) => branches.iter().all(|n| rules_out(n, zones)),
+        Node::Never => true,
+        Node::Field(path, test) => test_rules_out(test, zones.field(path)),
+        Node::Open => false,
+    }
+}
+
+fn test_rules_out(t: &Test, b: Bounds<'_>) -> bool {
+    match t {
+        Test::Each(parts) => parts.iter().any(|t| test_rules_out(t, b)),
+        Test::Equal(x) => !b.may_hold(x),
+        Test::Compare(op, x) => match (b, b.span()) {
+            (Bounds::Absent, _) => true,
+            (_, Some((min, max))) => match op {
+                CmpOp::Gt => max <= x.as_slice(),
+                CmpOp::Gte => max < x.as_slice(),
+                CmpOp::Lt => min >= x.as_slice(),
+                CmpOp::Lte => min > x.as_slice(),
+            },
+            (_, None) => false,
+        },
+        Test::Among(values) => values.iter().all(|x| !b.may_hold(x)),
+        Test::Open => false,
     }
 }
 
