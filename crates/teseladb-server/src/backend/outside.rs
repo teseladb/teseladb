@@ -745,17 +745,20 @@ impl ServerBackend {
         let mut total = 0u64;
         let mut from = start.to_vec();
         loop {
-            let (g, core, range_end) = self.h.routes.span_of(&mut self.outside.routes, &from)?;
-            let range_end = range_end.to_vec();
+            let (g, core, _) = self.h.routes.span_of(&mut self.outside.routes, &from)?;
             let Some(view) = self.h.views.get(usize::from(core)).and_then(|v| v.get(g)) else {
                 DECLINED.fetch_add(1, Ordering::Relaxed);
                 return None;
             };
-            let Some(n) = view.count(coll, (wall, &now), ReadConcern::Local) else {
+            // The view says where its range ends, as applied: the routes may be older than a
+            // split, and a range's counts say nothing of the keys it no longer holds.
+            let Some((n, range_end)) = view.count(coll, &from, (wall, &now), ReadConcern::Local)
+            else {
                 DECLINED.fetch_add(1, Ordering::Relaxed);
                 return None;
             };
             total = total.saturating_add(n);
+            let range_end = range_end.to_vec();
             self.tally(usize::from(core), g, asked.get().unwrap_or_else(Instant::now));
             if range_end.is_empty() || range_end.as_slice() >= end {
                 return Some(total);

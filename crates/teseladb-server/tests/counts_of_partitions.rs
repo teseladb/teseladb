@@ -1,0 +1,63 @@
+//! The count of a collection spread over partitions (D-186) while its partitions go to their
+//! cores (007 FR-039 and FR-040, T095). Each partition is born in a range of its own, cut from
+//! the range that held its keys, and a reader's routes may still name that range for a while.
+//! Once it recounted, its counts are exact and name the collection no more: a count that took
+//! them gave 199, 300 and 298 of 400 documents for some milliseconds, up to a second after the
+//! collection was made, while a `find` gave them all.
+#![cfg(target_os = "linux")]
+
+mod common;
+
+use std::time::{Duration, Instant};
+
+use common::{Client, READY, config, docs, ok, until};
+use teseladb_bson::{Document, Value};
+use teseladb_io::engine::disk::DiskPlace;
+use teseladb_server::node::{Node, NodeConfig};
+
+const DB: &str = "counts";
+const DOCS: i32 = 400;
+/// How long the counts are asked for after the documents are written: the partitions of a new
+/// collection reached their cores within a second or so.
+const WATCHED: Duration = Duration::from_secs(2);
+
+fn count(c: &mut Client) -> Option<i32> {
+    let r = c.run(DB, Document::new().with("count", "c"));
+    match (ok(&r), r.get("n")) {
+        (true, Some(Value::Int32(n))) => Some(*n),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_count_leaves_no_partition_out_while_the_partitions_go_to_their_cores() {
+    let config = NodeConfig { cores: Some(4), ..config(Vec::new()) };
+    let node = Node::start(config, DiskPlace::Memory, None).unwrap();
+    assert!(node.wait_ready(READY));
+    let mut c = Client::new(&node);
+    let r = c.run(DB, Document::new().with("create", "c"));
+    assert!(ok(&r), "{r:?}");
+    // Unordered: each partition's documents are a write of its range alone, not a transaction
+    // between ranges whose count waits for its intents to be resolved.
+    for at in (0..DOCS).step_by(100) {
+        let insert = Document::new()
+            .with("insert", "c")
+            .with("documents", docs(at..at + 100))
+            .with("ordered", false);
+        let r = c.run(DB, insert);
+        assert!(ok(&r), "{r:?}");
+    }
+    until("the count of what was written", || (count(&mut c) == Some(DOCS)).then_some(()));
+    // From here on nothing is written: every count is the whole collection.
+    let began = Instant::now();
+    let mut short: Vec<(Duration, Option<i32>)> = Vec::new();
+    while began.elapsed() < WATCHED {
+        let n = count(&mut c);
+        if n != Some(DOCS) {
+            short.push((began.elapsed(), n));
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(short.is_empty(), "counts short of {DOCS} documents: {short:?}");
+    node.stop();
+}
