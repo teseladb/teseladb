@@ -225,11 +225,14 @@ pub enum Stage {
     IndexBuildWrite,
     /// An index build's change of one index to ready.
     IndexBuildReady,
+    /// The read of a block from its file by a reader outside the cores, with its wait in the
+    /// engine's I/O queue: the shared block cache did not give it the block.
+    OutsideBlockRead,
 }
 
 impl Stage {
     /// Every stage, in the order `/metrics` gives them.
-    pub const ALL: [Stage; 78] = [
+    pub const ALL: [Stage; 79] = [
         Stage::WriteLatchWait,
         Stage::WriteProposeToApplied,
         Stage::WriteRange,
@@ -308,6 +311,7 @@ impl Stage {
         Stage::IndexBuildScan,
         Stage::IndexBuildWrite,
         Stage::IndexBuildReady,
+        Stage::OutsideBlockRead,
     ];
 
     /// Its label in the metrics.
@@ -391,6 +395,7 @@ impl Stage {
             Stage::IndexBuildScan => "index_build_scan",
             Stage::IndexBuildWrite => "index_build_write",
             Stage::IndexBuildReady => "index_build_ready",
+            Stage::OutsideBlockRead => "outside_block_read",
         }
     }
 }
