@@ -323,8 +323,8 @@ pub struct NodeConfig {
     /// How long an idle shard polls before it sleeps, in microseconds (`--idle-poll-us`);
     /// `None`: the node's default.
     pub idle_poll_us: Option<u32>,
-    /// The node's fold threads (012 FR-037); `None`: one for each core, or what
-    /// `TESELADB_FOLD_THREADS` says. With none every part of an aggregation folds on its core.
+    /// The node's fold threads (012 FR-037); `None`: those `TESELADB_FOLD_THREADS` says, none
+    /// without it. With none every part of an aggregation folds on its core.
     pub fold_threads: Option<usize>,
     /// The disks of the node's cores are one file system (the data directory): a range that
     /// changes core hands over its whole files as hard links (004 FR-033). A disk per core,
@@ -1395,7 +1395,6 @@ impl Node {
             cfg.fold_threads.unwrap_or_else(|| {
                 crate::fold_pool::fold_threads(
                     std::env::var(crate::fold_pool::FOLD_THREADS_ENV).ok().as_deref(),
-                    usize::from(cores),
                 )
             }),
             random_u64(),

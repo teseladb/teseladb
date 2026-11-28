@@ -19,20 +19,24 @@ use teseladb_sys::process::Cpus;
 
 use crate::backend::{NodeHandle, ServerBackend};
 
-/// The variable that sets how many fold threads a node starts, for a diagnosis run: 0 leaves
-/// every part to the cores.
+/// The variable that sets how many fold threads a node starts, for a diagnosis run. Without it
+/// a node starts none and every part folds on its range's core: a scan off its core cannot ask
+/// the memtables for their summaries, so it reads its whole interval where the core's reads
+/// only the spans that may hold a match (004 FR-039). On the one-node load (runs n7c and n7)
+/// the fold threads passed over 1.6 million blocks where the cores passed over 31.9 million,
+/// and an aggregation by a filter took 12.2 ms where it took 10.7.
 pub const FOLD_THREADS_ENV: &str = "TESELADB_FOLD_THREADS";
 
 /// The most fold threads [`FOLD_THREADS_ENV`] may ask for.
 const MOST_FOLD_THREADS: usize = 64;
 
-/// The fold threads of a node of `cores` cores: as many as its cores, or the whole number up to
-/// [`MOST_FOLD_THREADS`] that `env`, the value of [`FOLD_THREADS_ENV`], gives.
+/// The fold threads of a node: none, or the whole number up to [`MOST_FOLD_THREADS`] that `env`,
+/// the value of [`FOLD_THREADS_ENV`], gives.
 #[must_use]
-pub fn fold_threads(env: Option<&str>, cores: usize) -> usize {
+pub fn fold_threads(env: Option<&str>) -> usize {
     env.and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|n| *n <= MOST_FOLD_THREADS)
-        .unwrap_or(cores.min(MOST_FOLD_THREADS))
+        .unwrap_or(0)
 }
 
 /// What a fold thread runs, with the thread's own backend.
@@ -136,14 +140,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_node_has_a_fold_thread_for_each_core_unless_a_run_says_how_many() {
-        assert_eq!(fold_threads(None, 8), 8);
-        assert_eq!(fold_threads(Some(" 3 "), 8), 3);
-        assert_eq!(fold_threads(Some("0"), 8), 0);
-        // What is no whole number in its bounds leaves the node's own.
+    fn a_node_has_no_fold_threads_unless_a_run_says_how_many() {
+        assert_eq!(fold_threads(None), 0);
+        assert_eq!(fold_threads(Some(" 3 ")), 3);
+        assert_eq!(fold_threads(Some("0")), 0);
+        assert_eq!(fold_threads(Some("64")), MOST_FOLD_THREADS);
+        // What is no whole number in its bounds starts none.
         for bad in ["x", "-1", "65", ""] {
-            assert_eq!(fold_threads(Some(bad), 8), 8, "{bad}");
+            assert_eq!(fold_threads(Some(bad)), 0, "{bad}");
         }
-        assert_eq!(fold_threads(None, 200), MOST_FOLD_THREADS);
     }
 }

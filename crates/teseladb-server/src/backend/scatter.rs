@@ -362,7 +362,10 @@ impl ServerBackend {
         to: &mpsc::Sender<Result<DataReply, RangeError>>,
     ) -> bool {
         let Some(pool) = self.h.folds.as_ref() else { return false };
-        if !leads_here(&self.h.views, p) || program.row_filter().is_none() {
+        // The span of an index scan's keys stays on its core, where it runs with the document
+        // operations (010 FR-034): behind the ranges of other aggregations on a fold thread it
+        // took 4.1 ms where it took 1.7 (one-node load, runs n7c and n7).
+        if p.most.is_some() || !leads_here(&self.h.views, p) || program.row_filter().is_none() {
             return false;
         }
         let ask = FoldAsk {
