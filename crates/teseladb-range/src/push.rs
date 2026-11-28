@@ -227,7 +227,8 @@ struct OwnScan {
 
 /// The LSM's scan of a [`ScanState`], in key order or from the last key down (H-003).
 enum MainScan {
-    Forward(Scan),
+    /// Boxed: a scan in key order is more than twice a backward one.
+    Forward(Box<Scan>),
     Backward(BackScan),
 }
 
@@ -236,6 +237,14 @@ impl MainScan {
         match self {
             MainScan::Forward(s) => s.next(lsm),
             MainScan::Backward(s) => s.next(lsm),
+        }
+    }
+
+    /// Hands back the key of an item whose reader keeps nothing of it: a scan in key order
+    /// copies its next key there ([`Scan::recycle`]).
+    fn recycle(&mut self, key: Vec<u8>) {
+        if let MainScan::Forward(s) = self {
+            s.recycle(key);
         }
     }
 
@@ -418,7 +427,7 @@ impl ScanState {
         });
         let main = match backward {
             true => MainScan::Backward(v.scan_back(start, end, read_ts)),
-            false => MainScan::Forward(v.scan(start, end, read_ts)),
+            false => MainScan::Forward(Box::new(v.scan(start, end, read_ts))),
         };
         ScanState {
             main,
@@ -509,7 +518,8 @@ impl ScanState {
     pub fn with_columns(self, want: std::sync::Arc<[String]>) -> ScanState {
         match self.main {
             MainScan::Forward(s) if self.own.is_none() => {
-                ScanState { main: MainScan::Forward(s.with_columns(want)), columnar: true, ..self }
+                let main = MainScan::Forward(Box::new(s.with_columns(want)));
+                ScanState { main, columnar: true, ..self }
             }
             main => ScanState { main, ..self },
         }
@@ -631,9 +641,11 @@ impl ScanState {
                 self.piece_docs += 1;
                 self.tally.documents += 1;
                 match self.pieces.last_mut() {
+                    // The key before it goes back to the scan, which copies its next one there.
                     Some(Piece::Passed(p)) => {
-                        p.last = key;
+                        let before = std::mem::replace(&mut p.last, key);
                         p.docs += 1;
+                        self.main.recycle(before);
                     }
                     _ => self.pieces.push(Piece::Passed(Passed { last: key, docs: 1 })),
                 }

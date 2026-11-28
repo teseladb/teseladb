@@ -1,5 +1,7 @@
 //! Allocations of a scan (023 FR-012): a scan over blocks already in the cache gives each version
-//! with at most one allocation, its key, and the value borrows the block it was read from.
+//! with at most one allocation, its key, and the value borrows the block it was read from. A
+//! reader that keeps nothing of an item hands its key back, and the scan copies its next key
+//! into those bytes (009 FR-024): the fold of an aggregation whose filter rules a document out.
 
 // The counting allocator wraps the system's, as in the pipeline's `group_allocations.rs`.
 #![allow(unsafe_code)]
@@ -62,6 +64,16 @@ fn counted_scan(
     disk: &mut MemDisk,
     at: teseladb_keys::Hlc,
 ) -> (u64, u64, u64) {
+    counted(lsm, disk, at, false)
+}
+
+/// [`counted_scan`], handing each item's key back to the scan when `hands_back`.
+fn counted(
+    lsm: &mut teseladb_lsm::Lsm,
+    disk: &mut MemDisk,
+    at: teseladb_keys::Hlc,
+    hands_back: bool,
+) -> (u64, u64, u64) {
     let view = lsm.view();
     let mut s = view.scan(b"doc-", b"doc.", at);
     let (mut items, mut bytes, mut made) = (0u64, 0u64, 0u64);
@@ -73,6 +85,9 @@ fn counted_scan(
             Step::Item(i) => {
                 items += 1;
                 bytes += i.value.len() as u64;
+                if hands_back {
+                    s.recycle(i.key);
+                }
             }
             Step::Miss(_) => {
                 lsm.run_io(disk, Nanos::ZERO);
@@ -110,4 +125,27 @@ fn a_scan_over_cached_blocks_allocates_at_most_once_per_version() {
     let per = made as f64 / items as f64;
     println!("{made} allocations for {items} versions: {per:.2} each");
     assert!(per <= 1.1, "{made} allocations for {items} versions");
+}
+
+#[test]
+fn a_scan_copies_its_next_key_into_the_bytes_of_one_handed_back() {
+    let cfg = LsmConfig { cache_bytes: 4 << 20, ..small() };
+    let mut disk = MemDisk::new();
+    let mut lsm = open(&cfg, &mut disk);
+    for i in 0..KEYS {
+        let fill = u8::try_from(i % 251).expect("a byte");
+        let mut value = vec![fill; 150 + (i % 200) as usize];
+        value[0] = 2;
+        lsm.put(GroupId(1), u64::from(i) + 1, &key(i), ts(10, 0), &value).unwrap();
+    }
+    lsm.flush();
+    lsm.run_io(&mut disk, Nanos::ZERO);
+    // The first scan brings the blocks into the cache; the next two are counted.
+    let first = counted_scan(&mut lsm, &mut disk, ts(20, 0));
+    let (_, _, kept) = counted(&mut lsm, &mut disk, ts(20, 0), false);
+    let (items, bytes, made) = counted(&mut lsm, &mut disk, ts(20, 0), true);
+    assert_eq!((items, bytes), (first.0, first.1));
+    println!("{made} allocations for {items} versions with the keys handed back, {kept} without");
+    // What is left is what a block costs: its cursor's key and its place in the scan.
+    assert!(made * 4 < kept, "{made} allocations with the keys handed back, {kept} without");
 }

@@ -90,9 +90,22 @@ fn as_the_load() {
         l0_trigger: 100,
         ..LsmConfig::default()
     };
+    // The target size of a data block (`TESELADB_BENCH_BLOCK_BYTES`), the configuration's own
+    // without it.
+    let block_bytes = std::env::var("TESELADB_BENCH_BLOCK_BYTES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(cfg.block_bytes);
+    let cfg = LsmConfig { block_bytes, ..cfg };
     let mut lsm = Lsm::recover(&cfg, &mut disk).expect("recovery").0;
     let g = GroupId(1);
-    let mut doc = vec![7u8; 300];
+    // The bytes of a document (`TESELADB_BENCH_DOC_BYTES`): the load's weigh 1,700, so a
+    // block of 16 KiB holds a dozen of them.
+    let doc_bytes = std::env::var("TESELADB_BENCH_DOC_BYTES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(300);
+    let mut doc = vec![7u8; doc_bytes];
     doc[0] = DOCUMENT_VALUE;
     let mut meta = vec![3u8; 40];
     meta[0] = HISTORY_VALUE;
@@ -110,7 +123,13 @@ fn as_the_load() {
     }
     lsm.flush();
     lsm.run_io(&mut disk, Nanos::ZERO);
+    // Only the file with every document (`TESELADB_BENCH_ONE_SOURCE`): what the walk of one
+    // source costs without a merge.
+    let one_source = std::env::var("TESELADB_BENCH_ONE_SOURCE").is_ok();
     for round in 0..2u64 {
+        if one_source {
+            break;
+        }
         for i in (round..DOCS).step_by(3) {
             put(&mut lsm, i, 20 + round);
         }
@@ -118,6 +137,9 @@ fn as_the_load() {
         lsm.run_io(&mut disk, Nanos::ZERO);
     }
     for i in (0..DOCS).step_by(10) {
+        if one_source {
+            break;
+        }
         put(&mut lsm, i, 40);
     }
     let newest = Hlc { physical: u64::MAX >> 1, logical: 0 };
@@ -135,7 +157,11 @@ fn as_the_load() {
         let began = Instant::now();
         loop {
             match scan.next(&mut lsm) {
-                Step::Item(_) => n += 1,
+                // As a reader that keeps nothing of the item: it hands the key back.
+                Step::Item(i) => {
+                    n += 1;
+                    scan.recycle(i.key);
+                }
                 Step::Done => break,
                 Step::Miss(_) => {
                     lsm.run_io(&mut disk, Nanos::ZERO);
@@ -149,8 +175,8 @@ fn as_the_load() {
     }
     let per_doc = entries as f64 / DOCS as f64;
     println!(
-        "scan_merge as the load: {best:.1} ns per document, {per_doc:.2} entries per document, \
-         {:.1} ns per entry",
+        "scan_merge as the load: {best:.1} ns per document of {doc_bytes} bytes in blocks of \
+         {block_bytes}, {per_doc:.2} entries per document, {:.1} ns per entry",
         best / per_doc
     );
 }
