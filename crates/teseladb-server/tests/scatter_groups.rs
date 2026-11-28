@@ -54,7 +54,12 @@ fn aggregate(c: &mut Client, pipeline: &[Document], with_let: bool) -> Vec<Value
 
 #[test]
 fn an_aggregation_over_ranges_on_several_cores_merges_into_the_answer_in_one_place() {
-    let config = NodeConfig { cores: Some(4), fold_threads: Some(0), ..common::config(Vec::new()) };
+    let config = NodeConfig {
+        cores: Some(4),
+        fold_threads: Some(0),
+        fold_pieces: Some(0),
+        ..common::config(Vec::new())
+    };
     let node = Node::start(config, DiskPlace::Memory, None).unwrap();
     assert!(node.wait_ready(READY));
     let mut c = Client::new(&node);
@@ -223,7 +228,12 @@ fn an_aggregation_by_an_index_folds_on_the_cores_the_spans_of_its_documents() {
     const TOGETHER: i32 = 200;
     /// The values of `k`: one document in forty holds each.
     const KINDS: i32 = 40;
-    let config = NodeConfig { cores: Some(4), fold_threads: Some(0), ..common::config(Vec::new()) };
+    let config = NodeConfig {
+        cores: Some(4),
+        fold_threads: Some(0),
+        fold_pieces: Some(0),
+        ..common::config(Vec::new())
+    };
     let node = Node::start(config, DiskPlace::Memory, None).unwrap();
     assert!(node.wait_ready(READY));
     let mut c = Client::new(&node);
@@ -311,7 +321,12 @@ fn an_aggregation_by_an_index_folds_on_the_cores_the_spans_of_its_documents() {
 fn a_core_leaves_at_its_cap_a_span_longer_than_one_part() {
     /// The values of `k`: one document in three holds each.
     const KINDS: i32 = 3;
-    let config = NodeConfig { cores: Some(2), fold_threads: Some(0), ..common::config(Vec::new()) };
+    let config = NodeConfig {
+        cores: Some(2),
+        fold_threads: Some(0),
+        fold_pieces: Some(0),
+        ..common::config(Vec::new())
+    };
     let node = Node::start(config, DiskPlace::Memory, None).unwrap();
     assert!(node.wait_ready(READY));
     let mut c = Client::new(&node);
@@ -354,6 +369,33 @@ fn a_core_leaves_at_its_cap_a_span_longer_than_one_part() {
 /// the views their cores published, each range whole and answered once. The answer is the one
 /// read in one place. What a fold thread does with a range its view does not serve is in the
 /// backend's own tests (`a_fold_thread_sends_to_its_core_the_range_no_view_serves`).
+/// 012 FR-039: a node told nothing folds the ranges of an aggregation with a filter in pieces on
+/// its reactors, two for each reactor, and no range folds on its own core's turn.
+#[test]
+fn a_node_told_nothing_folds_an_aggregation_with_a_filter_in_pieces_on_its_reactors() {
+    let config = NodeConfig { cores: Some(4), ..common::config(Vec::new()) };
+    assert_eq!((config.fold_pieces, config.fold_threads), (None, None));
+    let node = Node::start(config, DiskPlace::Memory, None).unwrap();
+    assert!(node.wait_ready(READY));
+    let mut c = Client::new(&node);
+    assert!(ok(&c.run("app", Document::new().with("create", "c"))));
+    for at in (0..DOCS).step_by(500) {
+        let insert = Document::new().with("insert", "c").with("documents", docs(at..at + 500));
+        assert!(ok(&c.run("app", insert)));
+    }
+    let matches = Document::new().with("$match", Document::new().with("v", op("$gte", 9_000)));
+    let pipeline = vec![matches, totals()];
+    let one_place = aggregate(&mut c, &pipeline, true);
+    until("a run folded on the reactors alone", || {
+        let (before, pooled) = (scattered_groups(), scattered_parts_pool());
+        let on_cores = teseladb_stages::count(Stage::FoldRangeCore);
+        assert_eq!(aggregate(&mut c, &pipeline, false), one_place);
+        let folded = scattered_groups() > before && scattered_parts_pool() > pooled;
+        (folded && teseladb_stages::count(Stage::FoldRangeCore) == on_cores).then_some(())
+    });
+    node.stop();
+}
+
 #[test]
 fn an_aggregation_with_a_filter_folds_its_ranges_on_the_fold_threads() {
     // A node starts no fold threads unless it is told how many.
@@ -553,7 +595,12 @@ fn the_spans_of_an_index_scan_fold_on_the_reactors_when_the_node_is_told() {
 fn an_aggregation_by_an_index_leaves_the_entries_of_the_index_to_the_cores() {
     /// The documents the range of `v` keeps: the last of the collection.
     const TOGETHER: i32 = 200;
-    let config = NodeConfig { cores: Some(4), fold_threads: Some(0), ..common::config(Vec::new()) };
+    let config = NodeConfig {
+        cores: Some(4),
+        fold_threads: Some(0),
+        fold_pieces: Some(0),
+        ..common::config(Vec::new())
+    };
     let node = Node::start(config, DiskPlace::Memory, None).unwrap();
     assert!(node.wait_ready(READY));
     let mut c = Client::new(&node);
