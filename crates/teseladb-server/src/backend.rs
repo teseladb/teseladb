@@ -12,6 +12,7 @@ mod lookups;
 mod new_partitions;
 mod outside;
 mod pace;
+mod piece_queue;
 mod pushed_scan;
 mod scatter;
 mod span;

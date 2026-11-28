@@ -228,11 +228,14 @@ pub enum Stage {
     /// The read of a block from its file by a reader outside the cores, with its wait in the
     /// engine's I/O queue: the shared block cache did not give it the block.
     OutsideBlockRead,
+    /// What a piece of a fold waits in the node's queue of pieces before a reactor takes it
+    /// (012 FR-039).
+    FoldPieceWait,
 }
 
 impl Stage {
     /// Every stage, in the order `/metrics` gives them.
-    pub const ALL: [Stage; 79] = [
+    pub const ALL: [Stage; 80] = [
         Stage::WriteLatchWait,
         Stage::WriteProposeToApplied,
         Stage::WriteRange,
@@ -312,6 +315,7 @@ impl Stage {
         Stage::IndexBuildWrite,
         Stage::IndexBuildReady,
         Stage::OutsideBlockRead,
+        Stage::FoldPieceWait,
     ];
 
     /// Its label in the metrics.
@@ -396,6 +400,7 @@ impl Stage {
             Stage::IndexBuildWrite => "index_build_write",
             Stage::IndexBuildReady => "index_build_ready",
             Stage::OutsideBlockRead => "outside_block_read",
+            Stage::FoldPieceWait => "fold_piece_wait",
         }
     }
 }
