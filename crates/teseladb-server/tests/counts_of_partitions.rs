@@ -96,3 +96,30 @@ fn the_first_count_after_an_insert_across_partitions_gives_all_it_wrote() {
     assert!(short.is_empty(), "counts short of what was written (written, counted): {short:?}");
     node.stop();
 }
+
+/// D-192: an ordered insert whose documents fall in several partitions writes its intents with
+/// each range's majority and commits as soon as they answer applied, without asking any range
+/// whether they were. Asked from each leader's log alone, every such insert then asked each of
+/// its ranges again before its commit: a third round over all of them.
+#[test]
+fn an_insert_across_partitions_asks_no_range_for_its_intents_again() {
+    let config = NodeConfig { cores: Some(4), ..config(Vec::new()) };
+    let node = Node::start(config, DiskPlace::Memory, None).unwrap();
+    assert!(node.wait_ready(READY));
+    let mut c = Client::new(&node);
+    let r = c.run(DB, Document::new().with("create", "c"));
+    assert!(ok(&r), "{r:?}");
+    // The partitions of a new collection reach their cores first.
+    std::thread::sleep(Duration::from_secs(3));
+    let before = teseladb_range::host::intent_checks();
+    for round in 0..DOCS / BATCH {
+        let (at, to) = (round * BATCH, (round + 1) * BATCH);
+        let insert = Document::new().with("insert", "c").with("documents", docs(at..to));
+        let r = c.run(DB, insert);
+        assert!(ok(&r), "{r:?}");
+    }
+    until("the count of what was written", || (count(&mut c) == Some(DOCS)).then_some(()));
+    let checks = teseladb_range::host::intent_checks() - before;
+    assert_eq!(checks, 0, "ranges asked again for the intents of {} inserts", DOCS / BATCH);
+    node.stop();
+}

@@ -177,3 +177,39 @@ fn flushes_and_compactions_are_background_and_a_clients_read_is_not() {
     let Polled::Op(op) = lsm.poll_io_step(NOW) else { panic!("the read of the missing block") };
     assert!(!lsm.is_background(&op), "{op:?}");
 }
+
+/// A step of background work says what it ran (004 FR-030): a core that times its steps names
+/// the work of one that held it long. On the one-node load a stretch of this work held its core
+/// for 131 to 524 ms and nothing said whether it flushed, compacted or installed an outcome.
+#[test]
+fn a_step_of_background_work_says_what_it_ran() {
+    let mut disk = MemDisk::new();
+    let mut lsm = open(&cfg(), &mut disk);
+    assert_eq!(lsm.last_step(), teseladb_lsm::StepRan::default(), "nothing ran yet");
+    let (mut flushed, mut installed) = (false, false);
+    let mut jobs = std::collections::BTreeSet::new();
+    fill(&mut lsm, &mut disk, 3_000, |l, d| {
+        loop {
+            let polled = l.poll_io_step(NOW);
+            let ran = l.last_step();
+            flushed |= ran.flush;
+            installed |= ran.install;
+            jobs.extend(ran.job);
+            match polled {
+                Polled::Op(op) => {
+                    let done = d.execute(op);
+                    l.on_io_done(done, NOW);
+                }
+                Polled::More => {}
+                Polled::Idle => break,
+            }
+        }
+    });
+    assert!(flushed, "no step said it flushed");
+    assert!(installed, "no step said it installed an outcome");
+    assert!(jobs.contains("compact"), "no step said it compacted: {jobs:?}");
+    // A step with no job left ran none: at most it went on freeing a flushed memtable.
+    assert!(matches!(lsm.poll_io_step(NOW), Polled::Idle));
+    let idle = lsm.last_step();
+    assert!(!idle.flush && idle.job.is_none() && !idle.install, "{idle:?}");
+}

@@ -470,6 +470,7 @@ fn a_plain_write_waits_for_the_transaction_that_holds_its_document() {
         txn,
         read_ts: teseladb_hlc::Hlc { physical: u64::MAX >> 1, logical: 0 },
         writes: vec![(key.clone(), op)],
+        settled: false,
     };
     let r =
         node.data(DataReq::Remote(DATA_RANGE, RemoteReq::Txn { op: put, deadline: None }), READY);
@@ -563,6 +564,7 @@ fn a_plain_write_resolves_the_intent_on_the_index_entry_it_read() {
         txn,
         read_ts: hlc(u64::MAX >> 1),
         writes: vec![(entry.0.clone(), IntentOp::Delete)],
+        settled: false,
     };
     let r = ask(put);
     assert!(matches!(r, Ok(DataReply::Remote(RemoteReply::Intents { .. }))), "{r:?}");
@@ -622,7 +624,7 @@ fn an_abandoned_transaction_is_aborted_and_its_intents_resolved() {
     assert!(matches!(r, Ok(DataReply::Remote(RemoteReply::Record(_)))), "{r:?}");
     let op = IntentOp::Put { value_type: 1, value };
     let writes = vec![(key.clone(), op)];
-    let r = ask(TxnOp::PutIntents { txn, read_ts: hlc(u64::MAX >> 1), writes });
+    let r = ask(TxnOp::PutIntents { txn, read_ts: hlc(u64::MAX >> 1), writes, settled: false });
     assert!(matches!(r, Ok(DataReply::Remote(RemoteReply::Intents { .. }))), "{r:?}");
     // Its one heartbeat told the record which keys have intents.
     let spans = vec![(key.clone(), [key.as_slice(), &[0]].concat())];
@@ -690,7 +692,7 @@ fn a_read_pushes_a_live_transaction_and_reads_below_its_intent() {
     let r = ask(TxnOp::EndTxn { txn, op: begin });
     assert!(matches!(r, Ok(DataReply::Remote(RemoteReply::Record(_)))), "{r:?}");
     let writes = vec![(key, IntentOp::Delete)];
-    let r = ask(TxnOp::PutIntents { txn, read_ts: hlc(u64::MAX >> 1), writes });
+    let r = ask(TxnOp::PutIntents { txn, read_ts: hlc(u64::MAX >> 1), writes, settled: false });
     assert!(matches!(r, Ok(DataReply::Remote(RemoteReply::Intents { .. }))), "{r:?}");
     let start = Instant::now();
     let r = c.run("held", Document::new().with("find", "c").with("maxTimeMS", 2_000));
@@ -790,6 +792,7 @@ fn insert_after_pending_unique_entry(commit: bool) -> Document {
         txn,
         read_ts: now,
         writes: vec![(entry.0.clone(), IntentOp::Put { value_type: INDEX_ENTRY, value: entry.1 })],
+        settled: false,
     };
     let r = ask(put);
     assert!(matches!(r, Ok(DataReply::Remote(RemoteReply::Intents { .. }))), "{r:?}");
@@ -1044,6 +1047,7 @@ fn readers_that_meet_a_pending_intent_write_nothing_to_the_range() {
         txn,
         read_ts: teseladb_hlc::Hlc { physical: u64::MAX >> 1, logical: 0 },
         writes: vec![(rows[0].0.clone(), op)],
+        settled: false,
     };
     let r =
         node.data(DataReq::Remote(DATA_RANGE, RemoteReq::Txn { op: put, deadline: None }), READY);

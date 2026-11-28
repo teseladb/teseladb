@@ -53,7 +53,7 @@ pub use feed::{ChangesReq, STREAM_HOLD};
 pub use fence::FenceOutcome;
 pub use merge::MergeSource;
 pub use split::SplitDone;
-pub use txn::{CONTINUES, FIND_BATCH, TxnOp, TxnReq, continues, last_activity};
+pub use txn::{CONTINUES, FIND_BATCH, TxnOp, TxnReq, continues, intent_checks, last_activity};
 
 /// The lowest mark.
 const ZERO: Hlc = Hlc { physical: 0, logical: 0 };
@@ -253,6 +253,13 @@ pub enum Reply {
     Pieces(Vec<crate::push::Piece>),
     /// A transaction's intents written, or resolved, at mark `ts` (008).
     Intents {
+        /// Mark of the entry.
+        ts: Hlc,
+    },
+    /// A transaction's intents written at mark `ts` and applied on the leader: the answer to
+    /// intents asked with the range's majority, whose transaction then commits without asking
+    /// whether they were applied (008 FR-021, D-192).
+    IntentsApplied {
         /// Mark of the entry.
         ts: Hlc,
     },

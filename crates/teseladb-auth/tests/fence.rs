@@ -297,6 +297,32 @@ impl Group0Host for FakeHost {
     }
 }
 
+/// A replica alone in Group 0: its sole voter is the majority, and a round is answered as it
+/// leaves.
+#[derive(Default)]
+struct AloneHost {
+    view: Option<Group0View>,
+    heard: Option<u64>,
+}
+
+impl Group0Host for AloneHost {
+    fn view(&self) -> Option<Group0View> {
+        self.view
+    }
+
+    fn known_nodes(&self) -> Vec<u64> {
+        vec![1]
+    }
+
+    fn quorum_heard_at_ns(&self) -> Option<u64> {
+        self.heard
+    }
+
+    fn send_confirm_round(&mut self, now_ns: u64) {
+        self.heard = Some(now_ns);
+    }
+}
+
 const MS: u64 = 1_000_000;
 const ASK_EVERY: u64 = 500 * MS;
 
@@ -413,4 +439,24 @@ fn a_leader_of_a_new_term_takes_over_afresh() {
     let late = (2 + AUTH_LEASE_MS) * MS;
     d.tick(&mut host, 1, late, &same);
     assert_eq!(d.fenced(), 6, "the leases of the term between ran out");
+}
+
+/// The fenced index counts what the same tick acknowledged (013 FR-012). Alone in Group 0, a node
+/// whose copy applied a change asks, hears its round and grants itself in one tick, and the
+/// change is fenced then. Computed before the tick's answers, the fenced index took one more tick
+/// of core 0: 10 ms more for each change of the indexes, and an index build makes three.
+#[test]
+fn a_node_alone_fences_a_change_in_the_tick_that_acknowledges_it() {
+    let mut d = LeaseDriver::new(ASK_EVERY);
+    let at = |commit| Some(Group0View { term: 1, leads: true, leader: 1, commit, applied: commit });
+    let mut host = AloneHost { view: at(5), heard: None };
+    // It takes over and grants itself its lease.
+    assert!(d.tick(&mut host, 1, MS, &same).is_empty());
+    assert!(d.tick(&mut host, 1, 2 * MS, &same).is_empty());
+    assert!(d.holds(2 * MS));
+    assert_eq!(d.fenced(), 5);
+    // A change commits and its copy applies it.
+    host.view = at(6);
+    assert!(d.tick(&mut host, 1, 3 * MS, &same).is_empty());
+    assert_eq!(d.fenced(), 6, "the change waits for another tick");
 }

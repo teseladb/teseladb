@@ -408,7 +408,7 @@ impl ServerBackend {
         let body = Box::new(move |_stop: &crate::client_tasks::TaskStop| {
             ServerBackend::new(h, seed).fold_range_for(ask, to);
         });
-        crate::client_tasks::spawn_background(turn % shards, body).is_some()
+        crate::client_tasks::spawn_fold(turn % shards, body).is_some()
     }
 
     /// The ranges of `pending` cut into the pieces the node's reactors fold (012 FR-039): each

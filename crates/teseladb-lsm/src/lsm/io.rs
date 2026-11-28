@@ -23,7 +23,27 @@ pub enum Polled {
     Idle,
 }
 
+/// What a step of background work ran ([`Lsm::last_step`]): whoever times the step can say which
+/// work held its thread when one takes long (004 FR-030).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StepRan {
+    /// A part of a memtable nobody reads was freed.
+    pub bury: bool,
+    /// A flush took a step.
+    pub flush: bool,
+    /// The background job that took a step, by its kind.
+    pub job: Option<&'static str>,
+    /// A flush or a job ended and its outcome was installed.
+    pub install: bool,
+}
+
 impl Lsm {
+    /// What the last [`Lsm::poll_io_step`] ran.
+    #[must_use]
+    pub fn last_step(&self) -> StepRan {
+        self.step_ran
+    }
+
     fn poll_flush(&mut self) -> Polled {
         loop {
             if self.flush_job.is_none() {
@@ -35,6 +55,7 @@ impl Lsm {
                 let numbers = (self.alloc_file(), self.alloc_file(), self.alloc_file());
                 self.flush_job = Some(FlushJob::new(&self.cfg, mem, numbers, self.next_file));
             }
+            self.step_ran.flush = true;
             let job = self.flush_job.as_mut().expect("started");
             let next = job.next(&mut self.manifest);
             let written = job.take_written();
@@ -44,6 +65,7 @@ impl Lsm {
                 Next::More => return Polled::More,
                 Next::Done(o) => {
                     self.flush_job = None;
+                    self.step_ran.install = true;
                     self.install(*o);
                 }
             }
@@ -114,6 +136,14 @@ impl Lsm {
                     }
                 }
             };
+            self.step_ran.job = self.bg_job.as_ref().map(|job| match job {
+                Job::Delete(_) => "delete",
+                Job::Rotate(_) => "rotate",
+                Job::Reset(_) => "reset",
+                Job::Ingest(_) => "ingest",
+                Job::Compact(c) if c.is_export() => "export",
+                Job::Compact(_) => "compact",
+            });
             let written = match self.bg_job.as_mut() {
                 Some(Job::Compact(c)) => c.take_written(),
                 _ => Vec::new(),
@@ -124,6 +154,7 @@ impl Lsm {
                 Next::More => return Polled::More,
                 Next::Done(o) => {
                     self.bg_job = None;
+                    self.step_ran.install = true;
                     self.install(*o);
                 }
             }
@@ -154,6 +185,10 @@ impl Lsm {
     /// As [`Lsm::poll_io`], with at most one step of background work (FR-030): a core asks once
     /// a turn and serves its requests between two steps.
     pub fn poll_io_step(&mut self, now: Nanos) -> Polled {
+        self.step_ran = StepRan {
+            bury: !self.graveyard.is_empty() || !self.tearing.is_empty(),
+            ..StepRan::default()
+        };
         self.bury();
         if let Some(op) = self.reader.pop_op() {
             return Polled::Op(op);

@@ -69,6 +69,21 @@ pub fn core_shares(env: Option<&str>) -> Option<u16> {
     env.and_then(|v| v.trim().parse::<u16>().ok()).filter(|shares| (least..=most).contains(shares))
 }
 
+/// The variable a diagnosis run sets to give the folds of an aggregation's ranges that run as
+/// tasks of the reactors (012 FR-039) a scheduling group of their own with that many shares.
+/// Unset, they run in the background's group. There, with 150 shares against the sessions'
+/// 1,000, the node of the one-node load served 2.1 % more and every operation of few documents
+/// improved, and the mean of the aggregation by a filter went from 13.7 to 24.3 ms (run n10f).
+pub const FOLD_SHARES_ENV: &str = "TESELADB_FOLD_SHARES";
+
+/// The shares of the folds' own scheduling group from the value of [`FOLD_SHARES_ENV`], if it
+/// is a whole number within the engine's bounds; otherwise none, and the folds run in the
+/// background's group.
+#[must_use]
+pub fn fold_shares(env: Option<&str>) -> Option<u16> {
+    core_shares(env)
+}
+
 /// The variable a diagnosis run sets to bound the wait of a background request (012 FR-030), in
 /// microseconds: one that waited that long runs in the turn although messages wait in the
 /// core's mailbox. Unset, a background request runs only with the mailbox empty.
@@ -135,6 +150,28 @@ pub fn huge_pages_off(env: Option<&str>) -> bool {
 fn small_pages_args(off: bool) -> Vec<String> {
     match off {
         true => vec!["--overprovisioned".to_owned(), "--poll-aio".to_owned(), "1".to_owned()],
+        false => Vec::new(),
+    }
+}
+
+/// The variable that makes the engine lock its memory and fault it all in as it starts, with the
+/// value `1`, for a diagnosis run (023 FR-044): no shard then waits for the fault of a page it
+/// takes fresh, nor for the system to compact its memory for a huge page. On the one-node load a
+/// stretch of the LSM's background work held its core for 131 to 524 ms of wall time (runs n9c
+/// and n9) where the stall detector saw no more than 75 ms of CPU (run n7s), and the system
+/// counted 436 to 1,777 compaction stalls a run. Not an option of the node.
+pub const LOCK_MEMORY_ENV: &str = "TESELADB_ENGINE_LOCK_MEMORY";
+
+/// Whether the value `env` of [`LOCK_MEMORY_ENV`] asks the engine to lock its memory.
+#[must_use]
+pub fn locks_memory(env: Option<&str>) -> bool {
+    env.map(str::trim) == Some("1")
+}
+
+/// The engine's option that locks its memory and faults it in as it starts.
+fn lock_memory_args(lock: bool) -> Vec<String> {
+    match lock {
+        true => vec!["--lock-memory".to_owned(), "1".to_owned()],
         false => Vec::new(),
     }
 }
@@ -314,6 +351,8 @@ impl EngineConfig {
         a.extend(stall_report_args(stall_reports_per_minute(reports.as_deref())));
         let huge_pages = std::env::var(HUGE_PAGES_ENV).ok();
         a.extend(small_pages_args(huge_pages_off(huge_pages.as_deref())));
+        let lock = std::env::var(LOCK_MEMORY_ENV).ok();
+        a.extend(lock_memory_args(locks_memory(lock.as_deref())));
         a.extend([
             "--network-stack".to_owned(),
             "posix".to_owned(),
@@ -611,6 +650,16 @@ mod tests {
     }
 
     #[test]
+    fn the_folds_get_their_own_group_only_for_a_diagnosis_and_within_the_engines_bounds() {
+        assert_eq!(fold_shares(None), None);
+        assert_eq!(fold_shares(Some(" 400 ")), Some(400));
+        assert_eq!(fold_shares(Some("1")), Some(1));
+        assert_eq!(fold_shares(Some("0")), None);
+        assert_eq!(fold_shares(Some("1001")), None);
+        assert_eq!(fold_shares(Some("many")), None);
+    }
+
+    #[test]
     fn the_turn_quota_changes_only_for_a_diagnosis_and_within_bounds() {
         assert_eq!(turn_quota(None), TURN_QUOTA);
         assert_eq!(turn_quota(Some(" 200 ")), Duration::from_micros(200));
@@ -633,6 +682,17 @@ mod tests {
         assert!(!serves_background(true, ms(0), Some(ms(1))));
         assert!(serves_background(true, ms(1), Some(ms(1))));
         assert!(serves_background(false, ms(0), Some(ms(1))));
+    }
+
+    #[test]
+    fn the_engine_locks_its_memory_only_for_a_diagnosis() {
+        assert!(!locks_memory(None));
+        assert!(locks_memory(Some(" 1 ")));
+        assert!(!locks_memory(Some("0")) && !locks_memory(Some("")) && !locks_memory(Some("on")));
+        assert_eq!(lock_memory_args(false), Vec::<String>::new());
+        assert_eq!(pair(&lock_memory_args(true), "--lock-memory").as_deref(), Some("1"));
+        // A node that is told nothing leaves the engine's memory as it was.
+        assert!(!EngineConfig::default().args().iter().any(|x| x == "--lock-memory"));
     }
 
     #[test]

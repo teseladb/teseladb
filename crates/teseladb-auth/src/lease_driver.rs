@@ -172,6 +172,11 @@ impl LeaseDriver {
             }
         }
         out.extend(self.answer(host, me, v, now_ns));
+        // What this tick's answers acknowledged counts at once (FR-012): a change that waits for
+        // the fence answers in the step that confirmed it, not one tick of core 0 later.
+        if let Some((table, _)) = &self.table {
+            self.fenced = self.fenced.max(table.fenced(v.commit, now));
+        }
         out
     }
 

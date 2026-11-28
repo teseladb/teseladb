@@ -1130,6 +1130,16 @@ impl NodeLogic {
         // indexes, which they pin without a message (009 FR-021).
         self.publish_catalog();
         self.publish_indexes();
+        // A change that waits for the fence does not wait for the core's tick (013 FR-012): the
+        // node acknowledges its index and the leader's round goes now, with what was published
+        // just above. An index build makes three such changes, and at a tick of 10 ms each
+        // took 16 to 33 ms.
+        if self.catalog.awaits_fence(applied, self.authz.fenced())
+            && let Some((me, _)) = &self.me
+        {
+            let out = self.authz.tick(&mut self.core, *me, self.now);
+            self.outbound.extend(out);
+        }
         self.catalog.poll(applied, self.authz.fenced());
         took(Stage::CoreDataStep, began);
     }

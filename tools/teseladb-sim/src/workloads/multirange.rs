@@ -1181,6 +1181,7 @@ pub(crate) fn record_answer(
         Ok(Reply::Batch(_) | Reply::Pieces(_)) => rec.result = OpResult::Unknown,
         Ok(
             Reply::Intents { .. }
+            | Reply::IntentsApplied { .. }
             | Reply::Record(_)
             | Reply::Changes { .. }
             | Reply::Fenced { .. }

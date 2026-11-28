@@ -610,3 +610,35 @@ fn a_decision_asked_first_refuses_the_one_phase_commit_that_comes_later() {
     assert_eq!(n.txn(decide(2)), Err(RangeError::NoSuchTransaction));
     assert!(base < far());
 }
+
+/// D-192: intents asked settled, with the range's majority, answer that they are applied, and
+/// their transaction commits without asking for them again. Asked without the majority they
+/// answer from the leader's log, as the intents of a statement do (D-160), and so do those not
+/// asked settled, whatever they wait for.
+#[test]
+fn settled_intents_answer_applied_at_the_range_s_majority() {
+    const C: &[u8] = b"\x01c";
+    let mut n = Node::new();
+    let base = n.write(A, b"a0");
+    let settled = |txn, key: &[u8]| TxnOp::PutIntents {
+        txn,
+        read_ts: base,
+        writes: vec![(key.to_vec(), put(b"x"))],
+        settled: true,
+    };
+    // With the majority: applied, and said so.
+    let Ok(Reply::IntentsApplied { ts }) = n.txn(settled(T1, A)) else {
+        panic!("settled intents at the majority did not answer applied")
+    };
+    assert!(ts > base);
+    // The check that would have followed finds them, at their mark.
+    let check = TxnOp::CheckIntents { txn: T1, keys: vec![A.to_vec()] };
+    assert_eq!(n.txn(check), Ok(Reply::Intents { ts }));
+    // Not asked settled: as any intents, also at the majority.
+    assert!(matches!(n.txn(intents(T2, base, &[(B, put(b"y"))])), Ok(Reply::Intents { .. })));
+    // Settled, but answered from the leader's log: nothing says they are applied.
+    let piped = WriteConcern { w: W::Nodes(1), j: false };
+    let (now, wall) = (n.now, n.wall());
+    let id = n.host.txn(&mut n.core, TxnReq { g: G, op: settled(T2, C), wc: piped }, now, wall);
+    assert!(matches!(n.answer(id), Ok(Reply::Intents { .. })));
+}

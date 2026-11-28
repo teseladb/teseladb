@@ -1073,7 +1073,11 @@ impl RangeDocsWorkload {
                 unreachable!("the workload does not scan nor read change streams")
             }
             Ok(
-                Reply::Intents { .. } | Reply::Record(_) | Reply::Fenced { .. } | Reply::Barrier,
+                Reply::Intents { .. }
+                | Reply::IntentsApplied { .. }
+                | Reply::Record(_)
+                | Reply::Fenced { .. }
+                | Reply::Barrier,
             ) => {
                 unreachable!("the workload runs no transactions nor statement barriers")
             }

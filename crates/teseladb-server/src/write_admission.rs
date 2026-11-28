@@ -87,7 +87,7 @@ mod tests {
             .iter()
             .map(|n| (vec![1; 8], IntentOp::Put { value_type: 3, value: vec![0; *n] }))
             .collect();
-        let op = TxnOp::PutIntents { txn: TxnId(1), read_ts: AT, writes };
+        let op = TxnOp::PutIntents { txn: TxnId(1), read_ts: AT, writes, settled: false };
         RemoteReq::Txn { op, deadline: None }
     }
 
