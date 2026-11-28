@@ -16,7 +16,7 @@ use crate::sst::reader::Table;
 use crate::version::Version;
 
 /// Nodes and values of flushed memtables [`Lsm::bury`] frees per call. With 4,096 a call held its
-/// shard for 2 ms or more 41 times in 300 s of the one-node load, 5.7 ms each (run n5s): what a
+/// shard for 2 ms or more 54 times in 300 s of the one-node load, 5.7 ms each (run n5s): what a
 /// value's memory costs to give back varies with what the allocator does with it.
 pub(crate) const BURY_BUDGET: usize = 1024;
 

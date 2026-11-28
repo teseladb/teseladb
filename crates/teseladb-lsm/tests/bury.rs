@@ -42,6 +42,6 @@ fn a_flushed_memtable_is_freed_in_steps_once_no_view_holds_it() {
         assert!(steps < 1000, "the teardown never ended");
     }
     // A step frees a thousand nodes and values at most: one of four thousand held its shard for
-    // 2 ms or more 41 times in 300 s of the one-node load (run n5s).
+    // 2 ms or more 54 times in 300 s of the one-node load (run n5s).
     assert!(steps >= 40, "{steps} steps for {KEYS} keys");
 }
