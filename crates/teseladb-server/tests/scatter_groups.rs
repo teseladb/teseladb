@@ -387,6 +387,43 @@ fn an_aggregation_with_a_filter_folds_its_ranges_on_the_fold_threads() {
     node.stop();
 }
 
+/// 012 FR-039: on a node told to fold in pieces, the ranges of an aggregation with a filter are
+/// folded as tasks of its reactors, from the views their cores published, and no range folds
+/// on its own core's turn. The answer is the one read in one place.
+#[test]
+fn an_aggregation_with_a_filter_folds_its_ranges_in_pieces_on_the_reactors() {
+    let config = NodeConfig {
+        cores: Some(4),
+        fold_threads: Some(0),
+        fold_pieces: Some(8),
+        ..common::config(Vec::new())
+    };
+    let node = Node::start(config, DiskPlace::Memory, None).unwrap();
+    assert!(node.wait_ready(READY));
+    let mut c = Client::new(&node);
+    assert!(ok(&c.run("app", Document::new().with("create", "c"))));
+    for at in (0..DOCS).step_by(500) {
+        let insert = Document::new().with("insert", "c").with("documents", docs(at..at + 500));
+        assert!(ok(&c.run("app", insert)));
+    }
+    let matches = Document::new().with("$match", Document::new().with("v", op("$gte", 9_000)));
+    let pipeline = vec![matches, totals()];
+    let one_place = aggregate(&mut c, &pipeline, true);
+    let Some(Value::Document(d)) = one_place.first() else { panic!("{one_place:?}") };
+    let want: i32 = (900..DOCS).map(|i| i * 10).sum();
+    assert_eq!(d.get("s"), Some(&Value::Int32(want)));
+    // The partitions of a new collection may still be on their way to their cores: a run a
+    // view does not serve goes to the cores, and the next one tries again.
+    until("a run folded on the reactors alone", || {
+        let (before, pooled) = (scattered_groups(), scattered_parts_pool());
+        let on_cores = teseladb_stages::count(Stage::FoldRangeCore);
+        assert_eq!(aggregate(&mut c, &pipeline, false), one_place);
+        let folded = scattered_groups() > before && scattered_parts_pool() > pooled;
+        (folded && teseladb_stages::count(Stage::FoldRangeCore) == on_cores).then_some(())
+    });
+    node.stop();
+}
+
 /// 012 FR-037: on a node with fold threads the span of an index scan's keys (010 FR-034) is
 /// still folded on its core, where it runs among the document operations: no part of the run
 /// goes to a fold thread, behind the whole ranges of other aggregations.

@@ -117,6 +117,7 @@ fn cores_with_ops(
         origin: std::time::Instant::now(),
         data_dir: None,
         folds: None,
+        fold_pieces: 0,
     }
 }
 

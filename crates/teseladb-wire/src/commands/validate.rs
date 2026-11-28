@@ -333,7 +333,13 @@ fn indexes<B: Backend + ?Sized>(
             .map_err(crate::error::internal)?
             .is_none();
         let held_only = match text {
-            true => Some(held(backend, c, e.id)?.len() as u64),
+            true => {
+                let mut entries = 0u64;
+                for number in super::crud::partitions_of(c)?.numbers() {
+                    entries += held(backend, (c.tenant, number), e.id)?.len() as u64;
+                }
+                Some(entries)
+            }
             false => None,
         };
         out.push(Checked { id: e.id, name: e.name, spec, multikey, held_only });
@@ -391,15 +397,20 @@ fn rows<B: Backend + ?Sized>(
     }
 }
 
-/// The entries index `id` of `c` holds.
+/// The entries index `id` holds under collection number `number` of `tenant`.
 fn held<B: Backend + ?Sized>(
     backend: &mut B,
-    c: &CollectionEntry,
+    (tenant, number): (u32, u32),
     id: u32,
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CommandError> {
-    let start = KeyBuilder::index_prefix(c.tenant, c.id, id);
-    let end = KeyBuilder::index_prefix(c.tenant, c.id, id + 1);
+    let start = KeyBuilder::index_prefix(tenant, number, id);
+    let end = KeyBuilder::index_prefix(tenant, number, id + 1);
     rows(backend, start.as_bytes(), end.as_bytes())
+}
+
+/// The collection number of a key of the data space (`01 · tenant · number`).
+fn number_of(key: &[u8]) -> Option<u32> {
+    key.get(5..9).and_then(|n| n.try_into().ok()).map(u32::from_be_bytes)
 }
 
 /// The verification of the indexes of `c` but the one its documents are.
@@ -452,29 +463,50 @@ fn verify<B: Backend + ?Sized>(
         }
         let collation = collation_of(spec)?;
         let collator = collation.as_ref().map(|c| c as &dyn teseladb_bson::Collator);
-        let set = IndexSet {
-            tenant: c.tenant,
-            collection: c.id,
-            partitions: teseladb_keys::partition::Partitions::single(c.id),
-            indexes: vec![(index.id, def)],
+        // Where the writes of a document put its entries (D-186): those of a unique index whole
+        // under the collection's first number, any other under the number of the document's
+        // own key. Each number is verified with its documents and the entries it holds.
+        let numbers: Vec<u32> = match def.unique {
+            true => vec![c.id],
+            false => super::crud::partitions_of(c)?.numbers().collect(),
         };
-        let versions = docs
-            .iter()
-            .zip(&pks)
-            .map(|((_, doc), pk)| Ok(Version { doc: RawDoc::from_bytes(doc)?, pk }))
-            .collect::<Result<Vec<_>, CommandError>>()?;
-        let entries = held(backend, c, index.id)?
-            .into_iter()
-            .map(|(k, v)| (Key::from_stored(k), v))
-            .collect::<Vec<_>>();
-        let one = verify_range(&set, versions, entries, &paths, collator).map_err(|e| {
-            let doc = docs.first().and_then(|(_, d)| RawDoc::from_bytes(d).ok());
-            match doc {
-                Some(d) => keygen_error(&e, d),
-                None => CommandError::new(INTERNAL_ERROR, "an index refuses a document"),
+        let unique = def.unique;
+        for number in numbers {
+            let set = IndexSet {
+                tenant: c.tenant,
+                collection: number,
+                partitions: teseladb_keys::partition::Partitions::single(number),
+                indexes: vec![(index.id, def.clone())],
+            };
+            let versions = docs
+                .iter()
+                .zip(&pks)
+                .filter(|((key, _), _)| unique || number_of(key) == Some(number))
+                .map(|((_, doc), pk)| Ok(Version { doc: RawDoc::from_bytes(doc)?, pk }))
+                .collect::<Result<Vec<_>, CommandError>>()?;
+            let entries = held(backend, (c.tenant, number), index.id)?
+                .into_iter()
+                .map(|(k, v)| (Key::from_stored(k), v))
+                .collect::<Vec<_>>();
+            let one = verify_range(&set, versions, entries, &paths, collator).map_err(|e| {
+                let doc = docs.first().and_then(|(_, d)| RawDoc::from_bytes(d).ok());
+                match doc {
+                    Some(d) => keygen_error(&e, d),
+                    None => CommandError::new(INTERNAL_ERROR, "an index refuses a document"),
+                }
+            })?;
+            for (id, found) in one.indexes {
+                let all = report.indexes.entry(id).or_default();
+                all.entries += found.entries;
+                all.missing.extend(found.missing);
+                all.extra.extend(found.extra);
+                for path in found.missing_multikey_paths {
+                    if !all.missing_multikey_paths.contains(&path) {
+                        all.missing_multikey_paths.push(path);
+                    }
+                }
             }
-        })?;
-        report.indexes.extend(one.indexes);
+        }
     }
     Ok((report, ids))
 }

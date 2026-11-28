@@ -58,6 +58,30 @@ impl Version {
         self.levels.iter().flatten()
     }
 
+    /// Up to `pieces - 1` logical keys inside `(start, end)`, in order, that cut the interval into
+    /// pieces of about as many data blocks of the file that has the most of them there (012
+    /// FR-039): where a scan of the interval may be shared among several readers. None when
+    /// that file has fewer blocks there than pieces. A cut is the first key after the last one
+    /// of a block, so every version of a key stays in one piece.
+    pub(crate) fn cuts(&self, start: &[u8], end: &[u8], pieces: usize) -> Vec<Vec<u8>> {
+        let widest = self
+            .tables()
+            .map(|t| (t.blocks_over(start, end), t))
+            .max_by_key(|(blocks, _)| blocks.len())
+            .filter(|(blocks, _)| pieces > 1 && blocks.len() >= pieces);
+        let Some((blocks, t)) = widest else { return Vec::new() };
+        let mut cuts: Vec<Vec<u8>> = Vec::with_capacity(pieces - 1);
+        for i in 1..pieces {
+            let last = t.block_span(blocks.start + i * blocks.len() / pieces).0;
+            let cut = [last, &[0]].concat();
+            let inside = start < cut.as_slice() && cut.as_slice() < end;
+            if inside && cuts.last().is_none_or(|c| *c < cut) {
+                cuts.push(cut);
+            }
+        }
+        cuts
+    }
+
     /// Every file with its history file right after it (FR-031), in order of precedence: what a
     /// read of every version, a compaction or a count of bytes walks.
     pub(crate) fn files(&self) -> impl Iterator<Item = &Arc<Table>> {

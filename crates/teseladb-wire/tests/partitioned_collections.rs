@@ -462,3 +462,20 @@ fn an_index_built_over_four_partitions_keeps_each_entry_with_its_document() {
     assert_eq!(placed.1, placed.0, "the entries of the built index by partition");
     assert_eq!(entries_of(&m, built), placed.0, "after the update");
 }
+
+#[test]
+fn validate_finds_nothing_wrong_in_a_collection_over_four_partitions() {
+    // The entries of an index are in each document's partition (D-186): `validate` reads them
+    // there and expects them there, for the index the collection was made with and for one
+    // built afterwards.
+    let mut m = Mem::new();
+    fill(&mut m, "spread", 4);
+    let index = d(&[("key", d(&[("g", 1.into())])), ("name", s("g_1"))]);
+    let cmd = doc(&[("createIndexes", s("spread")), ("indexes", Value::Array(vec![index]))]);
+    let r = guarded(&mut m, cmd);
+    assert_eq!(field(&r, "ok"), &Value::Double(1.0), "{r:?}");
+    let r = guarded(&mut m, doc(&[("validate", s("spread"))]));
+    assert_eq!(field(&r, "ok"), &Value::Double(1.0), "{r:?}");
+    assert_eq!(field(&r, "valid"), &Value::from(true), "{r:?}");
+    assert_eq!(field(&r, "nrecords"), &Value::Int32(3000), "{r:?}");
+}

@@ -14,7 +14,7 @@ use teseladb_hlc::{Hlc, from_timestamp};
 use teseladb_range::host::RangeError;
 use teseladb_wire::commands::txn::{
     KILL_CURSORS_FIRST, NOT_SUPPORTED_IN_TRANSACTION, READ_CONCERN_LEVEL_IN_TRANSACTION, fields,
-    resolve_queued, run_in_txn, tick_idle,
+    none_unresolved, resolve_queued, run_in_txn, tick_idle, unresolved_in,
 };
 use teseladb_wire::commands::txn_ddl::{
     SCRATCH_PREFIX, TIMESERIES_IN_TRANSACTION, VIEW_IN_TRANSACTION, is_scratch,
@@ -727,8 +727,16 @@ fn a_commit_answers_before_its_intents_are_resolved() {
     assert!(matches!(&r, Action::Reply(d) if ok(d)), "{r:?}");
     assert_eq!(lock(&shared).txn_resolving.len(), 1);
     assert_eq!(m.intents.len(), 1, "unresolved when the answer goes");
+    // The ranges that hold its intents are noted for the counts until then (007 FR-039).
+    let held: Vec<_> = lock(&shared).txn_unresolved.values().flatten().copied().collect();
+    assert_eq!(held.len(), 1, "the range of its one intent");
+    assert!(!none_unresolved(&shared));
+    assert!(unresolved_in(&shared, held.clone()));
     resolve_queued(&mut m, &shared);
     assert!(lock(&shared).txn_resolving.is_empty());
+    assert!(lock(&shared).txn_unresolved.is_empty());
+    assert!(none_unresolved(&shared));
+    assert!(!unresolved_in(&shared, held));
     m.shared = shared;
     assert!(m.intents.is_empty());
     assert_eq!(found(&run(&mut m, DB, find())), 1);

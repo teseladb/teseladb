@@ -1057,6 +1057,19 @@ impl RangeView {
         Newest::Versions(versions)
     }
 
+    /// The keys that cut `[from, stop)`, a span of the range's keys, into up to `pieces` pieces of
+    /// about as many data blocks, in order, from the LSM version its core published last (012
+    /// FR-039): the pieces of a fold of the span. None for a span the range does not hold, or
+    /// one without blocks enough.
+    #[must_use]
+    pub fn cuts(&self, from: &[u8], stop: &[u8], pieces: usize) -> Vec<Vec<u8>> {
+        let held = self.start.as_slice() <= from && from < stop && stop <= self.end.as_slice();
+        match held {
+            true => self.lsm.view().cuts(from, stop, pieces),
+            false => Vec::new(),
+        }
+    }
+
     /// The live documents of collection `coll` in the range, read as [`RangeView::read`] reads a
     /// key (the counts are those of the state the view's LSM version holds), with the wall clock
     /// and the monotonic time of `clocks` (H-004 of the native tests), and the key the range ends

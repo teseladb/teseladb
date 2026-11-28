@@ -349,6 +349,29 @@ impl ServerBackend {
         Some(signal)
     }
 
+    /// Whether a range of `[start, end)` holds intents of a transaction of this node that
+    /// answered its commit or abort and is not resolved yet (007 FR-039, T096): the counts of
+    /// such a range are short of what the transaction committed, as the resolution carries the
+    /// change. A node without such transactions, the usual case, looks at no route.
+    pub(super) fn unresolved_over(&self, start: &[u8], end: &[u8]) -> bool {
+        use teseladb_wire::commands::txn::{none_unresolved, unresolved_in};
+        if none_unresolved(&self.h.sessions) {
+            return false;
+        }
+        let mut ranges = Vec::new();
+        let mut from = start.to_vec();
+        while from.as_slice() < end {
+            // A key without a route: its count goes to the cores, which say.
+            let Some(e) = self.h.routes.lookup(&from) else { break };
+            ranges.push(e.group);
+            if e.end.is_empty() || e.end.as_slice() >= end {
+                break;
+            }
+            from = e.end;
+        }
+        unresolved_in(&self.h.sessions, ranges)
+    }
+
     fn view_for_scan(&mut self, core: usize, g: GroupId) -> Option<(Arc<RangeView>, Begun)> {
         let views = &self.h.views;
         let look = || unviewed(views.get(core).and_then(|v| v.get(g)));

@@ -27,6 +27,18 @@ use crate::backend::{NodeHandle, ServerBackend};
 /// and an aggregation by a filter took 12.2 ms where it took 10.7.
 pub const FOLD_THREADS_ENV: &str = "TESELADB_FOLD_THREADS";
 
+/// The variable that says in how many pieces the ranges of an aggregation with a filter are
+/// folded as tasks of the node's reactors, each reading its range's published view (012 FR-039),
+/// for a diagnosis run. Without it each range folds on its core.
+pub const FOLD_PIECES_ENV: &str = "TESELADB_FOLD_PIECES";
+
+/// The pieces of an aggregation's ranges: none, or the whole number up to [`MOST_FOLD_THREADS`]
+/// that `env`, the value of [`FOLD_PIECES_ENV`], gives.
+#[must_use]
+pub fn fold_pieces(env: Option<&str>) -> usize {
+    fold_threads(env)
+}
+
 /// The most fold threads [`FOLD_THREADS_ENV`] may ask for.
 const MOST_FOLD_THREADS: usize = 64;
 
@@ -149,5 +161,12 @@ mod tests {
         for bad in ["x", "-1", "65", ""] {
             assert_eq!(fold_threads(Some(bad)), 0, "{bad}");
         }
+    }
+
+    #[test]
+    fn the_ranges_of_an_aggregation_fold_on_their_cores_unless_a_run_says_in_how_many_pieces() {
+        assert_eq!(fold_pieces(None), 0);
+        assert_eq!(fold_pieces(Some("8")), 8);
+        assert_eq!(fold_pieces(Some("65")), 0);
     }
 }

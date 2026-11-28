@@ -4,6 +4,11 @@
 //! Once it recounted, its counts are exact and name the collection no more: a count that took
 //! them gave 199, 300 and 298 of 400 documents for some milliseconds, up to a second after the
 //! collection was made, while a `find` gave them all.
+//!
+//! And the count right after an insert whose documents fall in several partitions, a transaction
+//! between ranges (T096): its client is answered at the commit and each range takes the change of
+//! its counts when the intents are resolved, so the same session's count gave 300 of 400 and took
+//! 1 to 2.5 ms to give them all.
 #![cfg(target_os = "linux")]
 
 mod common;
@@ -20,6 +25,9 @@ const DOCS: i32 = 400;
 /// How long the counts are asked for after the documents are written: the partitions of a new
 /// collection reached their cores within a second or so.
 const WATCHED: Duration = Duration::from_secs(2);
+/// Documents of each insert of the count after a transaction: enough to fall in several
+/// partitions, and few enough that the collection gives many inserts to count after.
+const BATCH: i32 = 10;
 
 fn count(c: &mut Client) -> Option<i32> {
     let r = c.run(DB, Document::new().with("count", "c"));
@@ -59,5 +67,32 @@ fn a_count_leaves_no_partition_out_while_the_partitions_go_to_their_cores() {
         std::thread::sleep(Duration::from_millis(1));
     }
     assert!(short.is_empty(), "counts short of {DOCS} documents: {short:?}");
+    node.stop();
+}
+
+#[test]
+fn the_first_count_after_an_insert_across_partitions_gives_all_it_wrote() {
+    let config = NodeConfig { cores: Some(4), ..config(Vec::new()) };
+    let node = Node::start(config, DiskPlace::Memory, None).unwrap();
+    assert!(node.wait_ready(READY));
+    let mut c = Client::new(&node);
+    let r = c.run(DB, Document::new().with("create", "c"));
+    assert!(ok(&r), "{r:?}");
+    // The partitions of a new collection reach their cores first: what is left is the count
+    // right after the session's own transaction.
+    std::thread::sleep(Duration::from_secs(3));
+    let mut short = Vec::new();
+    for round in 0..DOCS / BATCH {
+        // Ordered, the default: one write of documents in several ranges.
+        let (at, to) = (round * BATCH, (round + 1) * BATCH);
+        let insert = Document::new().with("insert", "c").with("documents", docs(at..to));
+        let r = c.run(DB, insert);
+        assert!(ok(&r), "{r:?}");
+        let n = count(&mut c);
+        if n != Some(to) {
+            short.push((to, n));
+        }
+    }
+    assert!(short.is_empty(), "counts short of what was written (written, counted): {short:?}");
     node.stop();
 }

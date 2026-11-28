@@ -142,6 +142,9 @@ pub struct NodeHandle {
     /// The node's fold threads (012 FR-037), where the ranges it leads are folded for the
     /// aggregations away from their cores; `None` for a node without them.
     pub folds: Option<Arc<crate::fold_pool::FoldPool>>,
+    /// In how many pieces the ranges of an aggregation are folded as tasks of the node's
+    /// reactors (012 FR-039); 0: each range on its core.
+    pub fold_pieces: usize,
 }
 
 /// The [`Backend`] of one client worker.
@@ -2141,6 +2144,12 @@ impl Backend for ServerBackend {
         let start = docs.as_bytes().to_vec();
         let end = teseladb_keys::space::KeyBuilder::index_prefix(tenant, collection, 1);
         let end = end.as_bytes().to_vec();
+        // A range that holds intents of a transaction that answered and is not resolved yet
+        // counts its documents short of them: the documents are read, which sees each intent
+        // by its transaction's record (007 FR-039).
+        if self.unresolved_over(&start, &end) {
+            return Ok(None);
+        }
         if let Some(n) = self.count_outside((tenant, collection), (&start, &end)) {
             return Ok(Some(n));
         }
@@ -2180,7 +2189,7 @@ impl Backend for ServerBackend {
         // leader's counts and their bytes (007 FR-039). A range that cannot say, or a node of the
         // version before that does not read the request, sends `collStats` to the documents.
         let primary = self.read_pref.as_ref().is_none_or(|p| p.mode == Mode::Primary);
-        if self.read_mark.is_some() || !primary {
+        if self.read_mark.is_some() || !primary || self.unresolved_over(start, end) {
             return Ok(None);
         }
         let mut total = (0u64, 0u64, 0u64);
