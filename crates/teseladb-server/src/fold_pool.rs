@@ -32,6 +32,20 @@ pub const FOLD_THREADS_ENV: &str = "TESELADB_FOLD_THREADS";
 /// for a diagnosis run. Without it each range folds on its core.
 pub const FOLD_PIECES_ENV: &str = "TESELADB_FOLD_PIECES";
 
+/// The variable that sends the spans of an index scan's documents (010 FR-034) to the reactors
+/// too, with the value `1`, on a node that folds in pieces, for a diagnosis run. Without it a
+/// span stays whole on its core, with the document operations. With a collection over two
+/// partitions a core took 2.3 ms for each span, and 6.9 ms with one, where it takes 0.4 ms with
+/// eight (runs n10p2, n10p1 and n10c), and the core's other requests waited behind it.
+pub const FOLD_SPANS_ENV: &str = "TESELADB_FOLD_SPANS";
+
+/// Whether `env`, the value of [`FOLD_SPANS_ENV`], sends the spans of an index scan to the
+/// reactors.
+#[must_use]
+pub fn fold_spans(env: Option<&str>) -> bool {
+    env.map(str::trim) == Some("1")
+}
+
 /// The pieces of an aggregation's ranges: none, or the whole number up to [`MOST_FOLD_THREADS`]
 /// that `env`, the value of [`FOLD_PIECES_ENV`], gives.
 #[must_use]
@@ -165,6 +179,8 @@ mod tests {
 
     #[test]
     fn the_ranges_of_an_aggregation_fold_on_their_cores_unless_a_run_says_in_how_many_pieces() {
+        assert!(!fold_spans(None) && !fold_spans(Some("0")) && !fold_spans(Some("")));
+        assert!(fold_spans(Some(" 1 ")));
         assert_eq!(fold_pieces(None), 0);
         assert_eq!(fold_pieces(Some("8")), 8);
         assert_eq!(fold_pieces(Some("65")), 0);

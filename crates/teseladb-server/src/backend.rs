@@ -145,6 +145,9 @@ pub struct NodeHandle {
     /// In how many pieces the ranges of an aggregation are folded as tasks of the node's
     /// reactors (012 FR-039); 0: each range on its core.
     pub fold_pieces: usize,
+    /// Whether the spans of an index scan's documents fold on the reactors too, on a node that
+    /// folds in pieces ([`crate::fold_pool::FOLD_SPANS_ENV`]).
+    pub fold_spans: bool,
 }
 
 /// The [`Backend`] of one client worker.

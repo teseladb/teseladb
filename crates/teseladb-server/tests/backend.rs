@@ -118,6 +118,7 @@ fn cores_with_ops(
         data_dir: None,
         folds: None,
         fold_pieces: 0,
+        fold_spans: false,
     }
 }
 
