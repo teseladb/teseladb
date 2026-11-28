@@ -69,6 +69,21 @@ pub fn core_shares(env: Option<&str>) -> Option<u16> {
     env.and_then(|v| v.trim().parse::<u16>().ok()).filter(|shares| (least..=most).contains(shares))
 }
 
+/// The variable a diagnosis run sets to give the folds of an aggregation's ranges that run as
+/// tasks of the reactors (012 FR-039) a scheduling group of their own with that many shares.
+/// Unset, they run in the background's group. There, with 150 shares against the sessions'
+/// 1,000, the node of the one-node load served 2.1 % more and every operation of few documents
+/// improved, and the mean of the aggregation by a filter went from 13.7 to 24.3 ms (run n10f).
+pub const FOLD_SHARES_ENV: &str = "TESELADB_FOLD_SHARES";
+
+/// The shares of the folds' own scheduling group from the value of [`FOLD_SHARES_ENV`], if it
+/// is a whole number within the engine's bounds; otherwise none, and the folds run in the
+/// background's group.
+#[must_use]
+pub fn fold_shares(env: Option<&str>) -> Option<u16> {
+    core_shares(env)
+}
+
 /// The variable a diagnosis run sets to bound the wait of a background request (012 FR-030), in
 /// microseconds: one that waited that long runs in the turn although messages wait in the
 /// core's mailbox. Unset, a background request runs only with the mailbox empty.
@@ -608,6 +623,16 @@ mod tests {
         assert_eq!(core_shares(Some("0")), None);
         assert_eq!(core_shares(Some("1001")), None);
         assert_eq!(core_shares(Some("x")), None);
+    }
+
+    #[test]
+    fn the_folds_get_their_own_group_only_for_a_diagnosis_and_within_the_engines_bounds() {
+        assert_eq!(fold_shares(None), None);
+        assert_eq!(fold_shares(Some(" 400 ")), Some(400));
+        assert_eq!(fold_shares(Some("1")), Some(1));
+        assert_eq!(fold_shares(Some("0")), None);
+        assert_eq!(fold_shares(Some("1001")), None);
+        assert_eq!(fold_shares(Some("many")), None);
     }
 
     #[test]

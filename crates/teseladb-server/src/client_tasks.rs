@@ -154,6 +154,21 @@ pub(crate) fn on_thread(body: Box<dyn FnOnce(&TaskStop) + Send>) -> Task {
 /// shard's CPU and disk only in the background's share, behind the clients' commands. `None` when
 /// no engine runs.
 pub fn spawn_background(shard: u32, body: Box<dyn FnOnce(&TaskStop) + Send>) -> Option<Task> {
+    spawn_in(shard, |groups| groups.of(IoClass::Background), body)
+}
+
+/// As [`spawn_background`], in the scheduling group of the folds (012 FR-039): the background's,
+/// or the folds' own when a diagnosis run gives it shares.
+pub fn spawn_fold(shard: u32, body: Box<dyn FnOnce(&TaskStop) + Send>) -> Option<Task> {
+    spawn_in(shard, IoGroups::fold, body)
+}
+
+/// Runs `body` in an engine thread of `shard`, in the group `pick` takes of the engine's.
+fn spawn_in(
+    shard: u32,
+    pick: fn(&IoGroups) -> SchedulingGroup,
+    body: Box<dyn FnOnce(&TaskStop) + Send>,
+) -> Option<Task> {
     let (task, guard) = Task::new();
     let s = task.handle();
     let posted = teseladb_io::engine::wait::post(
@@ -165,7 +180,7 @@ pub fn spawn_background(shard: u32, body: Box<dyn FnOnce(&TaskStop) + Send>) -> 
             });
             run_in_background(
                 IoGroups::get_or_create()
-                    .then(move |groups: IoGroups| in_group(groups.of(IoClass::Background), job)),
+                    .then(move |groups: IoGroups| in_group(pick(&groups), job)),
             );
         }),
     );

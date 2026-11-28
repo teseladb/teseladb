@@ -45,6 +45,10 @@ pub struct IoGroups {
     /// The cores' loops: the default group, or their own in a diagnosis run
     /// ([`crate::engine::options::CORE_SHARES_ENV`]).
     core: SchedulingGroup,
+    /// The folds of an aggregation's ranges as tasks of the reactors (012 FR-039): the
+    /// background's group, or their own in a diagnosis run
+    /// ([`crate::engine::options::FOLD_SHARES_ENV`]).
+    fold: SchedulingGroup,
 }
 
 /// The shard that makes the groups, so that callers on several shards share one creation.
@@ -101,6 +105,12 @@ impl IoGroups {
     pub fn core(&self) -> SchedulingGroup {
         self.core
     }
+
+    /// The scheduling group of the folds that run as tasks of the reactors.
+    #[must_use]
+    pub fn fold(&self) -> SchedulingGroup {
+        self.fold
+    }
 }
 
 /// Keeps `g` on the calling shard until its reactor goes: an engine run again on the same thread
@@ -140,7 +150,7 @@ fn create_once() -> Future<IoGroups> {
     drop(create().then_wrapped(|done: Future<IoGroups>| {
         let g = done.get().unwrap_or_else(|_| {
             let d = default_scheduling_group();
-            IoGroups { log: d, data: d, background: d, core: d }
+            IoGroups { log: d, data: d, background: d, core: d, fold: d }
         });
         let ended = CREATION.with(|c| std::mem::replace(&mut *c.borrow_mut(), Creation::Made(g)));
         if let Creation::Making(mut promise) = ended {
@@ -165,7 +175,14 @@ fn create() -> Future<IoGroups> {
                     None => make_ready_future(default_scheduling_group()),
                 };
                 core.then(move |core: SchedulingGroup| {
-                    Ok::<_, ExceptionPtr>(IoGroups { log, data, background, core })
+                    let asked = std::env::var(crate::engine::options::FOLD_SHARES_ENV).ok();
+                    let fold = match crate::engine::options::fold_shares(asked.as_deref()) {
+                        Some(shares) => make("fold", f32::from(shares)),
+                        None => make_ready_future(background),
+                    };
+                    fold.then(move |fold: SchedulingGroup| {
+                        Ok::<_, ExceptionPtr>(IoGroups { log, data, background, core, fold })
+                    })
                 })
             })
         })
