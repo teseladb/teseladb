@@ -301,6 +301,19 @@ impl Inner {
         let h = file.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (block as u64);
         (h as usize) % self.cache.len()
     }
+
+    /// What a reader of another thread finds in slot `slot` of `file`, looking again while
+    /// somebody else has the slot's shard (FR-050). `None` when the shard stayed taken past
+    /// its looks, which counts among the readers' lookups that found it so
+    /// ([`shared_cache_busy`]); the reader then reads the block from its file.
+    fn look(&self, file: u64, slot: u32) -> Option<Option<Bytes>> {
+        let shard = self.shard(file, slot as usize);
+        let found = shard.try_with_looks(BUSY_LOOKS, |c| c.get(file, slot), std::hint::spin_loop);
+        if found.is_none() {
+            BUSY_FOR_READERS.fetch_add(1, Ordering::Relaxed);
+        }
+        found
+    }
 }
 
 /// Lookups of the shared cache that found their shard held by another thread and took the
@@ -335,15 +348,7 @@ impl Source<'_> {
     /// The payload of slot `slot` of `table` from the shared cache, or `None` after naming the
     /// read it needs (the first miss of the attempt).
     fn payload(&mut self, table: &Arc<Table>, slot: usize) -> Option<Bytes> {
-        let cached = self.inner.shard(table.number, slot).try_with_looks(
-            BUSY_LOOKS,
-            |c| c.get(table.number, slot as u32),
-            std::hint::spin_loop,
-        );
-        if cached.is_none() {
-            BUSY_FOR_READERS.fetch_add(1, Ordering::Relaxed);
-        }
-        if let Some(Some(payload)) = cached {
+        if let Some(Some(payload)) = self.inner.look(table.number, slot as u32) {
             return Some(payload);
         }
         if let Some(payload) = self.unpack_written(table, slot) {
@@ -367,12 +372,12 @@ impl Source<'_> {
     /// The payload of slot `slot` of `table` from the block its file's writer left in the shared
     /// cache (FR-048): unpacked by this reader, and kept ready for the next ones in place of
     /// what the writer left. `None` when the cache has no such block, when another thread holds
-    /// its shard, and for a block that does not check, which the read of the disk then reports.
+    /// its shard past the reader's looks ([`Inner::look`]), and for a block that does not check,
+    /// which the read of the disk then reports.
     fn unpack_written(&self, table: &Arc<Table>, slot: usize) -> Option<Bytes> {
         let block = u32::try_from(slot).ok().filter(|b| *b < WRITTEN_SLOT)?;
         let (file, at) = (table.number, WRITTEN_SLOT + block);
-        let written =
-            self.inner.shard(file, at as usize).try_with(|c| c.get(file, at)).flatten()?;
+        let written = self.inner.look(file, at).flatten()?;
         let payload = table.unpacked(written).ok()?;
         self.inner.shard(file, slot).with_waiting(|c| c.insert(file, block, payload.clone()));
         self.inner.shard(file, at as usize).with_waiting(|c| c.drop_blocks(file, [at]));
@@ -544,6 +549,38 @@ impl SharedScan {
             Step::Done => SharedStep::Done,
             Step::Miss(_) => SharedStep::Need(s.need.expect("a miss names its block")),
             Step::Failed(e) => SharedStep::Failed(e),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FILE: u64 = 7;
+
+    fn lsm() -> SharedLsm {
+        SharedLsm::new(Arc::new(Version::empty(7)), 1 << 20, PathBuf::from("unused"))
+    }
+
+    /// FR-050: a reader's lookup of a block as its writer left it looks again at a shard taken
+    /// and counts when it gives up, as its lookup of a ready block does. It gave the block as
+    /// missing at the first look, uncounted: in the run with the folds in pieces 25,855 blocks
+    /// read from their files were not explained by the lookups counted.
+    #[test]
+    fn a_reader_s_lookup_counts_a_shard_taken_past_its_looks_for_either_kind_of_block() {
+        let lsm = lsm();
+        let inner = &lsm.inner;
+        for slot in [3, WRITTEN_SLOT + 3] {
+            inner.shard(FILE, slot as usize).with_waiting(|c| {
+                c.insert(FILE, slot, Bytes::from_vec(vec![1; 8]));
+            });
+            assert_eq!(inner.look(FILE, slot).flatten().map(|b| b.len()), Some(8));
+            let (before, _) = shared_cache_busy();
+            // The shard is this thread's while it looks: every look finds it taken.
+            let found = inner.shard(FILE, slot as usize).with_waiting(|_| inner.look(FILE, slot));
+            assert!(found.is_none(), "slot {slot}");
+            assert_eq!(shared_cache_busy().0 - before, 1, "slot {slot}");
         }
     }
 }
