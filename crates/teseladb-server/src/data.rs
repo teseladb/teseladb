@@ -716,6 +716,12 @@ impl DataCore {
         }
     }
 
+    /// Leaves the flushes and compactions of the core's LSM for a later turn while `hold` (012
+    /// FR-030): the core has messages to take first.
+    pub fn hold_background(&mut self, hold: bool) {
+        self.lsm.borrow_mut().hold_background(hold);
+    }
+
     /// Whether the LSM has background work that waits for no disk operation (004 FR-030): the
     /// core's loop comes back to [`DataCore::poll_io`] without sleeping, and serves what
     /// arrived meanwhile between two steps of that work.
@@ -2109,12 +2115,12 @@ impl DataCore {
         now: Nanos,
     ) -> Option<(IoOp, IoOwner, IoClass)> {
         let began = std::time::Instant::now();
-        let (polled, done, ran) = {
+        let (polled, done, ran, held) = {
             let mut lsm = self.lsm.borrow_mut();
             // One step of its background work a turn (004 FR-030).
             let polled = lsm.poll_io_step(now);
             // A job that ended inside `poll_io_step` (an export) is only told here.
-            (polled, lsm.take_completions(), lsm.last_step())
+            (polled, lsm.take_completions(), lsm.last_step(), lsm.held_background())
         };
         let stepped = began.elapsed();
         self.lsm_done(core, done, now);
@@ -2124,7 +2130,8 @@ impl DataCore {
             crate::log::defer(line);
         }
         self.tell_failure();
-        self.lsm_more = matches!(polled, Polled::More);
+        // Work left behind the core's messages is come back for as work that goes on (012 FR-030).
+        self.lsm_more = matches!(polled, Polled::More) || held;
         if let Polled::Op(op) = polled {
             let class = if self.lsm.borrow().is_background(&op) {
                 IoClass::Background

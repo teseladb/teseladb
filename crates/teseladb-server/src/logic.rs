@@ -1931,6 +1931,12 @@ impl CoreLogic for NodeLogic {
         took(Stage::CoreTick, began);
     }
 
+    fn hold_background(&mut self, hold: bool) {
+        if let Some(data) = &mut self.data {
+            data.hold_background(hold);
+        }
+    }
+
     fn poll_io(&mut self, now: Nanos) -> Option<(IoOp, IoClass)> {
         self.now = now;
         // The log drops the entries of a rollback only once their files are durable (005

@@ -101,6 +101,33 @@ pub fn background_age(env: Option<&str>) -> Option<Duration> {
         .map(Duration::from_micros)
 }
 
+/// The variable a diagnosis run sets for a core to leave the background work of its storage
+/// (flushes and compactions) for a later turn while messages wait in its mailbox (012 FR-030),
+/// with the longest it leaves it, in microseconds. Unset, every turn runs a stretch of that
+/// work: 17 % of the time of the cores of the one-node load (002 run s1-n14-r1).
+pub const BACKGROUND_HOLD_ENV: &str = "TESELADB_BACKGROUND_HOLD_US";
+
+/// The longest [`BACKGROUND_HOLD_ENV`] may ask for, in microseconds.
+const BACKGROUND_HOLD_MOST_US: u64 = 100_000;
+
+/// The longest a core leaves its storage's background work behind its messages, from the
+/// value of [`BACKGROUND_HOLD_ENV`]: a whole number of microseconds from 1 to
+/// [`BACKGROUND_HOLD_MOST_US`]; otherwise none, and no turn leaves it.
+#[must_use]
+pub fn background_hold(env: Option<&str>) -> Option<Duration> {
+    env.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|micros| (1..=BACKGROUND_HOLD_MOST_US).contains(micros))
+        .map(Duration::from_micros)
+}
+
+/// Whether a turn leaves the storage's background work for a later one (012 FR-030): messages
+/// wait for the core, and the work was not left for `most` already (`held`: how long ago it
+/// was first left).
+#[must_use]
+pub fn holds_background(messages_wait: bool, held: Option<Duration>, most: Duration) -> bool {
+    messages_wait && held.is_none_or(|held| held < most)
+}
+
 /// How long a core's turn hands messages to its logic, and how long it goes on with the work a
 /// turn before left, before it lets the shard run its other tasks: the engine's task quota.
 pub const TURN_QUOTA: Duration = Duration::from_micros(500);
@@ -691,6 +718,24 @@ mod tests {
         assert_eq!(turn_quota(Some("49")), TURN_QUOTA);
         assert_eq!(turn_quota(Some("10001")), TURN_QUOTA);
         assert_eq!(turn_quota(Some("x")), TURN_QUOTA);
+    }
+
+    #[test]
+    fn the_storage_s_background_work_is_left_behind_messages_only_in_a_diagnosis_and_for_so_long() {
+        let us = Duration::from_micros;
+        assert_eq!(background_hold(None), None);
+        assert_eq!(background_hold(Some("1000")), Some(us(1000)));
+        assert_eq!(background_hold(Some(" 250 ")), Some(us(250)));
+        for bad in ["0", "100001", "x", ""] {
+            assert_eq!(background_hold(Some(bad)), None, "{bad}");
+        }
+        // Left while messages wait, until it was left for the bound.
+        assert!(holds_background(true, None, us(1000)));
+        assert!(holds_background(true, Some(us(999)), us(1000)));
+        assert!(!holds_background(true, Some(us(1000)), us(1000)));
+        // With no message waiting it runs.
+        assert!(!holds_background(false, None, us(1000)));
+        assert!(!holds_background(false, Some(us(10)), us(1000)));
     }
 
     #[test]

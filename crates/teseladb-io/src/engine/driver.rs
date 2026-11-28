@@ -148,6 +148,10 @@ pub(crate) struct Driver<L: CoreLogic, X: CoreDisk> {
     /// The bound of a background request's wait in a diagnosis run
     /// ([`super::options::BACKGROUND_AGE_ENV`]).
     background_age: Option<Duration>,
+    /// The longest the logic's storage leaves its background work behind the core's messages
+    /// in a diagnosis run ([`super::options::BACKGROUND_HOLD_ENV`]), and since when it does.
+    background_hold: Option<Duration>,
+    held_since: Option<Instant>,
     /// How long a turn hands messages to the logic before it lets the shard run its other
     /// tasks, once the engine asks for preemption, and how long it goes on with the work a turn
     /// before left: the engine's task quota (`--task-quota-ms`) unless a diagnosis run changes
@@ -202,6 +206,10 @@ impl<L: CoreLogic, X: CoreDisk> Driver<L, X> {
             background_age: super::options::background_age(
                 std::env::var(super::options::BACKGROUND_AGE_ENV).ok().as_deref(),
             ),
+            background_hold: super::options::background_hold(
+                std::env::var(super::options::BACKGROUND_HOLD_ENV).ok().as_deref(),
+            ),
+            held_since: None,
             turn_quota: super::options::turn_quota(
                 std::env::var(super::options::TURN_QUOTA_ENV).ok().as_deref(),
             ),
@@ -356,6 +364,7 @@ impl<L: CoreLogic, X: CoreDisk> Driver<L, X> {
         }
         self.net.backoffs_done(&self.logic);
         parts.end(TurnPart::Tick);
+        self.hold_background();
         self.pump(now);
         parts.end(TurnPart::Pump);
         parts.record();
@@ -363,6 +372,20 @@ impl<L: CoreLogic, X: CoreDisk> Driver<L, X> {
             let busy = self.now().0.saturating_sub(woke.0);
             teseladb_stages::record(teseladb_stages::Stage::CoreStep, busy);
         }
+    }
+
+    /// Tells the logic whether its storage leaves its background work for a later turn (012
+    /// FR-030): while messages wait for the core, for at most the bound of a diagnosis run.
+    fn hold_background(&mut self) {
+        let Some(most) = self.background_hold else { return };
+        let waits = !self.inbox.is_empty() || !self.inputs.is_empty();
+        let held = self.held_since.map(|since| since.elapsed());
+        let hold = super::options::holds_background(waits, held, most);
+        self.held_since = match hold {
+            true => self.held_since.or_else(|| Some(Instant::now())),
+            false => None,
+        };
+        self.logic.hold_background(hold);
     }
 
     /// Hands the messages that arrived to the logic, in order, until the turn has used up its task

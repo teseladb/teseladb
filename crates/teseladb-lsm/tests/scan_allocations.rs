@@ -74,6 +74,18 @@ fn counted(
     at: teseladb_keys::Hlc,
     hands_back: bool,
 ) -> (u64, u64, u64) {
+    counted_by(lsm, disk, at, usize::from(hands_back))
+}
+
+/// [`counted_scan`], handing the keys back to the scan `batch` at a time (0: never), as a
+/// reader that filters its documents in batches does.
+fn counted_by(
+    lsm: &mut teseladb_lsm::Lsm,
+    disk: &mut MemDisk,
+    at: teseladb_keys::Hlc,
+    batch: usize,
+) -> (u64, u64, u64) {
+    let mut held: Vec<Vec<u8>> = Vec::with_capacity(batch);
     let view = lsm.view();
     let mut s = view.scan(b"doc-", b"doc.", at);
     let (mut items, mut bytes, mut made) = (0u64, 0u64, 0u64);
@@ -85,8 +97,13 @@ fn counted(
             Step::Item(i) => {
                 items += 1;
                 bytes += i.value.len() as u64;
-                if hands_back {
-                    s.recycle(i.key);
+                if batch > 0 {
+                    held.push(i.key);
+                }
+                if batch > 0 && held.len() == batch {
+                    for key in held.drain(..) {
+                        s.recycle(key);
+                    }
                 }
             }
             Step::Miss(_) => {
@@ -148,4 +165,9 @@ fn a_scan_copies_its_next_key_into_the_bytes_of_one_handed_back() {
     println!("{made} allocations for {items} versions with the keys handed back, {kept} without");
     // What is left is what a block costs: its cursor's key and its place in the scan.
     assert!(made * 4 < kept, "{made} allocations with the keys handed back, {kept} without");
+    // A reader that filters sixty-four documents at a time hands their keys back together, and
+    // the scan keeps them all for its next ones.
+    let (_, _, in_batches) = counted_by(&mut lsm, &mut disk, ts(20, 0), 64);
+    println!("{in_batches} allocations with the keys handed back sixty-four at a time");
+    assert!(in_batches * 4 < kept, "{in_batches} allocations in batches, {kept} without");
 }

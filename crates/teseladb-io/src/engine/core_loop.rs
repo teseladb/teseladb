@@ -48,6 +48,11 @@ pub trait CoreLogic {
     /// clock read now, for what the turn stamps and compares (005 FR-032). Between two ticks
     /// the logic had the reading of the last one, up to a tick old.
     fn clock(&mut self, now: Nanos, wall_ms: u64);
+    /// Whether the logic leaves the background work of its storage for a later turn (012
+    /// FR-030): the driver says so before it asks for the turn's disk operations, when messages
+    /// wait for the core in a run told to ([`super::options::BACKGROUND_HOLD_ENV`]). Work that
+    /// presses, and what a client waits for, goes out all the same.
+    fn hold_background(&mut self, _hold: bool) {}
     /// Next disk operation, if any, with its class (012 FR-023).
     fn poll_io(&mut self, now: Nanos) -> Option<(IoOp, crate::IoClass)>;
     /// Result of a disk operation of `class`, in submission order within its class.

@@ -7,7 +7,7 @@
 use teseladb_raftlog::{DISK_FULL_RETRY, Disk, IoDone, IoErrno, IoOp};
 use teseladb_types::Nanos;
 
-use super::{Completions, Job, Lsm, Request, Slot};
+use super::{Completions, Job, Lsm, Pressure, Request, Slot};
 use crate::compaction::{CompactJob, JOB_TOKEN};
 use crate::error::LsmError;
 use crate::jobs::{FlushJob, Next};
@@ -204,6 +204,11 @@ impl Lsm {
             self.full_until = None;
             self.inflight = Some((slot, op.clone()));
             return Polled::Op(op);
+        }
+        // Its flushes and compactions wait for the core's messages, unless they press.
+        self.held = self.hold && self.pressure() == Pressure::Normal;
+        if self.held {
+            return Polled::Idle;
         }
         match self.poll_flush() {
             Polled::Op(op) => return self.hand_out(Slot::Flush, op),

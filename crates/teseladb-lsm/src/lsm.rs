@@ -236,6 +236,10 @@ pub struct Lsm {
     inflight: Option<(Slot, IoOp)>,
     retry: Option<(Slot, IoOp)>,
     full_until: Option<Nanos>,
+    /// Its flushes and compactions are left for a later step ([`Lsm::hold_background`]), and
+    /// whether the last step left one that way.
+    hold: bool,
+    held: bool,
     /// The GC thresholds compactions apply: those handed, with [`CLEARED`] over `clearing`.
     gc: GcTable,
     /// The GC thresholds handed by the embedder (FR-007).
@@ -355,6 +359,8 @@ impl Lsm {
             inflight: None,
             retry: None,
             full_until: None,
+            hold: false,
+            held: false,
             gc: GcTable::default(),
             gc_handed: GcTable::default(),
             clearing,
@@ -470,6 +476,20 @@ impl Lsm {
             .map(|a| a.first)
             .min()
             .map(|first| first.saturating_sub(1).max(flushed))
+    }
+
+    /// Leaves its flushes and compactions for a later step while `hold`: the core has messages
+    /// to take first (012 FR-030). They go on all the same once the writers are slowed for
+    /// them (FR-012), and the reads of blocks always do.
+    pub fn hold_background(&mut self, hold: bool) {
+        self.hold = hold;
+    }
+
+    /// Whether the last step left a flush or a compaction for later ([`Lsm::hold_background`]):
+    /// its core comes back for it without sleeping.
+    #[must_use]
+    pub fn held_background(&self) -> bool {
+        self.held
     }
 
     /// Write pressure (FR-012).

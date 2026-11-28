@@ -29,6 +29,11 @@ use crate::version::{Version, View};
 /// Shards of the shared block cache.
 const SHARDS: usize = 64;
 
+/// The looks again of a lookup that finds its shard held by another thread, before it takes its
+/// block as not cached: whoever holds the shard does so for one lookup or one block put in, and
+/// a block taken as not cached is read from its file.
+const BUSY_LOOKS: u32 = 256;
+
 /// The handle readers on other threads keep: cheap to clone, `Send` and `Sync`.
 #[derive(Clone)]
 pub struct SharedLsm {
@@ -240,7 +245,7 @@ impl SharedLsm {
     /// reader holds its shard, which the core then takes as a miss rather than wait.
     pub(crate) fn cached(&self, file: u64, block: u32) -> Option<Bytes> {
         let shard = self.inner.shard(file, block as usize);
-        let found = shard.try_with(|c| c.get(file, block));
+        let found = shard.try_with_looks(BUSY_LOOKS, |c| c.get(file, block), std::hint::spin_loop);
         if found.is_none() {
             BUSY_FOR_CORES.fetch_add(1, Ordering::Relaxed);
         }
@@ -330,8 +335,11 @@ impl Source<'_> {
     /// The payload of slot `slot` of `table` from the shared cache, or `None` after naming the
     /// read it needs (the first miss of the attempt).
     fn payload(&mut self, table: &Arc<Table>, slot: usize) -> Option<Bytes> {
-        let cached =
-            self.inner.shard(table.number, slot).try_with(|c| c.get(table.number, slot as u32));
+        let cached = self.inner.shard(table.number, slot).try_with_looks(
+            BUSY_LOOKS,
+            |c| c.get(table.number, slot as u32),
+            std::hint::spin_loop,
+        );
         if cached.is_none() {
             BUSY_FOR_READERS.fetch_add(1, Ordering::Relaxed);
         }

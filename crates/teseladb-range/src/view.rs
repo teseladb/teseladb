@@ -489,11 +489,13 @@ pub const MATCH_BATCH: usize = 64;
 /// Hands the documents of `batch` (examined in key order, the last of them the last examined)
 /// to `keep` and moves those it accepts into `out`, each with how many documents the scan had
 /// examined when it took it; the key of the last one when `keep` left it out. `batch` is not
-/// empty.
+/// empty. The keys of the other documents it left out go to `spare`, for the scan to copy its
+/// next keys into their bytes.
 fn keep_batch(
     batch: &mut Vec<(Vec<u8>, teseladb_types::Bytes)>,
     keep: &mut impl FnMut(&[&[u8]]) -> u64,
     out: &mut Matched,
+    spare: &mut Vec<Vec<u8>>,
 ) -> Option<Vec<u8>> {
     let docs: Vec<&[u8]> =
         batch.iter().map(|(_, v)| split_value(v).map_or(&[][..], |(_, d)| d)).collect();
@@ -505,9 +507,9 @@ fn keep_batch(
             Some((t, doc)) if (kept >> l) & 1 == 1 => {
                 out.seen.push(first + l + 1);
                 out.rows.push((key, (t, doc.to_vec())));
-                left_out = None;
+                spare.extend(left_out.take());
             }
-            _ => left_out = Some(key),
+            _ => spare.extend(left_out.replace(key)),
         }
     }
     left_out
@@ -753,9 +755,13 @@ impl RangeView {
         let mut batch: Vec<(Vec<u8>, teseladb_types::Bytes)> = Vec::with_capacity(MATCH_BATCH);
         // The key of the last document examined, when the filter left it out.
         let mut left_out: Option<Vec<u8>> = None;
+        // The keys of the documents the filter left out, which go back to the scan.
+        let mut spare: Vec<Vec<u8>> = Vec::new();
         while out.examined < examine {
             if batch.len() == MATCH_BATCH {
-                left_out = keep_batch(&mut batch, &mut keep, &mut out);
+                spare.extend(left_out.take());
+                left_out = keep_batch(&mut batch, &mut keep, &mut out, &mut spare);
+                scan.recycle(&mut spare);
             }
             match scan.next_pruned(&self.lsm, block) {
                 SharedStep::Item(i) if i.kind == Kind::Intent => {
@@ -776,7 +782,7 @@ impl RangeView {
                 SharedStep::Done => break,
                 SharedStep::Need(_) if blocks.spent(out.examined > 0) => {
                     if !batch.is_empty() {
-                        left_out = keep_batch(&mut batch, &mut keep, &mut out);
+                        left_out = keep_batch(&mut batch, &mut keep, &mut out, &mut spare);
                     }
                     // The scan goes on after the last document it examined.
                     let last = left_out.as_ref().or(out.rows.last().map(|(k, _)| k));
@@ -791,7 +797,7 @@ impl RangeView {
             }
         }
         if !batch.is_empty() {
-            keep_batch(&mut batch, &mut keep, &mut out);
+            keep_batch(&mut batch, &mut keep, &mut out, &mut spare);
         }
         self.unless_resolved(out)
     }
@@ -822,20 +828,27 @@ impl RangeView {
         // The key of the last document examined, when the filter left it out.
         let mut left_out: Option<Vec<u8>> = None;
         // The documents `keep` accepted, as pieces after those before them.
-        let mut flush = |batch: &mut Vec<_>, out: &mut Matched, pieces: &mut Vec<Piece>| {
-            let left = keep_batch(batch, &mut keep, out);
+        // The keys of the documents the filter left out, which go back to the scan.
+        let mut spare: Vec<Vec<u8>> = Vec::new();
+        let mut flush = |batch: &mut Vec<_>,
+                         out: &mut Matched,
+                         pieces: &mut Vec<Piece>,
+                         spare: &mut Vec<Vec<u8>>| {
+            let left = keep_batch(batch, &mut keep, out, spare);
             out.seen.clear();
             pieces.extend(out.rows.drain(..).map(Piece::Row));
             left
         };
         while out.examined < examine {
             if batch.len() == MATCH_BATCH {
-                left_out = flush(&mut batch, &mut out, &mut pieces);
+                spare.extend(left_out.take());
+                left_out = flush(&mut batch, &mut out, &mut pieces, &mut spare);
+                scan.recycle(&mut spare);
             }
             match scan.next_columns(&self.lsm, Some(block)) {
                 SharedColumnStep::Columns(c) => {
                     if !batch.is_empty() {
-                        flush(&mut batch, &mut out, &mut pieces);
+                        flush(&mut batch, &mut out, &mut pieces, &mut spare);
                     }
                     left_out = None;
                     out.examined += c.docs;
@@ -862,7 +875,7 @@ impl RangeView {
                 SharedColumnStep::Step(SharedStep::Done) => break,
                 SharedColumnStep::Step(SharedStep::Need(_)) if blocks.spent(out.examined > 0) => {
                     if !batch.is_empty() {
-                        left_out = flush(&mut batch, &mut out, &mut pieces);
+                        left_out = flush(&mut batch, &mut out, &mut pieces, &mut spare);
                     }
                     // The scan goes on after the last document it examined.
                     let last = left_out.as_deref().or(pieces.last().map(|p| match p {
@@ -886,7 +899,7 @@ impl RangeView {
             }
         }
         if !batch.is_empty() {
-            flush(&mut batch, &mut out, &mut pieces);
+            flush(&mut batch, &mut out, &mut pieces, &mut spare);
         }
         self.unless_resolved(Pieces { ts, pieces, examined: out.examined, next: out.next })
     }

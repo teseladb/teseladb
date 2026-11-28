@@ -170,6 +170,30 @@ impl<T> TryCell<T> {
         Some(f(unsafe { &mut *self.value.get() }))
     }
 
+    /// [`TryCell::try_with`] that looks again up to `looks` times while somebody else has the
+    /// value, running `busy` between two looks: for a lookup of a block, which whoever is in
+    /// the way holds for some tens of nanoseconds, where giving up costs a read of the disk.
+    /// `None` when the value is still taken after the last look.
+    pub(crate) fn try_with_looks<R>(
+        &self,
+        looks: u32,
+        f: impl FnOnce(&mut T) -> R,
+        mut busy: impl FnMut(),
+    ) -> Option<R> {
+        let mut left = looks;
+        while self.busy.swap(true, Ordering::Acquire) {
+            if left == 0 {
+                return None;
+            }
+            left -= 1;
+            busy();
+        }
+        let _free = Free(&self.busy);
+        // SAFETY: the swap that ended the loop found the flag clear and set it; until `_free`
+        // clears it no other caller reaches the value, so this is its only reference.
+        Some(f(unsafe { &mut *self.value.get() }))
+    }
+
     /// Runs `f` on the value, waiting while somebody else has it: for the core's work on every
     /// shard, which must reach each one, and for a block a reader already paid a disk read for.
     pub(crate) fn with_waiting<R>(&self, f: impl FnMut(&mut T) -> R) -> R {
@@ -281,6 +305,40 @@ mod tests {
             },
         );
         assert_eq!((got, waits, cell.with_waiting(|v| *v)), (6, 1, 6));
+    }
+
+    #[test]
+    fn a_caller_that_looks_again_gets_a_cell_freed_meanwhile_and_gives_up_past_its_looks() {
+        let cell = TryCell::new(5u32);
+        // Free at the first look: no look again.
+        let mut looked = 0;
+        assert_eq!(cell.try_with_looks(3, |v| *v, || looked += 1), Some(5));
+        assert_eq!(looked, 0);
+        // Taken, and freed at its second look again.
+        cell.busy.store(true, Ordering::SeqCst);
+        let mut looked = 0;
+        let got = cell.try_with_looks(
+            3,
+            |v| {
+                *v += 1;
+                *v
+            },
+            || {
+                looked += 1;
+                if looked == 2 {
+                    cell.busy.store(false, Ordering::Release);
+                }
+            },
+        );
+        assert_eq!((got, looked), (Some(6), 2));
+        // Still taken after its looks: nothing, and the flag stays whose it is.
+        cell.busy.store(true, Ordering::SeqCst);
+        let mut looked = 0;
+        assert_eq!(cell.try_with_looks(3, |v| *v, || looked += 1), None);
+        assert_eq!(looked, 3);
+        assert!(cell.busy.load(Ordering::SeqCst));
+        cell.busy.store(false, Ordering::Release);
+        assert_eq!(cell.try_with(|v| *v), Some(6));
     }
 
     #[test]

@@ -51,6 +51,32 @@ static POOL_DECLINED: AtomicU64 = AtomicU64::new(0);
 /// to give way between parts.
 const OUTSIDE_PART: usize = 4 * CORE_SCAN_PART;
 
+/// The most reactors the pieces of the folds are counted for (012 FR-039): a node with more
+/// deals the pieces among the first ones.
+const MOST_REACTORS: usize = 256;
+
+/// The pieces of folds handed to each reactor and not ended yet
+/// ([`ServerBackend::fold_on_a_reactor`]).
+static PIECES_PENDING: [std::sync::atomic::AtomicU32; MOST_REACTORS] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; MOST_REACTORS];
+
+/// A piece handed to reactor `.0`, counted in [`PIECES_PENDING`] until this goes.
+struct Handed(usize);
+
+impl Drop for Handed {
+    fn drop(&mut self) {
+        PIECES_PENDING[self.0].fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// The reactor a piece goes to, given the pieces each one has pending: the one with the fewest,
+/// and among those the first from `from` on, so that equal reactors take their turns.
+fn least_pending(pending: &[u32], from: usize) -> usize {
+    let n = pending.len().max(1);
+    let of = |s: usize| pending.get(s).copied().unwrap_or(0);
+    (0..n).map(|k| (from + k) % n).min_by_key(|&s| of(s)).unwrap_or(0)
+}
+
 /// Documents of an aggregation's part a core folds at once: a part of `CORE_SCAN_PART` took the
 /// core 0.3 to 1 ms in one go, past its turn's quota, and the writes on that core waited behind
 /// it (p12's diagnosis: shards almost never asleep, 47 % of their CPU in scans).
@@ -447,25 +473,35 @@ impl ServerBackend {
         }
     }
 
-    /// Folds the piece of `ask` as a task of one of the node's reactors, each in its turn, in
-    /// the background's scheduling group (012 FR-039): it reads the range's published view with
-    /// a backend of its own, as a fold thread does, and answers `to` once. `false` when the
-    /// task cannot be handed.
+    /// Folds the piece of `ask` as a task of one of the node's reactors, in the background's
+    /// scheduling group (012 FR-039): it reads the range's published view with a backend of its
+    /// own, as a fold thread does, and answers `to` once. The piece goes to the reactor with the
+    /// fewest pieces handed and not ended, the next in turn among those: dealt in turn alone, an
+    /// aggregation waited for the piece that fell on the busiest reactor (002 series s2: its
+    /// p99 was 173 ms where the cores gave 135). `false` when the task cannot be handed.
     fn fold_on_a_reactor(
         &self,
         ask: FoldAsk,
         to: mpsc::Sender<Result<DataReply, RangeError>>,
     ) -> bool {
         static TURN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let shards = u32::try_from(self.h.senders.len()).unwrap_or(1).max(1);
+        let shards = self.h.senders.len().clamp(1, MOST_REACTORS);
         let turn = TURN.fetch_add(1, Ordering::Relaxed);
+        let pending: Vec<u32> =
+            PIECES_PENDING[..shards].iter().map(|p| p.load(Ordering::Relaxed)).collect();
+        let shard = least_pending(&pending, turn as usize % shards);
+        PIECES_PENDING[shard].fetch_add(1, Ordering::Relaxed);
+        // Its piece counts until it ends, or until its task is dropped unrun.
+        let handed = Handed(shard);
         // The piece is folded as it is: its backend cuts nothing again.
         let h = super::NodeHandle { folds: None, fold_pieces: 0, ..self.h.clone() };
         let seed = self.rng ^ u64::from(turn);
         let body = Box::new(move |_stop: &crate::client_tasks::TaskStop| {
+            let _handed = handed;
             ServerBackend::new(h, seed).fold_range_for(ask, to);
         });
-        crate::client_tasks::spawn_fold(turn % shards, body).is_some()
+        let shard = u32::try_from(shard).unwrap_or(0);
+        crate::client_tasks::spawn_fold(shard, body).is_some()
     }
 
     /// The ranges of `pending` cut into the pieces the node's reactors fold (012 FR-039): each
@@ -772,6 +808,26 @@ fn groups_of(reply: DataReply) -> Option<(Vec<PartialGroups>, usize, Option<Vec<
 #[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_piece_goes_to_the_reactor_with_the_fewest_pieces_pending() {
+        // In turn while every reactor has as many.
+        assert_eq!(least_pending(&[0, 0, 0, 0], 0), 0);
+        assert_eq!(least_pending(&[0, 0, 0, 0], 3), 3);
+        assert_eq!(least_pending(&[2, 2, 2], 4), 1);
+        // Past the reactors that still hold pieces, whoever's turn it is.
+        assert_eq!(least_pending(&[3, 1, 4, 1], 0), 1);
+        assert_eq!(least_pending(&[3, 1, 4, 1], 2), 3);
+        assert_eq!(least_pending(&[0, 5, 5, 5], 1), 0);
+        assert_eq!(least_pending(&[7], 9), 0);
+        // A piece counts for its reactor until it ends.
+        let before = PIECES_PENDING[MOST_REACTORS - 1].load(Ordering::Relaxed);
+        PIECES_PENDING[MOST_REACTORS - 1].fetch_add(1, Ordering::Relaxed);
+        let handed = Handed(MOST_REACTORS - 1);
+        assert_eq!(PIECES_PENDING[MOST_REACTORS - 1].load(Ordering::Relaxed), before + 1);
+        drop(handed);
+        assert_eq!(PIECES_PENDING[MOST_REACTORS - 1].load(Ordering::Relaxed), before);
+    }
     use std::cell::RefCell;
 
     /// A part of the fake ranges: its range and its number in that range.
