@@ -259,6 +259,12 @@ pub struct Mem {
     pub runs_left: usize,
     /// Documents the folds of those spans examined.
     pub runs_examined: usize,
+    /// Whether it reads the entries of an index itself to fold the span of their documents, as
+    /// a node's cores do (`Backend::scatter_groups_index`, 010 FR-034); without it, it declines.
+    pub folds_index: bool,
+    /// Calls of `scatter_groups_index` it took and those it folded.
+    pub index_asked: usize,
+    pub index_folded: usize,
     /// Calls of `write_all` with writes for several ranges at once (D-186).
     pub batches_at_once: usize,
     /// Answers of the other nodes that do not apply the write gates yet (007 FR-029).
@@ -1305,6 +1311,44 @@ impl Backend for Mem {
 
     fn folds_runs(&self) -> bool {
         self.folds_runs
+    }
+
+    fn scatter_groups_index(
+        &mut self,
+        spans: &[(Vec<u8>, Vec<u8>)],
+        keys: &teseladb_wire::commands::EntryKeys,
+        program: &std::sync::Arc<teseladb_exec::pipeline::Program>,
+        concern: ReadConcern,
+    ) -> Result<teseladb_wire::commands::RunsFold, CommandError> {
+        use teseladb_wire::commands::RunsFold;
+        if !self.folds_index {
+            return Ok(RunsFold::Declined);
+        }
+        self.index_asked += 1;
+        let mut all = teseladb_wire::commands::Scattered::default();
+        for (start, end) in spans {
+            // As a core: the entries of its interval, one more than it may read.
+            let entries = self.scan_stored(start, end, keys.most + 1, concern)?;
+            if entries.len() > keys.most {
+                return Ok(RunsFold::Declined);
+            }
+            let Some(span) = keys.span_of(entries.iter().map(|(k, _)| k.as_slice())) else {
+                return Ok(RunsFold::Declined);
+            };
+            // A partition without entries has no document of the scan.
+            let Some(run) = span else { continue };
+            let rows = self.scan_stored(&run.start, &run.end, usize::MAX, concern)?;
+            if rows.len() > run.most {
+                self.runs_left += 1;
+                return Ok(RunsFold::Left);
+            }
+            let Some(groups) = program.run(&rows) else { return Ok(RunsFold::Declined) };
+            all.examined += rows.len();
+            all.parts.push(groups);
+        }
+        self.index_folded += 1;
+        self.runs_examined += all.examined;
+        Ok(RunsFold::Folded(all))
     }
 
     fn scatter_groups_runs(

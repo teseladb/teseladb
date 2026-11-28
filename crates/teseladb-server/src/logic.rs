@@ -2058,6 +2058,8 @@ impl CoreLogic for NodeLogic {
             // operations: in the background's queue the aggregation waited for the slowest of
             // its cores (002 run n2: 5.9 ms an aggregation, the parts' wait with a p90 of 1 ms).
             NodeMsg::Data(DataReq::Folds(_, _, Fold(_, Some(_))), _) => ServiceClass::Foreground,
+            // The same span, with its entries read by the core first.
+            NodeMsg::Data(DataReq::FoldsByIndex(..), _) => ServiceClass::Foreground,
             // An aggregation's part reads a whole range's part: behind the document operations.
             NodeMsg::Data(DataReq::Partial(..) | DataReq::Folds(..) | DataReq::FoldsNext(_), _) => {
                 ServiceClass::Background
@@ -2076,7 +2078,8 @@ impl CoreLogic for NodeLogic {
                 | DataReq::Remote(..)
                 | DataReq::At(..)
                 | DataReq::Partial(..)
-                | DataReq::Folds(..),
+                | DataReq::Folds(..)
+                | DataReq::FoldsByIndex(..),
                 reply,
             ) => {
                 let _ = reply.send(Err(RangeError::Overloaded));

@@ -120,6 +120,12 @@ pub enum DataReq {
     /// partial groups of every part in key order (010 FR-034). The coordinator then waits for one
     /// answer per range instead of one per part.
     Folds(GroupId, RemoteReq, Fold),
+    /// A [`DataReq::Folds`] over the documents of the entries of an index (010 FR-034): `.1` is
+    /// the scan of the entries this range holds of the index's interval, which the core reads
+    /// first; the span from the lowest to the highest of their documents' keys, found with
+    /// `.3`, is then folded under the cap its number of keys gives it, and the core answers
+    /// once. The coordinator reads no entry and makes one trip where it made two.
+    FoldsByIndex(GroupId, RemoteReq, Fold, teseladb_wire::commands::EntryKeys),
     /// The next part of the [`DataReq::Folds`] numbered `.0` this core goes on with, which it
     /// sends to itself in the background class: the parts give way to the document operations
     /// as each [`DataReq::Partial`] did, without a round trip to the coordinator.
@@ -295,6 +301,10 @@ enum Client {
     /// The handle's scan for an aggregation's program (010 FR-034), of at most `.2` documents;
     /// with `.3`, a [`DataReq::Folds`] the core goes on with to the end of its span.
     Partial(DataSender, Fold, usize, Option<Box<Folding>>),
+    /// The scan of the entries of a [`DataReq::FoldsByIndex`], for the handle `.0`: once it is
+    /// back the core folds the span of their documents in range `.2` with `.1`, at the read
+    /// concern of the scan. With when the core took the request, on its clock.
+    Entries(DataSender, Fold, (GroupId, ReadConcern, Nanos), teseladb_wire::commands::EntryKeys),
     /// A scan whose rows go through work for whoever asked (`.0`), of at most `.2` documents
     /// (010 FR-034): run here when this replica leads the range.
     Worked(Box<Client>, crate::pushed::Work, usize),
@@ -931,11 +941,15 @@ impl DataCore {
                 return;
             }
             DataReq::Partial(g, r, fold) => {
-                self.fold(core, (g, r, fold, false), reply, (now, wall_ms));
+                self.fold(core, (g, r, fold, false), reply, (now, wall_ms, now));
                 return;
             }
             DataReq::Folds(g, r, fold) => {
-                self.fold(core, (g, r, fold, true), reply, (now, wall_ms));
+                self.fold(core, (g, r, fold, true), reply, (now, wall_ms, now));
+                return;
+            }
+            DataReq::FoldsByIndex(g, r, fold, keys) => {
+                self.fold_by_index(core, (g, r, fold, keys), reply, (now, wall_ms));
                 return;
             }
             DataReq::FoldsNext(id) => {
@@ -1431,13 +1445,84 @@ impl DataCore {
         }
     }
 
-    /// Runs a [`DataReq::Partial`], or a [`DataReq::Folds`] when `whole`, on range `g`.
+    /// Runs the first step of a [`DataReq::FoldsByIndex`] on range `g`: the scan of the entries
+    /// of the index, whose answer [`DataCore::fold_span_of`] takes.
+    fn fold_by_index(
+        &mut self,
+        core: &mut MultiRaftCore<CoreSm>,
+        (g, r, fold, keys): (GroupId, RemoteReq, Fold, teseladb_wire::commands::EntryKeys),
+        reply: DataSender,
+        (now, wall_ms): (Nanos, u64),
+    ) {
+        let RemoteReq::Scan { concern, .. } = &r else {
+            let _ = reply.send(Err(RangeError::Unavailable));
+            return;
+        };
+        let concern = *concern;
+        // Only where this replica holds the range, as any fold.
+        if !self.host_has(g) {
+            let _ = reply.send(Err(RangeError::NotLeader { hint: NodeId(0) }));
+            return;
+        }
+        let client = Client::Entries(reply, fold, (g, concern, now), keys);
+        self.run(core, (g, r), client, (now, wall_ms));
+    }
+
+    /// The second step of a [`DataReq::FoldsByIndex`]: `rows` are the entries the range holds
+    /// of the index's interval, and the span of their documents' keys is folded as a
+    /// [`DataReq::Folds`] under its cap. It declines when the entries are more than the core
+    /// was to read, when one does not read, and when the span is not within the range, which a
+    /// split may have left with the entries and without the documents: the coordinator then
+    /// reads the entries itself.
+    fn fold_span_of(
+        &mut self,
+        core: &mut MultiRaftCore<CoreSm>,
+        (g, concern, began): (GroupId, ReadConcern, Nanos),
+        (fold, keys): (Fold, teseladb_wire::commands::EntryKeys),
+        rows: &[(Vec<u8>, Vec<u8>)],
+        (to, now): (DataSender, Nanos),
+    ) {
+        let span = match rows.len() > keys.most {
+            true => None,
+            false => keys.span_of(rows.iter().map(|(key, _)| key.as_slice())),
+        };
+        let Some(span) = span else {
+            let _ = to.send(Err(RangeError::Unavailable));
+            return;
+        };
+        let Some(run) = span else {
+            // No entry, no document: the fold of nothing, as a scan that found none gives it.
+            let _ = to.send(folded(Ok(RemoteReply::Rows(Vec::new())), &fold, 1));
+            return;
+        };
+        let within = core.state_machine(g).and_then(CoreSm::range).is_some_and(|sm| {
+            let (start, end) = sm.bounds();
+            start <= run.start.as_slice() && (end.is_empty() || run.end.as_slice() <= end)
+        });
+        if !within {
+            let _ = to.send(Err(RangeError::Unavailable));
+            return;
+        }
+        let part = part_under_cap(Some(run.most), crate::backend::CORE_SCAN_PART);
+        let scan = RemoteReq::Scan {
+            start: run.start,
+            end: run.end,
+            limit: u32::try_from(part).unwrap_or(u32::MAX),
+            concern,
+            backward: false,
+        };
+        let wall_ms = self.wall_ms;
+        self.fold(core, (g, scan, Fold(fold.0, Some(run.most)), true), to, (now, wall_ms, began));
+    }
+
+    /// Runs a [`DataReq::Partial`], or a [`DataReq::Folds`] when `whole`, on range `g`; `began`
+    /// is when the core took the request it belongs to.
     fn fold(
         &mut self,
         core: &mut MultiRaftCore<CoreSm>,
         (g, r, fold, whole): (GroupId, RemoteReq, Fold, bool),
         reply: DataSender,
-        (now, wall_ms): (Nanos, u64),
+        (now, wall_ms, began): (Nanos, u64, Nanos),
     ) {
         // Only where this replica holds the range: the program does not go to another node, and
         // the caller reads the range itself instead.
@@ -1452,7 +1537,7 @@ impl DataCore {
                         before: Vec::new(),
                         examined: 0,
                         next: None,
-                        began: now,
+                        began,
                     })
                 }),
             ),
@@ -1614,6 +1699,13 @@ impl DataCore {
                 let part = folded(r, &fold, limit);
                 self.go_on_folding((to, fold, limit, folding), part, now);
             }
+            Client::Entries(to, fold, at, keys) => match r {
+                Ok(RemoteReply::Rows(rows)) => {
+                    self.fold_span_of(core, at, (fold, keys), &rows, (to, now));
+                }
+                Ok(_) => drop(to.send(Err(RangeError::Unavailable))),
+                Err(e) => drop(to.send(Err(e))),
+            },
             Client::Worked(client, work, limit) => {
                 // A refusal goes back as it is: the node's handle sends it on to the leader.
                 let r = r.and_then(|reply| match reply {

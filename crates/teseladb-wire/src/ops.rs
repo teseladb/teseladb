@@ -1323,6 +1323,31 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         Ok(found)
     }
 
+    fn scatter_groups_index(
+        &mut self,
+        spans: &[(Vec<u8>, Vec<u8>)],
+        keys: &crate::commands::EntryKeys,
+        program: &std::sync::Arc<teseladb_exec::pipeline::Program>,
+        concern: ReadConcern,
+    ) -> Result<crate::commands::RunsFold, CommandError> {
+        // The interval in each partition of the collection (D-186), whose entries its core
+        // holds beside their documents.
+        let mut parts = Vec::new();
+        for (start, end) in spans {
+            match self.partition_spans(start, end) {
+                Some(found) if !found.is_empty() => parts.extend(found),
+                _ => return Ok(crate::commands::RunsFold::Declined),
+            }
+        }
+        let found = self.call(|b| b.scatter_groups_index(&parts, keys, program, concern))?;
+        self.check()?;
+        // Every document the cores examined counts, as in a scan of the collection.
+        if let crate::commands::RunsFold::Folded(s) = &found {
+            self.report.docs += s.examined as u64;
+        }
+        Ok(found)
+    }
+
     fn fetch_documents(
         &mut self,
         keys: &[Vec<u8>],

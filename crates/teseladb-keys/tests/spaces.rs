@@ -330,3 +330,17 @@ fn an_interval_of_one_collection_names_the_interval_of_its_documents() {
     assert_eq!(space::documents_prefix(index.as_bytes()), None);
     assert_eq!(space::documents_prefix(local.as_bytes()), None);
 }
+
+/// The document beside an index entry (010 FR-034): the entry's key gives the collection, or
+/// the partition, that holds the document of its primary key.
+#[test]
+fn the_document_beside_an_index_entry_is_that_of_its_primary_key() {
+    let pk = b"\x3cprimary";
+    let entry = [KeyBuilder::index_prefix(7, 21, 3).as_bytes(), b"values", pk].concat();
+    let doc = KeyBuilder::document_of_sharded_pk(7, 21, pk);
+    assert_eq!(teseladb_keys::space::document_beside(&entry, pk).as_deref(), Some(doc.as_bytes()));
+    // A key outside the data space has no collection.
+    let meta = [&[0xEEu8][..], &entry[1..]].concat();
+    assert_eq!(teseladb_keys::space::document_beside(&meta, pk), None);
+    assert_eq!(teseladb_keys::space::document_beside(&entry[..5], pk), None);
+}

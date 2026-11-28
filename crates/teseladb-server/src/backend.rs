@@ -100,7 +100,7 @@ const RETRY_PAUSE: Duration = Duration::from_millis(20);
 /// How often the wait for a core's compaction looks at the order's time limit (007 FR-018).
 const COMPACTION_LOOK: Duration = Duration::from_millis(50);
 /// Most documents a scan asks a core for at once.
-const CORE_SCAN_PART: usize = 1024;
+pub(crate) const CORE_SCAN_PART: usize = 1024;
 
 /// Sleeps until the wall clock reaches `until_ms`, or until `deadline` if that comes first: whether
 /// the clock got there, for a commit that answers once the clock is at its mark (008 FR-008).
@@ -1603,6 +1603,22 @@ impl Backend for ServerBackend {
 
     fn folds_runs(&self) -> bool {
         self.plain_reads()
+    }
+
+    fn scatter_groups_index(
+        &mut self,
+        spans: &[(Vec<u8>, Vec<u8>)],
+        keys: &teseladb_wire::commands::EntryKeys,
+        program: &Arc<teseladb_exec::pipeline::Program>,
+        concern: ReadConcern,
+    ) -> Result<teseladb_wire::commands::RunsFold, CommandError> {
+        let began = Instant::now();
+        let folded = self.scatter_index(spans, keys, program, concern);
+        // The trip that reads the entries and folds their documents, when the cores made it.
+        if matches!(folded, teseladb_wire::commands::RunsFold::Folded(_)) {
+            stage_since(Stage::AggRunsFold, began);
+        }
+        Ok(folded)
     }
 
     fn scatter_groups_runs(

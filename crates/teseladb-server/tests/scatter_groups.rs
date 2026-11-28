@@ -543,3 +543,54 @@ fn the_spans_of_an_index_scan_fold_on_the_reactors_when_the_node_is_told() {
     });
     node.stop();
 }
+
+/// 010 FR-034: the cores read the entries of the index of an aggregation themselves. The
+/// connection's thread asks each partition's core for the entries of its interval and the fold
+/// of their documents in one trip, and reads no entry itself: before, it read them all first
+/// (1.05 ms of the 2.81 ms of such an aggregation on the one-node load, run n11) and then made
+/// the trip that folds.
+#[test]
+fn an_aggregation_by_an_index_leaves_the_entries_of_the_index_to_the_cores() {
+    /// The documents the range of `v` keeps: the last of the collection.
+    const TOGETHER: i32 = 200;
+    let config = NodeConfig { cores: Some(4), fold_threads: Some(0), ..common::config(Vec::new()) };
+    let node = Node::start(config, DiskPlace::Memory, None).unwrap();
+    assert!(node.wait_ready(READY));
+    let mut c = Client::new(&node);
+    assert!(ok(&c.run("app", Document::new().with("create", "c"))));
+    for at in (0..DOCS).step_by(500) {
+        let insert = Document::new().with("insert", "c").with("documents", docs(at..at + 500));
+        assert!(ok(&c.run("app", insert)));
+    }
+    let index = Document::new().with("key", Document::new().with("v", 1)).with("name", "v_1");
+    let indexes = Document::new()
+        .with("createIndexes", "c")
+        .with("indexes", Value::Array(vec![index.into()]));
+    assert!(ok(&c.run("app", indexes)));
+    let from = (DOCS - TOGETHER) * 10;
+    let together =
+        vec![Document::new().with("$match", Document::new().with("v", op("$gte", from))), totals()];
+    let one_place = aggregate(&mut c, &together, true);
+    // The partitions of a new collection may still be on their way to their cores: a core that
+    // declines leaves the entries to the connection's thread, and the next run tries again.
+    until("a run whose entries the cores read", || {
+        let folded = runs(RunsOutcome::Folded);
+        let entries = teseladb_stages::count(Stage::AggRunsEntries);
+        let spans = teseladb_stages::count(Stage::FoldSpanCore);
+        assert_eq!(aggregate(&mut c, &together, false), one_place);
+        let here = teseladb_stages::count(Stage::AggRunsEntries) > entries;
+        let on_cores = teseladb_stages::count(Stage::FoldSpanCore) > spans;
+        (runs(RunsOutcome::Folded) > folded && on_cores && !here).then_some(())
+    });
+    // A value past every entry: no core finds an entry, and the answer is the one in one place.
+    let past = (DOCS + 1) * 10;
+    let none =
+        vec![Document::new().with("$match", Document::new().with("v", op("$gte", past))), totals()];
+    assert_eq!(aggregate(&mut c, &none, false), aggregate(&mut c, &none, true));
+    // A few entries, which the cores fold too.
+    let last = (DOCS - 5) * 10;
+    let few =
+        vec![Document::new().with("$match", Document::new().with("v", op("$gte", last))), totals()];
+    assert_eq!(aggregate(&mut c, &few, false), aggregate(&mut c, &few, true));
+    node.stop();
+}
