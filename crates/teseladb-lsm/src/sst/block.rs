@@ -505,12 +505,46 @@ pub(crate) struct BlockCursor {
     valid: bool,
 }
 
+/// The most key buffers a thread keeps between two of its block cursors.
+const MOST_SPARE_KEYS: usize = 32;
+/// A key buffer of more bytes than these is let go with its cursor.
+const MOST_SPARE_KEY_BYTES: usize = 1024;
+
+thread_local! {
+    /// The key buffers of the block cursors this thread let go, for its next ones (009 FR-024):
+    /// a scan steps into a block every dozen entries, and each cursor allocated its key.
+    static SPARE_KEYS: std::cell::RefCell<Vec<Vec<u8>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// An empty key buffer, with the room of one a cursor of this thread let go when there is one.
+fn spare_key() -> Vec<u8> {
+    SPARE_KEYS.try_with(|spare| spare.borrow_mut().pop()).ok().flatten().unwrap_or_default()
+}
+
+impl Drop for BlockCursor {
+    fn drop(&mut self) {
+        let mut key = std::mem::take(&mut self.key);
+        if key.capacity() == 0 || key.capacity() > MOST_SPARE_KEY_BYTES {
+            return;
+        }
+        key.clear();
+        // No cursor is dropped while the buffers are borrowed: both borrows end in their line.
+        let _ = SPARE_KEYS.try_with(|spare| {
+            let mut spare = spare.borrow_mut();
+            if spare.len() < MOST_SPARE_KEYS {
+                spare.push(key);
+            }
+        });
+    }
+}
+
 impl BlockCursor {
     fn empty(block: Block) -> BlockCursor {
         BlockCursor {
             block,
             next: 0,
-            key: Vec::new(),
+            key: spare_key(),
             shared: 0,
             kind: Kind::Put,
             value: 0..0,
