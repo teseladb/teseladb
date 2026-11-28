@@ -386,6 +386,14 @@ impl SharedView {
         read::may_exist(&self.version, key)
     }
 
+    /// The keys that cut `[start, end)` into up to `pieces` pieces of about as many data blocks
+    /// of the file that has the most there, in order (012 FR-039): several readers scan a piece
+    /// each. None when no file has that many blocks in the interval.
+    #[must_use]
+    pub fn cuts(&self, start: &[u8], end: &[u8], pieces: usize) -> Vec<Vec<u8>> {
+        self.version.cuts(start, end, pieces)
+    }
+
     /// A scan of `[start, end)` at `ts`: one visible version per key, in key order.
     pub fn scan(&self, start: &[u8], end: &[u8], ts: Hlc) -> SharedScan {
         SharedScan { scan: View { version: self.version.clone() }.scan(start, end, ts) }

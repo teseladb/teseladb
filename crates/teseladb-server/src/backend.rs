@@ -140,6 +140,9 @@ pub struct NodeHandle {
     /// The node's fold threads (012 FR-037), where the ranges it leads are folded for the
     /// aggregations away from their cores; `None` for a node without them.
     pub folds: Option<Arc<crate::fold_pool::FoldPool>>,
+    /// In how many pieces the ranges of an aggregation are folded as tasks of the node's
+    /// reactors (012 FR-039); 0: each range on its core.
+    pub fold_pieces: usize,
 }
 
 /// The [`Backend`] of one client worker.

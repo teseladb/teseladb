@@ -326,6 +326,10 @@ pub struct NodeConfig {
     /// The node's fold threads (012 FR-037); `None`: those `TESELADB_FOLD_THREADS` says, none
     /// without it. With none every part of an aggregation folds on its core.
     pub fold_threads: Option<usize>,
+    /// In how many pieces the ranges of an aggregation with a filter fold as tasks of the
+    /// reactors (012 FR-039); `None`: what `TESELADB_FOLD_PIECES` says, on their cores
+    /// without it.
+    pub fold_pieces: Option<usize>,
     /// Whether each core keeps its own device log on its shard (012 FR-038); `None`: what
     /// `TESELADB_LOG_PER_CORE` says, the node's one log without it. Only on a new data
     /// directory on files.
@@ -381,6 +385,7 @@ impl Default for NodeConfig {
             files: teseladb_io::engine::DirectIo::Off,
             idle_poll_us: None,
             fold_threads: None,
+            fold_pieces: None,
             log_per_core: None,
             shared_files: false,
             client_hooks: crate::client_listener::Hooks::default(),
@@ -1397,6 +1402,7 @@ impl Node {
                 origin,
                 data_dir: cfg.data_dir.clone(),
                 folds: None,
+                fold_pieces: 0,
             },
             cfg.fold_threads.unwrap_or_else(|| {
                 crate::fold_pool::fold_threads(
@@ -1406,6 +1412,11 @@ impl Node {
             random_u64(),
             fold_cpus,
         );
+        let fold_pieces = cfg.fold_pieces.unwrap_or_else(|| {
+            crate::fold_pool::fold_pieces(
+                std::env::var(crate::fold_pool::FOLD_PIECES_ENV).ok().as_deref(),
+            )
+        });
         let client = match &cfg.client {
             None => None,
             Some(c) => {
@@ -1421,6 +1432,7 @@ impl Node {
                     origin,
                     data_dir: cfg.data_dir.clone(),
                     folds: folds.clone(),
+                    fold_pieces,
                 };
                 let mut state = NodeClockState::new(clock.clone(), random_u64())
                     .with_handle(handle)
@@ -1471,6 +1483,7 @@ impl Node {
                         origin,
                         data_dir: cfg.data_dir.clone(),
                         folds: folds.clone(),
+                        fold_pieces,
                     },
                     enroller: cfg.enroller.clone(),
                     certificates: cfg.client.as_ref().and_then(|c| c.certificates.clone()),
@@ -1509,6 +1522,7 @@ impl Node {
                     origin,
                     data_dir: cfg.data_dir.clone(),
                     folds: folds.clone(),
+                    fold_pieces,
                 };
                 let mut state = NodeClockState::new(clock.clone(), random_u64())
                     .with_handle(handle.clone())

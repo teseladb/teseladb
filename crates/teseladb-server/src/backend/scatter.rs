@@ -361,7 +361,9 @@ impl ServerBackend {
         concern: ReadConcern,
         to: &mpsc::Sender<Result<DataReply, RangeError>>,
     ) -> bool {
-        let Some(pool) = self.h.folds.as_ref() else { return false };
+        if self.h.folds.is_none() && self.h.fold_pieces == 0 {
+            return false;
+        }
         // The span of an index scan's keys stays on its core, where it runs with the document
         // operations (010 FR-034): behind the ranges of other aggregations on a fold thread it
         // took 4.1 ms where it took 1.7 (one-node load, runs n7c and n7).
@@ -380,7 +382,61 @@ impl ServerBackend {
             until: self.until(),
         };
         let to = to.clone();
-        pool.submit(Box::new(move |b: &mut ServerBackend| b.fold_range_for(ask, to))).is_ok()
+        match self.h.folds.as_ref() {
+            Some(pool) => pool
+                .submit(Box::new(move |b: &mut ServerBackend| b.fold_range_for(ask, to)))
+                .is_ok(),
+            None => self.fold_on_a_reactor(ask, to),
+        }
+    }
+
+    /// Folds the piece of `ask` as a task of one of the node's reactors, each in its turn, in
+    /// the background's scheduling group (012 FR-039): it reads the range's published view with
+    /// a backend of its own, as a fold thread does, and answers `to` once. `false` when the
+    /// task cannot be handed.
+    fn fold_on_a_reactor(
+        &self,
+        ask: FoldAsk,
+        to: mpsc::Sender<Result<DataReply, RangeError>>,
+    ) -> bool {
+        static TURN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let shards = u32::try_from(self.h.senders.len()).unwrap_or(1).max(1);
+        let turn = TURN.fetch_add(1, Ordering::Relaxed);
+        // The piece is folded as it is: its backend cuts nothing again.
+        let h = super::NodeHandle { folds: None, fold_pieces: 0, ..self.h.clone() };
+        let seed = self.rng ^ u64::from(turn);
+        let body = Box::new(move |_stop: &crate::client_tasks::TaskStop| {
+            ServerBackend::new(h, seed).fold_range_for(ask, to);
+        });
+        crate::client_tasks::spawn_background(turn % shards, body).is_some()
+    }
+
+    /// The ranges of `pending` cut into the pieces the node's reactors fold (012 FR-039): each
+    /// range this node leads, at the keys its view gives, so that the pieces of them all are
+    /// as many as the node was told. As they were when the node folds each range on its core or
+    /// on a fold thread, for a program without a filter over the stored bytes, and for a span
+    /// of an index scan's keys, which stays whole on its core.
+    fn in_pieces(&self, pending: Vec<Part>, program: &Program) -> Vec<Part> {
+        let each = self.h.fold_pieces.checked_div(pending.len()).unwrap_or(0);
+        if each < 2 || self.h.folds.is_some() || program.row_filter().is_none() {
+            return pending;
+        }
+        let mut out = Vec::with_capacity(pending.len() * each);
+        for p in pending {
+            let view = self.h.views.get(usize::from(p.core)).and_then(|v| v.get(p.group));
+            let cuts = match (view, p.most) {
+                (Some(view), None) => view.cuts(&p.from, &p.stop, each),
+                _ => Vec::new(),
+            };
+            let (group, core, most, seen) = (p.group, p.core, p.most, p.seen);
+            let mut from = p.from;
+            for cut in cuts {
+                let piece = std::mem::replace(&mut from, cut.clone());
+                out.push(Part { group, core, from: piece, stop: cut, most, seen: 0 });
+            }
+            out.push(Part { group, core, from, stop: p.stop, most, seen });
+        }
+        out
     }
 
     /// One part of `span` read from its range's view and folded by `program` on this thread
@@ -436,6 +492,7 @@ impl ServerBackend {
         concern: ReadConcern,
         left: &std::cell::Cell<bool>,
     ) -> Option<Scattered> {
+        let pending = self.in_pieces(pending, program);
         // In bytes once, for the ranges another node leads.
         let sent = std::cell::OnceCell::new();
         let mut groups: Vec<Vec<PartialGroups>> = vec![Vec::new(); pending.len()];
@@ -677,6 +734,7 @@ mod tests {
             origin: Instant::now(),
             data_dir: None,
             folds: None,
+            fold_pieces: 0,
         };
         let mut b = ServerBackend::new(h, 7);
         // A program as it travels: no `$match`, one group, the classic engine and its limit.
