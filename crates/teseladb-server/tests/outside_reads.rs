@@ -78,7 +78,10 @@ fn field(d: &Value, name: &str) -> Option<Value> {
 #[test]
 fn a_read_by_id_is_served_without_the_core_also_from_the_files() {
     let dir = Dir::new("by-id");
-    let lsm = LsmConfig { memtable_bytes: MEMTABLE, ..LsmConfig::default() };
+    // The blocks a flush writes do not stay in the cache here (004 FR-048): with them there, a
+    // read finds its block in the cache and whether any goes to the files is a matter of
+    // timing (one run in four did, once a reader looks again at a cache cell taken, FR-050).
+    let lsm = LsmConfig { memtable_bytes: MEMTABLE, keep_written: false, ..LsmConfig::default() };
     let cfg = NodeConfig { data_dir: Some(dir.0.clone()), lsm, ..config(Vec::new()) };
     let path = dir.0.clone();
     let lock = lock_dir(&dir.0).expect("locks the directory");

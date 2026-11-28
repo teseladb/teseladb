@@ -142,18 +142,6 @@ impl BlockCache {
         *self.files.entry(key.0).or_insert(0) += 1;
     }
 
-    /// Goes over every slot once and lets go of the data blocks their writer left (FR-048) that
-    /// nobody read since they were gone over last: a reader that comes to one later reads it
-    /// from the disk. The bytes that went.
-    pub(crate) fn age_written(&mut self) -> u64 {
-        let before = self.cache.used();
-        let written = |key: &(u64, u32)| (WRITTEN_SLOT..COLUMN_SLOT as u32).contains(&key.1);
-        for gone in self.cache.age(self.cache.slots(), written) {
-            self.unlist(gone);
-        }
-        before - self.cache.used()
-    }
-
     /// Caches the payload of a block, unless its file is retired ([`BlockCache::retire`]).
     pub(crate) fn insert(&mut self, file: u64, block: u32, payload: Bytes) {
         if !self.retired.contains(&file) {

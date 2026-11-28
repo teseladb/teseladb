@@ -573,12 +573,7 @@ fn lsm_metrics(out: &mut String, cores: &[(usize, crate::data::LsmSizes)]) {
     }
     // The Raft log of each core, on disk and in memory, and what its LSM writes (012 FR-016).
     type Gauge = (&'static str, &'static str, fn(&crate::data::LsmSizes) -> f64);
-    let per_core: [Gauge; 12] = [
-        (
-            "teseladb_lsm_cache_unread_dropped_bytes_total",
-            "Bytes of the blocks their writer left in each core's cache that went unread.",
-            |s| s.cache_unread_dropped as f64,
-        ),
+    let per_core: [Gauge; 11] = [
         (
             "teseladb_lsm_history_bytes",
             "Bytes of each core's history files, which its levels count too.",

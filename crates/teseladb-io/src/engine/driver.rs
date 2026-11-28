@@ -149,7 +149,7 @@ pub(crate) struct Driver<L: CoreLogic, X: CoreDisk> {
     /// ([`super::options::BACKGROUND_AGE_ENV`]).
     background_age: Option<Duration>,
     /// The longest the logic's storage leaves its background work behind the core's messages
-    /// in a diagnosis run ([`super::options::BACKGROUND_HOLD_ENV`]), and since when it does.
+    /// ([`super::options::BACKGROUND_HOLD`]), and since when it does.
     background_hold: Option<Duration>,
     held_since: Option<Instant>,
     /// How long a turn hands messages to the logic before it lets the shard run its other
@@ -337,6 +337,8 @@ impl<L: CoreLogic, X: CoreDisk> Driver<L, X> {
         self.take_inputs();
         parts.end(TurnPart::Inputs);
         self.run_background();
+        // What the messages added to the log goes out now (012 FR-040): a write waits for it.
+        self.pump_log();
         parts.end(TurnPart::Background);
         // Work the last turn left for this one (a scan that stopped at its share of a turn) goes
         // on once the shard ran its other tasks, part after part until the engine asks for the
@@ -375,7 +377,7 @@ impl<L: CoreLogic, X: CoreDisk> Driver<L, X> {
     }
 
     /// Tells the logic whether its storage leaves its background work for a later turn (012
-    /// FR-030): while messages wait for the core, for at most the bound of a diagnosis run.
+    /// FR-030): while messages wait for the core, for at most its bound.
     fn hold_background(&mut self) {
         let Some(most) = self.background_hold else { return };
         let waits = !self.inbox.is_empty() || !self.inputs.is_empty();
@@ -445,6 +447,37 @@ impl<L: CoreLogic, X: CoreDisk> Driver<L, X> {
         teseladb_stages::record(teseladb_stages::Stage::BackgroundWait, nanos(queued.elapsed()));
         let now = self.now();
         self.logic.on_message(m, now);
+    }
+
+    /// Hands the operations of the logic's log to their executor as soon as the turn took its
+    /// messages (012 FR-040), ahead of the work the turn goes on with, its tick and the storage's
+    /// background step, which the turn's other operations still wait for ([`Driver::pump`]).
+    fn pump_log(&mut self) {
+        let now = self.now();
+        let (mut to_port, mut to_disk) = (false, false);
+        while let Some(op) = self.logic.poll_log(now) {
+            self.busy_at = now;
+            if let Some(port) = self.log.as_mut().filter(|p| p.takes(&op)) {
+                to_port = true;
+                // Answered at once but for a sync, which the writer answers through the shard.
+                if let Some(done) = port.submit(op) {
+                    self.logic.on_io_done(done, IoClass::Log, now);
+                }
+                continue;
+            }
+            if !self.disk.submit(op, IoClass::Log) {
+                // Nothing can be made durable any more.
+                (self.stopped, self.disk_gone) = (true, true);
+                return;
+            }
+            to_disk = true;
+        }
+        if let Some(port) = self.log.as_mut().filter(|_| to_port) {
+            port.pump();
+        }
+        if to_disk && !self.disk.flush() {
+            (self.stopped, self.disk_gone) = (true, true);
+        }
     }
 
     /// Hands the logic's disk operations and frames to their executors. Anything handed out

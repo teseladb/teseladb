@@ -44,6 +44,10 @@ pub fn run() {
         ("document_operations_go_ahead_of_long_scans", document_operations_go_ahead_of_scans),
         ("work_that_goes_on_takes_few_turns", work_that_goes_on_takes_few_turns),
         (
+            "the_log_s_operations_go_out_before_the_work_a_turn_goes_on_with",
+            the_log_s_operations_go_out_before_the_work_a_turn_goes_on_with,
+        ),
+        (
             "a_long_turn_gives_the_shard_back_between_messages",
             a_long_turn_gives_the_shard_back_between_messages,
         ),
@@ -471,6 +475,22 @@ fn work_that_goes_on_takes_few_turns(e: &NodeEngine) {
     let mut turns = t.part_turns.clone();
     turns.dedup();
     assert!(turns.len() <= TURNS, "{PARTS} parts took {} turns", turns.len());
+}
+
+fn the_log_s_operations_go_out_before_the_work_a_turn_goes_on_with(e: &NodeEngine) {
+    // 012 FR-040: a turn that took a write hands its log's operations out before it goes on with
+    // the work an earlier turn left. Handed out with the rest at the end of the turn, an entry
+    // waited 0.15 ms on average, and 0.5 ms one time in ten, before its sync left for the log's
+    // writer (002 run d23f).
+    const PARTS: usize = 3;
+    let a = start(e, 0, 26, Toy::default());
+    send(&a, Cmd::LogAndParts(PARTS as u64));
+    thread::sleep(Duration::from_millis(100));
+    let (t, _, _) = stop(e, a);
+    assert_eq!(t.order.first(), Some(&"log"), "{:?}", t.order);
+    assert_eq!(t.order.iter().filter(|o| **o == "part").count(), PARTS, "{:?}", t.order);
+    let made = |d: &IoDone| matches!(d, IoDone::Ok(IoOp::Create { file, .. }) if *file == LOG_FILE);
+    assert!(t.done.iter().any(made), "the log's operation never came back: {:?}", t.done);
 }
 
 fn background_at_a_stop_answered(e: &NodeEngine) {

@@ -45,9 +45,9 @@ pub struct IoGroups {
     /// The cores' loops: the default group, or their own in a diagnosis run
     /// ([`crate::engine::options::CORE_SHARES_ENV`]).
     core: SchedulingGroup,
-    /// The folds of an aggregation's ranges as tasks of the reactors (012 FR-039): the
-    /// background's group, or their own in a diagnosis run
-    /// ([`crate::engine::options::FOLD_SHARES_ENV`]).
+    /// The folds of an aggregation's ranges as tasks of the reactors (012 FR-039): their own
+    /// group ([`crate::engine::options::FOLD_SHARES`]), or the background's when a run takes
+    /// their shares away ([`crate::engine::options::FOLD_SHARES_ENV`]).
     fold: SchedulingGroup,
 }
 

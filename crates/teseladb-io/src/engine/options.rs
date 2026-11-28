@@ -69,19 +69,27 @@ pub fn core_shares(env: Option<&str>) -> Option<u16> {
     env.and_then(|v| v.trim().parse::<u16>().ok()).filter(|shares| (least..=most).contains(shares))
 }
 
-/// The variable a diagnosis run sets to give the folds of an aggregation's ranges that run as
-/// tasks of the reactors (012 FR-039) a scheduling group of their own with that many shares.
-/// Unset, they run in the background's group. There, with 150 shares against the sessions'
-/// 1,000, the node of the one-node load served 2.1 % more and every operation of few documents
-/// improved, and the mean of the aggregation by a filter went from 13.7 to 24.3 ms (run n10f).
+/// The shares of the scheduling group of the folds of an aggregation's ranges that run as tasks
+/// of the reactors (012 FR-039): those of the main group. With 400 the p99 of the aggregation by
+/// a filter was 82.8 ms and with these 51.4 (002 series s4); 700 changed no indicator (series
+/// s5).
+pub const FOLD_SHARES: u16 = 1000;
+
+/// The variable that gives the folds' scheduling group other shares than [`FOLD_SHARES`], for a
+/// diagnosis run, or with `0` leaves the folds in the background's group. There, with 150
+/// shares against the sessions' 1,000, the node of the one-node load served 2.1 % more and the
+/// mean of the aggregation by a filter went from 13.7 to 24.3 ms (run n10f).
 pub const FOLD_SHARES_ENV: &str = "TESELADB_FOLD_SHARES";
 
-/// The shares of the folds' own scheduling group from the value of [`FOLD_SHARES_ENV`], if it
-/// is a whole number within the engine's bounds; otherwise none, and the folds run in the
-/// background's group.
+/// The shares of the folds' own scheduling group: [`FOLD_SHARES`], or the whole number within
+/// the engine's bounds that the value of [`FOLD_SHARES_ENV`] gives. None with `0`, and the
+/// folds run in the background's group.
 #[must_use]
 pub fn fold_shares(env: Option<&str>) -> Option<u16> {
-    core_shares(env)
+    match env.map(str::trim) {
+        Some("0") => None,
+        asked => Some(core_shares(asked).unwrap_or(FOLD_SHARES)),
+    }
 }
 
 /// The variable a diagnosis run sets to bound the wait of a background request (012 FR-030), in
@@ -101,23 +109,35 @@ pub fn background_age(env: Option<&str>) -> Option<Duration> {
         .map(Duration::from_micros)
 }
 
-/// The variable a diagnosis run sets for a core to leave the background work of its storage
-/// (flushes and compactions) for a later turn while messages wait in its mailbox (012 FR-030),
-/// with the longest it leaves it, in microseconds. Unset, every turn runs a stretch of that
-/// work: 17 % of the time of the cores of the one-node load (002 run s1-n14-r1).
+/// The longest a core leaves the background work of its storage (flushes and compactions) for
+/// a later turn while messages wait in its mailbox (012 FR-030). Run in every turn, that work
+/// was 17 % of the time of the cores of the one-node load (002 run s1-n14-r1). Left for this
+/// long the node served 4.4 % more with no indicator worse (series s4), and with twice as long
+/// four indicators were worse (series s5).
+pub const BACKGROUND_HOLD: Duration = Duration::from_micros(1000);
+
+/// The variable that changes [`BACKGROUND_HOLD`] for a diagnosis run, in microseconds; with `0`
+/// every turn runs a stretch of the storage's background work.
 pub const BACKGROUND_HOLD_ENV: &str = "TESELADB_BACKGROUND_HOLD_US";
 
 /// The longest [`BACKGROUND_HOLD_ENV`] may ask for, in microseconds.
 const BACKGROUND_HOLD_MOST_US: u64 = 100_000;
 
-/// The longest a core leaves its storage's background work behind its messages, from the
-/// value of [`BACKGROUND_HOLD_ENV`]: a whole number of microseconds from 1 to
-/// [`BACKGROUND_HOLD_MOST_US`]; otherwise none, and no turn leaves it.
+/// The longest a core leaves its storage's background work behind its messages:
+/// [`BACKGROUND_HOLD`], or the whole number of microseconds from 1 to
+/// [`BACKGROUND_HOLD_MOST_US`] that the value of [`BACKGROUND_HOLD_ENV`] gives. None with `0`,
+/// and no turn leaves it.
 #[must_use]
 pub fn background_hold(env: Option<&str>) -> Option<Duration> {
-    env.and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|micros| (1..=BACKGROUND_HOLD_MOST_US).contains(micros))
-        .map(Duration::from_micros)
+    match env.map(str::trim) {
+        Some("0") => None,
+        asked => Some(
+            asked
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|micros| (1..=BACKGROUND_HOLD_MOST_US).contains(micros))
+                .map_or(BACKGROUND_HOLD, Duration::from_micros),
+        ),
+    }
 }
 
 /// Whether a turn leaves the storage's background work for a later one (012 FR-030): messages
@@ -702,13 +722,16 @@ mod tests {
     }
 
     #[test]
-    fn the_folds_get_their_own_group_only_for_a_diagnosis_and_within_the_engines_bounds() {
-        assert_eq!(fold_shares(None), None);
+    fn the_folds_have_a_group_of_their_own_with_the_main_group_s_shares_unless_a_run_says() {
+        assert_eq!(fold_shares(None), Some(FOLD_SHARES));
+        assert_eq!(FOLD_SHARES, 1000);
         assert_eq!(fold_shares(Some(" 400 ")), Some(400));
         assert_eq!(fold_shares(Some("1")), Some(1));
-        assert_eq!(fold_shares(Some("0")), None);
-        assert_eq!(fold_shares(Some("1001")), None);
-        assert_eq!(fold_shares(Some("many")), None);
+        // With 0 they run in the background's group.
+        assert_eq!(fold_shares(Some(" 0 ")), None);
+        // What is no number of shares leaves the node's own.
+        assert_eq!(fold_shares(Some("1001")), Some(FOLD_SHARES));
+        assert_eq!(fold_shares(Some("many")), Some(FOLD_SHARES));
     }
 
     #[test]
@@ -721,13 +744,17 @@ mod tests {
     }
 
     #[test]
-    fn the_storage_s_background_work_is_left_behind_messages_only_in_a_diagnosis_and_for_so_long() {
+    fn the_storage_s_background_work_is_left_behind_messages_for_a_millisecond_unless_a_run_says() {
         let us = Duration::from_micros;
-        assert_eq!(background_hold(None), None);
-        assert_eq!(background_hold(Some("1000")), Some(us(1000)));
+        assert_eq!(background_hold(None), Some(BACKGROUND_HOLD));
+        assert_eq!(BACKGROUND_HOLD, us(1000));
+        assert_eq!(background_hold(Some("2000")), Some(us(2000)));
         assert_eq!(background_hold(Some(" 250 ")), Some(us(250)));
-        for bad in ["0", "100001", "x", ""] {
-            assert_eq!(background_hold(Some(bad)), None, "{bad}");
+        // With 0 no turn leaves it.
+        assert_eq!(background_hold(Some(" 0 ")), None);
+        // What is no time within the bounds leaves the node's own.
+        for bad in ["100001", "x", ""] {
+            assert_eq!(background_hold(Some(bad)), Some(BACKGROUND_HOLD), "{bad}");
         }
         // Left while messages wait, until it was left for the bound.
         assert!(holds_background(true, None, us(1000)));
