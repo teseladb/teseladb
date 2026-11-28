@@ -154,6 +154,28 @@ fn small_pages_args(off: bool) -> Vec<String> {
     }
 }
 
+/// The variable that makes the engine lock its memory and fault it all in as it starts, with the
+/// value `1`, for a diagnosis run (023 FR-044): no shard then waits for the fault of a page it
+/// takes fresh, nor for the system to compact its memory for a huge page. On the one-node load a
+/// stretch of the LSM's background work held its core for 131 to 524 ms of wall time (runs n9c
+/// and n9) where the stall detector saw no more than 75 ms of CPU (run n7s), and the system
+/// counted 436 to 1,777 compaction stalls a run. Not an option of the node.
+pub const LOCK_MEMORY_ENV: &str = "TESELADB_ENGINE_LOCK_MEMORY";
+
+/// Whether the value `env` of [`LOCK_MEMORY_ENV`] asks the engine to lock its memory.
+#[must_use]
+pub fn locks_memory(env: Option<&str>) -> bool {
+    env.map(str::trim) == Some("1")
+}
+
+/// The engine's option that locks its memory and faults it in as it starts.
+fn lock_memory_args(lock: bool) -> Vec<String> {
+    match lock {
+        true => vec!["--lock-memory".to_owned(), "1".to_owned()],
+        false => Vec::new(),
+    }
+}
+
 /// The variable that sets how often, at most, an idle shard of the engine gives back to the
 /// system the memory that stayed free, in milliseconds, for a diagnosis run; `0`: never.
 /// Without it the engine's own period, a second. Memory given back is faulted in again when its
@@ -352,6 +374,8 @@ impl EngineConfig {
         a.extend(stall_report_args(stall_reports_per_minute(reports.as_deref())));
         let huge_pages = std::env::var(HUGE_PAGES_ENV).ok();
         a.extend(small_pages_args(huge_pages_off(huge_pages.as_deref())));
+        let lock = std::env::var(LOCK_MEMORY_ENV).ok();
+        a.extend(lock_memory_args(locks_memory(lock.as_deref())));
         let release = std::env::var(MEMORY_RELEASE_ENV).ok();
         a.extend(memory_release_args(memory_release_ms(release.as_deref())));
         a.extend([
@@ -683,6 +707,17 @@ mod tests {
         assert!(!serves_background(true, ms(0), Some(ms(1))));
         assert!(serves_background(true, ms(1), Some(ms(1))));
         assert!(serves_background(false, ms(0), Some(ms(1))));
+    }
+
+    #[test]
+    fn the_engine_locks_its_memory_only_for_a_diagnosis() {
+        assert!(!locks_memory(None));
+        assert!(locks_memory(Some(" 1 ")));
+        assert!(!locks_memory(Some("0")) && !locks_memory(Some("")) && !locks_memory(Some("on")));
+        assert_eq!(lock_memory_args(false), Vec::<String>::new());
+        assert_eq!(pair(&lock_memory_args(true), "--lock-memory").as_deref(), Some("1"));
+        // A node that is told nothing leaves the engine's memory as it was.
+        assert!(!EngineConfig::default().args().iter().any(|x| x == "--lock-memory"));
     }
 
     #[test]

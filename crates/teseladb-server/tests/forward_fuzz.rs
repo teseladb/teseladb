@@ -60,6 +60,7 @@ fn requests() -> Vec<RemoteReq> {
                 txn: TxnId(42),
                 read_ts: at,
                 writes: vec![(vec![1, 4], IntentOp::Put { value_type: 3, value: vec![1] })],
+                settled: false,
             },
             deadline: Some(99),
         },

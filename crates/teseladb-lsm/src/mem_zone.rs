@@ -5,10 +5,15 @@
 //!
 //! The summaries are the core's, as the rest of what a memtable keeps of itself: a version
 //! widens its collection's summary before it goes into the tree, and only the scans of the core
-//! ask. A summary covers every version of its collection in the memtable, old ones too; a
+//! ask them. The scans of other threads ask what the core published of them after its last
+//! batch ([`ZonesSnapshot`]): a fold of an aggregation that runs off its core read its whole
+//! interval without them, 61 % more entries on the one-node load (run n10f of 002).
+//! A summary covers every version of its collection in the memtable, old ones too; a
 //! deletion and a history value match no filter and leave it as it is. An intent, a `Retract` or
 //! a value that is not a document leaves the collection without a summary until the memtable
 //! goes.
+
+use std::sync::Arc;
 
 use teseladb_keys::space;
 use teseladb_keys::zone::{Bounds, Zones};
@@ -21,7 +26,7 @@ use crate::{DOCUMENT_VALUE, HISTORY_VALUE};
 const MAX_FIELDS: usize = 16;
 
 /// What a memtable knows of the documents of one collection.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Summary {
     /// A version that is neither a document, the history of one nor a deletion came: the
     /// summary says nothing any more.
@@ -95,8 +100,42 @@ impl Zones for Summary {
 /// ([`space::documents_prefix`]).
 #[derive(Debug, Default)]
 pub(crate) struct MemZones {
-    collections: Vec<(Box<[u8]>, Summary)>,
+    /// Each summary is shared with the snapshots taken of it: the next version of its
+    /// collection copies it first.
+    collections: Collections,
     encoded: Vec<u8>,
+}
+
+/// The summaries by the prefix of their collection's documents.
+type Collections = Vec<(Arc<[u8]>, Arc<Summary>)>;
+
+/// Whether a version of the documents under `prefix` may be one `may_match` accepts, by the
+/// summaries `collections`: `false` when there is none of them, or theirs rules it out.
+fn asked(collections: &Collections, prefix: &[u8], may_match: &dyn Fn(&dyn Zones) -> bool) -> bool {
+    match collections.iter().find(|(p, _)| &**p == prefix) {
+        None => false,
+        Some((_, s)) => s.unknown || may_match(s.as_ref()),
+    }
+}
+
+/// The summaries of a memtable as they were once `noted` of its versions had come, which the
+/// core publishes for the scans of other threads (FR-039).
+#[derive(Debug, Default)]
+pub(crate) struct ZonesSnapshot {
+    noted: u64,
+    collections: Collections,
+}
+
+impl ZonesSnapshot {
+    /// How many versions of the memtable had come when it was taken.
+    pub(crate) fn noted(&self) -> u64 {
+        self.noted
+    }
+
+    /// As [`MemZones::may_match`], of the versions it covers.
+    pub(crate) fn may_match(&self, prefix: &[u8], may_match: &dyn Fn(&dyn Zones) -> bool) -> bool {
+        asked(&self.collections, prefix, may_match)
+    }
 }
 
 impl MemZones {
@@ -109,13 +148,16 @@ impl MemZones {
             Some(at) => at,
             None => {
                 let before = self.collections.capacity();
-                self.collections.push((prefix.into(), Summary::default()));
+                self.collections.push((prefix.into(), Arc::default()));
                 let slots = self.collections.capacity() - before;
-                grown += slots * size_of::<(Box<[u8]>, Summary)>() + prefix.len();
+                grown += slots * size_of::<(Arc<[u8]>, Arc<Summary>)>()
+                    + prefix.len()
+                    + size_of::<Summary>();
                 self.collections.len() - 1
             }
         };
-        let summary = &mut self.collections[at].1;
+        // Its own copy, if a snapshot holds the one it had.
+        let summary = Arc::make_mut(&mut self.collections[at].1);
         let before = summary.heap_bytes();
         summary.add(kind, value, &mut self.encoded);
         // A set of values that became an interval holds less: the count only grows.
@@ -126,10 +168,13 @@ impl MemZones {
     /// Whether a version of the documents under `prefix` may be one `may_match` accepts:
     /// `false` when the memtable holds no version of them, or their summary rules it out.
     pub(crate) fn may_match(&self, prefix: &[u8], may_match: &dyn Fn(&dyn Zones) -> bool) -> bool {
-        match self.collections.iter().find(|(p, _)| &**p == prefix) {
-            None => false,
-            Some((_, s)) => s.unknown || may_match(s),
-        }
+        asked(&self.collections, prefix, may_match)
+    }
+
+    /// What the summaries hold now that `noted` versions have come, for the scans of other
+    /// threads: the summaries themselves, shared.
+    pub(crate) fn snapshot(&self, noted: u64) -> ZonesSnapshot {
+        ZonesSnapshot { noted, collections: self.collections.clone() }
     }
 }
 

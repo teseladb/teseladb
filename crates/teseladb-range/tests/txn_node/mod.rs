@@ -170,7 +170,7 @@ pub fn put(v: &[u8]) -> IntentOp {
 
 pub fn intents(txn: TxnId, read_ts: Hlc, writes: &[(&[u8], IntentOp)]) -> TxnOp {
     let writes = writes.iter().map(|(k, op)| (k.to_vec(), op.clone())).collect();
-    TxnOp::PutIntents { txn, read_ts, writes }
+    TxnOp::PutIntents { txn, read_ts, writes, settled: false }
 }
 
 pub fn intents_mark(r: Result<Reply, RangeError>) -> Hlc {

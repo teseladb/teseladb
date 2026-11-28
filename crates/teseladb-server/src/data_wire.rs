@@ -262,6 +262,12 @@ pub enum RemoteReply {
         /// Mark.
         ts: Hlc,
     },
+    /// A transaction's intents written at mark `ts` and applied on this node's leader (008
+    /// FR-021, D-192). To another node it goes as [`RemoteReply::Intents`].
+    IntentsApplied {
+        /// Mark.
+        ts: Hlc,
+    },
     /// The transaction record a record change or a push left.
     Record(TxnRecord),
     /// A piece of a backup: not ready yet, or the sizes of the export's files and the bytes
@@ -802,7 +808,7 @@ pub fn encode_reply(r: &Result<RemoteReply, RangeError>) -> Vec<u8> {
                 e.u8(*t).bytes(v);
             }
         }
-        Ok(RemoteReply::Intents { ts }) => {
+        Ok(RemoteReply::Intents { ts } | RemoteReply::IntentsApplied { ts }) => {
             e.u8(OK_INTENTS).u64(ts.physical).u32(ts.logical);
         }
         Ok(RemoteReply::Record(record)) => {

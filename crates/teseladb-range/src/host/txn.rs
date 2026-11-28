@@ -18,6 +18,16 @@ use crate::intents::{
 };
 use crate::mutate::live_size_of;
 
+/// Checks of a transaction's intents answered since the process started ([`intent_checks`]).
+static INTENT_CHECKS: AtomicU64 = AtomicU64::new(0);
+
+/// How many times a range of this process was asked, before a commit, whether a transaction's
+/// intents were applied (008 FR-021), since it started: a batch whose intents answered applied
+/// asks for none (D-192).
+pub fn intent_checks() -> u64 {
+    INTENT_CHECKS.load(Ordering::Relaxed)
+}
+
 /// What a transaction asks of one range.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TxnOp {
@@ -29,6 +39,10 @@ pub enum TxnOp {
         read_ts: Hlc,
         /// The keys and what each will write, without repeated keys.
         writes: Vec<(Vec<u8>, IntentOp)>,
+        /// Its coordinator commits right after this write (a batch, D-192): whoever sends it to
+        /// the range asks for the range's majority, and the answer, which comes once the
+        /// intents are applied, says so ([`Reply::IntentsApplied`]). Not carried between nodes.
+        settled: bool,
     },
     /// Changes the record of `txn`, which this range holds (FR-001, FR-004).
     EndTxn {
@@ -363,7 +377,7 @@ fn evaluate_txn(
     (counted, sized): (bool, bool),
 ) -> Result<(Command, Option<TxnRecord>), RangeError> {
     match op {
-        TxnOp::PutIntents { txn, read_ts, writes } => {
+        TxnOp::PutIntents { txn, read_ts, writes, .. } => {
             let mut intents = Vec::with_capacity(writes.len());
             for ((key, op), v) in writes.iter().zip(versions) {
                 let latest = v.first().map(latest_of);
@@ -597,6 +611,7 @@ impl RangeHost {
             return true;
         }
         if let TxnOp::CheckIntents { txn, .. } = **op {
+            INTENT_CHECKS.fetch_add(1, Ordering::Relaxed);
             let answer = held_intents(txn, &versions);
             // Its transaction commits next, and a read that begins after the commit has to see
             // it: from now on a scan outside the core reads a view that applied these intents
@@ -764,7 +779,17 @@ impl RangeHost {
                 let reply = match deciding {
                     // The commit is refused from this entry on.
                     true => Reply::Batch(Vec::new()),
-                    false => record.map_or(Reply::Intents { ts }, Reply::Record),
+                    false => {
+                        // Intents that answer once applied say so (FR-021, D-192): their
+                        // transaction commits without asking for them again.
+                        let applied = matches!(**op, TxnOp::PutIntents { settled: true, .. })
+                            && m.ack == AckWhen::Applied;
+                        let intents = match applied {
+                            true => Reply::IntentsApplied { ts },
+                            false => Reply::Intents { ts },
+                        };
+                        record.map_or(intents, Reply::Record)
+                    }
                 };
                 let reply = Some(Box::new(reply));
                 let p = Proposal {

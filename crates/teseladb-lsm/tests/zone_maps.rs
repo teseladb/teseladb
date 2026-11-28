@@ -520,10 +520,12 @@ fn the_summary_of_a_memtable_is_by_collection() {
     assert_eq!(both.kept().len(), DOCS as usize);
 }
 
-/// The summaries of the memtables are their core's: a scan from another thread does not ask
-/// them, reads the interval as before and gives the same documents as the core's.
+/// A scan from another thread asks the zones of the memtables the core published after its last
+/// batch (FR-039), and plans its spans with them as the core's does: with a filter no source can
+/// match it reads nothing. Without them it read its whole interval, 61 % more entries in the
+/// folds of the one-node load that ran off their cores (run n10f of 002).
 #[test]
-fn a_filtered_scan_from_another_thread_reads_the_memtables() {
+fn a_filtered_scan_from_another_thread_asks_the_published_zones_of_the_memtables() {
     let mut disk = MemDisk::new();
     let mut lsm = open(&cfg(), &mut disk);
     let mut index = 0;
@@ -534,13 +536,52 @@ fn a_filtered_scan_from_another_thread_reads_the_memtables() {
     flush(&mut lsm, &mut disk);
     for i in (0..DOCS).step_by(3) {
         index += 1;
-        lsm.put(G, index, &key(i), ts(4, 0), &doc(if i % 2 == 0 { 2 } else { 500 })).unwrap();
+        lsm.put(G, index, &key(i), ts(4, 0), &doc(2)).unwrap();
+    }
+    lsm.publish();
+    let found_nothing = plans(ScanPlan::Nothing);
+    let (rows, _) = shared_scan(&lsm, &mut disk, true);
+    assert!(kept(&rows).is_empty());
+    assert!(plans(ScanPlan::Nothing) > found_nothing, "it read its interval");
+    assert_eq!(
+        plans(ScanPlan::OffCore),
+        0,
+        "a scan read its whole interval for being off its core"
+    );
+    // With documents the filter accepts in the memtable, it gives the same as the core's.
+    for i in (1..DOCS).step_by(6) {
+        index += 1;
+        lsm.put(G, index, &key(i), ts(5, 0), &doc(500)).unwrap();
     }
     lsm.publish();
     let (rows, _) = shared_scan(&lsm, &mut disk, true);
     let from_the_core = read(&mut lsm, &mut disk, 9, true);
     assert_eq!(kept(&rows), from_the_core.kept());
-    assert_eq!(kept(&rows).len(), (0..DOCS).step_by(3).filter(|i| i % 2 == 1).count());
+    assert_eq!(kept(&rows).len(), (1..DOCS).step_by(6).count());
+}
+
+/// The published zones cover the versions that had come when the core published them. A scan of
+/// another thread that finds the memtable with a later version does not ask them: the memtable
+/// may hold a match, and what came after the core's last batch is not left out.
+#[test]
+fn a_version_after_the_published_zones_keeps_its_memtable_read_from_another_thread() {
+    let mut disk = MemDisk::new();
+    let mut lsm = open(&cfg(), &mut disk);
+    let mut index = 0;
+    for i in 0..DOCS {
+        index += 1;
+        lsm.put(G, index, &key(i), ts(2, 0), &doc(1)).unwrap();
+    }
+    flush(&mut lsm, &mut disk);
+    index += 1;
+    lsm.put(G, index, &key(0), ts(4, 0), &doc(2)).unwrap();
+    lsm.publish();
+    // After the core published: its zones say nothing of this one.
+    index += 1;
+    lsm.put(G, index, &key(3), ts(5, 0), &doc(500)).unwrap();
+    let (rows, _) = shared_scan(&lsm, &mut disk, true);
+    let found: Vec<i32> = kept(&rows).into_iter().map(|(_, a)| a).collect();
+    assert_eq!(found, vec![500], "the document that came after the zones were published");
 }
 
 /// A core's file holds the documents of several collections. A read above every version of this

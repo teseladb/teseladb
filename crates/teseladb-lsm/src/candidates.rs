@@ -49,7 +49,9 @@ const PIECE_BLOCKS: usize = 1024;
 /// reads its whole interval when it does (012 FR-015): the node counts each.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScanPlan {
-    /// It does not run on the core that writes the memtables, and reads its whole interval.
+    /// It does not run on the core that writes the memtables and reads its whole interval. No
+    /// scan counts it since those of other threads ask the published zones of the memtables;
+    /// the label stays for the node's metrics.
     OffCore,
     /// Its interval reaches beyond one collection: the whole interval.
     Beyond,
@@ -130,7 +132,8 @@ fn after(key: &[u8]) -> Vec<u8> {
 
 /// The spans of `[start, end)` where a source of `v` may hold a version that `may_match`
 /// accepts, for a read at `read`. `core`: the scan runs on the core that writes the memtables,
-/// the only one that may ask them for their summaries; any other reads the whole interval.
+/// the only one that may ask them for their summaries; any other asks what the core published
+/// of them.
 pub(crate) fn plan(
     v: &Version,
     (start, end): (&[u8], &[u8]),
@@ -138,10 +141,6 @@ pub(crate) fn plan(
     core: bool,
     may_match: &dyn Fn(&dyn Zones) -> bool,
 ) -> Plan {
-    if !core {
-        count(ScanPlan::OffCore);
-        return Plan::Whole;
-    }
     let Some((docs, docs_end)) = space::documents_span(start, end) else {
         count(ScanPlan::Beyond);
         return Plan::Whole;
@@ -155,7 +154,11 @@ pub(crate) fn plan(
     for m in &v.memtables {
         for (lo, hi, summarised) in parts {
             let (lo, hi) = (lo.max(start), hi.min(end));
-            if lo < hi && m.holds_in(lo, hi) && (!summarised || m.may_match(&docs, may_match)) {
+            let matches = || match core {
+                true => m.may_match(&docs, may_match),
+                false => m.may_match_published(&docs, may_match),
+            };
+            if lo < hi && m.holds_in(lo, hi) && (!summarised || matches()) {
                 if lo == start && hi == end {
                     count(ScanPlan::Memtable);
                     return Plan::Whole;

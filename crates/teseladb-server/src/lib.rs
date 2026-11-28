@@ -61,6 +61,7 @@ pub mod log;
 pub mod log_place;
 pub mod logic;
 pub mod lookup;
+pub mod lsm_stretch;
 pub mod mcp_stdio;
 pub mod memory;
 pub mod merges;

@@ -8,7 +8,7 @@
 mod io;
 mod requests;
 
-pub use io::Polled;
+pub use io::{Polled, StepRan};
 mod schedule;
 mod write;
 
@@ -228,6 +228,8 @@ pub struct Lsm {
     pub(crate) next_file: u64,
     flush_job: Option<FlushJob>,
     bg_job: Option<Job>,
+    /// What the last step of background work ran ([`Lsm::last_step`]).
+    step_ran: io::StepRan,
     /// The compaction set aside, between two of its disk operations, while an export runs
     /// (FR-028); it goes on when no export waits.
     parked: Option<Job>,
@@ -348,6 +350,7 @@ impl Lsm {
             },
             flush_job: None,
             bg_job: None,
+            step_ran: io::StepRan::default(),
             parked: None,
             inflight: None,
             retry: None,
@@ -436,6 +439,11 @@ impl Lsm {
     /// batch it applies. Writes to the active memtable are seen without it; a new memtable or new
     /// files are not.
     pub fn publish(&self) {
+        // The zones of the memtables first: a scan of another thread that takes the version
+        // finds them at least as new (FR-039).
+        for m in &self.version.memtables {
+            m.publish_zones();
+        }
         self.shared.publish(self.version.clone());
     }
 

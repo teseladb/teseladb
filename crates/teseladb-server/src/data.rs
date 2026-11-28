@@ -1163,7 +1163,9 @@ impl DataCore {
             // before it commits (FR-021, D-160).
             RemoteReq::Txn { op, deadline } => {
                 let wc = match op {
-                    teseladb_range::host::TxnOp::PutIntents { .. } => {
+                    // Those of a batch that commits next wait for the majority like the rest:
+                    // their answer says they are applied and no check follows (D-192).
+                    teseladb_range::host::TxnOp::PutIntents { settled: false, .. } => {
                         WriteConcern { w: W::Nodes(1), j: false }
                     }
                     _ => WriteConcern { w: W::Majority, j: true },
@@ -1401,7 +1403,7 @@ impl DataCore {
                         Reply::Batch(rows) => {
                             DataReply::Get(rows.into_iter().next().map(|(_, (_, v))| v))
                         }
-                        Reply::Intents { ts } => DataReply::Put(ts),
+                        Reply::Intents { ts } | Reply::IntentsApplied { ts } => DataReply::Put(ts),
                         Reply::Record(record) => DataReply::Get(Some(record.encode())),
                         // A stream's read comes as a remote request, never from the handle.
                         Reply::Changes { .. } | Reply::Barrier => DataReply::Get(None),
@@ -1976,14 +1978,21 @@ impl DataCore {
         core: &mut MultiRaftCore<CoreSm>,
         now: Nanos,
     ) -> Option<(IoOp, IoOwner, IoClass)> {
-        let (polled, done) = {
+        let began = std::time::Instant::now();
+        let (polled, done, ran) = {
             let mut lsm = self.lsm.borrow_mut();
             // One step of its background work a turn (004 FR-030).
             let polled = lsm.poll_io_step(now);
             // A job that ended inside `poll_io_step` (an export) is only told here.
-            (polled, lsm.take_completions())
+            (polled, lsm.take_completions(), lsm.last_step())
         };
+        let stepped = began.elapsed();
         self.lsm_done(core, done, now);
+        // A stretch that held the core long says what it ran.
+        let stretch = (began.elapsed(), stepped);
+        if let Some(line) = crate::lsm_stretch::line(core.core_index(), stretch.0, stretch.1, ran) {
+            crate::log::defer(line);
+        }
         self.tell_failure();
         self.lsm_more = matches!(polled, Polled::More);
         if let Polled::Op(op) = polled {
@@ -2144,6 +2153,7 @@ fn remote_reply(reply: Reply) -> Result<RemoteReply, RangeError> {
         }
         Reply::Value { ts, value } => RemoteReply::Value { ts, value },
         Reply::Intents { ts } => RemoteReply::Intents { ts },
+        Reply::IntentsApplied { ts } => RemoteReply::IntentsApplied { ts },
         Reply::Record(record) => RemoteReply::Record(record),
         Reply::Changes { rows, to, oldest_intent } => {
             RemoteReply::Changes { rows, to, oldest_intent }

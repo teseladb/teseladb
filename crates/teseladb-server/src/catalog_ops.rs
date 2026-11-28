@@ -357,6 +357,13 @@ impl CatalogOps {
         Some(None)
     }
 
+    /// Whether an answer waits for the authorization fence alone: this node's copy applied its
+    /// index and the fence, at `fenced`, has not passed it. The fence's next step is what it
+    /// waits for (013 FR-012).
+    pub fn awaits_fence(&self, applied_here: u64, fenced: u64) -> bool {
+        self.waiting.iter().any(|(i, fence, _, _)| *fence && *i <= applied_here && *i > fenced)
+    }
+
     /// Sends the answers whose index this node's copy applied and, for those that wait for it,
     /// the authorization fence has passed (`fenced`).
     pub fn poll(&mut self, applied_here: u64, fenced: u64) {
