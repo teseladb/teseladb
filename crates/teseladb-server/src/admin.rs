@@ -734,10 +734,21 @@ fn lsm_metrics(out: &mut String, cores: &[(usize, crate::data::LsmSizes)]) {
         let _ = writeln!(out, "{name}{{plan=\"{}\"}} {n}", plan.label());
     }
     let (gets, probes) = teseladb_lsm::outside_probes();
+    let (busy_readers, busy_cores) = teseladb_lsm::shared_cache_busy();
     let scans = teseladb_lsm::scan_totals();
     let took = teseladb_lsm::scan_breakdown();
     let rows = [
         ("teseladb_lsm_outside_gets_total", "Point reads served on connections' threads.", gets),
+        (
+            "teseladb_lsm_shared_cache_busy_readers_total",
+            "Lookups of the shared block caches by readers on other threads that found their shard held and took the block as not cached.",
+            busy_readers,
+        ),
+        (
+            "teseladb_lsm_shared_cache_busy_cores_total",
+            "Lookups of the shared block caches by the cores that found their shard held and took the block as not cached.",
+            busy_cores,
+        ),
         (
             "teseladb_lsm_outside_probes_total",
             "Files those point reads searched past their filters.",

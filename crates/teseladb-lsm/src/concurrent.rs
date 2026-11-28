@@ -240,7 +240,11 @@ impl SharedLsm {
     /// reader holds its shard, which the core then takes as a miss rather than wait.
     pub(crate) fn cached(&self, file: u64, block: u32) -> Option<Bytes> {
         let shard = self.inner.shard(file, block as usize);
-        shard.try_with(|c| c.get(file, block)).flatten()
+        let found = shard.try_with(|c| c.get(file, block));
+        if found.is_none() {
+            BUSY_FOR_CORES.fetch_add(1, Ordering::Relaxed);
+        }
+        found.flatten()
     }
 
     /// Whether block `block` of `file` is cached (`false` when a reader holds its shard).
@@ -294,6 +298,18 @@ impl Inner {
     }
 }
 
+/// Lookups of the shared cache that found their shard held by another thread and took the
+/// block as not cached: those of readers on other threads, and those of the cores.
+static BUSY_FOR_READERS: AtomicU64 = AtomicU64::new(0);
+static BUSY_FOR_CORES: AtomicU64 = AtomicU64::new(0);
+
+/// The lookups of the shared block caches that found their shard held by another thread since
+/// the process started, of readers on other threads and of the cores: each one took its block
+/// as not cached, and a reader then reads it from its file.
+pub fn shared_cache_busy() -> (u64, u64) {
+    (BUSY_FOR_READERS.load(Ordering::Relaxed), BUSY_FOR_CORES.load(Ordering::Relaxed))
+}
+
 /// Point reads from other threads that ended, and the files they searched.
 static OUTSIDE_GETS: AtomicU64 = AtomicU64::new(0);
 static OUTSIDE_PROBES: AtomicU64 = AtomicU64::new(0);
@@ -316,6 +332,9 @@ impl Source<'_> {
     fn payload(&mut self, table: &Arc<Table>, slot: usize) -> Option<Bytes> {
         let cached =
             self.inner.shard(table.number, slot).try_with(|c| c.get(table.number, slot as u32));
+        if cached.is_none() {
+            BUSY_FOR_READERS.fetch_add(1, Ordering::Relaxed);
+        }
         if let Some(Some(payload)) = cached {
             return Some(payload);
         }
@@ -445,6 +464,14 @@ pub struct SharedScan {
 }
 
 impl SharedScan {
+    /// Hands back the keys of items whose reader keeps nothing of them, and leaves `keys`
+    /// empty: the scan copies its next keys into their bytes ([`Scan::recycle`]).
+    pub fn recycle(&mut self, keys: &mut Vec<Vec<u8>>) {
+        for key in keys.drain(..) {
+            self.scan.recycle(key);
+        }
+    }
+
     /// The next key's visible version.
     pub fn next(&mut self, shared: &SharedLsm) -> SharedStep {
         self.step(shared, None)
