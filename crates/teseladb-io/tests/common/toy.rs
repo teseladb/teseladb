@@ -56,6 +56,8 @@ pub enum Cmd {
     Scan(u64),
     /// Work of this many parts that goes on without anything arriving ([`CoreLogic::runnable`]).
     Parts(u64),
+    /// An operation of the log ([`CoreLogic::poll_log`]) and work of this many parts.
+    LogAndParts(u64),
     /// Hand this message to another core through its sender (from the core's own shard).
     Relay(CoreSender<Cmd>, Box<Cmd>),
 }
@@ -97,7 +99,15 @@ pub struct Toy {
     pub turns: u64,
     /// The turn each part of [`Cmd::Parts`] ran in.
     pub part_turns: Vec<u64>,
+    /// The operations of its log still to hand out ([`CoreLogic::poll_log`]).
+    pub log: Vec<IoOp>,
+    /// What the core asked of it, in order: `log` for each operation of its log it gave, `part`
+    /// for each part of work it went on with.
+    pub order: Vec<&'static str>,
 }
+
+/// The file of the toy's log.
+pub const LOG_FILE: FileId = FileId(99);
 
 pub fn ack(req: u64) -> PeerMsg {
     PeerMsg::ForwardResp { req, hlc: None, body: Bytes::new() }
@@ -107,6 +117,7 @@ pub fn ack(req: u64) -> PeerMsg {
 /// (012 FR-028), the rest the data's.
 pub fn class_of(op: &IoOp) -> IoClass {
     match op {
+        IoOp::Create { file, .. } if *file == LOG_FILE => IoClass::Log,
         IoOp::WriteAt { .. } => IoClass::Background,
         _ => IoClass::Data,
     }
@@ -140,9 +151,22 @@ impl CoreLogic for Toy {
         self.clocks += 1;
     }
 
-    fn poll_io(&mut self, _now: Nanos) -> Option<(IoOp, IoClass)> {
+    fn poll_log(&mut self, _now: Nanos) -> Option<IoOp> {
+        if self.log.is_empty() {
+            return None;
+        }
+        self.in_flight += 1;
+        self.order.push("log");
+        Some(self.log.remove(0))
+    }
+
+    fn poll_io(&mut self, now: Nanos) -> Option<(IoOp, IoClass)> {
         if let Some(room) = self.first_poll_room.take() {
             room.store(teseladb_sys::deep_stack::room_here().unwrap_or(0), Ordering::SeqCst);
+        }
+        // The log's first, as a node's logic gives them.
+        if let Some(op) = self.poll_log(now) {
+            return Some((op, IoClass::Log));
         }
         if self.io.is_empty() || (self.one_by_one && self.in_flight > 0) {
             // The call that ends a turn's operations.
@@ -206,6 +230,11 @@ impl CoreLogic for Toy {
             Cmd::Stall(d) => thread::sleep(d),
             Cmd::Request(id) | Cmd::Scan(id) => self.served.push(id),
             Cmd::Parts(n) => self.parts_left = n,
+            Cmd::LogAndParts(n) => {
+                let path = PathBuf::from("log");
+                self.log.push(IoOp::Create { file: LOG_FILE, path, prealloc: 0 });
+                self.parts_left = n;
+            }
             Cmd::Relay(to, msg) => {
                 let _ = to.send(CoreInput::App(*msg));
             }
@@ -247,7 +276,7 @@ impl CoreLogic for Toy {
     }
 
     fn io_settled(&self) -> bool {
-        self.io.is_empty() && self.in_flight == 0
+        self.io.is_empty() && self.log.is_empty() && self.in_flight == 0
     }
 
     fn resting(&self) -> bool {
@@ -261,6 +290,7 @@ impl CoreLogic for Toy {
     fn resume(&mut self, _now: Nanos, _wall_ms: u64) {
         self.parts_left -= 1;
         self.part_turns.push(self.turns);
+        self.order.push("part");
     }
 }
 

@@ -337,6 +337,8 @@ impl<L: CoreLogic, X: CoreDisk> Driver<L, X> {
         self.take_inputs();
         parts.end(TurnPart::Inputs);
         self.run_background();
+        // What the messages added to the log goes out now (012 FR-040): a write waits for it.
+        self.pump_log();
         parts.end(TurnPart::Background);
         // Work the last turn left for this one (a scan that stopped at its share of a turn) goes
         // on once the shard ran its other tasks, part after part until the engine asks for the
@@ -445,6 +447,37 @@ impl<L: CoreLogic, X: CoreDisk> Driver<L, X> {
         teseladb_stages::record(teseladb_stages::Stage::BackgroundWait, nanos(queued.elapsed()));
         let now = self.now();
         self.logic.on_message(m, now);
+    }
+
+    /// Hands the operations of the logic's log to their executor as soon as the turn took its
+    /// messages (012 FR-040), ahead of the work the turn goes on with, its tick and the storage's
+    /// background step, which the turn's other operations still wait for ([`Driver::pump`]).
+    fn pump_log(&mut self) {
+        let now = self.now();
+        let (mut to_port, mut to_disk) = (false, false);
+        while let Some(op) = self.logic.poll_log(now) {
+            self.busy_at = now;
+            if let Some(port) = self.log.as_mut().filter(|p| p.takes(&op)) {
+                to_port = true;
+                // Answered at once but for a sync, which the writer answers through the shard.
+                if let Some(done) = port.submit(op) {
+                    self.logic.on_io_done(done, IoClass::Log, now);
+                }
+                continue;
+            }
+            if !self.disk.submit(op, IoClass::Log) {
+                // Nothing can be made durable any more.
+                (self.stopped, self.disk_gone) = (true, true);
+                return;
+            }
+            to_disk = true;
+        }
+        if let Some(port) = self.log.as_mut().filter(|_| to_port) {
+            port.pump();
+        }
+        if to_disk && !self.disk.flush() {
+            (self.stopped, self.disk_gone) = (true, true);
+        }
     }
 
     /// Hands the logic's disk operations and frames to their executors. Anything handed out

@@ -1937,7 +1937,7 @@ impl CoreLogic for NodeLogic {
         }
     }
 
-    fn poll_io(&mut self, now: Nanos) -> Option<(IoOp, IoClass)> {
+    fn poll_log(&mut self, now: Nanos) -> Option<IoOp> {
         self.now = now;
         // The log drops the entries of a rollback only once their files are durable (005
         // FR-010): until then the core issues no disk operation.
@@ -1946,10 +1946,17 @@ impl CoreLogic for NodeLogic {
         }
         if let Some(op) = self.core.poll_io(now) {
             self.io.push_back((IoSlot::Log, Some(op.without_data())));
-            return Some((op, IoClass::Log));
+            return Some(op);
         }
         if let Some(op) = self.rollback.poll_io() {
             self.io.push_back((IoSlot::Rollback, Some(op.without_data())));
+            return Some(op);
+        }
+        None
+    }
+
+    fn poll_io(&mut self, now: Nanos) -> Option<(IoOp, IoClass)> {
+        if let Some(op) = self.poll_log(now) {
             return Some((op, IoClass::Log));
         }
         let data = self.data.as_mut()?;
