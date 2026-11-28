@@ -1917,14 +1917,21 @@ impl DataCore {
         core: &mut MultiRaftCore<CoreSm>,
         now: Nanos,
     ) -> Option<(IoOp, IoOwner, IoClass)> {
-        let (polled, done) = {
+        let began = std::time::Instant::now();
+        let (polled, done, ran) = {
             let mut lsm = self.lsm.borrow_mut();
             // One step of its background work a turn (004 FR-030).
             let polled = lsm.poll_io_step(now);
             // A job that ended inside `poll_io_step` (an export) is only told here.
-            (polled, lsm.take_completions())
+            (polled, lsm.take_completions(), lsm.last_step())
         };
+        let stepped = began.elapsed();
         self.lsm_done(core, done, now);
+        // A stretch that held the core long says what it ran.
+        let stretch = (began.elapsed(), stepped);
+        if let Some(line) = crate::lsm_stretch::line(core.core_index(), stretch.0, stretch.1, ran) {
+            crate::log::defer(line);
+        }
         self.tell_failure();
         self.lsm_more = matches!(polled, Polled::More);
         if let Polled::Op(op) = polled {
