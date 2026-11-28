@@ -205,6 +205,13 @@ impl AcrossMarks {
         self.wrote(g, ts);
     }
 
+    /// The mark a view of range `g` has to reach to hold what the session wrote there, if it
+    /// waits for one: what a fold thread that reads the range for the session checks (012
+    /// FR-037).
+    pub(crate) fn mark_of(&self, g: GroupId) -> Option<Hlc> {
+        self.0.iter().find(|(r, _)| *r == g).map(|(_, mark)| *mark)
+    }
+
     /// Whether a view of range `g` that applied up to `applied` holds what the session wrote
     /// there. Once one does, every later view of the range does: the range is waited for no
     /// more.

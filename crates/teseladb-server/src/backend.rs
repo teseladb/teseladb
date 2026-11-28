@@ -34,7 +34,10 @@ static TALLIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 pub fn tallied_from_counts() -> u64 {
     TALLIED.load(std::sync::atomic::Ordering::Relaxed)
 }
-pub use scatter::{scattered_groups, scattered_parts_outside, scattered_parts_sent_away};
+pub use scatter::{
+    scattered_groups, scattered_parts_outside, scattered_parts_pool, scattered_parts_pool_declined,
+    scattered_parts_sent_away,
+};
 pub use txn_reaper::Reapers;
 pub(crate) use txn_reaper::SCAN_EVERY;
 
@@ -134,6 +137,9 @@ pub struct NodeHandle {
     /// The node's data directory, whose files a read outside the cores reads its blocks from;
     /// `None` for a node in memory, whose reads all go to the cores.
     pub data_dir: Option<std::path::PathBuf>,
+    /// The node's fold threads (012 FR-037), where the ranges it leads are folded for the
+    /// aggregations away from their cores; `None` for a node without them.
+    pub folds: Option<Arc<crate::fold_pool::FoldPool>>,
 }
 
 /// The [`Backend`] of one client worker.

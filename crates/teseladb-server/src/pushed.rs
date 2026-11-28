@@ -152,6 +152,16 @@ pub fn metrics(out: &mut String) {
             crate::backend::scattered_parts_outside(),
         ),
         (
+            "teseladb_pushed_scattered_parts_pool_total",
+            "Parts of split aggregations read and folded on the node's fold threads from the views.",
+            crate::backend::scattered_parts_pool(),
+        ),
+        (
+            "teseladb_pushed_scattered_parts_pool_declined_total",
+            "Ranges of split aggregations a fold thread sent to their cores.",
+            crate::backend::scattered_parts_pool_declined(),
+        ),
+        (
             "teseladb_pushed_filtered_parts_sent_total",
             "Parts of filtered scans sent with their filter to the leader of their range.",
             crate::backend::filtered_parts_sent(),

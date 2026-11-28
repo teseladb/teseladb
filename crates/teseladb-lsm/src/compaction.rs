@@ -205,7 +205,7 @@ pub(crate) fn pick(
 /// until none points to it and it leaves the disk. Files of level 0 wait for their compaction to
 /// level 1, which keeps the precedence of level 0 by number.
 pub(crate) fn collect_values(v: &Version) -> Option<Plan> {
-    v.sparse_values().into_iter().find_map(|number| {
+    v.sparse_values().iter().copied().find_map(|number| {
         let points = |t: &Arc<Table>| {
             std::iter::once(t)
                 .chain(t.history.as_ref())

@@ -58,7 +58,8 @@ fn parts_on_cores() -> u64 {
 
 #[test]
 fn a_core_skips_the_blocks_that_hold_none_of_the_values_an_aggregation_asks_for() {
-    let config = NodeConfig { cores: Some(4), ..common::config(Vec::new()) };
+    // The cores fold the parts themselves: what they read is what the test counts (012 FR-037).
+    let config = NodeConfig { cores: Some(4), fold_threads: Some(0), ..common::config(Vec::new()) };
     let node = Node::start(config, DiskPlace::Memory, None).unwrap();
     assert!(node.wait_ready(READY));
     let mut c = Client::new(&node);
