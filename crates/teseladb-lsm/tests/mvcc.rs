@@ -129,6 +129,42 @@ fn a_scan_tells_its_sources_and_where_its_older_versions_came_from() {
     assert!(after.older_level0 > before.older_level0, "{after:?}");
 }
 
+/// An old version in a level under level 0 is counted with the source that decided its key
+/// (002 run n13: 0.6 of them for each item a scan gave, with a level 0 a fourth of level 1, and
+/// no way to tell whether a memtable, a file of level 0 or the level itself held the version
+/// that decided).
+#[test]
+fn a_scan_tells_which_source_decided_the_old_versions_of_the_deeper_levels() {
+    let mut disk = MemDisk::new();
+    let mut lsm = open(&small(), &mut disk);
+    // "a" and "b" in a file of the last level; then "b" again in a file of level 0 and "a"
+    // again in the memtable.
+    lsm.put(G, 1, b"a", ts(10, 0), b"v").unwrap();
+    lsm.put(G, 2, b"b", ts(10, 0), b"v").unwrap();
+    lsm.flush();
+    lsm.run_io(&mut disk, Nanos::ZERO);
+    lsm.compact_all();
+    for _ in 0..1_000 {
+        lsm.run_io(&mut disk, Nanos::ZERO);
+        if lsm.metrics().level_bytes[0] == 0 {
+            break;
+        }
+    }
+    assert_eq!(lsm.metrics().level_bytes[0], 0, "the file never left level 0");
+    lsm.put(G, 3, b"b", ts(20, 0), b"v").unwrap();
+    lsm.flush();
+    lsm.run_io(&mut disk, Nanos::ZERO);
+    lsm.put(G, 4, b"a", ts(30, 0), b"v").unwrap();
+    let before = teseladb_lsm::scan_breakdown();
+    let v = lsm.view();
+    let rows = scan(&mut lsm, &mut disk, &v, b"a", b"c", ts(50, 0));
+    assert_eq!(rows.len(), 2);
+    let after = teseladb_lsm::scan_breakdown();
+    assert!(after.source_deeper > before.source_deeper, "{after:?}");
+    assert!(after.older_deeper_under_memtable > before.older_deeper_under_memtable, "{after:?}");
+    assert!(after.older_deeper_under_level0 > before.older_deeper_under_level0, "{after:?}");
+}
+
 #[test]
 fn a_scan_tells_the_deletions_it_decided_keys_on() {
     // Two keys deleted under the read and one shown: the deletions decide their keys and give no

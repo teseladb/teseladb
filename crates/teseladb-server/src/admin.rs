@@ -771,6 +771,16 @@ fn lsm_metrics(out: &mut String, cores: &[(usize, crate::data::LsmSizes)]) {
             took.older_level0,
         ),
         (
+            "teseladb_lsm_scan_older_deeper_under_memtable_total",
+            "Scan entries of levels under level 0 whose key a memtable's version decided.",
+            took.older_deeper_under_memtable,
+        ),
+        (
+            "teseladb_lsm_scan_older_deeper_under_level0_total",
+            "Scan entries of levels under level 0 whose key a version of level 0 decided.",
+            took.older_deeper_under_level0,
+        ),
+        (
             "teseladb_lsm_scan_source_memtables_total",
             "Memtables those scans opened a cursor on.",
             took.source_memtables,
