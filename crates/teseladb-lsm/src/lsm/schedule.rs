@@ -15,9 +15,10 @@ use crate::jobs::{Outcome, Script};
 use crate::sst::reader::Table;
 use crate::version::Version;
 
-/// Nodes and values of flushed memtables [`Lsm::bury`] frees per call: a few hundred
-/// microseconds of work.
-pub(crate) const BURY_BUDGET: usize = 4096;
+/// Nodes and values of flushed memtables [`Lsm::bury`] frees per call. With 4,096 a call held its
+/// shard for 2 ms or more 54 times in 300 s of the one-node load, 5.7 ms each (run n5s): what a
+/// value's memory costs to give back varies with what the allocator does with it.
+pub(crate) const BURY_BUDGET: usize = 1024;
 
 impl Lsm {
     pub(super) fn schedule(&mut self) -> Option<Job> {
@@ -115,8 +116,7 @@ impl Lsm {
 
     /// Bytes of every file of the current version, its value files included (FR-034).
     pub(super) fn files_bytes(&self) -> u64 {
-        let values: u64 = self.version.value_files().values().map(|v| v.size).sum();
-        self.version.levels.iter().flatten().map(|t| t.bytes()).sum::<u64>() + values
+        self.version.files_bytes()
     }
 
     /// Takes the value files that joined the version since `before`, and leaves those that

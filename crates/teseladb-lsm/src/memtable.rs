@@ -29,6 +29,18 @@ use crate::mem_zone::MemZones;
 const VERSION_ORDER: Order =
     Order { encode: entry::byte_order, compare: entry::byte_order_compare };
 
+#[cfg(test)]
+thread_local! {
+    /// The searches from a tree's root this thread asked the memtables for ([`Memtable::seek`]).
+    static SEARCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The searches from a tree's root this thread asked the memtables for.
+#[cfg(test)]
+pub(crate) fn searches() -> u64 {
+    SEARCHES.with(std::cell::Cell::get)
+}
+
 /// The heap of a value of `len` bytes in a [`Bytes`]: one block of two counters and the bytes,
 /// rounded up to the alignment of the counters.
 fn value_heap(len: usize) -> u64 {
@@ -312,6 +324,8 @@ impl Memtable {
     /// The first version at or after the internal key `at`, with a position for
     /// [`Memtable::next_after`] (positions are not used: the next version is found by key).
     pub(crate) fn seek(&self, at: &[u8]) -> Option<(usize, &[u8], &Slot)> {
+        #[cfg(test)]
+        SEARCHES.with(|n| n.set(n.get() + 1));
         self.versions.seek(at).map(|e| (0, e.key(), e.value()))
     }
 

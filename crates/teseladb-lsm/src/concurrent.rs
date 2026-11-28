@@ -453,9 +453,10 @@ impl SharedScan {
         self.scan.skipped_blocks()
     }
 
-    /// The entries the scan took from its sources so far: what it read, whatever it gave.
+    /// What the scan read from its sources so far, whatever it gave: the entries it took and
+    /// the versions its memtables' cursors went past ([`Scan::walked`]).
     pub fn taken(&self) -> u64 {
-        self.scan.counts().entries
+        self.scan.walked()
     }
 
     /// The scan taking each data block it may as its column block, with the columns of the

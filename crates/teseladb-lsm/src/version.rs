@@ -24,6 +24,23 @@ pub(crate) struct Version {
     pub(crate) memtables: Vec<Arc<Memtable>>,
     /// Level 0 from the newest file, then levels 1 and down sorted by key.
     pub(crate) levels: Vec<Vec<Arc<Table>>>,
+    /// What its files answer, kept from the first time each is asked.
+    kept: Kept,
+}
+
+/// The answers about a version's files that its LSM asks at every step without a job, kept from
+/// the first time: a version's files do not change once the LSM takes it, and walking every
+/// file's value files again for each was 1.6 % of a node's CPU (one-node load, profile n2bp).
+#[derive(Debug, Default)]
+struct Kept {
+    sparse: std::sync::OnceLock<Vec<u64>>,
+    files_bytes: std::sync::OnceLock<u64>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The times this thread walked a version's files for [`Version::sparse_values`].
+    static SPARSE_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 impl Version {
@@ -32,6 +49,7 @@ impl Version {
         Version {
             memtables: vec![Arc::new(Memtable::default())],
             levels: vec![Vec::new(); levels + 1],
+            kept: Kept::default(),
         }
     }
 
@@ -112,11 +130,25 @@ impl Version {
     }
 
     /// The value files whose live bytes are under half of their values, by number (FR-034).
-    pub(crate) fn sparse_values(&self) -> Vec<u64> {
-        let live = self.live_values();
-        let sparse =
-            |f: &&Arc<Table>| 2 * live.get(&f.number).copied().unwrap_or(0) < f.data_bytes();
-        self.value_files().values().filter(sparse).map(|f| f.number).collect()
+    /// Asked of a version whose files are all in place: the answer is kept.
+    pub(crate) fn sparse_values(&self) -> &[u64] {
+        self.kept.sparse.get_or_init(|| {
+            #[cfg(test)]
+            SPARSE_WALKS.with(|n| n.set(n.get() + 1));
+            let live = self.live_values();
+            let sparse =
+                |f: &&Arc<Table>| 2 * live.get(&f.number).copied().unwrap_or(0) < f.data_bytes();
+            self.value_files().values().filter(sparse).map(|f| f.number).collect()
+        })
+    }
+
+    /// Bytes of every file, the value files included (FR-034). Asked of a version whose files
+    /// are all in place: the answer is kept.
+    pub(crate) fn files_bytes(&self) -> u64 {
+        *self.kept.files_bytes.get_or_init(|| {
+            let values: u64 = self.value_files().values().map(|v| v.size).sum();
+            self.levels.iter().flatten().map(|t| t.bytes()).sum::<u64>() + values
+        })
     }
 
     /// Files of `level` that touch `[lo, hi]`.
@@ -128,9 +160,14 @@ impl Version {
             .collect()
     }
 
-    /// A copy with the same memtables and files.
+    /// A copy with the same memtables and files, for the next version: what this one answered
+    /// about its files is not the copy's.
     pub(crate) fn clone_shallow(&self) -> Version {
-        Version { memtables: self.memtables.clone(), levels: self.levels.clone() }
+        Version {
+            memtables: self.memtables.clone(),
+            levels: self.levels.clone(),
+            kept: Kept::default(),
+        }
     }
 }
 
@@ -154,6 +191,19 @@ pub struct View {
 #[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_a_version_s_files_answer_is_asked_of_them_once() {
+        // The LSM asks at every step without a job; the copy for the next version asks again.
+        let v = Version::empty(6);
+        let before = SPARSE_WALKS.with(std::cell::Cell::get);
+        assert!(v.sparse_values().is_empty() && v.sparse_values().is_empty());
+        assert_eq!((v.files_bytes(), v.files_bytes()), (0, 0));
+        assert_eq!(SPARSE_WALKS.with(std::cell::Cell::get), before + 1);
+        let next = v.clone_shallow();
+        assert!(next.sparse_values().is_empty());
+        assert_eq!(SPARSE_WALKS.with(std::cell::Cell::get), before + 2);
+    }
 
     #[test]
     fn an_empty_version_has_one_memtable_and_no_files() {

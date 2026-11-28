@@ -115,6 +115,30 @@ pub fn serves_background(others_wait: bool, oldest: Duration, age: Option<Durati
     !others_wait || age.is_some_and(|age| oldest >= age)
 }
 
+/// The variable that keeps the engine from asking the system for huge pages for its memory,
+/// with the value `off`, for a diagnosis run. A shard that takes fresh memory waits for the
+/// page's fault, and a huge page given at the fault may wait for the system to compact its
+/// memory (one-node load n5s: a block's payload took up to 23 ms where the engine's allocator
+/// took fresh memory). Not an option of the node.
+pub const HUGE_PAGES_ENV: &str = "TESELADB_ENGINE_HUGE_PAGES";
+
+/// Whether the value `env` of [`HUGE_PAGES_ENV`] turns the engine's huge pages off.
+#[must_use]
+pub fn huge_pages_off(env: Option<&str>) -> bool {
+    env.map(str::trim) == Some("off")
+}
+
+/// The engine's options that leave its memory in the system's small pages. The engine has one
+/// switch for it, that of a machine with more threads than CPUs, which also stops its polling
+/// for the disk unless it is told to go on: the node tells it, and gives its threads' CPUs and
+/// its idle polling itself.
+fn small_pages_args(off: bool) -> Vec<String> {
+    match off {
+        true => vec!["--overprovisioned".to_owned(), "--poll-aio".to_owned(), "1".to_owned()],
+        false => Vec::new(),
+    }
+}
+
 /// The engine's option for `reports` stall reports a minute; none leaves the engine's own.
 fn stall_report_args(reports: Option<u32>) -> Vec<String> {
     reports
@@ -288,6 +312,8 @@ impl EngineConfig {
         a.extend(["--idle-poll-time-us".to_owned(), idle_poll.to_string()]);
         let reports = std::env::var(STALL_REPORTS_ENV).ok();
         a.extend(stall_report_args(stall_reports_per_minute(reports.as_deref())));
+        let huge_pages = std::env::var(HUGE_PAGES_ENV).ok();
+        a.extend(small_pages_args(huge_pages_off(huge_pages.as_deref())));
         a.extend([
             "--network-stack".to_owned(),
             "posix".to_owned(),
@@ -607,6 +633,18 @@ mod tests {
         assert!(!serves_background(true, ms(0), Some(ms(1))));
         assert!(serves_background(true, ms(1), Some(ms(1))));
         assert!(serves_background(false, ms(0), Some(ms(1))));
+    }
+
+    #[test]
+    fn the_engine_s_huge_pages_go_only_for_a_diagnosis() {
+        assert!(!huge_pages_off(None));
+        assert!(huge_pages_off(Some(" off ")));
+        assert!(!huge_pages_off(Some("on")) && !huge_pages_off(Some("")));
+        assert_eq!(small_pages_args(false), Vec::<String>::new());
+        // Without them the engine still polls for the disk.
+        let a = small_pages_args(true);
+        assert!(a.iter().any(|x| x == "--overprovisioned"));
+        assert_eq!(pair(&a, "--poll-aio").as_deref(), Some("1"));
     }
 
     #[test]

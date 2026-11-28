@@ -101,6 +101,9 @@ pub struct RangeView {
     /// The last entry of the range that resolved intents, as its state machine notes it before
     /// it writes the entry's versions (FR-031).
     resolved: Arc<AtomicU64>,
+    /// The last entry of the range that wrote a key past the indexes, where the multikey marks
+    /// are, as its state machine notes it before it writes the entry's versions (010 FR-037).
+    multikey: Arc<AtomicU64>,
     held: Arc<AtomicU32>,
     keys: Arc<KeySlots>,
     spans: Arc<SpanKeys>,
@@ -166,6 +169,7 @@ pub(crate) struct ViewParts {
     pub(crate) applied_index: u64,
     pub(crate) answered: Arc<AtomicU64>,
     pub(crate) resolved: Arc<AtomicU64>,
+    pub(crate) multikey: Arc<AtomicU64>,
     pub(crate) withdrawn: Arc<AtomicBool>,
 }
 
@@ -182,6 +186,7 @@ impl RangeView {
             applied_index: p.applied_index,
             answered: p.answered,
             resolved: p.resolved,
+            multikey: p.multikey,
             held: p.held,
             keys: p.keys,
             spans: p.spans,
@@ -636,6 +641,15 @@ impl RangeView {
         self.unless_resolved(Scanned { ts, rows, next })
     }
 
+    /// The last entry of the range that wrote a multikey mark, when the view has applied it: what
+    /// a planner keeps beside the marks it read, which are the range's while this is the same
+    /// (010 FR-037). `None` when the range began to write a mark the view does not hold yet: the
+    /// marks read through it may be short of that one.
+    pub fn multikey_noted(&self) -> Option<u64> {
+        let noted = self.multikey.load(Ordering::SeqCst);
+        (noted <= self.applied_index).then_some(noted)
+    }
+
     /// Whether the range began to apply a resolution of intents the view has not applied
     /// (FR-031). A resolution retracts an intent and writes its version at the commit's mark,
     /// below the marks the range gives by then and maybe above the view's: read through this
@@ -1058,20 +1072,29 @@ impl RangeView {
 
     /// The live documents of collection `coll` in the range, read as [`RangeView::read`] reads a
     /// key (the counts are those of the state the view's LSM version holds), with the wall clock
-    /// and the monotonic time of `clocks` (H-004 of the native tests). `None` when the counts
-    /// are estimated or the read goes to the core.
+    /// and the monotonic time of `clocks` (H-004 of the native tests), and the key the range ends
+    /// at, where the collection's count goes on. `from` is the key of the collection's documents
+    /// the caller's routes put in this range. `None` when the counts are estimated, the read
+    /// goes to the core or the range does not hold `from`: the caller's routes are older than a
+    /// split, and the counts of a range say nothing of the keys it no longer holds (a collection
+    /// they do not name has no document in the range, not in the node).
     pub fn count(
         &self,
         coll: Coll,
+        from: &[u8],
         (wall_ms, now): (u64, impl FnOnce() -> Nanos),
         concern: ReadConcern,
-    ) -> Option<u64> {
+    ) -> Option<(u64, &[u8])> {
         let counts = self.counts.as_ref()?;
         if !matches!(concern, ReadConcern::Local | ReadConcern::Majority) {
             return None;
         }
+        if !(self.start.as_slice() <= from && from < self.end.as_slice()) {
+            Decline::Other.count();
+            return None;
+        }
         self.mark(Watch::Range, wall_ms, now)?;
-        Some(counts.docs.get(&coll).copied().unwrap_or(0))
+        Some((counts.docs.get(&coll).copied().unwrap_or(0), &self.end))
     }
 }
 

@@ -515,6 +515,19 @@ pub(crate) fn inputs_of(
     (inputs, docs, next)
 }
 
+/// Whether the range of `sm` holds some key of the documents of collection `coll`, by its bounds
+/// as applied: only then do its counts speak of the collection (007 FR-039). A range that a
+/// split left without the collection's keys names it in no count, and a reader whose routes are
+/// older than the split would take that for a collection without documents.
+fn holds_documents(sm: &teseladb_range::sm::RangeSm, (tenant, collection): (u32, u32)) -> bool {
+    use teseladb_keys::space::KeyBuilder;
+    let (start, end) = sm.bounds();
+    let docs = KeyBuilder::index_prefix(tenant, collection, 0);
+    let docs_end = KeyBuilder::index_prefix(tenant, collection, 1);
+    // A range without an end holds every key from its start on.
+    start < docs_end.as_bytes() && (end.is_empty() || docs.as_bytes() < end)
+}
+
 /// The mutation of a put: the new value, whatever was there.
 struct PutValue {
     key: Vec<u8>,
@@ -1190,10 +1203,20 @@ impl DataCore {
                     st.as_ref().is_some_and(|s| s.role == Role::Leader) && core.leader_ready(g);
                 let sm = core.state_machine(g).and_then(CoreSm::range).filter(|_| leads);
                 let hint = st.map_or(NodeId(0), |s| s.leader);
-                let r = sm.map(|sm| RemoteReply::DocCount {
-                    n: sm.doc_counts().map(|c| c.get(&(tenant, collection)).copied().unwrap_or(0)),
-                });
-                self.send_answer(core, client, r.ok_or(RangeError::NotLeader { hint }), now);
+                let r = match sm {
+                    // Asked by routes older than a split: the range's counts say nothing of a
+                    // collection whose documents it does not hold.
+                    Some(sm) if !holds_documents(sm, (tenant, collection)) => {
+                        Err(RangeError::OutOfRange)
+                    }
+                    Some(sm) => Ok(RemoteReply::DocCount {
+                        n: sm
+                            .doc_counts()
+                            .map(|c| c.get(&(tenant, collection)).copied().unwrap_or(0)),
+                    }),
+                    None => Err(RangeError::NotLeader { hint }),
+                };
+                self.send_answer(core, client, r, now);
                 return;
             }
             // The same with the bytes of the documents, when those are exact too (`collStats`).
@@ -1204,9 +1227,14 @@ impl DataCore {
                     st.as_ref().is_some_and(|s| s.role == Role::Leader) && core.leader_ready(g);
                 let sm = core.state_machine(g).and_then(CoreSm::range).filter(|_| leads);
                 let hint = st.map_or(NodeId(0), |s| s.leader);
-                let r =
-                    sm.map(|sm| RemoteReply::DocTally { t: sm.doc_tally((tenant, collection)) });
-                self.send_answer(core, client, r.ok_or(RangeError::NotLeader { hint }), now);
+                let r = match sm {
+                    Some(sm) if !holds_documents(sm, (tenant, collection)) => {
+                        Err(RangeError::OutOfRange)
+                    }
+                    Some(sm) => Ok(RemoteReply::DocTally { t: sm.doc_tally((tenant, collection)) }),
+                    None => Err(RangeError::NotLeader { hint }),
+                };
+                self.send_answer(core, client, r, now);
                 return;
             }
             // A backup's or a restore's request (007 FR-021).

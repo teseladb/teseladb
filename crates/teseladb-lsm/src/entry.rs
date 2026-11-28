@@ -50,6 +50,15 @@ pub fn suffix(ts: Hlc) -> [u8; VERSION_LEN] {
 
 /// The timestamp of 12 suffix bytes.
 pub fn suffix_ts(s: &[u8]) -> Hlc {
+    // A scan reads the mark of every entry it takes: two loads, where its bytes one by one
+    // were a tenth of a step's own time.
+    if let Some(whole) = s.first_chunk::<VERSION_LEN>() {
+        let (physical, logical) = whole.split_at(8);
+        return Hlc {
+            physical: !u64::from_be_bytes(physical.try_into().expect("8 bytes")),
+            logical: !u32::from_be_bytes(logical.try_into().expect("4 bytes")),
+        };
+    }
     let mut b = [0; VERSION_LEN];
     for (o, i) in b.iter_mut().zip(s) {
         *o = !*i;
@@ -153,6 +162,18 @@ mod tests {
 
     fn ts(physical: u64, logical: u32) -> Hlc {
         Hlc { physical, logical }
+    }
+
+    #[test]
+    fn the_mark_of_a_suffix_is_the_one_it_was_made_of() {
+        // The lowest and the highest marks, and one with a different value in every byte.
+        let every_byte = ts(0x0102_0304_0506_0708, 0x090a_0b0c);
+        for mark in [ts(0, 0), ts(1, 0), ts(0, 1), ts(u64::MAX, u32::MAX), every_byte] {
+            assert_eq!(suffix_ts(&suffix(mark)), mark);
+        }
+        // A suffix cut short reads as the bytes it has and zeros after them.
+        let short = suffix_ts(&suffix(every_byte)[..10]);
+        assert_eq!(short, Hlc::from_be_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 0x0a, 0, 0]));
     }
 
     #[test]

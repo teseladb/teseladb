@@ -709,7 +709,21 @@ fn rules_of(
     let (collection, tenant) = (coll.id, coll.tenant);
     // A collection with a shard key's entries end in the document's key (018 FR-001).
     let shard_key = super::sharding::shard_key_of(coll)?.map(|k| k.key);
-    Ok(Rules { ns: full(ns), collection, tenant, indexes, capped, shard_key, ..Rules::default() })
+    // The entries of a document go to its partition, as its own writes put them (D-186): without
+    // the partitions a build wrote every entry under the collection's first number, each of its
+    // writes reached another range for the documents of the other partitions, and a document
+    // that changed later left the entry of what it held.
+    let partitions = super::crud::partitions_of(coll)?.count();
+    Ok(Rules {
+        ns: full(ns),
+        collection,
+        tenant,
+        indexes,
+        capped,
+        shard_key,
+        partitions,
+        ..Rules::default()
+    })
 }
 
 /// Writes the entries of `indexes` for every document of the collection, with the writes of

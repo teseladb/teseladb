@@ -4,10 +4,10 @@
 //! description keeps a change meta next to it (014, D-114), and a scan of documents goes
 //! through both: the counts tell how much of a scan's work is documents (one-node load p59r:
 //! the parts of aggregations on the cores were 41.5 % of the node's CPU, and no count said what
-//! they read). The scan's cursors pass over the metas before the merge (004 FR-046): they are
-//! counted, and are no entries nor items of the scan. A step of a scan is measured in what it
-//! takes from its sources, the versions passed over among them (023 FR-044). Alone in its
-//! program: the counts are the process's.
+//! they read). The cursors of a scan's memtables pass over the metas a direct write left before
+//! the merge (004 FR-049): they are counted, and are no entries nor items of the scan. A step of
+//! a scan is measured in what it reads from its sources, the versions passed over among them
+//! (023 FR-044). Alone in its program: the counts are the process's.
 
 mod txn_node;
 
@@ -69,10 +69,10 @@ fn the_scans_of_the_cores_count_the_documents_and_the_metas_they_go_through() {
         documents: after.documents - before.documents,
         metas: after.metas - before.metas,
     };
-    // The scan walks past the three versions of the two metas; they and the older version of
-    // the document written twice are entries it took.
+    // The scan's cursors go past the three versions of the two metas (004 FR-049): the entries
+    // it took are the documents and the older version of the one written twice.
     assert_eq!((took.documents, took.metas, took.items), (3, 3, 3), "{took:?}");
-    assert_eq!(took.entries, 7, "{took:?}");
+    assert_eq!(took.entries, 4, "{took:?}");
 }
 
 /// Steps `scan` to its end: its documents and how many times it stopped at its step.
@@ -92,7 +92,7 @@ fn to_the_end(n: &Node, scan: &mut ScanState) -> (usize, usize) {
 
 /// A step of a scan is its share of its core's turn, and what holds the turn is what the step
 /// takes from its sources, not what it gives (023 FR-044): the versions under each document and
-/// the ones its cursors pass over (004 FR-046) count. Measured in documents alone, a step over
+/// the ones its cursors pass over (004 FR-049) count. Measured in documents alone, a step over
 /// documents rewritten many times took several times the entries of one over documents written
 /// once, and the messages to the core waited a fifth longer (one-node load p63b).
 #[test]

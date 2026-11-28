@@ -148,6 +148,20 @@ fn after_a_split_each_half_recounts_its_documents() {
         assert_eq!(counts_of(&c, n, G), Some(BTreeMap::from([(COLL, left)])), "left, {n:?}");
         assert_eq!(counts_of(&c, n, NEW), Some(BTreeMap::from([(COLL, right)])), "right, {n:?}");
     }
+    // The left half's view counts from a key it holds and says where its range ends; asked
+    // from a key past the cut, as a reader whose routes are older than the split asks, it gives
+    // no count: the documents past the cut are not its own to count.
+    let count = |c: &Cluster, from: &[u8]| {
+        let view = c.nodes[&l].host.views().get(G)?;
+        view.count(COLL, from, (c.wall_of(l), || c.now), ReadConcern::Local)
+            .map(|(n, end)| (n, end.to_vec()))
+    };
+    c.ticks(20);
+    let in_left = keys.iter().find(|k| **k < at).expect("a document before the cut");
+    let in_right = keys.iter().find(|k| **k >= at).expect("a document past the cut");
+    assert_eq!(count(&c, in_left), Some((left, at.clone())));
+    assert_eq!(count(&c, &at), None, "the left half counted the keys of the right one");
+    assert_eq!(count(&c, in_right), None, "the left half counted the keys of the right one");
 }
 
 /// The count of a collection read from the view the leader published, without its core (H-004
@@ -165,7 +179,9 @@ fn the_leaders_view_gives_the_exact_count_of_a_collection() {
     }
     let count = |c: &Cluster, coll: (u32, u32)| {
         let view = c.nodes[&l].host.views().get(G)?;
-        view.count(coll, (c.wall_of(l), || c.now), ReadConcern::Local)
+        let from = teseladb_keys::space::KeyBuilder::document_of_pk(coll.0, coll.1, b"");
+        view.count(coll, from.as_bytes(), (c.wall_of(l), || c.now), ReadConcern::Local)
+            .map(|(n, _)| n)
     };
     // The leader publishes its view once its lease can serve reads.
     c.ticks(20);

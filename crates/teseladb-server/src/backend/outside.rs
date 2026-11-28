@@ -317,6 +317,38 @@ impl ServerBackend {
     /// which sends the scan to the core, and for as long again it does not wait for that range:
     /// the next parts of the scan go straight to the core. `None` when the node publishes no
     /// view of the range.
+    /// The signal of the multikey marks kept under collection numbers `numbers` of `tenant`
+    /// (010 FR-037): each range that holds keys past their indexes, with the last of its entries
+    /// that wrote one there, as the view its core published gives it. `None` when this node
+    /// publishes no view of one of them, or when a view has not applied the entry its range
+    /// noted: the marks are then read as they are.
+    pub(super) fn marks_signal_outside(
+        &mut self,
+        tenant: u32,
+        numbers: impl Iterator<Item = u32>,
+    ) -> Option<teseladb_wire::commands::MarksSignal> {
+        use teseladb_keys::space::{KeyBuilder, MULTIKEY_MARKS};
+        let mut signal = Vec::new();
+        for number in numbers {
+            let mut at =
+                KeyBuilder::index_prefix(tenant, number, MULTIKEY_MARKS).as_bytes().to_vec();
+            let end = KeyBuilder::collection_end(tenant, number);
+            // Every range from the first key past the indexes to the end of the number's keys.
+            loop {
+                let (g, core, range_end) = self.h.routes.span_of(&mut self.outside.routes, &at)?;
+                let reaches = range_end.is_empty() || end.as_bytes() <= range_end;
+                let next = range_end.to_vec();
+                let view = self.h.views.get(usize::from(core))?.get(g)?;
+                signal.push((g.0, view.multikey_noted()?));
+                if reaches {
+                    break;
+                }
+                at = next;
+            }
+        }
+        Some(signal)
+    }
+
     fn view_for_scan(&mut self, core: usize, g: GroupId) -> Option<(Arc<RangeView>, Begun)> {
         let views = &self.h.views;
         let look = || unviewed(views.get(core).and_then(|v| v.get(g)));
@@ -713,17 +745,20 @@ impl ServerBackend {
         let mut total = 0u64;
         let mut from = start.to_vec();
         loop {
-            let (g, core, range_end) = self.h.routes.span_of(&mut self.outside.routes, &from)?;
-            let range_end = range_end.to_vec();
+            let (g, core, _) = self.h.routes.span_of(&mut self.outside.routes, &from)?;
             let Some(view) = self.h.views.get(usize::from(core)).and_then(|v| v.get(g)) else {
                 DECLINED.fetch_add(1, Ordering::Relaxed);
                 return None;
             };
-            let Some(n) = view.count(coll, (wall, &now), ReadConcern::Local) else {
+            // The view says where its range ends, as applied: the routes may be older than a
+            // split, and a range's counts say nothing of the keys it no longer holds.
+            let Some((n, range_end)) = view.count(coll, &from, (wall, &now), ReadConcern::Local)
+            else {
                 DECLINED.fetch_add(1, Ordering::Relaxed);
                 return None;
             };
             total = total.saturating_add(n);
+            let range_end = range_end.to_vec();
             self.tally(usize::from(core), g, asked.get().unwrap_or_else(Instant::now));
             if range_end.is_empty() || range_end.as_slice() >= end {
                 return Some(total);

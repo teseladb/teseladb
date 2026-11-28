@@ -111,6 +111,49 @@ fn a_client_s_aggregation_sees_each_transaction_over_partitions_it_committed() {
 
 /// The `_id` and `v` of the documents a `find` of `filter` sorted by `sort` gives, by batches of
 /// `size`: its first batch, then each `getMore` until the cursor ends.
+/// 010 FR-037: the planner keeps the multikey marks of an index while the ranges that hold them
+/// note no entry that writes one, and a write that leaves a mark is noted before its document
+/// can be read. A read by an index between two bounds finds only the documents whose value is
+/// between them while the index holds no array; once a document with an array is written, the
+/// same read finds it too, by one of its values above the first bound and another below the
+/// second, which only a plan that knows the index is multikey reads.
+#[test]
+fn a_read_by_an_index_plans_with_the_mark_a_write_just_left() {
+    let config = NodeConfig { cores: Some(4), ..common::config(Vec::new()) };
+    let node = Node::start(config, DiskPlace::Memory, None).unwrap();
+    assert!(node.wait_ready(READY));
+    let mut c = Client::new(&node);
+    assert!(ok(&c.run("app", Document::new().with("create", "c"))));
+    let index = Document::new().with("key", Document::new().with("v", 1)).with("name", "v_1");
+    let create = Document::new()
+        .with("createIndexes", "c")
+        .with("indexes", Value::Array(vec![index.into()]));
+    assert!(ok(&c.run("app", create)));
+    let insert = |c: &mut Client, docs: Vec<Value>| {
+        let cmd = Document::new().with("insert", "c").with("documents", Value::Array(docs));
+        assert!(ok(&c.run("app", cmd)));
+    };
+    insert(
+        &mut c,
+        (0..200).map(|i| Document::new().with("_id", i).with("v", i % 10).into()).collect(),
+    );
+    let between = Document::new().with("v", Document::new().with("$gt", 3).with("$lt", 5));
+    let by_id = Document::new().with("_id", 1);
+    // Read several times, so that the marks the plan keeps are those of a read before.
+    let fours: Vec<i32> = (0..200).filter(|i| i % 10 == 4).collect();
+    for _ in 0..3 {
+        assert_eq!(read_by_batches(&mut c, (&between, &by_id), 1000), fours);
+    }
+    // A document whose `v` is an array with a value on each side of the bounds, and none between.
+    let array = Value::Array(vec![1.into(), 10.into()]);
+    insert(&mut c, vec![Document::new().with("_id", 500).with("v", array).into()]);
+    let with_array: Vec<i32> = fours.iter().copied().chain([500]).collect();
+    for _ in 0..3 {
+        assert_eq!(read_by_batches(&mut c, (&between, &by_id), 1000), with_array);
+    }
+    node.stop();
+}
+
 fn read_by_batches(c: &mut Client, (filter, sort): (&Document, &Document), size: i32) -> Vec<i32> {
     let find = Document::new()
         .with("find", "c")

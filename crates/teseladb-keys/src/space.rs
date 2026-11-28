@@ -34,6 +34,19 @@ pub const META: u8 = 0x04;
 /// The index number of a collection's documents.
 pub const DOCUMENTS: u32 = 0;
 
+/// The index numbers the multikey marks of index `n` go under, `MULTIKEY_MARKS + n` (009
+/// FR-001): past the documents and every index.
+pub const MULTIKEY_MARKS: u32 = 0x8000_0000;
+
+/// Whether `key` is a data key under an index number from [`MULTIKEY_MARKS`] on
+/// (`01 · tenant · collection · index`): a multikey mark, or one of the few other keys kept
+/// past the indexes. What a range notes before it writes one (010 FR-037).
+#[must_use]
+pub fn past_the_indexes(key: &[u8]) -> bool {
+    const HIGH: u8 = (MULTIKEY_MARKS >> 24) as u8;
+    matches!(key, [DATA, _, _, _, _, _, _, _, _, high, _, _, _, ..] if *high >= HIGH)
+}
+
 /// A logical key.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Key(Vec<u8>);
