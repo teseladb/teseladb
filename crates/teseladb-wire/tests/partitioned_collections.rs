@@ -225,6 +225,63 @@ fn a_cursor_over_four_partitions_reads_by_batches_what_one_batch_reads() {
     }
 }
 
+/// 010 H-013, D-186: the key of an `_id` names its partition, so a `find` by `_id` reads that one
+/// key as a point. Read as the interval of the key, the same `find` went to every partition of
+/// the collection, each with a scan that opened every source of its range (one-node load,
+/// profile of run n2bp: 97 % of the CPU of a read by `_id`, about 100 µs each).
+#[test]
+fn a_find_by_id_reads_its_key_in_its_partition_alone() {
+    let mut m = Mem::default();
+    fill(&mut m, "four", 4);
+    let (span_reads, spans) = (m.span_reads, m.spans_batched);
+    let find = doc(&[("find", s("four")), ("filter", d(&[("_id", 7.into())]))]);
+    let found = batch(&guarded(&mut m, find));
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(field_of(&found[0], "_id"), Value::Int32(7));
+    assert_eq!(field_of(&found[0], "v"), Value::Int32(7));
+    // One read of one key: nothing sent to the four partitions.
+    assert_eq!((m.span_reads - span_reads, m.spans_batched - spans), (0, 0));
+    // An `_id` that is not there reads the same way and finds nothing.
+    let find = doc(&[("find", s("four")), ("filter", d(&[("_id", 70_000.into())]))]);
+    assert!(batch(&guarded(&mut m, find)).is_empty());
+    assert_eq!((m.span_reads - span_reads, m.spans_batched - spans), (0, 0));
+}
+
+/// 010 FR-037: the multikey marks of an index are read under the signal of the collection's
+/// marks and kept while that signal is the same. A read by the index `v_1` of a collection over
+/// four partitions reads its marks in one trip to the partitions, which the next reads under
+/// the same signal do not make.
+#[test]
+fn the_marks_of_an_index_are_kept_while_the_collection_s_signal_is_the_same() {
+    let mut m = Mem::default();
+    fill(&mut m, "four", 4);
+    // The documents the read finds and the trips to the partitions it makes.
+    let read = |m: &mut Mem| {
+        let before = m.span_reads;
+        let find = doc(&[("find", s("four")), ("filter", d(&[("v", 5.into())]))]);
+        (batch(&guarded(m, find)).len(), m.span_reads - before)
+    };
+    // Without a signal every planned read reads the marks.
+    let (found, trips) = read(&mut m);
+    assert!(found > 0 && trips > 1, "{found} documents in {trips} trips");
+    assert_eq!(read(&mut m), (found, trips));
+    // Under a signal the first read keeps them and the next ones make one trip less.
+    m.marks_signal = Some(vec![(1, 0)]);
+    assert_eq!(read(&mut m), (found, trips));
+    assert_eq!(read(&mut m), (found, trips - 1));
+    assert_eq!(read(&mut m), (found, trips - 1));
+    // A range noted an entry that writes a mark: they are read again, once.
+    m.marks_signal = Some(vec![(1, 7)]);
+    assert_eq!(read(&mut m), (found, trips));
+    assert_eq!(read(&mut m), (found, trips - 1));
+    // Without a signal they are read each time, and what was kept is not there for the next.
+    m.marks_signal = None;
+    assert_eq!(read(&mut m), (found, trips));
+    m.marks_signal = Some(vec![(1, 7)]);
+    assert_eq!(read(&mut m), (found, trips));
+    assert_eq!(read(&mut m), (found, trips - 1));
+}
+
 #[test]
 fn a_collection_over_four_partitions_answers_as_one_over_one() {
     let mut m = Mem::new();

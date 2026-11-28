@@ -58,6 +58,7 @@ pub mod leaders;
 pub mod liveness;
 pub mod local_zone;
 pub mod log;
+pub mod log_place;
 pub mod logic;
 pub mod lookup;
 pub mod mcp_stdio;

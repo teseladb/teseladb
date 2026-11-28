@@ -130,6 +130,42 @@ fn a_write_puts_and_deletes_at_the_entry_mark() {
     assert!(r.get(&last_mark_key(G), ts(20)).is_some(), "the last mark is a local key");
 }
 
+/// 010 FR-037: the range notes the entry that writes a key past the indexes, where the multikey
+/// marks of its indexes are, in the counter its views share. A write of documents and index
+/// entries notes nothing, and the note is of the last entry that wrote one.
+#[test]
+fn the_entry_that_writes_a_multikey_mark_is_noted() {
+    use std::sync::atomic::Ordering;
+    use teseladb_keys::space::{KeyBuilder, MULTIKEY_MARKS};
+    use teseladb_range::sm::RangeState;
+
+    let mut r = Replica::new();
+    let noted = r.sm.multikey();
+    // A tenant whose keys are in the range of the test, from `01 a` to `01 z`.
+    let tenant = u32::from_be_bytes(*b"abcd");
+    let under = |index: u32, rest: &[u8]| {
+        [KeyBuilder::index_prefix(tenant, 5, index).as_bytes(), rest].concat()
+    };
+    let write = |puts: Vec<Put>| Command::Write {
+        puts,
+        deletes: vec![],
+        dedup: None,
+        live_delta: 0,
+        docs: None,
+    };
+    let plain = write(vec![put(&under(0, b"doc1"), b"d"), put(&under(2, b"entry1"), b"e")]);
+    r.apply(1, ts(10), &plain).unwrap();
+    assert_eq!(noted.load(Ordering::SeqCst), 0, "documents and index entries are no marks");
+    let mark = under(MULTIKEY_MARKS + 2, b"v\0v");
+    r.apply(2, ts(20), &write(vec![put(&under(0, b"doc2"), b"d"), put(&mark, b"")])).unwrap();
+    assert_eq!(noted.load(Ordering::SeqCst), 2);
+    r.apply(3, ts(30), &write(vec![put(&under(0, b"doc3"), b"d")])).unwrap();
+    assert_eq!(noted.load(Ordering::SeqCst), 2, "the last entry that wrote one");
+    // The mark written again, as every write of a document with an array does.
+    r.apply(4, ts(40), &write(vec![put(&mark, b"")])).unwrap();
+    assert_eq!(noted.load(Ordering::SeqCst), 4);
+}
+
 #[test]
 fn the_dedup_record_is_written_with_the_entry() {
     let mut r = Replica::new();

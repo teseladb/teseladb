@@ -101,6 +101,9 @@ pub struct RangeView {
     /// The last entry of the range that resolved intents, as its state machine notes it before
     /// it writes the entry's versions (FR-031).
     resolved: Arc<AtomicU64>,
+    /// The last entry of the range that wrote a key past the indexes, where the multikey marks
+    /// are, as its state machine notes it before it writes the entry's versions (010 FR-037).
+    multikey: Arc<AtomicU64>,
     held: Arc<AtomicU32>,
     keys: Arc<KeySlots>,
     spans: Arc<SpanKeys>,
@@ -166,6 +169,7 @@ pub(crate) struct ViewParts {
     pub(crate) applied_index: u64,
     pub(crate) answered: Arc<AtomicU64>,
     pub(crate) resolved: Arc<AtomicU64>,
+    pub(crate) multikey: Arc<AtomicU64>,
     pub(crate) withdrawn: Arc<AtomicBool>,
 }
 
@@ -182,6 +186,7 @@ impl RangeView {
             applied_index: p.applied_index,
             answered: p.answered,
             resolved: p.resolved,
+            multikey: p.multikey,
             held: p.held,
             keys: p.keys,
             spans: p.spans,
@@ -634,6 +639,15 @@ impl RangeView {
             }
         }
         self.unless_resolved(Scanned { ts, rows, next })
+    }
+
+    /// The last entry of the range that wrote a multikey mark, when the view has applied it: what
+    /// a planner keeps beside the marks it read, which are the range's while this is the same
+    /// (010 FR-037). `None` when the range began to write a mark the view does not hold yet: the
+    /// marks read through it may be short of that one.
+    pub fn multikey_noted(&self) -> Option<u64> {
+        let noted = self.multikey.load(Ordering::SeqCst);
+        (noted <= self.applied_index).then_some(noted)
     }
 
     /// Whether the range began to apply a resolution of intents the view has not applied

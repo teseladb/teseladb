@@ -28,7 +28,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use teseladb_auth::clustertime::KeySealer;
 
 use teseladb_hlc::Hlc;
-use teseladb_io::device_log::{DeviceLog, DeviceLogConfig, LogPort, PortDisk};
+use teseladb_io::device_log::{DeviceLog, LogPort, PortDisk};
 use teseladb_io::engine::disk::{DiskPlace, ShardDisk};
 use teseladb_io::engine::{
     CoreConfig as EngineCoreConfig, CoreHandle, CoreInput, CoreSender, CoreSenders, NodeEngine,
@@ -323,9 +323,13 @@ pub struct NodeConfig {
     /// How long an idle shard polls before it sleeps, in microseconds (`--idle-poll-us`);
     /// `None`: the node's default.
     pub idle_poll_us: Option<u32>,
-    /// The node's fold threads (012 FR-037); `None`: one for each core, or what
-    /// `TESELADB_FOLD_THREADS` says. With none every part of an aggregation folds on its core.
+    /// The node's fold threads (012 FR-037); `None`: those `TESELADB_FOLD_THREADS` says, none
+    /// without it. With none every part of an aggregation folds on its core.
     pub fold_threads: Option<usize>,
+    /// Whether each core keeps its own device log on its shard (012 FR-038); `None`: what
+    /// `TESELADB_LOG_PER_CORE` says, the node's one log without it. Only on a new data
+    /// directory on files.
+    pub log_per_core: Option<bool>,
     /// The disks of the node's cores are one file system (the data directory): a range that
     /// changes core hands over its whole files as hard links (004 FR-033). A disk per core,
     /// as in memory, does not share its files.
@@ -377,6 +381,7 @@ impl Default for NodeConfig {
             files: teseladb_io::engine::DirectIo::Off,
             idle_poll_us: None,
             fold_threads: None,
+            log_per_core: None,
             shared_files: false,
             client_hooks: crate::client_listener::Hooks::default(),
             startup_log: StartupLog::default(),
@@ -798,8 +803,8 @@ pub struct Node {
     presence: Arc<NodePresence>,
     /// The roles the cores publish (H-039).
     roles: Arc<NodeRoles>,
-    /// The Raft log of the node's cores (012 FR-035).
-    device_log: Option<DeviceLog>,
+    /// The Raft log of the node's cores (012 FR-035), or the log of each one (FR-038).
+    device_logs: Vec<DeviceLog>,
     /// Whether the OCSP stapler runs on shard 0.
     stapling: bool,
     _lock: Option<FileLock>,
@@ -1247,15 +1252,16 @@ impl Node {
         if let Some(why) = &ordinary_pages {
             log.step("engine memory in ordinary pages", &[("why", why)]);
         }
-        let (device_log, mut ports) = DeviceLog::start(
-            &engine,
-            place.log_disk()?,
-            cores,
-            DeviceLogConfig::default(),
-            log_bound.clone(),
-        )?;
+        let log_per_core = cfg.log_per_core.unwrap_or_else(|| {
+            crate::log_place::per_core(
+                std::env::var(crate::log_place::LOG_PER_CORE_ENV).ok().as_deref(),
+            )
+        });
+        let (device_logs, mut ports) =
+            crate::log_place::start(&engine, &place, cores, log_per_core, &log_bound)?;
         crate::clock::wait_past(&clock, log_bound.durable());
-        log.step("raft log", &[("files", &device_log.recovered_files())]);
+        let recovered: usize = device_logs.iter().map(DeviceLog::recovered_files).sum();
+        log.step("raft log", &[("files", &recovered), ("logs", &device_logs.len())]);
         if import_logs {
             let mut disk = place.startup_disk()?;
             for port in &mut ports {
@@ -1395,7 +1401,6 @@ impl Node {
             cfg.fold_threads.unwrap_or_else(|| {
                 crate::fold_pool::fold_threads(
                     std::env::var(crate::fold_pool::FOLD_THREADS_ENV).ok().as_deref(),
-                    usize::from(cores),
                 )
             }),
             random_u64(),
@@ -1571,7 +1576,7 @@ impl Node {
             shutdown,
             presence,
             roles,
-            device_log: Some(device_log),
+            device_logs,
             stapling,
             _lock: lock,
             engine: Some(engine),
@@ -1825,7 +1830,7 @@ impl Node {
         let senders: Vec<_> = self.senders.iter().map(CoreSenders::sender).collect();
         stop_cores(&senders, std::mem::take(&mut self.cores_run));
         // Once the cores stopped, the log's writer has nothing more to make durable.
-        if let Some(l) = self.device_log.take() {
+        for l in std::mem::take(&mut self.device_logs) {
             l.stop();
         }
         if self.stapling {

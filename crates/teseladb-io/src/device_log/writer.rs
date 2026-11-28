@@ -252,12 +252,31 @@ impl DeviceLog {
         cfg: DeviceLogConfig,
         bound: Arc<LogBound>,
     ) -> io::Result<(DeviceLog, Vec<LogPort>)> {
+        DeviceLog::start_on(engine, 0, disk, (cores, None), cfg, bound)
+    }
+
+    /// [`DeviceLog::start`] with the writer on shard `shard`. With `only`, the log is of that
+    /// core alone, of a node of `cores` cores, and the one port is its own: a log on its core's
+    /// shard takes the core's batches and answers its syncs without a message between shards
+    /// (012 FR-038).
+    ///
+    /// # Errors
+    ///
+    /// The error of reading the log, or the engine stopped.
+    pub fn start_on(
+        engine: &NodeEngine,
+        shard: u16,
+        disk: LogDisk,
+        (cores, only): (u16, Option<u16>),
+        cfg: DeviceLogConfig,
+        bound: Arc<LogBound>,
+    ) -> io::Result<(DeviceLog, Vec<LogPort>)> {
         let log = NEXT.fetch_add(1, Ordering::Relaxed);
         let shared = Arc::new(Shared::default());
         let (started_tx, started_rx) = mpsc::sync_channel::<io::Result<Started>>(1);
         let (stopped_tx, stopped_rx) = mpsc::sync_channel::<Stopped>(1);
         let s = shared.clone();
-        let post = engine.post_to(0);
+        let post = engine.post_to(shard);
         let sent = post.post(move || {
             let attr = ThreadAttributes { sched_group: None, stack_size: WRITER_STACK };
             drop(in_thread_with(attr, move || {
@@ -270,7 +289,7 @@ impl DeviceLog {
                         Ok(d) => d,
                         Err(e) => return drop(started_tx.send(Err(e))),
                     };
-                    run(opened, log, cores, cfg, (&s, &bound), started_tx, stopped_tx);
+                    run(opened, log, (cores, only), cfg, (&s, &bound), started_tx, stopped_tx);
                 });
             }));
         });
@@ -284,8 +303,11 @@ impl DeviceLog {
             .into_iter()
             .zip(started.answers)
             .enumerate()
+            .map(|(core, port)| {
+                (u16::try_from(core).expect("a node has fewer than 65,536 cores"), port)
+            })
+            .filter(|(core, _)| only.is_none_or(|k| k == *core))
             .map(|(core, (wals, answers))| {
-                let core = u16::try_from(core).expect("a node has fewer than 65,536 cores");
                 LogPort::new(core, (post.clone(), log), wals, answers, shared.clone())
             })
             .collect();
@@ -425,12 +447,12 @@ fn answer(sinks: &mut [Sink], answers: teseladb_devlog::state::Answers) {
 }
 
 /// The writer: recovers the log on `disk`, tells the starter what it found, then serves the cores
-/// until stopped. Runs in an engine thread of shard 0.
+/// until stopped. Runs in an engine thread of the log's shard: shard 0, or its one core's.
 #[allow(clippy::too_many_lines)]
 fn run(
     mut disk: ShardDisk,
     log: u64,
-    cores: u16,
+    (cores, only): (u16, Option<u16>),
     cfg: DeviceLogConfig,
     (shared, bound): (&Shared, &LogBound),
     started: mpsc::SyncSender<io::Result<Started>>,
@@ -458,7 +480,8 @@ fn run(
         wals.push(state.segments_of(core).into_iter().collect());
     }
     let _ = started.send(Ok(Started { files: state.files(), wals, answers }));
-    let mut recovering = usize::from(cores);
+    // The cores that recover from this log before it tidies its files: all of them, or its one.
+    let mut recovering = if only.is_some() { 1 } else { usize::from(cores) };
     if recovering == 0 {
         state.allow_tidying();
     }

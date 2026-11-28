@@ -9,6 +9,7 @@ mod across;
 mod barrier;
 mod intent_wait;
 mod lookups;
+mod new_partitions;
 mod outside;
 mod pace;
 mod pushed_scan;
@@ -22,6 +23,7 @@ pub use lookups::{
     lookup_batches_sent, lookup_keys_filtered, lookup_keys_here, lookup_keys_in_runs,
     lookup_keys_sent,
 };
+pub use new_partitions::{NEW_PARTITIONS_ENV, partitions_of_new};
 pub use outside::{blocks_read_outside, declined_outside, served_outside, unchanged_outside};
 pub use pushed_scan::{filtered_parts_sent, parts_taken_ahead};
 
@@ -1314,7 +1316,7 @@ impl Backend for ServerBackend {
     fn new_partitions(&mut self) -> u8 {
         let cores = u8::try_from(self.cores.len()).unwrap_or(u8::MAX);
         match self.h.routes.partitions() {
-            true => cores.clamp(1, teseladb_keys::partition::MAX_PARTITIONS),
+            true => partitions_of_new(std::env::var(NEW_PARTITIONS_ENV).ok().as_deref(), cores),
             false => 1,
         }
     }
@@ -1333,6 +1335,18 @@ impl Backend for ServerBackend {
             .filter(|c| c.tenant == tenant && c.id <= number && number < c.id.saturating_add(most))
             .filter_map(|c| c.partitions().ok())
             .find(|p| p.count() > 1 && p.contains(number))
+    }
+
+    fn marks_signal(
+        &mut self,
+        tenant: u32,
+        collection: u32,
+    ) -> Option<teseladb_wire::commands::MarksSignal> {
+        // The marks of a collection spread over partitions are under each one's number.
+        match self.partitions_at(tenant, collection) {
+            Some(parts) => self.marks_signal_outside(tenant, parts.numbers()),
+            None => self.marks_signal_outside(tenant, std::iter::once(collection)),
+        }
     }
 
     fn collections(&mut self) -> Result<Vec<(Namespace, CollectionEntry)>, CommandError> {

@@ -356,7 +356,8 @@ fn a_core_leaves_at_its_cap_a_span_longer_than_one_part() {
 /// backend's own tests (`a_fold_thread_sends_to_its_core_the_range_no_view_serves`).
 #[test]
 fn an_aggregation_with_a_filter_folds_its_ranges_on_the_fold_threads() {
-    let config = NodeConfig { cores: Some(4), ..common::config(Vec::new()) };
+    // A node starts no fold threads unless it is told how many.
+    let config = NodeConfig { cores: Some(4), fold_threads: Some(4), ..common::config(Vec::new()) };
     let node = Node::start(config, DiskPlace::Memory, None).unwrap();
     assert!(node.wait_ready(READY));
     let mut c = Client::new(&node);
@@ -383,5 +384,45 @@ fn an_aggregation_with_a_filter_folds_its_ranges_on_the_fold_threads() {
         teseladb_stages::count(Stage::FoldRangePool) > ranges,
         "the fold of a range on a fold thread recorded nothing"
     );
+    node.stop();
+}
+
+/// 012 FR-037: on a node with fold threads the span of an index scan's keys (010 FR-034) is
+/// still folded on its core, where it runs among the document operations: no part of the run
+/// goes to a fold thread, behind the whole ranges of other aggregations.
+#[test]
+fn the_spans_of_an_index_scan_fold_on_their_cores_on_a_node_with_fold_threads() {
+    /// The documents the range of `v` keeps: the last of the collection.
+    const TOGETHER: i32 = 200;
+    let config = NodeConfig { cores: Some(4), fold_threads: Some(4), ..common::config(Vec::new()) };
+    let node = Node::start(config, DiskPlace::Memory, None).unwrap();
+    assert!(node.wait_ready(READY));
+    let mut c = Client::new(&node);
+    assert!(ok(&c.run("app", Document::new().with("create", "c"))));
+    for at in (0..DOCS).step_by(500) {
+        let insert = Document::new().with("insert", "c").with("documents", docs(at..at + 500));
+        assert!(ok(&c.run("app", insert)));
+    }
+    let index = Document::new().with("key", Document::new().with("v", 1)).with("name", "v_1");
+    let indexes = Document::new()
+        .with("createIndexes", "c")
+        .with("indexes", Value::Array(vec![index.into()]));
+    assert!(ok(&c.run("app", indexes)));
+    let from = (DOCS - TOGETHER) * 10;
+    let together =
+        vec![Document::new().with("$match", Document::new().with("v", op("$gte", from))), totals()];
+    let one_place = aggregate(&mut c, &together, true);
+    // The partitions of a new collection may still be on their way to their cores: a run a
+    // core declines reads by the index, and the next one tries again.
+    let (pooled, on_cores) = until("a run over the spans of the index's documents", || {
+        let folded = runs(RunsOutcome::Folded);
+        let (pooled, spans) = (scattered_parts_pool(), teseladb_stages::count(Stage::FoldSpanCore));
+        assert_eq!(aggregate(&mut c, &together, false), one_place);
+        (runs(RunsOutcome::Folded) > folded).then(|| {
+            (scattered_parts_pool() - pooled, teseladb_stages::count(Stage::FoldSpanCore) - spans)
+        })
+    });
+    assert_eq!(pooled, 0, "a span of an index scan went to a fold thread");
+    assert!(on_cores > 0, "no core folded a span");
     node.stop();
 }

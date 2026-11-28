@@ -268,19 +268,81 @@ pub(crate) fn stored_indexes<B: Backend + ?Sized>(
         }
         built.extend(built_index(coll, Some(entry))?);
     }
+    // Asked before any mark is read: the marks read under a signal are the collection's while
+    // the signal is the same (010 FR-037).
+    let signal = backend.marks_signal(coll.tenant, coll.id);
     let mut out = Vec::with_capacity(built.len());
     for (mut index, plannable, of_id) in built {
         index.meta.plannable =
             plannable && allowed_by_settings(coll.id, &index.entry.name, &index.pattern);
         if !of_id {
-            let found =
-                multikey_paths(backend, (coll.tenant, coll.id), &index.entry, &index.pattern)?;
+            let found = marks_of(backend, coll, (&index.entry, &index.pattern), signal.as_ref())?;
             index.meta.multikey = found.iter().any(|(_, p)| !p.is_empty());
             index.multikey_paths = found;
         }
         out.push(index);
     }
     Ok(out)
+}
+
+/// The paths through arrays of each field of an index, as [`multikey_paths`] gives them.
+type MarkedPaths = Vec<(String, Vec<String>)>;
+
+/// The marks of an index as a thread last read them (010 FR-037).
+struct KeptMarks {
+    /// The index they are of.
+    of: IndexEntry,
+    /// The signal of the collection's marks they were read under.
+    under: super::MarksSignal,
+    paths: MarkedPaths,
+}
+
+thread_local! {
+    /// The marks this thread keeps, by tenant, collection and index.
+    static MARKS: std::cell::RefCell<std::collections::HashMap<(u32, u32, u32), KeptMarks>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// The multikey marks of index `entry` of `coll`: those this thread read under `signal` when
+/// the collection's signal is still that one, or read now and kept beside it. Without a signal
+/// they are read each time (010 FR-037).
+fn marks_of<B: Backend + ?Sized>(
+    backend: &mut B,
+    coll: &CollectionEntry,
+    (entry, pattern): (&IndexEntry, &Document),
+    signal: Option<&super::MarksSignal>,
+) -> Result<MarkedPaths, CommandError> {
+    let key = (coll.tenant, coll.id, entry.id);
+    let kept = signal.and_then(|signal| {
+        MARKS.with(|m| {
+            m.borrow()
+                .get(&key)
+                .filter(|k| k.of == *entry && k.under == *signal)
+                .map(|k| k.paths.clone())
+        })
+    });
+    if let Some(paths) = kept {
+        return Ok(paths);
+    }
+    let found = multikey_paths(backend, (coll.tenant, coll.id), entry, pattern)?;
+    MARKS.with(|m| {
+        let mut m = m.borrow_mut();
+        // As the indexes a thread keeps built: emptied rather than let grow with the dropped.
+        if m.len() >= MAX_BUILT {
+            m.clear();
+        }
+        match signal {
+            Some(under) => {
+                let kept =
+                    KeptMarks { of: entry.clone(), under: under.clone(), paths: found.clone() };
+                m.insert(key, kept);
+            }
+            None => {
+                m.remove(&key);
+            }
+        }
+    });
+    Ok(found)
 }
 
 /// The index of `entry` of `coll` (`None`: its index of `_id`) as its catalog entries decide

@@ -70,6 +70,27 @@ fn every_space_is_built_and_taken_apart() {
     }
 }
 
+/// 010 FR-037: a range notes the entry that writes a key past the indexes, where the multikey
+/// marks of each index are (`MULTIKEY_MARKS + n`), and no document or index entry is one.
+#[test]
+fn the_keys_past_the_indexes_are_told_from_documents_and_index_entries() {
+    let prefix = |index: u32| KeyBuilder::index_prefix(3, 5, index).as_bytes().to_vec();
+    let mark = [prefix(space::MULTIKEY_MARKS + 2).as_slice(), b"field\0path"].concat();
+    assert!(space::past_the_indexes(&mark));
+    assert!(space::past_the_indexes(&prefix(space::MULTIKEY_MARKS)));
+    assert!(space::past_the_indexes(&prefix(u32::MAX)));
+    let document = with(7, |id| KeyBuilder::document(3, 5, id));
+    assert!(!space::past_the_indexes(document.as_bytes()));
+    assert!(!space::past_the_indexes(&[prefix(2).as_slice(), b"entry"].concat()));
+    assert!(!space::past_the_indexes(&prefix(space::MULTIKEY_MARKS - 1)));
+    // A key of another space, or one too short to name an index, is none of them.
+    let mut local = prefix(space::MULTIKEY_MARKS);
+    local[0] = space::RANGE_LOCAL;
+    assert!(!space::past_the_indexes(&local));
+    assert!(!space::past_the_indexes(&prefix(space::MULTIKEY_MARKS)[..12]));
+    assert!(!space::past_the_indexes(&[]));
+}
+
 #[test]
 fn a_collection_and_its_indexes_are_one_interval() {
     let spec = ascending(1);

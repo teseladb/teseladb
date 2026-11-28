@@ -239,6 +239,11 @@ pub trait RangeState {
     /// applied it serves no scan (005 FR-031). Shared with the range's views. Without a default,
     /// so a wrapping state machine hands it on.
     fn resolved(&self) -> Arc<AtomicU64>;
+    /// The last entry of the range that wrote a key past the indexes, where the multikey marks
+    /// are, noted before its versions are written: while it is the same, the marks a planner
+    /// read from a view that had applied it are those the range holds (010 FR-037). Shared with
+    /// the range's views. Without a default, so a wrapping state machine hands it on.
+    fn multikey(&self) -> Arc<AtomicU64>;
     /// The last checksum the log asked for: its entry and mark (FR-014).
     fn checksum_request(&self) -> Option<(u64, Hlc)>;
     /// The range's end as applied, which a split moves (007); `None` for a machine that is no
@@ -287,6 +292,9 @@ pub struct RangeSm {
     last_mark: Hlc,
     /// The last entry that resolved intents, noted before its versions are written (005 FR-031).
     resolved: Arc<AtomicU64>,
+    /// The last entry that wrote a key past the indexes (a multikey mark), noted before its
+    /// versions are written (010 FR-037).
+    multikey: Arc<AtomicU64>,
     checksum: Option<(u64, Hlc)>,
     /// Born from a split and its `SplitGenesis` not applied when it was opened: its parent and
     /// the parent's `Split`.
@@ -596,6 +604,9 @@ impl RangeSm {
             gc_threshold: s.gc,
             last_mark: s.mark,
             resolved: Arc::default(),
+            // From what the range had applied when it was opened: opened again in the same
+            // process, it never gives a planner a count it gave before a mark was written.
+            multikey: Arc::new(AtomicU64::new(applied)),
             checksum: None,
             born: s.born,
             from_split: s.from_split,
@@ -638,6 +649,8 @@ impl RangeSm {
         // counted write or a recount writes, and both move the last mark. A later exact count in
         // that same millisecond would read as estimated, which only sends `count` back to reading.
         self.counts = Arc::new(Counts::unknown(self.applied));
+        // What was ingested may hold multikey marks no entry wrote (010 FR-037).
+        self.multikey.fetch_max(self.applied, std::sync::atomic::Ordering::SeqCst);
         self.recent.clear();
         self.recent_from = self.applied;
         let ts = Hlc { physical: self.last_mark.physical, logical: u32::MAX };
@@ -803,7 +816,17 @@ impl RangeSm {
         self.start.as_slice() <= key && key < self.end.as_slice()
     }
 
+    /// Notes entry `index` as one that writes a multikey mark when one of `keys` is past the
+    /// indexes (010 FR-037). Before the versions: a planner that reads the marks from a view
+    /// without the entry finds the note and does not keep them.
+    pub(crate) fn note_multikey<'k>(&self, index: u64, mut keys: impl Iterator<Item = &'k [u8]>) {
+        if keys.any(teseladb_keys::space::past_the_indexes) {
+            self.multikey.fetch_max(index, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     fn write(&mut self, index: u64, ts: Hlc, writes: &[EntryWrite<'_>]) -> Result<(), ApplyError> {
+        self.note_multikey(index, writes.iter().map(|w| w.key));
         if index > self.in_files {
             self.lsm
                 .borrow_mut()
@@ -1250,6 +1273,10 @@ impl RangeState for RangeSm {
         Arc::clone(&self.resolved)
     }
 
+    fn multikey(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.multikey)
+    }
+
     fn counts_dirty(&self) -> bool {
         !self.counts.exact()
     }
@@ -1511,6 +1538,9 @@ impl StateMachine for RangeSm {
         // The snapshot does not carry the counts yet (007 T073, step 4): they are estimated from
         // its index until a recount.
         self.counts = Arc::new(Counts::unknown(applied));
+        // The data of a snapshot may hold multikey marks no entry this replica applied wrote
+        // (010 FR-037).
+        self.multikey.fetch_max(applied, std::sync::atomic::Ordering::SeqCst);
         self.recent.clear();
         self.recent_from = applied;
         // A split below the snapshot's index may be the last one: none below it leaves.

@@ -1686,6 +1686,7 @@ impl RangeHost {
                 applied_index: core.state_machine(*g).map_or(0, StateMachine::applied_index),
                 answered: Arc::clone(&l.answered),
                 resolved: core.state_machine(*g).map(RangeState::resolved).unwrap_or_default(),
+                multikey: core.state_machine(*g).map(RangeState::multikey).unwrap_or_default(),
                 withdrawn: l.standing.flag(),
             };
             let view = crate::view::RangeView::new(parts, shared.clone(), self.clock.clone());
