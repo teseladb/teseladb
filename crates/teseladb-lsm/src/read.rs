@@ -1260,8 +1260,9 @@ impl Drop for Scan {
         if self.skipped != 0 {
             SCAN_SKIPPED.fetch_add(self.skipped, Ordering::Relaxed);
         }
-        if self.passed != 0 {
-            SCAN_PASSED.fetch_add(u64::from(self.passed), Ordering::Relaxed);
+        let passed = self.history_passed();
+        if passed != 0 {
+            SCAN_PASSED.fetch_add(passed, Ordering::Relaxed);
         }
         let tallied = TOOK.with(|t| t.replace([0; TOOK_KINDS]));
         for (total, n) in TOOK_TOTALS.iter().zip(tallied) {
@@ -1289,7 +1290,7 @@ impl Scan {
         let mut cursors = Vec::new();
         for m in &v.memtables {
             self.tombstones.extend(m.tombstones().filter(|t| t.ts <= self.read).cloned());
-            let mut c = Cursor::Mem(MemCursor::new(m.clone()));
+            let mut c = Cursor::Mem(MemCursor::in_key_order(m.clone()));
             c.seek(first.clone());
             cursors.push(c);
             took_one(Took::SourceMemtable);
@@ -1462,8 +1463,27 @@ impl Scan {
             entries: u64::from(self.entries),
             items: u64::from(self.items),
             skipped: self.skipped,
-            passed: u64::from(self.passed),
+            passed: self.history_passed(),
         }
+    }
+
+    /// The versions that only serve the history the scan passed over so far: those it took a
+    /// step for, and those its memtables' cursors went past (FR-049).
+    fn history_passed(&self) -> u64 {
+        u64::from(self.passed) + self.passed_by_cursors()
+    }
+
+    /// The versions that only serve the history its memtables' cursors went past so far
+    /// (FR-049): no entries of the scan.
+    fn passed_by_cursors(&self) -> u64 {
+        self.cursors.iter().flatten().map(|c| u64::from(c.passed())).sum()
+    }
+
+    /// What the scan read from its sources so far, whatever it gave: the entries it took and
+    /// the versions its memtables' cursors went past. The measure of the work of a step of
+    /// whoever drives it.
+    pub fn walked(&self) -> u64 {
+        u64::from(self.entries) + self.passed_by_cursors()
     }
 
     /// [`Scan::next_pruned`] for a scan [`Scan::with_columns`]: the next document, or the next

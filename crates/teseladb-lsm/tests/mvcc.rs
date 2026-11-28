@@ -259,12 +259,14 @@ fn a_scan_passes_over_history_values_and_counts_them() {
     let keys = |items: &[(Vec<u8>, Kind)]| -> Vec<Vec<u8>> {
         items.iter().map(|(k, _)| k.clone()).collect()
     };
-    // The documents, and the three versions of the metas passed over.
+    // The documents, and the three versions of the metas passed over: the memtable's cursor
+    // passes them without a step of the scan (FR-049), which takes the versions of the
+    // documents alone.
     let v = lsm.view();
     let (docs, counted) = drain(v.scan(b"a", b"z", ts(50, 0)), &mut lsm, &mut disk);
     let two: [&[u8]; 2] = [b"a", b"b"];
     assert_eq!(keys(&docs), two);
-    assert_eq!((counted.entries, counted.items, counted.passed), (6, 2, 3));
+    assert_eq!((counted.entries, counted.items, counted.passed), (3, 2, 3));
     // A scan that goes on right after `a` starts at its meta.
     let (rest, _) = drain(v.scan(b"a\0", b"z", ts(50, 0)), &mut lsm, &mut disk);
     let one: [&[u8]; 1] = [b"b"];
