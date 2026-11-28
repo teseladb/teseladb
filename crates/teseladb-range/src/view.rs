@@ -1059,20 +1059,29 @@ impl RangeView {
 
     /// The live documents of collection `coll` in the range, read as [`RangeView::read`] reads a
     /// key (the counts are those of the state the view's LSM version holds), with the wall clock
-    /// and the monotonic time of `clocks` (H-004 of the native tests). `None` when the counts
-    /// are estimated or the read goes to the core.
+    /// and the monotonic time of `clocks` (H-004 of the native tests), and the key the range ends
+    /// at, where the collection's count goes on. `from` is the key of the collection's documents
+    /// the caller's routes put in this range. `None` when the counts are estimated, the read
+    /// goes to the core or the range does not hold `from`: the caller's routes are older than a
+    /// split, and the counts of a range say nothing of the keys it no longer holds (a collection
+    /// they do not name has no document in the range, not in the node).
     pub fn count(
         &self,
         coll: Coll,
+        from: &[u8],
         (wall_ms, now): (u64, impl FnOnce() -> Nanos),
         concern: ReadConcern,
-    ) -> Option<u64> {
+    ) -> Option<(u64, &[u8])> {
         let counts = self.counts.as_ref()?;
         if !matches!(concern, ReadConcern::Local | ReadConcern::Majority) {
             return None;
         }
+        if !(self.start.as_slice() <= from && from < self.end.as_slice()) {
+            Decline::Other.count();
+            return None;
+        }
         self.mark(Watch::Range, wall_ms, now)?;
-        Some(counts.docs.get(&coll).copied().unwrap_or(0))
+        Some((counts.docs.get(&coll).copied().unwrap_or(0), &self.end))
     }
 }
 
