@@ -40,7 +40,7 @@ pub fn log_syncs() -> u64 {
 #[repr(align(64))]
 struct LogLines([AtomicU64; LOG_FIELDS]);
 
-const LOG_FIELDS: usize = 9;
+const LOG_FIELDS: usize = 10;
 
 static LOG_WRITES: LogLines = LogLines([const { AtomicU64::new(0) }; LOG_FIELDS]);
 
@@ -55,6 +55,7 @@ fn log_fields(s: &LogStats) -> [u64; LOG_FIELDS] {
         s.files_made,
         s.files_made_waiting,
         s.synced_requests,
+        s.files_recycled,
     ]
 }
 
@@ -80,6 +81,7 @@ pub fn log_stats() -> LogStats {
         files_made: v[6],
         files_made_waiting: v[7],
         synced_requests: v[8],
+        files_recycled: v[9],
     }
 }
 

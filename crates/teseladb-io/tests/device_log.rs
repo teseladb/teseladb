@@ -115,6 +115,61 @@ mod cases {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The log makes its next files from the files that go (012 FR-035), here over real files:
+    /// their renames, the header written over what a file held before, and a start that reads
+    /// what the log holds past what its files held in their earlier lives, and removes the files
+    /// the log that stopped kept.
+    fn the_log_reuses_its_files_on_real_files(_e: &NodeEngine) {
+        use teseladb_io::device_log::state::LogState;
+        use teseladb_io::files::BlockingDisk;
+        use teseladb_raftlog::{FileId, IoDone, IoOp};
+        const FILE_BYTES: u64 = 64 << 10;
+        let dir =
+            std::env::temp_dir().join(format!("teseladb-devlog-reuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut disk = BlockingDisk::open(&dir).unwrap();
+        let mut s = LogState::recover(&mut disk, FILE_BYTES).unwrap();
+        s.allow_tidying();
+        let block: Vec<u8> = (0..8000u32).map(|i| (i % 251) as u8).collect();
+        let mut last = 0;
+        for w in 1..400u64 {
+            s.create(0, w, 0);
+            for k in 0..3 {
+                s.write(0, w, k * 8000, &block);
+                s.sync(0, IoOp::Sync { file: FileId(1), batch: w });
+                assert!(s.flush(&mut disk).iter().all(|(_, d)| matches!(d, IoDone::Ok(_))));
+                if let Some(job) = s.spare_job() {
+                    let seq = job.seq;
+                    let made = job.ops.into_iter().try_for_each(|op| match disk.execute(op) {
+                        IoDone::Err { errno, .. } => Err(errno),
+                        _ => Ok(()),
+                    });
+                    s.spare_done(seq, made);
+                }
+            }
+            if w > 1 {
+                s.remove(0, w - 1);
+            }
+            last = w;
+            if s.stats().files_recycled >= 5 {
+                break;
+            }
+        }
+        assert!(s.stats().files_recycled >= 5, "{:?}", s.stats());
+        let want = s.read(&mut disk, 0, last).unwrap();
+        assert_eq!(want.len(), 24_000);
+        drop(s);
+        drop(disk);
+        let mut disk = BlockingDisk::open(&dir).unwrap();
+        let mut again = LogState::recover(&mut disk, FILE_BYTES).unwrap();
+        assert_eq!(again.segments_of(0), vec![last]);
+        assert_eq!(again.read(&mut disk, 0, last).unwrap(), want);
+        let listed = disk.list(&PathBuf::from(teseladb_io::device_log::format::DIR)).unwrap();
+        assert!(!listed.iter().any(|p| teseladb_io::device_log::format::is_free(p)), "{listed:?}");
+        assert_eq!(listed.len(), again.files());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The HLC bound offered to the log rides in its records (005 FR-003, D-172): it is durable
     /// once a sync of the cores' writes ends, and the next start finds it again.
     fn an_offered_bound_is_durable_with_the_cores_syncs_and_found_again(e: &NodeEngine) {
@@ -157,7 +212,7 @@ mod cases {
     pub fn run() {
         let e = NodeEngine::start(&EngineConfig { shards: 2, ..EngineConfig::default() })
             .expect("the engine starts");
-        let cases: [(&str, fn(&NodeEngine)); 4] = [
+        let cases: [(&str, fn(&NodeEngine)); 5] = [
             (
                 "the_writer_runs_on_a_deep_stack_of_its_own",
                 the_writer_runs_on_a_deep_stack_of_its_own,
@@ -174,6 +229,7 @@ mod cases {
                 "an_offered_bound_is_durable_with_the_cores_syncs_and_found_again",
                 an_offered_bound_is_durable_with_the_cores_syncs_and_found_again,
             ),
+            ("the_log_reuses_its_files_on_real_files", the_log_reuses_its_files_on_real_files),
         ];
         for (name, case) in cases {
             eprintln!("test {name} ...");

@@ -867,6 +867,11 @@ fn log_write_metrics(out: &mut String, s: &teseladb_io::counters::LogStats) {
             s.files_made_waiting,
         ),
         ("synced_requests", "Syncs of the cores answered by the log's syncs.", s.synced_requests),
+        (
+            "files_recycled",
+            "Files of the log made from a file that went, their space not written again.",
+            s.files_recycled,
+        ),
     ];
     for (what, help, v) in rows {
         let name = format!("teseladb_raftlog_{what}_total");
@@ -1963,6 +1968,7 @@ mod tests {
             "teseladb_raftlog_copied_bytes_total 11",
             "teseladb_raftlog_synced_requests_total 8",
             "teseladb_raftlog_files_made_total 0",
+            "teseladb_raftlog_files_recycled_total 0",
             "# TYPE teseladb_raftlog_record_bytes_total counter",
         ] {
             assert!(out.lines().any(|l| l == line), "{line}: {out}");

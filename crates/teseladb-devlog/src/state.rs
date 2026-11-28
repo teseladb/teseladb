@@ -21,6 +21,12 @@
 //! recovery a file without a valid header is the one whose creation a crash cut short, and holds
 //! only zeros after its header; one with anything else there was damaged, and the log does not
 //! start.
+//!
+//! A file that goes is kept, up to [`FREE_FILES`] of them, and the log makes its next file from
+//! it: its space is written, so the file costs its new header's write and a rename instead of a
+//! write of zeros over all of it. The header is written under the kept file's name and the name
+//! changes after, so a file named as a segment always has that segment's header. A log that
+//! starts removes the files a log that stopped kept.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -32,6 +38,9 @@ use crate::format::{self, BLOCK, FrameKind, HEAD};
 
 /// Files of the log kept before the oldest one is copied forward.
 pub const KEPT_FILES: usize = 4;
+/// Files nothing points into that the log keeps to make its next files from them: their space
+/// is written, so a file made from one costs its header's write and a rename.
+pub const FREE_FILES: usize = 2;
 /// Bytes waiting that are written without waiting for a sync.
 pub const WRITE_AHEAD: usize = 1 << 20;
 /// Records written while one sync runs, unless what waits passes [`WRITE_AHEAD`]: each record
@@ -86,6 +95,8 @@ pub struct LogStats {
     pub files_made: u64,
     /// Files made while a record waited for them.
     pub files_made_waiting: u64,
+    /// Files made from a file that went, without writing their space again.
+    pub files_recycled: u64,
     /// The cores' syncs a sync of the log answered.
     pub synced_requests: u64,
 }
@@ -199,6 +210,10 @@ pub struct LogState {
     stats: LogStats,
     /// The next file, made ahead of the record that needs it ([`LogState::spare_job`]).
     spare: Option<Spare>,
+    /// The files that went and are kept to be the next ones, at most [`FREE_FILES`]: the number
+    /// each had, which names it ([`format::free_path`]), and its open file. Their names are
+    /// durable.
+    free: Vec<(u64, FileId)>,
     /// Files made ahead whose turn passed while they were being made: once made, they hold
     /// nothing and go as any empty file.
     passed: Vec<(u64, FileId)>,
@@ -224,6 +239,8 @@ struct Spare {
     seq: u64,
     id: FileId,
     ready: bool,
+    /// Made from a file kept ([`FREE_FILES`]).
+    recycled: bool,
 }
 
 /// The operations that make the next file of the log ahead of time, to run in order apart from
@@ -281,17 +298,28 @@ impl LogState {
             durable_bound: 0,
             stats: LogStats::default(),
             spare: None,
+            free: Vec::new(),
             passed: Vec::new(),
             spare_failed: false,
             copying: None,
         };
-        let mut paths: Vec<(u64, std::path::PathBuf)> = match disk.list(Path::new(format::DIR)) {
-            Ok(v) => {
-                v.into_iter().filter_map(|p| format::segment_seq(&p).map(|q| (q, p))).collect()
-            }
+        let listed = match disk.list(Path::new(format::DIR)) {
+            Ok(v) => v,
             Err(IoErrno::NotFound) => Vec::new(),
             Err(errno) => return Err(StorageError::Io { op: "list", errno }),
         };
+        // The files a log that stopped kept to reuse hold nothing: they go.
+        let (kept, listed): (Vec<_>, Vec<_>) = listed.into_iter().partition(|p| format::is_free(p));
+        for path in &kept {
+            ok(disk.execute(IoOp::Remove { path: path.clone() }))
+                .map_err(|errno| StorageError::Io { op: "remove", errno })?;
+        }
+        if !kept.is_empty() {
+            ok(disk.execute(IoOp::SyncDir { path: format::DIR.into() }))
+                .map_err(|errno| StorageError::Io { op: "sync", errno })?;
+        }
+        let mut paths: Vec<(u64, std::path::PathBuf)> =
+            listed.into_iter().filter_map(|p| format::segment_seq(&p).map(|q| (q, p))).collect();
         paths.sort();
         s.dir_new = paths.is_empty();
         let mut expected: Option<u64> = None;
@@ -377,6 +405,30 @@ impl LogState {
     #[must_use]
     pub fn files(&self) -> usize {
         self.files.len()
+    }
+
+    /// Files that went and the log keeps to make its next ones ([`FREE_FILES`]).
+    #[must_use]
+    pub fn free_files(&self) -> usize {
+        self.free.len()
+    }
+
+    /// The operations that make file `seq` from a file kept, and that file: the header of `seq`
+    /// and a block of zeros after it, durable under the kept file's name, and then its new
+    /// name. What the file held in its earlier life stays past that block: its records have
+    /// older flush numbers than any written to it now, so a reader ends at them as at zeros,
+    /// and the block of zeros ends it in a file that got no record. `None` without a file kept.
+    fn recycle(&mut self, seq: u64) -> Option<(FileId, Vec<IoOp>)> {
+        let (old, id) = self.free.pop()?;
+        let mut head = format::segment_header(seq);
+        head.resize(2 * BLOCK as usize, 0);
+        let ops = vec![
+            IoOp::WriteAt { file: id, offset: 0, data: Bytes::from_vec(head), batch: 0 },
+            IoOp::Sync { file: id, batch: 0 },
+            IoOp::Rename { from: format::free_path(old), to: format::segment_path(seq) },
+            IoOp::SyncDir { path: format::DIR.into() },
+        ];
+        Some((id, ops))
     }
 
     /// Whether the last attempt to make a file found the disk full.
@@ -783,6 +835,23 @@ impl LogState {
         }
         let seq = self.next_file;
         let size = self.file_bytes.max(BLOCK + need);
+        // A file kept, when the record fits in one: its space is written already.
+        if size == self.file_bytes
+            && let Some((id, ops)) = self.recycle(seq)
+        {
+            for op in ops {
+                ok(disk.execute(op))?;
+            }
+            self.stats.files_made += 1;
+            self.stats.files_made_waiting += 1;
+            self.stats.files_recycled += 1;
+            self.spare_failed = false;
+            self.next_file += 1;
+            let file = LogFile { id, size, used: BLOCK, refs: 0, live: 0, freed_at: None };
+            self.files.insert(seq, file);
+            self.active = Some(seq);
+            return Ok(seq);
+        }
         let id = self.new_id();
         let path = format::segment_path(seq);
         // A full disk leaves the record waiting for the next try; nothing was made.
@@ -823,8 +892,13 @@ impl LogState {
         }
         let seq = self.next_file;
         self.next_file += 1;
+        // From a file kept, whose space is written: no creation and no zeros.
+        if let Some((id, ops)) = self.recycle(seq) {
+            self.spare = Some(Spare { seq, id, ready: false, recycled: true });
+            return Some(SpareJob { seq, ops });
+        }
         let id = self.new_id();
-        self.spare = Some(Spare { seq, id, ready: false });
+        self.spare = Some(Spare { seq, id, ready: false, recycled: false });
         let path = format::segment_path(seq);
         let header = Bytes::from_vec(format::segment_header(seq));
         let mut ops = vec![IoOp::Create { file: id, path, prealloc: self.file_bytes }];
@@ -893,6 +967,7 @@ impl LogState {
         self.files.insert(sp.seq, file);
         self.active = Some(sp.seq);
         self.stats.files_made += 1;
+        self.stats.files_recycled += u64::from(sp.recycled);
         Some(sp.seq)
     }
 
@@ -1107,6 +1182,9 @@ impl LogState {
             return Ok(());
         }
         let mut removed = false;
+        // The files kept from this round: they are reused only once their names are durable,
+        // since a file found under its old name with the header of another would be damage.
+        let mut kept = Vec::new();
         while let Some((&seq, f)) = self.files.iter().next() {
             // A file freed by a record not durable yet is still needed after a crash.
             let freed = f.freed_at.is_some_and(|at| at <= self.durable);
@@ -1114,14 +1192,21 @@ impl LogState {
                 break;
             }
             let id = f.id;
-            ok(disk.execute(IoOp::Close { file: id }))?;
-            ok(disk.execute(IoOp::Remove { path: format::segment_path(seq) }))?;
+            if f.size == self.file_bytes && self.free.len() + kept.len() < FREE_FILES {
+                let (from, to) = (format::segment_path(seq), format::free_path(seq));
+                ok(disk.execute(IoOp::Rename { from, to }))?;
+                kept.push((seq, id));
+            } else {
+                ok(disk.execute(IoOp::Close { file: id }))?;
+                ok(disk.execute(IoOp::Remove { path: format::segment_path(seq) }))?;
+            }
             self.files.remove(&seq);
             removed = true;
         }
         if removed {
             ok(disk.execute(IoOp::SyncDir { path: format::DIR.into() }))?;
         }
+        self.free.extend(kept);
         Ok(())
     }
 }

@@ -530,13 +530,16 @@ fn corrupt_core(w: &mut World, wl: &mut dyn workloads::Workload, node: u32) {
     }
 }
 
-/// The oldest durable file of a device log on `disk` with a record after its header.
+/// The oldest durable file of a device log on `disk` with a record after its header. A file the
+/// log keeps to make one of its next files from holds nothing, whatever its bytes: damage to it
+/// is no damage to the log, and a log that starts removes it.
 pub fn oldest_log_file_with_records(
     disk: &mut teseladb_raftlog::SimDisk,
 ) -> Option<std::path::PathBuf> {
     use teseladb_raftlog::Disk;
     let dir = std::path::Path::new(teseladb_devlog::format::DIR);
     let mut files = disk.list(dir).unwrap_or_default();
+    files.retain(|p| teseladb_devlog::format::segment_seq(p).is_some());
     files.sort();
     let block = teseladb_devlog::format::BLOCK as usize;
     files.into_iter().find(|p| {
