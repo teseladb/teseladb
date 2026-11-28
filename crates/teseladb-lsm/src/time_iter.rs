@@ -109,6 +109,7 @@ impl TimeScan {
                 data,
                 pos,
                 ahead: Readahead::default(),
+                level0: false,
             });
         }
         cursors
