@@ -240,9 +240,13 @@ impl MainScan {
         }
     }
 
-    /// The entries the scan took from its sources so far.
+    /// What the scan read from its sources so far: the entries it took and the versions its
+    /// cursors went past (004 FR-049), the measure of a step (023 FR-044).
     fn took(&self) -> u64 {
-        self.taken().0
+        match self {
+            MainScan::Forward(s) => s.walked(),
+            MainScan::Backward(_) => 0,
+        }
     }
 }
 

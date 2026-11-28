@@ -44,22 +44,66 @@ pub(crate) struct MemCursor {
     /// a reader on another thread that took each on its own could pair the old kind with the
     /// new value.
     slot: Option<Slot>,
+    /// Whether it stands at no version that only serves the history and came by a direct write
+    /// ([`MemCursor::in_key_order`]).
+    passing: bool,
+    /// The versions it passed that way.
+    passed: u32,
 }
 
 impl MemCursor {
-    /// A cursor over `mem`, at no entry until it seeks.
+    /// A cursor over `mem`, at no entry until it seeks. It stands at every version: what a read
+    /// by time wants.
     pub(crate) fn new(mem: Arc<Memtable>) -> MemCursor {
-        MemCursor { mem, place: MemPlace::default(), slot: None }
+        MemCursor { mem, place: MemPlace::default(), slot: None, passing: false, passed: 0 }
     }
 
-    /// Takes the kind and the value of the version its place stands at.
+    /// [`MemCursor::new`] for a read in key order (FR-049): it goes past the versions that only
+    /// serve the history and that a flush sends to the history file (FR-047), those a direct
+    /// write left. No older source holds a version at the key and mark of one, so passing it as
+    /// a retraction of its own mark hides nothing, and the read spends no step on it. One
+    /// written over an intent's mark ([`Slot::over`]) may hide that intent in an older source:
+    /// the cursor stands at it as at any version.
+    pub(crate) fn in_key_order(mem: Arc<Memtable>) -> MemCursor {
+        MemCursor { passing: true, ..MemCursor::new(mem) }
+    }
+
+    /// Takes the kind and the value of the version its place stands at, past the versions a
+    /// read in key order does not stand at.
     fn settle(&mut self) {
-        self.slot = self.mem.at(&self.place).map(|(_, slot)| slot.clone());
+        loop {
+            let at = self.mem.at(&self.place);
+            let passes = self.passing
+                && at.is_some_and(|(key, slot)| {
+                    !slot.over && crate::serves_history(key, slot.kind, &slot.value)
+                });
+            if !passes {
+                self.slot = at.map(|(_, slot)| slot.clone());
+                return;
+            }
+            self.passed = self.passed.saturating_add(1);
+            self.mem.step(&mut self.place);
+        }
     }
 
     /// The internal key of the version it stands at.
     fn key(&self) -> Option<&[u8]> {
         self.slot.as_ref().and_then(|_| self.mem.at(&self.place)).map(|(key, _)| key)
+    }
+
+    /// Whether the memtable may still give a version of a logical key in `[lo, hi]`, for a scan
+    /// that stands before `lo`: the cursor stands at its next version at or after where the
+    /// scan is, and one at or past `lo` answers. Only a cursor before `lo`, or at no version,
+    /// searches the tree from its root.
+    fn may_give(&self, lo: &[u8], hi: &[u8]) -> bool {
+        match self.key().map(entry::logical) {
+            Some(k) if k > hi => false,
+            Some(k) if k >= lo => true,
+            _ => self
+                .mem
+                .seek(&entry::first_version(lo))
+                .is_some_and(|(_, k, _)| entry::logical(k) <= hi),
+        }
     }
 }
 
@@ -176,18 +220,6 @@ impl Cursor {
         Ok(())
     }
 
-    /// Whether the source may hold a version of a logical key in `[lo, hi]`: `false` is certain.
-    pub(crate) fn may_hold(&self, lo: &[u8], hi: &[u8]) -> bool {
-        match self {
-            Cursor::Mem(m) => m
-                .mem
-                .seek(&entry::first_version(lo))
-                .is_some_and(|(_, k, _)| entry::logical(k) <= hi),
-            Cursor::Table { pos: Pos::Done, .. } => false,
-            Cursor::Table { table, .. } => table.may_hold(lo, hi),
-        }
-    }
-
     /// Whether the cursor may still give a key of `[lo, hi]`, for a scan that stands before `lo`
     /// (010 FR-033): a cursor at an entry gives keys from it on, so one past `hi` gives none,
     /// and one about to load a block gives keys from that block's first on. A history file left
@@ -196,7 +228,7 @@ impl Cursor {
     /// `block_file` itself are of keys its versions do not have.
     pub(crate) fn may_give(&self, lo: &[u8], hi: &[u8], block_file: &Table) -> bool {
         match self {
-            Cursor::Mem(_) => self.may_hold(lo, hi),
+            Cursor::Mem(m) => m.may_give(lo, hi),
             Cursor::Table { pos: Pos::Ready(_, c), .. } => entry::logical(c.key()) <= hi,
             Cursor::Table { table, pos: Pos::Block(i), .. } => {
                 *i < table.blocks() && table.block_span(*i).0 <= hi
@@ -370,6 +402,15 @@ impl Cursor {
         }
     }
 
+    /// The versions that only serve the history a memtable's cursor of a read in key order went
+    /// past so far ([`MemCursor::in_key_order`]); none for any other cursor.
+    pub(crate) fn passed(&self) -> u32 {
+        match self {
+            Cursor::Mem(m) => m.passed,
+            Cursor::Table { .. } => 0,
+        }
+    }
+
     /// The current internal key, if any (after [`Cursor::ready`]).
     pub(crate) fn key(&self) -> Option<&[u8]> {
         match self {
@@ -504,6 +545,72 @@ mod tests {
         c.seek(entry::first_version(b"a"));
         c.skip_versions(b"a", 8).expect("a memtable's cursor does not fail");
         assert_eq!(c.key().map(entry::split), Some((&b"b"[..], ts(12))));
+    }
+
+    #[test]
+    fn a_memtable_s_cursor_of_a_read_in_key_order_passes_the_history_values_written_directly() {
+        // FR-049: the versions a flush would send to the history file cost the read no step.
+        let (doc, meta) = (crate::DOCUMENT_VALUE, crate::HISTORY_VALUE);
+        let m = Arc::new(Memtable::default());
+        m.insert(GroupId(1), 1, b"a", ts(1), Kind::Put, &[doc, 1]);
+        m.insert(GroupId(1), 2, b"a\0m", ts(1), Kind::Put, &[meta, 1]);
+        m.insert(GroupId(1), 3, b"a\0m", ts(2), Kind::Put, &[meta, 2]);
+        m.insert(GroupId(1), 4, b"b", ts(2), Kind::Put, &[doc, 2]);
+        // One written over an intent's mark stays: an older source may hold the intent.
+        m.insert(GroupId(1), 5, b"b\0m", ts(3), Kind::Intent, b"txn");
+        m.insert_over(GroupId(1), 6, b"b\0m", ts(3), Kind::Put, &[meta, 3]);
+        m.insert(GroupId(1), 7, b"c\0m", ts(3), Kind::Put, &[meta, 4]);
+        // A record of whoever embeds the LSM that starts with the same byte is no history value.
+        m.insert(GroupId(1), 8, b"\0r", ts(3), Kind::Put, &[meta, 5]);
+        let mut c = Cursor::Mem(MemCursor::in_key_order(m.clone()));
+        c.seek(entry::first_version(b""));
+        let keys: Vec<Vec<u8>> = rest(&mut c).into_iter().map(|(k, _, _)| k).collect();
+        assert_eq!(keys, [b"\0r".to_vec(), b"a".to_vec(), b"b".to_vec(), b"b\0m".to_vec()]);
+        assert_eq!(c.passed(), 3, "the two of `a` and the one of `c`");
+        // Seeking into them and stepping over a key's versions pass them too.
+        c.seek(entry::first_version(b"a\0"));
+        assert_eq!(c.key().map(|k| entry::split(k).0.to_vec()), Some(b"b".to_vec()));
+        c.seek(entry::first_version(b"a"));
+        c.skip_versions(b"a", 8).expect("a memtable's cursor does not fail");
+        assert_eq!(c.key().map(|k| entry::split(k).0.to_vec()), Some(b"b".to_vec()));
+        c.seek(entry::first_version(b"c"));
+        assert!(c.key().is_none(), "the last versions are history values");
+        // A read by time walks every version.
+        let mut all = Cursor::Mem(MemCursor::new(m));
+        all.seek(entry::first_version(b""));
+        assert_eq!(rest(&mut all).len(), 7);
+        assert_eq!(all.passed(), 0);
+    }
+
+    #[test]
+    fn a_memtable_s_cursor_says_what_it_may_give_from_where_it_stands() {
+        // 010 FR-033: a scan that asks for columns asks every other source, at each block of
+        // each file, whether it may give a key of the block. The memtable's cursor stands at its
+        // next version at or after where the scan is, so that version answers. Searched from
+        // the tree's root each time, the question cost a walk of the tree for every four
+        // documents an aggregation folded (002 run `c2n1x2`: 36 million questions for 135
+        // million documents).
+        let m = Arc::new(Memtable::default());
+        for (i, k) in [&b"b"[..], b"d", b"f", b"h"].into_iter().enumerate() {
+            m.insert(GroupId(1), i as u64 + 1, k, ts(1), Kind::Put, b"v");
+        }
+        let mut c = Cursor::Mem(MemCursor::new(m.clone()));
+        c.seek(entry::first_version(b"c"));
+        let Cursor::Mem(at_d) = &c else { unreachable!("a memtable's cursor") };
+        let before = crate::memtable::searches();
+        // It stands at `d`: a block of `c` to `e` holds it, one that ends at `ca` does not.
+        assert!(at_d.may_give(b"c", b"e"));
+        assert!(at_d.may_give(b"d", b"d"));
+        assert!(!at_d.may_give(b"c", b"ca"));
+        assert_eq!(crate::memtable::searches(), before, "no search from the root");
+        // A block that starts past where it stands: the tree says, as before.
+        assert!(at_d.may_give(b"e", b"g"));
+        assert!(!at_d.may_give(b"da", b"e"));
+        assert_eq!(crate::memtable::searches(), before + 2);
+        // Past its last version it stands nowhere, and the tree says.
+        c.seek(entry::first_version(b"i"));
+        let Cursor::Mem(done) = &c else { unreachable!("a memtable's cursor") };
+        assert!(!done.may_give(b"i", b"z"));
     }
 
     #[test]

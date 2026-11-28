@@ -925,6 +925,7 @@ impl View {
             cursors: None,
             heap: None,
             moved: false,
+            lower: 0,
             asleep: Vec::new(),
             joining: None,
             tombstones: Vec::new(),
@@ -1026,6 +1027,28 @@ fn sift_down(heap: &mut [usize], cursors: &[Cursor], mut at: usize) {
     }
 }
 
+/// Puts the first cursor of `heap` in its place below once it moved. `lower` is which of its two
+/// children goes first, kept while neither moves (0: not known): a scan takes most of its entries
+/// from one source in a row, and each of them then costs one comparison where the heap asked for
+/// two. Only the first cursor of a heap moves, so the two under it stay as they were until one
+/// of them takes its place.
+fn sift_first(heap: &mut [usize], cursors: &[Cursor], lower: &mut u8) {
+    if heap.len() < 3 {
+        *lower = 0;
+        return sift_down(heap, cursors, 0);
+    }
+    if *lower == 0 {
+        *lower = if goes_before(cursors, heap[2], heap[1]) { 2 } else { 1 };
+    }
+    let first = usize::from(*lower);
+    if !goes_before(cursors, heap[first], heap[0]) {
+        return;
+    }
+    heap.swap(first, 0);
+    *lower = 0;
+    sift_down(heap, cursors, first);
+}
+
 /// The key a scan is deciding.
 struct KeyState {
     key: Vec<u8>,
@@ -1048,6 +1071,9 @@ pub struct Scan {
     /// The first cursor of the heap moved: it is made ready and put in its place before the
     /// scan looks at the heap again.
     moved: bool,
+    /// Which of the two cursors under the heap's first goes before the other ([`sift_first`]);
+    /// 0 when the heap changed under its first cursor since it was last known.
+    lower: u8,
     /// For each cursor of a file, the cursor of its history file when the scan left it closed
     /// (FR-031): a read at or above the file's highest mark needs it only for a key whose
     /// version in the file it passes over, and opens it then.
@@ -1161,26 +1187,24 @@ enum Took {
 const TOOK_KINDS: usize = 15;
 
 thread_local! {
-    static TOOK: std::cell::Cell<[u64; TOOK_KINDS]> = const { std::cell::Cell::new([0; TOOK_KINDS]) };
+    /// A cell for each kind: an entry adds to two of them, where a tally kept whole was copied
+    /// out and back for each.
+    static TOOK: [std::cell::Cell<u64>; TOOK_KINDS] =
+        const { [const { std::cell::Cell::new(0) }; TOOK_KINDS] };
 }
 
 static TOOK_TOTALS: [AtomicU64; TOOK_KINDS] = [const { AtomicU64::new(0) }; TOOK_KINDS];
 
 fn took_one(kind: Took) {
     TOOK.with(|t| {
-        let mut a = t.get();
-        a[kind as usize] += 1;
-        t.set(a);
+        let n = &t[kind as usize];
+        n.set(n.get() + 1);
     });
 }
 
 fn took(why: Took, from: Took) {
-    TOOK.with(|t| {
-        let mut a = t.get();
-        a[why as usize] += 1;
-        a[from as usize] += 1;
-        t.set(a);
-    });
+    took_one(why);
+    took_one(from);
 }
 
 /// The entries every ended scan took, by why and from where, since the process started.
@@ -1260,15 +1284,18 @@ impl Drop for Scan {
         if self.skipped != 0 {
             SCAN_SKIPPED.fetch_add(self.skipped, Ordering::Relaxed);
         }
-        if self.passed != 0 {
-            SCAN_PASSED.fetch_add(u64::from(self.passed), Ordering::Relaxed);
+        let passed = self.history_passed();
+        if passed != 0 {
+            SCAN_PASSED.fetch_add(passed, Ordering::Relaxed);
         }
-        let tallied = TOOK.with(|t| t.replace([0; TOOK_KINDS]));
-        for (total, n) in TOOK_TOTALS.iter().zip(tallied) {
-            if n != 0 {
-                total.fetch_add(n, Ordering::Relaxed);
+        TOOK.with(|t| {
+            for (total, n) in TOOK_TOTALS.iter().zip(t) {
+                let n = n.replace(0);
+                if n != 0 {
+                    total.fetch_add(n, Ordering::Relaxed);
+                }
             }
-        }
+        });
     }
 }
 
@@ -1289,7 +1316,7 @@ impl Scan {
         let mut cursors = Vec::new();
         for m in &v.memtables {
             self.tombstones.extend(m.tombstones().filter(|t| t.ts <= self.read).cloned());
-            let mut c = Cursor::Mem(MemCursor::new(m.clone()));
+            let mut c = Cursor::Mem(MemCursor::in_key_order(m.clone()));
             c.seek(first.clone());
             cursors.push(c);
             took_one(Took::SourceMemtable);
@@ -1399,6 +1426,7 @@ impl Scan {
         self.cursors = None;
         self.heap = None;
         self.moved = false;
+        self.lower = 0;
         self.asleep.clear();
         self.joining = None;
         self.tombstones.clear();
@@ -1462,8 +1490,27 @@ impl Scan {
             entries: u64::from(self.entries),
             items: u64::from(self.items),
             skipped: self.skipped,
-            passed: u64::from(self.passed),
+            passed: self.history_passed(),
         }
+    }
+
+    /// The versions that only serve the history the scan passed over so far: those it took a
+    /// step for, and those its memtables' cursors went past (FR-049).
+    fn history_passed(&self) -> u64 {
+        u64::from(self.passed) + self.passed_by_cursors()
+    }
+
+    /// The versions that only serve the history its memtables' cursors went past so far
+    /// (FR-049): no entries of the scan.
+    fn passed_by_cursors(&self) -> u64 {
+        self.cursors.iter().flatten().map(|c| u64::from(c.passed())).sum()
+    }
+
+    /// What the scan read from its sources so far, whatever it gave: the entries it took and
+    /// the versions its memtables' cursors went past. The measure of the work of a step of
+    /// whoever drives it.
+    pub fn walked(&self) -> u64 {
+        u64::from(self.entries) + self.passed_by_cursors()
     }
 
     /// [`Scan::next_pruned`] for a scan [`Scan::with_columns`]: the next document, or the next
@@ -1603,6 +1650,7 @@ impl Scan {
                 sift_down(&mut heap, cursors, at);
             }
             self.heap = Some(heap);
+            self.lower = 0;
         }
         loop {
             if self.moved {
@@ -1617,9 +1665,11 @@ impl Scan {
                 let heap = self.heap.as_mut().expect("ordered");
                 self.moved = false;
                 if cursors[top].key().is_none() {
+                    // The last cursor takes the first place: the two under it are others now.
                     heap.swap_remove(0);
+                    self.lower = 0;
                 }
-                sift_down(heap, cursors, 0);
+                sift_first(heap, cursors, &mut self.lower);
             }
             if let Some(j) = self.joining.map(|j| j as usize) {
                 // A history file a key woke: at its entry, it takes its place among the others.
@@ -1636,6 +1686,7 @@ impl Scan {
                     for at in (0..heap.len() / 2).rev() {
                         sift_down(heap, cursors, at);
                     }
+                    self.lower = 0;
                 }
             }
             // A column block first in the heap: the key being decided goes out before its batch.
