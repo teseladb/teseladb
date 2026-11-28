@@ -305,7 +305,10 @@ struct Tally {
 /// I/O queue and parks the thread, not its shard (023 FR-010).
 fn block(files: &mut BlockFiles, dir: &Path, need: &BlockNeed) -> Option<Vec<u8>> {
     let len = usize::try_from(need.len).ok()?;
+    let began = Instant::now();
     let buf = files.read(dir, &need.path, need.offset, len).ok()?;
+    // What the read took its thread, parked meanwhile (012 FR-015).
+    stage_since(Stage::OutsideBlockRead, began);
     BLOCKS.fetch_add(1, Ordering::Relaxed);
     Some(buf)
 }

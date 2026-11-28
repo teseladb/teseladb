@@ -734,10 +734,21 @@ fn lsm_metrics(out: &mut String, cores: &[(usize, crate::data::LsmSizes)]) {
         let _ = writeln!(out, "{name}{{plan=\"{}\"}} {n}", plan.label());
     }
     let (gets, probes) = teseladb_lsm::outside_probes();
+    let (busy_readers, busy_cores) = teseladb_lsm::shared_cache_busy();
     let scans = teseladb_lsm::scan_totals();
     let took = teseladb_lsm::scan_breakdown();
     let rows = [
         ("teseladb_lsm_outside_gets_total", "Point reads served on connections' threads.", gets),
+        (
+            "teseladb_lsm_shared_cache_busy_readers_total",
+            "Lookups of the shared block caches by readers on other threads that found their shard held and took the block as not cached.",
+            busy_readers,
+        ),
+        (
+            "teseladb_lsm_shared_cache_busy_cores_total",
+            "Lookups of the shared block caches by the cores that found their shard held and took the block as not cached.",
+            busy_cores,
+        ),
         (
             "teseladb_lsm_outside_probes_total",
             "Files those point reads searched past their filters.",
@@ -825,6 +836,17 @@ fn lsm_metrics(out: &mut String, cores: &[(usize, crate::data::LsmSizes)]) {
     ];
     for (name, help, n) in rows {
         let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} counter\n{name} {n}");
+    }
+    let name = "teseladb_lsm_shared_cache_kind_bytes";
+    let _ = writeln!(
+        out,
+        "# HELP {name} Bytes in the block cache each core shares with the reads on other threads, by the kind of block: data blocks ready to read, as their writer left them, column blocks and the meta bytes of open files."
+    );
+    let _ = writeln!(out, "# TYPE {name} gauge");
+    for (core, s) in cores {
+        for (kind, bytes) in teseladb_lsm::CACHE_KINDS.iter().zip(s.shared_cache_kind_bytes) {
+            let _ = writeln!(out, "{name}{{core=\"{core}\",kind=\"{kind}\"}} {bytes}");
+        }
     }
     let _ = writeln!(out, "# HELP teseladb_lsm_live_bytes Live bytes of each core's ranges.");
     let _ = writeln!(out, "# TYPE teseladb_lsm_live_bytes gauge");
@@ -2014,6 +2036,7 @@ mod tests {
     fn the_lsm_metrics_give_the_shared_cache_and_what_left_the_version() {
         let sizes = crate::data::LsmSizes {
             shared_cache_bytes: 300,
+            shared_cache_kind_bytes: [200, 60, 30, 10],
             retired_cache_bytes: 7,
             unused_file_bytes: 4096,
             ..Default::default()
@@ -2022,6 +2045,10 @@ mod tests {
         lsm_metrics(&mut out, &[(1, sizes)]);
         for line in [
             "teseladb_lsm_shared_cache_bytes{core=\"1\"} 300",
+            "teseladb_lsm_shared_cache_kind_bytes{core=\"1\",kind=\"ready\"} 200",
+            "teseladb_lsm_shared_cache_kind_bytes{core=\"1\",kind=\"written\"} 60",
+            "teseladb_lsm_shared_cache_kind_bytes{core=\"1\",kind=\"columns\"} 30",
+            "teseladb_lsm_shared_cache_kind_bytes{core=\"1\",kind=\"meta\"} 10",
             "teseladb_lsm_retired_cache_bytes{core=\"1\"} 7",
             "teseladb_lsm_unused_file_bytes{core=\"1\"} 4096",
             "# TYPE teseladb_lsm_shared_cache_bytes gauge",
