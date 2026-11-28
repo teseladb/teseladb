@@ -9,6 +9,7 @@ mod across;
 mod barrier;
 mod intent_wait;
 mod lookups;
+mod new_partitions;
 mod outside;
 mod pace;
 mod pushed_scan;
@@ -22,6 +23,7 @@ pub use lookups::{
     lookup_batches_sent, lookup_keys_filtered, lookup_keys_here, lookup_keys_in_runs,
     lookup_keys_sent,
 };
+pub use new_partitions::{NEW_PARTITIONS_ENV, partitions_of_new};
 pub use outside::{blocks_read_outside, declined_outside, served_outside, unchanged_outside};
 pub use pushed_scan::{filtered_parts_sent, parts_taken_ahead};
 
@@ -1308,7 +1310,7 @@ impl Backend for ServerBackend {
     fn new_partitions(&mut self) -> u8 {
         let cores = u8::try_from(self.cores.len()).unwrap_or(u8::MAX);
         match self.h.routes.partitions() {
-            true => cores.clamp(1, teseladb_keys::partition::MAX_PARTITIONS),
+            true => partitions_of_new(std::env::var(NEW_PARTITIONS_ENV).ok().as_deref(), cores),
             false => 1,
         }
     }
