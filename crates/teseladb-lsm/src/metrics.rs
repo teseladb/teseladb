@@ -47,6 +47,8 @@ pub struct LsmMetrics {
     /// The bytes of the shared cache by the kind of block, in the order of
     /// [`crate::CACHE_KINDS`].
     pub shared_cache_kind_bytes: [u64; 4],
+    /// Bytes of the blocks their writer left in the shared cache that went unread (FR-048).
+    pub cache_unread_dropped_bytes: u64,
     /// Bytes of the blocks of either cache whose files left the current version: what the
     /// reads still under way of older views put back.
     pub retired_cache_bytes: u64,
@@ -186,6 +188,7 @@ impl Lsm {
             cache_bytes: r.cache.used(),
             shared_cache_bytes: self.shared.cache_bytes(),
             shared_cache_kind_bytes: self.shared.cache_bytes_by_kind(),
+            cache_unread_dropped_bytes: c.unread_dropped,
             retired_cache_bytes,
             unused_file_bytes: self.unused_file_bytes(),
             memtable_bytes: v.memtables.iter().map(|m| m.bytes()).sum(),

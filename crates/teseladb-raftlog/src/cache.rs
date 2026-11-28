@@ -117,6 +117,45 @@ impl<K> ContentCache<K> {
         evicted
     }
 
+    /// Goes over the next `steps` slots of the table as an eviction does, whatever room the
+    /// budget has, for the slots whose owner `ages`: one read since it was gone over last is
+    /// left for the next time, and one nobody read is evicted. Pinned slots stay. The owners of
+    /// the slots evicted, for the caller to forget. With it a caller lets go of what nobody
+    /// reads while the budget still has room.
+    pub fn age(&mut self, steps: usize, ages: impl Fn(&K) -> bool) -> Vec<K> {
+        let mut evicted = Vec::new();
+        for _ in 0..steps.min(self.len) {
+            let i = self.hand;
+            self.hand = (self.hand + 1) % self.len;
+            let slot = &mut self.slots[i / PIECE][i % PIECE];
+            let Some(s) = slot.as_mut() else {
+                continue;
+            };
+            if s.pinned || !ages(&s.owner) {
+                continue;
+            }
+            if s.referenced {
+                s.referenced = false;
+                continue;
+            }
+            // A slot number came from a `u32` when it was handed out.
+            let (Some(s), Ok(id)) = (slot.take(), u32::try_from(i)) else {
+                continue;
+            };
+            self.used -= s.data.len() as u64;
+            self.free.push(id);
+            evicted.push(s.owner);
+        }
+        evicted
+    }
+
+    /// Slots of the table handed out so far, free ones included: what [`ContentCache::age`]
+    /// goes over in one round.
+    #[must_use]
+    pub fn slots(&self) -> usize {
+        self.len
+    }
+
     /// Contents of a slot (marks the reference for CLOCK).
     pub fn get(&mut self, slot: u32) -> Option<Bytes> {
         let s = self.slot_mut(slot as usize)?.as_mut()?;
@@ -188,6 +227,36 @@ mod tests {
         c.set_pinned(999, true);
         assert!(c.get(999).is_none());
         c.remove(999);
+    }
+
+    #[test]
+    fn a_slot_nobody_read_between_two_sweeps_goes() {
+        let mut c = ContentCache::new(1000);
+        let block = || Bytes::from_vec(vec![0; 100]);
+        let (read, _) = c.insert(owner(1), block(), false);
+        let (unread, _) = c.insert(owner(2), block(), false);
+        c.insert(owner(3), block(), true);
+        c.insert(owner(4), block(), false);
+        let ages = |o: &(u64, u8)| o.1 != 4;
+        // Every slot was written since the sweep before: the first one takes none.
+        assert!(c.age(c.slots(), ages).is_empty());
+        // One is read and the other is not: the second sweep takes the one nobody read, though
+        // the budget has room.
+        assert!(c.get(read).is_some());
+        assert_eq!(c.age(c.slots(), ages), vec![owner(2)]);
+        assert!(c.get(unread).is_none());
+        assert_eq!(c.used(), 300);
+        // A part of the table at a time goes over it all: the one read goes two sweeps after
+        // its read. The pinned slot and the one whose owner does not age stay.
+        let mut gone = Vec::new();
+        for _ in 0..2 * c.slots() {
+            gone.extend(c.age(1, ages));
+        }
+        assert_eq!(gone, vec![owner(1)]);
+        assert_eq!(c.used(), 200);
+        assert!(c.age(c.slots(), ages).is_empty());
+        // An empty cache has nothing to go over.
+        assert!(ContentCache::<(u64, u8)>::new(10).age(8, ages).is_empty());
     }
 
     #[test]

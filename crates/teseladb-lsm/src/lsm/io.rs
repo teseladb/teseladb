@@ -182,6 +182,20 @@ impl Lsm {
         }
     }
 
+    /// Lets go of the blocks of the shared cache that their writer left and nobody read
+    /// (FR-048), a shard of the cache at a time, so that each shard is gone over once every
+    /// [`UNREAD_SWEEP`]: a block goes at its shard's second turn without a read, between one
+    /// and two sweeps after it was written.
+    fn age_cache(&mut self, now: Nanos) {
+        let every = super::UNREAD_SWEEP.0 / crate::concurrent::SHARDS as u64;
+        if now.0 < self.aged_at.0.saturating_add(every) {
+            return;
+        }
+        self.aged_at = now;
+        self.aged_shard = (self.aged_shard + 1) % crate::concurrent::SHARDS;
+        self.counters.unread_dropped += self.shared.age_written(self.aged_shard);
+    }
+
     /// As [`Lsm::poll_io`], with at most one step of background work (FR-030): a core asks once
     /// a turn and serves its requests between two steps.
     pub fn poll_io_step(&mut self, now: Nanos) -> Polled {
@@ -190,6 +204,7 @@ impl Lsm {
             ..StepRan::default()
         };
         self.bury();
+        self.age_cache(now);
         if let Some(op) = self.reader.pop_op() {
             return Polled::Op(op);
         }
