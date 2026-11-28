@@ -60,6 +60,30 @@ fn ask_all<A, T: Send + 'static>(
     sent.into_iter().map(|rx| rx.and_then(|rx| rx.recv_deadline(until).ok())).collect()
 }
 
+/// Whether a barrier refused with `e` is asked again: the range has no leader that answers yet,
+/// or moved.
+fn asks_again(e: &RangeError) -> bool {
+    matches!(
+        e,
+        RangeError::NotLeader { .. }
+            | RangeError::Overloaded
+            | RangeError::Timeout
+            | RangeError::Unavailable
+            | RangeError::OutOfRange
+    )
+}
+
+/// What the first answer to a range's barrier settles: its confirmation or the failure that
+/// ends it. `None` when the range has to be asked again, or did not answer.
+fn first_answer(first: Option<Result<DataReply, RangeError>>) -> Option<Result<(), Failed>> {
+    match first? {
+        Ok(DataReply::Remote(RemoteReply::Settled)) => Some(Ok(())),
+        Ok(_) => Some(Err(Failed::Answer)),
+        Err(e) if asks_again(&e) => None,
+        Err(e) => Some(Err(Failed::Range(e))),
+    }
+}
+
 impl ServerBackend {
     /// Sends the barrier of range `g` to its core on this node; `None` when the range has no
     /// route or its core is gone.
@@ -78,8 +102,8 @@ impl ServerBackend {
     }
 
     /// The barrier of every range in `statements` at `wc`. They are all asked at once; a range
-    /// whose first answer is not its confirmation goes on alone ([`ServerBackend::barrier`]),
-    /// which asks again and waits, in the ranges' order.
+    /// whose first answer says to ask again, or that gave none, goes on alone
+    /// ([`ServerBackend::barrier`]), which asks again and waits, in the ranges' order.
     pub(super) fn barriers(
         &mut self,
         statements: Statements,
@@ -96,9 +120,9 @@ impl ServerBackend {
         let first = ask_all(&asks, |(g, entries)| self.send_barrier(*g, entries, wc), until);
         let mut unsatisfiable = false;
         for ((g, entries), first) in asks.into_iter().zip(first) {
-            let settled = match first {
-                Some(Ok(DataReply::Remote(RemoteReply::Settled))) => Ok(()),
-                _ => self.barrier(g, &entries, wc),
+            let settled = match first_answer(first) {
+                Some(settled) => settled,
+                None => self.barrier(g, &entries, wc),
             };
             match settled {
                 Err(Failed::Range(RangeError::Unsatisfiable)) => {
@@ -131,15 +155,7 @@ impl ServerBackend {
                 Some(Err(e)) => e,
                 None => RangeError::Timeout,
             };
-            let again = matches!(
-                e,
-                RangeError::NotLeader { .. }
-                    | RangeError::Overloaded
-                    | RangeError::Timeout
-                    | RangeError::Unavailable
-                    | RangeError::OutOfRange
-            );
-            if !again || Instant::now() >= until {
+            if !asks_again(&e) || Instant::now() >= until {
                 // Past the deadline a range that did not answer leaves its entries in doubt.
                 return Err(Failed::Range(match e {
                     RangeError::OutOfRange => RangeError::EntryLost,
@@ -189,6 +205,24 @@ mod tests {
         };
         let until = Instant::now() + Duration::from_millis(200);
         assert_eq!(ask_all(&[0, 1, 2], send, until), [Some(10), Some(11), Some(12)]);
+    }
+
+    /// A first answer that refuses for good ends the barrier as it did when it was asked alone;
+    /// one from a range without a leader that answers leaves it to be asked again.
+    #[test]
+    fn the_first_answer_settles_the_barrier_or_leaves_it_to_be_asked_again() {
+        let settled = Some(Ok(DataReply::Remote(RemoteReply::Settled)));
+        assert!(matches!(first_answer(settled), Some(Ok(()))));
+        let lost = first_answer(Some(Err(RangeError::EntryLost)));
+        assert!(matches!(lost, Some(Err(Failed::Range(RangeError::EntryLost)))));
+        let above = first_answer(Some(Err(RangeError::Unsatisfiable)));
+        assert!(matches!(above, Some(Err(Failed::Range(RangeError::Unsatisfiable)))));
+        let other = first_answer(Some(Ok(DataReply::Remote(RemoteReply::Rows(Vec::new())))));
+        assert!(matches!(other, Some(Err(Failed::Answer))));
+        for again in [RangeError::Overloaded, RangeError::Timeout, RangeError::OutOfRange] {
+            assert!(first_answer(Some(Err(again))).is_none());
+        }
+        assert!(first_answer(None).is_none());
     }
 
     #[test]
