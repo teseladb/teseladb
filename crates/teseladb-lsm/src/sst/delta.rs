@@ -16,13 +16,58 @@ use super::{Bad, get_varint, put_varint};
 /// costs about three bytes of header.
 const MERGE_GAP: usize = 4;
 
+/// The bytes of a word: the equal stretches of two versions are compared a word at a time.
+const WORD: usize = size_of::<u64>();
+
+/// A word of `bytes` from `at`, its first byte lowest.
+fn word(bytes: &[u8], at: usize) -> u64 {
+    let mut w = [0u8; WORD];
+    w.copy_from_slice(&bytes[at..at + WORD]);
+    u64::from_le_bytes(w)
+}
+
+/// The bytes `a` and `b` start with in common. Two versions of a document differ in a few
+/// bytes: compared one by one, the delta of a document of 1,700 bytes took 663 ns, and the
+/// node of the one-node load spent 3.8 % of its CPU in them (002 run d14).
+fn common_prefix(a: &[u8], b: &[u8]) -> usize {
+    let n = a.len().min(b.len());
+    let mut i = 0;
+    while i + WORD <= n {
+        let differ = word(a, i) ^ word(b, i);
+        if differ != 0 {
+            return i + (differ.trailing_zeros() / 8) as usize;
+        }
+        i += WORD;
+    }
+    while i < n && a[i] == b[i] {
+        i += 1;
+    }
+    i
+}
+
+/// The bytes `a` and `b` end with in common, `most` at the most.
+fn common_suffix(a: &[u8], b: &[u8], most: usize) -> usize {
+    let n = most.min(a.len()).min(b.len());
+    let mut i = 0;
+    while i + WORD <= n {
+        let differ = word(a, a.len() - i - WORD) ^ word(b, b.len() - i - WORD);
+        if differ != 0 {
+            return i + (differ.leading_zeros() / 8) as usize;
+        }
+        i += WORD;
+    }
+    while i < n && a[a.len() - 1 - i] == b[b.len() - 1 - i] {
+        i += 1;
+    }
+    i
+}
+
 /// The delta that turns `base` into `target`, or `None` when it would not be smaller than
 /// `target`.
 pub(crate) fn encode(base: &[u8], target: &[u8]) -> Option<Vec<u8>> {
-    let prefix = base.iter().zip(target).take_while(|(a, b)| a == b).count();
+    let prefix = common_prefix(base, target);
     let room = base.len().min(target.len()) - prefix;
-    let suffix =
-        base.iter().rev().zip(target.iter().rev()).take(room).take_while(|(a, b)| a == b).count();
+    let suffix = common_suffix(base, target, room);
     let (old, new) = (&base[prefix..base.len() - suffix], &target[prefix..target.len() - suffix]);
     let mut out = Vec::new();
     match old.len() == new.len() {
@@ -45,9 +90,10 @@ fn changed_runs(old: &[u8], new: &[u8]) -> Vec<(usize, usize)> {
     let mut runs: Vec<(usize, usize)> = Vec::new();
     let mut i = 0;
     while i < old.len() {
-        if old[i] == new[i] {
-            i += 1;
-            continue;
+        // The equal bytes up to the next changed one, a word at a time.
+        i += common_prefix(&old[i..], &new[i..]);
+        if i == old.len() {
+            break;
         }
         let start = i;
         while i < old.len() && old[i] != new[i] {
@@ -92,6 +138,97 @@ pub(crate) fn apply(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, Bad> {
 #[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
+
+    /// The encoder as it was, a byte at a time: what [`encode`] is checked against.
+    fn encode_by_bytes(base: &[u8], target: &[u8]) -> Option<Vec<u8>> {
+        let prefix = base.iter().zip(target).take_while(|(a, b)| a == b).count();
+        let room = base.len().min(target.len()) - prefix;
+        let suffix = base
+            .iter()
+            .rev()
+            .zip(target.iter().rev())
+            .take(room)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let (old, new) =
+            (&base[prefix..base.len() - suffix], &target[prefix..target.len() - suffix]);
+        let mut out = Vec::new();
+        if old.len() != new.len() {
+            put_segment(&mut out, prefix, old.len(), new);
+            return (out.len() < target.len()).then_some(out);
+        }
+        let (mut runs, mut i): (Vec<(usize, usize)>, usize) = (Vec::new(), 0);
+        while i < old.len() {
+            if old[i] == new[i] {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < old.len() && old[i] != new[i] {
+                i += 1;
+            }
+            match runs.last_mut() {
+                Some(last) if start - last.1 < MERGE_GAP => last.1 = i,
+                _ => runs.push((start, i)),
+            }
+        }
+        let mut copied = 0;
+        for (start, end) in runs {
+            put_segment(&mut out, prefix + start - copied, end - start, &new[start..end]);
+            copied = prefix + end;
+        }
+        (out.len() < target.len()).then_some(out)
+    }
+
+    /// A word at a time gives the delta a byte at a time gave, whatever the lengths of the
+    /// versions, where they differ and how their ends fall on the words.
+    #[test]
+    fn the_delta_is_the_one_made_a_byte_at_a_time() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..4000 {
+            let len = (next() % 70) as usize;
+            let base: Vec<u8> = (0..len).map(|_| (next() % 3) as u8).collect();
+            let mut target = base.clone();
+            // A few bytes changed, and in some rounds bytes taken away or put in.
+            for _ in 0..next() % 4 {
+                if !target.is_empty() {
+                    let at = (next() % target.len() as u64) as usize;
+                    target[at] = (next() % 3) as u8;
+                }
+            }
+            match round % 4 {
+                1 if !target.is_empty() => {
+                    let at = (next() % target.len() as u64) as usize;
+                    target.remove(at);
+                }
+                2 => {
+                    let at = (next() % (target.len() as u64 + 1)) as usize;
+                    target.insert(at, 9);
+                }
+                _ => {}
+            }
+            let got = encode(&base, &target);
+            assert_eq!(got, encode_by_bytes(&base, &target), "{base:?} -> {target:?}");
+            if let Some(d) = got {
+                assert_eq!(apply(&base, &d).unwrap(), target);
+            }
+        }
+        // Long versions: every place of one changed byte, and two of them.
+        let base: Vec<u8> = (0..200u32).map(|i| (i % 7) as u8).collect();
+        for at in 0..base.len() {
+            let mut target = base.clone();
+            target[at] ^= 0x55;
+            assert_eq!(encode(&base, &target), encode_by_bytes(&base, &target), "byte {at}");
+            target[(at + 37) % 200] ^= 0x33;
+            assert_eq!(encode(&base, &target), encode_by_bytes(&base, &target), "bytes from {at}");
+        }
+    }
 
     fn round_trip(base: &[u8], target: &[u8]) -> Option<usize> {
         let d = encode(base, target)?;
@@ -139,6 +276,27 @@ mod tests {
         round_trip(&long[..400], &long);
         round_trip(&long, &[&long[..250], &long[260..]].concat());
         round_trip(&[&[0u8; 100][..], &long[..]].concat(), &long);
+    }
+
+    /// What a delta of a document of the one-node load costs: 1,700 bytes with two counters
+    /// that changed near its start. Not a check: `cargo test --release -p teseladb-lsm --lib
+    /// what_a_delta_costs -- --ignored --nocapture` prints it.
+    #[test]
+    #[ignore = "a measure, run by hand"]
+    fn what_a_delta_costs() {
+        let base: Vec<u8> = (0..1700u32).map(|i| (i * 31 % 251) as u8).collect();
+        let mut target = base.clone();
+        target[120] ^= 3;
+        target[150] ^= 5;
+        let rounds = 200_000u32;
+        let began = std::time::Instant::now();
+        let mut bytes = 0;
+        for _ in 0..rounds {
+            bytes += encode(std::hint::black_box(&base), std::hint::black_box(&target))
+                .map_or(0, |d| d.len());
+        }
+        let each = began.elapsed().as_nanos() / u128::from(rounds);
+        println!("delta of a document of 1,700 bytes: {each} ns ({} bytes)", bytes / 200_000);
     }
 
     #[test]
