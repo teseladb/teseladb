@@ -76,6 +76,11 @@ fn batch(r: &Document) -> Vec<Value> {
 /// Creates collection `coll` spread over `parts` partitions, with an index on `v` and 3,000
 /// documents: more than a scan reads at once, so the scans go on from where they stopped.
 fn fill(m: &mut Mem, coll: &str, parts: u8) {
+    fill_with(m, coll, parts, 3000);
+}
+
+/// [`fill`] with `n` documents.
+fn fill_with(m: &mut Mem, coll: &str, parts: u8, n: i32) {
     m.partitions = parts;
     let r = guarded(m, doc(&[("create", s(coll))]));
     assert_eq!(field(&r, "ok"), &Value::Double(1.0), "{r:?}");
@@ -84,11 +89,11 @@ fn fill(m: &mut Mem, coll: &str, parts: u8) {
     // A catalog change, which does not read the partitions: as the module runs it alone.
     let r = m.run("db", doc(&[("createIndexes", s(coll)), ("indexes", Value::Array(vec![index]))]));
     assert_eq!(field(&r, "ok"), &Value::Double(1.0), "{r:?}");
-    let docs: Vec<Value> = (0..3000)
+    let docs: Vec<Value> = (0..n)
         .map(|i: i32| d(&[("_id", i.into()), ("v", (i % 17).into()), ("g", (i % 5).into())]))
         .collect();
     let r = guarded(m, doc(&[("insert", s(coll)), ("documents", Value::Array(docs))]));
-    assert_eq!(field(&r, "n"), &Value::Int32(3000), "{r:?}");
+    assert_eq!(field(&r, "n"), &Value::Int32(n), "{r:?}");
 }
 
 /// The answers of a battery of commands on `coll`.
@@ -399,6 +404,48 @@ fn an_index_built_over_four_partitions_writes_them_at_once_and_answers_as_over_o
     };
     let (spread, plain) = (by_g(&mut m, "spread"), by_g(&mut m, "plain"));
     assert_eq!(spread.len(), 600);
+    assert_eq!(spread, plain);
+}
+
+#[test]
+fn an_index_built_over_four_partitions_reads_each_document_about_once() {
+    // The build reads the collection a step at a time and goes on from the last key of each
+    // step. A step asked for its documents in every partition to give a step's in all, and the
+    // next one read the rest again: over eight partitions the build read some eight times the
+    // collection, a round of 8 to 33 ms for each thousand documents on the one-node load (runs
+    // n9 and n10 of 002). Each partition now gives a share of the step, and the step is what
+    // comes before the first key where one of them stopped.
+    const DOCS: i32 = 12_000;
+    let mut m = Mem::new();
+    fill_with(&mut m, "spread", 4, DOCS);
+    fill_with(&mut m, "plain", 1, DOCS);
+    let before = m.rows_scanned;
+    let index = d(&[("key", d(&[("g", 1.into())])), ("name", s("g_1"))]);
+    let cmd =
+        doc(&[("createIndexes", s("spread")), ("indexes", Value::Array(vec![index.clone()]))]);
+    let r = guarded(&mut m, cmd);
+    assert_eq!(field(&r, "ok"), &Value::Double(1.0), "{r:?}");
+    let read = m.rows_scanned - before;
+    // This backend keeps no counts: the build reads the collection once to say how many
+    // documents it has, and once more to write their entries. It read it seven times.
+    assert!(read <= DOCS as usize * 5 / 2, "the build read {read} rows of {DOCS} documents");
+    // No document is left out nor taken twice: the index answers as that of a collection of one.
+    let cmd = doc(&[("createIndexes", s("plain")), ("indexes", Value::Array(vec![index]))]);
+    assert_eq!(field(&guarded(&mut m, cmd), "ok"), &Value::Double(1.0));
+    let by_g = |m: &mut Mem, coll: &str| {
+        let cmd = doc(&[
+            ("find", s(coll)),
+            ("filter", d(&[("g", 3.into())])),
+            ("hint", s("g_1")),
+            ("batchSize", 20_000.into()),
+        ]);
+        let mut ids: Vec<String> =
+            batch(&guarded(m, cmd)).iter().map(|v| format!("{:?}", field_of(v, "_id"))).collect();
+        ids.sort();
+        ids
+    };
+    let (spread, plain) = (by_g(&mut m, "spread"), by_g(&mut m, "plain"));
+    assert_eq!(spread.len(), DOCS as usize / 5);
     assert_eq!(spread, plain);
 }
 

@@ -16,6 +16,8 @@ use teseladb_wire::ops::{Op, op_type};
 
 const DB: &str = "b";
 const DOCS: i32 = 2_500;
+/// Documents of a build of several steps: a step reads 8,000 of them.
+const MANY: i32 = 20_000;
 
 /// A node with collection `c` holding `n` documents `{_id: i, a: i % 7}`.
 fn seeded(n: i32) -> Mem {
@@ -191,7 +193,7 @@ fn build_op(shared: &Shared) -> Option<(u32, Op)> {
 
 #[test]
 fn current_op_shows_the_progress_of_the_backfill() {
-    let mut m = seeded(DOCS);
+    let mut m = seeded(MANY);
     let shared = leaked();
     let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(Op, Progress)>::new()));
     let log = seen.clone();
@@ -213,10 +215,10 @@ fn current_op_shows_the_progress_of_the_backfill() {
     let Some(Value::Array(specs)) = op.command.get("indexes") else { panic!("{op:?}") };
     let Value::Document(spec) = &specs[0] else { panic!() };
     assert_eq!(spec.iter().next().map(|(k, _)| k), Some("v"), "the stored specification");
-    assert!(seen.iter().all(|(_, p)| p.total == DOCS as u64));
+    assert!(seen.iter().all(|(_, p)| p.total == MANY as u64));
     let done: Vec<u64> = seen.iter().map(|(_, p)| p.done).collect();
     assert!(done.windows(2).all(|w| w[0] <= w[1]), "{done:?}");
-    assert!(done.iter().any(|d| *d > 0 && *d < DOCS as u64), "{done:?}");
+    assert!(done.iter().any(|d| *d > 0 && *d < MANY as u64), "{done:?}");
     assert!(build_op(shared).is_none(), "the operation ends with the build");
 }
 
@@ -271,7 +273,7 @@ fn current_op_lists_a_build_as_a_reference_member_does() {
 
 #[test]
 fn kill_op_stops_a_build_and_leaves_nothing() {
-    let mut m = seeded(DOCS);
+    let mut m = seeded(MANY);
     let c = collection(&m);
     let shared = leaked();
     m.on_scan = Some(Box::new(move || {

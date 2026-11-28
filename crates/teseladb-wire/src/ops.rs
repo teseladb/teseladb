@@ -405,6 +405,10 @@ impl OpTable {
 /// Stripes of the node's operations: operation `id` lives in stripe `id % OP_STRIPES`.
 const OP_STRIPES: usize = 16;
 
+/// Documents a read by shares asks of each partition beyond its share of the limit
+/// ([`Backend::scan_some`]): a short read still gets something from every partition.
+const PARTITION_SLACK: usize = 16;
+
 /// The node's commands in progress, in stripes that each take their own lock (H-013 of the native
 /// tests): an operation begins and ends taking only its stripe's, not the node's, and with 8
 /// connections the node's lock was where their threads queued. `currentOp` and `killOp` go
@@ -1167,6 +1171,44 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         // that returned is done and keeps its result.
         let rows = self.call(|b| b.scan(start, end, limit, concern))?;
         self.check()?;
+        self.tally(&rows);
+        Ok(stored::document_rows(rows))
+    }
+
+    fn scan_some(
+        &mut self,
+        start: &[u8],
+        end: &[u8],
+        limit: usize,
+        concern: ReadConcern,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CommandError> {
+        let Some(spans) = self.partition_spans(start, end) else {
+            return self.scan(start, end, limit, concern);
+        };
+        use teseladb_keys::partition::{after_number, merge};
+        // Each partition its share and a quarter more: the keys of a collection spread by a
+        // hash fall in its partitions about evenly, in any stretch of their order.
+        let share = limit.div_ceil(spans.len()).max(1);
+        let per = share + share / 4 + PARTITION_SLACK;
+        let spans: Vec<crate::commands::Span> = spans
+            .into_iter()
+            .map(|(start, end)| crate::commands::Span { start, end, limit: per, backward: false })
+            .collect();
+        let lists = self.call(|b| b.scan_spans(&spans, concern))?;
+        self.check()?;
+        // A partition that gave all it was asked for may hold more after its last key: what
+        // comes after the first such key in the collection's order is left for the next read.
+        let frontier: Option<Vec<u8>> = lists
+            .iter()
+            .filter(|rows| rows.len() >= per)
+            .filter_map(|rows| rows.last().map(|(k, _)| after_number(k).to_vec()))
+            .min();
+        let within = |k: &[u8]| frontier.as_deref().is_none_or(|f| after_number(k) <= f);
+        let lists = lists
+            .into_iter()
+            .map(|rows| rows.into_iter().filter(|(k, _)| within(k)).collect())
+            .collect();
+        let rows = merge(lists, limit, false);
         self.tally(&rows);
         Ok(stored::document_rows(rows))
     }
