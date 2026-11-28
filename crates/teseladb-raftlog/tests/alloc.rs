@@ -17,12 +17,15 @@ struct Counting;
 
 thread_local! {
     static ALLOCS: Cell<u64> = const { Cell::new(0) };
+    /// The most bytes one call asked for on this thread.
+    static LARGEST: Cell<usize> = const { Cell::new(0) };
 }
 
 // SAFETY: delegates to `System` without changing anything; it only counts the calling thread's calls.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         ALLOCS.with(|c| c.set(c.get() + 1));
+        LARGEST.with(|c| c.set(c.get().max(layout.size())));
         // SAFETY: same contract as `GlobalAlloc::alloc`, which the caller upholds.
         unsafe { System.alloc(layout) }
     }
@@ -34,6 +37,7 @@ unsafe impl GlobalAlloc for Counting {
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         ALLOCS.with(|c| c.set(c.get() + 1));
+        LARGEST.with(|c| c.set(c.get().max(new_size)));
         // SAFETY: same contract as `GlobalAlloc::realloc`, which the caller upholds.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -103,4 +107,30 @@ fn hot_path_allocations_are_bounded() {
     let per_append = ratio(allocs() - before, 1000);
     println!("allocations per append (the request only): {per_append:.3}");
     assert!(per_append < 4.0, "{per_append} allocations per append without closing batches");
+}
+
+/// A content cache that grows asks for no large piece of memory. Its table of slots was one
+/// vector that doubled as it grew: taking a slot then copied every slot there was into fresh
+/// memory, 49 ms of a core in one step of a compaction on the one-node load, where the block
+/// cache of each core holds some hundred thousand blocks (run n7s of 002).
+#[test]
+fn a_content_cache_grows_without_a_large_piece_of_memory() {
+    use teseladb_raftlog::cache::ContentCache;
+    /// Slots of the cache of the test: more than a core's block cache holds blocks.
+    const SLOTS: u64 = 300_000;
+    /// The most one call may ask for: a piece of the table, far from the megabytes of a table
+    /// in one vector.
+    const MOST: usize = 256 << 10;
+    let mut cache = ContentCache::<u64>::new(u64::MAX);
+    LARGEST.with(|c| c.set(0));
+    for owner in 0..SLOTS {
+        let (slot, evicted) = cache.insert(owner, Bytes::from_vec(Vec::new()), false);
+        assert_eq!(u64::from(slot), owner);
+        assert!(evicted.is_empty());
+    }
+    let largest = LARGEST.with(Cell::get);
+    assert!(largest <= MOST, "a call asked for {largest} bytes while the cache grew");
+    // Every slot is where it was put.
+    assert_eq!(cache.len_of(0), 0);
+    assert!(cache.get(0).is_some() && cache.get(299_999).is_some() && cache.get(300_000).is_none());
 }
