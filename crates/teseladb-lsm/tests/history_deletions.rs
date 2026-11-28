@@ -264,6 +264,9 @@ fn a_deletion_set_apart_of_another_key_wakes_no_history_for_newer_sources() {
 /// starting a compaction: a key read as absent after its intent was aborted).
 #[test]
 fn a_retraction_of_the_mark_of_a_deletion_set_apart_shows_what_is_under_it() {
+    // It reads no counter of the scans, but its read wakes a history file: the tests that count
+    // them wait for it.
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut disk = MemDisk::new();
     let mut lsm = open(&small(), &mut disk);
     lsm.put(G, 1, b"k", ts(10, 0), b"under").unwrap();
