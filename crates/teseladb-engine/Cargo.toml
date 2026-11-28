@@ -137,6 +137,12 @@ name = "defect_sleep_interrupts_every_shard"
 path = "tests/entry/defect_sleep_interrupts_every_shard.rs"
 harness = false
 
+# Runs on one shard told to give no free memory back, which its main adds to the options.
+[[test]]
+name = "memory_release_period_test"
+path = "tests/entry/memory_release_period_test.rs"
+harness = false
+
 # Runs with the epoll reactor backend, which its main adds to the reactor options.
 [[test]]
 name = "defect_epoll_error_spin"

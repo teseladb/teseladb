@@ -69,6 +69,7 @@ fn cases(dir: &Path) -> Vec<Case> {
             "--io-latency-goal-ms=2",
             "--io-completion-notify-ms=1",
             "--max-task-backlog=100",
+            "--memory-release-period-ms=500",
             "--blocked-reactor-notify-ms=5",
             "--blocked-reactor-reports-per-minute=100",
             "--blocked-reactor-report-format-oneline=0",

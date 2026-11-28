@@ -176,6 +176,29 @@ fn lock_memory_args(lock: bool) -> Vec<String> {
     }
 }
 
+/// The variable that sets how often, at most, an idle shard of the engine gives back to the
+/// system the memory that stayed free, in milliseconds, for a diagnosis run; `0`: never.
+/// Without it the engine's own period, a second. Memory given back is faulted in again when its
+/// span is next allocated: the one-node load took 17,700 page faults a second in the node where
+/// its resident memory grew by 2,300 pages a second (002 runs n2bp and n11). Not an option of
+/// the node.
+pub const MEMORY_RELEASE_ENV: &str = "TESELADB_ENGINE_MEMORY_RELEASE_MS";
+
+/// The period the value `env` of [`MEMORY_RELEASE_ENV`] asks for: a whole number of
+/// milliseconds, or none.
+#[must_use]
+pub fn memory_release_ms(env: Option<&str>) -> Option<u32> {
+    env.and_then(|v| v.trim().parse().ok())
+}
+
+/// The engine's option for a memory release every `period` milliseconds at most; none leaves
+/// the engine's own.
+fn memory_release_args(period: Option<u32>) -> Vec<String> {
+    period
+        .map(|ms| vec!["--memory-release-period-ms".to_owned(), ms.to_string()])
+        .unwrap_or_default()
+}
+
 /// The engine's option for `reports` stall reports a minute; none leaves the engine's own.
 fn stall_report_args(reports: Option<u32>) -> Vec<String> {
     reports
@@ -353,6 +376,8 @@ impl EngineConfig {
         a.extend(small_pages_args(huge_pages_off(huge_pages.as_deref())));
         let lock = std::env::var(LOCK_MEMORY_ENV).ok();
         a.extend(lock_memory_args(locks_memory(lock.as_deref())));
+        let release = std::env::var(MEMORY_RELEASE_ENV).ok();
+        a.extend(memory_release_args(memory_release_ms(release.as_deref())));
         a.extend([
             "--network-stack".to_owned(),
             "posix".to_owned(),
@@ -693,6 +718,19 @@ mod tests {
         assert_eq!(pair(&lock_memory_args(true), "--lock-memory").as_deref(), Some("1"));
         // A node that is told nothing leaves the engine's memory as it was.
         assert!(!EngineConfig::default().args().iter().any(|x| x == "--lock-memory"));
+    }
+
+    #[test]
+    fn the_engine_s_memory_release_changes_only_for_a_diagnosis() {
+        assert_eq!(memory_release_ms(None), None);
+        assert_eq!(memory_release_ms(Some(" 0 ")), Some(0));
+        assert_eq!(memory_release_ms(Some("30000")), Some(30_000));
+        assert_eq!(memory_release_ms(Some("off")), None);
+        assert_eq!(memory_release_args(None), Vec::<String>::new());
+        let a = memory_release_args(Some(0));
+        assert_eq!(pair(&a, "--memory-release-period-ms").as_deref(), Some("0"));
+        // Without the variable the node leaves the engine's own period.
+        assert!(!EngineConfig::default().args().iter().any(|x| x == "--memory-release-period-ms"));
     }
 
     #[test]

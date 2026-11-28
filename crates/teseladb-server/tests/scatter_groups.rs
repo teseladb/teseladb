@@ -424,6 +424,42 @@ fn an_aggregation_with_a_filter_folds_its_ranges_in_pieces_on_the_reactors() {
     node.stop();
 }
 
+/// 012 FR-039: on a node told to fold in pieces, the aggregation with a filter over a collection
+/// of one range is cut and folded by the reactors too. It went whole to the core of its range,
+/// as a span of one range does on a node without pieces: with each collection in one range the
+/// one-node load folded 3,745 ranges whole on their cores, 97 ms each (run n10p1).
+#[test]
+fn an_aggregation_over_one_range_folds_in_pieces_on_the_reactors() {
+    let config = NodeConfig {
+        cores: Some(1),
+        fold_threads: Some(0),
+        fold_pieces: Some(8),
+        ..common::config(Vec::new())
+    };
+    let node = Node::start(config, DiskPlace::Memory, None).unwrap();
+    assert!(node.wait_ready(READY));
+    let mut c = Client::new(&node);
+    assert!(ok(&c.run("app", Document::new().with("create", "c"))));
+    for at in (0..DOCS).step_by(500) {
+        let insert = Document::new().with("insert", "c").with("documents", docs(at..at + 500));
+        assert!(ok(&c.run("app", insert)));
+    }
+    let matches = Document::new().with("$match", Document::new().with("v", op("$gte", 9_000)));
+    let pipeline = vec![matches, totals()];
+    let one_place = aggregate(&mut c, &pipeline, true);
+    let Some(Value::Document(d)) = one_place.first() else { panic!("{one_place:?}") };
+    let want: i32 = (900..DOCS).map(|i| i * 10).sum();
+    assert_eq!(d.get("s"), Some(&Value::Int32(want)));
+    until("a run folded on the reactors alone", || {
+        let (before, pooled) = (scattered_groups(), scattered_parts_pool());
+        let on_cores = teseladb_stages::count(Stage::FoldRangeCore);
+        assert_eq!(aggregate(&mut c, &pipeline, false), one_place);
+        let folded = scattered_groups() > before && scattered_parts_pool() > pooled;
+        (folded && teseladb_stages::count(Stage::FoldRangeCore) == on_cores).then_some(())
+    });
+    node.stop();
+}
+
 /// 012 FR-037: on a node with fold threads the span of an index scan's keys (010 FR-034) is
 /// still folded on its core, where it runs among the document operations: no part of the run
 /// goes to a fold thread, behind the whole ranges of other aggregations.
@@ -461,5 +497,49 @@ fn the_spans_of_an_index_scan_fold_on_their_cores_on_a_node_with_fold_threads() 
     });
     assert_eq!(pooled, 0, "a span of an index scan went to a fold thread");
     assert!(on_cores > 0, "no core folded a span");
+    node.stop();
+}
+
+/// 012 FR-039: on a node that folds in pieces and is told to, the spans of an index scan's
+/// documents fold on the reactors too, from the views, and none on its core. A span stays whole
+/// on its core otherwise: over two partitions a core took 2.3 ms for each, and the document
+/// operations of that core waited behind it (run n10p2).
+#[test]
+fn the_spans_of_an_index_scan_fold_on_the_reactors_when_the_node_is_told() {
+    const TOGETHER: i32 = 200;
+    let config = NodeConfig {
+        cores: Some(4),
+        fold_threads: Some(0),
+        fold_pieces: Some(8),
+        fold_spans: Some(true),
+        ..common::config(Vec::new())
+    };
+    let node = Node::start(config, DiskPlace::Memory, None).unwrap();
+    assert!(node.wait_ready(READY));
+    let mut c = Client::new(&node);
+    assert!(ok(&c.run("app", Document::new().with("create", "c"))));
+    for at in (0..DOCS).step_by(500) {
+        let insert = Document::new().with("insert", "c").with("documents", docs(at..at + 500));
+        assert!(ok(&c.run("app", insert)));
+    }
+    let index = Document::new().with("key", Document::new().with("v", 1)).with("name", "v_1");
+    let indexes = Document::new()
+        .with("createIndexes", "c")
+        .with("indexes", Value::Array(vec![index.into()]));
+    assert!(ok(&c.run("app", indexes)));
+    let from = (DOCS - TOGETHER) * 10;
+    let together =
+        vec![Document::new().with("$match", Document::new().with("v", op("$gte", from))), totals()];
+    let one_place = aggregate(&mut c, &together, true);
+    // The partitions of a new collection may still be on their way to their cores, and a span a
+    // view does not serve goes to its core: the next run tries again.
+    until("a run whose spans fold on the reactors alone", || {
+        let folded = runs(RunsOutcome::Folded);
+        let (pooled, spans) = (scattered_parts_pool(), teseladb_stages::count(Stage::FoldSpanCore));
+        assert_eq!(aggregate(&mut c, &together, false), one_place);
+        let on_reactors = scattered_parts_pool() > pooled;
+        let on_cores = teseladb_stages::count(Stage::FoldSpanCore) > spans;
+        (runs(RunsOutcome::Folded) > folded && on_reactors && !on_cores).then_some(())
+    });
     node.stop();
 }

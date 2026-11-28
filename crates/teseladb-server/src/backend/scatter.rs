@@ -205,9 +205,19 @@ impl ServerBackend {
         if pending.is_empty() {
             return None;
         }
-        // The ranges this node leads first, on this thread from their views.
-        let Some((mut parts, mut examined, rest)) = self.fold_outside(pending, program, concern)
-        else {
+        // On a node that folds in pieces, the ranges of a program with a filter over the stored
+        // bytes are cut and folded by the reactors (012 FR-039), a span of one range too: this
+        // thread folds none of them itself, and the span does not go whole to its core. With
+        // each collection in one range the pieces took 5,819 ranges of the one-node load and
+        // 3,745 folded whole on their cores, 97 ms each (run n10p1).
+        let in_pieces =
+            self.h.fold_pieces >= 2 && self.h.folds.is_none() && program.row_filter().is_some();
+        let folded = match in_pieces {
+            true => Some((Vec::new(), 0, pending)),
+            // The ranges this node leads first, on this thread from their views.
+            false => self.fold_outside(pending, program, concern),
+        };
+        let Some((mut parts, mut examined, rest)) = folded else {
             note_fallback(Fallback::Fold);
             return None;
         };
@@ -216,7 +226,7 @@ impl ServerBackend {
             return Some(Scattered { parts, examined });
         }
         // One range goes to its core too when the program takes columns (010 FR-033).
-        if parts.is_empty() && rest.len() < 2 && program.columns().is_none() {
+        if parts.is_empty() && rest.len() < 2 && program.columns().is_none() && !in_pieces {
             return None;
         }
         let found = self.scatter_parts(rest, program, concern);
@@ -366,8 +376,10 @@ impl ServerBackend {
         }
         // The span of an index scan's keys stays on its core, where it runs with the document
         // operations (010 FR-034): behind the ranges of other aggregations on a fold thread it
-        // took 4.1 ms where it took 1.7 (one-node load, runs n7c and n7).
-        if p.most.is_some() || !leads_here(&self.h.views, p) || program.row_filter().is_none() {
+        // took 4.1 ms where it took 1.7 (one-node load, runs n7c and n7). A node that folds in
+        // pieces on its reactors sends it there too when it is told to.
+        let span_stays = p.most.is_some() && !(self.h.fold_spans && self.h.folds.is_none());
+        if span_stays || !leads_here(&self.h.views, p) || program.row_filter().is_none() {
             return false;
         }
         let ask = FoldAsk {
@@ -735,6 +747,7 @@ mod tests {
             data_dir: None,
             folds: None,
             fold_pieces: 0,
+            fold_spans: false,
         };
         let mut b = ServerBackend::new(h, 7);
         // A program as it travels: no `$match`, one group, the classic engine and its limit.

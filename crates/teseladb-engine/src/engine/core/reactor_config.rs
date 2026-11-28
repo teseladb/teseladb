@@ -6,7 +6,7 @@
 use std::pin::Pin;
 
 use crate::engine::core::memory::AllocFailureKind;
-use crate::engine::core::reactor::{NetworkStackFactory, SchedDuration};
+use crate::engine::core::reactor::{MEMORY_RELEASE_PERIOD, NetworkStackFactory, SchedDuration};
 use crate::engine::core::reactor_backend::ReactorBackendSelector;
 use crate::engine::util::program_options::{OptionGroup, SelectionValue, Switch, Value};
 
@@ -37,6 +37,9 @@ pub struct ReactorConfig {
     pub bypass_fsync: bool,
     /// Do not busy-poll for disk I/O completions.
     pub no_poll_aio: bool,
+    /// How often, at most, an idle shard gives back to the system the memory that stayed free;
+    /// zero: never.
+    pub memory_release_period: SchedDuration,
 }
 
 impl Default for ReactorConfig {
@@ -54,6 +57,7 @@ impl Default for ReactorConfig {
             strict_o_direct: true,
             bypass_fsync: false,
             no_poll_aio: false,
+            memory_release_period: SchedDuration::from_std(MEMORY_RELEASE_PERIOD),
         }
     }
 }
@@ -105,6 +109,11 @@ pub struct ReactorOptions {
     /// until it goes back below the limit.
     /// Default: 1000.
     pub max_task_backlog: Value<u32>,
+    /// How often (ms), at most, an idle shard gives back to the system the memory that stayed
+    /// free; 0: never.
+    ///
+    /// Default: 1000.
+    pub memory_release_period_ms: Value<u32>,
     /// Threshold in milliseconds over which the reactor is considered blocked if no progress
     /// is made.
     ///
@@ -216,6 +225,7 @@ impl ReactorOptions {
             io_flow_ratio_threshold,
             io_completion_notify_ms,
             max_task_backlog,
+            memory_release_period_ms,
             blocked_reactor_notify_ms,
             blocked_reactor_reports_per_minute,
             blocked_reactor_report_format_oneline,

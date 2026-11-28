@@ -282,15 +282,20 @@ impl From<CommandError> for Stopped {
     }
 }
 
-/// The documents of `coll` now.
+/// The documents of `coll` now: what its ranges count of it when they do (007 FR-039), and
+/// otherwise its documents read. A build that read them all to say how many it had, a thousand
+/// at a time, read its collection once more than it needed, and over partitions once for each.
 fn count<B: Backend + ?Sized>(
     backend: &mut B,
     coll: &CollectionEntry,
 ) -> Result<u64, CommandError> {
+    if let Some(n) = backend.doc_count(coll.tenant, coll.id)? {
+        return Ok(n);
+    }
     let (mut from, end) = documents_of(coll);
     let mut total = 0u64;
     loop {
-        let rows = backend.scan(&from, &end, MODIFY_CHUNK_KEYS, ReadConcern::Local)?;
+        let rows = backend.scan_some(&from, &end, STEP_KEYS, ReadConcern::Local)?;
         let Some((last, _)) = rows.last() else { return Ok(total) };
         from = [last.as_slice(), &[0]].concat();
         total += rows.len() as u64;
@@ -419,7 +424,12 @@ impl Backfill<'_> {
                 return Err(Stopped::Build(scan_stopped(cause, done, done, took(backend))));
             }
             let began = backend.now_micros();
-            let rows = backend.scan(&from, &end, MODIFY_CHUNK_KEYS, ReadConcern::Local)?;
+            // A capped collection's documents go a write at a time, in their order.
+            let step = match rules.capped {
+                Some(_) => MODIFY_CHUNK_KEYS,
+                None => STEP_KEYS,
+            };
+            let rows = backend.scan_some(&from, &end, step, ReadConcern::Local)?;
             step_since(backend, teseladb_stages::Stage::IndexBuildScan, began);
             let Some((last, _)) = rows.last() else { return Ok(progress.done) };
             let next = [last.as_slice(), &[0]].concat();
@@ -430,12 +440,14 @@ impl Backfill<'_> {
             let n = keys.len() as u64;
             let mutation = DocMutation::Backfill { rules: rules.clone() };
             // Over a collection's partitions a part per partition, all written at once (D-186):
-            // the chunk's entries are built on every core instead of one range after another.
-            let parts = super::crud::by_partition(coll, &mutation, &keys, 0);
+            // the step's entries are built on every core instead of one range after another.
+            // And no part of more documents than a write checks at most: a core builds the
+            // entries of a step a part at a time, with its other requests between them.
+            let parts = step_parts(coll, &mutation, &keys);
             let began = backend.now_micros();
-            let r = match parts.is_empty() {
-                true => w.write(backend, &Bound { mutation, keys }, 0),
-                false => merged(w.write_all(backend, &parts)),
+            let r = match parts.len() {
+                0 | 1 => w.write(backend, &Bound { mutation, keys }, 0),
+                _ => merged(w.write_all(backend, &parts)),
             };
             step_since(backend, teseladb_stages::Stage::IndexBuildWrite, began);
             let r = r?;
@@ -461,6 +473,36 @@ impl Backfill<'_> {
             from = next;
         }
     }
+}
+
+/// Documents a step of an index build reads. Its entries are written in parts of at most
+/// [`MODIFY_CHUNK_KEYS`] documents, all at once: with a thousand documents a step, a build of the
+/// one-node load made a round of reads and writes for each thousand, 8 to 33 ms and 4 to 16 ms
+/// each behind the node's other work (runs n9 and n10 of 002).
+const STEP_KEYS: usize = 8 * MODIFY_CHUNK_KEYS;
+
+/// The parts a step's write goes in: a part per partition of `coll` (D-186), and each cut into
+/// parts of at most [`MODIFY_CHUNK_KEYS`] documents.
+fn step_parts(
+    coll: &CollectionEntry,
+    mutation: &DocMutation,
+    keys: &[Vec<u8>],
+) -> Vec<(Bound, u32)> {
+    let whole = match super::crud::by_partition(coll, mutation, keys, 0) {
+        parts if parts.is_empty() => {
+            vec![(Bound { mutation: mutation.clone(), keys: keys.to_vec() }, 0)]
+        }
+        parts => parts,
+    };
+    whole
+        .into_iter()
+        .flat_map(|(bound, stmt)| {
+            let Bound { mutation, keys } = bound;
+            keys.chunks(MODIFY_CHUNK_KEYS)
+                .map(|part| (Bound { mutation: mutation.clone(), keys: part.to_vec() }, stmt))
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 /// The results of the parts of a chunk written at once as one result: the first error of any
