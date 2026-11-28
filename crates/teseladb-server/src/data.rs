@@ -1136,7 +1136,9 @@ impl DataCore {
             // before it commits (FR-021, D-160).
             RemoteReq::Txn { op, deadline } => {
                 let wc = match op {
-                    teseladb_range::host::TxnOp::PutIntents { .. } => {
+                    // Those of a batch that commits next wait for the majority like the rest:
+                    // their answer says they are applied and no check follows (D-192).
+                    teseladb_range::host::TxnOp::PutIntents { settled: false, .. } => {
                         WriteConcern { w: W::Nodes(1), j: false }
                     }
                     _ => WriteConcern { w: W::Majority, j: true },
@@ -1374,7 +1376,7 @@ impl DataCore {
                         Reply::Batch(rows) => {
                             DataReply::Get(rows.into_iter().next().map(|(_, (_, v))| v))
                         }
-                        Reply::Intents { ts } => DataReply::Put(ts),
+                        Reply::Intents { ts } | Reply::IntentsApplied { ts } => DataReply::Put(ts),
                         Reply::Record(record) => DataReply::Get(Some(record.encode())),
                         // A stream's read comes as a remote request, never from the handle.
                         Reply::Changes { .. } | Reply::Barrier => DataReply::Get(None),
@@ -2092,6 +2094,7 @@ fn remote_reply(reply: Reply) -> Result<RemoteReply, RangeError> {
         }
         Reply::Value { ts, value } => RemoteReply::Value { ts, value },
         Reply::Intents { ts } => RemoteReply::Intents { ts },
+        Reply::IntentsApplied { ts } => RemoteReply::IntentsApplied { ts },
         Reply::Record(record) => RemoteReply::Record(record),
         Reply::Changes { rows, to, oldest_intent } => {
             RemoteReply::Changes { rows, to, oldest_intent }

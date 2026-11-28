@@ -157,7 +157,9 @@ fn get_record_op(d: &mut Decoder<'_>) -> Result<RecordOp, DecodeError> {
 /// Writes `op`.
 pub fn put_op(e: &mut Encoder, op: &TxnOp) {
     match op {
-        TxnOp::PutIntents { txn, read_ts, writes }
+        // Whether its batch commits next does not travel (D-192): the leader on another node
+        // answers as soon as the intents are in its log, and the coordinator checks them.
+        TxnOp::PutIntents { txn, read_ts, writes, settled: _ }
         | TxnOp::OnePhase { txn, read_ts, writes, session: None } => {
             let tag = if matches!(op, TxnOp::PutIntents { .. }) { PUT_INTENTS } else { ONE_PHASE };
             e.u8(tag).u128(txn.0);
@@ -235,7 +237,10 @@ pub fn get_op(d: &mut Decoder<'_>) -> Result<TxnOp, DecodeError> {
     let tag = d.u8()?;
     let txn = TxnId(d.u128()?);
     Ok(match tag {
-        PUT_INTENTS => TxnOp::PutIntents { txn, read_ts: get_hlc(d)?, writes: get_writes(d)? },
+        PUT_INTENTS => {
+            let (read_ts, writes) = (get_hlc(d)?, get_writes(d)?);
+            TxnOp::PutIntents { txn, read_ts, writes, settled: false }
+        }
         ONE_PHASE => {
             TxnOp::OnePhase { txn, read_ts: get_hlc(d)?, writes: get_writes(d)?, session: None }
         }
@@ -301,7 +306,7 @@ mod tests {
         ];
         let spans = vec![(vec![1], vec![9])];
         let ops = [
-            TxnOp::PutIntents { txn, read_ts: ts, writes: writes.clone() },
+            TxnOp::PutIntents { txn, read_ts: ts, writes: writes.clone(), settled: false },
             TxnOp::OnePhase { txn, read_ts: ts, writes: writes.clone(), session: None },
             TxnOp::OnePhase { txn, read_ts: ts, writes, session: Some((9, -4)) },
             TxnOp::DecideOnePhase { lsid: 9, txn_number: -4, at: vec![1, 2] },

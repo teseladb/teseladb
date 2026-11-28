@@ -43,6 +43,7 @@ pub(super) fn reply_of(r: RemoteReply) -> Result<Reply, RangeError> {
         }
         RemoteReply::Value { ts, value } => Ok(Reply::Value { ts, value }),
         RemoteReply::Intents { ts } => Ok(Reply::Intents { ts }),
+        RemoteReply::IntentsApplied { ts } => Ok(Reply::IntentsApplied { ts }),
         RemoteReply::Record(record) => Ok(Reply::Record(record)),
         // What `FindIntents` found (the reaper, 008 record GC).
         RemoteReply::Rows(rows) => {

@@ -97,6 +97,7 @@ fn a_read_that_meets_a_pending_intent_pushes_it_and_reads_below() {
         txn: T1,
         read_ts: old,
         writes: vec![(A.to_vec(), put(b"new"))],
+        settled: false,
     }));
     // Below the intent nothing changes and nothing is pushed.
     assert_eq!(value(n.read(A, Some(old), TxnView::default())), Some(b"old".to_vec()));
@@ -174,11 +175,13 @@ fn scans_apply_the_same_rules_key_by_key() {
         txn: T1,
         read_ts: old,
         writes: vec![(B.to_vec(), put(b"b1")), (C.to_vec(), put(b"c1"))],
+        settled: false,
     }));
     let at = intents_mark(n.txn(TxnOp::PutIntents {
         txn: T2,
         read_ts: old,
         writes: vec![(D.to_vec(), IntentOp::Delete)],
+        settled: false,
     }));
     let read_at = Hlc { physical: at.physical + 5, logical: 0 };
     // Knowing nothing, the scan stops at the first intent, with its mark.
@@ -312,6 +315,7 @@ fn a_version_in_the_uncertainty_window_stops_the_read() {
         txn: T1,
         read_ts: new,
         writes: vec![(C.to_vec(), put(b"mine"))],
+        settled: false,
     }));
     let own = TxnView { own: Some(T1), known: BTreeMap::new() };
     let spec = ReadSpec {
@@ -340,6 +344,7 @@ fn a_known_commit_in_the_uncertainty_window_stops_the_read() {
         txn: T1,
         read_ts: old,
         writes: vec![(A.to_vec(), put(b"new"))],
+        settled: false,
     }));
     let read_at = Hlc { physical: at.physical + 1, logical: 0 };
     let commit = Hlc { physical: read_at.physical + 5, logical: 0 };
@@ -384,6 +389,7 @@ fn a_commit_and_a_push_on_one_record_are_ordered() {
             txn: T1,
             read_ts: old,
             writes: vec![(A.to_vec(), put(b"new"))],
+            settled: false,
         }));
         let begin = RecordOp::Begin { lsid: 1, txn_number: 1, read_ts: old };
         assert!(matches!(n.txn(TxnOp::EndTxn { txn: T1, op: begin }), Ok(Reply::Record(_))));
@@ -623,6 +629,7 @@ fn a_reader_pushes_a_pending_transaction_by_reading_its_record() {
         txn: T1,
         read_ts: old,
         writes: vec![(A.to_vec(), put(b"new"))],
+        settled: false,
     }));
     let begin = RecordOp::Begin { lsid: 1, txn_number: 1, read_ts: old };
     assert!(matches!(n.txn(TxnOp::EndTxn { txn: T1, op: begin }), Ok(Reply::Record(_))));
@@ -654,6 +661,7 @@ fn a_push_by_read_before_the_record_exists_holds_the_coordinator_above_it() {
         txn: T1,
         read_ts: old,
         writes: vec![(A.to_vec(), put(b"new"))],
+        settled: false,
     }));
     let read_at = Hlc { physical: at.physical + 1, logical: 0 };
     let rec = pushed_record(n.txn(TxnOp::PushByRead { txn: T1, at: read_at }));
@@ -676,6 +684,7 @@ fn a_push_by_read_and_a_commit_on_one_record_are_ordered() {
             txn: T1,
             read_ts: old,
             writes: vec![(A.to_vec(), put(b"new"))],
+            settled: false,
         }));
         let begin = RecordOp::Begin { lsid: 1, txn_number: 1, read_ts: old };
         assert!(matches!(n.txn(TxnOp::EndTxn { txn: T1, op: begin }), Ok(Reply::Record(_))));
@@ -720,6 +729,7 @@ fn a_read_outside_the_core_that_meets_an_intent_goes_to_the_core() {
         txn: T1,
         read_ts: old,
         writes: vec![(A.to_vec(), put(b"new"))],
+        settled: false,
     }));
     let view = n.host.views().get(G).expect("the view of a range this node leads");
     let mut cache = teseladb_lsm::ViewCache::default();

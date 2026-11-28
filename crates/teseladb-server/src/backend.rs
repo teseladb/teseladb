@@ -402,6 +402,7 @@ impl ServerBackend {
                     RemoteReply::Written { .. }
                     | RemoteReply::Value { .. }
                     | RemoteReply::Intents { .. }
+                    | RemoteReply::IntentsApplied { .. }
                     | RemoteReply::Record(_)
                     | RemoteReply::Piece { .. }
                     | RemoteReply::Restored { .. }
@@ -956,7 +957,7 @@ fn committed_mark(reply: &teseladb_range::host::Reply) -> Option<Hlc> {
     use teseladb_range::intents::TxnStatus;
     match reply {
         Reply::Record(rec) if rec.status == TxnStatus::Committed => Some(rec.commit_ts),
-        Reply::Intents { ts } => Some(*ts),
+        Reply::Intents { ts } | Reply::IntentsApplied { ts } => Some(*ts),
         _ => None,
     }
 }
@@ -1498,6 +1499,7 @@ impl Backend for ServerBackend {
             RemoteReply::Rows(_)
             | RemoteReply::Value { .. }
             | RemoteReply::Intents { .. }
+            | RemoteReply::IntentsApplied { .. }
             | RemoteReply::Record(_)
             | RemoteReply::Piece { .. }
             | RemoteReply::Restored { .. }

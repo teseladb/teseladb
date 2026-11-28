@@ -152,6 +152,11 @@ pub fn metrics(out: &mut String) {
             crate::backend::scattered_parts_outside(),
         ),
         (
+            "teseladb_txn_intent_checks_total",
+            "Checks of a transaction's intents its ranges answered before a commit.",
+            teseladb_range::host::intent_checks(),
+        ),
+        (
             "teseladb_pushed_filtered_parts_sent_total",
             "Parts of filtered scans sent with their filter to the leader of their range.",
             crate::backend::filtered_parts_sent(),

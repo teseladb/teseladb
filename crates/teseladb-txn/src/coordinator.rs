@@ -229,6 +229,11 @@ pub struct Coordinator {
     intent_max: Hlc,
     /// The check of the intents before the commit (FR-021).
     checks: Checks,
+    /// Its writes are a batch it commits next: their intents are asked settled (D-192).
+    settling: bool,
+    /// The ranges whose intents answered so far, and whether every answer said they were
+    /// applied: the commit asks the others whether theirs were (FR-021).
+    applied: BTreeMap<GroupId, bool>,
     heartbeat: Heartbeat,
     /// Requests in flight, with their range.
     pending: BTreeMap<ReqNo, (GroupId, Pending)>,
@@ -312,6 +317,8 @@ impl Coordinator {
             spans: Spans::default(),
             intent_max: Hlc { physical: 0, logical: 0 },
             checks: Checks::NotSent,
+            settling: false,
+            applied: BTreeMap::new(),
             heartbeat: Heartbeat::new(now),
             pending: BTreeMap::new(),
             stalled: Vec::new(),
@@ -413,8 +420,12 @@ impl Coordinator {
     }
 
     fn send_write(&mut self, w: Write) {
-        let op =
-            TxnOp::PutIntents { txn: self.txn, read_ts: self.read_ts, writes: w.writes.clone() };
+        let op = TxnOp::PutIntents {
+            txn: self.txn,
+            read_ts: self.read_ts,
+            writes: w.writes.clone(),
+            settled: self.settling,
+        };
         self.send(w.g, op, Pending::Intents(w));
     }
 
@@ -529,6 +540,9 @@ impl Coordinator {
             _ => None,
         };
         let Some(g) = one else {
+            // The commit follows these writes: their intents answer applied and no check of
+            // them goes before it (D-192).
+            self.settling = true;
             for part in parts {
                 if let Err(e) = self.write(route, part) {
                     return self.events.push(Event::Ended(Outcome::Failed(e)));
@@ -602,9 +616,11 @@ impl Coordinator {
             Checks::Done => {}
             Checks::Waiting(_) => return,
             Checks::NotSent => {
+                // Not the ranges whose every answer said its intents were applied (D-192).
                 let ranges: Vec<(GroupId, Vec<Vec<u8>>)> = self
                     .written
                     .iter()
+                    .filter(|(g, _)| self.applied.get(g) != Some(&true))
                     .map(|(g, keys)| (*g, keys.iter().cloned().collect()))
                     .collect();
                 self.checks = Checks::Waiting(ranges.len());
@@ -946,6 +962,15 @@ impl Coordinator {
     fn intents_done(&mut self, route: &dyn Route, w: Write, r: Result<Reply, RangeError>) {
         match r {
             Ok(Reply::Intents { ts }) => {
+                // In its leader's log, no more: the commit asks whether it was applied.
+                self.applied.insert(w.g, false);
+                self.intent_max = self.intent_max.max(ts);
+                self.write_done(w.stmt, None);
+            }
+            Ok(Reply::IntentsApplied { ts }) => {
+                // Applied: the commit does not ask for them, unless other intents of the range
+                // answered from its log alone (D-192).
+                self.applied.entry(w.g).or_insert(true);
                 self.intent_max = self.intent_max.max(ts);
                 self.write_done(w.stmt, None);
             }
@@ -1986,5 +2011,60 @@ mod tests {
         }
         assert_eq!(sent, MAX_RESOLVE_ATTEMPTS);
         assert!(c.take_events().contains(&Event::Ended(Outcome::Aborted)));
+    }
+
+    /// D-192: the intents of a batch over several ranges are asked settled, and those a range
+    /// answers applied are not checked again before the commit, which follows their answers at
+    /// once. A range that answers as soon as they are in its log (its leader is on another
+    /// node, where the wish does not travel) is still asked whether they were applied.
+    #[test]
+    fn a_batch_commits_without_checking_the_intents_that_answered_applied() {
+        let record = rec(TxnStatus::Pending, 0);
+        let batch = || vec![(b"a1".to_vec(), put()), (b"b1".to_vec(), put())];
+        let settled = |reqs: &[Request]| {
+            reqs.iter().filter(|r| matches!(r.op, TxnOp::PutIntents { settled: true, .. })).count()
+        };
+        // Both ranges answer applied: the commit is the next thing asked.
+        let mut c = coord();
+        c.write_and_commit(&Two, batch(), ts(3));
+        let writes = c.take_requests();
+        assert_eq!(settled(&writes), 2, "{writes:?}");
+        for r in writes {
+            let a = match &r.op {
+                TxnOp::PutIntents { .. } => Ok(Reply::IntentsApplied { ts: ts(7) }),
+                _ => ok_for(&r, &record),
+            };
+            c.on_reply(&Two, r.id, a);
+        }
+        let next = c.take_requests();
+        assert_eq!(next.len(), 1, "{next:?}");
+        let TxnOp::EndTxn { op: RecordOp::Commit { ts: at, .. }, .. } = next[0].op else {
+            panic!("{next:?}")
+        };
+        assert_eq!(at, ts(7), "at no less than the intents' marks");
+        // One range answers from its log alone: it is asked, and only it.
+        let mut c = coord();
+        c.write_and_commit(&Two, batch(), ts(3));
+        for r in c.take_requests() {
+            let a = match (&r.op, r.g) {
+                (TxnOp::PutIntents { .. }, G1) => Ok(Reply::IntentsApplied { ts: ts(7) }),
+                _ => ok_for(&r, &record),
+            };
+            c.on_reply(&Two, r.id, a);
+        }
+        let checks = c.take_requests();
+        assert_eq!(ranges(&checks), BTreeSet::from([G2]), "{checks:?}");
+        assert!(checks.iter().all(|r| matches!(r.op, TxnOp::CheckIntents { .. })), "{checks:?}");
+    }
+
+    /// A statement of a transaction that stays open keeps its pipeline (D-160): its intents are
+    /// not asked settled.
+    #[test]
+    fn a_statement_of_an_open_transaction_does_not_ask_its_intents_settled() {
+        let mut c = coord();
+        c.write(&Two, vec![(b"a1".to_vec(), put()), (b"b1".to_vec(), put())]).unwrap();
+        let reqs = c.take_requests();
+        assert!(reqs.iter().any(|r| matches!(r.op, TxnOp::PutIntents { .. })));
+        assert!(!reqs.iter().any(|r| matches!(r.op, TxnOp::PutIntents { settled: true, .. })));
     }
 }
