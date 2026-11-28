@@ -74,7 +74,7 @@ pub mod sst;
 mod time_iter;
 mod version;
 
-pub use cache::BlockMemory;
+pub use cache::{BlockMemory, CACHE_KINDS};
 pub use concurrent::{
     BlockNeed, SharedBackScan, SharedColumnStep, SharedLsm, SharedRead, SharedScan, SharedStep,
     SharedView, ViewCache, outside_probes,

@@ -193,6 +193,9 @@ pub struct LsmSizes {
     pub cache_bytes: u64,
     /// Bytes in the block cache it shares with the reads on other threads.
     pub shared_cache_bytes: u64,
+    /// Those bytes by the kind of block, in the order of [`teseladb_lsm::CACHE_KINDS`]: data
+    /// blocks ready to read, as their writer left them, column blocks and meta bytes.
+    pub shared_cache_kind_bytes: [u64; 4],
     /// Bytes of blocks in either cache whose files left its current version.
     pub retired_cache_bytes: u64,
     /// Bytes of its files no version uses that stay until their readers let them go.
@@ -927,6 +930,7 @@ impl DataCore {
                     memtable_bytes: m.memtable_bytes,
                     cache_bytes: m.cache_bytes,
                     shared_cache_bytes: m.shared_cache_bytes,
+                    shared_cache_kind_bytes: m.shared_cache_kind_bytes,
                     retired_cache_bytes: m.retired_cache_bytes,
                     unused_file_bytes: m.unused_file_bytes,
                     cache_hits: m.cache_hits_total,

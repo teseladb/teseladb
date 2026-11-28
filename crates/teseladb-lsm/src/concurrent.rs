@@ -190,6 +190,19 @@ impl SharedLsm {
         self.inner.cache.iter().map(|shard| shard.with_waiting(|c| c.used())).sum()
     }
 
+    /// Bytes the shared cache holds by the kind of block, in the order of
+    /// [`crate::CACHE_KINDS`].
+    pub fn cache_bytes_by_kind(&self) -> [u64; 4] {
+        let mut bytes = [0u64; 4];
+        for shard in &self.inner.cache {
+            let of_shard = shard.with_waiting(|c| c.bytes_by_kind());
+            for (total, n) in bytes.iter_mut().zip(of_shard) {
+                *total += n;
+            }
+        }
+        bytes
+    }
+
     /// Drops the blocks of file `file` from the shared cache: the file is gone, and its blocks
     /// would hold the cache's memory until other blocks evict them.
     pub(crate) fn forget(&self, file: u64, blocks: usize) {

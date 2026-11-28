@@ -24,6 +24,9 @@ pub trait BlockMemory: Send + Sync {
 /// Block number of a file's meta bytes.
 const META: u32 = u32::MAX;
 
+/// The kinds of block a cache counts apart ([`BlockCache::bytes_by_kind`]).
+pub const CACHE_KINDS: [&str; 4] = ["ready", "written", "columns", "meta"];
+
 /// The cache.
 pub(crate) struct BlockCache {
     cache: ContentCache<(u64, u32)>,
@@ -187,6 +190,23 @@ impl BlockCache {
         self.drop_blocks(file, file_slots(blocks).chain([META]));
     }
 
+    /// The bytes it holds by the kind of block, in the order of [`CACHE_KINDS`]: data blocks
+    /// ready to read, data blocks as their writer left them (FR-048), column blocks and the
+    /// meta bytes of the open files.
+    pub(crate) fn bytes_by_kind(&self) -> [u64; 4] {
+        let mut bytes = [0u64; 4];
+        for ((_, block), slot) in &self.slots {
+            let kind = match *block {
+                META => 3,
+                b if b as usize >= COLUMN_SLOT => 2,
+                b if b >= WRITTEN_SLOT => 1,
+                _ => 0,
+            };
+            bytes[kind] += self.cache.len_of(*slot);
+        }
+        bytes
+    }
+
     /// Bytes of the cached blocks (meta bytes left out) of the files `live` says no.
     pub(crate) fn bytes_outside(&self, live: impl Fn(u64) -> bool) -> u64 {
         self.slots
@@ -201,6 +221,23 @@ impl BlockCache {
 #[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_bytes_of_each_kind_of_block_are_counted_apart() {
+        let mut c = BlockCache::new(1 << 20);
+        c.pin_meta(1, Bytes::from_vec(vec![0; 600]));
+        c.insert(1, 0, Bytes::from_vec(vec![1; 300]));
+        c.insert(1, 1, Bytes::from_vec(vec![1; 200]));
+        c.insert(1, WRITTEN_SLOT + 2, Bytes::from_vec(vec![2; 70]));
+        c.insert(1, COLUMN_SLOT as u32, Bytes::from_vec(vec![3; 40]));
+        assert_eq!(CACHE_KINDS, ["ready", "written", "columns", "meta"]);
+        assert_eq!(c.bytes_by_kind(), [500, 70, 40, 600]);
+        // A block a reader made ready takes the place of the one its writer left.
+        c.insert(1, 2, Bytes::from_vec(vec![2; 90]));
+        c.drop_blocks(1, [WRITTEN_SLOT + 2]);
+        assert_eq!(c.bytes_by_kind(), [590, 0, 40, 600]);
+        assert_eq!(c.bytes_by_kind().iter().sum::<u64>(), c.used());
+    }
 
     #[test]
     fn evicts_blocks_but_not_meta_and_counts_hits() {
