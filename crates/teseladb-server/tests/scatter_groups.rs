@@ -210,8 +210,8 @@ fn runs(outcome: RunsOutcome) -> u64 {
 }
 
 /// A collection over the partitions of a node of four cores (D-186), read by an index (010
-/// FR-034). The documents of a range of `v` have their keys together in each partition: the
-/// entries are read alone, each partition's span of document keys is folded on its core, and
+/// FR-034). The documents of a range of `v` have their keys together in each partition: each
+/// core reads the entries of its partition and folds the span of their documents' keys, and
 /// the cores examine those documents and no other. The documents of a value of `k` lie all
 /// over each partition: a core leaves its span at its cap, the answer comes from the index plan
 /// and the next aggregation by that index does not try the spans. Each answer is the one read
@@ -255,9 +255,9 @@ fn an_aggregation_by_an_index_folds_on_the_cores_the_spans_of_its_documents() {
         vec![Document::new().with("$match", Document::new().with("v", op("$gte", from))), totals()];
     let one_place = aggregate(&mut c, &together, true);
     let by_runs = teseladb_stages::count(Stage::AggIndexRuns);
-    // The parts of a run over spans (012 FR-015): its entries, the wait for its spans and each
-    // span in its core.
-    let parts = [Stage::AggRunsEntries, Stage::AggRunsFold, Stage::FoldSpanCore];
+    // The parts of a run over spans (012 FR-015): the wait for its spans and each span in its
+    // core, which reads the entries of the index too.
+    let parts = [Stage::AggRunsFold, Stage::FoldSpanCore];
     let recorded = parts.map(teseladb_stages::count);
     // The partitions of a new collection may still be on their way to their cores: a run a
     // core declines reads by the index, and the next one tries again.

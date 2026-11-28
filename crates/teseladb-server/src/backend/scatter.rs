@@ -192,9 +192,10 @@ impl ServerBackend {
     /// [`teseladb_wire::commands::Backend::scatter_groups_index`]: each interval of the index's
     /// keys goes to the core of its range, which reads the entries it holds there and folds the
     /// span of their documents in the same trip. It declines, as [`RunsFold::Declined`], for a
-    /// read at a command's mark or with a read preference, when an interval is not in one range
-    /// this node leads, and when a core declines, as any split run; [`RunsFold::Left`] when the
-    /// cores of a span left it at its cap.
+    /// read at a command's mark or with a read preference, on a node that folds the spans on
+    /// its reactors, when an interval is not in one range this node leads, and when a core
+    /// declines, as any split run; [`RunsFold::Left`] when the cores of a span left it at its
+    /// cap.
     pub(super) fn scatter_index(
         &mut self,
         spans: &[(Vec<u8>, Vec<u8>)],
@@ -203,6 +204,11 @@ impl ServerBackend {
         concern: ReadConcern,
     ) -> RunsFold {
         if !self.plain_reads() {
+            return RunsFold::Declined;
+        }
+        // A node told to fold the spans of an index scan on its reactors has its coordinator
+        // read the entries: a core that reads them folds their span itself.
+        if self.h.fold_spans && self.h.folds.is_none() && self.h.fold_pieces > 0 {
             return RunsFold::Declined;
         }
         let keys = Arc::new(keys.clone());
