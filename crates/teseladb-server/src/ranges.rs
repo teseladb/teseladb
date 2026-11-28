@@ -162,17 +162,12 @@ impl Ranges {
             last_ids: BTreeMap::new(),
             meta2_groups: BTreeSet::new(),
             capped: sm.capped_collections(),
-            partition_edges: sm
-                .catalog
-                .collections
-                .values()
-                .filter_map(|c| c.partitions().ok().map(|p| (c.tenant, p)))
-                .flat_map(|(tenant, p)| {
-                    p.numbers().skip(1).map(move |n| {
-                        teseladb_keys::KeyBuilder::collection_start(tenant, n).as_bytes().to_vec()
-                    })
-                })
-                .collect(),
+            partition_edges: partition_edges(
+                sm.catalog
+                    .collections
+                    .values()
+                    .filter_map(|c| c.partitions().ok().map(|p| (c.tenant, p))),
+            ),
             chunk_bytes: sm
                 .catalog
                 .collections
@@ -888,6 +883,25 @@ fn size_cut(
 /// The first edge of a capped collection of `capped` strictly inside `[start, end)` (an empty
 /// `end`: no end), where the range is cut so that the collection has a range of its own
 /// (007 FR-009).
+/// The keys where the ranges are cut so that every partition of a collection spread over
+/// partitions has a range of its own (FR-040): the start of each of its numbers, the first one
+/// too. Two collections created one after the other have consecutive numbers, and without the
+/// edge of the first partition the last one of a collection shared its range with the first of
+/// the next (002 run cal1-t: four such ranges on one core, at 99 % with the others at 37 to
+/// 46 %). A collection of one number has no edge.
+fn partition_edges(
+    collections: impl Iterator<Item = (u32, teseladb_keys::partition::Partitions)>,
+) -> BTreeSet<Vec<u8>> {
+    collections
+        .filter(|(_, p)| p.count() > 1)
+        .flat_map(|(tenant, p)| {
+            p.numbers().map(move |n| {
+                teseladb_keys::KeyBuilder::collection_start(tenant, n).as_bytes().to_vec()
+            })
+        })
+        .collect()
+}
+
 /// The middle one of the partition edges strictly inside `[start, end)` (D-186): the halves then
 /// cut on at once, in rounds that halve what is left.
 fn partition_cut(start: &[u8], end: &[u8], edges: &BTreeSet<Vec<u8>>) -> Option<Vec<u8>> {
@@ -1075,6 +1089,23 @@ mod tests {
             let lsm = self.lsm.clone();
             self.r.lead(&mut self.core, &mut self.host, &lsm.borrow(), self.now)
         }
+    }
+
+    #[test]
+    fn every_partition_of_a_spread_collection_has_an_edge_the_first_one_too() {
+        // FR-040: two collections created one after the other have consecutive numbers; the
+        // edge of the second one's first partition keeps it out of the range of the first
+        // one's last.
+        use teseladb_keys::KeyBuilder;
+        use teseladb_keys::partition::Partitions;
+        let edge = |n: u32| KeyBuilder::collection_start(0, n).as_bytes().to_vec();
+        let spread = [(0, Partitions::new(10, 2)), (0, Partitions::new(12, 2))];
+        assert_eq!(
+            partition_edges(spread.into_iter()),
+            BTreeSet::from([edge(10), edge(11), edge(12), edge(13)])
+        );
+        // A collection of one number is not cut apart.
+        assert!(partition_edges([(0, Partitions::single(20))].into_iter()).is_empty());
     }
 
     #[test]
