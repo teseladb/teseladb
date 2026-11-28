@@ -244,6 +244,9 @@ pub struct Mem {
     pub ordered_ids: bool,
     /// How many partitions a new collection is spread over (D-186); 0 or 1: none.
     pub partitions: u8,
+    /// What it answers as the signal of every collection's multikey marks (010 FR-037); `None`:
+    /// it cannot tell, as a backend without ranges.
+    pub marks_signal: Option<teseladb_wire::commands::MarksSignal>,
     /// Calls of `write_all` with writes for several ranges at once (D-186).
     pub batches_at_once: usize,
     /// Answers of the other nodes that do not apply the write gates yet (007 FR-029).
@@ -1545,6 +1548,14 @@ impl Backend for Mem {
             .by_number(number)
             .and_then(|(_, c)| c.partitions().ok())
             .filter(|p| p.count() > 1)
+    }
+
+    fn marks_signal(
+        &mut self,
+        _tenant: u32,
+        _collection: u32,
+    ) -> Option<teseladb_wire::commands::MarksSignal> {
+        self.marks_signal.clone()
     }
 
     fn set_read_mark(&mut self, at: Option<teseladb_txn::causal::ReadMark>) {

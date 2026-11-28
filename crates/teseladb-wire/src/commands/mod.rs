@@ -173,6 +173,10 @@ pub struct Scattered {
 /// (010 FR-028).
 pub const SCAN_BATCH: usize = teseladb_mql::vm::BATCH;
 
+/// The signal of a collection's multikey marks ([`Backend::marks_signal`]): each range that holds
+/// marks of its partitions, with the last of its entries that wrote one.
+pub type MarksSignal = Vec<(u64, u64)>;
+
 /// The filter of a scan (010 FR-027, FR-028): it takes the documents of a batch, at most
 /// [`SCAN_BATCH`] in key order, and gives the bits of those it keeps (bit `i` for the document
 /// at `i`).
@@ -701,6 +705,14 @@ pub trait Backend {
         _tenant: u32,
         _number: u32,
     ) -> Option<teseladb_keys::partition::Partitions> {
+        None
+    }
+    /// The signal of the multikey marks of the collection with first number `collection` (010
+    /// FR-037): for each range that holds marks of its partitions, the range and the last of its
+    /// entries that wrote one. While it is the same, no mark of the collection was written, so
+    /// the marks read after asking for it are still its marks. `None` when the backend cannot
+    /// tell (it is the default): the marks are then read each time.
+    fn marks_signal(&mut self, _tenant: u32, _collection: u32) -> Option<MarksSignal> {
         None
     }
     /// Reads `spans` as [`Backend::scan`] reads each, in their order. A node sends them to their

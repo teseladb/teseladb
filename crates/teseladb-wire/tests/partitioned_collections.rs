@@ -247,6 +247,41 @@ fn a_find_by_id_reads_its_key_in_its_partition_alone() {
     assert_eq!((m.span_reads - span_reads, m.spans_batched - spans), (0, 0));
 }
 
+/// 010 FR-037: the multikey marks of an index are read under the signal of the collection's
+/// marks and kept while that signal is the same. A read by the index `v_1` of a collection over
+/// four partitions reads its marks in one trip to the partitions, which the next reads under
+/// the same signal do not make.
+#[test]
+fn the_marks_of_an_index_are_kept_while_the_collection_s_signal_is_the_same() {
+    let mut m = Mem::default();
+    fill(&mut m, "four", 4);
+    // The documents the read finds and the trips to the partitions it makes.
+    let read = |m: &mut Mem| {
+        let before = m.span_reads;
+        let find = doc(&[("find", s("four")), ("filter", d(&[("v", 5.into())]))]);
+        (batch(&guarded(m, find)).len(), m.span_reads - before)
+    };
+    // Without a signal every planned read reads the marks.
+    let (found, trips) = read(&mut m);
+    assert!(found > 0 && trips > 1, "{found} documents in {trips} trips");
+    assert_eq!(read(&mut m), (found, trips));
+    // Under a signal the first read keeps them and the next ones make one trip less.
+    m.marks_signal = Some(vec![(1, 0)]);
+    assert_eq!(read(&mut m), (found, trips));
+    assert_eq!(read(&mut m), (found, trips - 1));
+    assert_eq!(read(&mut m), (found, trips - 1));
+    // A range noted an entry that writes a mark: they are read again, once.
+    m.marks_signal = Some(vec![(1, 7)]);
+    assert_eq!(read(&mut m), (found, trips));
+    assert_eq!(read(&mut m), (found, trips - 1));
+    // Without a signal they are read each time, and what was kept is not there for the next.
+    m.marks_signal = None;
+    assert_eq!(read(&mut m), (found, trips));
+    m.marks_signal = Some(vec![(1, 7)]);
+    assert_eq!(read(&mut m), (found, trips));
+    assert_eq!(read(&mut m), (found, trips - 1));
+}
+
 #[test]
 fn a_collection_over_four_partitions_answers_as_one_over_one() {
     let mut m = Mem::new();

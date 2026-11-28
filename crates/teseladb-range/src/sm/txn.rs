@@ -66,6 +66,7 @@ impl RangeSm {
                 value: &live_value,
             });
         }
+        self.note_multikey(ctx.index, versions.iter().map(|v| v.key));
         if ctx.index > self.in_files {
             self.lsm.borrow_mut().write_versions(self.range, ctx.index, &versions).map_err(
                 |e| ApplyError(format!("range {}: entry {}: {e}", self.range.0, ctx.index)),

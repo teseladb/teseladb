@@ -1331,6 +1331,18 @@ impl Backend for ServerBackend {
             .find(|p| p.count() > 1 && p.contains(number))
     }
 
+    fn marks_signal(
+        &mut self,
+        tenant: u32,
+        collection: u32,
+    ) -> Option<teseladb_wire::commands::MarksSignal> {
+        // The marks of a collection spread over partitions are under each one's number.
+        match self.partitions_at(tenant, collection) {
+            Some(parts) => self.marks_signal_outside(tenant, parts.numbers()),
+            None => self.marks_signal_outside(tenant, std::iter::once(collection)),
+        }
+    }
+
     fn collections(&mut self) -> Result<Vec<(Namespace, CollectionEntry)>, CommandError> {
         Ok(self.catalog()?.collections.iter().map(|(n, e)| (n.clone(), e.clone())).collect())
     }

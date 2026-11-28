@@ -32,7 +32,7 @@ pub const MULTIKEY_MARK: u8 = 4;
 
 /// The index numbers the marks of index `n` go under (`MULTIKEY_MARKS + n`), outside every index
 /// and the documents.
-pub const MULTIKEY_MARKS: u32 = 0x8000_0000;
+pub const MULTIKEY_MARKS: u32 = teseladb_keys::space::MULTIKEY_MARKS;
 
 /// Field of the specification with the index's own collation.
 const COLLATION: &str = "collation";

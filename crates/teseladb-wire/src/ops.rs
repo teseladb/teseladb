@@ -1145,6 +1145,14 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         self.inner.partitions_at(tenant, number)
     }
 
+    fn marks_signal(
+        &mut self,
+        tenant: u32,
+        collection: u32,
+    ) -> Option<crate::commands::MarksSignal> {
+        self.inner.marks_signal(tenant, collection)
+    }
+
     fn scan(
         &mut self,
         start: &[u8],
