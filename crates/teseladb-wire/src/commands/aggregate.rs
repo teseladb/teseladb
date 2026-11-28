@@ -19,7 +19,7 @@ use teseladb_mql::{Extensions, MqlError};
 use teseladb_range::read::ReadConcern;
 
 use super::engines::NodeExtensions;
-use super::index_runs::{self, IndexOf, Run, RunsOutcome};
+use super::index_runs::{self, IndexOf, RunsOf, RunsOutcome};
 use super::mutation::from_mql;
 use super::query::{
     DEFAULT_FIRST_BATCH, QueryCursor, Source, command_let, documents_of, for_each_match_with, keep,
@@ -1470,13 +1470,10 @@ fn run_scattered<B: Backend + ?Sized>(
 fn run_over_runs<B: Backend + ?Sized>(
     env: &WireEnv<'_, B>,
     (pipeline, split): (&Pipeline, &teseladb_exec::pipeline::Scatter),
-    runs: &[Run],
+    runs: &RunsOf,
     concern: ReadConcern,
 ) -> Result<(Option<Vec<Document>>, RunsOutcome, bool), teseladb_mql::MqlError> {
-    let found = env
-        .backend
-        .borrow_mut()
-        .scatter_groups_runs(runs, split.program(), concern)
+    let found = fold_runs(&mut **env.backend.borrow_mut(), runs, split.program(), concern)
         .map_err(to_mql)?;
     Ok(match found {
         RunsFold::Folded(found) => match split.finish_in_any_order(pipeline, found.parts, env)? {
@@ -1488,13 +1485,40 @@ fn run_over_runs<B: Backend + ?Sized>(
     })
 }
 
+/// The spans of `runs` folded on the cores. When the cores are to read the entries of the index
+/// themselves and one declines, the entries are read here and the spans of their documents go
+/// to the cores, as before.
+fn fold_runs<B: Backend + ?Sized>(
+    backend: &mut B,
+    runs: &RunsOf,
+    program: &std::sync::Arc<teseladb_exec::pipeline::Program>,
+    concern: ReadConcern,
+) -> Result<RunsFold, CommandError> {
+    let (span, keys, plan) = match runs {
+        RunsOf::Spans(runs) => return backend.scatter_groups_runs(runs, program, concern),
+        RunsOf::Index(span, keys, plan) => (span, keys, plan),
+    };
+    let found = backend.scatter_groups_index(std::slice::from_ref(span), keys, program, concern)?;
+    if !matches!(found, RunsFold::Declined) {
+        return Ok(found);
+    }
+    let began = backend.now_micros();
+    let keys = plan.keys(backend, concern)?;
+    let took = backend.now_micros().saturating_sub(began).saturating_mul(1_000);
+    teseladb_stages::record(teseladb_stages::Stage::AggRunsEntries, took);
+    match keys.and_then(|keys| index_runs::runs_of(&keys)).filter(|runs| !runs.is_empty()) {
+        Some(runs) => backend.scatter_groups_runs(&runs, program, concern),
+        None => Ok(RunsFold::Declined),
+    }
+}
+
 /// How the documents of an aggregation's collection are read.
 enum Read {
     /// Read already, by an index plan or a filtered scan.
     Planned(PlannedRead),
     /// To be read through the spans `.0` of the document keys of its index scan, each folded
     /// on the cores that hold it (010 FR-034), by the index `.1`; not read yet.
-    Runs(Vec<Run>, IndexOf),
+    Runs(RunsOf, IndexOf),
     /// To be read by a scan of collection `.0` in key order, which may run on the cores that own
     /// its ranges (010 FR-034); not read yet.
     Scan(CollectionEntry),
@@ -1640,7 +1664,7 @@ fn index_runs_of<B: Backend + ?Sized>(
     ctx: &mut Ctx<'_, B>,
     coll: &CollectionEntry,
     read: &super::plan_exec::ReadPlan<'_>,
-) -> Result<Option<(Vec<Run>, IndexOf)>, CommandError> {
+) -> Result<Option<(RunsOf, IndexOf)>, CommandError> {
     if !index_runs::on() || !ctx.backend.folds_runs() {
         return Ok(None);
     }
@@ -1652,16 +1676,24 @@ fn index_runs_of<B: Backend + ?Sized>(
         }
         skipped
     };
-    let began = ctx.backend.now_micros();
-    let Some((index, keys)) = super::plan_exec::index_plan_keys(ctx.backend, coll, read, &skips)?
-    else {
+    let Some(plan) = super::plan_exec::runs_plan(ctx.backend, coll, read, &skips)? else {
         return Ok(None);
     };
+    let index = (coll.tenant, coll.id, plan.index_id());
+    // The cores read the entries of their part of the index themselves, in the trip that folds
+    // the span of their documents: none is read here.
+    if index_runs::entries_on_cores()
+        && let Some((span, keys)) = plan.span()?
+    {
+        return Ok(Some((RunsOf::Index(span, keys, Box::new(plan)), index)));
+    }
+    let began = ctx.backend.now_micros();
+    let Some(keys) = plan.keys(ctx.backend, read.concern)? else { return Ok(None) };
     // What reading the entries alone took (012 FR-015).
     let took = ctx.backend.now_micros().saturating_sub(began).saturating_mul(1_000);
     teseladb_stages::record(teseladb_stages::Stage::AggRunsEntries, took);
     let runs = index_runs::runs_of(&keys).filter(|runs| !runs.is_empty());
-    Ok(runs.map(|runs| (runs, (coll.tenant, coll.id, index))))
+    Ok(runs.map(|runs| (RunsOf::Spans(runs), index)))
 }
 
 /// The read of a collection without an index plan: a scan that runs the filter of the

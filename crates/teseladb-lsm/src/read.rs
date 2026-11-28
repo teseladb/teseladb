@@ -1248,9 +1248,11 @@ enum Took {
     SourceLevel0,
     /// A file of a deeper level a scan opened a cursor on.
     SourceDeeper,
+    /// A version of a key already decided that came from a file of level 0.
+    OlderLevel0,
 }
 
-const TOOK_KINDS: usize = 15;
+const TOOK_KINDS: usize = 16;
 
 thread_local! {
     /// A cell for each kind: an entry adds to two of them, where a tally kept whole was copied
@@ -1300,6 +1302,9 @@ pub struct ScanBreakdown {
     pub older_memtable: u64,
     /// Versions of keys already decided that came from history files.
     pub older_history: u64,
+    /// Versions of keys already decided that came from files of level 0: with those of the
+    /// memtables and of the history files, what is left of `older` came from the deeper levels.
+    pub older_level0: u64,
     /// Memtables the scans opened a cursor on.
     pub source_memtables: u64,
     /// Files of level 0 the scans opened a cursor on.
@@ -1324,6 +1329,7 @@ pub fn scan_breakdown() -> ScanBreakdown {
         history_woken: n(Took::HistoryWoken),
         older_memtable: n(Took::OlderMemtable),
         older_history: n(Took::OlderHistory),
+        older_level0: n(Took::OlderLevel0),
         source_memtables: n(Took::SourceMemtable),
         source_level0: n(Took::SourceLevel0),
         source_deeper: n(Took::SourceDeeper),
@@ -1412,9 +1418,9 @@ impl Scan {
                     took_one(Took::HistoryOpened);
                 }
                 let data = (!Arc::ptr_eq(f, t)).then(|| t.clone());
+                let level0 = data.is_none()
+                    && v.levels.first().is_some_and(|l| l.iter().any(|x| Arc::ptr_eq(x, t)));
                 if data.is_none() {
-                    let level0 =
-                        v.levels.first().is_some_and(|l| l.iter().any(|x| Arc::ptr_eq(x, t)));
                     took_one(if level0 { Took::SourceLevel0 } else { Took::SourceDeeper });
                 }
                 cursors.push(Cursor::Table {
@@ -1422,6 +1428,7 @@ impl Scan {
                     data,
                     pos,
                     ahead: Readahead::default(),
+                    level0,
                 });
                 asleep.push(None);
                 let at = cursors.len() - 1;
@@ -1873,6 +1880,9 @@ impl Scan {
                 match from {
                     Took::Memtable => took_one(Took::OlderMemtable),
                     Took::History => took_one(Took::OlderHistory),
+                    _ if matches!(&cursors[i], Cursor::Table { level0: true, .. }) => {
+                        took_one(Took::OlderLevel0);
+                    }
                     _ => {}
                 }
                 if let Err(e) = cursors[i].skip_versions(&st.key, VERSIONS_STEPPED) {

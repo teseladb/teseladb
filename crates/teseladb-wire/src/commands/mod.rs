@@ -144,7 +144,7 @@ use crate::failpoint::FailPoint;
 /// What a read of a span gives: `(key, document)` in key order.
 pub type Rows = Vec<(Vec<u8>, Vec<u8>)>;
 
-pub use index_runs::{Run, RunsOutcome, index_runs};
+pub use index_runs::{EntryKeys, Run, RunsOutcome, index_runs};
 pub use plan_fetch::Fetched;
 
 /// What [`Backend::scan_matching`] read.
@@ -679,6 +679,21 @@ pub trait Backend {
     fn scatter_groups_runs(
         &mut self,
         _runs: &[Run],
+        _program: &std::sync::Arc<teseladb_exec::pipeline::Program>,
+        _concern: ReadConcern,
+    ) -> Result<RunsFold, CommandError> {
+        Ok(RunsFold::Declined)
+    }
+    /// [`Backend::scatter_groups_runs`] without the entries read before (010 FR-034): `spans`
+    /// are intervals of the keys of one index, and the core of each reads the entries its
+    /// interval holds, finds the span of their documents with `keys` ([`EntryKeys::span_of`])
+    /// and folds it under its cap, all in one trip. It declines as any split run, and when an
+    /// interval is not in one range this node leads, holds more entries than
+    /// [`EntryKeys::most`] or its documents are not in its range. By default it declines.
+    fn scatter_groups_index(
+        &mut self,
+        _spans: &[(Vec<u8>, Vec<u8>)],
+        _keys: &EntryKeys,
         _program: &std::sync::Arc<teseladb_exec::pipeline::Program>,
         _concern: ReadConcern,
     ) -> Result<RunsFold, CommandError> {

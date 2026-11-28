@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use teseladb_devlog::state::{CopyJob, KEPT_FILES, LogState, SpareJob};
+use teseladb_devlog::state::{CopyJob, FREE_FILES, KEPT_FILES, LogState, SpareJob};
 use teseladb_raftlog::{
     Disk, FileId, IoDone, IoErrno, IoOp, MemDisk, SimDisk, SimDiskConfig, StorageError,
 };
@@ -177,8 +177,9 @@ fn old_files_go_and_a_quiet_core_does_not_keep_them() {
     s.sync(0, sync_op(0));
     s.flush(&mut disk);
     let left = files(&mut disk).len();
-    assert!(left <= KEPT_FILES + 2, "{left} files left");
-    assert_eq!(s.files(), left);
+    assert!(left <= KEPT_FILES + 2 + FREE_FILES, "{left} files left");
+    // Those of the log and the ones that went and are kept to be its next files.
+    assert_eq!(s.files() + s.free_files(), left);
     let mut s = LogState::recover(&mut disk, file_bytes).unwrap();
     assert_eq!(s.read(&mut disk, 1, 1).unwrap(), b"quiet");
     assert_eq!(s.segments_of(0), vec![59]);
@@ -1250,4 +1251,196 @@ fn a_write_looks_at_the_extents_it_overlaps_and_at_no_other() {
     check(&mut s, &mut disk, &model);
     let mut again = LogState::recover(&mut disk, 16 << 20).unwrap();
     check(&mut again, &mut disk, &model);
+}
+
+/// Bytes the operations of `job` write.
+fn job_bytes(job: &SpareJob) -> usize {
+    job.ops
+        .iter()
+        .map(|op| match op {
+            IoOp::WriteAt { data, .. } => data.len(),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Core 0 writes segment after segment and lets the old ones go, with each file of the log made
+/// ahead as the node's writer does, until `enough` says so: the files nothing points into go.
+fn churn(s: &mut LogState, disk: &mut dyn Disk, enough: impl Fn(&LogState) -> bool) {
+    let block = varied(8000);
+    let first = s.segments_of(0).last().map_or(1, |w| w + 1);
+    for w in first..first + 200 {
+        s.create(0, w, 0);
+        for k in 0..3 {
+            s.write(0, w, k * 8000, &block);
+            s.sync(0, sync_op(w));
+            assert!(s.flush(disk).iter().all(|(_, d)| matches!(d, IoDone::Ok(_))));
+            if let Some(job) = s.spare_job() {
+                let seq = job.seq;
+                let made = run_job(disk, job);
+                s.spare_done(seq, made);
+            }
+        }
+        if w > 1 {
+            s.remove(0, w - 1);
+        }
+        if enough(s) {
+            return;
+        }
+    }
+    panic!(
+        "the log never got there: {:?}, {} files, {} kept",
+        s.stats(),
+        s.files(),
+        s.free_files()
+    );
+}
+
+/// A file of the log that nothing points into is kept and becomes one of the log's next files
+/// (FR-035): its space was written already, so the file is made with its header's write and a
+/// rename, where a new one takes a write of zeros over its whole space. On the one-node load
+/// the log made 47 files of 64 MiB in 300 s, 10 MiB of zeros a second written through beside
+/// the records, and a record written while a file was being made took 665 µs where it took
+/// 154 µs (28-11-2026, the disk of the loads of 002).
+#[test]
+fn a_file_that_goes_becomes_the_next_file_without_its_space_written_again() {
+    let file_bytes = 32 << 10;
+    let block = teseladb_devlog::format::BLOCK as usize;
+    let mut disk = MemDisk::new();
+    let mut s = LogState::recover(&mut disk, file_bytes).unwrap();
+    s.allow_tidying();
+    // Until files went and the log made its next ones from them.
+    churn(&mut s, &mut disk, |s| s.stats().files_recycled >= 3);
+    assert!(s.free_files() <= FREE_FILES);
+    // The job of the next file, with a file kept: no creation, and two blocks written. No job
+    // runs until a file is kept, so the records make their files meanwhile.
+    let mut written = None;
+    let from = s.segments_of(0).last().unwrap() + 1;
+    for w in from..from + 100 {
+        s.create(0, w, 0);
+        s.write(0, w, 0, &varied(8000));
+        s.sync(0, sync_op(w));
+        assert!(s.flush(&mut disk).iter().all(|(_, d)| matches!(d, IoDone::Ok(_))));
+        s.remove(0, w - 1);
+        if s.free_files() == 0 {
+            continue;
+        }
+        if let Some(job) = s.spare_job() {
+            assert!(!job.ops.iter().any(|op| matches!(op, IoOp::Create { .. })), "{:?}", job.ops);
+            written = Some(job_bytes(&job));
+            let seq = job.seq;
+            let made = run_job(&mut disk, job);
+            s.spare_done(seq, made);
+            break;
+        }
+    }
+    assert_eq!(written, Some(2 * block), "the header and the block after it");
+    // The files on disk are those of the log, the ones kept and the one made ahead.
+    assert_eq!(files(&mut disk).len(), s.files() + s.free_files() + 1);
+    // What the log holds comes back, and the files kept by the log that stopped are gone.
+    let last = *s.segments_of(0).last().unwrap();
+    let want = s.read(&mut disk, 0, last).unwrap();
+    let mut again = LogState::recover(&mut disk, file_bytes).unwrap();
+    assert_eq!(again.read(&mut disk, 0, last).unwrap(), want);
+    assert_eq!(again.free_files(), 0);
+    assert_eq!(files(&mut disk).len(), again.files());
+}
+
+/// A record that finds no file made ahead takes a kept file too, and writes no zeros over it
+/// while the cores wait.
+#[test]
+fn a_record_that_makes_its_own_file_takes_a_file_kept() {
+    let file_bytes = 32 << 10;
+    let mut disk = MemDisk::new();
+    let mut s = LogState::recover(&mut disk, file_bytes).unwrap();
+    s.allow_tidying();
+    churn(&mut s, &mut disk, |s| s.stats().files_recycled >= 1);
+    let before = s.stats();
+    // No job runs from here on: the records make their files, while the old ones go.
+    let block = varied(8000);
+    let from = s.segments_of(0).last().unwrap() + 1;
+    for w in from..from + 30 {
+        s.create(0, w, 0);
+        s.write(0, w, 0, &block);
+        s.sync(0, sync_op(w));
+        assert!(s.flush(&mut disk).iter().all(|(_, d)| matches!(d, IoDone::Ok(_))));
+        s.remove(0, w - 1);
+    }
+    let st = s.stats();
+    let waited = st.files_made_waiting - before.files_made_waiting;
+    let recycled = st.files_recycled - before.files_recycled;
+    assert!(waited >= 5, "{waited} records made their file");
+    // All of them but the first, which may find no file kept yet.
+    assert!(recycled + 1 >= waited, "{recycled} of {waited} files made from a file kept");
+    let last = *s.segments_of(0).last().unwrap();
+    let want = s.read(&mut disk, 0, last).unwrap();
+    let mut again = LogState::recover(&mut disk, file_bytes).unwrap();
+    assert_eq!(again.read(&mut disk, 0, last).unwrap(), want);
+}
+
+/// The bytes of record `k` of segment `w` of the load of the crash test.
+fn reused_bytes(w: u64, k: u64) -> Vec<u8> {
+    (0..3000u64).map(|i| ((i + w * 7 + k) % 251) as u8).collect()
+}
+
+/// A crash at any operation of a log that reuses its files keeps every answered write: what a
+/// reused file held in its earlier life comes after its new records with older flush numbers,
+/// and recovery ends at it as it ends at zeros.
+#[test]
+fn a_crash_while_files_are_reused_keeps_every_answered_write() {
+    let file_bytes = 16 << 10;
+    // Segment after segment of two records each, the one before removed: files go all along.
+    let run = |disk: &mut dyn Disk, acked: &mut Vec<(u64, Vec<u8>)>, recycled: &mut u64| {
+        let Ok(mut s) = LogState::recover(disk, file_bytes) else { return };
+        s.allow_tidying();
+        for w in 1..40u64 {
+            s.create(0, w, 0);
+            for k in 0..2u64 {
+                let data = reused_bytes(w, k);
+                s.write(0, w, k * 3000, &data);
+                s.sync(0, sync_op(w));
+                let answers = s.flush(disk);
+                if answers.is_empty() || answers.iter().any(|(_, d)| !matches!(d, IoDone::Ok(_))) {
+                    return;
+                }
+                match acked.last_mut().filter(|(seg, _)| *seg == w) {
+                    Some((_, held)) => held.extend_from_slice(&data),
+                    None => acked.push((w, data)),
+                }
+                if let Some(job) = s.spare_job() {
+                    let seq = job.seq;
+                    let made = run_job(disk, job);
+                    s.spare_done(seq, made);
+                }
+            }
+            if w > 1 {
+                s.remove(0, w - 1);
+            }
+            *recycled = s.stats().files_recycled;
+        }
+    };
+    let mut counter = Cut { disk: sim(), left: usize::MAX };
+    let mut recycled = 0;
+    run(&mut counter, &mut Vec::new(), &mut recycled);
+    assert!(recycled >= 4, "the load reused {recycled} files");
+    let total = usize::MAX - counter.left;
+    for cut in 0..total {
+        for seed in 0..2u64 {
+            let mut acked = Vec::new();
+            let mut disk = Cut { disk: sim(), left: cut };
+            run(&mut disk, &mut acked, &mut 0);
+            disk.disk.crash(&mut Rng::new(seed));
+            let mut disk = disk.disk;
+            let mut s = LogState::recover(&mut disk, file_bytes)
+                .unwrap_or_else(|e| panic!("cut {cut} seed {seed}: {e:?}"));
+            let Some((seg, held)) = acked.last() else { continue };
+            // The last segment written holds at least what was answered.
+            let got = s.read(&mut disk, 0, *seg).unwrap();
+            assert_eq!(&got[..held.len()], &held[..], "cut {cut} seed {seed} segment {seg}");
+            s.allow_tidying();
+            s.write(0, *seg, got.len() as u64, b"after");
+            s.sync(0, sync_op(99));
+            assert!(matches!(s.flush(&mut disk)[0].1, IoDone::Ok(_)), "cut {cut}");
+        }
+    }
 }

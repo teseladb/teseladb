@@ -23,11 +23,11 @@ pub(crate) const FEWEST_KEYS: usize = 64;
 /// read is not of the index scan, and bringing its documents costs less (a document folded on
 /// its core took 1.1 µs of CPU and one brought to the connection's thread 1.7, 002 runs m2c
 /// and m2p).
-const EXAMINED_A_KEY: usize = 2;
+pub(crate) const EXAMINED_A_KEY: usize = 2;
 
 /// Documents a span may hold over that: a span of few keys reads the block it starts in and
 /// the one it ends in whatever they hold.
-const EXAMINED_OVER: usize = 256;
+pub(crate) const EXAMINED_OVER: usize = 256;
 
 /// The aggregations by an index that do not try its spans after one of them passed its cap.
 const SKIPPED_AFTER_SPREAD: u32 = 64;
@@ -45,6 +45,71 @@ fn on_by(env: Option<&str>) -> bool {
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| on_by(std::env::var(RUNS_ENV).ok().as_deref()))
+}
+
+/// The variable a diagnosis run sets to `off` so that the coordinator reads the entries of
+/// every index scan itself before it sends the spans of their documents, as before the cores
+/// read them ([`RunsOf::Index`]): one binary then measures both ways.
+pub const ENTRIES_ENV: &str = "TESELADB_INDEX_ENTRIES_ON_CORES";
+
+/// Whether the cores read the entries of the index scans they fold, read once from
+/// [`ENTRIES_ENV`].
+pub(crate) fn entries_on_cores() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_by(std::env::var(ENTRIES_ENV).ok().as_deref()))
+}
+
+/// What a core needs to find the documents of the entries of an index it reads (010 FR-034).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EntryKeys {
+    /// Bytes of an entry's key before its values: the index's prefix.
+    pub head: usize,
+    /// The direction of each field of the index, which say where an entry's values end and the
+    /// primary key of its document starts.
+    pub dirs: Vec<teseladb_keys::Direction>,
+    /// The most entries a core reads: with more it declines.
+    pub most: usize,
+    /// The documents the span of the entries' documents may hold for each of its keys.
+    pub a_key: usize,
+    /// Documents the span may hold over that.
+    pub over: usize,
+}
+
+impl EntryKeys {
+    /// The span of the keys of the documents of `entries`, the keys of entries of the index in
+    /// one partition of its collection (D-186): its first key, the first key past it and the
+    /// most documents the cores of the span may examine, as [`runs_of`] gives them for keys
+    /// read before. `Some(None)` without entries; `None` when an entry's key does not read.
+    #[must_use]
+    pub fn span_of<'k>(&self, entries: impl Iterator<Item = &'k [u8]>) -> Option<Option<Run>> {
+        let mut span: Option<(Vec<u8>, Vec<u8>, usize)> = None;
+        for key in entries {
+            let values = key.get(self.head..)?;
+            let cut = self.head + teseladb_keys::values_len(values, &self.dirs).ok()?;
+            let doc = space::document_beside(key, key.get(cut..)?)?;
+            span = Some(match span {
+                None => (doc.clone(), doc, 1),
+                Some((low, high, n)) if doc < low => (doc, high, n + 1),
+                Some((low, high, n)) if doc > high => (low, doc, n + 1),
+                Some((low, high, n)) => (low, high, n + 1),
+            });
+        }
+        Some(span.map(|(low, high, keys)| Run {
+            start: low,
+            end: [high.as_slice(), &[0]].concat(),
+            most: keys.saturating_mul(self.a_key).saturating_add(self.over),
+        }))
+    }
+}
+
+/// The spans an aggregation by an index folds on the cores (010 FR-034).
+pub(crate) enum RunsOf {
+    /// The spans of the document keys of its scan's entries, read before.
+    Spans(Vec<Run>),
+    /// The interval of the index's keys that holds its scan's entries, which the cores read
+    /// themselves, each the part in its partition, to fold the span of their documents in the
+    /// same trip. The plan reads the entries here when a core declines.
+    Index((Vec<u8>, Vec<u8>), EntryKeys, Box<super::plan_exec::RunsPlan>),
 }
 
 /// The span of document keys of an index scan in one partition of its collection, for

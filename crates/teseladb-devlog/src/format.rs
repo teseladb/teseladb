@@ -111,6 +111,19 @@ pub fn segment_seq(path: &std::path::Path) -> Option<u64> {
     (hex.len() == 16).then(|| u64::from_str_radix(hex, 16).ok()).flatten()
 }
 
+/// Name of the file that was segment `seq` while the log keeps it to make one of its next files
+/// from it: it holds nothing, and its space is written.
+#[must_use]
+pub fn free_path(seq: u64) -> std::path::PathBuf {
+    std::path::Path::new(DIR).join(format!("{seq:016x}.free"))
+}
+
+/// Whether `path` names a file kept to be reused ([`free_path`]).
+#[must_use]
+pub fn is_free(path: &std::path::Path) -> bool {
+    path.extension().is_some_and(|e| e == "free")
+}
+
 /// The header block of segment `seq`.
 #[must_use]
 pub fn segment_header(seq: u64) -> Vec<u8> {

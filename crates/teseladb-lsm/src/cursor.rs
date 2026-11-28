@@ -137,6 +137,9 @@ pub(crate) enum Cursor {
         data: Option<Arc<Table>>,
         pos: Pos,
         ahead: Readahead,
+        /// Whether the file is of level 0, for the scans' counts of where their entries came
+        /// from.
+        level0: bool,
     },
 }
 

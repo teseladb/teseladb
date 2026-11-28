@@ -277,3 +277,59 @@ fn a_collection_under_hash_buckets_is_read_by_the_index_plan() {
     assert_eq!(sums(&mut m, &shared, filter(), false), sums(&mut m, &shared, filter(), true));
     assert_eq!(m.runs_asked, 0);
 }
+
+/// The cores read the entries of the index themselves (010 FR-034): the aggregation asks each
+/// partition's core for the entries of its interval and the fold of their documents in one
+/// trip, and reads no entry here. Before, it read every entry of the scan first, 1,934 of them
+/// in 1.05 ms of the 2.81 ms of an aggregation of the one-node load, and then made the trip
+/// that folds (002 run n11).
+#[test]
+fn an_aggregation_by_an_index_leaves_its_entries_to_the_cores() {
+    let shared = Shared::default();
+    let mut m = loaded(&shared);
+    let from = DOCS - 200;
+    let filter = || d(&[("v", d(&[("$gte", (from * 10).into())]))]);
+    let one_place = sums(&mut m, &shared, filter(), true);
+    // Read here first, as before: the reads the entries cost.
+    let scans = m.scans;
+    assert_eq!(sums(&mut m, &shared, filter(), false), one_place);
+    let read_here = m.scans - scans;
+    assert_eq!((m.runs_asked, m.index_asked), (1, 0));
+
+    m.folds_index = true;
+    let (scans, folded) = (m.scans, outcome(RunsOutcome::Folded));
+    assert_eq!(sums(&mut m, &shared, filter(), false), one_place);
+    assert_eq!((m.index_asked, m.index_folded, m.runs_asked), (1, 1, 1), "the cores read them");
+    assert!(m.scans - scans < read_here, "{} reads here, {read_here} before", m.scans - scans);
+    assert!(outcome(RunsOutcome::Folded) > folded);
+    // Only the documents of the entries were examined, twice by now.
+    assert_eq!(m.runs_examined, 400);
+    // An interval without entries has no documents: the answer of the read in one place.
+    let none = || d(&[("v", d(&[("$gte", (DOCS * 10 + 1).into())]))]);
+    assert_eq!(sums(&mut m, &shared, none(), false), sums(&mut m, &shared, none(), true));
+    // A scan of few entries goes to the cores too, where it brought its documents before.
+    let few = || d(&[("v", d(&[("$gte", ((DOCS - 10) * 10).into())]))]);
+    let asked = m.index_asked;
+    assert_eq!(sums(&mut m, &shared, few(), false), sums(&mut m, &shared, few(), true));
+    assert_eq!(m.index_asked, asked + 1);
+}
+
+/// A span the cores find with much else in it is left as before, and its index skips the spans
+/// for a while: the cores are not asked for its entries again either.
+#[test]
+fn the_cores_leave_a_span_of_entries_that_holds_much_else() {
+    let shared = Shared::default();
+    let mut m = loaded(&shared);
+    m.folds_index = true;
+    let filter = || d(&[("k", 3.into())]);
+    let one_place = sums(&mut m, &shared, filter(), true);
+    let (spread, skipped) = (outcome(RunsOutcome::Spread), outcome(RunsOutcome::Skipped));
+    assert_eq!(sums(&mut m, &shared, filter(), false), one_place);
+    assert_eq!((m.index_asked, m.index_folded, m.runs_left, m.runs_asked), (1, 0, 1, 0));
+    assert!(outcome(RunsOutcome::Spread) > spread);
+    for _ in 0..3 {
+        assert_eq!(sums(&mut m, &shared, filter(), false), one_place);
+    }
+    assert_eq!(m.index_asked, 1);
+    assert!(outcome(RunsOutcome::Skipped) >= skipped + 3);
+}

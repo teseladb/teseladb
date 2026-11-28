@@ -26,7 +26,7 @@ use teseladb_range::host::RangeError;
 use teseladb_range::read::ReadConcern;
 use teseladb_range::view::RangeViews;
 use teseladb_stages::Stage;
-use teseladb_wire::commands::{Run, RunsFold, Scattered};
+use teseladb_wire::commands::{EntryKeys, Run, RunsFold, Scattered};
 
 use super::{CORE_SCAN_PART, ServerBackend, stage_since};
 use crate::data::{DataReply, DataReq, Fold, Folded, part_under_cap};
@@ -120,6 +120,9 @@ struct Part {
     most: Option<usize>,
     /// The documents its parts examined so far.
     seen: usize,
+    /// Its keys are entries of an index, not documents (010 FR-034): the core reads them and
+    /// folds the span of their documents, found with this ([`DataReq::FoldsByIndex`]).
+    entries: Option<Arc<EntryKeys>>,
 }
 
 impl ServerBackend {
@@ -177,6 +180,48 @@ impl ServerBackend {
                 return RunsFold::Declined;
             };
             pending.extend(parts.into_iter().map(|p| Part { most: Some(run.most), ..p }));
+        }
+        let left = std::cell::Cell::new(false);
+        match self.scatter_parts_noting(pending, program, concern, &left) {
+            Some(found) => RunsFold::Folded(found),
+            None if left.get() => RunsFold::Left,
+            None => RunsFold::Declined,
+        }
+    }
+
+    /// [`teseladb_wire::commands::Backend::scatter_groups_index`]: each interval of the index's
+    /// keys goes to the core of its range, which reads the entries it holds there and folds the
+    /// span of their documents in the same trip. It declines, as [`RunsFold::Declined`], for a
+    /// read at a command's mark or with a read preference, on a node that folds the spans on
+    /// its reactors, when an interval is not in one range this node leads, and when a core
+    /// declines, as any split run; [`RunsFold::Left`] when the cores of a span left it at its
+    /// cap.
+    pub(super) fn scatter_index(
+        &mut self,
+        spans: &[(Vec<u8>, Vec<u8>)],
+        keys: &EntryKeys,
+        program: &Arc<Program>,
+        concern: ReadConcern,
+    ) -> RunsFold {
+        if !self.plain_reads() {
+            return RunsFold::Declined;
+        }
+        // A node told to fold the spans of an index scan on its reactors has its coordinator
+        // read the entries: a core that reads them folds their span itself.
+        if self.h.fold_spans && self.h.folds.is_none() && self.h.fold_pieces > 0 {
+            return RunsFold::Declined;
+        }
+        let keys = Arc::new(keys.clone());
+        let mut pending = Vec::with_capacity(spans.len());
+        for (start, end) in spans {
+            let Some(mut parts) = self.parts_of(start, end) else { return RunsFold::Declined };
+            // The entries of one partition in one range, whose core holds their documents too.
+            let (Some(p), None) = (parts.pop(), parts.pop()) else { return RunsFold::Declined };
+            if !leads_here(&self.h.views, &p) {
+                return RunsFold::Declined;
+            }
+            // The cap of the span comes from its entries, on the core: none is known here.
+            pending.push(Part { most: Some(usize::MAX), entries: Some(Arc::clone(&keys)), ..p });
         }
         let left = std::cell::Cell::new(false);
         match self.scatter_parts_noting(pending, program, concern, &left) {
@@ -444,9 +489,18 @@ impl ServerBackend {
             let mut from = p.from;
             for cut in cuts {
                 let piece = std::mem::replace(&mut from, cut.clone());
-                out.push(Part { group, core, from: piece, stop: cut, most, seen: 0 });
+                out.push(Part {
+                    group,
+                    core,
+                    from: piece,
+                    stop: cut,
+                    most,
+                    seen: 0,
+                    entries: None,
+                });
             }
-            out.push(Part { group, core, from, stop: p.stop, most, seen });
+            let (stop, entries) = (p.stop, p.entries);
+            out.push(Part { group, core, from, stop, most, seen, entries });
         }
         out
     }
@@ -518,6 +572,13 @@ impl ServerBackend {
                 return None;
             }
             let (found, n, more) = groups_of(reply)?;
+            // The core of an index's entries answers once, with the whole span of their
+            // documents: an answer that asks for more is not one of those.
+            if p.entries.is_some() {
+                groups[i].extend(found);
+                examined += n;
+                return more.is_none().then_some(None);
+            }
             groups[i].extend(found);
             examined += n;
             let seen = p.seen + n;
@@ -545,7 +606,16 @@ impl ServerBackend {
             let last = e.end.is_empty() || e.end.as_slice() >= end;
             let stop = if last { end.to_vec() } else { e.end.clone() };
             let (group, core) = (e.group, e.core);
-            parts.push(Part { group, core, from, stop: stop.clone(), most: None, seen: 0 });
+            let stop_at = stop.clone();
+            parts.push(Part {
+                group,
+                core,
+                from,
+                stop: stop_at,
+                most: None,
+                seen: 0,
+                entries: None,
+            });
             from = stop;
         }
         Some(parts)
@@ -563,6 +633,19 @@ impl ServerBackend {
         let left = p.most.map(|most| most.saturating_sub(p.seen));
         let (start, end) = (p.from.clone(), p.stop.clone());
         let (tx, rx) = mpsc::channel();
+        // The entries of an index go to their core, which this node leads: it reads one more
+        // than it may, to tell when the interval holds more.
+        if let Some(keys) = &p.entries {
+            let limit = u32::try_from(keys.most.saturating_add(1)).unwrap_or(u32::MAX);
+            let scan = RemoteReq::Scan { start, end, limit, concern, backward: false };
+            let fold = Fold(program.clone(), None);
+            let req = DataReq::FoldsByIndex(p.group, scan, fold, EntryKeys::clone(keys));
+            self.cores
+                .get(usize::from(p.core))?
+                .send(CoreInput::App(NodeMsg::Data(req, tx)))
+                .ok()?;
+            return Some(rx);
+        }
         // A range this node leads is folded on a fold thread, away from its core (012 FR-037).
         if self.fold_away(p, program, concern, &tx) {
             return Some(rx);

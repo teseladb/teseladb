@@ -38,6 +38,8 @@ fn rot_node0(w: &mut World) {
     let disk = &mut w.nodes[0].log_disk;
     let dir = std::path::Path::new(teseladb_devlog::format::DIR);
     let mut files = teseladb_raftlog::Disk::list(disk, dir).unwrap();
+    // The files the log keeps to reuse hold nothing: only its segments.
+    files.retain(|p| teseladb_devlog::format::segment_seq(p).is_some());
     files.sort();
     let newest = files
         .into_iter()

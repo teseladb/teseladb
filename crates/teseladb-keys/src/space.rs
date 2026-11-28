@@ -472,6 +472,21 @@ pub fn collection_of(key: &[u8]) -> Option<&[u8]> {
     key.get(..COLLECTION_PREFIX_LEN).filter(|p| p[0] == DATA)
 }
 
+/// The key of the document with primary key `pk` in the collection of data key `key`, as
+/// [`KeyBuilder::document_of_sharded_pk`] gives it: for the key of an index entry of a
+/// collection whose documents are stored under their primary keys alone, its document's (the
+/// entries of a collection spread over partitions carry the number of the partition that holds
+/// their document, D-186). `None` outside the data space.
+#[must_use]
+pub fn document_beside(key: &[u8], pk: &[u8]) -> Option<Vec<u8>> {
+    let prefix = collection_of(key)?;
+    let mut out = Vec::with_capacity(DOC_PREFIX + pk.len());
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(&DOCUMENTS.to_be_bytes());
+    out.extend_from_slice(pk);
+    Some(out)
+}
+
 /// The `01 · tenant · collection · 0` that `key` starts with when it is in the documents of a
 /// collection ([`in_documents`]): what the documents of one collection share.
 #[must_use]

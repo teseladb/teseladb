@@ -1761,7 +1761,8 @@ impl Node {
             | DataReq::Remote(g, _)
             | DataReq::At(_, g, _)
             | DataReq::Partial(g, ..)
-            | DataReq::Folds(g, ..) => Some(*g),
+            | DataReq::Folds(g, ..)
+            | DataReq::FoldsByIndex(g, ..) => Some(*g),
             DataReq::Lsm | DataReq::FoldsNext(_) => None,
         };
         let (tx, rx) = teseladb_io::engine::answer::channel();

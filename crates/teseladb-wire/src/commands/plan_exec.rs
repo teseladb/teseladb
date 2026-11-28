@@ -726,26 +726,44 @@ pub(crate) fn pushed_scan_wins<B: Backend + ?Sized>(
 }
 
 /// The most entries of an index scan whose spans of document keys are folded on the cores
-/// ([`index_plan_keys`]): a scan with more is left to its plan, which reads them by pulls.
+/// ([`RunsPlan::keys`]): a scan with more is left to its plan, which reads them by pulls.
 const MOST_RUN_KEYS: usize = 1 << 20;
 
 /// The entries one pull of that read asks for: the scan is read to its end, so each pull takes
 /// in one trip to the ranges what four full pulls of a cursor would.
 const RUN_PULL: usize = 4 * MOST_PULLED;
 
-/// The catalog number of the index of `read`'s plan and the document keys of its entries, read
-/// without any document, for an aggregation that folds their spans on the cores (010 FR-034).
-/// Only when the plan is the read's one candidate and a scan of one index other than the one of
-/// `_id` (whose entries are the documents), with no hint, sort, limit or batch and no stage that
-/// reads the index key, on a collection whose document keys follow their primary keys. `None` otherwise, when `skips` says the index is left to its plan
-/// (asked before any entry is read) and when the scan has fewer than
-/// [`super::index_runs::FEWEST_KEYS`] entries or more than [`MOST_RUN_KEYS`].
-pub(crate) fn index_plan_keys<B: Backend + ?Sized>(
+/// The most entries of its interval of an index that a core reads to fold the span of their
+/// documents ([`RunsPlan::span`]): with more it declines, and the entries are read here by
+/// pulls, as before.
+const MOST_CORE_ENTRIES: usize = 8192;
+
+/// An interval of an index's keys, its first key and the first key past it, with what a core
+/// needs to find the documents of the entries it reads there ([`RunsPlan::span`]).
+pub(crate) type IndexSpan = ((Vec<u8>, Vec<u8>), super::EntryKeys);
+
+/// The index scan of an aggregation that folds the spans of its entries' document keys on the
+/// cores (010 FR-034), planned and not read yet ([`runs_plan`]).
+pub(crate) struct RunsPlan {
+    coll: CollectionEntry,
+    indexes: Vec<PlanIndex>,
+    scan: IndexScan,
+    /// Whether the collection's documents are stored under their primary keys alone.
+    unbucketed: bool,
+}
+
+/// The plan of `read` when its documents may be folded on the cores by the spans of their keys
+/// (010 FR-034): only when the plan is the read's one candidate and a scan of one index other
+/// than the one of `_id` (whose entries are the documents), with no hint, sort, limit or batch
+/// and no stage that reads the index key, on a collection whose document keys follow their
+/// primary keys. `None` otherwise, and when `skips` says the index is left to its plan for now,
+/// which is asked once, before any entry is read.
+pub(crate) fn runs_plan<B: Backend + ?Sized>(
     backend: &mut B,
     coll: &CollectionEntry,
     read: &ReadPlan<'_>,
     skips: &dyn Fn(u32) -> bool,
-) -> Result<Option<(u32, Vec<Vec<u8>>)>, CommandError> {
+) -> Result<Option<RunsPlan>, CommandError> {
     let shaped = read.hint.is_some()
         || read.index_keys
         || read.key_only
@@ -765,6 +783,7 @@ pub(crate) fn index_plan_keys<B: Backend + ?Sized>(
     };
     let plans = candidates(&request, &metas);
     let [Access::Index(scan)] = plans.as_slice() else { return Ok(None) };
+    let scan = scan.clone();
     let index = &indexes[scan.index];
     // Under a hash bucket the documents of neighbouring entries lie apart: only the keys of a
     // collection spread over partitions, or kept in `_id` order, follow their primary keys.
@@ -773,24 +792,76 @@ pub(crate) fn index_plan_keys<B: Backend + ?Sized>(
     if index.id_index || !follows_keys || skips(index.entry.id) {
         return Ok(None);
     }
-    let at = (coll.tenant, coll.id);
-    let mut scanned = entries(backend, at, index, scan, (read.concern, false), None)?;
-    while !scanned.read_all() {
-        scanned.pull(backend, RUN_PULL)?;
-        if scanned.ready_len() > MOST_RUN_KEYS {
+    Ok(Some(RunsPlan { coll: coll.clone(), indexes, scan, unbucketed }))
+}
+
+impl RunsPlan {
+    fn index(&self) -> &PlanIndex {
+        &self.indexes[self.scan.index]
+    }
+
+    /// The catalog number of its index.
+    pub(crate) fn index_id(&self) -> u32 {
+        self.index().entry.id
+    }
+
+    /// The interval of its index's keys that holds every entry of the scan, and what a core
+    /// needs to find the documents of the entries it reads there, for a read that asks the
+    /// cores for both in one trip ([`Backend::scatter_groups_index`]). The entries only choose
+    /// the span each core folds, whose documents the program's `$match`es decide one by one,
+    /// so an interval that holds more than the scan's entries gives the same answer. `None`
+    /// when the collection is in one place, the index is unique (its entries keep the primary
+    /// key in their value), the scan checks its keys or has several intervals.
+    pub(crate) fn span(&self) -> Result<Option<IndexSpan>, CommandError> {
+        let index = self.index();
+        let spread = self.coll.partitions().ok().is_some_and(|p| p.count() > 1);
+        if !spread || index.catalog.unique || self.scan.backward || checks_keys(&self.scan) {
             return Ok(None);
         }
+        let at = (self.coll.tenant, self.coll.id);
+        let ranges = key_ranges(at, index, &self.scan.bounds)?;
+        let [range] = ranges.as_slice() else { return Ok(None) };
+        let prefix = KeyBuilder::index_prefix(at.0, at.1, index.entry.id);
+        let Some(end) = range.end.clone().or_else(|| next_prefix(prefix.as_bytes())) else {
+            return Ok(None);
+        };
+        let keys = super::EntryKeys {
+            head: prefix.as_bytes().len(),
+            dirs: index.dirs.clone(),
+            most: MOST_CORE_ENTRIES,
+            a_key: super::index_runs::EXAMINED_A_KEY,
+            over: super::index_runs::EXAMINED_OVER,
+        };
+        Ok(Some(((range.start.clone(), end), keys)))
     }
-    let mut keys = Vec::with_capacity(scanned.ready_len());
-    while let Some(entry) = scanned.take() {
-        // An entry outside the scan's intervals names no document of it.
-        let Some(Entry { pk, doc, .. }) = entry else { continue };
-        keys.push(match doc {
-            Some((key, _)) => key,
-            None => super::plan_fetch::document_key(coll, unbucketed, &pk),
-        });
+
+    /// The document keys of the scan's entries, read without any document. `None` when the scan
+    /// has fewer than [`super::index_runs::FEWEST_KEYS`] entries or more than [`MOST_RUN_KEYS`].
+    pub(crate) fn keys<B: Backend + ?Sized>(
+        &self,
+        backend: &mut B,
+        concern: ReadConcern,
+    ) -> Result<Option<Vec<Vec<u8>>>, CommandError> {
+        let index = self.index();
+        let at = (self.coll.tenant, self.coll.id);
+        let mut scanned = entries(backend, at, index, &self.scan, (concern, false), None)?;
+        while !scanned.read_all() {
+            scanned.pull(backend, RUN_PULL)?;
+            if scanned.ready_len() > MOST_RUN_KEYS {
+                return Ok(None);
+            }
+        }
+        let mut keys = Vec::with_capacity(scanned.ready_len());
+        while let Some(entry) = scanned.take() {
+            // An entry outside the scan's intervals names no document of it.
+            let Some(Entry { pk, doc, .. }) = entry else { continue };
+            keys.push(match doc {
+                Some((key, _)) => key,
+                None => super::plan_fetch::document_key(&self.coll, self.unbucketed, &pk),
+            });
+        }
+        Ok((keys.len() >= super::index_runs::FEWEST_KEYS).then_some(keys))
     }
-    Ok((keys.len() >= super::index_runs::FEWEST_KEYS).then_some((index.entry.id, keys)))
 }
 
 /// The plans that go on after their estimates (010 FR-029): the one the statistics of the

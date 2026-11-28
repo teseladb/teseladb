@@ -124,6 +124,9 @@ fn a_scan_tells_its_sources_and_where_its_older_versions_came_from() {
     assert!(after.source_level0 > before.source_level0, "{after:?}");
     assert!(after.older_memtable > before.older_memtable, "{after:?}");
     assert!(after.older > before.older, "{after:?}");
+    // The versions of the keys in the file of level 0 that the memtable decided are counted as
+    // from level 0.
+    assert!(after.older_level0 > before.older_level0, "{after:?}");
 }
 
 #[test]
