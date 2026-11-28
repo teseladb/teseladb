@@ -390,12 +390,18 @@ impl Table {
             teseladb_keys::columns::ColumnsView::parse(&payload).map_err(|_| Bad)?;
             return Ok(payload);
         }
-        let payload = unframe_with(&read.slice(skip..end), key, self.dict.as_deref())?;
+        self.unpacked(unframe_with(&read.slice(skip..end), key, self.dict.as_deref())?)
+    }
+
+    /// A data block as the readers of the cache take it, from the block as its file's writer
+    /// left it before compressing it, which is also what a read of the file unframes (FR-048):
+    /// checked, its packed documents whole (003 FR-024).
+    pub(crate) fn unpacked(&self, written: Bytes) -> Result<Bytes, Bad> {
         if self.props.shapes.is_empty() {
-            Block::parse(payload.clone())?;
-            return Ok(payload);
+            Block::parse(written.clone())?;
+            return Ok(written);
         }
-        unpack(payload, &self.props.shapes)
+        unpack(written, &self.props.shapes)
     }
 
     /// Data block `i` from bytes read from the start of its first page.

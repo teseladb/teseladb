@@ -50,11 +50,15 @@ impl std::fmt::Debug for BlockCache {
     }
 }
 
-/// The slots a file's blocks may take: its data blocks, from 0, and their column blocks, from
-/// [`COLUMN_SLOT`].
+/// The slot of data block `i` as its file's writer left it, before any reader came to it
+/// (FR-048): `WRITTEN_SLOT + i`. A file has far fewer data blocks.
+pub(crate) const WRITTEN_SLOT: u32 = 1 << 30;
+
+/// The slots a file's blocks may take: its data blocks, from 0, their column blocks, from
+/// [`COLUMN_SLOT`], and the data blocks as their writer left them, from [`WRITTEN_SLOT`].
 pub(crate) fn file_slots(blocks: usize) -> impl Iterator<Item = u32> {
-    let n = u32::try_from(blocks).unwrap_or(u32::MAX);
-    (0..n).chain((0..n).map(|b| COLUMN_SLOT as u32 + b))
+    let n = u32::try_from(blocks).unwrap_or(u32::MAX).min(WRITTEN_SLOT);
+    (0..n).chain((0..n).map(|b| COLUMN_SLOT as u32 + b)).chain((0..n).map(|b| WRITTEN_SLOT + b))
 }
 
 impl BlockCache {

@@ -275,6 +275,7 @@ pub fn node_config(o: &StartOpts) -> NodeConfig {
             codec: o.block_codec.unwrap_or(DEFAULT_BLOCK_CODEC),
             ..teseladb_lsm::LsmConfig::default()
         }
+        .with_keep_written_from(std::env::var(teseladb_lsm::KEEP_WRITTEN_ENV).ok().as_deref())
         .with_l0_trigger_from(std::env::var(teseladb_lsm::L0_TRIGGER_ENV).ok().as_deref())
         .with_l0_down_from(std::env::var(teseladb_lsm::L0_DOWN_ENV).ok().as_deref()),
         ..NodeConfig::default()

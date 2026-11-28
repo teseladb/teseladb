@@ -874,7 +874,10 @@ fn a_matching_scan_outside_the_core_copies_only_what_its_filter_accepts() {
 /// in a file of their own so that the documents they delete stay in the blocks a scan passes:
 /// in one file the flush would set them apart as history (004 FR-031).
 fn node_with_a_file(docs: u32, deleted: u32) -> Node {
-    fill_a_file(Node::new(), docs, deleted)
+    // The cache holds what a read brings alone: the flush would otherwise leave the file's blocks
+    // in it (004 FR-048).
+    let lcfg = LsmConfig { dir: "core-00/lsm".into(), keep_written: false, ..LsmConfig::default() };
+    fill_a_file(Node::with_lsm(lcfg), docs, deleted)
 }
 
 /// [`node_with_a_file`] with each document in the file of its key, a block of its own: values of

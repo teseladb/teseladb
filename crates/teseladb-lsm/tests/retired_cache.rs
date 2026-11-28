@@ -15,7 +15,9 @@ const G: GroupId = GroupId(1);
 const KEYS: u32 = 300;
 
 fn cfg() -> LsmConfig {
-    LsmConfig { cache_bytes: 8 << 20, ..small() }
+    // The cache holds what the reads put in it, and nothing a flush or a compaction wrote
+    // (FR-048): the test follows the blocks of the files a compaction replaces.
+    LsmConfig { cache_bytes: 8 << 20, keep_written: false, ..small() }
 }
 
 fn key(k: u32) -> Vec<u8> {

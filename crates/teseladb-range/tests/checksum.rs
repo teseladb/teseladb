@@ -35,7 +35,22 @@ fn write(c: &mut Cluster, l: NodeId, key: &[u8], v: u8) -> Hlc {
 
 /// A cluster with a few documents written through the leader.
 fn with_documents() -> (Cluster, NodeId) {
-    let mut c = Cluster::standard();
+    documents_in(Cluster::standard())
+}
+
+/// [`with_documents`] on LSMs whose cache holds what a read brings alone (004 FR-048): a file
+/// just flushed is then read from the disk, where a test alters it.
+fn with_documents_read_from_disk() -> (Cluster, NodeId) {
+    let lsm = teseladb_lsm::LsmConfig {
+        dir: "core-00/lsm".into(),
+        keep_written: false,
+        ..teseladb_lsm::LsmConfig::default()
+    };
+    documents_in(Cluster::new(lsm, 1024))
+}
+
+/// A few documents written through the leader of `c`, and that leader.
+fn documents_in(mut c: Cluster) -> (Cluster, NodeId) {
     let l = c.elect();
     for (i, key) in [b"\x01b", b"\x01c", b"\x01d"].iter().enumerate() {
         write(&mut c, l, *key, i as u8);
@@ -178,7 +193,7 @@ fn a_replica_with_a_version_of_its_own_is_marked_for_rebuild() {
 
 #[test]
 fn a_byte_altered_in_an_sst_marks_its_replica_for_rebuild() {
-    let (mut c, l) = with_documents();
+    let (mut c, l) = with_documents_read_from_disk();
     for n in c.nodes.keys().copied().collect::<Vec<_>>() {
         flush(&mut c, n);
     }

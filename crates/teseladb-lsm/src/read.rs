@@ -20,7 +20,7 @@ use teseladb_keys::zone::Zones;
 use teseladb_raftlog::{IoErrno, IoOp};
 use teseladb_types::Bytes;
 
-use crate::cache::BlockCache;
+use crate::cache::{BlockCache, WRITTEN_SLOT};
 use crate::candidates::{self, Plan, Span};
 use crate::columnar::{self, ColumnStep};
 use crate::cursor::{Choice, Cursor, MemCursor, Pos, Readahead};
@@ -463,6 +463,36 @@ impl Reader {
         }
     }
 
+    /// Keeps data block `block` of `file` as its writer left it (FR-048), for the first reader
+    /// that comes to it ([`Reader::unpack_written`]).
+    pub(crate) fn keep_written(&mut self, file: u64, block: u32, payload: Bytes) {
+        if block < WRITTEN_SLOT {
+            self.keep(file, WRITTEN_SLOT + block, payload);
+        }
+    }
+
+    /// The payload of slot `i` of `table` from the block its file's writer left in the cache
+    /// (FR-048): checked and unpacked now that a reader comes to it, and kept ready from here
+    /// on in place of what the writer left. `None` when the cache has no such block.
+    fn unpack_written(&mut self, table: &Arc<Table>, i: usize) -> Result<Option<Bytes>, LsmError> {
+        let Some(block) = u32::try_from(i).ok().filter(|b| *b < WRITTEN_SLOT) else {
+            return Ok(None);
+        };
+        let slot = WRITTEN_SLOT + block;
+        let Some(written) = self.cached(table.number, slot) else { return Ok(None) };
+        let Ok(payload) = table.unpacked(written) else {
+            let bad = corrupt(table, i);
+            self.failure.get_or_insert(bad.clone());
+            return Err(bad);
+        };
+        self.keep(table.number, block, payload.clone());
+        match &self.shared {
+            Some(shared) => shared.drop_slot(table.number, slot),
+            None => self.cache.drop_blocks(table.number, [slot]),
+        }
+        Ok(Some(payload))
+    }
+
     /// One past the last block read asked for so far: what a request that just missed a block
     /// waits for ([`Reader::back`]).
     pub(crate) fn asked(&self) -> u64 {
@@ -527,7 +557,10 @@ impl Reader {
         };
         let cached = match cached {
             Some(payload) => Some(payload),
-            None => self.unpacked_ahead(key)?,
+            None => match self.unpack_written(table, i)? {
+                Some(payload) => Some(payload),
+                None => self.unpacked_ahead(key)?,
+            },
         };
         if let Some(payload) = cached {
             return Ok((Ok(payload), 0));
@@ -568,9 +601,11 @@ impl Reader {
         }
         let (from, len) = table.pages(s);
         let stop = from + len;
+        let written = u32::try_from(s).ok().filter(|b| *b < WRITTEN_SLOT).map(|b| WRITTEN_SLOT + b);
         let held = self.fresh.contains_key(&(table.number, s))
             || self.ahead.contains_key(&(table.number, s))
             || self.holds(table.number, s as u32)
+            || written.is_some_and(|slot| self.holds(table.number, slot))
             || self.by_block.contains_key(&(table.number, s));
         let follows = from >= offset && from <= end && stop >= end;
         (follows && stop - offset <= ahead && !held).then_some(stop)

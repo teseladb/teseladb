@@ -78,6 +78,14 @@ fn new_writer(
     TableWriter::new(format.0, format.1).sealed(ring)
 }
 
+/// `w`, keeping the data blocks it writes for the block cache when `keep` (FR-048).
+pub(crate) fn keeping(w: TableWriter, keep: bool) -> TableWriter {
+    match keep {
+        true => w.keeping_blocks(),
+        false => w,
+    }
+}
+
 /// `w`, storing every document whole unless `pack` (003 FR-024).
 pub(crate) fn packing(w: TableWriter, pack: bool) -> TableWriter {
     match pack {
@@ -92,12 +100,23 @@ pub(crate) fn packing(w: TableWriter, pack: bool) -> TableWriter {
 pub(crate) struct ValueSink {
     threshold: usize,
     file: Option<(u64, TableWriter)>,
+    /// The last blocks of its value file, kept when the file ended (FR-048).
+    last: Vec<Written>,
+}
+
+/// A data block a job wrote, for the block cache (FR-048): its file's number, its own in the
+/// file, and the block as it was before compression.
+pub(crate) type Written = (u64, u32, Bytes);
+
+/// The blocks `w` kept since they were last taken, as blocks of file `number`.
+fn written_of(number: u64, w: &mut TableWriter) -> impl Iterator<Item = Written> {
+    w.take_written().into_iter().map(move |(block, payload)| (number, block, payload))
 }
 
 impl ValueSink {
     /// A sink for values longer than `threshold` bytes.
     pub(crate) fn new(threshold: usize) -> ValueSink {
-        ValueSink { threshold, file: None }
+        ValueSink { threshold, file: None, last: Vec::new() }
     }
 
     /// Whether a version of `kind` with `value` goes to the value file.
@@ -144,9 +163,21 @@ impl ValueSink {
         self.file.as_ref().map_or(0, |(_, w)| w.pending())
     }
 
+    /// The blocks of its value file written since the last call, when its writer keeps them
+    /// (FR-048).
+    pub(crate) fn take_written(&mut self) -> Vec<Written> {
+        let mut out = std::mem::take(&mut self.last);
+        if let Some((number, w)) = &mut self.file {
+            out.extend(written_of(*number, w));
+        }
+        out
+    }
+
     /// Ends its value file, if it started one, queueing its last write and its sync.
     pub(crate) fn finish(&mut self, queued: &mut VecDeque<IoOp>) -> Option<Arc<Table>> {
-        let (number, w) = self.file.take()?;
+        let (number, mut w) = self.file.take()?;
+        let last = w.last_written();
+        self.last.extend(last.into_iter().map(|(block, payload)| (number, block, payload)));
         let (chunks, table) = w.finish(number, Vec::new()).expect("a value file has values");
         write_end(number, chunks, queued);
         Some(Arc::new(table))
@@ -257,6 +288,11 @@ pub(crate) struct FlushJob {
     edit: Edit,
     queued: VecDeque<IoOp>,
     stage: FlushStage,
+    /// The last blocks of its file, kept when the file ended (FR-048).
+    last_written: Vec<Written>,
+    /// Whether its files keep the blocks they write for the block cache
+    /// ([`LsmConfig::keep_written`]).
+    keeps: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -303,7 +339,9 @@ impl FlushJob {
             values_file: None,
             dir: cfg.dir.clone(),
             chunk: cfg.io_chunk_bytes,
-            writer: has_data.then(|| packing(new_writer(&format), cfg.pack_documents)),
+            writer: has_data.then(|| {
+                keeping(packing(new_writer(&format), cfg.pack_documents), cfg.keep_written)
+            }),
             format,
             history: None,
             newer: None,
@@ -313,7 +351,20 @@ impl FlushJob {
             edit,
             queued,
             stage: if has_data { FlushStage::Fill } else { FlushStage::Edit },
+            last_written: Vec::new(),
+            keeps: cfg.keep_written,
         }
+    }
+
+    /// The data blocks its file and its value file wrote since the last call, for the block
+    /// cache (FR-048): the first read of each then asks the disk for nothing.
+    pub(crate) fn take_written(&mut self) -> Vec<Written> {
+        let mut out = std::mem::take(&mut self.last_written);
+        if let Some(w) = &mut self.writer {
+            out.extend(written_of(self.number, w));
+        }
+        out.extend(self.values.take_written());
+        out
     }
 
     /// The most bytes one of its two writers has ready to write.
@@ -329,7 +380,7 @@ impl FlushJob {
     fn add(&mut self, ikey: &[u8], kind: Kind, value: &[u8], over: bool) {
         let apart = self.values.wants(kind, value);
         if apart && !self.values.started() {
-            let w = new_writer(&self.format);
+            let w = keeping(new_writer(&self.format), self.keeps);
             self.values.start(self.values_number, w, &self.dir, &mut self.queued);
         }
         let stored = apart.then(|| self.values.put(ikey, value));
@@ -423,7 +474,8 @@ impl FlushJob {
         let values = self.values_file.take();
         let find = |_| values.clone().expect("the flush's value file");
         let mem = Arc::clone(&self.mem);
-        let w = self.writer.take().expect("a flush with data has a writer");
+        let mut w = self.writer.take().expect("a flush with data has a writer");
+        self.last_written.extend(written_of(self.number, &mut w));
         let numbers = w.value_numbers();
         let (chunks, mut table) = w
             .finish(self.number, mem.tombstones().cloned().collect())
