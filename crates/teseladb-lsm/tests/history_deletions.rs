@@ -207,6 +207,55 @@ fn a_file_with_no_deletion_set_apart_wakes_no_history_for_newer_sources() {
     assert_eq!(after.history, before.history, "{after:?}");
 }
 
+#[test]
+fn a_deletion_set_apart_of_another_key_wakes_no_history_for_newer_sources() {
+    // Every key at 10, the first and the last deleted at 20, compacted: the file set those two
+    // apart whole, and its history file spans every key. The others written again at 15, below
+    // those deletions (writes may come below a version flushed): a scan at 30 decides them on
+    // the memtable and takes nothing of that history file, which holds none of them (002 runs
+    // n4 to n6: a file's history woke for any key under its deletion set apart and stayed open,
+    // 77,000 to 242,000 times a run or about a thousand, by the run).
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut disk = MemDisk::new();
+    let cfg = LsmConfig { memtable_bytes: 4 << 20, ..small() };
+    let mut lsm = open(&cfg, &mut disk);
+    let mut index = 0;
+    for i in 0..KEYS {
+        index += 1;
+        lsm.put(G, index, &key(i), ts(10, 0), b"v").unwrap();
+    }
+    for i in [0, KEYS - 1] {
+        index += 1;
+        lsm.delete(G, index, &key(i), ts(20, 0)).unwrap();
+    }
+    lsm.flush();
+    lsm.run_io(&mut disk, Nanos::ZERO);
+    compact(&mut lsm, &mut disk);
+    for i in 1..KEYS - 1 {
+        index += 1;
+        lsm.put(G, index, &key(i), ts(15, 0), b"w").unwrap();
+    }
+    let view = lsm.view();
+    let before = teseladb_lsm::scan_breakdown();
+    let rows = scan(&mut lsm, &mut disk, &view, b"k", b"l", ts(30, 0));
+    let after = teseladb_lsm::scan_breakdown();
+    assert_eq!(rows.len() as u64, KEYS - 2);
+    assert!(rows.iter().all(|r| r.3 == b"w"), "{rows:?}");
+    assert_eq!(after.history, before.history, "{after:?}");
+    // Its filter lets through about one key in 250 that it does not hold: of these 98 keys,
+    // two at most, where its file's mark and span let through every one of them.
+    assert!(after.history_woken <= before.history_woken + 2, "{after:?} after {before:?}");
+    // The key written below its own deletion still wakes that history file, which hides it.
+    index += 1;
+    lsm.put(G, index, &key(0), ts(15, 0), b"w").unwrap();
+    let view = lsm.view();
+    let before = teseladb_lsm::scan_breakdown();
+    let rows = scan(&mut lsm, &mut disk, &view, b"k", b"l", ts(30, 0));
+    let after = teseladb_lsm::scan_breakdown();
+    assert_eq!(rows.len() as u64, KEYS - 2);
+    assert!(after.history_woken > before.history_woken, "{after:?}");
+}
+
 /// A retraction hides every version of its mark in the older sources (FR-006), also a deletion
 /// that a compaction sent whole to its history file with the versions under it (FR-031): the
 /// read then shows what is under the deletion, which only that history file holds. The file

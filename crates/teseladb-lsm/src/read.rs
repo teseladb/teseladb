@@ -926,8 +926,10 @@ impl View {
             heap: None,
             moved: false,
             lower: 0,
+            passed_before: 0,
+            past: 0,
             asleep: Vec::new(),
-            joining: None,
+            joining: Joining::NONE,
             tombstones: Vec::new(),
             current: None,
             ready: None,
@@ -983,28 +985,62 @@ fn skippable(
     })
 }
 
-/// The first file older than source `i` whose history file is closed, that may hold `key` and
-/// sent there whole a deletion at or above `ts`, which may be one of the key: above a version,
-/// it hides it; at the mark of a retraction, it is what the retraction takes away, and the
-/// versions under it are in that history file alone.
+/// The first file from `from` on, older than source `i`, whose history file is closed, that may
+/// hold `key` and sent there whole a deletion at or above `ts`, which may be one of the key:
+/// above a version, it hides it; at the mark of a retraction, it is what the retraction takes
+/// away, and the versions under it are in that history file alone. It is one of the key only if
+/// that history file holds the key, which its bounds and its filter say (FR-031): the mark and
+/// the span of the file alone woke the history file of a file of the last level for most keys
+/// of a load, and an open history file is an older source that keeps the scan from passing
+/// over the blocks its zones rule out.
 fn closed_history_over(
     cursors: &[Cursor],
     asleep: &[Option<usize>],
-    i: usize,
+    (i, from): (usize, usize),
     key: &[u8],
     ts: Hlc,
 ) -> Option<usize> {
-    (i + 1..cursors.len()).find(|&m| {
-        asleep[m].is_some()
-            && match &cursors[m] {
-                Cursor::Table { table: t, .. } => {
-                    t.props.apart.is_some_and(|a| a >= ts)
-                        && t.props.lo.as_slice() <= key
-                        && key <= t.props.hi.as_slice()
-                }
-                Cursor::Mem(_) => false,
+    let mut hashes = None;
+    ((i + 1).max(from)..cursors.len()).find(|&m| {
+        let (Some(j), Cursor::Table { table: t, .. }) = (asleep[m], &cursors[m]) else {
+            return false;
+        };
+        if !(t.props.apart.is_some_and(|a| a >= ts) && spans(t, key)) {
+            return false;
+        }
+        match &cursors[j] {
+            Cursor::Table { table: h, .. } => {
+                spans(h, key)
+                    && (h.may_contain(*hashes.get_or_insert_with(|| filter::hashes(key)))
+                        || every_filter_lets_through())
             }
+            Cursor::Mem(_) => true,
+        }
     })
+}
+
+/// Whether `key` is within the bounds of `t`.
+fn spans(t: &Table, key: &[u8]) -> bool {
+    t.props.lo.as_slice() <= key && key <= t.props.hi.as_slice()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Set by a test: the filter of every history file lets every key through, as a filter does
+    /// now and then for a key its file does not hold.
+    static FILTERS_LET_THROUGH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a test asked the filters of the history files to let every key through.
+#[cfg(test)]
+fn every_filter_lets_through() -> bool {
+    FILTERS_LET_THROUGH.with(std::cell::Cell::get)
+}
+
+/// No filter lets through what it does not hold but by its own rate of false positives.
+#[cfg(not(test))]
+const fn every_filter_lets_through() -> bool {
+    false
 }
 
 /// Puts the cursor at `at` of `heap` in its place below.
@@ -1056,6 +1092,29 @@ struct KeyState {
     found: Option<Cand>,
 }
 
+/// A history file's cursor that a key woke, on its way to the heap, in 32 bits as the counts of
+/// a scan (its size is the size of the enums that hold it beside a backward scan): its place
+/// among the cursors, and whether it sleeps again when it holds nothing of the key that woke it
+/// (FR-031).
+#[derive(Clone, Copy)]
+struct Joining(u32);
+
+impl Joining {
+    const NONE: Joining = Joining(u32::MAX);
+    const BACK: u32 = 1 << 31;
+
+    /// Cursor `j` joins; with `back`, only at the key that woke it.
+    fn of(j: usize, back: bool) -> Joining {
+        Joining(j as u32 | if back { Joining::BACK } else { 0 })
+    }
+
+    /// The cursor that joins and whether it may sleep again, when one joins.
+    fn get(self) -> Option<(usize, bool)> {
+        let (j, back) = ((self.0 & !Joining::BACK) as usize, self.0 & Joining::BACK != 0);
+        (self.0 != Joining::NONE.0).then_some((j, back))
+    }
+}
+
 /// A range read in progress: call [`Scan::next`] until [`Step::Done`].
 pub struct Scan {
     version: Arc<Version>,
@@ -1074,22 +1133,29 @@ pub struct Scan {
     /// Which of the two cursors under the heap's first goes before the other ([`sift_first`]);
     /// 0 when the heap changed under its first cursor since it was last known.
     lower: u8,
+    /// The versions that only serve the history the cursors of the spans it left went past
+    /// (FR-049): a scan that goes on at its next span opens its sources again. 32 bits,
+    /// saturating, as its other counts.
+    passed_before: u32,
+    /// The files before this one were asked for a deletion set apart of the key the scan is
+    /// deciding ([`closed_history_over`]), and their history files do not hold the key.
+    past: u32,
     /// For each cursor of a file, the cursor of its history file when the scan left it closed
     /// (FR-031): a read at or above the file's highest mark needs it only for a key whose
     /// version in the file it passes over, and opens it then.
     asleep: Vec<Option<usize>>,
-    /// A history file's cursor that a key woke: once at its entry it joins the heap. 32 bits,
-    /// as the counts below: a scan has tens of cursors, and its size is the size of the enums
-    /// that hold it beside a backward scan.
-    joining: Option<u32>,
+    /// A history file's cursor that a key woke: once at its entry it joins the heap, or sleeps
+    /// again when a deletion its file set apart woke it and it holds nothing of the key.
+    joining: Joining,
     tombstones: Vec<RangeTombstone>,
     current: Option<KeyState>,
     /// A decided item whose value is still in its value file (FR-034); boxed, since few scans
     /// hold one and every scan carries the field.
     ready: Option<Box<(Item, Box<Deferred>)>>,
     finished: bool,
-    /// Data blocks passed over by their zone maps (FR-039).
-    skipped: u64,
+    /// Data blocks passed over by their zone maps (FR-039). 32 bits, saturating, as the counts
+    /// below.
+    skipped: u32,
     /// The versions that only serve the history it walked past (FR-046): entries it took and
     /// gave no one.
     passed: u32,
@@ -1282,7 +1348,7 @@ impl Drop for Scan {
         SCAN_ENTRIES.fetch_add(u64::from(self.entries), Ordering::Relaxed);
         SCAN_ITEMS.fetch_add(u64::from(self.items), Ordering::Relaxed);
         if self.skipped != 0 {
-            SCAN_SKIPPED.fetch_add(self.skipped, Ordering::Relaxed);
+            SCAN_SKIPPED.fetch_add(u64::from(self.skipped), Ordering::Relaxed);
         }
         let passed = self.history_passed();
         if passed != 0 {
@@ -1381,7 +1447,8 @@ impl Scan {
                     Plan::Whole => return true,
                     Plan::Spans { spans, skipped, next } => (spans, skipped, next),
                 };
-            self.skipped += skipped;
+            let skipped = u32::try_from(skipped).unwrap_or(u32::MAX);
+            self.skipped = self.skipped.saturating_add(skipped);
             spans.reverse();
             // What comes after the piece planned, up to the end of the scan's interval.
             let then = next.map(|from| (from, std::mem::take(&mut self.end)));
@@ -1423,12 +1490,15 @@ impl Scan {
     /// Leaves the scan at the start of `span`, its sources to be opened there.
     fn goes_to(&mut self, (start, end): (Vec<u8>, Vec<u8>)) {
         (self.start, self.end) = (start, end);
+        // What its cursors went past stays in what the scan walked.
+        self.passed_before = u32::try_from(self.passed_by_cursors()).unwrap_or(u32::MAX);
+        self.past = 0;
         self.cursors = None;
         self.heap = None;
         self.moved = false;
         self.lower = 0;
         self.asleep.clear();
-        self.joining = None;
+        self.joining = Joining::NONE;
         self.tombstones.clear();
     }
 
@@ -1489,7 +1559,7 @@ impl Scan {
             scans: 1,
             entries: u64::from(self.entries),
             items: u64::from(self.items),
-            skipped: self.skipped,
+            skipped: u64::from(self.skipped),
             passed: self.history_passed(),
         }
     }
@@ -1501,9 +1571,12 @@ impl Scan {
     }
 
     /// The versions that only serve the history its memtables' cursors went past so far
-    /// (FR-049): no entries of the scan.
+    /// (FR-049), those of the spans it left included: no entries of the scan. It never goes
+    /// back, since whoever drives the scan measures a step by how much it grew.
     fn passed_by_cursors(&self) -> u64 {
-        self.cursors.iter().flatten().map(|c| u64::from(c.passed())).sum()
+        // Its memtables' cursors are the first ones.
+        let open = self.cursors.iter().flatten().take_while(|c| matches!(c, Cursor::Mem(_)));
+        u64::from(self.passed_before) + open.map(|c| u64::from(c.passed())).sum::<u64>()
     }
 
     /// What the scan read from its sources so far, whatever it gave: the entries it took and
@@ -1539,7 +1612,7 @@ impl Scan {
 
     /// Data blocks the scan passed over by their zone maps so far (FR-039).
     pub fn skipped_blocks(&self) -> u64 {
-        self.skipped
+        u64::from(self.skipped)
     }
 
     /// [`Scan::next`] with the blocks from `r`.
@@ -1586,7 +1659,7 @@ impl Scan {
             if let Some(prune) = prune {
                 let asleep = |j| asleep.contains(&Some(at + 1 + j));
                 if skippable(table, i, prune, older, (asleep, read)) {
-                    *skipped += 1;
+                    *skipped = skipped.saturating_add(1);
                     return Choice::Skip;
                 }
             }
@@ -1671,7 +1744,7 @@ impl Scan {
                 }
                 sift_first(heap, cursors, &mut self.lower);
             }
-            if let Some(j) = self.joining.map(|j| j as usize) {
+            if let Some((j, back)) = self.joining.get() {
                 // A history file a key woke: at its entry, it takes its place among the others.
                 match self.ready_at(j, r, prune) {
                     Err(e) => return ColumnStep::Step(Step::Failed(e)),
@@ -1679,8 +1752,19 @@ impl Scan {
                     Ok(None) => {}
                 }
                 let cursors = self.cursors.as_mut().expect("opened");
-                self.joining = None;
-                if cursors[j].key().is_some() {
+                self.joining = Joining::NONE;
+                // The history file a deletion set apart woke joins only at the key that woke
+                // it. Elsewhere its filter let through a key it does not hold: it is closed
+                // again, and the key asks the files after its own. A history file's cursor is
+                // the one after its file's.
+                let at_key = match (cursors[j].key(), &self.current) {
+                    (Some(k), Some(st)) => entry::split(k).0 == st.key.as_slice(),
+                    (found, _) => found.is_some(),
+                };
+                if back && !at_key {
+                    self.asleep[j - 1] = Some(j);
+                    self.past = j as u32;
+                } else if cursors[j].key().is_some() {
                     let heap = self.heap.as_mut().expect("ordered");
                     heap.push(j);
                     for at in (0..heap.len() / 2).rev() {
@@ -1740,6 +1824,11 @@ impl Scan {
             }
             let read = self.read;
             let cursors = self.cursors.as_mut().expect("opened");
+            // A key the scan starts to decide asked no file yet for a deletion set apart.
+            if self.current.is_none() {
+                self.past = 0;
+            }
+            let past = self.past;
             // The key is copied once, when the scan starts to decide it.
             let st = self.current.get_or_insert_with(|| KeyState {
                 key: entry::split(cursors[i].key().expect("in the heap")).0.to_vec(),
@@ -1751,12 +1840,14 @@ impl Scan {
             // opens it at this key before deciding.
             if ts <= read
                 && st.found.is_none()
-                && let Some(m) = closed_history_over(cursors, &self.asleep, i, &st.key, ts)
+                && let Some(m) =
+                    closed_history_over(cursors, &self.asleep, (i, past as usize), &st.key, ts)
             {
                 let j = self.asleep[m].take().expect("found closed");
                 took_one(Took::HistoryWoken);
                 cursors[j].seek(entry::internal_key(&st.key, read));
-                self.joining = Some(j as u32);
+                debug_assert_eq!(j, m + 1, "a history file's cursor is the one after its file's");
+                self.joining = Joining::of(j, true);
                 continue;
             }
             self.moved = true;
@@ -1773,7 +1864,7 @@ impl Scan {
                 if let Some(j) = self.asleep[i].take() {
                     took_one(Took::HistoryWoken);
                     cursors[j].seek(entry::internal_key(&st.key, read));
-                    self.joining = Some(j as u32);
+                    self.joining = Joining::of(j, false);
                 }
                 continue;
             }
@@ -1822,7 +1913,7 @@ impl Scan {
                 self.asleep[i] = None;
                 took_one(Took::HistoryWoken);
                 cursors[j].seek(entry::internal_key(&st.key, read));
-                self.joining = Some(j as u32);
+                self.joining = Joining::of(j, false);
             }
             if let Err(e) = cursors[i].advance() {
                 return ColumnStep::Step(Step::Failed(e));
@@ -1835,6 +1926,89 @@ impl Scan {
 #[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_history_file_its_filter_woke_without_the_key_goes_back_to_sleep() {
+        // FR-031: every key at 10, the first and the last deleted at 20 and set apart whole by
+        // the compaction, the others written again at 15. The history file spans them all, and
+        // here its filter lets every key through: each key wakes it, finds its cursor past the
+        // key and leaves it closed, so the scan takes no entry of it and it sleeps at the end.
+        use teseladb_types::Nanos;
+        let mut disk = teseladb_raftlog::MemDisk::new();
+        let cfg = crate::LsmConfig { dir: "core-00/lsm".into(), ..crate::LsmConfig::default() };
+        let mut lsm = crate::Lsm::recover(&cfg, &mut disk).expect("recovery").0;
+        let g = teseladb_types::GroupId(1);
+        let at = |physical: u64| Hlc { physical, logical: 0 };
+        let key = |i: u64| format!("k{i:04}").into_bytes();
+        let mut index = 0;
+        for i in 0..100 {
+            index += 1;
+            lsm.put(g, index, &key(i), at(10), b"v").expect("put");
+        }
+        for i in [0, 99] {
+            index += 1;
+            lsm.delete(g, index, &key(i), at(20)).expect("delete");
+        }
+        lsm.flush();
+        lsm.run_io(&mut disk, Nanos::ZERO);
+        let id = lsm.compact_now();
+        assert_eq!(lsm.run_io(&mut disk, Nanos::ZERO).compacted, vec![id]);
+        for i in 1..99 {
+            index += 1;
+            lsm.put(g, index, &key(i), at(15), b"w").expect("put");
+        }
+        let view = lsm.view();
+        let mut scan = view.scan(b"k", b"l", at(30));
+        FILTERS_LET_THROUGH.with(|f| f.set(true));
+        let mut rows = 0;
+        loop {
+            match scan.next(&mut lsm) {
+                Step::Item(item) => {
+                    assert_eq!(item.value.to_vec(), b"w");
+                    rows += 1;
+                }
+                Step::Miss(_) => {
+                    lsm.run_io(&mut disk, Nanos::ZERO);
+                }
+                Step::Done => break,
+                Step::Failed(e) => panic!("the scan failed: {e}"),
+            }
+        }
+        FILTERS_LET_THROUGH.with(|f| f.set(false));
+        assert_eq!(rows, 98);
+        assert!(scan.asleep.iter().any(Option::is_some), "{:?}", scan.asleep);
+        assert_eq!(TOOK.with(|t| t[Took::History as usize].get()), 0);
+        assert_eq!(TOOK.with(|t| t[Took::HistoryWoken as usize].get()), 98);
+    }
+
+    #[test]
+    fn what_a_scan_walked_does_not_go_back_when_it_leaves_a_span() {
+        // FR-049: a scan that goes on at its next span opens its sources again there. What the
+        // cursors of the span it leaves went past stays in what it walked, which whoever drives
+        // the scan subtracts from to measure a step.
+        let mut disk = teseladb_raftlog::MemDisk::new();
+        let cfg = crate::LsmConfig { dir: "core-00/lsm".into(), ..crate::LsmConfig::default() };
+        let mut lsm = crate::Lsm::recover(&cfg, &mut disk).expect("recovery").0;
+        let g = teseladb_types::GroupId(1);
+        let at = |physical: u64| Hlc { physical, logical: 0 };
+        let mut index = 0;
+        for key in [&b"a"[..], b"b", b"c"] {
+            index += 2;
+            lsm.put(g, index - 1, key, at(10), &[crate::DOCUMENT_VALUE, 1]).expect("put");
+            let meta = [key, b"\0m"].concat();
+            lsm.put(g, index, &meta, at(10), &[crate::HISTORY_VALUE, 1]).expect("put");
+        }
+        let view = lsm.view();
+        let mut scan = view.scan(b"a", b"b", at(50));
+        while !matches!(scan.next(&mut lsm), Step::Done) {}
+        // The document of `a` is an entry, and its meta a version the memtable's cursor passed.
+        assert_eq!((scan.walked(), scan.counts().passed), (2, 1));
+        scan.goes_to((b"b".to_vec(), b"d".to_vec()));
+        assert_eq!((scan.walked(), scan.counts().passed), (2, 1), "as it left the span");
+        scan.finished = false;
+        while !matches!(scan.next(&mut lsm), Step::Done) {}
+        assert_eq!((scan.walked(), scan.counts().passed), (6, 3));
+    }
 
     #[test]
     fn a_block_cut_from_a_larger_read_gets_bytes_of_its_own() {
