@@ -86,6 +86,27 @@ pub fn background_age(env: Option<&str>) -> Option<Duration> {
         .map(Duration::from_micros)
 }
 
+/// How long a core's turn hands messages to its logic, and how long it goes on with the work a
+/// turn before left, before it lets the shard run its other tasks: the engine's task quota.
+pub const TURN_QUOTA: Duration = Duration::from_micros(500);
+
+/// The variable a diagnosis run sets to change [`TURN_QUOTA`], in microseconds: a message for a
+/// core, or a client's session on its shard, waits behind the turn the core is in.
+pub const TURN_QUOTA_ENV: &str = "TESELADB_TURN_QUOTA_US";
+
+/// The shortest and the longest turn quota [`TURN_QUOTA_ENV`] may ask for, in microseconds.
+const TURN_QUOTA_BOUNDS_US: (u64, u64) = (50, 10_000);
+
+/// The turn quota from the value of [`TURN_QUOTA_ENV`], if it is a whole number of microseconds
+/// within [`TURN_QUOTA_BOUNDS_US`]; otherwise [`TURN_QUOTA`].
+#[must_use]
+pub fn turn_quota(env: Option<&str>) -> Duration {
+    let (least, most) = TURN_QUOTA_BOUNDS_US;
+    env.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|micros| (least..=most).contains(micros))
+        .map_or(TURN_QUOTA, Duration::from_micros)
+}
+
 /// Whether a core serves a background request in this turn (012 FR-030): with nothing else
 /// waiting, or when the oldest one waited `oldest`, at least the bound `age` of a diagnosis
 /// run ([`BACKGROUND_AGE_ENV`]).
@@ -561,6 +582,15 @@ mod tests {
         assert_eq!(core_shares(Some("0")), None);
         assert_eq!(core_shares(Some("1001")), None);
         assert_eq!(core_shares(Some("x")), None);
+    }
+
+    #[test]
+    fn the_turn_quota_changes_only_for_a_diagnosis_and_within_bounds() {
+        assert_eq!(turn_quota(None), TURN_QUOTA);
+        assert_eq!(turn_quota(Some(" 200 ")), Duration::from_micros(200));
+        assert_eq!(turn_quota(Some("49")), TURN_QUOTA);
+        assert_eq!(turn_quota(Some("10001")), TURN_QUOTA);
+        assert_eq!(turn_quota(Some("x")), TURN_QUOTA);
     }
 
     #[test]
