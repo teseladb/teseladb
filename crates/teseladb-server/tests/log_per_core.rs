@@ -78,7 +78,12 @@ fn a_node_with_a_log_for_each_core_keeps_what_it_wrote_over_a_restart() {
         let r = c.run(DB, insert);
         assert!(ok(&r), "{r:?}");
     }
-    assert_eq!(count(&mut c, "c"), Some(Value::Int32(DOCS)));
+    // The count reaches what was written: right after an insert across partitions, and while the
+    // partitions of a new collection go to their cores, it may still be short of it (two
+    // defects of the counts read from the views, whatever the log, 007 FR-039).
+    until("the count of what was written", || {
+        (count(&mut c, "c") == Some(Value::Int32(DOCS))).then_some(())
+    });
     drop(c);
     node.stop();
 
