@@ -1585,8 +1585,10 @@ pub(crate) fn read_by_id<B: Backend + ?Sized>(
     // A capped collection without that `_id` has no key for it: nothing to read.
     let Some(key) = super::crud::id_doc_key(backend, coll, id)? else { return Ok(Vec::new()) };
     backend.note_plan(super::plan_exec::used_id_index(false));
-    let end = after(&key);
-    Ok(backend.scan(&key, &end, 1, concern)?.into_iter().map(|(_, bytes)| bytes).collect())
+    // A point read of the key (H-013, 010 FR-036), which names its partition in a collection
+    // spread over several (D-186): read as the key's interval, it went to every partition with
+    // a scan that opened every source of its range.
+    Ok(backend.points(std::slice::from_ref(&key), concern)?.into_iter().flatten().collect())
 }
 
 /// A `find` with `$near` or `$nearSphere`: its stages read through the aggregation engine,
