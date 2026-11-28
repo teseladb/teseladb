@@ -439,6 +439,11 @@ impl Lsm {
     /// batch it applies. Writes to the active memtable are seen without it; a new memtable or new
     /// files are not.
     pub fn publish(&self) {
+        // The zones of the memtables first: a scan of another thread that takes the version
+        // finds them at least as new (FR-039).
+        for m in &self.version.memtables {
+            m.publish_zones();
+        }
         self.shared.publish(self.version.clone());
     }
 

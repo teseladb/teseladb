@@ -23,7 +23,8 @@ use teseladb_types::{Bytes, GroupId};
 
 use crate::art::{Art, BYTES_ORDER, Order, Place, WriterCell};
 use crate::entry::{self, Kind, RangeTombstone};
-use crate::mem_zone::MemZones;
+use crate::mem_zone::{MemZones, ZonesSnapshot};
+use crate::shared::Published;
 
 /// The order of the versions' tree: the bytes of [`entry::byte_order`].
 const VERSION_ORDER: Order =
@@ -109,6 +110,13 @@ pub(crate) struct Memtable {
     max_physical: AtomicU64,
     frozen: AtomicBool,
     meta: WriterCell<Meta>,
+    /// Versions that began to come in, counted before each one goes into the tree: a reader that
+    /// finds the count of a snapshot of the zones knows the snapshot covers the whole tree.
+    noted: AtomicU64,
+    /// The count at the last snapshot of the zones: the core's, to publish only what changed.
+    zones_at: AtomicU64,
+    /// The zones as the core last published them, for the scans of other threads (FR-039).
+    zones_published: Published<ZonesSnapshot>,
 }
 
 impl std::fmt::Debug for Memtable {
@@ -177,6 +185,9 @@ impl Default for Memtable {
             max_physical: AtomicU64::new(0),
             frozen: AtomicBool::new(false),
             meta: WriterCell::new(Meta::default()),
+            noted: AtomicU64::new(0),
+            zones_at: AtomicU64::new(0),
+            zones_published: Published::new(std::sync::Arc::default()),
         }
     }
 }
@@ -269,6 +280,9 @@ impl Memtable {
         let ts = entry::split(&ikey).1;
         let value_len = slot.value.len();
         let ikey = ikey.into_boxed_slice();
+        // Counted before it is in the tree: no reader takes a snapshot of the zones for the
+        // whole tree once this version may be in it.
+        self.noted.fetch_add(1, Ordering::Release);
         self.meta.with(|m| {
             // The time first: a reader that finds the version also finds the memtable may hold
             // it. And its collection's zones, which a scan asks before it reads the tree.
@@ -284,6 +298,31 @@ impl Memtable {
     /// `may_match` accepts, by the summary of that collection (the core's).
     pub(crate) fn may_match(&self, prefix: &[u8], may_match: &dyn Fn(&dyn Zones) -> bool) -> bool {
         self.meta.with(|m| m.zones.may_match(prefix, may_match))
+    }
+
+    /// Publishes its collections' zones as they are now for the scans of other threads
+    /// (FR-039); the core calls it after each batch it applies, and nothing is published when no
+    /// version came since the last time.
+    pub(crate) fn publish_zones(&self) {
+        let noted = self.noted.load(Ordering::Acquire);
+        if self.zones_at.load(Ordering::Relaxed) == noted {
+            return;
+        }
+        let snapshot = self.meta.with(|m| m.zones.snapshot(noted));
+        self.zones_published.store(std::sync::Arc::new(snapshot));
+        self.zones_at.store(noted, Ordering::Relaxed);
+    }
+
+    /// As [`Memtable::may_match`], for a scan of another thread: by the zones the core
+    /// published, when they cover every version that came; a memtable with a version they do
+    /// not cover may hold a match.
+    pub(crate) fn may_match_published(
+        &self,
+        prefix: &[u8],
+        may_match: &dyn Fn(&dyn Zones) -> bool,
+    ) -> bool {
+        let zones = self.zones_published.load();
+        zones.noted() != self.noted.load(Ordering::Acquire) || zones.may_match(prefix, may_match)
     }
 
     /// Whether it holds a version of a logical key in `[lo, hi)`.
