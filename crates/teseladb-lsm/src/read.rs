@@ -943,6 +943,7 @@ impl View {
             joining: Joining::NONE,
             tombstones: Vec::new(),
             current: None,
+            spare: Vec::new(),
             ready: None,
             finished: false,
             skipped: 0,
@@ -1160,6 +1161,10 @@ pub struct Scan {
     joining: Joining,
     tombstones: Vec<RangeTombstone>,
     current: Option<KeyState>,
+    /// The bytes of a key the scan gave and its reader handed back ([`Scan::recycle`]), or of
+    /// one it decided and gave nothing for: the next key it decides is copied there, with no
+    /// allocation.
+    spare: Vec<u8>,
     /// A decided item whose value is still in its value file (FR-034); boxed, since few scans
     /// hold one and every scan carries the field.
     ready: Option<Box<(Item, Box<Deferred>)>>,
@@ -1531,12 +1536,26 @@ impl Scan {
         self.tombstones.clear();
     }
 
+    /// Hands back the key of an item the scan gave, when its reader keeps nothing of it: the
+    /// scan copies the next key it decides into those bytes. A scan gave a key in a fresh
+    /// allocation for each document, a fifth of the time of a walk of one file (bench
+    /// `scan_merge`, 009 FR-024).
+    pub fn recycle(&mut self, key: Vec<u8>) {
+        if self.spare.capacity() < key.capacity() {
+            self.spare = key;
+        }
+    }
+
     /// The decided key's item, if it shows: ready, or waiting for its value (FR-034).
     fn emit(&mut self, st: KeyState) -> Option<Item> {
-        let f = st.found?;
+        let Some(f) = st.found else {
+            self.recycle(st.key);
+            return None;
+        };
         if f.kind == Kind::Delete
             || self.tombstones.iter().any(|t| t.hides(&st.key, f.ts, self.read))
         {
+            self.recycle(st.key);
             return None;
         }
         let item = Item { key: st.key, ts: f.ts, kind: f.kind, value: f.value };
@@ -1858,12 +1877,17 @@ impl Scan {
                 self.past = 0;
             }
             let past = self.past;
-            // The key is copied once, when the scan starts to decide it.
-            let st = self.current.get_or_insert_with(|| KeyState {
-                key: entry::split(cursors[i].key().expect("in the heap")).0.to_vec(),
-                retracted: Vec::new(),
-                found: None,
-            });
+            // The key is copied once, when the scan starts to decide it, into the bytes of a
+            // key handed back if there is one.
+            let st = match &mut self.current {
+                Some(st) => st,
+                none => {
+                    let mut key = std::mem::take(&mut self.spare);
+                    key.clear();
+                    key.extend_from_slice(entry::split(cursors[i].key().expect("in the heap")).0);
+                    none.insert(KeyState { key, retracted: Vec::new(), found: None })
+                }
+            };
             // A version below the highest mark of an older file whose history file is closed:
             // that file may have sent a newer deletion of the key there (FR-031), so the scan
             // opens it at this key before deciding.

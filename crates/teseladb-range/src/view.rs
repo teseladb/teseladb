@@ -595,7 +595,7 @@ impl RangeView {
         let ts = self.applied_for((start, end), (part.docs, begun), now, concern)?;
         let view = self.lsm.view_cached(cache);
         let mut scan = match part.backward {
-            false => Either::Forward(view.scan(start, end, ts)),
+            false => Either::Forward(Box::new(view.scan(start, end, ts))),
             true => Either::Backward(view.scan_back(start, end, ts)),
         };
         let mut rows: Vec<crate::push::Row> = Vec::new();
@@ -1101,7 +1101,8 @@ impl RangeView {
 
 /// A scan of the shared LSM in either direction.
 enum Either {
-    Forward(SharedScan),
+    /// Boxed: a scan in key order is more than twice a backward one.
+    Forward(Box<SharedScan>),
     Backward(SharedBackScan),
 }
 
