@@ -38,6 +38,90 @@ pub fn stall_notify_ms(env: Option<&str>) -> u32 {
     env.and_then(|v| v.trim().parse::<u32>().ok()).filter(|&ms| ms >= 1).unwrap_or(STALL_NOTIFY_MS)
 }
 
+/// The environment variable that raises the stall detector's reports a minute, for a diagnosis
+/// run. The engine writes five a minute for each shard, which over a run is a sample of its
+/// stalls; with a high number the run lists every stall over the threshold
+/// ([`STALL_NOTIFY_ENV`]). Not an option of the node.
+pub const STALL_REPORTS_ENV: &str = "TESELADB_STALL_REPORTS_PER_MINUTE";
+
+/// The stall detector's reports a minute from the value of [`STALL_REPORTS_ENV`], if it is a
+/// whole number of at least 1; otherwise the engine's own.
+#[must_use]
+pub fn stall_reports_per_minute(env: Option<&str>) -> Option<u32> {
+    env.and_then(|v| v.trim().parse::<u32>().ok()).filter(|&reports| reports >= 1)
+}
+
+/// The variable a diagnosis run sets to give the cores' loops a scheduling group of their own
+/// with that many shares, apart from the clients' sessions. Unset, the loops and the sessions
+/// share the engine's default group, and a core's turn waits its place in that group's queue
+/// behind the sessions' tasks.
+pub const CORE_SHARES_ENV: &str = "TESELADB_CORE_SHARES";
+
+/// The fewest and the most shares [`CORE_SHARES_ENV`] may ask for: the engine's own bounds.
+const CORE_SHARES_BOUNDS: (u16, u16) = (1, 1000);
+
+/// The shares of the cores' own scheduling group from the value of [`CORE_SHARES_ENV`], if it
+/// is a whole number within the engine's bounds; otherwise none, and the cores' loops run in
+/// the default group.
+#[must_use]
+pub fn core_shares(env: Option<&str>) -> Option<u16> {
+    let (least, most) = CORE_SHARES_BOUNDS;
+    env.and_then(|v| v.trim().parse::<u16>().ok()).filter(|shares| (least..=most).contains(shares))
+}
+
+/// The variable a diagnosis run sets to bound the wait of a background request (012 FR-030), in
+/// microseconds: one that waited that long runs in the turn although messages wait in the
+/// core's mailbox. Unset, a background request runs only with the mailbox empty.
+pub const BACKGROUND_AGE_ENV: &str = "TESELADB_BACKGROUND_AGE_US";
+
+/// The longest wait [`BACKGROUND_AGE_ENV`] may ask for, in microseconds.
+const BACKGROUND_AGE_MOST_US: u64 = 1_000_000;
+
+/// The bound of a background request's wait from the value of [`BACKGROUND_AGE_ENV`], if it is
+/// a whole number of microseconds from 1 to [`BACKGROUND_AGE_MOST_US`]; otherwise none.
+#[must_use]
+pub fn background_age(env: Option<&str>) -> Option<Duration> {
+    env.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|micros| (1..=BACKGROUND_AGE_MOST_US).contains(micros))
+        .map(Duration::from_micros)
+}
+
+/// How long a core's turn hands messages to its logic, and how long it goes on with the work a
+/// turn before left, before it lets the shard run its other tasks: the engine's task quota.
+pub const TURN_QUOTA: Duration = Duration::from_micros(500);
+
+/// The variable a diagnosis run sets to change [`TURN_QUOTA`], in microseconds: a message for a
+/// core, or a client's session on its shard, waits behind the turn the core is in.
+pub const TURN_QUOTA_ENV: &str = "TESELADB_TURN_QUOTA_US";
+
+/// The shortest and the longest turn quota [`TURN_QUOTA_ENV`] may ask for, in microseconds.
+const TURN_QUOTA_BOUNDS_US: (u64, u64) = (50, 10_000);
+
+/// The turn quota from the value of [`TURN_QUOTA_ENV`], if it is a whole number of microseconds
+/// within [`TURN_QUOTA_BOUNDS_US`]; otherwise [`TURN_QUOTA`].
+#[must_use]
+pub fn turn_quota(env: Option<&str>) -> Duration {
+    let (least, most) = TURN_QUOTA_BOUNDS_US;
+    env.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|micros| (least..=most).contains(micros))
+        .map_or(TURN_QUOTA, Duration::from_micros)
+}
+
+/// Whether a core serves a background request in this turn (012 FR-030): with nothing else
+/// waiting, or when the oldest one waited `oldest`, at least the bound `age` of a diagnosis
+/// run ([`BACKGROUND_AGE_ENV`]).
+#[must_use]
+pub fn serves_background(others_wait: bool, oldest: Duration, age: Option<Duration>) -> bool {
+    !others_wait || age.is_some_and(|age| oldest >= age)
+}
+
+/// The engine's option for `reports` stall reports a minute; none leaves the engine's own.
+fn stall_report_args(reports: Option<u32>) -> Vec<String> {
+    reports
+        .map(|n| vec!["--blocked-reactor-reports-per-minute".to_owned(), n.to_string()])
+        .unwrap_or_default()
+}
+
 /// How long an idle shard polls before it sleeps, without `--idle-poll-us`: not at all. The
 /// engine's own default, 2 ms on a virtual machine, kept every idle shard of a loaded node on its
 /// CPU: on a host shared with other work (one-node load, 17-11-2026, three pairs) a node without
@@ -202,6 +286,8 @@ impl EngineConfig {
             .idle_poll_us
             .unwrap_or_else(|| idle_poll_us(std::env::var(IDLE_POLL_ENV).ok().as_deref()));
         a.extend(["--idle-poll-time-us".to_owned(), idle_poll.to_string()]);
+        let reports = std::env::var(STALL_REPORTS_ENV).ok();
+        a.extend(stall_report_args(stall_reports_per_minute(reports.as_deref())));
         a.extend([
             "--network-stack".to_owned(),
             "posix".to_owned(),
@@ -472,6 +558,55 @@ mod tests {
         // Nothing below 1 ms, and a value that is no number leaves the default.
         assert_eq!(stall_notify_ms(Some("0")), STALL_NOTIFY_MS);
         assert_eq!(stall_notify_ms(Some("x")), STALL_NOTIFY_MS);
+    }
+
+    #[test]
+    fn the_stall_reports_a_minute_rise_only_for_a_diagnosis() {
+        assert_eq!(stall_reports_per_minute(None), None);
+        assert_eq!(stall_reports_per_minute(Some(" 600 ")), Some(600));
+        // Nothing below one report, and a value that is no number leaves the engine's own.
+        assert_eq!(stall_reports_per_minute(Some("0")), None);
+        assert_eq!(stall_reports_per_minute(Some("x")), None);
+        assert_eq!(stall_report_args(None), Vec::<String>::new());
+        assert_eq!(
+            pair(&stall_report_args(Some(600)), "--blocked-reactor-reports-per-minute").as_deref(),
+            Some("600")
+        );
+    }
+
+    #[test]
+    fn the_cores_get_their_own_group_only_for_a_diagnosis_and_within_the_engines_bounds() {
+        assert_eq!(core_shares(None), None);
+        assert_eq!(core_shares(Some(" 400 ")), Some(400));
+        assert_eq!(core_shares(Some("1000")), Some(1000));
+        assert_eq!(core_shares(Some("0")), None);
+        assert_eq!(core_shares(Some("1001")), None);
+        assert_eq!(core_shares(Some("x")), None);
+    }
+
+    #[test]
+    fn the_turn_quota_changes_only_for_a_diagnosis_and_within_bounds() {
+        assert_eq!(turn_quota(None), TURN_QUOTA);
+        assert_eq!(turn_quota(Some(" 200 ")), Duration::from_micros(200));
+        assert_eq!(turn_quota(Some("49")), TURN_QUOTA);
+        assert_eq!(turn_quota(Some("10001")), TURN_QUOTA);
+        assert_eq!(turn_quota(Some("x")), TURN_QUOTA);
+    }
+
+    #[test]
+    fn a_background_request_runs_with_nothing_waiting_or_past_the_bound_of_a_diagnosis() {
+        let ms = Duration::from_millis;
+        assert_eq!(background_age(None), None);
+        assert_eq!(background_age(Some("1000")), Some(ms(1)));
+        assert_eq!(background_age(Some("0")), None);
+        assert_eq!(background_age(Some("1000001")), None);
+        // As always without the bound: only with nothing else waiting.
+        assert!(serves_background(false, ms(0), None));
+        assert!(!serves_background(true, ms(900), None));
+        // With it, the one that waited the bound runs although messages wait.
+        assert!(!serves_background(true, ms(0), Some(ms(1))));
+        assert!(serves_background(true, ms(1), Some(ms(1))));
+        assert!(serves_background(false, ms(0), Some(ms(1))));
     }
 
     #[test]

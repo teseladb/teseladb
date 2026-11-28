@@ -10,7 +10,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use common::{open, small, ts};
-use teseladb_lsm::Step;
+use teseladb_lsm::{LsmConfig, Step};
 use teseladb_raftlog::MemDisk;
 use teseladb_types::{GroupId, Nanos};
 
@@ -85,7 +85,9 @@ fn counted_scan(
 
 #[test]
 fn a_scan_over_cached_blocks_allocates_at_most_once_per_version() {
-    let cfg = small();
+    // Room in the cache for every block of the megabyte written: with less, the second scan
+    // read a third of them from the disk again, and what it allocated was their unpacking.
+    let cfg = LsmConfig { cache_bytes: 4 << 20, ..small() };
     let mut disk = MemDisk::new();
     let mut lsm = open(&cfg, &mut disk);
     for i in 0..KEYS {
@@ -100,7 +102,9 @@ fn a_scan_over_cached_blocks_allocates_at_most_once_per_version() {
     lsm.run_io(&mut disk, Nanos::ZERO);
     // The first scan brings the blocks into the cache; the second one is counted.
     let first = counted_scan(&mut lsm, &mut disk, ts(20, 0));
+    let read = lsm.metrics().cache_misses_total;
     let (items, bytes, made) = counted_scan(&mut lsm, &mut disk, ts(20, 0));
+    assert_eq!(lsm.metrics().cache_misses_total, read, "the second scan read from the disk");
     assert_eq!((items, bytes), (first.0, first.1));
     assert_eq!(items, u64::from(KEYS));
     let per = made as f64 / items as f64;

@@ -90,10 +90,6 @@ impl TurnParts {
 
 /// How soon a core tries again to queue WAL operations for the device log when its queue was full.
 const LOG_QUEUE_RETRY: Nanos = Nanos::from_millis(1);
-/// How long a turn hands messages to the logic before it lets the shard run its other tasks, once
-/// the engine asks for preemption: the engine's task quota (`--task-quota-ms`). The quota the turn
-/// finds used up may have gone to the tasks before it, so the turn's own time counts.
-const TURN_QUOTA: Duration = Duration::from_micros(500);
 /// Longest wait between two looks at a stopping core's disk, so that an executor that died
 /// while the core waits for it is noticed.
 const STOP_SETTLE_POLL: Duration = Duration::from_millis(10);
@@ -149,6 +145,15 @@ pub(crate) struct Driver<L: CoreLogic, X: CoreDisk> {
     timer: Pin<Box<Timer>>,
     /// Where the timer is armed, in the core's clock.
     armed: Option<Nanos>,
+    /// The bound of a background request's wait in a diagnosis run
+    /// ([`super::options::BACKGROUND_AGE_ENV`]).
+    background_age: Option<Duration>,
+    /// How long a turn hands messages to the logic before it lets the shard run its other
+    /// tasks, once the engine asks for preemption, and how long it goes on with the work a turn
+    /// before left: the engine's task quota (`--task-quota-ms`) unless a diagnosis run changes
+    /// it ([`super::options::TURN_QUOTA_ENV`]). The quota the turn finds used up may have gone
+    /// to the tasks before it, so the turn's own time counts.
+    turn_quota: Duration,
 }
 
 impl<L: CoreLogic, X: CoreDisk> Driver<L, X> {
@@ -194,6 +199,12 @@ impl<L: CoreLogic, X: CoreDisk> Driver<L, X> {
             file_reads: Rc::default(),
             timer,
             armed: None,
+            background_age: super::options::background_age(
+                std::env::var(super::options::BACKGROUND_AGE_ENV).ok().as_deref(),
+            ),
+            turn_quota: super::options::turn_quota(
+                std::env::var(super::options::TURN_QUOTA_ENV).ok().as_deref(),
+            ),
         }
     }
 
@@ -327,7 +338,7 @@ impl<L: CoreLogic, X: CoreDisk> Driver<L, X> {
         let from = Instant::now();
         while self.logic.runnable() {
             self.logic.resume(self.now(), wall_ms());
-            if need_preempt() || !self.inbox.is_empty() || from.elapsed() >= TURN_QUOTA {
+            if need_preempt() || !self.inbox.is_empty() || from.elapsed() >= self.turn_quota {
                 break;
             }
         }
@@ -367,7 +378,7 @@ impl<L: CoreLogic, X: CoreDisk> Driver<L, X> {
             self.on_input(queued, input);
             // The quota may have gone to the tasks before the turn: the turn's own messages
             // count. A stopping core takes all, as its last turn.
-            if need_preempt() && from.elapsed() >= TURN_QUOTA && !self.stopped {
+            if need_preempt() && from.elapsed() >= self.turn_quota && !self.stopped {
                 break;
             }
         }
@@ -398,9 +409,12 @@ impl<L: CoreLogic, X: CoreDisk> Driver<L, X> {
         }
     }
 
-    /// Runs one background request if nothing new waits (012 FR-030).
+    /// Runs one background request if nothing new waits (012 FR-030), or if the oldest one
+    /// waited the bound of a diagnosis run.
     fn run_background(&mut self) {
-        if self.background.is_empty() || !self.inbox.is_empty() || !self.inputs.is_empty() {
+        let Some((oldest, _)) = self.background.front() else { return };
+        let others_wait = !self.inbox.is_empty() || !self.inputs.is_empty();
+        if !super::options::serves_background(others_wait, oldest.elapsed(), self.background_age) {
             return;
         }
         let (queued, m) = self.background.pop_front().expect("a background request");

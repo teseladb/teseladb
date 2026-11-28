@@ -54,7 +54,11 @@ fn every_metric_follows_what_happened() {
         (flushed + compacted.level_written_total[1]) as f64 / compacted.user_bytes_total as f64,
         compacted.write_amp
     );
-    // A point read searches one file; the second read of the same block finds it cached.
+    // A point read searches one file; the second read of the same block finds it cached. The
+    // LSM opens again first: the compaction left the blocks it wrote in the cache (FR-048), and
+    // a first read from the disk is what this counts.
+    drop(lsm);
+    let mut lsm = open(&cfg, &mut disk);
     let v = lsm.view();
     get(&mut lsm, &mut disk, &v, b"a", ts(9, 0)).unwrap();
     get(&mut lsm, &mut disk, &v, b"a", ts(9, 0)).unwrap();

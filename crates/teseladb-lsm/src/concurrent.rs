@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use teseladb_keys::Hlc;
 use teseladb_types::Bytes;
 
-use crate::cache::BlockCache;
+use crate::cache::{BlockCache, WRITTEN_SLOT};
 use crate::columnar::ColumnStep;
 use crate::error::LsmError;
 use crate::read::{self, Blocks, Fetch, Found, Item, Lookup, ReadToken, Scan, Step, corrupt};
@@ -217,6 +217,12 @@ impl SharedLsm {
         }
     }
 
+    /// Drops slot `slot` of `file` from the shared cache: a block as its writer left it, once a
+    /// reader made it ready (FR-048).
+    pub(crate) fn drop_slot(&self, file: u64, slot: u32) {
+        self.inner.shard(file, slot as usize).with_waiting(|c| c.drop_blocks(file, [slot]));
+    }
+
     /// The core's lookup of block `block` of `file`: `None` when it is not cached, or when a
     /// reader holds its shard, which the core then takes as a miss rather than wait.
     pub(crate) fn cached(&self, file: u64, block: u32) -> Option<Bytes> {
@@ -300,6 +306,9 @@ impl Source<'_> {
         if let Some(Some(payload)) = cached {
             return Some(payload);
         }
+        if let Some(payload) = self.unpack_written(table, slot) {
+            return Some(payload);
+        }
         if self.need.is_none() {
             let (offset, len) = table.pages(slot);
             self.need = Some(BlockNeed {
@@ -311,6 +320,23 @@ impl Source<'_> {
             });
         }
         None
+    }
+}
+
+impl Source<'_> {
+    /// The payload of slot `slot` of `table` from the block its file's writer left in the shared
+    /// cache (FR-048): unpacked by this reader, and kept ready for the next ones in place of
+    /// what the writer left. `None` when the cache has no such block, when another thread holds
+    /// its shard, and for a block that does not check, which the read of the disk then reports.
+    fn unpack_written(&self, table: &Arc<Table>, slot: usize) -> Option<Bytes> {
+        let block = u32::try_from(slot).ok().filter(|b| *b < WRITTEN_SLOT)?;
+        let (file, at) = (table.number, WRITTEN_SLOT + block);
+        let written =
+            self.inner.shard(file, at as usize).try_with(|c| c.get(file, at)).flatten()?;
+        let payload = table.unpacked(written).ok()?;
+        self.inner.shard(file, slot).with_waiting(|c| c.insert(file, block, payload.clone()));
+        self.inner.shard(file, at as usize).with_waiting(|c| c.drop_blocks(file, [at]));
+        Some(payload)
     }
 }
 

@@ -35,7 +35,11 @@ impl Lsm {
                 let numbers = (self.alloc_file(), self.alloc_file(), self.alloc_file());
                 self.flush_job = Some(FlushJob::new(&self.cfg, mem, numbers, self.next_file));
             }
-            match self.flush_job.as_mut().expect("started").next(&mut self.manifest) {
+            let job = self.flush_job.as_mut().expect("started");
+            let next = job.next(&mut self.manifest);
+            let written = job.take_written();
+            self.keep_written(written);
+            match next {
                 Next::Op(op) => return Polled::Op(op),
                 Next::More => return Polled::More,
                 Next::Done(o) => {
@@ -110,6 +114,11 @@ impl Lsm {
                     }
                 }
             };
+            let written = match self.bg_job.as_mut() {
+                Some(Job::Compact(c)) => c.take_written(),
+                _ => Vec::new(),
+            };
+            self.keep_written(written);
             match next {
                 Next::Op(op) => return Polled::Op(op),
                 Next::More => return Polled::More,
@@ -118,6 +127,14 @@ impl Lsm {
                     self.install(*o);
                 }
             }
+        }
+    }
+
+    /// Leaves in the block cache the data blocks a flush or a compaction just wrote, as they
+    /// wrote them (FR-048): the first read of each then asks the disk for nothing.
+    fn keep_written(&mut self, written: Vec<crate::jobs::Written>) {
+        for (file, block, payload) in written {
+            self.reader.keep_written(file, block, payload);
         }
     }
 

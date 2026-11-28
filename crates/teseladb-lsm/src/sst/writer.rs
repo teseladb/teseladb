@@ -135,6 +135,12 @@ pub(crate) struct TableWriter {
     columns: Option<ColumnWriter>,
     /// What [`TableWriter::prepare`] did of the end of the file.
     ending: Option<Ending>,
+    /// The data blocks written since [`TableWriter::take_written`], each with its number in the
+    /// file and as it was before compression, when the file keeps them for the block cache
+    /// (FR-048, [`TableWriter::keeping_blocks`]).
+    written: Option<Vec<(u32, Bytes)>>,
+    /// The data blocks written so far.
+    blocks: u32,
 }
 
 impl TableWriter {
@@ -168,7 +174,31 @@ impl TableWriter {
             packer: Some(Packer::default()),
             columns: Some(ColumnWriter::default()),
             ending: None,
+            written: None,
+            blocks: 0,
         }
+    }
+
+    /// The writer keeping each data block it writes, as it was before compression, for whoever
+    /// writes the file to leave it in the block cache (FR-048).
+    pub(crate) fn keeping_blocks(self) -> TableWriter {
+        TableWriter { written: Some(Vec::new()), ..self }
+    }
+
+    /// The data blocks written since the last call, each with its number in the file; none
+    /// unless the writer keeps them ([`TableWriter::keeping_blocks`]).
+    pub(crate) fn take_written(&mut self) -> Vec<(u32, Bytes)> {
+        self.written.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// Ends the open data block, as the end of the file would, and gives the blocks written
+    /// since the last take: the last ones of the file, before [`TableWriter::finish`] takes the
+    /// writer.
+    pub(crate) fn last_written(&mut self) -> Vec<(u32, Bytes)> {
+        if self.written.is_some() && self.ending.is_none() && !self.data.is_empty() {
+            self.flush_block();
+        }
+        self.take_written()
     }
 
     /// The writer storing every document whole, as files were written before 003 FR-024.
@@ -259,6 +289,17 @@ impl TableWriter {
         self.stats.codes[usize::from(framed[framed.len() - TRAILER])] += 1;
         self.stats.raw += payload.len() as u64;
         self.stats.stored += framed.len() as u64;
+        let block = self.blocks;
+        self.blocks += 1;
+        if let Some(kept) = &mut self.written {
+            // The block itself, not a copy: nothing below reads it again. A buffer that grew
+            // well past its block is cut to it, since the cache counts the block's bytes.
+            let mut payload = payload;
+            if payload.capacity() > payload.len() + payload.len() / 4 {
+                payload.shrink_to_fit();
+            }
+            kept.push((block, Bytes::from_vec(payload)));
+        }
         let mut handle = Vec::new();
         put_varint(&mut handle, offset);
         put_varint(&mut handle, framed.len() as u64);

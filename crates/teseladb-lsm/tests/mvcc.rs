@@ -714,6 +714,10 @@ fn a_scan_passes_the_old_versions_of_a_key_however_many_a_file_has() {
     }
     lsm.flush();
     lsm.run_io(&mut disk, Nanos::ZERO);
+    // The LSM opens again: the flush left the blocks it wrote in the cache (FR-048), and what
+    // this counts is the blocks the scan asks the disk for.
+    drop(lsm);
+    let mut lsm = open(&cfg, &mut disk);
     let v = lsm.view();
     // The blocks are read as the scan needs them: it waits for some of them on its way.
     let mut misses = 0;

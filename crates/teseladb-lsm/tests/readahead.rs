@@ -90,6 +90,52 @@ fn a_scan_in_order_reads_the_blocks_ahead_in_few_disk_reads() {
     assert_eq!(lsm.metrics().cache_misses_total, reads);
 }
 
+/// The blocks a read takes along are checked and unpacked as the scan comes to each one, not
+/// all of them when the read comes back: a read of 256 KiB holds 64 blocks, and unpacking them
+/// in the core's turn that took the read held the core for milliseconds (002 run v022: 1,978
+/// turns of more than 1 ms in the read completions, and its one stall report, 90 ms).
+#[test]
+fn the_blocks_read_ahead_are_unpacked_as_the_scan_comes_to_them() {
+    let cfg = config();
+    let mut disk = written(&cfg);
+    let mut lsm = open(&cfg, &mut disk);
+    let cached = |lsm: &teseladb_lsm::Lsm| {
+        let m = lsm.metrics();
+        (m.cache_misses_total, m.cache_bytes + m.shared_cache_bytes)
+    };
+    let v = lsm.view();
+    let mut s = v.scan(b"k", b"l", ts(20, 0));
+    let (mut reads, mut bytes) = cached(&lsm);
+    // The most the cache grew between the last row before a disk read and the first after it.
+    let mut most = 0;
+    let mut rows = 0u64;
+    loop {
+        match s.next(&mut lsm) {
+            Step::Item(_) => {
+                rows += 1;
+                let (now_reads, now_bytes) = cached(&lsm);
+                if now_reads > reads {
+                    most = most.max(now_bytes.saturating_sub(bytes));
+                }
+                (reads, bytes) = (now_reads, now_bytes);
+            }
+            Step::Miss(_) => {
+                lsm.run_io(&mut disk, Nanos::ZERO);
+            }
+            Step::Done => break,
+            Step::Failed(e) => panic!("{e}"),
+        }
+    }
+    assert_eq!(rows, KEYS);
+    // A row after a read needs the block it is in, and the one before it may end there: two
+    // blocks of 4 KiB and their keys, where the largest read brought 64.
+    assert!(most <= 3 * 4096, "the cache grew by {most} bytes at one read");
+    // Every block came in all the same: a second scan reads nothing from the disk.
+    let again = scan(&mut lsm, &mut disk, &v, b"k", b"l", ts(20, 0));
+    assert_eq!(again.len() as u64, KEYS);
+    assert_eq!(lsm.metrics().cache_misses_total, reads);
+}
+
 #[test]
 fn a_point_read_reads_its_block_alone() {
     let cfg = config();

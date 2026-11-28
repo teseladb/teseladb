@@ -33,8 +33,8 @@ use crate::gc::{self, Candidate, GcTable};
 use crate::ingest::FileRef;
 use crate::jobs::END_STEP;
 use crate::jobs::{
-    ManifestFile, Next, Outcome, STEP_BYTES, ValueSink, attach_values, file_metas, write_at,
-    write_end,
+    ManifestFile, Next, Outcome, STEP_BYTES, ValueSink, Written, attach_values, file_metas,
+    write_at, write_end,
 };
 use crate::manifest::Edit;
 use crate::range_tombstone;
@@ -494,6 +494,8 @@ pub(crate) struct CompactJob {
     out: Option<Output>,
     /// The files whose ends are being prepared, oldest first.
     closing: VecDeque<Closing>,
+    /// The last blocks of the outputs that ended, kept for the block cache (FR-048).
+    last_written: Vec<Written>,
     finished: Vec<Table>,
     started: bool,
     queued: VecDeque<IoOp>,
@@ -511,6 +513,9 @@ pub(crate) struct CompactJob {
     codec: crate::config::Codec,
     /// Whether its outputs pack documents (003 FR-024).
     pack: bool,
+    /// Whether its outputs keep the blocks they write for the block cache
+    /// ([`LsmConfig::keep_written`]).
+    keeps: bool,
     /// What it learns of the collections it writes, with [`Codec::ZstdDict`](crate::Codec).
     training: Option<Training>,
     /// The bytes written per collection since its dictionary, after its edit.
@@ -568,6 +573,7 @@ impl CompactJob {
             split: Split::default(),
             out: None,
             closing: VecDeque::new(),
+            last_written: Vec::new(),
             finished: Vec::new(),
             started: false,
             queued: VecDeque::new(),
@@ -582,6 +588,7 @@ impl CompactJob {
             block_bytes: cfg.block_bytes,
             codec: cfg.codec,
             pack: cfg.pack_documents,
+            keeps: cfg.keep_written,
             training: None,
             dict_written: None,
             encryption: cfg.encryption.clone(),
@@ -691,6 +698,26 @@ impl CompactJob {
         }
     }
 
+    /// `w` keeping the data blocks it writes for the block cache (FR-048), unless the job is an
+    /// export, whose files this LSM does not read.
+    fn kept(&self, w: TableWriter) -> TableWriter {
+        crate::jobs::keeping(w, self.keeps && self.export.is_none())
+    }
+
+    /// The data blocks its outputs and their value files wrote since the last call, for the
+    /// block cache (FR-048): the first read of each then asks the disk for nothing. None for an
+    /// export.
+    pub(crate) fn take_written(&mut self) -> Vec<Written> {
+        let mut out = std::mem::take(&mut self.last_written);
+        let outputs = self.out.iter_mut().chain(self.closing.iter_mut().map(|c| &mut c.out));
+        for o in outputs {
+            let number = o.number;
+            out.extend(o.writer.take_written().into_iter().map(|(b, p)| (number, b, p)));
+            out.extend(o.values.take_written());
+        }
+        out
+    }
+
     /// A writer for the value file of an output: no dictionary, a new data key when the files
     /// are encrypted.
     fn values_writer(&self) -> TableWriter {
@@ -722,7 +749,7 @@ impl CompactJob {
             prealloc: 0,
         });
         let values = ValueSink::new(self.separation);
-        let (writer, known) = (self.writer(), BTreeMap::new());
+        let (writer, known) = (self.kept(self.writer()), BTreeMap::new());
         self.out = Some(Output { number, writer, history: None, values, known, lo });
     }
 
@@ -749,7 +776,11 @@ impl CompactJob {
         {
             return false;
         }
-        let Closing { out: o, pieces } = self.closing.pop_front().expect("checked above");
+        let Closing { out: mut o, pieces } = self.closing.pop_front().expect("checked above");
+        // Its last blocks, before its writer goes with the end of the file (FR-048).
+        let number = o.number;
+        self.last_written.extend(o.writer.last_written().into_iter().map(|(b, p)| (number, b, p)));
+        self.last_written.extend(o.values.take_written());
         let find = |n| o.known.get(&n).expect("a value file the output refers to").clone();
         let numbers = o.writer.value_numbers();
         let (chunks, mut table) =
@@ -859,7 +890,7 @@ impl CompactJob {
             if goes_apart && self.out.as_ref().is_some_and(|o| !o.values.started()) {
                 let number = *next_file;
                 *next_file += 1;
-                let w = self.values_writer();
+                let w = self.kept(self.values_writer());
                 let o = self.out.as_mut().expect("started above");
                 o.values.start(number, w, &self.dir, &mut self.queued);
             }

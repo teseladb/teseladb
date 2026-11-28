@@ -78,6 +78,10 @@ pub struct LsmConfig {
     /// Whether the data files store the documents of a shape of theirs packed (003 FR-024);
     /// `false` writes them whole, as the files written before.
     pub pack_documents: bool,
+    /// Whether a flush and a compaction leave the data blocks they write in the block cache
+    /// (FR-048), so that the first read of each asks the disk for nothing; `false` leaves the
+    /// cache to the reads alone.
+    pub keep_written: bool,
 }
 
 /// Default size of a dictionary: zstd's own default for trained dictionaries.
@@ -113,6 +117,7 @@ impl Default for LsmConfig {
             encryption: None,
             value_separation_bytes: VALUE_SEPARATION_BYTES,
             pack_documents: true,
+            keep_written: true,
         }
     }
 }
@@ -140,6 +145,11 @@ pub const L0_DOWN: usize = 3;
 /// p42: 3.92 entries for each item a scan gave). Not an option of the node.
 pub const L0_TRIGGER_ENV: &str = "TESELADB_L0_TRIGGER";
 
+/// The environment variable that turns [`LsmConfig::keep_written`] off, with the value `off`,
+/// for a diagnosis run that measures what the blocks kept at their writing save. Not an option
+/// of the node.
+pub const KEEP_WRITTEN_ENV: &str = "TESELADB_KEEP_WRITTEN";
+
 /// The environment variable that sets [`LsmConfig::l0_down`] for a diagnosis run: tiers of level
 /// 0 are each one more source for every scan (002 runs p42-p43). Not an option of the node.
 pub const L0_DOWN_ENV: &str = "TESELADB_L0_DOWN";
@@ -157,6 +167,16 @@ impl LsmConfig {
         let wanted = env.and_then(|v| v.trim().parse::<usize>().ok());
         if let Some(n) = wanted.filter(|n| (1..self.l0_slow).contains(n)) {
             self.l0_down = Some(n);
+        }
+        self
+    }
+
+    /// This configuration with [`LsmConfig::keep_written`] off when [`KEEP_WRITTEN_ENV`]'s value
+    /// `env` is `off`; otherwise as it is.
+    #[must_use]
+    pub fn with_keep_written_from(mut self, env: Option<&str>) -> LsmConfig {
+        if env.map(str::trim) == Some("off") {
+            self.keep_written = false;
         }
         self
     }

@@ -68,9 +68,12 @@ fn a_block_the_core_read_is_cached_once_for_every_reader() {
 
 #[test]
 fn a_small_budget_keeps_the_cores_blocks_in_its_own_cache() {
-    // Shards of a few hundred bytes would hold no block: the core keeps its own.
+    // Shards of a few hundred bytes would hold no block: the core keeps its own. Opened again,
+    // its cache holds the files' meta bytes alone (the flush leaves the blocks it wrote in the
+    // cache, FR-048).
     let mut disk = MemDisk::new();
-    let mut lsm = written(&small(), &mut disk);
+    drop(written(&small(), &mut disk));
+    let mut lsm = open(&small(), &mut disk);
     let meta = lsm.metrics().cache_bytes;
     let view = lsm.view();
     for k in 0..KEYS {
