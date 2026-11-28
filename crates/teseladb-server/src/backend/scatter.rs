@@ -41,6 +41,11 @@ static SENT_AWAY: AtomicU64 = AtomicU64::new(0);
 
 /// Parts of those aggregations read from their range's view and folded on the client's thread.
 static OUTSIDE: AtomicU64 = AtomicU64::new(0);
+/// Parts of those aggregations read from their range's view and folded on a fold thread (012
+/// FR-037).
+static POOLED: AtomicU64 = AtomicU64::new(0);
+/// Ranges handed to a fold thread that went to their cores: their views did not serve them.
+static POOL_DECLINED: AtomicU64 = AtomicU64::new(0);
 /// Most documents one part of an aggregation read on the client's thread examines: the reader
 /// also stops at a megabyte of blocks read from their files (005 FR-033), and the thread offers
 /// to give way between parts.
@@ -68,10 +73,40 @@ pub fn scattered_parts_outside() -> u64 {
     OUTSIDE.load(Ordering::Relaxed)
 }
 
+/// Parts of split aggregations read from the views and folded on the node's fold threads, since
+/// the process started (012 FR-037).
+pub fn scattered_parts_pool() -> u64 {
+    POOLED.load(Ordering::Relaxed)
+}
+
+/// Ranges of split aggregations a fold thread sent to their cores, whose views did not serve
+/// them, since the process started (012 FR-037).
+pub fn scattered_parts_pool_declined() -> u64 {
+    POOL_DECLINED.load(Ordering::Relaxed)
+}
+
 /// Aggregations whose `$match`es and partial `$group` ran on the cores that own the ranges, all
 /// of whose parts came back, since the process started.
 pub fn scattered_groups() -> u64 {
     SCATTERED.load(Ordering::Relaxed)
+}
+
+/// A range of an aggregation for a fold thread (012 FR-037): where its scan starts and stops,
+/// its program, and what the session that asks needs.
+struct FoldAsk {
+    group: teseladb_types::GroupId,
+    core: u16,
+    from: Vec<u8>,
+    stop: Vec<u8>,
+    program: Arc<Program>,
+    concern: ReadConcern,
+    /// The most documents it may examine, for a span of an index scan's document keys (010
+    /// FR-034): past them, with more to give, the span is left.
+    most: Option<usize>,
+    /// The mark the range's view has to hold: what the session's transactions wrote there.
+    wrote: Option<teseladb_hlc::Hlc>,
+    /// When the session stops waiting.
+    until: Instant,
 }
 
 /// One range of the span: its group, its core, where its scan goes on and where it stops.
@@ -219,13 +254,15 @@ impl ServerBackend {
                 let span = (p.from.as_slice(), p.stop.as_slice());
                 let read = match leads_here(&self.h.views, &p) {
                     true => {
-                        self.fold_part_outside(span, (program, &filter, want.as_ref()), concern)?
+                        let program = (program.as_ref(), &filter, want.as_ref());
+                        self.fold_part_outside(span, program, concern, OUTSIDE_PART)?
                     }
                     false => None,
                 };
                 let Some((found, n, next)) = read else {
                     return Some((groups, examined, std::iter::once(p).chain(parts).collect()));
                 };
+                OUTSIDE.fetch_add(1, Ordering::Relaxed);
                 groups.push(found);
                 examined += n;
                 match next.filter(|n| *n < p.stop) {
@@ -237,15 +274,122 @@ impl ServerBackend {
         Some((groups, examined, Vec::new()))
     }
 
+    /// Folds the range of `ask` on this fold thread, part after part from the view its core
+    /// published, and answers `to` once, as the range's core does (012 FR-037). A range whose
+    /// view does not serve one of its parts goes whole to its core, which answers `to`.
+    fn fold_range_for(&mut self, ask: FoldAsk, to: mpsc::Sender<Result<DataReply, RangeError>>) {
+        let began = Instant::now();
+        // What the session wrote in the range: the view has to hold it, as on its own thread.
+        self.across = super::outside::AcrossMarks::default();
+        if let Some(mark) = ask.wrote {
+            self.across.wrote(ask.group, mark);
+        }
+        self.max_until = Some(ask.until);
+        let folded = self.fold_range_outside(&ask);
+        self.across = super::outside::AcrossMarks::default();
+        self.max_until = None;
+        self.release_outside();
+        match folded {
+            Some(Some(folded)) => {
+                stage_since(Stage::FoldRangePool, began);
+                let _ = to.send(Ok(DataReply::Partial(folded)));
+            }
+            // Past the session's wait: nobody takes the answer.
+            Some(None) => {}
+            None => {
+                POOL_DECLINED.fetch_add(1, Ordering::Relaxed);
+                // As the coordinator sends a range to its core.
+                let fold = (ask.program, ask.most);
+                let req = folds_on_core(ask.group, (ask.from, ask.stop), fold, ask.concern);
+                // A core that stopped drops the request, and the session sees its sender gone.
+                if let Some(core) = self.cores.get(usize::from(ask.core)) {
+                    let _ = core.send(CoreInput::App(NodeMsg::Data(req, to)));
+                }
+            }
+        }
+    }
+
+    /// The fold of the range of `ask` on this thread ([`ServerBackend::fold_range_for`]): the
+    /// partial groups of its parts in key order and the documents examined. `Some(None)` when
+    /// the session stopped waiting; `None` when the program declines or the view does not serve
+    /// a part.
+    fn fold_range_outside(&mut self, ask: &FoldAsk) -> Option<Option<Folded>> {
+        let filter = ask.program.row_filter()?;
+        let want: Option<Arc<[String]>> = ask.program.columns().map(Into::into);
+        let mut groups: Vec<Arc<PartialGroups>> = Vec::new();
+        let mut examined = 0usize;
+        let mut from = ask.from.clone();
+        loop {
+            if Instant::now() >= ask.until {
+                return Some(None);
+            }
+            let span = (from.as_slice(), ask.stop.as_slice());
+            let program = (ask.program.as_ref(), &filter, want.as_ref());
+            // A span under a cap reads at most one document past what is left of it.
+            let part = match ask.most {
+                Some(most) => part_under_cap(Some(most.saturating_sub(examined)), SPAN_PART),
+                None => OUTSIDE_PART,
+            };
+            let (found, n, next) = self.fold_part_outside(span, program, ask.concern, part)??;
+            POOLED.fetch_add(1, Ordering::Relaxed);
+            groups.push(Arc::new(found));
+            examined += n;
+            let more = next.filter(|next| next.as_slice() < ask.stop.as_slice());
+            // The span holds more than its cap and has more to give: it is left, and the
+            // command reads the documents by their index (010 FR-034).
+            if more.is_some() && ask.most.is_some_and(|most| examined > most) {
+                let left =
+                    Folded { before: Vec::new(), groups: None, examined, next: None, left: true };
+                return Some(Some(left));
+            }
+            match more {
+                Some(next) => from = next,
+                None => break,
+            }
+        }
+        let last = groups.pop()?;
+        Some(Some(Folded { before: groups, groups: Some(last), examined, next: None, left: false }))
+    }
+
+    /// Hands the range of `p` to a fold thread, which answers `to` (012 FR-037). `false` when
+    /// the node has no fold threads or they stopped, when it does not lead the range, and for a
+    /// program without a filter over the stored bytes, which its core runs.
+    fn fold_away(
+        &self,
+        p: &Part,
+        program: &Arc<Program>,
+        concern: ReadConcern,
+        to: &mpsc::Sender<Result<DataReply, RangeError>>,
+    ) -> bool {
+        let Some(pool) = self.h.folds.as_ref() else { return false };
+        if !leads_here(&self.h.views, p) || program.row_filter().is_none() {
+            return false;
+        }
+        let ask = FoldAsk {
+            group: p.group,
+            core: p.core,
+            from: p.from.clone(),
+            stop: p.stop.clone(),
+            program: Arc::clone(program),
+            concern,
+            most: p.most.map(|most| most.saturating_sub(p.seen)),
+            wrote: self.across.mark_of(p.group),
+            until: self.until(),
+        };
+        let to = to.clone();
+        pool.submit(Box::new(move |b: &mut ServerBackend| b.fold_range_for(ask, to))).is_ok()
+    }
+
     /// One part of `span` read from its range's view and folded by `program` on this thread
-    /// ([`ServerBackend::fold_outside`]): its partial groups, the documents it examined and where
-    /// the span goes on. `Some(None)` when the view does not serve it; `None` when the program
-    /// declines.
+    /// ([`ServerBackend::fold_outside`]): its partial groups, the documents it examined, `examine`
+    /// at most, and where the span goes on. `Some(None)` when the view does not serve it; `None`
+    /// when the program declines.
     fn fold_part_outside(
         &mut self,
         span: (&[u8], &[u8]),
         (program, filter, want): (&Program, &RowFilter, Option<&Arc<[String]>>),
         concern: ReadConcern,
+        examine: usize,
     ) -> Option<Option<(PartialGroups, usize, Option<Vec<u8>>)>> {
         self.yield_between_reads();
         let began = Instant::now();
@@ -253,18 +397,17 @@ impl ServerBackend {
         let prune = |z: &dyn teseladb_keys::zone::Zones| filter.block_may_match(z);
         let read = match want {
             Some(want) => self
-                .scan_pieces_outside(span, OUTSIDE_PART, concern, (&mut keep, &prune), want.clone())
+                .scan_pieces_outside(span, examine, concern, (&mut keep, &prune), want.clone())
                 .map(|r| {
                     let (inputs, _, _) = crate::data::inputs_of(&r.pieces, usize::MAX);
                     (program.run_inputs(&inputs), r.examined, r.next)
                 }),
             None => self
-                .scan_matching_outside(span, OUTSIDE_PART, concern, (&mut keep, &prune))
+                .scan_matching_outside(span, examine, concern, (&mut keep, &prune))
                 .map(|m| (program.run(&m.rows), m.examined, m.next)),
         };
         let Some((found, examined, next)) = read else { return Some(None) };
         stage_since(Stage::ScanOutside, began);
-        OUTSIDE.fetch_add(1, Ordering::Relaxed);
         Some(Some((found?, examined, next)))
     }
 
@@ -345,26 +488,48 @@ impl ServerBackend {
         (program, sent): (&Arc<Program>, &std::cell::OnceCell<Option<Vec<u8>>>),
         concern: ReadConcern,
     ) -> Option<mpsc::Receiver<Result<DataReply, RangeError>>> {
-        // A span of an index scan's keys goes in one part when its cap fits in one: its core
-        // answers once, and leaves no part for the background's queue (010 FR-034).
         let left = p.most.map(|most| most.saturating_sub(p.seen));
-        let part = part_under_cap(left, if left.is_some() { SPAN_PART } else { SCATTER_PART });
-        let limit = u32::try_from(part).unwrap_or(u32::MAX);
         let (start, end) = (p.from.clone(), p.stop.clone());
         let (tx, rx) = mpsc::channel();
+        // A range this node leads is folded on a fold thread, away from its core (012 FR-037).
+        if self.fold_away(p, program, concern, &tx) {
+            return Some(rx);
+        }
         let msg = if leads_here(&self.h.views, p) {
-            // The core goes on with the range's parts itself and answers once (010 FR-034).
-            let scan = RemoteReq::Scan { start, end, limit, concern, backward: false };
-            NodeMsg::Data(DataReq::Folds(p.group, scan, Fold(program.clone(), left)), tx)
+            let fold = (program.clone(), left);
+            NodeMsg::Data(folds_on_core(p.group, (start, end), fold, concern), tx)
         } else {
             let work = Work::Fold(sent.get_or_init(|| program.encode()).clone()?);
             SENT_AWAY.fetch_add(1, Ordering::Relaxed);
+            let limit = core_part(left);
             let req = RemoteReq::Pushed { start, end, limit, concern, work };
             NodeMsg::Data(DataReq::Remote(p.group, req), tx)
         };
         self.cores.get(usize::from(p.core))?.send(CoreInput::App(msg)).ok()?;
         Some(rx)
     }
+}
+
+/// The documents of the part a core is asked for, of a span with `left` documents under its cap
+/// or of a range without one. A span of an index scan's keys goes in one part when its cap
+/// fits in one: its core answers once, and leaves no part for the background's queue (010
+/// FR-034).
+fn core_part(left: Option<usize>) -> u32 {
+    let part = part_under_cap(left, if left.is_some() { SPAN_PART } else { SCATTER_PART });
+    u32::try_from(part).unwrap_or(u32::MAX)
+}
+
+/// What the core of range `group`, which this node leads, is asked: to fold the span from
+/// `start` to `end` with the program, at most `left` documents of it, going on with the
+/// range's parts itself and answering once (010 FR-034).
+fn folds_on_core(
+    group: teseladb_types::GroupId,
+    (start, end): (Vec<u8>, Vec<u8>),
+    (program, left): (Arc<Program>, Option<usize>),
+    concern: ReadConcern,
+) -> DataReq {
+    let scan = RemoteReq::Scan { start, end, limit: core_part(left), concern, backward: false };
+    DataReq::Folds(group, scan, Fold(program, left))
 }
 
 /// How long the coordinator waits for the oldest part in flight before it looks at the others
@@ -487,6 +652,71 @@ mod tests {
         let until = Instant::now() + Duration::from_secs(5);
         assert_eq!(drive(vec![(0, 1), (1, 0)], until, send, answer), Some(()));
         assert_eq!(order, [0, 0, 0, 1]);
+    }
+
+    /// 012 FR-037: a range a fold thread cannot fold from the view of its core goes whole to
+    /// that core, asked as the coordinator asks it, with the session's sender for its answer.
+    #[test]
+    fn a_fold_thread_sends_to_its_core_the_range_no_view_serves() {
+        use teseladb_types::{GroupId, NodeId};
+
+        // A node of one core that published no view.
+        let (core, mut inbox) = teseladb_io::engine::core_channel::<NodeMsg>();
+        let h = super::super::NodeHandle {
+            node: NodeId(3),
+            senders: vec![core.senders()],
+            clock: teseladb_multiraft::NodeClock::for_node(NodeId(3)),
+            sessions: Arc::default(),
+            routes: crate::routes::SharedRoutes::default(),
+            auth: Arc::default(),
+            shutdown: Arc::default(),
+            views: Vec::new(),
+            origin: Instant::now(),
+            data_dir: None,
+            folds: None,
+        };
+        let mut b = ServerBackend::new(h, 7);
+        // A program as it travels: no `$match`, one group, the classic engine and its limit.
+        let group = teseladb_bson::Document::new().with("_id", teseladb_bson::Value::Null);
+        let written = teseladb_bson::Document::new()
+            .with("m", teseladb_bson::Value::Array(Vec::new()))
+            .with("g", group)
+            .with("s", false)
+            .with("l", 1_i64 << 20)
+            .to_bytes()
+            .expect("small");
+        let program = Arc::new(Program::decode(&written).expect("a program"));
+        // A range without a cap, then a span of an index scan's keys with ten documents left.
+        for most in [None, Some(10)] {
+            let ask = FoldAsk {
+                group: GroupId(1),
+                core: 0,
+                from: vec![1],
+                stop: vec![2],
+                program: Arc::clone(&program),
+                concern: ReadConcern::Local,
+                most,
+                wrote: None,
+                until: Instant::now() + Duration::from_secs(5),
+            };
+            let declined = scattered_parts_pool_declined();
+            let (to, _answer) = mpsc::channel();
+            b.fold_range_for(ask, to);
+            assert!(scattered_parts_pool_declined() > declined);
+            let mut got = Vec::new();
+            inbox.drain_into(&mut got);
+            let [CoreInput::App(NodeMsg::Data(DataReq::Folds(g, scan, Fold(_, left)), _))] =
+                got.as_slice()
+            else {
+                panic!("the core got {} messages", got.len());
+            };
+            let RemoteReq::Scan { start, end, limit, backward, .. } = scan else {
+                panic!("the core was not asked for a scan");
+            };
+            assert_eq!((*g, start.as_slice(), end.as_slice()), (GroupId(1), &[1][..], &[2][..]));
+            assert_eq!((*limit, *backward, *left), (core_part(most), false, most));
+        }
+        assert_eq!(core_part(None) as usize, SCATTER_PART);
     }
 
     #[test]

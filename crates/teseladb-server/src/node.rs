@@ -52,6 +52,7 @@ use teseladb_raftlog::{
 use teseladb_range::ack::{W, WriteConcern};
 use teseladb_range::view::RangeViews;
 use teseladb_sys::FileLock;
+use teseladb_sys::process::Cpus;
 use teseladb_types::{Bytes, GroupId, NodeId};
 use teseladb_wire::commands::{NodeSessions, Shared};
 
@@ -322,6 +323,9 @@ pub struct NodeConfig {
     /// How long an idle shard polls before it sleeps, in microseconds (`--idle-poll-us`);
     /// `None`: the node's default.
     pub idle_poll_us: Option<u32>,
+    /// The node's fold threads (012 FR-037); `None`: one for each core, or what
+    /// `TESELADB_FOLD_THREADS` says. With none every part of an aggregation folds on its core.
+    pub fold_threads: Option<usize>,
     /// The disks of the node's cores are one file system (the data directory): a range that
     /// changes core hands over its whole files as hard links (004 FR-033). A disk per core,
     /// as in memory, does not share its files.
@@ -372,6 +376,7 @@ impl Default for NodeConfig {
             placement: teseladb_io::engine::Placement::Unpinned,
             files: teseladb_io::engine::DirectIo::Off,
             idle_poll_us: None,
+            fold_threads: None,
             shared_files: false,
             client_hooks: crate::client_listener::Hooks::default(),
             startup_log: StartupLog::default(),
@@ -1041,6 +1046,12 @@ impl Node {
         // one a test or a tool starts without `teseladb start` (016 FR-007).
         crate::install_js_host();
         let log = cfg.startup_log.clone();
+        // The node's CPUs, for its fold threads (012 FR-037): those of `--cpu-list`, or those
+        // this thread may use, read before the engine starts and pins its own.
+        let fold_cpus = match &cfg.placement {
+            teseladb_io::engine::Placement::List(cpus) => Some(Cpus::of(cpus)),
+            _ => Cpus::of_this_thread().ok(),
+        };
         // `node.meta` and the data format size the engine: read before it starts.
         let mut meta_disk = place.startup_disk()?;
         let existing = read_node_meta(&mut meta_disk)?;
@@ -1366,6 +1377,30 @@ impl Node {
         }
         let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut replica_port = None;
+        // The fold threads (012 FR-037), with a handle of their own to the node.
+        let folds = crate::fold_pool::FoldPool::start(
+            &NodeHandle {
+                node: node_id,
+                senders: senders.iter().map(CoreSender::senders).collect(),
+                clock: clock.clone(),
+                sessions: sessions.clone(),
+                routes: routes.clone(),
+                auth: auth.clone(),
+                shutdown: shutdown.clone(),
+                views: views.clone(),
+                origin,
+                data_dir: cfg.data_dir.clone(),
+                folds: None,
+            },
+            cfg.fold_threads.unwrap_or_else(|| {
+                crate::fold_pool::fold_threads(
+                    std::env::var(crate::fold_pool::FOLD_THREADS_ENV).ok().as_deref(),
+                    usize::from(cores),
+                )
+            }),
+            random_u64(),
+            fold_cpus,
+        );
         let client = match &cfg.client {
             None => None,
             Some(c) => {
@@ -1380,6 +1415,7 @@ impl Node {
                     views: views.clone(),
                     origin,
                     data_dir: cfg.data_dir.clone(),
+                    folds: folds.clone(),
                 };
                 let mut state = NodeClockState::new(clock.clone(), random_u64())
                     .with_handle(handle)
@@ -1429,6 +1465,7 @@ impl Node {
                         views: views.clone(),
                         origin,
                         data_dir: cfg.data_dir.clone(),
+                        folds: folds.clone(),
                     },
                     enroller: cfg.enroller.clone(),
                     certificates: cfg.client.as_ref().and_then(|c| c.certificates.clone()),
@@ -1466,6 +1503,7 @@ impl Node {
                     views: views.clone(),
                     origin,
                     data_dir: cfg.data_dir.clone(),
+                    folds: folds.clone(),
                 };
                 let mut state = NodeClockState::new(clock.clone(), random_u64())
                     .with_handle(handle.clone())

@@ -42,6 +42,7 @@ pub mod diag;
 pub mod diagnostic_capture;
 pub mod engine_jobs;
 pub mod enroll;
+pub mod fold_pool;
 pub mod forward;
 pub mod frames;
 pub mod hlc_bound;

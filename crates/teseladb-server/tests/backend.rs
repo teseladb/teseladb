@@ -116,6 +116,7 @@ fn cores_with_ops(
         views: Vec::new(),
         origin: std::time::Instant::now(),
         data_dir: None,
+        folds: None,
     }
 }
 

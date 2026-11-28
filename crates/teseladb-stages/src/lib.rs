@@ -131,6 +131,9 @@ pub enum Stage {
     /// A range of an aggregation's scan folded in its core (010 FR-034), from the core taking
     /// its first part to its answer, with the waits of its next parts in the background queue.
     FoldRangeCore,
+    /// A range of an aggregation's scan folded on a fold thread (012 FR-037), from the thread
+    /// taking it to its answer.
+    FoldRangePool,
     /// A client's `find` on this node, from its dispatch to its answer: what the node took
     /// of what the client measured.
     CmdFind,
@@ -226,7 +229,7 @@ pub enum Stage {
 
 impl Stage {
     /// Every stage, in the order `/metrics` gives them.
-    pub const ALL: [Stage; 77] = [
+    pub const ALL: [Stage; 78] = [
         Stage::WriteLatchWait,
         Stage::WriteProposeToApplied,
         Stage::WriteRange,
@@ -272,6 +275,7 @@ impl Stage {
         Stage::AggRunsFold,
         Stage::FoldSpanCore,
         Stage::FoldRangeCore,
+        Stage::FoldRangePool,
         Stage::CmdFind,
         Stage::CmdInsert,
         Stage::CmdUpdate,
@@ -354,6 +358,7 @@ impl Stage {
             Stage::AggRunsFold => "agg_runs_fold",
             Stage::FoldSpanCore => "fold_span_core",
             Stage::FoldRangeCore => "fold_range_core",
+            Stage::FoldRangePool => "fold_range_pool",
             Stage::CmdFind => "cmd_find",
             Stage::CmdInsert => "cmd_insert",
             Stage::CmdUpdate => "cmd_update",
