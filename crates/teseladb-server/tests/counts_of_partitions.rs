@@ -4,6 +4,11 @@
 //! Once it recounted, its counts are exact and name the collection no more: a count that took
 //! them gave 199, 300 and 298 of 400 documents for some milliseconds, up to a second after the
 //! collection was made, while a `find` gave them all.
+//!
+//! And the count right after an insert whose documents fall in several partitions, a transaction
+//! between ranges (T096): its client is answered at the commit and each range takes the change of
+//! its counts when the intents are resolved, so the same session's count gave 300 of 400 and took
+//! 1 to 2.5 ms to give them all.
 #![cfg(target_os = "linux")]
 
 mod common;
@@ -59,5 +64,31 @@ fn a_count_leaves_no_partition_out_while_the_partitions_go_to_their_cores() {
         std::thread::sleep(Duration::from_millis(1));
     }
     assert!(short.is_empty(), "counts short of {DOCS} documents: {short:?}");
+    node.stop();
+}
+
+#[test]
+fn the_first_count_after_an_insert_across_partitions_gives_all_it_wrote() {
+    let config = NodeConfig { cores: Some(4), ..config(Vec::new()) };
+    let node = Node::start(config, DiskPlace::Memory, None).unwrap();
+    assert!(node.wait_ready(READY));
+    let mut c = Client::new(&node);
+    let r = c.run(DB, Document::new().with("create", "c"));
+    assert!(ok(&r), "{r:?}");
+    // The partitions of a new collection reach their cores first: what is left is the count
+    // right after the session's own transaction.
+    std::thread::sleep(Duration::from_secs(3));
+    let mut short = Vec::new();
+    for at in (0..DOCS).step_by(100) {
+        // Ordered, the default: one write of documents in several ranges.
+        let insert = Document::new().with("insert", "c").with("documents", docs(at..at + 100));
+        let r = c.run(DB, insert);
+        assert!(ok(&r), "{r:?}");
+        let n = count(&mut c);
+        if n != Some(at + 100) {
+            short.push((at + 100, n));
+        }
+    }
+    assert!(short.is_empty(), "counts short of what was written (written, counted): {short:?}");
     node.stop();
 }

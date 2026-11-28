@@ -32,6 +32,9 @@ pub struct Hot {
     pub fail_command: AtomicBool,
     /// Coordinators may wait in `txn_resolving`.
     pub txn_resolving: AtomicBool,
+    /// Transactions that answered their commit or abort and left intents not yet resolved; the
+    /// ranges that hold them are in `txn_unresolved` of the node's sessions (007 FR-039).
+    pub txn_unresolved: std::sync::atomic::AtomicU64,
     /// What wakes the node's resolvers, which resolve the finished transactions apart from the
     /// connections (008 FR-005); without them a connection's thread resolves after answering.
     pub resolvers: Resolvers,
@@ -64,6 +67,7 @@ impl Default for Hot {
             stats: CommandStats::default(),
             fail_command: AtomicBool::new(false),
             txn_resolving: AtomicBool::new(false),
+            txn_unresolved: std::sync::atomic::AtomicU64::new(0),
             resolvers: Resolvers::default(),
             hash_intersection: AtomicBool::new(false),
             redact_client_log_data: AtomicBool::new(false),

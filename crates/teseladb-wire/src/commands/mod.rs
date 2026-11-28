@@ -1131,6 +1131,9 @@ pub struct NodeSessions {
     /// Transactions that answered their commit or abort and whose intents are still to resolve
     /// (008 FR-005).
     pub txn_resolving: Vec<teseladb_txn::coordinator::Coordinator>,
+    /// The ranges that hold intents of those transactions, with how many of them each: until
+    /// they are resolved a range's counts are short of what they committed (007 FR-039).
+    pub txn_unresolved: BTreeMap<teseladb_types::GroupId, u32>,
     /// The bucket counters of each time series this node wrote, by collection (015 FR-010).
     pub timeseries: BTreeMap<u32, timeseries::TsStats>,
     /// The cluster's default concerns as this node last read them (007 FR-018).
@@ -1210,6 +1213,7 @@ impl NodeSessions {
             push_settled: std::sync::Arc::default(),
             txn_scratch: std::collections::BTreeSet::new(),
             txn_resolving: Vec::new(),
+            txn_unresolved: BTreeMap::new(),
             timeseries: BTreeMap::new(),
             params: server_params::ServerParams {
                 cursor_timeout_ms: i64::try_from(t.cursor_ms).unwrap_or(i64::MAX),
