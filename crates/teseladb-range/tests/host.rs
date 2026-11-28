@@ -1131,6 +1131,7 @@ fn a_scan_of_pieces_outside_the_core_takes_the_rows_a_matching_scan_takes() {
                     let rows = r.pieces.into_iter().map(|p| match p {
                         Piece::Row(r) => r,
                         Piece::Columns(_) => panic!("no block of this file has columns"),
+                        Piece::Passed(_) => panic!("the view gives the documents left out apart"),
                     });
                     (rows.collect(), r.examined, r.next)
                 }

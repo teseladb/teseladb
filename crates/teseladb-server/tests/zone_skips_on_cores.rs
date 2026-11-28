@@ -12,7 +12,7 @@ use common::{Client, READY, batch, docs, ok, until};
 use teseladb_bson::{Document, Value};
 use teseladb_io::engine::disk::DiskPlace;
 use teseladb_server::backend::{scattered_groups, scattered_parts_outside};
-use teseladb_server::data::{CoreRead, core_reads, fold_documents};
+use teseladb_server::data::{CoreRead, core_reads, fold_documents, fold_documents_passed};
 use teseladb_server::node::{Node, NodeConfig};
 
 const DOCS: i32 = 3000;
@@ -130,10 +130,15 @@ fn a_core_skips_the_blocks_that_hold_none_of_the_values_an_aggregation_asks_for(
     until("a run on the cores that reads the spans with candidates alone", || {
         on_cores(&mut c, 5, &[]).filter(|read| *read < MOST_SKIPPED)
     });
-    // The value every block holds is still read from every source.
+    // The value every block holds is still read from every source. Six documents in seven
+    // hold another `k`: the cores read them from the memtables and copy none of them for the
+    // program to rule it out (010 FR-027).
     let held = aggregate(&mut c, &of_kind(4), true);
+    let passed = fold_documents_passed();
     until("a run of a value held, after the documents were written again", || {
         on_cores(&mut c, 4, &held).filter(|read| *read > MOST_SKIPPED)
     });
+    let passed = fold_documents_passed() - passed;
+    assert!(passed > MOST_SKIPPED, "the cores passed over {passed} documents of another `k`");
     node.stop();
 }

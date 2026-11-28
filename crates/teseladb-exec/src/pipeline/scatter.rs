@@ -323,6 +323,16 @@ impl RowFilter {
         filter.matches_batch(&stored, &ctx).unwrap_or(all)
     }
 
+    /// Whether the program may keep the stored document `stored`: [`RowFilter::keep`] of it
+    /// alone, for a scan that asks as it reads each one (010 FR-027). A document whose frame
+    /// does not read, or that the filter fails on, is kept.
+    pub fn keeps(&self, stored: &[u8]) -> bool {
+        let Some(filter) = &self.filter else { return true };
+        let Ok(doc) = teseladb_keys::stored::split(stored) else { return true };
+        let ctx = teseladb_mql::MatchContext { collation: None, ext: &NoExtensions, vars: None };
+        filter.matches(doc, &ctx).unwrap_or(true)
+    }
+
     /// Whether the program has a `$match`: without one it keeps every document, and no block
     /// is ruled out.
     pub fn filters(&self) -> bool {

@@ -868,6 +868,7 @@ impl RangeView {
                     let last = left_out.as_deref().or(pieces.last().map(|p| match p {
                         Piece::Row((k, _)) => k.as_slice(),
                         Piece::Columns(c) => c.last.as_slice(),
+                        Piece::Passed(p) => p.last.as_slice(),
                     }));
                     let next = last.map(|k| [k, &[0]].concat());
                     let read = Pieces { ts, pieces, examined: out.examined, next };

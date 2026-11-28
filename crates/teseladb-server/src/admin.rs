@@ -677,6 +677,13 @@ fn lsm_metrics(out: &mut String, cores: &[(usize, crate::data::LsmSizes)]) {
     );
     let _ = writeln!(out, "# TYPE {name} counter");
     let _ = writeln!(out, "{name} {}", crate::data::fold_documents());
+    let name = "teseladb_core_fold_documents_passed_total";
+    let _ = writeln!(
+        out,
+        "# HELP {name} Documents of those the cores read for the parts of aggregations that the program's filter ruled out where they were read, and that were not copied."
+    );
+    let _ = writeln!(out, "# TYPE {name} counter");
+    let _ = writeln!(out, "{name} {}", crate::data::fold_documents_passed());
     let scans = teseladb_range::push::core_scan_totals();
     let rows = [
         ("entries", "Entries the cores' scans took from their sources.", scans.entries),

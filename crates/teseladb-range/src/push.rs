@@ -201,6 +201,18 @@ pub enum Piece {
     Row(Row),
     /// The documents of a data block, as its columns.
     Columns(Columns),
+    /// Documents the reader's filter ruled out where they were read (010 FR-027), one after
+    /// another in key order: the scan examined them and copied none.
+    Passed(Passed),
+}
+
+/// The documents of a scan that its reader's filter ruled out, between two of its other pieces.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Passed {
+    /// The key of the last one: a scan that stops after them goes on after it.
+    pub last: Vec<u8>,
+    /// How many they are.
+    pub docs: usize,
 }
 
 /// The intents of the reader's own transaction in a scan's interval, above its read mark.
@@ -331,6 +343,10 @@ pub struct ScanState {
     /// What rules out the data blocks of the main scan by their zone maps, for a scan whose
     /// reader has a filter (004 FR-039).
     prune: Option<BlockFilter>,
+    /// Which stored documents the reader keeps (010 FR-027), and the key of the main scan's
+    /// next document when it is one the reader does not keep.
+    keep: Option<RowKeep>,
+    ruled_out: Option<Vec<u8>>,
     /// What it took and has not added to the process's counts yet ([`core_scan_totals`]): the
     /// documents and the metas, and the main scan's entries and items already added.
     tally: Tally,
@@ -349,6 +365,11 @@ struct Tally {
 /// map (004 FR-039): the scan passes over the blocks it rules out. It runs on the core that
 /// scans, which made it.
 pub type BlockFilter = std::rc::Rc<dyn Fn(&dyn teseladb_keys::zone::Zones) -> bool>;
+
+/// Whether the reader of a scan keeps a stored document, from its bytes as they are stored (010
+/// FR-027): the scan gives the ones it does not keep as documents passed over
+/// ([`Piece::Passed`]) and copies none of them. It runs on the core that scans, which made it.
+pub type RowKeep = std::rc::Rc<dyn Fn(&[u8]) -> bool>;
 
 /// The most documents one step of a scan in the core gives: a part of thousands of documents
 /// held its shard for milliseconds in one turn (stall reports of the one-node load p25). A step
@@ -415,6 +436,8 @@ impl ScanState {
             piece_docs: 0,
             paused: false,
             prune: None,
+            keep: None,
+            ruled_out: None,
             tally: Tally::default(),
         }
     }
@@ -459,6 +482,27 @@ impl ScanState {
         ScanState { prune: Some(prune), ..self }
     }
 
+    /// The scan giving the documents `keep` rules out as documents passed over
+    /// ([`Piece::Passed`]), which it does not copy (010 FR-027). For a scan in key order read
+    /// with [`ScanState::step_pieces`]; one from the last key down stays as it was.
+    pub fn with_keep(self, keep: RowKeep) -> ScanState {
+        match self.backward {
+            true => self,
+            false => ScanState { keep: Some(keep), ..self },
+        }
+    }
+
+    /// Whether the reader's filter rules out the stored value of a version the main scan
+    /// decided. Only a document is asked about: a value that only serves the history (014) is
+    /// none, and counts as it did.
+    fn rules_out(&self, stored: &[u8]) -> bool {
+        let Some(keep) = &self.keep else { return false };
+        match split_value(stored) {
+            Some((teseladb_lsm::DOCUMENT_VALUE, doc)) => !keep(doc),
+            _ => false,
+        }
+    }
+
     /// The scan taking the data blocks it may as their columns of the top-level fields `want`
     /// (010 FR-033), read with [`ScanState::step_pieces`]. Only a scan in key order without
     /// intents of its own takes them; any other stays as it was.
@@ -474,7 +518,11 @@ impl ScanState {
     /// Fills `main_next`: `Some(Ok(()))` once it is there or the scan ended, `None` while a block
     /// is being read.
     fn fill_main(&mut self, lsm: &RefCell<Lsm>, view: &TxnView) -> Option<Result<(), ReadFault>> {
-        while self.main_next.is_none() && self.main_batch.is_none() && !self.main_done {
+        while self.main_next.is_none()
+            && self.main_batch.is_none()
+            && self.ruled_out.is_none()
+            && !self.main_done
+        {
             if let Some((key, at)) = self.below.clone() {
                 match read_from(lsm, &key, at, (self.read_ts, self.uncertain_to), view)? {
                     Ok(v) => self.main_next = Some((key, v)),
@@ -500,6 +548,11 @@ impl ScanState {
                 _ => self.main.next(&mut lsm.borrow_mut()),
             };
             match step {
+                // A document the reader does not keep is not copied (010 FR-027). An intent
+                // is decided first, as any read decides it, and the reader filters what it gives.
+                Step::Item(i) if i.kind == Kind::Put && self.rules_out(&i.value) => {
+                    self.ruled_out = Some(i.key);
+                }
                 Step::Item(i) => {
                     let found = Found { ts: i.ts, kind: i.kind, value: i.value };
                     match resolve_found(view, &i.key, found, (self.read_ts, self.uncertain_to)) {
@@ -572,6 +625,18 @@ impl ScanState {
                 self.piece_docs += c.docs;
                 self.tally.documents += u64::try_from(c.docs).unwrap_or(u64::MAX);
                 self.pieces.push(Piece::Columns(c));
+                continue;
+            }
+            if let Some(key) = self.ruled_out.take() {
+                self.piece_docs += 1;
+                self.tally.documents += 1;
+                match self.pieces.last_mut() {
+                    Some(Piece::Passed(p)) => {
+                        p.last = key;
+                        p.docs += 1;
+                    }
+                    _ => self.pieces.push(Piece::Passed(Passed { last: key, docs: 1 })),
+                }
                 continue;
             }
             let Some((key, visible)) = self.main_next.take() else { break };
