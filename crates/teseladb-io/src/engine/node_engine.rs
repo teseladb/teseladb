@@ -20,9 +20,12 @@ use teseladb::engine::core::app_template::{AppTemplate, Config};
 use teseladb::engine::core::coroutine::make_coroutine;
 use teseladb::engine::core::future::ExceptionPtr;
 use teseladb::engine::core::memory;
+use teseladb::engine::core::scheduling::default_scheduling_group;
 use teseladb::engine::core::thread::async_ as in_thread;
+use teseladb::engine::core::with_scheduling_group::with_scheduling_group;
 
 use super::core_loop::{CoreLogic, CoreSender};
+use super::disk::IoGroups;
 use super::disk_port::{CoreDisk, DiskWaker};
 use super::driver::Driver;
 use super::options::{EngineConfig, START_LIMIT};
@@ -458,6 +461,11 @@ impl NodeEngine {
         // driver is made there too: it takes the logic, which may be large, by value.
         let sent = post.clone().post(move || {
             drop(in_thread(move || {
+                // The group the core's loop runs in: the default one, or the cores' own in a
+                // diagnosis run. Asked here, on the engine thread's own stack.
+                let group = IoGroups::get_or_create()
+                    .get()
+                    .map_or_else(|_| default_scheduling_group(), |groups| groups.core());
                 super::stacks::deep(move || {
                     let (logic, mut disk, mut log) = match build() {
                         Ok(v) => v,
@@ -483,12 +491,15 @@ impl NodeEngine {
                     );
                     post::install(io, inbox);
                     let _ = built_tx.send(Ok(()));
-                    drop(make_coroutine(async move {
-                        driver.run().await;
-                        post::uninstall();
-                        let Driver { logic, disk, disk_gone, .. } = driver;
-                        let _ = done_tx.send(finish(logic, disk, disk_gone));
-                        Ok::<(), ExceptionPtr>(())
+                    // A coroutine keeps the group it was made in for all its turns.
+                    drop(with_scheduling_group(group, move || {
+                        drop(make_coroutine(async move {
+                            driver.run().await;
+                            post::uninstall();
+                            let Driver { logic, disk, disk_gone, .. } = driver;
+                            let _ = done_tx.send(finish(logic, disk, disk_gone));
+                            Ok::<(), ExceptionPtr>(())
+                        }));
                     }));
                 });
             }))

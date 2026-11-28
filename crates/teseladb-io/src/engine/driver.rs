@@ -149,6 +149,9 @@ pub(crate) struct Driver<L: CoreLogic, X: CoreDisk> {
     timer: Pin<Box<Timer>>,
     /// Where the timer is armed, in the core's clock.
     armed: Option<Nanos>,
+    /// The bound of a background request's wait in a diagnosis run
+    /// ([`super::options::BACKGROUND_AGE_ENV`]).
+    background_age: Option<Duration>,
 }
 
 impl<L: CoreLogic, X: CoreDisk> Driver<L, X> {
@@ -194,6 +197,9 @@ impl<L: CoreLogic, X: CoreDisk> Driver<L, X> {
             file_reads: Rc::default(),
             timer,
             armed: None,
+            background_age: super::options::background_age(
+                std::env::var(super::options::BACKGROUND_AGE_ENV).ok().as_deref(),
+            ),
         }
     }
 
@@ -398,9 +404,12 @@ impl<L: CoreLogic, X: CoreDisk> Driver<L, X> {
         }
     }
 
-    /// Runs one background request if nothing new waits (012 FR-030).
+    /// Runs one background request if nothing new waits (012 FR-030), or if the oldest one
+    /// waited the bound of a diagnosis run.
     fn run_background(&mut self) {
-        if self.background.is_empty() || !self.inbox.is_empty() || !self.inputs.is_empty() {
+        let Some((oldest, _)) = self.background.front() else { return };
+        let others_wait = !self.inbox.is_empty() || !self.inputs.is_empty();
+        if !super::options::serves_background(others_wait, oldest.elapsed(), self.background_age) {
             return;
         }
         let (queued, m) = self.background.pop_front().expect("a background request");

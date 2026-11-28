@@ -51,6 +51,49 @@ pub fn stall_reports_per_minute(env: Option<&str>) -> Option<u32> {
     env.and_then(|v| v.trim().parse::<u32>().ok()).filter(|&reports| reports >= 1)
 }
 
+/// The variable a diagnosis run sets to give the cores' loops a scheduling group of their own
+/// with that many shares, apart from the clients' sessions. Unset, the loops and the sessions
+/// share the engine's default group, and a core's turn waits its place in that group's queue
+/// behind the sessions' tasks.
+pub const CORE_SHARES_ENV: &str = "TESELADB_CORE_SHARES";
+
+/// The fewest and the most shares [`CORE_SHARES_ENV`] may ask for: the engine's own bounds.
+const CORE_SHARES_BOUNDS: (u16, u16) = (1, 1000);
+
+/// The shares of the cores' own scheduling group from the value of [`CORE_SHARES_ENV`], if it
+/// is a whole number within the engine's bounds; otherwise none, and the cores' loops run in
+/// the default group.
+#[must_use]
+pub fn core_shares(env: Option<&str>) -> Option<u16> {
+    let (least, most) = CORE_SHARES_BOUNDS;
+    env.and_then(|v| v.trim().parse::<u16>().ok()).filter(|shares| (least..=most).contains(shares))
+}
+
+/// The variable a diagnosis run sets to bound the wait of a background request (012 FR-030), in
+/// microseconds: one that waited that long runs in the turn although messages wait in the
+/// core's mailbox. Unset, a background request runs only with the mailbox empty.
+pub const BACKGROUND_AGE_ENV: &str = "TESELADB_BACKGROUND_AGE_US";
+
+/// The longest wait [`BACKGROUND_AGE_ENV`] may ask for, in microseconds.
+const BACKGROUND_AGE_MOST_US: u64 = 1_000_000;
+
+/// The bound of a background request's wait from the value of [`BACKGROUND_AGE_ENV`], if it is
+/// a whole number of microseconds from 1 to [`BACKGROUND_AGE_MOST_US`]; otherwise none.
+#[must_use]
+pub fn background_age(env: Option<&str>) -> Option<Duration> {
+    env.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|micros| (1..=BACKGROUND_AGE_MOST_US).contains(micros))
+        .map(Duration::from_micros)
+}
+
+/// Whether a core serves a background request in this turn (012 FR-030): with nothing else
+/// waiting, or when the oldest one waited `oldest`, at least the bound `age` of a diagnosis
+/// run ([`BACKGROUND_AGE_ENV`]).
+#[must_use]
+pub fn serves_background(others_wait: bool, oldest: Duration, age: Option<Duration>) -> bool {
+    !others_wait || age.is_some_and(|age| oldest >= age)
+}
+
 /// The engine's option for `reports` stall reports a minute; none leaves the engine's own.
 fn stall_report_args(reports: Option<u32>) -> Vec<String> {
     reports
@@ -508,6 +551,32 @@ mod tests {
             pair(&stall_report_args(Some(600)), "--blocked-reactor-reports-per-minute").as_deref(),
             Some("600")
         );
+    }
+
+    #[test]
+    fn the_cores_get_their_own_group_only_for_a_diagnosis_and_within_the_engines_bounds() {
+        assert_eq!(core_shares(None), None);
+        assert_eq!(core_shares(Some(" 400 ")), Some(400));
+        assert_eq!(core_shares(Some("1000")), Some(1000));
+        assert_eq!(core_shares(Some("0")), None);
+        assert_eq!(core_shares(Some("1001")), None);
+        assert_eq!(core_shares(Some("x")), None);
+    }
+
+    #[test]
+    fn a_background_request_runs_with_nothing_waiting_or_past_the_bound_of_a_diagnosis() {
+        let ms = Duration::from_millis;
+        assert_eq!(background_age(None), None);
+        assert_eq!(background_age(Some("1000")), Some(ms(1)));
+        assert_eq!(background_age(Some("0")), None);
+        assert_eq!(background_age(Some("1000001")), None);
+        // As always without the bound: only with nothing else waiting.
+        assert!(serves_background(false, ms(0), None));
+        assert!(!serves_background(true, ms(900), None));
+        // With it, the one that waited the bound runs although messages wait.
+        assert!(!serves_background(true, ms(0), Some(ms(1))));
+        assert!(serves_background(true, ms(1), Some(ms(1))));
+        assert!(serves_background(false, ms(0), Some(ms(1))));
     }
 
     #[test]
