@@ -77,6 +77,18 @@ fn whole(rng: &mut Rng) -> Option<Value> {
     })
 }
 
+/// Doubles of very different sizes and both signs, whose sum depends on the order they are
+/// added in, among whole numbers.
+fn uneven(rng: &mut Rng) -> Option<Value> {
+    Some(match rng.below(4) {
+        0 => return whole(rng),
+        _ => {
+            let digits = rng.below(2001) as f64 - 1000.0;
+            Value::Double(digits * 10f64.powi(rng.below(61) as i32 - 30) / 7.0)
+        }
+    })
+}
+
 /// Any value: fractions, decimals, NaN, huge longs, strings, booleans.
 fn any(rng: &mut Rng) -> Option<Value> {
     Some(match rng.below(9) {
@@ -477,4 +489,120 @@ fn a_row_filter_keeps_what_matches_and_a_batch_whose_frame_does_not_read() {
     let many: Vec<&[u8]> = vec![three.as_slice(); 64];
     assert_eq!(every.keep(&many), u64::MAX);
     assert_eq!(every.keep(&many[..5]), 0b11111);
+}
+
+/// The `$group` of one group with the accumulators whose state does not depend on the order of
+/// the input.
+fn totals() -> Document {
+    let spec = Document::new()
+        .with("_id", Value::Null)
+        .with("s", op("$sum", "$v"))
+        .with("one", op("$sum", 1))
+        .with("a", op("$avg", "$v"))
+        .with("c", op("$count", Document::new()));
+    Document::new().with("$group", spec)
+}
+
+/// `docs` in another order, cut into parts: what the spans of an index scan's document keys
+/// give, which are not the consecutive parts of the input in the order of its entries.
+fn shuffled_parts(rng: &mut Rng, docs: &[Document]) -> Vec<Vec<(Vec<u8>, Vec<u8>)>> {
+    let mut mixed = docs.to_vec();
+    for i in (1..mixed.len()).rev() {
+        mixed.swap(i, rng.below(i + 1));
+    }
+    parts(rng, &mixed)
+}
+
+/// The result of the split run over parts in any order (010 FR-034), or `None` when a part or
+/// the merge refused.
+fn scattered_in_any_order(
+    stages: &[Document],
+    rows: &[Vec<(Vec<u8>, Vec<u8>)>],
+    sbe: bool,
+) -> Option<Vec<Document>> {
+    let pipeline = parse(stages);
+    let split = pipeline.scatter(stages, sbe, PLENTY.limit).expect("the pipeline splits");
+    let mut partials: Vec<PartialGroups> = Vec::new();
+    for part in rows {
+        partials.push(split.program().run(part)?);
+    }
+    split.finish_in_any_order(&pipeline, partials, &PLENTY).expect("runs")
+}
+
+#[test]
+fn only_one_group_of_sums_averages_and_counts_is_free_of_the_order_of_its_input() {
+    let order_free = |stages: &[Document]| {
+        parse(stages).scatter(stages, false, PLENTY.limit).expect("splits").order_free()
+    };
+    let matches = Document::new().with("$match", Document::new().with("w", op("$lt", 3)));
+    assert!(order_free(&[totals()]));
+    assert!(order_free(&[matches.clone(), totals()]));
+    // The groups of a key come out in the order their first documents came.
+    let by_key = Document::new()
+        .with("$group", Document::new().with("_id", "$k").with("s", op("$sum", "$v")));
+    assert!(!order_free(&[by_key]));
+    // `$first` and `$last` take the ends of the input, `$min` and `$max` the first of the
+    // values that compare equal.
+    for name in ["$first", "$last", "$min", "$max"] {
+        let one = Document::new()
+            .with("$group", Document::new().with("_id", Value::Null).with("x", op(name, "$v")));
+        assert!(!order_free(&[matches.clone(), one]), "{name}");
+    }
+    assert!(!order_free(&[group_all(Value::Null)]));
+}
+
+#[test]
+fn whole_numbers_in_any_order_merge_into_the_run_in_one_core() {
+    let stages =
+        vec![Document::new().with("$match", Document::new().with("w", op("$lt", 3))), totals()];
+    for seed in 1..=60u64 {
+        let mut rng = Rng(seed * 0x9E37_79B9);
+        let n = 1 + rng.below(400);
+        let input = docs(&mut rng, n, whole);
+        let rows = shuffled_parts(&mut rng, &input);
+        for sbe in [false, true] {
+            let one = parse(&stages).run_in(input.clone(), &PLENTY, sbe).expect("runs");
+            let split = scattered_in_any_order(&stages, &rows, sbe)
+                .expect("whole numbers merge in any order");
+            assert_eq!(canonical(&split), canonical(&one), "seed {seed} {sbe}");
+        }
+    }
+}
+
+#[test]
+fn any_values_in_any_order_merge_into_the_run_in_one_core_or_are_refused() {
+    let stages = vec![totals()];
+    let (mut merged, mut refused) = (0, 0);
+    for seed in 1..=120u64 {
+        let mut rng = Rng(seed * 0xD1B5_4A32);
+        let n = 1 + rng.below(60);
+        // A third of the inputs hold doubles whose sum depends on the order.
+        let value = if seed % 3 == 1 { uneven } else { any };
+        let input = docs(&mut rng, n, value);
+        // One part too: its total of fractions depends on the order they were added in.
+        let rows = match seed % 2 {
+            0 => vec![shuffled_parts(&mut rng, &input).concat()],
+            _ => shuffled_parts(&mut rng, &input),
+        };
+        for sbe in [false, true] {
+            let one = parse(&stages).run_in(input.clone(), &PLENTY, sbe).expect("runs");
+            match scattered_in_any_order(&stages, &rows, sbe) {
+                Some(split) => {
+                    merged += 1;
+                    assert_eq!(canonical(&split), canonical(&one), "seed {seed} {sbe}");
+                }
+                None => refused += 1,
+            }
+        }
+    }
+    assert!(merged > 0 && refused > 0, "{merged} merged, {refused} refused");
+}
+
+#[test]
+fn an_output_that_follows_the_order_is_refused_in_any_order() {
+    let mut rng = Rng(11);
+    let input = docs(&mut rng, 50, whole);
+    let rows = shuffled_parts(&mut rng, &input);
+    assert_eq!(scattered_in_any_order(&[group_all(Value::Null)], &rows, false), None);
+    assert_eq!(scattered_in_any_order(&[group_all("$k".into())], &rows, false), None);
 }

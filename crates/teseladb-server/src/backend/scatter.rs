@@ -26,10 +26,10 @@ use teseladb_range::host::RangeError;
 use teseladb_range::read::ReadConcern;
 use teseladb_range::view::RangeViews;
 use teseladb_stages::Stage;
-use teseladb_wire::commands::Scattered;
+use teseladb_wire::commands::{Run, RunsFold, Scattered};
 
 use super::{CORE_SCAN_PART, ServerBackend, stage_since};
-use crate::data::{DataReply, DataReq, Fold, Folded};
+use crate::data::{DataReply, DataReq, Fold, Folded, part_under_cap};
 use crate::data_wire::{RemoteReply, RemoteReq};
 use crate::logic::NodeMsg;
 use crate::pushed::{Fallback, Work, Worked, note_fallback};
@@ -50,6 +50,11 @@ const OUTSIDE_PART: usize = 4 * CORE_SCAN_PART;
 /// core 0.3 to 1 ms in one go, past its turn's quota, and the writes on that core waited behind
 /// it (p12's diagnosis: shards almost never asleep, 47 % of their CPU in scans).
 const SCATTER_PART: usize = CORE_SCAN_PART / 4;
+
+/// The most documents of the part of a span of an index scan's document keys (010 FR-034): the
+/// span of a few hundred keys in one part, which its core takes with the document operations
+/// and reads in steps of its scans, giving way between them as any scan.
+const SPAN_PART: usize = CORE_SCAN_PART;
 
 /// Parts of split aggregations whose program this node sent to the leader of their range on
 /// another node, since the process started (010 FR-034).
@@ -75,6 +80,11 @@ struct Part {
     core: u16,
     from: Vec<u8>,
     stop: Vec<u8>,
+    /// The most documents its cores may examine, when it is of a span of an index scan's
+    /// document keys (010 FR-034).
+    most: Option<usize>,
+    /// The documents its parts examined so far.
+    seen: usize,
 }
 
 impl ServerBackend {
@@ -110,6 +120,35 @@ impl ServerBackend {
             return None;
         };
         Some(found)
+    }
+
+    /// [`teseladb_wire::commands::Backend::scatter_groups_runs`]: the parts of every run go to
+    /// their cores all at once, each under its run's cap of documents examined. It answers
+    /// [`RunsFold::Left`] when the cores of a span left it at its cap, and
+    /// [`RunsFold::Declined`] for a read at a command's mark or with a read preference, when a
+    /// key has no route and when a core declines, as any split run.
+    pub(super) fn scatter_runs(
+        &mut self,
+        runs: &[Run],
+        program: &Arc<Program>,
+        concern: ReadConcern,
+    ) -> RunsFold {
+        if !self.plain_reads() {
+            return RunsFold::Declined;
+        }
+        let mut pending = Vec::new();
+        for run in runs {
+            let Some(parts) = self.parts_of(&run.start, &run.end) else {
+                return RunsFold::Declined;
+            };
+            pending.extend(parts.into_iter().map(|p| Part { most: Some(run.most), ..p }));
+        }
+        let left = std::cell::Cell::new(false);
+        match self.scatter_parts_noting(pending, program, concern, &left) {
+            Some(found) => RunsFold::Folded(found),
+            None if left.get() => RunsFold::Left,
+            None => RunsFold::Declined,
+        }
     }
 
     /// [`teseladb_wire::commands::Backend::scatter_groups`]: `None` for a read at a command's
@@ -239,16 +278,42 @@ impl ServerBackend {
         program: &Arc<Program>,
         concern: ReadConcern,
     ) -> Option<Scattered> {
+        self.scatter_parts_noting(pending, program, concern, &std::cell::Cell::new(false))
+    }
+
+    /// [`ServerBackend::scatter_parts`], which sets `left` when it gives up because a part of
+    /// a span of an index scan's keys held more documents than its cap (010 FR-034).
+    fn scatter_parts_noting(
+        &self,
+        pending: Vec<Part>,
+        program: &Arc<Program>,
+        concern: ReadConcern,
+        left: &std::cell::Cell<bool>,
+    ) -> Option<Scattered> {
         // In bytes once, for the ranges another node leads.
         let sent = std::cell::OnceCell::new();
         let mut groups: Vec<Vec<PartialGroups>> = vec![Vec::new(); pending.len()];
         let mut examined = 0usize;
         let send = |p: &Part| self.send_part(p, (program, &sent), concern);
         let answer = |i: usize, p: Part, r: Result<DataReply, RangeError>| {
-            let (found, n, more) = groups_of(r.ok()?)?;
+            let reply = r.ok()?;
+            // This node's core left the span at its cap (010 FR-034).
+            if matches!(&reply, DataReply::Partial(Folded { left: true, .. })) {
+                left.set(true);
+                return None;
+            }
+            let (found, n, more) = groups_of(reply)?;
             groups[i].extend(found);
             examined += n;
-            Some(more.filter(|from| *from < p.stop).map(|from| Part { from, ..p }))
+            let seen = p.seen + n;
+            let more = more.filter(|from| *from < p.stop);
+            // A span whose parts the leader on another node answers one by one is left here,
+            // when it holds more than its cap and has more to give.
+            if more.is_some() && p.most.is_some_and(|most| seen > most) {
+                left.set(true);
+                return None;
+            }
+            Some(more.map(|from| Part { from, seen, ..p }))
         };
         drive(pending, self.until(), send, answer)?;
         SCATTERED.fetch_add(1, Ordering::Relaxed);
@@ -264,7 +329,8 @@ impl ServerBackend {
             let e = self.h.routes.lookup(&from)?;
             let last = e.end.is_empty() || e.end.as_slice() >= end;
             let stop = if last { end.to_vec() } else { e.end.clone() };
-            parts.push(Part { group: e.group, core: e.core, from, stop: stop.clone() });
+            let (group, core) = (e.group, e.core);
+            parts.push(Part { group, core, from, stop: stop.clone(), most: None, seen: 0 });
             from = stop;
         }
         Some(parts)
@@ -279,13 +345,17 @@ impl ServerBackend {
         (program, sent): (&Arc<Program>, &std::cell::OnceCell<Option<Vec<u8>>>),
         concern: ReadConcern,
     ) -> Option<mpsc::Receiver<Result<DataReply, RangeError>>> {
-        let limit = u32::try_from(SCATTER_PART).unwrap_or(u32::MAX);
+        // A span of an index scan's keys goes in one part when its cap fits in one: its core
+        // answers once, and leaves no part for the background's queue (010 FR-034).
+        let left = p.most.map(|most| most.saturating_sub(p.seen));
+        let part = part_under_cap(left, if left.is_some() { SPAN_PART } else { SCATTER_PART });
+        let limit = u32::try_from(part).unwrap_or(u32::MAX);
         let (start, end) = (p.from.clone(), p.stop.clone());
         let (tx, rx) = mpsc::channel();
         let msg = if leads_here(&self.h.views, p) {
             // The core goes on with the range's parts itself and answers once (010 FR-034).
             let scan = RemoteReq::Scan { start, end, limit, concern, backward: false };
-            NodeMsg::Data(DataReq::Folds(p.group, scan, Fold(program.clone())), tx)
+            NodeMsg::Data(DataReq::Folds(p.group, scan, Fold(program.clone(), left)), tx)
         } else {
             let work = Work::Fold(sent.get_or_init(|| program.encode()).clone()?);
             SENT_AWAY.fetch_add(1, Ordering::Relaxed);
@@ -365,7 +435,7 @@ fn leads_here(views: &[RangeViews], p: &Part) -> bool {
 fn groups_of(reply: DataReply) -> Option<(Vec<PartialGroups>, usize, Option<Vec<u8>>)> {
     let owned = |a: Arc<PartialGroups>| Arc::try_unwrap(a).unwrap_or_else(|a| (*a).clone());
     match reply {
-        DataReply::Partial(Folded { before, groups, examined, next }) => {
+        DataReply::Partial(Folded { before, groups, examined, next, left: false }) => {
             let mut all: Vec<PartialGroups> = before.into_iter().map(owned).collect();
             all.push(owned(groups?));
             Some((all, examined, next))

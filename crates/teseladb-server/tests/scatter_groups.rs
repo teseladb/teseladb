@@ -3,6 +3,8 @@
 //! merges their partial groups. The answer is the one of the same pipeline read and run in one
 //! place (a command with `let` variables never splits), the order of the groups, `$first` and
 //! `$last` included, and a pipeline whose sums do not merge exactly still answers the same.
+//! An aggregation read by an index whose documents lie together folds on the cores too, over the
+//! spans of its entries' document keys.
 #![cfg(target_os = "linux")]
 
 mod common;
@@ -11,8 +13,10 @@ use common::{Client, DataDir, READY, batch, docs, ok, until};
 use teseladb_bson::{Document, Value};
 use teseladb_io::engine::disk::DiskPlace;
 use teseladb_server::backend::{scattered_groups, scattered_parts_outside};
-use teseladb_server::data::folds_gone_on;
+use teseladb_server::data::{fold_documents, folds_gone_on, folds_left};
 use teseladb_server::node::{Node, NodeConfig, lock_dir};
+use teseladb_stages::Stage;
+use teseladb_wire::commands::{RunsOutcome, index_runs};
 
 const DOCS: i32 = 3000;
 
@@ -99,6 +103,7 @@ fn an_aggregation_over_ranges_on_several_cores_merges_into_the_answer_in_one_pla
     // The ranges are on four cores: the parts go to their cores all at once (010 FR-034), and
     // each core goes on with its range's parts itself, answering once.
     let gone_on = folds_gone_on();
+    let ranges_folded = teseladb_stages::count(Stage::FoldRangeCore);
     for pipeline in &pipelines {
         let one_place = aggregate(&mut c, pipeline, true);
         // Ranges that just split may still be moving: the answer is the same in any case, and
@@ -112,6 +117,11 @@ fn an_aggregation_over_ranges_on_several_cores_merges_into_the_answer_in_one_pla
         assert_eq!(split, one_place, "{pipeline:?}");
     }
     assert!(folds_gone_on() > gone_on, "no core went on with a range's parts itself");
+    // What each range took in its core is recorded (012 FR-015).
+    assert!(
+        teseladb_stages::count(Stage::FoldRangeCore) > ranges_folded,
+        "the fold of a range in its core recorded nothing"
+    );
     // The sum is the one of the values the `$match` keeps.
     let scattered = teseladb_stages::count(teseladb_stages::Stage::AggScattered);
     let whole = aggregate(&mut c, &pipelines[2], false);
@@ -178,5 +188,164 @@ fn an_aggregation_over_ranges_led_here_on_one_core_folds_them_from_their_views()
     let Some(Value::Document(d)) = split.first() else { panic!("{split:?}") };
     let want: i32 = (900..DOCS).map(|i| i * 10).sum();
     assert_eq!(d.get("s"), Some(&Value::Int32(want)));
+    node.stop();
+}
+
+/// The `$group` of one group whose output is the same whatever the order of its input: sums,
+/// an average and a count.
+fn totals() -> Document {
+    let spec = Document::new()
+        .with("_id", Value::Null)
+        .with("s", op("$sum", "$v"))
+        .with("one", op("$sum", 1))
+        .with("a", op("$avg", "$v"))
+        .with("c", op("$count", Document::new()));
+    Document::new().with("$group", spec)
+}
+
+/// The aggregations by an index that could fold the spans of its keys, by this outcome.
+fn runs(outcome: RunsOutcome) -> u64 {
+    let at = RunsOutcome::ALL.iter().position(|o| *o == outcome).expect("an outcome");
+    index_runs()[at]
+}
+
+/// A collection over the partitions of a node of four cores (D-186), read by an index (010
+/// FR-034). The documents of a range of `v` have their keys together in each partition: the
+/// entries are read alone, each partition's span of document keys is folded on its core, and
+/// the cores examine those documents and no other. The documents of a value of `k` lie all
+/// over each partition: a core leaves its span at its cap, the answer comes from the index plan
+/// and the next aggregation by that index does not try the spans. Each answer is the one read
+/// by the index in one place. A `$group` whose output follows the order of its input (`$first`)
+/// is read by the index, whose order the spans do not keep.
+#[test]
+fn an_aggregation_by_an_index_folds_on_the_cores_the_spans_of_its_documents() {
+    /// The documents the range of `v` keeps: the last of the collection.
+    const TOGETHER: i32 = 200;
+    /// The values of `k`: one document in forty holds each.
+    const KINDS: i32 = 40;
+    let config = NodeConfig { cores: Some(4), ..common::config(Vec::new()) };
+    let node = Node::start(config, DiskPlace::Memory, None).unwrap();
+    assert!(node.wait_ready(READY));
+    let mut c = Client::new(&node);
+    assert!(ok(&c.run("app", Document::new().with("create", "c"))));
+    for at in (0..DOCS).step_by(500) {
+        let insert = Document::new().with("insert", "c").with("documents", docs(at..at + 500));
+        assert!(ok(&c.run("app", insert)));
+    }
+    let kind = op("$mod", Value::Array(vec!["$_id".into(), KINDS.into()]));
+    let set = Document::new().with("$set", Document::new().with("k", kind));
+    let all = Document::new()
+        .with("q", Document::new())
+        .with("u", Value::Array(vec![Value::Document(set)]))
+        .with("multi", true);
+    let update =
+        Document::new().with("update", "c").with("updates", Value::Array(vec![all.into()]));
+    assert!(ok(&c.run("app", update)));
+    let index = |field: &str| -> Value {
+        let name = format!("{field}_1");
+        Document::new().with("key", Document::new().with(field, 1)).with("name", name).into()
+    };
+    let indexes = Document::new()
+        .with("createIndexes", "c")
+        .with("indexes", Value::Array(vec![index("v"), index("k")]));
+    assert!(ok(&c.run("app", indexes)));
+
+    let from = (DOCS - TOGETHER) * 10;
+    let together =
+        vec![Document::new().with("$match", Document::new().with("v", op("$gte", from))), totals()];
+    let one_place = aggregate(&mut c, &together, true);
+    let by_runs = teseladb_stages::count(Stage::AggIndexRuns);
+    // The parts of a run over spans (012 FR-015): its entries, the wait for its spans and each
+    // span in its core.
+    let parts = [Stage::AggRunsEntries, Stage::AggRunsFold, Stage::FoldSpanCore];
+    let recorded = parts.map(teseladb_stages::count);
+    // The partitions of a new collection may still be on their way to their cores: a run a
+    // core declines reads by the index, and the next one tries again.
+    let examined = until("a run over the spans of the index's documents", || {
+        let (folded, read) = (runs(RunsOutcome::Folded), fold_documents());
+        assert_eq!(aggregate(&mut c, &together, false), one_place);
+        (runs(RunsOutcome::Folded) > folded).then(|| fold_documents() - read)
+    });
+    assert_eq!(examined, TOGETHER as u64, "the cores examined documents of no entry");
+    assert!(teseladb_stages::count(Stage::AggIndexRuns) > by_runs);
+    let silent: Vec<&str> = parts
+        .iter()
+        .zip(recorded)
+        .filter(|(stage, before)| teseladb_stages::count(**stage) == *before)
+        .map(|(stage, _)| stage.label())
+        .collect();
+    assert!(silent.is_empty(), "parts of a run over spans that recorded nothing: {silent:?}");
+
+    let apart = vec![Document::new().with("$match", Document::new().with("k", 3)), totals()];
+    let one_place = aggregate(&mut c, &apart, true);
+    let left = folds_left();
+    until("a span left at its cap", || {
+        let spread = runs(RunsOutcome::Spread);
+        assert_eq!(aggregate(&mut c, &apart, false), one_place);
+        (runs(RunsOutcome::Spread) > spread).then_some(())
+    });
+    assert!(folds_left() > left, "no core left a span");
+    let (skipped, by_index) =
+        (runs(RunsOutcome::Skipped), teseladb_stages::count(Stage::AggByIndex));
+    assert_eq!(aggregate(&mut c, &apart, false), one_place);
+    assert_eq!(runs(RunsOutcome::Skipped), skipped + 1);
+    assert!(teseladb_stages::count(Stage::AggByIndex) > by_index);
+    // The other index of the collection still folds its spans.
+    let folded = runs(RunsOutcome::Folded);
+    assert_eq!(aggregate(&mut c, &together, false), aggregate(&mut c, &together, true));
+    assert!(runs(RunsOutcome::Folded) > folded);
+    // With `$first` and `$last` the output follows the order of the index: no span is tried.
+    let ordered = vec![together[0].clone(), group(Value::Null)];
+    let tried: u64 = index_runs().iter().sum();
+    assert_eq!(aggregate(&mut c, &ordered, false), aggregate(&mut c, &ordered, true));
+    assert_eq!(index_runs().iter().sum::<u64>(), tried);
+    node.stop();
+}
+
+/// A span longer than one part (010 FR-034). On a node of two cores each partition holds some
+/// 1,500 documents and a third of them have each value of `k`, all over the partition: the cap
+/// of the span, twice its 500 keys and 256, is over the 1,024 documents of a part and under the
+/// partition's. The core stops at the cap and not at the end of the part that passes it, which
+/// here is the end of the span, and the answer comes from the index plan.
+#[test]
+fn a_core_leaves_at_its_cap_a_span_longer_than_one_part() {
+    /// The values of `k`: one document in three holds each.
+    const KINDS: i32 = 3;
+    let config = NodeConfig { cores: Some(2), ..common::config(Vec::new()) };
+    let node = Node::start(config, DiskPlace::Memory, None).unwrap();
+    assert!(node.wait_ready(READY));
+    let mut c = Client::new(&node);
+    assert!(ok(&c.run("app", Document::new().with("create", "c"))));
+    for at in (0..DOCS).step_by(500) {
+        let insert = Document::new().with("insert", "c").with("documents", docs(at..at + 500));
+        assert!(ok(&c.run("app", insert)));
+    }
+    let kind = op("$mod", Value::Array(vec!["$_id".into(), KINDS.into()]));
+    let set = Document::new().with("$set", Document::new().with("k", kind));
+    let all = Document::new()
+        .with("q", Document::new())
+        .with("u", Value::Array(vec![Value::Document(set)]))
+        .with("multi", true);
+    let update =
+        Document::new().with("update", "c").with("updates", Value::Array(vec![all.into()]));
+    assert!(ok(&c.run("app", update)));
+    let index = Document::new().with("key", Document::new().with("k", 1)).with("name", "k_1");
+    let indexes = Document::new()
+        .with("createIndexes", "c")
+        .with("indexes", Value::Array(vec![index.into()]));
+    assert!(ok(&c.run("app", indexes)));
+
+    let apart = vec![Document::new().with("$match", Document::new().with("k", 1)), totals()];
+    let one_place = aggregate(&mut c, &apart, true);
+    let (left, folded) = (folds_left(), runs(RunsOutcome::Folded));
+    // A core that declines while the partitions settle reads by the index, and the next
+    // aggregation tries again.
+    until("a span left at its cap", || {
+        let spread = runs(RunsOutcome::Spread);
+        assert_eq!(aggregate(&mut c, &apart, false), one_place);
+        assert_eq!(runs(RunsOutcome::Folded), folded, "a core folded a span past its cap");
+        (runs(RunsOutcome::Spread) > spread).then_some(())
+    });
+    assert!(folds_left() > left, "no core left a span");
     node.stop();
 }

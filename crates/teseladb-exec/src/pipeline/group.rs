@@ -322,6 +322,36 @@ impl Group {
     }
 }
 
+impl Group {
+    /// Whether the stage may give the same output whatever the order of its input (010
+    /// FR-034): one group, since its `_id` is a constant (the groups of a key come out in the
+    /// order their first documents came), and accumulators whose state does not depend on the
+    /// order ([`Accumulator::order_free`]).
+    pub fn order_free(&self) -> bool {
+        matches!(self.id, Expr::Literal(_)) && self.outputs.iter().all(|(_, a)| a.order_free())
+    }
+
+    /// [`Group::merge_parts`] of parts that are not the consecutive parts of the input in its
+    /// order: the spans of the document keys of an index scan, which the index gives in another
+    /// order (010 FR-034). `None` also when the stage is not [`Group::order_free`] or a state
+    /// is not the one of its input taken in any order; the caller then runs the stage over the
+    /// input in its order.
+    pub fn merge_parts_in_any_order(
+        &self,
+        parts: Vec<PartialGroups>,
+        env: &dyn Env,
+        sbe: bool,
+    ) -> Result<Option<Vec<Document>>, MqlError> {
+        let exact = |p: &PartialGroups| {
+            p.list.iter().all(|(_, _, states)| states.iter().all(Part::exact_in_any_order))
+        };
+        if !self.order_free() || !parts.iter().all(exact) {
+            return Ok(None);
+        }
+        self.merge_parts(parts, env, sbe)
+    }
+}
+
 /// A part of the input of [`Group::partial_fed`] (010 FR-033).
 pub enum Fed<'a> {
     /// Documents.

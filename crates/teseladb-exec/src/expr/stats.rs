@@ -154,18 +154,34 @@ impl Total {
         self.count += 1;
     }
 
+    /// 2^53: the integers up to it are doubles, and so are their sums while they stay there.
+    const EXACT: f64 = (1u64 << 53) as f64;
+    /// The most the high half of a value (`add_long`) can stand above the value, twice.
+    const HALVES: f64 = (1u64 << 33) as f64;
+
+    /// Whether it took only integers (doubles included) and no decimal, with every double it
+    /// keeps exact.
+    fn only_integers(&self) -> bool {
+        !self.inexact && self.decimals.is_none() && self.doubles.lo == 0.0
+    }
+
+    /// Whether this total is the one of its numbers added in any order (010 FR-034): only
+    /// integers whose magnitudes add up to at most 2^53, so that every running total is exact
+    /// whichever number comes first.
+    pub(crate) fn exact_in_any_order(&self) -> bool {
+        self.only_integers() && self.magnitude + Total::HALVES <= Total::EXACT
+    }
+
     /// Takes in `later`, the total of the numbers that came after this one's, when the result is
     /// the one adding them all one at a time gives (010 FR-034): both only integers (doubles
     /// included) whose magnitudes add up to at most 2^53, so that every double either total kept
     /// was exact and so is every running total of the whole. Returns whether it took it; the
     /// caller does not merge otherwise.
     pub(crate) fn merge_exact(&mut self, later: &Total) -> bool {
-        // 2^53: the integers up to it are doubles, and so are their sums while they stay there.
-        const EXACT: f64 = (1u64 << 53) as f64;
-        // The most the high half of a value (`add_long`) can stand above the value, twice.
-        const HALVES: f64 = (1u64 << 33) as f64;
-        let exact = |t: &Total| !t.inexact && t.decimals.is_none() && t.doubles.lo == 0.0;
-        if !exact(self) || !exact(later) || self.magnitude + later.magnitude + HALVES > EXACT {
+        if !self.only_integers() || !later.only_integers() {
+            return false;
+        }
+        if self.magnitude + later.magnitude + Total::HALVES > Total::EXACT {
             return false;
         }
         self.ints += later.ints;

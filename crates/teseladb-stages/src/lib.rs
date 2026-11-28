@@ -116,6 +116,48 @@ pub enum Stage {
     /// An aggregation that could split over the ranges and read by an index with its documents
     /// instead, from its plan to its results.
     AggByIndex,
+    /// An aggregation read by an index whose documents lie together, folded on the cores over
+    /// the spans of its entries' keys (010 FR-034), from its plan to its results.
+    AggIndexRuns,
+    /// The part of [`Stage::AggIndexRuns`] that reads the entries of the index scan alone, on
+    /// the connection's thread.
+    AggRunsEntries,
+    /// The part of [`Stage::AggIndexRuns`] from sending the spans of the entries' document
+    /// keys to their cores until the last one answers.
+    AggRunsFold,
+    /// One of those spans in its core, from the core taking it to its answer: its own scan
+    /// and fold, without the way there and back.
+    FoldSpanCore,
+    /// A range of an aggregation's scan folded in its core (010 FR-034), from the core taking
+    /// its first part to its answer, with the waits of its next parts in the background queue.
+    FoldRangeCore,
+    /// A client's `find` on this node, from its dispatch to its answer: what the node took
+    /// of what the client measured.
+    CmdFind,
+    /// A client's `insert` on this node, from its dispatch to its answer: what the node took
+    /// of what the client measured.
+    CmdInsert,
+    /// A client's `update` on this node, from its dispatch to its answer: what the node took
+    /// of what the client measured.
+    CmdUpdate,
+    /// A client's `delete` on this node, from its dispatch to its answer: what the node took
+    /// of what the client measured.
+    CmdDelete,
+    /// A client's `findAndModify` on this node, from its dispatch to its answer: what the node took
+    /// of what the client measured.
+    CmdFindAndModify,
+    /// A client's `aggregate` on this node, from its dispatch to its answer: what the node took
+    /// of what the client measured.
+    CmdAggregate,
+    /// A client's `getMore` on this node, from its dispatch to its answer: what the node took
+    /// of what the client measured.
+    CmdGetMore,
+    /// A client's `commitTransaction` on this node, from its dispatch to its answer: what the node took
+    /// of what the client measured.
+    CmdCommit,
+    /// A client's any other command on this node, from its dispatch to its answer: what the node took
+    /// of what the client measured.
+    CmdOther,
     /// A background request's wait in its core's background queue until the core runs it (012
     /// FR-030).
     BackgroundWait,
@@ -184,7 +226,7 @@ pub enum Stage {
 
 impl Stage {
     /// Every stage, in the order `/metrics` gives them.
-    pub const ALL: [Stage; 63] = [
+    pub const ALL: [Stage; 77] = [
         Stage::WriteLatchWait,
         Stage::WriteProposeToApplied,
         Stage::WriteRange,
@@ -225,6 +267,20 @@ impl Stage {
         Stage::HlcBoundWrite,
         Stage::AggScattered,
         Stage::AggByIndex,
+        Stage::AggIndexRuns,
+        Stage::AggRunsEntries,
+        Stage::AggRunsFold,
+        Stage::FoldSpanCore,
+        Stage::FoldRangeCore,
+        Stage::CmdFind,
+        Stage::CmdInsert,
+        Stage::CmdUpdate,
+        Stage::CmdDelete,
+        Stage::CmdFindAndModify,
+        Stage::CmdAggregate,
+        Stage::CmdGetMore,
+        Stage::CmdCommit,
+        Stage::CmdOther,
         Stage::BackgroundWait,
         Stage::StatsPass,
         Stage::StatsRead,
@@ -293,6 +349,20 @@ impl Stage {
             Stage::HlcBoundWrite => "hlc_bound_write",
             Stage::AggScattered => "agg_scattered",
             Stage::AggByIndex => "agg_by_index",
+            Stage::AggIndexRuns => "agg_index_runs",
+            Stage::AggRunsEntries => "agg_runs_entries",
+            Stage::AggRunsFold => "agg_runs_fold",
+            Stage::FoldSpanCore => "fold_span_core",
+            Stage::FoldRangeCore => "fold_range_core",
+            Stage::CmdFind => "cmd_find",
+            Stage::CmdInsert => "cmd_insert",
+            Stage::CmdUpdate => "cmd_update",
+            Stage::CmdDelete => "cmd_delete",
+            Stage::CmdFindAndModify => "cmd_find_and_modify",
+            Stage::CmdAggregate => "cmd_aggregate",
+            Stage::CmdGetMore => "cmd_get_more",
+            Stage::CmdCommit => "cmd_commit",
+            Stage::CmdOther => "cmd_other",
             Stage::BackgroundWait => "background_wait",
             Stage::StatsPass => "stats_pass",
             Stage::StatsRead => "stats_read",

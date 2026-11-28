@@ -44,7 +44,7 @@ use crate::authz_lease::{AuthGate, AuthLeaseDriver};
 use crate::catalog_ops::{CatalogAnswer, CatalogOps, CatalogReq, CatalogSender};
 use crate::clustertime_keys::KeyDriver;
 use crate::coresm::{CoreOutput, CoreSm, Group0Holder};
-use crate::data::{DataCore, DataReq, DataSender, IoOwner};
+use crate::data::{DataCore, DataReq, DataSender, Fold, IoOwner};
 use crate::data_wire::RemoteReq;
 use crate::forward::{GATE_BEHIND, GATE_HELD, Request};
 use crate::frames::{from_wire, to_wire};
@@ -2043,6 +2043,11 @@ impl CoreLogic for NodeLogic {
         match msg {
             NodeMsg::Data(DataReq::Remote(_, req) | DataReq::At(_, _, req), _)
             | NodeMsg::Forwarded(_, _, req) => remote_class(req),
+            // The span of the document keys of an index scan (a fold with a cap, 010 FR-034) is
+            // the work of the batches of keys that scan would send, which run with the document
+            // operations: in the background's queue the aggregation waited for the slowest of
+            // its cores (002 run n2: 5.9 ms an aggregation, the parts' wait with a p90 of 1 ms).
+            NodeMsg::Data(DataReq::Folds(_, _, Fold(_, Some(_))), _) => ServiceClass::Foreground,
             // An aggregation's part reads a whole range's part: behind the document operations.
             NodeMsg::Data(DataReq::Partial(..) | DataReq::Folds(..) | DataReq::FoldsNext(_), _) => {
                 ServiceClass::Background
@@ -3108,6 +3113,30 @@ mod tests {
         let (tx, _rx) = channel();
         let msg = NodeMsg::Data(DataReq::Get { key: vec![1] }, tx);
         assert_eq!(l.service_class(&msg), ServiceClass::Foreground);
+        // An aggregation's parts of a range go behind the document operations; the span of an
+        // index scan's document keys, which has a cap of documents, runs with them, and what it
+        // leaves for later goes behind as any part (010 FR-034).
+        // A program as it travels: no `$match`, one group, the classic engine and its limit.
+        let group = teseladb_bson::Document::new().with("_id", teseladb_bson::Value::Null);
+        let written = teseladb_bson::Document::new()
+            .with("m", teseladb_bson::Value::Array(Vec::new()))
+            .with("g", group)
+            .with("s", false)
+            .with("l", 1_i64 << 20)
+            .to_bytes()
+            .expect("small");
+        let program = teseladb_exec::pipeline::Program::decode(&written).expect("a program");
+        let program = std::sync::Arc::new(program);
+        let folds = |most: Option<usize>| {
+            let (tx, _rx) = channel();
+            let fold = Fold(program.clone(), most);
+            NodeMsg::Data(DataReq::Folds(teseladb_types::GroupId(1), scan(256), fold), tx)
+        };
+        assert_eq!(l.service_class(&folds(None)), ServiceClass::Background);
+        assert_eq!(l.service_class(&folds(Some(300))), ServiceClass::Foreground);
+        let (tx, _rx) = channel();
+        let next = NodeMsg::Data(DataReq::FoldsNext(7), tx);
+        assert_eq!(l.service_class(&next), ServiceClass::Background);
     }
 
     #[test]

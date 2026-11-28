@@ -5,6 +5,8 @@
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use teseladb_stages::Stage;
+
 /// The name of the histogram.
 pub const NAME: &str = "teseladb_command_duration_seconds";
 /// The upper bounds of the buckets, in microseconds: 1 ms, 5 ms, 10 ms, 50 ms, 100 ms, 500 ms, 1 s
@@ -28,6 +30,30 @@ fn bucket(micros: u64) -> usize {
 pub fn record(micros: u64) {
     COUNTS[bucket(micros)].fetch_add(1, Ordering::Relaxed);
     SUM_MICROS.fetch_add(micros, Ordering::Relaxed);
+}
+
+/// The stage of the commands of the kind of `name`, a command's canonical name (012
+/// FR-015): the ones a load is made of each have theirs, and the rest share one.
+#[must_use]
+pub fn stage_of(name: &str) -> Stage {
+    match name {
+        "find" => Stage::CmdFind,
+        "insert" => Stage::CmdInsert,
+        "update" => Stage::CmdUpdate,
+        "delete" => Stage::CmdDelete,
+        "findAndModify" => Stage::CmdFindAndModify,
+        "aggregate" => Stage::CmdAggregate,
+        "getMore" => Stage::CmdGetMore,
+        "commitTransaction" => Stage::CmdCommit,
+        _ => Stage::CmdOther,
+    }
+}
+
+/// Counts a command of the kind of `name` that took `micros`, in the histogram of every
+/// command and in the stage of its kind.
+pub fn record_of(name: &str, micros: u64) {
+    record(micros);
+    teseladb_stages::record(stage_of(name), micros.saturating_mul(1_000));
 }
 
 /// `micros` in seconds as Prometheus writes a number: `0.001`, `1`, `5`.
@@ -82,5 +108,28 @@ mod tests {
             .find_map(|l| l.strip_prefix("teseladb_command_duration_seconds_count ")?.parse().ok())
             .unwrap_or_default();
         assert!(count >= 2, "{out}");
+    }
+
+    #[test]
+    fn a_command_counts_in_the_stage_of_its_kind() {
+        let kinds = [
+            ("find", Stage::CmdFind),
+            ("insert", Stage::CmdInsert),
+            ("update", Stage::CmdUpdate),
+            ("delete", Stage::CmdDelete),
+            ("findAndModify", Stage::CmdFindAndModify),
+            ("aggregate", Stage::CmdAggregate),
+            ("getMore", Stage::CmdGetMore),
+            ("commitTransaction", Stage::CmdCommit),
+            ("ping", Stage::CmdOther),
+        ];
+        // Other tests of this process dispatch commands too: at least this one counts.
+        for (name, stage) in kinds {
+            assert_eq!(stage_of(name), stage, "{name}");
+            let before = (teseladb_stages::count(stage), teseladb_stages::total_nanos(stage));
+            record_of(name, 250);
+            assert!(teseladb_stages::count(stage) > before.0, "{name}");
+            assert!(teseladb_stages::total_nanos(stage) >= before.1 + 250_000, "{name}");
+        }
     }
 }

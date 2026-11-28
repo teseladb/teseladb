@@ -1573,6 +1573,22 @@ impl Backend for ServerBackend {
         Ok(self.scatter_spans(spans, program, concern))
     }
 
+    fn folds_runs(&self) -> bool {
+        self.plain_reads()
+    }
+
+    fn scatter_groups_runs(
+        &mut self,
+        runs: &[teseladb_wire::commands::Run],
+        program: &Arc<teseladb_exec::pipeline::Program>,
+        concern: ReadConcern,
+    ) -> Result<teseladb_wire::commands::RunsFold, CommandError> {
+        let began = Instant::now();
+        let folded = self.scatter_runs(runs, program, concern);
+        stage_since(Stage::AggRunsFold, began);
+        Ok(folded)
+    }
+
     fn fetch_documents(
         &mut self,
         keys: &[Vec<u8>],

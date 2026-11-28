@@ -475,7 +475,7 @@ fn keys<B: Backend + ?Sized>(
 ) -> Result<bool, CommandError> {
     let mut read = 0;
     while read < want {
-        let chunk = (want - read).min(KEY_CHUNK);
+        let chunk = key_chunk(want, read);
         let rows = match backward {
             true => backend.scan_back(start, to, chunk, concern)?,
             false => backend.scan(from, end, chunk, concern)?,
@@ -492,6 +492,19 @@ fn keys<B: Backend + ?Sized>(
         }
     }
     Ok(false)
+}
+
+/// The keys of an index a read asks for at a time, for a pull of `want` with `read` of them
+/// read. A pull that wants less than a full one reads a chunk at a time, since its caller may
+/// stop at any entry. A full pull, or more, belongs to a caller that reads its scan to the end
+/// (an aggregation that folds the spans of its entries' documents, 010 FR-034): it reads all
+/// that is left at once, because each read is a trip over every partition of the collection.
+fn key_chunk(want: usize, read: usize) -> usize {
+    let left = want.saturating_sub(read);
+    match want >= MOST_PULLED {
+        true => left,
+        false => left.min(KEY_CHUNK),
+    }
 }
 
 /// The entry of an index other than that of `_id` stored at `key` with `value`; `head` is the

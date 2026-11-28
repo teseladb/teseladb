@@ -126,10 +126,12 @@ pub enum DataReq {
     FoldsNext(u64),
 }
 
-/// The program of an aggregation that a core runs over the documents of its range (010 FR-034).
+/// The program of an aggregation that a core runs over the documents of its range (010 FR-034),
+/// and the most documents a [`DataReq::Folds`] may examine before the core leaves its span:
+/// the cap of a span of an index scan's document keys, none for a scan of the collection.
 /// Two are equal when they are the same program.
 #[derive(Clone, Debug)]
-pub struct Fold(pub Arc<teseladb_exec::pipeline::Program>);
+pub struct Fold(pub Arc<teseladb_exec::pipeline::Program>, pub Option<usize>);
 
 impl PartialEq for Fold {
     fn eq(&self, other: &Fold) -> bool {
@@ -150,6 +152,9 @@ pub struct Folded {
     pub examined: usize,
     /// Where the scan of the range goes on, when it stopped at its number of documents.
     pub next: Option<Vec<u8>>,
+    /// The core left the span of a [`DataReq::Folds`]: it held more documents than its cap
+    /// ([`Fold`], 010 FR-034). It gives no groups then.
+    pub left: bool,
 }
 
 impl PartialEq for Folded {
@@ -160,7 +165,8 @@ impl PartialEq for Folded {
         };
         let before = self.before.len() == other.before.len()
             && self.before.iter().zip(&other.before).all(|(a, b)| Arc::ptr_eq(a, b));
-        same && before && self.examined == other.examined && self.next == other.next
+        let rest = self.examined == other.examined && self.next == other.next;
+        same && before && rest && self.left == other.left
     }
 }
 
@@ -389,6 +395,24 @@ pub fn folds_gone_on() -> u64 {
     FOLDS_GONE_ON.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Spans of an index scan's document keys a core left because they held more documents than
+/// their cap.
+static FOLDS_LEFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The spans of an index scan's document keys the cores left since the process started: each
+/// held more documents than its cap (010 FR-034).
+pub fn folds_left() -> u64 {
+    FOLDS_LEFT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The documents of the next part of a fold whose span may still examine `left` under its cap
+/// (010 FR-034), when a part takes `limit`; `None` is a fold without a cap. One past the cap at
+/// most: the part that passes it tells that the span holds more, and a part of its own size
+/// could end the span past the cap and fold it whole.
+pub(crate) fn part_under_cap(left: Option<usize>, limit: usize) -> usize {
+    left.map_or(limit, |left| limit.min(left.saturating_add(1)))
+}
+
 /// A [`DataReq::Folds`] the core goes on with: its range, where its span ends, its read concern,
 /// and the partial groups and documents of its parts so far.
 struct Folding {
@@ -399,6 +423,8 @@ struct Folding {
     examined: usize,
     /// The scan of its next part, while it waits for its [`DataReq::FoldsNext`].
     next: Option<RemoteReq>,
+    /// When the core took it, on the core's clock (012 FR-015).
+    began: Nanos,
 }
 
 /// A lookup whose point reads the host runs: who waits, its keys and filter, and the reads
@@ -442,6 +468,7 @@ fn folded(
                 groups,
                 examined: rows.len(),
                 next,
+                left: false,
             }))
         }
         _ => Err(RangeError::Unavailable),
@@ -454,7 +481,7 @@ fn folded_pieces(pieces: &[Piece], fold: &Fold, limit: usize) -> DataReply {
     let (inputs, examined, next) = inputs_of(pieces, limit);
     note_fold_documents(examined);
     let groups = fold.0.run_inputs(&inputs).map(Arc::new);
-    DataReply::Partial(Folded { before: Vec::new(), groups, examined, next })
+    DataReply::Partial(Folded { before: Vec::new(), groups, examined, next, left: false })
 }
 
 /// The inputs of a program from the pieces of a scan of at most `limit` documents, the documents
@@ -1359,7 +1386,7 @@ impl DataCore {
                 Client::Partial(to, fold, limit, folding) if matches!(r, Ok(Reply::Pieces(_))) => {
                     let Ok(Reply::Pieces(pieces)) = r else { unreachable!("checked") };
                     let part = Ok(folded_pieces(&pieces, &fold, limit));
-                    self.go_on_folding((to, fold, limit, folding), part);
+                    self.go_on_folding((to, fold, limit, folding), part, now);
                 }
                 Client::Worked(client, work, limit) if matches!(r, Ok(Reply::Pieces(_))) => {
                     let Ok(Reply::Pieces(pieces)) = r else { unreachable!("checked") };
@@ -1395,6 +1422,7 @@ impl DataCore {
                         before: Vec::new(),
                         examined: 0,
                         next: None,
+                        began: now,
                     })
                 }),
             ),
@@ -1416,6 +1444,7 @@ impl DataCore {
         &mut self,
         (to, fold, limit, folding): (DataSender, Fold, usize, Option<Box<Folding>>),
         part: Result<DataReply, RangeError>,
+        now: Nanos,
     ) {
         let Some(mut folding) = folding else {
             let _ = to.send(part);
@@ -1429,11 +1458,40 @@ impl DataCore {
             }
         };
         let go_on = part.next.clone().filter(|n| folding.end.is_empty() || *n < folding.end);
+        // What the fold took in its core, from taking it to its answer (012 FR-015): a span of
+        // an index scan's keys, or a range of a scan with the waits of its parts.
+        let stage = match fold.1 {
+            Some(_) => teseladb_stages::Stage::FoldSpanCore,
+            None => teseladb_stages::Stage::FoldRangeCore,
+        };
+        let answered = |folding: &Folding| {
+            teseladb_stages::record(stage, now.0.saturating_sub(folding.began.0));
+        };
         match (go_on, part.groups.clone()) {
             (Some(next), Some(groups)) => {
                 folding.before.push(groups);
                 folding.examined += part.examined;
+                // The span holds more than its cap and has more to give: the core leaves it,
+                // and its caller reads the documents by their index (010 FR-034).
+                if fold.1.is_some_and(|most| folding.examined > most) {
+                    FOLDS_LEFT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    answered(&folding);
+                    let examined = folding.examined;
+                    let left = Folded {
+                        before: Vec::new(),
+                        groups: None,
+                        examined,
+                        next: None,
+                        left: true,
+                    };
+                    let _ = to.send(Ok(DataReply::Partial(left)));
+                    return;
+                }
                 FOLDS_GONE_ON.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // The next part's documents are also what its answer is measured against to
+                // tell whether it stopped at its limit or at the end of the span ([`folded`]).
+                let left = fold.1.map(|most| most.saturating_sub(folding.examined));
+                let limit = part_under_cap(left, limit);
                 let scan = RemoteReq::Scan {
                     start: next,
                     end: folding.end.clone(),
@@ -1448,6 +1506,7 @@ impl DataCore {
                 self.folds_due.push(id);
             }
             _ => {
+                answered(&folding);
                 let mut before = std::mem::take(&mut folding.before);
                 before.extend(part.before);
                 let examined = folding.examined + part.examined;
@@ -1523,7 +1582,7 @@ impl DataCore {
             Client::Local(to, None) => drop(to.send(r.map(DataReply::Remote))),
             Client::Partial(to, fold, limit, folding) => {
                 let part = folded(r, &fold, limit);
-                self.go_on_folding((to, fold, limit, folding), part);
+                self.go_on_folding((to, fold, limit, folding), part, now);
             }
             Client::Worked(client, work, limit) => {
                 // A refusal goes back as it is: the node's handle sends it on to the leader.
@@ -2070,6 +2129,18 @@ fn remote_reply(reply: Reply) -> Result<RemoteReply, RangeError> {
 #[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_part_of_a_capped_span_ends_one_document_past_what_is_left_of_its_cap() {
+        // Without a cap, the part's own size.
+        assert_eq!(part_under_cap(None, 1024), 1024);
+        // A cap over a part: the first part is whole and the next one stops one past the cap.
+        assert_eq!(part_under_cap(Some(1256), 1024), 1024);
+        assert_eq!(part_under_cap(Some(1256 - 1024), 1024), 233);
+        // Nothing left of the cap: one document tells whether the span holds more.
+        assert_eq!(part_under_cap(Some(0), 1024), 1);
+        assert_eq!(part_under_cap(Some(usize::MAX), 1024), 1024);
+    }
     use crate::ranges::Ranges;
     use teseladb_io::engine::answer::{Receiver, channel};
     use teseladb_lsm::LsmConfig;

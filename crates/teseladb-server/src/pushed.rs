@@ -207,6 +207,16 @@ pub fn metrics(out: &mut String) {
     for (f, n) in Fallback::ALL.iter().zip(fallbacks()) {
         let _ = writeln!(out, "{name}{{work=\"{}\"}} {n}", f.label());
     }
+    let name = "teseladb_pushed_index_runs_total";
+    let _ = writeln!(
+        out,
+        "# HELP {name} Aggregations by an index that could fold the spans of its entries' document keys on the cores, by what became of them."
+    );
+    let _ = writeln!(out, "# TYPE {name} counter");
+    let outcomes = teseladb_wire::commands::RunsOutcome::ALL;
+    for (outcome, n) in outcomes.iter().zip(teseladb_wire::commands::index_runs()) {
+        let _ = writeln!(out, "{name}{{outcome=\"{}\"}} {n}", outcome.label());
+    }
 }
 
 /// Where the scan of a range goes on after `rows`, a part of at most `limit` documents: after its

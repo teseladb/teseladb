@@ -397,6 +397,28 @@ impl Scatter {
         let Some(groups) = self.group.merge_parts(parts, env, sbe)? else { return Ok(None) };
         pipeline.run_from(self.at, (groups, None), env, sbe).map(|(docs, _)| Some(docs))
     }
+
+    /// Whether the pipeline may give the same output whatever the order its `$group` takes its
+    /// input in ([`Group::order_free`]): what lets its parts be read in another order than the
+    /// one a plan would give the documents in (010 FR-034).
+    pub fn order_free(&self) -> bool {
+        self.group.order_free()
+    }
+
+    /// [`Scatter::finish`] from the partial groups of parts that are not the consecutive parts
+    /// of the input in its order ([`Group::merge_parts_in_any_order`]): `None` also when the
+    /// output would depend on that order.
+    pub fn finish_in_any_order(
+        &self,
+        pipeline: &Pipeline,
+        parts: Vec<PartialGroups>,
+        env: &dyn Env,
+    ) -> Result<Option<Vec<Document>>, MqlError> {
+        let sbe = self.program.sbe;
+        let merged = self.group.merge_parts_in_any_order(parts, env, sbe)?;
+        let Some(groups) = merged else { return Ok(None) };
+        pipeline.run_from(self.at, (groups, None), env, sbe).map(|(docs, _)| Some(docs))
+    }
 }
 
 impl Pipeline {

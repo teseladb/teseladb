@@ -1254,6 +1254,25 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         Ok(found)
     }
 
+    fn folds_runs(&self) -> bool {
+        self.inner.folds_runs()
+    }
+
+    fn scatter_groups_runs(
+        &mut self,
+        runs: &[crate::commands::Run],
+        program: &std::sync::Arc<teseladb_exec::pipeline::Program>,
+        concern: ReadConcern,
+    ) -> Result<crate::commands::RunsFold, CommandError> {
+        let found = self.call(|b| b.scatter_groups_runs(runs, program, concern))?;
+        self.check()?;
+        // Every document the cores examined counts, as in a scan of the collection.
+        if let crate::commands::RunsFold::Folded(s) = &found {
+            self.report.docs += s.examined as u64;
+        }
+        Ok(found)
+    }
+
     fn fetch_documents(
         &mut self,
         keys: &[Vec<u8>],

@@ -564,7 +564,28 @@ pub(crate) enum Part {
     Count(i64),
 }
 
+impl Part {
+    /// Whether this state is the one of its input taken in any order (010 FR-034): a count, or
+    /// a total that is exact whichever number comes first ([`Total::exact_in_any_order`]). An
+    /// extreme keeps the first of the values that compare equal, and `$first` and `$last` the
+    /// ends of the input.
+    pub(crate) fn exact_in_any_order(&self) -> bool {
+        match self {
+            Part::Count(_) => true,
+            Part::Total(t) => t.exact_in_any_order(),
+            Part::Extreme(_) | Part::One(_) => false,
+        }
+    }
+}
+
 impl Accumulator {
+    /// Whether the state of this accumulator may be the same whatever the order of its input
+    /// (010 FR-034): `$sum`, `$avg` and `$count`, when their totals are exact in any order
+    /// ([`Part::exact_in_any_order`]).
+    pub(crate) fn order_free(&self) -> bool {
+        matches!(self, Accumulator::Count | Accumulator::Unary(Unary::Sum | Unary::Avg, _))
+    }
+
     /// Whether the states of this accumulator over consecutive parts merge ([`Part`]).
     pub(crate) fn merges(&self) -> bool {
         matches!(

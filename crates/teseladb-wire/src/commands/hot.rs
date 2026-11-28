@@ -55,6 +55,9 @@ pub struct Hot {
     /// How often each index served a query plan, and since when (`$indexStats`, 010 FR-018), in
     /// stripes of their own locks.
     pub index_usage: super::index_usage::IndexUses,
+    /// The indexes whose documents lie apart: an aggregation by one of them does not try to
+    /// fold the spans of its keys on the cores (010 FR-034).
+    pub index_runs: super::index_runs::RunsMemo,
 }
 
 impl Default for Hot {
@@ -73,6 +76,7 @@ impl Default for Hot {
             ops: crate::ops::Ops::default(),
             counters: super::diagnostics::AtomicOpCounters::default(),
             index_usage: super::index_usage::IndexUses::default(),
+            index_runs: super::index_runs::RunsMemo::default(),
         }
     }
 }

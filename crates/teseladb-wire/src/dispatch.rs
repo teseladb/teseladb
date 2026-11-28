@@ -293,7 +293,7 @@ fn record(conn: &Connection, req: &Request, action: &Action, shared: &Shared, mi
         Some(Value::String(v)) => Some(v.as_str()),
         _ => None,
     };
-    crate::commands::durations::record(micros);
+    crate::commands::durations::record_of(canonical(req.name()), micros);
     // This thread's stripe of the node's command counters, not the node's lock (H-013).
     let hot = crate::commands::hot::of(shared);
     let mut g = hot.stats.stripe();

@@ -244,6 +244,16 @@ pub struct Mem {
     pub ordered_ids: bool,
     /// How many partitions a new collection is spread over (D-186); 0 or 1: none.
     pub partitions: u8,
+    /// Whether it folds the spans of an index scan's document keys where they are stored, as a
+    /// node's cores do (`Backend::scatter_groups_runs`, 010 FR-034).
+    pub folds_runs: bool,
+    /// Calls of `scatter_groups_runs` it took, those it folded and those a span of which held
+    /// more documents than its cap.
+    pub runs_asked: usize,
+    pub runs_folded: usize,
+    pub runs_left: usize,
+    /// Documents the folds of those spans examined.
+    pub runs_examined: usize,
     /// Calls of `write_all` with writes for several ranges at once (D-186).
     pub batches_at_once: usize,
     /// Answers of the other nodes that do not apply the write gates yet (007 FR-029).
@@ -289,6 +299,8 @@ pub struct Mem {
     pub range_live: BTreeMap<teseladb_types::GroupId, u64>,
     /// Documents the scans gave.
     pub scanned_rows: usize,
+    /// Reads of one interval ([`Backend::scan`]): each is a trip to the interval's ranges.
+    pub scans: usize,
     /// Reads of several spans at once ([`Backend::scan_spans`]), each a trip to the ranges.
     pub span_reads: usize,
     /// The spans those reads read, each also counted by `on_scan`.
@@ -1284,6 +1296,35 @@ impl Backend for Mem {
             .map(|all| all.into_iter().map(stored::document_rows).collect())
     }
 
+    fn folds_runs(&self) -> bool {
+        self.folds_runs
+    }
+
+    fn scatter_groups_runs(
+        &mut self,
+        runs: &[teseladb_wire::commands::Run],
+        program: &std::sync::Arc<teseladb_exec::pipeline::Program>,
+        concern: ReadConcern,
+    ) -> Result<teseladb_wire::commands::RunsFold, CommandError> {
+        use teseladb_wire::commands::RunsFold;
+        self.runs_asked += 1;
+        let mut all = teseladb_wire::commands::Scattered::default();
+        for run in runs {
+            let rows = self.scan_stored(&run.start, &run.end, usize::MAX, concern)?;
+            // The cores of a span leave it once they examined more documents than its cap.
+            if rows.len() > run.most {
+                self.runs_left += 1;
+                return Ok(RunsFold::Left);
+            }
+            let Some(groups) = program.run(&rows) else { return Ok(RunsFold::Declined) };
+            all.examined += rows.len();
+            all.parts.push(groups);
+        }
+        self.runs_folded += 1;
+        self.runs_examined += all.examined;
+        Ok(RunsFold::Folded(all))
+    }
+
     fn scan(
         &mut self,
         start: &[u8],
@@ -1291,6 +1332,7 @@ impl Backend for Mem {
         limit: usize,
         concern: ReadConcern,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CommandError> {
+        self.scans += 1;
         self.scan_stored(start, end, limit, concern).map(stored::document_rows)
     }
 

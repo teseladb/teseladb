@@ -19,12 +19,13 @@ use teseladb_mql::{Extensions, MqlError};
 use teseladb_range::read::ReadConcern;
 
 use super::engines::NodeExtensions;
+use super::index_runs::{self, IndexOf, Run, RunsOutcome};
 use super::mutation::from_mql;
 use super::query::{
     DEFAULT_FIRST_BATCH, QueryCursor, Source, command_let, documents_of, for_each_match_with, keep,
     target,
 };
-use super::{Backend, Ctx, args, names};
+use super::{Backend, Ctx, RunsFold, args, names};
 use crate::error::{BAD_VALUE, CommandError, FAILED_TO_PARSE, INVALID_NAMESPACE, TYPE_MISMATCH};
 
 /// The key of a 2d index's field.
@@ -1112,17 +1113,21 @@ pub(crate) fn aggregate_from<B: Backend + ?Sized>(
             &ns,
             (&stages, a.vars.as_ref()),
             a.concern,
-            (pipeline.reads_index_key(), scatter.is_some()),
+            (
+                pipeline.reads_index_key(),
+                scatter.as_ref().map(teseladb_exec::pipeline::Scatter::order_free),
+            ),
         )
         .map_err(|e| executor_on(&ns_text, e))?,
         false => None,
     };
-    let (scan, planned) = match planned {
-        Some(Read::Scan(coll)) => (Some(coll), None),
-        Some(Read::Planned(read)) => (None, Some(read)),
-        None => (None, None),
+    let (scan, planned, runs) = match planned {
+        Some(Read::Scan(coll)) => (Some(coll), None, None),
+        Some(Read::Planned(read)) => (None, Some(read), None),
+        Some(Read::Runs(runs, index)) => (None, None, Some((runs, index))),
+        None => (None, None, None),
     };
-    let by_index = scatter.is_some() && planned.is_some();
+    let mut by_index = scatter.is_some() && planned.is_some();
     if by_index {
         // What the read by the index took of the whole (012 FR-015): the rest is the pipeline.
         let took = ctx.backend.now_micros().saturating_sub(began).saturating_mul(1_000);
@@ -1130,7 +1135,7 @@ pub(crate) fn aggregate_from<B: Backend + ?Sized>(
     }
     let (docs, metas, sbe, applied) = match planned {
         Some((docs, metas, applied)) => (docs, metas, true, applied),
-        None if scan.is_some() => (Vec::new(), None, true, 0),
+        None if scan.is_some() || runs.is_some() => (Vec::new(), None, true, 0),
         None if on_collection && pipeline.reads_collection() => {
             let (docs, sbe) = read_engine(&mut *ctx.backend, Some(ctx.shared), &ns, a.concern)?;
             (docs, None, sbe, 0)
@@ -1156,18 +1161,29 @@ pub(crate) fn aggregate_from<B: Backend + ?Sized>(
         err
     };
     pipeline.check_plan(&env).map_err(from_mql)?;
-    let scattered = match (&scatter, &scan) {
-        (Some(split), Some(coll)) => run_scattered(&env, (&pipeline, split), coll, a.concern)
+    let scattered = match (&scatter, &scan, &runs) {
+        (Some(split), Some(coll), _) => run_scattered(&env, (&pipeline, split), coll, a.concern)
             .map_err(|e| executor(from_mql(e)))?,
+        (Some(split), None, Some((runs, index))) => {
+            let (out, outcome, of_use) = run_over_runs(&env, (&pipeline, split), runs, a.concern)
+                .map_err(|e| executor(from_mql(e)))?;
+            // A fold that was of no use leaves its index to its plan for a while (010 FR-034).
+            if !of_use {
+                super::hot::of(ctx.shared).index_runs.spread(*index);
+            }
+            index_runs::count(outcome);
+            out
+        }
         _ => None,
     };
     let split = scattered.is_some();
-    let mut results = match (scattered, scan) {
-        (Some(out), _) => out,
-        (None, coll) => {
+    let by_runs = split && runs.is_some();
+    let mut results = match (scattered, scan, runs) {
+        (Some(out), _, _) => out,
+        (None, coll, runs) => {
             // The scan the split would have taken, read here.
-            let (docs, metas, sbe, applied) = match coll {
-                Some(coll) => {
+            let (docs, metas, sbe, applied) = match (coll, runs) {
+                (Some(coll), _) => {
                     let mut backend = env.backend.borrow_mut();
                     let filter = super::explain::planned_query(&stage_docs).0;
                     match scan_read(&mut **backend, &coll, &stage_docs, &filter, a.concern)
@@ -1181,7 +1197,38 @@ pub(crate) fn aggregate_from<B: Backend + ?Sized>(
                         }
                     }
                 }
-                None => (docs, metas, sbe, applied),
+                // The spans were not folded: the index plan reads its documents, as it did.
+                (None, Some(_)) => {
+                    let mut backend = env.backend.borrow_mut();
+                    let read_began = backend.now_micros();
+                    let mut inner = Ctx {
+                        backend: &mut **backend,
+                        shared: ctx.shared,
+                        db: ctx.db,
+                        cmd: ctx.cmd,
+                    };
+                    let flags = (pipeline.reads_index_key(), None);
+                    let stages = (stages.as_slice(), a.vars.as_ref());
+                    match plan_read(&mut inner, &ns, stages, a.concern, flags)
+                        .map_err(|e| executor_on(&ns_text, e))?
+                    {
+                        Some(Read::Planned((docs, metas, applied))) => {
+                            by_index = true;
+                            // What the read by the index took (012 FR-015), as when it is
+                            // planned at first.
+                            let took = backend.now_micros().saturating_sub(read_began);
+                            let stage = teseladb_stages::Stage::AggIndexRead;
+                            teseladb_stages::record(stage, took.saturating_mul(1_000));
+                            (docs, metas, true, applied)
+                        }
+                        _ => {
+                            let (docs, sbe) =
+                                read_engine(&mut **backend, Some(ctx.shared), &ns, a.concern)?;
+                            (docs, None, sbe, 0)
+                        }
+                    }
+                }
+                (None, None) => (docs, metas, sbe, applied),
             };
             pipeline
                 .run_after_matches(applied, (docs, metas), &env, sbe)
@@ -1189,10 +1236,11 @@ pub(crate) fn aggregate_from<B: Backend + ?Sized>(
                 .0
         }
     };
-    let way = match (split, by_index) {
-        (true, _) => Some(teseladb_stages::Stage::AggScattered),
-        (false, true) => Some(teseladb_stages::Stage::AggByIndex),
-        (false, false) => None,
+    let way = match (split, by_runs, by_index) {
+        (true, true, _) => Some(teseladb_stages::Stage::AggIndexRuns),
+        (true, false, _) => Some(teseladb_stages::Stage::AggScattered),
+        (false, _, true) => Some(teseladb_stages::Stage::AggByIndex),
+        (false, _, false) => None,
     };
     let vars = env.vars.clone();
     drop(env);
@@ -1385,9 +1433,10 @@ fn planned_read<B: Backend + ?Sized>(
     concern: ReadConcern,
     index_keys: bool,
 ) -> Result<Option<PlannedRead>, CommandError> {
-    Ok(match plan_read(ctx, ns, stages, concern, (index_keys, false))? {
+    Ok(match plan_read(ctx, ns, stages, concern, (index_keys, None))? {
         Some(Read::Planned(read)) => Some(read),
-        Some(Read::Scan(_)) | None => None,
+        // Without `scatter` the read is never left to the ranges or to the spans of an index.
+        Some(Read::Scan(_) | Read::Runs(..)) | None => None,
     })
 }
 
@@ -1413,24 +1462,57 @@ fn run_scattered<B: Backend + ?Sized>(
     }
 }
 
+/// [`run_scattered`] over the spans of the document keys of an index scan (010 FR-034): the
+/// output when they were folded and their groups merged, what became of the attempt and
+/// whether trying again makes sense. It does not when a span held more documents than its cap
+/// or the partial groups did not merge: the next aggregations by that index would pay the same
+/// fold for nothing. Without an output the caller reads by the index plan.
+fn run_over_runs<B: Backend + ?Sized>(
+    env: &WireEnv<'_, B>,
+    (pipeline, split): (&Pipeline, &teseladb_exec::pipeline::Scatter),
+    runs: &[Run],
+    concern: ReadConcern,
+) -> Result<(Option<Vec<Document>>, RunsOutcome, bool), teseladb_mql::MqlError> {
+    let found = env
+        .backend
+        .borrow_mut()
+        .scatter_groups_runs(runs, split.program(), concern)
+        .map_err(to_mql)?;
+    Ok(match found {
+        RunsFold::Folded(found) => match split.finish_in_any_order(pipeline, found.parts, env)? {
+            Some(out) => (Some(out), RunsOutcome::Folded, true),
+            None => (None, RunsOutcome::Declined, false),
+        },
+        RunsFold::Left => (None, RunsOutcome::Spread, false),
+        RunsFold::Declined => (None, RunsOutcome::Declined, true),
+    })
+}
+
 /// How the documents of an aggregation's collection are read.
 enum Read {
     /// Read already, by an index plan or a filtered scan.
     Planned(PlannedRead),
+    /// To be read through the spans `.0` of the document keys of its index scan, each folded
+    /// on the cores that hold it (010 FR-034), by the index `.1`; not read yet.
+    Runs(Vec<Run>, IndexOf),
     /// To be read by a scan of collection `.0` in key order, which may run on the cores that own
     /// its ranges (010 FR-034); not read yet.
     Scan(CollectionEntry),
 }
 
-/// [`planned_read`]; with `scatter`, a read that would scan the whole collection in key order is
-/// not done but given as [`Read::Scan`].
+/// [`planned_read`]; when the aggregation splits (`splits` given), a read that would scan the
+/// whole collection in key order is not done but given as [`Read::Scan`]. `splits` says whether
+/// its output is the same whatever the order of its input
+/// ([`teseladb_exec::pipeline::Scatter::order_free`]): only then may it read the spans of an
+/// index scan's document keys ([`Read::Runs`]), which come in another order than the entries.
 fn plan_read<B: Backend + ?Sized>(
     ctx: &mut Ctx<'_, B>,
     ns: &Namespace,
     (stages, vars): (&[RawValue<'_>], Option<&Document>),
     concern: ReadConcern,
-    (index_keys, scatter): (bool, bool),
+    (index_keys, splits): (bool, Option<bool>),
 ) -> Result<Option<Read>, CommandError> {
+    let (scatter, any_order) = (splits.is_some(), splits == Some(true));
     let stages: Vec<Document> = stages
         .iter()
         .map(|v| match v {
@@ -1497,6 +1579,15 @@ fn plan_read<B: Backend + ?Sized>(
     if scatter && plain && super::plan_exec::pushed_scan_wins(ctx.backend, &coll, &read)? {
         return Ok(Some(Read::Scan(coll)));
     }
+    // By an index whose documents lie together it splits as well: the spans of its entries'
+    // document keys go to their cores, each under its cap (010 FR-034). The spans give the
+    // documents in key order, not in the index's: only for an output that order does not change.
+    if any_order
+        && plain
+        && let Some((runs, index)) = index_runs_of(ctx, &coll, &read)?
+    {
+        return Ok(Some(Read::Runs(runs, index)));
+    }
     let note = super::plan_exec::CacheNote {
         shared: ctx.shared,
         ns,
@@ -1539,6 +1630,38 @@ fn plan_read<B: Backend + ?Sized>(
             .collect()
     });
     Ok(Some(Read::Planned((docs, metas, filter_of_leading_matches(&stages, &filter)))))
+}
+
+/// The spans of the document keys of `read`'s index scan and its index, when the aggregation
+/// may fold them on the cores (010 FR-034): `None` when the backend folds none for this
+/// command, the plan is not one scan of an index, its entries are few, or a fold by that index
+/// was of no use a while ago.
+fn index_runs_of<B: Backend + ?Sized>(
+    ctx: &mut Ctx<'_, B>,
+    coll: &CollectionEntry,
+    read: &super::plan_exec::ReadPlan<'_>,
+) -> Result<Option<(Vec<Run>, IndexOf)>, CommandError> {
+    if !index_runs::on() || !ctx.backend.folds_runs() {
+        return Ok(None);
+    }
+    let hot = super::hot::of(ctx.shared);
+    let skips = |index: u32| {
+        let skipped = hot.index_runs.skips((coll.tenant, coll.id, index));
+        if skipped {
+            index_runs::count(RunsOutcome::Skipped);
+        }
+        skipped
+    };
+    let began = ctx.backend.now_micros();
+    let Some((index, keys)) = super::plan_exec::index_plan_keys(ctx.backend, coll, read, &skips)?
+    else {
+        return Ok(None);
+    };
+    // What reading the entries alone took (012 FR-015).
+    let took = ctx.backend.now_micros().saturating_sub(began).saturating_mul(1_000);
+    teseladb_stages::record(teseladb_stages::Stage::AggRunsEntries, took);
+    let runs = index_runs::runs_of(&keys).filter(|runs| !runs.is_empty());
+    Ok(runs.map(|runs| (runs, (coll.tenant, coll.id, index))))
 }
 
 /// The read of a collection without an index plan: a scan that runs the filter of the

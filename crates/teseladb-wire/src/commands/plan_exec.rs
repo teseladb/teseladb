@@ -663,6 +663,74 @@ pub(crate) fn pushed_scan_wins<B: Backend + ?Sized>(
     Ok(stats.is_some_and(|(_, st)| st.pushed_scan_wins(&plans, &metas)))
 }
 
+/// The most entries of an index scan whose spans of document keys are folded on the cores
+/// ([`index_plan_keys`]): a scan with more is left to its plan, which reads them by pulls.
+const MOST_RUN_KEYS: usize = 1 << 20;
+
+/// The entries one pull of that read asks for: the scan is read to its end, so each pull takes
+/// in one trip to the ranges what four full pulls of a cursor would.
+const RUN_PULL: usize = 4 * MOST_PULLED;
+
+/// The catalog number of the index of `read`'s plan and the document keys of its entries, read
+/// without any document, for an aggregation that folds their spans on the cores (010 FR-034).
+/// Only when the plan is the read's one candidate and a scan of one index other than the one of
+/// `_id` (whose entries are the documents), with no hint, sort, limit or batch and no stage that
+/// reads the index key, on a collection whose document keys follow their primary keys. `None` otherwise, when `skips` says the index is left to its plan
+/// (asked before any entry is read) and when the scan has fewer than
+/// [`super::index_runs::FEWEST_KEYS`] entries or more than [`MOST_RUN_KEYS`].
+pub(crate) fn index_plan_keys<B: Backend + ?Sized>(
+    backend: &mut B,
+    coll: &CollectionEntry,
+    read: &ReadPlan<'_>,
+    skips: &dyn Fn(u32) -> bool,
+) -> Result<Option<(u32, Vec<Vec<u8>>)>, CommandError> {
+    let shaped = read.hint.is_some()
+        || read.index_keys
+        || read.key_only
+        || !read.sort.is_empty()
+        || read.limit.is_some()
+        || read.batch.is_some();
+    if shaped {
+        return Ok(None);
+    }
+    let indexes = plan_indexes(backend, coll)?;
+    let metas: Vec<IndexMeta> = indexes.iter().map(|i| i.meta.clone()).collect();
+    let request = Request {
+        parsed: Some(read.parsed),
+        sort: &read.sort,
+        hint: None,
+        intersect: read.intersect,
+    };
+    let plans = candidates(&request, &metas);
+    let [Access::Index(scan)] = plans.as_slice() else { return Ok(None) };
+    let index = &indexes[scan.index];
+    // Under a hash bucket the documents of neighbouring entries lie apart: only the keys of a
+    // collection spread over partitions, or kept in `_id` order, follow their primary keys.
+    let unbucketed = unbucketed(coll)?;
+    let follows_keys = unbucketed || coll.partitions().ok().is_some_and(|p| p.count() > 1);
+    if index.id_index || !follows_keys || skips(index.entry.id) {
+        return Ok(None);
+    }
+    let at = (coll.tenant, coll.id);
+    let mut scanned = entries(backend, at, index, scan, (read.concern, false), None)?;
+    while !scanned.read_all() {
+        scanned.pull(backend, RUN_PULL)?;
+        if scanned.ready_len() > MOST_RUN_KEYS {
+            return Ok(None);
+        }
+    }
+    let mut keys = Vec::with_capacity(scanned.ready_len());
+    while let Some(entry) = scanned.take() {
+        // An entry outside the scan's intervals names no document of it.
+        let Some(Entry { pk, doc, .. }) = entry else { continue };
+        keys.push(match doc {
+            Some((key, _)) => key,
+            None => super::plan_fetch::document_key(coll, unbucketed, &pk),
+        });
+    }
+    Ok((keys.len() >= super::index_runs::FEWEST_KEYS).then_some((index.entry.id, keys)))
+}
+
 /// The plans that go on after their estimates (010 FR-029): the one the statistics of the
 /// collection (`stats`) find cheapest by more than twice, alone, or those within twice the best
 /// estimate, which run a trial. Without statistics, or when a plan reads a field that has none,

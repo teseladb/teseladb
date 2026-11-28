@@ -56,6 +56,7 @@ pub mod http_parameters;
 pub mod index_build;
 pub mod index_maintenance;
 pub mod index_mod;
+pub mod index_runs;
 pub mod index_spec;
 pub(crate) mod index_usage;
 pub mod indexes;
@@ -143,6 +144,7 @@ use crate::failpoint::FailPoint;
 /// What a read of a span gives: `(key, document)` in key order.
 pub type Rows = Vec<(Vec<u8>, Vec<u8>)>;
 
+pub use index_runs::{Run, RunsOutcome, index_runs};
 pub use plan_fetch::Fetched;
 
 /// What [`Backend::scan_matching`] read.
@@ -167,6 +169,17 @@ pub struct Scattered {
     pub parts: Vec<teseladb_exec::pipeline::PartialGroups>,
     /// Documents examined.
     pub examined: usize,
+}
+
+/// What the cores gave for a [`Backend::scatter_groups_runs`] (010 FR-034).
+#[derive(Debug)]
+pub enum RunsFold {
+    /// The partial groups of every span.
+    Folded(Scattered),
+    /// A span held more documents than its cap, and its cores left it.
+    Left,
+    /// A core declined or a range moved, as in any split run.
+    Declined,
 }
 
 /// The most documents a scan hands its filter at once: a batch of the register machine
@@ -635,6 +648,23 @@ pub trait Backend {
             all.examined += part.examined;
         }
         Ok(Some(all))
+    }
+    /// Whether this command's reads may fold the spans of an index scan's document keys on the
+    /// cores ([`Backend::scatter_groups_runs`]): asked before the entries are read, since a
+    /// read that never does would read them twice. By default it never does.
+    fn folds_runs(&self) -> bool {
+        false
+    }
+    /// [`Backend::scatter_groups_spans`] over the spans of the document keys of an index scan
+    /// (010 FR-034), each with the most documents its cores may examine ([`Run::most`]): the
+    /// cores of a span that holds more leave it ([`RunsFold::Left`]).
+    fn scatter_groups_runs(
+        &mut self,
+        _runs: &[Run],
+        _program: &std::sync::Arc<teseladb_exec::pipeline::Program>,
+        _concern: ReadConcern,
+    ) -> Result<RunsFold, CommandError> {
+        Ok(RunsFold::Declined)
     }
     /// The documents stored at `keys`, an index scan's entries, read together (010 FR-027): a
     /// backend whose ranges live on several nodes groups them by range and asks each leader for
