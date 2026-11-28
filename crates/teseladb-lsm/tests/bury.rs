@@ -1,4 +1,4 @@
-//! A flushed memtable is freed a few thousand nodes at a time by the core's I/O steps, not whole
+//! A flushed memtable is freed a thousand nodes at a time by the core's I/O steps, not whole
 //! by whoever drops its last view: a memtable of a few million keys took a shard 170 ms to free
 //! at once (one-node load, lane o-stats). It counts as alive until its last node goes.
 //!
@@ -41,5 +41,7 @@ fn a_flushed_memtable_is_freed_in_steps_once_no_view_holds_it() {
         steps += 1;
         assert!(steps < 1000, "the teardown never ended");
     }
-    assert!(steps >= 10, "{steps} steps for {KEYS} keys");
+    // A step frees a thousand nodes and values at most: one of four thousand held its shard for
+    // 2 ms or more 41 times in 300 s of the one-node load (run n5s).
+    assert!(steps >= 40, "{steps} steps for {KEYS} keys");
 }
