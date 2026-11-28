@@ -1,6 +1,6 @@
 //! A shard told to give no free memory back keeps resident what a peak touched
-//! (`--memory-release-period-ms=0`). By default an idle shard gives back, at most once a second
-//! and before a sleep, the spans that stayed free a whole period, and the next allocation of
+//! (`--memory-release-period-ms=0`). By default an idle shard gives back, at most once in its
+//! period and before a sleep, the spans that stayed free a whole period, and the next allocation of
 //! them faults their pages in again: on the one-node load the node took 17,700 page faults a
 //! second where its resident memory grew by 2,300 pages a second (002 runs n2bp and n11). A run
 //! measures the load without those faults with the period at zero. A program with its own
@@ -22,8 +22,8 @@ unsafe extern "C" {
 
 const PAGE: usize = 4096;
 const SIZE: usize = 64 << 20;
-/// Sleeps of the shard after the block is freed, each one a chance to give memory back: more
-/// than three of the default periods in all.
+/// Sleeps of the shard after the block is freed, each one a chance to give memory back: three
+/// seconds and a half in all.
 const SLEEPS: u32 = 35;
 const SLEEP: Duration = Duration::from_millis(100);
 

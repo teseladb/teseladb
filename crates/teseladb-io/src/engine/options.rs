@@ -178,10 +178,10 @@ fn lock_memory_args(lock: bool) -> Vec<String> {
 
 /// The variable that sets how often, at most, an idle shard of the engine gives back to the
 /// system the memory that stayed free, in milliseconds, for a diagnosis run; `0`: never.
-/// Without it the engine's own period, a second. Memory given back is faulted in again when its
-/// span is next allocated: the one-node load took 17,700 page faults a second in the node where
-/// its resident memory grew by 2,300 pages a second (002 runs n2bp and n11). Not an option of
-/// the node.
+/// Without it the engine's own period, half a minute. Memory given back is faulted in again
+/// when its span is next allocated: the one-node load took 17,700 page faults a second in the
+/// node where its resident memory grew by 2,300 pages a second (002 runs n2bp and n11). Not an
+/// option of the node.
 pub const MEMORY_RELEASE_ENV: &str = "TESELADB_ENGINE_MEMORY_RELEASE_MS";
 
 /// The period the value `env` of [`MEMORY_RELEASE_ENV`] asks for: a whole number of

@@ -143,6 +143,12 @@ name = "memory_release_period_test"
 path = "tests/entry/memory_release_period_test.rs"
 harness = false
 
+# Runs on one shard with the engine's own period for giving free memory back.
+[[test]]
+name = "memory_kept_between_peaks_test"
+path = "tests/entry/memory_kept_between_peaks_test.rs"
+harness = false
+
 # Runs with the epoll reactor backend, which its main adds to the reactor options.
 [[test]]
 name = "defect_epoll_error_spin"

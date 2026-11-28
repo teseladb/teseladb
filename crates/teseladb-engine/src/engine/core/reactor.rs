@@ -282,8 +282,11 @@ impl IoCompletion {
 
 /// How often, at most, an idle shard gives back to the system the memory that stayed free
 /// (`memory::release_free_memory`), unless `--memory-release-period-ms` says otherwise: a span
-/// must stay free a whole period to go.
-pub const MEMORY_RELEASE_PERIOD: Duration = Duration::from_secs(1);
+/// must stay free a whole period to go. Half a minute: a load takes again within seconds the
+/// spans it freed, and with the period at a second a node gave back 57 GiB in 190 s and took
+/// 7.9 million page faults for them, 3.4 million with what stayed free 30 s given back, and its
+/// CPU for each operation went from 1,302 to 1,180 µs (002 series s2).
+pub const MEMORY_RELEASE_PERIOD: Duration = Duration::from_secs(30);
 
 /// Capacity of the active task queue lists: the number of scheduling groups rounded up to a
 /// power of two.

@@ -396,6 +396,18 @@ pub(crate) fn note_fold_documents(docs: usize) {
     FOLD_DOCS.fetch_add(docs, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Documents of those the cores read for the parts of aggregations that the program's filter
+/// ruled out where they were read, and that were not copied, since the process started.
+static FOLD_DOCS_PASSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The documents the cores read for the parts of aggregations and did not copy: the program's
+/// filter ruled them out on their stored bytes (010 FR-027). They are among
+/// [`fold_documents`].
+#[must_use]
+pub fn fold_documents_passed() -> u64 {
+    FOLD_DOCS_PASSED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Parts of a [`DataReq::Folds`] a core went on with itself, since the process started.
 static FOLDS_GONE_ON: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -447,14 +459,20 @@ struct Gather {
     left: usize,
 }
 
-/// What rules out by their zone maps the data blocks of a scan whose documents `program` folds
-/// (004 FR-039, 010 FR-034): `None` when the program has no `$match` or its filter does not
-/// parse, and every block is read.
+/// What a scan whose documents `program` folds knows of the ones it keeps (004 FR-039, 010
+/// FR-027, FR-034): what rules out its data blocks by their zone maps, and which stored
+/// documents the program may keep, so that the scan copies no other. `None` when the program
+/// has no `$match` or its filter does not parse: every block is read and every document given.
 fn block_filter(
     program: &teseladb_exec::pipeline::Program,
-) -> Option<teseladb_range::push::BlockFilter> {
+) -> Option<teseladb_range::host::ReaderFilter> {
     let filter = program.row_filter().filter(teseladb_exec::pipeline::RowFilter::filters)?;
-    Some(Rc::new(move |zones: &dyn teseladb_keys::zone::Zones| filter.block_may_match(zones)))
+    let filter = Rc::new(filter);
+    let rows = filter.clone();
+    let keep: teseladb_range::push::RowKeep = Rc::new(move |stored: &[u8]| rows.keeps(stored));
+    let prune: teseladb_range::push::BlockFilter =
+        Rc::new(move |zones: &dyn teseladb_keys::zone::Zones| filter.block_may_match(zones));
+    Some((prune, Some(keep)))
 }
 
 /// The answer to a [`DataReq::Partial`] from the answer `r` of its scan of at most `limit`
@@ -504,22 +522,37 @@ pub(crate) fn inputs_of(
     let mut docs = 0;
     let inputs: Vec<Input<'_>> = pieces
         .iter()
-        .map(|p| match p {
+        .filter_map(|p| match p {
             Piece::Row((_, (_, v))) => {
                 docs += 1;
-                Input::Row(v)
+                Some(Input::Row(v))
             }
             Piece::Columns(c) => {
                 docs += c.docs;
-                Input::Columns(c.view())
+                Some(Input::Columns(c.view()))
+            }
+            // Examined where they were read, and none of them an input (010 FR-027).
+            Piece::Passed(p) => {
+                docs += p.docs;
+                None
             }
         })
         .collect();
     let batches = pieces.iter().filter(|p| matches!(p, Piece::Columns(_))).count();
     crate::pushed::note_column_batches(batches);
+    let passed: usize = pieces
+        .iter()
+        .map(|p| match p {
+            Piece::Passed(p) => p.docs,
+            Piece::Row(_) | Piece::Columns(_) => 0,
+        })
+        .sum();
+    let passed = u64::try_from(passed).unwrap_or(u64::MAX);
+    FOLD_DOCS_PASSED.fetch_add(passed, std::sync::atomic::Ordering::Relaxed);
     let last = pieces.last().map(|p| match p {
         Piece::Row((k, _)) => k.as_slice(),
         Piece::Columns(c) => c.last.as_slice(),
+        Piece::Passed(p) => p.last.as_slice(),
     });
     let next = last.filter(|_| docs >= limit).map(|k| [k, &[0]].concat());
     (inputs, docs, next)
@@ -1636,12 +1669,13 @@ impl DataCore {
     }
 
     /// Starts scan `req` for a reader that takes the columns of `want`, if any (010 FR-033),
-    /// and passes over the blocks `prune` rules out, if given (004 FR-039).
+    /// passes over the blocks `prune` rules out, if given (004 FR-039), and copies no document
+    /// the reader does not keep when `prune` says which those are (010 FR-027).
     fn scan_for(
         &mut self,
         core: &mut MultiRaftCore<CoreSm>,
         req: ScanReq,
-        (want, prune): (Option<Vec<String>>, Option<teseladb_range::push::BlockFilter>),
+        (want, prune): (Option<Vec<String>>, Option<teseladb_range::host::ReaderFilter>),
         (now, wall_ms): (Nanos, u64),
     ) -> ReqId {
         match (want, prune) {

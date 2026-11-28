@@ -248,8 +248,9 @@ pub enum Reply {
     },
     /// A scan: the visible documents in key order.
     Batch(Vec<Row>),
-    /// A scan that took columns (010 FR-033): its rows and its batches of documents as columns,
-    /// in key order.
+    /// A scan that took columns (010 FR-033) or whose reader keeps some documents (010 FR-027):
+    /// its rows and its batches of documents as columns, in key order, with the documents the
+    /// reader's filter ruled out between them counted and not given.
     Pieces(Vec<crate::push::Piece>),
     /// A transaction's intents written, or resolved, at mark `ts` (008).
     Intents {
@@ -552,6 +553,9 @@ pub(crate) struct GetReq {
     columns: Option<std::sync::Arc<[String]>>,
     /// What rules out the data blocks of a scan in key order by their zone maps (004 FR-039).
     prune: Option<crate::push::BlockFilter>,
+    /// Which stored documents the reader of a scan in key order keeps (010 FR-027): the answer
+    /// is then [`Reply::Pieces`], with or without columns.
+    keep: Option<crate::push::RowKeep>,
 }
 
 /// A read with what its reader knows about transactions (008 FR-003): a point read of `key`, or a
@@ -576,6 +580,15 @@ pub struct ReadSpec {
     /// clock (008 FR-008).
     pub uncertain_to: Option<Hlc>,
 }
+
+/// What the reader of a scan with a filter gives it ([`RangeHost::scan_pruned`]): what rules
+/// out its data blocks by their zone maps and, when it tells, which stored documents the reader
+/// keeps.
+pub type ReaderFilter = (crate::push::BlockFilter, Option<crate::push::RowKeep>);
+
+/// What a scan knows of the documents its reader keeps, if anything: [`ReaderFilter`]'s parts,
+/// each when it is given.
+type ScanFilter = (Option<crate::push::BlockFilter>, Option<crate::push::RowKeep>);
 
 /// A scan of `[start, end)` that returns at most `limit` documents.
 pub struct ScanReq {
@@ -743,8 +756,12 @@ fn reading(lsm: &RefCell<Lsm>, q: &GetReq, ts: Hlc) -> GetState {
                 Some(want) => scan.with_columns(want.clone()),
                 None => scan,
             };
-            GetState::Scanning(Box::new(match &q.prune {
+            let scan = match &q.prune {
                 Some(prune) => scan.with_prune(prune.clone()),
+                None => scan,
+            };
+            GetState::Scanning(Box::new(match &q.keep {
+                Some(keep) => scan.with_keep(keep.clone()),
                 None => scan,
             }))
         }
@@ -1146,6 +1163,7 @@ impl RangeHost {
             uncertain_to: None,
             columns: None,
             prune: None,
+            keep: None,
         };
         self.read(core, req, (true, true), now)
     }
@@ -1180,6 +1198,7 @@ impl RangeHost {
             uncertain_to: None,
             columns: None,
             prune: None,
+            keep: None,
         };
         self.read(core, req, (true, true), now)
     }
@@ -1230,6 +1249,7 @@ impl RangeHost {
             uncertain_to,
             columns: None,
             prune: None,
+            keep: None,
         };
         self.read(core, req, (ends_inside, alone), now)
     }
@@ -1266,7 +1286,7 @@ impl RangeHost {
         now: Nanos,
         wall_ms: u64,
     ) -> ReqId {
-        self.scan_with(core, (r, None, None), now, wall_ms)
+        self.scan_with(core, (r, None, (None, None)), now, wall_ms)
     }
 
     /// A scan in key order that takes the data blocks it may as their columns of the top-level
@@ -1280,35 +1300,33 @@ impl RangeHost {
         wall_ms: u64,
     ) -> ReqId {
         let columns = (!r.backward).then_some(columns);
-        self.scan_with(core, (r, columns, None), now, wall_ms)
+        self.scan_with(core, (r, columns, (None, None)), now, wall_ms)
     }
 
     /// A scan in key order for a reader with a filter: it passes over the data blocks `prune`
     /// rules out by their zone maps (004 FR-039), whose documents the reader would not keep,
     /// and takes the others as [`RangeHost::scan_columns`] does when `columns` is given, or as
-    /// [`RangeHost::scan`] does.
+    /// [`RangeHost::scan`] does. With `keep` its answer is [`Reply::Pieces`], and the documents
+    /// `keep` rules out come in it as documents passed over, which the scan does not copy (010
+    /// FR-027).
     pub fn scan_pruned<S: StateMachine + RangeState>(
         &mut self,
         core: &mut MultiRaftCore<S>,
-        (r, columns, prune): (ScanReq, Option<std::sync::Arc<[String]>>, crate::push::BlockFilter),
+        (r, columns, (prune, keep)): (ScanReq, Option<std::sync::Arc<[String]>>, ReaderFilter),
         now: Nanos,
         wall_ms: u64,
     ) -> ReqId {
-        let (columns, prune) = match r.backward {
-            true => (None, None),
-            false => (columns, Some(prune)),
+        let (columns, filter) = match r.backward {
+            true => (None, (None, None)),
+            false => (columns, (Some(prune), keep)),
         };
-        self.scan_with(core, (r, columns, prune), now, wall_ms)
+        self.scan_with(core, (r, columns, filter), now, wall_ms)
     }
 
     fn scan_with<S: StateMachine + RangeState>(
         &mut self,
         core: &mut MultiRaftCore<S>,
-        (r, columns, prune): (
-            ScanReq,
-            Option<std::sync::Arc<[String]>>,
-            Option<crate::push::BlockFilter>,
-        ),
+        (r, columns, (prune, keep)): (ScanReq, Option<std::sync::Arc<[String]>>, ScanFilter),
         now: Nanos,
         wall_ms: u64,
     ) -> ReqId {
@@ -1333,6 +1351,7 @@ impl RangeHost {
             uncertain_to: None,
             columns,
             prune,
+            keep,
         };
         self.read(core, req, (ends_inside, true), now)
     }
@@ -1935,7 +1954,9 @@ impl RangeHost {
                     r.map(|value| Reply::Value { ts: *ts, value }).map_err(|e| read_fault(e, *ts))
                 })
             }
-            GetState::Scanning(scan) if q.columns.is_some() => {
+            // In pieces too for a reader that keeps some documents: only they tell the ones
+            // passed over from the ones given.
+            GetState::Scanning(scan) if q.columns.is_some() || q.keep.is_some() => {
                 let at = scan.read_ts();
                 scan.step_pieces(&self.lsm, &q.view, limit)
                     .map(|r| r.map(Reply::Pieces).map_err(|e| read_fault(e, at)))
