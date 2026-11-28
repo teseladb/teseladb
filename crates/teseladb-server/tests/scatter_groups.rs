@@ -162,8 +162,13 @@ fn an_aggregation_over_ranges_on_several_cores_merges_into_the_answer_in_one_pla
 #[test]
 fn an_aggregation_over_ranges_led_here_on_one_core_folds_them_from_their_views() {
     let dir = DataDir::new("scatter-views");
-    let config =
-        NodeConfig { cores: Some(1), data_dir: Some(dir.0.clone()), ..common::config(Vec::new()) };
+    // Without pieces: a node told nothing folds this aggregation in pieces on its reactors.
+    let config = NodeConfig {
+        cores: Some(1),
+        data_dir: Some(dir.0.clone()),
+        fold_pieces: Some(0),
+        ..common::config(Vec::new())
+    };
     let lock = lock_dir(&dir.0).expect("locks the directory");
     let node = Node::start(config, DiskPlace::Files(dir.0.clone()), Some(lock)).unwrap();
     assert!(node.wait_ready(READY));
