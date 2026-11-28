@@ -149,7 +149,7 @@ pub(crate) struct Driver<L: CoreLogic, X: CoreDisk> {
     /// ([`super::options::BACKGROUND_AGE_ENV`]).
     background_age: Option<Duration>,
     /// The longest the logic's storage leaves its background work behind the core's messages
-    /// in a diagnosis run ([`super::options::BACKGROUND_HOLD_ENV`]), and since when it does.
+    /// ([`super::options::BACKGROUND_HOLD`]), and since when it does.
     background_hold: Option<Duration>,
     held_since: Option<Instant>,
     /// How long a turn hands messages to the logic before it lets the shard run its other
@@ -375,7 +375,7 @@ impl<L: CoreLogic, X: CoreDisk> Driver<L, X> {
     }
 
     /// Tells the logic whether its storage leaves its background work for a later turn (012
-    /// FR-030): while messages wait for the core, for at most the bound of a diagnosis run.
+    /// FR-030): while messages wait for the core, for at most its bound.
     fn hold_background(&mut self) {
         let Some(most) = self.background_hold else { return };
         let waits = !self.inbox.is_empty() || !self.inputs.is_empty();

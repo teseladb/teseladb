@@ -327,8 +327,8 @@ pub struct NodeConfig {
     /// without it. With none every part of an aggregation folds on its core.
     pub fold_threads: Option<usize>,
     /// In how many pieces the ranges of an aggregation with a filter fold as tasks of the
-    /// reactors (012 FR-039); `None`: what `TESELADB_FOLD_PIECES` says, on their cores
-    /// without it.
+    /// reactors (012 FR-039); `None`: what `TESELADB_FOLD_PIECES` says, two for each reactor
+    /// without it. With `Some(0)` each range folds on its core.
     pub fold_pieces: Option<usize>,
     /// Whether the spans of an index scan's documents fold on the reactors too, on a node that
     /// folds in pieces; `None`: what `TESELADB_FOLD_SPANS` says, on their cores without it.
@@ -1420,6 +1420,7 @@ impl Node {
         let fold_pieces = cfg.fold_pieces.unwrap_or_else(|| {
             crate::fold_pool::fold_pieces(
                 std::env::var(crate::fold_pool::FOLD_PIECES_ENV).ok().as_deref(),
+                senders.len(),
             )
         });
         let fold_spans = cfg.fold_spans.unwrap_or_else(|| {
