@@ -59,10 +59,14 @@ engine_test_case!(memory_free_since_the_last_call_goes_back_to_the_system, {
     // SAFETY: a live block, freed once.
     unsafe { free(big.cast()) };
     // The first call only notes the free spans: none was free for a whole period yet.
+    let before = memory::released_bytes();
     memory::release_free_memory();
     assert_eq!(resident(big, SIZE, &mut vec), SIZE / PAGE, "nothing goes at the first call");
+    assert_eq!(memory::released_bytes(), before, "nothing counted at the first call");
     let released = memory::release_free_memory();
     assert!(released >= SIZE, "the freed 64 MiB are among the spans given back: {released}");
+    // The shard counts what it gave back.
+    assert_eq!(memory::released_bytes() - before, released as u64);
     assert_eq!(resident(big, SIZE, &mut vec), 0, "the freed block left the resident set");
     // What was given back once is not given back again while it stays free.
     assert_eq!(memory::release_free_memory(), 0);

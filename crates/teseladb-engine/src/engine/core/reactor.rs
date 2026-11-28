@@ -281,7 +281,8 @@ impl IoCompletion {
 }
 
 /// How often, at most, an idle shard gives back to the system the memory that stayed free
-/// (`memory::release_free_memory`): a span must stay free a whole period to go.
+/// (`memory::release_free_memory`), unless `--memory-release-period-ms` says otherwise: a span
+/// must stay free a whole period to go.
 pub const MEMORY_RELEASE_PERIOD: Duration = Duration::from_secs(1);
 
 /// Capacity of the active task queue lists: the number of scheduling groups rounded up to a
@@ -5239,6 +5240,12 @@ impl Reactor {
                     vec![],
                 ),
                 sm::make_counter(
+                    "released_bytes",
+                    memory::released_bytes,
+                    sm::description("Total bytes of free memory given back to the system"),
+                    vec![],
+                ),
+                sm::make_counter(
                     "malloc_failed",
                     || memory::stats().failed_allocations(),
                     sm::description("Total count of failed memory allocations"),
@@ -6552,9 +6559,9 @@ impl Reactor {
         // rather than polling for max_poll_time first.
         let mut idle_poll_start: Option<SchedTimePoint> = None;
         // When the shard last gave back to the system the memory that stayed free (see
-        // `memory::release_free_memory`), which it does at most once a period, before a sleep.
+        // `memory::release_free_memory`), which it does at most once a period, before a sleep,
+        // and never with a period of zero.
         let mut released_at = Self::now();
-        let release_period = SchedDuration::from_std(MEMORY_RELEASE_PERIOD);
 
         let check_for_work = move || -> bool {
             // SAFETY: called from this loop, with no reference to the reactor live; the pollers
@@ -6614,7 +6621,10 @@ impl Reactor {
                         {
                             // The shard goes to sleep: the memory that stayed free for a period
                             // goes back to the system first.
-                            if t - released_at > release_period {
+                            let release_period = (*this)._cfg.memory_release_period;
+                            if release_period != SchedDuration::default()
+                                && t - released_at > release_period
+                            {
                                 memory::release_free_memory();
                                 released_at = t;
                             }
@@ -7624,6 +7634,11 @@ impl ReactorOptions {
                 "max-task-backlog",
                 Some(1000),
                 "Maximum number of task backlog to allow; above this we ignore I/O",
+            ),
+            memory_release_period_ms: po::Value::new(
+                "memory-release-period-ms",
+                Some(MEMORY_RELEASE_PERIOD.as_millis() as u32),
+                "How often (ms), at most, an idle shard gives back the memory that stayed free; 0: never",
             ),
             blocked_reactor_notify_ms: po::Value::new(
                 "blocked-reactor-notify-ms",
@@ -8949,6 +8964,9 @@ impl Smp {
             kernel_page_cache: *reactor_opts.kernel_page_cache.get_value(),
             have_aio_fsync: *reactor_opts.aio_fsync.get_value(),
             max_task_backlog: *reactor_opts.max_task_backlog.get_value(),
+            memory_release_period: SchedDuration::from_std(Duration::from_millis(u64::from(
+                *reactor_opts.memory_release_period_ms.get_value(),
+            ))),
             strict_o_direct: !reactor_opts.relaxed_dma.as_bool(),
             bypass_fsync: *reactor_opts.unsafe_bypass_fsync.get_value(),
             no_poll_aio: !*reactor_opts.poll_aio.get_value()

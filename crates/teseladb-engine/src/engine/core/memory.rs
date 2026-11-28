@@ -2065,6 +2065,8 @@ mod engine_allocator {
         release_seen: Vec<(u32, u32)>,
         /// Those of them whose pages it gave back to the system, in order.
         release_done: Vec<(u32, u32)>,
+        /// The bytes of the spans given back to the system since the thread started.
+        released_bytes: u64,
         /// The pool is a shared file mapping (hugetlbfs), whose pages `MADV_DONTNEED` does not
         /// free: nothing is given back.
         file_backed: bool,
@@ -2099,6 +2101,7 @@ mod engine_allocator {
                 _pin: std::marker::PhantomPinned,
                 release_seen: Vec::new(),
                 release_done: Vec::new(),
+                released_bytes: 0,
                 file_backed: false,
             }
         }
@@ -2163,6 +2166,7 @@ mod engine_allocator {
             }
             self.release_done = done;
             self.release_seen = now;
+            self.released_bytes += released as u64;
             released
         }
 
@@ -4257,6 +4261,14 @@ mod engine_allocator {
         unsafe { (*get_cpu_mem()).release_free_spans() }
     }
 
+    /// The bytes [`release_free_memory`] gave back from the current shard's pool since the
+    /// thread started: each of them is faulted in again when its span is next allocated. The
+    /// thread's pool must be set up.
+    pub fn released_bytes() -> u64 {
+        // SAFETY: the thread's cpu_mem, one field read (see get_cpu_mem).
+        unsafe { (*get_cpu_mem()).released_bytes }
+    }
+
     /// Frees into this shard's pools the objects other threads freed into its memory (its
     /// lock-free cross-shard list, taken with one atomic swap), counting each as a free;
     /// returns whether there were any. One relaxed load when the list is empty. Called by the
@@ -5519,6 +5531,11 @@ mod default_allocator {
     /// Without the engine allocator the system's allocator keeps the memory: nothing given
     /// back here, always 0.
     pub fn release_free_memory() -> usize {
+        0
+    }
+
+    /// Without the engine allocator nothing is given back: always 0.
+    pub fn released_bytes() -> u64 {
         0
     }
 
