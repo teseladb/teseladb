@@ -38,6 +38,26 @@ pub fn stall_notify_ms(env: Option<&str>) -> u32 {
     env.and_then(|v| v.trim().parse::<u32>().ok()).filter(|&ms| ms >= 1).unwrap_or(STALL_NOTIFY_MS)
 }
 
+/// The environment variable that raises the stall detector's reports a minute, for a diagnosis
+/// run. The engine writes five a minute for each shard, which over a run is a sample of its
+/// stalls; with a high number the run lists every stall over the threshold
+/// ([`STALL_NOTIFY_ENV`]). Not an option of the node.
+pub const STALL_REPORTS_ENV: &str = "TESELADB_STALL_REPORTS_PER_MINUTE";
+
+/// The stall detector's reports a minute from the value of [`STALL_REPORTS_ENV`], if it is a
+/// whole number of at least 1; otherwise the engine's own.
+#[must_use]
+pub fn stall_reports_per_minute(env: Option<&str>) -> Option<u32> {
+    env.and_then(|v| v.trim().parse::<u32>().ok()).filter(|&reports| reports >= 1)
+}
+
+/// The engine's option for `reports` stall reports a minute; none leaves the engine's own.
+fn stall_report_args(reports: Option<u32>) -> Vec<String> {
+    reports
+        .map(|n| vec!["--blocked-reactor-reports-per-minute".to_owned(), n.to_string()])
+        .unwrap_or_default()
+}
+
 /// How long an idle shard polls before it sleeps, without `--idle-poll-us`: not at all. The
 /// engine's own default, 2 ms on a virtual machine, kept every idle shard of a loaded node on its
 /// CPU: on a host shared with other work (one-node load, 17-11-2026, three pairs) a node without
@@ -202,6 +222,8 @@ impl EngineConfig {
             .idle_poll_us
             .unwrap_or_else(|| idle_poll_us(std::env::var(IDLE_POLL_ENV).ok().as_deref()));
         a.extend(["--idle-poll-time-us".to_owned(), idle_poll.to_string()]);
+        let reports = std::env::var(STALL_REPORTS_ENV).ok();
+        a.extend(stall_report_args(stall_reports_per_minute(reports.as_deref())));
         a.extend([
             "--network-stack".to_owned(),
             "posix".to_owned(),
@@ -472,6 +494,20 @@ mod tests {
         // Nothing below 1 ms, and a value that is no number leaves the default.
         assert_eq!(stall_notify_ms(Some("0")), STALL_NOTIFY_MS);
         assert_eq!(stall_notify_ms(Some("x")), STALL_NOTIFY_MS);
+    }
+
+    #[test]
+    fn the_stall_reports_a_minute_rise_only_for_a_diagnosis() {
+        assert_eq!(stall_reports_per_minute(None), None);
+        assert_eq!(stall_reports_per_minute(Some(" 600 ")), Some(600));
+        // Nothing below one report, and a value that is no number leaves the engine's own.
+        assert_eq!(stall_reports_per_minute(Some("0")), None);
+        assert_eq!(stall_reports_per_minute(Some("x")), None);
+        assert_eq!(stall_report_args(None), Vec::<String>::new());
+        assert_eq!(
+            pair(&stall_report_args(Some(600)), "--blocked-reactor-reports-per-minute").as_deref(),
+            Some("600")
+        );
     }
 
     #[test]
