@@ -92,10 +92,12 @@ pub fn earlier_results<B: Backend + ?Sized>(
         return Ok(Vec::new());
     }
     let keys: Vec<Vec<u8>> = statements.iter().map(|s| result_key(statement_txn(s))).collect();
-    let (_, found) = backend.read_versions(&keys)?;
+    // Their values alone: nothing is evaluated at their mark, and a backend reads them without
+    // a trip to their range's core. Every retryable write of a collection with indexes asks.
+    let found = backend.read_values(&keys)?;
     Ok(found
         .into_iter()
-        .map(|stored| stored.and_then(|(_, v)| read_result(&v).map(|(_, r)| r.to_vec())))
+        .map(|stored| stored.and_then(|v| read_result(&v).map(|(_, r)| r.to_vec())))
         .collect())
 }
 
