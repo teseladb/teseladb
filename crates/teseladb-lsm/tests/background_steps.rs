@@ -1,5 +1,9 @@
 //! Background work in steps (004 FR-030, T050): a flush and a compaction take 64 KiB of entries
 //! at a time and yield between two steps, and what they write is what they wrote in one go.
+//!
+//! And that work left for later while its core has messages to take (012 FR-030): an LSM told
+//! to hold it hands out no operation of a flush, says it left one, goes on once it is told to
+//! hold no more, and does not hold what already slows its writers.
 
 mod common;
 
@@ -212,4 +216,38 @@ fn a_step_of_background_work_says_what_it_ran() {
     assert!(matches!(lsm.poll_io_step(NOW), Polled::Idle));
     let idle = lsm.last_step();
     assert!(!idle.flush && idle.job.is_none() && !idle.install, "{idle:?}");
+}
+
+#[test]
+fn an_lsm_told_to_hold_leaves_its_flush_for_later_unless_it_presses() {
+    let cfg = cfg();
+    let mut disk = MemDisk::new();
+    let mut lsm = open(&cfg, &mut disk);
+    for i in 1..=600u64 {
+        let key = format!("k{i:06}");
+        lsm.put(G, i, key.as_bytes(), ts(i, 0), &[b'v'; 1024]).unwrap();
+    }
+    lsm.flush();
+    // Held: no step of the flush, and the LSM says it left work behind.
+    lsm.hold_background(true);
+    assert!(matches!(lsm.poll_io_step(NOW), Polled::Idle));
+    assert!(lsm.held_background());
+    assert!(matches!(lsm.poll_io_step(NOW), Polled::Idle));
+    assert_eq!(lsm.metrics().level_files.iter().sum::<usize>(), 0);
+    // No longer held: the flush goes on to its end.
+    lsm.hold_background(false);
+    run_in_steps(&mut lsm, &mut disk);
+    assert!(!lsm.held_background());
+    // The two memtables its documents filled.
+    assert_eq!(lsm.metrics().level_files.iter().sum::<usize>(), 2);
+    // Frozen memtables up to where the writers are slowed: held or not, the flush runs.
+    let mut index = 600u64;
+    while lsm.pressure() == teseladb_lsm::Pressure::Normal {
+        index += 1;
+        let key = format!("p{index:06}");
+        lsm.put(G, index, key.as_bytes(), ts(index, 0), &[b'v'; 1024]).unwrap();
+    }
+    lsm.hold_background(true);
+    assert!(!matches!(lsm.poll_io_step(NOW), Polled::Idle), "a flush that presses was held");
+    assert!(!lsm.held_background());
 }
