@@ -39,6 +39,8 @@ pub const HEALTHZ: &str = "/healthz";
 pub const METRICS: &str = "/metrics";
 /// `GET`: the engine's sampled heap profile; `?rate=<bytes>` turns the sampling on (0: off).
 pub const HEAP: &str = "/debug/heap";
+/// `GET`: the report of each shard's allocator, its small pools by size and its page spans.
+pub const MEMORY: &str = "/debug/memory";
 /// `GET`: the nodes of the cluster.
 pub const NODES: &str = "/admin/nodes";
 /// `GET`: the ranges (`?collection=db.c` for those of a collection).
@@ -111,6 +113,11 @@ pub trait AdminBackend: Send + Sync {
     /// every `rate` bytes (0: off); without it, the live allocation sites of each shard. A
     /// backend without an engine has none.
     fn heap_profile(&self, _rate: Option<usize>) -> String {
+        String::new()
+    }
+    /// The report of each shard's allocator (`/debug/memory`): what its pools and spans hold
+    /// beyond the live objects. A backend without an engine has none.
+    fn memory_report(&self) -> String {
         String::new()
     }
     /// `{nodes: [{_id, voter, learner, state}], group0Leader, self, featureCompatibilityVersion: {current, available}}`,
@@ -208,6 +215,7 @@ pub fn route(req: &HttpRequest, b: &dyn AdminBackend) -> HttpResponse {
             Some(Ok(rate)) => HttpResponse::text(200, &b.heap_profile(Some(rate))),
             Some(Err(_)) => HttpResponse::text(400, "rate: bytes"),
         },
+        MEMORY if get => HttpResponse::text(200, &b.memory_report()),
         NODES if get => json(b.nodes()),
         RANGES if get => json(b.ranges(req.param("collection"))),
         TOKENS if !get => match req.param("ttl").map(str::parse::<u64>) {
@@ -216,7 +224,7 @@ pub fn route(req: &HttpRequest, b: &dyn AdminBackend) -> HttpResponse {
             Some(Err(_)) => json(Err(AdminError::bad("ttl: seconds"))),
         },
         CERT_ROTATE if !get => json(b.rotate_certificates()),
-        HEALTHZ | METRICS | HEAP | NODES | RANGES | TOKENS | CERT_ROTATE => wrong_method(),
+        HEALTHZ | METRICS | HEAP | MEMORY | NODES | RANGES | TOKENS | CERT_ROTATE => wrong_method(),
         _ => {
             if let Some(answer) = crate::backup::route(req, |op| b.backup(op)) {
                 return answer;
@@ -1080,6 +1088,10 @@ impl AdminBackend for NodeAdmin {
 
     fn heap_profile(&self, rate: Option<usize>) -> String {
         self.engine.as_ref().map_or_else(String::new, |e| e.heap_profile(rate))
+    }
+
+    fn memory_report(&self) -> String {
+        self.engine.as_ref().map_or_else(String::new, |e| e.memory_report())
     }
 
     fn metrics(&self) -> String {
@@ -2236,6 +2248,16 @@ mod tests {
         assert_eq!(route(&req(Method::Get, "/debug/heap?rate=4096", ""), &b).status, 200);
         assert_eq!(route(&req(Method::Get, "/debug/heap?rate=many", ""), &b).status, 400);
         assert_eq!(route(&req(Method::Post, HEAP, ""), &b).status, 405);
+    }
+
+    #[test]
+    fn the_memory_report_route_answers_a_get_alone() {
+        // `/debug/memory` with no engine answers an empty report, and a POST is no method of
+        // the route.
+        let b = Fake::default();
+        let r = route(&req(Method::Get, MEMORY, ""), &b);
+        assert_eq!((r.status, r.body.len()), (200, 0));
+        assert_eq!(route(&req(Method::Post, MEMORY, ""), &b).status, 405);
     }
 
     #[test]

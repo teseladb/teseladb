@@ -313,6 +313,17 @@ impl EngineProbe {
         out
     }
 
+    /// The report of each shard's allocator, in shard order under a line `shard <n>`: its small
+    /// pools by object size (objects in use, memory held and unused) and its page spans. What
+    /// the allocator holds beyond the live objects the heap profile samples.
+    pub fn memory_report(&self) -> String {
+        let reports = self.on_each(|shard| {
+            let report = teseladb::engine::core::memory::generate_memory_diagnostics_report();
+            format!("shard {shard}\n{report}\n")
+        });
+        reports.concat()
+    }
+
     /// Each shard's allocator counters, in shard order.
     pub fn memory(&self) -> Vec<ShardMemory> {
         self.on_each(|_| ShardMemory::here())
