@@ -384,6 +384,12 @@ pub(crate) struct Reader {
     fresh: HashMap<(u64, usize), (Bytes, u64)>,
     /// Fresh blocks the current attempt used: they leave `fresh` when it ends without a miss.
     touched: Vec<(u64, usize)>,
+    /// Blocks a read took along with the one it was asked for (FR-044), as they were read:
+    /// their file, the read's bytes from the first page of the block, and when it came. Each
+    /// is checked and unpacked when a reader comes to it ([`Reader::unpacked_ahead`]), not
+    /// when the read comes back: a read of 256 KiB brings tens of blocks, and unpacking them
+    /// all in the turn that took the read held the core for milliseconds.
+    ahead: HashMap<(u64, usize), (Arc<Table>, Bytes, u64)>,
     reads_done: u64,
     /// Point reads that finished, and the files they searched.
     pub(crate) gets: u64,
@@ -396,6 +402,12 @@ pub(crate) struct Reader {
 
 /// Completed reads after which a block nobody came back for leaves [`Reader::fresh`].
 const FRESH_LIFETIME: u64 = 1024;
+
+/// Completed reads after which a block read ahead that no reader came to leaves
+/// [`Reader::ahead`]: it holds the bytes of the whole read it came in, up to 256 KiB, so the
+/// blocks waiting hold 16 MiB at the most. A scan in order comes to its next blocks within a
+/// few reads; one that stopped reads them again if it goes on.
+const AHEAD_LIFETIME: u64 = 64;
 
 /// The error of bad bytes in block `block` of `table`.
 pub(crate) fn corrupt(table: &Table, block: usize) -> LsmError {
@@ -413,6 +425,7 @@ impl Reader {
             failure: None,
             fresh: HashMap::new(),
             touched: Vec::new(),
+            ahead: HashMap::new(),
             reads_done: 0,
             gets: 0,
             probes: 0,
@@ -512,6 +525,10 @@ impl Reader {
             }
             None => self.cached(table.number, i as u32),
         };
+        let cached = match cached {
+            Some(payload) => Some(payload),
+            None => self.unpacked_ahead(key)?,
+        };
         if let Some(payload) = cached {
             return Ok((Ok(payload), 0));
         }
@@ -552,6 +569,7 @@ impl Reader {
         let (from, len) = table.pages(s);
         let stop = from + len;
         let held = self.fresh.contains_key(&(table.number, s))
+            || self.ahead.contains_key(&(table.number, s))
             || self.holds(table.number, s as u32)
             || self.by_block.contains_key(&(table.number, s));
         let follows = from >= offset && from <= end && stop >= end;
@@ -586,26 +604,45 @@ impl Reader {
         self.reads_done += 1;
         let now = self.reads_done;
         self.fresh.retain(|_, (_, at)| now - *at < FRESH_LIFETIME);
+        self.ahead.retain(|_, (_, _, at)| now - *at < AHEAD_LIFETIME);
         // The read starts at the first page of slot `i`; each slot after it starts where its
         // own first page falls in it (FR-044), and each is checked on its own (FR-014).
         let base = table.pages(i).0;
         for s in i..i + blocks {
             let skip = usize::try_from(table.pages(s).0 - base).unwrap_or(usize::MAX);
-            let payload = (skip <= bytes.len())
-                .then(|| bytes.slice(skip..))
-                .and_then(|read| table.payload(s, &read).ok());
-            let Some(payload) = payload else {
+            let Some(read) = (skip <= bytes.len()).then(|| bytes.slice(skip..)) else {
+                self.failure.get_or_insert(corrupt(&table, s));
+                return;
+            };
+            if s > i {
+                // A block read ahead waits as it was read for the reader that comes to it.
+                self.ahead.insert((table.number, s), (table.clone(), read, now));
+                continue;
+            }
+            let Ok(payload) = table.payload(s, &read) else {
                 self.failure.get_or_insert(corrupt(&table, s));
                 return;
             };
             let payload = own_bytes(payload, &bytes);
-            // Only the block the read was asked for is held for its reader; the ones read
-            // ahead go to the cache.
-            if s == i {
-                self.fresh.insert((table.number, s), (payload.clone(), now));
-            }
+            // The block the read was asked for is held for its reader.
+            self.fresh.insert((table.number, s), (payload.clone(), now));
             self.keep(table.number, s as u32, payload);
         }
+    }
+
+    /// The payload of a block a read took along (FR-044), checked and unpacked now that a
+    /// reader comes to it, and kept in the cache from here on; `None` when no read brought it.
+    fn unpacked_ahead(&mut self, key: (u64, usize)) -> Result<Option<Bytes>, LsmError> {
+        let Some((table, read, _)) = self.ahead.remove(&key) else { return Ok(None) };
+        let Ok(payload) = table.payload(key.1, &read) else {
+            let bad = corrupt(&table, key.1);
+            self.failure.get_or_insert(bad.clone());
+            return Err(bad);
+        };
+        let payload = own_bytes(payload, &read);
+        self.cache.hits += 1;
+        self.keep(key.0, key.1 as u32, payload.clone());
+        Ok(Some(payload))
     }
 }
 
