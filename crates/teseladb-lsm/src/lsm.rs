@@ -118,6 +118,8 @@ impl Completions {
 pub(crate) struct Counters {
     pub(crate) user_bytes: u64,
     pub(crate) written_bytes: u64,
+    /// Bytes of the blocks their writer left in the cache that went unread (FR-048).
+    pub(crate) unread_dropped: u64,
     /// Bytes of the files written into each level, level 0 (the flushes) first, history files
     /// included; value files apart.
     pub(crate) level_written: Vec<u64>,
@@ -199,6 +201,12 @@ pub const SPACE_FLOOR: u64 = 4 << 20;
 /// index and filter blocks, has the rest. The two caches share the core's budget (012 FR-013):
 /// each with the whole of it, a core used twice its share of the node's memory.
 pub const SHARED_CACHE_PERCENT: u64 = 75;
+
+/// How often a core goes over its whole shared cache for the blocks their writer left that
+/// nobody read (FR-048): one goes between one and two of these after it was written. On the
+/// one-node load the cache held 836 MiB of them beside 799 MiB of blocks read, and they grew
+/// by 0.5 MiB a second on each core (002 run d18).
+pub const UNREAD_SWEEP: Nanos = Nanos(30_000_000_000);
 
 /// The data blocks each shard of the shared cache must hold for the core to keep its own data
 /// blocks there rather than in its own cache.
@@ -288,6 +296,10 @@ pub struct Lsm {
     pub(crate) dict_written: crate::dict::Written,
     /// The version readers on other threads take (FR-026).
     pub(crate) shared: crate::concurrent::SharedLsm,
+    /// When a shard of the shared cache was last gone over for the blocks nobody read
+    /// (FR-048), and which one.
+    aged_at: Nanos,
+    aged_shard: usize,
 }
 
 impl Lsm {
@@ -387,6 +399,8 @@ impl Lsm {
             counters: Counters::default(),
             dict_written: crate::dict::Written::new(),
             shared,
+            aged_at: Nanos::ZERO,
+            aged_shard: 0,
         };
         lsm.refresh_gc();
         Ok((lsm, flushed))
