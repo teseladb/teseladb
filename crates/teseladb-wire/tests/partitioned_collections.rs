@@ -5,6 +5,8 @@
 
 mod common;
 
+use std::collections::BTreeMap;
+
 use common::{Mem, doc, field};
 use teseladb_bson::{Document, Value};
 use teseladb_keys::KeyParts;
@@ -398,4 +400,65 @@ fn an_index_built_over_four_partitions_writes_them_at_once_and_answers_as_over_o
     let (spread, plain) = (by_g(&mut m, "spread"), by_g(&mut m, "plain"));
     assert_eq!(spread.len(), 600);
     assert_eq!(spread, plain);
+}
+
+#[test]
+fn an_index_built_over_four_partitions_keeps_each_entry_with_its_document() {
+    // The entries a build writes go to each document's partition, as those of the writes after
+    // it (D-186): a document that changes then takes away the entry of what it held. Seen on
+    // 28-11-2026: the rules of a build named no partitions, so its entries went under the
+    // collection's first number. A build's write then reached another range for three documents
+    // in four, and an update left the entry of the old value where no write looked for it.
+    let mut m = Mem::new();
+    fill(&mut m, "spread", 4);
+    let index = d(&[("key", d(&[("g", 1.into())])), ("name", s("g_1"))]);
+    let cmd = doc(&[("createIndexes", s("spread")), ("indexes", Value::Array(vec![index]))]);
+    let r = guarded(&mut m, cmd);
+    assert_eq!(field(&r, "ok"), &Value::Double(1.0), "{r:?}");
+    // The entries of the index built now, by the collection number of their key
+    // (`01 · tenant · number · index`), beside those of the index the collection was made
+    // with, which its inserts wrote: each partition holds those of its documents.
+    let number = |k: &[u8]| u32::from_be_bytes(k[5..9].try_into().unwrap());
+    let index_of = |k: &[u8]| u32::from_be_bytes(k[9..13].try_into().unwrap());
+    let ids: std::collections::BTreeSet<u32> = m
+        .data
+        .keys()
+        .filter(|k| k.len() > 13 && k[0] == 1)
+        .map(|k| index_of(k))
+        .filter(|i| (1..0x8000_0000).contains(i))
+        .collect();
+    let (made_with, built) = (*ids.first().unwrap(), *ids.last().unwrap());
+    assert!(made_with < built, "two indexes: {ids:?}");
+    let entries_of = |m: &Mem, index: u32| {
+        let mut by_number: BTreeMap<u32, usize> = BTreeMap::new();
+        for k in m.data.keys().filter(|k| k.len() > 13 && k[0] == 1 && index_of(k) == index) {
+            *by_number.entry(number(k)).or_default() += 1;
+        }
+        by_number
+    };
+    let placed = (entries_of(&m, made_with), entries_of(&m, built));
+    // Every document of group 3 goes to a group no document had.
+    let update = d(&[
+        ("q", d(&[("g", 3.into())])),
+        ("u", d(&[("$set", d(&[("g", 9.into())]))])),
+        ("multi", true.into()),
+    ]);
+    let r =
+        guarded(&mut m, doc(&[("update", s("spread")), ("updates", Value::Array(vec![update]))]));
+    assert_eq!(field(&r, "nModified"), &Value::Int32(600), "{r:?}");
+    let by_g = |m: &mut Mem, g: i32| {
+        let cmd = doc(&[
+            ("find", s("spread")),
+            ("filter", d(&[("g", g.into())])),
+            ("hint", s("g_1")),
+            ("batchSize", 5000.into()),
+        ]);
+        batch(&guarded(m, cmd)).len()
+    };
+    assert_eq!(by_g(&mut m, 9), 600);
+    assert_eq!(by_g(&mut m, 3), 0, "the index still gives documents by the group they left");
+    // An entry for each document in its partition, none of a value it no longer holds.
+    assert_eq!(placed.0.len(), 4, "the collection's own index over four partitions");
+    assert_eq!(placed.1, placed.0, "the entries of the built index by partition");
+    assert_eq!(entries_of(&m, built), placed.0, "after the update");
 }
