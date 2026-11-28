@@ -46,6 +46,8 @@ pub struct Mem {
     pub rnd: u64,
     /// Writes the range ran (not counting answers from the idempotence records).
     pub writes: usize,
+    /// Rows the forward scans gave (`Backend::scan`, and each span of `Backend::scan_spans`).
+    pub rows_scanned: usize,
     /// Documents the filtered scans handed out (`Backend::scan_matching`).
     pub matched: usize,
     /// Replicas: a `w` above it is unsatisfiable.
@@ -468,7 +470,9 @@ impl Mem {
         limit: usize,
         _: ReadConcern,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CommandError> {
-        self.scan_dir(start, end, limit, false)
+        let rows = self.scan_dir(start, end, limit, false)?;
+        self.rows_scanned += rows.len();
+        Ok(rows)
     }
 
     fn scan_back_stored(

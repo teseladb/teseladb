@@ -602,6 +602,20 @@ pub trait Backend {
         limit: usize,
         concern: ReadConcern,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CommandError>;
+    /// As [`Backend::scan`], for a reader that goes on from the last key it is given until it is
+    /// given none: it may give fewer than `limit` documents while the interval holds more, and
+    /// gives none only when it holds none. A collection spread over partitions is then read a
+    /// share of `limit` in each one, instead of `limit` in every one to give `limit` in all
+    /// (D-186): the build of an index read its collection that way once for each partition.
+    fn scan_some(
+        &mut self,
+        start: &[u8],
+        end: &[u8],
+        limit: usize,
+        concern: ReadConcern,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CommandError> {
+        self.scan(start, end, limit, concern)
+    }
     /// Examines at most `examine` documents of `[start, end)` in key order and gives those
     /// `keep` accepts, handing it the documents a batch at a time (010 FR-027, FR-028). A
     /// backend that can evaluates `keep` on the stored bytes and copies only what it accepts;
