@@ -116,8 +116,7 @@ impl Lsm {
 
     /// Bytes of every file of the current version, its value files included (FR-034).
     pub(super) fn files_bytes(&self) -> u64 {
-        let values: u64 = self.version.value_files().values().map(|v| v.size).sum();
-        self.version.levels.iter().flatten().map(|t| t.bytes()).sum::<u64>() + values
+        self.version.files_bytes()
     }
 
     /// Takes the value files that joined the version since `before`, and leaves those that
