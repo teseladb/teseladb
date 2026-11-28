@@ -54,8 +54,19 @@ pub struct Found {
 pub(crate) struct Cand {
     ts: Hlc,
     kind: Kind,
+    /// Where a scan found it, for its counts: a byte beside `kind`.
+    decided_in: Option<Decider>,
     value: Bytes,
     deferred: Option<Box<Deferred>>,
+}
+
+/// The source of the version that decided a key of a scan.
+#[derive(Clone, Copy)]
+enum Decider {
+    Memtable,
+    Level0,
+    /// A file of a level under level 0, or a history file.
+    Deeper,
 }
 
 /// A value a read finds where it is once the version is decided.
@@ -740,7 +751,7 @@ fn see(
             retracted.push(ts);
             return Ok(Seen::Passed);
         }
-        *best = Some(Cand { ts, kind, value, deferred });
+        *best = Some(Cand { ts, kind, decided_in: None, value, deferred });
     }
     Ok(Seen::Answer)
 }
@@ -1250,9 +1261,13 @@ enum Took {
     SourceDeeper,
     /// A version of a key already decided that came from a file of level 0.
     OlderLevel0,
+    /// A version of a level under level 0 whose key a memtable's version decided.
+    OlderDeeperUnderMemtable,
+    /// A version of a level under level 0 whose key a version of a file of level 0 decided.
+    OlderDeeperUnderLevel0,
 }
 
-const TOOK_KINDS: usize = 16;
+const TOOK_KINDS: usize = 18;
 
 thread_local! {
     /// A cell for each kind: an entry adds to two of them, where a tally kept whole was copied
@@ -1305,6 +1320,11 @@ pub struct ScanBreakdown {
     /// Versions of keys already decided that came from files of level 0: with those of the
     /// memtables and of the history files, what is left of `older` came from the deeper levels.
     pub older_level0: u64,
+    /// Versions of the levels under level 0 whose key a memtable's version decided.
+    pub older_deeper_under_memtable: u64,
+    /// Versions of the levels under level 0 whose key a version of a file of level 0 decided:
+    /// what is left of those of the deeper levels had the version that decided in those levels.
+    pub older_deeper_under_level0: u64,
     /// Memtables the scans opened a cursor on.
     pub source_memtables: u64,
     /// Files of level 0 the scans opened a cursor on.
@@ -1330,6 +1350,8 @@ pub fn scan_breakdown() -> ScanBreakdown {
         older_memtable: n(Took::OlderMemtable),
         older_history: n(Took::OlderHistory),
         older_level0: n(Took::OlderLevel0),
+        older_deeper_under_memtable: n(Took::OlderDeeperUnderMemtable),
+        older_deeper_under_level0: n(Took::OlderDeeperUnderLevel0),
         source_memtables: n(Took::SourceMemtable),
         source_level0: n(Took::SourceLevel0),
         source_deeper: n(Took::SourceDeeper),
@@ -1883,7 +1905,12 @@ impl Scan {
                     _ if matches!(&cursors[i], Cursor::Table { level0: true, .. }) => {
                         took_one(Took::OlderLevel0);
                     }
-                    _ => {}
+                    // From a level under level 0: with the source that decided its key.
+                    _ => match st.found.as_ref().and_then(|c| c.decided_in) {
+                        Some(Decider::Memtable) => took_one(Took::OlderDeeperUnderMemtable),
+                        Some(Decider::Level0) => took_one(Took::OlderDeeperUnderLevel0),
+                        Some(Decider::Deeper) | None => {}
+                    },
                 }
                 if let Err(e) = cursors[i].skip_versions(&st.key, VERSIONS_STEPPED) {
                     return ColumnStep::Step(Step::Failed(e));
@@ -1916,6 +1943,16 @@ impl Scan {
                 Seen::Passed => self.passed = self.passed.saturating_add(1),
                 Seen::Answer if kind == Kind::Delete => took_one(Took::Deleted),
                 Seen::Answer => {}
+            }
+            // The source of the version that decides the key.
+            if let (Seen::Answer, Some(found)) = (&seen, st.found.as_mut())
+                && found.decided_in.is_none()
+            {
+                found.decided_in = Some(match &cursors[i] {
+                    Cursor::Mem(_) => Decider::Memtable,
+                    Cursor::Table { level0: true, .. } => Decider::Level0,
+                    Cursor::Table { .. } => Decider::Deeper,
+                });
             }
             // The scan passes over this version: the ones under it may be in the history file
             // it left closed, which it opens at this key (FR-031).

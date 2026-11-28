@@ -92,7 +92,7 @@ pub struct Ranges {
     pub capped: BTreeSet<(u32, u32)>,
     /// The first key of every partition but the first of each collection spread over partitions
     /// (003 FR-012, D-186): each partition is cut into a range of its own from the start.
-    pub partition_edges: BTreeSet<Vec<u8>>,
+    pub partition_edges: BTreeMap<Vec<u8>, u8>,
     /// The split size of the collections that have their own (`configureCollectionBalancing`'s
     /// `chunkSize`, 018 FR-004), by tenant and collection.
     pub chunk_bytes: BTreeMap<(u32, u32), u64>,
@@ -162,17 +162,12 @@ impl Ranges {
             last_ids: BTreeMap::new(),
             meta2_groups: BTreeSet::new(),
             capped: sm.capped_collections(),
-            partition_edges: sm
-                .catalog
-                .collections
-                .values()
-                .filter_map(|c| c.partitions().ok().map(|p| (c.tenant, p)))
-                .flat_map(|(tenant, p)| {
-                    p.numbers().skip(1).map(move |n| {
-                        teseladb_keys::KeyBuilder::collection_start(tenant, n).as_bytes().to_vec()
-                    })
-                })
-                .collect(),
+            partition_edges: partition_edges(
+                sm.catalog
+                    .collections
+                    .values()
+                    .filter_map(|c| c.partitions().ok().map(|p| (c.tenant, p))),
+            ),
             chunk_bytes: sm
                 .catalog
                 .collections
@@ -223,7 +218,7 @@ pub struct Replicas {
     /// The capped collections, cut out into ranges of their own.
     capped: BTreeSet<(u32, u32)>,
     /// The partitions' edges, each partition cut out into a range of its own (D-186).
-    partition_edges: BTreeSet<Vec<u8>>,
+    partition_edges: BTreeMap<Vec<u8>, u8>,
     /// The split sizes of `Ranges::chunk_bytes` and `Ranges::chunk_size`.
     chunks: (BTreeMap<(u32, u32), u64>, Option<u64>),
     /// The cores of the node, among which the new half of a split moves (FR-040).
@@ -310,7 +305,7 @@ impl Replicas {
             hosting: (Hosting::default(), 0),
             all: Vec::new(),
             capped: BTreeSet::new(),
-            partition_edges: BTreeSet::new(),
+            partition_edges: BTreeMap::new(),
             cores: 1,
             cuts: BTreeMap::new(),
             moving_to: BTreeMap::new(),
@@ -779,17 +774,23 @@ impl Replicas {
         if self.cuts.is_empty() {
             return;
         }
-        let born: Vec<(GroupId, GroupId, u16)> = self
+        let born: Vec<(GroupId, GroupId, u16, Option<u8>)> = self
             .cuts
             .iter()
             .filter_map(|(parent, at)| {
                 let half = self.all.iter().find(|d| d.start == *at && d.group != *parent)?;
-                Some((*parent, half.group, half.core))
+                Some((*parent, half.group, half.core, self.partition_edges.get(at).copied()))
             })
             .collect();
-        for (parent, half, now_on) in born {
+        for (parent, half, now_on, partition) in born {
             self.cuts.remove(&parent);
-            let target = self.least_loaded_core();
+            // A partition goes to the core of its place in its collection: the halves of a
+            // collection are born on several cores at once, and each one picking the least
+            // loaded core it saw put two of them on one core and none on another.
+            let target = match partition {
+                Some(place) => partition_core(place, self.cores),
+                None => self.least_loaded_core(),
+            };
             if self.cores > 1 && target != now_on {
                 self.note_asked_move(half, target);
                 out.push(Group0Command::RelocateRange { group: half, core: target });
@@ -888,12 +889,44 @@ fn size_cut(
 /// The first edge of a capped collection of `capped` strictly inside `[start, end)` (an empty
 /// `end`: no end), where the range is cut so that the collection has a range of its own
 /// (007 FR-009).
+/// The keys where the ranges are cut so that every partition of a collection spread over
+/// partitions has a range of its own (FR-040): the start of each of its numbers, the first one
+/// too. Two collections created one after the other have consecutive numbers, and without the
+/// edge of the first partition the last one of a collection shared its range with the first of
+/// the next (002 run cal1-t: four such ranges on one core, at 99 % with the others at 37 to
+/// 46 %). A collection of one number has no edge. Each edge goes with the place of its
+/// partition among its collection's, which says the core its range goes to
+/// ([`partition_core`]).
+fn partition_edges(
+    collections: impl Iterator<Item = (u32, teseladb_keys::partition::Partitions)>,
+) -> BTreeMap<Vec<u8>, u8> {
+    collections
+        .filter(|(_, p)| p.count() > 1)
+        .flat_map(|(tenant, p)| {
+            p.numbers().zip(0u8..).map(move |(n, place)| {
+                (teseladb_keys::KeyBuilder::collection_start(tenant, n).as_bytes().to_vec(), place)
+            })
+        })
+        .collect()
+}
+
+/// The core of the range of the partition of place `place` in its collection, on a node of
+/// `cores` (FR-040): the cores with data ranges in order, a partition each, and round again
+/// for a collection of more partitions than those cores. Every collection's partitions then
+/// load the cores alike, whichever core each range was born on.
+fn partition_core(place: u8, cores: u16) -> u16 {
+    let first = teseladb_meta::bootstrap::first_data_core(cores);
+    let with_data = cores.saturating_sub(first).max(1);
+    first + u16::from(place) % with_data
+}
+
 /// The middle one of the partition edges strictly inside `[start, end)` (D-186): the halves then
 /// cut on at once, in rounds that halve what is left.
-fn partition_cut(start: &[u8], end: &[u8], edges: &BTreeSet<Vec<u8>>) -> Option<Vec<u8>> {
+fn partition_cut(start: &[u8], end: &[u8], edges: &BTreeMap<Vec<u8>, u8>) -> Option<Vec<u8>> {
     use std::ops::Bound::{Excluded, Unbounded};
     let inside: Vec<&Vec<u8>> = edges
         .range::<[u8], _>((Excluded(start), Unbounded))
+        .map(|(k, _)| k)
         .take_while(|k| end.is_empty() || k.as_slice() < end)
         .collect();
     inside.get(inside.len() / 2).map(|k| (*k).clone())
@@ -1078,12 +1111,42 @@ mod tests {
     }
 
     #[test]
+    fn every_partition_of_a_spread_collection_has_an_edge_the_first_one_too() {
+        // FR-040: two collections created one after the other have consecutive numbers; the
+        // edge of the second one's first partition keeps it out of the range of the first
+        // one's last.
+        use teseladb_keys::KeyBuilder;
+        use teseladb_keys::partition::Partitions;
+        let edge = |n: u32| KeyBuilder::collection_start(0, n).as_bytes().to_vec();
+        let spread = [(0, Partitions::new(10, 2)), (0, Partitions::new(12, 2))];
+        assert_eq!(
+            partition_edges(spread.into_iter()),
+            BTreeMap::from([(edge(10), 0), (edge(11), 1), (edge(12), 0), (edge(13), 1)])
+        );
+        // A collection of one number is not cut apart.
+        assert!(partition_edges([(0, Partitions::single(20))].into_iter()).is_empty());
+    }
+
+    #[test]
+    fn the_partitions_of_a_collection_go_one_to_each_core_with_data_in_order() {
+        // FR-040. A node of eight cores keeps core 0 without data ranges: the seven partitions
+        // of a collection go to cores 1 to 7, and an eighth one round again to core 1.
+        let cores: Vec<u16> = (0..8).map(|place| partition_core(place, 8)).collect();
+        assert_eq!(cores, [1, 2, 3, 4, 5, 6, 7, 1]);
+        // A smaller node uses every core.
+        let cores: Vec<u16> = (0..5).map(|place| partition_core(place, 4)).collect();
+        assert_eq!(cores, [0, 1, 2, 3, 0]);
+        assert_eq!(partition_core(3, 1), 0);
+    }
+
+    #[test]
     fn a_leader_cuts_its_range_at_each_partition_edge_and_the_new_half_moves() {
         // D-186: every partition of a collection spread over partitions gets a range of its own
-        // from the start, without load or size, and the new half goes to the least loaded core.
+        // from the start, without load or size, and the new half goes to its partition's core.
         use teseladb_keys::KeyBuilder;
+        use teseladb_keys::partition::Partitions;
         let edge = |n: u32| KeyBuilder::collection_start(0, n).as_bytes().to_vec();
-        let edges = BTreeSet::from([edge(11), edge(12), edge(13)]);
+        let edges = partition_edges([(0, Partitions::new(10, 4))].into_iter());
         let mut o = One::new();
         let descs = vec![desc(1, &[1], &[4])];
         o.r.set(&Ranges { descs, partition_edges: edges.clone(), ..Ranges::default() });
@@ -1104,7 +1167,8 @@ mod tests {
         assert_eq!(partition_cut(&edge(12), &[4], &edges), Some(edge(13)));
         assert_eq!(partition_cut(&edge(12), &edge(13), &edges), None);
         assert_eq!(partition_cut(&edge(13), &[], &edges), None);
-        // Once Group 0 has the new half, it moves to the least loaded core.
+        // Once Group 0 has the new half, it moves to the core of its partition, the third of
+        // its collection: core 2 of the node's four, though core 1 holds nothing.
         o.r.set_cores(4);
         let ranges = Ranges {
             descs: vec![desc(1, &[1], &edge(12)), desc(2, &edge(12), &[4])],
@@ -1114,7 +1178,7 @@ mod tests {
         o.r.set(&ranges);
         let asked = o.lead();
         assert!(
-            asked.contains(&Group0Command::RelocateRange { group: GroupId(2), core: 1 }),
+            asked.contains(&Group0Command::RelocateRange { group: GroupId(2), core: 2 }),
             "{asked:?}"
         );
     }

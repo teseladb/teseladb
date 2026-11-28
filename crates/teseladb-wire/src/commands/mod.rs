@@ -380,6 +380,15 @@ pub trait Backend {
     /// mark at which they are all current: what a write that spans ranges evaluates with
     /// (009 FR-003).
     fn read_versions(&mut self, keys: &[Vec<u8>]) -> Result<Versions, CommandError>;
+    /// The newest committed value of each of `keys`, `None` without one, with every write
+    /// already answered: what [`Backend::read_versions`] gives without the types and without a
+    /// mark, for a caller that only asks whether they are there (the result an earlier send of
+    /// a retryable write left across ranges, 009 FR-003). By default it reads the versions; a
+    /// backend may read the values where its connection runs.
+    fn read_values(&mut self, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>, CommandError> {
+        let (_, versions) = self.read_versions(keys)?;
+        Ok(versions.into_iter().map(|v| v.map(|(_, value)| value)).collect())
+    }
     /// Writes `writes` as one internal transaction of 008 that reads at `read_ts`, as
     /// transaction `txn` or a new one: all or nothing. A version committed after `read_ts` on
     /// one of the keys is `WriteConflict`. Its commit mark.

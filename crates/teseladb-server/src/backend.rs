@@ -1993,6 +1993,28 @@ impl Backend for ServerBackend {
         self.versions(keys)
     }
 
+    fn read_values(&mut self, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>, CommandError> {
+        // On this thread, from the views of the keys' ranges, which hold every write already
+        // answered (005 FR-028). A key its view does not serve, an intent on it or a write in
+        // flight, sends them all to their leaders at one mark, as before. On the one-node load
+        // each retryable write asked a core for the result of an earlier send first: 670,796
+        // point reads of the cores for 648,448 write commands (002 run n12r).
+        let primary = self.read_pref.as_ref().is_none_or(|p| p.mode == Mode::Primary);
+        let from_views = self.read_mark.is_none() && primary;
+        let mut values = Vec::with_capacity(keys.len());
+        for key in keys.iter().filter(|_| from_views) {
+            match self.read_outside(key, ReadConcern::Local) {
+                Some(value) => values.push(value),
+                None => break,
+            }
+        }
+        if values.len() == keys.len() {
+            return Ok(values);
+        }
+        let (_, versions) = self.versions(keys)?;
+        Ok(versions.into_iter().map(|v| v.map(|(_, value)| value)).collect())
+    }
+
     fn transact(
         &mut self,
         read_ts: Hlc,

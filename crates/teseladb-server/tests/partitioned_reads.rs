@@ -243,3 +243,72 @@ fn a_collection_over_partitions_reads_in_order_forward_and_backward_by_batches()
         }
     }
 }
+
+/// A retryable write of a collection with a secondary index looks for the result an earlier
+/// send may have left across ranges (009 FR-003) where its connection runs, in the view of the
+/// range that would hold it (005 FR-028): no core reads a key for it. Before, each such write
+/// made a trip to a core first, 670,796 point reads of the cores for 648,448 write commands of
+/// the one-node load (002 run n12r).
+#[test]
+fn a_retryable_write_asks_no_core_for_the_result_of_an_earlier_send() {
+    /// The point reads the cores served ([`teseladb_server::data::CoreRead::Point`]).
+    fn point_reads() -> u64 {
+        let all = teseladb_server::data::CoreRead::ALL;
+        let at = all
+            .iter()
+            .position(|k| *k == teseladb_server::data::CoreRead::Point)
+            .expect("the kind of a point read");
+        teseladb_server::data::core_reads()[at].0
+    }
+    let config = NodeConfig { cores: Some(4), ..common::config(Vec::new()) };
+    let node = Node::start(config, DiskPlace::Memory, None).unwrap();
+    assert!(node.wait_ready(READY));
+    let mut c = Client::new(&node);
+    assert!(ok(&c.run("app", Document::new().with("create", "c"))));
+    let index = Document::new().with("key", Document::new().with("v", 1)).with("name", "v_1");
+    let indexes = Document::new()
+        .with("createIndexes", "c")
+        .with("indexes", Value::Array(vec![index.into()]));
+    assert!(ok(&c.run("app", indexes)));
+    let lsid = Document::new().with("id", Value::Binary { subtype: 4, bytes: vec![9; 16] });
+    let mut next = 0i32;
+    let mut insert = |c: &mut Client| {
+        next += 1;
+        let doc = Document::new().with("_id", next).with("v", next * 10);
+        let cmd = Document::new()
+            .with("insert", "c")
+            .with("documents", Value::Array(vec![doc.into()]))
+            .with("lsid", lsid.clone())
+            .with("txnNumber", i64::from(next));
+        let r = c.run("app", cmd);
+        assert!(ok(&r), "{r:?}");
+        assert_eq!(r.get("n"), Some(&Value::Int32(1)), "{r:?}");
+    };
+    // The ranges of a new collection may still be on their way to their cores, and a view that
+    // does not serve a key sends its read to a core: the next round tries again.
+    common::until("retryable writes that ask no core for an earlier result", || {
+        let before = point_reads();
+        for _ in 0..20 {
+            insert(&mut c);
+        }
+        (point_reads() == before).then_some(())
+    });
+    // A statement sent again is answered once, as before.
+    let doc = Document::new().with("_id", -1).with("v", -10);
+    let again = Document::new()
+        .with("insert", "c")
+        .with("documents", Value::Array(vec![doc.into()]))
+        .with("lsid", lsid.clone())
+        .with("txnNumber", 1_000_000i64);
+    let first = c.run("app", again.clone());
+    assert!(ok(&first), "{first:?}");
+    let second = c.run("app", again);
+    assert!(ok(&second), "{second:?}");
+    assert_eq!(second.get("n"), Some(&Value::Int32(1)), "{second:?}");
+    let count = c.run(
+        "app",
+        Document::new().with("count", "c").with("query", Document::new().with("_id", -1)),
+    );
+    assert_eq!(count.get("n"), Some(&Value::Int32(1)), "{count:?}");
+    node.stop();
+}

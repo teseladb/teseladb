@@ -841,6 +841,18 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         Ok((at, versions))
     }
 
+    fn read_values(&mut self, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>, CommandError> {
+        let values = self.call(|b| b.read_values(keys))?;
+        let found: Vec<(Vec<u8>, Vec<u8>)> = keys
+            .iter()
+            .zip(&values)
+            .filter(|(_, v)| v.is_some())
+            .map(|(k, _)| (k.clone(), Vec::new()))
+            .collect();
+        self.tally(&found);
+        Ok(values)
+    }
+
     fn transact(
         &mut self,
         read_ts: teseladb_hlc::Hlc,
