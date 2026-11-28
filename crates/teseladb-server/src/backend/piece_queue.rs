@@ -95,9 +95,7 @@ impl<T> Pieces<T> {
         pulling.store(false, Ordering::Release);
         let waits = !self.waiting().is_empty();
         let again = waits
-            && pulling
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok();
+            && pulling.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok();
         !again
     }
 }
