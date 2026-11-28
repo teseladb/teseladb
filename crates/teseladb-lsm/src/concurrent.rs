@@ -27,7 +27,7 @@ use crate::sst::reader::Table;
 use crate::version::{Version, View};
 
 /// Shards of the shared block cache.
-pub(crate) const SHARDS: usize = 64;
+const SHARDS: usize = 64;
 
 /// The looks again of a lookup that finds its shard held by another thread, before it takes its
 /// block as not cached: whoever holds the shard does so for one lookup or one block put in, and
@@ -193,14 +193,6 @@ impl SharedLsm {
     /// Bytes the shared cache holds.
     pub fn cache_bytes(&self) -> u64 {
         self.inner.cache.iter().map(|shard| shard.with_waiting(|c| c.used())).sum()
-    }
-
-    /// Lets go of the blocks of shard `shard` of the cache that their writer left and nobody
-    /// read since the shard was gone over last (FR-048); the bytes that went. A shard a reader
-    /// holds waits for its next turn.
-    pub(crate) fn age_written(&self, shard: usize) -> u64 {
-        let cell = &self.inner.cache[shard % self.inner.cache.len()];
-        cell.try_with(BlockCache::age_written).unwrap_or(0)
     }
 
     /// Bytes the shared cache holds by the kind of block, in the order of

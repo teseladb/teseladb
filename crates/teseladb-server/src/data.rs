@@ -204,8 +204,6 @@ pub struct LsmSizes {
     pub cache_hits: u64,
     /// Block lookups its cache read from the disk.
     pub cache_misses: u64,
-    /// Bytes of the blocks their writer left in its cache that went unread (004 FR-048).
-    pub cache_unread_dropped: u64,
     /// Compactions it ran since it opened.
     pub compactions: u64,
     /// The live bytes of the core's ranges it was last told.
@@ -943,7 +941,6 @@ impl DataCore {
                     unused_file_bytes: m.unused_file_bytes,
                     cache_hits: m.cache_hits_total,
                     cache_misses: m.cache_misses_total,
-                    cache_unread_dropped: m.cache_unread_dropped_bytes,
                     compactions: m.compactions_total,
                     live_bytes: m.live_bytes,
                     full_after: m.full_after,

@@ -110,7 +110,6 @@ fn the_node_gives_its_disk_its_memory_and_how_long_commands_take() {
     assert!(of_cores("teseladb_raft_log_memory_bytes") > 0.0, "{text}");
     assert!(text.contains("teseladb_lsm_write_amplification{core="), "{text}");
     assert!(text.contains("teseladb_lsm_history_bytes{core="), "{text}");
-    assert!(text.contains("teseladb_lsm_cache_unread_dropped_bytes_total{core="), "{text}");
     // What the engine's allocator holds for the shards, and the engine's own metrics with the
     // label of each shard (023 FR-030, contracts/metrics.md).
     assert!(sample(&text, "teseladb_memory_allocated_bytes").expect("allocated") > 0.0);
