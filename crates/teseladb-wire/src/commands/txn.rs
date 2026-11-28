@@ -1636,13 +1636,7 @@ pub fn hand_to_resolvers(shared: &Shared, coord: teseladb_txn::coordinator::Coor
 fn queue_resolution(g: &mut super::NodeSessions, coord: teseladb_txn::coordinator::Coordinator) {
     // Noted before its client is answered: a count that comes after the answer finds the ranges
     // that still hold its intents, and reads their documents (007 FR-039).
-    let ranges = coord.written_ranges();
-    if !ranges.is_empty() {
-        for r in ranges {
-            *g.txn_unresolved.entry(r).or_default() += 1;
-        }
-        g.hot.txn_unresolved.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    }
+    note_unresolved(g, &coord);
     g.txn_resolving.push(coord);
     g.hot.txn_resolving.store(true, std::sync::atomic::Ordering::SeqCst);
     g.hot.wake_resolvers();
@@ -1676,7 +1670,7 @@ fn resolve_coordinator(
     shared: &Shared,
     mut coord: teseladb_txn::coordinator::Coordinator,
 ) {
-    let ranges = coord.written_ranges();
+    let txn = coord.txn();
     for _ in 0..RESOLVE_ROUNDS {
         let mut requests = coord.take_requests();
         if requests.is_empty() {
@@ -1688,28 +1682,39 @@ fn resolve_coordinator(
             coord.on_reply(&Via(&*backend), r.id, answer);
         }
         if coord.take_events().contains(&Event::Resolved) {
-            note_resolved(shared, &ranges);
+            note_resolved(shared, txn);
             return;
         }
     }
     let mut g = lock(shared);
+    // Its intents may have gone with their keys to other ranges meanwhile.
+    note_unresolved(&mut g, &coord);
     g.txn_resolving.push(coord);
     g.hot.txn_resolving.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// The intents a transaction left in `ranges` are resolved: their counts hold what it committed.
-fn note_resolved(shared: &Shared, ranges: &std::collections::BTreeSet<teseladb_types::GroupId>) {
+/// Notes the ranges where the transaction of `coord`, which ended, holds intents still to
+/// resolve, with those noted for it before: a range's intents go with their keys when it splits.
+fn note_unresolved(g: &mut super::NodeSessions, coord: &teseladb_txn::coordinator::Coordinator) {
+    let ranges = coord.written_ranges();
     if ranges.is_empty() {
         return;
     }
-    let mut g = lock(shared);
-    for r in ranges {
-        match g.txn_unresolved.get_mut(r) {
-            Some(n) if *n > 1 => *n -= 1,
-            _ => drop(g.txn_unresolved.remove(r)),
-        }
+    g.txn_unresolved.entry(coord.txn()).or_default().extend(ranges);
+    let noted = g.txn_unresolved.len() as u64;
+    g.hot.txn_unresolved.store(noted, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The intents of transaction `txn` are resolved: the counts of their ranges hold what it
+/// committed.
+fn note_resolved(shared: &Shared, txn: TxnId) {
+    if none_unresolved(shared) {
+        return;
     }
-    g.hot.txn_unresolved.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    let mut g = lock(shared);
+    g.txn_unresolved.remove(&txn);
+    let noted = g.txn_unresolved.len() as u64;
+    g.hot.txn_unresolved.store(noted, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Whether no transaction of this node answered and left intents to resolve: every range's
@@ -1731,7 +1736,7 @@ pub fn unresolved_in(
         return false;
     }
     let g = lock(shared);
-    ranges.into_iter().any(|r| g.txn_unresolved.contains_key(&r))
+    ranges.into_iter().any(|r| g.txn_unresolved.values().any(|held| held.contains(&r)))
 }
 
 /// Ticks the transactions no command has, so that their heartbeats go (008 FR-007), and aborts

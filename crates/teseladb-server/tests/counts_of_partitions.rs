@@ -25,6 +25,9 @@ const DOCS: i32 = 400;
 /// How long the counts are asked for after the documents are written: the partitions of a new
 /// collection reached their cores within a second or so.
 const WATCHED: Duration = Duration::from_secs(2);
+/// Documents of each insert of the count after a transaction: enough to fall in several
+/// partitions, and few enough that the collection gives many inserts to count after.
+const BATCH: i32 = 10;
 
 fn count(c: &mut Client) -> Option<i32> {
     let r = c.run(DB, Document::new().with("count", "c"));
@@ -79,14 +82,15 @@ fn the_first_count_after_an_insert_across_partitions_gives_all_it_wrote() {
     // right after the session's own transaction.
     std::thread::sleep(Duration::from_secs(3));
     let mut short = Vec::new();
-    for at in (0..DOCS).step_by(100) {
+    for round in 0..DOCS / BATCH {
         // Ordered, the default: one write of documents in several ranges.
-        let insert = Document::new().with("insert", "c").with("documents", docs(at..at + 100));
+        let (at, to) = (round * BATCH, (round + 1) * BATCH);
+        let insert = Document::new().with("insert", "c").with("documents", docs(at..to));
         let r = c.run(DB, insert);
         assert!(ok(&r), "{r:?}");
         let n = count(&mut c);
-        if n != Some(at + 100) {
-            short.push((at + 100, n));
+        if n != Some(to) {
+            short.push((to, n));
         }
     }
     assert!(short.is_empty(), "counts short of what was written (written, counted): {short:?}");
