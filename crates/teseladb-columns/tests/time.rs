@@ -154,6 +154,10 @@ mod dates {
         assert_eq!(NaiveDate::MIN.checked_sub_signed(Duration::days(1)), None);
         assert_eq!(d.checked_add_signed(Duration::milliseconds(i64::MAX)), None);
         assert_eq!(date(2024, 3, 1).signed_duration_since(d), Duration::days(2));
+        assert_eq!(
+            (date(2024, 3, 1) - d, d - date(2024, 3, 1)),
+            (Duration::days(2), Duration::days(-2))
+        );
         assert_eq!(d.signed_duration_since(date(2024, 3, 1)).num_days(), -2);
         assert_eq!(NaiveDate::MAX.signed_duration_since(NaiveDate::MIN).num_days(), 191_491_528);
     }
@@ -420,6 +424,10 @@ mod instants {
         assert_eq!(instant.timestamp_nanos_opt(), Some(1_709_211_845_123_456_789));
         assert_eq!(instant.timestamp_subsec_nanos(), 123_456_789);
         assert_eq!(
+            (instant.timestamp_subsec_millis(), instant.timestamp_subsec_micros()),
+            (123, 123_456)
+        );
+        assert_eq!(
             DateTime::from_timestamp_millis(1_709_211_845_123).map(|i| i.timestamp_subsec_nanos()),
             Some(123_000_000)
         );
@@ -512,6 +520,15 @@ mod instants {
         assert_eq!(local.timestamp(), instant.timestamp());
         assert_eq!(local.to_utc(), instant);
         assert_eq!(local.fixed_offset(), local);
+        // The parts of its time of day are those of its local time.
+        assert_eq!(
+            (local.hour(), local.minute(), local.second(), local.nanosecond()),
+            (7, 4, 5, 0)
+        );
+        assert_eq!(
+            (instant.hour(), local.num_seconds_from_midnight()),
+            (22, 7 * 3_600 + 4 * 60 + 5)
+        );
         // Two instants are the same whatever zone each is read in.
         assert_eq!(
             local,

@@ -144,3 +144,123 @@ mod data {
         assert_eq!(whole, integers(&[0, 3, 10, 0], Some(&[false, true, true, false])));
     }
 }
+
+mod arrays {
+    use std::rc::Rc;
+
+    use teseladb_columns::array::builder::{Int64Builder, ListBuilder, StringDictionaryBuilder};
+    use teseladb_columns::array::types::Int32Type;
+    use teseladb_columns::array::{
+        Array, ArrayRef, BinaryArray, BooleanArray, Decimal128Array, FixedSizeBinaryArray,
+        Float64Array, Int64Array, RecordBatch, StringArray, StructArray, TimestampMillisecondArray,
+    };
+    use teseladb_columns::schema::{DataType, Field, Schema, TimeUnit};
+    use teseladb_columns::time::NaiveDate;
+
+    #[test]
+    fn an_array_of_each_type_of_a_collection_holds_its_values_and_its_nulls() {
+        let integers = Int64Array::from(vec![Some(1), None, Some(3)]);
+        assert_eq!((integers.len(), integers.null_count(), integers.value(2)), (3, 1, 3));
+        assert!(integers.is_null(1) && integers.is_valid(0));
+
+        let doubles = Float64Array::from(vec![1.5, 2.5]);
+        assert_eq!((&doubles.values()[..], doubles.null_count()), (&[1.5, 2.5][..], 0));
+
+        let texts = StringArray::from(vec![Some("a"), None, Some("ccc")]);
+        assert_eq!((texts.value(0), texts.value(2), texts.is_null(1)), ("a", "ccc", true));
+        assert_eq!(texts.value_offsets(), &[0, 1, 1, 4]);
+
+        let flags = BooleanArray::from(vec![Some(true), None, Some(false)]);
+        assert_eq!((flags.true_count(), flags.false_count(), flags.null_count()), (1, 1, 1));
+
+        let stamps =
+            TimestampMillisecondArray::from(vec![0, 1_709_211_845_123]).with_timezone("UTC");
+        assert_eq!(
+            stamps.data_type(),
+            &DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into()))
+        );
+        let noon = NaiveDate::from_ymd_opt(2024, 2, 29)
+            .and_then(|date| date.and_hms_milli_opt(13, 4, 5, 123));
+        assert_eq!(stamps.value_as_datetime(1), noon);
+
+        let ids = FixedSizeBinaryArray::try_from_iter([[1_u8; 12], [2; 12]].into_iter())
+            .expect("values of one width");
+        assert_eq!((ids.value_length(), ids.value(1)), (12, &[2_u8; 12][..]));
+
+        let decimals = Decimal128Array::from(vec![123_456_i128])
+            .with_precision_and_scale(34, 2)
+            .expect("34 digits");
+        assert_eq!(
+            (decimals.data_type(), decimals.value_as_string(0)),
+            (&DataType::Decimal128(34, 2), "1234.56".to_string())
+        );
+
+        let binaries = BinaryArray::from(vec![Some(&b"ab"[..]), None]);
+        assert_eq!((binaries.value(0), binaries.is_null(1)), (&b"ab"[..], true));
+    }
+
+    #[test]
+    fn a_slice_of_an_array_shares_its_values() {
+        let whole = Int64Array::from(vec![Some(1), Some(2), None, Some(4)]);
+        let part = whole.slice(1, 3);
+        assert_eq!((part.len(), part.null_count(), part.value(0)), (3, 1, 2));
+        assert_eq!(
+            part.values().inner().as_ptr(),
+            whole.values().inner().as_ptr().wrapping_add(size_of::<i64>())
+        );
+        let shared: ArrayRef = Rc::new(whole);
+        let again = Rc::clone(&shared);
+        assert_eq!((Rc::strong_count(&shared), again.len()), (2, 4));
+        assert_eq!(shared.slice(1, 3).to_data(), part.to_data());
+    }
+
+    #[test]
+    fn a_list_and_a_struct_hold_other_arrays() {
+        let mut lists = ListBuilder::new(Int64Builder::new());
+        lists.append_value([Some(1), Some(2)]);
+        lists.append_null();
+        lists.append_value([None, Some(4), Some(5)]);
+        let lists = lists.finish();
+        assert_eq!((lists.len(), lists.null_count(), lists.value_length(2)), (3, 1, 3));
+        assert_eq!(lists.value(0).to_data(), Int64Array::from(vec![1, 2]).to_data());
+
+        let names: ArrayRef = Rc::new(StringArray::from(vec!["Ada", "Alan"]));
+        let years: ArrayRef = Rc::new(Int64Array::from(vec![1815, 1912]));
+        let people = StructArray::from(vec![
+            (Rc::new(Field::new("name", DataType::Utf8, false)), names),
+            (Rc::new(Field::new("born", DataType::Int64, false)), Rc::clone(&years)),
+        ]);
+        assert_eq!((people.len(), people.num_columns()), (2, 2));
+        assert!(Rc::ptr_eq(people.column(1), &years));
+        assert_eq!(people.column_by_name("name").map(|column| column.len()), Some(2));
+    }
+
+    #[test]
+    fn a_dictionary_keeps_each_value_once() {
+        let mut words = StringDictionaryBuilder::<Int32Type>::new();
+        for word in ["red", "green", "red", "red", "green"] {
+            words.append(word).expect("a key of 32 bits");
+        }
+        words.append_null();
+        let words = words.finish();
+        assert_eq!((words.len(), words.null_count(), words.values().len()), (6, 1, 2));
+        assert_eq!(&words.keys().values()[..5], &[0, 1, 0, 0, 1]);
+    }
+
+    #[test]
+    fn a_batch_is_columns_of_one_length_under_a_schema() {
+        let schema = Rc::new(Schema::new(vec![
+            Field::new("n", DataType::Int64, true),
+            Field::new("t", DataType::Utf8, true),
+        ]));
+        let numbers: ArrayRef = Rc::new(Int64Array::from(vec![1, 2, 3]));
+        let texts: ArrayRef = Rc::new(StringArray::from(vec!["a", "b", "c"]));
+        let batch = RecordBatch::try_new(Rc::clone(&schema), vec![Rc::clone(&numbers), texts])
+            .expect("columns of three rows");
+        assert_eq!((batch.num_rows(), batch.num_columns()), (3, 2));
+        assert!(Rc::ptr_eq(batch.column(0), &numbers));
+        assert_eq!(batch.slice(1, 2).num_rows(), 2);
+        let short: ArrayRef = Rc::new(StringArray::from(vec!["a"]));
+        assert!(RecordBatch::try_new(schema, vec![numbers, short]).is_err());
+    }
+}

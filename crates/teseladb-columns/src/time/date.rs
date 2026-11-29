@@ -220,6 +220,15 @@ impl NaiveDate {
     }
 }
 
+/// The days from another date to this one, as a duration.
+impl std::ops::Sub for NaiveDate {
+    type Output = TimeDelta;
+
+    fn sub(self, other: Self) -> TimeDelta {
+        self.signed_duration_since(other)
+    }
+}
+
 /// The year with four digits, or with its sign and five or more when it is not from 0 to 9999, then the month and
 /// the day with two.
 impl fmt::Debug for NaiveDate {

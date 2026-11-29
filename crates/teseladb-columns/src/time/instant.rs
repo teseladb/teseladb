@@ -107,6 +107,18 @@ impl<Tz: TimeZone> DateTime<Tz> {
         self.datetime.time().nanosecond()
     }
 
+    /// The milliseconds past the whole second.
+    #[must_use]
+    pub fn timestamp_subsec_millis(&self) -> u32 {
+        self.timestamp_subsec_nanos() / NANOS_OF_MILLI as u32
+    }
+
+    /// The microseconds past the whole second.
+    #[must_use]
+    pub fn timestamp_subsec_micros(&self) -> u32 {
+        self.timestamp_subsec_nanos() / NANOS_OF_MICRO as u32
+    }
+
     /// The whole milliseconds from 1970 to the instant.
     #[must_use]
     pub fn timestamp_millis(&self) -> i64 {
@@ -242,6 +254,29 @@ impl DateTime<Utc> {
         // The quotient is within three centuries of 1970 and what is left is under a second.
         Self::from_timestamp(nanos.div_euclid(second), nanos.rem_euclid(second) as u32)
             .expect("timestamp in nanos is always in range")
+    }
+}
+
+/// The parts of the time of day of the instant in its zone.
+impl<Tz: TimeZone> Timelike for DateTime<Tz> {
+    fn hour(&self) -> u32 {
+        self.time().hour()
+    }
+
+    fn minute(&self) -> u32 {
+        self.time().minute()
+    }
+
+    fn second(&self) -> u32 {
+        self.time().second()
+    }
+
+    fn nanosecond(&self) -> u32 {
+        self.time().nanosecond()
+    }
+
+    fn num_seconds_from_midnight(&self) -> u32 {
+        self.time().num_seconds_from_midnight()
     }
 }
 

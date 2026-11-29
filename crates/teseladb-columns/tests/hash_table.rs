@@ -3,29 +3,29 @@
 
 use std::collections::BTreeMap;
 
-use teseladb_columns::hash_table::{GROWTH_STRETCH, HashTable};
+use teseladb_columns::hash_table::{Entry, GROWTH_STRETCH, HashTable};
 use teseladb_hash::Keyed;
 use teseladb_types::Rng;
 
-/// An entry of the tests: a key and what is kept for it.
-type Entry = (u64, u64);
+/// What the tests keep in a table: a key and what goes with it.
+type Pair = (u64, u64);
 
 /// How many times fewer entries the tests take under Miri, which runs them some thousand times slower: enough
 /// to grow the table several times, and no more.
 const FEWER: u64 = if cfg!(miri) { 25 } else { 1 };
 
-fn same(key: u64) -> impl Fn(&Entry) -> bool {
+fn same(key: u64) -> impl Fn(&Pair) -> bool {
     move |entry| entry.0 == key
 }
 
 /// Checks that the table holds what the oracle holds and nothing else.
-fn assert_holds(table: &HashTable<Entry>, oracle: &BTreeMap<u64, u64>, hash: impl Fn(u64) -> u64) {
+fn assert_holds(table: &HashTable<Pair>, oracle: &BTreeMap<u64, u64>, hash: impl Fn(u64) -> u64) {
     assert_eq!(table.len(), oracle.len());
     assert_eq!(table.is_empty(), oracle.is_empty());
     for (key, value) in oracle {
         assert_eq!(table.find(hash(*key), same(*key)), Some(&(*key, *value)), "key {key}");
     }
-    let mut seen: Vec<Entry> = table
+    let mut seen: Vec<Pair> = table
         .iter()
         .map(|(entry_hash, entry)| {
             assert_eq!(entry_hash, hash(entry.0), "the hash kept with key {}", entry.0);
@@ -200,7 +200,7 @@ fn the_memory_of_a_table_follows_its_entries() {
     let keyed = Keyed::new(8);
     let mut table = HashTable::new();
     let empty = table.allocated_bytes();
-    let per_entry = size_of::<(u64, Entry)>() + 1;
+    let per_entry = size_of::<(u64, Pair)>() + 1;
     assert!(empty <= 8 * per_entry, "{empty} bytes with no entry");
     let mut most = 0;
     for key in 0..50_000 / FEWER {
@@ -251,8 +251,66 @@ fn an_emptied_table_keeps_its_room_and_takes_entries_again() {
         assert_eq!(table.allocated_bytes(), reserved);
         assert_holds(&table, &oracle, hash);
     }
-    assert_eq!(HashTable::<Entry>::with_capacity(100).capacity(), 112);
-    assert_eq!(HashTable::<Entry>::new().capacity(), 7);
+    assert_eq!(HashTable::<Pair>::with_capacity(100).capacity(), 112);
+    assert_eq!(HashTable::<Pair>::new().capacity(), 7);
+}
+
+#[test]
+fn an_entry_is_the_value_that_is_there_or_the_place_for_one() {
+    // The use of a dictionary: the table keeps the number of each word, and the words live in a list that the
+    // search reads and the insertion writes.
+    let keyed = Keyed::new(12);
+    let mut words: Vec<String> = Vec::new();
+    let mut table: HashTable<usize> = HashTable::new();
+    let mut numbers = Vec::new();
+    for round in 0..3_000 / FEWER {
+        let word = format!("word {}", round % 700 / FEWER.min(7));
+        let hash = keyed.bytes(word.as_bytes());
+        let number = match table.entry(hash, |number| words[*number] == word) {
+            Entry::Occupied(number) => *number,
+            Entry::Vacant(place) => {
+                words.push(word.clone());
+                *place.insert(words.len() - 1)
+            }
+        };
+        assert_eq!(words[number], word);
+        numbers.push(number);
+    }
+    assert_eq!(table.len(), words.len());
+    assert!(words.len() < numbers.len() && numbers.iter().all(|number| *number < words.len()));
+    // The short forms of the same.
+    let hash = keyed.bytes(b"another");
+    let fresh = words.len();
+    assert_eq!(*table.entry(hash, |number| words[*number] == "another").or_insert(fresh), fresh);
+    words.push("another".to_string());
+    assert_eq!(
+        *table.entry(hash, |number| words[*number] == "another").or_insert(usize::MAX),
+        fresh
+    );
+    assert_eq!(
+        *table.entry(hash, |number| words[*number] == "another").or_insert_with(|| usize::MAX),
+        fresh
+    );
+    let last = keyed.bytes(b"last");
+    assert_eq!(
+        *table.entry(last, |number| words[*number] == "last").or_insert_with(|| fresh + 1),
+        fresh + 1
+    );
+    assert_eq!(table.len(), fresh + 2);
+}
+
+#[test]
+fn a_thread_has_the_seed_it_is_given_for_the_tables_no_statement_owns() {
+    use teseladb_columns::hash_table::{set_thread_seed, thread_keyed};
+    // Tests run each in a thread of their own, so this one starts with the seed of a thread that was given none.
+    let unset = thread_keyed();
+    assert_eq!(unset.word(7), thread_keyed().word(7));
+    set_thread_seed(0xfeed);
+    assert_eq!(thread_keyed(), Keyed::new(0xfeed));
+    assert_ne!(thread_keyed().word(7), unset.word(7));
+    // Another thread does not see it.
+    let elsewhere = std::thread::spawn(|| thread_keyed().word(7)).join().expect("the thread ends");
+    assert_eq!(elsewhere, unset.word(7));
 }
 
 #[test]

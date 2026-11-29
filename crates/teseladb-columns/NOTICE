@@ -9,4 +9,7 @@ The derived files have been modified: the crates of the original are modules of 
 buffer is shared within one thread, counted without an atomic counter, and cannot be sent to
 another; the conversions to and from the byte containers, the half-precision floats and the
 integers without a limit of digits of other crates were removed, and the numeric traits are the
-crate's own.
+crate's own; the dates, the times and the time zones of an array are the node's, in place of
+those of other crates; the builders of dictionaries and of views keep their values in the
+crate's own hash table, under the node's keyed hash; the tests draw their values from the node's
+generator.

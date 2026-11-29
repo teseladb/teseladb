@@ -1196,8 +1196,10 @@ mod tests {
         // Division and remainder
         test_div_rem(il, ir);
 
-        // Exponentiation
-        for exp in [0, 1, 2, 3, 8, 100] {
+        // Exponentiation. Interpreted, the power of 100 goes: the oracle's is a number of up to 25,600 bits and
+        // took ten of the twelve seconds of a pair.
+        let exponents: &[u32] = if cfg!(miri) { &[0, 1, 2, 3, 8] } else { &[0, 1, 2, 3, 8, 100] };
+        for &exp in exponents {
             let actual = il.wrapping_pow(exp);
             let (expected, overflow) = i256::from_bigint_with_overflow(bl.clone().pow(exp));
             assert_eq!(actual.to_string(), expected.to_string());
@@ -1269,7 +1271,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)] // Takes too long
     fn test_i256() {
         let candidates = [
             i256::ZERO,
@@ -1301,8 +1302,11 @@ mod tests {
             i256::MINUS_ONE << 129,
         ];
 
+        // Interpreted, a pair takes a second and a half against the oracle: every candidate goes on the left
+        // and one in nine on the right.
+        let rights = if cfg!(miri) { 9 } else { 1 };
         for il in candidates {
-            for ir in candidates {
+            for ir in candidates.into_iter().step_by(rights) {
                 test_ops(il, ir)
             }
         }
@@ -1333,7 +1337,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)] // Takes too long
     fn test_div_rem_powers_of_ten() {
         let dividends = [
             i256::ZERO,
@@ -1350,15 +1353,20 @@ mod tests {
             i256::from_parts(1, 1),
         ];
 
-        // 10^76 is the largest power of ten that fits in an i256
-        for k in 0..=76 {
+        // 10^76 is the largest power of ten that fits in an i256. Interpreted, a division takes over half a
+        // second against the oracle: one case in 139 runs, a step that walks the powers, the divisors and the
+        // dividends.
+        let step = if cfg!(miri) { 139 } else { 1 };
+        let cases = (0..=76).flat_map(|k| {
             let p = i256::from_i128(10).wrapping_pow(k);
-            for d in [p - i256::ONE, p, p + i256::ONE] {
-                for n in dividends.into_iter().chain([p - i256::ONE, p, p + i256::ONE]) {
-                    for (n, d) in [(n, d), (n.wrapping_neg(), d), (n, -d), (n.wrapping_neg(), -d)] {
-                        test_div_rem(n, d);
-                    }
-                }
+            let around = [p - i256::ONE, p, p + i256::ONE];
+            around
+                .into_iter()
+                .flat_map(move |d| dividends.into_iter().chain(around).map(move |n| (n, d)))
+        });
+        for (n, d) in cases.step_by(step) {
+            for (n, d) in [(n, d), (n.wrapping_neg(), d), (n, -d), (n.wrapping_neg(), -d)] {
+                test_div_rem(n, d);
             }
         }
     }
@@ -1391,11 +1399,12 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)] // Takes too long
     fn test_i256_fuzz() {
         let mut rng = rng();
 
-        for _ in 0..1000 {
+        // Interpreted, a pair takes a second and a half against the oracle.
+        let pairs = if cfg!(miri) { 20 } else { 1000 };
+        for _ in 0..pairs {
             let mut l = [0_u8; 32];
             let len = rng.random_range(0..=32);
             l.iter_mut().take(len).for_each(|x| *x = rng.random());

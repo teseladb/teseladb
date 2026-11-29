@@ -14,9 +14,33 @@
 //! old one to it, so no step of an operator moves the whole table (FR-027). Until the old one is moved a search
 //! looks in both.
 
+use std::cell::Cell;
 use std::fmt;
 use std::mem::MaybeUninit;
 use std::ops::Range;
+
+use teseladb_hash::Keyed;
+
+/// The seed of a thread that was given none: the tests and the tools, which need the same tables at every run.
+const DEFAULT_SEED: u64 = 0x7e5e_1adb_c01a_55ed;
+
+thread_local! {
+    /// The seed of the tables of this thread that no statement owns.
+    static THREAD_SEED: Cell<u64> = const { Cell::new(DEFAULT_SEED) };
+}
+
+/// Gives this thread the seed of its tables that no statement owns: those a builder of a dictionary keeps while
+/// it builds. The node gives each of its shards a random one when it starts, so that whoever sends the values
+/// cannot choose them to land together.
+pub fn set_thread_seed(seed: u64) {
+    THREAD_SEED.set(seed);
+}
+
+/// The hash of the tables of this thread that no statement owns.
+#[must_use]
+pub fn thread_keyed() -> Keyed {
+    Keyed::new(THREAD_SEED.get())
+}
 
 /// The blocks an insertion moves from a table that is being left to the one that replaces it.
 pub const GROWTH_STRETCH: usize = 8;
@@ -180,6 +204,45 @@ pub struct HashTable<T> {
     len: usize,
 }
 
+/// What a table has under a hash for a key: the value kept for it, or the place to keep one.
+pub enum Entry<'a, T> {
+    /// The value kept.
+    Occupied(&'a mut T),
+    /// The place for a value.
+    Vacant(VacantEntry<'a, T>),
+}
+
+/// The place of a table for a value that is not in it.
+pub struct VacantEntry<'a, T> {
+    table: &'a mut HashTable<T>,
+    hash: u64,
+}
+
+impl<'a, T: Copy> VacantEntry<'a, T> {
+    /// Keeps a value in the place.
+    #[inline]
+    pub fn insert(self, value: T) -> &'a mut T {
+        self.table.insert(self.hash, value)
+    }
+}
+
+impl<'a, T: Copy> Entry<'a, T> {
+    /// The value kept, or `value`, kept now.
+    #[inline]
+    pub fn or_insert(self, value: T) -> &'a mut T {
+        self.or_insert_with(|| value)
+    }
+
+    /// The value kept, or the one `make` gives, kept now.
+    #[inline]
+    pub fn or_insert_with(self, make: impl FnOnce() -> T) -> &'a mut T {
+        match self {
+            Self::Occupied(value) => value,
+            Self::Vacant(place) => place.insert(make()),
+        }
+    }
+}
+
 impl<T: Copy> Default for HashTable<T> {
     fn default() -> Self {
         Self::new()
@@ -292,17 +355,28 @@ impl<T: Copy> HashTable<T> {
     pub fn find_or_insert_with(
         &mut self,
         hash: u64,
-        mut is_match: impl FnMut(&T) -> bool,
+        is_match: impl FnMut(&T) -> bool,
         make: impl FnOnce() -> T,
     ) -> (&mut T, bool) {
+        match self.entry(hash, is_match) {
+            Entry::Occupied(value) => (value, false),
+            Entry::Vacant(place) => (place.insert(make()), true),
+        }
+    }
+
+    /// The value kept under `hash` that `is_match` accepts, or the place to keep one. `is_match` is done with
+    /// when this returns, so what it reads may be written before the place is filled: a dictionary searches its
+    /// list of values and then adds to it.
+    #[inline]
+    pub fn entry(&mut self, hash: u64, mut is_match: impl FnMut(&T) -> bool) -> Entry<'_, T> {
         if let Some(slot) = self.current.locate(hash, &mut is_match) {
-            return (&mut self.current.entry_mut(slot).1, false);
+            return Entry::Occupied(&mut self.current.entry_mut(slot).1);
         }
         if let Some(slot) = self.old.as_ref().and_then(|old| old.locate(hash, &mut is_match)) {
             let old = self.old.as_mut().expect("it was there to look in");
-            return (&mut old.entry_mut(slot).1, false);
+            return Entry::Occupied(&mut old.entry_mut(slot).1);
         }
-        (self.insert(hash, make()), true)
+        Entry::Vacant(VacantEntry { table: self, hash })
     }
 
     /// The entries of the table, each with its hash, in no order.

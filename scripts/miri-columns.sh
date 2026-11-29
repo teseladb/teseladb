@@ -3,7 +3,8 @@
 # tests in a row take most of an hour, and no stretch needs another: each one is a part of the unit tests chosen
 # by the module of its names, the tests outside the crate or the examples of its documentation. Between them
 # they run every test but those of the oracle of the 256-bit integer, which is safe code only the tests use and
-# runs with the rest of the crate's in the gate of the tests.
+# runs with the rest of the crate's in the gate of the tests. No test is skipped when interpreted: one that is too
+# long there runs fewer cases, under `cfg!(miri)`, and says so where it does.
 # Miri adds an error of rounding to the floating-point operations a platform may round its own way; the tests of
 # the conversions to a double compare bits, so it is told not to.
 # Leaves what each stretch said in <dir>/<stretch>.log and prints the end of the log of one that fails.
@@ -20,11 +21,16 @@ export MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-no-extra-rounding-error"
 
 # <name>|<what of the crate it runs, as arguments of cargo test>
 STRETCHES=(
-  "bigint|--lib -- buffer::bigint:: --skip bigint::oracle::"
+  "bigint|--lib -- buffer::bigint:: --skip bigint::oracle:: --skip bigint::tests::test_i256"
+  "pairs|--lib -- buffer::bigint::tests::test_i256 --skip test_i256_to_f64"
+  "doubles|--lib -- buffer::bigint::tests::test_i256_to_f64"
   "bit-util|--lib -- buffer::util::bit_util::"
   "bits|--lib -- buffer::util:: --skip bit_util::"
   "buffers|--lib -- buffer:: --skip buffer::bigint:: --skip buffer::util::"
-  "rest|--lib -- --skip buffer::"
+  "kinds|--lib -- array::kinds::"
+  "builders|--lib -- array::builder::"
+  "arrays|--lib -- array:: --skip array::kinds:: --skip array::builder::"
+  "rest|--lib -- --skip buffer:: --skip array::"
   "outside|--test *"
   "examples|--doc"
 )

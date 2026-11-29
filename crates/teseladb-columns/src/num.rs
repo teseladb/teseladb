@@ -23,6 +23,38 @@ pub trait Integer: Copy + Ord + Add<Output = Self> + Sub<Output = Self> {
     fn zero() -> Self;
 }
 
+/// A whole number of the machine that becomes one of another width when its value fits there.
+pub trait NumCast: Sized {
+    /// The value in the widest signed integer, which holds every value of every other.
+    fn to_wide(self) -> i128;
+    /// The value of that width in this one, or `None` when it does not fit.
+    fn from_wide(wide: i128) -> Option<Self>;
+}
+
+/// The value of a whole number in another width, or `None` when it does not fit.
+#[inline]
+pub fn cast<T: NumCast, U: NumCast>(value: T) -> Option<U> {
+    U::from_wide(value.to_wide())
+}
+
+macro_rules! num_cast {
+    ($($native:ty),+) => {
+        $(impl NumCast for $native {
+            #[inline]
+            fn to_wide(self) -> i128 {
+                self as i128
+            }
+
+            #[inline]
+            fn from_wide(wide: i128) -> Option<Self> {
+                <$native>::try_from(wide).ok()
+            }
+        })+
+    };
+}
+
+num_cast!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
+
 macro_rules! integer {
     ($($native:ty),+) => {
         $(impl CheckedSub for $native {
@@ -59,6 +91,21 @@ mod tests {
         assert_eq!(CheckedAdd::checked_add(&5_i32, &7), Some(12));
         assert_eq!(CheckedAdd::checked_add(&i64::MAX, &1), None);
         assert_eq!(CheckedAdd::checked_add(&250_u8, &7), None);
+    }
+
+    #[test]
+    fn a_whole_number_takes_another_width_only_when_it_fits() {
+        use super::cast;
+        assert_eq!(cast::<i64, i8>(127), Some(127));
+        assert_eq!(cast::<i64, i8>(128), None);
+        assert_eq!(cast::<i8, u64>(-1), None);
+        assert_eq!(cast::<u64, i64>(u64::MAX), None);
+        assert_eq!(cast::<u64, u64>(u64::MAX), Some(u64::MAX));
+        assert_eq!(cast::<i64, i64>(i64::MIN), Some(i64::MIN));
+        assert_eq!(cast::<u8, i16>(200), Some(200));
+        assert_eq!(cast::<usize, u16>(70_000), None);
+        assert_eq!(cast::<i32, isize>(-5), Some(-5));
+        assert_eq!(cast::<i16, u32>(9), Some(9));
     }
 
     #[test]

@@ -55,6 +55,21 @@ impl StdRng {
     }
 }
 
+/// A list a test puts in a random order.
+pub(crate) trait SliceRandom {
+    /// Leaves the items in an order drawn from the generator, each order as likely as another.
+    fn shuffle(&mut self, rng: &mut StdRng);
+}
+
+impl<T> SliceRandom for [T] {
+    fn shuffle(&mut self, rng: &mut StdRng) {
+        // Each place, from the last, takes one of the items up to it.
+        for last in (1..self.len()).rev() {
+            self.swap(last, rng.random_range(0..=last));
+        }
+    }
+}
+
 /// A float in `[0, 1)` with the 53 bits a double holds.
 fn unit(rng: &mut Rng) -> f64 {
     (rng.next_u64() >> 11) as f64 / (1_u64 << 53) as f64
@@ -193,6 +208,30 @@ mod tests {
         assert_eq!(rng.random_range(5_i128..=5), 5);
         assert_eq!(rng.random_range(2.5..=2.5), 2.5);
         let _: u64 = rng.random_range(0..=u64::MAX);
+    }
+
+    #[test]
+    fn a_shuffled_list_keeps_its_items_in_another_order() {
+        let mut rng = rng();
+        let mut items: Vec<u32> = (0..200).collect();
+        items.shuffle(&mut rng);
+        assert_ne!(items, (0..200).collect::<Vec<u32>>());
+        let mut sorted = items.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..200).collect::<Vec<u32>>());
+        // Every item reaches the first place sooner or later.
+        let mut first = std::collections::BTreeSet::new();
+        for _ in 0..300 {
+            let mut few = [0_u8, 1, 2, 3];
+            few.shuffle(&mut rng);
+            first.insert(few[0]);
+        }
+        assert_eq!(first.len(), 4);
+        let mut none: [u8; 0] = [];
+        none.shuffle(&mut rng);
+        let mut one = [7_u8];
+        one.shuffle(&mut rng);
+        assert_eq!(one, [7]);
     }
 
     #[test]
