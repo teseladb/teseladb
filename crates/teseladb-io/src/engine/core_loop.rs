@@ -53,13 +53,6 @@ pub trait CoreLogic {
     /// wait for the core ([`super::options::BACKGROUND_HOLD`]). Work that
     /// presses, and what a client waits for, goes out all the same.
     fn hold_background(&mut self, _hold: bool) {}
-    /// Next operation of the logic's log, if any (012 FR-040): what a write waits for to be
-    /// durable. The core asks for them as soon as it took the turn's messages, and
-    /// [`poll_io`](CoreLogic::poll_io) gives the ones left with the rest at the end of the turn.
-    /// A logic that gives none here gives them all there.
-    fn poll_log(&mut self, _now: Nanos) -> Option<IoOp> {
-        None
-    }
     /// Next disk operation, if any, with its class (012 FR-023).
     fn poll_io(&mut self, now: Nanos) -> Option<(IoOp, crate::IoClass)>;
     /// Result of a disk operation of `class`, in submission order within its class.
