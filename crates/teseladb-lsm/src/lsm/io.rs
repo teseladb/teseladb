@@ -53,7 +53,11 @@ impl Lsm {
                 }
                 let mem = self.version.memtables.last().expect("a frozen memtable").clone();
                 let numbers = (self.alloc_file(), self.alloc_file(), self.alloc_file());
-                self.flush_job = Some(FlushJob::new(&self.cfg, mem, numbers, self.next_file));
+                let job = FlushJob::new(&self.cfg, mem, numbers, self.next_file);
+                self.flush_job = Some(match self.cfg.track_values {
+                    true => job.tracking(self.value_track.clone()),
+                    false => job,
+                });
             }
             self.step_ran.flush = true;
             let job = self.flush_job.as_mut().expect("started");
@@ -166,6 +170,20 @@ impl Lsm {
     fn keep_written(&mut self, written: Vec<crate::jobs::Written>) {
         for (file, block, payload) in written {
             self.reader.keep_written(file, block, payload);
+        }
+        self.drop_unwanted_values();
+    }
+
+    /// Takes out of both caches the blocks of value files whose value no read of today wants
+    /// any more: a flush wrote a newer version of their key (FR-052). A read below that
+    /// version asks the disk for the block, as for any other the cache does not hold.
+    fn drop_unwanted_values(&mut self) {
+        let track = &self.value_track;
+        let dropped =
+            track.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take_dropped();
+        for (file, block) in dropped {
+            self.reader.drop_value_block(file, block);
+            self.counters.value_blocks_dropped += 1;
         }
     }
 

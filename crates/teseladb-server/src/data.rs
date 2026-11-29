@@ -178,6 +178,12 @@ impl PartialEq for Folded {
 
 impl Eq for Folded {}
 
+/// Why a core asks its storage to flush a memtable that is not full: the node's memtables are
+/// over their budget, the core's log is over its part of the disk or of the memory, its ranges
+/// went quiet with the log held back, a snapshot someone waits for needs it, or a range held
+/// the log back for too long.
+pub const FLUSH_CAUSES: [&str; 6] = ["memory", "log", "entries", "idle", "snapshot", "checkpoint"];
+
 /// The sizes of a core's LSM: its files by level and what it holds in memory.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LsmSizes {
@@ -185,6 +191,20 @@ pub struct LsmSizes {
     pub level_bytes: Vec<u64>,
     /// Bytes of its history files (004 FR-031), which `level_bytes` counts too.
     pub history_bytes: u64,
+    /// Versions in the files of each level, level 0 first, their history files left out.
+    pub level_versions: Vec<u64>,
+    /// Data blocks of the files of each level, level 0 first, their history files left out.
+    pub level_blocks: Vec<u64>,
+    /// Versions and data blocks of its history files.
+    pub history_shape: (u64, u64),
+    /// Bytes of the data blocks it wrote since it opened, before and after compression.
+    pub block_bytes_written: [u64; 2],
+    /// Blocks of value files its caches let go of for a newer version of their key (004
+    /// FR-052).
+    pub value_blocks_dropped: u64,
+    /// The memtables its core asked it to flush before they were full, by cause, in the order
+    /// of [`FLUSH_CAUSES`].
+    pub flushes_asked: [u64; 6],
     /// Files of each level, level 0 first.
     pub level_files: Vec<usize>,
     /// Bytes in its memtables, frozen ones included.
@@ -278,7 +298,7 @@ pub enum DataReply {
     /// The answer to a [`DataReq::Remote`].
     Remote(RemoteReply),
     /// The answer to a [`DataReq::Lsm`].
-    Lsm(LsmSizes),
+    Lsm(Box<LsmSizes>),
     /// The answer to a [`DataReq::Partial`].
     Partial(Folded),
 }
@@ -639,6 +659,9 @@ pub struct DataCore {
     group0: Vec<Group0Command>,
     /// When the memtable is flushed for an idle core or for a snapshot a replica waits for.
     idle: IdleFlush,
+    /// The memtables it asked its storage to flush before they were full, by cause, in the
+    /// order of [`FLUSH_CAUSES`].
+    flushes_asked: [u64; 6],
     /// Since when each replica has waited for a snapshot with none on its way.
     unserved: BTreeMap<GroupId, Nanos>,
     /// Since when each replica has waited for a snapshot no replica serves.
@@ -701,6 +724,7 @@ impl DataCore {
             collections: BTreeMap::new(),
             group0: Vec::new(),
             idle: IdleFlush::default(),
+            flushes_asked: [0; 6],
             unserved: BTreeMap::new(),
             stale: BTreeMap::new(),
             relocations: Relocations::new(core, PathBuf::from("relocate"), Hosting::default()),
@@ -934,6 +958,12 @@ impl DataCore {
                 let sizes = LsmSizes {
                     level_bytes: m.level_bytes,
                     history_bytes: m.history_bytes,
+                    level_versions: m.level_versions,
+                    level_blocks: m.level_blocks,
+                    history_shape: (m.history_versions, m.history_blocks),
+                    block_bytes_written: m.block_bytes_written,
+                    value_blocks_dropped: m.value_blocks_dropped_total,
+                    flushes_asked: self.flushes_asked,
                     level_files: m.level_files,
                     memtable_bytes: m.memtable_bytes,
                     cache_bytes: m.cache_bytes,
@@ -957,7 +987,7 @@ impl DataCore {
                     level_written: m.level_written_total,
                     value_written: m.value_written_total,
                 };
-                let _ = reply.send(Ok(DataReply::Lsm(sizes)));
+                let _ = reply.send(Ok(DataReply::Lsm(Box::new(sizes))));
                 return;
             }
             DataReq::Put { key, value, wc } => {
@@ -1933,9 +1963,15 @@ impl DataCore {
             .map(StateMachine::applied_index)
             .fold(0u64, u64::wrapping_add);
         let held = ranges.clone().any(|g| self.lsm.borrow().release_floor(*g).is_some());
-        let (idle, flush) = self.idle.step(applied, held, core.snapshot_flush_mark(), now);
+        let (idle, why) = self.idle.step_why(applied, held, core.snapshot_flush_mark(), now);
         self.idle = idle;
-        if flush {
+        if let Some(why) = why {
+            let cause = match why {
+                crate::idle_flush::Why::Idle => 3,
+                crate::idle_flush::Why::Snapshot => 4,
+                crate::idle_flush::Why::Checkpoint => 5,
+            };
+            self.flushes_asked[cause] += 1;
             self.lsm.borrow_mut().flush();
         }
     }
@@ -1956,6 +1992,13 @@ impl DataCore {
         // Half its part of the memory is what the log keeps: the next entries have room.
         let keep = pressure.log_memory_cap() / 2;
         if relief.flush {
+            // Its log on disk, its log in memory or, with neither, the node's memtables.
+            let cause = match (relief.snapshots, relief.entries) {
+                (true, _) => 1,
+                (false, true) => 2,
+                (false, false) => 0,
+            };
+            self.flushes_asked[cause] += 1;
             self.lsm.borrow_mut().flush();
         }
         if relief.snapshots {

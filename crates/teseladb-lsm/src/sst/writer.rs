@@ -201,6 +201,22 @@ impl TableWriter {
         self.take_written()
     }
 
+    /// How many data blocks it wrote: the block written last is the one before.
+    pub(crate) fn blocks_written(&self) -> u32 {
+        self.blocks
+    }
+
+    /// Takes the block written last out of those it keeps for the block cache (FR-052): a
+    /// value set apart for the history, which no read of today asks for.
+    pub(crate) fn forget_last_written(&mut self) {
+        let last = self.blocks.checked_sub(1);
+        if let Some(kept) = &mut self.written
+            && kept.last().map(|(block, _)| *block) == last
+        {
+            kept.pop();
+        }
+    }
+
     /// The writer storing every document whole, as files were written before 003 FR-024.
     pub(crate) fn unpacked(self) -> TableWriter {
         TableWriter { packer: None, ..self }

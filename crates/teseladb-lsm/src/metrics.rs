@@ -35,6 +35,9 @@ pub struct LsmMetrics {
     pub cache_misses_total: u64,
     /// `lsm_compactions_total`.
     pub compactions_total: u64,
+    /// `lsm_value_blocks_dropped_total`: blocks of value files the caches let go of because a
+    /// flush wrote a newer version of their key (FR-052).
+    pub value_blocks_dropped_total: u64,
     /// `lsm_freezes_total{cause="full"}`: memtables frozen because they were full (012 FR-042).
     pub freezes_full_total: u64,
     /// `lsm_freezes_total{cause="asked"}`: memtables frozen because whoever applies the writes
@@ -67,6 +70,16 @@ pub struct LsmMetrics {
     /// `lsm_history_bytes`: bytes of the history files; `level_bytes` counts them in the level
     /// of their file.
     pub history_bytes: u64,
+    /// `lsm_level_versions{level}`: versions in the files of each level, their history files
+    /// left out: with the keys the node holds, how many versions of a key a read walks past.
+    pub level_versions: Vec<u64>,
+    /// `lsm_level_blocks{level}`: data blocks of the files of each level, their history files
+    /// left out: what the block cache may come to hold of the level.
+    pub level_blocks: Vec<u64>,
+    /// `lsm_history_versions`: versions in the history files.
+    pub history_versions: u64,
+    /// `lsm_history_blocks`: data blocks of the history files.
+    pub history_blocks: u64,
     /// Data blocks written since the LSM opened, by compression code (`sst-format.md`).
     pub blocks_written: [u64; 5],
     /// Bytes of the data blocks written since the LSM opened, before and after compression
@@ -150,6 +163,16 @@ fn ratio(num: u64, den: u64) -> f64 {
     if den == 0 { 0.0 } else { num as f64 / den as f64 }
 }
 
+/// The sum of `of` over the files of each level of `v`, level 0 first.
+fn per_level(v: &crate::version::Version, of: impl Fn(&Table) -> u64) -> Vec<u64> {
+    v.levels.iter().map(|l| l.iter().map(|t| of(t)).sum()).collect()
+}
+
+/// The history files of `v`.
+fn histories(v: &crate::version::Version) -> impl Iterator<Item = &Table> {
+    v.tables().filter_map(|t| t.history.as_deref())
+}
+
 impl Lsm {
     /// Bytes of the files no version uses any more that stay on disk until their readers let
     /// them go, each with its history file (FR-031): what the LSM frees without compacting.
@@ -186,6 +209,7 @@ impl Lsm {
             cache_hits_total: r.cache.hits,
             cache_misses_total: r.cache.misses,
             compactions_total: c.compactions,
+            value_blocks_dropped_total: c.value_blocks_dropped,
             freezes_full_total: c.freezes_full,
             freezes_asked_total: c.freezes_asked,
             stalls_total: c.stalls,
@@ -199,6 +223,10 @@ impl Lsm {
             files: v.tables().count(),
             history_files: v.tables().filter(|t| t.history.is_some()).count(),
             history_bytes: v.tables().filter_map(|t| t.history.as_ref()).map(|h| h.size).sum(),
+            level_versions: per_level(v, |t| t.props.versions),
+            level_blocks: per_level(v, |t| t.blocks() as u64),
+            history_versions: histories(v).map(|h| h.props.versions).sum(),
+            history_blocks: histories(v).map(|h| h.blocks() as u64).sum(),
             blocks_written: c.blocks,
             block_bytes_written: c.block_bytes,
             dictionaries: self.state.dictionaries.len(),

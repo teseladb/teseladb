@@ -9,7 +9,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use teseladb_raftlog::IoOp;
 use teseladb_types::{Bytes, GroupId};
@@ -23,6 +23,7 @@ use crate::sst::reader::Table;
 use crate::sst::value::ValueRef;
 use crate::sst::writer::{Split, TableWriter};
 use crate::sst::{file_id, file_name};
+use crate::value_track::{Place, ValueTrack};
 
 /// The manifest being appended to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,6 +150,18 @@ impl ValueSink {
     pub(crate) fn put(&mut self, ikey: &[u8], value: &[u8]) -> (u64, ValueRef) {
         let (number, w) = self.file.as_mut().expect("a value file started");
         (*number, w.add_alone(ikey, value))
+    }
+
+    /// The block of its value file that holds the value written last.
+    pub(crate) fn last_block(&self) -> u32 {
+        self.file.as_ref().map_or(0, |(_, w)| w.blocks_written().saturating_sub(1))
+    }
+
+    /// Leaves the value written last out of the blocks kept for the block cache (FR-052).
+    pub(crate) fn forget_last(&mut self) {
+        if let Some((_, w)) = &mut self.file {
+            w.forget_last_written();
+        }
     }
 
     /// The write of what it has ready, when that fills `chunk` bytes.
@@ -293,6 +306,8 @@ pub(crate) struct FlushJob {
     /// Whether its files keep the blocks they write for the block cache
     /// ([`LsmConfig::keep_written`]).
     keeps: bool,
+    /// Where the core's newest separated values are, which this flush moves on (FR-052).
+    track: Option<Arc<Mutex<ValueTrack>>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -353,6 +368,42 @@ impl FlushJob {
             stage: if has_data { FlushStage::Fill } else { FlushStage::Edit },
             last_written: Vec::new(),
             keeps: cfg.keep_written,
+            track: None,
+        }
+    }
+
+    /// The flush telling `track` the separated values it leaves in its file and the keys it
+    /// writes a newer version of (FR-052).
+    pub(crate) fn tracking(self, track: Arc<Mutex<ValueTrack>>) -> FlushJob {
+        FlushJob { track: Some(track), ..self }
+    }
+
+    /// What the version `ikey` of `kind`, just written, does to the separated values of its
+    /// key (FR-052). Set apart for the history, its own value, in value file `stored`, is not
+    /// left for the block cache. In the file, a value or a deletion that does not only serve
+    /// the history takes the values tracked under it out of the caches, and its own value is
+    /// tracked from here on; an intent's is tracked beside the one under it.
+    fn note_value(
+        &mut self,
+        ikey: &[u8],
+        kind: Kind,
+        stored: Option<u64>,
+        (history, aside): (bool, bool),
+    ) {
+        let Some(track) = &self.track else { return };
+        if aside {
+            if stored.is_some() {
+                self.values.forget_last();
+            }
+            return;
+        }
+        let mut track = track.lock().unwrap_or_else(PoisonError::into_inner);
+        let (key, ts) = entry::split(ikey);
+        if !history && matches!(kind, Kind::Put | Kind::Delete) && !track.is_empty() {
+            track.newer(key, ts);
+        }
+        if let Some(file) = stored {
+            track.place(key, Place { file, block: self.values.last_block(), ts });
         }
     }
 
@@ -405,6 +456,7 @@ impl FlushJob {
             true => !over,
             false => self.split.sets_apart(ikey, kind),
         };
+        self.note_value(ikey, kind, stored.as_ref().map(|(file, _)| *file), (history, aside));
         if !aside {
             to(self.writer.as_mut().expect("a flush with data has a writer"), false);
             return;
