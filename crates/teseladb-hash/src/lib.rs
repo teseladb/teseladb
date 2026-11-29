@@ -1,5 +1,7 @@
 //! Hash functions and checksums.
 //!
+//! [`Keyed`] is the hash of the hash tables: fast, not cryptographic, and dependent on a seed.
+//!
 //! Every algorithm has a portable implementation and, when the CPU allows it, an accelerated one
 //! using `std::arch`, chosen at run time. The `unsafe` code lives only in `src/arch/` and every
 //! block documents its invariant with `// SAFETY:`.
@@ -11,6 +13,7 @@ mod adler32;
 mod arch;
 mod crc32;
 mod crc32c;
+mod keyed;
 mod md5;
 mod sha1;
 mod sha256;
@@ -18,6 +21,7 @@ mod sha256;
 pub use adler32::{Adler32, adler32};
 pub use crc32::{Crc32, crc32, crc32_append};
 pub use crc32c::{Crc32c, crc32c, crc32c_append, crc32c_portable};
+pub use keyed::Keyed;
 pub use md5::md5;
 pub use sha1::{Sha1, sha1};
 pub use sha256::{Sha256, sha256};
