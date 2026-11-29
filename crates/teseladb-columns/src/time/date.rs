@@ -36,6 +36,8 @@ impl NaiveDate {
     pub const MIN: Self = Self { days: FIRST_DAY };
     /// The last date there is.
     pub const MAX: Self = Self { days: LAST_DAY };
+    /// The first of January of 1970, the date the days are counted from.
+    pub(crate) const EPOCH: Self = Self { days: 0 };
 
     /// The date of a year, a month from 1 and a day from 1, when the calendar has it and it is within the bounds.
     #[must_use]
@@ -160,7 +162,7 @@ impl NaiveDate {
     }
 
     /// The date so many days away, when it is within the bounds.
-    fn moved(&self, days: i64) -> Option<Self> {
+    pub(crate) fn moved(&self, days: i64) -> Option<Self> {
         let days = i32::try_from(days).ok()?;
         Self::from_epoch_days(self.days.checked_add(days)?)
     }

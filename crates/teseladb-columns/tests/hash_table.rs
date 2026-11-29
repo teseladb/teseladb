@@ -10,6 +10,10 @@ use teseladb_types::Rng;
 /// An entry of the tests: a key and what is kept for it.
 type Entry = (u64, u64);
 
+/// How many times fewer entries the tests take under Miri, which runs them some thousand times slower: enough
+/// to grow the table several times, and no more.
+const FEWER: u64 = if cfg!(miri) { 25 } else { 1 };
+
 fn same(key: u64) -> impl Fn(&Entry) -> bool {
     move |entry| entry.0 == key
 }
@@ -39,14 +43,14 @@ fn what_goes_in_is_found_and_what_did_not_is_not() {
     let mut rng = Rng::new(1);
     let mut table = HashTable::new();
     let mut oracle = BTreeMap::new();
-    for _ in 0..20_000 {
+    for _ in 0..20_000 / FEWER {
         let key = rng.range(0, 1 << 40);
         if oracle.insert(key, key ^ 0xff).is_none() {
             table.insert(hash(key), (key, key ^ 0xff));
         }
     }
     assert_holds(&table, &oracle, hash);
-    for _ in 0..20_000 {
+    for _ in 0..20_000 / FEWER {
         let absent = rng.range(1 << 40, 1 << 41);
         assert_eq!(table.find(hash(absent), same(absent)), None);
     }
@@ -59,8 +63,8 @@ fn a_key_is_inserted_once_and_found_after() {
     let mut rng = Rng::new(2);
     let mut table = HashTable::new();
     let mut oracle = BTreeMap::new();
-    for _ in 0..50_000 {
-        let key = rng.range(0, 3_000);
+    for _ in 0..50_000 / FEWER {
+        let key = rng.range(0, 3_000 / FEWER);
         let (entry, inserted) = table.find_or_insert_with(keyed.word(key), same(key), || (key, 0));
         entry.1 += 1;
         let count = oracle.entry(key).or_insert(0);
@@ -83,12 +87,14 @@ fn keys_that_share_a_hash_stay_apart() {
     for (name, hash) in hashes {
         let mut table = HashTable::new();
         let mut oracle = BTreeMap::new();
-        for key in 0..600 {
+        // Keys that share a hash are searched one after another, so many of them cost their square.
+        let keys = if cfg!(miri) { 150 } else { 600 };
+        for key in 0..keys {
             table.insert(hash(key), (key, key * 3));
             oracle.insert(key, key * 3);
         }
         assert_holds(&table, &oracle, hash);
-        for absent in 600..700 {
+        for absent in keys..keys + 100 {
             assert_eq!(table.find(hash(absent), same(absent)), None, "{name}: key {absent}");
         }
     }
@@ -101,7 +107,7 @@ fn the_table_grows_a_stretch_of_blocks_at_a_time() {
     let mut table = HashTable::new();
     let mut oracle = BTreeMap::new();
     let (mut growths, mut steps_growing) = (0, 0);
-    for key in 0..40_000_u64 {
+    for key in 0..40_000 / FEWER {
         let (was_growing, pending) = (table.is_growing(), table.pending_blocks());
         table.insert(hash(key), (key, key));
         oracle.insert(key, key);
@@ -128,7 +134,7 @@ fn the_table_grows_a_stretch_of_blocks_at_a_time() {
         }
     }
     // The first tables are of a stretch of blocks or less and are left in one insertion.
-    assert!(growths >= 8, "{growths} growths");
+    assert!(growths >= if cfg!(miri) { 3 } else { 8 }, "{growths} growths");
     assert!(steps_growing > growths * 2, "{steps_growing} insertions found the table growing");
     assert_holds(&table, &oracle, hash);
 }
@@ -140,7 +146,7 @@ fn what_changes_while_the_table_grows_is_kept() {
     let mut table = HashTable::new();
     let mut oracle = BTreeMap::new();
     let mut rng = Rng::new(3);
-    for round in 0..30_000_u64 {
+    for round in 0..30_000 / FEWER {
         table.insert(hash(round), (round, 0));
         oracle.insert(round, 0);
         // An entry of before changes, wherever it is by now.
@@ -177,7 +183,7 @@ fn spare_work_finishes_a_growth() {
 #[test]
 fn a_table_made_for_its_entries_does_not_grow() {
     let keyed = Keyed::new(8);
-    for entries in [0, 1, 7, 8, 1_000, 30_000] {
+    for entries in [0, 1, 7, 8, 1_000, if cfg!(miri) { 2_000 } else { 30_000 }] {
         let mut table = HashTable::with_capacity(entries);
         let reserved = table.allocated_bytes();
         for key in 0..entries as u64 {
@@ -197,7 +203,7 @@ fn the_memory_of_a_table_follows_its_entries() {
     let per_entry = size_of::<(u64, Entry)>() + 1;
     assert!(empty <= 8 * per_entry, "{empty} bytes with no entry");
     let mut most = 0;
-    for key in 0..50_000_u64 {
+    for key in 0..50_000 / FEWER {
         table.insert(keyed.word(key), (key, key));
         let reserved = table.allocated_bytes();
         // Twice the entries at most when it has just grown, and the old table beside it while it moves.

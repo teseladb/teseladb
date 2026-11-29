@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use super::{Days, Months, NaiveDate, NaiveTime, TimeDelta};
+use super::{DateTime, Days, LocalResult, Months, NaiveDate, NaiveTime, TimeDelta, TimeZone, Utc};
 
 /// A date and a time of day. Its default is the first instant of 1970.
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -28,6 +28,25 @@ impl NaiveDateTime {
     #[must_use]
     pub const fn time(&self) -> NaiveTime {
         self.time
+    }
+
+    /// This date and time as an instant: it is taken to be in UTC.
+    #[must_use]
+    pub const fn and_utc(&self) -> DateTime<Utc> {
+        DateTime::from_naive_utc_and_offset(*self, Utc)
+    }
+
+    /// The instants this date and time may be as a local time of a zone.
+    #[must_use]
+    pub fn and_local_timezone<Tz: TimeZone>(&self, zone: Tz) -> LocalResult<DateTime<Tz>> {
+        zone.from_local_datetime(self)
+    }
+
+    /// The date and time so many whole seconds away, with the fraction it has, when the date is within its
+    /// bounds: how the offset of a zone moves between UTC and a local time.
+    pub(crate) fn shifted(&self, seconds: i32) -> Option<Self> {
+        let (time, days) = self.time.shifted(seconds);
+        Some(Self { date: self.date.moved(days)?, time })
     }
 
     /// The date and time a duration after this one, when the date is within its bounds.

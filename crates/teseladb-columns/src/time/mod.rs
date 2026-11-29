@@ -11,11 +11,15 @@ mod clock;
 mod date;
 mod datetime;
 mod delta;
+mod instant;
+mod zone;
 
 pub use clock::{NaiveTime, Timelike};
 pub use date::NaiveDate;
 pub use datetime::NaiveDateTime;
 pub use delta::{Days, Duration, Months, TimeDelta};
+pub use instant::DateTime;
+pub use zone::{FixedOffset, LocalResult, Offset, TimeZone, Utc};
 
 /// The seconds of a day and the nanoseconds of a second, as the arithmetic of this module counts them.
 pub(crate) const SECONDS_OF_DAY: i64 = 86_400;

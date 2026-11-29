@@ -101,6 +101,14 @@ impl NaiveTime {
         Some(Self { secs, frac: nano })
     }
 
+    /// This time so many whole seconds away, around the day, with the fraction it has, and the days it went
+    /// past, which are negative when it went back. It is how an offset moves a time: a leap second stays one.
+    pub(crate) fn shifted(&self, seconds: i32) -> (Self, i64) {
+        let moved = i64::from(self.secs) + i64::from(seconds);
+        let of_day = moved.rem_euclid(SECONDS_OF_DAY);
+        (Self { secs: of_day as u32, frac: self.frac }, moved.div_euclid(SECONDS_OF_DAY))
+    }
+
     /// This time a duration later, around the day, and the seconds of the whole days it went past, which are
     /// negative when it went back.
     pub(crate) fn overflowing_add_signed(&self, duration: TimeDelta) -> (Self, i64) {

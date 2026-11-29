@@ -96,6 +96,8 @@ own	crates/teseladb-columns/src/time/clock.rs
 own	crates/teseladb-columns/src/time/date.rs
 own	crates/teseladb-columns/src/time/datetime.rs
 own	crates/teseladb-columns/src/time/delta.rs
+own	crates/teseladb-columns/src/time/instant.rs
 own	crates/teseladb-columns/src/time/mod.rs
+own	crates/teseladb-columns/src/time/zone.rs
 own	crates/teseladb-sqlparse-derive/src/lib.rs
 own	crates/teseladb-sqlparse/src/depth.rs

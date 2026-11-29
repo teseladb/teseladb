@@ -1106,7 +1106,11 @@ mod tests {
         // On a `bmi2` build this validates the hardware `pext` path,
         // otherwise the portable fallback
         let mut rng = StdRng::seed_from_u64(42);
-        for _ in 0..1024 {
+        #[cfg(miri)] // Takes too long otherwise
+        let rounds = 64;
+        #[cfg(not(miri))]
+        let rounds = 1024;
+        for _ in 0..rounds {
             let (value, mask): (u64, u64) = rng.random();
             assert_eq!(
                 compress(value, mask),
@@ -1148,7 +1152,11 @@ mod tests {
 
         // Random masks at every density: ANDing random words thins them out,
         // ORing fills them in
-        for _ in 0..4096 {
+        #[cfg(miri)] // Takes too long otherwise
+        let rounds = 64;
+        #[cfg(not(miri))]
+        let rounds = 4096;
+        for _ in 0..rounds {
             let value: u64 = rng.random();
             let mut sparse = u64::MAX;
             let mut dense = 0;
@@ -1204,7 +1212,11 @@ mod tests {
 
         // Masks across the full density range, exercising the hardware `pdep`
         // path on a `bmi2` build or both portable loops otherwise.
-        for _ in 0..20_000 {
+        #[cfg(miri)] // Takes too long otherwise
+        let rounds = 256;
+        #[cfg(not(miri))]
+        let rounds = 20_000;
+        for _ in 0..rounds {
             let density = rng.random_range(0.0..=1.0);
             let mask =
                 (0..64).fold(0_u64, |mask, bit| mask | ((rng.random_bool(density) as u64) << bit));

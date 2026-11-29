@@ -394,3 +394,265 @@ mod dates_with_a_time {
         assert_eq!(format!("{whole:?}"), "2024-02-09T07:05:09.120");
     }
 }
+
+mod instants {
+    use super::*;
+    use teseladb_columns::time::{DateTime, FixedOffset, LocalResult, Offset, TimeZone, Utc};
+
+    fn utc(year: i32, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> DateTime<Utc> {
+        date(year, month, day)
+            .and_hms_opt(hour, minute, second)
+            .expect("a time of the day")
+            .and_utc()
+    }
+
+    #[test]
+    fn an_instant_is_counted_from_1970_in_any_unit() {
+        let instant =
+            DateTime::from_timestamp(1_709_211_845, 123_456_789).expect("within the bounds");
+        assert_eq!(
+            instant.naive_utc(),
+            date(2024, 2, 29).and_hms_nano_opt(13, 4, 5, 123_456_789).expect("a time")
+        );
+        assert_eq!(instant.timestamp(), 1_709_211_845);
+        assert_eq!(instant.timestamp_millis(), 1_709_211_845_123);
+        assert_eq!(instant.timestamp_micros(), 1_709_211_845_123_456);
+        assert_eq!(instant.timestamp_nanos_opt(), Some(1_709_211_845_123_456_789));
+        assert_eq!(instant.timestamp_subsec_nanos(), 123_456_789);
+        assert_eq!(
+            DateTime::from_timestamp_millis(1_709_211_845_123).map(|i| i.timestamp_subsec_nanos()),
+            Some(123_000_000)
+        );
+        assert_eq!(
+            DateTime::from_timestamp_micros(1_709_211_845_123_456)
+                .map(|i| i.timestamp_subsec_nanos()),
+            Some(123_456_000)
+        );
+        assert_eq!(DateTime::from_timestamp_nanos(1_709_211_845_123_456_789), instant);
+        assert_eq!(DateTime::UNIX_EPOCH, utc(1970, 1, 1, 0, 0, 0));
+        assert_eq!(DateTime::<Utc>::default(), DateTime::UNIX_EPOCH);
+    }
+
+    #[test]
+    fn an_instant_before_1970_counts_down() {
+        let instant = DateTime::from_timestamp(-1, 999_000_000).expect("within the bounds");
+        assert_eq!(
+            instant.naive_utc(),
+            date(1969, 12, 31).and_hms_milli_opt(23, 59, 59, 999).expect("a time")
+        );
+        assert_eq!(
+            (instant.timestamp(), instant.timestamp_millis(), instant.timestamp_micros()),
+            (-1, -1, -1_000)
+        );
+        assert_eq!(instant.timestamp_nanos_opt(), Some(-1_000_000));
+        assert_eq!(DateTime::from_timestamp_millis(-1), Some(instant));
+        assert_eq!(DateTime::from_timestamp_micros(-1_000), Some(instant));
+        assert_eq!(DateTime::from_timestamp_nanos(-1_000_000), instant);
+        assert_eq!(DateTime::from_timestamp_nanos(i64::MIN).timestamp_nanos_opt(), Some(i64::MIN));
+        assert_eq!(DateTime::from_timestamp_nanos(i64::MAX).timestamp_nanos_opt(), Some(i64::MAX));
+    }
+
+    #[test]
+    fn an_instant_out_of_the_dates_there_are_is_absent() {
+        assert_eq!(DateTime::from_timestamp(i64::MAX, 0), None);
+        assert_eq!(DateTime::from_timestamp(i64::MIN, 0), None);
+        assert_eq!(DateTime::from_timestamp(0, 2_000_000_000), None);
+        assert_eq!(DateTime::from_timestamp(0, 1_000_000_000), None);
+        assert_eq!(
+            DateTime::from_timestamp(59, 1_000_000_000).map(|i| i.timestamp_subsec_nanos()),
+            Some(1_000_000_000)
+        );
+        assert_eq!(DateTime::from_timestamp_millis(i64::MAX), None);
+        assert_eq!(DateTime::from_timestamp_micros(i64::MAX), None);
+        assert_eq!(
+            DateTime::from_timestamp_micros(i64::MAX / 2).map(|i| i.timestamp_micros()),
+            Some(i64::MAX / 2)
+        );
+        let last = NaiveDate::MAX.and_hms_opt(23, 59, 59).expect("a time").and_utc();
+        assert_eq!(DateTime::from_timestamp(last.timestamp(), 0), Some(last));
+        assert_eq!(DateTime::from_timestamp(last.timestamp() + 1, 0), None);
+        assert_eq!(last.timestamp_nanos_opt(), None);
+    }
+
+    #[test]
+    fn a_fixed_offset_is_seconds_east_of_utc_under_a_day() {
+        let east = FixedOffset::east_opt(5 * 3_600 + 30 * 60).expect("under a day");
+        let west = FixedOffset::west_opt(8 * 3_600).expect("under a day");
+        assert_eq!((east.local_minus_utc(), east.utc_minus_local()), (19_800, -19_800));
+        assert_eq!((west.local_minus_utc(), west.utc_minus_local()), (-28_800, 28_800));
+        assert_eq!(
+            (east.to_string(), west.to_string()),
+            ("+05:30".to_string(), "-08:00".to_string())
+        );
+        assert_eq!(
+            FixedOffset::east_opt(4_772).map(|offset| offset.to_string()).as_deref(),
+            Some("+01:19:32")
+        );
+        assert_eq!(format!("{east:?}"), "+05:30");
+        assert_eq!(FixedOffset::east_opt(86_400), None);
+        assert_eq!(FixedOffset::east_opt(-86_400), None);
+        assert_eq!(FixedOffset::west_opt(86_400), None);
+        assert_eq!(
+            FixedOffset::east_opt(86_399).map(|offset| offset.local_minus_utc()),
+            Some(86_399)
+        );
+        assert_eq!((east.fix(), Utc.fix()), (east, FixedOffset::east_opt(0).expect("zero")));
+        assert_eq!((Utc.to_string(), format!("{Utc:?}")), ("UTC".to_string(), "Z".to_string()));
+    }
+
+    #[test]
+    fn an_instant_reads_as_the_local_time_of_its_zone() {
+        let instant = utc(2024, 2, 29, 22, 4, 5);
+        let east = FixedOffset::east_opt(9 * 3_600).expect("under a day");
+        let local = instant.with_timezone(&east);
+        assert_eq!(local.naive_utc(), instant.naive_utc());
+        assert_eq!(local.naive_local(), date(2024, 3, 1).and_hms_opt(7, 4, 5).expect("a time"));
+        assert_eq!((local.date_naive(), local.time()), (date(2024, 3, 1), time(7, 4, 5)));
+        assert_eq!((local.offset(), local.timezone()), (&east, east));
+        assert_eq!(local.timestamp(), instant.timestamp());
+        assert_eq!(local.to_utc(), instant);
+        assert_eq!(local.fixed_offset(), local);
+        // Two instants are the same whatever zone each is read in.
+        assert_eq!(
+            local,
+            instant.with_timezone(&FixedOffset::west_opt(3_600).expect("under a day"))
+        );
+        assert!(local < utc(2024, 2, 29, 22, 4, 6).with_timezone(&east));
+    }
+
+    #[test]
+    fn a_local_time_of_a_fixed_offset_is_one_instant() {
+        let east = FixedOffset::east_opt(9 * 3_600).expect("under a day");
+        let local = date(2024, 3, 1).and_hms_opt(7, 4, 5).expect("a time");
+        assert_eq!(
+            east.from_local_datetime(&local).single(),
+            Some(utc(2024, 2, 29, 22, 4, 5).with_timezone(&east))
+        );
+        assert_eq!(east.from_utc_datetime(&local).naive_utc(), local);
+        assert_eq!(east.offset_from_utc_datetime(&local), east);
+        assert_eq!(east.offset_from_local_datetime(&local), LocalResult::Single(east));
+        assert_eq!(Utc.from_utc_datetime(&local), local.and_utc());
+        assert_eq!(Utc.from_local_datetime(&local), LocalResult::Single(local.and_utc()));
+        assert_eq!(
+            local.and_local_timezone(east).single().map(|i| i.timestamp()),
+            Some(1_709_244_245)
+        );
+        // A local time out of the dates there are, once moved to UTC, is no instant.
+        let first = NaiveDate::MIN.and_hms_opt(0, 0, 0).expect("a time");
+        assert_eq!(east.from_local_datetime(&first), LocalResult::None);
+    }
+
+    #[test]
+    fn the_instants_of_a_local_time_are_none_one_or_two() {
+        let (none, one, two) =
+            (LocalResult::<u8>::None, LocalResult::Single(1_u8), LocalResult::Ambiguous(1_u8, 2));
+        assert_eq!((none.single(), one.single(), two.single()), (None, Some(1), None));
+        assert_eq!((none.earliest(), one.earliest(), two.earliest()), (None, Some(1), Some(1)));
+        assert_eq!((none.latest(), one.latest(), two.latest()), (None, Some(1), Some(2)));
+        assert_eq!(two.map(|value| value * 10), LocalResult::Ambiguous(10, 20));
+        assert_eq!(
+            (one.map(|value| value + 1), none.map(|value| value + 1)),
+            (LocalResult::Single(2), LocalResult::None)
+        );
+    }
+
+    #[test]
+    fn a_duration_moves_an_instant_and_keeps_its_zone() {
+        let east = FixedOffset::east_opt(9 * 3_600).expect("under a day");
+        let instant = utc(2024, 2, 29, 22, 4, 5).with_timezone(&east);
+        let later = instant.checked_add_signed(Duration::hours(2)).expect("within the bounds");
+        assert_eq!(
+            (later.naive_local(), later.offset()),
+            (date(2024, 3, 1).and_hms_opt(9, 4, 5).expect("a time"), &east)
+        );
+        assert_eq!(
+            instant.checked_sub_signed(Duration::hours(2)).map(|i| i.timestamp()),
+            Some(instant.timestamp() - 7_200)
+        );
+        assert_eq!(later.signed_duration_since(instant), Duration::hours(2));
+        assert_eq!(instant.signed_duration_since(later.to_utc()), Duration::hours(-2));
+        assert_eq!(
+            NaiveDate::MAX
+                .and_hms_opt(23, 59, 59)
+                .expect("a time")
+                .and_utc()
+                .checked_add_signed(Duration::seconds(1)),
+            None
+        );
+    }
+
+    #[test]
+    fn an_instant_is_written_with_its_local_time_and_its_offset() {
+        let instant = date(2024, 2, 29).and_hms_milli_opt(22, 4, 5, 120).expect("a time").and_utc();
+        let east = instant.with_timezone(&FixedOffset::east_opt(9 * 3_600).expect("under a day"));
+        assert_eq!(instant.to_string(), "2024-02-29 22:04:05.120 UTC");
+        assert_eq!(east.to_string(), "2024-03-01 07:04:05.120 +09:00");
+        assert_eq!(format!("{instant:?}"), "2024-02-29T22:04:05.120Z");
+        assert_eq!(format!("{east:?}"), "2024-03-01T07:04:05.120+09:00");
+        assert_eq!(instant.to_rfc3339(), "2024-02-29T22:04:05.120+00:00");
+        assert_eq!(east.to_rfc3339(), "2024-03-01T07:04:05.120+09:00");
+        assert_eq!(utc(987, 1, 2, 3, 4, 5).to_rfc3339(), "0987-01-02T03:04:05+00:00");
+        let west = instant
+            .with_timezone(&FixedOffset::west_opt(3 * 3_600 + 30 * 60).expect("under a day"));
+        assert_eq!(west.to_rfc3339(), "2024-02-29T18:34:05.120-03:30");
+        // An offset with seconds is written to its nearest minute.
+        let odd = instant.with_timezone(&FixedOffset::east_opt(4_772).expect("under a day"));
+        assert_eq!(odd.to_rfc3339(), "2024-02-29T23:23:37.120+01:20");
+    }
+
+    #[test]
+    fn months_and_days_move_an_instant_by_the_date_of_its_zone() {
+        let east = FixedOffset::east_opt(9 * 3_600).expect("under a day");
+        let local =
+            |year, month, day| date(year, month, day).and_hms_opt(0, 30, 0).expect("a time");
+        // Half past midnight of the 31st of January in the zone is still the 30th in UTC: it is the local date
+        // that moves.
+        let instant = east.from_local_datetime(&local(2024, 1, 31)).single().expect("one instant");
+        assert_eq!(instant.naive_utc().date(), date(2024, 1, 30));
+        assert_eq!(
+            instant.checked_add_months(Months::new(1)).map(|i| i.naive_local()),
+            Some(local(2024, 2, 29))
+        );
+        assert_eq!(
+            instant.checked_sub_months(Months::new(2)).map(|i| i.naive_local()),
+            Some(local(2023, 11, 30))
+        );
+        assert_eq!(
+            instant.checked_add_days(Days::new(1)).map(|i| i.naive_local()),
+            Some(local(2024, 2, 1))
+        );
+        assert_eq!(
+            instant.checked_sub_days(Days::new(31)).map(|i| i.naive_local()),
+            Some(local(2023, 12, 31))
+        );
+        assert_eq!(instant.checked_add_months(Months::new(1)).map(|i| *i.offset()), Some(east));
+        let last = NaiveDate::MAX.and_hms_opt(12, 0, 0).expect("a time").and_utc();
+        assert_eq!(last.checked_add_days(Days::new(1)), None);
+        assert_eq!(last.checked_add_months(Months::new(1)), None);
+        let first = NaiveDate::MIN.and_hms_opt(12, 0, 0).expect("a time").and_utc();
+        assert_eq!(first.checked_sub_days(Days::new(1)), None);
+        assert_eq!(first.checked_sub_months(Months::new(1)), None);
+    }
+
+    #[test]
+    fn instants_are_ordered_and_told_apart_by_when_they_are() {
+        let east = FixedOffset::east_opt(9 * 3_600).expect("under a day");
+        let mut instants =
+            [utc(2024, 3, 1, 0, 0, 0), utc(2024, 2, 29, 22, 4, 5), utc(2024, 2, 29, 22, 4, 4)];
+        instants.sort();
+        assert_eq!(
+            instants,
+            [utc(2024, 2, 29, 22, 4, 4), utc(2024, 2, 29, 22, 4, 5), utc(2024, 3, 1, 0, 0, 0)]
+        );
+        let seen: std::collections::HashSet<_> =
+            instants.iter().map(|instant| instant.with_timezone(&east)).collect();
+        assert_eq!(seen.len(), 3);
+        assert!(seen.contains(&utc(2024, 3, 1, 0, 0, 0).with_timezone(&east)));
+        let instant = utc(2024, 2, 29, 22, 4, 5);
+        assert_eq!(instant.cmp(&utc(2024, 3, 1, 0, 0, 0)), std::cmp::Ordering::Less);
+        assert_eq!(instants.iter().max(), Some(&utc(2024, 3, 1, 0, 0, 0)));
+        assert_eq!(instant.timezone(), Utc);
+        assert_eq!(instant.checked_add_signed(Duration::hours(2)), Some(utc(2024, 3, 1, 0, 4, 5)));
+        assert_eq!(FixedOffset::west_opt(-86_400), None);
+    }
+}
