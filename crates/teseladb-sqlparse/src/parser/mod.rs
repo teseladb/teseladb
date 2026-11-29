@@ -731,15 +731,7 @@ impl<'a> Parser<'a> {
             Keyword::CAST => Ok(Some(self.parse_cast_expr(CastKind::Cast)?)),
             Keyword::TRY_CAST => Ok(Some(self.parse_cast_expr(CastKind::TryCast)?)),
             Keyword::SAFE_CAST => Ok(Some(self.parse_cast_expr(CastKind::SafeCast)?)),
-            Keyword::EXISTS
-                if true
-                    || matches!(
-                        self.peek_nth_token_ref(1).token,
-                        Token::Word(Word { keyword: Keyword::SELECT | Keyword::WITH, .. })
-                    ) =>
-            {
-                Ok(Some(self.parse_exists_expr(false)?))
-            }
+            Keyword::EXISTS => Ok(Some(self.parse_exists_expr(false)?)),
             Keyword::EXTRACT => Ok(Some(self.parse_extract_expr()?)),
             Keyword::CEIL => Ok(Some(self.parse_ceil_floor_expr(true)?)),
             Keyword::FLOOR => Ok(Some(self.parse_ceil_floor_expr(false)?)),
@@ -2345,27 +2337,6 @@ impl<'a> Parser<'a> {
         Ok((StructField { field_name, field_type, options }, trailing_bracket))
     }
 
-    /// Parse a Union type definition as a sequence of field-value pairs.
-    ///
-    /// Syntax:
-    ///
-    /// ```sql
-    /// UNION(field_name field_type[,...])
-    /// ```
-    fn parse_union_type_def(&mut self) -> Result<Vec<UnionField>, ParserError> {
-        self.expect_keyword_is(Keyword::UNION)?;
-
-        self.expect_token(&Token::LParen)?;
-
-        let fields = self.parse_comma_separated(|p| {
-            Ok(UnionField { field_name: p.parse_identifier()?, field_type: p.parse_data_type()? })
-        })?;
-
-        self.expect_token(&Token::RParen)?;
-
-        Ok(fields)
-    }
-
     /// Syntax:
     ///
     /// ```sql
@@ -2438,27 +2409,6 @@ impl<'a> Parser<'a> {
         self.expect_token(&Token::RParen)?;
 
         Ok((key_data_type, value_data_type))
-    }
-
-    /// Syntax
-    ///
-    /// ```sql
-    /// Tuple([field_name] field_type, ...)
-    /// ```
-    fn parse_click_house_tuple_def(&mut self) -> Result<Vec<StructField>, ParserError> {
-        self.expect_keyword_is(Keyword::TUPLE)?;
-        self.expect_token(&Token::LParen)?;
-        let mut field_defs = vec![];
-        loop {
-            let (def, _) = self.parse_struct_field_def()?;
-            field_defs.push(def);
-            if !self.consume_token(&Token::Comma) {
-                break;
-            }
-        }
-        self.expect_token(&Token::RParen)?;
-
-        Ok(field_defs)
     }
 
     /// For nested types that use the angle bracket syntax, this matches either
@@ -2755,9 +2705,7 @@ impl<'a> Parser<'a> {
                 data_type: self.parse_data_type()?,
                 format: None,
             })
-        } else if Token::ExclamationMark == *tok && false {
-            Ok(Expr::UnaryOp { op: UnaryOperator::PGPostfixFactorial, expr: Box::new(expr) })
-        } else if Token::LBracket == *tok && false || (Token::Colon == *tok) {
+        } else if Token::Colon == *tok {
             self.prev_token();
             self.parse_json_access(expr)
         } else {
@@ -3058,20 +3006,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Return the first token, possibly whitespace, that has not yet been processed
-    /// (or None if reached end-of-file).
-    pub fn peek_token_no_skip(&self) -> TokenWithSpan {
-        self.peek_nth_token_no_skip(0)
-    }
-
-    /// Return nth token, possibly whitespace, that has not yet been processed.
-    pub fn peek_nth_token_no_skip(&self, n: usize) -> TokenWithSpan {
-        self.tokens
-            .get(self.index + n)
-            .cloned()
-            .unwrap_or(TokenWithSpan { token: Token::EOF, span: Span::empty() })
-    }
-
     /// Return nth token, possibly whitespace, that has not yet been processed.
     fn peek_nth_token_no_skip_ref(&self, n: usize) -> &TokenWithSpan {
         self.tokens.get(self.index + n).unwrap_or(&EOF_TOKEN)
@@ -3128,20 +3062,6 @@ impl<'a> Parser<'a> {
     /// Does not advance the current token.
     pub fn get_current_token(&self) -> &TokenWithSpan {
         self.token_at(self.index.saturating_sub(1))
-    }
-
-    /// Returns a reference to the previous token
-    ///
-    /// Does not advance the current token.
-    pub fn get_previous_token(&self) -> &TokenWithSpan {
-        self.token_at(self.index.saturating_sub(2))
-    }
-
-    /// Returns a reference to the next token
-    ///
-    /// Does not advance the current token.
-    pub fn get_next_token(&self) -> &TokenWithSpan {
-        self.token_at(self.index)
     }
 
     /// Seek back the last one non-whitespace token.
@@ -3627,22 +3547,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parse an operator name, which can contain special characters like +, -, <, >, = that are
-    /// tokenized as operator tokens rather than identifiers. This is used CREATE OPERATOR
-    /// statements.
-    ///
-    /// Examples: `+`, `myschema.+`, `pg_catalog.<=`
-    fn parse_operator_name(&mut self) -> Result<ObjectName, ParserError> {
-        let mut parts = vec![];
-        loop {
-            parts.push(ObjectNamePart::Identifier(Ident::new(self.next_token().to_string())));
-            if !self.consume_token(&Token::Period) {
-                break;
-            }
-        }
-        Ok(ObjectName(parts))
-    }
-
     /// Parse a `DISCARD` statement.
     pub fn parse_discard(&mut self) -> Result<Statement, ParserError> {
         let object_type = if self.parse_keyword(Keyword::ALL) {
@@ -3895,26 +3799,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parse a numeric literal as an expression. Returns a [`Expr::UnaryOp`] if the number is signed,
-    /// otherwise returns a [`Expr::Value`]
-    pub fn parse_number(&mut self) -> Result<Expr, ParserError> {
-        let next_token = self.next_token();
-        match next_token.token {
-            Token::Plus => Ok(Expr::UnaryOp {
-                op: UnaryOperator::Plus,
-                expr: Box::new(Expr::Value(self.parse_number_value()?)),
-            }),
-            Token::Minus => Ok(Expr::UnaryOp {
-                op: UnaryOperator::Minus,
-                expr: Box::new(Expr::Value(self.parse_number_value()?)),
-            }),
-            _ => {
-                self.prev_token();
-                Ok(Expr::Value(self.parse_number_value()?))
-            }
-        }
-    }
-
     fn parse_introduced_string_expr(&mut self) -> Result<Expr, ParserError> {
         let next_token = self.next_token();
         let span = next_token.span;
@@ -4013,24 +3897,6 @@ impl<'a> Parser<'a> {
             });
         }
         self.expected_ref("unicode normalization form", self.peek_token_ref())
-    }
-
-    /// Parse parenthesized enum members, used with `ENUM(...)` type definitions.
-    pub fn parse_enum_values(&mut self) -> Result<Vec<EnumMember>, ParserError> {
-        self.expect_token(&Token::LParen)?;
-        let values = self.parse_comma_separated(|parser| {
-            let name = parser.parse_literal_string()?;
-            let e = if parser.consume_token(&Token::Eq) {
-                let value = parser.parse_number()?;
-                EnumMember::NamedValue(name, value)
-            } else {
-                EnumMember::Name(name)
-            };
-            Ok(e)
-        })?;
-        self.expect_token(&Token::RParen)?;
-
-        Ok(values)
     }
 
     /// Parse a SQL datatype (in the context of a CREATE TABLE statement for example)
@@ -4245,11 +4111,6 @@ impl<'a> Parser<'a> {
                 Keyword::DATE => Ok(DataType::Date),
                 Keyword::DATE32 => Ok(DataType::Date32),
                 Keyword::DATETIME => Ok(DataType::Datetime(self.parse_optional_precision()?)),
-                Keyword::DATETIME64 => {
-                    self.prev_token();
-                    let (precision, time_zone) = self.parse_datetime_64()?;
-                    Ok(DataType::Datetime64(precision, time_zone))
-                }
                 Keyword::TIMESTAMP => {
                     let precision = self.parse_optional_precision()?;
                     let tz = if self.parse_keyword(Keyword::WITH) {
@@ -4338,9 +4199,6 @@ impl<'a> Parser<'a> {
                 Keyword::BIGDECIMAL => {
                     Ok(DataType::BigDecimal(self.parse_exact_number_optional_precision_scale()?))
                 }
-                Keyword::ENUM => Ok(DataType::Enum(self.parse_enum_values()?, None)),
-                Keyword::ENUM8 => Ok(DataType::Enum(self.parse_enum_values()?, Some(8))),
-                Keyword::ENUM16 => Ok(DataType::Enum(self.parse_enum_values()?, Some(16))),
                 Keyword::SET => Ok(DataType::Set(self.parse_string_values()?)),
                 Keyword::ARRAY => {
                     self.expect_token(&Token::Lt)?;
@@ -4355,13 +4213,6 @@ impl<'a> Parser<'a> {
                     trailing_bracket = _trailing_bracket;
                     Ok(DataType::Struct(field_defs, StructBracketKind::AngleBrackets))
                 }
-                Keyword::UNION => {
-                    self.prev_token();
-                    let fields = self.parse_union_type_def()?;
-                    Ok(DataType::Union(fields))
-                }
-                Keyword::NULLABLE => Ok(self.parse_sub_type(DataType::Nullable)?),
-                Keyword::LOWCARDINALITY => Ok(self.parse_sub_type(DataType::LowCardinality)?),
                 Keyword::MAP => {
                     self.prev_token();
                     let (key_data_type, value_data_type) = self.parse_click_house_map_def()?;
@@ -4370,11 +4221,6 @@ impl<'a> Parser<'a> {
                         Box::new(value_data_type),
                         MapBracketKind::Parentheses,
                     ))
-                }
-                Keyword::TUPLE => {
-                    self.prev_token();
-                    let field_defs = self.parse_click_house_tuple_def()?;
-                    Ok(DataType::Tuple(field_defs))
                 }
                 Keyword::TRIGGER => Ok(DataType::Trigger),
                 Keyword::ANY if self.peek_keyword(Keyword::TYPE) => {
@@ -4929,24 +4775,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parse datetime64 [1]
-    /// Syntax
-    /// ```sql
-    /// DateTime64(precision[, timezone])
-    /// ```
-    pub fn parse_datetime_64(&mut self) -> Result<(u64, Option<String>), ParserError> {
-        self.expect_keyword_is(Keyword::DATETIME64)?;
-        self.expect_token(&Token::LParen)?;
-        let precision = self.parse_literal_uint()?;
-        let time_zone = if self.consume_token(&Token::Comma) {
-            Some(self.parse_literal_string()?)
-        } else {
-            None
-        };
-        self.expect_token(&Token::RParen)?;
-        Ok((precision, time_zone))
-    }
-
     /// Parse an optional character length specification `(n | MAX [CHARACTERS|OCTETS])`.
     pub fn parse_optional_character_length(
         &mut self,
@@ -5083,17 +4911,6 @@ impl<'a> Parser<'a> {
         } else {
             Ok(None)
         }
-    }
-
-    /// Parse a parenthesized sub data type
-    fn parse_sub_type<F>(&mut self, parent_type: F) -> Result<DataType, ParserError>
-    where
-        F: FnOnce(Box<DataType>) -> DataType,
-    {
-        self.expect_token(&Token::LParen)?;
-        let inside_type = self.parse_data_type()?;
-        self.expect_token(&Token::RParen)?;
-        Ok(parent_type(inside_type.into()))
     }
 
     /// Parse an `EXPLAIN` statement, handling dialect-specific options and modifiers.
@@ -5599,8 +5416,6 @@ impl<'a> Parser<'a> {
             SetExpr::Values(self.parse_values(false)?)
         } else if self.parse_keyword(Keyword::VALUE) {
             SetExpr::Values(self.parse_values(true)?)
-        } else if self.parse_keyword(Keyword::TABLE) {
-            SetExpr::Table(Box::new(self.parse_as_table()?))
         } else {
             return self.expected_ref(
                 "SELECT, VALUES, or a subquery in the query body",
@@ -5967,45 +5782,6 @@ impl<'a> Parser<'a> {
         Ok(clauses)
     }
 
-    /// Parse `CREATE TABLE x AS TABLE y`
-    pub fn parse_as_table(&mut self) -> Result<Table, ParserError> {
-        let token1 = self.next_token();
-        let token2 = self.next_token();
-        let token3 = self.next_token();
-
-        let table_name;
-        let schema_name;
-        if token2 == Token::Period {
-            match token1.token {
-                Token::Word(w) => {
-                    schema_name = w.value;
-                }
-                _ => {
-                    return self.expected("Schema name", token1);
-                }
-            }
-            match token3.token {
-                Token::Word(w) => {
-                    table_name = w.value;
-                }
-                _ => {
-                    return self.expected("Table name", token3);
-                }
-            }
-            Ok(Table { table_name: Some(table_name), schema_name: Some(schema_name) })
-        } else {
-            match token1.token {
-                Token::Word(w) => {
-                    table_name = w.value;
-                }
-                _ => {
-                    return self.expected("Table name", token1);
-                }
-            }
-            Ok(Table { table_name: Some(table_name), schema_name: None })
-        }
-    }
-
     /// Parse a `SET ROLE` statement. Expects SET to be consumed already.
     fn parse_set_role(
         &mut self,
@@ -6322,13 +6098,6 @@ impl<'a> Parser<'a> {
                     return self.expected_ref("JOIN or APPLY after CROSS", self.peek_token_ref());
                 };
                 let relation = self.parse_table_factor()?;
-                let join_operator = if matches!(join_operator, JoinOperator::CrossJoin(_)) && false
-                {
-                    let constraint = self.parse_join_constraint(false)?;
-                    JoinOperator::CrossJoin(constraint)
-                } else {
-                    join_operator
-                };
                 Join { relation, global, join_operator }
             } else if self.parse_keyword(Keyword::OUTER) {
                 // Extension, similar to LEFT JOIN LATERAL.. ON 1=1
@@ -6583,7 +6352,6 @@ impl<'a> Parser<'a> {
                         | TableFactor::UNNEST { alias, .. }
                         | TableFactor::JsonTable { alias, .. }
                         | TableFactor::XmlTable { alias, .. }
-                        | TableFactor::OpenJsonTable { alias, .. }
                         | TableFactor::TableFunction { alias, .. }
                         | TableFactor::Pivot { alias, .. }
                         | TableFactor::Unpivot { alias, .. }
@@ -6677,9 +6445,6 @@ impl<'a> Parser<'a> {
             self.expect_token(&Token::RParen)?;
             let alias = self.maybe_parse_table_alias()?;
             Ok(TableFactor::JsonTable { json_expr, json_path, columns, alias })
-        } else if self.parse_keyword_with_tokens(Keyword::OPENJSON, &[Token::LParen]) {
-            self.prev_token();
-            self.parse_open_json_table_factor()
         } else if self.parse_keyword_with_tokens(Keyword::XMLTABLE, &[Token::LParen]) {
             self.prev_token();
             self.parse_xml_table_factor()
@@ -6840,26 +6605,6 @@ impl<'a> Parser<'a> {
         let value = self.parse_number_value()?;
         self.expect_token(&Token::RParen)?;
         Ok(TableSampleSeed { modifier, value })
-    }
-
-    /// Parses `OPENJSON( jsonExpression [ , path ] )  [ <with_clause> ]` clause,
-    /// assuming the `OPENJSON` keyword was already consumed.
-    fn parse_open_json_table_factor(&mut self) -> Result<TableFactor, ParserError> {
-        self.expect_token(&Token::LParen)?;
-        let json_expr = self.parse_expr()?;
-        let json_path =
-            if self.consume_token(&Token::Comma) { Some(self.parse_value()?) } else { None };
-        self.expect_token(&Token::RParen)?;
-        let columns = if self.parse_keyword(Keyword::WITH) {
-            self.expect_token(&Token::LParen)?;
-            let columns = self.parse_comma_separated(Parser::parse_openjson_table_column_def)?;
-            self.expect_token(&Token::RParen)?;
-            columns
-        } else {
-            Vec::new()
-        };
-        let alias = self.maybe_parse_table_alias()?;
-        Ok(TableFactor::OpenJsonTable { json_expr, json_path, columns, alias })
     }
 
     fn parse_xml_table_factor(&mut self) -> Result<TableFactor, ParserError> {
@@ -7200,27 +6945,6 @@ impl<'a> Parser<'a> {
             on_empty,
             on_error,
         }))
-    }
-
-    /// ```sql
-    /// colName type [ column_path ] [ AS JSON ]
-    /// ```
-    ///
-    /// Reference: <https://learn.microsoft.com/en-us/sql/t-sql/functions/openjson-transact-sql?view=sql-server-ver16#syntax>
-    pub fn parse_openjson_table_column_def(&mut self) -> Result<OpenJsonTableColumn, ParserError> {
-        let name = self.parse_identifier()?;
-        let r#type = self.parse_data_type()?;
-        let path = if let Token::SingleQuotedString(path) = self.peek_token().token {
-            self.next_token();
-            Some(path)
-        } else {
-            None
-        };
-        let as_json = self.parse_keyword(Keyword::AS);
-        if as_json {
-            self.expect_keyword_is(Keyword::JSON)?;
-        }
-        Ok(OpenJsonTableColumn { name, r#type, path, as_json })
     }
 
     fn parse_json_table_column_error_handling(
@@ -7890,15 +7614,7 @@ impl<'a> Parser<'a> {
             None
         };
 
-        let options = if !with_operator_class && false {
-            let op = self.parse_order_by_using_operator()?;
-            OrderByOptions {
-                sort: Some(OrderBySort::Using(op)),
-                nulls_first: self.parse_null_ordering_modifier(),
-            }
-        } else {
-            self.parse_order_by_options()?
-        };
+        let options = self.parse_order_by_options()?;
 
         let with_fill = if self.parse_keywords(&[Keyword::WITH, Keyword::FILL]) {
             Some(self.parse_with_fill()?)
@@ -7907,18 +7623,6 @@ impl<'a> Parser<'a> {
         };
 
         Ok((OrderByExpr { expr, options, with_fill }, operator_class))
-    }
-
-    fn parse_order_by_using_operator(&mut self) -> Result<ObjectName, ParserError> {
-        if self.parse_keyword(Keyword::OPERATOR) {
-            self.expect_token(&Token::LParen)?;
-            let operator_name = self.parse_operator_name()?;
-            self.expect_token(&Token::RParen)?;
-            return Ok(operator_name);
-        }
-
-        let token = self.next_token();
-        Ok(ObjectName::from(vec![Ident::new(token.token.to_string())]))
     }
 
     fn parse_null_ordering_modifier(&mut self) -> Option<bool> {
@@ -8242,11 +7946,6 @@ impl<'a> Parser<'a> {
         Ok(SelectInto { temporary, unlogged, table, targets })
     }
 
-    /// The index of the first unprocessed token.
-    pub fn index(&self) -> usize {
-        self.index
-    }
-
     /// Parse a named window definition.
     pub fn parse_named_window(&mut self) -> Result<NamedWindowDefinition, ParserError> {
         let ident = self.parse_identifier()?;
@@ -8296,11 +7995,6 @@ impl<'a> Parser<'a> {
         let idents = self.parse_comma_separated0(|p| p.parse_identifier(), Token::RParen)?;
         self.expect_token(&Token::RParen)?;
         Ok(idents)
-    }
-
-    /// Consume the parser and return its underlying token buffer
-    pub fn into_tokens(self) -> Vec<TokenWithSpan> {
-        self.tokens
     }
 
     /// Returns true if the next keyword indicates a sub query, i.e. SELECT or WITH

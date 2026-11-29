@@ -198,7 +198,6 @@ impl Spanned for SetExpr {
                 left.span().union(&right.span())
             }
             SetExpr::Values(values) => values.span(),
-            SetExpr::Table(_) => Span::empty(),
         }
     }
 }
@@ -904,8 +903,6 @@ impl Spanned for TableFactor {
                     .chain(symbols.iter().map(|i| i.span()))
                     .chain(alias.as_ref().map(|i| i.span())),
             ),
-
-            TableFactor::OpenJsonTable { .. } => Span::empty(),
         }
     }
 }

@@ -104,7 +104,6 @@ impl Dialect {
                     _ => Ok(self.prec_unknown()),
                 }
             }
-            Token::Word(w) if w.keyword == Keyword::NOTNULL && false => Ok(p!(Is)),
             Token::Word(w) if w.keyword == Keyword::IS => Ok(p!(Is)),
             Token::Word(w) if w.keyword == Keyword::IN => Ok(p!(Between)),
             Token::Word(w) if w.keyword == Keyword::BETWEEN => Ok(p!(Between)),

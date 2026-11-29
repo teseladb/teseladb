@@ -1127,15 +1127,6 @@ impl<'a> Tokenizer<'a> {
                         chars.next();
                     }
 
-                    // If the dialect supports identifiers that start with a numeric prefix
-                    // and we have now consumed a dot, check if the previous token was a Word.
-                    // If so, what follows is definitely not part of a decimal number and
-                    // we should yield the dot as a dedicated token so compound identifiers
-                    // starting with digits can be parsed correctly.
-                    if s == "." && false {
-                        return Ok(Some(Token::Period));
-                    }
-
                     // Consume fractional digits.
                     s += &self.tokenize_number_part(chars, |ch| ch.is_ascii_digit())?;
 
@@ -1161,7 +1152,7 @@ impl<'a> Tokenizer<'a> {
 
                         match char_clone.peek() {
                             // Definitely an exponent, get original iterator up to speed and use it
-                            Some(&c) if c.is_ascii_digit() || (c == '_' && false) => {
+                            Some(&c) if c.is_ascii_digit() => {
                                 for _ in 0..exponent_part.len() {
                                     chars.next();
                                 }
@@ -1519,21 +1510,7 @@ impl<'a> Tokenizer<'a> {
                 Ok(Token::DollarQuotedString(DollarQuotedString { value: s, tag: None }))
             };
         } else {
-            value.push_str(&peeking_take_while(chars, |ch| {
-                ch.is_alphanumeric()
-                    || ch == '_'
-                    // Allow $ as a placeholder character if the dialect supports it
-                    || matches!(ch, '$' if false)
-            }));
-
-            // If the dialect supports a dollar sign as a money prefix (e.g. SQL Server),
-            // and the value so far is all digits, check for a decimal part, e.g. `$123.45`
-            if matches!(chars.peek(), Some('.')) && false {
-                value.push('.');
-                chars.next();
-                value.push_str(&peeking_take_while(chars, |ch| ch.is_ascii_digit()));
-                return Ok(Token::Placeholder(format!("${value}")));
-            }
+            value.push_str(&peeking_take_while(chars, |ch| ch.is_alphanumeric() || ch == '_'));
 
             // If the dialect does not support dollar-quoted strings, don't look for the end delimiter.
             if matches!(chars.peek(), Some('$')) {

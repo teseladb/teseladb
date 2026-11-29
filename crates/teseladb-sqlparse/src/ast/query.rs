@@ -120,8 +120,6 @@ pub enum SetExpr {
     },
     /// `VALUES (...)`
     Values(Values),
-    /// `TABLE` command
-    Table(Box<Table>),
 }
 
 impl SetExpr {
@@ -141,7 +139,7 @@ impl fmt::Display for SetExpr {
                 f.write_str(")")
             }
             SetExpr::Values(v) => v.fmt(f),
-            SetExpr::Table(t) => t.fmt(f),
+
             SetExpr::SetOperation { left, right, op, set_quantifier } => {
                 left.fmt(f)?;
                 SpaceOrNewline.fmt(f)?;
@@ -218,32 +216,6 @@ impl fmt::Display for SetQuantifier {
             SetQuantifier::DistinctByName => write!(f, "DISTINCT BY NAME"),
             SetQuantifier::None => Ok(()),
         }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
-/// A [`TABLE` command]
-/// A (possibly schema-qualified) table reference used in `FROM` clauses.
-#[derive(Visit, VisitMut)]
-pub struct Table {
-    /// Optional table name (absent for e.g. `TABLE` command without argument).
-    pub table_name: Option<String>,
-    /// Optional schema/catalog name qualifying the table.
-    pub schema_name: Option<String>,
-}
-
-impl fmt::Display for Table {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        if let Some(ref table_name) = self.table_name {
-            if let Some(ref schema_name) = self.schema_name {
-                write!(f, "TABLE {}.{}", schema_name, table_name,)?;
-            } else {
-                write!(f, "TABLE {}", table_name)?;
-            }
-        } else {
-            write!(f, "TABLE")?;
-        }
-        Ok(())
     }
 }
 
@@ -1252,25 +1224,6 @@ pub enum TableFactor {
         /// The alias for the table.
         alias: Option<TableAlias>,
     },
-    /// ```sql
-    /// OPENJSON( jsonExpression [ , path ] )  [ <with_clause> ]
-    ///
-    /// <with_clause> ::= WITH ( { colName type [ column_path ] [ AS JSON ] } [ ,...n ] )
-    /// ````
-    ///
-    /// Reference: <https://learn.microsoft.com/en-us/sql/t-sql/functions/openjson-transact-sql?view=sql-server-ver16#syntax>
-    OpenJsonTable {
-        /// The JSON expression to be evaluated. It must evaluate to a json string
-        json_expr: Expr,
-        /// The path to the array or object to be iterated over.
-        /// It must evaluate to a json array or object.
-        json_path: Option<ValueWithSpan>,
-        /// The columns to be extracted from each element of the array or object.
-        /// Each column must have a name and a type.
-        columns: Vec<OpenJsonTableColumn>,
-        /// The alias for the table.
-        alias: Option<TableAlias>,
-    },
     /// Represents a parenthesized table factor. The SQL spec only allows a
     /// join expression (`(foo <JOIN> bar [ <JOIN> baz ... ])`) to be nested,
     /// possibly several times.
@@ -1911,20 +1864,7 @@ impl fmt::Display for TableFactor {
                 }
                 Ok(())
             }
-            TableFactor::OpenJsonTable { json_expr, json_path, columns, alias } => {
-                write!(f, "OPENJSON({json_expr}")?;
-                if let Some(json_path) = json_path {
-                    write!(f, ", {json_path}")?;
-                }
-                write!(f, ")")?;
-                if !columns.is_empty() {
-                    write!(f, " WITH ({})", display_comma_separated(columns))?;
-                }
-                if let Some(alias) = alias {
-                    write!(f, " {alias}")?;
-                }
-                Ok(())
-            }
+
             TableFactor::NestedJoin { table_with_joins, alias } => {
                 write!(f, "({table_with_joins})")?;
                 if let Some(alias) = alias {
@@ -2430,8 +2370,6 @@ pub enum OrderBySort {
     Asc,
     /// `DESC`
     Desc,
-    /// `USING <operator>` ordering.
-    Using(ObjectName),
 }
 
 #[derive(Default, Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
@@ -2449,13 +2387,7 @@ impl fmt::Display for OrderByOptions {
         match &self.sort {
             Some(OrderBySort::Asc) => write!(f, " ASC")?,
             Some(OrderBySort::Desc) => write!(f, " DESC")?,
-            Some(OrderBySort::Using(op)) => {
-                if op.0.len() > 1 {
-                    write!(f, " USING OPERATOR({op})")?;
-                } else {
-                    write!(f, " USING {op}")?;
-                }
-            }
+
             None => (),
         }
         match self.nulls_first {
@@ -3420,36 +3352,6 @@ impl fmt::Display for JsonTableColumnErrorHandling {
             }
             JsonTableColumnErrorHandling::Error => write!(f, "ERROR"),
         }
-    }
-}
-
-/// ```sql
-/// colName type [ column_path ] [ AS JSON ]
-/// ```
-///
-/// Reference: <https://learn.microsoft.com/en-us/sql/t-sql/functions/openjson-transact-sql?view=sql-server-ver16#syntax>
-#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash, Visit, VisitMut)]
-pub struct OpenJsonTableColumn {
-    /// The name of the column to be extracted.
-    pub name: Ident,
-    /// The type of the column to be extracted.
-    pub r#type: DataType,
-    /// The path to the column to be extracted. Must be a literal string.
-    pub path: Option<String>,
-    /// The `AS JSON` option.
-    pub as_json: bool,
-}
-
-impl fmt::Display for OpenJsonTableColumn {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{} {}", self.name, self.r#type)?;
-        if let Some(path) = &self.path {
-            write!(f, " '{}'", value::escape_single_quote_string(path))?;
-        }
-        if self.as_json {
-            write!(f, " AS JSON")?;
-        }
-        Ok(())
     }
 }
 

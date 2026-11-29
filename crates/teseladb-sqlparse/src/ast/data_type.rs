@@ -18,19 +18,9 @@
 use core::fmt;
 use teseladb_sqlparse_derive::{Visit, VisitMut};
 
-use crate::ast::{Expr, ObjectName, StructField, UnionField, display_comma_separated};
+use crate::ast::{ObjectName, StructField, display_comma_separated};
 
 use super::value::escape_single_quote_string;
-
-#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
-/// A member of an ENUM type.
-#[derive(Visit, VisitMut)]
-pub enum EnumMember {
-    /// Just a name.
-    Name(String),
-    /// Allows to specify an integer value for each enum value.
-    NamedValue(String, Expr),
-}
 
 /// SQL data types
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash, Visit, VisitMut)]
@@ -241,8 +231,6 @@ pub enum DataType {
     Time(Option<u64>, TimezoneInfo),
     /// Datetime with optional time precision.
     Datetime(Option<u64>),
-    /// Datetime with time precision and optional timezone.
-    Datetime64(u64, Option<String>),
     /// Timestamp with optional time precision and time zone information, see [SQL Standard][1].
     ///
     /// [1]: https://jakewheat.github.io/sql-overview/sql-2016-foundation-grammar.html#datetime-type
@@ -290,22 +278,12 @@ pub enum DataType {
     ///
     /// [Hive]: https://hive.apache.org/docs/latest/language/languagemanual-types/
     Map(Box<DataType>, Box<DataType>, MapBracketKind),
-    /// Tuple.
-    Tuple(Vec<StructField>),
-    /// Enum type.
-    Enum(Vec<EnumMember>, Option<u8>),
     /// Set type.
     Set(Vec<String>),
     /// Struct type.
     ///
     /// [Hive]: https://docs.cloudera.com/cdw-runtime/cloud/impala-sql-reference/topics/impala-struct.html
     Struct(Vec<StructField>, StructBracketKind),
-    /// Union type.
-    Union(Vec<UnionField>),
-    /// Nullable - special marker NULL represents as a data type.
-    Nullable(Box<DataType>),
-    /// LowCardinality - changes the internal representation of other data types to be dictionary-encoded.
-    LowCardinality(Box<DataType>),
     /// Trigger data type, returned by functions associated with triggers.
     Trigger,
     /// Any data type, UDF definitions for templated parameters.
@@ -499,9 +477,7 @@ impl fmt::Display for DataType {
             DataType::TimestampNtz(precision) => {
                 format_type_with_optional_length(f, "TIMESTAMP_NTZ", precision, false)
             }
-            DataType::Datetime64(precision, timezone) => {
-                format_datetime_precision_and_timezone(f, "DateTime64", precision, timezone)
-            }
+
             DataType::Interval { fields, precision } => {
                 write!(f, "INTERVAL")?;
                 if let Some(fields) = fields {
@@ -541,27 +517,7 @@ impl fmt::Display for DataType {
                     write!(f, "{}({})", ty, modifiers.join(", "))
                 }
             }
-            DataType::Enum(vals, bits) => {
-                match bits {
-                    Some(bits) => write!(f, "ENUM{bits}"),
-                    None => write!(f, "ENUM"),
-                }?;
-                write!(f, "(")?;
-                for (i, v) in vals.iter().enumerate() {
-                    if i != 0 {
-                        write!(f, ", ")?;
-                    }
-                    match v {
-                        EnumMember::Name(name) => {
-                            write!(f, "'{}'", escape_single_quote_string(name))?
-                        }
-                        EnumMember::NamedValue(name, value) => {
-                            write!(f, "'{}' = {}", escape_single_quote_string(name), value)?
-                        }
-                    }
-                }
-                write!(f, ")")
-            }
+
             DataType::Set(vals) => {
                 write!(f, "SET(")?;
                 for (i, v) in vals.iter().enumerate() {
@@ -583,26 +539,16 @@ impl fmt::Display for DataType {
                     write!(f, "STRUCT")
                 }
             }
-            DataType::Union(fields) => {
-                write!(f, "UNION({})", display_comma_separated(fields))
-            }
-            DataType::Nullable(data_type) => {
-                write!(f, "Nullable({data_type})")
-            }
+
             DataType::FixedString(character_length) => {
                 write!(f, "FixedString({character_length})")
             }
-            DataType::LowCardinality(data_type) => {
-                write!(f, "LowCardinality({data_type})")
-            }
+
             DataType::Map(key_data_type, value_data_type, bracket) => match bracket {
                 MapBracketKind::Parentheses => {
                     write!(f, "Map({key_data_type}, {value_data_type})")
                 }
             },
-            DataType::Tuple(fields) => {
-                write!(f, "Tuple({})", display_comma_separated(fields))
-            }
 
             DataType::Trigger => write!(f, "TRIGGER"),
             DataType::AnyType => write!(f, "ANY TYPE"),
@@ -670,23 +616,6 @@ fn format_datetime_precision_and_tz(
             write!(f, "{len_fmt}{time_zone}")?;
         }
     }
-
-    Ok(())
-}
-
-fn format_datetime_precision_and_timezone(
-    f: &mut fmt::Formatter,
-    sql_type: &'static str,
-    len: &u64,
-    time_zone: &Option<String>,
-) -> fmt::Result {
-    write!(f, "{sql_type}({len}")?;
-
-    if let Some(time_zone) = time_zone {
-        write!(f, ", '{time_zone}'")?;
-    }
-
-    write!(f, ")")?;
 
     Ok(())
 }
