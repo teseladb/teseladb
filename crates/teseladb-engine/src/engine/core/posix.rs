@@ -148,6 +148,13 @@ const MADV_HUGEPAGE: i32 = 14;
 
 use crate::engine::core::internal::linux_abi::PthreadAttrT;
 
+/// `fcntl`'s command that duplicates a descriptor with its close-on-exec flag set.
+#[cfg(target_os = "linux")]
+const F_DUPFD_CLOEXEC: i32 = 1030;
+/// `fcntl`'s command that duplicates a descriptor with its close-on-exec flag set.
+#[cfg(not(target_os = "linux"))]
+const F_DUPFD_CLOEXEC: i32 = 67;
+
 unsafe extern "C" {
     fn close(fd: i32) -> i32;
     #[link_name = "open"]
@@ -168,6 +175,8 @@ unsafe extern "C" {
     ) -> i32;
     #[link_name = "dup"]
     fn libc_dup(fd: i32) -> i32;
+    #[link_name = "fcntl"]
+    fn libc_fcntl(fd: i32, cmd: i32, ...) -> i32;
     fn accept4(fd: i32, addr: *mut c_void, len: *mut u32, flags: i32) -> i32;
     #[link_name = "shutdown"]
     fn libc_shutdown(fd: i32, how: i32) -> i32;
@@ -432,6 +441,19 @@ impl FileDesc {
         // SAFETY: as above.
         let r = unsafe { unlink(templat.as_ptr()) };
         throw_system_error_on(r == -1, "")?; // leaks created file, but what can we do?
+        Ok(FileDesc::new(fd))
+    }
+
+    /// Duplicates the descriptor with its close-on-exec flag set (`fcntl(F_DUPFD_CLOEXEC)`):
+    /// the copy names the same open file, and a program the process starts does not get it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the system error of `fcntl`.
+    pub fn dup_cloexec(&self) -> Result<FileDesc, ExceptionPtr> {
+        // SAFETY: plain system call; its last argument is the lowest number the copy may take.
+        let fd = unsafe { libc_fcntl(self.get(), F_DUPFD_CLOEXEC, 0i32) };
+        throw_system_error_on(fd == -1, "fcntl(F_DUPFD_CLOEXEC)")?;
         Ok(FileDesc::new(fd))
     }
 

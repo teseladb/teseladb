@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use teseladb_io::engine::client_port::{ConnInfo, Service, Session};
+use teseladb_io::engine::client_port::{Carried, ConnInfo, Service, Session};
 use teseladb_io::engine::tls_stream::Sniff;
 use teseladb_wire::commands::{Shared, lock};
 use teseladb_wire::compressed::Compressor;
@@ -49,6 +49,19 @@ pub(crate) struct ClientKit {
     pub(crate) arena: Option<Arc<dyn RequestArena>>,
     /// The port's counters.
     pub(crate) diag: Arc<Diag>,
+    /// Whether a connection is placed when it starts to work (023 FR-054).
+    pub(crate) place_on_work: bool,
+}
+
+/// The environment variable that leaves each connection on the shard the engine gave it when
+/// the port took it, with the value `off`, for a diagnosis run that measures what placing it
+/// when it starts to work changes (023 FR-054). Not an option of the node.
+pub const PLACE_ON_WORK_ENV: &str = "TESELADB_PLACE_ON_WORK";
+
+/// Whether a connection is placed when it starts to work, given [`PLACE_ON_WORK_ENV`]'s value
+/// `env`: always, unless it is `off`.
+pub(crate) fn place_on_work_from(env: Option<&str>) -> bool {
+    env.map(str::trim) != Some("off")
 }
 
 /// What every connection of a port shares: the port's [`Service`].
@@ -129,6 +142,60 @@ impl Service for PortCore {
 
     fn open(&self, info: ConnInfo) -> Option<Box<dyn Session>> {
         self.session(&info).map(|s| Box::new(s) as Box<dyn Session>)
+    }
+
+    fn place_on_work(&self) -> bool {
+        self.kit.place_on_work
+    }
+}
+
+/// A connection's session between two shards (023 FR-054): its connection with what it said
+/// in its greeting and its authentication and with what arrived and did not run, and what it
+/// counts for on the node. Its backend stays behind: its rings to the cores are of the shard
+/// that made them, and the shard it goes to makes its own.
+struct CarriedSession {
+    conn: Connection,
+    framer: Framer,
+    state: Arc<dyn NodeState>,
+    shared: Arc<Shared>,
+    diag: Arc<Diag>,
+    open: Arc<AtomicUsize>,
+    peer_certificates: Vec<Certificate>,
+    member_subject: Option<Arc<teseladb_x509::Name>>,
+    peer_ip: Option<IpAddr>,
+    admitted: bool,
+    counted: Option<u32>,
+    seen: i64,
+    tenants_seen: Option<Arc<TenantStates>>,
+}
+
+impl Carried for CarriedSession {
+    fn resume(self: Box<Self>) -> Box<dyn Session> {
+        let c = *self;
+        let id = u64::try_from(c.conn.id()).unwrap_or(0);
+        let backend = c
+            .state
+            .handle()
+            .map(|h| ServerBackend::new(h, seed(id)).with_diag(Arc::clone(&c.diag)));
+        Box::new(WireSession {
+            conn: Some(c.conn),
+            backlog: Vec::new(),
+            out: Vec::new(),
+            framer: c.framer,
+            wait: None,
+            state: c.state,
+            shared: c.shared,
+            diag: c.diag,
+            open: c.open,
+            backend,
+            peer_certificates: c.peer_certificates,
+            member_subject: c.member_subject,
+            peer_ip: c.peer_ip,
+            admitted: c.admitted,
+            counted: c.counted,
+            seen: c.seen,
+            tenants_seen: c.tenants_seen,
+        })
     }
 }
 
@@ -687,6 +754,33 @@ impl Session for WireSession {
         false
     }
 
+    fn starts_work(&self) -> bool {
+        self.wait.is_none() && self.conn.as_ref().is_some_and(Connection::next_is_work)
+    }
+
+    fn carry(&mut self) -> Option<Box<dyn Carried>> {
+        // Something of it waits here, or it answered what the port has not taken yet.
+        if self.wait.is_some() || !self.out.is_empty() || !self.backlog.is_empty() {
+            return None;
+        }
+        let conn = self.conn.take()?;
+        Some(Box::new(CarriedSession {
+            conn,
+            framer: std::mem::take(&mut self.framer),
+            state: Arc::clone(&self.state),
+            shared: Arc::clone(&self.shared),
+            diag: Arc::clone(&self.diag),
+            open: Arc::clone(&self.open),
+            peer_certificates: std::mem::take(&mut self.peer_certificates),
+            member_subject: self.member_subject.take(),
+            peer_ip: self.peer_ip,
+            admitted: self.admitted,
+            counted: self.counted.take(),
+            seen: self.seen,
+            tenants_seen: self.tenants_seen.take(),
+        }))
+    }
+
     fn refuse(&mut self, why: &str) -> bool {
         let attr = format!("{{\"error\":{why:?}}}");
         let msg = "A command could not run: no engine thread took it".to_owned();
@@ -740,6 +834,14 @@ mod tests {
         let mut m = len.to_le_bytes().to_vec();
         m.resize(usize::try_from(len).unwrap_or(4).max(4), 0);
         m
+    }
+
+    #[test]
+    fn a_connection_is_placed_when_it_starts_to_work_unless_the_variable_says_off() {
+        assert_eq!(PLACE_ON_WORK_ENV, "TESELADB_PLACE_ON_WORK");
+        assert!(place_on_work_from(None));
+        assert!(place_on_work_from(Some("on")));
+        assert!(!place_on_work_from(Some(" off ")));
     }
 
     #[test]

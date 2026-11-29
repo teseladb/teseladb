@@ -163,10 +163,7 @@ engine_test_case!(shard_0_hands_connections_to_the_other_shard, {
         let again =
             Smp::submit_to(1, move || listen_with(sa, ListenOptions::default()).map(|_| ())).get();
         assert_eq!(errno_of(&again.expect_err("in use")), Some(EADDRINUSE));
-        // Shard 0 listens in the kernel, balancing by connection count: none of these
-        // connections says anything, and what the sockets of the tests before this one
-        // received is forgotten, so the count alone decides.
-        teseladb::engine::net::posix_stack::forget_recent_activity();
+        // Shard 0 listens in the kernel, balancing by connection count.
         let mut ss = listen_with(sa, ListenOptions { reuse_address: true, ..Default::default() })?;
         let mut clients = Vec::new();
 
@@ -214,6 +211,68 @@ engine_test_case!(shard_0_hands_connections_to_the_other_shard, {
         drop((mine, third));
         drop(clients);
         drop_shard1()?;
+        Ok(())
+    })
+});
+
+// A connection that shard 0 accepted and served goes on on shard 1 (023 FR-054): what the
+// client said while it was between shards waits in the kernel, the other shard reads it and
+// answers, and the listener counts the connection where it lives.
+engine_test_case!(a_socket_detached_on_one_shard_goes_on_on_another, {
+    async_(|| -> Result<(), ExceptionPtr> {
+        let sa = addr("127.0.0.1", free_port()?)?;
+        let mut ss = listen_with(sa, ListenOptions { reuse_address: true, ..Default::default() })?;
+        let accepting = ss.accept();
+        let mut c = connect_from(sa, SocketAddress::default(), Transport::TCP).get()?;
+        let mut server = accepting.get()?.connection;
+        let mut said = c.output(8192);
+        let mut heard = c.input(ConnectedSocketInputStreamConfig::default());
+        // Shard 0 serves it first.
+        said.write_str("before").get()?;
+        said.flush().get()?;
+        let mut input = server.input(ConnectedSocketInputStreamConfig::default());
+        assert_eq!(input.read().get()?.as_slice(), b"before");
+        let mut out = server.output(8192);
+        out.write_str("one").get()?;
+        out.drained().get()?;
+        assert_eq!(heard.read().get()?.as_slice(), b"one");
+        // Nothing is in flight: the socket leaves, and its streams go without closing it.
+        let detached = server.detach().expect("a TCP socket leaves its shard");
+        drop((input, out));
+        drop(server);
+        said.write_str("between").get()?;
+        said.flush().get()?;
+        let served = Smp::submit_to(1, move || {
+            async_(move || -> Result<Vec<u8>, ExceptionPtr> {
+                assert_eq!(this_shard_id(), 1);
+                let mut s = detached.attach().get()?;
+                let mut input = s.input(ConnectedSocketInputStreamConfig::default());
+                let mut got = input.read().get()?.as_slice().to_vec();
+                let mut out = s.output(8192);
+                out.write_str("two").get()?;
+                out.flush().get()?;
+                got.extend_from_slice(input.read().get()?.as_slice());
+                out.write_str("three").get()?;
+                out.close().get()?;
+                input.close().get()?;
+                Ok(got)
+            })
+        });
+        assert_eq!(heard.read().get()?.as_slice(), b"two");
+        // The listener counts the connection on shard 1 now: with none on shard 0, the next
+        // one is shard 0's again (counted where it was accepted, it would go to shard 1,
+        // where nobody listens).
+        let accepting = ss.accept();
+        let (second, port) = client(sa)?;
+        assert_eq!(accepting.get()?.remote_address.port(), port);
+        drop(second);
+        said.write_str("after").get()?;
+        said.flush().get()?;
+        assert_eq!(served.get()?, b"betweenafter");
+        assert_eq!(heard.read().get()?.as_slice(), b"three");
+        assert!(heard.read().get()?.empty(), "the other shard closed it");
+        said.close().get()?;
+        heard.close().get()?;
         Ok(())
     })
 });
@@ -429,9 +488,6 @@ engine_test_case!(connection_tracking_defaults, {
     async_(|| -> Result<(), ExceptionPtr> {
         // A handle that tracks nothing has nothing to give back when dropped.
         drop(ConntrackHandle::default());
-        // By the count of connections alone: what the sockets of the tests before this one
-        // received does not move it.
-        teseladb::engine::net::posix_stack::forget_recent_activity();
         let lb = LoadBalancer::default();
         assert_eq!(lb.next_cpu(), 0);
         assert_eq!(lb.next_cpu(), 1);
@@ -440,61 +496,6 @@ engine_test_case!(connection_tracking_defaults, {
         assert_eq!(lb.next_cpu(), 0);
         let ct = Conntrack::default();
         assert_eq!(ct.get_handle_for(1).cpu(), 1);
-        Ok(())
-    })
-});
-
-// A new connection goes to the shard whose sockets received the least lately, and only among
-// those as busy as each other to the one with the fewest connections: the idle connections a
-// client keeps do not take the place of the ones it works with.
-engine_test_case!(a_connection_is_placed_by_what_each_shard_received_lately, {
-    async_(|| -> Result<(), ExceptionPtr> {
-        use teseladb::engine::net::posix_stack::{forget_recent_activity, note_shard_received};
-        forget_recent_activity();
-        let lb = LoadBalancer::default();
-        // Shard 0 holds one connection that works; shard 1 holds two that say nothing.
-        assert_eq!(lb.force_cpu(0), 0);
-        assert_eq!(lb.force_cpu(1), 1);
-        assert_eq!(lb.force_cpu(1), 1);
-        note_shard_received(0, 256 << 10);
-        note_shard_received(1, 300);
-        // Every other shard of the engine holds one that works too.
-        for shard in 2..teseladb::engine::core::smp::Smp::count() {
-            assert_eq!(lb.force_cpu(shard), shard);
-            note_shard_received(shard, 256 << 10);
-        }
-        // By their count the next one went to shard 0. It goes to the idle shard.
-        assert_eq!(lb.next_cpu(), 1);
-        // Once both work as much, the count decides again.
-        note_shard_received(1, 256 << 10);
-        assert_eq!(lb.next_cpu(), 0);
-        // A shard whose connections all closed is idle whatever it received.
-        lb.closed_cpu(0);
-        lb.closed_cpu(0);
-        assert_eq!(lb.next_cpu(), 0);
-        forget_recent_activity();
-        // A connection that came and went leaves its shard as it found it: the next one is
-        // placed as if it had never been there.
-        let lb = LoadBalancer::default();
-        assert_eq!(lb.force_cpu(0), 0);
-        assert_eq!(lb.force_cpu(1), 1);
-        assert_eq!(lb.next_cpu(), 0);
-        lb.closed_cpu(0);
-        assert_eq!(lb.next_cpu(), 0, "its place is free again");
-        forget_recent_activity();
-        // A burst of connections that have said nothing yet does not pile up on the one idle
-        // shard: each counts for something from the moment it is placed.
-        let shards = teseladb::engine::core::smp::Smp::count();
-        let lb = LoadBalancer::default();
-        assert_eq!(lb.force_cpu(0), 0);
-        note_shard_received(0, 256 << 10);
-        let mut placed = vec![0u32; shards as usize];
-        for _ in 0..32 * shards {
-            placed[lb.next_cpu() as usize] += 1;
-        }
-        let (least, most) = (placed.iter().min().unwrap(), placed.iter().max().unwrap());
-        assert!(*least >= 24 && *most <= 40, "a burst over the shards: {placed:?}");
-        forget_recent_activity();
         Ok(())
     })
 });

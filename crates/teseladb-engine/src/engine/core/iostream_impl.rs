@@ -735,6 +735,33 @@ impl<CharType: ByteType> OutputStreamState<CharType> {
         });
     }
 
+    /// Flushes the stream and waits until all it held reached the data sink, a batched flush
+    /// included, and leaves the sink open: the stream can then be dropped while the
+    /// connection goes on elsewhere (a socket that changes shard, 023 FR-054).
+    ///
+    /// The future must be waited on before the stream is dropped. It fails with the error
+    /// of the flush, or of an earlier batched flush.
+    pub fn drained(&mut self) -> Future<()> {
+        let (this, this2) = (self.hold(), self.hold());
+        self.flush()
+            .finally(move || {
+                // SAFETY: `this` keeps the state live (see `StateRef`).
+                let me = unsafe { &mut *this.ptr() };
+                match me._in_batch.as_mut() {
+                    Some(pr) => pr.get_future(),
+                    None => make_ready_future(()),
+                }
+            })
+            .then(move |()| -> Result<(), ExceptionPtr> {
+                // SAFETY: as above, with `this2`.
+                let me = unsafe { &mut *this2.ptr() };
+                if !me._ex.is_null() {
+                    return Err(me._ex.clone());
+                }
+                Ok(())
+            })
+    }
+
     /// Flushes the stream, then closes it and the underlying data sink to further writes.
     ///
     /// The future must be waited on before the stream is dropped. It fails with the error

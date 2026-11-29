@@ -123,6 +123,21 @@ pub struct Connection {
     pub arena: Option<std::sync::Arc<dyn RequestArena>>,
 }
 
+/// The commands of a greeting and of an authentication: what a connection says before it
+/// works, and all that a connection a driver watches the node with ever says.
+const GREETINGS: [&[u8]; 6] =
+    [b"hello", b"isMaster", b"ismaster", b"saslStart", b"saslContinue", b"authenticate"];
+
+/// Whether the body of an `OP_MSG` (what follows its header) is a command of [`GREETINGS`].
+/// Its flags take four bytes; its first section is the command's document when its kind is 0,
+/// and the document's first field names the command.
+fn is_greeting(body: &[u8]) -> bool {
+    // The kind (1 byte), the document's length (4) and its first field's type (1), then the name.
+    let name = body.get(4).filter(|kind| **kind == 0).and_then(|_| body.get(10..));
+    let name = name.and_then(|rest| rest.split(|b| *b == 0).next()).unwrap_or_default();
+    GREETINGS.contains(&name)
+}
+
 /// The longest message a connection takes before it authenticates, with authentication on: a
 /// longer one closes it at its header, without an answer (measured on 04-11-2026 on the reference
 /// router and a reference replica set member 9.0.4: 16,384 bytes answered, 16,385 closed).
@@ -164,6 +179,30 @@ impl Connection {
     /// Bytes received and not yet consumed by a request.
     pub fn buffered(&self) -> usize {
         self.buf.len()
+    }
+
+    /// Whether the next whole message asks for work: any command but those of a greeting and
+    /// of an authentication ([`is_greeting`]), which a driver also sends on the connections
+    /// it only watches the node with. `false` while no whole message arrived. An `OP_QUERY`,
+    /// which only a first greeting uses, is not work; a compressed message, which no
+    /// greeting is, and a message with a length no message has are.
+    pub fn next_is_work(&self) -> bool {
+        let buf = &self.buf;
+        if buf.len() < HEADER_LEN {
+            return false;
+        }
+        let len = i32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        let size =
+            usize::try_from(len).ok().filter(|n| (HEADER_LEN..=MAX_MESSAGE_SIZE).contains(n));
+        let Some(size) = size else { return true };
+        if buf.len() < size {
+            return false;
+        }
+        match i32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]) {
+            opcode::OP_QUERY => false,
+            opcode::OP_MSG => !is_greeting(&buf[HEADER_LEN..size]),
+            _ => true,
+        }
     }
 
     /// The next whole request, if one arrived. An error means the connection must close.
@@ -371,4 +410,65 @@ fn query_request(whole: &[u8]) -> Result<Request, WireError> {
         sequences: Vec::new(),
         problem: None,
     })
+}
+
+#[cfg(test)]
+mod work_tests {
+    use super::*;
+
+    fn message(cmd: &Document) -> Vec<u8> {
+        OpMsg::encode(1, 0, 0, &cmd.to_bytes().expect("a document"))
+    }
+
+    fn with(bytes: &[u8]) -> Connection {
+        let mut c = Connection::new(1);
+        c.receive(bytes);
+        c
+    }
+
+    #[test]
+    fn a_greeting_or_an_authentication_is_not_work() {
+        for name in ["hello", "isMaster", "ismaster", "saslStart", "saslContinue", "authenticate"] {
+            let cmd = Document::new().with(name, 1).with("$db", "admin");
+            assert!(!with(&message(&cmd)).next_is_work(), "{name}");
+        }
+    }
+
+    #[test]
+    fn any_other_command_is_work() {
+        for name in ["ping", "find", "insert", "helloThere", "hell", "endSessions"] {
+            let cmd = Document::new().with(name, 1).with("$db", "admin");
+            assert!(with(&message(&cmd)).next_is_work(), "{name}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_work_until_a_whole_message_arrived() {
+        let ping = message(&Document::new().with("ping", 1).with("$db", "admin"));
+        assert!(!Connection::new(1).next_is_work());
+        assert!(!with(&ping[..10]).next_is_work(), "part of its header");
+        assert!(!with(&ping[..ping.len() - 1]).next_is_work(), "all but its last byte");
+        assert!(with(&ping).next_is_work());
+        // The first message decides: a greeting with a command behind it is a greeting still.
+        let mut both = message(&Document::new().with("hello", 1).with("$db", "admin"));
+        both.extend_from_slice(&ping);
+        assert!(!with(&both).next_is_work());
+    }
+
+    #[test]
+    fn an_old_query_greets_and_a_compressed_or_broken_message_works() {
+        let header = |op: i32| {
+            let mut m = 20i32.to_le_bytes().to_vec();
+            m.extend_from_slice(&[0u8; 8]);
+            m.extend_from_slice(&op.to_le_bytes());
+            m.extend_from_slice(&[0u8; 4]);
+            m
+        };
+        assert!(!with(&header(opcode::OP_QUERY)).next_is_work());
+        assert!(with(&header(opcode::OP_COMPRESSED)).next_is_work());
+        // A length no message has: the connection reads it and closes, wherever it is.
+        let mut broken = header(opcode::OP_MSG);
+        broken[..4].copy_from_slice(&3i32.to_le_bytes());
+        assert!(with(&broken).next_is_work());
+    }
 }

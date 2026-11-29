@@ -311,6 +311,28 @@ fn stop_here(id: u64) -> Future<()> {
     done.finally(move || drop(here))
 }
 
+/// A task counted among the connections of a port on this shard ([`enter_here`]): the port's
+/// stop waits until it is dropped.
+pub struct Entered(Pin<Rc<Gate>>);
+
+impl Drop for Entered {
+    fn drop(&mut self) {
+        self.0.leave();
+    }
+}
+
+/// Counts a task that is about to start among the connections of port `id` on this shard;
+/// `None` when the port does not run here any more.
+///
+/// The connections of a port come from its accept loops. One that another shard took and
+/// hands to this shard, to go on here, comes through this (023 FR-054).
+#[must_use]
+pub fn enter_here(id: u64) -> Option<Entered> {
+    let gate = PORTS.with(|p| p.borrow().get(&id).map(|h| h.gate.clone()))?;
+    gate.enter().ok()?;
+    Some(Entered(gate))
+}
+
 /// What the accept loops of a port share on one shard.
 struct Ctx<S> {
     side: Rc<S>,

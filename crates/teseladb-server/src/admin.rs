@@ -1043,6 +1043,23 @@ fn peer_metrics(out: &mut String, links_failed: u64) {
     let _ = writeln!(out, "# TYPE {name} counter\n{name} {links_failed}");
 }
 
+/// The clients' connections that work on each shard, and those that left the shard that took
+/// them for the one with the fewest when they started to work (023 FR-054).
+fn client_metrics(out: &mut String, working: &[u32], moved: u64) {
+    let name = "teseladb_client_working_connections";
+    let _ = writeln!(out, "# HELP {name} Clients' connections that work, by their shard.");
+    let _ = writeln!(out, "# TYPE {name} gauge");
+    for (shard, n) in working.iter().enumerate() {
+        let _ = writeln!(out, "{name}{{shard=\"{shard}\"}} {n}");
+    }
+    let name = "teseladb_client_connections_moved_total";
+    let _ = writeln!(
+        out,
+        "# HELP {name} Clients' connections that changed shard when they started to work."
+    );
+    let _ = writeln!(out, "# TYPE {name} counter\n{name} {moved}");
+}
+
 /// The reads the connections' threads served without the cores (005 FR-028), and those whose
 /// range's view sent them back to its core (a write in flight, an intent, a view past its time).
 fn outside_metrics(out: &mut String, (served, declined, unchanged, blocks): (u64, u64, u64, u64)) {
@@ -1232,6 +1249,11 @@ impl AdminBackend for NodeAdmin {
         );
         log_write_metrics(&mut out, &teseladb_io::counters::log_stats());
         peer_metrics(&mut out, teseladb_io::counters::peer_links_failed());
+        client_metrics(
+            &mut out,
+            &teseladb_io::engine::client_port::working(),
+            teseladb_io::engine::client_port::moved_total(),
+        );
         let outside = (
             crate::backend::served_outside(),
             crate::backend::declined_outside(),
@@ -2222,6 +2244,21 @@ mod tests {
             "teseladb_lsm_written_bytes_total{core=\"3\",level=\"2\"} 900",
             "teseladb_lsm_value_written_bytes_total{core=\"3\"} 64",
             "# TYPE teseladb_lsm_written_bytes_total counter",
+        ] {
+            assert!(out.lines().any(|l| l == line), "{line} in {out}");
+        }
+    }
+
+    #[test]
+    fn the_client_metrics_give_the_working_connections_of_each_shard() {
+        let mut out = String::new();
+        client_metrics(&mut out, &[2, 3], 7);
+        for line in [
+            "# TYPE teseladb_client_working_connections gauge",
+            "teseladb_client_working_connections{shard=\"0\"} 2",
+            "teseladb_client_working_connections{shard=\"1\"} 3",
+            "# TYPE teseladb_client_connections_moved_total counter",
+            "teseladb_client_connections_moved_total 7",
         ] {
             assert!(out.lines().any(|l| l == line), "{line} in {out}");
         }

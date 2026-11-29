@@ -25,6 +25,7 @@ use crate::engine::net::api::{
 };
 use crate::engine::net::inet_address::InetAddress;
 use crate::engine::net::packet::Packet;
+use crate::engine::net::posix_stack::DetachedSocket;
 use crate::engine::net::socket_defs::{SocketAddress, Transport};
 
 /// The implementation of a [`ConnectedSocket`].
@@ -120,6 +121,12 @@ pub trait ConnectedSocketImpl {
     /// The concrete implementation as `Any`, so that a layer can recognise its own sockets
     /// (TLS uses it). The default returns `None`; implementations that need it override it.
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        None
+    }
+    /// Takes the connection off this shard to go on on another
+    /// ([`ConnectedSocket::detach`]); `None` when the implementation cannot leave its shard
+    /// (a stream wrapped or encrypted here), which is the default.
+    fn detach(&mut self) -> Option<DetachedSocket> {
         None
     }
 }
@@ -475,6 +482,20 @@ impl ConnectedSocket {
     /// end-of-file too. Call it at most once per socket.
     pub fn wait_input_shutdown(&mut self) -> Future<()> {
         self.csi_mut().wait_input_shutdown()
+    }
+
+    /// Takes the connection off this shard to go on on another: a duplicate of its
+    /// descriptor with what the socket is made of, which
+    /// [`DetachedSocket::attach`] turns into a socket on the shard that calls it. `None`
+    /// when the socket cannot leave its shard (a stream wrapped or encrypted here), or when
+    /// its descriptor cannot be duplicated; the socket is then as it was.
+    ///
+    /// The caller makes sure that no read or write of the socket is in flight and that its
+    /// streams hold nothing ([`OutputStream::drained`]). After a detach this socket is only
+    /// dropped, with its streams: that closes its own descriptor and leaves the connection
+    /// to the duplicate. What the peer sends meanwhile waits in the kernel.
+    pub fn detach(&mut self) -> Option<DetachedSocket> {
+        self.csi_mut().detach()
     }
 }
 

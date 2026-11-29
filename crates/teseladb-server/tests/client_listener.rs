@@ -762,3 +762,49 @@ fn replies_not_read_stop_the_reading_until_they_go() {
     assert!(start.elapsed() < Duration::from_secs(60));
     l.stop();
 }
+
+/// A connection gets its shard when it starts to work (023 FR-054). The engine gives the two
+/// shards one connection each in turn; of each pair the first works and the second only
+/// greets, as the connections a driver watches the node with. Placed when they came, the four
+/// that work would all be on one shard: they end two on each, go on answering there, and the
+/// ones that only greet go on greeting.
+#[test]
+fn working_connections_end_evenly_spread_over_the_shards() {
+    // Alone: the working connections are counted in the whole process.
+    let _alone = TURNS.write().unwrap_or_else(PoisonError::into_inner);
+    let l = listener(DEFAULT_MAX_CONNECTIONS);
+    assert_eq!(l.shards(), 2, "the shards of the process's engine");
+    assert_eq!(l.working_by_shard(), vec![0, 0], "nobody works yet");
+    let ping = Document::new().with("ping", 1).with("$db", "admin");
+    let mut working = Vec::new();
+    let mut greeting = Vec::new();
+    for k in 0..8 {
+        let mut c = connect(&l);
+        send(&mut c, 1, 0, &hello());
+        assert_eq!(recv(&mut c).unwrap().0.response_to, 1);
+        if k % 2 == 0 {
+            working.push(c);
+        } else {
+            greeting.push(c);
+        }
+    }
+    assert_eq!(l.open_by_shard(), vec![4, 4]);
+    assert_eq!(l.working_by_shard(), vec![0, 0], "a greeting is not work");
+    for c in &mut working {
+        send(c, 2, 0, &ping);
+        assert_eq!(recv(c).unwrap().0.response_to, 2);
+    }
+    assert_eq!(l.working_by_shard(), vec![2, 2]);
+    for c in &mut working {
+        send(c, 3, 0, &ping);
+        assert_eq!(recv(c).unwrap().0.response_to, 3);
+    }
+    for c in &mut greeting {
+        send(c, 2, 0, &hello());
+        assert_eq!(recv(c).unwrap().0.response_to, 2);
+    }
+    assert_eq!(l.working_by_shard(), vec![2, 2], "each stays where it was placed");
+    assert_eq!(l.open_by_shard().iter().sum::<usize>(), 8);
+    drop((working, greeting));
+    l.stop();
+}
