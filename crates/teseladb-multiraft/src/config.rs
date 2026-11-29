@@ -76,10 +76,11 @@ pub struct CoreConfig {
     pub max_pending_proposals: usize,
     /// Whether a group with no other replica lets its log go of the data of the entries it
     /// applied (012 FR-043): nobody asks for them again, and the WAL keeps them for a restart.
-    /// Off unless asked for: a replica added to a group that shed is rebuilt by a snapshot,
-    /// whose restore leaves its node's clock at the end of the snapshot's millisecond, and
-    /// the proposals that follow in that millisecond are refused (the node's tests of ranges
-    /// that gain replicas).
+    /// A group whose state machine says it keeps them does
+    /// ([`crate::StateMachine::sheds_applied`]): with every group shedding, a node that joined
+    /// got the cluster's first group by a snapshot, whose restore leaves its clock at the end
+    /// of the snapshot's millisecond, and the proposals that followed in that millisecond were
+    /// refused.
     pub shed_applied: bool,
     /// Record what the simulator's Raft checker needs ([`crate::Observation`]).
     pub observe: bool,
@@ -101,7 +102,7 @@ impl CoreConfig {
             snapshot_entries: SNAPSHOT_ENTRIES,
             snapshot_age: SNAPSHOT_AGE,
             max_pending_proposals: MAX_PENDING_PROPOSALS,
-            shed_applied: false,
+            shed_applied: true,
             observe: false,
             instance: 0,
         }

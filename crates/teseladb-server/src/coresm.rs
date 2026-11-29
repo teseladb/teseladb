@@ -232,6 +232,13 @@ impl StateMachine for CoreSm {
         self.range().is_some_and(StateMachine::snapshots_at_freeze)
     }
 
+    // A range's entries are its documents, which its memtable holds too. Group 0 and the
+    // directory of the ranges keep theirs: they are few, and a node that joins takes them from
+    // the log, which is faster than a snapshot and leaves its clock where its entries say.
+    fn sheds_applied(&self) -> bool {
+        matches!(self, CoreSm::Range(_))
+    }
+
     fn snapshot_state_index(&self) -> u64 {
         match self {
             CoreSm::Group0(sm) => sm.snapshot_state_index(),

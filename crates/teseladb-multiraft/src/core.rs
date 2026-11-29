@@ -2337,12 +2337,16 @@ impl<S: StateMachine> MultiRaftCore<S> {
     ///
     /// Once the group has another replica nothing more is shed, and what was shed past its
     /// latest snapshot asks for a snapshot now: the new replica is below the log floor until
-    /// one past it is saved.
+    /// one past it is saved. A group whose state machine keeps its entries
+    /// ([`StateMachine::sheds_applied`]) sheds nothing.
     fn shed_applied(&mut self, g: GroupId) {
         if !self.cfg.shed_applied {
             return;
         }
         let grp = &self.groups[&g];
+        if !grp.sm.sheds_applied() {
+            return;
+        }
         let conf = grp.raw.conf();
         let alone = conf.voters.len() == 1 && conf.learners.is_empty();
         if !alone {

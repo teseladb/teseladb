@@ -18,9 +18,10 @@ const WRITE: usize = 1_000;
 /// No snapshot by count gets in the way: the log is never compacted here.
 const NEVER: u64 = 1 << 40;
 
-/// A state machine that counts what it applied.
+/// A state machine that counts what it applied, and says whether its group keeps its entries.
 struct Counted {
     applied: u64,
+    keeps: bool,
 }
 
 impl StateMachine for Counted {
@@ -48,6 +49,10 @@ impl StateMachine for Counted {
     fn applied_index(&self) -> u64 {
         self.applied
     }
+
+    fn sheds_applied(&self) -> bool {
+        !self.keeps
+    }
 }
 
 /// One core over a `MemDisk`, driven by hand.
@@ -59,12 +64,17 @@ struct Core {
 
 impl Core {
     fn open(shed_applied: bool, learners: Vec<NodeId>) -> Core {
+        Core::open_with(shed_applied, learners, false)
+    }
+
+    /// [`Core::open`], with a group whose state machine keeps its entries if `keeps`.
+    fn open_with(shed_applied: bool, learners: Vec<NodeId>, keeps: bool) -> Core {
         let mut disk = MemDisk::new();
         let (store, _) = CoreStore::recover(&StorageConfig::default(), 0, &mut disk).unwrap();
         let cfg = CoreConfig { snapshot_entries: NEVER, shed_applied, ..CoreConfig::new(ME, 0) };
         let mut core = MultiRaftCore::new(cfg, store, 7);
         let desc = GroupDesc { group: A, voters: vec![ME], learners };
-        core.create_group(desc, Counted { applied: 0 }).unwrap();
+        core.create_group(desc, Counted { applied: 0, keeps }).unwrap();
         let mut c = Core { core, disk, now: Nanos::ZERO };
         c.tick();
         c
@@ -118,6 +128,20 @@ fn a_group_with_no_other_replica_holds_no_data_of_what_it_applied() {
     assert_eq!(c.held(), 0, "{} bytes of applied entries in memory", c.held());
     // The next ones are written and applied as before.
     assert_eq!(c.write(), last + 1);
+}
+
+/// A group whose state machine keeps its entries sheds none (the cluster's first group, which a
+/// node that joins takes from the log): alone and with the setting on, its log holds them all.
+#[test]
+fn a_group_that_keeps_its_entries_holds_them_though_it_is_alone() {
+    let mut c = Core::open_with(true, Vec::new(), true);
+    let mut last = 0;
+    for _ in 0..20 {
+        last = c.write();
+    }
+    let log = c.core.store().group(A).unwrap();
+    assert_eq!((log.last_index(), log.shed_index()), (last, 0));
+    assert!(c.held() >= 20 * WRITE as u64, "{} bytes of entries in memory", c.held());
 }
 
 #[test]
