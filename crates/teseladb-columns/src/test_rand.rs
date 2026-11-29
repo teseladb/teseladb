@@ -36,6 +36,13 @@ impl StdRng {
         unit(&mut self.0) < probability
     }
 
+    /// A letter or a digit of ASCII, each as likely as another.
+    pub(crate) fn alphanumeric(&mut self) -> u8 {
+        const SYMBOLS: &[u8; 62] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        SYMBOLS[self.random_range(0..SYMBOLS.len())]
+    }
+
     /// A value of a range, each as likely as another.
     pub(crate) fn random_range<T, R: Bounds<T>>(&mut self, range: R) -> T {
         range.draw(&mut self.0)

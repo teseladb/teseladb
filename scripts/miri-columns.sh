@@ -30,7 +30,12 @@ STRETCHES=(
   "kinds|--lib -- array::kinds::"
   "builders|--lib -- array::builder::"
   "arrays|--lib -- array:: --skip array::kinds:: --skip array::builder::"
-  "rest|--lib -- --skip buffer:: --skip array::"
+  "filtered|--lib -- compute::select::coalesce::tests::test_coalesce"
+  "views|--lib -- compute::select::coalesce::tests::test_string_view"
+  "coalesce|--lib -- compute::select::coalesce:: --skip coalesce::tests::test_coalesce --skip coalesce::tests::test_string_view"
+  "filter|--lib -- compute::select::filter:: compute::select::take:: compute::select::zip::"
+  "select|--lib -- compute::select:: --skip select::coalesce:: --skip select::filter:: --skip select::take:: --skip select::zip::"
+  "rest|--lib -- --skip buffer:: --skip array:: --skip compute::select::"
   "outside|--test *"
   "examples|--doc"
 )

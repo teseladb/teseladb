@@ -5,6 +5,7 @@
 #![allow(unsafe_code)]
 pub mod array;
 pub mod buffer;
+pub mod compute;
 pub mod data;
 pub mod hash_table;
 pub mod num;
