@@ -707,6 +707,16 @@ pub use default_allocator::*;
 #[cfg(all(target_os = "linux", not(engine_default_allocator)))]
 pub use engine_allocator::*;
 
+/// Whether a shard's page array stays in the system's small pages while the rest of the shard's
+/// memory asks for huge ones (023 FR-058). It starts true; whoever starts the engine stores
+/// false before a shard's memory is mapped to leave the array in huge pages, for a diagnosis.
+///
+/// The array has a record for each page of the shard's memory, and only the records of the
+/// spans that are in use or head a free span are ever written: a few, far apart. In huge pages
+/// each of them keeps 2 MiB resident: a node of eight shards that did nothing held 448 MiB,
+/// and 118 without huge pages (002, `out/idle`, 29-11-2026).
+pub static PAGE_ARRAY_IN_SMALL_PAGES: AtomicBool = AtomicBool::new(true);
+
 /// Allocates a block for `layout` from the global allocator; allocation failure goes to
 /// [`std::alloc::handle_alloc_error`], as with `Box`.
 ///
@@ -1944,6 +1954,44 @@ mod engine_allocator {
             panic!("no mapping holds {at:p}");
         }
 
+        /// A mapping of `BYTES` that asks for huge pages, as a shard's memory does, and for
+        /// small ones again if `array` (what a page array is told), with one byte written
+        /// every 2 MiB: its resident kibibytes.
+        fn sparse_resident_kib(array: bool) -> usize {
+            let flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
+            // SAFETY: an anonymous mapping of its own, unmapped below.
+            let at =
+                unsafe { mmap(std::ptr::null_mut(), BYTES, PROT_READ | PROT_WRITE, flags, -1, 0) };
+            assert_ne!(at, MAP_FAILED);
+            // SAFETY: advisory call on the mapping just made.
+            unsafe { madvise(at, BYTES, MADV_HUGEPAGE) };
+            if array {
+                page_array_in_small_pages(at, BYTES);
+            }
+            for offset in (0..BYTES).step_by(2 << 20) {
+                // SAFETY: a byte inside the mapping.
+                unsafe { at.cast::<u8>().add(offset).write(1) };
+            }
+            let resident = resident_kib(at.cast());
+            // SAFETY: the mapping of this call, used by nothing else.
+            unsafe { munmap(at, BYTES) };
+            resident
+        }
+
+        #[test]
+        fn a_page_array_written_here_and_there_keeps_only_those_pages_resident() {
+            // Where the system gives no huge pages there is nothing to tell apart.
+            let huge = sparse_resident_kib(false);
+            if huge < (BYTES >> 10) / 4 {
+                return;
+            }
+            let small = sparse_resident_kib(true);
+            assert!(
+                small < 1 << 10,
+                "{small} KiB resident for 16 bytes written ({huge} in huge pages)"
+            );
+        }
+
         #[test]
         fn the_records_of_pages_never_used_are_not_written_into_a_new_page_array() {
             let records = BYTES / size_of::<Page>();
@@ -3177,6 +3225,10 @@ mod engine_allocator {
             if new_page_array.is_null() {
                 return Err(make_exception_ptr(crate::engine::core::future::BadAlloc));
             }
+            // The whole span of the array, which is the power of two above its pages, before
+            // any of it is written: a page already given huge stays huge.
+            let new_array_bytes = (new_page_array_pages as usize).next_power_of_two() * PAGE_SIZE;
+            page_array_in_small_pages(new_page_array.cast(), new_array_bytes);
             // SAFETY: the new array has room for new_pages + 1 entries; the old one holds nr_pages.
             unsafe {
                 copy_page_records(self.pages, new_page_array, self.nr_pages as usize);
@@ -3199,6 +3251,12 @@ mod engine_allocator {
                 old_pages_size -= PAGE_SIZE;
             }
             if old_pages_size != 0 {
+                // What held the old array is memory as any other from now on.
+                maybe_enable_transparent_hugepages(
+                    // SAFETY: the old array's pages, inside the shard's memory.
+                    unsafe { self.memory.add(old_pages_start * PAGE_SIZE) }.cast(),
+                    old_pages_size,
+                );
                 self.free_span_unaligned(
                     old_pages_start as u32,
                     (old_pages_size / PAGE_SIZE) as u32,
@@ -3531,6 +3589,16 @@ mod engine_allocator {
         if USE_TRANSPARENT_HUGEPAGES.load(Ordering::Relaxed) {
             // SAFETY: advisory call on memory mapped by the allocator.
             unsafe { madvise(addr, len, MADV_HUGEPAGE) };
+        }
+    }
+
+    /// Asks the system to back the `len` bytes of a page array at `addr` with small pages, where
+    /// the shard's memory asks for huge ones ([`PAGE_ARRAY_IN_SMALL_PAGES`]).
+    fn page_array_in_small_pages(addr: *mut c_void, len: usize) {
+        let small = PAGE_ARRAY_IN_SMALL_PAGES.load(Ordering::Relaxed);
+        if small && USE_TRANSPARENT_HUGEPAGES.load(Ordering::Relaxed) {
+            // SAFETY: advisory call on memory mapped by the allocator.
+            unsafe { madvise(addr, len, MADV_NOHUGEPAGE) };
         }
     }
 
