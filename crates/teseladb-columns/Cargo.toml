@@ -1,0 +1,17 @@
+[package]
+name = "teseladb-columns"
+version = "0.1.0"
+description = "Columns in memory: buffers, arrays, the row format and the kernels that compute over them."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+# Brought code keeps the licence it came with (NOTICE, LICENSE-APACHE).
+license = "Apache-2.0"
+
+[lints]
+workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+teseladb-types.workspace = true

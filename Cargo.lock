@@ -79,6 +79,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "teseladb-columns"
+version = "0.1.0"
+dependencies = [
+ "teseladb-types",
+]
+
+[[package]]
 name = "teseladb-compress"
 version = "0.1.0"
 dependencies = [

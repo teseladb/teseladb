@@ -1,0 +1,11 @@
+//! Columns in memory: buffers, arrays, the row format and the kernels that compute over them (025 FR-010).
+//!
+//! A system crate, as the engine is (D-176): its buffers and kernels need `unsafe`, each block says why it is sound
+//! and Miri runs its tests in the gates.
+#![allow(unsafe_code)]
+pub mod buffer;
+pub mod num;
+pub mod schema;
+
+#[cfg(test)]
+pub(crate) mod test_rand;

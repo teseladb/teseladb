@@ -1,0 +1,12 @@
+TeselaDB columns
+
+This crate contains software derived from Apache Arrow arrow-rs
+(https://github.com/apache/arrow-rs), version 60.1.0, commit
+b391e5af7dff9f6909af45c01f7dddb68ba08c0f, licensed under the Apache License, Version 2.0 (see
+LICENSE-APACHE).
+
+The derived files have been modified: the crates of the original are modules of this one; a
+buffer is shared within one thread, counted without an atomic counter, and cannot be sent to
+another; the conversions to and from the byte containers, the half-precision floats and the
+integers without a limit of digits of other crates were removed, and the numeric traits are the
+crate's own.

@@ -142,6 +142,11 @@ miri_arch() { # [target]
 }
 gate "1. Miri on the arch modules of hash, crypto and BSON (host)" miri_arch
 gate "1. Miri on the arch modules of hash, crypto and BSON (x86_64)" miri_arch x86_64-unknown-linux-gnu
+# The columns of the native SQL (025 FR-010): a system crate, whose buffers and kernels are unsafe code. Its
+# tests that take too long interpreted say so themselves (`cfg_attr(miri, ignore)`). The tests of the oracle of
+# the 256-bit integer, which is safe code that only the tests use, run with the rest of the crate's in gate 2.
+gate "1. Miri on the columns of the SQL" env MIRIFLAGS=-Zmiri-disable-isolation \
+  "${MIRI_TEST[@]}" -q -p teseladb-columns -- --skip bigint::oracle::
 gate "2. tests of check-deps" scripts/tests/check_deps_test.sh
 gate "2. tests of check-sql-import" scripts/tests/check_sql_import_test.sh
 gate "2. tests of fetch-pinned" scripts/tests/fetch_pinned_test.sh
