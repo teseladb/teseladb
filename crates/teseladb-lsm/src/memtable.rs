@@ -72,6 +72,19 @@ pub(crate) struct Slot {
     /// resolves ([`Memtable::insert_over`]): a flush keeps it in its file whatever its value
     /// (FR-047).
     pub(crate) over: bool,
+    /// Whether a read in key order goes past it without standing at it (FR-049): it only serves
+    /// the history and came by a direct write. Said when it is written, so the cursor that
+    /// passes it reads neither its key nor its value (FR-038).
+    pub(crate) passes: bool,
+}
+
+impl Slot {
+    /// The version of kind `kind` and stored value `value` written under logical key `key`,
+    /// over one an older source may hold at its key and mark when `over`.
+    pub(crate) fn new(key: &[u8], kind: Kind, value: &[u8], over: bool) -> Slot {
+        let passes = !over && crate::serves_history(key, kind, value);
+        Slot { kind, value: Bytes::copy_from_slice(value), over, passes }
+    }
 }
 
 /// A place among the versions of a memtable ([`Memtable::place`]), which is the only memtable
@@ -256,7 +269,7 @@ impl Memtable {
         kind: Kind,
         value: &[u8],
     ) {
-        let slot = Slot { kind, value: Bytes::copy_from_slice(value), over: false };
+        let slot = Slot::new(key, kind, value, false);
         self.place_slot(range, index, entry::internal_key(key, ts), slot);
     }
 
@@ -271,7 +284,7 @@ impl Memtable {
         kind: Kind,
         value: &[u8],
     ) {
-        let slot = Slot { kind, value: Bytes::copy_from_slice(value), over: true };
+        let slot = Slot::new(key, kind, value, true);
         self.place_slot(range, index, entry::internal_key(key, ts), slot);
     }
 
@@ -390,9 +403,10 @@ impl Memtable {
         self.versions.step(&mut place.0);
     }
 
-    /// The version `place` stands at: its internal key and its slot.
+    /// The version `place` stands at: its internal key and the slot it had when the place got
+    /// to it, which a version written again at its mark since does not change ([`Art::held`]).
     pub(crate) fn at(&self, place: &MemPlace) -> Option<(&[u8], &Slot)> {
-        self.versions.at(&place.0).map(|e| (e.key(), e.value()))
+        self.versions.held(&place.0)
     }
 
     /// The version after the one at `key`.
@@ -438,6 +452,41 @@ mod tests {
             at = m.next_after(pos, &key);
         }
         out
+    }
+
+    #[test]
+    fn a_version_says_when_written_whether_a_read_in_key_order_passes_it() {
+        let m = Memtable::default();
+        let (doc, history) = ([crate::DOCUMENT_VALUE, 9], [crate::HISTORY_VALUE, 9]);
+        m.insert(GroupId(1), 1, b"a", ts(1), Kind::Put, &doc);
+        m.insert(GroupId(1), 2, b"b", ts(1), Kind::Put, &history);
+        m.insert(GroupId(1), 3, b"c", ts(1), Kind::Delete, &[]);
+        // One written over an intent's mark may hide that intent in an older source.
+        m.insert_over(GroupId(1), 4, b"d", ts(1), Kind::Put, &history);
+        // Under the keys of raw bytes the first byte of a value is not its type.
+        m.insert(GroupId(1), 5, &[crate::RAW_KEYS, 1], ts(1), Kind::Put, &history);
+        let mut place = MemPlace::default();
+        m.place(&entry::first_version(b""), &mut place);
+        let mut passes = Vec::new();
+        while let Some((k, s)) = m.at(&place) {
+            passes.push((entry::logical(k).to_vec(), s.passes));
+            m.step(&mut place);
+        }
+        let raw = vec![crate::RAW_KEYS, 1];
+        let want: Vec<(Vec<u8>, bool)> = vec![
+            (raw, false),
+            (b"a".to_vec(), false),
+            (b"b".to_vec(), true),
+            (b"c".to_vec(), false),
+            (b"d".to_vec(), false),
+        ];
+        assert_eq!(passes, want);
+        // The place holds the slot it found: one written again at its mark is the next read's.
+        m.place(&entry::first_version(b"b"), &mut place);
+        m.insert(GroupId(1), 6, b"b", ts(1), Kind::Put, &doc);
+        assert!(m.at(&place).is_some_and(|(_, s)| s.passes && s.value[..] == history));
+        m.place(&entry::first_version(b"b"), &mut place);
+        assert!(m.at(&place).is_some_and(|(_, s)| !s.passes && s.value[..] == doc));
     }
 
     #[test]
@@ -566,10 +615,7 @@ mod tests {
                 };
                 let (logical, ts) = entry::split(&k);
                 m.insert(GroupId(1), step, logical, ts, kind, &value);
-                list.insert(
-                    k.clone(),
-                    Slot { kind, value: Bytes::copy_from_slice(&value), over: false },
-                );
+                list.insert(k.clone(), Slot::new(logical, kind, &value, false));
                 let probe = random_probe(&mut rng);
                 let ours = m.seek(&probe).map(|(_, k, s)| (k.to_vec(), s.kind));
                 let theirs = list.seek(&probe).map(|e| (e.key().to_vec(), e.value().kind));
