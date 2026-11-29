@@ -138,10 +138,22 @@ fn names_any(v: &Value, ops: &[&str]) -> bool {
     }
 }
 
-/// The stored document `bytes`.
-fn document(bytes: &[u8]) -> Option<Document> {
+/// The stored document `bytes`: whole, or with `fields` its fields named in them alone, in the
+/// document's order, which is all a program that reads those top-level fields and nothing else
+/// sees of it ([`Program::columns`], 010 FR-027). The rest of the document is then neither
+/// copied nor read.
+fn document(bytes: &[u8], fields: Option<&[String]>) -> Option<Document> {
     let bson = teseladb_keys::stored::bson(bytes).ok()?;
-    Document::from_stored(bson.to_vec()).ok()
+    let Some(fields) = fields else {
+        return Document::from_stored(bson.to_vec()).ok();
+    };
+    let mut made = Document::new();
+    for (name, value, _) in RawDoc::from_stored(bson).ok()?.elements() {
+        if fields.iter().any(|f| f == name) {
+            made.push(name.to_owned(), Value::from(value));
+        }
+    }
+    Some(made)
 }
 
 impl Program {
@@ -183,8 +195,12 @@ impl Program {
     /// otherwise each of its documents is made again from the fields the program reads.
     pub fn run_inputs(&self, inputs: &[Input<'_>]) -> Option<PartialGroups> {
         let columnar = inputs.iter().any(|i| matches!(i, Input::Columns(_)));
+        // The fields the program reads, when it reads nothing else: what a stored document is
+        // made with, and what a column block must hold.
+        let read = self.columns();
+        let fields = read.as_deref();
         let want = match columnar {
-            true => self.columns()?,
+            true => read.clone()?,
             false => Vec::new(),
         };
         let spec = self.group.to_bytes().ok()?;
@@ -195,8 +211,8 @@ impl Program {
             let mut fed: Vec<Fed<'_>> = Vec::new();
             for input in inputs {
                 match (input, fed.last_mut()) {
-                    (Input::Row(b), Some(Fed::Docs(docs))) => docs.push(document(b)?),
-                    (Input::Row(b), _) => fed.push(Fed::Docs(vec![document(b)?])),
+                    (Input::Row(b), Some(Fed::Docs(docs))) => docs.push(document(b, fields)?),
+                    (Input::Row(b), _) => fed.push(Fed::Docs(vec![document(b, fields)?])),
                     (Input::Columns(view), _) => fed.push(Fed::Columns(view.clone())),
                 }
             }
@@ -205,7 +221,7 @@ impl Program {
         // Stored documents only: the filter runs on their bytes first and only the documents it
         // keeps are made (010 FR-027); they go through the `$match`es as before.
         let prefiltered = match columnar {
-            false => Some(self.matching_rows(inputs)?),
+            false => Some(self.matching_rows(inputs, fields)?),
             true => None,
         };
         if let Some(docs) = prefiltered {
@@ -215,7 +231,7 @@ impl Program {
         let mut docs = Vec::with_capacity(inputs.len());
         for input in inputs {
             match input {
-                Input::Row(b) => docs.push(document(b)?),
+                Input::Row(b) => docs.push(document(b, fields)?),
                 Input::Columns(view) => docs.extend(super::group::documents_of(view, &want)),
             }
         }
@@ -266,7 +282,11 @@ impl Program {
     /// FR-028, FR-031) with the environment of a core, no collation and no extensions. `None`
     /// when a document does not read or the filter fails; the coordinator then runs the pipeline
     /// over the whole input, which gives that error.
-    fn matching_rows(&self, inputs: &[Input<'_>]) -> Option<Vec<Document>> {
+    fn matching_rows(
+        &self,
+        inputs: &[Input<'_>],
+        fields: Option<&[String]>,
+    ) -> Option<Vec<Document>> {
         let filter = self.filter()?;
         let ctx = teseladb_mql::MatchContext { collation: None, ext: &NoExtensions, vars: None };
         let rows: Vec<&[u8]> = inputs
@@ -285,7 +305,7 @@ impl Program {
             let kept = filter.matches_batch(&stored, &ctx).ok()?;
             for (lane, b) in batch.iter().enumerate() {
                 if (kept >> lane) & 1 == 1 {
-                    docs.push(document(b)?);
+                    docs.push(document(b, fields)?);
                 }
             }
         }
