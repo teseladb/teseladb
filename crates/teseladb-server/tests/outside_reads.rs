@@ -139,7 +139,9 @@ fn find_sorted(c: &mut Client, filter: Document, limit: i32, way: i32) -> Vec<Va
 #[test]
 fn scans_by_id_are_served_without_the_core_also_from_the_files() {
     let dir = Dir::new("scans");
-    let lsm = LsmConfig { memtable_bytes: MEMTABLE, ..LsmConfig::default() };
+    // No block a flush wrote stays in the cache: every block a scan asks for first comes from
+    // the files, whatever the flushes and the scans do first (the test counts those reads).
+    let lsm = LsmConfig { memtable_bytes: MEMTABLE, keep_written: false, ..LsmConfig::default() };
     let cfg = NodeConfig { data_dir: Some(dir.0.clone()), lsm, ..config(Vec::new()) };
     let path = dir.0.clone();
     let lock = lock_dir(&dir.0).expect("locks the directory");
