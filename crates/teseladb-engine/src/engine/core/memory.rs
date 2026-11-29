@@ -1860,8 +1860,12 @@ mod engine_allocator {
         _u: [ManuallyDrop<SmallPool>; NR_SMALL_POOLS],
     }
 
-    /// Number of small size classes.
-    pub const NR_SMALL_POOLS: usize = SmallPool::size_to_idx(4 * PAGE_SIZE as u32) as usize + 1;
+    /// Number of small size classes: up to three pages. An object of more than three pages
+    /// takes the pages it needs ([`CpuPages::allocate_large_exact`]). There were two classes
+    /// more, of 14 and 16 KiB: at the middle of a node's load the pool of 16 KiB of a shard
+    /// held 73 MiB for 44 in use, its objects four to a span that goes back only when all
+    /// four are free (002, pass `d38f`). In pages, each goes back when it is freed.
+    pub const NR_SMALL_POOLS: usize = SmallPool::size_to_idx(3 * PAGE_SIZE as u32) as usize + 1;
 
     impl<const SAMPLED: bool> Default for SmallPoolArray<SAMPLED> {
         fn default() -> Self {
@@ -2005,7 +2009,7 @@ mod engine_allocator {
                 SmallPool::idx_to_size(NR_SMALL_POOLS as u32 - 1) as usize,
                 MAX_SMALL_ALLOCATION
             );
-            assert_eq!(MAX_SMALL_ALLOCATION, 4 * PAGE_SIZE);
+            assert_eq!(MAX_SMALL_ALLOCATION, 3 * PAGE_SIZE);
         }
 
         #[test]
@@ -2056,8 +2060,8 @@ mod engine_allocator {
         }
     }
 
-    /// The largest size served by the small pools (16 KiB, four pages); larger requests take
-    /// whole spans.
+    /// The largest size served by the small pools (12 KiB, three pages); larger requests take
+    /// the pages they need.
     pub const MAX_SMALL_ALLOCATION: usize =
         SmallPool::idx_to_size(NR_SMALL_POOLS as u32 - 1) as usize;
 
