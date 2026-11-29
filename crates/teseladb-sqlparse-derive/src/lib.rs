@@ -6,11 +6,55 @@
 //! it and `post_visit_x` after it.
 //!
 //! The macro reads the definition of the type from the compiler's tokens and writes the implementation as text.
-//! It needs nothing but the compiler's own macro library.
+//! It needs nothing but the compiler's own macro library, and that only to take the tokens and to give back the
+//! code: what reads a definition and writes its implementation works on a token type of its own, [`Tree`], so that
+//! its tests run outside the compiler too.
 
 #![forbid(unsafe_code)]
 
 use proc_macro::{Delimiter, Spacing, TokenStream, TokenTree};
+
+/// What encloses a group of tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Enclosure {
+    Parenthesis,
+    Brace,
+    /// Square brackets, or the invisible group a macro leaves around what it was given.
+    Other,
+}
+
+/// A token of a definition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Tree {
+    Ident(String),
+    /// A punctuation character, and whether the next one is joined to it (as the `-` of `->`).
+    Punct(char, bool),
+    /// A literal, as it is written.
+    Literal(String),
+    Group(Enclosure, Vec<Tree>),
+}
+
+/// The compiler's tokens as the macro's own.
+fn lower(stream: TokenStream) -> Vec<Tree> {
+    stream
+        .into_iter()
+        .map(|token| match token {
+            TokenTree::Ident(ident) => Tree::Ident(ident.to_string()),
+            TokenTree::Punct(punct) => {
+                Tree::Punct(punct.as_char(), punct.spacing() == Spacing::Joint)
+            }
+            TokenTree::Literal(literal) => Tree::Literal(literal.to_string()),
+            TokenTree::Group(group) => {
+                let enclosure = match group.delimiter() {
+                    Delimiter::Parenthesis => Enclosure::Parenthesis,
+                    Delimiter::Brace => Enclosure::Brace,
+                    Delimiter::Bracket | Delimiter::None => Enclosure::Other,
+                };
+                Tree::Group(enclosure, lower(group.stream()))
+            }
+        })
+        .collect()
+}
 
 /// Which of the two traversals an implementation is for.
 #[derive(Clone, Copy)]
@@ -31,28 +75,25 @@ const TRAITS: &str = "teseladb_sqlparse::ast";
 /// Derives the read-only traversal of a node of the syntax tree.
 #[proc_macro_derive(Visit, attributes(visit))]
 pub fn derive_visit(input: TokenStream) -> TokenStream {
-    expand(input, SHARED)
+    written(lower(input), SHARED).parse().unwrap_or_default()
 }
 
 /// Derives the traversal of a node of the syntax tree that may change it.
 #[proc_macro_derive(VisitMut, attributes(visit))]
 pub fn derive_visit_mut(input: TokenStream) -> TokenStream {
-    expand(input, MUTABLE)
+    written(lower(input), MUTABLE).parse().unwrap_or_default()
 }
 
-fn expand(input: TokenStream, traversal: Traversal) -> TokenStream {
-    let written = match Item::read(input) {
+/// The code the derive gives back for a definition: its implementation, or the error that says what is wrong.
+fn written(definition: Vec<Tree>, traversal: Traversal) -> String {
+    match Item::read(definition) {
         Ok(item) => item.implementation(traversal),
         Err(message) => format!("compile_error!({message:?});"),
-    };
-    written.parse().unwrap_or_else(|_| {
-        "compile_error!(\"the derive of the traversal wrote code that does not parse\");"
-            .parse()
-            .unwrap_or_default()
-    })
+    }
 }
 
 /// A field of a struct or of a variant.
+#[derive(Debug, PartialEq, Eq)]
 struct Field {
     /// Its name; a field of a tuple has none.
     name: Option<String>,
@@ -63,6 +104,7 @@ struct Field {
 }
 
 /// The fields of a struct or of a variant.
+#[derive(Debug, PartialEq, Eq)]
 enum Fields {
     Named(Vec<Field>),
     Unnamed(Vec<Field>),
@@ -70,12 +112,14 @@ enum Fields {
 }
 
 /// What a type holds.
+#[derive(Debug, PartialEq, Eq)]
 enum Body {
     Struct(Fields),
     Enum(Vec<(String, Fields)>),
 }
 
 /// The definition of a type, as far as the traversal needs it.
+#[derive(Debug, PartialEq, Eq)]
 struct Item {
     name: String,
     /// The hook of the type's own `visit(with = ...)` attribute.
@@ -89,28 +133,26 @@ struct Item {
 
 /// The tokens of a definition, read one after another.
 struct Tokens {
-    rest: std::iter::Peekable<proc_macro::token_stream::IntoIter>,
+    rest: std::iter::Peekable<std::vec::IntoIter<Tree>>,
 }
 
 impl Tokens {
-    fn new(stream: TokenStream) -> Tokens {
-        Tokens { rest: stream.into_iter().peekable() }
+    fn new(trees: Vec<Tree>) -> Tokens {
+        Tokens { rest: trees.into_iter().peekable() }
     }
 
     fn is_punct(&mut self, wanted: char) -> bool {
-        matches!(self.rest.peek(), Some(TokenTree::Punct(p)) if p.as_char() == wanted)
+        matches!(self.rest.peek(), Some(Tree::Punct(punct, _)) if *punct == wanted)
     }
 
     fn is_ident(&mut self, wanted: &str) -> bool {
-        matches!(self.rest.peek(), Some(TokenTree::Ident(i)) if i.to_string() == wanted)
+        matches!(self.rest.peek(), Some(Tree::Ident(ident)) if ident == wanted)
     }
 
     fn ident(&mut self, what: &str) -> Result<String, String> {
         match self.rest.next() {
-            Some(TokenTree::Ident(ident)) => Ok(ident.to_string()),
-            other => {
-                Err(format!("the derive of the traversal expected {what} and found {other:?}"))
-            }
+            Some(Tree::Ident(ident)) => Ok(ident),
+            _ => Err(format!("the derive of the traversal expected {what}")),
         }
     }
 
@@ -119,37 +161,16 @@ impl Tokens {
         let mut hook = None;
         while self.is_punct('#') {
             self.rest.next();
-            let Some(TokenTree::Group(attribute)) = self.rest.next() else {
+            let Some(Tree::Group(_, attribute)) = self.rest.next() else {
                 return Err(
                     "the derive of the traversal found a `#` without its attribute".to_string()
                 );
             };
-            let mut inside = attribute.stream().into_iter();
-            if !matches!(inside.next(), Some(TokenTree::Ident(i)) if i.to_string() == "visit") {
+            let mut inside = attribute.into_iter();
+            if !matches!(inside.next(), Some(Tree::Ident(name)) if name == "visit") {
                 continue;
             }
-            let Some(TokenTree::Group(arguments)) = inside.next() else {
-                return Err("`visit` takes `with = \"...\"` in parentheses".to_string());
-            };
-            let parts: Vec<TokenTree> = arguments.stream().into_iter().collect();
-            match parts.as_slice() {
-                [TokenTree::Ident(key), TokenTree::Punct(equals), TokenTree::Literal(value)]
-                    if key.to_string() == "with" && equals.as_char() == '=' =>
-                {
-                    let text = value.to_string();
-                    let name = text.strip_prefix('"').and_then(|t| t.strip_suffix('"'));
-                    let name = name.filter(|n| {
-                        !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                    });
-                    hook = Some(
-                        name.ok_or(
-                            "the hook of `visit(with = ...)` is the name of a method, in quotes",
-                        )?
-                        .to_string(),
-                    );
-                }
-                _ => return Err("`visit` takes `with = \"...\"` and nothing else".to_string()),
-            }
+            hook = Some(hook_of(inside.next())?);
         }
         Ok(hook)
     }
@@ -158,8 +179,7 @@ impl Tokens {
     fn visibility(&mut self) {
         if self.is_ident("pub") {
             self.rest.next();
-            if matches!(self.rest.peek(), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis)
-            {
+            if matches!(self.rest.peek(), Some(Tree::Group(Enclosure::Parenthesis, _))) {
                 self.rest.next();
             }
         }
@@ -172,11 +192,7 @@ impl Tokens {
             return Ok((lifetimes, types));
         }
         self.rest.next();
-        loop {
-            if self.is_punct('>') {
-                self.rest.next();
-                return Ok((lifetimes, types));
-            }
+        while !self.is_punct('>') {
             if self.is_punct('\'') {
                 self.rest.next();
                 lifetimes.push(format!("'{}", self.ident("the name of a lifetime")?));
@@ -198,16 +214,37 @@ impl Tokens {
                 );
             }
         }
+        self.rest.next();
+        Ok((lifetimes, types))
     }
 }
 
+/// The hook named by the arguments of a `visit` attribute, which are `(with = "name")`.
+fn hook_of(arguments: Option<Tree>) -> Result<String, String> {
+    let Some(Tree::Group(_, arguments)) = arguments else {
+        return Err("`visit` takes `with = \"...\"` in parentheses".to_string());
+    };
+    let [Tree::Ident(key), Tree::Punct('=', _), Tree::Literal(text)] = arguments.as_slice() else {
+        return Err("`visit` takes `with = \"...\"` and nothing else".to_string());
+    };
+    let name = text.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')).unwrap_or_default();
+    let is_a_name = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if key != "with" || !is_a_name {
+        return Err(
+            "`visit` takes `with = \"...\"`, the name of a method of the visitor in quotes"
+                .to_string(),
+        );
+    }
+    Ok(name.to_string())
+}
+
 /// Splits the tokens between braces or parentheses at the commas outside angle brackets.
-fn split_at_commas(stream: TokenStream) -> Vec<Vec<TokenTree>> {
+fn split_at_commas(trees: Vec<Tree>) -> Vec<Vec<Tree>> {
     let (mut parts, mut part, mut depth, mut after_dash) = (Vec::new(), Vec::new(), 0usize, false);
-    for token in stream {
+    for token in trees {
         let mut dash = false;
-        if let TokenTree::Punct(punct) = &token {
-            match punct.as_char() {
+        if let Tree::Punct(punct, joint) = &token {
+            match punct {
                 '<' => depth += 1,
                 // The `>` of `->` closes nothing.
                 '>' if !after_dash => depth = depth.saturating_sub(1),
@@ -216,7 +253,7 @@ fn split_at_commas(stream: TokenStream) -> Vec<Vec<TokenTree>> {
                     after_dash = false;
                     continue;
                 }
-                '-' => dash = punct.spacing() == Spacing::Joint,
+                '-' => dash = *joint,
                 _ => {}
             }
         }
@@ -230,21 +267,18 @@ fn split_at_commas(stream: TokenStream) -> Vec<Vec<TokenTree>> {
 }
 
 /// Whether the tokens of a type are `Option<T>`, however the path to `Option` is written.
-fn is_option(tokens: &[TokenTree]) -> bool {
-    let Some(open) =
-        tokens.iter().position(|t| matches!(t, TokenTree::Punct(p) if p.as_char() == '<'))
-    else {
+fn is_option(tokens: &[Tree]) -> bool {
+    let Some(open) = tokens.iter().position(|token| matches!(token, Tree::Punct('<', _))) else {
         return false;
     };
     let named_option =
-        open > 0 && matches!(&tokens[open - 1], TokenTree::Ident(i) if i.to_string() == "Option");
-    let arguments: TokenStream =
-        tokens[open + 1..tokens.len().saturating_sub(1)].iter().cloned().collect();
+        open > 0 && matches!(&tokens[open - 1], Tree::Ident(name) if name == "Option");
+    let arguments = tokens[open + 1..tokens.len().saturating_sub(1)].to_vec();
     named_option && split_at_commas(arguments).len() == 1
 }
 
-fn field(tokens: Vec<TokenTree>, named: bool) -> Result<Field, String> {
-    let mut tokens = Tokens::new(tokens.into_iter().collect());
+fn field(tokens: Vec<Tree>, named: bool) -> Result<Field, String> {
+    let mut tokens = Tokens::new(tokens);
     let hook = tokens.attributes()?;
     tokens.visibility();
     let name = if named {
@@ -257,24 +291,22 @@ fn field(tokens: Vec<TokenTree>, named: bool) -> Result<Field, String> {
     } else {
         None
     };
-    let kind: Vec<TokenTree> = tokens.rest.collect();
+    let kind: Vec<Tree> = tokens.rest.collect();
     Ok(Field { name, hook, optional: is_option(&kind) })
 }
 
-fn fields(stream: TokenStream, named: bool) -> Result<Vec<Field>, String> {
-    split_at_commas(stream).into_iter().map(|tokens| field(tokens, named)).collect()
+fn fields(trees: Vec<Tree>, named: bool) -> Result<Vec<Field>, String> {
+    split_at_commas(trees).into_iter().map(|tokens| field(tokens, named)).collect()
 }
 
-fn variant(tokens: Vec<TokenTree>) -> Result<(String, Fields), String> {
-    let mut tokens = Tokens::new(tokens.into_iter().collect());
+fn variant(tokens: Vec<Tree>) -> Result<(String, Fields), String> {
+    let mut tokens = Tokens::new(tokens);
     tokens.attributes()?;
     let name = tokens.ident("the name of a variant")?;
     let held = match tokens.rest.next() {
-        Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Brace => {
-            Fields::Named(fields(group.stream(), true)?)
-        }
-        Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Parenthesis => {
-            Fields::Unnamed(fields(group.stream(), false)?)
+        Some(Tree::Group(Enclosure::Brace, inside)) => Fields::Named(fields(inside, true)?),
+        Some(Tree::Group(Enclosure::Parenthesis, inside)) => {
+            Fields::Unnamed(fields(inside, false)?)
         }
         // A variant alone, or with its number after `=`.
         _ => Fields::Unit,
@@ -283,8 +315,8 @@ fn variant(tokens: Vec<TokenTree>) -> Result<(String, Fields), String> {
 }
 
 impl Item {
-    fn read(input: TokenStream) -> Result<Item, String> {
-        let mut tokens = Tokens::new(input);
+    fn read(definition: Vec<Tree>) -> Result<Item, String> {
+        let mut tokens = Tokens::new(definition);
         let hook = tokens.attributes()?;
         tokens.visibility();
         let kind = tokens.ident("`struct` or `enum`")?;
@@ -294,25 +326,16 @@ impl Item {
             return Err("the derive of the traversal does not take a `where` clause".to_string());
         }
         let body = match (kind.as_str(), tokens.rest.next()) {
-            ("struct", Some(TokenTree::Group(group))) if group.delimiter() == Delimiter::Brace => {
-                Body::Struct(Fields::Named(fields(group.stream(), true)?))
+            ("struct", Some(Tree::Group(Enclosure::Brace, inside))) => {
+                Body::Struct(Fields::Named(fields(inside, true)?))
             }
-            ("struct", Some(TokenTree::Group(group)))
-                if group.delimiter() == Delimiter::Parenthesis =>
-            {
-                Body::Struct(Fields::Unnamed(fields(group.stream(), false)?))
+            ("struct", Some(Tree::Group(Enclosure::Parenthesis, inside))) => {
+                Body::Struct(Fields::Unnamed(fields(inside, false)?))
             }
-            ("struct", Some(TokenTree::Punct(end))) if end.as_char() == ';' => {
-                Body::Struct(Fields::Unit)
-            }
-            ("enum", Some(TokenTree::Group(group))) if group.delimiter() == Delimiter::Brace => {
-                Body::Enum(
-                    split_at_commas(group.stream())
-                        .into_iter()
-                        .map(variant)
-                        .collect::<Result<_, _>>()?,
-                )
-            }
+            ("struct", Some(Tree::Punct(';', _))) => Body::Struct(Fields::Unit),
+            ("enum", Some(Tree::Group(Enclosure::Brace, inside))) => Body::Enum(
+                split_at_commas(inside).into_iter().map(variant).collect::<Result<_, _>>()?,
+            ),
             _ => return Err("the traversal is derived for a struct or an enum".to_string()),
         };
         Ok(Item { name, hook, lifetimes, types, body })
@@ -404,5 +427,227 @@ fn of_variant(name: &str, held: &Fields, traversal: Traversal) -> String {
             format!("Self::{name}({}) => {{ {} }}", names.join(", "), visits(&names, fields))
         }
         Fields::Unit => format!("Self::{name} => {{}}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The tokens of a text, as the compiler would give them: enough of a lexer for the definitions of the tests.
+    fn trees(text: &str) -> Vec<Tree> {
+        fn read(
+            chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+            closing: Option<char>,
+        ) -> Vec<Tree> {
+            let mut out = Vec::new();
+            while let Some(c) = chars.next() {
+                if Some(c) == closing {
+                    break;
+                }
+                let tree = match c {
+                    _ if c.is_whitespace() => continue,
+                    '(' => Tree::Group(Enclosure::Parenthesis, read(chars, Some(')'))),
+                    '{' => Tree::Group(Enclosure::Brace, read(chars, Some('}'))),
+                    '[' => Tree::Group(Enclosure::Other, read(chars, Some(']'))),
+                    '"' => {
+                        let inside: String = chars.by_ref().take_while(|c| *c != '"').collect();
+                        Tree::Literal(format!("\"{inside}\""))
+                    }
+                    _ if c.is_alphanumeric() || c == '_' => {
+                        let mut word = String::from(c);
+                        while let Some(next) = chars.next_if(|n| n.is_alphanumeric() || *n == '_') {
+                            word.push(next);
+                        }
+                        if c.is_ascii_digit() { Tree::Literal(word) } else { Tree::Ident(word) }
+                    }
+                    _ => Tree::Punct(
+                        c,
+                        chars.peek().is_some_and(|n| "->=:'".contains(*n) && !n.is_whitespace()),
+                    ),
+                };
+                out.push(tree);
+            }
+            out
+        }
+        read(&mut text.chars().peekable(), None)
+    }
+
+    fn read(text: &str) -> Result<Item, String> {
+        Item::read(trees(text))
+    }
+
+    /// The code written for a definition, with one space where it has several.
+    fn code(text: &str, traversal: Traversal) -> String {
+        written(trees(text), traversal).split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    fn named(name: &str, hook: Option<&str>, optional: bool) -> Field {
+        Field { name: Some(name.to_string()), hook: hook.map(str::to_string), optional }
+    }
+
+    fn unnamed(hook: Option<&str>, optional: bool) -> Field {
+        Field { name: None, hook: hook.map(str::to_string), optional }
+    }
+
+    #[test]
+    fn a_struct_is_read_with_its_fields_their_hooks_and_which_are_options() {
+        let item = read(
+            "#[derive(Debug)] #[doc = \"a table\"] pub(crate) struct Table { \
+               #[visit(with = \"visit_relation\")] pub name: ObjectName, \
+               #[visit(with = \"visit_relation\")] like: Option<ObjectName>, \
+               pub map: HashMap<String, Vec<u8>>, each: Option<Box<dyn Fn(u8) -> Option<u8>>>, \
+               pub(super) path: core::option::Option<Vec<T>>, pair: Option<A, B> }",
+        );
+        let expected = Item {
+            name: "Table".to_string(),
+            hook: None,
+            lifetimes: vec![],
+            types: vec![],
+            body: Body::Struct(Fields::Named(vec![
+                named("name", Some("visit_relation"), false),
+                named("like", Some("visit_relation"), true),
+                named("map", None, false),
+                named("each", None, true),
+                named("path", None, true),
+                named("pair", None, false),
+            ])),
+        };
+        assert_eq!(item, Ok(expected));
+    }
+
+    #[test]
+    fn a_tuple_struct_a_unit_struct_and_an_enum_are_read() {
+        let tuple =
+            read("struct Pair<'a, T>(#[visit(with = \"visit_expr\")] pub &'a T, Option<T>);");
+        assert_eq!(
+            tuple,
+            Ok(Item {
+                name: "Pair".to_string(),
+                hook: None,
+                lifetimes: vec!["'a".to_string()],
+                types: vec!["T".to_string()],
+                body: Body::Struct(Fields::Unnamed(vec![
+                    unnamed(Some("visit_expr"), false),
+                    unnamed(None, true)
+                ])),
+            })
+        );
+        assert_eq!(
+            read("pub struct Nothing;").map(|item| item.body),
+            Ok(Body::Struct(Fields::Unit))
+        );
+        let choice = read(
+            "#[visit(with = \"visit_query\")] pub enum Choice { Nothing, Number = 3, \
+               #[doc = \"one\"] One(Expr), Fields { #[visit(with = \"visit_expr\")] left: Expr, right: Option<Expr> }, }",
+        );
+        assert_eq!(
+            choice,
+            Ok(Item {
+                name: "Choice".to_string(),
+                hook: Some("visit_query".to_string()),
+                lifetimes: vec![],
+                types: vec![],
+                body: Body::Enum(vec![
+                    ("Nothing".to_string(), Fields::Unit),
+                    ("Number".to_string(), Fields::Unit),
+                    ("One".to_string(), Fields::Unnamed(vec![unnamed(None, false)])),
+                    (
+                        "Fields".to_string(),
+                        Fields::Named(vec![
+                            named("left", Some("visit_expr"), false),
+                            named("right", None, true)
+                        ])
+                    ),
+                ]),
+            })
+        );
+    }
+
+    #[test]
+    fn a_struct_visits_its_fields_between_the_hooks_of_those_that_have_one() {
+        let definition = "#[visit(with = \"visit_statement\")] struct S { \
+            #[visit(with = \"visit_relation\")] name: ObjectName, plain: u8, \
+            #[visit(with = \"visit_relation\")] like: Option<ObjectName> }";
+        assert_eq!(
+            code(definition, SHARED),
+            "impl teseladb_sqlparse::ast::Visit for S { \
+             fn visit<V: teseladb_sqlparse::ast::Visitor>(&self, visitor: &mut V) -> ::core::ops::ControlFlow<V::Break> { \
+             visitor.pre_visit_statement(self)?; \
+             visitor.pre_visit_relation(&self.name)?; teseladb_sqlparse::ast::Visit::visit(&self.name, visitor)?; \
+             visitor.post_visit_relation(&self.name)?; \
+             teseladb_sqlparse::ast::Visit::visit(&self.plain, visitor)?; \
+             if let Some(value) = &self.like { visitor.pre_visit_relation(value)?; \
+             teseladb_sqlparse::ast::Visit::visit(value, visitor)?; visitor.post_visit_relation(value)?; } \
+             visitor.post_visit_statement(self)?; ::core::ops::ControlFlow::Continue(()) } }"
+        );
+        let mutable = code(definition, MUTABLE);
+        assert!(mutable.starts_with("impl teseladb_sqlparse::ast::VisitMut for S { fn visit<V: teseladb_sqlparse::ast::VisitorMut>(&mut self,"));
+        assert!(
+            mutable.contains("teseladb_sqlparse::ast::VisitMut::visit(&mut self.plain, visitor)?;")
+        );
+        assert!(mutable.contains("if let Some(value) = &mut self.like {"));
+    }
+
+    #[test]
+    fn an_enum_matches_each_variant_and_a_generic_type_bounds_its_parameters() {
+        assert_eq!(
+            code(
+                "enum E<'a, T> { A, B(T, #[visit(with = \"visit_expr\")] &'a Expr), C { x: T } }",
+                SHARED
+            ),
+            "impl<'a, T: teseladb_sqlparse::ast::Visit> teseladb_sqlparse::ast::Visit for E<'a, T> { \
+             fn visit<V: teseladb_sqlparse::ast::Visitor>(&self, visitor: &mut V) -> ::core::ops::ControlFlow<V::Break> { \
+             match self { Self::A => {} \
+             Self::B(_0, _1) => { teseladb_sqlparse::ast::Visit::visit(_0, visitor)?; \
+             visitor.pre_visit_expr(_1)?; teseladb_sqlparse::ast::Visit::visit(_1, visitor)?; visitor.post_visit_expr(_1)?; } \
+             Self::C { x } => { teseladb_sqlparse::ast::Visit::visit(x, visitor)?; } } \
+             ::core::ops::ControlFlow::Continue(()) } }"
+        );
+        assert_eq!(
+            code("struct T2(u8, u16);", MUTABLE),
+            "impl teseladb_sqlparse::ast::VisitMut for T2 { \
+             fn visit<V: teseladb_sqlparse::ast::VisitorMut>(&mut self, visitor: &mut V) -> ::core::ops::ControlFlow<V::Break> { \
+             teseladb_sqlparse::ast::VisitMut::visit(&mut self.0, visitor)?; \
+             teseladb_sqlparse::ast::VisitMut::visit(&mut self.1, visitor)?; ::core::ops::ControlFlow::Continue(()) } }"
+        );
+        assert!(code("struct U;", SHARED).contains("visitor: &mut V) -> ::core::ops::ControlFlow<V::Break> { ::core::ops::ControlFlow::Continue(()) }"));
+    }
+
+    #[test]
+    fn what_the_derive_does_not_take_is_an_error_that_says_so() {
+        for (definition, said) in [
+            ("union U { a: u8 }", "a struct or an enum"),
+            ("struct S<const N: usize>;", "constant parameters"),
+            ("struct S<T: Clone>(T);", "without bounds or defaults"),
+            ("struct S<T> where T: Clone { t: T }", "`where` clause"),
+            ("struct S<'>(u8);", "the name of a lifetime"),
+            ("struct S<3>(u8);", "a type parameter"),
+            ("struct { a: u8 }", "the name of the type"),
+            ("3 struct S;", "`struct` or `enum`"),
+            ("# struct S;", "a `#` without its attribute"),
+            ("#[visit] struct S;", "in parentheses"),
+            ("#[visit(with)] struct S;", "and nothing else"),
+            ("#[visit(by = \"visit_expr\")] struct S;", "the name of a method"),
+            ("#[visit(with = \"\")] struct S;", "the name of a method"),
+            ("#[visit(with = \"a b\")] struct S;", "the name of a method"),
+            ("#[visit(with = 3)] struct S;", "the name of a method"),
+            ("struct S { a }", "the field `a` has no type"),
+            ("struct S { 3: u8 }", "the name of a field"),
+            ("struct S { #[visit(with)] a: u8 }", "and nothing else"),
+            ("struct S(#[visit] u8);", "in parentheses"),
+            ("enum E { 3 }", "the name of a variant"),
+            ("enum E { A { 3: u8 } }", "the name of a field"),
+            ("enum E { A(#[visit] u8) }", "in parentheses"),
+            ("enum E { #[visit] A }", "in parentheses"),
+        ] {
+            let error = read(definition).expect_err(definition);
+            assert!(error.contains(said), "{definition}: {error}");
+            let reported = code(definition, SHARED);
+            assert!(
+                reported.starts_with("compile_error!(\"") && reported.ends_with("\");"),
+                "{reported}"
+            );
+        }
     }
 }
