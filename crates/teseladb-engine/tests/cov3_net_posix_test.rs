@@ -426,6 +426,9 @@ engine_test_case!(connection_tracking_defaults, {
     async_(|| -> Result<(), ExceptionPtr> {
         // A handle that tracks nothing has nothing to give back when dropped.
         drop(ConntrackHandle::default());
+        // By the count of connections alone: what the sockets of the tests before this one
+        // received does not move it.
+        teseladb::engine::net::posix_stack::forget_recent_activity();
         let lb = LoadBalancer::default();
         assert_eq!(lb.next_cpu(), 0);
         assert_eq!(lb.next_cpu(), 1);
@@ -434,6 +437,35 @@ engine_test_case!(connection_tracking_defaults, {
         assert_eq!(lb.next_cpu(), 0);
         let ct = Conntrack::default();
         assert_eq!(ct.get_handle_for(1).cpu(), 1);
+        Ok(())
+    })
+});
+
+// A new connection goes to the shard whose sockets received the least lately, and only among
+// those as busy as each other to the one with the fewest connections: the idle connections a
+// client keeps do not take the place of the ones it works with.
+engine_test_case!(a_connection_is_placed_by_what_each_shard_received_lately, {
+    async_(|| -> Result<(), ExceptionPtr> {
+        use teseladb::engine::net::posix_stack::{forget_recent_activity, note_shard_received};
+        forget_recent_activity();
+        let lb = LoadBalancer::default();
+        // Shard 0 holds one connection that works; shard 1 holds two that say nothing.
+        assert_eq!(lb.force_cpu(0), 0);
+        assert_eq!(lb.force_cpu(1), 1);
+        assert_eq!(lb.force_cpu(1), 1);
+        note_shard_received(0, 256 << 10);
+        note_shard_received(1, 300);
+        // Every other shard of the engine holds one that works too.
+        for shard in 2..teseladb::engine::core::smp::Smp::count() {
+            assert_eq!(lb.force_cpu(shard), shard);
+            note_shard_received(shard, 256 << 10);
+        }
+        // By their count the next one went to shard 0. It goes to the idle shard.
+        assert_eq!(lb.next_cpu(), 1);
+        // Once both work as much, the count decides again.
+        note_shard_received(1, 256 << 10);
+        assert_eq!(lb.next_cpu(), 0);
+        forget_recent_activity();
         Ok(())
     })
 });
