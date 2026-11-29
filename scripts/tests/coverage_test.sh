@@ -228,6 +228,31 @@ if [[ $(uname -s) != Linux ]]; then
   expect "a Linux-only crate outside Linux is sent to TESELADB_COV_LINUX" 2 \
     "^coverage: teseladb-io runs on Linux only: measure it with TESELADB_COV_LINUX=1$" teseladb-io
 fi
+# A crate of procedural macros: its test binaries link the compiler's own library, which they find as cargo lets
+# them, and what its macro runs while another test is compiled is its coverage.
+mkdir -p "$WORK/crates/derives/src" "$WORK/crates/derives/tests"
+printf '[package]\nname = "derives"\nversion = "0.1.0"\nedition = "2024"\n\n[lib]\nproc-macro = true\n\n[lints]\nworkspace = true\n' \
+  > "$WORK/crates/derives/Cargo.toml"
+cat > "$WORK/crates/derives/src/lib.rs" <<'EOF'
+use proc_macro::TokenStream;
+
+#[proc_macro_derive(Answer)]
+pub fn answer(_input: TokenStream) -> TokenStream {
+    "fn answer() -> u8 { 42 }".parse().unwrap()
+}
+EOF
+cat > "$WORK/crates/derives/tests/uses.rs" <<'EOF'
+#[derive(derives::Answer)]
+struct Asked;
+
+#[test]
+fn the_derive_writes_the_function() {
+    let _ = Asked;
+    assert_eq!(answer(), 42);
+}
+EOF
+expect "what a procedural macro runs inside the compiler is its coverage" 0 \
+  "^derives +lines 100.00 % +functions 100.00 % +branches 100.00 %" derives
 expect "a failing test fails the run naming its binary" 1 "^coverage: tests failed: .*failing-[0-9a-f]+$" failing
 expect "the coverage of a run with a failing test is still reported" 1 "^failing +lines" failing
 

@@ -86,6 +86,7 @@ if [[ ${TESELADB_COV_INSIDE:-0} == 1 ]]; then
 fi
 SYSROOT=$(rustc +"$TOOLCHAIN" --print sysroot)
 HOST=$(rustc +"$TOOLCHAIN" -vV | sed -n 's/^host: //p')
+HOST_LIBS=$SYSROOT/lib/rustlib/$HOST/lib:$SYSROOT/lib
 BIN="$SYSROOT/lib/rustlib/$HOST/bin"
 OUT=${TESELADB_COV_OUT:-$BASE/coverage}
 rm -rf "$OUT"
@@ -122,15 +123,35 @@ export CARGO_TARGET_DIR=${TESELADB_COV_BUILD:-$BASE/coverage-build}
 # a single build (`harness` is 0 for a test target with its own `main`, which rustc builds without
 # `--test`); and in bins.txt the programs of the packages, which their tests start
 # (`CARGO_BIN_EXE_<name>`): what only the program runs, its `main`, is measured from its own object.
-cargo +"$TOOLCHAIN" test --offline -q "${pkgs[@]}" --no-run --message-format=json >"$OUT/build.json"
-python3 - "$OUT/build.json" "$OUT/bins.txt" >"$OUT/tests.txt" <<'PY'
+# A procedural macro runs inside the compiler, while the crates that use it are built: its profiles are written
+# then, one file for each library, to which every compiler process adds its counts (`%m` alone makes the profiles
+# merge as they are written). A crate that is not built again runs no macro, so a measured crate that is a macro is
+# built anew, and with it the crates that use it. macros.txt lists the libraries of the macros.
+MACROS=$OUT/macro-prof
+mkdir -p "$MACROS"
+MACROS=$(cd "$MACROS" && pwd)
+for c in "${crates[@]}"; do
+  manifest=crates/$c/Cargo.toml
+  [[ -f $manifest ]] || manifest=tools/$c/Cargo.toml
+  if grep -q '^proc-macro = true' "$manifest"; then
+    cargo +"$TOOLCHAIN" clean --offline -q -p "$(awk -F'"' '/^name = / { print $2; exit }' "$manifest")"
+  fi
+done
+LLVM_PROFILE_FILE="$MACROS/%m.profraw" \
+  cargo +"$TOOLCHAIN" test --offline -q "${pkgs[@]}" --no-run --message-format=json >"$OUT/build.json"
+python3 - "$OUT/build.json" "$OUT/bins.txt" "$OUT/macros.txt" >"$OUT/tests.txt" <<'PY'
 import json
 import os
 import sys
 
 bins = open(sys.argv[2], "w", encoding="utf-8")
+macros = open(sys.argv[3], "w", encoding="utf-8")
 for line in open(sys.argv[1], encoding="utf-8"):
     m = json.loads(line)
+    if m.get("reason") == "compiler-artifact" and "proc-macro" in m["target"]["kind"] and not m["profile"]["test"]:
+        for library in m["filenames"]:
+            if library.endswith((".dylib", ".so")):
+                print(library, file=macros)
     if m.get("reason") != "compiler-artifact" or not m.get("executable"):
         continue
     harness = m["profile"]["test"]
@@ -171,9 +192,18 @@ run_test() {
     mkdir -p "$home/.config/engine"
     echo "reactor-backend = $backend" >"$home/.config/engine/engine.conf"
   fi
-  # Nothing on its standard input: this script's loops read theirs.
-  (cd "$package" && env "HOME=$home" "LLVM_PROFILE_FILE=$profile" "CARGO_MANIFEST_DIR=$package" \
-    "CARGO_PKG_NAME=$name" "$@" </dev/null)
+  # Nothing on its standard input: this script's loops read theirs. The toolchain's libraries for the host are on the
+  # loader's path, as cargo puts them: the test binary of a crate of procedural macros links the standard library as
+  # a shared one.
+  # The variables are set in this subshell and not through `env`: macOS takes the loader's variables away from what a
+  # protected program such as /usr/bin/env starts.
+  (
+    cd "$package"
+    export HOME=$home LLVM_PROFILE_FILE=$profile CARGO_MANIFEST_DIR=$package CARGO_PKG_NAME=$name
+    export DYLD_FALLBACK_LIBRARY_PATH=$HOST_LIBS${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}
+    export LD_LIBRARY_PATH=$HOST_LIBS${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+    "$@" </dev/null
+  )
 }
 # command_of EXE PACKAGE NAME HARNESS TARGET: the command that runs a test binary, one word per line:
 # a libtest binary quietly (the engine's one test case at a time), the engine's programs that a
@@ -297,6 +327,17 @@ while IFS= read -r exe; do
   p=$((p + 1))
   if [[ -e $PROF/programs.profdata ]]; then export_one "p$p" "$exe" "$PROF/programs.profdata"; fi
 done <"$OUT/bins.txt"
+# The libraries of the procedural macros, read with what the compiler ran of them during the builds.
+macro_profiles=()
+for f in "$MACROS"/*.profraw; do if [[ -e $f ]]; then macro_profiles+=("$f"); fi; done
+if [[ ${#macro_profiles[@]} -gt 0 ]]; then
+  "$BIN/llvm-profdata" merge -sparse "${macro_profiles[@]}" -o "$PROF/macros.profdata"
+  m=0
+  while IFS= read -r library; do
+    m=$((m + 1))
+    export_one "m$m" "$library" "$PROF/macros.profdata"
+  done <"$OUT/macros.txt"
+fi
 
 # llvm-cov writes real paths: the root without symbolic links makes them relative.
 if python3 - "$OUT" "$(pwd -P)" "${TESELADB_COV_MIN:-}" "${crates[@]}" <<'PY'
