@@ -716,6 +716,13 @@ pub const ACTIVITY_HALF_LIFE_MS: u64 = 1_000;
 /// first command with a document passes it.
 pub const ACTIVITY_QUIET_BYTES: u64 = 1 << 10;
 
+/// What a connection just placed counts as received by its shard until it says something:
+/// half of what one that works receives in a second. Without it the idle shard took every
+/// connection of a burst, however many it held, since none of them had spoken yet (64 of 68
+/// on one of two shards in the server's own test of the spread); it fades as the rest does,
+/// so a connection that stays idle ends up counting for nothing.
+pub const NEW_CONNECTION_BYTES: u64 = 64 << 10;
+
 /// Milliseconds since the first call.
 fn activity_clock() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
@@ -816,6 +823,7 @@ impl LoadBalancer {
             .collect();
         let min_idx = least_loaded(&open, &recent);
         let cpu = min_idx as ShardId;
+        note_shard_received(cpu, NEW_CONNECTION_BYTES);
         let c = &self._cpu_load[min_idx];
         c.set(c.get() + 1);
         cpu

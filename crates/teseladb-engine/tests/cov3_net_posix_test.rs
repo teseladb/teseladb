@@ -163,7 +163,10 @@ engine_test_case!(shard_0_hands_connections_to_the_other_shard, {
         let again =
             Smp::submit_to(1, move || listen_with(sa, ListenOptions::default()).map(|_| ())).get();
         assert_eq!(errno_of(&again.expect_err("in use")), Some(EADDRINUSE));
-        // Shard 0 listens in the kernel, balancing by connection count.
+        // Shard 0 listens in the kernel, balancing by connection count: none of these
+        // connections says anything, and what the sockets of the tests before this one
+        // received is forgotten, so the count alone decides.
+        teseladb::engine::net::posix_stack::forget_recent_activity();
         let mut ss = listen_with(sa, ListenOptions { reuse_address: true, ..Default::default() })?;
         let mut clients = Vec::new();
 
@@ -469,6 +472,19 @@ engine_test_case!(a_connection_is_placed_by_what_each_shard_received_lately, {
         lb.closed_cpu(0);
         lb.closed_cpu(0);
         assert_eq!(lb.next_cpu(), 0);
+        forget_recent_activity();
+        // A burst of connections that have said nothing yet does not pile up on the one idle
+        // shard: each counts for something from the moment it is placed.
+        let shards = teseladb::engine::core::smp::Smp::count();
+        let lb = LoadBalancer::default();
+        assert_eq!(lb.force_cpu(0), 0);
+        note_shard_received(0, 256 << 10);
+        let mut placed = vec![0u32; shards as usize];
+        for _ in 0..32 * shards {
+            placed[lb.next_cpu() as usize] += 1;
+        }
+        let (least, most) = (placed.iter().min().unwrap(), placed.iter().max().unwrap());
+        assert!(*least >= 24 && *most <= 40, "a burst over the shards: {placed:?}");
         forget_recent_activity();
         Ok(())
     })
