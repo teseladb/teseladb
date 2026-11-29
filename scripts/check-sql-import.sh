@@ -11,7 +11,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # The crates with brought code. The other crates of the native SQL are written here from scratch.
-BROUGHT_CRATES=(teseladb-sqlparse teseladb-sqlplan teseladb-columns teseladb-sqlfn teseladb-sqlexec teseladb-parquet)
+BROUGHT_CRATES=(teseladb-sqlparse teseladb-sqlparse-derive teseladb-sqlplan teseladb-columns teseladb-sqlfn teseladb-sqlexec teseladb-parquet)
 LIST=scripts/sql-import-files.txt
 PINS=scripts/sql-import.txt
 

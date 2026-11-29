@@ -1,0 +1,18 @@
+[package]
+name = "teseladb-sqlparse-derive"
+version = "0.1.0"
+description = "Derives of the traversal of the SQL syntax tree, over the compiler's own macro library."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+# Brought code keeps the licence it came with (NOTICE, LICENSE-APACHE).
+license = "Apache-2.0"
+
+[lib]
+proc-macro = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+teseladb-sqlparse = { path = "../teseladb-sqlparse" }

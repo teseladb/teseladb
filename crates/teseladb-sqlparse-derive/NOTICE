@@ -1,0 +1,7 @@
+TeselaDB SQL analyser, derives of the traversal
+
+This crate is a rewrite of the derive of the visitor of Apache DataFusion sqlparser-rs
+(https://github.com/apache/datafusion-sqlparser-rs, `sqlparser_derive` 0.6.0, commit
+85b1a6f2223bf95d98cf1bc504971abd191dc869), licensed under the Apache License, Version 2.0 (see
+LICENSE-APACHE). It writes the same implementations and reads the definition of a type from the
+compiler's tokens, without the three third-party crates the original uses.

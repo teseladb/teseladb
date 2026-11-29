@@ -440,6 +440,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "teseladb-sqlparse"
+version = "0.1.0"
+dependencies = [
+ "teseladb-sqlparse-derive",
+]
+
+[[package]]
+name = "teseladb-sqlparse-derive"
+version = "0.1.0"
+dependencies = [
+ "teseladb-sqlparse",
+]
+
+[[package]]
 name = "teseladb-stages"
 version = "0.1.0"
 

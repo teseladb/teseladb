@@ -40,8 +40,9 @@ HOT_CRATES=(teseladb-sys teseladb-io teseladb-devlog teseladb-multiraft teseladb
   teseladb-objstore teseladb-sql teseladb-sqlwire)
 # The crates of the native SQL (025 FR-006, FR-007): logic with no I/O (none is in IO_CRATES), whose plans, batches
 # and buffers live in one shard. Outside their tests they share nothing between threads.
+# With them goes the derive of the analyser's traversal, which runs at build time (D-199).
 SQL_CRATES=(teseladb-sqlparse teseladb-sqlplan teseladb-columns teseladb-sqlfn teseladb-sqlexec teseladb-parquet
-  teseladb-objstore teseladb-sql teseladb-sqlwire)
+  teseladb-objstore teseladb-sql teseladb-sqlwire teseladb-sqlparse-derive)
 # Crates that may use unsafe code: system calls and CPU intrinsics, and the engine (023, D2), whose
 # reactor, allocator and I/O talk to the kernel and manage memory directly.
 # The columns of the native SQL are a system crate too (025 FR-010): buffers and compute kernels, under Miri in the

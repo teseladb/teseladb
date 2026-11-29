@@ -1,0 +1,15 @@
+[package]
+name = "teseladb-sqlparse"
+version = "0.1.0"
+description = "SQL analyser: from the text of a statement to its syntax tree, with one dialect and a bounded depth."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+# Brought code keeps the licence it came with (NOTICE, LICENSE-APACHE).
+license = "Apache-2.0"
+
+[lints]
+workspace = true
+
+[dependencies]
+teseladb-sqlparse-derive = { path = "../teseladb-sqlparse-derive" }
