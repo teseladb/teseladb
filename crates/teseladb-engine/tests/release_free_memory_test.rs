@@ -1,8 +1,9 @@
 //! A shard gives back to the system the memory a peak touched and no longer uses
-//! (`memory::release_free_memory`): what stayed unused from one call to the next leaves the
-//! resident set, whatever became of the spans that held it, and the next allocation of it
-//! works. A block in use, or memory taken again between two calls, keeps its pages. Residency
-//! is read with mincore(2).
+//! (`memory::release_free_memory`): a free span of at least a huge page that stayed free from
+//! one call to the next leaves the resident set, and the next allocation of it works. A block
+//! in use, or a span taken again between two calls, keeps its pages, and a span given back
+//! that is taken again and freed goes back again. Residency is read with mincore(2). Each test
+//! starts from a shard at rest, so that they do not depend on their order.
 
 #![cfg(target_os = "linux")]
 // This file calls the allocator's C entry points and mincore(2) directly; every `unsafe` block
@@ -45,7 +46,7 @@ fn touched(size: usize) -> *mut u8 {
     p
 }
 
-/// Brings the shard to rest before a test, whatever ran before it: after two calls everything
+/// Brings the shard to rest before a test, whatever ran before it: after two calls every span
 /// that is free and large was given back, and the calls that follow give back only what a
 /// test frees.
 fn settled() {
@@ -67,7 +68,7 @@ engine_test_case!(memory_free_since_the_last_call_goes_back_to_the_system, {
     assert_eq!(resident(big, SIZE, &mut vec), SIZE / PAGE);
     // SAFETY: a live block, freed once.
     unsafe { free(big.cast()) };
-    // Nothing goes at the first call: the block was in use in the period it ends.
+    // The first call only notes the free spans: none was free for a whole period yet.
     let before = memory::released_bytes();
     memory::release_free_memory();
     assert_eq!(resident(big, SIZE, &mut vec), SIZE / PAGE, "nothing goes at the first call");
@@ -114,58 +115,28 @@ engine_test_case!(a_span_taken_again_between_two_calls_keeps_its_pages, {
     make_ready_future(())
 });
 
-// Half of a span stayed unused for a whole period, and the other half was freed in it and
-// joined the first: the span that holds both was not there at the last call. As much as
-// stayed unused goes back all the same (023 FR-055); by the spans that stay the same from one
-// call to the next, nothing of it would. The counts leave a mebibyte of room: a call may take
-// a page or two for its own lists.
-engine_test_case!(memory_that_stayed_unused_goes_back_though_its_span_changed, {
-    const HALF: usize = SIZE / 2;
+// A span that was given back is taken again, written and freed: it comes back as the same span,
+// with the same first page and the same size. Its pages are resident again, and they go back
+// as those of any span that stays free for a period (023 FR-055). Known by its first page and
+// its size alone, it counted as given back already and stayed resident.
+engine_test_case!(a_span_given_back_and_used_again_goes_back_again, {
     let mut vec = vec![0u8; SIZE / PAGE];
     settled();
-    // Two blocks that are the two halves of one span: one right after the other, the first
-    // where a span of both starts.
-    let mut blocks: Vec<*mut u8> = Vec::new();
-    let (a, b) = loop {
-        let p = touched(HALF);
-        let pair = blocks.iter().copied().find_map(|q| {
-            let (lo, hi) = if (q as usize) < (p as usize) { (q, p) } else { (p, q) };
-            let halves = hi as usize == lo as usize + HALF && (lo as usize).is_multiple_of(SIZE);
-            halves.then_some((lo, hi))
-        });
-        blocks.push(p);
-        if let Some(pair) = pair {
-            break pair;
-        }
-        assert!(blocks.len() < 32, "no two halves of one span in 32 blocks");
-    };
-    for p in blocks {
-        if p != a && p != b {
-            // SAFETY: a live block, freed once.
-            unsafe { free(p.cast()) };
-        }
-    }
-    assert_eq!(resident(a, SIZE, &mut vec), SIZE / PAGE);
+    let first = touched(SIZE);
     // SAFETY: a live block, freed once.
-    unsafe { free(a.cast()) };
-    // A period ends: both halves were in use in it, and nothing of them goes.
-    assert_eq!(memory::release_free_memory(), 0);
-    assert_eq!(resident(a, SIZE, &mut vec), SIZE / PAGE);
-    // The second half is freed and joins the first into a span that was not there before.
-    // SAFETY: a live block, freed once.
-    unsafe { free(b.cast()) };
-    let released = memory::release_free_memory();
-    assert!(released >= HALF - MIB, "what stayed unused goes back: {released}");
-    let left = resident(a, SIZE, &mut vec);
-    assert!(left <= (HALF + MIB) / PAGE, "half of the span leaves: {left} pages stay");
-    // The next period nothing is taken: the rest goes too.
-    memory::release_free_memory();
-    let left = resident(a, SIZE, &mut vec);
-    assert!(left <= MIB / PAGE, "the rest of the span leaves: {left} pages stay");
-    // The memory given back is allocated again and used as any other.
+    unsafe { free(first.cast()) };
+    settled();
+    assert_eq!(resident(first, SIZE, &mut vec), 0, "given back");
+    // The same memory again: the allocator takes the span it freed last.
     let again = touched(SIZE);
-    assert!(intact(again, SIZE));
+    assert_eq!(again, first, "the span freed last is the one taken");
+    assert_eq!(resident(again, SIZE, &mut vec), SIZE / PAGE);
     // SAFETY: a live block, freed once.
     unsafe { free(again.cast()) };
+    memory::release_free_memory();
+    assert_eq!(resident(again, SIZE, &mut vec), SIZE / PAGE, "found free at the first call");
+    let released = memory::release_free_memory();
+    assert!(released >= SIZE, "it goes back at the second: {released}");
+    assert_eq!(resident(again, SIZE, &mut vec), 0);
     make_ready_future(())
 });

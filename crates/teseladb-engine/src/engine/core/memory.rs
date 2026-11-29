@@ -816,7 +816,6 @@ mod engine_allocator {
         ) -> *mut c_void;
         fn munmap(addr: *mut c_void, len: usize) -> c_int;
         fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
-        fn mincore(addr: *mut c_void, len: usize, vec: *mut u8) -> c_int;
         fn syscall(num: c_long, ...) -> c_long;
         fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
         fn pthread_self() -> usize;
@@ -2127,21 +2126,21 @@ mod engine_allocator {
     /// Number of free span lists (one per power-of-two span size).
     pub const NR_SPAN_LISTS: usize = 32;
 
-    /// What the head page of a free span holds in `offset_in_span` while
-    /// [`CpuPages::release_free_spans`] knows how many of its last pages the system has and
-    /// the span is still the one it was: an allocation that takes the span and a free
-    /// neighbour that joins it clear it, and the next call asks the system again. A small pool
-    /// writes there the place of each page in its span, which never reaches this value.
+    /// What the head page of a free span holds in `offset_in_span` once a call of
+    /// [`CpuPages::release_free_spans`] found it free: the next call, if the span is still the
+    /// one it was, gives its pages back. An allocation that takes the span and a free neighbour
+    /// that joins it clear it. A small pool writes there the place of each page in its span,
+    /// which reaches neither this value nor [`GIVEN`].
+    const SEEN: u8 = 0xfe;
+
+    /// What the head page of a free span holds in `offset_in_span` once its pages were given
+    /// back to the system, while the span is still the one it was ([`SEEN`]).
     const GIVEN: u8 = 0xff;
 
-    /// Pages [`CpuPages::unbacked_tail`] asks the system about at a time: 16 MiB.
-    const RESIDENCY_CHUNK: usize = 4096;
-
-    /// The smallest free span whose pages [`release_free_memory`] gives back to the system,
-    /// and the grain of what it gives back of a larger one: 64 KiB. Spans of a huge page and
-    /// up were not enough: after the one-node load the shards' memory held 1110 MiB resident
-    /// for 516 MiB allocated, its free memory cut in smaller spans by the blocks still live. A
-    /// transparent huge page with a span given back is split.
+    /// The smallest free span whose pages [`release_free_memory`] gives back to the system:
+    /// 64 KiB. Spans of a huge page and up were not enough: after the one-node load the shards'
+    /// memory held 1110 MiB resident for 516 MiB allocated, its free memory cut in smaller spans
+    /// by the blocks still live. A transparent huge page with a span given back is split.
     pub const RELEASE_MIN_PAGES: u32 = (64 << 10) / PAGE_SIZE as u32;
 
     /// A shard's whole allocator state: the page array, free span lists, small pools, reclaimers and statistics.
@@ -2178,19 +2177,6 @@ mod engine_allocator {
         // `*mut CpuPages`, and `!Unpin` keeps the remaining `&mut CpuPages` from asserting
         // uniqueness over the object (as for the crate's intrusive types); it never moves.
         _pin: std::marker::PhantomPinned,
-        /// The fewest free pages the shard had since the last
-        /// [`CpuPages::release_free_spans`]: what stayed unused through the whole period.
-        low_free_pages: u32,
-        /// The free spans of at least [`RELEASE_MIN_PAGES`] pages that the last
-        /// [`CpuPages::release_free_spans`] found, as (first page, pages, pages given back to
-        /// the system, which are its last ones), in order.
-        release_done: Vec<(u32, u32, u32)>,
-        /// What the next [`CpuPages::release_free_spans`] works in, kept from one call to
-        /// the next so that a call allocates nothing once they are large enough: the free
-        /// spans it finds, what becomes `release_done`, and the order it takes them in.
-        release_now: Vec<(u32, u32)>,
-        release_next: Vec<(u32, u32, u32)>,
-        release_order: Vec<u32>,
         /// The bytes of the spans given back to the system since the thread started.
         released_bytes: u64,
         /// The pool is a shared file mapping (hugetlbfs), whose pages `MADV_DONTNEED` does not
@@ -2225,11 +2211,6 @@ mod engine_allocator {
                 heap_prof_sampler: ManuallyDrop::new(None),
                 sampled_small_pools: SmallPoolArray::new(),
                 _pin: std::marker::PhantomPinned,
-                low_free_pages: 0,
-                release_done: Vec::new(),
-                release_now: Vec::new(),
-                release_next: Vec::new(),
-                release_order: Vec::new(),
                 released_bytes: 0,
                 file_backed: false,
             }
@@ -2239,155 +2220,70 @@ mod engine_allocator {
             self.memory
         }
 
-        /// Puts in `spans` the free spans of at least [`RELEASE_MIN_PAGES`] pages, as (first
-        /// page, pages), in order.
-        fn large_free_spans(&self, spans: &mut Vec<(u32, u32)>) {
-            spans.clear();
-            for list in &self.free_spans[index_of(RELEASE_MIN_PAGES) as usize..] {
-                let mut idx = list._front;
-                while idx != 0 {
-                    // SAFETY: a list of free spans links pages of this shard's page array by
-                    // index, and a free span's head page holds its size.
-                    let (size, next) = unsafe {
-                        let p = pg(self.pages, idx as usize);
-                        ((*p).span_size, (*p).link._next)
-                    };
-                    spans.push((idx, size));
-                    idx = next;
-                }
-            }
-            spans.sort_unstable();
-        }
-
-        /// How many of the last pages of the free span of `pages` pages at `start` the system
-        /// does not hold (never written, or given back), in whole grains of
-        /// [`RELEASE_MIN_PAGES`]: it asks the system, from the end of the span back to the first
-        /// page it holds. 0 when it does not say.
+        /// Gives back to the system the pages of the free spans of at least
+        /// [`RELEASE_MIN_PAGES`] pages that the previous call found free and that are still the
+        /// spans they were: the memory a peak used and no longer does, which the shard would
+        /// otherwise keep resident for good. A span the next allocation takes is faulted in
+        /// again, zeroed, page by page; one that stays free costs one `madvise`. Returns the
+        /// bytes of the spans given back.
         ///
-        /// A span that an allocation cut, or that a neighbour joined, is not the span the last
-        /// call knew: its last pages may be the ones it gave back, or pages written since. Taken
-        /// as held, pages the system does not have would count as memory to give back, and the
-        /// call would take that much from spans that were in use a moment ago.
-        fn unbacked_tail(&self, start: u32, pages: u32) -> u32 {
-            let mut held = [0u8; RESIDENCY_CHUNK];
-            let (start, mut end) = (start as usize, (start + pages) as usize);
-            let mut unbacked = 0usize;
-            while end > start {
-                let n = (end - start).min(RESIDENCY_CHUNK);
-                // SAFETY: the pages lie within the shard's mapping, which starts on a page
-                // boundary, and `held` has a byte for each of them.
-                let asked = unsafe {
-                    let at = self.memory.add((end - n) * PAGE_SIZE);
-                    mincore(at.cast(), n * PAGE_SIZE, held.as_mut_ptr())
-                };
-                if asked != 0 {
-                    break;
-                }
-                let tail = held[..n].iter().rev().take_while(|b| **b & 1 == 0).count();
-                unbacked += tail;
-                if tail < n {
-                    break;
-                }
-                end -= n;
-            }
-            let grain = RELEASE_MIN_PAGES as usize;
-            (unbacked - unbacked % grain) as u32
-        }
-
-        /// Gives back to the system as many pages of free spans as stayed free since the
-        /// previous call, by amount: the fewest free pages the shard had in between
-        /// (`low_free_pages`), less the free pages in spans too small to give back and less
-        /// the pages of free spans that the system does not hold. That is the memory a peak
-        /// used and no longer does, which the shard would otherwise keep resident for good.
-        ///
-        /// It used to give back only the spans that were free, the same spans, at two calls
-        /// in a row. Under a load a free span rarely stays the same for a period: a block freed
-        /// beside it joins it, an allocation cuts it. A node kept 2.2 GiB of free memory
-        /// resident at the end of its load, 3.85 GiB for 1.6 GiB in use (002, pass `d38f`).
-        ///
-        /// It takes the pages from the largest spans first and from the end of each: an
-        /// allocation takes the smallest span that fits and the first half of the one it
-        /// cuts, so those pages are the last it reaches. What it knows of a span that an
-        /// allocation takes or cuts or a neighbour joins is forgotten ([`GIVEN`]), since the
-        /// span may have been written again: the next call asks the system which of its last
-        /// pages it holds ([`CpuPages::unbacked_tail`]). Returns the bytes given back.
+        /// What it knows of a span is a mark in the span's head page ([`SEEN`], [`GIVEN`]),
+        /// which the allocation that takes the span and the free neighbour that joins it
+        /// clear. It used to keep two lists of spans by their first page and their size, and a
+        /// span given back, taken again, written and freed came back as the same span: it
+        /// counted as given back and stayed resident for as long as it stayed free. The call
+        /// allocates nothing.
         fn release_free_spans(&mut self) -> usize {
             if self.file_backed || self.memory.is_null() {
                 return 0;
             }
-            let mut now = std::mem::take(&mut self.release_now);
-            let mut done = std::mem::take(&mut self.release_next);
-            let mut order = std::mem::take(&mut self.release_order);
-            self.large_free_spans(&mut now);
-            done.clear();
-            order.clear();
-            let (mut given_before, mut large) = (0u64, 0u64);
-            for &(start, pages) in &now {
-                // SAFETY: the head page of a free span of this shard's page array.
-                let marked = unsafe { (*pg(self.pages, start as usize)).offset_in_span } == GIVEN;
-                let was = self.release_done.binary_search_by_key(&(start, pages), |d| (d.0, d.1));
-                let given = match was {
-                    Ok(i) if marked => self.release_done[i].2,
-                    _ => self.unbacked_tail(start, pages),
-                };
-                if given > 0 {
-                    // SAFETY: as above.
-                    unsafe { (*pg(self.pages, start as usize)).offset_in_span = GIVEN };
-                }
-                given_before += u64::from(given);
-                large += u64::from(pages);
-                order.push(done.len() as u32);
-                done.push((start, pages, given));
-            }
-            let small = u64::from(self.nr_free_pages).saturating_sub(large);
-            let unused = u64::from(self.low_free_pages).saturating_sub(small);
-            let mut surplus = unused.saturating_sub(given_before);
-            order.sort_unstable_by_key(|&i| std::cmp::Reverse(done[i as usize].1));
             let mut released = 0;
-            for &i in &order {
-                if surplus < u64::from(RELEASE_MIN_PAGES) {
-                    break;
+            for list in index_of(RELEASE_MIN_PAGES) as usize..NR_SPAN_LISTS {
+                let mut idx = self.free_spans[list]._front;
+                while idx != 0 {
+                    // SAFETY: a list of free spans links pages of this shard's page array by
+                    // index, and a free span's head page holds its size; its mark is this
+                    // function's, between the span's free and its next allocation.
+                    let head = unsafe { pg(self.pages, idx as usize) };
+                    // SAFETY: as above.
+                    let (size, next, mark) =
+                        unsafe { ((*head).span_size, (*head).link._next, (*head).offset_in_span) };
+                    if mark == SEEN {
+                        let len = size as usize * PAGE_SIZE;
+                        // SAFETY: the span lies within the shard's anonymous private mapping
+                        // and is free: the allocator keeps nothing in a free span's memory
+                        // (its head and tail live in the page array), so its contents may
+                        // become zeros.
+                        let at = unsafe { self.memory.add(idx as usize * PAGE_SIZE) };
+                        // SAFETY: as above.
+                        if unsafe { madvise(at.cast(), len, MADV_DONTNEED) } == 0 {
+                            // SAFETY: the head page of the span, as above.
+                            unsafe { (*head).offset_in_span = GIVEN };
+                            released += len;
+                        }
+                    } else if mark != GIVEN {
+                        // SAFETY: the head page of the span, as above.
+                        unsafe { (*head).offset_in_span = SEEN };
+                    }
+                    idx = next;
                 }
-                let (start, pages, given) = done[i as usize];
-                let room = u64::from(pages - given).min(surplus);
-                // A whole number of grains: `room` fits in the span, so it fits in a u32.
-                let more = (room - room % u64::from(RELEASE_MIN_PAGES)) as u32;
-                if more == 0 {
-                    continue;
-                }
-                let first = (start + pages - given - more) as usize;
-                let len = more as usize * PAGE_SIZE;
-                // SAFETY: the pages lie within a free span of the shard's anonymous private
-                // mapping: the allocator keeps nothing in a free span's memory (its head and
-                // tail live in the page array), so its contents may become zeros.
-                let at = unsafe { self.memory.add(first * PAGE_SIZE) };
-                // SAFETY: as above.
-                if unsafe { madvise(at.cast(), len, MADV_DONTNEED) } != 0 {
-                    continue;
-                }
-                done[i as usize].2 = given + more;
-                // SAFETY: the head page of a free span of this shard's page array.
-                unsafe { (*pg(self.pages, start as usize)).offset_in_span = GIVEN };
-                surplus -= u64::from(more);
-                released += len;
             }
-            // `done` becomes what the next call compares with, and the rest is kept for it,
-            // with room for twice the spans there are now: a call that had to grow them would
-            // take pages in the period it measures.
-            let room = 2 * now.len() + 16;
-            now.clear();
-            now.reserve(room);
-            order.clear();
-            order.reserve(room);
-            done.reserve(room.saturating_sub(done.len()));
-            self.release_next = std::mem::replace(&mut self.release_done, done);
-            self.release_next.clear();
-            self.release_next.reserve(room);
-            self.release_now = now;
-            self.release_order = order;
-            self.low_free_pages = self.nr_free_pages;
             self.released_bytes += released as u64;
             released
+        }
+
+        /// The number of free spans of each size: entry `i` counts those of `2^i` pages.
+        fn free_spans_by_size(&self) -> [u32; NR_SPAN_LISTS] {
+            let mut counts = [0u32; NR_SPAN_LISTS];
+            for (list, count) in self.free_spans.iter().zip(&mut counts) {
+                let mut idx = list._front;
+                while idx != 0 {
+                    *count += 1;
+                    // SAFETY: a list of free spans links pages of this shard's page array.
+                    idx = unsafe { (*pg(self.pages, idx as usize)).link._next };
+                }
+            }
+            counts
         }
 
         // The set of allocation sites: the counters are Cells, and hashing and equality read only
@@ -2501,7 +2397,7 @@ mod engine_allocator {
                 unsafe {
                     let other = pg(pages, (*span_start ^ *nr_pages) as usize);
                     self.unlink(pages, idx as usize, other);
-                    // The span it becomes part of is another one ([`GIVEN`]).
+                    // The span it becomes part of is another one ([`SEEN`]).
                     (*other).offset_in_span = 0;
                 }
                 self.nr_free_pages -= *nr_pages; // free_span_no_merge() will restore
@@ -2610,7 +2506,12 @@ mod engine_allocator {
             }
         }
 
-        fn allocate_large_and_trim(&mut self, n_pages: u32, should_sample: bool) -> *mut c_void {
+        fn allocate_large_and_trim(
+            &mut self,
+            n_pages: u32,
+            should_sample: bool,
+            exact: bool,
+        ) -> *mut c_void {
             // Avoid exercising the reclaimers for requests we'll not be able to satisfy
             // nr_pages might be zero during startup, so check for that too
             if self.nr_pages != 0 && n_pages >= self.nr_pages {
@@ -2633,6 +2534,20 @@ mod engine_allocator {
                 // span's size is one.
                 unsafe { self.free_span_no_merge(other_span_idx as u32, span_size) };
             }
+            if exact && span_size > n_pages {
+                // The span is the power of two above what was asked for: the pages past it go
+                // back, in the largest pieces that start where a span of their size may. None
+                // of them has a free buddy to join: the buddy of each holds a page in use.
+                let (mut at, end) = (span_idx as u32 + n_pages, span_idx as u32 + span_size);
+                while at < end {
+                    let piece = 1u32 << at.trailing_zeros().min((end - at).ilog2());
+                    // SAFETY: a run of free pages of the span just unlinked, aligned to its
+                    // size, which is a power of two.
+                    unsafe { self.free_span_no_merge(at, piece) };
+                    at += piece;
+                }
+                span_size = n_pages;
+            }
             // SAFETY: as above; `span_idx + span_size - 1` is the last page of the span kept, inside
             // the page array.
             unsafe {
@@ -2642,7 +2557,8 @@ mod engine_allocator {
                 (*span).free = false;
                 (*span).span_size = span_size;
                 (*span).pool = std::ptr::null_mut();
-                // Its pages are about to be written: none of them is given back any more.
+                // Its pages are about to be written: it is no longer a span found free or
+                // given back ([`SEEN`]).
                 (*span).offset_in_span = 0;
             }
             #[cfg(engine_heapprof)]
@@ -2657,10 +2573,6 @@ mod engine_allocator {
                 }
             }
             let _ = should_sample;
-            // What the period needed at its most is not given back at its end.
-            if self.nr_free_pages < self.low_free_pages {
-                self.low_free_pages = self.nr_free_pages;
-            }
             self.maybe_reclaim();
             // SAFETY: the span lies within this shard's memory.
             unsafe { self.mem().add(span_idx * PAGE_SIZE) as *mut c_void }
@@ -2765,13 +2677,36 @@ mod engine_allocator {
             // (`CpuPages` is `!Unpin`, see `_pin`).
             unsafe {
                 (*this).check_large_allocation(n_pages as usize * PAGE_SIZE);
-                (*this).allocate_large_and_trim(n_pages, should_sample)
+                (*this).allocate_large_and_trim(n_pages, should_sample, false)
             }
         }
 
-        /// Allocates `n_pages` pages; `_align_pages` is not used: the result is a buddy span,
-        /// aligned to its own size (`n_pages` rounded up to a power of two), so it is aligned
-        /// to `_align_pages` only when that size is at least `_align_pages`.
+        /// Allocates exactly `n_pages` pages, at the start of the buddy span of the power of two
+        /// above them; the rest of that span stays free (023 FR-056). What the allocator hands
+        /// out to its callers comes from here; its own spans (a small pool's, the page array)
+        /// are whole buddy spans, from [`CpuPages::allocate_large`].
+        ///
+        /// A block of 20 KiB used to take a span of 32, and one of 36 a span of 64: a node's
+        /// cache of blocks, most of them a little over 16 KiB, held nearly twice their bytes.
+        ///
+        /// # Safety
+        /// As for [`CpuPages::allocate_large`].
+        #[inline(always)]
+        unsafe fn allocate_large_exact(
+            this: *mut Self,
+            n_pages: u32,
+            should_sample: bool,
+        ) -> *mut c_void {
+            // SAFETY: as in allocate_large.
+            unsafe {
+                (*this).check_large_allocation(n_pages as usize * PAGE_SIZE);
+                (*this).allocate_large_and_trim(n_pages, should_sample, true)
+            }
+        }
+
+        /// Allocates `n_pages` pages; `_align_pages` is not used: the result starts a buddy span
+        /// of `n_pages` rounded up to a power of two, so it is aligned to `_align_pages` only
+        /// when that size is at least `_align_pages`.
         ///
         /// # Safety
         /// As for [`CpuPages::allocate_large`].
@@ -2785,7 +2720,7 @@ mod engine_allocator {
             unsafe {
                 (*this).check_large_allocation(n_pages as usize * PAGE_SIZE);
                 // buddy allocation is always aligned
-                (*this).allocate_large_and_trim(n_pages, should_sample)
+                (*this).allocate_large_and_trim(n_pages, should_sample, true)
             }
         }
 
@@ -2814,8 +2749,44 @@ mod engine_allocator {
                     self.remove_alloc_site(alloc_site, sz as usize * PAGE_SIZE);
                 }
             }
-            // SAFETY: a large allocation is a buddy span of the array (power-of-two size).
-            unsafe { self.free_span(idx, sz) };
+            if sz.is_power_of_two() {
+                // SAFETY: a buddy span of the array.
+                unsafe { self.free_span(idx, sz) };
+            } else {
+                // SAFETY: the pages of a live large allocation, by the caller.
+                unsafe { self.free_run(idx, sz) };
+            }
+        }
+
+        /// Frees the `nr_pages` pages in use at `start` that are not one buddy span (a large
+        /// allocation of exactly the pages it asked for, or what a shrink cuts off), in the
+        /// largest pieces that start where a span of their size may, each joined with its
+        /// free buddies.
+        ///
+        /// A piece looks at the first page of the one above it to see whether they join. That
+        /// page is inside the run, where an older span may have left written that it is
+        /// free: the first page of every piece is marked as in use before any of them goes.
+        ///
+        /// # Safety
+        /// `[start, start + nr_pages)` is a run of pages of this shard's page array that are
+        /// in use and belong to nothing else.
+        #[cold]
+        unsafe fn free_run(&mut self, start: u32, nr_pages: u32) {
+            let end = start + nr_pages;
+            let piece_at = |at: u32| 1u32 << at.trailing_zeros().min((end - at).ilog2());
+            let mut at = start;
+            while at < end {
+                // SAFETY: a page of the run, by the caller.
+                unsafe { (*pg(self.pages, at as usize)).free = false };
+                at += piece_at(at);
+            }
+            let mut at = start;
+            while at < end {
+                let piece = piece_at(at);
+                // SAFETY: a run of pages in use, aligned to its size, a power of two.
+                unsafe { self.free_span(at, piece) };
+                at += piece;
+            }
         }
 
         fn object_size(&self, ptr: *mut c_void) -> usize {
@@ -3059,10 +3030,9 @@ mod engine_allocator {
                 return;
             }
             let old_size_pages = span.span_size as usize;
-            let mut new_size_pages = old_size_pages;
-            while new_size_pages / 2 * PAGE_SIZE >= new_size {
-                new_size_pages /= 2;
-            }
+            // The pages that hold `new_size` bytes: a large allocation takes the pages it needs
+            // (023 FR-056), and so does one that shrinks.
+            let new_size_pages = new_size.div_ceil(PAGE_SIZE).clamp(1, old_size_pages);
             if new_size_pages == old_size_pages {
                 return;
             }
@@ -3082,10 +3052,13 @@ mod engine_allocator {
             last.free = false;
             last.span_size = new_size_pages as u32;
             let idx = idx_of(self.pages, span_ptr) as Pageidx;
-            self.free_span_unaligned(
-                idx + new_size_pages as u32,
-                (old_size_pages - new_size_pages) as u32,
-            );
+            // SAFETY: the pages the allocation no longer covers, in use until now.
+            unsafe {
+                self.free_run(
+                    idx + new_size_pages as u32,
+                    (old_size_pages - new_size_pages) as u32,
+                );
+            }
         }
 
         fn is_initialized(&self) -> bool {
@@ -3638,7 +3611,7 @@ mod engine_allocator {
             return std::ptr::null_mut();
         };
         // SAFETY: the thread's cpu_pages is initialized on the allocation paths that get here.
-        unsafe { CpuPages::allocate_large(cpu_mem_ptr(), size_in_pages, should_sample) }
+        unsafe { CpuPages::allocate_large_exact(cpu_mem_ptr(), size_in_pages, should_sample) }
     }
 
     /// The number of pages that hold `size` bytes, or `None` when it does not fit the page
@@ -4475,19 +4448,27 @@ mod engine_allocator {
         unsafe { (*get_cpu_mem()).nr_free_pages as usize * PAGE_SIZE }
     }
 
-    /// Gives back to the system as much of the current shard's free memory as stayed unused
-    /// since the previous call (the fewest free pages it had in between), less what earlier
-    /// calls gave back and is still free: pages of its free spans of at least
-    /// [`RELEASE_MIN_PAGES`] pages, the largest spans first and of each its last pages.
-    /// Returns the bytes given back (pages never touched count too: the system has none of
-    /// them to give back). The shard's free memory is unchanged: what was given back is
-    /// faulted in again, zeroed, when it is next allocated. Nothing is given back from a pool
-    /// on hugetlbfs. The reactor calls it at most once a period, when it is about to sleep.
-    /// The thread's pool must be set up.
+    /// Gives back to the system the pages of the current shard's free spans of at least
+    /// [`RELEASE_MIN_PAGES`] pages that stayed free since the previous call (the same span,
+    /// which no allocation took and no neighbour joined in between) and that no call gave
+    /// back yet; returns the bytes of those spans (pages never touched count too:
+    /// the system has none of them to give back). Its free memory is unchanged: a span given
+    /// back is faulted in again, zeroed, when it is next allocated. Nothing is given back from
+    /// a pool on hugetlbfs. The reactor calls it at most once a second, when it is about to
+    /// sleep. The thread's pool must be set up.
     pub fn release_free_memory() -> usize {
         // SAFETY: the thread's cpu_mem, borrowed for this one call (see get_cpu_mem); it calls
         // out to nothing but `madvise`.
         unsafe { (*get_cpu_mem()).release_free_spans() }
+    }
+
+    /// The number of free spans of each size on the current shard: entry `i` counts those of
+    /// `2^i` pages. The free pages of a shard make the same spans whatever the order they
+    /// were freed in, so two moments with the same pages free give the same counts. The
+    /// thread's pool must be set up.
+    pub fn free_spans_by_size() -> [u32; NR_SPAN_LISTS] {
+        // SAFETY: the thread's cpu_mem, read for this one call (see get_cpu_mem).
+        unsafe { (*get_cpu_mem()).free_spans_by_size() }
     }
 
     /// The bytes [`release_free_memory`] gave back from the current shard's pool since the
@@ -5766,6 +5747,11 @@ mod default_allocator {
     /// Without the engine allocator nothing is given back: always 0.
     pub fn released_bytes() -> u64 {
         0
+    }
+
+    /// Without the engine allocator there are no spans: always zeros.
+    pub fn free_spans_by_size() -> [u32; 32] {
+        [0; 32]
     }
 
     /// Without the engine allocator there is no cross-shard list: always false.

@@ -760,15 +760,15 @@ fn build_core<D: Disk>(
 }
 
 /// What a core's task takes from its spec (023 FR-009).
-/// The environment variable that lets the log of a group with no other replica go of the
-/// entries it applied, with the value `on`, for a diagnosis run on one node that measures what
-/// it saves (012 FR-043). Not an option of the node.
+/// The environment variable that keeps in memory the entries a range with no other replica
+/// applied, with the value `off`, for a diagnosis run that measures what letting them go saves
+/// (012 FR-043). Not an option of the node.
 pub const SHED_APPLIED_ENV: &str = "TESELADB_SHED_APPLIED";
 
-/// Whether a group with no other replica lets its log go of the entries it applied, given
-/// [`SHED_APPLIED_ENV`]'s value `env`: only when it is `on`.
+/// Whether a range with no other replica lets its log go of the entries it applied, given
+/// [`SHED_APPLIED_ENV`]'s value `env`: always, unless it is `off`.
 fn shed_applied_from(env: Option<&str>) -> bool {
-    env.map(str::trim) == Some("on")
+    env.map(str::trim) != Some("off")
 }
 
 fn task_config(spec: &CoreSpec) -> EngineCoreConfig {
@@ -1936,10 +1936,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_applied_entries_are_shed_only_when_the_variable_says_on() {
-        assert!(!shed_applied_from(None));
-        assert!(!shed_applied_from(Some("off")));
-        assert!(shed_applied_from(Some(" on ")));
+    fn the_applied_entries_are_shed_unless_the_variable_says_off() {
+        assert!(shed_applied_from(None));
+        assert!(shed_applied_from(Some("on")));
+        assert!(!shed_applied_from(Some(" off ")));
         assert_eq!(SHED_APPLIED_ENV, "TESELADB_SHED_APPLIED");
     }
 

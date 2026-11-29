@@ -124,6 +124,13 @@ pub trait StateMachine {
         false
     }
 
+    /// Whether the log of this group, while it has no other replica, lets go of the data of
+    /// the entries it applied (012 FR-043). A group whose entries are few, and the first thing
+    /// a node that joins asks its log for, answers `false` and keeps them.
+    fn sheds_applied(&self) -> bool {
+        true
+    }
+
     /// The index at or below which the log no longer rebuilds this replica's state (0: the whole
     /// log does): data entered without an entry there, as a restore's ingest does (018). As the
     /// leader, the core sends a replica whose log ends below it a snapshot past it, never those

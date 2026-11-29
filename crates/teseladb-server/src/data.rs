@@ -2413,9 +2413,17 @@ mod tests {
 
     /// [`setup`] with the disk the core's LSM is on.
     fn setup_disk(voters: &[u64]) -> (MultiRaftCore<CoreSm>, DataCore, MemDisk) {
+        setup_disk_with(voters, CoreConfig::new(ME, 0))
+    }
+
+    /// [`setup_disk`] with the core's configuration `cfg`.
+    fn setup_disk_with(
+        voters: &[u64],
+        cfg: CoreConfig,
+    ) -> (MultiRaftCore<CoreSm>, DataCore, MemDisk) {
         let mut disk = MemDisk::new();
         let (store, _) = CoreStore::recover(&StorageConfig::default(), 0, &mut disk).unwrap();
-        let core = MultiRaftCore::new(CoreConfig::new(ME, 0), store, 1);
+        let core = MultiRaftCore::new(cfg, store, 1);
         let lcfg = LsmConfig { dir: "core-00/lsm".into(), ..LsmConfig::default() };
         let lsm = Rc::new(RefCell::new(Lsm::recover(&lcfg, &mut disk).unwrap().0));
         let t = Transfers::new(ME, "core-00/t".into(), 1);
@@ -2909,8 +2917,11 @@ mod tests {
         use teseladb_raftlog::Disk;
         // Twenty writes of 4 KiB through the log of a core alone and three seconds more, under
         // `node` if any: the bytes of entries its log holds in memory at the end.
+        // The log keeps what the range applied, as that of a range with other replicas does:
+        // a range alone lets it go as it applies it (012 FR-043), whatever its budget.
+        let keeps = || CoreConfig { shed_applied: false, ..CoreConfig::new(ME, 0) };
         let held_after = |node: Option<Arc<NodePressure>>| {
-            let (mut core, d, mut disk) = setup_disk(&[1]);
+            let (mut core, d, mut disk) = setup_disk_with(&[1], keeps());
             let mut d = match node {
                 Some(node) => d.with_pressure(node),
                 None => d,
