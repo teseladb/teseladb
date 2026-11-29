@@ -631,6 +631,9 @@ impl ClientListener {
                 // them (023 FR-014).
                 arena: None,
                 diag: diag.clone(),
+                place_on_work: crate::client_session::place_on_work_from(
+                    std::env::var(crate::client_session::PLACE_ON_WORK_ENV).ok().as_deref(),
+                ),
             },
             open: open.clone(),
             max: cfg.max_connections,
@@ -784,6 +787,12 @@ impl ClientListener {
     /// each to a shard, 023 FR-018).
     pub fn open_by_shard(&self) -> Vec<usize> {
         self.port.open_by_shard()
+    }
+
+    /// The connections that work on each shard, in shard order: each got its shard when it
+    /// sent its first command that is not of a greeting or of an authentication (023 FR-054).
+    pub fn working_by_shard(&self) -> Vec<u32> {
+        self.port.working_by_shard()
     }
 
     /// Wakes every connection: the node's state changed.

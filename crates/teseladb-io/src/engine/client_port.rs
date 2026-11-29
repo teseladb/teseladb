@@ -13,6 +13,14 @@
 //! A connection whose answers wait to go out past [`PAUSE_AT`] bytes is not read until they are
 //! below [`RESUME_AT`]: a client that does not read its answers stops being read.
 //!
+//! A connection gets its shard for good when it starts to work, not when the port takes it
+//! (023 FR-054): nobody knows then what it will do, and a driver keeps connections that only
+//! greet beside the ones it works with. Until its session says that it starts to work
+//! ([`Session::starts_work`]) its reader reads once and waits for the driver to see what came,
+//! so that no read is in flight when it does. The port then counts it on the shard with the
+//! fewest working connections; if that is another shard, its socket and its session go there
+//! ([`Session::carry`]) and this shard is done with it.
+//!
 //! Every engine wait is in a non-generic function of this crate.
 
 use std::cell::{Cell, RefCell};
@@ -23,6 +31,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use teseladb::engine::core::coroutine::make_coroutine;
@@ -30,8 +39,10 @@ use teseladb::engine::core::future::{ExceptionPtr, Future, make_ready_future};
 use teseladb::engine::core::iostream::{InputStream, OutputStream};
 use teseladb::engine::core::reactor::internal_misc::run_in_background;
 use teseladb::engine::core::sleep::sleep_steady;
+use teseladb::engine::core::smp::{Smp, this_shard_id};
 use teseladb::engine::core::timer::Timer;
 use teseladb::engine::net::api::{ConnectedSocket, ConnectedSocketInputStreamConfig};
+use teseladb::engine::net::posix_stack::DetachedSocket;
 use teseladb_x509::Certificate;
 
 use super::accept::{AcceptConfig, Acceptor, MakeSide, Side, Taken};
@@ -91,8 +102,106 @@ pub trait Session {
         let _ = why;
         false
     }
+    /// Whether the connection starts to work with what it received and has not run yet. The
+    /// port looks at it before each run until it says so, and then gives the connection its
+    /// shard for good: the one with the fewest connections that work (023 FR-054). By
+    /// default a connection works from its first bytes.
+    fn starts_work(&self) -> bool {
+        true
+    }
+    /// Packs the session to go on on another shard, before its next run: what is of this
+    /// shard stays behind. After `Some`, this session is only dropped. `None`, the default,
+    /// when it cannot leave (something of it waits here).
+    fn carry(&mut self) -> Option<Box<dyn Carried>> {
+        None
+    }
     /// The connection ended; what was not run is dropped.
     fn end(self: Box<Self>);
+}
+
+/// A session packed to go on on another shard ([`Session::carry`]).
+pub trait Carried: Send {
+    /// The session on the calling shard, with what is of a shard made again there.
+    fn resume(self: Box<Self>) -> Box<dyn Session>;
+}
+
+/// Shards whose working connections are counted: one counter each.
+const COUNTED_SHARDS: usize = 256;
+
+/// The connections of every clients' port that work, by the shard that serves them: what a
+/// connection that starts to work is placed by (023 FR-054).
+static WORKING: [AtomicU32; COUNTED_SHARDS] = [const { AtomicU32::new(0) }; COUNTED_SHARDS];
+
+/// Connections that left the shard that took them when they started to work.
+static MOVED: AtomicU64 = AtomicU64::new(0);
+
+/// The shards a clients' port ran on in this process: the highest of them, plus one.
+static SHARDS_SEEN: AtomicU32 = AtomicU32::new(0);
+
+/// The connections that work on each shard a clients' port ran on, in shard order.
+#[must_use]
+pub fn working() -> Vec<u32> {
+    working_by_shard(SHARDS_SEEN.load(Ordering::Relaxed))
+}
+
+/// The connections that work on each of the first `shards` shards, of every clients' port of
+/// the process.
+#[must_use]
+pub fn working_by_shard(shards: u32) -> Vec<u32> {
+    WORKING.iter().take(shards as usize).map(|c| c.load(Ordering::Relaxed)).collect()
+}
+
+/// Connections that left the shard that took them when they started to work, since the
+/// process started.
+#[must_use]
+pub fn moved_total() -> u64 {
+    MOVED.load(Ordering::Relaxed)
+}
+
+/// The shard a connection of shard `here` that starts to work goes to, given the working
+/// connections of each: `here` when it is among those with the fewest, the first of them
+/// otherwise.
+fn least_working(working: &[u32], here: usize) -> usize {
+    let least = working.iter().copied().min().unwrap_or(0);
+    if working.get(here).is_none_or(|w| *w == least) {
+        return here;
+    }
+    working.iter().position(|w| *w == least).unwrap_or(here)
+}
+
+/// Counts one more working connection on `shard`.
+fn count_place(shard: u32) {
+    if let Some(c) = WORKING.get(shard as usize) {
+        c.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// A connection that worked on `shard` ended, or did not get there.
+fn release_place(shard: u32) {
+    if let Some(c) = WORKING.get(shard as usize) {
+        c.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Counts a connection of shard `here` that starts to work on the shard it goes to
+/// ([`least_working`]), which it returns. Connections that start at once on several shards do
+/// not take the same place: each takes its own or looks again.
+fn claim_place(here: u32, shards: u32) -> u32 {
+    let n = (shards as usize).min(COUNTED_SHARDS);
+    if here as usize >= n {
+        count_place(here);
+        return here;
+    }
+    loop {
+        let working: Vec<u32> = WORKING[..n].iter().map(|c| c.load(Ordering::Acquire)).collect();
+        let to = least_working(&working, here as usize);
+        let seen = working[to];
+        let took =
+            WORKING[to].compare_exchange(seen, seen + 1, Ordering::AcqRel, Ordering::Acquire);
+        if took.is_ok() {
+            return u32::try_from(to).unwrap_or(here);
+        }
+    }
 }
 
 /// What came of running a session's work in an engine thread.
@@ -139,6 +248,11 @@ pub trait Service: Send + Sync {
     fn sniff(&self) -> Sniff;
     /// A session for a new connection; `None` closes it (a drained node, past `--maxConns`).
     fn open(&self, info: ConnInfo) -> Option<Box<dyn Session>>;
+    /// Whether a connection is placed when it starts to work (023 FR-054); `false` leaves
+    /// each on the shard the engine gave it when the port took it.
+    fn place_on_work(&self) -> bool {
+        true
+    }
 }
 
 /// What the tasks of one connection share.
@@ -163,6 +277,21 @@ struct Conn {
     write_failed: Cell<bool>,
     /// The port stops: the driver closes the connection.
     stopping: Cell<bool>,
+    /// The connection has its shard for good: it started to work and is counted on this one
+    /// (023 FR-054). Until then its reader reads once and waits for the driver.
+    placed: Cell<bool>,
+    /// Whether it may leave for another shard when it starts to work.
+    may_leave: bool,
+    /// Its reader waits for the driver to see what it read.
+    held: Cell<bool>,
+    /// Wakes a held reader.
+    go: Wake,
+    /// The connection leaves this shard: its reader and its writer end without closing it.
+    leaving: Cell<bool>,
+    /// The reader and the writer that have not ended.
+    tasks: Cell<u8>,
+    /// Wakes the driver that waits for them to end.
+    ended: Wake,
 }
 
 impl Conn {
@@ -172,12 +301,26 @@ impl Conn {
             s.shutdown_output();
         }
     }
+
+    /// Lets a held reader read again.
+    fn read_on(&self) {
+        self.held.set(false);
+        self.go.wake();
+    }
+
+    /// The reader or the writer ended.
+    fn task_ended(&self) {
+        self.tasks.set(self.tasks.get().saturating_sub(1));
+        self.ended.wake();
+    }
 }
 
 /// The port on one shard: its service and the connections open here.
 struct ClientSide {
     id: u64,
     service: Arc<dyn Service>,
+    /// [`Service::place_on_work`], read once.
+    place_on_work: bool,
     next: Cell<u64>,
     conns: RefCell<HashMap<u64, Rc<Conn>>>,
 }
@@ -190,8 +333,10 @@ thread_local! {
 impl ClientSide {
     /// The side of port `id` on this shard, registered so that [`wake_here`] finds it.
     fn here(id: u64, service: Arc<dyn Service>) -> Rc<ClientSide> {
+        SHARDS_SEEN.fetch_max(this_shard_id() + 1, Ordering::Relaxed);
         let side = Rc::new(ClientSide {
             id,
+            place_on_work: service.place_on_work(),
             service,
             next: Cell::new(0),
             conns: RefCell::new(HashMap::new()),
@@ -343,6 +488,12 @@ impl PortRef {
         Arc::new(move || wake_port(id, shards))
     }
 
+    /// The connections that work on each shard, in shard order; every clients' port of the
+    /// process counts.
+    pub fn working_by_shard(&self) -> Vec<u32> {
+        working_by_shard(self.shards)
+    }
+
     /// Connections open on each shard, in shard order.
     pub fn open_by_shard(&self) -> Vec<usize> {
         let id = self.id();
@@ -381,6 +532,21 @@ async fn serve(side: Rc<ClientSide>, taken: Taken) {
         sock.shutdown_output();
         return;
     };
+    // The flow of a connection that speaks TLS lives on this shard: it stays.
+    let may_leave = side.place_on_work && tls.is_none();
+    serve_session(side, sock, session, false, may_leave).await;
+}
+
+/// Serves `session` on `sock` until the connection ends or leaves this shard. `placed` says
+/// that it is counted among the working ones of this shard already (it came from another
+/// one); otherwise it is placed when it starts to work, on another shard if `may_leave`.
+async fn serve_session(
+    side: Rc<ClientSide>,
+    mut sock: ConnectedSocket,
+    session: Box<dyn Session>,
+    placed: bool,
+    may_leave: bool,
+) {
     let input = sock.input(ConnectedSocketInputStreamConfig::default());
     let output = sock.output(OUTPUT_BUFFER);
     let conn = Rc::new(Conn {
@@ -395,17 +561,32 @@ async fn serve(side: Rc<ClientSide>, taken: Taken) {
         closing: Cell::new(false),
         write_failed: Cell::new(false),
         stopping: Cell::new(false),
+        placed: Cell::new(placed),
+        may_leave,
+        held: Cell::new(false),
+        go: Wake::default(),
+        leaving: Cell::new(false),
+        tasks: Cell::new(2),
+        ended: Wake::default(),
     });
     let id = side.next.get() + 1;
     side.next.set(id);
     side.conns.borrow_mut().insert(id, Rc::clone(&conn));
     drop(make_coroutine(reader(input, Rc::clone(&conn))));
     drop(make_coroutine(writer(output, Rc::clone(&conn))));
-    drive(&conn, session).await;
+    let left = drive(&side, &conn, session).await;
     side.conns.borrow_mut().remove(&id);
+    if left {
+        // It goes on on another shard, which counts it from now on.
+        return;
+    }
+    if conn.placed.get() {
+        release_place(this_shard_id());
+    }
     // The writer sends what is left, then closes.
     conn.closing.set(true);
     conn.out_wake.wake();
+    conn.go.wake();
 }
 
 async fn reader(mut input: InputStream<u8>, conn: Rc<Conn>) -> Result<(), ExceptionPtr> {
@@ -419,13 +600,25 @@ async fn reader(mut input: InputStream<u8>, conn: Rc<Conn>) -> Result<(), Except
         match input.read().await {
             Ok(b) if !b.empty() => {
                 conn.inbox.borrow_mut().extend_from_slice(b.as_slice());
+                // Not placed yet: the driver sees this before the socket is read again, so
+                // that the connection may leave the shard with no read in flight.
+                conn.held.set(!conn.placed.get());
                 conn.wake.wake();
+                while conn.held.get() && !conn.leaving.get() && !conn.closing.get() {
+                    conn.go.wait().await;
+                }
+                if conn.leaving.get() {
+                    // The other shard reads it from now on.
+                    conn.task_ended();
+                    return Ok(());
+                }
             }
             _ => break,
         }
     }
     conn.eof.set(true);
     conn.wake.wake();
+    conn.task_ended();
     Ok(())
 }
 
@@ -433,6 +626,15 @@ async fn writer(mut out: OutputStream<u8>, conn: Rc<Conn>) -> Result<(), Excepti
     let mut batch = Vec::new();
     loop {
         if conn.out.borrow().is_empty() {
+            if conn.leaving.get() {
+                // The connection goes on on another shard: what was written reaches the
+                // socket, which stays open.
+                if out.drained().await.is_err() {
+                    conn.write_failed.set(true);
+                }
+                conn.task_ended();
+                return Ok(());
+            }
             if conn.closing.get() || conn.write_failed.get() {
                 break;
             }
@@ -461,7 +663,111 @@ async fn writer(mut out: OutputStream<u8>, conn: Rc<Conn>) -> Result<(), Excepti
     conn.shutdown();
     // A reader paused on a full output sees the end.
     conn.resume.wake();
+    conn.task_ended();
     Ok(())
+}
+
+/// Places a connection that starts to work (023 FR-054): on this shard, where its session
+/// comes back, or on the one with the fewest working connections, where it goes on (`None`).
+async fn place(
+    side: &Rc<ClientSide>,
+    conn: &Rc<Conn>,
+    mut session: Box<dyn Session>,
+) -> Option<Box<dyn Session>> {
+    let here = this_shard_id();
+    conn.placed.set(true);
+    // It can leave with no read in flight (its reader waits for this), nothing left to send
+    // and nothing that ends it.
+    let free = conn.may_leave
+        && conn.held.get()
+        && !conn.eof.get()
+        && !conn.stopping.get()
+        && !conn.write_failed.get()
+        && conn.unsent.get() == 0
+        && conn.out.borrow().is_empty();
+    if !free {
+        count_place(here);
+        return Some(session);
+    }
+    let to = claim_place(here, Smp::count());
+    if to == here {
+        return Some(session);
+    }
+    let stay = |to: u32| {
+        release_place(to);
+        count_place(here);
+    };
+    let Some(carried) = session.carry() else {
+        stay(to);
+        return Some(session);
+    };
+    drop(session);
+    let detached = conn.sock.borrow_mut().detach();
+    let Some(detached) = detached else {
+        stay(to);
+        return Some(carried.resume());
+    };
+    // Its reader and its writer end without closing it.
+    conn.leaving.set(true);
+    conn.go.wake();
+    conn.out_wake.wake();
+    while conn.tasks.get() > 0 {
+        conn.ended.wait().await;
+    }
+    if hand_over(to, side.id, detached, carried).await {
+        MOVED.fetch_add(1, Ordering::Relaxed);
+    } else {
+        release_place(to);
+    }
+    None
+}
+
+/// Hands a connection to shard `to`, which serves it from now on; `false` when the port does
+/// not run there any more (the connection closes) or the engine stops.
+async fn hand_over(
+    to: u32,
+    port: u64,
+    detached: DetachedSocket,
+    carried: Box<dyn Carried>,
+) -> bool {
+    let adopted = Smp::submit_to(to, move || -> Result<bool, ExceptionPtr> {
+        Ok(adopt(port, detached, carried))
+    });
+    adopted.await.unwrap_or(false)
+}
+
+/// Takes on this shard a connection of port `port` that another shard hands over: its
+/// session is made again here and served as one of the port's connections. `false`, with the
+/// connection closed and its session ended, when the port does not run here any more.
+fn adopt(port: u64, detached: DetachedSocket, carried: Box<dyn Carried>) -> bool {
+    let entered = side_here(port).zip(super::accept::enter_here(port));
+    let session = carried.resume();
+    let Some((side, entered)) = entered else {
+        drop(detached);
+        run_in_background(make_coroutine(async move {
+            finish(session).await;
+            Ok(())
+        }));
+        return false;
+    };
+    run_in_background(make_coroutine(async move {
+        // The port's stop waits for this connection as for the ones this shard took.
+        let _entered = entered;
+        match attach(detached).await {
+            Ok(sock) => serve_session(side, sock, session, true, false).await,
+            Err(_) => {
+                release_place(this_shard_id());
+                finish(session).await;
+            }
+        }
+        Ok(())
+    }));
+    true
+}
+
+/// The socket of a connection that another shard handed over, on this shard.
+async fn attach(detached: DetachedSocket) -> Result<ConnectedSocket, ExceptionPtr> {
+    detached.attach().await
 }
 
 /// Arms `timer` to wake `conn` at `at`, or disarms it.
@@ -494,8 +800,9 @@ async fn finish(session: Box<dyn Session>) {
 }
 
 /// The driver of a connection: what arrives goes to the session, its work runs in an engine
-/// thread, its answers go to the writer, until it or the peer closes or the port stops.
-async fn drive(conn: &Rc<Conn>, session: Box<dyn Session>) {
+/// thread, its answers go to the writer, until it or the peer closes or the port stops. `true`
+/// when the connection left for another shard instead ([`place`]): nothing of it is here then.
+async fn drive(side: &Rc<ClientSide>, conn: &Rc<Conn>, session: Box<dyn Session>) -> bool {
     let weak = Rc::downgrade(conn);
     let mut timer = Box::pin(Timer::with_callback(move || {
         if let Some(c) = weak.upgrade() {
@@ -508,7 +815,7 @@ async fn drive(conn: &Rc<Conn>, session: Box<dyn Session>) {
         let arrived = std::mem::take(&mut *conn.inbox.borrow_mut());
         let mut s = match slot.borrow_mut().take() {
             Some(s) => s,
-            None => return,
+            None => return false,
         };
         if !arrived.is_empty() {
             s.receive(&arrived);
@@ -516,12 +823,21 @@ async fn drive(conn: &Rc<Conn>, session: Box<dyn Session>) {
         if conn.stopping.get() || conn.write_failed.get() || s.must_close() {
             hand_out(conn, s.as_mut(), &mut scratch);
             finish(s).await;
-            return;
+            return false;
+        }
+        if !conn.placed.get() {
+            if s.starts_work() {
+                s = match place(side, conn, s).await {
+                    Some(s) => s,
+                    None => return true,
+                };
+            }
+            conn.read_on();
         }
         let now = Instant::now();
         if s.has_work(now) {
             let (back, how) = run_work(s, now).await;
-            let Some(mut s) = back else { return };
+            let Some(mut s) = back else { return false };
             let (alive, retry) = match how {
                 Ran::Done(alive) => (alive, false),
                 // Its state is not known after a panic: it ends, and the connection with it.
@@ -532,7 +848,7 @@ async fn drive(conn: &Rc<Conn>, session: Box<dyn Session>) {
             hand_out(conn, s.as_mut(), &mut scratch);
             if !alive {
                 finish(s).await;
-                return;
+                return false;
             }
             if retry {
                 *slot.borrow_mut() = Some(s);
@@ -546,12 +862,27 @@ async fn drive(conn: &Rc<Conn>, session: Box<dyn Session>) {
         hand_out(conn, s.as_mut(), &mut scratch);
         if conn.eof.get() && conn.inbox.borrow().is_empty() {
             finish(s).await;
-            return;
+            return false;
         }
         arm(&mut timer, s.deadline());
         *slot.borrow_mut() = Some(s);
         if conn.inbox.borrow().is_empty() {
             conn.wake.wait().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_connection_that_starts_to_work_stays_on_a_shard_with_the_fewest() {
+        assert_eq!(least_working(&[0, 0, 0, 0], 2), 2, "its own is among the least");
+        assert_eq!(least_working(&[1, 1, 0, 1], 0), 2, "the one with fewer");
+        assert_eq!(least_working(&[2, 1, 1, 2], 3), 1, "the first of those with the fewest");
+        assert_eq!(least_working(&[2, 1, 1, 2], 2), 2);
+        assert_eq!(least_working(&[3, 3], 5), 5, "a shard nobody counts stays where it is");
+        assert_eq!(least_working(&[], 0), 0);
     }
 }

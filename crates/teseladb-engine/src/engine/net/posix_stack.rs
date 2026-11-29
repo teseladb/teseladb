@@ -24,8 +24,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char, c_int, c_uint, c_ulong, c_void};
 use std::hash::{Hash, Hasher};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::engine::core::deleter::{Deleter, make_deleter, make_deleter_with};
 use crate::engine::core::future::{
@@ -696,106 +695,6 @@ pub struct Conntrack {
     _lb: LwSharedPtr<LoadBalancer>,
 }
 
-/// Shards whose recent activity the load balancer follows: one counter each.
-const TRACKED_SHARDS: usize = 256;
-
-/// The bytes the sockets of each shard received lately, halved every
-/// [`ACTIVITY_HALF_LIFE_MS`]: what tells a shard that serves busy connections from one that
-/// holds idle ones. Each shard adds to its own as its sockets read; whoever places a
-/// connection halves them all for the time that passed.
-static RECENT_BYTES: [AtomicU64; TRACKED_SHARDS] = [const { AtomicU64::new(0) }; TRACKED_SHARDS];
-
-/// When [`RECENT_BYTES`] was last halved, in milliseconds since [`activity_clock`] started.
-static HALVED_AT_MS: AtomicU64 = AtomicU64::new(0);
-
-/// The time after which what a shard received counts half.
-pub const ACTIVITY_HALF_LIFE_MS: u64 = 1_000;
-
-/// The bytes a shard received lately below which it counts as idle: the handshake of a
-/// connection and the heartbeat of a driver's monitoring connection stay under it, and the
-/// first command with a document passes it.
-pub const ACTIVITY_QUIET_BYTES: u64 = 1 << 10;
-
-/// What a connection just placed counts as received by its shard until it says something:
-/// half of what one that works receives in a second. Without it the idle shard took every
-/// connection of a burst, however many it held, since none of them had spoken yet (64 of 68
-/// on one of two shards in the server's own test of the spread); it fades as the rest does,
-/// so a connection that stays idle ends up counting for nothing.
-pub const NEW_CONNECTION_BYTES: u64 = 64 << 10;
-
-/// Milliseconds since the first call.
-fn activity_clock() -> u64 {
-    static START: OnceLock<Instant> = OnceLock::new();
-    u64::try_from(START.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
-}
-
-/// Counts `n` bytes a socket of this shard received.
-#[inline]
-fn note_received(n: u64) {
-    note_shard_received(this_shard_id(), n);
-}
-
-/// Counts `n` bytes the sockets of `shard` received: what [`least_loaded`] places the next
-/// connection by. The sockets of a shard call it for their own shard.
-#[inline]
-pub fn note_shard_received(shard: ShardId, n: u64) {
-    if let Some(c) = RECENT_BYTES.get(shard as usize) {
-        c.fetch_add(n, Ordering::Relaxed);
-    }
-}
-
-/// Halves what each shard received lately once for each half-life that passed since the last
-/// call, as of `now_ms` on [`activity_clock`]. A byte counted while it runs is kept.
-fn halve_recent(now_ms: u64) {
-    let last = HALVED_AT_MS.load(Ordering::Relaxed);
-    let periods = now_ms.saturating_sub(last) / ACTIVITY_HALF_LIFE_MS;
-    if periods == 0 {
-        return;
-    }
-    HALVED_AT_MS.store(last + periods * ACTIVITY_HALF_LIFE_MS, Ordering::Relaxed);
-    let shift = u32::try_from(periods.min(63)).unwrap_or(63);
-    for c in &RECENT_BYTES {
-        let v = c.load(Ordering::Relaxed);
-        if v != 0 {
-            c.fetch_sub(v - (v >> shift), Ordering::Relaxed);
-        }
-    }
-}
-
-/// Forgets what every shard received lately: a stack that starts over, and the tests that
-/// place connections by their count alone.
-pub fn forget_recent_activity() {
-    for c in &RECENT_BYTES {
-        c.store(0, Ordering::Relaxed);
-    }
-}
-
-/// How busy the sockets of a shard that received `recent` bytes lately are: 0 while idle
-/// ([`ACTIVITY_QUIET_BYTES`]), then one more for each doubling. Two shards within a factor of
-/// two are as busy as each other.
-pub fn activity_level(recent: u64) -> u32 {
-    u64::BITS - (recent / ACTIVITY_QUIET_BYTES).leading_zeros()
-}
-
-/// The shard a new connection goes to, given the connections open on each shard (`open`) and
-/// the bytes each received lately (`recent`): the least busy one ([`activity_level`]), among
-/// those the one with the fewest connections, and the first of these. A shard with no
-/// connection open is idle whatever it received: what it served is gone, and a listener that
-/// takes one connection at a time on one shard keeps getting them there, as it did by count.
-///
-/// By their count alone, the idle connections a client keeps beside the ones it works with
-/// (a driver's monitoring connections) took a place each, and the busy ones landed where
-/// chance had it: with 16 busy connections on 8 shards a shard served from none to four, the
-/// node's write latency followed how many fell on the shard of its log, and its tails how
-/// uneven the rest were (002 series s15 and s16).
-pub fn least_loaded(open: &[u32], recent: &[u64]) -> usize {
-    let level = |i: usize| match open[i] {
-        0 => 0,
-        _ => activity_level(recent.get(i).copied().unwrap_or(0)),
-    };
-    (0..open.len()).min_by_key(|i| (level(*i), open[*i])).unwrap_or(0)
-}
-
 /// The number of open connections per shard. It is shared through an [`LwSharedPtr`] and
 /// mutated through it, so each counter is a `Cell`; only its home shard touches it.
 pub struct LoadBalancer {
@@ -807,29 +706,25 @@ impl LoadBalancer {
     pub fn new() -> Self {
         LoadBalancer { _cpu_load: (0..Smp::count()).map(|_| Cell::new(0)).collect() }
     }
-    /// A connection placed on `cpu` was closed: what it counted for when it was placed
-    /// ([`NEW_CONNECTION_BYTES`]) goes with it, so that a connection that came and went does
-    /// not send the next one away from its shard.
+    /// A connection placed on `cpu` was closed.
     #[inline]
     pub fn closed_cpu(&self, cpu: ShardId) {
         let c = &self._cpu_load[cpu as usize];
         c.set(c.get() - 1);
-        if let Some(recent) = RECENT_BYTES.get(cpu as usize) {
-            let less = |v: u64| Some(v.saturating_sub(NEW_CONNECTION_BYTES));
-            let _ = recent.fetch_update(Ordering::Relaxed, Ordering::Relaxed, less);
-        }
     }
-    /// The least loaded shard, which takes the new connection: the least busy by what its
-    /// sockets received lately, then the one with the fewest connections ([`least_loaded`]).
+    /// The least loaded shard, which takes the new connection.
     pub fn next_cpu(&self) -> ShardId {
-        halve_recent(activity_clock());
-        let open: Vec<u32> = self._cpu_load.iter().map(Cell::get).collect();
-        let recent: Vec<u64> = (0..open.len())
-            .map(|i| RECENT_BYTES.get(i).map_or(0, |c| c.load(Ordering::Relaxed)))
-            .collect();
-        let min_idx = least_loaded(&open, &recent);
+        // FIXME: The naive algorithm will just round robin the connections around the shards.
+        // A more complex version can keep track of the amount of activity in each connection,
+        // and use that information.
+        // The first of the minimal elements.
+        let mut min_idx = 0usize;
+        for (i, v) in self._cpu_load.iter().enumerate() {
+            if v.get() < self._cpu_load[min_idx].get() {
+                min_idx = i;
+            }
+        }
         let cpu = min_idx as ShardId;
-        note_shard_received(cpu, NEW_CONNECTION_BYTES);
         let c = &self._cpu_load[min_idx];
         c.set(c.get() + 1);
         cpu
@@ -867,6 +762,26 @@ impl ConntrackHandle {
     /// The shard the connection was placed on.
     pub fn cpu(&self) -> ShardId {
         self._target_cpu
+    }
+    /// The handle of the same connection once it lives on `cpu`
+    /// ([`DetachedSocket::attach`]): the load balancer, on its home shard, counts it there
+    /// and no longer where it was. A connection nobody counts stays so.
+    pub fn moved_to(mut self, cpu: ShardId) -> Future<ConntrackHandle> {
+        if !self._lb.is_some() || cpu == self._target_cpu {
+            return make_ready_future(self);
+        }
+        let (host, from) = (self._host_cpu, self._target_cpu);
+        // Without its balancer, what is left of `self` drops without a word to the home
+        // shard: the count changes hands below.
+        let lb = std::mem::take(&mut self._lb);
+        Smp::submit_to(host, move || -> Result<ConntrackHandle, ExceptionPtr> {
+            // The load balancer belongs to the host shard, where this runs.
+            if let Some(counts) = lb.get_local() {
+                counts.closed_cpu(from);
+                counts.force_cpu(cpu);
+            }
+            Ok(ConntrackHandle { _host_cpu: host, _target_cpu: cpu, _lb: lb })
+        })
     }
 }
 
@@ -1389,6 +1304,43 @@ fn shutdown_socket_fd(fd: &mut PollableFd, how: i32) {
     }
 }
 
+/// A connected socket taken off its shard ([`ConnectedSocket::detach`]) to go on on another
+/// ([`DetachedSocket::attach`]): a duplicate of its descriptor with what the socket was made
+/// of. It crosses shards. Dropped without being attached, it closes its duplicate.
+///
+/// A connection is placed when it is accepted, before anyone knows what it will do. A layer
+/// that learns later that a connection works hard, while others on its shard do too, moves it
+/// with this to a shard with less to do (023 FR-054).
+pub struct DetachedSocket {
+    fd: FileDesc,
+    ops: &'static dyn PosixConnectedSocketOperations,
+    handle: ConntrackHandle,
+    allocator: AllocatorPtr,
+}
+
+// SAFETY: the descriptor is a duplicate that nothing else holds; the operations are a table
+// without state; the handle reaches its load balancer through a foreign pointer, used and
+// released on its home shard only; and the allocator outlives every shard's sockets, as for
+// a connection the listening shard hands to another.
+unsafe impl Send for DetachedSocket {}
+
+impl DetachedSocket {
+    /// The socket on the calling shard, which serves it from now on. The listener that
+    /// accepted the connection counts it on this shard once the future resolves.
+    pub fn attach(self) -> Future<ConnectedSocket> {
+        let DetachedSocket { fd, ops, handle, allocator } = self;
+        handle.moved_to(this_shard_id()).then(move |handle: ConntrackHandle| {
+            let csi: Box<dyn ConnectedSocketImpl> = Box::new(PosixConnectedSocketImpl {
+                _fd: PollableFd::from_file_desc(fd),
+                _ops: ops,
+                _handle: handle,
+                _allocator: allocator,
+            });
+            make_ready_future(ConnectedSocket::from_impl(csi))
+        })
+    }
+}
+
 /// A connected kernel socket: its descriptor, the option implementation of its protocol,
 /// and the connection tracking handle of the listener that accepted it, if any.
 pub struct PosixConnectedSocketImpl {
@@ -1442,6 +1394,17 @@ impl ConnectedSocketImpl for PosixConnectedSocketImpl {
     }
     fn shutdown_output(&mut self) {
         shutdown_socket_fd(&mut self._fd, SHUT_WR);
+    }
+    fn detach(&mut self) -> Option<DetachedSocket> {
+        // The duplicate names the same connection: closing this socket's own descriptor
+        // afterwards ends nothing, and takes it out of this shard's poller.
+        let fd = self._fd.get_file_desc_ref().dup_cloexec().ok()?;
+        Some(DetachedSocket {
+            fd,
+            ops: self._ops,
+            handle: std::mem::take(&mut self._handle),
+            allocator: self._allocator,
+        })
     }
     fn set_nodelay(&mut self, nodelay: bool) -> Result<(), ExceptionPtr> {
         self._ops.set_nodelay(self._fd.get_file_desc_ref(), nodelay)
@@ -2111,7 +2074,6 @@ impl DataSourceImpl for PosixDataSourceImpl {
                     std::cmp::max(me._config.buffer_size, me._config.min_buffer_size);
             }
             add_bytes_received(b.size() as u64);
-            note_received(b.size() as u64);
             make_ready_future(b)
         })
     }
@@ -3163,55 +3125,6 @@ fn posix_network_stack_network_interfaces() -> Result<Vec<NetworkInterface>, Exc
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_shard_is_idle_below_a_kibibyte_and_a_level_busier_for_each_doubling() {
-        assert_eq!(activity_level(0), 0);
-        assert_eq!(activity_level(ACTIVITY_QUIET_BYTES - 1), 0);
-        assert_eq!(activity_level(ACTIVITY_QUIET_BYTES), 1);
-        assert_eq!(activity_level(2 * ACTIVITY_QUIET_BYTES - 1), 1);
-        assert_eq!(activity_level(2 * ACTIVITY_QUIET_BYTES), 2);
-        assert_eq!(activity_level(300 << 10), 9);
-        assert_eq!(activity_level(u64::MAX), 54);
-    }
-
-    #[test]
-    fn a_new_connection_goes_to_the_least_busy_shard_and_then_to_the_emptiest() {
-        // Nobody busy: by the count of connections, the first of the emptiest.
-        assert_eq!(least_loaded(&[0, 0, 0, 0], &[0, 0, 0, 0]), 0);
-        assert_eq!(least_loaded(&[1, 0, 0, 1], &[0, 0, 0, 0]), 1);
-        assert_eq!(least_loaded(&[2, 1, 1, 1], &[0, 0, 0, 0]), 1);
-        // A shard with one idle connection is taken before one whose single connection works.
-        assert_eq!(least_loaded(&[1, 1, 1, 1], &[200 << 10, 300, 150 << 10, 250 << 10]), 1);
-        // Busy ones: the one that received the least, by doublings.
-        assert_eq!(least_loaded(&[2, 2, 2, 2], &[400 << 10, 380 << 10, 150 << 10, 420 << 10]), 2);
-        // As busy as each other within a factor of two: the count decides.
-        assert_eq!(least_loaded(&[3, 2, 4, 2], &[300 << 10, 400 << 10, 280 << 10, 500 << 10]), 1);
-        // A shard the table does not follow counts as idle, and no shard at all gives the first.
-        assert_eq!(least_loaded(&[1, 1], &[200 << 10]), 1);
-        assert_eq!(least_loaded(&[], &[]), 0);
-        // A shard with no connection open is idle whatever it received: a listener on one
-        // shard alone, which takes a connection at a time, gets the next one there too.
-        assert_eq!(least_loaded(&[0, 0, 0], &[900 << 10, 0, 0]), 0);
-        assert_eq!(least_loaded(&[0, 1], &[900 << 10, 0]), 0);
-    }
-
-    #[test]
-    fn what_a_shard_received_counts_half_after_each_half_life() {
-        // The last shards of the table, which no engine of a test runs.
-        let (a, b) = (&RECENT_BYTES[TRACKED_SHARDS - 1], &RECENT_BYTES[TRACKED_SHARDS - 2]);
-        let start = HALVED_AT_MS.load(Ordering::Relaxed);
-        a.store(64 << 10, Ordering::Relaxed);
-        b.store(3, Ordering::Relaxed);
-        halve_recent(start + ACTIVITY_HALF_LIFE_MS - 1);
-        assert_eq!(a.load(Ordering::Relaxed), 64 << 10, "less than a half-life passed");
-        halve_recent(start + 3 * ACTIVITY_HALF_LIFE_MS);
-        assert_eq!((a.load(Ordering::Relaxed), b.load(Ordering::Relaxed)), (8 << 10, 0));
-        halve_recent(start + 3 * ACTIVITY_HALF_LIFE_MS + 5);
-        assert_eq!(a.load(Ordering::Relaxed), 8 << 10, "halved once for each period");
-        halve_recent(start + 1_000 * ACTIVITY_HALF_LIFE_MS);
-        assert_eq!(a.load(Ordering::Relaxed), 0);
-    }
 
     #[test]
     fn system_error_code_reads_a_failed_bind() {
