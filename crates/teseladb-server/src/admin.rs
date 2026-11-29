@@ -565,8 +565,26 @@ fn lsm_shape(out: &mut String, cores: &[(usize, crate::data::LsmSizes)]) {
             }
         }
     }
+    let name = "teseladb_core_flushes_asked_total";
+    let _ = writeln!(
+        out,
+        "# HELP {name} Memtables each core asked its storage to flush before they were full, by \
+         cause (012 FR-042)."
+    );
+    let _ = writeln!(out, "# TYPE {name} counter");
+    for (core, s) in cores {
+        for (cause, n) in crate::data::FLUSH_CAUSES.iter().zip(s.flushes_asked) {
+            let _ = writeln!(out, "{name}{{core=\"{core}\",cause=\"{cause}\"}} {n}");
+        }
+    }
     type PerCore = (&'static str, &'static str, &'static str, fn(&crate::data::LsmSizes) -> u64);
-    let per_core: [PerCore; 4] = [
+    let per_core: [PerCore; 5] = [
+        (
+            "teseladb_lsm_value_blocks_dropped_total",
+            "counter",
+            "Blocks of value files each core's caches let go of for a newer version of their key.",
+            |s| s.value_blocks_dropped,
+        ),
         ("teseladb_lsm_history_versions", "gauge", "Versions in each core's history files.", |s| {
             s.history_shape.0
         }),
@@ -1232,7 +1250,7 @@ impl AdminBackend for NodeAdmin {
         }
         let lsm: Vec<(usize, crate::data::LsmSizes)> = (0..self.handle.senders.len())
             .filter_map(|core| match self.ask(core, |tx| NodeMsg::Data(DataReq::Lsm, tx))? {
-                Ok(DataReply::Lsm(sizes)) => Some((core, sizes)),
+                Ok(DataReply::Lsm(sizes)) => Some((core, *sizes)),
                 _ => None,
             })
             .collect();
@@ -2137,6 +2155,8 @@ mod tests {
             level_blocks: vec![2, 30],
             history_shape: (5000, 70),
             block_bytes_written: [16_000, 1_500],
+            value_blocks_dropped: 12,
+            flushes_asked: [1, 2, 3, 4, 5, 6],
             ..Default::default()
         };
         let mut out = String::new();
@@ -2149,6 +2169,11 @@ mod tests {
             "teseladb_lsm_history_blocks{core=\"3\"} 70",
             "teseladb_lsm_block_raw_bytes_total{core=\"3\"} 16000",
             "teseladb_lsm_block_stored_bytes_total{core=\"3\"} 1500",
+            "teseladb_lsm_value_blocks_dropped_total{core=\"3\"} 12",
+            "teseladb_core_flushes_asked_total{core=\"3\",cause=\"memory\"} 1",
+            "teseladb_core_flushes_asked_total{core=\"3\",cause=\"log\"} 2",
+            "teseladb_core_flushes_asked_total{core=\"3\",cause=\"snapshot\"} 5",
+            "teseladb_core_flushes_asked_total{core=\"3\",cause=\"checkpoint\"} 6",
             "# TYPE teseladb_lsm_block_raw_bytes_total counter",
         ] {
             assert!(out.lines().any(|l| l == line), "{line} in {out}");

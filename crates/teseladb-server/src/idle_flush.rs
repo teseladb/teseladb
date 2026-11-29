@@ -24,6 +24,17 @@ pub struct IdleFlush {
     pub flushed_at: Nanos,
 }
 
+/// Why a core flushes a memtable that is not full ([`IdleFlush::step_why`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// Its ranges applied nothing for [`IDLE_FLUSH`] and one holds its log back.
+    Idle,
+    /// A snapshot someone waits for is held back by the release floor.
+    Snapshot,
+    /// A range held its log back for [`CHECKPOINT_EVERY`].
+    Checkpoint,
+}
+
 impl IdleFlush {
     /// The next state after a pass that saw `applied`, with a range holding its log back
     /// (`held`) and the mark of the snapshots waited for that the floor holds back (`awaits`),
@@ -36,6 +47,20 @@ impl IdleFlush {
         awaits: Option<u64>,
         now: Nanos,
     ) -> (IdleFlush, bool) {
+        let (next, why) = self.step_why(applied, held, awaits, now);
+        (next, why.is_some())
+    }
+
+    /// [`IdleFlush::step`], telling why it flushes when it does: the node counts its flushes by
+    /// cause.
+    #[must_use]
+    pub fn step_why(
+        self,
+        applied: u64,
+        held: bool,
+        awaits: Option<u64>,
+        now: Nanos,
+    ) -> (IdleFlush, Option<Why>) {
         // A snapshot waited for is flushed for once per mark, however busy the core: the replica
         // that needs it, or the split or replica change of its range, waits for it.
         let for_snapshot = awaits.is_some() && awaits != self.served;
@@ -44,20 +69,26 @@ impl IdleFlush {
         // journal files: a core that always applies something is never idle.
         let checkpoint = held && now.saturating_since(self.flushed_at) >= CHECKPOINT_EVERY;
         let mut next = IdleFlush { served: awaits, ..self };
-        let flush = if applied == self.seen {
+        let idle = if applied == self.seen {
             let idle = !self.flushed && held && now.saturating_since(self.since) >= IDLE_FLUSH;
             if idle {
                 next.flushed = true;
             }
-            idle || for_snapshot || checkpoint
+            idle
         } else {
             next = IdleFlush { seen: applied, since: now, flushed: false, ..next };
-            for_snapshot || checkpoint
+            false
         };
-        if flush {
+        let why = match (for_snapshot, idle, checkpoint) {
+            (true, _, _) => Some(Why::Snapshot),
+            (_, true, _) => Some(Why::Idle),
+            (_, _, true) => Some(Why::Checkpoint),
+            _ => None,
+        };
+        if why.is_some() {
             next.flushed_at = now;
         }
-        (next, flush)
+        (next, why)
     }
 }
 
@@ -70,6 +101,24 @@ mod tests {
     /// mark; without one the memtable waits for [`IDLE_FLUSH`] of quiet (seed 2361 of the
     /// simulator's `search`: a core that applied something every second never was idle, and a
     /// range born from a split never got its snapshot to the replica that needed it).
+    #[test]
+    fn a_flush_says_why() {
+        let t0 = Nanos::from_secs(5);
+        let quiet = IdleFlush { seen: 7, since: t0, ..IdleFlush::default() };
+        // A snapshot waited for, before anything else.
+        assert_eq!(quiet.step_why(7, true, Some(1), t0).1, Some(Why::Snapshot));
+        // A quiet spell with the log held back.
+        let later = Nanos(t0.0 + IDLE_FLUSH.0);
+        assert_eq!(quiet.step_why(7, true, None, later).1, Some(Why::Idle));
+        // A busy core whose log is held back for long.
+        let busy = IdleFlush { flushed_at: t0, ..quiet };
+        let late = Nanos(t0.0 + CHECKPOINT_EVERY.0);
+        assert_eq!(busy.step_why(8, true, None, late).1, Some(Why::Checkpoint));
+        assert_eq!(busy.step_why(8, true, None, t0).1, None);
+        // `step` flushes when there is a reason.
+        assert!(quiet.step(7, true, Some(1), t0).1 && !busy.step(8, true, None, t0).1);
+    }
+
     #[test]
     fn a_snapshot_waited_for_flushes_the_memtable_at_once() {
         let t0 = Nanos::from_secs(5);

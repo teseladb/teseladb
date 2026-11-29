@@ -474,6 +474,18 @@ impl Reader {
         }
     }
 
+    /// Drops block `block` of value file `file` from both caches, ready or as its writer left
+    /// it (FR-052).
+    pub(crate) fn drop_value_block(&mut self, file: u64, block: u32) {
+        let slots = [block, WRITTEN_SLOT.saturating_add(block)];
+        self.cache.drop_blocks(file, slots);
+        if let Some(shared) = &self.shared {
+            for slot in slots {
+                shared.drop_slot(file, slot);
+            }
+        }
+    }
+
     /// Keeps data block `block` of `file` as its writer left it (FR-048), for the first reader
     /// that comes to it ([`Reader::unpack_written`]).
     pub(crate) fn keep_written(&mut self, file: u64, block: u32, payload: Bytes) {

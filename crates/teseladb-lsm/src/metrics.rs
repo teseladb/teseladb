@@ -35,6 +35,9 @@ pub struct LsmMetrics {
     pub cache_misses_total: u64,
     /// `lsm_compactions_total`.
     pub compactions_total: u64,
+    /// `lsm_value_blocks_dropped_total`: blocks of value files the caches let go of because a
+    /// flush wrote a newer version of their key (FR-052).
+    pub value_blocks_dropped_total: u64,
     /// `lsm_freezes_total{cause="full"}`: memtables frozen because they were full (012 FR-042).
     pub freezes_full_total: u64,
     /// `lsm_freezes_total{cause="asked"}`: memtables frozen because whoever applies the writes
@@ -206,6 +209,7 @@ impl Lsm {
             cache_hits_total: r.cache.hits,
             cache_misses_total: r.cache.misses,
             compactions_total: c.compactions,
+            value_blocks_dropped_total: c.value_blocks_dropped,
             freezes_full_total: c.freezes_full,
             freezes_asked_total: c.freezes_asked,
             stalls_total: c.stalls,

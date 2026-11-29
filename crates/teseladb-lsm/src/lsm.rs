@@ -126,6 +126,8 @@ pub(crate) struct Counters {
     pub(crate) compactions: u64,
     /// Memtables frozen because they were full, and because whoever applies the writes asked
     /// ([`Lsm::flush`]: a core for its log, for the node's memory, at rest or at its stop).
+    /// Blocks of value files the caches let go of for a newer version of their key (FR-052).
+    pub(crate) value_blocks_dropped: u64,
     pub(crate) freezes_full: u64,
     pub(crate) freezes_asked: u64,
     pub(crate) stalls: u64,
@@ -294,6 +296,9 @@ pub struct Lsm {
     pub(crate) dict_written: crate::dict::Written,
     /// The version readers on other threads take (FR-026).
     pub(crate) shared: crate::concurrent::SharedLsm,
+    /// Where the newest separated values its flushes wrote are, by key (FR-052): its flushes
+    /// and compactions move it on, and the caches let go of what it drops.
+    pub(crate) value_track: Arc<std::sync::Mutex<crate::value_track::ValueTrack>>,
 }
 
 impl Lsm {
@@ -394,6 +399,7 @@ impl Lsm {
             counters: Counters::default(),
             dict_written: crate::dict::Written::new(),
             shared,
+            value_track: Arc::default(),
         };
         lsm.refresh_gc();
         Ok((lsm, flushed))

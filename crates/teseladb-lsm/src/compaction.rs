@@ -518,6 +518,9 @@ pub(crate) struct CompactJob {
     keeps: bool,
     /// What it learns of the collections it writes, with [`Codec::ZstdDict`](crate::Codec).
     training: Option<Training>,
+    /// Where the core's newest separated values are, which the values this job writes move
+    /// (FR-052).
+    track: Option<std::sync::Arc<std::sync::Mutex<crate::value_track::ValueTrack>>>,
     /// The bytes written per collection since its dictionary, after its edit.
     dict_written: Option<crate::dict::Written>,
     /// The key ring of encrypted outputs (013 FR-015).
@@ -590,6 +593,7 @@ impl CompactJob {
             pack: cfg.pack_documents,
             keeps: cfg.keep_written,
             training: None,
+            track: None,
             dict_written: None,
             encryption: cfg.encryption.clone(),
             separation: cfg.value_separation_bytes,
@@ -628,6 +632,16 @@ impl CompactJob {
     /// The compaction writing with the collections' dictionaries and training them.
     pub(crate) fn with_training(self, training: Training) -> CompactJob {
         CompactJob { training: Some(training), ..self }
+    }
+
+    /// The compaction telling `track` where it leaves the separated values it writes for its
+    /// level files: those of a value file it collects, and those it finds with their keys
+    /// (FR-052).
+    pub(crate) fn tracking(
+        self,
+        track: std::sync::Arc<std::sync::Mutex<crate::value_track::ValueTrack>>,
+    ) -> CompactJob {
+        CompactJob { track: Some(track), ..self }
     }
 
     /// An export of `spec` from the files `inputs` (in order of precedence), which links the
@@ -903,6 +917,21 @@ impl CompactJob {
                 Val::Inline(v) if goes_apart => Some(o.values.put(&ikey, v)),
                 Val::Inline(_) => None,
             };
+            // A value this job wrote in a value file of its own (FR-052): set apart for the
+            // history it is not left for the block cache, and in the level file it is where
+            // the track finds the value of its version from here on.
+            if let (true, Some((file, _)), Some(track)) = (goes_apart, &stored, &self.track) {
+                if apart {
+                    o.values.forget_last();
+                } else {
+                    let at = crate::value_track::Place {
+                        file: *file,
+                        block: o.values.last_block(),
+                        ts: c.ts,
+                    };
+                    track.lock().unwrap_or_else(std::sync::PoisonError::into_inner).place(&key, at);
+                }
+            }
             let w = match &mut o.history {
                 Some((_, h)) if apart => h,
                 _ => &mut o.writer,

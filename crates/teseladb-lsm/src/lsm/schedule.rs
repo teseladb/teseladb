@@ -178,6 +178,10 @@ impl Lsm {
     /// [`Codec::ZstdDict`].
     pub(super) fn compaction(&self, plan: compaction::Plan) -> CompactJob {
         let job = CompactJob::new(&self.cfg, plan, self.gc.clone());
+        let job = match self.cfg.track_values {
+            true => job.tracking(self.value_track.clone()),
+            false => job,
+        };
         match self.cfg.codec {
             Codec::ZstdDict => {
                 let written = self.dict_written.clone();

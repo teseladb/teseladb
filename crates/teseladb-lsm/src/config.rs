@@ -88,6 +88,10 @@ pub struct LsmConfig {
     /// that the flush of what freezes lets the log go of everything that filled it. A memtable
     /// that reached twice its budget meanwhile is frozen without waiting.
     pub freeze_at_boundary: bool,
+    /// Whether the block caches let go of the block of a separated value once a flush writes a
+    /// newer version of its key (FR-052); `false` leaves every such block there until its
+    /// value file goes.
+    pub track_values: bool,
 }
 
 /// Default size of a dictionary: zstd's own default for trained dictionaries.
@@ -125,6 +129,7 @@ impl Default for LsmConfig {
             pack_documents: true,
             keep_written: true,
             freeze_at_boundary: false,
+            track_values: true,
         }
     }
 }
@@ -162,6 +167,11 @@ pub const KEEP_WRITTEN_ENV: &str = "TESELADB_KEEP_WRITTEN";
 /// log in memory. Not an option of the node.
 pub const FREEZE_AT_BOUNDARY_ENV: &str = "TESELADB_FREEZE_AT_BOUNDARY";
 
+/// The environment variable that turns [`LsmConfig::track_values`] off, with the value `off`,
+/// for a diagnosis run that measures what the blocks of superseded values take of the block
+/// cache. Not an option of the node.
+pub const TRACK_VALUES_ENV: &str = "TESELADB_TRACK_VALUES";
+
 /// The environment variable that sets [`LsmConfig::l0_down`] for a diagnosis run: tiers of level
 /// 0 are each one more source for every scan (002 runs p42-p43). Not an option of the node.
 pub const L0_DOWN_ENV: &str = "TESELADB_L0_DOWN";
@@ -189,6 +199,16 @@ impl LsmConfig {
     pub fn with_keep_written_from(mut self, env: Option<&str>) -> LsmConfig {
         if env.map(str::trim) == Some("off") {
             self.keep_written = false;
+        }
+        self
+    }
+
+    /// This configuration with [`LsmConfig::track_values`] off when [`TRACK_VALUES_ENV`]'s value
+    /// `env` is `off`; otherwise as it is.
+    #[must_use]
+    pub fn with_track_values_from(mut self, env: Option<&str>) -> LsmConfig {
+        if env.map(str::trim) == Some("off") {
+            self.track_values = false;
         }
         self
     }

@@ -72,6 +72,7 @@ mod size;
 mod skiplist;
 pub mod sst;
 mod time_iter;
+mod value_track;
 mod version;
 
 pub use cache::{BlockMemory, CACHE_KINDS};
@@ -81,7 +82,7 @@ pub use concurrent::{
 };
 pub use config::{
     Codec, Encryption, FREEZE_AT_BOUNDARY_ENV, KEEP_WRITTEN_ENV, L0_DOWN_ENV, L0_TRIGGER_ENV,
-    LsmConfig,
+    LsmConfig, TRACK_VALUES_ENV,
 };
 pub use shared::Published;
 
