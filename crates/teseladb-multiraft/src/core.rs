@@ -2615,6 +2615,16 @@ impl<S: StateMachine> MultiRaftCore<S> {
             .any(|g| self.groups.get(g).is_some_and(|grp| grp.pending_snap.is_some()))
     }
 
+    /// The snapshots a replica or the layer above waits for that the release floor holds back
+    /// ([`MultiRaftCore::snapshot_awaits_flush`]), each with the index it was taken at: the
+    /// layer above flushes for them only when what is not flushed yet reaches down to one.
+    pub fn snapshots_awaiting_flush(&self) -> impl Iterator<Item = (GroupId, u64)> + '_ {
+        self.floor_waits.iter().filter_map(|g| {
+            let waits = self.groups.get(g)?.pending_snap.as_ref()?;
+            Some((*g, waits.0.index))
+        })
+    }
+
     /// While [`MultiRaftCore::snapshot_awaits_flush`], a mark that changes each time a snapshot
     /// begins to wait: the layer above flushes once per mark, so a snapshot that starts waiting
     /// while an earlier one still waits gets its own flush (on a busy core, the one flush owed for

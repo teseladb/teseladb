@@ -44,17 +44,40 @@ pub struct NodePressure {
     memtables_share: u64,
 }
 
+/// The environment variable that sets, in MiB, the most the Raft logs of a node take on disk
+/// together, in place of [`LOG_BUDGET`], for a diagnosis run that measures the flushes a core
+/// makes for its log. Not an option of the node.
+pub const LOG_BUDGET_ENV: &str = "TESELADB_LOG_BUDGET_MIB";
+
+/// The budget of the node's logs given [`LOG_BUDGET_ENV`]'s value `env`: that many MiB when it
+/// is a whole number from 64 to 65,536, or else [`LOG_BUDGET`].
+pub fn log_budget_from(env: Option<&str>) -> u64 {
+    let asked = env.and_then(|v| v.trim().parse::<u64>().ok());
+    asked.filter(|mib| (64..=65_536).contains(mib)).map_or(LOG_BUDGET, |mib| mib << 20)
+}
+
 impl NodePressure {
     /// The pressure of a node of `cores` cores whose logs have segments of `segment` bytes, with
     /// `memtables` bytes for its memtables (the sum of every core's part, 012 FR-013) and
     /// `core_memory` bytes of memory in each core (`u64::MAX` when the node does not know it).
     pub fn new(cores: u16, segment: u64, memtables: u64, core_memory: u64) -> NodePressure {
+        NodePressure::with_log_budget(cores, segment, memtables, core_memory, LOG_BUDGET)
+    }
+
+    /// [`NodePressure::new`] with `log_budget` bytes for the logs of every core together.
+    pub fn with_log_budget(
+        cores: u16,
+        segment: u64,
+        memtables: u64,
+        core_memory: u64,
+        log_budget: u64,
+    ) -> NodePressure {
         let cores = u64::from(cores.max(1));
         let memtables_budget = memtables.clamp(1, MEMTABLES_BUDGET);
         NodePressure {
             memtables: AtomicU64::new(0),
             memtables_budget,
-            log_cap: (LOG_BUDGET / cores).max(LOG_SEGMENTS_KEPT.saturating_mul(segment)),
+            log_cap: (log_budget / cores).max(LOG_SEGMENTS_KEPT.saturating_mul(segment)),
             log_memory_cap: match core_memory {
                 u64::MAX => u64::MAX,
                 known => (known / LOG_MEMORY_PART).max(1),
@@ -157,6 +180,28 @@ mod tests {
 
     fn at(secs: u64) -> Nanos {
         Nanos::from_secs(secs)
+    }
+
+    #[test]
+    fn a_larger_budget_for_the_logs_lets_each_core_keep_more_of_its_own() {
+        let none = Relief::default();
+        let for_log = Relief { flush: true, snapshots: true, entries: false };
+        // 256 MiB between eight cores: 32 MiB each, and 40 MiB of log is over it.
+        let node = Arc::new(NodePressure::new(8, 8 * MIB, u64::MAX, u64::MAX));
+        let mut core = CorePressure::new(node);
+        assert_eq!(core.step((MIB, MIB), (40 * MIB, 0), at(1)), for_log);
+        // With 1 GiB each core keeps 128 MiB.
+        let node =
+            Arc::new(NodePressure::with_log_budget(8, 8 * MIB, u64::MAX, u64::MAX, 1024 * MIB));
+        let mut core = CorePressure::new(node);
+        assert_eq!(core.step((MIB, MIB), (40 * MIB, 0), at(1)), none);
+        assert_eq!(core.step((MIB, MIB), (136 * MIB, 0), at(9)), for_log);
+        // The variable gives the budget in MiB, within bounds.
+        assert_eq!(log_budget_from(None), LOG_BUDGET);
+        assert_eq!(log_budget_from(Some(" 1024 ")), 1024 * MIB);
+        assert_eq!(log_budget_from(Some("8")), LOG_BUDGET);
+        assert_eq!(log_budget_from(Some("many")), LOG_BUDGET);
+        assert_eq!(LOG_BUDGET_ENV, "TESELADB_LOG_BUDGET_MIB");
     }
 
     #[test]

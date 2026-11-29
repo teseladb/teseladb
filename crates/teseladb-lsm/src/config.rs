@@ -167,6 +167,11 @@ pub const KEEP_WRITTEN_ENV: &str = "TESELADB_KEEP_WRITTEN";
 /// log in memory. Not an option of the node.
 pub const FREEZE_AT_BOUNDARY_ENV: &str = "TESELADB_FREEZE_AT_BOUNDARY";
 
+/// The environment variable that sets [`LsmConfig::memtable_bytes`], in MiB, for a diagnosis
+/// run that measures the size of a core's memtable against its flushes and its memory. Not an
+/// option of the node.
+pub const MEMTABLE_ENV: &str = "TESELADB_MEMTABLE_MIB";
+
 /// The environment variable that turns [`LsmConfig::track_values`] off, with the value `off`,
 /// for a diagnosis run that measures what the blocks of superseded values take of the block
 /// cache. Not an option of the node.
@@ -199,6 +204,17 @@ impl LsmConfig {
     pub fn with_keep_written_from(mut self, env: Option<&str>) -> LsmConfig {
         if env.map(str::trim) == Some("off") {
             self.keep_written = false;
+        }
+        self
+    }
+
+    /// This configuration with memtables of [`MEMTABLE_ENV`]'s value `env` in MiB, when it is a
+    /// whole number from 1 to 1,024; otherwise as it is.
+    #[must_use]
+    pub fn with_memtable_from(mut self, env: Option<&str>) -> LsmConfig {
+        let wanted = env.and_then(|v| v.trim().parse::<u64>().ok());
+        if let Some(mib) = wanted.filter(|mib| (1..=1024).contains(mib)) {
+            self.memtable_bytes = mib << 20;
         }
         self
     }
@@ -268,6 +284,10 @@ mod tests {
     #[test]
     fn the_level_0_trigger_changes_only_for_a_diagnosis_and_below_the_slow_down() {
         let c = LsmConfig::default();
+        assert_eq!(c.clone().with_memtable_from(None).memtable_bytes, c.memtable_bytes);
+        assert_eq!(c.clone().with_memtable_from(Some(" 32 ")).memtable_bytes, 32 << 20);
+        assert_eq!(c.clone().with_memtable_from(Some("0")).memtable_bytes, c.memtable_bytes);
+        assert_eq!(c.clone().with_memtable_from(Some("big")).memtable_bytes, c.memtable_bytes);
         assert_eq!(c.clone().with_l0_trigger_from(None).l0_trigger, c.l0_trigger);
         assert_eq!(c.clone().with_l0_trigger_from(Some("2")).l0_trigger, 2);
         assert_eq!(c.clone().with_l0_trigger_from(Some(" 3 ")).l0_trigger, 3);

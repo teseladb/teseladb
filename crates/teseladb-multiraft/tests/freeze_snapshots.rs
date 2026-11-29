@@ -264,6 +264,31 @@ fn a_group_that_wrote_little_takes_its_snapshot_at_the_freeze_too() {
     assert_eq!((c.snapshot_index(A), c.snapshot_index(B)), (last, little));
 }
 
+/// The snapshots someone waits for that the release floor holds back, each with its index: the
+/// layer above flushes for them only what they cover (012 FR-044).
+#[test]
+fn the_core_names_the_snapshots_that_wait_for_a_flush() {
+    let mut c = Core::open(NEVER);
+    c.group(A, Vec::new());
+    c.group(B, Vec::new());
+    assert_eq!(c.core.snapshots_awaiting_flush().count(), 0);
+    let (a, b) = (c.write(A), c.write(B));
+    // Asked for now, A's snapshot waits for what it wrote to be flushed; B's was not asked.
+    assert!(c.core.snapshot_now(A));
+    assert_eq!(c.core.snapshots_awaiting_flush().collect::<Vec<_>>(), vec![(A, a)]);
+    assert!(c.core.snapshot_now(B));
+    let mut waiting: Vec<_> = c.core.snapshots_awaiting_flush().collect();
+    waiting.sort_unstable();
+    assert_eq!(waiting, vec![(A, a), (B, b)]);
+    // The flush of what they wrote saves both.
+    c.storage.borrow_mut().freezes += 1;
+    let full = std::mem::take(&mut c.storage.borrow_mut().active);
+    c.storage.borrow_mut().frozen.push_back(full);
+    c.flush_one();
+    assert_eq!((c.snapshot_index(A), c.snapshot_index(B)), (a, b));
+    assert_eq!(c.core.snapshots_awaiting_flush().count(), 0);
+}
+
 #[test]
 fn a_group_with_another_replica_keeps_its_snapshots_as_they_were() {
     let mut c = Core::open(2);

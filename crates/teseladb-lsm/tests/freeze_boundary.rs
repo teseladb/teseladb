@@ -67,6 +67,26 @@ fn without_the_setting_a_memtable_freezes_at_the_write_that_fills_it() {
     assert!(lsm.memtables_bytes().1 < budget);
 }
 
+/// A snapshot that waits for the release floor needs the active memtable flushed only when it
+/// holds an entry the snapshot covers (012 FR-044): what is frozen already is on its way to a
+/// file, and what was written after the snapshot is not its business.
+#[test]
+fn the_active_memtable_says_whether_it_holds_an_entry_up_to_an_index() {
+    let mut disk = MemDisk::new();
+    let mut lsm = open(&small(), &mut disk);
+    assert!(!lsm.active_holds(G, 9));
+    write(&mut lsm, 1, 3);
+    assert!(lsm.active_holds(G, 3) && lsm.active_holds(G, 1) && lsm.active_holds(G, 9));
+    assert!(!lsm.active_holds(G, 0));
+    assert!(!lsm.active_holds(GroupId(2), 9), "another range has nothing there");
+    // Frozen, those entries wait for their own flush: the new active memtable holds none.
+    lsm.flush();
+    assert!(lsm.has_frozen() && !lsm.active_holds(G, 3));
+    // What is written after an index is not held up to it.
+    write(&mut lsm, 4, 2);
+    assert!(!lsm.active_holds(G, 3) && lsm.active_holds(G, 4));
+}
+
 #[test]
 fn the_setting_is_on_for_a_node_unless_its_variable_says_off() {
     let on = LsmConfig::default().with_freeze_at_boundary_from(None);

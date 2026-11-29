@@ -280,6 +280,7 @@ pub fn node_config(o: &StartOpts) -> NodeConfig {
         }
         .with_keep_written_from(std::env::var(teseladb_lsm::KEEP_WRITTEN_ENV).ok().as_deref())
         .with_track_values_from(std::env::var(teseladb_lsm::TRACK_VALUES_ENV).ok().as_deref())
+        .with_memtable_from(std::env::var(teseladb_lsm::MEMTABLE_ENV).ok().as_deref())
         // A core freezes its full memtable once its groups' snapshots are taken (012 FR-042).
         .with_freeze_at_boundary_from(
             std::env::var(teseladb_lsm::FREEZE_AT_BOUNDARY_ENV).ok().as_deref(),

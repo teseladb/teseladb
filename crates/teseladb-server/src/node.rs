@@ -1149,11 +1149,15 @@ impl Node {
         });
         // The entries of a core's log live in its memory (023 FR-028).
         let core_memory = memory.map_or(u64::MAX, |m| m.per_core());
-        let pressure = Arc::new(NodePressure::new(
+        let log_budget = crate::pressure::log_budget_from(
+            std::env::var(crate::pressure::LOG_BUDGET_ENV).ok().as_deref(),
+        );
+        let pressure = Arc::new(NodePressure::with_log_budget(
             cores,
             cfg.storage.wal_segment_size,
             memtables,
             core_memory,
+            log_budget,
         ));
         // Where each core runs (012 FR-006): shard k on the k-th CPU of the engine's cpuset.
         let cpus: Vec<Option<usize>> = match engine_cfg.cpus.is_empty() {
