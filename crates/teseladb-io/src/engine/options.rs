@@ -201,6 +201,17 @@ fn small_pages_args(off: bool) -> Vec<String> {
     }
 }
 
+/// The variable that leaves each shard's page array in huge pages, with the value `on`, for a
+/// diagnosis run that measures what keeping it in small pages costs and saves (023 FR-058).
+/// Not an option of the node.
+pub const PAGE_ARRAY_HUGE_ENV: &str = "TESELADB_ENGINE_PAGE_ARRAY_HUGE";
+
+/// Whether the value `env` of [`PAGE_ARRAY_HUGE_ENV`] leaves the page arrays in huge pages.
+#[must_use]
+pub fn page_array_huge(env: Option<&str>) -> bool {
+    env.map(str::trim) == Some("on")
+}
+
 /// The variable that makes the engine lock its memory and fault it all in as it starts, with the
 /// value `1`, for a diagnosis run (023 FR-044): no shard then waits for the fault of a page it
 /// takes fresh, nor for the system to compact its memory for a huge page. On the one-node load a
@@ -421,6 +432,10 @@ impl EngineConfig {
         a.extend(stall_report_args(stall_reports_per_minute(reports.as_deref())));
         let huge_pages = std::env::var(HUGE_PAGES_ENV).ok();
         a.extend(small_pages_args(huge_pages_off(huge_pages.as_deref())));
+        // Not an option of the engine: it is told before it maps the memory of a shard.
+        let array = std::env::var(PAGE_ARRAY_HUGE_ENV).ok();
+        teseladb::engine::core::memory::PAGE_ARRAY_IN_SMALL_PAGES
+            .store(!page_array_huge(array.as_deref()), std::sync::atomic::Ordering::Relaxed);
         let lock = std::env::var(LOCK_MEMORY_ENV).ok();
         a.extend(lock_memory_args(locks_memory(lock.as_deref())));
         let release = std::env::var(MEMORY_RELEASE_ENV).ok();
@@ -803,6 +818,14 @@ mod tests {
         assert_eq!(pair(&a, "--memory-release-period-ms").as_deref(), Some("0"));
         // Without the variable the node leaves the engine's own period.
         assert!(!EngineConfig::default().args().iter().any(|x| x == "--memory-release-period-ms"));
+    }
+
+    #[test]
+    fn the_page_arrays_stay_in_small_pages_unless_the_variable_says_on() {
+        assert_eq!(PAGE_ARRAY_HUGE_ENV, "TESELADB_ENGINE_PAGE_ARRAY_HUGE");
+        assert!(!page_array_huge(None));
+        assert!(!page_array_huge(Some("off")));
+        assert!(page_array_huge(Some(" on ")));
     }
 
     #[test]
