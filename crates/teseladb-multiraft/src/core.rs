@@ -2223,6 +2223,12 @@ impl<S: StateMachine> MultiRaftCore<S> {
     ///
     /// A group with more replicas keeps its snapshots where they were: letting its entries go
     /// sooner would send a snapshot to a replica a few seconds behind.
+    ///
+    /// Only a group whose snapshot waits, or that applied `snapshot_entries` entries since its
+    /// last one, takes one here: those are the groups that hold the log. A snapshot's save goes
+    /// in its core's batch of the log with the sync of its file and of its directory, and the
+    /// writes of that batch wait for them: with every group saving one at each freeze the p99
+    /// of a write's wait for its log doubled (series s13 of 002).
     fn freeze_with_snapshots(&mut self, g: GroupId) {
         let behind = self.groups[&g].sm.flushes_pending();
         let alone = |conf: &ConfState| conf.voters.len() == 1 && conf.learners.is_empty();
@@ -2238,6 +2244,11 @@ impl<S: StateMachine> MultiRaftCore<S> {
             self.save_pending_snapshot(id);
             let grp = self.groups.get_mut(&id).expect("group");
             let applied = grp.sm.applied_index();
+            let waits = grp.pending_snap.is_some();
+            let due = applied >= grp.snap_index + self.cfg.snapshot_entries;
+            if !waits && !due {
+                continue;
+            }
             let waits_below = grp.pending_snap.as_ref().is_some_and(|(m, _)| m.index < applied);
             if !behind && waits_below && !grp.loading && grp.own.is_none() {
                 grp.pending_snap = None;
