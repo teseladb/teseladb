@@ -54,7 +54,7 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
 }
 
 /// The [`IoErrno`] of a system error.
-fn errno(e: &io::Error) -> IoErrno {
+pub(crate) fn errno(e: &io::Error) -> IoErrno {
     match e.raw_os_error() {
         Some(28) => IoErrno::NoSpace,
         Some(2) => IoErrno::NotFound,

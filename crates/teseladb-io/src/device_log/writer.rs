@@ -12,6 +12,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::io;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -26,19 +27,21 @@ use teseladb_devlog::port::LogReq;
 use teseladb_devlog::state::{CopyJob, LogState};
 use teseladb_raftlog::{Disk, IoDone, IoErrno, IoOp};
 use teseladb_stages::Stage;
+use teseladb_sys::process::Cpus;
 use teseladb_types::Bytes;
 
 use super::bound::{DeviceLogConfig, LogBound, LogDisk, Sink};
 use super::port::LogPort;
+use super::thread_writer::{self, Msg};
 use crate::IoClass;
 use crate::engine::NodeEngine;
 use crate::engine::disk::{IoGroups, ShardDisk};
 use crate::engine::post::ShardPost;
 
 /// How long the writer sleeps with nothing to do (a request or a result wakes it before that).
-const IDLE: Duration = Duration::from_millis(100);
+pub(super) const IDLE: Duration = Duration::from_millis(100);
 /// How long it waits before trying again on a full disk.
-const DISK_FULL_RETRY: Duration = Duration::from_secs(1);
+pub(super) const DISK_FULL_RETRY: Duration = Duration::from_secs(1);
 /// The stack of the writer's engine thread, the engine's default (128 KiB, as the reference
 /// engine's, from the shard's memory and without a guard page in a release build). The writer
 /// itself runs on a stack of its own ([`crate::engine::stacks::deep`]): in a debug build its
@@ -61,11 +64,51 @@ pub enum Req {
 #[derive(Debug, Default)]
 #[repr(align(64))]
 pub struct Shared {
-    stop: AtomicBool,
-    disk_full: AtomicBool,
-    syncs: AtomicU64,
+    pub(super) stop: AtomicBool,
+    pub(super) disk_full: AtomicBool,
+    pub(super) syncs: AtomicU64,
     /// The bytes of stack the writer found below it when it started.
-    room: AtomicU64,
+    pub(super) room: AtomicU64,
+}
+
+/// How a core's requests reach the writer.
+#[derive(Clone, Debug)]
+pub(crate) enum Way {
+    /// To a task of a shard: `log` names the writer there.
+    Shard { post: ShardPost, log: u64 },
+    /// To a thread of its own (012 FR-041).
+    Thread(mpsc::Sender<Msg>),
+}
+
+impl Way {
+    /// Hands what core `core` asked during a turn to the writer, in one message; `false` once
+    /// the writer is gone.
+    pub(crate) fn send(&self, core: u16, batch: Vec<Req>) -> bool {
+        match self {
+            Way::Shard { post, log } => {
+                let log = *log;
+                post.post(move || deliver(log, core, batch))
+            }
+            Way::Thread(mail) => mail.send(Msg::Reqs(core, batch)).is_ok(),
+        }
+    }
+
+    /// Wakes the writer, which looks at whether to stop.
+    fn wake(&self) {
+        match self {
+            Way::Shard { post, log } => {
+                let log = *log;
+                let _ = post.post(move || {
+                    if let Some(inbox) = WRITERS.with(|w| w.borrow().get(&log).cloned()) {
+                        inbox.signal.notify();
+                    }
+                });
+            }
+            Way::Thread(mail) => {
+                let _ = mail.send(Msg::Wake);
+            }
+        }
+    }
 }
 
 impl Shared {
@@ -75,7 +118,7 @@ impl Shared {
 }
 
 /// What a stopped writer gives back: the model of a disk it ran on.
-type Stopped = Option<Box<dyn Disk + Send>>;
+pub(super) type Stopped = Option<Box<dyn Disk + Send>>;
 
 /// What wakes the writer: a request, a result of its disk, or its stop.
 #[derive(Default)]
@@ -124,7 +167,7 @@ struct Inbox {
 }
 
 /// What the reads of a copy forward read, each at its offset, or their first error.
-type CopyRead = Result<Vec<(u64, Bytes)>, IoErrno>;
+pub(super) type CopyRead = Result<Vec<(u64, Bytes)>, IoErrno>;
 
 /// Runs the reads of a copy forward on `disk` all at once, in the background class apart from the
 /// log's, and hands what they read to the writer's `inbox`.
@@ -213,7 +256,7 @@ thread_local! {
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 /// Hands core `core`'s requests to writer `log` (on its shard).
-pub(crate) fn deliver(log: u64, core: u16, batch: Vec<Req>) {
+fn deliver(log: u64, core: u16, batch: Vec<Req>) {
     let Some(inbox) = WRITERS.with(|w| w.borrow().get(&log).cloned()) else { return };
     inbox.reqs.borrow_mut().extend(batch.into_iter().map(|r| (core, r)));
     inbox.signal.notify();
@@ -224,14 +267,14 @@ pub(crate) fn deliver(log: u64, core: u16, batch: Vec<Req>) {
 pub struct DeviceLog {
     shared: Arc<Shared>,
     recovered_files: usize,
-    post: ShardPost,
-    log: u64,
+    /// How its writer is reached.
+    way: Way,
     /// The writer's end, with the disk in memory it ran on.
     stopped: mpsc::Receiver<Stopped>,
 }
 
 /// What the writer found on start, for the ports.
-struct Started {
+pub(super) struct Started {
     files: usize,
     wals: Vec<BTreeSet<u64>>,
     answers: Vec<mpsc::Receiver<IoDone>>,
@@ -298,6 +341,40 @@ impl DeviceLog {
             return Err(gone());
         }
         let started = started_rx.recv().map_err(|_| gone())??;
+        let way = Way::Shard { post, log };
+        Ok(DeviceLog::with_ports(started, only, way, shared, stopped_rx))
+    }
+
+    /// [`DeviceLog::start`] over the files under `root`, with the writer on a thread of its own
+    /// instead of a shard (012 FR-041): the thread is free to run on `cpus`, the node's, or
+    /// without them on those of the thread that starts the log. The log's files and their
+    /// format are the same, so a data directory starts either way.
+    ///
+    /// # Errors
+    ///
+    /// The error of starting the thread or of reading the log.
+    pub fn start_on_thread(
+        root: PathBuf,
+        cores: u16,
+        cfg: DeviceLogConfig,
+        bound: Arc<LogBound>,
+        cpus: Option<Cpus>,
+    ) -> io::Result<(DeviceLog, Vec<LogPort>)> {
+        let shared = Arc::new(Shared::default());
+        let running = thread_writer::start(root, cores, cfg, (shared.clone(), bound), cpus)?;
+        let way = Way::Thread(running.mail);
+        Ok(DeviceLog::with_ports(running.started, None, way, shared, running.stopped))
+    }
+
+    /// The log of a writer that started, with the port of each of its cores (of `only` alone,
+    /// for a core's own log).
+    fn with_ports(
+        started: Started,
+        only: Option<u16>,
+        way: Way,
+        shared: Arc<Shared>,
+        stopped: mpsc::Receiver<Stopped>,
+    ) -> (DeviceLog, Vec<LogPort>) {
         let ports = started
             .wals
             .into_iter()
@@ -308,12 +385,10 @@ impl DeviceLog {
             })
             .filter(|(core, _)| only.is_none_or(|k| k == *core))
             .map(|(core, (wals, answers))| {
-                LogPort::new(core, (post.clone(), log), wals, answers, shared.clone())
+                LogPort::new(core, way.clone(), wals, answers, shared.clone())
             })
             .collect();
-        let dl =
-            DeviceLog { shared, recovered_files: started.files, post, log, stopped: stopped_rx };
-        Ok((dl, ports))
+        (DeviceLog { shared, recovered_files: started.files, way, stopped }, ports)
     }
 
     /// Files of the log found when it started.
@@ -344,12 +419,7 @@ impl DeviceLog {
 
     fn halt(&self) {
         self.shared.stop.store(true, Ordering::Release);
-        let log = self.log;
-        let _ = self.post.post(move || {
-            if let Some(inbox) = WRITERS.with(|w| w.borrow().get(&log).cloned()) {
-                inbox.signal.notify();
-            }
-        });
+        self.way.wake();
     }
 }
 
@@ -393,7 +463,7 @@ struct Group {
 
 /// What the writer handed to its disk.
 #[derive(Default)]
-struct Flight {
+pub(super) struct Flight {
     in_flight: usize,
     /// When the oldest sync waiting for the next group was taken.
     first_taken: Option<Instant>,
@@ -402,15 +472,25 @@ struct Flight {
 
 impl Flight {
     /// A sync of a core taken from its queue.
-    fn taken(&mut self, asked: Instant) {
+    pub(super) fn taken(&mut self, asked: Instant) {
         let now = Instant::now();
         let waited = u64::try_from(now.saturating_duration_since(asked).as_nanos());
         teseladb_stages::record(Stage::LogQueueWait, waited.unwrap_or(u64::MAX));
         self.first_taken.get_or_insert(now);
     }
 
+    /// No sync waits for a group any more.
+    pub(super) fn forget_taken(&mut self) {
+        self.first_taken = None;
+    }
+
+    /// An operation handed to the disk.
+    pub(super) fn handed_out(&mut self) {
+        self.in_flight += 1;
+    }
+
     /// The sync of a group starts with `ops`.
-    fn group_started(&mut self, ops: &[IoOp]) {
+    pub(super) fn group_started(&mut self, ops: &[IoOp]) {
         let now = Instant::now();
         if let Some(t) = self.first_taken.take() {
             teseladb_stages::record(Stage::LogTurnWait, since(t));
@@ -420,7 +500,7 @@ impl Flight {
     }
 
     /// A result back; `ended` if it ended the group's sync.
-    fn on_result(&mut self, done: &IoDone, ended: bool) {
+    pub(super) fn on_result(&mut self, done: &IoDone, ended: bool) {
         self.in_flight -= 1;
         let Some(g) = self.group.as_mut() else { return };
         if g.before > 0 {
@@ -440,10 +520,25 @@ impl Flight {
 }
 
 /// Hands each core its answers.
-fn answer(sinks: &mut [Sink], answers: teseladb_devlog::state::Answers) {
+pub(super) fn answer(sinks: &mut [Sink], answers: teseladb_devlog::state::Answers) {
     for (core, done) in answers {
         let _ = (sinks[usize::from(core)])(done);
     }
+}
+
+/// Where the answers of each of `cores` cores go until its task takes them, and what the log
+/// `state` recovered holds for the cores' ports.
+pub(super) fn open_sinks(state: &LogState, cores: u16) -> (Vec<Sink>, Started) {
+    let mut sinks: Vec<Sink> = Vec::new();
+    let mut answers = Vec::new();
+    let mut wals = Vec::new();
+    for core in 0..cores {
+        let (tx, rx) = mpsc::channel();
+        sinks.push(Box::new(move |d| tx.send(d).is_ok()));
+        answers.push(rx);
+        wals.push(state.segments_of(core).into_iter().collect());
+    }
+    (sinks, Started { files: state.files(), wals, answers })
 }
 
 /// The writer: recovers the log on `disk`, tells the starter what it found, then serves the cores
@@ -470,16 +565,8 @@ fn run(
     state.set_write_through(disk.writes_through());
     let inbox = Rc::new(Inbox::default());
     WRITERS.with(|w| w.borrow_mut().insert(log, inbox.clone()));
-    let mut sinks: Vec<Sink> = Vec::new();
-    let mut answers = Vec::new();
-    let mut wals = Vec::new();
-    for core in 0..cores {
-        let (tx, rx) = mpsc::channel();
-        sinks.push(Box::new(move |d| tx.send(d).is_ok()));
-        answers.push(rx);
-        wals.push(state.segments_of(core).into_iter().collect());
-    }
-    let _ = started.send(Ok(Started { files: state.files(), wals, answers }));
+    let (mut sinks, start) = open_sinks(&state, cores);
+    let _ = started.send(Ok(start));
     // The cores that recover from this log before it tidies its files: all of them, or its one.
     let mut recovering = if only.is_some() { 1 } else { usize::from(cores) };
     if recovering == 0 {
@@ -547,13 +634,13 @@ fn run(
                 flight.group_started(&ops);
             }
             if !state.has_waiting() && !state.syncing() {
-                flight.first_taken = None;
+                flight.forget_taken();
             }
             shared.disk_full.store(state.disk_full(), Ordering::Release);
             worked |= !ready.is_empty() || !ops.is_empty();
             answer(&mut sinks, ready);
             for op in ops.drain(..) {
-                flight.in_flight += 1;
+                flight.handed_out();
                 disk.submit(op, IoClass::Log);
             }
             if let Some(job) = state.spare_job() {

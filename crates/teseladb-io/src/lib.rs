@@ -12,6 +12,7 @@ pub mod admission;
 pub mod conn_port;
 pub mod counters;
 pub mod device_log;
+pub mod durable_files;
 pub mod engine;
 pub mod file_send;
 pub mod files;

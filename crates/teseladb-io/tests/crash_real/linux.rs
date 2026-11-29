@@ -8,7 +8,9 @@
 //!
 //! In the `shared` mode (012 FR-035, D-154, 023 FR-013) four cores write at once through the node's
 //! device log, whose writer runs on shard 0, each core on a shard of its own, and the parent checks
-//! every core's entries after each kill.
+//! every core's entries after each kill. In the `thread` mode (012 FR-041) the log's writer runs
+//! on a thread of its own instead, and the parent recovers what it left with the writer on a
+//! shard: the files are the same log.
 //!
 //! Linux only (the engine). Without the test harness: the same binary is the parent and, with
 //! `TESELADB_CHILD_DIR`, the child; each process runs one engine. `TESELADB_KILL_ROUNDS` (10 by
@@ -35,6 +37,8 @@ const SNAPSHOT_EVERY: u64 = 100;
 const MODE_VAR: &str = "TESELADB_CHILD_MODE";
 const PIPELINED: &str = "pipelined";
 const SHARED: &str = "shared";
+/// The mode of the `shared` one with the log's writer on a thread of its own (012 FR-041).
+const THREAD: &str = "thread";
 /// Cores writing to the device log at once in the `shared` mode.
 const SHARED_CORES: u16 = 4;
 /// Batches in flight in the `pipelined` mode, as the server has them.
@@ -130,16 +134,14 @@ fn child_pipelined(dir: &str) {
 
 /// Child process of the `shared` mode: every core appends on its own shard through the device
 /// log, whose writer runs on shard 0, and prints "ok <core> <index>" for every acknowledged entry.
-fn child_shared(e: &teseladb_io::engine::NodeEngine, dir: &str) -> DeviceLog {
-    let disk = LogDisk::Files(PathBuf::from(dir));
-    let (log, ports) = DeviceLog::start(
-        e,
-        disk,
-        SHARED_CORES,
-        DeviceLogConfig { file_bytes: 1 << 20 },
-        Arc::default(),
-    )
-    .unwrap();
+fn child_shared(e: &teseladb_io::engine::NodeEngine, dir: &str, on_thread: bool) -> DeviceLog {
+    let cfg_log = DeviceLogConfig { file_bytes: 1 << 20 };
+    let root = PathBuf::from(dir);
+    let (log, ports) = if on_thread {
+        DeviceLog::start_on_thread(root, SHARED_CORES, cfg_log, Arc::default(), None).unwrap()
+    } else {
+        DeviceLog::start(e, LogDisk::Files(root), SHARED_CORES, cfg_log, Arc::default()).unwrap()
+    };
     for mut port in ports {
         let dir = dir.to_string();
         disks::spawn_on(e, port.core(), move || {
@@ -174,10 +176,11 @@ mod disks;
 /// The child: one engine, its writers in engine threads, until the parent kills it.
 fn run_child(dir: &str) -> ! {
     let mode = std::env::var(MODE_VAR).unwrap_or_default();
-    let shards = if mode == SHARED { SHARED_CORES } else { 1 };
+    let shards = if mode == SHARED || mode == THREAD { SHARED_CORES } else { 1 };
     let e = disks::engine(shards, disks::from_env());
     let _log = match mode.as_str() {
-        SHARED => Some(child_shared(&e, dir)),
+        SHARED => Some(child_shared(&e, dir, false)),
+        THREAD => Some(child_shared(&e, dir, true)),
         PIPELINED => {
             let dir = dir.to_string();
             disks::spawn_on(&e, 0, move || child_pipelined(&dir));
@@ -204,6 +207,7 @@ pub fn main() {
                 sigkill_never_loses_confirmed_entries(&e, name, None);
                 sigkill_never_loses_confirmed_entries(&e, name, Some(PIPELINED));
                 sigkill_never_loses_confirmed_entries(&e, name, Some(SHARED));
+                sigkill_never_loses_confirmed_entries(&e, name, Some(THREAD));
             }
             e.stop();
             println!("crash_real: ok");
@@ -220,7 +224,7 @@ fn sigkill_never_loses_confirmed_entries(
     let dir = std::env::temp_dir()
         .join(format!("teseladb-crash-real-{name}-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let shared = mode == Some(SHARED);
+    let shared = mode == Some(SHARED) || mode == Some(THREAD);
     let cores = if shared { SHARED_CORES } else { 1 };
     let mut confirmed: Vec<Vec<u64>> = vec![Vec::new(); usize::from(cores)];
     let mut rng = Rng::new(42);

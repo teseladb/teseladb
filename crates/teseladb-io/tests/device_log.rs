@@ -1,14 +1,15 @@
 //! The device log with its writer on shard 0 of the engine (012 FR-035, D-154, 023 FR-013): cores
 //! writing at once share its syncs and find their entries again after a restart, on a disk in
 //! memory and on the engine's files; the writer counts each part of a sync's wait as its stage;
-//! the HLC bound rides in its records.
+//! the HLC bound rides in its records. And the same log with its writer on a thread of its own
+//! (012 FR-041), over real files, which either writer finds as the other left them.
 //!
 //! One engine per process (D4): a program with its own `main` that runs the cases one after another
 //! in one engine of two shards.
 
 #[cfg(target_os = "linux")]
 mod cases {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::thread;
 
@@ -115,6 +116,81 @@ mod cases {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The log of the files under `dir` with its writer on a thread of its own.
+    fn start_on_thread(
+        dir: &Path,
+        bound: Arc<LogBound>,
+    ) -> (DeviceLog, Vec<teseladb_io::device_log::LogPort>) {
+        DeviceLog::start_on_thread(dir.to_path_buf(), CORES, LOG, bound, None)
+            .expect("the log starts on its thread")
+    }
+
+    /// The writer on a thread of its own (012 FR-041) does what the one on a shard does: cores
+    /// writing at once share its syncs, each part of a sync's wait is counted as its stage, its
+    /// files roll while it writes, and the cores find their entries again. The files are the
+    /// same log: the writer on a shard finds what the one on a thread wrote, and the one on a
+    /// thread what both left.
+    fn the_log_on_a_thread_of_its_own_keeps_every_core_s_entries(e: &NodeEngine) {
+        let parts = [Stage::LogQueueWait, Stage::LogTurnWait, Stage::LogWrite, Stage::LogSync];
+        let before: Vec<u64> = parts.iter().map(|s| teseladb_stages::count(*s)).collect();
+        let dir =
+            std::env::temp_dir().join(format!("teseladb-devlog-thread-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (log, ports) = start_on_thread(&dir, Arc::default());
+        assert_eq!(log.recovered_files(), 0);
+        assert!(log.writer_stack_room() >= 1 << 20);
+        let batches = write_from_every_core(ports);
+        let syncs = log.syncs();
+        assert!(syncs > 0 && syncs <= batches, "{syncs} syncs for {batches} batches");
+        for (stage, was) in parts.iter().zip(before) {
+            assert!(teseladb_stages::count(*stage) > was, "{stage:?}");
+        }
+        assert!(log.stop().is_none(), "files give nothing back");
+        let mut files = teseladb_io::files::BlockingDisk::open(&dir).unwrap();
+        let log_dir = PathBuf::from(teseladb_io::device_log::format::DIR);
+        assert!(files.list(&log_dir).unwrap().len() > 1, "the log rolled its files");
+        let (log, ports) = start(e, LogDisk::Files(dir.clone()), Arc::default());
+        assert!(log.recovered_files() > 0, "the log's files are there");
+        every_core_finds_its_entries(ports);
+        assert!(log.stop().is_none());
+        let (log, ports) = start_on_thread(&dir, Arc::default());
+        assert!(log.recovered_files() > 0);
+        every_core_finds_its_entries(ports);
+        assert!(log.stop().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The bound offered rides in the records the thread's writer writes, too (D-172), and a log
+    /// dropped without a stop ends its thread: the next start reads what it left.
+    fn an_offered_bound_is_durable_with_the_writes_of_the_thread_and_found_again(_e: &NodeEngine) {
+        let dir =
+            std::env::temp_dir().join(format!("teseladb-devlog-bound-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bound = Arc::new(LogBound::default());
+        bound.offer(7_000);
+        let (log, mut ports) = start_on_thread(&dir, bound.clone());
+        let mut port = ports.remove(0);
+        let mut own = MemDisk::new();
+        {
+            let mut disk = port.disk(&mut own);
+            let mut s = CoreStore::recover(&cfg(), 0, &mut disk).unwrap().0;
+            s.create_group(G, Bytes::new(), Durability::Strict).unwrap();
+            s.append_raft(G, &[entry(0, 1)], None, Durability::Strict).unwrap();
+            for (_, r) in s.run_io(&mut disk, Nanos::ZERO).tickets {
+                r.unwrap();
+            }
+        }
+        // Answered once durable: the record it went in was written through.
+        assert_eq!(bound.durable(), 7_000);
+        drop((port, ports));
+        assert!(log.stop().is_none());
+        let again = Arc::new(LogBound::default());
+        let (log, _ports) = start_on_thread(&dir, again.clone());
+        assert_eq!(again.durable(), 7_000);
+        assert!(log.stop().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The log makes its next files from the files that go (012 FR-035), here over real files:
     /// their renames, the header written over what a file held before, and a start that reads
     /// what the log holds past what its files held in their earlier lives, and removes the files
@@ -212,7 +288,7 @@ mod cases {
     pub fn run() {
         let e = NodeEngine::start(&EngineConfig { shards: 2, ..EngineConfig::default() })
             .expect("the engine starts");
-        let cases: [(&str, fn(&NodeEngine)); 5] = [
+        let cases: [(&str, fn(&NodeEngine)); 7] = [
             (
                 "the_writer_runs_on_a_deep_stack_of_its_own",
                 the_writer_runs_on_a_deep_stack_of_its_own,
@@ -230,6 +306,14 @@ mod cases {
                 an_offered_bound_is_durable_with_the_cores_syncs_and_found_again,
             ),
             ("the_log_reuses_its_files_on_real_files", the_log_reuses_its_files_on_real_files),
+            (
+                "the_log_on_a_thread_of_its_own_keeps_every_core_s_entries",
+                the_log_on_a_thread_of_its_own_keeps_every_core_s_entries,
+            ),
+            (
+                "an_offered_bound_is_durable_with_the_writes_of_the_thread_and_found_again",
+                an_offered_bound_is_durable_with_the_writes_of_the_thread_and_found_again,
+            ),
         ];
         for (name, case) in cases {
             eprintln!("test {name} ...");

@@ -337,6 +337,10 @@ pub struct NodeConfig {
     /// `TESELADB_LOG_PER_CORE` says, the node's one log without it. Only on a new data
     /// directory on files.
     pub log_per_core: Option<bool>,
+    /// Whether the writer of the node's one device log runs on a thread of its own, off the
+    /// shards (012 FR-041); `None`: what `TESELADB_LOG_WRITER` says, on shard 0 without it.
+    /// Only on files.
+    pub log_on_thread: Option<bool>,
     /// The disks of the node's cores are one file system (the data directory): a range that
     /// changes core hands over its whole files as hard links (004 FR-033). A disk per core,
     /// as in memory, does not share its files.
@@ -391,6 +395,7 @@ impl Default for NodeConfig {
             fold_pieces: None,
             fold_spans: None,
             log_per_core: None,
+            log_on_thread: None,
             shared_files: false,
             client_hooks: crate::client_listener::Hooks::default(),
             startup_log: StartupLog::default(),
@@ -1060,8 +1065,9 @@ impl Node {
         // one a test or a tool starts without `teseladb start` (016 FR-007).
         crate::install_js_host();
         let log = cfg.startup_log.clone();
-        // The node's CPUs, for its fold threads (012 FR-037): those of `--cpu-list`, or those
-        // this thread may use, read before the engine starts and pins its own.
+        // The node's CPUs, for its fold threads (012 FR-037) and for the thread of its log's
+        // writer (012 FR-041): those of `--cpu-list`, or those this thread may use, read before
+        // the engine starts and pins its own.
         let fold_cpus = match &cfg.placement {
             teseladb_io::engine::Placement::List(cpus) => Some(Cpus::of(cpus)),
             _ => Cpus::of_this_thread().ok(),
@@ -1266,8 +1272,18 @@ impl Node {
                 std::env::var(crate::log_place::LOG_PER_CORE_ENV).ok().as_deref(),
             )
         });
+        let log_on_thread = cfg.log_on_thread.unwrap_or_else(|| {
+            crate::log_place::on_thread(
+                std::env::var(crate::log_place::LOG_WRITER_ENV).ok().as_deref(),
+            )
+        });
+        let log_run = crate::log_place::LogRun {
+            per_core: log_per_core,
+            on_thread: log_on_thread,
+            cpus: fold_cpus,
+        };
         let (device_logs, mut ports) =
-            crate::log_place::start(&engine, &place, cores, log_per_core, &log_bound)?;
+            crate::log_place::start(&engine, &place, cores, log_run, &log_bound)?;
         crate::clock::wait_past(&clock, log_bound.durable());
         let recovered: usize = device_logs.iter().map(DeviceLog::recovered_files).sum();
         log.step("raft log", &[("files", &recovered), ("logs", &device_logs.len())]);
