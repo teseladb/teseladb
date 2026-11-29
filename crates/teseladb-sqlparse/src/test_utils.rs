@@ -27,6 +27,46 @@ use crate::parser::{Parser, ParserError};
 use crate::tokenizer::{Token, Tokenizer};
 use crate::{ast::*, parser::ParserOptions};
 
+/// A visitor that looks at every node and changes none.
+struct Look;
+
+impl Visitor for Look {
+    type Break = ();
+}
+
+impl VisitorMut for Look {
+    type Break = ();
+}
+
+/// Runs over a statement what every node of the syntax tree derives, and checks what must hold of it: a copy
+/// is equal to its original, sorts with it and hashes as it does, both traversals reach the end, the mutable
+/// one with a visitor that changes nothing leaves the statement as it was, and the statement can be written for
+/// debugging and has a span.
+///
+/// Every statement a test analyses goes through here, so the derived code of each kind of node runs with the
+/// statements the tests are written with.
+pub fn exercise(statement: &Statement) {
+    use core::hash::{Hash, Hasher};
+    use std::collections::hash_map::DefaultHasher;
+
+    let hashed = |s: &Statement| {
+        let mut hasher = DefaultHasher::new();
+        s.hash(&mut hasher);
+        hasher.finish()
+    };
+    let mut copy = statement.clone();
+    assert_eq!(&copy, statement);
+    assert_eq!(copy.cmp(statement), core::cmp::Ordering::Equal);
+    assert_eq!(copy.partial_cmp(statement), Some(core::cmp::Ordering::Equal));
+    assert_eq!(hashed(&copy), hashed(statement));
+    assert!(Visit::visit(statement, &mut Look).is_continue());
+    assert!(VisitMut::visit(&mut copy, &mut Look).is_continue());
+    assert_eq!(&copy, statement, "a visitor that changes nothing changed the statement");
+    assert!(!format!("{statement:?}").is_empty());
+    let span = statement.span();
+    assert!(span.start <= span.end, "{span:?}");
+}
+
 /// Tests use the methods on this struct to invoke the parser on one or
 /// multiple dialects.
 pub struct TestedDialects {
@@ -105,7 +145,9 @@ impl TestedDialects {
                 tokenizer = tokenizer.with_unescape(options.unescape);
             }
             let tokens = tokenizer.tokenize()?;
-            self.new_parser(dialect).with_tokens(tokens).parse_statements()
+            let statements = self.new_parser(dialect).with_tokens(tokens).parse_statements()?;
+            statements.iter().for_each(exercise);
+            Ok(statements)
         })
     }
 
