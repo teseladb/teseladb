@@ -45,6 +45,14 @@ fn touched(size: usize) -> *mut u8 {
     p
 }
 
+/// Brings the shard to rest before a test, whatever ran before it: after two calls everything
+/// that is free and large was given back, and the calls that follow give back only what a
+/// test frees.
+fn settled() {
+    memory::release_free_memory();
+    memory::release_free_memory();
+}
+
 /// Whether the `size` bytes at `p` all read `0x5a`.
 fn intact(p: *mut u8, size: usize) -> bool {
     // SAFETY: `p` is a live block of `size` bytes.
@@ -53,6 +61,7 @@ fn intact(p: *mut u8, size: usize) -> bool {
 
 engine_test_case!(memory_free_since_the_last_call_goes_back_to_the_system, {
     let mut vec = vec![0u8; SIZE / PAGE];
+    settled();
     let kept = touched(16 * MIB);
     let big = touched(SIZE);
     assert_eq!(resident(big, SIZE, &mut vec), SIZE / PAGE);
@@ -90,6 +99,7 @@ engine_test_case!(memory_free_since_the_last_call_goes_back_to_the_system, {
 
 engine_test_case!(a_span_taken_again_between_two_calls_keeps_its_pages, {
     let mut vec = vec![0u8; SIZE / PAGE];
+    settled();
     let first = touched(SIZE);
     // SAFETY: a live block, freed once.
     unsafe { free(first.cast()) };
@@ -112,6 +122,7 @@ engine_test_case!(a_span_taken_again_between_two_calls_keeps_its_pages, {
 engine_test_case!(memory_that_stayed_unused_goes_back_though_its_span_changed, {
     const HALF: usize = SIZE / 2;
     let mut vec = vec![0u8; SIZE / PAGE];
+    settled();
     // Two blocks that are the two halves of one span: one right after the other, the first
     // where a span of both starts.
     let mut blocks: Vec<*mut u8> = Vec::new();
@@ -137,8 +148,9 @@ engine_test_case!(memory_that_stayed_unused_goes_back_though_its_span_changed, {
     assert_eq!(resident(a, SIZE, &mut vec), SIZE / PAGE);
     // SAFETY: a live block, freed once.
     unsafe { free(a.cast()) };
-    // A period ends: both halves were in use in it.
-    memory::release_free_memory();
+    // A period ends: both halves were in use in it, and nothing of them goes.
+    assert_eq!(memory::release_free_memory(), 0);
+    assert_eq!(resident(a, SIZE, &mut vec), SIZE / PAGE);
     // The second half is freed and joins the first into a span that was not there before.
     // SAFETY: a live block, freed once.
     unsafe { free(b.cast()) };

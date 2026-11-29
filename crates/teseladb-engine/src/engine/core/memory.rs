@@ -816,6 +816,7 @@ mod engine_allocator {
         ) -> *mut c_void;
         fn munmap(addr: *mut c_void, len: usize) -> c_int;
         fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
+        fn mincore(addr: *mut c_void, len: usize, vec: *mut u8) -> c_int;
         fn syscall(num: c_long, ...) -> c_long;
         fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
         fn pthread_self() -> usize;
@@ -2126,6 +2127,16 @@ mod engine_allocator {
     /// Number of free span lists (one per power-of-two span size).
     pub const NR_SPAN_LISTS: usize = 32;
 
+    /// What the head page of a free span holds in `offset_in_span` while
+    /// [`CpuPages::release_free_spans`] knows how many of its last pages the system has and
+    /// the span is still the one it was: an allocation that takes the span and a free
+    /// neighbour that joins it clear it, and the next call asks the system again. A small pool
+    /// writes there the place of each page in its span, which never reaches this value.
+    const GIVEN: u8 = 0xff;
+
+    /// Pages [`CpuPages::unbacked_tail`] asks the system about at a time: 16 MiB.
+    const RESIDENCY_CHUNK: usize = 4096;
+
     /// The smallest free span whose pages [`release_free_memory`] gives back to the system,
     /// and the grain of what it gives back of a larger one: 64 KiB. Spans of a huge page and
     /// up were not enough: after the one-node load the shards' memory held 1110 MiB resident
@@ -2248,12 +2259,46 @@ mod engine_allocator {
             spans.sort_unstable();
         }
 
+        /// How many of the last pages of the free span of `pages` pages at `start` the system
+        /// does not hold (never written, or given back), in whole grains of
+        /// [`RELEASE_MIN_PAGES`]: it asks the system, from the end of the span back to the first
+        /// page it holds. 0 when it does not say.
+        ///
+        /// A span that an allocation cut, or that a neighbour joined, is not the span the last
+        /// call knew: its last pages may be the ones it gave back, or pages written since. Taken
+        /// as held, pages the system does not have would count as memory to give back, and the
+        /// call would take that much from spans that were in use a moment ago.
+        fn unbacked_tail(&self, start: u32, pages: u32) -> u32 {
+            let mut held = [0u8; RESIDENCY_CHUNK];
+            let (start, mut end) = (start as usize, (start + pages) as usize);
+            let mut unbacked = 0usize;
+            while end > start {
+                let n = (end - start).min(RESIDENCY_CHUNK);
+                // SAFETY: the pages lie within the shard's mapping, which starts on a page
+                // boundary, and `held` has a byte for each of them.
+                let asked = unsafe {
+                    let at = self.memory.add((end - n) * PAGE_SIZE);
+                    mincore(at.cast(), n * PAGE_SIZE, held.as_mut_ptr())
+                };
+                if asked != 0 {
+                    break;
+                }
+                let tail = held[..n].iter().rev().take_while(|b| **b & 1 == 0).count();
+                unbacked += tail;
+                if tail < n {
+                    break;
+                }
+                end -= n;
+            }
+            let grain = RELEASE_MIN_PAGES as usize;
+            (unbacked - unbacked % grain) as u32
+        }
+
         /// Gives back to the system as many pages of free spans as stayed free since the
         /// previous call, by amount: the fewest free pages the shard had in between
         /// (`low_free_pages`), less the free pages in spans too small to give back and less
-        /// what earlier calls gave back from spans that are still there. That is the memory
-        /// a peak used and no longer does, which the shard would otherwise keep resident for
-        /// good.
+        /// the pages of free spans that the system does not hold. That is the memory a peak
+        /// used and no longer does, which the shard would otherwise keep resident for good.
         ///
         /// It used to give back only the spans that were free, the same spans, at two calls
         /// in a row. Under a load a free span rarely stays the same for a period: a block freed
@@ -2262,10 +2307,10 @@ mod engine_allocator {
         ///
         /// It takes the pages from the largest spans first and from the end of each: an
         /// allocation takes the smallest span that fits and the first half of the one it
-        /// cuts, so those pages are the last it reaches. What is given back of a span that an
-        /// allocation cuts or a neighbour joins is forgotten: the next call may ask the
-        /// system again for pages it does not hold, which costs a call and gives nothing.
-        /// Returns the bytes given back.
+        /// cuts, so those pages are the last it reaches. What it knows of a span that an
+        /// allocation takes or cuts or a neighbour joins is forgotten ([`GIVEN`]), since the
+        /// span may have been written again: the next call asks the system which of its last
+        /// pages it holds ([`CpuPages::unbacked_tail`]). Returns the bytes given back.
         fn release_free_spans(&mut self) -> usize {
             if self.file_backed || self.memory.is_null() {
                 return 0;
@@ -2278,8 +2323,17 @@ mod engine_allocator {
             order.clear();
             let (mut given_before, mut large) = (0u64, 0u64);
             for &(start, pages) in &now {
+                // SAFETY: the head page of a free span of this shard's page array.
+                let marked = unsafe { (*pg(self.pages, start as usize)).offset_in_span } == GIVEN;
                 let was = self.release_done.binary_search_by_key(&(start, pages), |d| (d.0, d.1));
-                let given = was.map_or(0, |i| self.release_done[i].2);
+                let given = match was {
+                    Ok(i) if marked => self.release_done[i].2,
+                    _ => self.unbacked_tail(start, pages),
+                };
+                if given > 0 {
+                    // SAFETY: as above.
+                    unsafe { (*pg(self.pages, start as usize)).offset_in_span = GIVEN };
+                }
                 given_before += u64::from(given);
                 large += u64::from(pages);
                 order.push(done.len() as u32);
@@ -2312,11 +2366,23 @@ mod engine_allocator {
                     continue;
                 }
                 done[i as usize].2 = given + more;
+                // SAFETY: the head page of a free span of this shard's page array.
+                unsafe { (*pg(self.pages, start as usize)).offset_in_span = GIVEN };
                 surplus -= u64::from(more);
                 released += len;
             }
-            // `done` becomes what the next call compares with, and the rest is kept for it.
+            // `done` becomes what the next call compares with, and the rest is kept for it,
+            // with room for twice the spans there are now: a call that had to grow them would
+            // take pages in the period it measures.
+            let room = 2 * now.len() + 16;
+            now.clear();
+            now.reserve(room);
+            order.clear();
+            order.reserve(room);
+            done.reserve(room.saturating_sub(done.len()));
             self.release_next = std::mem::replace(&mut self.release_done, done);
+            self.release_next.clear();
+            self.release_next.reserve(room);
             self.release_now = now;
             self.release_order = order;
             self.low_free_pages = self.nr_free_pages;
@@ -2435,6 +2501,8 @@ mod engine_allocator {
                 unsafe {
                     let other = pg(pages, (*span_start ^ *nr_pages) as usize);
                     self.unlink(pages, idx as usize, other);
+                    // The span it becomes part of is another one ([`GIVEN`]).
+                    (*other).offset_in_span = 0;
                 }
                 self.nr_free_pages -= *nr_pages; // free_span_no_merge() will restore
                 *span_start &= !*nr_pages;
@@ -2574,6 +2642,8 @@ mod engine_allocator {
                 (*span).free = false;
                 (*span).span_size = span_size;
                 (*span).pool = std::ptr::null_mut();
+                // Its pages are about to be written: none of them is given back any more.
+                (*span).offset_in_span = 0;
             }
             #[cfg(engine_heapprof)]
             {
