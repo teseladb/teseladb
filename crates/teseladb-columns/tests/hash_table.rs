@@ -220,6 +220,42 @@ fn the_memory_of_a_table_follows_its_entries() {
 }
 
 #[test]
+fn an_emptied_table_keeps_its_room_and_takes_entries_again() {
+    let keyed = Keyed::new(10);
+    let hash = |key: u64| keyed.word(key);
+    for growing in [false, true] {
+        let mut table = HashTable::new();
+        let mut key = 0;
+        // Emptied at rest, and emptied in the middle of a growth.
+        while table.len() < 500 || table.is_growing() != growing {
+            table.insert(hash(key), (key, key));
+            key += 1;
+        }
+        let capacity = table.capacity();
+        assert!(capacity >= table.len());
+        table.clear();
+        assert!(table.is_empty() && !table.is_growing() && table.pending_blocks() == 0);
+        assert!(
+            table.capacity() >= capacity,
+            "{} entries of room after {capacity}",
+            table.capacity()
+        );
+        assert_eq!(table.iter().count(), 0);
+        assert_eq!(table.find(hash(1), same(1)), None);
+        let reserved = table.allocated_bytes();
+        let mut oracle = BTreeMap::new();
+        for key in 0..capacity as u64 {
+            table.insert(hash(key), (key, key + 1));
+            oracle.insert(key, key + 1);
+        }
+        assert_eq!(table.allocated_bytes(), reserved);
+        assert_holds(&table, &oracle, hash);
+    }
+    assert_eq!(HashTable::<Entry>::with_capacity(100).capacity(), 112);
+    assert_eq!(HashTable::<Entry>::new().capacity(), 7);
+}
+
+#[test]
 fn a_value_of_any_size_is_kept() {
     let keyed = Keyed::new(4);
     let mut small: HashTable<u8> = HashTable::default();

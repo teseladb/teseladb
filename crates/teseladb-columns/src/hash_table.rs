@@ -222,6 +222,21 @@ impl<T: Copy> HashTable<T> {
         self.len == 0
     }
 
+    /// The entries the table holds before it grows again.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.current.limit()
+    }
+
+    /// Leaves the table with no entry and with the room it has. It writes every control word: it is for a table
+    /// that is done with, as a builder's when it is finished, and not for a step of an operator.
+    pub fn clear(&mut self) {
+        self.old = None;
+        self.moved = 0;
+        self.len = 0;
+        self.current.control.fill(0);
+    }
+
     /// The bytes the table has reserved: while it grows, those of the two allocations.
     #[must_use]
     pub fn allocated_bytes(&self) -> usize {
