@@ -112,7 +112,7 @@ impl Fields {
     ///         Field::new("d", DataType::Float64, false), // Leaf 2
     ///         Field::new("e", DataType::Struct(Fields::from(vec![
     ///             Field::new("f", DataType::Int32, false),   // Leaf 3
-    ///             Field::new("g", DataType::Float16, false), // Leaf 4
+    ///             Field::new("g", DataType::Float32, false), // Leaf 4
     ///         ])), true),
     ///     ])), false)
     /// ]);
@@ -123,7 +123,7 @@ impl Fields {
     ///         Field::new("d", DataType::Float64, false),
     ///         Field::new("e", DataType::Struct(Fields::from(vec![
     ///             Field::new("f", DataType::Int32, false),
-    ///             Field::new("g", DataType::Float16, false),
+    ///             Field::new("g", DataType::Float32, false),
     ///         ])), true),
     ///     ])), false)
     /// ]);

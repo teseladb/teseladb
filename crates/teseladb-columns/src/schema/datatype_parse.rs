@@ -727,8 +727,6 @@ impl<'a> Tokenizer<'a> {
             "Binary" => Token::SimpleType(DataType::Binary),
             "BinaryView" => Token::SimpleType(DataType::BinaryView),
             "LargeBinary" => Token::SimpleType(DataType::LargeBinary),
-
-            "Float16" => Token::SimpleType(DataType::Float16),
             "Float32" => Token::SimpleType(DataType::Float32),
             "Float64" => Token::SimpleType(DataType::Float64),
 
@@ -1016,7 +1014,6 @@ mod test {
             DataType::UInt16,
             DataType::UInt32,
             DataType::UInt64,
-            DataType::Float16,
             DataType::Float32,
             DataType::Float64,
             DataType::Timestamp(TimeUnit::Second, None),
@@ -1327,7 +1324,6 @@ mod test {
             ("UInt16", UInt16),
             ("UInt32", UInt32),
             ("UInt64", UInt64),
-            ("Float16", Float16),
             ("Float32", Float32),
             ("Float64", Float64),
             ("Timestamp(s)", Timestamp(Second, None)),

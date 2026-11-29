@@ -111,8 +111,6 @@ pub enum DataType {
     UInt32,
     /// An unsigned 64-bit integer.
     UInt64,
-    /// A 16-bit floating point number.
-    Float16,
     /// A 32-bit floating point number.
     Float32,
     /// A 64-bit floating point number.
@@ -533,7 +531,6 @@ impl DataType {
                 | Int16
                 | Int32
                 | Int64
-                | Float16
                 | Float32
                 | Float64
                 | Decimal32(_, _)
@@ -557,7 +554,7 @@ impl DataType {
     #[inline]
     pub fn is_floating(&self) -> bool {
         use DataType::*;
-        matches!(self, Float16 | Float32 | Float64)
+        matches!(self, Float32 | Float64)
     }
 
     /// Returns true if this type is integer: (Int*, UInt*).
@@ -721,7 +718,7 @@ impl DataType {
             DataType::Null => None,
             DataType::Boolean => None,
             DataType::Int8 | DataType::UInt8 => Some(1),
-            DataType::Int16 | DataType::UInt16 | DataType::Float16 => Some(2),
+            DataType::Int16 | DataType::UInt16 => Some(2),
             DataType::Int32 | DataType::UInt32 | DataType::Float32 => Some(4),
             DataType::Int64 | DataType::UInt64 | DataType::Float64 => Some(8),
             DataType::Timestamp(_, _) => Some(8),
@@ -767,7 +764,6 @@ impl DataType {
                 | DataType::UInt16
                 | DataType::UInt32
                 | DataType::UInt64
-                | DataType::Float16
                 | DataType::Float32
                 | DataType::Float64
                 | DataType::Date32
@@ -1099,22 +1095,18 @@ mod tests {
         // is_integer
         assert!(DataType::is_integer(&DataType::Int32));
         assert!(DataType::is_integer(&DataType::UInt64));
-        assert!(!DataType::is_integer(&DataType::Float16));
 
         // is_signed_integer
         assert!(DataType::is_signed_integer(&DataType::Int32));
         assert!(!DataType::is_signed_integer(&DataType::UInt64));
-        assert!(!DataType::is_signed_integer(&DataType::Float16));
 
         // is_unsigned_integer
         assert!(!DataType::is_unsigned_integer(&DataType::Int32));
         assert!(DataType::is_unsigned_integer(&DataType::UInt64));
-        assert!(!DataType::is_unsigned_integer(&DataType::Float16));
 
         // is_dictionary_key_type
         assert!(DataType::is_dictionary_key_type(&DataType::Int32));
         assert!(DataType::is_dictionary_key_type(&DataType::UInt64));
-        assert!(!DataType::is_dictionary_key_type(&DataType::Float16));
     }
 
     #[test]
@@ -1127,7 +1119,6 @@ mod tests {
 
     #[test]
     fn test_floating() {
-        assert!(DataType::is_floating(&DataType::Float16));
         assert!(!DataType::is_floating(&DataType::Int32));
     }
 
@@ -1137,7 +1128,6 @@ mod tests {
         assert!(DataType::is_decimal(&DataType::Decimal64(4, 2)));
         assert!(DataType::is_decimal(&DataType::Decimal128(4, 2)));
         assert!(DataType::is_decimal(&DataType::Decimal256(4, 2)));
-        assert!(!DataType::is_decimal(&DataType::Float16));
     }
 
     #[test]

@@ -95,3 +95,52 @@ fn two_schemas_merge_when_their_fields_agree() {
     let clash = Schema::new(vec![Field::new("a", DataType::Utf8, false)]);
     assert!(matches!(Schema::try_merge([one, clash]), Err(ArrowError::SchemaError(_))));
 }
+
+mod data {
+    use teseladb_columns::buffer::{Buffer, NullBuffer};
+    use teseladb_columns::data::ArrayData;
+    use teseladb_columns::data::transform::MutableArrayData;
+    use teseladb_columns::schema::{ArrowError, DataType};
+
+    fn integers(values: &[i64], valid: Option<&[bool]>) -> ArrayData {
+        ArrayData::builder(DataType::Int64)
+            .len(values.len())
+            .add_buffer(Buffer::from_slice_ref(values))
+            .nulls(valid.map(|valid| NullBuffer::from(valid.to_vec())))
+            .build()
+            .expect("as many values as the length says")
+    }
+
+    #[test]
+    fn the_data_of_an_array_is_checked_when_it_is_built() {
+        let values = Buffer::from_slice_ref([1_i64, 2, 3]);
+        let data = ArrayData::try_new(DataType::Int64, 3, None, 0, vec![values.clone()], vec![])
+            .expect("three values of eight bytes");
+        assert_eq!((data.len(), data.null_count()), (3, 0));
+        let short = ArrayData::try_new(DataType::Int64, 4, None, 0, vec![values], vec![]);
+        assert!(matches!(short, Err(ArrowError::InvalidArgumentError(_))), "{short:?}");
+    }
+
+    #[test]
+    fn a_slice_of_data_shares_the_buffers_of_the_whole() {
+        let data = integers(&[1, 2, 3], None);
+        let part = data.slice(1, 2);
+        assert_eq!(part.buffers()[0].as_ptr(), data.buffers()[0].as_ptr());
+        assert_eq!((part.offset(), part.len()), (1, 2));
+        assert_eq!(part, integers(&[2, 3], None));
+        assert_ne!(part, data);
+    }
+
+    #[test]
+    fn data_is_put_together_from_pieces_of_other_data() {
+        let one = integers(&[1, 2, 3], Some(&[true, false, true]));
+        let other = integers(&[10, 20], None);
+        let mut pieces = MutableArrayData::new(vec![&one, &other], true, 4);
+        pieces.try_extend(0, 1, 3).expect("two values of the first");
+        pieces.try_extend(1, 0, 1).expect("one value of the second");
+        pieces.try_extend_nulls(1).expect("one null");
+        let whole = pieces.freeze();
+        assert_eq!((whole.len(), whole.null_count()), (4, 2));
+        assert_eq!(whole, integers(&[0, 3, 10, 0], Some(&[false, true, true, false])));
+    }
+}

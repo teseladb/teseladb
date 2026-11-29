@@ -844,7 +844,6 @@ impl Field {
             | DataType::UInt16
             | DataType::UInt32
             | DataType::UInt64
-            | DataType::Float16
             | DataType::Float32
             | DataType::Float64
             | DataType::Timestamp(_, _)
@@ -1271,7 +1270,7 @@ mod test {
 
     #[test]
     fn test_contains_reflexivity() {
-        let mut field = Field::new("field1", DataType::Float16, false);
+        let mut field = Field::new("field1", DataType::Float32, false);
         field.set_metadata(HashMap::from([
             (String::from("k0"), String::from("v0")),
             (String::from("k1"), String::from("v1")),
@@ -1281,7 +1280,7 @@ mod test {
 
     #[test]
     fn test_contains_transitivity() {
-        let child_field = Field::new("child1", DataType::Float16, false);
+        let child_field = Field::new("child1", DataType::Float32, false);
 
         let mut field1 =
             Field::new("field1", DataType::Struct(Fields::from(vec![child_field])), false);
@@ -1314,8 +1313,8 @@ mod test {
 
     #[test]
     fn test_contains_must_have_same_fields() {
-        let child_field1 = Field::new("child1", DataType::Float16, false);
-        let child_field2 = Field::new("child2", DataType::Float16, false);
+        let child_field1 = Field::new("child1", DataType::Float32, false);
+        let child_field2 = Field::new("child2", DataType::Float32, false);
 
         let field1 =
             Field::new("field1", DataType::Struct(vec![child_field1.clone()].into()), true);

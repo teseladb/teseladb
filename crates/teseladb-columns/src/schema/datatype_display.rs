@@ -56,7 +56,6 @@ impl Display for DataType {
             Self::UInt16 => write!(f, "UInt16"),
             Self::UInt32 => write!(f, "UInt32"),
             Self::UInt64 => write!(f, "UInt64"),
-            Self::Float16 => write!(f, "Float16"),
             Self::Float32 => write!(f, "Float32"),
             Self::Float64 => write!(f, "Float64"),
             Self::Timestamp(time_unit, timezone) => {
