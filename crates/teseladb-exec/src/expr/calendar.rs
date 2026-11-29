@@ -15,62 +15,10 @@ pub(super) const MS_DAY: i64 = 24 * MS_HOUR;
 
 const UNKNOWN_ZONE: ErrorCode = ErrorCode { code: 40485, name: "Location40485" };
 
-/// Days from 1970-01-01 to `y-m-d` (Howard Hinnant's algorithm, public domain).
-pub(super) fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let yy = if m <= 2 { y - 1 } else { y };
-    let era = yy.div_euclid(400);
-    let yoe = yy - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
-}
-
-/// The civil date `(year, month, day)` of day number `z` since 1970-01-01.
-pub(super) fn civil(z: i64) -> (i64, i64, i64) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    (yoe + era * 400 + i64::from(month <= 2), month, day)
-}
-
-pub(super) fn leap(y: i64) -> bool {
-    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
-}
-
-pub(super) fn month_len(y: i64, m: i64) -> i64 {
-    match m {
-        2 if leap(y) => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
-    }
-}
-
-/// The weekday of day number `z`: 0 for Sunday.
-pub(super) fn weekday(z: i64) -> i64 {
-    (z + 4).rem_euclid(7)
-}
-
-/// The ISO week-numbering year and week of day number `z`.
-pub(super) fn iso_week(z: i64) -> (i64, i64) {
-    let iso_dow = (weekday(z) + 6) % 7 + 1;
-    // The Thursday of the same ISO week decides its year.
-    let thursday = z - iso_dow + 4;
-    let (year, _, _) = civil(thursday);
-    let week = (thursday - days_from_civil(year, 1, 1)) / 7 + 1;
-    (year, week)
-}
-
-/// Day number of the Monday of ISO week 1 of `year`.
-pub(super) fn iso_week_one(year: i64) -> i64 {
-    let jan4 = days_from_civil(year, 1, 4);
-    jan4 - (weekday(jan4) + 6) % 7
-}
+// The calendar itself is the one of `teseladb-tz`, which the columns of the SQL share (D-202).
+pub(super) use teseladb_tz::civil::{
+    civil_from_days as civil, days_from_civil, iso_week, iso_week_one, month_len, weekday,
+};
 
 /// The parts of a local time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

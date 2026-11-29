@@ -2,6 +2,7 @@
 //! after a zone's last transition (RFC 8536, section 3.3).
 
 use crate::Local;
+use crate::civil::{days_from_civil as days, leap, month_len};
 
 /// The seconds of a day.
 const DAY: i64 = 86_400;
@@ -105,29 +106,6 @@ impl Cursor {
         };
         let t = if self.eat(b'/') { self.time()? } else { 7200 };
         Some((d, t))
-    }
-}
-
-fn leap(y: i64) -> bool {
-    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
-}
-
-/// Days from 1970-01-01 to `y-m-d`.
-fn days(y: i64, m: i64, d: i64) -> i64 {
-    let yy = if m <= 2 { y - 1 } else { y };
-    let era = yy.div_euclid(400);
-    let yoe = yy - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
-}
-
-fn month_len(y: i64, m: i64) -> i64 {
-    match m {
-        2 if leap(y) => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
     }
 }
 

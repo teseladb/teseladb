@@ -8,6 +8,7 @@
 #![cfg_attr(coverage, feature(coverage_attribute))]
 #![forbid(unsafe_code)]
 
+pub mod civil;
 mod posix;
 pub mod tzdata;
 
