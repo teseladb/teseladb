@@ -170,6 +170,24 @@ impl Cpus {
     }
 }
 
+/// Frees the calling thread to run on `cpus`, whatever CPU the thread that started it is pinned
+/// to (a shard is pinned to its own), with the scheduling policy it has: for a thread of the node
+/// that is not a shard and works when asked, as the device log's writer on a thread of its own
+/// (012 FR-041).
+///
+/// # Errors
+///
+/// The error of `sched_setaffinity`.
+pub fn run_on(cpus: &Cpus) -> io::Result<()> {
+    // SAFETY: the mask is valid and of the size given during the call, which keeps no pointer;
+    // 0 names the calling thread.
+    let rc = unsafe { sched_setaffinity(0, std::mem::size_of_val(&cpus.0), cpus.0.as_ptr()) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Makes the calling thread one of the background: free to run on `cpus`, whatever CPU the
 /// thread that started it is pinned to, and with the idle policy of the system's scheduler
 /// ([`SCHED_IDLE`]). It takes the CPU the other threads leave there, and one of them that wakes
@@ -180,12 +198,7 @@ impl Cpus {
 ///
 /// The error of `sched_setaffinity` or of `sched_setscheduler`.
 pub fn background_thread(cpus: &Cpus) -> io::Result<()> {
-    // SAFETY: the mask is valid and of the size given during the call, which keeps no pointer;
-    // 0 names the calling thread.
-    let rc = unsafe { sched_setaffinity(0, std::mem::size_of_val(&cpus.0), cpus.0.as_ptr()) };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    run_on(cpus)?;
     let idle = SchedParam { sched_priority: 0 };
     // SAFETY: the parameter is valid during the call, which keeps no pointer; 0 names the
     // calling thread.
@@ -251,6 +264,39 @@ mod tests {
         .unwrap();
         assert_eq!(narrow, (SCHED_IDLE, last.to_string()));
         assert_eq!(Cpus::of(&[0, 65, 1 << 20]).0[..2], [1, 2]);
+    }
+
+    #[test]
+    fn a_thread_freed_to_run_on_cpus_keeps_its_policy() {
+        // 012 FR-041. A thread started by one pinned to a CPU, as a shard is, runs on the CPUs
+        // it is given and keeps the default policy.
+        let (given_cpus, pinned, freed) = std::thread::spawn(|| {
+            let given_cpus = policy_and_cpus().1;
+            let given = Cpus::of_this_thread().unwrap();
+            let first: usize = given_cpus.split(['-', ',']).next().unwrap().parse().unwrap();
+            background_thread(&Cpus::of(&[first])).unwrap();
+            let pinned = policy_and_cpus();
+            let freed = std::thread::spawn(move || {
+                let inherited = policy_and_cpus().1;
+                run_on(&given).unwrap();
+                (inherited, policy_and_cpus().1)
+            })
+            .join()
+            .unwrap();
+            ((given_cpus, first), pinned, freed)
+        })
+        .join()
+        .unwrap();
+        let (given_cpus, first) = given_cpus;
+        assert_eq!(pinned, (SCHED_IDLE, first.to_string()));
+        assert_eq!(freed, (first.to_string(), given_cpus));
+        let own_policy = std::thread::spawn(|| {
+            run_on(&Cpus::of_this_thread().unwrap()).unwrap();
+            policy_and_cpus().0
+        })
+        .join()
+        .unwrap();
+        assert_eq!(own_policy, 0, "the default policy");
     }
 
     #[test]

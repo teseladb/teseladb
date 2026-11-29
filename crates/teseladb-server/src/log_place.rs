@@ -1,5 +1,6 @@
-//! Where a node's device logs run (012 FR-035 and FR-038): one log for every core, its writer on
-//! shard 0, or, for a diagnosis run, a log for each core with its writer on the core's own shard.
+//! Where a node's device logs run (012 FR-035, FR-038 and FR-041): one log for every core, its
+//! writer on shard 0, or, for a diagnosis run, a log for each core with its writer on the core's
+//! own shard, or the one log with its writer on a thread of its own.
 //!
 //! With the one log a write crosses to shard 0 and back before it is durable: on the one-node load
 //! (run n7f) a core's sync waited 0.09 ms for the writer to take it and its answer 0.16 ms in the
@@ -9,6 +10,8 @@
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
+
+use teseladb_sys::process::Cpus;
 
 use teseladb_io::device_log::{DeviceLog, DeviceLogConfig, LogBound, LogDisk, LogPort, format};
 use teseladb_io::engine::NodeEngine;
@@ -26,6 +29,27 @@ pub const PER_CORE_DIR: &str = "raftlog-cores";
 #[must_use]
 pub fn per_core(env: Option<&str>) -> bool {
     matches!(env.map(str::trim), Some("1" | "true" | "on"))
+}
+
+/// The variable that says where the writer of the node's one log runs, for a diagnosis run:
+/// `thread` gives it a thread of its own, off the shards (012 FR-041).
+pub const LOG_WRITER_ENV: &str = "TESELADB_LOG_WRITER";
+
+/// Whether `env`, the value of [`LOG_WRITER_ENV`], asks for the writer on a thread of its own.
+#[must_use]
+pub fn on_thread(env: Option<&str>) -> bool {
+    matches!(env.map(str::trim), Some("thread"))
+}
+
+/// How a node's device logs run.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LogRun {
+    /// A log for each core, on its shard (012 FR-038).
+    pub(crate) per_core: bool,
+    /// The one log's writer on a thread of its own (012 FR-041).
+    pub(crate) on_thread: bool,
+    /// The node's CPUs, for that thread.
+    pub(crate) cpus: Option<Cpus>,
 }
 
 /// Whether directory `dir` holds something.
@@ -50,8 +74,8 @@ fn refusal(root: &Path, per_core: bool) -> Option<&'static str> {
 }
 
 /// Starts the device logs of a node of `cores` cores at `place` and gives them with each core's
-/// port, in the order of the cores. Only a node on files has a log for each core; one on a disk in
-/// memory keeps the one log.
+/// port, in the order of the cores. Only a node on files has a log for each core, or its one
+/// log's writer on a thread of its own; one on a disk in memory keeps the one log on shard 0.
 ///
 /// # Errors
 ///
@@ -61,9 +85,10 @@ pub(crate) fn start(
     engine: &NodeEngine,
     place: &DiskPlace,
     cores: u16,
-    per_core: bool,
+    run: LogRun,
     bound: &Arc<LogBound>,
 ) -> io::Result<(Vec<DeviceLog>, Vec<LogPort>)> {
+    let per_core = run.per_core;
     let cfg = DeviceLogConfig::default();
     let root = match place {
         DiskPlace::Files(root) => Some(root),
@@ -73,7 +98,12 @@ pub(crate) fn start(
         return Err(io::Error::other(why));
     }
     let Some(root) = root.filter(|_| per_core) else {
-        let (log, ports) = DeviceLog::start(engine, place.log_disk()?, cores, cfg, bound.clone())?;
+        let (log, ports) = match root.filter(|_| run.on_thread) {
+            Some(root) => {
+                DeviceLog::start_on_thread(root.clone(), cores, cfg, bound.clone(), run.cpus)?
+            }
+            None => DeviceLog::start(engine, place.log_disk()?, cores, cfg, bound.clone())?,
+        };
         return Ok((vec![log], ports));
     };
     let mut logs = Vec::with_capacity(usize::from(cores));
@@ -104,6 +134,17 @@ mod tests {
             assert!(!per_core(Some(no)), "{no}");
         }
         assert!(!per_core(None));
+    }
+
+    #[test]
+    fn a_run_asks_for_the_log_s_writer_on_a_thread_with_the_variable() {
+        for yes in ["thread", " thread "] {
+            assert!(on_thread(Some(yes)), "{yes}");
+        }
+        for no in ["", "0", "1", "shard", "threads"] {
+            assert!(!on_thread(Some(no)), "{no}");
+        }
+        assert!(!on_thread(None));
     }
 
     #[test]

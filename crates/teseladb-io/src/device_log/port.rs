@@ -1,7 +1,8 @@
 //! A core's side of the device log on the node: its [`PortBook`] (which operations are its WAL's
-//! and what each becomes) with a link to the writer, a task of shard 0 (023 FR-013). What a core
-//! asks during a turn waits in its port and reaches the writer in one message when the turn ends
-//! ([`LogPort::pump`]), with `smp` from a shard or `alien` from another thread.
+//! and what each becomes) with a link to the writer, a task of shard 0 (023 FR-013) or a thread of
+//! its own (012 FR-041). What a core asks during a turn waits in its port and reaches the writer
+//! in one message when the turn ends ([`LogPort::pump`]): to a shard with `smp` from a shard or
+//! `alien` from another thread, to a thread through its channel.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -14,8 +15,7 @@ use teseladb_raftlog::{Disk, IoDone, IoErrno, IoOp};
 use teseladb::engine::core::thread::Thread;
 
 use super::bound::Sink;
-use super::writer::{Req, Shared, deliver};
-use crate::engine::post::ShardPost;
+use super::writer::{Req, Shared, Way};
 use crate::engine::wait;
 
 /// The next value of `rx`, `None` once its sender is gone. In an engine thread (a core's recovery
@@ -41,10 +41,8 @@ fn wait_for<T>(rx: &Receiver<T>) -> Option<T> {
 
 /// The link of a core to the writer.
 pub struct EngineLink {
-    /// Shard 0, where the writer runs.
-    post: ShardPost,
-    /// The writer's identifier on its shard.
-    log: u64,
+    /// How the writer is reached: a task of shard 0, or a thread of its own.
+    way: Way,
     core: u16,
     /// What waits for the end of the turn.
     batch: Vec<Req>,
@@ -68,9 +66,8 @@ impl EngineLink {
         if self.batch.is_empty() {
             return;
         }
-        let (log, core) = (self.log, self.core);
         let batch = std::mem::take(&mut self.batch);
-        if !self.post.post(move || deliver(log, core, batch)) {
+        if !self.way.send(self.core, batch) {
             self.closed = true;
         }
     }
@@ -117,13 +114,12 @@ impl std::fmt::Debug for LogPort {
 impl LogPort {
     pub(crate) fn new(
         core: u16,
-        (post, log): (ShardPost, u64),
+        way: Way,
         wals: BTreeSet<u64>,
         answers: Receiver<IoDone>,
         shared: Arc<Shared>,
     ) -> LogPort {
-        let link =
-            EngineLink { post, log, core, batch: Vec::new(), answers, shared, closed: false };
+        let link = EngineLink { way, core, batch: Vec::new(), answers, shared, closed: false };
         LogPort { book: PortBook::new(core, wals), link }
     }
 
