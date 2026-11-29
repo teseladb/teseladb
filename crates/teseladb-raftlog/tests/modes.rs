@@ -235,6 +235,28 @@ fn writes_settle_once_none_waits_behind_the_batch_in_flight() {
     assert!(s.writes_settled());
 }
 
+/// A snapshot whose file fails to reach the disk fails its ticket, as a batch fails its own: the
+/// file is maintenance beside the batches (012 FR-042), and whoever saved it must hear of it.
+#[test]
+fn a_snapshot_whose_file_fails_is_told_so() {
+    let cfg = small_cfg();
+    let mut disk = MemDisk::new();
+    let mut s = recover(&cfg, &mut disk);
+    let mut now = Nanos::ZERO;
+    let g = GroupId(1);
+    s.create_group(g, Bytes::new(), Durability::Strict).expect("create_group succeeds");
+    s.append_raft(g, &[entry(1)], None, Durability::Strict).expect("append_raft succeeds");
+    settle(&mut s, &mut disk, &mut now);
+    let meta = SnapshotMeta { index: 1, term: 1, conf: Bytes::new() };
+    let t = s.save_snapshot(g, meta, Bytes::from("state")).expect("save_snapshot succeeds");
+    let c = fail_op(&mut s, &mut disk, now, |op| matches!(op, IoOp::Sync { .. }), IoErrno::Io);
+    assert_eq!(c.tickets.len(), 1, "{c:?}");
+    assert!(c.tickets[0].0 == t && c.tickets[0].1.is_err());
+    assert!(s.is_failed());
+    // The log is whole: nothing was compacted for a snapshot that is not on disk.
+    assert_eq!(s.entries(g, 1, 2, u64::MAX).expect("entries succeeds")[0], entry(1));
+}
+
 #[test]
 fn write_error_and_late_no_space_are_fail_stop_too() {
     // ENOSPC outside the reservation (in `WriteAt` or `Sync`) is not "disk full": the core stops.

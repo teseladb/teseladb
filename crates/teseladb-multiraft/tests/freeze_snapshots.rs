@@ -1,8 +1,7 @@
 //! A core takes the snapshots of its groups right before its storage freezes what they wrote
 //! (012 FR-042): each one at the group's last applied entry, so that the flush of what froze
 //! lets it be saved and the log's entries go. One that already waited is replaced only when no
-//! earlier flush is behind; a group that holds little of the log takes none there, and a group
-//! with more replicas keeps its snapshots as they were.
+//! earlier flush is behind, and a group with more replicas keeps its snapshots as they were.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
@@ -199,13 +198,13 @@ impl Core {
     }
 }
 
-/// Entries a group applies before the core takes its snapshot by count: fewer than half a
-/// memtable, so a group that writes half of one is due at the freeze.
-const DUE: u64 = 3;
+/// The snapshots by count are out of the way of the tests that look at those of a freeze: a
+/// group takes its snapshot there however few entries it applied.
+const NEVER: u64 = 1 << 40;
 
 #[test]
 fn the_snapshots_of_a_core_s_groups_are_taken_where_its_storage_freezes() {
-    let mut c = Core::open(DUE);
+    let mut c = Core::open(NEVER);
     c.group(A, Vec::new());
     c.group(B, Vec::new());
     assert_eq!(c.freezes(), 0);
@@ -252,18 +251,17 @@ fn a_snapshot_that_waits_gives_way_to_the_freeze_s_only_when_no_flush_is_behind(
 }
 
 #[test]
-fn a_group_that_holds_little_of_the_log_takes_no_snapshot_at_the_freeze() {
-    // A snapshot by count every four entries: B, with one entry, is not due when A fills the
-    // memtable.
-    let mut c = Core::open(4);
+fn a_group_that_wrote_little_takes_its_snapshot_at_the_freeze_too() {
+    // A snapshot by count every thousand entries: neither group is due when A fills the
+    // memtable, and B wrote one entry of it.
+    let mut c = Core::open(1_000);
     c.group(A, Vec::new());
     c.group(B, Vec::new());
-    c.write(B);
+    let little = c.write(B);
     let last = c.fill(A);
     c.write(A);
     c.flush_one();
-    assert_eq!(c.snapshot_index(A), last);
-    assert_eq!(c.snapshot_index(B), 0, "a snapshot's save makes its core's writes wait");
+    assert_eq!((c.snapshot_index(A), c.snapshot_index(B)), (last, little));
 }
 
 #[test]
