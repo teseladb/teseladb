@@ -79,7 +79,10 @@ pub use concurrent::{
     BlockNeed, SharedBackScan, SharedColumnStep, SharedLsm, SharedRead, SharedScan, SharedStep,
     SharedView, ViewCache, outside_probes, shared_cache_busy,
 };
-pub use config::{Codec, Encryption, KEEP_WRITTEN_ENV, L0_DOWN_ENV, L0_TRIGGER_ENV, LsmConfig};
+pub use config::{
+    Codec, Encryption, FREEZE_AT_BOUNDARY_ENV, KEEP_WRITTEN_ENV, L0_DOWN_ENV, L0_TRIGGER_ENV,
+    LsmConfig,
+};
 pub use shared::Published;
 
 /// The LZ4 block of `input` (FR-037), as the LSM writes it after the decompressed length: for the

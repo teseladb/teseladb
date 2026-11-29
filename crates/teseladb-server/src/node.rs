@@ -372,7 +372,8 @@ impl Default for NodeConfig {
             },
             tick: Duration::from_millis(10),
             seed: None,
-            lsm: LsmConfig::default(),
+            // A core freezes its full memtable once its groups' snapshots are taken (012 FR-042).
+            lsm: LsmConfig { freeze_at_boundary: true, ..LsmConfig::default() },
             split_bytes: SPLIT_BYTES,
             snapshot_entries: SNAPSHOT_ENTRIES,
             client: None,

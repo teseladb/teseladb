@@ -59,10 +59,18 @@ impl Lsm {
         self.counters.user_bytes += (key.len() + value.len()) as u64;
     }
 
+    /// Freezes the active memtable once it is full, or leaves it to wait for whoever applies
+    /// the writes ([`LsmConfig::freeze_at_boundary`]) until it holds twice its budget.
     fn freeze_if_full(&mut self) {
-        if self.version.memtables[0].bytes() >= self.cfg.memtable_bytes {
-            self.freeze();
+        let bytes = self.version.memtables[0].bytes();
+        if bytes < self.cfg.memtable_bytes {
+            return;
         }
+        if self.cfg.freeze_at_boundary && bytes < self.cfg.memtable_bytes.saturating_mul(2) {
+            self.wants_freeze = true;
+            return;
+        }
+        self.freeze();
     }
 
     fn note_pressure(&mut self) {
@@ -197,11 +205,8 @@ impl Lsm {
         } else {
             m.note_index(range, index);
         }
-        let full = m.bytes() >= self.cfg.memtable_bytes;
         drop(m);
-        if full {
-            self.freeze();
-        }
+        self.freeze_if_full();
         Ok(())
     }
 
