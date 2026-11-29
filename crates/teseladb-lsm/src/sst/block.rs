@@ -506,11 +506,14 @@ pub(crate) struct BlockCursor {
 }
 
 impl BlockCursor {
-    fn empty(block: Block) -> BlockCursor {
+    /// Before the first entry, with `key`'s bytes for the keys of its entries: those of the
+    /// cursor of the block before, which a file's cursor hands over (009 FR-024), or none.
+    fn empty(block: Block, mut key: Vec<u8>) -> BlockCursor {
+        key.clear();
         BlockCursor {
             block,
             next: 0,
-            key: Vec::new(),
+            key,
             shared: 0,
             kind: Kind::Put,
             value: 0..0,
@@ -523,9 +526,19 @@ impl BlockCursor {
 
     /// At the first entry.
     pub(crate) fn first(block: Block) -> Result<BlockCursor, Bad> {
-        let mut c = BlockCursor::empty(block);
+        BlockCursor::first_with(block, Vec::new())
+    }
+
+    /// [`BlockCursor::first`], keeping its keys in the bytes of `key`.
+    pub(crate) fn first_with(block: Block, key: Vec<u8>) -> Result<BlockCursor, Bad> {
+        let mut c = BlockCursor::empty(block, key);
         c.advance()?;
         Ok(c)
+    }
+
+    /// The bytes of its key, for the cursor of another block.
+    pub(crate) fn into_key(self) -> Vec<u8> {
+        self.key
     }
 
     /// At the first entry whose key is not below `target` under `cmp` (invalid if none).
@@ -533,6 +546,16 @@ impl BlockCursor {
         block: Block,
         target: &[u8],
         cmp: fn(&[u8], &[u8]) -> Ordering,
+    ) -> Result<BlockCursor, Bad> {
+        BlockCursor::seek_with(block, target, cmp, Vec::new())
+    }
+
+    /// [`BlockCursor::seek`], keeping its keys in the bytes of `key`.
+    pub(crate) fn seek_with(
+        block: Block,
+        target: &[u8],
+        cmp: fn(&[u8], &[u8]) -> Ordering,
+        key: Vec<u8>,
     ) -> Result<BlockCursor, Bad> {
         // Last restart point whose key is below the target.
         let (mut lo, mut hi) = (0, block.count);
@@ -545,7 +568,7 @@ impl BlockCursor {
             }
         }
         let start = lo.saturating_sub(1);
-        let mut c = BlockCursor::empty(block);
+        let mut c = BlockCursor::empty(block, key);
         if c.block.count == 0 {
             return Ok(c);
         }
