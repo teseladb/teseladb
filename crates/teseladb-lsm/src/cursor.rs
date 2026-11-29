@@ -38,12 +38,12 @@ pub(crate) enum Pos {
 /// when it meets the retraction the resolution leaves (008 FR-005).
 pub(crate) struct MemCursor {
     mem: Arc<Memtable>,
+    /// Where it is, with the kind and the value the version had when it got there: a version
+    /// written again at its mark (an intent that is resolved) changes both at once, and a
+    /// reader on another thread that took each from the tree on its own could pair the old kind
+    /// with the new value. The cursor reads them there and copies nothing of a version it only
+    /// passes (FR-038).
     place: MemPlace,
-    /// The kind and the value of the version it stands at, taken together when it got there: a
-    /// version written again at its mark (an intent that is resolved) changes both at once, and
-    /// a reader on another thread that took each on its own could pair the old kind with the
-    /// new value.
-    slot: Option<Slot>,
     /// Whether it stands at no version that only serves the history and came by a direct write
     /// ([`MemCursor::in_key_order`]).
     passing: bool,
@@ -55,7 +55,7 @@ impl MemCursor {
     /// A cursor over `mem`, at no entry until it seeks. It stands at every version: what a read
     /// by time wants.
     pub(crate) fn new(mem: Arc<Memtable>) -> MemCursor {
-        MemCursor { mem, place: MemPlace::default(), slot: None, passing: false, passed: 0 }
+        MemCursor { mem, place: MemPlace::default(), passing: false, passed: 0 }
     }
 
     /// [`MemCursor::new`] for a read in key order (FR-049): it goes past the versions that only
@@ -68,19 +68,12 @@ impl MemCursor {
         MemCursor { passing: true, ..MemCursor::new(mem) }
     }
 
-    /// Takes the kind and the value of the version its place stands at, past the versions a
-    /// read in key order does not stand at.
+    /// Goes past the versions a read in key order does not stand at, from where its place is.
     fn settle(&mut self) {
-        loop {
-            let at = self.mem.at(&self.place);
-            let passes = self.passing
-                && at.is_some_and(|(key, slot)| {
-                    !slot.over && crate::serves_history(key, slot.kind, &slot.value)
-                });
-            if !passes {
-                self.slot = at.map(|(_, slot)| slot.clone());
-                return;
-            }
+        if !self.passing {
+            return;
+        }
+        while self.mem.at(&self.place).is_some_and(|(_, slot)| slot.passes) {
             self.passed = self.passed.saturating_add(1);
             self.mem.step(&mut self.place);
         }
@@ -88,7 +81,12 @@ impl MemCursor {
 
     /// The internal key of the version it stands at.
     fn key(&self) -> Option<&[u8]> {
-        self.slot.as_ref().and_then(|_| self.mem.at(&self.place)).map(|(key, _)| key)
+        self.mem.at(&self.place).map(|(key, _)| key)
+    }
+
+    /// The version it stands at, as it was when the cursor got there.
+    fn slot(&self) -> Option<&Slot> {
+        self.mem.at(&self.place).map(|(_, slot)| slot)
     }
 
     /// Whether the memtable may still give a version of a logical key in `[lo, hi]`, for a scan
@@ -453,7 +451,7 @@ impl Cursor {
 
     pub(crate) fn kind(&self) -> Kind {
         match self {
-            Cursor::Mem(m) => match &m.slot {
+            Cursor::Mem(m) => match m.slot() {
                 Some(slot) => slot.kind,
                 None => unreachable!("a cursor without an entry has no kind"),
             },
@@ -465,7 +463,7 @@ impl Cursor {
     /// The entry's value, or where it is in its value file (FR-034).
     pub(crate) fn stored(&self) -> Result<(Bytes, Option<Box<crate::read::Deferred>>), LsmError> {
         match self {
-            Cursor::Mem(m) => match &m.slot {
+            Cursor::Mem(m) => match m.slot() {
                 Some(slot) => Ok((slot.value.clone(), None)),
                 None => unreachable!("a cursor without an entry has no value"),
             },

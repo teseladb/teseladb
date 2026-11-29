@@ -426,6 +426,8 @@ pub(crate) struct Place<V> {
     moment: usize,
     path: Vec<(*const Inner<V>, u8)>,
     leaf: *const Leaf<V>,
+    /// The value its leaf had when the place got to it ([`Art::held`]); null at no leaf.
+    value: *const V,
     /// The sort key of the last key it was placed at, kept for the next one.
     sort: Vec<u8>,
 }
@@ -438,7 +440,14 @@ unsafe impl<V: Send + Sync> Send for Place<V> {}
 
 impl<V> Default for Place<V> {
     fn default() -> Place<V> {
-        Place { art: ptr::null(), moment: 0, path: Vec::new(), leaf: ptr::null(), sort: Vec::new() }
+        Place {
+            art: ptr::null(),
+            moment: 0,
+            path: Vec::new(),
+            leaf: ptr::null(),
+            value: ptr::null(),
+            sort: Vec::new(),
+        }
     }
 }
 
@@ -689,6 +698,7 @@ impl<V> Art<V> {
         if let Some(root) = self.load(&self.root) {
             at.leaf = self.lower_placed(root, &sort, 0, strict, at).unwrap_or(ptr::null());
         }
+        at.value = self.value_now(at.leaf);
         at.sort = sort;
     }
 
@@ -698,6 +708,7 @@ impl<V> Art<V> {
         if let Some(root) = self.load(&self.root) {
             at.leaf = self.first_placed(root, at).unwrap_or(ptr::null());
         }
+        at.value = self.value_now(at.leaf);
     }
 
     /// Moves `at` to the entry after the one it stands at, or to none: the next child of the
@@ -705,6 +716,7 @@ impl<V> Art<V> {
     pub(crate) fn step(&self, at: &mut Place<V>) {
         assert!(ptr::eq(at.art, self), "a place of another map");
         at.leaf = ptr::null();
+        at.value = ptr::null();
         while let Some((inner, b)) = at.path.pop() {
             // SAFETY: the pointer was taken from a node of this map (checked above), published
             // before the place saw it, and every node stays allocated while the map lives
@@ -712,9 +724,37 @@ impl<V> Art<V> {
             let inner = unsafe { &*inner };
             if let Some(found) = self.placed_from(inner, usize::from(b) + 1, at) {
                 at.leaf = found;
+                at.value = self.value_now(found);
                 return;
             }
         }
+    }
+
+    /// The value `leaf` has now; null without a leaf.
+    fn value_now(&self, leaf: *const Leaf<V>) -> *const V {
+        if leaf.is_null() {
+            return ptr::null();
+        }
+        // SAFETY: a leaf a walk of this map found is a published leaf, which stays allocated
+        // while the map lives (invariant 1), which `&self` guarantees.
+        unsafe { &*leaf }.value.load(Ordering::Acquire).cast_const()
+    }
+
+    /// The entry `at` stands at: its key and the value its leaf had when the place got there.
+    /// A value written again at the key since then is not this one until the place moves or is
+    /// placed again, so what a reader takes of the value at different moments is of one write,
+    /// and it takes it without a copy.
+    pub(crate) fn held<'a>(&'a self, at: &Place<V>) -> Option<(&'a [u8], &'a V)> {
+        if at.leaf.is_null() {
+            return None;
+        }
+        assert!(ptr::eq(at.art, self), "a place of another map");
+        // SAFETY: a non-null leaf of a place of this map (checked above) is a published leaf,
+        // which stays allocated while the map lives (invariant 1). The place took its value
+        // pointer from that leaf: it is never null and points to a value that stays allocated
+        // while the map lives, also once another replaces it (invariant 2). `'a` borrows the
+        // map.
+        Some(unsafe { ((*at.leaf).key(), &*at.value) })
     }
 
     /// The entry `at` stands at.
@@ -733,6 +773,7 @@ impl<V> Art<V> {
         at.art = self;
         at.path.clear();
         at.leaf = ptr::null();
+        at.value = ptr::null();
         at.moment = self.moment();
     }
 
@@ -1190,6 +1231,32 @@ mod tests {
         assert_eq!(leaf_key(m.upper(root, b"l", 0, 1)), None);
         assert_eq!(leaf_key(m.upper(root, b"d", 0, 3)), Some(b"c".to_vec()));
         assert_eq!(m.first().map(|e| e.key().to_vec()), Some(b"a".to_vec()));
+    }
+
+    #[test]
+    fn a_place_holds_the_value_its_leaf_had_when_it_got_there() {
+        let m = map();
+        m.insert(b"a", 1);
+        m.insert(b"b", 2);
+        let mut at = Place::default();
+        assert!(m.held(&at).is_none(), "never placed");
+        m.place(b"a", false, &mut at);
+        assert_eq!(m.held(&at), Some((&b"a"[..], &1)));
+        // Written again at its key: the place keeps the value it found, and the leaf has the
+        // new one.
+        m.insert(b"a", 7);
+        assert_eq!(m.held(&at), Some((&b"a"[..], &1)));
+        assert_eq!(m.at(&at).map(|e| *e.value()), Some(7));
+        m.step(&mut at);
+        assert_eq!(m.held(&at), Some((&b"b"[..], &2)));
+        m.step(&mut at);
+        assert!(m.held(&at).is_none(), "past the last entry");
+        // Placed again, it has the value of now.
+        m.place(b"a", false, &mut at);
+        assert_eq!(m.held(&at), Some((&b"a"[..], &7)));
+        m.insert(b"a", 9);
+        m.place_first(&mut at);
+        assert_eq!(m.held(&at), Some((&b"a"[..], &9)));
     }
 
     #[test]
