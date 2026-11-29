@@ -206,6 +206,8 @@ pub struct LsmSizes {
     pub cache_misses: u64,
     /// Compactions it ran since it opened.
     pub compactions: u64,
+    /// Memtables it froze because they were full, and because its core asked for it.
+    pub freezes: (u64, u64),
     /// The live bytes of the core's ranges it was last told.
     pub live_bytes: u64,
     /// Bytes of its files after its last compaction of everything that their space asked for.
@@ -942,6 +944,7 @@ impl DataCore {
                     cache_hits: m.cache_hits_total,
                     cache_misses: m.cache_misses_total,
                     compactions: m.compactions_total,
+                    freezes: (m.freezes_full_total, m.freezes_asked_total),
                     live_bytes: m.live_bytes,
                     full_after: m.full_after,
                     latch_waits,

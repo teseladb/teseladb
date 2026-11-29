@@ -124,6 +124,10 @@ pub(crate) struct Counters {
     /// Bytes of the value files written (FR-034).
     pub(crate) value_written: u64,
     pub(crate) compactions: u64,
+    /// Memtables frozen because they were full, and because whoever applies the writes asked
+    /// ([`Lsm::flush`]: a core for its log, for the node's memory, at rest or at its stop).
+    pub(crate) freezes_full: u64,
+    pub(crate) freezes_asked: u64,
     pub(crate) stalls: u64,
     pub(crate) rejects: u64,
     /// Data blocks written by compression code.
@@ -409,17 +413,19 @@ impl Lsm {
         }
     }
 
-    /// Freezes the active memtable so the next jobs flush it.
-    fn freeze(&mut self) {
+    /// Freezes the active memtable so the next jobs flush it; whether it held anything to
+    /// freeze.
+    fn freeze(&mut self) -> bool {
         self.wants_freeze = false;
         let active = self.version.memtables[0].clone();
         if active.is_empty() && active.applied().is_empty() {
-            return;
+            return false;
         }
         active.freeze();
         let mut v = self.version.clone_shallow();
         v.memtables.insert(0, Arc::new(Memtable::default()));
         self.version = Arc::new(v);
+        true
     }
 
     /// Bytes in the memtables, frozen ones included, and those of the active one alone.
@@ -430,7 +436,9 @@ impl Lsm {
 
     /// Freezes the active memtable now (before a shutdown, an export or a test).
     pub fn flush(&mut self) {
-        self.freeze();
+        if self.freeze() {
+            self.counters.freezes_asked += 1;
+        }
     }
 
     /// Whether the active memtable is full and waits to be frozen
@@ -450,8 +458,8 @@ impl Lsm {
     /// the writes calls it between two batches of them, once what it does before a freeze is
     /// done.
     pub fn freeze_wanted(&mut self) {
-        if self.wants_freeze {
-            self.freeze();
+        if self.wants_freeze && self.freeze() {
+            self.counters.freezes_full += 1;
         }
     }
 

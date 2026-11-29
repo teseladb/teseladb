@@ -74,6 +74,66 @@ fn snapshot_compacts_log_and_survives_restart() {
     assert_eq!(c.snapshots[0], (tok, Ok((snap(8), Bytes::from("estado-8")))));
 }
 
+/// The entries of a batch are acknowledged while a snapshot's file is still being written and
+/// synced (012 FR-042): the file is maintenance beside the batches, and only its own ticket
+/// waits for it. In a batch of its own the write kept the batches after it waiting for the sync
+/// of the file and of its directory.
+#[test]
+fn a_batch_is_acknowledged_while_a_snapshot_s_file_is_synced() {
+    let cfg = small_cfg();
+    let mut disk = MemDisk::new();
+    let mut s = recover(&cfg, &mut disk);
+    let mut now = Nanos::ZERO;
+    let g = GroupId(1);
+    s.create_group(g, Bytes::from("c0"), Durability::Strict).expect("create_group succeeds");
+    let first: Vec<LogEntry> = (1..=4).map(|i| e(i, 50)).collect();
+    s.append_raft(g, &first, None, Durability::Strict).expect("append_raft succeeds");
+    settle(&mut s, &mut disk, &mut now);
+    let saved =
+        s.save_snapshot(g, snap(3), Bytes::from("state-3")).expect("save_snapshot succeeds");
+    let appended =
+        s.append_raft(g, &[e(5, 50)], None, Durability::Strict).expect("append_raft succeeds");
+    // The disk runs everything but the sync of the snapshot's file, which it holds.
+    let snapshots = paths::group_snapshot(0, g, 3).parent().expect("a directory").to_path_buf();
+    let mut file = None;
+    let mut held = None;
+    let mut done = Vec::new();
+    for _ in 0..200 {
+        now = now + Nanos::from_millis(1);
+        s.on_tick(now);
+        let Some(op) = s.poll_io(now) else { continue };
+        match &op {
+            teseladb_raftlog::IoOp::Create { file: id, path, .. }
+                if path.starts_with(&snapshots) =>
+            {
+                file = Some(*id);
+            }
+            teseladb_raftlog::IoOp::Sync { file: id, .. } if Some(*id) == file => {
+                held = Some(op);
+                continue;
+            }
+            _ => {}
+        }
+        let d = disk.execute(op);
+        done.extend(s.on_io_done(d, now).tickets);
+    }
+    assert!(held.is_some(), "the snapshot's file reached its sync");
+    assert!(done.contains(&(appended, Ok(()))), "the entry waited for the snapshot's file");
+    assert!(!done.iter().any(|(t, _)| *t == saved), "the snapshot is not durable yet");
+    assert_eq!(s.entries(g, 1, 6, u64::MAX).expect("the log is whole until then").len(), 5);
+    // Its sync done, the file is renamed, its directory synced and the log compacted.
+    let d = disk.execute(held.expect("checked above"));
+    done.extend(s.on_io_done(d, now).tickets);
+    let c = settle(&mut s, &mut disk, &mut now);
+    done.extend(c.tickets);
+    assert!(done.contains(&(saved, Ok(()))));
+    assert_eq!(s.entries(g, 1, 3, u64::MAX), Err(LogGap::Compacted { first: 4 }));
+    // What a restart finds is the snapshot and the entries after it.
+    let (s2, rec) = CoreStore::recover(&cfg, 0, &mut disk).expect("recover succeeds");
+    assert_eq!(rec.groups[0].snapshot, Some(snap(3)));
+    assert_eq!(s2.entries(g, 4, 6, u64::MAX).expect("entries succeeds"), &[e(4, 50), e(5, 50)]);
+}
+
 #[test]
 fn keeps_two_snapshots_and_removes_older_ones() {
     let cfg = small_cfg();

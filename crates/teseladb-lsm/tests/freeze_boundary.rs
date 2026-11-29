@@ -40,11 +40,20 @@ fn a_full_memtable_waits_for_its_freeze_and_does_not_pass_twice_its_budget() {
     lsm.freeze_wanted();
     assert!(!lsm.wants_freeze() && lsm.has_frozen());
     assert_eq!(lsm.memtables_bytes().1, 0, "the writes go to a new memtable");
+    let m = lsm.metrics();
+    assert_eq!((m.freezes_full_total, m.freezes_asked_total), (1, 0));
     // Nobody freezes it: at twice its budget it freezes by itself.
     write(&mut lsm, 39, 80);
     let (_, active) = lsm.memtables_bytes();
     assert!(active < 2 * budget, "{active} bytes in a memtable of {budget}");
     assert!(lsm.has_frozen());
+    assert_eq!(lsm.metrics().freezes_full_total, 2);
+    // A freeze its core asks for counts apart, and one with nothing to freeze does not count.
+    write(&mut lsm, 200, 1);
+    lsm.flush();
+    lsm.flush();
+    let m = lsm.metrics();
+    assert_eq!((m.freezes_full_total, m.freezes_asked_total), (2, 1));
 }
 
 #[test]

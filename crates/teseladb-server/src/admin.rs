@@ -875,6 +875,18 @@ fn lsm_metrics(out: &mut String, cores: &[(usize, crate::data::LsmSizes)]) {
         let _ =
             writeln!(out, "teseladb_lsm_compactions_total{{core=\"{core}\"}} {}", s.compactions);
     }
+    let name = "teseladb_lsm_freezes_total";
+    let _ = writeln!(
+        out,
+        "# HELP {name} Memtables each core's LSM froze, by cause: full, or asked by its core (for \
+         its log, for the node's memory, at rest or at its stop; 012 FR-042)."
+    );
+    let _ = writeln!(out, "# TYPE {name} counter");
+    for (core, s) in cores {
+        let (full, asked) = s.freezes;
+        let _ = writeln!(out, "{name}{{core=\"{core}\",cause=\"full\"}} {full}");
+        let _ = writeln!(out, "{name}{{core=\"{core}\",cause=\"asked\"}} {asked}");
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {

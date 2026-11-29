@@ -35,6 +35,11 @@ pub struct LsmMetrics {
     pub cache_misses_total: u64,
     /// `lsm_compactions_total`.
     pub compactions_total: u64,
+    /// `lsm_freezes_total{cause="full"}`: memtables frozen because they were full (012 FR-042).
+    pub freezes_full_total: u64,
+    /// `lsm_freezes_total{cause="asked"}`: memtables frozen because whoever applies the writes
+    /// asked for it.
+    pub freezes_asked_total: u64,
     /// `lsm_stalls_total`: writes that came while the LSM asked to slow down.
     pub stalls_total: u64,
     /// `lsm_rejects_total`: writes that came while it asked to reject proposals.
@@ -181,6 +186,8 @@ impl Lsm {
             cache_hits_total: r.cache.hits,
             cache_misses_total: r.cache.misses,
             compactions_total: c.compactions,
+            freezes_full_total: c.freezes_full,
+            freezes_asked_total: c.freezes_asked,
             stalls_total: c.stalls,
             rejects_total: c.rejects,
             cache_bytes: r.cache.used(),

@@ -70,7 +70,9 @@ impl Lsm {
             self.wants_freeze = true;
             return;
         }
-        self.freeze();
+        if self.freeze() {
+            self.counters.freezes_full += 1;
+        }
     }
 
     fn note_pressure(&mut self) {

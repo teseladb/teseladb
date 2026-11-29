@@ -77,7 +77,6 @@ struct OpenBatch {
     wal: Vec<WalRecord>,
     syncs: Vec<IoOp>,
     after: Vec<IoOp>,
-    snaps: Vec<PendingSnap>,
     bytes: u64,
     strict: bool,
     opened_at: Option<Nanos>,
@@ -96,7 +95,7 @@ impl OpenBatch {
     }
 }
 
-/// Group snapshot written in a batch.
+/// Group snapshot whose file is being written.
 #[derive(Debug, Clone)]
 struct PendingSnap {
     group: GroupId,
@@ -134,6 +133,9 @@ struct Chore {
     state: OpState,
     /// The directory sync of this spare segment: once done, a batch may open it without one.
     spare: Option<u64>,
+    /// The directory sync that ends the write of this snapshot's file: once done, the snapshot
+    /// is durable.
+    snap: Option<PendingSnap>,
 }
 
 #[derive(Debug)]
@@ -141,7 +143,6 @@ struct InFlight {
     seq: u64,
     phases: VecDeque<Vec<(IoOp, OpState)>>,
     tickets: Vec<Ticket>,
-    snaps: Vec<PendingSnap>,
     started_at: Nanos,
     /// When its first request came in, until its first sync is handed out.
     opened_at: Option<Nanos>,
@@ -581,6 +582,7 @@ impl CoreStore {
                 op: IoOp::SyncDir { path: crate::paths::wal_dir(self.core) },
                 state: OpState::Waiting,
                 spare: Some(spare),
+                snap: None,
             });
         }
         let mut prepare = batch.prepare;
@@ -593,7 +595,6 @@ impl CoreStore {
         let appends_only = !wal.opens_segment
             && prepare.is_empty()
             && after.is_empty()
-            && batch.snaps.is_empty()
             && writes.iter().all(|op| matches!(op, IoOp::WriteAt { .. }))
             && syncs.iter().all(|op| matches!(op, IoOp::Sync { .. }));
         let phases: VecDeque<Vec<(IoOp, OpState)>> = [prepare, writes, syncs, after]
@@ -617,7 +618,6 @@ impl CoreStore {
             seq,
             phases,
             tickets,
-            snaps: batch.snaps,
             started_at: now,
             opened_at: batch.opened_at.or(Some(now)),
             appends_only,
@@ -662,15 +662,28 @@ impl CoreStore {
     }
 
     fn op_done(&mut self, op: &IoOp, err: Option<IoErrno>, now: Nanos) {
-        if let Some(chore) = self
+        let is_chore = self
             .chores
-            .pop_front_if(|c| c.state == OpState::Delivered && c.op.without_data() == *op)
-        {
+            .front()
+            .is_some_and(|c| c.state == OpState::Delivered && c.op.without_data() == *op);
+        if is_chore {
             match err {
+                // No room for a snapshot's file: nothing of it was written, and its creation is
+                // tried again after the wait of a full disk, as a batch's is.
+                Some(IoErrno::NoSpace) if matches!(op, IoOp::Create { .. }) => {
+                    self.chores.front_mut().expect("checked above").state = OpState::Waiting;
+                    self.flush.disk_full(now);
+                }
+                // The store stops: its maintenance stays where it was, and the snapshot whose
+                // file this was is told with the rest.
                 Some(errno) => self.fail(op.name(), errno),
                 None => {
+                    let chore = self.chores.pop_front().expect("checked above");
                     if let Some(seq) = chore.spare {
                         self.wal.spare_dir_synced(seq);
+                    }
+                    if let Some(snap) = chore.snap {
+                        self.snapshot_durable(snap);
                     }
                 }
             }
@@ -725,9 +738,6 @@ impl CoreStore {
         self.metrics.sync_latency.record(now.saturating_since(f.started_at).0);
         for t in f.tickets {
             self.ready.tickets.push((t, Ok(())));
-        }
-        for snap in f.snaps {
-            self.snapshot_durable(snap);
         }
         self.maybe_release_wal();
     }
@@ -953,34 +963,40 @@ impl CoreStore {
         .encode_with(&header, self.ring());
         let path = crate::paths::group_snapshot(self.core, g, meta.index);
         let len = body.len() as u64;
-        self.queue_file_atomic(path.clone(), body);
         let ticket = self.new_ticket();
-        self.open.snaps.push(PendingSnap { group: g, meta, path, len, ticket });
-        self.open.strict = true;
-        self.open.opened_at.get_or_insert(self.now);
+        self.queue_snapshot_file(body, PendingSnap { group: g, meta, path, len, ticket });
         Ok(ticket)
     }
 
-    /// Adds to the open batch the atomic write of a file (tmp → sync → rename → directory
-    /// sync).
-    fn queue_file_atomic(&mut self, path: PathBuf, body: Vec<u8>) {
-        let tmp = crate::paths::tmp(&path);
-        let dir = path.parent().map(PathBuf::from).unwrap_or_default();
+    /// Schedules the atomic write of a snapshot's file (tmp → sync → rename → directory sync)
+    /// as maintenance, beside the batches of the log: the entries of a batch are acknowledged
+    /// without waiting for the syncs of that file and of its directory (012 FR-042; in a batch
+    /// of its own the write kept every batch after it waiting, and the p99 of what a write
+    /// waits for its log went from 8 to 16 ms with a snapshot of each group at each flush,
+    /// series s13 of 002). The snapshot is durable once its directory is synced: only then is
+    /// the log compacted and its mark written, as before.
+    fn queue_snapshot_file(&mut self, body: Vec<u8>, snap: PendingSnap) {
+        let tmp = crate::paths::tmp(&snap.path);
+        let dir = snap.path.parent().map(PathBuf::from).unwrap_or_default();
         let file = self.alloc_file();
-        let len = body.len() as u64;
-        self.ensure_room(len);
-        self.open.prepare.push(IoOp::Create { file, path: tmp.clone(), prealloc: len });
-        self.open.writes.push(IoOp::WriteAt {
+        let seq = self.open.seq;
+        self.push_maintenance(IoOp::Create { file, path: tmp.clone(), prealloc: snap.len });
+        self.push_maintenance(IoOp::WriteAt {
             file,
             offset: 0,
             data: Bytes::from_vec(body),
-            batch: self.open.seq,
+            batch: seq,
         });
-        self.open.syncs.push(IoOp::Sync { file, batch: self.open.seq });
-        self.open.after.push(IoOp::Close { file });
-        self.open.after.push(IoOp::Rename { from: tmp, to: path });
-        self.open.after.push(IoOp::SyncDir { path: dir });
-        self.open.bytes += len;
+        self.push_maintenance(IoOp::Sync { file, batch: seq });
+        self.push_maintenance(IoOp::Close { file });
+        self.push_maintenance(IoOp::Rename { from: tmp, to: snap.path.clone() });
+        self.chores.push_back(Chore {
+            after: seq,
+            op: IoOp::SyncDir { path: dir },
+            state: OpState::Waiting,
+            spare: None,
+            snap: Some(snap),
+        });
     }
 
     /// Schedules a maintenance operation, to go out once the open batch is durable.
@@ -990,6 +1006,7 @@ impl CoreStore {
             op,
             state: OpState::Waiting,
             spare: None,
+            snap: None,
         });
     }
 
@@ -1062,6 +1079,10 @@ impl CoreStore {
             for t in tickets {
                 self.ready.tickets.push((t, Err(err.clone())));
             }
+        }
+        // A snapshot whose file was on its way is not durable either.
+        for snap in self.chores.iter_mut().filter_map(|c| c.snap.take()) {
+            self.ready.tickets.push((snap.ticket, Err(err.clone())));
         }
     }
 
