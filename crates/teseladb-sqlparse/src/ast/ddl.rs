@@ -407,7 +407,6 @@ pub enum AlterTableOperation {
     /// `RESUME`
     Resume,
     /// `ALGORITHM [=] { DEFAULT | INSTANT | INPLACE | COPY }`
-    ///
     Algorithm {
         /// Whether the `=` sign was used (`ALGORITHM = ...`).
         equals: bool,
@@ -416,7 +415,6 @@ pub enum AlterTableOperation {
     },
 
     /// `LOCK [=] { DEFAULT | NONE | SHARED | EXCLUSIVE }`
-    ///
     Lock {
         /// Whether the `=` sign was used (`LOCK = ...`).
         equals: bool,
@@ -424,7 +422,6 @@ pub enum AlterTableOperation {
         lock: AlterTableLock,
     },
     /// `AUTO_INCREMENT [=] <value>`
-    ///
     AutoIncrement {
         /// Whether the `=` sign was used (`AUTO_INCREMENT = ...`).
         equals: bool,
@@ -1203,7 +1200,6 @@ impl fmt::Display for KeyOrIndexDisplay {
 }
 
 /// Indexing method used by that index.
-///
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash, Visit, VisitMut)]
 pub enum IndexType {
     /// B-Tree index (commonly default for many databases).
@@ -3385,7 +3381,6 @@ impl fmt::Display for AlterSchemaOperation {
     }
 }
 /// `RenameTableNameKind` is the kind used in an `ALTER TABLE _ RENAME` statement.
-///
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash, Visit, VisitMut)]
 pub enum RenameTableNameKind {
     /// `AS new_table_name`

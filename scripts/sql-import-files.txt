@@ -28,3 +28,4 @@ brought	crates/teseladb-sqlparse/src/parser/mod.rs
 brought	crates/teseladb-sqlparse/src/test_utils.rs
 brought	crates/teseladb-sqlparse/src/tokenizer.rs
 own	crates/teseladb-sqlparse-derive/src/lib.rs
+own	crates/teseladb-sqlparse/src/depth.rs

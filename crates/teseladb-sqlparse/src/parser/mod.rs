@@ -20,9 +20,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use helpers::attached_token::AttachedToken;
 
+use crate::depth::{MAX_DEPTH, RecursionCounter};
 use IsLateral::*;
 use IsOptional::*;
-use recursion::RecursionCounter;
 
 use crate::ast::*;
 use crate::ast::{
@@ -59,74 +59,6 @@ macro_rules! parser_err {
 
 mod alter;
 mod merge;
-
-/// Implementation of [`RecursionCounter`].
-///
-/// Explicitly requires only `alloc` and `core`, so recursion is limited even
-/// when the "std" feature is disabled.
-mod recursion {
-    use alloc::rc::Rc;
-    use core::cell::Cell;
-
-    use super::ParserError;
-
-    /// Tracks remaining recursion depth. This value is decremented on
-    /// each call to [`RecursionCounter::try_decrease()`], when it reaches 0 an error will
-    /// be returned.
-    ///
-    /// Note: Uses an [`alloc::rc::Rc`] and [`core::cell::Cell`] in order to satisfy the Rust
-    /// borrow checker so the automatic [`DepthGuard`] decrement a
-    /// reference to the counter.
-    ///
-    /// Note: when "recursive-protection" feature is enabled, this crate uses additional stack overflow protection
-    /// for some of its recursive methods. See [`recursive::recursive`] for more information.
-    pub(crate) struct RecursionCounter {
-        remaining_depth: Rc<Cell<usize>>,
-    }
-
-    impl RecursionCounter {
-        /// Creates a [`RecursionCounter`] with the specified maximum
-        /// depth
-        pub fn new(remaining_depth: usize) -> Self {
-            Self { remaining_depth: Rc::new(remaining_depth.into()) }
-        }
-
-        /// Decreases the remaining depth by 1.
-        ///
-        /// Returns [`Err`] if the remaining depth falls to 0.
-        ///
-        /// Returns a [`DepthGuard`] which will adds 1 to the
-        /// remaining depth upon drop;
-        pub fn try_decrease(&self) -> Result<DepthGuard, ParserError> {
-            let old_value = self.remaining_depth.get();
-            // ran out of space
-            if old_value == 0 {
-                Err(ParserError::RecursionLimitExceeded)
-            } else {
-                self.remaining_depth.set(old_value - 1);
-                Ok(DepthGuard::new(Rc::clone(&self.remaining_depth)))
-            }
-        }
-    }
-
-    /// Guard that increases the remaining depth by 1 on drop
-    pub struct DepthGuard {
-        remaining_depth: Rc<Cell<usize>>,
-    }
-
-    impl DepthGuard {
-        fn new(remaining_depth: Rc<Cell<usize>>) -> Self {
-            Self { remaining_depth }
-        }
-    }
-
-    impl Drop for DepthGuard {
-        fn drop(&mut self) {
-            let old_value = self.remaining_depth.get();
-            self.remaining_depth.set(old_value.saturating_add(1));
-        }
-    }
-}
 
 #[derive(PartialEq, Eq)]
 /// Indicates whether a parser element is optional or mandatory.
@@ -178,7 +110,6 @@ impl fmt::Display for ParserError {
 impl core::error::Error for ParserError {}
 
 // By default, allow expressions up to this deep before erroring
-const DEFAULT_REMAINING_DEPTH: usize = 128;
 
 // A constant EOF token that can be referenced.
 const EOF_TOKEN: TokenWithSpan = TokenWithSpan {
@@ -307,7 +238,6 @@ enum ParserState {
 ///    "foo"
 ///   ]
 /// ```
-///
 pub struct Parser<'a> {
     /// The tokens
     tokens: Vec<TokenWithSpan>,
@@ -374,7 +304,7 @@ impl<'a> Parser<'a> {
             index: 0,
             state: ParserState::Normal,
             dialect,
-            recursion_counter: RecursionCounter::new(DEFAULT_REMAINING_DEPTH),
+            recursion_counter: RecursionCounter::new(MAX_DEPTH),
             options: ParserOptions::new().with_trailing_commas(false),
             failed_prefix_positions: BTreeMap::new(),
             failed_reserved_word_prefix_positions: BTreeMap::new(),
@@ -382,11 +312,10 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Specify the maximum recursion limit while parsing.
+    /// Lowers the limit of nesting of this analysis.
     ///
-    /// [`Parser`] prevents stack overflows by returning
-    /// [`ParserError::RecursionLimitExceeded`] if the parser exceeds
-    /// this depth while processing the query.
+    /// The analyser answers [`ParserError::RecursionLimitExceeded`] to a statement that nests deeper. The limit
+    /// is never above [`MAX_DEPTH`]: a larger value is that maximum.
     ///
     /// Example:
     /// ```
@@ -401,13 +330,6 @@ impl<'a> Parser<'a> {
     /// # Ok(())
     /// # }
     /// ```
-    ///
-    /// Note: Versions prior to `0.63.0` did not enforce any limit in builds
-    /// without the "std" feature.
-    ///
-    /// Note: when "recursive-protection" feature is enabled, this crate uses
-    /// additional stack overflow protection for some of its recursive methods.
-    /// See [`recursive::recursive`] for more information.
     pub fn with_recursion_limit(mut self, recursion_limit: usize) -> Self {
         self.recursion_counter = RecursionCounter::new(recursion_limit);
         self
@@ -1628,11 +1550,6 @@ impl<'a> Parser<'a> {
             return Ok(expr);
         }
 
-        // Cache some dialect properties to avoid lifetime issues with the
-        // next_token reference.
-
-        let _dialect = self.dialect;
-
         self.advance_token();
         let next_token_index = self.get_current_index();
         let next_token = self.get_current_token();
@@ -1668,6 +1585,10 @@ impl<'a> Parser<'a> {
                     // We first try to parse the word as an identifier and if that fails
                     // we rollback and return the parsing error we got from trying to parse a
                     // special expression (to maintain backwards compatibility of parsing errors).
+                    // Past the limit of nesting the statement is refused: the word is not read again as a name.
+                    Err(ParserError::RecursionLimitExceeded) => {
+                        return Err(ParserError::RecursionLimitExceeded);
+                    }
                     Err(e) => {
                         self.failed_reserved_word_prefix_positions
                             .insert(next_token_index, (&e).into());
@@ -3214,8 +3135,6 @@ impl<'a> Parser<'a> {
         if let Some(infix) = self.dialect.parse_infix(self, &expr, precedence) {
             return infix;
         }
-
-        let _dialect = self.dialect;
 
         self.advance_token();
         let tok = self.get_current_token();
@@ -10750,7 +10669,6 @@ impl<'a> Parser<'a> {
     ) -> Result<(DataType, MatchedTrailingBracket), ParserError> {
         let _guard = self.recursion_counter.try_decrease()?;
 
-        let _dialect = self.dialect;
         self.advance_token();
         let next_token = self.get_current_token();
         let next_token_index = self.get_current_index();

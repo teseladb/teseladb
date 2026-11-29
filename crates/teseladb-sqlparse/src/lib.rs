@@ -157,6 +157,7 @@ extern crate self as teseladb_sqlparse;
 extern crate alloc;
 
 pub mod ast;
+pub mod depth;
 /// The dialect of the analyser.
 pub mod dialect;
 
