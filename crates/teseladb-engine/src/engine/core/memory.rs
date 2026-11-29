@@ -2113,6 +2113,12 @@ mod engine_allocator {
     pub const MAX_SMALL_ALLOCATION: usize =
         SmallPool::idx_to_size(NR_SMALL_POOLS as u32 - 1) as usize;
 
+    /// The largest size an aligned request takes from a small pool. Such a request is served
+    /// with its size rounded up to a power of two, which has to be a pool's: with the pools
+    /// ending at three pages, one of more than two pages would be rounded past the last of
+    /// them. It takes pages, which are aligned to a page as it asks.
+    pub const MAX_SMALL_ALIGNED: usize = 1 << MAX_SMALL_ALLOCATION.ilog2();
+
     /// Returns the size to allocate for a sampled small object of `size` bytes: `size` plus one
     /// pointer for its allocation site, or, when that would not leave the pointer room before
     /// the next page boundary, `size` rounded up to whole pages (the site then lives in the
@@ -4088,7 +4094,7 @@ mod engine_allocator {
         #[cfg(not(engine_heapprof))]
         let should_sample = false;
         let ptr;
-        if size <= MAX_SMALL_ALLOCATION && align <= PAGE_SIZE {
+        if size <= MAX_SMALL_ALIGNED && align <= PAGE_SIZE {
             // Our small allocator only guarantees alignment for power-of-two
             // allocations which are not larger than a page.
             #[cfg(engine_heapprof)]
@@ -4260,7 +4266,7 @@ mod engine_allocator {
         {
             // See comment in the sized-free implementation below. With heap profiling we
             // can skip this as sized-free defers to non-sized-free
-            if size <= MAX_SMALL_ALLOCATION && align <= PAGE_SIZE {
+            if size <= MAX_SMALL_ALIGNED && align <= PAGE_SIZE {
                 // Same adjustment as allocate_aligned()
                 size = 1 << log2ceil_usize(size);
             }
