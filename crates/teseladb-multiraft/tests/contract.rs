@@ -242,6 +242,40 @@ fn a_learner_catches_up_and_is_promoted() {
     assert!(matches!(r, Err(OpError::NotLeader { .. })));
 }
 
+/// A group that was alone shed the data of what it applied (012 FR-043): the replica added to
+/// it later is below the log floor, and a snapshot taken past what was shed rebuilds it. The
+/// entries proposed once it is in the configuration reach it from the log.
+#[test]
+fn a_replica_added_to_a_group_that_shed_its_entries_gets_a_snapshot() {
+    let mut c = Cluster::new(1);
+    let l = c.elect();
+    for i in 0..5u8 {
+        c.propose(l, &[i; 40]).unwrap();
+    }
+    c.ticks(5);
+    let log = c.nodes[&l].core.store().group(G).unwrap();
+    assert!(log.shed_index() >= 5, "the group alone shed what it applied: {}", log.shed_index());
+    assert_eq!(c.nodes[&l].core.store().entries_bytes(), 0);
+    c.add_node(2, cfg);
+    let desc = GroupDesc { group: G, voters: vec![l], learners: vec![id(2)] };
+    c.nodes.get_mut(&id(2)).unwrap().core.create_group(desc, Appender::default()).unwrap();
+    let now = c.now;
+    let add = ConfChange { kind: ConfChangeKind::AddLearner, node: id(2) };
+    let op = c.nodes.get_mut(&l).unwrap().core.propose_conf_change(G, add, now).unwrap();
+    c.ticks(40);
+    let r = c.results(l, op);
+    assert!(matches!(&r[..], [Ok(Done::ConfChanged(conf))] if conf.learners == [id(2)]), "{r:?}");
+    assert_eq!(c.sm(id(2)).data, c.sm(l).data);
+    assert_eq!(c.sm(l).data.len(), 5 * 40);
+    // With a replica the group keeps what it applies, and the replica follows the log.
+    let held = c.nodes[&l].core.store().entries_bytes();
+    c.propose(l, &[9; 40]).unwrap();
+    c.ticks(10);
+    assert!(c.nodes[&l].core.store().entries_bytes() > held);
+    assert_eq!(c.sm(id(2)).data, c.sm(l).data);
+    assert!(c.sm(l).data.ends_with(&[9; 40]));
+}
+
 #[test]
 fn forwarded_requests_are_answered_or_time_out() {
     let mut c = Cluster::new(2);

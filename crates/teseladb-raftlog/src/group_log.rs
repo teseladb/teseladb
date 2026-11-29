@@ -80,6 +80,8 @@ pub struct GroupLog {
     /// Last `TRUNCATE` applied (0 = none).
     pub last_truncate: u64,
     entries: Vec<LogEntry>,
+    /// The index up to which its entries keep no data ([`GroupLog::shed`]); 0 when none.
+    shed: u64,
 }
 
 impl GroupLog {
@@ -94,6 +96,7 @@ impl GroupLog {
             snapshot_term: 0,
             last_truncate: 0,
             entries: Vec::new(),
+            shed: 0,
         }
     }
 
@@ -155,6 +158,34 @@ impl GroupLog {
             self.entries.truncate(keep);
         }
         self.last_truncate = from;
+        self.shed = self.shed.min(from.saturating_sub(1));
+    }
+
+    /// Lets go of the data of the entries up to `index`. They stay in the log with their index,
+    /// term and kind, so it still knows the term of each and where it ends, and
+    /// [`GroupLog::entries`] gives none of them: whoever needs one takes a snapshot instead, as
+    /// below a compaction. The WAL on disk keeps them for a restart until a snapshot covers
+    /// them. For the entries a group applied and nobody else will ask for: those of a group
+    /// with no other replica, which held them in memory until its next snapshot was saved.
+    pub fn shed(&mut self, index: u64) {
+        let upto = index.min(self.last_index());
+        let from = self.shed.max(self.snapshot_index);
+        if upto <= from {
+            return;
+        }
+        let first = pos(from - self.snapshot_index);
+        let end = pos(upto - self.snapshot_index);
+        for e in &mut self.entries[first..end] {
+            e.data = Bytes::new();
+        }
+        self.shed = upto;
+    }
+
+    /// The index up to which the entries above the snapshot keep no data; 0 when every one
+    /// has its own.
+    #[must_use]
+    pub fn shed_index(&self) -> u64 {
+        if self.shed > self.snapshot_index { self.shed } else { 0 }
     }
 
     /// Entries ≤ `index` become covered by a snapshot.
@@ -187,6 +218,9 @@ impl GroupLog {
         }
         if lo >= hi {
             return Ok(&[]);
+        }
+        if lo <= self.shed {
+            return Err(LogGap::Compacted { first: self.shed + 1 });
         }
         let start = pos(lo - self.first_index());
         let end = pos(hi - self.first_index());
@@ -239,6 +273,39 @@ mod tests {
         g.truncate(10);
         assert_eq!(g.last_index(), 1);
         assert_eq!(g.bytes(), 10);
+    }
+
+    #[test]
+    fn shed_entries_keep_their_terms_and_give_no_data() {
+        let mut g = GroupLog::new(GroupId(1), Bytes::new());
+        g.append(&(1..=10).map(|i| e(i, i / 4)).collect::<Vec<_>>()).expect("append succeeds");
+        assert_eq!((g.bytes(), g.shed_index()), (100, 0));
+        g.shed(6);
+        // The log is as long as it was, knows the term of every index and holds less.
+        assert_eq!((g.first_index(), g.last_index(), g.shed_index()), (1, 10, 6));
+        assert_eq!((g.term(3), g.term(6), g.term(7)), (Some(0), Some(1), Some(1)));
+        assert_eq!(g.bytes(), 40);
+        // What it gives starts after what it shed, as after a compaction.
+        assert_eq!(g.entries(6, 8, u64::MAX), Err(LogGap::Compacted { first: 7 }));
+        assert_eq!(g.entries(1, 11, u64::MAX), Err(LogGap::Compacted { first: 7 }));
+        assert_eq!(g.entries(7, 11, u64::MAX).expect("entries succeeds").len(), 4);
+        // Shedding backwards or past the end does nothing more than it can.
+        g.shed(2);
+        assert_eq!(g.shed_index(), 6);
+        g.shed(99);
+        assert_eq!((g.shed_index(), g.bytes()), (10, 0));
+        assert!(g.entries(11, 11, u64::MAX).expect("entries succeeds").is_empty());
+        // New entries come with their data, and a compaction drops the shed ones like any other.
+        g.append(&[e(11, 3)]).expect("append succeeds");
+        assert_eq!(g.entries(11, 12, u64::MAX).expect("entries succeeds").len(), 1);
+        g.compact(8, 2);
+        assert_eq!((g.first_index(), g.term(9), g.bytes()), (9, Some(2), 10));
+        assert_eq!(g.entries(9, 12, u64::MAX), Err(LogGap::Compacted { first: 11 }));
+        // A suffix another leader replaces takes its shed mark down with it.
+        g.truncate(10);
+        assert_eq!((g.last_index(), g.shed_index()), (9, 9));
+        g.append(&[e(10, 4)]).expect("append succeeds");
+        assert_eq!(g.entries(10, 11, u64::MAX).expect("entries succeeds")[0].term, 4);
     }
 
     #[test]

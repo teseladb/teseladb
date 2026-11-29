@@ -134,6 +134,40 @@ fn a_batch_is_acknowledged_while_a_snapshot_s_file_is_synced() {
     assert_eq!(s2.entries(g, 4, 6, u64::MAX).expect("entries succeeds"), &[e(4, 50), e(5, 50)]);
 }
 
+/// The entries a group shed are still in its WAL: a restart reads them back whole, and a
+/// snapshot compacts the log over them as over any other (012 FR-043).
+#[test]
+fn shed_entries_come_back_from_the_wal_after_a_restart() {
+    let cfg = small_cfg();
+    let mut disk = MemDisk::new();
+    let mut s = recover(&cfg, &mut disk);
+    let mut now = Nanos::ZERO;
+    let g = GroupId(1);
+    s.create_group(g, Bytes::from("c0"), Durability::Strict).expect("create_group succeeds");
+    let all: Vec<LogEntry> = (1..=8).map(|i| e(i, 200)).collect();
+    s.append_raft(g, &all, None, Durability::Strict).expect("append_raft succeeds");
+    settle(&mut s, &mut disk, &mut now);
+    let held = s.entries_bytes();
+    s.shed(g, 5);
+    assert_eq!(s.shed_index(g), 5);
+    assert_eq!(s.entries_bytes(), held - 5 * 200);
+    assert_eq!(s.entries(g, 3, 9, u64::MAX), Err(LogGap::Compacted { first: 6 }));
+    assert_eq!(s.entries(g, 6, 9, u64::MAX).expect("entries succeeds"), &all[5..]);
+    // A snapshot inside what was shed, then one past it.
+    s.save_snapshot(g, snap(3), Bytes::from("state-3")).expect("save_snapshot succeeds");
+    settle(&mut s, &mut disk, &mut now);
+    assert_eq!(s.shed_index(g), 5);
+    assert_eq!(s.entries(g, 4, 9, u64::MAX), Err(LogGap::Compacted { first: 6 }));
+    // After a restart the log has every entry above the snapshot again, with its data.
+    let (mut s2, rec) = CoreStore::recover(&cfg, 0, &mut disk).expect("recover succeeds");
+    assert_eq!(rec.groups[0].snapshot, Some(snap(3)));
+    assert_eq!(s2.shed_index(g), 0);
+    assert_eq!(s2.entries(g, 4, 9, u64::MAX).expect("entries succeeds"), &all[3..]);
+    s2.save_snapshot(g, snap(7), Bytes::from("state-7")).expect("save_snapshot succeeds");
+    settle(&mut s2, &mut disk, &mut now);
+    assert_eq!(s2.entries(g, 8, 9, u64::MAX).expect("entries succeeds"), &all[7..]);
+}
+
 #[test]
 fn keeps_two_snapshots_and_removes_older_ones() {
     let cfg = small_cfg();

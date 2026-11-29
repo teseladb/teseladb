@@ -118,6 +118,15 @@ impl<S: StateMachine> MultiRaftCore<S> {
         if index < from {
             return None;
         }
+        // The last entry it applied with a mark, when that is at or below `index` and nothing
+        // was applied past `index`: the log may have shed that entry's data (012 FR-043).
+        let grp = self.groups.get(&g)?;
+        if let Some((at, mark)) = grp.marked
+            && (from..=index).contains(&at)
+            && grp.sm.applied_index() <= index
+        {
+            return Some(mark);
+        }
         let entries = self.store.entries(g, from, index + 1, u64::MAX).ok()?;
         let marked = |e: &LogEntry| match e.kind {
             EntryKind::Normal => crate::envelope::decode(&e.data).ok().map(|v| v.ts),

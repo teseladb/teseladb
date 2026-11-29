@@ -709,6 +709,7 @@ fn build_core<D: Disk>(
         instance: random_u64(),
         clock: spec.clock.clone(),
         snapshot_entries: spec.snapshot_entries,
+        shed_applied: shed_applied_from(std::env::var(SHED_APPLIED_ENV).ok().as_deref()),
         ..CoreConfig::new(spec.node_id, spec.core)
     };
     let mut core = MultiRaftCore::new(ccfg, store, spec.seed);
@@ -759,6 +760,17 @@ fn build_core<D: Disk>(
 }
 
 /// What a core's task takes from its spec (023 FR-009).
+/// The environment variable that keeps in memory the entries a group with no other replica
+/// applied, with the value `off`, for a diagnosis run that measures what letting them go saves
+/// (012 FR-043). Not an option of the node.
+pub const SHED_APPLIED_ENV: &str = "TESELADB_SHED_APPLIED";
+
+/// Whether a group with no other replica lets its log go of the entries it applied, given
+/// [`SHED_APPLIED_ENV`]'s value `env`: always, unless it is `off`.
+fn shed_applied_from(env: Option<&str>) -> bool {
+    env.map(str::trim) != Some("off")
+}
+
 fn task_config(spec: &CoreSpec) -> EngineCoreConfig {
     EngineCoreConfig {
         hello: spec.hello.clone(),
@@ -1918,6 +1930,14 @@ mod tests {
     use teseladb_io::engine::core_channel;
 
     use super::*;
+
+    #[test]
+    fn the_applied_entries_are_shed_unless_the_variable_says_off() {
+        assert!(shed_applied_from(None));
+        assert!(shed_applied_from(Some("1")));
+        assert!(!shed_applied_from(Some(" off ")));
+        assert_eq!(SHED_APPLIED_ENV, "TESELADB_SHED_APPLIED");
+    }
 
     /// The name a node gives the cluster (001 T052): the advertised host with the port it listens
     /// on, an IPv6 in brackets, and never an unspecified address, which would name every node the
