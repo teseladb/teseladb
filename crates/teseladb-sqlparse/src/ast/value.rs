@@ -140,10 +140,6 @@ pub enum Value {
     SingleQuotedByteStringLiteral(String),
     /// B"string value"
     DoubleQuotedByteStringLiteral(String),
-    /// Triple single quoted literal with byte string prefix. Example `B'''abc'''`
-    TripleSingleQuotedByteStringLiteral(String),
-    /// Triple double quoted literal with byte string prefix. Example `B"""abc"""`
-    TripleDoubleQuotedByteStringLiteral(String),
     /// Single quoted literal with raw string prefix. Example `R'abc'`
     SingleQuotedRawStringLiteral(String),
     /// Double quoted literal with raw string prefix. Example `R"abc"`
@@ -190,8 +186,6 @@ impl Value {
             | Value::TripleDoubleQuotedString(s)
             | Value::SingleQuotedByteStringLiteral(s)
             | Value::DoubleQuotedByteStringLiteral(s)
-            | Value::TripleSingleQuotedByteStringLiteral(s)
-            | Value::TripleDoubleQuotedByteStringLiteral(s)
             | Value::SingleQuotedRawStringLiteral(s)
             | Value::DoubleQuotedRawStringLiteral(s)
             | Value::TripleSingleQuotedRawStringLiteral(s)
@@ -246,8 +240,7 @@ impl fmt::Display for Value {
             Value::Boolean(v) => write!(f, "{v}"),
             Value::SingleQuotedByteStringLiteral(v) => write!(f, "B'{v}'"),
             Value::DoubleQuotedByteStringLiteral(v) => write!(f, "B\"{v}\""),
-            Value::TripleSingleQuotedByteStringLiteral(v) => write!(f, "B'''{v}'''"),
-            Value::TripleDoubleQuotedByteStringLiteral(v) => write!(f, r#"B"""{v}""""#),
+
             Value::SingleQuotedRawStringLiteral(v) => write!(f, "R'{v}'"),
             Value::DoubleQuotedRawStringLiteral(v) => write!(f, "R\"{v}\""),
             Value::TripleSingleQuotedRawStringLiteral(v) => write!(f, "R'''{v}'''"),

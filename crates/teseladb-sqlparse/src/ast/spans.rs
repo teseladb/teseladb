@@ -24,18 +24,16 @@ use core::iter;
 use crate::tokenizer::Span;
 
 use super::{
-    AccessExpr, Array, Assignment, AssignmentTarget, ClusteredIndex, ColumnDef, ColumnOption,
-    ColumnOptionDef, ConnectByKind, ConstraintCharacteristics, Cte, ExceptSelectItem,
-    ExcludeSelectItem, Expr, ExprWithAlias, Fetch, Function, FunctionArg, FunctionArgExpr,
-    FunctionArgumentClause, FunctionArgumentList, FunctionArguments, GroupByExpr, HavingBound,
-    IlikeSelectItem, IndexColumn, Interpolate, InterpolateExpr, Join, JoinConstraint, JoinOperator,
+    AccessExpr, Array, Assignment, AssignmentTarget, ClusteredIndex, ConnectByKind, Cte,
+    ExceptSelectItem, ExcludeSelectItem, Expr, ExprWithAlias, Fetch, Function, FunctionArg,
+    FunctionArgExpr, FunctionArgumentClause, FunctionArgumentList, FunctionArguments, GroupByExpr,
+    HavingBound, IlikeSelectItem, Interpolate, InterpolateExpr, Join, JoinConstraint, JoinOperator,
     JsonPath, JsonPathElem, LateralView, LimitClause, MatchRecognizePattern, Measure,
-    NamedParenthesizedList, NamedWindowDefinition, ObjectName, ObjectNamePart, Offset, OrderBy,
-    OrderByExpr, OrderByKind, Parens, PivotValueSource, Query, ReferentialAction, RenameSelectItem,
-    ReplaceSelectElement, ReplaceSelectItem, Select, SelectInto, SelectItem, SetExpr, SqlOption,
-    Statement, Subscript, SymbolDefinition, TableAlias, TableAliasColumnDef, TableFactor,
-    TableOptionsClustered, TableWithJoins, Values, WildcardAdditionalOptions, With, WithFill,
-    comments, value::ValueWithSpan,
+    NamedWindowDefinition, ObjectName, ObjectNamePart, Offset, OrderBy, OrderByExpr, OrderByKind,
+    Parens, PivotValueSource, Query, RenameSelectItem, ReplaceSelectElement, ReplaceSelectItem,
+    Select, SelectInto, SelectItem, SetExpr, SqlOption, Statement, Subscript, SymbolDefinition,
+    TableAlias, TableAliasColumnDef, TableFactor, TableOptionsClustered, TableWithJoins, Values,
+    WildcardAdditionalOptions, With, WithFill, comments, value::ValueWithSpan,
 };
 
 /// Given an iterator of spans, return the [Span::union] of all spans.
@@ -177,13 +175,7 @@ impl Spanned for With {
 
 impl Spanned for Cte {
     fn span(&self) -> Span {
-        let Cte {
-            alias,
-            query,
-            from,
-            materialized: _, // enum
-            closing_paren_token,
-        } = self;
+        let Cte { alias, query, from, closing_paren_token } = self;
 
         union_spans(
             core::iter::once(alias.span())
@@ -313,92 +305,6 @@ impl Spanned for Statement {
     }
 }
 
-impl Spanned for ColumnDef {
-    fn span(&self) -> Span {
-        let ColumnDef {
-            name,
-            data_type: _, // enum
-            options,
-        } = self;
-
-        union_spans(core::iter::once(name.span).chain(options.iter().map(|i| i.span())))
-    }
-}
-
-impl Spanned for ColumnOptionDef {
-    fn span(&self) -> Span {
-        let ColumnOptionDef { name, option } = self;
-
-        option.span().union_opt(&name.as_ref().map(|i| i.span))
-    }
-}
-
-impl Spanned for IndexColumn {
-    fn span(&self) -> Span {
-        self.column.span()
-    }
-}
-
-/// # partial span
-///
-/// Missing spans:
-/// - [ColumnOption::Null]
-/// - [ColumnOption::NotNull]
-/// - [ColumnOption::Comment]
-/// - [ColumnOption::PrimaryKey]
-/// - [ColumnOption::Unique]
-/// - [ColumnOption::DialectSpecific]
-/// - [ColumnOption::Generated]
-impl Spanned for ColumnOption {
-    fn span(&self) -> Span {
-        match self {
-            ColumnOption::Null => Span::empty(),
-            ColumnOption::NotNull => Span::empty(),
-            ColumnOption::Default(expr) => expr.span(),
-            ColumnOption::Materialized(expr) => expr.span(),
-            ColumnOption::Ephemeral(expr) => expr.as_ref().map_or(Span::empty(), |e| e.span()),
-            ColumnOption::Alias(expr) => expr.span(),
-            ColumnOption::PrimaryKey(constraint) => constraint.span(),
-            ColumnOption::Unique(constraint) => constraint.span(),
-            ColumnOption::Check(constraint) => constraint.span(),
-            ColumnOption::ForeignKey(constraint) => constraint.span(),
-            ColumnOption::DialectSpecific(_) => Span::empty(),
-            ColumnOption::CharacterSet(object_name) => object_name.span(),
-            ColumnOption::Collation(object_name) => object_name.span(),
-            ColumnOption::Comment(_) => Span::empty(),
-            ColumnOption::OnUpdate(expr) => expr.span(),
-            ColumnOption::Generated { .. } => Span::empty(),
-            ColumnOption::Options(vec) => union_spans(vec.iter().map(|i| i.span())),
-            ColumnOption::Identity(..) => Span::empty(),
-            ColumnOption::OnConflict(..) => Span::empty(),
-            ColumnOption::Policy(..) => Span::empty(),
-            ColumnOption::Tags(..) => Span::empty(),
-            ColumnOption::Srid(..) => Span::empty(),
-            ColumnOption::Invisible => Span::empty(),
-        }
-    }
-}
-
-/// # missing span
-impl Spanned for ReferentialAction {
-    fn span(&self) -> Span {
-        Span::empty()
-    }
-}
-
-/// # missing span
-impl Spanned for ConstraintCharacteristics {
-    fn span(&self) -> Span {
-        let ConstraintCharacteristics {
-            deferrable: _, // bool
-            initially: _,  // enum
-            enforced: _,   // bool
-        } = self;
-
-        Span::empty()
-    }
-}
-
 impl Spanned for SqlOption {
     fn span(&self) -> Span {
         match self {
@@ -408,14 +314,6 @@ impl Spanned for SqlOption {
             SqlOption::Partition { column_name, range_direction: _, for_values } => union_spans(
                 core::iter::once(column_name.span).chain(for_values.iter().map(|i| i.span())),
             ),
-            SqlOption::TableSpace(_) => Span::empty(),
-            SqlOption::Comment(_) => Span::empty(),
-            SqlOption::NamedParenthesizedList(NamedParenthesizedList {
-                key: name,
-                name: value,
-                values,
-            }) => union_spans(core::iter::once(name.span).chain(values.iter().map(|i| i.span)))
-                .union_opt(&value.as_ref().map(|i| i.span)),
         }
     }
 }
@@ -454,7 +352,6 @@ impl Spanned for ClusteredIndex {
 impl Spanned for OrderBy {
     fn span(&self) -> Span {
         match &self.kind {
-            OrderByKind::All(_) => Span::empty(),
             OrderByKind::Expressions(exprs) => union_spans(
                 exprs.iter().map(|i| i.span()).chain(self.interpolate.iter().map(|i| i.span())),
             ),
@@ -651,7 +548,7 @@ impl Spanned for Expr {
             }
             Expr::OuterJoin(expr) => expr.span(),
             Expr::Prior(expr) => expr.span(),
-            Expr::Lambda(_) => Span::empty(),
+
             Expr::MemberOf(member_of) => member_of.value.span().union(&member_of.array.span()),
         }
     }
@@ -695,9 +592,6 @@ impl Spanned for ObjectNamePart {
     fn span(&self) -> Span {
         match self {
             ObjectNamePart::Identifier(ident) => ident.span,
-            ObjectNamePart::Function(func) => {
-                func.name.span.union(&union_spans(func.args.iter().map(|i| i.span())))
-            }
         }
     }
 }
@@ -811,7 +705,6 @@ impl Spanned for SelectItemQualifiedWildcardKind {
     fn span(&self) -> Span {
         match self {
             SelectItemQualifiedWildcardKind::ObjectName(object_name) => object_name.span(),
-            SelectItemQualifiedWildcardKind::Expr(expr) => expr.span(),
         }
     }
 }
@@ -925,12 +818,10 @@ impl Spanned for TableFactor {
                 alias,
                 args: _,
                 with_hints: _,
-                version: _,
                 with_ordinality: _,
                 partitions: _,
                 json_path: _,
                 sample: _,
-                index_hints: _,
             } => union_spans(name.0.iter().map(|i| i.span()).chain(alias.as_ref().map(|alias| {
                 union_spans(
                     iter::once(alias.name.span).chain(alias.columns.iter().map(|i| i.span())),
@@ -993,11 +884,7 @@ impl Spanned for TableFactor {
                         .chain(alias.as_ref().map(|alias| alias.span())),
                 )
             }
-            TableFactor::UnpivotExpr { expression, value_alias, attribute_alias } => union_spans(
-                core::iter::once(expression.span())
-                    .chain(core::iter::once(value_alias.span))
-                    .chain(attribute_alias.as_ref().map(|alias| alias.span)),
-            ),
+
             TableFactor::MatchRecognize {
                 table,
                 partition_by,
@@ -1017,18 +904,7 @@ impl Spanned for TableFactor {
                     .chain(symbols.iter().map(|i| i.span()))
                     .chain(alias.as_ref().map(|i| i.span())),
             ),
-            TableFactor::SemanticView { name, dimensions, metrics, facts, where_clause, alias } => {
-                union_spans(
-                    name.0
-                        .iter()
-                        .map(|i| i.span())
-                        .chain(dimensions.iter().map(|d| d.span()))
-                        .chain(metrics.iter().map(|m| m.span()))
-                        .chain(facts.iter().map(|f| f.span()))
-                        .chain(where_clause.as_ref().map(|e| e.span()))
-                        .chain(alias.as_ref().map(|a| a.span())),
-                )
-            }
+
             TableFactor::OpenJsonTable { .. } => Span::empty(),
         }
     }
@@ -1101,7 +977,6 @@ impl Spanned for FunctionArg {
         match self {
             FunctionArg::Named { name, arg, operator: _ } => name.span.union(&arg.span()),
             FunctionArg::Unnamed(arg) => arg.span(),
-            FunctionArg::ExprNamed { name, arg, operator: _ } => name.span().union(&arg.span()),
         }
     }
 }
@@ -1244,7 +1119,6 @@ impl Spanned for Select {
             named_window,
             qualify,
             window_before_qualify: _, // bool
-            value_table_mode: _,
             connect_by,
             top_before_distinct: _,
             flavor: _,

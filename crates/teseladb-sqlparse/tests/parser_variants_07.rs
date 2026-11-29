@@ -221,7 +221,6 @@ fn parse_substring_in_select() {
                         named_window: vec![],
                         qualify: None,
                         window_before_qualify: false,
-                        value_table_mode: None,
                         connect_by: vec![],
                         flavor: SelectFlavor::Standard,
                     }))),

@@ -996,8 +996,6 @@ impl<'a> Parser<'a> {
             | Token::DollarQuotedString(_)
             | Token::SingleQuotedByteStringLiteral(_)
             | Token::DoubleQuotedByteStringLiteral(_)
-            | Token::TripleSingleQuotedByteStringLiteral(_)
-            | Token::TripleDoubleQuotedByteStringLiteral(_)
             | Token::SingleQuotedRawStringLiteral(_)
             | Token::DoubleQuotedRawStringLiteral(_)
             | Token::TripleSingleQuotedRawStringLiteral(_)
@@ -2537,10 +2535,6 @@ impl<'a> Parser<'a> {
             Token::HashMinus => Some(BinaryOperator::HashMinus),
             Token::AtQuestion => Some(BinaryOperator::AtQuestion),
             Token::AtAt => Some(BinaryOperator::AtAt),
-            Token::Question => Some(BinaryOperator::Question),
-            Token::QuestionAnd => Some(BinaryOperator::QuestionAnd),
-            Token::QuestionPipe => Some(BinaryOperator::QuestionPipe),
-            Token::CustomBinaryOperator(s) => Some(BinaryOperator::Custom(s.clone())),
 
             Token::Word(w) => match w.keyword {
                 Keyword::AND => Some(BinaryOperator::And),
@@ -3840,12 +3834,7 @@ impl<'a> Parser<'a> {
             Token::DoubleQuotedByteStringLiteral(ref s) => {
                 ok_value(Value::DoubleQuotedByteStringLiteral(s.clone()))
             }
-            Token::TripleSingleQuotedByteStringLiteral(ref s) => {
-                ok_value(Value::TripleSingleQuotedByteStringLiteral(s.clone()))
-            }
-            Token::TripleDoubleQuotedByteStringLiteral(ref s) => {
-                ok_value(Value::TripleDoubleQuotedByteStringLiteral(s.clone()))
-            }
+
             Token::SingleQuotedRawStringLiteral(ref s) => {
                 ok_value(Value::SingleQuotedRawStringLiteral(s.clone()))
             }
@@ -5556,7 +5545,6 @@ impl<'a> Parser<'a> {
                 alias: TableAlias { explicit: false, name, columns: vec![], at: None },
                 query,
                 from: None,
-                materialized: None,
                 closing_paren_token: closing_paren_token.into(),
             };
             if self.parse_keyword(Keyword::FROM) {
@@ -5584,7 +5572,6 @@ impl<'a> Parser<'a> {
             alias: TableAlias { explicit: false, name, columns, at: None },
             query,
             from: None,
-            materialized: None,
             closing_paren_token: closing_paren_token.into(),
         };
         Ok(cte)
@@ -5731,7 +5718,6 @@ impl<'a> Parser<'a> {
                     named_window: vec![],
                     window_before_qualify: false,
                     qualify: None,
-                    value_table_mode: None,
                     connect_by: vec![],
                     flavor: SelectFlavor::FromFirstNoSelect,
                 });
@@ -5883,7 +5869,6 @@ impl<'a> Parser<'a> {
             named_window: named_windows,
             window_before_qualify,
             qualify,
-            value_table_mode: None,
             connect_by,
             flavor: if from_first { SelectFlavor::FromFirst } else { SelectFlavor::Standard },
         })
@@ -6603,7 +6588,6 @@ impl<'a> Parser<'a> {
                         | TableFactor::Pivot { alias, .. }
                         | TableFactor::Unpivot { alias, .. }
                         | TableFactor::MatchRecognize { alias, .. }
-                        | TableFactor::SemanticView { alias, .. }
                         | TableFactor::NestedJoin { alias, .. } => {
                             // but not `FROM (mytable AS alias1) AS alias2`.
                             if let Some(inner_alias) = alias {
@@ -6615,12 +6599,6 @@ impl<'a> Parser<'a> {
                             // to the table name: `(mytable) AS alias` ->
                             // `(mytable AS alias)`
                             alias.replace(outer_alias);
-                        }
-                        TableFactor::UnpivotExpr { .. } => {
-                            return Err(ParserError::ParserError(
-                                "alias after parenthesized UNPIVOT expression is not supported"
-                                    .to_string(),
-                            ));
                         }
                     };
                 }
@@ -6714,9 +6692,6 @@ impl<'a> Parser<'a> {
                 vec![]
             };
 
-            // Parse potential version qualifier
-            let version = self.maybe_parse_table_version()?;
-
             // Table-valued functions:
             let args = if self.consume_token(&Token::LParen) {
                 Some(self.parse_table_function_args()?)
@@ -6731,7 +6706,6 @@ impl<'a> Parser<'a> {
             let alias = self.maybe_parse_table_alias()?;
 
             // Table hints:
-            let index_hints = vec![];
 
             // Table hints:
             let mut with_hints = vec![];
@@ -6754,12 +6728,10 @@ impl<'a> Parser<'a> {
                 alias,
                 args,
                 with_hints,
-                version,
                 partitions,
                 with_ordinality,
                 json_path: None,
                 sample,
-                index_hints,
             };
 
             while let Some(kw) = self.parse_one_of_keywords(&[Keyword::PIVOT, Keyword::UNPIVOT]) {
@@ -7188,11 +7160,6 @@ impl<'a> Parser<'a> {
         } else {
             Ok(pattern)
         }
-    }
-
-    /// Parses a the timestamp version specifier (i.e. query historical data)
-    pub fn maybe_parse_table_version(&mut self) -> Result<Option<TableVersion>, ParserError> {
-        Ok(None)
     }
 
     /// For example: `id INT EXISTS PATH '$' DEFAULT '0' ON EMPTY ERROR ON ERROR`

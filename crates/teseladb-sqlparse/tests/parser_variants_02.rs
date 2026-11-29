@@ -102,7 +102,6 @@ fn parse_map_access_expr() {
             named_window: vec![],
             window_before_qualify: false,
             qualify: None,
-            value_table_mode: None,
             connect_by: vec![],
             flavor: SelectFlavor::Standard,
         },
@@ -391,7 +390,6 @@ fn parse_with_fill() {
         .as_ref(),
         match select.order_by.expect("ORDER BY expected").kind {
             OrderByKind::Expressions(ref exprs) => exprs[0].with_fill.as_ref(),
-            _ => None,
         }
     );
 }

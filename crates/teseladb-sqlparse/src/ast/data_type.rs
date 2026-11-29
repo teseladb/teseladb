@@ -20,7 +20,7 @@ use teseladb_sqlparse_derive::{Visit, VisitMut};
 
 use crate::ast::{Expr, ObjectName, StructField, UnionField, display_comma_separated};
 
-use super::{ColumnDef, value::escape_single_quote_string};
+use super::value::escape_single_quote_string;
 
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
 /// A member of an ENUM type.
@@ -35,13 +35,6 @@ pub enum EnumMember {
 /// SQL data types
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash, Visit, VisitMut)]
 pub enum DataType {
-    /// Table type with a name, e.g. CREATE FUNCTION RETURNS @result TABLE(...).
-    NamedTable {
-        /// Table name.
-        name: ObjectName,
-        /// Table columns.
-        columns: Vec<ColumnDef>,
-    },
     /// Fixed-length character type, e.g. CHARACTER(10).
     Character(Option<CharacterLength>),
     /// Fixed-length char type, e.g. CHAR(10).
@@ -313,14 +306,10 @@ pub enum DataType {
     Nullable(Box<DataType>),
     /// LowCardinality - changes the internal representation of other data types to be dictionary-encoded.
     LowCardinality(Box<DataType>),
-    /// No type: a column declared with its name alone.
-    Unspecified,
     /// Trigger data type, returned by functions associated with triggers.
     Trigger,
     /// Any data type, UDF definitions for templated parameters.
     AnyType,
-    /// Geometric type.
-    GeometricType(GeometricTypeKind),
     /// Text search vectors.
     TsVector,
     /// Text search query.
@@ -538,11 +527,10 @@ impl fmt::Display for DataType {
             }
             DataType::VarBit(size) => format_type_with_optional_length(f, "VARBIT", size, false),
             DataType::Array(ty) => match ty {
-                ArrayElemTypeDef::None => write!(f, "ARRAY"),
                 ArrayElemTypeDef::SquareBracket(t, None) => write!(f, "{t}[]"),
                 ArrayElemTypeDef::SquareBracket(t, Some(size)) => write!(f, "{t}[{size}]"),
                 ArrayElemTypeDef::AngleBracket(t) => write!(f, "ARRAY<{t}>"),
-                ArrayElemTypeDef::Parenthesis(t) => write!(f, "Array({t})"),
+
                 ArrayElemTypeDef::Qualified(t, None) => write!(f, "{t} ARRAY"),
                 ArrayElemTypeDef::Qualified(t, Some(size)) => write!(f, "{t} ARRAY[{size}]"),
             },
@@ -587,9 +575,6 @@ impl fmt::Display for DataType {
             DataType::Struct(fields, bracket) => {
                 if !fields.is_empty() {
                     match bracket {
-                        StructBracketKind::Parentheses => {
-                            write!(f, "STRUCT({})", display_comma_separated(fields))
-                        }
                         StructBracketKind::AngleBrackets => {
                             write!(f, "STRUCT<{}>", display_comma_separated(fields))
                         }
@@ -614,20 +599,14 @@ impl fmt::Display for DataType {
                 MapBracketKind::Parentheses => {
                     write!(f, "Map({key_data_type}, {value_data_type})")
                 }
-                MapBracketKind::AngleBrackets => {
-                    write!(f, "MAP<{key_data_type}, {value_data_type}>")
-                }
             },
             DataType::Tuple(fields) => {
                 write!(f, "Tuple({})", display_comma_separated(fields))
             }
-            DataType::Unspecified => Ok(()),
+
             DataType::Trigger => write!(f, "TRIGGER"),
             DataType::AnyType => write!(f, "ANY TYPE"),
-            DataType::NamedTable { name, columns } => {
-                write!(f, "{} TABLE ({})", name, display_comma_separated(columns))
-            }
-            DataType::GeometricType(kind) => write!(f, "{kind}"),
+
             DataType::TsVector => write!(f, "TSVECTOR"),
             DataType::TsQuery => write!(f, "TSQUERY"),
         }
@@ -715,8 +694,6 @@ fn format_datetime_precision_and_timezone(
 /// Type of brackets used for `STRUCT` literals.
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Hash, Visit, VisitMut)]
 pub enum StructBracketKind {
-    /// Example: `STRUCT(a INT, b STRING)`
-    Parentheses,
     /// Example: `STRUCT<a INT, b STRING>`
     AngleBrackets,
 }
@@ -726,8 +703,6 @@ pub enum StructBracketKind {
 pub enum MapBracketKind {
     /// Example: `Map(String, UInt16)`
     Parentheses,
-    /// Example: `MAP<STRING, INT>`
-    AngleBrackets,
 }
 
 /// Timestamp and Time data types information about TimeZone formatting.
@@ -944,47 +919,10 @@ impl fmt::Display for BinaryLength {
 /// the syntax used to declare the array.
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash, Visit, VisitMut)]
 pub enum ArrayElemTypeDef {
-    /// Use `ARRAY` style without an explicit element type.
-    None,
     /// Angle-bracket style, e.g. `ARRAY<INT>`.
     AngleBracket(Box<DataType>),
     /// Square-bracket style, e.g. `INT[]` or `INT[2]`.
     SquareBracket(Box<DataType>, Option<u64>),
-    /// Parenthesis style, e.g. `Array(Int64)`.
-    Parenthesis(Box<DataType>),
     /// Qualified by a data type and optional size, e.g. `INT ARRAY` or `INT ARRAY[4]`.
     Qualified(Box<DataType>, Option<u64>),
-}
-
-/// The kind of a geometric type, e.g. `POINT` or `CIRCLE`.
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Visit, VisitMut)]
-pub enum GeometricTypeKind {
-    /// Point geometry
-    Point,
-    /// Line geometry
-    Line,
-    /// Line segment geometry
-    LineSegment,
-    /// Box geometry
-    GeometricBox,
-    /// Path geometry
-    GeometricPath,
-    /// Polygon geometry
-    Polygon,
-    /// Circle geometry
-    Circle,
-}
-
-impl fmt::Display for GeometricTypeKind {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            GeometricTypeKind::Point => write!(f, "point"),
-            GeometricTypeKind::Line => write!(f, "line"),
-            GeometricTypeKind::LineSegment => write!(f, "lseg"),
-            GeometricTypeKind::GeometricBox => write!(f, "box"),
-            GeometricTypeKind::GeometricPath => write!(f, "path"),
-            GeometricTypeKind::Polygon => write!(f, "polygon"),
-            GeometricTypeKind::Circle => write!(f, "circle"),
-        }
-    }
 }

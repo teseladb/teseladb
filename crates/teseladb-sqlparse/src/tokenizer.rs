@@ -56,10 +56,6 @@ pub enum Token {
     SingleQuotedByteStringLiteral(String),
     /// Byte string literal: i.e: b"string" or B"string"
     DoubleQuotedByteStringLiteral(String),
-    /// Triple single quoted literal with byte string prefix. Example `B'''abc'''`
-    TripleSingleQuotedByteStringLiteral(String),
-    /// Triple double quoted literal with byte string prefix. Example `B"""abc"""`
-    TripleDoubleQuotedByteStringLiteral(String),
     /// Single quoted literal with raw string prefix. Example `R'abc'`
     SingleQuotedRawStringLiteral(String),
     /// Double quoted literal with raw string prefix. Example `R"abc"`
@@ -150,8 +146,6 @@ pub enum Token {
     RArrow,
     /// Sharp `#`
     Sharp,
-    /// Double sharp `##`
-    DoubleSharp,
     /// Tilde `~` used Bitwise NOT operator or case sensitive match regular expression operator
     Tilde,
     /// `~*`, a case insensitive match regular expression operator
@@ -194,36 +188,6 @@ pub enum Token {
     LongArrow,
     /// `#>`, extracts JSON sub-object at the specified path
     HashArrow,
-    /// `@-@`, the length or the circumference of a geometric value
-    AtDashAt,
-    /// `?-`, whether a geometric value is horizontal
-    QuestionMarkDash,
-    /// `&<`, whether a geometric value does not extend to the right of another
-    AmpersandLeftAngleBracket,
-    /// `&>`, whether a geometric value does not extend to the left of another
-    AmpersandRightAngleBracket,
-    /// `&<|`, whether a geometric value does not extend above another
-    AmpersandLeftAngleBracketVerticalBar,
-    /// `|&>`, whether a geometric value does not extend below another
-    VerticalBarAmpersandRightAngleBracket,
-    /// `<->`, the distance between two geometric values
-    TwoWayArrow,
-    /// `<^`, whether a geometric value is below another
-    LeftAngleBracketCaret,
-    /// `>^`, whether a geometric value is above another
-    RightAngleBracketCaret,
-    /// `?#`, whether two geometric values intersect
-    QuestionMarkSharp,
-    /// `?-|`, whether two lines are perpendicular
-    QuestionMarkDashVerticalBar,
-    /// `?||`, whether two lines are parallel
-    QuestionMarkDoubleVerticalBar,
-    /// `~=`, whether two geometric values are the same
-    TildeEqual,
-    /// `<<|`, whether a geometric value is strictly below another
-    ShiftLeftVerticalBar,
-    /// `|>>`, whether a geometric value is strictly above another
-    VerticalBarShiftRight,
     /// `|>`, the pipe operator
     VerticalBarRightAngleBracket,
     /// `#>>`, extracts JSON sub-object at the specified path as text
@@ -242,18 +206,6 @@ pub enum Token {
     /// for the specified JSON value. Only the first item of the result is taken into
     /// account. If the result is not Boolean, then NULL is returned.
     AtAt,
-    /// jsonb ? text -> boolean: Checks whether the string exists as a top-level key within the
-    /// jsonb object
-    Question,
-    /// jsonb ?& text[] -> boolean: Check whether all members of the text array exist as top-level
-    /// keys within the jsonb object
-    QuestionAnd,
-    /// jsonb ?| text[] -> boolean: Check whether any member of the text array exists as top-level
-    /// keys within the jsonb object
-    QuestionPipe,
-    /// Custom binary operator This is used to represent any custom binary operator that is not part
-    /// of the SQL standard. Allows defining custom binary operators using CREATE OPERATOR.
-    CustomBinaryOperator(String),
 }
 
 impl fmt::Display for Token {
@@ -275,9 +227,9 @@ impl fmt::Display for Token {
             Token::UnicodeStringLiteral(s) => write!(f, "U&'{s}'"),
             Token::HexStringLiteral(s) => write!(f, "X'{s}'"),
             Token::SingleQuotedByteStringLiteral(s) => write!(f, "B'{s}'"),
-            Token::TripleSingleQuotedByteStringLiteral(s) => write!(f, "B'''{s}'''"),
+
             Token::DoubleQuotedByteStringLiteral(s) => write!(f, "B\"{s}\""),
-            Token::TripleDoubleQuotedByteStringLiteral(s) => write!(f, "B\"\"\"{s}\"\"\""),
+
             Token::SingleQuotedRawStringLiteral(s) => write!(f, "R'{s}'"),
             Token::DoubleQuotedRawStringLiteral(s) => write!(f, "R\"{s}\""),
             Token::TripleSingleQuotedRawStringLiteral(s) => write!(f, "R'''{s}'''"),
@@ -316,7 +268,7 @@ impl fmt::Display for Token {
             Token::RBrace => f.write_str("}"),
             Token::RArrow => f.write_str("=>"),
             Token::Sharp => f.write_str("#"),
-            Token::DoubleSharp => f.write_str("##"),
+
             Token::ExclamationMark => f.write_str("!"),
             Token::DoubleExclamationMark => f.write_str("!!"),
             Token::Tilde => f.write_str("~"),
@@ -334,22 +286,9 @@ impl fmt::Display for Token {
             Token::Overlap => f.write_str("&&"),
             Token::PGSquareRoot => f.write_str("|/"),
             Token::PGCubeRoot => f.write_str("||/"),
-            Token::AtDashAt => f.write_str("@-@"),
-            Token::QuestionMarkDash => f.write_str("?-"),
-            Token::AmpersandLeftAngleBracket => f.write_str("&<"),
-            Token::AmpersandRightAngleBracket => f.write_str("&>"),
-            Token::AmpersandLeftAngleBracketVerticalBar => f.write_str("&<|"),
-            Token::VerticalBarAmpersandRightAngleBracket => f.write_str("|&>"),
+
             Token::VerticalBarRightAngleBracket => f.write_str("|>"),
-            Token::TwoWayArrow => f.write_str("<->"),
-            Token::LeftAngleBracketCaret => f.write_str("<^"),
-            Token::RightAngleBracketCaret => f.write_str(">^"),
-            Token::QuestionMarkSharp => f.write_str("?#"),
-            Token::QuestionMarkDashVerticalBar => f.write_str("?-|"),
-            Token::QuestionMarkDoubleVerticalBar => f.write_str("?||"),
-            Token::TildeEqual => f.write_str("~="),
-            Token::ShiftLeftVerticalBar => f.write_str("<<|"),
-            Token::VerticalBarShiftRight => f.write_str("|>>"),
+
             Token::Placeholder(s) => write!(f, "{s}"),
             Token::Arrow => write!(f, "->"),
             Token::LongArrow => write!(f, "->>"),
@@ -360,10 +299,6 @@ impl fmt::Display for Token {
             Token::HashMinus => write!(f, "#-"),
             Token::AtQuestion => write!(f, "@?"),
             Token::AtAt => write!(f, "@@"),
-            Token::Question => write!(f, "?"),
-            Token::QuestionAnd => write!(f, "?&"),
-            Token::QuestionPipe => write!(f, "?|"),
-            Token::CustomBinaryOperator(s) => f.write_str(s),
         }
     }
 }

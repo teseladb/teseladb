@@ -398,8 +398,6 @@ pub struct Select {
     /// The positioning of QUALIFY and WINDOW clauses differ between dialects. e.g. We accept either
     /// positioning and flag the accepted variant.
     pub window_before_qualify: bool,
-    /// `SELECT AS VALUE | SELECT AS STRUCT`
-    pub value_table_mode: Option<ValueTableMode>,
     /// Was this a FROM-first query?
     pub flavor: SelectFlavor,
 }
@@ -421,11 +419,6 @@ impl fmt::Display for Select {
         for hint in &self.optimizer_hints {
             f.write_str(" ")?;
             hint.fmt(f)?;
-        }
-
-        if let Some(value_table_mode) = self.value_table_mode {
-            f.write_str(" ")?;
-            value_table_mode.fmt(f)?;
         }
 
         if let Some(ref top) = self.top
@@ -653,30 +646,6 @@ impl fmt::Display for With {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Hash)]
-/// Indicates whether a CTE is materialized or not.
-#[derive(Visit, VisitMut)]
-pub enum CteAsMaterialized {
-    /// The `WITH` statement specifies `AS MATERIALIZED` behavior
-    Materialized,
-    /// The `WITH` statement specifies `AS NOT MATERIALIZED` behavior
-    NotMaterialized,
-}
-
-impl fmt::Display for CteAsMaterialized {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match *self {
-            CteAsMaterialized::Materialized => {
-                write!(f, "MATERIALIZED")?;
-            }
-            CteAsMaterialized::NotMaterialized => {
-                write!(f, "NOT MATERIALIZED")?;
-            }
-        };
-        Ok(())
-    }
-}
-
 /// A single CTE (used after `WITH`): `<alias> [(col1, col2, ...)] AS <materialized> ( <query> )`
 /// The names in the column list before `AS`, when specified, replace the names
 /// of the columns returned by the query. The parser does not validate that the
@@ -689,34 +658,18 @@ pub struct Cte {
     pub query: Box<Query>,
     /// Optional `FROM` identifier for materialized CTEs.
     pub from: Option<Ident>,
-    /// Optional `AS MATERIALIZED` / `AS NOT MATERIALIZED` hint.
-    pub materialized: Option<CteAsMaterialized>,
     /// Token for the closing parenthesis of the CTE definition.
     pub closing_paren_token: AttachedToken,
 }
 
 impl fmt::Display for Cte {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self.materialized.as_ref() {
-            None => {
-                self.alias.fmt(f)?;
-                f.write_str(" AS (")?;
-                NewLine.fmt(f)?;
-                Indent(&self.query).fmt(f)?;
-                NewLine.fmt(f)?;
-                f.write_str(")")?;
-            }
-            Some(materialized) => {
-                self.alias.fmt(f)?;
-                f.write_str(" AS ")?;
-                materialized.fmt(f)?;
-                f.write_str(" (")?;
-                NewLine.fmt(f)?;
-                Indent(&self.query).fmt(f)?;
-                NewLine.fmt(f)?;
-                f.write_str(")")?;
-            }
-        };
+        self.alias.fmt(f)?;
+        f.write_str(" AS (")?;
+        NewLine.fmt(f)?;
+        Indent(&self.query).fmt(f)?;
+        NewLine.fmt(f)?;
+        f.write_str(")")?;
         if let Some(ref fr) = self.from {
             write!(f, " FROM {fr}")?;
         }
@@ -731,9 +684,6 @@ pub enum SelectItemQualifiedWildcardKind {
     /// Expression is an object name.
     /// e.g. `alias.*` or even `schema.table.*`
     ObjectName(ObjectName),
-    /// Select star on an arbitrary expression.
-    /// e.g. `STRUCT<STRING>('foo').*`
-    Expr(Expr),
 }
 
 /// One item of the comma-separated list following `SELECT`
@@ -768,7 +718,6 @@ impl fmt::Display for SelectItemQualifiedWildcardKind {
             SelectItemQualifiedWildcardKind::ObjectName(object_name) => {
                 write!(f, "{object_name}.*")
             }
-            SelectItemQualifiedWildcardKind::Expr(expr) => write!(f, "{expr}.*"),
         }
     }
 }
@@ -1193,93 +1142,6 @@ pub struct TableFunctionArgs {
     pub settings: Option<Vec<Setting>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Hash)]
-/// Type of index hint (e.g., `USE`, `IGNORE`, `FORCE`).
-#[derive(Visit, VisitMut)]
-pub enum TableIndexHintType {
-    /// `USE` hint.
-    Use,
-    /// `IGNORE` hint.
-    Ignore,
-    /// `FORCE` hint.
-    Force,
-}
-
-impl fmt::Display for TableIndexHintType {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str(match self {
-            TableIndexHintType::Use => "USE",
-            TableIndexHintType::Ignore => "IGNORE",
-            TableIndexHintType::Force => "FORCE",
-        })
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Hash)]
-/// The kind of index referenced by an index hint (e.g. `USE INDEX`).
-#[derive(Visit, VisitMut)]
-pub enum TableIndexType {
-    /// The `INDEX` kind.
-    Index,
-    /// The `KEY` kind.
-    Key,
-}
-
-impl fmt::Display for TableIndexType {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str(match self {
-            TableIndexType::Index => "INDEX",
-            TableIndexType::Key => "KEY",
-        })
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Hash)]
-/// Which clause the table index hint applies to.
-#[derive(Visit, VisitMut)]
-pub enum TableIndexHintForClause {
-    /// Apply the hint to JOIN clauses.
-    Join,
-    /// Apply the hint to `ORDER BY` clauses.
-    OrderBy,
-    /// Apply the hint to `GROUP BY` clauses.
-    GroupBy,
-}
-
-impl fmt::Display for TableIndexHintForClause {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str(match self {
-            TableIndexHintForClause::Join => "JOIN",
-            TableIndexHintForClause::OrderBy => "ORDER BY",
-            TableIndexHintForClause::GroupBy => "GROUP BY",
-        })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
-/// Index hints attached to a table (e.g., `USE INDEX(...)`).
-#[derive(Visit, VisitMut)]
-pub struct TableIndexHints {
-    /// Type of hint (e.g., `USE`, `FORCE`, or `IGNORE`).
-    pub hint_type: TableIndexHintType,
-    /// The index type (e.g., `INDEX`).
-    pub index_type: TableIndexType,
-    /// Optional `FOR` clause specifying the scope (JOIN / ORDER BY / GROUP BY).
-    pub for_clause: Option<TableIndexHintForClause>,
-    /// List of index names referred to by the hint.
-    pub index_names: Vec<Ident>,
-}
-
-impl fmt::Display for TableIndexHints {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{} {} ", self.hint_type, self.index_type)?;
-        if let Some(for_clause) = &self.for_clause {
-            write!(f, "FOR {for_clause} ")?;
-        }
-        write!(f, "({})", display_comma_separated(&self.index_names))
-    }
-}
-
 /// A table name or a parenthesized subquery with an optional alias
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash, Visit, VisitMut)]
 #[visit(with = "visit_table_factor")]
@@ -1299,8 +1161,6 @@ pub enum TableFactor {
         args: Option<TableFunctionArgs>,
         /// `WITH (...)` hints such as NOLOCK.
         with_hints: Vec<Expr>,
-        /// The version of the table to read, e.g. `FOR SYSTEM_TIME AS OF <expr>`.
-        version: Option<TableVersion>,
         //  Optional table function modifier to generate the ordinality for column.
         /// For example, `SELECT * FROM generate_series(1, 10) WITH ORDINALITY AS t(a, b);` WITH
         /// ORDINALITY,.
@@ -1312,8 +1172,6 @@ pub enum TableFactor {
         /// Optional table sample modifier
         /// See: <https://jakewheat.github.io/sql-overview/sql-2016-foundation-grammar.html#sample-clause>
         sample: Option<TableSampleKind>,
-        /// Optional index hints
-        index_hints: Vec<TableIndexHints>,
     },
     /// A derived table (a parenthesized subquery), optionally `LATERAL`.
     Derived {
@@ -1465,20 +1323,6 @@ pub enum TableFactor {
         /// Optional alias for the resulting table.
         alias: Option<TableAlias>,
     },
-    /// Object unpivoting on a SUPER expression in the FROM clause.
-    ///
-    /// Syntax:
-    /// ```sql
-    /// UNPIVOT expression AS value_alias [AT attribute_alias]
-    /// ```
-    UnpivotExpr {
-        /// SUPER expression to unpivot.
-        expression: Expr,
-        /// Alias for the generated unpivoted value.
-        value_alias: Ident,
-        /// Optional alias for the generated attribute key/index.
-        attribute_alias: Option<Ident>,
-    },
     /// A `MATCH_RECOGNIZE` operation on a table.
     MatchRecognize {
         /// The input table to apply `MATCH_RECOGNIZE` on.
@@ -1528,36 +1372,11 @@ pub enum TableFactor {
         /// The alias for the table.
         alias: Option<TableAlias>,
     },
-    /// SEMANTIC_VIEW function for semantic models.
-    ///
-    /// ```sql
-    /// SELECT * FROM SEMANTIC_VIEW(
-    ///     tpch_analysis
-    ///     DIMENSIONS customer.customer_market_segment
-    ///     METRICS orders.order_average_value
-    /// );
-    /// ```
-    SemanticView {
-        /// The name of the semantic model
-        name: ObjectName,
-        /// List of dimensions or expression referring to dimensions (e.g. DATE_PART('year', col))
-        dimensions: Vec<Expr>,
-        /// List of metrics (references to objects like orders.value, value, orders.*)
-        metrics: Vec<Expr>,
-        /// List of facts or expressions referring to facts or dimensions.
-        facts: Vec<Expr>,
-        /// WHERE clause for filtering
-        where_clause: Option<Expr>,
-        /// The alias for the table
-        alias: Option<TableAlias>,
-    },
 }
 
 /// The table sample modifier options
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash, Visit, VisitMut)]
 pub enum TableSampleKind {
-    /// Table sample located before the table alias option
-    BeforeTableAlias(Box<TableSample>),
     /// Table sample located after the table alias option
     AfterTableAlias(Box<TableSample>),
 }
@@ -1982,12 +1801,10 @@ impl fmt::Display for TableFactor {
                 alias,
                 args,
                 with_hints,
-                version,
                 partitions,
                 with_ordinality,
                 json_path,
                 sample,
-                index_hints,
             } => {
                 name.fmt(f)?;
                 if let Some(json_path) = json_path {
@@ -2010,20 +1827,11 @@ impl fmt::Display for TableFactor {
                 if *with_ordinality {
                     write!(f, " WITH ORDINALITY")?;
                 }
-                if let Some(TableSampleKind::BeforeTableAlias(sample)) = sample {
-                    write!(f, " {sample}")?;
-                }
                 if let Some(alias) = alias {
                     write!(f, " {alias}")?;
                 }
-                if !index_hints.is_empty() {
-                    write!(f, " {}", display_separated(index_hints, " "))?;
-                }
                 if !with_hints.is_empty() {
                     write!(f, " WITH ({})", display_comma_separated(with_hints))?;
-                }
-                if let Some(version) = version {
-                    write!(f, " {version}")?;
                 }
                 if let Some(TableSampleKind::AfterTableAlias(sample)) = sample {
                     write!(f, " {sample}")?;
@@ -2159,13 +1967,7 @@ impl fmt::Display for TableFactor {
                 }
                 Ok(())
             }
-            TableFactor::UnpivotExpr { expression, value_alias, attribute_alias } => {
-                write!(f, "UNPIVOT {expression} AS {value_alias}")?;
-                if let Some(attribute_alias) = attribute_alias {
-                    write!(f, " AT {attribute_alias}")?;
-                }
-                Ok(())
-            }
+
             TableFactor::MatchRecognize {
                 table,
                 partition_by,
@@ -2213,33 +2015,6 @@ impl fmt::Display for TableFactor {
                 if let Some(alias) = alias {
                     write!(f, " {alias}")?;
                 }
-                Ok(())
-            }
-            TableFactor::SemanticView { name, dimensions, metrics, facts, where_clause, alias } => {
-                write!(f, "SEMANTIC_VIEW({name}")?;
-
-                if !dimensions.is_empty() {
-                    write!(f, " DIMENSIONS {}", display_comma_separated(dimensions))?;
-                }
-
-                if !metrics.is_empty() {
-                    write!(f, " METRICS {}", display_comma_separated(metrics))?;
-                }
-
-                if !facts.is_empty() {
-                    write!(f, " FACTS {}", display_comma_separated(facts))?;
-                }
-
-                if let Some(where_clause) = where_clause {
-                    write!(f, " WHERE {where_clause}")?;
-                }
-
-                write!(f, ")")?;
-
-                if let Some(alias) = alias {
-                    write!(f, " {alias}")?;
-                }
-
                 Ok(())
             }
         }
@@ -2301,57 +2076,6 @@ impl fmt::Display for TableAliasColumnDef {
         write!(f, "{}", self.name)?;
         if let Some(ref data_type) = self.data_type {
             write!(f, " {data_type}")?;
-        }
-        Ok(())
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
-/// Specifies a table version selection, e.g. `FOR SYSTEM_TIME AS OF` or `AT(...)`.
-#[derive(Visit, VisitMut)]
-pub enum TableVersion {
-    /// When the table version is defined using `FOR SYSTEM_TIME AS OF`.
-    /// For example: `SELECT * FROM tbl FOR SYSTEM_TIME AS OF TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 1 HOUR)`
-    ForSystemTimeAsOf(Expr),
-    /// When the table version is defined using `TIMESTAMP AS OF`. Supports this syntax. For
-    /// example: `SELECT * FROM tbl TIMESTAMP AS OF CURRENT_TIMESTAMP() - INTERVAL 1 HOUR`
-    TimestampAsOf(Expr),
-    /// When the table version is defined using `VERSION AS OF`. Supports this syntax. For example:
-    /// `SELECT * FROM tbl VERSION AS OF 2`
-    VersionAsOf(Expr),
-    /// When the table version is defined using a function.
-    /// For example: `SELECT * FROM tbl AT(TIMESTAMP => '2020-08-14 09:30:00')`
-    Function(Expr),
-    /// `CHANGES` clause for change tracking queries. For example:
-    /// ```sql
-    /// SELECT * FROM t
-    ///   CHANGES(INFORMATION => DEFAULT)
-    ///   AT(TIMESTAMP => TO_TIMESTAMP_TZ('...'))
-    ///   END(TIMESTAMP => TO_TIMESTAMP_TZ('...'))
-    /// ```
-    Changes {
-        /// The `CHANGES(INFORMATION => ...)` function-call expression.
-        changes: Expr,
-        /// The `AT(TIMESTAMP => ...)` function-call expression.
-        at: Expr,
-        /// The optional `END(TIMESTAMP => ...)` function-call expression.
-        end: Option<Expr>,
-    },
-}
-
-impl Display for TableVersion {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            TableVersion::ForSystemTimeAsOf(e) => write!(f, "FOR SYSTEM_TIME AS OF {e}")?,
-            TableVersion::TimestampAsOf(e) => write!(f, "TIMESTAMP AS OF {e}")?,
-            TableVersion::VersionAsOf(e) => write!(f, "VERSION AS OF {e}")?,
-            TableVersion::Function(func) => write!(f, "{func}")?,
-            TableVersion::Changes { changes, at, end } => {
-                write!(f, "{changes} {at}")?;
-                if let Some(end) = end {
-                    write!(f, " {end}")?;
-                }
-            }
         }
         Ok(())
     }
@@ -2570,9 +2294,6 @@ pub enum JoinConstraint {
 /// The kind of `ORDER BY` clause: either `ALL` with modifiers or a list of expressions.
 #[derive(Visit, VisitMut)]
 pub enum OrderByKind {
-    /// `GROUP BY ALL`/`ORDER BY ALL` syntax with optional modifiers.
-    All(OrderByOptions),
-
     /// A standard list of ordering expressions.
     Expressions(Vec<OrderByExpr>),
 }
@@ -2595,9 +2316,6 @@ impl fmt::Display for OrderBy {
         match &self.kind {
             OrderByKind::Expressions(exprs) => {
                 write!(f, " {}", display_comma_separated(exprs))?;
-            }
-            OrderByKind::All(all) => {
-                write!(f, " ALL{all}")?;
             }
         }
 
@@ -3732,33 +3450,6 @@ impl fmt::Display for OpenJsonTableColumn {
             write!(f, " AS JSON")?;
         }
         Ok(())
-    }
-}
-
-/// Supports ValueTables which have 2 modes: `SELECT [ALL | DISTINCT] AS STRUCT` `SELECT [ALL |
-/// DISTINCT] AS VALUE`
-#[derive(Debug, Copy, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
-/// Mode value tables, e.g. `AS STRUCT` or `AS VALUE`.
-#[derive(Visit, VisitMut)]
-pub enum ValueTableMode {
-    /// `AS STRUCT`
-    AsStruct,
-    /// `AS VALUE`
-    AsValue,
-    /// `DISTINCT AS STRUCT`
-    DistinctAsStruct,
-    /// `DISTINCT AS VALUE`
-    DistinctAsValue,
-}
-
-impl fmt::Display for ValueTableMode {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            ValueTableMode::AsStruct => write!(f, "AS STRUCT"),
-            ValueTableMode::AsValue => write!(f, "AS VALUE"),
-            ValueTableMode::DistinctAsStruct => write!(f, "DISTINCT AS STRUCT"),
-            ValueTableMode::DistinctAsValue => write!(f, "DISTINCT AS VALUE"),
-        }
     }
 }
 

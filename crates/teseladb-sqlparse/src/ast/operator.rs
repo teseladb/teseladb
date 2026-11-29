@@ -23,34 +23,16 @@ use super::display_separated;
 /// Unary operators
 #[derive(Debug, Copy, Clone, PartialEq, PartialOrd, Eq, Ord, Hash, Visit, VisitMut)]
 pub enum UnaryOperator {
-    /// `@-@` Length or circumference
-    AtDashAt,
-    /// Unary logical not operator: e.g. `! false` (Hive-specific)
-    BangNot,
     /// Bitwise Not, e.g. `~9`
     BitwiseNot,
-    /// `@@` Center
-    DoubleAt,
-    /// `#` Number of points in path or polygon
-    Hash,
     /// Plus, e.g. `+9`
     Plus,
     /// Minus, e.g. `-9`
     Minus,
     /// Not, e.g. `NOT(true)`
     Not,
-    /// Absolute value, e.g. `@ -9`
-    PGAbs,
-    /// Cube root, e.g. `||/27`
-    PGCubeRoot,
     /// Factorial, e.g. `9!`
     PGPostfixFactorial,
-    /// Factorial, e.g. `!!9`
-    PGPrefixFactorial,
-    /// Square root, e.g. `|/9`
-    PGSquareRoot,
-    /// `?-` Is horizontal?
-    QuestionDash,
     /// `?|` Is vertical?
     QuestionPipe,
 }
@@ -58,20 +40,13 @@ pub enum UnaryOperator {
 impl fmt::Display for UnaryOperator {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str(match self {
-            UnaryOperator::AtDashAt => "@-@",
-            UnaryOperator::BangNot => "!",
             UnaryOperator::BitwiseNot => "~",
-            UnaryOperator::DoubleAt => "@@",
-            UnaryOperator::Hash => "#",
             UnaryOperator::Minus => "-",
             UnaryOperator::Not => "NOT",
-            UnaryOperator::PGAbs => "@",
-            UnaryOperator::PGCubeRoot => "||/",
+
             UnaryOperator::PGPostfixFactorial => "!",
-            UnaryOperator::PGPrefixFactorial => "!!",
-            UnaryOperator::PGSquareRoot => "|/",
+
             UnaryOperator::Plus => "+",
-            UnaryOperator::QuestionDash => "?-",
             UnaryOperator::QuestionPipe => "?|",
         })
     }
@@ -120,24 +95,10 @@ pub enum BinaryOperator {
     BitwiseXor,
     /// Integer division operator `//`
     DuckIntegerDivide,
-    /// `DIV` integer division
-    MyIntegerDivide,
-    /// MATCH operator, e.g. `a MATCH b`
-    Match,
-    /// REGEXP operator, e.g. `a REGEXP b`
-    Regexp,
-    /// GLOB operator, e.g. `a GLOB b`
-    Glob,
-    /// Support for custom operators
-    Custom(String),
-    /// Bitwise XOR, e.g. `a # b`
-    PGBitwiseXor,
     /// Bitwise shift left, e.g. `a << b`
     PGBitwiseShiftLeft,
     /// Bitwise shift right, e.g. `a >> b`
     PGBitwiseShiftRight,
-    /// Exponent, e.g. `a ^ b`
-    PGExp,
     /// Overlap operator, e.g. `a && b`
     PGOverlap,
     /// String matches regular expression (case sensitively), e.g. `a ~ b`
@@ -202,21 +163,6 @@ pub enum BinaryOperator {
     ///
     /// This operator is used to check the given JSON path returns an item for the JSON value.
     AtQuestion,
-    /// The `?` operator.
-    ///
-    /// This operator is used to check whether a string exists as a top-level key within the JSON
-    /// value
-    Question,
-    /// The `?&` operator.
-    ///
-    /// This operator is used to check whether all of the the indicated array members exist as
-    /// top-level keys.
-    QuestionAnd,
-    /// The `?|` operator.
-    ///
-    /// This operator is used to check whether any of the the indicated array members exist as
-    /// top-level keys.
-    QuestionPipe,
     /// Custom operator.
     ///
     /// for more information.
@@ -226,38 +172,6 @@ pub enum BinaryOperator {
     /// Specifies a test for an overlap between two datetime periods:
     /// <https://jakewheat.github.io/sql-overview/sql-2016-foundation-grammar.html#overlaps-predicate>
     Overlaps,
-    /// `##` Point of closest proximity
-    DoubleHash,
-    /// `<->` Distance between
-    LtDashGt,
-    /// `&<` Overlaps to left?
-    AndLt,
-    /// `&>` Overlaps to right?
-    AndGt,
-    /// `<<|` Is strictly below?
-    LtLtPipe,
-    /// `|>>` Is strictly above?
-    PipeGtGt,
-    /// `&<|` Does not extend above?
-    AndLtPipe,
-    /// `|&>` Does not extend below?
-    PipeAndGt,
-    /// `<^` Is below?
-    LtCaret,
-    /// `>^` Is above?
-    GtCaret,
-    /// `?#` Intersects?
-    QuestionHash,
-    /// `?-` Is horizontal?
-    QuestionDash,
-    /// `?-|` Is perpendicular?
-    QuestionDashPipe,
-    /// `?||` Are Parallel?
-    QuestionDoublePipe,
-    /// `@` Contained or on?
-    At,
-    /// `~=` Same as?
-    TildeEq,
     /// ':=' Assignment Operator
     Assignment,
 }
@@ -285,15 +199,10 @@ impl fmt::Display for BinaryOperator {
             BinaryOperator::BitwiseAnd => f.write_str("&"),
             BinaryOperator::BitwiseXor => f.write_str("^"),
             BinaryOperator::DuckIntegerDivide => f.write_str("//"),
-            BinaryOperator::MyIntegerDivide => f.write_str("DIV"),
-            BinaryOperator::Match => f.write_str("MATCH"),
-            BinaryOperator::Regexp => f.write_str("REGEXP"),
-            BinaryOperator::Glob => f.write_str("GLOB"),
-            BinaryOperator::Custom(s) => f.write_str(s),
-            BinaryOperator::PGBitwiseXor => f.write_str("#"),
+
             BinaryOperator::PGBitwiseShiftLeft => f.write_str("<<"),
             BinaryOperator::PGBitwiseShiftRight => f.write_str(">>"),
-            BinaryOperator::PGExp => f.write_str("^"),
+
             BinaryOperator::PGOverlap => f.write_str("&&"),
             BinaryOperator::PGRegexMatch => f.write_str("~"),
             BinaryOperator::PGRegexIMatch => f.write_str("~*"),
@@ -313,29 +222,12 @@ impl fmt::Display for BinaryOperator {
             BinaryOperator::ArrowAt => f.write_str("<@"),
             BinaryOperator::HashMinus => f.write_str("#-"),
             BinaryOperator::AtQuestion => f.write_str("@?"),
-            BinaryOperator::Question => f.write_str("?"),
-            BinaryOperator::QuestionAnd => f.write_str("?&"),
-            BinaryOperator::QuestionPipe => f.write_str("?|"),
+
             BinaryOperator::PGCustomBinaryOperator(idents) => {
                 write!(f, "OPERATOR({})", display_separated(idents, "."))
             }
             BinaryOperator::Overlaps => f.write_str("OVERLAPS"),
-            BinaryOperator::DoubleHash => f.write_str("##"),
-            BinaryOperator::LtDashGt => f.write_str("<->"),
-            BinaryOperator::AndLt => f.write_str("&<"),
-            BinaryOperator::AndGt => f.write_str("&>"),
-            BinaryOperator::LtLtPipe => f.write_str("<<|"),
-            BinaryOperator::PipeGtGt => f.write_str("|>>"),
-            BinaryOperator::AndLtPipe => f.write_str("&<|"),
-            BinaryOperator::PipeAndGt => f.write_str("|&>"),
-            BinaryOperator::LtCaret => f.write_str("<^"),
-            BinaryOperator::GtCaret => f.write_str(">^"),
-            BinaryOperator::QuestionHash => f.write_str("?#"),
-            BinaryOperator::QuestionDash => f.write_str("?-"),
-            BinaryOperator::QuestionDashPipe => f.write_str("?-|"),
-            BinaryOperator::QuestionDoublePipe => f.write_str("?||"),
-            BinaryOperator::At => f.write_str("@"),
-            BinaryOperator::TildeEq => f.write_str("~="),
+
             BinaryOperator::Assignment => f.write_str(":="),
         }
     }

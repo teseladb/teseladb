@@ -137,25 +137,7 @@ impl Dialect {
             | Token::ExclamationMarkDoubleTilde
             | Token::ExclamationMarkDoubleTildeAsterisk
             | Token::Spaceship => Ok(p!(Eq)),
-            Token::Pipe
-            | Token::QuestionMarkDash
-            | Token::DoubleSharp
-            | Token::Overlap
-            | Token::AmpersandLeftAngleBracket
-            | Token::AmpersandRightAngleBracket
-            | Token::QuestionMarkDashVerticalBar
-            | Token::AmpersandLeftAngleBracketVerticalBar
-            | Token::VerticalBarAmpersandRightAngleBracket
-            | Token::TwoWayArrow
-            | Token::LeftAngleBracketCaret
-            | Token::RightAngleBracketCaret
-            | Token::QuestionMarkSharp
-            | Token::QuestionMarkDoubleVerticalBar
-            | Token::QuestionPipe
-            | Token::TildeEqual
-            | Token::AtSign
-            | Token::ShiftLeftVerticalBar
-            | Token::VerticalBarShiftRight => Ok(p!(Pipe)),
+            Token::Pipe | Token::Overlap | Token::AtSign => Ok(p!(Pipe)),
             Token::Caret | Token::Sharp | Token::ShiftRight | Token::ShiftLeft => Ok(p!(Caret)),
             Token::Ampersand => Ok(p!(Ampersand)),
             Token::Plus | Token::Minus => Ok(p!(PlusMinus)),
@@ -180,10 +162,7 @@ impl Dialect {
             | Token::ArrowAt
             | Token::HashMinus
             | Token::AtQuestion
-            | Token::AtAt
-            | Token::Question
-            | Token::QuestionAnd
-            | Token::CustomBinaryOperator(_) => Ok(p!(PgOther)),
+            | Token::AtAt => Ok(p!(PgOther)),
             _ => Ok(self.prec_unknown()),
         }
     }

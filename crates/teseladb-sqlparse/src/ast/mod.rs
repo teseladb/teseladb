@@ -35,33 +35,24 @@ pub use self::data_type::{
     ArrayElemTypeDef, BinaryLength, CharLengthUnits, CharacterLength, DataType, EnumMember,
     ExactNumberInfo, IntervalFields, MapBracketKind, StructBracketKind, TimezoneInfo,
 };
-pub use self::ddl::{
-    ColumnDef, ColumnOption, ColumnOptionDef, ColumnPolicy, ColumnPolicyProperty,
-    ConstraintCharacteristics, DeferrableInitial, GeneratedAs, GeneratedExpressionMode,
-    IdentityParameters, IdentityProperty, IdentityPropertyFormatKind, IdentityPropertyKind,
-    IdentityPropertyOrder, IndexColumn, IndexOption, IndexType, KeyOrIndexDisplay,
-    NullsDistinctOption, ReferentialAction, TagsColumnOption,
-};
 pub use self::operator::{BinaryOperator, UnaryOperator};
 pub use self::query::{
-    AfterMatchSkip, ConnectByKind, Cte, CteAsMaterialized, Distinct, EmptyMatchesMode,
-    ExceptSelectItem, ExcludeSelectItem, ExprWithAlias, ExprWithAliasAndOrderBy, Fetch, ForClause,
-    ForJson, ForXml, FormatClause, GroupByExpr, GroupByWithModifier, IdentWithAlias,
-    IlikeSelectItem, Interpolate, InterpolateExpr, Join, JoinConstraint, JoinOperator,
-    JsonTableColumn, JsonTableColumnErrorHandling, JsonTableNamedColumn, JsonTableNestedColumn,
-    LateralView, LimitClause, LockClause, LockType, MatchRecognizePattern, MatchRecognizeSymbol,
-    Measure, NamedWindowDefinition, NamedWindowExpr, NonBlock, Offset, OffsetRows,
-    OpenJsonTableColumn, OrderBy, OrderByExpr, OrderByKind, OrderByOptions, OrderBySort,
-    PipeOperator, PivotValueSource, Query, RenameSelectItem, RepetitionQuantifier,
-    ReplaceSelectElement, ReplaceSelectItem, RowsPerMatch, Select, SelectFlavor, SelectInto,
-    SelectItem, SelectItemQualifiedWildcardKind, SelectModifiers, SetExpr, SetOperator,
-    SetQuantifier, Setting, SymbolDefinition, Table, TableAlias, TableAliasColumnDef, TableFactor,
-    TableFunctionArgs, TableIndexHintForClause, TableIndexHintType, TableIndexHints,
-    TableIndexType, TableSample, TableSampleBucket, TableSampleKind, TableSampleMethod,
-    TableSampleModifier, TableSampleQuantity, TableSampleSeed, TableSampleSeedModifier,
-    TableSampleUnit, TableVersion, TableWithJoins, Top, TopQuantity, ValueTableMode, Values,
-    WildcardAdditionalOptions, With, WithFill, XmlNamespaceDefinition, XmlPassingArgument,
-    XmlPassingClause, XmlTableColumn, XmlTableColumnOption,
+    AfterMatchSkip, ConnectByKind, Cte, Distinct, EmptyMatchesMode, ExceptSelectItem,
+    ExcludeSelectItem, ExprWithAlias, ExprWithAliasAndOrderBy, Fetch, ForClause, ForJson, ForXml,
+    FormatClause, GroupByExpr, GroupByWithModifier, IdentWithAlias, IlikeSelectItem, Interpolate,
+    InterpolateExpr, Join, JoinConstraint, JoinOperator, JsonTableColumn,
+    JsonTableColumnErrorHandling, JsonTableNamedColumn, JsonTableNestedColumn, LateralView,
+    LimitClause, LockClause, LockType, MatchRecognizePattern, MatchRecognizeSymbol, Measure,
+    NamedWindowDefinition, NamedWindowExpr, NonBlock, Offset, OffsetRows, OpenJsonTableColumn,
+    OrderBy, OrderByExpr, OrderByKind, OrderByOptions, OrderBySort, PipeOperator, PivotValueSource,
+    Query, RenameSelectItem, RepetitionQuantifier, ReplaceSelectElement, ReplaceSelectItem,
+    RowsPerMatch, Select, SelectFlavor, SelectInto, SelectItem, SelectItemQualifiedWildcardKind,
+    SelectModifiers, SetExpr, SetOperator, SetQuantifier, Setting, SymbolDefinition, Table,
+    TableAlias, TableAliasColumnDef, TableFactor, TableFunctionArgs, TableSample,
+    TableSampleBucket, TableSampleKind, TableSampleMethod, TableSampleModifier,
+    TableSampleQuantity, TableSampleSeed, TableSampleSeedModifier, TableSampleUnit, TableWithJoins,
+    Top, TopQuantity, Values, WildcardAdditionalOptions, With, WithFill, XmlNamespaceDefinition,
+    XmlPassingArgument, XmlPassingClause, XmlTableColumn, XmlTableColumnOption,
 };
 
 pub use self::value::{
@@ -71,16 +62,10 @@ pub use self::value::{
 
 pub use visitor::*;
 
-pub use self::data_type::GeometricTypeKind;
-
 mod data_type;
 mod ddl;
 /// Helper modules for building and manipulating AST nodes.
 pub mod helpers;
-pub mod table_constraints;
-pub use table_constraints::{
-    CheckConstraint, ForeignKeyConstraint, PrimaryKeyConstraint, UniqueConstraint,
-};
 mod operator;
 mod query;
 mod spans;
@@ -341,8 +326,6 @@ impl fmt::Display for ObjectName {
 pub enum ObjectNamePart {
     /// A single identifier part, e.g. `schema` or `table`.
     Identifier(Ident),
-    /// A function that returns an identifier (dialect-specific).
-    Function(ObjectNamePartFunction),
 }
 
 impl ObjectNamePart {
@@ -350,7 +333,6 @@ impl ObjectNamePart {
     pub fn as_ident(&self) -> Option<&Ident> {
         match self {
             ObjectNamePart::Identifier(ident) => Some(ident),
-            ObjectNamePart::Function(_) => None,
         }
     }
 }
@@ -359,27 +341,7 @@ impl fmt::Display for ObjectNamePart {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             ObjectNamePart::Identifier(ident) => write!(f, "{ident}"),
-            ObjectNamePart::Function(func) => write!(f, "{func}"),
         }
-    }
-}
-
-/// An object name part that consists of a function that dynamically
-/// constructs identifiers.
-///
-/// -
-#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash, Visit, VisitMut)]
-pub struct ObjectNamePartFunction {
-    /// The function name that produces the object name part.
-    pub name: Ident,
-    /// Function arguments used to compute the identifier.
-    pub args: Vec<FunctionArg>,
-}
-
-impl fmt::Display for ObjectNamePartFunction {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{}(", self.name)?;
-        write!(f, "{})", display_comma_separated(&self.args))
     }
 }
 
@@ -632,27 +594,6 @@ pub enum CastKind {
     SafeCast,
     /// `<expr> :: <datatype>`
     DoubleColon,
-}
-
-/// `MATCH` type for constraint references
-#[derive(Debug, Copy, Clone, PartialEq, PartialOrd, Eq, Ord, Hash, Visit, VisitMut)]
-pub enum ConstraintReferenceMatchKind {
-    /// `MATCH FULL`
-    Full,
-    /// `MATCH PARTIAL`
-    Partial,
-    /// `MATCH SIMPLE`
-    Simple,
-}
-
-impl fmt::Display for ConstraintReferenceMatchKind {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            Self::Full => write!(f, "MATCH FULL"),
-            Self::Partial => write!(f, "MATCH PARTIAL"),
-            Self::Simple => write!(f, "MATCH SIMPLE"),
-        }
-    }
 }
 
 /// `EXTRACT` syntax variants.
@@ -1179,13 +1120,6 @@ pub enum Expr {
     OuterJoin(Box<Expr>),
     /// A reference to the prior level in a CONNECT BY clause.
     Prior(Box<Expr>),
-    /// A lambda function.
-    ///
-    /// Syntax:
-    /// ```plaintext
-    /// param -> expr | (param1, ...) -> expr
-    /// ```
-    Lambda(LambdaFunction),
     /// Checks membership of a value in a JSON array
     MemberOf(MemberOf),
 }
@@ -1276,66 +1210,6 @@ impl fmt::Display for AccessExpr {
             AccessExpr::Subscript(subscript) => write!(f, "[{subscript}]"),
         }
     }
-}
-
-/// A lambda function.
-#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash, Visit, VisitMut)]
-pub struct LambdaFunction {
-    /// The parameters to the lambda function.
-    pub params: OneOrManyWithParens<LambdaFunctionParameter>,
-    /// The body of the lambda function.
-    pub body: Box<Expr>,
-    /// The syntax style used to write the lambda function.
-    pub syntax: LambdaSyntax,
-}
-
-impl fmt::Display for LambdaFunction {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.syntax {
-            LambdaSyntax::Arrow => write!(f, "{} -> {}", self.params, self.body),
-            LambdaSyntax::LambdaKeyword => {
-                // For lambda keyword syntax, display params without parentheses
-                // e.g., `lambda x, y : expr` not `lambda (x, y) : expr`
-                write!(f, "lambda ")?;
-                match &self.params {
-                    OneOrManyWithParens::One(p) => write!(f, "{p}")?,
-                    OneOrManyWithParens::Many(ps) => write!(f, "{}", display_comma_separated(ps))?,
-                };
-                write!(f, " : {}", self.body)
-            }
-        }
-    }
-}
-
-/// A parameter to a lambda function, optionally with a data type.
-#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash, Visit, VisitMut)]
-pub struct LambdaFunctionParameter {
-    /// The name of the parameter
-    pub name: Ident,
-    /// The optional data type of the parameter
-    pub data_type: Option<DataType>,
-}
-
-impl fmt::Display for LambdaFunctionParameter {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.data_type {
-            Some(dt) => write!(f, "{} {}", self.name, dt),
-            None => write!(f, "{}", self.name),
-        }
-    }
-}
-
-/// The syntax style for a lambda function.
-#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash, Copy, Visit, VisitMut)]
-pub enum LambdaSyntax {
-    /// Arrow syntax: `param -> expr` or `(param1, param2) -> expr`
-    ///
-    /// Supported, but deprecated:
-    Arrow,
-    /// Lambda keyword syntax: `lambda param : expr` or `lambda param1, param2 : expr`
-    ///
-    /// Recommended:
-    LambdaKeyword,
 }
 
 /// Encapsulates the common pattern in SQL where either one unparenthesized item
@@ -1665,15 +1539,7 @@ impl fmt::Display for Expr {
             Expr::UnaryOp { op, expr } => {
                 if op == &UnaryOperator::PGPostfixFactorial {
                     write!(f, "{expr}{op}")
-                } else if matches!(
-                    op,
-                    UnaryOperator::Not
-                        | UnaryOperator::Hash
-                        | UnaryOperator::AtDashAt
-                        | UnaryOperator::DoubleAt
-                        | UnaryOperator::QuestionDash
-                        | UnaryOperator::QuestionPipe
-                ) {
+                } else if matches!(op, UnaryOperator::Not | UnaryOperator::QuestionPipe) {
                     write!(f, "{op} {expr}")
                 } else {
                     write!(f, "{op}{expr}")
@@ -1911,7 +1777,7 @@ impl fmt::Display for Expr {
                 write!(f, "{expr} (+)")
             }
             Expr::Prior(expr) => write!(f, "PRIOR {expr}"),
-            Expr::Lambda(lambda) => write!(f, "{lambda}"),
+
             Expr::MemberOf(member_of) => write!(f, "{member_of}"),
         }
     }
@@ -2134,10 +2000,6 @@ pub enum Set {
     /// SET SESSION AUTHORIZATION { user_name | DEFAULT }
     /// ```
     SetSessionAuthorization(SetSessionAuthorizationParam),
-    /// MS-SQL session
-    ///
-    /// See <https://learn.microsoft.com/en-us/sql/t-sql/statements/set-statements-transact-sql>
-    SetSessionParam(SetSessionParamKind),
     /// ```sql
     /// SET [ SESSION | LOCAL ] ROLE role_name
     /// ```
@@ -2211,7 +2073,7 @@ impl Display for Set {
                 )
             }
             Self::SetSessionAuthorization(kind) => write!(f, "SET SESSION AUTHORIZATION {kind}"),
-            Self::SetSessionParam(kind) => write!(f, "SET {kind}"),
+
             Self::SetTransaction { modes, snapshot, session } => {
                 if *session {
                     write!(f, "SET SESSION CHARACTERISTICS AS TRANSACTION")?;
@@ -2635,69 +2497,6 @@ impl fmt::Display for Statement {
     }
 }
 
-/// Can use to describe options in create sequence or table column type identity
-/// ```sql
-/// [ INCREMENT [ BY ] increment ]
-///     [ MINVALUE minvalue | NO MINVALUE ] [ MAXVALUE maxvalue | NO MAXVALUE ]
-///     [ START [ WITH ] start ] [ CACHE cache ] [ [ NO ] CYCLE ]
-/// ```
-#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash, Visit, VisitMut)]
-pub enum SequenceOptions {
-    /// `INCREMENT [BY] <expr>` option; second value indicates presence of `BY` keyword.
-    IncrementBy(Expr, bool),
-    /// `MINVALUE <expr>` or `NO MINVALUE`.
-    MinValue(Option<Expr>),
-    /// `MAXVALUE <expr>` or `NO MAXVALUE`.
-    MaxValue(Option<Expr>),
-    /// `START [WITH] <expr>`; second value indicates presence of `WITH`.
-    StartWith(Expr, bool),
-    /// `CACHE <expr>` option.
-    Cache(Expr),
-    /// `CYCLE` or `NO CYCLE` option.
-    Cycle(bool),
-}
-
-impl fmt::Display for SequenceOptions {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            SequenceOptions::IncrementBy(increment, by) => {
-                write!(
-                    f,
-                    " INCREMENT{by} {increment}",
-                    by = if *by { " BY" } else { "" },
-                    increment = increment
-                )
-            }
-            SequenceOptions::MinValue(Some(expr)) => {
-                write!(f, " MINVALUE {expr}")
-            }
-            SequenceOptions::MinValue(None) => {
-                write!(f, " NO MINVALUE")
-            }
-            SequenceOptions::MaxValue(Some(expr)) => {
-                write!(f, " MAXVALUE {expr}")
-            }
-            SequenceOptions::MaxValue(None) => {
-                write!(f, " NO MAXVALUE")
-            }
-            SequenceOptions::StartWith(start, with) => {
-                write!(
-                    f,
-                    " START{with} {start}",
-                    with = if *with { " WITH" } else { "" },
-                    start = start
-                )
-            }
-            SequenceOptions::Cache(cache) => {
-                write!(f, " CACHE {}", *cache)
-            }
-            SequenceOptions::Cycle(no) => {
-                write!(f, " {}CYCLE", if *no { "NO " } else { "" })
-            }
-        }
-    }
-}
-
 /// Assignment for a `SET` statement (name [=|TO] value)
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash, Visit, VisitMut)]
 pub struct SetAssignment {
@@ -2819,14 +2618,10 @@ impl fmt::Display for FunctionArgExpr {
 /// Operator used to separate function arguments
 #[derive(Visit, VisitMut)]
 pub enum FunctionArgOperator {
-    /// function(arg1 = value1)
-    Equals,
     /// function(arg1 => value1)
     RightArrow,
     /// function(arg1 := value1)
     Assignment,
-    /// function(arg1 : value1)
-    Colon,
     /// function(arg1 VALUE value1)
     Value,
     /// Function(arg1 value1), with no operator between the name and the value, as
@@ -2837,10 +2632,9 @@ pub enum FunctionArgOperator {
 impl fmt::Display for FunctionArgOperator {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            FunctionArgOperator::Equals => f.write_str("="),
             FunctionArgOperator::RightArrow => f.write_str("=>"),
             FunctionArgOperator::Assignment => f.write_str(":="),
-            FunctionArgOperator::Colon => f.write_str(":"),
+
             FunctionArgOperator::Value => f.write_str("VALUE"),
             FunctionArgOperator::Space => Ok(()),
         }
@@ -2862,17 +2656,6 @@ pub enum FunctionArg {
         /// The operator separating name and value.
         operator: FunctionArgOperator,
     },
-    /// `name` is arbitrary expression
-    ///
-    /// Enabled when `Dialect::supports_named_fn_args_with_expr_name` returns 'true'
-    ExprNamed {
-        /// The expression used as the argument name.
-        name: Expr,
-        /// The argument expression or wildcard form.
-        arg: FunctionArgExpr,
-        /// The operator separating name and value.
-        operator: FunctionArgOperator,
-    },
     /// An unnamed argument (positional), given by expression or wildcard.
     Unnamed(FunctionArgExpr),
 }
@@ -2883,9 +2666,7 @@ impl fmt::Display for FunctionArg {
             FunctionArg::Named { name, arg, operator } => {
                 fmt_named_function_arg(f, name, operator, arg)
             }
-            FunctionArg::ExprNamed { name, arg, operator } => {
-                fmt_named_function_arg(f, name, operator, arg)
-            }
+
             FunctionArg::Unnamed(unnamed_arg) => write!(f, "{unnamed_arg}"),
         }
     }
@@ -3187,8 +2968,6 @@ pub enum AnalyzeFormat {
     GRAPHVIZ,
     /// JSON format.
     JSON,
-    /// Traditional explain output.
-    TRADITIONAL,
     /// Tree-style explain output.
     TREE,
 }
@@ -3241,7 +3020,7 @@ impl fmt::Display for AnalyzeFormat {
             AnalyzeFormat::TEXT => "TEXT",
             AnalyzeFormat::GRAPHVIZ => "GRAPHVIZ",
             AnalyzeFormat::JSON => "JSON",
-            AnalyzeFormat::TRADITIONAL => "TRADITIONAL",
+
             AnalyzeFormat::TREE => "TREE",
         })
     }
@@ -3316,21 +3095,14 @@ impl fmt::Display for HavingBoundKind {
 /// Aliases accepted for describe-style commands.
 #[derive(Visit, VisitMut)]
 pub enum DescribeAlias {
-    /// `DESCRIBE` alias.
-    Describe,
     /// `EXPLAIN` alias.
     Explain,
-    /// `DESC` alias.
-    Desc,
 }
 
 impl fmt::Display for DescribeAlias {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        use DescribeAlias::*;
         f.write_str(match self {
-            Describe => "DESCRIBE",
-            Explain => "EXPLAIN",
-            Desc => "DESC",
+            DescribeAlias::Explain => "EXPLAIN",
         })
     }
 }
@@ -3428,17 +3200,6 @@ pub enum SqlOption {
         /// Values that define the partition boundaries.
         for_values: Vec<Expr>,
     },
-    /// Comment parameter (supports `=` and no `=` syntax)
-    Comment(CommentDef),
-    /// TableSpace option
-    TableSpace(TablespaceOption),
-    /// An option representing a key value pair, where the value is a parenthesized list and with an optional name
-    /// e.g.
-    ///
-    ///   UNION  = (tbl_name\[,tbl_name\]...)
-    ///   ENGINE = ReplicatedMergeTree('/table_name','{replica}', ver)
-    ///   ENGINE = SummingMergeTree(\[columns\])
-    NamedParenthesizedList(NamedParenthesizedList),
 }
 
 impl fmt::Display for SqlOption {
@@ -3466,54 +3227,8 @@ impl fmt::Display for SqlOption {
                     display_comma_separated(for_values)
                 )
             }
-            SqlOption::TableSpace(tablespace_option) => {
-                write!(f, "TABLESPACE {}", tablespace_option.name)?;
-                match tablespace_option.storage {
-                    Some(StorageType::Disk) => write!(f, " STORAGE DISK"),
-                    Some(StorageType::Memory) => write!(f, " STORAGE MEMORY"),
-                    None => Ok(()),
-                }
-            }
-            SqlOption::Comment(comment) => match comment {
-                CommentDef::WithEq(comment) => {
-                    write!(f, "COMMENT = '{comment}'")
-                }
-                CommentDef::WithoutEq(comment) => {
-                    write!(f, "COMMENT '{comment}'")
-                }
-            },
-            SqlOption::NamedParenthesizedList(value) => {
-                write!(f, "{} = ", value.key)?;
-                if let Some(key) = &value.name {
-                    write!(f, "{key}")?;
-                }
-                if !value.values.is_empty() {
-                    write!(f, "({})", display_comma_separated(&value.values))?
-                }
-                Ok(())
-            }
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-/// Storage type options for a tablespace.
-#[derive(Visit, VisitMut)]
-pub enum StorageType {
-    /// Store on disk.
-    Disk,
-    /// Store in memory.
-    Memory,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-/// TableSpace option
-#[derive(Visit, VisitMut)]
-pub struct TablespaceOption {
-    /// Name of the tablespace.
-    pub name: String,
-    /// Optional storage type for the tablespace.
-    pub storage: Option<StorageType>,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
@@ -3661,28 +3376,6 @@ impl fmt::Display for ShowStatementInClause {
     }
 }
 
-/// for more details.
-#[derive(Debug, Copy, Clone, PartialEq, PartialOrd, Eq, Ord, Hash, Visit, VisitMut)]
-pub enum InsertPriority {
-    /// LOW_PRIORITY modifier for INSERT/REPLACE.
-    LowPriority,
-    /// DELAYED modifier for INSERT/REPLACE.
-    Delayed,
-    /// HIGH_PRIORITY modifier for INSERT/REPLACE.
-    HighPriority,
-}
-
-impl fmt::Display for crate::ast::InsertPriority {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        use InsertPriority::*;
-        match self {
-            LowPriority => write!(f, "LOW_PRIORITY"),
-            Delayed => write!(f, "DELAYED"),
-            HighPriority => write!(f, "HIGH_PRIORITY"),
-        }
-    }
-}
-
 /// Objects that can be discarded with `DISCARD`.
 #[derive(Debug, Copy, Clone, PartialEq, PartialOrd, Eq, Ord, Hash, Visit, VisitMut)]
 pub enum DiscardObject {
@@ -3765,64 +3458,6 @@ impl fmt::Display for SearchModifier {
         }
 
         Ok(())
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
-/// Key/Value, where the value is a (optionally named) list of identifiers
-///
-/// ```sql
-/// UNION = (tbl_name[,tbl_name]...)
-/// ENGINE = ReplicatedMergeTree('/table_name','{replica}', ver)
-/// ENGINE = SummingMergeTree([columns])
-/// ```
-#[derive(Visit, VisitMut)]
-pub struct NamedParenthesizedList {
-    /// The option key (identifier) for this named list.
-    pub key: Ident,
-    /// Optional secondary name associated with the key.
-    pub name: Option<Ident>,
-    /// The list of identifier values for the key.
-    pub values: Vec<Ident>,
-}
-
-/// `WITH TAG ( tag_name = '<tag_value>',...)`
-#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash, Visit, VisitMut)]
-pub struct Tag {
-    /// The tag key (can be qualified).
-    pub key: ObjectName,
-    /// The tag value as a string.
-    pub value: String,
-}
-
-impl Tag {
-    /// Create a new `Tag` with the given key and value.
-    pub fn new(key: ObjectName, value: String) -> Self {
-        Self { key, value }
-    }
-}
-
-impl Display for Tag {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}='{}'", self.key, self.value)
-    }
-}
-
-/// Helper to indicate if a comment includes the `=` in the display form
-#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash, Visit, VisitMut)]
-pub enum CommentDef {
-    /// Includes `=` when printing the comment, as `COMMENT = 'comment'`
-    /// Does not include `=` when printing the comment, as `COMMENT 'comment'`
-    WithEq(String),
-    /// Comment variant that omits the `=` when displayed.
-    WithoutEq(String),
-}
-
-impl Display for CommentDef {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            CommentDef::WithEq(comment) | CommentDef::WithoutEq(comment) => write!(f, "{comment}"),
-        }
     }
 }
 
@@ -3915,9 +3550,6 @@ pub struct ShowStatementOptions {
 impl Display for ShowStatementOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (like_in_infix, like_in_suffix) = match &self.filter_position {
-            Some(ShowStatementFilterPosition::Infix(filter)) => {
-                (format!(" {filter}"), "".to_string())
-            }
             Some(ShowStatementFilterPosition::Suffix(filter)) => {
                 ("".to_string(), format!(" {filter}"))
             }
@@ -3951,8 +3583,7 @@ impl Display for ShowStatementOptions {
 /// Where a `SHOW` filter appears relative to the main clause.
 #[derive(Visit, VisitMut)]
 pub enum ShowStatementFilterPosition {
-    /// Put the filter in an infix position (e.g. `SHOW COLUMNS LIKE '%name%' IN TABLE tbl`).
-    Infix(ShowStatementFilter), // For example: SHOW COLUMNS LIKE '%name%' IN TABLE tbl
+    // For example: SHOW COLUMNS LIKE '%name%' IN TABLE tbl
     /// Put the filter in a suffix position (e.g. `SHOW COLUMNS IN tbl LIKE '%name%'`).
     Suffix(ShowStatementFilter), // For example: SHOW COLUMNS IN tbl LIKE '%name%'
 }
@@ -4085,139 +3716,6 @@ impl fmt::Display for SetSessionAuthorizationParamKind {
         match self {
             SetSessionAuthorizationParamKind::Default => write!(f, "DEFAULT"),
             SetSessionAuthorizationParamKind::User(name) => write!(f, "{}", name),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
-/// Kind of session parameter being set by `SET SESSION`.
-#[derive(Visit, VisitMut)]
-pub enum SetSessionParamKind {
-    /// Generic session parameter (name/value pair).
-    Generic(SetSessionParamGeneric),
-    /// Identity insert related parameter.
-    IdentityInsert(SetSessionParamIdentityInsert),
-    /// Offsets-related parameter.
-    Offsets(SetSessionParamOffsets),
-    /// Statistics-related parameter.
-    Statistics(SetSessionParamStatistics),
-}
-
-impl fmt::Display for SetSessionParamKind {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            SetSessionParamKind::Generic(x) => write!(f, "{x}"),
-            SetSessionParamKind::IdentityInsert(x) => write!(f, "{x}"),
-            SetSessionParamKind::Offsets(x) => write!(f, "{x}"),
-            SetSessionParamKind::Statistics(x) => write!(f, "{x}"),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
-/// Generic `SET SESSION` parameter represented as name(s) and value.
-#[derive(Visit, VisitMut)]
-pub struct SetSessionParamGeneric {
-    /// Names of the session parameters being set.
-    pub names: Vec<String>,
-    /// The value to assign to the parameter(s).
-    pub value: String,
-}
-
-impl fmt::Display for SetSessionParamGeneric {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{} {}", display_comma_separated(&self.names), self.value)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
-/// `IDENTITY_INSERT` session parameter for a specific object.
-#[derive(Visit, VisitMut)]
-pub struct SetSessionParamIdentityInsert {
-    /// Object name targeted by `IDENTITY_INSERT`.
-    pub obj: ObjectName,
-    /// Value (ON/OFF) for the identity insert setting.
-    pub value: SessionParamValue,
-}
-
-impl fmt::Display for SetSessionParamIdentityInsert {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "IDENTITY_INSERT {} {}", self.obj, self.value)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
-/// Offsets-related session parameter with keywords and a value.
-#[derive(Visit, VisitMut)]
-pub struct SetSessionParamOffsets {
-    /// Keywords specifying which offsets to modify.
-    pub keywords: Vec<String>,
-    /// Value (ON/OFF) for the offsets setting.
-    pub value: SessionParamValue,
-}
-
-impl fmt::Display for SetSessionParamOffsets {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "OFFSETS {} {}", display_comma_separated(&self.keywords), self.value)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
-/// Statistics-related session parameter specifying topic and value.
-#[derive(Visit, VisitMut)]
-pub struct SetSessionParamStatistics {
-    /// Statistics topic to set (IO/PROFILE/TIME/XML).
-    pub topic: SessionParamStatsTopic,
-    /// Value (ON/OFF) for the statistics topic.
-    pub value: SessionParamValue,
-}
-
-impl fmt::Display for SetSessionParamStatistics {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "STATISTICS {} {}", self.topic, self.value)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
-/// Topics available for session statistics configuration.
-#[derive(Visit, VisitMut)]
-pub enum SessionParamStatsTopic {
-    /// Input/output statistics.
-    IO,
-    /// Profile statistics.
-    Profile,
-    /// Time statistics.
-    Time,
-    /// XML-related statistics.
-    Xml,
-}
-
-impl fmt::Display for SessionParamStatsTopic {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            SessionParamStatsTopic::IO => write!(f, "IO"),
-            SessionParamStatsTopic::Profile => write!(f, "PROFILE"),
-            SessionParamStatsTopic::Time => write!(f, "TIME"),
-            SessionParamStatsTopic::Xml => write!(f, "XML"),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
-/// Value for a session boolean-like parameter (ON/OFF).
-#[derive(Visit, VisitMut)]
-pub enum SessionParamValue {
-    /// Session parameter enabled.
-    On,
-    /// Session parameter disabled.
-    Off,
-}
-
-impl fmt::Display for SessionParamValue {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            SessionParamValue::On => write!(f, "ON"),
-            SessionParamValue::Off => write!(f, "OFF"),
         }
     }
 }
