@@ -157,6 +157,10 @@ brought	crates/teseladb-sqlparse/src/test_utils.rs
 brought	crates/teseladb-sqlparse/src/tokenizer.rs
 own	crates/teseladb-columns/src/buffer/bigint/oracle.rs
 own	crates/teseladb-columns/src/compute/mod.rs
+own	crates/teseladb-columns/src/compute/numfmt/mod.rs
+own	crates/teseladb-columns/src/compute/numfmt/read.rs
+own	crates/teseladb-columns/src/compute/numfmt/shortest.rs
+own	crates/teseladb-columns/src/compute/numfmt/tables.rs
 own	crates/teseladb-columns/src/hash_table.rs
 own	crates/teseladb-columns/src/lib.rs
 own	crates/teseladb-columns/src/num.rs

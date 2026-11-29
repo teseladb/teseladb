@@ -51,7 +51,7 @@ pub use builder::*;
 mod error;
 pub use error::OverflowError;
 
-mod bigint;
+pub(crate) mod bigint;
 pub use bigint::i256;
 
 mod bytes;

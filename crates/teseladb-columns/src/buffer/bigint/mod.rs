@@ -24,7 +24,7 @@ use std::str::FromStr;
 
 mod div;
 #[cfg(test)]
-mod oracle;
+pub(crate) mod oracle;
 
 /// The bits of an [`i256`].
 const I256_BITS: u32 = 256;
