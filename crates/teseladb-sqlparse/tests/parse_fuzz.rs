@@ -113,7 +113,7 @@ fn the_analyser_survives_mutated_statements_and_arbitrary_bytes() {
     let replay: Option<u64> = std::env::var("TESELADB_FUZZ_SEED").ok().and_then(|s| s.parse().ok());
     let rounds = analysis_stack::on_analysis_stack(move || {
         let start = Instant::now();
-        let mut seed = replay.unwrap_or(0x5eed_5a1);
+        let mut seed = replay.unwrap_or(0x5eed_05a1);
         let mut rounds = 0u64;
         loop {
             let mut rng = Rng::new(seed);
