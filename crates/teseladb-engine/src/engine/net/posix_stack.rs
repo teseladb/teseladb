@@ -772,7 +772,9 @@ pub fn activity_level(recent: u64) -> u32 {
 
 /// The shard a new connection goes to, given the connections open on each shard (`open`) and
 /// the bytes each received lately (`recent`): the least busy one ([`activity_level`]), among
-/// those the one with the fewest connections, and the first of these.
+/// those the one with the fewest connections, and the first of these. A shard with no
+/// connection open is idle whatever it received: what it served is gone, and a listener that
+/// takes one connection at a time on one shard keeps getting them there, as it did by count.
 ///
 /// By their count alone, the idle connections a client keeps beside the ones it works with
 /// (a driver's monitoring connections) took a place each, and the busy ones landed where
@@ -780,8 +782,11 @@ pub fn activity_level(recent: u64) -> u32 {
 /// node's write latency followed how many fell on the shard of its log, and its tails how
 /// uneven the rest were (002 series s15 and s16).
 pub fn least_loaded(open: &[u32], recent: &[u64]) -> usize {
-    let key = |i: &usize| (activity_level(recent.get(*i).copied().unwrap_or(0)), open[*i]);
-    (0..open.len()).min_by_key(key).unwrap_or(0)
+    let level = |i: usize| match open[i] {
+        0 => 0,
+        _ => activity_level(recent.get(i).copied().unwrap_or(0)),
+    };
+    (0..open.len()).min_by_key(|i| (level(*i), open[*i])).unwrap_or(0)
 }
 
 /// The number of open connections per shard. It is shared through an [`LwSharedPtr`] and
@@ -3171,6 +3176,10 @@ mod tests {
         // A shard the table does not follow counts as idle, and no shard at all gives the first.
         assert_eq!(least_loaded(&[1, 1], &[200 << 10]), 1);
         assert_eq!(least_loaded(&[], &[]), 0);
+        // A shard with no connection open is idle whatever it received: a listener on one
+        // shard alone, which takes a connection at a time, gets the next one there too.
+        assert_eq!(least_loaded(&[0, 0, 0], &[900 << 10, 0, 0]), 0);
+        assert_eq!(least_loaded(&[0, 1], &[900 << 10, 0]), 0);
     }
 
     #[test]

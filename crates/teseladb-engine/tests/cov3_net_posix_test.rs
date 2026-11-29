@@ -465,6 +465,10 @@ engine_test_case!(a_connection_is_placed_by_what_each_shard_received_lately, {
         // Once both work as much, the count decides again.
         note_shard_received(1, 256 << 10);
         assert_eq!(lb.next_cpu(), 0);
+        // A shard whose connections all closed is idle whatever it received.
+        lb.closed_cpu(0);
+        lb.closed_cpu(0);
+        assert_eq!(lb.next_cpu(), 0);
         forget_recent_activity();
         Ok(())
     })
