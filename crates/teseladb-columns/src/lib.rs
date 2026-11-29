@@ -8,6 +8,7 @@ pub mod data;
 pub mod hash_table;
 pub mod num;
 pub mod schema;
+pub mod time;
 
 #[cfg(test)]
 pub(crate) mod test_rand;

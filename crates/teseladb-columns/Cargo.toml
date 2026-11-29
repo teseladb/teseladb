@@ -12,6 +12,7 @@ license = "Apache-2.0"
 workspace = true
 
 [dependencies]
+teseladb-tz.workspace = true
 
 [dev-dependencies]
 teseladb-hash.workspace = true
