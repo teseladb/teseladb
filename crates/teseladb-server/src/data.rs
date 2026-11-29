@@ -185,6 +185,14 @@ pub struct LsmSizes {
     pub level_bytes: Vec<u64>,
     /// Bytes of its history files (004 FR-031), which `level_bytes` counts too.
     pub history_bytes: u64,
+    /// Versions in the files of each level, level 0 first, their history files left out.
+    pub level_versions: Vec<u64>,
+    /// Data blocks of the files of each level, level 0 first, their history files left out.
+    pub level_blocks: Vec<u64>,
+    /// Versions and data blocks of its history files.
+    pub history_shape: (u64, u64),
+    /// Bytes of the data blocks it wrote since it opened, before and after compression.
+    pub block_bytes_written: [u64; 2],
     /// Files of each level, level 0 first.
     pub level_files: Vec<usize>,
     /// Bytes in its memtables, frozen ones included.
@@ -934,6 +942,10 @@ impl DataCore {
                 let sizes = LsmSizes {
                     level_bytes: m.level_bytes,
                     history_bytes: m.history_bytes,
+                    level_versions: m.level_versions,
+                    level_blocks: m.level_blocks,
+                    history_shape: (m.history_versions, m.history_blocks),
+                    block_bytes_written: m.block_bytes_written,
                     level_files: m.level_files,
                     memtable_bytes: m.memtable_bytes,
                     cache_bytes: m.cache_bytes,

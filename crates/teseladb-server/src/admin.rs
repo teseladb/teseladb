@@ -537,6 +537,67 @@ fn lsm_written_metrics(out: &mut String, cores: &[(usize, crate::data::LsmSizes)
     }
 }
 
+/// The shape of each core's LSM: the versions and the data blocks of the files of each level
+/// and of their history files, and the bytes of the blocks it wrote before and after
+/// compression. With the documents the node holds they say how many versions of a key a read
+/// walks past and how much of the block cache is versions no read wants (002, memory of the
+/// one-node load).
+fn lsm_shape(out: &mut String, cores: &[(usize, crate::data::LsmSizes)]) {
+    type Level = (&'static str, &'static str, fn(&crate::data::LsmSizes) -> &[u64]);
+    let by_level: [Level; 2] = [
+        (
+            "teseladb_lsm_level_versions",
+            "Versions in the files of each level of each core's LSM, history files left out.",
+            |s| &s.level_versions,
+        ),
+        (
+            "teseladb_lsm_level_blocks",
+            "Data blocks of the files of each level of each core's LSM, history files left out.",
+            |s| &s.level_blocks,
+        ),
+    ];
+    for (name, help, of) in by_level {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} gauge");
+        for (core, s) in cores {
+            for (level, n) in of(s).iter().enumerate() {
+                let _ = writeln!(out, "{name}{{core=\"{core}\",level=\"{level}\"}} {n}");
+            }
+        }
+    }
+    type PerCore = (&'static str, &'static str, &'static str, fn(&crate::data::LsmSizes) -> u64);
+    let per_core: [PerCore; 4] = [
+        ("teseladb_lsm_history_versions", "gauge", "Versions in each core's history files.", |s| {
+            s.history_shape.0
+        }),
+        (
+            "teseladb_lsm_history_blocks",
+            "gauge",
+            "Data blocks of each core's history files.",
+            |s| s.history_shape.1,
+        ),
+        (
+            "teseladb_lsm_block_raw_bytes_total",
+            "counter",
+            "Bytes of the data blocks each core's LSM wrote, before compression.",
+            |s| s.block_bytes_written[0],
+        ),
+        (
+            "teseladb_lsm_block_stored_bytes_total",
+            "counter",
+            "Bytes of the data blocks each core's LSM wrote, as stored.",
+            |s| s.block_bytes_written[1],
+        ),
+    ];
+    for (name, kind, help, of) in per_core {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} {kind}");
+        for (core, s) in cores {
+            let _ = writeln!(out, "{name}{{core=\"{core}\"}} {}", of(s));
+        }
+    }
+}
+
 /// The sizes of each core's LSM (004 FR-019): its files by level and what it holds in memory.
 fn lsm_metrics(out: &mut String, cores: &[(usize, crate::data::LsmSizes)]) {
     let series: [(&str, &str); 4] = [
@@ -571,6 +632,7 @@ fn lsm_metrics(out: &mut String, cores: &[(usize, crate::data::LsmSizes)]) {
             }
         }
     }
+    lsm_shape(out, cores);
     // The Raft log of each core, on disk and in memory, and what its LSM writes (012 FR-016).
     type Gauge = (&'static str, &'static str, fn(&crate::data::LsmSizes) -> f64);
     let per_core: [Gauge; 11] = [
@@ -2066,6 +2128,31 @@ mod tests {
             out.lines().any(|l| l == "teseladb_lsm_cache_misses_total{core=\"2\"} 10"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn the_lsm_metrics_give_the_shape_of_each_level_and_of_the_history() {
+        let sizes = crate::data::LsmSizes {
+            level_versions: vec![40, 900],
+            level_blocks: vec![2, 30],
+            history_shape: (5000, 70),
+            block_bytes_written: [16_000, 1_500],
+            ..Default::default()
+        };
+        let mut out = String::new();
+        lsm_metrics(&mut out, &[(3, sizes)]);
+        for line in [
+            "teseladb_lsm_level_versions{core=\"3\",level=\"0\"} 40",
+            "teseladb_lsm_level_versions{core=\"3\",level=\"1\"} 900",
+            "teseladb_lsm_level_blocks{core=\"3\",level=\"1\"} 30",
+            "teseladb_lsm_history_versions{core=\"3\"} 5000",
+            "teseladb_lsm_history_blocks{core=\"3\"} 70",
+            "teseladb_lsm_block_raw_bytes_total{core=\"3\"} 16000",
+            "teseladb_lsm_block_stored_bytes_total{core=\"3\"} 1500",
+            "# TYPE teseladb_lsm_block_raw_bytes_total counter",
+        ] {
+            assert!(out.lines().any(|l| l == line), "{line} in {out}");
+        }
     }
 
     #[test]

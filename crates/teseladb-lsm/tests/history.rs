@@ -71,10 +71,15 @@ fn a_flush_and_a_compaction_put_the_older_versions_in_history_files() {
     write_versions(&mut lsm, &mut disk, &mut index, (1, 1));
     let m = lsm.metrics();
     assert_eq!((m.files, m.history_files, m.history_bytes), (1, 0, 0));
+    assert_eq!((m.level_versions[0], m.history_versions, m.history_blocks), (KEYS, 0, 0));
+    assert!(m.level_blocks[0] > 0, "{m:?}");
     // Six more of each: the flush keeps the newest in its file and five in its history file.
     write_versions(&mut lsm, &mut disk, &mut index, (2, 7));
     let m = lsm.metrics();
     assert_eq!((m.files, m.history_files), (2, 1));
+    // The shape of the level says so: one version of each key in each file, five set apart.
+    assert_eq!((m.level_versions[0], m.history_versions), (2 * KEYS, 5 * KEYS));
+    assert!(m.history_blocks > 0, "{m:?}");
     let flushed = m.level_bytes[0];
     assert!(m.history_bytes * 2 > flushed, "{} of {flushed} bytes are history", m.history_bytes);
     // The compaction of both leaves one version of each key in the files of the last level.
@@ -82,6 +87,7 @@ fn a_flush_and_a_compaction_put_the_older_versions_in_history_files() {
     let m = lsm.metrics();
     assert_eq!(m.level_files[0], 0);
     assert!(m.history_files >= 1, "{m:?}");
+    assert_eq!((m.level_versions.iter().sum::<u64>(), m.history_versions), (KEYS, 6 * KEYS));
     // The six older versions of every key are in history files; what is left in the files of
     // the level is one version of each and the pages every file has of its own.
     let all: u64 = m.level_bytes.iter().sum();
