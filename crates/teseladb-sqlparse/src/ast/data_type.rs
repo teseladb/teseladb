@@ -35,8 +35,6 @@ pub enum EnumMember {
 /// SQL data types
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash, Visit, VisitMut)]
 pub enum DataType {
-    /// Table type, e.g. CREATE FUNCTION RETURNS TABLE(...).
-    Table(Option<Vec<ColumnDef>>),
     /// Table type with a name, e.g. CREATE FUNCTION RETURNS @result TABLE(...).
     NamedTable {
         /// Table name.
@@ -301,8 +299,6 @@ pub enum DataType {
     Map(Box<DataType>, Box<DataType>, MapBracketKind),
     /// Tuple.
     Tuple(Vec<StructField>),
-    /// Nested type.
-    Nested(Vec<ColumnDef>),
     /// Enum type.
     Enum(Vec<EnumMember>, Option<u8>),
     /// Set type.
@@ -625,20 +621,9 @@ impl fmt::Display for DataType {
             DataType::Tuple(fields) => {
                 write!(f, "Tuple({})", display_comma_separated(fields))
             }
-            DataType::Nested(fields) => {
-                write!(f, "Nested({})", display_comma_separated(fields))
-            }
             DataType::Unspecified => Ok(()),
             DataType::Trigger => write!(f, "TRIGGER"),
             DataType::AnyType => write!(f, "ANY TYPE"),
-            DataType::Table(fields) => match fields {
-                Some(fields) => {
-                    write!(f, "TABLE({})", display_comma_separated(fields))
-                }
-                None => {
-                    write!(f, "TABLE")
-                }
-            },
             DataType::NamedTable { name, columns } => {
                 write!(f, "{} TABLE ({})", name, display_comma_separated(columns))
             }

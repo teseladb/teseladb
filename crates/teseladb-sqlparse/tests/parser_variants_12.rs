@@ -37,22 +37,6 @@ fn dialect() -> TestedDialects {
 // INSERT INTO
 // --------------------------------
 
-#[test]
-fn test_insert_values() {
-    dialect().verified_stmt(
-        "INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c'), (NULL, 'd'), (1, NULL), (NULL, NULL)",
-    );
-}
-
-#[test]
-fn test_insert_values_multiline() {
-    // Multi-line whitespace is normalized to single-line on round-trip
-    dialect().one_statement_parses_to(
-        "INSERT INTO t VALUES\n  (1, 10, 'a'),\n  (2, 20, 'a'),\n  (3, 30, 'b')",
-        "INSERT INTO t VALUES (1, 10, 'a'), (2, 20, 'a'), (3, 30, 'b')",
-    );
-}
-
 // --------------------------------
 // Lambda expressions
 // --------------------------------

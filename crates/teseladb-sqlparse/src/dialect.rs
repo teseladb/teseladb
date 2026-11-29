@@ -177,11 +177,7 @@ impl Dialect {
                     Token::Word(w) if w.keyword == Keyword::GLOB => Ok(p!(Like)),
                     Token::Word(w) if w.keyword == Keyword::SIMILAR => Ok(p!(Like)),
                     Token::Word(w) if w.keyword == Keyword::MEMBER => Ok(p!(Like)),
-                    Token::Word(w)
-                        if w.keyword == Keyword::NULL && !parser.in_column_definition_state() =>
-                    {
-                        Ok(p!(Is))
-                    }
+                    Token::Word(w) if w.keyword == Keyword::NULL => Ok(p!(Is)),
                     _ => Ok(self.prec_unknown()),
                 }
             }

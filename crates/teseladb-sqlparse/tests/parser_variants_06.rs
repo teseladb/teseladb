@@ -20,77 +20,8 @@
 //! Test SQL syntax specific to Hive. The parser based on the generic dialect
 //! is also tested (on the inputs it can handle).
 
-use teseladb_sqlparse::ast::{
-    ClusteredBy, CreateTable, Expr, Function, FunctionArgumentList, FunctionArguments, Ident,
-    ObjectName, OrderByExpr, OrderByOptions, OrderBySort, SelectItem, Statement, TableFactor,
-    Value,
-};
 use teseladb_sqlparse::dialect::Dialect;
-use teseladb_sqlparse::parser::ParserError;
 use teseladb_sqlparse::test_utils::*;
-
-#[test]
-fn parse_table_create() {
-    let sql = r#"CREATE TABLE IF NOT EXISTS db.table (a BIGINT, b STRING, c TIMESTAMP) PARTITIONED BY (d STRING, e TIMESTAMP) STORED AS ORC LOCATION 's3://...' TBLPROPERTIES ("prop" = "2", "asdf" = '1234', 'asdf' = "1234", "asdf" = 2)"#;
-    let iof = r#"CREATE TABLE IF NOT EXISTS db.table (a BIGINT, b STRING, c TIMESTAMP) PARTITIONED BY (d STRING, e TIMESTAMP) STORED AS INPUTFORMAT 'org.apache.hadoop.hive.ql.io.orc.OrcInputFormat' OUTPUTFORMAT 'org.apache.hadoop.hive.ql.io.orc.OrcOutputFormat' LOCATION 's3://...'"#;
-    let serdeproperties = r#"CREATE EXTERNAL TABLE IF NOT EXISTS db.table (a STRING, b STRING, c STRING) PARTITIONED BY (d STRING, e STRING) ROW FORMAT SERDE 'org.apache.hadoop.hive.serde.config' WITH SERDEPROPERTIES ('prop_a' = 'a', 'prop_b' = 'b') STORED AS TEXTFILE LOCATION 's3://...' TBLPROPERTIES ('prop_c' = 'c')"#;
-    let externaltable = r#"CREATE EXTERNAL TABLE t (c INT)"#;
-
-    dialect().verified_stmt(sql);
-    dialect().verified_stmt(iof);
-    dialect().verified_stmt(serdeproperties);
-    dialect().verified_stmt(externaltable);
-}
-
-#[test]
-fn parse_describe() {
-    dialects().verified_stmt(r#"DESCRIBE namespace.`table`"#);
-    dialects().verified_stmt(r#"DESCRIBE namespace.table"#);
-    dialects().verified_stmt(r#"DESCRIBE table"#);
-}
-
-#[test]
-fn explain_describe_formatted() {
-    dialect().verified_stmt("DESCRIBE FORMATTED test.table");
-}
-
-#[test]
-fn explain_describe_extended() {
-    dialect().verified_stmt("DESCRIBE EXTENDED test.table");
-}
-
-#[test]
-fn parse_insert_overwrite() {
-    let insert_partitions = r#"INSERT OVERWRITE TABLE db.new_table PARTITION (a = '1', b) SELECT a, b, c FROM db.table"#;
-    dialect().verified_stmt(insert_partitions);
-}
-
-#[test]
-fn test_truncate() {
-    let truncate = r#"TRUNCATE TABLE db.table"#;
-    dialect().verified_stmt(truncate);
-}
-
-#[test]
-fn parse_analyze() {
-    let analyze = r#"ANALYZE TABLE db.table_name PARTITION (a = '1234', b) COMPUTE STATISTICS NOSCAN CACHE METADATA"#;
-    dialect().verified_stmt(analyze);
-}
-
-#[test]
-fn parse_analyze_for_columns() {
-    let analyze =
-        r#"ANALYZE TABLE db.table_name PARTITION (a = '1234', b) COMPUTE STATISTICS FOR COLUMNS"#;
-    dialect().verified_stmt(analyze);
-}
-
-#[test]
-fn parse_msck() {
-    let msck = r#"MSCK REPAIR TABLE db.table_name ADD PARTITIONS"#;
-    let msck2 = r#"MSCK REPAIR TABLE db.table_name"#;
-    dialect().verified_stmt(msck);
-    dialect().verified_stmt(msck2);
-}
 
 #[test]
 fn parse_set_hivevar() {
@@ -102,139 +33,6 @@ fn parse_set_hivevar() {
 fn test_spaceship() {
     let spaceship = "SELECT * FROM db.table WHERE a <=> b";
     dialect().verified_stmt(spaceship);
-}
-
-#[test]
-fn parse_with_cte() {
-    let with = "WITH a AS (SELECT * FROM b) INSERT INTO TABLE db.table_table PARTITION (a) SELECT * FROM b";
-    dialect().verified_stmt(with);
-}
-
-#[test]
-fn drop_table_purge() {
-    let purge = "DROP TABLE db.table_name PURGE";
-    dialect().verified_stmt(purge);
-}
-
-#[test]
-fn create_table_like() {
-    let like = "CREATE TABLE db.table_name LIKE db.other_table";
-    dialect().verified_stmt(like);
-}
-
-#[test]
-fn create_table_with_clustered_by() {
-    let sql = concat!(
-        "CREATE TABLE db.table_name (a INT, b STRING)",
-        " PARTITIONED BY (a INT, b STRING)",
-        " CLUSTERED BY (a, b) SORTED BY (a ASC, b DESC)",
-        " INTO 4 BUCKETS"
-    );
-    match dialects().verified_stmt(sql) {
-        Statement::CreateTable(CreateTable { clustered_by, .. }) => {
-            assert_eq!(
-                clustered_by.unwrap(),
-                ClusteredBy {
-                    columns: vec![Ident::new("a"), Ident::new("b")],
-                    sorted_by: Some(vec![
-                        OrderByExpr {
-                            expr: Expr::Identifier(Ident::new("a")),
-                            options: OrderByOptions {
-                                sort: Some(OrderBySort::Asc),
-                                nulls_first: None,
-                            },
-                            with_fill: None,
-                        },
-                        OrderByExpr {
-                            expr: Expr::Identifier(Ident::new("b")),
-                            options: OrderByOptions {
-                                sort: Some(OrderBySort::Desc),
-                                nulls_first: None,
-                            },
-                            with_fill: None,
-                        },
-                    ]),
-                    num_buckets: Value::Number("4".parse().unwrap(), false),
-                }
-            )
-        }
-        _ => unreachable!(),
-    }
-
-    // SORTED BY is optional
-    dialects().verified_stmt("CREATE TABLE db.table_name (a INT, b STRING) PARTITIONED BY (a INT, b STRING) CLUSTERED BY (a, b) INTO 4 BUCKETS");
-
-    // missing INTO BUCKETS
-    assert_eq!(
-    dialects().parse_sql_statements(
-        "CREATE TABLE db.table_name (a INT, b STRING) PARTITIONED BY (a INT, b STRING) CLUSTERED BY (a, b)"
-    ).unwrap_err(),
-        ParserError::ParserError("Expected: INTO, found: EOF".to_string())
-   );
-    // missing CLUSTER BY columns
-    assert_eq!(
-     dialects().parse_sql_statements(
-          "CREATE TABLE db.table_name (a INT, b STRING) PARTITIONED BY (a INT, b STRING) CLUSTERED BY () INTO 4 BUCKETS"
-     ).unwrap_err(),
-          ParserError::ParserError("Expected: identifier, found: )".to_string())
-    );
-    // missing SORT BY columns
-    assert_eq!(
-     dialects().parse_sql_statements(
-          "CREATE TABLE db.table_name (a INT, b STRING) PARTITIONED BY (a INT, b STRING) CLUSTERED BY (a, b) SORTED BY INTO 4 BUCKETS"
-     ).unwrap_err(),
-          ParserError::ParserError("Expected: (, found: INTO".to_string())
-    );
-    // missing number BUCKETS
-    assert_eq!(
-     dialects().parse_sql_statements(
-          "CREATE TABLE db.table_name (a INT, b STRING) PARTITIONED BY (a INT, b STRING) CLUSTERED BY (a, b) SORTED BY (a ASC, b DESC) INTO"
-     ).unwrap_err(),
-          ParserError::ParserError("Expected: a value, found: EOF".to_string())
-    );
-}
-
-#[test]
-fn test_alter_partition() {
-    let alter = "ALTER TABLE db.table PARTITION (a = 2) RENAME TO PARTITION (a = 1)";
-    dialect().verified_stmt(alter);
-}
-
-#[test]
-fn test_alter_with_location() {
-    let alter =
-        "ALTER TABLE db.table PARTITION (a = 2) RENAME TO PARTITION (a = 1) LOCATION 's3://...'";
-    dialect().verified_stmt(alter);
-}
-
-#[test]
-fn test_alter_with_set_location() {
-    let alter = "ALTER TABLE db.table PARTITION (a = 2) RENAME TO PARTITION (a = 1) SET LOCATION 's3://...'";
-    dialect().verified_stmt(alter);
-}
-
-#[test]
-fn test_add_partition() {
-    let add = "ALTER TABLE db.table ADD IF NOT EXISTS PARTITION (a = 'asdf', b = 2)";
-    dialect().verified_stmt(add);
-}
-
-#[test]
-fn test_add_multiple_partitions() {
-    let add = "ALTER TABLE db.table ADD IF NOT EXISTS PARTITION (`a` = 'asdf', `b` = 2) PARTITION (`a` = 'asdh', `b` = 3)";
-    dialect().verified_stmt(add);
-}
-
-#[test]
-fn test_drop_partition() {
-    let drop = "ALTER TABLE db.table DROP PARTITION (a = 1)";
-    dialect().verified_stmt(drop);
-}
-
-#[test]
-fn test_drop_if_exists() {
-    let drop = "ALTER TABLE db.table DROP IF EXISTS PARTITION (a = 'b', c = 'd')";
-    dialect().verified_stmt(drop);
 }
 
 #[test]
@@ -268,28 +66,6 @@ fn decimal_precision() {
 }
 
 #[test]
-fn create_temp_table() {
-    let query = "CREATE TEMPORARY TABLE db.table (a INT NOT NULL)";
-    let query2 = "CREATE TEMP TABLE db.table (a INT NOT NULL)";
-
-    dialect().verified_stmt(query);
-    dialect().one_statement_parses_to(query2, query);
-}
-
-#[test]
-fn create_delimited_table() {
-    let query = "CREATE TABLE tab (cola STRING, colb BIGINT) ROW FORMAT DELIMITED FIELDS TERMINATED BY '\t' ESCAPED BY '\"' MAP KEYS TERMINATED BY '\"'";
-    dialect().verified_stmt(query);
-}
-
-#[test]
-fn create_local_directory() {
-    let query =
-        "INSERT OVERWRITE LOCAL DIRECTORY '/home/blah' STORED AS TEXTFILE SELECT * FROM db.table";
-    dialect().verified_stmt(query);
-}
-
-#[test]
 fn lateral_view() {
     let view = "SELECT a FROM db.table LATERAL VIEW explode(a) t AS j, P LATERAL VIEW OUTER explode(a) t AS a, b WHERE a = 1";
     dialect().verified_stmt(view);
@@ -305,12 +81,6 @@ fn sort_by() {
 }
 
 #[test]
-fn rename_table() {
-    let rename = "ALTER TABLE db.table_name RENAME TO db.table_2";
-    dialect().verified_stmt(rename);
-}
-
-#[test]
 fn map_access() {
     let rename = r#"SELECT a.b["asdf"] FROM db.table WHERE a = 2"#;
     dialect().verified_stmt(rename);
@@ -323,77 +93,6 @@ fn filter_as_alias() {
     println!("{}", dialect().one_statement_parses_to(sql, expected));
 }
 
-#[test]
-fn parse_delimited_identifiers() {
-    // check that quoted identifiers in any position remain quoted after serialization
-    let select = dialect().verified_only_select(
-        r#"SELECT "alias"."bar baz", "myfun"(), "simple id" AS "column alias" FROM "a table" AS "alias""#,
-    );
-    // check FROM
-    match only(select.from).relation {
-        TableFactor::Table {
-            name,
-            alias,
-            args,
-            with_hints,
-            version,
-            with_ordinality: _,
-            partitions: _,
-            json_path: _,
-            sample: _,
-            index_hints: _,
-        } => {
-            assert_eq!(ObjectName::from(vec![Ident::with_quote('"', "a table")]), name);
-            assert_eq!(Ident::with_quote('"', "alias"), alias.unwrap().name);
-            assert!(args.is_none());
-            assert!(with_hints.is_empty());
-            assert!(version.is_none());
-        }
-        _ => panic!("Expecting TableFactor::Table"),
-    }
-    // check SELECT
-    assert_eq!(3, select.projection.len());
-    assert_eq!(
-        &Expr::CompoundIdentifier(vec![
-            Ident::with_quote('"', "alias"),
-            Ident::with_quote('"', "bar baz"),
-        ]),
-        expr_from_projection(&select.projection[0]),
-    );
-    assert_eq!(
-        &Expr::Function(Function {
-            name: ObjectName::from(vec![Ident::with_quote('"', "myfun")]),
-            uses_odbc_syntax: false,
-            parameters: FunctionArguments::None,
-            args: FunctionArguments::List(FunctionArgumentList {
-                duplicate_treatment: None,
-                args: vec![],
-                clauses: vec![],
-            }),
-            null_treatment: None,
-            filter: None,
-            over: None,
-            within_group: vec![],
-        }),
-        expr_from_projection(&select.projection[1]),
-    );
-    match &select.projection[2] {
-        SelectItem::ExprWithAlias { expr, alias } => {
-            assert_eq!(&Expr::Identifier(Ident::with_quote('"', "simple id")), expr);
-            assert_eq!(&Ident::with_quote('"', "column alias"), alias);
-        }
-        _ => panic!("Expected: ExprWithAlias"),
-    }
-
-    dialect().verified_stmt(r#"CREATE TABLE "foo" ("bar" "int")"#);
-    dialect().verified_stmt(r#"ALTER TABLE foo ADD CONSTRAINT "bar" PRIMARY KEY (baz)"#);
-    //TODO verified_stmt(r#"UPDATE foo SET "bar" = 5"#);
-}
-
 fn dialect() -> TestedDialects {
-    TestedDialects::new(vec![Dialect])
-}
-
-fn dialects() -> TestedDialects {
     TestedDialects::new(vec![Dialect])
 }

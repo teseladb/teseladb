@@ -724,7 +724,7 @@ impl<E, F: FnMut(&mut Statement) -> ControlFlow<E>> VisitorMut for StatementVisi
 }
 
 /// Invokes the provided closure iteratively with a mutable reference to all statements
-/// present in `v` (e.g. `SELECT`, `CREATE TABLE`, etc).
+/// present in `v` (e.g. `SELECT`, `SHOW`, etc).
 ///
 /// # Example
 /// ```
@@ -732,7 +732,7 @@ impl<E, F: FnMut(&mut Statement) -> ControlFlow<E>> VisitorMut for StatementVisi
 /// # use teseladb_sqlparse::dialect::Dialect;
 /// # use teseladb_sqlparse::ast::{visit_statements};
 /// # use core::ops::ControlFlow;
-/// let sql = "SELECT a FROM foo where x IN (SELECT y FROM bar); CREATE TABLE baz(q int)";
+/// let sql = "SELECT a FROM foo where x IN (SELECT y FROM bar); SHOW TABLES";
 /// let statements = Parser::parse_sql(&Dialect{}, sql)
 ///    .unwrap();
 ///
@@ -745,7 +745,7 @@ impl<E, F: FnMut(&mut Statement) -> ControlFlow<E>> VisitorMut for StatementVisi
 ///
 /// let expected : Vec<_> = [
 ///   "STATEMENT: SELECT a FROM foo WHERE x IN (SELECT y FROM bar)",
-///   "STATEMENT: CREATE TABLE baz (q INT)"
+///   "STATEMENT: SHOW TABLES"
 /// ]
 ///   .into_iter().map(|s| s.to_string()).collect();
 ///
@@ -1247,27 +1247,6 @@ mod tests {
             &mut visitor,
         );
         assert_eq!(visitor.idents, ["value", "order_key", "filter_key"]);
-    }
-
-    #[derive(Default)]
-    struct RelationVisitor {
-        relations: Vec<String>,
-    }
-
-    impl Visitor for RelationVisitor {
-        type Break = ();
-
-        fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<Self::Break> {
-            self.relations.push(relation.to_string());
-            ControlFlow::Continue(())
-        }
-    }
-
-    #[test]
-    fn test_visit_create_view_name_as_relation() {
-        let mut visitor = RelationVisitor::default();
-        do_visit("CREATE VIEW db1.v AS SELECT * FROM t", &mut visitor);
-        assert_eq!(visitor.relations, vec!["db1.v", "t"]);
     }
 }
 

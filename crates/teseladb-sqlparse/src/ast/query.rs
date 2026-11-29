@@ -96,31 +96,6 @@ impl fmt::Display for Query {
     }
 }
 
-/// Query syntax ADD PROJECTION statement. Its syntax is similar to SELECT statement, but it is used
-/// to add a new projection to a table. Syntax is `SELECT <COLUMN LIST EXPR> [GROUP BY] [ORDER BY]`
-#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash, Visit, VisitMut)]
-pub struct ProjectionSelect {
-    /// The list of projected select items.
-    pub projection: Vec<SelectItem>,
-    /// Optional `ORDER BY` clause for the projection-select.
-    pub order_by: Option<OrderBy>,
-    /// Optional `GROUP BY` clause for the projection-select.
-    pub group_by: Option<GroupByExpr>,
-}
-
-impl fmt::Display for ProjectionSelect {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "SELECT {}", display_comma_separated(&self.projection))?;
-        if let Some(ref group_by) = self.group_by {
-            write!(f, " {group_by}")?;
-        }
-        if let Some(ref order_by) = self.order_by {
-            write!(f, " {order_by}")?;
-        }
-        Ok(())
-    }
-}
-
 /// A node in a tree, representing a "query body" expression, roughly:
 /// `SELECT ... [ {UNION|EXCEPT|INTERSECT} SELECT ...]`
 #[allow(clippy::large_enum_variant)]
@@ -145,14 +120,6 @@ pub enum SetExpr {
     },
     /// `VALUES (...)`
     Values(Values),
-    /// `INSERT` statement
-    Insert(Statement),
-    /// `UPDATE` statement
-    Update(Statement),
-    /// `DELETE` statement
-    Delete(Statement),
-    /// `MERGE` statement
-    Merge(Statement),
     /// `TABLE` command
     Table(Box<Table>),
 }
@@ -174,10 +141,6 @@ impl fmt::Display for SetExpr {
                 f.write_str(")")
             }
             SetExpr::Values(v) => v.fmt(f),
-            SetExpr::Insert(v) => v.fmt(f),
-            SetExpr::Update(v) => v.fmt(f),
-            SetExpr::Delete(v) => v.fmt(f),
-            SetExpr::Merge(v) => v.fmt(f),
             SetExpr::Table(t) => t.fmt(f),
             SetExpr::SetOperation { left, right, op, set_quantifier } => {
                 left.fmt(f)?;
@@ -3488,27 +3451,6 @@ impl fmt::Display for FormatClause {
     }
 }
 
-/// `FORMAT <identifier> [<values>]` of an `INSERT`, which says how the data that follows is written.
-#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash, Visit, VisitMut)]
-pub struct InputFormatClause {
-    /// The format identifier.
-    pub ident: Ident,
-    /// Optional format parameters.
-    pub values: Vec<Expr>,
-}
-
-impl fmt::Display for InputFormatClause {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "FORMAT {}", self.ident)?;
-
-        if !self.values.is_empty() {
-            write!(f, " {}", display_comma_separated(self.values.as_slice()))?;
-        }
-
-        Ok(())
-    }
-}
-
 /// `FOR XML` or `FOR JSON` clause: formats the output of a query as XML or JSON.
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash, Visit, VisitMut)]
 pub enum ForClause {
@@ -3818,17 +3760,6 @@ impl fmt::Display for ValueTableMode {
             ValueTableMode::DistinctAsValue => write!(f, "DISTINCT AS VALUE"),
         }
     }
-}
-
-/// The `FROM` clause of an `UPDATE TABLE` statement
-#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash, Visit, VisitMut)]
-pub enum UpdateTableFromKind {
-    /// Update Statement where the 'FROM' clause is before the 'SET' keyword
-    /// For Example: `UPDATE FROM t1 SET t1.name='aaa'`
-    BeforeSet(Vec<TableWithJoins>),
-    /// Update Statement where the 'FROM' clause is after the 'SET' keyword (Which is the standard way)
-    /// For Example: `UPDATE SET t1.name='aaa' FROM t1`
-    AfterSet(Vec<TableWithJoins>),
 }
 
 /// Defines the options for an XmlTable column: Named or ForOrdinality
