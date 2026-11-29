@@ -709,6 +709,7 @@ fn build_core<D: Disk>(
         instance: random_u64(),
         clock: spec.clock.clone(),
         snapshot_entries: spec.snapshot_entries,
+        shed_applied: shed_applied_from(std::env::var(SHED_APPLIED_ENV).ok().as_deref()),
         ..CoreConfig::new(spec.node_id, spec.core)
     };
     let mut core = MultiRaftCore::new(ccfg, store, spec.seed);
@@ -759,6 +760,17 @@ fn build_core<D: Disk>(
 }
 
 /// What a core's task takes from its spec (023 FR-009).
+/// The environment variable that lets the log of a group with no other replica go of the
+/// entries it applied, with the value `on`, for a diagnosis run on one node that measures what
+/// it saves (012 FR-043). Not an option of the node.
+pub const SHED_APPLIED_ENV: &str = "TESELADB_SHED_APPLIED";
+
+/// Whether a group with no other replica lets its log go of the entries it applied, given
+/// [`SHED_APPLIED_ENV`]'s value `env`: only when it is `on`.
+fn shed_applied_from(env: Option<&str>) -> bool {
+    env.map(str::trim) == Some("on")
+}
+
 fn task_config(spec: &CoreSpec) -> EngineCoreConfig {
     EngineCoreConfig {
         hello: spec.hello.clone(),
@@ -1137,11 +1149,15 @@ impl Node {
         });
         // The entries of a core's log live in its memory (023 FR-028).
         let core_memory = memory.map_or(u64::MAX, |m| m.per_core());
-        let pressure = Arc::new(NodePressure::new(
+        let log_budget = crate::pressure::log_budget_from(
+            std::env::var(crate::pressure::LOG_BUDGET_ENV).ok().as_deref(),
+        );
+        let pressure = Arc::new(NodePressure::with_log_budget(
             cores,
             cfg.storage.wal_segment_size,
             memtables,
             core_memory,
+            log_budget,
         ));
         // Where each core runs (012 FR-006): shard k on the k-th CPU of the engine's cpuset.
         let cpus: Vec<Option<usize>> = match engine_cfg.cpus.is_empty() {
@@ -1918,6 +1934,14 @@ mod tests {
     use teseladb_io::engine::core_channel;
 
     use super::*;
+
+    #[test]
+    fn the_applied_entries_are_shed_only_when_the_variable_says_on() {
+        assert!(!shed_applied_from(None));
+        assert!(!shed_applied_from(Some("off")));
+        assert!(shed_applied_from(Some(" on ")));
+        assert_eq!(SHED_APPLIED_ENV, "TESELADB_SHED_APPLIED");
+    }
 
     /// The name a node gives the cluster (001 T052): the advertised host with the port it listens
     /// on, an IPv6 in brackets, and never an unspecified address, which would name every node the

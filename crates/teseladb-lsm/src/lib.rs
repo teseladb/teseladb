@@ -82,7 +82,7 @@ pub use concurrent::{
 };
 pub use config::{
     Codec, Encryption, FREEZE_AT_BOUNDARY_ENV, KEEP_WRITTEN_ENV, L0_DOWN_ENV, L0_TRIGGER_ENV,
-    LsmConfig, TRACK_VALUES_ENV,
+    LsmConfig, MEMTABLE_ENV, TRACK_VALUES_ENV,
 };
 pub use shared::Published;
 

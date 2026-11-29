@@ -1301,6 +1301,36 @@ mod engine_allocator {
         next: *mut FreeObject,
     }
 
+    /// Copies the `n` page records at `from` to `to` when a shard's memory grows, a page of
+    /// bytes at a time, and writes nothing where both hold only zeros. The record of a page
+    /// never used is all zeros and the new array is memory the shard mostly never touched:
+    /// copying those zeros made the whole array resident, 37 MiB for a shard of 3 GiB and some
+    /// 300 MiB of an idle node of eight shards (002 series s15). Reading memory never written
+    /// takes none.
+    ///
+    /// # Safety
+    /// `from` holds `n` records, `to` has room for them, and the two do not overlap.
+    unsafe fn copy_page_records(from: *const Page, to: *mut Page, n: usize) {
+        let bytes = n * size_of::<Page>();
+        let (src, dst) = (from.cast::<u8>(), to.cast::<u8>());
+        let mut at = 0;
+        while at < bytes {
+            let len = (bytes - at).min(PAGE_SIZE);
+            // SAFETY: `at + len <= bytes`, inside both arrays (by the caller), which do not
+            // overlap; the slices end before the writes below.
+            unsafe {
+                let zeros =
+                    |p: *const u8| std::slice::from_raw_parts(p, len).iter().all(|b| *b == 0);
+                if !zeros(src.add(at)) {
+                    std::ptr::copy_nonoverlapping(src.add(at), dst.add(at), len);
+                } else if !zeros(dst.add(at)) {
+                    std::ptr::write_bytes(dst.add(at), 0, len);
+                }
+            }
+            at += len;
+        }
+    }
+
     /// The descriptor of one page of a shard's pool: span bookkeeping and, for the first page of a span, its pool or large allocation data.
     #[derive(Clone, Copy)]
     #[repr(C)]
@@ -1867,6 +1897,82 @@ mod engine_allocator {
             dassert!((idx as usize) < NR_SMALL_POOLS);
             // SAFETY: by the caller; ManuallyDrop<SmallPool> is repr(transparent).
             unsafe { (&raw mut (*this)._u).cast::<SmallPool>().add(idx as usize) }
+        }
+    }
+
+    // The copy of a shard's page array when its memory grows: the records of pages never used
+    // stay out of the resident memory.
+    #[cfg(test)]
+    mod page_array_tests {
+        use super::*;
+
+        const BYTES: usize = 32 << 20;
+
+        /// `BYTES` of anonymous memory on small pages, as a new page array gets them.
+        fn mapping() -> *mut u8 {
+            let flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
+            // SAFETY: an anonymous mapping of its own, which the test keeps to its end.
+            let at =
+                unsafe { mmap(std::ptr::null_mut(), BYTES, PROT_READ | PROT_WRITE, flags, -1, 0) };
+            assert_ne!(at, MAP_FAILED);
+            // SAFETY: advisory call on the mapping just made.
+            unsafe { madvise(at, BYTES, MADV_NOHUGEPAGE) };
+            at.cast()
+        }
+
+        /// The resident kibibytes of the mapping that holds `at`, as the system counts them:
+        /// a page only read, which maps the page of zeros, is not among them.
+        fn resident_kib(at: *const u8) -> usize {
+            let smaps = std::fs::read_to_string("/proc/self/smaps").expect("smaps");
+            let mut inside = false;
+            for line in smaps.lines() {
+                let mut words = line.split_whitespace();
+                let Some(first) = words.next() else { continue };
+                if let Some((lo, hi)) = first.split_once('-')
+                    && let (Ok(lo), Ok(hi)) =
+                        (usize::from_str_radix(lo, 16), usize::from_str_radix(hi, 16))
+                {
+                    inside = (lo..hi).contains(&(at as usize));
+                } else if inside && first == "Rss:" {
+                    return words.next().expect("kibibytes").parse().expect("a number");
+                }
+            }
+            panic!("no mapping holds {at:p}");
+        }
+
+        #[test]
+        fn the_records_of_pages_never_used_are_not_written_into_a_new_page_array() {
+            let records = BYTES / size_of::<Page>();
+            let (old, new, used) = (mapping(), mapping(), mapping());
+            // Two records in use, far apart, in an array otherwise never written.
+            for k in [1000, records - 1000] {
+                // SAFETY: a record inside the old mapping.
+                unsafe { (*old.cast::<Page>().add(k)).span_size = 7 };
+            }
+            // SAFETY: two mappings of `records` records that do not overlap.
+            unsafe { copy_page_records(old.cast(), new.cast(), records) };
+            // The mappings may be one to the system: together they hold the pages of the
+            // records in use, twice, and none of the rest.
+            let resident = resident_kib(new);
+            assert!(resident < 1 << 10, "{resident} KiB resident for two records in use");
+            // SAFETY: both mappings are readable for BYTES.
+            let (a, b) = unsafe {
+                (std::slice::from_raw_parts(old, BYTES), std::slice::from_raw_parts(new, BYTES))
+            };
+            assert!(a == b, "the new array holds what the old one held");
+            // Memory that was used before is zeroed where the old array holds no record.
+            // SAFETY: the third mapping, written whole and then read whole.
+            unsafe {
+                std::ptr::write_bytes(used, 0xa5, BYTES);
+                copy_page_records(old.cast(), used.cast(), records);
+                assert!(a == std::slice::from_raw_parts(used, BYTES));
+            }
+            // SAFETY: the three mappings of this test, used by nothing else.
+            unsafe {
+                for m in [old, new, used] {
+                    munmap(m.cast(), BYTES);
+                }
+            }
         }
     }
 
@@ -2974,7 +3080,7 @@ mod engine_allocator {
             }
             // SAFETY: the new array has room for new_pages + 1 entries; the old one holds nr_pages.
             unsafe {
-                std::ptr::copy_nonoverlapping(self.pages, new_page_array, self.nr_pages as usize);
+                copy_page_records(self.pages, new_page_array, self.nr_pages as usize);
                 // mark new one-past-last page as taken to avoid boundary conditions
                 (*new_page_array.add(new_pages)).free = false;
             }

@@ -74,6 +74,13 @@ pub struct CoreConfig {
     pub snapshot_age: Nanos,
     /// Proposals a group keeps waiting for their entry before answering `Overloaded`.
     pub max_pending_proposals: usize,
+    /// Whether a group with no other replica lets its log go of the data of the entries it
+    /// applied (012 FR-043): nobody asks for them again, and the WAL keeps them for a restart.
+    /// Off unless asked for: a replica added to a group that shed is rebuilt by a snapshot,
+    /// whose restore leaves its node's clock at the end of the snapshot's millisecond, and
+    /// the proposals that follow in that millisecond are refused (the node's tests of ranges
+    /// that gain replicas).
+    pub shed_applied: bool,
     /// Record what the simulator's Raft checker needs ([`crate::Observation`]).
     pub observe: bool,
     /// Tells this start of the core from its earlier ones: read contexts and forwarded requests
@@ -94,6 +101,7 @@ impl CoreConfig {
             snapshot_entries: SNAPSHOT_ENTRIES,
             snapshot_age: SNAPSHOT_AGE,
             max_pending_proposals: MAX_PENDING_PROPOSALS,
+            shed_applied: false,
             observe: false,
             instance: 0,
         }

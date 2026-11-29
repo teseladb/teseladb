@@ -192,6 +192,9 @@ struct Group<S> {
     own_stale: bool,
     /// Highest HLC mark of the group's entries.
     last_mark: Hlc,
+    /// The last entry this core applied that carries a mark, and its mark: what
+    /// [`MultiRaftCore::capture_export`] needs of a log that shed its applied entries.
+    marked: Option<(u64, Hlc)>,
     /// The term this replica leads and the cluster time it won it at, for a state machine with a
     /// read cache ([`StateMachine::read_cache_margin_ms`]).
     lease_mark: Option<(u64, Hlc)>,
@@ -643,6 +646,7 @@ impl<S: StateMachine> MultiRaftCore<S> {
             own: None,
             own_stale: false,
             last_mark: Hlc { physical: 0, logical: 0 },
+            marked: None,
             lease_mark: None,
             export_hold: None,
             proposals: BTreeMap::new(),
@@ -1882,6 +1886,7 @@ impl<S: StateMachine> MultiRaftCore<S> {
         if let Some(e) = last {
             self.groups.get_mut(&g).expect("group").raw.on_applied(e.index);
             self.applied_reads(g, e.index);
+            self.shed_applied(g);
             self.note_log_floor(g);
             self.declare_floor(g);
             self.maybe_snapshot(g, e.index, e.term);
@@ -2125,6 +2130,7 @@ impl<S: StateMachine> MultiRaftCore<S> {
             .map_err(|err| format!("entry {} could not be decoded: {err:?}", e.index))
             .and_then(|env| {
                 grp.last_mark = grp.last_mark.max(env.ts);
+                grp.marked = Some((e.index, env.ts));
                 // An entry another node proposed carries that node's clock.
                 #[cfg(not(teseladb_bug = "hlc_regress_restart"))]
                 match teseladb_hlc::node_of(env.ts) == clock.node() {
@@ -2313,11 +2319,43 @@ impl<S: StateMachine> MultiRaftCore<S> {
         }
     }
 
-    /// Hands Raft the state machine's log floor, which an applied entry or a restored snapshot
-    /// may have moved.
+    /// Hands Raft the log floor, which an applied entry or a restored snapshot may have moved:
+    /// the state machine's, or the index up to which the log shed its entries' data if that is
+    /// higher. A replica below it is rebuilt by a snapshot past it.
     fn note_log_floor(&mut self, g: GroupId) {
+        let shed = self.store.shed_index(g);
         let grp = self.groups.get_mut(&g).expect("group");
-        grp.raw.set_log_floor(grp.sm.log_floor());
+        grp.raw.set_log_floor(grp.sm.log_floor().max(shed));
+    }
+
+    /// Lets the log of `g` go of the data of the entries the group applied, while it has no
+    /// other replica (012 FR-043). Such a group is its own leader and sends its entries to
+    /// nobody; they stayed in memory until its next snapshot was saved, a second copy of what
+    /// its memtable holds (269 to 467 MiB in the one-node load, series s15 of 002). The WAL
+    /// keeps them on disk for a restart, and the log keeps their terms. An export taken while
+    /// the group runs holds the entries past its start, which go with it.
+    ///
+    /// Once the group has another replica nothing more is shed, and what was shed past its
+    /// latest snapshot asks for a snapshot now: the new replica is below the log floor until
+    /// one past it is saved.
+    fn shed_applied(&mut self, g: GroupId) {
+        if !self.cfg.shed_applied {
+            return;
+        }
+        let grp = &self.groups[&g];
+        let conf = grp.raw.conf();
+        let alone = conf.voters.len() == 1 && conf.learners.is_empty();
+        if !alone {
+            if self.store.shed_index(g) > 0 {
+                self.snapshot_now(g);
+            }
+            return;
+        }
+        if grp.stopped || grp.loading || grp.installing {
+            return;
+        }
+        let upto = grp.sm.applied_index().min(grp.export_hold.unwrap_or(u64::MAX));
+        self.store.shed(g, upto);
     }
 
     /// Restores a group's state machine from a snapshot file; `false` if it stopped.
@@ -2575,6 +2613,16 @@ impl<S: StateMachine> MultiRaftCore<S> {
         self.floor_waits
             .iter()
             .any(|g| self.groups.get(g).is_some_and(|grp| grp.pending_snap.is_some()))
+    }
+
+    /// The snapshots a replica or the layer above waits for that the release floor holds back
+    /// ([`MultiRaftCore::snapshot_awaits_flush`]), each with the index it was taken at: the
+    /// layer above flushes for them only when what is not flushed yet reaches down to one.
+    pub fn snapshots_awaiting_flush(&self) -> impl Iterator<Item = (GroupId, u64)> + '_ {
+        self.floor_waits.iter().filter_map(|g| {
+            let waits = self.groups.get(g)?.pending_snap.as_ref()?;
+            Some((*g, waits.0.index))
+        })
     }
 
     /// While [`MultiRaftCore::snapshot_awaits_flush`], a mark that changes each time a snapshot

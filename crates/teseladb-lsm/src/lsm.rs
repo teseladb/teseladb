@@ -518,6 +518,17 @@ impl Lsm {
             .map(|first| first.saturating_sub(1).max(flushed))
     }
 
+    /// Whether the active memtable holds an entry of `range` at or below `index` that is in no
+    /// file yet: a snapshot of `range` at `index` that waits for [`Lsm::release_floor`] then
+    /// needs that memtable flushed. Without one, the frozen memtables being flushed are all it
+    /// waits for (012 FR-044).
+    #[must_use]
+    pub fn active_holds(&self, range: GroupId, index: u64) -> bool {
+        let flushed = self.flushed_index(range);
+        let held = self.version.memtables[0].applied_of(range);
+        held.is_some_and(|a| a.last > flushed && a.first <= index)
+    }
+
     /// Leaves its flushes and compactions for a later step while `hold`: the core has messages
     /// to take first (012 FR-030). They go on all the same once the writers are slowed for
     /// them (FR-012), and the reads of blocks always do.

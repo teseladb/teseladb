@@ -1963,17 +1963,31 @@ impl DataCore {
             .map(StateMachine::applied_index)
             .fold(0u64, u64::wrapping_add);
         let held = ranges.clone().any(|g| self.lsm.borrow().release_floor(*g).is_some());
+        let flushed_at = self.idle.flushed_at;
         let (idle, why) = self.idle.step_why(applied, held, core.snapshot_flush_mark(), now);
         self.idle = idle;
-        if let Some(why) = why {
-            let cause = match why {
-                crate::idle_flush::Why::Idle => 3,
-                crate::idle_flush::Why::Snapshot => 4,
-                crate::idle_flush::Why::Checkpoint => 5,
-            };
-            self.flushes_asked[cause] += 1;
-            self.lsm.borrow_mut().flush();
+        let Some(why) = why else { return };
+        // A snapshot that waits needs the active memtable flushed only when it holds an entry
+        // the snapshot covers. The memtables frozen before are on their way to their files,
+        // and the node's relief for its log freezes one right before it asks for the snapshots
+        // of the groups that hold the log: the flush for them froze a memtable with nothing in
+        // it that mattered, twice for each relief (106 for the log and 213 for snapshots in
+        // the first minute of a pass, series s16 of 002; 012 FR-044).
+        if why == crate::idle_flush::Why::Snapshot {
+            let lsm = self.lsm.borrow();
+            if !core.snapshots_awaiting_flush().any(|(g, index)| lsm.active_holds(g, index)) {
+                // Nothing is flushed: the next checkpoint counts from the last real one.
+                self.idle.flushed_at = flushed_at;
+                return;
+            }
         }
+        let cause = match why {
+            crate::idle_flush::Why::Idle => 3,
+            crate::idle_flush::Why::Snapshot => 4,
+            crate::idle_flush::Why::Checkpoint => 5,
+        };
+        self.flushes_asked[cause] += 1;
+        self.lsm.borrow_mut().flush();
     }
 
     /// Counts the core's memtables and its log with the node's, and does what the node asks of

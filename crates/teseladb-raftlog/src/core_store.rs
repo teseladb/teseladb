@@ -475,6 +475,21 @@ impl CoreStore {
         self.groups.get(&g).ok_or(LogGap::NoGroup)?.entries(lo, hi, max_bytes)
     }
 
+    /// Lets go of the data of the entries of group `g` up to `index` ([`GroupLog::shed`]): its
+    /// log in memory keeps their terms, and the WAL keeps them on disk until a snapshot covers
+    /// them. Whoever calls it knows nobody will ask this store for those entries again.
+    pub fn shed(&mut self, g: GroupId, index: u64) {
+        if let Some(log) = self.groups.get_mut(&g) {
+            log.shed(index);
+        }
+    }
+
+    /// The index up to which the entries of group `g` keep no data ([`GroupLog::shed_index`]).
+    #[must_use]
+    pub fn shed_index(&self, g: GroupId) -> u64 {
+        self.groups.get(&g).map_or(0, GroupLog::shed_index)
+    }
+
     /// Hard state of a group.
     pub fn hard_state(&self, g: GroupId) -> Option<HardState> {
         self.groups.get(&g).map(|l| l.hard)
