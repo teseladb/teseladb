@@ -362,7 +362,7 @@ impl Item {
         };
         let (before, after) = hooks(self.hook.as_deref(), "self");
         format!(
-            "impl{declared} {TRAITS}::{node} for {name}{used} {{ \
+            "#[automatically_derived] impl{declared} {TRAITS}::{node} for {name}{used} {{ \
                fn visit<V: {TRAITS}::{visitor}>(&{modifier}self, visitor: &mut V) -> ::core::ops::ControlFlow<V::Break> {{ \
                  {before} {children} {after} ::core::ops::ControlFlow::Continue(()) \
                }} \
@@ -571,7 +571,7 @@ mod tests {
             #[visit(with = \"visit_relation\")] like: Option<ObjectName> }";
         assert_eq!(
             code(definition, SHARED),
-            "impl teseladb_sqlparse::ast::Visit for S { \
+            "#[automatically_derived] impl teseladb_sqlparse::ast::Visit for S { \
              fn visit<V: teseladb_sqlparse::ast::Visitor>(&self, visitor: &mut V) -> ::core::ops::ControlFlow<V::Break> { \
              visitor.pre_visit_statement(self)?; \
              visitor.pre_visit_relation(&self.name)?; teseladb_sqlparse::ast::Visit::visit(&self.name, visitor)?; \
@@ -582,7 +582,7 @@ mod tests {
              visitor.post_visit_statement(self)?; ::core::ops::ControlFlow::Continue(()) } }"
         );
         let mutable = code(definition, MUTABLE);
-        assert!(mutable.starts_with("impl teseladb_sqlparse::ast::VisitMut for S { fn visit<V: teseladb_sqlparse::ast::VisitorMut>(&mut self,"));
+        assert!(mutable.starts_with("#[automatically_derived] impl teseladb_sqlparse::ast::VisitMut for S { fn visit<V: teseladb_sqlparse::ast::VisitorMut>(&mut self,"));
         assert!(
             mutable.contains("teseladb_sqlparse::ast::VisitMut::visit(&mut self.plain, visitor)?;")
         );
@@ -596,7 +596,7 @@ mod tests {
                 "enum E<'a, T> { A, B(T, #[visit(with = \"visit_expr\")] &'a Expr), C { x: T } }",
                 SHARED
             ),
-            "impl<'a, T: teseladb_sqlparse::ast::Visit> teseladb_sqlparse::ast::Visit for E<'a, T> { \
+            "#[automatically_derived] impl<'a, T: teseladb_sqlparse::ast::Visit> teseladb_sqlparse::ast::Visit for E<'a, T> { \
              fn visit<V: teseladb_sqlparse::ast::Visitor>(&self, visitor: &mut V) -> ::core::ops::ControlFlow<V::Break> { \
              match self { Self::A => {} \
              Self::B(_0, _1) => { teseladb_sqlparse::ast::Visit::visit(_0, visitor)?; \
@@ -606,7 +606,7 @@ mod tests {
         );
         assert_eq!(
             code("struct T2(u8, u16);", MUTABLE),
-            "impl teseladb_sqlparse::ast::VisitMut for T2 { \
+            "#[automatically_derived] impl teseladb_sqlparse::ast::VisitMut for T2 { \
              fn visit<V: teseladb_sqlparse::ast::VisitorMut>(&mut self, visitor: &mut V) -> ::core::ops::ControlFlow<V::Break> { \
              teseladb_sqlparse::ast::VisitMut::visit(&mut self.0, visitor)?; \
              teseladb_sqlparse::ast::VisitMut::visit(&mut self.1, visitor)?; ::core::ops::ControlFlow::Continue(()) } }"
