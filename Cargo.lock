@@ -444,6 +444,7 @@ name = "teseladb-sqlparse"
 version = "0.1.0"
 dependencies = [
  "teseladb-sqlparse-derive",
+ "teseladb-types",
 ]
 
 [[package]]

@@ -13,3 +13,6 @@ workspace = true
 
 [dependencies]
 teseladb-sqlparse-derive = { path = "../teseladb-sqlparse-derive" }
+
+[dev-dependencies]
+teseladb-types.workspace = true
