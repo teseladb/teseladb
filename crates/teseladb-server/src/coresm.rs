@@ -214,6 +214,24 @@ impl StateMachine for CoreSm {
         self.range().map_or(0, StateMachine::log_floor)
     }
 
+    fn wants_freeze(&self) -> bool {
+        self.range().is_some_and(StateMachine::wants_freeze)
+    }
+
+    fn flushes_pending(&self) -> bool {
+        self.range().is_some_and(StateMachine::flushes_pending)
+    }
+
+    fn freeze(&mut self) {
+        if let CoreSm::Range(sm) = self {
+            sm.freeze();
+        }
+    }
+
+    fn snapshots_at_freeze(&self) -> bool {
+        self.range().is_some_and(StateMachine::snapshots_at_freeze)
+    }
+
     fn snapshot_state_index(&self) -> u64 {
         match self {
             CoreSm::Group0(sm) => sm.snapshot_state_index(),

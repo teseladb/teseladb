@@ -1558,6 +1558,22 @@ impl StateMachine for RangeSm {
         self.last_split.max(self.log_floor)
     }
 
+    fn wants_freeze(&self) -> bool {
+        self.lsm.borrow().wants_freeze()
+    }
+
+    fn flushes_pending(&self) -> bool {
+        self.lsm.borrow().has_frozen()
+    }
+
+    fn freeze(&mut self) {
+        self.lsm.borrow_mut().freeze_wanted();
+    }
+
+    fn snapshots_at_freeze(&self) -> bool {
+        true
+    }
+
     fn log_floor(&self) -> u64 {
         self.log_floor
     }

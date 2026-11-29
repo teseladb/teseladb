@@ -2202,6 +2202,49 @@ impl<S: StateMachine> MultiRaftCore<S> {
         if below_floor || due {
             self.take_snapshot(g, index, term);
         }
+        if self.groups[&g].sm.wants_freeze() {
+            self.freeze_with_snapshots(g);
+        }
+    }
+
+    /// The storage under `g` filled what it freezes next (012 FR-042): before it does, each
+    /// group of one replica that takes its snapshots there has its snapshot taken at its last
+    /// applied entry. Everything those entries wrote is in what freezes or in a file already,
+    /// so the flush of what freezes lets the snapshots be saved and the log let go of every
+    /// entry that filled it. Taken at any other moment, a snapshot is of an entry in the middle
+    /// of a memtable: saved by that memtable's flush, it leaves the entries after it in memory
+    /// until the next one, a whole memtable of them (the one-node load held 666 MiB of entries
+    /// against 265 MiB of memtables, run d32f of 002).
+    ///
+    /// A snapshot that already waits gives way to the new one only when nothing frozen before
+    /// waits for its flush: both then wait for the same flush. With a flush behind, the one
+    /// that waits may be that flush's, and stays, so that a core whose flushes lag still saves
+    /// one for each.
+    ///
+    /// A group with more replicas keeps its snapshots where they were: letting its entries go
+    /// sooner would send a snapshot to a replica a few seconds behind.
+    fn freeze_with_snapshots(&mut self, g: GroupId) {
+        let behind = self.groups[&g].sm.flushes_pending();
+        let alone = |conf: &ConfState| conf.voters.len() == 1 && conf.learners.is_empty();
+        let timed: Vec<GroupId> = self
+            .groups
+            .iter()
+            .filter(|(_, grp)| {
+                !grp.stopped && grp.sm.snapshots_at_freeze() && alone(grp.raw.conf())
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in timed {
+            self.save_pending_snapshot(id);
+            let grp = self.groups.get_mut(&id).expect("group");
+            let applied = grp.sm.applied_index();
+            let waits_below = grp.pending_snap.as_ref().is_some_and(|(m, _)| m.index < applied);
+            if !behind && waits_below && !grp.loading && grp.own.is_none() {
+                grp.pending_snap = None;
+            }
+            self.take_snapshot_now(id);
+        }
+        self.groups.get_mut(&g).expect("group").sm.freeze();
     }
 
     /// A group whose latest snapshot is older than `snapshot_age` takes one if it applied entries

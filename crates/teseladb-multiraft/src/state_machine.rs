@@ -140,6 +140,30 @@ pub trait StateMachine {
         false
     }
 
+    /// Whether the storage under it filled what it freezes next and waits for the core to
+    /// freeze it (012 FR-042: a core's LSM whose memtable is full). The core asks after the
+    /// entries of a batch are applied, takes the snapshots of its groups at their last applied
+    /// entries and then calls [`StateMachine::freeze`]: everything those entries wrote is in
+    /// what freezes, so its flush lets the snapshots be saved and the log's entries go.
+    fn wants_freeze(&self) -> bool {
+        false
+    }
+
+    /// Whether something the storage froze before still waits for its flush. A snapshot that
+    /// waits may be one of those flushes': the core then leaves it and takes no other.
+    fn flushes_pending(&self) -> bool {
+        false
+    }
+
+    /// Freezes what [`StateMachine::wants_freeze`] waits for.
+    fn freeze(&mut self) {}
+
+    /// Whether the core takes this group's snapshot where its storage freezes
+    /// ([`StateMachine::wants_freeze`]) while the group has one replica.
+    fn snapshots_at_freeze(&self) -> bool {
+        false
+    }
+
     /// Index of the last entry applied or skipped (or of the restored snapshot).
     fn applied_index(&self) -> u64;
 }

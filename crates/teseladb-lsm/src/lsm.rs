@@ -230,6 +230,8 @@ pub struct Lsm {
     bg_job: Option<Job>,
     /// What the last step of background work ran ([`Lsm::last_step`]).
     step_ran: io::StepRan,
+    /// The active memtable is full and waits to be frozen ([`Lsm::freeze_wanted`]).
+    wants_freeze: bool,
     /// The compaction set aside, between two of its disk operations, while an export runs
     /// (FR-028); it goes on when no export waits.
     parked: Option<Job>,
@@ -355,6 +357,7 @@ impl Lsm {
             flush_job: None,
             bg_job: None,
             step_ran: io::StepRan::default(),
+            wants_freeze: false,
             parked: None,
             inflight: None,
             retry: None,
@@ -408,6 +411,7 @@ impl Lsm {
 
     /// Freezes the active memtable so the next jobs flush it.
     fn freeze(&mut self) {
+        self.wants_freeze = false;
         let active = self.version.memtables[0].clone();
         if active.is_empty() && active.applied().is_empty() {
             return;
@@ -427,6 +431,28 @@ impl Lsm {
     /// Freezes the active memtable now (before a shutdown, an export or a test).
     pub fn flush(&mut self) {
         self.freeze();
+    }
+
+    /// Whether the active memtable is full and waits to be frozen
+    /// ([`LsmConfig::freeze_at_boundary`], 012 FR-042).
+    #[must_use]
+    pub fn wants_freeze(&self) -> bool {
+        self.wants_freeze
+    }
+
+    /// Whether a frozen memtable waits for its flush.
+    #[must_use]
+    pub fn has_frozen(&self) -> bool {
+        self.version.memtables.len() > 1
+    }
+
+    /// Freezes the active memtable if it waits for it ([`Lsm::wants_freeze`]): whoever applies
+    /// the writes calls it between two batches of them, once what it does before a freeze is
+    /// done.
+    pub fn freeze_wanted(&mut self) {
+        if self.wants_freeze {
+            self.freeze();
+        }
     }
 
     /// Keeps the blocks its caches take from now on in `memory` (012 FR-032): the core's cache

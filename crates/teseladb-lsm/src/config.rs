@@ -82,6 +82,12 @@ pub struct LsmConfig {
     /// (FR-048), so that the first read of each asks the disk for nothing; `false` leaves the
     /// cache to the reads alone.
     pub keep_written: bool,
+    /// Whether a full memtable waits to be frozen by whoever applies the writes
+    /// ([`crate::Lsm::freeze_wanted`]) instead of freezing at the write that fills it (012
+    /// FR-042): a core first takes the snapshots of its groups at their last applied entries, so
+    /// that the flush of what freezes lets the log go of everything that filled it. A memtable
+    /// that reached twice its budget meanwhile is frozen without waiting.
+    pub freeze_at_boundary: bool,
 }
 
 /// Default size of a dictionary: zstd's own default for trained dictionaries.
@@ -118,6 +124,7 @@ impl Default for LsmConfig {
             value_separation_bytes: VALUE_SEPARATION_BYTES,
             pack_documents: true,
             keep_written: true,
+            freeze_at_boundary: false,
         }
     }
 }
@@ -150,6 +157,11 @@ pub const L0_TRIGGER_ENV: &str = "TESELADB_L0_TRIGGER";
 /// of the node.
 pub const KEEP_WRITTEN_ENV: &str = "TESELADB_KEEP_WRITTEN";
 
+/// The environment variable that turns [`LsmConfig::freeze_at_boundary`] off, with the value
+/// `off`, for a diagnosis run that measures what the snapshots taken at the freeze save of the
+/// log in memory. Not an option of the node.
+pub const FREEZE_AT_BOUNDARY_ENV: &str = "TESELADB_FREEZE_AT_BOUNDARY";
+
 /// The environment variable that sets [`LsmConfig::l0_down`] for a diagnosis run: tiers of level
 /// 0 are each one more source for every scan (002 runs p42-p43). Not an option of the node.
 pub const L0_DOWN_ENV: &str = "TESELADB_L0_DOWN";
@@ -178,6 +190,14 @@ impl LsmConfig {
         if env.map(str::trim) == Some("off") {
             self.keep_written = false;
         }
+        self
+    }
+
+    /// This configuration with [`LsmConfig::freeze_at_boundary`] on, unless
+    /// [`FREEZE_AT_BOUNDARY_ENV`]'s value `env` is `off`.
+    #[must_use]
+    pub fn with_freeze_at_boundary_from(mut self, env: Option<&str>) -> LsmConfig {
+        self.freeze_at_boundary = env.map(str::trim) != Some("off");
         self
     }
 
