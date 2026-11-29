@@ -1,7 +1,12 @@
-//! A large allocation takes the pages it asks for (023 FR-056), not the power of two above
-//! them: the rest of the buddy span it starts stays free. One that shrinks keeps the pages that
-//! hold what is left. Whatever their sizes and the order they are freed in, every page comes
-//! back and the blocks keep their bytes meanwhile.
+//! An object of more than three pages takes a span of its own (023 FR-057), whole: the power of
+//! two of pages that holds it, which the next object of that size takes again when it is freed.
+//! An aligned request that would be rounded past the last pool of a power of two takes one
+//! too. Whatever their sizes and the order they are freed in, every page comes back, joined
+//! into the spans there were, and the blocks keep their bytes meanwhile.
+//!
+//! Giving a large allocation exactly its pages was tried and taken out (023 FR-056): a block of
+//! five pages freed left pieces of four and one, which the next block of five, that needs a
+//! span of eight, could not take. A node went from 3.3 to 9.6 GiB resident (002 series s21).
 
 #![cfg(target_os = "linux")]
 // This file calls the allocator's C entry points directly; every `unsafe` block states why it
@@ -39,30 +44,10 @@ fn holds(p: *mut u8, size: usize, byte: u8) -> bool {
     unsafe { std::slice::from_raw_parts(p, size) }.iter().all(|&b| b == byte)
 }
 
-engine_test_case!(a_large_allocation_takes_the_pages_it_asks_for, {
-    let before = memory::free_memory();
-    // 20 KiB are five pages; the buddy span that holds them has eight.
-    let p = filled(20 * KIB, 0x5a);
-    assert_eq!(memory::object_size(p.cast()), 5 * PAGE);
-    assert_eq!(before - memory::free_memory(), 5 * PAGE);
-    // A whole number of pages that is a power of two takes its buddy span, as before.
-    let q = filled(32 * KIB, 0x6b);
-    assert_eq!(memory::object_size(q.cast()), 8 * PAGE);
-    assert_eq!(before - memory::free_memory(), 13 * PAGE);
-    assert!(holds(p, 20 * KIB, 0x5a) && holds(q, 32 * KIB, 0x6b));
-    // SAFETY: live blocks, each freed once.
-    unsafe {
-        free(p.cast());
-        free(q.cast());
-    }
-    assert_eq!(memory::free_memory(), before, "every page came back");
-    make_ready_future(())
-});
-
-// An object of more than three pages takes the pages it needs, and they go back when it is
+// An object of more than three pages takes a span of four, and its pages go back when it is
 // freed. From a pool of objects of 16 KiB it took a place in a span of four of them, which
 // went back only once the four were free.
-engine_test_case!(an_object_of_more_than_three_pages_takes_pages, {
+engine_test_case!(an_object_of_more_than_three_pages_takes_a_span, {
     let before = memory::free_memory();
     let p = filled(14 * KIB, 0x4d);
     assert_eq!(memory::object_size(p.cast()), 4 * PAGE);
@@ -72,9 +57,15 @@ engine_test_case!(an_object_of_more_than_three_pages_takes_pages, {
     // SAFETY: a live block, freed once.
     unsafe { free(p.cast()) };
     assert_eq!(before - memory::free_memory(), 4 * PAGE, "its pages came back with it");
+    // The next object of that size takes the span just freed.
+    let again = filled(15 * KIB, 0x50);
+    assert_eq!(again, p, "the span freed last is taken again");
     assert!(holds(q, 16 * KIB, 0x4e));
-    // SAFETY: a live block, freed once.
-    unsafe { free(q.cast()) };
+    // SAFETY: live blocks, each freed once.
+    unsafe {
+        free(again.cast());
+        free(q.cast());
+    }
     assert_eq!(memory::free_memory(), before);
     // Three pages or less still come from a pool: the object has the size of its class.
     let small = filled(12 * KIB, 0x4f);
@@ -84,17 +75,34 @@ engine_test_case!(an_object_of_more_than_three_pages_takes_pages, {
     make_ready_future(())
 });
 
+// A larger object takes the power of two of pages that holds it, and one freed is taken again
+// by the next of its size: 20 KiB are five pages, in a span of eight.
+engine_test_case!(a_large_allocation_takes_a_whole_span_that_the_next_one_reuses, {
+    let before = memory::free_memory();
+    let p = filled(20 * KIB, 0x5a);
+    assert_eq!(memory::object_size(p.cast()), 8 * PAGE);
+    assert_eq!(before - memory::free_memory(), 8 * PAGE);
+    // SAFETY: a live block, freed once.
+    unsafe { free(p.cast()) };
+    let q = filled(24 * KIB, 0x5b);
+    assert_eq!(q, p, "the span freed last is taken again");
+    // SAFETY: a live block, freed once.
+    unsafe { free(q.cast()) };
+    assert_eq!(memory::free_memory(), before, "every page came back");
+    make_ready_future(())
+});
+
 // An aligned request is served with its size rounded up to a power of two when it comes from a
 // pool. One of more than two pages would be rounded past the last pool, which is of three: it
-// takes pages, aligned as it asks, and its sized free gives them back. A buffer of three
-// blocks for direct I/O is such a request.
-engine_test_case!(an_aligned_request_past_the_last_power_of_two_pool_takes_pages, {
+// takes a span, aligned as it asks, and its sized free gives it back. A buffer of three blocks
+// for direct I/O is such a request.
+engine_test_case!(an_aligned_request_past_the_last_power_of_two_pool_takes_a_span, {
     let before = memory::free_memory();
     for size in [9 * KIB, 12 * KIB, 13 * KIB, 16 * KIB] {
         let p = memory::allocate_aligned(PAGE, size) as *mut u8;
         assert!(!p.is_null());
         assert_eq!(p as usize % PAGE, 0, "{size} bytes aligned to a page");
-        assert_eq!(memory::object_size(p.cast()), size.div_ceil(PAGE) * PAGE);
+        assert_eq!(memory::object_size(p.cast()), 4 * PAGE);
         // SAFETY: a fresh block of `size` bytes.
         unsafe { std::ptr::write_bytes(p, 0x77, size) };
         assert!(holds(p, size, 0x77));
@@ -109,26 +117,9 @@ engine_test_case!(an_aligned_request_past_the_last_power_of_two_pool_takes_pages
     make_ready_future(())
 });
 
-engine_test_case!(a_large_allocation_that_shrinks_keeps_the_pages_it_needs, {
-    let before = memory::free_memory();
-    let p = filled(300 * KIB, 0x3c);
-    assert_eq!(memory::object_size(p.cast()), 75 * PAGE);
-    // SAFETY: a live block; the result replaces it.
-    let r = unsafe { realloc(p.cast(), 100 * KIB) } as *mut u8;
-    assert_eq!(r, p, "it shrinks where it is");
-    assert_eq!(memory::object_size(r.cast()), 25 * PAGE);
-    assert_eq!(before - memory::free_memory(), 25 * PAGE);
-    assert!(holds(r, 100 * KIB, 0x3c));
-    // SAFETY: a live block, freed once.
-    unsafe { free(r.cast()) };
-    assert_eq!(memory::free_memory(), before, "every page came back");
-    make_ready_future(())
-});
-
 // Blocks of every number of pages from 5 to 80, some of them shrunk, freed in an order that is
-// not the one they were made in: each keeps its bytes while it lives, the pieces left free
-// between them are taken by the blocks that fit, and at the end every page is free again and
-// joined into the spans there were before.
+// not the one they were made in: each keeps its bytes while it lives, and at the end every
+// page is free again and joined into the spans there were before.
 engine_test_case!(blocks_of_any_number_of_pages_come_and_go, {
     // Its own list is made first, so that the counts below see only the blocks.
     let mut blocks: Vec<(*mut u8, usize, u8)> = Vec::with_capacity(1024);
