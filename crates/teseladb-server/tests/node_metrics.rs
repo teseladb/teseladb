@@ -99,9 +99,7 @@ fn the_node_gives_its_disk_its_memory_and_how_long_commands_take() {
     for name in ["teseladb_memory_frozen_memtables_bytes", "teseladb_memory_aggregations_bytes"] {
         assert!(sample(&text, name).is_some(), "{name} in {text}");
     }
-    // The Raft log of a core that wrote: a segment on disk. Of its entries in memory the node
-    // gives the count, which is nothing once they are applied: a group with no other replica
-    // lets its log go of them (012 FR-043).
+    // The Raft log of a core that wrote: a segment on disk, and its entries in memory.
     let of_cores = |name: &str| -> f64 {
         text.lines()
             .filter(|l| l.starts_with(&format!("{name}{{core=")))
@@ -109,8 +107,7 @@ fn the_node_gives_its_disk_its_memory_and_how_long_commands_take() {
             .sum()
     };
     assert!(of_cores("teseladb_raft_log_disk_bytes") > 0.0, "{text}");
-    assert!(text.contains("teseladb_raft_log_memory_bytes{core="), "{text}");
-    assert!(of_cores("teseladb_raft_log_memory_bytes") < 4096.0, "{text}");
+    assert!(of_cores("teseladb_raft_log_memory_bytes") > 0.0, "{text}");
     assert!(text.contains("teseladb_lsm_write_amplification{core="), "{text}");
     assert!(text.contains("teseladb_lsm_history_bytes{core="), "{text}");
     // What the engine's allocator holds for the shards, and the engine's own metrics with the

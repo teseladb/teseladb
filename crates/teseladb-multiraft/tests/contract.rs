@@ -247,7 +247,7 @@ fn a_learner_catches_up_and_is_promoted() {
 /// entries proposed once it is in the configuration reach it from the log.
 #[test]
 fn a_replica_added_to_a_group_that_shed_its_entries_gets_a_snapshot() {
-    let mut c = Cluster::new(1);
+    let mut c = Cluster::with(1, |i| CoreConfig { shed_applied: true, ..cfg(i) });
     let l = c.elect();
     for i in 0..5u8 {
         c.propose(l, &[i; 40]).unwrap();
