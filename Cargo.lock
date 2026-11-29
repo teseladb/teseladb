@@ -82,6 +82,7 @@ dependencies = [
 name = "teseladb-columns"
 version = "0.1.0"
 dependencies = [
+ "teseladb-hash",
  "teseladb-types",
 ]
 

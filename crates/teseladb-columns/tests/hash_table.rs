@@ -1,0 +1,236 @@
+//! Tests of the hash table (025 FR-011) against an ordered map as the oracle: what goes in is found, what did not
+//! is not, keys that share a hash stay apart, and the table grows a stretch of blocks at a time.
+
+use std::collections::BTreeMap;
+
+use teseladb_columns::hash_table::{GROWTH_STRETCH, HashTable};
+use teseladb_hash::Keyed;
+use teseladb_types::Rng;
+
+/// An entry of the tests: a key and what is kept for it.
+type Entry = (u64, u64);
+
+fn same(key: u64) -> impl Fn(&Entry) -> bool {
+    move |entry| entry.0 == key
+}
+
+/// Checks that the table holds what the oracle holds and nothing else.
+fn assert_holds(table: &HashTable<Entry>, oracle: &BTreeMap<u64, u64>, hash: impl Fn(u64) -> u64) {
+    assert_eq!(table.len(), oracle.len());
+    assert_eq!(table.is_empty(), oracle.is_empty());
+    for (key, value) in oracle {
+        assert_eq!(table.find(hash(*key), same(*key)), Some(&(*key, *value)), "key {key}");
+    }
+    let mut seen: Vec<Entry> = table
+        .iter()
+        .map(|(entry_hash, entry)| {
+            assert_eq!(entry_hash, hash(entry.0), "the hash kept with key {}", entry.0);
+            *entry
+        })
+        .collect();
+    seen.sort_unstable();
+    assert_eq!(seen, oracle.iter().map(|(key, value)| (*key, *value)).collect::<Vec<_>>());
+}
+
+#[test]
+fn what_goes_in_is_found_and_what_did_not_is_not() {
+    let keyed = Keyed::new(0x5eed);
+    let hash = |key: u64| keyed.word(key);
+    let mut rng = Rng::new(1);
+    let mut table = HashTable::new();
+    let mut oracle = BTreeMap::new();
+    for _ in 0..20_000 {
+        let key = rng.range(0, 1 << 40);
+        if oracle.insert(key, key ^ 0xff).is_none() {
+            table.insert(hash(key), (key, key ^ 0xff));
+        }
+    }
+    assert_holds(&table, &oracle, hash);
+    for _ in 0..20_000 {
+        let absent = rng.range(1 << 40, 1 << 41);
+        assert_eq!(table.find(hash(absent), same(absent)), None);
+    }
+}
+
+#[test]
+fn a_key_is_inserted_once_and_found_after() {
+    // The use of an aggregation: one entry for each group, whatever times its key comes.
+    let keyed = Keyed::new(9);
+    let mut rng = Rng::new(2);
+    let mut table = HashTable::new();
+    let mut oracle = BTreeMap::new();
+    for _ in 0..50_000 {
+        let key = rng.range(0, 3_000);
+        let (entry, inserted) = table.find_or_insert_with(keyed.word(key), same(key), || (key, 0));
+        entry.1 += 1;
+        let count = oracle.entry(key).or_insert(0);
+        assert_eq!(inserted, *count == 0, "key {key}");
+        *count += 1;
+    }
+    assert_holds(&table, &oracle, |key| keyed.word(key));
+}
+
+#[test]
+fn keys_that_share_a_hash_stay_apart() {
+    // The worst a hash can do: every key the same hash, the same slot mark with another position, and the same
+    // position with another mark.
+    let hashes: [(&str, fn(u64) -> u64); 4] = [
+        ("one hash for all", |_| 0x1234_5678_9abc_def0),
+        ("one mark for all", |key| key << 7 | 0x55),
+        ("one position for all", |key| 0xabcd << 7 | key & 0x7f),
+        ("a few hashes", |key| (key % 5) * 0x0101_0101_0101_0101),
+    ];
+    for (name, hash) in hashes {
+        let mut table = HashTable::new();
+        let mut oracle = BTreeMap::new();
+        for key in 0..600 {
+            table.insert(hash(key), (key, key * 3));
+            oracle.insert(key, key * 3);
+        }
+        assert_holds(&table, &oracle, hash);
+        for absent in 600..700 {
+            assert_eq!(table.find(hash(absent), same(absent)), None, "{name}: key {absent}");
+        }
+    }
+}
+
+#[test]
+fn the_table_grows_a_stretch_of_blocks_at_a_time() {
+    let keyed = Keyed::new(77);
+    let hash = |key: u64| keyed.word(key);
+    let mut table = HashTable::new();
+    let mut oracle = BTreeMap::new();
+    let (mut growths, mut steps_growing) = (0, 0);
+    for key in 0..40_000_u64 {
+        let (was_growing, pending) = (table.is_growing(), table.pending_blocks());
+        table.insert(hash(key), (key, key));
+        oracle.insert(key, key);
+        if table.is_growing() && !was_growing {
+            growths += 1;
+        } else {
+            // No insertion moves more than a stretch of the blocks that were left to move.
+            assert!(pending - table.pending_blocks().min(pending) <= GROWTH_STRETCH, "key {key}");
+        }
+        if table.is_growing() {
+            steps_growing += 1;
+            // While it grows, what is in either table is found.
+            for probe in [0, key / 2, key] {
+                assert_eq!(
+                    table.find(hash(probe), same(probe)),
+                    Some(&(probe, probe)),
+                    "key {probe} at {key}"
+                );
+            }
+            assert_eq!(table.find(hash(key + 1), same(key + 1)), None);
+        }
+        if key % 4_099 == 0 {
+            assert_holds(&table, &oracle, hash);
+        }
+    }
+    // The first tables are of a stretch of blocks or less and are left in one insertion.
+    assert!(growths >= 8, "{growths} growths");
+    assert!(steps_growing > growths * 2, "{steps_growing} insertions found the table growing");
+    assert_holds(&table, &oracle, hash);
+}
+
+#[test]
+fn what_changes_while_the_table_grows_is_kept() {
+    let keyed = Keyed::new(5);
+    let hash = |key: u64| keyed.word(key);
+    let mut table = HashTable::new();
+    let mut oracle = BTreeMap::new();
+    let mut rng = Rng::new(3);
+    for round in 0..30_000_u64 {
+        table.insert(hash(round), (round, 0));
+        oracle.insert(round, 0);
+        // An entry of before changes, wherever it is by now.
+        let key = rng.range(0, round + 1);
+        let entry = table.find_mut(hash(key), same(key)).expect("it went in");
+        entry.1 += round;
+        *oracle.get_mut(&key).expect("it went in") += round;
+    }
+    assert_holds(&table, &oracle, hash);
+}
+
+#[test]
+fn spare_work_finishes_a_growth() {
+    let keyed = Keyed::new(6);
+    let hash = |key: u64| keyed.word(key);
+    let mut table = HashTable::new();
+    let mut oracle = BTreeMap::new();
+    let mut key = 0;
+    while !(table.is_growing() && table.pending_blocks() > 3 * GROWTH_STRETCH) {
+        table.insert(hash(key), (key, key));
+        oracle.insert(key, key);
+        key += 1;
+    }
+    let pending = table.pending_blocks();
+    assert!(table.grow(GROWTH_STRETCH));
+    assert_eq!(table.pending_blocks(), pending - GROWTH_STRETCH);
+    assert_holds(&table, &oracle, hash);
+    assert!(!table.grow(usize::MAX));
+    assert!(!table.is_growing() && table.pending_blocks() == 0);
+    assert!(!table.grow(1));
+    assert_holds(&table, &oracle, hash);
+}
+
+#[test]
+fn a_table_made_for_its_entries_does_not_grow() {
+    let keyed = Keyed::new(8);
+    for entries in [0, 1, 7, 8, 1_000, 30_000] {
+        let mut table = HashTable::with_capacity(entries);
+        let reserved = table.allocated_bytes();
+        for key in 0..entries as u64 {
+            table.insert(keyed.word(key), (key, key));
+            assert!(!table.is_growing(), "{entries} entries: grew at {key}");
+        }
+        assert_eq!(table.allocated_bytes(), reserved);
+        assert_eq!(table.len(), entries);
+    }
+}
+
+#[test]
+fn the_memory_of_a_table_follows_its_entries() {
+    let keyed = Keyed::new(8);
+    let mut table = HashTable::new();
+    let empty = table.allocated_bytes();
+    let per_entry = size_of::<(u64, Entry)>() + 1;
+    assert!(empty <= 8 * per_entry, "{empty} bytes with no entry");
+    let mut most = 0;
+    for key in 0..50_000_u64 {
+        table.insert(keyed.word(key), (key, key));
+        let reserved = table.allocated_bytes();
+        // Twice the entries at most when it has just grown, and the old table beside it while it moves.
+        let bound = if table.is_growing() { 5 } else { 3 };
+        assert!(
+            reserved <= (table.len() + 8) * per_entry * bound,
+            "{reserved} bytes for {} entries",
+            table.len()
+        );
+        most = most.max(reserved);
+    }
+    assert!(table.allocated_bytes() >= table.len() * per_entry);
+    assert!(most >= table.allocated_bytes());
+}
+
+#[test]
+fn a_value_of_any_size_is_kept() {
+    let keyed = Keyed::new(4);
+    let mut small: HashTable<u8> = HashTable::default();
+    let mut wide: HashTable<[u64; 5]> = HashTable::default();
+    for key in 0..200_u8 {
+        small.insert(keyed.word(u64::from(key)), key);
+        wide.insert(keyed.word(u64::from(key)), [u64::from(key); 5]);
+    }
+    for key in 0..200_u8 {
+        assert_eq!(small.find(keyed.word(u64::from(key)), |value| *value == key), Some(&key));
+        assert_eq!(
+            wide.find(keyed.word(u64::from(key)), |value| value[0] == u64::from(key)),
+            Some(&[u64::from(key); 5])
+        );
+    }
+    assert_eq!(
+        format!("{:?}", HashTable::<u8>::new()),
+        "HashTable { len: 0, blocks: 1, pending_blocks: 0 }"
+    );
+}

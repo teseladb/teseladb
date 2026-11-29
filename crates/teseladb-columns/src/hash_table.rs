@@ -1,0 +1,332 @@
+//! The hash table of the SQL (025 FR-011): the one the aggregation, the join and the builders of dictionaries
+//! keep their entries in.
+//!
+//! It keeps small values, such as the number of a group, under a 64-bit hash its user computes with the seed of
+//! the statement (`teseladb_hash::Keyed`). Whether a kept value is the one looked for is also said by its user,
+//! whose keys live in columns. Nothing is ever taken out of it.
+//!
+//! The slots are in blocks of eight, each block with a control word of one byte for each slot: zero for an empty
+//! slot, and for a taken one its high bit and seven bits of the hash. A search compares the whole word at once and
+//! looks only at the slots whose byte agrees; a block with an empty slot ends it. Memory that comes zeroed is
+//! therefore an empty table.
+//!
+//! When it fills, a table of twice the blocks is reserved and each insertion moves a stretch of blocks from the
+//! old one to it, so no step of an operator moves the whole table (FR-027). Until the old one is moved a search
+//! looks in both.
+
+use std::fmt;
+use std::mem::MaybeUninit;
+use std::ops::Range;
+
+/// The blocks an insertion moves from a table that is being left to the one that replaces it.
+pub const GROWTH_STRETCH: usize = 8;
+
+/// The slots of a block, one for each byte of its control word.
+const BLOCK_SLOTS: usize = 8;
+/// The slots of a block that may be taken before the table grows, on average: seven of eight, so that a search
+/// meets an empty slot soon.
+const BLOCK_LOAD: usize = 7;
+/// The bits of a hash that go into the control byte of its slot; the bits above them say where its search starts.
+const MARK_BITS: u32 = 7;
+/// The low and the high bit of each byte of a control word.
+const LOW_BITS: u64 = 0x0101_0101_0101_0101;
+const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+
+/// The control byte of a taken slot, in the low byte of a word: seven bits of its hash under the bit that says
+/// it is taken.
+#[inline]
+fn mark(hash: u64) -> u64 {
+    (hash & ((1 << MARK_BITS) - 1)) | (1 << MARK_BITS)
+}
+
+/// The slots of a control word whose byte may be `mark`, as the high bit of each such byte. Every slot with that
+/// byte is among them, and the only other bytes that can be are those that differ from it in their low bit: an
+/// empty slot never is, because zero differs from a mark in its high bit.
+#[inline]
+fn candidates(control: u64, mark: u64) -> u64 {
+    let differences = control ^ (LOW_BITS * mark);
+    differences.wrapping_sub(LOW_BITS) & !differences & HIGH_BITS
+}
+
+/// The empty slots of a control word, as the high bit of each of their bytes.
+#[inline]
+fn empties(control: u64) -> u64 {
+    !control & HIGH_BITS
+}
+
+/// The slots a word of high bits names, the lowest first.
+#[inline]
+fn slots_of(mut bits: u64) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || {
+        (bits != 0).then(|| {
+            let slot = bits.trailing_zeros() as usize / BLOCK_SLOTS;
+            bits &= bits - 1;
+            slot
+        })
+    })
+}
+
+/// One allocation of the table: a power of two of blocks.
+struct Blocks<T> {
+    /// The control word of each block.
+    control: Vec<u64>,
+    /// The slots, eight for each block: the hash of an entry and its value. A slot is written when its control
+    /// byte is.
+    slots: Box<[MaybeUninit<(u64, T)>]>,
+}
+
+impl<T: Copy> Blocks<T> {
+    fn new(blocks: usize) -> Self {
+        debug_assert!(blocks.is_power_of_two());
+        Self { control: vec![0; blocks], slots: Box::new_uninit_slice(blocks * BLOCK_SLOTS) }
+    }
+
+    /// The entries the blocks hold before the table grows.
+    fn limit(&self) -> usize {
+        self.control.len() * BLOCK_LOAD
+    }
+
+    fn bytes(&self) -> usize {
+        size_of_val(self.control.as_slice()) + size_of_val(&*self.slots)
+    }
+
+    /// The block the search of a hash starts at.
+    #[inline]
+    fn home(&self, hash: u64) -> usize {
+        (hash >> MARK_BITS) as usize & (self.control.len() - 1)
+    }
+
+    /// The entry of a slot whose control byte says it is taken.
+    #[inline]
+    fn entry(&self, slot: usize) -> &(u64, T) {
+        debug_assert!(
+            self.control[slot / BLOCK_SLOTS] >> (slot % BLOCK_SLOTS * 8) & (1 << MARK_BITS) != 0
+        );
+        // SAFETY: every caller takes the slot from the control words, among those whose byte has its high bit
+        // set, and `place` sets that bit only as it writes the slot.
+        unsafe { self.slots[slot].assume_init_ref() }
+    }
+
+    /// As [`Self::entry`], to change the value.
+    #[inline]
+    fn entry_mut(&mut self, slot: usize) -> &mut (u64, T) {
+        debug_assert!(
+            self.control[slot / BLOCK_SLOTS] >> (slot % BLOCK_SLOTS * 8) & (1 << MARK_BITS) != 0
+        );
+        // SAFETY: as in `entry`.
+        unsafe { self.slots[slot].assume_init_mut() }
+    }
+
+    /// The slot of the entry with this hash that `is_match` accepts.
+    #[inline]
+    fn locate(&self, hash: u64, is_match: &mut impl FnMut(&T) -> bool) -> Option<usize> {
+        let mark = mark(hash);
+        let mut block = self.home(hash);
+        loop {
+            let control = self.control[block];
+            for within in slots_of(candidates(control, mark)) {
+                let slot = block * BLOCK_SLOTS + within;
+                let (kept, value) = self.entry(slot);
+                if *kept == hash && is_match(value) {
+                    return Some(slot);
+                }
+            }
+            // Nothing is ever taken out, so an entry is never past an empty slot of the blocks its search
+            // crosses; and the load leaves an empty slot somewhere, so the search ends.
+            if empties(control) != 0 {
+                return None;
+            }
+            block = (block + 1) & (self.control.len() - 1);
+        }
+    }
+
+    /// Writes an entry in the first empty slot from the block of its hash, and gives the slot.
+    #[inline]
+    fn place(&mut self, hash: u64, value: T) -> usize {
+        let mut block = self.home(hash);
+        loop {
+            if let Some(within) = slots_of(empties(self.control[block])).next() {
+                let slot = block * BLOCK_SLOTS + within;
+                self.slots[slot].write((hash, value));
+                self.control[block] |= mark(hash) << (within * 8);
+                return slot;
+            }
+            block = (block + 1) & (self.control.len() - 1);
+        }
+    }
+
+    /// The entries of a range of blocks.
+    fn entries(&self, blocks: Range<usize>) -> impl Iterator<Item = (u64, &T)> {
+        blocks
+            .flat_map(|block| {
+                slots_of(self.control[block] & HIGH_BITS)
+                    .map(move |within| block * BLOCK_SLOTS + within)
+            })
+            .map(|slot| {
+                let (hash, value) = self.entry(slot);
+                (*hash, value)
+            })
+    }
+}
+
+/// A table of values kept under the hash their user gives. See the module for how it is laid out and grows.
+pub struct HashTable<T> {
+    /// Where an insertion goes.
+    current: Blocks<T>,
+    /// The table being left while it grows: its blocks from `moved` on are still to move.
+    old: Option<Blocks<T>>,
+    moved: usize,
+    /// The entries of the table, in either allocation.
+    len: usize,
+}
+
+impl<T: Copy> Default for HashTable<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: Copy> fmt::Debug for HashTable<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HashTable")
+            .field("len", &self.len)
+            .field("blocks", &self.current.control.len())
+            .field("pending_blocks", &self.pending_blocks())
+            .finish()
+    }
+}
+
+impl<T: Copy> HashTable<T> {
+    /// An empty table, of one block.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_capacity(0)
+    }
+
+    /// An empty table that holds `entries` without growing.
+    #[must_use]
+    pub fn with_capacity(entries: usize) -> Self {
+        let blocks = entries.div_ceil(BLOCK_LOAD).max(1).next_power_of_two();
+        Self { current: Blocks::new(blocks), old: None, moved: 0, len: 0 }
+    }
+
+    /// The entries of the table.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether the table has no entry.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The bytes the table has reserved: while it grows, those of the two allocations.
+    #[must_use]
+    pub fn allocated_bytes(&self) -> usize {
+        self.current.bytes() + self.old.as_ref().map_or(0, Blocks::bytes)
+    }
+
+    /// Whether the table is moving its entries to a larger allocation.
+    #[must_use]
+    pub fn is_growing(&self) -> bool {
+        self.old.is_some()
+    }
+
+    /// The blocks of the allocation being left that are still to move.
+    #[must_use]
+    pub fn pending_blocks(&self) -> usize {
+        self.old.as_ref().map_or(0, |old| old.control.len() - self.moved)
+    }
+
+    /// The value kept under `hash` that `is_match` accepts.
+    #[inline]
+    pub fn find(&self, hash: u64, mut is_match: impl FnMut(&T) -> bool) -> Option<&T> {
+        if let Some(slot) = self.current.locate(hash, &mut is_match) {
+            return Some(&self.current.entry(slot).1);
+        }
+        let old = self.old.as_ref()?;
+        // What already moved is found above, so a block that moved may be read here again without harm.
+        old.locate(hash, &mut is_match).map(|slot| &old.entry(slot).1)
+    }
+
+    /// As [`Self::find`], to change the value.
+    #[inline]
+    pub fn find_mut(&mut self, hash: u64, mut is_match: impl FnMut(&T) -> bool) -> Option<&mut T> {
+        if let Some(slot) = self.current.locate(hash, &mut is_match) {
+            return Some(&mut self.current.entry_mut(slot).1);
+        }
+        let old = self.old.as_mut()?;
+        // A value changed here is one that has not moved: when its block moves, it moves as it is then.
+        old.locate(hash, &mut is_match).map(|slot| &mut old.entry_mut(slot).1)
+    }
+
+    /// Keeps a value under `hash`. Its user answers for it not being there already: this does not look.
+    #[inline]
+    pub fn insert(&mut self, hash: u64, value: T) -> &mut T {
+        self.make_room();
+        self.len += 1;
+        let slot = self.current.place(hash, value);
+        &mut self.current.entry_mut(slot).1
+    }
+
+    /// The value kept under `hash` that `is_match` accepts, or the one `make` gives, kept now. The second of the
+    /// pair says whether it was kept now.
+    #[inline]
+    pub fn find_or_insert_with(
+        &mut self,
+        hash: u64,
+        mut is_match: impl FnMut(&T) -> bool,
+        make: impl FnOnce() -> T,
+    ) -> (&mut T, bool) {
+        if let Some(slot) = self.current.locate(hash, &mut is_match) {
+            return (&mut self.current.entry_mut(slot).1, false);
+        }
+        if let Some(slot) = self.old.as_ref().and_then(|old| old.locate(hash, &mut is_match)) {
+            let old = self.old.as_mut().expect("it was there to look in");
+            return (&mut old.entry_mut(slot).1, false);
+        }
+        (self.insert(hash, make()), true)
+    }
+
+    /// The entries of the table, each with its hash, in no order.
+    pub fn iter(&self) -> impl Iterator<Item = (u64, &T)> {
+        // A block of the old allocation that has not moved holds entries that are nowhere else.
+        let moving = self.old.iter().flat_map(|old| old.entries(self.moved..old.control.len()));
+        self.current.entries(0..self.current.control.len()).chain(moving)
+    }
+
+    /// Moves up to `blocks` blocks of the allocation being left, and says whether more are left. An insertion
+    /// does it by itself with a stretch; an operator with work to spare may hurry it.
+    pub fn grow(&mut self, blocks: usize) -> bool {
+        let Self { current, old, moved, .. } = self;
+        let Some(leaving) = old.as_ref() else {
+            return false;
+        };
+        let end = leaving.control.len().min(moved.saturating_add(blocks));
+        for (hash, value) in leaving.entries(*moved..end) {
+            current.place(hash, *value);
+        }
+        *moved = end;
+        if end < leaving.control.len() {
+            return true;
+        }
+        *old = None;
+        *moved = 0;
+        false
+    }
+
+    /// Starts a growth when the table is full, and moves a stretch of one that is under way.
+    #[inline]
+    fn make_room(&mut self) {
+        if self.old.is_none() && self.len >= self.current.limit() {
+            // A growth is over long before the larger allocation fills: it takes an insertion for each stretch
+            // of the old blocks, and the new ones hold seven more entries for each old block.
+            let larger = Blocks::new(self.current.control.len() * 2);
+            self.old = Some(std::mem::replace(&mut self.current, larger));
+            self.moved = 0;
+        }
+        self.grow(GROWTH_STRETCH);
+    }
+}

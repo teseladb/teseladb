@@ -88,6 +88,7 @@ brought	crates/teseladb-sqlparse/src/parser/mod.rs
 brought	crates/teseladb-sqlparse/src/test_utils.rs
 brought	crates/teseladb-sqlparse/src/tokenizer.rs
 own	crates/teseladb-columns/src/buffer/bigint/oracle.rs
+own	crates/teseladb-columns/src/hash_table.rs
 own	crates/teseladb-columns/src/lib.rs
 own	crates/teseladb-columns/src/num.rs
 own	crates/teseladb-columns/src/test_rand.rs
