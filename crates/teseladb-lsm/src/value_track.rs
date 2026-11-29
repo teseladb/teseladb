@@ -13,6 +13,7 @@
 //! then stay in the cache until their file goes, as every block did before.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use teseladb_keys::Hlc;
 
@@ -44,6 +45,20 @@ pub(crate) struct ValueTrack {
 impl Default for ValueTrack {
     fn default() -> ValueTrack {
         ValueTrack::holding(MOST_KEYS)
+    }
+}
+
+/// The track a core shares with its flush jobs, which write their files away from the core. A flush job takes it
+/// while it writes, and the core once after each flush, to take what the flush left to drop: no operation of a
+/// client does. It is the one lock of this crate (`LOCK_FILES` of `scripts/check-deps.sh`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SharedTrack(Arc<Mutex<ValueTrack>>);
+
+impl SharedTrack {
+    /// The track, for the one that holds it now. A job that panicked while it held it leaves the track as it
+    /// was: what it tracks is advice for the caches.
+    pub(crate) fn lock(&self) -> MutexGuard<'_, ValueTrack> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 

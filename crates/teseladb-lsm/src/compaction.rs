@@ -520,7 +520,7 @@ pub(crate) struct CompactJob {
     training: Option<Training>,
     /// Where the core's newest separated values are, which the values this job writes move
     /// (FR-052).
-    track: Option<std::sync::Arc<std::sync::Mutex<crate::value_track::ValueTrack>>>,
+    track: Option<crate::value_track::SharedTrack>,
     /// The bytes written per collection since its dictionary, after its edit.
     dict_written: Option<crate::dict::Written>,
     /// The key ring of encrypted outputs (013 FR-015).
@@ -637,10 +637,7 @@ impl CompactJob {
     /// The compaction telling `track` where it leaves the separated values it writes for its
     /// level files: those of a value file it collects, and those it finds with their keys
     /// (FR-052).
-    pub(crate) fn tracking(
-        self,
-        track: std::sync::Arc<std::sync::Mutex<crate::value_track::ValueTrack>>,
-    ) -> CompactJob {
+    pub(crate) fn tracking(self, track: crate::value_track::SharedTrack) -> CompactJob {
         CompactJob { track: Some(track), ..self }
     }
 
@@ -929,7 +926,7 @@ impl CompactJob {
                         block: o.values.last_block(),
                         ts: c.ts,
                     };
-                    track.lock().unwrap_or_else(std::sync::PoisonError::into_inner).place(&key, at);
+                    track.lock().place(&key, at);
                 }
             }
             let w = match &mut o.history {

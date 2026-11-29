@@ -1,0 +1,4 @@
+# The versions the code of the native SQL was brought at (025 FR-001): <source> <commit> <version>.
+plan-and-operators 7e7ae72a820e2bf87da1205b96639fba334ed2f7 56.0.0
+columns-and-file-format b391e5af7dff9f6909af45c01f7dddb68ba08c0f 60.1.0
+parser 85b1a6f2223bf95d98cf1bc504971abd191dc869 0.63.0

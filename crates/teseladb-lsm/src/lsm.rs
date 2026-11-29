@@ -298,7 +298,7 @@ pub struct Lsm {
     pub(crate) shared: crate::concurrent::SharedLsm,
     /// Where the newest separated values its flushes wrote are, by key (FR-052): its flushes
     /// and compactions move it on, and the caches let go of what it drops.
-    pub(crate) value_track: Arc<std::sync::Mutex<crate::value_track::ValueTrack>>,
+    pub(crate) value_track: crate::value_track::SharedTrack,
 }
 
 impl Lsm {
@@ -399,7 +399,7 @@ impl Lsm {
             counters: Counters::default(),
             dict_written: crate::dict::Written::new(),
             shared,
-            value_track: Arc::default(),
+            value_track: Default::default(),
         };
         lsm.refresh_gc();
         Ok((lsm, flushed))

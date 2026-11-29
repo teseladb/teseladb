@@ -41,10 +41,21 @@ fn on_by(env: Option<&str>) -> bool {
     env.map(str::trim) != Some("off")
 }
 
-/// Whether this process folds the spans of index scans, read once from [`RUNS_ENV`].
+/// What the node read from [`RUNS_ENV`] and from [`ENTRIES_ENV`] when it started.
+static RUNS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static ENTRIES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Sets the two switches from the values of their variables. The node calls it once when it starts, with what
+/// its environment says: this crate is logic and reads no environment. A process that never calls it (the tests,
+/// the simulator) leaves both on.
+pub fn configure(runs: Option<&str>, entries: Option<&str>) {
+    let _ = RUNS.set(on_by(runs));
+    let _ = ENTRIES.set(on_by(entries));
+}
+
+/// Whether this process folds the spans of index scans ([`RUNS_ENV`]).
 pub(crate) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| on_by(std::env::var(RUNS_ENV).ok().as_deref()))
+    RUNS.get().copied().unwrap_or(true)
 }
 
 /// The variable a diagnosis run sets to `off` so that the coordinator reads the entries of
@@ -52,11 +63,9 @@ pub(crate) fn on() -> bool {
 /// read them ([`RunsOf::Index`]): one binary then measures both ways.
 pub const ENTRIES_ENV: &str = "TESELADB_INDEX_ENTRIES_ON_CORES";
 
-/// Whether the cores read the entries of the index scans they fold, read once from
-/// [`ENTRIES_ENV`].
+/// Whether the cores read the entries of the index scans they fold ([`ENTRIES_ENV`]).
 pub(crate) fn entries_on_cores() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| on_by(std::env::var(ENTRIES_ENV).ok().as_deref()))
+    ENTRIES.get().copied().unwrap_or(true)
 }
 
 /// What a core needs to find the documents of the entries of an index it reads (010 FR-034).

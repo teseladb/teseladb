@@ -179,8 +179,7 @@ impl Lsm {
     /// version asks the disk for the block, as for any other the cache does not hold.
     fn drop_unwanted_values(&mut self) {
         let track = &self.value_track;
-        let dropped =
-            track.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take_dropped();
+        let dropped = track.lock().take_dropped();
         for (file, block) in dropped {
             self.reader.drop_value_block(file, block);
             self.counters.value_blocks_dropped += 1;

@@ -325,5 +325,39 @@ else
   echo "FAILED: an unknown option is a usage error (exit $rc): $out"
 fi
 
+# The crates of the native SQL (025 FR-006, FR-007): logic with no I/O, whose plans and batches live in one shard.
+# Outside their tests they share nothing between threads: no `Arc`, no atomic type, no channel, and no lock as in
+# any crate of the hot path. `teseladb-columns` alone may use unsafe code.
+sql_crate() { # DIR CRATE LINES...
+  local dir=$1 crate=$2
+  shift 2
+  mkdir -p "$dir/crates/$crate/src"
+  printf '[package]\nname = "%s"\n' "$crate" > "$dir/crates/$crate/Cargo.toml"
+  printf '%s\n' "$@" > "$dir/crates/$crate/src/lib.rs"
+}
+for shared in "use std::sync::Arc;" "use std::sync::atomic::AtomicU64;" "use std::sync::mpsc::channel;" \
+  "pub struct Plan(pub std::sync::Arc<u8>);"; do
+  d=$(fixture "sql-shared-$(tr -c 'a-zA-Z' '-' <<<"$shared")")
+  sql_crate "$d" teseladb-sqlexec '#![forbid(unsafe_code)]' "$shared"
+  expect "'$shared' in a crate of the native SQL" "$d" 1 \
+    "crates/teseladb-sqlexec/src/lib.rs:2: .*\\(shared between threads in a crate of the native SQL\\)"
+done
+d=$(fixture sql-local)
+sql_crate "$d" teseladb-sqlplan '#![forbid(unsafe_code)]' 'use std::rc::Rc;' '// An Arc would cross shards.' \
+  'pub struct Plan(pub Rc<u8>);' '#[cfg(test)]' 'mod tests { use std::sync::Arc; }'
+expect "Rc, a comment and a test in a crate of the native SQL" "$d" 0 "^check-deps: OK$"
+d=$(fixture sql-lock)
+sql_crate "$d" teseladb-sqlfn '#![forbid(unsafe_code)]' 'use std::sync::Mutex;'
+expect "a lock in a crate of the native SQL" "$d" 1 "crates/teseladb-sqlfn/src/lib.rs:2: .*\\(a lock in a hot-path crate\\)"
+d=$(fixture sql-io)
+sql_crate "$d" teseladb-sql '#![forbid(unsafe_code)]' 'use std::fs;'
+expect "I/O in a crate of the native SQL" "$d" 1 "crates/teseladb-sql/src/lib.rs:2: .*\\(forbidden I/O in a logic crate\\)"
+d=$(fixture sql-columns)
+sql_crate "$d" teseladb-columns 'pub fn f() {}'
+expect "the columns crate may use unsafe code" "$d" 0 "^check-deps: OK$"
+d=$(fixture sql-unsafe)
+sql_crate "$d" teseladb-parquet 'pub fn f() {}'
+expect "another crate of the native SQL forbids unsafe code" "$d" 1 "crates/teseladb-parquet/src/lib.rs: no #!\\[forbid\\(unsafe_code\\)\\]"
+
 echo "check_deps_test: $passed passed, $failed failed"
 [[ $failed -eq 0 ]]

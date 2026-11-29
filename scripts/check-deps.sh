@@ -35,10 +35,18 @@ SIM_IO_FILES=(tools/teseladb-sim/src/main.rs tools/teseladb-sim/src/cli.rs)
 # Cryptography runs on every authenticated or encrypted operation (D-090), and Raft and its log on
 # every write.
 HOT_CRATES=(teseladb-sys teseladb-io teseladb-devlog teseladb-multiraft teseladb-lsm teseladb-range teseladb-hlc
-  teseladb-txn teseladb-index teseladb-meta teseladb-search teseladb-crypto teseladb-raft teseladb-raftlog)
+  teseladb-txn teseladb-index teseladb-meta teseladb-search teseladb-crypto teseladb-raft teseladb-raftlog
+  teseladb-sqlparse teseladb-sqlplan teseladb-columns teseladb-sqlfn teseladb-sqlexec teseladb-parquet
+  teseladb-objstore teseladb-sql teseladb-sqlwire)
+# The crates of the native SQL (025 FR-006, FR-007): logic with no I/O (none is in IO_CRATES), whose plans, batches
+# and buffers live in one shard. Outside their tests they share nothing between threads.
+SQL_CRATES=(teseladb-sqlparse teseladb-sqlplan teseladb-columns teseladb-sqlfn teseladb-sqlexec teseladb-parquet
+  teseladb-objstore teseladb-sql teseladb-sqlwire)
 # Crates that may use unsafe code: system calls and CPU intrinsics, and the engine (023, D2), whose
 # reactor, allocator and I/O talk to the kernel and manage memory directly.
-UNSAFE_CRATES=(teseladb-sys teseladb-engine)
+# The columns of the native SQL are a system crate too (025 FR-010): buffers and compute kernels, under Miri in the
+# gates.
+UNSAFE_CRATES=(teseladb-sys teseladb-engine teseladb-columns)
 # Modules that D-151 admits with unsafe code for a measured performance gain: their crate denies
 # it and only these files allow it; Miri runs their tests in the gates (scripts/ci.sh).
 UNSAFE_MODULES=(crates/teseladb-lsm/src/skiplist.rs crates/teseladb-lsm/src/shared.rs
@@ -291,7 +299,12 @@ check_unsafe_forbidden() {
 # Files of the hot-path crates whose locks no operation takes: the process's turn to start and stop
 # an engine (node_engine.rs), and the hand-off to the threads that are not shards, which glibc's
 # resolver and the blocking calls run on (blocking.rs, 023 FR-029).
-LOCK_FILES=(crates/teseladb-io/src/engine/node_engine.rs crates/teseladb-io/src/engine/blocking.rs)
+# The track of separated values is shared by a core with its flush jobs, which take it while they write their files
+# (value_track.rs, 004 FR-052).
+# The handles of a disk that writes through share the table of the files they opened, which each takes the first
+# time it meets a file (durable_files.rs: the log's writer on a thread of its own, a diagnosis run).
+LOCK_FILES=(crates/teseladb-io/src/engine/node_engine.rs crates/teseladb-io/src/engine/blocking.rs
+  crates/teseladb-lsm/src/value_track.rs crates/teseladb-io/src/durable_files.rs)
 
 check_hot_path_locks() {
   local crate f files=()
@@ -311,6 +324,26 @@ check_hot_path_locks() {
   ' "${files[@]}")
 }
 
+# Nothing shared between threads in the crates of the native SQL (025 FR-007): an `Arc`, an atomic type or a channel
+# outside their tests is a finding. A file's tests are what follows its `#[cfg(test)]` at the start of a line.
+check_sql_shard_local() {
+  local crate files=()
+  for crate in "${SQL_CRATES[@]}"; do
+    [[ -d crates/$crate/src ]] || continue
+    while IFS= read -r f; do files+=("$f"); done < <(find "crates/$crate/src" -name '*.rs' | sort)
+  done
+  [[ ${#files[@]} -gt 0 ]] || return 0
+  grep_findings "shared between threads in a crate of the native SQL" < <(awk '
+    FNR == 1 { tests = 0 }
+    /^#\[cfg\(test\)\]/ { tests = 1 }
+    tests { next }
+    { code = $0; sub(/\/\/.*/, "", code) }
+    code ~ /(^|[^[:alnum:]_])(Arc|Atomic[A-Z][[:alnum:]]*|mpsc)([^[:alnum:]_]|$)/ {
+      printf "%s:%d: %s\n", FILENAME, FNR, $0
+    }
+  ' "${files[@]}")
+}
+
 # Crates whose code runs on the engine (023 T067): no thread of their own (`std::thread::spawn`,
 # `thread::Builder`) outside the tests and the files below.
 ENGINE_CRATES=(teseladb-io teseladb-sys teseladb-server)
@@ -318,12 +351,15 @@ ENGINE_CRATES=(teseladb-io teseladb-sys teseladb-server)
 # command-line process), the process harness that reads a child's standard input and output (one
 # process per node, D4), and the network namespaces of the AF_XDP tests (a namespace belongs to a
 # thread).
+# The fold threads fold the parts of aggregations away from the cores (012 FR-037), and the log's writer may run on a
+# thread of its own for a diagnosis run (thread_writer.rs); a node starts neither unless it is told to.
 # The offload threads of blocking.rs are the process's threads that are not shards: a blocking call
 # (a file system call, a file written and synced) waits there instead of on a shard (023 FR-029).
 THREAD_FILES=(crates/teseladb-io/src/engine/node_engine.rs crates/teseladb-io/src/engine/blocking.rs
   crates/teseladb-server/src/shard_client.rs
   crates/teseladb-server/src/procs.rs crates/teseladb-server/src/procs/parent.rs
-  crates/teseladb-sys/src/linux/netns.rs)
+  crates/teseladb-sys/src/linux/netns.rs
+  crates/teseladb-server/src/fold_pool.rs crates/teseladb-io/src/device_log/thread_writer.rs)
 
 # Prints `file:line: text` for every thread started outside the tests in the given sources. Code
 # after a `#[cfg(test)]` at the start of a line is a test's up to the end of its item: the next `}`
@@ -416,6 +452,7 @@ check_engine_has_no_git
 check_testkv_not_linked
 check_unsafe_forbidden
 check_hot_path_locks
+check_sql_shard_local
 check_engine_threads
 check_engine_features
 

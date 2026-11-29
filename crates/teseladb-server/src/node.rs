@@ -1450,6 +1450,11 @@ impl Node {
             random_u64(),
             fold_cpus,
         );
+        // The two diagnosis switches of the index scans, which their crate cannot read by itself.
+        teseladb_wire::commands::index_runs::configure(
+            std::env::var(teseladb_wire::commands::index_runs::RUNS_ENV).ok().as_deref(),
+            std::env::var(teseladb_wire::commands::index_runs::ENTRIES_ENV).ok().as_deref(),
+        );
         let fold_pieces = cfg.fold_pieces.unwrap_or_else(|| {
             crate::fold_pool::fold_pieces(
                 std::env::var(crate::fold_pool::FOLD_PIECES_ENV).ok().as_deref(),

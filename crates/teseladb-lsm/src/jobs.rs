@@ -9,7 +9,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use teseladb_raftlog::IoOp;
 use teseladb_types::{Bytes, GroupId};
@@ -23,7 +23,7 @@ use crate::sst::reader::Table;
 use crate::sst::value::ValueRef;
 use crate::sst::writer::{Split, TableWriter};
 use crate::sst::{file_id, file_name};
-use crate::value_track::{Place, ValueTrack};
+use crate::value_track::{Place, SharedTrack};
 
 /// The manifest being appended to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -307,7 +307,7 @@ pub(crate) struct FlushJob {
     /// ([`LsmConfig::keep_written`]).
     keeps: bool,
     /// Where the core's newest separated values are, which this flush moves on (FR-052).
-    track: Option<Arc<Mutex<ValueTrack>>>,
+    track: Option<SharedTrack>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -374,7 +374,7 @@ impl FlushJob {
 
     /// The flush telling `track` the separated values it leaves in its file and the keys it
     /// writes a newer version of (FR-052).
-    pub(crate) fn tracking(self, track: Arc<Mutex<ValueTrack>>) -> FlushJob {
+    pub(crate) fn tracking(self, track: SharedTrack) -> FlushJob {
         FlushJob { track: Some(track), ..self }
     }
 
@@ -397,7 +397,7 @@ impl FlushJob {
             }
             return;
         }
-        let mut track = track.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut track = track.lock();
         let (key, ts) = entry::split(ikey);
         if !history && matches!(kind, Kind::Put | Kind::Delete) && !track.is_empty() {
             track.newer(key, ts);
