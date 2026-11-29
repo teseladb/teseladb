@@ -1871,10 +1871,10 @@ mod engine_allocator {
     }
 
     /// Number of small size classes: up to three pages. An object of more than three pages
-    /// takes the pages it needs ([`CpuPages::allocate_large_exact`]). There were two classes
-    /// more, of 14 and 16 KiB: at the middle of a node's load the pool of 16 KiB of a shard
-    /// held 73 MiB for 44 in use, its objects four to a span that goes back only when all
-    /// four are free (002, pass `d38f`). In pages, each goes back when it is freed.
+    /// takes a span of its own, of four pages up to 16 KiB. There were two classes more, of 14
+    /// and 16 KiB: at the middle of a node's load the pool of 16 KiB of a shard held 73 MiB
+    /// for 44 in use, its objects four to a span that goes back only when all four are free
+    /// (002, pass `d38f`). With a span each, an object's pages go back when it is freed.
     pub const NR_SMALL_POOLS: usize = SmallPool::size_to_idx(3 * PAGE_SIZE as u32) as usize + 1;
 
     impl<const SAMPLED: bool> Default for SmallPoolArray<SAMPLED> {
@@ -2109,7 +2109,7 @@ mod engine_allocator {
     }
 
     /// The largest size served by the small pools (12 KiB, three pages); larger requests take
-    /// the pages they need.
+    /// whole spans.
     pub const MAX_SMALL_ALLOCATION: usize =
         SmallPool::idx_to_size(NR_SMALL_POOLS as u32 - 1) as usize;
 
@@ -2564,12 +2564,7 @@ mod engine_allocator {
             }
         }
 
-        fn allocate_large_and_trim(
-            &mut self,
-            n_pages: u32,
-            should_sample: bool,
-            exact: bool,
-        ) -> *mut c_void {
+        fn allocate_large_and_trim(&mut self, n_pages: u32, should_sample: bool) -> *mut c_void {
             // Avoid exercising the reclaimers for requests we'll not be able to satisfy
             // nr_pages might be zero during startup, so check for that too
             if self.nr_pages != 0 && n_pages >= self.nr_pages {
@@ -2591,20 +2586,6 @@ mod engine_allocator {
                 // SAFETY: the upper half of the span just unlinked, a power of two since the
                 // span's size is one.
                 unsafe { self.free_span_no_merge(other_span_idx as u32, span_size) };
-            }
-            if exact && span_size > n_pages {
-                // The span is the power of two above what was asked for: the pages past it go
-                // back, in the largest pieces that start where a span of their size may. None
-                // of them has a free buddy to join: the buddy of each holds a page in use.
-                let (mut at, end) = (span_idx as u32 + n_pages, span_idx as u32 + span_size);
-                while at < end {
-                    let piece = 1u32 << at.trailing_zeros().min((end - at).ilog2());
-                    // SAFETY: a run of free pages of the span just unlinked, aligned to its
-                    // size, which is a power of two.
-                    unsafe { self.free_span_no_merge(at, piece) };
-                    at += piece;
-                }
-                span_size = n_pages;
             }
             // SAFETY: as above; `span_idx + span_size - 1` is the last page of the span kept, inside
             // the page array.
@@ -2735,36 +2716,13 @@ mod engine_allocator {
             // (`CpuPages` is `!Unpin`, see `_pin`).
             unsafe {
                 (*this).check_large_allocation(n_pages as usize * PAGE_SIZE);
-                (*this).allocate_large_and_trim(n_pages, should_sample, false)
+                (*this).allocate_large_and_trim(n_pages, should_sample)
             }
         }
 
-        /// Allocates exactly `n_pages` pages, at the start of the buddy span of the power of two
-        /// above them; the rest of that span stays free (023 FR-056). What the allocator hands
-        /// out to its callers comes from here; its own spans (a small pool's, the page array)
-        /// are whole buddy spans, from [`CpuPages::allocate_large`].
-        ///
-        /// A block of 20 KiB used to take a span of 32, and one of 36 a span of 64: a node's
-        /// cache of blocks, most of them a little over 16 KiB, held nearly twice their bytes.
-        ///
-        /// # Safety
-        /// As for [`CpuPages::allocate_large`].
-        #[inline(always)]
-        unsafe fn allocate_large_exact(
-            this: *mut Self,
-            n_pages: u32,
-            should_sample: bool,
-        ) -> *mut c_void {
-            // SAFETY: as in allocate_large.
-            unsafe {
-                (*this).check_large_allocation(n_pages as usize * PAGE_SIZE);
-                (*this).allocate_large_and_trim(n_pages, should_sample, true)
-            }
-        }
-
-        /// Allocates `n_pages` pages; `_align_pages` is not used: the result starts a buddy span
-        /// of `n_pages` rounded up to a power of two, so it is aligned to `_align_pages` only
-        /// when that size is at least `_align_pages`.
+        /// Allocates `n_pages` pages; `_align_pages` is not used: the result is a buddy span,
+        /// aligned to its own size (`n_pages` rounded up to a power of two), so it is aligned
+        /// to `_align_pages` only when that size is at least `_align_pages`.
         ///
         /// # Safety
         /// As for [`CpuPages::allocate_large`].
@@ -2778,7 +2736,7 @@ mod engine_allocator {
             unsafe {
                 (*this).check_large_allocation(n_pages as usize * PAGE_SIZE);
                 // buddy allocation is always aligned
-                (*this).allocate_large_and_trim(n_pages, should_sample, true)
+                (*this).allocate_large_and_trim(n_pages, should_sample)
             }
         }
 
@@ -2807,44 +2765,8 @@ mod engine_allocator {
                     self.remove_alloc_site(alloc_site, sz as usize * PAGE_SIZE);
                 }
             }
-            if sz.is_power_of_two() {
-                // SAFETY: a buddy span of the array.
-                unsafe { self.free_span(idx, sz) };
-            } else {
-                // SAFETY: the pages of a live large allocation, by the caller.
-                unsafe { self.free_run(idx, sz) };
-            }
-        }
-
-        /// Frees the `nr_pages` pages in use at `start` that are not one buddy span (a large
-        /// allocation of exactly the pages it asked for, or what a shrink cuts off), in the
-        /// largest pieces that start where a span of their size may, each joined with its
-        /// free buddies.
-        ///
-        /// A piece looks at the first page of the one above it to see whether they join. That
-        /// page is inside the run, where an older span may have left written that it is
-        /// free: the first page of every piece is marked as in use before any of them goes.
-        ///
-        /// # Safety
-        /// `[start, start + nr_pages)` is a run of pages of this shard's page array that are
-        /// in use and belong to nothing else.
-        #[cold]
-        unsafe fn free_run(&mut self, start: u32, nr_pages: u32) {
-            let end = start + nr_pages;
-            let piece_at = |at: u32| 1u32 << at.trailing_zeros().min((end - at).ilog2());
-            let mut at = start;
-            while at < end {
-                // SAFETY: a page of the run, by the caller.
-                unsafe { (*pg(self.pages, at as usize)).free = false };
-                at += piece_at(at);
-            }
-            let mut at = start;
-            while at < end {
-                let piece = piece_at(at);
-                // SAFETY: a run of pages in use, aligned to its size, a power of two.
-                unsafe { self.free_span(at, piece) };
-                at += piece;
-            }
+            // SAFETY: a large allocation is a buddy span of the array (power-of-two size).
+            unsafe { self.free_span(idx, sz) };
         }
 
         fn object_size(&self, ptr: *mut c_void) -> usize {
@@ -3088,9 +3010,10 @@ mod engine_allocator {
                 return;
             }
             let old_size_pages = span.span_size as usize;
-            // The pages that hold `new_size` bytes: a large allocation takes the pages it needs
-            // (023 FR-056), and so does one that shrinks.
-            let new_size_pages = new_size.div_ceil(PAGE_SIZE).clamp(1, old_size_pages);
+            let mut new_size_pages = old_size_pages;
+            while new_size_pages / 2 * PAGE_SIZE >= new_size {
+                new_size_pages /= 2;
+            }
             if new_size_pages == old_size_pages {
                 return;
             }
@@ -3110,13 +3033,10 @@ mod engine_allocator {
             last.free = false;
             last.span_size = new_size_pages as u32;
             let idx = idx_of(self.pages, span_ptr) as Pageidx;
-            // SAFETY: the pages the allocation no longer covers, in use until now.
-            unsafe {
-                self.free_run(
-                    idx + new_size_pages as u32,
-                    (old_size_pages - new_size_pages) as u32,
-                );
-            }
+            self.free_span_unaligned(
+                idx + new_size_pages as u32,
+                (old_size_pages - new_size_pages) as u32,
+            );
         }
 
         fn is_initialized(&self) -> bool {
@@ -3689,7 +3609,7 @@ mod engine_allocator {
             return std::ptr::null_mut();
         };
         // SAFETY: the thread's cpu_pages is initialized on the allocation paths that get here.
-        unsafe { CpuPages::allocate_large_exact(cpu_mem_ptr(), size_in_pages, should_sample) }
+        unsafe { CpuPages::allocate_large(cpu_mem_ptr(), size_in_pages, should_sample) }
     }
 
     /// The number of pages that hold `size` bytes, or `None` when it does not fit the page
