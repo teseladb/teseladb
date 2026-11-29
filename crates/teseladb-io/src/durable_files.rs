@@ -5,6 +5,11 @@
 //! every write and read goes through a block-aligned buffer the disk keeps, and one of other
 //! bytes than whole blocks reads the blocks around it and writes them back whole.
 //!
+//! A sync of such a file has nothing to make durable unless the file was made or its size was
+//! changed since the last one, and then it is skipped, as the engine skips the sync of a file
+//! that writes through: on the measuring disk an `fdatasync` of a file with nothing to write
+//! still takes 0.07 ms, a third of the write of a group of the log's records (series s9 of 002).
+//!
 //! The handles of one disk ([`DurableDisk::another`]) share its table of open files, so a file
 //! one of them makes or opens is the others' too: the log's writer writes the records while
 //! another thread makes its next file ahead. A handle looks a file up in the shared table once
@@ -15,6 +20,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use teseladb_raftlog::{Disk, FileId, IoDone, IoErrno, IoOp};
@@ -42,6 +48,9 @@ struct Open {
     file: File,
     /// Whether it is open with `O_DIRECT`.
     direct: bool,
+    /// Whether it was made, or its size changed, since its last sync: what a write that ends
+    /// durable leaves for a sync to do.
+    resized: AtomicBool,
 }
 
 /// The open files of a disk, by identifier.
@@ -73,6 +82,8 @@ pub struct DurableDisk {
     /// Those this handle already looked up.
     own: Table,
     scratch: Scratch,
+    /// The syncs every handle of the disk asked the system for.
+    synced: Arc<AtomicU64>,
 }
 
 /// The first and one past the last byte of the whole blocks that hold `len` bytes at `offset`.
@@ -99,7 +110,15 @@ impl DurableDisk {
             shared: Arc::default(),
             own: Table::new(),
             scratch: Scratch::default(),
+            synced: Arc::default(),
         })
+    }
+
+    /// The syncs of a file the disk asked the system for: those of a file made or resized since
+    /// its last one.
+    #[must_use]
+    pub fn syncs(&self) -> u64 {
+        self.synced.load(Ordering::Relaxed)
     }
 
     /// Another handle of the same disk, for another thread: the files either opens are both's.
@@ -110,6 +129,7 @@ impl DurableDisk {
             shared: self.shared.clone(),
             own: Table::new(),
             scratch: Scratch::default(),
+            synced: self.synced.clone(),
         }
     }
 
@@ -133,17 +153,19 @@ impl DurableDisk {
         self.own.insert(id, open);
     }
 
-    /// Opens `full` writing through, direct if its file system takes it.
+    /// Opens `full` writing through, direct if its file system takes it. A file it makes has
+    /// its first sync to do.
     fn open_through(full: &Path, create: bool) -> io::Result<Open> {
+        let resized = AtomicBool::new(create);
         let with = |flags: i32| {
             let mut o = OpenOptions::new();
             o.read(true).write(true).create_new(create).custom_flags(flags);
             o.open(full)
         };
         match with(O_DSYNC | O_DIRECT) {
-            Ok(file) => Ok(Open { file, direct: true }),
+            Ok(file) => Ok(Open { file, direct: true, resized }),
             Err(e) if e.raw_os_error() == Some(EINVAL) => {
-                Ok(Open { file: with(O_DSYNC)?, direct: false })
+                Ok(Open { file: with(O_DSYNC)?, direct: false, resized })
             }
             Err(e) => Err(e),
         }
@@ -211,10 +233,24 @@ impl DurableDisk {
                 let f = self.file(*file)?;
                 return Ok(Some(Bytes::from_vec(self.read(&f, *offset, *len as usize)?)));
             }
-            // Each write ended durable; the sync covers what a change of size left to do.
-            IoOp::Sync { file, .. } => self.file(*file)?.file.sync_data().map_err(e)?,
+            // Each write ended durable: the sync is of what making the file or a change of its
+            // size left to do, and of nothing else.
+            IoOp::Sync { file, .. } => {
+                let f = self.file(*file)?;
+                if f.resized.swap(false, Ordering::AcqRel) {
+                    self.synced.fetch_add(1, Ordering::Relaxed);
+                    if let Err(err) = f.file.sync_data() {
+                        f.resized.store(true, Ordering::Release);
+                        return Err(errno(&err));
+                    }
+                }
+            }
             IoOp::SyncDir { path } => sync_dir(&self.root.join(path)).map_err(e)?,
-            IoOp::Truncate { file, len } => self.file(*file)?.file.set_len(*len).map_err(e)?,
+            IoOp::Truncate { file, len } => {
+                let f = self.file(*file)?;
+                f.resized.store(true, Ordering::Release);
+                f.file.set_len(*len).map_err(e)?;
+            }
             IoOp::Rename { from, to } => {
                 fs::rename(self.root.join(from), self.root.join(to)).map_err(e)?;
             }
@@ -329,6 +365,37 @@ mod tests {
         assert_eq!(read(&mut d, a, 4090, 100), [0, 0, 0, 0, b'a', b'b']);
         ok(&mut d, IoOp::Close { file: a });
         assert_eq!(d.read_all(Path::new("log/1")).unwrap().len(), 4096);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_sync_reaches_the_system_only_for_a_file_made_or_resized_since_its_last_one() {
+        let root = dir("syncs");
+        let mut d = DurableDisk::open(&root).unwrap();
+        let a = FileId(1);
+        let block = || Bytes::from_vec(vec![3; 4096]);
+        let sync = IoOp::Sync { file: a, batch: 0 };
+        ok(&mut d, IoOp::Create { file: a, path: "log/1".into(), prealloc: 2 * 4096 });
+        ok(&mut d, IoOp::WriteAt { file: a, offset: 0, data: block(), batch: 0 });
+        ok(&mut d, sync.clone());
+        assert_eq!(d.syncs(), 1, "the file was made");
+        // The writes of a group of records end durable: their syncs have nothing to do.
+        for at in [0, 4096, 0] {
+            ok(&mut d, IoOp::WriteAt { file: a, offset: at, data: block(), batch: 0 });
+            ok(&mut d, sync.clone());
+        }
+        assert_eq!(d.syncs(), 1);
+        ok(&mut d, IoOp::Truncate { file: a, len: 4096 });
+        let mut other = d.another();
+        ok(&mut other, sync.clone());
+        ok(&mut d, sync.clone());
+        assert_eq!((d.syncs(), other.syncs()), (2, 2), "one sync after the change of size");
+        // A file opened as it was has nothing to sync either.
+        ok(&mut d, IoOp::Close { file: a });
+        ok(&mut d, IoOp::Open { file: a, path: "log/1".into() });
+        ok(&mut d, IoOp::WriteAt { file: a, offset: 0, data: block(), batch: 0 });
+        ok(&mut d, sync);
+        assert_eq!(d.syncs(), 2);
         fs::remove_dir_all(&root).unwrap();
     }
 

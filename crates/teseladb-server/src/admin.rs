@@ -890,7 +890,7 @@ fn node_value(n: NodeId) -> Value {
 
 /// The syncs of the node's Raft log. The disk's own syncs are the engine's (`fsyncs` of its
 /// reactor, 023 FR-042).
-fn log_metrics(out: &mut String, log_syncs: u64) {
+fn log_metrics(out: &mut String, log_syncs: u64, thread_cpu_nanos: u64) {
     let name = "teseladb_raftlog_syncs_total";
     let _ = writeln!(
         out,
@@ -898,6 +898,13 @@ fn log_metrics(out: &mut String, log_syncs: u64) {
          waiting (012 FR-035)."
     );
     let _ = writeln!(out, "# TYPE {name} counter\n{name} {log_syncs}");
+    let name = "teseladb_raftlog_writer_thread_cpu_ms";
+    let _ = writeln!(
+        out,
+        "# HELP {name} CPU time the threads of the Raft log's writer used off the shards, in \
+         milliseconds: the reactors' steal time counts what of it they waited for (012 FR-041)."
+    );
+    let _ = writeln!(out, "# TYPE {name} counter\n{name} {}", thread_cpu_nanos / 1_000_000);
 }
 
 /// What the node's Raft log wrote (012 FR-035): its records and their bytes, the zeros after each
@@ -1126,7 +1133,11 @@ impl AdminBackend for NodeAdmin {
             &self.handle.sessions,
         ));
         txn_metrics(&mut out, &status.txn);
-        log_metrics(&mut out, teseladb_io::counters::log_syncs());
+        log_metrics(
+            &mut out,
+            teseladb_io::counters::log_syncs(),
+            teseladb_io::counters::log_thread_cpu_nanos(),
+        );
         log_write_metrics(&mut out, &teseladb_io::counters::log_stats());
         peer_metrics(&mut out, teseladb_io::counters::peer_links_failed());
         let outside = (
@@ -1999,8 +2010,9 @@ mod tests {
     #[test]
     fn the_log_metrics_give_the_syncs_of_the_raft_log() {
         let mut out = String::new();
-        log_metrics(&mut out, 5);
+        log_metrics(&mut out, 5, 7_900_000);
         assert!(out.lines().any(|l| l == "teseladb_raftlog_syncs_total 5"), "{out}");
+        assert!(out.lines().any(|l| l == "teseladb_raftlog_writer_thread_cpu_ms 7"), "{out}");
         assert!(out.lines().any(|l| l == "# TYPE teseladb_raftlog_syncs_total counter"), "{out}");
         assert!(!out.contains("teseladb_disk_"), "the disk's syncs are the engine's: {out}");
     }

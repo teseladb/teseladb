@@ -85,10 +85,30 @@ pub(super) fn start(
     Ok(Running { started, mail, stopped: stopped_rx })
 }
 
-/// Runs `work` on a thread of its own named `name`; `false`, with `work` dropped, if the system
-/// gave none.
+/// The CPU time the calling thread used, counted into the node's metrics as it grows.
+#[derive(Default)]
+struct CpuUsed {
+    counted: u64,
+}
+
+impl CpuUsed {
+    /// Counts what the thread used since the last call. A system that does not say counts
+    /// nothing.
+    fn count(&mut self) {
+        let used = teseladb_sys::host::thread_cpu_nanos().unwrap_or(self.counted);
+        crate::counters::record_log_thread_cpu(used.saturating_sub(self.counted));
+        self.counted = self.counted.max(used);
+    }
+}
+
+/// Runs `work` on a thread of its own named `name`, whose CPU time counts as the writer's;
+/// `false`, with `work` dropped, if the system gave none.
 fn aside(name: &str, work: impl FnOnce() + Send + 'static) -> bool {
-    thread::Builder::new().name(name.into()).spawn(work).is_ok()
+    let counted = move || {
+        work();
+        CpuUsed::default().count();
+    };
+    thread::Builder::new().name(name.into()).spawn(counted).is_ok()
 }
 
 /// Runs the operations of a file made ahead on `disk`, one after another on a thread of their
@@ -168,6 +188,7 @@ fn run(
     let mut woke_by_timer = false;
     // What the writer counted into the node's metrics so far.
     let mut published = state.stats();
+    let mut cpu = CpuUsed::default();
     loop {
         // The records written from here on carry the bound offered (D-172).
         state.offer_bound(bound.offered());
@@ -249,6 +270,7 @@ fn run(
         let now = state.stats();
         crate::counters::record_log_stats(&published, &now);
         published = now;
+        cpu.count();
         woke_by_timer = false;
         if worked {
             continue;
@@ -281,5 +303,6 @@ fn run(
     shared.syncs.store(state.syncs(), Ordering::Relaxed);
     bound.set_durable(state.durable_bound());
     crate::counters::record_log_stats(&published, &state.stats());
+    cpu.count();
     let _ = stopped.send(None);
 }

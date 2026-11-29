@@ -12,6 +12,7 @@ pub use teseladb_devlog::state::LogStats;
 struct Line(AtomicU64);
 
 static LOG_SYNCS: Line = Line(AtomicU64::new(0));
+static LOG_THREAD_CPU: Line = Line(AtomicU64::new(0));
 static PEER_LINKS_FAILED: Line = Line(AtomicU64::new(0));
 
 /// Counts an outbound link to another node that went down (012 FR-015): what was queued on it
@@ -33,6 +34,19 @@ pub(crate) fn record_log_sync() {
 /// The syncs of the Raft logs since the process started.
 pub fn log_syncs() -> u64 {
     LOG_SYNCS.0.load(Ordering::Relaxed)
+}
+
+/// Counts CPU time a thread of the log's writer used off the shards (012 FR-041): the writer on
+/// a thread of its own, and the threads that make its next file and read its copies.
+pub(crate) fn record_log_thread_cpu(nanos: u64) {
+    LOG_THREAD_CPU.0.fetch_add(nanos, Ordering::Relaxed);
+}
+
+/// The CPU time, in nanoseconds, the threads of the logs' writers used off the shards since the
+/// process started. On a node whose reactors have no CPU to spare it is time they waited for:
+/// their steal time counts it, though the node took it for its own work.
+pub fn log_thread_cpu_nanos() -> u64 {
+    LOG_THREAD_CPU.0.load(Ordering::Relaxed)
 }
 
 /// What the device logs wrote ([`LogStats`]), one counter per field in its order: only the

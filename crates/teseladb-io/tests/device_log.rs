@@ -136,6 +136,7 @@ mod cases {
         let dir =
             std::env::temp_dir().join(format!("teseladb-devlog-thread-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        let cpu_before = teseladb_io::counters::log_thread_cpu_nanos();
         let (log, ports) = start_on_thread(&dir, Arc::default());
         assert_eq!(log.recovered_files(), 0);
         assert!(log.writer_stack_room() >= 1 << 20);
@@ -146,6 +147,8 @@ mod cases {
             assert!(teseladb_stages::count(*stage) > was, "{stage:?}");
         }
         assert!(log.stop().is_none(), "files give nothing back");
+        // The CPU its threads used off the shards is counted for the node's metrics.
+        assert!(teseladb_io::counters::log_thread_cpu_nanos() > cpu_before);
         let mut files = teseladb_io::files::BlockingDisk::open(&dir).unwrap();
         let log_dir = PathBuf::from(teseladb_io::device_log::format::DIR);
         assert!(files.list(&log_dir).unwrap().len() > 1, "the log rolled its files");
