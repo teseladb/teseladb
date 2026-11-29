@@ -807,11 +807,17 @@ impl LoadBalancer {
     pub fn new() -> Self {
         LoadBalancer { _cpu_load: (0..Smp::count()).map(|_| Cell::new(0)).collect() }
     }
-    /// A connection placed on `cpu` was closed.
+    /// A connection placed on `cpu` was closed: what it counted for when it was placed
+    /// ([`NEW_CONNECTION_BYTES`]) goes with it, so that a connection that came and went does
+    /// not send the next one away from its shard.
     #[inline]
     pub fn closed_cpu(&self, cpu: ShardId) {
         let c = &self._cpu_load[cpu as usize];
         c.set(c.get() - 1);
+        if let Some(recent) = RECENT_BYTES.get(cpu as usize) {
+            let less = |v: u64| Some(v.saturating_sub(NEW_CONNECTION_BYTES));
+            let _ = recent.fetch_update(Ordering::Relaxed, Ordering::Relaxed, less);
+        }
     }
     /// The least loaded shard, which takes the new connection: the least busy by what its
     /// sockets received lately, then the one with the fewest connections ([`least_loaded`]).

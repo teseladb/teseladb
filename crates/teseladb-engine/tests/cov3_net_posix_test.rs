@@ -473,6 +473,15 @@ engine_test_case!(a_connection_is_placed_by_what_each_shard_received_lately, {
         lb.closed_cpu(0);
         assert_eq!(lb.next_cpu(), 0);
         forget_recent_activity();
+        // A connection that came and went leaves its shard as it found it: the next one is
+        // placed as if it had never been there.
+        let lb = LoadBalancer::default();
+        assert_eq!(lb.force_cpu(0), 0);
+        assert_eq!(lb.force_cpu(1), 1);
+        assert_eq!(lb.next_cpu(), 0);
+        lb.closed_cpu(0);
+        assert_eq!(lb.next_cpu(), 0, "its place is free again");
+        forget_recent_activity();
         // A burst of connections that have said nothing yet does not pile up on the one idle
         // shard: each counts for something from the moment it is placed.
         let shards = teseladb::engine::core::smp::Smp::count();
