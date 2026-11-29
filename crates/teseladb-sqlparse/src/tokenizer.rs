@@ -1159,56 +1159,6 @@ impl<'a> Tokenizer<'a> {
                     let word = self.tokenize_quoted_identifier(quote_start, chars)?;
                     Ok(Some(Token::make_word_owned(word, Some(quote_start))))
                 }
-                // Potentially nested delimited (quoted) identifier
-                quote_start
-                    if self.dialect.is_nested_delimited_identifier_start(quote_start)
-                        && self
-                            .dialect
-                            .peek_nested_delimited_identifier_quotes(chars.peekable.clone())
-                            .is_some() =>
-                {
-                    let Some((quote_start, nested_quote_start)) = self
-                        .dialect
-                        .peek_nested_delimited_identifier_quotes(chars.peekable.clone())
-                    else {
-                        return self.tokenizer_error(
-                            chars.location(),
-                            format!("Expected nested delimiter '{quote_start}' before EOF."),
-                        );
-                    };
-
-                    let Some(nested_quote_start) = nested_quote_start else {
-                        let word = self.tokenize_quoted_identifier(quote_start, chars)?;
-                        return Ok(Some(Token::make_word_owned(word, Some(quote_start))));
-                    };
-
-                    let mut word = vec![];
-                    let quote_end = Word::matching_end_quote(quote_start);
-                    let nested_quote_end = Word::matching_end_quote(nested_quote_start);
-                    let error_loc = chars.location();
-
-                    chars.next(); // skip the first delimiter
-                    peeking_take_while(chars, |ch| ch.is_whitespace());
-                    if chars.peek() != Some(&nested_quote_start) {
-                        return self.tokenizer_error(
-                            error_loc,
-                            format!("Expected nested delimiter '{nested_quote_start}' before EOF."),
-                        );
-                    }
-                    word.push(nested_quote_start.into());
-                    word.push(self.tokenize_quoted_identifier(nested_quote_end, chars)?);
-                    word.push(nested_quote_end.into());
-                    peeking_take_while(chars, |ch| ch.is_whitespace());
-                    if chars.peek() != Some(&quote_end) {
-                        return self.tokenizer_error(
-                            error_loc,
-                            format!("Expected close delimiter '{quote_end}' before EOF."),
-                        );
-                    }
-                    chars.next(); // skip close delimiter
-
-                    Ok(Some(Token::make_word_owned(word.concat(), Some(quote_start))))
-                }
                 // numbers and period
                 '0'..='9' | '.' => {
                     // special case where if ._ is encountered after a word then that word
@@ -1580,26 +1530,16 @@ impl<'a> Tokenizer<'a> {
         self.start_binop_opt(chars, prefix, Some(default))
     }
 
-    /// parse a custom binary operator
+    /// The operator that starts with `prefix`, or the error that none does.
     fn start_binop_opt(
         &self,
         chars: &mut State,
         prefix: &str,
         default: Option<Token>,
     ) -> Result<Option<Token>, TokenizerError> {
-        let mut custom = None;
-        while let Some(&ch) = chars.peek() {
-            if !self.dialect.is_custom_operator_part(ch) {
-                break;
-            }
-
-            custom.get_or_insert_with(|| prefix.to_string()).push(ch);
-            chars.next();
-        }
-        match (custom, default) {
-            (Some(custom), _) => Ok(Token::CustomBinaryOperator(custom).into()),
-            (None, Some(tok)) => Ok(Some(tok)),
-            (None, None) => self.tokenizer_error(
+        match default {
+            Some(tok) => Ok(Some(tok)),
+            None => self.tokenizer_error(
                 chars.location(),
                 format!("Expected a valid binary operator after '{prefix}'"),
             ),

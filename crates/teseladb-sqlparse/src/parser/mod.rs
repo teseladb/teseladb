@@ -51,9 +51,6 @@ macro_rules! parser_err {
     };
 }
 
-mod alter;
-mod merge;
-
 #[derive(PartialEq, Eq)]
 /// Indicates whether a parser element is optional or mandatory.
 pub enum IsOptional {
@@ -492,11 +489,6 @@ impl<'a> Parser<'a> {
     pub fn parse_statement(&mut self) -> Result<Statement, ParserError> {
         let _guard = self.recursion_counter.try_decrease()?;
 
-        // allow the dialect to override statement parsing
-        if let Some(statement) = self.dialect.parse_statement(self) {
-            return statement;
-        }
-
         let next_token = self.next_token();
         match &next_token.token {
             Token::Word(w) => match w.keyword {
@@ -845,11 +837,6 @@ impl<'a> Parser<'a> {
 
     /// Parse an expression prefix.
     pub fn parse_prefix(&mut self) -> Result<Expr, ParserError> {
-        // allow the dialect to override prefix parsing
-        if let Some(prefix) = self.dialect.parse_prefix(self) {
-            return prefix;
-        }
-
         // Memoize parse_prefix failures to break 2^N speculation when both
         // prefix arms fail at every level (e.g. `IF(current_time(...x`).
         // The per-arm cache in `parse_prefix_inner` complements this for
@@ -2505,11 +2492,6 @@ impl<'a> Parser<'a> {
 
     /// Parse an operator following an expression
     pub fn parse_infix(&mut self, expr: Expr, precedence: u8) -> Result<Expr, ParserError> {
-        // allow the dialect to override infix parsing
-        if let Some(infix) = self.dialect.parse_infix(self, &expr, precedence) {
-            return infix;
-        }
-
         self.advance_token();
         let tok = self.get_current_token();
         let tok_index = self.get_current_index();
@@ -2704,7 +2686,7 @@ impl<'a> Parser<'a> {
                     let negated = self.parse_keyword(Keyword::NOT);
                     let regexp = self.parse_keyword(Keyword::REGEXP);
                     let rlike = self.parse_keyword(Keyword::RLIKE);
-                    let null = { self.parse_keyword(Keyword::NULL) };
+                    let null = self.parse_keyword(Keyword::NULL);
                     if regexp || rlike {
                         Ok(Expr::RLike {
                             negated,
@@ -4553,7 +4535,7 @@ impl<'a> Parser<'a> {
         match self.parse_optional_alias_inner(None, validator)? {
             Some(name) => {
                 let columns = self.parse_table_alias_column_defs()?;
-                let at = { None };
+                let at = None;
                 Ok(Some(TableAlias { explicit, name, columns, at }))
             }
             None => Ok(None),
@@ -4678,7 +4660,7 @@ impl<'a> Parser<'a> {
         if self.parse_keywords(&[Keyword::ORDER, Keyword::BY]) {
             let order_by = {
                 let exprs = self.parse_comma_separated(Parser::parse_order_by_expr)?;
-                let interpolate = { self.parse_interpolations()? };
+                let interpolate = self.parse_interpolations()?;
                 OrderBy { kind: OrderByKind::Expressions(exprs), interpolate }
             };
             Ok(Some(order_by))
@@ -4762,16 +4744,7 @@ impl<'a> Parser<'a> {
                     }));
                 } else {
                     let ident = self.parse_identifier()?;
-                    let part =
-                        if self.dialect.is_identifier_generating_function_name(&ident, &parts) {
-                            self.expect_token(&Token::LParen)?;
-                            let args: Vec<FunctionArg> = self
-                                .parse_comma_separated0(Self::parse_function_args, Token::RParen)?;
-                            self.expect_token(&Token::RParen)?;
-                            ObjectNamePart::Function(ObjectNamePartFunction { name: ident, args })
-                        } else {
-                            ObjectNamePart::Identifier(ident)
-                        };
+                    let part = { ObjectNamePart::Identifier(ident) };
                     parts.push(part);
                 }
 
@@ -5237,7 +5210,7 @@ impl<'a> Parser<'a> {
                 None
             };
 
-            let pipe_operators = { self.parse_pipe_operators()? };
+            let pipe_operators = self.parse_pipe_operators()?;
 
             Ok(Query {
                 with,
@@ -5769,7 +5742,7 @@ impl<'a> Parser<'a> {
         let select_token = self.expect_keyword(Keyword::SELECT)?;
         let optimizer_hints = self.maybe_parse_optimizer_hints()?;
 
-        let (select_modifiers, distinct_select_modifier) = { (None, None) };
+        let (select_modifiers, distinct_select_modifier) = (None, None);
 
         let mut top = None;
 
@@ -5786,7 +5759,7 @@ impl<'a> Parser<'a> {
         let projection =
             if self.peek_keyword(Keyword::FROM) { vec![] } else { self.parse_projection()? };
 
-        let exclude = { None };
+        let exclude = None;
 
         let into =
             if self.parse_keyword(Keyword::INTO) { Some(self.parse_select_into()?) } else { None };
@@ -6758,7 +6731,7 @@ impl<'a> Parser<'a> {
             let alias = self.maybe_parse_table_alias()?;
 
             // Table hints:
-            let index_hints = { vec![] };
+            let index_hints = vec![];
 
             // Table hints:
             let mut with_hints = vec![];
@@ -7722,10 +7695,6 @@ impl<'a> Parser<'a> {
 
     /// Parse a comma-delimited list of projections after SELECT
     pub fn parse_select_item(&mut self) -> Result<SelectItem, ParserError> {
-        let prefix = self
-            .parse_one_of_keywords(self.dialect.get_reserved_keywords_for_select_item_operator())
-            .map(|keyword| Ident::new(format!("{keyword:?}")));
-
         match self.parse_wildcard_expr()? {
             Expr::QualifiedWildcard(prefix, token) => Ok(SelectItem::QualifiedWildcard(
                 SelectItemQualifiedWildcardKind::ObjectName(prefix),
@@ -7747,13 +7716,11 @@ impl<'a> Parser<'a> {
                 self.expect_token(&Token::LParen)?;
                 let aliases = self.parse_comma_separated(|p| p.parse_identifier())?;
                 self.expect_token(&Token::RParen)?;
-                Ok(SelectItem::ExprWithAliases { expr: maybe_prefixed_expr(expr, prefix), aliases })
+                Ok(SelectItem::ExprWithAliases { expr, aliases })
             }
             expr => self.maybe_parse_select_item_alias().map(|alias| match alias {
-                Some(alias) => {
-                    SelectItem::ExprWithAlias { expr: maybe_prefixed_expr(expr, prefix), alias }
-                }
-                None => SelectItem::UnnamedExpr(maybe_prefixed_expr(expr, prefix)),
+                Some(alias) => SelectItem::ExprWithAlias { expr, alias },
+                None => SelectItem::UnnamedExpr(expr),
             }),
         }
     }
@@ -7765,14 +7732,14 @@ impl<'a> Parser<'a> {
         &mut self,
         wildcard_token: TokenWithSpan,
     ) -> Result<WildcardAdditionalOptions, ParserError> {
-        let opt_ilike = { self.parse_optional_select_item_ilike()? };
+        let opt_ilike = self.parse_optional_select_item_ilike()?;
         let opt_exclude =
             if opt_ilike.is_none() { self.parse_optional_select_item_exclude()? } else { None };
-        let opt_except = { self.parse_optional_select_item_except()? };
-        let opt_replace = { self.parse_optional_select_item_replace()? };
-        let opt_rename = { self.parse_optional_select_item_rename()? };
+        let opt_except = self.parse_optional_select_item_except()?;
+        let opt_replace = self.parse_optional_select_item_replace()?;
+        let opt_rename = self.parse_optional_select_item_rename()?;
 
-        let opt_alias = { None };
+        let opt_alias = None;
 
         Ok(WildcardAdditionalOptions {
             wildcard_token: wildcard_token.into(),
@@ -8201,7 +8168,7 @@ impl<'a> Parser<'a> {
 
     /// Parse an 'END' statement
     pub fn parse_end(&mut self) -> Result<Statement, ParserError> {
-        let modifier = { None };
+        let modifier = None;
         Ok(Statement::Commit { chain: self.parse_commit_rollback_chain()?, end: true, modifier })
     }
 
@@ -8477,10 +8444,6 @@ impl<'a> Parser<'a> {
         let obj = self.parse_object_name()?;
         Ok(ResetStatement { reset: Reset::ConfigurationParameter(obj) })
     }
-}
-
-fn maybe_prefixed_expr(expr: Expr, prefix: Option<Ident>) -> Expr {
-    if let Some(prefix) = prefix { Expr::Prefixed { prefix, value: Box::new(expr) } } else { expr }
 }
 
 impl Word {

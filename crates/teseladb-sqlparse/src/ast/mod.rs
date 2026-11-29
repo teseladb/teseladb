@@ -74,9 +74,7 @@ pub use visitor::*;
 pub use self::data_type::GeometricTypeKind;
 
 mod data_type;
-mod dcl;
 mod ddl;
-mod dml;
 /// Helper modules for building and manipulating AST nodes.
 pub mod helpers;
 pub mod table_constraints;
@@ -89,7 +87,6 @@ mod spans;
 pub use spans::Spanned;
 
 pub mod comments;
-mod trigger;
 mod value;
 
 mod visitor;
@@ -2744,30 +2741,6 @@ impl Display for BeginTransactionKind {
             BeginTransactionKind::Tran => write!(f, "TRAN"),
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
-/// The kind of principal receiving privileges.
-#[derive(Visit, VisitMut)]
-pub enum GranteesType {
-    /// A role principal.
-    Role,
-    /// A share principal.
-    Share,
-    /// A user principal.
-    User,
-    /// A group principal.
-    Group,
-    /// The public principal.
-    Public,
-    /// A database role principal.
-    DatabaseRole,
-    /// An application principal.
-    Application,
-    /// An application role principal.
-    ApplicationRole,
-    /// No specific principal (e.g. `NONE`).
-    None,
 }
 
 /// SQL assignment `foo = expr` as used in SQLUpdate

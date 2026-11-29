@@ -19,10 +19,6 @@
 //!
 //! Each function says whether the analyser accepts a piece of syntax, or how it reads one.
 
-use core::iter::Peekable;
-use core::str::Chars;
-
-use crate::ast::{ColumnOption, Expr, GranteesType, Ident, ObjectNamePart, Statement};
 pub use crate::keywords;
 use crate::keywords::Keyword;
 use crate::parser::{Parser, ParserError};
@@ -37,40 +33,6 @@ impl Dialect {
     /// in `Word::matching_end_quote` here
     pub fn is_delimited_identifier_start(&self, ch: char) -> bool {
         ch == '"' || ch == '`'
-    }
-
-    /// Determine if a character starts a potential nested quoted identifier.
-    /// ```sql
-    /// SELECT 1 AS foo;
-    /// SELECT 1 AS "foo";
-    /// SELECT 1 AS [foo];
-    /// SELECT 1 AS ["foo"];
-    /// ```
-    pub fn is_nested_delimited_identifier_start(&self, _ch: char) -> bool {
-        false
-    }
-
-    /// Only applicable whenever [`Self::is_nested_delimited_identifier_start`] returns true
-    /// If the next sequence of tokens potentially represent a nested identifier, then this method
-    /// returns a tuple containing the outer quote style, and if present, the inner (nested) quote style.
-    ///
-    /// Example:
-    /// ```text
-    /// `["foo"]` => Some(`[`, Some(`"`))
-    /// `[foo]` => Some(`[`, None)
-    /// `[0]` => None
-    /// `"foo"` => None
-    /// ```
-    pub fn peek_nested_delimited_identifier_quotes(
-        &self,
-        mut _chars: Peekable<Chars<'_>>,
-    ) -> Option<(char, Option<char>)> {
-        None
-    }
-
-    /// Return the character used to quote identifiers.
-    pub fn identifier_quote_style(&self, _identifier: &str) -> Option<char> {
-        None
     }
 
     /// Determine if a character is a valid start character for an unquoted identifier
@@ -88,42 +50,6 @@ impl Dialect {
             || ch == '_'
     }
 
-    /// Most dialects do not have custom operators. Override this method to provide custom operators.
-    pub fn is_custom_operator_part(&self, _ch: char) -> bool {
-        false
-    }
-
-    /// Dialect-specific prefix parser override
-    pub fn parse_prefix(&self, _parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
-        // return None to fall back to the default behavior
-        None
-    }
-
-    /// Dialect-specific infix parser override
-    ///
-    /// This method is called to parse the next infix expression.
-    ///
-    /// If `None` is returned, falls back to the default behavior.
-    pub fn parse_infix(
-        &self,
-        _parser: &mut Parser,
-        _expr: &Expr,
-        _precedence: u8,
-    ) -> Option<Result<Expr, ParserError>> {
-        // return None to fall back to the default behavior
-        None
-    }
-
-    /// Dialect-specific precedence override
-    ///
-    /// This method is called to get the precedence of the next token.
-    ///
-    /// If `None` is returned, falls back to the default behavior.
-    pub fn get_next_precedence(&self, _parser: &Parser) -> Option<Result<u8, ParserError>> {
-        // return None to fall back to the default behavior
-        None
-    }
-
     /// Get the precedence of the next token, looking at the full token stream.
     ///
     /// A higher number => higher precedence
@@ -134,9 +60,6 @@ impl Dialect {
     /// The default implementation is used for many dialects, but can be
     /// overridden to provide dialect-specific behavior.
     pub fn get_next_precedence_default(&self, parser: &Parser) -> Result<u8, ParserError> {
-        if let Some(precedence) = self.get_next_precedence(parser) {
-            return precedence;
-        }
         macro_rules! p {
             ($precedence:ident) => {
                 self.prec_value(Precedence::$precedence)
@@ -265,29 +188,6 @@ impl Dialect {
         }
     }
 
-    /// Dialect-specific statement parser override
-    ///
-    /// This method is called to parse the next statement.
-    ///
-    /// If `None` is returned, falls back to the default behavior.
-    pub fn parse_statement(&self, _parser: &mut Parser) -> Option<Result<Statement, ParserError>> {
-        // return None to fall back to the default behavior
-        None
-    }
-
-    /// Dialect-specific column option parser override
-    ///
-    /// This method is called to parse the next column option.
-    ///
-    /// If `None` is returned, falls back to the default behavior.
-    pub fn parse_column_option(
-        &self,
-        _parser: &mut Parser,
-    ) -> Result<Option<Result<Option<ColumnOption>, ParserError>>, ParserError> {
-        // return None to fall back to the default behavior
-        Ok(None)
-    }
-
     /// Decide the lexical Precedence of operators.
     ///
     /// Uses (APPROXIMATELY) as a reference
@@ -329,17 +229,6 @@ impl Dialect {
         keywords::RESERVED_FOR_IDENTIFIER.contains(&kw)
     }
 
-    /// Returns reserved keywords that may prefix a select item expression
-    /// e.g. `SELECT CONNECT_BY_ROOT name FROM Tbl2`
-    pub fn get_reserved_keywords_for_select_item_operator(&self) -> &[Keyword] {
-        &[]
-    }
-
-    /// Returns grantee types that should be treated as identifiers
-    pub fn get_reserved_grantees_types(&self) -> &[GranteesType] {
-        &[]
-    }
-
     /// Returns true if the specified keyword should be parsed as a column identifier.
     /// See [keywords::RESERVED_FOR_COLUMN_ALIAS]
     pub fn is_column_alias(&self, kw: &Keyword, _parser: &mut Parser) -> bool {
@@ -370,23 +259,6 @@ impl Dialect {
     /// to enable looking ahead if needed.
     pub fn is_table_factor_alias(&self, explicit: bool, kw: &Keyword, parser: &mut Parser) -> bool {
         explicit || self.is_table_alias(kw, parser)
-    }
-
-    /// Returns true if this dialect requires a whitespace character after `--` to start a single line comment.
-    ///
-    /// UPDATE account SET balance=balance--1
-    //       WHERE account_id=5752             ^^^ will be interpreted as two minus signs instead of a comment
-    /// Returns true if the dialect considers the specified ident as a function
-    /// that returns an identifier. Typically used to generate identifiers
-    /// programmatically.
-    ///
-    /// -
-    pub fn is_identifier_generating_function_name(
-        &self,
-        _ident: &Ident,
-        _name_parts: &[ObjectNamePart],
-    ) -> bool {
-        false
     }
 }
 
