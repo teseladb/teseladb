@@ -1461,6 +1461,7 @@ impl Scan {
                     pos,
                     ahead: Readahead::default(),
                     level0,
+                    spare: Vec::new(),
                 });
                 asleep.push(None);
                 let at = cursors.len() - 1;

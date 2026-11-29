@@ -140,7 +140,18 @@ pub(crate) enum Cursor {
         /// Whether the file is of level 0, for the scans' counts of where their entries came
         /// from.
         level0: bool,
+        /// The bytes of the key of the block cursor it left, for the cursor of the next block
+        /// it opens (009 FR-024).
+        spare: Vec<u8>,
     },
+}
+
+/// Leaves `pos` for `next`, keeping in `spare` the bytes of the key of the block cursor `pos`
+/// stood at, if it stood at one.
+fn leave(pos: &mut Pos, spare: &mut Vec<u8>, next: Pos) {
+    if let Pos::Ready(_, c) = std::mem::replace(pos, next) {
+        *spare = c.into_key();
+    }
 }
 
 /// Disk reads a file's cursor makes in order before it reads ahead (FR-044).
@@ -199,7 +210,7 @@ impl Cursor {
                 m.mem.place(&target, &mut m.place);
                 m.settle();
             }
-            Cursor::Table { pos, .. } => *pos = Pos::Seek(target),
+            Cursor::Table { pos, spare, .. } => leave(pos, spare, Pos::Seek(target)),
         }
     }
 
@@ -210,13 +221,14 @@ impl Cursor {
                 m.mem.step(&mut m.place);
                 m.settle();
             }
-            Cursor::Table { table, pos, .. } => {
+            Cursor::Table { table, pos, spare, .. } => {
                 let Pos::Ready(i, c) = pos else {
                     unreachable!("only a cursor at an entry advances")
                 };
                 c.advance().map_err(|_| corrupt(table, *i))?;
                 if !c.valid() {
-                    *pos = Pos::Block(*i + 1);
+                    let next = *i + 1;
+                    leave(pos, spare, Pos::Block(next));
                 }
             }
         }
@@ -287,7 +299,7 @@ impl Cursor {
             m.settle();
             return Ok(());
         }
-        let Cursor::Table { table, pos, .. } = self else {
+        let Cursor::Table { table, pos, spare, .. } = self else {
             unreachable!("a memtable's cursor returned above")
         };
         let Pos::Ready(i, c) = pos else {
@@ -300,10 +312,11 @@ impl Cursor {
                 let next = i + 1;
                 let alone =
                     next < table.blocks() && entry::logical(table.last_key(next)) == logical;
-                *pos = match alone {
+                let to = match alone {
                     true => Pos::Seek(entry::after_all_versions(logical)),
                     false => Pos::Block(next),
                 };
+                leave(pos, spare, to);
                 return Ok(());
             }
             if !another_version(c, logical) {
@@ -313,13 +326,13 @@ impl Cursor {
         let target = entry::after_all_versions(logical);
         if entry::compare(table.last_key(i), &target).is_lt() {
             // What is left of the block is this key's.
-            *pos = Pos::Seek(target);
+            leave(pos, spare, Pos::Seek(target));
             return Ok(());
         }
         c.seek_forward(&target, entry::compare).map_err(|_| corrupt(table, i))?;
         if !c.valid() {
             // The index named a last key the block does not hold: the next block has it.
-            *pos = Pos::Block(i + 1);
+            leave(pos, spare, Pos::Block(i + 1));
         }
         Ok(())
     }
@@ -339,7 +352,7 @@ impl Cursor {
         choose: &mut dyn FnMut(&Table, usize, Option<&[u8]>) -> Choice,
         fits: &dyn Fn(&Bytes) -> Option<usize>,
     ) -> Result<Option<ReadToken>, LsmError> {
-        let Cursor::Table { table, pos, ahead, .. } = self else {
+        let Cursor::Table { table, pos, ahead, spare, .. } = self else {
             return Ok(None);
         };
         loop {
@@ -369,9 +382,16 @@ impl Cursor {
                         Fetch::Ready(b) => b,
                         Fetch::Wait(t) => return Ok(Some(t)),
                     };
-                    let c = BlockCursor::seek(block, target, entry::compare)
+                    let key = std::mem::take(spare);
+                    let c = BlockCursor::seek_with(block, target, entry::compare, key)
                         .map_err(|_| corrupt(table, i))?;
-                    *pos = if c.valid() { Pos::Ready(i, c) } else { Pos::Block(i + 1) };
+                    *pos = match c.valid() {
+                        true => Pos::Ready(i, c),
+                        false => {
+                            *spare = c.into_key();
+                            Pos::Block(i + 1)
+                        }
+                    };
                 }
                 Pos::Block(i) => {
                     let i = *i;
@@ -398,8 +418,15 @@ impl Cursor {
                         Fetch::Ready(b) => b,
                         Fetch::Wait(t) => return Ok(Some(t)),
                     };
-                    let c = BlockCursor::first(block).map_err(|_| corrupt(table, i))?;
-                    *pos = if c.valid() { Pos::Ready(i, c) } else { Pos::Block(i + 1) };
+                    let key = std::mem::take(spare);
+                    let c = BlockCursor::first_with(block, key).map_err(|_| corrupt(table, i))?;
+                    *pos = match c.valid() {
+                        true => Pos::Ready(i, c),
+                        false => {
+                            *spare = c.into_key();
+                            Pos::Block(i + 1)
+                        }
+                    };
                 }
             }
         }

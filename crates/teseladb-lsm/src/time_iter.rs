@@ -110,6 +110,7 @@ impl TimeScan {
                 pos,
                 ahead: Readahead::default(),
                 level0: false,
+                spare: Vec::new(),
             });
         }
         cursors

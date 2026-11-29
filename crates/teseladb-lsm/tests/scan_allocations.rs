@@ -144,6 +144,34 @@ fn a_scan_over_cached_blocks_allocates_at_most_once_per_version() {
     assert!(per <= 1.1, "{made} allocations for {items} versions");
 }
 
+/// A file's cursor gives the cursor of the block it opens the bytes of the key of the one it
+/// leaves (009 FR-024): each block's cursor allocated its own, one allocation every dozen
+/// entries of a scan.
+#[test]
+fn a_file_s_cursor_gives_the_bytes_of_the_key_of_the_block_it_leaves_to_the_next_one() {
+    let cfg = LsmConfig { cache_bytes: 4 << 20, ..small() };
+    let mut disk = MemDisk::new();
+    let mut lsm = open(&cfg, &mut disk);
+    for i in 0..KEYS {
+        let fill = u8::try_from(i % 251).expect("a byte");
+        let mut value = vec![fill; 150 + (i % 200) as usize];
+        value[0] = 2;
+        lsm.put(GroupId(1), u64::from(i) + 1, &key(i), ts(10, 0), &value).unwrap();
+    }
+    lsm.flush();
+    lsm.run_io(&mut disk, Nanos::ZERO);
+    let first = counted_scan(&mut lsm, &mut disk, ts(20, 0));
+    // The blocks of the file, by what a scan of them all takes from the cache.
+    let blocks = lsm.metrics().cache_hits_total;
+    counted_scan(&mut lsm, &mut disk, ts(20, 0));
+    let blocks = lsm.metrics().cache_hits_total - blocks;
+    assert!(blocks > 100, "{blocks} blocks read");
+    let (items, _, made) = counted(&mut lsm, &mut disk, ts(20, 0), true);
+    assert_eq!(items, first.0);
+    println!("{made} allocations over {blocks} blocks with the keys handed back");
+    assert!(made * 4 < blocks, "{made} allocations over {blocks} blocks");
+}
+
 #[test]
 fn a_scan_copies_its_next_key_into_the_bytes_of_one_handed_back() {
     let cfg = LsmConfig { cache_bytes: 4 << 20, ..small() };
