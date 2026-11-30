@@ -28,6 +28,7 @@ use teseladb_columns::row::{RowConverter, SortField};
 use teseladb_sqlplan::common::config::ConfigOptions;
 use teseladb_sqlplan::common::format::DEFAULT_CAST_OPTIONS;
 use teseladb_sqlplan::common::{Result, ScalarValue, SqlError};
+use teseladb_sqlplan::expr::type_coercion::functions::fields_with_udf;
 use teseladb_sqlplan::expr::{AggregateUDF, Operator, ScalarUDF};
 use teseladb_sqlplan::expr_common::signature::Volatility;
 
@@ -378,6 +379,34 @@ fn target_of(args: &[ExprSpec]) -> Result<FieldRef> {
     Ok(Rc::new(Field::new(name, parse_type(data_type)?, *nullable)))
 }
 
+/// Checks that `args` have the very types `function` takes: the coordinator's planner cast every argument to them,
+/// so an expression from another node whose arguments the signature takes only after a cast is not one the planner
+/// gave, and a function's kernel may assume the types its signature names. `ScalarFunctionExpr::try_new` checks only
+/// that the signature accepts them, casts included.
+fn exact_arguments(
+    function: &ScalarUDF,
+    args: &[Rc<dyn PhysicalExpr>],
+    schema: &Schema,
+) -> Result<()> {
+    let fields = args.iter().map(|arg| arg.return_field(schema)).collect::<Result<Vec<_>>>()?;
+    let taken = fields_with_udf(&fields, function)?;
+    let exact = fields.len() == taken.len()
+        && fields.iter().zip(&taken).all(|(given, taken)| given.data_type() == taken.data_type());
+    if exact {
+        Ok(())
+    } else {
+        Err(bad(format!("{} with arguments of types it takes only after a cast", function.name())))
+    }
+}
+
+/// Checks that the operand of `$not` is a boolean (or a null literal).
+fn boolean_operand(arg: &Rc<dyn PhysicalExpr>, schema: &Schema) -> Result<()> {
+    match arg.data_type(schema)? {
+        DataType::Boolean | DataType::Null => Ok(()),
+        other => Err(bad(format!("$not of a {other}"))),
+    }
+}
+
 /// The physical expression of `spec` over `schema`, the columns the fragment reads, with the functions `functions`
 /// configured by `config` (the statement's zone).
 ///
@@ -406,12 +435,10 @@ pub fn physical_of(
         let function = functions.get(name).ok_or_else(|| {
             error::not_supported(format!("the function {name} of a fragment is not known here"))
         })?;
-        let expr = ScalarFunctionExpr::try_new(
-            Rc::clone(function),
-            each(args)?,
-            schema,
-            Rc::clone(config),
-        )?;
+        let args = each(args)?;
+        exact_arguments(function, &args, schema)?;
+        let expr =
+            ScalarFunctionExpr::try_new(Rc::clone(function), args, schema, Rc::clone(config))?;
         return Ok(Rc::new(expr));
     }
     let one = |count: usize| -> Result<Rc<dyn PhysicalExpr>> {
@@ -419,7 +446,11 @@ pub fn physical_of(
         lower(&args[0])
     };
     match name {
-        NOT => not(one(1)?),
+        NOT => {
+            let arg = one(1)?;
+            boolean_operand(&arg, schema)?;
+            not(arg)
+        }
         NEGATIVE => negative(one(1)?, schema),
         IS_NULL => is_null(one(1)?),
         IS_NOT_NULL => is_not_null(one(1)?),
@@ -450,6 +481,9 @@ pub fn physical_of(
             let Literal::Int64(flags) = literal_of(flags, "form of a case")? else {
                 return Err(bad("a case whose form is not a number"));
             };
+            if flags & !(CASE_HAS_BASE | CASE_HAS_ELSE) != 0 {
+                return Err(bad(format!("a case of form {flags}")));
+            }
             let mut rest = each(rest)?.into_iter();
             let base = if flags & CASE_HAS_BASE != 0 { rest.next() } else { None };
             let mut rest: Vec<_> = rest.collect();
@@ -471,7 +505,11 @@ pub fn physical_of(
                     ))
                 })?;
             arity(name, args, 2)?;
-            binary(lower(&args[0])?, *operator, lower(&args[1])?, schema)
+            let expr = binary(lower(&args[0])?, *operator, lower(&args[1])?, schema)?;
+            // `binary` builds without a look at the operands: the type of the result says whether the operator
+            // takes them, before any row is evaluated.
+            expr.data_type(schema)?;
+            Ok(expr)
         }
     }
 }

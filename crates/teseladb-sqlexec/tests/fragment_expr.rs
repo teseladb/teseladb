@@ -256,3 +256,52 @@ fn a_specification_with_an_unknown_function_or_column_gives_an_error() {
     };
     assert!(physical_of(&cast, &schema, &functions, &config).is_err());
 }
+
+#[test]
+fn an_expression_from_another_node_with_operands_of_types_its_operator_does_not_take_is_refused() {
+    use teseladb_columns::datatypes::{DataType, Field};
+    use teseladb_sqlexec::fragment::Literal;
+    let schema: SchemaRef = Rc::new(Schema::new(vec![
+        Field::new("n", DataType::Int64, false),
+        Field::new("s", DataType::Utf8, false),
+        Field::new("b", DataType::Boolean, false),
+    ]));
+    let functions = node_functions();
+    let config = Rc::new(ConfigOptions::default());
+    let column = |name: &str| ExprSpec::Column(name.into());
+    let call = |name: &str, args: Vec<ExprSpec>| ExprSpec::Call { name: name.into(), args };
+    let lowers = |spec: &ExprSpec| physical_of(spec, &schema, &functions, &config);
+    // What the planner gives lowers.
+    for good in [
+        call("$+", vec![column("n"), column("n")]),
+        call("$AND", vec![column("b"), column("b")]),
+        call("$not", vec![column("b")]),
+        call("upper", vec![column("s")]),
+        call(
+            "sqrt",
+            vec![call(
+                "$cast",
+                vec![
+                    column("n"),
+                    ExprSpec::Literal(Literal::Utf8("Float64".into())),
+                    ExprSpec::Literal(Literal::Boolean(false)),
+                    ExprSpec::Literal(Literal::Utf8("n".into())),
+                ],
+            )],
+        ),
+    ] {
+        lowers(&good).unwrap_or_else(|e| panic!("{good:?}: {e}"));
+    }
+    // Before, these were built and only their evaluation, row by row, met the types: a kernel that assumes the types
+    // its signature names could fault on them.
+    for bad in [
+        // A function whose signature takes the integer only after a cast the planner always adds.
+        call("sqrt", vec![column("n")]),
+        call("$+", vec![column("n"), column("s")]),
+        call("$AND", vec![column("n"), column("n")]),
+        call("$not", vec![column("n")]),
+        call("$case", vec![ExprSpec::Literal(Literal::Int64(4)), column("b"), column("n")]),
+    ] {
+        assert!(lowers(&bad).is_err(), "{bad:?} lowered");
+    }
+}
