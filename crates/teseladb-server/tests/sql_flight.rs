@@ -374,12 +374,12 @@ fn handshake_with_a_user_and_password_answers_a_token_of_the_connection() {
     let node = secured_node();
     let mut h2 = H2::connect(node.flight_addrs()[0]);
     let hello = Handshake { protocol_version: 0, payload: Vec::new() }.encode();
-    let wrong =
-        h2.call("Handshake", &[hello.clone()], &[("authorization", &basic("root", "nope"))]);
+    let hellos = std::slice::from_ref(&hello);
+    let wrong = h2.call("Handshake", hellos, &[("authorization", &basic("root", "nope"))]);
     assert_eq!(wrong.status, Code::Unauthenticated as i32, "{wrong:?}");
-    let none = h2.call("Handshake", &[hello.clone()], &[]);
+    let none = h2.call("Handshake", hellos, &[]);
     assert_eq!(none.status, Code::Unauthenticated as i32, "{none:?}");
-    let shaken = h2.call("Handshake", &[hello], &[("authorization", &basic("root", "root-pw-31"))]);
+    let shaken = h2.call("Handshake", hellos, &[("authorization", &basic("root", "root-pw-31"))]);
     assert_eq!(shaken.status, 0, "{shaken:?}");
     let bearer = shaken.header("authorization").expect("a token in the metadata").to_owned();
     let token = bearer.strip_prefix("Bearer ").expect("a bearer token");
