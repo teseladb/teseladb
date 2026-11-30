@@ -18,8 +18,8 @@ use crate::common::cse::{CSE, CSEController, FoundCommonNodes};
 use crate::common::tree_node::{Transformed, TreeNode};
 use crate::common::{Column, DFSchema, DFSchemaRef, Result, qualified_name};
 use crate::expr::expr::{
-    AggregateFunction, AggregateFunctionParams, Alias, HigherOrderFunction, ScalarFunction,
-    WindowFunction, WindowFunctionParams,
+    AggregateFunction, AggregateFunctionParams, Alias, ScalarFunction, WindowFunction,
+    WindowFunctionParams,
 };
 use crate::expr::logical_plan::{Aggregate, Filter, LogicalPlan, Projection, Sort, Window};
 use crate::expr::{BinaryExpr, Case, Expr, ExpressionPlacement, Operator, SortExpr, col};
@@ -553,13 +553,10 @@ impl CSEController for ExprCSEController<'_> {
 
     fn conditional_children(node: &Expr) -> Option<(Vec<&Expr>, Vec<&Expr>)> {
         match node {
-            // In case of `ScalarFunction`s and `HigherOrderFunction`s we don't know which children are surely
+            // In case of `ScalarFunction`s we don't know which children are surely
             // executed so start visiting all children conditionally and stop the
             // recursion with `TreeNodeRecursion::Jump`.
             Expr::ScalarFunction(ScalarFunction { func, args }) => func.conditional_arguments(args),
-            Expr::HigherOrderFunction(HigherOrderFunction { func, args }) => {
-                func.conditional_arguments(args)
-            }
 
             // In case of `And` and `Or` the first child is surely executed, but we
             // account subexpressions as conditional in the second.
@@ -637,7 +634,7 @@ impl CSEController for ExprCSEController<'_> {
     }
 
     fn is_valid(node: &Expr) -> bool {
-        !node.is_volatile_node() && !matches!(node, Expr::Lambda(_) | Expr::LambdaVariable(_))
+        !node.is_volatile_node()
     }
 
     fn is_ignored(&self, node: &Expr) -> bool {
@@ -667,8 +664,6 @@ impl CSEController for ExprCSEController<'_> {
                 | Expr::ScalarVariable(..)
                 | Expr::Alias(..)
                 | Expr::Wildcard { .. }
-                | Expr::Lambda(_)
-                | Expr::LambdaVariable(_)
                 | Expr::WindowFunction(..)
         );
 

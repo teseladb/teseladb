@@ -16,7 +16,7 @@ use teseladb_sqlplan::common::config::ConfigOptions;
 use teseladb_sqlplan::common::{Result as PlanResult, SqlError, TableReference};
 use teseladb_sqlplan::expr::logical_plan::builder::table_source;
 use teseladb_sqlplan::expr::planner::{ContextProvider, ExprPlanner};
-use teseladb_sqlplan::expr::{AggregateUDF, HigherOrderUDF, ScalarUDF, TableSource, WindowUDF};
+use teseladb_sqlplan::expr::{AggregateUDF, ScalarUDF, TableSource, WindowUDF};
 
 use crate::schema::{SchemaError, Source, SqlSchema};
 use crate::types::DATE_ZONE;
@@ -328,10 +328,6 @@ impl ContextProvider for StatementCatalog {
         self.statement_functions.get(name).or_else(|| self.functions.scalars.get(name)).cloned()
     }
 
-    fn get_higher_order_meta(&self, _name: &str) -> Option<Rc<HigherOrderUDF>> {
-        None
-    }
-
     fn get_aggregate_meta(&self, name: &str) -> Option<Rc<AggregateUDF>> {
         self.functions.aggregates.get(name).cloned()
     }
@@ -352,10 +348,6 @@ impl ContextProvider for StatementCatalog {
         let mut names: Vec<String> = self.functions.scalars.keys().cloned().collect();
         names.extend(self.statement_functions.keys().cloned());
         names
-    }
-
-    fn higher_order_function_names(&self) -> Vec<String> {
-        Vec::new()
     }
 
     fn udaf_names(&self) -> Vec<String> {

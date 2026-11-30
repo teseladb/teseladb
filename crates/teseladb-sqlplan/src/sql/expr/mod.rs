@@ -1495,7 +1495,7 @@ mod tests {
     use crate::common::TableReference;
     use crate::common::config::ConfigOptions;
     use crate::expr::logical_plan::builder::LogicalTableSource;
-    use crate::expr::{AggregateUDF, HigherOrderUDF, ScalarUDF, TableSource, WindowUDF};
+    use crate::expr::{AggregateUDF, ScalarUDF, TableSource, WindowUDF};
 
     use super::*;
 
@@ -1528,10 +1528,6 @@ mod tests {
             None
         }
 
-        fn get_higher_order_meta(&self, _name: &str) -> Option<Rc<HigherOrderUDF>> {
-            None
-        }
-
         fn get_aggregate_meta(&self, name: &str) -> Option<Rc<AggregateUDF>> {
             match name {
                 "sum" => Some(crate::expr::test::function_stub::sum_udaf()),
@@ -1552,10 +1548,6 @@ mod tests {
         }
 
         fn udf_names(&self) -> Vec<String> {
-            Vec::new()
-        }
-
-        fn higher_order_function_names(&self) -> Vec<String> {
             Vec::new()
         }
 
