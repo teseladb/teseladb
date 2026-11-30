@@ -215,6 +215,11 @@ harness = false
 name = "sql_spread"
 harness = false
 
+# Its own `main`: statements whose coordinator or fragment node is killed, a node per process (D4).
+[[test]]
+name = "sql_liveness"
+harness = false
+
 [[test]]
 name = "sql_read_mark"
 harness = false

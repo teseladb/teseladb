@@ -385,6 +385,10 @@ pub fn status() -> Document {
                 .with("micros", count(step_micros))
                 .with("overBudget", count(over)),
         )
+        // The statements whose operators a cursor keeps, and the fragments and partitions this node runs for any
+        // coordinator: what a statement that ended must not leave behind (025 FR-025).
+        .with("cursors", count(super::cursor::open_statements()))
+        .with("fragments", count(crate::sql_host::fragments_running()))
         .with("spillBytes", count(spilled_by_operator().values().sum()))
         .with("spillFiles", count(spill_files()))
         .with("memoryBytes", count(SHARD_MEMORY.iter().map(|m| m.load(Ordering::Relaxed)).sum()))

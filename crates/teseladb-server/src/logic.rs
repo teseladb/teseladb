@@ -2396,6 +2396,9 @@ impl CoreLogic for NodeLogic {
 
     fn peer_unreachable(&mut self, node: NodeId) {
         self.core.report_unreachable(node);
+        // The SQL frames queued on the link went with it: the statements that exchange frames with it answer the loss
+        // (025 FR-025, FR-055).
+        crate::sql::peers::lost(node);
     }
 }
 

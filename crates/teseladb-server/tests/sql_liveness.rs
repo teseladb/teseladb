@@ -1,0 +1,219 @@
+//! The nodes of a statement as the native SQL sees them (025 FR-025, FR-055): a statement spread over a three-node
+//! cluster whose coordinator is killed leaves no fragment running on the other nodes, and one whose fragment's node is
+//! killed ends within its time, its rows whole (run again on another replica) or with an error, and lets go of its
+//! cursor and its place. Each node runs in a process of its own (D4); a node's counters are read through
+//! `serverStatus.sql` (`cursors`, `fragments`, `statements.running`).
+
+#[cfg(target_os = "linux")]
+mod common;
+#[cfg(target_os = "linux")]
+#[path = "common/procs.rs"]
+mod procs;
+
+#[cfg(target_os = "linux")]
+use std::collections::BTreeSet;
+#[cfg(target_os = "linux")]
+use std::time::{Duration, Instant};
+
+#[cfg(target_os = "linux")]
+use common::{Client, READY, batch, config, docs, ok, until};
+#[cfg(target_os = "linux")]
+use teseladb_bson::{Document, Value};
+#[cfg(target_os = "linux")]
+use teseladb_server::procs::{NodeProc, start_self};
+
+#[cfg(target_os = "linux")]
+const DB: &str = "alive";
+#[cfg(target_os = "linux")]
+const ROWS: i32 = 6000;
+/// The credit of each sender of the coordinator's exchanges: far less than a fragment's rows, so the fragments wait
+/// for it while the cursor is not read.
+#[cfg(target_os = "linux")]
+const CREDIT: i64 = 4096;
+
+#[cfg(target_os = "linux")]
+fn main() {
+    procs::main(
+        &[
+            (
+                "the_fragments_of_a_coordinator_that_was_killed_end_on_every_other_node",
+                the_fragments_of_a_coordinator_that_was_killed_end_on_every_other_node,
+            ),
+            (
+                "a_statement_whose_fragments_node_was_killed_ends_and_lets_go_of_its_cursor_and_place",
+                a_statement_whose_fragments_node_was_killed_ends_and_lets_go_of_its_cursor_and_place,
+            ),
+        ],
+        &[("node", |a| config(a.join.clone()))],
+    );
+}
+
+/// Three nodes, `ROWS` documents in a collection over their ranges.
+#[cfg(target_os = "linux")]
+fn cluster() -> Vec<NodeProc> {
+    let first = start_self("node", &[], None, &[]);
+    assert!(first.wait_ready(READY), "the first node did not start");
+    let seed = vec![first.peer_addr().to_string()];
+    let mut nodes = vec![first];
+    for _ in 0..2 {
+        let p = start_self("node", &seed, None, &[]);
+        assert!(p.wait_ready(READY), "a node did not join");
+        nodes.push(p);
+    }
+    let mut c = Client::new(&nodes[0]);
+    assert!(ok(&c.run(DB, Document::new().with("create", "events"))));
+    for from in (0..ROWS).step_by(500) {
+        let insert =
+            Document::new().with("insert", "events").with("documents", docs(from..from + 500));
+        let r = c.run(DB, insert);
+        assert!(ok(&r), "{r:?}");
+    }
+    nodes
+}
+
+/// `serverStatus.sql.<field>` of the node `c` talks to.
+#[cfg(target_os = "linux")]
+fn sql_status(c: &mut Client, field: &str) -> i64 {
+    let r = c.run("admin", Document::new().with("serverStatus", 1));
+    let Some(Value::Document(sql)) = r.get("sql") else { panic!("no sql in {r:?}") };
+    match sql.get(field) {
+        Some(Value::Int64(n)) => *n,
+        Some(Value::Int32(n)) => i64::from(*n),
+        other => panic!("sql.{field} is {other:?}"),
+    }
+}
+
+/// The statements running as coordinator on the node `c` talks to.
+#[cfg(target_os = "linux")]
+fn running(c: &mut Client) -> i64 {
+    let r = c.run("admin", Document::new().with("serverStatus", 1));
+    let Some(Value::Document(sql)) = r.get("sql") else { panic!("no sql in {r:?}") };
+    let Some(Value::Document(statements)) = sql.get("statements") else { panic!("{sql:?}") };
+    match statements.get("running") {
+        Some(Value::Int64(n)) => *n,
+        Some(Value::Int32(n)) => i64::from(*n),
+        other => panic!("statements.running is {other:?}"),
+    }
+}
+
+/// The cursor's id of reply `r`.
+#[cfg(target_os = "linux")]
+fn cursor_id(r: &Document) -> i64 {
+    let Some(Value::Document(c)) = r.get("cursor") else { panic!("no cursor in {r:?}") };
+    let Some(Value::Int64(id)) = c.get("id") else { panic!("no cursor id in {r:?}") };
+    *id
+}
+
+/// A statement whose fragments run on another node and wait there for credit: the coordinator's index, the index of a
+/// node that runs some of them, the coordinator's client and its cursor. Each node is tried as coordinator until one
+/// sends fragments elsewhere.
+#[cfg(target_os = "linux")]
+fn spread_cursor(nodes: &[NodeProc]) -> (usize, usize, Client, i64) {
+    for coordinator in 0..nodes.len() {
+        let mut c = Client::new(&nodes[coordinator]);
+        for (name, value) in [("sqlExchangeCreditBytes", CREDIT), ("sqlBatchRows", 16)] {
+            let r = c.run("admin", Document::new().with("setParameter", 1).with(name, value));
+            assert!(ok(&r), "{name}: {r:?}");
+        }
+        let r =
+            c.run(DB, Document::new().with("sql", "SELECT _id FROM events").with("batchSize", 1));
+        assert!(ok(&r), "{r:?}");
+        let id = cursor_id(&r);
+        assert_ne!(id, 0, "the result is larger than its first batch");
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end {
+            let remote = (0..nodes.len())
+                .filter(|&i| i != coordinator)
+                .find(|&i| sql_status(&mut Client::new(&nodes[i]), "fragments") > 0);
+            if let Some(remote) = remote {
+                return (coordinator, remote, c, id);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let kill = Document::new()
+            .with("killCursors", "$cmd.sql")
+            .with("cursors", Value::Array(vec![Value::Int64(id)]));
+        let _ = c.run(DB, kill);
+    }
+    panic!("no node sent fragments to another node");
+}
+
+#[cfg(target_os = "linux")]
+fn the_fragments_of_a_coordinator_that_was_killed_end_on_every_other_node() {
+    let mut nodes = cluster();
+    let (coordinator, remote, _c, _id) = spread_cursor(&nodes);
+    // The coordinator dies as a crash does: no `SqlEnd` leaves it. Its statement had no `maxTimeMS`, so only the loss
+    // of the link to it can end the fragments.
+    nodes[coordinator].kill();
+    let mut r = Client::new(&nodes[remote]);
+    until("the fragments of the killed coordinator to end", || {
+        (sql_status(&mut r, "fragments") == 0).then_some(())
+    });
+    assert_eq!(sql_status(&mut r, "spillFiles"), 0);
+    for (i, node) in nodes.into_iter().enumerate() {
+        if i != coordinator {
+            assert!(node.stop().success());
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn a_statement_whose_fragments_node_was_killed_ends_and_lets_go_of_its_cursor_and_place() {
+    let mut nodes = cluster();
+    let (_coordinator, remote, mut c, mut id) = spread_cursor(&nodes);
+    nodes[remote].kill();
+    // Its fragments run again on another replica of their ranges, or the statement fails with an error: within its
+    // time either way, never a wait for a node that is gone.
+    let started = Instant::now();
+    let mut ids = BTreeSet::new();
+    let mut read = 1_usize;
+    let failed = loop {
+        if id == 0 {
+            break None;
+        }
+        assert!(
+            started.elapsed() < READY * 2,
+            "the statement still runs after its fragments' node died"
+        );
+        let r = c.run(
+            DB,
+            Document::new()
+                .with("getMore", id)
+                .with("collection", "$cmd.sql")
+                .with("batchSize", 1000),
+        );
+        if !ok(&r) {
+            break Some(r);
+        }
+        let Some(Value::Document(cursor)) = r.get("cursor") else { panic!("{r:?}") };
+        for row in batch(&r, "nextBatch") {
+            if let Value::Document(row) = row {
+                ids.insert(format!("{:?}", row.get("_id")));
+            }
+            read += 1;
+        }
+        id = match cursor.get("id") {
+            Some(Value::Int64(next)) => *next,
+            _ => 0,
+        };
+    };
+    match failed {
+        // Every row once: the first batch's row and the rest.
+        None => {
+            let rows = usize::try_from(ROWS).expect("rows");
+            assert_eq!((read, ids.len() + 1), (rows, rows));
+        }
+        Some(r) => assert!(r.get("code").is_some(), "an error with its code: {r:?}"),
+    }
+    until("the statement to let go of its cursor and its place", || {
+        (sql_status(&mut c, "cursors") == 0 && running(&mut c) == 0).then_some(())
+    });
+    for (i, node) in nodes.into_iter().enumerate() {
+        if i != remote {
+            assert!(node.stop().success());
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn main() {}

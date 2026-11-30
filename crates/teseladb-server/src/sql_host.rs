@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use teseladb::engine::core::future::{Future, make_ready_future};
 use teseladb::engine::core::reactor::internal_misc::run_in_background;
 use teseladb_auth::actions::ActionType;
 use teseladb_auth::authz::{self, Target};
@@ -108,6 +109,32 @@ pub fn fragments_run() -> (u64, u64) {
     (FRAGMENTS.load(Ordering::Relaxed), CORES.load(Ordering::Relaxed))
 }
 
+/// Leaf fragments and keyed-stage partitions running on this node now.
+static RUNNING: AtomicU64 = AtomicU64::new(0);
+
+/// The leaf fragments and keyed-stage partitions running on this node now (`serverStatus.sql.fragments`): what a
+/// statement that ended, or whose coordinator was lost, must not leave behind.
+pub fn fragments_running() -> u64 {
+    RUNNING.load(Ordering::Relaxed)
+}
+
+/// One fragment or partition counted in [`fragments_running`] while it lives.
+pub(crate) struct Running(());
+
+impl Running {
+    /// Counts one more running.
+    pub(crate) fn start() -> Running {
+        RUNNING.fetch_add(1, Ordering::Relaxed);
+        Running(())
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNNING.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 fn node() -> Option<NodeHandle> {
     NODE.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
@@ -148,19 +175,37 @@ fn open(from: NodeId, frame: SqlFrame) {
     let stage = StageSpec::is_stage(&fragment.spec);
     // On a node dedicated to reads the fragments meet no competition on any reactor (FR-082).
     let shares = driver::group_shares(&params_of(&handle), driver::dedicated());
-    // A post fails only once the node's engine stopped: the coordinator then sees the node fall (007 liveness).
+    // The coordinator as this node saw it when its frame came: a loss of it from now on ends the fragment.
+    let seen = crate::sql::peers::losses(from);
+    let (me, statement, number) = (handle.node, fragment.statement, fragment.fragment);
+    // A post fails only once the node's engine stopped: the coordinator then loses its link to this node.
     let _ = wait::post(
         core,
         Box::new(move || {
-            run_in_background(driver::in_sql_group(shares, move || {
+            let ran = driver::in_sql_group(shares, move || {
                 if stage {
-                    crate::sql_stage::run(handle.node, from, *fragment, node_temp(&handle));
+                    let temp = node_temp(&handle);
+                    crate::sql_stage::run(handle.node, (from, seen), *fragment, temp);
                 } else {
-                    run(handle, from, *fragment);
+                    run(handle, (from, seen), *fragment);
                 }
+            });
+            run_in_background(ran.then_wrapped(move |done: Future<()>| {
+                if done.get().is_err() {
+                    // Its engine thread could not be made: the coordinator hears it, as a failure another attempt
+                    // may not meet, instead of waiting for a fragment that never runs.
+                    let error = unstarted();
+                    sql_exchange::send(me, from, end_frame(statement, number, &error));
+                }
+                make_ready_future(())
             }));
         }),
     );
+}
+
+/// The error of a fragment whose engine thread could not be made: `HostUnreachable` (6), one the coordinator runs again.
+fn unstarted() -> SqlError {
+    coded(6, "HostUnreachable", "the node could not start an engine thread for the fragment")
 }
 
 /// The node's temporary store, which the operators of its fragments and keyed stages spill to (FR-035); `None` for a
@@ -170,8 +215,9 @@ fn node_temp(handle: &NodeHandle) -> Option<Arc<TempStore>> {
     crate::sql::statement::NodeSql::of(&sessions.spill, sessions.params.operation_memory).temp
 }
 
-/// Runs the fragment `frame` that `coordinator` opened, to its end.
-fn run(handle: NodeHandle, coordinator: NodeId, frame: SqlFragment) {
+/// Runs the fragment `frame` that `coordinator` opened, to its end, or until this node loses its link to the
+/// coordinator, which had been lost `seen` times when the frame came.
+fn run(handle: NodeHandle, (coordinator, seen): (NodeId, u64), frame: SqlFragment) {
     let me = handle.node;
     let (statement, fragment) = (frame.statement, frame.fragment);
     let Ok(mut inbox) = Inbox::open() else { return };
@@ -182,6 +228,7 @@ fn run(handle: NodeHandle, coordinator: NodeId, frame: SqlFragment) {
     if sql_exchange::has_ended(statement) {
         return;
     }
+    let _running = Running::start();
     FRAGMENTS.fetch_add(1, Ordering::Relaxed);
     if let Some(core) = wait::this_shard().filter(|&core| core < 64) {
         CORES.fetch_or(1 << core, Ordering::Relaxed);
@@ -197,6 +244,7 @@ fn run(handle: NodeHandle, coordinator: NodeId, frame: SqlFragment) {
         }
     };
     let mut host = NodeHost::new(handle, Some(inbox.piece_post()));
+    host.peers.watch_from(coordinator, seen);
     let mut run = match FragmentRun::open(coordinator, frame, &mut host) {
         Ok(run) => run.with_spill(Box::new(store)),
         Err(error) => {
@@ -406,6 +454,8 @@ struct NodeHost {
     post: Option<PiecePost>,
     /// Set when the fragment ends: its pieces still in the queue or being read away stop.
     stop: Arc<AtomicBool>,
+    /// The coordinator as this node saw it when the fragment came: a loss of the link to it since ends the fragment.
+    peers: crate::sql::peers::Watch,
 }
 
 impl Drop for NodeHost {
@@ -425,6 +475,7 @@ impl NodeHost {
             env: None,
             post,
             stop: Arc::new(AtomicBool::new(false)),
+            peers: crate::sql::peers::Watch::default(),
         }
     }
 
@@ -568,8 +619,8 @@ impl FragmentHost for NodeHost {
         Ok(fragment_operators(spec, Node::leaf(Box::new(reader)), &self.functions, &self.config)?.0)
     }
 
-    fn is_alive(&self, _node: NodeId) -> bool {
-        true
+    fn is_alive(&self, node: NodeId) -> bool {
+        self.peers.is_alive(node)
     }
 
     fn now_ms(&self) -> u64 {
