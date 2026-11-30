@@ -1,6 +1,7 @@
 //! The writer and the reader as state machines that ask for byte ranges (025 T138, FR-062): the writer hands
 //! parts of the object to upload, the reader asks for the ranges it needs and reads only the columns asked;
-//! every page's CRC is checked, a page declared over 8 MiB is refused before anything is reserved for it, and
+//! every page's CRC is checked, a page declared over the page bound is refused before anything is reserved for it,
+//! a page of one value of the largest size a document may have is written and read back, and
 //! pages compressed with the codecs the node reads come back as written.
 
 mod support;
@@ -12,6 +13,7 @@ use teseladb_parquet::bytes::Bytes;
 use teseladb_parquet::format::basic::{Compression, GzipLevel, ZstdLevel};
 use teseladb_parquet::format::data_type::{ByteArray, ByteArrayType, Int32Type, Int64Type};
 use teseladb_parquet::format::file::properties::WriterProperties;
+use teseladb_parquet::format::file::{MAX_PAGE_BYTES, MAX_VALUE_BYTES, SMALL_VALUES_PAGE_BYTES};
 use teseladb_parquet::format::schema::parser::parse_message_type;
 use teseladb_parquet::reader::{Reader, Step};
 use teseladb_parquet::writer::Writer;
@@ -138,8 +140,8 @@ fn a_footer_that_names_ranges_past_the_end_of_its_file_is_refused() {
 }
 
 #[test]
-fn a_page_declared_over_eight_mebibytes_is_refused_before_it_is_read() {
-    // One page of a little over 1 MiB, so its declared size takes a 4-byte varint that can say 9 MiB.
+fn a_page_declared_over_the_page_bound_is_refused_before_it_is_read() {
+    // One page of a little over 1 MiB, so its declared size takes a 4-byte varint that can say up to 128 MiB.
     let schema = Rc::new(parse_message_type("message m { REQUIRED INT32 v; }").unwrap());
     let properties = WriterProperties::builder()
         .set_compression(Compression::UNCOMPRESSED)
@@ -162,7 +164,8 @@ fn a_page_declared_over_eight_mebibytes_is_refused_before_it_is_read() {
     let header = metadata.row_group(0).column(0).data_page_offset() as usize;
     // Field 1 (type, i32) = DATA_PAGE, then field 2 (uncompressed size, i32) as a zigzag varint.
     assert_eq!(&file[header..header + 3], &[0x15, 0x00, 0x15]);
-    let declared = 9u32 << 20;
+    let declared = u32::try_from(MAX_PAGE_BYTES + 1).unwrap();
+    assert!(declared < 1 << 27, "the bound must fit the 4-byte varint of this page");
     let mut zigzag = declared * 2;
     for byte in &mut file[header + 3..header + 7] {
         *byte = (zigzag & 0x7F) as u8 | 0x80;
@@ -176,7 +179,49 @@ fn a_page_declared_over_eight_mebibytes_is_refused_before_it_is_read() {
     let columns = serve(&mut reader, &file, &mut served, |r| r.columns(0, &[0])).unwrap();
     let mut read = Vec::new();
     let err = columns.read::<Int32Type>(0, &mut read, None).unwrap_err().to_string();
-    assert!(err.contains("more than the 8388608"), "{err}");
+    assert!(err.contains(&format!("more than the {MAX_PAGE_BYTES}")), "{err}");
+}
+
+#[test]
+fn values_of_the_largest_size_a_document_may_have_are_written_whole_and_read_back() {
+    // A value cannot be cut across pages: a page holds the values that pass its budget whole. With nulls between
+    // them the writer cuts by levels and may put two in one page.
+    let schema = Rc::new(parse_message_type("message m { OPTIONAL BYTE_ARRAY v; }").unwrap());
+    // Without a dictionary the values go to the data pages, which the offset index lists.
+    let properties = WriterProperties::builder()
+        .set_compression(Compression::UNCOMPRESSED)
+        .set_dictionary_enabled(false)
+        .build();
+    let big = |fill: u8| ByteArray::from(vec![fill; MAX_VALUE_BYTES]);
+    let values = vec![ByteArray::from("small"), big(b'a'), big(b'b'), ByteArray::from("tail")];
+    let levels = [1i16, 1, 0, 1, 1];
+    let mut writer = Writer::new(schema, Rc::new(properties), 1 << 20).unwrap();
+    {
+        let mut row_group = writer.next_row_group().unwrap();
+        let mut column = row_group.next_column().unwrap().unwrap();
+        column.typed::<ByteArrayType>().write_batch(&values, Some(&levels), None).unwrap();
+        column.close().unwrap();
+        row_group.close().unwrap();
+    }
+    let (parts, _) = writer.finish().unwrap();
+    let file = Bytes::from(parts.iter().flat_map(|p| p.to_vec()).collect::<Vec<u8>>());
+    let mut reader = Reader::new(file.len() as u64);
+    let mut served = 0;
+    let metadata = serve(&mut reader, &file, &mut served, |r| r.metadata()).unwrap();
+    // Uncompressed, so the offset index gives each page's whole size: one passes the small values' 8 MiB.
+    let pages = metadata.page_index_for_row_group(0);
+    let pages = pages.page_locations(0).expect("the file has its offset index");
+    let largest = pages.iter().map(|p| p.compressed_page_size).max().unwrap();
+    let largest = usize::try_from(largest).unwrap();
+    assert!(
+        largest > SMALL_VALUES_PAGE_BYTES && largest <= MAX_PAGE_BYTES,
+        "largest page {largest}"
+    );
+    let columns = serve(&mut reader, &file, &mut served, |r| r.columns(0, &[0])).unwrap();
+    let (mut read, mut defs) = (Vec::new(), Vec::new());
+    columns.read::<ByteArrayType>(0, &mut read, Some(&mut defs)).unwrap();
+    assert_eq!(defs, levels);
+    assert_eq!(read, values);
 }
 
 #[test]

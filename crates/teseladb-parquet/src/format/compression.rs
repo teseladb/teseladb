@@ -22,9 +22,10 @@
 use crate::format::basic::Compression as CodecType;
 use crate::format::errors::{ParquetError, Result};
 
-/// The most bytes a page decompresses to when its header does not say: the bound of a page (8 MiB) that the
-/// reader also checks before it reserves memory.
-pub(crate) const MAX_DECOMPRESSED_LEN: usize = 8 << 20;
+/// The most bytes a page decompresses to when its header does not say: the bound of a page
+/// ([`MAX_PAGE_BYTES`](crate::format::file::MAX_PAGE_BYTES)) that the reader also checks before it reserves
+/// memory.
+pub(crate) const MAX_DECOMPRESSED_LEN: usize = crate::format::file::MAX_PAGE_BYTES;
 
 /// Parquet compression codec interface.
 pub trait Codec {
