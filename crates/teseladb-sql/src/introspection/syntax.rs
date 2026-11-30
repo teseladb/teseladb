@@ -238,7 +238,9 @@ fn rewrite(expr: &Expr, reads: &CatalogueReads) -> Option<Expr> {
             }
         }
         Expr::Subquery(query) if reads_an_empty_table(query, reads) => parsed(NULL_TEXT),
-        Expr::CompoundFieldAccess { root, access_chain } => index_key_at(root, access_chain, reads),
+        Expr::CompoundFieldAccess { root, access_chain } => {
+            index_key_at(root, access_chain, reads).or_else(|| composite_fields(root, access_chain))
+        }
         _ => None,
     }
 }
@@ -266,6 +268,41 @@ fn index_key_at(root: &Expr, chain: &[AccessExpr], reads: &CatalogueReads) -> Op
         _ => return None,
     };
     parsed(&format!("{column}[({index}) + 1]"))
+}
+
+/// `(expr).field`, the protocol's access to a field of a composite value (Metabase's primary keys read
+/// `(information_schema._pg_expandarray(con.conkey)).n` and `(result.KEYS).x`), as the planner's `expr['field']`:
+/// the planner, as the original's, takes a dot after an expression only with a quoted name. A chain that starts with
+/// names (`t.c`, `s.t.c`) names a column up to its first subscript and keeps those dots. A name without quotes is
+/// folded to lower case, as any identifier.
+fn composite_fields(root: &Expr, chain: &[AccessExpr]) -> Option<Expr> {
+    let column_names = if matches!(root, Expr::Identifier(_)) {
+        chain
+            .iter()
+            .take_while(|access| matches!(access, AccessExpr::Dot(Expr::Identifier(_))))
+            .count()
+    } else {
+        0
+    };
+    let mut changed = false;
+    let access_chain: Vec<AccessExpr> = chain
+        .iter()
+        .enumerate()
+        .map(|(at, access)| match access {
+            AccessExpr::Dot(Expr::Identifier(name)) if at >= column_names => {
+                changed = true;
+                let field = match name.quote_style {
+                    Some(_) => name.value.clone(),
+                    None => name.value.to_lowercase(),
+                };
+                AccessExpr::Subscript(Subscript::Index {
+                    index: Expr::Value(SqlValue::SingleQuotedString(field).with_empty_span()),
+                })
+            }
+            other => other.clone(),
+        })
+        .collect();
+    changed.then(|| Expr::CompoundFieldAccess { root: Box::new(root.clone()), access_chain })
 }
 
 /// `user` and `current_catalog`, written without parentheses.
@@ -577,6 +614,9 @@ fn rewrite_body(body: &mut SetExpr, reads: &CatalogueReads) {
 /// A `SELECT` with its functions in `FROM` as derived tables and, when its `FROM` has no rows, its subqueries as
 /// NULL.
 fn rewrite_select(select: &mut Select, reads: &CatalogueReads) {
+    if reads_the_catalogue(select, reads) {
+        name_repeated_columns(select);
+    }
     if has_no_rows(select, reads) {
         for item in &mut select.projection {
             let expr = match item {
@@ -604,6 +644,57 @@ fn rewrite_select(select: &mut Select, reads: &CatalogueReads) {
         }
     }
     value_of_bare_alias(select, &bare_series);
+}
+
+/// Whether `select` reads a table of the catalogue: under `pg_catalog` or `information_schema`, or a table of
+/// `pg_catalog` written alone that no collection of the session's database shadows.
+fn reads_the_catalogue(select: &Select, reads: &CatalogueReads) -> bool {
+    let is_catalogue = |factor: &TableFactor| match factor {
+        TableFactor::Table { name, args: None, .. } => match name.0.len() {
+            1 => last_part(name)
+                .is_some_and(|table| columns_of(&table).is_some() && !reads.shadows(&table)),
+            2 => last_part(&ObjectName(vec![name.0[0].clone()]))
+                .is_some_and(|schema| schema == PG_CATALOG || schema == INFORMATION_SCHEMA),
+            _ => false,
+        },
+        _ => false,
+    };
+    select.from.iter().any(|item| {
+        is_catalogue(&item.relation) || item.joins.iter().any(|join| is_catalogue(&join.relation))
+    })
+}
+
+/// `select` with each column without a name that repeats the text of an earlier one named `<text>_<k>`: the
+/// protocol lets a statement give two columns one name (psql's `\d` lists publications with `NULL, NULL`), and the
+/// planner, as the original's, takes each name once. Only over the catalogue: elsewhere a repeated column is
+/// refused as the original refuses it.
+fn name_repeated_columns(select: &mut Select) {
+    let mut names: Vec<String> = select
+        .projection
+        .iter()
+        .map(|item| match item {
+            SelectItem::ExprWithAlias { alias, .. } => alias.value.clone(),
+            SelectItem::UnnamedExpr(expr) => expr.to_string(),
+            _ => String::new(),
+        })
+        .collect();
+    let mut seen: Vec<String> = Vec::new();
+    for item in &mut select.projection {
+        let SelectItem::UnnamedExpr(expr) = item else { continue };
+        let text = expr.to_string();
+        if !seen.contains(&text) {
+            seen.push(text);
+            continue;
+        }
+        let alias = (1..)
+            .map(|k| format!("{text}_{k}"))
+            .find(|candidate| !names.contains(candidate))
+            .unwrap_or_default();
+        names.push(alias.clone());
+        let named =
+            SelectItem::ExprWithAlias { expr: expr.clone(), alias: Ident::with_quote('"', alias) };
+        *item = named;
+    }
 }
 
 /// The protocol's set-returning functions (a row per element) that the node has no list form of to unnest.
@@ -1133,6 +1224,23 @@ mod tests {
     }
 
     #[test]
+    fn a_repeated_column_over_the_catalogue_takes_a_name_of_its_own() {
+        assert_eq!(
+            normalized(
+                "SELECT pubname, NULL, NULL FROM pg_catalog.pg_publication p \
+                 UNION SELECT pubname, NULL, NULL AS \"NULL_1\" FROM pg_catalog.pg_publication p"
+            ),
+            written(
+                "SELECT pubname, NULL, NULL AS \"NULL_1\" FROM pg_catalog.pg_publication p \
+                 UNION SELECT pubname, NULL, NULL AS \"NULL_1\" FROM pg_catalog.pg_publication p"
+            )
+        );
+        // Over a collection, a repeated column is refused as the original refuses it.
+        let collection = "SELECT count(1), count(1) FROM orders";
+        assert_eq!(normalized(collection), written(collection));
+    }
+
+    #[test]
     fn a_text_beside_a_boolean_column_of_the_catalogue_is_the_boolean_it_spells() {
         assert_eq!(
             normalized(
@@ -1539,7 +1647,16 @@ mod tests {
             normalized(
                 "SELECT (information_schema._pg_expandarray(c.conkey)).n FROM pg_constraint c"
             ),
-            written("SELECT (unnest(pg_expandarray(c.conkey))).n FROM pg_constraint c")
+            written("SELECT (unnest(pg_expandarray(c.conkey)))['n'] FROM pg_constraint c")
+        );
+        // The field of a composite value after any expression; a column's qualified name keeps its dots.
+        assert_eq!(
+            normalized(
+                "SELECT r.k FROM (SELECT 1 AS k) r WHERE (r.KEYS).x = r.a.b AND (r.s).\"Y\" = 1"
+            ),
+            written(
+                "SELECT r.k FROM (SELECT 1 AS k) r WHERE (r.KEYS)['x'] = r.a.b AND (r.s)['Y'] = 1"
+            )
         );
         assert_eq!(
             normalized("SELECT array(SELECT rolname FROM pg_roles WHERE oid = 10 ORDER BY 1)"),
