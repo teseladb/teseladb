@@ -660,6 +660,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "teseladb-upgrade"
+version = "0.1.0"
+dependencies = [
+ "teseladb-bson",
+]
+
+[[package]]
 name = "teseladb-wire"
 version = "0.1.0"
 dependencies = [

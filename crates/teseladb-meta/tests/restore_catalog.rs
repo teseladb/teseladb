@@ -378,8 +378,8 @@ fn a_backup_carries_the_cluster_parameters_and_a_restore_sets_them() {
     forged.parameters.insert(node_key(NodeId(1)), value(1));
     forged.parameters.insert(param("featureCompatibilityVersion"), value(9));
     let restore = Group0Command::RestoreCatalog {
-        catalog: Box::new(Default::default()),
-        indexes: Box::new(Default::default()),
+        catalog: Box::default(),
+        indexes: Box::default(),
         security: Some(Box::new(forged)),
     };
     let mut other = cluster();
@@ -425,8 +425,8 @@ fn a_restore_sets_only_the_cluster_parameters_of_the_allow_list() {
     }
     forged.parameters.insert(param("teselaHistoryRetention"), value(600));
     let restore = Group0Command::RestoreCatalog {
-        catalog: Box::new(Default::default()),
-        indexes: Box::new(Default::default()),
+        catalog: Box::default(),
+        indexes: Box::default(),
         security: Some(Box::new(forged)),
     };
     let mut dst = cluster();

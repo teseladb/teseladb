@@ -1086,7 +1086,10 @@ fn all_unique(params: &[LambdaFunctionParameter]) -> bool {
                 != crate::sql::utils::normalize_ident(params[1].name.clone())
         }
         _ => {
-            let mut set = HashSet::with_capacity_and_hasher(params.len(), Default::default());
+            let mut set = HashSet::with_capacity_and_hasher(
+                params.len(),
+                crate::common::hasher::DefaultHashBuilder::default(),
+            );
 
             params
                 .iter()
