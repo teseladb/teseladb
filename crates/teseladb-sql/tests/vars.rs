@@ -50,6 +50,32 @@ fn set_and_show_the_time_zone_in_each_of_its_forms() {
     assert_eq!(session.vars().time_zone(), "+02:00", "a refused value changes nothing");
 }
 
+/// The name column of `SHOW name`.
+fn shown_name(session: &mut Session, name: &str) -> String {
+    let Ok(Answer::Rows(batch)) = run(session, &format!("SHOW {name}")) else {
+        panic!("rows expected for {name}");
+    };
+    let names = batch.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+    names.value(0).to_owned()
+}
+
+#[test]
+fn show_answers_with_the_name_the_client_asked_for() {
+    let mut session = fresh();
+    run(&mut session, "SET TIME ZONE '+05:00'").unwrap();
+    // The alias of the protocol and the planner's option, as the original's prefix becomes the node's: each is
+    // answered under the name it was asked by, with the value of the one time zone.
+    for asked in ["TimeZone", "timezone", "teseladb.execution.time_zone"] {
+        assert_eq!(shown_name(&mut session, asked), asked, "{asked}");
+        assert_eq!(show(&mut session, asked), "+05:00", "{asked}");
+    }
+    run(&mut session, "SET teseladb.execution.time_zone = 'Europe/Madrid'").unwrap();
+    assert_eq!(session.vars().time_zone(), "Europe/Madrid");
+    assert_eq!(shown_name(&mut session, "timezone"), "timezone");
+    run(&mut session, "SET application_name = 'Metabase'").unwrap();
+    assert_eq!(shown_name(&mut session, "Application_Name"), "Application_Name");
+}
+
 #[test]
 fn set_and_show_the_most_time_of_a_statement() {
     let mut session = fresh();
