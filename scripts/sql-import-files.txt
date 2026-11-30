@@ -408,6 +408,7 @@ brought	crates/teseladb-sqlplan/src/physical_common/physical_expr.rs
 brought	crates/teseladb-sqlplan/src/physical_common/sort_expr.rs
 brought	crates/teseladb-sqlplan/src/physical_common/tree_node.rs
 brought	crates/teseladb-sqlplan/src/physical_common/utils.rs
+own	crates/teseladb-columns/src/account.rs
 own	crates/teseladb-columns/src/buffer/bigint/oracle.rs
 own	crates/teseladb-columns/src/compute/cast/text_table/mod.rs
 own	crates/teseladb-columns/src/compute/cast/text_table/width.rs
@@ -443,7 +444,13 @@ own	crates/teseladb-columns/src/time/prelude.rs
 own	crates/teseladb-columns/src/time/text.rs
 own	crates/teseladb-columns/src/time/zone.rs
 own	crates/teseladb-columns/src/util.rs
+own	crates/teseladb-sqlexec/src/budget.rs
+own	crates/teseladb-sqlexec/src/cut.rs
+own	crates/teseladb-sqlexec/src/driver.rs
+own	crates/teseladb-sqlexec/src/error.rs
 own	crates/teseladb-sqlexec/src/lib.rs
+own	crates/teseladb-sqlexec/src/operator.rs
+own	crates/teseladb-sqlexec/src/source.rs
 own	crates/teseladb-sqlparse-derive/src/lib.rs
 own	crates/teseladb-sqlparse/src/depth.rs
 own	crates/teseladb-sqlplan/src/common/hasher.rs

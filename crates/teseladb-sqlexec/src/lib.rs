@@ -3,5 +3,11 @@
 //! disk operation or ends. No operator does I/O, reads the clock, starts a thread or shares anything between threads.
 #![forbid(unsafe_code)]
 
+pub mod budget;
+pub mod cut;
+pub mod driver;
+pub mod error;
+pub mod operator;
 /// The physical expressions: what gives a value for each row of a batch, and the aggregates and window functions over them.
 pub mod physical_expr;
+pub mod source;

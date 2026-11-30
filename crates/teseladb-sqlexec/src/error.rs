@@ -1,0 +1,124 @@
+//! The errors with a code of their own that an operator fails with (025 FR-034, FR-035, FR-044, FR-055).
+
+use std::fmt;
+
+use teseladb_columns::account::MemoryError;
+use teseladb_sqlplan::common::SqlError;
+
+/// `ExceededMemoryLimit`: an operator over its limit that cannot spill, or a statement over the node's limit.
+pub const EXCEEDED_MEMORY_LIMIT: i32 = 146;
+/// `BSONObjectTooLarge`: a value of an expression over 16 MiB.
+pub const BSON_OBJECT_TOO_LARGE: i32 = 10334;
+/// `OutOfDiskSpace`: the spill stopped to leave room to the log and the LSM.
+pub const OUT_OF_DISK_SPACE: i32 = 14031;
+/// `CommandNotSupported`: a fragment names a function the node does not know.
+pub const COMMAND_NOT_SUPPORTED: i32 = 115;
+/// `InternalError`: a broken invariant of the exchange, as bytes over the credit or a gap in a sequence.
+pub const INTERNAL_ERROR: i32 = 1;
+/// The largest value an expression may give, as the largest document.
+pub const MAX_VALUE_BYTES: usize = 16 * 1024 * 1024;
+
+/// An error with the code and the name the client sees.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodedError {
+    /// The numeric code.
+    pub code: i32,
+    /// The name of the code.
+    pub name: &'static str,
+    /// What happened.
+    pub message: String,
+    /// Whether the client may run the statement again (`RetryableError`).
+    pub retryable: bool,
+}
+
+impl fmt::Display for CodedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} ({}): {}", self.name, self.code, self.message)
+    }
+}
+
+impl std::error::Error for CodedError {}
+
+fn coded(code: i32, name: &'static str, message: String, retryable: bool) -> SqlError {
+    SqlError::External(Box::new(CodedError { code, name, message, retryable }))
+}
+
+/// `ExceededMemoryLimit` with what was over its limit.
+pub fn exceeded_memory_limit(message: impl fmt::Display) -> SqlError {
+    coded(EXCEEDED_MEMORY_LIMIT, "ExceededMemoryLimit", message.to_string(), false)
+}
+
+/// The error a memory refusal ends the statement with.
+pub fn from_memory(error: &MemoryError) -> SqlError {
+    exceeded_memory_limit(error)
+}
+
+/// `BSONObjectTooLarge` for a value of `bytes` bytes.
+pub fn value_too_large(bytes: usize) -> SqlError {
+    coded(
+        BSON_OBJECT_TOO_LARGE,
+        "BSONObjectTooLarge",
+        format!("a value of {bytes} bytes is over the limit of {MAX_VALUE_BYTES} bytes"),
+        false,
+    )
+}
+
+/// `OutOfDiskSpace` from the spill.
+pub fn out_of_disk_space(message: impl fmt::Display) -> SqlError {
+    coded(OUT_OF_DISK_SPACE, "OutOfDiskSpace", message.to_string(), false)
+}
+
+/// `CommandNotSupported`, as for a function a fragment names and the node does not know.
+pub fn not_supported(message: impl fmt::Display) -> SqlError {
+    coded(COMMAND_NOT_SUPPORTED, "CommandNotSupported", message.to_string(), false)
+}
+
+/// A broken invariant of the exchange, which ends the statement.
+pub fn internal(message: impl fmt::Display) -> SqlError {
+    coded(INTERNAL_ERROR, "InternalError", message.to_string(), false)
+}
+
+/// The error a statement ends with after its retries, which the client may run again.
+pub fn retryable(message: impl fmt::Display) -> SqlError {
+    coded(INTERNAL_ERROR, "RetryableError", message.to_string(), true)
+}
+
+/// The coded error inside `error`, if it has one.
+pub fn coded_of(error: &SqlError) -> Option<&CodedError> {
+    match error {
+        SqlError::External(inner) => inner.downcast_ref::<CodedError>(),
+        SqlError::Context(_, inner) => coded_of(inner),
+        SqlError::Diagnostic(_, inner) => coded_of(inner),
+        SqlError::Shared(inner) => coded_of(inner),
+        _ => None,
+    }
+}
+
+/// The code of `error`, if it has one.
+pub fn code_of(error: &SqlError) -> Option<i32> {
+    coded_of(error).map(|coded| coded.code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_error_carries_its_code_through_a_context() {
+        let error = exceeded_memory_limit("over").context("in the aggregation");
+        assert_eq!(code_of(&error), Some(EXCEEDED_MEMORY_LIMIT));
+        assert_eq!(code_of(&value_too_large(MAX_VALUE_BYTES + 1)), Some(BSON_OBJECT_TOO_LARGE));
+        assert_eq!(code_of(&out_of_disk_space("full")), Some(OUT_OF_DISK_SPACE));
+        assert_eq!(code_of(&not_supported("f")), Some(COMMAND_NOT_SUPPORTED));
+        assert_eq!(code_of(&internal("gap")), Some(INTERNAL_ERROR));
+        assert!(coded_of(&retryable("three attempts")).is_some_and(|coded| coded.retryable));
+        assert_eq!(code_of(&SqlError::Plan("p".into())), None);
+    }
+
+    #[test]
+    fn a_memory_refusal_ends_with_exceeded_memory_limit() {
+        let error = from_memory(&MemoryError::StatementLimit { used: 2, limit: 1 });
+        assert_eq!(code_of(&error), Some(EXCEEDED_MEMORY_LIMIT));
+        assert!(error.to_string().contains("ExceededMemoryLimit (146)"), "{error}");
+    }
+}
