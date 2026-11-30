@@ -739,7 +739,9 @@ impl Spread<'_> {
             let to = self.partition_node(partition);
             let line = (sender, attempt, partition, false);
             if !self.carry(flow, from, to, line, Wire::Batch { partition, frame, sent }) {
-                // Lost on the way: the connection breaks and the attempt with it.
+                // Lost on the way: the connection breaks and the attempt with it. A broken link of the coordinator's
+                // node counts as a loss of the peer (`sql::peers`): no next attempt goes there.
+                link_lost(flow, from, to);
                 self.die(flow, index);
                 return Ok(());
             }
@@ -849,6 +851,7 @@ impl Spread<'_> {
             let line = (credit.sender, credit.attempt, partition, true);
             if !self.carry(flow, from, to, line, Wire::Credit { partition, credit }) && waits {
                 // The connection back breaks: the attempt it was for dies with it.
+                link_lost(flow, from, to);
                 self.die(flow, index);
             }
         }
@@ -911,6 +914,18 @@ impl Spread<'_> {
         let detail = format!("{outcome:?}");
         self.outcome.get_or_insert(outcome);
         Err(SqlError::Execution(detail))
+    }
+}
+
+/// The network lost a message between nodes `from` and `to`: a link of the coordinator's node (0) to a peer broke,
+/// which counts as a loss of that peer for the statement (025 FR-025, `sql::peers`); links between two other nodes
+/// are not the coordinator's.
+fn link_lost(flow: &mut Flow, from: u32, to: u32) {
+    match (from, to) {
+        (0, peer) | (peer, 0) if peer != 0 => {
+            flow.lost.insert(peer);
+        }
+        _ => {}
     }
 }
 
