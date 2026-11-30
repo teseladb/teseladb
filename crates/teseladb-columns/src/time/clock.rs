@@ -27,6 +27,18 @@ pub trait Timelike {
     fn nanosecond(&self) -> u32;
     /// The seconds from midnight.
     fn num_seconds_from_midnight(&self) -> u32;
+
+    /// Whether the hour is of the afternoon, and the hour as a clock of twelve shows it, from 1 to 12.
+    fn hour12(&self) -> (bool, u32) {
+        let hour = self.hour();
+        (
+            hour >= 12,
+            match hour % 12 {
+                0 => 12,
+                hour => hour,
+            },
+        )
+    }
 }
 
 /// A time of day, to the nanosecond.

@@ -89,7 +89,7 @@ impl NaiveDateTime {
 
     /// The duration from another date and time to this one.
     #[must_use]
-    pub fn signed_duration_since(&self, other: Self) -> TimeDelta {
+    pub fn signed_duration_since(self, other: Self) -> TimeDelta {
         self.date.signed_duration_since(other.date) + self.time.signed_duration_since(other.time)
     }
 }
@@ -153,5 +153,31 @@ impl super::Timelike for NaiveDateTime {
 
     fn num_seconds_from_midnight(&self) -> u32 {
         self.time.num_seconds_from_midnight()
+    }
+}
+
+/// The date and time a duration before this one.
+///
+/// # Panics
+///
+/// When the date falls out of the dates there are.
+impl std::ops::Sub<TimeDelta> for NaiveDateTime {
+    type Output = Self;
+
+    fn sub(self, duration: TimeDelta) -> Self {
+        self.checked_sub_signed(duration).expect("`NaiveDateTime - TimeDelta` overflowed")
+    }
+}
+
+/// The date and time in UTC of this local one at an offset.
+///
+/// # Panics
+///
+/// When the date falls out of the dates there are.
+impl std::ops::Sub<super::FixedOffset> for NaiveDateTime {
+    type Output = Self;
+
+    fn sub(self, offset: super::FixedOffset) -> Self {
+        self.shifted(-offset.local_minus_utc()).expect("`NaiveDateTime - FixedOffset` out of range")
     }
 }

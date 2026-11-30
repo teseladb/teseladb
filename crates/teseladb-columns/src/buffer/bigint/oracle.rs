@@ -344,6 +344,64 @@ impl Shr<u8> for BigInt {
     }
 }
 
+impl From<i32> for BigInt {
+    fn from(value: i32) -> Self {
+        Self::new(value < 0, vec![value.unsigned_abs()])
+    }
+}
+
+/// A whole number from its decimal digits, with a sign or without one.
+impl std::str::FromStr for BigInt {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        let (negative, digits) = match text.as_bytes().first() {
+            Some(b'-') => (true, &text[1..]),
+            Some(b'+') => (false, &text[1..]),
+            _ => (false, text),
+        };
+        if digits.is_empty() || !digits.bytes().all(|digit| digit.is_ascii_digit()) {
+            return Err(format!("{text:?} is not a whole number"));
+        }
+        let magnitude = digits.bytes().fold(Vec::new(), |limbs, digit| {
+            sum(&product(&limbs, &[10]), &[u32::from(digit - b'0')])
+        });
+        Ok(Self::new(negative, magnitude))
+    }
+}
+
+impl Div<&BigInt> for &BigInt {
+    type Output = BigInt;
+
+    fn div(self, other: &BigInt) -> BigInt {
+        self.clone() / other.clone()
+    }
+}
+
+impl Rem<&BigInt> for &BigInt {
+    type Output = BigInt;
+
+    fn rem(self, other: &BigInt) -> BigInt {
+        self.clone() % other.clone()
+    }
+}
+
+impl Mul<i32> for BigInt {
+    type Output = Self;
+
+    fn mul(self, other: i32) -> Self {
+        self * Self::from(other)
+    }
+}
+
+impl Add<i32> for BigInt {
+    type Output = Self;
+
+    fn add(self, other: i32) -> Self {
+        self + Self::from(other)
+    }
+}
+
 impl fmt::Display for BigInt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut chunks = Vec::new();
@@ -462,5 +520,27 @@ mod tests {
     #[should_panic(expected = "attempt to divide by zero")]
     fn the_oracle_does_not_divide_by_zero() {
         let _ = big(1) / big(0);
+    }
+    #[test]
+    fn a_number_is_read_from_its_digits_with_its_sign() {
+        let read = |text: &str| text.parse::<BigInt>();
+        assert_eq!(read("0").map(|value| value.to_string()), Ok("0".to_string()));
+        assert_eq!(read("-0"), read("+000"));
+        let long = "-123456789012345678901234567890123456789012345678901234567890";
+        assert_eq!(read(long).map(|value| value.to_string()), Ok(long.to_string()));
+        assert_eq!(read("+42"), Ok(BigInt::from(42)));
+        assert!(
+            read("").is_err() && read("-").is_err() && read("1 2").is_err() && read("1e3").is_err()
+        );
+    }
+
+    #[test]
+    fn a_number_is_divided_by_reference_and_changed_by_a_small_one() {
+        let (seven, two) = (BigInt::from(-7), BigInt::from(2));
+        assert_eq!(&seven / &two, BigInt::from(-3));
+        assert_eq!(&seven % &two, BigInt::from(-1));
+        assert_eq!(seven.clone() * 3, BigInt::from(-21));
+        assert_eq!(seven + 10, BigInt::from(3));
+        assert_eq!(BigInt::from(i32::MIN).to_string(), "-2147483648");
     }
 }

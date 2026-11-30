@@ -1,34 +1,6 @@
 //! An instant read from its text of RFC 3339.
 
-use std::fmt;
-
-use super::{DateTime, FixedOffset, NaiveDate, NaiveTime};
-
-/// Why a text is not an instant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ParseError {
-    /// A field has a value its calendar, its clock or its zone does not have.
-    OutOfRange,
-    /// A character is not one its place takes.
-    Invalid,
-    /// The text ends before the instant does.
-    TooShort,
-    /// The text goes on after the instant.
-    TooLong,
-}
-
-impl fmt::Display for ParseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::OutOfRange => "input is out of range",
-            Self::Invalid => "input contains invalid characters",
-            Self::TooShort => "premature end of input",
-            Self::TooLong => "trailing input",
-        })
-    }
-}
-
-impl std::error::Error for ParseError {}
+use super::{DateTime, FixedOffset, NaiveDate, NaiveTime, ParseError};
 
 /// The bytes of a date and a time to the second: `0000-00-00T00:00:00`.
 const TO_THE_SECOND: usize = 19;

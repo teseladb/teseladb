@@ -888,3 +888,330 @@ mod text {
         assert_eq!(moment.num_seconds_from_midnight(), 47_655);
     }
 }
+
+mod patterns {
+    use teseladb_columns::time::format::{Fixed, Item, Numeric, Pad, Parsed, StrftimeItems, parse};
+    use teseladb_columns::time::{
+        DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, ParseError, SecondsFormat,
+        TimeZone, Utc,
+    };
+
+    /// Half a minute past midnight of the 8th of July of 2001, in a leap second, nine and a half hours east.
+    fn sample() -> DateTime<FixedOffset> {
+        let local = NaiveDate::from_ymd_opt(2001, 7, 8)
+            .and_then(|date| date.and_hms_nano_opt(0, 34, 59, 1_026_490_000))
+            .expect("a leap second");
+        let zone = FixedOffset::east_opt(9 * 3_600 + 1_800).expect("an offset under a day");
+        zone.from_local_datetime(&local).single().expect("a fixed offset has every local time once")
+    }
+
+    fn leap_day() -> NaiveDate {
+        NaiveDate::from_ymd_opt(2024, 2, 29).expect("a leap day")
+    }
+
+    #[test]
+    fn a_pattern_is_cut_into_its_items() {
+        let items: Vec<Item<'_>> = StrftimeItems::new("%Y-%m %e\t%-H%.3f%:z").collect();
+        let expected = [
+            Item::Numeric(Numeric::Year, Pad::Zero),
+            Item::Literal("-"),
+            Item::Numeric(Numeric::Month, Pad::Zero),
+            Item::Space(" "),
+            Item::Numeric(Numeric::Day, Pad::Space),
+            Item::Space("\t"),
+            Item::Numeric(Numeric::Hour, Pad::None),
+            Item::Fixed(Fixed::Nanosecond3),
+            Item::Fixed(Fixed::TimezoneOffsetColon),
+        ];
+        assert_eq!(items, expected);
+        assert_eq!(StrftimeItems::new("%T").count(), 5);
+        assert_eq!(
+            StrftimeItems::new("100%%").collect::<Vec<_>>(),
+            [Item::Literal("100"), Item::Literal("%")]
+        );
+    }
+
+    #[test]
+    fn a_pattern_with_a_specifier_there_is_not_is_refused() {
+        for pattern in ["%Q", "%", "%-b", "%-T", "%.4f", "%:y", "%#d", "%4f"] {
+            assert!(StrftimeItems::new(pattern).any(|item| item == Item::Error), "{pattern}");
+            assert_eq!(
+                StrftimeItems::new(pattern).parse(),
+                Err(ParseError::BadFormat),
+                "{pattern}"
+            );
+        }
+        assert_eq!(StrftimeItems::new("%F %T").parse().map(|items| items.len()), Ok(11));
+    }
+
+    #[test]
+    fn every_date_specifier_writes_its_part() {
+        let cases = [
+            ("%Y %C %y %q %m %b %B %h", "2001 20 01 3 07 Jul July Jul"),
+            ("%d|%e|%a|%A|%w|%u", "08| 8|Sun|Sunday|0|7"),
+            ("%U %W %G %g %V %j", "27 27 2001 01 27 189"),
+            ("%D %x %F %v", "07/08/01 07/08/01 2001-07-08  8-Jul-2001"),
+        ];
+        for (pattern, expected) in cases {
+            assert_eq!(sample().format(pattern).to_string(), expected, "{pattern}");
+        }
+    }
+
+    #[test]
+    fn every_time_specifier_writes_its_part() {
+        let cases = [
+            ("%H|%k|%I|%l|%P|%p|%M|%S", "00| 0|12|12|am|AM|34|60"),
+            (
+                "%f %.f %.3f %.6f %.9f %3f %6f %9f",
+                "026490000 .026490 .026 .026490 .026490000 026 026490 026490000",
+            ),
+            ("%R %T %X %r", "00:34 00:34:60 00:34:60 12:34:60 AM"),
+            ("%Z %z %:z %::z %:::z", "+09:30 +0930 +09:30 +09:30:00 +09"),
+            ("%c", "Sun Jul  8 00:34:60 2001"),
+            ("%+", "2001-07-08T00:34:60.026490+09:30"),
+            ("%s%t%n%%", "994518299\t\n%"),
+        ];
+        for (pattern, expected) in cases {
+            assert_eq!(sample().format(pattern).to_string(), expected, "{pattern}");
+        }
+    }
+
+    #[test]
+    fn the_padding_of_a_number_can_be_changed() {
+        let date = NaiveDate::from_ymd_opt(987, 1, 5).expect("a date");
+        assert_eq!(date.format("%Y|%-Y|%_Y").to_string(), "0987|987| 987");
+        assert_eq!(date.format("%d|%-d|%_d|%0e").to_string(), "05|5| 5|05");
+        assert_eq!(date.format("%j|%-j|%_j").to_string(), "005|5|  5");
+        let far = NaiveDate::from_ymd_opt(12_345, 1, 5).expect("a date");
+        let before = NaiveDate::from_ymd_opt(-45, 1, 5).expect("a date");
+        assert_eq!(
+            (far.format("%Y").to_string(), before.format("%Y").to_string()),
+            ("+12345".into(), "-0045".into())
+        );
+    }
+
+    #[test]
+    fn the_weeks_of_a_date_are_counted_three_ways() {
+        assert_eq!(
+            leap_day().format("%U %W %V %G %g %u %w %j %q").to_string(),
+            "08 09 09 2024 24 4 4 060 1"
+        );
+        let new_year = NaiveDate::from_ymd_opt(2021, 1, 1).expect("a date");
+        assert_eq!(new_year.format("%U %W %V %G").to_string(), "00 00 53 2020");
+    }
+
+    #[test]
+    fn a_part_the_value_does_not_have_cannot_be_written() {
+        use std::fmt::Write as _;
+        let mut text = String::new();
+        assert!(write!(text, "{}", leap_day().format("%H")).is_err());
+        assert!(
+            write!(text, "{}", NaiveTime::from_hms_opt(1, 2, 3).expect("a time").format("%Y"))
+                .is_err()
+        );
+        assert!(
+            write!(text, "{}", leap_day().and_hms_opt(1, 2, 3).expect("a time").format("%z"))
+                .is_err()
+        );
+        assert!(write!(text, "{}", leap_day().format("%Q")).is_err());
+        assert_eq!(format!("{:>12}|", leap_day().format("%d/%m")), "       29/02|");
+    }
+
+    #[test]
+    fn an_instant_is_written_as_the_internet_does_with_the_fraction_asked_for() {
+        let instant =
+            Utc.from_utc_datetime(&leap_day().and_hms_milli_opt(1, 2, 3, 40).expect("a time"));
+        assert_eq!(instant.to_rfc3339_opts(SecondsFormat::Secs, true), "2024-02-29T01:02:03Z");
+        assert_eq!(
+            instant.to_rfc3339_opts(SecondsFormat::Millis, false),
+            "2024-02-29T01:02:03.040+00:00"
+        );
+        assert_eq!(
+            instant.to_rfc3339_opts(SecondsFormat::Micros, true),
+            "2024-02-29T01:02:03.040000Z"
+        );
+        assert_eq!(
+            instant.to_rfc3339_opts(SecondsFormat::Nanos, true),
+            "2024-02-29T01:02:03.040000000Z"
+        );
+        assert_eq!(
+            instant.to_rfc3339_opts(SecondsFormat::AutoSi, true),
+            "2024-02-29T01:02:03.040Z"
+        );
+        assert_eq!(
+            sample().to_rfc3339_opts(SecondsFormat::AutoSi, true),
+            "2001-07-08T00:34:60.026490+09:30"
+        );
+    }
+
+    #[test]
+    fn a_date_is_read_by_its_pattern_from_any_fields_that_fix_it() {
+        let read = NaiveDate::parse_from_str;
+        assert_eq!(read("2024-02-29", "%Y-%m-%d"), Ok(leap_day()));
+        assert_eq!(read("Thu, 29 Feb 2024", "%a, %d %b %Y"), Ok(leap_day()));
+        assert_eq!(read("thursday 29 february 24", "%A %d %B %y"), Ok(leap_day()));
+        assert_eq!(read("2024 060", "%Y %j"), Ok(leap_day()));
+        assert_eq!(read("2024-W09-4", "%G-W%V-%u"), Ok(leap_day()));
+        assert_eq!(read("2024 08 Thu", "%Y %U %a"), Ok(leap_day()));
+        assert_eq!(read("2024 09 4", "%Y %W %w"), Ok(leap_day()));
+        assert_eq!(read("20 24 2 29", "%C %y %m %d"), Ok(leap_day()));
+        assert_eq!(
+            read("+12345-01-05", "%Y-%m-%d"),
+            NaiveDate::from_ymd_opt(12_345, 1, 5).ok_or(ParseError::Invalid)
+        );
+        assert_eq!(
+            read("69-01-05", "%y-%m-%d"),
+            NaiveDate::from_ymd_opt(2069, 1, 5).ok_or(ParseError::Invalid)
+        );
+        assert_eq!(
+            read("70-01-05", "%y-%m-%d"),
+            NaiveDate::from_ymd_opt(1970, 1, 5).ok_or(ParseError::Invalid)
+        );
+    }
+
+    #[test]
+    fn a_text_that_does_not_fit_its_pattern_says_why() {
+        let read = NaiveDate::parse_from_str;
+        assert_eq!(read("2023-02-29", "%Y-%m-%d"), Err(ParseError::OutOfRange));
+        assert_eq!(read("2024-13-01", "%Y-%m-%d"), Err(ParseError::OutOfRange));
+        assert_eq!(read("2024-02-29x", "%Y-%m-%d"), Err(ParseError::TooLong));
+        assert_eq!(read("2024-02", "%Y-%m-%d"), Err(ParseError::TooShort));
+        assert_eq!(read("2024-02", "%Y-%m"), Err(ParseError::NotEnough));
+        assert_eq!(read("2024-02-29 Fri", "%Y-%m-%d %a"), Err(ParseError::Impossible));
+        assert_eq!(read("2024-02-29 3", "%Y-%m-%d %q"), Err(ParseError::Impossible));
+        assert_eq!(read("2024x02", "%Y-%m"), Err(ParseError::Invalid));
+        assert_eq!(read("12345-01-05", "%Y-%m-%d"), Err(ParseError::Invalid));
+        assert_eq!(read("2024", "%Q"), Err(ParseError::BadFormat));
+        assert_eq!(
+            ParseError::NotEnough.to_string(),
+            "input is not enough for unique date and time"
+        );
+    }
+
+    #[test]
+    fn a_time_and_a_date_with_a_time_are_read_by_their_patterns() {
+        let time = |hour, minute, second, nano| {
+            NaiveTime::from_hms_nano_opt(hour, minute, second, nano).ok_or(ParseError::Invalid)
+        };
+        assert_eq!(NaiveTime::parse_from_str("07:15", "%H:%M"), time(7, 15, 0, 0));
+        assert_eq!(
+            NaiveTime::parse_from_str("11:59:60 pm", "%I:%M:%S %P"),
+            time(23, 59, 59, 1_000_000_000)
+        );
+        // `%r` ends in the half of the day, which a fraction is not.
+        assert_eq!(
+            NaiveTime::parse_from_str("12:05:09.25 AM", "%r%.f").err(),
+            Some(ParseError::Invalid)
+        );
+        assert_eq!(
+            NaiveTime::parse_from_str("12:05:09.25 AM", "%I:%M:%S%.f %p"),
+            time(0, 5, 9, 250_000_000)
+        );
+        assert_eq!(NaiveTime::parse_from_str("7", "%H"), Err(ParseError::NotEnough));
+        assert_eq!(NaiveTime::parse_from_str("07:15 .5", "%H:%M %.f"), Err(ParseError::NotEnough));
+        let moment =
+            leap_day().and_hms_nano_opt(12, 30, 45, 500_000_000).ok_or(ParseError::Invalid);
+        assert_eq!(
+            NaiveDateTime::parse_from_str("2024-02-29T12:30:45.5", "%Y-%m-%dT%H:%M:%S%.f"),
+            moment
+        );
+        assert_eq!(NaiveDateTime::parse_from_str("2024-02-29 12:30:45500", "%F %T%3f"), moment);
+    }
+
+    #[test]
+    fn an_instant_is_read_with_its_offset_or_from_its_count_of_seconds() {
+        let read = |text, pattern| {
+            DateTime::parse_from_str(text, pattern)
+                .map(|instant| (instant.timestamp(), instant.offset().local_minus_utc()))
+        };
+        assert_eq!(
+            read("2024-02-29 12:30:45 +0200", "%Y-%m-%d %H:%M:%S %z"),
+            Ok((1_709_202_645, 7_200))
+        );
+        assert_eq!(read("2024-02-29 12:30:45 -02:00", "%F %T %:z"), Ok((1_709_217_045, -7_200)));
+        assert_eq!(read("2024-02-29T10:30:45Z", "%+"), Ok((1_709_202_645, 0)));
+        assert_eq!(read("2024-02-29 10:30:45 utc", "%+"), Ok((1_709_202_645, 0)));
+        assert_eq!(read("1709202645", "%s"), Ok((1_709_202_645, 0)));
+        assert_eq!(read("2024-02-29 12:30:45 +02", "%F %T %#z"), Ok((1_709_202_645, 7_200)));
+        assert_eq!(read("2024-02-29 12:30:45", "%F %T"), Err(ParseError::NotEnough));
+        assert_eq!(read("2024-02-29 12:30:45 CET", "%F %T %Z"), Err(ParseError::NotEnough));
+        assert_eq!(read("1709202645 2024-03-01", "%s %F"), Err(ParseError::Impossible));
+    }
+
+    #[test]
+    fn what_was_read_becomes_an_instant_of_a_zone() {
+        let mut parsed = Parsed::new();
+        parse(&mut parsed, "2024-02-29 12:00:00", StrftimeItems::new("%Y-%m-%d %H:%M:%S"))
+            .expect("the pattern fits");
+        let east = FixedOffset::east_opt(3_600).expect("an offset under a day");
+
+        assert_eq!(
+            parsed.to_datetime_with_timezone(&east).map(|instant| instant.timestamp()),
+            Ok(1_709_204_400)
+        );
+        assert_eq!(
+            parsed.to_datetime_with_timezone(&Utc).map(|instant| instant.timestamp()),
+            Ok(1_709_208_000)
+        );
+        assert_eq!(parsed.to_datetime().err(), Some(ParseError::NotEnough));
+        assert_eq!(parsed.to_naive_date(), Ok(leap_day()));
+        assert_eq!(
+            parsed.to_naive_time(),
+            NaiveTime::from_hms_opt(12, 0, 0).ok_or(ParseError::Invalid)
+        );
+
+        let mut with_offset = Parsed::new();
+        parse(&mut with_offset, "2024-02-29 12:00:00 +02:00", StrftimeItems::new("%F %T %:z"))
+            .expect("the pattern fits");
+        assert_eq!(
+            with_offset.to_datetime_with_timezone(&east).err(),
+            Some(ParseError::Impossible)
+        );
+    }
+}
+
+mod durations_as_text {
+    use teseladb_columns::time::{FixedOffset, NaiveDate, TimeDelta};
+
+    #[test]
+    fn a_duration_is_written_in_seconds_with_the_fraction_it_needs() {
+        assert_eq!(TimeDelta::zero().to_string(), "P0D");
+        assert_eq!(TimeDelta::seconds(90).to_string(), "PT90S");
+        assert_eq!(TimeDelta::milliseconds(90_500).to_string(), "PT90.5S");
+        assert_eq!(TimeDelta::nanoseconds(1).to_string(), "PT0.000000001S");
+        assert_eq!(TimeDelta::microseconds(-1_250_000).to_string(), "-PT1.25S");
+        assert_eq!(TimeDelta::days(-2).to_string(), "-PT172800S");
+    }
+
+    #[test]
+    fn a_duration_and_an_offset_are_taken_from_a_date_with_a_time() {
+        let noon = NaiveDate::from_ymd_opt(2024, 3, 1)
+            .and_then(|date| date.and_hms_opt(12, 0, 0))
+            .expect("a time");
+        let east = FixedOffset::east_opt(5 * 3_600 + 1_800).expect("an offset under a day");
+
+        assert_eq!((noon - TimeDelta::hours(36)).to_string(), "2024-02-29 00:00:00");
+        assert_eq!((noon - east).to_string(), "2024-03-01 06:30:00");
+    }
+}
+
+mod local_times {
+    use teseladb_columns::time::LocalResult;
+
+    #[test]
+    fn a_local_time_that_is_one_instant_gives_it() {
+        assert_eq!(LocalResult::Single(7).unwrap(), 7);
+    }
+
+    #[test]
+    #[should_panic(expected = "No such local time")]
+    fn a_local_time_the_clocks_skipped_has_no_instant_to_give() {
+        let _ = LocalResult::<i32>::None.unwrap();
+    }
+
+    #[test]
+    #[should_panic(expected = "Ambiguous local time")]
+    fn a_local_time_the_clocks_showed_twice_has_two() {
+        let _ = LocalResult::Ambiguous(1, 2).unwrap();
+    }
+}

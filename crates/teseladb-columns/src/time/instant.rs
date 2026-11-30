@@ -13,8 +13,6 @@ const MILLIS_OF_SECOND: i64 = 1_000;
 const MICROS_OF_SECOND: i64 = 1_000_000;
 const NANOS_OF_MILLI: i64 = 1_000_000;
 const NANOS_OF_MICRO: i64 = 1_000;
-const SECONDS_OF_MINUTE: i32 = 60;
-const MINUTES_OF_HOUR: i32 = 60;
 
 /// An instant and the offset of the zone it is read in. Two of them are the same when their instant is, whatever
 /// the zone of each.
@@ -66,7 +64,7 @@ impl<Tz: TimeZone> DateTime<Tz> {
 
     /// The day and the time of day the clocks of the zone show. Next to the first and the last date the day may
     /// be one no date has, and it still has a year and a day of the week.
-    fn local(&self) -> (super::date::Day, NaiveTime) {
+    pub(super) fn local(&self) -> (super::date::Day, NaiveTime) {
         let (time, days) = self.datetime.time().shifted(self.offset.fix().local_minus_utc());
         (super::date::Day(i64::from(self.datetime.date().to_epoch_days()) + days), time)
     }
@@ -211,16 +209,7 @@ impl<Tz: TimeZone> DateTime<Tz> {
     /// hours and minutes.
     #[must_use]
     pub fn to_rfc3339(&self) -> String {
-        let offset = self.offset.fix().local_minus_utc();
-        let sign = if offset < 0 { '-' } else { '+' };
-        // An offset with seconds is written to its nearest minute.
-        let minutes = (offset.abs() + SECONDS_OF_MINUTE / 2) / SECONDS_OF_MINUTE;
-        format!(
-            "{:?}{sign}{:02}:{:02}",
-            self.naive_local(),
-            minutes / MINUTES_OF_HOUR,
-            minutes % MINUTES_OF_HOUR
-        )
+        self.to_rfc3339_opts(super::SecondsFormat::AutoSi, false)
     }
 }
 

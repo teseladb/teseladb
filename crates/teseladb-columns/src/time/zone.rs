@@ -58,6 +58,20 @@ pub enum LocalResult<T> {
 }
 
 impl<T> LocalResult<T> {
+    /// The instant of a local time that is one.
+    ///
+    /// # Panics
+    ///
+    /// When the clocks of the zone skipped the local time or showed it twice.
+    #[must_use]
+    pub fn unwrap(self) -> T {
+        match self {
+            Self::Single(only) => only,
+            Self::None => panic!("No such local time"),
+            Self::Ambiguous(..) => panic!("Ambiguous local time"),
+        }
+    }
+
     /// The instant, when it is the only one.
     pub fn single(self) -> Option<T> {
         match self {

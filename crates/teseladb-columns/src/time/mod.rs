@@ -11,7 +11,9 @@ mod clock;
 mod date;
 mod datetime;
 mod delta;
+pub mod format;
 mod instant;
+pub mod prelude;
 mod text;
 mod zone;
 
@@ -19,8 +21,8 @@ pub use clock::{NaiveTime, Timelike};
 pub use date::{Datelike, IsoWeek, NaiveDate, Weekday};
 pub use datetime::NaiveDateTime;
 pub use delta::{Days, Duration, Months, TimeDelta};
+pub use format::{ParseError, SecondsFormat};
 pub use instant::DateTime;
-pub use text::ParseError;
 pub use zone::{FixedOffset, LocalResult, Offset, TimeZone, Utc};
 
 /// The seconds of a day and the nanoseconds of a second, as the arithmetic of this module counts them.

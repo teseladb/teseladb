@@ -291,3 +291,21 @@ impl Neg for TimeDelta {
         }
     }
 }
+
+/// A duration as ISO 8601 writes one in seconds: `PT90.5S`, `P0D` when it is empty, and a `-` before a negative
+/// one, which the standard does not have.
+impl std::fmt::Display for TimeDelta {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (length, sign) = if self.secs < 0 { (-*self, "-") } else { (*self, "") };
+        if length.secs == 0 && length.nanos == 0 {
+            return write!(f, "{sign}P0D");
+        }
+        write!(f, "{sign}PT{}", length.secs)?;
+        if length.nanos > 0 {
+            // The fraction without the zeros at its end.
+            let text = format!("{:09}", length.nanos);
+            write!(f, ".{}", text.trim_end_matches('0'))?;
+        }
+        f.write_str("S")
+    }
+}

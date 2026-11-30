@@ -218,7 +218,7 @@ impl NaiveDate {
 
     /// The days from another date to this one, as a duration.
     #[must_use]
-    pub const fn signed_duration_since(&self, other: Self) -> TimeDelta {
+    pub const fn signed_duration_since(self, other: Self) -> TimeDelta {
         TimeDelta::days(self.days as i64 - other.days as i64)
     }
 }
@@ -281,6 +281,12 @@ impl Weekday {
         (self.num_days_from_sunday() + 6) % 7
     }
 
+    /// The days from the last `other` day of the week to this one: 0 when it is that day.
+    #[must_use]
+    pub fn days_since(&self, other: Weekday) -> u32 {
+        (self.num_days_from_monday() + 7 - other.num_days_from_monday()) % 7
+    }
+
     /// The days since the last Sunday: 0 for a Sunday and 6 for a Saturday.
     #[must_use]
     pub fn num_days_from_sunday(&self) -> u32 {
@@ -341,7 +347,7 @@ pub trait Datelike {
 
 /// A day by its number from 1970-01-01, which may be a day past the bounds of the dates: the one the clocks of a
 /// zone show at an instant next to the first or the last date.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub(super) struct Day(pub(super) i64);
 
 impl Datelike for Day {

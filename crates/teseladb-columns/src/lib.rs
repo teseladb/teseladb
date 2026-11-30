@@ -14,3 +14,5 @@ pub mod time;
 
 #[cfg(test)]
 pub(crate) mod test_rand;
+#[cfg(test)]
+pub(crate) mod test_snapshot;

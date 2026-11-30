@@ -5,6 +5,10 @@
 
 use std::ops::{Add, Sub};
 
+pub mod cast;
+
+pub use cast::{AsPrimitive, NumCast, ToPrimitive, Zero, cast};
+
 /// A subtraction that answers `None` when the result does not fit.
 pub trait CheckedSub: Sized {
     /// `self - other`, or `None` when it overflows.
@@ -35,32 +39,6 @@ pub trait WrappingShr: Sized {
     fn wrapping_shr(&self, places: u32) -> Self;
 }
 
-/// A number that becomes a whole one of 64 bits when its value, without its fraction, fits there.
-pub trait ToPrimitive {
-    /// The value toward zero, or `None` when it is not a number or does not fit.
-    fn to_i64(&self) -> Option<i64>;
-    /// The value toward zero as a whole number of 32 bits, or `None` when it is not a number or does not fit.
-    fn to_i32(&self) -> Option<i32>;
-}
-
-impl ToPrimitive for f64 {
-    #[inline]
-    fn to_i64(&self) -> Option<i64> {
-        // Both bounds are powers of two, which a double holds exactly: -2^63 fits and 2^63 does not.
-        const LEAST: f64 = i64::MIN as f64;
-        const PAST_MOST: f64 = i64::MAX as f64;
-        (*self >= LEAST && *self < PAST_MOST).then_some(*self as i64)
-    }
-
-    #[inline]
-    fn to_i32(&self) -> Option<i32> {
-        // What is cut toward zero fits from just over one less than the least to just under one more than the most.
-        const UNDER_LEAST: f64 = i32::MIN as f64 - 1.0;
-        const PAST_MOST: f64 = i32::MAX as f64 + 1.0;
-        (*self > UNDER_LEAST && *self < PAST_MOST).then_some(*self as i32)
-    }
-}
-
 impl CheckedMul for crate::buffer::i256 {
     #[inline]
     fn checked_mul(&self, other: &Self) -> Option<Self> {
@@ -72,39 +50,9 @@ impl CheckedMul for crate::buffer::i256 {
 pub trait Integer: Copy + Ord + Add<Output = Self> + Sub<Output = Self> {
     /// The number zero.
     fn zero() -> Self;
+    /// The number one.
+    fn one() -> Self;
 }
-
-/// A whole number of the machine that becomes one of another width when its value fits there.
-pub trait NumCast: Sized {
-    /// The value in the widest signed integer, which holds every value of every other.
-    fn to_wide(self) -> i128;
-    /// The value of that width in this one, or `None` when it does not fit.
-    fn from_wide(wide: i128) -> Option<Self>;
-}
-
-/// The value of a whole number in another width, or `None` when it does not fit.
-#[inline]
-pub fn cast<T: NumCast, U: NumCast>(value: T) -> Option<U> {
-    U::from_wide(value.to_wide())
-}
-
-macro_rules! num_cast {
-    ($($native:ty),+) => {
-        $(impl NumCast for $native {
-            #[inline]
-            fn to_wide(self) -> i128 {
-                self as i128
-            }
-
-            #[inline]
-            fn from_wide(wide: i128) -> Option<Self> {
-                <$native>::try_from(wide).ok()
-            }
-        })+
-    };
-}
-
-num_cast!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
 
 macro_rules! integer {
     ($($native:ty),+) => {
@@ -147,6 +95,11 @@ macro_rules! integer {
             #[inline]
             fn zero() -> Self {
                 0
+            }
+
+            #[inline]
+            fn one() -> Self {
+                1
             }
         })+
     };

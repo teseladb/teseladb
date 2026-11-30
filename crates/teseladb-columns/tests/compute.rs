@@ -479,3 +479,154 @@ mod arith {
         assert_eq!(integers(&day), vec![Some(29), None]);
     }
 }
+
+mod cast {
+    use std::rc::Rc;
+
+    use teseladb_columns::array::types::{Date32Type, Float64Type, Int64Type};
+    use teseladb_columns::array::{
+        Array, ArrayRef, Date32Array, Decimal128Array, Float64Array, Int32Array, Int64Array,
+        RecordBatch, StringArray, TimestampSecondArray,
+    };
+    use teseladb_columns::compute::cast::display::{ArrayFormatter, FormatOptions};
+    use teseladb_columns::compute::cast::parse::{Parser, string_to_timestamp_nanos};
+    use teseladb_columns::compute::cast::pretty::pretty_format_batches;
+    use teseladb_columns::compute::cast::{CastOptions, can_cast_types, cast, cast_with_options};
+    use teseladb_columns::schema::{DataType, Field, Schema, TimeUnit};
+
+    fn texts(array: &ArrayRef) -> Vec<Option<String>> {
+        let array = array.as_any().downcast_ref::<StringArray>().expect("texts");
+        array.iter().map(|text| text.map(str::to_string)).collect()
+    }
+
+    #[test]
+    fn numbers_become_the_text_a_person_would_write() {
+        let whole: ArrayRef = Rc::new(Int32Array::from(vec![Some(-7), None, Some(120)]));
+        let floats: ArrayRef = Rc::new(Float64Array::from(vec![1.0, 0.1, -2.5e-7, f64::INFINITY]));
+
+        let whole = cast(&whole, &DataType::Utf8).expect("a number has a text");
+        let floats = cast(&floats, &DataType::Utf8).expect("a number has a text");
+
+        assert_eq!(texts(&whole), vec![Some("-7".to_string()), None, Some("120".to_string())]);
+        assert_eq!(
+            texts(&floats),
+            ["1.0", "0.1", "-2.5e-7", "inf"].map(|text| Some(text.to_string())).to_vec()
+        );
+    }
+
+    #[test]
+    fn a_text_that_is_not_a_number_is_null_or_an_error_as_asked() {
+        let written: ArrayRef =
+            Rc::new(StringArray::from(vec![Some("42"), Some(" 7"), Some("four"), None]));
+        let strict = CastOptions { safe: false, ..CastOptions::default() };
+
+        // The white space around a number is let in.
+        let lenient = cast(&written, &DataType::Int64).expect("what is not a number is null");
+        let refused = cast_with_options(&written, &DataType::Int64, &strict);
+
+        let lenient = lenient.as_any().downcast_ref::<Int64Array>().expect("whole numbers");
+        assert_eq!(lenient.iter().collect::<Vec<_>>(), vec![Some(42), Some(7), None, None]);
+        assert!(refused.is_err());
+    }
+
+    #[test]
+    fn a_number_that_does_not_fit_a_narrower_type_is_null_or_an_error() {
+        let wide: ArrayRef = Rc::new(Int64Array::from(vec![1, i64::from(i32::MAX) + 1]));
+        let strict = CastOptions { safe: false, ..CastOptions::default() };
+
+        let lenient = cast(&wide, &DataType::Int32).expect("what does not fit is null");
+
+        let lenient = lenient.as_any().downcast_ref::<Int32Array>().expect("whole numbers");
+        assert_eq!(lenient.iter().collect::<Vec<_>>(), vec![Some(1), None]);
+        assert!(cast_with_options(&wide, &DataType::Int32, &strict).is_err());
+    }
+
+    #[test]
+    fn a_float_becomes_a_decimal_rounded_to_its_scale() {
+        let floats: ArrayRef = Rc::new(Float64Array::from(vec![Some(1.005), Some(-2.5), None]));
+
+        let decimals = cast(&floats, &DataType::Decimal128(10, 2)).expect("the values fit");
+
+        let decimals = decimals.as_any().downcast_ref::<Decimal128Array>().expect("decimals");
+        assert_eq!(decimals.iter().collect::<Vec<_>>(), vec![Some(100), Some(-250), None]);
+        assert_eq!(decimals.value_as_string(1), "-2.50");
+    }
+
+    #[test]
+    fn a_date_is_read_from_its_text_and_written_back() {
+        let written: ArrayRef =
+            Rc::new(StringArray::from(vec![Some("2024-02-29"), Some("2023-02-29"), None]));
+
+        let dates = cast(&written, &DataType::Date32).expect("what is not a date is null");
+        let back = cast(&dates, &DataType::Utf8).expect("a date has a text");
+
+        let dates = dates.as_any().downcast_ref::<Date32Array>().expect("dates");
+        assert_eq!(dates.iter().collect::<Vec<_>>(), vec![Some(19_782), None, None]);
+        assert_eq!(texts(&back), vec![Some("2024-02-29".to_string()), None, None]);
+    }
+
+    #[test]
+    fn an_instant_is_written_in_its_zone() {
+        let instants = TimestampSecondArray::from(vec![1_709_208_000]).with_timezone("+02:00");
+        let instants: ArrayRef = Rc::new(instants);
+
+        let written = cast(&instants, &DataType::Utf8).expect("an instant has a text");
+
+        assert_eq!(texts(&written), vec![Some("2024-02-29T14:00:00+02:00".to_string())]);
+    }
+
+    #[test]
+    fn the_casts_there_are_can_be_asked_for() {
+        assert!(can_cast_types(&DataType::Utf8, &DataType::Timestamp(TimeUnit::Nanosecond, None)));
+        assert!(can_cast_types(&DataType::Int8, &DataType::Decimal128(5, 1)));
+        assert!(!can_cast_types(&DataType::Boolean, &DataType::Date32));
+    }
+
+    #[test]
+    fn a_value_is_read_from_text_by_the_type_it_is_for() {
+        assert_eq!(Int64Type::parse("-12"), Some(-12));
+        assert_eq!(Int64Type::parse("12.5"), None);
+        assert_eq!(Float64Type::parse("1e3"), Some(1000.0));
+        assert_eq!(Date32Type::parse("1970-01-02"), Some(1));
+        assert_eq!(
+            string_to_timestamp_nanos("1970-01-01T00:00:01.5Z").expect("an instant"),
+            1_500_000_000
+        );
+        assert_eq!(string_to_timestamp_nanos("1970-01-01 01:00:00+01:00").expect("an instant"), 0);
+        assert!(string_to_timestamp_nanos("yesterday").is_err());
+    }
+
+    #[test]
+    fn a_formatter_writes_each_value_and_what_it_was_told_for_a_null() {
+        let values = Int32Array::from(vec![Some(5), None]);
+        let options = FormatOptions::default().with_null("nothing");
+
+        let formatter = ArrayFormatter::try_new(&values, &options).expect("a number has a text");
+
+        assert_eq!(formatter.value(0).to_string(), "5");
+        assert_eq!(formatter.value(1).to_string(), "nothing");
+    }
+
+    #[test]
+    fn a_batch_is_drawn_as_a_table_of_text() {
+        let schema = Rc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("name", DataType::Utf8, true),
+        ]));
+        let ids: ArrayRef = Rc::new(Int32Array::from(vec![1, 20]));
+        let names: ArrayRef = Rc::new(StringArray::from(vec![Some("ada"), None]));
+        let batch = RecordBatch::try_new(schema, vec![ids, names]).expect("columns of one length");
+
+        let table = pretty_format_batches(&[batch]).expect("every value has a text").to_string();
+
+        let expected = [
+            "+----+------+",
+            "| id | name |",
+            "+----+------+",
+            "| 1  | ada  |",
+            "| 20 |      |",
+            "+----+------+",
+        ];
+        assert_eq!(table.lines().collect::<Vec<_>>(), expected);
+    }
+}
