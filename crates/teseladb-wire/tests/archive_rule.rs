@@ -381,3 +381,41 @@ fn a_rule_blocks_the_downgrade_of_the_feature_version() {
     let r = m.run("admin", json(r#"{"setFeatureCompatibilityVersion":"8.0","confirm":true}"#));
     assert_eq!(field(&r, "ok"), &Value::Double(1.0), "{r:?}");
 }
+
+/// The reference dump tool lists a collection's options from `listCollections`, `archive` among
+/// them, and the reference restore tool gives them all to `create` (025 FR-068): the restored
+/// collection gets the same rule and none of the dumped manifest, a manifest without rule sets
+/// nothing, and a cluster that cannot take the rule creates nothing.
+#[test]
+fn create_takes_the_archive_rule_a_dump_listed() {
+    let mut m = node();
+    ok(&mut m, r#"{"create":"events"}"#);
+    ok(&mut m, r#"{"collMod":"events","archive":{"field":"t","afterSeconds":60,"release":true}}"#);
+    let events = id_of(&m, "events");
+    add_entry(&mut m, events, 10, true);
+    let dumped = listed(&mut m, "events");
+    assert_eq!(dumped, shown(Some(("t", 60, true)), 1, 4, 10));
+    let create = |coll: &str, archive: &Value| {
+        doc(&[("create", Value::from(coll)), ("archive", archive.clone())])
+    };
+    let r = m.run("db", create("copy", &dumped));
+    assert_eq!(field(&r, "ok"), &Value::Double(1.0), "{r:?}");
+    assert_eq!(listed(&mut m, "copy"), shown(Some(("t", 60, true)), 0, 0, 0));
+
+    // A manifest kept after its rule was taken away: nothing to set.
+    let r = m.run("db", create("no_rule", &shown(None, 3, 12, 30)));
+    assert_eq!(field(&r, "ok"), &Value::Double(1.0), "{r:?}");
+    assert_eq!(listed(&mut m, "no_rule"), Value::Null);
+
+    // `purge` and any other field are not a listed rule.
+    let purge = Value::Document(Document::new().with("purge", true));
+    let r = m.run("db", create("purged", &purge));
+    assert_eq!(field(&r, "codeName"), &Value::from("IDLUnknownField"), "{r:?}");
+
+    // A cluster without the archive url refuses it and creates nothing.
+    let mut bare = Mem::new();
+    let r = bare.run("db", create("events", &dumped));
+    assert_eq!(field(&r, "code"), &Value::Int32(INVALID_OPTIONS), "{r:?}");
+    assert_eq!(field(&r, "errmsg"), &Value::from(NOT_READY), "{r:?}");
+    assert!(bare.catalog.collections.is_empty(), "nothing created");
+}
