@@ -103,8 +103,9 @@ fn unit_of(code: i16) -> Result<TimeUnit, ArrowError> {
     })
 }
 
+/// A well-formed message the node has no column type for, told apart from damaged bytes.
 fn unsupported(what: &str) -> ArrowError {
-    ArrowError::IpcError(format!("the exchange format of the node does not read {what}"))
+    ArrowError::NotYetImplemented(format!("the exchange format of the node does not read {what}"))
 }
 
 fn not_written(data_type: &DataType) -> ArrowError {

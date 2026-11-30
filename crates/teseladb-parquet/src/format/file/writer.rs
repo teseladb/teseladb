@@ -17,7 +17,6 @@
 
 //! [`SerializedFileWriter`]: Low level Parquet writer API
 
-#[cfg(feature = "arrow")]
 use crate::bytes::Bytes;
 use crate::format::bloom_filter::Sbbf;
 use crate::format::file::metadata::page_index::PageIndex;
@@ -366,7 +365,6 @@ impl<W: Write> SerializedFileWriter<W> {
     }
 
     /// Returns a reference to schema descriptor Rc.
-    #[cfg(feature = "arrow")]
     pub(crate) fn schema_descr_ptr(&self) -> &SchemaDescPtr {
         &self.descr
     }
@@ -678,7 +676,6 @@ impl<'a, W: Write> SerializedRowGroupWriter<'a, W> {
     /// `pages` must yield the chunk's compressed bytes in final file order
     /// (the dictionary page, if any, first) and together total exactly the
     /// compressed size recorded in `close`.
-    #[cfg(feature = "arrow")]
     pub(crate) fn append_column_from_pages<I>(
         &mut self,
         pages: I,
@@ -981,12 +978,9 @@ mod tests {
 
     use crate::bytes::Bytes;
     use std::fs::File;
-    #[cfg(feature = "arrow")]
     use teseladb_columns::array::RecordBatchReader;
 
-    #[cfg(feature = "arrow")]
     use crate::format::arrow::ArrowWriter;
-    #[cfg(feature = "arrow")]
     use crate::format::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use crate::format::basic::{
         ColumnOrder, Compression, ConvertedType, Encoding, LogicalType, Repetition, SortOrder, Type,
@@ -2197,7 +2191,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "arrow")]
     fn test_byte_stream_split_extended_roundtrip() {
         let path = format!(
             "{}/byte_stream_split_extended.gzip.parquet",
@@ -2310,7 +2303,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_rewrite_no_page_indexes() {
         let file = get_test_file("alltypes_tiny_pages.parquet");
         let metadata = ParquetMetaDataReader::new()
@@ -2342,7 +2334,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_rewrite_missing_column_index() {
         // this file has an INT96 column that lacks a column index entry
         let file = get_test_file("alltypes_tiny_pages.parquet");
@@ -2379,7 +2370,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_int96_interop() {
         // this file has an INT96 column. rewrite it with min/max statistics sorted per
         // recent changes to the spec. (see https://github.com/apache/parquet-format/pull/584)

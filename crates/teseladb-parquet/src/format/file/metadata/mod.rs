@@ -47,7 +47,6 @@
 //! # Examples
 //!
 //! Please see [`external_metadata.rs`]
-#[cfg(feature = "arrow")]
 mod dictionary;
 mod footer_tail;
 mod memory;

@@ -49,6 +49,12 @@ pub struct Interner<S: Storage> {
     storage: S,
 }
 
+impl<S: Storage + Default> Default for Interner<S> {
+    fn default() -> Self {
+        Self::new(S::default())
+    }
+}
+
 impl<S: Storage> Interner<S> {
     /// Create a new `Interner` with the provided storage
     pub fn new(storage: S) -> Self {
@@ -87,7 +93,6 @@ impl<S: Storage> Interner<S> {
     }
 
     /// Unwraps the inner storage
-    #[cfg(feature = "arrow")]
     pub fn into_inner(self) -> S {
         self.storage
     }

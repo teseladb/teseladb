@@ -115,7 +115,6 @@ pub struct PageStoreArgs<'a> {
 
 impl PageStoreArgs<'_> {
     // Constructed only by the Arrow writer; without that feature there is no caller.
-    #[cfg(feature = "arrow")]
     pub(crate) fn new(
         column_index: usize,
         column_descriptor: &ColumnDescriptor,

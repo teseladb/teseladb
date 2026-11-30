@@ -28,7 +28,7 @@ thread_local! {
 }
 
 /// A generator with a seed of its own, the next one of this thread.
-fn rng() -> StdRng {
+pub(crate) fn rng() -> StdRng {
     NEXT_SEED.with(|seed| {
         let next = seed.get().wrapping_add(1);
         seed.set(next);

@@ -364,14 +364,12 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "Expected positive batch size, found: 0")]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_triplet_zero_batch_size() {
         let column_path = ColumnPath::from(vec!["b_struct".to_string(), "b_c_int".to_string()]);
         test_column_in_file("nulls.snappy.parquet", 0, &column_path, &[], &[], &[]);
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_triplet_null_column() {
         let path = vec!["b_struct", "b_c_int"];
         let values = vec![];
@@ -381,7 +379,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_triplet_required_column() {
         let path = vec!["ID"];
         let values = vec![Field::Long(8)];
@@ -391,7 +388,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_triplet_optional_column() {
         let path = vec!["nested_struct", "A"];
         let values = vec![Field::Int(1), Field::Int(7)];
@@ -401,7 +397,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_triplet_optional_list_column() {
         let path = vec!["a", "list", "element", "list", "element", "list", "element"];
         let values = vec![
@@ -427,7 +422,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_triplet_optional_map_column() {
         let path = vec!["a", "key_value", "value", "key_value", "key"];
         let values = vec![
@@ -552,7 +546,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_current_def_level_safe_after_exhaustion() {
         let mut iter = open_triplet_iter("nulls.snappy.parquet", &["b_struct", "b_c_int"], 256);
         while matches!(iter.read_next(), Ok(true)) {}
@@ -561,7 +554,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_current_rep_level_safe_after_exhaustion() {
         let mut iter = open_triplet_iter(
             "nested_lists.snappy.parquet",

@@ -635,7 +635,6 @@ impl<R: ChunkReader> SerializedPageReader<R> {
     }
 
     /// Stub No-op implementation when encryption is disabled.
-    #[cfg(feature = "arrow")]
     pub(crate) fn add_crypto_context(
         self,
         _rg_idx: usize,
@@ -1257,7 +1256,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_cursor_and_file_has_the_same_behaviour() {
         let mut buf: Vec<u8> = Vec::new();
         get_test_file("alltypes_plain.parquet").read_to_end(&mut buf).unwrap();
@@ -1276,7 +1274,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_file_reader_try_from() {
         // Valid file path
         let test_file = get_test_file("alltypes_plain.parquet");
@@ -1311,7 +1308,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_file_reader_into_iter() {
         let path = get_test_path("alltypes_plain.parquet");
         let reader = SerializedFileReader::try_from(path.as_path()).unwrap();
@@ -1322,7 +1318,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_file_reader_into_iter_project() {
         let path = get_test_path("alltypes_plain.parquet");
         let reader = SerializedFileReader::try_from(path.as_path()).unwrap();
@@ -1335,7 +1330,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_reuse_file_chunk() {
         // This test covers the case of maintaining the correct start position in a file
         // stream for each column reader after initializing and moving to the next one
@@ -1357,7 +1351,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_file_reader() {
         let test_file = get_test_file("alltypes_plain.parquet");
         let reader_result = SerializedFileReader::new(test_file);
@@ -1442,7 +1435,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_file_reader_datapage_v2() {
         let test_file = get_test_file("datapage_v2.snappy.parquet");
         let reader_result = SerializedFileReader::new(test_file);
@@ -1530,7 +1522,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_file_reader_empty_compressed_datapage_v2() {
         // this file has a compressed datapage that un-compresses to 0 bytes
         let test_file = get_test_file("page_v2_empty_compressed.parquet");
@@ -1616,7 +1607,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_file_reader_empty_datapage_v2() {
         // this file has 0 bytes compressed datapage that un-compresses to 0 bytes
         let test_file = get_test_file("datapage_v2_empty_datapage.snappy.parquet");
@@ -1729,7 +1719,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_peek_next_page_offset_matches_actual() -> Result<()> {
         let test_file = get_test_file("alltypes_plain.parquet");
         let reader = SerializedFileReader::new(test_file)?;
@@ -1773,7 +1762,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_page_iterator() {
         let file = get_test_file("alltypes_plain.parquet");
         let file_reader = Rc::new(SerializedFileReader::new(file).unwrap());
@@ -1804,7 +1792,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_file_reader_key_value_metadata() {
         let file = get_test_file("binary.parquet");
         let file_reader = Rc::new(SerializedFileReader::new(file).unwrap());
@@ -1823,7 +1810,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_file_reader_optional_metadata() {
         // file with optional metadata: bloom filters, encoding stats, column index and offset index.
         let file = get_test_file("data_index_bloom_encoding_stats.parquet");
@@ -1853,7 +1839,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_file_reader_page_stats_mask() {
         let file = get_test_file("alltypes_tiny_pages.parquet");
         let options = ReadOptionsBuilder::new().with_encoding_stats_as_mask(true).build();
@@ -1869,7 +1854,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_file_reader_page_stats_skipped() {
         let file = get_test_file("alltypes_tiny_pages.parquet");
 
@@ -1908,7 +1892,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_file_reader_size_stats_skipped() {
         let file = get_test_file("repeated_primitive_no_list.parquet");
 
@@ -1945,7 +1928,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_file_reader_with_no_filter() -> Result<()> {
         let test_file = get_test_file("alltypes_plain.parquet");
         let origin_reader = SerializedFileReader::new(test_file)?;
@@ -1956,7 +1938,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_file_reader_filter_row_groups_with_predicate() -> Result<()> {
         let test_file = get_test_file("alltypes_plain.parquet");
         let read_options = ReadOptionsBuilder::new().with_predicate(Box::new(|_, _| false)).build();
@@ -1967,7 +1948,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_file_reader_filter_row_groups_with_range() -> Result<()> {
         let test_file = get_test_file("alltypes_plain.parquet");
         let origin_reader = SerializedFileReader::new(test_file)?;
@@ -1991,7 +1971,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_file_reader_filter_row_groups_and_range() -> Result<()> {
         let test_file = get_test_file("alltypes_tiny_pages.parquet");
         let origin_reader = SerializedFileReader::new(test_file)?;
@@ -2062,7 +2041,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     // Use the format's tools to get below pageIndex info
     // !```
     // parquet-tools column-index ./data_index_bloom_encoding_stats.parquet
@@ -2117,7 +2095,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_page_index_reader_all_type() {
         let test_file = get_test_file("alltypes_tiny_pages_plain.parquet");
         let builder = ReadOptionsBuilder::new();
@@ -2342,7 +2319,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_skip_next_page_with_dictionary_page() {
         let test_file = get_test_file("alltypes_tiny_pages.parquet");
         let builder = ReadOptionsBuilder::new();
@@ -2389,7 +2365,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_skip_page_with_offset_index() {
         let test_file = get_test_file("alltypes_tiny_pages_plain.parquet");
         let builder = ReadOptionsBuilder::new();
@@ -2420,7 +2395,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_skip_page_without_offset_index() {
         let test_file = get_test_file("alltypes_tiny_pages_plain.parquet");
 
@@ -2451,7 +2425,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_peek_page_with_dictionary_page() {
         let test_file = get_test_file("alltypes_tiny_pages.parquet");
         let builder = ReadOptionsBuilder::new();
@@ -2496,7 +2469,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_peek_page_with_dictionary_page_without_offset_index() {
         let test_file = get_test_file("alltypes_tiny_pages.parquet");
 
@@ -2581,7 +2553,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_multi_gz() {
         let file = get_test_file("concatenated_gzip_members.parquet");
         let reader = SerializedFileReader::new(file).unwrap();
@@ -2605,7 +2576,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_byte_stream_split_extended() {
         let path = format!(
             "{}/byte_stream_split_extended.gzip.parquet",
@@ -2763,7 +2733,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_reuse_schema() {
         let file = get_test_file("alltypes_plain.parquet");
         let file_reader = SerializedFileReader::new(file.try_clone().unwrap()).unwrap();
@@ -2782,7 +2751,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_read_unknown_logical_type() {
         let file = get_test_file("unknown-logical-type.parquet");
         let reader = SerializedFileReader::new(file).expect("Error opening file");
