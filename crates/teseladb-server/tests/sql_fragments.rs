@@ -20,6 +20,7 @@ use teseladb_server::sql_fragments::{
     Coordination, FragmentRun, MOST_PIECES_AWAY, Outcome, PieceOut, Progress, Verdict, end_frame,
     next_tick, read_mark,
 };
+use teseladb_sqlexec::counters::RemoteCounters;
 use teseladb_sqlexec::driver::MemorySpillStore;
 use teseladb_sqlexec::error::{CodedError, code_of};
 use teseladb_sqlexec::fragment::OutKind;
@@ -55,6 +56,53 @@ fn a_fragment_gives_every_row_of_its_range_once_telling_its_pieces_first_and_its
     for receiver in &exchange.receivers {
         assert!(receiver.is_finished());
     }
+}
+
+/// A fragment of `spec(kind, partitions)` of an `EXPLAIN ANALYZE`: its specification tells it to count.
+fn open_analyzed(host: &mut Host, kind: OutKind, partitions: u32) -> FragmentRun {
+    let mut analyzed = spec(kind, partitions);
+    analyzed.statement.analyze = true;
+    FragmentRun::open(COORDINATOR, frame(&analyzed, 0), host).expect("opened")
+}
+
+/// The counters of the `SqlEnd` a fragment ended well with, last of what it sent its coordinator.
+fn end_counters(exchange: &Exchange) -> &Bytes {
+    let last = exchange.to_coordinator.last().expect("a last frame");
+    let SqlFrame::End { reason: SqlEndReason::Done, counters, .. } = last else {
+        panic!("its end last: {last:?}")
+    };
+    counters
+}
+
+/// FR-039: the `SqlEnd` of a fragment of an `EXPLAIN ANALYZE` that ends well carries what its operators did over
+/// every piece, by their number; that of any other statement carries none, and its fragment counted nothing.
+#[test]
+fn only_a_fragment_of_an_explain_analyze_tells_its_coordinator_what_its_operators_did() {
+    let mut host = Host::new(10_000, 1_000);
+    let mut fragment = open(&mut host, OutKind::Gather, 1);
+    let mut exchange = Exchange::new(1, 1);
+    exchange.open(&mut fragment);
+    let progress = run(&mut fragment, &mut host, &mut exchange, 100_000);
+    assert_eq!(progress, Some(Progress::Ended(Outcome::Done)));
+    assert!(end_counters(&exchange).is_empty(), "a plain statement's end carries no counters");
+    assert!(fragment.counters().operators.is_empty(), "and its fragment counted nothing");
+
+    let mut host = Host::new(10_000, 1_000);
+    let mut fragment = open_analyzed(&mut host, OutKind::Gather, 1);
+    let mut exchange = Exchange::new(1, 1);
+    exchange.open(&mut fragment);
+    let progress = run(&mut fragment, &mut host, &mut exchange, 100_000);
+    assert_eq!(progress, Some(Progress::Ended(Outcome::Done)));
+    let counters =
+        RemoteCounters::decode(end_counters(&exchange)).expect("counters of this version");
+    assert_eq!(&counters, fragment.counters());
+    let reader = counters.operators.first().expect("the reader counted");
+    assert_eq!(reader.rows, 10_000, "every row of the ten pieces");
+    assert!(reader.batches >= 10, "{reader:?}");
+    assert!(counters.operators.iter().all(|op| op.steps > 0), "{counters:?}");
+    // What its top operator gave is what it sent.
+    let top = counters.operators.last().expect("a top operator");
+    assert_eq!(top.rows, exchange.numbers().len() as u64);
 }
 
 #[test]
@@ -432,6 +480,22 @@ fn pieces_read_away_in_any_order_give_every_row_once_and_end_their_fragment() {
         // Every piece was read away: ten plans, each at the fragment's mark, after the cut.
         assert_eq!(host.marks.borrow().len(), 11);
     }
+}
+
+/// FR-039: what the pieces of a fragment of an `EXPLAIN ANALYZE` read away count reaches its fragment's counters.
+#[test]
+fn what_pieces_read_away_count_reaches_their_fragments_counters() {
+    let mut host = Host::new(10_000, 1_000).with_queue(usize::MAX);
+    let mut fragment = open_analyzed(&mut host, OutKind::Gather, 1);
+    let mut exchange = Exchange::new(1, 1);
+    exchange.open(&mut fragment);
+    let progress = run_with_queue(&mut fragment, &mut host, &mut exchange, 100_000);
+    assert_eq!(progress, Some(Progress::Ended(Outcome::Done)));
+    assert_eq!(host.marks.borrow().len(), 11, "every piece was read away");
+    let counters = RemoteCounters::decode(end_counters(&exchange)).expect("counters");
+    let reader = counters.operators.first().copied().unwrap_or_default();
+    assert_eq!(reader.rows, 10_000);
+    assert!(counters.operators.iter().all(|op| op.steps > 0), "{counters:?}");
 }
 
 #[test]

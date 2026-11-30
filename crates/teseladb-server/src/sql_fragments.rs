@@ -23,12 +23,16 @@
 //! The seam with the node is [`FragmentHost`]; with the command path, [`Coordination`] (see `lanes/B5-frag.md`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use teseladb_columns::datatypes::SchemaRef;
 use teseladb_io::peer::{KeySpan, SqlBatch, SqlBatchBody, SqlEndReason, SqlFragment, SqlFrame};
 use teseladb_keys::Hlc;
 use teseladb_sqlexec::budget::Budget;
-use teseladb_sqlexec::driver::{Advance, MemorySpillStore, Node, Stepper};
+use teseladb_sqlexec::counters::RemoteCounters;
+use teseladb_sqlexec::driver::{
+    Advance, MemorySpillStore, Node, OperatorStats, PlanStats, Stepper,
+};
 use teseladb_sqlexec::error::{self as coded, CodedError, code_of};
 use teseladb_sqlexec::exchange::{ExchangeSender, Partitioning};
 use teseladb_sqlexec::fragment::{ExprSpec, FragmentSpec, OutKind};
@@ -161,6 +165,9 @@ pub enum PieceOut {
     Done {
         /// The piece.
         piece: u32,
+        /// What each operator of the piece did, by its number ([`Node::counted_each`]): the fragment adds them to
+        /// the counters it sends its coordinator (FR-039).
+        counters: Vec<OperatorStats>,
     },
     /// Reading the piece failed: the fragment ends with this error.
     Failed {
@@ -204,7 +211,7 @@ pub fn piece_failed(piece: u32, error: &SqlError) -> PieceOut {
 pub fn read_away(
     piece: &AwayPiece,
     spec: &FragmentSpec,
-    mut root: Node,
+    root: Node,
     schema: SchemaRef,
     env: &StatementEnv,
     units: u64,
@@ -223,23 +230,33 @@ pub fn read_away(
     };
     let mut stepper = Stepper::new();
     let mut store = MemorySpillStore::default();
+    // Only under `EXPLAIN ANALYZE` the piece's operators count (FR-039).
+    let (mut root, mut count) = PieceCount::start(root, spec.statement.analyze);
     loop {
         if stopped() {
             return;
         }
         let mut budget = Budget::new(units);
-        let advanced = stepper
-            .advance(&mut root, env, &mut budget, &mut |request| store.execute(request))
-            .and_then(|advanced| match advanced {
-                Advance::Batch(mut batch) => {
-                    for filter in &piece.filters {
-                        batch = filter.apply(&batch)?;
-                    }
-                    Ok(Some(encoder.encode(&batch)?))
+        let start = count.as_ref().map(|_| std::time::Instant::now());
+        let stepped =
+            stepper.advance(&mut root, env, &mut budget, &mut |request| store.execute(request));
+        if let Some(start) = start {
+            stepper.charge(&root, micros_since(start));
+        }
+        let advanced = stepped.and_then(|advanced| match advanced {
+            Advance::Batch(mut batch) => {
+                let given = batch.num_rows();
+                for filter in &piece.filters {
+                    batch = filter.apply(&batch)?;
                 }
-                Advance::Done => Ok(None),
-                Advance::Stepped(_) => Ok(Some(Vec::new())),
-            });
+                if let Some(count) = &mut count {
+                    count.filtered(given, batch.num_rows());
+                }
+                Ok(Some(encoder.encode(&batch)?))
+            }
+            Advance::Done => Ok(None),
+            Advance::Stepped(_) => Ok(Some(Vec::new())),
+        });
         match advanced {
             Ok(Some(rows)) => {
                 for (partition, bytes) in rows {
@@ -249,7 +266,8 @@ pub fn read_away(
                 }
             }
             Ok(None) => {
-                post(PieceOut::Done { piece: number });
+                let counters = count.as_ref().map(PieceCount::counters).unwrap_or_default();
+                post(PieceOut::Done { piece: number, counters });
                 return;
             }
             Err(error) => {
@@ -278,6 +296,52 @@ pub enum Progress {
     Waiting,
     /// It ended: its memory and files can go.
     Ended(Outcome),
+}
+
+/// What the operators of one piece do under `EXPLAIN ANALYZE` (FR-039): numbered by [`Node::counted_each`], with the
+/// rows of its top operator that the fragment's dynamic filters dropped after it, so its rows are those sent.
+#[derive(Debug)]
+struct PieceCount {
+    stats: Rc<PlanStats>,
+    /// Rows the top operator gave that the dynamic filters dropped.
+    dropped: u64,
+}
+
+impl PieceCount {
+    /// `root`, counted when `analyze`; otherwise as it is, with nothing to count.
+    fn start(root: Node, analyze: bool) -> (Node, Option<PieceCount>) {
+        if !analyze {
+            return (root, None);
+        }
+        let stats = Rc::new(PlanStats::default());
+        let root = root.counted_each(&stats);
+        (root, Some(PieceCount { stats, dropped: 0 }))
+    }
+
+    /// The top operator gave `given` rows of which `kept` passed the dynamic filters.
+    fn filtered(&mut self, given: usize, kept: usize) {
+        self.dropped += given.saturating_sub(kept) as u64;
+    }
+
+    /// What each operator did, by its number: the top one (the last) without the rows the dynamic filters dropped.
+    fn counters(&self) -> Vec<OperatorStats> {
+        let mut all = self.stats.all();
+        if let Some(top) = all.last_mut() {
+            top.rows = top.rows.saturating_sub(self.dropped);
+        }
+        all
+    }
+}
+
+/// The microseconds since `start`, as the counters of `EXPLAIN ANALYZE` take a step's time.
+pub fn micros_since(start: std::time::Instant) -> u64 {
+    u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
+/// `counters` as the bytes of the `SqlEnd` a fragment or a partition ends well with: what its operators did, by their
+/// number, and the peak of its memory (FR-039, `exchange-frames.md`).
+pub fn counters_bytes(counters: &RemoteCounters) -> Bytes {
+    Bytes::from_vec(counters.encode())
 }
 
 /// The seed of the statement's hash partitions: every sender of the statement takes the same.
@@ -320,6 +384,8 @@ struct Current {
     number: u32,
     root: Node,
     stepper: Stepper,
+    /// What its operators do, under `EXPLAIN ANALYZE` only.
+    count: Option<PieceCount>,
 }
 
 /// A leaf fragment on the node that holds its range.
@@ -342,6 +408,9 @@ pub struct FragmentRun {
     away: BTreeMap<u32, Away>,
     /// The error a piece read away failed with: the fragment ends with it at its next step.
     away_error: Option<CodedError>,
+    /// What its operators did over the pieces read to their end, here or away, and the peak of its memory: the
+    /// counters of its `SqlEnd` (FR-039).
+    counters: RemoteCounters,
 }
 
 impl Drop for FragmentRun {
@@ -426,7 +495,14 @@ impl FragmentRun {
             ended: None,
             away: BTreeMap::new(),
             away_error: None,
+            counters: RemoteCounters::default(),
         })
+    }
+
+    /// What its operators did so far, by their number, and the peak of its memory: what its `SqlEnd` carries when it
+    /// ends well.
+    pub fn counters(&self) -> &RemoteCounters {
+        &self.counters
     }
 
     /// The same fragment, its operators spilling to `store` (the node's temporary store on the shard it runs on).
@@ -450,9 +526,10 @@ impl FragmentRun {
                     None => {}
                 }
             }
-            PieceOut::Done { piece } => {
+            PieceOut::Done { piece, counters } => {
                 if let Some(away) = self.away.get_mut(&piece) {
                     away.done = true;
+                    self.counters.add(&counters);
                     self.settle();
                 }
             }
@@ -595,7 +672,19 @@ impl FragmentRun {
             if self.sender.waiting_frames() > 0 {
                 return Progress::Waiting;
             }
-            let done = done_frame(self.frame.statement, self.frame.fragment, SqlEndReason::Done);
+            // Counters only under `EXPLAIN ANALYZE`: any other statement's end carries none.
+            let counters = if self.spec.statement.analyze {
+                self.counters.held(env.memory.peak() as u64);
+                counters_bytes(&self.counters)
+            } else {
+                Bytes::default()
+            };
+            let done = SqlFrame::End {
+                statement: self.frame.statement,
+                fragment: Some(self.frame.fragment),
+                reason: SqlEndReason::Done,
+                counters,
+            };
             out.push((self.coordinator, done));
             return self.end(Outcome::Done);
         }
@@ -641,9 +730,10 @@ impl FragmentRun {
                 return Ok(Progress::Waiting);
             }
             let piece = &self.pieces[self.next_piece];
-            let root = host.piece_plan(&self.spec, piece, self.mark, &self.filters)?;
+            let planned = host.piece_plan(&self.spec, piece, self.mark, &self.filters)?;
+            let (root, count) = PieceCount::start(planned, self.spec.statement.analyze);
             self.next_piece += 1;
-            self.current = Some(Current { number, root, stepper: Stepper::new() });
+            self.current = Some(Current { number, root, stepper: Stepper::new(), count });
         }
         let Some(current) = self.current.as_mut() else {
             return Ok(Progress::Working);
@@ -661,16 +751,29 @@ impl FragmentRun {
                 store.execute(request)
             })?;
         let allowed = std::time::Duration::from_micros(units / crate::sql::driver::UNITS_PER_MICRO);
-        crate::sql::metrics::step(operator, start.elapsed(), allowed);
+        let elapsed = start.elapsed();
+        if current.count.is_some() {
+            // The step's time goes to the operator that took it, for `EXPLAIN ANALYZE` (FR-039).
+            let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+            current.stepper.charge(&current.root, micros);
+        }
+        crate::sql::metrics::step(operator, elapsed, allowed);
         match advanced {
             Advance::Batch(batch) => {
+                let given = batch.num_rows();
                 let mut batch = batch;
                 for filter in &self.filters {
                     batch = filter.apply(&batch)?;
                 }
+                if let Some(count) = &mut current.count {
+                    count.filtered(given, batch.num_rows());
+                }
                 self.sender.push(current.number, &batch)?;
             }
             Advance::Done => {
+                if let Some(count) = &current.count {
+                    self.counters.add(&count.counters());
+                }
                 self.sender.end_chunk(current.number);
                 self.current = None;
             }

@@ -105,3 +105,31 @@ fn a_filter_that_reaches_a_fragment_drops_the_rows_it_still_reads_and_goes_to_it
     assert!(planned.first().is_some_and(Vec::is_empty), "the first piece came before the filter");
     assert_eq!(planned.last(), Some(&vec![bound]), "the last piece's scan has it");
 }
+
+/// FR-039, FR-052: under `EXPLAIN ANALYZE`, the rows of a fragment's top operator are those it sent: what a dynamic
+/// filter that came while a piece was read drops after the operators does not count.
+#[test]
+fn the_rows_a_fragment_counts_are_those_its_dynamic_filters_let_through() {
+    let mut host = Host::new(10_000, 1_000);
+    let mut analyzed = spec(OutKind::Gather, 1);
+    analyzed.statement.analyze = true;
+    let mut fragment =
+        FragmentRun::open(COORDINATOR, frame(&analyzed, 0), &mut host).expect("opened");
+    let mut exchange = Exchange::new(1, 1);
+    exchange.open(&mut fragment);
+    assert_eq!(run(&mut fragment, &mut host, &mut exchange, 30), None);
+    let bound = filter("n", None, Some(Literal::Int64(4_999)));
+    let frame = SqlFrame::Filter {
+        statement: STATEMENT,
+        fragment: 0,
+        column: "n".into(),
+        filter: bound.encode().expect("encoded"),
+    };
+    fragment.on_frame(&frame).expect("taken");
+    let progress = run(&mut fragment, &mut host, &mut exchange, 100_000);
+    assert_eq!(progress, Some(Progress::Ended(Outcome::Done)));
+    let sent = exchange.numbers().len() as u64;
+    assert_eq!(sent, 5_000);
+    let top = fragment.counters().operators.last().copied().expect("a top operator");
+    assert_eq!(top.rows, sent, "{:?}", fragment.counters());
+}

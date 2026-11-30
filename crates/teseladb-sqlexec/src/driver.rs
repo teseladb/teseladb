@@ -53,6 +53,27 @@ impl Node {
         self
     }
 
+    /// This tree with each of its nodes counted in `stats` as its own operator, numbered after the operators of its
+    /// inputs (each node after its children, in their order) from 0: what a leaf fragment counts of the chain it runs
+    /// (the reader, the filter, the projection, the partial half, the limit) and sends its coordinator for
+    /// `EXPLAIN ANALYZE` (FR-039). A node already counted keeps its number and takes none.
+    #[must_use]
+    pub fn counted_each(mut self, stats: &Rc<PlanStats>) -> Self {
+        let mut next = 0;
+        self.probe_each(stats, &mut next);
+        self
+    }
+
+    fn probe_each(&mut self, stats: &Rc<PlanStats>, next: &mut usize) {
+        for child in &mut self.children {
+            child.probe_each(stats, next);
+        }
+        if self.probe.is_none() {
+            self.probe = Some(Probe { stats: Rc::clone(stats), operator: *next, top: true });
+            *next += 1;
+        }
+    }
+
     fn probe_all(&mut self, stats: &Rc<PlanStats>, operator: usize, top: bool) {
         if self.probe.is_some() {
             return;

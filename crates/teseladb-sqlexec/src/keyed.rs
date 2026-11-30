@@ -114,6 +114,9 @@ pub struct KeyedCut {
     pub partitions: Vec<(u32, u32)>,
     /// The schema of what each partition sends.
     pub schema: SchemaRef,
+    /// What each partition runs, as the plan's operator: the final half of the aggregation, or the join. `EXPLAIN`
+    /// shows it as the stage's one operator, and a partition's counters are its (FR-039).
+    pub operator: OperatorSpec,
 }
 
 fn join_name(kind: JoinType) -> Option<&'static str> {
@@ -379,7 +382,7 @@ pub fn keyed_cut(
     leaves: &dyn LeafFactory,
     batch_rows: u32,
 ) -> Option<KeyedCut> {
-    let (mut inputs, op) = match &plan.op {
+    let (mut inputs, op, operator) = match &plan.op {
         OperatorSpec::Aggregate(aggregate)
             if aggregate.mode == AggregateMode::Single && !aggregate.group_by.is_empty() =>
         {
@@ -391,8 +394,9 @@ pub fn keyed_cut(
             let columns: Vec<usize> = (0..aggregate.group_by.len()).collect();
             let names = key_names(&leaf.schema, &columns)?;
             keyed_out(&mut leaf, &names);
-            leaf.above = None;
-            (vec![leaf], StageOp::FinalAggregate)
+            // The final half, which the partitions run instead of the coordinator.
+            let last = leaf.above.take()?;
+            (vec![leaf], StageOp::FinalAggregate, last)
         }
         OperatorSpec::HashJoin(join) if !join.null_aware && !join.left_keys.is_empty() => {
             join_name(join.kind)?;
@@ -428,7 +432,7 @@ pub fn keyed_cut(
                 null_equal: join.null_equal,
                 build: choose_build_side(join.kind, left_plan.rows, right_plan.rows),
             };
-            (vec![left, right], op)
+            (vec![left, right], op, plan.op.clone())
         }
         _ => return None,
     };
@@ -459,7 +463,7 @@ pub fn keyed_cut(
         batch_rows,
         credit: 0,
     };
-    Some(KeyedCut { inputs, stage, partitions, schema: Rc::clone(&plan.schema) })
+    Some(KeyedCut { inputs, stage, partitions, schema: Rc::clone(&plan.schema), operator })
 }
 
 /// The schema of what `input` brings: what the fragments of its leaf send.

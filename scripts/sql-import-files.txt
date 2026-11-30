@@ -899,6 +899,7 @@ own	crates/teseladb-sqlexec/src/aggregate/groups.rs
 own	crates/teseladb-sqlexec/src/aggregate/mod.rs
 own	crates/teseladb-sqlexec/src/aggregate/weigh.rs
 own	crates/teseladb-sqlexec/src/budget.rs
+own	crates/teseladb-sqlexec/src/counters.rs
 own	crates/teseladb-sqlexec/src/cut.rs
 own	crates/teseladb-sqlexec/src/driver.rs
 own	crates/teseladb-sqlexec/src/error.rs
@@ -929,6 +930,7 @@ own	crates/teseladb-sqlexec/src/sort/merge.rs
 own	crates/teseladb-sqlexec/src/sort/mod.rs
 own	crates/teseladb-sqlexec/src/source.rs
 own	crates/teseladb-sqlexec/src/spill.rs
+own	crates/teseladb-sqlexec/src/spread_stages.rs
 own	crates/teseladb-sqlexec/src/stage.rs
 own	crates/teseladb-sqlexec/src/subquery.rs
 own	crates/teseladb-sqlexec/src/topk.rs

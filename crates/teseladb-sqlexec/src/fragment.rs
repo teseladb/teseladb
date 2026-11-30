@@ -159,6 +159,10 @@ pub struct StatementSpec {
     /// at the statement's mark, and whether the range's leader may serve the mark when that replica cannot (`false`
     /// for `secondary`). `None`: the leaders.
     pub replica: Option<bool>,
+    /// Whether the statement is an `EXPLAIN ANALYZE` (FR-039): the fragment, or the partition of a keyed stage,
+    /// counts what its operators do and sends it in its `SqlEnd`. Written only when `true`: absent, `false`, and a
+    /// node that does not know it counts nothing (its `SqlEnd` carries empty counters).
+    pub analyze: bool,
 }
 
 /// The specification of a leaf fragment.
@@ -478,6 +482,10 @@ impl FragmentSpec {
         if let Some(leader_ok) = self.statement.replica {
             statement.push("replica", Value::Boolean(leader_ok));
         }
+        // Only for `EXPLAIN ANALYZE`: the specification of every other statement is unchanged.
+        if self.statement.analyze {
+            statement.push("analyze", Value::Boolean(true));
+        }
         doc.push("statement", Value::Document(statement));
         doc.push("scan", Value::Document(scan));
         if let Some(filter) = &self.filter {
@@ -646,6 +654,11 @@ impl FragmentSpec {
                     seed: int(env, "seed")? as u64,
                     zone: env.get("zone").map(|_| string(env, "zone")).transpose()?,
                     replica: env.get("replica").map(|_| boolean(env, "replica")).transpose()?,
+                    analyze: env
+                        .get("analyze")
+                        .map(|_| boolean(env, "analyze"))
+                        .transpose()?
+                        .unwrap_or(false),
                 }
             }
         };
