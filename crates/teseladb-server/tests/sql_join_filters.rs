@@ -1,0 +1,232 @@
+//! 025 FR-052 (T110): the bounds of a hash join's build side reach the leaf fragments that still read its probe side,
+//! which pass over the blocks whose zone maps fall outside them (`teseladb_sql_blocks_total{kind="pruned"}`) and drop
+//! the rows outside them as they read them; the join gives the rows it gives without them.
+//!
+//! The probe table is larger than the credit of its exchange (`sqlExchangeCreditBytes` at its least), so its
+//! fragments still read when the build side is whole and the bounds come; its documents are in table files of small
+//! memtables, the keys in order, so the blocks of the keys outside the bounds are many. Each test runs in a process of
+//! its own: a node of one core, whose coordinator runs the join and whose pieces are read where their fragment runs,
+//! and a node of four cores with fold threads, whose pieces are read away and whose join may run spread over the
+//! cores of its ranges.
+
+#[cfg(target_os = "linux")]
+mod common;
+#[cfg(target_os = "linux")]
+#[path = "common/procs.rs"]
+mod procs;
+
+#[cfg(target_os = "linux")]
+use common::{Client, DataDir, READY, batch, config, ok, until};
+#[cfg(target_os = "linux")]
+use teseladb_bson::{Document, Value};
+#[cfg(target_os = "linux")]
+use teseladb_io::engine::disk::DiskPlace;
+#[cfg(target_os = "linux")]
+use teseladb_lsm::LsmConfig;
+#[cfg(target_os = "linux")]
+use teseladb_server::node::{Node, NodeConfig, lock_dir};
+
+#[cfg(target_os = "linux")]
+const DB: &str = "joins";
+/// Documents of the probe table `p`: `k` and `_id` from 0, `v = 10 k`.
+#[cfg(target_os = "linux")]
+const PROBE: i64 = 120_000;
+/// Documents of the probe table without a key.
+#[cfg(target_os = "linux")]
+const PROBE_NULLS: i64 = 10;
+/// The first key of the build table `b`, which holds [`BUILD`] keys from it.
+#[cfg(target_os = "linux")]
+const FIRST: i64 = 60_000;
+#[cfg(target_os = "linux")]
+const BUILD: i64 = 10;
+#[cfg(target_os = "linux")]
+const MEMTABLE: u64 = 64 << 10;
+/// The most bytes of blocks a piece of this binary covers.
+#[cfg(target_os = "linux")]
+const PIECE_BYTES: u64 = 16 << 10;
+/// The least credit of an exchange (`SQL_EXCHANGE_CREDIT_LEAST`).
+#[cfg(target_os = "linux")]
+const CREDIT: i64 = 1 << 20;
+
+#[cfg(target_os = "linux")]
+fn main() {
+    procs::main(
+        &[
+            (
+                "a_join_at_its_coordinator_skips_the_probe_blocks_outside_its_build_keys",
+                a_join_at_its_coordinator_skips_the_probe_blocks_outside_its_build_keys,
+            ),
+            (
+                "the_pieces_read_away_skip_the_probe_blocks_outside_the_build_keys",
+                the_pieces_read_away_skip_the_probe_blocks_outside_the_build_keys,
+            ),
+        ],
+        &[("node", |a| config(a.join.clone()))],
+    );
+}
+
+#[cfg(not(target_os = "linux"))]
+fn main() {}
+
+/// A node of `cores` cores and `fold_threads` fold threads on `dir`, with the tables of the tests in table files.
+#[cfg(target_os = "linux")]
+fn loaded(dir: &DataDir, cores: usize, fold_threads: usize) -> (Node, Client) {
+    teseladb_server::sql::pieces::set_piece_bytes(PIECE_BYTES);
+    let lsm = LsmConfig { memtable_bytes: MEMTABLE, keep_written: false, ..LsmConfig::default() };
+    let cfg = NodeConfig {
+        cores: Some(cores),
+        data_dir: Some(dir.0.clone()),
+        lsm,
+        fold_threads: Some(fold_threads),
+        ..config(Vec::new())
+    };
+    let lock = lock_dir(&dir.0).expect("locks the directory");
+    let node = Node::start(cfg, DiskPlace::Files(dir.0.clone()), Some(lock)).expect("a node");
+    assert!(node.wait_ready(READY));
+    let mut c = Client::new(&node);
+    let credit = Document::new().with("setParameter", 1).with("sqlExchangeCreditBytes", CREDIT);
+    let r = c.run("admin", credit);
+    assert!(ok(&r), "{r:?}");
+    let insert = |c: &mut Client, coll: &str, docs: Vec<Value>| {
+        let r =
+            c.run(DB, Document::new().with("insert", coll).with("documents", Value::Array(docs)));
+        assert!(ok(&r), "{r:?}");
+    };
+    for from in (0..PROBE).step_by(1_000) {
+        let docs = (from..(from + 1_000).min(PROBE))
+            .map(|k| Value::Document(Document::new().with("_id", k).with("k", k).with("v", k * 10)))
+            .collect();
+        insert(&mut c, "p", docs);
+    }
+    let nulls = (0..PROBE_NULLS)
+        .map(|i| {
+            Value::Document(
+                Document::new().with("_id", PROBE + i).with("k", Value::Null).with("v", 1_i64),
+            )
+        })
+        .collect();
+    insert(&mut c, "p", nulls);
+    let mut build: Vec<Value> = (0..BUILD)
+        .map(|j| Value::Document(Document::new().with("_id", j).with("k", FIRST + j)))
+        .collect();
+    // A NULL key and no key: neither matches anything.
+    build.push(Value::Document(Document::new().with("_id", 100_i64).with("k", Value::Null)));
+    build.push(Value::Document(Document::new().with("_id", 101_i64)));
+    insert(&mut c, "b", build);
+    // Keys of another type: the join casts the probe side's key to double.
+    let mut doubles: Vec<Value> = (0..BUILD)
+        .map(|j| Value::Document(Document::new().with("_id", j).with("d", (FIRST + j) as f64)))
+        .collect();
+    doubles
+        .push(Value::Document(Document::new().with("_id", 50_i64).with("d", FIRST as f64 + 0.5)));
+    insert(&mut c, "b2", doubles);
+    // The memtables go to files in the background: the blocks have zone maps.
+    until("the documents in table files", || (tables(&dir.0) > 4).then_some(()));
+    (node, c)
+}
+
+/// Table files under `dir`, at any depth.
+#[cfg(target_os = "linux")]
+fn tables(dir: &std::path::Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    entries
+        .flatten()
+        .map(|e| match e.path() {
+            p if p.is_dir() => tables(&p),
+            p => usize::from(p.extension().is_some_and(|x| x == "sst")),
+        })
+        .sum()
+}
+
+#[cfg(target_os = "linux")]
+fn int(row: &Value, field: &str) -> Option<i64> {
+    let Value::Document(row) = row else { return None };
+    match row.get(field) {
+        Some(Value::Int64(n)) => Some(*n),
+        Some(Value::Int32(n)) => Some(i64::from(*n)),
+        _ => None,
+    }
+}
+
+/// The first row of `sql`.
+#[cfg(target_os = "linux")]
+fn first(c: &mut Client, sql: &str) -> Value {
+    let r = c.run(DB, Document::new().with("sql", sql).with("batchSize", 1_000_000));
+    assert!(ok(&r), "{sql}: {r:?}");
+    batch(&r, "firstBatch").into_iter().next().unwrap_or_else(|| panic!("{sql}: no row"))
+}
+
+/// The blocks the node's statements ruled out by their zone maps, as `/metrics` gives them.
+#[cfg(target_os = "linux")]
+fn pruned() -> u64 {
+    let mut out = String::new();
+    teseladb_server::sql::metrics::render(&mut out);
+    out.lines()
+        .find_map(|line| line.strip_prefix("teseladb_sql_blocks_total{kind=\"pruned\"} "))
+        .and_then(|n| n.trim().parse().ok())
+        .unwrap_or_else(|| panic!("no pruned blocks in {out}"))
+}
+
+/// The join's answer, with every key of the build side matched once.
+#[cfg(target_os = "linux")]
+fn joined_sum() -> i64 {
+    (FIRST..FIRST + BUILD).map(|k| k * 10).sum()
+}
+
+/// Runs the join until its probe fragments skipped blocks (the views serve a statement's mark once a statement asked
+/// them to close their marks), checking its answer each time; then the joins whose rows a filter must not change.
+#[cfg(target_os = "linux")]
+fn check_joins(c: &mut Client) {
+    let sql = "SELECT count(*) AS n, sum(p.v) AS s FROM p JOIN b ON p.k = b.k";
+    let sent = teseladb_server::sql_dist::filters_sent();
+    let before = pruned();
+    let mut skipped = false;
+    for _ in 0..40 {
+        let row = first(c, sql);
+        assert_eq!((int(&row, "n"), int(&row, "s")), (Some(BUILD), Some(joined_sum())), "{sql}");
+        if pruned() > before {
+            skipped = true;
+            break;
+        }
+    }
+    assert!(skipped, "the probe side's fragments ruled out no block");
+    assert!(teseladb_server::sql_dist::filters_sent() > sent, "the join sent its bounds");
+    // The same join with a key the scan does not read as it is: the filter applies to what the fragments send, and
+    // the answer is the same.
+    let row = first(c, "SELECT count(*) AS n, sum(p.v) AS s FROM p JOIN b ON p.k + 0 = b.k");
+    assert_eq!((int(&row, "n"), int(&row, "s")), (Some(BUILD), Some(joined_sum())));
+    // Keys of two types: the probe key cast to double meets every build key, and the half matches none.
+    let row = first(c, "SELECT count(*) AS n FROM p JOIN b2 ON p.k = b2.d");
+    assert_eq!(int(&row, "n"), Some(BUILD), "a join of an integer key with a double key");
+    // A semi join drops the unmatched probe rows too; a left join keeps every probe row, so it sends no bounds.
+    let row = first(c, "SELECT count(*) AS n FROM p WHERE p.k IN (SELECT k FROM b)");
+    assert_eq!(int(&row, "n"), Some(BUILD), "a semi join");
+    let row = first(c, "SELECT count(*) AS n FROM p LEFT JOIN b ON p.k = b.k");
+    assert_eq!(int(&row, "n"), Some(PROBE + PROBE_NULLS), "a left join keeps every probe row");
+    // NULL keys on both sides match nothing.
+    let row = first(c, "SELECT count(*) AS n FROM p JOIN b ON p.k = b.k WHERE p.k IS NULL");
+    assert_eq!(int(&row, "n"), Some(0));
+}
+
+#[cfg(target_os = "linux")]
+fn a_join_at_its_coordinator_skips_the_probe_blocks_outside_its_build_keys() {
+    let dir = DataDir::new("sql-join-filters-one");
+    let (node, mut c) = loaded(&dir, 1, 0);
+    let (here, _, _) = teseladb_server::sql_host::pieces_read();
+    check_joins(&mut c);
+    assert!(
+        teseladb_server::sql_host::pieces_read().0 > here,
+        "the pieces were read where their fragment runs"
+    );
+    node.stop();
+}
+
+#[cfg(target_os = "linux")]
+fn the_pieces_read_away_skip_the_probe_blocks_outside_the_build_keys() {
+    let dir = DataDir::new("sql-join-filters-away");
+    let (node, mut c) = loaded(&dir, 4, 2);
+    let (_, _, folds) = teseladb_server::sql_host::pieces_read();
+    check_joins(&mut c);
+    assert!(teseladb_server::sql_host::pieces_read().2 > folds, "the fold threads read pieces");
+    node.stop();
+}

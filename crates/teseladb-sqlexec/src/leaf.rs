@@ -23,12 +23,13 @@ use crate::fragment::{
 };
 use crate::fragment_expr::spec_of;
 use crate::fragment_plan::scan_fragment;
+use crate::join::{BoundsSink, drops_unmatched_probe_rows};
 use crate::keyed::{KeyedCut, keyed_cut};
 use crate::operator::Operator;
 use crate::physical_expr::aggregate::AggregateFunctionExpr;
 use crate::physical_expr::{PhysicalExpr, conjunction};
 use crate::physical_planner::{
-    AggregateLimit, AggregateSpec, OperatorSpec, PhysicalPlan, ScanFactory, ScanSpec,
+    AggregateLimit, AggregateSpec, HashJoinSpec, OperatorSpec, PhysicalPlan, ScanFactory, ScanSpec,
 };
 use crate::stage::split_aggregate;
 
@@ -122,6 +123,13 @@ pub trait LeafFactory: ScanFactory {
     /// What opening the stage or its fragments fails with.
     fn gather_keyed(&mut self, _cut: &KeyedCut) -> Result<Box<dyn Operator>> {
         Err(crate::error::not_supported("keyed stages are not opened here"))
+    }
+
+    /// Where a hash join over the leaf the last [`LeafFactory::gather`] opened, its probe side, sends the bounds of
+    /// its build side's keys: to the fragments of that leaf, as dynamic filters on the columns the bounds name (025
+    /// FR-052). `None` (the default): the fragments get none.
+    fn last_gather_filters(&mut self) -> Option<BoundsSink> {
+        None
     }
 }
 
@@ -403,11 +411,58 @@ fn spread(
         let node = top.instantiate_over(vec![gathered], leaves)?;
         return Ok(counted(node, &top.op, counting));
     }
+    if let OperatorSpec::HashJoin(join) = &plan.op
+        && drops_unmatched_probe_rows(join.kind, join.build, join.null_equal, join.null_aware)
+    {
+        return spread_join(plan, join, leaves, batch_rows, counting);
+    }
     let children = plan
         .inputs
         .iter()
         .map(|input| spread(input, leaves, batch_rows, counting))
         .collect::<Result<Vec<_>>>()?;
     let node = plan.instantiate_over(children, leaves)?;
+    Ok(counted(node, &plan.op, counting))
+}
+
+/// [`spread`] of a hash join `join` (the operator of `plan`) that the coordinator runs and whose unmatched probe rows
+/// may be dropped: when its probe side is a leaf whose fragments send their rows as they read them (no partial half
+/// above them at the coordinator), the join sends the bounds of its build side's keys to those fragments once the
+/// build side is whole (025 FR-052), through [`LeafFactory::last_gather_filters`].
+fn spread_join(
+    plan: &PhysicalPlan,
+    join: &HashJoinSpec,
+    leaves: &mut dyn LeafFactory,
+    batch_rows: u32,
+    counting: &mut Option<Counting>,
+) -> Result<Node> {
+    let probe = match join.build {
+        crate::join::BuildSide::Left => 1,
+        crate::join::BuildSide::Right => 0,
+    };
+    let mut children = Vec::with_capacity(plan.inputs.len());
+    let mut sink = None;
+    for (index, input) in plan.inputs.iter().enumerate() {
+        // The leaf `spread` gathers for this input, if any: no keyed stage is tried first and its cut has nothing
+        // above it, so the join reads the fragments' rows themselves, with the column names they send.
+        let gathered = index == probe
+            && keyed_cut(input, &*leaves, batch_rows).is_none()
+            && leaf_cut(input, &*leaves, batch_rows).is_some_and(|cut| cut.above.is_none());
+        children.push(spread(input, leaves, batch_rows, counting)?);
+        if gathered {
+            sink = leaves.last_gather_filters();
+        }
+    }
+    let Some(sink) = sink else {
+        let node = plan.instantiate_over(children, leaves)?;
+        return Ok(counted(node, &plan.op, counting));
+    };
+    let joined = PhysicalPlan {
+        op: OperatorSpec::HashJoin(HashJoinSpec { bounds: Some(sink), ..join.clone() }),
+        inputs: plan.inputs.clone(),
+        schema: Rc::clone(&plan.schema),
+        rows: plan.rows,
+    };
+    let node = joined.instantiate_over(children, leaves)?;
     Ok(counted(node, &plan.op, counting))
 }

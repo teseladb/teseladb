@@ -459,3 +459,49 @@ fn a_filter_on_a_double_column_goes_to_the_bytes_widened_to_what_sql_keeps() {
         assert_eq!(scan_request(&source, None, &[filter], None).prefilter, None);
     }
 }
+
+/// 025 FR-052: a bound of a dynamic filter on a column becomes the query filter a conjunct of the plan's filter with
+/// the same bound would: the same zone maps rule out the same blocks, and nothing SQL keeps is left out.
+#[test]
+fn a_bound_of_a_dynamic_filter_is_the_query_filter_of_the_same_comparison() {
+    use teseladb_sql::source::bound_prefilter;
+    use teseladb_sqlplan::common::ScalarValue;
+    use teseladb_sqlplan::expr::Operator;
+
+    let source = source(TableKind::Collection);
+    let schema = source.schema();
+    for (filter, column, op, value) in [
+        (col("total").gt_eq(lit(3_i64)), "total", Operator::GtEq, ScalarValue::Int64(Some(3))),
+        (col("total").lt_eq(lit(9_i64)), "total", Operator::LtEq, ScalarValue::Int64(Some(9))),
+        (
+            col("price").lt_eq(lit(2.5_f64)),
+            "price",
+            Operator::LtEq,
+            ScalarValue::Float64(Some(2.5)),
+        ),
+        (
+            col("country").gt_eq(lit("ES")),
+            "country",
+            Operator::GtEq,
+            ScalarValue::Utf8(Some("ES".into())),
+        ),
+    ] {
+        let planned = scan_request(&source, None, std::slice::from_ref(&filter), None).prefilter;
+        let bound = bound_prefilter(&schema, column, op, &value);
+        assert_eq!(
+            bound.map(|p| p.to_bytes().unwrap()),
+            planned.map(|p| p.to_bytes().unwrap()),
+            "{filter}"
+        );
+    }
+    // A NULL bound, a column the table lacks and `_doc` send nothing.
+    assert_eq!(bound_prefilter(&schema, "total", Operator::GtEq, &ScalarValue::Int64(None)), None);
+    assert_eq!(
+        bound_prefilter(&schema, "missing", Operator::GtEq, &ScalarValue::Int64(Some(1))),
+        None
+    );
+    assert_eq!(
+        bound_prefilter(&schema, "_doc", Operator::GtEq, &ScalarValue::Int64(Some(1))),
+        None
+    );
+}

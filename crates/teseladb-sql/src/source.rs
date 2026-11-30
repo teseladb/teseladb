@@ -234,6 +234,28 @@ fn prefilter_of(schema: &Schema, filter: &Expr) -> Option<Document> {
         (Expr::Literal(v, _), Expr::Column(c)) => (c, binary.op.swap()?, v),
         _ => return None,
     };
+    condition_of(schema, column.name.as_str(), op, literal)
+}
+
+/// The query filter of `name op literal` on the column `name` of `schema` (a dynamic filter's bound, 025 FR-052), one
+/// that keeps every document whose row SQL keeps: what [`ScanRequest::prefilter`] holds for a conjunct of the plan's
+/// filter. `None` when no such filter is known for the column, the operator or the literal: a NULL literal, `<>`
+/// on a double, a literal that is not finite.
+pub fn bound_prefilter(
+    schema: &Schema,
+    name: &str,
+    op: Operator,
+    literal: &ScalarValue,
+) -> Option<Document> {
+    condition_of(schema, name, op, literal)
+}
+
+fn condition_of(
+    schema: &Schema,
+    name: &str,
+    op: Operator,
+    literal: &ScalarValue,
+) -> Option<Document> {
     let operator = match op {
         Operator::Eq => "$eq",
         Operator::NotEq => "$ne",
@@ -244,25 +266,22 @@ fn prefilter_of(schema: &Schema, filter: &Expr) -> Option<Document> {
         _ => return None,
     };
     // `$ne` lets through the documents without the field, which SQL leaves out: still more, never fewer.
-    let field = schema.field_with_name(&column.name).ok()?;
+    let field = schema.field_with_name(name).ok()?;
     // A name with a dot is a path to a query filter, and one starting with `$` an operator: the filter would read
     // another field or fail, never the column.
     if field.name() == DOC_COLUMN || field.name().contains('.') || field.name().starts_with('$') {
         return None;
     }
     if *field.data_type() == DataType::Float64 {
-        return double_prefilter(column.name.as_str(), op, literal);
+        return double_prefilter(name, op, literal);
     }
     let value = bson_of(literal)?;
-    let condition =
-        Document::new().with(column.name.as_str(), Document::new().with(operator, value));
+    let condition = Document::new().with(name, Document::new().with(operator, value));
     if *field.data_type() != DataType::Utf8 {
         return Some(condition);
     }
-    let not_text = Document::new().with(
-        column.name.as_str(),
-        Document::new().with("$not", Document::new().with("$type", "string")),
-    );
+    let not_text = Document::new()
+        .with(name, Document::new().with("$not", Document::new().with("$type", "string")));
     Some(Document::new().with("$or", vec![Value::from(condition), Value::from(not_text)]))
 }
 

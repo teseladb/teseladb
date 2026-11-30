@@ -223,7 +223,8 @@ impl PhysicalPlan {
                     )?
                     .with_filter(spec.filter.clone())
                     .with_null_equal(spec.null_equal)
-                    .with_null_aware(spec.null_aware),
+                    .with_null_aware(spec.null_aware)
+                    .with_build_bounds(spec.bounds.clone())?,
                 )
             }
             OperatorSpec::NestedLoopJoin { kind, filter } => Box::new(NestedLoopJoin::try_new(

@@ -1029,6 +1029,7 @@ impl Lowering<'_> {
                 null_aware: join.null_aware,
                 build,
                 broadcast,
+                bounds: None,
             };
             node(OperatorSpec::HashJoin(spec), vec![left.plan, right.plan], schema, rows)
         };

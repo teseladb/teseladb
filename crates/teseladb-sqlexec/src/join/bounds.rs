@@ -1,0 +1,246 @@
+//! The bounds of the keys of a hash join's build side (025 FR-052): once the build side is whole, the least and the
+//! greatest value of each of its key columns, and its values when they are few, go to the leaf fragments that still
+//! read the probe side, which drop the rows outside them and rule out the blocks whose zone maps fall outside.
+//!
+//! The values are compared in the node's row format, the order the join's own keys are compared in: a probe row whose
+//! key is outside the bounds of the build side has no build row with an equal key. Nulls are left out: a null key
+//! matches nothing unless nulls are equal, and a join whose nulls are equal sends no bounds.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::rc::Rc;
+
+use teseladb_columns::array::{Array, ArrayRef};
+use teseladb_columns::row::{OwnedRow, RowConverter, SortField};
+use teseladb_sqlplan::common::{Result, ScalarValue, SqlError};
+
+use super::{BuildSide, JoinType};
+
+/// The most distinct values of a build key column that travel as a list besides its bounds.
+pub const MOST_IN_VALUES: usize = 64;
+
+/// The bounds of one key column of a build side, for the column of the probe side it is compared with.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyBounds {
+    /// The name of the key column on the probe side.
+    pub column: String,
+    /// The least value of the build side's keys; `None` when the build side has no key that is not null.
+    pub low: Option<ScalarValue>,
+    /// The greatest value of the build side's keys; `None` when the build side has no key that is not null.
+    pub high: Option<ScalarValue>,
+    /// Every value of the build side's keys, when they are at most [`MOST_IN_VALUES`]; empty when it has none.
+    pub values: Option<Vec<ScalarValue>>,
+}
+
+/// Where a hash join sends the bounds of its build side's keys once the build side is whole, a [`KeyBounds`] per key
+/// column: the coordinator's sender of dynamic filters to the fragments of the probe side.
+#[derive(Clone)]
+pub struct BoundsSink(pub Rc<dyn Fn(&[KeyBounds])>);
+
+impl fmt::Debug for BoundsSink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("BoundsSink")
+    }
+}
+
+/// Whether the probe rows of a join whose keys no build row has may be dropped before the join sees them: those of
+/// a join that never gives a probe row without a match (an inner join, a semi join, an outer join on the build side
+/// only, a semi or anti join that builds its left side, whose probe rows only mark build rows), whose null keys
+/// match nothing and that is not a cross join.
+pub fn drops_unmatched_probe_rows(
+    kind: JoinType,
+    build: BuildSide,
+    null_equal: bool,
+    null_aware: bool,
+) -> bool {
+    if null_equal || null_aware {
+        return false;
+    }
+    match (kind, build) {
+        (JoinType::Inner | JoinType::Semi, _) => true,
+        // The left side builds: the right rows probe, and they come out only with a match.
+        (JoinType::Left | JoinType::Anti, BuildSide::Left) => true,
+        // The right side builds: the left rows probe, and a right join gives them only with a match.
+        (JoinType::Right, BuildSide::Right) => true,
+        _ => false,
+    }
+}
+
+/// The least and greatest value of one key column, and its distinct values while they are few.
+#[derive(Debug)]
+struct Column {
+    converter: RowConverter,
+    low: Option<OwnedRow>,
+    high: Option<OwnedRow>,
+    values: Option<BTreeSet<OwnedRow>>,
+}
+
+/// What a hash join gathers of the keys of its build side for [`KeyBounds`], batch by batch.
+#[derive(Debug)]
+pub struct BoundsTracker {
+    names: Vec<String>,
+    columns: Vec<Column>,
+}
+
+impl BoundsTracker {
+    /// A tracker of the key columns whose types are `types`, compared with the probe columns named `names`.
+    ///
+    /// # Errors
+    ///
+    /// A type the row format does not take.
+    pub fn try_new(
+        names: Vec<String>,
+        types: &[teseladb_columns::datatypes::DataType],
+    ) -> Result<Self> {
+        if names.len() != types.len() {
+            return Err(SqlError::Internal("bounds of keys without their names".into()));
+        }
+        let columns = types
+            .iter()
+            .map(|data_type| {
+                Ok(Column {
+                    converter: RowConverter::new(vec![SortField::new(data_type.clone())])?,
+                    low: None,
+                    high: None,
+                    values: Some(BTreeSet::new()),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self { names, columns })
+    }
+
+    /// Takes the key columns `keys` of a batch of the build side, in the order of the tracker's columns.
+    ///
+    /// # Errors
+    ///
+    /// A column the row format does not convert.
+    pub fn add(&mut self, keys: &[ArrayRef]) -> Result<()> {
+        for (column, array) in self.columns.iter_mut().zip(keys) {
+            if array.null_count() == array.len() {
+                continue;
+            }
+            let rows = column.converter.convert_columns(std::slice::from_ref(array))?;
+            for index in (0..array.len()).filter(|&i| array.is_valid(i)) {
+                let row = rows.row(index);
+                if column.low.as_ref().is_none_or(|low| row < low.row()) {
+                    column.low = Some(row.owned());
+                }
+                if column.high.as_ref().is_none_or(|high| row > high.row()) {
+                    column.high = Some(row.owned());
+                }
+                if let Some(values) = &mut column.values
+                    && !values.iter().any(|v| v.row() == row)
+                {
+                    if values.len() == MOST_IN_VALUES {
+                        column.values = None;
+                    } else {
+                        values.insert(row.owned());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The bounds of each key column of what it took.
+    ///
+    /// # Errors
+    ///
+    /// A row that does not convert back to its value.
+    pub fn bounds(&self) -> Result<Vec<KeyBounds>> {
+        self.columns
+            .iter()
+            .zip(&self.names)
+            .map(|(column, name)| {
+                let value = |row: &OwnedRow| -> Result<ScalarValue> {
+                    let arrays = column.converter.convert_rows([row.row()])?;
+                    let array =
+                        arrays.first().ok_or_else(|| SqlError::Internal("a key row".into()))?;
+                    ScalarValue::try_from_array(array, 0)
+                };
+                let values = match &column.values {
+                    Some(values) => Some(values.iter().map(value).collect::<Result<Vec<_>>>()?),
+                    None => None,
+                };
+                Ok(KeyBounds {
+                    column: name.clone(),
+                    low: column.low.as_ref().map(value).transpose()?,
+                    high: column.high.as_ref().map(value).transpose()?,
+                    values,
+                })
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use teseladb_columns::array::{Int64Array, StringArray};
+    use teseladb_columns::datatypes::DataType;
+
+    use super::*;
+
+    #[test]
+    fn the_bounds_of_a_build_side_are_its_least_and_greatest_key_without_nulls() -> Result<()> {
+        let mut tracker = BoundsTracker::try_new(vec!["k".into()], &[DataType::Int64])?;
+        let first: ArrayRef = Rc::new(Int64Array::from(vec![Some(7), None, Some(-3)]));
+        let second: ArrayRef = Rc::new(Int64Array::from(vec![Some(12), Some(7)]));
+        tracker.add(&[first])?;
+        tracker.add(&[second])?;
+        let bounds = tracker.bounds()?;
+        assert_eq!(
+            bounds,
+            vec![KeyBounds {
+                column: "k".into(),
+                low: Some(ScalarValue::Int64(Some(-3))),
+                high: Some(ScalarValue::Int64(Some(12))),
+                values: Some(vec![
+                    ScalarValue::Int64(Some(-3)),
+                    ScalarValue::Int64(Some(7)),
+                    ScalarValue::Int64(Some(12)),
+                ]),
+            }]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn many_distinct_keys_travel_as_their_bounds_alone() -> Result<()> {
+        let mut tracker = BoundsTracker::try_new(vec!["s".into()], &[DataType::Utf8])?;
+        let keys: ArrayRef = Rc::new(StringArray::from_iter_values(
+            (0..=MOST_IN_VALUES).map(|i| format!("k{i:03}")),
+        ));
+        tracker.add(&[keys])?;
+        let bounds = tracker.bounds()?;
+        assert_eq!(bounds[0].values, None);
+        assert_eq!(bounds[0].low, Some(ScalarValue::Utf8(Some("k000".into()))));
+        assert_eq!(bounds[0].high, Some(ScalarValue::Utf8(Some(format!("k{MOST_IN_VALUES:03}")))));
+        Ok(())
+    }
+
+    #[test]
+    fn a_build_side_of_null_keys_has_no_bounds_and_no_values() -> Result<()> {
+        let mut tracker = BoundsTracker::try_new(vec!["k".into()], &[DataType::Int64])?;
+        tracker.add(&[Rc::new(Int64Array::from(vec![None, None])) as ArrayRef])?;
+        let bounds = tracker.bounds()?;
+        assert_eq!((bounds[0].low.clone(), bounds[0].values.clone()), (None, Some(Vec::new())));
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_joins_that_never_give_an_unmatched_probe_row_drop_them() {
+        use BuildSide::{Left, Right};
+        assert!(drops_unmatched_probe_rows(JoinType::Inner, Right, false, false));
+        assert!(drops_unmatched_probe_rows(JoinType::Semi, Right, false, false));
+        assert!(drops_unmatched_probe_rows(JoinType::Left, Left, false, false));
+        assert!(drops_unmatched_probe_rows(JoinType::Right, Right, false, false));
+        assert!(drops_unmatched_probe_rows(JoinType::Anti, Left, false, false));
+        assert!(!drops_unmatched_probe_rows(JoinType::Left, Right, false, false));
+        assert!(!drops_unmatched_probe_rows(JoinType::Right, Left, false, false));
+        assert!(!drops_unmatched_probe_rows(JoinType::Full, Right, false, false));
+        assert!(!drops_unmatched_probe_rows(JoinType::Anti, Right, false, false));
+        assert!(!drops_unmatched_probe_rows(JoinType::Cross, Right, false, false));
+        assert!(!drops_unmatched_probe_rows(JoinType::Inner, Right, true, false));
+        assert!(!drops_unmatched_probe_rows(JoinType::Semi, Right, false, true));
+    }
+}
