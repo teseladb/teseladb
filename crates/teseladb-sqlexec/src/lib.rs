@@ -29,6 +29,7 @@ pub mod sort;
 pub mod source;
 pub mod spill;
 pub mod stage;
+pub mod statistics;
 pub mod subquery;
 pub mod topk;
 pub mod union;

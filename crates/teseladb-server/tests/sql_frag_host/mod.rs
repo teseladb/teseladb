@@ -279,6 +279,7 @@ pub fn spec(kind: OutKind, partitions: u32) -> FragmentSpec {
         },
         batch_rows: 1024,
         client_batch_rows: None,
+        statistics: false,
     }
 }
 

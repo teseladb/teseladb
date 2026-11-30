@@ -43,6 +43,7 @@ fn valid() -> Vec<u8> {
         },
         batch_rows: 8192,
         client_batch_rows: Some(8192),
+        statistics: false,
     }
     .encode()
     .expect("encodes")

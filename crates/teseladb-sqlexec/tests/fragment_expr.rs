@@ -74,6 +74,7 @@ fn through_bytes(spec: ExprSpec) -> ExprSpec {
         out: OutSpec { kind: OutKind::Gather, keys: Vec::new(), destinations: vec![(0, 0)] },
         batch_rows: 1024,
         client_batch_rows: None,
+        statistics: false,
     };
     let bytes = fragment.encode().expect("encoded");
     FragmentSpec::decode(&bytes).expect("decoded").filter.expect("a filter")

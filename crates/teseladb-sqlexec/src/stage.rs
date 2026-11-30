@@ -483,6 +483,9 @@ pub fn explain(plan: &StagedPlan) -> String {
                     range.id, range.node, range.rows
                 );
             }
+            if crate::statistics::leaf_counts_only(&stage.operators) {
+                let _ = writeln!(out, "  {}", crate::statistics::EXPLAIN_LINE);
+            }
         }
         for exchange in plan.exchanges.iter().filter(|exchange| exchange.to == stage.id) {
             let kind = match &exchange.kind {

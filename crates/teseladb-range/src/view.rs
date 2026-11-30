@@ -1219,6 +1219,63 @@ impl RangeView {
         self.mark(Watch::Range, wall_ms, now)?;
         Some((counts.docs.get(&coll).copied().unwrap_or(0), &self.end))
     }
+
+    /// The live documents of collection `coll` in `span` as they stood at `at`, a SQL statement's mark (025, the
+    /// original's `AggregateStatistics`), from the counts the view carries, when they are exactly the documents a scan
+    /// of `span` at `at` reads ([`RangeView::scan_at_pausing`]). `docs` is the span of the collection's document keys.
+    ///
+    /// - The counts are exact (007 FR-039).
+    /// - The collection's documents in `span` are its documents in the range: the counts are the whole range's, and a
+    ///   span that leaves some of them out, or that reaches past a range that split after the caller's routes, would
+    ///   count others.
+    /// - `at` is at or above the mark of the last entry the view applied (every write the counts hold is at or below
+    ///   it: a write takes a mark above the entries before it) and at or below the view's closed mark (no write the
+    ///   view lacks is at or below it).
+    /// - No resolution of intents begun after the view was published (its versions go at the commit's mark, which may
+    ///   be at or below `at`), no window of the cold tier released in the range (its documents are hidden at a read
+    ///   after the release and still counted), `at` at or above the GC threshold, and the view still stands at `now`.
+    ///
+    /// `None` otherwise: the caller scans. The intents a transaction left in the range are not in the counts until
+    /// their resolution, as for `count` (007 FR-039): the caller rules out the transactions of its node that answered
+    /// and are not resolved.
+    pub fn count_at(
+        &self,
+        coll: Coll,
+        (span, docs): ((&[u8], &[u8]), (&[u8], &[u8])),
+        at: Hlc,
+        now: impl FnOnce() -> Nanos,
+    ) -> Option<u64> {
+        let counts = self.counts.as_ref()?;
+        let range = (self.start.as_slice(), self.end.as_slice());
+        if clip(span, docs) != clip(range, docs) {
+            return None;
+        }
+        if at < self.applied || at > self.closed || at < self.gc_floor {
+            return None;
+        }
+        let released = self
+            .archive
+            .as_deref()
+            .is_some_and(|a| a.frozen().iter().any(|f| !f.released.is_empty()));
+        if released || self.lacks_resolution() || self.gone(now) {
+            return None;
+        }
+        Some(counts.docs.get(&coll).copied().unwrap_or(0))
+    }
+}
+
+/// The keys of `docs` inside `span`, an empty end being past every key; an empty answer is `docs`'s start twice, so
+/// two spans without keys of `docs` compare equal.
+fn clip<'a>(span: (&'a [u8], &'a [u8]), docs: (&'a [u8], &'a [u8])) -> (&'a [u8], &'a [u8]) {
+    let start = span.0.max(docs.0);
+    let end = match span.1.is_empty() {
+        true => docs.1,
+        false => span.1.min(docs.1),
+    };
+    match start < end {
+        true => (start, end),
+        false => (docs.0, docs.0),
+    }
 }
 
 /// A scan of the shared LSM in either direction.

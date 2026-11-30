@@ -20,8 +20,12 @@ mod replica_at;
 mod scatter;
 mod span;
 mod spans;
+mod stats;
 mod together;
 mod txn_reaper;
+
+pub(crate) use stats::note_counted_at_mark;
+pub use stats::ranges_counted_at_mark;
 
 pub use lookups::{
     lookup_batches_sent, lookup_keys_filtered, lookup_keys_here, lookup_keys_in_runs,

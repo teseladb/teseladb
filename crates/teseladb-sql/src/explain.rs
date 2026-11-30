@@ -79,6 +79,9 @@ pub fn explain_text(
                     range.id, range.node, range.rows
                 );
             }
+            if teseladb_sqlexec::statistics::leaf_counts_only(&stage.operators) {
+                let _ = writeln!(out, "  {}", teseladb_sqlexec::statistics::EXPLAIN_LINE);
+            }
         }
         for exchange in inputs(physical, stage) {
             let _ = writeln!(
@@ -147,6 +150,9 @@ fn stage_document(
                 .with("runs", "leaf")
                 .with("collection", collection.as_str())
                 .with("fragments", fragments);
+            if teseladb_sqlexec::statistics::leaf_counts_only(&stage.operators) {
+                doc = doc.with("statistics", "count");
+            }
         }
         StageKind::Partitioned { partitions } => {
             doc = doc.with("runs", "partitioned").with("partitions", count(partitions.len()));
