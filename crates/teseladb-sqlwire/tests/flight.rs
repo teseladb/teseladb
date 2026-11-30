@@ -96,6 +96,7 @@ impl FlightEngine for Engine {
             (0, InfoValue::Text("TeselaDB".into())),
             (1, InfoValue::Text("0.3.0".into())),
             (3, InfoValue::Bool(true)),
+            (8, InfoValue::Int32(0)),
         ]
     }
 }
@@ -315,7 +316,19 @@ fn the_services_information_is_a_dense_union_by_identifier() {
     assert_eq!(values.type_ids(), &[0, 1]);
     let all =
         info_of(&mut service, &mut engine, &Command::GetSqlInfo { info: vec![] }).expect("info");
-    assert_eq!(fetch(&mut service, &mut engine, &all).1[0].num_rows(), 3);
+    assert_eq!(fetch(&mut service, &mut engine, &all).1[0].num_rows(), 4);
+    // An enumeration of Flight SQL goes as `int32_bitmask`, the union's fourth type.
+    let info =
+        info_of(&mut service, &mut engine, &Command::GetSqlInfo { info: vec![8] }).expect("info");
+    let (_, got) = fetch(&mut service, &mut engine, &info);
+    let values = got[0].column(1).as_any().downcast_ref::<UnionArray>().expect("union");
+    assert_eq!(values.type_ids(), &[3]);
+    let int32 = values
+        .child(3)
+        .as_any()
+        .downcast_ref::<teseladb_columns::array::Int32Array>()
+        .expect("int32_bitmask");
+    assert_eq!(int32.value(values.value_offset(0)), 0);
 }
 
 #[test]

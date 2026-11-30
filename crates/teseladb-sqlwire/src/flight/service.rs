@@ -56,6 +56,8 @@ pub enum InfoValue {
     Bool(bool),
     /// An integer.
     Int(i64),
+    /// A 32-bit integer: an enumeration of Flight SQL or a bit mask of them (`int32_bitmask`).
+    Int32(i32),
 }
 
 /// The node, as Flight SQL sees it.
@@ -712,6 +714,7 @@ impl FlightService {
                 let mut type_ids = Vec::with_capacity(chosen.len());
                 let mut offsets = Vec::with_capacity(chosen.len());
                 let (mut texts, mut bools, mut ints) = (Vec::new(), Vec::new(), Vec::new());
+                let mut int32s = Vec::new();
                 for (_, value) in &chosen {
                     let (id, at) = match value {
                         InfoValue::Text(s) => {
@@ -726,6 +729,10 @@ impl FlightService {
                             ints.push(*i);
                             (2, ints.len() - 1)
                         }
+                        InfoValue::Int32(i) => {
+                            int32s.push(*i);
+                            (3, int32s.len() - 1)
+                        }
                     };
                     type_ids.push(id);
                     offsets.push(i32::try_from(at).map_err(internal)?);
@@ -735,8 +742,9 @@ impl FlightService {
                     Rc::new(StringArray::from(texts)),
                     Rc::new(teseladb_columns::array::BooleanArray::from(bools)),
                     Rc::new(teseladb_columns::array::Int64Array::from(ints)),
+                    Rc::new(Int32Array::from(int32s)),
                 ];
-                for (_, f) in fields.iter().skip(3) {
+                for (_, f) in fields.iter().skip(4) {
                     children.push(new_empty_array(f.data_type()));
                 }
                 let union = UnionArray::try_new(
