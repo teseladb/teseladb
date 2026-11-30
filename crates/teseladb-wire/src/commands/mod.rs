@@ -944,6 +944,11 @@ pub trait Backend {
     fn sql_schema(&mut self, _collection: u32) -> Option<teseladb_meta::catalog::SqlSchemaEntry> {
         None
     }
+    /// The bytes of the archive objects of tenant `tenant` (025 FR-079), as the node's copy of
+    /// Group 0 has them: they count in its `storageBytes`. A backend without a cluster keeps none.
+    fn archive_bytes(&mut self, _tenant: u32) -> u64 {
+        0
+    }
     /// Whether every node of the cluster that is not removed has `--archive-url` (025 FR-060):
     /// any replica may have to read an archived file. A backend that does not say has none.
     fn archive_ready(&mut self) -> bool {

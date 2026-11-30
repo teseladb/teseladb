@@ -1157,6 +1157,10 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         self.inner.sql_schema(collection)
     }
 
+    fn archive_bytes(&mut self, tenant: u32) -> u64 {
+        self.inner.archive_bytes(tenant)
+    }
+
     fn archive_ready(&mut self) -> bool {
         self.inner.archive_ready()
     }

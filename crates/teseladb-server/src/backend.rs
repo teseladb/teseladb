@@ -2386,6 +2386,10 @@ impl Backend for ServerBackend {
         self.catalog().ok()?.sql_schema(collection).cloned()
     }
 
+    fn archive_bytes(&mut self, tenant: u32) -> u64 {
+        self.catalog().map_or(0, |c| c.archive_bytes(tenant))
+    }
+
     fn archive_ready(&mut self) -> bool {
         self.h.routes.archive_ready()
     }
