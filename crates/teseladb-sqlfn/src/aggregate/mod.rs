@@ -65,6 +65,7 @@ pub mod covariance;
 pub mod first_last;
 pub mod grouping;
 pub mod hyperloglog;
+mod lane_sum;
 /// The functions and helpers of `median`.
 pub mod median;
 pub mod min_max;

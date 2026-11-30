@@ -91,6 +91,37 @@ fn a_sort_with_a_fetch_gives_its_first_rows_and_removes_the_runs_it_did_not_read
     assert_eq!(driver.store.open_files(), 0);
 }
 
+/// The numbers of [`scrambled`] in the order they arrive, sorted by `k` alone: those of the same `k` keep that order.
+fn arrival_order_by_k(count: i64) -> Vec<Option<i64>> {
+    let mut values: Vec<i64> = (0..count).map(|i| (i * 7_919) % count).collect();
+    values.sort_by_key(|&n| n % 7);
+    values.into_iter().map(Some).collect()
+}
+
+fn sort_by_k_node(count: i64) -> Node {
+    let schema = numbers_schema();
+    let by_k = vec![PhysicalSortExpr {
+        expr: col("k", &schema).expect("k"),
+        options: SortOptions::default(),
+    }];
+    let sort = ExternalSort::try_new(by_k, schema.clone()).expect("a sort");
+    let source = BatchSource::new(schema, scrambled(count, 1000));
+    Node::new(Box::new(sort), vec![Node::leaf(Box::new(source))])
+}
+
+#[test]
+fn rows_with_the_same_keys_keep_their_order_of_arrival_whatever_the_passes_of_the_merge() {
+    let (in_memory, _) = run_with(&env(), &mut sort_by_k_node(30_000), Some(97));
+    // A limit so small that the merge takes two runs at a time, in several rounds over the runs on disk.
+    let small = env().with_operator_memory_limit(64 << 10);
+    let mut driver = Driver::with_units(&small, 997);
+    let spilled = driver.run(&mut sort_by_k_node(30_000)).expect("the run ends");
+    assert!(driver.store.written_bytes > 0, "nothing was spilled");
+    assert_eq!(driver.store.open_files(), 0, "the runs are removed once merged");
+    assert_eq!(ints(&in_memory, 0), arrival_order_by_k(30_000));
+    assert_eq!(ints(&spilled, 0), arrival_order_by_k(30_000));
+}
+
 fn topk_node(batches: Vec<RecordBatch>, k: usize) -> Node {
     let schema = numbers_schema();
     let topk = TopK::try_new(by_k_then_n_desc(&schema), schema.clone(), k).expect("a top-k");

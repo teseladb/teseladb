@@ -60,17 +60,83 @@ impl<T: ArrowPrimitiveType + Debug> Accumulator for DistinctSumAccumulator<T> {
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
         if self.distinct_count() == 0 {
-            ScalarValue::new_primitive::<T>(None, &self.data_type)
-        } else {
-            let mut acc = T::Native::usize_as(0);
-            for distinct_value in self.values.values.iter() {
-                acc = acc.add_wrapping(distinct_value.0)
-            }
-            ScalarValue::new_primitive::<T>(Some(acc), &self.data_type)
+            return ScalarValue::new_primitive::<T>(None, &self.data_type);
         }
+        let zero = T::Native::usize_as(0);
+        let acc = if self.data_type.is_floating() {
+            // A sum of floating-point values depends on the order of its terms, and the order of the set depends
+            // on the order its values came in, which is that of the partitions and of their arrival (025 FR-007):
+            // the values are added in their total order, the same on every node and run.
+            let mut values: Vec<T::Native> = self.distinct_values().collect();
+            values.sort_unstable_by(|a, b| a.compare(*b));
+            values.into_iter().fold(zero, |acc, value| acc.add_wrapping(value))
+        } else {
+            // A wrapping sum of integers is the same in any order.
+            self.distinct_values().fold(zero, |acc, value| acc.add_wrapping(value))
+        };
+        ScalarValue::new_primitive::<T>(Some(acc), &self.data_type)
     }
 
     fn size(&self) -> usize {
         size_of_val(self) + self.values.size()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use teseladb_columns::array::{ArrayRef, Float64Array};
+    use teseladb_columns::datatypes::{DataType, Float64Type};
+    use teseladb_sqlplan::common::{Result, ScalarValue};
+    use teseladb_sqlplan::expr_common::accumulator::Accumulator;
+
+    use super::DistinctSumAccumulator;
+
+    /// Values of many magnitudes, whose sum changes with the order of its terms.
+    fn values() -> Vec<f64> {
+        (0..64_i32).map(|i| (f64::from((i * 37) % 64) - 31.5) * 10_f64.powi((i % 9) * 2)).collect()
+    }
+
+    /// The distinct values added in their total order.
+    fn in_value_order(values: &[f64]) -> f64 {
+        let mut sorted = values.to_vec();
+        sorted.sort_unstable_by(f64::total_cmp);
+        sorted.dedup_by(|a, b| a.to_bits() == b.to_bits());
+        sorted.iter().fold(0.0, |sum, value| sum + value)
+    }
+
+    fn sum_of(accumulator: &mut DistinctSumAccumulator<Float64Type>) -> Result<f64> {
+        match accumulator.evaluate()? {
+            ScalarValue::Float64(Some(sum)) => Ok(sum),
+            other => panic!("a sum of doubles, not {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_distinct_sum_of_doubles_is_the_same_whatever_the_order_and_the_partitions_of_its_values()
+    -> Result<()> {
+        let values = values();
+        let mut whole = DistinctSumAccumulator::<Float64Type>::new(DataType::Float64);
+        let batch: ArrayRef = Rc::new(Float64Array::from(values.clone()));
+        whole.update_batch(&[batch])?;
+
+        // The values turned around, in four partitions whose states meet in another order.
+        let mut turned = values.clone();
+        turned.reverse();
+        let mut merged = DistinctSumAccumulator::<Float64Type>::new(DataType::Float64);
+        for part in turned.chunks(16).rev() {
+            let mut partial = DistinctSumAccumulator::<Float64Type>::new(DataType::Float64);
+            let batch: ArrayRef = Rc::new(Float64Array::from(part.to_vec()));
+            partial.update_batch(&[batch])?;
+            let states =
+                partial.state()?.iter().map(ScalarValue::to_array).collect::<Result<Vec<_>>>()?;
+            merged.merge_batch(&states)?;
+        }
+
+        let expected = in_value_order(&values);
+        assert_eq!(sum_of(&mut whole)?.to_bits(), expected.to_bits());
+        assert_eq!(sum_of(&mut merged)?.to_bits(), expected.to_bits());
+        Ok(())
     }
 }
