@@ -395,6 +395,108 @@ fn a_top_k_aggregation_keeps_k_groups_in_each_fragment_and_the_final_half_gives_
 }
 
 #[test]
+fn the_partitions_of_a_join_run_the_partial_half_of_the_aggregation_above_it_and_send_only_its_states()
+ {
+    // The shapes of TPC-H Q12 (groups over the join, a filter in a leaf), Q14 (no group, a CASE over both sides),
+    // Q13 (a left join grouped by the preserved key, grouped again above) and Q4 (a semi join): the aggregation's
+    // partial half runs in the join's partitions, as the original runs it under its repartition, and the coordinator
+    // receives the states of the groups instead of the rows of the join.
+    let catalogue = Catalogue::operators();
+    let groups = tables::USER_SEGMENTS.len();
+    let users = usize::try_from(tables::USERS).expect("few users");
+    let countries = tables::COUNTRIES.len();
+    let statements: [(&str, Box<dyn Fn(usize) -> usize>); 4] = [
+        (
+            "SELECT u.segment, count(*) AS n, sum(e.qty * e.user_id) AS s FROM events AS e \
+             JOIN users AS u ON e.user_id = u._id WHERE e.qty > 2 GROUP BY u.segment",
+            Box::new(move |partitions| groups * partitions),
+        ),
+        (
+            "SELECT 100 * sum(CASE WHEN u.segment = 'a' THEN e.qty ELSE 0 END) / sum(e.qty) AS share \
+             FROM events AS e JOIN users AS u ON e.user_id = u._id",
+            Box::new(|partitions| partitions),
+        ),
+        (
+            "SELECT c, count(*) AS k FROM (SELECT u._id AS id, count(e.qty) AS c FROM users AS u \
+             LEFT JOIN events AS e ON e.user_id = u._id GROUP BY u._id) AS t GROUP BY c",
+            Box::new(move |_| users),
+        ),
+        (
+            "SELECT country, count(*) AS n FROM users AS u WHERE EXISTS \
+             (SELECT 1 FROM events AS e WHERE e.user_id = u._id AND e.qty > 5) GROUP BY country",
+            Box::new(move |partitions| countries * partitions),
+        ),
+    ];
+    for partitions in layouts() {
+        for (sql, most) in &statements {
+            let (rows, spread) = spread_rows(&catalogue, sql, partitions.clone());
+            assert_eq!(sorted(rows), sorted(catalogue.rows(sql)), "{sql}");
+            let join = spread
+                .stages
+                .iter()
+                .find(|stage| matches!(stage.op, StageOp::HashJoin { .. }))
+                .unwrap_or_else(|| panic!("{sql}: no join was spread"));
+            assert!(
+                matches!(
+                    join.post.last().and_then(|step| step.partial.as_ref()),
+                    Some(PartialSpec::Aggregate { .. })
+                ),
+                "{sql}: the join's partitions do not aggregate: {:?}",
+                join.post
+            );
+            assert!(
+                spread.gathered <= most(partitions.len()),
+                "{sql}: {} rows reached the coordinator over {} partitions",
+                spread.gathered,
+                partitions.len()
+            );
+        }
+    }
+}
+
+#[test]
+fn a_chain_of_a_keyed_stage_over_other_columns_or_after_a_final_aggregation_is_refused() {
+    let catalogue = Catalogue::operators();
+    let sql = "SELECT u.segment, count(*) AS n FROM events AS e JOIN users AS u ON e.user_id = u._id \
+               GROUP BY u.segment";
+    let (_, spread) = spread_rows(&catalogue, sql, layouts()[0].clone());
+    let stage = spread
+        .stages
+        .iter()
+        .find(|stage| !stage.post.is_empty())
+        .expect("a join stage with its chain")
+        .clone();
+    let functions = node_functions();
+    let config = Rc::new(ConfigOptions::default());
+    let inputs = |stage: &StageSpec| -> Vec<Node> {
+        stage
+            .inputs
+            .iter()
+            .map(|input| {
+                let schema = teseladb_sqlexec::keyed::input_schema(input, &functions, &config)
+                    .expect("its schema");
+                Node::leaf(Box::new(BatchSource::new(schema, Vec::new())))
+            })
+            .collect()
+    };
+    stage_operators(&stage, inputs(&stage), &functions, &config).expect("the stage as it came");
+    // A first step that names a column the join does not give.
+    let mut wrong = stage.clone();
+    wrong.post[0].scan.columns[0] = "not_a_column".into();
+    let wrong = StageSpec::decode(&wrong.encode().expect("encoded")).expect("it travels");
+    stage_operators(&wrong, inputs(&wrong), &functions, &config).expect_err("refused");
+    // A chain after the final half of an aggregation never travels.
+    let (_, grouped) = spread_rows(
+        &catalogue,
+        "SELECT user_id, count(*) FROM events GROUP BY user_id",
+        layouts()[0].clone(),
+    );
+    let mut wrong = grouped.stages.first().expect("a stage").clone();
+    wrong.post = stage.post.clone();
+    StageSpec::decode(&wrong.encode().expect("encoded")).expect_err("refused");
+}
+
+#[test]
 fn a_local_exchange_resolves_to_the_partition_on_the_fragments_own_core() {
     use teseladb_sqlexec::fragment::OutSpec;
     let catalogue = Catalogue::operators();

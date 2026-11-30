@@ -234,7 +234,7 @@ pub(crate) fn aggregate_spec(
 }
 
 /// The partial half of `aggregate` over the rows of `schema`, as a fragment carries it.
-fn partial_spec(aggregate: &AggregateSpec, schema: &Schema) -> Result<PartialSpec> {
+pub(crate) fn partial_spec(aggregate: &AggregateSpec, schema: &Schema) -> Result<PartialSpec> {
     let group_by = aggregate
         .group_by
         .iter()
@@ -376,6 +376,31 @@ fn counted(node: Node, op: &OperatorSpec, counting: &mut Option<Counting>) -> No
     }
 }
 
+/// The operator `above` of the coordinator, in the place of `plan`, over `gathered`, the rows of `schema` a leaf's
+/// fragments or a keyed stage's partitions send.
+fn over_gathered(
+    plan: &PhysicalPlan,
+    (above, schema): (OperatorSpec, &SchemaRef),
+    gathered: Node,
+    leaves: &mut dyn LeafFactory,
+    counting: &mut Option<Counting>,
+) -> Result<Node> {
+    let input = PhysicalPlan {
+        op: OperatorSpec::Values { schema: Rc::clone(schema), batches: Vec::new() },
+        inputs: Vec::new(),
+        schema: Rc::clone(schema),
+        rows: plan.rows,
+    };
+    let top = PhysicalPlan {
+        op: above,
+        inputs: vec![input],
+        schema: Rc::clone(&plan.schema),
+        rows: plan.rows,
+    };
+    let node = top.instantiate_over(vec![gathered], leaves)?;
+    Ok(counted(node, &top.op, counting))
+}
+
 fn spread(
     plan: &PhysicalPlan,
     leaves: &mut dyn LeafFactory,
@@ -383,25 +408,14 @@ fn spread(
     counting: &mut Option<Counting>,
 ) -> Result<Node> {
     if let Some(cut) = keyed_cut(plan, &*leaves, batch_rows) {
-        return Ok(Node::leaf(leaves.gather_keyed(&cut)?));
+        let gathered = Node::leaf(leaves.gather_keyed(&cut)?);
+        let Some(above) = cut.above else { return Ok(gathered) };
+        return over_gathered(plan, (above, &cut.schema), gathered, leaves, counting);
     }
     if let Some(cut) = leaf_cut(plan, leaves, batch_rows) {
         let gathered = Node::leaf(leaves.gather(&cut)?);
         let Some(above) = cut.above else { return Ok(gathered) };
-        let input = PhysicalPlan {
-            op: OperatorSpec::Values { schema: Rc::clone(&cut.schema), batches: Vec::new() },
-            inputs: Vec::new(),
-            schema: Rc::clone(&cut.schema),
-            rows: plan.rows,
-        };
-        let top = PhysicalPlan {
-            op: above,
-            inputs: vec![input],
-            schema: Rc::clone(&plan.schema),
-            rows: plan.rows,
-        };
-        let node = top.instantiate_over(vec![gathered], leaves)?;
-        return Ok(counted(node, &top.op, counting));
+        return over_gathered(plan, (above, &cut.schema), gathered, leaves, counting);
     }
     let children = plan
         .inputs

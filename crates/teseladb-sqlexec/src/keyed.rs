@@ -32,13 +32,16 @@ use crate::driver::Node;
 use crate::error;
 use crate::fragment::{
     ExprSpec, FragmentSpec, MAX_BATCH_ROWS, OutKind, OutSpec, PartialSpec, SPEC_VERSION,
-    StatementSpec, array, bad, boolean, document, get, int, string,
+    ScanSpec as FragmentScan, StatementSpec, array, bad, boolean, document, get, int, string,
 };
 use crate::fragment_expr::{NodeFunctions, physical_of, spec_of};
-use crate::fragment_plan::{aggregation_of, fragment_operators, read_schema};
+use crate::fragment_plan::{
+    aggregation_of, chain_operators, fragment_operators, read_schema, type_name,
+};
 use crate::join::{BuildSide, HashJoin, JoinType};
-use crate::leaf::{LeafCut, LeafFactory, leaf_cut};
+use crate::leaf::{LeafCut, LeafFactory, leaf_cut, partial_spec};
 use crate::operator::Operator;
+use crate::physical_expr::{PhysicalExpr, conjunction_opt};
 use crate::physical_planner::{OperatorSpec, PhysicalPlan, ScanSpec};
 use crate::source::BatchSource;
 use crate::stage::split_aggregate;
@@ -92,6 +95,11 @@ pub struct StageSpec {
     pub inputs: Vec<StageInput>,
     /// Its operator.
     pub op: StageOp,
+    /// What it runs over what its join gives before it sends, step by step: each step a fragment's filter and
+    /// projection over the columns of the step below (its `scan` names their columns and types), the last one with
+    /// the partial half of the aggregation above the join, whose final half the coordinator runs. Empty when it sends
+    /// what its operator gives.
+    pub post: Vec<FragmentSpec>,
     /// Where it sends what it gives: the exchange that gathers to the coordinator.
     pub out: OutSpec,
     /// The rows of a batch.
@@ -117,6 +125,9 @@ pub struct KeyedCut {
     /// What each partition runs, as the plan's operator: the final half of the aggregation, or the join. `EXPLAIN`
     /// shows it as the stage's one operator, and a partition's counters are its (FR-039).
     pub operator: OperatorSpec,
+    /// What the coordinator runs over what the partitions send, if anything: the final half of the aggregation whose
+    /// partial half ends the chain of a join's partitions ([`StageSpec::post`]).
+    pub above: Option<OperatorSpec>,
 }
 
 fn join_name(kind: JoinType) -> Option<&'static str> {
@@ -213,6 +224,11 @@ impl StageSpec {
             }
         }
         stage.push("op", Value::Document(op));
+        // Only with a chain: the specification of every other stage is unchanged.
+        if !self.post.is_empty() {
+            let post = self.post.iter().map(|step| Value::Document(step.to_document())).collect();
+            stage.push("post", Value::Array(post));
+        }
         stage.push("out", self.out.to_value());
         stage.push("batchRows", Value::Int64(i64::from(self.batch_rows)));
         stage.push("credit", Value::Int64(i64::try_from(self.credit).unwrap_or(i64::MAX)));
@@ -300,6 +316,26 @@ impl StageSpec {
             }
             _ => return Err(bad("kind of keyed stage")),
         };
+        let post = match stage.get("post") {
+            None => Vec::new(),
+            Some(_) => array(stage, "post")?
+                .iter()
+                .map(|value| FragmentSpec::from_document(document(value, "post")?))
+                .collect::<Result<Vec<_>>>()?,
+        };
+        // A chain follows a join only, and only its last step reduces, by an aggregation.
+        let last = post.len().saturating_sub(1);
+        let chained = post.iter().enumerate().all(|(index, step)| {
+            step.scan.limit.is_none()
+                && match &step.partial {
+                    None => true,
+                    Some(PartialSpec::Aggregate { .. }) => index == last,
+                    Some(PartialSpec::TopK { .. }) => false,
+                }
+        });
+        if !post.is_empty() && (!matches!(op, StageOp::HashJoin { .. }) || !chained) {
+            return Err(bad("chain of a keyed stage"));
+        }
         let batch_rows = u32_of(stage, "batchRows")?;
         if batch_rows == 0 || batch_rows > MAX_BATCH_ROWS {
             return Err(bad("batchRows"));
@@ -309,6 +345,7 @@ impl StageSpec {
             core: u32_of(stage, "core")?,
             inputs,
             op,
+            post,
             out: OutSpec::from_value(get(stage, "out")?)?,
             batch_rows,
             credit: u64::try_from(int(stage, "credit")?).map_err(|_| bad("credit"))?,
@@ -322,6 +359,7 @@ impl StageSpec {
         if let StageOp::HashJoin { filter: Some(filter), .. } = &self.op {
             filter.functions(&mut out);
         }
+        out.extend(self.post.iter().flat_map(FragmentSpec::functions));
         out
     }
 
@@ -396,7 +434,7 @@ fn joined_schema(left: &Schema, right: &Schema) -> Option<Schema> {
 
 /// The keyed stage at `plan` with the leaves that feed it, when `plan` is an aggregation with groups over a leaf or a
 /// hash join of two leaves, `leaves` gives it partitions, and fragments can carry all of it; `None` otherwise.
-pub fn keyed_cut(
+fn plain_keyed_cut(
     plan: &PhysicalPlan,
     leaves: &dyn LeafFactory,
     batch_rows: u32,
@@ -490,11 +528,148 @@ pub fn keyed_cut(
             })
             .collect(),
         op,
+        post: Vec::new(),
         out: OutSpec { kind: OutKind::Gather, keys: Vec::new(), destinations: Vec::new() },
         batch_rows,
         credit: 0,
     };
-    Some(KeyedCut { inputs, stage, partitions, schema: Rc::clone(&plan.schema), operator })
+    Some(KeyedCut {
+        inputs,
+        stage,
+        partitions,
+        schema: Rc::clone(&plan.schema),
+        operator,
+        above: None,
+    })
+}
+
+/// Whether no two columns of `schema` share a name: an expression of a fragment names its columns.
+fn unique_names(schema: &Schema) -> bool {
+    schema.fields().iter().map(|field| field.name()).collect::<BTreeSet<&String>>().len()
+        == schema.fields().len()
+}
+
+/// A step of a keyed stage's chain over the rows of `input`: the filters `filters` (all of them, as one conjunction),
+/// then the projection `project`; `None` when a step cannot carry them (names that repeat, a type that cannot travel
+/// by its name, an expression a fragment cannot name, a projection without columns).
+fn post_step(
+    input: &Schema,
+    filters: &[&Rc<dyn PhysicalExpr>],
+    project: Option<&[(Rc<dyn PhysicalExpr>, String)]>,
+    batch_rows: u32,
+) -> Option<FragmentSpec> {
+    if !unique_names(input) {
+        return None;
+    }
+    let types = input
+        .fields()
+        .iter()
+        .map(|field| type_name(field.data_type()))
+        .collect::<Result<Vec<_>>>()
+        .ok()?;
+    let filter = match conjunction_opt(filters.iter().map(|filter| Rc::clone(*filter))) {
+        None => None,
+        Some(predicate) => Some(spec_of(&predicate, input).ok()?),
+    };
+    let project = match project {
+        None => Vec::new(),
+        Some([]) => return None,
+        Some(exprs) => exprs
+            .iter()
+            .map(|(expr, name)| Ok((name.clone(), spec_of(expr, input)?)))
+            .collect::<Result<Vec<_>>>()
+            .ok()?,
+    };
+    Some(FragmentSpec {
+        statement: StatementSpec::default(),
+        scan: FragmentScan {
+            collection: String::new(),
+            schema_version: 0,
+            start: Vec::new(),
+            end: Vec::new(),
+            columns: input.fields().iter().map(|field| field.name().clone()).collect(),
+            types,
+            limit: None,
+        },
+        filter,
+        project,
+        partial: None,
+        archive: false,
+        out: OutSpec { kind: OutKind::Gather, keys: Vec::new(), destinations: Vec::new() },
+        batch_rows,
+        client_batch_rows: None,
+        statistics: false,
+    })
+}
+
+/// The keyed stage of the hash join under the aggregation `plan` (with only filters and projections between them),
+/// whose partitions also run those filters and projections and the partial half of the aggregation, as a leaf's
+/// fragments run it over their scan: they send the states of their groups, not the rows of the join, and the
+/// coordinator runs only the final half. The original runs the partial half in the partitions of its join and
+/// repartitions only the states. `None` when the join is no keyed stage of two leaves or a step cannot travel.
+fn aggregate_over_join(
+    plan: &PhysicalPlan,
+    leaves: &dyn LeafFactory,
+    batch_rows: u32,
+) -> Option<KeyedCut> {
+    let OperatorSpec::Aggregate(aggregate) = &plan.op else { return None };
+    if aggregate.mode != AggregateMode::Single {
+        return None;
+    }
+    // The operators between, from the aggregation down to the join.
+    let mut between: Vec<&PhysicalPlan> = Vec::new();
+    let mut below = plan.inputs.first()?;
+    while matches!(below.op, OperatorSpec::Filter { .. } | OperatorSpec::Projection { .. }) {
+        between.push(below);
+        below = below.inputs.first()?;
+    }
+    if !matches!(below.op, OperatorSpec::HashJoin(_)) {
+        return None;
+    }
+    let mut cut = plain_keyed_cut(below, leaves, batch_rows)?;
+    // From the join up: each step is the filters over the rows of the step below, then at most one projection.
+    let mut post = Vec::new();
+    let mut input = Rc::clone(&below.schema);
+    let mut filters: Vec<&Rc<dyn PhysicalExpr>> = Vec::new();
+    let mut project: Option<(&[(Rc<dyn PhysicalExpr>, String)], SchemaRef)> = None;
+    for step in between.into_iter().rev() {
+        if let Some((exprs, out)) = project.take() {
+            post.push(post_step(&input, &filters, Some(exprs), batch_rows)?);
+            filters.clear();
+            input = out;
+        }
+        match &step.op {
+            OperatorSpec::Filter { predicate } => filters.push(predicate),
+            OperatorSpec::Projection { exprs } => {
+                project = Some((exprs.as_slice(), Rc::clone(&step.schema)));
+            }
+            _ => return None,
+        }
+    }
+    let mut last = post_step(&input, &filters, project.map(|(exprs, _)| exprs), batch_rows)?;
+    if !unique_names(&aggregate.input_schema) {
+        return None;
+    }
+    let (_, final_half) = split_aggregate(aggregate).ok()?;
+    last.partial = Some(partial_spec(aggregate, &aggregate.input_schema).ok()?);
+    post.push(last);
+    cut.stage.post = post;
+    cut.schema = Rc::clone(&final_half.input_schema);
+    cut.above = Some(OperatorSpec::Aggregate(final_half));
+    Some(cut)
+}
+
+/// The keyed stage at `plan` with the leaves that feed it, when `plan` is an aggregation with groups over a leaf, a
+/// hash join of two leaves, or an aggregation over such a join with only filters and projections between them
+/// (whose partitions run the partial half); `leaves` gives it partitions, and fragments and partitions can carry all
+/// of it; `None` otherwise.
+pub fn keyed_cut(
+    plan: &PhysicalPlan,
+    leaves: &dyn LeafFactory,
+    batch_rows: u32,
+) -> Option<KeyedCut> {
+    plain_keyed_cut(plan, leaves, batch_rows)
+        .or_else(|| aggregate_over_join(plan, leaves, batch_rows))
 }
 
 /// The schema of what `input` brings: what the fragments of its leaf send.
@@ -551,6 +726,9 @@ pub fn stage_operators(
         )));
     }
     let op: Box<dyn Operator> = match &spec.op {
+        StageOp::FinalAggregate if !spec.post.is_empty() => {
+            return Err(bad("chain of a keyed stage"));
+        }
         StageOp::FinalAggregate => {
             let leaf = &spec.inputs.first().ok_or_else(|| bad("input"))?.leaf;
             Box::new(final_aggregate(leaf, functions, config)?)
@@ -593,6 +771,21 @@ pub fn stage_operators(
             )
         }
     };
-    let schema = op.schema();
-    Ok((Node::new(op, inputs), schema))
+    let mut schema = op.schema();
+    let mut node = Node::new(op, inputs);
+    // The chain over what the join gives, each step over the columns of the one below, as their names and types say.
+    for step in &spec.post {
+        let named = read_schema(step)?;
+        let same = named.fields().len() == schema.fields().len()
+            && named
+                .fields()
+                .iter()
+                .zip(schema.fields())
+                .all(|(a, b)| a.name() == b.name() && a.data_type() == b.data_type());
+        if !same {
+            return Err(bad("step of a keyed stage's chain over other columns"));
+        }
+        (node, schema) = chain_operators(step, node, schema, functions, config)?;
+    }
+    Ok((node, schema))
 }
