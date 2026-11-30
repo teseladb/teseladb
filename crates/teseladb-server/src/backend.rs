@@ -1560,6 +1560,10 @@ impl Backend for ServerBackend {
                 .released_scan(&r, (start, end, limit), false, local)
                 .map(stored::document_rows);
         }
+        if let Some(ix) = self.released_index_for(start)? {
+            let local = released::Local::Plain(concern);
+            return self.released_index_scan(ix, (start, end, limit), false, local);
+        }
         self.scan_stored(start, end, limit, concern).map(stored::document_rows)
     }
 
@@ -1649,6 +1653,10 @@ impl Backend for ServerBackend {
         program: &Arc<teseladb_exec::pipeline::Program>,
         concern: ReadConcern,
     ) -> Result<teseladb_wire::commands::RunsFold, CommandError> {
+        // The cores read only local entries and documents (025 T157): the caller reads them.
+        if self.any_released(spans.iter().map(|(s, _)| s.as_slice()))? {
+            return Ok(teseladb_wire::commands::RunsFold::Declined);
+        }
         let began = Instant::now();
         let folded = self.scatter_index(spans, keys, program, concern);
         // The trip that reads the entries and folds their documents, when the cores made it.
@@ -1664,6 +1672,9 @@ impl Backend for ServerBackend {
         program: &Arc<teseladb_exec::pipeline::Program>,
         concern: ReadConcern,
     ) -> Result<teseladb_wire::commands::RunsFold, CommandError> {
+        if self.any_released(runs.iter().map(|r| r.start.as_slice()))? {
+            return Ok(teseladb_wire::commands::RunsFold::Declined);
+        }
         let began = Instant::now();
         let folded = self.scatter_runs(runs, program, concern);
         stage_since(Stage::AggRunsFold, began);
@@ -1714,6 +1725,10 @@ impl Backend for ServerBackend {
             return self
                 .released_scan(&r, (start, end, limit), true, local)
                 .map(stored::document_rows);
+        }
+        if let Some(ix) = self.released_index_for(start)? {
+            let local = released::Local::Plain(concern);
+            return self.released_index_scan(ix, (start, end, limit), true, local);
         }
         self.scan_back_stored(start, end, limit, concern).map(stored::document_rows)
     }
@@ -2019,6 +2034,10 @@ impl Backend for ServerBackend {
             let span = (start, end, limit);
             return self.released_scan(&r, span, false, local).map(stored::document_rows);
         }
+        if let Some(ix) = self.released_index_for(start)? {
+            let local = released::Local::Txn(at, view, uncertain_to);
+            return self.released_index_scan(ix, (start, end, limit), false, local);
+        }
         self.txn_scan_stored(start, end, limit, at, view, uncertain_to).map(stored::document_rows)
     }
 
@@ -2035,6 +2054,10 @@ impl Backend for ServerBackend {
             let local = released::Local::Txn(at, view, uncertain_to);
             let span = (start, end, limit);
             return self.released_scan(&r, span, true, local).map(stored::document_rows);
+        }
+        if let Some(ix) = self.released_index_for(start)? {
+            let local = released::Local::Txn(at, view, uncertain_to);
+            return self.released_index_scan(ix, (start, end, limit), true, local);
         }
         self.txn_scan_back_stored(start, end, limit, at, view, uncertain_to)
             .map(stored::document_rows)

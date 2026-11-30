@@ -378,7 +378,90 @@ impl teseladb_wire::archive_reads::ArchiveSides for MemSides<'_> {
     }
 }
 
+/// The two sides of a read of an index's entries in a collection with released windows: the
+/// node's local entries, and those the documents of the store's files give.
+struct MemIndexSides<'a> {
+    mem: &'a mut Mem,
+    /// `01 · tenant · collection · index` of the read's index.
+    prefix: Vec<u8>,
+    /// The collection's rules, its indexes among them.
+    rules: teseladb_wire::commands::mutation::Rules,
+    /// The released entries of the collection's documents and the read's mark.
+    documents: (teseladb_wire::archive_reads::Released, Option<Hlc>),
+}
+
+impl teseladb_wire::archive_reads::IndexSides for MemIndexSides<'_> {
+    fn local(
+        &mut self,
+        (start, end): (&[u8], &[u8]),
+        limit: usize,
+        backward: bool,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CommandError> {
+        self.mem.scan_dir(start, end, limit, backward)
+    }
+
+    fn file_entries(
+        &mut self,
+        file: &teseladb_wire::archive_reads::ReleasedFile,
+    ) -> Result<teseladb_wire::archive_reads::FileEntries, CommandError> {
+        let mut sides = MemSides { mem: &mut *self.mem, txn: None };
+        let rows = teseladb_wire::archive_reads::ArchiveSides::file_rows(&mut sides, file)?;
+        let entries = teseladb_wire::archive_reads::file_entries(&self.rules, &self.prefix, &rows)?;
+        Ok(std::sync::Arc::new(entries))
+    }
+
+    fn rewritten(&mut self, docs: &[Vec<u8>]) -> Result<Vec<bool>, CommandError> {
+        let (released, read) = &self.documents;
+        Ok(docs
+            .iter()
+            .map(|k| self.mem.data.get(k).is_some_and(|doc| !released.hides(k, doc, *read)))
+            .collect())
+    }
+}
+
+/// What a read of an index's entries needs of its collection beyond the released files.
+struct MemIndexRead {
+    /// The collection's rules, its indexes among them.
+    rules: teseladb_wire::commands::mutation::Rules,
+    /// The released entries of its documents.
+    documents: teseladb_wire::archive_reads::Released,
+}
+
 impl Mem {
+    /// The released windows of the collection whose index holds `key`, the index's prefix and
+    /// what else the read needs, when it has some (025 T157).
+    fn released_index_for(
+        &mut self,
+        key: &[u8],
+    ) -> Option<(teseladb_wire::archive_reads::Released, Vec<u8>, MemIndexRead)> {
+        let (released, prefix) =
+            teseladb_wire::archive_reads::released_of_index(&self.catalog, key).ok()??;
+        let number = teseladb_keys::space::collection_id_of(key)?;
+        let (ns, coll) = self.catalog.by_number(number).map(|(n, c)| (n.clone(), c.clone()))?;
+        let indexes = teseladb_wire::commands::crud::index_rules(self, &coll).ok()?;
+        let rules =
+            teseladb_wire::commands::crud::rules_of(&ns, &coll, true, None, indexes).ok()?;
+        let docs = teseladb_wire::commands::query::documents_of(&coll);
+        let documents = teseladb_wire::archive_reads::Released::of_key(&self.catalog, &docs.0)
+            .ok()
+            .flatten()?;
+        self.archive_reads += 1;
+        Some((released, prefix, MemIndexRead { rules, documents }))
+    }
+
+    /// A scan of the entries of an index of a collection with released windows (025 T157).
+    fn index_scan(
+        &mut self,
+        (released, prefix, read): (teseladb_wire::archive_reads::Released, Vec<u8>, MemIndexRead),
+        span: (&[u8], &[u8], usize),
+        backward: bool,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CommandError> {
+        let mark = self.read_mark.map(|m| m.at);
+        let documents = (read.documents, mark);
+        let mut sides = MemIndexSides { mem: self, prefix, rules: read.rules, documents };
+        teseladb_wire::archive_reads::index_scan(&mut sides, &released, mark, span, backward)
+    }
+
     /// The released windows of the collection of `key`, when it has some (025 T157).
     fn released_for(&mut self, key: &[u8]) -> Option<teseladb_wire::archive_reads::Released> {
         let found = teseladb_wire::archive_reads::Released::of_key(&self.catalog, key).ok()?;
@@ -549,7 +632,10 @@ impl Mem {
                 let span = (start, end, limit);
                 teseladb_wire::archive_reads::scan(&mut sides, &released, read, span, false)?
             }
-            None => self.scan_dir(start, end, limit, false)?,
+            None => match self.released_index_for(start) {
+                Some(index) => self.index_scan(index, (start, end, limit), false)?,
+                None => self.scan_dir(start, end, limit, false)?,
+            },
         };
         self.rows_scanned += rows.len();
         Ok(rows)
@@ -569,7 +655,10 @@ impl Mem {
                 let span = (start, end, limit);
                 teseladb_wire::archive_reads::scan(&mut sides, &released, read, span, true)
             }
-            None => self.scan_dir(start, end, limit, true),
+            None => match self.released_index_for(start) {
+                Some(index) => self.index_scan(index, (start, end, limit), true),
+                None => self.scan_dir(start, end, limit, true),
+            },
         }
     }
 

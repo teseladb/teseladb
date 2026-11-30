@@ -148,6 +148,185 @@ impl Released {
     }
 }
 
+/// One entry of an index that a document of a released file gives: its key, its value and the key
+/// of its document.
+pub type Entry = (Vec<u8>, Vec<u8>, Vec<u8>);
+
+/// The entries of one index that a file's documents give, in key order, shared by the reads that
+/// take them.
+pub type FileEntries = std::sync::Arc<Vec<Entry>>;
+
+/// The entries of the index whose keys start with `prefix` (`01 · tenant · collection · index`)
+/// that the documents `rows` of a file give, as inserts of them would write them
+/// ([`crate::commands::mutation::insert_entries`] with the collection's rules `rules`), in key
+/// order and each key once.
+///
+/// # Errors
+///
+/// A document or the rules do not read.
+pub fn file_entries(
+    rules: &crate::commands::mutation::Rules,
+    prefix: &[u8],
+    rows: &Rows,
+) -> Result<Vec<Entry>, CommandError> {
+    // A file's `_doc` may carry the stored form's table of offsets: the entries take the BSON.
+    let docs = rows
+        .iter()
+        .map(|(k, d)| Ok((k.clone(), teseladb_keys::stored::raw(d)?.as_bytes().to_vec())))
+        .collect::<Result<Vec<_>, CommandError>>()?;
+    let mut out: Vec<Entry> = crate::commands::mutation::insert_entries(rules, &docs)?
+        .into_iter()
+        .filter(|(k, _, _)| k.starts_with(prefix))
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out.dedup_by(|a, b| a.0 == b.0);
+    Ok(out)
+}
+
+/// The released entries of the collection whose index holds `key` (an index entry's key: the data
+/// space with an index above 0), as `catalog` has them, for a read of that index's entries: every
+/// file a read takes is of the whole collection (its span is of documents, not of entries). `None`
+/// for any other key, or a collection without released entries.
+///
+/// # Errors
+///
+/// The collection's options do not read.
+pub fn released_of_index(
+    catalog: &teseladb_meta::catalog::Catalog,
+    key: &[u8],
+) -> Result<Option<(Released, Vec<u8>)>, CommandError> {
+    use teseladb_keys::space::KeyParts;
+    let Ok(KeyParts::Data { tenant, collection, index, .. }) = KeyParts::of(key) else {
+        return Ok(None);
+    };
+    // The documents, and the multikey marks and other keys past the indexes, are no entries.
+    if index == teseladb_keys::space::DOCUMENTS || teseladb_keys::space::past_the_indexes(key) {
+        return Ok(None);
+    }
+    let Some((_, coll)) = catalog.by_number(collection) else { return Ok(None) };
+    let Some(state) = catalog.archive_of(coll.id).filter(|s| s.has_released()) else {
+        return Ok(None);
+    };
+    let Some(mut released) = Released::of_collection(state, coll)? else { return Ok(None) };
+    for f in &mut released.files {
+        f.span = (Vec::new(), Vec::new());
+    }
+    let prefix =
+        teseladb_keys::KeyBuilder::index_prefix(tenant, collection, index).as_bytes().to_vec();
+    Ok(Some((released, prefix)))
+}
+
+/// The two sides of a read of the entries of an index of a collection with released windows.
+pub trait IndexSides {
+    /// The local entries of `[start, end)`, at most `limit`, in key order or from the last key
+    /// down.
+    ///
+    /// # Errors
+    ///
+    /// As the backend's scan.
+    fn local(
+        &mut self,
+        span: (&[u8], &[u8]),
+        limit: usize,
+        backward: bool,
+    ) -> Result<Rows, CommandError>;
+
+    /// The entries of the read's index that the documents of `file` give, in key order.
+    ///
+    /// # Errors
+    ///
+    /// As [`ArchiveSides::file_rows`].
+    fn file_entries(&mut self, file: &ReleasedFile) -> Result<FileEntries, CommandError>;
+
+    /// For each of the document keys `docs`, whether the read sees a local document there that
+    /// no file holds: a document written over a released one once its index entries were
+    /// cleared, whose entries are its own and not the file's.
+    ///
+    /// # Errors
+    ///
+    /// As the backend's reads.
+    fn rewritten(&mut self, docs: &[Vec<u8>]) -> Result<Vec<bool>, CommandError>;
+}
+
+/// The entries the files a read at `read` takes give in `[start, end)`, in key order, each key
+/// once, without those whose document was written again locally.
+fn entry_part(
+    sides: &mut dyn IndexSides,
+    released: &Released,
+    read: Option<Hlc>,
+    (start, end): (&[u8], &[u8]),
+) -> Result<Rows, CommandError> {
+    let mut part: Vec<Entry> = Vec::new();
+    let files: Vec<&ReleasedFile> = released.visible(read).collect();
+    for file in files {
+        let entries = sides.file_entries(file)?;
+        let from = entries.partition_point(|(k, _, _)| k.as_slice() < start);
+        let inside = entries[from..].iter().take_while(|(k, _, _)| k.as_slice() < end);
+        part.extend(inside.cloned());
+    }
+    part.sort_by(|a, b| a.0.cmp(&b.0));
+    part.dedup_by(|a, b| a.0 == b.0);
+    if part.is_empty() {
+        return Ok(Vec::new());
+    }
+    let docs: Vec<Vec<u8>> = part.iter().map(|(_, _, d)| d.clone()).collect();
+    let rewritten = sides.rewritten(&docs)?;
+    Ok(part
+        .into_iter()
+        .zip(rewritten)
+        .filter(|(_, again)| !again)
+        .map(|((k, v, _), _)| (k, v))
+        .collect())
+}
+
+/// A scan at `read` of the entries `[start, end)` of an index, at most `limit` in key order (or
+/// from the last key down with `backward`): the local entries and those the files' documents
+/// give, merged, a key in both once (contracts/archive.md, «Lecturas»: «un plan por índice se
+/// completa con … los ficheros liberados»). A local entry of a document a file holds is the same
+/// entry as the file's, so before the cleanup deletes the local ones the read takes it once, and
+/// after it the file's stands for it; every index plan, its order and its bounds, reads the
+/// collection's whole index.
+///
+/// # Errors
+///
+/// The local read's errors, and the files' ([`IndexSides::file_entries`]).
+pub fn index_scan(
+    sides: &mut dyn IndexSides,
+    released: &Released,
+    read: Option<Hlc>,
+    (start, end, limit): (&[u8], &[u8], usize),
+    backward: bool,
+) -> Result<Rows, CommandError> {
+    if released.visible(read).next().is_none() {
+        return sides.local((start, end), limit, backward);
+    }
+    let mut out: Rows = Vec::new();
+    let (mut low, mut high) = (start.to_vec(), end.to_vec());
+    while limit > 0 && low < high {
+        let part = sides.local((&low, &high), limit, backward)?;
+        let ended = part.len() < limit;
+        let (from, to) = match (ended, backward, part.last()) {
+            (false, false, Some((k, _))) => (low.clone(), after(k)),
+            (false, true, Some((k, _))) => (k.clone(), high.clone()),
+            _ => (low.clone(), high.clone()),
+        };
+        let mut files = entry_part(sides, released, read, (&from, &to))?;
+        if backward {
+            files.reverse();
+        }
+        merge_into(&mut out, part, files, backward);
+        if ended || out.len() >= limit {
+            break;
+        }
+        (low, high) = match backward {
+            false => (to, high),
+            true => (low, from),
+        };
+    }
+    out.truncate(limit);
+    Ok(out)
+}
+
 /// The two sides of a read of a collection with released windows.
 pub trait ArchiveSides {
     /// The local stored documents of `[start, end)`, at most `limit`, in key order or from the last key down.

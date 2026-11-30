@@ -940,8 +940,8 @@ pub trait Backend {
         None
     }
     /// Whether collection `collection`'s manifest has released entries (025 FR-063, T157): its
-    /// reads take the files, so no index plans it (the files' documents have no index entries).
-    /// A backend asks only a flag for a collection without them; by default none has.
+    /// reads take the files, and its index reads the entries their documents give. A backend
+    /// asks only a flag for a collection without them; by default none has.
     fn archive_released(&mut self, _collection: u32) -> bool {
         false
     }

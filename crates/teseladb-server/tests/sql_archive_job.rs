@@ -46,6 +46,10 @@ fn main() {
                 a_released_time_series_freezes_and_hides_its_buckets_by_their_last_measurement,
             ),
             ("a_write_does_not_see_a_released_document", a_write_does_not_see_a_released_document),
+            (
+                "an_index_plan_over_a_released_window_takes_the_entries_of_its_files",
+                an_index_plan_over_a_released_window_takes_the_entries_of_its_files,
+            ),
         ],
         &[],
     );
@@ -429,6 +433,55 @@ fn a_write_does_not_see_a_released_document() {
     );
     // The documents the writes did not see are still read from the files.
     assert_eq!(found(&mut c, Document::new().with("find", "events")), 7);
+    drop(node);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 025 T157 (contracts/archive.md, «Lecturas»: «un plan por índice se completa con … los
+/// ficheros liberados»): an index of a collection with released windows stays plannable, and
+/// its reads take the entries the files' documents give; without the store the index read of
+/// those documents fails with 6.
+#[cfg(target_os = "linux")]
+fn an_index_plan_over_a_released_window_takes_the_entries_of_its_files() {
+    let (node, dir) = node("index");
+    let mut c = Client::new(&node);
+    seed(&mut c, "events");
+    let index = Document::new().with("key", Document::new().with("t", 1_i32)).with("name", "t_1");
+    let r = c.run(
+        "app",
+        Document::new()
+            .with("createIndexes", "events")
+            .with("indexes", vec![Value::Document(index)]),
+    );
+    assert!(ok(&r), "{r:?}");
+    rule(&mut c, "events", true);
+    archived(&mut c, "events", 5);
+    released();
+    let dated = || {
+        Document::new()
+            .with("find", "events")
+            .with(
+                "filter",
+                Document::new().with("t", Document::new().with("$gte", Value::DateTime(JAN_2020))),
+            )
+            .with("hint", "t_1")
+    };
+    let plan = c.run("app", Document::new().with("explain", dated()));
+    assert!(format!("{plan:?}").contains("IXSCAN"), "{plan:?}");
+    assert_eq!(found(&mut c, dated()), 5);
+    let sorted = dated().with("sort", Document::new().with("t", -1_i32)).with("limit", 2_i32);
+    let r = c.run("app", sorted);
+    let first = batch(&r, "firstBatch");
+    assert!(
+        matches!(first.first(), Some(Value::Document(d)) if d.get("_id") == Some(&Value::Int32(4))),
+        "{r:?}"
+    );
+    let away = dir.with_extension("away");
+    std::fs::rename(&dir, &away).unwrap();
+    teseladb_server::archive_reads::forget();
+    let r = c.run("app", dated());
+    assert_eq!(code(&r), Some(Value::Int32(6)), "{r:?}");
+    std::fs::rename(&away, &dir).unwrap();
     drop(node);
     let _ = std::fs::remove_dir_all(&dir);
 }
