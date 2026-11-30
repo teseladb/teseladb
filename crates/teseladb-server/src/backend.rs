@@ -2091,7 +2091,23 @@ impl Backend for ServerBackend {
         if matches!(op, teseladb_range::host::TxnOp::PushTxn { .. }) {
             txn_stats::pushed(&mut lock(&self.h.sessions));
         }
-        let reply = self.ask_range(g, op).and_then(across::reply_of)?;
+        // The collection of what the request writes: a range refuses intents or a one-phase
+        // commit below a release cut as it refuses a plain write (025 FR-065).
+        let writes_in = match &op {
+            teseladb_range::host::TxnOp::PutIntents { writes, .. }
+            | teseladb_range::host::TxnOp::OnePhase { writes, .. } => {
+                writes.first().and_then(|(key, _)| teseladb_keys::space::collection_id_of(key))
+            }
+            _ => None,
+        };
+        let reply = self.ask_range(g, op).and_then(across::reply_of);
+        // A refusal below the cut counts as a plain write's does (025 FR-086).
+        if let (Err(e), Some(collection)) = (&reply, writes_in)
+            && crate::archive_metrics::is_frozen_range(e)
+        {
+            crate::archive_metrics::note_frozen_in(collection);
+        }
+        let reply = reply?;
         // A commit's mark comes into the node's clock, as a received mark does: the node's next
         // transaction reads at or above it, so it neither misses the commit nor writes under it
         // and fails with a write conflict (017 SC-002).
