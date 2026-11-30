@@ -358,13 +358,7 @@ pub struct Word {
 
 impl fmt::Display for Word {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self.quote_style {
-            Some(s) if s == '"' || s == '`' => {
-                write!(f, "{}{}{}", s, self.value, Word::matching_end_quote(s))
-            }
-            None => f.write_str(&self.value),
-            _ => panic!("Unexpected quote_style!"),
-        }
+        crate::ast::fmt_ident(f, &self.value, self.quote_style)
     }
 }
 
@@ -823,8 +817,7 @@ impl<'a> Tokenizer<'a> {
         self.tokenize_with_location_into_buf_with_mapper(buf, |token| token)
     }
 
-    /// Tokenize the statement and produce a vector of tokens, mapping each token
-    /// with provided `mapper`
+    /// Tokenize into the provided buffer, using existing and mapped tokens as context for subsequent tokens.
     pub fn tokenize_with_location_into_buf_with_mapper(
         &mut self,
         buf: &mut Vec<TokenWithSpan>,
@@ -832,8 +825,11 @@ impl<'a> Tokenizer<'a> {
     ) -> Result<(), TokenizerError> {
         let mut state = State { peekable: self.query.chars().peekable(), line: 1, col: 1 };
 
+        let mut prev_non_ws = buf.iter().rposition(|t| !matches!(t.token, Token::Whitespace(_)));
         let mut location = state.location();
-        while let Some(token) = self.next_token(&mut state, buf.last().map(|t| &t.token))? {
+        while let Some(token) =
+            self.next_token(&mut state, prev_non_ws.map(|index| &buf[index].token))?
+        {
             let span = location.span_to(state.location());
 
             // Check if this is a multiline comment hint that should be expanded
@@ -842,10 +838,14 @@ impl<'a> Tokenizer<'a> {
                     if comment.starts_with('!') =>
                 {
                     // Re-tokenize the hints and add them to the buffer
-                    self.tokenize_comment_hints(comment, span, buf, &mut mapper)?;
+                    self.tokenize_comment_hints(comment, span, buf, &mut prev_non_ws, &mut mapper)?;
                 }
                 _ => {
-                    buf.push(mapper(TokenWithSpan { token, span }));
+                    let token = mapper(TokenWithSpan { token, span });
+                    if !matches!(token.token, Token::Whitespace(_)) {
+                        prev_non_ws = Some(buf.len());
+                    }
+                    buf.push(token);
                 }
             }
 
@@ -861,6 +861,7 @@ impl<'a> Tokenizer<'a> {
         comment: &str,
         span: Span,
         buf: &mut Vec<TokenWithSpan>,
+        prev_non_ws: &mut Option<usize>,
         mut mapper: impl FnMut(TokenWithSpan) -> TokenWithSpan,
     ) -> Result<(), TokenizerError> {
         // Strip the leading '!' and any version digits (e.g., "50110")
@@ -886,9 +887,15 @@ impl<'a> Tokenizer<'a> {
 
         // Tokenize the hint content and add tokens to the buffer
         let mut location = state.location();
-        while let Some(token) = inner.next_token(&mut state, buf.last().map(|t| &t.token))? {
+        while let Some(token) =
+            inner.next_token(&mut state, prev_non_ws.map(|index| &buf[index].token))?
+        {
             let token_span = location.span_to(state.location());
-            buf.push(mapper(TokenWithSpan { token, span: token_span }));
+            let token = mapper(TokenWithSpan { token, span: token_span });
+            if !matches!(token.token, Token::Whitespace(_)) {
+                *prev_non_ws = Some(buf.len());
+            }
+            buf.push(token);
             location = state.location();
         }
 
@@ -921,7 +928,7 @@ impl<'a> Tokenizer<'a> {
     fn next_token(
         &self,
         chars: &mut State,
-        prev_token: Option<&Token>,
+        prev_non_ws_token: Option<&Token>,
     ) -> Result<Option<Token>, TokenizerError> {
         match chars.peek() {
             Some(&ch) => match ch {
@@ -1078,12 +1085,9 @@ impl<'a> Tokenizer<'a> {
                 }
                 // numbers and period
                 '0'..='9' | '.' => {
-                    // special case where if ._ is encountered after a word then that word
-                    // is a table and the _ is the start of the col name.
-                    // if the prev token is not a word, then this is not a valid sql
-                    // word or number.
+                    // ._ after a word is a field access, not a decimal point
                     if ch == '.' && chars.peekable.clone().nth(1) == Some('_') {
-                        if let Some(Token::Word(_)) = prev_token {
+                        if let Some(Token::Word(_)) = prev_non_ws_token {
                             chars.next();
                             return Ok(Some(Token::Period));
                         }
@@ -3329,15 +3333,83 @@ mod tests {
 
         compare(expected, tokens);
 
-        let sql = String::from("SELECT ._123");
-        if let Ok(tokens) = Tokenizer::new(&dialect, &sql).tokenize() {
-            panic!("Tokenizer should have failed on {sql}, but it succeeded with {tokens:?}");
-        }
+        // Whitespace between the word and ._ is accepted
+        let sql = String::from("SELECT table ._col");
+        let tokens = Tokenizer::new(&dialect, &sql).tokenize().unwrap();
+        let expected = vec![
+            Token::make_keyword("SELECT"),
+            Token::Whitespace(Whitespace::Space),
+            Token::Word(Word {
+                value: "table".to_string(),
+                quote_style: None,
+                keyword: Keyword::TABLE,
+            }),
+            Token::Whitespace(Whitespace::Space),
+            Token::Period,
+            Token::Word(Word {
+                value: "_col".to_string(),
+                quote_style: None,
+                keyword: Keyword::NoKeyword,
+            }),
+        ];
+        compare(expected, tokens);
 
-        let sql = String::from("SELECT ._abc");
-        if let Ok(tokens) = Tokenizer::new(&dialect, &sql).tokenize() {
-            panic!("Tokenizer should have failed on {sql}, but it succeeded with {tokens:?}");
-        }
+        // Without a preceding identifier ._ is still rejected
+        let err = Tokenizer::new(&dialect, "._abc").tokenize();
+        assert!(err.is_err(), "expected tokenizer error for bare ._abc");
+    }
+
+    #[test]
+    fn tokenize_comment_hint_underscore_after_non_word_is_error() {
+        let sql = "SELECT 1 /*!50110 ._a */ FROM t";
+        let dialect = Dialect;
+        let err = Tokenizer::new(&dialect, sql).tokenize().unwrap_err();
+        assert_eq!(
+            err,
+            TokenizerError {
+                message: "Unexpected character '_'".to_string(),
+                location: Location::new(1, 11),
+            }
+        );
+    }
+
+    #[test]
+    fn tokenize_into_existing_buffer_keeps_qualified_name_context() {
+        let dialect = Dialect;
+        let mut tokens = Tokenizer::new(&dialect, "SELECT t ").tokenize_with_location().unwrap();
+        Tokenizer::new(&dialect, "._col FROM t")
+            .tokenize_with_location_into_buf(&mut tokens)
+            .unwrap();
+        let tokens = tokens
+            .into_iter()
+            .map(|token| token.token)
+            .filter(|token| !matches!(token, Token::Whitespace(_)))
+            .collect();
+        compare(
+            vec![
+                Token::make_keyword("SELECT"),
+                Token::make_word("t", None),
+                Token::Period,
+                Token::make_word("_col", None),
+                Token::make_keyword("FROM"),
+                Token::make_word("t", None),
+            ],
+            tokens,
+        );
+    }
+
+    #[test]
+    fn a_comment_between_a_word_and_a_period_underscore_still_reads_a_field_access() {
+        let tokens: Vec<Token> = Tokenizer::new(&Dialect, "t /* c */\n._col")
+            .tokenize()
+            .unwrap()
+            .into_iter()
+            .filter(|token| !matches!(token, Token::Whitespace(_)))
+            .collect();
+        compare(
+            vec![Token::make_word("t", None), Token::Period, Token::make_word("_col", None)],
+            tokens,
+        );
     }
 
     #[test]
@@ -3495,5 +3567,27 @@ mod tests {
                 Token::make_word("b", None),
             ],
         );
+    }
+
+    #[test]
+    fn word_display_doubles_the_quote_inside_a_quoted_identifier() {
+        assert_eq!(
+            Word { value: "a\"b".to_string(), quote_style: Some('"'), keyword: Keyword::NoKeyword }
+                .to_string(),
+            "\"a\"\"b\""
+        );
+        assert_eq!(
+            Word { value: "a`b".to_string(), quote_style: Some('`'), keyword: Keyword::NoKeyword }
+                .to_string(),
+            "`a``b`"
+        );
+    }
+
+    #[test]
+    fn a_quoted_identifier_with_a_doubled_quote_displays_as_it_was_written() {
+        let sql = "\"a\"\"b\"";
+        let tokens = Tokenizer::new(&Dialect, sql).tokenize().unwrap();
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].to_string(), sql);
     }
 }
