@@ -9,20 +9,26 @@
 # the conversions to a double compare bits, so it is told not to.
 # The search of the string kernels reads sixteen bytes at once with instructions of each architecture. The
 # interpreter has those of x86_64 and not those of aarch64: one stretch runs the search for an x86_64 target, and
-# on aarch64 the interpreted search is the one without them.
+# on aarch64 the interpreted search is the one without them. The gate runs in the Linux container, so the target is
+# the Linux one.
+# The compression and expansion of bits use `pext` and `pdep` when the build has BMI2, which no other stretch
+# has: one stretch builds the bit utilities for x86_64 with it, in a directory of its own so that it and the
+# x86_64 search do not rebuild each other's crate with their different flags.
 # Leaves what each stretch said in <dir>/<stretch>.log and prints the end of the log of one that fails.
 #   scripts/miri-columns.sh [<dir>]
+# TESELADB_MIRI_CARGO names another cargo (the script's test gives one that only records its calls).
 set -uo pipefail
 
 cd "$(dirname "$0")/.." || exit 1
 LOGS=${1:-$(mktemp -d)}
 mkdir -p "$LOGS"
 # Miri ignores opt-level and warns about it: it builds without the optimization of the dev profile.
-MIRI=(cargo +nightly miri test --config profile.dev.opt-level=0
+MIRI=("${TESELADB_MIRI_CARGO:-cargo}" +nightly miri test --config profile.dev.opt-level=0
   --config profile.dev.package.teseladb-crypto.opt-level=0 -q -p teseladb-columns)
 export MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-no-extra-rounding-error"
 
-# <name>|<what of the crate it runs, as arguments of cargo test>
+# <name>|[<VARIABLE>=<value> ...] <what of the crate it runs, as arguments of cargo test>
+# The variables at the front go to the environment of that stretch alone.
 STRETCHES=(
   "bigint|--lib -- buffer::bigint:: --skip bigint::oracle:: --skip bigint::tests::test_i256"
   "pairs|--lib -- buffer::bigint::tests::test_i256 --skip test_i256_to_f64"
@@ -43,7 +49,8 @@ STRETCHES=(
   "cast-kernels|--lib -- compute::cast::kernels::"
   "cast-text|--lib -- compute::cast:: --skip compute::cast::kernels::"
   "string|--lib -- compute::string::"
-  "string-x86|--target x86_64-apple-darwin --lib -- compute::string::search:: compute::string::like_pattern::"
+  "string-x86|--target x86_64-unknown-linux-gnu --lib -- compute::string::search:: compute::string::like_pattern::"
+  "bmi2|RUSTFLAGS=-Ctarget-feature=+bmi2 CARGO_TARGET_DIR=target/miri-bmi2 --target x86_64-unknown-linux-gnu --lib -- buffer::util::bit_util::"
   "row|--lib -- row::"
   "rest|--lib -- --skip buffer:: --skip array:: --skip compute::select:: --skip compute::ord:: --skip compute::arith:: --skip compute::cast:: --skip compute::string:: --skip row::"
   "outside|--test *"
@@ -56,8 +63,16 @@ STRETCHES=(
 names=() pids=()
 for stretch in "${STRETCHES[@]}"; do
   name=${stretch%%|*}
-  read -r -a arguments <<<"${stretch#*|}"
-  "${MIRI[@]}" "${arguments[@]}" >"$LOGS/$name.log" 2>&1 &
+  read -r -a words <<<"${stretch#*|}"
+  variables=() arguments=()
+  for word in "${words[@]}"; do
+    if [[ ${#arguments[@]} -eq 0 && $word =~ ^[A-Z_][A-Z0-9_]*= ]]; then
+      variables+=("$word")
+    else
+      arguments+=("$word")
+    fi
+  done
+  env ${variables[@]+"${variables[@]}"} "${MIRI[@]}" ${arguments[@]+"${arguments[@]}"} >"$LOGS/$name.log" 2>&1 &
   names+=("$name") pids+=("$!")
 done
 

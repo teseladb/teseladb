@@ -171,6 +171,7 @@ gate "2. tests of check-deps" scripts/tests/check_deps_test.sh
 gate "2. tests of check-sql-import" scripts/tests/check_sql_import_test.sh
 gate "2. tests of check-engine" scripts/tests/check_engine_test.sh
 gate "2. tests of fetch-pinned" scripts/tests/fetch_pinned_test.sh
+gate "2. tests of miri-columns" scripts/tests/miri_columns_test.sh
 gate "2. tests of the check of the release images" scripts/tests/check_image_test.sh
 gate "2. tests of the GitHub release" scripts/tests/github_release_test.sh
 gate "2. tests of the local image of the node" scripts/tests/local_image_test.sh
