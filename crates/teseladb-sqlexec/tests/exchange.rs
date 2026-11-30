@@ -481,3 +481,57 @@ fn a_sender_cannot_pass_its_credit_by_naming_new_attempts() {
     let used = refused.expect("the receiver refuses an attempt");
     assert!(used <= teseladb_sqlexec::exchange::MAX_ATTEMPTS + 1, "refused only at attempt {used}");
 }
+
+/// The frames of a sender of one chunk of 2,000 rows in two batches, its end and the sender's end.
+fn one_chunk_and_end() -> Vec<BatchFrame> {
+    let mut sender = sender(0, Partitioning::Gather, 1);
+    sender.grant(0, 1 << 30);
+    for batch in numbers(2000, 1000) {
+        sender.push(0, &batch).expect("pushed");
+    }
+    sender.end_chunk(0);
+    sender.finish();
+    drain(&mut sender).into_iter().map(|(_, frame)| frame).collect()
+}
+
+#[test]
+fn a_sender_that_ends_with_a_chunk_not_whole_ends_the_statement() {
+    // The frame that closes chunk 0 is lost: before, the receiver took the sender's end, said it was finished and the
+    // rows of the chunk were missing without an error.
+    let mut frames = one_chunk_and_end();
+    let closing = frames.iter().position(|frame| frame.last_of_chunk).expect("the chunk's mark");
+    frames.remove(closing);
+    let mut receiver = receiver(1);
+    let mut outcome = Ok(());
+    for frame in frames {
+        outcome = receiver.receive(frame);
+        if outcome.is_err() {
+            break;
+        }
+    }
+    let error = outcome.expect_err("the end of a sender with a chunk half sent");
+    assert_eq!(code_of(&error), Some(INTERNAL_ERROR), "{error}");
+    assert!(!receiver.is_finished());
+}
+
+#[test]
+fn a_frame_after_its_senders_end_ends_the_statement() {
+    let frames = one_chunk_and_end();
+    let mut receiver = receiver(1);
+    for frame in frames.iter().cloned() {
+        receiver.receive(frame).expect("received");
+    }
+    assert!(receiver.is_finished());
+    for again in [frames.last().cloned().expect("the end"), frames[0].clone()] {
+        let error = receiver.receive(again).expect_err("a frame after the end");
+        assert_eq!(code_of(&error), Some(INTERNAL_ERROR), "{error}");
+    }
+}
+
+#[test]
+fn a_mark_of_the_end_of_chunks_that_does_not_end_its_sender_ends_the_statement() {
+    let mut end = one_chunk_and_end().pop().expect("the end");
+    end.last_of_sender = false;
+    let error = receiver(1).receive(end).expect_err("an end that is not one");
+    assert_eq!(code_of(&error), Some(INTERNAL_ERROR), "{error}");
+}

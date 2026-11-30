@@ -41,7 +41,8 @@ pub struct ExchangeReceiver {
     /// Attempts that ended: their credit does not come back.
     ended_attempts: BTreeSet<(u32, u8)>,
     chunks: BTreeMap<(u32, u32), Chunk>,
-    ended: BTreeSet<u32>,
+    /// The senders that ended, with the attempt that ended them.
+    ended: BTreeMap<u32, u8>,
     ready: VecDeque<RecordBatch>,
     paused: bool,
 }
@@ -60,7 +61,7 @@ impl ExchangeReceiver {
             owed: BTreeMap::new(),
             ended_attempts: BTreeSet::new(),
             chunks: BTreeMap::new(),
-            ended: BTreeSet::new(),
+            ended: BTreeMap::new(),
             ready: VecDeque::new(),
             paused: false,
         })
@@ -116,6 +117,13 @@ impl ExchangeReceiver {
             // A late frame of an attempt that was replaced: the next attempt sends its rows again.
             return Ok(());
         }
+        if self.ended.get(&frame.sender) == Some(&frame.attempt) {
+            // The attempt that said its sender ended sends nothing after that: a duplicated or reordered frame.
+            return Err(error::internal(format!(
+                "a frame of sender {} (attempt {}) came after its end",
+                frame.sender, frame.attempt
+            )));
+        }
         let len = frame.bytes.len() as u64;
         let granted = self.granted.entry(ledger).or_insert(self.credit);
         // One row larger than the whole credit comes when the sender holds all of it, and takes all of it.
@@ -131,9 +139,30 @@ impl ExchangeReceiver {
         // The batch is kept below, in memory, or dropped: either way its credit can go back.
         *self.owed.entry(ledger).or_insert(0) += used;
         if frame.chunk == END_OF_SENDER {
-            if frame.last_of_sender {
-                self.ended.insert(frame.sender);
+            if !frame.last_of_sender {
+                return Err(error::internal(format!(
+                    "sender {} (attempt {}) marked the end of its chunks without ending",
+                    frame.sender, frame.attempt
+                )));
             }
+            // Every chunk of the attempt ended before its sender did: a chunk it left half sent lost its last
+            // frames, and its rows would be missing without a word.
+            let attempt = frame.attempt;
+            let half_sent = |chunk: &Chunk| match chunk {
+                Chunk::Building(attempts) => attempts.contains_key(&attempt),
+                Chunk::Taken => false,
+            };
+            let half = self
+                .chunks
+                .range((frame.sender, 0)..=(frame.sender, u32::MAX))
+                .find(|(_, chunk)| half_sent(chunk));
+            if let Some((&(_, chunk), _)) = half {
+                return Err(error::internal(format!(
+                    "sender {} (attempt {}) ended with chunk {chunk} not whole",
+                    frame.sender, frame.attempt
+                )));
+            }
+            self.ended.insert(frame.sender, frame.attempt);
             return Ok(());
         }
         let decoded = self.decode(&frame.bytes)?;
