@@ -15,10 +15,12 @@ use teseladb_columns::compute::select::filter::filter_record_batch;
 use teseladb_columns::datatypes::SchemaRef;
 use teseladb_sqlexec::budget::Budget;
 use teseladb_sqlexec::driver::{Driver, Node};
+use teseladb_sqlexec::dynamic_targets::{Want, keyed_targets};
 use teseladb_sqlexec::fragment::FragmentSpec;
 use teseladb_sqlexec::fragment_expr::node_functions;
 use teseladb_sqlexec::fragment_plan::{fragment_operators, read_schema};
 use teseladb_sqlexec::join::{BoundsSink, KeyBounds};
+use teseladb_sqlexec::keyed::keyed_cut;
 use teseladb_sqlexec::leaf::{LeafCut, LeafFactory, instantiate_spread};
 use teseladb_sqlexec::operator::{Inputs, Operator, StatementEnv, Step};
 use teseladb_sqlexec::physical_planner::{ScanFactory, ScanSpec};
@@ -260,6 +262,50 @@ fn a_top_k_whose_first_key_puts_nulls_first_sends_nothing() {
     let (rows, sent, dropped) = spread(&catalogue, sql, 0);
     assert_eq!(sorted(rows), sorted(catalogue.rows(sql)));
     assert_eq!((sent, dropped), (0, 0));
+}
+
+/// A cluster whose nodes all read chained keyed stages, over two partitions: what cuts a plan into keyed stages.
+struct Chained<'a> {
+    catalogue: &'a Catalogue,
+}
+
+impl ScanFactory for Chained<'_> {
+    fn scan(&mut self, spec: &ScanSpec) -> Result<Box<dyn Operator>> {
+        sql::Scans(self.catalogue).scan(spec)
+    }
+}
+
+impl LeafFactory for Chained<'_> {
+    fn place(&self, scan: &ScanSpec) -> Option<(String, i64)> {
+        Some((format!("db.{}", scan.table.table()), 1))
+    }
+
+    fn gather(&mut self, _cut: &LeafCut) -> Result<Box<dyn Operator>> {
+        Err(teseladb_sqlexec::error::not_supported("the test only cuts"))
+    }
+
+    fn partitions(&self, _scans: &[&ScanSpec]) -> Vec<(u32, u32)> {
+        vec![(1, 0), (2, 0)]
+    }
+
+    fn stage_chains(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn a_threshold_on_a_column_a_keyed_stages_chain_moved_reaches_no_fragment() {
+    let catalogue = Catalogue::operators();
+    // The partitions run the final aggregation, then the projection that puts the sum first.
+    let sql = "SELECT sum(amount) AS s, user_id FROM events GROUP BY user_id";
+    let plan = catalogue.physical(sql).expect("planned");
+    let cut = keyed_cut(&plan, &Chained { catalogue: &catalogue }, 512).expect("a keyed cut");
+    assert!(cut.above.is_none(), "{sql}: nothing above the stage");
+    assert!(!cut.stage.post.is_empty(), "{sql}: the projection runs on the partitions");
+    // Column 0 of what the partitions send is the sum: a threshold on it is no bound of the group key, which is the
+    // aggregation's column 0, and dropping the fragments' groups by it would drop groups of the answer.
+    assert_eq!(keyed_targets(&cut, &[Want { tag: 0, column: 0 }]), Vec::new());
+    assert_eq!(keyed_targets(&cut, &[Want { tag: 0, column: 1 }]), Vec::new());
 }
 
 #[test]
