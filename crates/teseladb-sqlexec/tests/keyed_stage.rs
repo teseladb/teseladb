@@ -93,16 +93,22 @@ impl Spread<'_> {
     /// What the fragments of `leaf` send, by partition, through real senders and receivers of the exchange.
     fn send(&self, leaf: &LeafCut, exchange: u32, first: u32) -> Result<Vec<Vec<RecordBatch>>> {
         let spec = FragmentSpec::decode(&leaf.spec.encode()?)?;
-        assert_eq!(spec.out.kind, OutKind::Hash, "{spec:?}");
-        let keys: Vec<usize> = spec
-            .out
-            .keys
-            .iter()
-            .map(|key| match key {
-                ExprSpec::Column(name) => leaf.schema.index_of(name).expect("a key column"),
-                other => panic!("a key that is not a column: {other:?}"),
-            })
-            .collect();
+        let partitioning = match spec.out.kind {
+            OutKind::Hash => Partitioning::Hash {
+                keys: spec
+                    .out
+                    .keys
+                    .iter()
+                    .map(|key| match key {
+                        ExprSpec::Column(name) => leaf.schema.index_of(name).expect("a key column"),
+                        other => panic!("a key that is not a column: {other:?}"),
+                    })
+                    .collect(),
+            },
+            // A small build side goes whole to every partition.
+            OutKind::Broadcast => Partitioning::Broadcast,
+            OutKind::Gather => panic!("a leaf of a keyed stage gathers: {spec:?}"),
+        };
         let ranges = table_ranges(&spec, leaf.scan.table.table(), self.parts);
         let senders = u32::try_from(ranges.len()).expect("few ranges");
         let mut receivers = (0..self.partitions.len())
@@ -116,7 +122,7 @@ impl Spread<'_> {
                 exchange,
                 first + index as u32,
                 1,
-                Partitioning::Hash { keys: keys.clone() },
+                partitioning.clone(),
                 self.partitions.len(),
                 Rc::clone(&leaf.schema),
                 SEED,
@@ -292,6 +298,37 @@ fn a_hash_join_runs_on_every_partition_over_both_sides_sent_by_their_keys() {
             assert!(spread.busy.iter().all(|&busy| busy >= 2), "{sql}: {:?}", spread.busy);
         }
     }
+}
+
+#[test]
+fn a_small_build_side_goes_whole_to_every_partition_and_the_join_gives_the_rows_of_one_core() {
+    // The original collects a build side under its thresholds instead of repartitioning both sides: here `users`
+    // (300 rows) builds and goes to every partition, `events` keeps its hash.
+    let catalogue = Catalogue::operators();
+    let sql =
+        "SELECT count(*), sum(e.amount) FROM events AS e JOIN users AS u ON e.user_id = u._id";
+    let plan = catalogue.physical(sql).expect("planned");
+    assert!(plan.to_string().contains("broadcast"), "{plan}");
+    for partitions in layouts() {
+        let (rows, spread) = spread_rows(&catalogue, sql, partitions.clone());
+        assert_eq!(sorted(rows), sorted(catalogue.rows(sql)), "{sql}");
+        let joins: Vec<&StageSpec> = spread
+            .stages
+            .iter()
+            .filter(|stage| matches!(stage.op, StageOp::HashJoin { .. }))
+            .collect();
+        assert!(!joins.is_empty(), "no join was spread");
+        for stage in joins {
+            let kinds: Vec<OutKind> =
+                stage.inputs.iter().map(|input| input.leaf.out.kind.clone()).collect();
+            assert_eq!(kinds, vec![OutKind::Hash, OutKind::Broadcast], "{stage:?}");
+        }
+    }
+    // A left join whose small side is its preserved side keeps both sides hashed: each partition would give the
+    // unmatched build rows again.
+    let sql = "SELECT u._id, e._id FROM users AS u LEFT JOIN events AS e ON e.user_id = u._id";
+    let plan = catalogue.physical(sql).expect("planned");
+    assert!(!plan.to_string().contains("broadcast"), "{plan}");
 }
 
 #[test]

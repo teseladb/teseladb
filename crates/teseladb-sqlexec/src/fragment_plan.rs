@@ -343,5 +343,6 @@ pub(crate) fn aggregation_of(
         aggregates: built,
         filters,
         input_schema: Rc::clone(schema),
+        limit: None,
     })
 }

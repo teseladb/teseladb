@@ -81,6 +81,8 @@ pub struct RangePlace {
     pub start: Vec<u8>,
     /// The key after the table's last in it.
     pub end: Vec<u8>,
+    /// The live documents of the table in it, from the counts its leader keeps (007 FR-039); 0 when unknown.
+    pub rows: u64,
 }
 
 /// A table of a statement and where it is.
@@ -120,7 +122,7 @@ impl Placement {
         place
             .ranges
             .iter()
-            .map(|range| RangeInfo { id: range.id, node: node_u32(range.node), rows: 0 })
+            .map(|range| RangeInfo { id: range.id, node: node_u32(range.node), rows: range.rows })
             .collect()
     }
 
@@ -238,6 +240,7 @@ fn ranges_of(
             core: entry.core,
             start: from.clone(),
             end: stop.clone(),
+            rows: 0,
         });
         if stop.as_slice() <= from.as_slice() {
             break;
@@ -245,6 +248,22 @@ fn ranges_of(
         from = stop;
     }
     out
+}
+
+/// Whether a statement over `tables` tables asks each range for its rows: the physical planner chooses the side of a
+/// join that builds with them (010 FR-029), as the original's join selection does with the statistics of its files.
+/// A statement over one table has no join between different tables, and does not pay the requests.
+fn counts_rows(tables: usize) -> bool {
+    tables > 1
+}
+
+/// The live documents of collection `coll` (tenant and number) in `range`, from the counts its leader keeps; 0, which
+/// the planner reads as unknown, when the range cannot say them.
+fn range_rows(backend: &mut ServerBackend, coll: (u32, u32), range: &RangePlace) -> u64 {
+    match backend.doc_tally(coll, (range.start.as_slice(), range.end.as_slice())) {
+        Ok(Some((rows, _, _))) => rows,
+        Ok(None) | Err(_) => 0,
+    }
 }
 
 /// Where the tables of `job` are, read with `backend` (the command's), with the mark its reads are at.
@@ -271,10 +290,15 @@ pub fn placement(backend: &mut ServerBackend, job: &SqlJob) -> Placement {
         let (start, end) = teseladb_wire::commands::query::documents_of(&entry);
         let spans = teseladb_wire::commands::partition_spans(backend, &start, &end)
             .unwrap_or_else(|| vec![(start, end)]);
-        let ranges = spans
+        let mut ranges: Vec<RangePlace> = spans
             .iter()
             .flat_map(|(start, end)| ranges_of(backend, (me, learners), start, end))
             .collect();
+        if counts_rows(job.tables.len()) {
+            for range in &mut ranges {
+                range.rows = range_rows(backend, (entry.tenant, entry.id), range);
+            }
+        }
         let schema_version =
             table.schema.as_ref().map_or(0, |kept| i64::try_from(kept.version).unwrap_or(i64::MAX));
         let collection = table.name.namespace();
@@ -1369,5 +1393,43 @@ impl Drop for SpreadRun {
     fn drop(&mut self) {
         // A cursor that let it go before its end: killed, timed out or failed.
         self.end(SqlEndReason::Cancelled);
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_statement_over_several_tables_asks_its_ranges_for_their_rows() {
+        assert!(!counts_rows(0));
+        assert!(!counts_rows(1));
+        assert!(counts_rows(2));
+    }
+
+    #[test]
+    fn the_planner_reads_the_rows_a_range_counted() {
+        let place = Placement {
+            database: "db".into(),
+            tables: BTreeMap::from([(
+                TableName::resolve(&["t"], "db").expect("a name"),
+                TablePlace {
+                    collection: "db.t".into(),
+                    schema_version: 0,
+                    ranges: vec![RangePlace {
+                        id: 7,
+                        node: NodeId(2),
+                        core: 0,
+                        start: Vec::new(),
+                        end: Vec::new(),
+                        rows: 1_234,
+                    }],
+                },
+            )]),
+            ..Placement::default()
+        };
+        let ranges = place.ranges(&TableReference::bare("t"));
+        assert_eq!(ranges, vec![RangeInfo { id: 7, node: 2, rows: 1_234 }]);
     }
 }

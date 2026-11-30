@@ -19,19 +19,28 @@ use teseladb_sqlplan::expr::physical_planning_context::{
 };
 use teseladb_sqlplan::expr::utils::generate_sort_key;
 use teseladb_sqlplan::expr::{
-    Aggregate, EmptyRelation, Expr, FetchType, Filter, Join, Limit, LogicalPlan, Projection,
-    SkipType, Sort, Subquery, TableScan, Unnest, Values, Window, WindowFrame, WindowFrameBound,
+    Aggregate, EmptyRelation, Expr, FetchType, Filter, Join, Limit, LimitEffect, LogicalPlan,
+    Projection, SkipType, Sort, Subquery, TableScan, Unnest, Values, Window, WindowFrame,
+    WindowFrameBound, WindowFrameUnits,
 };
 
+use super::instantiate::TOP_K_MAX_ROWS;
 use super::{
-    AggregateSpec, HashJoinSpec, OperatorSpec, PhysicalPlan, ScanSpec, UnnestSpec, WindowSpec,
+    AggregateLimit, AggregateSpec, HashJoinSpec, OperatorSpec, PhysicalPlan, ScanSpec, UnnestSpec,
+    WindowSpec,
 };
 use crate::aggregate::AggregateMode;
-use crate::join::JoinType;
+use crate::join::{BuildSide, JoinType, broadcasts_build, choose_build_side};
 use crate::operator::Batch;
 use crate::physical_expr::aggregate::LoweredAggregateBuilder;
 use crate::physical_expr::expressions::{Column, Literal};
-use crate::physical_expr::{PhysicalExpr, create_physical_expr, create_physical_sort_exprs};
+use crate::physical_expr::window::{
+    PlainAggregateWindowExpr, SlidingAggregateWindowExpr, StandardWindowExpr,
+    StandardWindowFunctionExpr as _, WindowExpr,
+};
+use crate::physical_expr::{
+    PhysicalExpr, PhysicalSortExpr, create_physical_expr, create_physical_sort_exprs,
+};
 use crate::stage::RangeInfo;
 use crate::window::create_window_expr;
 
@@ -80,6 +89,173 @@ fn is_window_frame_bound_valid(window_frame: &WindowFrame) -> bool {
             !lhs.is_null() && (rhs.is_null() || (lhs <= rhs))
         }
         _ => true,
+    }
+}
+
+/// The percentage of its input rows a filter is expected to keep when nothing more is known of its columns: the
+/// original's default selectivity (`FILTER_EXEC_DEFAULT_SELECTIVITY` of its filter, `default_filter_selectivity`).
+const DEFAULT_FILTER_SELECTIVITY: u64 = 20;
+
+/// The rows a filter over `rows` rows is expected to give.
+fn selected(rows: u64) -> u64 {
+    rows.saturating_mul(DEFAULT_FILTER_SELECTIVITY) / 100
+}
+
+/// The bytes a value of a column of variable width is expected to take.
+const VARIABLE_VALUE_BYTES: u64 = 32;
+
+/// The bytes a row of `schema` is expected to take, from the widths of its types: what the size of a build side is
+/// estimated with when the original's thresholds of a collected build side are applied.
+fn row_bytes(schema: &Schema) -> u64 {
+    schema
+        .fields()
+        .iter()
+        .map(|field| {
+            field.data_type().primitive_width().map_or(VARIABLE_VALUE_BYTES, |width| width as u64)
+        })
+        .sum::<u64>()
+        .max(1)
+}
+
+/// The first node under the projections from `plan`, which keep its rows.
+fn under_projections(mut plan: &mut PhysicalPlan) -> &mut PhysicalPlan {
+    while matches!(plan.op, OperatorSpec::Projection { .. }) && plan.inputs.len() == 1 {
+        plan = &mut plan.inputs[0];
+    }
+    plan
+}
+
+/// The original's `LimitedDistinctAggregation`: an aggregation with groups and no aggregate under a limit that reads
+/// `rows` rows, with only projections between, gives any `rows` of its groups and stops.
+fn limited_distinct(plan: &mut PhysicalPlan, rows: usize) {
+    let plan = under_projections(plan);
+    if let OperatorSpec::Aggregate(spec) = &mut plan.op
+        && rows > 0
+        && spec.aggregates.is_empty()
+        && !spec.group_by.is_empty()
+        && spec.mode == AggregateMode::Single
+        && spec.limit.is_none()
+    {
+        spec.limit = Some(AggregateLimit::Distinct(rows));
+        plan.rows = plan.rows.min(rows as u64);
+    }
+}
+
+/// The original's `TopKAggregation`: a sort by one column that keeps `limit` rows, over projections that only rename
+/// it, over an aggregation by one key whose single aggregate is that column, a `min` in ascending or a `max` in
+/// descending order (or with no aggregate, a sort by the key), keeps `limit` groups. A `NULLS FIRST` order over an
+/// argument with nulls is left alone: a group's first null would place it before the others.
+fn topk_aggregation(plan: &mut PhysicalPlan, exprs: &[PhysicalSortExpr], limit: usize) {
+    let [sort] = exprs else { return };
+    if limit == 0 || limit > TOP_K_MAX_ROWS {
+        return;
+    }
+    let Some(column) = sort.expr.downcast_ref::<Column>() else { return };
+    let mut index = column.index();
+    let mut plan = plan;
+    while let OperatorSpec::Projection { exprs } = &plan.op {
+        let Some(source) = exprs.get(index).and_then(|(expr, _)| expr.downcast_ref::<Column>())
+        else {
+            return;
+        };
+        index = source.index();
+        if plan.inputs.len() != 1 {
+            return;
+        }
+        plan = &mut plan.inputs[0];
+    }
+    let OperatorSpec::Aggregate(spec) = &mut plan.op else { return };
+    if spec.mode != AggregateMode::Single
+        || spec.limit.is_some()
+        || spec.group_by.len() != 1
+        || spec.filters.iter().any(Option::is_some)
+    {
+        return;
+    }
+    let ordered = match spec.aggregates.as_slice() {
+        [] => index == 0,
+        [aggregate] => {
+            let arguments = aggregate.expressions();
+            let [argument] = arguments.as_slice() else { return };
+            let fits = aggregate.get_minmax_desc().is_some_and(|(field, descending)| {
+                descending == sort.options.descending
+                    && argument
+                        .data_type(&spec.input_schema)
+                        .is_ok_and(|data_type| &data_type == field.data_type())
+            }) && aggregate.order_bys().is_empty()
+                && !(sort.options.nulls_first
+                    && argument.nullable(&spec.input_schema).unwrap_or(true));
+            index == 1 && fits
+        }
+        _ => false,
+    };
+    if ordered {
+        spec.limit = Some(AggregateLimit::TopK { limit, options: sort.options });
+        plan.rows = plan.rows.min(limit as u64);
+    }
+}
+
+/// How far past a limit the windows `exprs` read their input, as the original's `window_lookahead`: the rows the
+/// limit must at least read and the rows past them; `None` when a frame or a function does not bound it.
+fn window_lookahead(exprs: &[Rc<dyn WindowExpr>]) -> Option<(usize, usize)> {
+    let (mut min_rows, mut relative, mut frame_end) = (0usize, 0usize, 0usize);
+    for expr in exprs {
+        let any = expr.as_any();
+        if !any.is::<PlainAggregateWindowExpr>() && !any.is::<SlidingAggregateWindowExpr>() {
+            let standard = any.downcast_ref::<StandardWindowExpr>()?;
+            match standard.get_standard_func_expr().limit_effect() {
+                LimitEffect::None => {}
+                LimitEffect::Unknown => return None,
+                LimitEffect::Relative(rows) => relative = relative.max(rows),
+                LimitEffect::Absolute(rows) => min_rows = min_rows.max(rows),
+            }
+        }
+        // Only a `ROWS` frame with a literal end bounds what a row reads ahead.
+        let frame = expr.get_window_frame();
+        if frame.units != WindowFrameUnits::Rows {
+            return None;
+        }
+        let end = match &frame.end_bound {
+            WindowFrameBound::Preceding(_) | WindowFrameBound::CurrentRow => 0,
+            WindowFrameBound::Following(ScalarValue::UInt64(Some(rows))) => {
+                usize::try_from(*rows).ok()?
+            }
+            _ => return None,
+        };
+        frame_end = frame_end.max(end);
+    }
+    Some((min_rows, frame_end.saturating_add(relative)))
+}
+
+/// The original's `LimitPushPastWindows`: a limit that reads `rows` rows over windows (with projections between)
+/// needs of the sort under them only its first rows, those plus the rows the windows read ahead, so that sort keeps
+/// only them. The window's input is sorted by its partitions and its order, so each output row depends only on the
+/// rows before it and the few its frame and functions read ahead.
+fn limit_past_windows(plan: &mut PhysicalPlan, rows: usize) {
+    let (mut limit, mut ahead, mut through_window) = (rows, 0usize, false);
+    let mut plan = plan;
+    loop {
+        match &mut plan.op {
+            OperatorSpec::Projection { .. } => {}
+            OperatorSpec::Window(spec) => {
+                let Some((min_rows, more)) = window_lookahead(&spec.exprs) else { return };
+                limit = limit.max(min_rows);
+                ahead = ahead.saturating_add(more);
+                through_window = true;
+            }
+            OperatorSpec::Sort { fetch, .. } if through_window => {
+                let wanted = limit.saturating_add(ahead);
+                let kept = fetch.map_or(wanted, |existing| existing.min(wanted));
+                *fetch = Some(kept);
+                plan.rows = plan.rows.min(kept as u64);
+                return;
+            }
+            _ => return,
+        }
+        if plan.inputs.len() != 1 {
+            return;
+        }
+        plan = &mut plan.inputs[0];
     }
 }
 
@@ -341,7 +517,9 @@ impl Lowering<'_> {
             .map(|filter| self.expr(filter, &df, ctx))
             .collect::<Result<Vec<_>>>()?;
         let ranges = (self.ranges)(&scan.table_name);
-        let rows = ranges.iter().map(|range| range.rows).sum();
+        let rows: u64 = ranges.iter().map(|range| range.rows).sum();
+        // The filters pushed to the scan select as the original's filter above its scan does.
+        let rows = if filters.is_empty() { rows } else { selected(rows) };
         let spec = ScanSpec {
             table: scan.table_name.clone(),
             projection: Some(read),
@@ -455,7 +633,7 @@ impl Lowering<'_> {
     fn filter(&self, filter: &Filter, ctx: &PhysicalPlanningContext) -> Result<PhysicalPlan> {
         let input = self.lower(&filter.input, ctx)?;
         let predicate = self.expr(&filter.predicate, filter.input.schema(), ctx)?;
-        let (schema, rows) = (Rc::clone(&input.schema), input.rows);
+        let (schema, rows) = (Rc::clone(&input.schema), selected(input.rows));
         Ok(node(OperatorSpec::Filter { predicate }, vec![input], schema, rows))
     }
 
@@ -640,15 +818,19 @@ impl Lowering<'_> {
             aggregates,
             filters,
             input_schema: Rc::clone(&input.schema),
+            limit: None,
         };
         Ok(node(OperatorSpec::Aggregate(spec), vec![input], Rc::new(Schema::new(fields)), rows))
     }
 
     fn sort(&self, sort: &Sort, ctx: &PhysicalPlanningContext) -> Result<PhysicalPlan> {
-        let input = self.lower(&sort.input, ctx)?;
+        let mut input = self.lower(&sort.input, ctx)?;
         let exprs = create_physical_sort_exprs(&sort.expr, sort.input.schema(), &self.props, ctx)?;
         if exprs.is_empty() {
             return Err(SqlError::Internal("a sort without keys".into()));
+        }
+        if let Some(fetch) = sort.fetch {
+            topk_aggregation(&mut input, &exprs, fetch);
         }
         let schema = Rc::clone(&input.schema);
         let rows = sort.fetch.map_or(input.rows, |fetch| input.rows.min(fetch as u64));
@@ -662,7 +844,13 @@ impl Lowering<'_> {
         let FetchType::Literal(fetch) = limit.get_fetch_type()? else {
             return Err(SqlError::NotImplemented("a LIMIT that is not a constant".into()));
         };
-        let input = self.lower(&limit.input, ctx)?;
+        let mut input = self.lower(&limit.input, ctx)?;
+        if let Some(fetch) = fetch {
+            // The rows the limit reads of its input: those it skips and those it gives.
+            let wanted = skip.saturating_add(fetch);
+            limited_distinct(&mut input, wanted);
+            limit_past_windows(&mut input, wanted);
+        }
         let schema = Rc::clone(&input.schema);
         let rows = fetch.map_or(input.rows, |fetch| input.rows.min(fetch as u64));
         Ok(node(OperatorSpec::Limit { skip, fetch }, vec![input], schema, rows))
@@ -737,7 +925,11 @@ impl Lowering<'_> {
             join.schema.fields().iter().map(|field| field.name().clone()).collect();
         let (left_width, right_width) = (left.width, right.width);
         let left_all = left.plan.schema.fields().len();
-        let rows = if left.keys.is_empty() {
+        // A semi or anti join gives at most its left rows, which the original estimates it gives when it knows no
+        // more of its keys.
+        let rows = if matches!(kind, JoinType::Semi | JoinType::Anti) {
+            left.plan.rows
+        } else if left.keys.is_empty() {
             left.plan.rows.saturating_mul(right.plan.rows.max(1))
         } else {
             left.plan.rows.max(right.plan.rows)
@@ -811,6 +1003,17 @@ impl Lowering<'_> {
             }
         } else {
             let schema = join_schema(kind, &left.plan.schema, &right.plan.schema);
+            let build = choose_build_side(kind, left.plan.rows, right.plan.rows, join.null_aware);
+            let build_plan = match build {
+                BuildSide::Left => &left.plan,
+                BuildSide::Right => &right.plan,
+            };
+            let broadcast = broadcasts_build(
+                kind,
+                build,
+                (build_plan.rows, build_plan.rows.saturating_mul(row_bytes(&build_plan.schema))),
+                join.null_aware,
+            );
             let spec = HashJoinSpec {
                 kind,
                 left_keys: left.keys,
@@ -818,6 +1021,8 @@ impl Lowering<'_> {
                 filter,
                 null_equal: join.null_equality == NullEquality::NullEqualsNull,
                 null_aware: join.null_aware,
+                build,
+                broadcast,
             };
             node(OperatorSpec::HashJoin(spec), vec![left.plan, right.plan], schema, rows)
         };

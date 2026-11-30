@@ -134,9 +134,6 @@ impl HashJoin {
         if left_keys.len() != right_keys.len() {
             return Err(SqlError::Plan("a hash join has as many keys on each side".into()));
         }
-        if matches!(kind, JoinType::Semi | JoinType::Anti) && build == BuildSide::Left {
-            return Err(SqlError::Plan("a semi or anti join builds its right side".into()));
-        }
         let (left_keys, right_keys) = if kind == JoinType::Cross {
             (Vec::new(), Vec::new())
         } else {
@@ -251,6 +248,12 @@ impl HashJoin {
             BuildSide::Left => &self.right_keys,
             BuildSide::Right => &self.left_keys,
         }
+    }
+
+    /// Whether this is a semi or anti join that builds its left side: the probe rows only mark the build rows they
+    /// match, and the build rows are given at the end, the matched ones (semi) or the others (anti).
+    fn marks_build(&self) -> bool {
+        self.build == BuildSide::Left && matches!(self.kind, JoinType::Semi | JoinType::Anti)
     }
 
     /// Whether the build rows without a match are given, with nulls on the probe side.
@@ -546,8 +549,12 @@ impl HashJoin {
         let probe_keys = self.probe_keys().to_vec();
         let (keys, hashes, valid) = self.keys_of(batch, &probe_keys)?;
         let semi_like = matches!(self.kind, JoinType::Semi | JoinType::Anti);
-        // A semi or anti join without a condition needs one match of a row, not all of them.
-        let first_only = semi_like && self.filter.is_none();
+        let marks_build = self.marks_build();
+        // A semi or anti join without a condition that probes with its left rows needs one match of a row, not all of
+        // them. One that builds its left side marks every build row of the key instead, and a chain whose head is
+        // already marked was marked whole by an earlier probe row, so it is not walked again.
+        let first_only = semi_like && !marks_build && self.filter.is_none();
+        let skip_marked = marks_build && self.filter.is_none();
         let cap = budget.remaining().max(1) as usize;
         let (first, mut resumed_entry, mut carried) = match from {
             Some(Resume { row, entry, found }) => (row, Some(entry), found),
@@ -572,6 +579,7 @@ impl HashJoin {
                     .table
                     .find(hashes[row], |&head| stored_row_eq(stored, head, &keys, row))
                     .copied()
+                    .filter(|&head| !(skip_marked && part.matched[head as usize]))
                     .unwrap_or(NONE),
                 _ => NONE,
             };
@@ -623,6 +631,8 @@ impl HashJoin {
                 break;
             }
             let give_alone = match self.kind {
+                // The build rows of a join that builds its left side are given at the end.
+                JoinType::Semi | JoinType::Anti if marks_build => false,
                 JoinType::Semi => found,
                 JoinType::Anti => self.anti_keeps(found, valid[row as usize]),
                 _ => !found && self.probe_outer(),
@@ -658,17 +668,20 @@ impl HashJoin {
         Ok(())
     }
 
-    /// The build rows of partition `index` that found no match, with nulls on the probe side.
+    /// The build rows of partition `index` that found no match, with nulls on the probe side; for a semi or anti join
+    /// that builds its left side, its matched build rows (semi) or the others (anti), alone.
     fn unmatched(&mut self, index: usize) -> Result<()> {
-        if !self.build_outer() {
+        let marks_build = self.marks_build();
+        if !self.build_outer() && !marks_build {
             return Ok(());
         }
+        let keep_matched = marks_build && self.kind == JoinType::Semi;
         let part = &self.parts[index];
         let refs: Vec<Option<BuildRef>> = part
             .matched
             .iter()
             .enumerate()
-            .filter(|(_, matched)| !**matched)
+            .filter(|(_, matched)| **matched == keep_matched)
             .map(|(entry, _)| {
                 let (batch, row) = part.rows[entry];
                 Some((index, batch, row))
@@ -676,6 +689,15 @@ impl HashJoin {
             .collect();
         if refs.is_empty() {
             return Ok(());
+        }
+        if marks_build {
+            let build = build_columns(&self.left_schema, &self.parts, refs.iter().copied())?;
+            let out = RecordBatch::try_new_with_options(
+                self.schema.clone(),
+                build,
+                &RecordBatchOptions::new().with_row_count(Some(refs.len())),
+            )?;
+            return self.push_out(out);
         }
         let probe_schema = match self.build {
             BuildSide::Left => &self.right_schema,
@@ -702,6 +724,11 @@ impl HashJoin {
         env: &StatementEnv,
     ) -> Result<Step> {
         if self.keyed.is_none() {
+            if self.null_aware && self.marks_build() {
+                // `NOT IN` decides a left row by whether the right side has a null key, known only once it is
+                // built: the original never swaps it either.
+                return Err(SqlError::Plan("a null-aware anti join builds its right side".into()));
+            }
             self.keyed = Some(Keyed::new(env.seed()));
             self.out = Some(BatchCoalescer::new(self.schema.clone(), env.batch_rows));
         }
