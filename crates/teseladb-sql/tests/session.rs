@@ -117,6 +117,32 @@ fn a_prepared_statement_runs_with_other_parameters_without_being_analysed_again(
     assert!(session.execute("missing", &[]).is_err());
 }
 
+/// 025 FR-076: what Flight SQL announces of a prepared statement's parameters is what the plan infers, by number:
+/// the type of the column a parameter is compared with, `None` where nothing tells it and for a number skipped.
+#[test]
+fn the_types_of_a_statements_parameters_are_inferred_by_its_plan() {
+    use teseladb_sql::session::parameter_types;
+    let mut session = session();
+    let mut analysed = |sql: &str| session.analyse(sql).expect("analysed").remove(0);
+    let types = parameter_types(
+        &analysed("SELECT total FROM orders WHERE total > $1 AND country = $3"),
+        &catalog(),
+    )
+    .expect("planned");
+    assert_eq!(types, vec![Some(DataType::Int64), None, Some(DataType::Utf8)]);
+    let none: Vec<Option<DataType>> = Vec::new();
+    assert_eq!(parameter_types(&analysed("SELECT 1"), &catalog()).expect("planned"), none);
+    assert_eq!(parameter_types(&analysed("SET a = 1"), &catalog()).expect("not planned"), none);
+    assert_eq!(
+        teseladb_sql::statement::by_number(vec![
+            ("$2".to_owned(), Some(DataType::Int64)),
+            ("name".to_owned(), None),
+            ("$0".to_owned(), None),
+        ]),
+        vec![None, Some(DataType::Int64)]
+    );
+}
+
 #[test]
 fn a_prepared_statement_is_closed_by_deallocate_and_every_one_by_discard_all() {
     let mut session = session();

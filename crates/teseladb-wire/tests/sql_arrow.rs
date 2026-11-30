@@ -158,3 +158,36 @@ fn a_batch_past_the_size_of_a_document_goes_in_halves() {
     let (_, batches) = read(&part.documents);
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 256);
 }
+
+/// 025 FR-076: with `parameterTypes: true` the command plans the statement without running it and gives no row and
+/// one column per parameter, of the type its plan infers (Null where nothing tells it): what Flight SQL announces
+/// of a prepared statement's parameters.
+#[test]
+fn parameter_types_give_a_column_per_parameter_of_its_inferred_type() {
+    let mut m = streaming();
+    let docs: Vec<Value> = (1..=3)
+        .map(|i: i32| {
+            Value::Document(doc(&[
+                ("_id", Value::from(i)),
+                ("v", Value::from(i)),
+                ("s", "x".into()),
+            ]))
+        })
+        .collect();
+    let r =
+        m.run("shop", Document::new().with("insert", "t").with("documents", Value::Array(docs)));
+    assert_eq!(field(&r, "ok"), &Value::Double(1.0), "{r:?}");
+    let ask = Document::new()
+        .with("sql", "SELECT v FROM t WHERE v > $1 AND s = $2 AND $3 IS NULL")
+        .with(teseladb_wire::commands::sql::PARAMETER_TYPES_FIELD, true)
+        .with("arrow", true);
+    let r = m.run("shop", ask);
+    let (_, docs) = batch_of(&r, "firstBatch");
+    let (schema, batches) = read(&docs);
+    let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+    assert_eq!(names, ["$1", "$2", "$3"]);
+    assert!(matches!(schema.field(0).data_type(), DataType::Int32 | DataType::Int64));
+    assert!(matches!(schema.field(1).data_type(), DataType::Utf8 | DataType::Utf8View));
+    assert_eq!(schema.field(2).data_type(), &DataType::Null, "nothing tells its type");
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0, "no row: not run");
+}

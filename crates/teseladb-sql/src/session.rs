@@ -301,6 +301,26 @@ fn is_set_transaction(statement: &Statement) -> bool {
     matches!(statement, Statement::Set(Set::SetTransaction { .. }))
 }
 
+/// The types the plan of `statement` over the tables of `catalog` infers for its parameters (`$1`, `$2`…), by number,
+/// `None` where it cannot infer one (025 FR-076: what Flight SQL announces of a prepared statement); none for a
+/// statement that is not planned (`SET`, a transaction, a cleanup).
+///
+/// # Errors
+///
+/// The planner's error.
+pub fn parameter_types(
+    statement: &Analysed,
+    catalog: &StatementCatalog,
+) -> PlanResult<Vec<Option<DataType>>> {
+    match statement.kind() {
+        StatementKind::Query | StatementKind::Explain | StatementKind::Show => {
+            let plan = plan_of(statement, catalog)?;
+            Ok(crate::statement::by_number(plan.get_parameter_types()?))
+        }
+        StatementKind::Set | StatementKind::Transaction | StatementKind::Cleanup => Ok(Vec::new()),
+    }
+}
+
 /// The plan of a statement over the tables of `catalog`.
 fn plan_of(statement: &Analysed, catalog: &StatementCatalog) -> PlanResult<LogicalPlan> {
     let plan = SqlToRel::new(catalog).sql_statement_to_plan(statement.statement().clone())?;
