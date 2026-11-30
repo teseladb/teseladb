@@ -103,6 +103,27 @@ fn pieces_the_versions_no_longer_allow_are_compacted_away_without_being_asked() 
     assert_eq!(rows(&mut lsm, &mut disk), before, "the same documents");
 }
 
+/// A node restarted without the pieces it had pinned holds files with them while its versions
+/// allow none: the first time it is told so it compacts them away, though nothing changed.
+#[test]
+fn files_with_pieces_left_by_an_earlier_run_are_compacted_away_once_opened() {
+    let mut disk = MemDisk::new();
+    let pinned =
+        LsmConfig { column_pieces: ColumnPieces::ALL, column_pieces_pinned: true, ..cfg() };
+    let mut lsm = open(&pinned, &mut disk);
+    write(&mut lsm, &mut disk, 0);
+    assert!(lsm.files_with_column_pieces() > 0);
+    drop(lsm);
+    let mut lsm = open(&cfg(), &mut disk);
+    assert_eq!(lsm.column_pieces(), ColumnPieces::NONE);
+    assert!(lsm.files_with_column_pieces() > 0);
+    assert!(!lsm.set_column_pieces_by_versions(ColumnPieces::NONE), "no change of pieces");
+    lsm.run_io(&mut disk, Nanos::ZERO);
+    assert_eq!(lsm.column_pieces_left(), 0);
+    // Told again, it asks for nothing more.
+    assert!(!lsm.set_column_pieces_by_versions(ColumnPieces::NONE));
+}
+
 /// Pieces pinned for a measurement run stay: the way down then waits for whoever pinned them.
 #[test]
 fn pinned_pieces_are_left_to_whoever_pinned_them() {
