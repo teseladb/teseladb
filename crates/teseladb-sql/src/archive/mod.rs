@@ -9,10 +9,12 @@
 //! - [`prune`]: the files a statement's filter rules out by the manifest's least and greatest values.
 //! - [`file`]: the files themselves: what the archive job writes ([`file::write_file`]) and checks again
 //!   ([`file::check_file`]).
+//! - [`job`]: what the archive job of a range's leader does next, from the replicated state alone.
 //! - [`ArchiveScan`]: the operator that reads a read's files, by byte ranges, pruning row groups by their
 //!   statistics and Bloom filters and pages by their index, and taking only the asked columns.
 
 pub mod file;
+pub mod job;
 mod prune;
 mod scan;
 
