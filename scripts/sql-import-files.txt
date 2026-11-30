@@ -862,6 +862,7 @@ own	crates/teseladb-sqlexec/src/union.rs
 own	crates/teseladb-sqlexec/src/unnest.rs
 own	crates/teseladb-sqlexec/src/window/mod.rs
 own	crates/teseladb-sqlexec/src/window/operator.rs
+own	crates/teseladb-sqlexec/src/window/spilled.rs
 own	crates/teseladb-sqlexec/src/window/stream.rs
 own	crates/teseladb-sqlfn/src/aggregate/common/mod.rs
 own	crates/teseladb-sqlfn/src/bytes.rs
