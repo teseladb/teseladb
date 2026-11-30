@@ -537,6 +537,23 @@ fn key_of(answer: &[Backend]) -> (i32, i32) {
         .expect("the key of the connection")
 }
 
+/// An error of syntax carries its place in the statement, in characters from 1 (`P`), as the contract says.
+#[test]
+fn an_error_of_syntax_carries_its_place_in_the_statement() {
+    let pki = pki();
+    let node = node(&pki, TlsMode::RequireTls, 1_000);
+    let mut bi = Bi::connect(node.sql_addrs()[0], &pki, true).unwrap();
+    assert!(signed_in(&bi.login(USER, PASSWORD)));
+    let answer = bi.query("SELECT 1 FROM orders WHERE WHERE");
+    assert_eq!(sqlstate(&answer).as_deref(), Some("42601"), "{answer:?}");
+    let place = answer.iter().find_map(|m| match m {
+        Backend::ErrorResponse(f) => f.iter().find(|(k, _)| *k == b'P').map(|(_, v)| v.clone()),
+        _ => None,
+    });
+    assert_eq!(place.as_deref(), Some("28"), "{answer:?}");
+    node.stop();
+}
+
 /// A cancellation reaches a statement before its first row, and its message says the client cut it (FR-025).
 #[test]
 fn a_cancellation_cuts_a_statement_before_its_first_row() {
