@@ -1,0 +1,7 @@
+//! The execution of a SQL statement (025 FR-027 to FR-036): the physical expressions and the operators, each a
+//! state machine with one entry, `step`, that takes a budget of work and gives batches, asks for input, asks for a
+//! disk operation or ends. No operator does I/O, reads the clock, starts a thread or shares anything between threads.
+#![forbid(unsafe_code)]
+
+/// The physical expressions: what gives a value for each row of a batch, and the aggregates and window functions over them.
+pub mod physical_expr;
