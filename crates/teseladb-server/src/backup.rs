@@ -143,8 +143,18 @@ pub enum Op {
     Finish {
         /// Catalog and index definitions.
         catalog: Vec<u8>,
+        /// Whether the backup's [`SECURITY_PARAMETERS`](teseladb_meta::command::SECURITY_PARAMETERS)
+        /// are set too ([`SECURITY_PARAMETERS_FIELD`]); without it the cluster keeps its own.
+        security_parameters: bool,
     },
 }
+
+/// The field of a restore's `finish` that asks to set the backup's audit, HTTP and MCP
+/// parameters too (025 lane R47), and the option of `teseladb admin restore` that sends it:
+/// `--security-parameters restore` (`keep`, the default, leaves the cluster's own).
+pub const SECURITY_PARAMETERS_FIELD: &str = "securityParameters";
+/// The field of a restore's answer with the parameters of the backup the cluster kept its own of.
+pub const KEPT_PARAMETERS: &str = "keptParameters";
 
 fn mark_text(h: Hlc) -> String {
     let (t, i) = to_timestamp(h);
@@ -247,7 +257,14 @@ pub fn parse(req: &HttpRequest) -> Option<Result<Op, AdminError>> {
         return Some(body(req).and_then(|d| {
             let catalog =
                 binary(d.get("catalog")).ok_or_else(|| AdminError::bad("catalog: binary data"))?;
-            Ok(Op::Finish { catalog })
+            let security_parameters = match d.get(SECURITY_PARAMETERS_FIELD) {
+                None | Some(Value::Boolean(false)) => false,
+                Some(Value::Boolean(true)) => true,
+                Some(_) => {
+                    return Err(AdminError::bad(format!("{SECURITY_PARAMETERS_FIELD}: bool")));
+                }
+            };
+            Ok(Op::Finish { catalog, security_parameters })
         }));
     }
     let (r, rest) = rest.split_once('/')?;
@@ -479,8 +496,17 @@ pub fn run_op(a: &NodeAdmin, op: Op) -> Answer {
                 other => Err(AdminError::unavailable(format!("unexpected answer {other:?}"))),
             }
         }
-        Op::Finish { catalog } => {
-            let cmd = restore_catalog(&catalog)?;
+        Op::Finish { catalog, security_parameters } => {
+            let mut cmd = restore_catalog(&catalog)?;
+            let kept = keep_security_parameters(&mut cmd, security_parameters);
+            // `setClusterParameter` takes `auditConfig` only where runtime audit configuration is
+            // on (013 FR-031); a restore asked to set it takes it on the same terms.
+            if carries_parameter(&cmd, teseladb_wire::commands::audit::AUDIT_CONFIG) {
+                let shared: &teseladb_wire::commands::Shared = &a.handle.sessions;
+                teseladb_wire::commands::audit::runtime_enabled(shared).map_err(|e| {
+                    AdminError::bad(format!("the backup sets auditConfig: {}", e.errmsg))
+                })?;
+            }
             let archive = matches!(
                 &cmd,
                 Group0Command::RestoreCatalog { catalog, .. }
@@ -491,9 +517,35 @@ pub fn run_op(a: &NodeAdmin, op: Op) -> Answer {
                 true => AdminError::bad(format!("{RESTORE_NEEDS_ARCHIVE_URL} ({})", e.message)),
                 false => e,
             })?;
-            Ok(Document::new().with("ok", 1.0))
+            let kept = kept.into_iter().map(Value::String).collect();
+            Ok(Document::new().with("ok", 1.0).with(KEPT_PARAMETERS, Value::Array(kept)))
         }
     }
+}
+
+/// Takes the backup's [`SECURITY_PARAMETERS`](teseladb_meta::command::SECURITY_PARAMETERS) out
+/// of restore `cmd` unless `restore_them` (025 lane R47): what the cluster records in its audit
+/// log and what its HTTP port and MCP let in stay the cluster's own unless the restore asks for
+/// the backup's. The names left out, in order.
+fn keep_security_parameters(cmd: &mut Group0Command, restore_them: bool) -> Vec<String> {
+    let Group0Command::RestoreCatalog { security: Some(s), .. } = cmd else { return Vec::new() };
+    if restore_them {
+        return Vec::new();
+    }
+    let prefix = teseladb_meta::command::CLUSTER_PARAMETER_PREFIX;
+    let mut kept = Vec::new();
+    for name in teseladb_meta::command::SECURITY_PARAMETERS {
+        if s.parameters.remove(&[prefix, name.as_bytes()].concat()).is_some() {
+            kept.push(name.to_owned());
+        }
+    }
+    kept
+}
+
+/// Whether restore `cmd` sets cluster parameter `name`.
+fn carries_parameter(cmd: &Group0Command, name: &str) -> bool {
+    let key = [teseladb_meta::command::CLUSTER_PARAMETER_PREFIX, name.as_bytes()].concat();
+    matches!(cmd, Group0Command::RestoreCatalog { security: Some(s), .. } if s.parameters.contains_key(&key))
 }
 
 /// Group 0's settings, as this node's copy holds them.
@@ -644,8 +696,20 @@ impl Cli<'_> {
         Ok(files)
     }
 
-    /// Restores the backup in `from` into the node's cluster, which must be empty.
+    /// Restores the backup in `from` into the node's cluster, which must be empty, keeping the
+    /// cluster's own audit, HTTP and MCP parameters.
     pub fn restore(&self, from: &Path) -> Result<(), String> {
+        self.restore_with(from, false).map(|_| ())
+    }
+
+    /// Restores the backup in `from` into the node's cluster, which must be empty, with its
+    /// audit, HTTP and MCP parameters too when `security_parameters` (025 lane R47); the names
+    /// of those the cluster kept its own of.
+    pub fn restore_with(
+        &self,
+        from: &Path,
+        security_parameters: bool,
+    ) -> Result<Vec<String>, String> {
         let bytes = std::fs::read(from.join(MANIFEST)).map_err(|e| format!("{MANIFEST}: {e}"))?;
         let raw =
             RawDoc::from_bytes(&bytes).map_err(|e| format!("{MANIFEST} does not read: {e:?}"))?;
@@ -693,8 +757,20 @@ impl Cli<'_> {
                 self.load((range, *node), &files, &at)?;
             }
         }
-        let finish = Document::new().with("catalog", Value::Binary { subtype: 0, bytes: catalog });
-        self.post(&format!("{RESTORE}/finish"), &finish).map(|_| ())
+        let finish = Document::new()
+            .with("catalog", Value::Binary { subtype: 0, bytes: catalog })
+            .with(SECURITY_PARAMETERS_FIELD, security_parameters);
+        let done = self.post(&format!("{RESTORE}/finish"), &finish)?;
+        Ok(match done.get(KEPT_PARAMETERS) {
+            Some(Value::Array(names)) => names
+                .iter()
+                .filter_map(|n| match n {
+                    Value::String(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        })
     }
 
     /// Sends the files to the replica of `range` on `node` and has them ingested, from the first
@@ -753,7 +829,7 @@ impl Cli<'_> {
 pub fn run(
     o: &AdminOpts,
     what: Result<&Path, &Path>,
-    at: Option<&str>,
+    (at, security_parameters): (Option<&str>, bool),
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
@@ -788,7 +864,17 @@ pub fn run(
                     dir.display()
                 )
             }),
-        Err(dir) => cli.restore(dir).map(|()| format!("restored from {}", dir.display())),
+        Err(dir) => cli.restore_with(dir, security_parameters).map(|kept| {
+            let mut text = format!("restored from {}", dir.display());
+            if !kept.is_empty() {
+                let _ = write!(
+                    text,
+                    "\nkept this cluster's {} (--security-parameters restore sets the backup's)",
+                    kept.join(", ")
+                );
+            }
+            text
+        }),
     };
     match done {
         Ok(text) => {
@@ -879,7 +965,13 @@ mod tests {
         let wrong = op(Method::Post, "/admin/restore/prepare", none().with(COLUMNS, 300));
         assert!(matches!(wrong, Some(Err(_))), "{wrong:?}");
         let finish = op(Method::Post, "/admin/restore/finish", none().with("catalog", bin(&[1])));
-        assert_eq!(finish, Some(Ok(Op::Finish { catalog: vec![1] })));
+        assert_eq!(finish, Some(Ok(Op::Finish { catalog: vec![1], security_parameters: false })));
+        // 025 lane R47: the backup's audit, HTTP and MCP parameters only when asked for.
+        let asked = none().with("catalog", bin(&[1])).with(SECURITY_PARAMETERS_FIELD, true);
+        let finish = op(Method::Post, "/admin/restore/finish", asked);
+        assert_eq!(finish, Some(Ok(Op::Finish { catalog: vec![1], security_parameters: true })));
+        let odd = none().with("catalog", bin(&[1])).with(SECURITY_PARAMETERS_FIELD, 1);
+        assert!(matches!(op(Method::Post, "/admin/restore/finish", odd), Some(Err(_))));
         let piece =
             op(Method::Post, "/admin/restore/7/2/3?offset=5", none().with("data", bin(&[9])));
         let want =
@@ -1022,6 +1114,86 @@ mod tests {
         teseladb_meta::command::encode_restore(&mut e, &catalog, &indexes, Some(&forged));
         let err = restore_catalog(&e.finish()).unwrap_err();
         assert!(err.message.contains("not a cluster parameter"), "{}", err.message);
+    }
+
+    /// 025 lane R47: the audit filter and what the HTTP port and MCP let in stay the cluster's
+    /// own unless the restore asks for the backup's; the answer names what was kept.
+    #[test]
+    fn a_restore_keeps_the_clusters_audit_http_and_mcp_parameters_unless_asked() {
+        let audit = timed(
+            Document::new()
+                .with("filter", Document::new().with("atype", "none"))
+                .with("auditAuthorizationSuccess", false),
+        );
+        let mcp = timed(Document::new().with("readOnly", false).with("allowDestructive", true));
+        let history = timed(Document::new().with("seconds", 600_i64));
+        let bytes = catalog_with(&[
+            ("auditConfig", audit),
+            ("mcpOptions", mcp),
+            ("teselaHistoryRetention", history),
+        ]);
+        let names = |cmd: &Group0Command| -> Vec<String> {
+            match cmd {
+                Group0Command::RestoreCatalog { security: Some(s), .. } => {
+                    s.parameters.keys().map(|k| String::from_utf8_lossy(k).into_owned()).collect()
+                }
+                other => panic!("{other:?}"),
+            }
+        };
+        let mut kept_by_default = restore_catalog(&bytes).unwrap();
+        let kept = keep_security_parameters(&mut kept_by_default, false);
+        assert_eq!(kept, vec!["auditConfig".to_owned(), "mcpOptions".to_owned()]);
+        assert_eq!(names(&kept_by_default), vec!["clusterParameter.teselaHistoryRetention"]);
+        assert!(!carries_parameter(&kept_by_default, "auditConfig"));
+
+        let mut asked = restore_catalog(&bytes).unwrap();
+        assert!(keep_security_parameters(&mut asked, true).is_empty());
+        assert_eq!(names(&asked).len(), 3);
+        assert!(carries_parameter(&asked, "auditConfig"));
+    }
+
+    #[test]
+    fn the_cli_asks_for_the_security_parameters_only_with_its_option_and_reports_what_was_kept() {
+        let dir = Dir::new("security");
+        let node = FakeNode::new(vec![b"ab".to_vec()]);
+        let finished = RefCell::new(Vec::new());
+        let call = |m: Method, t: &str, b: &[u8]| {
+            if t.ends_with("/finish") {
+                let d = teseladb_rest::media::decode(b, teseladb_rest::media::Format::Relaxed);
+                finished.borrow_mut().push(d.unwrap().get(SECURITY_PARAMETERS_FIELD).cloned());
+            }
+            node.call(m, t, b)
+        };
+        let c = cli(&call);
+        c.backup(None, &dir.0).unwrap();
+        *node.asked.borrow_mut() = 0;
+        assert_eq!(c.restore_with(&dir.0, false).unwrap(), vec!["auditConfig".to_owned()]);
+        *node.asked.borrow_mut() = 0;
+        assert!(c.restore_with(&dir.0, true).unwrap().is_empty());
+        assert_eq!(
+            *finished.borrow(),
+            vec![Some(Value::Boolean(false)), Some(Value::Boolean(true))]
+        );
+        let words = |w: &[&str]| -> Vec<String> { w.iter().map(|s| (*s).to_owned()).collect() };
+        let parsed = crate::admin::parse(&words(&[
+            "restore",
+            "--from",
+            "x",
+            "--security-parameters",
+            "restore",
+        ]));
+        assert!(matches!(
+            parsed.map(|o| o.action),
+            Ok(crate::admin::AdminAction::Restore { security_parameters: true, .. })
+        ));
+        let wrong = crate::admin::parse(&words(&[
+            "restore",
+            "--from",
+            "x",
+            "--security-parameters",
+            "yes",
+        ]));
+        assert!(wrong.is_err());
     }
 
     #[test]
@@ -1171,9 +1343,13 @@ mod tests {
                     *self.asked.borrow_mut() += 1;
                     Document::new().with("done", (*self.asked.borrow()).is_multiple_of(2))
                 }
-                Op::Finish { catalog } => {
+                Op::Finish { catalog, security_parameters } => {
                     assert_eq!(catalog, vec![1, 2]);
-                    Document::new().with("ok", 1)
+                    let kept = match security_parameters {
+                        true => Vec::new(),
+                        false => vec![Value::from("auditConfig")],
+                    };
+                    Document::new().with("ok", 1).with(KEPT_PARAMETERS, Value::Array(kept))
                 }
             };
             let _ = doc;

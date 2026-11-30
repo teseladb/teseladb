@@ -1602,6 +1602,9 @@ pub enum AdminAction {
     Restore {
         /// Where the backup is.
         from: String,
+        /// `--security-parameters restore`: the backup's audit, HTTP and MCP parameters are set
+        /// too (025 lane R47); `keep`, the default, leaves the cluster's own.
+        security_parameters: bool,
     },
     /// `tenant create|list|drop` (007 FR-025).
     Tenant(crate::admin_tenants::TenantAction),
@@ -1711,8 +1714,20 @@ pub fn parse(args: &[String]) -> Result<AdminOpts, String> {
                     other => return Err(format!("--format: text or json, not {other}")),
                 }
             }
-            "collection" | "at" | "ttl" | "core" | "out" | "from" | "user" | "db" | "role"
-            | "expires-after-days" | "name" | "primary" | "allow" => {
+            "collection"
+            | "at"
+            | "ttl"
+            | "core"
+            | "out"
+            | "from"
+            | "user"
+            | "db"
+            | "role"
+            | "expires-after-days"
+            | "name"
+            | "primary"
+            | "allow"
+            | "security-parameters" => {
                 opts.push((name.to_owned(), value));
             }
             limit if crate::admin_tenants::LIMIT_OPTIONS.contains(&limit) => {
@@ -1769,8 +1784,16 @@ pub fn parse(args: &[String]) -> Result<AdminOpts, String> {
             AdminAction::Backup { at: opt("at"), out }
         }
         ["restore"] => {
-            allow(&["from"])?;
-            AdminAction::Restore { from: opt("from").ok_or("restore needs --from <dir>")? }
+            allow(&["from", "security-parameters"])?;
+            let security_parameters = match opt("security-parameters").as_deref() {
+                None | Some("keep") => false,
+                Some("restore") => true,
+                Some(other) => {
+                    return Err(format!("--security-parameters: keep or restore, not {other}"));
+                }
+            };
+            let from = opt("from").ok_or("restore needs --from <dir>")?;
+            AdminAction::Restore { from, security_parameters }
         }
         ["token", "create"] => {
             allow(&["ttl"])?;
@@ -1842,7 +1865,7 @@ usage: teseladb admin [--node <ip:port>] [--format text|json] [--dbpath <dir>]
   token create [--ttl <90s|30m|1h|2d>]
   cert rotate
   backup [--at <seconds.increment|now>] --out <dir>
-  restore --from <dir>
+  restore --from <dir> [--security-parameters <keep|restore>]
   tenant create <name>
   tenant list
   tenant drop <name>
@@ -1893,10 +1916,11 @@ pub fn run(o: &AdminOpts, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         }
         AdminAction::Backup { at, out: dir } => {
             let dir = std::path::Path::new(dir);
-            return crate::backup::run(o, Ok(dir), at.as_deref(), out, err);
+            return crate::backup::run(o, Ok(dir), (at.as_deref(), false), out, err);
         }
-        AdminAction::Restore { from } => {
-            return crate::backup::run(o, Err(std::path::Path::new(from)), None, out, err);
+        AdminAction::Restore { from, security_parameters } => {
+            let from = std::path::Path::new(from);
+            return crate::backup::run(o, Err(from), (None, *security_parameters), out, err);
         }
         AdminAction::Tenant(t) => match crate::admin_tenants::request(t) {
             Ok(r) => r,
