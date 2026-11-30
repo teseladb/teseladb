@@ -343,13 +343,16 @@ pub fn queued() -> u64 {
 /// The counters of the reads of the statements' tables, from the scans of the command (`teseladb_sql_blocks_total`,
 /// `teseladb_sql_schema_mismatches_total`).
 /// The kinds of `teseladb_sql_blocks_total{kind}`: blocks read as columns, blocks read as their documents because they
-/// lacked a column of the statement, and blocks ruled out by their zone maps.
-fn reads() -> [(&'static str, u64); 3] {
+/// lacked a column of the statement, blocks ruled out by their zone maps where the statement read them, and blocks
+/// this node's cores ruled out by the zone maps of a fragment's filters in the parts at its mark the views did not
+/// serve (025 FR-052).
+fn reads() -> [(&'static str, u64); 4] {
     use teseladb_wire::commands::sql::scan;
     [
         ("columns", scan::column_blocks_total()),
         ("rows", scan::row_blocks_total()),
         ("pruned", scan::blocks_pruned_total()),
+        ("core_pruned", crate::pushed::core_blocks_pruned_total()),
     ]
 }
 
@@ -461,7 +464,7 @@ pub fn render(out: &mut String) {
     let name = "teseladb_sql_blocks_total";
     let _ = writeln!(
         out,
-        "# HELP {name} Blocks read as columns, read as rows, and ruled out by their zone maps."
+        "# HELP {name} Blocks read as columns, read as rows, ruled out by their zone maps, and ruled out by the cores."
     );
     let _ = writeln!(out, "# TYPE {name} counter");
     for (kind, n) in reads() {
@@ -679,7 +682,7 @@ mod tests {
         ] {
             assert!(out.lines().any(|l| l == name), "{name} in {out}");
         }
-        for kind in ["columns", "rows", "pruned"] {
+        for kind in ["columns", "rows", "pruned", "core_pruned"] {
             let name = format!("teseladb_sql_blocks_total{{kind=\"{kind}\"}} ");
             assert!(out.lines().any(|l| l.starts_with(&name)), "{name} in {out}");
         }
