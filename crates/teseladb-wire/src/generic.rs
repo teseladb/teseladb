@@ -438,6 +438,20 @@ pub fn linearizable_on_secondary(name: &str, generic: &Generic) -> Option<Comman
         .then(|| CommandError::new(crate::error::NOT_WRITABLE_PRIMARY, LINEARIZABLE_ON_NON_PRIMARY))
 }
 
+/// [`linearizable_on_secondary`] and [`linearizable_on_chosen_node`] of command `name` together,
+/// for the dispatcher of every command: a command that does not read `linearizable` (all but a
+/// few) pays one check of its read concern and nothing else (MQLR row 11).
+pub fn linearizable_checks(name: &str, generic: &Generic) -> (Option<CommandError>, bool) {
+    let linearizable = generic
+        .read
+        .as_ref()
+        .is_some_and(|rc| rc.level == Some(crate::concerns::Level::Linearizable));
+    if !linearizable {
+        return (None, false);
+    }
+    (linearizable_on_secondary(name, generic), linearizable_on_chosen_node(name, generic))
+}
+
 /// Whether command `name` reads `linearizable` with `secondaryPreferred` or `nearest`, whose
 /// picked node may or may not be a range's leader: the backend refuses a range whose picked node
 /// is not its leader, as the reference's secondary does, and reads the others on their leaders.

@@ -396,8 +396,8 @@ fn command<B: Backend + ?Sized>(
     crate::internal_fields::check_privileged(req, canonical(name))?;
     let own_limit = generic.max_time_ms;
     // Answered after the authorization, as the secondary the reference router targets answers it.
-    let linearizable_refused = crate::generic::linearizable_on_secondary(name, &generic);
-    let linearizable_on_chosen = crate::generic::linearizable_on_chosen_node(name, &generic);
+    let (linearizable_refused, linearizable_on_chosen) =
+        crate::generic::linearizable_checks(name, &generic);
     if let Some((backend, _)) = cmds.as_mut() {
         backend.set_read_preference(generic.read_pref);
         backend.set_linearizable_on_chosen(linearizable_on_chosen);

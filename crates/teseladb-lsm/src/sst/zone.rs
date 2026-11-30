@@ -248,19 +248,19 @@ impl ZoneBuilder {
     /// The number of tracked field `name`, taking a new one while there is room: the paths
     /// have their own room, so they leave the top-level fields theirs.
     fn tracked(&mut self, name: &str) -> Option<usize> {
-        let path = name.contains(PATH_SEPARATOR);
-        match self.names.iter().position(|n| n == name) {
-            Some(at) => Some(at),
-            None if (if path { self.paths } else { self.names.len() - self.paths })
-                < MAX_TRACKED =>
-            {
-                self.names.push(name.to_owned());
-                self.counts.push(0);
-                self.paths += usize::from(path);
-                Some(self.names.len() - 1)
-            }
-            None => None,
+        if let Some(at) = self.names.iter().position(|n| n == name) {
+            return Some(at);
         }
+        // Only for a name not tracked yet (MQLR row 5): a top-level name, all there is with the
+        // nested piece off, never holds the separator, which BSON keeps out of names.
+        let path = self.nested && name.contains(PATH_SEPARATOR);
+        if (if path { self.paths } else { self.names.len() - self.paths }) >= MAX_TRACKED {
+            return None;
+        }
+        self.names.push(name.to_owned());
+        self.counts.push(0);
+        self.paths += usize::from(path);
+        Some(self.names.len() - 1)
     }
 
     fn count(&mut self, at: usize, value: RawValue<'_>) {

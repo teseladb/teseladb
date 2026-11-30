@@ -1285,6 +1285,11 @@ impl ServerBackend {
         spans: &[teseladb_wire::commands::Span],
         concern: ReadConcern,
     ) -> Result<Vec<teseladb_wire::commands::Rows>, CommandError> {
+        // The spans' keys are listed only for a `linearizable` read on a chosen node (MQLR row 11):
+        // every other multi-span read allocates nothing here.
+        if !self.linearizable_on_chosen {
+            return self.spans_together(spans, concern);
+        }
         let keys: Vec<(&[u8], &[u8])> =
             spans.iter().map(|s| (s.start.as_slice(), s.end.as_slice())).collect();
         if self.linearizable_leaders(&keys)? {
