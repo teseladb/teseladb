@@ -750,7 +750,18 @@ pub fn run_job(job: SqlJob, runner: &mut dyn Runner) -> Result<SqlAnswer, Comman
     let start = || Vars::new(Vec::new()).map_err(|e| CommandError::new(BAD_VALUE, e.to_string()));
     let mut catalogue = BTreeMap::new();
     if let Some(visible) = &job.introspection {
-        let vars = start()?;
+        // `pg_settings` and the functions show the variables of the statement's session, as `SET` left them (FR-072,
+        // FR-077); a statement without a session has the defaults.
+        let vars = match &job.session {
+            Some(lsid) => {
+                let fresh = start()?;
+                SESSIONS.with(|s| {
+                    let mut s = s.borrow_mut();
+                    s.get_or_start(SessionKey::Logical(lsid.clone()), || fresh).vars().clone()
+                })
+            }
+            None => start()?,
+        };
         let tables = catalog_tables(visible, &vars);
         let facts = SessionFacts {
             version: format!("TeselaDB {}", env!("CARGO_PKG_VERSION")),
@@ -777,6 +788,9 @@ pub fn run_job(job: SqlJob, runner: &mut dyn Runner) -> Result<SqlAnswer, Comman
             ..
         })) => {
             return shown(&kind, &catalogue, &job.database);
+        }
+        Answer::Plan(LogicalPlan::Show(Show { kind: ShowKind::Functions { filter }, .. })) => {
+            vec![functions_shown(filter.as_deref()).map_err(|e| command_error(&e))?]
         }
         Answer::Plan(plan) => {
             // `EXPLAIN` and `EXPLAIN ANALYZE` plan the statement they wrap; the `explain` command, the statement.
@@ -829,6 +843,62 @@ pub fn run_job(job: SqlJob, runner: &mut dyn Runner) -> Result<SqlAnswer, Comman
         Answer::Set | Answer::Accepted(_) | Answer::Cleaned => Vec::new(),
     };
     answer_of(&batches)
+}
+
+/// `SHOW FUNCTIONS [LIKE <pattern>]` (FR-072): a row for each function of the node, with its name and its kind
+/// (`scalar`, `aggregate`, `window`), sorted by name then kind; `pattern` takes `%` for any text and `_` for one
+/// character, as `LIKE` does.
+fn functions_shown(pattern: Option<&str>) -> Result<Batch, SqlError> {
+    use teseladb_columns::array::StringArray;
+    use teseladb_columns::datatypes::{DataType, Field, Schema};
+    let registry = teseladb_sql::catalog::function_registry();
+    let mut rows: Vec<(String, &'static str)> = [
+        (registry.udfs(), "scalar"),
+        (registry.udafs(), "aggregate"),
+        (registry.udwfs(), "window"),
+    ]
+    .into_iter()
+    .flat_map(|(names, kind)| names.into_iter().map(move |name| (name, kind)))
+    .filter(|(name, _)| pattern.is_none_or(|p| like(name, p)))
+    .collect();
+    rows.sort_unstable();
+    let schema = Rc::new(Schema::new(vec![
+        Field::new("function_name", DataType::Utf8, false),
+        Field::new("function_type", DataType::Utf8, false),
+    ]));
+    let names = StringArray::from_iter_values(rows.iter().map(|(name, _)| name.as_str()));
+    let kinds = StringArray::from_iter_values(rows.iter().map(|(_, kind)| *kind));
+    Ok(RecordBatch::try_new(schema, vec![Rc::new(names), Rc::new(kinds)])?)
+}
+
+/// Whether `text` matches the `LIKE` pattern `pattern` (`%` any text, `_` one character, no escape).
+fn like(text: &str, pattern: &str) -> bool {
+    let (text, pattern): (Vec<char>, Vec<char>) =
+        (text.chars().collect(), pattern.chars().collect());
+    // The classic two-pointer match with the last `%` to go back to.
+    let (mut t, mut p, mut star, mut mark) = (0, 0, None, 0);
+    while t < text.len() {
+        match pattern.get(p) {
+            Some('%') => {
+                star = Some(p);
+                mark = t;
+                p += 1;
+            }
+            Some(&c) if c == '_' || c == text[t] => {
+                t += 1;
+                p += 1;
+            }
+            _ => match star {
+                Some(s) => {
+                    p = s + 1;
+                    mark += 1;
+                    t = mark;
+                }
+                None => return false,
+            },
+        }
+    }
+    pattern[p..].iter().all(|&c| c == '%')
 }
 
 /// The columns `SHOW COLUMNS` gives of each column of a table, as the original gives them.
