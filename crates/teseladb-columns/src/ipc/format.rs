@@ -6,7 +6,10 @@ use std::rc::Rc;
 
 use super::flatbuf::{Field as F, Node, Table};
 use crate::error::ArrowError;
-use crate::schema::{DataType, Field, FieldRef, Fields, IntervalUnit, Metadata, Schema, TimeUnit};
+use crate::schema::{
+    DataType, Field, FieldRef, Fields, IntervalUnit, Metadata, Schema, TimeUnit, UnionFields,
+    UnionMode,
+};
 
 /// The version of the metadata: V5.
 pub(crate) const METADATA_V5: i16 = 4;
@@ -44,6 +47,7 @@ mod ty {
     pub(super) const LARGE_BINARY: u8 = 19;
     pub(super) const LARGE_UTF8: u8 = 20;
     pub(super) const LARGE_LIST: u8 = 21;
+    pub(super) const UNION: u8 = 14;
     pub(super) const BINARY_VIEW: u8 = 23;
     pub(super) const UTF8_VIEW: u8 = 24;
 }
@@ -188,6 +192,15 @@ fn type_node(data_type: &DataType) -> Result<(u8, Node, Vec<FieldRef>), ArrowErr
             (ty::MAP, Node::Table(vec![(0, F::U8(u8::from(*sorted)))]), vec![child.clone()])
         }
         DataType::Struct(fields) => (ty::STRUCT, empty(), fields.iter().cloned().collect()),
+        DataType::Union(fields, mode) => {
+            let mode = match mode {
+                UnionMode::Sparse => 0,
+                UnionMode::Dense => 1,
+            };
+            let ids = fields.iter().map(|(id, _)| i32::from(id)).collect();
+            let table = Node::Table(vec![(0, F::I16(mode)), (1, F::Ref(Node::I32s(ids)))]);
+            (ty::UNION, table, fields.iter().map(|(_, f)| f.clone()).collect())
+        }
         other => return Err(not_written(other)),
     })
 }
@@ -333,7 +346,10 @@ fn read_type(kind: u8, t: &Table<'_>, children: Vec<FieldRef>) -> Result<DataTyp
             Err(unsupported("children of a type that has none"))
         }
     };
-    if !matches!(kind, ty::LIST | ty::LARGE_LIST | ty::FIXED_SIZE_LIST | ty::MAP | ty::STRUCT) {
+    if !matches!(
+        kind,
+        ty::LIST | ty::LARGE_LIST | ty::FIXED_SIZE_LIST | ty::MAP | ty::STRUCT | ty::UNION
+    ) {
         leaf(&children)?;
     }
     Ok(match kind {
@@ -387,6 +403,22 @@ fn read_type(kind: u8, t: &Table<'_>, children: Vec<FieldRef>) -> Result<DataTyp
         ty::FIXED_SIZE_LIST => DataType::FixedSizeList(one_child(children)?, t.i32(0, 0)?),
         ty::MAP => DataType::Map(one_child(children)?, t.bool(0, false)?),
         ty::STRUCT => DataType::Struct(Fields::from(children)),
+        ty::UNION => {
+            let mode = match t.i16(0, 0)? {
+                0 => UnionMode::Sparse,
+                1 => UnionMode::Dense,
+                m => return Err(unsupported(&format!("union mode {m}"))),
+            };
+            let ids = t.i32s(1)?;
+            let ids: Vec<i8> = if ids.is_empty() {
+                (0..children.len()).map(|i| i8::try_from(i).unwrap_or(i8::MAX)).collect()
+            } else {
+                ids.into_iter()
+                    .map(|i| i8::try_from(i).map_err(|_| unsupported("a union type id over 127")))
+                    .collect::<Result<_, _>>()?
+            };
+            DataType::Union(UnionFields::try_new(ids, children)?, mode)
+        }
         other => return Err(unsupported(&format!("type {other}"))),
     })
 }

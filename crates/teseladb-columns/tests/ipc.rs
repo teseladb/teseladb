@@ -136,6 +136,45 @@ fn dictionaries_go_before_the_batch_that_uses_them() {
     assert_eq!(batches, [batch]);
 }
 
+/// The dense union is the value column of a service's own information in Flight SQL.
+#[test]
+fn a_dense_union_is_read_as_it_is_written() {
+    use teseladb_columns::array::UnionArray;
+    use teseladb_columns::buffer::ScalarBuffer;
+    use teseladb_columns::schema::UnionFields;
+    let fields = UnionFields::try_new(
+        vec![0, 1],
+        vec![
+            Field::new("string_value", DataType::Utf8, false),
+            Field::new("bigint_value", DataType::Int64, false),
+        ],
+    )
+    .unwrap();
+    let union = UnionArray::try_new(
+        fields,
+        ScalarBuffer::from(vec![0i8, 1, 0]),
+        Some(ScalarBuffer::from(vec![0i32, 0, 1])),
+        vec![
+            Rc::new(StringArray::from(vec!["TeselaDB", "0.3"])),
+            Rc::new(Int64Array::from(vec![7])),
+        ],
+    )
+    .unwrap();
+    let batch = batch_of(vec![("value", Rc::new(union))]);
+    let (_, batches) = read(&write(std::slice::from_ref(&batch)));
+    assert_eq!(batches, [batch]);
+}
+
+#[test]
+fn a_schema_message_alone_gives_its_schema() {
+    let batch = the_types();
+    let mut bytes = Vec::new();
+    teseladb_columns::ipc::schema_message(&batch.schema()).unwrap().encapsulate(&mut bytes);
+    let schema = teseladb_columns::ipc::schema_of_message(&bytes).unwrap();
+    assert_eq!(schema.fields, batch.schema().fields);
+    assert!(teseladb_columns::ipc::schema_of_message(&bytes[..bytes.len() - 8]).is_err());
+}
+
 #[test]
 fn the_stream_is_read_as_its_bytes_arrive() {
     let bytes = write(&[the_types()]);

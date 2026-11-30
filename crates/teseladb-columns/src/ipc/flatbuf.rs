@@ -36,6 +36,8 @@ pub(crate) enum Node {
     Vector(Vec<Node>),
     /// A vector of 64-bit integers.
     I64s(Vec<i64>),
+    /// A vector of 32-bit integers.
+    I32s(Vec<i32>),
     /// A vector of structs of 16 bytes: two 64-bit integers each (field nodes and buffers of a batch).
     Pairs(Vec<(i64, i64)>),
     /// A string.
@@ -74,6 +76,16 @@ impl Writer {
                 // The length goes 4 bytes before an 8-aligned start of the elements.
                 self.pad_to(8);
                 self.out.extend_from_slice(&[0; 4]);
+                let at = self.out.len();
+                let len = u32::try_from(values.len()).expect("a vector of the format fits 32 bits");
+                self.out.extend_from_slice(&len.to_le_bytes());
+                for v in values {
+                    self.out.extend_from_slice(&v.to_le_bytes());
+                }
+                at
+            }
+            Node::I32s(values) => {
+                self.pad_to(4);
                 let at = self.out.len();
                 let len = u32::try_from(values.len()).expect("a vector of the format fits 32 bits");
                 self.out.extend_from_slice(&len.to_le_bytes());
@@ -316,6 +328,14 @@ impl<'a> Table<'a> {
             return Ok(Vec::new());
         };
         (0..len).map(|i| Ok(i64::from_le_bytes(read(self.buf, start + 8 * i)?))).collect()
+    }
+
+    /// A vector of 32-bit integers.
+    pub(crate) fn i32s(&self, slot: u16) -> Result<Vec<i32>, ArrowError> {
+        let Some((start, len)) = self.vector(slot, 4)? else {
+            return Ok(Vec::new());
+        };
+        (0..len).map(|i| Ok(i32::from_le_bytes(read(self.buf, start + 4 * i)?))).collect()
     }
 
     /// A vector of structs of two 64-bit integers.
