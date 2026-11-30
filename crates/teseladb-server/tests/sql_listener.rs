@@ -358,6 +358,43 @@ fn a_wrong_password_and_an_unknown_user_get_the_same_refusal() {
     node.stop();
 }
 
+/// The names of the columns of the `RowDescription` of an answer.
+fn column_names(messages: &[Backend]) -> Vec<String> {
+    messages
+        .iter()
+        .find_map(|m| match m {
+            Backend::RowDescription(fields) => {
+                Some(fields.iter().map(|f| f.name.clone()).collect())
+            }
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+/// `SHOW <variable>` answers as the protocol does: one column named by the variable with its value, which the
+/// connectors read as the first column; the values the start announced are there before any `SET`.
+#[test]
+fn show_of_a_variable_answers_its_value_in_one_column_named_by_it() {
+    let pki = pki();
+    let node = node(&pki, TlsMode::RequireTls, 1_000);
+    let mut bi = Bi::connect(node.sql_addrs()[0], &pki, true).unwrap();
+    assert!(signed_in(&bi.login(USER, PASSWORD)));
+    for (sql, name, value) in [
+        ("SHOW standard_conforming_strings", "standard_conforming_strings", "on"),
+        ("show transaction isolation level", "transaction_isolation", "read committed"),
+        ("SHOW application_name;", "application_name", "sql_listener"),
+        ("SHOW TIME ZONE", "timezone", "UTC"),
+    ] {
+        let r = bi.query(sql);
+        assert_eq!(column_names(&r), vec![name.to_owned()], "{sql}: {r:?}");
+        assert_eq!(rows(&r), vec![vec![Some(value.to_owned())]], "{sql}: {r:?}");
+    }
+    // `SHOW ALL` keeps its list of names and values.
+    let all = bi.query("SHOW ALL");
+    assert_eq!(column_names(&all), vec!["name".to_owned(), "value".to_owned()], "{all:?}");
+    node.stop();
+}
+
 #[test]
 fn with_sql_off_a_statement_answers_feature_not_supported() {
     let pki = pki();

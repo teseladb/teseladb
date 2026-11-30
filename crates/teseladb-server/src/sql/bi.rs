@@ -147,6 +147,46 @@ fn first_word(text: &str) -> String {
     text.split_whitespace().next().unwrap_or_default().to_ascii_uppercase()
 }
 
+/// The words after `SHOW` that list something rather than name one variable.
+const SHOW_LISTS: [&str; 5] = ["all", "tables", "columns", "functions", "create"];
+
+/// The name of the column of `SHOW <variable>` as the protocol answers it, or `None` for any other statement: one
+/// column named by the variable, holding its value, which the connectors read as the first column (the drivers'
+/// `getTransactionIsolation`, the toolkits' `scalar()`). The session answers a `name` and a `value` column; the
+/// port gives the value alone.
+fn shown_variable(text: &str) -> Option<String> {
+    let mut words = ports::trimmed(text).split_whitespace();
+    if !words.next()?.eq_ignore_ascii_case("show") {
+        return None;
+    }
+    let rest: Vec<String> = words.map(str::to_ascii_lowercase).collect();
+    let first = rest.first()?;
+    if SHOW_LISTS.contains(&first.as_str()) {
+        return None;
+    }
+    Some(match rest.join(" ").as_str() {
+        "transaction isolation level" => "transaction_isolation".to_owned(),
+        "time zone" => "timezone".to_owned(),
+        name => name.trim_matches('"').to_owned(),
+    })
+}
+
+/// Whether a command's columns are those of the session's `SHOW` of a variable: `name` then `value`.
+fn is_name_and_value(columns: &[Column]) -> bool {
+    matches!(columns, [n, v] if n.name == "name" && v.name == "value")
+}
+
+/// The columns the port announces for a statement's answer, and how many of the command's leading columns its rows
+/// leave out: `SHOW <variable>` gives its value alone, under the variable's name.
+fn announced(sql: &str, columns: &[Column]) -> (Vec<BiColumn>, usize) {
+    match shown_variable(sql) {
+        Some(name) if is_name_and_value(columns) => {
+            (vec![BiColumn { name, ty: ColumnType::Utf8 }], 1)
+        }
+        _ => (bi_columns(columns), 0),
+    }
+}
+
 impl Engine for BiEngine {
     fn credentials(&mut self, user: &str, auth_source: &str) -> Option<Credentials> {
         self.asked = Some((user.to_owned(), auth_source.to_owned()));
@@ -199,7 +239,7 @@ impl Engine for BiEngine {
             return Ok(Description { param_types, columns: None });
         }
         let started = self.run(session, sql, Vec::new()).map_err(|f| sql_error(&f))?;
-        let columns = (!started.columns.is_empty()).then(|| bi_columns(&started.columns));
+        let columns = (!started.columns.is_empty()).then(|| announced(sql, &started.columns).0);
         self.pending = Some((sql.to_owned(), started));
         Ok(Description { param_types, columns })
     }
@@ -242,20 +282,16 @@ impl Engine for BiEngine {
         }
         let types: Vec<ColumnType> =
             started.columns.iter().map(|c| bi_type(&c.data_type())).collect();
-        let announced = started
-            .columns
-            .iter()
-            .zip(&types)
-            .map(|(c, ty)| BiColumn { name: c.name.clone(), ty: ty.clone() })
-            .collect();
+        let (columns, skip) = announced(sql, &started.columns);
         let rows = CursorRows {
             exec: self.exec.clone(),
             cursor: started.cursor,
             columns: started.columns,
             types,
+            skip,
             cancel: self.cancel.clone(),
         };
-        Ok(Outcome::Rows { columns: announced, rows: Box::new(rows) })
+        Ok(Outcome::Rows { columns, rows: Box::new(rows) })
     }
 
     fn context(&self, _session: &SessionInfo) -> Context {
@@ -271,6 +307,8 @@ struct CursorRows {
     cursor: Cursor,
     columns: Vec<Column>,
     types: Vec<ColumnType>,
+    /// The leading columns the port leaves out ([`announced`]).
+    skip: usize,
     cancel: Arc<AtomicBool>,
 }
 
@@ -291,6 +329,7 @@ impl Rows for CursorRows {
                 let values = row_values(&row, &self.columns)
                     .into_iter()
                     .zip(&self.types)
+                    .skip(self.skip)
                     .map(|(v, ty)| bi_value(v, ty))
                     .collect();
                 Some(Ok(values))
