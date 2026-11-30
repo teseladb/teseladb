@@ -97,6 +97,10 @@ pub struct LsmConfig {
     /// every node of the cluster reads it (FR-056) and its measure let it in (FR-059), and turns
     /// them off before it lowers its version ([`crate::Lsm::set_column_pieces`]).
     pub column_pieces: teseladb_keys::columns::Pieces,
+    /// The column pieces were set by [`COLUMN_PIECES_ENV`] for a measurement run or a test: the
+    /// pieces the cluster's versions allow ([`crate::Lsm::set_column_pieces_by_versions`]) do not
+    /// change them.
+    pub column_pieces_pinned: bool,
 }
 
 /// Default size of a dictionary: zstd's own default for trained dictionaries.
@@ -136,6 +140,7 @@ impl Default for LsmConfig {
             freeze_at_boundary: false,
             track_values: true,
             column_pieces: teseladb_keys::columns::Pieces::NONE,
+            column_pieces_pinned: false,
         }
     }
 }
@@ -247,6 +252,7 @@ impl LsmConfig {
             }
         }
         self.column_pieces = pieces;
+        self.column_pieces_pinned = true;
         self
     }
 
@@ -300,6 +306,11 @@ mod tests {
         assert_eq!(from(Some("nested")), Pieces { nested: true, ..Pieces::NONE });
         assert_eq!(from(Some(" wide , dictionary ")), Pieces { nested: false, ..Pieces::ALL });
         assert_eq!(from(Some("bounds")), Pieces { bounds: true, ..Pieces::NONE });
+        // Named pieces pin the setting: the cluster's versions do not change them.
+        let pinned =
+            |env| super::LsmConfig::default().with_column_pieces_from(env).column_pieces_pinned;
+        assert!(pinned(Some("bounds")) && pinned(Some("")));
+        assert!(!pinned(None) && !pinned(Some("nested,other")));
         assert_eq!(from(Some("nested,other")), Pieces::NONE, "a name of no piece");
         assert_eq!(from(Some("")), Pieces::NONE);
     }
