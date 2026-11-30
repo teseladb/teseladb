@@ -365,7 +365,11 @@ for std_hash in "use std::collections::HashMap;" "use std::collections::{BTreeMa
   "use std::{collections::HashSet, rc::Rc};" "use std::hash::RandomState;" \
   "pub type S = std::collections::hash_map::RandomState;" \
   "pub fn f() -> HashMap<u8, u8> { HashMap::new() }" "fn g() { let _s = HashSet::<u8>::with_capacity(4); }" \
-  "fn h() { let _m = HashMap::from([(1, 2)]); }" "/// # use std::collections::HashSet;"; do
+  "fn h() { let _m = HashMap::from([(1, 2)]); }" "/// # use std::collections::HashSet;" \
+  "fn i(b: bool) -> Option<HashSet<u8>> { b.then(HashSet::new) }" \
+  "fn j(m: Option<HashMap<u8, u8>>) -> HashMap<u8, u8> { m.unwrap_or_else(HashMap::new) }" \
+  "fn k() -> Vec<HashMap<u8, u8>> { [1].into_iter().map(HashMap::with_capacity).collect() }" \
+  "fn l() -> Option<HashSet<u8>> { Some([1]).map(HashSet::from) }"; do
   d=$(fixture "sql-std-hash-$(tr -c 'a-zA-Z' '-' <<<"$std_hash")")
   sql_crate "$d" teseladb-sqlexec '#![forbid(unsafe_code)]' "$std_hash"
   expect "'$std_hash' in a crate of the native SQL" "$d" 1 \
@@ -381,7 +385,9 @@ sql_crate "$d" teseladb-sqlplan '#![deny(unsafe_code)]' 'use teseladb_columns::h
   '// std::collections::HashMap draws its seed from the system.' \
   'pub fn f() -> HashMap<u8, u8> { <HashMap<_, _>>::default() }' \
   'pub fn g() -> HashSet<u8> { <HashSet<_>>::with_capacity_and_hasher(4, Default::default()) }' \
-  'pub fn h() -> HashMap<u8, u8> { HashMap::from_iter([(1, 2)]) }'
+  'pub fn h() -> HashMap<u8, u8> { HashMap::from_iter([(1, 2)]) }' \
+  'pub fn i(b: bool) -> Option<HashSet<u8>> { b.then(HashSet::default) }' \
+  'pub fn j() -> Vec<HashMap<u8, u8>> { [1].into_iter().map(|_| HashMap::new_in_node()).collect() }'
 mkdir -p "$d/crates/teseladb-columns/src"
 printf '[package]\nname = "teseladb-columns"\n' > "$d/crates/teseladb-columns/Cargo.toml"
 printf 'pub mod hash_table;\n' > "$d/crates/teseladb-columns/src/lib.rs"

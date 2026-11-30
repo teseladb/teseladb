@@ -358,8 +358,8 @@ check_sql_shard_local() {
 # examples of its documentation included (a plain `//` comment is left out):
 # - the standard map or set by its path (`std::collections::HashMap`, `HashSet`), alone or in an import group;
 # - the standard library's `RandomState` (`hash_map::RandomState`, `std::hash::RandomState`);
-# - `HashMap::new`, `with_capacity` or `from` (and the same of `HashSet`): they exist only with that hasher, so they
-#   build it even through the node's aliases. `<HashMap<_, _>>::default()`, `with_capacity_and_hasher` and `collect`
+# - `HashMap::new`, `with_capacity` or `from` (and the same of `HashSet`), called or named as a function
+#   (`.then(HashSet::new)`): they exist only with that hasher, so they build it even through the node's aliases. `<HashMap<_, _>>::default()`, `with_capacity_and_hasher` and `collect`
 #   take the node's.
 # The file that defines the aliases names the standard types with their hasher.
 SQL_STD_HASH_FILES=(crates/teseladb-columns/src/hash_table.rs)
@@ -390,7 +390,7 @@ check_sql_std_hasher() {
     }
     code ~ /collections::Hash(Map|Set)([^[:alnum:]_]|$)/ { hit = 1 }
     code ~ /(hash_map|std::hash)::RandomState/ { hit = 1 }
-    code ~ /(^|[^[:alnum:]_:])Hash(Map|Set)(::<[^>]*>)?::(new|with_capacity|from)[(]/ { hit = 1 }
+    code ~ /(^|[^[:alnum:]_:])Hash(Map|Set)(::<[^>]*>)?::(new|with_capacity|from)([^[:alnum:]_]|$)/ { hit = 1 }
     hit { printf "%s:%d: %s\n", FILENAME, FNR, $0 }
   ' "${files[@]}")
 }
