@@ -12,7 +12,8 @@ use teseladb_bson::Value;
 use teseladb_columns::array::{RecordBatch, StringArray};
 use teseladb_columns::datatypes::{DataType, Field, Schema};
 use teseladb_sqlparse::ast::{
-    DiscardObject, Ident, Reset, SelectItem, Set, SetExpr, Statement, TransactionMode,
+    DiscardObject, Ident, Query, Reset, Select, SelectItem, Set, SetExpr, Statement, TableFactor,
+    TransactionMode,
 };
 use teseladb_sqlplan::common::{Result as PlanResult, SqlError};
 use teseladb_sqlplan::expr::{LogicalPlan, ShowKind, Statement as PlanStatement};
@@ -337,9 +338,49 @@ fn plan_of(statement: &Analysed, catalog: &StatementCatalog) -> PlanResult<Logic
 /// columns may share a name there as the contract says; the original refuses `SELECT 1 AS n, 2 AS n`, because its
 /// projection and the schemas above it require unique names, and a subquery or a view still does. A name compares as
 /// the planner normalizes it: lower case unless it is quoted.
+///
+/// The same names wherever the statement's result is shown: under `EXPLAIN` and `EXPLAIN ANALYZE` (the explained
+/// statement), and through a `SELECT * FROM (statement) AS name` that only passes the rows on, which is how the BI
+/// port's `Describe` and Flight SQL's schema of a statement read its columns without its rows
+/// (`teseladb_server::sql::ports::describe_text`), so the names they declare are those of the rows.
 fn unique_aliases(mut statement: Statement) -> Statement {
-    let Statement::Query(query) = &mut statement else { return statement };
-    let SetExpr::Select(select) = query.body.as_mut() else { return statement };
+    rename_repeated(&mut statement);
+    statement
+}
+
+/// [`unique_aliases`] of `statement`, in place.
+fn rename_repeated(statement: &mut Statement) {
+    match statement {
+        Statement::Query(query) => rename_in_query(query),
+        Statement::Explain { statement, .. } => rename_repeated(statement),
+        _ => {}
+    }
+}
+
+/// The query whose rows `select` passes on as they are, when it is `SELECT * FROM (query) AS name` without a filter
+/// or a join: its result's names are the query's.
+fn passed_through(select: &mut Select) -> Option<&mut Query> {
+    let [SelectItem::Wildcard(_)] = select.projection.as_slice() else { return None };
+    if select.selection.is_some() || select.having.is_some() {
+        return None;
+    }
+    let [from] = select.from.as_mut_slice() else { return None };
+    if !from.joins.is_empty() {
+        return None;
+    }
+    match &mut from.relation {
+        TableFactor::Derived { subquery, .. } => Some(subquery),
+        _ => None,
+    }
+}
+
+/// [`unique_aliases`] of the result of `query`.
+fn rename_in_query(query: &mut Query) {
+    let SetExpr::Select(select) = query.body.as_mut() else { return };
+    if let Some(inner) = passed_through(select) {
+        rename_in_query(inner);
+        return;
+    }
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
     for item in &mut select.projection {
         let SelectItem::ExprWithAlias { alias, .. } = item else { continue };
@@ -353,7 +394,6 @@ fn unique_aliases(mut statement: Statement) -> Statement {
             *alias = Ident::with_quote('"', format!("{name}_{n}"));
         }
     }
-    statement
 }
 
 /// What a session hangs from.
