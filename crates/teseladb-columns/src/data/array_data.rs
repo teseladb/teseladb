@@ -268,6 +268,17 @@ fn checked_len_plus_offset(
     })
 }
 
+/// The start and length of the child values `offsets` cover, `(0, 0)` without offsets; `None` when they decrease.
+fn offsets_span<T: ArrowNativeType>(offsets: &[T]) -> Option<(usize, usize)> {
+    match (offsets.first(), offsets.last()) {
+        (Some(first), Some(last)) => {
+            let (first, last) = (first.as_usize(), last.as_usize());
+            last.checked_sub(first).map(|len| (first, len))
+        }
+        _ => Some((0, 0)),
+    }
+}
+
 /// Returns the first and last of `offsets`, and the bytes of `values` between
 /// them as a `str`. Returns `None` if the offsets are not valid indexes into
 /// `values` or those bytes are not valid UTF-8.
@@ -628,9 +639,31 @@ impl ArrayData {
         }
 
         for child in &self.child_data {
-            result += child.get_slice_memory_size()?;
+            result += self.child_slice_memory_size(child)?;
         }
         Ok(result)
+    }
+
+    /// The bytes of the part of `child` this slice covers. Slicing a list or a map keeps its whole child, and
+    /// slicing the data of a fixed size list does too: only the child values between the slice's first and last
+    /// offset (or its `len` lists of `size` values from its offset) are its own, so a slice is not weighed by the
+    /// values of every row of the array it was cut from.
+    fn child_slice_memory_size(&self, child: &ArrayData) -> Result<usize, ArrowError> {
+        let span = match &self.data_type {
+            DataType::List(_) | DataType::Map(_, _) => offsets_span(self.typed_offsets::<i32>()?),
+            DataType::LargeList(_) => offsets_span(self.typed_offsets::<i64>()?),
+            DataType::FixedSizeList(_, size) => {
+                let size = usize::try_from(*size).unwrap_or(0);
+                Some((self.offset * size, self.len * size))
+            }
+            _ => None,
+        };
+        match span {
+            Some((start, len)) if start + len <= child.len() => {
+                child.slice(start, len).get_slice_memory_size()
+            }
+            _ => child.get_slice_memory_size(),
+        }
     }
 
     /// Returns the total number of bytes of memory occupied
@@ -3146,6 +3179,61 @@ mod tests {
         )
         .unwrap();
         assert_eq!(array.get_slice_memory_size().unwrap(), 17); // 12 + 5
+    }
+
+    fn int32_data(values: &[i32]) -> ArrayData {
+        ArrayData::builder(DataType::Int32)
+            .len(values.len())
+            .add_buffer(Buffer::from_slice_ref(values))
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_sliced_list_weighs_what_the_same_list_built_alone_weighs() {
+        let list_type = DataType::List(Rc::new(Field::new("item", DataType::Int32, false)));
+        // [1, 2], [3], [4, 5, 6]: the slice of the last list against that list built alone.
+        let lists = ArrayData::builder(list_type.clone())
+            .len(3)
+            .add_buffer(Buffer::from_slice_ref([0_i32, 2, 3, 6]))
+            .add_child_data(int32_data(&[1, 2, 3, 4, 5, 6]))
+            .build()
+            .unwrap();
+        let alone = ArrayData::builder(list_type)
+            .len(1)
+            .add_buffer(Buffer::from_slice_ref([0_i32, 3]))
+            .add_child_data(int32_data(&[4, 5, 6]))
+            .build()
+            .unwrap();
+
+        // Two offsets and three values.
+        assert_eq!(alone.get_slice_memory_size().unwrap(), 2 * 4 + 3 * 4);
+        assert_eq!(
+            lists.slice(2, 1).get_slice_memory_size().unwrap(),
+            alone.get_slice_memory_size().unwrap()
+        );
+        assert_eq!(lists.slice(0, 0).get_slice_memory_size().unwrap(), 4);
+    }
+
+    #[test]
+    fn a_sliced_fixed_size_list_weighs_what_the_same_lists_built_alone_weigh() {
+        let field = Rc::new(Field::new("item", DataType::Int32, false));
+        let lists = ArrayData::builder(DataType::FixedSizeList(Rc::clone(&field), 2))
+            .len(3)
+            .add_child_data(int32_data(&[1, 2, 3, 4, 5, 6]))
+            .build()
+            .unwrap();
+        let alone = ArrayData::builder(DataType::FixedSizeList(field, 2))
+            .len(1)
+            .add_child_data(int32_data(&[3, 4]))
+            .build()
+            .unwrap();
+
+        assert_eq!(alone.get_slice_memory_size().unwrap(), 2 * 4);
+        assert_eq!(
+            lists.slice(1, 1).get_slice_memory_size().unwrap(),
+            alone.get_slice_memory_size().unwrap()
+        );
     }
 
     #[test]
