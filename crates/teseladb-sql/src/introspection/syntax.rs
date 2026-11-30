@@ -16,7 +16,8 @@
 //! - `array_lower(a, 1)` and `array_upper(a, 1)` are the bounds of a list from 1; `array(SELECT e ...)` is
 //!   `(SELECT array_agg(e ...) ...)`; a text such as `'{0}'` compared with `=` or `<>` is the list it writes;
 //!   `information_schema._pg_expandarray(a)` is `unnest(pg_expandarray(a))`; `document #>> path` is
-//!   `json_path_text(document, path)`;
+//!   `json_path_text(document, path)`; a text such as `'t'` compared with `=` or `<>` to a boolean column of the
+//!   catalogue is the boolean it spells;
 //! - a function in `FROM` is a derived table: `generate_series(a, b) AS i` gives a row per number, any other
 //!   function one row with its value, under the alias;
 //! - a statement over a table of the catalogue the node never has rows in ([`super::pg_catalog::ALWAYS_EMPTY`]),
@@ -40,7 +41,8 @@ use teseladb_sqlparse::ast::{
 use teseladb_sqlparse::dialect::Dialect;
 use teseladb_sqlparse::parser::Parser;
 
-use super::pg_catalog::ALWAYS_EMPTY;
+use super::pg_catalog::{ALWAYS_EMPTY, columns_of, is_bool_column as is_bool_catalogue_column};
+use super::table::Kind;
 use super::{INFORMATION_SCHEMA, PG_CATALOG};
 
 /// What an expression of a statement over a table without rows becomes.
@@ -100,16 +102,17 @@ fn catalogue_names(statement: &Statement) -> Vec<(String, String, bool)> {
     tables.0
 }
 
-/// The tables written without schema in `statement` whose columns a rewrite reads as the catalogue's (`pg_index`
-/// and the tables of [`LIST_COLUMNS`]): if the session database has a collection of one of those names, the
-/// statement is normalized again over it ([`normalize_over`]).
+/// The tables written without schema in `statement` whose columns a rewrite reads as the catalogue's (`pg_index`,
+/// the tables of [`LIST_COLUMNS`] and those with a boolean column): if the session database has a collection of one
+/// of those names, the statement is normalized again over it ([`normalize_over`]).
 pub fn shadowable_tables(statement: &Statement) -> Vec<String> {
     let mut tables: Vec<String> = catalogue_names(statement)
         .into_iter()
         .filter(|(table, _, bare)| {
             *bare
                 && (table == "pg_index"
-                    || LIST_COLUMNS.iter().any(|(owner, _)| *owner == table.as_str()))
+                    || LIST_COLUMNS.iter().any(|(owner, _)| *owner == table.as_str())
+                    || has_bool_column(table))
         })
         .map(|(table, _, _)| table)
         .collect();
@@ -199,6 +202,11 @@ fn rewrite(expr: &Expr, reads: &CatalogueReads) -> Option<Expr> {
         {
             let list = list_literal(right)?;
             parsed(&format!("{left} {op} {list}"))
+        }
+        Expr::BinaryOp { left, op: op @ (BinaryOperator::Eq | BinaryOperator::NotEq), right }
+            if is_bool_column(left, reads) || is_bool_column(right, reads) =>
+        {
+            bool_comparison(left, op, right, reads)
         }
         Expr::Collate { expr, .. } => Some((**expr).clone()),
         Expr::Cast { kind: CastKind::Cast | CastKind::DoubleColon, expr, data_type, .. } => {
@@ -796,6 +804,58 @@ fn is_list_column(expr: &Expr, reads: &CatalogueReads) -> bool {
     LIST_COLUMNS.iter().any(|(table, column)| reads.is_column_expr(expr, table, column))
 }
 
+/// Whether `expr` (`name` or `qualifier.name`) is a boolean column of a table of the catalogue the statement reads:
+/// a text such as `'t'` beside it is a boolean, as the protocol reads an untyped text (the ODBC driver's primary
+/// keys write `i.indisprimary = 't'`). A collection's field of the same name keeps its text.
+fn is_bool_column(expr: &Expr, reads: &CatalogueReads) -> bool {
+    let (qualifier, name) = match expr {
+        Expr::Identifier(name) => (None, name),
+        Expr::CompoundIdentifier(parts) => match parts.as_slice() {
+            [qualifier, name] => (Some(qualifier), name),
+            _ => return false,
+        },
+        _ => return false,
+    };
+    reads.0.iter().any(|(table, _)| {
+        is_bool_catalogue_column(table, &name.value)
+            && reads.is_column(qualifier, name, table, &name.value)
+    })
+}
+
+/// Whether the catalogue's table `table` has a boolean column.
+fn has_bool_column(table: &str) -> bool {
+    columns_of(table).is_some_and(|columns| columns.iter().any(|(_, kind)| *kind == Kind::Bool))
+}
+
+/// `left op right` with the text beside a boolean column of the catalogue written as the boolean it spells, or
+/// `None` when the other side is not such a text (the comparison is then planned as written).
+fn bool_comparison(
+    left: &Expr,
+    op: &BinaryOperator,
+    right: &Expr,
+    reads: &CatalogueReads,
+) -> Option<Expr> {
+    if is_bool_column(left, reads) {
+        let value = bool_literal(right)?;
+        parsed(&format!("{left} {op} {value}"))
+    } else {
+        let value = bool_literal(left)?;
+        parsed(&format!("{value} {op} {right}"))
+    }
+}
+
+/// The boolean a text writes in the protocol's input forms (`'t'`, `'true'`, `'yes'`, `'on'`, `'1'` and their
+/// opposites, in any case).
+fn bool_literal(expr: &Expr) -> Option<&'static str> {
+    let Expr::Value(value) = expr else { return None };
+    let SqlValue::SingleQuotedString(text) = &value.value else { return None };
+    match text.trim().to_ascii_lowercase().as_str() {
+        "t" | "true" | "y" | "yes" | "on" | "1" => Some("true"),
+        "f" | "false" | "n" | "no" | "off" | "0" => Some("false"),
+        _ => None,
+    }
+}
+
 /// A text that writes a list in the protocol's form (`'{0}'`, `'{a,b}'`) as the list itself.
 fn list_literal(expr: &Expr) -> Option<String> {
     let Expr::Value(value) = expr else { return None };
@@ -1039,13 +1099,37 @@ mod tests {
               AND (NOT ia.attisdropped) AND ic.oid = i.indexrelid order by ia.attnum";
         assert_eq!(
             normalized(odbc),
-            written(&odbc.replace("i.indkey[ia.attnum-1]", "i.indkey[(ia.attnum - 1) + 1]"))
+            written(
+                &odbc
+                    .replace("i.indkey[ia.attnum-1]", "i.indkey[(ia.attnum - 1) + 1]")
+                    .replace("i.indisprimary = 't'", "i.indisprimary = true")
+            )
         );
         // Written alone in a statement over `pg_index`.
         assert_eq!(
             normalized("SELECT indkey[0] FROM pg_catalog.pg_index"),
             written("SELECT indkey[(0) + 1] FROM pg_catalog.pg_index")
         );
+    }
+
+    #[test]
+    fn a_text_beside_a_boolean_column_of_the_catalogue_is_the_boolean_it_spells() {
+        assert_eq!(
+            normalized(
+                "SELECT 1 FROM pg_index i WHERE i.indisprimary = 't' AND 'F' <> indisunique"
+            ),
+            written(
+                "SELECT 1 FROM pg_index i WHERE i.indisprimary = true AND false <> indisunique"
+            )
+        );
+        // A text that spells no boolean, a text column and a collection's field keep their texts.
+        for sql in [
+            "SELECT 1 FROM pg_index i WHERE i.indisprimary = 'maybe'",
+            "SELECT 1 FROM pg_class c WHERE c.relkind = 't'",
+            "SELECT 1 FROM orders o WHERE o.indisprimary = 't'",
+        ] {
+            assert_eq!(normalized(sql), written(sql), "{sql}");
+        }
     }
 
     #[test]
