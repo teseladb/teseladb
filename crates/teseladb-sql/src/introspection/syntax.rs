@@ -5,34 +5,65 @@
 //! - `COLLATE` is dropped: the node compares texts by their bytes;
 //! - casts to the catalogue's types: `x::regclass` is the relation's name when `x` is a column or a number, and its
 //!   identifier when `x` is a text (`to_regclass`); `x::regtype` is `format_type(x, -1)`; `x::regnamespace` is the
-//!   schema's name; `oid` is `BIGINT`; `name`, `char` and `pg_catalog.text` are `TEXT`; a cast to an array type is
-//!   dropped, as its value already is a list;
+//!   schema's name; `oid` is `BIGINT`; `name`, `char` and the qualified scalar types are the planner's; a cast to an
+//!   array type is dropped, as its value already is a list; `column::text` is `pg_text(column)`, which also writes
+//!   a document as JSON text ([`super::values`]);
 //! - `user` is `current_user` and `current_catalog` is `current_database()`;
 //! - the privilege functions with the user as their first argument (`has_table_privilege(current_user, t, p)`) ask
 //!   for the session's user: the argument is dropped; the pretty-print flag of `pg_get_expr`, `pg_get_indexdef` and
 //!   `pg_get_constraintdef` is dropped;
-//! - `format(text, ...)` with `%s`, `%I` and `%%` becomes the concatenation it gives.
+//! - `format(text, ...)` with `%s`, `%I` and `%%` becomes the concatenation it gives;
+//! - `array_lower(a, 1)` and `array_upper(a, 1)` are the bounds of a list from 1; `array(SELECT e ...)` is
+//!   `(SELECT array_agg(e ...) ...)`; a text such as `'{0}'` compared with `=` or `<>` is the list it writes;
+//!   `information_schema._pg_expandarray(a)` is `unnest(pg_expandarray(a))`; `document #>> path` is
+//!   `json_path_text(document, path)`;
+//! - a function in `FROM` is a derived table: `generate_series(a, b) AS i` gives a row per number, any other
+//!   function one row with its value, under the alias;
+//! - a statement over a table of the catalogue the node never has rows in ([`super::pg_catalog::ALWAYS_EMPTY`]) has
+//!   no rows: the subqueries it would compute per row become NULL (text), and so does a scalar subquery over one,
+//!   which is how psql's correlated subqueries of `\d` and of its policies and publications plan without being
+//!   decorrelated.
 //!
 //! Each rewrite builds its expression as text and parses it again, so the result is what the parser gives for it.
+//! The visit is bottom-up: an expression is rewritten after the expressions inside it.
 
 use std::ops::ControlFlow;
 
 use teseladb_sqlparse::ast::{
     BinaryOperator, CastKind, DataType as SqlType, Expr, FunctionArg, FunctionArgExpr,
-    FunctionArguments, ObjectName, ObjectNamePart, Statement, Value as SqlValue,
-    visit_expressions_mut,
+    FunctionArguments, GroupByExpr, JoinOperator, ObjectName, ObjectNamePart, OrderByKind, Query,
+    Select, SelectItem, SetExpr, Statement, TableFactor, TableWithJoins, Value as SqlValue,
+    visit_expressions, visit_expressions_mut,
 };
 use teseladb_sqlparse::dialect::Dialect;
 use teseladb_sqlparse::parser::Parser;
+
+use super::pg_catalog::ALWAYS_EMPTY;
+use super::{INFORMATION_SCHEMA, PG_CATALOG};
+
+/// What an expression of a statement over a table without rows becomes.
+const NULL_TEXT: &str = "CAST(NULL AS TEXT)";
 
 /// `statement` with the protocol's own syntax of the introspection in the planner's terms.
 pub fn normalize(statement: &mut Statement) {
     let _ = visit_expressions_mut(statement, |expr| {
         if let Some(rewritten) = rewrite(expr) {
             *expr = rewritten;
+            return ControlFlow::<()>::Continue(());
+        }
+        match expr {
+            Expr::Subquery(query) | Expr::Exists { subquery: query, .. } => rewrite_query(query),
+            Expr::InSubquery { subquery, .. } => rewrite_query(subquery),
+            _ => {}
+        }
+        if let Some(rewritten) = constant_set(expr) {
+            *expr = rewritten;
         }
         ControlFlow::<()>::Continue(())
     });
+    if let Statement::Query(query) = statement {
+        rewrite_query(query);
+    }
 }
 
 /// The expression `sql`, if it parses.
@@ -59,6 +90,15 @@ fn rewrite(expr: &Expr) -> Option<Expr> {
             };
             Some(Expr::BinaryOp { left: left.clone(), op, right: right.clone() })
         }
+        Expr::BinaryOp { left, op: BinaryOperator::HashLongArrow, right } => {
+            parsed(&format!("json_path_text({left}, {right})"))
+        }
+        Expr::BinaryOp { left, op: op @ (BinaryOperator::Eq | BinaryOperator::NotEq), right }
+            if is_list_column(left) =>
+        {
+            let list = list_literal(right)?;
+            parsed(&format!("{left} {op} {list}"))
+        }
         Expr::Collate { expr, .. } => Some((**expr).clone()),
         Expr::Cast { kind: CastKind::Cast | CastKind::DoubleColon, expr, data_type, .. } => {
             cast(expr, data_type)
@@ -69,9 +109,11 @@ fn rewrite(expr: &Expr) -> Option<Expr> {
             match &function.args {
                 FunctionArguments::None => session_word(&name),
                 FunctionArguments::List(list) => call(&function.name, &name, &list.args),
+                FunctionArguments::Subquery(query) if name == "array" => array_of(query),
                 FunctionArguments::Subquery(_) => None,
             }
         }
+        Expr::Subquery(query) if reads_an_empty_table(query) => parsed(NULL_TEXT),
         _ => None,
     }
 }
@@ -85,11 +127,313 @@ fn session_word(word: &str) -> Option<Expr> {
     }
 }
 
-/// The last part of a name, in lower case, and whether it had a schema.
+/// The last part of a name, in lower case.
 fn last_part(name: &ObjectName) -> Option<String> {
     name.0.last().map(|part| match part {
         ObjectNamePart::Identifier(ident) => ident.value.to_ascii_lowercase(),
     })
+}
+
+/// Whether `name` is the catalogue's table `table`: written alone or under `pg_catalog`.
+fn names_catalogue_table(name: &ObjectName) -> Option<String> {
+    let table = last_part(name)?;
+    let schema_ok = match name.0.len() {
+        1 => true,
+        2 => last_part(&ObjectName(vec![name.0[0].clone()])).as_deref() == Some(PG_CATALOG),
+        _ => false,
+    };
+    schema_ok.then_some(table)
+}
+
+/// Whether `factor` is a table of the catalogue that never has rows.
+fn is_empty_table(factor: &TableFactor) -> bool {
+    match factor {
+        TableFactor::Table { name, args: None, .. } => {
+            names_catalogue_table(name).is_some_and(|table| ALWAYS_EMPTY.contains(&table.as_str()))
+        }
+        _ => false,
+    }
+}
+
+/// Whether the `FROM` of `select` has no rows: one of its tables, joined by an inner join or a comma, never has rows.
+fn from_is_empty(from: &[TableWithJoins]) -> bool {
+    from.iter().any(|item| {
+        is_empty_table(&item.relation)
+            || item.joins.iter().any(|join| {
+                matches!(
+                    join.join_operator,
+                    JoinOperator::Join(_) | JoinOperator::Inner(_) | JoinOperator::CrossJoin(_)
+                ) && is_empty_table(&join.relation)
+            })
+    })
+}
+
+/// Whether `query` is a single `SELECT` whose `FROM` has no rows.
+fn reads_an_empty_table(query: &Query) -> bool {
+    match query.body.as_ref() {
+        SetExpr::Select(select) => from_is_empty(&select.from),
+        _ => false,
+    }
+}
+
+/// Whether `expr` holds a subquery.
+fn has_subquery(expr: &Expr) -> bool {
+    visit_expressions(expr, |inner| match inner {
+        Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Exists { .. } => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    })
+    .is_break()
+}
+
+/// `x [NOT] IN (SELECT e FROM <functions only>)` as `[NOT] array_has((SELECT array_agg(e) FROM ...), x)`: a set
+/// that reads no table is computed once as a scalar subquery, which the node runs anywhere in an expression (inside
+/// a `CASE`, as Grafana's query builder writes it), where an `IN` subquery is only planned as a top-level filter.
+fn constant_set(expr: &Expr) -> Option<Expr> {
+    let Expr::InSubquery { expr: needle, subquery, negated } = expr else {
+        return None;
+    };
+    let SetExpr::Select(select) = subquery.body.as_ref() else {
+        return None;
+    };
+    let reads_no_table = !select.from.is_empty()
+        && select.from.iter().all(|item| {
+            is_function_table(&item.relation)
+                && item.joins.iter().all(|join| is_function_table(&join.relation))
+        });
+    if !reads_no_table || subquery.order_by.is_some() || subquery.limit_clause.is_some() {
+        return None;
+    }
+    let [item] = select.projection.as_slice() else {
+        return None;
+    };
+    let element = match item {
+        SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => expr.to_string(),
+        _ => return None,
+    };
+    let from = select.from.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+    let filter =
+        select.selection.as_ref().map_or_else(String::new, |cond| format!(" WHERE {cond}"));
+    let not = if *negated { "NOT " } else { "" };
+    parsed(&format!("{not}array_has((SELECT array_agg({element}) FROM {from}{filter}), {needle})"))
+}
+
+/// Whether `factor` is a derived table that reads no table: what [`derived_of`] makes of a function in `FROM`.
+fn is_function_table(factor: &TableFactor) -> bool {
+    match factor {
+        TableFactor::Derived { subquery, .. } => {
+            matches!(subquery.body.as_ref(), SetExpr::Select(select) if select.from.is_empty())
+        }
+        _ => false,
+    }
+}
+
+/// The rewrites of the `SELECT`s of `query`'s body (each branch of a set operation), then of its `ORDER BY`.
+fn rewrite_query(query: &mut Query) {
+    rewrite_body(&mut query.body);
+    if let Some(sorted) = sorted_by_subquery(query) {
+        *query = sorted;
+    }
+}
+
+/// A query whose `ORDER BY` holds a subquery, as the same query sorted by a hidden column of its `SELECT`:
+/// `SELECT a AS x ... ORDER BY f(subquery), 1` is `SELECT x FROM (SELECT a AS x, f(subquery) AS __sort1 ...) AS
+/// __sorted ORDER BY __sort1, x`, because the node plans subqueries in the columns of a `SELECT`, not in its order.
+/// Only a single `SELECT` without grouping whose columns all have names.
+fn sorted_by_subquery(query: &Query) -> Option<Query> {
+    let order_by = query.order_by.as_ref()?;
+    let OrderByKind::Expressions(keys) = &order_by.kind;
+    if !keys.iter().any(|key| has_subquery(&key.expr)) {
+        return None;
+    }
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return None;
+    };
+    if query.with.is_some() || select.having.is_some() || select.distinct.is_some() {
+        return None;
+    }
+    if !matches!(&select.group_by, GroupByExpr::Expressions(exprs, _) if exprs.is_empty()) {
+        return None;
+    }
+    let names: Vec<String> = select
+        .projection
+        .iter()
+        .map(|item| match item {
+            SelectItem::ExprWithAlias { alias, .. } => Some(alias.to_string()),
+            SelectItem::UnnamedExpr(Expr::Identifier(ident)) => Some(ident.to_string()),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    let mut columns: Vec<String> = select.projection.iter().map(ToString::to_string).collect();
+    let mut order = Vec::new();
+    for (at, key) in keys.iter().enumerate() {
+        let target = match &key.expr {
+            expr if has_subquery(expr) => {
+                let hidden = format!("__sort{}", at + 1);
+                columns.push(format!("{expr} AS {hidden}"));
+                hidden
+            }
+            Expr::Value(value) => match &value.value {
+                SqlValue::Number(number, _) => {
+                    let position: usize = number.parse().ok()?;
+                    names.get(position.checked_sub(1)?)?.clone()
+                }
+                _ => return None,
+            },
+            Expr::Identifier(ident) if names.contains(&ident.to_string()) => ident.to_string(),
+            _ => return None,
+        };
+        order.push(format!("{target}{}", key.options));
+    }
+    let from = select.from.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+    let filter =
+        select.selection.as_ref().map_or_else(String::new, |cond| format!(" WHERE {cond}"));
+    let limit = query.limit_clause.as_ref().map_or_else(String::new, |limit| format!("{limit}"));
+    let sql = format!(
+        "SELECT {} FROM (SELECT {} FROM {from}{filter}) AS __sorted ORDER BY {}{limit}",
+        names.join(", "),
+        columns.join(", "),
+        order.join(", ")
+    );
+    match Parser::parse_sql(&Dialect, &sql).ok()?.pop()? {
+        Statement::Query(query) => Some(*query),
+        _ => None,
+    }
+}
+
+fn rewrite_body(body: &mut SetExpr) {
+    match body {
+        SetExpr::Select(select) => rewrite_select(select),
+        SetExpr::Query(query) => rewrite_query(query),
+        SetExpr::SetOperation { left, right, .. } => {
+            rewrite_body(left);
+            rewrite_body(right);
+        }
+        _ => {}
+    }
+}
+
+/// A `SELECT` with its functions in `FROM` as derived tables and, when its `FROM` has no rows, its subqueries as
+/// NULL.
+fn rewrite_select(select: &mut Select) {
+    if from_is_empty(&select.from) {
+        for item in &mut select.projection {
+            let expr = match item {
+                SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => expr,
+                _ => continue,
+            };
+            if has_subquery(expr)
+                && let Some(null) = parsed(NULL_TEXT)
+            {
+                *expr = null;
+            }
+        }
+    }
+    for item in &mut select.from {
+        if let Some(derived) = derived_of(&item.relation) {
+            item.relation = derived;
+        }
+        for join in &mut item.joins {
+            if let Some(derived) = derived_of(&join.relation) {
+                join.relation = derived;
+            }
+        }
+    }
+}
+
+/// A function in `FROM` as the derived table it gives: `generate_series` a row per number, `unnest` a row per
+/// element, any other function one row with its value; the column takes the alias's name (or the function's).
+fn derived_of(factor: &TableFactor) -> Option<TableFactor> {
+    let (name, args, alias) = match factor {
+        TableFactor::Table { name, args: Some(args), alias, .. } => (name, &args.args, alias),
+        TableFactor::Function { name, args, alias, .. } => (name, args, alias),
+        _ => return None,
+    };
+    let function = last_part(name)?;
+    let alias = alias.as_ref().map_or_else(|| function.clone(), |alias| alias.name.to_string());
+    let args = args.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+    let value = match function.as_str() {
+        "generate_series" => format!("unnest(generate_series({args}))"),
+        "unnest" => format!("unnest({args})"),
+        _ => format!("{name}({args})"),
+    };
+    let sql = format!("SELECT * FROM (SELECT {value} AS {alias}) AS {alias}");
+    let mut statements = Parser::parse_sql(&Dialect, &sql).ok()?;
+    let Statement::Query(query) = statements.pop()? else {
+        return None;
+    };
+    let SetExpr::Select(select) = *query.body else {
+        return None;
+    };
+    select.from.into_iter().next().map(|item| item.relation)
+}
+
+/// `array(SELECT e FROM ... WHERE ... ORDER BY ...)` as `(SELECT array_agg(e ORDER BY ...) FROM ... WHERE ...)`.
+fn array_of(query: &Query) -> Option<Expr> {
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return None;
+    };
+    let [item] = select.projection.as_slice() else {
+        return None;
+    };
+    let element = match item {
+        SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => expr.to_string(),
+        _ => return None,
+    };
+    let order = match &query.order_by {
+        Some(order_by) => {
+            let OrderByKind::Expressions(exprs) = &order_by.kind;
+            let keys: Vec<String> = exprs
+                .iter()
+                .map(|key| match &key.expr {
+                    // `ORDER BY 1` is the only column.
+                    Expr::Value(value) if matches!(value.value, SqlValue::Number(..)) => {
+                        format!("{element}{}", key.options)
+                    }
+                    _ => key.to_string(),
+                })
+                .collect();
+            format!(" ORDER BY {}", keys.join(", "))
+        }
+        None => String::new(),
+    };
+    let from = select.from.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+    let filter =
+        select.selection.as_ref().map_or_else(String::new, |cond| format!(" WHERE {cond}"));
+    parsed(&format!("(SELECT array_agg({element}{order}) FROM {from}{filter})"))
+}
+
+/// The list columns of the catalogue, which the tools compare with a list written as text.
+const LIST_COLUMNS: [&str; 6] = ["conkey", "confkey", "datacl", "polroles", "prattrs", "stxkind"];
+
+/// Whether `expr` is one of the catalogue's list columns: a text such as `'{0}'` beside it is a list.
+fn is_list_column(expr: &Expr) -> bool {
+    let name = match expr {
+        Expr::Identifier(ident) => &ident.value,
+        Expr::CompoundIdentifier(parts) => match parts.last() {
+            Some(ident) => &ident.value,
+            None => return false,
+        },
+        _ => return false,
+    };
+    LIST_COLUMNS.contains(&name.to_ascii_lowercase().as_str())
+}
+
+/// A text that writes a list in the protocol's form (`'{0}'`, `'{a,b}'`) as the list itself.
+fn list_literal(expr: &Expr) -> Option<String> {
+    let Expr::Value(value) = expr else { return None };
+    let SqlValue::SingleQuotedString(text) = &value.value else { return None };
+    let inner = text.strip_prefix('{')?.strip_suffix('}')?;
+    let elements: Vec<&str> = if inner.trim().is_empty() {
+        Vec::new()
+    } else {
+        inner.split(',').map(str::trim).collect()
+    };
+    let numbers = elements.iter().all(|e| e.parse::<i64>().is_ok());
+    let written: Vec<String> = elements
+        .iter()
+        .map(|e| if numbers { (*e).to_owned() } else { format!("'{}'", e.replace('\'', "''")) })
+        .collect();
+    Some(format!("make_array({})", written.join(", ")))
 }
 
 /// Whether `inner` names a relation by a column or a number, so that `::regclass` gives its name.
@@ -101,10 +445,16 @@ fn by_number(inner: &Expr) -> bool {
     }
 }
 
-/// The cast of `inner` to `data_type`, when the type is one of the catalogue's.
+/// Whether `inner` is a column.
+fn is_column(inner: &Expr) -> bool {
+    matches!(inner, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
+}
+
+/// The cast of `inner` to `data_type`, when the type is one of the catalogue's or the cast is a column's to text.
 fn cast(inner: &Expr, data_type: &SqlType) -> Option<Expr> {
     let (name, qualified) = match data_type {
         SqlType::Array(_) => return Some(inner.clone()),
+        SqlType::Text if is_column(inner) => return parsed(&format!("pg_text({inner})")),
         SqlType::Regclass => ("regclass".to_owned(), false),
         SqlType::Char(_) => ("char".to_owned(), false),
         SqlType::Custom(name, _) => (last_part(name)?, name.0.len() > 1),
@@ -117,6 +467,7 @@ fn cast(inner: &Expr, data_type: &SqlType) -> Option<Expr> {
         "regnamespace" => parsed(&format!("regnamespace_name({inner})")),
         "oid" | "regproc" | "xid" => parsed(&format!("CAST({inner} AS BIGINT)")),
         "name" | "char" | "bpchar" => parsed(&format!("CAST({inner} AS TEXT)")),
+        "text" if qualified && is_column(inner) => parsed(&format!("pg_text({inner})")),
         "text" | "int2" | "int4" | "int8" | "bool" | "float8" | "numeric" if qualified => {
             let unqualified = match name.as_str() {
                 "text" => "TEXT",
@@ -147,8 +498,28 @@ fn call(written: &ObjectName, name: &str, args: &[FunctionArg]) -> Option<Expr> 
         ) => with(&texts[1..]),
         ("pg_get_expr", 3) => with(&texts[..2]),
         ("pg_get_constraintdef", 2) | ("pg_get_indexdef", 3) => with(&texts[..1]),
+        // The lists of the node start at 1; an empty list has no bounds.
+        ("array_lower", 2) => {
+            parsed(&format!("CASE WHEN array_length({0}, 1) > 0 THEN 1 END", texts[0]))
+        }
+        ("array_upper", 2) => parsed(&format!(
+            "CASE WHEN array_length({0}, 1) > 0 THEN CAST(array_length({0}, 1) AS BIGINT) END",
+            texts[0]
+        )),
+        ("_pg_expandarray", 1) if names_information_schema(written) => {
+            parsed(&format!("unnest(pg_expandarray({}))", texts[0]))
+        }
         ("format", n) if n >= 1 => format_call(args),
         _ => None,
+    }
+}
+
+/// Whether `name` is written alone or under `information_schema`.
+fn names_information_schema(name: &ObjectName) -> bool {
+    match name.0.len() {
+        1 => true,
+        2 => last_part(&ObjectName(vec![name.0[0].clone()])).as_deref() == Some(INFORMATION_SCHEMA),
+        _ => false,
     }
 }
 
@@ -208,19 +579,30 @@ mod tests {
         statement.to_string()
     }
 
+    /// The statement `sql` as the parser writes it back, to compare with what a rewrite gives.
+    fn written(sql: &str) -> String {
+        Parser::parse_sql(&Dialect, sql).unwrap().remove(0).to_string()
+    }
+
     #[test]
     fn a_qualified_operator_and_a_collation_are_the_plain_operator() {
         let sql = "SELECT 1 FROM t WHERE c.relname OPERATOR(pg_catalog.~) '^(orders)$' COLLATE pg_catalog.default";
-        assert_eq!(normalized(sql), "SELECT 1 FROM t WHERE c.relname ~ '^(orders)$'");
+        assert_eq!(normalized(sql), written("SELECT 1 FROM t WHERE c.relname ~ '^(orders)$'"));
     }
 
     #[test]
     fn regclass_of_a_column_is_a_name_and_of_a_text_an_identifier() {
-        assert_eq!(normalized("SELECT c.oid::pg_catalog.regclass"), "SELECT regclass_name(c.oid)");
-        assert_eq!(normalized("SELECT 'pg_class'::regclass"), "SELECT to_regclass('pg_class')");
+        assert_eq!(
+            normalized("SELECT c.oid::pg_catalog.regclass"),
+            written("SELECT regclass_name(c.oid)")
+        );
+        assert_eq!(
+            normalized("SELECT 'pg_class'::regclass"),
+            written("SELECT to_regclass('pg_class')")
+        );
         assert_eq!(
             normalized("SELECT c.oid::pg_catalog.regclass::pg_catalog.text"),
-            "SELECT CAST(regclass_name(c.oid) AS TEXT)"
+            written("SELECT CAST(regclass_name(c.oid) AS TEXT)")
         );
     }
 
@@ -228,7 +610,7 @@ mod tests {
     fn the_privilege_functions_ask_for_the_sessions_user() {
         assert_eq!(
             normalized("SELECT pg_catalog.has_table_privilege(current_user, 't', 'delete')"),
-            "SELECT pg_catalog.has_table_privilege('t', 'delete')"
+            written("SELECT pg_catalog.has_table_privilege('t', 'delete')")
         );
     }
 
@@ -236,13 +618,90 @@ mod tests {
     fn format_is_the_concatenation_it_gives() {
         assert_eq!(
             normalized("SELECT FORMAT('\"%s\".\"%s\"', a, b)"),
-            "SELECT ('\"' || COALESCE(CAST(a AS TEXT), '') || '\".\"' || COALESCE(CAST(b AS TEXT), '') || '\"')"
+            written(
+                "SELECT ('\"' || COALESCE(CAST(a AS TEXT), '') || '\".\"' || COALESCE(CAST(b AS TEXT), '') || '\"')"
+            )
         );
     }
 
     #[test]
     fn an_array_cast_is_dropped_and_user_is_the_sessions_user() {
-        assert_eq!(normalized("SELECT array[$1]::text[]"), "SELECT ARRAY[$1]");
-        assert_eq!(normalized("SELECT user"), "SELECT current_user");
+        assert_eq!(normalized("SELECT array[$1]::text[]"), written("SELECT ARRAY[$1]"));
+        assert_eq!(normalized("SELECT user"), written("SELECT current_user"));
+    }
+
+    #[test]
+    fn a_function_in_from_is_a_derived_table() {
+        assert_eq!(
+            normalized(
+                "SELECT s[i] FROM generate_series(1, 2) AS i, string_to_array('a,b', ',') s"
+            ),
+            written(
+                "SELECT s[i] FROM (SELECT unnest(generate_series(1, 2)) AS i) AS i, \
+                 (SELECT string_to_array('a,b', ',') AS s) AS s"
+            )
+        );
+    }
+
+    #[test]
+    fn a_set_that_reads_no_table_is_a_scalar_list_and_a_sort_by_it_a_hidden_column() {
+        assert_eq!(
+            normalized(
+                "SELECT 1 FROM t WHERE CASE WHEN x IN (SELECT trim(s[i]) FROM generate_series(1, 2) AS i, \
+                 string_to_array('a,b', ',') s) THEN true END"
+            ),
+            written(
+                "SELECT 1 FROM t WHERE CASE WHEN array_has((SELECT array_agg(trim(s[i])) FROM \
+                 (SELECT unnest(generate_series(1, 2)) AS i) AS i, \
+                 (SELECT string_to_array('a,b', ',') AS s) AS s), x) THEN true END"
+            )
+        );
+        assert_eq!(
+            normalized("SELECT a AS \"table\" FROM t ORDER BY (SELECT 1) DESC, 1"),
+            written(
+                "SELECT \"table\" FROM (SELECT a AS \"table\", (SELECT 1) AS __sort1 FROM t) AS __sorted \
+                 ORDER BY __sort1 DESC, \"table\""
+            )
+        );
+    }
+
+    #[test]
+    fn a_subquery_over_a_table_without_rows_is_null() {
+        assert_eq!(
+            normalized(
+                "SELECT a.attname, (SELECT d.adbin FROM pg_catalog.pg_attrdef d WHERE d.adrelid = a.attrelid) FROM pg_attribute a"
+            ),
+            written("SELECT a.attname, CAST(NULL AS TEXT) FROM pg_attribute a")
+        );
+        assert_eq!(
+            normalized(
+                "SELECT p.polname, array(SELECT rolname FROM pg_roles WHERE oid = ANY(p.polroles)) FROM pg_policy p"
+            ),
+            written("SELECT p.polname, CAST(NULL AS TEXT) FROM pg_policy p")
+        );
+    }
+
+    #[test]
+    fn the_other_forms_become_the_nodes_functions() {
+        assert_eq!(
+            normalized("SELECT address #>> ARRAY['city'], CAST(address AS TEXT) FROM orders"),
+            written("SELECT json_path_text(address, ARRAY['city']), pg_text(address) FROM orders")
+        );
+        assert_eq!(
+            normalized("SELECT 1 FROM pg_policy p WHERE p.polroles = '{0}'"),
+            written("SELECT 1 FROM pg_policy p WHERE p.polroles = make_array(0)")
+        );
+        assert_eq!(
+            normalized(
+                "SELECT (information_schema._pg_expandarray(c.conkey)).n FROM pg_constraint c"
+            ),
+            written("SELECT (unnest(pg_expandarray(c.conkey))).n FROM pg_constraint c")
+        );
+        assert_eq!(
+            normalized("SELECT array(SELECT rolname FROM pg_roles WHERE oid = 10 ORDER BY 1)"),
+            written(
+                "SELECT (SELECT array_agg(rolname ORDER BY rolname) FROM pg_roles WHERE oid = 10)"
+            )
+        );
     }
 }

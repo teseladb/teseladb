@@ -42,6 +42,26 @@ const BTREE_OID: i64 = 403;
 /// The collation every text column has.
 const DEFAULT_COLLATION_OID: i64 = 100;
 
+/// The tables of the catalogue a node never has rows in: no defaults, comments, enumerations, ranges, collations
+/// other than the bytes' order, extensions, inheritance, policies, statistics objects, publications or
+/// materialized views. A statement that reads one of them in its `FROM` has no rows, so the syntax rewrite may drop
+/// what such a statement would only compute per row ([`super::syntax`]).
+pub const ALWAYS_EMPTY: [&str; 13] = [
+    "pg_attrdef",
+    "pg_collation",
+    "pg_description",
+    "pg_enum",
+    "pg_extension",
+    "pg_inherits",
+    "pg_matviews",
+    "pg_policy",
+    "pg_publication",
+    "pg_publication_namespace",
+    "pg_publication_rel",
+    "pg_range",
+    "pg_statistic_ext",
+];
+
 /// The functions of the introspection, as `pg_proc` lists them, with the type each gives.
 const FUNCTIONS: [(&str, i64); 14] = [
     ("version", 25),
@@ -306,8 +326,6 @@ pub(super) fn tables(visible: &Visible, vars: &Vars) -> Vec<CatalogTable> {
         vec![HEAP_OID.into(), "heap".into(), "t".into()],
         vec![BTREE_OID.into(), "btree".into(), "i".into()],
     ];
-    let collations =
-        vec![vec![DEFAULT_COLLATION_OID.into(), "default".into(), PG_CATALOG_OID.into()]];
     let table = |table: &str, columns: &[(&str, Kind)], rows: &[Vec<Cell>]| CatalogTable {
         name: TableName::new(PG_CATALOG, table),
         rows: batch(columns, rows),
@@ -330,7 +348,9 @@ pub(super) fn tables(visible: &Visible, vars: &Vars) -> Vec<CatalogTable> {
         table("pg_enum", &ENUM, &[]),
         table("pg_proc", &PROC, &procs),
         table("pg_am", &AM, &am),
-        table("pg_collation", &COLLATION, &collations),
+        // The text columns name the default collation (attcollation = typcollation), which has no row: psql's
+        // `\d` asks for a collation only where they differ.
+        table("pg_collation", &COLLATION, &[]),
         table("pg_extension", &EXTENSION, &[]),
         table("pg_inherits", &INHERITS, &[]),
         table("pg_policy", &POLICY, &[]),

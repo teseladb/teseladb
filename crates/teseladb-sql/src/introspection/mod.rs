@@ -12,6 +12,7 @@ mod pg_catalog;
 pub mod pg_types;
 pub mod syntax;
 pub mod table;
+pub mod values;
 
 use std::rc::Rc;
 

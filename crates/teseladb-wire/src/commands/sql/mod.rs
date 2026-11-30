@@ -599,7 +599,9 @@ fn prepare<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<SqlJob, CommandE
     // The tables of the introspection are computed from what the user can list, not read or authorized as
     // collections; the tools of the BI protocol name those of its catalogue without their schema.
     let mut names = Vec::with_capacity(named.len());
-    let mut catalogue = false;
+    // A statement without tables (`SELECT current_setting(...)`, `SELECT version()`, `SELECT current_schema()`)
+    // may call the catalogue's functions, which the tools send on their own.
+    let mut catalogue = named.is_empty();
     for name in named {
         let unqualified_catalogue = name.database == ctx.db
             && name.collection.starts_with("pg_")
