@@ -46,7 +46,7 @@ Outside those crates the SQL touches:
   `sql_dist.rs` is the coordinator, `sql_fragments.rs` and `sql_host.rs` the leaf fragments, `sql_stage.rs` the keyed
   stages, `sql_exchange.rs` the exchange over the port between nodes and `sql_filters.rs` the dynamic filters. The
   cold tier is `archive_job.rs`, `archive_cleanup.rs`, `archive_keys.rs`, `archive_reads.rs`, `archive_metrics.rs`,
-  `objstore_io.rs` and `backend/released.rs`; non-voting nodes are `node_voting.rs`; the version gates are
+  `objstore_io.rs`, `backend/released.rs` and `sql_released.rs` (SQL fragments over released windows); non-voting nodes are `node_voting.rs`; the version gates are
   `node_versions.rs`.
 - `teseladb-io`: the SQL frames between nodes (`src/peer/sql.rs`) and the protocol versions (`src/peer.rs`).
 - `teseladb-keys` (`columns.rs`) and `teseladb-lsm` (`sst/columns.rs`, `sst/zone.rs`, `config.rs`): the column blocks
@@ -271,9 +271,16 @@ decides piece by piece in `sql_host.rs` (`counted_piece`, `bounded_piece`) and s
 coordinator's final half merges the states either way, so the result is the scan's. The bounds of the column blocks
 are one of the column pieces gated by the measured set (see [Versions and gates](#versions-and-gates)).
 
-`statistics::archive_statistics` and `teseladb-sql/src/archive/bounds.rs` answer the row groups of archived files the
-same way from their exact statistics; they are tested in `teseladb-sql/tests/archive_statistics.rs` and
-`archive_bounds.rs` and are not yet called from the node's fragment path.
+Over a collection with released windows the range's counts and block bounds decline, so the local part of a fragment
+is read, and the archived part answers from the files (T240): a fragment whose shape is a count, or only `min` and
+`max`, answers each row group of the files it takes whole from the group's exact statistics
+(`statistics::archive_statistics`, `teseladb-sql/src/archive/bounds.rs`). In that mode `ArchiveScan` gives, for each
+row group it answers, a batch that stands for it under the fragment's partial aggregate (its row count without
+columns for a count; two rows, the least and the greatest, for `min` and `max`), so the fragment's operators and the
+coordinator's merge do not change. The coordinator allows it where `statistics_allowed` holds with the collection's
+counts left aside and no transaction this node answered has unresolved intents over the span
+(`ServerBackend::archive_statistics_stand` in `backend/stats.rs`). `sql_released::archive_row_groups()` counts the row
+groups read, answered and pruned.
 
 ## Dynamic filters
 
@@ -309,19 +316,34 @@ The cold tier moves a collection's old documents, by a date field, to Parquet fi
 - The range. `teseladb-range/src/archive.rs` holds the cut and the released spans. From `Freeze` a write below the
   cut is refused at every replica; after `Release` the range hides its local copies of the window, and the
   compaction drops them. The protocol is modelled in `spec/tla/ArchiveRelease.tla`.
-- Reads. A read of a collection with released entries, from MQL or SQL alike, goes through
-  `teseladb-wire/src/archive_reads.rs` (wired in `teseladb-server/src/backend/released.rs`): local documents the files
-  hold are hidden and the files' rows of the read's keys are merged in, in key order. A read at a mark takes only the
-  entries released at or below it. `teseladb-server/src/archive_reads.rs` fetches the files from the store, checks
-  them, and keeps their rows up to 256 MiB; a store that does not answer fails the read with `HostUnreachable`.
+- MQL reads. A read of a collection with released entries goes through `teseladb-wire/src/archive_reads.rs` (wired
+  in `teseladb-server/src/backend/released.rs`): local documents the files hold are hidden and the files' rows of the
+  read's keys are merged in, in key order. A read at a mark takes only the entries whose rows were read at or below it
+  (`Released::visible`). `teseladb-server/src/archive_reads.rs` fetches whole files from the store, checks them, and
+  keeps their rows up to 256 MiB; a store that does not answer fails the read with `HostUnreachable`.
+- SQL reads. The coordinator marks the table of a collection with released entries (`TablePlace.archive` in
+  `sql_dist.rs`), which sets `FragmentSpec.archive` on each of its leaves; `EXPLAIN` shows an archive line on those
+  leaves (`Runner::archived`, `teseladb-sql/src/explain.rs`). The backend's `scan_columns` declines for such a
+  collection, since its column blocks still hold the local copies of released documents and none of the files' rows,
+  so a statement that runs whole on one shard reads through the MQL union above. A leaf fragment with `archive`
+  (`teseladb-server/src/sql_released.rs`, called from `sql_host.rs`) reads the piece's local side, with the copies
+  the visible files hold hidden and the keys it gave noted, then an `ArchiveScan` (`teseladb-sql/src/archive/scan.rs`)
+  of the entries the statement's mark takes, as the MQL reads choose them, clipped to the piece. The scan asks for
+  byte ranges of the objects (`ArchiveFiles::range`) and prunes row groups by their statistics and by the read's keys,
+  then by Bloom filters and the page index, under the fragment's dynamic prefilter; it skips the keys the local side
+  gave. `ReleasedUnion` (`teseladb-sql/src/archive/union.rs`) gives the local side, then the files, a key in both once.
+  The dynamic filters run again over the union. A sealed object (encryption at rest or the cluster's archive keys),
+  or a node whose store seals, is not read by ranges: that fragment reads the range through the backend's MQL union
+  instead.
 - The store. `teseladb-server/src/objstore_io.rs` runs the operations of `teseladb-objstore` over the node's
   outgoing connections with TLS, or on a folder for `file://`. Credentials come from the environment, the instance
   profile or the temporary credentials service, and never reach a log, an error or a metric.
 
-`teseladb-sql/src/archive/` also holds the pieces of a pruning read of the files, by the manifest's bounds
-(`prune.rs`), row-group statistics, Bloom filters and page index (`scan.rs`, `files_to_read` in `mod.rs`), as an
-operator that asks for byte ranges (`IoRequest::ArchiveRead`). The simulator's `sql-archive` workload uses
-`files_to_read`; the node's read path above reads whole files and does not call these yet.
+The test of a filter against a least and a greatest value is `teseladb-sql/src/archive/prune.rs`; `ArchiveScan` applies
+it to the statistics of each row group and page. `files_to_read` (`teseladb-sql/src/archive/mod.rs`) chooses a read's
+files for the simulator's `sql-archive` workload; the node chooses them with `Released::visible`.
+`teseladb-server/tests/sql_archive_reads.rs` compares SQL over released windows with the MQL reads, on one node and on
+three node processes.
 
 ## Ports
 
@@ -487,10 +509,10 @@ repository say where.
 | 061 | Archive job | `teseladb-sql/src/archive/job.rs`, `file.rs`; `teseladb-server/src/archive_job.rs` |
 | 062 | Parquet format | `teseladb-parquet/` |
 | 063 | Object store | `teseladb-objstore/`, `teseladb-server/src/objstore_io.rs`, `archive_reads.rs` |
-| 064 | Reads of a copy and of released windows | `teseladb-wire/src/archive_reads.rs`, `teseladb-server/src/backend/released.rs`, `teseladb-sql/src/archive/mod.rs` |
+| 064 | Reads of a copy and of released windows | MQL: `teseladb-wire/src/archive_reads.rs`, `teseladb-server/src/backend/released.rs`, `archive_reads.rs`; SQL: `teseladb-server/src/sql_released.rs`, `sql_host.rs`, `sql_dist.rs` (`FragmentSpec.archive`), `teseladb-sql/src/archive/scan.rs`, `union.rs` |
 | 065 | Freeze, release and compaction | `teseladb-range/src/archive.rs`, `command.rs`, `sm.rs`; `teseladb-lsm/src/compaction.rs`; `teseladb-server/src/archive_cleanup.rs` |
 | 066 | Archive encryption and keys | `teseladb-meta/src/archive_keys.rs`, `teseladb-server/src/archive_keys.rs`, `teseladb-parquet/src/crypt.rs` |
-| 067 | Pruning by manifest bounds, row groups, Bloom filters and pages | `teseladb-sql/src/archive/prune.rs`, `scan.rs`, `teseladb-parquet/src/reader.rs` (library pieces; see [Archive reads](#archive-reads)) |
+| 067 | Pruning by row groups, Bloom filters and pages in the SQL reads; statistics answers of row groups (T240) | `teseladb-sql/src/archive/scan.rs`, `prune.rs`, `bounds.rs`, `teseladb-parquet/src/reader.rs`, `teseladb-sqlexec/src/statistics.rs`, `teseladb-server/src/sql_released.rs`; the node does not rule out whole files by the manifest's bounds (see [Archive reads](#archive-reads)) |
 | 068 | Objects deleted with their collection | `teseladb-meta/src/archive.rs`, `catalog.rs`, `teseladb-server/src/archive_job.rs` |
 | 069 | BI protocol as a state machine | `teseladb-sqlwire/src/` |
 | 070 | BI port | `teseladb-server/src/sql/listener.rs`, `cli.rs`, `node_ports.rs` |

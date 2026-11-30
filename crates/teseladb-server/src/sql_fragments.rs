@@ -16,9 +16,11 @@
 //!   range and keeps its pieces; when the leader of a range changes, its node falls or the fragment fails with a
 //!   retryable error, it ends the old attempt and opens the next on the new leader, at the same mark and with the
 //!   same pieces, so the receivers (which take each chunk once, from the attempt that completes it first) see no row
-//!   twice and lose none. After [`MAX_ATTEMPTS`] attempts, or when a node that runs a stage other than a leaf
-//!   falls, the statement ends with a `RetryableError`. `killOp` and the deadline end every fragment with
-//!   `SqlEnd`.
+//!   twice and lose none. After [`MAX_ATTEMPTS`] attempts the statement ends with a `RetryableError`. When a node
+//!   that runs a partition of a keyed stage falls, the coordinator (`sql_dist`) opens the whole keyed cut again on
+//!   the partitions left, if none of the cut's rows reached it yet and the cut was opened fewer than
+//!   [`MAX_ATTEMPTS`] times; otherwise the statement ends with a `RetryableError`. `killOp` and the deadline end
+//!   every fragment with `SqlEnd`.
 //!
 //! The seam with the node is [`FragmentHost`]; with the command path, [`Coordination`] (see `lanes/B5-frag.md`).
 
