@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::{Mem, field};
+use common::{Mem, doc, field};
 use teseladb_bson::{Document, Value};
 use teseladb_columns::array::{Array, AsArray, RecordBatch};
 use teseladb_columns::datatypes::{DataType, IntervalUnit, TimeUnit};
@@ -113,8 +113,9 @@ fn every_type_of_the_planner_goes_as_its_arrow_type_with_the_unique_names() {
 fn the_rows_of_a_long_result_come_a_batch_per_ask_after_the_schema() {
     let mut m = streaming();
     m.sql_stream_rows = Some(2);
-    let docs: Vec<Value> =
-        (1..=5).map(|i| Value::Document(Document::new().with("_id", i).with("v", i))).collect();
+    let docs: Vec<Value> = (1..=5)
+        .map(|i: i32| Value::Document(doc(&[("_id", Value::from(i)), ("v", Value::from(i))])))
+        .collect();
     let r =
         m.run("shop", Document::new().with("insert", "t").with("documents", Value::Array(docs)));
     assert_eq!(field(&r, "ok"), &Value::Double(1.0), "{r:?}");
