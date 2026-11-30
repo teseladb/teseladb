@@ -40,6 +40,10 @@ impl ServerBackend {
     /// `span` this node leads, when it holds them exactly ([`ServerBackend::counts_stand_for_documents`] and
     /// [`teseladb_range::view::RangeView::count_at`]); `docs` is the span of the collection's document keys. `None`:
     /// the fragment reads the span.
+    #[expect(
+        clippy::type_complexity,
+        reason = "the fragment's span and the collection's document span, read together"
+    )]
     pub(crate) fn range_count_at(
         &mut self,
         coll: (u32, u32),

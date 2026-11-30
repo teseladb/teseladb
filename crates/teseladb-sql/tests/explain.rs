@@ -62,7 +62,7 @@ fn a_count_without_a_filter_shows_that_its_fragments_answer_from_the_counts_of_t
         .expect("a leaf stage");
     assert_eq!(leaf.get("statistics"), Some(&Value::String("count".into())));
     // A filter: the fragments read their rows.
-    let (logical, physical) = (logical(), physical());
+    let (logical, physical) = (crate::logical(), crate::physical());
     assert!(!explain_text(&logical, &physical, None).contains(line));
     let doc = explain_document(&logical, &physical, None);
     assert!(array(&doc, "stages").iter().all(|stage| document(stage).get("statistics").is_none()));

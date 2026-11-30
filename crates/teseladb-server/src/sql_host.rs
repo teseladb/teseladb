@@ -505,6 +505,10 @@ fn plan_away(
 }
 
 /// The collection of `spec` and the keys of its documents, from this node's catalogue.
+#[expect(
+    clippy::type_complexity,
+    reason = "the collection's ids and its document span, used together once"
+)]
 fn documents_of(
     backend: &mut ServerBackend,
     spec: &FragmentSpec,
