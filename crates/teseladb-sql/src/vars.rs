@@ -168,7 +168,7 @@ const PROTOCOL_SETTINGS: [(&str, &str); 11] = [
     ("server_encoding", "UTF8"),
     ("client_encoding", "UTF8"),
     ("datestyle", "ISO, YMD"),
-    ("intervalstyle", "postgres"),
+    ("intervalstyle", teseladb_names::SQL_WIRE_INTERVAL_STYLE),
     ("integer_datetimes", "on"),
     ("standard_conforming_strings", "on"),
     ("application_name", ""),

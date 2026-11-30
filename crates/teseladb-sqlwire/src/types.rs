@@ -254,8 +254,9 @@ fn timestamp_text(micros: i64, ctx: Context) -> String {
     out
 }
 
-/// One part of an interval as the protocol writes it (`IntervalStyle` `postgres`): `2 mons`, `-1 years`, and `+3 days`
-/// after a negative part; nothing for zero.
+/// One part of an interval as the protocol writes it (the `IntervalStyle` of
+/// `teseladb_names::SQL_WIRE_INTERVAL_STYLE`): `2 mons`, `-1 years`, and `+3 days` after a negative part; nothing
+/// for zero.
 fn interval_part(
     out: &mut String,
     value: i64,

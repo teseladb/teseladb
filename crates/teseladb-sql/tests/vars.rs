@@ -119,7 +119,7 @@ fn show_gives_what_the_protocol_reports_before_any_set() {
         ("client_encoding", "UTF8"),
         ("server_encoding", "UTF8"),
         ("DateStyle", "ISO, YMD"),
-        ("IntervalStyle", "postgres"),
+        ("IntervalStyle", teseladb_names::SQL_WIRE_INTERVAL_STYLE),
         ("server_version", teseladb_names::sql_wire_types::ANNOUNCED_SERVER_VERSION),
         ("transaction_read_only", "on"),
         ("max_identifier_length", "63"),
