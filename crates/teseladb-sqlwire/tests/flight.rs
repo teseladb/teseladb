@@ -261,6 +261,39 @@ fn the_commands_of_keys_and_types_are_read_as_they_are_written() {
     }
 }
 
+/// The drivers list the node's types (`getTypeInfo`): each with Flight SQL's 19 columns, sorted by data type, and
+/// those of one data type when it is asked for.
+#[test]
+fn the_types_of_the_node_are_listed_by_data_type() {
+    let (mut service, mut engine) = (FlightService::default(), Engine::default());
+    let all = Command::GetXdbcTypeInfo { data_type: None };
+    let info = info_of(&mut service, &mut engine, &all).expect("types");
+    assert_eq!(schema_of_message(&info.schema).expect("schema").fields.len(), 19);
+    let (_, got) = fetch(&mut service, &mut engine, &info);
+    let codes = got[0]
+        .column(1)
+        .as_any()
+        .downcast_ref::<teseladb_columns::array::Int32Array>()
+        .expect("int32")
+        .values()
+        .to_vec();
+    let mut sorted = codes.clone();
+    sorted.sort_unstable();
+    assert_eq!(codes, sorted);
+    let names = got[0].column(0).as_any().downcast_ref::<StringArray>().expect("text");
+    let names: Vec<&str> = (0..names.len()).map(|i| names.value(i)).collect();
+    for name in ["BIGINT", "VARCHAR", "TIMESTAMP", "DECIMAL", "BOOLEAN"] {
+        assert!(names.contains(&name), "{name} in {names:?}");
+    }
+    let bigint = Command::GetXdbcTypeInfo { data_type: Some(-5) };
+    let info = info_of(&mut service, &mut engine, &bigint).expect("types");
+    let (_, got) = fetch(&mut service, &mut engine, &info);
+    assert_eq!(got[0].num_rows(), 1);
+    let none = Command::GetXdbcTypeInfo { data_type: Some(1_000) };
+    let info = info_of(&mut service, &mut engine, &none).expect("types");
+    assert_eq!(fetch(&mut service, &mut engine, &info).1[0].num_rows(), 0);
+}
+
 /// Every collection is keyed by `_id` (`_id_`), named exactly, not by pattern; a view has no key and the node
 /// declares no foreign key, so the commands of foreign keys answer no row with Flight SQL's schema.
 #[test]
