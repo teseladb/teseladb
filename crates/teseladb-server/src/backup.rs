@@ -512,11 +512,25 @@ pub fn run_op(a: &NodeAdmin, op: Op) -> Answer {
                 Group0Command::RestoreCatalog { catalog, .. }
                     if teseladb_meta::group0::restores_archive(catalog)
             );
+            let before = crate::backend::parameters_of(&settings(a)?);
+            let events = restore_audit(&cmd, &before, &kept);
             // The only `InvalidOptions` a restore gets is the archive's (Group 0's `restore`).
             a.group0(cmd).map_err(|e| match archive && e.message.contains("InvalidOptions") {
                 true => AdminError::bad(format!("{RESTORE_NEEDS_ARCHIVE_URL} ({})", e.message)),
                 false => e,
             })?;
+            // Written now, under the audit filter of before the restore: an `auditConfig` it set
+            // applies later (each node's refresh), so it cannot hide the restore itself.
+            let shared: &teseladb_wire::commands::Shared = &a.handle.sessions;
+            for (atype, param) in events {
+                teseladb_wire::commands::audit::record_system(
+                    shared,
+                    [0; 16],
+                    crate::clock::wall_ms(),
+                    atype,
+                    param,
+                );
+            }
             let kept = kept.into_iter().map(Value::String).collect();
             Ok(Document::new().with("ok", 1.0).with(KEPT_PARAMETERS, Value::Array(kept)))
         }
@@ -540,6 +554,60 @@ fn keep_security_parameters(cmd: &mut Group0Command, restore_them: bool) -> Vec<
         }
     }
     kept
+}
+
+/// What a restore writes to the node's audit log (025 lane R47), as the commands it stands for
+/// write it: an `applicationMessage` that says what the restore replaced (collections, tenants,
+/// users, roles and API keys) and which parameters it set and which it kept, then, for each
+/// cluster parameter it sets, `setClusterParameter` with the cluster's value before (`before`,
+/// by name) and the backup's, as `setClusterParameter` writes them.
+fn restore_audit(
+    cmd: &Group0Command,
+    before: &std::collections::BTreeMap<String, Vec<u8>>,
+    kept: &[String],
+) -> Vec<(teseladb_auth::audit::AuditType, Document)> {
+    use teseladb_auth::audit::AuditType;
+    let Group0Command::RestoreCatalog { catalog, security, .. } = cmd else { return Vec::new() };
+    let prefix = teseladb_meta::command::CLUSTER_PARAMETER_PREFIX;
+    let set: std::collections::BTreeMap<String, Vec<u8>> = security
+        .iter()
+        .flat_map(|s| s.parameters.iter())
+        .filter_map(|(k, v)| {
+            let name = std::str::from_utf8(k.strip_prefix(prefix)?).ok()?;
+            Some((name.to_owned(), v.clone()))
+        })
+        .collect();
+    let names: Vec<&str> = set.keys().map(String::as_str).collect();
+    let mut msg = format!(
+        "restore: a backup's catalog with {} collections installed",
+        catalog.collections.len()
+    );
+    if security.is_some() {
+        msg.push_str("; tenants, users, roles and API keys replaced by the backup's");
+    }
+    let _ = write!(msg, "; cluster parameters set: [{}]", names.join(", "));
+    let _ = write!(msg, "; kept: [{}]", kept.join(", "));
+    let mut events = vec![(AuditType::ApplicationMessage, Document::new().with("msg", msg))];
+    let mut after = before.clone();
+    after.extend(set.iter().map(|(k, v)| (k.clone(), v.clone())));
+    for name in names {
+        let p = Document::new()
+            .with("originalClusterServerParameter", shown_parameter(name, before))
+            .with("updatedClusterServerParameter", shown_parameter(name, &after));
+        events.push((AuditType::SetClusterParameter, p));
+    }
+    events
+}
+
+/// Cluster parameter `name` of `all` as `getClusterParameter` shows it, or as stored for the
+/// internal ones it does not show; `null` when it is not set.
+fn shown_parameter(name: &str, all: &std::collections::BTreeMap<String, Vec<u8>>) -> Value {
+    if let Some(d) = teseladb_wire::commands::parameters::shown_value(name, all) {
+        return Value::Document(d);
+    }
+    all.get(name)
+        .and_then(|b| RawDoc::from_bytes(b).ok())
+        .map_or(Value::Null, |r| Value::Document(Document::from(r)))
 }
 
 /// Whether restore `cmd` sets cluster parameter `name`.
@@ -1150,6 +1218,54 @@ mod tests {
         assert!(keep_security_parameters(&mut asked, true).is_empty());
         assert_eq!(names(&asked).len(), 3);
         assert!(carries_parameter(&asked, "auditConfig"));
+    }
+
+    /// 025 lane R47: a restore goes to the audit log with what it replaced, the parameters it set
+    /// with their values before and after, as `setClusterParameter` writes them, and those kept.
+    #[test]
+    fn a_restore_is_audited_with_the_parameters_it_changed() {
+        use teseladb_auth::audit::AuditType;
+        let history = timed(Document::new().with("seconds", 600_i64));
+        let rw = Document::new()
+            .with("defaultReadConcern", Document::new().with("level", "majority"))
+            .to_bytes()
+            .unwrap();
+        let bytes = catalog_with(&[
+            ("teselaHistoryRetention", history.clone()),
+            ("ReadWriteConcernDefaults", rw),
+        ]);
+        let cmd = restore_catalog(&bytes).unwrap();
+        let mut before = BTreeMap::new();
+        before.insert(
+            "teselaHistoryRetention".to_owned(),
+            timed(Document::new().with("seconds", 60_i64)),
+        );
+        let events = restore_audit(&cmd, &before, &["auditConfig".to_owned()]);
+        let types: Vec<AuditType> = events.iter().map(|(t, _)| *t).collect();
+        assert_eq!(
+            types,
+            vec![
+                AuditType::ApplicationMessage,
+                AuditType::SetClusterParameter,
+                AuditType::SetClusterParameter
+            ]
+        );
+        let Some(Value::String(msg)) = events[0].1.get("msg") else { panic!("{events:?}") };
+        assert!(msg.contains("users, roles and API keys replaced"), "{msg}");
+        assert!(msg.contains("set: [ReadWriteConcernDefaults, teselaHistoryRetention]"), "{msg}");
+        assert!(msg.contains("kept: [auditConfig]"), "{msg}");
+        let field = |i: usize, side: &str, f: &str| match events[i].1.get(side) {
+            Some(Value::Document(d)) => d.get(f).cloned(),
+            other => panic!("{other:?}"),
+        };
+        // Internal parameters as stored; none before.
+        assert_eq!(events[1].1.get("originalClusterServerParameter"), Some(&Value::Null));
+        assert!(field(1, "updatedClusterServerParameter", "defaultReadConcern").is_some());
+        // setClusterParameter's own form, with its _id.
+        let id = Some(Value::from("teselaHistoryRetention"));
+        assert_eq!(field(2, "originalClusterServerParameter", "_id"), id);
+        assert_eq!(field(2, "originalClusterServerParameter", "seconds"), Some(Value::Int64(60)));
+        assert_eq!(field(2, "updatedClusterServerParameter", "seconds"), Some(Value::Int64(600)));
     }
 
     #[test]
