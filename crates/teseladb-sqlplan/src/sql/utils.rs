@@ -355,8 +355,6 @@ pub(crate) fn value_to_string(value: &Value) -> Option<String> {
         | Value::NationalStringLiteral(_)
         | Value::SingleQuotedByteStringLiteral(_)
         | Value::DoubleQuotedByteStringLiteral(_)
-        | Value::TripleSingleQuotedString(_)
-        | Value::TripleDoubleQuotedString(_)
         | Value::SingleQuotedRawStringLiteral(_)
         | Value::DoubleQuotedRawStringLiteral(_)
         | Value::TripleSingleQuotedRawStringLiteral(_)

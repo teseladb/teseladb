@@ -46,10 +46,10 @@ pub use self::query::{
     NamedWindowDefinition, NamedWindowExpr, NonBlock, Offset, OffsetRows, OrderBy, OrderByExpr,
     OrderByKind, OrderByOptions, OrderBySort, PipeOperator, PivotValueSource, Query,
     RenameSelectItem, RepetitionQuantifier, ReplaceSelectElement, ReplaceSelectItem, RowsPerMatch,
-    Select, SelectFlavor, SelectInto, SelectItem, SelectItemQualifiedWildcardKind, SelectModifiers,
-    SetExpr, SetOperator, SetQuantifier, Setting, SymbolDefinition, TableAlias,
-    TableAliasColumnDef, TableFactor, TableFunctionArgs, TableSample, TableSampleBucket,
-    TableSampleKind, TableSampleMethod, TableSampleModifier, TableSampleQuantity, TableSampleSeed,
+    Select, SelectFlavor, SelectInto, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
+    SetOperator, SetQuantifier, Setting, SymbolDefinition, TableAlias, TableAliasColumnDef,
+    TableFactor, TableFunctionArgs, TableSample, TableSampleBucket, TableSampleKind,
+    TableSampleMethod, TableSampleModifier, TableSampleQuantity, TableSampleSeed,
     TableSampleSeedModifier, TableSampleUnit, TableWithJoins, Top, TopQuantity, Values,
     WildcardAdditionalOptions, With, WithFill, XmlNamespaceDefinition, XmlPassingArgument,
     XmlPassingClause, XmlTableColumn, XmlTableColumnOption,
@@ -243,7 +243,7 @@ impl Ident {
     where
         S: Into<String>,
     {
-        assert!(quote == '\'' || quote == '"' || quote == '`' || quote == '[');
+        assert!(quote == '\'' || quote == '"' || quote == '`');
         Ident { value: value.into(), quote_style: Some(quote), span: Span::empty() }
     }
 
@@ -260,7 +260,7 @@ impl Ident {
     where
         S: Into<String>,
     {
-        assert!(quote == '\'' || quote == '"' || quote == '`' || quote == '[');
+        assert!(quote == '\'' || quote == '"' || quote == '`');
         Ident { value: value.into(), quote_style: Some(quote), span }
     }
 }
@@ -278,7 +278,6 @@ impl fmt::Display for Ident {
                 let escaped = value::escape_quoted_string(&self.value, q);
                 write!(f, "{q}{escaped}{q}")
             }
-            Some('[') => write!(f, "[{}]", self.value),
             None => f.write_str(&self.value),
             _ => panic!("unexpected quote style"),
         }
@@ -1090,19 +1089,6 @@ pub enum Expr {
     /// Qualified wildcard, e.g. `alias.*` or `schema.table.*`.
     /// (Same caveats apply to `QualifiedWildcard` as to `Wildcard`.)
     QualifiedWildcard(ObjectName, AttachedToken),
-    /// Some dialects support an older syntax for outer joins where columns are
-    /// marked with the `(+)` operator in the WHERE clause, for example:
-    ///
-    /// ```sql
-    /// SELECT t1.c1, t2.c2 FROM t1, t2 WHERE t1.c1 = t2.c2 (+)
-    /// ```
-    ///
-    /// which is equivalent to
-    ///
-    /// ```sql
-    /// SELECT t1.c1, t2.c2 FROM t1 LEFT OUTER JOIN t2 ON t1.c1 = t2.c2
-    /// ```
-    OuterJoin(Box<Expr>),
     /// A reference to the prior level in a CONNECT BY clause.
     Prior(Box<Expr>),
     /// Checks membership of a value in a JSON array
@@ -1757,9 +1743,6 @@ impl fmt::Display for Expr {
                 }
 
                 Ok(())
-            }
-            Expr::OuterJoin(expr) => {
-                write!(f, "{expr} (+)")
             }
             Expr::Prior(expr) => write!(f, "PRIOR {expr}"),
 

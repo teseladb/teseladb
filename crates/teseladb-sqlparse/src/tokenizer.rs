@@ -44,12 +44,6 @@ pub enum Token {
     Char(char),
     /// Single quoted string: i.e: 'string'
     SingleQuotedString(String),
-    /// Double quoted string: i.e: "string"
-    DoubleQuotedString(String),
-    /// Triple single quoted strings: Example '''abc'''
-    TripleSingleQuotedString(String),
-    /// Triple double quoted strings: Example """abc"""
-    TripleDoubleQuotedString(String),
     /// Dollar quoted string: i.e: $$string$$ or $tag_name$string$tag_name$
     DollarQuotedString(DollarQuotedString),
     /// Byte string literal: i.e: b'string' or B'string'
@@ -216,9 +210,6 @@ impl fmt::Display for Token {
             Token::Number(n, l) => write!(f, "{}{long}", n, long = if *l { "L" } else { "" }),
             Token::Char(c) => write!(f, "{c}"),
             Token::SingleQuotedString(s) => write!(f, "'{s}'"),
-            Token::TripleSingleQuotedString(s) => write!(f, "'''{s}'''"),
-            Token::DoubleQuotedString(s) => write!(f, "\"{s}\""),
-            Token::TripleDoubleQuotedString(s) => write!(f, "\"\"\"{s}\"\"\""),
             Token::DollarQuotedString(s) => write!(f, "{s}"),
             Token::NationalStringLiteral(s) => write!(f, "N'{s}'"),
             Token::QuoteDelimitedStringLiteral(s) => s.fmt(f),
@@ -368,7 +359,7 @@ pub struct Word {
 impl fmt::Display for Word {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self.quote_style {
-            Some(s) if s == '"' || s == '[' || s == '`' => {
+            Some(s) if s == '"' || s == '`' => {
                 write!(f, "{}{}{}", s, self.value, Word::matching_end_quote(s))
             }
             None => f.write_str(&self.value),
@@ -381,7 +372,6 @@ impl Word {
     fn matching_end_quote(ch: char) -> char {
         match ch {
             '"' => '"', // ANSI and most dialects
-            '[' => ']', // MS SQL
             '`' => '`',
             _ => panic!("unexpected quoting style!"),
         }
@@ -1081,14 +1071,6 @@ impl<'a> Tokenizer<'a> {
 
                     Ok(Some(Token::SingleQuotedString(s)))
                 }
-                // double quoted string
-                '\"' if !self.dialect.is_delimited_identifier_start(ch)
-                    && !self.dialect.is_identifier_start(ch) =>
-                {
-                    let s = self.tokenize_single_quoted_string(chars, '"', false)?;
-
-                    Ok(Some(Token::DoubleQuotedString(s)))
-                }
                 // delimited (quoted) identifier
                 quote_start if self.dialect.is_delimited_identifier_start(ch) => {
                     let word = self.tokenize_quoted_identifier(quote_start, chars)?;
@@ -1222,10 +1204,8 @@ impl<'a> Tokenizer<'a> {
                 '%' => {
                     chars.next(); // advance past '%'
                     match chars.peek() {
+                        // `%` starts no identifier in the dialect.
                         Some(s) if s.is_whitespace() => Ok(Some(Token::Mod)),
-                        Some(sch) if self.dialect.is_identifier_start('%') => {
-                            self.tokenize_identifier_or_keyword([ch, *sch], chars)
-                        }
                         _ => self.start_binop(chars, "%", Token::Mod),
                     }
                 }
@@ -1375,9 +1355,8 @@ impl<'a> Tokenizer<'a> {
                             }
                         }
                         Some(' ') => Ok(Some(Token::Sharp)),
-                        Some(sch) if self.dialect.is_identifier_start('#') => {
-                            self.tokenize_identifier_or_keyword([ch, *sch], chars)
-                        }
+                        // `#` starts an identifier in the dialect.
+                        Some(sch) => self.tokenize_identifier_or_keyword([ch, *sch], chars),
                         _ => self.start_binop(chars, "#", Token::Sharp),
                     }
                 }
@@ -1390,7 +1369,8 @@ impl<'a> Tokenizer<'a> {
                             chars.next();
                             match chars.peek() {
                                 Some(' ') => Ok(Some(Token::AtAt)),
-                                Some(tch) if self.dialect.is_identifier_start('@') => {
+                                // `@` starts an identifier in the dialect.
+                                Some(tch) => {
                                     self.tokenize_identifier_or_keyword([ch, '@', *tch], chars)
                                 }
                                 _ => Ok(Some(Token::AtAt)),
@@ -1407,9 +1387,7 @@ impl<'a> Tokenizer<'a> {
                         Some('\'') => Ok(Some(Token::AtSign)),
                         Some('\"') => Ok(Some(Token::AtSign)),
                         Some('`') => Ok(Some(Token::AtSign)),
-                        Some(sch) if self.dialect.is_identifier_start('@') => {
-                            self.tokenize_identifier_or_keyword([ch, *sch], chars)
-                        }
+                        Some(sch) => self.tokenize_identifier_or_keyword([ch, *sch], chars),
                         _ => Ok(Some(Token::AtSign)),
                     }
                 }
@@ -1524,21 +1502,13 @@ impl<'a> Tokenizer<'a> {
                         Some(ch) => {
                             temp.push(ch);
 
-                            if temp.ends_with(&end_delimiter) {
-                                if let Some(temp) = temp.strip_suffix(&end_delimiter) {
-                                    s.push_str(temp);
-                                }
+                            if let Some(body) = temp.strip_suffix(&end_delimiter) {
+                                s.push_str(body);
                                 break;
                             }
                         }
+                        // Each character was looked at as it came: at the end, the delimiter is missing.
                         None => {
-                            if temp.ends_with(&end_delimiter) {
-                                if let Some(temp) = temp.strip_suffix(&end_delimiter) {
-                                    s.push_str(temp);
-                                }
-                                break;
-                            }
-
                             return self.tokenizer_error(
                                 chars.location(),
                                 "Unterminated dollar-quoted, expected $",
@@ -1665,10 +1635,8 @@ impl<'a> Tokenizer<'a> {
                 return Ok(Some(single_quote_token("".into())));
             }
             3 => {
-                let Some(num_quote_chars) = NonZeroU8::new(3) else {
-                    return self.tokenizer_error(error_loc, "invalid number of opening quotes");
-                };
-                (triple_quote_token, NumStringQuoteChars::Many(num_quote_chars))
+                const THREE: NonZeroU8 = NonZeroU8::new(3).unwrap();
+                (triple_quote_token, NumStringQuoteChars::Many(THREE))
             }
             _ => {
                 return self.tokenizer_error(error_loc, "invalid string literal opening");
@@ -1814,7 +1782,7 @@ impl<'a> Tokenizer<'a> {
                     num_consecutive_quotes = 0;
 
                     if let Some(next) = chars.peek() {
-                        if !self.unescape || (false) {
+                        if !self.unescape {
                             // In no-escape mode, the given query has to be saved completely
                             // including backslashes. Similarly, with ignore_like_wildcard_escapes,
                             // the backslash is not stripped.
