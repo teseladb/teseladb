@@ -470,6 +470,7 @@ dependencies = [
  "teseladb-hash",
  "teseladb-keys",
  "teseladb-meta",
+ "teseladb-names",
  "teseladb-range",
  "teseladb-sqlexec",
  "teseladb-sqlfn",

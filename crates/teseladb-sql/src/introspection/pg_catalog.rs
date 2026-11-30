@@ -92,7 +92,7 @@ pub(super) fn tables(visible: &Visible, vars: &Vars) -> Vec<CatalogTable> {
                 attributes.push(vec![
                     oid.into(),
                     field.name().as_str().into(),
-                    pg_types::of(field.data_type()).oid.into(),
+                    i64::from(pg_types::of(field.data_type()).oid).into(),
                     int(at + 1).into(),
                     (!field.is_nullable()).into(),
                     false.into(),
@@ -145,15 +145,15 @@ pub(super) fn tables(visible: &Visible, vars: &Vars) -> Vec<CatalogTable> {
         .iter()
         .map(|t| {
             vec![
-                t.oid.into(),
+                i64::from(t.oid).into(),
                 t.name.into(),
                 PG_CATALOG_OID.into(),
                 USER_OID.into(),
-                t.len.into(),
+                i64::from(t.len).into(),
                 "b".into(),
                 t.category.into(),
-                t.element.into(),
-                t.array.into(),
+                i64::from(t.element).into(),
+                i64::from(t.array).into(),
                 0_i64.into(),
                 false.into(),
                 0_i64.into(),

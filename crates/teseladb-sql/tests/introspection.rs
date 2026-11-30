@@ -273,3 +273,30 @@ fn the_statements_of_the_tools_plan_over_the_catalogue() {
         }
     }
 }
+
+#[test]
+fn the_catalogue_announces_a_column_as_the_port_announces_it() {
+    use teseladb_names::sql_wire_types::oid;
+    use teseladb_sql::introspection::pg_types;
+
+    let list = |element| DataType::new_list(element, true);
+    let cases = [
+        (DataType::Int32, oid::INT8),
+        (DataType::Float64, oid::FLOAT8),
+        (DataType::FixedSizeBinary(12), oid::TEXT),
+        (DataType::FixedSizeBinary(16), oid::BYTEA),
+        (list(DataType::Int64), oid::INT8_ARRAY),
+        // A list of dates or of timestamps has its array type, as the port announces it (it was text before the
+        // table was shared).
+        (list(DataType::Date32), oid::DATE_ARRAY),
+        (list(DataType::Binary), oid::BYTEA_ARRAY),
+        // A list of lists is one document, as the port sends it.
+        (list(list(DataType::Int64)), oid::JSONB),
+        (DataType::Utf8View, oid::TEXT),
+    ];
+    for (data_type, expected) in cases {
+        assert_eq!(pg_types::of(&data_type).oid, expected, "{data_type:?}");
+    }
+    assert_eq!(pg_types::by_oid(-1), None);
+    assert_eq!(pg_types::by_oid(i64::from(oid::DATE_ARRAY)).map(|t| t.element), Some(oid::DATE));
+}
