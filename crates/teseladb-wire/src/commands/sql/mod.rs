@@ -29,7 +29,7 @@ use teseladb_auth::actions::ActionType;
 use teseladb_auth::authz::{self, Target};
 use teseladb_auth::privileges::Privilege;
 use teseladb_bson::{Decimal128, Document, Value};
-use teseladb_columns::array::{Array, AsArray, RecordBatch};
+use teseladb_columns::array::{Array, ArrayRef, AsArray, RecordBatch, RecordBatchOptions};
 use teseladb_columns::datatypes::{DataType, Schema, SchemaRef, TimeUnit};
 use teseladb_meta::catalog::Namespace;
 use teseladb_meta::sql_schema::{SqlSchemaEntry, SqlSchemaSource};
@@ -1395,7 +1395,9 @@ impl ScanFactory for Scans<'_> {
                 Some(columns) => rows.project(columns)?,
                 None => rows.clone(),
             };
-            let batch = RecordBatch::try_new(Rc::clone(&spec.schema), read.columns().to_vec())?;
+            // A scan may read no column of the table (`x IN (SELECT ... FROM information_schema...)` that only
+            // counts its rows): the batch keeps its rows by their count.
+            let batch = with_rows(&spec.schema, read.columns().to_vec(), read.num_rows())?;
             return Ok(Box::new(BatchSource::new(Rc::clone(&spec.schema), vec![batch])));
         }
         let (source, data) = self
@@ -1440,9 +1442,10 @@ impl ScanFactory for Scans<'_> {
                             .map_err(|e| SqlError::Execution(e.to_string()))?;
                     }
                     let batch = decoder.finish().map_err(|e| SqlError::Execution(e.to_string()))?;
-                    batches.push(RecordBatch::try_new(
-                        Rc::clone(&spec.schema),
+                    batches.push(with_rows(
+                        &spec.schema,
                         batch.columns().to_vec(),
+                        batch.num_rows(),
                     )?);
                 }
                 scan::count_mismatches(&name.database, &name.collection, decoder.mismatches());
@@ -1450,6 +1453,16 @@ impl ScanFactory for Scans<'_> {
             }
         }
     }
+}
+
+/// The batch of `columns` under `schema` with `rows` rows: a batch without columns keeps its rows by their count.
+pub(crate) fn with_rows(
+    schema: &SchemaRef,
+    columns: Vec<ArrayRef>,
+    rows: usize,
+) -> Result<RecordBatch, teseladb_columns::error::ArrowError> {
+    let options = RecordBatchOptions::new().with_row_count(Some(rows));
+    RecordBatch::try_new_with_options(Rc::clone(schema), columns, &options)
 }
 
 /// The table a reference of the plan names: the planner keeps it as the statement wrote it, so a name without a
@@ -1566,7 +1579,7 @@ pub fn arrow_documents(batch: &Batch, schema: &SchemaRef) -> Result<Vec<Document
         return Ok(Vec::new());
     }
     let batch =
-        RecordBatch::try_new(Rc::clone(schema), batch.columns().to_vec()).map_err(arrow_error)?;
+        with_rows(schema, batch.columns().to_vec(), batch.num_rows()).map_err(arrow_error)?;
     let mut out = Vec::new();
     arrow_halves(&batch, &mut out)?;
     Ok(out)
@@ -1655,7 +1668,7 @@ fn compacted(batch: &RecordBatch, offset: usize, len: usize) -> Result<RecordBat
         copy.try_extend(0, offset, offset + len).map_err(arrow_error)?;
         columns.push(teseladb_columns::array::make_array(copy.freeze()));
     }
-    RecordBatch::try_new(batch.schema(), columns).map_err(arrow_error)
+    with_rows(&batch.schema(), columns, len).map_err(arrow_error)
 }
 
 /// The BSON value of row `row` of `array` (`contracts/sql-command.md`, types of the result).

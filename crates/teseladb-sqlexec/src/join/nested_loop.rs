@@ -165,7 +165,8 @@ impl NestedLoopJoin {
             left,
             &UInt32Array::from_iter_values(pairs.iter().map(|(row, _)| *row)),
         )?;
-        let null_row = RecordBatch::try_new(
+        // Either side may have no column (`SELECT count(*) FROM a, b`): every batch keeps its rows by their count.
+        let null_row = RecordBatch::try_new_with_options(
             Rc::new(Schema::new(
                 self.right_schema
                     .fields()
@@ -178,14 +179,23 @@ impl NestedLoopJoin {
                 .iter()
                 .map(|field| new_null_array(field.data_type(), 1))
                 .collect(),
+            &RecordBatchOptions::new().with_row_count(Some(1)),
         )?;
-        let right_nullable = RecordBatch::try_new(null_row.schema(), built.columns().to_vec())?;
+        let right_nullable = RecordBatch::try_new_with_options(
+            null_row.schema(),
+            built.columns().to_vec(),
+            &RecordBatchOptions::new().with_row_count(Some(built.num_rows())),
+        )?;
         let indices: Vec<(usize, usize)> =
             pairs.iter().map(|(_, right)| right.map_or((1, 0), |row| (0, row as usize))).collect();
         let right_side = interleave_record_batch(&[&right_nullable, &null_row], &indices)?;
         let mut columns: Vec<ArrayRef> = left_side.columns().to_vec();
         columns.extend(right_side.columns().iter().cloned());
-        let out = RecordBatch::try_new(self.schema.clone(), columns)?;
+        let out = RecordBatch::try_new_with_options(
+            self.schema.clone(),
+            columns,
+            &RecordBatchOptions::new().with_row_count(Some(pairs.len())),
+        )?;
         self.out
             .as_mut()
             .ok_or_else(|| SqlError::Internal("no coalescer".into()))?

@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use teseladb_columns::array::{
     ArrayRef, BooleanArray, Float64Array, Int64Array, ListArray, ListBuilder, RecordBatch,
-    StringArray, StringBuilder,
+    RecordBatchOptions, StringArray, StringBuilder,
 };
 use teseladb_columns::datatypes::{DataType, Field, Int64Type, Schema};
 
@@ -139,6 +139,8 @@ pub fn batch(columns: &[(&str, Kind)], rows: &[Vec<Cell>]) -> RecordBatch {
         })
         .collect();
     // The arrays are built from the columns, one per column and as long as the rows: the batch is always valid.
-    RecordBatch::try_new(Rc::new(schema(columns)), arrays)
+    // A table without columns still has its rows, by their count.
+    let options = RecordBatchOptions::new().with_row_count(Some(rows.len()));
+    RecordBatch::try_new_with_options(Rc::new(schema(columns)), arrays, &options)
         .unwrap_or_else(|_| RecordBatch::new_empty(Rc::new(schema(columns))))
 }

@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 
 use teseladb_columns::array::ArrayRef;
 use teseladb_columns::datatypes::SchemaRef;
-use teseladb_columns::record_batch::RecordBatch;
+use teseladb_columns::record_batch::{RecordBatch, RecordBatchOptions};
 use teseladb_columns::row::{RowConverter, SortField};
 use teseladb_sqlplan::common::{Result, SqlError};
 
@@ -39,6 +39,14 @@ impl SpillCodec {
     /// Appends the rows of `batch` to `out`, each as its length in four bytes and its bytes.
     pub fn encode_into(&self, batch: &RecordBatch, out: &mut Vec<u8>) -> Result<()> {
         if batch.num_rows() == 0 {
+            return Ok(());
+        }
+        if batch.num_columns() == 0 {
+            // A batch without columns (`count(*)` reads none) still has its rows: each is a row of no bytes. The row
+            // format counts the rows of the first column, so it would give none.
+            for _ in 0..batch.num_rows() {
+                out.extend_from_slice(&0_u32.to_le_bytes());
+            }
             return Ok(());
         }
         let rows = self.converter.convert_columns(batch.columns())?;
@@ -76,7 +84,8 @@ impl SpillCodec {
         let parser = self.converter.parser();
         let columns: Vec<ArrayRef> =
             self.converter.convert_rows(rows.iter().map(|bytes| parser.parse(bytes)))?;
-        Ok(RecordBatch::try_new(self.schema.clone(), columns)?)
+        let options = RecordBatchOptions::new().with_row_count(Some(rows.len()));
+        Ok(RecordBatch::try_new_with_options(self.schema.clone(), columns, &options)?)
     }
 }
 
@@ -335,6 +344,18 @@ mod tests {
         let back = teseladb_columns::compute::concat_batches(&schema, &out).expect("concat");
         assert_eq!(back, original);
         assert_eq!(store.open_files(), 0, "the file is removed once read");
+    }
+
+    #[test]
+    fn a_batch_without_columns_comes_back_with_its_rows() {
+        let options = RecordBatchOptions::new().with_row_count(Some(1_234));
+        let original =
+            RecordBatch::try_new_with_options(Rc::new(Schema::empty()), Vec::new(), &options)
+                .expect("a batch");
+        let (out, store) = round_trip_by(&original, 100);
+        assert_eq!(out.iter().map(RecordBatch::num_rows).sum::<usize>(), 1_234);
+        assert!(out.iter().all(|batch| batch.num_columns() == 0 && batch.num_rows() <= 100));
+        assert_eq!(store.open_files(), 0);
     }
 
     #[test]

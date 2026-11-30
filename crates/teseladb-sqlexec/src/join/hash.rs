@@ -537,7 +537,11 @@ impl HashJoin {
         let probe_rows = UInt32Array::from(pairs.iter().map(|(row, _)| *row).collect::<Vec<_>>());
         let probe_side = take_record_batch(probe, &probe_rows)?;
         if matches!(self.kind, JoinType::Semi | JoinType::Anti) {
-            return Ok(RecordBatch::try_new(self.schema.clone(), probe_side.columns().to_vec())?);
+            return Ok(RecordBatch::try_new_with_options(
+                self.schema.clone(),
+                probe_side.columns().to_vec(),
+                &RecordBatchOptions::new().with_row_count(Some(pairs.len())),
+            )?);
         }
         let build_schema = match self.build {
             BuildSide::Left => &self.left_schema,
@@ -1001,16 +1005,22 @@ fn build_columns(
     // One more source, of a single null row, stands for the missing build rows; its schema admits the nulls.
     let fields: Vec<FieldRef> = nullable(schema, true);
     let null_schema = Rc::new(Schema::new(fields));
-    let null_row = RecordBatch::try_new(
+    // A build side without columns keeps its rows by their count.
+    let null_row = RecordBatch::try_new_with_options(
         null_schema.clone(),
         null_schema.fields().iter().map(|field| new_null_array(field.data_type(), 1)).collect(),
+        &RecordBatchOptions::new().with_row_count(Some(1)),
     )?;
     let mut offsets = Vec::with_capacity(parts.len());
     let mut sources: Vec<RecordBatch> = Vec::new();
     for part in parts {
         offsets.push(sources.len());
         for batch in &part.batches {
-            sources.push(RecordBatch::try_new(null_schema.clone(), batch.columns().to_vec())?);
+            sources.push(RecordBatch::try_new_with_options(
+                null_schema.clone(),
+                batch.columns().to_vec(),
+                &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+            )?);
         }
     }
     sources.push(null_row);
