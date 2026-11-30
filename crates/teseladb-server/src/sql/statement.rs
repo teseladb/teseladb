@@ -27,8 +27,8 @@ use teseladb_wire::commands::sql::{
 use teseladb_wire::error::{CommandError, INTERNAL_ERROR};
 
 use super::cursor::{self, Head, Serving};
-use super::horizon::Horizon;
 use super::driver::{self, Control, StepOptions};
+use super::horizon::Horizon;
 use super::{admission, memory, metrics};
 use crate::spill::TempStore;
 use crate::sql_dist::{self, Placement};
