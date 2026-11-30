@@ -579,11 +579,20 @@ impl Spread<'_> {
         fragment.statement = self.statement.clone();
         fragment.client_batch_rows = self.client_batch_rows;
         let bytes = u32::try_from(self.credit).unwrap_or(u32::MAX);
+        // A probe side of a join with a broadcast build side sends to the partition on its own core.
+        let local = fragment.clone();
+        let places: Vec<(u32, u32)> =
+            outputs.iter().map(|output| (node_u32(output.node), u32::from(output.core))).collect();
         for range in &place.ranges {
             let id = self.next_fragment;
             self.next_fragment += 1;
             fragment.scan.start.clone_from(&range.start);
             fragment.scan.end.clone_from(&range.end);
+            fragment.out.kind = teseladb_sqlexec::keyed::resolve_local(
+                &local,
+                &places,
+                (node_u32(range.node), u32::from(range.core)),
+            );
             let frame = self.frame(id, fragment.encode()?, exchange, outputs);
             let mut hub = self.hub.borrow_mut();
             let (node, wire) = hub.coordination.open(range.node, frame);

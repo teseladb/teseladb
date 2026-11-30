@@ -100,6 +100,27 @@ fn the_same_key_goes_to_one_partition_only() {
 }
 
 #[test]
+fn a_sender_to_one_partition_sends_it_every_row_and_ends_every_partition() {
+    let mut sender = sender(0, Partitioning::To { partition: 1 }, 3);
+    let mut receivers: Vec<_> = (0..3).map(|_| receiver(1)).collect();
+    for partition in 0..3 {
+        sender.grant(partition, 1 << 30);
+    }
+    for (chunk, batch) in numbers(3000, 700).into_iter().enumerate() {
+        sender.push(chunk as u32, &batch).expect("pushed");
+        sender.end_chunk(chunk as u32);
+    }
+    sender.finish();
+    for (partition, frame) in drain(&mut sender) {
+        receivers[partition].receive(frame).expect("received");
+    }
+    let counts: Vec<usize> =
+        receivers.iter_mut().map(|receiver| rows(&delivered(receiver))).collect();
+    assert_eq!(counts, vec![0, 3000, 0]);
+    assert!(receivers.iter().all(ExchangeReceiver::is_finished), "every partition got the end");
+}
+
+#[test]
 fn a_broadcast_sends_every_row_to_every_partition_and_a_gather_to_one() {
     for (partitioning, partitions) in [(Partitioning::Broadcast, 3), (Partitioning::Gather, 1)] {
         let mut sender = sender(0, partitioning, partitions);

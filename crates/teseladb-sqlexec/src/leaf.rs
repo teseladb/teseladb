@@ -16,8 +16,10 @@ use teseladb_columns::datatypes::{Schema, SchemaRef};
 use teseladb_sqlplan::common::Result;
 
 use crate::driver::Node;
+use teseladb_sqlplan::common::SqlError;
+
 use crate::fragment::{
-    AggregateSpec as FragmentAggregate, ExprSpec, FragmentSpec, OrderSpec, PartialSpec,
+    AggregateSpec as FragmentAggregate, ExprSpec, FragmentSpec, OrderSpec, PartialSpec, PartialTop,
 };
 use crate::fragment_expr::spec_of;
 use crate::fragment_plan::scan_fragment;
@@ -25,7 +27,9 @@ use crate::keyed::{KeyedCut, keyed_cut};
 use crate::operator::Operator;
 use crate::physical_expr::PhysicalExpr;
 use crate::physical_expr::aggregate::AggregateFunctionExpr;
-use crate::physical_planner::{AggregateSpec, OperatorSpec, PhysicalPlan, ScanFactory, ScanSpec};
+use crate::physical_planner::{
+    AggregateLimit, AggregateSpec, OperatorSpec, PhysicalPlan, ScanFactory, ScanSpec,
+};
 use crate::stage::split_aggregate;
 
 /// A leaf of a plan as its fragments run it.
@@ -196,7 +200,17 @@ fn partial_spec(aggregate: &AggregateSpec, schema: &Schema) -> Result<PartialSpe
             aggregate_spec(each, filter, schema)
         })
         .collect::<Result<Vec<_>>>()?;
-    Ok(PartialSpec::Aggregate { group_by, aggregates })
+    // A top-k above the aggregation bounds its partial half too (the original's `TopKAggregation`).
+    let top = match aggregate.limit {
+        Some(AggregateLimit::TopK { limit, options }) => Some(PartialTop {
+            limit: i64::try_from(limit)
+                .map_err(|_| SqlError::Plan("a top-k aggregation over too many groups".into()))?,
+            descending: options.descending,
+            nulls_first: options.nulls_first,
+        }),
+        _ => None,
+    };
+    Ok(PartialSpec::Aggregate { group_by, aggregates, top })
 }
 
 /// The leaf the fragments of `plan` run when `plan` is a chain over a scan whose ranges they read, or such a chain

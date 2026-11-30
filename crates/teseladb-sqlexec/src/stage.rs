@@ -108,6 +108,9 @@ pub enum ExchangeKind {
     Broadcast,
     /// To the coordinator.
     Gather,
+    /// Each fragment to the partition on its own core: the probe side of a join whose build side is broadcast,
+    /// which is not repartitioned.
+    Local,
 }
 
 /// An exchange between two stages.
@@ -177,7 +180,9 @@ pub(crate) fn split_aggregate(spec: &AggregateSpec) -> Result<(AggregateSpec, Ag
     }
     let states: SchemaRef = Rc::new(Schema::new(fields));
     let distinct = spec.limit.filter(|limit| matches!(limit, AggregateLimit::Distinct(_)));
-    let partial = AggregateSpec { mode: AggregateMode::Partial, limit: distinct, ..spec.clone() };
+    // The partial half keeps both bounds: a top-k keeps each fragment's first groups, which hold every group of the
+    // first ones of all with its best value.
+    let partial = AggregateSpec { mode: AggregateMode::Partial, ..spec.clone() };
     let group_by = spec
         .group_by
         .iter()
@@ -193,7 +198,8 @@ pub(crate) fn split_aggregate(spec: &AggregateSpec) -> Result<(AggregateSpec, Ag
         aggregates: spec.aggregates.clone(),
         filters: vec![None; spec.aggregates.len()],
         input_schema: states,
-        // Any `n` groups of either half answer a limit without order; the top-k runs on one shard, in one half.
+        // Any `n` groups of either half answer a limit without order; the final half of a top-k merges every
+        // fragment's candidates whole.
         limit: distinct,
     };
     Ok((partial, last))
@@ -316,18 +322,18 @@ impl Cutter<'_> {
                         self.keyed(&[(left.stage, left_key), (right.stage, right_key)], vec![op]);
                     return Ok(Part { stage, schema });
                 }
-                // A small build side goes whole to every partition of the other, which keeps its hash exchange; the
-                // inputs keep their order, left then right.
+                // A small build side goes whole to every partition of the other, which is not repartitioned: each
+                // of its fragments sends to the partition on its own core. The inputs keep their order, left then
+                // right.
                 let partitions = self.cluster.partitions();
                 let to = self.stage(StageKind::Partitioned { partitions }, vec![op]);
-                let hash = |(keys, columns): Key| ExchangeKind::Hash { keys, columns };
                 match spec.build {
                     BuildSide::Left => {
                         self.exchange(ExchangeKind::Broadcast, left.stage, to);
-                        self.exchange(hash(right_key), right.stage, to);
+                        self.exchange(ExchangeKind::Local, right.stage, to);
                     }
                     BuildSide::Right => {
-                        self.exchange(hash(left_key), left.stage, to);
+                        self.exchange(ExchangeKind::Local, left.stage, to);
                         self.exchange(ExchangeKind::Broadcast, right.stage, to);
                     }
                 }
@@ -489,6 +495,7 @@ pub fn explain(plan: &StagedPlan) -> String {
                 ExchangeKind::Hash { keys, .. } => format!("hash [{}]", keys.join(", ")),
                 ExchangeKind::Broadcast => "broadcast".to_owned(),
                 ExchangeKind::Gather => "gather".to_owned(),
+                ExchangeKind::Local => "local".to_owned(),
             };
             let _ =
                 writeln!(out, "  <- exchange {kind} {} from stage {}", exchange.id, exchange.from);

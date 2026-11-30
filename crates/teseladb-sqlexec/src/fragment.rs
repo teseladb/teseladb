@@ -113,6 +113,8 @@ pub enum PartialSpec {
         group_by: Vec<(String, ExprSpec)>,
         /// The aggregates.
         aggregates: Vec<AggregateSpec>,
+        /// The bound of a top-k above the aggregation: the fragment keeps only its first groups.
+        top: Option<PartialTop>,
     },
     /// The first `limit` rows by `order`.
     TopK {
@@ -121,6 +123,20 @@ pub enum PartialSpec {
         /// The rows.
         limit: i64,
     },
+}
+
+/// The bound of a partial aggregation by one key whose groups a sort with a limit orders by their single `min` or
+/// `max` (or by the key): the original's `TopKAggregation` in its partial half. Each fragment keeps at most `limit`
+/// groups, and the final half merges them: a group among the first `limit` of all has its best value in some
+/// fragment, where at most `limit - 1` groups come before it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartialTop {
+    /// The groups each fragment keeps.
+    pub limit: i64,
+    /// Whether the order is descending.
+    pub descending: bool,
+    /// Whether nulls come first.
+    pub nulls_first: bool,
 }
 
 /// The kind of the exchange a fragment sends to.
@@ -132,6 +148,11 @@ pub enum OutKind {
     Broadcast,
     /// To the coordinator.
     Gather,
+    /// Every row to one partition, the one on the fragment's own node and core, by its place in the destinations:
+    /// the probe side of a join whose build side is broadcast, whose rows any partition can join, so they never
+    /// cross the network before the join. The coordinator sets the place of each fragment when it opens it; a
+    /// fragment whose core runs no partition sends by the hash of `keys` instead.
+    Local(u32),
 }
 
 /// Where a fragment sends its batches.
@@ -406,8 +427,12 @@ impl OutSpec {
                 OutKind::Hash => "hash",
                 OutKind::Broadcast => "broadcast",
                 OutKind::Gather => "gather",
+                OutKind::Local(_) => "local",
             },
         );
+        if let OutKind::Local(partition) = self.kind {
+            out.push("partition", Value::Int64(i64::from(partition)));
+        }
         out.push("keys", expr_array(&self.keys));
         let destinations = self
             .destinations
@@ -430,6 +455,9 @@ impl OutSpec {
             "hash" => OutKind::Hash,
             "broadcast" => OutKind::Broadcast,
             "gather" => OutKind::Gather,
+            "local" => OutKind::Local(
+                u32::try_from(int(out_doc, "partition")?).map_err(|_| bad("partition"))?,
+            ),
             _ => return Err(bad("kind of exchange")),
         };
         let destinations = array(out_doc, "destinations")?
@@ -497,7 +525,14 @@ impl FragmentSpec {
         if let Some(partial) = &self.partial {
             let mut part = Document::new();
             match partial {
-                PartialSpec::Aggregate { group_by, aggregates } => {
+                PartialSpec::Aggregate { group_by, aggregates, top } => {
+                    if let Some(top) = top {
+                        let mut bound = Document::new();
+                        bound.push("limit", Value::Int64(top.limit));
+                        bound.push("descending", top.descending);
+                        bound.push("nullsFirst", top.nulls_first);
+                        part.push("top", Value::Document(bound));
+                    }
                     let keys: Vec<ExprSpec> = group_by.iter().map(|(_, key)| key.clone()).collect();
                     part.push("groupBy", expr_array(&keys));
                     part.push(
@@ -610,9 +645,21 @@ impl FragmentSpec {
                     if names.len() != keys.len() {
                         return Err(bad("groupNames"));
                     }
+                    let top = match part.get("top") {
+                        None => None,
+                        Some(value) => {
+                            let bound = document(value, "top")?;
+                            Some(PartialTop {
+                                limit: int(bound, "limit")?,
+                                descending: boolean(bound, "descending")?,
+                                nulls_first: boolean(bound, "nullsFirst")?,
+                            })
+                        }
+                    };
                     Some(PartialSpec::Aggregate {
                         group_by: names.into_iter().zip(keys).collect(),
                         aggregates,
+                        top,
                     })
                 } else {
                     let order = orders(array(part, "order")?)?;
@@ -670,7 +717,7 @@ impl FragmentSpec {
         all.extend(self.project.iter().map(|(_, expr)| expr));
         all.extend(self.out.keys.iter());
         match &self.partial {
-            Some(PartialSpec::Aggregate { group_by, aggregates }) => {
+            Some(PartialSpec::Aggregate { group_by, aggregates, .. }) => {
                 all.extend(group_by.iter().map(|(_, key)| key));
                 for aggregate in aggregates {
                     out.push(aggregate.function.as_str());

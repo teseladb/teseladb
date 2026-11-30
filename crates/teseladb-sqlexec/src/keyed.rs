@@ -355,6 +355,19 @@ fn keyed_out(leaf: &mut LeafCut, names: &[String]) {
     leaf.spec.out.keys = names.iter().map(|name| ExprSpec::Column(name.clone())).collect();
 }
 
+/// The kind of exchange the fragment of `spec` reading a range on `here` (node, core) sends with: a local exchange
+/// resolves to the place of `here` among the destinations `outputs`; when no partition runs there, to the hash of its
+/// keys, or without keys to the first partition (any partition joins the rows of a broadcast build). Any other kind
+/// stays.
+pub fn resolve_local(spec: &FragmentSpec, outputs: &[(u32, u32)], here: (u32, u32)) -> OutKind {
+    let OutKind::Local(_) = spec.out.kind else { return spec.out.kind.clone() };
+    match outputs.iter().position(|&output| output == here) {
+        Some(place) => OutKind::Local(u32::try_from(place).unwrap_or(0)),
+        None if spec.out.keys.is_empty() => OutKind::Local(0),
+        None => OutKind::Hash,
+    }
+}
+
 /// `leaf` sends all its rows to every partition instead of by a hash.
 fn broadcast_out(leaf: &mut LeafCut) {
     leaf.spec.out.kind = OutKind::Broadcast;
@@ -426,13 +439,17 @@ pub fn keyed_cut(
             };
             keyed_out(&mut left, &left_names);
             keyed_out(&mut right, &right_names);
-            // A small build side goes whole to every partition (the original's collected build side); the other
-            // keeps its hash.
+            // A small build side goes whole to every partition (the original's collected build side); the probe side
+            // is not repartitioned: each fragment sends its rows to the partition on its own core, which joins them
+            // with the whole build side, so they never cross the network before the join. The probe keeps its keys
+            // for a fragment whose core runs no partition.
             if join.broadcast {
-                match join.build {
-                    BuildSide::Left => broadcast_out(&mut left),
-                    BuildSide::Right => broadcast_out(&mut right),
-                }
+                let (build, probe) = match join.build {
+                    BuildSide::Left => (&mut left, &mut right),
+                    BuildSide::Right => (&mut right, &mut left),
+                };
+                broadcast_out(build);
+                probe.spec.out.kind = OutKind::Local(0);
             }
             let op = StageOp::HashJoin {
                 kind: join.kind,
@@ -496,7 +513,7 @@ fn final_aggregate(
     functions: &NodeFunctions,
     config: &Rc<ConfigOptions>,
 ) -> Result<HashAggregate> {
-    let Some(PartialSpec::Aggregate { group_by, aggregates }) = &leaf.partial else {
+    let Some(PartialSpec::Aggregate { group_by, aggregates, .. }) = &leaf.partial else {
         return Err(bad("input of a final aggregation"));
     };
     // The rows the partial half reads: the leaf without its partial half and its limit.

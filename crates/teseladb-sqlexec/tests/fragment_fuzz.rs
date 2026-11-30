@@ -34,6 +34,7 @@ fn valid() -> Vec<u8> {
                 order: Vec::new(),
                 filter: None,
             }],
+            top: None,
         }),
         archive: false,
         out: OutSpec {

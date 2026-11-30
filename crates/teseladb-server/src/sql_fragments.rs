@@ -367,6 +367,9 @@ fn partitioning(spec: &FragmentSpec, schema: &SchemaRef) -> Result<Partitioning>
     Ok(match spec.out.kind {
         OutKind::Gather => Partitioning::Gather,
         OutKind::Broadcast => Partitioning::Broadcast,
+        OutKind::Local(partition) => {
+            Partitioning::To { partition: usize::try_from(partition).unwrap_or(0) }
+        }
         OutKind::Hash => {
             let keys = spec
                 .out

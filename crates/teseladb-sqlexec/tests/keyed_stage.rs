@@ -15,7 +15,7 @@ use teseladb_sqlexec::exchange::{ExchangeReceiver, ExchangeSender, Partitioning}
 use teseladb_sqlexec::fragment::{ExprSpec, FragmentSpec, OutKind, PartialSpec};
 use teseladb_sqlexec::fragment_expr::node_functions;
 use teseladb_sqlexec::fragment_plan::{fragment_operators, read_schema};
-use teseladb_sqlexec::keyed::{KeyedCut, StageOp, StageSpec, stage_operators};
+use teseladb_sqlexec::keyed::{KeyedCut, StageOp, StageSpec, resolve_local, stage_operators};
 use teseladb_sqlexec::leaf::{LeafCut, LeafFactory, instantiate_spread};
 use teseladb_sqlexec::operator::Operator;
 use teseladb_sqlexec::physical_planner::{ScanFactory, ScanSpec};
@@ -107,6 +107,8 @@ impl Spread<'_> {
             },
             // A small build side goes whole to every partition.
             OutKind::Broadcast => Partitioning::Broadcast,
+            // Resolved for each fragment below: to the partition on its own core.
+            OutKind::Local(_) => Partitioning::To { partition: 0 },
             OutKind::Gather => panic!("a leaf of a keyed stage gathers: {spec:?}"),
         };
         let ranges = table_ranges(&spec, leaf.scan.table.table(), self.parts);
@@ -118,11 +120,20 @@ impl Spread<'_> {
             })
             .collect::<Result<Vec<_>>>()?;
         for (index, range) in ranges.into_iter().enumerate() {
+            // The fragment of range `index` runs on the core of partition `index` modulo the partitions, as a range
+            // of the node runs on a core that also runs a partition.
+            let here = self.partitions[index % self.partitions.len()];
+            let partitioning = match resolve_local(&spec, &self.partitions, here) {
+                OutKind::Local(partition) => {
+                    Partitioning::To { partition: usize::try_from(partition).expect("a place") }
+                }
+                _ => partitioning.clone(),
+            };
             let mut sender = ExchangeSender::try_new(
                 exchange,
                 first + index as u32,
                 1,
-                partitioning.clone(),
+                partitioning,
                 self.partitions.len(),
                 Rc::clone(&leaf.schema),
                 SEED,
@@ -303,7 +314,8 @@ fn a_hash_join_runs_on_every_partition_over_both_sides_sent_by_their_keys() {
 #[test]
 fn a_small_build_side_goes_whole_to_every_partition_and_the_join_gives_the_rows_of_one_core() {
     // The original collects a build side under its thresholds instead of repartitioning both sides: here `users`
-    // (300 rows) builds and goes to every partition, `events` keeps its hash.
+    // (300 rows) builds and goes to every partition, and `events` is not repartitioned: each of its fragments sends
+    // to the partition on its own core, on one node of four cores and on three nodes.
     let catalogue = Catalogue::operators();
     let sql =
         "SELECT count(*), sum(e.amount) FROM events AS e JOIN users AS u ON e.user_id = u._id";
@@ -321,7 +333,10 @@ fn a_small_build_side_goes_whole_to_every_partition_and_the_join_gives_the_rows_
         for stage in joins {
             let kinds: Vec<OutKind> =
                 stage.inputs.iter().map(|input| input.leaf.out.kind.clone()).collect();
-            assert_eq!(kinds, vec![OutKind::Hash, OutKind::Broadcast], "{stage:?}");
+            assert!(
+                matches!(kinds.as_slice(), [OutKind::Local(_), OutKind::Broadcast]),
+                "{stage:?}"
+            );
         }
     }
     // A left join whose small side is its preserved side keeps both sides hashed: each partition would give the
@@ -329,6 +344,77 @@ fn a_small_build_side_goes_whole_to_every_partition_and_the_join_gives_the_rows_
     let sql = "SELECT u._id, e._id FROM users AS u LEFT JOIN events AS e ON e.user_id = u._id";
     let plan = catalogue.physical(sql).expect("planned");
     assert!(!plan.to_string().contains("broadcast"), "{plan}");
+}
+
+#[test]
+fn a_top_k_aggregation_keeps_k_groups_in_each_fragment_and_the_final_half_gives_the_unbounded_rows()
+{
+    use teseladb_sqlexec::fragment::PartialTop;
+    let catalogue = Catalogue::operators();
+    let bounded =
+        "SELECT user_id, max(ts) AS t FROM events GROUP BY user_id ORDER BY t DESC LIMIT 5";
+    // A second key of the order leaves the aggregation unbounded, with the same rows (the maxima differ).
+    let unbounded = "SELECT user_id, max(ts) AS t FROM events GROUP BY user_id ORDER BY t DESC, user_id LIMIT 5";
+    let mut latest: std::collections::BTreeMap<i64, i64> = std::collections::BTreeMap::new();
+    for event in tables::events() {
+        let max = latest.entry(event.user_id).or_insert(event.ts);
+        *max = (*max).max(event.ts);
+    }
+    let mut by_max: Vec<(i64, i64)> = latest.into_iter().collect();
+    by_max.sort_by(|a, b| b.1.cmp(&a.1));
+    assert!(by_max[4].1 > by_max[5].1, "the fifth maximum is not tied with the sixth");
+    let expected: Vec<String> =
+        by_max.iter().take(5).map(|(user, time)| format!("{user}|{time}")).collect();
+    for partitions in layouts() {
+        let (rows, spread) = spread_rows(&catalogue, bounded, partitions.clone());
+        assert_eq!(rows, expected, "{bounded}");
+        let (plain, plain_spread) = spread_rows(&catalogue, unbounded, partitions.clone());
+        assert_eq!(rows, plain, "the bounded plan gives the rows of the unbounded one");
+        let tops: Vec<Option<PartialTop>> = spread
+            .stages
+            .iter()
+            .flat_map(|stage| stage.inputs.iter())
+            .map(|input| match &input.leaf.partial {
+                Some(PartialSpec::Aggregate { top, .. }) => top.clone(),
+                _ => None,
+            })
+            .collect();
+        assert!(!tops.is_empty(), "the aggregation was not spread");
+        assert!(
+            tops.iter()
+                .all(|top| { top.as_ref().is_some_and(|top| top.limit == 5 && top.descending) }),
+            "{tops:?}"
+        );
+        assert!(
+            plain_spread.stages.iter().flat_map(|stage| stage.inputs.iter()).all(|input| {
+                matches!(&input.leaf.partial, Some(PartialSpec::Aggregate { top: None, .. }))
+            }),
+            "the unbounded plan bounds nothing"
+        );
+    }
+}
+
+#[test]
+fn a_local_exchange_resolves_to_the_partition_on_the_fragments_own_core() {
+    use teseladb_sqlexec::fragment::OutSpec;
+    let catalogue = Catalogue::operators();
+    let sql = "SELECT user_id, count(*) FROM events GROUP BY user_id";
+    let (_, spread) = spread_rows(&catalogue, sql, layouts()[1].clone());
+    let mut spec = spread.stages.first().expect("a stage").inputs[0].leaf.clone();
+    let outputs = vec![(0, 1), (1, 1), (2, 1)];
+    spec.out = OutSpec { kind: OutKind::Local(0), keys: Vec::new(), destinations: outputs.clone() };
+    assert_eq!(resolve_local(&spec, &outputs, (1, 1)), OutKind::Local(1));
+    assert_eq!(resolve_local(&spec, &outputs, (2, 1)), OutKind::Local(2));
+    // A core that runs no partition: without keys, the first; with keys, their hash.
+    assert_eq!(resolve_local(&spec, &outputs, (1, 0)), OutKind::Local(0));
+    spec.out.keys = vec![ExprSpec::Column("_id".into())];
+    assert_eq!(resolve_local(&spec, &outputs, (1, 0)), OutKind::Hash);
+    // Another kind stays.
+    spec.out.kind = OutKind::Broadcast;
+    assert_eq!(resolve_local(&spec, &outputs, (1, 1)), OutKind::Broadcast);
+    spec.out.kind = OutKind::Local(2);
+    let decoded = FragmentSpec::decode(&spec.encode().expect("encoded")).expect("decoded");
+    assert_eq!(decoded.out.kind, OutKind::Local(2), "the place travels with the fragment");
 }
 
 #[test]
