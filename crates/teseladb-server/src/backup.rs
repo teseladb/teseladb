@@ -47,6 +47,30 @@ pub const RESTORE: &str = "/admin/restore";
 pub const MANIFEST: &str = "manifest.bson";
 /// The manifest's format.
 pub const FORMAT: i32 = 1;
+/// The field of the manifest that notes the archive's objects (025 FR-068).
+pub const ARCHIVE_NOTE: &str = "archive";
+/// What the note says: the objects are not in the backup.
+pub const ARCHIVE_NOTE_TEXT: &str = "the archive's objects stay in the cold tier and are not in \
+     this backup: a cluster restored from it reads them there and never deletes them";
+
+/// The note of a backup of `catalog` on its archive (025 FR-068): the collections whose manifest
+/// it carries and their objects, which stay in the store; `None` without archive, so a backup
+/// without one is written as before.
+#[must_use]
+pub fn archive_note(catalog: &teseladb_meta::catalog::Catalog) -> Option<Document> {
+    let manifests: Vec<_> = catalog.archive.values().filter(|s| !s.entries.is_empty()).collect();
+    if manifests.is_empty() {
+        return None;
+    }
+    let objects: usize = manifests.iter().map(|s| s.entries.len()).sum();
+    let count = |n: usize| Value::Int64(i64::try_from(n).unwrap_or(i64::MAX));
+    Some(
+        Document::new()
+            .with("collections", count(manifests.len()))
+            .with("objects", count(objects))
+            .with("note", ARCHIVE_NOTE_TEXT),
+    )
+}
 fn node_value(n: NodeId) -> Value {
     Value::Int64(i64::try_from(n.0).unwrap_or(i64::MAX))
 }
@@ -315,12 +339,17 @@ pub fn run_op(a: &NodeAdmin, op: Op) -> Answer {
                     )
                 })
                 .collect();
-            Ok(Document::new()
+            let note = archive_note(&a.catalog()?);
+            let mut manifest = Document::new()
                 .with("format", FORMAT)
                 .with("clusterId", Value::Binary { subtype: 4, bytes: view.cluster_id.to_vec() })
                 .with("at", Value::Timestamp { time, increment })
                 .with("catalog", Value::Binary { subtype: 0, bytes: catalog })
-                .with("ranges", Value::Array(ranges)))
+                .with("ranges", Value::Array(ranges));
+            if let Some(note) = note {
+                manifest.push(ARCHIVE_NOTE, note);
+            }
+            Ok(manifest)
         }
         Op::Fetch { range, at, file, offset } => {
             match remote(a, (range, None), RemoteReq::BackupFetch { at, file, offset })? {
@@ -772,6 +801,23 @@ mod tests {
         let r = route(&req(Method::Post, "/admin/backup?at=x", none()), |_| Ok(none()));
         assert_eq!(r.map(|r| r.status), Some(400));
         assert!(route(&req(Method::Get, "/admin/nodes", none()), |_| Ok(none())).is_none());
+    }
+
+    #[test]
+    fn a_backup_notes_that_the_archives_objects_stay_in_the_store() {
+        use teseladb_meta::archive::{ArchiveState, ManifestEntry};
+        let mut catalog = teseladb_meta::catalog::Catalog::default();
+        assert!(archive_note(&catalog).is_none(), "a backup without archive is as before");
+        catalog.archive.insert(7, ArchiveState::default());
+        assert!(archive_note(&catalog).is_none(), "a rule without objects has nothing to note");
+        let entries: BTreeMap<u64, ManifestEntry> = (1..=3)
+            .map(|id| (id, ManifestEntry { id, object: format!("o/{id}"), ..Default::default() }))
+            .collect();
+        catalog.archive.insert(8, ArchiveState { entries, ..ArchiveState::default() });
+        let note = archive_note(&catalog).expect("a note");
+        assert_eq!(note.get("collections"), Some(&Value::Int64(1)));
+        assert_eq!(note.get("objects"), Some(&Value::Int64(3)));
+        assert_eq!(note.get("note"), Some(&Value::from(ARCHIVE_NOTE_TEXT)));
     }
 
     #[test]
