@@ -45,7 +45,7 @@ use crate::format::column::writer::{
     ColumnCloseResult, ColumnWriter, GenericColumnWriter, get_column_writer,
 };
 use crate::format::data_type::{ByteArray, FixedLenByteArray};
-use std::collections::HashSet;
+use teseladb_columns::hash_table::HashSet;
 type DistinctValuesSet = HashSet<u64>;
 use crate::format::errors::{ParquetError, Result};
 use crate::format::file::metadata::{KeyValue, ParquetMetaData, RowGroupMetaData};
@@ -1346,7 +1346,7 @@ impl ArrowColumnWriterFactory {
             Ok(ArrowColumnWriter {
                 chunk,
                 writer: ArrowColumnWriterImpl::Column(writer),
-                distinct_values_seen: write_distinct_values.then(HashSet::new),
+                distinct_values_seen: write_distinct_values.then(HashSet::default),
             })
         };
 
@@ -1358,7 +1358,7 @@ impl ArrowColumnWriterFactory {
             Ok(ArrowColumnWriter {
                 chunk,
                 writer: ArrowColumnWriterImpl::ByteArray(writer),
-                distinct_values_seen: write_distinct_values.then(HashSet::new),
+                distinct_values_seen: write_distinct_values.then(HashSet::default),
             })
         };
 
@@ -1928,7 +1928,7 @@ mod tests {
     };
     use super::*;
     use std::cmp::Ordering;
-    use std::collections::HashMap;
+    use teseladb_columns::hash_table::HashMap;
 
     use std::cell::Cell;
     use std::fs::File;
@@ -2795,10 +2795,11 @@ mod tests {
             DataType::Dictionary(Box::new(DataType::Int8), Box::new(dense.data_type().clone())),
             false,
         )
-        .with_metadata(HashMap::from([(
-            "description".to_string(),
-            "nested dictionary".to_string(),
-        )]));
+        .with_metadata(
+            [("description".to_string(), "nested dictionary".to_string())]
+                .into_iter()
+                .collect::<HashMap<_, _>>(),
+        );
         let writer_schema = Rc::new(Schema::new(vec![field.clone()]));
         let expected_schema =
             Rc::new(Schema::new(vec![field.with_data_type(dense.data_type().clone())]));

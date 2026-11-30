@@ -1501,8 +1501,8 @@ mod test {
     use crate::common::tree_node::{TransformedResult, TreeNode};
     use crate::common::{DFSchema, DFSchemaRef, Result, ScalarValue, Spans, TableReference};
     use crate::expr::expr::{self, InSubquery, Like, ScalarFunction, SetComparison, SetQuantifier};
+    use crate::expr::function_stub::avg_udaf;
     use crate::expr::logical_plan::{EmptyRelation, Projection, Sort, table_scan};
-    use crate::expr::test::function_stub::avg_udaf;
     use crate::expr::{
         AccumulatorFactoryFunction, AggregateUDF, BinaryExpr, Case, ColumnarValue, Expr,
         ExprSchemable, Filter, Limit, LogicalPlan, Operator, ScalarFunctionArgs, ScalarUDF,

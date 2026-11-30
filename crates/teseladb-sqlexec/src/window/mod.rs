@@ -2,6 +2,7 @@
 //! a sorted input.
 
 pub mod expr;
+mod frame;
 mod operator;
 mod spilled;
 mod stream;

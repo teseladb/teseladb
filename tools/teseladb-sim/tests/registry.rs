@@ -105,6 +105,7 @@ fn names_are_unique_and_the_builtin_workloads_are_there() {
             "queries",
             "sql",
             "sql-exchange",
+            "sql-archive",
             "changestream",
             "reshard",
             "search",

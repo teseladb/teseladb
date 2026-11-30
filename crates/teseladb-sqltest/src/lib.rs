@@ -5,5 +5,6 @@
 //! generator, and every crate of the native SQL takes them for its tests alone.
 #![forbid(unsafe_code)]
 
+mod contains;
 pub mod rand;
 pub mod snapshot;

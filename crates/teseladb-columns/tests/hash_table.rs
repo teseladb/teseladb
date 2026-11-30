@@ -314,6 +314,39 @@ fn a_thread_has_the_seed_it_is_given_for_the_tables_no_statement_owns() {
 }
 
 #[test]
+fn the_standard_maps_of_the_sql_hash_with_the_seed_of_their_thread() {
+    use std::hash::BuildHasher;
+    use teseladb_columns::hash_table::{DefaultHashBuilder, HashMap, HashSet, set_thread_seed};
+    set_thread_seed(0xabc);
+    let builder = DefaultHashBuilder::default();
+    assert_eq!(builder.hash_one(42_u64), Keyed::new(0xabc).hash_one(42_u64));
+    let mut map: HashMap<u64, u64> = HashMap::default();
+    map.insert(1, 2);
+    assert_eq!(
+        map.hasher().hash_one(42_u64),
+        builder.hash_one(42_u64),
+        "a map takes the thread's seed"
+    );
+    let set: HashSet<u64> = (0..10).collect();
+    assert_eq!(set.hasher().hash_one(7_u64), builder.hash_one(7_u64), "so does a set collected");
+    let sized = <HashSet<u64>>::with_capacity_and_hasher(8, Default::default());
+    assert_eq!(sized.hasher().hash_one(7_u64), builder.hash_one(7_u64));
+    // The standard library's hasher is 16 bytes, the node's four keys 32: the aliases never name the former.
+    assert_eq!(size_of::<DefaultHashBuilder>(), 32);
+    assert_eq!(
+        size_of::<HashMap<u64, u64>>(),
+        size_of::<std::collections::HashMap<u64, u64, Keyed>>()
+    );
+    set_thread_seed(0xdef);
+    assert_ne!(DefaultHashBuilder::default().hash_one(42_u64), builder.hash_one(42_u64));
+    assert_eq!(
+        map.hasher().hash_one(42_u64),
+        builder.hash_one(42_u64),
+        "a map keeps the seed it was built with"
+    );
+}
+
+#[test]
 fn a_value_of_any_size_is_kept() {
     let keyed = Keyed::new(4);
     let mut small: HashTable<u8> = HashTable::default();

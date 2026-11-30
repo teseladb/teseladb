@@ -1034,7 +1034,6 @@ mod tests {
     use teseladb_columns::array::{ListArray, RecordBatch};
     use teseladb_columns::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
     use teseladb_columns::datatypes::{DataType, Field, Int32Type};
-    use teseladb_sqlplan::assert_batches_eq;
     use teseladb_sqlplan::common::HashMap;
     use teseladb_sqlplan::common::{Column, DFSchema, Result};
     use teseladb_sqlplan::expr::expr::ScalarFunction;
@@ -1113,7 +1112,9 @@ mod tests {
 
         let batch = RecordBatch::try_from_iter([("result", result)])?;
 
-        assert_batches_eq!(expected, &[batch]);
+        let formatted =
+            teseladb_columns::util::pretty::pretty_format_batches(&[batch])?.to_string();
+        assert_eq!(formatted.trim().lines().collect::<Vec<_>>(), expected);
 
         Ok(())
     }

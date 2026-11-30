@@ -22,8 +22,9 @@ pub use crate::format::encodings::encoding::DeltaBinaryPackedEncoderOptions;
 use crate::format::errors::{ParquetError, Result};
 use crate::format::file::metadata::{KeyValue, SortingColumn};
 use crate::format::schema::types::ColumnPath;
+use std::rc::Rc;
 use std::str::FromStr;
-use std::{collections::HashMap, rc::Rc};
+use teseladb_columns::hash_table::HashMap;
 
 /// Default value for [`WriterProperties::data_page_size_limit`]
 pub const DEFAULT_PAGE_SIZE: usize = 1024 * 1024;

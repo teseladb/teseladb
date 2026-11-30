@@ -1523,7 +1523,8 @@ impl Signature {
             }
         }
 
-        let mut seen = crate::common::HashSet::with_capacity(names.len());
+        let mut seen =
+            <crate::common::HashSet<_>>::with_capacity_and_hasher(names.len(), Default::default());
         for name in names {
             if !seen.insert(name) {
                 return plan_err!("Duplicate parameter name: '{}'", name);

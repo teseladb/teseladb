@@ -997,7 +997,7 @@ impl RowConverter {
     ///
     /// ```
     /// # use std::rc::Rc;
-    /// # use std::collections::HashSet;
+    /// # use teseladb_columns::hash_table::HashSet;
     /// # use teseladb_columns::array::cast::AsArray;
     /// # use teseladb_columns::array::StringArray;
     /// # use teseladb_columns::row::{Row, RowConverter, SortField};
@@ -1128,7 +1128,7 @@ impl RowConverter {
     ///
     /// ```
     /// # use std::rc::Rc;
-    /// # use std::collections::HashSet;
+    /// # use teseladb_columns::hash_table::HashSet;
     /// # use teseladb_columns::array::cast::AsArray;
     /// # use teseladb_columns::array::StringArray;
     /// # use teseladb_columns::row::{Row, RowConverter, SortField};
@@ -1140,7 +1140,7 @@ impl RowConverter {
     /// // Convert to row format and deduplicate
     /// let converted = converter.convert_columns(&[Rc::new(array)]).unwrap();
     /// let mut distinct_rows = converter.empty_rows(3, 100);
-    /// let mut dedup: HashSet<Row> = HashSet::with_capacity(3);
+    /// let mut dedup: HashSet<Row> = HashSet::with_capacity_and_hasher(3, Default::default());
     /// converted.iter().filter(|row| dedup.insert(*row)).for_each(|row| distinct_rows.push(row));
     ///
     /// // Note: we could skip buffering and feed the filtered iterator directly
@@ -1164,7 +1164,7 @@ impl RowConverter {
     ///
     /// ```
     /// # use std::rc::Rc;
-    /// # use std::collections::HashSet;
+    /// # use teseladb_columns::hash_table::HashSet;
     /// # use teseladb_columns::array::cast::AsArray;
     /// # use teseladb_columns::array::StringArray;
     /// # use teseladb_columns::row::{OwnedRow, Row, RowConverter, RowParser, SortField};
@@ -1392,7 +1392,7 @@ impl Rows {
     ///
     /// ```
     /// # use std::rc::Rc;
-    /// # use std::collections::HashSet;
+    /// # use teseladb_columns::hash_table::HashSet;
     /// # use teseladb_columns::array::cast::AsArray;
     /// # use teseladb_columns::array::StringArray;
     /// # use teseladb_columns::row::{OwnedRow, Row, RowConverter, RowParser, SortField};
@@ -4467,7 +4467,7 @@ mod tests {
             "len {len} is larger than the number of possible values {possible_number_of_values}"
         );
 
-        let mut seen = crate::hash_table::HashSet::new();
+        let mut seen: crate::hash_table::HashSet<_> = Default::default();
         (0..len)
             .map(|_| {
                 let mut value;

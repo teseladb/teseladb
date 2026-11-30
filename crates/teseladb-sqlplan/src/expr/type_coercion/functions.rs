@@ -21,7 +21,7 @@ use crate::expr_common::{
     type_coercion::binary::string_coercion,
 };
 use std::rc::Rc;
-use teseladb_columns::datatypes::{Field, FieldRef};
+use teseladb_columns::datatypes::FieldRef;
 use teseladb_columns::{
     compute::can_cast_types,
     datatypes::{DataType, TimeUnit},
@@ -123,94 +123,6 @@ pub fn fields_with_udf<F: UDFCoercionExt>(
         .map(|(current_field, new_type)| current_field.as_ref().clone().with_data_type(new_type))
         .map(Rc::new)
         .collect())
-}
-
-/// Performs type coercion for scalar function arguments.
-///
-/// Returns the data types to which each argument must be coerced to
-/// match `signature`.
-///
-/// For more details on coercion in general, please see the
-/// [`type_coercion`](crate::expr::type_coercion) module.
-#[deprecated(since = "52.0.0", note = "use fields_with_udf")]
-pub fn data_types_with_scalar_udf(
-    current_types: &[DataType],
-    func: &ScalarUDF,
-) -> Result<Vec<DataType>> {
-    let current_fields = current_types
-        .iter()
-        .map(|dt| Rc::new(Field::new("f", dt.clone(), true)))
-        .collect::<Vec<_>>();
-    Ok(fields_with_udf(&current_fields, func)?.iter().map(|f| f.data_type().clone()).collect())
-}
-
-/// Performs type coercion for aggregate function arguments.
-///
-/// Returns the fields to which each argument must be coerced to
-/// match `signature`.
-///
-/// For more details on coercion in general, please see the
-/// [`type_coercion`](crate::expr::type_coercion) module.
-#[deprecated(since = "52.0.0", note = "use fields_with_udf")]
-pub fn fields_with_aggregate_udf(
-    current_fields: &[FieldRef],
-    func: &AggregateUDF,
-) -> Result<Vec<FieldRef>> {
-    fields_with_udf(current_fields, func)
-}
-
-/// Performs type coercion for window function arguments.
-///
-/// Returns the data types to which each argument must be coerced to
-/// match `signature`.
-///
-/// For more details on coercion in general, please see the
-/// [`type_coercion`](crate::expr::type_coercion) module.
-#[deprecated(since = "52.0.0", note = "use fields_with_udf")]
-pub fn fields_with_window_udf(
-    current_fields: &[FieldRef],
-    func: &WindowUDF,
-) -> Result<Vec<FieldRef>> {
-    fields_with_udf(current_fields, func)
-}
-
-/// Performs type coercion for function arguments.
-///
-/// Returns the data types to which each argument must be coerced to
-/// match `signature`.
-///
-/// For more details on coercion in general, please see the
-/// [`type_coercion`](crate::expr::type_coercion) module.
-#[deprecated(since = "52.0.0", note = "use fields_with_udf")]
-pub fn data_types(
-    function_name: impl AsRef<str>,
-    current_types: &[DataType],
-    signature: &Signature,
-) -> Result<Vec<DataType>> {
-    let type_signature = &signature.type_signature;
-
-    if current_types.is_empty() && type_signature != &TypeSignature::UserDefined {
-        if type_signature.supports_zero_argument() {
-            return Ok(vec![]);
-        } else if type_signature.used_to_support_zero_arguments() {
-            return plan_err!(
-                "function '{}' has signature {type_signature} which does not support zero arguments. Use TypeSignature::Nullary for zero arguments",
-                function_name.as_ref()
-            );
-        } else {
-            return plan_err!(
-                "Function '{}' has signature {type_signature} which does not support zero arguments",
-                function_name.as_ref()
-            );
-        }
-    }
-
-    let valid_types = get_valid_types(function_name.as_ref(), type_signature, current_types)?;
-    if valid_types.iter().any(|data_type| data_type == current_types) {
-        return Ok(current_types.to_vec());
-    }
-
-    try_coerce_types(function_name.as_ref(), valid_types, current_types, type_signature)
 }
 
 fn is_well_supported_signature(type_signature: &TypeSignature) -> bool {
@@ -972,10 +884,10 @@ mod tests {
     use crate::expr::Volatility;
 
     use super::*;
-    use crate::assert_contains;
     use crate::common::types::{logical_binary, logical_int64, logical_string};
     use crate::expr_common::signature::{Coercion, EncodingPreservation, TypeSignatureClass};
-    use teseladb_columns::datatypes::IntervalUnit;
+    use teseladb_columns::datatypes::{Field, IntervalUnit};
+    use teseladb_sqltest::assert_contains;
 
     #[test]
     fn test_string_conversion() {

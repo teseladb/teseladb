@@ -18,7 +18,8 @@
 //! Contains implementation of record assembly and converting Parquet types into
 //! [`Row`]s.
 
-use std::{collections::HashMap, fmt, rc::Rc};
+use std::{fmt, rc::Rc};
+use teseladb_columns::hash_table::HashMap;
 
 use crate::format::basic::{ConvertedType, Repetition};
 use crate::format::errors::{ParquetError, Result};

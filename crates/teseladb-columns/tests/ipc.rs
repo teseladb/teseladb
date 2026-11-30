@@ -3,13 +3,17 @@
 
 use std::rc::Rc;
 
+use teseladb_columns::array::make_array;
 use teseladb_columns::array::{
     Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, FixedSizeBinaryArray,
     Float64Array, Int32DictionaryArray, Int64Array, ListArray, RecordBatch, StringArray,
     StringViewArray, StructArray, TimestampMicrosecondArray,
 };
+use teseladb_columns::data::transform::MutableArrayData;
 use teseladb_columns::datatypes::Int64Type;
-use teseladb_columns::ipc::{END_OF_STREAM, StreamItem, StreamReader, StreamWriter};
+use teseladb_columns::ipc::{
+    END_OF_STREAM, StreamItem, StreamReader, StreamWriter, batch_messages,
+};
 use teseladb_columns::schema::{DataType, Field, Schema};
 
 fn batch_of(columns: Vec<(&str, ArrayRef)>) -> RecordBatch {
@@ -124,6 +128,88 @@ fn a_slice_is_written_from_its_first_row() {
     let batch = the_types().slice(1, 2);
     let (_, batches) = read(&write(std::slice::from_ref(&batch)));
     assert_eq!(batches, [batch]);
+}
+
+/// The same rows, each column copied into buffers of its own (the data of a text view compacted too): what a
+/// slice holds and no more.
+fn copied(batch: &RecordBatch) -> RecordBatch {
+    let columns = batch
+        .columns()
+        .iter()
+        .map(|column| {
+            let data = column.to_data();
+            let mut copy = MutableArrayData::new(vec![&data], true, data.len());
+            copy.try_extend(0, 0, data.len()).unwrap();
+            let data = copy.freeze();
+            match data.data_type() {
+                DataType::Utf8View => Rc::new(StringViewArray::from(data).gc()) as ArrayRef,
+                _ => make_array(data),
+            }
+        })
+        .collect();
+    RecordBatch::try_new(batch.schema(), columns).unwrap()
+}
+
+/// The body of a batch's message. Bodies are compared by length: the bits past the last row in the last byte of a
+/// bitmap belong to no row and may differ.
+fn body(batch: &RecordBatch) -> Vec<u8> {
+    batch_messages(batch).unwrap().pop().expect("the batch's message").body
+}
+
+/// A batch of many rows with long values: texts, bytes, views, flags, lists and a struct of texts.
+fn many_rows() -> RecordBatch {
+    const ROWS: usize = 200;
+    let text: Vec<Option<String>> = (0..ROWS)
+        .map(|i| (i % 7 != 3).then(|| format!("value number {i} of a long column")))
+        .collect();
+    let bytes: Vec<Vec<u8>> = (0..ROWS).map(|i| vec![(i % 251) as u8; 40]).collect();
+    let flags: Vec<Option<bool>> = (0..ROWS).map(|i| (i % 5 != 0).then_some(i % 2 == 0)).collect();
+    let lists = ListArray::from_iter_primitive::<Int64Type, _, _>(
+        (0..ROWS).map(|i| Some((0..i % 9).map(|v| Some(v as i64)).collect::<Vec<_>>())),
+    );
+    let inner = StructArray::from(vec![(
+        Rc::new(Field::new("city", DataType::Utf8, true)),
+        Rc::new(StringArray::from(text.clone())) as ArrayRef,
+    )]);
+    batch_of(vec![
+        ("name", Rc::new(StringArray::from(text.clone()))),
+        (
+            "view",
+            Rc::new(StringViewArray::from(text.iter().map(Option::as_deref).collect::<Vec<_>>())),
+        ),
+        ("bytes", Rc::new(BinaryArray::from(bytes.iter().map(Vec::as_slice).collect::<Vec<_>>()))),
+        ("ok", Rc::new(BooleanArray::from(flags))),
+        ("tags", Rc::new(lists)),
+        ("address", Rc::new(inner)),
+    ])
+}
+
+#[test]
+fn a_slice_of_a_longer_batch_is_written_with_only_its_rows() {
+    let whole = many_rows();
+    for (start, rows) in [(0, 0), (0, 1), (0, 17), (0, 199), (3, 10), (150, 50)] {
+        let slice = whole.slice(start, rows);
+        let written = body(&slice).len();
+        assert_eq!(written, body(&copied(&slice)).len(), "rows {start}..+{rows}: only their bytes");
+        let (_, batches) = read(&write(std::slice::from_ref(&slice)));
+        assert_eq!(batches, [slice], "rows {start}..+{rows} are read back as they were");
+    }
+    assert!(body(&whole.slice(0, 17)).len() * 5 < body(&whole).len());
+}
+
+#[test]
+fn a_slice_of_the_types_from_the_first_row_is_read_back_as_it_was() {
+    let whole = the_types();
+    for rows in 0..=whole.num_rows() {
+        let slice = whole.slice(0, rows);
+        assert_eq!(
+            body(&slice).len(),
+            body(&copied(&slice)).len(),
+            "{rows} rows: only their bytes"
+        );
+        let (_, batches) = read(&write(std::slice::from_ref(&slice)));
+        assert_eq!(batches, [slice]);
+    }
 }
 
 #[test]

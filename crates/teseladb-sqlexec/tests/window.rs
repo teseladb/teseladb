@@ -1,6 +1,7 @@
 //! The window functions (025 FR-051): the input sorted by the keys of the partitions and the order, each partition
 //! evaluated with its frames `ROWS`, `RANGE` and `GROUPS`, a window without partition over the whole input, the same
-//! rows under any budget, and a partition that does not fit failing with 146.
+//! rows under any budget, a partition over the memory of the operator spilled and read twice, and a partition that
+//! can be neither streamed nor spilled failing with 146.
 
 mod sql;
 
@@ -168,11 +169,60 @@ fn a_spilled_partition_holds_no_more_than_the_memory_of_the_operator() {
     assert!(peak < unlimited_account.peak(), "{peak} vs {}", unlimited_account.peak());
 }
 
+/// Statements whose frames reach the end of the partition and which held the partition before: `cume_dist` (peer
+/// groups of ~330 rows and of over 1,000 rows, ascending and descending), `first_value`, `last_value` and `nth_value`
+/// from a row, peers or groups to the end, and aggregates over `RANGE` and `GROUPS` frames starting at an offset
+/// before or after the current row. The values picked are of the order column, or of `_id` ordered by `_id`, so ties
+/// do not make them depend on the order of the peers.
+const HELD_BEFORE: [&str; 4] = [
+    "SELECT _id, cume_dist() OVER (ORDER BY qty / 5), cume_dist() OVER (ORDER BY qty), first_value(amount) OVER (ORDER BY _id ROWS BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING), last_value(_id) OVER (ORDER BY _id ROWS BETWEEN 5 FOLLOWING AND UNBOUNDED FOLLOWING), nth_value(qty, 3) OVER (ORDER BY _id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM events",
+    "SELECT country, _id, first_value(qty) OVER (PARTITION BY country ORDER BY qty RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), nth_value(qty, 100) OVER (PARTITION BY country ORDER BY qty GROUPS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING), last_value(_id) OVER (PARTITION BY country ORDER BY _id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), nth_value(_id, 2) OVER (PARTITION BY country ORDER BY _id ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) FROM events",
+    "SELECT country, _id, sum(qty) OVER (PARTITION BY country ORDER BY ts RANGE BETWEEN 1000000 PRECEDING AND UNBOUNDED FOLLOWING), count(*) OVER (PARTITION BY country ORDER BY ts RANGE BETWEEN 500000 FOLLOWING AND UNBOUNDED FOLLOWING), max(amount) OVER (PARTITION BY country ORDER BY qty GROUPS BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING), min(_id) OVER (PARTITION BY country ORDER BY qty GROUPS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) FROM events",
+    "SELECT _id, sum(qty) OVER (ORDER BY ts DESC RANGE BETWEEN 2000000 PRECEDING AND UNBOUNDED FOLLOWING), avg(amount) OVER (ORDER BY qty DESC GROUPS BETWEEN 3 FOLLOWING AND UNBOUNDED FOLLOWING), cume_dist() OVER (ORDER BY qty DESC), first_value(qty) OVER (ORDER BY qty GROUPS BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING), first_value(ts) OVER (ORDER BY ts RANGE BETWEEN 3000000 FOLLOWING AND UNBOUNDED FOLLOWING) FROM events",
+];
+
+#[test]
+fn cume_dist_first_last_and_nth_value_and_offset_frames_to_the_end_are_spilled_with_the_same_rows()
+{
+    let catalogue = Catalogue::operators();
+    let small = env().with_operator_memory_limit(8 * 1024);
+    for sql in HELD_BEFORE {
+        let (expected, _) = catalogue.run_in(sql, None, &env()).expect("a run");
+        for units in [None, Some(7u64), Some(97)] {
+            let (out, stats) = catalogue
+                .run_in(sql, units, &small)
+                .unwrap_or_else(|e| panic!("{sql} at {units:?}: {e}"));
+            assert_eq!(sorted(text_rows(&out)), sorted(text_rows(&expected)), "{sql} {units:?}");
+            assert!(stats.io_requests > 0, "{sql}: the partitions are spilled");
+            assert_eq!(stats.over_budget, 0, "{sql} {units:?}: {stats:?}");
+        }
+    }
+}
+
+#[test]
+fn cume_dist_over_spilled_peer_groups_is_the_share_of_rows_up_to_the_end_of_each_group() {
+    let catalogue = Catalogue::operators();
+    let small = env().with_operator_memory_limit(8 * 1024);
+    let events = tables::events();
+    let n = events.len() as f64;
+    let mut expected: Vec<String> = Vec::new();
+    for e in &events {
+        let low = events.iter().filter(|r| r.qty / 5 <= e.qty / 5).count() as f64;
+        let fine = events.iter().filter(|r| r.qty <= e.qty).count() as f64;
+        expected.push(format!("{}|{:.4}|{:.4}", e.id, low / n, fine / n));
+    }
+    let sql = "SELECT _id, cume_dist() OVER (ORDER BY qty / 5), cume_dist() OVER (ORDER BY qty) FROM events";
+    let (out, stats) = catalogue.run_in(sql, Some(97), &small).expect("spilled");
+    assert!(stats.io_requests > 0, "the partition is spilled");
+    assert_eq!(sorted(text_rows(&out)), sorted(expected));
+}
+
 #[test]
 fn a_frame_that_is_not_streamed_nor_spilled_past_the_memory_of_the_operator_fails_with_146() {
     let catalogue = Catalogue::operators();
     let small = env().with_operator_memory_limit(16 * 1024);
-    let sql = "SELECT cume_dist() OVER (ORDER BY _id) FROM events";
+    // `nth_value` from the end of the frame (a negative `n`) still holds its partition.
+    let sql = "SELECT nth_value(qty, -2) OVER (ORDER BY _id ROWS BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING) FROM events";
     let error = catalogue.run_in(sql, Some(97), &small).expect_err("the partition does not fit");
     assert_eq!(teseladb_sqlexec::error::code_of(&error), Some(146), "{error}");
 }

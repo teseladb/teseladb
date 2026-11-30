@@ -1588,7 +1588,7 @@ mod tests {
     };
 
     use crate::assert_optimized_plan_eq_snapshot;
-    use crate::expr::test::function_stub::{count, sum};
+    use crate::expr::function_stub::{count, sum};
     use crate::optimizer::OptimizerContext;
     use crate::optimizer::optimizer::Optimizer;
     use crate::optimizer::simplify_expressions::SimplifyExpressions;

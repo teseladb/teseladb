@@ -175,7 +175,7 @@ fn check_order(name: &str, plan: &[PlannedRange], stages: &[ScanStage]) {
     }
     // A scan can read a row group more than once, so count each visit.
     let mut visit = 0;
-    let mut last_start = std::collections::HashMap::new();
+    let mut last_start = <teseladb_columns::hash_table::HashMap<_, _>>::default();
     for (idx, p) in plan.iter().enumerate() {
         if idx > 0 && plan[idx - 1].row_group != p.row_group {
             visit += 1;

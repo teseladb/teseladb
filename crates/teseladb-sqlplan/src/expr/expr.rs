@@ -250,14 +250,14 @@ impl From<teseladb_sqlparse::ast::NullTreatment> for NullTreatment {
 ///
 /// Here is an example that finds all literals in an `Expr` tree:
 /// ```
-/// # use std::collections::{HashSet};
+/// # use teseladb_sqlplan::common::HashSet;
 /// use teseladb_sqlplan::common::ScalarValue;
 /// # use teseladb_sqlplan::expr::{col, Expr, lit};
 /// use teseladb_sqlplan::common::tree_node::{TreeNode, TreeNodeRecursion};
 /// // Expression a = 5 AND b = 6
 /// let expr = col("a").eq(lit(5)) & col("b").eq(lit(6));
-/// // find all literals in a HashMap
-/// let mut scalars = HashSet::new();
+/// // find all literals in a set
+/// let mut scalars: HashSet<&ScalarValue> = HashSet::default();
 /// // apply recursively visits all nodes in the expression tree
 /// expr.apply(|e| {
 ///     if let Expr::Literal(scalar, _) = e {
@@ -1839,7 +1839,6 @@ impl Expr {
     ///
     /// # Example
     /// ```
-    /// # use std::collections::HashSet;
     /// # use teseladb_sqlplan::common::Column;
     /// # use teseladb_sqlplan::expr::col;
     /// // For an expression `a + (b * a)`
@@ -1873,7 +1872,6 @@ impl Expr {
     ///
     /// # Example
     /// ```
-    /// # use std::collections::HashMap;
     /// # use teseladb_sqlplan::common::Column;
     /// # use teseladb_sqlplan::expr::col;
     /// // For an expression `a + (b * a)`
@@ -3277,7 +3275,7 @@ pub fn physical_name(expr: &Expr) -> Result<String> {
 #[cfg(test)]
 mod test {
     use crate::expr::expr_fn::col;
-    use crate::expr::test::function_stub::max_udaf;
+    use crate::expr::function_stub::max_udaf;
     use crate::expr::{
         ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Volatility, case, lit,
         placeholder, qualified_wildcard, wildcard, wildcard_with_options,

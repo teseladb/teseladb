@@ -2161,7 +2161,6 @@ fn simplify_right_is_one_case(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::assert_contains;
     use crate::common::{DFSchemaRef, ToDFSchema};
     use crate::expr::{
         expr::WindowFunction,
@@ -2184,6 +2183,7 @@ mod tests {
         array::{BooleanArray, Float64Array, Int32Array, StructArray},
         datatypes::{FieldRef, Fields},
     };
+    use teseladb_sqltest::assert_contains;
 
     // ------------------------------
     // --- ExprSimplifier tests -----

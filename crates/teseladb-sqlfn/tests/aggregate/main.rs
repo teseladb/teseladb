@@ -190,6 +190,46 @@ fn distinct_counts_and_sums_merge_their_sets() -> Result<()> {
 }
 
 #[test]
+fn distinct_counts_of_texts_floats_and_booleans_merge_their_sets() -> Result<()> {
+    let count = aggregate::count::count_udaf();
+    let texts = |values: &[Option<&str>]| -> Vec<ArrayRef> {
+        vec![Rc::new(StringArray::from(values.to_vec()))]
+    };
+    let parts = vec![
+        texts(&[Some("a"), Some("b"), None]),
+        texts(&[Some("b"), Some("c")]),
+        texts(&[Some("a"), Some("")]),
+    ];
+    let (whole, merged) =
+        whole_and_merged(&count, &Call::new(&[DataType::Utf8], &[], true), &parts)?;
+    assert_eq!(
+        (whole.clone(), merged),
+        (ScalarValue::Int64(Some(4)), whole),
+        "a, b, c and the empty text"
+    );
+
+    let parts = vec![
+        floats(&[Some(1.5), Some(2.0), None]),
+        floats(&[Some(2.0), Some(f64::NAN)]),
+        floats(&[Some(1.5), Some(f64::NAN)]),
+    ];
+    let (whole, merged) =
+        whole_and_merged(&count, &Call::new(&[DataType::Float64], &[], true), &parts)?;
+    assert_eq!((whole.clone(), merged), (ScalarValue::Int64(Some(3)), whole), "NaN counts once");
+
+    // Booleans take the accumulator of any kind of value, a set of the values themselves.
+    let booleans = |values: &[Option<bool>]| -> Vec<ArrayRef> {
+        vec![Rc::new(BooleanArray::from(values.to_vec()))]
+    };
+    let parts =
+        vec![booleans(&[Some(true), None]), booleans(&[Some(true)]), booleans(&[Some(false)])];
+    let (whole, merged) =
+        whole_and_merged(&count, &Call::new(&[DataType::Boolean], &[], true), &parts)?;
+    assert_eq!((whole.clone(), merged), (ScalarValue::Int64(Some(2)), whole));
+    Ok(())
+}
+
+#[test]
 fn an_approximate_count_of_distinct_values_merges_its_sketches() -> Result<()> {
     let call = Call::new(&[DataType::Int64], &[], false);
     let parts: Vec<Vec<ArrayRef>> = (0..4)

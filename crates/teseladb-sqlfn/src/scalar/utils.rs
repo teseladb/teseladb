@@ -585,7 +585,7 @@ pub mod test {
                         }
                     }
                 } else if let Err(error) = return_field {
-                    teseladb_sqlplan::assert_contains!(
+                    teseladb_sqltest::assert_contains!(
                         expected_error.strip_backtrace(),
                         error.strip_backtrace()
                     );

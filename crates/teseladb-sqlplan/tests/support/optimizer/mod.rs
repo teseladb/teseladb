@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use crate::assert_contains;
 use crate::common::Result;
 use crate::common::config::ConfigOptions;
 use crate::expr::{LogicalPlan, LogicalPlanBuilder, logical_plan::table_scan};
@@ -11,6 +10,7 @@ use crate::optimizer::optimizer::Optimizer;
 use crate::optimizer::{OptimizerContext, OptimizerRule};
 use std::rc::Rc;
 use teseladb_columns::datatypes::{DataType, Field, Schema};
+use teseladb_sqltest::assert_contains;
 
 pub mod evaluator;
 pub mod functions;

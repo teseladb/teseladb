@@ -466,7 +466,6 @@ impl MapArray {
     /// Useful for tests, this should not be used for performance sensitive operations
     ///
     /// ```
-    /// use std::collections::HashMap;
     /// # use teseladb_columns::array::{MapArray, Int32Array, StringArray};
     ///
     /// let map = vec![

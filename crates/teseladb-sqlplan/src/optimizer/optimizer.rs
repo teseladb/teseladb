@@ -718,12 +718,12 @@ mod tests {
 
     use teseladb_columns::datatypes::Metadata;
 
-    use crate::assert_contains;
     use crate::common::error::_plan_err as plan_err;
     use crate::common::tree_node::Transformed;
     use crate::common::{Column, DFSchema, DFSchemaRef, Result, SqlError};
     use crate::expr::logical_plan::EmptyRelation;
     use crate::expr::{Expr, JoinType, LogicalPlan, LogicalPlanBuilder, Projection, col, lit};
+    use teseladb_sqltest::assert_contains;
 
     use crate::optimizer::optimizer::Optimizer;
     use crate::optimizer::test::{test_table_scan, test_table_scan_with_name};

@@ -1371,9 +1371,9 @@ mod tests {
     use crate::physical_expr::expressions::{Column, Literal, col, lit, try_cast};
     use teseladb_sqlplan::expr::lit as expr_lit;
 
-    use teseladb_sqlplan::assert_contains;
     use teseladb_sqlplan::physical_common::physical_expr::fmt_sql;
     use teseladb_sqlplan::plan_error;
+    use teseladb_sqltest::assert_contains;
 
     use crate::physical_expr::planner::logical2physical;
     use teseladb_columns::array::BooleanArray;
