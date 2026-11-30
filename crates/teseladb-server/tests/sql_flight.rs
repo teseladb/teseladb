@@ -55,6 +55,16 @@ fn info(h2: &mut H2, command: &Command, metadata: &[(&str, &str)]) -> Answered {
     h2.call("GetFlightInfo", &[FlightDescriptor::of_command(command).encode()], metadata)
 }
 
+/// `GetFlightInfo` of `command`, then the `DoGet` of its ticket.
+fn info_and_fetch(
+    h2: &mut H2,
+    command: &Command,
+    metadata: &[(&str, &str)],
+) -> (SchemaRef, Vec<RecordBatch>) {
+    let answered = info(h2, command, metadata);
+    fetch(h2, &answered, metadata)
+}
+
 /// The schema and batches of the `FlightData` of a `DoGet`.
 fn batches(data: &[Vec<u8>]) -> (SchemaRef, Vec<RecordBatch>) {
     let mut reader = StreamReader::default();
@@ -119,11 +129,11 @@ fn a_query_gives_its_schema_and_then_its_rows_as_a_stream() {
 fn the_catalogue_commands_list_what_the_user_can_list() {
     let node = node();
     let mut h2 = H2::connect(node.flight_addrs()[0]);
-    let (_, catalogs) = fetch(&mut h2, &info(&mut h2, &Command::GetCatalogs, &[]), &[]);
+    let (_, catalogs) = info_and_fetch(&mut h2, &Command::GetCatalogs, &[]);
     let names = catalogs[0].column(0).as_any().downcast_ref::<StringArray>().unwrap();
     assert_eq!(names.value(0), "teseladb");
     let schemas = Command::GetDbSchemas { catalog: None, pattern: Some("sh%".into()) };
-    let (_, schemas) = fetch(&mut h2, &info(&mut h2, &schemas, &[]), &[]);
+    let (_, schemas) = info_and_fetch(&mut h2, &schemas, &[]);
     assert_eq!(schemas[0].num_rows(), 1);
     let tables = Command::GetTables {
         catalog: None,
@@ -132,12 +142,11 @@ fn the_catalogue_commands_list_what_the_user_can_list() {
         table_types: Vec::new(),
         include_schema: true,
     };
-    let (_, tables) = fetch(&mut h2, &info(&mut h2, &tables, &[]), &[]);
+    let (_, tables) = info_and_fetch(&mut h2, &tables, &[]);
     assert_eq!(tables[0].num_rows(), 1);
-    let (_, types) = fetch(&mut h2, &info(&mut h2, &Command::GetTableTypes, &[]), &[]);
+    let (_, types) = info_and_fetch(&mut h2, &Command::GetTableTypes, &[]);
     assert_eq!(types[0].num_rows(), 2);
-    let (_, sql_info) =
-        fetch(&mut h2, &info(&mut h2, &Command::GetSqlInfo { info: vec![0, 3] }, &[]), &[]);
+    let (_, sql_info) = info_and_fetch(&mut h2, &Command::GetSqlInfo { info: vec![0, 3] }, &[]);
     assert_eq!(sql_info[0].num_rows(), 2);
     node.stop();
 }
@@ -158,7 +167,7 @@ fn a_prepared_statement_runs_until_it_is_closed() {
         panic!("not a prepared statement");
     };
     let run = Command::PreparedStatementQuery { handle: handle.clone() };
-    let (_, got) = fetch(&mut h2, &info(&mut h2, &run, SHOP), SHOP);
+    let (_, got) = info_and_fetch(&mut h2, &run, SHOP);
     assert_eq!(got.iter().map(RecordBatch::num_rows).sum::<usize>(), 5);
     let close = Action {
         kind: ACTION_CLOSE_PREPARED.into(),
