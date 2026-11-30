@@ -12,7 +12,7 @@ pub mod merge;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use teseladb_columns::account::MemoryError;
+use teseladb_columns::account::{Charge, MemoryError};
 use teseladb_columns::datatypes::SchemaRef;
 use teseladb_columns::row::Rows;
 use teseladb_sqlplan::common::{Result, SqlError};
@@ -61,6 +61,8 @@ pub struct ExternalSort {
     fetch: Option<usize>,
     runs: VecDeque<(Batch, Rows)>,
     held: usize,
+    keys_held: usize,
+    outside: Charge,
     disk_runs: VecDeque<(SpillFile, u32)>,
     files: Vec<SpillFile>,
     writer: SpillWriter,
@@ -80,6 +82,8 @@ impl ExternalSort {
             fetch: None,
             runs: VecDeque::new(),
             held: 0,
+            keys_held: 0,
+            outside: Charge::default(),
             disk_runs: VecDeque::new(),
             files: Vec::new(),
             writer: SpillWriter::default(),
@@ -100,6 +104,8 @@ impl ExternalSort {
 
     fn memory_runs(&mut self) -> Vec<RunSource> {
         self.held = 0;
+        self.keys_held = 0;
+        self.outside.resize(0);
         self.runs.drain(..).map(|run| RunSource::Memory(VecDeque::from([run]))).collect()
     }
 
@@ -136,6 +142,9 @@ impl ExternalSort {
         }
         let (sorted, keys) = sort_batch(&self.keys, &slice)?;
         self.held += sorted.get_array_memory_size() + keys.size();
+        // The keys are not buffers: their bytes are charged to the statement here, the batches by their buffers.
+        self.keys_held += keys.size();
+        self.outside.hold(&env.memory, self.keys_held);
         self.runs.push_back((sorted, keys));
         let pressure = match env.memory.check() {
             Err(error @ MemoryError::StatementLimit { .. }) => {

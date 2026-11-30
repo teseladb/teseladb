@@ -23,6 +23,7 @@ use core::slice;
 use std::ptr::NonNull;
 use std::{fmt::Debug, fmt::Formatter};
 
+use crate::account::Charge;
 use crate::buffer::alloc::Deallocation;
 use crate::buffer::kinds::dangling_ptr;
 
@@ -45,6 +46,9 @@ pub(crate) struct Bytes {
 
     /// how to deallocate this region
     deallocation: Deallocation,
+
+    /// The bytes of the region, charged to the statement that reserved them (025 FR-034).
+    charge: Charge,
 }
 
 impl Bytes {
@@ -62,7 +66,17 @@ impl Bytes {
     /// bytes. If the `ptr` and `capacity` come from a `Buffer`, then this is guaranteed.
     #[inline]
     pub(crate) unsafe fn new(ptr: NonNull<u8>, len: usize, deallocation: Deallocation) -> Bytes {
-        Bytes { ptr, len, deallocation }
+        Bytes { ptr, len, deallocation, charge: Charge::default() }
+    }
+
+    /// The region is charged as `charge` says: it gives the bytes back when it is freed.
+    pub(crate) fn set_charge(&mut self, charge: Charge) {
+        self.charge = charge;
+    }
+
+    /// Takes the charge of the region, which leaves with its memory.
+    pub(crate) fn take_charge(&mut self) -> Charge {
+        std::mem::take(&mut self.charge)
     }
 
     fn as_slice(&self) -> &[u8] {
@@ -130,6 +144,7 @@ impl Bytes {
                     self.ptr = ptr;
                     self.len = new_len;
                     self.deallocation = Deallocation::Standard(new_layout);
+                    self.charge.resize(new_layout.size());
                     on_reallocated(ptr);
 
                     return Ok(());
