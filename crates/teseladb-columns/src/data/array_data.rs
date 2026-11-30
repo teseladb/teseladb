@@ -600,13 +600,12 @@ impl ArrayData {
                 }
                 BufferSpec::VariableWidth => {
                     let buffer_len = match self.data_type {
+                        // An empty array may have no offsets at all: its values take no bytes.
                         DataType::Utf8 | DataType::Binary => {
-                            let offsets = self.typed_offsets::<i32>()?;
-                            (offsets[self.len] - offsets[0]) as usize
+                            offsets_span(self.typed_offsets::<i32>()?).map_or(0, |(_, len)| len)
                         }
                         DataType::LargeUtf8 | DataType::LargeBinary => {
-                            let offsets = self.typed_offsets::<i64>()?;
-                            (offsets[self.len] - offsets[0]) as usize
+                            offsets_span(self.typed_offsets::<i64>()?).map_or(0, |(_, len)| len)
                         }
                         _ => {
                             return Err(ArrowError::NotYetImplemented(format!(
@@ -3187,6 +3186,24 @@ mod tests {
             .add_buffer(Buffer::from_slice_ref(values))
             .build()
             .unwrap()
+    }
+
+    #[test]
+    fn an_empty_string_or_binary_array_without_offsets_weighs_its_offset_and_no_values() {
+        for data_type in
+            [DataType::Utf8, DataType::Binary, DataType::LargeUtf8, DataType::LargeBinary]
+        {
+            let empty = ArrayData::builder(data_type.clone())
+                .len(0)
+                // No offsets (an empty buffer aligned for both offset widths), no values.
+                .add_buffer(Buffer::from_vec(Vec::<i64>::new()))
+                .add_buffer(Buffer::from_vec(Vec::<u8>::new()))
+                .build()
+                .unwrap();
+            let width = if matches!(data_type, DataType::Utf8 | DataType::Binary) { 4 } else { 8 };
+            // The one offset an empty array would have, and no values.
+            assert_eq!(empty.get_slice_memory_size().unwrap(), width, "{data_type}");
+        }
     }
 
     #[test]
