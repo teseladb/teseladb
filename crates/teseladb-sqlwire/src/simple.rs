@@ -149,25 +149,31 @@ pub fn split(text: &str) -> Vec<&str> {
     out
 }
 
-/// Whether a statement holds only blanks and comments.
+/// Whether a statement holds only blanks and comments. A statement of symbols alone is not blank: it is the
+/// engine's to refuse as an error of syntax.
 pub fn is_blank(statement: &str) -> bool {
-    words(statement).next().is_none()
+    skip_blanks(statement).is_empty()
+}
+
+/// `text` after its leading blanks and comments; a comment that does not end takes the rest.
+fn skip_blanks(mut rest: &str) -> &str {
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix("--") {
+            rest = after.split_once('\n').map_or("", |(_, r)| r);
+        } else if let Some(after) = rest.strip_prefix("/*") {
+            rest = after.split_once("*/").map_or("", |(_, r)| r);
+        } else {
+            return rest;
+        }
+    }
 }
 
 /// The words of a statement outside its comments, lowercased, up to its first quote or symbol.
 fn words(statement: &str) -> impl Iterator<Item = String> + '_ {
     let mut rest = statement;
     std::iter::from_fn(move || {
-        loop {
-            rest = rest.trim_start();
-            if let Some(after) = rest.strip_prefix("--") {
-                rest = after.split_once('\n').map_or("", |(_, r)| r);
-            } else if let Some(after) = rest.strip_prefix("/*") {
-                rest = after.split_once("*/").map_or("", |(_, r)| r);
-            } else {
-                break;
-            }
-        }
+        rest = skip_blanks(rest);
         let end = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
         if end == 0 {
             return None;
@@ -184,7 +190,9 @@ pub fn classify(statement: &str) -> Kind {
     let first = w.first().map(String::as_str);
     let second = w.get(1).map(String::as_str);
     match (first, second) {
-        (None, _) => Kind::Empty,
+        (None, _) if is_blank(statement) => Kind::Empty,
+        // Symbols without a word: the engine refuses them with their syntax error.
+        (None, _) => Kind::Run,
         (Some("begin"), _) => Kind::Begin("BEGIN"),
         (Some("start"), Some("transaction")) => Kind::Begin("START TRANSACTION"),
         (Some("commit" | "end"), _) => Kind::End("COMMIT"),

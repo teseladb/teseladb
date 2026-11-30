@@ -61,9 +61,25 @@ fn quotes_dollar_tags_and_comments_that_never_end_keep_the_rest_in_one_statement
     // A dollar that starts no tag is an ordinary character.
     assert_eq!(split("SELECT $1$; x"), ["SELECT $1$", " x"]);
     assert_eq!(split("SELECT $a; x"), ["SELECT $a", " x"]);
-    // A last statement of symbols alone has no words: it is blank and dropped.
-    assert_eq!(split("SELECT 1; $"), ["SELECT 1"]);
+    // A last statement of symbols alone is not blank: it stays, for the engine to refuse.
+    assert_eq!(split("SELECT 1; $"), ["SELECT 1", " $"]);
     assert_eq!(split("SELECT 1;  "), ["SELECT 1"], "a blank last statement is dropped");
+}
+
+#[test]
+fn a_statement_of_symbols_alone_is_an_error_of_syntax_not_an_empty_one() {
+    assert!(!is_blank(" $ "));
+    assert_eq!(classify(" $ "), Kind::Run);
+    let mut h = ready();
+    let answer = h.send(&[Frontend::Query("SELECT n FROM t; $".into())]);
+    let n = answer.len();
+    assert_eq!(answer[n - 3], Backend::CommandComplete("SELECT 5".into()));
+    assert_eq!(sqlstate_of(&answer[n - 2]), Some(sqlstate::SYNTAX_ERROR), "{answer:?}");
+    assert_eq!(answer[n - 1], Backend::ReadyForQuery(TxStatus::Idle));
+    let answer = h.send(&[Frontend::Query(";".into())]);
+    assert_eq!(answer[0], Backend::EmptyQueryResponse, "a lone `;` is still empty");
+    let answer = h.send(&[parse("", "$"), Frontend::Sync]);
+    assert_eq!(sqlstate_of(&answer[0]), Some(sqlstate::SYNTAX_ERROR), "{answer:?}");
 }
 
 #[test]
