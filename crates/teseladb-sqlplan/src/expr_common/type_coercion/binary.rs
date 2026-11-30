@@ -4,8 +4,8 @@
 
 //! Coercion rules for matching argument types for binary operators
 
-use std::collections::HashMap;
-use std::collections::HashSet;
+use crate::common::HashMap;
+use crate::common::HashSet;
 use std::rc::Rc;
 
 use crate::expr_common::operator::Operator;

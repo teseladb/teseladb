@@ -287,8 +287,8 @@ fn the_maps_of_the_plan_hash_with_the_seed_of_their_thread() {
 
 #[test]
 fn a_text_hashes_in_a_column_by_its_bytes_whatever_kind_of_column_holds_it() {
-    use std::collections::HashSet;
     use teseladb_columns::array::{BinaryArray, LargeStringArray, StringArray};
+    use teseladb_sqlplan::common::HashSet;
     use teseladb_sqlplan::common::hash_utils::{RandomState, create_hashes};
 
     let state = RandomState::with_seed(7);

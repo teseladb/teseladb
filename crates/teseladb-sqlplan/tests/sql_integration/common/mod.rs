@@ -2,10 +2,10 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-#[cfg(test)]
-use std::collections::HashMap;
 use std::fmt::Debug;
 use std::{rc::Rc, vec};
+#[cfg(test)]
+use teseladb_sqlplan::common::HashMap;
 
 use teseladb_columns::datatypes::*;
 use teseladb_sqlplan::common::config::ConfigOptions;

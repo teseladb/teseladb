@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use std::collections::HashSet;
+use crate::common::HashSet;
 use std::ops::ControlFlow;
 use std::rc::Rc;
 
@@ -870,7 +870,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     Some(exprs) => (*exprs).clone(),
                     None => {
                         #[allow(clippy::allow_attributes, clippy::mutable_key_type)]
-                        let mut columns = HashSet::new();
+                        let mut columns = <HashSet<_>>::default();
                         for expr in &aggr_expr {
                             expr.apply(|expr| {
                                 if let Expr::Column(c) = expr {
@@ -944,7 +944,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 // they may not appear there either
                 reject_window_functions(&filter_expr, "WHERE", QUALIFY_HELP, window_span)?;
 
-                let mut using_columns = HashSet::new();
+                let mut using_columns = <HashSet<_>>::default();
                 expr_to_columns(&filter_expr, &mut using_columns)?;
                 let mut schema_stack: Vec<Vec<&DFSchema>> =
                     vec![vec![plan.schema()], fallback_schemas];

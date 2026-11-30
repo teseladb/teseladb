@@ -4,6 +4,7 @@
 
 //! Expression simplification API
 
+use crate::common::HashSet;
 use crate::common::config::ConfigOptions;
 use crate::common::error::{_exec_error as exec_error, _internal_err as internal_err};
 use crate::common::float_semantics::has_float_leaf;
@@ -32,7 +33,6 @@ use crate::expr::{
 };
 use crate::optimizer::evaluator::create_physical_expr;
 use std::borrow::Cow;
-use std::collections::HashSet;
 use std::ops::Not;
 use std::rc::Rc;
 use teseladb_columns::{
@@ -1625,8 +1625,10 @@ impl TreeNodeRewriter for Simplifier<'_> {
                 let rhs = to_inlist(*right).unwrap();
                 #[allow(clippy::allow_attributes, clippy::mutable_key_type)]
                 // Expr contains Rc with interior mutability but is intentionally used as hash key
-                let mut seen: HashSet<Expr> =
-                    HashSet::with_capacity(lhs.list.len() + rhs.list.len());
+                let mut seen: HashSet<Expr> = <HashSet<_>>::with_capacity_and_hasher(
+                    lhs.list.len() + rhs.list.len(),
+                    Default::default(),
+                );
                 let list = lhs
                     .list
                     .into_iter()

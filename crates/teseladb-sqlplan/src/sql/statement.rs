@@ -18,8 +18,8 @@ use crate::expr::{
     Statement as PlanStatement, ToStringifiedPlan,
 };
 use teseladb_sqlparse::ast::{
-    Expr as SQLExpr, Ident, ObjectName, Set, ShowStatementFilter, ShowStatementIn,
-    ShowStatementOptions, Statement, UnaryOperator,
+    AnalyzeFormatKind, Expr as SQLExpr, Ident, ObjectName, Set, ShowStatementFilter,
+    ShowStatementIn, ShowStatementOptions, Statement, UnaryOperator,
 };
 
 /// The name of the option that holds the time zone of a session.
@@ -69,17 +69,29 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         planner_context: &mut PlannerContext,
     ) -> Result<LogicalPlan> {
         match statement {
-            Statement::Explain { verbose, statement, analyze, format, .. } => {
-                let format = format
-                    .map(|format| ExplainFormat::from_str(&format.to_string()))
-                    .transpose()?;
-                let options = ExplainStatementOptions {
-                    analyze,
-                    verbose,
-                    format,
-                    analyze_level: None,
-                    analyze_categories: None,
-                    show_statistics: None,
+            Statement::Explain { verbose, statement, analyze, format, options, .. } => {
+                // The original reads EXPLAIN with its own grammar: the option list `(ANALYZE, LEVEL dev, ...)`
+                // and `FORMAT <name>` with the name alone. The node's analyser gives both here.
+                let options = match options {
+                    Some(raw) => ExplainStatementOptions::from_utility_options(&raw)?,
+                    None => {
+                        let format = format
+                            .map(|format| match format {
+                                AnalyzeFormatKind::Keyword(name)
+                                | AnalyzeFormatKind::Assignment(name) => {
+                                    ExplainFormat::from_str(&name.to_string())
+                                }
+                            })
+                            .transpose()?;
+                        ExplainStatementOptions {
+                            analyze,
+                            verbose,
+                            format,
+                            analyze_level: None,
+                            analyze_categories: None,
+                            show_statistics: None,
+                        }
+                    }
                 };
                 self.explain_to_plan(options, *statement)
             }

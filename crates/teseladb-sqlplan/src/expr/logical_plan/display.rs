@@ -4,7 +4,7 @@
 
 //! This module provides logic for displaying LogicalPlans in various styles
 
-use std::collections::HashMap;
+use crate::common::HashMap;
 use std::fmt;
 
 use crate::expr::{
@@ -348,7 +348,13 @@ pub struct PgJsonVisitor<'a, 'b> {
 impl<'a, 'b> PgJsonVisitor<'a, 'b> {
     /// A visitor that writes the plan as JSON to a formatter.
     pub fn new(f: &'a mut fmt::Formatter<'b>) -> Self {
-        Self { f, objects: HashMap::new(), next_id: 0, with_schema: false, parent_ids: Vec::new() }
+        Self {
+            f,
+            objects: <HashMap<_, _>>::default(),
+            next_id: 0,
+            with_schema: false,
+            parent_ids: Vec::new(),
+        }
     }
 
     /// Sets a flag which controls if the output schema is displayed

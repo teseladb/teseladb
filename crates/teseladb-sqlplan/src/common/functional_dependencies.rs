@@ -542,7 +542,7 @@ fn get_target_indices_from_dependencies<'a>(
     dependencies: impl IntoIterator<Item = &'a FunctionalDependence>,
     group_by_input_indices: &[Option<usize>],
 ) -> Option<Vec<usize>> {
-    let mut combined_target_indices = HashSet::new();
+    let mut combined_target_indices = <HashSet<_>>::default();
     for dependency in dependencies {
         // If the GROUP BY expression contains a determinant key, we can use
         // the associated fields after aggregation even if they are not part
@@ -611,7 +611,8 @@ pub fn get_required_sort_exprs_indices(
 ) -> Vec<usize> {
     let dependencies = schema.functional_dependencies();
 
-    let mut known_field_indices = HashSet::with_capacity(sort_input_indices.len());
+    let mut known_field_indices =
+        <HashSet<_>>::with_capacity_and_hasher(sort_input_indices.len(), Default::default());
     let mut required_sort_expr_indices = Vec::with_capacity(sort_input_indices.len());
 
     for (sort_expr_idx, field_idx) in sort_input_indices.iter().enumerate() {

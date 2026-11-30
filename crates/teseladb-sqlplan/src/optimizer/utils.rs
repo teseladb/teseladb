@@ -4,7 +4,8 @@
 
 //! Utility functions leveraged by the query optimizer rules
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use crate::common::{HashMap, HashSet};
+use std::collections::BTreeSet;
 
 use crate::common::TableReference;
 use crate::common::cast::as_boolean_array;

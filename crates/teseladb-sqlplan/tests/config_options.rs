@@ -1,7 +1,7 @@
 //! Every option of the session can be set by its key to the text it is shown with, and reads
 //! back the same; a boolean option takes both values; an unknown key or namespace is a configuration error.
 
-use std::collections::HashMap;
+use teseladb_sqlplan::common::HashMap;
 
 use teseladb_sqlplan::common::config::{ConfigEntry, ConfigOptions};
 

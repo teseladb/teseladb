@@ -201,8 +201,9 @@ impl From<BTreeMap<String, String>> for Metadata {
     }
 }
 
-impl From<HashMap<String, String>> for Metadata {
-    fn from(map: HashMap<String, String>) -> Self {
+/// A map with any hasher: the metadata keeps its entries in order, so the hasher of the map does not matter.
+impl<S> From<HashMap<String, String, S>> for Metadata {
+    fn from(map: HashMap<String, String, S>) -> Self {
         map.into_iter().collect::<BTreeMap<_, _>>().into()
     }
 }
@@ -274,8 +275,8 @@ impl IntoIterator for Metadata {
     }
 }
 
-impl PartialEq<HashMap<String, String>> for Metadata {
-    fn eq(&self, other: &HashMap<String, String>) -> bool {
+impl<S: std::hash::BuildHasher> PartialEq<HashMap<String, String, S>> for Metadata {
+    fn eq(&self, other: &HashMap<String, String, S>) -> bool {
         self.len() == other.len()
             && self.iter().all(|(k, v)| other.get(k).is_some_and(|other_v| v == other_v))
     }

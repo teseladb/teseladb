@@ -3,10 +3,8 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::common::error::{_plan_err, Result};
-use std::{
-    collections::{HashMap, HashSet},
-    rc::Rc,
-};
+use crate::common::{HashMap, HashSet};
+use std::rc::Rc;
 use teseladb_columns::{
     array::{
         Array, ArrayRef, AsArray, DictionaryArray, FixedSizeListArray, GenericListArray,

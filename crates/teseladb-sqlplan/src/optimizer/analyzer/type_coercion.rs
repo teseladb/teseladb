@@ -1493,7 +1493,7 @@ mod test {
     use std::rc::Rc;
 
     use teseladb_columns::datatypes::DataType::Utf8;
-    use teseladb_columns::datatypes::{DataType, Field, Schema, SchemaBuilder, TimeUnit};
+    use teseladb_columns::datatypes::{DataType, Field, Metadata, Schema, SchemaBuilder, TimeUnit};
     use teseladb_sqltest::assert_snapshot;
 
     use crate::assert_analyzed_plan_with_config_eq_snapshot;
@@ -1528,7 +1528,7 @@ mod test {
             schema: Rc::new(
                 DFSchema::from_unqualified_fields(
                     vec![Field::new("a", data_type, true)].into(),
-                    std::collections::HashMap::new(),
+                    Metadata::default(),
                 )
                 .unwrap(),
             ),
@@ -2223,7 +2223,7 @@ mod test {
             produce_one_row: false,
             schema: Rc::new(DFSchema::from_unqualified_fields(
                 vec![Field::new("a", DataType::Decimal128(12, 4), true)].into(),
-                std::collections::HashMap::new(),
+                Metadata::default(),
             )?),
         }));
         let plan = LogicalPlan::Projection(Projection::try_new(vec![expr], empty)?);
@@ -2587,7 +2587,7 @@ mod test {
         // gt
         let schema = Rc::new(DFSchema::from_unqualified_fields(
             vec![Field::new("a", DataType::Int64, true)].into(),
-            std::collections::HashMap::new(),
+            Metadata::default(),
         )?);
         let mut rewriter = TypeCoercionRewriter::new(&schema);
         let expr = is_true(lit(12i32).gt(lit(13i64)));
@@ -2598,7 +2598,7 @@ mod test {
         // eq
         let schema = Rc::new(DFSchema::from_unqualified_fields(
             vec![Field::new("a", DataType::Int64, true)].into(),
-            std::collections::HashMap::new(),
+            Metadata::default(),
         )?);
         let mut rewriter = TypeCoercionRewriter::new(&schema);
         let expr = is_true(lit(12i32).eq(lit(13i64)));
@@ -2609,7 +2609,7 @@ mod test {
         // lt
         let schema = Rc::new(DFSchema::from_unqualified_fields(
             vec![Field::new("a", DataType::Int64, true)].into(),
-            std::collections::HashMap::new(),
+            Metadata::default(),
         )?);
         let mut rewriter = TypeCoercionRewriter::new(&schema);
         let expr = is_true(lit(12i32).lt(lit(13i64)));
@@ -2693,7 +2693,7 @@ mod test {
                 Field::new("decimal", DataType::Decimal128(10, 10), true),
             ]
             .into(),
-            std::collections::HashMap::new(),
+            Metadata::default(),
         )?);
 
         let case = Case {
@@ -2789,7 +2789,7 @@ mod test {
                 Field::new("list", DataType::List(inner_field), true),
             ]
             .into(),
-            std::collections::HashMap::new(),
+            Metadata::default(),
         )?);
 
         test_case_expression!(
@@ -2853,7 +2853,7 @@ mod test {
                 Field::new("list", DataType::List(inner_field), true),
             ]
             .into(),
-            std::collections::HashMap::new(),
+            Metadata::default(),
         )?);
 
         // large list and list
@@ -3031,7 +3031,7 @@ mod test {
                 Field::new("ts", DataType::Timestamp(TimeUnit::Nanosecond, None), true),
             ]
             .into(),
-            std::collections::HashMap::new(),
+            Metadata::default(),
         )?;
         let input = Rc::new(LogicalPlan::EmptyRelation(EmptyRelation {
             produce_one_row: false,

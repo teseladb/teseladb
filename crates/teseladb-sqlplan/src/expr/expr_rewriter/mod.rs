@@ -4,8 +4,8 @@
 
 //! Expression rewriter
 
-use std::collections::HashMap;
-use std::collections::HashSet;
+use crate::common::HashMap;
+use crate::common::HashSet;
 use std::fmt::Debug;
 use std::rc::Rc;
 

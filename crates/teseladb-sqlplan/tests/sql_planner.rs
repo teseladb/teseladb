@@ -1,8 +1,8 @@
 //! From the syntax tree to the logical plan (025 FR-009, FR-018, FR-022): the tables of a catalogue, names that
 //! keep their case, the paths into a document, the statements in scope and the height a plan may have.
 
-use std::collections::HashMap;
 use std::rc::Rc;
+use teseladb_sqlplan::common::HashMap;
 
 use teseladb_columns::datatypes::{DataType, Field, Fields, Schema};
 use teseladb_sqlparse::ast::Statement;
@@ -73,8 +73,10 @@ impl Catalogue {
             Field::new("Id", DataType::Int32, false),
             Field::new("id", DataType::Utf8, true),
         ]);
-        let tables =
-            HashMap::from([("orders", table_source(&orders)), ("Orders", table_source(&capital))]);
+        let tables = <HashMap<_, _>>::from_iter([
+            ("orders", table_source(&orders)),
+            ("Orders", table_source(&capital)),
+        ]);
         Self { tables, options: ConfigOptions::default(), planners: vec![Rc::new(Paths)] }
     }
 }
@@ -287,6 +289,21 @@ fn what_is_out_of_scope_is_refused_by_its_name() {
     let function =
         planned("SELECT no_such_function(id) FROM orders").expect_err("no such function");
     assert!(function.text.contains("no_such_function"), "{function:?}");
+}
+
+/// FR-022: `SELECT … INTO` creates a table, so it is refused as a statement that writes, with the error class of
+/// every refused statement (the server answers it with CommandNotSupported, 115, and SQLSTATE 0A000).
+#[test]
+fn a_select_into_is_refused_as_a_statement_that_writes() {
+    for sql in [
+        "SELECT id INTO copy FROM orders",
+        "SELECT * INTO TEMPORARY copy FROM orders WHERE id > 1",
+        "SELECT id INTO copy FROM orders ORDER BY id LIMIT 1",
+    ] {
+        let refusal = planned(sql).expect_err("SELECT INTO writes");
+        assert_eq!(refusal.kind, Kind::NotImplemented, "{sql}: {refusal:?}");
+        assert!(refusal.text.contains("SELECT INTO writes a table"), "{sql}: {refusal:?}");
+    }
 }
 
 #[test]

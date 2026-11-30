@@ -2,10 +2,10 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use crate::common::HashMap;
 use crate::common::error::{_plan_err, _plan_error};
 use crate::common::metadata::{ScalarAndMetadata, check_metadata_with_storage_equal};
 use crate::common::{Result, ScalarValue};
-use std::collections::HashMap;
 use teseladb_columns::datatypes::{DataType, Field, FieldRef};
 
 /// The parameter value corresponding to the placeholder

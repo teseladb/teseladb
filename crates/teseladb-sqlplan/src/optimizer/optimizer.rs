@@ -125,7 +125,6 @@ pub trait OptimizerConfig {
 }
 
 /// The [`OptimizerConfig`] of a statement.
-#[derive(Debug)]
 pub struct OptimizerContext {
     /// Query execution start time that can be used to rewrite
     /// expressions such as `now()` to use a literal value instead.
@@ -136,6 +135,20 @@ pub struct OptimizerContext {
     alias_generator: Rc<AliasGenerator>,
 
     options: Rc<ConfigOptions>,
+
+    /// The functions of the session, which rules such as the one that rewrites `DISTINCT ON` look up by name.
+    function_registry: Option<Rc<dyn FunctionRegistry>>,
+}
+
+impl Debug for OptimizerContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OptimizerContext")
+            .field("query_execution_start_time", &self.query_execution_start_time)
+            .field("alias_generator", &self.alias_generator)
+            .field("options", &self.options)
+            .field("function_registry", &self.function_registry.is_some())
+            .finish()
+    }
 }
 
 impl OptimizerContext {
@@ -155,7 +168,15 @@ impl OptimizerContext {
             query_execution_start_time: None,
             alias_generator: Rc::new(AliasGenerator::new()),
             options,
+            function_registry: None,
         }
+    }
+
+    /// Gives the rules the functions of the session, as the original's session does: without them `DISTINCT ON`
+    /// cannot be planned and a single distinct `count` is not split in two phases.
+    pub fn with_function_registry(mut self, registry: Rc<dyn FunctionRegistry>) -> Self {
+        self.function_registry = Some(registry);
+        self
     }
 
     /// Specify whether to enable the filter_null_keys rule
@@ -212,6 +233,10 @@ impl OptimizerConfig for OptimizerContext {
 
     fn options(&self) -> Rc<ConfigOptions> {
         Rc::clone(&self.options)
+    }
+
+    fn function_registry(&self) -> Option<&dyn FunctionRegistry> {
+        self.function_registry.as_deref()
     }
 }
 

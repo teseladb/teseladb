@@ -4,12 +4,12 @@
 
 //! FunctionRegistry trait
 
+use crate::common::HashSet;
 use crate::common::error::{_not_impl_err as not_impl_err, _plan_error as plan_error};
 use crate::common::{HashMap, Result};
 use crate::expr::expr_rewriter::FunctionRewrite;
 use crate::expr::planner::ExprPlanner;
 use crate::expr::{AggregateUDF, ScalarUDF, WindowUDF};
-use std::collections::HashSet;
 use std::rc::Rc;
 
 /// A registry knows how to build logical expressions out of user-defined function' names

@@ -26,7 +26,6 @@ use crate::expr::{
 use crate::function_args::window::field::WindowUDFFieldArgs;
 use crate::function_args::window::partition::PartitionEvaluatorArgs;
 use crate::physical_common::physical_expr::PhysicalExpr;
-use std::collections::HashMap;
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::ops::Not;
@@ -61,13 +60,13 @@ pub fn col(ident: impl Into<Column>) -> Expr {
 /// The expression created by this function does not preserve the metadata of the outer column.
 /// Please use `out_ref_col_with_metadata` if you want to preserve the metadata.
 pub fn out_ref_col(dt: DataType, ident: impl Into<Column>) -> Expr {
-    out_ref_col_with_metadata(dt, HashMap::new(), ident)
+    out_ref_col_with_metadata(dt, Default::default(), ident)
 }
 
 /// Create an out reference column from an existing field (preserving metadata)
 pub fn out_ref_col_with_metadata(
     dt: DataType,
-    metadata: HashMap<String, String>,
+    metadata: std::collections::HashMap<String, String>,
     ident: impl Into<Column>,
 ) -> Expr {
     let column = ident.into();

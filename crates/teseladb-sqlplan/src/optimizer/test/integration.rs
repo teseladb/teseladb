@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use crate::common::HashMap;
 use std::cmp::Ordering;
-use std::collections::HashMap;
 use std::fmt::Formatter;
 use std::rc::Rc;
 
@@ -488,7 +488,7 @@ fn test_sql(sql: &str) -> Result<LogicalPlan> {
                         true,
                     ),
                 ],
-                HashMap::new(),
+                <HashMap<_, _>>::default(),
             ),
         );
 
@@ -517,7 +517,7 @@ fn limit_offset_parameters_keep_type_after_optimization() -> Result<()> {
         let optimized = test_sql(sql)?;
         assert_eq!(
             optimized.get_parameter_types()?,
-            HashMap::from([("$1".to_string(), Some(DataType::Int64))]),
+            <HashMap<_, _>>::from_iter([("$1".to_string(), Some(DataType::Int64))]),
             "{sql}"
         );
     }
@@ -536,7 +536,7 @@ fn limit_offset_parameters_leave_cast_inputs_unresolved_after_optimization() -> 
         let optimized = test_sql(sql)?;
         assert_eq!(
             optimized.get_parameter_types()?,
-            HashMap::from([("$1".to_string(), None)]),
+            <HashMap<_, _>>::from_iter([("$1".to_string(), None)]),
             "{sql}"
         );
     }

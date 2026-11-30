@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use std::collections::HashSet;
+use crate::common::HashSet;
 use std::rc::Rc;
 use teseladb_columns::array::{Array, NullArray, UInt64Array};
 use teseladb_columns::array::{ArrayRef, BooleanArray};
@@ -563,7 +563,7 @@ mod tests {
         assert_eq!(max_values_b, expected_values_b);
 
         // Contained values are only true for the partition values
-        let values = HashSet::from([ScalarValue::from(1i32)]);
+        let values = <HashSet<_>>::from_iter([ScalarValue::from(1i32)]);
         let contained_a = partition_stats.contained(&column_a, &values).unwrap();
         let expected_contained_a = BooleanArray::from(vec![true, false]);
         assert_eq!(contained_a, expected_contained_a);
@@ -582,7 +582,7 @@ mod tests {
         let column_a = Column::new_unqualified("a");
 
         // The two containers have `a` values 1 and 3, so they both only contain values from 1 and 3
-        let values = HashSet::from([ScalarValue::from(1i32), ScalarValue::from(3i32)]);
+        let values = <HashSet<_>>::from_iter([ScalarValue::from(1i32), ScalarValue::from(3i32)]);
         let contained_a = partition_stats.contained(&column_a, &values).unwrap();
         let expected_contained_a = BooleanArray::from(vec![true, true]);
         assert_eq!(contained_a, expected_contained_a);
@@ -597,7 +597,7 @@ mod tests {
         // The two containers have `a` values 1 and 3,
         // so the first contains ONLY values from 1,2
         // but the second does not
-        let values = HashSet::from([ScalarValue::from(1i32), ScalarValue::from(2i32)]);
+        let values = <HashSet<_>>::from_iter([ScalarValue::from(1i32), ScalarValue::from(2i32)]);
         let contained_a = partition_stats.contained(&column_a, &values).unwrap();
         let expected_contained_a = BooleanArray::from(vec![true, false]);
         assert_eq!(contained_a, expected_contained_a);
@@ -621,7 +621,7 @@ mod tests {
         let column_b = Column::new_unqualified("b");
         let column_c = Column::new_unqualified("c");
 
-        let values_a = HashSet::from([ScalarValue::from(1i32), ScalarValue::Int32(None)]);
+        let values_a = <HashSet<_>>::from_iter([ScalarValue::from(1i32), ScalarValue::Int32(None)]);
         let contained_a = partition_stats.contained(&column_a, &values_a).unwrap();
         let mut builder = BooleanArray::builder(2);
         builder.append_value(true);
@@ -631,7 +631,7 @@ mod tests {
 
         // First match creates a NULL boolean array
         // The accumulator should update the value to true for the second value
-        let values_b = HashSet::from([ScalarValue::Int32(None), ScalarValue::from(5i32)]);
+        let values_b = <HashSet<_>>::from_iter([ScalarValue::Int32(None), ScalarValue::from(5i32)]);
         let contained_b = partition_stats.contained(&column_b, &values_b).unwrap();
         let mut builder = BooleanArray::builder(2);
         builder.append_null();
@@ -640,7 +640,7 @@ mod tests {
         assert_eq!(contained_b, expected_contained_b);
 
         // All matches are null, contained should return None
-        let values_c = HashSet::from([ScalarValue::Int32(None)]);
+        let values_c = <HashSet<_>>::from_iter([ScalarValue::Int32(None)]);
         let contained_c = partition_stats.contained(&column_c, &values_c);
         assert!(contained_c.is_none());
     }
@@ -671,7 +671,7 @@ mod tests {
         assert!(partition_stats.max_values(&column_b).is_none());
 
         // Contained values are all empty
-        let values = HashSet::from([ScalarValue::from(1i32)]);
+        let values = <HashSet<_>>::from_iter([ScalarValue::from(1i32)]);
         assert!(partition_stats.contained(&column_a, &values).is_none());
     }
 
@@ -777,7 +777,7 @@ mod tests {
         assert_eq!(row_counts_b, expected_row_counts_b);
 
         // Contained values are all null/missing (we can't know this just from statistics)
-        let values = HashSet::from([ScalarValue::from(0i32)]);
+        let values = <HashSet<_>>::from_iter([ScalarValue::from(0i32)]);
         assert!(pruning_stats.contained(&column_a, &values).is_none());
         assert!(pruning_stats.contained(&column_b, &values).is_none());
 
@@ -840,7 +840,7 @@ mod tests {
         assert!(pruning_stats.row_counts().is_none());
 
         // Contained values are all empty
-        let values = HashSet::from([ScalarValue::from(1i32)]);
+        let values = <HashSet<_>>::from_iter([ScalarValue::from(1i32)]);
         assert!(pruning_stats.contained(&column_a, &values).is_none());
     }
 
@@ -976,7 +976,7 @@ mod tests {
         assert_eq!(row_counts_col_x, expected_row_counts);
 
         // Test contained values - only available from partition statistics
-        let values = HashSet::from([ScalarValue::from(1i32)]);
+        let values = <HashSet<_>>::from_iter([ScalarValue::from(1i32)]);
         let contained_part_a = composite_stats.contained(&part_a, &values).unwrap();
         let expected_contained_part_a = BooleanArray::from(vec![true, false]);
         assert_eq!(contained_part_a, expected_contained_part_a);

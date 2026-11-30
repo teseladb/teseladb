@@ -2,8 +2,8 @@
 //! again gives back the function it replaces, an unknown name is a planning error, and a registry that keeps
 //! only the lookups refuses to register or deregister anything.
 
-use std::collections::HashSet;
 use std::rc::Rc;
+use teseladb_sqlplan::common::HashSet;
 
 use teseladb_columns::datatypes::DataType;
 use teseladb_sqlplan::common::{Result, ScalarValue};
@@ -97,13 +97,13 @@ struct ReadOnly;
 
 impl FunctionRegistry for ReadOnly {
     fn udfs(&self) -> HashSet<String> {
-        HashSet::new()
+        <HashSet<_>>::default()
     }
     fn udafs(&self) -> HashSet<String> {
-        HashSet::new()
+        <HashSet<_>>::default()
     }
     fn udwfs(&self) -> HashSet<String> {
-        HashSet::new()
+        <HashSet<_>>::default()
     }
     fn udf(&self, name: &str) -> Result<Rc<ScalarUDF>> {
         not_impl_err!("{name}")
