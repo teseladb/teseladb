@@ -15,7 +15,7 @@
 //! `maxTimeMS`; a stream the client resets stops and its cursor is killed.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -238,10 +238,8 @@ struct Ctx {
     free: Pin<Rc<ConditionVariable>>,
     /// The cancellation of each call running, by stream.
     cancels: RefCell<BTreeMap<u32, Arc<AtomicBool>>>,
-    /// The tenant the connection counts for, once a call signed in.
-    counted: Cell<Option<u32>>,
-    /// A call signed in and was counted (or did not need to be).
-    signed: Cell<bool>,
+    /// The tenants the connection counts for: each call's credential counts it in its own tenant once (FR-079).
+    counted: RefCell<BTreeSet<u32>>,
     ended: Cell<bool>,
     dirty: Cell<bool>,
     write: Pin<Rc<ConditionVariable>>,
@@ -338,8 +336,7 @@ fn serve(link: Link, node: Arc<FlightNode>, settings: Settings) -> Future<()> {
         busy: Cell::new(false),
         free: Rc::pin(ConditionVariable::new()),
         cancels: RefCell::new(BTreeMap::new()),
-        counted: Cell::new(None),
-        signed: Cell::new(false),
+        counted: RefCell::new(BTreeSet::new()),
         ended: Cell::new(false),
         dirty: Cell::new(true),
         write: Rc::pin(ConditionVariable::new()),
@@ -360,7 +357,7 @@ fn serve(link: Link, node: Arc<FlightNode>, settings: Settings) -> Future<()> {
         }
         ctx.end();
         let _ = writer.await;
-        if let Some(tenant) = ctx.counted.get() {
+        for tenant in std::mem::take(&mut *ctx.counted.borrow_mut()) {
             ctx.node.handle.routes.limiter().disconnect(tenant);
         }
         Ok(())
@@ -534,14 +531,18 @@ fn answer(ctx: &Ctx, request: &Request) -> Answered {
     }
 }
 
-/// Counts the connection among its tenant's at its first call that signs in (FR-079).
+/// Whether a call signed in to `tenant` must count the connection among that tenant's: the default tenant counts
+/// nothing, and a tenant the connection already counts for is not counted twice.
+fn needs_count(counted: &BTreeSet<u32>, tenant: u32) -> bool {
+    tenant != 0 && !counted.contains(&tenant)
+}
+
+/// Counts the connection among the connections of the tenant of each call's own credential, once per tenant
+/// (FR-079): a connection whose calls carry credentials of several tenants counts in each of them, so a second
+/// tenant's credential cannot ride a connection the first one paid for.
 fn count_connection(ctx: &Ctx, exec: &mut NodeExecutor) -> Result<(), Status> {
-    if ctx.signed.get() {
-        return Ok(());
-    }
     let Some((tenant, name)) = exec.signed_in() else { return Ok(()) };
-    ctx.signed.set(true);
-    if tenant == 0 {
+    if !needs_count(&ctx.counted.borrow(), tenant) {
         return Ok(());
     }
     let limits = exec.tenant_state(tenant).map(|s| s.limits).unwrap_or_default();
@@ -553,10 +554,9 @@ fn count_connection(ctx: &Ctx, exec: &mut NodeExecutor) -> Result<(), Status> {
         limits.max_connections,
         crate::clock::wall_ms(),
     ) {
-        ctx.signed.set(false);
         return Err(Status::new(Code::ResourceExhausted, "too many connections for the tenant"));
     }
-    ctx.counted.set(Some(tenant));
+    ctx.counted.borrow_mut().insert(tenant);
     Ok(())
 }
 
@@ -790,5 +790,23 @@ impl Drop for BatchIter {
         if let Ok(mut exec) = self.exec.try_borrow_mut() {
             self.cursor.close(&mut *exec);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_tenant_whose_credential_a_call_carries_counts_the_connection_once() {
+        let mut counted = BTreeSet::new();
+        assert!(needs_count(&counted, 7), "the first call of tenant 7 counts");
+        counted.insert(7);
+        assert!(!needs_count(&counted, 7), "its next calls do not count again");
+        assert!(
+            needs_count(&counted, 9),
+            "a call of another tenant on the same connection counts in it"
+        );
+        assert!(!needs_count(&counted, 0), "the default tenant counts nothing");
     }
 }
