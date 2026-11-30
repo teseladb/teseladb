@@ -458,6 +458,28 @@ pub fn render(out: &mut String) {
         let (db, collection) = (escape(&db), escape(&collection));
         let _ = writeln!(out, "{name}{{db=\"{db}\",collection=\"{collection}\"}} {n}");
     }
+    connections(out);
+}
+
+/// `teseladb_sql_connections{port}` and `teseladb_sql_connections_total{port}`: the connections open and taken by the
+/// BI tools' port (`sql`) and Flight SQL (`flight`), each family's samples together.
+fn connections(out: &mut String) {
+    let ports = [("sql", super::listener::connections()), ("flight", super::flight::connections())];
+    let name = "teseladb_sql_connections";
+    let _ = writeln!(out, "# HELP {name} Connections open on the ports of the SQL.");
+    let _ = writeln!(out, "# TYPE {name} gauge");
+    for (port, (open, _)) in ports {
+        let _ = writeln!(out, "{name}{{port=\"{port}\"}} {open}");
+    }
+    let name = "teseladb_sql_connections_total";
+    let _ = writeln!(
+        out,
+        "# HELP {name} Connections the ports of the SQL took since the node started."
+    );
+    let _ = writeln!(out, "# TYPE {name} counter");
+    for (port, (_, taken)) in ports {
+        let _ = writeln!(out, "{name}{{port=\"{port}\"}} {taken}");
+    }
 }
 
 /// `text` as the value of a label: its backslashes, quotes and line ends escaped.
@@ -613,6 +635,8 @@ mod tests {
             "# TYPE teseladb_sql_fragment_retries_total counter",
             "# TYPE teseladb_sql_blocks_total counter",
             "# TYPE teseladb_sql_schema_mismatches_total counter",
+            "# TYPE teseladb_sql_connections gauge",
+            "# TYPE teseladb_sql_connections_total counter",
         ] {
             assert!(out.lines().any(|l| l == name), "{name} in {out}");
         }
@@ -630,6 +654,12 @@ mod tests {
         for result in ["ok", "cancelled", "error"] {
             let line = format!("teseladb_sql_fragments_total{{result=\"{result}\"}} ");
             assert!(out.contains(&line), "{line} in {out}");
+        }
+        for port in ["sql", "flight"] {
+            for name in ["teseladb_sql_connections", "teseladb_sql_connections_total"] {
+                let line = format!("{name}{{port=\"{port}\"}} ");
+                assert!(out.contains(&line), "{line} in {out}");
+            }
         }
         spill_files_closed(1);
         let status = status();

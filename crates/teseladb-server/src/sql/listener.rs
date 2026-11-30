@@ -233,20 +233,12 @@ struct SqlSide {
 static OPEN: AtomicUsize = AtomicUsize::new(0);
 static TAKEN: AtomicUsize = AtomicUsize::new(0);
 
-/// The meter of the port's connections: those open now and those taken since the node started.
+/// The meter of the port's connections: those open now and those taken since the node started
+/// (`teseladb_sql_connections{port="sql"}`, `teseladb_sql_connections_total{port="sql"}`, written by
+/// [`super::metrics::render`]).
 #[must_use]
 pub fn connections() -> (usize, usize) {
     (OPEN.load(Ordering::Relaxed), TAKEN.load(Ordering::Relaxed))
-}
-
-/// The lines of `/metrics` of the port's connections.
-pub fn metrics(out: &mut String) {
-    use std::fmt::Write;
-    let (open, taken) = connections();
-    let _ = writeln!(out, "# TYPE teseladb_sql_connections gauge");
-    let _ = writeln!(out, "teseladb_sql_connections{{port=\"sql\"}} {open}");
-    let _ = writeln!(out, "# TYPE teseladb_sql_connections_total counter");
-    let _ = writeln!(out, "teseladb_sql_connections_total{{port=\"sql\"}} {taken}");
 }
 
 /// A connection counted among the open ones while it lives.
