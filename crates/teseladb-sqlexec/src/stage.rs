@@ -73,6 +73,9 @@ pub enum StageKind {
         collection: String,
         /// The ranges.
         fragments: Vec<RangeInfo>,
+        /// Whether its coordinator lets its fragments answer from the statistics of their ranges
+        /// (`FragmentSpec::statistics`, [`crate::statistics`]): `EXPLAIN` says they do only then.
+        statistics: bool,
     },
     /// A keyed stage over the partitions (node, core) of the hash of its key.
     Partitioned {
@@ -276,6 +279,8 @@ impl Cutter<'_> {
                 let kind = StageKind::Leaf {
                     collection: spec.table.table().to_owned(),
                     fragments: spec.ranges.clone(),
+                    // Without a placement every range may give its statistics.
+                    statistics: true,
                 };
                 let stage = self.stage(kind, vec![op]);
                 Part { stage, schema }
@@ -472,7 +477,7 @@ pub fn explain(plan: &StagedPlan) -> String {
     let mut out = String::new();
     for stage in &plan.stages {
         let place = match &stage.kind {
-            StageKind::Leaf { collection, fragments } => {
+            StageKind::Leaf { collection, fragments, .. } => {
                 format!("leaf {collection}, {} fragments", fragments.len())
             }
             StageKind::Partitioned { partitions } => {
@@ -489,7 +494,7 @@ pub fn explain(plan: &StagedPlan) -> String {
                     range.id, range.node, range.rows
                 );
             }
-            if let Some((_, line)) = crate::statistics::leaf_statistics(&stage.operators) {
+            if let Some((_, line)) = crate::statistics::stage_statistics(stage) {
                 let _ = writeln!(out, "  {line}");
             }
         }

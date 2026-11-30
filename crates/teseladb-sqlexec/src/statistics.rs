@@ -29,6 +29,7 @@ use teseladb_sqlplan::common::{Result, SqlError};
 
 use crate::fragment::{AggregateSpec, ExprSpec, FragmentSpec, Literal, PartialSpec};
 use crate::physical_planner::OperatorSpec;
+use crate::stage::{Stage, StageKind};
 
 /// Whether `aggregate` counts the rows it is given: `count` of no argument or of literals that are never null,
 /// without `DISTINCT`, an order or a `FILTER`.
@@ -237,6 +238,18 @@ pub fn leaf_statistics(operators: &[OperatorSpec]) -> Option<(&'static str, &'st
         return Some(("count", EXPLAIN_LINE));
     }
     leaf_bounds_only(operators).then_some(("bounds", EXPLAIN_BOUNDS_LINE))
+}
+
+/// [`leaf_statistics`] of `stage` when it is a leaf whose coordinator lets its fragments answer from statistics (its
+/// `statistics`, which the coordinator sends them as `FragmentSpec::statistics`): a leaf of a statement that reads
+/// replicas, at a client's mark or under another read concern scans every range, and `EXPLAIN` says nothing of
+/// statistics for it.
+#[must_use]
+pub fn stage_statistics(stage: &Stage) -> Option<(&'static str, &'static str)> {
+    match &stage.kind {
+        StageKind::Leaf { statistics: true, .. } => leaf_statistics(&stage.operators),
+        _ => None,
+    }
 }
 
 /// The aggregates of a leaf stage that is an aggregation without groups straight over a scan without filters, as

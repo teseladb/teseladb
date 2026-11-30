@@ -68,6 +68,25 @@ fn a_count_without_a_filter_shows_that_its_fragments_answer_from_the_counts_of_t
     assert!(array(&doc, "stages").iter().all(|stage| document(stage).get("statistics").is_none()));
 }
 
+#[test]
+fn a_count_whose_coordinator_lets_no_range_answer_from_its_counts_shows_no_statistics() {
+    // A statement that reads replicas, at a client's mark or under `linearizable`: its coordinator sends the leaf's
+    // fragments without `statistics`, and every range is scanned.
+    let line = teseladb_sqlexec::statistics::EXPLAIN_LINE;
+    let logical = logical_of("SELECT count(*) FROM orders");
+    let mut physical = physical_of(&logical);
+    for stage in &mut physical.stages {
+        if let StageKind::Leaf { statistics, .. } = &mut stage.kind {
+            *statistics = false;
+        }
+    }
+    let text = explain_text(&logical, &physical, None);
+    assert!(!text.contains(line), "{text}");
+    assert!(!explain(&physical).contains(line));
+    let doc = explain_document(&logical, &physical, None);
+    assert!(array(&doc, "stages").iter().all(|stage| document(stage).get("statistics").is_none()));
+}
+
 fn is_filter(operator: &OperatorSpec) -> bool {
     operator.name() == "Filter"
 }

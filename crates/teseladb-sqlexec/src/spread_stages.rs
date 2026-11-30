@@ -32,6 +32,9 @@ pub struct LeafStage {
     pub first_fragment: u32,
     /// The exchange its fragments send through.
     pub exchange: u32,
+    /// Whether its coordinator lets its fragments answer from the statistics of their ranges
+    /// ([`crate::fragment::FragmentSpec::statistics`]).
+    pub statistics: bool,
 }
 
 /// What feeds a keyed stage, as [`SpreadStages::keyed`] records it.
@@ -63,7 +66,11 @@ impl SpreadStages {
         let count = u32::try_from(leaf.ranges.len()).unwrap_or(u32::MAX);
         self.stages.push(Stage {
             id,
-            kind: StageKind::Leaf { collection: leaf.collection, fragments: leaf.ranges },
+            kind: StageKind::Leaf {
+                collection: leaf.collection,
+                fragments: leaf.ranges,
+                statistics: leaf.statistics,
+            },
             operators: leaf.operators,
         });
         self.exchanges.push(Exchange { id: leaf.exchange, kind, from: id, to });
