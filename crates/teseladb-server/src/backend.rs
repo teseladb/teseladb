@@ -707,6 +707,11 @@ impl ServerBackend {
                 DATABASE_DIFFER_CASE,
                 "can't have 2 databases that just differ on case",
             )),
+            // The archive's records (025 FR-061): another field while the manifest has entries.
+            Err(Group0Error::InvalidOptions) => Err(CommandError::new(
+                teseladb_wire::error::INVALID_OPTIONS,
+                "the archive rule cannot take another field while its manifest has entries",
+            )),
             Err(e) => {
                 Err(CommandError::new(INTERNAL_ERROR, format!("Group 0 refused the change: {e:?}")))
             }

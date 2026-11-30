@@ -9,7 +9,9 @@ use teseladb_types::NodeId;
 
 use crate::catalog::CatalogCommand;
 use crate::command::NodeState;
-use crate::group0::{Group0Sm, SNAPSHOT_VERSION, SNAPSHOT_VERSION_WITHOUT_DB_MARKS};
+use crate::group0::{
+    Group0Sm, SNAPSHOT_VERSION, SNAPSHOT_VERSION_WITHOUT_ARCHIVE, SNAPSHOT_VERSION_WITHOUT_DB_MARKS,
+};
 
 /// Prefix of the Group 0 settings with each node's versions.
 pub const PREFIX: &[u8] = b"nodeVersions.";
@@ -56,7 +58,10 @@ pub fn all_run(sm: &Group0Sm, format: u8) -> bool {
 /// format brought it.
 pub fn all_read(sm: &Group0Sm, cmd: &CatalogCommand) -> bool {
     match cmd {
-        CatalogCommand::AddFieldNames { .. } => all_run(sm, SNAPSHOT_VERSION),
+        CatalogCommand::SetArchiveRule { .. }
+        | CatalogCommand::ArchiveManifestAdd { .. }
+        | CatalogCommand::ArchiveManifestRemove { .. } => all_run(sm, SNAPSHOT_VERSION),
+        CatalogCommand::AddFieldNames { .. } => all_run(sm, SNAPSHOT_VERSION_WITHOUT_ARCHIVE),
         CatalogCommand::Create { .. }
         | CatalogCommand::Drop { .. }
         | CatalogCommand::Rename { .. }

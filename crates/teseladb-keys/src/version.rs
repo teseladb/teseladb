@@ -8,7 +8,7 @@ use std::fmt;
 pub const VERSION_LEN: usize = 12;
 
 /// An HLC timestamp: 8 physical bytes and 4 logical ones (005 FR-003).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Hlc {
     /// Physical part.
     pub physical: u64,

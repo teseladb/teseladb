@@ -1264,7 +1264,7 @@ impl NodeLogic {
                             .collect(),
                         teseladb_meta::node_versions::all_run(
                             sm,
-                            teseladb_meta::group0::SNAPSHOT_VERSION,
+                            teseladb_meta::group0::SNAPSHOT_VERSION_WITHOUT_ARCHIVE,
                         ),
                     ),
                     Some(_) | None => CatalogAnswer::Unavailable,

@@ -146,7 +146,10 @@ pub fn qualified_command(tenant: u32, cmd: &CatalogCommand) -> CatalogCommand {
         }
         CatalogCommand::Purged { id } => CatalogCommand::Purged { id: *id },
         // A collection's identifier is the same in every tenant.
-        c @ CatalogCommand::AddFieldNames { .. } => c.clone(),
+        c @ (CatalogCommand::AddFieldNames { .. }
+        | CatalogCommand::SetArchiveRule { .. }
+        | CatalogCommand::ArchiveManifestAdd { .. }
+        | CatalogCommand::ArchiveManifestRemove { .. }) => c.clone(),
     }
 }
 
