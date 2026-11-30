@@ -332,19 +332,8 @@ pub fn archive_rule<B: Backend + ?Sized>(
         }
         _ => {}
     }
-    let tenant = backend.tenant();
-    if tenant != teseladb_meta::tenants::DEFAULT_TENANT
-        && !backend.tenant_state(tenant).is_some_and(|s| s.limits.archive_enabled)
-    {
-        return Err(CommandError::new(UNAUTHORIZED, "the archive is not enabled for this tenant"));
-    }
-    if !backend.archive_ready() {
-        return Err(invalid(ARCHIVE_NOT_READY));
-    }
     let setting = asked.is_some_and(|d| d.iter().any(|(k, _)| k != ARCHIVE_PURGE));
-    if setting && let Some(why) = backend.archive_keys_unshared() {
-        return Err(invalid(why));
-    }
+    archive_allowed(backend, setting)?;
     let state = backend.archive_state(c.id);
     let Some(asked) = asked.filter(|d| d.iter().any(|(k, _)| k != ARCHIVE_PURGE)) else {
         let purge = asked
@@ -370,6 +359,68 @@ pub fn archive_rule<B: Backend + ?Sized>(
         check_release(backend, c)?;
     }
     Ok(CatalogCommand::SetArchiveRule { collection: c.id, rule: Some(rule), purge: false })
+}
+
+/// What the cluster and the tenant must allow before an archive rule changes, whatever the
+/// collection: the tenant's `archiveEnabled` (FR-079), `--archive-url` on every node (FR-060)
+/// and, when a rule is set (`setting`), an archive key the nodes can share.
+fn archive_allowed<B: Backend + ?Sized>(
+    backend: &mut B,
+    setting: bool,
+) -> Result<(), CommandError> {
+    let tenant = backend.tenant();
+    if tenant != teseladb_meta::tenants::DEFAULT_TENANT
+        && !backend.tenant_state(tenant).is_some_and(|s| s.limits.archive_enabled)
+    {
+        return Err(CommandError::new(UNAUTHORIZED, "the archive is not enabled for this tenant"));
+    }
+    if !backend.archive_ready() {
+        return Err(invalid(ARCHIVE_NOT_READY));
+    }
+    if setting && let Some(why) = backend.archive_keys_unshared() {
+        return Err(invalid(why));
+    }
+    Ok(())
+}
+
+/// The rule of `create`'s `archive` option `given`, as `listCollections` shows it, so that the
+/// reference restore tool, which gives `create` every option a dump listed, restores it (025
+/// FR-068): the manifest's `files`, `rows` and `bytes` are what the dumped cluster held and are
+/// left out; without a rule (a manifest kept after its rule was taken away) there is nothing to
+/// set. Checked before the collection is created, so a cluster that cannot take the rule
+/// creates nothing; `purge` has no meaning on a new collection and is an unknown field here.
+///
+/// # Errors
+///
+/// What `collMod` gives for the same rule where the cluster or the tenant cannot take it, and
+/// `IDL_UNKNOWN_FIELD` or a type error for a document that is not a listed rule.
+pub fn create_archive<B: Backend + ?Sized>(
+    backend: &mut B,
+    given: Value,
+) -> Result<Option<Value>, CommandError> {
+    let listed = match given {
+        Value::Null => return Ok(None),
+        Value::Document(d) => d,
+        v => return Err(wrong_type("create.archive", &v, "object")),
+    };
+    let mut rule = Document::new();
+    for (k, v) in listed.iter() {
+        match k {
+            ARCHIVE_FILES | ARCHIVE_ROWS | ARCHIVE_BYTES => {}
+            ARCHIVE_FIELD | ARCHIVE_AFTER | ARCHIVE_RELEASE => rule.push(k, v.clone()),
+            _ => {
+                return Err(CommandError::new(
+                    IDL_UNKNOWN_FIELD,
+                    format!("BSON field 'create.archive.{k}' is an unknown field."),
+                ));
+            }
+        }
+    }
+    if rule.is_empty() {
+        return Ok(None);
+    }
+    archive_allowed(backend, true)?;
+    Ok(Some(Value::Document(rule)))
 }
 
 /// The rule `asked` names, with the `timeField` of a time series as its field.

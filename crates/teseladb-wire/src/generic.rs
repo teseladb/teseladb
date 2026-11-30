@@ -294,6 +294,8 @@ fn own_fields(name: &str) -> Option<&'static [&'static str]> {
             "storageTier",
             "temp",
             "flags",
+            // The archive rule as `listCollections` shows it (025 FR-060, FR-068).
+            "archive",
         ],
         "drop" => &["collectionUUID"],
         "renameCollection" => &["to", "dropTarget", "stayTemp", "collectionUUID"],

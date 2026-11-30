@@ -286,6 +286,12 @@ pub fn create<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Com
     }
     names::check_creatable(&ns)?;
     let mut options = options_from(ctx.cmd);
+    // The archive rule is a record of its own (025 FR-060), never one of the options: the
+    // reference restore tool gives it back as `listCollections` showed it.
+    let archive = match options.remove(super::coll_mod_kinds::ARCHIVE) {
+        Some(given) => super::coll_mod_kinds::create_archive(ctx.backend, given)?,
+        None => None,
+    };
     super::fle::check_create(&ns.coll, &mut options)?;
     let now_secs = i64::try_from(ctx.backend.wall_ms() / 1000).unwrap_or(i64::MAX);
     let asked = kinds::check(&ns, &options, now_secs)?;
@@ -378,6 +384,10 @@ pub fn create<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Com
                 super::timeseries::spec_of(&c)?.as_ref().and_then(super::timeseries::default_index)
             {
                 super::indexes::create_internal(ctx, &ns, &c, &index)?;
+            }
+            if let Some(rule) = &archive {
+                let cmd = super::coll_mod_kinds::archive_rule(ctx.backend, &c, rule, false)?;
+                ctx.backend.catalog_write(cmd)?;
             }
             Ok(Document::new().with("ok", 1.0))
         }
