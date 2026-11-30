@@ -387,6 +387,7 @@ pub fn catalog_changes(cat: &Catalog, c: &CatalogCommand) -> Vec<DdlChange> {
         | CatalogCommand::SetArchiveRule { .. }
         | CatalogCommand::ArchiveManifestAdd { .. }
         | CatalogCommand::ArchiveManifestRemove { .. }
+        | CatalogCommand::SetSqlSchema { .. }
         | CatalogCommand::CreateDatabase { .. } => Vec::new(),
     }
 }

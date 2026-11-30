@@ -16,6 +16,7 @@ use teseladb_hlc::Hlc;
 use teseladb_types::{DecodeError, Decoder, Encoder};
 
 use crate::archive::{ArchiveRule, ArchiveState, ManifestEntry};
+pub use crate::sql_schema::{SqlSchemaEntry, SqlSchemaRecord, SqlSchemaSource};
 
 /// A collection's namespace.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -207,6 +208,17 @@ pub enum CatalogCommand {
         /// The entry's identifier.
         id: u64,
     },
+    /// Sets or takes away a collection's SQL schema (025 FR-019): changes nothing unless the
+    /// collection's schema is at `expected_version`, so that two statements that compute it at
+    /// once leave one record.
+    SetSqlSchema {
+        /// Collection identifier.
+        collection: u32,
+        /// The version its proposer found (0: no record).
+        expected_version: u64,
+        /// The schema; none takes it away.
+        schema: Option<SqlSchemaRecord>,
+    },
 }
 
 impl CatalogCommand {
@@ -233,6 +245,7 @@ const ADD_FIELD_NAMES: u8 = 7;
 const SET_ARCHIVE_RULE: u8 = 8;
 const ARCHIVE_MANIFEST_ADD: u8 = 9;
 const ARCHIVE_MANIFEST_REMOVE: u8 = 10;
+const SET_SQL_SCHEMA: u8 = 11;
 
 pub(crate) fn put_ns(e: &mut Encoder, ns: &Namespace) {
     e.str(&ns.db).str(&ns.coll);
@@ -298,6 +311,10 @@ impl CatalogCommand {
             CatalogCommand::ArchiveManifestRemove { collection, id } => {
                 e.u8(ARCHIVE_MANIFEST_REMOVE).u32(*collection).u64(*id);
             }
+            CatalogCommand::SetSqlSchema { collection, expected_version, schema } => {
+                e.u8(SET_SQL_SCHEMA).u32(*collection).u64(*expected_version);
+                crate::sql_schema::put_record(e, schema.as_ref());
+            }
         }
     }
 
@@ -349,6 +366,11 @@ impl CatalogCommand {
             ARCHIVE_MANIFEST_REMOVE => {
                 CatalogCommand::ArchiveManifestRemove { collection: d.u32()?, id: d.u64()? }
             }
+            SET_SQL_SCHEMA => CatalogCommand::SetSqlSchema {
+                collection: d.u32()?,
+                expected_version: d.u64()?,
+                schema: crate::sql_schema::get_record(d)?,
+            },
             _ => return Err(DecodeError::InvalidValue { offset: at }),
         })
     }
@@ -380,6 +402,8 @@ pub struct Catalog {
     pub archive: BTreeMap<u32, ArchiveState>,
     /// The manifests of dropped collections whose objects are still to delete (025 FR-068).
     pub archive_dropped: BTreeMap<u32, ArchiveState>,
+    /// The SQL schema of each collection that has a record, by its identifier (025 FR-019).
+    pub sql_schemas: BTreeMap<u32, SqlSchemaEntry>,
 }
 
 impl Catalog {
@@ -426,10 +450,46 @@ impl Catalog {
         let c = self.collections.remove(ns)?;
         self.dropped.insert(c.id);
         self.fields.remove(&c.id);
+        self.sql_schemas.remove(&c.id);
         if let Some(gone) = self.archive.remove(&c.id).and_then(ArchiveState::into_dropped) {
             self.archive_dropped.insert(c.id, gone);
         }
         Some(c)
+    }
+
+    /// The SQL schema of collection `id` and its version (025 FR-019).
+    pub fn sql_schema(&self, id: u32) -> Option<&SqlSchemaEntry> {
+        self.sql_schemas.get(&id)
+    }
+
+    /// `SetSqlSchema` of a collection that exists.
+    fn set_sql_schema(
+        &mut self,
+        id: u32,
+        expected_version: u64,
+        schema: Option<&SqlSchemaRecord>,
+    ) -> CatalogResult {
+        if !self.collections.values().any(|c| c.id == id) {
+            return Err(CatalogError::NamespaceNotFound);
+        }
+        let entry =
+            self.sql_schemas.entry(id).or_insert(SqlSchemaEntry { version: 0, schema: None });
+        entry.set(expected_version, schema);
+        if entry.version == 0 {
+            self.sql_schemas.remove(&id);
+        }
+        Ok(None)
+    }
+
+    /// Writes the SQL schemas (Group 0's snapshot from its format 24, a backup's catalog).
+    pub fn encode_sql_schemas(&self, e: &mut Encoder) {
+        crate::sql_schema::encode_map(e, &self.sql_schemas);
+    }
+
+    /// Reads what [`Catalog::encode_sql_schemas`] wrote.
+    pub fn decode_sql_schemas(&mut self, d: &mut Decoder<'_>) -> Result<(), DecodeError> {
+        self.sql_schemas = crate::sql_schema::decode_map(d)?;
+        Ok(())
     }
 
     /// The archive rule and manifest of collection `id` (025 FR-061).
@@ -592,7 +652,12 @@ impl Catalog {
             }
             CatalogCommand::Modify { ns, options, .. } => match self.collections.get_mut(ns) {
                 Some(c) => {
+                    let changed = crate::sql_schema::validators_differ(&c.options, options);
                     c.options = options.clone();
+                    let id = c.id;
+                    if let Some(entry) = self.sql_schemas.get_mut(&id).filter(|_| changed) {
+                        entry.validator_changed();
+                    }
                     Ok(None)
                 }
                 None => Err(CatalogError::NamespaceNotFound),
@@ -631,6 +696,9 @@ impl Catalog {
             CatalogCommand::ArchiveManifestRemove { collection, id } => {
                 self.remove_archive_entry(*collection, *id);
                 Ok(None)
+            }
+            CatalogCommand::SetSqlSchema { collection, expected_version, schema } => {
+                self.set_sql_schema(*collection, *expected_version, schema.as_ref())
             }
         }
     }
