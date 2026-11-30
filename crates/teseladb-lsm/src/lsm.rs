@@ -299,6 +299,10 @@ pub struct Lsm {
     /// Where the newest separated values its flushes wrote are, by key (FR-052): its flushes
     /// and compactions move it on, and the caches let go of what it drops.
     pub(crate) value_track: crate::value_track::SharedTrack,
+    /// Every node of the cluster reads the newer state of the ranges on this core: the sections
+    /// their snapshots and their local key of counts gained after 0.2.2 (025 FR-056). The LSM
+    /// only holds the flag for the ranges, which share it ([`Lsm::set_newer_range_state`]).
+    newer_range_state: bool,
 }
 
 impl Lsm {
@@ -400,6 +404,9 @@ impl Lsm {
             dict_written: crate::dict::Written::new(),
             shared,
             value_track: Default::default(),
+            // A core alone, or a test, runs one binary: the node sets it from the cluster's
+            // versions before it opens any range.
+            newer_range_state: true,
         };
         lsm.refresh_gc();
         Ok((lsm, flushed))
@@ -462,6 +469,20 @@ impl Lsm {
         }
         self.cfg.column_pieces = allowed;
         true
+    }
+
+    /// Whether every node of the cluster reads the newer state of the ranges on this core (025
+    /// FR-056): a node of 0.2.2 refuses a range snapshot with the sections of the counts and the
+    /// cold tier, and a local key of counts with the intents not resolved yet, as corrupt. The
+    /// node sets it from the cluster's versions before it opens the core's ranges.
+    pub fn set_newer_range_state(&mut self, on: bool) {
+        self.newer_range_state = on;
+    }
+
+    /// Whether the ranges on this core write their newer state ([`Lsm::set_newer_range_state`]).
+    #[must_use]
+    pub fn newer_range_state(&self) -> bool {
+        self.newer_range_state
     }
 
     /// The column pieces the flushes and compactions write now.

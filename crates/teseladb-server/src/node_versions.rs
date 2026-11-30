@@ -181,6 +181,14 @@ pub fn range_format(sm: &Group0Sm) -> u8 {
         .unwrap_or(teseladb_range::command::FORMAT)
 }
 
+/// Whether every node that is not removed reads the ranges' newer state (025 FR-056): the
+/// sections of the counts and the cold tier in a range snapshot, and the intents in a range's
+/// local key of counts. They came with the range format of the cold tier's commands; a node of
+/// 0.2.2 records format 5 and refuses them as corrupt.
+pub fn newer_range_state(sm: &Group0Sm) -> bool {
+    range_format(sm) >= teseladb_range::command::FORMAT_ARCHIVE
+}
+
 /// Whether every node that is not removed reads the range command `cmd` (025 FR-056): a leader
 /// proposes `Freeze`, `Release`, or a merge that carries the cut, only once this is true, since a
 /// node of the version before stops applying its range at a command it does not decode.

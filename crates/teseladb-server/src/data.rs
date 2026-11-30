@@ -906,6 +906,8 @@ impl DataCore {
 
     /// Group 0's ranges changed (from core 0).
     pub fn set_ranges(&mut self, ranges: &Ranges) {
+        // Before any range opens or sends a snapshot: what every node reads (025 FR-056).
+        self.lsm.borrow_mut().set_newer_range_state(!ranges.older_range_state);
         self.router.refresh_ranges(ranges.descs.iter());
         self.leaders.set(ranges);
         self.replicas.set(ranges);
