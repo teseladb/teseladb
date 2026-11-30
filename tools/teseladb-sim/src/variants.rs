@@ -242,6 +242,10 @@ variants!(
     // A receiver builds again a chunk it took from an earlier attempt (025 T115): `sql-exchange`
     // kills attempts in the middle and the retried chunks come twice, other rows than one core's.
     ("sql_chunk_applied_twice", "sql_equivalence", Default, 1000),
+    // A leader keeps the last view it built while no statement asks for closed marks (025 FR-023,
+    // MQLR row 4): after a quiet spell longer than the demand's span, `sql`'s first statement takes
+    // the view's old closed mark as current and misses a write the range answered during the spell.
+    ("sql_closed_mark_stale_after_idle", "sql_equivalence", Default, 1000),
     // A sender loses the first batch of its second chunk (025 T115): the receiver of `sql-exchange`
     // sees a frame out of order.
     ("sql_exchange_loses_batch", "sql_equivalence", Default, 1000),

@@ -65,6 +65,47 @@ pub fn view_serves_at(at: Hlc, closed: Hlc) -> bool {
     at <= closed || cfg!(teseladb_bug = "sql_view_serves_above_closed")
 }
 
+/// Whether the views a leader publishes close its idle ranges at the clock (025 FR-023, FR-084; MQLR row 4): from the
+/// publication after a reader asked for closed marks (a SQL statement, `RangeViews::ask_closed`) until
+/// [`CLOSED_DEMAND_SPAN`](crate::host::CLOSED_DEMAND_SPAN) passes without another ask. Without the demand a view
+/// closes as if writes were in flight ([`view_closed`] without the last index nor the clock), so the core reads
+/// neither. The core keeps one; the simulator's `sql` workload drives the same one across quiet spells longer than
+/// the span.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClosedDemand {
+    /// Until when the views close idle ranges at the clock; `None` while no ask is in force.
+    until: Option<Nanos>,
+}
+
+impl ClosedDemand {
+    /// Whether the views published at `now` close idle ranges at the clock; `asked`: a reader asked since the last
+    /// publication. A lapsed demand is forgotten.
+    pub fn closing(&mut self, asked: bool, now: Nanos) -> bool {
+        if asked {
+            self.until = Some(now + crate::host::CLOSED_DEMAND_SPAN);
+        }
+        match self.until {
+            Some(until) if now < until => true,
+            Some(_) => {
+                self.until = None;
+                false
+            }
+            None => false,
+        }
+    }
+}
+
+/// Whether a leader keeps the view of a range it published before instead of building it at this publication
+/// (`closing`: the views close idle ranges at the clock, [`ClosedDemand::closing`]): never, a view's contents and
+/// closed mark are those of the poll that publishes it. The faulty variant `sql_closed_mark_stale_after_idle` keeps
+/// the last view while no statement asks: after a quiet spell the view still holds what it applied and the clock
+/// mark it closed at before the spell, and the first statement takes them as current, missing the writes the range
+/// answered since. The simulator's `sql` workload catches it with `sql_equivalence`.
+#[must_use]
+pub fn view_kept(closing: bool) -> bool {
+    !closing && cfg!(teseladb_bug = "sql_closed_mark_stale_after_idle")
+}
+
 /// The mark a replica that applied up to `applied` reads at, from the closed marks it knows
 /// (`(mark, index)`, from the heartbeats and from its log): the client's mark `at` if a known mark
 /// covers it, or the highest mark it can read at without one. `None`: the read goes to the leader.

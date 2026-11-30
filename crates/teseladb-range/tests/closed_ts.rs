@@ -2,8 +2,11 @@
 
 use teseladb_hlc::Hlc;
 use teseladb_range::closed_ts::{
-    CLOSED_LAG_MS, STREAM_CLOSE_LAG_MS, closing, follower_mark, view_closed, view_serves_at,
+    CLOSED_LAG_MS, ClosedDemand, STREAM_CLOSE_LAG_MS, closing, follower_mark, view_closed,
+    view_kept, view_serves_at,
 };
+use teseladb_range::host::CLOSED_DEMAND_SPAN;
+use teseladb_types::Nanos;
 
 fn h(physical: u64) -> Hlc {
     Hlc { physical, logical: 0 }
@@ -63,4 +66,29 @@ fn a_view_serves_a_fixed_mark_at_or_below_its_closed_mark_and_no_later_one() {
     assert!(view_serves_at(h(40), h(50)));
     assert!(view_serves_at(h(50), h(50)));
     assert!(!view_serves_at(h(51), h(50)));
+}
+
+#[test]
+fn views_close_at_the_clock_from_an_ask_until_the_span_passes_without_another() {
+    let at = |ms: u64| Nanos::from_millis(ms);
+    let mut demand = ClosedDemand::default();
+    assert!(!demand.closing(false, at(1)), "nobody asked yet");
+    assert!(demand.closing(true, at(100)), "the publication after an ask");
+    assert!(demand.closing(false, at(100) + CLOSED_DEMAND_SPAN - Nanos(1)), "within the span");
+    assert!(!demand.closing(false, at(100) + CLOSED_DEMAND_SPAN), "the span passed");
+    assert!(
+        !demand.closing(false, at(100)),
+        "a lapsed demand is forgotten, even with an older clock"
+    );
+    // Every ask starts the span again.
+    assert!(demand.closing(true, at(50_000)));
+    assert!(demand.closing(true, at(55_000)));
+    assert!(demand.closing(false, at(55_000) + CLOSED_DEMAND_SPAN - Nanos(1)));
+    assert!(!demand.closing(false, at(55_000) + CLOSED_DEMAND_SPAN));
+}
+
+#[test]
+fn a_leader_builds_every_view_afresh_whether_a_statement_asks_or_not() {
+    assert!(!view_kept(true));
+    assert!(!view_kept(false), "after a quiet spell too: no view keeps an old closed mark");
 }
