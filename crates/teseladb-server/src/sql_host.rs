@@ -274,13 +274,7 @@ impl FragmentHost for NodeHost {
             StatementEnv::with_functions(functions, MemoryAccount::new(usize::MAX))
                 .with_batch_rows(rows),
         );
-        if mark_is_set(frame.mark) {
-            self.backend.set_read_mark(Some(teseladb_txn::causal::ReadMark {
-                at: frame.mark,
-                learned: false,
-                uncertain_to: None,
-            }));
-        }
+        self.backend.set_read_mark(read_mark_at(frame.mark));
         Ok(())
     }
 
@@ -297,11 +291,12 @@ impl FragmentHost for NodeHost {
         &mut self,
         spec: &FragmentSpec,
         piece: &KeySpan,
-        _mark: Hlc,
+        mark: Hlc,
         _filters: &[DynamicFilter],
     ) -> Result<Node> {
         let mut backend = self.backend.fresh();
-        backend.set_read_mark(self.backend.read_mark());
+        // The mark the fragment reads at (`sql_fragments::read_mark`), not the frame's: the seam of T083 may move it.
+        backend.set_read_mark(read_mark_at(mark));
         let reader = RangeReader {
             backend,
             schema: read_schema(spec)?,
@@ -324,6 +319,16 @@ impl FragmentHost for NodeHost {
 /// Whether the coordinator gave a mark to read at; without one each range is read as of its latest write.
 fn mark_is_set(mark: Hlc) -> bool {
     mark.physical != 0 || mark.logical != 0
+}
+
+/// The read mark of a fragment that reads at `mark`: exactly there, without a window of uncertainty (FR-023); none
+/// when the coordinator gave no mark.
+fn read_mark_at(mark: Hlc) -> Option<teseladb_txn::causal::ReadMark> {
+    mark_is_set(mark).then_some(teseladb_txn::causal::ReadMark {
+        at: mark,
+        learned: false,
+        uncertain_to: None,
+    })
 }
 
 /// Reads the documents of one piece of a range through the node's scan, a batch of the statement's rows a step.
