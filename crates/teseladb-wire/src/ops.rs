@@ -469,6 +469,11 @@ impl Ops {
         self.stripe(id).kill(id)
     }
 
+    /// The flag `killOp` raises for operation `id` (see [`OpTable::cancel`]).
+    pub fn cancel(&self, id: u32) -> Interrupt {
+        self.stripe(id).cancel(id)
+    }
+
     /// The operations in progress, by id.
     pub fn snapshot(&self) -> Vec<(u32, Op)> {
         let mut all: Vec<(u32, Op)> = Vec::new();
