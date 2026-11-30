@@ -91,7 +91,12 @@ impl Zones for Summary {
         match self.names.iter().position(|n| &**n == name) {
             Some(at) => self.fields[at].bounds(),
             None if self.more => Bounds::Unknown,
-            None => Bounds::Absent,
+            // A nested path (025 FR-058): the summary counts top-level fields, so it knows the
+            // path is absent only when the field it starts from is.
+            None => match name.split_once(teseladb_keys::columns::PATH_SEPARATOR) {
+                Some((top, _)) if self.names.iter().any(|n| &**n == top) => Bounds::Unknown,
+                _ => Bounds::Absent,
+            },
         }
     }
 }
@@ -207,6 +212,19 @@ mod tests {
     /// Whether a summary may hold a document with field `a` equal to `x`.
     fn may_hold_a(x: i32) -> impl Fn(&dyn Zones) -> bool {
         move |z| z.field("a").may_hold(&encoded(x))
+    }
+
+    #[test]
+    fn a_nested_path_is_absent_only_where_the_field_it_starts_from_is() {
+        let mut s = Summary::default();
+        let mut buf = Vec::new();
+        let d = stored(&Document::new().with("o", Document::new().with("x", 1)));
+        s.add(Kind::Put, &d, &mut buf);
+        let path = |steps: &[&str]| teseladb_keys::columns::path_key(steps);
+        assert_eq!(s.field(&path(&["o", "x"])), Bounds::Unknown);
+        assert_eq!(s.field(&path(&["q", "x"])), Bounds::Absent);
+        s.more = true;
+        assert_eq!(s.field(&path(&["q", "x"])), Bounds::Unknown);
     }
 
     fn prefix(collection: u32) -> Vec<u8> {

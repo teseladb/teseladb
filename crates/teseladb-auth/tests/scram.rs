@@ -206,6 +206,66 @@ fn base64_with_whitespace_inside_is_refused() {
     }
 }
 
+/// The exchange bound to the channel (`SCRAM-SHA-256-PLUS`, 025 FR-071): it verifies when both sides hold the
+/// same binding data, fails when they do not, and the drivers' port still refuses `p=`.
+#[test]
+fn an_exchange_bound_to_the_channel_verifies_only_with_the_same_binding_data() {
+    let mech = Mechanism::ScramSha256;
+    let creds = Credentials::derive(mech, b"pencil", b"saltsaltsaltsalt", 4096);
+    let run = |client_data: &[u8], server_data: &[u8]| {
+        let (mut client, first) = ClientSession::start_with_channel_binding(
+            mech,
+            "user",
+            b"pencil",
+            "clientnonce",
+            teseladb_auth::scram::TLS_SERVER_END_POINT,
+            client_data,
+        );
+        let parsed = ClientFirst::parse_with_channel_binding(&first).unwrap();
+        assert_eq!(parsed.channel_binding(), Some("tls-server-end-point"));
+        let (mut server, server_first) = ServerSession::start_with_channel_binding(
+            mech,
+            &parsed,
+            creds.clone(),
+            "servernonce",
+            server_data.to_vec(),
+        );
+        let last = client.respond(&server_first).unwrap();
+        server.finish(&last).map(|v| client.verify(&v))
+    };
+    assert_eq!(run(b"certificate hash", b"certificate hash"), Ok(Ok(())));
+    assert_eq!(run(b"another hash", b"certificate hash"), Err(ScramError::AuthenticationFailed));
+    let (_, first) = ClientSession::start_with_channel_binding(
+        mech,
+        "user",
+        b"pencil",
+        "clientnonce",
+        "tls-server-end-point",
+        b"x",
+    );
+    assert_eq!(ClientFirst::parse(&first), Err(ScramError::Malformed("GS2 header")));
+}
+
+/// A client that asked for no binding is not taken as bound, and `y` says it thinks the server offers none.
+#[test]
+fn a_first_message_says_which_binding_the_client_asked_for() {
+    let plain = ClientFirst::parse_with_channel_binding(b"n,,n=user,r=abc").unwrap();
+    assert_eq!(plain.channel_binding(), None);
+    assert!(!plain.thinks_server_lacks_binding());
+    let y = ClientFirst::parse_with_channel_binding(b"y,,n=user,r=abc").unwrap();
+    assert!(y.thinks_server_lacks_binding());
+    // The BI protocol's clients leave the user empty; the drivers' port still refuses it.
+    assert_eq!(ClientFirst::parse_with_channel_binding(b"n,,n=,r=abc").unwrap().user, "");
+    assert_eq!(
+        ClientFirst::parse(b"n,,n=,r=abc"),
+        Err(ScramError::Malformed("client-first-message"))
+    );
+    assert_eq!(
+        ClientFirst::parse_with_channel_binding(b"p=,,n=user,r=abc"),
+        Err(ScramError::Malformed("channel binding name"))
+    );
+}
+
 /// A client refuses a server that asks for fewer than 4 096 iterations, as the drivers'
 /// authentication specification requires (internal audit of 013, pass 3).
 #[test]

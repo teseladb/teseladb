@@ -4,6 +4,7 @@
 
 #![allow(dead_code)]
 
+pub mod columnar;
 pub mod model;
 
 use teseladb_keys::Hlc;

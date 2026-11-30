@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use teseladb_crypto::at_rest::{FileKey, KeyRing, WRAPPED_KEY_LEN};
 use teseladb_keys::Hlc;
+use teseladb_keys::columns::Pieces;
 use teseladb_types::Bytes;
 
 use super::block::{BlockBuilder, Method, TRAILER, frame, frame_plain_into, frame_sealed};
@@ -133,6 +134,8 @@ pub(crate) struct TableWriter {
     packer: Option<Packer>,
     /// The column blocks of its data blocks (010 FR-033); none where there are no zones.
     columns: Option<ColumnWriter>,
+    /// The pieces of 025 FR-058 its column blocks use, known once they are all ended.
+    used_pieces: Pieces,
     /// What [`TableWriter::prepare`] did of the end of the file.
     ending: Option<Ending>,
     /// The data blocks written since [`TableWriter::take_written`], each with its number in the
@@ -173,6 +176,7 @@ impl TableWriter {
             block_last: Vec::new(),
             packer: Some(Packer::default()),
             columns: Some(ColumnWriter::default()),
+            used_pieces: Pieces::NONE,
             ending: None,
             written: None,
             blocks: 0,
@@ -215,6 +219,17 @@ impl TableWriter {
         {
             kept.pop();
         }
+    }
+
+    /// The writer whose column blocks and zone map may use `pieces` (025 FR-058): with
+    /// [`Pieces::NONE`] it writes them as before the pieces.
+    pub(crate) fn with_column_pieces(self, pieces: Pieces) -> TableWriter {
+        if pieces.is_none() {
+            return self;
+        }
+        let columns = self.columns.as_ref().map(|_| ColumnWriter::with_pieces(pieces));
+        let zones = self.zones.as_ref().map(|_| ZoneBuilder::with_nested(pieces.nested));
+        TableWriter { columns, zones, ..self }
     }
 
     /// The writer storing every document whole, as files were written before 003 FR-024.
@@ -550,7 +565,11 @@ impl TableWriter {
                 if !self.data.is_empty() {
                     self.flush_block();
                 }
-                let blocks = self.columns.take().map(ColumnWriter::finish);
+                let blocks = self.columns.take().map(|c| {
+                    let (blocks, used) = c.finish();
+                    self.used_pieces = used;
+                    blocks
+                });
                 match blocks.filter(|b| b.iter().any(Option::is_some)) {
                     Some(b) => {
                         let sizes = Vec::with_capacity(b.len());
@@ -655,7 +674,7 @@ impl TableWriter {
             (h.offset, h.len)
         });
         let columns = column_sizes.map(|sizes| {
-            let h = self.meta_block(&encode_directory(&sizes), &mut chunks);
+            let h = self.meta_block(&encode_directory(&sizes, self.used_pieces), &mut chunks);
             (h.offset, h.len)
         });
         tombstones.sort_by(|a, b| (&a.start, &a.end, a.ts).cmp(&(&b.start, &b.end, b.ts)));

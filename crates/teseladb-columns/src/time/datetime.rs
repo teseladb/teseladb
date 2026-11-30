@@ -12,6 +12,11 @@ pub struct NaiveDateTime {
 }
 
 impl NaiveDateTime {
+    /// The first date and time there is.
+    pub const MIN: Self = Self { date: NaiveDate::MIN, time: NaiveTime::MIN };
+    /// The last date and time there is.
+    pub const MAX: Self = Self { date: NaiveDate::MAX, time: NaiveTime::MAX };
+
     /// A date at a time of day.
     #[must_use]
     pub const fn new(date: NaiveDate, time: NaiveTime) -> Self {
@@ -144,6 +149,22 @@ impl super::Datelike for NaiveDateTime {
     fn iso_week(&self) -> super::IsoWeek {
         super::Datelike::iso_week(&self.date)
     }
+
+    fn with_year(&self, year: i32) -> Option<Self> {
+        Some(Self::new(super::Datelike::with_year(&self.date, year)?, self.time))
+    }
+
+    fn with_month(&self, month: u32) -> Option<Self> {
+        Some(Self::new(super::Datelike::with_month(&self.date, month)?, self.time))
+    }
+
+    fn with_day(&self, day: u32) -> Option<Self> {
+        Some(Self::new(super::Datelike::with_day(&self.date, day)?, self.time))
+    }
+
+    fn with_ordinal(&self, ordinal: u32) -> Option<Self> {
+        Some(Self::new(super::Datelike::with_ordinal(&self.date, ordinal)?, self.time))
+    }
 }
 
 impl super::Timelike for NaiveDateTime {
@@ -165,6 +186,42 @@ impl super::Timelike for NaiveDateTime {
 
     fn num_seconds_from_midnight(&self) -> u32 {
         self.time.num_seconds_from_midnight()
+    }
+
+    fn with_hour(&self, hour: u32) -> Option<Self> {
+        Some(Self::new(self.date, self.time.with_hour(hour)?))
+    }
+
+    fn with_minute(&self, minute: u32) -> Option<Self> {
+        Some(Self::new(self.date, self.time.with_minute(minute)?))
+    }
+
+    fn with_second(&self, second: u32) -> Option<Self> {
+        Some(Self::new(self.date, self.time.with_second(second)?))
+    }
+
+    fn with_nanosecond(&self, nanosecond: u32) -> Option<Self> {
+        Some(Self::new(self.date, self.time.with_nanosecond(nanosecond)?))
+    }
+}
+
+impl From<NaiveDate> for NaiveDateTime {
+    /// The date at midnight.
+    fn from(date: NaiveDate) -> Self {
+        Self::new(date, NaiveTime::MIN)
+    }
+}
+
+/// The date and time a duration after this one.
+///
+/// # Panics
+///
+/// When the date falls out of the dates there are.
+impl std::ops::Add<TimeDelta> for NaiveDateTime {
+    type Output = Self;
+
+    fn add(self, duration: TimeDelta) -> Self {
+        self.checked_add_signed(duration).expect("`NaiveDateTime + TimeDelta` overflowed")
     }
 }
 

@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+//! Physical exec for standard window function expressions.
+
+use std::any::Any;
+use std::rc::Rc;
+
+use super::{StandardWindowFunctionExpr, WindowExpr};
+use crate::physical_expr::PhysicalExpr;
+use crate::physical_expr::window::window_expr::{WindowEvalContext, WindowFn, get_orderby_values};
+use crate::physical_expr::window::{PartitionBatches, PartitionWindowAggStates, WindowState};
+
+use teseladb_columns::array::{ArrayRef, new_empty_array};
+use teseladb_columns::datatypes::FieldRef;
+use teseladb_columns::record_batch::RecordBatch;
+use teseladb_sqlplan::common::utils::evaluate_partition_ranges;
+use teseladb_sqlplan::common::{Result, ScalarValue};
+use teseladb_sqlplan::expr::WindowFrame;
+use teseladb_sqlplan::expr::window_state::{WindowAggState, WindowFrameContext};
+use teseladb_sqlplan::physical_common::sort_expr::PhysicalSortExpr;
+
+/// A window expr that takes the form of a [`StandardWindowFunctionExpr`].
+#[derive(Debug)]
+pub struct StandardWindowExpr {
+    expr: Rc<dyn StandardWindowFunctionExpr>,
+    partition_by: Vec<Rc<dyn PhysicalExpr>>,
+    order_by: Vec<PhysicalSortExpr>,
+    window_frame: Rc<WindowFrame>,
+}
+
+impl StandardWindowExpr {
+    /// create a new standard window function expression
+    pub fn new(
+        expr: Rc<dyn StandardWindowFunctionExpr>,
+        partition_by: &[Rc<dyn PhysicalExpr>],
+        order_by: &[PhysicalSortExpr],
+        window_frame: Rc<WindowFrame>,
+    ) -> Self {
+        Self {
+            expr,
+            partition_by: partition_by.to_vec(),
+            order_by: order_by.to_vec(),
+            window_frame,
+        }
+    }
+
+    /// Get StandardWindowFunction expr of StandardWindowExpr
+    pub fn get_standard_func_expr(&self) -> &Rc<dyn StandardWindowFunctionExpr> {
+        &self.expr
+    }
+}
+
+impl WindowExpr for StandardWindowExpr {
+    /// Return a reference to Any that can be used for downcasting
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn name(&self) -> &str {
+        self.expr.name()
+    }
+
+    fn field(&self) -> Result<FieldRef> {
+        self.expr.field()
+    }
+
+    fn expressions(&self) -> Vec<Rc<dyn PhysicalExpr>> {
+        self.expr.expressions()
+    }
+
+    fn partition_by(&self) -> &[Rc<dyn PhysicalExpr>] {
+        &self.partition_by
+    }
+
+    fn order_by(&self) -> &[PhysicalSortExpr] {
+        &self.order_by
+    }
+
+    fn evaluate(&self, batch: &RecordBatch) -> Result<ArrayRef> {
+        let mut evaluator = self.expr.create_evaluator()?;
+        let num_rows = batch.num_rows();
+        if evaluator.uses_window_frame() {
+            let sort_options = self.order_by.iter().map(|o| o.options).collect();
+            let mut ranges = Vec::with_capacity(num_rows);
+
+            let mut values = self.evaluate_args(batch)?;
+            let order_bys = get_orderby_values(self.order_by_columns(batch)?);
+            let n_args = values.len();
+            values.extend(order_bys);
+            let order_bys_ref = &values[n_args..];
+
+            let mut window_frame_ctx =
+                WindowFrameContext::new(Rc::clone(&self.window_frame), sort_options);
+            // We iterate on each row to calculate its window frame range
+            for idx in 0..num_rows {
+                let range = window_frame_ctx.calculate_range(
+                    order_bys_ref,
+                    ranges.last().unwrap_or(&(0..0)),
+                    num_rows,
+                    idx,
+                )?;
+                ranges.push(range);
+            }
+            evaluator.evaluate_ranges(&values, &ranges)
+        } else if evaluator.include_rank() {
+            let columns = self.order_by_columns(batch)?;
+            let sort_partition_points = evaluate_partition_ranges(num_rows, &columns)?;
+            evaluator.evaluate_all_with_rank(num_rows, &sort_partition_points)
+        } else {
+            let values = self.evaluate_args(batch)?;
+            evaluator.evaluate_all(&values, num_rows)
+        }
+    }
+
+    /// Evaluate the window function against the batch. This function facilitates
+    /// stateful, bounded-memory implementations.
+    fn evaluate_stateful(
+        &self,
+        partition_batches: &PartitionBatches,
+        window_agg_state: &mut PartitionWindowAggStates,
+        _eval_ctx: &WindowEvalContext<'_>,
+    ) -> Result<()> {
+        let field = self.expr.field()?;
+        let out_type = field.data_type();
+        let sort_options = self.order_by.iter().map(|o| o.options).collect::<Vec<_>>();
+        // create a WindowAggState to clone when `window_agg_state` does not contain the respective
+        // group, which is faster than potentially creating a new one at every iteration
+        let new_state = WindowAggState::new(out_type)?;
+        for (partition_row, partition_batch_state) in partition_batches.iter() {
+            let window_state = if let Some(window_state) = window_agg_state.get_mut(partition_row) {
+                window_state
+            } else {
+                let evaluator = self.expr.create_evaluator()?;
+                window_agg_state.insert(
+                    partition_row.clone(),
+                    WindowState {
+                        state: new_state.clone(),
+                        window_fn: WindowFn::Builtin(evaluator),
+                        published: false,
+                    },
+                );
+                window_agg_state
+                    .get_mut(partition_row)
+                    .expect("the state of the partition was just inserted")
+            };
+            // Skip partitions whose input is unchanged since the last
+            // evaluation pass.
+            if window_state.state.is_input_unchanged(partition_batch_state) {
+                continue;
+            }
+            let WindowFn::Builtin(evaluator) = &mut window_state.window_fn else { unreachable!() };
+            let state = &mut window_state.state;
+
+            let batch_ref = &partition_batch_state.record_batch;
+            let mut values = self.evaluate_args(batch_ref)?;
+            let uses_window_frame = evaluator.uses_window_frame();
+            let order_bys = if uses_window_frame || evaluator.include_rank() {
+                get_orderby_values(self.order_by_columns(batch_ref)?)
+            } else {
+                vec![]
+            };
+            let n_args = values.len();
+            values.extend(order_bys);
+            let order_bys_ref = &values[n_args..];
+
+            // We iterate on each row to perform a running calculation.
+            let record_batch = &partition_batch_state.record_batch;
+            let num_rows = record_batch.num_rows();
+            let n_new_rows = num_rows.saturating_sub(state.last_calculated_index);
+            // Functions that use the window frame are evaluated on all frames after
+            // the loop. Other functions are evaluated row by row, because their
+            // `get_range` can depend on state that `evaluate` updates.
+            let (mut frame_ranges, mut row_wise_results) = if uses_window_frame {
+                (Vec::with_capacity(n_new_rows), Vec::new())
+            } else {
+                (Vec::new(), Vec::with_capacity(n_new_rows))
+            };
+            let is_causal = if uses_window_frame {
+                self.window_frame.is_causal()
+            } else {
+                evaluator.is_causal()
+            };
+            for idx in state.last_calculated_index..num_rows {
+                let frame_range = if uses_window_frame {
+                    state
+                        .window_frame_ctx
+                        .get_or_insert_with(|| {
+                            WindowFrameContext::new(
+                                Rc::clone(&self.window_frame),
+                                sort_options.clone(),
+                            )
+                        })
+                        .calculate_range(
+                            order_bys_ref,
+                            // Start search from the last range
+                            &state.window_frame_range,
+                            num_rows,
+                            idx,
+                        )
+                } else {
+                    evaluator.get_range(idx, num_rows)
+                }?;
+
+                // Exit if the range is non-causal and extends all the way:
+                if frame_range.end == num_rows && !is_causal && !partition_batch_state.is_end {
+                    break;
+                }
+                // Update last range
+                state.window_frame_range = frame_range;
+                if uses_window_frame {
+                    frame_ranges.push(state.window_frame_range.clone());
+                } else {
+                    row_wise_results.push(evaluator.evaluate(&values, &state.window_frame_range)?);
+                }
+            }
+            let out_col = if !frame_ranges.is_empty() {
+                evaluator.evaluate_ranges(&values, &frame_ranges)?
+            } else if row_wise_results.is_empty() {
+                new_empty_array(out_type)
+            } else if row_wise_results.len() == 1 {
+                // fast path when the result only has a single row
+                row_wise_results[0].to_array()?
+            } else {
+                ScalarValue::iter_to_array(row_wise_results)?
+            };
+
+            state.update(&out_col, partition_batch_state)?;
+            if self.window_frame.start_bound.is_unbounded() {
+                evaluator.memoize(state)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn get_window_frame(&self) -> &Rc<WindowFrame> {
+        &self.window_frame
+    }
+
+    fn get_reverse_expr(&self) -> Option<Rc<dyn WindowExpr>> {
+        self.expr.reverse_expr().map(|reverse_expr| {
+            Rc::new(StandardWindowExpr::new(
+                reverse_expr,
+                &self.partition_by.clone(),
+                &self.order_by.iter().map(|e| e.reverse()).collect::<Vec<_>>(),
+                Rc::new(self.window_frame.reverse()),
+            )) as _
+        })
+    }
+
+    fn uses_bounded_memory(&self) -> bool {
+        if let Ok(evaluator) = self.expr.create_evaluator() {
+            evaluator.supports_bounded_execution()
+                && (!evaluator.uses_window_frame() || !self.window_frame.end_bound.is_unbounded())
+        } else {
+            false
+        }
+    }
+
+    fn create_window_fn(&self) -> Result<WindowFn> {
+        Ok(WindowFn::Builtin(self.expr.create_evaluator()?))
+    }
+}

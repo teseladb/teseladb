@@ -1,0 +1,337 @@
+//! A column block, read: the fields and paths it keeps and the values of each column.
+
+use std::collections::HashSet;
+use std::rc::Rc;
+
+use teseladb_bson::{RawDoc, RawIter, RawValue, types};
+
+use super::{
+    ALL_NAMES, BadColumns, DICTIONARY, MAX_DEPTH, MAX_DICT_BYTES, MAX_DICT_ENTRIES, MAX_NAMES,
+    MAX_NAMES_WIDE, MAX_PATHS, NESTED, PATH_SEPARATOR, Pieces, WIDE, WITH, WITHOUT, get_varint,
+    take,
+};
+
+/// What a block keeps of one field or path.
+#[derive(Clone, Debug)]
+enum Column<'a> {
+    /// No column: a value that does not fit.
+    Without,
+    /// The values present, in order.
+    Plain { present: &'a [u8], values: RawDoc<'a> },
+    /// The distinct strings and the number of the entry of each value present, in order.
+    Dict { present: &'a [u8], entries: Rc<[&'a str]>, width: usize, codes: &'a [u8] },
+}
+
+#[derive(Clone, Debug)]
+struct Named<'a> {
+    /// A top-level name, or a path as [`super::path_key`] names it.
+    name: std::borrow::Cow<'a, str>,
+    column: Column<'a>,
+}
+
+/// A column block, read.
+#[derive(Clone, Debug)]
+pub struct ColumnsView<'a> {
+    docs: usize,
+    all_names: bool,
+    fields: Vec<Named<'a>>,
+    paths: Vec<Named<'a>>,
+}
+
+/// Where a column's values come from.
+#[derive(Clone, Debug)]
+enum Source<'a> {
+    /// The field is missing from every document.
+    Missing,
+    Plain(RawIter<'a>),
+    Dict {
+        entries: Rc<[&'a str]>,
+        width: usize,
+        codes: &'a [u8],
+        at: usize,
+    },
+}
+
+/// The values of one field in the documents of a block, in their order: `None` where a document
+/// does not hold it.
+#[derive(Clone, Debug)]
+pub struct Cells<'a> {
+    present: Option<&'a [u8]>,
+    source: Source<'a>,
+    row: usize,
+    docs: usize,
+}
+
+impl<'a> Iterator for Cells<'a> {
+    type Item = Option<RawValue<'a>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.row == self.docs {
+            return None;
+        }
+        let row = self.row;
+        self.row += 1;
+        let holds = self.present.is_some_and(|p| p[row / 8] & (1 << (row % 8)) != 0);
+        if !holds {
+            return Some(None);
+        }
+        let value = match &mut self.source {
+            Source::Missing => None,
+            Source::Plain(values) => values.next().map(|(_, v)| v),
+            Source::Dict { entries, width, codes, at } => {
+                let code = read_code(&codes[*at..*at + *width]);
+                *at += *width;
+                // The codes were checked when the block was read.
+                entries.get(code).map(|s| RawValue::String(s))
+            }
+        };
+        Some(value)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let left = self.docs - self.row;
+        (left, Some(left))
+    }
+}
+
+impl ExactSizeIterator for Cells<'_> {}
+
+/// A code of 1, 2 or 4 bytes, little-endian.
+fn read_code(b: &[u8]) -> usize {
+    let mut v = [0u8; 4];
+    v[..b.len()].copy_from_slice(b);
+    u32::from_le_bytes(v) as usize
+}
+
+impl<'a> ColumnsView<'a> {
+    /// Reads the payload of a column block.
+    ///
+    /// # Errors
+    ///
+    /// [`BadColumns`] for bytes [`super::ColumnsBuilder::finish`] did not write.
+    pub fn parse(b: &'a [u8]) -> Result<ColumnsView<'a>, BadColumns> {
+        let mut at = 0;
+        let docs = usize::try_from(get_varint(b, &mut at)?).map_err(|_| BadColumns)?;
+        let flags = *take(b, &mut at, 1)?.first().ok_or(BadColumns)?;
+        if flags & !(ALL_NAMES | NESTED | WIDE) != 0 {
+            return Err(BadColumns);
+        }
+        let n = usize::try_from(get_varint(b, &mut at)?).map_err(|_| BadColumns)?;
+        let most = if flags & WIDE != 0 { MAX_NAMES_WIDE } else { MAX_NAMES };
+        if docs == 0 || n > most {
+            return Err(BadColumns);
+        }
+        let bitmap = docs.div_ceil(8);
+        let mut fields = Vec::with_capacity(n);
+        // A wide block's names are too many to compare one by one.
+        let mut names = (n > MAX_NAMES).then(HashSet::new);
+        for _ in 0..n {
+            let name = name(b, &mut at)?;
+            let twice = match &mut names {
+                Some(set) => !set.insert(name),
+                None => fields.iter().any(|f: &Named<'_>| f.name == name),
+            };
+            if twice || name.contains(PATH_SEPARATOR) {
+                return Err(BadColumns);
+            }
+            let column = match *take(b, &mut at, 1)?.first().ok_or(BadColumns)? {
+                WITHOUT => Column::Without,
+                WITH => plain(b, &mut at, docs, bitmap)?,
+                DICTIONARY => dict(b, &mut at, docs, bitmap)?,
+                _ => return Err(BadColumns),
+            };
+            fields.push(Named { name: name.into(), column });
+        }
+        let paths = if flags & NESTED != 0 { paths(b, &mut at, docs, bitmap)? } else { Vec::new() };
+        if at != b.len() {
+            return Err(BadColumns);
+        }
+        Ok(ColumnsView { docs, all_names: flags & ALL_NAMES != 0, fields, paths })
+    }
+
+    /// Documents of the block.
+    #[must_use]
+    pub fn docs(&self) -> usize {
+        self.docs
+    }
+
+    /// The pieces of 025 FR-058 the block uses.
+    #[must_use]
+    pub fn pieces(&self) -> Pieces {
+        Pieces {
+            nested: !self.paths.is_empty(),
+            wide: self.fields.len() > MAX_NAMES,
+            dictionary: self.fields.iter().any(|f| matches!(f.column, Column::Dict { .. })),
+        }
+    }
+
+    fn find<'v>(list: &'v [Named<'a>], name: &str) -> Option<&'v Column<'a>> {
+        list.iter().find(|f| f.name == name).map(|f| &f.column)
+    }
+
+    /// The values of field `name` (a top-level name, or a nested path as [`super::path_key`]
+    /// names it) in each document; `None` when the block keeps no column for it and does not
+    /// know it is missing from every document.
+    #[must_use]
+    pub fn cells(&self, name: &str) -> Option<Cells<'a>> {
+        let missing = Cells { present: None, source: Source::Missing, row: 0, docs: self.docs };
+        let nested = name.contains(PATH_SEPARATOR);
+        let list = if nested { &self.paths } else { &self.fields };
+        match Self::find(list, name) {
+            Some(Column::Plain { present, values }) => {
+                let source = Source::Plain(values.iter());
+                Some(Cells { present: Some(present), source, ..missing })
+            }
+            Some(Column::Dict { present, entries, width, codes }) => {
+                let source = Source::Dict { entries: entries.clone(), width: *width, codes, at: 0 };
+                Some(Cells { present: Some(present), source, ..missing })
+            }
+            Some(Column::Without) => None,
+            None if nested => self.path_missing(name).then_some(missing),
+            None => self.all_names.then_some(missing),
+        }
+    }
+
+    /// Whether path `name`, which the block keeps no column for, is missing from every
+    /// document: a step before its last is a top-level field missing from all of them or whose
+    /// values all have a column, or a path with a column.
+    fn path_missing(&self, name: &str) -> bool {
+        name.match_indices(PATH_SEPARATOR).enumerate().any(|(i, (end, _))| {
+            let prefix = &name[..end];
+            if i > 0 {
+                return Self::find(&self.paths, prefix).is_some();
+            }
+            match Self::find(&self.fields, prefix) {
+                None => self.all_names,
+                Some(c) => !matches!(c, Column::Without),
+            }
+        })
+    }
+
+    /// Whether the block gives the values of each of `names`.
+    #[must_use]
+    pub fn has_all<S: AsRef<str>>(&self, names: &[S]) -> bool {
+        names.iter().all(|n| self.cells(n.as_ref()).is_some())
+    }
+}
+
+/// A length-prefixed UTF-8 name.
+fn name<'a>(b: &'a [u8], at: &mut usize) -> Result<&'a str, BadColumns> {
+    let len = usize::try_from(get_varint(b, at)?).map_err(|_| BadColumns)?;
+    std::str::from_utf8(take(b, at, len)?).map_err(|_| BadColumns)
+}
+
+/// The documents present bits a column holds.
+fn held(present: &[u8]) -> usize {
+    present.iter().map(|x| x.count_ones() as usize).sum()
+}
+
+/// A column's present bits, checked: no bit is set past the last document.
+fn present<'a>(
+    b: &'a [u8],
+    at: &mut usize,
+    docs: usize,
+    bitmap: usize,
+) -> Result<&'a [u8], BadColumns> {
+    let present = take(b, at, bitmap)?;
+    let past = bitmap * 8 - docs;
+    if past > 0 && present[bitmap - 1] >> (8 - past) != 0 {
+        return Err(BadColumns);
+    }
+    Ok(present)
+}
+
+/// A column of present bits and a BSON document of a value with an empty name for each bit set,
+/// none a document or an array.
+fn plain<'a>(
+    b: &'a [u8],
+    at: &mut usize,
+    docs: usize,
+    bitmap: usize,
+) -> Result<Column<'a>, BadColumns> {
+    let present = present(b, at, docs, bitmap)?;
+    let len = u32::from_le_bytes(
+        b.get(*at..*at + 4).ok_or(BadColumns)?.try_into().map_err(|_| BadColumns)?,
+    ) as usize;
+    let values = RawDoc::from_bytes(take(b, at, len)?).map_err(|_| BadColumns)?;
+    let mut seen = 0;
+    for (name, value) in values.iter() {
+        if !name.is_empty() || matches!(value.element_type(), types::DOCUMENT | types::ARRAY) {
+            return Err(BadColumns);
+        }
+        seen += 1;
+    }
+    if seen != held(present) {
+        return Err(BadColumns);
+    }
+    Ok(Column::Plain { present, values })
+}
+
+/// A dictionary column, checked: its strings within their bounds, and a code of 1, 2 or 4 bytes
+/// for each value present, each the number of an entry.
+fn dict<'a>(
+    b: &'a [u8],
+    at: &mut usize,
+    docs: usize,
+    bitmap: usize,
+) -> Result<Column<'a>, BadColumns> {
+    let present = present(b, at, docs, bitmap)?;
+    let count = held(present);
+    let n = usize::try_from(get_varint(b, at)?).map_err(|_| BadColumns)?;
+    if n == 0 || n > MAX_DICT_ENTRIES || n > count {
+        return Err(BadColumns);
+    }
+    let mut entries = Vec::with_capacity(n);
+    let mut bytes = 0;
+    for _ in 0..n {
+        let s = name(b, at)?;
+        bytes += s.len();
+        entries.push(s);
+    }
+    let width = usize::from(*take(b, at, 1)?.first().ok_or(BadColumns)?);
+    if bytes > MAX_DICT_BYTES || !matches!(width, 1 | 2 | 4) {
+        return Err(BadColumns);
+    }
+    let codes = take(b, at, count.checked_mul(width).ok_or(BadColumns)?)?;
+    if codes.chunks_exact(width).any(|c| read_code(c) >= n) {
+        return Err(BadColumns);
+    }
+    Ok(Column::Dict { present, entries: entries.into(), width, codes })
+}
+
+/// The columns of the nested paths, checked: of 2 to [`MAX_DEPTH`] steps, each once.
+fn paths<'a>(
+    b: &'a [u8],
+    at: &mut usize,
+    docs: usize,
+    bitmap: usize,
+) -> Result<Vec<Named<'a>>, BadColumns> {
+    let n = usize::try_from(get_varint(b, at)?).map_err(|_| BadColumns)?;
+    if n == 0 || n > MAX_PATHS {
+        return Err(BadColumns);
+    }
+    let mut out: Vec<Named<'a>> = Vec::with_capacity(n);
+    for _ in 0..n {
+        let steps = usize::try_from(get_varint(b, at)?).map_err(|_| BadColumns)?;
+        if !(2..=MAX_DEPTH).contains(&steps) {
+            return Err(BadColumns);
+        }
+        let mut key = String::new();
+        for i in 0..steps {
+            let step = name(b, at)?;
+            if step.contains(PATH_SEPARATOR) {
+                return Err(BadColumns);
+            }
+            if i > 0 {
+                key.push(PATH_SEPARATOR);
+            }
+            key.push_str(step);
+        }
+        if out.iter().any(|p| p.name == key.as_str()) {
+            return Err(BadColumns);
+        }
+        let column = plain(b, at, docs, bitmap)?;
+        out.push(Named { name: key.into(), column });
+    }
+    Ok(out)
+}

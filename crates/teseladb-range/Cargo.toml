@@ -11,6 +11,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+teseladb-bson = { workspace = true }
 teseladb-hash = { workspace = true }
 teseladb-hlc = { path = "../teseladb-hlc" }
 teseladb-keys = { path = "../teseladb-keys" }
@@ -23,4 +24,3 @@ teseladb-types = { workspace = true }
 
 
 [dev-dependencies]
-teseladb-bson = { workspace = true }
