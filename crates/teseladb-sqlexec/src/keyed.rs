@@ -526,6 +526,16 @@ pub fn stage_operators(
             };
             let left = input_schema(left, functions, config)?;
             let right = input_schema(right, functions, config)?;
+            // The key columns come from another node: each names a column of its side, and both sides of a key have
+            // one type (the join indexes the columns by these numbers and compares their rows with one converter).
+            for (&l, &r) in left_keys.iter().zip(right_keys) {
+                let (Some(l), Some(r)) = (left.fields().get(l), right.fields().get(r)) else {
+                    return Err(bad("key column of a join"));
+                };
+                if l.data_type() != r.data_type() {
+                    return Err(bad("pair of keys of a join of one type"));
+                }
+            }
             let filter = match filter {
                 None => None,
                 Some(filter) => {
