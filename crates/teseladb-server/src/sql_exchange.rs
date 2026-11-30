@@ -197,9 +197,12 @@ impl Router {
         waited
     }
 
-    /// `endpoint` reads no more.
-    pub fn unregister(&mut self, endpoint: &Endpoint) {
-        self.routes.remove(endpoint);
+    /// `endpoint` reads no more from `mailbox` of `shard`. A route that another mailbox took since (the next attempt
+    /// of a fragment retried on the same node) stays.
+    pub fn unregister(&mut self, endpoint: &Endpoint, shard: u32, mailbox: u64) {
+        if self.routes.get(endpoint) == Some(&(shard, mailbox)) {
+            self.routes.remove(endpoint);
+        }
     }
 
     /// The statement ended on the node: its endpoints go, the frames that waited are dropped and its late frames
@@ -520,7 +523,7 @@ impl Drop for Inbox {
         {
             let mut router = router();
             for endpoint in &self.endpoints {
-                router.unregister(endpoint);
+                router.unregister(endpoint, self.shard, self.id);
             }
         }
         MAILBOXES.with(|boxes| boxes.borrow_mut().remove(&self.id));

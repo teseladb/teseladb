@@ -164,6 +164,21 @@ fn the_frames_of_an_ended_statement_are_dropped_and_none_waits_for_it() {
 }
 
 #[test]
+fn a_retry_on_the_same_node_keeps_its_route_when_the_old_attempts_inbox_goes() {
+    let mut router = Router::default();
+    let fragment = Endpoint::Fragment { statement: STATEMENT, fragment: 4 };
+    // The first attempt listens on mailbox 7 of shard 1; the retry on the same node listens on mailbox 9.
+    router.register(fragment, 1, 7);
+    router.register(fragment, 1, 9);
+    // The old attempt's inbox goes after the new one listens: the route stays the new attempt's.
+    router.unregister(&fragment, 1, 7);
+    assert_eq!(router.route(NodeId(3), end(Some(4))), Route::Each(vec![(1, 9)]));
+    // The new attempt's own inbox going takes the route away.
+    router.unregister(&fragment, 1, 9);
+    assert_eq!(router.route(NodeId(3), end(Some(4))), Route::Held);
+}
+
+#[test]
 fn a_statement_holds_a_bounded_number_of_early_frames() {
     let mut router = Router::default();
     let mut held = 0;
