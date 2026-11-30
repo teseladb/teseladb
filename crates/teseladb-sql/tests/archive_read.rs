@@ -245,3 +245,16 @@ fn a_released_window_without_its_manifest_entry_is_an_error_not_a_silent_gap() {
     let read = files_to_read(Some(&rule(true)), &archive, &manifest, mark(25), &span(b"a", b"z"));
     assert_eq!(read, Err(ArchiveError::MissingEntry(2)));
 }
+
+#[test]
+fn a_files_keys_and_documents_come_back_whole_in_key_order() {
+    let schema = support::table(true);
+    let file = support::written(&schema, (0..300).rev(), 64, 16);
+    let rows = teseladb_sql::archive::file::key_rows(&file.bytes).unwrap();
+    let want: Vec<(Vec<u8>, Vec<u8>)> =
+        (0..300).map(|i| (support::key(i), support::document(i))).collect();
+    assert_eq!(rows, want);
+    let mut damaged = file.bytes.clone();
+    damaged.truncate(damaged.len() / 2);
+    assert!(teseladb_sql::archive::file::key_rows(&damaged).is_err());
+}

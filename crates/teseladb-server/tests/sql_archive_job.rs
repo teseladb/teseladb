@@ -37,6 +37,10 @@ fn main() {
                 "a_release_freezes_the_writes_below_the_cut_and_releases_what_it_wrote",
                 a_release_freezes_the_writes_below_the_cut_and_releases_what_it_wrote,
             ),
+            (
+                "the_reads_of_a_released_window_take_its_files",
+                the_reads_of_a_released_window_take_its_files,
+            ),
         ],
         &[],
     );
@@ -206,6 +210,77 @@ fn a_release_freezes_the_writes_below_the_cut_and_releases_what_it_wrote() {
     let docs = vec![Value::Document(now), Value::Document(none)];
     let r = c.run("app", Document::new().with("insert", "events").with("documents", docs));
     assert!(ok(&r) && write_error_code(&r).is_none(), "{r:?}");
+    drop(node);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "linux")]
+fn code(r: &Document) -> Option<Value> {
+    r.get("code").cloned()
+}
+
+/// The number of documents `cmd` (a `find` or an `aggregate`) gives.
+#[cfg(target_os = "linux")]
+fn found(c: &mut Client, cmd: Document) -> usize {
+    let r = c.run("app", cmd);
+    assert!(ok(&r), "{r:?}");
+    batch(&r, "firstBatch").len()
+}
+
+/// 025 T157: once the range released the window, its documents are read from the files, which
+/// a missing store shows: the reads that need a file fail with `HostUnreachable` (6), a read by
+/// `_id` of a document still local does not; with the store back, every read kind sees all.
+#[cfg(target_os = "linux")]
+fn the_reads_of_a_released_window_take_its_files() {
+    let (node, dir) = node("reads");
+    let mut c = Client::new(&node);
+    seed(&mut c, "events");
+    rule(&mut c, "events", true);
+    archived(&mut c, "events", 5);
+    until("the release", || {
+        let job = teseladb_server::archive_metrics::document();
+        (count(&job, "releases") >= 1).then_some(())
+    });
+    let away = dir.with_extension("away");
+    std::fs::rename(&dir, &away).unwrap();
+    // `collStats` above already read the files: the node kept their rows.
+    teseladb_server::archive_reads::forget();
+    let r = c.run("app", Document::new().with("find", "events"));
+    assert_eq!(code(&r), Some(Value::Int32(6)), "{r:?}");
+    let by_id = Document::new().with("_id", 2);
+    let r = c.run("app", Document::new().with("find", "events").with("filter", by_id.clone()));
+    assert_eq!(code(&r), Some(Value::Int32(6)), "{r:?}");
+    let local = Document::new().with("_id", 5);
+    let filter = Document::new().with("find", "events").with("filter", local);
+    assert_eq!(found(&mut c, filter), 1);
+    std::fs::rename(&away, &dir).unwrap();
+
+    assert_eq!(found(&mut c, Document::new().with("find", "events")), 7);
+    let filter = Document::new().with("find", "events").with("filter", by_id);
+    assert_eq!(found(&mut c, filter), 1);
+    let sorted = Document::new()
+        .with("find", "events")
+        .with("sort", Document::new().with("_id", -1))
+        .with("limit", 3_i32);
+    assert_eq!(found(&mut c, sorted), 3);
+    let r = c.run("app", Document::new().with("count", "events"));
+    assert_eq!(r.get("n"), Some(&Value::Int32(7)), "{r:?}");
+    let r = c.run("app", Document::new().with("distinct", "events").with("key", "_id"));
+    assert!(matches!(r.get("values"), Some(Value::Array(v)) if v.len() == 7), "{r:?}");
+    let group = Document::new().with(
+        "$group",
+        Document::new().with("_id", Value::Null).with("n", Document::new().with("$sum", 1_i32)),
+    );
+    let agg = Document::new()
+        .with("aggregate", "events")
+        .with("pipeline", vec![Value::Document(group)])
+        .with("cursor", Document::new());
+    let r = c.run("app", agg);
+    let first = batch(&r, "firstBatch");
+    assert!(
+        matches!(first.first(), Some(Value::Document(d)) if d.get("n") == Some(&Value::Int32(7))),
+        "{r:?}"
+    );
     drop(node);
     let _ = std::fs::remove_dir_all(&dir);
 }

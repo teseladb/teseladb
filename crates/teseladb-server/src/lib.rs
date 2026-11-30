@@ -18,6 +18,7 @@ pub mod admin_tenants;
 pub mod archive_cleanup;
 pub mod archive_job;
 pub mod archive_metrics;
+pub mod archive_reads;
 pub mod at_rest;
 pub mod audit_log;
 pub mod authz_lease;

@@ -710,6 +710,9 @@ impl ClientListener {
         // The archive job (025 FR-061, FR-065): its own task, so a pass that writes files of
         // 256 MiB holds none of the keeper's periodic work.
         if let Some(cfg) = cfg.archive.clone() {
+            // The reads of released windows take their files from the same store (025 T157).
+            let files = crate::archive_reads::ArchiveFiles::new(cfg.clone());
+            h.routes.set_archive_files(Arc::new(files));
             let ha = h.clone();
             let archive = Box::new(move |stop: &crate::client_tasks::TaskStop| {
                 let backend = ServerBackend::new(ha, seed(u64::MAX - 4 - RESOLVERS as u64))

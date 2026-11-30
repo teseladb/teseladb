@@ -253,6 +253,42 @@ fn bounds_of(batch: &RecordBatch) -> (Document, Document) {
     (min, max)
 }
 
+/// The keys and stored documents of a file (columns `_key` and `_doc` only), in key order: what an MQL read of a
+/// released window takes (025 T157). Every page read is checked by its CRC.
+///
+/// # Errors
+///
+/// [`ArchiveError::File`] when the file or a page does not read, or a row has no key or no document.
+pub fn key_rows(bytes: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, ArchiveError> {
+    let builder = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(bytes.to_vec()))
+        .map_err(file_error)?;
+    let names = [KEY_COLUMN, DOC_COLUMN];
+    let schema = builder.parquet_schema();
+    let roots: Vec<usize> = (0..schema.root_schema().get_fields().len())
+        .filter(|&i| names.contains(&schema.root_schema().get_fields()[i].name()))
+        .collect();
+    let mask = teseladb_parquet::format::arrow::ProjectionMask::roots(schema, roots);
+    let mut rows = Vec::new();
+    for batch in builder.with_projection(mask).build().map_err(file_error)? {
+        let batch = batch.map_err(file_error)?;
+        let column = |name: &str| {
+            batch
+                .column_by_name(name)
+                .and_then(|c| c.as_any().downcast_ref::<BinaryArray>().cloned())
+                .ok_or_else(|| file_error(format!("the file has no column {name}")))
+        };
+        let (keys, docs) = (column(KEY_COLUMN)?, column(DOC_COLUMN)?);
+        for (key, doc) in keys.iter().zip(docs.iter()) {
+            let (Some(key), Some(doc)) = (key, doc) else {
+                return Err(file_error("a row without its key or its document"));
+            };
+            rows.push((key.to_vec(), doc.to_vec()));
+        }
+    }
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(rows)
+}
+
 /// Reads a whole file again and checks it: every page by its CRC, the checksum of its documents against its
 /// metadata and against `expected` (the job's, before the manifest entry). Gives its rows.
 pub fn check_file(bytes: &[u8], expected: u64) -> Result<u64, ArchiveError> {

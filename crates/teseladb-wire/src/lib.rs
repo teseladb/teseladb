@@ -16,6 +16,7 @@
 use std::fmt;
 
 pub mod api_version;
+pub mod archive_reads;
 pub mod cluster_time;
 pub mod commands;
 pub mod compressed;

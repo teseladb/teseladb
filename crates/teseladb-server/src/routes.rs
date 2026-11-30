@@ -73,6 +73,12 @@ pub struct SharedRoutes {
     catalog: Published<Option<Arc<teseladb_meta::catalog::Catalog>>>,
     /// This node's copy of the cluster settings, published the same way (H-017).
     settings: Published<Option<Arc<Settings>>>,
+    /// Some collection's manifest has released entries in the published catalog (025 T157): the
+    /// reads of every other collection ask only this flag.
+    released: Arc<std::sync::atomic::AtomicBool>,
+    /// The store the reads of released windows take files from, and the files they took
+    /// (`--archive-url`, 025 FR-063).
+    archive_files: Arc<std::sync::OnceLock<Arc<crate::archive_reads::ArchiveFiles>>>,
 }
 
 /// The cluster settings by key, as Group 0 has them.
@@ -173,7 +179,25 @@ impl SharedRoutes {
 
     /// Replaces the published catalog with `catalog`.
     pub fn publish_catalog(&self, catalog: Arc<teseladb_meta::catalog::Catalog>) {
+        let released =
+            catalog.archive.values().any(teseladb_meta::archive::ArchiveState::has_released);
+        self.released.store(released, std::sync::atomic::Ordering::Release);
         replace(&self.catalog, Arc::new(Some(catalog)));
+    }
+
+    /// Whether some collection of the published catalog has released entries (025 T157).
+    pub fn any_released(&self) -> bool {
+        self.released.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Sets the store the reads of released windows take files from; the first one stays.
+    pub fn set_archive_files(&self, files: Arc<crate::archive_reads::ArchiveFiles>) {
+        let _ = self.archive_files.set(files);
+    }
+
+    /// The store of the reads of released windows, when the node has `--archive-url`.
+    pub fn archive_files(&self) -> Option<Arc<crate::archive_reads::ArchiveFiles>> {
+        self.archive_files.get().cloned()
     }
 
     /// The catalog core 0 published last; `None` before the cluster exists.
