@@ -349,7 +349,7 @@ pub struct Word {
     pub value: String,
     /// An identifier can be "quoted" (&lt;delimited identifier> in ANSI parlance).
     /// The standard and most implementations allow using double quotes for this,
-    /// but some implementations support other quoting styles as well (e.g. \[MS SQL])
+    /// but some implementations support other quoting styles as well (e.g. \[square brackets\])
     pub quote_style: Option<char>,
     /// If the word was not quoted and it matched one of the known keywords,
     /// this will have one of the values from dialect::keywords, otherwise empty

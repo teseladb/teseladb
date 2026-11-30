@@ -17,8 +17,8 @@
 
 #![warn(clippy::all)]
 
-//! Test SQL syntax specific to Hive. The parser based on the generic dialect
-//! is also tested (on the inputs it can handle).
+//! Tests of the analyser on syntax beyond the standard one that it reads: `SET HIVEVAR:`, `<=>`, `CLUSTER BY`,
+//! `DISTRIBUTE BY`, `SORT BY`, `LATERAL VIEW`, map access and joins without a condition.
 
 use teseladb_sqlparse::dialect::Dialect;
 use teseladb_sqlparse::test_utils::*;

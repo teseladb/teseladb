@@ -105,8 +105,8 @@ fn parse_set() {
     );
 
     let stmt = pg_and_generic().one_statement_parses_to(
-        "SET hive.tez.auto.reducer.parallelism=false",
-        "SET hive.tez.auto.reducer.parallelism = false",
+        "SET app.planner.auto.reducer.parallelism=false",
+        "SET app.planner.auto.reducer.parallelism = false",
     );
     assert_eq!(
         stmt,
@@ -114,8 +114,8 @@ fn parse_set() {
             scope: None,
             hivevar: false,
             variable: ObjectName::from(vec![
-                Ident::new("hive"),
-                Ident::new("tez"),
+                Ident::new("app"),
+                Ident::new("planner"),
                 Ident::new("auto"),
                 Ident::new("reducer"),
                 Ident::new("parallelism")

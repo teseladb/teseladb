@@ -16,8 +16,8 @@
 // under the License.
 
 #![warn(clippy::all)]
-//! Test SQL syntax specific to Microsoft's T-SQL. The parser based on the
-//! generic dialect is also tested (on the inputs it can handle).
+//! Tests of the analyser on syntax beyond the standard one that it reads: bracketed identifiers, `APPLY` joins,
+//! `TOP`, `FOR JSON` and `FOR XML`, `VARCHAR(MAX)`, `TRAN` for `TRANSACTION`, nested comments and `&@`.
 
 #[macro_use]
 mod test_utils;
@@ -30,7 +30,7 @@ use teseladb_sqlparse::ast::*;
 use teseladb_sqlparse::dialect::Dialect;
 
 #[test]
-fn parse_mssql_identifiers() {
+fn parse_identifiers() {
     let sql = "SELECT @@version, _foo$123 FROM ##temp";
     let select = dialects().verified_only_select(sql);
     assert_eq!(
@@ -51,12 +51,12 @@ fn parse_mssql_identifiers() {
 }
 
 #[test]
-fn parse_mssql_single_quoted_aliases() {
+fn parse_single_quoted_aliases() {
     let _ = dialects().one_statement_parses_to("SELECT foo 'alias'", "SELECT foo AS 'alias'");
 }
 
 #[test]
-fn parse_mssql_apply_join() {
+fn parse_apply_join() {
     let _ = dialects().verified_only_select(
         "SELECT * FROM sys.dm_exec_query_stats AS deqs \
          CROSS APPLY sys.dm_exec_query_plan(deqs.plan_handle)",
@@ -72,7 +72,7 @@ fn parse_mssql_apply_join() {
 }
 
 #[test]
-fn parse_mssql_top_paren() {
+fn parse_top_paren() {
     let sql = "SELECT TOP (5) * FROM foo";
     let select = dialects().verified_only_select(sql);
     let top = select.top.unwrap();
@@ -81,7 +81,7 @@ fn parse_mssql_top_paren() {
 }
 
 #[test]
-fn parse_mssql_top_percent() {
+fn parse_top_percent() {
     let sql = "SELECT TOP (5) PERCENT * FROM foo";
     let select = dialects().verified_only_select(sql);
     let top = select.top.unwrap();
@@ -90,7 +90,7 @@ fn parse_mssql_top_percent() {
 }
 
 #[test]
-fn parse_mssql_top_with_ties() {
+fn parse_top_with_ties() {
     let sql = "SELECT TOP (5) WITH TIES * FROM foo";
     let select = dialects().verified_only_select(sql);
     let top = select.top.unwrap();
@@ -99,7 +99,7 @@ fn parse_mssql_top_with_ties() {
 }
 
 #[test]
-fn parse_mssql_top_percent_with_ties() {
+fn parse_top_percent_with_ties() {
     let sql = "SELECT TOP (10) PERCENT WITH TIES * FROM foo";
     let select = dialects().verified_only_select(sql);
     let top = select.top.unwrap();
@@ -111,13 +111,13 @@ fn parse_mssql_top_percent_with_ties() {
 }
 
 #[test]
-fn parse_mssql_top() {
+fn parse_top() {
     let sql = "SELECT TOP 5 bar, baz FROM foo";
     let _ = dialects().one_statement_parses_to(sql, "SELECT TOP 5 bar, baz FROM foo");
 }
 
 #[test]
-fn parse_mssql_bin_literal() {
+fn parse_bin_literal() {
     let _ = dialects().one_statement_parses_to("SELECT 0xdeadBEEF", "SELECT X'deadBEEF'");
 }
 
@@ -157,7 +157,7 @@ fn parse_for_json_expect_ast() {
 
 #[test]
 fn parse_ampersand_arobase() {
-    // In SQL Server, a&@b means (a) & (@b), it means (a) &@ (b)
+    // a&@b is read as (a) & (@b), never as (a) &@ (b)
     dialect().expr_parses_to("a&@b", "a & @b");
 }
 
@@ -262,10 +262,9 @@ fn dialects() -> TestedDialects {
     TestedDialects::new(vec![Dialect])
 }
 
-/// Supports `TRAN` as shorthand for `TRANSACTION`. See
-/// <https://learn.microsoft.com/en-us/sql/t-sql/language-elements/begin-transaction-transact-sql>
+/// Supports `TRAN` as shorthand for `TRANSACTION`.
 #[test]
-fn parse_mssql_tran_shorthand() {
+fn parse_tran_shorthand() {
     // BEGIN TRAN
     let sql = "BEGIN TRAN";
     let stmt = dialect().verified_stmt(sql);

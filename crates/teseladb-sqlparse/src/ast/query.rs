@@ -265,11 +265,11 @@ pub struct Select {
     pub connect_by: Vec<ConnectByKind>,
     /// GROUP BY
     pub group_by: GroupByExpr,
-    /// CLUSTER BY (Hive)
+    /// CLUSTER BY
     pub cluster_by: Vec<Expr>,
-    /// DISTRIBUTE BY (Hive)
+    /// DISTRIBUTE BY
     pub distribute_by: Vec<Expr>,
-    /// SORT BY (Hive)
+    /// SORT BY
     pub sort_by: Vec<OrderByExpr>,
     /// HAVING
     pub having: Option<Expr>,
@@ -417,7 +417,7 @@ impl fmt::Display for Select {
     }
 }
 
-/// A hive LATERAL VIEW with potential column aliases
+/// A LATERAL VIEW with potential column aliases
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash, Visit, VisitMut)]
 pub struct LateralView {
     /// LATERAL VIEW
@@ -2928,9 +2928,7 @@ pub enum GroupByWithModifier {
     Cube,
     /// `WITH TOTALS` modifier.
     Totals,
-    /// Hive supports GROUPING SETS syntax, e.g. `GROUP BY GROUPING SETS(...)`.
-    ///
-    /// [Hive]: <https://cwiki.apache.org/confluence/pages/viewpage.action?pageId=30151323#EnhancedAggregation,Cube,GroupingandRollup-GROUPINGSETSclause>
+    /// The `GROUPING SETS` modifier, e.g. `GROUP BY GROUPING SETS(...)`.
     GroupingSets(Expr),
 }
 
