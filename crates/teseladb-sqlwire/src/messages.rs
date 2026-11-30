@@ -74,6 +74,14 @@ pub enum Initial {
         /// `user`, `database`, `options`, `application_name`, `client_encoding` and the rest.
         params: Vec<(String, String)>,
     },
+    /// The start of a session that asks for a later minor version of 3 (3.2): the node answers with
+    /// `NegotiateProtocolVersion` and speaks 3.0.
+    StartupNewer {
+        /// The minor version asked for.
+        minor: u16,
+        /// The parameters, as in [`Initial::Startup`].
+        params: Vec<(String, String)>,
+    },
 }
 
 /// What a `Describe` or a `Close` names.
@@ -242,6 +250,13 @@ pub enum Backend {
     NoticeResponse(Vec<(u8, String)>),
     /// The statement or portal described gives no rows.
     NoData,
+    /// The newest minor version of 3 the node speaks, and the options of the start (`_pq_.*`) it does not know.
+    NegotiateProtocolVersion {
+        /// The minor version.
+        newest_minor: i32,
+        /// The options it leaves out.
+        unrecognized: Vec<String>,
+    },
     /// The types of a statement's parameters.
     ParameterDescription(Vec<u32>),
     /// The value of a parameter of the session the client follows.
@@ -323,6 +338,16 @@ pub fn write_data_row<'a>(
     end(out, at);
 }
 
+/// The body of a start message: its version and its parameters.
+fn start_body(out: &mut Vec<u8>, version: i32, params: &[(String, String)]) {
+    put_i32(out, version);
+    for (name, value) in params {
+        put_str(out, name);
+        put_str(out, value);
+    }
+    out.push(0);
+}
+
 impl Initial {
     /// Writes the message as the client sends it.
     pub fn write(&self, out: &mut Vec<u8>) {
@@ -336,13 +361,9 @@ impl Initial {
                 put_i32(out, *process_id);
                 put_i32(out, *secret_key);
             }
-            Initial::Startup { params } => {
-                put_i32(out, PROTOCOL_V3);
-                for (name, value) in params {
-                    put_str(out, name);
-                    put_str(out, value);
-                }
-                out.push(0);
+            Initial::Startup { params } => start_body(out, PROTOCOL_V3, params),
+            Initial::StartupNewer { minor, params } => {
+                start_body(out, PROTOCOL_V3 | i32::from(*minor), params);
             }
         }
         end(out, at);
@@ -465,6 +486,15 @@ impl Backend {
                 end(out, at);
             }
             Backend::NoData => end_empty(out, b'n'),
+            Backend::NegotiateProtocolVersion { newest_minor, unrecognized } => {
+                let at = begin(out, b'v');
+                put_i32(out, *newest_minor);
+                put_i32(out, i32::try_from(unrecognized.len()).unwrap_or(i32::MAX));
+                for option in unrecognized {
+                    put_str(out, option);
+                }
+                end(out, at);
+            }
             Backend::ParameterDescription(types) => {
                 let at = begin(out, b't');
                 put_count(out, types.len());
@@ -645,7 +675,9 @@ pub fn read_initial(bytes: &[u8]) -> Result<Option<(Initial, usize)>, WireError>
         SSL_REQUEST => Initial::SslRequest,
         GSSENC_REQUEST => Initial::GssEncRequest,
         CANCEL_REQUEST => Initial::Cancel { process_id: body.i32()?, secret_key: body.i32()? },
-        PROTOCOL_V3 => {
+        // A later minor version of 3 (3.2, which the clients of the protocol's version 18 may ask for): the node
+        // answers it with the newest it speaks, 3.0, and goes on.
+        version if version >> 16 == 3 => {
             let mut params = Vec::new();
             loop {
                 if body.bytes.first() == Some(&0) {
@@ -659,7 +691,10 @@ pub fn read_initial(bytes: &[u8]) -> Result<Option<(Initial, usize)>, WireError>
                 }
                 params.push((name, value));
             }
-            Initial::Startup { params }
+            match u16::try_from(version & 0xFFFF).unwrap_or(u16::MAX) {
+                0 => Initial::Startup { params },
+                minor => Initial::StartupNewer { minor, params },
+            }
         }
         _ => return Err(WireError::Unsupported("protocol version")),
     };
@@ -738,6 +773,16 @@ pub fn read_backend(bytes: &[u8]) -> Result<Option<(Backend, usize)>, WireError>
         b'E' => Backend::ErrorResponse(b.fields()?),
         b'N' => Backend::NoticeResponse(b.fields()?),
         b'n' => Backend::NoData,
+        b'v' => {
+            let newest_minor = b.i32()?;
+            let count =
+                usize::try_from(b.i32()?).map_err(|_| WireError::Malformed("negative count"))?;
+            if count > b.bytes.len() {
+                return Err(WireError::Malformed("more items than bytes"));
+            }
+            let unrecognized = (0..count).map(|_| b.str()).collect::<Result<_, _>>()?;
+            Backend::NegotiateProtocolVersion { newest_minor, unrecognized }
+        }
         b't' => Backend::ParameterDescription(b.items(4, Body::u32)?),
         b'S' => Backend::ParameterStatus { name: b.str()?, value: b.str()? },
         b'1' => Backend::ParseComplete,

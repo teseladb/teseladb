@@ -341,28 +341,39 @@ impl Connection {
                 self.phase = Phase::Closed;
                 Step::Cancel(CancelKey { process_id, secret_key })
             }
-            Initial::Startup { params } => {
-                if self.config.tls_required && !self.tls {
-                    return self.fatal(&SqlError::fatal(
-                        sqlstate::INVALID_AUTHORIZATION,
-                        "the connection must use TLS",
-                    ));
-                }
-                let params = match StartupParams::from_params(&params) {
-                    Ok(p) => p,
-                    Err(e) => return self.fatal(&e),
-                };
-                let sasl = SaslServer::new(
-                    self.binding.clone(),
-                    self.config.server_nonce.clone(),
-                    self.config.decoy_key,
-                );
-                self.send(&sasl.offer());
-                self.phase =
-                    Phase::Authenticating { params: Box::new(params), sasl: Box::new(sasl) };
-                Step::Continue
-            }
+            Initial::Startup { params } => self.start(params, 0),
+            Initial::StartupNewer { minor, params } => self.start(params, minor),
         }
+    }
+
+    /// The start of a session that asked for minor version `minor` of 3: a later one than 3.0, or options of the
+    /// protocol (`_pq_.*`), are answered with `NegotiateProtocolVersion` (3.0 and the options left out) before the
+    /// authentication, as the protocol's servers do, and the session goes on in 3.0.
+    fn start(&mut self, params: Vec<(String, String)>, minor: u16) -> Step {
+        let (unrecognized, params): (Vec<_>, Vec<_>) =
+            params.into_iter().partition(|(name, _)| name.starts_with("_pq_."));
+        let unrecognized: Vec<String> = unrecognized.into_iter().map(|(name, _)| name).collect();
+        if self.config.tls_required && !self.tls {
+            return self.fatal(&SqlError::fatal(
+                sqlstate::INVALID_AUTHORIZATION,
+                "the connection must use TLS",
+            ));
+        }
+        let params = match StartupParams::from_params(&params) {
+            Ok(p) => p,
+            Err(e) => return self.fatal(&e),
+        };
+        if minor > 0 || !unrecognized.is_empty() {
+            self.send(&Backend::NegotiateProtocolVersion { newest_minor: 0, unrecognized });
+        }
+        let sasl = SaslServer::new(
+            self.binding.clone(),
+            self.config.server_nonce.clone(),
+            self.config.decoy_key,
+        );
+        self.send(&sasl.offer());
+        self.phase = Phase::Authenticating { params: Box::new(params), sasl: Box::new(sasl) };
+        Step::Continue
     }
 
     fn message(&mut self, message: Frontend, engine: &mut dyn Engine) -> Step {
