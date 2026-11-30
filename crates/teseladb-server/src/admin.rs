@@ -1280,6 +1280,7 @@ impl AdminBackend for NodeAdmin {
         crate::pushed::metrics(&mut out);
         crate::sql::metrics::render(&mut out);
         crate::tenant_limits::metrics(&self.handle.routes, &mut out);
+        crate::archive_metrics::prometheus(&self.handle.routes, &mut out);
         machine_metrics(&mut out, self.data_dir.as_deref(), self.engine.as_ref());
         if let Some(h) = &self.http_metrics {
             out.push_str(&h.lock().unwrap_or_else(std::sync::PoisonError::into_inner).render());

@@ -134,6 +134,37 @@ fn nothing_is_dropped_above_the_threshold_or_without_a_window() {
     assert_eq!(keys(&mut lsm, &mut disk), vec![key(7, 1)]);
 }
 
+/// A bucket of a time series whose measurements go from `min` to `max`.
+fn bucket(min: i64, max: i64) -> Vec<u8> {
+    let control = Document::new()
+        .with("min", Document::new().with("t", Value::DateTime(min)))
+        .with("max", Document::new().with("t", Value::DateTime(max)));
+    let d = Document::new().with("control", control).with("pad", "p".repeat(20));
+    [&[DOCUMENT_VALUE][..], &d.to_bytes().unwrap()].concat()
+}
+
+/// 025 FR-065, T157: a released time series frees its local buckets. Its range freezes and
+/// releases on `control.max.<timeField>` (the archive job's `frozen_field`), so the compaction
+/// drops a bucket whose last measurement is in the window and keeps one that reaches past it.
+#[test]
+fn a_released_time_series_frees_its_buckets_by_their_last_measurement() {
+    let mut disk = MemDisk::new();
+    let mut lsm = open(&small(), &mut disk);
+    lsm.put(G, 1, &key(7, 1), ts(10, 0), &bucket(100, 400)).unwrap();
+    lsm.put(G, 2, &key(7, 2), ts(11, 0), &bucket(-500, 900)).unwrap();
+    lsm.put(G, 3, &key(7, 3), ts(12, 0), &bucket(800, 2_000)).unwrap();
+    lsm.flush();
+    lsm.run_io(&mut disk, Nanos::ZERO);
+    let (s, e) = everything();
+    let range = span(7);
+    let table = GcTable::new(vec![(s, e, ts(50, 0))]);
+    let window = ReleasedDrop { field: "control.max.t".into(), ..drop_window(7, 0, 1_000) };
+    lsm.set_gc_thresholds(table.with_released((&range.0, &range.1), vec![window]));
+    lsm.compact_all();
+    lsm.run_io(&mut disk, Nanos::ZERO);
+    assert_eq!(keys(&mut lsm, &mut disk), vec![key(7, 3)], "the buckets under the window go");
+}
+
 #[test]
 fn the_windows_of_a_range_replace_its_own_and_leave_the_others() {
     let (s, e) = everything();

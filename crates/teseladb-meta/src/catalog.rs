@@ -547,7 +547,13 @@ impl Catalog {
             }
             return Ok(None);
         };
-        let state = self.archive.entry(id).or_default();
+        // A purged manifest whose objects are still to delete keeps its entries' identifiers: a
+        // new rule's entries go on after them, so removing one of those never removes a new one.
+        let after = self.archive_dropped.get(&id).and_then(|d| d.entries.keys().max().copied());
+        let state = self.archive.entry(id).or_insert_with(|| ArchiveState {
+            next_entry: after.unwrap_or(0),
+            ..ArchiveState::default()
+        });
         if !state.entries.is_empty() && state.field != rule.field {
             return Err(CatalogError::ArchiveHasEntries);
         }

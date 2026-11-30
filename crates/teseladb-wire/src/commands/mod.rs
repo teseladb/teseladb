@@ -942,10 +942,16 @@ pub trait Backend {
         None
     }
     /// Whether collection `collection`'s manifest has released entries (025 FR-063, T157): its
-    /// reads take the files, so no index plans it (the files' documents have no index entries).
-    /// A backend asks only a flag for a collection without them; by default none has.
+    /// reads take the files, and its index reads the entries their documents give. A backend
+    /// asks only a flag for a collection without them; by default none has.
     fn archive_released(&mut self, _collection: u32) -> bool {
         false
+    }
+    /// The cold tier's figures of the node for `serverStatus.archive` (025 FR-086): what its
+    /// archive job did and its last error, without any credential; `None` on a node without an
+    /// archive store, and by default.
+    fn archive_status(&mut self) -> Option<Document> {
+        None
     }
     /// The SQL schema of collection `collection` and its version (025 FR-019), as the node's copy
     /// of Group 0 has it; a backend without a cluster keeps none.

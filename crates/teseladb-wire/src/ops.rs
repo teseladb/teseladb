@@ -1211,6 +1211,10 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         self.inner.archive_released(collection)
     }
 
+    fn archive_status(&mut self) -> Option<Document> {
+        self.inner.archive_status()
+    }
+
     fn archive_bytes(&mut self, tenant: u32) -> u64 {
         self.inner.archive_bytes(tenant)
     }

@@ -982,6 +982,35 @@ pub fn delete_entry_keys(r: &Rules, key: &[u8], doc: &[u8]) -> Result<Vec<Vec<u8
     Ok(deletes)
 }
 
+/// The index entries, `(entry key, entry value, document key)`, that inserts of the documents
+/// `docs` (`(key, BSON)`) would write for the indexes of `r` (025 FR-064, T157,
+/// contracts/archive.md: «un plan por índice se completa con … los ficheros liberados»): the
+/// insert path's own computation, each document on its own, without the document's local
+/// identifier (an entry without one names its document by its primary key, as entries written
+/// before 009 FR-023 do). The documents of a released file have no local entries once their
+/// window's entries are cleared; an index read over such a collection takes these in their place.
+///
+/// # Errors
+///
+/// The rules or a document do not read, or an index cannot make a document's keys.
+pub fn insert_entries(
+    r: &Rules,
+    docs: &[(Vec<u8>, Vec<u8>)],
+) -> Result<Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>, CommandError> {
+    let checker = Checker::new(r, false)?;
+    let none = |_: &[u8]| None;
+    let local = teseladb_keys::local_id::NO_LOCAL_ID;
+    let mut out = Vec::new();
+    for (key, doc) in docs {
+        // Each document is a write of its own: no unique key of another one is in its way.
+        drop(std::mem::take(&mut *checker.unique.borrow_mut()));
+        let (puts, _) =
+            checker.entries_at(Some(key.as_slice()), (None, local), Some(doc.as_slice()), &none)?;
+        out.extend(puts.into_iter().map(|p| (p.key, p.value, key.clone())));
+    }
+    Ok(out)
+}
+
 impl Checker {
     /// The checker of a write with rules `r`; `enforce` is false in an index build's backfill,
     /// which takes the duplicates of an index with `prepareUnique`.

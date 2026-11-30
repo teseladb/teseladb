@@ -107,6 +107,8 @@ pub struct PassReport {
     pub waited: u64,
     /// Store operations that failed.
     pub store_errors: u64,
+    /// Objects of dropped or purged collections deleted, their entries removed (FR-068).
+    pub dropped: u64,
 }
 
 /// The job of a node: its store and what it remembers between passes.
@@ -267,9 +269,58 @@ impl ArchiveJob {
                 });
             }
         }
+        if let Err(e) = self.delete_dropped(backend, &mut report) {
+            if matches!(e, StepError::Store(_)) {
+                report.store_errors += 1;
+            }
+            crate::archive_metrics::record_error(&e.to_string());
+            crate::log::defer(crate::log::Pending {
+                id: 0,
+                msg: "Archive pass of the dropped collections failed".to_owned(),
+                attr: format!("{{\"error\":{:?}}}", e.to_string()),
+            });
+        }
         backend.end_operation();
         self.total = add(&self.total, &report);
         report
+    }
+
+    /// Deletes the objects of the manifests that wait in the catalog's dropped ones (a dropped
+    /// collection's, or one whose rule was taken away with `purge`: 025 FR-068, T158), on the
+    /// node that owns the range of the collection's first key, and removes each entry once its
+    /// object is gone. A store that does not answer leaves the rest for a later pass. The node's
+    /// kept rows are dropped after ([`crate::archive_reads::forget`]). Objects of another
+    /// cluster (a restored backup's) never reach these manifests.
+    fn delete_dropped(
+        &mut self,
+        backend: &mut ServerBackend,
+        report: &mut PassReport,
+    ) -> Result<(), StepError> {
+        let me = backend.node_id();
+        for (id, state) in backend.archive_dropped()? {
+            let first = teseladb_keys::KeyBuilder::index_prefix(state.tenant, id, 0);
+            let ra = backend.range_archive(first.as_bytes())?;
+            if owner(&ra.route) != Some(me) {
+                continue;
+            }
+            let mut done = Ok(());
+            for entry in state.entries.values().filter(|e| !e.foreign) {
+                if let Err(e) = self.store.run(Op::Delete { key: entry.object.clone() }) {
+                    done = Err(StepError::from(e));
+                    break;
+                }
+                let remove = CatalogCommand::ArchiveManifestRemove { collection: id, id: entry.id };
+                if let Err(e) = backend.catalog_write(remove) {
+                    done = Err(StepError::from(e));
+                    break;
+                }
+                report.dropped += 1;
+            }
+            // Names are never used again: this only frees the rows the nodes kept of them.
+            crate::archive_reads::forget();
+            done?;
+        }
+        Ok(())
     }
 
     /// The steps of every range of `coll` this node owns, then the cleanup of the index entries
@@ -337,10 +388,16 @@ impl ArchiveJob {
             match job::next_step(&input) {
                 Next::Nothing | Next::NotEveryNodeReadsIt => return Ok(()),
                 Next::Freeze { below } => {
+                    // A bucket of a time series is frozen, hidden and dropped by its last
+                    // measurement, as the job archives it.
+                    let bucketed = matches!(
+                        teseladb_wire::commands::kinds::kind_of(coll)?,
+                        CollectionKind::TimeSeries(_)
+                    );
                     let cmd = Command::Freeze {
                         start: span.0.clone(),
                         end: span.1.clone(),
-                        field: rule.field.clone(),
+                        field: job::frozen_field(&rule.field, bucketed),
                         below,
                     };
                     backend.archive_command(&span.0, &cmd)?;
@@ -602,9 +659,10 @@ impl ArchiveJob {
     }
 }
 
-/// The date of a document (or a bucket's first measurement) that orders it in the files.
+/// The date of a document (or a bucket's last measurement) that orders it in the files and
+/// places it in a file's sub-window: the date the range freezes and hides it by.
 fn date_of(doc: &[u8], field: &str, bucketed: bool) -> i64 {
-    let path = if bucketed { format!("control.min.{field}") } else { field.to_owned() };
+    let path = job::frozen_field(field, bucketed);
     teseladb_bson::RawDoc::from_bytes(doc)
         .ok()
         .and_then(|d| teseladb_range::archive::date_of(d, &path))
@@ -646,6 +704,7 @@ fn add(a: &PassReport, b: &PassReport) -> PassReport {
         cleaned: a.cleaned + b.cleaned,
         waited: a.waited + b.waited,
         store_errors: a.store_errors + b.store_errors,
+        dropped: a.dropped + b.dropped,
     }
 }
 

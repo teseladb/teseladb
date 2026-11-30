@@ -271,14 +271,12 @@ pub(crate) fn stored_indexes<B: Backend + ?Sized>(
     // Asked before any mark is read: the marks read under a signal are the collection's while
     // the signal is the same (010 FR-037).
     let signal = backend.marks_signal(coll.tenant, coll.id);
-    // The documents of released windows are read from their files, which no index has entries
-    // for (025 T157): the collection is read whole.
-    let released = backend.archive_released(coll.id);
+    // An index of a collection with released windows stays plannable: the backend completes
+    // its entries with those the files' documents give (025 T157, `archive_reads::index_scan`).
     let mut out = Vec::with_capacity(built.len());
     for (mut index, plannable, of_id) in built {
-        index.meta.plannable = plannable
-            && !released
-            && allowed_by_settings(coll.id, &index.entry.name, &index.pattern);
+        index.meta.plannable =
+            plannable && allowed_by_settings(coll.id, &index.entry.name, &index.pattern);
         if !of_id {
             let found = marks_of(backend, coll, (&index.entry, &index.pattern), signal.as_ref())?;
             index.meta.multikey = found.iter().any(|(_, p)| !p.is_empty());

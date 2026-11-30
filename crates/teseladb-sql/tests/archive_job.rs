@@ -9,8 +9,8 @@ use teseladb_keys::Hlc;
 use teseladb_meta::archive::{ArchiveRule, ArchiveState, ManifestEntry};
 use teseladb_range::archive::{Archive, FIRST, Released, Span};
 use teseladb_sql::archive::job::{
-    DAY_MS, Next, PassInput, bucket_in_window, cut, garbage, in_window, next_step, object_name,
-    split_files,
+    DAY_MS, Next, PassInput, bucket_in_window, cut, frozen_field, garbage, in_window, next_step,
+    object_name, split_files,
 };
 
 const COLLECTION: (&[u8], &[u8]) = (b"c", b"d");
@@ -223,7 +223,30 @@ fn a_bucket_of_a_time_series_is_archived_when_all_its_measurements_are_below_the
         !bucket_in_window(&bucket(80 * DAY_MS, 95 * DAY_MS), "t", window),
         "one measurement above"
     );
-    assert!(!bucket_in_window(&bucket(70 * DAY_MS, 80 * DAY_MS), "t", (75 * DAY_MS, 90 * DAY_MS)));
+    // A bucket goes with the window of its last measurement, even when its first one lies in an
+    // earlier window: every bucket lands in exactly one window.
+    let later = (75 * DAY_MS, 90 * DAY_MS);
+    assert!(bucket_in_window(&bucket(70 * DAY_MS, 80 * DAY_MS), "t", later));
+    assert!(!bucket_in_window(&bucket(70 * DAY_MS, 80 * DAY_MS), "t", (FIRST, 75 * DAY_MS)));
+}
+
+#[test]
+fn a_time_series_is_frozen_on_the_last_measurement_of_its_buckets() {
+    assert_eq!(frozen_field("t", true), "control.max.t");
+    assert_eq!(frozen_field("createdAt", false), "createdAt");
+    // The range's own predicate on that field agrees with the job's choice of window.
+    let bucket = Document::new()
+        .with(
+            "control",
+            Document::new()
+                .with("min", Document::new().with("t", Value::DateTime(10)))
+                .with("max", Document::new().with("t", Value::DateTime(40))),
+        )
+        .to_bytes()
+        .unwrap();
+    let raw = teseladb_bson::RawDoc::from_bytes(&bucket).unwrap();
+    assert_eq!(teseladb_range::archive::date_of(raw, &frozen_field("t", true)), Some(40));
+    assert!(bucket_in_window(&bucket, "t", (20, 50)));
 }
 
 #[test]

@@ -101,6 +101,17 @@ pub fn spawn_self(
     dir: Option<&Path>,
     params: &[&str],
 ) -> Result<NodeProc, StartError> {
+    spawn_self_with_env(recipe, join, (dir, params), &[])
+}
+
+/// [`spawn_self`] with the variables `env` added to the node process's environment (a node
+/// that reads its object store's credentials from it, 025 T145).
+pub fn spawn_self_with_env(
+    recipe: &str,
+    join: &[String],
+    (dir, params): (Option<&Path>, &[&str]),
+    env: &[(&str, &str)],
+) -> Result<NodeProc, StartError> {
     let a = NodeArgs {
         recipe: recipe.to_owned(),
         join: join.to_vec(),
@@ -113,7 +124,7 @@ pub fn spawn_self(
         message: format!("the path of this program: {e}"),
         log: String::new(),
     })?;
-    NodeProc::spawn(&me, &a.to_args(), Some(&log_path(recipe)))
+    NodeProc::spawn_with_env(&me, &a.to_args(), Some(&log_path(recipe)), env)
 }
 
 /// [`spawn_self`], which has to start.
@@ -134,6 +145,16 @@ impl NodeProc {
         args: &[String],
         log: Option<&Path>,
     ) -> Result<NodeProc, StartError> {
+        NodeProc::spawn_with_env(program, args, log, &[])
+    }
+
+    /// [`NodeProc::spawn`] with the variables `env` added to the process's environment.
+    pub fn spawn_with_env(
+        program: &Path,
+        args: &[String],
+        log: Option<&Path>,
+        env: &[(&str, &str)],
+    ) -> Result<NodeProc, StartError> {
         let fail = |kind: &str, message: String| StartError {
             kind: kind.to_owned(),
             message,
@@ -151,6 +172,7 @@ impl NodeProc {
         };
         let mut child = Command::new(program)
             .args(args)
+            .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(stderr)

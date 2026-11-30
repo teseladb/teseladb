@@ -16,6 +16,7 @@ use teseladb_meta::archive::{ArchiveState, ManifestEntry};
 use teseladb_meta::catalog::{CatalogCommand, Namespace};
 use teseladb_wire::archive_reads::{ArchiveSides, FileRows, Released, ReleasedFile, point, scan};
 use teseladb_wire::commands::Backend;
+use teseladb_wire::commands::mutation::delete_entry_keys;
 use teseladb_wire::commands::query::documents_of;
 use teseladb_wire::error::CommandError;
 
@@ -201,8 +202,69 @@ fn a_collection_without_a_rule_takes_the_old_path() {
     // Its planner still takes its index.
     let plain = ok(&mut m, r#"{"explain":{"find":"plain","filter":{"k":3}}}"#);
     assert!(format!("{plain:?}").contains("IXSCAN"), "{plain:?}");
-    let events = ok(&mut m, r#"{"explain":{"find":"events","filter":{"k":3}}}"#);
-    assert!(!format!("{events:?}").contains("IXSCAN"), "{events:?}");
+    // The released collection's index reads go through the archive; the plain one's never did.
+    let reads = m.archive_reads;
+    ok(&mut m, r#"{"find":"plain","filter":{"k":{"$gte":2}},"sort":{"k":-1}}"#);
+    assert_eq!(m.archive_reads, reads, "an index read of the plain collection took the old path");
+}
+
+/// contracts/archive.md, «Lecturas»: «un plan por índice se completa con … los ficheros
+/// liberados». The files' documents have no local index entries once their window is cleaned;
+/// the index reads take the entries an insert of each would write, so every index plan sees the
+/// whole collection, its order and its bounds included.
+#[test]
+fn an_index_plan_is_completed_with_the_entries_of_the_released_files() {
+    let mut m = node();
+    fill(&mut m, "events");
+    release_window(&mut m, "events");
+    // What the cleanup leaves: the released documents' local entries deleted.
+    let ns = Namespace { db: "db".into(), coll: "events".into() };
+    let coll = m.catalog.get(&ns).expect("coll").clone();
+    let indexes = teseladb_wire::commands::crud::index_rules(&mut m, &coll).expect("indexes");
+    let rules =
+        teseladb_wire::commands::crud::rules_of(&ns, &coll, true, None, indexes).expect("rules");
+    let moved = m.archive_files[OBJECT].clone();
+    let mut removed = 0;
+    for (key, doc) in &moved {
+        let raw = teseladb_keys::stored::raw(doc).expect("stored").as_bytes().to_vec();
+        for entry in delete_entry_keys(&rules, key, &raw).expect("entries") {
+            removed += usize::from(m.data.remove(&entry).is_some());
+        }
+    }
+    assert_eq!(removed, moved.len(), "each released document had its `k` entry locally");
+
+    let plan = ok(&mut m, r#"{"explain":{"find":"events","filter":{"k":3}}}"#);
+    assert!(format!("{plan:?}").contains("IXSCAN"), "{plan:?}");
+    let one = ok(&mut m, r#"{"find":"events","filter":{"k":3}}"#);
+    assert_eq!(ids(&batch(&one)), vec![3]);
+    let down = ok(&mut m, r#"{"find":"events","filter":{"k":{"$gte":2}},"sort":{"k":-1}}"#);
+    assert_eq!(ids(&batch(&down)), vec![10, 9, 8, 7, 6, 5, 4, 3, 2]);
+    let hinted =
+        ok(&mut m, r#"{"find":"events","filter":{"k":{"$lte":4}},"hint":"k_1","sort":{"k":1}}"#);
+    assert_eq!(ids(&batch(&hinted)), vec![1, 2, 3, 4]);
+    let page = ok(&mut m, r#"{"find":"events","filter":{"k":{"$gt":0}},"sort":{"k":1},"limit":2}"#);
+    assert_eq!(ids(&batch(&page)), vec![1, 2]);
+    let counted = ok(&mut m, r#"{"count":"events","query":{"k":{"$gte":5,"$lt":9}}}"#);
+    assert_eq!(field(&counted, "n"), &Value::Int32(4));
+    // A document written over a released one owns its key: the file's entry for the old one is
+    // no match any more (the range lets such a write through once the window's entries are
+    // cleared; here it is put in place directly).
+    let key = |id: i32| {
+        let coll = m.catalog.get(&Namespace { db: "db".into(), coll: "events".into() }).cloned();
+        let coll = coll.expect("coll");
+        teseladb_keys::KeyBuilder::document(
+            coll.tenant,
+            coll.id,
+            teseladb_bson::RawValue::Int32(id),
+        )
+        .as_bytes()
+        .to_vec()
+    };
+    let two = key(2);
+    let again = doc(&[("_id", Value::Int32(2)), ("k", Value::Int32(20))]).to_bytes().expect("bson");
+    m.data.insert(two, again);
+    let gone = ok(&mut m, r#"{"find":"events","filter":{"k":2},"hint":"k_1"}"#);
+    assert_eq!(ids(&batch(&gone)), Vec::<i32>::new(), "{gone:?}");
 }
 
 // The union of the local side and the files, on its own.
@@ -220,6 +282,8 @@ struct Fake {
     local: BTreeMap<Vec<u8>, Vec<u8>>,
     files: BTreeMap<String, Vec<(Vec<u8>, Vec<u8>)>>,
     file_reads: Rc<RefCell<usize>>,
+    /// The keys the files' Bloom filters admit; `None`: the files have no filter.
+    admits: Option<Vec<Vec<u8>>>,
 }
 
 impl ArchiveSides for Fake {
@@ -240,6 +304,10 @@ impl ArchiveSides for Fake {
     fn file_rows(&mut self, file: &ReleasedFile) -> Result<FileRows, CommandError> {
         *self.file_reads.borrow_mut() += 1;
         Ok(std::sync::Arc::new(self.files[&file.object].clone()))
+    }
+
+    fn may_hold(&mut self, _file: &ReleasedFile, key: &[u8]) -> Result<bool, CommandError> {
+        Ok(self.admits.as_ref().is_none_or(|keys| keys.iter().any(|k| k == key)))
     }
 }
 
@@ -270,9 +338,10 @@ fn fake() -> (Fake, Released) {
             span: (key(0), Vec::new()),
             window: WINDOW,
             mark: Hlc { physical: 10, logical: 0 },
+            bytes: 1,
         }],
     };
-    (Fake { local, files, file_reads: Rc::default() }, released)
+    (Fake { local, files, file_reads: Rc::default(), admits: None }, released)
 }
 
 fn keys(rows: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
@@ -326,7 +395,19 @@ fn a_point_read_takes_the_local_document_first_and_a_file_only_without_one() {
 }
 
 #[test]
-fn a_bucket_is_hidden_only_when_all_its_measurements_are_in_the_window() {
+fn a_point_read_reads_only_the_files_whose_bloom_filter_admits_its_key() {
+    let (mut sides, released) = fake();
+    let reads = Rc::clone(&sides.file_reads);
+    // The filter admits the keys the file holds, and none other.
+    sides.admits = Some(vec![key(1), key(3), key(5), key(7), key(9)]);
+    assert_eq!(point(&mut sides, &released, None, &key(50)).expect("point"), None);
+    assert_eq!(*reads.borrow(), 0, "a key the filter rules out reads no file");
+    assert_eq!(point(&mut sides, &released, None, &key(7)).expect("point"), Some(dated(7)));
+    assert_eq!(*reads.borrow(), 1, "a key it admits reads the file");
+}
+
+#[test]
+fn a_bucket_is_hidden_by_the_window_of_its_last_measurement() {
     let released = Released { field: "t".into(), bucketed: true, files: Vec::new() };
     let bucket = |min: i64, max: i64| {
         let control = Document::new()
@@ -336,5 +417,7 @@ fn a_bucket_is_hidden_only_when_all_its_measurements_are_in_the_window() {
     };
     assert!(released.holds(&bucket(10, 20), WINDOW));
     assert!(!released.holds(&bucket(10, 2_000), WINDOW));
+    // Its first measurement in an earlier window: it is this window's, as the job archived it.
+    assert!(released.holds(&bucket(-50, 20), WINDOW));
     assert!(!released.holds(&dated(10), WINDOW), "a measurement is no bucket");
 }

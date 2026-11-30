@@ -269,6 +269,31 @@ impl Archive {
         date_of(doc, &f.field).is_some_and(|d| self.hides(key, d, read))
     }
 
+    /// Whether a write at `at` no longer sees the current version of `key`, of type `tag` and
+    /// stored value `value` (without its tag): a document whose rule field is a date of a window
+    /// released at or below the mark whose index entries were cleared (`contracts/archive.md`,
+    /// «Lecturas»: a document already released is not seen by `update`, `delete`,
+    /// `findAndModify` or an upsert, and an `_id` that only the files have gives no duplicate).
+    /// Until its index entries are cleared the document is still local with them, so a write
+    /// that touches it is refused by the cut ([`Archive::refuses`]) instead: writing over it
+    /// would leave its index entries behind.
+    #[must_use]
+    pub fn released_for_writes(&self, key: &[u8], (tag, value): (u8, &[u8]), at: Hlc) -> bool {
+        let Some(f) = self.of(key) else { return false };
+        if tag != teseladb_lsm::DOCUMENT_VALUE || !f.released.iter().any(|r| r.indexes_cleared) {
+            return false;
+        }
+        let Ok(doc) = teseladb_keys::stored::raw(value) else { return false };
+        let Some(date) = date_of(doc, &f.field) else { return false };
+        f.released.iter().any(|r| {
+            r.indexes_cleared
+                && r.mark <= at
+                && inside(&r.span, key)
+                && r.low <= date
+                && date < r.high
+        })
+    }
+
     /// What a read at `read` does with a data block whose keys go from `first` to `last` (both
     /// included) and whose rule field's dates, as its zone map gives them, lie in `dates`
     /// (`None`: the zone map does not know, or a document has a value that is not a date).
@@ -539,6 +564,46 @@ mod tests {
         assert_eq!(a.block(first, last, None, mark(10)), Hide::Each);
         assert_eq!(a.block(b"\x01d", b"\x01q", Some((10, 40)), mark(10)), Hide::Each);
         assert_eq!(a.block(b"\x01a", b"\x01b", Some((10, 40)), mark(10)), Hide::Nothing);
+    }
+
+    #[test]
+    fn a_write_no_longer_sees_a_released_document_once_its_index_entries_are_cleared() {
+        let a = Archive::default().freeze(&coll(), "t", 100).unwrap();
+        let a = a.release(&coll(), part(C.0, C.1, FIRST, 50, 1, 10)).unwrap();
+        let old = Document::new().with("t", teseladb_bson::Value::DateTime(20)).to_bytes().unwrap();
+        let new = Document::new().with("t", teseladb_bson::Value::DateTime(60)).to_bytes().unwrap();
+        let doc = teseladb_lsm::DOCUMENT_VALUE;
+        assert!(
+            !a.released_for_writes(b"\x01d", (doc, &old), mark(10)),
+            "still local with its index entries: the cut refuses the write instead"
+        );
+        let a = a.clear_indexes(&coll(), &coll(), FIRST, 50).unwrap();
+        assert!(a.released_for_writes(b"\x01d", (doc, &old), mark(10)));
+        assert!(!a.released_for_writes(b"\x01d", (doc, &old), mark(9)), "before the release");
+        assert!(!a.released_for_writes(b"\x01d", (doc, &new), mark(10)), "past the window");
+        assert!(!a.released_for_writes(b"\x01b", (doc, &old), mark(10)), "another collection");
+        assert!(!a.released_for_writes(b"\x01d", (doc + 1, &old), mark(10)), "not a document");
+    }
+
+    #[test]
+    fn a_bucket_is_frozen_hidden_and_released_by_its_last_measurement() {
+        // A time series' cut is on `control.max.<timeField>` (the archive job's choice): a
+        // bucket goes with the window of its last measurement.
+        let a = Archive::default().freeze(&coll(), "control.max.t", 100).unwrap();
+        let bucket = |min: i64, max: i64| {
+            let control = Document::new()
+                .with("min", Document::new().with("t", teseladb_bson::Value::DateTime(min)))
+                .with("max", Document::new().with("t", teseladb_bson::Value::DateTime(max)));
+            Document::new().with("control", control).to_bytes().unwrap()
+        };
+        let under = bucket(10, 40);
+        let across = bucket(40, 120);
+        assert!(a.refuses(b"\x01d", teseladb_bson::RawDoc::from_bytes(&under).unwrap()));
+        assert!(!a.refuses(b"\x01d", teseladb_bson::RawDoc::from_bytes(&across).unwrap()));
+        let a = a.release(&coll(), part(C.0, C.1, FIRST, 50, 1, 10)).unwrap();
+        let stored = |b: &[u8]| [&[teseladb_lsm::DOCUMENT_VALUE][..], b].concat();
+        assert!(a.hides_stored(b"\x01d", &stored(&under), mark(10)));
+        assert!(!a.hides_stored(b"\x01d", &stored(&across), mark(10)));
     }
 
     #[test]

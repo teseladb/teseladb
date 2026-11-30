@@ -258,3 +258,33 @@ fn a_files_keys_and_documents_come_back_whole_in_key_order() {
     damaged.truncate(damaged.len() / 2);
     assert!(teseladb_sql::archive::file::key_rows(&damaged).is_err());
 }
+
+/// contracts/archive.md, «Lecturas»: a read by `_id` without a local document takes only the
+/// files whose Bloom filter admits it. The filter is on `_key` (each row's key in its range: the
+/// `_id` encoded as the collection lays its keys out), read with the footer by ranges, without
+/// the rest of the file.
+#[test]
+fn a_files_bloom_filter_on_its_keys_rules_out_a_key_it_does_not_hold() {
+    let schema = support::table(true);
+    let file = support::written(&schema, 0..300, 64, 16);
+    let len = file.bytes.len() as u64;
+    // Whether the file may hold `key`, and the bytes the question read.
+    let asks = |key: &[u8]| {
+        let mut read = 0_u64;
+        let mut fetch = |r: std::ops::Range<u64>| {
+            read += r.end - r.start;
+            Ok::<_, ArchiveError>(file.bytes[r.start as usize..r.end as usize].to_vec())
+        };
+        let may = teseladb_sql::archive::file::may_hold_key(len, key, &mut fetch).unwrap();
+        (may, read)
+    };
+    for i in [0, 150, 299] {
+        assert!(asks(&support::key(i)).0, "key {i} is in the file");
+    }
+    let absent = (1_000..1_200).filter(|&i| !asks(&support::key(i)).0).count();
+    assert!(absent >= 170, "the filter rules out the keys it does not hold: {absent} of 200");
+    let (_, read) = asks(&support::key(5_000));
+    assert!(read < len, "only the footer and the filters are read: {read} of {len} bytes");
+    let mut broken = |_: std::ops::Range<u64>| Err(ArchiveError::File("down".into()));
+    assert!(teseladb_sql::archive::file::may_hold_key(len, &support::key(1), &mut broken).is_err());
+}

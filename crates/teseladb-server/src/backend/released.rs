@@ -12,7 +12,9 @@
 use teseladb_hlc::Hlc;
 use teseladb_range::push::TxnView;
 use teseladb_range::read::ReadConcern;
-use teseladb_wire::archive_reads::{self, ArchiveSides, FileRows, Released, ReleasedFile, Rows};
+use teseladb_wire::archive_reads::{
+    self, ArchiveSides, FileEntries, FileRows, IndexSides, Released, ReleasedFile, Rows,
+};
 use teseladb_wire::error::CommandError;
 
 use super::ServerBackend;
@@ -60,9 +62,120 @@ impl ArchiveSides for Sides<'_, '_> {
             )),
         }
     }
+
+    fn may_hold(&mut self, file: &ReleasedFile, key: &[u8]) -> Result<bool, CommandError> {
+        match self.backend.h.routes.archive_files() {
+            Some(files) => files.may_hold(&file.object, file.bytes, key),
+            None => Err(archive_reads::unreachable_store(
+                &file.object,
+                "this node has no --archive-url",
+            )),
+        }
+    }
+}
+
+/// What a read of an index's entries in a collection with released windows needs (025 T157).
+pub(super) struct IndexRead {
+    /// The released files, each of the whole collection.
+    released: Released,
+    /// `01 · tenant · collection · index` of the read's index.
+    prefix: Vec<u8>,
+    /// The collection's rules, its indexes among them.
+    rules: teseladb_wire::commands::mutation::Rules,
+    /// The released entries of the collection's documents.
+    documents: Released,
+}
+
+struct IndexSidesOf<'a, 'b> {
+    sides: Sides<'a, 'b>,
+    prefix: Vec<u8>,
+    rules: teseladb_wire::commands::mutation::Rules,
+    documents: (Released, Option<Hlc>),
+}
+
+impl IndexSides for IndexSidesOf<'_, '_> {
+    fn local(
+        &mut self,
+        span: (&[u8], &[u8]),
+        limit: usize,
+        backward: bool,
+    ) -> Result<Rows, CommandError> {
+        self.sides.local(span, limit, backward)
+    }
+
+    fn file_entries(&mut self, file: &ReleasedFile) -> Result<FileEntries, CommandError> {
+        match self.sides.backend.h.routes.archive_files() {
+            Some(files) => files.entries(&file.object, &self.prefix, &self.rules),
+            None => Err(archive_reads::unreachable_store(
+                &file.object,
+                "this node has no --archive-url",
+            )),
+        }
+    }
+
+    fn rewritten(&mut self, docs: &[Vec<u8>]) -> Result<Vec<bool>, CommandError> {
+        let mut out = Vec::with_capacity(docs.len());
+        for key in docs {
+            let end = teseladb_wire::commands::point_end(key);
+            let found = self.sides.local((key, &end), 1, false)?.pop();
+            let (released, read) = &self.documents;
+            out.push(found.is_some_and(|(k, doc)| !released.hides(&k, &doc, *read)));
+        }
+        Ok(out)
+    }
 }
 
 impl ServerBackend {
+    /// What a read of the index entries of `key` needs when its collection's manifest has
+    /// released entries; one flag for any other collection.
+    pub(super) fn released_index_for(
+        &mut self,
+        key: &[u8],
+    ) -> Result<Option<IndexRead>, CommandError> {
+        if self.wait_intents || !self.h.routes.any_released() {
+            return Ok(None);
+        }
+        let catalog = self.catalog()?;
+        let Some((released, prefix)) = archive_reads::released_of_index(&catalog, key)? else {
+            return Ok(None);
+        };
+        let number = teseladb_keys::space::collection_id_of(key).unwrap_or_default();
+        let Some((ns, coll)) = catalog.by_number(number) else { return Ok(None) };
+        let (ns, coll) = (ns.clone(), coll.clone());
+        let docs = teseladb_wire::commands::query::documents_of(&coll);
+        let Some(documents) = Released::of_key(&catalog, &docs.0)? else { return Ok(None) };
+        let indexes = teseladb_wire::commands::crud::index_rules(self, &coll)?;
+        let rules = teseladb_wire::commands::crud::rules_of(&ns, &coll, true, None, indexes)?;
+        Ok(Some(IndexRead { released, prefix, rules, documents }))
+    }
+
+    /// Whether `key` is an index entry's of a collection with released entries.
+    fn released_index_key(&mut self, key: &[u8]) -> Result<bool, CommandError> {
+        if self.wait_intents || !self.h.routes.any_released() {
+            return Ok(false);
+        }
+        let catalog = self.catalog()?;
+        Ok(archive_reads::released_of_index(&catalog, key)?.is_some())
+    }
+
+    /// [`archive_reads::index_scan`] of a read of an index's entries, their stored values.
+    pub(super) fn released_index_scan(
+        &mut self,
+        read_of: IndexRead,
+        span: (&[u8], &[u8], usize),
+        backward: bool,
+        local: Local<'_>,
+    ) -> Result<Rows, CommandError> {
+        let read = match local {
+            Local::Plain(_) => self.plain_mark(),
+            Local::Txn(at, ..) => Some(at),
+        };
+        let IndexRead { released, prefix, rules, documents } = read_of;
+        let sides = Sides { backend: self, local };
+        let mut sides = IndexSidesOf { sides, prefix, rules, documents: (documents, read) };
+        archive_reads::index_scan(&mut sides, &released, read, span, backward)
+    }
+
     /// The released entries of the collection of `key`, when its manifest has some; one flag for any other.
     pub(super) fn released_for(&mut self, key: &[u8]) -> Result<Option<Released>, CommandError> {
         if self.wait_intents || !self.h.routes.any_released() {
@@ -72,7 +185,8 @@ impl ServerBackend {
         Released::of_key(&catalog, key)
     }
 
-    /// Whether any of `keys` is a document of a collection with released entries.
+    /// Whether any of `keys` is a document, or an index entry, of a collection with released
+    /// entries.
     pub(super) fn any_released<'k>(
         &mut self,
         keys: impl IntoIterator<Item = &'k [u8]>,
@@ -81,7 +195,7 @@ impl ServerBackend {
             return Ok(false);
         }
         for key in keys {
-            if self.released_for(key)?.is_some() {
+            if self.released_for(key)?.is_some() || self.released_index_key(key)? {
                 return Ok(true);
             }
         }

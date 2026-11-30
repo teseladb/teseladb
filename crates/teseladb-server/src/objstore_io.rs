@@ -524,6 +524,15 @@ impl ArchiveStore {
     /// [`ObjError::Config`] at once for an error a retry would repeat; [`ObjError::Transient`]
     /// once the deadline passes.
     pub fn run(&mut self, op: Op) -> Result<Reply, ObjError> {
+        // Counted by kind and result, with its time (025 FR-086, `options-metrics.md`).
+        let kind = crate::archive_metrics::op_kind(&op);
+        let began = std::time::Instant::now();
+        let r = self.run_uncounted(op);
+        crate::archive_metrics::note_request(kind, r.is_ok(), began.elapsed());
+        r
+    }
+
+    fn run_uncounted(&mut self, op: Op) -> Result<Reply, ObjError> {
         match self {
             ArchiveStore::Folder(store) => {
                 let action = store.action(&op)?;
