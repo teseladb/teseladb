@@ -6,4 +6,5 @@ pub mod catalog;
 pub mod infer;
 pub mod planning;
 pub mod schema;
+pub mod source;
 pub mod types;

@@ -466,6 +466,7 @@ dependencies = [
  "teseladb-bson",
  "teseladb-columns",
  "teseladb-hash",
+ "teseladb-keys",
  "teseladb-meta",
  "teseladb-sqlexec",
  "teseladb-sqlfn",
