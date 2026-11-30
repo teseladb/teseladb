@@ -44,7 +44,7 @@ mod lines;
 mod parent;
 
 use lines::*;
-pub use parent::{NodeProc, StartError, log_path, spawn_self, start_self};
+pub use parent::{NodeProc, StartError, log_path, spawn_self, spawn_self_with_env, start_self};
 
 /// First argument of a test binary that runs as a node process.
 pub const NODE_PROCESS: &str = "--node-process";

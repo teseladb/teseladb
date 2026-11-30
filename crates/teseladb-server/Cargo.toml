@@ -172,6 +172,10 @@ harness = false
 name = "sql_archive_job"
 harness = false
 
+[[test]]
+name = "sql_secrets"
+harness = false
+
 [dependencies]
 teseladb-names = { workspace = true }
 teseladb-stages = { path = "../teseladb-stages" }

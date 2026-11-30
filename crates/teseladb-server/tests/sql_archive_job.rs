@@ -50,6 +50,14 @@ fn main() {
                 "an_index_plan_over_a_released_window_takes_the_entries_of_its_files",
                 an_index_plan_over_a_released_window_takes_the_entries_of_its_files,
             ),
+            (
+                "a_purge_deletes_the_objects_of_a_copy_and_is_refused_once_entries_were_released",
+                a_purge_deletes_the_objects_of_a_copy_and_is_refused_once_entries_were_released,
+            ),
+            (
+                "dropping_a_collection_deletes_its_objects_once_the_store_answers",
+                dropping_a_collection_deletes_its_objects_once_the_store_answers,
+            ),
         ],
         &[],
     );
@@ -482,6 +490,72 @@ fn an_index_plan_over_a_released_window_takes_the_entries_of_its_files() {
     let r = c.run("app", dated());
     assert_eq!(code(&r), Some(Value::Int32(6)), "{r:?}");
     std::fs::rename(&away, &dir).unwrap();
+    drop(node);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Waits until the store's folder holds `n` objects.
+#[cfg(target_os = "linux")]
+fn objects_become(dir: &std::path::Path, n: usize) {
+    until("the objects", || (objects(dir).len() == n).then_some(()));
+}
+
+/// 025 T158 (FR-068, contracts/archive.md: «`purge` al quitar la regla borra los objetos de una
+/// colección sin entradas liberadas. Con entradas liberadas se rechaza con 72»).
+#[cfg(target_os = "linux")]
+fn a_purge_deletes_the_objects_of_a_copy_and_is_refused_once_entries_were_released() {
+    let (node, dir) = node("purge");
+    let mut c = Client::new(&node);
+    seed(&mut c, "copied");
+    rule(&mut c, "copied", false);
+    archived(&mut c, "copied", 5);
+    assert!(!objects(&dir).is_empty());
+    let purge = Document::new().with("purge", true);
+    let r = c.run("app", Document::new().with("collMod", "copied").with("archive", purge.clone()));
+    assert!(ok(&r), "{r:?}");
+    objects_become(&dir, 0);
+    assert_eq!(count(&archive_stats(&mut c, "copied"), "files"), 0);
+    let job = teseladb_server::archive_metrics::document();
+    assert!(count(&job, "droppedObjectsDeleted") >= 1, "{job:?}");
+    // The documents stay local: a copy never hid them.
+    assert_eq!(found(&mut c, Document::new().with("find", "copied")), 7);
+
+    seed(&mut c, "released");
+    rule(&mut c, "released", true);
+    archived(&mut c, "released", 5);
+    released();
+    let r = c.run("app", Document::new().with("collMod", "released").with("archive", purge));
+    assert_eq!(code(&r), Some(Value::Int32(72)), "{r:?}");
+    drop(node);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 025 T158 (contracts/archive.md: «Borrar la colección borra sus objetos. Si el almacén no
+/// responde, el manifiesto queda pendiente de borrado y una pasada lo reintenta»).
+#[cfg(target_os = "linux")]
+fn dropping_a_collection_deletes_its_objects_once_the_store_answers() {
+    let (node, dir) = node("drop");
+    let mut c = Client::new(&node);
+    seed(&mut c, "events");
+    rule(&mut c, "events", true);
+    archived(&mut c, "events", 5);
+    released();
+    let written = objects(&dir).len();
+    assert!(written >= 1);
+    // A store that fails: its folder is a plain file, under which no object can be deleted.
+    let away = dir.with_extension("away");
+    std::fs::rename(&dir, &away).unwrap();
+    std::fs::write(&dir, b"not a folder").unwrap();
+    let r = c.run("app", Document::new().with("drop", "events"));
+    assert!(ok(&r), "{r:?}");
+    until("a failed deletion", || {
+        let job = teseladb_server::archive_metrics::document();
+        (count(&job, "storeErrors") >= 1).then_some(())
+    });
+    assert_eq!(objects(&away).len(), written, "nothing was deleted while the store failed");
+    std::fs::remove_file(&dir).unwrap();
+    std::fs::rename(&away, &dir).unwrap();
+    objects_become(&dir, 0);
     drop(node);
     let _ = std::fs::remove_dir_all(&dir);
 }

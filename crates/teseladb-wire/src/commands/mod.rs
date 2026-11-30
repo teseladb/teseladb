@@ -945,6 +945,12 @@ pub trait Backend {
     fn archive_released(&mut self, _collection: u32) -> bool {
         false
     }
+    /// The cold tier's figures of the node for `serverStatus.archive` (025 FR-086): what its
+    /// archive job did and its last error, without any credential; `None` on a node without an
+    /// archive store, and by default.
+    fn archive_status(&mut self) -> Option<Document> {
+        None
+    }
     /// The SQL schema of collection `collection` and its version (025 FR-019), as the node's copy
     /// of Group 0 has it; a backend without a cluster keeps none.
     fn sql_schema(&mut self, _collection: u32) -> Option<teseladb_meta::catalog::SqlSchemaEntry> {

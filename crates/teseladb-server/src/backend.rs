@@ -1513,7 +1513,16 @@ impl Backend for ServerBackend {
             deadline: Some(deadline),
             prepared: prepared.clone(),
         };
-        let (route, reply) = self.data(&first, dedup.is_some(), build)?;
+        let (route, reply) = match self.data(&first, dedup.is_some(), build) {
+            Ok(answer) => answer,
+            Err(e) => {
+                // A write refused below a release cut, counted by collection (025 FR-086).
+                if crate::archive_metrics::is_frozen(&e) {
+                    crate::archive_metrics::note_frozen_write(&first);
+                }
+                return Err(e);
+            }
+        };
         match reply {
             // The write's mark comes into the node's clock, as a commit's does (`txn_send`): a
             // leader just elected writes above the clocks, and the node's next transaction reads
@@ -2492,6 +2501,10 @@ impl Backend for ServerBackend {
 
     fn archive_state(&mut self, collection: u32) -> Option<teseladb_meta::archive::ArchiveState> {
         self.catalog().ok()?.archive_of(collection).cloned()
+    }
+
+    fn archive_status(&mut self) -> Option<teseladb_bson::Document> {
+        self.h.routes.archive_files().map(|_| crate::archive_metrics::document())
     }
 
     fn archive_released(&mut self, collection: u32) -> bool {

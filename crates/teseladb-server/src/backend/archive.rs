@@ -64,6 +64,19 @@ impl ServerBackend {
         self.h.node
     }
 
+    /// The manifests whose objects wait to be deleted (025 FR-068, T158): of dropped
+    /// collections, and of collections whose rule was taken away with `purge`, by collection.
+    ///
+    /// # Errors
+    ///
+    /// The catalog does not read.
+    pub fn archive_dropped(
+        &mut self,
+    ) -> Result<Vec<(u32, teseladb_meta::archive::ArchiveState)>, CommandError> {
+        let catalog = self.catalog()?;
+        Ok(catalog.archive_dropped.iter().map(|(id, s)| (*id, s.clone())).collect())
+    }
+
     /// The archive state of the range that holds `key`, from its leader.
     ///
     /// # Errors

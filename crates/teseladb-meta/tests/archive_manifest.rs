@@ -98,9 +98,18 @@ fn purge_sends_copies_to_deletion_and_refuses_released_entries() {
     // The collection lives on: a new rule starts a new manifest, with new identifiers.
     apply(&mut sm, 6, set_rule(id, Some(rule("other", true))));
     apply(&mut sm, 7, add(id, ManifestEntry { released: true, ..entry("o2", 5) }));
+    // Its identifiers go on after the purged entries still to delete (025 T158): removing the
+    // purged `o1` once its object is gone leaves the new entry.
+    let new_ids = |sm: &Group0Sm| {
+        sm.catalog.archive_of(id).map(|s| s.entries.keys().copied().collect::<Vec<_>>())
+    };
+    assert_eq!(new_ids(&sm), Some(vec![2]));
+    assert_eq!(apply(&mut sm, 8, remove(id, 1)), Group0Result::Ok);
+    assert_eq!(new_ids(&sm), Some(vec![2]), "the new entry stays");
+    assert!(sm.catalog.archive_dropped.is_empty(), "the purged entry went");
     let refused = Group0Result::Err(Group0Error::InvalidOptions);
     let purge = CatalogCommand::SetArchiveRule { collection: id, rule: None, purge: true };
-    assert_eq!(apply(&mut sm, 8, purge), refused);
+    assert_eq!(apply(&mut sm, 9, purge), refused);
     assert_eq!(sm.catalog.archive_of(id).map(|s| s.files()), Some(1));
 }
 

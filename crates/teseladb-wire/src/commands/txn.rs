@@ -1792,6 +1792,10 @@ impl Backend for TxnBackend<'_> {
         self.inner.archive_released(collection)
     }
 
+    fn archive_status(&mut self) -> Option<Document> {
+        self.inner.archive_status()
+    }
+
     fn partitions_at(
         &mut self,
         tenant: u32,

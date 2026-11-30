@@ -403,6 +403,9 @@ fn shown(cmd: &Document, section: &str) -> bool {
     cmd.get(section).and_then(crate::types::truthy).unwrap_or(true)
 }
 
+/// The section of `serverStatus` with the cold tier's figures (025 FR-086).
+pub const ARCHIVE_SECTION: &str = "archive";
+
 /// `serverStatus`.
 pub fn server_status<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, CommandError> {
     let facts = ctx.backend.process();
@@ -454,6 +457,12 @@ pub fn server_status<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Docume
         if shown(ctx.cmd, name) {
             d.push(name, section);
         }
+    }
+    // The cold tier's figures, on a node with an archive store (025 FR-086).
+    if shown(ctx.cmd, ARCHIVE_SECTION)
+        && let Some(archive) = ctx.backend.archive_status()
+    {
+        d.push(ARCHIVE_SECTION, archive);
     }
     d.push("ok", 1.0);
     Ok(d)
