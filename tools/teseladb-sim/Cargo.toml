@@ -35,5 +35,6 @@ teseladb-search = { path = "../../crates/teseladb-search" }
 teseladb-hlc = { path = "../../crates/teseladb-hlc" }
 teseladb-objstore = { path = "../../crates/teseladb-objstore" }
 teseladb-columns = { path = "../../crates/teseladb-columns" }
+teseladb-sql = { path = "../../crates/teseladb-sql" }
 teseladb-sqlexec = { path = "../../crates/teseladb-sqlexec" }
 teseladb-sqlplan = { path = "../../crates/teseladb-sqlplan" }
