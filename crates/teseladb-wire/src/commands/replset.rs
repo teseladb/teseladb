@@ -479,6 +479,16 @@ pub fn reconfig<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, C
     let next = Presentation { members, set_version: version, ..p };
     next.replica_set(&nodes)
         .map_err(|e| CommandError::new(INVALID_REPLICA_SET_CONFIG, format!("{e:?}")))?;
+    // A member given `votes: 0` (which needs `priority: 0`) is a non-voting node and one given a
+    // vote votes again, as with `--non-voting` (025 FR-080); a member left out keeps its state.
+    // Group 0 takes the votes first: a refused change leaves the configuration as it was.
+    let non_voting = ctx.backend.non_voting_hosts()?;
+    for m in &next.members {
+        let voting = m.votes() != 0;
+        if voting == non_voting.iter().any(|h| h == m.host()) {
+            ctx.backend.set_host_voting(m.host(), voting)?;
+        }
+    }
     store(ctx.backend, &next)?;
     Ok(Document::new().with("ok", 1.0))
 }

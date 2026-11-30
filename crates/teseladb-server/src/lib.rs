@@ -73,6 +73,7 @@ pub mod meta2_ops;
 pub mod node;
 pub mod node_ports;
 pub mod node_versions;
+pub mod node_voting;
 pub mod objstore_io;
 pub mod ocsp_staple;
 pub mod oidc_client;
@@ -274,6 +275,7 @@ pub fn node_config(o: &StartOpts) -> NodeConfig {
         client: Some(client_config(o)),
         data_dir: Some(o.dbpath.clone()),
         tags: o.tags.clone(),
+        non_voting: o.non_voting,
         memory_limit: o.memory_limit,
         // The shards on `--cpu-list`, or on the CPUs the process may use (023 FR-027).
         placement: match &o.cpu_list {

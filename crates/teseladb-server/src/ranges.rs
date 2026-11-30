@@ -28,7 +28,7 @@ use teseladb_wire::commands::parameters;
 
 use crate::coresm::CoreSm;
 use crate::hosting::Hosting;
-use crate::replicas::{Step, next_step, successor};
+use crate::replicas::{Step, next_step_with, successor_with};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -578,9 +578,12 @@ impl Replicas {
                 continue;
             }
             self.replicas(core, &l, now, &mut out);
-            if l.desc.nodes().contains(&me) {
+            let named = l.desc.nodes().contains(&me);
+            if named {
                 self.split(host, lsm, &l, (measure, now), &mut out);
-            } else {
+            }
+            // A leader on a node that became non-voting hands the range over too (025 FR-080).
+            if !named || core.permanent_learners().contains(&me) {
                 self.hand_over(core, &l, now);
             }
         }
@@ -630,7 +633,9 @@ impl Replicas {
             return;
         }
         let conf = core.conf(g).cloned().unwrap_or_default();
-        let to = successor(&l.desc, &conf, &st.progress, st.hard_state.commit, self.me);
+        let permanent = core.permanent_learners();
+        let commit = st.hard_state.commit;
+        let to = successor_with(&l.desc, &conf, &st.progress, commit, self.me, permanent);
         if let Some(to) = to.filter(|_| self.may_send(g, now)) {
             core.transfer_leader(g, to);
         }
@@ -649,7 +654,8 @@ impl Replicas {
             return;
         }
         let conf = core.conf(g).cloned().unwrap_or_default();
-        match next_step(&l.desc, &conf, &st.progress, st.hard_state.commit, self.me) {
+        let (commit, permanent) = (st.hard_state.commit, core.permanent_learners());
+        match next_step_with(&l.desc, &conf, &st.progress, commit, self.me, permanent) {
             Some(Step::Conf(cc)) => {
                 if let Ok(op) = core.propose_conf_change(g, cc, now) {
                     self.conf_ops.insert(g, op);

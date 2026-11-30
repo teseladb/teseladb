@@ -90,6 +90,11 @@ variants!(
     // A search index that keeps a document's old version when a newer one comes (011 T018): the
     // `search` workload finds a search whose documents are not those of the collection.
     ("indexer_skips_version", "search_results", Default, 1000),
+    // A permanent learner whose log counts for the majority (025 FR-080, T197): in the
+    // `non-voting` family a leader commits with the learner and one voter of three, and the two
+    // others elect a leader that never had the entry: two replicas apply different entries at
+    // one index (`raft_safety`, seed 2 of `non-voting`; measured 30-11-2026 on 025-lane-wire).
+    ("learner_counts", "raft_safety", Default, 1000),
     ("lease_without_check_quorum", "raft_safety", Default, 1000),
     // Search segments that score with the statistics of their own range only (011 T018): once the
     // ranges split, the `search` workload's scores differ from one segment's over every document.

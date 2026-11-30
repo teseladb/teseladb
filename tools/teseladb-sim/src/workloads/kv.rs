@@ -46,12 +46,26 @@ pub struct KvWorkload {
     /// Operations started by each client.
     started: Vec<u64>,
     heal_at: Option<Nanos>,
+    /// The `non-voting` family (025 FR-080, T197): one more node than asked for, non-voting, a
+    /// permanent learner of every group, which the clients never call.
+    non_voting: bool,
 }
 
 impl KvWorkload {
     /// The workload as a [`crate::registry::WorkloadFactory`].
     pub fn boxed(nodes: u32, cores: u16) -> Box<dyn crate::workloads::Workload> {
         Box::new(KvWorkload::new(nodes, cores))
+    }
+
+    /// The `non-voting` workload: `testkv` over `nodes` voters and one non-voting node more,
+    /// whose replicas must never count for a majority (025 FR-080, FR-088).
+    pub fn non_voting(nodes: u32, cores: u16) -> Box<dyn crate::workloads::Workload> {
+        Box::new(KvWorkload { non_voting: true, ..KvWorkload::new(nodes, cores) })
+    }
+
+    /// The non-voting node of the `non-voting` family: the one past the voters.
+    fn learner(&self) -> Option<NodeId> {
+        self.non_voting.then(|| NodeId(u64::from(self.nodes) + 1))
     }
 
     /// A workload over `nodes` nodes.
@@ -64,6 +78,7 @@ impl KvWorkload {
             seen: BTreeMap::new(),
             started: vec![0; CLIENTS as usize],
             heal_at: None,
+            non_voting: false,
         }
     }
 
@@ -208,18 +223,26 @@ impl KvWorkload {
 
 impl Workload for KvWorkload {
     fn name(&self) -> &'static str {
-        "testkv"
+        if self.non_voting { "non-voting" } else { "testkv" }
     }
 
     fn cluster(&self) -> bool {
         true
     }
 
+    fn layout(&self, asked: u32) -> (u32, Vec<NodeId>) {
+        match self.learner() {
+            Some(l) => (asked + 1, vec![l]),
+            None => (asked, Vec::new()),
+        }
+    }
+
     fn start(&mut self, w: &mut World) {
         let voters: Vec<NodeId> = (1..=u64::from(self.nodes)).map(NodeId).collect();
+        let learners: Vec<NodeId> = self.learner().into_iter().collect();
         for g in GROUPS {
             w.add_group(
-                GroupDesc { group: g, voters: voters.clone(), learners: vec![] },
+                GroupDesc { group: g, voters: voters.clone(), learners: learners.clone() },
                 SmKind::Kv,
             );
         }
