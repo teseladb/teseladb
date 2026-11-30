@@ -281,6 +281,49 @@ impl Action {
     }
 }
 
+/// What `PollFlightInfo` answers: the flight, the descriptor to poll again with while it is not complete, and how
+/// far it got (0 to 1).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PollInfo {
+    /// The flight as far as it is known.
+    pub info: FlightInfo,
+    /// The descriptor of the next poll; `None` once the flight is complete.
+    pub flight_descriptor: Option<FlightDescriptor>,
+    /// How far it got.
+    pub progress: Option<f64>,
+}
+
+impl PollInfo {
+    /// Its bytes.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.message(1, &self.info.encode());
+        if let Some(d) = &self.flight_descriptor {
+            w.message(2, &d.encode());
+        }
+        if let Some(p) = self.progress {
+            w.present_double(3, p);
+        }
+        w.out
+    }
+
+    /// Reads one.
+    pub fn decode(bytes: &[u8]) -> Result<PollInfo, DecodeError> {
+        let mut p = PollInfo::default();
+        fields(bytes, |f, v| {
+            match (f, v) {
+                (1, v) => p.info = FlightInfo::decode(v.bytes()?)?,
+                (2, v) => p.flight_descriptor = Some(FlightDescriptor::decode(v.bytes()?)?),
+                (3, super::proto::Value::Fixed(bits)) => p.progress = Some(f64::from_bits(bits)),
+                (3, _) => return Err(DecodeError("a progress that is not a double")),
+                _ => {}
+            }
+            Ok(())
+        })?;
+        Ok(p)
+    }
+}
+
 /// The status of `CancelFlightInfoResult` that says the cancellation is done.
 pub const CANCEL_STATUS_CANCELLED: u64 = 1;
 

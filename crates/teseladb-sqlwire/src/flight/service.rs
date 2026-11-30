@@ -26,8 +26,8 @@ use super::catalog::{self, check_patterns};
 pub use super::catalog::{MAX_PATTERN, PATTERN_ESCAPE, like};
 use super::messages::{
     Action, CANCEL_STATUS_CANCELLED, CancelFlightInfoRequest, Command, DESCRIPTOR_CMD, FlightData,
-    FlightDescriptor, FlightEndpoint, FlightInfo, Handshake, Ticket, cancel_result, put_result,
-    schema_result,
+    FlightDescriptor, FlightEndpoint, FlightInfo, Handshake, PollInfo, Ticket, cancel_result,
+    put_result, schema_result,
 };
 use crate::types::Value;
 
@@ -377,6 +377,15 @@ impl FlightService {
                 let descriptor =
                     FlightDescriptor::decode(only_one(messages)?).map_err(decode_error)?;
                 Ok(Answer::Messages(vec![self.flight_info(descriptor, engine)?.encode()]))
+            }
+            "PollFlightInfo" => {
+                // A statement plans at once and runs in its `DoGet`: the first poll gives the whole flight, complete
+                // (no descriptor to poll again), with its progress done.
+                let descriptor =
+                    FlightDescriptor::decode(only_one(messages)?).map_err(decode_error)?;
+                let info = self.flight_info(descriptor, engine)?;
+                let poll = PollInfo { info, flight_descriptor: None, progress: Some(1.0) };
+                Ok(Answer::Messages(vec![poll.encode()]))
             }
             "GetSchema" => {
                 let descriptor =

@@ -140,7 +140,9 @@ fn try_all(bytes: &[u8], service: &mut FlightService) {
     let _ = Ticket::decode(bytes);
     let _ = Action::decode(bytes);
     let _ = Command::from_any(bytes);
-    for method in ["GetFlightInfo", "GetSchema", "DoGet", "DoAction", "DoPut", "Handshake"] {
+    for method in
+        ["GetFlightInfo", "PollFlightInfo", "GetSchema", "DoGet", "DoAction", "DoPut", "Handshake"]
+    {
         if let Ok(answer) = service.call(method, &[bytes.to_vec()], &mut Engine) {
             drain(answer);
         }

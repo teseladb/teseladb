@@ -359,6 +359,27 @@ fn a_query_gives_its_schema_then_its_rows_through_its_ticket() {
     assert_eq!(schema_of_message(&schema).expect("schema").fields, rows_schema().fields);
 }
 
+/// `PollFlightInfo` answers at the first poll with the whole flight, complete (no descriptor to poll again) and its
+/// progress done, whose ticket `DoGet` fetches as `GetFlightInfo`'s; an error is the same status.
+#[test]
+fn poll_flight_info_answers_the_complete_flight_at_once() {
+    use teseladb_sqlwire::flight::messages::PollInfo;
+    let (mut service, mut engine) = (FlightService::default(), Engine::default());
+    let query = Command::StatementQuery { query: "SELECT n, s FROM t".into() };
+    let descriptor = FlightDescriptor::of_command(&query).encode();
+    let answer = service.call("PollFlightInfo", &[descriptor], &mut engine).expect("polled");
+    let poll = PollInfo::decode(&messages(answer)[0]).expect("PollInfo");
+    assert_eq!(PollInfo::decode(&poll.encode()), Ok(poll.clone()));
+    assert_eq!(poll.flight_descriptor, None, "complete");
+    assert_eq!(poll.progress, Some(1.0));
+    let (schema, got) = fetch(&mut service, &mut engine, &poll.info);
+    assert_eq!(schema.fields, rows_schema().fields);
+    assert_eq!(got.len(), 2);
+    let bad = FlightDescriptor::of_command(&Command::StatementQuery { query: "nonsense".into() });
+    let refused = service.call("PollFlightInfo", &[bad.encode()], &mut engine).err();
+    assert_eq!(refused.map(|s| s.code), Some(Code::InvalidArgument));
+}
+
 #[test]
 fn a_query_with_an_error_gives_its_status() {
     let (mut service, mut engine) = (FlightService::default(), Engine::default());
@@ -537,7 +558,7 @@ fn writes_and_methods_not_served_are_refused() {
             "{write:?}"
         );
     }
-    for method in ["DoExchange", "ListFlights", "PollFlightInfo", "Nonsense"] {
+    for method in ["DoExchange", "ListFlights", "Nonsense"] {
         assert_eq!(
             service.call(method, &[], &mut engine).err().map(|s| s.code),
             Some(Code::Unimplemented),
