@@ -416,3 +416,19 @@ fn a_filter_on_a_field_whose_name_is_a_path_or_an_operator_stays_out_of_the_byte
     let request = scan_request(&source, None, &[dotted, dollar], None);
     assert_eq!(request.prefilter, None);
 }
+
+#[test]
+fn a_filter_on_a_double_column_stays_out_of_the_bytes_as_sql_orders_doubles_totally() {
+    // `price > 5` keeps a NaN in SQL, `price < 0` keeps -0 and `price = 2^53` keeps the integer 2^53 + 1, which a
+    // query filter would all rule out.
+    let source = source(TableKind::Collection);
+    let filters = vec![
+        col("price").gt(lit(5.0_f64)),
+        col("price").lt(lit(0.0_f64)),
+        col("price").eq(lit(9_007_199_254_740_992.0_f64)),
+    ];
+    let refs: Vec<&Expr> = filters.iter().collect();
+    let answers = source.supports_filters_pushdown(&refs).unwrap();
+    assert!(answers.iter().all(|a| *a == TableProviderFilterPushDown::Unsupported), "{answers:?}");
+    assert_eq!(scan_request(&source, None, &filters, None).prefilter, None);
+}

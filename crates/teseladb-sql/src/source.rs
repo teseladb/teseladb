@@ -249,6 +249,12 @@ fn prefilter_of(schema: &Schema, filter: &Expr) -> Option<Document> {
     if field.name() == DOC_COLUMN || field.name().contains('.') || field.name().starts_with('$') {
         return None;
     }
+    // SQL orders doubles totally (a NaN above every number, -0 below 0) and compares an integer of a double column
+    // as its nearest double; a query filter does neither and would rule out rows SQL keeps: `x > 5` keeps NaN, `x <
+    // 0` keeps -0, `x = 9007199254740992.0` keeps the integer 2^53 + 1.
+    if *field.data_type() == DataType::Float64 {
+        return None;
+    }
     let value = bson_of(literal)?;
     let condition =
         Document::new().with(column.name.as_str(), Document::new().with(operator, value));
