@@ -875,7 +875,7 @@ pub struct RestoredSecurity {
     /// objects. Empty in a backup without keys or made before them.
     pub archive_keys: crate::archive_keys::ArchiveKeys,
     /// The cluster parameters (`setClusterParameter`), as Group 0's settings under
-    /// [`CLUSTER_PARAMETER_PREFIX`], but those of [`UNRESTORED_PARAMETERS`] (decision of
+    /// [`CLUSTER_PARAMETER_PREFIX`], those of [`RESTORED_PARAMETERS`] only (decision of
     /// 30-11-2026): a restore sets them in the cluster, over its own values of the same names.
     pub parameters: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
 }
@@ -883,25 +883,39 @@ pub struct RestoredSecurity {
 /// Prefix of the Group 0 settings that hold the cluster parameters (`setClusterParameter`).
 pub const CLUSTER_PARAMETER_PREFIX: &[u8] = b"clusterParameter.";
 
-/// The cluster parameters a backup leaves out, which describe the cluster that holds them or its
-/// state of the moment rather than how its data is kept: the feature compatibility version its
-/// nodes run (007 FR-027), how it presents itself to the drivers with its members' addresses
-/// (018 FR-007), and the write gates of `fsyncLock` and `setUserWriteBlockMode`, which a backup
-/// is often taken under and a restored cluster must not start with.
-pub const UNRESTORED_PARAMETERS: [&str; 4] =
-    ["featureCompatibilityVersion", "topologyPresentation", "fsyncLock", "userWriteBlockMode"];
+/// The cluster parameters a backup carries and a restore sets, by name: those that say how the
+/// data is kept and served. A list of what is allowed, not of what is left out (025 lane R47): a
+/// changed backup file cannot set any other `clusterParameter.*` setting, such as the feature
+/// compatibility version its nodes run (007 FR-027), how it presents itself to the drivers with
+/// its members' addresses and their holds (018 FR-007), the write gates of `fsyncLock` and
+/// `setUserWriteBlockMode`, or a name no command reads. The server checks each value with the
+/// checks of the command that sets it before it proposes the restore.
+pub const RESTORED_PARAMETERS: [&str; 10] = [
+    "ReadWriteConcernDefaults",
+    "auditConfig",
+    "changeStreamOptions",
+    "defaultMaxTimeMS",
+    "httpOptions",
+    "mcpOptions",
+    "querySettings",
+    "teselaArchiveBackupRetention",
+    "teselaHistoryRetention",
+    "teselaLoadSplitOpsPerSecond",
+];
 
-/// Prefixes of the names of cluster parameters a backup leaves out: the holds of a member of the
-/// presented replica set, one per host (`topologyHold.<host>`, 018).
-pub const UNRESTORED_PARAMETER_PREFIXES: [&str; 1] = ["topologyHold."];
+/// Those of [`RESTORED_PARAMETERS`] that say what the cluster records of its users' actions and
+/// what it lets in from outside (025 lane R47): the audit filter (013 FR-031), and the HTTP port's
+/// CORS origins, rates and API key lives and MCP's tools and token audience (019). A restore sets
+/// them only when asked to (`teseladb admin restore --security-parameters restore`); otherwise
+/// the cluster keeps its own and the restore's answer names them.
+pub const SECURITY_PARAMETERS: [&str; 3] = ["auditConfig", "httpOptions", "mcpOptions"];
 
-/// Whether the Group 0 setting `key` is a cluster parameter a backup carries and a restore sets.
+/// Whether the Group 0 setting `key` is a cluster parameter a backup carries and a restore sets:
+/// one of [`RESTORED_PARAMETERS`].
 #[must_use]
 pub fn restorable_parameter(key: &[u8]) -> bool {
-    key.strip_prefix(CLUSTER_PARAMETER_PREFIX).is_some_and(|name| {
-        !UNRESTORED_PARAMETERS.iter().any(|u| u.as_bytes() == name)
-            && !UNRESTORED_PARAMETER_PREFIXES.iter().any(|p| name.starts_with(p.as_bytes()))
-    })
+    key.strip_prefix(CLUSTER_PARAMETER_PREFIX)
+        .is_some_and(|name| RESTORED_PARAMETERS.iter().any(|r| r.as_bytes() == name))
 }
 
 /// The cluster parameters of Group 0's `settings` a backup carries ([`restorable_parameter`]).

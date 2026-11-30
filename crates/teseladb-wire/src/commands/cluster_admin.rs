@@ -185,6 +185,54 @@ fn write_default<B: Backend + ?Sized>(
     backend: &mut B,
     v: &Value,
 ) -> Result<Option<Document>, CommandError> {
+    write_default_with(v, || {
+        Ok(backend
+            .config_documents("shards")?
+            .iter()
+            .filter_map(|s| match s.get("_id") {
+                Some(Value::String(n)) => Some(format!("'{n}'")),
+                _ => None,
+            })
+            .collect())
+    })
+}
+
+/// The value of [`RW_DEFAULTS`] a restore sets from the `stored` one a backup carries (025 lane
+/// R47): the defaults `setDefaultRWConcern` takes, with its times; no other field.
+///
+/// # Errors
+///
+/// Why the value is refused.
+pub fn restored(stored: &Document) -> Result<Document, String> {
+    let mut out = Document::new();
+    for (k, v) in stored.iter() {
+        let kept = match (k, v) {
+            (DEFAULT_READ_CONCERN, _) => {
+                read_default(v).map_err(|e| e.errmsg)?.map(Value::Document)
+            }
+            (DEFAULT_WRITE_CONCERN, _) => {
+                write_default_with(v, || Ok(Vec::new())).map_err(|e| e.errmsg)?.map(Value::Document)
+            }
+            (UPDATE_OP_TIME, Value::Timestamp { .. })
+            | (UPDATE_WALL_CLOCK_TIME, Value::DateTime(_)) => Some(v.clone()),
+            _ => return Err(format!("{k} is not a field of the defaults")),
+        };
+        if out.get(k).is_some() {
+            return Err(format!("{k} is given twice"));
+        }
+        if let Some(x) = kept {
+            out.push(k, x);
+        }
+    }
+    Ok(out)
+}
+
+/// [`write_default`], with the shards whose definition of a mode or tags is missing from
+/// `shards`.
+fn write_default_with(
+    v: &Value,
+    shards: impl FnOnce() -> Result<Vec<String>, CommandError>,
+) -> Result<Option<Document>, CommandError> {
     let Value::Document(d) = v else {
         return Err(wrong_type(
             &format!("{SET_DEFAULT_RW_CONCERN}.{DEFAULT_WRITE_CONCERN}"),
@@ -204,14 +252,7 @@ fn write_default<B: Backend + ?Sized>(
         }
         Some(WArg::Mode(_) | WArg::Tags(_)) => {
             // No node has tag sets of write concerns: none defines the value.
-            let shards: Vec<String> = backend
-                .config_documents("shards")?
-                .iter()
-                .filter_map(|s| match s.get("_id") {
-                    Some(Value::String(n)) => Some(format!("'{n}'")),
-                    _ => None,
-                })
-                .collect();
+            let shards = shards()?;
             let msg = format!(
                 "The value of the defaultWriteConcern must be specified on the config server and all shards. The definition of the provided value is missing on: {}.",
                 shards.join(", ")

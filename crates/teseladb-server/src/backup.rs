@@ -328,13 +328,45 @@ fn remote(
 fn restore_catalog(bytes: &[u8]) -> Result<Group0Command, AdminError> {
     let mut d = Decoder::new(bytes);
     let read = teseladb_meta::command::decode_restore(&mut d).and_then(|r| d.finish().map(|()| r));
-    let (catalog, indexes, security) =
+    let (catalog, indexes, mut security) =
         read.map_err(|e| AdminError::bad(format!("the backup's catalog does not read: {e:?}")))?;
+    if let Some(s) = security.as_mut() {
+        s.parameters = checked_parameters(&s.parameters)?;
+    }
     Ok(Group0Command::RestoreCatalog {
         catalog: Box::new(catalog),
         indexes: Box::new(indexes),
         security: security.map(Box::new),
     })
+}
+
+/// The backup's cluster parameters, each checked as the command that sets it checks it and
+/// written as that command stores it (025 lane R47): a changed backup file that names a setting
+/// a backup does not carry, or a value the command refuses, is refused before anything changes,
+/// so the restore can be run again with a good backup.
+fn checked_parameters(
+    given: &std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
+) -> Result<std::collections::BTreeMap<Vec<u8>, Vec<u8>>, AdminError> {
+    let prefix = teseladb_meta::command::CLUSTER_PARAMETER_PREFIX;
+    given
+        .iter()
+        .map(|(key, value)| {
+            let name = key
+                .strip_prefix(prefix)
+                .and_then(|n| std::str::from_utf8(n).ok())
+                .ok_or_else(|| {
+                    AdminError::bad(format!(
+                        "the backup carries a setting that is not a cluster parameter ({})",
+                        hex(key)
+                    ))
+                })?;
+            let checked = teseladb_wire::commands::parameters::restored_value(name, value)
+                .map_err(|why| {
+                    AdminError::bad(format!("the backup's cluster parameters are refused: {why}"))
+                })?;
+            Ok((key.clone(), checked))
+        })
+        .collect()
 }
 
 /// The text of an error that has no other.
@@ -925,6 +957,71 @@ mod tests {
         assert!(matches!(restore_catalog(&e.finish()), Ok(Group0Command::RestoreCatalog { .. })));
         assert!(restore_catalog(&[9]).unwrap_err().message.contains("does not read"));
         assert_eq!(debug_text(1), "1");
+    }
+
+    fn empty_catalog() -> (teseladb_meta::catalog::Catalog, teseladb_meta::indexes::Indexes) {
+        Default::default()
+    }
+
+    /// The catalog of a backup whose security carries `parameters`, by name.
+    fn catalog_with(parameters: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        use teseladb_meta::command::{CLUSTER_PARAMETER_PREFIX, RestoredSecurity, encode_restore};
+        let mut security = RestoredSecurity::default();
+        for (name, value) in parameters {
+            let key = [CLUSTER_PARAMETER_PREFIX, name.as_bytes()].concat();
+            security.parameters.insert(key, value.clone());
+        }
+        let mut e = teseladb_types::Encoder::new();
+        let (catalog, indexes) = empty_catalog();
+        encode_restore(&mut e, &catalog, &indexes, Some(&security));
+        e.finish()
+    }
+
+    fn timed(fields: Document) -> Vec<u8> {
+        let time = Value::Timestamp { time: 1_700_000_000, increment: 1 };
+        let mut d = Document::new().with("clusterParameterTime", time);
+        for (k, v) in fields.iter() {
+            d.push(k, v.clone());
+        }
+        d.to_bytes().unwrap()
+    }
+
+    /// 025 lane R47: a restore checks every cluster parameter of the backup as the command that
+    /// sets it does, before Group 0 sees any of it; a changed backup file is refused whole.
+    #[test]
+    fn a_restore_refuses_a_backup_whose_cluster_parameters_the_commands_would_refuse() {
+        let good = timed(Document::new().with("seconds", 600_i64));
+        let parameters = |cmd: Group0Command| match cmd {
+            Group0Command::RestoreCatalog { security: Some(s), .. } => s.parameters,
+            other => panic!("{other:?}"),
+        };
+        let cmd = restore_catalog(&catalog_with(&[("teselaHistoryRetention", good.clone())]));
+        let restored = parameters(cmd.expect("a good backup"));
+        assert_eq!(restored.values().collect::<Vec<_>>(), vec![&good]);
+        let refused = [
+            ("teselaHistoryRetention", b"garbage".to_vec()),
+            ("teselaHistoryRetention", timed(Document::new().with("seconds", -1_i64))),
+            ("querySettings", Document::new().with("entries", 1).to_bytes().unwrap()),
+            ("fsyncLock", Document::new().with("value", 1_i64).to_bytes().unwrap()),
+            ("someFutureParameter", good.clone()),
+        ];
+        for (name, value) in refused {
+            let e = restore_catalog(&catalog_with(&[
+                ("teselaHistoryRetention", good.clone()),
+                (name, value),
+            ]))
+            .unwrap_err();
+            assert_eq!(e.status, 400, "{name}");
+            assert!(e.message.contains("cluster parameters are refused"), "{name}: {}", e.message);
+        }
+        // A key outside the cluster parameters' prefix.
+        let mut forged = teseladb_meta::command::RestoredSecurity::default();
+        forged.parameters.insert(b"nodeVersions.1".to_vec(), good);
+        let mut e = teseladb_types::Encoder::new();
+        let (catalog, indexes) = empty_catalog();
+        teseladb_meta::command::encode_restore(&mut e, &catalog, &indexes, Some(&forged));
+        let err = restore_catalog(&e.finish()).unwrap_err();
+        assert!(err.message.contains("not a cluster parameter"), "{}", err.message);
     }
 
     #[test]

@@ -395,6 +395,49 @@ pub fn shown_value(name: &str, stored: &BTreeMap<String, Vec<u8>>) -> Option<Doc
     KNOWN.iter().find(|k| k.name == name).map(|k| shown(k, stored))
 }
 
+/// The value a restore sets for cluster parameter `name` from the `stored` bytes a backup
+/// carries (025 lane R47): `name` must be one a backup carries
+/// ([`teseladb_meta::command::RESTORED_PARAMETERS`]) and its value must pass the checks of the
+/// command that sets it, `setClusterParameter` for those it sets (with its time), and
+/// `setQuerySettings` and `setDefaultRWConcern` for their internal parameters. The answer is the
+/// value as that command stores it, so a changed backup file cannot leave a value the nodes'
+/// readers do not expect, such as query settings that are not BSON and make every `find` fail.
+///
+/// # Errors
+///
+/// The parameter's name and why its value is refused.
+pub fn restored_value(name: &str, stored: &[u8]) -> Result<Vec<u8>, String> {
+    if !teseladb_meta::command::RESTORED_PARAMETERS.contains(&name) {
+        return Err(format!("a backup does not carry the cluster parameter '{name}'"));
+    }
+    let doc = RawDoc::from_bytes(stored)
+        .map(Document::from)
+        .map_err(|e| format!("'{name}': its value is not a BSON document ({e:?})"))?;
+    let value = match name {
+        super::query_settings::PARAMETER => super::query_settings::restored(&doc),
+        super::cluster_admin::RW_DEFAULTS => super::cluster_admin::restored(&doc),
+        _ => restored_known(name, &doc),
+    }
+    .map_err(|why| format!("'{name}': {why}"))?;
+    value.to_bytes().map_err(|e| format!("'{name}': {e:?}"))
+}
+
+/// A parameter of [`KNOWN`] as stored: its time, then fields its parser takes.
+fn restored_known(name: &str, stored: &Document) -> Result<Document, String> {
+    let k = known(name).map_err(|e| e.errmsg)?;
+    let time = match stored.get(PARAMETER_TIME) {
+        Some(t @ Value::Timestamp { .. }) => t.clone(),
+        _ => return Err(format!("the value has no {PARAMETER_TIME} timestamp")),
+    };
+    let mut fields = stored.clone();
+    fields.remove(PARAMETER_TIME);
+    if fields.get("_id").is_some() || fields.get(PARAMETER_TIME).is_some() {
+        return Err("the value repeats _id or its time".to_owned());
+    }
+    let parsed = (k.parse)(&fields).map_err(|(_, why)| why)?;
+    Ok(joined(Document::new().with(PARAMETER_TIME, time), parsed))
+}
+
 /// `setClusterParameter`: one parameter, stored with the cluster time of the change.
 pub fn set_cluster_parameter<B: Backend + ?Sized>(
     ctx: &mut Ctx<'_, B>,

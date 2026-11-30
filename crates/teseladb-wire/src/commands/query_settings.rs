@@ -336,6 +336,47 @@ fn merged(old: &Document, new: &Document) -> Document {
     out
 }
 
+/// The value of [`PARAMETER`] a restore sets from the `stored` one a backup carries (025 lane
+/// R47): only `entries`, each with a hash of 64 upper-case hexadecimal digits and settings that
+/// `setQuerySettings` takes, merged as it merges them; written as [`store`] writes them.
+///
+/// # Errors
+///
+/// Why the value is refused.
+pub fn restored(stored: &Document) -> Result<Document, String> {
+    let mut entries = BTreeMap::new();
+    for (k, v) in stored.iter() {
+        let Value::Array(items) = v else {
+            return Err(format!("{k} is not a list of entries"));
+        };
+        if k != ENTRIES {
+            return Err(format!("{k} is not a field of the settings"));
+        }
+        for item in items {
+            let Value::Document(d) = item else {
+                return Err("an entry is not a document".to_owned());
+            };
+            let e = Entry::from_document(d)
+                .ok_or("an entry has no queryShapeHash string or settings document")?;
+            let hash = hash_target(&e.hash).map_err(|x| x.errmsg)?;
+            if hash != e.hash {
+                return Err(format!("the hash {} is not written in upper case", e.hash));
+            }
+            let parsed = parse_settings(&e.settings).map_err(|x| x.errmsg)?;
+            let settings = merged(&Document::new(), &parsed);
+            if settings.is_empty() {
+                return Err(format!("the settings of {hash} are empty or at their defaults"));
+            }
+            let entry = Entry { hash: hash.clone(), settings, ..e };
+            if entries.insert(hash.clone(), entry).is_some() {
+                return Err(format!("the hash {hash} has two entries"));
+            }
+        }
+    }
+    let list: Vec<Value> = entries.values().map(|e| Value::Document(e.to_document(true))).collect();
+    Ok(Document::new().with(ENTRIES, Value::Array(list)))
+}
+
 /// `setQuerySettings`.
 pub fn set_query_settings<B: Backend + ?Sized>(
     ctx: &mut Ctx<'_, B>,

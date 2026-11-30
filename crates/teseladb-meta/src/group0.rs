@@ -915,8 +915,8 @@ impl Group0Sm {
             let version = self.security.version.max(s.security.version) + 1;
             self.security = s.security.clone();
             self.security.version = version;
-            // The backup's cluster parameters over the cluster's own of the same names; those
-            // that describe the cluster itself never come from a backup.
+            // The backup's cluster parameters over the cluster's own of the same names; only
+            // those a backup carries, whatever names the entry holds (025 lane R47).
             for (key, value) in &s.parameters {
                 if crate::command::restorable_parameter(key) {
                     self.settings.insert(key.clone(), value.clone());
