@@ -31,10 +31,11 @@
 use std::ops::ControlFlow;
 
 use teseladb_sqlparse::ast::{
-    AccessExpr, ArrayElemTypeDef, BinaryOperator, CastKind, DataType as SqlType, Expr,
-    FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, JoinOperator, ObjectName,
+    AccessExpr, ArrayElemTypeDef, BinaryOperator, CastKind, DataType as SqlType, Expr, FunctionArg,
+    FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, JoinOperator, ObjectName,
     ObjectNamePart, OrderByKind, Query, Select, SelectItem, SetExpr, Statement, Subscript,
-    TableFactor, TableWithJoins, Value as SqlValue, visit_expressions, visit_expressions_mut,
+    TableFactor, TableWithJoins, Value as SqlValue, Visit, Visitor, visit_expressions,
+    visit_expressions_mut,
 };
 use teseladb_sqlparse::dialect::Dialect;
 use teseladb_sqlparse::parser::Parser;
@@ -47,8 +48,9 @@ const NULL_TEXT: &str = "CAST(NULL AS TEXT)";
 
 /// `statement` with the protocol's own syntax of the introspection in the planner's terms.
 pub fn normalize(statement: &mut Statement) {
+    let reads = CatalogueReads::of(statement);
     let _ = visit_expressions_mut(statement, |expr| {
-        if let Some(rewritten) = rewrite(expr) {
+        if let Some(rewritten) = rewrite(expr, &reads) {
             *expr = rewritten;
             return ControlFlow::<()>::Continue(());
         }
@@ -72,8 +74,67 @@ fn parsed(sql: &str) -> Option<Expr> {
     Parser::new(&Dialect).try_with_sql(sql).ok()?.parse_expr().ok()
 }
 
+/// The tables of the catalogue a statement reads, each with the name its columns are qualified by (its alias, else
+/// the table's name), in lower case. A column of the catalogue is told from a collection's field of the same name
+/// by them: `i.indkey` is `pg_index`'s only when `i` reads `pg_index`.
+struct CatalogueReads(Vec<(String, String)>);
+
+impl CatalogueReads {
+    /// The tables of the catalogue `statement` reads, in any of its queries.
+    fn of(statement: &Statement) -> Self {
+        struct Tables(Vec<(String, String)>);
+        impl Visitor for Tables {
+            type Break = ();
+            fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+                if let TableFactor::Table { name, alias, args: None, .. } = factor
+                    && let Some(table) = names_catalogue_table(name)
+                {
+                    let qualifier = alias.as_ref().map_or_else(
+                        || table.clone(),
+                        |alias| alias.name.value.to_ascii_lowercase(),
+                    );
+                    self.0.push((table, qualifier));
+                }
+                ControlFlow::Continue(())
+            }
+        }
+        let mut tables = Tables(Vec::new());
+        let _ = statement.visit(&mut tables);
+        Self(tables.0)
+    }
+
+    /// Whether the column written `qualifier.name` (or `name` alone) is the column `column` of the catalogue's
+    /// `table` the statement reads: under that table's name or alias, or alone when the statement reads the table.
+    fn is_column(
+        &self,
+        qualifier: Option<&Ident>,
+        name: &Ident,
+        table: &str,
+        column: &str,
+    ) -> bool {
+        name.value.eq_ignore_ascii_case(column)
+            && self.0.iter().any(|(read, as_name)| {
+                read == table
+                    && qualifier
+                        .is_none_or(|qualifier| qualifier.value.eq_ignore_ascii_case(as_name))
+            })
+    }
+
+    /// Whether `expr` (`name` or `qualifier.name`) is the column `column` of the catalogue's `table`.
+    fn is_column_expr(&self, expr: &Expr, table: &str, column: &str) -> bool {
+        match expr {
+            Expr::Identifier(name) => self.is_column(None, name, table, column),
+            Expr::CompoundIdentifier(parts) => match parts.as_slice() {
+                [qualifier, name] => self.is_column(Some(qualifier), name, table, column),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+}
+
 /// The expression `expr` stands for, when it is one of the protocol's own forms.
-fn rewrite(expr: &Expr) -> Option<Expr> {
+fn rewrite(expr: &Expr, reads: &CatalogueReads) -> Option<Expr> {
     match expr {
         Expr::BinaryOp { left, op: BinaryOperator::PGCustomBinaryOperator(parts), right } => {
             let op = match parts.last().map(String::as_str)? {
@@ -115,30 +176,34 @@ fn rewrite(expr: &Expr) -> Option<Expr> {
             }
         }
         Expr::Subquery(query) if reads_an_empty_table(query) => parsed(NULL_TEXT),
-        Expr::CompoundFieldAccess { root, access_chain } if is_index_key(root) => {
-            match access_chain.as_slice() {
-                [AccessExpr::Subscript(Subscript::Index { index })] => {
-                    parsed(&format!("{root}[({index}) + 1]"))
-                }
-                _ => None,
-            }
-        }
+        Expr::CompoundFieldAccess { root, access_chain } => index_key_at(root, access_chain, reads),
         _ => None,
     }
 }
 
-/// Whether `expr` is the column `indkey` of `pg_index`: an `int2vector` of the protocol, whose subscripts count from
-/// 0, kept as a list, whose subscripts count from 1 (the ODBC driver's primary keys read `i.indkey[ia.attnum - 1]`).
-fn is_index_key(expr: &Expr) -> bool {
-    let name = match expr {
-        Expr::Identifier(ident) => &ident.value,
-        Expr::CompoundIdentifier(parts) => match parts.last() {
-            Some(ident) => &ident.value,
-            None => return false,
-        },
-        _ => return false,
+/// A subscript of the column `indkey` of `pg_index` counted from 1: the protocol's `int2vector` counts from 0, and
+/// the node keeps it as a list, which counts from 1 (the ODBC driver's primary keys read `i.indkey[ia.attnum - 1]`).
+/// The parser writes `i.indkey[x]` as the root `i` with the chain `.indkey`, `[x]`, and `indkey[x]` as the root
+/// `indkey` with the chain `[x]`. Only `pg_index`'s column: a collection's field `indkey` keeps its subscripts.
+fn index_key_at(root: &Expr, chain: &[AccessExpr], reads: &CatalogueReads) -> Option<Expr> {
+    let (column, index) = match (root, chain) {
+        (
+            Expr::Identifier(qualifier),
+            [
+                AccessExpr::Dot(Expr::Identifier(name)),
+                AccessExpr::Subscript(Subscript::Index { index }),
+            ],
+        ) if reads.is_column(Some(qualifier), name, "pg_index", "indkey") => {
+            (format!("{qualifier}.{name}"), index)
+        }
+        (Expr::Identifier(name), [AccessExpr::Subscript(Subscript::Index { index })])
+            if reads.is_column(None, name, "pg_index", "indkey") =>
+        {
+            (name.to_string(), index)
+        }
+        _ => return None,
     };
-    name.eq_ignore_ascii_case("indkey")
+    parsed(&format!("{column}[({index}) + 1]"))
 }
 
 /// `user` and `current_catalog`, written without parentheses.
@@ -800,6 +865,41 @@ mod tests {
         // Another list keeps its subscripts.
         let other = "SELECT conkey[1] FROM pg_constraint";
         assert_eq!(normalized(other), written(other));
+    }
+
+    #[test]
+    fn the_odbc_primary_key_listing_reads_the_index_key_from_one() {
+        let odbc = "select ta.attname, ia.attnum, ic.relname, n.nspname, tc.relname from \
+              pg_catalog.pg_attribute ta, pg_catalog.pg_attribute ia, pg_catalog.pg_class tc, \
+              pg_catalog.pg_index i, pg_catalog.pg_namespace n, pg_catalog.pg_class ic where \
+              tc.relname = 'orders' AND n.nspname = 'shop' AND tc.oid = i.indrelid AND \
+              n.oid = tc.relnamespace AND i.indisprimary = 't' AND ia.attrelid = i.indexrelid AND \
+              ta.attrelid = i.indrelid AND ta.attnum = i.indkey[ia.attnum-1] AND (NOT ta.attisdropped) \
+              AND (NOT ia.attisdropped) AND ic.oid = i.indexrelid order by ia.attnum";
+        assert_eq!(
+            normalized(odbc),
+            written(&odbc.replace("i.indkey[ia.attnum-1]", "i.indkey[(ia.attnum - 1) + 1]"))
+        );
+        // Written alone in a statement over `pg_index`.
+        assert_eq!(
+            normalized("SELECT indkey[0] FROM pg_catalog.pg_index"),
+            written("SELECT indkey[(0) + 1] FROM pg_catalog.pg_index")
+        );
+    }
+
+    #[test]
+    fn a_collections_indkey_field_keeps_its_subscripts() {
+        for sql in [
+            // A collection's array field named `indkey`, alone or qualified.
+            "SELECT indkey[1] FROM orders",
+            "SELECT o.indkey[1] FROM orders o",
+            // Qualified by a collection's alias in a statement that also reads `pg_index`.
+            "SELECT o.indkey[1] FROM orders o, pg_catalog.pg_index i",
+            // A slice and two subscripts are not the one subscript the rewrite moves.
+            "SELECT i.indkey[1:2] FROM pg_catalog.pg_index i",
+        ] {
+            assert_eq!(normalized(sql), written(sql), "{sql}");
+        }
     }
 
     #[test]
