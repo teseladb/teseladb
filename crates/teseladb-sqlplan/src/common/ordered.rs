@@ -32,6 +32,13 @@ impl Hasher for Hashed {
     }
 }
 
+/// A value that stands for a key without being one, such as a pair of references for a pair of values: it hashes
+/// as the key does and says whether it is equal to one. A lookup with it copies nothing.
+pub trait Equivalent<K: ?Sized> {
+    /// Whether this value stands for `key`.
+    fn equivalent(&self, key: &K) -> bool;
+}
+
 /// Where the keys of one hash are among the entries: nearly always one place.
 #[derive(Debug, Clone)]
 enum Places {
@@ -113,6 +120,18 @@ impl<K: Hash + Eq, V> IndexMap<K, V> {
         Q: Hash + Eq + ?Sized,
     {
         let is_key = |place: &usize| self.entries[*place].0.borrow() == key;
+        match self.places.get(&self.hasher.hash_one(key))? {
+            Places::One(place) => is_key(place).then_some(*place),
+            Places::Several(places) => places.iter().copied().find(|place| is_key(place)),
+        }
+    }
+
+    /// The place of the key a value stands for, when the map has it.
+    pub fn get_index_of_equivalent<Q>(&self, key: &Q) -> Option<usize>
+    where
+        Q: Hash + Equivalent<K> + ?Sized,
+    {
+        let is_key = |place: &usize| key.equivalent(&self.entries[*place].0);
         match self.places.get(&self.hasher.hash_one(key))? {
             Places::One(place) => is_key(place).then_some(*place),
             Places::Several(places) => places.iter().copied().find(|place| is_key(place)),
@@ -304,6 +323,14 @@ impl<T: Hash + Eq> IndexSet<T> {
         Q: Hash + Eq + ?Sized,
     {
         self.map.contains_key(value)
+    }
+
+    /// Whether the set has the value another stands for.
+    pub fn contains_equivalent<Q>(&self, value: &Q) -> bool
+    where
+        Q: Hash + Equivalent<T> + ?Sized,
+    {
+        self.map.get_index_of_equivalent(value).is_some()
     }
 
     /// Takes a value out. The last value takes its place. False when the set did not have it.

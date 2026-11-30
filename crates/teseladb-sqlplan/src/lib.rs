@@ -11,6 +11,9 @@ pub mod doc;
 pub mod expr;
 pub mod expr_common;
 pub mod function_args;
+/// The rules that rewrite a logical plan: the analyzer, which makes it valid, and the optimizer, which makes it
+/// cheaper without changing what it gives.
+pub mod optimizer;
 pub mod physical_common;
 /// From the syntax tree of a statement to its logical plan.
 pub mod sql;
