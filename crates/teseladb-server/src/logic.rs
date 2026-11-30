@@ -1450,11 +1450,29 @@ impl NodeLogic {
                                 return;
                             }
                         };
+                        // And the users, roles and API keys of that mark, never those of now
+                        // (025 lane R47): refused when their history no longer reaches it.
+                        let users = match at {
+                            None => sm.security.clone(),
+                            Some(at) => match teseladb_meta::security_log::security_at(
+                                &sm.security,
+                                &sm.security_log,
+                                at,
+                            ) {
+                                Ok(s) => s,
+                                Err(_) => {
+                                    let refused =
+                                        teseladb_meta::group0::Group0Error::SecurityConflict;
+                                    let _ = reply.send(CatalogAnswer::Refused(refused));
+                                    return;
+                                }
+                            },
+                        };
                         let mut e = teseladb_types::Encoder::new();
                         // The tenants and the security state go with the catalog (007 FR-037).
                         let security = teseladb_meta::command::RestoredSecurity {
                             tenants: (*sm.tenants).clone(),
-                            security: sm.security.clone(),
+                            security: users,
                             // The archive keys in their shared form (025 FR-066, FR-068).
                             archive_keys: sm.archive_keys.shared_only(),
                             // The cluster parameters (decision of 30-11-2026).

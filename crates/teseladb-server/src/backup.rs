@@ -57,6 +57,12 @@ pub const ARCHIVE_NOTE_TEXT: &str = "the archive's objects stay in the cold tier
 pub const CATALOG_BELOW_HISTORY: &str = "the catalog's history of changes no longer reaches \
      that mark: take the backup at a later mark";
 
+/// What a backup at a mark says when the history of the users, roles and API keys no longer
+/// reaches it (025 lane R47): the backup would carry the users of now with the data of then.
+pub const SECURITY_BELOW_HISTORY: &str = "the history of the users, roles and API keys no longer \
+     reaches that mark (it was dropped, or a restore replaced them after it): take the backup at \
+     a later mark";
+
 /// What a refused restore of a backup with archive rules or manifests says: Group 0 takes it
 /// only when every node has `--archive-url` (025 FR-060, FR-068).
 pub const RESTORE_NEEDS_ARCHIVE_URL: &str = "the backup has archive rules or manifests, and a \
@@ -401,6 +407,11 @@ pub fn run_op(a: &NodeAdmin, op: Op, caller: Option<&teseladb_auth::users::UserN
             // A backup at a given mark takes the catalog of that mark; one of now, the current.
             let catalog = match a.ask(0, |tx| NodeMsg::Catalog(CatalogReq::Dump(at), tx)) {
                 Some(CatalogAnswer::Dump(d)) => d,
+                Some(CatalogAnswer::Refused(
+                    teseladb_meta::group0::Group0Error::SecurityConflict,
+                )) => {
+                    return Err(AdminError::bad(SECURITY_BELOW_HISTORY));
+                }
                 Some(CatalogAnswer::Refused(_)) => {
                     return Err(AdminError::bad(CATALOG_BELOW_HISTORY));
                 }
