@@ -127,3 +127,22 @@ fn a_namespace_needs_both_its_parts() {
         assert_eq!(Target::namespace(bad), None, "{bad}");
     }
 }
+
+/// 025 lane R47: the administration port asks `clusterAdmin`'s privileges with `backup`'s for a
+/// backup and `restore`'s for a restore; `root` holds all three, as on the reference server, so a
+/// root certificate backs up and restores, while `clusterAdmin` alone reaches neither.
+#[test]
+fn root_holds_every_privilege_of_backup_restore_and_cluster_admin() {
+    use teseladb_auth::privileges::builtin;
+    use teseladb_auth::users::RoleName;
+    let of = |role: &str| builtin(&RoleName::new(role, "admin")).expect(role);
+    let root = of("root");
+    for role in ["backup", "restore", "clusterAdmin"] {
+        let needed = of(role);
+        assert!(!needed.is_empty(), "{role}");
+        assert!(holds_all(&root, &needed), "root lacks some privilege of {role}");
+    }
+    let cluster_admin = of("clusterAdmin");
+    assert!(!holds_all(&cluster_admin, &of("backup")));
+    assert!(!holds_all(&cluster_admin, &of("restore")));
+}
