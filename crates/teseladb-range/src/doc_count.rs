@@ -210,6 +210,13 @@ impl Counts {
     /// binary before the intents reads none of these (it takes them for counts not kept yet, and
     /// estimates them).
     pub fn encode(&self) -> Vec<u8> {
+        self.encode_as(true)
+    }
+
+    /// [`Counts::encode`], with the intents not resolved yet or without them: the layout of 0.2.2,
+    /// which ends after the bytes and which [`Counts::decode`] reads back as estimated counts
+    /// (025 FR-056).
+    pub fn encode_as(&self, intents: bool) -> Vec<u8> {
         let mut out = Vec::with_capacity(32 + self.docs.len() * 16 + self.sizes.len() * 24);
         out.extend_from_slice(&self.dirty_at.to_be_bytes());
         out.extend_from_slice(&(self.docs.len() as u64).to_be_bytes());
@@ -226,7 +233,9 @@ impl Counts {
             out.extend_from_slice(&bytes.to_be_bytes());
             out.extend_from_slice(&keys.to_be_bytes());
         }
-        out.extend_from_slice(&self.intents.to_be_bytes());
+        if intents {
+            out.extend_from_slice(&self.intents.to_be_bytes());
+        }
         out
     }
 
