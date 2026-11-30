@@ -647,7 +647,13 @@ pub fn parse_param(
                 _ => return Err(bad("jsonb")),
             },
             oid::JSON => Value::Json(utf8(bytes)?.to_owned()),
-            oid::TEXT | oid::VARCHAR | oid::UNSPECIFIED => Value::Utf8(utf8(bytes)?.to_owned()),
+            oid::TEXT | oid::VARCHAR | oid::UNSPECIFIED | oid::NAME | oid::BPCHAR => {
+                Value::Utf8(utf8(bytes)?.to_owned())
+            }
+            // The catalogue's identifiers, which the drivers' metadata queries bind.
+            oid::OID => Value::Int64(i64::from(u32::from_be_bytes(fixed(bytes, "oid")?))),
+            // Sixteen bytes, given to the statement as the protocol's text of a UUID.
+            oid::UUID => Value::Utf8(uuid_text(&fixed::<16>(bytes, "uuid")?)),
             _ => return Err(bad("an unknown type")),
         });
     }
@@ -658,7 +664,7 @@ pub fn parse_param(
             "f" | "false" | "no" | "off" | "0" => Value::Bool(false),
             _ => return Err(bad("bool")),
         },
-        oid::INT2 | oid::INT4 | oid::INT8 => {
+        oid::INT2 | oid::INT4 | oid::INT8 | oid::OID => {
             Value::Int64(text.trim().parse().map_err(|_| bad("int8"))?)
         }
         oid::FLOAT4 | oid::FLOAT8 => Value::Float64(match text.trim() {
@@ -681,10 +687,25 @@ pub fn parse_param(
         }
         oid::BYTEA => Value::Binary(bytea_from_text(text).ok_or_else(|| bad("bytea"))?),
         oid::JSON | oid::JSONB => Value::Json(text.to_owned()),
-        // An interval in text is converted by the statement, as an untyped text is.
-        oid::TEXT | oid::VARCHAR | oid::UNSPECIFIED | oid::INTERVAL => Value::Utf8(text.to_owned()),
-        _ => return Err(bad("an unknown type")),
+        // Any other type in text (interval, uuid, time, name, char, an array) is converted by the statement, as an
+        // untyped text is: the protocol's own text of each is what the client wrote.
+        _ => Value::Utf8(text.to_owned()),
     })
+}
+
+/// The protocol's text of a UUID: 8-4-4-4-12 lower-case hexadecimal digits.
+fn uuid_text(bytes: &[u8; 16]) -> String {
+    let mut out = String::with_capacity(36);
+    for (i, chunk) in [&bytes[..4], &bytes[4..6], &bytes[6..8], &bytes[8..10], &bytes[10..]]
+        .into_iter()
+        .enumerate()
+    {
+        if i > 0 {
+            out.push('-');
+        }
+        hex(chunk, &mut out);
+    }
+    out
 }
 
 fn bytea_from_text(text: &str) -> Option<Vec<u8>> {

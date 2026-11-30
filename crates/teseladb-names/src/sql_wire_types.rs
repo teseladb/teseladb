@@ -42,6 +42,10 @@ pub mod oid {
     pub const TIMESTAMP: u32 = 1114;
     /// `timestamptz`.
     pub const TIMESTAMPTZ: u32 = 1184;
+    /// `bpchar`, the blank-padded `char(n)`: read as text in parameters.
+    pub const BPCHAR: u32 = 1042;
+    /// `uuid`: read in parameters as its text.
+    pub const UUID: u32 = 2950;
     /// `interval`.
     pub const INTERVAL: u32 = 1186;
     /// The array of `interval`.

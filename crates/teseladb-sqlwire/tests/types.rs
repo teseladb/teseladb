@@ -232,6 +232,38 @@ fn a_parameter_that_does_not_read_as_its_type_is_an_error_with_its_sqlstate() {
 }
 
 #[test]
+fn parameters_of_the_types_drivers_bind_beyond_the_contracts_are_taken() {
+    // The catalogue's identifiers, in both formats, as the drivers' metadata queries bind them.
+    assert_eq!(
+        parse_param(Some(&1259u32.to_be_bytes()), oid::OID, FORMAT_BINARY, UTC).unwrap(),
+        Value::Int64(1259)
+    );
+    assert_eq!(parse_param(Some(b"1259"), oid::OID, FORMAT_TEXT, UTC).unwrap(), Value::Int64(1259));
+    // A UUID in binary goes to the statement as its text.
+    let uuid: Vec<u8> = (0u8..16).collect();
+    assert_eq!(
+        parse_param(Some(&uuid), oid::UUID, FORMAT_BINARY, UTC).unwrap(),
+        Value::Utf8("00010203-0405-0607-0809-0a0b0c0d0e0f".into())
+    );
+    for type_oid in [oid::NAME, oid::BPCHAR] {
+        assert_eq!(
+            parse_param(Some(b"orders"), type_oid, FORMAT_BINARY, UTC).unwrap(),
+            Value::Utf8("orders".into())
+        );
+    }
+    // In text, a type the node does not read itself is the client's text, which the statement converts.
+    for type_oid in [oid::UUID, 1083, oid::INT8_ARRAY, 4242] {
+        assert_eq!(
+            parse_param(Some(b"{1,2}"), type_oid, FORMAT_TEXT, UTC).unwrap(),
+            Value::Utf8("{1,2}".into()),
+            "{type_oid}"
+        );
+    }
+    // In binary an unknown type still cannot be read.
+    assert_eq!(parse_param(Some(&[1]), 4242, FORMAT_BINARY, UTC).unwrap_err().code, "22023");
+}
+
+#[test]
 fn intervals_are_announced_and_written_as_the_protocol_writes_them() {
     let ty = ColumnType::Interval;
     assert_eq!((ty.oid(), ty.size()), (1186, 16));
