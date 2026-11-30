@@ -63,9 +63,6 @@ pub struct AggregateSpec {
     pub aggregates: Vec<Rc<AggregateFunctionExpr>>,
     /// The condition of each aggregate, its `FILTER (WHERE ...)`.
     pub filters: Vec<Option<Rc<dyn PhysicalExpr>>>,
-    /// The grouping sets, if the keys are `GROUPING SETS`, `ROLLUP` or `CUBE`: for each set, whether each key is
-    /// left out of it. The aggregation then gives one more column, the number of the set (`__grouping_id`).
-    pub grouping_sets: Option<Vec<Vec<bool>>>,
     /// The schema of its input.
     pub input_schema: SchemaRef,
 }
@@ -106,8 +103,10 @@ pub struct UnnestSpec {
     pub lists: Vec<(usize, usize)>,
     /// The struct columns it unnests into their fields.
     pub structs: Vec<usize>,
-    /// Whether a null or empty list keeps its row with a null.
+    /// Whether a null list keeps its row, with a null.
     pub preserve_nulls: bool,
+    /// Whether an empty list keeps its row, with a null.
+    pub expand_empty: bool,
     /// The schema it gives.
     pub schema: SchemaRef,
 }
@@ -136,6 +135,18 @@ pub enum OperatorSpec {
     },
     /// An aggregation by hash.
     Aggregate(AggregateSpec),
+    /// Each row once per grouping set, with the keys of the set and its number (`GROUPING SETS`, `ROLLUP`,
+    /// `CUBE`), for the aggregation above it.
+    Expand {
+        /// The keys of the grouping and the names of their columns.
+        keys: Vec<(Rc<dyn PhysicalExpr>, String)>,
+        /// For each set, whether each key is left out of it.
+        sets: Vec<Vec<bool>>,
+        /// The type of the number of the set.
+        id_type: DataType,
+        /// The name of the column of the number of the set.
+        id_name: String,
+    },
     /// A sort, of the whole input or of its first `fetch` rows.
     Sort {
         /// The keys.
@@ -200,6 +211,7 @@ impl OperatorSpec {
                 AggregateMode::Final => "FinalAggregate",
                 AggregateMode::Single => "Aggregate",
             },
+            Self::Expand { .. } => "Expand",
             Self::Sort { .. } => "Sort",
             Self::SortedMerge { .. } => "SortedMerge",
             Self::Limit { .. } => "Limit",
@@ -250,12 +262,14 @@ impl fmt::Display for OperatorSpec {
             Self::Aggregate(spec) => {
                 let keys = list(&spec.group_by, |(_, alias)| alias.clone());
                 let aggregates = list(&spec.aggregates, |aggregate| aggregate.name().to_owned());
-                if spec.grouping_sets.is_some() {
-                    write!(f, "{name}(grouping sets [{keys}]: {aggregates})")
-                } else {
-                    write!(f, "{name}([{keys}]: {aggregates})")
-                }
+                write!(f, "{name}([{keys}]: {aggregates})")
             }
+            Self::Expand { keys, sets, .. } => write!(
+                f,
+                "{name}([{}] in {} sets)",
+                list(keys, |(_, alias)| alias.clone()),
+                sets.len()
+            ),
             Self::Sort { exprs, fetch: Some(fetch) } => {
                 write!(f, "{name}({} limit {fetch})", sort_text(exprs))
             }

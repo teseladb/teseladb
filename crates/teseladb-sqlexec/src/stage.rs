@@ -190,7 +190,6 @@ fn split_aggregate(spec: &AggregateSpec) -> Result<(AggregateSpec, AggregateSpec
         group_by,
         aggregates: spec.aggregates.clone(),
         filters: vec![None; spec.aggregates.len()],
-        grouping_sets: None,
         input_schema: states,
     };
     Ok((partial, last))
@@ -277,18 +276,14 @@ impl Cutter<'_> {
             }
             OperatorSpec::Filter { .. }
             | OperatorSpec::Projection { .. }
-            | OperatorSpec::Unnest(_) => {
+            | OperatorSpec::Unnest(_)
+            | OperatorSpec::Expand { .. } => {
                 let part = self.input(plan, 0)?;
                 self.push(part.stage, op);
                 Part { schema, ..part }
             }
             OperatorSpec::Aggregate(spec) => {
                 let part = self.input(plan, 0)?;
-                if spec.grouping_sets.is_some() {
-                    // The grouping sets run whole at the coordinator (see the notes of T112).
-                    let stage = self.gathered(part.stage, op);
-                    return Ok(Part { stage, schema });
-                }
                 let (partial, last) = split_aggregate(spec)?;
                 if spec.group_by.is_empty() {
                     if self.is_coordinator(part.stage) {

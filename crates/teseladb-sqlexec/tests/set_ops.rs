@@ -8,12 +8,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use sql::{Catalogue, sorted, tables, text_rows};
 
 #[test]
-fn union_intersect_and_except_with_and_without_all() {
+fn union_intersect_and_except_compare_nulls_as_equal() {
     let catalogue = Catalogue::operators();
     let a = "SELECT x FROM (VALUES (1), (1), (2), (NULL), (NULL)) AS a(x)";
     let b = "SELECT y FROM (VALUES (1), (3), (NULL)) AS b(y)";
     assert_eq!(sorted(catalogue.rows(&format!("{a} UNION {b}"))), vec!["1", "2", "3", "NULL"]);
-    assert_eq!(catalogue.rows(&format!("SELECT count(*) FROM ({a} UNION ALL {b}) AS u")), vec!["8"]);
+    assert_eq!(
+        catalogue.rows(&format!("SELECT count(*) FROM ({a} UNION ALL {b}) AS u")),
+        vec!["8"]
+    );
     assert_eq!(sorted(catalogue.rows(&format!("{a} INTERSECT {b}"))), vec!["1", "NULL"]);
     assert_eq!(catalogue.rows(&format!("{a} EXCEPT {b}")), vec!["2"]);
 }
@@ -30,7 +33,9 @@ fn distinct_ctes_and_subqueries_in_from_give_the_rows_of_the_oracle() {
     assert_eq!(catalogue.rows(sql), vec![big.to_string()]);
 }
 
-fn amounts_by(key: impl Fn(&tables::Event) -> (Option<&'static str>, Option<&'static str>)) -> BTreeMap<(Option<&'static str>, Option<&'static str>), i64> {
+fn amounts_by(
+    key: impl Fn(&tables::Event) -> (Option<&'static str>, Option<&'static str>),
+) -> BTreeMap<(Option<&'static str>, Option<&'static str>), i64> {
     let mut groups = BTreeMap::new();
     for e in tables::events() {
         *groups.entry(key(&e)).or_insert(0) += e.qty;
@@ -57,7 +62,8 @@ fn grouping_sets_rollup_and_cube_give_one_row_per_group_of_each_set() {
         }
         sorted(out)
     };
-    let sets = "SELECT country, device, sum(qty) FROM events GROUP BY GROUPING SETS ((country), (device))";
+    let sets =
+        "SELECT country, device, sum(qty) FROM events GROUP BY GROUPING SETS ((country), (device))";
     assert_eq!(sorted(catalogue.rows(sets)), union(&[&by_country, &by_device]));
     let rollup = "SELECT country, device, sum(qty) FROM events GROUP BY ROLLUP (country, device)";
     assert_eq!(sorted(catalogue.rows(rollup)), union(&[&both, &by_country, &all]));
@@ -77,6 +83,10 @@ fn unnest_gives_a_row_per_element_and_keeps_the_other_columns() {
     assert_eq!(catalogue.rows("SELECT unnest([1, 2, 3])"), vec!["1", "2", "3"]);
     let sql = "SELECT k, unnest(l) FROM (VALUES (1, [10, 20]), (2, []), (3, [30])) AS t(k, l)";
     assert_eq!(catalogue.rows(sql), vec!["1|10", "1|20", "3|30"]);
+    let lists = "SELECT k, unnest(a), unnest(b) FROM (VALUES (1, [1, 2], [7]), (2, NULL, [8, 9])) AS t(k, a, b)";
+    assert_eq!(catalogue.rows(lists), vec!["1|1|7", "1|2|NULL", "2|NULL|8", "2|NULL|9"]);
+    let fields = "SELECT unnest(named_struct('a', 1, 'b', 'x'))";
+    assert_eq!(catalogue.rows(fields), vec!["1|x"]);
     let lists = "SELECT count(*), sum(v) FROM (SELECT unnest(make_array(_id, _id + 1)) AS v FROM users) AS u";
     let users = tables::users();
     let sum: i64 = users.iter().map(|u| 2 * u.id + 1).sum();

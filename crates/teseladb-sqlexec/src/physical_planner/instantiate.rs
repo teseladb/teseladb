@@ -7,6 +7,7 @@ use teseladb_sqlplan::common::{Result, SqlError};
 use super::{OperatorSpec, PhysicalPlan, ScanSpec};
 use crate::aggregate::HashAggregate;
 use crate::driver::Node;
+use crate::expand::Expand;
 use crate::filter::Filter;
 use crate::join::{HashJoin, NestedLoopJoin, choose_build_side};
 use crate::limit::Limit;
@@ -18,6 +19,7 @@ use crate::source::BatchSource;
 use crate::subquery::ScalarSubqueries;
 use crate::topk::TopK;
 use crate::union::Union;
+use crate::unnest::Unnest;
 use crate::window::WindowOperator;
 
 /// The most rows a sort with a limit keeps in the heap of the top-k; past them it is the external sort with a limit,
@@ -60,22 +62,22 @@ impl PhysicalPlan {
             OperatorSpec::Projection { exprs } => {
                 Box::new(Projection::try_new(exprs.clone(), &input(0)?.schema)?)
             }
-            OperatorSpec::Aggregate(spec) => {
-                if spec.grouping_sets.is_some() {
-                    return Err(SqlError::NotImplemented(
-                        "the aggregation by grouping sets has no operator yet".into(),
-                    ));
-                }
-                Box::new(
-                    HashAggregate::try_new(
-                        spec.mode,
-                        spec.group_by.clone(),
-                        spec.aggregates.clone(),
-                        Rc::clone(&spec.input_schema),
-                    )?
-                    .with_filters(spec.filters.clone()),
-                )
-            }
+            OperatorSpec::Expand { keys, sets, id_type, id_name } => Box::new(Expand::try_new(
+                keys.clone(),
+                sets.clone(),
+                id_type.clone(),
+                id_name,
+                &input(0)?.schema,
+            )?),
+            OperatorSpec::Aggregate(spec) => Box::new(
+                HashAggregate::try_new(
+                    spec.mode,
+                    spec.group_by.clone(),
+                    spec.aggregates.clone(),
+                    Rc::clone(&spec.input_schema),
+                )?
+                .with_filters(spec.filters.clone()),
+            ),
             OperatorSpec::Sort { exprs, fetch } => {
                 let schema = Rc::clone(&input(0)?.schema);
                 match fetch {
@@ -128,8 +130,19 @@ impl PhysicalPlan {
                 spec.partition_by.clone(),
                 Rc::clone(&input(0)?.schema),
             )?),
-            OperatorSpec::Unnest(_) => {
-                return Err(SqlError::NotImplemented("UNNEST has no operator yet".into()));
+            OperatorSpec::Unnest(spec) => {
+                if spec.lists.iter().any(|&(_, depth)| depth != 1) {
+                    return Err(SqlError::NotImplemented(
+                        "UNNEST of more than one level of lists".into(),
+                    ));
+                }
+                Box::new(Unnest::new(
+                    spec.lists.iter().map(|&(column, _)| column).collect(),
+                    spec.structs.clone(),
+                    spec.preserve_nulls,
+                    spec.expand_empty,
+                    Rc::clone(&spec.schema),
+                ))
             }
             OperatorSpec::Gather | OperatorSpec::Repartition | OperatorSpec::Deliver => {
                 return Err(SqlError::Internal(format!(

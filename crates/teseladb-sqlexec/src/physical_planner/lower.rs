@@ -551,11 +551,37 @@ impl Lowering<'_> {
             }
             exprs => (exprs.to_vec(), None),
         };
-        let group_by = keys
+        let mut group_by = keys
             .iter()
             .zip(out.fields())
             .map(|(expr, field)| Ok((self.expr(expr, in_df, ctx)?, field.name().clone())))
             .collect::<Result<Vec<_>>>()?;
+        let mut input = input;
+        if let Some(sets) = grouping_sets {
+            // The rows go out once per set with its keys and its number, and the aggregation groups by those.
+            let width = input.schema.fields().len();
+            let id = out.field(group_by.len());
+            let op = OperatorSpec::Expand {
+                keys: group_by.clone(),
+                sets,
+                id_type: id.data_type().clone(),
+                id_name: id.name().clone(),
+            };
+            let mut fields: Vec<FieldRef> = input.schema.fields().iter().cloned().collect();
+            for field in expr_fields(&group_by, &input.schema)? {
+                fields.push(Rc::new(Field::new(field.name(), field.data_type().clone(), true)));
+            }
+            fields.push(Rc::new(Field::new(id.name(), id.data_type().clone(), false)));
+            let rows = input.rows;
+            input = node(op, vec![input], Rc::new(Schema::new(fields)), rows);
+            group_by = (0..=group_by.len())
+                .map(|key| {
+                    let name = input.schema.field(width + key).name().clone();
+                    let expr: Rc<dyn PhysicalExpr> = Rc::new(Column::new(&name, width + key));
+                    (expr, name)
+                })
+                .collect();
+        }
         let mut aggregates = Vec::with_capacity(aggregate.aggr_expr.len());
         let mut filters = Vec::with_capacity(aggregate.aggr_expr.len());
         for expr in &aggregate.aggr_expr {
@@ -566,14 +592,6 @@ impl Lowering<'_> {
             filters.push(lowered.filter);
         }
         let mut fields = expr_fields(&group_by, &input.schema)?;
-        if grouping_sets.is_some() {
-            // The keys left out of a set are nulls in its rows, and the number of the set is a column.
-            fields = fields
-                .into_iter()
-                .map(|field| Rc::new(Field::new(field.name(), field.data_type().clone(), true)))
-                .collect();
-            fields.push(Rc::clone(out.field(group_by.len())));
-        }
         fields.extend(aggregates.iter().map(|aggregate| aggregate.field()));
         let rows = if group_by.is_empty() { 1 } else { input.rows };
         let spec = AggregateSpec {
@@ -581,7 +599,6 @@ impl Lowering<'_> {
             group_by,
             aggregates,
             filters,
-            grouping_sets,
             input_schema: Rc::clone(&input.schema),
         };
         Ok(node(OperatorSpec::Aggregate(spec), vec![input], Rc::new(Schema::new(fields)), rows))
@@ -753,7 +770,8 @@ impl Lowering<'_> {
                 .map(|(index, list)| (*index, list.depth))
                 .collect(),
             structs: unnest.struct_type_columns.clone(),
-            preserve_nulls: unnest.options.null_handling == NullHandling::Preserve,
+            preserve_nulls: unnest.options.null_handling != NullHandling::Drop,
+            expand_empty: unnest.options.null_handling == NullHandling::PreserveAndExpandEmpty,
             schema: Rc::clone(&schema),
         };
         let rows = input.rows;
