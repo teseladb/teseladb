@@ -465,14 +465,9 @@ impl Executor for NodeExecutor {
         decode_response(&answer).ok()
     }
 
-    fn sql_batches(
-        &mut self,
-        db: &str,
-        command: teseladb_bson::Document,
-    ) -> Result<teseladb_rest::sql::SqlBatches, teseladb_wire::error::CommandError> {
-        // The statement's own batches, from its cursor asked for Arrow (025 FR-074, T228).
-        self.sql_arrow_batches(db, command)
-    }
+    // `sql_batches` keeps the trait's default: the node answers the Arrow stream of `POST /v1/sql` only through
+    // `crate::sql::http::open`, which streams the statement's batches as they come; nothing of the node reaches the
+    // whole answer of `teseladb_rest::api::sql_arrow`, which would hold every batch in memory.
 }
 
 /// Namespace `ns` of a cursor as the user who opened it names it: the node keeps a tenant's databases qualified by the

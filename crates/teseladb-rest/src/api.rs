@@ -335,8 +335,12 @@ fn read_body(req: &Request, takes_body: bool) -> Result<Document, MediaError> {
 }
 
 /// Adds the `Timestamp` of header value `h` (canonical Extended JSON) to `command` as
-/// `readConcern.afterClusterTime`.
-fn after_cluster_time(command: &mut Document, h: &str) -> Result<(), CommandError> {
+/// `readConcern.afterClusterTime`: also what the node's own Arrow stream of `POST /v1/sql` applies.
+///
+/// # Errors
+///
+/// `BadValue` for a value that is not a `Timestamp` or a `readConcern` that is not a document.
+pub fn after_cluster_time(command: &mut Document, h: &str) -> Result<(), CommandError> {
     let bad = || {
         CommandError::new(
             BAD_VALUE,
@@ -395,8 +399,9 @@ fn cursor_route<E: Executor + ?Sized>(
     answer(reply, &shape, format, batch)
 }
 
-/// `operationTime` of `reply` in canonical Extended JSON.
-fn operation_time(reply: &Document) -> Option<String> {
+/// `operationTime` of `reply` in canonical Extended JSON: the value of `TeselaDB-Operation-Time`.
+#[must_use]
+pub fn operation_time(reply: &Document) -> Option<String> {
     let ts @ Value::Timestamp { .. } = reply.get("operationTime")? else { return None };
     let d = Document::new().with("t", ts.clone());
     let bytes = d.to_bytes().ok()?;
