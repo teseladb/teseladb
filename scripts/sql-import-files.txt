@@ -345,6 +345,8 @@ brought	crates/teseladb-sqlexec/src/physical_expr/expressions/in_list/static_fil
 brought	crates/teseladb-sqlexec/src/physical_expr/expressions/in_list/strategy.rs
 brought	crates/teseladb-sqlexec/src/physical_expr/expressions/is_not_null.rs
 brought	crates/teseladb-sqlexec/src/physical_expr/expressions/is_null.rs
+brought	crates/teseladb-sqlexec/src/physical_expr/expressions/lambda.rs
+brought	crates/teseladb-sqlexec/src/physical_expr/expressions/lambda_variable.rs
 brought	crates/teseladb-sqlexec/src/physical_expr/expressions/like.rs
 brought	crates/teseladb-sqlexec/src/physical_expr/expressions/mod.rs
 brought	crates/teseladb-sqlexec/src/physical_expr/expressions/negative.rs
@@ -353,6 +355,7 @@ brought	crates/teseladb-sqlexec/src/physical_expr/expressions/not.rs
 brought	crates/teseladb-sqlexec/src/physical_expr/expressions/similar_to_pattern.rs
 brought	crates/teseladb-sqlexec/src/physical_expr/expressions/try_cast.rs
 brought	crates/teseladb-sqlexec/src/physical_expr/expressions/unknown_column.rs
+brought	crates/teseladb-sqlexec/src/physical_expr/higher_order_function.rs
 brought	crates/teseladb-sqlexec/src/physical_expr/intervals/cp_solver.rs
 brought	crates/teseladb-sqlexec/src/physical_expr/intervals/mod.rs
 brought	crates/teseladb-sqlexec/src/physical_expr/intervals/test_utils.rs
@@ -515,14 +518,18 @@ brought	crates/teseladb-sqlfn/src/scalar/math/signum.rs
 brought	crates/teseladb-sqlfn/src/scalar/math/trunc.rs
 brought	crates/teseladb-sqlfn/src/scalar/mod.rs
 brought	crates/teseladb-sqlfn/src/scalar/nested/array_add.rs
+brought	crates/teseladb-sqlfn/src/scalar/nested/array_any_match.rs
 brought	crates/teseladb-sqlfn/src/scalar/nested/array_avg.rs
 brought	crates/teseladb-sqlfn/src/scalar/nested/array_compact.rs
+brought	crates/teseladb-sqlfn/src/scalar/nested/array_filter.rs
+brought	crates/teseladb-sqlfn/src/scalar/nested/array_first.rs
 brought	crates/teseladb-sqlfn/src/scalar/nested/array_has.rs
 brought	crates/teseladb-sqlfn/src/scalar/nested/array_normalize.rs
 brought	crates/teseladb-sqlfn/src/scalar/nested/array_product.rs
 brought	crates/teseladb-sqlfn/src/scalar/nested/array_scale.rs
 brought	crates/teseladb-sqlfn/src/scalar/nested/array_subtract.rs
 brought	crates/teseladb-sqlfn/src/scalar/nested/array_sum.rs
+brought	crates/teseladb-sqlfn/src/scalar/nested/array_transform.rs
 brought	crates/teseladb-sqlfn/src/scalar/nested/arrays_zip.rs
 brought	crates/teseladb-sqlfn/src/scalar/nested/cardinality.rs
 brought	crates/teseladb-sqlfn/src/scalar/nested/concat.rs
@@ -535,8 +542,10 @@ brought	crates/teseladb-sqlfn/src/scalar/nested/expr_ext.rs
 brought	crates/teseladb-sqlfn/src/scalar/nested/extract.rs
 brought	crates/teseladb-sqlfn/src/scalar/nested/flatten.rs
 brought	crates/teseladb-sqlfn/src/scalar/nested/inner_product.rs
+brought	crates/teseladb-sqlfn/src/scalar/nested/lambda_utils.rs
 brought	crates/teseladb-sqlfn/src/scalar/nested/length.rs
 brought	crates/teseladb-sqlfn/src/scalar/nested/macros.rs
+brought	crates/teseladb-sqlfn/src/scalar/nested/macros_lambda.rs
 brought	crates/teseladb-sqlfn/src/scalar/nested/make_array.rs
 brought	crates/teseladb-sqlfn/src/scalar/nested/map.rs
 brought	crates/teseladb-sqlfn/src/scalar/nested/map_entries.rs
@@ -695,6 +704,7 @@ brought	crates/teseladb-sqlplan/src/expr/expr_rewriter/mod.rs
 brought	crates/teseladb-sqlplan/src/expr/expr_rewriter/order_by.rs
 brought	crates/teseladb-sqlplan/src/expr/expr_schema.rs
 brought	crates/teseladb-sqlplan/src/expr/function.rs
+brought	crates/teseladb-sqlplan/src/expr/higher_order_function.rs
 brought	crates/teseladb-sqlplan/src/expr/literal.rs
 brought	crates/teseladb-sqlplan/src/expr/logical_plan/builder.rs
 brought	crates/teseladb-sqlplan/src/expr/logical_plan/display.rs

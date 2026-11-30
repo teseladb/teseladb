@@ -8,12 +8,15 @@ use crate::common::error::{
     _not_impl_err as not_impl_err, _plan_err as plan_err, _plan_error as plan_error,
 };
 use crate::common::{Column, ExprSchema, Result, ScalarValue, Spans, SqlError, TableReference};
-use crate::expr::expr::FieldMetadata;
+use crate::expr::ValueOrLambda;
 use crate::expr::expr::{
     AggregateFunction, AggregateFunctionParams, Alias, BinaryExpr, Cast, InList, InSubquery,
-    Placeholder, ScalarFunction, TryCast, Unnest, WindowFunction, WindowFunctionParams,
+    Lambda, Placeholder, ScalarFunction, TryCast, Unnest, WindowFunction, WindowFunctionParams,
     in_subquery_tuple_values,
 };
+use crate::expr::expr::{FieldMetadata, LambdaVariable};
+use crate::expr::higher_order_function::HigherOrderReturnFieldArgs;
+use crate::expr::type_coercion::functions::value_fields_with_higher_order_udf_and_lambdas;
 use crate::expr::type_coercion::functions::{UDFCoercionExt, fields_with_udf};
 use crate::expr::type_coercion::other::get_coerce_type_for_case_expression;
 use crate::expr::udf::ReturnFieldArgs;
@@ -250,6 +253,14 @@ impl ExprSchemable for Expr {
                 // Grouping sets do not really have a type and do not appear in projections
                 Ok(DataType::Null)
             }
+            Expr::HigherOrderFunction(_func) => Ok(self.to_field(schema)?.1.data_type().clone()),
+            Expr::Lambda(_lambda) => Ok(DataType::Null),
+            Expr::LambdaVariable(LambdaVariable { field, .. }) => match field {
+                Some(f) => Ok(f.data_type().clone()),
+                // If the lambda variable's field hasn't been specified, treat it as
+                // null (unspecified lambda variables generate an error during planning)
+                None => Ok(DataType::Null),
+            },
         }
     }
 
@@ -422,6 +433,14 @@ impl ExprSchemable for Expr {
                 // in projections
                 Ok(true)
             }
+            Expr::HigherOrderFunction(_func) => Ok(self.to_field(input_schema)?.1.is_nullable()),
+            Expr::Lambda(_lambda) => Ok(true),
+            Expr::LambdaVariable(LambdaVariable { field, .. }) => match field {
+                Some(f) => Ok(f.is_nullable()),
+                // If the lambda variable's field hasn't been specified, treat it as
+                // null (unspecified lambda variables generate an error during planning)
+                None => Ok(true),
+            },
         }
     }
 
@@ -607,6 +626,9 @@ impl ExprSchemable for Expr {
             Expr::TryCast(TryCast { expr, field }) => {
                 expr.to_field(schema).map(|(_table_ref, src)| cast_output_field(&src, field, true))
             }
+            Expr::LambdaVariable(LambdaVariable { field: Some(field), .. }) => {
+                Ok(Rc::clone(field).renamed(&schema_name))
+            }
             Expr::Unnest(Unnest { expr, .. }) => {
                 let nullable = self.nullable(schema)?;
                 match expr.get_type(schema)? {
@@ -630,11 +652,51 @@ impl ExprSchemable for Expr {
             | Expr::SetComparison(_)
             | Expr::Wildcard { .. }
             | Expr::GroupingSet(_)
-            | Expr::Placeholder(_) => Ok(Rc::new(Field::new(
+            | Expr::Placeholder(_)
+            | Expr::Lambda(_)
+            | Expr::LambdaVariable(_) => Ok(Rc::new(Field::new(
                 &schema_name,
                 self.get_type(schema)?,
                 self.nullable(schema)?,
             ))),
+            Expr::HigherOrderFunction(func) => {
+                let arg_fields = func
+                    .args
+                    .iter()
+                    .map(|arg| match arg {
+                        Expr::Lambda(Lambda { params: _, body }) => {
+                            // use the name of the lambda instead of just the body to help with debugging
+                            Ok(ValueOrLambda::Lambda(Rc::new(Field::new(
+                                arg.qualified_name().1,
+                                body.get_type(schema)?,
+                                body.nullable(schema)?,
+                            ))))
+                        }
+                        _ => Ok(ValueOrLambda::Value(arg.to_field(schema)?.1)),
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+
+                let new_fields = value_fields_with_higher_order_udf_and_lambdas(
+                    &arg_fields,
+                    func.func.as_ref(),
+                )?;
+
+                let arguments = func
+                    .args
+                    .iter()
+                    .map(|e| match e {
+                        Expr::Literal(sv, _) => Some(sv),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+
+                let args = HigherOrderReturnFieldArgs {
+                    arg_fields: &new_fields,
+                    scalar_arguments: &arguments,
+                };
+
+                func.func.return_field_from_args(args)
+            }
         }?;
 
         Ok((

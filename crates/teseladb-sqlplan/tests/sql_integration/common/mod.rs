@@ -12,7 +12,9 @@ use teseladb_sqlplan::common::config::ConfigOptions;
 use teseladb_sqlplan::common::datatype::DataTypeExt;
 use teseladb_sqlplan::common::{DFSchema, Result, TableReference};
 use teseladb_sqlplan::expr::planner::{ExprPlanner, PlannerResult, TypePlanner};
-use teseladb_sqlplan::expr::{AggregateUDF, Expr, ScalarUDF, TableSource, WindowUDF};
+use teseladb_sqlplan::expr::{
+    AggregateUDF, Expr, HigherOrderUDF, ScalarUDF, TableSource, WindowUDF,
+};
 use teseladb_sqlplan::plan_err;
 use teseladb_sqlplan::sql::planner::ContextProvider;
 
@@ -22,6 +24,7 @@ use functions::make_array;
 #[derive(Default)]
 pub(crate) struct MockSessionState {
     scalar_functions: HashMap<String, Rc<ScalarUDF>>,
+    higher_order_functions: HashMap<String, Rc<HigherOrderUDF>>,
     aggregate_functions: HashMap<String, Rc<AggregateUDF>>,
     expr_planners: Vec<Rc<dyn ExprPlanner>>,
     type_planner: Option<Rc<dyn TypePlanner>>,
@@ -235,6 +238,10 @@ impl ContextProvider for MockContextProvider {
         self.state.scalar_functions.get(name).cloned()
     }
 
+    fn get_higher_order_meta(&self, name: &str) -> Option<Rc<HigherOrderUDF>> {
+        self.state.higher_order_functions.get(name).cloned()
+    }
+
     fn get_aggregate_meta(&self, name: &str) -> Option<Rc<AggregateUDF>> {
         self.state.aggregate_functions.get(name).cloned()
     }
@@ -260,6 +267,10 @@ impl ContextProvider for MockContextProvider {
 
     fn udf_names(&self) -> Vec<String> {
         self.state.scalar_functions.keys().cloned().collect()
+    }
+
+    fn higher_order_function_names(&self) -> Vec<String> {
+        self.state.higher_order_functions.keys().cloned().collect()
     }
 
     fn udaf_names(&self) -> Vec<String> {

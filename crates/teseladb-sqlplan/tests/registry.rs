@@ -10,8 +10,8 @@ use teseladb_sqlplan::common::{Result, ScalarValue};
 use teseladb_sqlplan::expr::planner::ExprPlanner;
 use teseladb_sqlplan::expr::registry::{FunctionRegistry, MemoryFunctionRegistry};
 use teseladb_sqlplan::expr::{
-    AggregateUDF, ColumnarValue, ScalarUDF, Volatility, WindowUDF, create_udaf, create_udf,
-    create_udwf,
+    AggregateUDF, ColumnarValue, HigherOrderUDF, ScalarUDF, Volatility, WindowUDF, create_udaf,
+    create_udf, create_udwf,
 };
 use teseladb_sqlplan::not_impl_err;
 
@@ -98,6 +98,12 @@ struct ReadOnly;
 impl FunctionRegistry for ReadOnly {
     fn udfs(&self) -> HashSet<String> {
         <HashSet<_>>::default()
+    }
+    fn higher_order_function_names(&self) -> HashSet<String> {
+        <HashSet<_>>::default()
+    }
+    fn higher_order_function(&self, name: &str) -> Result<Rc<HigherOrderUDF>> {
+        not_impl_err!("{name}")
     }
     fn udafs(&self) -> HashSet<String> {
         <HashSet<_>>::default()

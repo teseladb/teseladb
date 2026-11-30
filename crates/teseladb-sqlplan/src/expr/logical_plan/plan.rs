@@ -32,7 +32,8 @@ use crate::expr::type_coercion::other::coerce_union_type;
 use crate::expr::utils::{
     check_aggregate_and_window_nesting, check_no_window_functions, enumerate_grouping_sets,
     expr_to_columns, exprlist_to_fields, find_out_reference_exprs, get_unnested_list_field,
-    grouping_set_expr_count, grouping_set_to_exprlist, passthrough_field_index, split_conjunction,
+    grouping_set_expr_count, grouping_set_to_exprlist, merge_schema, passthrough_field_index,
+    split_conjunction,
 };
 use crate::expr::{
     BinaryExpr, Execute, Expr, ExprSchemable, GroupingSet, LogicalPlanBuilder, Operator, Prepare,
@@ -2207,6 +2208,17 @@ impl LogicalPlan {
             }
         }
         Wrapper(self)
+    }
+
+    /// Return a `LogicalPLan` with all [`LambdaVariable`]'s resolved
+    ///
+    /// [`LambdaVariable`]: crate::expr::expr::LambdaVariable
+    pub fn resolve_lambda_variables(self) -> Result<Transformed<LogicalPlan>> {
+        self.transform_with_subqueries(|plan| {
+            let schema = merge_schema(&plan.inputs());
+
+            plan.map_expressions(|expr| expr.resolve_lambda_variables(&schema))
+        })
     }
 }
 

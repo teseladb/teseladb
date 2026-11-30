@@ -40,7 +40,8 @@ use teseladb_sqlplan::common::{Constraint, Constraints, Result, SqlError, TableR
 use teseladb_sqlplan::expr::planner::{ContextProvider, ExprPlanner};
 use teseladb_sqlplan::expr::registry::{FunctionRegistry, MemoryFunctionRegistry};
 use teseladb_sqlplan::expr::{
-    AggregateUDF, Expr, LogicalPlan, ScalarUDF, TableProviderFilterPushDown, TableSource, WindowUDF,
+    AggregateUDF, Expr, HigherOrderUDF, LogicalPlan, ScalarUDF, TableProviderFilterPushDown,
+    TableSource, WindowUDF,
 };
 use teseladb_sqlplan::optimizer::evaluator::set_physical_expr_creator;
 use teseladb_sqlplan::optimizer::{Analyzer, Optimizer, OptimizerConfig, OptimizerContext};
@@ -141,6 +142,7 @@ fn table_of(fields: &[&str], constraints: &str, hints: bool) -> Option<Rc<dyn Ta
 struct Catalogue {
     tables: BTreeMap<String, Rc<dyn TableSource>>,
     scalars: BTreeMap<String, Rc<ScalarUDF>>,
+    higher_order: BTreeMap<String, Rc<HigherOrderUDF>>,
     aggregates: BTreeMap<String, Rc<AggregateUDF>>,
     windows: BTreeMap<String, Rc<WindowUDF>>,
     planners: Vec<Rc<dyn ExprPlanner>>,
@@ -176,6 +178,9 @@ impl Catalogue {
             Rc::new(window::planner::WindowFunctionPlanner),
         ];
         let scalars = by_name(scalars, |f| all_names(f.name(), f.aliases()));
+        let higher_order = by_name(scalar::nested::all_default_higher_order_functions(), |f| {
+            all_names(f.name(), f.aliases())
+        });
         let aggregates = by_name(aggregate::all_default_aggregate_functions(), |f| {
             all_names(f.name(), f.aliases())
         });
@@ -184,6 +189,9 @@ impl Catalogue {
         let mut registry = MemoryFunctionRegistry::new();
         for f in scalars.values() {
             registry.register_udf(Rc::clone(f)).expect("a scalar function");
+        }
+        for f in higher_order.values() {
+            registry.register_higher_order_function(Rc::clone(f)).expect("a function over lambdas");
         }
         for f in aggregates.values() {
             registry.register_udaf(Rc::clone(f)).expect("an aggregate function");
@@ -194,6 +202,7 @@ impl Catalogue {
         Self {
             tables: BTreeMap::new(),
             scalars,
+            higher_order,
             aggregates,
             windows,
             planners,
@@ -219,6 +228,10 @@ impl ContextProvider for Catalogue {
         self.scalars.get(name).cloned()
     }
 
+    fn get_higher_order_meta(&self, name: &str) -> Option<Rc<HigherOrderUDF>> {
+        self.higher_order.get(name).cloned()
+    }
+
     fn get_aggregate_meta(&self, name: &str) -> Option<Rc<AggregateUDF>> {
         self.aggregates.get(name).cloned()
     }
@@ -237,6 +250,10 @@ impl ContextProvider for Catalogue {
 
     fn udf_names(&self) -> Vec<String> {
         self.scalars.keys().cloned().collect()
+    }
+
+    fn higher_order_function_names(&self) -> Vec<String> {
+        self.higher_order.keys().cloned().collect()
     }
 
     fn udaf_names(&self) -> Vec<String> {

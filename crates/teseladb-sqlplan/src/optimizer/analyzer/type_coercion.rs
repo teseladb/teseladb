@@ -21,8 +21,9 @@ use crate::common::metadata::merge_metadata_for_union;
 use crate::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion, TreeNodeRewriter};
 use crate::common::{Column, DFSchema, DFSchemaRef, Result, ScalarValue, SqlError, TableReference};
 use crate::expr::expr::{
-    self, AggregateFunctionParams, Alias, Between, BinaryExpr, Case, Exists, InList, InSubquery,
-    Like, ScalarFunction, SetComparison, Sort, WindowFunction, in_subquery_tuple_values,
+    self, AggregateFunctionParams, Alias, Between, BinaryExpr, Case, Exists, HigherOrderFunction,
+    InList, InSubquery, Like, ScalarFunction, SetComparison, Sort, WindowFunction,
+    in_subquery_tuple_values,
 };
 use crate::expr::expr_rewriter::coerce_plan_expr_for_schema;
 use crate::expr::expr_schema::{cast_subquery, cast_subquery_columns};
@@ -30,15 +31,17 @@ use crate::expr::logical_plan::Subquery;
 use crate::expr::type_coercion::binary::{
     comparison_coercion_with_session_timezone, like_coercion, regex_coercion,
 };
-use crate::expr::type_coercion::functions::{UDFCoercionExt, fields_with_udf};
+use crate::expr::type_coercion::functions::{
+    UDFCoercionExt, fields_with_udf, value_fields_with_higher_order_udf_and_lambdas,
+};
 use crate::expr::type_coercion::other::{coerce_union_type, get_coerce_type_for_case_expression};
 use crate::expr::type_coercion::{is_datetime, is_interval, is_signed_numeric, is_timestamp};
 use crate::expr::utils::merge_schema;
 use crate::expr::{
     AsOfJoin, AsOfMatch, Cast, Expr, ExprSchemable, Join, Limit, LogicalPlan, MaterializedCte,
     MaterializedCteId, MaterializedCtePlan, MaterializedCteScan, Operator, Projection, Union,
-    WindowFrame, WindowFrameBound, WindowFrameUnits, is_false, is_not_false, is_not_true,
-    is_not_unknown, is_true, is_unknown, lit, not,
+    ValueOrLambda, WindowFrame, WindowFrameBound, WindowFrameUnits, is_false, is_not_false,
+    is_not_true, is_not_unknown, is_true, is_unknown, lit, not,
 };
 use teseladb_columns::datatypes::{DataType, Field, IntervalUnit, Schema, TimeUnit};
 use teseladb_columns::temporal_conversions::SECONDS_IN_DAY;
@@ -217,6 +220,15 @@ fn analyze_internal(
     let name_preserver = NamePreserver::new(&plan);
     let mut coerce_expr = |expr: Expr| {
         let original_name = name_preserver.save(&expr);
+
+        // A lambda variable carries the field recorded when the plan was built, which
+        // need not be the one its function derives from the arguments. Resolve them
+        // before coercing, so lambda bodies are coerced against the types they receive.
+        let expr = if expr.exists(|e| Ok(matches!(e, Expr::HigherOrderFunction(_))))? {
+            expr.resolve_lambda_variables(&schema)?.data
+        } else {
+            expr
+        };
 
         expr.rewrite(&mut expr_rewrite)
             .map(|transformed| transformed.update_data(|e| original_name.restore(e)))
@@ -886,6 +898,33 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                 });
                 Ok(Transformed::yes(new_expr))
             }
+            Expr::HigherOrderFunction(HigherOrderFunction { func, args }) => {
+                let current_fields = args
+                    .iter()
+                    .map(|arg| match arg {
+                        Expr::Lambda(lambda) => {
+                            Ok(ValueOrLambda::Lambda(lambda.body.to_field(self.schema)?.1))
+                        }
+                        _ => Ok(ValueOrLambda::Value(arg.to_field(self.schema)?.1)),
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+
+                let new_fields =
+                    value_fields_with_higher_order_udf_and_lambdas(&current_fields, func.as_ref())?;
+
+                let new_args = std::iter::zip(args, new_fields)
+                    .map(|(arg, new_field)| match (&arg, new_field) {
+                        (Expr::Lambda(_lambda), ValueOrLambda::Lambda(_)) => Ok(arg),
+                        (Expr::Lambda(_lambda), ValueOrLambda::Value(_)) => internal_err!("value_fields_with_higher_order_udf returned a value for a lambda argument"),
+                        (_, ValueOrLambda::Value(new_field)) => arg.cast_to(new_field.data_type(), self.schema),
+                        (_, ValueOrLambda::Lambda(_)) => internal_err!("value_fields_with_higher_order_udf returned a lambda for a value argument"),
+                    })
+                    .collect::<Result<_>>()?;
+
+                Ok(Transformed::yes(Expr::HigherOrderFunction(HigherOrderFunction::new(
+                    func, new_args,
+                ))))
+            }
             // TODO: remove the next line after `Expr::Wildcard` is removed
             #[expect(deprecated)]
             Expr::Alias(_)
@@ -899,7 +938,9 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
             | Expr::Wildcard { .. }
             | Expr::GroupingSet(_)
             | Expr::Placeholder(_)
-            | Expr::OuterReferenceColumn(_, _) => Ok(Transformed::no(expr)),
+            | Expr::OuterReferenceColumn(_, _)
+            | Expr::Lambda(_)
+            | Expr::LambdaVariable(_) => Ok(Transformed::no(expr)),
         }
     }
 }

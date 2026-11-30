@@ -16,8 +16,8 @@ use teseladb_sqlplan::expr::logical_plan::builder::table_source;
 use teseladb_sqlplan::expr::physical_planning_context::PhysicalPlanningContext;
 use teseladb_sqlplan::expr::planner::ContextProvider;
 use teseladb_sqlplan::expr::{
-    AggregateUDF, BinaryExpr, ColumnarValue, Expr, LogicalPlan, Operator, ScalarUDF, TableSource,
-    WindowUDF,
+    AggregateUDF, BinaryExpr, ColumnarValue, Expr, HigherOrderUDF, LogicalPlan, Operator,
+    ScalarUDF, TableSource, WindowUDF,
 };
 use teseladb_sqlplan::optimizer::evaluator::set_physical_expr_creator;
 use teseladb_sqlplan::optimizer::{Analyzer, Optimizer, OptimizerConfig, OptimizerContext};
@@ -60,6 +60,10 @@ impl ContextProvider for Catalogue {
         None
     }
 
+    fn get_higher_order_meta(&self, _name: &str) -> Option<Rc<HigherOrderUDF>> {
+        None
+    }
+
     fn get_aggregate_meta(&self, _name: &str) -> Option<Rc<AggregateUDF>> {
         None
     }
@@ -77,6 +81,10 @@ impl ContextProvider for Catalogue {
     }
 
     fn udf_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn higher_order_function_names(&self) -> Vec<String> {
         Vec::new()
     }
 
