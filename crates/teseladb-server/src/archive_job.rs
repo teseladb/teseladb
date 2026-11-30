@@ -117,6 +117,8 @@ pub struct PassReport {
     pub store_errors: u64,
     /// Objects of dropped or purged collections deleted, their entries removed (FR-068).
     pub dropped: u64,
+    /// Dropped or purged manifests left waiting for the backup retention in this pass.
+    pub tombstones: u64,
 }
 
 /// The job of a node: its store and what it remembers between passes.
@@ -132,6 +134,8 @@ pub struct ArchiveJob {
     keys: crate::archive_keys::KeyCell,
     /// When the job first saw each object without entry, in ms since the epoch.
     seen: BTreeMap<String, i64>,
+    /// When the job first saw each dropped or purged manifest (a tombstone), by collection.
+    dropped_seen: BTreeMap<u32, i64>,
     /// What all passes did.
     pub total: PassReport,
 }
@@ -229,6 +233,7 @@ impl ArchiveJob {
             shared: None,
             keys: crate::archive_keys::KeyCell::default(),
             seen: BTreeMap::new(),
+            dropped_seen: BTreeMap::new(),
             total: PassReport::default(),
         }
     }
@@ -388,7 +393,7 @@ impl ArchiveJob {
                 });
             }
         }
-        if let Err(e) = self.delete_dropped(backend, &mut report) {
+        if let Err(e) = self.delete_dropped(backend, now_ms, &mut report) {
             if matches!(e, StepError::Store(_)) {
                 report.store_errors += 1;
             }
@@ -410,16 +415,39 @@ impl ArchiveJob {
     /// object is gone. A store that does not answer leaves the rest for a later pass. The node's
     /// kept rows are dropped after ([`crate::archive_reads::forget`]). Objects of another
     /// cluster (a restored backup's) never reach these manifests.
+    ///
+    /// A manifest waits as a tombstone for the cluster's backup retention
+    /// (`teselaArchiveBackupRetention`, decision of 30-11-2026) from when the job first saw it:
+    /// a backup taken before the drop, restored within that time, still finds its objects. The
+    /// time is kept in memory: a restart or a new owner starts it again, which only deletes later.
     fn delete_dropped(
         &mut self,
         backend: &mut ServerBackend,
+        now_ms: i64,
         report: &mut PassReport,
     ) -> Result<(), StepError> {
+        use teseladb_wire::commands::parameters::{
+            ARCHIVE_BACKUP_RETENTION, archive_backup_retention_ms,
+        };
         let me = backend.node_id();
-        for (id, state) in backend.archive_dropped()? {
+        let dropped = backend.archive_dropped()?;
+        self.dropped_seen.retain(|id, _| dropped.iter().any(|(d, _)| d == id));
+        if dropped.is_empty() {
+            return Ok(());
+        }
+        let params = backend.cluster_parameters()?;
+        let retention =
+            archive_backup_retention_ms(params.get(ARCHIVE_BACKUP_RETENTION).map(Vec::as_slice));
+        let retention = i64::try_from(retention).unwrap_or(i64::MAX);
+        for (id, state) in dropped {
             let first = teseladb_keys::KeyBuilder::index_prefix(state.tenant, id, 0);
             let ra = backend.range_archive(first.as_bytes())?;
             if owner(&ra.route) != Some(me) {
+                continue;
+            }
+            let seen = *self.dropped_seen.entry(id).or_insert(now_ms);
+            if now_ms.saturating_sub(seen) < retention {
+                report.tombstones += 1;
                 continue;
             }
             let mut done = Ok(());
@@ -773,8 +801,16 @@ impl ArchiveJob {
                 None => break,
             }
         }
+        // A purged manifest's objects wait as a tombstone (`delete_dropped`): not garbage.
+        let dropped = backend.archive_dropped()?;
+        let waiting: Vec<&str> = dropped
+            .iter()
+            .filter(|(id, _)| *id == coll.id)
+            .flat_map(|(_, s)| s.entries.values().map(|e| e.object.as_str()))
+            .collect();
         let seen: Vec<(String, i64)> = listed
             .into_iter()
+            .filter(|name| !waiting.contains(&name.as_str()))
             .map(|name| {
                 let first = *self.seen.entry(name.clone()).or_insert(now_ms);
                 (name, first)
@@ -835,6 +871,7 @@ fn add(a: &PassReport, b: &PassReport) -> PassReport {
         waited: a.waited + b.waited,
         store_errors: a.store_errors + b.store_errors,
         dropped: a.dropped + b.dropped,
+        tombstones: b.tombstones,
     }
 }
 

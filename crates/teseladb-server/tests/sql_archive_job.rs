@@ -62,6 +62,10 @@ fn main() {
                 "a_restored_cluster_reads_the_original_objects_and_never_deletes_them",
                 a_restored_cluster_reads_the_original_objects_and_never_deletes_them,
             ),
+            (
+                "a_dropped_collections_objects_wait_for_the_backup_retention",
+                a_dropped_collections_objects_wait_for_the_backup_retention,
+            ),
         ],
         &[],
     );
@@ -603,6 +607,38 @@ fn dropping_a_collection_deletes_its_objects_once_the_store_answers() {
     assert_eq!(objects(&away).len(), written, "nothing was deleted while the store failed");
     std::fs::remove_file(&dir).unwrap();
     std::fs::rename(&away, &dir).unwrap();
+    objects_become(&dir, 0);
+    drop(node);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Decision of 30-11-2026 (FR-068): the objects of a dropped collection wait as a tombstone for
+/// the cluster's backup retention (`teselaArchiveBackupRetention`), so that a backup taken before
+/// the drop and restored within it still finds them; with the retention back at 0 they go.
+#[cfg(target_os = "linux")]
+fn a_dropped_collections_objects_wait_for_the_backup_retention() {
+    let (node, dir) = node("tombstone");
+    let mut c = Client::new(&node);
+    let retention = |c: &mut Client, seconds: i64| {
+        let value = Document::new().with("seconds", seconds);
+        let set = Document::new().with("teselaArchiveBackupRetention", value);
+        let r = c.run("admin", Document::new().with("setClusterParameter", set));
+        assert!(ok(&r), "{r:?}");
+    };
+    retention(&mut c, 3_600);
+    seed(&mut c, "events");
+    rule(&mut c, "events", true);
+    archived(&mut c, "events", 5);
+    released(&mut c, "events");
+    let written = objects(&dir).len();
+    assert!(written >= 1);
+    let r = c.run("app", Document::new().with("drop", "events"));
+    assert!(ok(&r), "{r:?}");
+    // Ten passes (one every 100 ms) within the hour of retention: nothing is deleted, not even
+    // as garbage.
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(objects(&dir).len(), written, "the tombstone keeps the objects");
+    retention(&mut c, 0);
     objects_become(&dir, 0);
     drop(node);
     let _ = std::fs::remove_dir_all(&dir);
