@@ -716,6 +716,10 @@ pub struct Coordination {
     inner: BTreeSet<NodeId>,
     /// The partitions of keyed stages (T225), by their fragment number: the node each runs on and whether it ended.
     stages: BTreeMap<u32, (NodeId, bool)>,
+    /// Every node a fragment of the statement was sent to, attempts replaced and fragments ended included: each must
+    /// hear the statement's end to forget it, or the frames that reach it late (the credit given back for a last
+    /// chunk) wait in its router for an endpoint that never comes.
+    reached: BTreeSet<NodeId>,
     failed: Option<CodedError>,
     retries: u64,
 }
@@ -744,6 +748,7 @@ impl Coordination {
             leaves: BTreeMap::new(),
             inner: BTreeSet::new(),
             stages: BTreeMap::new(),
+            reached: BTreeSet::new(),
             failed: None,
             retries: 0,
         }
@@ -753,6 +758,7 @@ impl Coordination {
     /// retried: its node falling or its error ends the statement (`RetryableError` when the error is one).
     pub fn open_stage(&mut self, node: NodeId, frame: SqlFragment) -> (NodeId, SqlFrame) {
         self.inner.insert(node);
+        self.reached.insert(node);
         self.stages.insert(frame.fragment, (node, false));
         (node, SqlFrame::Fragment(Box::new(frame)))
     }
@@ -773,6 +779,7 @@ impl Coordination {
     /// Opens the leaf fragment `frame` (attempt 1) on `node`, the leader of its range: the frame to send.
     pub fn open(&mut self, node: NodeId, frame: SqlFragment) -> (NodeId, SqlFrame) {
         let wire = SqlFrame::Fragment(Box::new(frame.clone()));
+        self.reached.insert(node);
         self.leaves.insert(frame.fragment, Leaf { node, frame, done: false });
         (node, wire)
     }
@@ -780,6 +787,7 @@ impl Coordination {
     /// A stage other than a leaf runs on `node`: its fall ends the statement.
     pub fn inner_stage_on(&mut self, node: NodeId) {
         self.inner.insert(node);
+        self.reached.insert(node);
     }
 
     /// Retries made.
@@ -914,6 +922,7 @@ impl Coordination {
         }
         leaf.frame.attempt += 1;
         leaf.node = node;
+        self.reached.insert(node);
         self.retries += 1;
         // The old attempt ends, and so do its chunks not whole at the receivers, which grant the next attempt.
         let mut nodes: BTreeSet<NodeId> =
@@ -925,15 +934,12 @@ impl Coordination {
         out
     }
 
-    /// `killOp`, a closed cursor or the deadline: every node with a fragment gets `SqlEnd` for all of them.
+    /// `killOp`, a closed cursor, the deadline or the statement's end: every node a fragment of it was sent to gets
+    /// `SqlEnd` for all of them, also one whose fragments all ended, so that it forgets the statement and drops the
+    /// frames that reach it after its fragments (025 FR-025).
     pub fn kill(&mut self, reason: SqlEndReason) -> Vec<(NodeId, SqlFrame)> {
-        let nodes: BTreeSet<NodeId> = self
-            .leaves
-            .values()
-            .filter(|leaf| !leaf.done)
-            .map(|leaf| leaf.node)
-            .chain(self.inner.iter().copied())
-            .collect();
+        let nodes: BTreeSet<NodeId> =
+            self.reached.iter().chain(self.inner.iter()).copied().collect();
         if self.failed.is_none() {
             let (code, message) = match &reason {
                 SqlEndReason::Error { code, message } => (*code, message.clone()),

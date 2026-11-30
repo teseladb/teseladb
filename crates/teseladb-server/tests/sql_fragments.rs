@@ -268,6 +268,33 @@ fn kill_op_or_the_deadline_on_the_coordinator_end_every_fragment_with_sql_end() 
 }
 
 #[test]
+fn the_end_of_a_statement_reaches_every_node_it_sent_a_fragment_to_also_once_they_ended() {
+    // A node forgets a statement only at its `SqlEnd`; one left out keeps, for an endpoint that never comes back, the
+    // frames that reach it after its fragments ended: the credit given back for their last chunks.
+    let mut coordination = Coordination::new(STATEMENT);
+    let gather = spec(OutKind::Gather, 1);
+    coordination.open(NodeId(2), frame(&gather, 0));
+    coordination.open(NodeId(3), frame(&gather, 1));
+    let ended = |fragment, reason| SqlFrame::End {
+        statement: STATEMENT,
+        fragment: Some(fragment),
+        reason,
+        counters: Bytes::default(),
+    };
+    coordination.on_frame(NodeId(2), &ended(0, SqlEndReason::Done), &|_| None);
+    // Fragment 1 fails with a retryable error on node 3 and runs again on node 5, where it ends.
+    let failed = SqlEndReason::Error { code: 11602, message: "stepped down".into() };
+    let retry = coordination.on_frame(NodeId(3), &ended(1, failed), &|_| Some(NodeId(5)));
+    assert!(retry.iter().any(|(to, f)| *to == NodeId(5) && matches!(f, SqlFrame::Fragment(_))));
+    coordination.on_frame(NodeId(5), &ended(1, SqlEndReason::Done), &|_| None);
+    assert_eq!(coordination.verdict(), Verdict::Done);
+    let ends = coordination.kill(SqlEndReason::Done);
+    let nodes: Vec<NodeId> = ends.iter().map(|(node, _)| *node).collect();
+    assert_eq!(nodes, vec![NodeId(2), NodeId(3), NodeId(5)], "one SqlEnd per node reached");
+    assert!(ends.iter().all(|(_, end)| matches!(end, SqlFrame::End { fragment: None, .. })));
+}
+
+#[test]
 fn the_coordinator_is_done_once_every_leaf_fragment_ended() {
     let mut coordination = Coordination::new(STATEMENT);
     let gather = spec(OutKind::Gather, 1);
