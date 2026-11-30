@@ -100,6 +100,7 @@ pub use error::{
 };
 
 mod hasher;
+pub mod iter;
 pub mod ordered;
 pub use hasher::DefaultHashBuilder;
 

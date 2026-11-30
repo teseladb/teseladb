@@ -1,0 +1,113 @@
+//! What the expressions of the plan are made of (025 FR-009): operators, intervals of values, a value that is a
+//! column or one value for every row, the signatures of functions and the types two sides of an operator meet at.
+
+use std::rc::Rc;
+
+use teseladb_columns::array::{ArrayRef, AsArray, Int32Array};
+use teseladb_columns::datatypes::{DataType, Int32Type};
+use teseladb_sqlplan::common::ScalarValue;
+use teseladb_sqlplan::expr_common::columnar_value::ColumnarValue;
+use teseladb_sqlplan::expr_common::interval_arithmetic::Interval;
+use teseladb_sqlplan::expr_common::operator::Operator;
+use teseladb_sqlplan::expr_common::signature::{Signature, TypeSignature, Volatility};
+use teseladb_sqlplan::expr_common::type_coercion::binary::comparison_coercion;
+
+#[test]
+fn an_operator_has_its_opposite_its_mirror_and_its_text() {
+    assert_eq!(Operator::Eq.negate(), Some(Operator::NotEq));
+    assert_eq!(Operator::Lt.negate(), Some(Operator::GtEq));
+    assert_eq!(Operator::Plus.negate(), None, "a sum has no opposite");
+    assert_eq!(Operator::Lt.swap(), Some(Operator::Gt));
+    assert_eq!(Operator::Eq.swap(), Some(Operator::Eq));
+    assert_eq!(Operator::Minus.swap(), None, "a difference cannot be turned around");
+    assert_eq!(
+        (Operator::Plus.to_string(), Operator::NotEq.to_string(), Operator::And.to_string()),
+        ("+".into(), "!=".into(), "AND".into())
+    );
+    assert!(Operator::Or.precedence() < Operator::And.precedence());
+    assert!(Operator::And.precedence() < Operator::Eq.precedence());
+    assert!(Operator::Plus.precedence() < Operator::Multiply.precedence());
+    assert!(Operator::Divide.is_numerical_operators() && !Operator::Eq.is_numerical_operators());
+}
+
+fn between(lower: i64, upper: i64) -> Interval {
+    Interval::make(Some(lower), Some(upper)).expect("a lower bound under the upper one")
+}
+
+#[test]
+fn intervals_are_added_met_and_joined() {
+    let (low, high) = (between(1, 5), between(3, 9));
+    assert_eq!(low.add(&high).expect("one type"), between(4, 14));
+    assert_eq!(high.sub(&low).expect("one type"), between(-2, 8));
+    assert_eq!(low.intersect(&high).expect("one type"), Some(between(3, 5)));
+    assert_eq!(low.intersect(between(7, 9)).expect("one type"), None, "they share no value");
+    assert_eq!(low.union(&high).expect("one type"), between(1, 9));
+    assert_eq!(
+        (low.lower(), low.upper()),
+        (&ScalarValue::Int64(Some(1)), &ScalarValue::Int64(Some(5)))
+    );
+    assert!(low.contains_value(ScalarValue::Int64(Some(5))).expect("one type"));
+    assert!(!low.contains_value(ScalarValue::Int64(Some(6))).expect("one type"));
+    assert_eq!(low.cardinality(), Some(5));
+    assert!(
+        Interval::make(Some(5_i64), Some(1_i64)).is_err(),
+        "the bounds are the wrong way round"
+    );
+}
+
+#[test]
+fn an_interval_without_bounds_holds_every_value_of_its_type() {
+    let all = Interval::make_unbounded(&DataType::Int64).expect("a type with an order");
+    assert!(all.contains_value(ScalarValue::Int64(Some(i64::MIN))).expect("one type"));
+    assert_eq!(all.intersect(between(2, 3)).expect("one type"), Some(between(2, 3)));
+    assert_eq!(all.contains(between(2, 3)).expect("one type"), Interval::TRUE);
+    assert_eq!(between(2, 3).contains(between(7, 8)).expect("one type"), Interval::FALSE);
+    assert_eq!(between(2, 6).contains(between(5, 8)).expect("one type"), Interval::TRUE_OR_FALSE);
+}
+
+#[test]
+fn a_value_for_every_row_becomes_a_column_of_as_many_rows() {
+    let one = ColumnarValue::Scalar(ScalarValue::Int32(Some(7)));
+    assert_eq!(one.data_type(), DataType::Int32);
+    assert_eq!(one.to_array(3).expect("a number").as_primitive::<Int32Type>().values(), &[7, 7, 7]);
+    let column: ArrayRef = Rc::new(Int32Array::from(vec![1, 2, 3]));
+    let many = ColumnarValue::Array(Rc::clone(&column));
+    assert!(
+        Rc::ptr_eq(&many.to_array(3).expect("a column"), &column),
+        "a column is given as it is"
+    );
+    let both = ColumnarValue::values_to_arrays(&[one, many]).expect("one length");
+    assert_eq!((both[0].len(), both[1].len()), (3, 3));
+    let wide =
+        ColumnarValue::Array(column).cast_to(&DataType::Int64, None).expect("a wider number");
+    assert_eq!(wide.data_type(), DataType::Int64);
+}
+
+#[test]
+fn a_signature_says_which_arguments_a_function_takes_and_whether_it_always_answers_the_same() {
+    let exact = Signature::exact(vec![DataType::Int32, DataType::Utf8], Volatility::Immutable);
+    assert_eq!(exact.type_signature, TypeSignature::Exact(vec![DataType::Int32, DataType::Utf8]));
+    assert_eq!(exact.volatility, Volatility::Immutable);
+    let any = Signature::any(2, Volatility::Volatile);
+    assert_eq!((any.type_signature, any.volatility), (TypeSignature::Any(2), Volatility::Volatile));
+    assert!(
+        Volatility::Immutable < Volatility::Stable && Volatility::Stable < Volatility::Volatile
+    );
+    let either =
+        Signature::one_of(vec![TypeSignature::Any(1), TypeSignature::Any(2)], Volatility::Stable);
+    assert!(
+        matches!(either.type_signature, TypeSignature::OneOf(ref several) if several.len() == 2)
+    );
+}
+
+#[test]
+fn two_sides_of_a_comparison_meet_at_one_type() {
+    assert_eq!(comparison_coercion(&DataType::Int32, &DataType::Int64), Some(DataType::Int64));
+    assert_eq!(comparison_coercion(&DataType::Int32, &DataType::Float64), Some(DataType::Float64));
+    assert_eq!(comparison_coercion(&DataType::Utf8, &DataType::Utf8), Some(DataType::Utf8));
+    assert_eq!(
+        comparison_coercion(&DataType::Boolean, &DataType::Date32),
+        None,
+        "a flag and a date have no common type"
+    );
+}

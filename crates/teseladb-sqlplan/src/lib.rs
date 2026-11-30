@@ -6,3 +6,4 @@
 
 /// What the plan, the expressions and the rules share: values, names, schemas, errors, trees and statistics.
 pub mod common;
+pub mod expr_common;
