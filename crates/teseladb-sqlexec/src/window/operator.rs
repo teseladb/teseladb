@@ -29,7 +29,8 @@ use crate::operator::{Batch, InputId, Inputs, Operator, StatementEnv, Step};
 use crate::physical_expr::PhysicalExpr;
 use crate::physical_expr::window::WindowExpr;
 use crate::spill::{ReadStep, SpillCodec, SpillReader, SpillWriter};
-use crate::window::spilled::{SpilledPartition, can_spill};
+use crate::window::frame::can_spill;
+use crate::window::spilled::SpilledPartition;
 use crate::window::stream::PartitionStream;
 
 /// The open partition written to the temporary store: its file, its two passes and, once closed, its reader.
