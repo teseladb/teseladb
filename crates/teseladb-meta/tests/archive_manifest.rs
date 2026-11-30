@@ -245,6 +245,38 @@ fn a_dropped_collection_leaves_its_objects_to_delete() {
     assert_eq!(sm.catalog.archive_dropped.keys().copied().collect::<Vec<_>>(), vec![a]);
 }
 
+/// Decision of 30-11-2026 (FR-068): a dropped manifest is a tombstone that keeps when it got its
+/// objects (the drop's mark), through a snapshot (a restart reads it back); a purge that sends
+/// more objects later moves it on. A snapshot of the format before (26) does not have it: the
+/// manifest reads as not known (0), which the job counts from when it sees it.
+#[test]
+fn a_tombstone_keeps_its_time_through_a_snapshot() {
+    use teseladb_meta::group0::SNAPSHOT_VERSION_WITHOUT_DROPPED_AT;
+    let mut sm = cluster();
+    let id = create(&mut sm, 2, &ns("db", "events"));
+    apply(&mut sm, 3, set_rule(id, Some(rule("createdAt", false))));
+    apply(&mut sm, 4, add(id, entry("o1", 1)));
+    apply(&mut sm, 5, CatalogCommand::Drop { ns: ns("db", "events") });
+    assert_eq!(sm.catalog.archive_dropped[&id].dropped_at_ms, 50);
+    // Another entry of the catalog does not move the time.
+    create(&mut sm, 6, &ns("db", "other"));
+    assert_eq!(sm.catalog.archive_dropped[&id].dropped_at_ms, 50);
+    let mut back = Group0Sm::default();
+    back.restore(&sm.snapshot()).expect("restore");
+    assert_eq!(back.catalog.archive_dropped[&id].dropped_at_ms, 50);
+    let mut old = Group0Sm::default();
+    old.restore(&sm.encode_snapshot_as(SNAPSHOT_VERSION_WITHOUT_DROPPED_AT)).expect("restore");
+    assert_eq!(old.catalog.archive_dropped[&id].dropped_at_ms, 0);
+    // A purge of another collection's copies stamps its own tombstone.
+    let other = create(&mut sm, 7, &ns("db", "kept"));
+    apply(&mut sm, 8, set_rule(other, Some(rule("t", false))));
+    apply(&mut sm, 9, add(other, entry("o2", 1)));
+    let purge = CatalogCommand::SetArchiveRule { collection: other, rule: None, purge: true };
+    assert_eq!(apply(&mut sm, 10, purge), Group0Result::Ok);
+    assert_eq!(sm.catalog.archive_dropped[&other].dropped_at_ms, 100);
+    assert_eq!(sm.catalog.archive_dropped[&id].dropped_at_ms, 50);
+}
+
 #[test]
 fn each_tenant_counts_the_bytes_of_its_archive() {
     use teseladb_meta::tenants::{DEFAULT_TENANT, qualified_db};

@@ -373,9 +373,10 @@ impl ArchiveJob {
     /// cluster (a restored backup's) never reach these manifests.
     ///
     /// A manifest waits as a tombstone for the cluster's backup retention
-    /// (`teselaArchiveBackupRetention`, decision of 30-11-2026) from when the job first saw it:
-    /// a backup taken before the drop, restored within that time, still finds its objects. The
-    /// time is kept in memory: a restart or a new owner starts it again, which only deletes later.
+    /// (`teselaArchiveBackupRetention`, decision of 30-11-2026) from the drop's mark, which Group 0
+    /// keeps (`ArchiveState::dropped_at_ms`, so a restart or a new owner keeps counting): a backup
+    /// taken before the drop, restored within that time, still finds its objects. A manifest
+    /// dropped before that time was kept counts from when this job first saw it.
     fn delete_dropped(
         &mut self,
         backend: &mut ServerBackend,
@@ -401,7 +402,13 @@ impl ArchiveJob {
             if owner(&ra.route) != Some(me) {
                 continue;
             }
-            let seen = *self.dropped_seen.entry(id).or_insert(now_ms);
+            // The drop's own time, kept by Group 0; a manifest dropped before it kept one counts
+            // from when this job first saw it (decision of 30-11-2026: «now» on upgrade).
+            let first = *self.dropped_seen.entry(id).or_insert(now_ms);
+            let seen = match i64::try_from(state.dropped_at_ms) {
+                Ok(at) if at > 0 => at,
+                _ => first,
+            };
             if now_ms.saturating_sub(seen) < retention {
                 report.tombstones += 1;
                 continue;
