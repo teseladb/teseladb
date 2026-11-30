@@ -410,7 +410,7 @@ fn a_commit_on_another_node_recovers_the_decision_from_the_token() {
     let r = b.run("admin", with(end("commitTransaction", 61, 1), &token));
     assert_eq!(code(&r), Some(&Value::Int32(251)), "{r:?}");
     // It held its writes, so nothing of it was in any range: it reads as one never begun
-    // (DV-018), and the ranges refuse its commit from then on (008 FR-022).
+    // (DV-114), and the ranges refuse its commit from then on (008 FR-022).
     let Some(Value::String(msg)) = r.get("errmsg") else { panic!("{r:?}") };
     assert!(msg.starts_with("Given transaction number 1 on session "), "{r:?}");
     assert!(msg.ends_with("The active transaction number is -1"), "{r:?}");

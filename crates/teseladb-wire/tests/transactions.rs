@@ -1182,7 +1182,7 @@ fn session_fields_and_unknown_commits_answer_as_on_the_reference_router() {
 /// FR-022). Aborted, and a running one, which the recovery aborts, answer `NoSuchTransaction`; so
 /// does a number the session never began, whose record the recovery leaves aborted. A transaction
 /// that held its writes left nothing before its commit, so its recovery reads as one never begun
-/// (DV-018). Each answer has an empty `recoveryToken`. A node `config.shards` does not list is not
+/// (DV-114). Each answer has an empty `recoveryToken`. A node `config.shards` does not list is not
 /// found, and a record that does not answer fails as a shard that cannot be reached.
 #[test]
 fn a_commit_recovers_its_decision_from_the_transactions_record() {
