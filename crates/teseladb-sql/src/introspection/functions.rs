@@ -4,14 +4,18 @@
 //! Their values are the session's, so they are made for each statement. A collection has no defaults and no
 //! comments; what the user cannot list is not in the catalogue, so every privilege asked for there holds.
 
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use teseladb_columns::array::{Array, ArrayRef, Int64Array, StringArray};
+use teseladb_columns::array::{
+    Array, ArrayRef, Int64Array, ListBuilder, StringArray, StringBuilder,
+};
 use teseladb_columns::datatypes::DataType;
 use teseladb_sqlplan::common::{Result as PlanResult, ScalarValue, SqlError};
 use teseladb_sqlplan::expr::{ColumnarValue, ScalarUDF, Volatility, create_udf};
 
-use super::{PG_CATALOG, Visible, pg_types};
+use super::{INFORMATION_SCHEMA, PG_CATALOG, Visible, information_schema, pg_catalog, pg_types};
+use crate::schema::ID_COLUMN;
 use crate::vars::Vars;
 
 /// What the session gives the functions besides what the user can list.
@@ -75,6 +79,295 @@ fn per_row(name: &str, inputs: Vec<DataType>, value: ScalarValue) -> Rc<ScalarUD
     Rc::new(create_udf(name, inputs, data_type, Volatility::Stable, fun))
 }
 
+/// The error of a function given a value of another type than its own.
+fn wrong_type(name: &str) -> SqlError {
+    SqlError::Plan(format!("{name} was given a value of another type"))
+}
+
+/// A function of one integer that gives a text, value by value; NULL gives NULL.
+fn int_to_text(name: &str, f: impl Fn(i64) -> Option<String> + 'static) -> Rc<ScalarUDF> {
+    let label = name.to_owned();
+    let fun = Rc::new(move |args: &[ColumnarValue]| -> PlanResult<ColumnarValue> {
+        match args.first() {
+            Some(ColumnarValue::Scalar(ScalarValue::Int64(value))) => {
+                Ok(ColumnarValue::Scalar(ScalarValue::Utf8(value.and_then(&f))))
+            }
+            Some(ColumnarValue::Scalar(_)) => Ok(ColumnarValue::Scalar(ScalarValue::Utf8(None))),
+            Some(ColumnarValue::Array(array)) => {
+                let ints = array
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .ok_or_else(|| wrong_type(&label))?;
+                let out: StringArray = ints.iter().map(|value| value.and_then(&f)).collect();
+                Ok(ColumnarValue::Array(Rc::new(out) as ArrayRef))
+            }
+            None => Err(wrong_type(&label)),
+        }
+    });
+    Rc::new(create_udf(name, vec![DataType::Int64], DataType::Utf8, Volatility::Stable, fun))
+}
+
+/// A function of one text that gives an integer, value by value; NULL gives NULL.
+fn text_to_int(name: &str, f: impl Fn(&str) -> Option<i64> + 'static) -> Rc<ScalarUDF> {
+    let label = name.to_owned();
+    let fun = Rc::new(move |args: &[ColumnarValue]| -> PlanResult<ColumnarValue> {
+        match args.first() {
+            Some(ColumnarValue::Scalar(ScalarValue::Utf8(value))) => {
+                Ok(ColumnarValue::Scalar(ScalarValue::Int64(value.as_deref().and_then(&f))))
+            }
+            Some(ColumnarValue::Scalar(_)) => Ok(ColumnarValue::Scalar(ScalarValue::Int64(None))),
+            Some(ColumnarValue::Array(array)) => {
+                let texts = array
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or_else(|| wrong_type(&label))?;
+                let out: Int64Array = texts.iter().map(|value| value.and_then(&f)).collect();
+                Ok(ColumnarValue::Array(Rc::new(out) as ArrayRef))
+            }
+            None => Err(wrong_type(&label)),
+        }
+    });
+    Rc::new(create_udf(name, vec![DataType::Utf8], DataType::Int64, Volatility::Stable, fun))
+}
+
+/// A function of one text that gives a text, value by value; NULL gives NULL.
+fn text_to_text(name: &str, f: impl Fn(&str) -> Option<String> + 'static) -> Rc<ScalarUDF> {
+    let label = name.to_owned();
+    let fun = Rc::new(move |args: &[ColumnarValue]| -> PlanResult<ColumnarValue> {
+        match args.first() {
+            Some(ColumnarValue::Scalar(ScalarValue::Utf8(value))) => {
+                Ok(ColumnarValue::Scalar(ScalarValue::Utf8(value.as_deref().and_then(&f))))
+            }
+            Some(ColumnarValue::Scalar(_)) => Ok(ColumnarValue::Scalar(ScalarValue::Utf8(None))),
+            Some(ColumnarValue::Array(array)) => {
+                let texts = array
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or_else(|| wrong_type(&label))?;
+                let out: StringArray = texts.iter().map(|value| value.and_then(&f)).collect();
+                Ok(ColumnarValue::Array(Rc::new(out) as ArrayRef))
+            }
+            None => Err(wrong_type(&label)),
+        }
+    });
+    Rc::new(create_udf(name, vec![DataType::Utf8], DataType::Utf8, Volatility::Stable, fun))
+}
+
+/// `quote_ident(text)`: the name as the protocol writes an identifier, in double quotes unless it is made only of
+/// lower-case letters, digits and underscores and does not start with a digit.
+pub fn quote_ident(name: &str) -> String {
+    let plain = !name.is_empty()
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+    if plain { name.to_owned() } else { format!("\"{}\"", name.replace('"', "\"\"")) }
+}
+
+/// The parts of a qualified name such as `shop."Big Orders"`: unquoted parts in lower case, quoted ones as written.
+pub fn identifier_parts(text: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    let mut chars = text.trim().chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if quoted && chars.peek() == Some(&'"') => {
+                current.push('"');
+                chars.next();
+            }
+            '"' => quoted = !quoted,
+            '.' if !quoted => parts.push(std::mem::take(&mut current)),
+            c if quoted => current.push(c),
+            c => current.extend(c.to_lowercase()),
+        }
+    }
+    parts.push(current);
+    parts
+}
+
+/// `parse_ident(text)`: the parts of a qualified name, as a list of texts.
+fn parse_ident() -> Rc<ScalarUDF> {
+    let list_type = DataType::new_list(DataType::Utf8, true);
+    let fun = Rc::new(|args: &[ColumnarValue]| -> PlanResult<ColumnarValue> {
+        let parts_of = |text: &str| {
+            let parts: Vec<ScalarValue> = identifier_parts(text)
+                .into_iter()
+                .map(|part| ScalarValue::Utf8(Some(part)))
+                .collect();
+            ScalarValue::List(ScalarValue::new_list_nullable(&parts, &DataType::Utf8))
+        };
+        match args.first() {
+            Some(ColumnarValue::Scalar(ScalarValue::Utf8(Some(text)))) => {
+                Ok(ColumnarValue::Scalar(parts_of(text)))
+            }
+            Some(ColumnarValue::Array(array)) => {
+                let texts = array
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or_else(|| wrong_type("parse_ident"))?;
+                let mut lists = ListBuilder::new(StringBuilder::new());
+                for text in texts.iter() {
+                    match text {
+                        Some(text) => {
+                            for part in identifier_parts(text) {
+                                lists.values().append_value(part);
+                            }
+                            lists.append(true);
+                        }
+                        None => lists.append(false),
+                    }
+                }
+                Ok(ColumnarValue::Array(Rc::new(lists.finish()) as ArrayRef))
+            }
+            Some(ColumnarValue::Scalar(_)) => Ok(ColumnarValue::Scalar(ScalarValue::List(
+                ScalarValue::new_list_nullable(&[], &DataType::Utf8),
+            ))),
+            None => Err(wrong_type("parse_ident")),
+        }
+    });
+    Rc::new(create_udf("parse_ident", vec![DataType::Utf8], list_type, Volatility::Immutable, fun))
+}
+
+/// The number the protocol gives a version such as `16.0` (160000), as `server_version_num` shows it.
+fn version_number(version: &str) -> String {
+    let mut numbers = version
+        .split(|c: char| !c.is_ascii_digit())
+        .take_while(|part| !part.is_empty())
+        .map(|part| part.parse::<u32>().unwrap_or(0));
+    let major = numbers.next().unwrap_or(0);
+    let minor = numbers.next().unwrap_or(0);
+    (major * 10_000 + minor).to_string()
+}
+
+/// What the session's names of relations, schemas, indexes and constraints stand for, for the functions that turn
+/// an identifier into a name or a name into an identifier.
+struct Names {
+    /// The relations and indexes by identifier, with the name the protocol writes (qualified outside the session's
+    /// schema).
+    relations: BTreeMap<i64, String>,
+    /// The identifiers of the relations by schema and name.
+    by_name: BTreeMap<(String, String), i64>,
+    /// The schemas by identifier.
+    schemas: BTreeMap<i64, String>,
+    /// The definition of each primary key's index.
+    index_definitions: BTreeMap<i64, String>,
+    /// The definition of each primary key's constraint.
+    constraint_definitions: BTreeMap<i64, String>,
+}
+
+impl Names {
+    fn of(visible: &Visible, schema: &str) -> Self {
+        let mut names = Self {
+            relations: BTreeMap::new(),
+            by_name: BTreeMap::new(),
+            schemas: BTreeMap::from([
+                (pg_catalog::PG_CATALOG_OID, PG_CATALOG.to_owned()),
+                (pg_catalog::INFORMATION_SCHEMA_OID, INFORMATION_SCHEMA.to_owned()),
+            ]),
+            index_definitions: BTreeMap::new(),
+            constraint_definitions: BTreeMap::new(),
+        };
+        let written = |relation_schema: &str, name: &str| {
+            if relation_schema == schema {
+                quote_ident(name)
+            } else {
+                format!("{}.{}", quote_ident(relation_schema), quote_ident(name))
+            }
+        };
+        for numbered in pg_catalog::numbered(visible) {
+            let name = &numbered.relation.name;
+            names.schemas.insert(numbered.schema_oid, numbered.schema.to_owned());
+            names.relations.insert(numbered.oid, written(numbered.schema, name));
+            names.by_name.insert((numbered.schema.to_owned(), name.clone()), numbered.oid);
+            if numbered.keyed {
+                let key = information_schema::primary_key_name(name);
+                names.relations.insert(numbered.index_oid(), written(numbered.schema, &key));
+                names.index_definitions.insert(
+                    numbered.index_oid(),
+                    format!(
+                        "CREATE UNIQUE INDEX {} ON {} USING btree ({})",
+                        quote_ident(&key),
+                        written(numbered.schema, name),
+                        quote_ident(ID_COLUMN)
+                    ),
+                );
+                names.constraint_definitions.insert(
+                    numbered.constraint_oid,
+                    format!("PRIMARY KEY ({})", quote_ident(ID_COLUMN)),
+                );
+            }
+        }
+        names
+    }
+
+    /// The identifier of a relation written as text: its number, or its name with or without its schema (then
+    /// looked for in `schema`; `pg_class` is the catalogue's own).
+    fn oid_of(&self, text: &str, schema: &str) -> Option<i64> {
+        let text = text.trim();
+        if let Ok(number) = text.parse::<i64>() {
+            return Some(number);
+        }
+        let parts = identifier_parts(text);
+        match parts.as_slice() {
+            [table] if table == "pg_class" => Some(pg_catalog::PG_CLASS_OID),
+            [table] => self.by_name.get(&(schema.to_owned(), table.clone())).copied(),
+            [db, table] if db == PG_CATALOG && table == "pg_class" => {
+                Some(pg_catalog::PG_CLASS_OID)
+            }
+            [db, table] => self.by_name.get(&(db.clone(), table.clone())).copied(),
+            _ => None,
+        }
+    }
+}
+
+/// The functions that turn identifiers into names and back, and the definitions of keys: `pg_get_userbyid`,
+/// `pg_get_indexdef`, `pg_get_constraintdef`, `to_regclass` and `pg_partition_ancestors` (the relation itself: a
+/// collection has no partitions), and those the syntax of casts becomes (`regclass_name`, `regnamespace_name`).
+fn naming_functions(visible: &Visible, schema: &str) -> Vec<Rc<ScalarUDF>> {
+    let names = Rc::new(Names::of(visible, schema));
+    let user = visible.user.clone();
+    let (relations, schemas, indexes, constraints, by_text, ancestors) = (
+        Rc::clone(&names),
+        Rc::clone(&names),
+        Rc::clone(&names),
+        Rc::clone(&names),
+        Rc::clone(&names),
+        Rc::clone(&names),
+    );
+    let (schema_a, schema_b) = (schema.to_owned(), schema.to_owned());
+    vec![
+        int_to_text("pg_get_userbyid", move |oid| {
+            (oid == pg_catalog::USER_OID).then(|| user.clone())
+        }),
+        int_to_text("pg_get_indexdef", move |oid| indexes.index_definitions.get(&oid).cloned()),
+        int_to_text("pg_get_constraintdef", move |oid| {
+            constraints.constraint_definitions.get(&oid).cloned()
+        }),
+        int_to_text("regclass_name", move |oid| {
+            Some(relations.relations.get(&oid).cloned().unwrap_or_else(|| oid.to_string()))
+        }),
+        int_to_text("regnamespace_name", move |oid| {
+            Some(schemas.schemas.get(&oid).cloned().unwrap_or_else(|| oid.to_string()))
+        }),
+        text_to_int("to_regclass", move |text| by_text.oid_of(text, &schema_a)),
+        text_to_int("pg_partition_ancestors", move |text| ancestors.oid_of(text, &schema_b)),
+    ]
+}
+
+/// `current_setting(name)`: the session's variable, or what the protocol's tools read of the server: its version,
+/// its number and the search path (the session's schema).
+fn current_setting(vars: &Vars, facts: &SessionFacts, schema: &str) -> Rc<ScalarUDF> {
+    let version = facts.version.split_whitespace().next().unwrap_or_default().to_owned();
+    let number = version_number(&version);
+    let search_path = format!("\"$user\", {}", quote_ident(schema));
+    let vars = vars.clone();
+    text_to_text("current_setting", move |name| match name.to_ascii_lowercase().as_str() {
+        "server_version" => Some(version.clone()),
+        "server_version_num" => Some(number.clone()),
+        "search_path" => Some(search_path.clone()),
+        other => vars.get(other).map(str::to_owned),
+    })
+}
+
 /// The functions of the introspection for a statement of a session.
 pub fn functions(visible: &Visible, vars: &Vars, facts: &SessionFacts) -> Vec<Rc<ScalarUDF>> {
     let text = |value: &str| ScalarValue::Utf8(Some(value.to_owned()));
@@ -84,7 +377,26 @@ pub fn functions(visible: &Visible, vars: &Vars, facts: &SessionFacts) -> Vec<Rc
         &[text(&schema), text(PG_CATALOG)],
         &DataType::Utf8,
     ));
-    vec![
+    let mut out = naming_functions(visible, &schema);
+    out.push(current_setting(vars, facts, &schema));
+    out.push(text_to_text("quote_ident", |name| Some(quote_ident(name))));
+    out.push(parse_ident());
+    out.push(per_row(
+        "pg_relation_is_publishable",
+        vec![DataType::Utf8],
+        ScalarValue::Boolean(Some(false)),
+    ));
+    out.push(per_row(
+        "has_any_column_privilege",
+        vec![DataType::Utf8, DataType::Utf8],
+        ScalarValue::Boolean(Some(true)),
+    ));
+    out.push(per_row(
+        "pg_get_statisticsobjdef_columns",
+        vec![DataType::Int64],
+        ScalarValue::Utf8(None),
+    ));
+    out.extend([
         constant("version", Vec::new(), text(&facts.version)),
         constant("current_database", Vec::new(), text(&visible.current_database)),
         constant("current_schema", Vec::new(), text(&schema)),
@@ -107,5 +419,6 @@ pub fn functions(visible: &Visible, vars: &Vars, facts: &SessionFacts) -> Vec<Rc
             vec![DataType::Utf8, DataType::Utf8],
             ScalarValue::Boolean(Some(true)),
         ),
-    ]
+    ]);
+    out
 }

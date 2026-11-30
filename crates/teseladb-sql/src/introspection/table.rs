@@ -4,9 +4,10 @@
 use std::rc::Rc;
 
 use teseladb_columns::array::{
-    ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray,
+    ArrayRef, BooleanArray, Float64Array, Int64Array, ListArray, ListBuilder, RecordBatch,
+    StringArray, StringBuilder,
 };
-use teseladb_columns::datatypes::{DataType, Field, Schema};
+use teseladb_columns::datatypes::{DataType, Field, Int64Type, Schema};
 
 /// The type of a column of an introspection table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,6 +20,10 @@ pub enum Kind {
     Bool,
     /// A double.
     Float,
+    /// A list of integers (the protocol's `int2[]` and `oid[]` columns, such as a key's columns).
+    IntList,
+    /// A list of texts (the protocol's `text[]`, `char[]` and `aclitem[]` columns).
+    TextList,
 }
 
 /// A value of a row.
@@ -32,6 +37,10 @@ pub enum Cell {
     Bool(bool),
     /// A double.
     Float(f64),
+    /// A list of integers.
+    IntList(Vec<i64>),
+    /// A list of texts.
+    TextList(Vec<String>),
     /// NULL.
     Null,
 }
@@ -71,6 +80,8 @@ pub fn schema(columns: &[(&str, Kind)]) -> Schema {
                     Kind::Int => DataType::Int64,
                     Kind::Bool => DataType::Boolean,
                     Kind::Float => DataType::Float64,
+                    Kind::IntList => DataType::new_list(DataType::Int64, true),
+                    Kind::TextList => DataType::new_list(DataType::Utf8, true),
                 };
                 Field::new(*name, data_type, true)
             })
@@ -102,6 +113,27 @@ pub fn batch(columns: &[(&str, Kind)], rows: &[Vec<Cell>]) -> RecordBatch {
                     Cell::Float(v) => Some(*v),
                     _ => None,
                 }))),
+                Kind::IntList => Rc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(
+                    cells.map(|c| match c {
+                        Cell::IntList(v) => Some(v.iter().map(|n| Some(*n)).collect::<Vec<_>>()),
+                        _ => None,
+                    }),
+                )),
+                Kind::TextList => {
+                    let mut lists = ListBuilder::new(StringBuilder::new());
+                    for cell in cells {
+                        match cell {
+                            Cell::TextList(values) => {
+                                for value in values {
+                                    lists.values().append_value(value);
+                                }
+                                lists.append(true);
+                            }
+                            _ => lists.append(false),
+                        }
+                    }
+                    Rc::new(lists.finish())
+                }
             };
             array
         })

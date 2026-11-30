@@ -10,8 +10,7 @@ pub const DEFAULT_AUTH_SOURCE: &str = "admin";
 pub const TLS_YES: u8 = b'S';
 /// The answer to a request of TLS or of GSS encryption the node does not take.
 pub const ENCRYPTION_NO: u8 = b'N';
-/// The version of the protocol's server the node announces, which the tools accept; TeselaDB's follows it.
-pub const ANNOUNCED_SERVER_VERSION: &str = "16.0";
+pub use teseladb_names::sql_wire_types::ANNOUNCED_SERVER_VERSION;
 
 /// What the start of a session says.
 #[derive(Clone, Debug, PartialEq, Eq)]

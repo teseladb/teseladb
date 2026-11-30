@@ -10,6 +10,7 @@ mod functions;
 mod information_schema;
 mod pg_catalog;
 pub mod pg_types;
+pub mod syntax;
 pub mod table;
 
 use std::rc::Rc;
