@@ -1,4 +1,4 @@
-//! The checker `sql-equivalence` (025 FR-088, T082): the rows of a statement must be those of its equivalent
+//! The checker `sql_equivalence` (025 FR-088, T082): the rows of a statement must be those of its equivalent
 //! aggregation at the same mark, value by value, where the two semantics agree. Integers compare as integers
 //! whatever their width, floats to the sixth decimal, a null and a missing field are both null.
 
@@ -7,7 +7,7 @@ use teseladb_columns::record_batch::RecordBatch;
 use teseladb_sqlplan::common::ScalarValue;
 
 /// The checker's name.
-pub const CHECKER: &str = "sql-equivalence";
+pub const CHECKER: &str = "sql_equivalence";
 
 /// A value of a row, as both sides compare it.
 #[derive(Debug, Clone, PartialEq)]

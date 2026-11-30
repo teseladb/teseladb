@@ -2,13 +2,14 @@
 //! that cut it, and a statement from the families whose semantics agree
 //! with an aggregation's (groups with their sums, counts, extremes and means; the first rows of an order; a filter);
 //! the statement runs over its ranges' fragments read at the mark, with steps of a drawn budget, and must give the
-//! rows the reference aggregation gives over the documents at the same mark (`sql-equivalence`). The same statement
+//! rows the reference aggregation gives over the documents at the same mark (`sql_equivalence`). The same statement
 //! with `random()` and `now()` gives the same rows twice under the same seed, and `now()` is the statement's
 //! instant (FR-040).
 //!
-//! The fragments' reads are modelled here: the node's fragment opens its range at the statement's mark (the
-//! `SqlFragment` frame carries it). A fragment that reads after the later write is what the checker must catch (a
-//! test below); the faulty variant that does it belongs in the node's fragment path, where the mark is chosen.
+//! The fragments' reads are modelled here: each turn also draws a write after the statement's mark, and each
+//! fragment reads its range at the mark the node's fragment path picks, `teseladb_sqlexec::fragment_mark::
+//! fragment_read_mark` (the `SqlFragment` frame carries the statement's). The faulty variant
+//! `sql_fragment_other_mark` makes the first fragment read after the write, which `sql_equivalence` catches (T083).
 
 use std::rc::Rc;
 
@@ -19,6 +20,7 @@ use teseladb_columns::datatypes::{DataType, Field, Schema, SchemaRef};
 use teseladb_columns::record_batch::RecordBatch;
 use teseladb_exec::reference::Reference;
 use teseladb_raftlog::Completions;
+use teseladb_sqlexec::fragment_mark::fragment_read_mark;
 use teseladb_sqlexec::memory::MemoryCatalogue;
 use teseladb_sqlexec::operator::StatementEnv;
 use teseladb_sqlexec::stage::RangeInfo;
@@ -75,13 +77,15 @@ impl Sql {
     /// One turn: a statement against its aggregation, and the reproducibility of the clock and the seed.
     fn turn(&mut self, w: &mut World) {
         let before = documents(w);
+        // A write after the statement's mark: its fragments must not see it.
+        let after = later(w, &before);
         let cuts = ranges(w, before.len());
         let pair = statement(w);
         let seed = w.rng.range(0, u64::MAX);
         let units = [None, Some(1), Some(7), Some(97)][w.rng.range(0, 4) as usize];
         let now = EPOCH_MICROS + (w.now().as_nanos() / 1_000) as i64;
         let env = StatementEnv::new(now, seed, MemoryAccount::new(1 << 30));
-        let catalogue = match catalogue(&before, &cuts) {
+        let catalogue = match catalogue([&before, &after], &cuts) {
             Ok(catalogue) => catalogue,
             Err(error) => return self.fail(error),
         };
@@ -129,13 +133,8 @@ fn documents(w: &mut World) -> Vec<Document> {
         .collect()
 }
 
-/// The documents after a write that came after the statement's mark: some have `n` raised by 100. What a fragment
-/// reading at another mark would see (the test of the checker; the node's faulty variant, once its fragment path
-/// runs here).
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read by the test until the node's fragment path runs here")
-)]
+/// The documents after a write that came after the statement's mark: the first and some others have `n` raised by
+/// 100. What a fragment reading at a later mark sees.
 fn later(w: &mut World, before: &[Document]) -> Vec<Document> {
     before
         .iter()
@@ -258,18 +257,24 @@ fn batch(docs: &[Document]) -> Result<RecordBatch, String> {
     RecordBatch::try_new(schema(), columns).map_err(|error| format!("a batch: {error}"))
 }
 
-/// What the fragment of a range reads: its documents at the statement's mark.
-fn fragment_rows(at_mark: &[Document], range: std::ops::Range<usize>) -> &[Document] {
-    &at_mark[range]
+/// What the fragment `index` of a range reads: its documents at the mark the node's fragment path picks
+/// (`fragment_read_mark`), the statement's (0) or the one after the later write (1).
+fn fragment_rows(
+    marks: [&[Document]; 2],
+    index: usize,
+    range: std::ops::Range<usize>,
+) -> &[Document] {
+    let mark = fragment_read_mark(0_usize, index, |mark| mark + 1);
+    &marks[mark.min(1)][range]
 }
 
-/// The catalogue with the collection `c`, each range read by its fragment at the mark.
-fn catalogue(at_mark: &[Document], cuts: &[usize]) -> Result<MemoryCatalogue, String> {
+/// The catalogue with the collection `c`, each range read by its fragment.
+fn catalogue(marks: [&[Document]; 2], cuts: &[usize]) -> Result<MemoryCatalogue, String> {
     let mut batches = Vec::new();
     let mut infos = Vec::new();
     let mut from = 0;
     for (index, &to) in cuts.iter().enumerate() {
-        let rows = fragment_rows(at_mark, from..to.max(from));
+        let rows = fragment_rows(marks, index, from..to.max(from));
         batches.push(batch(rows)?);
         infos.push(RangeInfo { id: index as u64 + 1, node: 0, rows: rows.len() as u64 });
         from = to.max(from);

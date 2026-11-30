@@ -839,6 +839,7 @@ own	crates/teseladb-sqlexec/src/exchange/sender.rs
 own	crates/teseladb-sqlexec/src/expand.rs
 own	crates/teseladb-sqlexec/src/filter.rs
 own	crates/teseladb-sqlexec/src/fragment.rs
+own	crates/teseladb-sqlexec/src/fragment_mark.rs
 own	crates/teseladb-sqlexec/src/join/hash.rs
 own	crates/teseladb-sqlexec/src/join/mod.rs
 own	crates/teseladb-sqlexec/src/join/nested_loop.rs

@@ -12,6 +12,7 @@ pub mod exchange;
 pub mod expand;
 pub mod filter;
 pub mod fragment;
+pub mod fragment_mark;
 pub mod join;
 pub mod limit;
 pub mod memory;
