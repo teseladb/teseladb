@@ -58,12 +58,33 @@ pub fn record_error(e: &str) {
     }
 }
 
-/// The figures as a document, by [`NAMES`], and `lastError` once a pass failed.
+/// The stored documents the archive's passes skipped because they do not read as documents (`corruptSkipped`).
+static CORRUPT_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// A stored document of collection `collection` at `key` that does not read as a document, with `error`: counted
+/// in `corruptSkipped` and logged at warn with the collection and the key; the pass goes on without it.
+pub fn corrupt_skipped(collection: u32, key: &[u8], error: &dyn std::fmt::Display) {
+    CORRUPT_SKIPPED.fetch_add(1, Ordering::Relaxed);
+    let key: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    let what = format!(
+        "An archive pass skipped a stored document that does not read (collection {collection}, key {key})"
+    );
+    crate::log::defer_failure(crate::log::Level::Warn, &what, error);
+}
+
+/// The stored documents skipped as unreadable since the node started.
+#[must_use]
+pub fn corrupt_skipped_count() -> u64 {
+    CORRUPT_SKIPPED.load(Ordering::Relaxed)
+}
+
+/// The figures as a document, by [`NAMES`], `corruptSkipped`, and `lastError` once a pass failed.
 pub fn document() -> Document {
     let mut d = Document::new();
     for (name, slot) in NAMES.iter().zip(&FIGURES) {
         d = d.with(*name, i64::try_from(slot.load(Ordering::Relaxed)).unwrap_or(i64::MAX));
     }
+    d = d.with("corruptSkipped", i64::try_from(corrupt_skipped_count()).unwrap_or(i64::MAX));
     match LAST_ERROR.lock().map(|e| e.clone()) {
         Ok(e) if !e.is_empty() => d.with("lastError", e),
         _ => d,
@@ -320,6 +341,16 @@ mod tests {
         let d = document();
         assert_eq!(d.get("filesWritten"), Some(&teseladb_bson::Value::Int64(2)));
         assert_eq!(d.get("rowsWritten"), Some(&teseladb_bson::Value::Int64(7)));
-        assert_eq!(d.len(), NAMES.len());
+        // The figures by name and the count of the documents skipped as unreadable.
+        assert_eq!(d.len(), NAMES.len() + 1);
+    }
+
+    #[test]
+    fn a_stored_document_that_does_not_read_is_counted_in_corrupt_skipped() {
+        let before = corrupt_skipped_count();
+        corrupt_skipped(7, &[0x01, 0xab], &"the document ends early");
+        assert!(corrupt_skipped_count() > before);
+        let shown = document().get("corruptSkipped").cloned();
+        assert!(matches!(shown, Some(teseladb_bson::Value::Int64(n)) if n >= 1), "{shown:?}");
     }
 }

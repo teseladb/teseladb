@@ -1748,7 +1748,18 @@ impl NodeLogic {
             Step::Demote(v, _) => ConfChange { kind: ConfChangeKind::Remove, node: v },
             Step::Readd(n) => ConfChange { kind: ConfChangeKind::AddLearner, node: n },
         };
-        self.promoting = self.core.propose_conf_change(GROUP0, cc, self.now).ok();
+        // A change Group 0 refuses is not under way (nothing is promoting); the log says why it was refused.
+        self.promoting = match self.core.propose_conf_change(GROUP0, cc, self.now) {
+            Ok(op) => Some(op),
+            Err(e) => {
+                crate::log::defer_failure(
+                    crate::log::Level::Warn,
+                    "Group 0 refused a change of a non-voting node's place",
+                    &format!("{e:?}"),
+                );
+                None
+            }
+        };
         self.promoting.is_some()
     }
 
