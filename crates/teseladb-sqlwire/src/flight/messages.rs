@@ -281,11 +281,13 @@ impl Action {
     }
 }
 
-/// The body of the `CancelFlightInfo` action (`CancelFlightInfoRequest`, not inside an `Any`): the flight whose
-/// statement is cancelled.
+/// The status of `CancelFlightInfoResult` that says the cancellation is done.
+pub const CANCEL_STATUS_CANCELLED: u64 = 1;
+
+/// The body of the action `CancelFlightInfo`: the flight whose work to cancel, as `GetFlightInfo` gave it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CancelFlightInfoRequest {
-    /// The flight, as `GetFlightInfo` answered it.
+    /// The flight.
     pub info: FlightInfo,
 }
 
@@ -299,63 +301,63 @@ impl CancelFlightInfoRequest {
 
     /// Reads one.
     pub fn decode(bytes: &[u8]) -> Result<CancelFlightInfoRequest, DecodeError> {
-        let mut info = FlightInfo::default();
+        let mut r = CancelFlightInfoRequest::default();
         fields(bytes, |f, v| {
             if f == 1 {
-                info = FlightInfo::decode(v.bytes()?)?;
+                r.info = FlightInfo::decode(v.bytes()?)?;
             }
             Ok(())
         })?;
-        Ok(CancelFlightInfoRequest { info })
+        Ok(r)
     }
 }
 
-/// How a cancellation ended (`CancelStatus` of `CancelFlightInfoResult`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CancelStatus {
-    /// Unknown.
-    Unspecified,
-    /// The statement was cancelled.
-    Cancelled,
-    /// The cancellation is on its way.
-    Cancelling,
-    /// The statement cannot be cancelled.
-    NotCancellable,
+/// The bytes of `CancelFlightInfoResult` with `status` (a `CancelStatus`).
+pub fn cancel_result(status: u64) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.uint(1, status);
+    w.out
 }
 
-impl CancelStatus {
-    fn number(self) -> u64 {
-        match self {
-            CancelStatus::Unspecified => 0,
-            CancelStatus::Cancelled => 1,
-            CancelStatus::Cancelling => 2,
-            CancelStatus::NotCancellable => 3,
+/// The status of a `CancelFlightInfoResult`.
+pub fn decode_cancel_result(bytes: &[u8]) -> Result<u64, DecodeError> {
+    let mut status = 0;
+    fields(bytes, |f, v| {
+        if f == 1 {
+            status = v.uint()?;
         }
-    }
+        Ok(())
+    })?;
+    Ok(status)
+}
 
-    /// The bytes of the `CancelFlightInfoResult` with this status, the body of the action's result.
-    pub fn encode_result(self) -> Vec<u8> {
-        let mut w = Writer::default();
-        w.uint(1, self.number());
-        w.out
-    }
+/// The `PutResult` of a `DoPut` that bound the parameters of a prepared statement: its `app_metadata` is a
+/// `DoPutPreparedStatementResult` with the statement's handle, which stays the same on the node.
+pub fn put_result(handle: &[u8]) -> Vec<u8> {
+    let mut result = Writer::default();
+    result.present_bytes(1, handle);
+    let mut w = Writer::default();
+    w.bytes(1, &result.out);
+    w.out
+}
 
-    /// The status of a `CancelFlightInfoResult`.
-    pub fn decode_result(bytes: &[u8]) -> Result<CancelStatus, DecodeError> {
-        let mut status = CancelStatus::Unspecified;
-        fields(bytes, |f, v| {
-            if f == 1 {
-                status = match v.uint()? {
-                    1 => CancelStatus::Cancelled,
-                    2 => CancelStatus::Cancelling,
-                    3 => CancelStatus::NotCancellable,
-                    _ => CancelStatus::Unspecified,
-                };
-            }
-            Ok(())
-        })?;
-        Ok(status)
-    }
+/// The handle of the `DoPutPreparedStatementResult` of a `PutResult`, if it has one.
+pub fn decode_put_result(bytes: &[u8]) -> Result<Option<Vec<u8>>, DecodeError> {
+    let mut metadata: &[u8] = &[];
+    fields(bytes, |f, v| {
+        if f == 1 {
+            metadata = v.bytes()?;
+        }
+        Ok(())
+    })?;
+    let mut handle = None;
+    fields(metadata, |f, v| {
+        if f == 1 {
+            handle = Some(v.bytes()?.to_vec());
+        }
+        Ok(())
+    })?;
+    Ok(handle)
 }
 
 /// The schema of a flight, alone (`SchemaResult`).

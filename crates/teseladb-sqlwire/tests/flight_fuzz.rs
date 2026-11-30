@@ -32,8 +32,16 @@ impl FlightEngine for Engine {
         Ok(schema())
     }
 
-    fn run(&mut self, _sql: &str) -> Result<Batches, Status> {
-        Ok(Box::new(std::iter::once(Ok(RecordBatch::new_empty(schema())))))
+    fn parameters(&self, sql: &str) -> Result<usize, Status> {
+        Ok(sql.matches('$').count())
+    }
+
+    fn run(
+        &mut self,
+        _sql: &str,
+        _parameters: &[teseladb_sqlwire::types::Value],
+    ) -> Result<(SchemaRef, Batches), Status> {
+        Ok((schema(), Box::new(std::iter::once(Ok(RecordBatch::new_empty(schema()))))))
     }
 
     fn catalog(&self) -> String {
@@ -86,7 +94,28 @@ fn samples() -> Vec<Vec<u8>> {
             data_body: vec![1, 0, 0, 0, 0, 0, 0, 0],
         }
         .encode(),
+        // The parameters of the statement every service of the test prepares first ([`prepared`]).
+        FlightData {
+            descriptor: Some(FlightDescriptor::of_command(&Command::PreparedStatementQuery {
+                handle: b"p1".to_vec(),
+            })),
+            data_header: teseladb_columns::ipc::schema_message(&schema()).expect("schema").metadata,
+            app_metadata: Vec::new(),
+            data_body: Vec::new(),
+        }
+        .encode(),
     ]
+}
+
+/// A service with the statement `p1`, which takes one parameter, so that `DoPut` reaches its parameters.
+fn prepared() -> FlightService {
+    let mut service = FlightService::default();
+    let create = Action {
+        kind: "CreatePreparedStatement".into(),
+        body: Command::CreatePreparedStatementRequest { query: "SELECT $1".into() }.to_any(),
+    };
+    service.call("DoAction", &[create.encode()], &mut Engine).expect("prepared");
+    service
 }
 
 fn drain(answer: Answer) {
@@ -106,7 +135,7 @@ fn try_all(bytes: &[u8], service: &mut FlightService) {
     let _ = Ticket::decode(bytes);
     let _ = Action::decode(bytes);
     let _ = Command::from_any(bytes);
-    for method in ["GetFlightInfo", "GetSchema", "DoGet", "DoAction", "Handshake"] {
+    for method in ["GetFlightInfo", "GetSchema", "DoGet", "DoAction", "DoPut", "Handshake"] {
         if let Ok(answer) = service.call(method, &[bytes.to_vec()], &mut Engine) {
             drain(answer);
         }
@@ -123,7 +152,7 @@ fn budget() -> Budget {
 #[test]
 fn damaged_messages_give_an_answer_or_a_status() {
     let samples = samples();
-    let mut service = FlightService::default();
+    let mut service = prepared();
     let start = Instant::now();
     fuzz::run(
         budget(),
@@ -136,7 +165,7 @@ fn damaged_messages_give_an_answer_or_a_status() {
             try_all(&fuzz::damage(rng, bytes, 4, other), &mut service);
             if rng.random_bool(0.01) {
                 // A service that has seen damaged calls goes on as a new one would.
-                service = FlightService::default();
+                service = prepared();
             }
         },
     );
@@ -144,7 +173,7 @@ fn damaged_messages_give_an_answer_or_a_status() {
 
 #[test]
 fn random_bytes_give_an_answer_or_a_status() {
-    let mut service = FlightService::default();
+    let mut service = prepared();
     let start = Instant::now();
     fuzz::run(
         budget(),

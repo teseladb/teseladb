@@ -23,12 +23,9 @@ use teseladb_io::engine::disk::DiskPlace;
 use teseladb_server::node::{Node, NodeConfig};
 use teseladb_server::sql::flight::FlightPortConfig;
 use teseladb_sqlwire::flight::messages::{
-    Action, CancelFlightInfoRequest, CancelStatus, Command, FlightData, FlightDescriptor,
-    FlightInfo,
+    Action, Command, FlightData, FlightDescriptor, FlightInfo,
 };
-use teseladb_sqlwire::flight::service::{
-    ACTION_CANCEL_FLIGHT_INFO, ACTION_CLOSE_PREPARED, ACTION_CREATE_PREPARED,
-};
+use teseladb_sqlwire::flight::service::{ACTION_CLOSE_PREPARED, ACTION_CREATE_PREPARED};
 
 /// A node with the port of Flight SQL in clear and a few orders in `shop`.
 fn node() -> Node {
@@ -177,9 +174,13 @@ fn open_cursors(c: &mut Client) -> i64 {
 
 /// 025 T229 (FR-076): `CancelFlightInfo` with the `FlightInfo` of a `DoGet` that streams stops that `DoGet`
 /// (`CANCELLED`) and kills its cursor, which ends its statement; the action answers `CANCELLED`, and once nothing of
-/// the flight runs, `NOT_FOUND`.
+/// the flight runs it still answers `CANCELLED` (the flight's work is done either way).
 #[test]
 fn cancel_flight_info_stops_the_stream_of_its_flight_and_frees_its_cursor() {
+    use teseladb_sqlwire::flight::messages::{
+        CANCEL_STATUS_CANCELLED, CancelFlightInfoRequest, decode_cancel_result,
+    };
+    use teseladb_sqlwire::flight::service::ACTION_CANCEL;
     let node = node();
     let mut c = Client::new(&node);
     let r = c.run("admin", Document::new().with("setParameter", 1).with("sqlBatchRows", 2_i64));
@@ -198,7 +199,7 @@ fn cancel_flight_info_stops_the_stream_of_its_flight_and_frees_its_cursor() {
     let streaming = h2.send("DoGet", &[flight.endpoints[0].ticket.encode()], SHOP);
     common::until("the stream's cursor to open", || (open_cursors(&mut c) == 1).then_some(()));
     let cancel = Action {
-        kind: ACTION_CANCEL_FLIGHT_INFO.into(),
+        kind: ACTION_CANCEL.into(),
         body: CancelFlightInfoRequest { info: flight }.encode(),
     };
     let cancelling = h2.send("DoAction", &[cancel.encode()], SHOP);
@@ -206,15 +207,17 @@ fn cancel_flight_info_stops_the_stream_of_its_flight_and_frees_its_cursor() {
     let (stream, cancelled) = (got.next().unwrap(), got.next().unwrap());
     assert_eq!(cancelled.status, 0, "{cancelled:?}");
     let body = Action::decode_result(&cancelled.messages[0]).unwrap();
-    assert_eq!(CancelStatus::decode_result(&body).unwrap(), CancelStatus::Cancelled);
+    assert_eq!(decode_cancel_result(&body), Ok(CANCEL_STATUS_CANCELLED));
     assert_eq!(stream.status, Code::Cancelled as i32, "{:?}", stream.status);
     assert!(stream.messages.len() < 500_000, "the stream stopped before its end");
     common::until("the cursor of the cancelled stream to go", || {
         (open_cursors(&mut c) == 0).then_some(())
     });
-    // Nothing of the flight runs now.
+    // Nothing of the flight runs now: the cancellation still answers CANCELLED.
     let again = h2.call("DoAction", &[cancel.encode()], SHOP);
-    assert_eq!(again.status, Code::NotFound as i32, "{again:?}");
+    assert_eq!(again.status, 0, "{again:?}");
+    let body = Action::decode_result(&again.messages[0]).unwrap();
+    assert_eq!(decode_cancel_result(&body), Ok(CANCEL_STATUS_CANCELLED));
     node.stop();
 }
 
@@ -296,13 +299,104 @@ fn a_prepared_statement_runs_until_it_is_closed() {
     node.stop();
 }
 
+/// The contract's `DoAction` takes `CancelFlightInfo` (FR-076): with the `FlightInfo` of a query it answers one
+/// `Result` whose status is `CANCELLED`, and the connection serves its next call; an action the node does not take
+/// (a client's `CloseSession` on disconnect) is `UNIMPLEMENTED`.
+#[test]
+fn cancel_flight_info_answers_cancelled_and_other_actions_are_not_served() {
+    use teseladb_sqlwire::flight::messages::{
+        CANCEL_STATUS_CANCELLED, CancelFlightInfoRequest, decode_cancel_result,
+    };
+    use teseladb_sqlwire::flight::service::ACTION_CANCEL;
+    let node = node();
+    let mut h2 = H2::connect(node.flight_addrs()[0]);
+    let query = Command::StatementQuery { query: "SELECT _id FROM orders".into() };
+    let planned = info(&mut h2, &query, SHOP);
+    assert_eq!(planned.status, 0, "{planned:?}");
+    let flight = FlightInfo::decode(&planned.messages[0]).unwrap();
+    let cancel = Action {
+        kind: ACTION_CANCEL.into(),
+        body: CancelFlightInfoRequest { info: flight }.encode(),
+    };
+    let cancelled = h2.call("DoAction", &[cancel.encode()], SHOP);
+    assert_eq!(cancelled.status, 0, "{cancelled:?}");
+    let body = Action::decode_result(&cancelled.messages[0]).unwrap();
+    assert_eq!(decode_cancel_result(&body), Ok(CANCEL_STATUS_CANCELLED));
+    let close_session = Action { kind: "CloseSession".into(), body: Vec::new() };
+    let refused = h2.call("DoAction", &[close_session.encode()], SHOP);
+    assert_eq!(refused.status, Code::Unimplemented as i32, "{refused:?}");
+    let (_, got) = info_and_fetch(&mut h2, &query, SHOP);
+    assert_eq!(got.iter().map(RecordBatch::num_rows).sum::<usize>(), 5);
+    node.stop();
+}
+
+/// The contract's `DoPut` takes the parameters of a prepared statement (FR-076): the statement announces its `$1`,
+/// is described with it NULL, and runs with the value `DoPut` bound, of the type it came with.
+#[test]
+fn a_prepared_statement_runs_with_the_parameters_do_put_binds() {
+    use teseladb_columns::ipc::{batch_messages, schema_message, schema_of_message};
+    use teseladb_columns::schema::{Field, Schema};
+    use teseladb_sqlwire::flight::messages::decode_put_result;
+    let node = node();
+    let mut h2 = H2::connect(node.flight_addrs()[0]);
+    let create = Action {
+        kind: ACTION_CREATE_PREPARED.into(),
+        body: Command::CreatePreparedStatementRequest {
+            query: "SELECT _id FROM orders WHERE _id >= $1 ORDER BY _id".into(),
+        }
+        .to_any(),
+    };
+    let created = h2.call("DoAction", &[create.encode()], SHOP);
+    assert_eq!(created.status, 0, "{created:?}");
+    let body = Action::decode_result(&created.messages[0]).unwrap();
+    let Ok(Command::CreatePreparedStatementResult { handle, dataset_schema, parameter_schema }) =
+        Command::from_any(&body)
+    else {
+        panic!("not a prepared statement");
+    };
+    assert_eq!(schema_of_message(&dataset_schema).unwrap().field(0).name(), "_id");
+    assert_eq!(schema_of_message(&parameter_schema).unwrap().fields().len(), 1);
+    let values = RecordBatch::try_new(
+        std::rc::Rc::new(Schema::new(vec![Field::new("from", DataType::Int64, true)])),
+        vec![std::rc::Rc::new(Int64Array::from(vec![3]))],
+    )
+    .unwrap();
+    let schema = schema_message(&values.schema()).unwrap();
+    let mut data = vec![FlightData {
+        descriptor: Some(FlightDescriptor::of_command(&Command::PreparedStatementQuery {
+            handle: handle.clone(),
+        })),
+        data_header: schema.metadata,
+        app_metadata: Vec::new(),
+        data_body: schema.body,
+    }];
+    data.extend(batch_messages(&values).unwrap().into_iter().map(|m| FlightData {
+        descriptor: None,
+        data_header: m.metadata,
+        app_metadata: Vec::new(),
+        data_body: m.body,
+    }));
+    let messages: Vec<Vec<u8>> = data.iter().map(FlightData::encode).collect();
+    let put = h2.call("DoPut", &messages, SHOP);
+    assert_eq!(put.status, 0, "{put:?}");
+    assert_eq!(decode_put_result(&put.messages[0]), Ok(Some(handle.clone())));
+    let run = Command::PreparedStatementQuery { handle };
+    let (_, got) = info_and_fetch(&mut h2, &run, SHOP);
+    assert_eq!(got.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+    node.stop();
+}
+
 #[test]
 fn writes_errors_and_the_handshake_get_their_states() {
     let node = node();
     let mut h2 = H2::connect(node.flight_addrs()[0]);
     let write = Command::StatementUpdate { query: "DELETE FROM orders".into() };
     assert_eq!(info(&mut h2, &write, SHOP).status, Code::Unimplemented as i32);
-    assert_eq!(h2.call("DoPut", &[Vec::new()], SHOP).status, Code::Unimplemented as i32);
+    let put_write = FlightData {
+        descriptor: Some(FlightDescriptor::of_command(&write)),
+        ..FlightData::default()
+    };
+    assert_eq!(h2.call("DoPut", &[put_write.encode()], SHOP).status, Code::Unimplemented as i32);
     let syntax = Command::StatementQuery { query: "SELEC 1".into() };
     assert_eq!(info(&mut h2, &syntax, SHOP).status, Code::InvalidArgument as i32);
     let handshake = h2.call("Handshake", &[Vec::new()], &[]);

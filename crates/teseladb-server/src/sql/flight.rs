@@ -42,9 +42,9 @@ use teseladb_http::http1::Request;
 use teseladb_http::http2::Protocol;
 use teseladb_http::server::{Conn, Incoming, Settings};
 use teseladb_rest::api::Executor;
-use teseladb_sqlwire::flight::messages::Ticket;
 use teseladb_sqlwire::flight::service::{
-    Answer, Batches, FlightEngine, FlightService, FlightStream, InfoValue, TableEntry,
+    Answer, Batches, FlightEngine, FlightService, FlightStream, InfoValue, PATTERN_ESCAPE,
+    TableEntry,
 };
 
 use super::ports::{
@@ -76,10 +76,49 @@ const ALPN_H2: &[u8] = b"h2";
 const HANDSHAKE: Duration = Duration::from_secs(10);
 /// Most connections open at once on the port before `--maxConns` counts them.
 const MAX_CONNECTIONS: usize = 10_000;
-/// The identifiers of Flight SQL's own information.
+/// The identifiers of Flight SQL's own information (`SqlInfo` of its definition).
 const INFO_SERVER_NAME: u32 = 0;
 const INFO_SERVER_VERSION: u32 = 1;
+const INFO_FORMAT_VERSION: u32 = 2;
 const INFO_READ_ONLY: u32 = 3;
+const INFO_SQL: u32 = 4;
+const INFO_SUBSTRAIT: u32 = 5;
+const INFO_TRANSACTION: u32 = 8;
+const INFO_CANCEL: u32 = 9;
+const INFO_BULK_INGESTION: u32 = 10;
+const INFO_INGEST_TRANSACTIONS: u32 = 11;
+const INFO_DDL_CATALOG: u32 = 500;
+const INFO_DDL_SCHEMA: u32 = 501;
+const INFO_DDL_TABLE: u32 = 502;
+const INFO_IDENTIFIER_QUOTE: u32 = 504;
+const INFO_ALL_TABLES_SELECTABLE: u32 = 506;
+const INFO_SEARCH_STRING_ESCAPE: u32 = 513;
+const INFO_EXTRA_NAME_CHARACTERS: u32 = 514;
+const INFO_COLUMN_ALIASING: u32 = 515;
+const INFO_NULL_PLUS_NULL_IS_NULL: u32 = 516;
+const INFO_TABLE_CORRELATION_NAMES: u32 = 518;
+const INFO_DIFFERENT_TABLE_CORRELATION_NAMES: u32 = 519;
+const INFO_EXPRESSIONS_IN_ORDER_BY: u32 = 520;
+const INFO_ORDER_BY_UNRELATED: u32 = 521;
+const INFO_SCHEMA_TERM: u32 = 529;
+const INFO_CATALOG_TERM: u32 = 531;
+const INFO_CATALOG_AT_START: u32 = 532;
+const INFO_SELECT_FOR_UPDATE: u32 = 536;
+const INFO_STORED_PROCEDURES: u32 = 537;
+const INFO_CORRELATED_SUBQUERIES: u32 = 539;
+const INFO_DEFAULT_ISOLATION: u32 = 562;
+const INFO_TRANSACTIONS_SUPPORTED: u32 = 563;
+const INFO_DDL_COMMITS_TRANSACTION: u32 = 565;
+const INFO_DDL_IN_TRANSACTION_IGNORED: u32 = 566;
+const INFO_BATCH_UPDATES: u32 = 572;
+const INFO_SAVEPOINTS: u32 = 573;
+const INFO_NAMED_PARAMETERS: u32 = 574;
+const INFO_STORED_FUNCTIONS_CALL_SYNTAX: u32 = 576;
+/// `SQL_SUPPORTED_TRANSACTION_NONE` and `SQL_TRANSACTION_NONE`: the SQL of the node reads outside transactions.
+const NO_TRANSACTIONS: i32 = 0;
+/// The version of the columnar format's library the node's columns crate was brought from (FR-002), which clients
+/// show as the server's version of the format.
+const FORMAT_VERSION: &str = "60.1.0";
 /// What the reader asks of the socket at a time.
 const INPUT: ConnectedSocketInputStreamConfig = ConnectedSocketInputStreamConfig {
     buffer_size: 16 << 10,
@@ -243,7 +282,7 @@ struct Ctx {
     free: Pin<Rc<ConditionVariable>>,
     /// The cancellation of each call running, by stream.
     cancels: RefCell<BTreeMap<u32, Arc<AtomicBool>>>,
-    /// The ticket of each `DoGet` streaming, by stream: what `CancelFlightInfo` names.
+    /// The ticket of each `DoGet` streaming, by stream, which `CancelFlightInfo` stops by its tickets.
     tickets: RefCell<BTreeMap<u32, Vec<u8>>>,
     /// The tenants the connection counts for: each call's credential counts it in its own tenant once (FR-079).
     counted: RefCell<BTreeSet<u32>>,
@@ -252,6 +291,15 @@ struct Ctx {
     write: Pin<Rc<ConditionVariable>>,
     /// Wakes the task that closes the connection once it stays idle past its deadline.
     deadline: Pin<Rc<ConditionVariable>>,
+    /// The most bytes of a message of a call ([`max_incoming`]).
+    max_incoming: usize,
+}
+
+/// The most bytes of a message of a call: what a body of the HTTP port takes (019 FR-003), as the contract of HTTP
+/// and Flight of 025 says, and not the 4 MiB gRPC takes by default: a long statement or the parameters of `DoPut`
+/// may pass that.
+fn max_incoming(settings: &Settings) -> usize {
+    settings.http2.max_body
 }
 
 impl Ctx {
@@ -296,22 +344,6 @@ impl Ctx {
         c.stream(id, &framed);
         drop(c);
         self.kick();
-    }
-
-    /// Cancels the `DoGet` calls of the connection that stream one of `tickets` (`CancelFlightInfo`): each stops before
-    /// its next message and its cursor is killed, which ends its statement, as when the client resets the stream.
-    /// Whether one was streaming.
-    fn cancel_tickets(&self, tickets: &[Vec<u8>]) -> bool {
-        let streaming = self.tickets.borrow();
-        let cancels = self.cancels.borrow();
-        let mut any = false;
-        for (id, _) in streaming.iter().filter(|(_, ticket)| tickets.contains(ticket)) {
-            if let Some(cancel) = cancels.get(id) {
-                cancel.store(true, Ordering::Relaxed);
-                any = true;
-            }
-        }
-        any
     }
 
     /// Ends call `id` with `status`.
@@ -369,6 +401,7 @@ fn serve(link: Link, node: Arc<FlightNode>, settings: Settings) -> Future<()> {
         dirty: Cell::new(true),
         write: Rc::pin(ConditionVariable::new()),
         deadline: Rc::pin(ConditionVariable::new()),
+        max_incoming: max_incoming(&settings),
     });
     let writer = writer(ctx.clone(), output);
     let deadline = deadline(ctx.clone());
@@ -551,10 +584,32 @@ fn refused(status: u16) -> Status {
     }
 }
 
+/// Stops each `DoGet` of the connection whose ticket is among `tickets` (`CancelFlightInfo`): its stream ends with
+/// `CANCELLED` at its next message and its cursor is killed.
+fn cancel_tickets(ctx: &Ctx, tickets: &[Vec<u8>]) {
+    let cancels = ctx.cancels.borrow();
+    for (id, ticket) in ctx.tickets.borrow().iter() {
+        if tickets.contains(ticket)
+            && let Some(cancel) = cancels.get(id)
+        {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The ticket a `DoGet` call carries, kept while it streams so that `CancelFlightInfo` finds it.
+fn ticket_of(call: &grpc::Call) -> Option<Vec<u8>> {
+    if call.method != "DoGet" {
+        return None;
+    }
+    let [message] = call.messages.as_slice() else { return None };
+    teseladb_sqlwire::flight::messages::Ticket::decode(message).ok().map(|t| t.ticket)
+}
+
 /// Answers call `id` in an engine thread: its credential, then the service. A `DoGet` that streams keeps its ticket
 /// on the connection until it ends, for `CancelFlightInfo`.
-fn answer(ctx: &Rc<Ctx>, id: u32, request: &Request) -> Answered {
-    let call = match grpc::call_of(request, grpc::DEFAULT_MAX_INCOMING) {
+fn answer(ctx: &Ctx, id: u32, request: &Request) -> Answered {
+    let call = match grpc::call_of(request, ctx.max_incoming) {
         Ok(c) => c,
         Err(status) => return Answered::Failed(status),
     };
@@ -603,17 +658,17 @@ fn answer(ctx: &Rc<Ctx>, id: u32, request: &Request) -> Answered {
         db,
         max_time_ms: call.timeout_ms,
         kept: None,
-        conn: Rc::clone(ctx),
     };
     let answered = ctx.service.borrow_mut().call(&call.method, &call.messages, &mut engine);
     match answered {
         Ok(Answer::Messages(m)) => Answered::Messages(m),
+        Ok(Answer::Cancel { tickets, reply }) => {
+            cancel_tickets(ctx, &tickets);
+            Answered::Messages(reply)
+        }
         Ok(Answer::Stream(stream)) => {
-            if call.method == "DoGet"
-                && let [message] = call.messages.as_slice()
-                && let Ok(ticket) = Ticket::decode(message)
-            {
-                ctx.tickets.borrow_mut().insert(id, ticket.ticket);
+            if let Some(ticket) = ticket_of(&call) {
+                ctx.tickets.borrow_mut().insert(id, ticket);
             }
             Answered::Stream(Rc::new(RefCell::new(Some(Streaming { stream, _engine: engine }))))
         }
@@ -669,6 +724,53 @@ fn internal(e: impl std::fmt::Display) -> Status {
     Status::new(Code::Internal, e.to_string())
 }
 
+/// What the port says of itself by `CommandGetSqlInfo`: the server, and what its SQL takes. The drivers of the BI
+/// tools read these to answer their own questions of metadata (a quoting character, whether there are
+/// transactions), and some take a value that is missing as an error, so each one the node can answer truly is here:
+/// read only, no transactions and no DDL, `CancelFlightInfo` served, identifiers quoted with `"`.
+fn server_info() -> Vec<(u32, InfoValue)> {
+    let text = |s: &str| InfoValue::Text(s.to_owned());
+    vec![
+        (INFO_SERVER_NAME, text("TeselaDB")),
+        (INFO_SERVER_VERSION, text(crate::VERSION)),
+        (INFO_FORMAT_VERSION, text(FORMAT_VERSION)),
+        (INFO_READ_ONLY, InfoValue::Bool(true)),
+        (INFO_SQL, InfoValue::Bool(true)),
+        (INFO_SUBSTRAIT, InfoValue::Bool(false)),
+        (INFO_TRANSACTION, InfoValue::Int32(NO_TRANSACTIONS)),
+        (INFO_CANCEL, InfoValue::Bool(true)),
+        (INFO_BULK_INGESTION, InfoValue::Bool(false)),
+        (INFO_INGEST_TRANSACTIONS, InfoValue::Bool(false)),
+        (INFO_DDL_CATALOG, InfoValue::Bool(false)),
+        (INFO_DDL_SCHEMA, InfoValue::Bool(false)),
+        (INFO_DDL_TABLE, InfoValue::Bool(false)),
+        (INFO_IDENTIFIER_QUOTE, text("\"")),
+        (INFO_ALL_TABLES_SELECTABLE, InfoValue::Bool(true)),
+        (INFO_SEARCH_STRING_ESCAPE, text(&PATTERN_ESCAPE.to_string())),
+        (INFO_EXTRA_NAME_CHARACTERS, text("")),
+        (INFO_COLUMN_ALIASING, InfoValue::Bool(true)),
+        (INFO_NULL_PLUS_NULL_IS_NULL, InfoValue::Bool(true)),
+        (INFO_TABLE_CORRELATION_NAMES, InfoValue::Bool(true)),
+        (INFO_DIFFERENT_TABLE_CORRELATION_NAMES, InfoValue::Bool(false)),
+        (INFO_EXPRESSIONS_IN_ORDER_BY, InfoValue::Bool(true)),
+        (INFO_ORDER_BY_UNRELATED, InfoValue::Bool(true)),
+        (INFO_SCHEMA_TERM, text("database")),
+        (INFO_CATALOG_TERM, text("catalog")),
+        (INFO_CATALOG_AT_START, InfoValue::Bool(true)),
+        (INFO_SELECT_FOR_UPDATE, InfoValue::Bool(false)),
+        (INFO_STORED_PROCEDURES, InfoValue::Bool(false)),
+        (INFO_CORRELATED_SUBQUERIES, InfoValue::Bool(true)),
+        (INFO_DEFAULT_ISOLATION, InfoValue::Int32(NO_TRANSACTIONS)),
+        (INFO_TRANSACTIONS_SUPPORTED, InfoValue::Bool(false)),
+        (INFO_DDL_COMMITS_TRANSACTION, InfoValue::Bool(false)),
+        (INFO_DDL_IN_TRANSACTION_IGNORED, InfoValue::Bool(false)),
+        (INFO_BATCH_UPDATES, InfoValue::Bool(false)),
+        (INFO_SAVEPOINTS, InfoValue::Bool(false)),
+        (INFO_NAMED_PARAMETERS, InfoValue::Bool(false)),
+        (INFO_STORED_FUNCTIONS_CALL_SYNTAX, InfoValue::Bool(false)),
+    ]
+}
+
 /// The node as the service of one call sees it.
 struct NodeFlight {
     exec: Rc<RefCell<NodeExecutor>>,
@@ -678,15 +780,14 @@ struct NodeFlight {
     max_time_ms: Option<u64>,
     /// A statement that ran to be described, kept for its run in the same call.
     kept: Option<(String, Started)>,
-    /// The connection of the call, whose streaming `DoGet` calls `CancelFlightInfo` cancels.
-    conn: Rc<Ctx>,
 }
 
 impl NodeFlight {
-    /// Runs `text` with its cursor asked for as Arrow (FR-076): the statement's batches come with its types.
-    fn start(&mut self, text: &str) -> Result<Started, Failure> {
+    /// Runs `text` with the values of its parameters and its cursor asked for as Arrow (FR-076): the statement's
+    /// batches come with its types.
+    fn start(&mut self, text: &str, parameters: Vec<Value>) -> Result<Started, Failure> {
         let first = Some(ports::ARROW_FIRST_BATCH);
-        let mut command = ports::arrow_command(text, Vec::new(), first, None);
+        let mut command = ports::arrow_command(text, parameters, first, None);
         if let Some(ms) = self.max_time_ms {
             command.push("maxTimeMS", i64::try_from(ms).unwrap_or(i64::MAX));
         }
@@ -699,9 +800,11 @@ impl NodeFlight {
         self.exec.borrow_mut().run(db, command)
     }
 
-    /// The schema of the result of `text`, from the message its cursor gives first, without reading a table when it
-    /// is a query.
-    fn schema_of(&mut self, text: &str) -> Result<SchemaRef, Failure> {
+    /// The schema of the result of `text`, which takes `parameters`, from the message its cursor gives first,
+    /// without reading a table when it is a query: its parameters are NULL there, as the BI port describes one. A
+    /// statement that is not a query and takes parameters cannot run without them: its rows are described when it
+    /// runs.
+    fn schema_of(&mut self, text: &str, parameters: usize) -> Result<SchemaRef, Failure> {
         let unreadable = |e: teseladb_columns::error::ArrowError| Failure {
             code: teseladb_wire::error::INTERNAL_ERROR.code,
             message: e.to_string(),
@@ -709,13 +812,16 @@ impl NodeFlight {
             labels: Vec::new(),
         };
         if is_query(text)
-            && let Ok(mut started) = self.start(&describe_text(text))
+            && let Ok(mut started) = self.start(&describe_text(text), vec![Value::Null; parameters])
         {
             let schema = ports::arrow_schema_of(&started.cursor);
             started.cursor.close(&mut *self.exec.borrow_mut());
             return schema.map_err(unreadable);
         }
-        let started = self.start(text)?;
+        if parameters > 0 {
+            return Ok(Rc::new(Schema::empty()));
+        }
+        let started = self.start(text, Vec::new())?;
         let schema = ports::arrow_schema_of(&started.cursor);
         self.drop_kept();
         self.kept = Some((text.to_owned(), started));
@@ -765,30 +871,53 @@ fn quoted(name: &str) -> String {
 
 impl FlightEngine for NodeFlight {
     fn describe(&mut self, sql: &str) -> Result<SchemaRef, Status> {
-        self.schema_of(sql).map_err(|f| status_of(&f))
+        let parameters = self.parameters(sql)?;
+        self.schema_of(sql, parameters).map_err(|f| status_of(&f))
     }
 
-    fn run(&mut self, sql: &str) -> Result<Batches, Status> {
+    fn parameters(&self, sql: &str) -> Result<usize, Status> {
+        // The count is the highest `$n` of the client's text: checked before anything of its size is made.
+        let count = ports::parameter_count(sql);
+        teseladb_sqlwire::connection::check_parameters(count)
+            .map_err(|e| Status::new(Code::InvalidArgument, e.message))?;
+        Ok(count)
+    }
+
+    fn run(
+        &mut self,
+        sql: &str,
+        parameters: &[teseladb_sqlwire::types::Value],
+    ) -> Result<(SchemaRef, Batches), Status> {
+        let values = || parameters.iter().map(ports::bson_param).collect::<Vec<_>>();
         let ran = match self.kept.take() {
-            Some((text, started)) if text == sql => Ok(started),
+            Some((text, started)) if text == sql && parameters.is_empty() => Ok(started),
             Some((_, mut started)) => {
                 started.cursor.close(&mut *self.exec.borrow_mut());
-                self.start(sql)
+                self.start(sql, values())
             }
-            None => self.start(sql),
+            None => self.start(sql, values()),
         };
         // Each statement goes to the audit log with the port's transport (FR-078).
         let failed = ran.as_ref().err().map(Failure::sqlstate);
         let db = self.db.clone();
         self.exec.borrow_mut().audit_statement(Transport::Flight, &db, sql, failed);
-        let started = ran.map_err(|f| status_of(&f))?;
-        Ok(Box::new(BatchIter {
+        let mut started = ran.map_err(|f| status_of(&f))?;
+        // The stream's schema is the one the statement's cursor gives first, the schema of its batches.
+        let schema = match ports::arrow_schema_of(&started.cursor) {
+            Ok(schema) => schema,
+            Err(e) => {
+                started.cursor.close(&mut *self.exec.borrow_mut());
+                return Err(internal(e));
+            }
+        };
+        let batches: Batches = Box::new(BatchIter {
             exec: self.exec.clone(),
             rows: ArrowRows::default(),
             cursor: started.cursor,
             ready: std::collections::VecDeque::new(),
             done: false,
-        }))
+        });
+        Ok((schema, batches))
     }
 
     fn catalog(&self) -> String {
@@ -821,7 +950,7 @@ impl FlightEngine for NodeFlight {
                 }
                 let kind = if text_of(&entry, "type") == "view" { "VIEW" } else { "TABLE" };
                 let text = format!("SELECT * FROM {}.{}", quoted(&db), quoted(&name));
-                let columns = match self.start(&describe_text(&text)) {
+                let columns = match self.start(&describe_text(&text), Vec::new()) {
                     Ok(mut started) => {
                         let schema = ports::arrow_schema_of(&started.cursor);
                         started.cursor.close(&mut *self.exec.borrow_mut());
@@ -836,16 +965,7 @@ impl FlightEngine for NodeFlight {
     }
 
     fn info(&self) -> Vec<(u32, InfoValue)> {
-        vec![
-            (INFO_SERVER_NAME, InfoValue::Text("TeselaDB".to_owned())),
-            (INFO_SERVER_VERSION, InfoValue::Text(crate::VERSION.to_owned())),
-            (INFO_READ_ONLY, InfoValue::Bool(true)),
-        ]
-    }
-
-    /// The `DoGet` calls of this connection streaming one of `tickets` stop and kill their cursors (T229).
-    fn cancel(&mut self, tickets: &[Vec<u8>]) -> bool {
-        self.conn.cancel_tickets(tickets)
+        server_info()
     }
 }
 
@@ -934,6 +1054,58 @@ mod tests {
         let certified =
             Credential { x509_user: Some("CN=ana".to_owned()), ..Credential::default() };
         assert!(presents_credential(&Request::new("POST", "/"), &certified));
+    }
+
+    /// 025 T187 (the contract of HTTP and Flight): a message of a call takes what a body of the HTTP port takes, not
+    /// only the 4 MiB of gRPC by default.
+    #[test]
+    fn a_call_takes_a_message_as_large_as_a_body_of_the_http_port() {
+        let mut request = Request::new("POST", "/arrow.flight.protocol.FlightService/DoPut");
+        request.headers.push(("content-type".to_owned(), "application/grpc".to_owned()));
+        let five_mib = vec![7u8; 5 << 20];
+        grpc::write_message(&five_mib, &mut request.body);
+        let limit = max_incoming(&Settings::default());
+        assert_eq!(limit, teseladb_http::server1::MAX_REQUEST_BODY);
+        assert!(limit > grpc::DEFAULT_MAX_INCOMING);
+        let call = grpc::call_of(&request, limit).expect("taken");
+        assert_eq!(call.messages[0].len(), 5 << 20);
+        let refused =
+            grpc::call_of(&request, grpc::DEFAULT_MAX_INCOMING).expect_err("the old limit");
+        assert_eq!(refused.code, Code::ResourceExhausted);
+    }
+
+    /// What drivers read of `CommandGetSqlInfo` is there, once each: the server, the format's version, read only,
+    /// no transactions (an enumeration as a 32-bit integer), cancellation served and the quoting character.
+    #[test]
+    fn the_port_says_what_its_sql_takes_once_per_identifier() {
+        let info = server_info();
+        let ids: BTreeSet<u32> = info.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids.len(), info.len(), "no identifier twice");
+        let value = |id: u32| info.iter().find(|(i, _)| *i == id).map(|(_, v)| v.clone());
+        assert_eq!(value(INFO_SERVER_NAME), Some(InfoValue::Text("TeselaDB".to_owned())));
+        assert_eq!(value(INFO_FORMAT_VERSION), Some(InfoValue::Text(FORMAT_VERSION.to_owned())));
+        assert_eq!(value(INFO_READ_ONLY), Some(InfoValue::Bool(true)));
+        assert_eq!(value(INFO_TRANSACTION), Some(InfoValue::Int32(0)));
+        assert_eq!(value(INFO_CANCEL), Some(InfoValue::Bool(true)));
+        assert_eq!(value(INFO_TRANSACTIONS_SUPPORTED), Some(InfoValue::Bool(false)));
+        assert_eq!(value(INFO_IDENTIFIER_QUOTE), Some(InfoValue::Text("\"".to_owned())));
+        assert_eq!(value(INFO_DDL_TABLE), Some(InfoValue::Bool(false)));
+        assert_eq!(value(INFO_SEARCH_STRING_ESCAPE), Some(InfoValue::Text("\\".to_owned())));
+    }
+
+    #[test]
+    fn only_a_do_get_keeps_its_ticket_for_cancel_flight_info() {
+        use teseladb_sqlwire::flight::messages::Ticket;
+        let ticket = Ticket { ticket: b"t1".to_vec() };
+        let call = |method: &str, messages: Vec<Vec<u8>>| grpc::Call {
+            service: SERVICE.to_owned(),
+            method: method.to_owned(),
+            timeout_ms: None,
+            messages,
+        };
+        assert_eq!(ticket_of(&call("DoGet", vec![ticket.encode()])), Some(b"t1".to_vec()));
+        assert_eq!(ticket_of(&call("DoAction", vec![ticket.encode()])), None);
+        assert_eq!(ticket_of(&call("DoGet", Vec::new())), None);
     }
 
     #[test]
