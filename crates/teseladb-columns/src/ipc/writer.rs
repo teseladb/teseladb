@@ -2,11 +2,11 @@
 
 use super::format::{self, BatchMeta, header};
 use super::{ALIGNMENT, CONTINUATION, END_OF_STREAM, flatbuf};
-use crate::array::RecordBatch;
+use crate::array::{Array, BinaryViewArray, RecordBatch, StringViewArray};
 use crate::data::ArrayData;
 use crate::data::transform::MutableArrayData;
 use crate::error::ArrowError;
-use crate::schema::{DataType, Schema, SchemaRef};
+use crate::schema::{DataType, Schema, SchemaRef, UnionMode};
 
 /// Writes a schema's batches as a stream.
 pub struct StreamWriter {
@@ -97,14 +97,34 @@ impl Body {
         self.bytes.extend_from_slice(bytes);
     }
 
-    /// An array with offset zero: a slice is copied first, so its buffers start where the format expects.
+    /// An array with offset zero holding only its rows: a slice is copied first, so its buffers start where the
+    /// format expects and carry none of its parent's other rows.
     fn array(&mut self, data: &ArrayData) -> Result<(), ArrowError> {
-        let sliced = data.offset() != 0 || data.nulls().is_some_and(|n| n.inner().offset() != 0);
-        if sliced {
-            let mut copy = MutableArrayData::new(vec![data], true, data.len());
-            copy.try_extend(0, 0, data.len())?;
-            return self.array(&copy.freeze());
+        let sliced = data.offset() != 0
+            || data.nulls().is_some_and(|n| n.inner().offset() != 0)
+            || holds_more_than_its_rows(data);
+        let copy;
+        let data = if sliced {
+            let mut builder = MutableArrayData::new(vec![data], true, data.len());
+            builder.try_extend(0, 0, data.len())?;
+            copy = builder.freeze();
+            &copy
+        } else {
+            data
+        };
+        // A copy keeps every data buffer its views point into; only the bytes of its own rows are written.
+        if view_bytes_unused(data) {
+            let compact = match data.data_type() {
+                DataType::Utf8View => StringViewArray::from(data.clone()).gc().into_data(),
+                _ => BinaryViewArray::from(data.clone()).gc().into_data(),
+            };
+            return self.tight_array(&compact);
         }
+        self.tight_array(data)
+    }
+
+    /// An array with offset zero whose buffers and children hold only its rows.
+    fn tight_array(&mut self, data: &ArrayData) -> Result<(), ArrowError> {
         let len = i64::try_from(data.len()).expect("a length fits 64 bits");
         let nulls = i64::try_from(data.null_count()).expect("a count fits 64 bits");
         self.meta.nodes.push((len, nulls));
@@ -163,6 +183,76 @@ impl Body {
         self.meta.length = i64::try_from(length).expect("a length fits 64 bits");
         (self.meta, self.bytes)
     }
+}
+
+/// Whether an array with offset zero keeps more than its rows: a slice that starts at its parent's first row has
+/// offset zero but its parent's whole buffers and children, which the format would carry as they are.
+fn holds_more_than_its_rows(data: &ArrayData) -> bool {
+    let len = data.len();
+    let buffer_over = |index: usize, needed: usize| data.buffers()[index].len() > needed;
+    let children_over = |needed: usize| data.child_data().iter().any(|c| c.len() > needed);
+    match data.data_type() {
+        DataType::Boolean => buffer_over(0, len.div_ceil(8)),
+        DataType::Utf8 | DataType::Binary => {
+            let (start, end) = value_range(data.buffer::<i32>(0), len);
+            start > 0 || buffer_over(0, (len + 1) * 4) || buffer_over(1, end)
+        }
+        DataType::LargeUtf8 | DataType::LargeBinary => {
+            let (start, end) = value_range(data.buffer::<i64>(0), len);
+            start > 0 || buffer_over(0, (len + 1) * 8) || buffer_over(1, end)
+        }
+        DataType::List(_) | DataType::Map(..) => {
+            let (start, end) = value_range(data.buffer::<i32>(0), len);
+            start > 0 || buffer_over(0, (len + 1) * 4) || children_over(end)
+        }
+        DataType::LargeList(_) => {
+            let (start, end) = value_range(data.buffer::<i64>(0), len);
+            start > 0 || buffer_over(0, (len + 1) * 8) || children_over(end)
+        }
+        DataType::FixedSizeList(_, size) => {
+            children_over(len * usize::try_from(*size).expect("a list size is not negative"))
+        }
+        DataType::Struct(_) => children_over(len),
+        DataType::Union(_, UnionMode::Sparse) => buffer_over(0, len) || children_over(len),
+        DataType::Union(_, UnionMode::Dense) => buffer_over(0, len) || buffer_over(1, len * 4),
+        DataType::Utf8View | DataType::BinaryView => buffer_over(0, len * 16),
+        DataType::FixedSizeBinary(size) => {
+            buffer_over(0, len * usize::try_from(*size).expect("a width is not negative"))
+        }
+        DataType::Dictionary(key, _) => {
+            key.primitive_width().is_some_and(|width| buffer_over(0, len * width))
+        }
+        other => match other.primitive_width() {
+            Some(width) if !data.buffers().is_empty() => buffer_over(0, len * width),
+            _ => false,
+        },
+    }
+}
+
+/// Whether the data buffers of a view array hold bytes none of its views points to.
+fn view_bytes_unused(data: &ArrayData) -> bool {
+    if !matches!(data.data_type(), DataType::Utf8View | DataType::BinaryView) {
+        return false;
+    }
+    let held: usize = data.buffers()[1..].iter().map(|b| b.len()).sum();
+    if held == 0 {
+        return false;
+    }
+    let used: usize = data.buffer::<u128>(0)[..data.len()]
+        .iter()
+        .map(|&view| view as u32 as usize)
+        .filter(|&len| len > MAX_INLINE_VIEW_LEN)
+        .sum();
+    used < held
+}
+
+/// The longest value a view holds inline, without a data buffer.
+const MAX_INLINE_VIEW_LEN: usize = 12;
+
+/// The first and the end offset of the values of `len` rows; an empty offsets buffer has none.
+fn value_range<O: Copy + TryInto<usize>>(offsets: &[O], len: usize) -> (usize, usize) {
+    let at = |row: usize| offsets.get(row).and_then(|&o| o.try_into().ok()).unwrap_or(0);
+    (at(0), at(len))
 }
 
 /// The dictionaries of an array, depth first in the order the schema numbers its dictionary fields.
