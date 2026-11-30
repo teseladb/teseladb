@@ -31,7 +31,7 @@ use teseladb_sqlexec::error::{self as coded, CodedError, code_of};
 use teseladb_sqlexec::exchange::{ExchangeSender, Partitioning};
 use teseladb_sqlexec::fragment::{ExprSpec, FragmentSpec, OutKind};
 use teseladb_sqlexec::fragment_mark::fragment_read_mark;
-use teseladb_sqlexec::operator::StatementEnv;
+use teseladb_sqlexec::operator::{IoRequest, IoResult, StatementEnv};
 use teseladb_sqlplan::common::{Result, SqlError};
 use teseladb_types::{Bytes, NodeId};
 
@@ -68,6 +68,26 @@ pub trait FragmentHost {
     fn is_alive(&self, node: NodeId) -> bool;
     /// The node's wall clock, Unix milliseconds.
     fn now_ms(&self) -> u64;
+}
+
+/// Where the operators of a fragment spill (025 FR-035): the node gives the shard's disk store of its temporary
+/// files ([`crate::sql::spill::FragmentStore`]); a fragment opened without one spills to memory.
+pub trait FragmentSpill {
+    /// Runs `request` to its end: the fragment's engine thread waits for the disk parked.
+    fn execute(&mut self, request: IoRequest) -> IoResult;
+    /// Removes the fragment's files still there. Called when the fragment ends, however it ends; a second call finds
+    /// nothing left.
+    fn clear(&mut self);
+}
+
+impl FragmentSpill for MemorySpillStore {
+    fn execute(&mut self, request: IoRequest) -> IoResult {
+        MemorySpillStore::execute(self, request)
+    }
+
+    fn clear(&mut self) {
+        *self = MemorySpillStore::default();
+    }
 }
 
 /// How a fragment ended.
@@ -148,8 +168,15 @@ pub struct FragmentRun {
     announced: bool,
     finished: bool,
     filters: Vec<DynamicFilter>,
-    store: MemorySpillStore,
+    store: Box<dyn FragmentSpill>,
     ended: Option<Outcome>,
+}
+
+impl Drop for FragmentRun {
+    /// A fragment its loop lets go of without an end (a frame that is not one, the node stopping) leaves no file.
+    fn drop(&mut self) {
+        self.store.clear();
+    }
 }
 
 impl std::fmt::Debug for FragmentRun {
@@ -223,9 +250,17 @@ impl FragmentRun {
             announced: false,
             finished: false,
             filters: Vec::new(),
-            store: MemorySpillStore::default(),
+            store: Box::new(MemorySpillStore::default()),
             ended: None,
         })
+    }
+
+    /// The same fragment, its operators spilling to `store` (the node's temporary store on the shard it runs on).
+    #[must_use]
+    pub fn with_spill(mut self, store: Box<dyn FragmentSpill>) -> Self {
+        self.store.clear();
+        self.store = store;
+        self
     }
 
     /// The statement.
@@ -285,6 +320,7 @@ impl FragmentRun {
 
     fn end(&mut self, outcome: Outcome) -> Progress {
         self.current = None;
+        self.store.clear();
         self.ended = Some(outcome.clone());
         Progress::Ended(outcome)
     }

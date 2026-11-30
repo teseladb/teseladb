@@ -16,7 +16,7 @@
 
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use teseladb::engine::core::reactor::internal_misc::run_in_background;
@@ -50,7 +50,9 @@ use teseladb_wire::commands::server_params::SqlParams;
 use teseladb_wire::error::CommandError;
 
 use crate::backend::{NodeHandle, ServerBackend};
+use crate::spill::TempStore;
 use crate::sql::driver::{self, StepOptions};
+use crate::sql::spill::FragmentStore;
 use crate::sql_exchange::{self, Endpoint, Inbox};
 use crate::sql_filters::DynamicFilter;
 use crate::sql_fragments::{FragmentHost, FragmentRun, Progress, end_frame};
@@ -137,13 +139,20 @@ fn open(from: NodeId, frame: SqlFrame) {
         Box::new(move || {
             run_in_background(driver::in_sql_group(shares, move || {
                 if stage {
-                    crate::sql_stage::run(handle.node, from, *fragment);
+                    crate::sql_stage::run(handle.node, from, *fragment, node_temp(&handle));
                 } else {
                     run(handle, from, *fragment);
                 }
             }));
         }),
     );
+}
+
+/// The node's temporary store, which the operators of its fragments and keyed stages spill to (FR-035); `None` for a
+/// node without a data directory.
+fn node_temp(handle: &NodeHandle) -> Option<Arc<TempStore>> {
+    let sessions = teseladb_wire::commands::lock(&handle.sessions);
+    crate::sql::statement::NodeSql::of(&sessions.spill, sessions.params.operation_memory).temp
 }
 
 /// Runs the fragment `frame` that `coordinator` opened, to its end.
@@ -157,9 +166,19 @@ fn run(handle: NodeHandle, coordinator: NodeId, frame: SqlFragment) {
     if let Some(core) = wait::this_shard().filter(|&core| core < 64) {
         CORES.fetch_or(1 << core, Ordering::Relaxed);
     }
+    // The operators of the fragment spill to the node's temporary store through this shard's disk executor (FR-035);
+    // a node without a data directory has none and spills to memory.
+    let store = match FragmentStore::on_shard(node_temp(&handle)) {
+        Ok(store) => store,
+        Err(message) => {
+            let error = SqlError::Internal(message);
+            sql_exchange::send(me, coordinator, end_frame(statement, fragment, &error));
+            return;
+        }
+    };
     let mut host = NodeHost::new(handle);
     let mut run = match FragmentRun::open(coordinator, frame, &mut host) {
-        Ok(run) => run,
+        Ok(run) => run.with_spill(Box::new(store)),
         Err(error) => {
             sql_exchange::send(me, coordinator, end_frame(statement, fragment, &error));
             return;

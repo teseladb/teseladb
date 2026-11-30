@@ -27,7 +27,7 @@ use teseladb_sqlexec::error::{INTERNAL_ERROR, OUT_OF_DISK_SPACE};
 use teseladb_sqlexec::operator::{IoRequest, IoResult, SPILL_CHUNK_BYTES, SpillFile};
 use teseladb_types::Bytes;
 
-use crate::spill::{self, Space, TempStore};
+use crate::spill::{self, Space, SpillDisk, TempStore};
 
 /// A file of the statement on disk.
 #[derive(Debug)]
@@ -477,6 +477,67 @@ pub async fn clear_on_shard(spill: &mut SqlSpill, disk: &ShardDisk) {
     }
 }
 
+/// The store of a leaf fragment this node runs for a statement of the cluster (025 FR-035): its operators spill to the
+/// node's temporary store through the disk executor of the shard it runs on, which the fragment's engine thread waits
+/// for parked, as the spread coordinator's drive does; a node without a data directory spills to memory.
+pub struct FragmentStore {
+    spill: SqlSpill,
+    disk: Option<Box<dyn Disk>>,
+}
+
+impl std::fmt::Debug for FragmentStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FragmentStore")
+            .field("spill", &self.spill)
+            .field("on_disk", &self.disk.is_some())
+            .finish()
+    }
+}
+
+impl FragmentStore {
+    /// The store of a fragment on the calling shard, in the node's temporary store `temp` (`None`: in memory).
+    ///
+    /// # Errors
+    ///
+    /// Outside an engine thread, or when the shard's executor of the temporary store cannot be opened.
+    pub fn on_shard(temp: Option<Arc<TempStore>>) -> Result<FragmentStore, String> {
+        let disk = match &temp {
+            Some(t) => Some(
+                spill::ShardSpillDisk::new(t.root().to_path_buf())
+                    .disk()
+                    .map_err(|e| format!("the temporary store: {}", e.message))?,
+            ),
+            None => None,
+        };
+        Ok(FragmentStore::over(SqlSpill::new(temp), disk))
+    }
+
+    /// The store `spill` over `disk` (`None`: in memory).
+    #[must_use]
+    pub fn over(spill: SqlSpill, disk: Option<Box<dyn Disk>>) -> FragmentStore {
+        FragmentStore { spill, disk }
+    }
+
+    /// The statement's store.
+    #[must_use]
+    pub fn spill(&self) -> &SqlSpill {
+        &self.spill
+    }
+}
+
+impl crate::sql_fragments::FragmentSpill for FragmentStore {
+    fn execute(&mut self, request: IoRequest) -> IoResult {
+        execute_in(&mut self.spill, self.disk.as_deref_mut(), request)
+    }
+
+    fn clear(&mut self) {
+        match self.disk.as_deref_mut() {
+            Some(disk) => clear(&mut self.spill, disk),
+            None => drop(self.spill.clear()),
+        }
+    }
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod tests {
@@ -643,6 +704,55 @@ mod tests {
         clear(&mut spill, &mut disk);
         assert!(names(&mut disk).is_empty());
         assert_eq!((t.held(), spill.open_files()), (0, 0));
+    }
+
+    /// One disk in memory behind the fragment's store and the test.
+    #[derive(Debug, Clone, Default)]
+    struct SharedDisk(std::rc::Rc<std::cell::RefCell<MemDisk>>);
+
+    impl SharedDisk {
+        fn names(&self) -> Vec<PathBuf> {
+            names(&mut self.0.borrow_mut())
+        }
+    }
+
+    impl Disk for SharedDisk {
+        fn list(&mut self, dir: &Path) -> Result<Vec<PathBuf>, IoErrno> {
+            self.0.borrow_mut().list(dir)
+        }
+
+        fn read_all(&mut self, path: &Path) -> Result<Vec<u8>, IoErrno> {
+            self.0.borrow_mut().read_all(path)
+        }
+
+        fn execute(&mut self, op: IoOp) -> IoDone {
+            self.0.borrow_mut().execute(op)
+        }
+    }
+
+    #[test]
+    fn a_remote_fragment_spills_to_files_of_the_temporary_store_and_leaves_none_when_it_ends() {
+        use crate::sql_fragments::FragmentSpill;
+
+        let disk = SharedDisk::default();
+        let t = temp(None);
+        let mut store =
+            FragmentStore::over(SqlSpill::new(Some(Arc::clone(&t))), Some(Box::new(disk.clone())));
+        let file = SpillFile(3);
+        let chunk = b"rows of a piece".to_vec();
+        let request = IoRequest::SpillWrite { file, chunk: chunk.clone() };
+        assert_eq!(store.execute(request), IoResult::Written { file, chunk: 0 });
+        let on_disk = disk.names();
+        assert_eq!(on_disk.len(), 1, "on the disk, not in memory");
+        assert!(on_disk[0].to_string_lossy().starts_with("sql-"), "{on_disk:?}");
+        assert_eq!(t.held(), chunk.len() as u64);
+        let request = IoRequest::SpillRead { file, chunk: 0 };
+        assert_eq!(store.execute(request), IoResult::Bytes(chunk));
+        store.clear();
+        assert!(disk.names().is_empty());
+        assert_eq!((t.held(), store.spill().open_files()), (0, 0));
+        store.clear();
+        assert!(disk.names().is_empty(), "a second clear finds nothing");
     }
 
     #[test]

@@ -16,6 +16,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -25,21 +26,24 @@ use teseladb_columns::time::DateTime;
 use teseladb_io::engine::wait;
 use teseladb_io::peer::{SqlBatch, SqlBatchBody, SqlEndReason, SqlFragment, SqlFrame};
 use teseladb_sqlexec::budget::Budget;
-use teseladb_sqlexec::driver::{Advance, MemorySpillStore, Node, Stepper};
+use teseladb_sqlexec::driver::{Advance, Node, Stepper};
 use teseladb_sqlexec::error::max_time_expired;
 use teseladb_sqlexec::exchange::{ExchangeReceiver, ExchangeSender, Partitioning};
 use teseladb_sqlexec::fragment_expr::node_functions;
 use teseladb_sqlexec::keyed::{StageSpec, input_schema, stage_operators};
 use teseladb_sqlexec::operator::{FunctionEnv, Inputs, Operator, StatementEnv, Step};
-use teseladb_sqlplan::common::Result;
 use teseladb_sqlplan::common::config::ConfigOptions;
+use teseladb_sqlplan::common::{Result, SqlError};
 use teseladb_types::{Bytes, NodeId};
 use teseladb_wire::commands::server_params::SqlParams;
 
+use crate::spill::TempStore;
 use crate::sql::driver::StepOptions;
+use crate::sql::spill::FragmentStore;
 use crate::sql_exchange::{
     self, Endpoint, Inbox, MAX_FRAME_ROWS_BYTES, batch_from_wire, batch_to_wire, credit_to_wire,
 };
+use crate::sql_fragments::FragmentSpill;
 use crate::sql_fragments::{end_frame, statement_seed};
 
 /// How long the loop of a partition parks at most while it waits for a frame.
@@ -189,8 +193,9 @@ impl Partition<'_> {
     }
 }
 
-/// Runs the partition `frame` of a keyed stage that `coordinator` opened, to its end.
-pub fn run(me: NodeId, coordinator: NodeId, frame: SqlFragment) {
+/// Runs the partition `frame` of a keyed stage that `coordinator` opened, to its end. Its operators spill to the
+/// node's temporary store `temp` through this shard's disk executor (FR-035; `None`: to memory).
+pub fn run(me: NodeId, coordinator: NodeId, frame: SqlFragment, temp: Option<Arc<TempStore>>) {
     let (statement, fragment) = (frame.statement, frame.fragment);
     STAGES.fetch_add(1, Ordering::Relaxed);
     if let Some(core) = wait::this_shard().filter(|&core| core < 64) {
@@ -213,7 +218,18 @@ pub fn run(me: NodeId, coordinator: NodeId, frame: SqlFragment) {
             partition: spec.partition,
         });
     }
-    match drive(me, coordinator, &frame, &spec, &inbox) {
+    let mut store = match FragmentStore::on_shard(temp) {
+        Ok(store) => store,
+        Err(message) => {
+            let error = SqlError::Internal(message);
+            sql_exchange::send(me, coordinator, end_frame(statement, fragment, &error));
+            return;
+        }
+    };
+    let answer = drive(me, coordinator, (&frame, &spec, &inbox), &mut store);
+    // The partition's files go however it ends.
+    store.clear();
+    match answer {
         Ok(true) => {
             let done = SqlFrame::End {
                 statement,
@@ -252,9 +268,8 @@ fn statement_env(
 fn drive(
     me: NodeId,
     coordinator: NodeId,
-    frame: &SqlFragment,
-    spec: &StageSpec,
-    inbox: &Inbox,
+    (frame, spec, inbox): (&SqlFragment, &StageSpec, &Inbox),
+    store: &mut FragmentStore,
 ) -> Result<bool> {
     let (env, functions, config) = statement_env(spec)?;
     let schemas = spec
@@ -309,7 +324,6 @@ fn drive(
     let mut partition = Partition { me, frame, arrivals: Rc::clone(&arrivals), sender, to };
     let units = StepOptions::of(&SqlParams::default()).units();
     let mut stepper = Stepper::new();
-    let mut store = MemorySpillStore::default();
     let mut chunk: u32 = 0;
     let mut finished = false;
     loop {

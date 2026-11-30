@@ -6,15 +6,21 @@
 
 mod sql_frag_host;
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use sql_frag_host::*;
 use teseladb_io::peer::{SqlBatch, SqlBatchBody, SqlEndReason, SqlFrame};
 use teseladb_keys::Hlc;
+use teseladb_server::sql_fragments::FragmentSpill;
 use teseladb_server::sql_fragments::{
     Coordination, FragmentRun, Outcome, Progress, Verdict, end_frame, next_tick, read_mark,
 };
+use teseladb_sqlexec::driver::MemorySpillStore;
 use teseladb_sqlexec::error::code_of;
 use teseladb_sqlexec::fragment::OutKind;
 use teseladb_sqlexec::fragment_mark::fragment_read_mark;
+use teseladb_sqlexec::operator::{IoRequest, IoResult};
 use teseladb_types::{Bytes, NodeId};
 
 fn open(host: &mut Host, kind: OutKind, partitions: u32) -> FragmentRun {
@@ -69,6 +75,56 @@ fn a_fragment_cuts_and_reads_its_range_at_the_mark_the_fragment_mark_seam_gives(
     assert_eq!(next_tick(MARK), Hlc { physical: MARK.physical, logical: MARK.logical + 1 });
     let last = Hlc { physical: 7, logical: u32::MAX };
     assert_eq!(next_tick(last), Hlc { physical: 8, logical: 0 });
+}
+
+/// What a fragment did with the store the node gave it.
+#[derive(Debug, Default)]
+struct StoreLog {
+    requests: usize,
+    clears: usize,
+}
+
+/// A store in memory that tells what reached it.
+#[derive(Debug)]
+struct LoggedStore {
+    inner: MemorySpillStore,
+    log: Rc<RefCell<StoreLog>>,
+}
+
+impl FragmentSpill for LoggedStore {
+    fn execute(&mut self, request: IoRequest) -> IoResult {
+        self.log.borrow_mut().requests += 1;
+        self.inner.execute(request)
+    }
+
+    fn clear(&mut self) {
+        self.log.borrow_mut().clears += 1;
+    }
+}
+
+#[test]
+fn a_fragment_spills_to_the_store_the_node_gives_it_and_clears_it_when_it_ends() {
+    // 025 FR-035: a leaf fragment on a remote node spills to the shard's disk store, which the node hands in with
+    // `with_spill`; every request of its operators reaches it and the store is cleared at the end.
+    let mut host = Host::new(1_000, 100);
+    host.spill = true;
+    let log = Rc::new(RefCell::new(StoreLog::default()));
+    let store = LoggedStore { inner: MemorySpillStore::default(), log: Rc::clone(&log) };
+    let mut fragment = open(&mut host, OutKind::Hash, 2).with_spill(Box::new(store));
+    let mut exchange = Exchange::new(2, 1);
+    exchange.open(&mut fragment);
+    let progress = run(&mut fragment, &mut host, &mut exchange, 100_000);
+    assert_eq!(progress, Some(Progress::Ended(Outcome::Done)));
+    assert_eq!(
+        exchange.numbers(),
+        (0..1_000).collect::<Vec<_>>(),
+        "every row once, through the spill"
+    );
+    // Ten pieces of one batch of 100 rows each: a write and a read per batch.
+    assert_eq!(log.borrow().requests, 20);
+    assert!(log.borrow().clears >= 1, "the store is cleared when the fragment ends");
+    drop(fragment);
+    assert!(log.borrow().clears >= 2, "and again, finding nothing, when the node lets it go");
 }
 
 #[test]

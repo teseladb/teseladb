@@ -16,11 +16,14 @@ use teseladb_keys::Hlc;
 use teseladb_server::sql_exchange::{batch_from_wire, credit_to_wire};
 use teseladb_server::sql_filters::DynamicFilter;
 use teseladb_server::sql_fragments::{FragmentHost, FragmentRun, Progress};
+use teseladb_sqlexec::budget::Budget;
 use teseladb_sqlexec::driver::Node;
 use teseladb_sqlexec::error::CodedError;
 use teseladb_sqlexec::exchange::ExchangeReceiver;
 use teseladb_sqlexec::fragment::{FragmentSpec, OutKind, OutSpec, ScanSpec};
-use teseladb_sqlexec::operator::StatementEnv;
+use teseladb_sqlexec::operator::{
+    Inputs, IoRequest, IoResult, Operator, SpillFile, StatementEnv, Step,
+};
 use teseladb_sqlexec::source::BatchSource;
 use teseladb_sqlplan::common::{Result, SqlError};
 use teseladb_types::{Bytes, NodeId};
@@ -72,6 +75,62 @@ pub struct Host {
     pub planned: Rc<RefCell<Vec<Vec<DynamicFilter>>>>,
     /// The marks the range was cut at and each piece was planned at, in order.
     pub marks: Rc<RefCell<Vec<Hlc>>>,
+    /// Whether each piece's batches go through the fragment's spill (written, then read back) before they leave.
+    pub spill: bool,
+}
+
+/// A piece whose every batch is spilled as its values' bytes and read back before it is given.
+#[derive(Debug)]
+pub struct SpilledPiece {
+    batches: std::collections::VecDeque<RecordBatch>,
+    file: u64,
+}
+
+impl Operator for SpilledPiece {
+    fn step(&mut self, budget: &mut Budget, input: &mut Inputs, _: &StatementEnv) -> Step {
+        budget.charge(1, 0);
+        match input.take_io() {
+            None => match self.batches.front() {
+                None => Step::Done,
+                Some(batch) => {
+                    let column = batch.column(0).as_any().downcast_ref::<Int64Array>();
+                    let chunk = column
+                        .map(|c| c.values().iter().flat_map(|n| n.to_le_bytes()).collect())
+                        .unwrap_or_default();
+                    Step::NeedIo(IoRequest::SpillWrite { file: SpillFile(self.file), chunk })
+                }
+            },
+            Some(IoResult::Written { chunk, .. }) => {
+                Step::NeedIo(IoRequest::SpillRead { file: SpillFile(self.file), chunk })
+            }
+            Some(IoResult::Bytes(bytes)) => {
+                self.batches.pop_front();
+                self.file += 1;
+                let values: Vec<i64> = bytes
+                    .chunks_exact(8)
+                    .map(|b| i64::from_le_bytes(b.try_into().unwrap_or([0; 8])))
+                    .collect();
+                let column: ArrayRef = Rc::new(Int64Array::from(values));
+                match RecordBatch::try_new(schema(), vec![column]) {
+                    Ok(batch) => Step::Output(batch),
+                    Err(e) => Step::Failed(e.into()),
+                }
+            }
+            Some(other) => Step::Failed(SqlError::Internal(format!("{other:?}"))),
+        }
+    }
+
+    fn schema(&self) -> SchemaRef {
+        schema()
+    }
+
+    fn inputs(&self) -> usize {
+        0
+    }
+
+    fn name(&self) -> &'static str {
+        "spilled piece"
+    }
 }
 
 impl Host {
@@ -85,6 +144,7 @@ impl Host {
             dead: BTreeSet::new(),
             planned: Rc::default(),
             marks: Rc::default(),
+            spill: false,
         }
     }
 }
@@ -127,7 +187,7 @@ impl FragmentHost for Host {
         self.marks.borrow_mut().push(mark);
         self.planned.borrow_mut().push(filters.to_vec());
         let (start, end) = (number(&piece.start), number(&piece.end).min(self.rows));
-        let batches = (start..end)
+        let batches: Vec<RecordBatch> = (start..end)
             .step_by(100)
             .map(|from| {
                 let column: ArrayRef =
@@ -135,6 +195,9 @@ impl FragmentHost for Host {
                 RecordBatch::try_new(schema(), vec![column]).expect("a batch")
             })
             .collect();
+        if self.spill {
+            return Ok(Node::leaf(Box::new(SpilledPiece { batches: batches.into(), file: 0 })));
+        }
         Ok(Node::leaf(Box::new(BatchSource::new(schema(), batches))))
     }
 
