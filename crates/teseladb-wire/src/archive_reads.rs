@@ -127,10 +127,10 @@ impl Released {
     pub fn holds(&self, doc: &[u8], window: (i64, i64)) -> bool {
         let Ok(raw) = teseladb_keys::stored::raw(doc) else { return false };
         let within = |at: i64| window.0 <= at && at < window.1;
+        // A bucket of a time series goes with the window of its last measurement, as the job
+        // archives it and the range freezes it.
         if self.bucketed {
-            let min = date_of(raw, &format!("control.min.{}", self.field));
-            let max = date_of(raw, &format!("control.max.{}", self.field));
-            return matches!((min, max), (Some(min), Some(max)) if within(min) && within(max));
+            return date_of(raw, &format!("control.max.{}", self.field)).is_some_and(within);
         }
         date_of(raw, &self.field).is_some_and(within)
     }

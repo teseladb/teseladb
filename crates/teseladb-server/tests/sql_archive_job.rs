@@ -41,6 +41,11 @@ fn main() {
                 "the_reads_of_a_released_window_take_its_files",
                 the_reads_of_a_released_window_take_its_files,
             ),
+            (
+                "a_released_time_series_freezes_and_hides_its_buckets_by_their_last_measurement",
+                a_released_time_series_freezes_and_hides_its_buckets_by_their_last_measurement,
+            ),
+            ("a_write_does_not_see_a_released_document", a_write_does_not_see_a_released_document),
         ],
         &[],
     );
@@ -281,6 +286,149 @@ fn the_reads_of_a_released_window_take_its_files() {
         matches!(first.first(), Some(Value::Document(d)) if d.get("n") == Some(&Value::Int32(7))),
         "{r:?}"
     );
+    drop(node);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Waits until the node's job released a window.
+#[cfg(target_os = "linux")]
+fn released() {
+    until("the release", || {
+        let job = teseladb_server::archive_metrics::document();
+        (count(&job, "releases") >= 1).then_some(())
+    });
+}
+
+/// The code of a refused write: in `writeErrors`, or the command's own.
+#[cfg(target_os = "linux")]
+fn refusal(r: &Document) -> Option<Value> {
+    write_error_code(r).or_else(|| code(r))
+}
+
+/// Milliseconds since the epoch now.
+#[cfg(target_os = "linux")]
+fn now_ms() -> i64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+    i64::try_from(since.as_millis()).unwrap()
+}
+
+/// 025 FR-065 (`contracts/archive.md`: «un cubo se archiva cuando todas sus medidas quedan bajo el
+/// corte»): a time series is frozen, hidden and released by the last measurement of each bucket
+/// (`control.max` of its `timeField`). Before, the range froze on the top-level time field that a
+/// bucket does not have: a measurement below the cut was written, and the compaction never freed
+/// a bucket (that part: `teseladb-lsm/tests/released_gc.rs`).
+#[cfg(target_os = "linux")]
+fn a_released_time_series_freezes_and_hides_its_buckets_by_their_last_measurement() {
+    let (node, dir) = node("ts");
+    let mut c = Client::new(&node);
+    let create = Document::new()
+        .with("create", "ts")
+        .with("timeseries", Document::new().with("timeField", "t"));
+    let r = c.run("app", create);
+    assert!(ok(&r), "{r:?}");
+    let docs: Vec<Value> = (0..5)
+        .map(|i| {
+            Value::Document(
+                Document::new()
+                    .with("t", Value::DateTime(JAN_2020 + i64::from(i) * DAY))
+                    .with("m", i),
+            )
+        })
+        .collect();
+    let r = c.run("app", Document::new().with("insert", "ts").with("documents", docs));
+    assert!(ok(&r) && write_error_code(&r).is_none(), "{r:?}");
+    // A time series' rule takes its `timeField`.
+    let archive = Document::new().with("afterSeconds", 0_i64).with("release", true);
+    until("the rule", || {
+        let r =
+            c.run("app", Document::new().with("collMod", "ts").with("archive", archive.clone()));
+        ok(&r).then_some(())
+    });
+    released();
+    // A measurement below the cut lands in a bucket whose last measurement is below it: refused.
+    let old = Document::new().with("t", Value::DateTime(JAN_2020 + 3_600_000)).with("m", 9);
+    let r = c.run(
+        "app",
+        Document::new().with("insert", "ts").with("documents", vec![Value::Document(old)]),
+    );
+    assert_eq!(refusal(&r), Some(Value::Int32(20)), "{r:?}");
+    // One of now is written as usual.
+    let new = Document::new().with("t", Value::DateTime(now_ms())).with("m", 10);
+    let r = c.run(
+        "app",
+        Document::new().with("insert", "ts").with("documents", vec![Value::Document(new)]),
+    );
+    assert!(ok(&r) && write_error_code(&r).is_none(), "{r:?}");
+    // The released buckets are read from the files: without the store their read fails.
+    let away = dir.with_extension("away");
+    std::fs::rename(&dir, &away).unwrap();
+    teseladb_server::archive_reads::forget();
+    let r = c.run("app", Document::new().with("find", "ts"));
+    assert_eq!(code(&r), Some(Value::Int32(6)), "{r:?}");
+    std::fs::rename(&away, &dir).unwrap();
+    let old = Document::new()
+        .with("t", Document::new().with("$lt", Value::DateTime(JAN_2020 + 10 * DAY)));
+    let cmd = Document::new().with("find", "ts").with("filter", old);
+    assert_eq!(found(&mut c, cmd), 5, "every released measurement is still read");
+    assert_eq!(found(&mut c, Document::new().with("find", "ts")), 6);
+    drop(node);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 025 FR-065 (`contracts/archive.md`, «Lecturas»: `update`, `delete`, `findAndModify` see what
+/// is local above the cut, «uno ya liberado no se ve»; an `_id` only the files have gives no
+/// duplicate key): once the window is released (a collection without indexes has its entries
+/// cleared by the `Release` itself), the writes do not see its documents; before, the leader saw
+/// the local copy and refused the write with 20.
+#[cfg(target_os = "linux")]
+fn a_write_does_not_see_a_released_document() {
+    let (node, dir) = node("writes");
+    let mut c = Client::new(&node);
+    seed(&mut c, "events");
+    rule(&mut c, "events", true);
+    archived(&mut c, "events", 5);
+    released();
+    let delete = Document::new().with("q", Document::new().with("_id", 2)).with("limit", 1_i32);
+    let r = c.run(
+        "app",
+        Document::new().with("delete", "events").with("deletes", vec![Value::Document(delete)]),
+    );
+    assert!(ok(&r) && write_error_code(&r).is_none(), "{r:?}");
+    assert_eq!(count(&r, "n"), 0, "{r:?}");
+    let update = Document::new()
+        .with("q", Document::new().with("_id", 3))
+        .with("u", Document::new().with("$set", Document::new().with("x", 1_i32)));
+    let r = c.run(
+        "app",
+        Document::new().with("update", "events").with("updates", vec![Value::Document(update)]),
+    );
+    assert!(ok(&r) && write_error_code(&r).is_none(), "{r:?}");
+    assert_eq!(count(&r, "n"), 0, "{r:?}");
+    let fam = Document::new()
+        .with("findAndModify", "events")
+        .with("query", Document::new().with("_id", 4))
+        .with("update", Document::new().with("$set", Document::new().with("x", 1_i32)));
+    let r = c.run("app", fam);
+    assert!(ok(&r), "{r:?}");
+    assert_eq!(r.get("value"), Some(&Value::Null), "{r:?}");
+    // A new document takes the `_id` of a released one: no duplicate key, and it is the one read.
+    let at = now_ms();
+    let again = Document::new().with("_id", 1).with("t", Value::DateTime(at));
+    let r = c.run(
+        "app",
+        Document::new().with("insert", "events").with("documents", vec![Value::Document(again)]),
+    );
+    assert!(ok(&r) && write_error_code(&r).is_none(), "{r:?}");
+    let filter =
+        Document::new().with("find", "events").with("filter", Document::new().with("_id", 1));
+    let r = c.run("app", filter);
+    let first = batch(&r, "firstBatch");
+    assert!(
+        matches!(first.as_slice(), [Value::Document(d)] if d.get("t") == Some(&Value::DateTime(at))),
+        "{r:?}"
+    );
+    // The documents the writes did not see are still read from the files.
+    assert_eq!(found(&mut c, Document::new().with("find", "events")), 7);
     drop(node);
     let _ = std::fs::remove_dir_all(&dir);
 }

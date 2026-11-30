@@ -178,12 +178,23 @@ fn date_at(doc: &[u8], field: &str) -> Option<i64> {
     None
 }
 
-/// Whether a bucket of a time series goes into the files of `window`: every measurement's `time_field` in it, as
-/// the bucket's `control.min` and `control.max` say.
+/// Whether a bucket of a time series goes into the files of `window`: its last measurement's `time_field`, as the
+/// bucket's `control.max` says, is in it. Every window ends at or below the cut, so all the bucket's measurements are
+/// below the cut, and each bucket belongs to exactly one window (the one of its last measurement), whatever window
+/// its first measurement falls in.
 pub fn bucket_in_window(bucket: &[u8], time_field: &str, window: (i64, i64)) -> bool {
-    let min = date_at(bucket, &format!("control.min.{time_field}"));
-    let max = date_at(bucket, &format!("control.max.{time_field}"));
-    matches!((min, max), (Some(min), Some(max)) if window.0 <= min && max < window.1)
+    in_window(bucket, &frozen_field(time_field, true), window)
+}
+
+/// The field a range's `Freeze`, its hiding and its compaction look at for a rule on `field`: the field itself, and
+/// for the buckets of a time series `control.max.<timeField>`, the date of a bucket's last measurement (a bucket has
+/// no top-level time field). With it the range freezes, hides and drops a bucket exactly when the job archives it
+/// ([`bucket_in_window`]).
+pub fn frozen_field(field: &str, bucketed: bool) -> String {
+    match bucketed {
+        true => format!("control.max.{field}"),
+        false => field.to_owned(),
+    }
 }
 
 /// The documents of sizes `sizes` (in the file's order) cut into consecutive files of at most `max_bytes` each; a

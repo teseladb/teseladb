@@ -492,6 +492,16 @@ impl RangeHost {
                     if deadline.is_some_and(|d| t.physical > d) {
                         return Err(Eval::Expired);
                     }
+                    // A document released at or below the write's mark, whose index entries
+                    // are cleared, is not seen by the write (025 FR-065, `archive.md`).
+                    let shown;
+                    let c = match &archive {
+                        Some(a) => {
+                            shown = unreleased(a, &m.keys, c, t);
+                            shown.as_slice()
+                        }
+                        None => c,
+                    };
                     let mut o = mutation.eval_with(&m.keys, c, t)?;
                     match local_ids {
                         true => next_local.set(crate::local_ids::fill(&mut o.puts, first_local)),
@@ -668,6 +678,25 @@ impl RangeHost {
         }
         true
     }
+}
+
+/// The versions `current` of `keys` as a write at `at` sees them: a document the range released
+/// at or below the mark, with its index entries cleared, is absent
+/// ([`crate::archive::Archive::released_for_writes`]).
+fn unreleased<'v>(
+    archive: &crate::archive::Archive,
+    keys: &[Vec<u8>],
+    current: &[Option<(u8, &'v [u8])>],
+    at: Hlc,
+) -> Vec<Option<(u8, &'v [u8])>> {
+    current
+        .iter()
+        .enumerate()
+        .map(|(i, c)| match (keys.get(i), *c) {
+            (Some(k), Some(version)) if archive.released_for_writes(k, version, at) => None,
+            (_, version) => version,
+        })
+        .collect()
 }
 
 /// Whether outcome `o` changes or deletes a document that the release cuts of `archive` freeze:

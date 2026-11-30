@@ -337,10 +337,16 @@ impl ArchiveJob {
             match job::next_step(&input) {
                 Next::Nothing | Next::NotEveryNodeReadsIt => return Ok(()),
                 Next::Freeze { below } => {
+                    // A bucket of a time series is frozen, hidden and dropped by its last
+                    // measurement, as the job archives it.
+                    let bucketed = matches!(
+                        teseladb_wire::commands::kinds::kind_of(coll)?,
+                        CollectionKind::TimeSeries(_)
+                    );
                     let cmd = Command::Freeze {
                         start: span.0.clone(),
                         end: span.1.clone(),
-                        field: rule.field.clone(),
+                        field: job::frozen_field(&rule.field, bucketed),
                         below,
                     };
                     backend.archive_command(&span.0, &cmd)?;
@@ -602,9 +608,10 @@ impl ArchiveJob {
     }
 }
 
-/// The date of a document (or a bucket's first measurement) that orders it in the files.
+/// The date of a document (or a bucket's last measurement) that orders it in the files and
+/// places it in a file's sub-window: the date the range freezes and hides it by.
 fn date_of(doc: &[u8], field: &str, bucketed: bool) -> i64 {
-    let path = if bucketed { format!("control.min.{field}") } else { field.to_owned() };
+    let path = job::frozen_field(field, bucketed);
     teseladb_bson::RawDoc::from_bytes(doc)
         .ok()
         .and_then(|d| teseladb_range::archive::date_of(d, &path))

@@ -206,6 +206,73 @@ fn a_release_and_its_cleaning_are_proposed_without_holding_the_span() {
     assert_eq!((released.entry, released.indexes_cleared), (7, true));
 }
 
+/// Deletes the document at its key when the write sees one; its result says whether it did.
+struct DeleteSeen(Vec<u8>);
+
+impl Mutation for DeleteSeen {
+    fn eval(&self, current: &[Option<(u8, &[u8])>], _: Hlc) -> Result<Outcome, MutationError> {
+        let seen = current.first().copied().flatten().is_some();
+        let deletes = if seen { vec![self.0.clone()] } else { vec![] };
+        Ok(Outcome { puts: vec![], deletes, change: vec![], result: vec![u8::from(seen)] })
+    }
+}
+
+fn result(r: Option<Result<Reply, RangeError>>) -> Vec<u8> {
+    match r {
+        Some(Ok(Reply::Mutated { result, .. })) => result,
+        other => panic!("no result: {other:?}"),
+    }
+}
+
+/// `contracts/archive.md`, «Lecturas»: a write that touches a document under the cut fails with
+/// 20 while the document is local with its index entries; once its window is released and its
+/// entries cleared, the write does not see it, and a new document can take its key.
+#[test]
+fn a_write_does_not_see_a_released_document_once_its_index_entries_are_cleared() {
+    let mut c = Cluster::standard();
+    let l = c.elect();
+    let old = doc(&mut c, l, Some(dated(CUT - 1)));
+    c.follow();
+    mark(c.reply(l, old));
+    let id = archive(&mut c, l, freeze(CUT));
+    c.follow();
+    mark(c.reply(l, id));
+    let release = Command::Release {
+        start: FROM.to_vec(),
+        end: TO.to_vec(),
+        from: FROM.to_vec(),
+        to: TO.to_vec(),
+        low: FIRST,
+        high: CUT,
+        entry: 7,
+        no_indexes: false,
+    };
+    let r = archive(&mut c, l, release);
+    c.follow();
+    mark(c.reply(l, r));
+    let deleted = c.mutate_with(l, &[INSIDE], Box::new(DeleteSeen(INSIDE.to_vec())), None);
+    c.follow();
+    assert!(frozen(c.reply(l, deleted)), "still local with its index entries");
+    let cleared = Command::ClearedIndexes {
+        start: FROM.to_vec(),
+        end: TO.to_vec(),
+        from: FROM.to_vec(),
+        to: TO.to_vec(),
+        low: FIRST,
+        high: CUT,
+    };
+    let r = archive(&mut c, l, cleared);
+    c.follow();
+    mark(c.reply(l, r));
+    let deleted = c.mutate_with(l, &[INSIDE], Box::new(DeleteSeen(INSIDE.to_vec())), None);
+    c.follow();
+    assert_eq!(result(c.reply(l, deleted)), vec![0], "the released document is not seen");
+    // A new document above the cut takes the key: the released one is not its old version.
+    let new = doc(&mut c, l, Some(dated(CUT + 1)));
+    c.follow();
+    mark(c.reply(l, new));
+}
+
 #[test]
 fn a_command_that_is_not_the_archives_is_refused_and_a_range_not_held_is_out_of_range() {
     let mut c = Cluster::standard();

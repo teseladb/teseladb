@@ -326,7 +326,7 @@ fn a_point_read_takes_the_local_document_first_and_a_file_only_without_one() {
 }
 
 #[test]
-fn a_bucket_is_hidden_only_when_all_its_measurements_are_in_the_window() {
+fn a_bucket_is_hidden_by_the_window_of_its_last_measurement() {
     let released = Released { field: "t".into(), bucketed: true, files: Vec::new() };
     let bucket = |min: i64, max: i64| {
         let control = Document::new()
@@ -336,5 +336,7 @@ fn a_bucket_is_hidden_only_when_all_its_measurements_are_in_the_window() {
     };
     assert!(released.holds(&bucket(10, 20), WINDOW));
     assert!(!released.holds(&bucket(10, 2_000), WINDOW));
+    // Its first measurement in an earlier window: it is this window's, as the job archived it.
+    assert!(released.holds(&bucket(-50, 20), WINDOW));
     assert!(!released.holds(&dated(10), WINDOW), "a measurement is no bucket");
 }
