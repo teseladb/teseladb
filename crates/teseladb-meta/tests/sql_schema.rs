@@ -230,6 +230,37 @@ fn a_restored_catalog_keeps_its_records() {
     assert_eq!(catalog.sql_schemas, sm.catalog.sql_schemas);
 }
 
+/// A restore installs the declared schemas with their versions (025 FR-019, FR-068): the next
+/// `sqlSetSchema` of the restored cluster expects the original's version, as it would have there.
+#[test]
+fn a_restored_cluster_goes_on_from_the_versions_of_the_original() {
+    use teseladb_meta::command::{RestoredSecurity, decode_restore, encode_restore};
+    let mut sm = cluster();
+    apply(&mut sm, 2, create(ns("db", "c"), 1, None));
+    let id = id_of(&sm, &ns("db", "c"));
+    apply(&mut sm, 3, set(id, 0, Some(record(SqlSchemaSource::Declared, "a"))));
+    apply(&mut sm, 4, set(id, 1, Some(record(SqlSchemaSource::Declared, "b"))));
+    let version = sm.catalog.sql_schemas[&id].version;
+    let mut e = teseladb_types::Encoder::new();
+    encode_restore(&mut e, &sm.catalog, &sm.indexes, Some(&RestoredSecurity::default()));
+    let bytes = e.finish();
+    let (catalog, indexes, security) =
+        decode_restore(&mut teseladb_types::Decoder::new(&bytes)).expect("decode");
+    let mut restored = cluster();
+    let restore = Group0Command::RestoreCatalog {
+        catalog: Box::new(catalog),
+        indexes: Box::new(indexes),
+        security: security.map(Box::new),
+    };
+    assert_eq!(restored.apply_command(2, &restore), Group0Result::Ok);
+    assert_eq!(restored.catalog.sql_schemas, sm.catalog.sql_schemas);
+    // A change that expects an older version changes nothing; the original's version goes on.
+    apply(&mut restored, 3, set(id, version - 1, Some(record(SqlSchemaSource::Declared, "x"))));
+    assert_eq!(restored.catalog.sql_schemas, sm.catalog.sql_schemas);
+    apply(&mut restored, 4, set(id, version, Some(record(SqlSchemaSource::Declared, "c"))));
+    assert_eq!(restored.catalog.sql_schemas[&id].version, version + 1);
+}
+
 #[test]
 fn the_record_waits_until_every_node_reads_format_24() {
     let mut sm = cluster();
