@@ -2,4 +2,5 @@
 
 pub mod cmp;
 pub mod numfmt;
+pub mod ord;
 pub mod select;

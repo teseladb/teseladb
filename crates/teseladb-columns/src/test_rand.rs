@@ -168,6 +168,19 @@ impl Uniform for f64 {
     }
 }
 
+/// A character between two others. The tests draw from ranges of one script, which have no code point that is
+/// not a character; a draw that lands on one is drawn again.
+impl Uniform for char {
+    fn between(start: Self, end: Self, inclusive: bool, rng: &mut Rng) -> Self {
+        loop {
+            let drawn = u32::between(u32::from(start), u32::from(end), inclusive, rng);
+            if let Some(character) = char::from_u32(drawn) {
+                return character;
+            }
+        }
+    }
+}
+
 /// A span wider than the generator's 64 bits: two draws, reduced to the span. The values near its start are
 /// more likely by less than one part in 2^64 of the span, which no test here can tell.
 impl Uniform for i128 {
@@ -184,6 +197,19 @@ impl Uniform for i128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_character_of_a_range_is_inside_it_and_is_never_half_of_a_pair() {
+        let mut rng = rng();
+
+        for _ in 0..2_000 {
+            let letter = rng.random_range('a'..='z');
+            let any = rng.random_range('\u{d700}'..'\u{e100}');
+
+            assert!(letter.is_ascii_lowercase());
+            assert!(('\u{d700}'..'\u{e100}').contains(&any));
+        }
+    }
 
     #[test]
     fn the_same_seed_gives_the_same_values() {

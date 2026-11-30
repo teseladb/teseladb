@@ -79,6 +79,13 @@ brought	crates/teseladb-columns/src/buffer/util/bit_mask.rs
 brought	crates/teseladb-columns/src/buffer/util/bit_util.rs
 brought	crates/teseladb-columns/src/buffer/util/mod.rs
 brought	crates/teseladb-columns/src/compute/cmp/mod.rs
+brought	crates/teseladb-columns/src/compute/ord/cmp.rs
+brought	crates/teseladb-columns/src/compute/ord/comparator.rs
+brought	crates/teseladb-columns/src/compute/ord/comparison.rs
+brought	crates/teseladb-columns/src/compute/ord/mod.rs
+brought	crates/teseladb-columns/src/compute/ord/partition.rs
+brought	crates/teseladb-columns/src/compute/ord/rank.rs
+brought	crates/teseladb-columns/src/compute/ord/sort.rs
 brought	crates/teseladb-columns/src/compute/select/coalesce.rs
 brought	crates/teseladb-columns/src/compute/select/coalesce/byte_view.rs
 brought	crates/teseladb-columns/src/compute/select/coalesce/fixed_size_binary.rs

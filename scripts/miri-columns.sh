@@ -35,7 +35,8 @@ STRETCHES=(
   "coalesce|--lib -- compute::select::coalesce:: --skip coalesce::tests::test_coalesce --skip coalesce::tests::test_string_view"
   "filter|--lib -- compute::select::filter:: compute::select::take:: compute::select::zip::"
   "select|--lib -- compute::select:: --skip select::coalesce:: --skip select::filter:: --skip select::take:: --skip select::zip::"
-  "rest|--lib -- --skip buffer:: --skip array:: --skip compute::select::"
+  "ord|--lib -- compute::ord::"
+  "rest|--lib -- --skip buffer:: --skip array:: --skip compute::select:: --skip compute::ord::"
   "outside|--test *"
   "examples|--doc"
 )

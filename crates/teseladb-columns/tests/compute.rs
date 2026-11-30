@@ -226,3 +226,115 @@ mod select {
         assert_eq!(integers(&result), vec![None, Some(2), None, Some(4)]);
     }
 }
+
+mod ord {
+    use std::rc::Rc;
+
+    use teseladb_columns::array::{Array, ArrayRef, BooleanArray, Int32Array, StringArray};
+    use teseladb_columns::compute::ord::cmp::{distinct, eq, lt};
+    use teseladb_columns::compute::ord::partition::partition;
+    use teseladb_columns::compute::ord::rank::rank;
+    use teseladb_columns::compute::ord::sort::{SortColumn, lexsort, sort, sort_to_indices};
+    use teseladb_columns::schema::SortOptions;
+
+    fn integers(array: &ArrayRef) -> Vec<Option<i32>> {
+        array.as_any().downcast_ref::<Int32Array>().expect("integers").iter().collect()
+    }
+
+    fn flags(array: &BooleanArray) -> Vec<Option<bool>> {
+        array.iter().collect()
+    }
+
+    #[test]
+    fn a_sort_puts_the_nulls_where_the_options_say() {
+        let values = Int32Array::from(vec![Some(3), None, Some(1), Some(2)]);
+
+        let ascending = sort(&values, None).expect("a type with an order");
+        let descending = sort(&values, Some(SortOptions { descending: true, nulls_first: false }))
+            .expect("a type with an order");
+
+        assert_eq!(integers(&ascending), vec![None, Some(1), Some(2), Some(3)]);
+        assert_eq!(integers(&descending), vec![Some(3), Some(2), Some(1), None]);
+    }
+
+    #[test]
+    fn the_indices_of_a_sort_with_a_limit_are_the_first_of_the_order() {
+        let texts = StringArray::from(vec!["b", "c", "a"]);
+
+        let indices = sort_to_indices(&texts, None, Some(2)).expect("a type with an order");
+
+        assert_eq!(indices.values(), &[2, 0]);
+    }
+
+    #[test]
+    fn a_sort_by_two_columns_breaks_the_ties_of_the_first_with_the_second() {
+        let numbers: ArrayRef = Rc::new(Int32Array::from(vec![1, 2, 1, 2]));
+        let texts: ArrayRef = Rc::new(StringArray::from(vec!["b", "a", "a", "b"]));
+        let columns = [
+            SortColumn { values: numbers, options: None },
+            SortColumn {
+                values: texts,
+                options: Some(SortOptions { descending: true, nulls_first: true }),
+            },
+        ];
+
+        let sorted = lexsort(&columns, None).expect("columns of one length");
+
+        assert_eq!(integers(&sorted[0]), vec![Some(1), Some(1), Some(2), Some(2)]);
+        let texts = sorted[1].as_any().downcast_ref::<StringArray>().expect("texts");
+        assert_eq!(
+            texts.iter().collect::<Vec<_>>(),
+            vec![Some("b"), Some("a"), Some("b"), Some("a")]
+        );
+    }
+
+    #[test]
+    fn a_comparison_gives_a_null_where_either_side_is_null() {
+        let left = Int32Array::from(vec![Some(1), None, Some(3)]);
+        let right = Int32Array::from(vec![Some(1), Some(2), Some(4)]);
+
+        let equal = eq(&left, &right).expect("one type");
+        let less = lt(&left, &right).expect("one type");
+
+        assert_eq!(flags(&equal), vec![Some(true), None, Some(false)]);
+        assert_eq!(flags(&less), vec![Some(false), None, Some(true)]);
+    }
+
+    #[test]
+    fn an_array_compares_with_one_value() {
+        let values = Int32Array::from(vec![1, 2, 3]);
+        let two = Int32Array::new_scalar(2);
+
+        let less = lt(&values, &two).expect("one type");
+
+        assert_eq!(flags(&less), vec![Some(true), Some(false), Some(false)]);
+    }
+
+    #[test]
+    fn two_nulls_are_not_distinct_and_a_null_is_distinct_from_a_value() {
+        let left = Int32Array::from(vec![Some(1), None, None]);
+        let right = Int32Array::from(vec![Some(1), None, Some(2)]);
+
+        let differ = distinct(&left, &right).expect("one type");
+
+        assert_eq!(flags(&differ), vec![Some(false), Some(false), Some(true)]);
+    }
+
+    #[test]
+    fn a_partition_gives_the_runs_of_equal_rows() {
+        let column: ArrayRef = Rc::new(Int32Array::from(vec![1, 1, 2, 3, 3, 3]));
+
+        let ranges = partition(&[column]).expect("a type that compares").ranges();
+
+        assert_eq!(ranges, vec![0..2, 2..3, 3..6]);
+    }
+
+    #[test]
+    fn equal_values_take_the_last_of_their_places() {
+        let values = Int32Array::from(vec![30, 10, 30, 20]);
+
+        let places = rank(&values, None).expect("a type with an order");
+
+        assert_eq!(places, vec![4, 1, 4, 2]);
+    }
+}
