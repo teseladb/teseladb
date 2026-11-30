@@ -217,6 +217,7 @@ pub fn spec(kind: OutKind, partitions: u32) -> FragmentSpec {
             destinations: (0..partitions).map(|p| (10 + p, 0)).collect(),
         },
         batch_rows: 1024,
+        client_batch_rows: None,
     }
 }
 

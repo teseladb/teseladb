@@ -282,10 +282,13 @@ impl AwayJob {
         }));
     }
 
-    /// Taken by a fold thread: batches of 8,192 rows unless `sqlBatchRows` set another number (FR-029).
+    /// Taken by a fold thread: batches of 8,192 rows when the client set no `sqlBatchRows`, and its number when it set
+    /// one (FR-029).
     fn on_fold_thread(self, backend: &mut ServerBackend) {
         PIECES_ON_FOLD_THREADS.fetch_add(1, Ordering::Relaxed);
-        let rows = crate::sql::pieces::fold_thread_rows(self.piece_rows());
+        let client =
+            FragmentSpec::decode(&self.piece.spec).ok().and_then(|spec| spec.client_batch_rows);
+        let rows = crate::sql::pieces::fold_thread_rows(client);
         let backend = backend.fresh();
         self.read(backend, rows);
     }

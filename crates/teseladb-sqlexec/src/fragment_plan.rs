@@ -81,6 +81,7 @@ pub fn scan_fragment(
         archive: false,
         out: OutSpec { kind: OutKind::Gather, keys: Vec::new(), destinations: Vec::new() },
         batch_rows: batch_rows.max(1),
+        client_batch_rows: None,
     })
 }
 

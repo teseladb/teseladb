@@ -116,6 +116,7 @@ pub fn statement_env(now_micros: i64, seed: u64, params: &SqlParams) -> Statemen
         usize::try_from(params.batch_rows).ok().filter(|&r| r > 0).unwrap_or(REACTOR_BATCH_ROWS);
     StatementEnv::new(now_micros, seed, MemoryAccount::new(usize::MAX))
         .with_batch_rows(rows)
+        .with_client_batch_rows(usize::try_from(params.batch_rows).ok())
         .with_operator_memory_limit(limit)
 }
 

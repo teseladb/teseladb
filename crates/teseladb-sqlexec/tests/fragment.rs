@@ -58,6 +58,7 @@ fn sample(partial: Option<PartialSpec>) -> FragmentSpec {
             destinations: vec![(0, 0), (0, 1), (2, 3)],
         },
         batch_rows: 1024,
+        client_batch_rows: None,
     }
 }
 
@@ -115,6 +116,25 @@ fn a_specification_is_read_as_it_was_written() {
     assert_eq!(
         FragmentSpec::decode(&broadcast.encode().expect("encodes")).expect("decodes"),
         broadcast
+    );
+}
+
+#[test]
+fn the_batch_rows_the_client_set_travel_as_given_and_none_stays_none() {
+    // FR-029: a fold thread takes 8,192 rows only when the client set no `sqlBatchRows`; a 1,024 it set is kept.
+    for rows in [None, Some(1024), Some(500), Some(8192)] {
+        let mut spec = sample(None);
+        spec.client_batch_rows = rows;
+        let read = FragmentSpec::decode(&spec.encode().expect("encodes")).expect("decodes");
+        assert_eq!(read.client_batch_rows, rows);
+        assert_eq!(read, spec);
+    }
+    // A specification of a node that does not write it reads as none.
+    assert_eq!(
+        FragmentSpec::decode(&sample(None).encode().expect("encodes"))
+            .expect("decodes")
+            .client_batch_rows,
+        None
     );
 }
 

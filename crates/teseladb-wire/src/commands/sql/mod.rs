@@ -701,6 +701,7 @@ pub fn run_job(job: SqlJob, runner: &mut dyn Runner) -> Result<SqlAnswer, Comman
                 teseladb_columns::account::MemoryAccount::new(usize::MAX),
             )
             .with_batch_rows(rows)
+            .with_client_batch_rows(usize::try_from(job.params.batch_rows).ok())
             .with_operator_memory_limit(limit);
             let env = Rc::new(env);
             match explaining {

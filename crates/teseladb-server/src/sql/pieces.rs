@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use teseladb_io::peer::KeySpan;
 use teseladb_range::view::RangeView;
-use teseladb_sqlexec::operator::{FOLD_BATCH_ROWS, REACTOR_BATCH_ROWS};
+use teseladb_sqlexec::operator::FOLD_BATCH_ROWS;
 
 /// The most bytes of data blocks a piece covers (FR-045).
 pub const MAX_PIECE_BYTES: u64 = 64 << 20;
@@ -38,13 +38,12 @@ fn count_of(bytes: u64, most: u64) -> usize {
     usize::try_from(bytes.div_ceil(most.max(1))).unwrap_or(usize::MAX).max(1)
 }
 
-/// The rows of a batch of a piece a fold thread reads, for a fragment whose batches have `spec_rows` (FR-029): the
-/// coordinator gives a fragment 1,024 rows, a reactor's, unless `sqlBatchRows` set another number, and a fold thread
-/// takes 8,192 in place of a reactor's. A number `sqlBatchRows` set is kept on both.
-pub fn fold_thread_rows(spec_rows: u32) -> usize {
-    match usize::try_from(spec_rows).unwrap_or(usize::MAX) {
-        REACTOR_BATCH_ROWS => FOLD_BATCH_ROWS,
-        rows => rows.max(1),
+/// The rows of a batch of a piece a fold thread reads (FR-029): 8,192 when the client set no `sqlBatchRows`
+/// (`client_rows`, as the fragment carries it), and the client's number, also 1,024, when it set one.
+pub fn fold_thread_rows(client_rows: Option<u32>) -> usize {
+    match client_rows {
+        Some(rows) => usize::try_from(rows).unwrap_or(usize::MAX).max(1),
+        None => FOLD_BATCH_ROWS,
     }
 }
 
@@ -96,12 +95,13 @@ mod tests {
     }
 
     #[test]
-    fn a_fold_thread_reads_batches_of_eight_thousand_rows_unless_sql_batch_rows_set_another_number()
-    {
-        assert_eq!(fold_thread_rows(1024), 8192);
-        assert_eq!(fold_thread_rows(500), 500);
-        assert_eq!(fold_thread_rows(8192), 8192);
-        assert_eq!(fold_thread_rows(0), 1);
+    fn a_fold_thread_reads_batches_of_eight_thousand_rows_only_when_the_client_set_none() {
+        assert_eq!(fold_thread_rows(None), 8192);
+        // A number the client set is kept, also the reactor's own 1,024.
+        assert_eq!(fold_thread_rows(Some(1024)), 1024);
+        assert_eq!(fold_thread_rows(Some(500)), 500);
+        assert_eq!(fold_thread_rows(Some(8192)), 8192);
+        assert_eq!(fold_thread_rows(Some(0)), 1);
     }
 
     #[test]
