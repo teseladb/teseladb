@@ -451,6 +451,7 @@ own	crates/teseladb-sqlexec/src/cut.rs
 own	crates/teseladb-sqlexec/src/driver.rs
 own	crates/teseladb-sqlexec/src/error.rs
 own	crates/teseladb-sqlexec/src/filter.rs
+own	crates/teseladb-sqlexec/src/fragment.rs
 own	crates/teseladb-sqlexec/src/lib.rs
 own	crates/teseladb-sqlexec/src/operator.rs
 own	crates/teseladb-sqlexec/src/project.rs
