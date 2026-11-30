@@ -345,6 +345,19 @@ impl ContextProvider for StatementCatalog {
             .ok_or_else(|| SqlError::Plan(format!("table '{}' not found", table.namespace())))
     }
 
+    fn get_table_function_source(
+        &self,
+        name: &str,
+        _args: Vec<teseladb_sqlplan::expr::Expr>,
+    ) -> PlanResult<Rc<dyn TableSource>> {
+        // The functions in FROM the node has a list form of are derived tables by then
+        // (`crate::introspection::syntax`); the others would give a set of rows.
+        Err(SqlError::Plan(format!(
+            "the function {name} in FROM gives a set of rows, which the node does not compute; \
+             unnest a list instead"
+        )))
+    }
+
     fn get_expr_planners(&self) -> &[Rc<dyn ExprPlanner>] {
         &self.functions.planners
     }

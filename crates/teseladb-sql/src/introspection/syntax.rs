@@ -537,8 +537,44 @@ fn rewrite_select(select: &mut Select) {
     }
 }
 
-/// A function in `FROM` as the derived table it gives: `generate_series` a row per number, `unnest` a row per
-/// element, any other function one row with its value; the column takes the alias's name (or the function's).
+/// The protocol's set-returning functions (a row per element) that the node has no list form of to unnest.
+const UNEXPANDED_SET_FUNCTIONS: [&str; 30] = [
+    "aclexplode",
+    "json_array_elements",
+    "json_array_elements_text",
+    "json_each",
+    "json_each_text",
+    "json_object_keys",
+    "json_populate_recordset",
+    "json_to_recordset",
+    "jsonb_array_elements",
+    "jsonb_array_elements_text",
+    "jsonb_each",
+    "jsonb_each_text",
+    "jsonb_object_keys",
+    "jsonb_path_query",
+    "jsonb_populate_recordset",
+    "jsonb_to_recordset",
+    "pg_available_extensions",
+    "pg_config",
+    "pg_cursor",
+    "pg_get_keywords",
+    "pg_listening_channels",
+    "pg_ls_dir",
+    "pg_options_to_table",
+    "pg_partition_tree",
+    "pg_show_all_settings",
+    "pg_tablespace_databases",
+    "pg_timezone_abbrevs",
+    "pg_timezone_names",
+    "regexp_matches",
+    "regexp_split_to_table",
+];
+
+/// A function in `FROM` as the derived table it gives: `generate_series`, `range`, `string_to_table` and
+/// `generate_subscripts` a row per element of their list, `unnest` a row per element, any other function one row
+/// with its value (a scalar function in `FROM` is one row); the column takes the alias's name (or the function's).
+/// A set-returning function without a list form ([`UNEXPANDED_SET_FUNCTIONS`]) is left for the planner to refuse.
 fn derived_of(factor: &TableFactor) -> Option<TableFactor> {
     // `WITH ORDINALITY` adds a column, and `LATERAL` reads the tables before it: neither is this derived table.
     let (name, args, alias) = match factor {
@@ -560,10 +596,24 @@ fn derived_of(factor: &TableFactor) -> Option<TableFactor> {
             _ => return None,
         },
     };
-    let args = args.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
-    let value = match function.as_str() {
-        "generate_series" => format!("unnest(generate_series({args}))"),
-        "unnest" => format!("unnest({args})"),
+    // A set-returning function the node cannot expand stays in FROM, where the planner refuses it: one row
+    // holding its list would be a different answer.
+    if UNEXPANDED_SET_FUNCTIONS.contains(&function.as_str()) {
+        return None;
+    }
+    let texts: Vec<String> = args.iter().map(ToString::to_string).collect();
+    let args = texts.join(", ");
+    let value = match (function.as_str(), texts.as_slice()) {
+        ("generate_series", _) => format!("unnest(generate_series({args}))"),
+        ("range", _) => format!("unnest(range({args}))"),
+        ("unnest", _) => format!("unnest({args})"),
+        ("string_to_table", _) => format!("unnest(string_to_array({args}))"),
+        // The subscripts of the one dimension of a list, from 1; none for another dimension.
+        ("generate_subscripts", [list, dimension]) => format!(
+            "unnest(generate_series(1, CASE WHEN ({dimension}) = 1 \
+             THEN COALESCE(array_length({list}, 1), 0) ELSE 0 END))"
+        ),
+        ("generate_subscripts", _) => return None,
         _ => format!("{name}({args})"),
     };
     let sql = format!("SELECT * FROM (SELECT {value} AS {column}) AS {alias}");
@@ -999,6 +1049,31 @@ mod tests {
         assert_eq!(
             normalized("SELECT '{1,2}'::int[], '{a,b}'::text[]"),
             written("SELECT CAST(make_array('1', '2') AS INT[]), make_array('a', 'b')")
+        );
+    }
+
+    #[test]
+    fn a_set_returning_function_in_from_gives_rows_or_stays_for_the_planner_to_refuse() {
+        assert_eq!(
+            normalized("SELECT s FROM string_to_table('a,b', ',') AS s, range(1, 3) AS r"),
+            written(
+                "SELECT s FROM (SELECT unnest(string_to_array('a,b', ',')) AS s) AS s, \
+                 (SELECT unnest(range(1, 3)) AS r) AS r"
+            )
+        );
+        assert_eq!(
+            normalized("SELECT i FROM generate_subscripts(l, 1) AS i"),
+            written(
+                "SELECT i FROM (SELECT unnest(generate_series(1, CASE WHEN (1) = 1 \
+                 THEN COALESCE(array_length(l, 1), 0) ELSE 0 END)) AS i) AS i"
+            )
+        );
+        let unexpanded = "SELECT * FROM regexp_split_to_table('a b', ' ') AS w";
+        assert_eq!(normalized(unexpanded), written(unexpanded));
+        // A scalar function in FROM is one row, as in the protocol.
+        assert_eq!(
+            normalized("SELECT v FROM upper('a') AS v"),
+            written("SELECT v FROM (SELECT upper('a') AS v) AS v")
         );
     }
 
