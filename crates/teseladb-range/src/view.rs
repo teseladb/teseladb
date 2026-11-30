@@ -1382,6 +1382,12 @@ pub struct RangeViews {
     cell: Arc<Published<BTreeMap<GroupId, Arc<RangeView>>>>,
     /// The transaction record mark of each range of the core, led or not (008 FR-007, H-040).
     marks: Arc<Published<BTreeMap<GroupId, u64>>>,
+    /// Set by a reader that wants closed marks above what the views applied (a SQL statement, 025
+    /// FR-023); the core takes it at its next publication and closes its idle ranges at the clock
+    /// for a while ([`crate::host::CLOSED_DEMAND_SPAN`]). Without it the core reads neither the
+    /// last index of each range nor the clock to publish its views (FR-084: nothing of SQL costs
+    /// MQL while no statement runs).
+    closed_asked: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for RangeViews {
@@ -1395,6 +1401,7 @@ impl Default for RangeViews {
         RangeViews {
             cell: Arc::new(Published::new(Arc::new(BTreeMap::new()))),
             marks: Arc::new(Published::new(Arc::new(BTreeMap::new()))),
+            closed_asked: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -1422,5 +1429,22 @@ impl RangeViews {
 
     pub(crate) fn publish_txn_marks(&self, marks: BTreeMap<GroupId, u64>) {
         self.marks.store(Arc::new(marks));
+    }
+
+    /// A reader wants the views of this core closed above what they applied (025 FR-023): a SQL
+    /// statement that would read at their closed mark. The views the core publishes from its next
+    /// poll on close idle ranges at the clock, until no reader asked for
+    /// [`crate::host::CLOSED_DEMAND_SPAN`]. One load when it is asked already.
+    pub fn ask_closed(&self) {
+        if !self.closed_asked.load(Ordering::Relaxed) {
+            self.closed_asked.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether a reader asked for closed marks since the last call; clears the ask. One load
+    /// while nobody asks.
+    pub(crate) fn take_closed_ask(&self) -> bool {
+        self.closed_asked.load(Ordering::Relaxed)
+            && self.closed_asked.swap(false, Ordering::Relaxed)
     }
 }

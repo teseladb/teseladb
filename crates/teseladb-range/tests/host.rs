@@ -1271,6 +1271,8 @@ fn a_view_serves_a_read_at_a_fixed_mark_at_or_below_its_closed_mark_and_no_later
     // mark above that may have writes in flight: the core.
     let mut n = Node::new();
     let (a, b) = (b"\x01a".to_vec(), b"\x01b".to_vec());
+    // A statement asks for closed marks: from then on the core closes idle ranges at the clock.
+    n.host.views().ask_closed();
     n.mutate(&a, Box::new(SetKey(a.clone(), Some(1))), MAJORITY);
     n.settle();
     let old = n.host.views().get(G).expect("the view");
@@ -1331,6 +1333,35 @@ fn a_view_serves_a_read_at_a_fixed_mark_at_or_below_its_closed_mark_and_no_later
     // The view of before still serves its own mark.
     let served = at(old, first).expect("served at its mark");
     assert_eq!(served.rows, vec![(a, (1, vec![1]))]);
+}
+
+#[test]
+fn views_close_at_what_they_applied_and_read_no_clock_while_no_statement_asks_for_closed_marks() {
+    // FR-084, MQL at rest: without a SQL statement the core publishes its views without reading the
+    // last index of each range nor the clock; a view closes at what it applied. A statement's ask
+    // closes idle ranges at the clock from the next publication, and the ask lapses after
+    // CLOSED_DEMAND_SPAN without another one.
+    let mut n = Node::new();
+    let a = b"\x01a".to_vec();
+    n.mutate(&a, Box::new(SetKey(a.clone(), Some(1))), MAJORITY);
+    n.settle();
+    assert!(n.host.views().get(G).is_some(), "the view is published");
+    assert_eq!(n.host.view_clock_marks(), 0, "no mark of the clock taken for the views");
+    n.host.views().ask_closed();
+    n.mutate(&a, Box::new(SetKey(a.clone(), Some(2))), MAJORITY);
+    n.settle();
+    let view = n.host.views().get(G).expect("the view");
+    assert!(view.closed_mark() > view.applied_mark(), "asked: an idle range closes at the clock");
+    let taken = n.host.view_clock_marks();
+    assert!(taken > 0);
+    // Past the span with no other ask: back to no clock marks.
+    n.now = n.now + teseladb_range::host::CLOSED_DEMAND_SPAN;
+    n.mutate(&a, Box::new(SetKey(a.clone(), Some(3))), MAJORITY);
+    n.settle();
+    let after = n.host.view_clock_marks();
+    n.mutate(&a, Box::new(SetKey(a.clone(), Some(4))), MAJORITY);
+    n.settle();
+    assert_eq!(n.host.view_clock_marks(), after, "no clock mark once the ask lapsed");
 }
 
 #[test]

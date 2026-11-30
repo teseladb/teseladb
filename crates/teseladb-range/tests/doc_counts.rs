@@ -239,6 +239,8 @@ fn counted(pks: &[&[u8]]) -> (Cluster, NodeId) {
     c.settle();
     for node in c.nodes.values_mut() {
         node.host.set_counted_writes(true);
+        // A statement reads these views: they close idle ranges at the clock (025 FR-023).
+        node.host.views().ask_closed();
     }
     for pk in pks {
         write(&mut c, l, &doc(pk), 1);

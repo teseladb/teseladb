@@ -398,6 +398,14 @@ impl ServerBackend {
             Nanos(u64::try_from(since.as_nanos()).unwrap_or(u64::MAX))
         };
         let mut marks: Option<(Hlc, Hlc)> = None;
+        // The cores close their idle ranges at the clock only while a statement asks (FR-023, FR-084): the first
+        // statement after a quiet spell reads at the clock through the cores, the next ones at the closed marks.
+        // Every core of the statement is asked, also when a view below declines.
+        for &(_, core) in ranges {
+            if let Some(v) = self.h.views.get(core) {
+                v.ask_closed();
+            }
+        }
         for &(g, core) in ranges {
             let view = unviewed(self.h.views.get(core).and_then(|v| v.get(g)))?;
             if !self.across.holds(g, view.applied_mark()) {
@@ -650,7 +658,12 @@ impl ServerBackend {
         let (view, begun) = match at {
             None => self.view_for_scan(core, g)?,
             Some(_) => {
-                let view = unviewed(self.h.views.get(core).and_then(|v| v.get(g)))?;
+                let views = self.h.views.get(core);
+                // A read at a fixed mark (a statement's) wants the views closed above what they applied.
+                if let Some(v) = views {
+                    v.ask_closed();
+                }
+                let view = unviewed(views.and_then(|v| v.get(g)))?;
                 if !self.across.holds(g, view.applied_mark()) {
                     Decline::Across.count();
                     return None;
