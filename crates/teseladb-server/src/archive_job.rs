@@ -622,10 +622,13 @@ impl ArchiveJob {
                 .map_err(internal)?;
             // The store puts its own prefix before every key.
             let seq = u32::try_from(sequence).unwrap_or(u32::MAX);
-            let name = job::object_name("", cluster, coll.id, route.group.0, mark, seq);
             // The stored bytes, sealed with the cluster's archive key on a node with encryption
-            // at rest; the manifest records their length (contract: «cifras del objeto»).
-            let stored = match self.sealing_key(backend)? {
+            // at rest; the manifest records their length (contract: «cifras del objeto»). A
+            // sealed object's name says so, as other readers cannot open it as a Parquet file.
+            let sealing = self.sealing_key(backend)?;
+            let place = (route.group.0, mark, seq);
+            let name = job::object_name("", cluster, coll.id, place, sealing.is_some());
+            let stored = match sealing {
                 Some((id, ring)) => {
                     crate::at_rest::seal_object_keyed(&ring, id, &name, &written.bytes)
                         .map_err(internal)?

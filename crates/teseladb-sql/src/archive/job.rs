@@ -223,17 +223,30 @@ pub fn split_files(sizes: &[u64], max_bytes: u64) -> Vec<Range<usize>> {
     files
 }
 
-/// The name of an object: `<prefix>/<cluster>/<collection>/<range>-<mark>-<sequence>.parquet`.
+/// The end of the name of an object in clear: a Parquet file any reader of the format opens.
+pub const OBJECT_SUFFIX: &str = ".parquet";
+/// The end of the name of an object sealed with the cluster's archive key (025 FR-066): the node's own format
+/// around a Parquet file, which other readers cannot open. Objects sealed before this name existed end in
+/// [`OBJECT_SUFFIX`]; the manifest keeps each object's name, so reads and deletes take either.
+pub const SEALED_OBJECT_SUFFIX: &str = ".parquet.sealed";
+
+/// Whether `name` is the name of an archive object, in clear or sealed.
+pub fn is_object(name: &str) -> bool {
+    name.ends_with(OBJECT_SUFFIX) || name.ends_with(SEALED_OBJECT_SUFFIX)
+}
+
+/// The name of an object: `<prefix>/<cluster>/<collection>/<range>-<mark>-<sequence>.parquet`, or
+/// `….parquet.sealed` when the object is `sealed`.
 pub fn object_name(
     prefix: &str,
     cluster: &str,
     collection: u32,
-    range: u64,
-    mark: Hlc,
-    sequence: u32,
+    (range, mark, sequence): (u64, Hlc, u32),
+    sealed: bool,
 ) -> String {
+    let suffix = if sealed { SEALED_OBJECT_SUFFIX } else { OBJECT_SUFFIX };
     let path = format!(
-        "{cluster}/{collection}/{range}-{}.{}-{sequence}.parquet",
+        "{cluster}/{collection}/{range}-{}.{}-{sequence}{suffix}",
         mark.physical, mark.logical
     );
     match prefix.trim_end_matches('/') {
