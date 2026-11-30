@@ -233,6 +233,8 @@ fn leaf_stage(
         operators,
         first_fragment: first,
         exchange,
+        // As `Hub::open_leaves` lets them.
+        statistics: place.statistics,
     }
 }
 

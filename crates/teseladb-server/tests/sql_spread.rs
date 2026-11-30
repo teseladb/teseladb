@@ -749,6 +749,7 @@ fn the_counters_of_a_fragment_that_ends_without_them_are_left_out() {
         operators: Vec::new(),
         first_fragment: 0,
         exchange: 0,
+        statistics: false,
     });
     let told = |rows, peak| RemoteCounters {
         operators: vec![OperatorStats { rows, steps: 2, ..OperatorStats::default() }],

@@ -93,8 +93,7 @@ pub fn explain_text(
                     range.id, range.node, range.rows
                 );
             }
-            if let Some((_, line)) = teseladb_sqlexec::statistics::leaf_statistics(&stage.operators)
-            {
+            if let Some((_, line)) = teseladb_sqlexec::statistics::stage_statistics(stage) {
                 let _ = writeln!(out, "  {line}");
             }
         }
@@ -157,7 +156,7 @@ fn stage_document(
 ) -> Document {
     let mut doc = Document::new().with("stage", count(stage.id));
     match &stage.kind {
-        StageKind::Leaf { collection, fragments } => {
+        StageKind::Leaf { collection, fragments, .. } => {
             let fragments: Vec<Value> = fragments
                 .iter()
                 .map(|range| {
@@ -173,8 +172,7 @@ fn stage_document(
                 .with("runs", "leaf")
                 .with("collection", collection.as_str())
                 .with("fragments", fragments);
-            if let Some((kind, _)) = teseladb_sqlexec::statistics::leaf_statistics(&stage.operators)
-            {
+            if let Some((kind, _)) = teseladb_sqlexec::statistics::stage_statistics(stage) {
                 doc = doc.with("statistics", kind);
             }
         }
@@ -250,7 +248,7 @@ fn inputs<'a>(physical: &'a StagedPlan, stage: &'a Stage) -> impl Iterator<Item 
 /// Where a stage runs, as the text says it.
 fn place(stage: &Stage) -> String {
     match &stage.kind {
-        StageKind::Leaf { collection, fragments } => {
+        StageKind::Leaf { collection, fragments, .. } => {
             format!("leaf {collection}, {} fragments", fragments.len())
         }
         StageKind::Partitioned { partitions } => {
