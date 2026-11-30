@@ -668,8 +668,11 @@ mod tests {
     fn the_spill_stops_under_fifteen_percent_free_or_past_a_quarter_of_the_volume() {
         let space = Space { free: 500, total: 1_000 };
         assert!(room(space, 0, 100).is_ok());
-        assert!(room(space, 0, 350).is_ok(), "exactly 15 % free is still room");
-        assert!(room(space, 0, 351).is_err(), "under 15 % free");
+        // With 300 free, the floor comes before the quarter (250).
+        let tight = Space { free: 300, total: 1_000 };
+        assert!(room(tight, 0, 150).is_ok(), "exactly 15 % free is still room");
+        let floor = room(tight, 0, 151).unwrap_err();
+        assert!(floor.contains("under 15%"), "under 15 % free: {floor}");
         assert!(room(space, 200, 50).is_ok(), "250 is a quarter");
         let quarter = room(space, 200, 51).unwrap_err();
         assert!(quarter.contains("quarter"), "{quarter}");
