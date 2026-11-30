@@ -133,8 +133,9 @@ impl Port {
     }
 }
 
-/// `teseladb_sql_statements_total{port,result}`: by port, statements that ended well then those that failed.
-static FINISHED: [[AtomicU64; 2]; 5] = [const { [const { AtomicU64::new(0) }; 2] }; 5];
+/// `teseladb_sql_statements_total{port,result}`: by port, statements that ended well, those that failed and those
+/// whose cursor let them go before their end.
+static FINISHED: [[AtomicU64; 3]; 5] = [const { [const { AtomicU64::new(0) }; 3] }; 5];
 
 /// The steps of one shard.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -196,6 +197,20 @@ pub fn finished(port: Port, ok: bool) {
 pub fn finished_of(port: Port) -> (u64, u64) {
     let i = Port::ALL.iter().position(|&p| p == port).unwrap_or(0);
     (FINISHED[i][0].load(Ordering::Relaxed), FINISHED[i][1].load(Ordering::Relaxed))
+}
+
+/// Counts a statement of `port` whose cursor let it go before its rows ended: `killCursors`, the cursor timeout, a
+/// client that left, a node that stopped.
+pub fn killed(port: Port) {
+    let i = Port::ALL.iter().position(|&p| p == port).unwrap_or(0);
+    FINISHED[i][2].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The statements of `port` whose cursor let them go before their end.
+#[must_use]
+pub fn killed_of(port: Port) -> u64 {
+    let i = Port::ALL.iter().position(|&p| p == port).unwrap_or(0);
+    FINISHED[i][2].load(Ordering::Relaxed)
 }
 
 /// Counts `bytes` operator `operator` spilled to its statement's temporary store.
@@ -268,6 +283,8 @@ pub fn render(out: &mut String) {
         let label = port.label();
         let _ = writeln!(out, "{name}{{port=\"{label}\",result=\"ok\"}} {ok}");
         let _ = writeln!(out, "{name}{{port=\"{label}\",result=\"error\"}} {failed}");
+        let killed = killed_of(port);
+        let _ = writeln!(out, "{name}{{port=\"{label}\",result=\"killed\"}} {killed}");
     }
     for (name, help, value) in [
         (
@@ -359,8 +376,14 @@ pub fn status() -> Document {
         Document::new().with("running", count(running())).with("queued", count(queued()));
     for port in Port::ALL {
         let (ok, failed) = finished_of(port);
-        statements
-            .push(port.label(), Document::new().with("ok", count(ok)).with("error", count(failed)));
+        let killed = count(killed_of(port));
+        statements.push(
+            port.label(),
+            Document::new()
+                .with("ok", count(ok))
+                .with("error", count(failed))
+                .with("killed", killed),
+        );
     }
     let (steps, step_micros) =
         STEP_MICROS.iter().fold((0, 0), |(n, sum), h| (n + h.count(), sum + h.sum()));

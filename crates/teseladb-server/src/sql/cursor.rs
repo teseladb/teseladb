@@ -176,14 +176,30 @@ impl Rows {
     }
 
     /// Lets go of the operators, their memory and their spill files; the fragments of a spread plan learn how the
-    /// statement ended.
-    fn end(self, error: Option<&SqlError>) {
+    /// statement ended: done, failed, or let go by its cursor (cancelled).
+    fn end(self, ended: &Ended) {
         match self {
             Rows::Tree(Some(drive)) => drive.clear_here(),
-            Rows::Spread(run) => (*run).finish(error),
+            Rows::Spread(run) => match ended {
+                Ended::Done => (*run).finish(None),
+                Ended::Failed(error) => (*run).finish(Some(error)),
+                // Dropped before its end, it ends its fragments as cancelled.
+                Ended::Released => drop(run),
+            },
             Rows::Tree(None) | Rows::Batches(_) | Rows::Documents(..) => {}
         }
     }
+}
+
+/// How the statement of a cursor ended.
+enum Ended {
+    /// Its rows ended.
+    Done,
+    /// A step failed with this error.
+    Failed(SqlError),
+    /// Its cursor let it go before its rows ended: `killCursors`, the cursor timeout, a session or a client that went,
+    /// a node that stops.
+    Released,
 }
 
 /// The columns of the ports' converter for the columns of a whole answer.
@@ -247,14 +263,20 @@ pub fn serve(
     OPEN.fetch_add(1, Ordering::Relaxed);
     let mut statement = Statement { rows, shape, options };
     let columns = statement.shape.columns.clone();
-    let failed = if head.send(Ok(Head::Stream { columns })).is_err() {
-        None
+    let ended = if head.send(Ok(Head::Stream { columns })).is_err() {
+        // Nobody took the cursor.
+        Ended::Released
     } else {
         statement.answer_asks(asks, permit, limit)
     };
-    statement.rows.end(failed.as_ref());
+    let Statement { rows, .. } = statement;
+    rows.end(&ended);
     OPEN.fetch_sub(1, Ordering::Relaxed);
-    metrics::finished(metrics::Port::Wire, failed.is_none());
+    match ended {
+        Ended::Done => metrics::finished(metrics::Port::Wire, true),
+        Ended::Failed(_) => metrics::finished(metrics::Port::Wire, false),
+        Ended::Released => metrics::killed(metrics::Port::Wire),
+    }
 }
 
 /// A statement whose thread answers its cursor's asks.
@@ -265,13 +287,8 @@ struct Statement {
 }
 
 impl Statement {
-    /// Answers the asks until the rows end, a step fails (its error) or no ask can come.
-    fn answer_asks(
-        &mut self,
-        asks: &answer::Receiver<Ask>,
-        permit: Permit,
-        limit: usize,
-    ) -> Option<SqlError> {
+    /// Answers the asks until the rows end, a step fails (its error) or no ask can come (released).
+    fn answer_asks(&mut self, asks: &answer::Receiver<Ask>, permit: Permit, limit: usize) -> Ended {
         let mut permit = Some(permit);
         // Without a sender left the cursor let the statement go: it ends here.
         while let Ok(ask) = asks.recv() {
@@ -296,16 +313,16 @@ impl Statement {
                     let done = part.done;
                     let _ = ask.reply.send(Ok(part));
                     if done {
-                        return None;
+                        return Ended::Done;
                     }
                 }
                 Err(e) => {
                     let _ = ask.reply.send(Err(command_error(&e)));
-                    return Some(e);
+                    return Ended::Failed(e);
                 }
             }
         }
-        None
+        Ended::Released
     }
 
     /// The answer to one ask: the next batch as rows or as Arrow messages, the schema's message first at the first

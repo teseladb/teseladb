@@ -160,6 +160,8 @@ fn a_large_result_is_not_computed_before_its_first_batch(c: &mut Client) {
 #[cfg(target_os = "linux")]
 fn killing_the_cursor_halfway_ends_its_statement(c: &mut Client) {
     let before = cursor::rows_produced();
+    let (ok_before, killed_before) =
+        (metrics::finished_of(metrics::Port::Wire).0, metrics::killed_of(metrics::Port::Wire));
     let r = c.run("shop", Document::new().with("sql", "SELECT v FROM orders").with("batchSize", 1));
     let (id, _) = cursor_of(&r, "firstBatch");
     assert_eq!(cursor::open_statements(), 1);
@@ -169,6 +171,9 @@ fn killing_the_cursor_halfway_ends_its_statement(c: &mut Client) {
     let r = c.run("shop", kill);
     assert_eq!(r.get("cursorsKilled"), Some(&Value::Array(vec![Value::Int64(id)])), "{r:?}");
     until("the killed statement to end", || (cursor::open_statements() == 0).then_some(()));
+    // Counted as killed, not as a statement that ended well.
+    assert_eq!(metrics::killed_of(metrics::Port::Wire), killed_before + 1);
+    assert_eq!(metrics::finished_of(metrics::Port::Wire).0, ok_before);
     // Nothing more was computed for it.
     let made = cursor::rows_produced() - before;
     assert!(made <= u64::try_from(2 * BATCH_ROWS).unwrap(), "{made} rows made");
