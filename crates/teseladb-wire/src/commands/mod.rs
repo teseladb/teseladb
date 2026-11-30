@@ -963,6 +963,30 @@ pub trait Backend {
     fn sql_run(&mut self, job: sql::SqlJob) -> Result<sql::SqlAnswer, CommandError> {
         sql::run_job(job, &mut sql::PlainRunner)
     }
+    /// Opens a statement of the native SQL for the `sql` command's cursor (025 FR-025, FR-038): a node plans it and
+    /// keeps its operators in its shard, which make its rows as the cursor asks ([`sql::SqlOpened::Stream`]); by
+    /// default it runs whole with [`Backend::sql_run`].
+    ///
+    /// # Errors
+    ///
+    /// The statement's error before its first row: its text, its plan, its place in the queue.
+    fn sql_open(&mut self, job: sql::SqlJob) -> Result<sql::SqlOpened, CommandError> {
+        self.sql_run(job).map(sql::SqlOpened::Whole)
+    }
+    /// The next batch of the statement `rows` that [`Backend::sql_open`] opened, asked with `limits`: a node adds the
+    /// deadline of the command that asks.
+    ///
+    /// # Errors
+    ///
+    /// What the statement failed with; it is then ended.
+    fn sql_more(
+        &mut self,
+        rows: &sql::SqlRows,
+        want: sql::SqlWant,
+        limits: sql::SqlLimits,
+    ) -> Result<sql::SqlPart, CommandError> {
+        rows.more(want, limits)
+    }
     /// Whether every node of the cluster that is not removed speaks the protocol of the SQL frames (025 FR-056,
     /// SC-017): until then the `sql` command answers `CommandNotSupported`. A backend without a cluster does.
     fn sql_frames(&mut self) -> bool {

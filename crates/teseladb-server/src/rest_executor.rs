@@ -464,6 +464,15 @@ impl Executor for NodeExecutor {
         let answer = self.backend.forward_http(node, body)?;
         decode_response(&answer).ok()
     }
+
+    fn sql_batches(
+        &mut self,
+        db: &str,
+        command: teseladb_bson::Document,
+    ) -> Result<teseladb_rest::sql::SqlBatches, teseladb_wire::error::CommandError> {
+        // The statement's own batches, from its cursor asked for Arrow (025 FR-074, T228).
+        self.sql_arrow_batches(db, command)
+    }
 }
 
 /// Namespace `ns` of a cursor as the user who opened it names it: the node keeps a tenant's databases qualified by the
