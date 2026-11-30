@@ -197,6 +197,8 @@ pub enum NodeMsg {
     Stray(NodeId, PeerFrame),
     /// A client worker served reads of this range of this core on its own thread (005 FR-028).
     OutsideReads(GroupId),
+    /// A frame of the native SQL for node `.0` (025 FR-046): the core writes it on its connection.
+    SqlOut(NodeId, PeerMsg),
 }
 
 /// What answers an HTTP request another node forwards to this node's port: the node that sent
@@ -2050,6 +2052,11 @@ impl CoreLogic for NodeLogic {
 
     fn on_peer(&mut self, from: NodeId, msg: PeerMsg, now: Nanos) {
         self.now = now;
+        // The native SQL's frames go to their statement's endpoints, on whichever shard they run (025 FR-046).
+        let msg = match msg {
+            PeerMsg::Sql(frame) => return crate::sql_exchange::deliver(from, frame),
+            other => other,
+        };
         let msg = match &self.me {
             Some((me, _)) => {
                 let me = *me;
@@ -2153,12 +2160,14 @@ impl CoreLogic for NodeLogic {
                 None => DataCore::refuse_remote(&mut self.core, from),
             },
             NodeMsg::Cores(cores) => {
+                crate::sql_exchange::set_cores(&cores);
                 self.cores = cores;
                 self.sent_ranges = None;
                 self.sync_desc();
                 self.sync_peers();
             }
             NodeMsg::Peers(peers) => self.peers = peers,
+            NodeMsg::SqlOut(to, msg) => self.outbound.push((to, msg)),
             NodeMsg::Catalog(req, reply) => self.catalog_request(req, reply),
             NodeMsg::KillSessions(scope, reply) => self.kill_sessions(scope, reply),
             NodeMsg::Compact(reply) => match &mut self.data {

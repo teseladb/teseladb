@@ -8,7 +8,8 @@
 //! When every expression uses bounded memory (its frame ends a bounded number of rows ahead: running and sliding
 //! aggregates, ranks, `lag`, `lead`), the partition is evaluated by stretches as its rows come (`stream`), each step
 //! paying for its own rows, and the partition is never held whole whatever its size. Otherwise a partition is held
-//! and evaluated in the step that closes it, and one over the operator's limit ends with 146.
+//! and evaluated in the step that closes it. A partition over the operator's limit is written to the temporary store
+//! and evaluated in two passes over its rows (`spilled`) when every expression can be so; otherwise it ends with 146.
 
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -27,7 +28,18 @@ use crate::error;
 use crate::operator::{Batch, InputId, Inputs, Operator, StatementEnv, Step};
 use crate::physical_expr::PhysicalExpr;
 use crate::physical_expr::window::WindowExpr;
+use crate::spill::{ReadStep, SpillCodec, SpillReader, SpillWriter};
+use crate::window::spilled::{SpilledPartition, can_spill};
 use crate::window::stream::PartitionStream;
+
+/// The open partition written to the temporary store: its file, its two passes and, once closed, its reader.
+#[derive(Debug)]
+struct Spill {
+    file: crate::operator::SpillFile,
+    partition: SpilledPartition,
+    closed: bool,
+    reader: Option<SpillReader>,
+}
 
 const INPUT: InputId = InputId(0);
 
@@ -52,6 +64,11 @@ pub struct WindowOperator {
     streaming: bool,
     stream: Option<PartitionStream>,
     coalescer: Option<BatchCoalescer>,
+    /// Whether a partition over the limit can be evaluated in two passes, the one being so, and its writes.
+    can_spill: bool,
+    spill: Option<Spill>,
+    codec: Option<SpillCodec>,
+    writer: SpillWriter,
 }
 
 impl WindowOperator {
@@ -82,6 +99,10 @@ impl WindowOperator {
         };
         let streaming = exprs.iter().all(|expr| expr.uses_bounded_memory());
         Ok(Self {
+            can_spill: can_spill(&exprs),
+            spill: None,
+            codec: None,
+            writer: SpillWriter::default(),
             streaming,
             stream: None,
             coalescer: None,
@@ -137,21 +158,118 @@ impl WindowOperator {
         if rows.num_rows() == 0 {
             return Ok(());
         }
+        if let Some(spill) = &mut self.spill {
+            spill.partition.first(&rows)?;
+            let file = spill.file;
+            return self.write(file, &rows);
+        }
         self.held += rows.get_array_memory_size();
         self.open.push(rows);
         if self.held > env.operator_memory_limit {
-            return Err(error::exceeded_memory_limit(
-                "a partition of a window function does not fit in the memory of the operator",
-            ));
+            if !self.can_spill {
+                return Err(error::exceeded_memory_limit(
+                    "a partition of a window function does not fit in the memory of the operator",
+                ));
+            }
+            self.start_spill(env)?;
+        }
+        Ok(())
+    }
+
+    /// Queues the rows of `batch` to append to `file`.
+    fn write(&mut self, file: crate::operator::SpillFile, batch: &Batch) -> Result<()> {
+        let codec = match &mut self.codec {
+            Some(codec) => codec,
+            None => self.codec.insert(SpillCodec::try_new(Rc::clone(&self.input_schema))?),
+        };
+        let mut bytes = Vec::new();
+        codec.encode_into(batch, &mut bytes)?;
+        self.writer.queue(file, bytes);
+        Ok(())
+    }
+
+    /// Writes the open partition, which passed the limit, to the temporary store: its first pass starts.
+    fn start_spill(&mut self, env: &StatementEnv) -> Result<()> {
+        let mut partition =
+            SpilledPartition::try_new(&self.exprs, &self.input_schema, &self.schema)?;
+        let file = env.new_spill_file();
+        for batch in std::mem::take(&mut self.open) {
+            partition.first(&batch)?;
+            self.write(file, &batch)?;
+        }
+        self.held = 0;
+        self.spill = Some(Spill { file, partition, closed: false, reader: None });
+        Ok(())
+    }
+
+    /// The second pass of a spilled partition: reads its rows back, in the rows the budget pays for, and gives them
+    /// with their values. `None` when the partition is done and the operator goes on.
+    fn read_back(
+        &mut self,
+        budget: &mut Budget,
+        input: &mut Inputs,
+        env: &StatementEnv,
+    ) -> Result<Option<Step>> {
+        let Some(spill) = &mut self.spill else { return Ok(None) };
+        let codec = self
+            .codec
+            .as_ref()
+            .ok_or_else(|| error::internal("a spilled window partition without its codec"))?;
+        let reader = spill
+            .reader
+            .get_or_insert_with(|| SpillReader::new(spill.file, self.writer.chunks_of(spill.file)));
+        let waiting_io = reader.is_waiting();
+        if !waiting_io && budget.is_exhausted() {
+            return Ok(Some(Step::Yield));
+        }
+        let rows = budget.remaining() / spill.partition.units_per_row();
+        if !waiting_io && rows == 0 && budget.spent() > 0 {
+            return Ok(Some(Step::Yield));
+        }
+        reader.set_max_rows(usize::try_from(rows).unwrap_or(usize::MAX));
+        match reader.advance(codec, input.take_io())? {
+            ReadStep::Io(request) => Ok(Some(Step::NeedIo(request))),
+            ReadStep::Batch(None) => Ok(None),
+            ReadStep::Batch(Some(batch)) => {
+                budget.charge(batch.num_rows(), rows_bytes(&batch, 0, batch.num_rows()));
+                let out = spill.partition.second(batch)?;
+                self.emit(out, env)?;
+                Ok(None)
+            }
+            ReadStep::Done => {
+                if !spill.partition.is_read() {
+                    return Err(error::internal("a spilled window partition came back short"));
+                }
+                let out = spill.partition.finish()?;
+                self.spill = None;
+                self.emit(out, env)?;
+                self.flush()?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Gives the rows the coalescer holds, so the next partition's rows come after them.
+    fn flush(&mut self) -> Result<()> {
+        if let Some(mut coalescer) = self.coalescer.take() {
+            coalescer.finish_buffered_batch()?;
+            while let Some(batch) = coalescer.next_completed_batch() {
+                self.ready.push_back(batch);
+            }
         }
         Ok(())
     }
 
     /// Evaluates the functions over the open partition and queues its rows with their values.
     fn close(&mut self, budget: &mut Budget, env: &StatementEnv) -> Result<()> {
+        self.open_key = None;
+        if let Some(spill) = &mut self.spill {
+            // The second pass reads the rows back once the last ones are written.
+            spill.closed = true;
+            return Ok(());
+        }
         let open = std::mem::take(&mut self.open);
         self.held = 0;
-        self.open_key = None;
         if open.is_empty() {
             return Ok(());
         }
@@ -293,6 +411,18 @@ impl WindowOperator {
         loop {
             if let Some(batch) = self.ready.pop_front() {
                 return Ok(Step::Output(batch));
+            }
+            if self.writer.is_busy() {
+                if let Some(request) = self.writer.advance(input.take_io())? {
+                    return Ok(Step::NeedIo(request));
+                }
+                continue;
+            }
+            if self.spill.as_ref().is_some_and(|spill| spill.closed) {
+                match self.read_back(budget, input, env)? {
+                    Some(step) => return Ok(step),
+                    None => continue,
+                }
             }
             if self.finished {
                 return Ok(Step::Done);

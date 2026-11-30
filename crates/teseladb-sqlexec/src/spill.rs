@@ -174,6 +174,11 @@ impl SpillReader {
         }
     }
 
+    /// Whether a request is out and the next call must take its result.
+    pub fn is_waiting(&self) -> bool {
+        self.waiting
+    }
+
     /// The most rows the next batches give, at least one.
     pub fn set_max_rows(&mut self, rows: usize) {
         self.max_rows = rows.max(1);

@@ -216,6 +216,50 @@ fn a_chunk_is_taken_once_between_two_attempts() {
 }
 
 #[test]
+fn each_attempt_has_its_own_credit_and_a_replaced_attempt_gives_none_back() {
+    let mut receiver =
+        ExchangeReceiver::try_new(7, 1, 20_000, numbers_schema()).expect("a receiver");
+    let mut first = ExchangeSender::try_new(7, 0, 1, Partitioning::Gather, 1, numbers_schema(), 42)
+        .expect("a sender");
+    first.grant(0, receiver.initial_credit());
+    let batches = numbers(500, 100);
+    first.push(0, &batches[0]).expect("pushed");
+    first.push(0, &batches[1]).expect("pushed");
+    let mut early = drain(&mut first).into_iter();
+    receiver.receive(early.next().expect("a frame").1).expect("received");
+    let grant = receiver.next_attempt(0);
+    assert_eq!((grant.sender, grant.attempt, u64::from(grant.bytes)), (0, 2, 20_000));
+    assert!(receiver.credits().is_empty(), "the replaced attempt gets none back");
+    let mut second =
+        ExchangeSender::try_new(7, 0, 2, Partitioning::Gather, 1, numbers_schema(), 42)
+            .expect("a sender");
+    second.grant(0, grant.bytes.into());
+    for batch in &batches {
+        second.push(0, batch).expect("pushed");
+    }
+    second.end_chunk(0);
+    second.finish();
+    loop {
+        let frames = drain(&mut second);
+        if frames.is_empty() {
+            break;
+        }
+        for (_, frame) in frames {
+            receiver.receive(frame).expect("within the credit of attempt 2");
+            for credit in receiver.credits() {
+                assert_eq!(credit.attempt, 2);
+                second.grant(0, credit.bytes.into());
+            }
+        }
+    }
+    for (_, late) in early {
+        receiver.receive(late).expect("a late frame of attempt 1 is dropped");
+    }
+    assert_eq!(ints(&delivered(&mut receiver), 0), (0..500).map(Some).collect::<Vec<_>>());
+    assert!(receiver.is_finished());
+}
+
+#[test]
 fn a_gap_in_a_sequence_ends_the_statement() {
     let mut sender = sender(0, Partitioning::Gather, 1);
     let mut receiver = receiver(1);
@@ -227,6 +271,98 @@ fn a_gap_in_a_sequence_ends_the_statement() {
     frames.remove(1);
     receiver.receive(frames.remove(0).1).expect("the first");
     let error = receiver.receive(frames.remove(0).1).expect_err("the second is missing");
+    assert_eq!(code_of(&error), Some(INTERNAL_ERROR), "{error}");
+}
+
+/// A batch of one text column whose rows have the lengths of `lengths`.
+fn texts(lengths: &[usize]) -> RecordBatch {
+    use std::rc::Rc;
+    use teseladb_columns::array::{ArrayRef, StringArray};
+    use teseladb_columns::datatypes::{DataType, Field, Schema};
+    let schema = Rc::new(Schema::new(vec![Field::new("t", DataType::Utf8, false)]));
+    let column: ArrayRef =
+        Rc::new(StringArray::from_iter_values(lengths.iter().map(|&len| "x".repeat(len))));
+    RecordBatch::try_new(schema, vec![column]).expect("a batch")
+}
+
+fn texts_sender(max_frame: usize) -> ExchangeSender {
+    let schema = texts(&[]).schema();
+    let mut sender =
+        ExchangeSender::try_new(7, 0, 1, Partitioning::Gather, 1, schema, 42).expect("a sender");
+    sender.set_max_frame_bytes(max_frame);
+    sender
+}
+
+#[test]
+fn a_batch_larger_than_a_frame_goes_in_frames_of_whole_rows_that_each_fit() {
+    let mut sender = texts_sender(10_000);
+    let schema = texts(&[]).schema();
+    let mut receiver = ExchangeReceiver::try_new(7, 1, 1 << 30, schema).expect("a receiver");
+    sender.grant(0, 1 << 30);
+    let batch = texts(&vec![100; 1000]);
+    sender.push(0, &batch).expect("pushed");
+    sender.end_chunk(0);
+    sender.finish();
+    let frames = drain(&mut sender);
+    let with_rows: Vec<_> = frames.iter().filter(|(_, frame)| !frame.bytes.is_empty()).collect();
+    assert!(with_rows.len() >= 10, "{} frames", with_rows.len());
+    for (_, frame) in &with_rows {
+        assert!(frame.bytes.len() <= 10_000, "a frame of {} bytes", frame.bytes.len());
+    }
+    let seqs: Vec<u32> = frames.iter().filter(|(_, f)| f.chunk == 0).map(|(_, f)| f.seq).collect();
+    assert_eq!(seqs, (0..seqs.len() as u32).collect::<Vec<_>>(), "consecutive within the chunk");
+    for (_, frame) in frames {
+        receiver.receive(frame).expect("received");
+    }
+    let out = delivered(&mut receiver);
+    assert_eq!(concat(&out), batch, "every row once, in order");
+    assert!(receiver.is_finished());
+}
+
+#[test]
+fn a_row_larger_than_a_frame_goes_alone_in_its_own_frame() {
+    let mut sender = texts_sender(10_000);
+    sender.grant(0, 1 << 30);
+    sender.push(0, &texts(&[10, 50_000, 10])).expect("pushed");
+    let frames = drain(&mut sender);
+    let sizes: Vec<usize> = frames.iter().map(|(_, frame)| frame.bytes.len()).collect();
+    assert_eq!(sizes.len(), 3, "{sizes:?}");
+    assert!(sizes[1] > 50_000, "the large row alone: {sizes:?}");
+}
+
+#[test]
+fn a_row_larger_than_the_whole_credit_goes_once_the_sender_holds_all_its_credit() {
+    let schema = texts(&[]).schema();
+    let mut sender = texts_sender(10_000);
+    let mut receiver = ExchangeReceiver::try_new(7, 1, 20_000, schema).expect("a receiver");
+    sender.grant(0, receiver.initial_credit());
+    sender.push(0, &texts(&[1000])).expect("pushed");
+    sender.push(0, &texts(&[50_000])).expect("pushed");
+    let (_, small) = sender.next_frame().expect("the small row fits its credit");
+    assert!(sender.next_frame().is_none(), "the large row waits while bytes are in flight");
+    receiver.receive(small).expect("received");
+    for credit in receiver.credits() {
+        sender.grant(0, credit.bytes.into());
+    }
+    let (_, large) = sender.next_frame().expect("the whole credit is back: the large row goes");
+    receiver.receive(large).expect("a row over the credit sent with the whole credit is kept");
+    assert!(sender.next_frame().is_none());
+    let credits = receiver.credits();
+    assert_eq!(credits.iter().map(|c| u64::from(c.bytes)).sum::<u64>(), 20_000);
+}
+
+#[test]
+fn a_row_larger_than_the_credit_sent_while_bytes_are_in_flight_ends_the_statement() {
+    let schema = texts(&[]).schema();
+    let mut sender = texts_sender(10_000);
+    let mut receiver = ExchangeReceiver::try_new(7, 1, 20_000, schema).expect("a receiver");
+    sender.grant(0, 1 << 30);
+    sender.push(0, &texts(&[1000])).expect("pushed");
+    sender.push(0, &texts(&[50_000])).expect("pushed");
+    let frames = drain(&mut sender);
+    let mut frames = frames.into_iter();
+    receiver.receive(frames.next().expect("small").1).expect("received");
+    let error = receiver.receive(frames.next().expect("large").1).expect_err("over the credit");
     assert_eq!(code_of(&error), Some(INTERNAL_ERROR), "{error}");
 }
 
@@ -246,4 +382,28 @@ fn a_batch_crosses_the_frontier_as_a_copy_in_the_memory_of_the_receiver() {
     let original = batch.column(0).to_data().buffers()[0].as_ptr();
     let copy = out[0].column(0).to_data().buffers()[0].as_ptr();
     assert_ne!(original, copy, "the receiver holds its own buffers");
+}
+
+#[test]
+fn a_receiver_takes_the_senders_numbered_from_its_first_and_refuses_the_others() {
+    let mut receiver = ExchangeReceiver::try_new(7, 2, CREDIT, numbers_schema())
+        .expect("a receiver")
+        .with_first_sender(5);
+    let end = |sender| BatchFrame {
+        exchange: 7,
+        sender,
+        attempt: 1,
+        chunk: teseladb_sqlexec::exchange::END_OF_SENDER,
+        seq: 0,
+        last_of_chunk: true,
+        last_of_sender: true,
+        bytes: Vec::new(),
+    };
+    let refused = receiver.receive(end(0)).expect_err("sender 0 is not one of its senders");
+    assert_eq!(code_of(&refused), Some(INTERNAL_ERROR));
+    assert!(receiver.receive(end(7)).is_err());
+    receiver.receive(end(5)).expect("sender 5");
+    assert!(!receiver.is_finished());
+    receiver.receive(end(6)).expect("sender 6");
+    assert!(receiver.is_finished());
 }

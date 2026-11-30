@@ -182,6 +182,11 @@ harness = false
 name = "sql_admission"
 harness = false
 
+# Its own `main`: statements over collections spread over cores and nodes, a node per process (D4).
+[[test]]
+name = "sql_spread"
+harness = false
+
 [dependencies]
 teseladb-names = { workspace = true }
 teseladb-stages = { path = "../teseladb-stages" }

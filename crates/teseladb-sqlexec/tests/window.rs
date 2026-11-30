@@ -121,11 +121,58 @@ fn a_partition_is_evaluated_over_several_steps_within_the_budget() {
     }
 }
 
+/// Statements whose frames reach the end of the partition: aggregates over the whole partition, frames to its end
+/// from a row before, at or after the current one, peers to the end, `ntile` and `percent_rank`, mixed with functions
+/// of bounded frames.
+const TO_THE_END: [&str; 4] = [
+    "SELECT _id, sum(qty) OVER (ORDER BY _id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), max(amount) OVER (), count(*) OVER () FROM events",
+    "SELECT _id, sum(qty) OVER (ORDER BY _id ROWS BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING), max(amount) OVER (ORDER BY _id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), count(qty) OVER (ORDER BY _id ROWS BETWEEN 3 FOLLOWING AND UNBOUNDED FOLLOWING), ntile(7) OVER (ORDER BY _id), row_number() OVER (ORDER BY _id), lag(_id) OVER (ORDER BY _id) FROM events",
+    "SELECT country, _id, sum(qty) OVER (PARTITION BY country ORDER BY qty RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), percent_rank() OVER (PARTITION BY country ORDER BY qty), min(amount) OVER (PARTITION BY country), rank() OVER (PARTITION BY country ORDER BY qty) FROM events",
+    "SELECT device, _id, sum(qty) FILTER (WHERE qty > 4) OVER (PARTITION BY device ORDER BY _id ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING), ntile(1000) OVER (PARTITION BY device ORDER BY _id) FROM events",
+];
+
 #[test]
-fn a_partition_over_the_memory_of_the_operator_fails_with_146() {
+fn a_partition_whose_frames_reach_its_end_is_spilled_and_read_twice_with_the_same_rows() {
+    let catalogue = Catalogue::operators();
+    let small = env().with_operator_memory_limit(8 * 1024);
+    for sql in TO_THE_END {
+        let (expected, _) = catalogue.run_in(sql, None, &env()).expect("a run");
+        for units in [None, Some(7u64), Some(97)] {
+            let (out, stats) = catalogue
+                .run_in(sql, units, &small)
+                .unwrap_or_else(|e| panic!("{sql} at {units:?}: {e}"));
+            assert_eq!(sorted(text_rows(&out)), sorted(text_rows(&expected)), "{sql} {units:?}");
+            assert!(stats.io_requests > 0, "{sql}: the partitions are spilled");
+            assert_eq!(stats.over_budget, 0, "{sql} {units:?}: {stats:?}");
+        }
+    }
+}
+
+#[test]
+fn a_spilled_partition_holds_no_more_than_the_memory_of_the_operator() {
+    let catalogue = Catalogue::operators();
+    let sql = TO_THE_END[1];
+    let account = teseladb_columns::account::MemoryAccount::new(1 << 34);
+    let limited =
+        teseladb_sqlexec::operator::StatementEnv::new(1_700_000_000_000_000, 42, account.clone())
+            .with_operator_memory_limit(8 * 1024);
+    catalogue.run_in(sql, Some(97), &limited).expect("a run");
+    let peak = account.peak();
+    let unlimited_account = teseladb_columns::account::MemoryAccount::new(1 << 34);
+    let unlimited = teseladb_sqlexec::operator::StatementEnv::new(
+        1_700_000_000_000_000,
+        42,
+        unlimited_account.clone(),
+    );
+    catalogue.run_in(sql, Some(97), &unlimited).expect("a run");
+    assert!(peak < unlimited_account.peak(), "{peak} vs {}", unlimited_account.peak());
+}
+
+#[test]
+fn a_frame_that_is_not_streamed_nor_spilled_past_the_memory_of_the_operator_fails_with_146() {
     let catalogue = Catalogue::operators();
     let small = env().with_operator_memory_limit(16 * 1024);
-    let sql = "SELECT sum(amount) OVER (ORDER BY _id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM events";
+    let sql = "SELECT cume_dist() OVER (ORDER BY _id) FROM events";
     let error = catalogue.run_in(sql, Some(97), &small).expect_err("the partition does not fit");
     assert_eq!(teseladb_sqlexec::error::code_of(&error), Some(146), "{error}");
 }

@@ -1,0 +1,194 @@
+//! 025 T100 (FR-046, FR-047, FR-086, contract `exchange-frames.md`): the batches and credits of an exchange travel
+//! as the port's SQL frames, with their partition; the rows of a batch are cut so that each frame fits 1 MiB and a
+//! larger row goes alone (the port carries it in pieces); every frame reaches the endpoint of its statement on the
+//! node, frames that come before their endpoint wait for it, and those of an ended statement are dropped.
+
+use teseladb_io::peer::{
+    KeySpan, MAX_SQL_FRAME_LEN, PeerMsg, RAFT_CHUNK_KIND, SQL_FRAMES_VERSION, SqlBatch,
+    SqlBatchBody, SqlEndReason, SqlFrame, decode_frame, encode_frame_for,
+};
+use teseladb_server::sql_exchange::{
+    Endpoint, MAX_FRAME_ROWS_BYTES, Route, Router, batch_from_wire, batch_to_wire,
+    credit_from_wire, credit_to_wire,
+};
+use teseladb_sqlexec::exchange::{BatchFrame, CreditFrame};
+use teseladb_types::{Bytes, NodeId};
+
+const STATEMENT: u128 = 0xfeed_0000_0000_0000_0000_0000_0000_0001;
+
+fn rows(lengths: &[usize]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &len in lengths {
+        out.extend_from_slice(&(len as u32).to_le_bytes());
+        out.extend(std::iter::repeat_n(7_u8, len));
+    }
+    out
+}
+
+fn batch_frame(bytes: Vec<u8>) -> BatchFrame {
+    BatchFrame {
+        exchange: 3,
+        sender: 5,
+        attempt: 2,
+        chunk: 11,
+        seq: 4,
+        last_of_chunk: true,
+        last_of_sender: false,
+        bytes,
+    }
+}
+
+fn written(frame: SqlFrame) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_frame_for(&PeerMsg::Sql(frame), false, SQL_FRAMES_VERSION, &mut out).expect("encoded");
+    out
+}
+
+#[test]
+fn a_batch_and_a_credit_travel_with_their_partition_and_read_back_the_same() {
+    let frame = batch_frame(rows(&[3, 4]));
+    let wire = batch_to_wire(STATEMENT, 6, &frame);
+    let bytes = written(wire.clone());
+    let (msg, _) = decode_frame(&bytes).expect("decoded").expect("whole");
+    let PeerMsg::Sql(SqlFrame::Batch(batch)) = msg else { panic!("a batch: {msg:?}") };
+    assert_eq!(batch.partition, 6);
+    assert_eq!(batch_from_wire(batch), Some((STATEMENT, 6, frame)));
+
+    let credit = CreditFrame { attempt: 1, exchange: 3, sender: 5, bytes: 1 << 20 };
+    let bytes = written(credit_to_wire(STATEMENT, 2, credit));
+    let (msg, _) = decode_frame(&bytes).expect("decoded").expect("whole");
+    let PeerMsg::Sql(wire) = msg else { panic!("an SQL frame") };
+    assert_eq!(credit_from_wire(&wire), Some((STATEMENT, 2, credit)));
+}
+
+#[test]
+fn a_frame_with_the_most_rows_a_sender_puts_in_it_fits_one_sql_frame() {
+    let fill = MAX_FRAME_ROWS_BYTES - 4;
+    let frame = batch_frame(rows(&[fill]));
+    assert_eq!(frame.bytes.len(), MAX_FRAME_ROWS_BYTES);
+    let mut frame = frame;
+    frame.chunk = u32::MAX - 1;
+    frame.seq = u32::MAX;
+    let bytes = written(batch_to_wire(u128::MAX, u32::MAX, &frame));
+    assert!(bytes.len() <= MAX_SQL_FRAME_LEN, "{} bytes", bytes.len());
+    assert_ne!(bytes[4], RAFT_CHUNK_KIND, "one frame, not pieces");
+}
+
+#[test]
+fn a_frame_of_one_row_larger_than_a_frame_goes_in_pieces_and_reads_back_whole() {
+    let frame = batch_frame(rows(&[2 * MAX_SQL_FRAME_LEN]));
+    let bytes = written(batch_to_wire(STATEMENT, 0, &frame));
+    assert_eq!(bytes[4], RAFT_CHUNK_KIND);
+    let mut at = 0;
+    let mut got = None;
+    while at < bytes.len() {
+        let (msg, used) = decode_frame(&bytes[at..]).expect("decoded").expect("whole");
+        at += used;
+        got = Some(msg);
+    }
+    let Some(PeerMsg::Sql(SqlFrame::Batch(batch))) = got else { panic!("a batch at the end") };
+    assert_eq!(batch_from_wire(batch), Some((STATEMENT, 0, frame)));
+}
+
+fn end(fragment: Option<u32>) -> SqlFrame {
+    SqlFrame::End {
+        statement: STATEMENT,
+        fragment,
+        reason: SqlEndReason::Done,
+        counters: Bytes::default(),
+    }
+}
+
+#[test]
+fn every_frame_goes_to_the_endpoint_of_its_statement() {
+    let mut router = Router::default();
+    let node = NodeId(2);
+    router.register(Endpoint::Receiver { statement: STATEMENT, exchange: 3, partition: 6 }, 1, 10);
+    router.register(Endpoint::Sender { statement: STATEMENT, exchange: 3, sender: 5 }, 2, 20);
+    router.register(Endpoint::Fragment { statement: STATEMENT, fragment: 5 }, 2, 21);
+    router.register(Endpoint::Coordinator { statement: STATEMENT }, 0, 30);
+
+    let batch = batch_to_wire(STATEMENT, 6, &batch_frame(rows(&[1])));
+    assert_eq!(router.route(node, batch), Route::To { shard: 1, mailbox: 10 });
+    let credit =
+        credit_to_wire(STATEMENT, 6, CreditFrame { attempt: 1, exchange: 3, sender: 5, bytes: 9 });
+    assert_eq!(router.route(node, credit), Route::To { shard: 2, mailbox: 20 });
+    let filter = SqlFrame::Filter {
+        statement: STATEMENT,
+        fragment: 5,
+        column: "c".into(),
+        filter: Bytes::default(),
+    };
+    assert_eq!(router.route(node, filter), Route::To { shard: 2, mailbox: 21 });
+    // The end of a fragment reaches the fragment, its coordinator and the receivers of the statement here.
+    assert_eq!(router.route(node, end(Some(5))), Route::Each(vec![(0, 30), (1, 10), (2, 21)]));
+    assert_eq!(router.route(node, end(Some(9))), Route::Each(vec![(0, 30), (1, 10)]));
+    let pieces = SqlFrame::Batch(SqlBatch {
+        statement: STATEMENT,
+        exchange: 0,
+        sender: 5,
+        partition: 0,
+        attempt: 1,
+        piece: 0,
+        seq: 0,
+        last_of_piece: false,
+        last_of_sender: false,
+        body: SqlBatchBody::Pieces(vec![(0, KeySpan::default())]),
+    });
+    assert_eq!(router.route(node, pieces), Route::To { shard: 0, mailbox: 30 });
+}
+
+#[test]
+fn a_frame_that_comes_before_its_endpoint_waits_for_it() {
+    let mut router = Router::default();
+    let credit =
+        credit_to_wire(STATEMENT, 0, CreditFrame { attempt: 1, exchange: 1, sender: 4, bytes: 9 });
+    assert_eq!(router.route(NodeId(3), credit.clone()), Route::Held);
+    let released =
+        router.register(Endpoint::Sender { statement: STATEMENT, exchange: 1, sender: 4 }, 1, 7);
+    assert_eq!(released, vec![(NodeId(3), credit)]);
+    assert_eq!(router.held_frames(), 0);
+}
+
+#[test]
+fn the_frames_of_an_ended_statement_are_dropped_and_none_waits_for_it() {
+    let mut router = Router::default();
+    router.register(Endpoint::Coordinator { statement: STATEMENT }, 0, 1);
+    let credit =
+        credit_to_wire(STATEMENT, 0, CreditFrame { attempt: 1, exchange: 1, sender: 4, bytes: 9 });
+    assert_eq!(router.route(NodeId(3), credit.clone()), Route::Held);
+    router.forget(STATEMENT);
+    assert_eq!(router.held_frames(), 0);
+    assert_eq!(router.route(NodeId(3), credit), Route::Dropped);
+    assert_eq!(router.route(NodeId(3), end(None)), Route::Dropped);
+}
+
+#[test]
+fn a_retry_on_the_same_node_keeps_its_route_when_the_old_attempts_inbox_goes() {
+    let mut router = Router::default();
+    let fragment = Endpoint::Fragment { statement: STATEMENT, fragment: 4 };
+    // The first attempt listens on mailbox 7 of shard 1; the retry on the same node listens on mailbox 9.
+    router.register(fragment, 1, 7);
+    router.register(fragment, 1, 9);
+    // The old attempt's inbox goes after the new one listens: the route stays the new attempt's.
+    router.unregister(&fragment, 1, 7);
+    assert_eq!(router.route(NodeId(3), end(Some(4))), Route::Each(vec![(1, 9)]));
+    // The new attempt's own inbox going takes the route away.
+    router.unregister(&fragment, 1, 9);
+    assert_eq!(router.route(NodeId(3), end(Some(4))), Route::Held);
+}
+
+#[test]
+fn a_statement_holds_a_bounded_number_of_early_frames() {
+    let mut router = Router::default();
+    let mut held = 0;
+    for sender in 0..100_000_u32 {
+        let credit =
+            credit_to_wire(STATEMENT, 0, CreditFrame { attempt: 1, exchange: 1, sender, bytes: 9 });
+        if router.route(NodeId(3), credit) == Route::Held {
+            held += 1;
+        }
+    }
+    assert!(held < 100_000 && held == router.held_frames(), "{held}");
+    assert!(router.dropped_frames() > 0);
+}

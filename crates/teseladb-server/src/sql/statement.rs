@@ -9,8 +9,10 @@ use teseladb::engine::core::reactor::internal_misc::run_in_background;
 use teseladb_io::engine::{answer, wait};
 use teseladb_sqlexec::driver::Node;
 use teseladb_sqlexec::operator::{Batch, StatementEnv};
-use teseladb_sqlplan::common::SqlError;
+use teseladb_sqlexec::physical_planner::{PhysicalPlan, ScanFactory};
+use teseladb_sqlexec::stage::RangeInfo;
 use teseladb_sqlplan::common::config::ConfigOptions;
+use teseladb_sqlplan::common::{SqlError, TableReference};
 use teseladb_sqlplan::expr::LogicalPlan;
 use teseladb_wire::commands::sql::{
     PlainRunner, Runner, SqlAnswer, SqlJob, command_error, run_job,
@@ -19,12 +21,16 @@ use teseladb_wire::error::{CommandError, INTERNAL_ERROR};
 
 use super::admission;
 use super::driver::{self, Control, StepOptions};
+use crate::sql_dist::{self, Placement};
 
 /// What runs a statement's parts on a reactor: the optimizer with a yield point after each rule, the operators from a
-/// coroutine of the SQL's group.
+/// coroutine of the SQL's group, and a plan over tables with ranges across the cores and nodes of their ranges.
 struct ReactorRunner {
     control: Control,
     options: StepOptions,
+    placement: Placement,
+    seed: u64,
+    credit: u64,
 }
 
 impl Runner for ReactorRunner {
@@ -45,6 +51,24 @@ impl Runner for ReactorRunner {
     ) -> Result<Vec<Batch>, SqlError> {
         driver::drive_here(root, env, self.control.clone(), self.options)
     }
+
+    fn ranges(&self, table: &TableReference, _database: &str) -> Vec<RangeInfo> {
+        self.placement.ranges(table)
+    }
+
+    fn run_plan(
+        &mut self,
+        plan: PhysicalPlan,
+        scans: &mut dyn ScanFactory,
+        env: std::rc::Rc<StatementEnv>,
+    ) -> Result<Vec<Batch>, SqlError> {
+        if !self.placement.spreads(&plan) {
+            let root = plan.instantiate(scans)?;
+            return self.drive(root, env);
+        }
+        let sizes = (self.seed, self.credit);
+        sql_dist::run(&plan, scans, &env, &self.control, self.options, &self.placement, sizes)
+    }
 }
 
 /// Runs `job` once it has its place, ending at `deadline` (`maxTimeMS`, which the wait in the queue counts for).
@@ -52,7 +76,11 @@ impl Runner for ReactorRunner {
 /// # Errors
 ///
 /// The statement's error with its code; `MaxTimeMSExpired` (50) when its time ends in the queue or between two steps.
-pub fn run(job: SqlJob, deadline: Option<Instant>) -> Result<SqlAnswer, CommandError> {
+pub fn run(
+    job: SqlJob,
+    deadline: Option<Instant>,
+    placement: Placement,
+) -> Result<SqlAnswer, CommandError> {
     let limit = admission::limit_of(&job.params);
     if !wait::in_engine_thread() {
         // A thread that is not the engine's (a command-line tool, a unit test) has no group to run in.
@@ -66,9 +94,12 @@ pub fn run(job: SqlJob, deadline: Option<Instant>) -> Result<SqlAnswer, CommandE
         reason = "a share is a small number of the parameter's range"
     )]
     let shares = job.params.shares as f32;
+    let (seed, credit) =
+        (job.seed, u64::try_from(job.params.exchange_credit_bytes).unwrap_or(1 << 20));
     let (tx, rx) = answer::channel::<Result<SqlAnswer, CommandError>>();
     run_in_background(driver::in_sql_group(shares, move || {
-        let answer = run_job(job, &mut ReactorRunner { control, options });
+        let mut runner = ReactorRunner { control, options, placement, seed, credit };
+        let answer = run_job(job, &mut runner);
         let _ = tx.send(answer);
     }));
     rx.recv().unwrap_or_else(|_| {

@@ -1466,6 +1466,22 @@ impl Node {
                 std::env::var(crate::fold_pool::FOLD_SPANS_ENV).ok().as_deref(),
             )
         });
+        // The leaf fragments of SQL statements that reach the node run with a handle of their own (025 FR-044).
+        crate::sql_host::serve(NodeHandle {
+            node: node_id,
+            senders: senders.iter().map(CoreSender::senders).collect(),
+            clock: clock.clone(),
+            sessions: sessions.clone(),
+            routes: routes.clone(),
+            auth: auth.clone(),
+            shutdown: shutdown.clone(),
+            views: views.clone(),
+            origin,
+            data_dir: cfg.data_dir.clone(),
+            folds: folds.clone(),
+            fold_pieces,
+            fold_spans,
+        });
         let client = match &cfg.client {
             None => None,
             Some(c) => {

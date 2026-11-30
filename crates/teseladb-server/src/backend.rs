@@ -215,6 +215,11 @@ impl ServerBackend {
         &self.h.routes
     }
 
+    /// The node this backend runs on.
+    pub fn node_id(&self) -> NodeId {
+        self.h.node
+    }
+
     /// A backend over `h`, with `seed` for its random numbers.
     pub fn new(h: NodeHandle, seed: u64) -> ServerBackend {
         let cores = h.senders.iter().map(CoreSenders::sender).collect();
@@ -2400,7 +2405,8 @@ impl Backend for ServerBackend {
         &mut self,
         job: teseladb_wire::commands::sql::SqlJob,
     ) -> Result<teseladb_wire::commands::sql::SqlAnswer, CommandError> {
-        crate::sql::statement::run(job, self.max_until)
+        let placement = crate::sql_dist::placement(self, &job);
+        crate::sql::statement::run(job, self.max_until, placement)
     }
 
     fn sql_frames(&mut self) -> bool {

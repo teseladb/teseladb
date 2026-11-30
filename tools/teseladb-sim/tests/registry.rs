@@ -103,6 +103,7 @@ fn names_are_unique_and_the_builtin_workloads_are_there() {
             "indexes",
             "special-collections",
             "queries",
+            "sql",
             "changestream",
             "reshard",
             "search",
