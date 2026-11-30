@@ -269,10 +269,8 @@ fn the_reads_of_a_released_window_take_its_files() {
     seed(&mut c, "events");
     rule(&mut c, "events", true);
     archived(&mut c, "events", 5);
-    until("the release", || {
-        let job = teseladb_server::archive_metrics::document();
-        (count(&job, "releases") >= 1).then_some(())
-    });
+    let r = released(&mut c, "events");
+    assert_eq!(count(&r, "n"), 0, "{r:?}");
     let away = dir.with_extension("away");
     std::fs::rename(&dir, &away).unwrap();
     // `collStats` above already read the files: the node kept their rows.
@@ -317,12 +315,39 @@ fn the_reads_of_a_released_window_take_its_files() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Waits until the node's job released a window.
+/// Waits until the range released the window of `coll` (seeded by [`seed`], archived and so
+/// frozen already) and gives the last answer: a delete of the archived document `_id` 2 is no
+/// longer refused by the cut (20, while the document is local, with its index entries) and finds
+/// nothing. The job's figures (`archive_metrics`) are the process's, which the other cases running
+/// in threads of this process share, so they say nothing of this collection.
 #[cfg(target_os = "linux")]
-fn released() {
-    until("the release", || {
-        let job = teseladb_server::archive_metrics::document();
-        (count(&job, "releases") >= 1).then_some(())
+fn released(c: &mut Client, coll: &str) -> Document {
+    let delete = Document::new().with("q", Document::new().with("_id", 2)).with("limit", 1_i32);
+    until("the release of the collection's window", || {
+        let r = c.run(
+            "app",
+            Document::new()
+                .with("delete", coll)
+                .with("deletes", vec![Value::Document(delete.clone())]),
+        );
+        (write_error_code(&r) != Some(Value::Int32(20))).then_some(r)
+    })
+}
+
+/// Waits until the archive of the time series `coll` holds rows and no pass adds more: its
+/// `Freeze` applied (the job archives only after it) and its window's files are all in the
+/// manifest, which the reads hide its local buckets by.
+#[cfg(target_os = "linux")]
+fn archived_buckets(c: &mut Client, coll: &str) {
+    let mut last = 0;
+    until("the archive of the buckets", || {
+        let rows = count(&archive_stats(c, coll), "rows");
+        let settled = rows > 0 && rows == last;
+        last = rows;
+        if !settled {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        settled.then_some(())
     });
 }
 
@@ -371,7 +396,7 @@ fn a_released_time_series_freezes_and_hides_its_buckets_by_their_last_measuremen
             c.run("app", Document::new().with("collMod", "ts").with("archive", archive.clone()));
         ok(&r).then_some(())
     });
-    released();
+    archived_buckets(&mut c, "ts");
     // A measurement below the cut lands in a bucket whose last measurement is below it: refused.
     let old = Document::new().with("t", Value::DateTime(JAN_2020 + 3_600_000)).with("m", 9);
     let r = c.run(
@@ -414,20 +439,8 @@ fn a_write_does_not_see_a_released_document() {
     seed(&mut c, "events");
     rule(&mut c, "events", true);
     archived(&mut c, "events", 5);
-    released();
-    // The job's figures are the process's, which the other cases share: this collection's window
-    // is released once the delete is no longer refused by the cut (20, while the document is
-    // still local) and still deletes nothing.
-    let delete = Document::new().with("q", Document::new().with("_id", 2)).with("limit", 1_i32);
-    let r = until("the release of the window", || {
-        let r = c.run(
-            "app",
-            Document::new()
-                .with("delete", "events")
-                .with("deletes", vec![Value::Document(delete.clone())]),
-        );
-        (write_error_code(&r) != Some(Value::Int32(20))).then_some(r)
-    });
+    // The delete of `_id` 2 is the wait's own: no longer refused by the cut, it deletes nothing.
+    let r = released(&mut c, "events");
     assert!(ok(&r) && write_error_code(&r).is_none(), "{r:?}");
     assert_eq!(count(&r, "n"), 0, "{r:?}");
     let update = Document::new()
@@ -487,7 +500,8 @@ fn an_index_plan_over_a_released_window_takes_the_entries_of_its_files() {
     assert!(ok(&r), "{r:?}");
     rule(&mut c, "events", true);
     archived(&mut c, "events", 5);
-    released();
+    // With an index the window is released once its index entries are cleared.
+    released(&mut c, "events");
     let dated = || {
         Document::new()
             .with("find", "events")
@@ -546,7 +560,7 @@ fn a_purge_deletes_the_objects_of_a_copy_and_is_refused_once_entries_were_releas
     seed(&mut c, "released");
     rule(&mut c, "released", true);
     archived(&mut c, "released", 5);
-    released();
+    released(&mut c, "released");
     let r = c.run("app", Document::new().with("collMod", "released").with("archive", purge));
     assert_eq!(code(&r), Some(Value::Int32(72)), "{r:?}");
     drop(node);
@@ -562,7 +576,7 @@ fn dropping_a_collection_deletes_its_objects_once_the_store_answers() {
     seed(&mut c, "events");
     rule(&mut c, "events", true);
     archived(&mut c, "events", 5);
-    released();
+    released(&mut c, "events");
     let written = objects(&dir).len();
     assert!(written >= 1);
     // A store that fails: its folder is a plain file, under which no object can be deleted.
@@ -571,10 +585,11 @@ fn dropping_a_collection_deletes_its_objects_once_the_store_answers() {
     std::fs::write(&dir, b"not a folder").unwrap();
     let r = c.run("app", Document::new().with("drop", "events"));
     assert!(ok(&r), "{r:?}");
-    until("a failed deletion", || {
-        let job = teseladb_server::archive_metrics::document();
-        (count(&job, "storeErrors") >= 1).then_some(())
-    });
+    // Ten passes of the job (one every 100 ms) try the deletion and fail. The job's `storeErrors`
+    // are the process's: another case's failing store would end a wait on them early.
+    std::thread::sleep(Duration::from_secs(1));
+    let job = teseladb_server::archive_metrics::document();
+    assert!(count(&job, "storeErrors") >= 1, "{job:?}");
     assert_eq!(objects(&away).len(), written, "nothing was deleted while the store failed");
     std::fs::remove_file(&dir).unwrap();
     std::fs::rename(&away, &dir).unwrap();
@@ -635,18 +650,7 @@ fn a_restored_cluster_reads_the_original_objects_and_never_deletes_them() {
     assert!(ok(&r), "{r:?}");
     rule(&mut c, "events", true);
     archived(&mut c, "events", 5);
-    // Released once a delete of an archived document is no longer refused by the cut: it finds
-    // nothing (`a_write_does_not_see_a_released_document`).
-    let delete = Document::new().with("q", Document::new().with("_id", 2)).with("limit", 1_i32);
-    until("the release of the window", || {
-        let r = c.run(
-            "app",
-            Document::new()
-                .with("delete", "events")
-                .with("deletes", vec![Value::Document(delete.clone())]),
-        );
-        (write_error_code(&r) != Some(Value::Int32(20))).then_some(())
-    });
+    released(&mut c, "events");
     let written = sorted_objects(&dir);
     assert!(!written.is_empty());
 
@@ -687,6 +691,12 @@ fn a_restored_cluster_reads_the_original_objects_and_never_deletes_them() {
     // original's objects stay.
     std::thread::sleep(Duration::from_secs(1));
     assert_eq!(sorted_objects(&dir), written, "the job deleted an object of the original");
+    // Nor did it release or take out an entry of the original: the restored range has no window
+    // of its own, and a refused `Release` would have removed the entry.
+    let stats = archive_stats(&mut c, "events");
+    assert_eq!(count(&stats, "rows"), 5, "{stats:?}");
+    assert_eq!(count(&stats, "files") as usize, written.len(), "{stats:?}");
+    assert_eq!(found(&mut c, Document::new().with("find", "events")), 7);
     let r = c.run("app", Document::new().with("drop", "events"));
     assert!(ok(&r), "{r:?}");
     std::thread::sleep(Duration::from_secs(1));
