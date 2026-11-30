@@ -542,6 +542,8 @@ fn a_frame_after_its_senders_end_ends_the_statement() {
     for frame in frames.iter().cloned() {
         receiver.receive(frame).expect("received");
     }
+    // A receiver is finished once its senders ended and the rows it holds were taken.
+    assert!(!delivered(&mut receiver).is_empty(), "the chunk's rows");
     assert!(receiver.is_finished());
     for again in [frames.last().cloned().expect("the end"), frames[0].clone()] {
         let error = receiver.receive(again).expect_err("a frame after the end");
