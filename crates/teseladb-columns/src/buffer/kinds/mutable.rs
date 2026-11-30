@@ -19,6 +19,7 @@ use std::alloc::Layout;
 use std::mem;
 use std::ptr::NonNull;
 
+use crate::account::Charge;
 use crate::buffer::alloc::{ALIGNMENT, Deallocation};
 use crate::buffer::{
     bytes::Bytes,
@@ -122,6 +123,8 @@ pub struct MutableBuffer {
     // invariant: len <= capacity
     len: usize,
     layout: Layout,
+    // The bytes of `layout`, charged to the statement that was current when they were reserved (025 FR-034).
+    charge: Charge,
 }
 
 impl MutableBuffer {
@@ -166,7 +169,7 @@ impl MutableBuffer {
                 }
             }
         };
-        Ok(Self { data, len: 0, layout })
+        Ok(Self { data, len: 0, layout, charge: Charge::current(layout.size()) })
     }
 
     /// Allocates a new [MutableBuffer] with `len` and capacity to be at least `len` where
@@ -203,11 +206,11 @@ impl MutableBuffer {
                 }
             }
         };
-        Ok(Self { data, len, layout })
+        Ok(Self { data, len, layout, charge: Charge::current(layout.size()) })
     }
 
     /// Allocates a new [MutableBuffer] from given `Bytes`.
-    pub(crate) fn from_bytes(bytes: Bytes) -> Result<Self, Bytes> {
+    pub(crate) fn from_bytes(mut bytes: Bytes) -> Result<Self, Bytes> {
         let layout = match bytes.deallocation() {
             Deallocation::Standard(layout) => *layout,
             Deallocation::Custom(..) => return Err(bytes),
@@ -215,10 +218,11 @@ impl MutableBuffer {
 
         let len = bytes.len();
         let data = bytes.ptr();
+        let charge = bytes.take_charge();
 
         mem::forget(bytes);
 
-        Ok(Self { data, len, layout })
+        Ok(Self { data, len, layout, charge })
     }
 
     /// creates a new [MutableBuffer] with capacity and length capable of holding `len` bits.
@@ -399,6 +403,7 @@ impl MutableBuffer {
                 // Safety: data was allocated with layout
                 unsafe { std::alloc::dealloc(self.as_mut_ptr(), self.layout) };
                 self.layout = new_layout;
+                self.charge.resize(0);
             }
             return Ok(());
         }
@@ -414,6 +419,7 @@ impl MutableBuffer {
             None => return Err(MutableBufferError::AllocationError(new_layout)),
         };
         self.layout = new_layout;
+        self.charge.resize(new_layout.size());
         Ok(())
     }
     /// Truncates this buffer to `len` bytes
@@ -546,11 +552,14 @@ impl MutableBuffer {
     }
 
     #[inline]
-    pub(super) fn into_buffer(self) -> Buffer {
+    pub(super) fn into_buffer(mut self) -> Buffer {
         // SAFETY: `data` was allocated with `layout`, or is the dangling pointer of a layout of
         // size zero, and its first `len` bytes are initialised. `self` is forgotten below, so the
         // memory has one owner and is freed once.
-        let bytes = unsafe { Bytes::new(self.data, self.len, Deallocation::Standard(self.layout)) };
+        let mut bytes =
+            unsafe { Bytes::new(self.data, self.len, Deallocation::Standard(self.layout)) };
+        // The charge goes with the memory, so the bytes give it back when they are freed.
+        bytes.set_charge(std::mem::take(&mut self.charge));
         std::mem::forget(self);
         Buffer::from(bytes)
     }
@@ -916,7 +925,7 @@ impl<T: ArrowNativeType> From<Vec<T>> for MutableBuffer {
         // This is based on `RawVec::current_memory`
         let layout = unsafe { Layout::array::<T>(value.capacity()).unwrap_unchecked() };
         mem::forget(value);
-        Self { data, len, layout }
+        Self { data, len, layout, charge: Charge::current(layout.size()) }
     }
 }
 

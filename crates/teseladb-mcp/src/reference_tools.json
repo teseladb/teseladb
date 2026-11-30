@@ -2237,6 +2237,67 @@
  },
  {
   "annotations": {
+   "destructiveHint": false,
+   "openWorldHint": true,
+   "readOnlyHint": true
+  },
+  "inputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "connectionId": {
+     "type": "string"
+    },
+    "database": {
+     "type": "string"
+    },
+    "query": {
+     "type": "string"
+    },
+    "responseBytesLimit": {
+     "default": 1048576,
+     "type": "number"
+    }
+   },
+   "required": [
+    "connectionId",
+    "database",
+    "query"
+   ],
+   "type": "object"
+  },
+  "name": "sql",
+  "outputSchema": {
+   "additionalProperties": false,
+   "properties": {
+    "appliedLimits": {
+     "items": {
+      "enum": [
+       "config.maxDocumentsPerQuery",
+       "config.maxBytesPerQuery",
+       "tool.responseBytesLimit"
+      ],
+      "type": "string"
+     },
+     "type": "array"
+    },
+    "rows": {
+     "items": {},
+     "type": "array"
+    },
+    "rowsCount": {
+     "type": "number"
+    }
+   },
+   "required": [
+    "rows",
+    "rowsCount",
+    "appliedLimits"
+   ],
+   "type": "object"
+  }
+ },
+ {
+  "annotations": {
    "destructiveHint": true,
    "openWorldHint": true,
    "readOnlyHint": false

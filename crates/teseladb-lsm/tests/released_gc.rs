@@ -75,6 +75,39 @@ fn a_compaction_into_the_last_level_drops_the_released_documents() {
     }
 }
 
+/// A document of `ms` whose value goes to a value file: far above the separation threshold.
+fn large(ms: i64) -> Vec<u8> {
+    let d = Document::new().with("t", Value::DateTime(ms)).with("pad", "p".repeat(16 << 10));
+    [&[DOCUMENT_VALUE][..], &d.to_bytes().unwrap()].concat()
+}
+
+#[test]
+fn a_released_document_in_a_value_file_is_dropped_too() {
+    let mut disk = MemDisk::new();
+    let mut lsm = open(&small(), &mut disk);
+    // Two large old documents (the first with a newer version, also old), one large new one.
+    lsm.put(G, 1, &key(7, 1), ts(10, 0), &large(100)).unwrap();
+    lsm.put(G, 2, &key(7, 1), ts(20, 0), &large(150)).unwrap();
+    lsm.put(G, 3, &key(7, 2), ts(11, 0), &large(200)).unwrap();
+    lsm.put(G, 4, &key(7, 3), ts(12, 0), &large(5_000)).unwrap();
+    lsm.flush();
+    lsm.run_io(&mut disk, Nanos::ZERO);
+    let (s, e) = everything();
+    let range = span(7);
+    let table = GcTable::new(vec![(s.clone(), e.clone(), ts(50, 0))]);
+    lsm.set_gc_thresholds(
+        table.with_released((&range.0, &range.1), vec![drop_window(7, i64::MIN, 1_000)]),
+    );
+    lsm.compact_all();
+    lsm.run_io(&mut disk, Nanos::ZERO);
+    assert_eq!(keys(&mut lsm, &mut disk), vec![key(7, 3)], "the released ones dropped");
+    // The document that stays still reads whole from its value file.
+    let view = lsm.view();
+    let rows = scan(&mut lsm, &mut disk, &view, &s, &e, ts(1 << 40, 0));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].3, large(5_000));
+}
+
 #[test]
 fn nothing_is_dropped_above_the_threshold_or_without_a_window() {
     let mut disk = MemDisk::new();

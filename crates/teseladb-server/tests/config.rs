@@ -137,6 +137,26 @@ fn set_parameter_in_the_file() {
     assert!(with_file("start --insecure --config f", file).unwrap().test_commands);
 }
 
+#[test]
+fn the_parameters_of_the_sql_in_the_file() {
+    let file = "setParameter:\n  sqlEnabled: false\n  sqlBatchRows: 2048\n  sqlMaxConcurrentStatements: 4\n  \
+                sqlStatementMemoryLimitBytes: 1048576\n  sqlExchangeCreditBytes: 2097152\n  sqlStepBudgetMicros: 300\n  \
+                sqlShares: 50\n  sqlSchemaSampleSize: 10\n";
+    assert_eq!(
+        yaml_args(file.as_bytes()),
+        Ok(vec![
+            "--setParameter=sqlEnabled=false".into(),
+            "--setParameter=sqlBatchRows=2048".into(),
+            "--setParameter=sqlMaxConcurrentStatements=4".into(),
+            "--setParameter=sqlStatementMemoryLimitBytes=1048576".into(),
+            "--setParameter=sqlExchangeCreditBytes=2097152".into(),
+            "--setParameter=sqlStepBudgetMicros=300".into(),
+            "--setParameter=sqlShares=50".into(),
+            "--setParameter=sqlSchemaSampleSize=10".into(),
+        ])
+    );
+}
+
 /// The security file of the battery's `enterprise-auth` and `enterprise-ldap-authz` (013 T036,
 /// T037; `tests/compat/tools/external_auth.sh`), the same one the reference server's enterprise
 /// edition reads.

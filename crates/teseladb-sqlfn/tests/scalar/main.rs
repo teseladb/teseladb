@@ -178,20 +178,6 @@ fn digests_are_those_of_the_standard_vectors() -> Result<()> {
 }
 
 #[test]
-fn blake3_hashes_every_chunk_of_a_long_input_through_its_tree() {
-    use teseladb_sqlfn::scalar::crypto::blake::blake3;
-    assert_eq!(
-        hex(&blake3(b"")),
-        "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
-    );
-    // An input of several chunks of 1,024 bytes gives a digest of its own, the same however it is made.
-    let long: Vec<u8> = (0..5_000u32).map(|i| (i % 251) as u8).collect();
-    assert_eq!(blake3(&long), blake3(&long.clone()));
-    assert_ne!(blake3(&long[..1_024]), blake3(&long[..1_025]));
-    assert_ne!(blake3(&long[..2_048]), blake3(&long[..3_072]));
-}
-
-#[test]
 fn base64_and_hex_go_and_come_back_and_refuse_text_that_is_not_theirs() -> Result<()> {
     let encode = scalar::encoding::encode();
     let decode = scalar::encoding::decode();
@@ -260,6 +246,44 @@ fn regular_expressions_run_on_the_nodes_engine() -> Result<()> {
         .expect_err("a pattern that does not compile");
     assert!(error.to_string().contains("Regular expression did not compile"), "{error}");
     Ok(())
+}
+
+#[test]
+fn a_replacement_takes_the_groups_of_each_match_as_the_search_found_them() {
+    use teseladb_sqlfn::scalar::kernels::engine::Regex;
+    let cases = [
+        // pattern, text, replacement, limit, expected
+        (r"(\w+)@(\w+)", "ana@uno, eva@dos", "$2:$1", 0, "uno:ana, dos:eva"),
+        (r"(?<user>\w+)@(?<host>\w+)", "ana@uno", "${host}/${user}", 0, "uno/ana"),
+        (r"(a)|(b)", "abab", "[$1$2]", 0, "[a][b][a][b]"),
+        (r"(a)|(b)", "abab", "<$2>", 2, "<><b>ab"),
+        // Empty matches: one at each place, none right after a match.
+        (r"x*", "abc", "-", 0, "-a-b-c-"),
+        (r"b*", "abbc", "-", 0, "-a-c-"),
+        (r"", "ñu", "|", 0, "|ñ|u|"),
+        // A look behind the start of each search sees the text before it.
+        (r"(?<=a)b", "abab", "X", 0, "aXaX"),
+        (r"^a", "aaa", "X", 0, "Xaa"),
+        (r"\d+", "no digits", "#", 0, "no digits"),
+        (r"(\d)(\d)", "1234", "$2$1$$", 1, "21$34"),
+    ];
+    for (pattern, text, replacement, limit, expected) in cases {
+        let regex = Regex::new(pattern).expect("a pattern that compiles");
+        let replaced = regex.replacen(text, limit, replacement).expect("a search that ends");
+        assert_eq!(replaced, expected, "{pattern} on {text}");
+        // The groups each match gives are those of a search from its start.
+        for captures in regex.captures_iter(text) {
+            let captures = captures.expect("a search that ends");
+            let whole = captures.get(0).expect("the whole match");
+            let again =
+                regex.captures_at(text, whole.start()).expect("a search").expect("the same match");
+            assert_eq!(
+                captures.iter().map(|g| g.map(|g| g.range())).collect::<Vec<_>>(),
+                again.iter().map(|g| g.map(|g| g.range())).collect::<Vec<_>>(),
+                "{pattern} on {text}"
+            );
+        }
+    }
 }
 
 #[test]

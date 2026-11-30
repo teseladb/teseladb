@@ -232,7 +232,13 @@ impl Regex {
     /// The matches of `text` that do not overlap, first to last. A match that is empty right where the one before
     /// ended is skipped, and the search goes on from the next character.
     pub fn find_iter<'r, 't>(&'r self, text: &'t str) -> Matches<'r, 't> {
-        Matches { regex: self, text, at: 0, last_end: None }
+        Matches {
+            regex: self,
+            text,
+            at: 0,
+            last_end: None,
+            groups: Vec::with_capacity(self.captures_len()),
+        }
     }
 
     /// The groups of each match of [`Regex::find_iter`].
@@ -261,11 +267,10 @@ impl Regex {
         let mut last = 0;
         let mut count = 0;
         let mut matches = self.find_iter(text);
+        // One search for each match: the groups it found are expanded where they are.
         while let Some(found) = matches.next_match()? {
-            let captures =
-                self.captures_at(text, found.start())?.expect("a match found again from its start");
             out.push_str(&text[last..found.start()]);
-            expand(&captures, replacement, &mut out);
+            expand_groups(text, &matches.groups, &self.engine, replacement, &mut out);
             last = found.end();
             count += 1;
             if limit > 0 && count == limit {
@@ -282,6 +287,20 @@ impl Regex {
 
 /// Writes `replacement` into `out` with the groups it names taken from `captures`.
 pub fn expand(captures: &Captures<'_>, replacement: &str, out: &mut String) {
+    expand_groups(captures.text, &captures.groups, &captures.names, replacement, out);
+}
+
+/// Writes `replacement` into `out` with the groups it names taken from the byte ranges `groups` of `text`, the
+/// names of the groups from `names`.
+fn expand_groups(
+    text: &str,
+    groups: &[Option<(usize, usize)>],
+    names: &Engine,
+    replacement: &str,
+    out: &mut String,
+) {
+    let group_text =
+        |index: usize| groups.get(index).copied().flatten().map(|(start, end)| &text[start..end]);
     let bytes = replacement.as_bytes();
     let mut at = 0;
     while at < bytes.len() {
@@ -316,11 +335,15 @@ pub fn expand(captures: &Captures<'_>, replacement: &str, out: &mut String) {
             continue;
         }
         let group = match name.parse::<usize>() {
-            Ok(index) => captures.get(index),
-            Err(_) => captures.name(name),
+            Ok(index) => group_text(index),
+            Err(_) => names
+                .names()
+                .iter()
+                .find(|(group, _)| group == name)
+                .and_then(|(_, index)| group_text(*index)),
         };
         if let Some(group) = group {
-            out.push_str(group.as_str());
+            out.push_str(group);
         }
         at = next;
     }
@@ -333,19 +356,24 @@ pub struct Matches<'r, 't> {
     text: &'t str,
     at: usize,
     last_end: Option<usize>,
+    /// The byte ranges of the groups of the last match, the whole match first.
+    groups: Vec<Option<(usize, usize)>>,
 }
 
 impl<'t> Matches<'_, 't> {
-    /// The next match, or the error of the search.
+    /// The next match, or the error of the search. Its groups stay in the iterator until the next search.
     pub fn next_match(&mut self) -> Result<Option<Match<'t>>, Error> {
         loop {
             if self.at > self.text.len() {
                 return Ok(None);
             }
-            let Some(found) = self.regex.find_at(self.text, self.at)? else {
+            if !self.regex.engine.find_at_into(self.text, self.at, &mut self.groups)? {
                 self.at = self.text.len() + 1;
                 return Ok(None);
-            };
+            }
+            self.groups.resize(self.regex.captures_len(), None);
+            let (start, end) = self.groups[0].expect("a match has its whole range");
+            let found = Match { text: self.text, start, end };
             if found.is_empty() && Some(found.end()) == self.last_end {
                 // An empty match where the last one ended: search again from the next character.
                 self.at = next_char(self.text, found.end());
@@ -376,13 +404,15 @@ impl<'t> Iterator for CaptureMatches<'_, 't> {
     type Item = Result<Captures<'t>, Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let found = match self.matches.next_match() {
-            Ok(Some(found)) => found,
-            Ok(None) => return None,
-            Err(error) => return Some(Err(error)),
-        };
-        let captures = self.matches.regex.captures_at(self.matches.text, found.start());
-        Some(captures.map(|captures| captures.expect("a match found again from its start")))
+        match self.matches.next_match() {
+            Ok(Some(_)) => Some(Ok(Captures {
+                text: self.matches.text,
+                groups: self.matches.groups.clone(),
+                names: Rc::clone(&self.matches.regex.engine),
+            })),
+            Ok(None) => None,
+            Err(error) => Some(Err(error)),
+        }
     }
 }
 

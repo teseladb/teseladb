@@ -49,10 +49,14 @@ pub mod field {
     pub const MAX_COLLECTIONS: &str = "maxCollections";
     /// Search indexes.
     pub const MAX_SEARCH_INDEXES: &str = "maxSearchIndexes";
+    /// The switch of the SQL by every entry (025 FR-079).
+    pub const SQL_ENABLED: &str = "sqlEnabled";
     /// The REST API switch.
     pub const HTTP_ENABLED: &str = "httpEnabled";
     /// The MCP switch.
     pub const MCP_ENABLED: &str = "mcpEnabled";
+    /// The switch that lets the tenant's users set archive rules (025 FR-079).
+    pub const ARCHIVE_ENABLED: &str = "archiveEnabled";
     /// The service user, `{user, db}`; `null` takes it away.
     pub const SERVICE_USER: &str = "serviceUser";
     /// The access list.
@@ -110,8 +114,10 @@ pub fn limits_doc(l: &TenantLimits) -> Document {
         .with(field::MAX_DATABASES, i64::from(l.max_databases))
         .with(field::MAX_COLLECTIONS, i64::from(l.max_collections))
         .with(field::MAX_SEARCH_INDEXES, i64::from(l.max_search_indexes))
+        .with(field::SQL_ENABLED, l.sql_enabled)
         .with(field::HTTP_ENABLED, l.http_enabled)
         .with(field::MCP_ENABLED, l.mcp_enabled)
+        .with(field::ARCHIVE_ENABLED, l.archive_enabled)
         .with(field::SERVICE_USER, service)
 }
 
@@ -181,8 +187,10 @@ pub fn merge(current: &TenantLimits, body: &Document) -> Result<TenantLimits, Ad
             field::MAX_DATABASES => l.max_databases = small(k, v)?,
             field::MAX_COLLECTIONS => l.max_collections = small(k, v)?,
             field::MAX_SEARCH_INDEXES => l.max_search_indexes = small(k, v)?,
+            field::SQL_ENABLED => l.sql_enabled = switch(k, v)?,
             field::HTTP_ENABLED => l.http_enabled = switch(k, v)?,
             field::MCP_ENABLED => l.mcp_enabled = switch(k, v)?,
+            field::ARCHIVE_ENABLED => l.archive_enabled = switch(k, v)?,
             field::SERVICE_USER => l.service_user = service_user(v)?,
             other => return Err(AdminError::bad(format!("unknown limit {other}"))),
         }
@@ -322,6 +330,20 @@ mod tests {
             Document::new().with(field::MAX_CONNECTIONS, 0).with(field::SERVICE_USER, Value::Null);
         let back = merge(&l, &one).unwrap();
         assert_eq!((back.max_connections, back.service_user, back.ops_per_second), (0, None, 100));
+        // The SQL switch is on until support turns it off (025 FR-079).
+        assert!(l.sql_enabled);
+        let sql_off = merge(&l, &Document::new().with(field::SQL_ENABLED, false)).unwrap();
+        assert!(!sql_off.sql_enabled);
+        assert_eq!(merge(&TenantLimits::default(), &limits_doc(&sql_off)).unwrap(), sql_off);
+        assert_eq!(
+            merge(&l, &Document::new().with(field::SQL_ENABLED, 0)).map_err(|e| e.status),
+            Err(400)
+        );
+        // The archive switch is off until support turns it on (025 FR-079).
+        assert!(!l.archive_enabled);
+        let on = merge(&l, &Document::new().with(field::ARCHIVE_ENABLED, true)).unwrap();
+        assert!(on.archive_enabled);
+        assert_eq!(merge(&TenantLimits::default(), &limits_doc(&on)).unwrap(), on);
         for bad in [
             Document::new().with(field::MAX_CONNECTIONS, -1),
             Document::new().with(field::MAX_CONNECTIONS, 1_i64 << 40),

@@ -12,8 +12,11 @@ license = "Apache-2.0"
 workspace = true
 
 [dependencies]
+teseladb-bson.workspace = true
 teseladb-columns = { path = "../teseladb-columns" }
 teseladb-hash.workspace = true
+teseladb-mql = { path = "../teseladb-mql" }
+teseladb-sqlfn = { path = "../teseladb-sqlfn" }
 teseladb-sqlplan = { path = "../teseladb-sqlplan" }
 
 [dev-dependencies]

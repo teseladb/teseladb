@@ -116,6 +116,8 @@ pub enum CatalogError {
     /// A manifest entry for a collection without archive rule: the job raced with its removal,
     /// and the object stays as garbage (025 FR-061).
     ArchiveWithoutRule,
+    /// `purge` of a manifest with released entries: a release cannot be undone (025, 72).
+    ArchiveReleased,
 }
 
 /// A catalog command.
@@ -192,6 +194,9 @@ pub enum CatalogCommand {
         collection: u32,
         /// The rule; none takes it away and keeps the manifest.
         rule: Option<ArchiveRule>,
+        /// With no rule, also delete the objects (`purge`): the manifest moves to the dropped
+        /// ones, refused while an entry was written to be released.
+        purge: bool,
     },
     /// Adds an object to a collection's manifest, with the next identifier and the entry's mark.
     ArchiveManifestAdd {
@@ -300,9 +305,10 @@ impl CatalogCommand {
                     e.bytes(n);
                 }
             }
-            CatalogCommand::SetArchiveRule { collection, rule } => {
+            CatalogCommand::SetArchiveRule { collection, rule, purge } => {
                 e.u8(SET_ARCHIVE_RULE).u32(*collection);
                 crate::archive::put_rule(e, rule.as_ref());
+                e.bool(*purge);
             }
             CatalogCommand::ArchiveManifestAdd { collection, entry } => {
                 e.u8(ARCHIVE_MANIFEST_ADD).u32(*collection);
@@ -358,6 +364,7 @@ impl CatalogCommand {
             SET_ARCHIVE_RULE => CatalogCommand::SetArchiveRule {
                 collection: d.u32()?,
                 rule: crate::archive::get_rule(d)?,
+                purge: d.bool()?,
             },
             ARCHIVE_MANIFEST_ADD => CatalogCommand::ArchiveManifestAdd {
                 collection: d.u32()?,
@@ -508,8 +515,14 @@ impl Catalog {
             .sum()
     }
 
-    /// `SetArchiveRule`: the field stays while the manifest has entries.
-    fn set_archive_rule(&mut self, id: u32, rule: Option<&ArchiveRule>) -> CatalogResult {
+    /// `SetArchiveRule`: the field stays while the manifest has entries; `purge` moves the
+    /// manifest to the dropped ones, whose objects are deleted, unless an entry was released.
+    fn set_archive_rule(
+        &mut self,
+        id: u32,
+        rule: Option<&ArchiveRule>,
+        purge: bool,
+    ) -> CatalogResult {
         let tenant = self
             .collections
             .values()
@@ -517,10 +530,19 @@ impl Catalog {
             .ok_or(CatalogError::NamespaceNotFound)?
             .tenant;
         let Some(rule) = rule else {
-            if let Some(s) = self.archive.get_mut(&id) {
-                s.rule = None;
-                if s.entries.is_empty() {
-                    self.archive.remove(&id);
+            if purge && self.archive.get(&id).is_some_and(ArchiveState::has_released) {
+                return Err(CatalogError::ArchiveReleased);
+            }
+            let Some(s) = self.archive.get_mut(&id) else { return Ok(None) };
+            s.rule = None;
+            if purge || s.entries.is_empty() {
+                let gone = self.archive.remove(&id).and_then(ArchiveState::into_dropped);
+                if let Some(gone) = gone {
+                    let pending = self
+                        .archive_dropped
+                        .entry(id)
+                        .or_insert(ArchiveState { tenant, ..ArchiveState::default() });
+                    pending.entries.extend(gone.entries);
                 }
             }
             return Ok(None);
@@ -687,8 +709,8 @@ impl Catalog {
                 self.add_field_names(*collection, *dictionary, names);
                 Ok(None)
             }
-            CatalogCommand::SetArchiveRule { collection, rule } => {
-                self.set_archive_rule(*collection, rule.as_ref())
+            CatalogCommand::SetArchiveRule { collection, rule, purge } => {
+                self.set_archive_rule(*collection, rule.as_ref(), *purge)
             }
             CatalogCommand::ArchiveManifestAdd { collection, entry } => {
                 self.add_archive_entry(*collection, entry, mark.unwrap_or_default())

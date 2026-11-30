@@ -1149,6 +1149,14 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         self.call(|b| b.ordered_ids())
     }
 
+    fn archive_state(&mut self, collection: u32) -> Option<teseladb_meta::archive::ArchiveState> {
+        self.inner.archive_state(collection)
+    }
+
+    fn archive_ready(&mut self) -> bool {
+        self.inner.archive_ready()
+    }
+
     fn new_partitions(&mut self) -> u8 {
         self.inner.new_partitions()
     }

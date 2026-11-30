@@ -134,11 +134,12 @@ impl Keyed {
 
 /// The hash of a value fed piece by piece, as the standard collections and the hashing of a column feed theirs.
 ///
-/// It is the hash of a table, and it does one step where the functions of [`Keyed`] do two: a table asks of a hash
-/// that its keys spread over its buckets, which one step under secret keys gives, and it asks it for every row.
-/// The numbers a value feeds wait together, up to 128 bits of them, and go through one step when the hash is
-/// asked for or when the next would not fit. A run of bytes goes through one step for each sixteen bytes, on two
-/// lanes when it is longer than that. How many bits waited and how long a run was are in the hash.
+/// It is the hash of a table, which asks it for every row. The numbers a value feeds wait together, up to 128 bits
+/// of them, and go through one step for each word when the hash is asked for or when the next would not fit. A run
+/// of bytes goes through one step for each sixteen bytes, on two lanes when it is longer than that. How many bits
+/// waited and how long a run was are in the hash. The hash ends with one step more, as the functions of [`Keyed`]
+/// end: with one step, the hashes of keys that follow one another lie on a lattice, and a table's bucket and its
+/// mark, or a sketch's register and its count of zeros, say much of each other.
 #[derive(Debug, Clone, Copy)]
 pub struct KeyedHasher {
     keyed: Keyed,
@@ -215,6 +216,12 @@ const fn marked(count: u64) -> u64 {
 /// The state after numbers that waited, under two keys. Each word of them goes through a step of its own,
 /// multiplied by a key and never by the other word: two words that vary little would spread badly as the two
 /// sides of one multiplication.
+///
+/// The last word goes through one step more, under the keys the other way round. A step multiplies what it is given
+/// by a constant, and that puts words that follow one another on a lattice: the low bits of the hash say much of its
+/// high bits, so a table's bucket depends on its mark and a sketch's register on its count of zeros (025, lane B:
+/// 10,000 consecutive numbers under the seed 1 counted as 10,843). The hash of a step of the word is no longer on
+/// a lattice, and its second step spreads it. A number of up to 64 bits takes two steps, more takes three.
 #[inline]
 #[expect(
     clippy::cast_possible_truncation,
@@ -222,11 +229,11 @@ const fn marked(count: u64) -> u64 {
 )]
 fn stepped(state: u64, waiting: u128, bits: u32, low_key: u64, high_key: u64) -> u64 {
     let (low, high) = (waiting as u64, (waiting >> u64::BITS) as u64);
-    let first = fold(low ^ state ^ low_key, high_key ^ marked(u64::from(bits)));
-    if bits <= u64::BITS {
-        return first;
+    let mut mixed = fold(low ^ state ^ low_key, high_key ^ marked(u64::from(bits)));
+    if bits > u64::BITS {
+        mixed = fold(high ^ mixed ^ high_key, low_key | 1);
     }
-    fold(high ^ first ^ high_key, low_key | 1)
+    fold(mixed ^ low_key, high_key | 1)
 }
 
 /// The state with the numbers that waited in it, before a run of bytes. Up to 64 bits of them go in as they are,
@@ -308,10 +315,12 @@ impl std::hash::Hasher for KeyedHasher {
     )]
     #[inline(always)]
     fn finish(&self) -> u64 {
-        if self.waiting_bits == 0 {
-            return self.state;
-        }
         let [_, _, k2, k3] = self.keyed.keys;
+        if self.waiting_bits == 0 {
+            // The state after a run of bytes is a step of its last word: one step more takes it off the lattice a
+            // step puts words that follow one another on, as `stepped` does for numbers.
+            return fold(self.state ^ k2, k3 | 1);
+        }
         stepped(self.state, self.waiting, self.waiting_bits, k2, k3)
     }
 

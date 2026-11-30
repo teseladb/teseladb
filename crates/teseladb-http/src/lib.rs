@@ -8,6 +8,7 @@
 
 pub mod client;
 pub mod cors;
+pub mod grpc;
 pub mod hpack;
 pub mod http1;
 pub mod http2;

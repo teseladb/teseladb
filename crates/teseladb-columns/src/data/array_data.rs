@@ -1095,6 +1095,16 @@ impl ArrayData {
                 buffer.len()
             )));
         }
+        // The typed view asserts whole, aligned values: a buffer that is not (bytes received from outside, 025
+        // FR-092) is an error of the data and not a panic of the validation.
+        if !buffer.len().is_multiple_of(byte_width)
+            || buffer.as_ptr().align_offset(mem::align_of::<T>()) != 0
+        {
+            return Err(ArrowError::InvalidArgumentError(format!(
+                "Buffer {idx} of {} does not hold whole aligned values of {byte_width} bytes",
+                self.data_type
+            )));
+        }
 
         Ok(&buffer.typed_data::<T>()[self.offset..required_elements])
     }

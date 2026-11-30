@@ -6,7 +6,7 @@ use crate::array::RecordBatch;
 use crate::data::ArrayData;
 use crate::data::transform::MutableArrayData;
 use crate::error::ArrowError;
-use crate::schema::{DataType, SchemaRef};
+use crate::schema::{DataType, Schema, SchemaRef};
 
 /// Writes a schema's batches as a stream.
 pub struct StreamWriter {
@@ -20,15 +20,65 @@ fn pad(out: &mut Vec<u8>) {
     }
 }
 
-/// Writes a message: its marker, its metadata's length, its metadata and its body.
-fn message(out: &mut Vec<u8>, kind: u8, header: flatbuf::Node, body: &[u8]) {
-    let body_len = i64::try_from(body.len()).expect("a body fits 64 bits");
-    let metadata = flatbuf::finish(format::message(kind, header, body_len));
-    out.extend_from_slice(&CONTINUATION.to_le_bytes());
-    let len = i32::try_from(metadata.len()).expect("the metadata of a message fits 32 bits");
-    out.extend_from_slice(&len.to_le_bytes());
-    out.extend_from_slice(&metadata);
-    out.extend_from_slice(body);
+/// One message of the format: its metadata and its body. A stream writes it after its marker and its metadata's
+/// length; Flight carries the two parts in the fields of one `FlightData`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EncodedMessage {
+    /// The metadata, a multiple of 8 bytes long.
+    pub metadata: Vec<u8>,
+    /// The body, a multiple of 8 bytes long.
+    pub body: Vec<u8>,
+}
+
+impl EncodedMessage {
+    fn new(kind: u8, header: flatbuf::Node, body: Vec<u8>) -> EncodedMessage {
+        let body_len = i64::try_from(body.len()).expect("a body fits 64 bits");
+        EncodedMessage { metadata: flatbuf::finish(format::message(kind, header, body_len)), body }
+    }
+
+    /// Writes the message as a stream has it: its marker, its metadata's length, its metadata and its body.
+    pub fn encapsulate(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&CONTINUATION.to_le_bytes());
+        let len =
+            i32::try_from(self.metadata.len()).expect("the metadata of a message fits 32 bits");
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&self.metadata);
+        out.extend_from_slice(&self.body);
+    }
+}
+
+/// The message of a schema.
+pub fn schema_message(schema: &Schema) -> Result<EncodedMessage, ArrowError> {
+    let (node, _) = format::schema_node(schema)?;
+    Ok(EncodedMessage::new(header::SCHEMA, node, Vec::new()))
+}
+
+/// The messages of a batch: the dictionaries its columns use, then the batch.
+pub fn batch_messages(batch: &RecordBatch) -> Result<Vec<EncodedMessage>, ArrowError> {
+    let columns: Vec<ArrayData> = batch.columns().iter().map(|c| c.to_data()).collect();
+    let mut dicts = Vec::new();
+    for column in &columns {
+        dictionaries(column, &mut dicts);
+    }
+    let mut out = Vec::with_capacity(dicts.len() + 1);
+    for (id, values) in dicts.into_iter().enumerate() {
+        let mut body = Body::default();
+        body.array(values)?;
+        let (meta, bytes) = body.finish(values.len());
+        let id = i64::try_from(id).expect("an identifier fits 64 bits");
+        let header = flatbuf::Node::Table(vec![
+            (0, flatbuf::Field::I64(id)),
+            (1, flatbuf::Field::Ref(format::batch_node(&meta))),
+        ]);
+        out.push(EncodedMessage::new(header::DICTIONARY_BATCH, header, bytes));
+    }
+    let mut body = Body::default();
+    for column in &columns {
+        body.array(column)?;
+    }
+    let (meta, bytes) = body.finish(batch.num_rows());
+    out.push(EncodedMessage::new(header::RECORD_BATCH, format::batch_node(&meta), bytes));
+    Ok(out)
 }
 
 /// The buffers and nodes of a batch's body being written.
@@ -61,6 +111,16 @@ impl Body {
         if let DataType::Null = data.data_type() {
             return Ok(());
         }
+        if let DataType::Union(..) = data.data_type() {
+            // A union has no validity bitmap: its type ids, its offsets when dense, and its children.
+            for b in data.buffers() {
+                self.buffer(b.as_slice());
+            }
+            for child in data.child_data() {
+                self.array(child)?;
+            }
+            return Ok(());
+        }
         let validity =
             data.nulls().filter(|n| n.null_count() > 0).map(|n| n.inner().inner().as_slice());
         self.buffer(validity.map_or(&[][..], |v| &v[..data.len().div_ceil(8).min(v.len())]));
@@ -78,10 +138,7 @@ impl Body {
                     i64::try_from(data.buffers().len() - 1).expect("a count fits 64 bits");
                 self.meta.variadic.push(variadic);
             }
-            DataType::Union(..)
-            | DataType::RunEndEncoded(..)
-            | DataType::ListView(_)
-            | DataType::LargeListView(_) => {
+            DataType::RunEndEncoded(..) | DataType::ListView(_) | DataType::LargeListView(_) => {
                 return Err(ArrowError::NotYetImplemented(format!(
                     "the exchange format of the node does not write {}",
                     data.data_type()
@@ -123,8 +180,7 @@ fn dictionaries<'a>(data: &'a ArrayData, out: &mut Vec<&'a ArrayData>) {
 impl StreamWriter {
     /// Starts a stream of batches of `schema`, writing its schema message to `out`.
     pub fn try_new(schema: SchemaRef, out: &mut Vec<u8>) -> Result<StreamWriter, ArrowError> {
-        let (node, _) = format::schema_node(&schema)?;
-        message(out, header::SCHEMA, node, &[]);
+        schema_message(&schema)?.encapsulate(out);
         Ok(StreamWriter { schema, finished: false })
     }
 
@@ -138,28 +194,9 @@ impl StreamWriter {
                 "a batch of another schema than the stream's".into(),
             ));
         }
-        let columns: Vec<ArrayData> = batch.columns().iter().map(|c| c.to_data()).collect();
-        let mut dicts = Vec::new();
-        for column in &columns {
-            dictionaries(column, &mut dicts);
+        for message in batch_messages(batch)? {
+            message.encapsulate(out);
         }
-        for (id, values) in dicts.into_iter().enumerate() {
-            let mut body = Body::default();
-            body.array(values)?;
-            let (meta, bytes) = body.finish(values.len());
-            let id = i64::try_from(id).expect("an identifier fits 64 bits");
-            let header = flatbuf::Node::Table(vec![
-                (0, flatbuf::Field::I64(id)),
-                (1, flatbuf::Field::Ref(format::batch_node(&meta))),
-            ]);
-            message(out, header::DICTIONARY_BATCH, header, &bytes);
-        }
-        let mut body = Body::default();
-        for column in &columns {
-            body.array(column)?;
-        }
-        let (meta, bytes) = body.finish(batch.num_rows());
-        message(out, header::RECORD_BATCH, format::batch_node(&meta), &bytes);
         Ok(())
     }
 

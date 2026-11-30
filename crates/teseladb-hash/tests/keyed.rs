@@ -429,6 +429,84 @@ fn rows_of_several_columns_and_texts_that_share_a_long_start_spread_as_random_on
     assert_spread("wide numbers", keys.map(|key| keyed.hash_one(u128::from(key) << 60)));
 }
 
+/// The chi-square of the hashes over the buckets of five low bits and five bits from `shift`, taken together: the
+/// two parts of a hash a table or a sketch reads as one choice and another must not depend on each other.
+fn joint(hashes: impl Iterator<Item = u64>, shift: u32) -> f64 {
+    let mut counts = vec![0_usize; BUCKETS];
+    for hash in hashes {
+        counts[index((hash & 31) | ((hash >> shift) & 31) << 5)] += 1;
+    }
+    chi_square(&counts)
+}
+
+#[test]
+fn the_low_and_the_high_bits_of_the_hash_of_consecutive_numbers_do_not_depend_on_each_other() {
+    // A sketch of distinct values takes a register from the low bits of a hash and counts the trailing zeros of
+    // the bits above them; a table takes a bucket from some bits and a mark from others. Consecutive numbers must
+    // fill the pairs of the two as random hashes do, under every seed, the seed zero among them.
+    for seed in [0, 1, 0x00c0_ffee, u64::MAX] {
+        let keyed = Keyed::new(seed);
+        let keys = 0..(BUCKETS as u64 * 128);
+        for shift in [5, 14, 32, 59] {
+            for (name, hashes) in [
+                ("numbers", keys.clone().map(|key| keyed.hash_one(key)).collect::<Vec<_>>()),
+                (
+                    "signed numbers",
+                    keys.clone().map(|key| keyed.hash_one(key.cast_signed() - 50_000)).collect(),
+                ),
+                (
+                    "small numbers",
+                    keys.clone()
+                        .map(|key| {
+                            keyed.hash_one(u32::try_from(key).expect("a count of the tests"))
+                        })
+                        .collect(),
+                ),
+                (
+                    "numbers as text",
+                    keys.clone().map(|key| keyed.hash_one(key.to_string())).collect(),
+                ),
+                (
+                    "numbers as eight bytes",
+                    keys.clone().map(|key| fed(&keyed, &key.to_le_bytes())).collect(),
+                ),
+                (
+                    "pairs of numbers",
+                    keys.clone().map(|key| keyed.hash_one((key % 7, key))).collect(),
+                ),
+            ] {
+                let chi = joint(hashes.iter().copied(), shift);
+                assert!(
+                    chi < MOST_CHI_SQUARE,
+                    "{name}, seed {seed:#x}, bits 0-4 with {shift}-{}: chi-square {chi:.0}",
+                    shift + 4
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_count_of_distinct_consecutive_numbers_from_their_hashes_is_close() {
+    // The estimate of a sketch of 16,384 registers over the hashes of 10,000 consecutive numbers: its relative
+    // error is about 0.8 %, so a twentieth is far outside what a fair hash gives.
+    for seed in [0, 1, 0x00c0_ffee] {
+        let keyed = Keyed::new(seed);
+        let mut registers = vec![0_u8; 1 << 14];
+        for key in 0..10_000_i64 {
+            let hash = keyed.hash_one(key);
+            let rank = ((hash >> 14) | (1 << 50)).trailing_zeros() + 1;
+            let register = &mut registers[index(hash & ((1 << 14) - 1))];
+            *register = (*register).max(u8::try_from(rank).expect("at most 51 zeros and one"));
+        }
+        let m = real(registers.len());
+        let empty = real(registers.len() - registers.iter().filter(|rank| **rank > 0).count());
+        // With this many registers for so few values the linear count is the estimate.
+        let estimate = m * (m / empty).ln();
+        assert!((9_500.0..=10_500.0).contains(&estimate), "seed {seed:#x}: {estimate:.0}");
+    }
+}
+
 /// A table whose seed is fixed has its keys when the program is built.
 const FIXED: Keyed = Keyed::new(9);
 

@@ -1060,4 +1060,107 @@ mod test {
         }
         SCHEMA.with(Rc::clone)
     }
+
+    #[test]
+    fn test_struct_inlist_guarantees() {
+        use crate::physical_expr::expressions::InListExpr;
+        use teseladb_columns::array::{ArrayRef, Int32Array, StringArray, StructArray};
+        use teseladb_columns::buffer::NullBuffer;
+
+        let make_expr = |strings: ArrayRef, nulls: Option<NullBuffer>, negated| {
+            let schema = Schema::new(vec![
+                Field::new("a", strings.data_type().clone(), true),
+                Field::new("b", DataType::Int32, true),
+            ]);
+            let expr = logical2physical(
+                &teseladb_sqlfn::scalar::core::r#struct().call(vec![col("a"), col("b")]),
+                &schema,
+            );
+            let DataType::Struct(fields) = expr.data_type(&schema).unwrap() else { unreachable!() };
+            let values = Rc::new(StructArray::new(
+                fields,
+                vec![strings, Rc::new(Int32Array::from(vec![1, 2, 3]))],
+                nulls,
+            ));
+            Rc::new(InListExpr::try_new_from_array(expr, values, negated, &schema).unwrap())
+                as Rc<dyn PhysicalExpr>
+        };
+        let strings: ArrayRef = Rc::new(StringArray::from(vec!["foo", "foo", "bar"]));
+        assert_eq!(
+            LiteralGuarantee::analyze(&make_expr(Rc::clone(&strings), None, false)),
+            vec![in_guarantee("a", ["foo", "bar"]), in_guarantee("b", [1, 2, 3])]
+        );
+        assert!(LiteralGuarantee::analyze(&make_expr(Rc::clone(&strings), None, true)).is_empty());
+        assert!(
+            LiteralGuarantee::analyze(&make_expr(
+                Rc::clone(&strings),
+                Some(vec![false, false, false].into()),
+                false
+            ))
+            .is_empty()
+        );
+        assert_eq!(
+            LiteralGuarantee::analyze(&make_expr(
+                strings,
+                Some(vec![false, true, true].into()),
+                false
+            )),
+            vec![in_guarantee("a", ["foo", "bar"]), in_guarantee("b", [2, 3])]
+        );
+
+        let strings = StringArray::from(vec![Some("foo"), None, Some("bar")]);
+        let dictionary = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        for data_type in [DataType::Utf8, dictionary] {
+            let strings = teseladb_columns::compute::cast(&strings, &data_type).unwrap();
+            assert_eq!(
+                LiteralGuarantee::analyze(&make_expr(strings, None, false)),
+                vec![in_guarantee("b", [1, 2, 3])]
+            );
+        }
+        let strings = teseladb_columns::compute::cast(
+            &StringArray::from(vec!["foo", "foo", "bar"]),
+            &DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+        )
+        .unwrap();
+        assert_eq!(
+            LiteralGuarantee::analyze(&make_expr(strings, None, false)),
+            vec![in_guarantee("a", ["foo", "bar"]), in_guarantee("b", [1, 2, 3])]
+        );
+
+        // Named fields map to nonconsecutive arguments, in a different column order.
+        let tuple = RecordBatch::try_from_iter([
+            ("right", Rc::new(Int32Array::from(vec![1])) as ArrayRef),
+            ("left", Rc::new(StringArray::from(vec!["foo"])) as ArrayRef),
+        ])
+        .unwrap();
+        let expr = teseladb_sqlfn::scalar::core::named_struct().call(vec![
+            lit("right"),
+            col("b"),
+            lit("left"),
+            col("a"),
+        ]);
+        test_analyze(
+            expr.in_list(vec![lit(ScalarValue::Struct(Rc::new(StructArray::from(tuple))))], false),
+            vec![in_guarantee("a", ["foo"]), in_guarantee("b", [1])],
+        );
+
+        let tuples = [(1, 10), (2, 20)]
+            .into_iter()
+            .map(|(left, right)| {
+                let tuple = RecordBatch::try_from_iter([
+                    ("x", Rc::new(Int32Array::from(vec![left])) as ArrayRef),
+                    ("x", Rc::new(Int32Array::from(vec![right])) as ArrayRef),
+                ])
+                .unwrap();
+                lit(ScalarValue::Struct(Rc::new(StructArray::from(tuple))))
+            })
+            .collect();
+        let expr = teseladb_sqlfn::scalar::core::named_struct().call(vec![
+            lit("x"),
+            col("b"),
+            lit("x"),
+            col("c"),
+        ]);
+        test_analyze(expr.in_list(tuples, false), vec![]);
+    }
 }

@@ -15,8 +15,8 @@ mod format;
 mod reader;
 mod writer;
 
-pub use reader::{StreamItem, StreamReader};
-pub use writer::StreamWriter;
+pub use reader::{StreamItem, StreamReader, schema_of_message};
+pub use writer::{EncodedMessage, StreamWriter, batch_messages, schema_message};
 
 /// The marker before every message.
 pub const CONTINUATION: u32 = 0xFFFF_FFFF;

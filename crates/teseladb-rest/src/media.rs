@@ -56,6 +56,81 @@ pub enum MediaError {
     BadBody(String),
     /// The reply does not fit in `maxMessageSizeBytes`: `500`.
     ReplyTooLarge,
+    /// A batch of an Arrow reply could not be written, or was given after the reply ended: `500`.
+    Arrow(String),
+}
+
+/// The Arrow stream, the other reply of `POST /v1/sql` (025 FR-074).
+pub const ARROW_STREAM: &str = teseladb_columns::ipc::MEDIA_TYPE;
+
+/// Whether `Accept` asks for the Arrow stream: it is admitted (`q` above 0) with a `q` higher than every other
+/// element, or equal and listed first. A wildcard and the absence of `Accept` keep the JSON reply.
+pub fn wants_arrow(accept: Option<&str>) -> bool {
+    let Some(accept) = accept else { return false };
+    let mut best: Option<(f64, bool)> = None;
+    for element in accept.split(',') {
+        let q = quality(element);
+        let arrow = essence(element).eq_ignore_ascii_case(ARROW_STREAM);
+        if q > 0.0 && best.is_none_or(|(bq, _)| q > bq) {
+            best = Some((q, arrow));
+        }
+    }
+    best.is_some_and(|(_, arrow)| arrow)
+}
+
+/// The reply of `POST /v1/sql` in the Arrow stream, in pieces: the schema, each batch as it comes, and the end
+/// marker only after the last. After [`ArrowReply::fail`] nothing more is written, not even the marker, so a client
+/// that reads the reply sees a stream cut short and not a short result.
+pub struct ArrowReply {
+    writer: teseladb_columns::ipc::StreamWriter,
+    out: Vec<u8>,
+    failed: bool,
+}
+
+impl ArrowReply {
+    /// Starts the reply of a result of `schema`, with the schema's message as its first piece.
+    ///
+    /// # Errors
+    ///
+    /// [`MediaError::Arrow`] for a schema the exchange format does not write.
+    pub fn start(schema: &teseladb_columns::schema::SchemaRef) -> Result<ArrowReply, MediaError> {
+        let mut out = Vec::new();
+        let writer = teseladb_columns::ipc::StreamWriter::try_new(schema.clone(), &mut out)
+            .map_err(|e| MediaError::Arrow(e.to_string()))?;
+        Ok(ArrowReply { writer, out, failed: false })
+    }
+
+    /// Adds a batch to the reply.
+    ///
+    /// # Errors
+    ///
+    /// [`MediaError::Arrow`] after a failure, or for a batch that does not write.
+    pub fn batch(
+        &mut self,
+        batch: &teseladb_columns::array::RecordBatch,
+    ) -> Result<(), MediaError> {
+        if self.failed {
+            return Err(MediaError::Arrow("the reply already failed".to_owned()));
+        }
+        self.writer.write(batch, &mut self.out).map_err(|e| MediaError::Arrow(e.to_string()))
+    }
+
+    /// Ends the reply with the stream's end marker; after a failure it writes nothing.
+    pub fn finish(&mut self) {
+        if !self.failed {
+            self.writer.finish(&mut self.out);
+        }
+    }
+
+    /// The statement failed halfway: the reply ends without its marker.
+    pub fn fail(&mut self) {
+        self.failed = true;
+    }
+
+    /// The bytes written since the last take: the next piece to send.
+    pub fn take(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.out)
+    }
 }
 
 impl MediaError {
@@ -65,7 +140,7 @@ impl MediaError {
             MediaError::UnsupportedMediaType => 415,
             MediaError::NotAcceptable => 406,
             MediaError::BadBody(_) => 400,
-            MediaError::ReplyTooLarge => 500,
+            MediaError::ReplyTooLarge | MediaError::Arrow(_) => 500,
         }
     }
 }

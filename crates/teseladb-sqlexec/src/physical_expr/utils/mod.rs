@@ -12,10 +12,8 @@ use crate::physical_expr::expressions::{BinaryExpr, Column};
 use crate::physical_expr::{PhysicalExpr, PhysicalSortExpr};
 
 use teseladb_columns::datatypes::Schema;
-use teseladb_sqlplan::common::tree_node::{
-    Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
-};
-use teseladb_sqlplan::common::{HashMap, HashSet, Result};
+use teseladb_sqlplan::common::tree_node::{Transformed, TransformedResult, TreeNode};
+use teseladb_sqlplan::common::{HashMap, Result};
 use teseladb_sqlplan::expr::Operator;
 
 /// Assume the predicate is in the form of CNF, split the predicate to a Vec of PhysicalExprs.
@@ -121,21 +119,8 @@ pub fn get_indices_of_exprs_strict<T: Borrow<Rc<dyn PhysicalExpr>>>(
         .collect()
 }
 
-/// Recursively extract referenced [`Column`]s within a [`PhysicalExpr`].
-pub fn collect_columns(expr: &Rc<dyn PhysicalExpr>) -> HashSet<Column> {
-    let mut columns = HashSet::<Column>::default();
-    expr.apply(|expr| {
-        if let Some(column) = expr.downcast_ref::<Column>()
-            && !columns.contains(column)
-        {
-            columns.insert(column.clone());
-        }
-        Ok(TreeNodeRecursion::Continue)
-    })
-    // pre_visit always returns OK, so this will always too
-    .expect("no way to return error during recursion");
-    columns
-}
+// The columns an expression names, with the functions, as the column type is (lane B, teseladb-sqlfn).
+pub use teseladb_sqlfn::physical::utils::collect_columns;
 
 /// Re-assign indices of [`Column`]s within the given [`PhysicalExpr`] according to
 /// the provided [`Schema`].
@@ -166,6 +151,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::physical_expr::expressions::{col, in_list, lit};
+    use teseladb_sqlplan::common::HashSet;
 
     use teseladb_columns::datatypes::{DataType, Field};
     use teseladb_sqlplan::common::ScalarValue;

@@ -110,6 +110,24 @@ impl Parts<'_> {
         if let DataType::Null = data_type {
             return ArrayData::try_new(DataType::Null, len, None, 0, Vec::new(), Vec::new());
         }
+        if let DataType::Union(fields, mode) = data_type {
+            // No validity bitmap: the type ids, the offsets of a dense union, and a child for each field.
+            if nulls != 0 {
+                return Err(damaged("a union with nulls of its own"));
+            }
+            let mut buffers = vec![self.buffer()?];
+            if *mode == crate::schema::UnionMode::Dense {
+                buffers.push(whole(self.buffer()?, 4));
+            }
+            let children =
+                fields.iter().map(|(_, f)| self.array(f)).collect::<Result<Vec<_>, _>>()?;
+            return ArrayData::builder(data_type.clone())
+                .len(len)
+                .buffers(buffers)
+                .child_data(children)
+                .align_buffers(true)
+                .build();
+        }
         let validity = self.validity(len, nulls)?;
         let (buffers, children) = match data_type {
             DataType::Dictionary(key, _) => {
@@ -161,10 +179,7 @@ impl Parts<'_> {
             DataType::LargeUtf8 | DataType::LargeBinary => {
                 (vec![whole(self.buffer()?, 8), self.buffer()?], Vec::new())
             }
-            DataType::Union(..)
-            | DataType::RunEndEncoded(..)
-            | DataType::ListView(_)
-            | DataType::LargeListView(_) => {
+            DataType::RunEndEncoded(..) | DataType::ListView(_) | DataType::LargeListView(_) => {
                 return Err(ArrowError::NotYetImplemented(format!(
                     "the exchange format of the node does not read {data_type}"
                 )));
@@ -206,6 +221,17 @@ fn dictionary_type(schema: &Schema, ids: &[i64], id: i64) -> Option<DataType> {
     let mut types = Vec::new();
     schema.fields.iter().for_each(|f| walk(f.data_type(), &mut types));
     ids.iter().position(|i| *i == id).and_then(|at| types.get(at).cloned())
+}
+
+/// The schema of a schema message as a stream has it (marker, length, metadata), as Flight carries a flight's
+/// schema.
+pub fn schema_of_message(bytes: &[u8]) -> Result<SchemaRef, ArrowError> {
+    let mut reader = StreamReader::new(bytes.len().max(8));
+    reader.push(bytes);
+    match reader.next_item()? {
+        Some(StreamItem::Schema(schema)) => Ok(schema),
+        _ => Err(damaged("not a whole schema message")),
+    }
 }
 
 impl Default for StreamReader {

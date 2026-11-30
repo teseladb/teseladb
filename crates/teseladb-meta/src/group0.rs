@@ -636,9 +636,9 @@ impl Group0Sm {
             Group0Command::SetSettings(changes) => self.set_settings(changes),
             Group0Command::CreateTenant { name } => self.create_tenant(name),
             Group0Command::DropTenant { name } => self.drop_tenant(name),
-            // The archive switch only goes into a snapshot every node reads (025 FR-079).
+            // The archive and SQL switches only go into a snapshot every node reads (025 FR-079).
             Group0Command::SetTenantLimits { limits, .. }
-                if limits.archive_enabled
+                if (limits.archive_enabled || !limits.sql_enabled)
                     && !crate::node_versions::all_run(
                         self,
                         SNAPSHOT_VERSION_WITHOUT_SQL_SCHEMAS,
@@ -1075,9 +1075,9 @@ fn catalog_error(e: CatalogError) -> Group0Error {
         CatalogError::IndexExists => Group0Error::IndexExists,
         CatalogError::IndexNotFound => Group0Error::IndexNotFound,
         CatalogError::DatabaseDifferCase => Group0Error::DatabaseDifferCase,
-        CatalogError::ArchiveHasEntries | CatalogError::ArchiveWithoutRule => {
-            Group0Error::InvalidOptions
-        }
+        CatalogError::ArchiveHasEntries
+        | CatalogError::ArchiveWithoutRule
+        | CatalogError::ArchiveReleased => Group0Error::InvalidOptions,
     }
 }
 

@@ -16,6 +16,7 @@ teseladb-hash = { workspace = true }
 teseladb-wire = { path = "../teseladb-wire" }
 teseladb-http = { workspace = true }
 teseladb-session = { path = "../teseladb-session" }
+teseladb-columns = { path = "../teseladb-columns" }
 
 [dev-dependencies]
 teseladb-json = { workspace = true }

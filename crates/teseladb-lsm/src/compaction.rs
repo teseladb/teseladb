@@ -468,6 +468,9 @@ enum Reading {
     Lane(usize, usize),
     /// The value of version `.0` of the key in hand, in block `.2` of value file `.1`.
     Value(usize, Arc<Table>, usize, Vec<u8>, ValueRef),
+    /// The same, read only to see whether a released window covers it (025 FR-065): it stays a
+    /// reference unless it goes.
+    Released(usize, Arc<Table>, usize, Vec<u8>, ValueRef),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -707,6 +710,17 @@ impl CompactJob {
                     .and_then(|b| crate::sst::value::value_in(b, &ikey, &r))
                     .map_err(|_| corrupt(&file, block))?;
                 self.versions[at].1 = Val::Inline(value);
+                Ok(())
+            }
+            Reading::Released(at, file, block, ikey, r) => {
+                let value = file
+                    .block(block, &data)
+                    .and_then(|b| crate::sst::value::value_in(b, &ikey, &r))
+                    .map_err(|_| corrupt(&file, block))?;
+                // In line only when it goes: one that stays keeps its place in the value file.
+                if self.key.as_deref().is_some_and(|k| self.gc.drops(k, &value)) {
+                    self.versions[at].1 = Val::Inline(value);
+                }
                 Ok(())
             }
         }
@@ -1049,7 +1063,8 @@ impl CompactJob {
     fn fetch_if_rewritten(&mut self, ikey: Vec<u8>) {
         let at = self.versions.len() - 1;
         let Val::Ref(file, r) = &self.versions[at].1 else { return };
-        if self.export.is_none() && !self.plan.collect.contains(&file.number) {
+        let rewritten = self.export.is_some() || self.plan.collect.contains(&file.number);
+        if !rewritten && !self.may_be_released(at) {
             return;
         }
         let block = match crate::sst::value::block_of(file, &ikey, r) {
@@ -1066,7 +1081,27 @@ impl CompactJob {
             len: len as u32,
             token: JOB_TOKEN,
         });
-        self.reading = Some(Reading::Value(at, file.clone(), block, ikey, *r));
+        self.reading = Some(match rewritten {
+            true => Reading::Value(at, file.clone(), block, ikey, *r),
+            false => Reading::Released(at, file.clone(), block, ikey, *r),
+        });
+    }
+
+    /// Whether version `at` of the key in hand is the one `drop_released` decides on and
+    /// its value must be read to decide: a compaction into the last level, a key of a released
+    /// span, and the newest `Put` at or below the key's threshold (025 FR-065). Only such
+    /// documents cost a read; the MQL path, with no window handed, one `is_empty` check.
+    fn may_be_released(&self, at: usize) -> bool {
+        if !self.plan.bottommost || self.export.is_some() || self.gc.released().is_empty() {
+            return false;
+        }
+        let Some(key) = self.key.as_deref() else { return false };
+        let Some(threshold) = self.gc.threshold(key) else { return false };
+        let (c, _) = &self.versions[at];
+        c.kind == Kind::Put
+            && c.ts <= threshold
+            && self.versions[..at].iter().all(|(n, _)| n.ts > threshold)
+            && self.gc.covers(key)
     }
 
     fn merge(&mut self, next_file: &mut u64) -> Result<(), LsmError> {
