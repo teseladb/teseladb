@@ -616,7 +616,11 @@ fn array_of(query: &Query) -> Option<Expr> {
     let from = select.from.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
     let filter =
         select.selection.as_ref().map_or_else(String::new, |cond| format!(" WHERE {cond}"));
-    parsed(&format!("(SELECT array_agg({element}{order}) FROM {from}{filter})"))
+    // Over no rows array_agg is NULL and `array(...)` the empty list: the empty list's NULL elements take the
+    // aggregate's type in COALESCE.
+    parsed(&format!(
+        "COALESCE((SELECT array_agg({element}{order}) FROM {from}{filter}), make_array())"
+    ))
 }
 
 /// The list columns of the catalogue, each with its table, which the tools compare with a list written as text.
@@ -1164,7 +1168,8 @@ mod tests {
         assert_eq!(
             normalized("SELECT array(SELECT rolname FROM pg_roles WHERE oid = 10 ORDER BY 1)"),
             written(
-                "SELECT (SELECT array_agg(rolname ORDER BY rolname) FROM pg_roles WHERE oid = 10)"
+                "SELECT COALESCE((SELECT array_agg(rolname ORDER BY rolname) FROM pg_roles \
+                 WHERE oid = 10), make_array())"
             )
         );
     }
