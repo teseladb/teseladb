@@ -2611,13 +2611,6 @@ impl Backend for ServerBackend {
         self.h.routes.archive_files().map(|_| crate::archive_metrics::document())
     }
 
-    fn archive_released(&mut self, collection: u32) -> bool {
-        self.h.routes.any_released()
-            && self
-                .catalog()
-                .is_ok_and(|c| c.archive_of(collection).is_some_and(|s| s.has_released()))
-    }
-
     fn sql_schema(&mut self, collection: u32) -> Option<teseladb_meta::catalog::SqlSchemaEntry> {
         self.catalog().ok()?.sql_schema(collection).cloned()
     }

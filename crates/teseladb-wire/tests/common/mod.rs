@@ -1087,10 +1087,6 @@ impl Backend for Mem {
         self.catalog.sql_schema(collection).cloned()
     }
 
-    fn archive_released(&mut self, collection: u32) -> bool {
-        self.catalog.archive_of(collection).is_some_and(|s| s.has_released())
-    }
-
     fn archive_ready(&mut self) -> bool {
         self.archive_ready
     }

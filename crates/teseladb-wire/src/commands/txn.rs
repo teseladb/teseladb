@@ -1797,10 +1797,6 @@ impl Backend for TxnBackend<'_> {
         self.inner.new_partitions()
     }
 
-    fn archive_released(&mut self, collection: u32) -> bool {
-        self.inner.archive_released(collection)
-    }
-
     fn archive_status(&mut self) -> Option<Document> {
         self.inner.archive_status()
     }

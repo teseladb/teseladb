@@ -1237,10 +1237,6 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         self.call(|b| b.scan_columns(span, examine, concern, filter, want))
     }
 
-    fn archive_released(&mut self, collection: u32) -> bool {
-        self.inner.archive_released(collection)
-    }
-
     fn archive_status(&mut self) -> Option<Document> {
         self.inner.archive_status()
     }
