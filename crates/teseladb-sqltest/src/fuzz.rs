@@ -41,7 +41,7 @@ impl Budget {
 
 /// Runs a target and gives the number of inputs run. `input` draws one input from the generator and gives it to
 /// the decoder; `rounds` is the number of inputs without a budget, in batches of [`BATCH`] (fewer when `rounds` is
-/// smaller, as under Miri); `elapsed` is the time since the target started, asked after each batch.
+/// smaller, as under Miri; a budget of seconds and a replay always run whole batches); `elapsed` is the time since the target started, asked after each batch.
 ///
 /// # Panics
 ///
@@ -53,7 +53,13 @@ pub fn run(
     elapsed: impl Fn() -> Duration,
     mut input: impl FnMut(&mut StdRng),
 ) -> u64 {
-    let batch = rounds.clamp(1, BATCH);
+    // A timed run and a replay draw whole batches: `rounds` bounds only the fixed run. A replayed batch of a fixed
+    // run smaller than a batch draws the same first inputs and then more from the same seed.
+    let batch = if budget.secs.is_some() || budget.replay.is_some() {
+        BATCH
+    } else {
+        rounds.clamp(1, BATCH)
+    };
     let mut seed = budget.replay.unwrap_or(first_seed);
     let mut done = 0u64;
     loop {

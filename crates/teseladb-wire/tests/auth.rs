@@ -1468,6 +1468,17 @@ fn scram_login(m: &mut Mem, address: &str, user: &str, password: &str) -> (Docum
         return (r, false);
     }
     let r = cont(m, &mut c, bin(&client.respond(&payload_bytes(&r)).unwrap()));
+    if r.get("ok") != Some(&Value::Double(1.0)) {
+        return (r, false);
+    }
+    // Without `skipEmptyExchange` the proof's answer carries the server's signature with `done: false`, and the
+    // login ends with an empty `saslContinue` (as `scram_with_and_without_the_empty_exchange` shows).
+    let r = if r.get("done") == Some(&Value::Boolean(false)) {
+        client.verify(&payload_bytes(&r)).unwrap();
+        cont(m, &mut c, bin(b""))
+    } else {
+        r
+    };
     let signed = r.get("ok") == Some(&Value::Double(1.0));
     (r, signed && !authenticated(m, &mut c).is_empty())
 }

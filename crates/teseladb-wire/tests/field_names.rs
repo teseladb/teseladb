@@ -165,7 +165,11 @@ fn a_restore_keeps_the_dictionaries_and_old_and_new_documents_read_the_same() {
     let (catalog, _, _) =
         decode_restore(&mut teseladb_types::Decoder::new(&bytes)).expect("decode");
     let mut r = Mem::new();
+    // A backup copies the ranges' files, where each version keeps its value type (its first
+    // byte): the versions that only serve the history (014, the metas of an insert of several
+    // documents) stay history in the restored cluster, and no scan reads them as documents.
     r.data = m.data.clone();
+    r.types = m.types.clone();
     r.catalog = catalog;
     assert_eq!(r.catalog.fields_of(id).map(|f| f.dictionary()), Some(dictionary));
     assert_eq!(find(&mut r, "c", all()), before, "the restored documents read back identical");

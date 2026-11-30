@@ -143,8 +143,13 @@ pub fn leaf_targets(cut: &LeafCut, wants: &[Want]) -> Vec<(usize, String)> {
 }
 
 /// The filters of `wants` the fragments of the inputs of the keyed stage `cut` may apply to what they send, by input,
-/// tag and column name.
+/// tag and column name. The wants name columns of what the stage's partitions send: those of its operator only when
+/// no chain of steps runs after it (a projection there reorders or computes the columns), so a stage with a chain
+/// gives none.
 pub fn keyed_targets(cut: &KeyedCut, wants: &[Want]) -> Vec<(usize, usize, String)> {
+    if !cut.stage.post.is_empty() {
+        return Vec::new();
+    }
     wants
         .iter()
         .filter_map(|want| {

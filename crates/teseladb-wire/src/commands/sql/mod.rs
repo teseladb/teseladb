@@ -35,7 +35,7 @@ use teseladb_meta::catalog::Namespace;
 use teseladb_meta::sql_schema::{SqlSchemaEntry, SqlSchemaSource};
 use teseladb_sql::catalog::{StatementCatalog, TableName, schema_of};
 use teseladb_sql::explain::{
-    AnalyzeCounters, explain_document, explain_text, local_counters, local_stages,
+    AnalyzeCounters, explain_document_with, explain_text_with, local_counters, local_stages,
 };
 use teseladb_sql::infer::sample_schema;
 use teseladb_sql::introspection::{
@@ -344,6 +344,13 @@ pub trait Runner {
     /// by default: the plan runs whole on this shard.
     fn ranges(&self, _table: &TableReference, _database: &str) -> Vec<RangeInfo> {
         Vec::new()
+    }
+
+    /// Whether the fragments over table `table` (its name, as a leaf stage names it) read the files of windows its
+    /// collection released to the cold tier beside their ranges, which `EXPLAIN` shows (025 FR-064). None, by
+    /// default.
+    fn archived(&self, _table: &str) -> bool {
+        false
     }
 
     /// Every batch of `plan`: by default its operators are made here with `scans` and driven with
@@ -1265,13 +1272,14 @@ fn explained(
         true => Some(runner.analyze_plan(physical.clone(), scans, env)?.1),
         false => None,
     };
+    let archived = |table: &str| runner.archived(table);
     let rows: Vec<(&str, String)> = match explaining {
         Explaining::Document(_) => {
-            let document = explain_document(logical, &staged, counters.as_ref());
+            let document = explain_document_with(logical, &staged, counters.as_ref(), &archived);
             return Ok(SqlAnswer { explained: Some(document), ..SqlAnswer::default() });
         }
         Explaining::Rows { analyze: true, .. } => {
-            let text = explain_text(logical, &staged, counters.as_ref());
+            let text = explain_text_with(logical, &staged, counters.as_ref(), &archived);
             let stages = text.split_once("Physical plan:\n").map_or(text.as_str(), |(_, s)| s);
             vec![
                 ("logical_plan", logical.display_indent().to_string()),
@@ -1280,7 +1288,7 @@ fn explained(
         }
         Explaining::Rows { format: ExplainFormat::Indent, .. } => vec![
             ("logical_plan", logical.display_indent().to_string()),
-            ("physical_plan", teseladb_sqlexec::stage::explain(&staged)),
+            ("physical_plan", teseladb_sqlexec::stage::explain_with(&staged, &archived)),
         ],
         Explaining::Rows { format: ExplainFormat::Tree, .. } => {
             vec![("physical_plan", physical.to_string())]

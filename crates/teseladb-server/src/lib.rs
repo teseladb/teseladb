@@ -105,6 +105,7 @@ pub mod sql_exchange;
 pub mod sql_filters;
 pub mod sql_fragments;
 pub mod sql_host;
+pub mod sql_released;
 pub mod sql_stage;
 pub mod sts_client;
 pub mod tenant_limits;

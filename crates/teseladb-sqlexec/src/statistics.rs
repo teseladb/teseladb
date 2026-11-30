@@ -29,6 +29,7 @@ use teseladb_sqlplan::common::{Result, SqlError};
 
 use crate::fragment::{AggregateSpec, ExprSpec, FragmentSpec, Literal, PartialSpec};
 use crate::physical_planner::OperatorSpec;
+use crate::stage::{Stage, StageKind};
 
 /// Whether `aggregate` counts the rows it is given: `count` of no argument or of literals that are never null,
 /// without `DISTINCT`, an order or a `FILTER`.
@@ -106,7 +107,17 @@ impl ArchiveShape {
 /// Each part sends its states; the coordinator's final half merges them, so the result is the scan's.
 #[must_use]
 pub fn archive_statistics(spec: &FragmentSpec) -> Option<ArchiveShape> {
-    if !(spec.statistics && spec.archive) {
+    if !spec.statistics {
+        return None;
+    }
+    archive_shape(spec)
+}
+
+/// The shape a fragment that adds the archive gives ([`archive_statistics`]) whether or not its coordinator lets it
+/// answer from statistics: what the coordinator asks before it lets it.
+#[must_use]
+pub fn archive_shape(spec: &FragmentSpec) -> Option<ArchiveShape> {
+    if !spec.archive {
         return None;
     }
     if counts_straight(spec) {
@@ -237,6 +248,18 @@ pub fn leaf_statistics(operators: &[OperatorSpec]) -> Option<(&'static str, &'st
         return Some(("count", EXPLAIN_LINE));
     }
     leaf_bounds_only(operators).then_some(("bounds", EXPLAIN_BOUNDS_LINE))
+}
+
+/// [`leaf_statistics`] of `stage` when it is a leaf whose coordinator lets its fragments answer from statistics (its
+/// `statistics`, which the coordinator sends them as `FragmentSpec::statistics`): a leaf of a statement that reads
+/// replicas, at a client's mark or under another read concern scans every range, and `EXPLAIN` says nothing of
+/// statistics for it.
+#[must_use]
+pub fn stage_statistics(stage: &Stage) -> Option<(&'static str, &'static str)> {
+    match &stage.kind {
+        StageKind::Leaf { statistics: true, .. } => leaf_statistics(&stage.operators),
+        _ => None,
+    }
 }
 
 /// The aggregates of a leaf stage that is an aggregation without groups straight over a scan without filters, as

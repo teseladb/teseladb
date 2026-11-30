@@ -73,6 +73,9 @@ pub enum StageKind {
         collection: String,
         /// The ranges.
         fragments: Vec<RangeInfo>,
+        /// Whether its coordinator lets its fragments answer from the statistics of their ranges
+        /// (`FragmentSpec::statistics`, [`crate::statistics`]): `EXPLAIN` says they do only then.
+        statistics: bool,
     },
     /// A keyed stage over the partitions (node, core) of the hash of its key.
     Partitioned {
@@ -276,6 +279,8 @@ impl Cutter<'_> {
                 let kind = StageKind::Leaf {
                     collection: spec.table.table().to_owned(),
                     fragments: spec.ranges.clone(),
+                    // Without a placement every range may give its statistics.
+                    statistics: true,
                 };
                 let stage = self.stage(kind, vec![op]);
                 Part { stage, schema }
@@ -469,10 +474,21 @@ pub fn cut(plan: &PhysicalPlan, cluster: &Cluster) -> Result<StagedPlan> {
 /// The text `EXPLAIN` gives of the stages: each with where it runs, its fragments by range, its operators, and the
 /// exchanges that feed it.
 pub fn explain(plan: &StagedPlan) -> String {
+    explain_with(plan, &|_| false)
+}
+
+/// The line [`explain_with`] gives a leaf stage over a table whose collection released windows to the cold tier
+/// (025 FR-064).
+pub const EXPLAIN_ARCHIVE_LINE: &str =
+    "archive: each fragment reads its range, then the released files its mark takes for its keys";
+
+/// [`explain`] where `archived` says which tables (by the name a leaf stage gives) read the files of windows their
+/// collection released to the cold tier beside their ranges: their leaf stages say so.
+pub fn explain_with(plan: &StagedPlan, archived: &dyn Fn(&str) -> bool) -> String {
     let mut out = String::new();
     for stage in &plan.stages {
         let place = match &stage.kind {
-            StageKind::Leaf { collection, fragments } => {
+            StageKind::Leaf { collection, fragments, .. } => {
                 format!("leaf {collection}, {} fragments", fragments.len())
             }
             StageKind::Partitioned { partitions } => {
@@ -489,8 +505,13 @@ pub fn explain(plan: &StagedPlan) -> String {
                     range.id, range.node, range.rows
                 );
             }
-            if let Some((_, line)) = crate::statistics::leaf_statistics(&stage.operators) {
+            if let Some((_, line)) = crate::statistics::stage_statistics(stage) {
                 let _ = writeln!(out, "  {line}");
+            }
+            if let StageKind::Leaf { collection, .. } = &stage.kind
+                && archived(collection)
+            {
+                let _ = writeln!(out, "  {EXPLAIN_ARCHIVE_LINE}");
             }
         }
         if let StageKind::Partitioned { partitions } = &stage.kind {

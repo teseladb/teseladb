@@ -527,6 +527,16 @@ fn a_secondary_statement_reads_the_followers_at_a_mark_the_leaders_closed() {
     std::thread::sleep(lag);
     let mut c = Client::new(&first);
     let secondary = Document::new().with("mode", "secondary");
+    // The nodes have two reactors each: the fragments hand their pieces to the node's queue (FR-045).
+    let away = |nodes: &[&teseladb_server::procs::NodeProc]| {
+        nodes.iter().fold((0, 0), |(replicas, leaders), node| {
+            let (r, l) = pieces_away(&mut Client::new(*node));
+            (replicas + r, leaders + l)
+        })
+    };
+    let nodes: Vec<&teseladb_server::procs::NodeProc> =
+        others.iter().chain(std::iter::once(&first)).collect();
+    let before = away(&nodes);
     for (sql, want) in statements() {
         // The ranges get their followers and the followers their closed marks a moment after the cluster forms.
         let end = Instant::now() + READY + lag;
@@ -548,7 +558,27 @@ fn a_secondary_statement_reads_the_followers_at_a_mark_the_leaders_closed() {
         };
         assert_eq!(got, Ok(true), "{sql}: the rows of the load");
     }
+    // Every piece read away read a follower's replica, as the pieces their fragments read themselves: none read the
+    // leaders, which `secondary` never reads (T074b).
+    let after = away(&nodes);
+    assert!(after.0 > before.0, "pieces were read away on the replicas: {before:?} -> {after:?}");
+    assert_eq!(after.1, before.1, "no piece read away read the leaders");
     assert!(others.into_iter().chain([first]).map(|p| p.stop()).all(|s| s.success()));
+}
+
+/// `serverStatus.sql.piecesAway` of the node `c` talks to: the pieces it read away from their fragments on its
+/// replicas and on the leaders.
+#[cfg(target_os = "linux")]
+fn pieces_away(c: &mut Client) -> (i64, i64) {
+    let r = c.run("admin", Document::new().with("serverStatus", 1));
+    let Some(Value::Document(sql)) = r.get("sql") else { panic!("no sql in {r:?}") };
+    let Some(Value::Document(away)) = sql.get("piecesAway") else { panic!("{sql:?}") };
+    let field = |name: &str| match away.get(name) {
+        Some(Value::Int64(n)) => *n,
+        Some(Value::Int32(n)) => i64::from(*n),
+        other => panic!("piecesAway.{name} is {other:?}"),
+    };
+    (field("replicas"), field("leaders"))
 }
 
 /// FR-023: every fragment of a statement reads its range at the statement's one mark, chosen by its coordinator
@@ -829,6 +859,7 @@ fn the_counters_of_a_fragment_that_ends_without_them_are_left_out() {
         operators: Vec::new(),
         first_fragment: 0,
         exchange: 0,
+        statistics: false,
     });
     let told = |rows, peak| RemoteCounters {
         operators: vec![OperatorStats { rows, steps: 2, ..OperatorStats::default() }],

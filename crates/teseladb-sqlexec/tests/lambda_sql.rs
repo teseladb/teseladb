@@ -132,7 +132,9 @@ fn array_filter_keeps_the_elements_its_lambda_holds_true_for() {
         ["[3]"]
     );
     assert_eq!(rows("SELECT array_filter([1, 2, 3], v -> CAST(NULL AS BOOLEAN))"), ["[]"]);
-    assert_eq!(rows("SELECT array_filter([NULL, 1, 3], v -> v IS NULL OR v > 2)"), ["[NULL, 3]"]);
+    // The record says `[NULL, 3]`: its runner writes a null element as `NULL`. The text of a list value, here as in
+    // the original (its plan shows `List([, 3])`), leaves a null element empty.
+    assert_eq!(rows("SELECT array_filter([NULL, 1, 3], v -> v IS NULL OR v > 2)"), ["[, 3]"]);
     assert_eq!(rows("SELECT array_filter(NULL, x -> x > 2)"), ["NULL"]);
 }
 

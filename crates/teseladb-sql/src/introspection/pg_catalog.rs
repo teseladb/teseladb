@@ -424,6 +424,48 @@ pub(super) fn tables(visible: &Visible, vars: &Vars) -> Vec<CatalogTable> {
     ]
 }
 
+/// The columns of the catalogue's table `table` of `pg_catalog`, when it is one.
+pub(super) fn columns_of(table: &str) -> Option<&'static [(&'static str, Kind)]> {
+    let columns: &'static [(&'static str, Kind)] = match table {
+        "pg_namespace" => &NAMESPACE,
+        "pg_class" => &CLASS,
+        "pg_attribute" => &ATTRIBUTE,
+        "pg_type" => &TYPE,
+        "pg_database" => &DATABASE,
+        "pg_description" => &DESCRIPTION,
+        "pg_index" => &INDEX,
+        "pg_constraint" => &CONSTRAINT,
+        "pg_attrdef" => &ATTRDEF,
+        "pg_roles" => &ROLES,
+        "pg_settings" => &SETTINGS,
+        "pg_tables" => &TABLES,
+        "pg_views" => &VIEWS,
+        "pg_range" => &RANGE,
+        "pg_enum" => &ENUM,
+        "pg_proc" => &PROC,
+        "pg_am" => &AM,
+        "pg_collation" => &COLLATION,
+        "pg_extension" => &EXTENSION,
+        "pg_inherits" => &INHERITS,
+        "pg_policy" => &POLICY,
+        "pg_statistic_ext" => &STATISTIC_EXT,
+        "pg_publication" => &PUBLICATION,
+        "pg_publication_namespace" => &PUBLICATION_NAMESPACE,
+        "pg_publication_rel" => &PUBLICATION_REL,
+        "pg_matviews" => &MATVIEWS,
+        "pg_stat_user_tables" => &STAT_USER_TABLES,
+        _ => return None,
+    };
+    Some(columns)
+}
+
+/// Whether `column` of the catalogue's table `table` holds booleans.
+pub(super) fn is_bool_column(table: &str, column: &str) -> bool {
+    columns_of(table).is_some_and(|columns| {
+        columns.iter().any(|(name, kind)| *kind == Kind::Bool && name.eq_ignore_ascii_case(column))
+    })
+}
+
 fn class_row(oid: i64, name: Cell, namespace: i64, relkind: &str, has_index: bool) -> Vec<Cell> {
     let access_method = match relkind {
         "i" => BTREE_OID,

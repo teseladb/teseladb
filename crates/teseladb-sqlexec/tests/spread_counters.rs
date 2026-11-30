@@ -124,6 +124,7 @@ impl Counted<'_> {
             operators: leaf.operators.clone(),
             first_fragment,
             exchange,
+            statistics: true,
         }
     }
 }

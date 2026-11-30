@@ -174,6 +174,33 @@ impl ArchiveFiles {
         }
     }
 
+    /// Whether the objects of this node's store may be sealed (encryption at rest, or the cluster's archive keys):
+    /// a sealed object's byte ranges are not the file's, so a SQL fragment reads its rows through
+    /// [`ArchiveFiles::rows`] instead of by ranges (025 FR-064).
+    #[must_use]
+    pub fn seals(&self) -> bool {
+        self.config.encryption.is_some() || self.config.shared.is_some()
+    }
+
+    /// `len` bytes of object `object` from byte `offset`: what a SQL fragment's scan of the file asks for, its footer,
+    /// page index, Bloom filters and column chunks (025 FR-067). Not kept: each read asks the store.
+    ///
+    /// # Errors
+    ///
+    /// [`unreachable_store`] when the store does not open or answer, [`damaged_file`] when it has no such object.
+    pub fn range(&self, object: &str, offset: u64, len: u32) -> Result<Vec<u8>, CommandError> {
+        let c = &self.config;
+        let mut store = ArchiveStore::open(&c.url, c.insecure, c.fips)
+            .map_err(|_| unreachable_store(object, "the store does not open"))?;
+        let range = Some((offset, offset.saturating_add(u64::from(len))));
+        match store.run(Op::Get { key: object.to_owned(), range }) {
+            Ok(Reply::Bytes(bytes)) => Ok(bytes),
+            Ok(Reply::Missing) => Err(missing_object(object)),
+            Ok(_) => Err(unreachable_store(object, "the store answered wrong")),
+            Err(e) => Err(unreachable_store(object, &e.to_string())),
+        }
+    }
+
     /// The rows of the object of `file`, in key order, once the object is checked against the
     /// manifest entry: its rows and the checksum of its documents.
     ///

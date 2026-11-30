@@ -105,6 +105,10 @@ impl Runner for ReactorRunner {
         self.placement.ranges(table)
     }
 
+    fn archived(&self, table: &str) -> bool {
+        self.placement.archived(table)
+    }
+
     fn run_plan(
         &mut self,
         plan: PhysicalPlan,
