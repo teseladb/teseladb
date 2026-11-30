@@ -13,6 +13,10 @@ use teseladb_columns::array::{Array, RecordBatch};
 use teseladb_columns::datatypes::{Schema, SchemaRef};
 use teseladb_sqlexec::driver::StepStats;
 use teseladb_sqlexec::memory::MemoryCatalogue;
+#[allow(
+    unused_imports,
+    reason = "some test programs that share this module read the scans, others do not"
+)]
 pub use teseladb_sqlexec::memory::Scans;
 use teseladb_sqlexec::operator::{Batch, StatementEnv};
 use teseladb_sqlexec::stage::RangeInfo;
