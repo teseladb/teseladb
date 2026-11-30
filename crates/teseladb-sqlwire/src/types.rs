@@ -48,6 +48,8 @@ pub enum ColumnType {
     Binary,
     /// Struct, sent as relaxed Extended JSON.
     Struct,
+    /// Interval: months, days and a time.
+    Interval,
     /// List of a type.
     List(Box<ColumnType>),
 }
@@ -65,6 +67,7 @@ impl ColumnType {
             ColumnType::Date => oid::DATE,
             ColumnType::Binary => oid::BYTEA,
             ColumnType::Struct => oid::JSONB,
+            ColumnType::Interval => oid::INTERVAL,
             ColumnType::List(item) => match **item {
                 ColumnType::Boolean => oid::BOOL_ARRAY,
                 ColumnType::Int64 => oid::INT8_ARRAY,
@@ -74,6 +77,7 @@ impl ColumnType {
                 ColumnType::Timestamp => oid::TIMESTAMPTZ_ARRAY,
                 ColumnType::Date => oid::DATE_ARRAY,
                 ColumnType::Binary => oid::BYTEA_ARRAY,
+                ColumnType::Interval => oid::INTERVAL_ARRAY,
                 // A list of structs, or of lists, is a document: one jsonb.
                 ColumnType::Struct | ColumnType::List(_) => oid::JSONB,
             },
@@ -86,6 +90,7 @@ impl ColumnType {
             ColumnType::Boolean => 1,
             ColumnType::Date => 4,
             ColumnType::Int64 | ColumnType::Float64 | ColumnType::Timestamp => 8,
+            ColumnType::Interval => 16,
             _ => -1,
         }
     }
@@ -128,6 +133,15 @@ pub enum Value {
     Json(String),
     /// A list.
     List(Vec<Value>),
+    /// An interval: its months, its days and its time in microseconds, each with its own sign.
+    Interval {
+        /// The months.
+        months: i32,
+        /// The days.
+        days: i32,
+        /// The time, in microseconds.
+        micros: i64,
+    },
 }
 
 /// What the form of a value depends on besides its type: the session's time zone, as its offset from UTC.
@@ -240,6 +254,57 @@ fn timestamp_text(micros: i64, ctx: Context) -> String {
     out
 }
 
+/// One part of an interval as the protocol writes it (`IntervalStyle` `postgres`): `2 mons`, `-1 years`, and `+3 days`
+/// after a negative part; nothing for zero.
+fn interval_part(
+    out: &mut String,
+    value: i64,
+    unit: &str,
+    is_zero: &mut bool,
+    is_before: &mut bool,
+) {
+    use std::fmt::Write;
+    if value == 0 {
+        return;
+    }
+    let space = if *is_zero { "" } else { " " };
+    let plus = if *is_before && value > 0 { "+" } else { "" };
+    let plural = if value == 1 { "" } else { "s" };
+    let _ = write!(out, "{space}{plus}{value} {unit}{plural}");
+    *is_before = value < 0;
+    *is_zero = false;
+}
+
+/// The text of an interval as the protocol writes it: `1 year 2 mons 3 days 04:05:06.5`, `-00:00:01`, `00:00:00`.
+fn interval_text(months: i32, days: i32, micros: i64) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(32);
+    let (mut is_zero, mut is_before) = (true, false);
+    interval_part(&mut out, i64::from(months / 12), "year", &mut is_zero, &mut is_before);
+    interval_part(&mut out, i64::from(months % 12), "mon", &mut is_zero, &mut is_before);
+    interval_part(&mut out, i64::from(days), "day", &mut is_zero, &mut is_before);
+    if is_zero || micros != 0 {
+        let sign = if micros < 0 {
+            "-"
+        } else if is_before {
+            "+"
+        } else {
+            ""
+        };
+        let abs = micros.unsigned_abs();
+        let (hours, minutes) = (abs / 3_600_000_000, abs / 60_000_000 % 60);
+        let (seconds, fraction) = (abs / 1_000_000 % 60, abs % 1_000_000);
+        let space = if is_zero { "" } else { " " };
+        let _ = write!(out, "{space}{sign}{hours:02}:{minutes:02}:{seconds:02}");
+        if fraction != 0 {
+            let digits = format!("{fraction:06}");
+            out.push('.');
+            out.push_str(digits.trim_end_matches('0'));
+        }
+    }
+    out
+}
+
 fn hex(bytes: &[u8], out: &mut String) {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     for b in bytes {
@@ -284,6 +349,7 @@ pub fn to_text(value: &Value, ty: &ColumnType, ctx: Context) -> Option<String> {
             push_date(&mut out, i64::from(*days));
             out
         }
+        Value::Interval { months, days, micros } => interval_text(*months, *days, *micros),
         Value::ObjectId(bytes) => {
             let mut out = String::with_capacity(24);
             hex(bytes, &mut out);
@@ -374,6 +440,14 @@ pub fn to_binary(value: &Value, ty: &ColumnType, ctx: Context) -> Option<Vec<u8>
             out
         }
         Value::Timestamp(micros) => (micros - EPOCH_2000_MICROS).to_be_bytes().to_vec(),
+        // The time in microseconds, then the days, then the months.
+        Value::Interval { months, days, micros } => {
+            let mut out = Vec::with_capacity(16);
+            out.extend_from_slice(&micros.to_be_bytes());
+            out.extend_from_slice(&days.to_be_bytes());
+            out.extend_from_slice(&months.to_be_bytes());
+            out
+        }
         Value::Date(days) => (days - EPOCH_2000_DAYS).to_be_bytes().to_vec(),
         Value::ObjectId(_) => to_text(value, ty, ctx)?.into_bytes(),
         Value::Binary(bytes) => bytes.clone(),
@@ -558,6 +632,16 @@ pub fn parse_param(
                 i64::from_be_bytes(fixed(bytes, "timestamptz")?).saturating_add(EPOCH_2000_MICROS),
             ),
             oid::BYTEA => Value::Binary(bytes.to_vec()),
+            oid::INTERVAL => {
+                let raw: [u8; 16] = fixed(bytes, "interval")?;
+                let (time, rest) = raw.split_at(8);
+                let (days, months) = rest.split_at(4);
+                Value::Interval {
+                    micros: i64::from_be_bytes(fixed(time, "interval")?),
+                    days: i32::from_be_bytes(fixed(days, "interval")?),
+                    months: i32::from_be_bytes(fixed(months, "interval")?),
+                }
+            }
             oid::JSONB => match bytes.split_first() {
                 Some((&JSONB_VERSION, rest)) => Value::Json(utf8(rest)?.to_owned()),
                 _ => return Err(bad("jsonb")),
@@ -597,7 +681,8 @@ pub fn parse_param(
         }
         oid::BYTEA => Value::Binary(bytea_from_text(text).ok_or_else(|| bad("bytea"))?),
         oid::JSON | oid::JSONB => Value::Json(text.to_owned()),
-        oid::TEXT | oid::VARCHAR | oid::UNSPECIFIED => Value::Utf8(text.to_owned()),
+        // An interval in text is converted by the statement, as an untyped text is.
+        oid::TEXT | oid::VARCHAR | oid::UNSPECIFIED | oid::INTERVAL => Value::Utf8(text.to_owned()),
         _ => return Err(bad("an unknown type")),
     })
 }

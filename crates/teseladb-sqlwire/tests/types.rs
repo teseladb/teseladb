@@ -232,6 +232,39 @@ fn a_parameter_that_does_not_read_as_its_type_is_an_error_with_its_sqlstate() {
 }
 
 #[test]
+fn intervals_are_announced_and_written_as_the_protocol_writes_them() {
+    let ty = ColumnType::Interval;
+    assert_eq!((ty.oid(), ty.size()), (1186, 16));
+    assert_eq!(ColumnType::List(Box::new(ColumnType::Interval)).oid(), 1187);
+    let interval = |months, days, micros| Value::Interval { months, days, micros };
+    for (value, expected) in [
+        (interval(0, 0, 0), "00:00:00"),
+        (interval(14, 3, 14_706_500_000), "1 year 2 mons 3 days 04:05:06.5"),
+        (interval(1, 1, 0), "1 mon 1 day"),
+        (interval(0, 0, -1_000_000), "-00:00:01"),
+        (interval(-14, 3, 3_600_000_000), "-1 years -2 mons +3 days 01:00:00"),
+        (interval(0, -1, 3_600_000_000), "-1 days +01:00:00"),
+        (interval(0, 2, -60_000_000), "2 days -00:01:00"),
+        (interval(0, 0, 90_000_000_000), "25:00:00"),
+    ] {
+        assert_eq!(text(value, ColumnType::Interval).as_deref(), Some(expected), "{expected}");
+    }
+    // Binary: the time in microseconds, the days, the months; and it reads back as a parameter.
+    let value = interval(14, -3, 1_500_000);
+    let bytes = to_binary(&value, &ty, UTC).unwrap();
+    let mut expected = 1_500_000i64.to_be_bytes().to_vec();
+    expected.extend_from_slice(&(-3i32).to_be_bytes());
+    expected.extend_from_slice(&14i32.to_be_bytes());
+    assert_eq!(bytes, expected);
+    assert_eq!(parse_param(Some(&bytes), oid::INTERVAL, FORMAT_BINARY, UTC).unwrap(), value);
+    // In text the statement converts it, as an untyped text.
+    assert_eq!(
+        parse_param(Some(b"1 day"), oid::INTERVAL, FORMAT_TEXT, UTC).unwrap(),
+        Value::Utf8("1 day".into())
+    );
+}
+
+#[test]
 fn the_calendar_goes_both_ways_over_any_day() {
     for days in (-1_000_000..1_000_000).step_by(997) {
         let (y, m, d) = civil_from_days(days);

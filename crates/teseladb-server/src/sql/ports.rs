@@ -599,7 +599,8 @@ pub fn bi_type(ty: &DataType) -> ColumnType {
         DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => {
             ColumnType::List(Box::new(bi_type(f.data_type())))
         }
-        DataType::Struct(_) | DataType::Interval(_) | DataType::Map(..) => ColumnType::Struct,
+        DataType::Interval(_) => ColumnType::Interval,
+        DataType::Struct(_) | DataType::Map(..) => ColumnType::Struct,
         _ => ColumnType::Utf8,
     }
 }
@@ -693,12 +694,29 @@ pub fn bi_value(value: &Value, ty: &ColumnType) -> BiValue {
                 other => BiValue::Json(json(other)),
             }
         }
+        ColumnType::Interval => interval_of(value).unwrap_or_else(|| BiValue::Json(json(value))),
         ColumnType::Struct | ColumnType::List(_) => BiValue::Json(json(value)),
         ColumnType::Utf8 => match value {
             Value::String(s) => BiValue::Utf8(s.clone()),
             other => BiValue::Utf8(json(other)),
         },
     }
+}
+
+/// The interval of the document the `sql` command writes for one (`months`, `days`, `nanos`), with its time in
+/// microseconds as the protocol counts it; `None` for anything else.
+fn interval_of(value: &Value) -> Option<BiValue> {
+    let Value::Document(doc) = value else { return None };
+    let number = |key: &str| match doc.get(key) {
+        Some(Value::Int64(n)) => Some(*n),
+        Some(Value::Int32(n)) => Some(i64::from(*n)),
+        _ => None,
+    };
+    Some(BiValue::Interval {
+        months: i32::try_from(number("months")?).ok()?,
+        days: i32::try_from(number("days")?).ok()?,
+        micros: number("nanos")? / 1_000,
+    })
 }
 
 /// A parameter of the BI protocol as the BSON value the `sql` command takes for `$n`.
@@ -727,6 +745,10 @@ pub fn bson_param(value: &BiValue) -> Value {
                 .unwrap_or_else(|| Value::String(text.clone()))
         }
         BiValue::List(items) => Value::Array(items.iter().map(bson_param).collect()),
+        // As text the statement casts: `$1::interval`.
+        BiValue::Interval { months, days, micros } => {
+            Value::String(format!("{months} mons {days} days {micros} microseconds"))
+        }
     }
 }
 
@@ -913,6 +935,25 @@ mod tests {
 
     fn col(name: &str, ty: &str) -> Column {
         Column { name: name.to_owned(), type_text: ty.to_owned() }
+    }
+
+    #[test]
+    fn an_interval_column_is_announced_as_an_interval_with_its_parts() {
+        let ty = bi_type(&col("i", "Interval(MonthDayNano)").data_type());
+        assert_eq!(ty, ColumnType::Interval);
+        let written = Value::Document(
+            Document::new()
+                .with("months", 14_i64)
+                .with("days", 3_i64)
+                .with("nanos", 1_500_000_999_i64),
+        );
+        assert_eq!(
+            bi_value(&written, &ty),
+            BiValue::Interval { months: 14, days: 3, micros: 1_500_000 }
+        );
+        // A parameter goes as text the statement casts.
+        let param = bson_param(&BiValue::Interval { months: 1, days: -2, micros: 5 });
+        assert_eq!(param, Value::String("1 mons -2 days 5 microseconds".into()));
     }
 
     #[test]
