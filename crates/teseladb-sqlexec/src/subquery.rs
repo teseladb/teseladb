@@ -46,7 +46,7 @@ impl ScalarSubqueries {
             }
             if self.value.is_some() || batch.num_rows() > 1 {
                 return Err(SqlError::Execution(
-                    "a scalar subquery gave more than one row".to_owned(),
+                    "Scalar subquery returned more than one row".to_owned(),
                 ));
             }
             self.value = Some(ScalarValue::try_from_array(batch.column(0).as_ref(), 0)?);
