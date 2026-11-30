@@ -470,6 +470,7 @@ version = "0.1.0"
 dependencies = [
  "teseladb-columns",
  "teseladb-hash",
+ "teseladb-json",
  "teseladb-sqlparse",
  "teseladb-sqltest",
 ]

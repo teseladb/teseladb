@@ -111,3 +111,20 @@ fn two_sides_of_a_comparison_meet_at_one_type() {
         "a flag and a date have no common type"
     );
 }
+
+#[test]
+fn an_expression_is_built_from_columns_and_values_and_reads_as_text() {
+    use teseladb_sqlplan::expr::{Expr, col, lit};
+
+    let wanted = col("a").gt(lit(5)).and(col("t.b").eq(lit("x")));
+    assert_eq!(wanted.to_string(), "a > Int32(5) AND t.b = Utf8(\"x\")");
+    assert_eq!(col("a").is_null().to_string(), "a IS NULL");
+    assert_eq!((col("a") + lit(1_i64)).alias("next").to_string(), "a + Int64(1) AS next");
+    assert_eq!(
+        col("a").not_eq(lit(1)),
+        col("a").not_eq(lit(1)),
+        "two expressions are equal by what they are"
+    );
+    assert!(matches!(lit(true), Expr::Literal(..)) && matches!(col("a"), Expr::Column(_)));
+    assert_eq!(col("a").sort(false, true).to_string(), "a DESC NULLS FIRST");
+}

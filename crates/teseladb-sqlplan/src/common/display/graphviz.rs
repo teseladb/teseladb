@@ -26,6 +26,8 @@ impl GraphvizBuilder {
         writeln!(
             f,
             r#"
+// Begin GraphViz Plan,
+// display it online here: https://dreampuf.github.io/GraphvizOnline
 "#
         )?;
         writeln!(f, "digraph {{")

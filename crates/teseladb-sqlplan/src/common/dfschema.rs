@@ -89,11 +89,13 @@ impl DFSchema {
     }
 
     /// Returns a reference to a shared empty [`DFSchema`].
-    pub fn empty_ref() -> DFSchemaRef {
+    pub fn empty_ref() -> &'static DFSchemaRef {
         thread_local! {
-            static EMPTY: DFSchemaRef = Rc::new(DFSchema::empty());
+            // One for each thread, kept for as long as the thread lives: a schema is not shared between threads,
+            // and whoever asks for it keeps the reference past the call.
+            static EMPTY: &'static DFSchemaRef = Box::leak(Box::new(Rc::new(DFSchema::empty())));
         }
-        EMPTY.with(Rc::clone)
+        EMPTY.with(|schema| *schema)
     }
 
     /// Return a reference to the inner Arrow [`Schema`]

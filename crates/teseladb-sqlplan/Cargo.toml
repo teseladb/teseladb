@@ -14,6 +14,7 @@ workspace = true
 [dependencies]
 teseladb-columns = { path = "../teseladb-columns" }
 teseladb-hash.workspace = true
+teseladb-json.workspace = true
 teseladb-sqlparse = { path = "../teseladb-sqlparse" }
 
 [dev-dependencies]

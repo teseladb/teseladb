@@ -5,10 +5,16 @@
 use std::cell::Cell;
 
 /// A utility struct that can be used to generate unique aliases when optimizing queries
-#[derive(Debug)]
 pub struct AliasGenerator {
     /// The next number. A plan is made by one thread, so nothing else counts with it.
     next_id: Cell<usize>,
+}
+
+impl std::fmt::Debug for AliasGenerator {
+    /// The next number as a number: what holds it is not part of what the generator is.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AliasGenerator").field("next_id", &self.next_id.get()).finish()
+    }
 }
 
 impl Default for AliasGenerator {
