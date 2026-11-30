@@ -255,6 +255,7 @@ impl Merges {
             mark: r.last_mark(),
             live: r.live_bytes(),
             fences: r.fences().to_vec(),
+            archive: r.archive().clone(),
         });
         if let Some(source) = source {
             if self.may(g, Act::Absorb, now) {
@@ -632,6 +633,7 @@ mod tests {
                 live: 0,
                 records: vec![],
                 fences: vec![],
+                archive: teseladb_range::archive::Archive::default(),
             };
             let merge = Command::Merge { right: GroupId(2), merge: 3, absorb: Some(absorb) };
             let ctx = ApplyCtx { group: GroupId(1), index: 1, term: 1, ts: zero };
