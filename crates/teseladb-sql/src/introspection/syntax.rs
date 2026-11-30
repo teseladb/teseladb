@@ -156,7 +156,7 @@ fn rewrite(expr: &Expr, reads: &CatalogueReads) -> Option<Expr> {
             parsed(&format!("json_path_text({left}, {right})"))
         }
         Expr::BinaryOp { left, op: op @ (BinaryOperator::Eq | BinaryOperator::NotEq), right }
-            if is_list_column(left) =>
+            if is_list_column(left, reads) =>
         {
             let list = list_literal(right)?;
             parsed(&format!("{left} {op} {list}"))
@@ -619,20 +619,20 @@ fn array_of(query: &Query) -> Option<Expr> {
     parsed(&format!("(SELECT array_agg({element}{order}) FROM {from}{filter})"))
 }
 
-/// The list columns of the catalogue, which the tools compare with a list written as text.
-const LIST_COLUMNS: [&str; 6] = ["conkey", "confkey", "datacl", "polroles", "prattrs", "stxkind"];
+/// The list columns of the catalogue, each with its table, which the tools compare with a list written as text.
+const LIST_COLUMNS: [(&str, &str); 6] = [
+    ("pg_constraint", "conkey"),
+    ("pg_constraint", "confkey"),
+    ("pg_database", "datacl"),
+    ("pg_policy", "polroles"),
+    ("pg_publication_rel", "prattrs"),
+    ("pg_statistic_ext", "stxkind"),
+];
 
-/// Whether `expr` is one of the catalogue's list columns: a text such as `'{0}'` beside it is a list.
-fn is_list_column(expr: &Expr) -> bool {
-    let name = match expr {
-        Expr::Identifier(ident) => &ident.value,
-        Expr::CompoundIdentifier(parts) => match parts.last() {
-            Some(ident) => &ident.value,
-            None => return false,
-        },
-        _ => return false,
-    };
-    LIST_COLUMNS.contains(&name.to_ascii_lowercase().as_str())
+/// Whether `expr` is one of the catalogue's list columns, of a table of the catalogue the statement reads: a text
+/// such as `'{0}'` beside it is a list. A collection's field of the same name keeps its text.
+fn is_list_column(expr: &Expr, reads: &CatalogueReads) -> bool {
+    LIST_COLUMNS.iter().any(|(table, column)| reads.is_column_expr(expr, table, column))
 }
 
 /// A text that writes a list in the protocol's form (`'{0}'`, `'{a,b}'`) as the list itself.
@@ -884,6 +884,23 @@ mod tests {
         assert_eq!(
             normalized("SELECT indkey[0] FROM pg_catalog.pg_index"),
             written("SELECT indkey[(0) + 1] FROM pg_catalog.pg_index")
+        );
+    }
+
+    #[test]
+    fn a_written_list_beside_a_collections_field_named_like_a_catalogue_list_stays_text() {
+        for sql in [
+            "SELECT 1 FROM orders WHERE conkey = '{0}'",
+            "SELECT 1 FROM orders o WHERE o.polroles = '{0}'",
+            "SELECT 1 FROM orders o, pg_catalog.pg_policy p WHERE o.polroles = '{0}'",
+            // The column of another catalogue table than the one the statement reads.
+            "SELECT 1 FROM pg_catalog.pg_database d WHERE d.conkey = '{0}'",
+        ] {
+            assert_eq!(normalized(sql), written(sql), "{sql}");
+        }
+        assert_eq!(
+            normalized("SELECT 1 FROM pg_catalog.pg_constraint WHERE conkey = '{1,2}'"),
+            written("SELECT 1 FROM pg_catalog.pg_constraint WHERE conkey = make_array(1, 2)")
         );
     }
 
