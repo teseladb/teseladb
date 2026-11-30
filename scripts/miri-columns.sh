@@ -7,6 +7,9 @@
 # long there runs fewer cases, under `cfg!(miri)`, and says so where it does.
 # Miri adds an error of rounding to the floating-point operations a platform may round its own way; the tests of
 # the conversions to a double compare bits, so it is told not to.
+# The search of the string kernels reads sixteen bytes at once with instructions of each architecture. The
+# interpreter has those of x86_64 and not those of aarch64: one stretch runs the search for an x86_64 target, and
+# on aarch64 the interpreted search is the one without them.
 # Leaves what each stretch said in <dir>/<stretch>.log and prints the end of the log of one that fails.
 #   scripts/miri-columns.sh [<dir>]
 set -uo pipefail
@@ -40,6 +43,7 @@ STRETCHES=(
   "cast-kernels|--lib -- compute::cast::kernels::"
   "cast-text|--lib -- compute::cast:: --skip compute::cast::kernels::"
   "string|--lib -- compute::string::"
+  "string-x86|--target x86_64-apple-darwin --lib -- compute::string::search:: compute::string::like_pattern::"
   "rest|--lib -- --skip buffer:: --skip array:: --skip compute::select:: --skip compute::ord:: --skip compute::arith:: --skip compute::cast:: --skip compute::string::"
   "outside|--test *"
   "examples|--doc"

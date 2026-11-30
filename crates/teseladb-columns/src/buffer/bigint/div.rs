@@ -312,6 +312,10 @@ fn div_rem_word(hi: u64, lo: u64, divisor: u64) -> (u64, u64) {
     // LLVM fails to use the div instruction as it is not able to prove
     // that hi < divisor, and therefore the result will fit into 64-bits
     #[cfg(all(target_arch = "x86_64", not(miri)))]
+    // SAFETY: the instruction divides the two registers it is given by a third and writes the quotient and the
+    // remainder back to them: it reads and writes no memory and no stack. It traps when the quotient does not
+    // fit, which is when `hi >= divisor`; the two callers keep `hi` under the divisor, one because it is the
+    // remainder of the division before by the same divisor and the other by its own comparison.
     unsafe {
         let mut quot = lo;
         let mut rem = hi;
