@@ -1308,6 +1308,29 @@ fn a_written_mark_moves_the_clock_of_the_node() {
     assert!(b.cluster_mark() >= ahead, "{:?}", b.cluster_mark());
 }
 
+/// 025 FR-081 (lane R8): a `linearizable` SQL statement reads every range at the highest mark its leaders give once
+/// they confirmed their leadership; a leader whose clock runs ahead of this coordinator's raises the mark to its own,
+/// so none of the writes it confirmed is missed, and this node's clock takes it for the reply's `operationTime`.
+#[test]
+fn a_linearizable_statement_reads_at_the_mark_of_a_leader_whose_clock_is_ahead_of_the_coordinators()
+{
+    let ahead = Hlc { physical: u64::from(u32::MAX) * 100, logical: 9 };
+    let behind = Hlc { physical: 1, logical: 0 };
+    let value = |ts| Ok(DataReply::Remote(RemoteReply::Value { ts, value: None }));
+    let mut b = backend(vec![value(behind), value(ahead)], vec![]);
+    assert!(b.cluster_mark() < ahead);
+    let mark = b.linearizable_mark(&[vec![1], vec![2]]).unwrap();
+    assert_eq!(mark, ahead, "the leader ahead gives the statement's mark");
+    assert!(b.cluster_mark() >= ahead, "{:?}", b.cluster_mark());
+    // A leader behind this node's clock leaves the clock's mark.
+    let mut b = backend(vec![value(behind)], vec![]);
+    let now = b.cluster_mark();
+    assert!(b.linearizable_mark(&[vec![1]]).unwrap() >= now);
+    // No leader answers within the request's time: the statement fails instead of reading at the clock.
+    let mut b = backend(vec![], vec![]);
+    assert!(b.linearizable_mark(&[vec![1]]).is_err());
+}
+
 /// The informative commands that read the routing table (`route_entries`: shards, chunks,
 /// `getShardVersion`) see the whole cluster: on a node that is starting, whose table does not hold
 /// every range yet, the read waits for it as a write waits for its key's range, and only at the

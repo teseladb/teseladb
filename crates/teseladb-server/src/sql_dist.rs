@@ -42,6 +42,7 @@ use teseladb_sqlplan::common::{Result, SqlError, TableReference};
 use teseladb_types::{Bytes, GroupId, NodeId};
 use teseladb_wire::commands::Backend;
 use teseladb_wire::commands::sql::{SqlJob, TableData};
+use teseladb_wire::error::CommandError;
 
 use crate::backend::ServerBackend;
 use crate::spill::{ShardSpillDisk, SpillDisk, TempStore};
@@ -171,7 +172,12 @@ fn ranges_of(
 }
 
 /// Where the tables of `job` are, read with `backend` (the command's), with the mark its reads are at.
-pub fn placement(backend: &mut ServerBackend, job: &SqlJob) -> Placement {
+///
+/// # Errors
+///
+/// What a range's leader answered when a `linearizable` statement asked it for its mark (a leadership it could not
+/// confirm within the statement's time).
+pub fn placement(backend: &mut ServerBackend, job: &SqlJob) -> Result<Placement, CommandError> {
     let me = backend.node_id();
     // A statement that came to a non-voting node, or whose preference names tags, reads the learners of the
     // non-voting nodes of those tags (025 FR-081).
@@ -225,16 +231,16 @@ pub fn placement(backend: &mut ServerBackend, job: &SqlJob) -> Placement {
             }
             mark
         }
-        None => statement_mark(backend, job.concern, &tables),
+        None => statement_mark(backend, job.concern, &tables)?,
     };
-    Placement {
+    Ok(Placement {
         me,
         tables,
         database: job.database.clone(),
         user: job.user.as_ref().map(|user| (user.user.clone(), user.db.clone())),
         mark,
         replica,
-    }
+    })
 }
 
 /// The one mark every fragment of a statement reads its range at (FR-023, T075): the command's when its read concern
@@ -243,18 +249,30 @@ pub fn placement(backend: &mut ServerBackend, job: &SqlJob) -> Placement {
 /// views ([`mark::closed_statement_mark`]): every write answered in them and every commit of this session is at or
 /// below it, and the fragments read their pieces from the views on their own threads. Else the node's clock now,
 /// which has seen the cluster time the client sent and every commit of this node, as an aggregation over several
-/// ranges would read.
+/// ranges would read. Under `linearizable`, the highest mark the leaders of its ranges give once each confirmed its
+/// leadership as a `linearizable` read of the router does (ReadIndex, [`ServerBackend::linearizable_mark`]): every
+/// write confirmed before the statement began is at or below it, even from a leader whose clock is ahead of this one.
 fn statement_mark(
     backend: &mut ServerBackend,
     concern: ReadConcern,
     tables: &BTreeMap<TableName, TablePlace>,
-) -> Hlc {
+) -> Result<Hlc, CommandError> {
     if let Some(mark) = backend.read_mark() {
-        return mark.at;
+        return Ok(mark.at);
+    }
+    if concern == ReadConcern::Linearizable {
+        let mut seen = BTreeSet::new();
+        let keys: Vec<Vec<u8>> = tables
+            .values()
+            .flat_map(|table| &table.ranges)
+            .filter(|range| seen.insert(range.id))
+            .map(|range| range.start.clone())
+            .collect();
+        return backend.linearizable_mark(&keys);
     }
     let now = backend.cluster_mark();
     if !matches!(concern, ReadConcern::Local | ReadConcern::Majority | ReadConcern::Available) {
-        return now;
+        return Ok(now);
     }
     let me = backend.node_id();
     let ranges: Option<Vec<(GroupId, usize)>> = tables
@@ -268,7 +286,7 @@ fn statement_mark(
     if chosen != now {
         mark::count_closed_mark();
     }
-    chosen
+    Ok(chosen)
 }
 
 /// What the coordinator of a statement keeps of its fragments.
