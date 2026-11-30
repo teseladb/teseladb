@@ -342,9 +342,25 @@ pub fn queued() -> u64 {
 
 /// The counters of the reads of the statements' tables, from the scans of the command (`teseladb_sql_blocks_total`,
 /// `teseladb_sql_schema_mismatches_total`).
-fn reads() -> [(&'static str, u64); 2] {
+/// The kinds of `teseladb_sql_blocks_total{kind}`: blocks read as columns, blocks read as their documents because they
+/// lacked a column of the statement, and blocks ruled out by their zone maps.
+fn reads() -> [(&'static str, u64); 3] {
     use teseladb_wire::commands::sql::scan;
-    [("columns", scan::column_blocks_total()), ("pruned", scan::blocks_pruned_total())]
+    [
+        ("columns", scan::column_blocks_total()),
+        ("rows", scan::row_blocks_total()),
+        ("pruned", scan::blocks_pruned_total()),
+    ]
+}
+
+/// The tables whose values did not fit their column, the most first, at most the cardinality limit of the
+/// per-collection series ([`crate::archive_metrics::MOST_COLLECTIONS`]).
+fn mismatches_by_table() -> Vec<((String, String), u64)> {
+    let mut tables: Vec<((String, String), u64)> =
+        teseladb_wire::commands::sql::scan::schema_mismatches_by_table().into_iter().collect();
+    tables.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    tables.truncate(crate::archive_metrics::MOST_COLLECTIONS);
+    tables
 }
 
 /// Writes the metrics of the SQL in the exposition format of `/metrics`.
@@ -445,7 +461,7 @@ pub fn render(out: &mut String) {
     let name = "teseladb_sql_blocks_total";
     let _ = writeln!(
         out,
-        "# HELP {name} Blocks read as columns, and blocks ruled out by their zone maps."
+        "# HELP {name} Blocks read as columns, read as rows, and ruled out by their zone maps."
     );
     let _ = writeln!(out, "# TYPE {name} counter");
     for (kind, n) in reads() {
@@ -454,7 +470,7 @@ pub fn render(out: &mut String) {
     let name = "teseladb_sql_schema_mismatches_total";
     let _ = writeln!(out, "# HELP {name} Values that did not fit the type of their column.");
     let _ = writeln!(out, "# TYPE {name} counter");
-    for ((db, collection), n) in teseladb_wire::commands::sql::scan::schema_mismatches_by_table() {
+    for ((db, collection), n) in mismatches_by_table() {
         let (db, collection) = (escape(&db), escape(&collection));
         let _ = writeln!(out, "{name}{{db=\"{db}\",collection=\"{collection}\"}} {n}");
     }
@@ -607,6 +623,29 @@ mod tests {
         assert!(fragments_ended(FragmentResult::Error) >= error + 2);
     }
 
+    /// The contract: the labels `db` and `collection` follow the cardinality limit of the per-collection series, the
+    /// tables with the most values first.
+    #[test]
+    fn the_mismatches_name_at_most_the_limit_of_tables_the_most_first() {
+        use teseladb_wire::commands::sql::scan::count_mismatches;
+        let most = crate::archive_metrics::MOST_COLLECTIONS;
+        for i in 0..most + 50 {
+            count_mismatches("cap", &format!("t{i}"), 1);
+        }
+        count_mismatches("cap", "most", 1_000_000);
+        let mut out = String::new();
+        render(&mut out);
+        let lines: Vec<&str> = out
+            .lines()
+            .filter(|l| l.starts_with("teseladb_sql_schema_mismatches_total{"))
+            .collect();
+        assert!(lines.len() <= most, "{} tables named", lines.len());
+        assert!(
+            lines.iter().any(|l| l.contains("collection=\"most\"")),
+            "the table with the most values is named: {lines:?}"
+        );
+    }
+
     #[test]
     fn the_metrics_name_every_counter_of_the_contract_and_no_statement_text() {
         finished(Port::Wire, true);
@@ -639,6 +678,10 @@ mod tests {
             "# TYPE teseladb_sql_connections_total counter",
         ] {
             assert!(out.lines().any(|l| l == name), "{name} in {out}");
+        }
+        for kind in ["columns", "rows", "pruned"] {
+            let name = format!("teseladb_sql_blocks_total{{kind=\"{kind}\"}} ");
+            assert!(out.lines().any(|l| l.starts_with(&name)), "{name} in {out}");
         }
         assert!(
             out.contains("teseladb_sql_statements_total{port=\"wire\",result=\"error\"}"),

@@ -242,13 +242,16 @@ impl TableRead for Snapshot {
     }
 }
 
-/// Column blocks the node's statements took whole.
+/// Column blocks the node's statements took whole (`teseladb_sql_blocks_total{kind="columns"}`).
 static COLUMN_BLOCKS: AtomicU64 = AtomicU64::new(0);
+/// Column blocks the node's statements read as their documents because a block lacked a column of the statement
+/// (`teseladb_sql_blocks_total{kind="rows"}`).
+static ROW_BLOCKS: AtomicU64 = AtomicU64::new(0);
 /// Documents the node's statements decoded against a schema.
 static DOCUMENTS_DECODED: AtomicU64 = AtomicU64::new(0);
 /// Values of the node's statements that did not fit their column (`teseladb_sql_schema_mismatches_total`).
 static MISMATCHES: AtomicU64 = AtomicU64::new(0);
-/// Blocks the node's statements ruled out by their zone maps (`teseladb_sql_blocks_pruned_total`).
+/// Blocks the node's statements ruled out by their zone maps (`teseladb_sql_blocks_total{kind="pruned"}`).
 static BLOCKS_PRUNED: AtomicU64 = AtomicU64::new(0);
 
 /// Blocks the node's statements ruled out by their zone maps, since it started.
@@ -259,6 +262,11 @@ pub fn blocks_pruned_total() -> u64 {
 /// Column blocks the node's statements took whole as arrays, since it started.
 pub fn column_blocks_total() -> u64 {
     COLUMN_BLOCKS.load(Ordering::Relaxed)
+}
+
+/// Column blocks the node's statements read again as their documents, since it started.
+pub fn row_blocks_total() -> u64 {
+    ROW_BLOCKS.load(Ordering::Relaxed)
 }
 
 /// Documents the node's statements decoded against a schema, since it started.
@@ -280,6 +288,18 @@ static MISMATCHES_BY_TABLE: Mutex<BTreeMap<(String, String), u64>> = Mutex::new(
 /// collection}`).
 pub fn schema_mismatches_by_table() -> BTreeMap<(String, String), u64> {
     MISMATCHES_BY_TABLE.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+/// Counts `n` values that did not fit their column, read from collection `collection` of `database` (empty names
+/// when the reader does not know its table): every reader of a statement's documents counts its decoder's here, the
+/// command's scans and the leaf fragments and pieces a node reads for any coordinator.
+pub fn count_mismatches(database: &str, collection: &str, n: u64) {
+    if n == 0 {
+        return;
+    }
+    MISMATCHES.fetch_add(n, Ordering::Relaxed);
+    let mut by_table = MISMATCHES_BY_TABLE.lock().unwrap_or_else(PoisonError::into_inner);
+    *by_table.entry((database.to_owned(), collection.to_owned())).or_default() += n;
 }
 
 /// Counts `n` more in `cell` and in the node's `total`.
@@ -310,7 +330,7 @@ fn may_match(filter: Option<&StoredFilter>, zones: &dyn Zones, stats: &ScanStats
 }
 
 impl ScanStats {
-    /// Blocks ruled out by their zone maps (`EXPLAIN ANALYZE`, `teseladb_sql_blocks_pruned_total`).
+    /// Blocks ruled out by their zone maps (`EXPLAIN ANALYZE`, `teseladb_sql_blocks_total{kind="pruned"}`).
     pub fn blocks_pruned(&self) -> u64 {
         self.pruned.get()
     }
@@ -355,6 +375,9 @@ pub struct TableScan {
     stats: Rc<ScanStats>,
     /// The database and the collection it reads, which its mismatches are counted by.
     table: Option<(String, String)>,
+    /// The decoder's mismatches already counted: the decoder counts those of each pushed row and of each finished
+    /// batch, and keeps the sum.
+    counted: u64,
 }
 
 impl fmt::Debug for TableScan {
@@ -407,6 +430,7 @@ impl TableScan {
             concern,
             stats: Rc::default(),
             table: None,
+            counted: 0,
         })
     }
 
@@ -493,6 +517,7 @@ impl TableScan {
 
     /// Reads `[from, upto)`, a block whose columns lack a field of the statement, as its documents.
     fn again(&mut self, from: &[u8], upto: &[u8], docs: usize) -> Result<usize, SqlError> {
+        ROW_BLOCKS.fetch_add(1, Ordering::Relaxed);
         let mut fault = None;
         let mut start = from.to_vec();
         let mut bytes = 0;
@@ -540,15 +565,14 @@ impl TableScan {
         if self.decoder.rows() == 0 {
             return Ok(None);
         }
-        let before = self.decoder.mismatches();
         let batch = self.decoder.finish().map_err(|e| SqlError::Execution(e.to_string()))?;
-        let mismatched = self.decoder.mismatches() - before;
-        count(&self.stats.mismatches, &MISMATCHES, mismatched);
-        if mismatched > 0 {
-            let mut by_table = MISMATCHES_BY_TABLE.lock().unwrap_or_else(PoisonError::into_inner);
-            let table = self.table.clone().unwrap_or_default();
-            *by_table.entry(table).or_default() += mismatched;
-        }
+        // The values of the rows and blocks pushed since the last batch, and those `finish` found.
+        let mismatched = self.decoder.mismatches() - self.counted;
+        self.counted = self.decoder.mismatches();
+        self.stats.mismatches.set(self.stats.mismatches.get() + mismatched);
+        let (database, collection) =
+            self.table.as_ref().map_or(("", ""), |(d, c)| (d.as_str(), c.as_str()));
+        count_mismatches(database, collection, mismatched);
         let batch = RecordBatch::try_new(Rc::clone(&self.schema), batch.columns().to_vec())?;
         let batch = match self.left {
             Some(left) if batch.num_rows() > left => batch.slice(0, left),
