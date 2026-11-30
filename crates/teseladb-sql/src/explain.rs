@@ -8,39 +8,30 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use teseladb_bson::{Document, Value};
+/// What one operator did, in one fragment or partition or summed over all of them: what the driver counts.
+pub use teseladb_sqlexec::driver::OperatorStats as OperatorCounters;
+use teseladb_sqlexec::driver::PlanStats;
+use teseladb_sqlexec::physical_planner::PhysicalPlan;
 use teseladb_sqlexec::stage::{Exchange, ExchangeKind, Stage, StageId, StageKind, StagedPlan};
 use teseladb_sqlplan::expr::LogicalPlan;
 
-/// What one operator did, in one fragment or partition or summed over all of them.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct OperatorCounters {
-    /// Rows it gave.
-    pub rows: u64,
-    /// Batches it gave.
-    pub batches: u64,
-    /// Times it was stepped.
-    pub steps: u64,
-    /// Microseconds it ran.
-    pub time_micros: u64,
-    /// Bytes it spilled to disk.
-    pub spilled_bytes: u64,
-    /// Blocks its scan ruled out by their zone maps.
-    pub blocks_pruned: u64,
+/// The stages of `plan` run whole on one shard: one stage at the coordinator with every operator of the plan, each
+/// after those of its inputs ([`PhysicalPlan::operators`]).
+pub fn local_stages(plan: &PhysicalPlan) -> StagedPlan {
+    let operators = plan.operators().into_iter().cloned().collect();
+    StagedPlan {
+        stages: vec![Stage { id: 0, kind: StageKind::Coordinator, operators }],
+        exchanges: Vec::new(),
+    }
 }
 
-impl OperatorCounters {
-    /// The sum of `self` and `other`.
-    #[must_use]
-    pub fn plus(&self, other: &Self) -> Self {
-        Self {
-            rows: self.rows + other.rows,
-            batches: self.batches + other.batches,
-            steps: self.steps + other.steps,
-            time_micros: self.time_micros + other.time_micros,
-            spilled_bytes: self.spilled_bytes + other.spilled_bytes,
-            blocks_pruned: self.blocks_pruned + other.blocks_pruned,
-        }
+/// The counters of a plan run whole on one shard ([`local_stages`]) from what its operators did.
+pub fn local_counters(stats: &PlanStats) -> AnalyzeCounters {
+    let mut counters = AnalyzeCounters::default();
+    for (operator, done) in stats.all().iter().enumerate() {
+        counters.record(0, operator, done);
     }
+    counters
 }
 
 /// The counters of `EXPLAIN ANALYZE`, by stage and by the number of the operator in its stage.

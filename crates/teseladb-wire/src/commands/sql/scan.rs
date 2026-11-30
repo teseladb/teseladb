@@ -248,6 +248,13 @@ static COLUMN_BLOCKS: AtomicU64 = AtomicU64::new(0);
 static DOCUMENTS_DECODED: AtomicU64 = AtomicU64::new(0);
 /// Values of the node's statements that did not fit their column (`teseladb_sql_schema_mismatches_total`).
 static MISMATCHES: AtomicU64 = AtomicU64::new(0);
+/// Blocks the node's statements ruled out by their zone maps (`teseladb_sql_blocks_pruned_total`).
+static BLOCKS_PRUNED: AtomicU64 = AtomicU64::new(0);
+
+/// Blocks the node's statements ruled out by their zone maps, since it started.
+pub fn blocks_pruned_total() -> u64 {
+    BLOCKS_PRUNED.load(Ordering::Relaxed)
+}
 
 /// Column blocks the node's statements took whole as arrays, since it started.
 pub fn column_blocks_total() -> u64 {
@@ -280,9 +287,24 @@ pub struct ScanStats {
     again: Cell<u64>,
     examined: Cell<u64>,
     mismatches: Cell<u64>,
+    pruned: Cell<u64>,
+}
+
+/// Whether a block with zone maps `zones` may hold a row of `filter`; one that may not is counted as ruled out.
+fn may_match(filter: Option<&StoredFilter>, zones: &dyn Zones, stats: &ScanStats) -> bool {
+    let may = filter.is_none_or(|f| f.block_may_match(zones));
+    if !may {
+        count(&stats.pruned, &BLOCKS_PRUNED, 1);
+    }
+    may
 }
 
 impl ScanStats {
+    /// Blocks ruled out by their zone maps (`EXPLAIN ANALYZE`, `teseladb_sql_blocks_pruned_total`).
+    pub fn blocks_pruned(&self) -> u64 {
+        self.pruned.get()
+    }
+
     /// Documents decoded against the schema.
     pub fn documents_decoded(&self) -> u64 {
         self.decoded.get()
@@ -390,7 +412,7 @@ impl TableScan {
                 Some(f) => f.keep(batch, &mut fault),
                 None => all_of(batch.len()),
             };
-            let block = |z: &dyn Zones| filter.is_none_or(|f| f.block_may_match(z));
+            let block = |z: &dyn Zones| may_match(filter, z, &self.stats);
             let ask = ReadAsk {
                 span: (&start, &end),
                 examine,
@@ -461,7 +483,7 @@ impl TableScan {
                     Some(f) => f.keep(batch, &mut fault),
                     None => all_of(batch.len()),
                 };
-                let block = |z: &dyn Zones| filter.is_none_or(|f| f.block_may_match(z));
+                let block = |z: &dyn Zones| may_match(filter, z, &self.stats);
                 let ask = ReadAsk {
                     span: (&start, upto),
                     examine: docs.max(1),
@@ -545,6 +567,10 @@ impl Operator for TableScan {
 
     fn name(&self) -> &'static str {
         "TableScan"
+    }
+
+    fn blocks_pruned(&self) -> u64 {
+        self.stats.blocks_pruned()
     }
 }
 

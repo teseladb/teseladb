@@ -229,7 +229,10 @@ pub fn drive(
             let start = Instant::now();
             let advanced = stepper
                 .advance(&mut root, &env, &mut budget, &mut |request| store.execute(request));
-            metrics::step(operator, start.elapsed(), options.budget);
+            let took = start.elapsed();
+            metrics::step(operator, took, options.budget);
+            // The time of the step goes to its operator when `EXPLAIN ANALYZE` counts them.
+            stepper.charge(&root, u64::try_from(took.as_micros()).unwrap_or(u64::MAX));
             match advanced {
                 Err(e) => return Ok(Err(e)),
                 Ok(Advance::Batch(batch)) => out.push(batch),
