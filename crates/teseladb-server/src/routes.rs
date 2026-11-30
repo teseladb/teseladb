@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use teseladb_meta::group0::RangeDesc;
+use teseladb_meta::group0::{RangeDesc, ReplicaRole};
 use teseladb_router::table::{RouteEntry, RouteTable};
 use teseladb_types::{GroupId, NodeId};
 use teseladb_wire::commands::write_block::WriteGate;
@@ -38,6 +38,9 @@ pub struct SharedRoutes {
     tags: Published<NodeTags>,
     /// The nodes Group 0 holds as non-voting and not removed (025 FR-080).
     non_voting: Published<Vec<NodeId>>,
+    /// The learner replicas of each range that has one, which the table of the drivers leaves out: the leaf
+    /// fragments of a statement read those of the non-voting nodes (025 FR-081).
+    learners: Published<BTreeMap<GroupId, Vec<NodeId>>>,
     /// Which cores of the node hold each range: a range on its way to another core is sent to
     /// the core that holds it (007 FR-011).
     hosting: Hosting,
@@ -122,6 +125,13 @@ impl SharedRoutes {
         let mut t = RouteTable::default();
         t.refresh_ranges(ranges.iter());
         replace(&self.table, Arc::new(t));
+        replace(&self.learners, Arc::new(learners_of(ranges)));
+    }
+
+    /// The nodes with a learner replica of range `g` (025 FR-081): a non-voting node's permanent one, or a node's
+    /// on its way to vote.
+    pub fn learners(&self, g: GroupId) -> Vec<NodeId> {
+        read(&self.learners).get(&g).cloned().unwrap_or_default()
     }
 
     /// The range that holds `key` and the core of this node that holds it, from the table and
@@ -384,6 +394,22 @@ impl SharedRoutes {
     pub fn entries(&self) -> Vec<RouteEntry> {
         self.table().entries().cloned().map(|e| self.local(e)).collect()
     }
+}
+
+/// The learner replicas of each of `ranges` that has one (025 FR-081).
+fn learners_of(ranges: &[RangeDesc]) -> BTreeMap<GroupId, Vec<NodeId>> {
+    ranges
+        .iter()
+        .filter_map(|d| {
+            let learners: Vec<NodeId> = d
+                .replicas
+                .iter()
+                .filter(|(_, role)| *role == ReplicaRole::Learner)
+                .map(|(node, _)| *node)
+                .collect();
+            (!learners.is_empty()).then_some((d.group, learners))
+        })
+        .collect()
 }
 
 /// The span a count routed by `entry` carries when `spanned` ([`SharedRoutes::spanned_counts`]):

@@ -152,6 +152,42 @@ pub fn batch_rows(params: &SqlParams, dedicated: bool) -> usize {
     usize::try_from(params.batch_rows).ok().filter(|&r| r > 0).unwrap_or(default)
 }
 
+/// The shares of the SQL's scheduling group on a node dedicated to reads (FR-082, `contracts/operator-api.md`): those of
+/// the engine's main group, so the fragments meet no competition on any reactor.
+pub const DEDICATED_SHARES: f32 = 1000.0;
+
+/// The shares the SQL's scheduling group is made with (FR-028, FR-082): `sqlShares`, or [`DEDICATED_SHARES`] on a node
+/// dedicated to reads, where no transaction runs to give the cores back to.
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a share is a small number of the parameter's range"
+)]
+pub fn group_shares(params: &SqlParams, dedicated: bool) -> f32 {
+    if dedicated { DEDICATED_SHARES } else { params.shares as f32 }
+}
+
+/// Gives the SQL's scheduling group, when a statement already made it, the share `params` ask for on this node
+/// ([`group_shares`]): what `setParameter sqlShares` does (FR-028, FR-084). The change goes on in the background; a
+/// thread that is not the engine's (a command-line tool, a unit test) has no group to change.
+pub fn apply_shares(params: &SqlParams) {
+    if !teseladb_io::engine::wait::in_engine_thread() {
+        return;
+    }
+    let shares = group_shares(params, dedicated());
+    teseladb::engine::core::reactor::internal_misc::run_in_background(group::set_shares(shares));
+}
+
+/// The rows of the batches of a leaf fragment on this node (FR-029, FR-082): on a node dedicated to reads its own,
+/// from `own` (`sqlBatchRows` of this node, or 8,192); elsewhere the `asked` rows of the coordinator.
+#[must_use]
+pub fn leaf_batch_rows(asked: u32, own: &SqlParams, dedicated: bool) -> usize {
+    if dedicated {
+        return batch_rows(own, true);
+    }
+    usize::try_from(asked).unwrap_or(usize::MAX).max(1)
+}
+
 /// The environment of a statement on a reactor: its instant, its seed, its memory account, and the batch and operator
 /// limits of the node's parameters.
 #[must_use]

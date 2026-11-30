@@ -112,6 +112,17 @@ fn node() -> Option<NodeHandle> {
     NODE.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
+/// The parameters of the native SQL of the node whose fragments this process runs, as `setParameter` left them
+/// (FR-028, FR-084): the shares of its group, the budget of its steps, its batches. The defaults before it serves.
+pub fn live_params() -> SqlParams {
+    node().map_or_else(SqlParams::default, |handle| params_of(&handle))
+}
+
+/// The parameters of the native SQL of the node of `handle`.
+fn params_of(handle: &NodeHandle) -> SqlParams {
+    teseladb_wire::commands::lock(&handle.sessions).params.sql
+}
+
 /// The core of this node that holds the start of `frame`'s range, where the fragment runs.
 fn core_of(handle: &NodeHandle, frame: &SqlFragment) -> u32 {
     let core = if StageSpec::is_stage(&frame.spec) {
@@ -135,11 +146,8 @@ fn open(from: NodeId, frame: SqlFrame) {
     let Some(handle) = node() else { return };
     let core = core_of(&handle, &fragment);
     let stage = StageSpec::is_stage(&fragment.spec);
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "a share is a small number of the parameter's range"
-    )]
-    let shares = SqlParams::default().shares as f32;
+    // On a node dedicated to reads the fragments meet no competition on any reactor (FR-082).
+    let shares = driver::group_shares(&params_of(&handle), driver::dedicated());
     // A post fails only once the node's engine stopped: the coordinator then sees the node fall (007 liveness).
     let _ = wait::post(
         core,
@@ -193,7 +201,7 @@ fn run(handle: NodeHandle, coordinator: NodeId, frame: SqlFragment) {
     };
     let env =
         host.env.take().unwrap_or_else(|| StatementEnv::new(0, 0, MemoryAccount::new(usize::MAX)));
-    let units = StepOptions::of(&SqlParams::default()).units();
+    let units = StepOptions::of(&params_of(&host.handle)).units();
     loop {
         let mut out = Vec::new();
         let progress = run.step(&mut host, &env, units, &mut out);
@@ -425,6 +433,16 @@ impl NodeHost {
         self.handle.folds.is_some()
     }
 
+    /// The rows of the batches of the fragment `spec` here (FR-029, FR-082): on a node dedicated to reads, this node's
+    /// `sqlBatchRows` or 8,192; elsewhere the coordinator's.
+    fn batch_rows(&self, spec: &FragmentSpec) -> usize {
+        let dedicated = driver::dedicated();
+        if !dedicated {
+            return driver::leaf_batch_rows(spec.batch_rows, &SqlParams::default(), false);
+        }
+        driver::leaf_batch_rows(spec.batch_rows, &params_of(&self.handle), true)
+    }
+
     /// Whether `user` may `find` on `ns`, with this node's users and roles.
     fn authorize(&mut self, user: &UserName, ns: &Namespace) -> Result<()> {
         let roles =
@@ -469,7 +487,8 @@ impl FragmentHost for NodeHost {
             let user = UserName { user: frame.user.clone(), db: frame.auth_db.clone() };
             self.authorize(&user, &ns)?;
         }
-        let rows = usize::try_from(spec.batch_rows).unwrap_or(1);
+        // On a node dedicated to reads its own batch rows (lane L, T200); elsewhere the coordinator's.
+        let rows = self.batch_rows(spec);
         let (functions, config, env) = statement_tools(spec, rows)?;
         self.functions = functions;
         self.config = config;
@@ -539,7 +558,7 @@ impl FragmentHost for NodeHost {
             schema: read_schema(spec)?,
             next: Some(piece.start.clone()),
             end: piece.end.clone(),
-            rows: usize::try_from(spec.batch_rows).unwrap_or(1).max(1),
+            rows: self.batch_rows(spec),
         };
         Ok(fragment_operators(spec, Node::leaf(Box::new(reader)), &self.functions, &self.config)?.0)
     }

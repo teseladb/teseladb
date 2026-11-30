@@ -50,6 +50,7 @@ mod cases {
             ),
             ("a_kill_and_a_deadline_end_a_statement_between_two_steps", kill_and_deadline),
             ("a_step_longer_than_its_budget_counts_over_budget", over_budget),
+            ("set_parameter_sql_shares_reaches_the_group_already_made", shares_change),
         ];
         for (name, case) in cases {
             let at = Instant::now();
@@ -329,6 +330,30 @@ mod cases {
         assert_eq!(long.0, 3, "the three long steps of spin");
         assert!(long.1 >= 5, "every step counted: {}", long.1);
         assert_eq!(short, 0, "steps within their budget");
+    }
+
+    /// FR-028, FR-084: `setParameter sqlShares` gives the group a statement already made the new share on every shard
+    /// that knows it.
+    fn shares_change() {
+        let known = || {
+            let _ = group::get_or_create(SHARES).get().expect("the group");
+            group::shares()
+        };
+        assert_eq!(on_shard(0, known), Some(SHARES), "made with the share of its first statement");
+        on_shard(0, || driver::apply_shares(&SqlParams { shares: 250, ..SqlParams::default() }));
+        let end = Instant::now() + LIMIT;
+        for shard in 0..2 {
+            loop {
+                let now = on_shard(shard, known);
+                if now == Some(250.0) {
+                    break;
+                }
+                assert!(Instant::now() < end, "shard {shard} kept {now:?}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        // Back to the share the other cases were made with.
+        on_shard(0, || driver::apply_shares(&SqlParams { shares: 100, ..SqlParams::default() }));
     }
 
     fn group_goes_with_its_engine() {

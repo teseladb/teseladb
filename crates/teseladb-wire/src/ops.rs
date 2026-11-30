@@ -1222,6 +1222,10 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         self.inner.sql_status()
     }
 
+    fn sql_shares_changed(&mut self, params: &crate::commands::server_params::SqlParams) {
+        self.inner.sql_shares_changed(params);
+    }
+
     fn scan_columns(
         &mut self,
         span: (&[u8], &[u8]),

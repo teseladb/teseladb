@@ -758,10 +758,17 @@ pub fn set_parameter<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Docume
         let msg = "no option found to set, use help:true to see options ";
         return Err(CommandError::new(INVALID_OPTIONS, msg));
     };
+    let shares = changes.iter().any(|(name, _)| *name == SQL_SHARES);
     let mut g = lock(ctx.shared);
     let was = value_of(first, &g);
     for (name, change) in changes {
         apply(&mut g, name, change);
+    }
+    let sql = g.params.sql;
+    drop(g);
+    // The groups of the SQL made before the change take the new share (025 FR-028, FR-084).
+    if shares {
+        ctx.backend.sql_shares_changed(&sql);
     }
     Ok(Document::new().with("was", was).with("ok", 1.0))
 }

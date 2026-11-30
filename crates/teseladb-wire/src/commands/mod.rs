@@ -1034,6 +1034,10 @@ pub trait Backend {
     fn sql_status(&mut self) -> Option<Document> {
         None
     }
+    /// `setParameter sqlShares` changed the parameters of the native SQL to `params` (025 FR-028, FR-084): a node gives
+    /// the scheduling groups of the SQL it already made the new share. Nothing by default: a backend without a node has
+    /// no group.
+    fn sql_shares_changed(&mut self, _params: &server_params::SqlParams) {}
     /// What reads the tables of a statement of the native SQL from the thread the statement runs in (025 FR-030): a
     /// node gives a reader of its own, made for that thread, that reads the ranges' published views and their
     /// column blocks. `None` by default: the command reads the documents first, and the statement reads them.

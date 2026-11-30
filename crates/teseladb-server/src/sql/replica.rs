@@ -5,7 +5,9 @@
 
 use teseladb_keys::Hlc;
 use teseladb_range::closed_ts::{CLOSE_EVERY, CLOSED_LAG_MS, closing};
-use teseladb_router::read_pref::{Mode, ReadPreference, Replica, candidates};
+use teseladb_router::read_pref::{
+    Coordinator, Mode, ReadPreference, Replica, candidates, sql_leaf_placement,
+};
 use teseladb_router::table::RouteEntry;
 use teseladb_types::NodeId;
 
@@ -57,6 +59,90 @@ pub fn replica_node(
     candidates(pref, &replicas).into_iter().find(|n| !(secondary && e.leader_hint == Some(*n)))
 }
 
+/// Whether the fragments of a statement read replicas at a mark the leaders closed, and then whether a range's leader
+/// may serve the mark when the replica cannot (T074b), with its ranges on `nodes`: `preferred`, what the read
+/// preference asks, unless some range is on a learner of a non-voting node (025 FR-081). When every range is, the
+/// leaders never serve: a learner that has not closed the mark yet is asked again until it has or the statement's
+/// time ends, which is the wait of `afterClusterTime`. When only some are, the leaders serve their own ranges'
+/// fragments.
+#[must_use]
+pub fn replicas_read(
+    nodes: impl IntoIterator<Item = NodeId>,
+    non_voting: &[NodeId],
+    preferred: Option<bool>,
+) -> Option<bool> {
+    let (mut learners, mut others) = (false, false);
+    for node in nodes {
+        if non_voting.contains(&node) {
+            learners = true;
+        } else {
+            others = true;
+        }
+    }
+    match (learners, others) {
+        (false, _) => preferred,
+        (true, false) => Some(false),
+        (true, true) => Some(preferred.unwrap_or(true)),
+    }
+}
+
+/// What a statement's leaf fragments need to find a learner replica of a non-voting node (025 FR-081): the node it
+/// came to, the read it asks for and what the cluster has.
+#[derive(Clone, Debug)]
+pub struct LearnerAsk<'a> {
+    /// This node, whether it is non-voting, and its tags.
+    pub here: Coordinator<'a>,
+    /// The statement's read preference.
+    pub pref: Option<&'a ReadPreference>,
+    /// Its read concern is `linearizable`, which reads the leaders.
+    pub linearizable: bool,
+    /// The non-voting nodes of the cluster.
+    pub non_voting: &'a [NodeId],
+    /// Every node's tags.
+    pub tags: &'a NodeTags,
+}
+
+impl LearnerAsk<'_> {
+    /// Whether the statement reads learner replicas where it finds them: it came to a non-voting node or its
+    /// preference names tags, and it is not `linearizable`. Otherwise no range needs looking at.
+    #[must_use]
+    pub fn applies(&self) -> bool {
+        !self.linearizable
+            && (self.here.non_voting || self.pref.is_some_and(|p| !p.tag_sets.is_empty()))
+    }
+}
+
+/// The non-voting node whose learner replica of range `e` (its learners `learners`) a leaf fragment reads, at a
+/// mark the leaders closed (025 FR-081): the one [`sql_leaf_placement`] puts first, this node's own replica before
+/// the others; `None` when the statement does not read learners or the range has none on a node of the tags, and
+/// then the fragment goes where any fragment of its preference goes.
+#[must_use]
+pub fn learner_node(ask: &LearnerAsk<'_>, e: &RouteEntry, learners: &[NodeId]) -> Option<NodeId> {
+    if !ask.applies() || learners.is_empty() {
+        return None;
+    }
+    let me = ask.here.node;
+    let replica = |node: NodeId, leader: bool| Replica {
+        node,
+        leader,
+        latency_ms: u64::from(node != me),
+        tags: ask.tags.get(&node).cloned().unwrap_or_default(),
+    };
+    let replicas: Vec<Replica> = e
+        .voters
+        .iter()
+        .map(|n| replica(*n, e.leader_hint == Some(*n)))
+        .chain(learners.iter().map(|n| replica(*n, false)))
+        .collect();
+    let placed =
+        sql_leaf_placement(ask.pref, ask.linearizable, &ask.here, &replicas, ask.non_voting);
+    placed
+        .nodes
+        .first()
+        .copied()
+        .filter(|n| placed.at_closed_mark && learners.contains(n) && ask.non_voting.contains(n))
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod tests {
@@ -104,6 +190,88 @@ mod tests {
         assert_eq!(reads_replicas(Some(&pref(Mode::Secondary))), Some(false));
         assert_eq!(reads_replicas(Some(&pref(Mode::SecondaryPreferred))), Some(true));
         assert_eq!(reads_replicas(Some(&pref(Mode::Nearest))), Some(true));
+    }
+
+    fn analytics() -> Vec<(String, String)> {
+        vec![("workload".to_owned(), "analytics".to_owned())]
+    }
+
+    /// Nodes 1 to 3 vote; 4 and 5 are non-voting with `workload=analytics`.
+    fn cluster_tags() -> NodeTags {
+        let mut tags = NodeTags::new();
+        tags.insert(NodeId(4), analytics());
+        tags.insert(NodeId(5), analytics());
+        tags
+    }
+
+    const NON_VOTING: [NodeId; 2] = [NodeId(4), NodeId(5)];
+
+    /// 025 FR-081, T199.
+    #[test]
+    fn a_statement_at_a_non_voting_node_reads_its_own_learner_first() {
+        let tags = cluster_tags();
+        let mine = analytics();
+        let ask = |node: u64, non_voting: bool| LearnerAsk {
+            here: Coordinator { node: NodeId(node), non_voting, tags: &mine },
+            pref: None,
+            linearizable: false,
+            non_voting: &NON_VOTING,
+            tags: &tags,
+        };
+        let learners = [NodeId(4), NodeId(5)];
+        assert_eq!(learner_node(&ask(5, true), &entry(1), &learners), Some(NodeId(5)));
+        assert_eq!(learner_node(&ask(4, true), &entry(1), &learners), Some(NodeId(4)));
+        // A range without a learner on a non-voting node goes where any read goes.
+        assert_eq!(learner_node(&ask(4, true), &entry(1), &[]), None);
+        // A learner on its way to vote is no non-voting node's.
+        assert_eq!(learner_node(&ask(4, true), &entry(1), &[NodeId(3)]), None);
+        // A statement at a voting node without tags in its preference reads as before.
+        assert_eq!(learner_node(&ask(1, false), &entry(1), &learners), None);
+    }
+
+    /// 025 FR-081, T199.
+    #[test]
+    fn a_preference_with_tags_reads_the_learners_of_those_tags_and_linearizable_the_leaders() {
+        let tags = cluster_tags();
+        let none = Vec::new();
+        let tagged = ReadPreference {
+            mode: Mode::Nearest,
+            max_staleness_ms: None,
+            tag_sets: vec![Some(analytics())],
+        };
+        let ask = |linearizable: bool| LearnerAsk {
+            here: Coordinator { node: NodeId(1), non_voting: false, tags: &none },
+            pref: Some(&tagged),
+            linearizable,
+            non_voting: &NON_VOTING,
+            tags: &tags,
+        };
+        let picked = learner_node(&ask(false), &entry(1), &[NodeId(4), NodeId(5)]);
+        assert!(matches!(picked, Some(NodeId(4 | 5))), "{picked:?}");
+        assert!(ask(false).applies());
+        assert!(!ask(true).applies(), "linearizable reads the leaders");
+        assert_eq!(learner_node(&ask(true), &entry(1), &[NodeId(4)]), None);
+        // Tags no learner has: none.
+        let other = ReadPreference {
+            tag_sets: vec![Some(vec![("dc".to_owned(), "far".to_owned())])],
+            ..tagged.clone()
+        };
+        let ask = LearnerAsk { pref: Some(&other), ..ask(false) };
+        assert_eq!(learner_node(&ask, &entry(1), &[NodeId(4), NodeId(5)]), None);
+    }
+
+    /// 025 FR-081, T199.
+    #[test]
+    fn a_statement_wholly_on_learners_waits_for_them_and_one_partly_on_leaders_lets_those_serve() {
+        let learner = NodeId(4);
+        let voter = NodeId(1);
+        assert_eq!(replicas_read([voter, voter], &NON_VOTING, None), None, "on the leaders");
+        assert_eq!(replicas_read([voter], &NON_VOTING, Some(false)), Some(false), "secondary");
+        assert_eq!(replicas_read([learner, NodeId(5)], &NON_VOTING, None), Some(false));
+        assert_eq!(replicas_read([learner], &NON_VOTING, Some(true)), Some(false));
+        assert_eq!(replicas_read([learner, voter], &NON_VOTING, None), Some(true));
+        assert_eq!(replicas_read([learner, voter], &NON_VOTING, Some(false)), Some(false));
+        assert_eq!(replicas_read([], &NON_VOTING, Some(true)), Some(true));
     }
 
     #[test]

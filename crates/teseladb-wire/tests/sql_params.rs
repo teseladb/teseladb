@@ -52,6 +52,22 @@ fn every_sql_parameter_changes_at_runtime() {
     }
 }
 
+/// FR-028, FR-084: a change of `sqlShares` reaches the node, which gives it to the groups of the SQL it made; a change
+/// of another parameter does not.
+#[test]
+fn a_change_of_sql_shares_reaches_the_node() {
+    let mut m = Mem::new();
+    let r = m.run("admin", cmd(r#"{"setParameter":1,"sqlStepBudgetMicros":300}"#));
+    assert_eq!(field(&r, "ok"), &Value::Double(1.0), "{r:?}");
+    assert!(m.sql_shares.is_empty(), "another parameter");
+    let r = m.run("admin", cmd(r#"{"setParameter":1,"sqlShares":250}"#));
+    assert_eq!(field(&r, "ok"), &Value::Double(1.0), "{r:?}");
+    assert_eq!(m.sql_shares, vec![250]);
+    let refused = m.run("admin", cmd(r#"{"setParameter":1,"sqlShares":0}"#));
+    assert_ne!(field(&refused, "ok"), &Value::Double(1.0));
+    assert_eq!(m.sql_shares, vec![250], "a refused value reaches nothing");
+}
+
 #[test]
 fn a_sql_parameter_refuses_a_value_out_of_its_range() {
     let mut m = Mem::new();

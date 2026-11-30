@@ -27,7 +27,7 @@ use crate::rest_executor::NodeExecutor;
 
 /// Whether `request` asks `POST /v1/sql` for the Arrow stream.
 #[must_use]
-pub fn wants_arrow_stream(request: &Request) -> bool {
+pub fn wants_columnar_stream(request: &Request) -> bool {
     let path = request.target.split('?').next().unwrap_or_default();
     request.method == "POST"
         && path.strip_prefix(BASE) == Some("/sql")
