@@ -1382,6 +1382,70 @@ fn a_matching_scan_at_a_fixed_mark_gives_what_its_filter_accepts_of_that_mark_an
 }
 
 #[test]
+fn a_scan_of_pieces_at_a_fixed_mark_gives_what_the_matching_scan_at_that_mark_gives() {
+    // 025 FR-023, FR-052: a leaf fragment that takes column blocks reads them at the statement's mark too, under its
+    // dynamic filters; documents outside a column block go through the filter as the matching scan's do, and a mark
+    // above the closed one goes to the core.
+    let mut n = Node::new();
+    let key = |i: u8| vec![1, b'k', i];
+    n.host.views().ask_closed();
+    for i in 0..6u8 {
+        n.mutate(&key(i), Box::new(SetKey(key(i), Some(i))), MAJORITY);
+        n.settle();
+    }
+    let first = n.host.views().get(G).expect("the view").applied_mark();
+    n.mutate(&key(6), Box::new(SetKey(key(6), Some(6))), MAJORITY);
+    n.mutate(&key(2), Box::new(SetKey(key(2), Some(9))), MAJORITY);
+    n.settle();
+    let view = n.host.views().get(G).expect("the view");
+    let now = n.now;
+    let span: (&[u8], &[u8]) = (&[1, b'k'], &[1, b'l']);
+    let want: std::sync::Arc<[String]> = vec!["v".to_owned()].into();
+    let mut cache = ViewCache::default();
+    let matched = view
+        .scan_matching_at(
+            &mut cache,
+            span,
+            (100, 64),
+            first,
+            || now,
+            ReadConcern::Local,
+            |_| false,
+            (each(|v| v[0] % 2 == 0), &|_: &dyn Zones| true),
+        )
+        .expect("served at the first mark");
+    let mut pieces_at = |mark| {
+        view.scan_pieces_at(
+            &mut cache,
+            span,
+            (100, 64),
+            mark,
+            || now,
+            ReadConcern::Local,
+            |_| false,
+            (each(|v| v[0] % 2 == 0), &|_: &dyn Zones| true),
+            want.clone(),
+        )
+    };
+    let read = pieces_at(first).expect("served at the first mark");
+    assert_eq!(read.ts, first);
+    assert_eq!(read.examined, matched.examined);
+    let rows: Vec<Row> = read
+        .pieces
+        .into_iter()
+        .map(|p| match p {
+            Piece::Row(r) => r,
+            Piece::Columns(_) => panic!("no block of the memtable has columns"),
+            Piece::Passed(_) => panic!("the view gives the documents left out apart"),
+        })
+        .collect();
+    assert_eq!(rows, matched.rows);
+    let mut past = view.closed_mark();
+    past.logical += 1;
+    assert!(pieces_at(past).is_none(), "a mark above the view's closed mark goes to the core");
+}
+
+#[test]
 fn views_close_at_what_they_applied_and_read_no_clock_while_no_statement_asks_for_closed_marks() {
     // FR-084, MQL at rest: without a SQL statement the core publishes its views without reading the
     // last index of each range nor the clock; a view closes at what it applied. A statement's ask

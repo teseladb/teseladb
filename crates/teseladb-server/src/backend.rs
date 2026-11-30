@@ -2863,13 +2863,19 @@ impl Backend for ServerBackend {
         ),
         want: &Arc<[String]>,
     ) -> Result<Option<teseladb_wire::commands::sql::scan::Part>, CommandError> {
-        // The published views serve a read at the latest mark on the leaders, as `scan_matching`'s.
-        let outside = self.read_mark.is_none()
-            && self.read_pref.as_ref().is_none_or(|p| p.mode == Mode::Primary);
+        // The published views serve a read at the latest mark on the leaders, as `scan_matching`'s,
+        // and a SQL fragment's read at its statement's mark when they applied it: its column
+        // blocks come whole under its filter, past the blocks the filter's zone maps rule out (025
+        // FR-023, FR-052).
+        let at = self.view_mark();
+        let outside = at.is_some()
+            || (self.read_mark.is_none()
+                && self.read_pref.as_ref().is_none_or(|p| p.mode == Mode::Primary));
         if !outside || span.0 >= span.1 {
             return Ok(None);
         }
-        let read = self.scan_pieces_outside(span, examine, concern, filter, Arc::clone(want));
+        let ask = (concern, at);
+        let read = self.scan_pieces_outside(span, examine, ask, filter, Arc::clone(want));
         Ok(read.map(crate::sql::scan::part_of))
     }
 

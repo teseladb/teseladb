@@ -965,11 +965,51 @@ impl RangeView {
         (examine, blocks, begun): (usize, usize, &Begun),
         now: impl FnOnce() -> Nanos,
         concern: ReadConcern,
+        supply: impl FnMut(&BlockNeed) -> bool,
+        keep: (impl FnMut(&[&[u8]]) -> u64, &dyn Fn(&dyn Zones) -> bool),
+        want: Arc<[String]>,
+    ) -> Option<Pieces> {
+        let ts = self.applied_for((start, end), (examine, begun), now, concern)?;
+        self.pieces_versions(cache, (start, end), (examine, blocks), ts, supply, keep, want)
+    }
+
+    /// As [`RangeView::scan_pieces_begun`], at `at`, a mark the caller fixed (a SQL fragment's, 025 FR-023,
+    /// FR-052): the view serves it as [`RangeView::scan_matching_at`] does, and the data blocks it may give as the
+    /// columns `want` come whole even under a filter (`keep` with `block`): the blocks `block` rules out by their zone
+    /// maps are passed over, the others come as their columns, and the fragment applies its filter to their rows. The
+    /// documents of the other blocks go through `keep`. `None` when the read goes to the core.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scan_pieces_at(
+        &self,
+        cache: &mut ViewCache,
+        span: (&[u8], &[u8]),
+        (examine, blocks): (usize, usize),
+        at: Hlc,
+        now: impl FnOnce() -> Nanos,
+        concern: ReadConcern,
+        supply: impl FnMut(&BlockNeed) -> bool,
+        keep: (impl FnMut(&[&[u8]]) -> u64, &dyn Fn(&dyn Zones) -> bool),
+        want: Arc<[String]>,
+    ) -> Option<Pieces> {
+        if !self.serves_at(span, examine, at, now, concern) {
+            return None;
+        }
+        self.pieces_versions(cache, span, (examine, blocks), at, supply, keep, want)
+    }
+
+    /// The pieces of `[start, end)` at `ts`, the scan of [`RangeView::scan_pieces_begun`] and
+    /// [`RangeView::scan_pieces_at`] once they fixed the mark.
+    #[allow(clippy::too_many_arguments)]
+    fn pieces_versions(
+        &self,
+        cache: &mut ViewCache,
+        (start, end): (&[u8], &[u8]),
+        (examine, blocks): (usize, usize),
+        ts: Hlc,
         mut supply: impl FnMut(&BlockNeed) -> bool,
         (mut keep, block): (impl FnMut(&[&[u8]]) -> u64, &dyn Fn(&dyn Zones) -> bool),
         want: Arc<[String]>,
     ) -> Option<Pieces> {
-        let ts = self.applied_for((start, end), (examine, begun), now, concern)?;
         let view = self.lsm.view_cached(cache);
         let mut scan = view.scan(start, end, ts).with_columns(want);
         let mut out = Matched { ts, rows: Vec::new(), seen: Vec::new(), examined: 0, next: None };
