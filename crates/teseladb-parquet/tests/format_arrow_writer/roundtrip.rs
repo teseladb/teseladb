@@ -1610,8 +1610,10 @@ fn arrow_writer_test_type_compatibility() {
 
     // check compatibility for list types
 
-    let list_field_metadata =
-        HashMap::from_iter(vec![(PARQUET_FIELD_ID_META_KEY.to_string(), "1".to_string())]);
+    let list_field_metadata = HashMap::<String, String>::from_iter(vec![(
+        PARQUET_FIELD_ID_META_KEY.to_string(),
+        "1".to_string(),
+    )]);
     let list_field = Field::new_list_field(ArrowDataType::Int32, false);
 
     let values1 = Rc::new(Int32Array::from(vec![0, 1, 2, 3, 4]));
@@ -1790,12 +1792,12 @@ fn test_unsigned_roundtrip() {
 fn test_time_utc_roundtrip() -> Result<()> {
     let schema = Rc::new(Schema::new(vec![
         Field::new("time_millis", ArrowDataType::Time32(TimeUnit::Millisecond), true)
-            .with_metadata(HashMap::from_iter(vec![(
+            .with_metadata(HashMap::<String, String>::from_iter(vec![(
                 "adjusted_to_utc".to_string(),
                 String::new(),
             )])),
         Field::new("time_micros", ArrowDataType::Time64(TimeUnit::Microsecond), true)
-            .with_metadata(HashMap::from_iter(vec![(
+            .with_metadata(HashMap::<String, String>::from_iter(vec![(
                 "adjusted_to_utc".to_string(),
                 String::new(),
             )])),

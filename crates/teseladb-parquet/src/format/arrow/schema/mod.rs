@@ -1941,13 +1941,13 @@ mod tests {
             Field::new("date", DataType::Date32, true),
             Field::new("time_milli", DataType::Time32(TimeUnit::Millisecond), true),
             Field::new("time_milli_utc", DataType::Time32(TimeUnit::Millisecond), true)
-                .with_metadata(HashMap::from_iter(vec![(
+                .with_metadata(HashMap::<String, String>::from_iter(vec![(
                     "adjusted_to_utc".to_string(),
                     String::new(),
                 )])),
             Field::new("time_micro", DataType::Time64(TimeUnit::Microsecond), true),
             Field::new("time_micro_utc", DataType::Time64(TimeUnit::Microsecond), true)
-                .with_metadata(HashMap::from_iter(vec![(
+                .with_metadata(HashMap::<String, String>::from_iter(vec![(
                     "adjusted_to_utc".to_string(),
                     String::new(),
                 )])),
