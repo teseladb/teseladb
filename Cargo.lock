@@ -489,6 +489,7 @@ dependencies = [
  "teseladb-keys",
  "teseladb-meta",
  "teseladb-names",
+ "teseladb-parquet",
  "teseladb-range",
  "teseladb-sqlexec",
  "teseladb-sqlfn",

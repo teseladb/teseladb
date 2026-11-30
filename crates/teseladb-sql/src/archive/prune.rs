@@ -25,7 +25,7 @@ impl Bounds {
 }
 
 /// The order of two values when both are numbers, both texts, both dates, both identifiers or both booleans.
-fn order(a: &Value, b: &Value) -> Option<Ordering> {
+pub(crate) fn order(a: &Value, b: &Value) -> Option<Ordering> {
     let number = |v: &Value| match v {
         Value::Int32(n) => Some(f64::from(*n)),
         Value::Int64(n) => Some(*n as f64),

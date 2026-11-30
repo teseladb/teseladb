@@ -1,0 +1,639 @@
+//! The rows of the archived files a read takes (025 FR-064, FR-067), as an operator that asks its driver for byte
+//! ranges of the files ([`IoRequest::ArchiveRead`]).
+//!
+//! For each file of the read ([`FileRead`]): the footer and the page index; the row groups whose statistics may meet
+//! the scan's filter and whose keys meet the read's span; of those, the ones whose Bloom filter of `_id` or of the
+//! rule's field may hold a value the filter asks for by equality; inside them, the pages whose index may meet the
+//! filter; and of all that only the column chunks of the asked columns, `_key`, and `_doc` when an asked column is
+//! not in the file (a column the table gained after the file was written comes from its documents). The rows are
+//! then cut to the read's keys. Pruning never drops a row the filter could keep: the plan applies the filter again.
+
+use std::collections::VecDeque;
+use std::ops::Range;
+use std::rc::Rc;
+
+use teseladb_bson::{Document, Value};
+use teseladb_columns::array::{Array, ArrayRef, BinaryArray, BooleanArray, RecordBatch};
+use teseladb_columns::compute::filter_record_batch;
+use teseladb_columns::datatypes::{Schema, SchemaRef};
+use teseladb_parquet::bytes::Bytes;
+use teseladb_parquet::format::DecodeResult;
+use teseladb_parquet::format::arrow::ProjectionMask;
+use teseladb_parquet::format::arrow::arrow_reader::statistics::StatisticsConverter;
+use teseladb_parquet::format::arrow::arrow_reader::{
+    ArrowReaderMetadata, ArrowReaderOptions, RowSelection, RowSelector,
+};
+use teseladb_parquet::format::arrow::push_decoder::{
+    ParquetPushDecoder, ParquetPushDecoderBuilder,
+};
+use teseladb_parquet::format::basic::Type as PhysicalType;
+use teseladb_parquet::format::bloom_filter::Sbbf;
+use teseladb_parquet::format::file::metadata::{
+    PageIndexPolicy, ParquetMetaData, ParquetMetaDataPushDecoder,
+};
+use teseladb_sqlexec::budget::Budget;
+use teseladb_sqlexec::error;
+use teseladb_sqlexec::operator::{Inputs, IoRequest, IoResult, Operator, StatementEnv, Step};
+
+use super::FileRead;
+use super::file::{KEY_COLUMN, value_at};
+use super::prune::{Bounds, prune};
+use crate::schema::DOC_COLUMN;
+use crate::source::BatchDecoder;
+
+/// What the pruning of a scan of the archive left out and read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ArchiveScanStats {
+    /// Files opened.
+    pub files: usize,
+    /// Row groups read.
+    pub row_groups_read: usize,
+    /// Row groups left out by their statistics or their keys.
+    pub row_groups_pruned: usize,
+    /// Row groups left out by a Bloom filter.
+    pub row_groups_bloom: usize,
+    /// Pages left out by the page index, summed over the columns of the filter.
+    pub pages_pruned: usize,
+    /// Bytes asked for.
+    pub bytes_read: u64,
+}
+
+/// Where the scan is.
+#[derive(Debug)]
+enum Phase {
+    /// The next file.
+    Next,
+    /// The footer and the page index of the current file.
+    Footer(Box<ParquetMetaDataPushDecoder>),
+    /// The Bloom filters of the current file's row groups, then its rows.
+    Bloom { metadata: Rc<ParquetMetaData>, groups: Vec<usize>, checks: VecDeque<BloomCheck> },
+    /// The rows of the current file.
+    Rows(Box<ParquetPushDecoder>),
+    /// No more rows.
+    Done,
+}
+
+/// A value a row group must be able to hold, by the Bloom filter of a column.
+#[derive(Debug, Clone)]
+struct BloomCheck {
+    group: usize,
+    range: Range<u64>,
+    value: Vec<u8>,
+}
+
+/// Ranges of a file and their bytes, as a decoder takes them.
+type Fetched = (Vec<Range<u64>>, Vec<Bytes>);
+
+/// The ranges a decoder asked for, fetched one request at a time.
+#[derive(Debug, Default)]
+struct Fetch {
+    wanted: Vec<Range<u64>>,
+    got: Vec<Bytes>,
+}
+
+/// The operator that reads the archived files of a read.
+#[derive(Debug)]
+pub struct ArchiveScan {
+    output: SchemaRef,
+    prefilter: Option<Document>,
+    files: VecDeque<FileRead>,
+    current: Option<FileRead>,
+    phase: Phase,
+    fetch: Fetch,
+    /// Columns of the output the current file does not have as the table does: they come from `_doc`.
+    from_docs: Vec<usize>,
+    stats: ArchiveScanStats,
+}
+
+impl ArchiveScan {
+    /// A scan of `files` of a table with `table` (`_id` first, `_doc` last) for the columns `projection` (indexes
+    /// into it; none is all), which may skip what `prefilter` (the scan's filter on the documents) rules out.
+    pub fn new(
+        files: Vec<FileRead>,
+        table: SchemaRef,
+        projection: Option<&[usize]>,
+        prefilter: Option<Document>,
+    ) -> Self {
+        let output = match projection {
+            Some(indexes) => Rc::new(Schema::new(
+                indexes.iter().map(|&i| table.field(i).clone()).collect::<Vec<_>>(),
+            )),
+            None => table,
+        };
+        Self {
+            output,
+            prefilter,
+            files: files.into(),
+            current: None,
+            phase: Phase::Next,
+            fetch: Fetch::default(),
+            from_docs: Vec::new(),
+            stats: ArchiveScanStats::default(),
+        }
+    }
+
+    /// What the scan left out and read so far.
+    pub fn stats(&self) -> ArchiveScanStats {
+        self.stats
+    }
+
+    fn file(&self) -> Result<&FileRead, teseladb_sqlplan::common::SqlError> {
+        self.current.as_ref().ok_or_else(|| error::internal("an archive scan without its file"))
+    }
+
+    /// The next request of the ranges of `wanted`, or `None` once every range came.
+    fn next_request(&mut self, wanted: Vec<Range<u64>>) -> Option<IoRequest> {
+        if self.fetch.wanted.is_empty() {
+            self.fetch = Fetch { wanted, got: Vec::new() };
+        }
+        let range = self.fetch.wanted.get(self.fetch.got.len())?.clone();
+        let file = Rc::from(self.current.as_ref()?.object.as_str());
+        self.stats.bytes_read += range.end - range.start;
+        Some(IoRequest::ArchiveRead {
+            file,
+            offset: range.start,
+            len: u32::try_from(range.end - range.start).unwrap_or(u32::MAX),
+        })
+    }
+
+    /// Takes the answer to the last request; the ranges and their bytes once all came.
+    fn answer(
+        &mut self,
+        input: &mut Inputs,
+    ) -> Result<Option<Fetched>, teseladb_sqlplan::common::SqlError> {
+        let Some(result) = input.take_io() else { return Ok(None) };
+        match result {
+            IoResult::Bytes(bytes) => self.fetch.got.push(Bytes::from(bytes)),
+            IoResult::Failed { message, .. } => return Err(error::retryable(message)),
+            other => return Err(error::internal(format!("an archive read gave {other:?}"))),
+        }
+        if self.fetch.got.len() < self.fetch.wanted.len() {
+            return Ok(None);
+        }
+        let fetch = std::mem::take(&mut self.fetch);
+        Ok(Some((fetch.wanted, fetch.got)))
+    }
+
+    /// Plans the rows of a file once its footer is read: the row groups, the Bloom checks and the columns.
+    fn plan(
+        &mut self,
+        metadata: ParquetMetaData,
+    ) -> Result<Phase, teseladb_sqlplan::common::SqlError> {
+        let metadata = Rc::new(metadata);
+        let file = self.file()?.clone();
+        let reader = ArrowReaderMetadata::try_new(Rc::clone(&metadata), ArrowReaderOptions::new())
+            .map_err(corrupt)?;
+        let schema = Rc::clone(reader.schema());
+        let mut groups = Vec::new();
+        for group in 0..metadata.num_row_groups() {
+            let keys = group_bounds(&metadata, &schema, group, &[KEY_COLUMN])?;
+            let fields = filter_fields(self.prefilter.as_ref());
+            let fields: Vec<&str> = fields.iter().map(String::as_str).collect();
+            let bounds = group_bounds(&metadata, &schema, group, &fields)?;
+            let keys_meet = key_bounds_meet(&keys, &file.keys);
+            let filter_meets = self.prefilter.as_ref().is_none_or(|f| prune(f, &bounds));
+            if keys_meet && filter_meets {
+                groups.push(group);
+            } else {
+                self.stats.row_groups_pruned += 1;
+            }
+        }
+        let checks = bloom_checks(&metadata, &schema, &groups, self.prefilter.as_ref());
+        Ok(Phase::Bloom { metadata, groups, checks: checks.into() })
+    }
+
+    /// The decoder of the rows of the row groups left after the Bloom filters.
+    fn rows(
+        &mut self,
+        metadata: Rc<ParquetMetaData>,
+        groups: Vec<usize>,
+    ) -> Result<Phase, teseladb_sqlplan::common::SqlError> {
+        self.stats.row_groups_read += groups.len();
+        if groups.is_empty() {
+            return Ok(Phase::Next);
+        }
+        let reader = ArrowReaderMetadata::try_new(Rc::clone(&metadata), ArrowReaderOptions::new())
+            .map_err(corrupt)?;
+        let schema = Rc::clone(reader.schema());
+        // The output's columns the file has as the table does; the rest come from the documents.
+        self.from_docs.clear();
+        let mut roots = Vec::new();
+        for (index, field) in self.output.fields().iter().enumerate() {
+            match schema.index_of(field.name()) {
+                Ok(at) if schema.field(at).data_type() == field.data_type() => roots.push(at),
+                _ => self.from_docs.push(index),
+            }
+        }
+        for name in [KEY_COLUMN, DOC_COLUMN] {
+            let wanted = name == KEY_COLUMN || !self.from_docs.is_empty();
+            if let (true, Ok(at)) = (wanted, schema.index_of(name)) {
+                roots.push(at);
+            }
+        }
+        roots.sort_unstable();
+        roots.dedup();
+        let mask = ProjectionMask::roots(metadata.file_metadata().schema_descr(), roots);
+        let mut builder = ParquetPushDecoderBuilder::new_with_metadata(reader)
+            .with_row_groups(groups.clone())
+            .with_projection(mask);
+        if let Some(selection) = self.page_selection(&metadata, &schema, &groups)? {
+            builder = builder.with_row_selection(selection);
+        }
+        Ok(Phase::Rows(Box::new(builder.build().map_err(corrupt)?)))
+    }
+
+    /// The rows of `groups` whose pages may meet a filter that is a conjunction of conditions on fields; `None`
+    /// keeps every row.
+    fn page_selection(
+        &mut self,
+        metadata: &ParquetMetaData,
+        schema: &Schema,
+        groups: &[usize],
+    ) -> Result<Option<RowSelection>, teseladb_sqlplan::common::SqlError> {
+        let Some(conditions) = self.prefilter.as_ref().and_then(per_field) else { return Ok(None) };
+        let Some(page_index) = metadata.page_index() else { return Ok(None) };
+        let mut selection: Option<RowSelection> = None;
+        for (field, condition) in conditions {
+            let Ok(converter) = StatisticsConverter::try_new(
+                &field,
+                schema,
+                metadata.file_metadata().schema_descr(),
+            ) else {
+                continue;
+            };
+            let mut selectors = Vec::new();
+            for &group in groups {
+                let mins =
+                    converter.data_page_mins(page_index.as_ref(), [&group]).map_err(corrupt)?;
+                let maxes =
+                    converter.data_page_maxes(page_index.as_ref(), [&group]).map_err(corrupt)?;
+                let counts = converter
+                    .data_page_row_counts(page_index.as_ref(), metadata.row_groups(), [&group])
+                    .map_err(corrupt)?;
+                let rows = metadata.row_group(group).num_rows() as usize;
+                let Some(counts) = counts.filter(|c| c.len() == mins.len()) else {
+                    selectors.push(RowSelector::select(rows));
+                    continue;
+                };
+                for page in 0..mins.len() {
+                    let count = counts.value(page) as usize;
+                    let bounds = Bounds {
+                        min: bound_doc(&field, value_at(mins.as_ref(), page)),
+                        max: bound_doc(&field, value_at(maxes.as_ref(), page)),
+                    };
+                    if prune(&condition, &bounds) {
+                        selectors.push(RowSelector::select(count));
+                    } else {
+                        self.stats.pages_pruned += 1;
+                        selectors.push(RowSelector::skip(count));
+                    }
+                }
+            }
+            let this = RowSelection::from(selectors);
+            selection = Some(match selection {
+                Some(before) => before.intersection(&this),
+                None => this,
+            });
+        }
+        Ok(selection)
+    }
+
+    /// The output batch of a batch of the file: the asked columns, those the file lacks from the documents, and only
+    /// the rows of the read's keys.
+    fn output_of(
+        &self,
+        batch: &RecordBatch,
+    ) -> Result<Option<RecordBatch>, teseladb_sqlplan::common::SqlError> {
+        let keys = self.file()?.keys.clone();
+        let key_column = batch
+            .column_by_name(KEY_COLUMN)
+            .and_then(|c| c.as_any().downcast_ref::<BinaryArray>())
+            .ok_or_else(|| {
+                error::data_corruption("an archive file without the keys of its rows")
+            })?;
+        let inside: BooleanArray = key_column
+            .iter()
+            .map(|key| {
+                key.map(|key| {
+                    key >= keys.0.as_slice() && (keys.1.is_empty() || key < keys.1.as_slice())
+                })
+            })
+            .collect();
+        let decoded = match self.from_docs.is_empty() {
+            true => None,
+            false => {
+                let docs = batch
+                    .column_by_name(DOC_COLUMN)
+                    .and_then(|c| c.as_any().downcast_ref::<BinaryArray>())
+                    .ok_or_else(|| {
+                        error::data_corruption("an archive file without its documents")
+                    })?;
+                let mut decoder = BatchDecoder::new(Rc::clone(&self.output), Some(&self.from_docs));
+                for doc in docs.iter() {
+                    let doc =
+                        doc.ok_or_else(|| error::data_corruption("a row without its document"))?;
+                    decoder.push_row(doc).map_err(|e| error::data_corruption(e.to_string()))?;
+                }
+                Some(decoder.finish().map_err(|e| error::internal(e.to_string()))?)
+            }
+        };
+        let mut columns: Vec<ArrayRef> = Vec::with_capacity(self.output.fields().len());
+        for (index, field) in self.output.fields().iter().enumerate() {
+            let column = match self.from_docs.iter().position(|&i| i == index) {
+                Some(at) => decoded.as_ref().map(|d| Rc::clone(d.column(at))),
+                None => batch.column_by_name(field.name()).cloned(),
+            };
+            columns.push(column.ok_or_else(|| error::internal("a column of the archive scan"))?);
+        }
+        let options = teseladb_columns::array::RecordBatchOptions::new()
+            .with_row_count(Some(batch.num_rows()));
+        let all = RecordBatch::try_new_with_options(Rc::clone(&self.output), columns, &options)
+            .map_err(|e| error::internal(e.to_string()))?;
+        let kept =
+            filter_record_batch(&all, &inside).map_err(|e| error::internal(e.to_string()))?;
+        Ok((kept.num_rows() > 0).then_some(kept))
+    }
+
+    fn step_inner(
+        &mut self,
+        budget: &mut Budget,
+        input: &mut Inputs,
+    ) -> Result<Step, teseladb_sqlplan::common::SqlError> {
+        loop {
+            match std::mem::replace(&mut self.phase, Phase::Done) {
+                Phase::Done => return Ok(Step::Done),
+                Phase::Next => {
+                    let Some(file) = self.files.pop_front() else { return Ok(Step::Done) };
+                    self.stats.files += 1;
+                    let decoder = ParquetMetaDataPushDecoder::try_new(file.bytes)
+                        .map_err(corrupt)?
+                        .with_page_index_policy(PageIndexPolicy::Optional);
+                    self.current = Some(file);
+                    self.phase = Phase::Footer(Box::new(decoder));
+                }
+                Phase::Footer(mut decoder) => {
+                    if let Some((ranges, bytes)) = self.answer(input)? {
+                        decoder.push_ranges(ranges, bytes).map_err(corrupt)?;
+                    }
+                    if !self.fetch.wanted.is_empty() {
+                        let request = self.next_request(Vec::new());
+                        self.phase = Phase::Footer(decoder);
+                        return Ok(Step::NeedIo(
+                            request.ok_or_else(|| error::internal("no range"))?,
+                        ));
+                    }
+                    match decoder.try_decode().map_err(corrupt)? {
+                        DecodeResult::NeedsData(ranges) => {
+                            let request = self.next_request(ranges);
+                            self.phase = Phase::Footer(decoder);
+                            return Ok(Step::NeedIo(
+                                request.ok_or_else(|| error::internal("an empty request"))?,
+                            ));
+                        }
+                        DecodeResult::Data(metadata) => self.phase = self.plan(metadata)?,
+                        DecodeResult::Finished => {
+                            return Err(error::data_corruption("an archive file without metadata"));
+                        }
+                    }
+                }
+                Phase::Bloom { metadata, mut groups, mut checks } => {
+                    if let Some((_, mut bytes)) = self.answer(input)? {
+                        let check = checks.pop_front().ok_or_else(|| error::internal("a check"))?;
+                        let filter = Sbbf::from_bytes(&bytes.remove(0)).map_err(corrupt)?;
+                        if !filter.check(check.value.as_slice()) && groups.contains(&check.group) {
+                            groups.retain(|&g| g != check.group);
+                            self.stats.row_groups_bloom += 1;
+                        }
+                    }
+                    checks.retain(|c| groups.contains(&c.group));
+                    match checks.front() {
+                        Some(check) => {
+                            let request = self.next_request(vec![check.range.clone()]);
+                            self.phase = Phase::Bloom { metadata, groups, checks };
+                            return Ok(Step::NeedIo(
+                                request.ok_or_else(|| error::internal("no range"))?,
+                            ));
+                        }
+                        None => self.phase = self.rows(metadata, groups)?,
+                    }
+                }
+                Phase::Rows(mut decoder) => {
+                    if let Some((ranges, bytes)) = self.answer(input)? {
+                        decoder.push_ranges(ranges, bytes).map_err(corrupt)?;
+                    }
+                    if !self.fetch.wanted.is_empty() {
+                        let request = self.next_request(Vec::new());
+                        self.phase = Phase::Rows(decoder);
+                        return Ok(Step::NeedIo(
+                            request.ok_or_else(|| error::internal("no range"))?,
+                        ));
+                    }
+                    match decoder.try_decode().map_err(corrupt)? {
+                        DecodeResult::NeedsData(ranges) => {
+                            let request = self.next_request(ranges);
+                            self.phase = Phase::Rows(decoder);
+                            return Ok(Step::NeedIo(
+                                request.ok_or_else(|| error::internal("an empty request"))?,
+                            ));
+                        }
+                        DecodeResult::Data(batch) => {
+                            self.phase = Phase::Rows(decoder);
+                            budget.charge(batch.num_rows(), batch.get_array_memory_size());
+                            if let Some(out) = self.output_of(&batch)? {
+                                return Ok(Step::Output(out));
+                            }
+                            if budget.is_exhausted() {
+                                return Ok(Step::Yield);
+                            }
+                        }
+                        DecodeResult::Finished => self.phase = Phase::Next,
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Operator for ArchiveScan {
+    fn step(&mut self, budget: &mut Budget, input: &mut Inputs, _env: &StatementEnv) -> Step {
+        match self.step_inner(budget, input) {
+            Ok(step) => step,
+            Err(e) => {
+                self.phase = Phase::Done;
+                Step::Failed(e)
+            }
+        }
+    }
+
+    fn schema(&self) -> SchemaRef {
+        Rc::clone(&self.output)
+    }
+
+    fn inputs(&self) -> usize {
+        0
+    }
+
+    fn name(&self) -> &'static str {
+        "ArchiveScan"
+    }
+}
+
+/// A file that does not read: `DataCorruptionDetected` (347).
+fn corrupt(e: impl std::fmt::Display) -> teseladb_sqlplan::common::SqlError {
+    error::data_corruption(format!("an archive file does not read: {e}"))
+}
+
+/// The top-level fields a filter names, its operators' arguments aside.
+fn filter_fields(filter: Option<&Document>) -> Vec<String> {
+    fn walk(filter: &Document, out: &mut Vec<String>) {
+        for (key, value) in filter.iter() {
+            match (key, value) {
+                ("$and" | "$or", Value::Array(parts)) => {
+                    for part in parts {
+                        if let Value::Document(part) = part {
+                            walk(part, out);
+                        }
+                    }
+                }
+                (field, _) if !field.starts_with('$') && !out.iter().any(|f| f == field) => {
+                    out.push(field.to_owned());
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(filter) = filter {
+        walk(filter, &mut out);
+    }
+    out
+}
+
+/// The conditions of a filter that is a conjunction of conditions on fields, by field; `None` for any other.
+fn per_field(filter: &Document) -> Option<Vec<(String, Document)>> {
+    fn walk(filter: &Document, out: &mut Vec<(String, Document)>) -> bool {
+        filter.iter().all(|(key, value)| match (key, value) {
+            ("$and", Value::Array(parts)) => parts.iter().all(|part| match part {
+                Value::Document(part) => walk(part, out),
+                _ => false,
+            }),
+            (field, Value::Document(ops)) if !field.starts_with('$') => {
+                out.push((field.to_owned(), Document::new().with(field, ops.clone())));
+                true
+            }
+            _ => false,
+        })
+    }
+    let mut out = Vec::new();
+    walk(filter, &mut out).then_some(out)
+}
+
+/// A document of one field's bound, or empty when there is none.
+fn bound_doc(field: &str, value: Option<Value>) -> Document {
+    match value {
+        Some(value) => Document::new().with(field, value),
+        None => Document::new(),
+    }
+}
+
+/// The least and greatest values of `fields` in row group `group`, as its statistics give them.
+fn group_bounds(
+    metadata: &ParquetMetaData,
+    schema: &Schema,
+    group: usize,
+    fields: &[&str],
+) -> Result<Bounds, teseladb_sqlplan::common::SqlError> {
+    let mut bounds = Bounds::default();
+    for &field in fields {
+        let Ok(converter) =
+            StatisticsConverter::try_new(field, schema, metadata.file_metadata().schema_descr())
+        else {
+            continue;
+        };
+        let rg = std::slice::from_ref(metadata.row_group(group));
+        let mins = converter.row_group_mins(rg.iter()).map_err(corrupt)?;
+        let maxes = converter.row_group_maxes(rg.iter()).map_err(corrupt)?;
+        let (min, max) = match field == KEY_COLUMN {
+            true => (binary_at(mins.as_ref()), binary_at(maxes.as_ref())),
+            false => (value_at(mins.as_ref(), 0), value_at(maxes.as_ref(), 0)),
+        };
+        if let (Some(min), Some(max)) = (min, max) {
+            bounds.min = std::mem::take(&mut bounds.min).with(field, min);
+            bounds.max = std::mem::take(&mut bounds.max).with(field, max);
+        }
+    }
+    Ok(bounds)
+}
+
+/// The first value of a binary array as a BSON binary (the keys' bounds).
+fn binary_at(array: &dyn Array) -> Option<Value> {
+    let array = array.as_any().downcast_ref::<BinaryArray>()?;
+    (!array.is_empty() && !array.is_null(0))
+        .then(|| Value::Binary { subtype: 0, bytes: array.value(0).to_vec() })
+}
+
+/// Whether a row group whose keys lie between the bounds of [`KEY_COLUMN`] may hold a key of `keys`.
+fn key_bounds_meet(bounds: &Bounds, keys: &(Vec<u8>, Vec<u8>)) -> bool {
+    let (Some(Value::Binary { bytes: min, .. }), Some(Value::Binary { bytes: max, .. })) =
+        (bounds.min.get(KEY_COLUMN), bounds.max.get(KEY_COLUMN))
+    else {
+        return true;
+    };
+    // A cut statistic of a binary column stays a bound: the writer cuts a minimum short and raises a cut maximum.
+    max.as_slice() >= keys.0.as_slice() && (keys.1.is_empty() || min.as_slice() < keys.1.as_slice())
+}
+
+/// The values the filter asks for by equality on a column with a Bloom filter, for each row group, with the range
+/// of the group's filter and the value's bytes as the format hashes them.
+fn bloom_checks(
+    metadata: &ParquetMetaData,
+    schema: &Schema,
+    groups: &[usize],
+    filter: Option<&Document>,
+) -> Vec<BloomCheck> {
+    let Some(conditions) = filter.and_then(per_field) else { return Vec::new() };
+    let descr = metadata.file_metadata().schema_descr();
+    let mut checks = Vec::new();
+    for (field, condition) in conditions {
+        let Some(Value::Document(ops)) = condition.get(&field) else { continue };
+        let Some(value) = ops.get("$eq") else { continue };
+        if schema.index_of(&field).is_err() {
+            continue;
+        }
+        let Some(column) =
+            (0..descr.num_columns()).find(|&c| descr.column(c).path().parts() == [field.as_str()])
+        else {
+            continue;
+        };
+        let Some(bytes) = hashed_bytes(descr.column(column).physical_type(), value) else {
+            continue;
+        };
+        for &group in groups {
+            let chunk = metadata.row_group(group).column(column);
+            let (Some(offset), Some(length)) =
+                (chunk.bloom_filter_offset(), chunk.bloom_filter_length())
+            else {
+                continue;
+            };
+            let (Ok(offset), Ok(length)) = (u64::try_from(offset), u64::try_from(length)) else {
+                continue;
+            };
+            checks.push(BloomCheck { group, range: offset..offset + length, value: bytes.clone() });
+        }
+    }
+    checks
+}
+
+/// The bytes the format hashes for `value` in a column of `physical` type, when the value has exactly that type's
+/// meaning; `None` makes no check.
+fn hashed_bytes(physical: PhysicalType, value: &Value) -> Option<Vec<u8>> {
+    Some(match (physical, value) {
+        (PhysicalType::INT64, Value::Int64(v)) => v.to_le_bytes().to_vec(),
+        (PhysicalType::INT64, Value::Int32(v)) => i64::from(*v).to_le_bytes().to_vec(),
+        (PhysicalType::INT64, Value::DateTime(v)) => v.to_le_bytes().to_vec(),
+        (PhysicalType::INT32, Value::Int32(v)) => v.to_le_bytes().to_vec(),
+        (PhysicalType::BYTE_ARRAY, Value::String(v)) => v.as_bytes().to_vec(),
+        (PhysicalType::FIXED_LEN_BYTE_ARRAY, Value::ObjectId(v)) => v.to_vec(),
+        _ => return None,
+    })
+}

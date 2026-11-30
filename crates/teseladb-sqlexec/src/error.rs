@@ -15,6 +15,9 @@ pub const OUT_OF_DISK_SPACE: i32 = 14031;
 pub const COMMAND_NOT_SUPPORTED: i32 = 115;
 /// `InternalError`: a broken invariant of the exchange, as bytes over the credit or a gap in a sequence.
 pub const INTERNAL_ERROR: i32 = 1;
+/// `DataCorruptionDetected`: a file of the archive whose page does not match its CRC, or that declares more than
+/// the reader admits (contracts/archive.md).
+pub const DATA_CORRUPTION_DETECTED: i32 = 347;
 /// The largest value an expression may give, as the largest document.
 pub const MAX_VALUE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -71,6 +74,11 @@ pub fn out_of_disk_space(message: impl fmt::Display) -> SqlError {
 /// `CommandNotSupported`, as for a function a fragment names and the node does not know.
 pub fn not_supported(message: impl fmt::Display) -> SqlError {
     coded(COMMAND_NOT_SUPPORTED, "CommandNotSupported", message.to_string(), false)
+}
+
+/// `DataCorruptionDetected`, as for a file of the archive that does not read.
+pub fn data_corruption(message: impl fmt::Display) -> SqlError {
+    coded(DATA_CORRUPTION_DETECTED, "DataCorruptionDetected", message.to_string(), false)
 }
 
 /// A broken invariant of the exchange, which ends the statement.
