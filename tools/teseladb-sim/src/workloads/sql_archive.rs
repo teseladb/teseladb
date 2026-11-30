@@ -18,14 +18,29 @@
 //!
 //! The faulty variant `archive_read_before_release` reads the files of windows released above the mark too: a read
 //! between a file's writing and its `Release` gets the window's documents twice.
+//!
+//! The objects are sealed with the cluster's archive keys (025 FR-066, lane R5), as encryption at rest does: Group 0
+//! keeps each key only wrapped (`teseladb_meta::archive_keys::ArchiveKeys`, the node's own code), with the master key
+//! of each node that took it and with the key every node derives from the cluster's PKI. The job of each window
+//! runs on a drawn node of three, which makes the first key when the cluster has none and seals with the current one,
+//! naming its id in the object. Each read runs on a drawn node, which takes the keys as the node does (its own
+//! wrapping, else the shared form, then records its own wrapping) and opens every file it reads with the key the
+//! file names. Turns also rotate the key (a new id, which the objects from then on use) and rebuild a node with a new
+//! master key, whose old wrappings no longer open. Every released file must open on every node: the variant
+//! `archive_rotation_drops_old_keys`, a rotation that replaces the keys, leaves the files sealed before it unread.
+//! The wrapping and the sealing are modelled (pads drawn from the keys), not the node's ciphers: what is checked is
+//! which key each node holds.
+
+use std::collections::BTreeMap;
 
 use teseladb_hlc::Hlc;
 use teseladb_meta::archive::{ArchiveRule, ArchiveState, ManifestEntry};
+use teseladb_meta::archive_keys::ArchiveKeys;
 use teseladb_objstore::client::{Op, Reply};
 use teseladb_raftlog::Completions;
 use teseladb_range::archive::{Archive, FIRST, Released, Span};
 use teseladb_sql::archive::files_to_read;
-use teseladb_types::Nanos;
+use teseladb_types::{Nanos, NodeId};
 
 use crate::checkers::Violation;
 use crate::checkers::sql_equivalence::CHECKER;
@@ -42,6 +57,16 @@ const DATES: u64 = 1_000;
 const CUT_STEP: i64 = 100;
 /// Keys of the collection.
 const KEYS: u64 = 40;
+/// Nodes that run the archive's jobs and reads.
+const NODES: usize = 3;
+/// The bytes of an archive key.
+const KEY_LEN: usize = 32;
+/// The master keys the nodes start with, and the one of the cluster's PKI, which wraps the shared form.
+const MASTERS: [u64; NODES] = [0x0011_2233, 0x4455_6677, 0x8899_aabb];
+const PKI: u64 = 0x5157_0066;
+
+/// The keys a node took, by id.
+type Rings = BTreeMap<u16, [u8; KEY_LEN]>;
 
 /// A version of a document: the mark it was written at, its date and its number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -72,6 +97,15 @@ pub struct SqlArchive {
     reads: u64,
     retried: u64,
     releases: u64,
+    /// The cluster's archive keys, as Group 0 keeps them.
+    keys: ArchiveKeys,
+    /// The master key of each node.
+    masters: [u64; NODES],
+    /// Rotations of the key, nodes rebuilt with another master key, and files read that a key older than the
+    /// current one sealed.
+    rotations: u64,
+    rebuilds: u64,
+    old_key_reads: u64,
     failed: Option<Violation>,
 }
 
@@ -93,9 +127,80 @@ impl Default for SqlArchive {
             reads: 0,
             retried: 0,
             releases: 0,
+            keys: ArchiveKeys::default(),
+            masters: MASTERS,
+            rotations: 0,
+            rebuilds: 0,
+            old_key_reads: 0,
             failed: None,
         }
     }
+}
+
+/// A pad of `len` bytes drawn from `seed` (splitmix64).
+fn pad(seed: u64, len: usize) -> Vec<u8> {
+    let mut state = seed;
+    let mut out = Vec::with_capacity(len + 8);
+    while out.len() < len {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        out.extend_from_slice(&(z ^ (z >> 31)).to_le_bytes());
+    }
+    out.truncate(len);
+    out
+}
+
+fn xor(data: &[u8], pad: &[u8]) -> Vec<u8> {
+    data.iter().zip(pad).map(|(a, b)| a ^ b).collect()
+}
+
+/// `key` wrapped with the master key `master`: the key under two pads of it, so that only `master` opens it.
+fn wrap(master: u64, key: &[u8; KEY_LEN]) -> Vec<u8> {
+    let pads = pad(master, 2 * KEY_LEN);
+    let mut out = xor(key, &pads[..KEY_LEN]);
+    out.extend(xor(key, &pads[KEY_LEN..]));
+    out
+}
+
+/// The key [`wrap`] wrapped with `master`; `None` when `master` is not the key it was wrapped with.
+fn unwrap(master: u64, wrapped: &[u8]) -> Option<[u8; KEY_LEN]> {
+    if wrapped.len() != 2 * KEY_LEN {
+        return None;
+    }
+    let pads = pad(master, 2 * KEY_LEN);
+    let first = xor(&wrapped[..KEY_LEN], &pads[..KEY_LEN]);
+    let second = xor(&wrapped[KEY_LEN..], &pads[KEY_LEN..]);
+    if first != second {
+        return None;
+    }
+    <[u8; KEY_LEN]>::try_from(first).ok()
+}
+
+/// The pad an object sealed with `key` is read under.
+fn object_pad(key: &[u8; KEY_LEN], len: usize) -> Vec<u8> {
+    let mut seed = [0u8; 8];
+    seed.copy_from_slice(&key[..8]);
+    pad(u64::from_le_bytes(seed), len)
+}
+
+/// `plain` sealed with archive key `id`: the id, then the bytes under the key's pad.
+fn seal(id: u16, key: &[u8; KEY_LEN], plain: &[u8]) -> Vec<u8> {
+    let mut out = id.to_be_bytes().to_vec();
+    out.extend(xor(plain, &object_pad(key, plain.len())));
+    out
+}
+
+/// The id of the key that sealed `sealed`, and its bytes opened with the key of that id in `rings`.
+fn open(rings: &Rings, sealed: &[u8]) -> Result<(u16, Vec<u8>), String> {
+    let (&[high, low], body) =
+        sealed.split_first_chunk::<2>().ok_or("an object without its key")?;
+    let id = u16::from_be_bytes([high, low]);
+    let key = rings
+        .get(&id)
+        .ok_or_else(|| format!("sealed with archive key {id}, which the node does not hold"))?;
+    Ok((id, xor(body, &object_pad(key, body.len()))))
 }
 
 /// The collection's rule: archived and released.
@@ -173,12 +278,88 @@ impl SqlArchive {
             0..=44 => self.write(w),
             45..=52 => self.freeze(),
             53..=67 => self.release(w),
-            68..=72 => {
+            68..=71 => {
                 self.down = !self.down;
                 self.store.set_down(self.down);
             }
+            72..=74 => self.rotate(w),
+            75..=76 => self.rebuild(w),
             _ => self.read(w),
         }
+    }
+
+    /// The node `node` takes the cluster's archive keys, as `archive_keys::take` does: each with its own wrapping, or
+    /// else with the shared form, whose key it then wraps with its own master key and records in Group 0.
+    fn take(&mut self, node: usize) -> Result<Rings, String> {
+        let id = NodeId(node as u64 + 1);
+        let master = self.masters[node];
+        let mut rings = Rings::new();
+        let mut record = Vec::new();
+        for (key_id, key) in &self.keys.keys {
+            let plain = match key.nodes.get(&id).and_then(|wrapped| unwrap(master, wrapped)) {
+                Some(plain) => plain,
+                // No wrapping of its own, or one its master key no longer opens (a rebuilt node).
+                None => {
+                    let Some(plain) = unwrap(PKI, &key.shared) else { continue };
+                    record.push((*key_id, wrap(master, &plain)));
+                    plain
+                }
+            };
+            rings.insert(*key_id, plain);
+        }
+        for (key_id, wrapped) in record {
+            self.keys.apply(key_id, id, &wrapped, None).map_err(|refusal| {
+                format!(
+                    "node {} could not record its wrapping of archive key {key_id}: {refusal:?}",
+                    id.0
+                )
+            })?;
+        }
+        Ok(rings)
+    }
+
+    /// Node `node` makes the cluster's next archive key: the first one, or a rotation.
+    fn add_key(&mut self, w: &mut World, node: usize) -> Result<(), String> {
+        let mut key = [0u8; KEY_LEN];
+        w.rng.fill(&mut key);
+        let id = self.keys.current.checked_add(1).ok_or("the cluster used every archive key id")?;
+        let wrapped = wrap(self.masters[node], &key);
+        let shared = wrap(PKI, &key);
+        self.keys
+            .apply(id, NodeId(node as u64 + 1), &wrapped, Some(&shared))
+            .map_err(|refusal| format!("Group 0 refused archive key {id}: {refusal:?}"))
+    }
+
+    /// The bytes of an object sealed on node `node` with the current key, made first if the cluster has none.
+    fn seal_on(&mut self, w: &mut World, node: usize, plain: &[u8]) -> Result<Vec<u8>, String> {
+        if self.keys.current == 0 {
+            self.add_key(w, node)?;
+        }
+        let rings = self.take(node)?;
+        let current = self.keys.current;
+        let key = rings
+            .get(&current)
+            .ok_or_else(|| format!("node {node} did not take the current archive key {current}"))?;
+        Ok(seal(current, key, plain))
+    }
+
+    /// A rotation of the archive key on a drawn node (`archiveRotateKey`), once the cluster has one.
+    fn rotate(&mut self, w: &mut World) {
+        if self.keys.current == 0 {
+            return;
+        }
+        let node = w.rng.below(NODES);
+        match self.add_key(w, node) {
+            Ok(()) => self.rotations += 1,
+            Err(error) => self.fail(error),
+        }
+    }
+
+    /// A drawn node rebuilt with a new master key: its wrappings in Group 0 no longer open.
+    fn rebuild(&mut self, w: &mut World) {
+        let node = w.rng.below(NODES);
+        self.masters[node] = w.rng.next_u64() | 1;
+        self.rebuilds += 1;
     }
 
     /// A write of a document, refused below the cut.
@@ -232,7 +413,12 @@ impl SqlArchive {
             .collect();
         let id = self.manifest.next_entry.max(1);
         let object = format!("archive/c/{id}.rows");
-        let body = encode(&rows);
+        // The job runs on a drawn node and seals the object with the cluster's current key.
+        let node = w.rng.below(NODES);
+        let body = match self.seal_on(w, node, &encode(&rows)) {
+            Ok(body) => body,
+            Err(error) => return self.fail(error),
+        };
         let bytes = body.len() as u64;
         if self.store.apply(&Op::Put { key: object.clone(), body }).is_err() {
             // The store is down: the job writes nothing now and tries again later.
@@ -284,7 +470,8 @@ impl SqlArchive {
             key_of(first),
             if last == KEYS { collection().1 } else { key_of(last.max(first + 1)) },
         );
-        match self.rows_at(mark, mark, &scan) {
+        let node = w.rng.below(NODES);
+        match self.rows_at(mark, mark, &scan, node) {
             Ok(Some(got)) => {
                 self.reads += 1;
                 if let Err(detail) = check(got, self.want(mark, &scan), mark, &scan) {
@@ -296,13 +483,15 @@ impl SqlArchive {
         }
     }
 
-    /// What a read of `scan` at `mark` gives: the local documents not hidden and the rows of the files released at or
-    /// below `files_at` (the read's own mark, but for the tests of a faulty read); `None` when the store is down.
+    /// What a read of `scan` at `mark` on node `node` gives: the local documents not hidden and the rows of the files
+    /// released at or below `files_at` (the read's own mark, but for the tests of a faulty read), each opened with
+    /// the key it names; `None` when the store is down.
     fn rows_at(
         &mut self,
         mark: u64,
         files_at: u64,
         scan: &Span,
+        node: usize,
     ) -> Result<Option<Vec<Row>>, String> {
         let read = hlc(mark);
         let mut rows: Vec<Row> = self
@@ -316,6 +505,7 @@ impl SqlArchive {
         let files =
             files_to_read(Some(&rule()), &self.archive, &self.manifest, hlc(files_at), scan)
                 .map_err(|error| format!("the files of a read at {mark}: {error}"))?;
+        let rings = if files.is_empty() { Rings::new() } else { self.take(node)? };
         for file in files {
             let bytes = match self.store.apply(&Op::Get { key: file.object.clone(), range: None }) {
                 Ok(Reply::Bytes(bytes)) => bytes,
@@ -328,7 +518,17 @@ impl SqlArchive {
                 // An outage: the read fails with an error worth a retry.
                 Err(_) => return Ok(None),
             };
-            rows.extend(decode(&bytes)?.into_iter().filter(|(key, _, _)| inside(&file.keys, key)));
+            // Every released file opens on every node, whatever key sealed it and whatever master key the node has.
+            let (sealed_with, plain) = open(&rings, &bytes).map_err(|error| {
+                format!(
+                    "the object {} of entry {} on node {node}: {error}",
+                    file.object, file.entry
+                )
+            })?;
+            if sealed_with < self.keys.current {
+                self.old_key_reads += 1;
+            }
+            rows.extend(decode(&plain)?.into_iter().filter(|(key, _, _)| inside(&file.keys, key)));
         }
         Ok(Some(rows))
     }
@@ -431,6 +631,14 @@ mod tests {
         assert_eq!(archive.failed, None);
         assert!(archive.reads > 100, "{}", archive.reads);
         assert!(archive.releases > 3, "{}", archive.releases);
+        // Keys were rotated and nodes rebuilt, and files sealed with an older key were read.
+        assert!(
+            archive.rotations > 0 && archive.rebuilds > 0,
+            "{} {}",
+            archive.rotations,
+            archive.rebuilds
+        );
+        assert!(archive.old_key_reads > 0, "{}", archive.old_key_reads);
         assert_eq!(archive.finish(&mut w), Ok(()));
     }
 
@@ -450,18 +658,55 @@ mod tests {
         let scan = collection();
         // The read's own mark: the window is not released yet, its local documents are read and the file is not.
         let right =
-            archive.rows_at(before_release, before_release, &scan).expect("rows").expect("up");
+            archive.rows_at(before_release, before_release, &scan, 0).expect("rows").expect("up");
         assert_eq!(
             check(right, archive.want(before_release, &scan), before_release, &scan),
             Ok(())
         );
         // The faulty read takes the file released above its mark: its window comes twice.
         let faulty =
-            archive.rows_at(before_release, archive.tick, &scan).expect("rows").expect("up");
+            archive.rows_at(before_release, archive.tick, &scan, 1).expect("rows").expect("up");
         assert!(check(faulty, archive.want(before_release, &scan), before_release, &scan).is_err());
         // At the Release's mark the local documents are hidden and the file gives them once.
         let at = archive.tick;
-        let after = archive.rows_at(at, at, &scan).expect("rows").expect("up");
+        let after = archive.rows_at(at, at, &scan, 2).expect("rows").expect("up");
         assert_eq!(check(after, archive.want(at, &scan), at, &scan), Ok(()));
+    }
+
+    #[test]
+    fn files_sealed_before_a_rotation_open_on_every_node_and_on_one_rebuilt_with_another_master_key()
+     {
+        let mut w = World::new(13, 1, 1, false);
+        let mut archive = SqlArchive::default();
+        let sealed = archive.seal_on(&mut w, 0, b"k0001,5,7\n").expect("sealed");
+        assert_eq!(archive.keys.current, 1, "the first job made the first key");
+        archive.rotate(&mut w);
+        assert_eq!(archive.keys.current, 2);
+        // A node rebuilt with another master key opens the old key through the shared form and records its own.
+        archive.masters[1] ^= 0xffff;
+        for node in 0..NODES {
+            let rings = archive.take(node).expect("keys");
+            assert_eq!(open(&rings, &sealed), Ok((1, b"k0001,5,7\n".to_vec())), "node {node}");
+            assert!(rings.contains_key(&2), "node {node} holds the current key");
+        }
+        let rebuilt = &archive.keys.keys[&1].nodes[&NodeId(2)];
+        assert_eq!(
+            unwrap(archive.masters[1], rebuilt).map(|_| ()),
+            Some(()),
+            "its own wrapping again"
+        );
+        // A node that lacks the key of a file cannot read it: what a rotation that drops the old keys would do.
+        let without_old: Rings =
+            archive.take(2).expect("keys").into_iter().filter(|(id, _)| *id != 1).collect();
+        assert!(open(&without_old, &sealed).is_err());
+        assert_eq!(archive.failed, None);
+    }
+
+    #[test]
+    fn a_key_opens_only_with_the_master_key_that_wrapped_it() {
+        let key = [7u8; KEY_LEN];
+        assert_eq!(unwrap(MASTERS[0], &wrap(MASTERS[0], &key)), Some(key));
+        assert_eq!(unwrap(MASTERS[1], &wrap(MASTERS[0], &key)), None);
+        assert_eq!(unwrap(PKI, &[]), None);
     }
 }
