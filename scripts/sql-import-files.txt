@@ -237,6 +237,7 @@ brought	crates/teseladb-sqlexec/src/physical_expr/window/sliding_aggregate.rs
 brought	crates/teseladb-sqlexec/src/physical_expr/window/standard.rs
 brought	crates/teseladb-sqlexec/src/physical_expr/window/standard_window_function_expr.rs
 brought	crates/teseladb-sqlexec/src/physical_expr/window/window_expr.rs
+brought	crates/teseladb-sqlexec/src/window/expr.rs
 brought	crates/teseladb-sqlfn/src/aggregate/any_value.rs
 brought	crates/teseladb-sqlfn/src/aggregate/approx_distinct.rs
 brought	crates/teseladb-sqlfn/src/aggregate/approx_median.rs
@@ -779,7 +780,11 @@ own	crates/teseladb-sqlexec/src/join/hash.rs
 own	crates/teseladb-sqlexec/src/join/mod.rs
 own	crates/teseladb-sqlexec/src/join/nested_loop.rs
 own	crates/teseladb-sqlexec/src/lib.rs
+own	crates/teseladb-sqlexec/src/limit.rs
 own	crates/teseladb-sqlexec/src/operator.rs
+own	crates/teseladb-sqlexec/src/physical_planner/instantiate.rs
+own	crates/teseladb-sqlexec/src/physical_planner/lower.rs
+own	crates/teseladb-sqlexec/src/physical_planner/mod.rs
 own	crates/teseladb-sqlexec/src/project.rs
 own	crates/teseladb-sqlexec/src/sort/keys.rs
 own	crates/teseladb-sqlexec/src/sort/merge.rs
@@ -787,7 +792,10 @@ own	crates/teseladb-sqlexec/src/sort/mod.rs
 own	crates/teseladb-sqlexec/src/source.rs
 own	crates/teseladb-sqlexec/src/spill.rs
 own	crates/teseladb-sqlexec/src/stage.rs
+own	crates/teseladb-sqlexec/src/subquery.rs
 own	crates/teseladb-sqlexec/src/topk.rs
+own	crates/teseladb-sqlexec/src/union.rs
+own	crates/teseladb-sqlexec/src/window/mod.rs
 own	crates/teseladb-sqlfn/src/aggregate/common/mod.rs
 own	crates/teseladb-sqlfn/src/bytes.rs
 own	crates/teseladb-sqlfn/src/doc.rs

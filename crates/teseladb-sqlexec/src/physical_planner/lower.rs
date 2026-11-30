@@ -1,0 +1,762 @@
+//! The walk of the logical plan: each node becomes its operator, with its expressions made physical against the
+//! schema of its input, as the original's `map_logical_node_to_physical` does.
+
+use std::rc::Rc;
+
+use teseladb_columns::array::{ArrayRef, RecordBatch};
+use teseladb_columns::compute::cast;
+use teseladb_columns::datatypes::{Field, FieldRef, Schema, SchemaRef};
+use teseladb_columns::record_batch::RecordBatchOptions;
+use teseladb_sqlplan::common::tree_node::{TreeNode, TreeNodeRecursion};
+use teseladb_sqlplan::common::{
+    DFSchema, DefaultHashBuilder, HashMap, JoinType as LogicalJoinType, NullEquality, NullHandling,
+    Result, ScalarValue, SqlError, TableReference,
+};
+use teseladb_sqlplan::expr::execution_props::ExecutionProps;
+use teseladb_sqlplan::expr::expr::{GroupingSet, NullTreatment, WindowFunction};
+use teseladb_sqlplan::expr::physical_planning_context::{
+    PhysicalPlanningContext, ScalarSubqueryResults, SubqueryIndex,
+};
+use teseladb_sqlplan::expr::utils::generate_sort_key;
+use teseladb_sqlplan::expr::{
+    Aggregate, EmptyRelation, Expr, FetchType, Filter, Join, Limit, LogicalPlan, Projection,
+    SkipType, Sort, Subquery, TableScan, Unnest, Values, Window, WindowFrame, WindowFrameBound,
+};
+
+use super::{
+    AggregateSpec, HashJoinSpec, OperatorSpec, PhysicalPlan, ScanSpec, UnnestSpec, WindowSpec,
+};
+use crate::aggregate::AggregateMode;
+use crate::join::JoinType;
+use crate::operator::Batch;
+use crate::physical_expr::aggregate::LoweredAggregateBuilder;
+use crate::physical_expr::expressions::Column;
+use crate::physical_expr::{PhysicalExpr, create_physical_expr, create_physical_sort_exprs};
+use crate::stage::RangeInfo;
+use crate::window::create_window_expr;
+
+/// The ranges of a table, as the caller knows them.
+pub type Ranges<'a> = &'a dyn Fn(&TableReference) -> Vec<RangeInfo>;
+
+/// The physical plan of the optimized logical plan `plan`, whose tables are spread over the ranges `ranges` gives.
+pub fn create_physical_plan(plan: &LogicalPlan, ranges: Ranges<'_>) -> Result<PhysicalPlan> {
+    Lowering { ranges, props: ExecutionProps::new() }.plan(plan)
+}
+
+struct Lowering<'a> {
+    ranges: Ranges<'a>,
+    props: ExecutionProps,
+}
+
+/// The uncorrelated scalar subqueries in the expressions of `plan`, without going into the subqueries.
+fn collect_scalar_subqueries(plan: &LogicalPlan) -> Result<Vec<Subquery>> {
+    let mut subqueries: Vec<Subquery> = Vec::new();
+    plan.apply(|node| {
+        node.apply_expressions(|expr| {
+            expr.apply(|e| {
+                if let Expr::ScalarSubquery(subquery) = e
+                    && subquery.outer_ref_columns.is_empty()
+                    && !subqueries.contains(subquery)
+                {
+                    subqueries.push(subquery.clone());
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+        })
+    })?;
+    Ok(subqueries)
+}
+
+/// Whether the start of a frame is not after its end, as the original checks it.
+fn is_window_frame_bound_valid(window_frame: &WindowFrame) -> bool {
+    match (&window_frame.start_bound, &window_frame.end_bound) {
+        (WindowFrameBound::Following(_), WindowFrameBound::Preceding(_))
+        | (WindowFrameBound::Following(_), WindowFrameBound::CurrentRow)
+        | (WindowFrameBound::CurrentRow, WindowFrameBound::Preceding(_)) => false,
+        (WindowFrameBound::Preceding(lhs), WindowFrameBound::Preceding(rhs)) => {
+            !rhs.is_null() && (lhs.is_null() || (lhs >= rhs))
+        }
+        (WindowFrameBound::Following(lhs), WindowFrameBound::Following(rhs)) => {
+            !lhs.is_null() && (rhs.is_null() || (lhs <= rhs))
+        }
+        _ => true,
+    }
+}
+
+fn arrow(schema: &DFSchema) -> SchemaRef {
+    Rc::clone(schema.inner())
+}
+
+fn node(op: OperatorSpec, inputs: Vec<PhysicalPlan>, schema: SchemaRef, rows: u64) -> PhysicalPlan {
+    PhysicalPlan { op, inputs, schema, rows }
+}
+
+/// The columns `columns` of `plan`, with the names `names`.
+fn pick(plan: PhysicalPlan, columns: &[usize], names: &[String]) -> PhysicalPlan {
+    let input = Rc::clone(&plan.schema);
+    let exprs: Vec<(Rc<dyn PhysicalExpr>, String)> = columns
+        .iter()
+        .zip(names)
+        .map(|(&column, name)| {
+            let expr: Rc<dyn PhysicalExpr> =
+                Rc::new(Column::new(input.field(column).name(), column));
+            (expr, name.clone())
+        })
+        .collect();
+    let fields: Vec<FieldRef> = columns
+        .iter()
+        .zip(names)
+        .map(|(&column, name)| {
+            let field = input.field(column);
+            Rc::new(Field::new(name, field.data_type().clone(), field.is_nullable()))
+        })
+        .collect();
+    let rows = plan.rows;
+    node(OperatorSpec::Projection { exprs }, vec![plan], Rc::new(Schema::new(fields)), rows)
+}
+
+/// The fields `exprs` give over `input`, with their names.
+fn expr_fields(exprs: &[(Rc<dyn PhysicalExpr>, String)], input: &Schema) -> Result<Vec<FieldRef>> {
+    exprs
+        .iter()
+        .map(|(expr, name)| {
+            let field = expr.return_field(input)?;
+            Ok(Rc::new(Field::new(name, field.data_type().clone(), field.is_nullable())))
+        })
+        .collect()
+}
+
+/// One side of a join with its keys as columns: the keys that are expressions are computed by a projection that
+/// adds them after the columns of the side.
+struct Side {
+    plan: PhysicalPlan,
+    schema: DFSchema,
+    keys: Vec<usize>,
+    width: usize,
+}
+
+/// What a join of the original's kinds is in the node's: its kind and whether its sides swap.
+fn join_kind(kind: LogicalJoinType) -> Result<(JoinType, bool)> {
+    Ok(match kind {
+        LogicalJoinType::Inner => (JoinType::Inner, false),
+        LogicalJoinType::Left => (JoinType::Left, false),
+        LogicalJoinType::Right => (JoinType::Right, false),
+        LogicalJoinType::Full => (JoinType::Full, false),
+        LogicalJoinType::LeftSemi => (JoinType::Semi, false),
+        LogicalJoinType::LeftAnti => (JoinType::Anti, false),
+        LogicalJoinType::RightSemi => (JoinType::Semi, true),
+        LogicalJoinType::RightAnti => (JoinType::Anti, true),
+        other => {
+            return Err(SqlError::NotImplemented(format!(
+                "a join of kind {other} has no operator"
+            )));
+        }
+    })
+}
+
+/// The schema of the join `kind` of `left` and `right`, as its operator gives it.
+fn join_schema(kind: JoinType, left: &Schema, right: &Schema) -> SchemaRef {
+    if matches!(kind, JoinType::Semi | JoinType::Anti) {
+        return Rc::new(left.clone());
+    }
+    let left_null = matches!(kind, JoinType::Right | JoinType::Full);
+    let right_null = matches!(kind, JoinType::Left | JoinType::Full);
+    let side = |schema: &Schema, null: bool| -> Vec<FieldRef> {
+        schema
+            .fields()
+            .iter()
+            .map(|field| {
+                Rc::new(Field::new(
+                    field.name(),
+                    field.data_type().clone(),
+                    null || field.is_nullable(),
+                ))
+            })
+            .collect()
+    };
+    let mut fields = side(left, left_null);
+    fields.extend(side(right, right_null));
+    Rc::new(Schema::new(fields))
+}
+
+/// The schema of a nested loop join of `left` and `right`: its right columns admit nulls in every kind.
+fn nested_schema(left: &Schema, right: &Schema) -> SchemaRef {
+    join_schema(JoinType::Left, left, right)
+}
+
+impl Lowering<'_> {
+    /// `plan` with its uncorrelated scalar subqueries planned apart and run before it.
+    fn plan(&self, plan: &LogicalPlan) -> Result<PhysicalPlan> {
+        let subqueries = collect_scalar_subqueries(plan)?;
+        if subqueries.is_empty() {
+            return self.lower(plan, &PhysicalPlanningContext::default());
+        }
+        let mut inputs = Vec::with_capacity(subqueries.len() + 1);
+        let mut types = Vec::with_capacity(subqueries.len());
+        let mut indexes = HashMap::with_hasher(DefaultHashBuilder::default());
+        for (index, subquery) in subqueries.into_iter().enumerate() {
+            let planned = self.plan(&subquery.subquery)?;
+            if planned.schema.fields().len() != 1 {
+                return Err(SqlError::Plan(format!(
+                    "a scalar subquery gives one column, not {}",
+                    planned.schema.fields().len()
+                )));
+            }
+            types.push(planned.schema.field(0).data_type().clone());
+            inputs.push(planned);
+            indexes.insert(subquery, SubqueryIndex::new(index));
+        }
+        let results = ScalarSubqueryResults::new(inputs.len());
+        let ctx = PhysicalPlanningContext::new(indexes, results.clone());
+        let main = self.lower(plan, &ctx)?;
+        let (schema, rows) = (Rc::clone(&main.schema), main.rows);
+        inputs.push(main);
+        Ok(node(OperatorSpec::ScalarSubqueries { results, types }, inputs, schema, rows))
+    }
+
+    fn expr(
+        &self,
+        expr: &Expr,
+        schema: &DFSchema,
+        ctx: &PhysicalPlanningContext,
+    ) -> Result<Rc<dyn PhysicalExpr>> {
+        create_physical_expr(expr, schema, &self.props, ctx)
+    }
+
+    fn lower(&self, plan: &LogicalPlan, ctx: &PhysicalPlanningContext) -> Result<PhysicalPlan> {
+        match plan {
+            LogicalPlan::TableScan(scan) => self.scan(scan, ctx),
+            LogicalPlan::Values(values) => self.values(values, ctx),
+            LogicalPlan::EmptyRelation(empty) => Self::empty(empty),
+            LogicalPlan::Projection(projection) => self.projection(projection, ctx),
+            LogicalPlan::Filter(filter) => self.filter(filter, ctx),
+            LogicalPlan::Window(window) => self.window(window, ctx),
+            LogicalPlan::Aggregate(aggregate) => self.aggregate(aggregate, ctx),
+            LogicalPlan::Sort(sort) => self.sort(sort, ctx),
+            LogicalPlan::Limit(limit) => self.limit(limit, ctx),
+            LogicalPlan::Join(join) => self.join(join, ctx),
+            LogicalPlan::Union(union) => {
+                let inputs = union
+                    .inputs
+                    .iter()
+                    .map(|input| self.lower(input, ctx))
+                    .collect::<Result<Vec<_>>>()?;
+                let rows = inputs.iter().map(|input| input.rows).sum();
+                Ok(node(OperatorSpec::Union, inputs, arrow(&union.schema), rows))
+            }
+            LogicalPlan::SubqueryAlias(alias) => self.lower(&alias.input, ctx),
+            LogicalPlan::Unnest(unnest) => self.unnest(unnest, ctx),
+            LogicalPlan::Subquery(_) => Err(SqlError::NotImplemented(
+                "a correlated subquery the optimizer could not turn into a join".into(),
+            )),
+            LogicalPlan::RecursiveQuery(_) => {
+                Err(SqlError::NotImplemented("recursive queries have no operator".into()))
+            }
+            LogicalPlan::Distinct(_) => Err(SqlError::Internal(
+                "a DISTINCT reached the physical planner: the optimizer makes it an aggregation"
+                    .into(),
+            )),
+            other => {
+                let name = match other {
+                    LogicalPlan::Explain(_) => "Explain",
+                    LogicalPlan::Analyze(_) => "Analyze",
+                    LogicalPlan::Statement(_) => "Statement",
+                    LogicalPlan::Dml(_) => "Dml",
+                    LogicalPlan::Ddl(_) => "Ddl",
+                    LogicalPlan::Copy(_) => "Copy",
+                    LogicalPlan::Show(_) => "Show",
+                    LogicalPlan::Extension(_) => "Extension",
+                    LogicalPlan::Repartition(_) => "Repartition",
+                    LogicalPlan::AsOfJoin(_) => "AsOfJoin",
+                    LogicalPlan::MaterializedCte(_) => "MaterializedCte",
+                    _ => "node",
+                };
+                Err(SqlError::NotImplemented(format!(
+                    "{name} has no operator: the statement runs it, not a plan of operators"
+                )))
+            }
+        }
+    }
+
+    /// A scan reads the columns of the plan and those its filters name, applies the filters and its limit, and
+    /// gives the columns of the plan.
+    fn scan(&self, scan: &TableScan, ctx: &PhysicalPlanningContext) -> Result<PhysicalPlan> {
+        let table = scan.source.schema();
+        let wanted: Vec<usize> =
+            scan.projection.clone().unwrap_or_else(|| (0..table.fields().len()).collect());
+        let mut read = wanted.clone();
+        for filter in &scan.filters {
+            for column in filter.column_refs() {
+                let index = table.index_of(&column.name)?;
+                if !read.contains(&index) {
+                    read.push(index);
+                }
+            }
+        }
+        let schema = Rc::new(table.project(&read)?);
+        let df = DFSchema::try_from_qualified_schema(scan.table_name.clone(), &schema)?;
+        let filters = scan
+            .filters
+            .iter()
+            .map(|filter| self.expr(filter, &df, ctx))
+            .collect::<Result<Vec<_>>>()?;
+        let ranges = (self.ranges)(&scan.table_name);
+        let rows = ranges.iter().map(|range| range.rows).sum();
+        let spec = ScanSpec {
+            table: scan.table_name.clone(),
+            projection: Some(read),
+            schema: Rc::clone(&schema),
+            filters,
+            fetch: scan.fetch,
+            ranges,
+        };
+        let mut plan = node(OperatorSpec::Scan(spec), Vec::new(), schema, rows);
+        if plan.schema.fields().len() != wanted.len() {
+            let names: Vec<String> =
+                scan.projected_schema.fields().iter().map(|field| field.name().clone()).collect();
+            let columns: Vec<usize> = (0..wanted.len()).collect();
+            plan = pick(plan, &columns, &names);
+        }
+        if let Some(fetch) = scan.fetch {
+            let (schema, rows) = (Rc::clone(&plan.schema), plan.rows.min(fetch as u64));
+            plan =
+                node(OperatorSpec::Limit { skip: 0, fetch: Some(fetch) }, vec![plan], schema, rows);
+        }
+        Ok(plan)
+    }
+
+    fn values(&self, values: &Values, ctx: &PhysicalPlanningContext) -> Result<PhysicalPlan> {
+        let schema = arrow(&values.schema);
+        let empty = DFSchema::empty();
+        let one = RecordBatch::try_new_with_options(
+            Rc::new(Schema::empty()),
+            Vec::new(),
+            &RecordBatchOptions::new().with_row_count(Some(1)),
+        )?;
+        let columns = schema
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(column, field)| {
+                let scalars = values
+                    .values
+                    .iter()
+                    .map(|row| {
+                        let value = self.expr(&row[column], &empty, ctx)?.evaluate(&one)?;
+                        ScalarValue::try_from_array(value.into_array(1)?.as_ref(), 0)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let array = ScalarValue::iter_to_array(scalars)?;
+                let array: ArrayRef = if array.data_type() == field.data_type() {
+                    array
+                } else {
+                    cast(array.as_ref(), field.data_type())?
+                };
+                Ok(array)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let rows = values.values.len();
+        let batch = RecordBatch::try_new_with_options(
+            Rc::clone(&schema),
+            columns,
+            &RecordBatchOptions::new().with_row_count(Some(rows)),
+        )?;
+        Ok(node(
+            OperatorSpec::Values { schema: Rc::clone(&schema), batches: vec![batch] },
+            Vec::new(),
+            schema,
+            rows as u64,
+        ))
+    }
+
+    fn empty(empty: &EmptyRelation) -> Result<PhysicalPlan> {
+        let schema = arrow(&empty.schema);
+        let batches: Vec<Batch> = if empty.produce_one_row {
+            let columns = schema
+                .fields()
+                .iter()
+                .map(|field| teseladb_columns::array::new_null_array(field.data_type(), 1))
+                .collect();
+            vec![RecordBatch::try_new_with_options(
+                Rc::clone(&schema),
+                columns,
+                &RecordBatchOptions::new().with_row_count(Some(1)),
+            )?]
+        } else {
+            Vec::new()
+        };
+        let rows = batches.len() as u64;
+        Ok(node(
+            OperatorSpec::Values { schema: Rc::clone(&schema), batches },
+            Vec::new(),
+            schema,
+            rows,
+        ))
+    }
+
+    fn projection(
+        &self,
+        projection: &Projection,
+        ctx: &PhysicalPlanningContext,
+    ) -> Result<PhysicalPlan> {
+        let input = self.lower(&projection.input, ctx)?;
+        let in_df = projection.input.schema();
+        let exprs = projection
+            .expr
+            .iter()
+            .zip(projection.schema.fields())
+            .map(|(expr, field)| Ok((self.expr(expr, in_df, ctx)?, field.name().clone())))
+            .collect::<Result<Vec<_>>>()?;
+        let schema = Rc::new(Schema::new(expr_fields(&exprs, &input.schema)?));
+        let rows = input.rows;
+        Ok(node(OperatorSpec::Projection { exprs }, vec![input], schema, rows))
+    }
+
+    fn filter(&self, filter: &Filter, ctx: &PhysicalPlanningContext) -> Result<PhysicalPlan> {
+        let input = self.lower(&filter.input, ctx)?;
+        let predicate = self.expr(&filter.predicate, filter.input.schema(), ctx)?;
+        let (schema, rows) = (Rc::clone(&input.schema), input.rows);
+        Ok(node(OperatorSpec::Filter { predicate }, vec![input], schema, rows))
+    }
+
+    /// The window functions over their input sorted by the keys of their partitions and their order, as the original
+    /// sorts it before its window operator.
+    fn window(&self, window: &Window, ctx: &PhysicalPlanningContext) -> Result<PhysicalPlan> {
+        let mut input = self.lower(&window.input, ctx)?;
+        let in_df = window.input.schema();
+        let Some(first) = window.window_expr.first() else {
+            return Err(SqlError::Internal("a window node without functions".into()));
+        };
+        let params = |expr: &Expr| -> Result<WindowFunction> {
+            match expr.clone().unalias_nested().data {
+                Expr::WindowFunction(function) => Ok(*function),
+                other => Err(SqlError::Plan(format!("not a window function: {other}"))),
+            }
+        };
+        let first = params(first)?;
+        let keys = generate_sort_key(&first.params.partition_by, &first.params.order_by)?;
+        let sort: Vec<_> = keys.into_iter().map(|(sort, _)| sort).collect();
+        let partition_by = first
+            .params
+            .partition_by
+            .iter()
+            .map(|expr| self.expr(expr, in_df, ctx))
+            .collect::<Result<Vec<_>>>()?;
+        let order_by = create_physical_sort_exprs(&first.params.order_by, in_df, &self.props, ctx)?;
+        let exprs = window
+            .window_expr
+            .iter()
+            .map(|expr| self.window_expr(expr, in_df, ctx))
+            .collect::<Result<Vec<_>>>()?;
+        if !sort.is_empty() {
+            let exprs = create_physical_sort_exprs(&sort, in_df, &self.props, ctx)?;
+            let (schema, rows) = (Rc::clone(&input.schema), input.rows);
+            input = node(OperatorSpec::Sort { exprs, fetch: None }, vec![input], schema, rows);
+        }
+        let mut fields: Vec<FieldRef> = input.schema.fields().iter().cloned().collect();
+        for (expr, field) in exprs.iter().zip(window.schema.fields().iter().skip(fields.len())) {
+            let made = expr.field()?;
+            fields.push(Rc::new(Field::new(
+                field.name(),
+                made.data_type().clone(),
+                made.is_nullable(),
+            )));
+        }
+        let rows = input.rows;
+        let spec = WindowSpec { exprs, partition_by, order_by };
+        Ok(node(OperatorSpec::Window(spec), vec![input], Rc::new(Schema::new(fields)), rows))
+    }
+
+    fn window_expr(
+        &self,
+        expr: &Expr,
+        schema: &DFSchema,
+        ctx: &PhysicalPlanningContext,
+    ) -> Result<Rc<dyn crate::physical_expr::window::WindowExpr>> {
+        let (name, expr) = match expr {
+            Expr::Alias(alias) => {
+                (alias.name.clone(), alias.expr.as_ref().clone().unalias_nested().data)
+            }
+            other => (other.schema_name().to_string(), other.clone()),
+        };
+        let Expr::WindowFunction(function) = &expr else {
+            return Err(SqlError::Plan(format!("not a window function: {expr}")));
+        };
+        let params = &function.params;
+        if !is_window_frame_bound_valid(&params.window_frame) {
+            return Err(SqlError::Plan(format!(
+                "Invalid window frame: start bound ({}) cannot be larger than end bound ({})",
+                params.window_frame.start_bound, params.window_frame.end_bound
+            )));
+        }
+        let args = params
+            .args
+            .iter()
+            .map(|arg| self.expr(arg, schema, ctx))
+            .collect::<Result<Vec<_>>>()?;
+        let partition_by = params
+            .partition_by
+            .iter()
+            .map(|expr| self.expr(expr, schema, ctx))
+            .collect::<Result<Vec<_>>>()?;
+        let order_by = create_physical_sort_exprs(&params.order_by, schema, &self.props, ctx)?;
+        let filter =
+            params.filter.as_ref().map(|filter| self.expr(filter, schema, ctx)).transpose()?;
+        let ignore_nulls = params.null_treatment.unwrap_or(NullTreatment::RespectNulls)
+            == NullTreatment::IgnoreNulls;
+        create_window_expr(
+            &function.fun,
+            name,
+            &args,
+            &partition_by,
+            &order_by,
+            Rc::new(params.window_frame.clone()),
+            arrow(schema),
+            ignore_nulls,
+            params.distinct,
+            filter,
+        )
+    }
+
+    fn aggregate(
+        &self,
+        aggregate: &Aggregate,
+        ctx: &PhysicalPlanningContext,
+    ) -> Result<PhysicalPlan> {
+        let input = self.lower(&aggregate.input, ctx)?;
+        let in_df = aggregate.input.schema();
+        let out = &aggregate.schema;
+        let (keys, grouping_sets) = match aggregate.group_expr.as_slice() {
+            [Expr::GroupingSet(set)] => {
+                let distinct = set.distinct_expr();
+                let sets: Vec<Vec<bool>> = match set {
+                    GroupingSet::Rollup(exprs) => (0..=exprs.len())
+                        .rev()
+                        .map(|kept| (0..exprs.len()).map(|key| key >= kept).collect())
+                        .collect(),
+                    GroupingSet::Cube(exprs) => {
+                        let n = exprs.len();
+                        (0..1usize << n)
+                            .map(|mask| {
+                                (0..n).map(|key| mask & (1 << (n - 1 - key)) != 0).collect()
+                            })
+                            .collect()
+                    }
+                    GroupingSet::GroupingSets(sets) => sets
+                        .iter()
+                        .map(|set| distinct.iter().map(|key| !set.contains(key)).collect())
+                        .collect(),
+                };
+                (distinct.into_iter().cloned().collect::<Vec<_>>(), Some(sets))
+            }
+            exprs => (exprs.to_vec(), None),
+        };
+        let group_by = keys
+            .iter()
+            .zip(out.fields())
+            .map(|(expr, field)| Ok((self.expr(expr, in_df, ctx)?, field.name().clone())))
+            .collect::<Result<Vec<_>>>()?;
+        let mut aggregates = Vec::with_capacity(aggregate.aggr_expr.len());
+        let mut filters = Vec::with_capacity(aggregate.aggr_expr.len());
+        for expr in &aggregate.aggr_expr {
+            let lowered =
+                LoweredAggregateBuilder::new(expr, in_df, &input.schema, &self.props, ctx)
+                    .build()?;
+            aggregates.push(lowered.aggregate);
+            filters.push(lowered.filter);
+        }
+        let mut fields = expr_fields(&group_by, &input.schema)?;
+        if grouping_sets.is_some() {
+            // The keys left out of a set are nulls in its rows, and the number of the set is a column.
+            fields = fields
+                .into_iter()
+                .map(|field| Rc::new(Field::new(field.name(), field.data_type().clone(), true)))
+                .collect();
+            fields.push(Rc::clone(out.field(group_by.len())));
+        }
+        fields.extend(aggregates.iter().map(|aggregate| aggregate.field()));
+        let rows = if group_by.is_empty() { 1 } else { input.rows };
+        let spec = AggregateSpec {
+            mode: AggregateMode::Single,
+            group_by,
+            aggregates,
+            filters,
+            grouping_sets,
+            input_schema: Rc::clone(&input.schema),
+        };
+        Ok(node(OperatorSpec::Aggregate(spec), vec![input], Rc::new(Schema::new(fields)), rows))
+    }
+
+    fn sort(&self, sort: &Sort, ctx: &PhysicalPlanningContext) -> Result<PhysicalPlan> {
+        let input = self.lower(&sort.input, ctx)?;
+        let exprs = create_physical_sort_exprs(&sort.expr, sort.input.schema(), &self.props, ctx)?;
+        if exprs.is_empty() {
+            return Err(SqlError::Internal("a sort without keys".into()));
+        }
+        let schema = Rc::clone(&input.schema);
+        let rows = sort.fetch.map_or(input.rows, |fetch| input.rows.min(fetch as u64));
+        Ok(node(OperatorSpec::Sort { exprs, fetch: sort.fetch }, vec![input], schema, rows))
+    }
+
+    fn limit(&self, limit: &Limit, ctx: &PhysicalPlanningContext) -> Result<PhysicalPlan> {
+        let SkipType::Literal(skip) = limit.get_skip_type()? else {
+            return Err(SqlError::NotImplemented("an OFFSET that is not a constant".into()));
+        };
+        let FetchType::Literal(fetch) = limit.get_fetch_type()? else {
+            return Err(SqlError::NotImplemented("a LIMIT that is not a constant".into()));
+        };
+        let input = self.lower(&limit.input, ctx)?;
+        let schema = Rc::clone(&input.schema);
+        let rows = fetch.map_or(input.rows, |fetch| input.rows.min(fetch as u64));
+        Ok(node(OperatorSpec::Limit { skip, fetch }, vec![input], schema, rows))
+    }
+
+    /// A side of a join whose keys `keys` become columns.
+    fn side(
+        &self,
+        plan: PhysicalPlan,
+        schema: &DFSchema,
+        keys: &[Expr],
+        prefix: &str,
+        ctx: &PhysicalPlanningContext,
+    ) -> Result<Side> {
+        let width = schema.fields().len();
+        let exprs =
+            keys.iter().map(|key| self.expr(key, schema, ctx)).collect::<Result<Vec<_>>>()?;
+        let columns: Vec<Option<usize>> =
+            exprs.iter().map(|expr| expr.downcast_ref::<Column>().map(Column::index)).collect();
+        if columns.iter().all(Option::is_some) {
+            let keys = columns.into_iter().flatten().collect();
+            return Ok(Side { plan, schema: schema.clone(), keys, width });
+        }
+        // The keys that are expressions go after the columns of the side, as the original's projection under the
+        // join puts them.
+        let mut projected: Vec<(Rc<dyn PhysicalExpr>, String)> = (0..width)
+            .map(|index| {
+                let name = plan.schema.field(index).name().clone();
+                let expr: Rc<dyn PhysicalExpr> = Rc::new(Column::new(&name, index));
+                (expr, name)
+            })
+            .collect();
+        let mut key_columns = Vec::with_capacity(exprs.len());
+        for (position, (expr, column)) in exprs.into_iter().zip(columns).enumerate() {
+            match column {
+                Some(column) => key_columns.push(column),
+                None => {
+                    key_columns.push(projected.len());
+                    projected.push((expr, format!("{prefix}{position}")));
+                }
+            }
+        }
+        let fields = expr_fields(&projected, &plan.schema)?;
+        let mut qualified: Vec<(Option<TableReference>, FieldRef)> = schema
+            .iter()
+            .map(|(qualifier, field)| (qualifier.cloned(), Rc::clone(field)))
+            .collect();
+        qualified.extend(fields[width..].iter().map(|field| (None, Rc::clone(field))));
+        let side_schema = DFSchema::new_with_metadata(qualified, schema.metadata().clone())?;
+        let rows = plan.rows;
+        let plan = node(
+            OperatorSpec::Projection { exprs: projected },
+            vec![plan],
+            Rc::new(Schema::new(fields)),
+            rows,
+        );
+        Ok(Side { plan, schema: side_schema, keys: key_columns, width })
+    }
+
+    fn join(&self, join: &Join, ctx: &PhysicalPlanningContext) -> Result<PhysicalPlan> {
+        let (kind, swap) = join_kind(join.join_type)?;
+        let left = self.lower(&join.left, ctx)?;
+        let right = self.lower(&join.right, ctx)?;
+        let (left_keys, right_keys): (Vec<Expr>, Vec<Expr>) = join.on.iter().cloned().unzip();
+        let left = self.side(left, join.left.schema(), &left_keys, "__left_key_", ctx)?;
+        let right = self.side(right, join.right.schema(), &right_keys, "__right_key_", ctx)?;
+        let (left, right) = if swap { (right, left) } else { (left, right) };
+        let joined = left.schema.join(&right.schema)?;
+        let filter =
+            join.filter.as_ref().map(|filter| self.expr(filter, &joined, ctx)).transpose()?;
+        let names: Vec<String> =
+            join.schema.fields().iter().map(|field| field.name().clone()).collect();
+        let (left_width, right_width) = (left.width, right.width);
+        let left_all = left.plan.schema.fields().len();
+        let rows = if left.keys.is_empty() {
+            left.plan.rows.saturating_mul(right.plan.rows.max(1))
+        } else {
+            left.plan.rows.max(right.plan.rows)
+        };
+        let nested = left.keys.is_empty()
+            && matches!(kind, JoinType::Inner | JoinType::Left | JoinType::Right);
+        // The columns the logical join gives, by their place in the output of the operator.
+        let mut columns: Vec<usize> = (0..left_width).collect();
+        if !matches!(kind, JoinType::Semi | JoinType::Anti) {
+            columns.extend(left_all..left_all + right_width);
+        }
+        let plan = if nested {
+            let (kind, flipped) = match (kind, filter.is_none()) {
+                (JoinType::Inner, true) => (JoinType::Cross, false),
+                (JoinType::Right, _) => (JoinType::Left, true),
+                (kind, _) => (kind, false),
+            };
+            if flipped {
+                // A right join without an equality is the left join of its sides swapped.
+                let filter = join
+                    .filter
+                    .as_ref()
+                    .map(|filter| self.expr(filter, &right.schema.join(&left.schema)?, ctx))
+                    .transpose()?;
+                let schema = nested_schema(&right.plan.schema, &left.plan.schema);
+                let right_all = right.plan.schema.fields().len();
+                columns = (right_all..right_all + left_width).chain(0..right_width).collect();
+                node(
+                    OperatorSpec::NestedLoopJoin { kind, filter },
+                    vec![right.plan, left.plan],
+                    schema,
+                    rows,
+                )
+            } else {
+                let schema = nested_schema(&left.plan.schema, &right.plan.schema);
+                node(
+                    OperatorSpec::NestedLoopJoin { kind, filter },
+                    vec![left.plan, right.plan],
+                    schema,
+                    rows,
+                )
+            }
+        } else {
+            let schema = join_schema(kind, &left.plan.schema, &right.plan.schema);
+            let spec = HashJoinSpec {
+                kind,
+                left_keys: left.keys,
+                right_keys: right.keys,
+                filter,
+                null_equal: join.null_equality == NullEquality::NullEqualsNull,
+                null_aware: join.null_aware,
+            };
+            node(OperatorSpec::HashJoin(spec), vec![left.plan, right.plan], schema, rows)
+        };
+        if columns.len() == plan.schema.fields().len()
+            && columns.iter().enumerate().all(|(i, &c)| i == c)
+        {
+            return Ok(plan);
+        }
+        Ok(pick(plan, &columns, &names))
+    }
+
+    fn unnest(&self, unnest: &Unnest, ctx: &PhysicalPlanningContext) -> Result<PhysicalPlan> {
+        let input = self.lower(&unnest.input, ctx)?;
+        let schema = arrow(&unnest.schema);
+        let spec = UnnestSpec {
+            lists: unnest
+                .list_type_columns
+                .iter()
+                .map(|(index, list)| (*index, list.depth))
+                .collect(),
+            structs: unnest.struct_type_columns.clone(),
+            preserve_nulls: unnest.options.null_handling == NullHandling::Preserve,
+            schema: Rc::clone(&schema),
+        };
+        let rows = input.rows;
+        Ok(node(OperatorSpec::Unnest(spec), vec![input], schema, rows))
+    }
+}

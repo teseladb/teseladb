@@ -18,7 +18,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use teseladb_columns::account::{Charge, MemoryError};
-use teseladb_columns::array::{ArrayRef, UInt32Array, new_empty_array, new_null_array};
+use teseladb_columns::array::{ArrayRef, AsArray, UInt32Array, new_empty_array, new_null_array};
 use teseladb_columns::compute::take;
 use teseladb_columns::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use teseladb_columns::record_batch::{RecordBatch, RecordBatchOptions};
@@ -88,6 +88,8 @@ pub struct HashAggregate {
     group_by: Vec<(Rc<dyn PhysicalExpr>, String)>,
     key_types: Vec<DataType>,
     aggregates: Vec<Rc<AggregateFunctionExpr>>,
+    /// The `FILTER (WHERE ...)` of each aggregate: only the rows it admits reach the aggregate.
+    filters: Vec<Option<Rc<dyn PhysicalExpr>>>,
     /// The first column of the state of each aggregate in an input of the final half, and how many it has.
     state_columns: Vec<(usize, usize)>,
     input_schema: SchemaRef,
@@ -145,11 +147,13 @@ impl HashAggregate {
             }
         };
         let fanout = if group_by.is_empty() { 1 } else { DEFAULT_FANOUT };
+        let filters = vec![None; aggregates.len()];
         Ok(Self {
             mode,
             group_by,
             key_types,
             aggregates,
+            filters,
             state_columns,
             input_schema,
             schema,
@@ -175,6 +179,31 @@ impl HashAggregate {
             self.fanout = fanout.max(1);
         }
         self
+    }
+
+    /// The same aggregation where aggregate `i` reads only the rows `filters[i]` admits; the final half reads states
+    /// the partial half already filtered.
+    pub fn with_filters(mut self, filters: Vec<Option<Rc<dyn PhysicalExpr>>>) -> Self {
+        if filters.len() == self.aggregates.len() {
+            self.filters = filters;
+        }
+        self
+    }
+
+    /// The rows of `batch` the filter of each aggregate admits, `None` when it has none or reads states.
+    fn filter_masks(&self, batch: &RecordBatch) -> Result<Vec<Option<ArrayRef>>> {
+        if self.mode == AggregateMode::Final {
+            return Ok(vec![None; self.aggregates.len()]);
+        }
+        self.filters
+            .iter()
+            .map(|filter| {
+                filter
+                    .as_ref()
+                    .map(|filter| filter.evaluate(batch)?.into_array(batch.num_rows()))
+                    .transpose()
+            })
+            .collect()
     }
 
     fn new_partition(&self) -> Result<Partition> {
@@ -256,6 +285,8 @@ impl HashAggregate {
                 }
             })
             .collect::<Result<Vec<_>>>()?;
+        let masks =
+            if merge { vec![None; self.aggregates.len()] } else { self.filter_masks(batch)? };
         let mut which: Vec<Vec<usize>> = vec![Vec::new(); self.fanout];
         for (row, hash) in hashes.iter().enumerate() {
             which[partition_of(*hash, self.fanout)].push(row);
@@ -271,18 +302,24 @@ impl HashAggregate {
             let total = partition.groups.len();
             let indices = (rows_of.len() != rows)
                 .then(|| UInt32Array::from_iter_values(rows_of.iter().map(|&r| r as u32)));
-            for (accumulator, values) in partition.accumulators.iter_mut().zip(&arguments) {
-                let values = match &indices {
-                    Some(indices) => values
-                        .iter()
-                        .map(|v| take(v.as_ref(), indices, None))
-                        .collect::<std::result::Result<Vec<_>, _>>()?,
-                    None => values.clone(),
+            for ((accumulator, values), mask) in
+                partition.accumulators.iter_mut().zip(&arguments).zip(&masks)
+            {
+                let (values, mask) = match &indices {
+                    Some(indices) => (
+                        values
+                            .iter()
+                            .map(|v| take(v.as_ref(), indices, None))
+                            .collect::<std::result::Result<Vec<_>, _>>()?,
+                        mask.as_ref().map(|m| take(m.as_ref(), indices, None)).transpose()?,
+                    ),
+                    None => (values.clone(), mask.clone()),
                 };
                 if merging {
                     accumulator.merge_batch(&values, &groups, total)?;
                 } else {
-                    accumulator.update_batch(&values, &groups, None, total)?;
+                    let mask = mask.as_ref().map(|m| m.as_boolean());
+                    accumulator.update_batch(&values, &groups, mask, total)?;
                 }
             }
         }

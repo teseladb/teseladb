@@ -1,47 +1,76 @@
 //! The cut of a physical plan into stages (025 FR-039, FR-043): every keyed stage has its exchange by hash, a join
-//! without equality broadcasts its small side, what has no key is gathered at the coordinator, no keyed stage runs
-//! whole on one core, the coordinator only gathers, sorts and delivers, and `EXPLAIN` shows the stages, the
-//! exchanges and the leaf fragments by range.
+//! without equality broadcasts its right side, what has no key is gathered at the coordinator, no keyed stage runs
+//! whole on one core, the coordinator only gathers, merges and delivers, and `EXPLAIN` shows the stages, the
+//! exchanges and the leaf fragments by range. The plans are those the physical planner makes of SQL statements.
 
+mod sql;
+
+use sql::Catalogue;
+use sql::tables;
+use teseladb_sqlexec::physical_planner::OperatorSpec;
 use teseladb_sqlexec::stage::{
-    Cluster, ExchangeKind, JoinKind, PlanNode, RangeInfo, StageKind, StagedPlan, cut, explain,
+    Cluster, ExchangeKind, RangeInfo, Stage, StageKind, StagedPlan, cut, explain,
 };
 
-fn scan(collection: &str, ranges: usize, rows_per_range: u64) -> PlanNode {
-    PlanNode::Scan {
-        collection: collection.to_owned(),
-        columns: vec!["a".to_owned(), "b".to_owned()],
-        ranges: (0..ranges)
-            .map(|i| RangeInfo { id: i as u64 + 1, node: (i % 3) as u32, rows: rows_per_range })
-            .collect(),
+fn ranges(count: usize, rows: u64) -> Vec<RangeInfo> {
+    (0..count).map(|i| RangeInfo { id: i as u64 + 1, node: (i % 3) as u32, rows }).collect()
+}
+
+/// The tables of the operator queries, `events` over `events_ranges` ranges of `events_rows` rows.
+fn catalogue(events_ranges: usize, events_rows: u64) -> Catalogue {
+    let mut catalogue = Catalogue::new();
+    for (name, batches) in tables::all() {
+        let spread = match name {
+            "events" => ranges(events_ranges, events_rows),
+            "users" => ranges(3, 1_000_000),
+            "sessions" => ranges(3, 2_000_000),
+            _ => ranges(1, 50),
+        };
+        catalogue = catalogue.with_table(name, batches, spread);
     }
+    catalogue
+}
+
+fn staged(catalogue: &Catalogue, sql: &str, cluster: &Cluster) -> StagedPlan {
+    let plan = catalogue.physical(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    cut(&plan, cluster).unwrap_or_else(|e| panic!("{sql}: {e}\n{plan}"))
 }
 
 fn cluster() -> Cluster {
     Cluster::new(vec![4, 4, 4])
 }
 
-fn keyed_stages(plan: &StagedPlan) -> Vec<&teseladb_sqlexec::stage::Stage> {
+fn keyed_stages(plan: &StagedPlan) -> Vec<&Stage> {
     plan.stages.iter().filter(|stage| matches!(stage.kind, StageKind::Partitioned { .. })).collect()
 }
 
-/// The coordinator only gathers what reaches it, merges sorted runs, applies the final limit, finishes the
-/// aggregates without keys and the windows without partition, and delivers.
-fn assert_coordinator_only_gathers(plan: &StagedPlan) {
-    let coordinator = plan
-        .stages
+fn names(stage: &Stage) -> Vec<&'static str> {
+    stage.operators.iter().map(OperatorSpec::name).collect()
+}
+
+fn hash_keys(plan: &StagedPlan) -> Vec<Vec<String>> {
+    plan.exchanges
         .iter()
-        .find(|stage| stage.kind == StageKind::Coordinator)
-        .expect("a coordinator");
+        .filter_map(|exchange| match &exchange.kind {
+            ExchangeKind::Hash { keys, .. } => Some(keys.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The coordinator only gathers what reaches it, merges sorted runs, applies the final limit, finishes the
+/// aggregates without keys and the windows without partition, projects the few rows it has, and delivers.
+fn assert_coordinator_only_gathers(plan: &StagedPlan) {
+    let coordinator = plan.stages.last().expect("a coordinator");
+    assert_eq!(coordinator.kind, StageKind::Coordinator);
     for op in &coordinator.operators {
-        let name = op.split(['(', ' ']).next().unwrap_or("");
         assert!(
-            ["Gather", "SortedMerge", "Limit", "FinalAggregate", "Window", "Deliver"]
-                .contains(&name),
+            ["Gather", "SortedMerge", "Limit", "FinalAggregate", "Window", "Projection", "Deliver"]
+                .contains(&op.name()),
             "the coordinator runs {op}"
         );
     }
-    assert_eq!(coordinator.operators.last().map(String::as_str), Some("Deliver"));
+    assert_eq!(coordinator.operators.last().map(OperatorSpec::name), Some("Deliver"));
 }
 
 fn assert_keyed_stages_spread(plan: &StagedPlan, cluster: &Cluster) {
@@ -58,174 +87,138 @@ fn assert_keyed_stages_spread(plan: &StagedPlan, cluster: &Cluster) {
     }
 }
 
+fn leaf<'a>(plan: &'a StagedPlan, collection: &str) -> &'a Stage {
+    plan.stages
+        .iter()
+        .find(
+            |stage| matches!(&stage.kind, StageKind::Leaf { collection: c, .. } if c == collection),
+        )
+        .unwrap_or_else(|| panic!("a leaf of {collection}:\n{}", explain(plan)))
+}
+
 #[test]
 fn an_aggregation_by_key_is_partial_at_the_leaves_and_final_by_the_hash_of_its_key() {
-    let plan = PlanNode::Aggregate {
-        input: Box::new(scan("events", 6, 1_000_000)),
-        group_by: vec!["a".to_owned()],
-        aggregates: vec!["count(*)".to_owned()],
-    };
-    let staged = cut(&plan, &cluster()).expect("stages");
+    let staged = staged(
+        &catalogue(6, 1_000_000),
+        "SELECT country, count(*) FROM events GROUP BY country",
+        &cluster(),
+    );
     assert_keyed_stages_spread(&staged, &cluster());
     assert_coordinator_only_gathers(&staged);
-    let leaf = staged
-        .stages
-        .iter()
-        .find(|stage| matches!(stage.kind, StageKind::Leaf { .. }))
-        .expect("a leaf");
-    assert!(
-        leaf.operators.iter().any(|op| op.starts_with("PartialAggregate")),
-        "{:?}",
-        leaf.operators
-    );
-    assert!(
-        staged
-            .exchanges
-            .iter()
-            .any(|exchange| exchange.kind == ExchangeKind::Hash { keys: vec!["a".to_owned()] })
-    );
+    assert!(names(leaf(&staged, "events")).contains(&"PartialAggregate"), "{}", explain(&staged));
+    assert!(hash_keys(&staged).contains(&vec!["country".to_owned()]), "{}", explain(&staged));
+    assert!(keyed_stages(&staged).iter().any(|stage| names(stage).contains(&"FinalAggregate")));
 }
 
 #[test]
 fn an_aggregation_without_keys_is_gathered_at_the_coordinator() {
-    let plan = PlanNode::Aggregate {
-        input: Box::new(scan("events", 4, 10)),
-        group_by: Vec::new(),
-        aggregates: vec!["sum(b)".to_owned()],
-    };
-    let staged = cut(&plan, &cluster()).expect("stages");
-    assert!(keyed_stages(&staged).is_empty());
+    let staged = staged(&catalogue(4, 10), "SELECT sum(amount) FROM events", &cluster());
+    assert!(keyed_stages(&staged).is_empty(), "{}", explain(&staged));
     assert!(staged.exchanges.iter().any(|exchange| exchange.kind == ExchangeKind::Gather));
     assert_coordinator_only_gathers(&staged);
 }
 
 #[test]
 fn an_equi_join_repartitions_both_sides_by_the_hash_of_their_keys() {
-    let plan = PlanNode::Join {
-        left: Box::new(scan("orders", 6, 1_000_000)),
-        right: Box::new(scan("users", 3, 1_000_000)),
-        kind: JoinKind::Inner,
-        on: vec![("user_id".to_owned(), "id".to_owned())],
-        filter: None,
-    };
-    let staged = cut(&plan, &cluster()).expect("stages");
+    let staged = staged(
+        &catalogue(6, 1_000_000),
+        "SELECT count(*) FROM events AS e JOIN users AS u ON e.user_id = u._id",
+        &cluster(),
+    );
     assert_keyed_stages_spread(&staged, &cluster());
-    let hashes: Vec<_> = staged
-        .exchanges
-        .iter()
-        .filter_map(|exchange| match &exchange.kind {
-            ExchangeKind::Hash { keys } => Some(keys.clone()),
-            _ => None,
-        })
-        .collect();
+    let hashes = hash_keys(&staged);
     assert!(
-        hashes.contains(&vec!["user_id".to_owned()]) && hashes.contains(&vec!["id".to_owned()]),
+        hashes.contains(&vec!["user_id".to_owned()]) && hashes.contains(&vec!["_id".to_owned()]),
         "{hashes:?}"
     );
     assert_coordinator_only_gathers(&staged);
 }
 
 #[test]
-fn a_join_without_equality_broadcasts_its_small_side() {
-    let plan = PlanNode::Join {
-        left: Box::new(scan("big", 6, 1_000_000)),
-        right: Box::new(scan("small", 1, 50)),
-        kind: JoinKind::Inner,
-        on: Vec::new(),
-        filter: Some("big.a < small.b".to_owned()),
-    };
-    let staged = cut(&plan, &cluster()).expect("stages");
+fn a_join_without_equality_broadcasts_its_right_side() {
+    let staged = staged(
+        &catalogue(6, 1_000_000),
+        "SELECT count(*) FROM users AS u JOIN segments AS g ON u.score >= g.lo AND u.score < g.hi",
+        &cluster(),
+    );
     let broadcast = staged
         .exchanges
         .iter()
         .find(|exchange| exchange.kind == ExchangeKind::Broadcast)
         .expect("a broadcast");
-    let from = &staged.stages[broadcast.from];
-    let StageKind::Leaf { collection, .. } = &from.kind else {
+    let StageKind::Leaf { collection, .. } = &staged.stages[broadcast.from].kind else {
         panic!("the broadcast comes from a leaf")
     };
-    assert_eq!(collection, "small");
+    assert_eq!(collection, "segments");
+    assert!(names(leaf(&staged, "users")).contains(&"NestedLoopJoin"), "{}", explain(&staged));
     assert_coordinator_only_gathers(&staged);
 }
 
 #[test]
 fn a_window_by_partition_is_spread_and_one_without_partition_runs_at_the_coordinator() {
-    let by_partition = PlanNode::Window {
-        input: Box::new(scan("events", 6, 1000)),
-        partition_by: vec!["a".to_owned()],
-        order_by: vec!["b".to_owned()],
-        functions: vec!["row_number()".to_owned()],
-    };
-    let staged = cut(&by_partition, &cluster()).expect("stages");
+    let catalogue = catalogue(6, 1000);
+    let staged = staged(
+        &catalogue,
+        "SELECT rank() OVER (PARTITION BY country ORDER BY amount) FROM events",
+        &cluster(),
+    );
     assert_keyed_stages_spread(&staged, &cluster());
     assert_coordinator_only_gathers(&staged);
-    let whole = PlanNode::Window {
-        input: Box::new(scan("events", 6, 1000)),
-        partition_by: Vec::new(),
-        order_by: vec!["b".to_owned()],
-        functions: vec!["rank()".to_owned()],
-    };
-    let staged = cut(&whole, &cluster()).expect("stages");
-    assert!(keyed_stages(&staged).is_empty());
+    let keyed = keyed_stages(&staged);
+    assert!(
+        keyed.iter().any(|stage| names(stage).starts_with(&["Sort", "Window"])),
+        "{}",
+        explain(&staged)
+    );
+    let staged = staged_whole(&catalogue);
+    assert!(keyed_stages(&staged).is_empty(), "{}", explain(&staged));
     assert_coordinator_only_gathers(&staged);
+}
+
+fn staged_whole(catalogue: &Catalogue) -> StagedPlan {
+    staged(catalogue, "SELECT rank() OVER (ORDER BY amount) FROM events", &cluster())
 }
 
 #[test]
 fn an_order_with_a_limit_sorts_at_the_leaves_and_merges_at_the_coordinator() {
-    let plan = PlanNode::Sort {
-        input: Box::new(scan("events", 6, 1000)),
-        keys: vec!["b DESC".to_owned()],
-        fetch: Some(10),
-    };
-    let staged = cut(&plan, &cluster()).expect("stages");
-    let leaf = staged
-        .stages
-        .iter()
-        .find(|stage| matches!(stage.kind, StageKind::Leaf { .. }))
-        .expect("a leaf");
-    assert!(leaf.operators.iter().any(|op| op.starts_with("TopK")), "{:?}", leaf.operators);
-    let coordinator = staged
-        .stages
-        .iter()
-        .find(|stage| stage.kind == StageKind::Coordinator)
-        .expect("coordinator");
-    assert!(
-        coordinator.operators.iter().any(|op| op.starts_with("SortedMerge")),
-        "{:?}",
-        coordinator.operators
+    let staged = staged(
+        &catalogue(6, 1000),
+        "SELECT _id FROM events ORDER BY amount DESC LIMIT 10",
+        &cluster(),
     );
+    let sorts = leaf(&staged, "events")
+        .operators
+        .iter()
+        .any(|op| matches!(op, OperatorSpec::Sort { fetch: Some(10), .. }));
+    assert!(sorts, "{}", explain(&staged));
+    let coordinator = staged.stages.last().expect("coordinator");
+    assert!(names(coordinator).contains(&"SortedMerge"), "{}", explain(&staged));
     assert_coordinator_only_gathers(&staged);
 }
 
 #[test]
 fn explain_shows_the_stages_the_exchanges_and_the_leaf_fragments_by_range() {
-    let plan = PlanNode::Sort {
-        input: Box::new(PlanNode::Aggregate {
-            input: Box::new(PlanNode::Filter {
-                input: Box::new(scan("events", 3, 100)),
-                predicate: "b > 1".to_owned(),
-            }),
-            group_by: vec!["a".to_owned()],
-            aggregates: vec!["count(*)".to_owned()],
-        }),
-        keys: vec!["a".to_owned()],
-        fetch: None,
-    };
-    let text = explain(&cut(&plan, &cluster()).expect("stages"));
+    let text = explain(&staged(
+        &catalogue(3, 100),
+        "SELECT country, count(*) FROM events WHERE amount > 1 GROUP BY country ORDER BY country",
+        &cluster(),
+    ));
     for expected in [
         "Stage 0",
         "leaf events",
         "range 1 on node 0",
         "range 2 on node 1",
         "range 3 on node 2",
-        "Filter(b > 1)",
+        "Scan(events: ",
+        " where ",
         "PartialAggregate",
-        "exchange hash [a]",
+        "exchange hash [country]",
         "partitioned over 12 cores",
         "FinalAggregate",
         "exchange gather",
         "coordinator",
         "SortedMerge",
+        "Deliver",
     ] {
         assert!(text.contains(expected), "EXPLAIN lacks {expected:?}:\n{text}");
     }
@@ -233,12 +226,17 @@ fn explain_shows_the_stages_the_exchanges_and_the_leaf_fragments_by_range() {
 
 #[test]
 fn a_cluster_of_one_core_still_cuts_but_says_its_keyed_stage_has_one_partition() {
-    let plan = PlanNode::Aggregate {
-        input: Box::new(scan("events", 2, 10)),
-        group_by: vec!["a".to_owned()],
-        aggregates: vec!["count(*)".to_owned()],
-    };
-    let staged = cut(&plan, &Cluster::new(vec![1])).expect("stages");
+    let staged = staged(
+        &catalogue(2, 10),
+        "SELECT country, count(*) FROM events GROUP BY country",
+        &Cluster::new(vec![1]),
+    );
     let stage = keyed_stages(&staged)[0];
     assert_eq!(stage.kind, StageKind::Partitioned { partitions: vec![(0, 0)] });
+}
+
+#[test]
+fn a_cluster_without_cores_has_no_stages() {
+    let plan = catalogue(2, 10).physical("SELECT count(*) FROM events").expect("a plan");
+    assert!(cut(&plan, &Cluster::new(Vec::new())).is_err());
 }
