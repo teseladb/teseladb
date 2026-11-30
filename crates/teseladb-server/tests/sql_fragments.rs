@@ -20,6 +20,7 @@ use teseladb_server::sql_fragments::{
     Coordination, FragmentRun, MOST_PIECES_AWAY, Outcome, PieceOut, Progress, Verdict, end_frame,
     next_tick, read_mark,
 };
+use teseladb_sqlexec::counters::RemoteCounters;
 use teseladb_sqlexec::driver::MemorySpillStore;
 use teseladb_sqlexec::error::{CodedError, code_of};
 use teseladb_sqlexec::fragment::OutKind;
@@ -55,6 +56,28 @@ fn a_fragment_gives_every_row_of_its_range_once_telling_its_pieces_first_and_its
     for receiver in &exchange.receivers {
         assert!(receiver.is_finished());
     }
+}
+
+/// FR-039: the `SqlEnd` of a fragment that ends well carries what its operators did over every piece, by their
+/// number, for its coordinator's `EXPLAIN ANALYZE`.
+#[test]
+fn a_fragment_that_ends_well_tells_its_coordinator_what_its_operators_did() {
+    let mut host = Host::new(10_000, 1_000);
+    let mut fragment = open(&mut host, OutKind::Gather, 1);
+    let mut exchange = Exchange::new(1, 1);
+    exchange.open(&mut fragment);
+    let progress = run(&mut fragment, &mut host, &mut exchange, 100_000);
+    assert_eq!(progress, Some(Progress::Ended(Outcome::Done)));
+    let last = exchange.to_coordinator.last().expect("a last frame");
+    let SqlFrame::End { reason: SqlEndReason::Done, counters, .. } = last else {
+        panic!("its end last: {last:?}")
+    };
+    let counters = RemoteCounters::decode(counters).expect("counters of this version");
+    assert_eq!(&counters, fragment.counters());
+    let reader = counters.operators.first().expect("the reader counted");
+    assert_eq!(reader.rows, 10_000, "every row of the ten pieces");
+    assert!(reader.batches >= 10, "{reader:?}");
+    assert!(counters.operators.iter().all(|op| op.steps > 0), "{counters:?}");
 }
 
 #[test]
@@ -404,6 +427,9 @@ fn pieces_read_away_in_any_order_give_every_row_once_and_end_their_fragment() {
         }
         // Every piece was read away: ten plans, each at the fragment's mark, after the cut.
         assert_eq!(host.marks.borrow().len(), 11);
+        // What the pieces read away counted reaches the fragment's counters (FR-039).
+        let reader = fragment.counters().operators.first().copied().unwrap_or_default();
+        assert_eq!(reader.rows, 10_000, "{kind:?}");
     }
 }
 

@@ -24,7 +24,8 @@ use teseladb_columns::time::DateTime;
 use teseladb_io::engine::wait;
 use teseladb_io::peer::{SqlBatch, SqlBatchBody, SqlEndReason, SqlFragment, SqlFrame};
 use teseladb_sqlexec::budget::Budget;
-use teseladb_sqlexec::driver::{Advance, Node, Stepper};
+use teseladb_sqlexec::counters::RemoteCounters;
+use teseladb_sqlexec::driver::{Advance, Node, PlanStats, Stepper};
 use teseladb_sqlexec::error::max_time_expired;
 use teseladb_sqlexec::exchange::{ExchangeReceiver, ExchangeSender, Partitioning};
 use teseladb_sqlexec::fragment_expr::node_functions;
@@ -32,14 +33,14 @@ use teseladb_sqlexec::keyed::{StageSpec, input_schema, stage_operators};
 use teseladb_sqlexec::operator::{FunctionEnv, Inputs, IoRequest, Operator, StatementEnv, Step};
 use teseladb_sqlplan::common::config::ConfigOptions;
 use teseladb_sqlplan::common::{Result, SqlError};
-use teseladb_types::{Bytes, NodeId};
+use teseladb_types::NodeId;
 
 use crate::sql::spill::FragmentStore;
 use crate::sql_exchange::{
     self, Endpoint, Inbox, MAX_FRAME_ROWS_BYTES, batch_from_wire, batch_to_wire, credit_to_wire,
 };
 use crate::sql_fragments::FragmentSpill;
-use crate::sql_fragments::{end_frame, statement_seed};
+use crate::sql_fragments::{counters_bytes, end_frame, micros_since, statement_seed};
 use crate::sql_host::FragmentNode;
 
 /// How long the loop of a partition parks at most while it waits for a frame.
@@ -223,16 +224,18 @@ pub fn run(me: NodeId, coordinator: NodeId, frame: SqlFragment, node: &FragmentN
             return;
         }
     };
-    let answer = drive(me, coordinator, (&frame, &spec, &inbox), (&mut store, node));
+    let mut counters = RemoteCounters::default();
+    let answer = drive(me, coordinator, (&frame, &spec, &inbox), (&mut store, node), &mut counters);
     // The partition's files go however it ends.
     store.clear();
     match answer {
         Ok(true) => {
+            // What its operator did and the peak of its memory, for `EXPLAIN ANALYZE` (FR-039).
             let done = SqlFrame::End {
                 statement,
                 fragment: Some(fragment),
                 reason: SqlEndReason::Done,
-                counters: Bytes::default(),
+                counters: counters_bytes(&counters),
             };
             sql_exchange::send(me, coordinator, done);
         }
@@ -262,12 +265,14 @@ fn statement_env(
     Ok((env, known, Rc::new(config)))
 }
 
-/// Drives the partition to its end: `true` when it gave everything, `false` when `SqlEnd` ended it.
+/// Drives the partition to its end: `true` when it gave everything, `false` when `SqlEnd` ended it. What its operator
+/// did (its receivers' steps with it) and the peak of its memory go to `counters`.
 fn drive(
     me: NodeId,
     coordinator: NodeId,
     (frame, spec, inbox): (&SqlFragment, &StageSpec, &Inbox),
     (store, node): (&mut FragmentStore, &FragmentNode),
+    counters: &mut RemoteCounters,
 ) -> Result<bool> {
     let (env, functions, config) = statement_env(spec, node)?;
     let schemas = spec
@@ -307,7 +312,10 @@ fn drive(
             }))
         })
         .collect();
-    let (mut root, schema) = stage_operators(spec, inputs, &functions, &config)?;
+    let (root, schema) = stage_operators(spec, inputs, &functions, &config)?;
+    // The partition's one operator, the keyed stage's, as `EXPLAIN` shows it (FR-039).
+    let stats = Rc::new(PlanStats::default());
+    let mut root = root.counted(&stats, 0);
     let mut sender = ExchangeSender::try_new(
         frame.exchange,
         frame.fragment,
@@ -333,6 +341,8 @@ fn drive(
         }
         partition.flush();
         if finished && partition.sender.waiting_frames() == 0 {
+            counters.add(&stats.all());
+            counters.held(env.memory.peak() as u64);
             return Ok(true);
         }
         if crate::clock::wall_ms() >= frame.deadline_ms {
@@ -350,6 +360,7 @@ fn drive(
                 }
                 store.execute(request)
             })?;
+            stepper.charge(&root, micros_since(start));
             crate::sql::metrics::step(operator, start.elapsed(), node.budget());
             match advanced {
                 Advance::Batch(batch) => {
