@@ -1,0 +1,145 @@
+//! The aggregation by hash (025 FR-032): its partial and final halves, millions of groups, a table built in stretches
+//! under a bounded budget, and the spill of its partitions to the temporary store with their merge afterwards.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use common::aggregates::{Kind, aggregate};
+use common::*;
+use teseladb_columns::datatypes::SchemaRef;
+use teseladb_sqlexec::aggregate::{AggregateMode, HashAggregate};
+use teseladb_sqlexec::driver::{Driver, Node};
+use teseladb_sqlexec::physical_expr::PhysicalExpr;
+use teseladb_sqlexec::physical_expr::expressions::col;
+use teseladb_sqlexec::source::BatchSource;
+
+type Groups = BTreeMap<i64, (Option<i64>, Option<i64>)>;
+
+fn by_key(schema: &SchemaRef, key: &str) -> Vec<(Rc<dyn PhysicalExpr>, String)> {
+    vec![(col(key, schema).expect("the key"), key.to_owned())]
+}
+
+/// `SELECT key, test_sum(n), test_count(n) ... GROUP BY key` in `mode` over `input`.
+fn grouped(mode: AggregateMode, key: &str, input: Node) -> Node {
+    let schema = input.op().schema();
+    let source_schema = numbers_schema();
+    let aggregates = vec![
+        aggregate(Kind::Sum, "n", &source_schema, "total"),
+        aggregate(Kind::Count, "n", &source_schema, "rows"),
+    ];
+    // The final half reads the key by its name in the output of the partial half.
+    let group_by = by_key(&schema, key);
+    let op = HashAggregate::try_new(mode, group_by, aggregates, schema).expect("an aggregation");
+    Node::new(Box::new(op), vec![input])
+}
+
+fn source(count: i64) -> Node {
+    Node::leaf(Box::new(BatchSource::new(numbers_schema(), numbers(count, 1024))))
+}
+
+fn groups_of(batches: &[teseladb_sqlexec::operator::Batch]) -> Groups {
+    let keys = ints(batches, 0);
+    let sums = ints(batches, 1);
+    let counts = ints(batches, 2);
+    let mut groups = Groups::new();
+    for ((key, sum), count) in keys.into_iter().zip(sums).zip(counts) {
+        let previous = groups.insert(key.expect("a key"), (sum, count));
+        assert!(previous.is_none(), "a group appears twice");
+    }
+    groups
+}
+
+fn oracle(count: i64, key: impl Fn(i64) -> i64) -> Groups {
+    let mut groups = Groups::new();
+    for n in 0..count {
+        let entry = groups.entry(key(n)).or_insert((Some(0), Some(0)));
+        entry.0 = entry.0.map(|sum| sum + n);
+        entry.1 = entry.1.map(|rows| rows + 1);
+    }
+    groups
+}
+
+#[test]
+fn the_single_aggregation_gives_each_group_its_sum_and_count() {
+    let (out, _) =
+        run_with(&env(), &mut grouped(AggregateMode::Single, "k", source(100_000)), Some(97));
+    assert_eq!(groups_of(&out), oracle(100_000, |n| n % 7));
+}
+
+#[test]
+fn the_final_half_over_the_partial_half_gives_what_the_single_gives() {
+    let partial = grouped(AggregateMode::Partial, "k", source(50_000));
+    let (out, _) = run_with(&env(), &mut grouped(AggregateMode::Final, "k", partial), None);
+    assert_eq!(groups_of(&out), oracle(50_000, |n| n % 7));
+}
+
+#[test]
+fn the_aggregation_gives_the_same_batches_under_any_budget() {
+    assert_contract("aggregation", || grouped(AggregateMode::Single, "n", source(20_000)));
+    assert_contract("partial aggregation", || grouped(AggregateMode::Partial, "k", source(20_000)));
+}
+
+#[test]
+fn a_million_groups_are_built_in_stretches_and_all_come_out() {
+    let env = env();
+    let mut driver = Driver::with_units(&env, 4096);
+    let out = driver
+        .run(&mut grouped(AggregateMode::Single, "n", source(1_000_000)))
+        .expect("the run ends");
+    assert_eq!(rows(&out), 1_000_000);
+    assert_eq!(driver.stats.over_budget, 0, "{:?}", driver.stats);
+    let groups = groups_of(&out);
+    assert_eq!(groups.get(&999_999), Some(&(Some(999_999), Some(1))));
+}
+
+#[test]
+fn a_final_aggregation_over_its_limit_spills_its_partitions_and_merges_them_back() {
+    // 200,000 groups hold some 12 MB: over a limit of 4 MiB, under 16 partitions of it.
+    let env = env().with_operator_memory_limit(4 << 20);
+    let mut driver = Driver::with_units(&env, 997);
+    let partial = grouped(AggregateMode::Partial, "n", source(200_000));
+    let out = driver.run(&mut grouped(AggregateMode::Final, "n", partial)).expect("the run ends");
+    assert!(driver.store.written_bytes > 0, "nothing was spilled");
+    assert!(driver.store.largest_chunk <= 1 << 20);
+    assert_eq!(driver.store.open_files(), 0, "the spill files are removed");
+    assert_eq!(groups_of(&out), oracle(200_000, |n| n));
+}
+
+#[test]
+fn a_partial_aggregation_over_its_limit_emits_early_and_the_final_half_still_merges() {
+    let mut partial = grouped(AggregateMode::Partial, "n", source(100_000));
+    let schema = partial.op().schema();
+    let (states, _) =
+        run_with(&env().with_operator_memory_limit(256 << 10), &mut partial, Some(500));
+    assert!(rows(&states) > 100_000 / 16, "the partial half gave its states more than once");
+    let states = Node::leaf(Box::new(BatchSource::new(schema, states)));
+    let (out, _) = run_with(&env(), &mut grouped(AggregateMode::Final, "n", states), Some(500));
+    assert_eq!(groups_of(&out), oracle(100_000, |n| n));
+}
+
+#[test]
+fn a_spilled_partition_that_does_not_fit_when_merged_fails_with_exceeded_memory_limit() {
+    let env = env().with_operator_memory_limit(256 << 10);
+    let error = Driver::with_units(&env, 997)
+        .run(&mut grouped(AggregateMode::Single, "n", source(200_000)))
+        .expect_err("a sixteenth of the groups is over the limit");
+    assert_eq!(teseladb_sqlexec::error::code_of(&error), Some(146), "{error}");
+}
+
+#[test]
+fn an_aggregation_without_groups_over_no_rows_gives_one_row() {
+    let schema = numbers_schema();
+    let aggregates = vec![
+        aggregate(Kind::Sum, "n", &schema, "total"),
+        aggregate(Kind::Count, "n", &schema, "rows"),
+    ];
+    let op = HashAggregate::try_new(AggregateMode::Single, Vec::new(), aggregates, schema)
+        .expect("an aggregation");
+    let empty = Node::leaf(Box::new(BatchSource::new(numbers_schema(), Vec::new())));
+    let (out, _) = run_with(&env(), &mut Node::new(Box::new(op), vec![empty]), None);
+    assert_eq!(rows(&out), 1);
+    assert_eq!(ints(&out, 0), vec![None]);
+    assert_eq!(ints(&out, 1), vec![Some(0)]);
+}

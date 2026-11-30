@@ -1,0 +1,16 @@
+[package]
+name = "teseladb-objstore"
+version = "0.1.0"
+description = "The client of the object store of the cold tier: signed requests, their replies, retries and uploads in parts, without I/O."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+teseladb-auth = { path = "../teseladb-auth" }
+teseladb-hash.workspace = true
+teseladb-http.workspace = true

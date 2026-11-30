@@ -306,7 +306,7 @@ fn closing_a_statement_or_a_portal_completes() {
 
 #[test]
 fn the_tools_default_database_is_taken_as_none() {
-    let tools_default = teseladb_names::BI_TOOLS_DEFAULT_DATABASE;
+    let tools_default = teseladb_names::SQL_WIRE_DEFAULT_DATABASE;
     for (database, expected) in
         [(Some(tools_default), None), (Some("shop"), Some("shop")), (None, None)]
     {

@@ -47,9 +47,20 @@ pub const KIND_FENCE: u16 = 16;
 /// [`KIND_WRITE_COUNTED`] (007 FR-039), 2 [`KIND_RESOLVE_INTENTS_COUNTED`], 3
 /// [`KIND_WRITE_REACHING`], [`KIND_SPLIT_REACHING`] and [`KIND_MERGE_REACHING`], 4 the writes
 /// that number their new documents ([`FORMAT_LOCAL_IDS`]), 5 [`KIND_WRITE_SIZED`],
-/// [`KIND_RESOLVE_INTENTS_SIZED`] and [`KIND_ADJUST_SIZED`]. A node records it in Group 0 (FR-027),
-/// and a leader writes a command of a format only once every node that is not removed records it.
-pub const FORMAT: u8 = 5;
+/// [`KIND_RESOLVE_INTENTS_SIZED`] and [`KIND_ADJUST_SIZED`], 6 [`KIND_FREEZE`], [`KIND_RELEASE`]
+/// and [`KIND_MERGE_ARCHIVE`]. A node records it in Group 0 (FR-027), and a leader writes a
+/// command of a format only once every node that is not removed records it.
+pub const FORMAT: u8 = 6;
+/// The format of the cold tier's commands (025 FR-056, FR-065): [`KIND_FREEZE`],
+/// [`KIND_RELEASE`] and [`KIND_MERGE_ARCHIVE`].
+pub const FORMAT_ARCHIVE: u8 = 6;
+/// `kind` of [`Command::Freeze`] (025 FR-065).
+pub const KIND_FREEZE: u16 = 26;
+/// `kind` of [`Command::Release`] (025 FR-065).
+pub const KIND_RELEASE: u16 = 27;
+/// `kind` of a [`Command::Merge`] whose absorbed state carries the cold tier's cuts and released
+/// windows (025 FR-065), with the greatest keys of its records as [`KIND_MERGE_REACHING`].
+pub const KIND_MERGE_ARCHIVE: u16 = 28;
 /// The format whose writes put the range's next local identifier (009 FR-023,
 /// [`crate::sm::next_local_key`]), a key a node of the version before refuses as outside the
 /// range.
@@ -161,6 +172,8 @@ pub struct Absorbed {
     pub records: Vec<CopiedRecord>,
     /// Its write fences (018, [`crate::fence`]).
     pub fences: Vec<crate::fence::Span>,
+    /// Its cold tier's cuts and released windows (025 FR-065, [`crate::archive`]).
+    pub archive: crate::archive::Archive,
 }
 
 /// An intent written by a [`Command::PutIntents`] at the entry's mark.
@@ -317,6 +330,40 @@ pub enum Command {
         /// Whether the fence goes up.
         on: bool,
     },
+    /// Raises the cut of the collection whose documents are `[start, end)` in the range to `below`
+    /// on its rule's date field `field` (025 FR-065): from this entry a write of a document whose
+    /// field is a date below the cut is refused ([`crate::sm::RangeOutput::Frozen`]). A cut that
+    /// does not rise changes nothing ([`crate::sm::RangeOutput::ArchiveRefused`]).
+    Freeze {
+        /// First key of the collection's documents in the range.
+        start: Vec<u8>,
+        /// End of them (excluded).
+        end: Vec<u8>,
+        /// The rule's date field, a dotted path.
+        field: String,
+        /// The cut, in milliseconds since the epoch.
+        below: i64,
+    },
+    /// Notes the window `[low, high)` of the keys `[from, to)` of the collection whose documents
+    /// are `[start, end)` as released to the file of manifest entry `entry` (025 FR-065): from
+    /// this entry's mark the reads hide the local documents of the window and read the file's.
+    /// The leader proposes it once the catalog applied the entry.
+    Release {
+        /// First key of the collection's documents in the range.
+        start: Vec<u8>,
+        /// End of them (excluded).
+        end: Vec<u8>,
+        /// First key of the released span.
+        from: Vec<u8>,
+        /// End of the released span (excluded).
+        to: Vec<u8>,
+        /// First date of the window ([`crate::archive::FIRST`] for the first one).
+        low: i64,
+        /// First date past the window.
+        high: i64,
+        /// The manifest entry whose file holds the window's rows.
+        entry: u64,
+    },
     /// The live documents of each collection that the leader counted at entry `base` (007
     /// FR-039): each replica adds the changes its counted writes made after `base`, and its
     /// counts are exact again if no entry left them estimated after it.
@@ -467,6 +514,7 @@ impl Command {
             Command::Split { .. } => KIND_SPLIT,
             Command::SplitGenesis { .. } => KIND_SPLIT_GENESIS,
             Command::MergeFreeze { .. } => KIND_MERGE_FREEZE,
+            Command::Merge { absorb: Some(a), .. } if !a.archive.is_empty() => KIND_MERGE_ARCHIVE,
             Command::Merge { absorb: Some(a), .. }
                 if a.records.iter().any(|r| r.reach.is_some()) =>
             {
@@ -480,8 +528,25 @@ impl Command {
             Command::ResolveIntents { docs: None, .. } => KIND_RESOLVE_INTENTS,
             Command::PushTxn { .. } => KIND_PUSH_TXN,
             Command::Fence { .. } => KIND_FENCE,
+            Command::Freeze { .. } => KIND_FREEZE,
+            Command::Release { .. } => KIND_RELEASE,
             Command::AdjustCounts { sizes: Some(_), .. } => KIND_ADJUST_SIZED,
             Command::AdjustCounts { sizes: None, .. } => KIND_ADJUST_COUNTS,
+        }
+    }
+
+    /// The least format a node reads the command in ([`FORMAT`]): a leader proposes it only once
+    /// every node that is not removed records that format (025 FR-056). The commands of the first
+    /// format are 0.
+    #[must_use]
+    pub fn format(&self) -> u8 {
+        match self.kind() {
+            KIND_WRITE_COUNTED | KIND_ADJUST_COUNTS => FORMAT_COUNTED,
+            KIND_RESOLVE_INTENTS_COUNTED => FORMAT_RESOLVE_COUNTED,
+            KIND_WRITE_REACHING | KIND_SPLIT_REACHING | KIND_MERGE_REACHING => FORMAT_REACHING,
+            KIND_WRITE_SIZED | KIND_RESOLVE_INTENTS_SIZED | KIND_ADJUST_SIZED => FORMAT_SIZED,
+            KIND_FREEZE | KIND_RELEASE | KIND_MERGE_ARCHIVE => FORMAT_ARCHIVE,
+            _ => 0,
         }
     }
 
@@ -547,13 +612,22 @@ impl Command {
                     e.u64(a.live);
                     put_copied(&mut e, &a.records);
                     crate::fence::put(&mut e, &a.fences);
-                    if self.kind() == KIND_MERGE_REACHING {
+                    if matches!(self.kind(), KIND_MERGE_REACHING | KIND_MERGE_ARCHIVE) {
                         put_reaches(&mut e, &a.records);
+                    }
+                    if self.kind() == KIND_MERGE_ARCHIVE {
+                        a.archive.put(&mut e);
                     }
                 }
             }
             Command::Fence { start, end, on } => {
                 e.bytes(start).bytes(end).bool(*on);
+            }
+            Command::Freeze { start, end, field, below } => {
+                e.bytes(start).bytes(end).str(field).i64(*below);
+            }
+            Command::Release { start, end, from, to, low, high, entry } => {
+                e.bytes(start).bytes(end).bytes(from).bytes(to).i64(*low).i64(*high).u64(*entry);
             }
             Command::AdjustCounts { base, counts, sizes } => {
                 e.u64(*base).var(counts.len() as u64);
@@ -674,6 +748,17 @@ impl Command {
                 let (start, end) = (d.bytes()?.to_vec(), d.bytes()?.to_vec());
                 Command::Fence { start, end, on: d.bool()? }
             }
+            KIND_FREEZE => {
+                let (start, end) = (d.bytes()?.to_vec(), d.bytes()?.to_vec());
+                let field = d.str()?.to_owned();
+                Command::Freeze { start, end, field, below: d.i64()? }
+            }
+            KIND_RELEASE => {
+                let (start, end) = (d.bytes()?.to_vec(), d.bytes()?.to_vec());
+                let (from, to) = (d.bytes()?.to_vec(), d.bytes()?.to_vec());
+                let (low, high, entry) = (d.i64()?, d.i64()?, d.u64()?);
+                Command::Release { start, end, from, to, low, high, entry }
+            }
             KIND_ADJUST_COUNTS | KIND_ADJUST_SIZED => {
                 let (base, n) = (d.u64()?, d.var()?);
                 let mut counts = Vec::new();
@@ -693,17 +778,21 @@ impl Command {
                 };
                 Command::AdjustCounts { base, counts, sizes }
             }
-            KIND_MERGE | KIND_MERGE_REACHING => {
+            KIND_MERGE | KIND_MERGE_REACHING | KIND_MERGE_ARCHIVE => {
                 let (right, merge) = (GroupId(d.u64()?), d.u64()?);
                 let absorb = if d.bool()? {
                     let end = d.bytes()?.to_vec();
                     let (gc, mark, live) = (get_hlc(&mut d)?, get_hlc(&mut d)?, d.u64()?);
                     let mut records = get_copied(&mut d)?;
                     let fences = crate::fence::get(&mut d)?;
-                    if kind == KIND_MERGE_REACHING {
+                    if kind != KIND_MERGE {
                         get_reaches(&mut d, &mut records)?;
                     }
-                    Some(Absorbed { end, gc, mark, live, records, fences })
+                    let archive = match kind == KIND_MERGE_ARCHIVE {
+                        true => crate::archive::Archive::get(&mut d)?,
+                        false => crate::archive::Archive::default(),
+                    };
+                    Some(Absorbed { end, gc, mark, live, records, fences, archive })
                 } else {
                     None
                 };

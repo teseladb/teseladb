@@ -33,3 +33,4 @@ teseladb-txn = { path = "../../crates/teseladb-txn" }
 teseladb-wire = { path = "../../crates/teseladb-wire" }
 teseladb-search = { path = "../../crates/teseladb-search" }
 teseladb-hlc = { path = "../../crates/teseladb-hlc" }
+teseladb-objstore = { path = "../../crates/teseladb-objstore" }

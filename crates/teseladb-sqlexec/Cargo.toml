@@ -1,0 +1,20 @@
+[package]
+name = "teseladb-sqlexec"
+version = "0.1.0"
+description = "The execution of a SQL statement: physical expressions and operators as step-driven state machines."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+# Brought code keeps the licence it came with (NOTICE, LICENSE-APACHE).
+license = "Apache-2.0"
+
+[lints]
+workspace = true
+
+[dependencies]
+teseladb-columns = { path = "../teseladb-columns" }
+teseladb-hash.workspace = true
+teseladb-sqlplan = { path = "../teseladb-sqlplan" }
+
+[dev-dependencies]
+teseladb-sqltest = { path = "../teseladb-sqltest" }

@@ -1,0 +1,660 @@
+//! The aggregation by hash (025 FR-032), with its partial and final halves.
+//!
+//! The algorithm is the original's: the group keys of each row become bytes in the row format, a hash table maps
+//! them to the number of their group, and the accumulators of the aggregate functions keep the state of every group
+//! (`GroupsAccumulator`); the partial half gives the states, the final half merges them and evaluates. The wrapper is
+//! the node's:
+//!
+//! - the groups are split into partitions by the hash of their keys, each with its table and its accumulators;
+//! - a step reads as many rows as its budget pays for, and the table grows in stretches;
+//! - past its memory limit, the partial half gives its states early and starts again, and the final half writes the
+//!   largest partition to the temporary store in chunks of at most 1 MiB; at the end each written partition is read
+//!   back and merged alone, so the memory of the merge is that of one partition;
+//! - the result comes out partition by partition in batches of `batch_rows` rows.
+
+mod groups;
+
+use std::collections::VecDeque;
+use std::rc::Rc;
+
+use teseladb_columns::account::MemoryError;
+use teseladb_columns::array::{ArrayRef, UInt32Array, new_empty_array, new_null_array};
+use teseladb_columns::compute::take;
+use teseladb_columns::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
+use teseladb_columns::record_batch::{RecordBatch, RecordBatchOptions};
+use teseladb_sqlplan::common::{Result, SqlError};
+use teseladb_sqlplan::expr::{EmitTo, GroupsAccumulator};
+
+use self::groups::{GroupTable, KeyRows};
+use crate::budget::Budget;
+use crate::cut::{rows_bytes, rows_within};
+use crate::error;
+use crate::operator::{Batch, InputId, Inputs, Operator, SpillFile, StatementEnv, Step};
+use crate::physical_expr::PhysicalExpr;
+use crate::physical_expr::aggregate::AggregateFunctionExpr;
+use crate::spill::{ReadStep, SpillCodec, SpillReader, SpillWriter};
+
+const INPUT: InputId = InputId(0);
+/// The partitions of the groups of an aggregation with keys.
+pub const DEFAULT_FANOUT: usize = 16;
+
+/// Which half of the aggregation an operator runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AggregateMode {
+    /// Reads rows and gives the state of each group.
+    Partial,
+    /// Reads states and gives the value of each group.
+    Final,
+    /// Reads rows and gives the value of each group.
+    Single,
+}
+
+/// The groups and accumulators of one partition, and where it was spilled.
+struct Partition {
+    groups: GroupTable,
+    accumulators: Vec<Box<dyn GroupsAccumulator>>,
+    spilled: Option<SpillFile>,
+}
+
+impl std::fmt::Debug for Partition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Partition")
+            .field("groups", &self.groups.len())
+            .field("accumulators", &self.accumulators.len())
+            .field("spilled", &self.spilled)
+            .finish()
+    }
+}
+
+#[derive(Debug)]
+enum Phase {
+    /// Reads its input.
+    Reading,
+    /// Gives the partitions one by one: `next` is the position, in `order`, of the partition to give after `ready`;
+    /// `usize::MAX` marks the states the partial half gives early, after which it reads again.
+    Emitting { next: usize, ready: VecDeque<Batch> },
+    /// Merges back from the temporary store the partition at `position` of the order of emission; `read` holds the
+    /// states of the last chunk and the first of them not merged yet.
+    Merging { position: usize, reader: SpillReader, read: Option<(Batch, usize)> },
+    /// Gave everything.
+    Done,
+}
+
+/// The aggregation by hash.
+#[derive(Debug)]
+pub struct HashAggregate {
+    mode: AggregateMode,
+    group_by: Vec<(Rc<dyn PhysicalExpr>, String)>,
+    key_types: Vec<DataType>,
+    aggregates: Vec<Rc<AggregateFunctionExpr>>,
+    /// The first column of the state of each aggregate in an input of the final half, and how many it has.
+    state_columns: Vec<(usize, usize)>,
+    input_schema: SchemaRef,
+    schema: SchemaRef,
+    state_schema: SchemaRef,
+    fanout: usize,
+    keys: Option<KeyRows>,
+    partitions: Vec<Partition>,
+    codec: Option<SpillCodec>,
+    writer: SpillWriter,
+    pending: Option<(Batch, usize)>,
+    phase: Phase,
+    order: Vec<usize>,
+    input_rows: u64,
+    hashes: Vec<u64>,
+    groups: Vec<usize>,
+}
+
+impl HashAggregate {
+    /// The aggregation in `mode` of an input with `input_schema`, by the keys `group_by`, of `aggregates`.
+    pub fn try_new(
+        mode: AggregateMode,
+        group_by: Vec<(Rc<dyn PhysicalExpr>, String)>,
+        aggregates: Vec<Rc<AggregateFunctionExpr>>,
+        input_schema: SchemaRef,
+    ) -> Result<Self> {
+        let key_fields = group_by
+            .iter()
+            .map(|(expr, name)| {
+                let field = expr.return_field(&input_schema)?;
+                Ok(Field::new(name, field.data_type().clone(), field.is_nullable()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // Without keys every row is in one group: the key of all of them is one null.
+        let key_types = if group_by.is_empty() {
+            vec![DataType::Null]
+        } else {
+            key_fields.iter().map(|field| field.data_type().clone()).collect()
+        };
+        let mut state_fields: Vec<FieldRef> = key_fields.iter().cloned().map(Rc::new).collect();
+        let mut state_columns = Vec::with_capacity(aggregates.len());
+        for aggregate in &aggregates {
+            let fields = aggregate.state_fields()?;
+            state_columns.push((state_fields.len(), fields.len()));
+            state_fields.extend(fields);
+        }
+        let state_schema = Rc::new(Schema::new(state_fields));
+        let schema = match mode {
+            AggregateMode::Partial => state_schema.clone(),
+            AggregateMode::Final | AggregateMode::Single => {
+                let mut fields: Vec<FieldRef> = key_fields.into_iter().map(Rc::new).collect();
+                fields.extend(aggregates.iter().map(|aggregate| aggregate.field()));
+                Rc::new(Schema::new(fields))
+            }
+        };
+        let fanout = if group_by.is_empty() { 1 } else { DEFAULT_FANOUT };
+        Ok(Self {
+            mode,
+            group_by,
+            key_types,
+            aggregates,
+            state_columns,
+            input_schema,
+            schema,
+            state_schema,
+            fanout,
+            keys: None,
+            partitions: Vec::new(),
+            codec: None,
+            writer: SpillWriter::default(),
+            pending: None,
+            phase: Phase::Reading,
+            order: Vec::new(),
+            input_rows: 0,
+            hashes: Vec::new(),
+            groups: Vec::new(),
+        })
+    }
+
+    /// The same aggregation with `fanout` partitions of its groups.
+    pub fn with_fanout(mut self, fanout: usize) -> Self {
+        if !self.group_by.is_empty() {
+            self.fanout = fanout.max(1);
+        }
+        self
+    }
+
+    fn new_partition(&self) -> Result<Partition> {
+        Ok(Partition {
+            groups: self.keys()?.table(),
+            accumulators: self
+                .aggregates
+                .iter()
+                .map(|aggregate| aggregate.create_groups_accumulator())
+                .collect::<Result<Vec<_>>>()?,
+            spilled: None,
+        })
+    }
+
+    fn start(&mut self, env: &StatementEnv) -> Result<()> {
+        if self.keys.is_none() {
+            self.keys = Some(KeyRows::try_new(&self.key_types, env.seed)?);
+            self.partitions =
+                (0..self.fanout).map(|_| self.new_partition()).collect::<Result<Vec<_>>>()?;
+        }
+        Ok(())
+    }
+
+    fn keys(&self) -> Result<&KeyRows> {
+        self.keys.as_ref().ok_or_else(|| SqlError::Internal("aggregation not started".into()))
+    }
+
+    fn held(&self) -> usize {
+        self.keys.as_ref().map_or(0, KeyRows::size)
+            + self
+                .partitions
+                .iter()
+                .map(|part| {
+                    part.groups.size()
+                        + part.accumulators.iter().map(|acc| acc.size()).sum::<usize>()
+                })
+                .sum::<usize>()
+    }
+
+    /// The arguments of aggregate `index` over `batch`: its expressions, or its state columns in the final half.
+    fn arguments(&self, index: usize, batch: &RecordBatch) -> Result<Vec<ArrayRef>> {
+        match self.mode {
+            // The input of the final half is the output of the partial half: the keys, then the states.
+            AggregateMode::Final => self.state_arguments(index, batch),
+            _ => self.aggregates[index]
+                .expressions()
+                .iter()
+                .map(|expr| expr.evaluate(batch)?.into_array(batch.num_rows()))
+                .collect(),
+        }
+    }
+
+    /// Adds the rows of `batch` to their groups: rows of the input, or states read back from the temporary store
+    /// when `merge`, whose keys are their first columns.
+    fn consume(&mut self, batch: &RecordBatch, merge: bool) -> Result<()> {
+        let rows = batch.num_rows();
+        let key_columns = if self.group_by.is_empty() {
+            vec![new_null_array(&DataType::Null, rows)]
+        } else if merge {
+            batch.columns()[..self.group_by.len()].to_vec()
+        } else {
+            self.group_by
+                .iter()
+                .map(|(expr, _)| expr.evaluate(batch)?.into_array(rows))
+                .collect::<Result<Vec<_>>>()?
+        };
+        let mut hashes = std::mem::take(&mut self.hashes);
+        let keys = self
+            .keys
+            .as_ref()
+            .ok_or_else(|| SqlError::Internal("aggregation not started".into()))?;
+        let key_rows = keys.rows(&key_columns, &mut hashes)?;
+        let arguments = (0..self.aggregates.len())
+            .map(|index| {
+                if merge {
+                    self.state_arguments(index, batch)
+                } else {
+                    self.arguments(index, batch)
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut which: Vec<Vec<usize>> = vec![Vec::new(); self.fanout];
+        for (row, hash) in hashes.iter().enumerate() {
+            which[partition_of(*hash, self.fanout)].push(row);
+        }
+        let mut groups = std::mem::take(&mut self.groups);
+        let merging = merge || self.mode == AggregateMode::Final;
+        for (part, rows_of) in which.iter().enumerate() {
+            if rows_of.is_empty() {
+                continue;
+            }
+            let partition = &mut self.partitions[part];
+            partition.groups.intern(&key_rows, rows_of, &hashes, &mut groups);
+            let total = partition.groups.len();
+            let indices = (rows_of.len() != rows)
+                .then(|| UInt32Array::from_iter_values(rows_of.iter().map(|&r| r as u32)));
+            for (accumulator, values) in partition.accumulators.iter_mut().zip(&arguments) {
+                let values = match &indices {
+                    Some(indices) => values
+                        .iter()
+                        .map(|v| take(v.as_ref(), indices, None))
+                        .collect::<std::result::Result<Vec<_>, _>>()?,
+                    None => values.clone(),
+                };
+                if merging {
+                    accumulator.merge_batch(&values, &groups, total)?;
+                } else {
+                    accumulator.update_batch(&values, &groups, None, total)?;
+                }
+            }
+        }
+        self.groups = groups;
+        self.hashes = hashes;
+        Ok(())
+    }
+
+    /// The state columns of aggregate `index` in a batch of states, as the spill writes them.
+    fn state_arguments(&self, index: usize, batch: &RecordBatch) -> Result<Vec<ArrayRef>> {
+        let (first, count) = self.state_columns[index];
+        Ok(batch.columns()[first..first + count].to_vec())
+    }
+
+    /// The keys and the states of every group of partition `part`, which is left empty.
+    fn take_states(&mut self, part: usize) -> Result<RecordBatch> {
+        self.take(part, false)
+    }
+
+    /// The keys and the values of every group of partition `part`, which is left empty.
+    fn take_values(&mut self, part: usize) -> Result<RecordBatch> {
+        self.take(part, true)
+    }
+
+    /// The keys of every group of partition `part` with its values or its states. Emitting everything resets the
+    /// accumulators, as their contract says, so the partition is left empty.
+    fn take(&mut self, part: usize, values: bool) -> Result<RecordBatch> {
+        let keys = self
+            .keys
+            .as_ref()
+            .ok_or_else(|| SqlError::Internal("aggregation not started".into()))?;
+        let partition = &mut self.partitions[part];
+        let rows = partition.groups.len();
+        let mut columns = keys.take_columns(&mut partition.groups)?;
+        if self.group_by.is_empty() {
+            // The null key of the one group is not a column of the output.
+            columns.clear();
+        }
+        for accumulator in &mut partition.accumulators {
+            if values {
+                columns.push(accumulator.evaluate(EmitTo::All)?);
+            } else {
+                columns.extend(accumulator.state(EmitTo::All)?);
+            }
+        }
+        let schema = if values { self.schema.clone() } else { self.state_schema.clone() };
+        Ok(RecordBatch::try_new_with_options(
+            schema,
+            columns,
+            &RecordBatchOptions::new().with_row_count(Some(rows)),
+        )?)
+    }
+
+    /// Gives the partitions in pressure to the temporary store or downstream; true when it wrote something.
+    fn relieve(&mut self, env: &StatementEnv) -> Result<Option<Vec<Batch>>> {
+        let held = self.held();
+        let pressure = match env.memory.check() {
+            Err(error @ MemoryError::StatementLimit { .. }) => {
+                return Err(error::from_memory(&error));
+            }
+            Err(_) => true,
+            Ok(()) => held > env.operator_memory_limit,
+        };
+        if !pressure {
+            return Ok(None);
+        }
+        if self.mode == AggregateMode::Partial {
+            let mut early = Vec::new();
+            for part in 0..self.fanout {
+                if self.partitions[part].groups.len() > 0 {
+                    early.push(self.take_states(part)?);
+                }
+            }
+            return Ok(Some(early));
+        }
+        if self.group_by.is_empty() {
+            return Err(error::exceeded_memory_limit(
+                "an aggregation without keys holds one group and cannot spill",
+            ));
+        }
+        let largest =
+            (0..self.fanout).max_by_key(|&part| self.partitions[part].groups.len()).unwrap_or(0);
+        self.spill(largest, env)?;
+        Ok(Some(Vec::new()))
+    }
+
+    fn spill(&mut self, part: usize, env: &StatementEnv) -> Result<()> {
+        if self.partitions[part].groups.len() == 0 {
+            return Ok(());
+        }
+        let states = self.take_states(part)?;
+        if self.codec.is_none() {
+            self.codec = Some(SpillCodec::try_new(self.state_schema.clone())?);
+        }
+        let file = *self.partitions[part].spilled.get_or_insert_with(|| env.new_spill_file());
+        let mut bytes = Vec::new();
+        if let Some(codec) = &self.codec {
+            codec.encode_into(&states, &mut bytes)?;
+        }
+        self.writer.queue(file, bytes);
+        Ok(())
+    }
+
+    fn read(&mut self, budget: &mut Budget, env: &StatementEnv) -> Result<Option<Step>> {
+        let Some((batch, from)) = self.pending.take() else { return Ok(None) };
+        let rows = rows_within(&batch, from, budget);
+        if rows == 0 {
+            self.pending = Some((batch, from));
+            return Ok(Some(Step::Yield));
+        }
+        budget.charge(rows, rows_bytes(&batch, from, from + rows));
+        self.input_rows += rows as u64;
+        let slice = batch.slice(from, rows);
+        if from + rows < batch.num_rows() {
+            self.pending = Some((batch, from + rows));
+        }
+        self.consume(&slice, false)?;
+        if let Some(early) = self.relieve(env)? {
+            self.emit_ready(early, env);
+        }
+        Ok(None)
+    }
+
+    fn emit_ready(&mut self, batches: Vec<Batch>, env: &StatementEnv) {
+        let ready = slices(batches, env.batch_rows);
+        if ready.is_empty() {
+            return;
+        }
+        match &mut self.phase {
+            Phase::Emitting { ready: queue, .. } => queue.extend(ready),
+            _ => {
+                self.phase = Phase::Emitting { next: usize::MAX, ready: ready.into() };
+            }
+        }
+    }
+
+    /// The step once the input ended: spill what remains of a spilled partition, merge it back, give it.
+    fn finish(
+        &mut self,
+        budget: &mut Budget,
+        input: &mut Inputs,
+        env: &StatementEnv,
+    ) -> Result<Step> {
+        loop {
+            match &mut self.phase {
+                Phase::Reading => {
+                    self.ensure_group_for_empty_input()?;
+                    // The partitions in memory go first and free their memory; the spilled ones merge after, one
+                    // at a time, each with the whole limit.
+                    let (spilled, kept): (Vec<usize>, Vec<usize>) =
+                        (0..self.fanout).partition(|&part| self.partitions[part].spilled.is_some());
+                    // What a spilled partition gathered since joins its file now, to free its memory.
+                    for &part in &spilled {
+                        self.spill(part, env)?;
+                    }
+                    self.order = kept.into_iter().chain(spilled).collect();
+                    self.phase = Phase::Emitting { next: 0, ready: VecDeque::new() };
+                }
+                Phase::Emitting { next, ready } => {
+                    if let Some(batch) = ready.pop_front() {
+                        return Ok(Step::Output(batch));
+                    }
+                    if *next == usize::MAX {
+                        // Early states of the partial half: the input goes on.
+                        self.phase = Phase::Reading;
+                        return Ok(Step::Yield);
+                    }
+                    let position = *next;
+                    let Some(&part) = self.order.get(position) else {
+                        self.phase = Phase::Done;
+                        continue;
+                    };
+                    if budget.is_exhausted() {
+                        return Ok(Step::Yield);
+                    }
+                    if let Some(file) = self.partitions[part].spilled {
+                        self.spill(part, env)?;
+                        if let Some(request) = self.writer.advance(input.take_io())? {
+                            return Ok(Step::NeedIo(request));
+                        }
+                        let chunks = self.writer.chunks_of(file);
+                        self.partitions[part].spilled = None;
+                        self.phase = Phase::Merging {
+                            position,
+                            reader: SpillReader::new(file, chunks),
+                            read: None,
+                        };
+                        continue;
+                    }
+                    let out = match self.mode {
+                        AggregateMode::Partial => self.take_states(part)?,
+                        _ => self.take_values(part)?,
+                    };
+                    budget.charge_units(out.num_rows() as u64);
+                    let ready_batches = slices(vec![out], env.batch_rows);
+                    self.phase =
+                        Phase::Emitting { next: position + 1, ready: ready_batches.into() };
+                }
+                Phase::Merging { position, reader, read } => {
+                    let position = *position;
+                    if budget.is_exhausted() {
+                        return Ok(Step::Yield);
+                    }
+                    if let Some((states, from)) = read.take() {
+                        // The states of a chunk merge in slices the budget pays for.
+                        let rows = rows_within(&states, from, budget);
+                        if rows == 0 {
+                            *read = Some((states, from));
+                            return Ok(Step::Yield);
+                        }
+                        budget.charge(rows, rows_bytes(&states, from, from + rows));
+                        if from + rows < states.num_rows() {
+                            *read = Some((states.clone(), from + rows));
+                        }
+                        self.consume_states(&states.slice(from, rows))?;
+                        self.check_merge(env)?;
+                        continue;
+                    }
+                    let codec = self
+                        .codec
+                        .as_ref()
+                        .ok_or_else(|| SqlError::Internal("no spill codec".into()))?;
+                    match reader.advance(codec, input.take_io())? {
+                        ReadStep::Io(request) => return Ok(Step::NeedIo(request)),
+                        ReadStep::Batch(None) => {}
+                        ReadStep::Batch(Some(states)) => *read = Some((states, 0)),
+                        ReadStep::Done => {
+                            self.phase = Phase::Emitting { next: position, ready: VecDeque::new() };
+                        }
+                    }
+                }
+                Phase::Done => return Ok(Step::Done),
+            }
+        }
+    }
+
+    /// Merges a batch of states read back from the temporary store, all of one partition.
+    fn consume_states(&mut self, states: &RecordBatch) -> Result<()> {
+        self.consume(states, true)
+    }
+
+    /// A partition merged back must fit in the operator's limit: it was one of `fanout` and is not split again.
+    fn check_merge(&self, env: &StatementEnv) -> Result<()> {
+        if self.held() > env.operator_memory_limit {
+            return Err(error::exceeded_memory_limit(format!(
+                "a spilled partition of the aggregation holds {} bytes merged, over the limit of {} bytes, and \
+                 cannot be split further (groups by partition: {:?})",
+                self.held(),
+                env.operator_memory_limit,
+                self.partitions.iter().map(|part| part.groups.len()).collect::<Vec<_>>()
+            )));
+        }
+        if let Err(error @ MemoryError::StatementLimit { .. }) = env.memory.check() {
+            return Err(error::from_memory(&error));
+        }
+        Ok(())
+    }
+
+    fn ensure_group_for_empty_input(&mut self) -> Result<()> {
+        if !self.group_by.is_empty() || self.partitions[0].groups.len() > 0 {
+            return Ok(());
+        }
+        // The one group of an aggregation without keys, whose key is a null. Its accumulators see no value.
+        let empty_args =
+            |aggregate: &Rc<AggregateFunctionExpr>, input: &SchemaRef| -> Result<Vec<ArrayRef>> {
+                aggregate
+                    .expressions()
+                    .iter()
+                    .map(|expr| Ok(new_empty_array(&expr.data_type(input)?)))
+                    .collect()
+            };
+        let mut hashes = Vec::new();
+        let key_rows = self.keys()?.rows(&[new_null_array(&DataType::Null, 1)], &mut hashes)?;
+        let mut groups = Vec::new();
+        let input_schema = self.input_schema.clone();
+        let partition = &mut self.partitions[0];
+        partition.groups.intern(
+            &key_rows,
+            &[0],
+            &[hashes.first().copied().unwrap_or(0)],
+            &mut groups,
+        );
+        for (index, accumulator) in partition.accumulators.iter_mut().enumerate() {
+            match self.mode {
+                AggregateMode::Final => {
+                    let (first, count) = self.state_columns[index];
+                    let values = (first..first + count)
+                        .map(|column| new_empty_array(self.state_schema.field(column).data_type()))
+                        .collect::<Vec<_>>();
+                    accumulator.merge_batch(&values, &[], 1)?;
+                }
+                _ => accumulator.update_batch(
+                    &empty_args(&self.aggregates[index], &input_schema)?,
+                    &[],
+                    None,
+                    1,
+                )?,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The partition of a group whose keys hash to `hash`: by its top bits, which the table does not use for its slots.
+pub(crate) fn partition_of(hash: u64, fanout: usize) -> usize {
+    if fanout == 1 { 0 } else { ((hash >> 40) as usize) % fanout }
+}
+
+/// `batches` cut into batches of at most `rows` rows; cutting is free, the columns are shared.
+fn slices(batches: Vec<Batch>, rows: usize) -> Vec<Batch> {
+    let mut out = Vec::new();
+    for batch in batches {
+        let mut from = 0;
+        while from < batch.num_rows() {
+            let len = rows.min(batch.num_rows() - from);
+            out.push(batch.slice(from, len));
+            from += len;
+        }
+    }
+    out
+}
+
+impl Operator for HashAggregate {
+    fn step(&mut self, budget: &mut Budget, input: &mut Inputs, env: &StatementEnv) -> Step {
+        let result = (|| -> Result<Step> {
+            self.start(env)?;
+            loop {
+                match &mut self.phase {
+                    Phase::Emitting { next, ready } if *next == usize::MAX => {
+                        match ready.pop_front() {
+                            Some(batch) => return Ok(Step::Output(batch)),
+                            None => self.phase = Phase::Reading,
+                        }
+                    }
+                    Phase::Reading => {}
+                    _ => return self.finish(budget, input, env),
+                }
+                if self.writer.is_busy() {
+                    if let Some(request) = self.writer.advance(input.take_io())? {
+                        return Ok(Step::NeedIo(request));
+                    }
+                    continue;
+                }
+                if self.pending.is_none() {
+                    match input.take(INPUT) {
+                        Some(batch) if batch.num_rows() == 0 => continue,
+                        Some(batch) => self.pending = Some((batch, 0)),
+                        None if input.is_finished(INPUT) => return self.finish(budget, input, env),
+                        None => return Ok(Step::NeedInput(INPUT)),
+                    }
+                }
+                if budget.is_exhausted() {
+                    return Ok(Step::Yield);
+                }
+                if let Some(step) = self.read(budget, env)? {
+                    return Ok(step);
+                }
+            }
+        })();
+        result.unwrap_or_else(Step::Failed)
+    }
+
+    fn schema(&self) -> SchemaRef {
+        self.schema.clone()
+    }
+
+    fn inputs(&self) -> usize {
+        1
+    }
+
+    fn name(&self) -> &'static str {
+        match self.mode {
+            AggregateMode::Partial => "PartialAggregate",
+            AggregateMode::Final => "FinalAggregate",
+            AggregateMode::Single => "HashAggregate",
+        }
+    }
+}

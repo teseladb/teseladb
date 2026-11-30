@@ -19,7 +19,7 @@ pub struct StartupParams {
     /// The user's name.
     pub user: String,
     /// The default database of the names without one; `None` when the start names none or names the tools'
-    /// default ([`teseladb_names::BI_TOOLS_DEFAULT_DATABASE`]).
+    /// default ([`teseladb_names::SQL_WIRE_DEFAULT_DATABASE`]).
     pub database: Option<String>,
     /// The database the user authenticates against.
     pub auth_source: String,
@@ -63,7 +63,7 @@ impl StartupParams {
             )
         })?;
         let database =
-            database.filter(|d| !d.is_empty() && d != teseladb_names::BI_TOOLS_DEFAULT_DATABASE);
+            database.filter(|d| !d.is_empty() && d != teseladb_names::SQL_WIRE_DEFAULT_DATABASE);
         Ok(StartupParams { user, database, auth_source, application_name, settings })
     }
 
