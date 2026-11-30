@@ -164,6 +164,24 @@ fn the_frames_of_an_ended_statement_are_dropped_and_none_waits_for_it() {
 }
 
 #[test]
+fn an_end_that_comes_before_a_fragment_listens_tells_it_the_statement_is_over() {
+    // The coordinator met its `LIMIT` while this node still opened the fragment: its end and its credit came first.
+    let mut router = Router::default();
+    let credit =
+        credit_to_wire(STATEMENT, 0, CreditFrame { attempt: 1, exchange: 1, sender: 4, bytes: 9 });
+    assert_eq!(router.route(NodeId(1), credit), Route::Held);
+    assert!(!router.has_ended(STATEMENT));
+    assert_eq!(router.route(NodeId(1), end(None)), Route::Each(Vec::new()));
+    assert_eq!(router.held_frames(), 0, "the credit went with the statement");
+    // The fragment that listens now would get no credit and no end: it learns the statement is over instead.
+    let released =
+        router.register(Endpoint::Sender { statement: STATEMENT, exchange: 1, sender: 4 }, 1, 7);
+    assert!(released.is_empty());
+    assert!(router.has_ended(STATEMENT));
+    assert!(!router.has_ended(STATEMENT + 1), "another statement runs on");
+}
+
+#[test]
 fn a_retry_on_the_same_node_keeps_its_route_when_the_old_attempts_inbox_goes() {
     let mut router = Router::default();
     let fragment = Endpoint::Fragment { statement: STATEMENT, fragment: 4 };

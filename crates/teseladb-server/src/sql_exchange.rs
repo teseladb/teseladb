@@ -223,6 +223,12 @@ impl Router {
         }
     }
 
+    /// Whether `statement` ended on the node: its `SqlEnd` came, or its coordinator here forgot it. A fragment that
+    /// registers its endpoints after that hears no end and gets no credit: it must not run.
+    pub fn has_ended(&self, statement: u128) -> bool {
+        self.ended.contains(&statement)
+    }
+
     /// Frames waiting for their endpoint.
     pub fn held_frames(&self) -> usize {
         self.held_of.values().sum()
@@ -431,6 +437,12 @@ pub fn send(me: NodeId, to: NodeId, frame: SqlFrame) -> bool {
 /// The statement ended on this node: its endpoints and the frames that wait for them go.
 pub fn forget(statement: u128) {
     router().forget(statement);
+}
+
+/// Whether `statement` ended on this node ([`Router::has_ended`]): a fragment or a partition asks it once it listens
+/// on its endpoints, since an end that came while it was being opened reached none of them.
+pub fn has_ended(statement: u128) -> bool {
+    router().has_ended(statement)
 }
 
 #[derive(Default)]

@@ -724,6 +724,10 @@ pub struct Coordination {
     inner: BTreeSet<NodeId>,
     /// The partitions of keyed stages (T225), by their fragment number: the node each runs on and whether it ended.
     stages: BTreeMap<u32, (NodeId, bool)>,
+    /// Every node a fragment of the statement was sent to, attempts replaced and fragments ended included: each must
+    /// hear the statement's end to forget it, or the frames that reach it late (the credit given back for a last
+    /// chunk) wait in its router for an endpoint that never comes.
+    reached: BTreeSet<NodeId>,
     failed: Option<CodedError>,
     retries: u64,
 }
@@ -752,6 +756,7 @@ impl Coordination {
             leaves: BTreeMap::new(),
             inner: BTreeSet::new(),
             stages: BTreeMap::new(),
+            reached: BTreeSet::new(),
             failed: None,
             retries: 0,
         }
@@ -761,6 +766,7 @@ impl Coordination {
     /// retried: its node falling or its error ends the statement (`RetryableError` when the error is one).
     pub fn open_stage(&mut self, node: NodeId, frame: SqlFragment) -> (NodeId, SqlFrame) {
         self.inner.insert(node);
+        self.reached.insert(node);
         self.stages.insert(frame.fragment, (node, false));
         (node, SqlFrame::Fragment(Box::new(frame)))
     }
@@ -781,6 +787,7 @@ impl Coordination {
     /// Opens the leaf fragment `frame` (attempt 1) on `node`, the leader of its range: the frame to send.
     pub fn open(&mut self, node: NodeId, frame: SqlFragment) -> (NodeId, SqlFrame) {
         let wire = SqlFrame::Fragment(Box::new(frame.clone()));
+        self.reached.insert(node);
         self.leaves.insert(frame.fragment, Leaf { node, frame, done: false });
         (node, wire)
     }
@@ -788,6 +795,7 @@ impl Coordination {
     /// A stage other than a leaf runs on `node`: its fall ends the statement.
     pub fn inner_stage_on(&mut self, node: NodeId) {
         self.inner.insert(node);
+        self.reached.insert(node);
     }
 
     /// Retries made.
@@ -854,7 +862,8 @@ impl Coordination {
                     SqlEndReason::Error { code, message } => {
                         if RETRYABLE_CODES.contains(code) {
                             let node = leader_of(*fragment).unwrap_or(from);
-                            self.retry(*fragment, node)
+                            // The attempt that failed ended there: it hears no end of its own.
+                            self.retry(*fragment, node, false)
                         } else {
                             self.fail(coded_error(*code, message.clone(), false));
                             Vec::new()
@@ -869,7 +878,7 @@ impl Coordination {
     /// The leader of fragment `fragment`'s range is now `node`: the next attempt runs there.
     pub fn leader_moved(&mut self, fragment: u32, node: NodeId) -> Vec<(NodeId, SqlFrame)> {
         match self.leaves.get(&fragment) {
-            Some(leaf) if !leaf.done && leaf.node != node => self.retry(fragment, node),
+            Some(leaf) if !leaf.done && leaf.node != node => self.retry(fragment, node, true),
             _ => Vec::new(),
         }
     }
@@ -898,7 +907,7 @@ impl Coordination {
         let mut out = Vec::new();
         for fragment in on_it {
             match leader_of(fragment) {
-                Some(leader) if leader != node => out.extend(self.retry(fragment, leader)),
+                Some(leader) if leader != node => out.extend(self.retry(fragment, leader, true)),
                 _ => self.fail(coded_error(
                     coded::INTERNAL_ERROR,
                     format!("the range of fragment {fragment} has no leader"),
@@ -909,7 +918,11 @@ impl Coordination {
         out
     }
 
-    fn retry(&mut self, fragment: u32, node: NodeId) -> Vec<(NodeId, SqlFrame)> {
+    /// Runs `fragment` again on `node`. `old_running`: whether its current attempt may still run, and must be told
+    /// to end. One that ended on its own (it answered a retryable error) is not: its node holds a frame for an
+    /// endpoint nobody listens to until the next one registers it, so an end sent there would end the next attempt
+    /// when it runs on the same node, without a word to the coordinator, which would then wait for it forever.
+    fn retry(&mut self, fragment: u32, node: NodeId, old_running: bool) -> Vec<(NodeId, SqlFrame)> {
         let Some(leaf) = self.leaves.get_mut(&fragment) else {
             return Vec::new();
         };
@@ -918,30 +931,30 @@ impl Coordination {
         if leaf.frame.attempt >= MAX_ATTEMPTS {
             let message = format!("fragment {fragment} failed {MAX_ATTEMPTS} attempts");
             self.fail(coded_error(coded::INTERNAL_ERROR, message, true));
-            return vec![(old, ended)];
+            return if old_running { vec![(old, ended)] } else { Vec::new() };
         }
         leaf.frame.attempt += 1;
         leaf.node = node;
+        self.reached.insert(node);
         self.retries += 1;
         // The old attempt ends, and so do its chunks not whole at the receivers, which grant the next attempt.
         let mut nodes: BTreeSet<NodeId> =
             leaf.frame.outputs.iter().map(|destination| destination.node).collect();
-        nodes.insert(old);
+        if old_running {
+            nodes.insert(old);
+        }
         let mut out: Vec<(NodeId, SqlFrame)> =
             nodes.into_iter().map(|to| (to, ended.clone())).collect();
         out.push((node, SqlFrame::Fragment(Box::new(leaf.frame.clone()))));
         out
     }
 
-    /// `killOp`, a closed cursor or the deadline: every node with a fragment gets `SqlEnd` for all of them.
+    /// `killOp`, a closed cursor, the deadline or the statement's end: every node a fragment of it was sent to gets
+    /// `SqlEnd` for all of them, also one whose fragments all ended, so that it forgets the statement and drops the
+    /// frames that reach it after its fragments (025 FR-025).
     pub fn kill(&mut self, reason: SqlEndReason) -> Vec<(NodeId, SqlFrame)> {
-        let nodes: BTreeSet<NodeId> = self
-            .leaves
-            .values()
-            .filter(|leaf| !leaf.done)
-            .map(|leaf| leaf.node)
-            .chain(self.inner.iter().copied())
-            .collect();
+        let nodes: BTreeSet<NodeId> =
+            self.reached.iter().chain(self.inner.iter()).copied().collect();
         if self.failed.is_none() {
             let (code, message) = match &reason {
                 SqlEndReason::Error { code, message } => (*code, message.clone()),

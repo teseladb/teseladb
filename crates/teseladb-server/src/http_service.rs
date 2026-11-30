@@ -345,7 +345,8 @@ impl OpenStream {
             if done {
                 return None;
             }
-            if !pending.is_empty() {
+            // A client that left before the first batch went gets no batch: the loop kills the cursor first.
+            if !pending.is_empty() && !cancelled.load(Ordering::Relaxed) {
                 last = Instant::now();
                 return Some(std::mem::take(&mut pending));
             }

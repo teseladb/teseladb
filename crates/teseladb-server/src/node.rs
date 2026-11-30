@@ -850,6 +850,8 @@ pub struct Node {
     presence: Arc<NodePresence>,
     /// The roles the cores publish (H-039).
     roles: Arc<NodeRoles>,
+    /// The node's cursors and sessions: a stop ends the statements its SQL cursors keep (025 FR-025).
+    sessions: Arc<Shared>,
     /// The Raft log of the node's cores (012 FR-035), or the log of each one (FR-038).
     device_logs: Vec<DeviceLog>,
     /// Whether the OCSP stapler runs on shard 0.
@@ -1835,6 +1837,7 @@ impl Node {
             shutdown,
             presence,
             roles,
+            sessions: Arc::clone(&sessions),
             device_logs,
             stapling,
             _lock: lock,
@@ -2102,6 +2105,10 @@ impl Node {
         if let Some(h) = self.http.take() {
             h.stop();
         }
+        // No client reaches the node any more: the statements its SQL cursors keep end while the engine, the cores
+        // and the links to the other nodes still run, so their threads, memory and files go and their fragments on
+        // other nodes hear the end.
+        end_sql_cursors(&self.sessions);
         engine.stop_peers(None);
         let senders: Vec<_> = self.senders.iter().map(CoreSenders::sender).collect();
         stop_cores(&senders, std::mem::take(&mut self.cores_run));
@@ -2127,6 +2134,24 @@ impl Node {
 impl Drop for Node {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+/// How long a stopping node waits for the statements of its SQL cursors to end.
+const SQL_CURSORS_END: Duration = Duration::from_secs(5);
+
+/// Kills the SQL cursors of `sessions` (025 FR-025): each statement's thread sees its cursor gone, ends its operators,
+/// clears its spill files and ends its fragments; waits for them, at most [`SQL_CURSORS_END`].
+fn end_sql_cursors(sessions: &Shared) {
+    let suffix = format!(".{}", teseladb_wire::commands::sql::CURSOR_COLLECTION);
+    let killed =
+        teseladb_wire::commands::lock(sessions).cursors.kill_namespaces(|ns| ns.ends_with(&suffix));
+    if killed.is_empty() && crate::sql::cursor::open_statements() == 0 {
+        return;
+    }
+    let end = Instant::now() + SQL_CURSORS_END;
+    while crate::sql::cursor::open_statements() > 0 && Instant::now() < end {
+        thread::sleep(Duration::from_millis(10));
     }
 }
 

@@ -26,7 +26,7 @@ use teseladb_keys::Hlc;
 use teseladb_meta::catalog::Namespace;
 use teseladb_raftlog::Disk;
 use teseladb_range::read::ReadConcern;
-use teseladb_router::read_pref::Coordinator;
+use teseladb_router::read_pref::{Coordinator, ReadPreference};
 use teseladb_sql::catalog::TableName;
 use teseladb_sqlexec::budget::Budget;
 use teseladb_sqlexec::driver::{Advance, Node, Stepper};
@@ -44,8 +44,10 @@ use teseladb_wire::commands::Backend;
 use teseladb_wire::commands::sql::SqlJob;
 
 use crate::backend::ServerBackend;
+use crate::routes::{NodeTags, SharedRoutes};
 use crate::spill::{ShardSpillDisk, SpillDisk, TempStore};
 use crate::sql::driver::{Control, StepOptions};
+use crate::sql::peers::Watch;
 use crate::sql::spill::{self as sql_spill, SqlSpill};
 use crate::sql::{mark, metrics, replica};
 use crate::sql_exchange::{self, Endpoint, Inbox, batch_from_wire, credit_to_wire};
@@ -89,6 +91,12 @@ pub struct Placement {
     /// With a read preference that reads replicas (T074b): its fragments run on the replicas it picked and read them
     /// at the mark, and whether a range's leader may serve it when the replica cannot.
     replica: Option<bool>,
+    /// The node's routing table, where a fragment whose node was lost or whose range's leader moved finds the node
+    /// that runs its next attempt.
+    routes: SharedRoutes,
+    /// With a read preference that reads replicas: the preference and the nodes' tags, which place a fragment's next
+    /// attempt on another replica (T074b, FR-055).
+    prefer: Option<(ReadPreference, Arc<NodeTags>)>,
 }
 
 impl Placement {
@@ -224,6 +232,8 @@ pub fn placement(backend: &mut ServerBackend, job: &SqlJob) -> Placement {
         user: job.user.as_ref().map(|user| (user.user.clone(), user.db.clone())),
         mark,
         replica,
+        routes: backend.routes().clone(),
+        prefer: pref.filter(|_| replica.is_some()).map(|p| (p, Arc::clone(&all_tags))),
     }
 }
 
@@ -279,6 +289,47 @@ struct Hub {
     credit: u32,
     failed: Option<SqlError>,
     starved: bool,
+    /// The nodes it sent fragments to, as this node saw them then: a loss of the link to one since runs its fragments
+    /// again elsewhere (025 FR-055).
+    peers: Watch,
+    /// The nodes lost while the statement ran: no attempt goes there again.
+    lost: BTreeSet<NodeId>,
+    /// The routing table, where a fragment's next attempt finds the node that leads its range.
+    routes: SharedRoutes,
+    /// The first key of each leaf fragment's range, to look its leader up.
+    starts: BTreeMap<u32, Vec<u8>>,
+    /// With a read preference that reads replicas: the preference and the nodes' tags.
+    prefer: Option<(ReadPreference, Arc<NodeTags>)>,
+}
+
+/// What places the next attempt of a fragment: the parts of the coordinator it reads.
+struct Retry<'a> {
+    me: NodeId,
+    routes: &'a SharedRoutes,
+    starts: &'a BTreeMap<u32, Vec<u8>>,
+    gone: &'a BTreeSet<NodeId>,
+    /// The node of each fragment's current attempt, the one that failed or was lost.
+    senders: &'a BTreeMap<u32, NodeId>,
+    prefer: Option<&'a (ReadPreference, Arc<NodeTags>)>,
+}
+
+impl Retry<'_> {
+    /// The node that runs the next attempt of `fragment`. Of a statement that reads replicas (T074b): another replica
+    /// its preference picks, the leader only under `secondaryPreferred` or `nearest` when no replica is left
+    /// ([`replica::retry_replica`]). Else its range's leader as the routing table knows it, or another of its
+    /// voters. Never a node lost during the statement.
+    fn node_for(&self, fragment: u32) -> Option<NodeId> {
+        let entry = self.routes.lookup(self.starts.get(&fragment)?)?;
+        if let Some((pref, tags)) = self.prefer {
+            let failed = self.senders.get(&fragment).copied().unwrap_or(NodeId(0));
+            return replica::retry_replica(pref, &entry, (self.me, tags), self.gone, failed);
+        }
+        entry
+            .leader_hint
+            .into_iter()
+            .chain(entry.voters.iter().copied())
+            .find(|node| !self.gone.contains(node))
+    }
 }
 
 impl Hub {
@@ -316,6 +367,7 @@ impl Hub {
                 let (exchange, id, attempt) =
                     (fragment.exchange, fragment.fragment, fragment.attempt);
                 self.senders.insert(id, to);
+                self.peers.watch(to);
                 let next =
                     self.receivers.get_mut(&exchange).map(|receiver| receiver.next_attempt(id));
                 self.send(to, frame);
@@ -355,15 +407,58 @@ impl Hub {
             self.credits(exchange);
             return;
         }
-        let out = self.coordination.on_frame(from, &frame, &|_| None);
+        // A retryable error runs the fragment again on its range's leader, which may have moved, or on another
+        // replica of a statement that reads replicas.
+        // Field by field: the coordination is borrowed apart, mutably.
+        let retry = Retry {
+            me: self.me,
+            routes: &self.routes,
+            starts: &self.starts,
+            gone: &self.lost,
+            senders: &self.senders,
+            prefer: self.prefer.as_ref(),
+        };
+        let leader_of = |fragment: u32| retry.node_for(fragment);
+        let out = self.coordination.on_frame(from, &frame, &leader_of);
         self.carry(out);
+        self.verdict();
+    }
+
+    /// The first failure of the fragments, if they failed, as the statement's.
+    fn verdict(&mut self) {
         if let Verdict::Failed(error) = self.coordination.verdict() {
             self.fail(SqlError::External(Box::new(error)));
         }
     }
 
-    /// Takes every frame that came.
+    /// The nodes it sent fragments to whose link this node lost since: their fragments run again on another node of
+    /// their ranges, or the statement fails with a retryable error (a stage other than a leaf ran there, or no other
+    /// node can run one), which frees its place, its memory and its files (025 FR-025, FR-055).
+    fn check_peers(&mut self) {
+        let lost = self.peers.take_lost();
+        if lost.is_empty() {
+            return;
+        }
+        self.lost.extend(lost.iter().copied());
+        for node in lost {
+            let retry = Retry {
+                me: self.me,
+                routes: &self.routes,
+                starts: &self.starts,
+                gone: &self.lost,
+                senders: &self.senders,
+                prefer: self.prefer.as_ref(),
+            };
+            let leader_of = |fragment: u32| retry.node_for(fragment);
+            let out = self.coordination.node_down(node, &leader_of);
+            self.carry(out);
+        }
+        self.verdict();
+    }
+
+    /// Takes every frame that came, after the losses of the links to its fragments' nodes.
     fn pump(&mut self) {
+        self.check_peers();
         while let Some((from, frame)) = self.inbox.try_recv() {
             self.take(from, frame);
         }
@@ -564,6 +659,8 @@ impl Spread<'_> {
             let mut hub = self.hub.borrow_mut();
             let (node, wire) = hub.coordination.open(range.node, frame);
             hub.senders.insert(id, node);
+            hub.peers.watch(node);
+            hub.starts.insert(id, range.start.clone());
             hub.send(node, wire);
             for partition in 0..outputs.len() {
                 let grant = CreditFrame { exchange, sender: id, attempt: 1, bytes };
@@ -665,6 +762,7 @@ impl LeafFactory for Spread<'_> {
             let mut hub = self.hub.borrow_mut();
             let (node, wire) = hub.coordination.open_stage(destination.node, frame);
             hub.senders.insert(id, node);
+            hub.peers.watch(node);
             hub.send(node, wire);
             let bytes = u32::try_from(self.credit).unwrap_or(u32::MAX);
             let grant = CreditFrame { exchange: out, sender: id, attempt: 1, bytes };
@@ -789,6 +887,11 @@ pub fn open(
         credit: u32::try_from(credit).unwrap_or(u32::MAX),
         failed: None,
         starved: false,
+        peers: Watch::default(),
+        lost: BTreeSet::new(),
+        routes: placement.routes.clone(),
+        starts: BTreeMap::new(),
+        prefer: placement.prefer.clone(),
     }));
     let replica = placement.replica;
     let mut spread = Spread {

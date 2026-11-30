@@ -189,10 +189,11 @@ impl Partition<'_> {
     }
 }
 
-/// Runs the partition `frame` of a keyed stage that `coordinator` opened, to its end. Its operators spill to the
-/// node's temporary store through this shard's disk executor (FR-035; none: to memory), with the node's parameters
-/// and limits of memory as `node` has them (FR-034, FR-038).
-pub fn run(me: NodeId, coordinator: NodeId, frame: SqlFragment, node: &FragmentNode) {
+/// Runs the partition `frame` of a keyed stage that `coordinator` opened, to its end, or until this node loses its
+/// link to the coordinator, which had been lost `seen` times when the frame came. Its operators spill to the node's
+/// temporary store through this shard's disk executor (FR-035; none: to memory), with the node's parameters and
+/// limits of memory as `node` has them (FR-034, FR-038).
+pub fn run(me: NodeId, (coordinator, seen): (NodeId, u64), frame: SqlFragment, node: &FragmentNode) {
     let (statement, fragment) = (frame.statement, frame.fragment);
     STAGES.fetch_add(1, Ordering::Relaxed);
     if let Some(core) = wait::this_shard().filter(|&core| core < 64) {
@@ -215,6 +216,11 @@ pub fn run(me: NodeId, coordinator: NodeId, frame: SqlFragment, node: &FragmentN
             partition: spec.partition,
         });
     }
+    // A statement that ended while the partition was being opened reached none of its endpoints.
+    if sql_exchange::has_ended(statement) {
+        return;
+    }
+    let _running = crate::sql_host::Running::start();
     let mut store = match FragmentStore::on_shard(node.temp()) {
         Ok(store) => store,
         Err(message) => {
@@ -223,7 +229,9 @@ pub fn run(me: NodeId, coordinator: NodeId, frame: SqlFragment, node: &FragmentN
             return;
         }
     };
-    let answer = drive(me, coordinator, (&frame, &spec, &inbox), (&mut store, node));
+    let mut peers = crate::sql::peers::Watch::default();
+    peers.watch_from(coordinator, seen);
+    let answer = drive((me, coordinator, &peers), (&frame, &spec, &inbox), (&mut store, node));
     // The partition's files go however it ends.
     store.clear();
     match answer {
@@ -262,10 +270,10 @@ fn statement_env(
     Ok((env, known, Rc::new(config)))
 }
 
-/// Drives the partition to its end: `true` when it gave everything, `false` when `SqlEnd` ended it.
+/// Drives the partition to its end: `true` when it gave everything, `false` when `SqlEnd` ended it or the link to its
+/// coordinator was lost.
 fn drive(
-    me: NodeId,
-    coordinator: NodeId,
+    (me, coordinator, peers): (NodeId, NodeId, &crate::sql::peers::Watch),
     (frame, spec, inbox): (&SqlFragment, &StageSpec, &Inbox),
     (store, node): (&mut FragmentStore, &FragmentNode),
 ) -> Result<bool> {
@@ -337,6 +345,10 @@ fn drive(
         }
         if crate::clock::wall_ms() >= frame.deadline_ms {
             return Err(max_time_expired("the statement's deadline passed in a keyed stage"));
+        }
+        // Its coordinator lost: nobody takes what it gives, and nobody ends it (025 FR-025).
+        if !peers.is_alive(coordinator) {
+            return Ok(false);
         }
         let mut parked = finished || !partition.sender.wants_chunks();
         if !parked {

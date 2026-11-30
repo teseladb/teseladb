@@ -141,6 +141,39 @@ fn a_retryable_error_of_a_fragment_runs_it_again_and_another_error_ends_the_stat
 }
 
 #[test]
+fn a_fragment_that_failed_with_a_retryable_error_is_not_told_to_end_where_its_next_attempt_runs() {
+    // The attempt that answered the error ended. An end sent to its node would wait there, for an endpoint nobody
+    // listens to, until the next attempt (on the same node, its range's leader unknown) registers it and ends with it,
+    // telling the coordinator nothing.
+    let mut coordination = Coordination::new(STATEMENT);
+    coordination.open(OLD_LEADER, frame(&spec(OutKind::Gather, 1), 0));
+    let moved = SqlFrame::End {
+        statement: STATEMENT,
+        fragment: Some(0),
+        reason: SqlEndReason::Error { code: 11602, message: "interrupted at shutdown".into() },
+        counters: Bytes::default(),
+    };
+    let retry = coordination.on_frame(OLD_LEADER, &moved, &|_| None);
+    assert_eq!(opened(&retry, OLD_LEADER).attempt, 2, "the same node runs it again");
+    assert!(
+        retry.iter().all(|(to, f)| *to != OLD_LEADER || matches!(f, SqlFrame::Fragment(_))),
+        "only the next attempt goes to the node: {retry:?}"
+    );
+    // The receivers still drop the chunks the failed attempt left half sent.
+    assert!(
+        retry.iter().any(|(to, f)| *to == NodeId(10)
+            && matches!(
+                f,
+                SqlFrame::End { fragment: Some(0), reason: SqlEndReason::Cancelled, .. }
+            )),
+        "{retry:?}"
+    );
+    // A leader change, where the old attempt may still run, still ends it.
+    let moved_on = coordination.leader_moved(0, NEW_LEADER);
+    assert!(moved_on.iter().any(|(to, f)| *to == OLD_LEADER && matches!(f, SqlFrame::End { .. })));
+}
+
+#[test]
 fn three_attempts_end_the_statement_with_a_retryable_error() {
     let mut coordination = Coordination::new(STATEMENT);
     coordination.open(NodeId(2), frame(&spec(OutKind::Gather, 1), 0));

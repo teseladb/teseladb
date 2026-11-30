@@ -118,19 +118,23 @@ impl ArrowStream {
         let mut pending = first;
         let mut done = false;
         Box::new(move |cancelled: &AtomicBool| {
-            if !pending.is_empty() {
-                return Some(std::mem::take(&mut pending));
-            }
             loop {
                 if done {
                     return None;
                 }
+                // Looked at before anything else: the listener calls a stream that the client left once more with
+                // the flag set, and only then may the statement go (`node_ports::bridged_pieces`).
                 if cancelled.load(Ordering::Relaxed) {
                     cursor.close(&mut exec);
                     done = true;
                     return None;
                 }
+                if !pending.is_empty() {
+                    return Some(std::mem::take(&mut pending));
+                }
                 match cursor.next_batch(&mut exec) {
+                    // The client left while the batch was made: nobody reads it.
+                    Ok(_) if cancelled.load(Ordering::Relaxed) => {}
                     Ok(documents) if documents.is_empty() && !cursor.is_open() => {
                         done = true;
                         return Some(END_OF_STREAM.to_vec());
@@ -183,13 +187,21 @@ impl NodeExecutor {
                 e.to_string(),
             )
         };
-        let mut batches = rows.read(&cursor.take_buffered()).map_err(unreadable)?;
-        let schema = rows.schema().cloned().ok_or_else(|| {
-            teseladb_wire::error::CommandError::new(
+        // A first batch that does not read ends here: its cursor, and the statement it holds, go with it.
+        let mut batches = match rows.read(&cursor.take_buffered()) {
+            Ok(batches) => batches,
+            Err(e) => {
+                cursor.close(&mut *self);
+                return Err(unreadable(e));
+            }
+        };
+        let Some(schema) = rows.schema().cloned() else {
+            cursor.close(&mut *self);
+            return Err(teseladb_wire::error::CommandError::new(
                 teseladb_wire::error::INTERNAL_ERROR,
                 "the statement gave no schema",
-            )
-        })?;
+            ));
+        };
         let mut failure = None;
         while cursor.is_open() {
             match cursor.next_batch(&mut *self) {
