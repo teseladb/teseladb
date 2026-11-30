@@ -120,12 +120,66 @@ fn a_partial_aggregation_over_its_limit_emits_early_and_the_final_half_still_mer
 }
 
 #[test]
-fn a_spilled_partition_that_does_not_fit_when_merged_fails_with_exceeded_memory_limit() {
+fn a_spilled_partition_that_does_not_fit_when_merged_is_split_again_with_a_new_seed() {
+    // A sixteenth of 200,000 groups is over 256 KiB: each spilled partition is split again on its way back.
     let env = env().with_operator_memory_limit(256 << 10);
-    let error = Driver::with_units(&env, 997)
+    let mut driver = Driver::with_units(&env, 997);
+    let out = driver
         .run(&mut grouped(AggregateMode::Single, "n", source(200_000)))
-        .expect_err("a sixteenth of the groups is over the limit");
+        .expect("the partitions are split until they fit");
+    assert_eq!(driver.stats.over_budget, 0, "{:?}", driver.stats);
+    assert!(driver.store.largest_chunk <= 1 << 20);
+    assert_eq!(driver.store.open_files(), 0, "the spill files are removed");
+    assert_eq!(groups_of(&out), oracle(200_000, |n| n));
+}
+
+#[test]
+fn a_final_aggregation_split_again_gives_the_same_groups_under_any_budget() {
+    // Where the memory is weighed does not depend on the budget, but what the accumulators hold does (their
+    // vectors grow by the slices they are given), so the groups may come out in another order: the same groups.
+    let env = env().with_operator_memory_limit(64 << 10);
+    let make =
+        || grouped(AggregateMode::Final, "n", grouped(AggregateMode::Partial, "n", source(30_000)));
+    for units in [None, Some(1), Some(7), Some(97)] {
+        let (out, stats) = run_with(&env, &mut make(), units);
+        assert_eq!(groups_of(&out), oracle(30_000, |n| n), "{units:?}");
+        assert_eq!(stats.over_budget, 0, "{units:?}: {stats:?}");
+    }
+}
+
+#[test]
+fn groups_that_do_not_fit_however_they_are_split_fail_with_exceeded_memory_limit() {
+    // One group is already over a limit of a few bytes: no split makes it fit.
+    let env = env().with_operator_memory_limit(16);
+    let error = Driver::with_units(&env, 997)
+        .run(&mut grouped(AggregateMode::Single, "n", source(5_000)))
+        .expect_err("no partition fits");
     assert_eq!(teseladb_sqlexec::error::code_of(&error), Some(146), "{error}");
+}
+
+#[test]
+fn a_partition_is_given_by_stretches_moving_each_group_state_once() {
+    // One partition of 20,000 groups given 7 groups a step: giving the first groups of the accumulators each time
+    // would move the groups left behind again and again, some 20,000² / 14 moves.
+    let source_schema = numbers_schema();
+    let op = HashAggregate::try_new(
+        AggregateMode::Single,
+        by_key(&source_schema, "n"),
+        vec![
+            aggregate(Kind::Sum, "n", &source_schema, "total"),
+            aggregate(Kind::Count, "n", &source_schema, "rows"),
+        ],
+        source_schema,
+    )
+    .expect("an aggregation")
+    .with_fanout(1);
+    let mut root = Node::new(Box::new(op), vec![source(20_000)]);
+    common::aggregates::take_moved();
+    let (out, stats) = run_with(&env(), &mut root, Some(7));
+    let moved = common::aggregates::take_moved();
+    assert_eq!(groups_of(&out), oracle(20_000, |n| n));
+    assert_eq!(stats.over_budget, 0, "{stats:?}");
+    assert!(moved <= 2 * 20_000, "the emission moved {moved} group states for 2 × 20,000 groups");
 }
 
 #[test]

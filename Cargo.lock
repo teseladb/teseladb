@@ -492,6 +492,7 @@ dependencies = [
  "teseladb-hash",
  "teseladb-mql",
  "teseladb-sqlfn",
+ "teseladb-sqlparse",
  "teseladb-sqlplan",
  "teseladb-sqltest",
 ]

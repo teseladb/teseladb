@@ -1,0 +1,384 @@
+//! The physical planner (025 FR-027, FR-043): each node of the optimized logical plan of the operator queries of the
+//! corpus becomes its operator with its physical expressions, the plan runs on one shard and gives what an oracle
+//! computes row by row, the stages are cut from the physical plan, and a node without an operator gives its error.
+
+mod sql;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use sql::tables::{self, Event};
+use sql::{Catalogue, sorted, text, text_rows};
+use teseladb_sqlexec::physical_planner::{OperatorSpec, PhysicalPlan};
+use teseladb_sqlexec::stage::{Cluster, ExchangeKind, StageKind, cut, explain};
+use teseladb_sqlplan::common::ScalarValue;
+
+/// The operator queries of the corpus (`teseladb-compat/sql/reference/queries/operators/`); the full sort reads the
+/// last row of this scale instead of the 10,000,000th.
+const SCAN_FILTER: &str = "SELECT count(*) FROM events WHERE amount > 990 AND country = 'ES'";
+const PROJECTION: &str =
+    "SELECT sum(amount * qty), sum(amount + 1), max(length(device)) FROM events";
+const AGGREGATE_FEW_GROUPS: &str =
+    "SELECT country, count(*), sum(amount), avg(qty) FROM events GROUP BY country";
+const AGGREGATE_MANY_GROUPS: &str = "SELECT count(*), sum(s) FROM (SELECT user_id, sum(amount) AS s FROM events GROUP BY user_id) AS g";
+const CORRELATED_SUBQUERY: &str = "SELECT count(*) FROM users AS u WHERE u.score > (SELECT avg(e.amount) FROM events AS e WHERE e.user_id = u._id)";
+const DISTINCT: &str = "SELECT count(*) FROM (SELECT DISTINCT user_id, device FROM events) AS d";
+const FULL_SORT: &str =
+    "SELECT amount, ts FROM events ORDER BY amount, ts, _id LIMIT 1 OFFSET 2999";
+const HASH_JOIN_LARGE_LARGE: &str =
+    "SELECT count(*), sum(s.pages) FROM events AS e JOIN sessions AS s ON e.session_id = s._id";
+const HASH_JOIN_SMALL_LARGE: &str = "SELECT u.segment, count(*), sum(e.amount) FROM events AS e JOIN users AS u ON e.user_id = u._id GROUP BY u.segment";
+const JOIN_WITHOUT_EQUALITY: &str = "SELECT g.name, count(*) FROM users AS u JOIN segments AS g ON u.score >= g.lo AND u.score < g.hi GROUP BY g.name";
+const TOP_K: &str = "SELECT _id, amount FROM events ORDER BY amount DESC, _id LIMIT 100";
+const UNION: &str = "SELECT count(*) FROM (SELECT user_id FROM events WHERE country = 'ES' UNION SELECT _id FROM users WHERE segment = 'a') AS u";
+const WINDOW: &str = "SELECT sum(r) FROM (SELECT rank() OVER (PARTITION BY country ORDER BY amount DESC, _id) AS r FROM events) AS w";
+
+/// The names of the operators of a plan, from its root down, depth first.
+fn operators(plan: &PhysicalPlan) -> Vec<&'static str> {
+    let mut out = vec![plan.op.name()];
+    for input in &plan.inputs {
+        out.extend(operators(input));
+    }
+    out
+}
+
+fn has(plan: &PhysicalPlan, name: &str) -> bool {
+    operators(plan).contains(&name)
+}
+
+fn float(value: f64) -> String {
+    text(&ScalarValue::Float64(Some(value)))
+}
+
+fn sum_f64(values: impl Iterator<Item = f64>) -> f64 {
+    values.sum()
+}
+
+#[test]
+fn every_operator_query_of_the_corpus_plans_to_the_operators_of_its_nodes() {
+    let catalogue = Catalogue::operators();
+    for (sql, expected) in [
+        (SCAN_FILTER, &["Aggregate", "Scan"][..]),
+        // The aggregation evaluates the expressions of its arguments itself.
+        (PROJECTION, &["Aggregate", "Scan"]),
+        (AGGREGATE_FEW_GROUPS, &["Projection", "Aggregate", "Scan"]),
+        (AGGREGATE_MANY_GROUPS, &["Aggregate", "Scan"]),
+        // The comparison with the subquery is the condition of the semi join the optimizer made of it.
+        (CORRELATED_SUBQUERY, &["HashJoin", "Aggregate"]),
+        (DISTINCT, &["Aggregate", "Scan"]),
+        (FULL_SORT, &["Sort", "Scan"]),
+        (HASH_JOIN_LARGE_LARGE, &["HashJoin", "Scan"]),
+        (HASH_JOIN_SMALL_LARGE, &["HashJoin", "Aggregate"]),
+        (JOIN_WITHOUT_EQUALITY, &["NestedLoopJoin", "Aggregate"]),
+        (TOP_K, &["Sort", "Scan"]),
+        (UNION, &["Union", "Aggregate"]),
+        (WINDOW, &["Window", "Sort"]),
+    ] {
+        let plan = catalogue.physical(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        for name in expected {
+            assert!(has(&plan, name), "{sql} lacks {name}:\n{plan}");
+        }
+        // The physical plan gives the columns of the logical one.
+        let logical = catalogue.optimized(sql).expect("optimized");
+        assert_eq!(plan.schema.fields().len(), logical.schema().fields().len(), "{sql}");
+    }
+}
+
+#[test]
+fn a_filter_and_an_aggregation_give_what_the_oracle_counts() {
+    let catalogue = Catalogue::operators();
+    let events = tables::events();
+    let kept = events.iter().filter(|e| e.amount > 990.0 && e.country == "ES").count();
+    assert_eq!(catalogue.rows(SCAN_FILTER), vec![kept.to_string()]);
+    let lower = "SELECT count(*) FROM events WHERE amount > 500 AND country = 'ES'";
+    let kept = events.iter().filter(|e| e.amount > 500.0 && e.country == "ES").count();
+    assert!(kept > 50, "the oracle keeps {kept}");
+    assert_eq!(catalogue.rows(lower), vec![kept.to_string()]);
+}
+
+#[test]
+fn a_projection_gives_its_expressions_over_every_row() {
+    let catalogue = Catalogue::operators();
+    let events = tables::events();
+    let expected = format!(
+        "{}|{}|{}",
+        float(sum_f64(events.iter().map(|e| e.amount * e.qty as f64))),
+        float(sum_f64(events.iter().map(|e| e.amount + 1.0))),
+        events.iter().map(|e| e.device.len()).max().unwrap_or(0)
+    );
+    assert_eq!(catalogue.rows(PROJECTION), vec![expected]);
+}
+
+#[test]
+fn an_aggregation_by_key_gives_one_row_per_group() {
+    let catalogue = Catalogue::operators();
+    let mut groups: BTreeMap<&str, (i64, f64, i64)> = BTreeMap::new();
+    for e in tables::events() {
+        let group = groups.entry(e.country).or_default();
+        *group = (group.0 + 1, group.1 + e.amount, group.2 + e.qty);
+    }
+    let expected: Vec<String> = groups
+        .iter()
+        .map(|(country, (count, sum, qty))| {
+            format!("{country}|{count}|{}|{}", float(*sum), float(*qty as f64 / *count as f64))
+        })
+        .collect();
+    assert_eq!(sorted(catalogue.rows(AGGREGATE_FEW_GROUPS)), expected);
+
+    let mut by_user: BTreeMap<i64, f64> = BTreeMap::new();
+    for e in tables::events() {
+        *by_user.entry(e.user_id).or_default() += e.amount;
+    }
+    let expected = format!("{}|{}", by_user.len(), float(by_user.values().sum()));
+    assert_eq!(catalogue.rows(AGGREGATE_MANY_GROUPS), vec![expected]);
+}
+
+#[test]
+fn distinct_and_union_remove_their_duplicates() {
+    let catalogue = Catalogue::operators();
+    let events = tables::events();
+    let pairs: BTreeSet<(i64, &str)> = events.iter().map(|e| (e.user_id, e.device)).collect();
+    assert_eq!(catalogue.rows(DISTINCT), vec![pairs.len().to_string()]);
+    let mut ids: BTreeSet<i64> =
+        events.iter().filter(|e| e.country == "ES").map(|e| e.user_id).collect();
+    ids.extend(tables::users().iter().filter(|u| u.segment == "a").map(|u| u.id));
+    assert_eq!(catalogue.rows(UNION), vec![ids.len().to_string()]);
+}
+
+#[test]
+fn a_correlated_subquery_runs_as_the_join_the_optimizer_made_of_it() {
+    let catalogue = Catalogue::operators();
+    let events = tables::events();
+    let mut by_user: BTreeMap<i64, (f64, i64)> = BTreeMap::new();
+    for e in &events {
+        let entry = by_user.entry(e.user_id).or_default();
+        *entry = (entry.0 + e.amount, entry.1 + 1);
+    }
+    let count = tables::users()
+        .iter()
+        .filter(|u| by_user.get(&u.id).is_some_and(|(sum, n)| u.score > sum / *n as f64))
+        .count();
+    assert_eq!(catalogue.rows(CORRELATED_SUBQUERY), vec![count.to_string()]);
+}
+
+fn by_order(a: &Event, b: &Event) -> std::cmp::Ordering {
+    a.amount.total_cmp(&b.amount).then(a.ts.cmp(&b.ts)).then(a.id.cmp(&b.id))
+}
+
+#[test]
+fn a_full_sort_and_a_top_k_give_their_rows_in_order() {
+    let catalogue = Catalogue::operators();
+    let mut events = tables::events();
+    events.sort_by(by_order);
+    let last = events.last().expect("a row");
+    assert_eq!(catalogue.rows(FULL_SORT), vec![format!("{}|{}", float(last.amount), last.ts)]);
+    events.sort_by(|a, b| b.amount.total_cmp(&a.amount).then(a.id.cmp(&b.id)));
+    let expected: Vec<String> =
+        events.iter().take(100).map(|e| format!("{}|{}", e.id, float(e.amount))).collect();
+    assert_eq!(catalogue.rows(TOP_K), expected);
+}
+
+#[test]
+fn joins_with_and_without_equality_give_their_pairs() {
+    let catalogue = Catalogue::operators();
+    let events = tables::events();
+    let sessions: BTreeMap<i64, i64> = tables::sessions().iter().map(|s| (s.id, s.pages)).collect();
+    let matched: Vec<i64> =
+        events.iter().filter_map(|e| sessions.get(&e.session_id).copied()).collect();
+    assert_eq!(
+        catalogue.rows(HASH_JOIN_LARGE_LARGE),
+        vec![format!("{}|{}", matched.len(), matched.iter().sum::<i64>())]
+    );
+
+    let users: BTreeMap<i64, &str> = tables::users().iter().map(|u| (u.id, u.segment)).collect();
+    let mut by_segment: BTreeMap<&str, (i64, f64)> = BTreeMap::new();
+    for e in &events {
+        if let Some(segment) = users.get(&e.user_id) {
+            let entry = by_segment.entry(segment).or_default();
+            *entry = (entry.0 + 1, entry.1 + e.amount);
+        }
+    }
+    let expected: Vec<String> = by_segment
+        .iter()
+        .map(|(segment, (count, sum))| format!("{segment}|{count}|{}", float(*sum)))
+        .collect();
+    assert_eq!(sorted(catalogue.rows(HASH_JOIN_SMALL_LARGE)), expected);
+
+    let mut by_name: BTreeMap<String, i64> = BTreeMap::new();
+    for u in tables::users() {
+        for g in tables::segments() {
+            if u.score >= g.lo && u.score < g.hi {
+                *by_name.entry(g.name.clone()).or_default() += 1;
+            }
+        }
+    }
+    let expected: Vec<String> = by_name.iter().map(|(name, n)| format!("{name}|{n}")).collect();
+    assert_eq!(sorted(catalogue.rows(JOIN_WITHOUT_EQUALITY)), expected);
+}
+
+#[test]
+fn outer_semi_and_anti_joins_keep_the_rows_their_kind_keeps() {
+    let catalogue = Catalogue::operators();
+    let events = tables::events();
+    let users: BTreeSet<i64> = tables::users().iter().map(|u| u.id).collect();
+    let with_user: BTreeSet<i64> = events.iter().map(|e| e.user_id).collect();
+    let orphans = events.iter().filter(|e| !users.contains(&e.user_id)).count();
+    let lonely = users.iter().filter(|id| !with_user.contains(id)).count();
+    assert!(orphans > 0 && lonely > 0, "the tables have rows without a match");
+    let left = "SELECT count(*) FROM events AS e LEFT JOIN users AS u ON e.user_id = u._id WHERE u._id IS NULL";
+    assert_eq!(catalogue.rows(left), vec![orphans.to_string()]);
+    let right = "SELECT count(*) FROM events AS e RIGHT JOIN users AS u ON e.user_id = u._id WHERE e._id IS NULL";
+    assert_eq!(catalogue.rows(right), vec![lonely.to_string()]);
+    let full = "SELECT count(*) FROM events AS e FULL JOIN users AS u ON e.user_id = u._id WHERE e._id IS NULL OR u._id IS NULL";
+    assert_eq!(catalogue.rows(full), vec![(orphans + lonely).to_string()]);
+    let semi = "SELECT count(*) FROM users AS u WHERE EXISTS (SELECT 1 FROM events AS e WHERE e.user_id = u._id)";
+    assert_eq!(catalogue.rows(semi), vec![(users.len() - lonely).to_string()]);
+    let anti = "SELECT count(*) FROM users AS u WHERE NOT EXISTS (SELECT 1 FROM events AS e WHERE e.user_id = u._id)";
+    assert_eq!(catalogue.rows(anti), vec![lonely.to_string()]);
+    // A join on keys with a condition that is not an equality keeps the pairs the condition admits, and the outer
+    // rows whose pairs it all refused.
+    let filtered = "SELECT count(*), count(s._id) FROM events AS e LEFT JOIN sessions AS s ON e.session_id = s._id AND s.pages > 25";
+    let sessions: BTreeMap<i64, i64> = tables::sessions().iter().map(|s| (s.id, s.pages)).collect();
+    let kept = events
+        .iter()
+        .filter(|e| sessions.get(&e.session_id).is_some_and(|pages| *pages > 25))
+        .count();
+    assert_eq!(catalogue.rows(filtered), vec![format!("{}|{kept}", events.len())]);
+}
+
+#[test]
+fn not_in_intersect_and_except_treat_nulls_as_sql_says() {
+    let catalogue = Catalogue::operators();
+    let left = "(VALUES (1), (2), (NULL)) AS a(x)";
+    // A null on the right side of NOT IN leaves no row; without it, the null on the left is not kept either.
+    let with_null = format!(
+        "SELECT count(*) FROM {left} WHERE x NOT IN (SELECT y FROM (VALUES (1), (NULL)) AS b(y))"
+    );
+    assert_eq!(catalogue.rows(&with_null), vec!["0"]);
+    let without =
+        format!("SELECT count(*) FROM {left} WHERE x NOT IN (SELECT y FROM (VALUES (1)) AS b(y))");
+    assert_eq!(catalogue.rows(&without), vec!["1"]);
+    let empty = format!(
+        "SELECT count(*) FROM {left} WHERE x NOT IN (SELECT y FROM (VALUES (1)) AS b(y) WHERE y > 5)"
+    );
+    assert_eq!(catalogue.rows(&empty), vec!["3"]);
+    // The set operations compare rows with nulls equal.
+    let right = "SELECT y FROM (VALUES (NULL), (2), (2)) AS b(y)";
+    let intersect = format!("SELECT x FROM {left} INTERSECT {right}");
+    assert_eq!(sorted(catalogue.rows(&intersect)), vec!["2", "NULL"]);
+    let except = format!("SELECT x FROM {left} EXCEPT {right}");
+    assert_eq!(catalogue.rows(&except), vec!["1"]);
+}
+
+#[test]
+fn aggregate_filters_and_joins_without_equality_of_every_kind_keep_their_rows() {
+    let catalogue = Catalogue::operators();
+    let events = tables::events();
+    let high = events.iter().filter(|e| e.amount > 500.0).count();
+    assert_eq!(
+        catalogue.rows("SELECT count(*) FILTER (WHERE amount > 500), count(*) FROM events"),
+        vec![format!("{high}|{}", events.len())]
+    );
+    let users = tables::users().len();
+    let segments = tables::segments().len();
+    // Every score falls in one segment: the right join keeps each user once.
+    let right = "SELECT count(*), count(g.name) FROM segments AS g RIGHT JOIN users AS u ON u.score >= g.lo AND u.score < g.hi";
+    assert_eq!(catalogue.rows(right), vec![format!("{users}|{users}")]);
+    // No pair meets the condition: the full join keeps every row of both sides alone.
+    let full = "SELECT count(*) FROM users AS u FULL JOIN segments AS g ON u.score < g.lo - 2000";
+    assert_eq!(catalogue.rows(full), vec![(users + segments).to_string()]);
+    let semi = "SELECT count(*) FROM segments AS g WHERE EXISTS (SELECT 1 FROM users AS u WHERE u.score > g.hi)";
+    let kept = tables::segments()
+        .iter()
+        .filter(|g| tables::users().iter().any(|u| u.score > g.hi))
+        .count();
+    assert_eq!(catalogue.rows(semi), vec![kept.to_string()]);
+}
+
+#[test]
+fn values_limits_and_scalar_subqueries_have_their_operators() {
+    let catalogue = Catalogue::operators();
+    assert_eq!(
+        catalogue.rows("SELECT column1 + 1, column2 FROM (VALUES (1, 'a'), (2, 'b')) AS v"),
+        vec!["2|a", "3|b"]
+    );
+    assert_eq!(catalogue.rows("SELECT 1 + 2"), vec!["3"]);
+    let ids = catalogue.rows("SELECT _id FROM users LIMIT 3 OFFSET 2");
+    assert_eq!(ids.len(), 3);
+    let max = tables::events().iter().map(|e| e.amount).fold(f64::MIN, f64::max);
+    let count = tables::events().iter().filter(|e| e.amount == max).count();
+    let plan = catalogue
+        .physical("SELECT count(*) FROM events WHERE amount = (SELECT max(amount) FROM events)")
+        .expect("a plan");
+    assert!(!operators(&plan).is_empty(), "{plan}");
+    assert_eq!(
+        catalogue
+            .rows("SELECT count(*) FROM events WHERE amount = (SELECT max(amount) FROM events)"),
+        vec![count.to_string()]
+    );
+}
+
+#[test]
+fn every_query_gives_the_same_rows_under_any_budget() {
+    let catalogue = Catalogue::operators();
+    for sql in [SCAN_FILTER, AGGREGATE_FEW_GROUPS, HASH_JOIN_SMALL_LARGE, TOP_K, UNION, FULL_SORT] {
+        let (expected, _) = catalogue.run_with(sql, None).expect("a run");
+        for units in [1u64, 7, 97] {
+            let (out, stats) = catalogue.run_with(sql, Some(units)).expect("a run");
+            assert_eq!(sorted(text_rows(&out)), sorted(text_rows(&expected)), "{sql} with {units}");
+            assert_eq!(stats.over_budget, 0, "{sql} with {units}: {stats:?}");
+        }
+    }
+}
+
+fn cluster() -> Cluster {
+    Cluster::new(vec![4, 4, 4])
+}
+
+#[test]
+fn the_stages_are_cut_from_the_physical_plan() {
+    let catalogue = Catalogue::operators();
+    let plan = catalogue.physical(HASH_JOIN_SMALL_LARGE).expect("a plan");
+    let staged = cut(&plan, &cluster()).expect("stages");
+    let leaves: Vec<&str> = staged
+        .stages
+        .iter()
+        .filter_map(|stage| match &stage.kind {
+            StageKind::Leaf { collection, .. } => Some(collection.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sorted(leaves.iter().map(|l| (*l).to_owned()).collect()), vec!["events", "users"]);
+    let hashes = staged
+        .exchanges
+        .iter()
+        .filter(|exchange| matches!(exchange.kind, ExchangeKind::Hash { .. }))
+        .count();
+    // Both sides of the join by their keys, and the partial states by the segment.
+    assert_eq!(hashes, 3, "{}", explain(&staged));
+    let text = explain(&staged);
+    for expected in ["HashJoin", "PartialAggregate", "FinalAggregate", "Deliver"] {
+        assert!(text.contains(expected), "EXPLAIN lacks {expected}:\n{text}");
+    }
+    // Every operator of every stage is one of the physical plan's, cut where a frontier needs it.
+    for stage in &staged.stages {
+        for op in &stage.operators {
+            assert!(!matches!(op, OperatorSpec::Values { .. }), "{op}");
+        }
+    }
+}
+
+#[test]
+fn a_node_without_an_operator_gives_its_error() {
+    let catalogue = Catalogue::operators();
+    let recursive = "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3) SELECT n FROM t";
+    let error = match catalogue.optimized(recursive) {
+        Ok(_) => catalogue.physical(recursive).expect_err("no operator for a recursive query"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().to_lowercase().contains("recursive"), "{error}");
+    let explain = catalogue.optimized("EXPLAIN SELECT 1").expect("a plan");
+    let error =
+        teseladb_sqlexec::physical_planner::create_physical_plan(&explain, &|_: &_| Vec::new())
+            .expect_err("EXPLAIN is the statement's, not an operator");
+    assert!(error.to_string().contains("Explain"), "{error}");
+}

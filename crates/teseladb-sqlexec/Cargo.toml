@@ -20,4 +20,5 @@ teseladb-sqlfn = { path = "../teseladb-sqlfn" }
 teseladb-sqlplan = { path = "../teseladb-sqlplan" }
 
 [dev-dependencies]
+teseladb-sqlparse = { path = "../teseladb-sqlparse" }
 teseladb-sqltest = { path = "../teseladb-sqltest" }
