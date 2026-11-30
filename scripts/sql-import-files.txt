@@ -610,7 +610,6 @@ brought	crates/teseladb-sqlplan/src/common/table_reference.rs
 brought	crates/teseladb-sqlplan/src/common/test_util.rs
 brought	crates/teseladb-sqlplan/src/common/tree_node.rs
 brought	crates/teseladb-sqlplan/src/common/types/builtin.rs
-brought	crates/teseladb-sqlplan/src/common/types/extension.rs
 brought	crates/teseladb-sqlplan/src/common/types/field.rs
 brought	crates/teseladb-sqlplan/src/common/types/logical.rs
 brought	crates/teseladb-sqlplan/src/common/types/mod.rs
@@ -636,8 +635,6 @@ brought	crates/teseladb-sqlplan/src/expr/expr_rewriter/guarantees.rs
 brought	crates/teseladb-sqlplan/src/expr/expr_rewriter/mod.rs
 brought	crates/teseladb-sqlplan/src/expr/expr_rewriter/order_by.rs
 brought	crates/teseladb-sqlplan/src/expr/expr_schema.rs
-brought	crates/teseladb-sqlplan/src/expr/extension_types/array_formatter_factory.rs
-brought	crates/teseladb-sqlplan/src/expr/extension_types/mod.rs
 brought	crates/teseladb-sqlplan/src/expr/function.rs
 brought	crates/teseladb-sqlplan/src/expr/literal.rs
 brought	crates/teseladb-sqlplan/src/expr/logical_plan/builder.rs

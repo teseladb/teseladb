@@ -36,8 +36,6 @@ pub mod expr_fn;
 pub mod expr_rewriter;
 /// The type, the nullability and the field of an expression against a schema.
 pub mod expr_schema;
-/// Extension types: logical types carried in the metadata of a field.
-pub mod extension_types;
 pub mod function;
 /// What the making of a physical expression is told about the subtree it is in: its scalar subqueries.
 pub mod physical_planning_context;

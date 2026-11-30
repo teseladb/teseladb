@@ -3,13 +3,11 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 mod builtin;
-mod extension;
 mod field;
 mod logical;
 mod native;
 
 pub use builtin::*;
-pub use extension::*;
 pub use field::*;
 pub use logical::*;
 pub use native::*;
