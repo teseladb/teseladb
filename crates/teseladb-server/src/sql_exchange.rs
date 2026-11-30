@@ -52,6 +52,17 @@ const HELD_FRAME_COST: usize = 64;
 /// Statements whose end a node remembers, to drop their late frames.
 const ENDED_REMEMBERED: usize = 4096;
 
+/// The node that coordinates `statement`: a coordinator numbers its statements with its node in the high 64 bits
+/// (`sql_dist`, `(node << 64) | seed`).
+pub fn coordinator_of(statement: u128) -> NodeId {
+    NodeId(u64::try_from(statement >> 64).unwrap_or(u64::MAX))
+}
+
+/// The id of a statement that `node` coordinates, with `seed` in its low 64 bits.
+pub fn statement_id(node: NodeId, seed: u64) -> u128 {
+    (u128::from(node.0) << 64) | u128::from(seed)
+}
+
 /// The bytes a frame holds while it waits for its endpoint.
 fn held_size(frame: &SqlFrame) -> usize {
     let span = |s: &teseladb_io::peer::KeySpan| s.start.len() + s.end.len();
@@ -389,6 +400,11 @@ impl Router {
                     each.sort_unstable();
                     return Route::Each(each);
                 }
+            }
+            SqlFrame::End { fragment: None, .. } if from != coordinator_of(statement) => {
+                // Only the statement's coordinator ends all of it: its node is in the statement's id.
+                self.dropped += 1;
+                return Route::Dropped;
             }
             SqlFrame::End { fragment: None, .. } => {
                 let each: Vec<(u32, u64)> = self

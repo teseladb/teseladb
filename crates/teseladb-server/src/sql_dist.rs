@@ -774,7 +774,8 @@ pub fn open(
     placement: &Placement,
     (seed, credit): (u64, u64),
 ) -> Result<SpreadRun> {
-    let statement = (u128::from(placement.me.0) << 64) | u128::from(seed);
+    // The coordinator's node in the id: the nodes accept the end of the whole statement only from it.
+    let statement = sql_exchange::statement_id(placement.me, seed);
     let mut inbox = Inbox::open().map_err(|e| SqlError::Internal(e.to_string()))?;
     inbox.listen(Endpoint::Coordinator { statement });
     let hub = Rc::new(RefCell::new(Hub {

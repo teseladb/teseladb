@@ -14,7 +14,10 @@ use teseladb_server::sql_exchange::{
 use teseladb_sqlexec::exchange::{BatchFrame, CreditFrame};
 use teseladb_types::{Bytes, NodeId};
 
-const STATEMENT: u128 = 0xfeed_0000_0000_0000_0000_0000_0000_0001;
+/// The coordinator of [`STATEMENT`].
+const COORDINATOR: NodeId = NodeId(1);
+/// A statement of [`COORDINATOR`]: its node in the high 64 bits, as coordinators number them.
+const STATEMENT: u128 = (1 << 64) | 0xfeed_0001;
 
 fn rows(lengths: &[usize]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -136,6 +139,31 @@ fn every_frame_goes_to_the_endpoint_of_its_statement() {
         body: SqlBatchBody::Pieces(vec![(0, KeySpan::default())]),
     });
     assert_eq!(router.route(node, pieces), Route::To { shard: 0, mailbox: 30 });
+}
+
+#[test]
+fn the_end_of_a_whole_statement_counts_only_from_its_coordinator() {
+    use teseladb_server::sql_exchange::{coordinator_of, statement_id};
+    assert_eq!(coordinator_of(STATEMENT), COORDINATOR);
+    assert_eq!(statement_id(NodeId(42), 9), (42 << 64) | 9);
+    assert_eq!(coordinator_of(statement_id(NodeId(42), 9)), NodeId(42));
+    let mut router = Router::default();
+    router.register(Endpoint::Fragment { statement: STATEMENT, fragment: 5 }, 2, 21);
+    // Before, any node ended every fragment of any statement on this node and made it forget the statement.
+    for other in [NodeId(2), NodeId(3), NodeId(0)] {
+        assert_eq!(router.route(other, end(None)), Route::Dropped, "{other:?}");
+    }
+    let filter = SqlFrame::Filter {
+        statement: STATEMENT,
+        fragment: 5,
+        column: "c".into(),
+        filter: Bytes::default(),
+    };
+    assert_eq!(router.route(NodeId(3), filter.clone()), Route::To { shard: 2, mailbox: 21 });
+    // The end of one fragment still comes from the node that runs it.
+    assert_eq!(router.route(NodeId(3), end(Some(5))), Route::Each(vec![(2, 21)]));
+    assert_eq!(router.route(COORDINATOR, end(None)), Route::Each(vec![(2, 21)]));
+    assert_eq!(router.route(NodeId(3), filter), Route::Dropped, "the statement ended");
 }
 
 #[test]
