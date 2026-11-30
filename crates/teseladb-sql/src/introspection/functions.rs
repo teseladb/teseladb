@@ -405,6 +405,8 @@ pub fn functions(visible: &Visible, vars: &Vars, facts: &SessionFacts) -> Vec<Rc
         constant("current_schemas", vec![DataType::Boolean], schemas),
         constant("current_user", Vec::new(), text(&visible.user)),
         constant("pg_backend_pid", Vec::new(), ScalarValue::Int64(Some(facts.backend_pid))),
+        // The ODBC driver of the protocol asks for it at connect: the node speaks UTF8 only.
+        constant("pg_client_encoding", Vec::new(), text("UTF8")),
         format_type(),
         per_row("pg_get_expr", vec![DataType::Utf8, DataType::Int64], no_text.clone()),
         per_row("pg_table_is_visible", vec![DataType::Int64], ScalarValue::Boolean(Some(true))),

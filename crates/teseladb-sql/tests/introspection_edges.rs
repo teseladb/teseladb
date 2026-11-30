@@ -132,7 +132,9 @@ fn each_database_and_relation_takes_its_identifiers_in_order() {
     );
     let constraints = table(&tables, "pg_catalog", "pg_constraint");
     assert_eq!(ints(&constraints, "oid"), [Some(200_000)]);
-    assert_eq!(table(&tables, "pg_catalog", "pg_proc").num_rows(), 14);
+    // The 15 functions of the introspection, `array_recv` and the receive function of each base type.
+    let bases = pg_types::TYPES.iter().filter(|t| t.element == 0).count();
+    assert_eq!(table(&tables, "pg_catalog", "pg_proc").num_rows(), 15 + 1 + bases);
     assert_eq!(table(&tables, "pg_catalog", "pg_am").num_rows(), 2);
     assert_eq!(table(&tables, "pg_catalog", "pg_type").num_rows(), pg_types::TYPES.len());
     for empty in ["pg_description", "pg_attrdef", "pg_range", "pg_enum"] {

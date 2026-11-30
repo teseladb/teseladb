@@ -637,6 +637,8 @@ enum Expect {
     AnyOrder(&'static [&'static [Option<&'static str>]]),
     /// So many rows (data whose text form the tool reads as it comes).
     Count(usize),
+    /// At least these rows, among others (a list of the node's types or relations, which grows).
+    Includes(&'static [&'static [Option<&'static str>]]),
     /// A `SET` done.
     Set,
     /// Accepted without an effect.
@@ -1572,6 +1574,218 @@ SELECT "shop"."orders"."country" AS "country", COUNT(*) AS "count" FROM "shop"."
     },
 ];
 
+/// The type-loading query of the .NET driver of the protocol, versions 4 (the one of the BI suite's connector of the
+/// protocol): every type with its receive function joined, arrays told by `array_recv`.
+const NET_DRIVER_4_TYPES: &str = r#"SELECT ns.nspname, a.typname, a.oid, a.typrelid, a.typbasetype,
+CASE WHEN pg_proc.proname='array_recv' THEN 'a' ELSE a.typtype END AS type,
+CASE
+  WHEN pg_proc.proname='array_recv' THEN a.typelem
+  WHEN a.typtype='r' THEN rngsubtype
+  ELSE 0
+END AS elemoid,
+CASE
+  WHEN pg_proc.proname IN ('array_recv','oidvectorrecv') THEN 3    /* Arrays last */
+  WHEN a.typtype='r' THEN 2                                        /* Ranges before */
+  WHEN a.typtype='d' THEN 1                                        /* Domains before */
+  ELSE 0                                                           /* Base types first */
+END AS ord
+FROM pg_type AS a
+JOIN pg_namespace AS ns ON (ns.oid = a.typnamespace)
+JOIN pg_proc ON pg_proc.oid = a.typreceive
+LEFT OUTER JOIN pg_class AS cls ON (cls.oid = a.typrelid)
+LEFT OUTER JOIN pg_type AS b ON (b.oid = a.typelem)
+LEFT OUTER JOIN pg_class AS elemcls ON (elemcls.oid = b.typrelid)
+LEFT OUTER JOIN pg_range ON (pg_range.rngtypid = a.oid)
+WHERE
+  a.typtype IN ('b', 'r', 'e', 'd') OR
+  (a.typtype = 'c' AND cls.relkind='c') OR
+  (pg_proc.proname='array_recv' AND (
+    b.typtype IN ('b', 'r', 'e', 'd') OR
+    (b.typtype = 'p' AND b.typname IN ('record', 'void')) OR
+    (b.typtype = 'c' AND elemcls.relkind='c')
+  )) OR
+  (a.typtype = 'p' AND a.typname IN ('record', 'void'))
+ORDER BY ord"#;
+
+/// The same driver's type-loading query from version 6 on, with multiranges.
+const NET_DRIVER_6_TYPES: &str = r#"SELECT ns.nspname, t.oid, t.typname, t.typtype, t.typnotnull, t.elemtypoid
+FROM (
+    SELECT
+        typ.oid, typ.typnamespace, typ.typname, typ.typtype, typ.typrelid, typ.typnotnull, typ.relkind,
+        elemtyp.oid AS elemtypoid, elemtyp.typname AS elemtypname, elemcls.relkind AS elemrelkind,
+        CASE WHEN elemproc.proname='array_recv' THEN 'a' ELSE elemtyp.typtype END AS elemtyptype
+    FROM (
+        SELECT typ.oid, typnamespace, typname, typrelid, typnotnull, relkind, typelem AS elemoid,
+            CASE WHEN proc.proname='array_recv' THEN 'a' ELSE typ.typtype END AS typtype,
+            CASE
+                WHEN proc.proname='array_recv' THEN typ.typelem
+                WHEN typ.typtype='r' THEN rngsubtype
+                WHEN typ.typtype='m' THEN (SELECT rngtypid FROM pg_range WHERE rngmultitypid = typ.oid)
+                WHEN typ.typtype='d' THEN typ.typbasetype
+            END AS elemtypoid
+        FROM pg_type AS typ
+        LEFT JOIN pg_class AS cls ON (cls.oid = typ.typrelid)
+        LEFT JOIN pg_proc AS proc ON proc.oid = typ.typreceive
+        LEFT JOIN pg_range ON (pg_range.rngtypid = typ.oid)
+    ) AS typ
+    LEFT JOIN pg_type AS elemtyp ON elemtyp.oid = elemtypoid
+    LEFT JOIN pg_class AS elemcls ON (elemcls.oid = elemtyp.typrelid)
+    LEFT JOIN pg_proc AS elemproc ON elemproc.oid = elemtyp.typreceive
+) AS t
+JOIN pg_namespace AS ns ON (ns.oid = typnamespace)
+WHERE
+    typtype IN ('b', 'r', 'm', 'e', 'd') OR
+    (typtype = 'c' AND relkind='c') OR
+    (typtype = 'p' AND typname IN ('record', 'void', 'unknown')) OR
+    (typtype = 'a' AND (
+        elemtyptype IN ('b', 'r', 'm', 'e', 'd') OR
+        (elemtyptype = 'p' AND elemtypname IN ('record', 'void')) OR
+        (elemtyptype = 'c' AND elemrelkind='c')
+    ))
+ORDER BY CASE
+       WHEN typtype IN ('b', 'e', 'p') THEN 0
+       WHEN typtype = 'c' THEN 1
+       WHEN typtype = 'r' THEN 2
+       WHEN typtype = 'm' THEN 3
+       WHEN typtype = 'd' AND elemtyptype <> 'a' THEN 4
+       WHEN typtype = 'a' THEN 5
+       WHEN typtype = 'd' AND elemtyptype = 'a' THEN 6
+END"#;
+
+/// The statements the drivers that the BI tools connect with send at connect, written from their public sources (no
+/// trace: the .NET driver of the BI suite's connector and the ODBC driver of the protocol), with what each needs.
+const DRIVERS: &[Traced] = &[
+    Traced {
+        tool: ".NET driver 4",
+        sql: NET_DRIVER_4_TYPES,
+        params: &[],
+        columns: &[
+            Some("nspname"),
+            Some("typname"),
+            Some("oid"),
+            Some("typrelid"),
+            Some("typbasetype"),
+            Some("type"),
+            Some("elemoid"),
+            Some("ord"),
+        ],
+        // Without a row per type, joined to its receive function, the driver knows no type and reads no column; an
+        // array must come as `a` with its element.
+        expect: Expect::Includes(&[
+            &[
+                Some("pg_catalog"),
+                Some("int8"),
+                Some("20"),
+                Some("0"),
+                Some("0"),
+                Some("b"),
+                Some("0"),
+                Some("0"),
+            ],
+            &[
+                Some("pg_catalog"),
+                Some("_int8"),
+                Some("1016"),
+                Some("0"),
+                Some("0"),
+                Some("a"),
+                Some("20"),
+                Some("3"),
+            ],
+            &[
+                Some("pg_catalog"),
+                Some("jsonb"),
+                Some("3802"),
+                Some("0"),
+                Some("0"),
+                Some("b"),
+                Some("0"),
+                Some("0"),
+            ],
+        ]),
+    },
+    Traced {
+        tool: ".NET driver 6",
+        sql: NET_DRIVER_6_TYPES,
+        params: &[],
+        columns: &[
+            Some("nspname"),
+            Some("oid"),
+            Some("typname"),
+            Some("typtype"),
+            Some("typnotnull"),
+            Some("elemtypoid"),
+        ],
+        expect: Expect::Includes(&[
+            &[Some("pg_catalog"), Some("20"), Some("int8"), Some("b"), F, N],
+            &[Some("pg_catalog"), Some("1016"), Some("_int8"), Some("a"), F, Some("20")],
+            &[Some("pg_catalog"), Some("1186"), Some("interval"), Some("b"), F, N],
+        ]),
+    },
+    // The fields of the free-standing composite types: none.
+    Traced {
+        tool: ".NET driver 6",
+        sql: "SELECT typ.oid, att.attname, att.atttypid FROM pg_type AS typ \
+              JOIN pg_namespace AS ns ON (ns.oid = typ.typnamespace) \
+              JOIN pg_class AS cls ON (cls.oid = typ.typrelid) \
+              JOIN pg_attribute AS att ON (att.attrelid = typ.typrelid) \
+              WHERE (typ.typtype = 'c' AND cls.relkind='c') AND attnum > 0 AND NOT attisdropped \
+              ORDER BY typ.oid, att.attnum",
+        params: &[],
+        columns: &[Some("oid"), Some("attname"), Some("atttypid")],
+        expect: Expect::Count(0),
+    },
+    // The labels of the enumerations: none.
+    Traced {
+        tool: ".NET driver 6",
+        sql: "SELECT pg_type.oid, enumlabel FROM pg_enum JOIN pg_type ON pg_type.oid=enumtypid \
+              ORDER BY oid, enumsortorder",
+        params: &[],
+        columns: &[Some("oid"), Some("enumlabel")],
+        expect: Expect::Count(0),
+    },
+    // The ODBC driver: the large-object type it maps, then its settings, then its encoding.
+    Traced {
+        tool: "ODBC driver",
+        sql: "select oid, typbasetype from pg_type where typname = 'lo'",
+        params: &[],
+        columns: &[Some("oid"), Some("typbasetype")],
+        expect: Expect::Count(0),
+    },
+    Traced {
+        tool: "ODBC driver",
+        sql: "set DateStyle to 'ISO'",
+        params: &[],
+        columns: &[],
+        expect: Expect::Set,
+    },
+    Traced {
+        tool: "ODBC driver",
+        sql: "SET extra_float_digits = 2",
+        params: &[],
+        columns: &[],
+        expect: Expect::Set,
+    },
+    Traced {
+        tool: "ODBC driver",
+        sql: "select pg_client_encoding()",
+        params: &[],
+        columns: &[None],
+        expect: Expect::Rows(&[&[Some("UTF8")]]),
+    },
+    // `SQLTables`, which the BI suite's ODBC connections list tables with.
+    Traced {
+        tool: "ODBC driver",
+        sql: "select relname, nspname, relkind from pg_catalog.pg_class c, pg_catalog.pg_namespace n \
+              where relkind in ('r', 'v', 'm', 'f', 'p') and nspname not in \
+              ('pg_catalog', 'information_schema', 'pg_toast', 'pg_temp_1') and n.oid = relnamespace \
+              order by nspname, relname",
+        params: &[],
+        columns: &[Some("relname"), Some("nspname"), Some("relkind")],
+        expect: Expect::Includes(&[&[Some("orders"), Some("shop"), Some("r")]]),
+    },
+];
+
 fn owned(rows: &[&[Option<&str>]]) -> Vec<Vec<Option<String>>> {
     rows.iter().map(|row| row.iter().map(|v| v.map(str::to_owned)).collect()).collect()
 }
@@ -1590,10 +1804,12 @@ fn mismatch(traced: &Traced, got: Outcome) -> Option<String> {
         Expect::Empty => {
             return (got != Outcome::Empty).then(|| format!("nothing expected, got {got:?}"));
         }
-        Expect::Rows(_) | Expect::AnyOrder(_) | Expect::Count(_) => match rows_of_answer(got) {
-            Ok(answer) => answer,
-            Err(why) => return Some(why),
-        },
+        Expect::Rows(_) | Expect::AnyOrder(_) | Expect::Count(_) | Expect::Includes(_) => {
+            match rows_of_answer(got) {
+                Ok(answer) => answer,
+                Err(why) => return Some(why),
+            }
+        }
     };
     if names.len() != traced.columns.len() {
         return Some(format!("{} columns expected, got {names:?}", traced.columns.len()));
@@ -1618,6 +1834,11 @@ fn mismatch(traced: &Traced, got: Outcome) -> Option<String> {
         Expect::Count(count) => {
             (rows.len() != count).then(|| format!("{count} rows expected, got {}", rows.len()))
         }
+        Expect::Includes(expected) => {
+            let missing: Vec<_> =
+                owned(expected).into_iter().filter(|row| !rows.contains(row)).collect();
+            (!missing.is_empty()).then(|| format!("rows {missing:?} missing from {rows:?}"))
+        }
         Expect::Set | Expect::Accepted | Expect::Empty => None,
     }
 }
@@ -1631,8 +1852,18 @@ fn param_value(param: &Param) -> Value {
 
 #[test]
 fn the_statements_of_the_traces_give_what_the_tools_expect() {
+    check_statements(TRACED);
+}
+
+#[test]
+fn the_statements_the_drivers_send_at_connect_give_what_they_expect() {
+    check_statements(DRIVERS);
+}
+
+/// Runs each statement of `list` in a fresh session and reports every one that does not give what its tool expects.
+fn check_statements(list: &[Traced]) {
     let mut failures = Vec::new();
-    for traced in TRACED {
+    for traced in list {
         let mut session = Session::new(Vars::default());
         let params: Vec<Value> = traced.params.iter().map(param_value).collect();
         let why = match run_traced(&mut session, traced.sql, &params) {
@@ -1648,7 +1879,7 @@ fn the_statements_of_the_traces_give_what_the_tools_expect() {
         failures.is_empty(),
         "{} of {} statements:\n{}",
         failures.len(),
-        TRACED.len(),
+        list.len(),
         failures.join("\n")
     );
 }

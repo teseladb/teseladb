@@ -33,6 +33,39 @@ pub const FIRST_CONSTRAINT_OID: i64 = 200_000;
 pub const USER_OID: i64 = 10;
 /// The identifier the protocol gives `pg_class` itself, which the tools name as `'pg_class'::regclass`.
 pub const PG_CLASS_OID: i64 = 1_259;
+/// The identifier of `array_recv`, the receive function of every array type, by which the drivers tell an array
+/// from a base type (`typtype` is `b` for both, as in the protocol).
+const ARRAY_RECV_OID: i64 = 2_400;
+/// The identifier of the protocol's `anyarray`, what `array_recv` gives.
+const ANYARRAY_OID: i64 = 2_277;
+/// Where the identifiers of the receive functions of the base types start: the type's identifier follows.
+const FIRST_RECEIVE_OID: i64 = FIRST_CONSTRAINT_OID * 3;
+
+/// The receive function of the type `t`: `array_recv` for an array, its own for a base type. The .NET driver of the
+/// protocol joins each type to it (an inner join in its versions before 6), so a type without one is not loaded.
+fn receive_oid(t: &pg_types::PgType) -> i64 {
+    if t.element == 0 { FIRST_RECEIVE_OID + i64::from(t.oid) } else { ARRAY_RECV_OID }
+}
+
+/// The rows of `pg_proc` of the receive functions: `array_recv`, and one `<type>recv` for each base type.
+fn receive_functions() -> impl Iterator<Item = Vec<Cell>> {
+    let row = |oid: i64, name: String, returns: i64| {
+        vec![
+            oid.into(),
+            name.into(),
+            PG_CATALOG_OID.into(),
+            USER_OID.into(),
+            "f".into(),
+            returns.into(),
+        ]
+    };
+    let bases = pg_types::TYPES
+        .iter()
+        .filter(|t| t.element == 0)
+        .map(move |t| row(receive_oid(t), format!("{}recv", t.name), i64::from(t.oid)));
+    std::iter::once(row(ARRAY_RECV_OID, "array_recv".to_owned(), ANYARRAY_OID)).chain(bases)
+}
+
 /// The protocol's number of the UTF8 encoding.
 const UTF8_ENCODING: i64 = 6;
 /// The access method of the tables.
@@ -63,7 +96,7 @@ pub const ALWAYS_EMPTY: [&str; 13] = [
 ];
 
 /// The functions of the introspection, as `pg_proc` lists them, with the type each gives.
-const FUNCTIONS: [(&str, i64); 14] = [
+const FUNCTIONS: [(&str, i64); 15] = [
     ("version", 25),
     ("current_database", 19),
     ("current_schema", 19),
@@ -78,6 +111,7 @@ const FUNCTIONS: [(&str, i64); 14] = [
     ("has_schema_privilege", 16),
     ("has_table_privilege", 16),
     ("pg_backend_pid", 23),
+    ("pg_client_encoding", 19),
 ];
 
 fn int(n: usize) -> i64 {
@@ -276,6 +310,7 @@ pub(super) fn tables(visible: &Visible, vars: &Vars) -> Vec<CatalogTable> {
                 0_i64.into(),
                 ",".into(),
                 collation.into(),
+                receive_oid(t).into(),
             ]
         })
         .collect();
@@ -321,6 +356,7 @@ pub(super) fn tables(visible: &Visible, vars: &Vars) -> Vec<CatalogTable> {
                 (*returns).into(),
             ]
         })
+        .chain(receive_functions())
         .collect();
     let am = vec![
         vec![HEAP_OID.into(), "heap".into(), "t".into()],
@@ -433,7 +469,7 @@ const ATTRIBUTE: [(&str, Kind); 11] = [
     ("attgenerated", Kind::Text),
 ];
 
-const TYPE: [(&str, Kind); 14] = [
+const TYPE: [(&str, Kind); 15] = [
     ("oid", Kind::Int),
     ("typname", Kind::Text),
     ("typnamespace", Kind::Int),
@@ -448,6 +484,7 @@ const TYPE: [(&str, Kind); 14] = [
     ("typrelid", Kind::Int),
     ("typdelim", Kind::Text),
     ("typcollation", Kind::Int),
+    ("typreceive", Kind::Int),
 ];
 
 const DATABASE: [(&str, Kind); 12] = [
@@ -545,7 +582,8 @@ const VIEWS: [(&str, Kind); 4] = [
     ("definition", Kind::Text),
 ];
 
-const RANGE: [(&str, Kind); 2] = [("rngtypid", Kind::Int), ("rngsubtype", Kind::Int)];
+const RANGE: [(&str, Kind); 3] =
+    [("rngtypid", Kind::Int), ("rngsubtype", Kind::Int), ("rngmultitypid", Kind::Int)];
 
 const ENUM: [(&str, Kind); 4] = [
     ("oid", Kind::Int),
