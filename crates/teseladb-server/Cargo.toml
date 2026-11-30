@@ -185,6 +185,11 @@ harness = false
 name = "sql_statement"
 harness = false
 
+# Its own `main`: the cursor of the `sql` command reading its statement as it is asked, on a running node (D4).
+[[test]]
+name = "sql_cancel"
+harness = false
+
 # Its own `main`: the spill of statements to the node's temporary store in one engine (D4).
 [[test]]
 name = "sql_spill"
