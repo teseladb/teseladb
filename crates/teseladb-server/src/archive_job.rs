@@ -68,8 +68,14 @@ pub struct ArchiveConfig {
     /// The period of the passes.
     pub every: Duration,
     /// The node's ring of encryption at rest (`--enableEncryption`, 025 FR-066): with one, every
-    /// object goes sealed (`at_rest::seal_object`).
+    /// object goes sealed with the cluster's current archive key, which this ring wraps for the
+    /// node (`crate::archive_keys`); it also opens the objects sealed before (key id 0).
     pub encryption: Option<teseladb_crypto::at_rest::Encryption>,
+    /// The ring of the shared form of the archive keys, derived from the cluster's PKI master
+    /// key; none without a PKI.
+    pub shared: Option<teseladb_crypto::at_rest::Encryption>,
+    /// The archive keys this node took, shared by its job (which refreshes them) and its reads.
+    pub keys: crate::archive_keys::KeyCell,
 }
 
 impl Default for ArchiveConfig {
@@ -80,6 +86,8 @@ impl Default for ArchiveConfig {
             fips: false,
             every: PASS_EVERY,
             encryption: None,
+            shared: None,
+            keys: crate::archive_keys::KeyCell::default(),
         }
     }
 }
@@ -115,8 +123,13 @@ pub struct PassReport {
 #[derive(Debug)]
 pub struct ArchiveJob {
     store: ArchiveStore,
-    /// The ring the objects are sealed with, on a node with encryption at rest.
+    /// The node's own ring, on a node with encryption at rest: it wraps the cluster's archive keys
+    /// for the node, whose current one seals the objects.
     encryption: Option<teseladb_crypto::at_rest::Encryption>,
+    /// The ring of the shared form of the archive keys (a cluster with a PKI).
+    shared: Option<teseladb_crypto::at_rest::Encryption>,
+    /// The archive keys this node took, shared with its reads.
+    keys: crate::archive_keys::KeyCell,
     /// When the job first saw each object without entry, in ms since the epoch.
     seen: BTreeMap<String, i64>,
     /// What all passes did.
@@ -210,10 +223,18 @@ impl ArchiveJob {
     /// The job of a node over `store`.
     #[must_use]
     pub fn new(store: ArchiveStore) -> ArchiveJob {
-        ArchiveJob { store, encryption: None, seen: BTreeMap::new(), total: PassReport::default() }
+        ArchiveJob {
+            store,
+            encryption: None,
+            shared: None,
+            keys: crate::archive_keys::KeyCell::default(),
+            seen: BTreeMap::new(),
+            total: PassReport::default(),
+        }
     }
 
-    /// The same job sealing its objects with `ring`.
+    /// The same job sealing its objects with the cluster's archive keys, which the node's own
+    /// `ring` wraps for it.
     #[must_use]
     pub fn sealed_with(self, ring: Option<teseladb_crypto::at_rest::Encryption>) -> ArchiveJob {
         ArchiveJob { encryption: ring, ..self }
@@ -226,7 +247,100 @@ impl ArchiveJob {
     /// The store's URL is wrong, or no authorities to check its certificate.
     pub fn open(cfg: &ArchiveConfig) -> Result<ArchiveJob, String> {
         let store = ArchiveStore::open(&cfg.url, cfg.insecure, cfg.fips)?;
-        Ok(ArchiveJob::new(store).sealed_with(cfg.encryption.clone()))
+        let job = ArchiveJob::new(store).sealed_with(cfg.encryption.clone());
+        Ok(ArchiveJob { shared: cfg.shared.clone(), keys: cfg.keys.clone(), ..job })
+    }
+
+    /// Takes the cluster's archive keys for this node (`crate::archive_keys::take`): the rings it
+    /// opens go to the cell its reads share, and its wrapping of each key it opened only through
+    /// the shared form is recorded in Group 0. A node without encryption at rest takes none.
+    ///
+    /// # Errors
+    ///
+    /// Group 0 does not answer.
+    pub fn refresh_keys(&mut self, backend: &mut ServerBackend) -> Result<(), StepError> {
+        let Some(own) = self.encryption.clone() else { return Ok(()) };
+        let h = crate::archive_keys::Holder {
+            node: backend.node_id(),
+            own: &own,
+            shared: self.shared.as_ref(),
+        };
+        let keys = backend.archive_keys()?;
+        let (rings, record) = crate::archive_keys::take(&keys, &h);
+        self.keys.set(rings);
+        for cmd in record {
+            // A refusal (a node removed meanwhile) leaves the shared form to the next pass.
+            let _ = backend.archive_key_change(cmd)?;
+        }
+        Ok(())
+    }
+
+    /// The key new objects are sealed with: the cluster's current archive key; the node makes
+    /// the first one when the cluster has none. `None` on a node without encryption at rest.
+    ///
+    /// # Errors
+    ///
+    /// Group 0 does not answer or refuses the key; the node cannot open the current key (a
+    /// cluster without a PKI that it joined after the key was made).
+    fn sealing_key(
+        &mut self,
+        backend: &mut ServerBackend,
+    ) -> Result<Option<(u16, teseladb_crypto::at_rest::Encryption)>, StepError> {
+        let Some(own) = self.encryption.clone() else { return Ok(None) };
+        if let Some(current) = self.keys.current() {
+            return Ok(Some(current));
+        }
+        let keys = backend.archive_keys()?;
+        if keys.is_empty() {
+            self.add_key(backend, &own, &keys)?;
+        }
+        self.refresh_keys(backend)?;
+        self.keys
+            .current()
+            .map(Some)
+            .ok_or_else(|| internal("this node has not taken the cluster's current archive key"))
+    }
+
+    /// Makes the cluster's next archive key (the first, or a rotation: new objects use it and the
+    /// old keys stay to open the old ones). Another node's key made at the same time wins.
+    fn add_key(
+        &mut self,
+        backend: &mut ServerBackend,
+        own: &teseladb_crypto::at_rest::Encryption,
+        keys: &teseladb_meta::archive_keys::ArchiveKeys,
+    ) -> Result<(), StepError> {
+        let h = crate::archive_keys::Holder {
+            node: backend.node_id(),
+            own,
+            shared: self.shared.as_ref(),
+        };
+        let mut key = [0u8; 32];
+        teseladb_sys::fill_random(&mut key).map_err(internal)?;
+        let cmd = crate::archive_keys::new_key(keys, &h, &key).map_err(internal);
+        key.fill(0);
+        match backend.archive_key_change(cmd?)? {
+            Ok(()) | Err(teseladb_meta::group0::Group0Error::SettingConflict) => Ok(()),
+            Err(e) => Err(internal(format!("Group 0 refused the archive key: {e:?}"))),
+        }
+    }
+
+    /// Rotates the cluster's archive key: new objects are sealed with a new key, the old ones
+    /// still open with theirs. Gives the new key's id.
+    ///
+    /// # Errors
+    ///
+    /// As [`ArchiveJob::refresh_keys`]; a node without encryption at rest has no key to rotate.
+    pub fn rotate_key(&mut self, backend: &mut ServerBackend) -> Result<u16, StepError> {
+        let Some(own) = self.encryption.clone() else {
+            return Err(internal("a node without encryption at rest seals no archive object"));
+        };
+        let keys = backend.archive_keys()?;
+        self.add_key(backend, &own, &keys)?;
+        self.refresh_keys(backend)?;
+        self.keys
+            .current()
+            .map(|(id, _)| id)
+            .ok_or_else(|| internal("this node has not taken the new archive key"))
     }
 
     /// Its store.
@@ -247,6 +361,11 @@ impl ArchiveJob {
             Ok(c) => c,
             Err(_) => return report,
         };
+        // The keys this node's reads open objects with, taken again each pass (a key made or
+        // rotated by another node, a wrapping to record after a join or a rebuild).
+        if let Err(e) = self.refresh_keys(backend) {
+            crate::archive_metrics::record_error(&e.to_string());
+        }
         for (ns, coll) in collections {
             let Some(state) = backend.archive_state(coll.id) else { continue };
             let r = match state.rule.clone() {
@@ -502,15 +621,18 @@ impl ArchiveJob {
             // The store puts its own prefix before every key.
             let seq = u32::try_from(sequence).unwrap_or(u32::MAX);
             let name = job::object_name("", cluster, coll.id, route.group.0, mark, seq);
-            match &self.encryption {
-                Some(ring) => {
-                    let sealed = crate::at_rest::seal_object(ring, &name, &written.bytes)
-                        .map_err(internal)?;
-                    self.put(&name, &sealed)?;
+            // The stored bytes, sealed with the cluster's archive key on a node with encryption
+            // at rest; the manifest records their length (contract: «cifras del objeto»).
+            let stored = match self.sealing_key(backend)? {
+                Some((id, ring)) => {
+                    crate::at_rest::seal_object_keyed(&ring, id, &name, &written.bytes)
+                        .map_err(internal)?
                 }
-                None => self.put(&name, &written.bytes)?,
-            }
+                None => written.bytes,
+            };
+            self.put(&name, &stored)?;
             self.check(&name, written.checksum)?;
+            let stored_bytes = stored.len() as u64;
             let entry = ManifestEntry {
                 object: name,
                 range: route.group.0,
@@ -518,7 +640,7 @@ impl ArchiveJob {
                 window: part_window,
                 mark,
                 rows: written.rows,
-                bytes: written.bytes.len() as u64,
+                bytes: stored_bytes,
                 checksum: written.checksum,
                 min: written.min,
                 max: written.max,
@@ -531,7 +653,7 @@ impl ArchiveJob {
             backend.catalog_write(add)?;
             report.files += 1;
             report.rows += written.rows;
-            report.bytes += written.bytes.len() as u64;
+            report.bytes += stored_bytes;
         }
         Ok(true)
     }
@@ -613,12 +735,13 @@ impl ArchiveJob {
     fn check(&mut self, name: &str, checksum: u64) -> Result<(), StepError> {
         match self.store.run(Op::Get { key: name.to_owned(), range: None })? {
             Reply::Bytes(bytes) => {
-                let plain = match &self.encryption {
-                    Some(ring) => {
-                        crate::at_rest::open_object(ring, name, &bytes).map_err(internal)?
-                    }
-                    None => bytes,
-                };
+                let plain = crate::at_rest::open_archived(
+                    &self.keys,
+                    self.encryption.as_ref(),
+                    name,
+                    &bytes,
+                )
+                .map_err(internal)?;
                 file::check_file(&plain, checksum).map_err(internal)?;
                 Ok(())
             }

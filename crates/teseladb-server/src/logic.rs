@@ -1525,6 +1525,17 @@ impl NodeLogic {
             CatalogReq::SetNodeVoting { node, voting } => {
                 self.catalog_change(Group0Command::SetNodeVoting { node, voting }.encode(), reply);
             }
+            // The cluster's archive keys, wrapped (025 FR-066), as `ArchiveKeys::to_bytes`.
+            CatalogReq::ArchiveKeys => {
+                let a = match self.group0() {
+                    Some(sm) if sm.bootstrapped() => {
+                        CatalogAnswer::Dump(sm.archive_keys.to_bytes())
+                    }
+                    Some(_) | None => CatalogAnswer::Unavailable,
+                };
+                let _ = reply.send(a);
+            }
+            CatalogReq::ArchiveKey(cmd) => self.catalog_change(cmd.encode(), reply),
             CatalogReq::Tick => {
                 // `cluster_time_ms` 0 leaves the cluster time as it is.
                 self.catalog_change(
@@ -2008,7 +2019,8 @@ fn forward_allowed(cmd: &Group0Command, from: NodeId) -> bool {
         Group0Command::SetNodeAddrs { node, .. }
         | Group0Command::NodeBoot { node, .. }
         | Group0Command::SetNodeTags { node, .. }
-        | Group0Command::SetNodeVoting { node, .. } => *node == from,
+        | Group0Command::SetNodeVoting { node, .. }
+        | Group0Command::ArchiveKey { node, .. } => *node == from,
         // A node records its own versions only (007 FR-027).
         Group0Command::SetSetting { key, .. } => *key == crate::node_versions::key(from),
         Group0Command::SetLeaderHint { node, term, .. } => *node == from && *term > 0,
