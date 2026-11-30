@@ -82,21 +82,21 @@
 //! # Example of reading multiple files
 //!
 //! ```rust,no_run
-//! use teseladb_parquet::format::file::reader::SerializedFileReader;
-//! use std::convert::TryFrom;
+//! use teseladb_parquet::bytes::Bytes;
+//! use teseladb_parquet::format::file::reader::{FileReader, SerializedFileReader};
 //!
 //! let paths = vec![
 //!     "/path/to/sample.parquet/part-1.snappy.parquet",
 //!     "/path/to/sample.parquet/part-2.snappy.parquet"
 //! ];
-//! // Create a reader for each file and flat map rows
-//! let rows = paths.iter()
-//!     .map(|p| SerializedFileReader::new(teseladb_parquet::bytes::Bytes::from(std::fs::read(p).unwrap())).unwrap())
-//!     .flat_map(|r| r.into_iter());
-//!
-//! for row in rows {
-//!     println!("{}", row.unwrap());
-//! }
+//! // Create a reader for each file and add up the rows their footers count (the row iterator of the original is
+//! // not brought: the node reads the files' columns as Arrow batches).
+//! let rows: i64 = paths
+//!     .iter()
+//!     .map(|p| SerializedFileReader::new(Bytes::from(std::fs::read(p).unwrap())).unwrap())
+//!     .map(|r| r.metadata().file_metadata().num_rows())
+//!     .sum();
+//! println!("{rows}");
 //! ```
 pub mod metadata;
 pub mod page_index;
