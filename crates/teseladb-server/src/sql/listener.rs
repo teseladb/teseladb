@@ -439,18 +439,19 @@ async fn run(
     start_left: impl Fn() -> Duration,
 ) -> Result<(), ExceptionPtr> {
     loop {
-        let (ready, pending) = session
-            .borrow()
-            .as_ref()
-            .map_or((false, false), |s| (s.conn.is_ready(), s.conn.has_pending()));
+        let (ready, pending, due) = session.borrow().as_ref().map_or((false, false, 0), |s| {
+            (s.conn.is_ready(), s.conn.has_pending(), s.conn.deadline_ms())
+        });
         // A result paused at a full output goes on once its output was sent, before anything more is read: the
         // connection never holds a whole result in memory.
         let bytes = if pending {
             Vec::new()
         } else {
+            // Every read has the connection's deadline: the start's 10 s, then its idle limit once the user is in.
             let read = io.input.get();
             let read = if ready {
-                read
+                let left = Duration::from_millis(due.saturating_sub(now_ms()).max(1));
+                bounded(socket, left, "the connection stayed idle past its limit", read)
             } else {
                 bounded(socket, start_left(), "the start took longer than 10 s", read)
             };

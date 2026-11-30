@@ -30,6 +30,7 @@ use teseladb::engine::core::future::{
 };
 use teseladb::engine::core::iostream::DataSink;
 use teseladb::engine::core::reactor::internal_misc::run_in_background;
+use teseladb::engine::core::timer::{Clock, SteadyClockType, SteadyTimePoint};
 use teseladb::engine::net::api::ConnectedSocketInputStreamConfig;
 use teseladb_auth::audit_param::Transport;
 use teseladb_bson::{Document, Value};
@@ -243,6 +244,8 @@ struct Ctx {
     ended: Cell<bool>,
     dirty: Cell<bool>,
     write: Pin<Rc<ConditionVariable>>,
+    /// Wakes the task that closes the connection once it stays idle past its deadline.
+    deadline: Pin<Rc<ConditionVariable>>,
 }
 
 impl Ctx {
@@ -260,6 +263,7 @@ impl Ctx {
         }
         self.write.signal();
         self.free.broadcast();
+        self.deadline.signal();
         let mut s = self.link.socket.borrow_mut();
         s.shutdown_input();
         s.shutdown_output();
@@ -340,8 +344,10 @@ fn serve(link: Link, node: Arc<FlightNode>, settings: Settings) -> Future<()> {
         ended: Cell::new(false),
         dirty: Cell::new(true),
         write: Rc::pin(ConditionVariable::new()),
+        deadline: Rc::pin(ConditionVariable::new()),
     });
     let writer = writer(ctx.clone(), output);
+    let deadline = deadline(ctx.clone());
     make_coroutine(async move {
         let _counted = counted;
         while !ctx.ended.get() {
@@ -354,9 +360,13 @@ fn serve(link: Link, node: Arc<FlightNode>, settings: Settings) -> Future<()> {
                 start(&ctx, i);
             }
             ctx.kick();
+            // The bytes move the deadline (the header timeout of a request not whole yet starts at its first
+            // byte): the deadline task looks at it again.
+            ctx.deadline.signal();
         }
         ctx.end();
         let _ = writer.await;
+        let _ = deadline.await;
         for tenant in std::mem::take(&mut *ctx.counted.borrow_mut()) {
             ctx.node.handle.routes.limiter().disconnect(tenant);
         }
@@ -385,6 +395,38 @@ fn writer(ctx: Rc<Ctx>, mut sink: DataSink) -> Future<()> {
                 ctx.end();
                 break;
             }
+        }
+        Ok(())
+    })
+}
+
+/// How often the deadline task looks again at a connection past its deadline with a call still running.
+const RECHECK: Duration = Duration::from_secs(1);
+
+/// Whether a connection whose deadline is `due_ms` closes at `now_ms`: past it with no call running. The deadline is
+/// the HTTP port's (`teseladb_http::limits`): `IDLE_TIMEOUT_MS` after the last activity, `HEADER_TIMEOUT_MS` after
+/// the first byte of a request not whole yet, so a Flight SQL session idles out and a slow sender is cut as on the
+/// HTTP port.
+fn idle_past(due_ms: u64, calls_running: bool, now_ms: u64) -> bool {
+    !calls_running && now_ms >= due_ms
+}
+
+/// Ends the connection when it stays idle past its deadline with no call running.
+fn deadline(ctx: Rc<Ctx>) -> Future<()> {
+    make_coroutine(async move {
+        while !ctx.ended.get() {
+            let due = ctx.conn.borrow().deadline_ms();
+            let running = !ctx.cancels.borrow().is_empty();
+            let now = now_ms();
+            if idle_past(due, running, now) {
+                ctx.end();
+                break;
+            }
+            let wait = if now >= due { RECHECK } else { Duration::from_millis(due - now) };
+            let nanos = i64::try_from(wait.as_nanos()).unwrap_or(i64::MAX);
+            let until = SteadyTimePoint(SteadyClockType::now().0.saturating_add(nanos));
+            // Woken early when the connection ends or reads; a timeout is the deadline to look at.
+            let _ = ctx.deadline.as_ref().wait_until::<SteadyClockType>(until).await;
         }
         Ok(())
     })
@@ -808,5 +850,18 @@ mod tests {
             "a call of another tenant on the same connection counts in it"
         );
         assert!(!needs_count(&counted, 0), "the default tenant counts nothing");
+    }
+
+    #[test]
+    fn a_session_idle_past_its_deadline_closes_unless_a_call_runs() {
+        use teseladb_http::limits::{IDLE_TIMEOUT_MS, deadline_ms};
+        let due = deadline_ms(1_000, None);
+        assert_eq!(due, 1_000 + IDLE_TIMEOUT_MS);
+        assert!(!idle_past(due, false, due - 1));
+        assert!(idle_past(due, false, due));
+        assert!(!idle_past(due, true, due + 60_000), "a running call keeps it open");
+        // A request whose fields are not whole closes at the header timeout of the HTTP port.
+        let slow = deadline_ms(1_000, Some(2_000));
+        assert_eq!(slow, 2_000 + teseladb_http::limits::HEADER_TIMEOUT_MS);
     }
 }

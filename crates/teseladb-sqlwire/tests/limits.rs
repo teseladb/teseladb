@@ -8,7 +8,8 @@ mod support;
 use support::{FakeEngine, Harness, USER, int_column, read_all, sqlstate_of};
 use teseladb_auth::scram::{ClientSession, Mechanism};
 use teseladb_sqlwire::connection::{
-    MAX_PORTALS, MAX_STATEMENT_BYTES, MAX_STATEMENTS, OUTPUT_HIGH_WATER, check_parameters,
+    IDLE_TIMEOUT_MS, MAX_PORTALS, MAX_STATEMENT_BYTES, MAX_STATEMENTS, OUTPUT_HIGH_WATER,
+    START_DEADLINE_MS, check_parameters,
 };
 use teseladb_sqlwire::engine::Column;
 use teseladb_sqlwire::messages::{Backend, Frontend, MAX_COUNT, MAX_MESSAGE, Target, TxStatus};
@@ -242,6 +243,17 @@ fn a_connection_that_never_closes_its_portals_is_refused_more_past_the_limit() {
     // A portal bound again keeps its place.
     let answer = h.send(&[bind("p0"), Frontend::Sync]);
     assert_eq!(answer[0], Backend::BindComplete);
+}
+
+#[test]
+fn the_deadline_is_the_start_until_the_user_is_in_and_then_the_idle_limit_from_the_last_bytes() {
+    let starting = Harness::new(engine());
+    assert_eq!(starting.conn.deadline_ms(), START_DEADLINE_MS);
+    let mut h = Harness::ready(engine());
+    assert_eq!(h.conn.deadline_ms(), IDLE_TIMEOUT_MS);
+    h.now = 300_000;
+    h.send(&[Frontend::Query("SELECT n FROM t".into())]);
+    assert_eq!(h.conn.deadline_ms(), 300_000 + IDLE_TIMEOUT_MS, "each message moves it");
 }
 
 #[test]

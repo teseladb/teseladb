@@ -20,6 +20,10 @@ use crate::types::{ColumnType, Context};
 
 /// The time the start and the authentication have, in milliseconds.
 pub const START_DEADLINE_MS: u64 = 10_000;
+/// The time an authenticated connection may stay without sending anything, in milliseconds: 10 minutes. The
+/// drivers' port has no such limit; the HTTP port closes after 2 minutes, too short for the pools of the BI tools,
+/// which keep their connections between a dashboard's refreshes.
+pub const IDLE_TIMEOUT_MS: u64 = 600_000;
 
 /// What the server does after giving the connection its bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,6 +147,8 @@ pub struct Connection {
     tls: bool,
     binding: Option<Vec<u8>>,
     started_ms: u64,
+    /// When the client last sent bytes, or the connection last went on with a paused result.
+    last_ms: u64,
     input: Vec<u8>,
     output: Vec<u8>,
     pub(crate) session: Option<SessionInfo>,
@@ -169,6 +175,7 @@ impl Connection {
             tls: false,
             binding: None,
             started_ms: now_ms,
+            last_ms: now_ms,
             input: Vec::new(),
             output: Vec::new(),
             session: None,
@@ -214,6 +221,16 @@ impl Connection {
         self.cancelled = true;
     }
 
+    /// When the server closes the connection if the client sends nothing more: [`START_DEADLINE_MS`] after it was
+    /// accepted until the user is in, then [`IDLE_TIMEOUT_MS`] after its last activity.
+    pub fn deadline_ms(&self) -> u64 {
+        if self.is_ready() {
+            self.last_ms.saturating_add(IDLE_TIMEOUT_MS)
+        } else {
+            self.started_ms.saturating_add(START_DEADLINE_MS)
+        }
+    }
+
     /// Ends the connection when the start or the authentication took longer than they may.
     pub fn check_deadline(&mut self, now_ms: u64) -> Step {
         if matches!(self.phase, Phase::Initial | Phase::Authenticating { .. })
@@ -254,6 +271,7 @@ impl Connection {
             return Step::Close;
         }
         self.input.extend_from_slice(bytes);
+        self.last_ms = self.last_ms.max(now_ms);
         self.held = false;
         let mut used = 0;
         let step = loop {
