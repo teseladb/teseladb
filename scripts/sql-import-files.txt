@@ -810,6 +810,7 @@ own	crates/teseladb-sqlplan/src/optimizer/test/functions.rs
 own	crates/teseladb-sqlplan/src/sql/height.rs
 own	crates/teseladb-sqlplan/src/sql/scope.rs
 own	crates/teseladb-sqlplan/src/sql/test_functions.rs
+own	crates/teseladb-sqlplan/src/stats.rs
 own	crates/teseladb-sqltest/src/lib.rs
 own	crates/teseladb-sqltest/src/rand.rs
 own	crates/teseladb-sqltest/src/snapshot.rs
