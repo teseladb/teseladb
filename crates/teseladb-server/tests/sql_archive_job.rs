@@ -74,6 +74,10 @@ fn main() {
                 "nodes_with_different_master_keys_read_each_others_encrypted_objects",
                 nodes_with_different_master_keys_read_each_others_encrypted_objects,
             ),
+            (
+                "a_node_without_any_archived_collection_never_asks_group0_for_the_keys",
+                a_node_without_any_archived_collection_never_asks_group0_for_the_keys,
+            ),
         ],
         &[("keys", keys_config)],
     );
@@ -329,6 +333,42 @@ fn archived(c: &mut Client, coll: &str, rows: i64) -> Document {
         assert!(std::time::Instant::now() < end, "no archive of {rows} rows: {s:?}, job {job:?}");
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// 025 FR-083, FR-084: a node with `--archive-url` and the cluster's rings runs a pass every 100
+/// ms, but while no collection has an archive its passes ask Group 0 for nothing; the first rule
+/// makes the next pass take the keys.
+#[cfg(target_os = "linux")]
+fn a_node_without_any_archived_collection_never_asks_group0_for_the_keys() {
+    use teseladb_crypto::at_rest::CipherMode;
+    let dir = std::env::temp_dir().join(format!("teseladb-archive-idle-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut cfg: NodeConfig = config(Vec::new());
+    if let Some(c) = cfg.client.as_mut() {
+        c.archive = Some(ArchiveConfig {
+            url: format!("file://{}", dir.display()),
+            every: Duration::from_millis(100),
+            shared: Some(teseladb_server::archive_keys::shared_ring(
+                &CLUSTER_MASTER,
+                CipherMode::Gcm,
+            )),
+            ..ArchiveConfig::default()
+        });
+    }
+    let node = Node::start(cfg, DiskPlace::Memory, None).unwrap();
+    assert!(node.wait_ready(READY));
+    let mut c = Client::new(&node);
+    seed(&mut c, "events");
+    // Ten passes and more, over a collection without a rule.
+    std::thread::sleep(Duration::from_millis(1_500));
+    assert_eq!(teseladb_server::archive_keys::refreshes(), 0, "no pass asked for the keys");
+    rule(&mut c, "events", false);
+    until("a pass that takes the keys", || {
+        (teseladb_server::archive_keys::refreshes() > 0).then_some(())
+    });
+    drop(node);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(target_os = "linux")]
