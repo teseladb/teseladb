@@ -901,7 +901,15 @@ impl NodeLogic {
             return;
         }
         let want = crate::node_voting::to_record(sm, id, true);
-        if let Some(voting) = want
+        // A node of 0.2.2 does not decode the record (kind 34): it waits for every node to run
+        // this binary instead of stopping that node's Group 0 (025 FR-056).
+        let read = |voting| {
+            teseladb_meta::node_versions::all_read_entry(
+                sm,
+                &Group0Command::SetNodeVoting { node: id, voting },
+            )
+        };
+        if let Some(voting) = want.filter(|v| read(*v))
             && self.voting_op.is_none()
         {
             self.voting_op = self.send_group0(Group0Command::SetNodeVoting { node: id, voting });
@@ -1527,6 +1535,12 @@ impl NodeLogic {
                 };
                 let _ = reply.send(a);
             }
+            // The same rule for every other entry a format brought or changed (025 FR-056): the
+            // tenant limits with the archive or SQL switch, a restore with the newer sections.
+            CatalogReq::Security(cmd) if self.unread_entry(&cmd) => {
+                let refused = teseladb_meta::group0::Group0Error::NotEveryNodeRunsIt;
+                let _ = reply.send(CatalogAnswer::Refused(refused));
+            }
             CatalogReq::Security(cmd) => {
                 let fence = takes_away(&cmd);
                 self.catalog_change(cmd.encode(), reply);
@@ -1585,8 +1599,15 @@ impl NodeLogic {
                 };
                 let _ = reply.send(a);
             }
+            // Kinds 34 and 35, which a node of 0.2.2 does not decode (025 FR-056).
             CatalogReq::SetNodeVoting { node, voting } => {
-                self.catalog_change(Group0Command::SetNodeVoting { node, voting }.encode(), reply);
+                let cmd = Group0Command::SetNodeVoting { node, voting };
+                if self.unread_entry(&cmd) {
+                    let refused = teseladb_meta::group0::Group0Error::NotEveryNodeRunsIt;
+                    let _ = reply.send(CatalogAnswer::Refused(refused));
+                    return;
+                }
+                self.catalog_change(cmd.encode(), reply);
             }
             // The cluster's archive keys, wrapped (025 FR-066), as `ArchiveKeys::to_bytes`.
             CatalogReq::ArchiveKeys => {
@@ -1598,6 +1619,10 @@ impl NodeLogic {
                 };
                 let _ = reply.send(a);
             }
+            CatalogReq::ArchiveKey(cmd) if self.unread_entry(&cmd) => {
+                let refused = teseladb_meta::group0::Group0Error::NotEveryNodeRunsIt;
+                let _ = reply.send(CatalogAnswer::Refused(refused));
+            }
             CatalogReq::ArchiveKey(cmd) => self.catalog_change(cmd.encode(), reply),
             CatalogReq::Tick => {
                 // `cluster_time_ms` 0 leaves the cluster time as it is.
@@ -1607,6 +1632,14 @@ impl NodeLogic {
                 );
             }
         }
+    }
+
+    /// Whether some node that is not removed, in this node's copy of Group 0, does not decode the
+    /// entry `cmd` (025 FR-056, `node_versions::all_read_entry`): it is then not proposed, nor
+    /// forwarded to a leader that would propose it. Without a copy yet nothing is proposed either
+    /// way.
+    fn unread_entry(&self, cmd: &Group0Command) -> bool {
+        self.group0().is_some_and(|sm| !teseladb_meta::node_versions::all_read_entry(sm, cmd))
     }
 
     /// A change of Group 0 of the handle (the catalog or a setting): proposed as its leader, or
@@ -2934,6 +2967,73 @@ mod tests {
             answered.is_some()
         });
         assert_ne!(answered, Some(CatalogAnswer::Refused(Group0Error::NotEveryNodeRunsIt)));
+    }
+
+    /// 025 FR-056: with a node of 0.2.2 (Group 0's format 22) in the cluster, the entries of
+    /// kinds it does not know (`SetNodeVoting`, `ArchiveKey`) and the tenant limits whose
+    /// switches it refuses are refused before they reach Group 0's log, where they would stop
+    /// that node; once it runs this binary they go.
+    #[test]
+    fn the_entries_a_released_node_does_not_decode_wait_for_it_to_run_this_binary() {
+        use crate::node_versions::{key, ours};
+        use teseladb_meta::group0::{SNAPSHOT_VERSION, SNAPSHOT_VERSION_WITHOUT_ARCHIVE};
+        use teseladb_meta::node_versions::{FORMAT, all_run};
+        use teseladb_meta::tenants::TenantLimits;
+        let mut c = Cluster::new();
+        c.found();
+        c.run_until(|c| c.logic(1).view().bootstrapped);
+        c.join_node(1, 2);
+        c.run_until(|c| c.logic(2).view().bootstrapped);
+        let record = |c: &mut Cluster, value: Vec<u8>| {
+            let set = Group0Command::SetSetting { key: key(NodeId(2)), value };
+            let now = c.now;
+            c.logic(1).core.propose(GROUP0, &set.encode(), now).unwrap();
+        };
+        let every_node_reads =
+            |c: &mut Cluster| c.logic(1).group0().is_some_and(|sm| all_run(sm, SNAPSHOT_VERSION));
+        let requests = || {
+            let limits = TenantLimits { archive_enabled: true, ..TenantLimits::default() };
+            vec![
+                CatalogReq::SetNodeVoting { node: NodeId(2), voting: true },
+                CatalogReq::ArchiveKey(Group0Command::ArchiveKey {
+                    key_id: 1,
+                    node: NodeId(1),
+                    wrapped: vec![1; 40],
+                    shared: Some(Vec::new()),
+                }),
+                CatalogReq::Security(Group0Command::SetTenantLimits { tenant: 2, limits }),
+            ]
+        };
+        let released = teseladb_bson::Document::new()
+            .with(FORMAT, i64::from(SNAPSHOT_VERSION_WITHOUT_ARCHIVE))
+            .to_bytes()
+            .unwrap();
+        record(&mut c, released);
+        c.run_until(|c| !every_node_reads(c));
+        for req in requests() {
+            let (tx, rx) = channel();
+            let now = c.now;
+            c.logic(1).on_message(NodeMsg::Catalog(req, tx), now);
+            assert_eq!(
+                rx.try_recv().ok(),
+                Some(CatalogAnswer::Refused(Group0Error::NotEveryNodeRunsIt)),
+                "refused at once, before any round of Group 0"
+            );
+        }
+        record(&mut c, ours());
+        c.run_until(every_node_reads);
+        for req in requests() {
+            let (tx, rx) = channel();
+            let now = c.now;
+            c.logic(1).on_message(NodeMsg::Catalog(req, tx), now);
+            assert_eq!(rx.try_recv().ok(), None, "proposed: the answer waits for Group 0");
+            let mut answered = None;
+            c.run_until(|_| {
+                answered = rx.try_recv().ok();
+                answered.is_some()
+            });
+            assert_ne!(answered, Some(CatalogAnswer::Refused(Group0Error::NotEveryNodeRunsIt)));
+        }
     }
 
     #[test]
