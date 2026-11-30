@@ -288,6 +288,26 @@ pub(super) fn prepare_v1_fixed_len_byte_array(
 /// hot decoding paths.
 const ENCODING_SLOTS: usize = Encoding::MAX_DISCRIMINANT as usize + 1;
 
+/// Refuses a PLAIN dictionary page that declares more values (`num_values`) than its `len` bytes
+/// can hold: every value of a physical type takes at least a fixed number of bytes (a boolean an
+/// eighth of one, a byte array its 4-byte length). Fixed-length byte arrays are checked against
+/// their length where their payload is normalized.
+fn check_dictionary_count(physical: Type, num_values: u32, len: usize) -> Result<()> {
+    let most = match physical {
+        Type::BOOLEAN => len.saturating_mul(8),
+        Type::INT32 | Type::FLOAT | Type::BYTE_ARRAY => len / 4,
+        Type::INT64 | Type::DOUBLE => len / 8,
+        Type::INT96 => len / 12,
+        Type::FIXED_LEN_BYTE_ARRAY => usize::MAX,
+    };
+    if usize::try_from(num_values).is_ok_and(|n| n <= most) {
+        return Ok(());
+    }
+    Err(general_err!(
+        "a dictionary page of {len} bytes declares {num_values} {physical} values, more than it can hold"
+    ))
+}
+
 /// An implementation of [`ColumnValueDecoder`] for `[T::T]`
 pub struct ColumnValueDecoderImpl<T: DataType> {
     descr: ColumnDescPtr,
@@ -328,6 +348,9 @@ impl<T: DataType> ColumnValueDecoder for ColumnValueDecoderImpl<T> {
         }
 
         if encoding == Encoding::RLE_DICTIONARY {
+            // The page header is not covered by the page's CRC: a count of values its bytes cannot
+            // hold is refused before the dictionary is reserved for it (025 FR-062).
+            check_dictionary_count(self.descr.physical_type(), num_values, buf.len())?;
             let buf = if self.descr.physical_type() == Type::FIXED_LEN_BYTE_ARRAY {
                 normalize_fixed_len_byte_array_payload(
                     buf,
@@ -666,6 +689,37 @@ mod tests {
     use super::*;
     use crate::format::encodings::rle::RleEncoder;
     use teseladb_sqltest::rand::{StdRng, rng};
+
+    /// 025 FR-062, contracts/archive.md: a dictionary page whose header (not covered by the
+    /// page's CRC) declares more values than its bytes hold is refused before the dictionary is
+    /// reserved: two billion INT64 values would be 16 GiB.
+    #[test]
+    fn a_dictionary_page_declaring_more_values_than_its_bytes_is_refused_before_reserving() {
+        use crate::format::data_type::{ByteArrayType, Int64Type};
+        use crate::format::schema::types::{ColumnDescriptor, ColumnPath, Type as SchemaType};
+        let descr = |physical: Type| {
+            std::rc::Rc::new(ColumnDescriptor::new(
+                std::rc::Rc::new(
+                    SchemaType::primitive_type_builder("c", physical).build().unwrap(),
+                ),
+                0,
+                0,
+                ColumnPath::from("c"),
+            ))
+        };
+        let eight = Bytes::from(vec![0_u8; 8]);
+        let mut ints = ColumnValueDecoderImpl::<Int64Type>::new(&descr(Type::INT64));
+        let err =
+            ints.set_dict(eight.clone(), i32::MAX as u32, Encoding::PLAIN, false).unwrap_err();
+        assert!(err.to_string().contains("more than it can hold"), "{err}");
+        let mut ints = ColumnValueDecoderImpl::<Int64Type>::new(&descr(Type::INT64));
+        ints.set_dict(eight.clone(), 1, Encoding::PLAIN, false).unwrap();
+        let mut bytes = ColumnValueDecoderImpl::<ByteArrayType>::new(&descr(Type::BYTE_ARRAY));
+        let err = bytes.set_dict(eight, 3, Encoding::PLAIN, false).unwrap_err();
+        assert!(err.to_string().contains("more than it can hold"), "{err}");
+        assert!(check_dictionary_count(Type::BOOLEAN, 64, 8).is_ok());
+        assert!(check_dictionary_count(Type::BOOLEAN, 65, 8).is_err());
+    }
 
     #[test]
     fn fixed_len_payload_validation() {
