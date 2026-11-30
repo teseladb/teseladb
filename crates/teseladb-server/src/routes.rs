@@ -48,6 +48,8 @@ pub struct SharedRoutes {
     ordered_ids: Arc<std::sync::atomic::AtomicBool>,
     /// Every node has `--archive-url` (025 FR-060).
     archive_ready: Arc<std::sync::atomic::AtomicBool>,
+    /// Every node speaks the protocol of the SQL frames (025 FR-056).
+    sql_frames: Arc<std::sync::atomic::AtomicBool>,
     /// Every node reads collections spread over partitions (D-186).
     partitions: Arc<std::sync::atomic::AtomicBool>,
     /// The state of each tenant but the default one: its limits, its access list and whether it
@@ -269,6 +271,16 @@ impl SharedRoutes {
     /// Whether every node has `--archive-url`, so that an archive rule may be set.
     pub fn archive_ready(&self) -> bool {
         self.archive_ready.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Publishes whether every node speaks the protocol of the SQL frames (025 FR-056).
+    pub fn publish_sql_frames(&self, on: bool) {
+        self.sql_frames.store(on, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether every node speaks the protocol of the SQL frames, so that the `sql` command runs.
+    pub fn sql_frames(&self) -> bool {
+        self.sql_frames.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Whether a new collection keeps its documents in `_id` order (D-153).

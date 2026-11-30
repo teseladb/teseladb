@@ -2399,6 +2399,76 @@ impl Backend for ServerBackend {
         crate::sql::statement::run(job, self.max_until, placement)
     }
 
+    fn sql_frames(&mut self) -> bool {
+        self.h.routes.sql_frames()
+    }
+
+    fn propose_sql_schema(
+        &mut self,
+        collection: u32,
+        expected_version: u64,
+        schema: teseladb_meta::sql_schema::SqlSchemaRecord,
+        request: u64,
+    ) -> Result<(), CommandError> {
+        // The same request on every node (a fixed origin and the proposal's digest): statements of several nodes
+        // that compute the record at once propose one change, which Group 0 applies once.
+        let req = RequestId { origin: NodeId(0), id: request };
+        let cmd =
+            CatalogCommand::SetSqlSchema { collection, expected_version, schema: Some(schema) };
+        match self.group0_change(CatalogReq::WriteOnce { req, cmd }) {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(Group0Error::NotEveryNodeRunsIt)) => Err(CommandError::new(
+                teseladb_wire::error::COMMAND_NOT_SUPPORTED,
+                "a node of the cluster does not read the SQL schema records yet",
+            )),
+            Ok(Err(e)) => {
+                Err(CommandError::new(INTERNAL_ERROR, format!("Group 0 refused the schema: {e:?}")))
+            }
+            // The statement waited for Group 0 as long as it may: the error of its time.
+            Err(e)
+                if [NETWORK_INTERFACE_EXCEEDED_TIME_LIMIT, NOT_WRITABLE_PRIMARY]
+                    .contains(&e.code) =>
+            {
+                Err(CommandError::new(
+                    MAX_TIME_MS_EXPIRED,
+                    "the SQL schema was not applied in time",
+                ))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn sql_reader(&mut self) -> Option<Box<dyn teseladb_wire::commands::sql::scan::TableRead>> {
+        // A backend of the statement's own, for the engine thread it runs in on this shard, as a fold on a reactor
+        // has: it reads at the command's mark and ends at its deadline.
+        let seed = self.random();
+        let mut reader = ServerBackend::new(self.h.clone(), seed);
+        reader.read_mark = self.read_mark;
+        reader.max_until = self.max_until;
+        Some(Box::new(teseladb_wire::commands::sql::scan::BackendRead(reader)))
+    }
+
+    fn scan_columns(
+        &mut self,
+        span: (&[u8], &[u8]),
+        examine: usize,
+        concern: ReadConcern,
+        filter: (
+            &mut teseladb_wire::commands::Keep<'_>,
+            &dyn Fn(&dyn teseladb_keys::zone::Zones) -> bool,
+        ),
+        want: &Arc<[String]>,
+    ) -> Result<Option<teseladb_wire::commands::sql::scan::Part>, CommandError> {
+        // The published views serve a read at the latest mark on the leaders, as `scan_matching`'s.
+        let outside = self.read_mark.is_none()
+            && self.read_pref.as_ref().is_none_or(|p| p.mode == Mode::Primary);
+        if !outside || span.0 >= span.1 {
+            return Ok(None);
+        }
+        let read = self.scan_pieces_outside(span, examine, concern, filter, Arc::clone(want));
+        Ok(read.map(crate::sql::scan::part_of))
+    }
+
     fn archive_bytes(&mut self, tenant: u32) -> u64 {
         self.catalog().map_or(0, |c| c.archive_bytes(tenant))
     }
