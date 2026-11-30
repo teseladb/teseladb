@@ -1,6 +1,8 @@
 //! What the tests of the operators share: batches, an environment and the check of the contract of a step.
 #![allow(dead_code)]
 
+pub mod aggregates;
+
 use std::rc::Rc;
 
 use teseladb_columns::account::MemoryAccount;

@@ -3,6 +3,7 @@
 //! disk operation or ends. No operator does I/O, reads the clock, starts a thread or shares anything between threads.
 #![forbid(unsafe_code)]
 
+pub mod aggregate;
 pub mod budget;
 pub mod cut;
 pub mod driver;
@@ -13,3 +14,4 @@ pub mod operator;
 pub mod physical_expr;
 pub mod project;
 pub mod source;
+pub mod spill;

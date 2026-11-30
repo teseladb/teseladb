@@ -444,6 +444,8 @@ own	crates/teseladb-columns/src/time/prelude.rs
 own	crates/teseladb-columns/src/time/text.rs
 own	crates/teseladb-columns/src/time/zone.rs
 own	crates/teseladb-columns/src/util.rs
+own	crates/teseladb-sqlexec/src/aggregate/groups.rs
+own	crates/teseladb-sqlexec/src/aggregate/mod.rs
 own	crates/teseladb-sqlexec/src/budget.rs
 own	crates/teseladb-sqlexec/src/cut.rs
 own	crates/teseladb-sqlexec/src/driver.rs
@@ -453,6 +455,7 @@ own	crates/teseladb-sqlexec/src/lib.rs
 own	crates/teseladb-sqlexec/src/operator.rs
 own	crates/teseladb-sqlexec/src/project.rs
 own	crates/teseladb-sqlexec/src/source.rs
+own	crates/teseladb-sqlexec/src/spill.rs
 own	crates/teseladb-sqlparse-derive/src/lib.rs
 own	crates/teseladb-sqlparse/src/depth.rs
 own	crates/teseladb-sqlplan/src/common/hasher.rs
