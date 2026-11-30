@@ -54,6 +54,10 @@ pub struct LeafCut {
 /// operators in the order [`crate::fragment_plan::fragment_operators`] builds them: the reader of `scan`, the filter
 /// of its own filters and `filters` when `spec` has one, the projection `project` when `spec` has one, `partial` and
 /// the limit of `spec`.
+#[expect(
+    clippy::type_complexity,
+    reason = "the three parts of a leaf's pipeline, named at their one caller"
+)]
 fn fragment_operator_specs(
     scan: &ScanSpec,
     spec: &FragmentSpec,

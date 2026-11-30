@@ -35,8 +35,7 @@ use crate::operator::Batch;
 use crate::physical_expr::aggregate::LoweredAggregateBuilder;
 use crate::physical_expr::expressions::{Column, Literal};
 use crate::physical_expr::window::{
-    PlainAggregateWindowExpr, SlidingAggregateWindowExpr, StandardWindowExpr,
-    StandardWindowFunctionExpr as _, WindowExpr,
+    PlainAggregateWindowExpr, SlidingAggregateWindowExpr, StandardWindowExpr, WindowExpr,
 };
 use crate::physical_expr::{
     PhysicalExpr, PhysicalSortExpr, create_physical_expr, create_physical_sort_exprs,

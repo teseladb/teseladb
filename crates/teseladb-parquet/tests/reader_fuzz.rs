@@ -57,6 +57,7 @@ fn seal(ring: &KeyRing, data: &[u8]) -> Vec<u8> {
 }
 
 /// Where the reader's ranges come from.
+#[expect(clippy::large_enum_variant, reason = "one value per fuzz input, never stored in bulk")]
 enum Source<'a> {
     /// A plain file.
     Plain(&'a [u8]),
