@@ -98,6 +98,9 @@ pub struct TenantLimits {
     /// Whether the tenant's users may set archive rules (025 FR-079, `archiveEnabled`); off
     /// unless support turns it on.
     pub archive_enabled: bool,
+    /// Whether the tenant's users may run SQL by any entry (025 FR-079, `sqlEnabled`); on
+    /// unless support turns it off.
+    pub sql_enabled: bool,
 }
 
 /// The bit of the limits' last byte that says a service user follows (the byte was a `bool`
@@ -105,6 +108,9 @@ pub struct TenantLimits {
 const HAS_SERVICE_USER: u8 = 1;
 /// The bit of the same byte with the archive switch (025 FR-079).
 const ARCHIVE_ENABLED: u8 = 2;
+/// The bit of the same byte set when the SQL is off (025 FR-079): set only when off, so limits
+/// with the SQL on, its default, are written as before the switch existed.
+const SQL_DISABLED: u8 = 4;
 
 impl Default for TenantLimits {
     fn default() -> Self {
@@ -123,6 +129,7 @@ impl Default for TenantLimits {
             mcp_enabled: true,
             service_user: None,
             archive_enabled: false,
+            sql_enabled: true,
         }
     }
 }
@@ -133,7 +140,8 @@ impl TenantLimits {
         self.encode_as(e, true);
     }
 
-    /// [`TenantLimits::encode`], with the archive switch or without it (the formats before it).
+    /// [`TenantLimits::encode`], with the archive and SQL switches or without them (the formats
+    /// before them).
     pub fn encode_as(&self, e: &mut Encoder, archive: bool) {
         let mut flags = 0;
         if self.service_user.is_some() {
@@ -141,6 +149,9 @@ impl TenantLimits {
         }
         if archive && self.archive_enabled {
             flags |= ARCHIVE_ENABLED;
+        }
+        if archive && !self.sql_enabled {
+            flags |= SQL_DISABLED;
         }
         e.u64(self.storage_bytes)
             .u32(self.max_connections)
@@ -179,10 +190,11 @@ impl TenantLimits {
         };
         let at = d.position();
         let flags = d.u8()?;
-        if flags & !(HAS_SERVICE_USER | ARCHIVE_ENABLED) != 0 {
+        if flags & !(HAS_SERVICE_USER | ARCHIVE_ENABLED | SQL_DISABLED) != 0 {
             return Err(DecodeError::InvalidValue { offset: at });
         }
         l.archive_enabled = flags & ARCHIVE_ENABLED != 0;
+        l.sql_enabled = flags & SQL_DISABLED == 0;
         if flags & HAS_SERVICE_USER != 0 {
             l.service_user =
                 Some(ServiceUser { user: d.str()?.to_owned(), db: d.str()?.to_owned() });
