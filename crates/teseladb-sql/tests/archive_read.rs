@@ -102,6 +102,7 @@ fn a_read_takes_the_files_of_the_windows_released_at_or_below_its_mark() {
                 file_mark: mark(9),
                 schema_version: 3,
                 bytes: 1001,
+                rows: Some(0),
             },
             FileRead {
                 entry: 2,
@@ -111,6 +112,7 @@ fn a_read_takes_the_files_of_the_windows_released_at_or_below_its_mark() {
                 file_mark: mark(19),
                 schema_version: 3,
                 bytes: 1002,
+                rows: Some(0),
             },
         ]
     );

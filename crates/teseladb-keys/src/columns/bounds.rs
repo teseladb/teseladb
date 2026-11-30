@@ -21,7 +21,21 @@
 //!
 //! Kind bit 2 marks a NaN, bit 6 a decimal, bit 7 a value of any other type; null and undefined
 //! are no value (a SQL column takes them as NULL). The doubles are ordered as
-//! [`f64::total_cmp`] orders them.
+//! [`f64::total_cmp`] orders them, the order SQL's `min` and `max` follow: `-0.0` before `0.0`,
+//! so the doubles' bounds already say which zero is a least or a greatest value.
+//!
+//! A NaN has a place of its own in that order (one with its sign bit below every number, one
+//! without it above every number, and among NaNs the order of their bits), so the block keeps
+//! the least and the greatest NaN too, after the bounds, when it holds one:
+//!
+//! ```text
+//! nans    := min(u64 LE) · max(u64 LE)              the bits of the least and greatest NaN
+//! ```
+//!
+//! Bounds written with the NaNs are tagged apart in the block (`field_bounds := 2 · Bounds ·
+//! nans`), so the bounds of a block without a NaN are written as before; bounds that mark a NaN
+//! without them (an earlier writer) say there is one but not which, and a `Float64` column
+//! declines them.
 
 use teseladb_bson::{RawDoc, RawValue};
 
@@ -45,6 +59,10 @@ pub struct Bounds {
     pub doubles: Option<(f64, f64)>,
     /// A double is NaN.
     pub nan: bool,
+    /// The bits of the least and the greatest NaN, as [`f64::total_cmp`] orders them, when every
+    /// NaN of the values is known; `None` with `nan` when bounds of an earlier writer marked a
+    /// NaN without them.
+    pub nans: Option<(u64, u64)>,
     /// Of the dates, in milliseconds since 1970.
     pub dates: Option<(i64, i64)>,
     /// Of the booleans.
@@ -55,6 +73,11 @@ pub struct Bounds {
     pub decimals: bool,
     /// A value is of a type none of the above is (an `ObjectId`, binary data...).
     pub others: bool,
+}
+
+/// Whether the NaN of bits `a` comes before the one of bits `b` in the doubles' total order.
+fn nan_less(a: u64, b: u64) -> bool {
+    f64::from_bits(a).total_cmp(&f64::from_bits(b)).is_lt()
 }
 
 fn widen<T: Copy>(bounds: &mut Option<(T, T)>, v: T, less: impl Fn(T, T) -> bool) {
@@ -71,7 +94,7 @@ impl Bounds {
             RawValue::Null | RawValue::Undefined => {}
             RawValue::Int32(v) => widen(&mut self.ints, i64::from(*v), |a, b| a < b),
             RawValue::Int64(v) => widen(&mut self.ints, *v, |a, b| a < b),
-            RawValue::Double(v) if v.is_nan() => self.nan = true,
+            RawValue::Double(v) if v.is_nan() => self.add_nan(v.to_bits()),
             RawValue::Double(v) => widen(&mut self.doubles, *v, |a, b| a.total_cmp(&b).is_lt()),
             RawValue::DateTime(v) => widen(&mut self.dates, *v, |a, b| a < b),
             RawValue::Boolean(v) => widen(&mut self.booleans, *v, |a, b| !a & b),
@@ -89,6 +112,21 @@ impl Bounds {
             RawValue::Decimal128(_) => self.decimals = true,
             _ => self.others = true,
         }
+    }
+
+    /// Whether every NaN of the values is in [`Bounds::nans`]: none is NaN, or the least and the
+    /// greatest NaN are kept.
+    #[must_use]
+    pub fn nans_known(&self) -> bool {
+        !self.nan || self.nans.is_some()
+    }
+
+    /// Takes a NaN of bits `bits` into the bounds.
+    fn add_nan(&mut self, bits: u64) {
+        if self.nans_known() {
+            widen(&mut self.nans, bits, nan_less);
+        }
+        self.nan = true;
     }
 
     /// The bounds of the values of `doc`, a document of values each with an empty name.
@@ -132,12 +170,27 @@ impl Bounds {
                 }
             }
         }
+        match (self.nans_known(), other.nans_known(), other.nans) {
+            (true, true, Some((lo, hi))) => {
+                widen(&mut self.nans, lo, nan_less);
+                widen(&mut self.nans, hi, nan_less);
+            }
+            (true, true, None) => {}
+            // A NaN of either side not known: which NaN is least or greatest is not either.
+            _ => self.nans = None,
+        }
         self.nan |= other.nan;
         self.decimals |= other.decimals;
         self.others |= other.others;
     }
 
-    /// Writes the bounds.
+    /// Whether the bounds are written with the least and the greatest NaN after them (tag 2 of
+    /// the block's bounds section).
+    pub(crate) fn with_nans(&self) -> bool {
+        self.nan && self.nans.is_some()
+    }
+
+    /// Writes the bounds, and the NaNs after them when [`Bounds::with_nans`].
     pub(crate) fn put(&self, out: &mut Vec<u8>) {
         let kinds = (u8::from(self.ints.is_some()) * INTS)
             | (u8::from(self.doubles.is_some()) * DOUBLES)
@@ -170,10 +223,16 @@ impl Bounds {
                 out.extend_from_slice(s.as_bytes());
             }
         }
+        if let (true, Some((lo, hi))) = (self.with_nans(), self.nans) {
+            out.extend_from_slice(&lo.to_le_bytes());
+            out.extend_from_slice(&hi.to_le_bytes());
+        }
     }
 
-    /// Reads what [`Bounds::put`] wrote, checked: each least value at most its greatest one.
-    pub(crate) fn get(b: &[u8], at: &mut usize) -> Result<Bounds, BadColumns> {
+    /// Reads what [`Bounds::put`] wrote, with the NaNs after the bounds when `with_nans`,
+    /// checked: each least value at most its greatest one, and the NaNs NaNs of a block that marks
+    /// one.
+    pub(crate) fn get(b: &[u8], at: &mut usize, with_nans: bool) -> Result<Bounds, BadColumns> {
         let kinds = *take(b, at, 1)?.first().ok_or(BadColumns)?;
         let word = |at: &mut usize| -> Result<[u8; 8], BadColumns> {
             take(b, at, 8)?.try_into().map_err(|_| BadColumns)
@@ -213,6 +272,14 @@ impl Bounds {
             let lo = text()?;
             let hi = text()?;
             out.strings = Some((lo, hi));
+        }
+        if with_nans {
+            let (lo, hi) = (u64::from_le_bytes(word(at)?), u64::from_le_bytes(word(at)?));
+            let both_nan = f64::from_bits(lo).is_nan() && f64::from_bits(hi).is_nan();
+            if !out.nan || !both_nan || nan_less(hi, lo) {
+                return Err(BadColumns);
+            }
+            out.nans = Some((lo, hi));
         }
         let ordered = out.ints.is_none_or(|(lo, hi)| lo <= hi)
             && out.doubles.is_none_or(|(lo, hi)| lo.total_cmp(&hi).is_le())

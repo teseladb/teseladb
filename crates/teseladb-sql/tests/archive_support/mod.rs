@@ -85,6 +85,7 @@ pub fn read_of(object: &str, bytes: usize, keys: (&[u8], &[u8])) -> FileRead {
         file_mark: Hlc { physical: 50, logical: 0 },
         schema_version: 1,
         bytes: bytes as u64,
+        rows: None,
     }
 }
 

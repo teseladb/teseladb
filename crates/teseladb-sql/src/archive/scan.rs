@@ -8,6 +8,7 @@
 //! not in the file (a column the table gained after the file was written comes from its documents). The rows are
 //! then cut to the read's keys. Pruning never drops a row the filter could keep: the plan applies the filter again.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::rc::Rc;
@@ -37,6 +38,7 @@ use teseladb_sqlexec::operator::{Inputs, IoRequest, IoResult, Operator, Statemen
 use teseladb_sqlplan::common::utils::memory::RecordBatchMemoryTracker;
 
 use super::FileRead;
+use super::bounds::{GroupAnswer, group_answer};
 use super::file::{KEY_COLUMN, value_at};
 use super::prune::{Bounds, prune};
 use crate::schema::DOC_COLUMN;
@@ -55,8 +57,26 @@ pub struct ArchiveScanStats {
     pub row_groups_bloom: usize,
     /// Pages left out by the page index, summed over the columns of the filter.
     pub pages_pruned: usize,
+    /// Row groups answered from their statistics instead of read ([`ArchiveStatistics`]).
+    pub row_groups_answered: usize,
     /// Bytes asked for.
     pub bytes_read: u64,
+}
+
+/// What a scan of a fragment that gives only `count(*)`, or only `min` and `max` of columns, takes from the
+/// statistics of the row groups it would read whole (025 T240), and what it found: those row groups are answered
+/// ([`group_answer`]) and not read, the others are read as before. The fragment sends the states of the answered row
+/// groups next to those of the rows read and the local part's; the coordinator's final half merges them, so the
+/// result is the scan's.
+#[derive(Debug, Clone, Default)]
+pub struct ArchiveStatistics {
+    /// The columns whose least and greatest value an answered row group gives, by name; none for a count.
+    pub columns: Vec<String>,
+    /// The keys, in order, the local part of the read holds inside the keys of the files (documents written over
+    /// released ones, deletions): a row group whose keys may include one is read.
+    pub rewritten: Vec<Vec<u8>>,
+    /// The row groups answered so far, filled by the scan; the caller keeps a clone of it.
+    pub answered: Rc<RefCell<Vec<GroupAnswer>>>,
 }
 
 /// Where the scan is.
@@ -128,9 +148,42 @@ pub struct ArchiveScan {
     from_docs: Vec<usize>,
     stats: ArchiveScanStats,
     decoded: DecodedBytes,
+    /// Row groups answered from their statistics, when the scan's fragment allows it.
+    statistics: Option<ArchiveStatistics>,
 }
 
 impl ArchiveScan {
+    /// The scan answering the row groups it would read whole from their statistics, as `statistics` asks, and
+    /// reading the rest. Only a scan without a filter answers any: a filter decides row by row.
+    #[must_use]
+    pub fn with_statistics(mut self, statistics: ArchiveStatistics) -> Self {
+        self.statistics = Some(statistics);
+        self
+    }
+
+    /// The row group `group` of the current file answered from its statistics, when the scan answers any and every
+    /// row of it is a row of the read.
+    fn answered(
+        &self,
+        metadata: &ParquetMetaData,
+        schema: &Schema,
+        group: usize,
+    ) -> Option<GroupAnswer> {
+        let statistics = self.statistics.as_ref()?;
+        let file = self.current.as_ref()?;
+        if self.prefilter.is_some() {
+            return None;
+        }
+        // The footer's row groups must add up to the manifest's rows: a file that does not is read.
+        let rows: Option<u64> = metadata
+            .row_groups()
+            .iter()
+            .try_fold(0_u64, |sum, g| sum.checked_add(u64::try_from(g.num_rows()).ok()?));
+        if rows.is_none() || rows != file.rows {
+            return None;
+        }
+        group_answer(metadata, schema, group, file, &statistics.columns, &statistics.rewritten)
+    }
     /// A scan of `files` of a table with `table` (`_id` first, `_doc` last) for the columns `projection` (indexes
     /// into it; none is all), which may skip what `prefilter` (the scan's filter on the documents) rules out.
     pub fn new(
@@ -155,6 +208,7 @@ impl ArchiveScan {
             from_docs: Vec::new(),
             stats: ArchiveScanStats::default(),
             decoded: DecodedBytes::default(),
+            statistics: None,
         }
     }
 
@@ -218,10 +272,15 @@ impl ArchiveScan {
             let bounds = group_bounds(&metadata, &schema, group, &fields)?;
             let keys_meet = key_bounds_meet(&keys, &file.keys);
             let filter_meets = self.prefilter.as_ref().is_none_or(|f| prune(f, &bounds));
-            if keys_meet && filter_meets {
-                groups.push(group);
-            } else {
+            if !(keys_meet && filter_meets) {
                 self.stats.row_groups_pruned += 1;
+            } else if let Some(answer) = self.answered(&metadata, &schema, group) {
+                self.stats.row_groups_answered += 1;
+                if let Some(statistics) = &self.statistics {
+                    statistics.answered.borrow_mut().push(answer);
+                }
+            } else {
+                groups.push(group);
             }
         }
         let checks = bloom_checks(&metadata, &schema, &groups, self.prefilter.as_ref());

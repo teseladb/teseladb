@@ -24,7 +24,7 @@ use teseladb_meta::archive::{ArchiveRule, ArchiveState};
 use teseladb_range::archive::{Archive, Span};
 
 pub use prune::{Bounds, prune};
-pub use scan::{ArchiveScan, ArchiveScanStats};
+pub use scan::{ArchiveScan, ArchiveScanStats, ArchiveStatistics};
 
 /// A file a range's read takes rows from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +43,10 @@ pub struct FileRead {
     pub schema_version: u64,
     /// The object's length in bytes.
     pub bytes: u64,
+    /// The rows of the file, as its manifest entry says them; `None` when the reader does not know them. A scan
+    /// answers row groups of the file from their statistics only when the row groups of its footer add up to them
+    /// (never without them).
+    pub rows: Option<u64>,
 }
 
 /// Why the files of a read cannot be listed.
@@ -123,6 +127,7 @@ pub fn files_to_read(
                 file_mark: entry.mark,
                 schema_version: entry.schema_version,
                 bytes: entry.bytes,
+                rows: Some(entry.rows),
             });
         }
     }
@@ -141,6 +146,7 @@ pub fn files_to_read(
             file_mark: entry.mark,
             schema_version: entry.schema_version,
             bytes: entry.bytes,
+            rows: Some(entry.rows),
         });
     }
     files.extend(restored);
