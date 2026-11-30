@@ -587,6 +587,8 @@ impl FlightService {
         let command = Command::from_any(&action.body).map_err(decode_error)?;
         match (action.kind.as_str(), command) {
             (ACTION_CREATE_PREPARED, Command::CreatePreparedStatementRequest { query }) => {
+                // The `?` of the JDBC drivers are the node's `$1`, `$2`… in order.
+                let query = super::placeholders::numbered(&query).into_owned();
                 let held: usize = self.prepared.values().map(Prepared::bytes).sum();
                 if self.prepared.len() >= MAX_PREPARED
                     || held.saturating_add(query.len()) > MAX_PREPARED_BYTES
