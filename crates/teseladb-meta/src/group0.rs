@@ -304,6 +304,9 @@ pub struct Group0Sm {
     pub tenants: Box<Tenants>,
     /// The catalog changes change streams read (014 FR-014), boxed for the same reason.
     pub ddl: Box<DdlLog>,
+    /// The batches that undo the changes of the users, roles and API keys, by mark (025 lane
+    /// R47): a backup at a mark takes the security state of that mark. Boxed for the same reason.
+    pub security_log: Box<crate::security_log::SecurityLog>,
     /// The index of the last change of the secondary indexes of each collection this node applied (009 FR-006), boxed
     /// for the same reason.
     pub index_changes: Box<IndexChanges>,
@@ -826,7 +829,13 @@ impl Group0Sm {
                 r
             }
             Group0Command::Security(ops) => {
-                self.security.apply(ops).map(|()| Group0Result::Ok).map_err(|e| match e {
+                // What undoes the batch, read before it applies, kept once it applied.
+                let undo = mark.map(|_| crate::security_log::undo_of(&self.security, ops));
+                let r = self.security.apply(ops);
+                if let (Some(mark), Some(undo), Ok(())) = (mark, undo, &r) {
+                    self.security_log.record(mark, undo);
+                }
+                r.map(|()| Group0Result::Ok).map_err(|e| match e {
                     SecurityError::Exists(p) => Group0Error::PrincipalExists(p),
                     SecurityError::NotFound(p) => Group0Error::PrincipalNotFound(p),
                     SecurityError::Conflict => Group0Error::SecurityConflict,
@@ -856,7 +865,7 @@ impl Group0Sm {
             Group0Command::HandoffMeta2 { ranges } => self.handoff(ranges),
             Group0Command::Meta2Seeded { group } => self.seeded(*group),
             Group0Command::RestoreCatalog { catalog, indexes, security } => {
-                self.restore(catalog, indexes, security.as_deref())
+                self.restore(catalog, indexes, security.as_deref(), mark)
             }
             Group0Command::Idempotent { req, cmd } => {
                 if let Some(done) = self.requests.get(*req) {
@@ -879,6 +888,7 @@ impl Group0Sm {
         catalog: &crate::catalog::Catalog,
         indexes: &crate::indexes::Indexes,
         security: Option<&crate::command::RestoredSecurity>,
+        mark: Option<teseladb_hlc::Hlc>,
     ) -> Result<Group0Result, Group0Error> {
         if !self.catalog.collections.is_empty() || !self.indexes.indexes.is_empty() {
             return Err(Group0Error::NotEmpty);
@@ -915,6 +925,10 @@ impl Group0Sm {
             let version = self.security.version.max(s.security.version) + 1;
             self.security = s.security.clone();
             self.security.version = version;
+            // No batch undoes a replacement: a backup at a mark before it is refused (025 lane
+            // R47). Without a mark, from nowhere.
+            let never = teseladb_hlc::Hlc { physical: u64::MAX, logical: u32::MAX };
+            self.security_log.replaced_at(mark.unwrap_or(never));
             // The backup's cluster parameters over the cluster's own of the same names; only
             // those a backup carries, whatever names the entry holds (025 lane R47).
             for (key, value) in &s.parameters {
@@ -1036,6 +1050,9 @@ impl Group0Sm {
         }
         if version > SNAPSHOT_VERSION_WITHOUT_DROPPED_AT {
             self.catalog.encode_dropped_at(&mut e);
+            // The history of the users and roles last (025 lane R47); a format-27 snapshot
+            // written before it ends without it.
+            self.security_log.encode(&mut e);
         }
         e.finish()
     }
@@ -1146,6 +1163,12 @@ impl Group0Sm {
         if version > SNAPSHOT_VERSION_WITHOUT_DROPPED_AT {
             Arc::make_mut(&mut sm.catalog).decode_dropped_at(&mut d)?;
         }
+        // Without the history of the users and roles, it is complete from this snapshot on only:
+        // a backup at an earlier mark is refused rather than given the users of now.
+        sm.security_log = Box::new(match d.remaining() {
+            0 => crate::security_log::SecurityLog::starting_at(sm.ddl.applied_mark),
+            _ => crate::security_log::SecurityLog::decode(&mut d)?,
+        });
         d.finish()?;
         Ok(sm)
     }
@@ -1240,6 +1263,11 @@ impl StateMachine for Group0Sm {
     fn apply(&mut self, payload: &[u8], ctx: &ApplyCtx) -> Result<Group0Result, ApplyError> {
         let cmd = Group0Command::decode(payload).map_err(|e| ApplyError(format!("{e:?}")))?;
         self.applied = ctx.index;
+        // The first mark this copy sees after a snapshot that did not know its marks: the
+        // history of the users and roles starts there (025 lane R47).
+        if self.ddl.applied_mark.is_none() {
+            self.security_log.floor = self.security_log.floor.max(ctx.ts);
+        }
         self.ddl.applied_mark = self.ddl.applied_mark.max(Some(ctx.ts));
         self.cluster_time_ms = self.cluster_time_ms.max(ctx.ts.physical);
         Ok(self.apply_command_at(ctx.index, Some(ctx.ts), &cmd))
