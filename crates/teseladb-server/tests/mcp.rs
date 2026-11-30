@@ -281,7 +281,8 @@ fn every_tool_in_read_only_mode_writes_nothing() {
             calls += 1;
         }
     }
-    assert_eq!(calls, 8 * 25);
+    // Every tool of the reference, `sql` (025 T184) among them, eight times.
+    assert_eq!(calls, 8 * tools.len());
     assert_eq!(state(&mut wire), before);
     assert!(node.stop().success());
 }
