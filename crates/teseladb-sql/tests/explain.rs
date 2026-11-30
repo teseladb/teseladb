@@ -8,7 +8,9 @@ use teseladb_sql::catalog::{StatementCatalog, TableName};
 use teseladb_sql::explain::{AnalyzeCounters, OperatorCounters, explain_document, explain_text};
 use teseladb_sql::session::{Answer, Session};
 use teseladb_sql::vars::Vars;
-use teseladb_sqlexec::stage::{Cluster, PlanNode, RangeInfo, StagedPlan, cut, explain};
+use teseladb_sqlexec::physical_planner::{OperatorSpec, create_physical_plan};
+use teseladb_sqlexec::stage::{Cluster, RangeInfo, StagedPlan, cut, explain};
+use teseladb_sqlplan::common::TableReference;
 use teseladb_sqlplan::expr::LogicalPlan;
 
 fn logical() -> LogicalPlan {
@@ -28,22 +30,17 @@ fn logical() -> LogicalPlan {
     }
 }
 
+/// The staged physical plan the execution's planner makes of the statement, `shop.orders` over two ranges.
 fn physical() -> StagedPlan {
-    let scan = PlanNode::Scan {
-        collection: "shop.orders".into(),
-        columns: vec!["country".into(), "total".into()],
-        ranges: vec![
-            RangeInfo { id: 1, node: 0, rows: 600 },
-            RangeInfo { id: 2, node: 1, rows: 400 },
-        ],
+    let ranges = |_: &TableReference| {
+        vec![RangeInfo { id: 1, node: 0, rows: 600 }, RangeInfo { id: 2, node: 1, rows: 400 }]
     };
-    let filter = PlanNode::Filter { input: Box::new(scan), predicate: "total > 5".into() };
-    let aggregate = PlanNode::Aggregate {
-        input: Box::new(filter),
-        group_by: vec!["country".into()],
-        aggregates: vec!["count(*)".into()],
-    };
-    cut(&aggregate, &Cluster::new(vec![2, 2])).expect("a staged plan")
+    let plan = create_physical_plan(&logical(), &ranges).expect("a physical plan");
+    cut(&plan, &Cluster::new(vec![2, 2])).expect("a staged plan")
+}
+
+fn is_filter(operator: &OperatorSpec) -> bool {
+    operator.name() == "Filter"
 }
 
 #[test]
@@ -70,15 +67,14 @@ fn counters(rows: u64) -> OperatorCounters {
 
 /// The stage of the leaf fragments and the number of its first operator.
 fn leaf(physical: &StagedPlan) -> usize {
-    physical.stages.iter().position(|s| s.operators.iter().any(|o| o.contains("Filter"))).unwrap()
+    physical.stages.iter().position(|s| s.operators.iter().any(is_filter)).unwrap()
 }
 
 #[test]
 fn explain_analyze_adds_the_counters_of_each_operator_summed_over_its_fragments() {
     let (logical, physical) = (logical(), physical());
     let stage = leaf(&physical);
-    let operator =
-        physical.stages[stage].operators.iter().position(|o| o.contains("Filter")).unwrap();
+    let operator = physical.stages[stage].operators.iter().position(is_filter).unwrap();
     let mut analyzed = AnalyzeCounters::default();
     analyzed.record(stage, operator, &counters(100));
     analyzed.record(stage, operator, &counters(50));
@@ -119,7 +115,8 @@ fn the_document_has_the_same_stages_and_the_counters_only_when_analyzed() {
     assert_eq!(stages.len(), physical.stages.len());
     let leaf_stage = document(&stages[leaf(&physical)]);
     assert_eq!(leaf_stage.get("runs"), Some(&Value::String("leaf".into())));
-    assert_eq!(leaf_stage.get("collection"), Some(&Value::String("shop.orders".into())));
+    // The table as the statement names it; the reader resolves it against the session's database.
+    assert_eq!(leaf_stage.get("collection"), Some(&Value::String("orders".into())));
     let fragments = array(leaf_stage, "fragments");
     assert_eq!(
         document(&fragments[1]),

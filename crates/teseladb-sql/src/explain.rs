@@ -165,7 +165,7 @@ fn stage_document(
     let inputs: Vec<Value> = inputs(physical, stage)
         .map(|exchange| {
             let (kind, keys) = match &exchange.kind {
-                ExchangeKind::Hash { keys } => ("hash", keys.clone()),
+                ExchangeKind::Hash { keys, .. } => ("hash", keys.clone()),
                 ExchangeKind::Broadcast => ("broadcast", Vec::new()),
                 ExchangeKind::Gather => ("gather", Vec::new()),
             };
@@ -184,7 +184,7 @@ fn stage_document(
         .iter()
         .enumerate()
         .map(|(number, operator)| {
-            let mut op = Document::new().with("operator", operator.as_str());
+            let mut op = Document::new().with("operator", operator.to_string());
             if let Some(counters) = counters {
                 let c = counters.of(stage.id, number);
                 op = op
@@ -226,7 +226,7 @@ fn place(stage: &Stage) -> String {
 
 fn exchange_text(kind: &ExchangeKind) -> String {
     match kind {
-        ExchangeKind::Hash { keys } => format!("hash [{}]", keys.join(", ")),
+        ExchangeKind::Hash { keys, .. } => format!("hash [{}]", keys.join(", ")),
         ExchangeKind::Broadcast => "broadcast".to_owned(),
         ExchangeKind::Gather => "gather".to_owned(),
     }
