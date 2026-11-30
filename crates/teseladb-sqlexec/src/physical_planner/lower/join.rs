@@ -1,0 +1,285 @@
+//! Joins lowered: each side with its keys as columns, the kind and schema of the join, the build side and the
+//! nested loop of a full join without an equality.
+
+use super::*;
+
+/// One side of a join with its keys as columns: the keys that are expressions are computed by a projection that
+/// adds them after the columns of the side.
+struct Side {
+    plan: PhysicalPlan,
+    schema: DFSchema,
+    keys: Vec<usize>,
+    width: usize,
+}
+
+/// What a join of the original's kinds is in the node's: its kind and whether its sides swap.
+fn join_kind(kind: LogicalJoinType) -> Result<(JoinType, bool)> {
+    Ok(match kind {
+        LogicalJoinType::Inner => (JoinType::Inner, false),
+        LogicalJoinType::Left => (JoinType::Left, false),
+        LogicalJoinType::Right => (JoinType::Right, false),
+        LogicalJoinType::Full => (JoinType::Full, false),
+        LogicalJoinType::LeftSemi => (JoinType::Semi, false),
+        LogicalJoinType::LeftAnti => (JoinType::Anti, false),
+        LogicalJoinType::RightSemi => (JoinType::Semi, true),
+        LogicalJoinType::RightAnti => (JoinType::Anti, true),
+        other => {
+            return Err(SqlError::NotImplemented(format!(
+                "a join of kind {other} has no operator"
+            )));
+        }
+    })
+}
+
+/// The schema of the join `kind` of `left` and `right`, as its operator gives it.
+fn join_schema(kind: JoinType, left: &Schema, right: &Schema) -> SchemaRef {
+    if matches!(kind, JoinType::Semi | JoinType::Anti) {
+        return Rc::new(left.clone());
+    }
+    let left_null = matches!(kind, JoinType::Right | JoinType::Full);
+    let right_null = matches!(kind, JoinType::Left | JoinType::Full);
+    let side = |schema: &Schema, null: bool| -> Vec<FieldRef> {
+        schema
+            .fields()
+            .iter()
+            .map(|field| {
+                Rc::new(Field::new(
+                    field.name(),
+                    field.data_type().clone(),
+                    null || field.is_nullable(),
+                ))
+            })
+            .collect()
+    };
+    let mut fields = side(left, left_null);
+    fields.extend(side(right, right_null));
+    Rc::new(Schema::new(fields))
+}
+
+/// The schema of a nested loop join of `left` and `right`: its right columns admit nulls in every kind.
+fn nested_schema(left: &Schema, right: &Schema) -> SchemaRef {
+    join_schema(JoinType::Left, left, right)
+}
+
+/// Whether an expression of `plan` or of its inputs gives other values each time it is read.
+fn has_volatile(plan: &LogicalPlan) -> Result<bool> {
+    plan.exists(|node| Ok(node.expressions().iter().any(Expr::is_volatile)))
+}
+
+/// The full join without equality of `left` and `right` on `filter` (over left ++ right; `swapped` is the same
+/// condition over right ++ left): the left join of the two, and the right rows no left row matches with nulls for the
+/// left columns, one after the other.
+fn full_without_equality(
+    left: PhysicalPlan,
+    right: PhysicalPlan,
+    filter: Option<Rc<dyn PhysicalExpr>>,
+    swapped: Option<Rc<dyn PhysicalExpr>>,
+    rows: u64,
+) -> Result<PhysicalPlan> {
+    let schema = join_schema(JoinType::Full, &left.schema, &right.schema);
+    let (left_schema, right_rows) = (Rc::clone(&left.schema), right.rows);
+    let matched = node(
+        OperatorSpec::NestedLoopJoin { kind: JoinType::Left, filter },
+        vec![left.clone(), right.clone()],
+        Rc::clone(&schema),
+        rows,
+    );
+    let right_schema = Rc::clone(&right.schema);
+    let unmatched = node(
+        OperatorSpec::NestedLoopJoin { kind: JoinType::Anti, filter: swapped },
+        vec![right, left],
+        Rc::clone(&right_schema),
+        right_rows,
+    );
+    let mut exprs: Vec<(Rc<dyn PhysicalExpr>, String)> = Vec::with_capacity(schema.fields().len());
+    for field in left_schema.fields() {
+        let null = ScalarValue::try_from(field.data_type())?;
+        exprs.push((Rc::new(Literal::new(null)), field.name().clone()));
+    }
+    for (index, field) in right_schema.fields().iter().enumerate() {
+        exprs.push((Rc::new(Column::new(field.name(), index)), field.name().clone()));
+    }
+    let padded =
+        node(OperatorSpec::Projection { exprs }, vec![unmatched], Rc::clone(&schema), right_rows);
+    Ok(node(OperatorSpec::Union, vec![matched, padded], schema, rows.saturating_add(right_rows)))
+}
+impl Lowering<'_> {
+    /// A side of a join whose keys `keys` become columns.
+    fn side(
+        &self,
+        plan: PhysicalPlan,
+        schema: &DFSchema,
+        keys: &[Expr],
+        prefix: &str,
+        ctx: &PhysicalPlanningContext,
+    ) -> Result<Side> {
+        let width = schema.fields().len();
+        let exprs =
+            keys.iter().map(|key| self.expr(key, schema, ctx)).collect::<Result<Vec<_>>>()?;
+        let columns: Vec<Option<usize>> =
+            exprs.iter().map(|expr| expr.downcast_ref::<Column>().map(Column::index)).collect();
+        if columns.iter().all(Option::is_some) {
+            let keys = columns.into_iter().flatten().collect();
+            return Ok(Side { plan, schema: schema.clone(), keys, width });
+        }
+        // The keys that are expressions go after the columns of the side, as the original's projection under the
+        // join puts them.
+        let mut projected: Vec<(Rc<dyn PhysicalExpr>, String)> = (0..width)
+            .map(|index| {
+                let name = plan.schema.field(index).name().clone();
+                let expr: Rc<dyn PhysicalExpr> = Rc::new(Column::new(&name, index));
+                (expr, name)
+            })
+            .collect();
+        let mut key_columns = Vec::with_capacity(exprs.len());
+        for (position, (expr, column)) in exprs.into_iter().zip(columns).enumerate() {
+            match column {
+                Some(column) => key_columns.push(column),
+                None => {
+                    key_columns.push(projected.len());
+                    projected.push((expr, format!("{prefix}{position}")));
+                }
+            }
+        }
+        let fields = expr_fields(&projected, &plan.schema)?;
+        let mut qualified: Vec<(Option<TableReference>, FieldRef)> = schema
+            .iter()
+            .map(|(qualifier, field)| (qualifier.cloned(), Rc::clone(field)))
+            .collect();
+        qualified.extend(fields[width..].iter().map(|field| (None, Rc::clone(field))));
+        let side_schema = DFSchema::new_with_metadata(qualified, schema.metadata().clone())?;
+        let rows = plan.rows;
+        let plan = node(
+            OperatorSpec::Projection { exprs: projected },
+            vec![plan],
+            Rc::new(Schema::new(fields)),
+            rows,
+        );
+        Ok(Side { plan, schema: side_schema, keys: key_columns, width })
+    }
+
+    pub(super) fn join(&self, join: &Join, ctx: &PhysicalPlanningContext) -> Result<PhysicalPlan> {
+        let (kind, swap) = join_kind(join.join_type)?;
+        let left = self.lower(&join.left, ctx)?;
+        let right = self.lower(&join.right, ctx)?;
+        let (left_keys, right_keys): (Vec<Expr>, Vec<Expr>) = join.on.iter().cloned().unzip();
+        let left = self.side(left, join.left.schema(), &left_keys, "__left_key_", ctx)?;
+        let right = self.side(right, join.right.schema(), &right_keys, "__right_key_", ctx)?;
+        let (left, right) = if swap { (right, left) } else { (left, right) };
+        let joined = left.schema.join(&right.schema)?;
+        let filter =
+            join.filter.as_ref().map(|filter| self.expr(filter, &joined, ctx)).transpose()?;
+        let names: Vec<String> =
+            join.schema.fields().iter().map(|field| field.name().clone()).collect();
+        let (left_width, right_width) = (left.width, right.width);
+        let left_all = left.plan.schema.fields().len();
+        // A semi or anti join gives at most its left rows, which the original estimates it gives when it knows no
+        // more of its keys.
+        let rows = if matches!(kind, JoinType::Semi | JoinType::Anti) {
+            left.plan.rows
+        } else if left.keys.is_empty() {
+            left.plan.rows.saturating_mul(right.plan.rows.max(1))
+        } else {
+            left.plan.rows.max(right.plan.rows)
+        };
+        // A full join without equality is the left join of its sides and the right rows that match no left row,
+        // each a nested loop spread over the partitions of its first side with the other broadcast, so it is not
+        // held on one partition. Each side is read twice, so a side with a volatile expression keeps the hash join
+        // with no key on one partition, where it is read once.
+        if kind == JoinType::Full
+            && left.keys.is_empty()
+            && !has_volatile(&join.left)?
+            && !has_volatile(&join.right)?
+        {
+            let swapped = join
+                .filter
+                .as_ref()
+                .map(|filter| self.expr(filter, &right.schema.join(&left.schema)?, ctx))
+                .transpose()?;
+            return full_without_equality(left.plan, right.plan, filter, swapped, rows);
+        }
+        // A semi or anti join without equality decides each left row with the whole right side: the nested loop,
+        // spread over the left side's partitions with the right side broadcast.
+        let nested = left.keys.is_empty()
+            && matches!(
+                kind,
+                JoinType::Inner
+                    | JoinType::Left
+                    | JoinType::Right
+                    | JoinType::Semi
+                    | JoinType::Anti
+            );
+        // The columns the logical join gives, by their place in the output of the operator.
+        let mut columns: Vec<usize> = (0..left_width).collect();
+        if !matches!(kind, JoinType::Semi | JoinType::Anti) {
+            columns.extend(left_all..left_all + right_width);
+        }
+        let plan = if nested {
+            let (kind, flipped) = match (kind, filter.is_none()) {
+                (JoinType::Inner, true) => (JoinType::Cross, false),
+                (JoinType::Right, _) => (JoinType::Left, true),
+                (kind, _) => (kind, false),
+            };
+            if flipped {
+                // A right join without an equality is the left join of its sides swapped.
+                let filter = join
+                    .filter
+                    .as_ref()
+                    .map(|filter| self.expr(filter, &right.schema.join(&left.schema)?, ctx))
+                    .transpose()?;
+                let schema = nested_schema(&right.plan.schema, &left.plan.schema);
+                let right_all = right.plan.schema.fields().len();
+                columns = (right_all..right_all + left_width).chain(0..right_width).collect();
+                node(
+                    OperatorSpec::NestedLoopJoin { kind, filter },
+                    vec![right.plan, left.plan],
+                    schema,
+                    rows,
+                )
+            } else {
+                let schema = if matches!(kind, JoinType::Semi | JoinType::Anti) {
+                    Rc::clone(&left.plan.schema)
+                } else {
+                    nested_schema(&left.plan.schema, &right.plan.schema)
+                };
+                node(
+                    OperatorSpec::NestedLoopJoin { kind, filter },
+                    vec![left.plan, right.plan],
+                    schema,
+                    rows,
+                )
+            }
+        } else {
+            let schema = join_schema(kind, &left.plan.schema, &right.plan.schema);
+            let build = choose_build_side(kind, left.plan.rows, right.plan.rows, join.null_aware);
+            let build_plan = match build {
+                BuildSide::Left => &left.plan,
+                BuildSide::Right => &right.plan,
+            };
+            let broadcast = broadcasts_build(
+                kind,
+                build,
+                (build_plan.rows, build_plan.rows.saturating_mul(row_bytes(&build_plan.schema))),
+                join.null_aware,
+            );
+            let spec = HashJoinSpec {
+                kind,
+                left_keys: left.keys,
+                right_keys: right.keys,
+                filter,
+                null_equal: join.null_equality == NullEquality::NullEqualsNull,
+                null_aware: join.null_aware,
+                build,
+                broadcast,
+                bounds: None,
+            };
+            node(OperatorSpec::HashJoin(spec), vec![left.plan, right.plan], schema, rows)
+        };
+        if columns.len() == plan.schema.fields().len()
+            && columns.iter().enumerate().all(|(i, &c)| i == c)
+        {
+            return Ok(plan);
+        }
+        Ok(pick(plan, &columns, &names))
+    }
+}
