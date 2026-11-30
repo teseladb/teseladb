@@ -360,14 +360,24 @@ fn is_name_and_value(columns: &[Column]) -> bool {
     matches!(columns, [n, v] if n.name == "name" && v.name == "value")
 }
 
-/// The columns the port announces for a statement's answer, and how many of the command's leading columns its rows
-/// leave out: `SHOW <variable>` gives its value alone, under the variable's name.
-fn announced(sql: &str, columns: &[Column]) -> (Vec<BiColumn>, usize) {
+/// Whether statement `text` is `SHOW ALL`.
+fn is_show_all(text: &str) -> bool {
+    let mut words = ports::trimmed(text).split_whitespace();
+    matches!((words.next(), words.next(), words.next()), (Some(s), Some(a), None)
+        if s.eq_ignore_ascii_case("show") && a.eq_ignore_ascii_case("all"))
+}
+
+/// The columns the port announces for a statement's answer, how many of the command's leading columns its rows leave
+/// out, and how many empty text columns they gain at their end: `SHOW <variable>` gives its value alone, under the
+/// variable's name; `SHOW ALL` gives the protocol's `name`, `setting` and `description` (empty: the node keeps none).
+fn announced(sql: &str, columns: &[Column]) -> (Vec<BiColumn>, usize, usize) {
+    let text = |name: &str| BiColumn { name: name.to_owned(), ty: ColumnType::Utf8 };
+    if is_name_and_value(columns) && is_show_all(sql) {
+        return (vec![text("name"), text("setting"), text("description")], 0, 1);
+    }
     match shown_variable(sql) {
-        Some(name) if is_name_and_value(columns) => {
-            (vec![BiColumn { name, ty: ColumnType::Utf8 }], 1)
-        }
-        _ => (bi_columns(columns), 0),
+        Some(name) if is_name_and_value(columns) => (vec![text(&name)], 1, 0),
+        _ => (bi_columns(columns), 0, 0),
     }
 }
 
@@ -491,13 +501,14 @@ impl Engine for BiEngine {
         let data_types: Vec<DataType> = started.columns.iter().map(Column::data_type).collect();
         let types: Vec<(DataType, ColumnType)> =
             data_types.into_iter().map(|d| (d.clone(), bi_type(&d))).collect();
-        let (columns, skip) = announced(sql, &started.columns);
+        let (columns, skip, blank) = announced(sql, &started.columns);
         let rows = CursorRows {
             exec: self.exec.clone(),
             cursor: started.cursor,
             columns: started.columns,
             types,
             skip,
+            blank,
             cancel: self.cancel.clone(),
             // The statement's `statement_timeout` holds its later batches too, from when it was asked to run.
             deadline_ms: self.timeout_ms.map(|t| crate::clock::wall_ms().saturating_add(t)),
@@ -525,6 +536,8 @@ struct CursorRows {
     types: Vec<(DataType, ColumnType)>,
     /// The leading columns the port leaves out ([`announced`]).
     skip: usize,
+    /// The empty text columns its rows gain at their end ([`announced`]).
+    blank: usize,
     cancel: Arc<AtomicBool>,
     /// When the statement's `statement_timeout` ends, in wall milliseconds; `None` without one.
     deadline_ms: Option<u64>,
@@ -558,6 +571,7 @@ impl Rows for CursorRows {
                     .zip(&self.types)
                     .skip(self.skip)
                     .map(|(v, (data_type, ty))| bi_value_of(v, data_type, ty))
+                    .chain(std::iter::repeat_n(BiValue::Utf8(String::new()), self.blank))
                     .collect();
                 Some(Ok(values))
             }
@@ -596,6 +610,18 @@ mod tests {
         };
         let error = sql_error_in(&failure, "SELECT FROM t");
         assert_eq!((error.code, error.position), ("42601", Some(8)));
+    }
+
+    #[test]
+    fn show_all_gets_the_protocols_three_columns() {
+        let col = |name: &str| Column { name: name.to_owned(), type_text: "Utf8".to_owned() };
+        let shown = [col("name"), col("value")];
+        let (columns, skip, blank) = announced("show all;", &shown);
+        let names: Vec<&str> = columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!((names, skip, blank), (vec!["name", "setting", "description"], 0, 1));
+        let (columns, skip, blank) = announced("SHOW DateStyle", &shown);
+        assert_eq!((columns.len(), skip, blank), (1, 1, 0));
+        assert!(!is_show_all("SHOW ALL x"));
     }
 
     #[test]
