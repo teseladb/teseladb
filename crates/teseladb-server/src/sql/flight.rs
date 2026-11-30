@@ -130,7 +130,9 @@ impl FlightNode {
 
     fn executor(&self) -> NodeExecutor {
         let seed = random_seed();
-        let backend = ServerBackend::new(self.handle.clone(), seed).with_oidc(self.oidc.clone());
+        let backend = ServerBackend::new(self.handle.clone(), seed)
+            .with_oidc(self.oidc.clone())
+            .with_sql_port(super::metrics::Port::Flight);
         let mut exec = NodeExecutor::new(&self.handle, backend, self.state.clone());
         exec.auth_state().mechanisms.clone_from(&self.mechanisms);
         exec

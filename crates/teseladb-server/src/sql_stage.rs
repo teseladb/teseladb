@@ -16,11 +16,9 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use teseladb_columns::account::MemoryAccount;
 use teseladb_columns::datatypes::SchemaRef;
 use teseladb_columns::time::DateTime;
 use teseladb_io::engine::wait;
@@ -31,19 +29,18 @@ use teseladb_sqlexec::error::max_time_expired;
 use teseladb_sqlexec::exchange::{ExchangeReceiver, ExchangeSender, Partitioning};
 use teseladb_sqlexec::fragment_expr::node_functions;
 use teseladb_sqlexec::keyed::{StageSpec, input_schema, stage_operators};
-use teseladb_sqlexec::operator::{FunctionEnv, Inputs, Operator, StatementEnv, Step};
+use teseladb_sqlexec::operator::{FunctionEnv, Inputs, IoRequest, Operator, StatementEnv, Step};
 use teseladb_sqlplan::common::config::ConfigOptions;
 use teseladb_sqlplan::common::{Result, SqlError};
 use teseladb_types::{Bytes, NodeId};
 
-use crate::spill::TempStore;
-use crate::sql::driver::StepOptions;
 use crate::sql::spill::FragmentStore;
 use crate::sql_exchange::{
     self, Endpoint, Inbox, MAX_FRAME_ROWS_BYTES, batch_from_wire, batch_to_wire, credit_to_wire,
 };
 use crate::sql_fragments::FragmentSpill;
 use crate::sql_fragments::{end_frame, statement_seed};
+use crate::sql_host::FragmentNode;
 
 /// How long the loop of a partition parks at most while it waits for a frame.
 const WAIT: Duration = Duration::from_millis(100);
@@ -193,8 +190,9 @@ impl Partition<'_> {
 }
 
 /// Runs the partition `frame` of a keyed stage that `coordinator` opened, to its end. Its operators spill to the
-/// node's temporary store `temp` through this shard's disk executor (FR-035; `None`: to memory).
-pub fn run(me: NodeId, coordinator: NodeId, frame: SqlFragment, temp: Option<Arc<TempStore>>) {
+/// node's temporary store through this shard's disk executor (FR-035; none: to memory), with the node's parameters
+/// and limits of memory as `node` has them (FR-034, FR-038).
+pub fn run(me: NodeId, coordinator: NodeId, frame: SqlFragment, node: &FragmentNode) {
     let (statement, fragment) = (frame.statement, frame.fragment);
     STAGES.fetch_add(1, Ordering::Relaxed);
     if let Some(core) = wait::this_shard().filter(|&core| core < 64) {
@@ -217,7 +215,7 @@ pub fn run(me: NodeId, coordinator: NodeId, frame: SqlFragment, temp: Option<Arc
             partition: spec.partition,
         });
     }
-    let mut store = match FragmentStore::on_shard(temp) {
+    let mut store = match FragmentStore::on_shard(node.temp()) {
         Ok(store) => store,
         Err(message) => {
             let error = SqlError::Internal(message);
@@ -225,7 +223,7 @@ pub fn run(me: NodeId, coordinator: NodeId, frame: SqlFragment, temp: Option<Arc
             return;
         }
     };
-    let answer = drive(me, coordinator, (&frame, &spec, &inbox), &mut store);
+    let answer = drive(me, coordinator, (&frame, &spec, &inbox), (&mut store, node));
     // The partition's files go however it ends.
     store.clear();
     match answer {
@@ -246,8 +244,10 @@ pub fn run(me: NodeId, coordinator: NodeId, frame: SqlFragment, temp: Option<Arc
 }
 
 /// The environment of the statement the stage belongs to, its functions and their configuration.
+/// The environment has this node's account in the shard's share and its operator limit (`node`, FR-034).
 fn statement_env(
     spec: &StageSpec,
+    node: &FragmentNode,
 ) -> Result<(StatementEnv, teseladb_sqlexec::fragment_expr::NodeFunctions, Rc<ConfigOptions>)> {
     let statement = spec.statement();
     let instant = DateTime::from_timestamp_micros(statement.now_micros)
@@ -258,8 +258,7 @@ fn statement_env(
     functions.configure(&mut config)?;
     spec.check_functions(|name| known.knows(name))?;
     let rows = usize::try_from(spec.batch_rows).unwrap_or(1);
-    let env = StatementEnv::with_functions(functions, MemoryAccount::new(usize::MAX))
-        .with_batch_rows(rows);
+    let env = node.env(functions, rows);
     Ok((env, known, Rc::new(config)))
 }
 
@@ -268,9 +267,9 @@ fn drive(
     me: NodeId,
     coordinator: NodeId,
     (frame, spec, inbox): (&SqlFragment, &StageSpec, &Inbox),
-    store: &mut FragmentStore,
+    (store, node): (&mut FragmentStore, &FragmentNode),
 ) -> Result<bool> {
-    let (env, functions, config) = statement_env(spec)?;
+    let (env, functions, config) = statement_env(spec, node)?;
     let schemas = spec
         .inputs
         .iter()
@@ -322,7 +321,7 @@ fn drive(
     let to = frame.outputs.first().map_or(coordinator, |destination| destination.node);
     let mut partition = Partition { me, frame, arrivals: Rc::clone(&arrivals), sender, to };
     // The budget of the steps as `setParameter` left it on this node (FR-028, FR-084).
-    let units = StepOptions::of(&crate::sql_host::live_params()).units();
+    let units = node.units();
     let mut stepper = Stepper::new();
     let mut chunk: u32 = 0;
     let mut finished = false;
@@ -342,8 +341,16 @@ fn drive(
         let mut parked = finished || !partition.sender.wants_chunks();
         if !parked {
             let mut budget = Budget::new(units);
-            let advanced = stepper
-                .advance(&mut root, &env, &mut budget, &mut |request| store.execute(request))?;
+            // The step and what it spills count in the node's metrics as a statement's own steps do (FR-086).
+            let operator = stepper.operator(&root);
+            let start = Instant::now();
+            let advanced = stepper.advance(&mut root, &env, &mut budget, &mut |request| {
+                if let IoRequest::SpillWrite { chunk, .. } = &request {
+                    crate::sql::metrics::spilled(operator, chunk.len() as u64);
+                }
+                store.execute(request)
+            })?;
+            crate::sql::metrics::step(operator, start.elapsed(), node.budget());
             match advanced {
                 Advance::Batch(batch) => {
                     partition.sender.push(chunk, &batch)?;

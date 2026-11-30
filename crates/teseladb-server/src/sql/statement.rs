@@ -220,7 +220,8 @@ pub fn open(
     }
 }
 
-/// Runs `job` once it has its place, ending at `deadline` (`maxTimeMS`, which the wait in the queue counts for).
+/// Runs `job` once it has its place, ending at `deadline` (`maxTimeMS`, which the wait in the queue counts for), and
+/// counts how it ended under the port it came by, `port` (`teseladb_sql_statements_total{port}`).
 ///
 /// # Errors
 ///
@@ -228,11 +229,11 @@ pub fn open(
 pub fn run(
     job: SqlJob,
     deadline: Option<Instant>,
-    placement: Placement,
-    node: NodeSql,
+    (placement, node): (Placement, NodeSql),
+    port: metrics::Port,
 ) -> Result<SqlAnswer, CommandError> {
     let answer = run_admitted(job, deadline, placement, node);
-    metrics::finished(metrics::Port::Wire, answer.is_ok());
+    metrics::finished(port, answer.is_ok());
     answer
 }
 

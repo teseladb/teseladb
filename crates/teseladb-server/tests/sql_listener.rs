@@ -315,6 +315,23 @@ fn require_tls_refuses_a_start_in_clear_and_binds_scram_to_the_certificate() {
     node.stop();
 }
 
+/// `teseladb_sql_statements_total{port="sql"}` (FR-086): a statement of the BI tools' port counts under its port,
+/// not under the drivers' one its `sql` command runs through.
+#[test]
+fn a_statement_of_the_port_counts_under_its_port() {
+    use teseladb_server::sql::metrics::{Port, finished_of};
+    let pki = pki();
+    let node = node(&pki, TlsMode::RequireTls, 1_000);
+    let mut bi = Bi::connect(node.sql_addrs()[0], &pki, true).unwrap();
+    assert!(signed_in(&bi.login(USER, PASSWORD)));
+    let (ok_before, _) = finished_of(Port::Sql);
+    let r = bi.query("SELECT 1 AS a");
+    assert_eq!(rows(&r), vec![vec![Some("1".to_owned())]], "{r:?}");
+    let (ok_after, _) = finished_of(Port::Sql);
+    assert!(ok_after > ok_before, "the statement was not counted under port=\"sql\"");
+    node.stop();
+}
+
 #[test]
 fn allow_tls_takes_a_start_in_clear_without_the_bound_mechanism() {
     let pki = pki();

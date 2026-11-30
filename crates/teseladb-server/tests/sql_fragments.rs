@@ -131,6 +131,27 @@ fn a_fragment_spills_to_the_store_the_node_gives_it_and_clears_it_when_it_ends()
     assert!(log.borrow().clears >= 2, "and again, finding nothing, when the node lets it go");
 }
 
+/// 025 FR-086: the steps of a fragment and what its operators spill count in the node's metrics
+/// (`teseladb_sql_step_micros`, `teseladb_sql_spill_bytes_total`) as a statement's own do.
+#[test]
+fn a_fragment_s_steps_and_spills_count_in_the_node_s_metrics() {
+    use teseladb_server::sql::metrics::{shard_steps, spilled_by_operator};
+    let spilled = || spilled_by_operator().values().sum::<u64>();
+    let mut host = Host::new(1_000, 100);
+    host.spill = true;
+    let (steps, bytes) = (shard_steps().steps, spilled());
+    let mut fragment = open(&mut host, OutKind::Hash, 2).with_spill(Box::new(LoggedStore {
+        inner: MemorySpillStore::default(),
+        log: Rc::default(),
+    }));
+    let mut exchange = Exchange::new(2, 1);
+    exchange.open(&mut fragment);
+    let progress = run(&mut fragment, &mut host, &mut exchange, 100_000);
+    assert_eq!(progress, Some(Progress::Ended(Outcome::Done)));
+    assert!(shard_steps().steps > steps, "the fragment's steps were not counted");
+    assert!(spilled() > bytes, "what the fragment spilled was not counted");
+}
+
 #[test]
 fn a_fragment_without_credit_reads_no_piece() {
     let mut host = Host::new(1_000, 100);

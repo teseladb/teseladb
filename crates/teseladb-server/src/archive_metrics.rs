@@ -140,6 +140,12 @@ pub fn note_frozen_write(key: &[u8]) {
     }
 }
 
+/// The writes refused below a release cut that this node counted, of every collection.
+#[must_use]
+pub fn frozen_writes_total() -> u64 {
+    FROZEN_WRITES.lock().map(|m| m.values().sum()).unwrap_or(0)
+}
+
 /// The most collections the per-collection series name (those with the most archived bytes):
 /// the cardinality limit of the per-collection metrics.
 pub const MOST_COLLECTIONS: usize = 100;

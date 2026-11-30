@@ -104,7 +104,7 @@ impl NodeHttp {
         audit: bool,
         resource: Option<String>,
     ) -> Response {
-        let mut exec = self.executor(self.backend());
+        let mut exec = self.executor(self.backend(crate::sql::metrics::Port::Mcp));
         let mut key_id = None;
         let answer = match self.mcp_login(&mut exec, request, who, resource) {
             Ok(key) => {
@@ -129,7 +129,7 @@ impl NodeHttp {
     /// FR-019), which also writes the audit event; the stream's pieces wait for it on the
     /// engine's answer channel.
     fn mcp_progress(&self, request: &Request, who: &Credential) -> Reply {
-        let mut exec = self.executor(self.backend());
+        let mut exec = self.executor(self.backend(crate::sql::metrics::Port::Mcp));
         let key_id = match self.mcp_login(&mut exec, request, who, self.resource()) {
             Ok(key) => key.map(|k| {
                 let id = k.key_id.clone();
@@ -227,12 +227,14 @@ impl NodeHttp {
         NodeHttp { oidc, mechanisms, ..self }
     }
 
-    /// A backend for a request: one a finished request left, or a new one, with the node's
-    /// identity providers.
-    fn backend(&self) -> ServerBackend {
+    /// A backend for a request of `port` (REST or MCP, whose statements of the SQL count under
+    /// it, 025 FR-086): one a finished request left, or a new one, with the node's identity
+    /// providers.
+    fn backend(&self, port: crate::sql::metrics::Port) -> ServerBackend {
         let kept = self.backends.lock().unwrap_or_else(PoisonError::into_inner).pop();
         kept.unwrap_or_else(|| ServerBackend::new(self.handle.clone(), random_seed()))
             .with_oidc(self.oidc.clone())
+            .with_sql_port(port)
     }
 
     /// An executor for a request, with the node's mechanisms.
@@ -607,7 +609,7 @@ impl NodeHttp {
     fn rest(&self, request: &Request, who: &Credential, audit: bool) -> Reply {
         // A backend opens its own rings to the cores (012 FR-005), which the cores take some time
         // to pick up: the requests reuse them.
-        let mut exec = self.executor(self.backend());
+        let mut exec = self.executor(self.backend(crate::sql::metrics::Port::Rest));
         let mut key_id = None;
         let login = authenticate(&mut exec, request, who, self.auth)
             .and_then(|key| tenant_switch(&mut exec, Surface::Rest).map(|()| key));

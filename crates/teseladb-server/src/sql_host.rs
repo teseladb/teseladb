@@ -146,32 +146,91 @@ fn open(from: NodeId, frame: SqlFrame) {
     let Some(handle) = node() else { return };
     let core = core_of(&handle, &fragment);
     let stage = StageSpec::is_stage(&fragment.spec);
-    // On a node dedicated to reads the fragments meet no competition on any reactor (FR-082).
+    // The node's `sqlShares` as it is now; on a node dedicated to reads the fragments meet no competition on any
+    // reactor (FR-082).
     let shares = driver::group_shares(&params_of(&handle), driver::dedicated());
     // A post fails only once the node's engine stopped: the coordinator then sees the node fall (007 liveness).
     let _ = wait::post(
         core,
         Box::new(move || {
             run_in_background(driver::in_sql_group(shares, move || {
+                // Made on the shard: the temporary store's handle is let go there.
+                let node = FragmentNode::of(&handle);
                 if stage {
-                    crate::sql_stage::run(handle.node, from, *fragment, node_temp(&handle));
+                    crate::sql_stage::run(handle.node, from, *fragment, &node);
                 } else {
-                    run(handle, from, *fragment);
+                    run(handle, from, *fragment, node);
                 }
             }));
         }),
     );
 }
 
-/// The node's temporary store, which the operators of its fragments and keyed stages spill to (FR-035); `None` for a
-/// node without a data directory.
-fn node_temp(handle: &NodeHandle) -> Option<Arc<TempStore>> {
-    let sessions = teseladb_wire::commands::lock(&handle.sessions);
-    crate::sql::statement::NodeSql::of(&sessions.spill, sessions.params.operation_memory).temp
+/// What a leaf fragment or a partition of a keyed stage takes of the node that runs it, as the node has it when the
+/// fragment opens: its parameters of the SQL (`sqlStepBudgetMicros`, `sqlStatementMemoryLimitBytes`), its temporary
+/// store and the limits of its statements' memory (FR-034, FR-035, FR-038). Before, the fragments ran with the
+/// parameters' defaults and an account without limit outside the shard's share.
+#[derive(Debug, Clone)]
+pub struct FragmentNode {
+    /// The node's parameters of the SQL.
+    pub params: SqlParams,
+    /// The node's temporary store and limits of memory.
+    pub node: crate::sql::statement::NodeSql,
+}
+
+impl FragmentNode {
+    /// What the node of `handle` gives now.
+    #[must_use]
+    pub fn of(handle: &NodeHandle) -> FragmentNode {
+        let sessions = teseladb_wire::commands::lock(&handle.sessions);
+        FragmentNode {
+            params: sessions.params.sql,
+            node: crate::sql::statement::NodeSql::of(
+                &sessions.spill,
+                sessions.params.operation_memory,
+            ),
+        }
+    }
+
+    /// The units of work of one step of the fragment's operators.
+    #[must_use]
+    pub fn units(&self) -> u64 {
+        StepOptions::of(&self.params).units()
+    }
+
+    /// How long one step may last before it counts over budget (`sqlStepBudgetMicros`).
+    #[must_use]
+    pub fn budget(&self) -> Duration {
+        StepOptions::of(&self.params).budget
+    }
+
+    /// The node's temporary store, which the fragment's operators spill to; `None` for a node without a data
+    /// directory.
+    #[must_use]
+    pub fn temp(&self) -> Option<Arc<TempStore>> {
+        self.node.temp.clone()
+    }
+
+    /// The environment of the fragment, on the shard that runs it: its account in this shard's share.
+    #[must_use]
+    pub fn env(&self, functions: FunctionEnv, rows: usize) -> StatementEnv {
+        let memory = crate::sql::memory::account(self.node.per_operation, self.node.share_ceiling);
+        driver::fragment_env(functions, rows, &self.params, memory)
+    }
+
+    /// `env` with this node's limits, on the shard that runs the fragment: its account in this shard's share and the
+    /// node's `sqlStatementMemoryLimitBytes` for each operator (FR-034, FR-038).
+    #[must_use]
+    pub fn bound(&self, env: StatementEnv) -> StatementEnv {
+        let limit = usize::try_from(self.params.statement_memory_bytes).unwrap_or(usize::MAX);
+        let mut env = env.with_operator_memory_limit(limit);
+        env.memory = crate::sql::memory::account(self.node.per_operation, self.node.share_ceiling);
+        env
+    }
 }
 
 /// Runs the fragment `frame` that `coordinator` opened, to its end.
-fn run(handle: NodeHandle, coordinator: NodeId, frame: SqlFragment) {
+fn run(handle: NodeHandle, coordinator: NodeId, frame: SqlFragment, node: FragmentNode) {
     let me = handle.node;
     let (statement, fragment) = (frame.statement, frame.fragment);
     let Ok(mut inbox) = Inbox::open() else { return };
@@ -183,7 +242,8 @@ fn run(handle: NodeHandle, coordinator: NodeId, frame: SqlFragment) {
     }
     // The operators of the fragment spill to the node's temporary store through this shard's disk executor (FR-035);
     // a node without a data directory has none and spills to memory.
-    let store = match FragmentStore::on_shard(node_temp(&handle)) {
+    let units = node.units();
+    let store = match FragmentStore::on_shard(node.temp()) {
         Ok(store) => store,
         Err(message) => {
             let error = SqlError::Internal(message);
@@ -191,7 +251,7 @@ fn run(handle: NodeHandle, coordinator: NodeId, frame: SqlFragment) {
             return;
         }
     };
-    let mut host = NodeHost::new(handle, Some(inbox.piece_post()));
+    let mut host = NodeHost::new(handle, Some(inbox.piece_post()), node);
     let mut run = match FragmentRun::open(coordinator, frame, &mut host) {
         Ok(run) => run.with_spill(Box::new(store)),
         Err(error) => {
@@ -201,7 +261,6 @@ fn run(handle: NodeHandle, coordinator: NodeId, frame: SqlFragment) {
     };
     let env =
         host.env.take().unwrap_or_else(|| StatementEnv::new(0, 0, MemoryAccount::new(usize::MAX)));
-    let units = StepOptions::of(&params_of(&host.handle)).units();
     loop {
         let mut out = Vec::new();
         let progress = run.step(&mut host, &env, units, &mut out);
@@ -297,11 +356,8 @@ impl AwayJob {
     /// scheduling group (FR-028), which gives way between steps, with batches of the fragment's rows (FR-029), so
     /// the puller goes on to the next piece of the queue at once.
     fn on_reactor(self, h: NodeHandle, seed: u64) {
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "a share is a small number of the parameter's range"
-        )]
-        let shares = SqlParams::default().shares as f32;
+        // The node's `sqlShares` as it is now, as its own fragments take it.
+        let shares = driver::group_shares(&params_of(&h), driver::dedicated());
         run_in_background(driver::in_sql_group(shares, move || {
             PIECES_ON_REACTORS.fetch_add(1, Ordering::Relaxed);
             let rows = usize::try_from(self.piece_rows()).unwrap_or(1);
@@ -338,7 +394,7 @@ impl AwayJob {
                 return;
             }
         };
-        let units = StepOptions::of(&SqlParams::default()).units();
+        let units = StepOptions::of(&live_params()).units();
         read_away(
             &piece,
             &spec,
@@ -401,6 +457,8 @@ struct NodeHost {
     post: Option<PiecePost>,
     /// Set when the fragment ends: its pieces still in the queue or being read away stop.
     stop: Arc<AtomicBool>,
+    /// What the fragment takes of the node: its parameters and limits of memory.
+    node: FragmentNode,
 }
 
 impl Drop for NodeHost {
@@ -410,7 +468,7 @@ impl Drop for NodeHost {
 }
 
 impl NodeHost {
-    fn new(handle: NodeHandle, post: Option<PiecePost>) -> Self {
+    fn new(handle: NodeHandle, post: Option<PiecePost>, node: FragmentNode) -> Self {
         let seed = handle.node.0;
         Self {
             handle: handle.clone(),
@@ -420,6 +478,7 @@ impl NodeHost {
             env: None,
             post,
             stop: Arc::new(AtomicBool::new(false)),
+            node,
         }
     }
 
@@ -438,9 +497,9 @@ impl NodeHost {
     fn batch_rows(&self, spec: &FragmentSpec) -> usize {
         let dedicated = driver::dedicated();
         if !dedicated {
-            return driver::leaf_batch_rows(spec.batch_rows, &SqlParams::default(), false);
+            return driver::leaf_batch_rows(spec.batch_rows, &self.node.params, false);
         }
-        driver::leaf_batch_rows(spec.batch_rows, &params_of(&self.handle), true)
+        driver::leaf_batch_rows(spec.batch_rows, &self.node.params, true)
     }
 
     /// Whether `user` may `find` on `ns`, with this node's users and roles.
@@ -493,7 +552,8 @@ impl FragmentHost for NodeHost {
         self.functions = functions;
         self.config = config;
         spec.check_functions(|name| self.functions.knows(name))?;
-        self.env = Some(env);
+        // In the shard's share and with the node's operator limit (FR-034, FR-038).
+        self.env = Some(self.node.bound(env));
         self.backend.set_read_mark(read_mark_at(frame.mark));
         Ok(())
     }

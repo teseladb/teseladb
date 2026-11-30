@@ -406,7 +406,7 @@ async fn serve_connection(
     let seed = u64::from_le_bytes(key_bits).rotate_left(17);
     let mut exec = NodeExecutor::new(
         &svc.handle,
-        ServerBackend::new(svc.handle.clone(), seed),
+        ServerBackend::new(svc.handle.clone(), seed).with_sql_port(super::metrics::Port::Sql),
         svc.state.clone(),
     );
     exec.set_peer(&peer.to_string(), true);

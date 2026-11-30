@@ -52,6 +52,10 @@ fn main() {
                 keyed_stages_run_on_the_cores_of_the_ranges_and_give_the_rows_of_one_core,
             ),
             (
+                "keyed_stages_hold_their_memory_within_the_limits_of_their_node",
+                keyed_stages_hold_their_memory_within_the_limits_of_their_node,
+            ),
+            (
                 "a_read_at_a_mark_the_views_applied_is_served_by_them_with_the_rows_of_that_mark",
                 a_read_at_a_mark_the_views_applied_is_served_by_them_with_the_rows_of_that_mark,
             ),
@@ -162,6 +166,31 @@ fn keyed_stages_run_on_the_cores_of_the_ranges_and_give_the_rows_of_one_core() {
     assert!(after >= stages + 4, "{} partitions ran", after - stages);
     assert!(cores.count_ones() >= 2, "the partitions ran on the cores {cores:#b} only");
     assert_eq!(teseladb_server::sql::metrics::running(), 0);
+    node.stop();
+}
+
+/// FR-034, FR-038: the partitions of a keyed stage count their memory in the account of their node's statements, with
+/// its `internalQueryMaxMemoryUsageBytesPerOperation`: a hash join whose build side is over it ends with 146. Before,
+/// a partition had an account without limit, so the join gave its rows whatever the node's limits said.
+#[cfg(target_os = "linux")]
+fn keyed_stages_hold_their_memory_within_the_limits_of_their_node() {
+    let node =
+        Node::start(NodeConfig { cores: Some(4), ..config(Vec::new()) }, DiskPlace::Memory, None)
+            .expect("a node");
+    assert!(node.wait_ready(READY));
+    load(&node);
+    let mut c = Client::new(&node);
+    let sql = "SELECT count(*) AS n FROM events AS a JOIN events AS b ON a._id = b._id";
+    let want = vec![Document::new().with("n", Value::Int64(i64::from(ROWS)))];
+    assert_eq!(rows(&mut c, sql), Ok(want), "within the default limits");
+    let keyed = teseladb_server::sql_dist::keyed_stages();
+    let low = Document::new()
+        .with("setParameter", 1)
+        .with("internalQueryMaxMemoryUsageBytesPerOperation", 1_024_i64);
+    assert!(ok(&c.run("admin", low)));
+    let refused = rows(&mut c, sql).expect_err("a build side over 1 KiB");
+    assert_eq!(refused.get("code"), Some(&Value::Int32(146)), "{refused:?}");
+    assert!(teseladb_server::sql_dist::keyed_stages() > keyed, "the join ran in keyed stages");
     node.stop();
 }
 

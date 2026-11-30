@@ -236,6 +236,24 @@ fn a_release_freezes_the_writes_below_the_cut_and_releases_what_it_wrote() {
         Document::new().with("insert", "events").with("documents", vec![Value::Document(old)]),
     );
     assert_eq!(write_error_code(&r), Some(Value::Int32(20)), "{r:?}");
+    // Two parts of one unordered insert, refused alike, count in the series of refused writes as single writes do
+    // (`teseladb_archive_frozen_writes_total`, FR-086).
+    let counted = teseladb_server::archive_metrics::frozen_writes_total();
+    let olds: Vec<Value> = [53, 54]
+        .into_iter()
+        .map(|id| {
+            Value::Document(Document::new().with("_id", id).with("t", Value::DateTime(JAN_2020)))
+        })
+        .collect();
+    let r = c.run(
+        "app",
+        Document::new().with("insert", "events").with("documents", olds).with("ordered", false),
+    );
+    assert_eq!(write_error_code(&r), Some(Value::Int32(20)), "{r:?}");
+    assert!(
+        teseladb_server::archive_metrics::frozen_writes_total() >= counted + 2,
+        "the refused parts of a batch were not counted"
+    );
     // Above the cut, and without the field: written as usual.
     let now = Document::new().with("_id", 51).with("t", Value::DateTime(i64::MAX / 2));
     let none = Document::new().with("_id", 52);
