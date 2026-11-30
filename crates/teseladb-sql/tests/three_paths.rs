@@ -7,8 +7,8 @@ mod archive_support;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use teseladb_bson::{Document, RawDoc};
-use teseladb_columns::array::{Array, Int64Array, RecordBatch, StructArray};
+use teseladb_bson::{Document, RawDoc, Value};
+use teseladb_columns::array::{Array, FixedSizeBinaryArray, Int64Array, RecordBatch, StructArray};
 use teseladb_columns::compute::concat_batches;
 use teseladb_columns::datatypes::{DataType, Field, Fields, SchemaRef};
 use teseladb_keys::columns::{ColumnsBuilder, ColumnsView, Pieces};
@@ -135,4 +135,28 @@ fn a_subdocument_without_typed_fields_is_null_on_every_path() {
     assert_eq!(rows.num_rows(), 3);
     assert_eq!(rows.column_by_name("e").unwrap().null_count(), 3);
     assert_eq!(int64s(&rows, "n"), vec![Some(0), Some(1), Some(2)]);
+}
+
+#[test]
+fn an_id_that_does_not_fit_its_type_is_null_rather_than_failing_the_batch() {
+    // Without `_id` among the columns the table takes it as an ObjectId; one document has a text there.
+    let schema = table(vec![Field::new("n", DataType::Int64, true)]);
+    let docs: Vec<Vec<u8>> = vec![
+        Document::new().with("_id", Value::ObjectId([1; 12])).with("n", 1_i64),
+        Document::new().with("_id", "text").with("n", 2_i64),
+    ]
+    .into_iter()
+    .map(|d| d.to_bytes().unwrap())
+    .collect();
+    let (rows, mismatches) = from_rows(&schema, &docs);
+    assert_eq!(mismatches, 1);
+    let ids = rows.column(0).as_any().downcast_ref::<FixedSizeBinaryArray>().unwrap();
+    assert_eq!(ids.value(0), &[1; 12]);
+    assert!(ids.is_null(1));
+    let columns = from_columns(&schema, &docs).expect("a column block");
+    assert_eq!(columns, rows.project(&without_doc(&schema)).unwrap());
+    // The archive keeps both documents (their order is that of their `_id`: a text before an ObjectId).
+    let archived = from_archive(&schema, &docs);
+    assert_eq!(archived.num_rows(), 2);
+    assert_eq!(archived.column(0).null_count(), 1);
 }
