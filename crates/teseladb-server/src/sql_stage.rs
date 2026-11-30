@@ -33,7 +33,7 @@ use teseladb_sqlexec::keyed::{StageSpec, input_schema, stage_operators};
 use teseladb_sqlexec::operator::{FunctionEnv, Inputs, IoRequest, Operator, StatementEnv, Step};
 use teseladb_sqlplan::common::config::ConfigOptions;
 use teseladb_sqlplan::common::{Result, SqlError};
-use teseladb_types::NodeId;
+use teseladb_types::{Bytes, NodeId};
 
 use crate::sql::spill::FragmentStore;
 use crate::sql_exchange::{
@@ -224,18 +224,19 @@ pub fn run(me: NodeId, coordinator: NodeId, frame: SqlFragment, node: &FragmentN
             return;
         }
     };
-    let mut counters = RemoteCounters::default();
+    // Only under `EXPLAIN ANALYZE` the partition counts its operator (FR-039).
+    let mut counters = spec.statement().analyze.then(RemoteCounters::default);
     let answer = drive(me, coordinator, (&frame, &spec, &inbox), (&mut store, node), &mut counters);
     // The partition's files go however it ends.
     store.clear();
     match answer {
         Ok(true) => {
-            // What its operator did and the peak of its memory, for `EXPLAIN ANALYZE` (FR-039).
+            // What its operator did and the peak of its memory; none for any other statement.
             let done = SqlFrame::End {
                 statement,
                 fragment: Some(fragment),
                 reason: SqlEndReason::Done,
-                counters: counters_bytes(&counters),
+                counters: counters.as_ref().map_or_else(Bytes::default, counters_bytes),
             };
             sql_exchange::send(me, coordinator, done);
         }
@@ -266,13 +267,14 @@ fn statement_env(
 }
 
 /// Drives the partition to its end: `true` when it gave everything, `false` when `SqlEnd` ended it. What its operator
-/// did (its receivers' steps with it) and the peak of its memory go to `counters`.
+/// did (its receivers' steps with it) and the peak of its memory go to `counters` when it has some (`EXPLAIN
+/// ANALYZE`); with `None` nothing is counted.
 fn drive(
     me: NodeId,
     coordinator: NodeId,
     (frame, spec, inbox): (&SqlFragment, &StageSpec, &Inbox),
     (store, node): (&mut FragmentStore, &FragmentNode),
-    counters: &mut RemoteCounters,
+    counters: &mut Option<RemoteCounters>,
 ) -> Result<bool> {
     let (env, functions, config) = statement_env(spec, node)?;
     let schemas = spec
@@ -313,9 +315,12 @@ fn drive(
         })
         .collect();
     let (root, schema) = stage_operators(spec, inputs, &functions, &config)?;
-    // The partition's one operator, the keyed stage's, as `EXPLAIN` shows it (FR-039).
-    let stats = Rc::new(PlanStats::default());
-    let mut root = root.counted(&stats, 0);
+    // Under `EXPLAIN ANALYZE`, the partition's one operator, the keyed stage's, as `EXPLAIN` shows it (FR-039).
+    let stats = counters.as_ref().map(|_| Rc::new(PlanStats::default()));
+    let mut root = match &stats {
+        Some(stats) => root.counted(stats, 0),
+        None => root,
+    };
     let mut sender = ExchangeSender::try_new(
         frame.exchange,
         frame.fragment,
@@ -341,8 +346,10 @@ fn drive(
         }
         partition.flush();
         if finished && partition.sender.waiting_frames() == 0 {
-            counters.add(&stats.all());
-            counters.held(env.memory.peak() as u64);
+            if let (Some(counters), Some(stats)) = (counters.as_mut(), &stats) {
+                counters.add(&stats.all());
+                counters.held(env.memory.peak() as u64);
+            }
             return Ok(true);
         }
         if crate::clock::wall_ms() >= frame.deadline_ms {
@@ -360,7 +367,9 @@ fn drive(
                 }
                 store.execute(request)
             })?;
-            stepper.charge(&root, micros_since(start));
+            if stats.is_some() {
+                stepper.charge(&root, micros_since(start));
+            }
             crate::sql::metrics::step(operator, start.elapsed(), node.budget());
             match advanced {
                 Advance::Batch(batch) => {

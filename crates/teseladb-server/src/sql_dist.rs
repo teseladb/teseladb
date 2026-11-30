@@ -723,6 +723,10 @@ impl LeafFactory for Spread<'_> {
             input.exchange = exchange;
             input.first_sender = first;
             input.senders = senders;
+            // The partitions see the statement as its leaves do (FR-040), and count when it is an `EXPLAIN ANALYZE`
+            // (FR-039): `StageSpec::statement` is its first input's.
+            input.leaf.statement = self.statement.clone();
+            input.leaf.client_batch_rows = self.client_batch_rows;
             first += senders;
         }
         let first_partition = first;
@@ -841,7 +845,8 @@ pub fn run_counted(
     placement: &Placement,
     sizes: (u64, u64),
 ) -> Result<(Vec<Batch>, AnalyzeCounters)> {
-    let mut run = open_in(plan, scans, env, (control, temp), placement, sizes, true)?;
+    let opening = Opening { control, temp, placement, sizes, counted: true };
+    let mut run = open_in(plan, scans, env, opening)?;
     let answer = run.all(control, options);
     if answer.is_ok() {
         run.wait_for_ends(control);
@@ -1029,19 +1034,33 @@ pub fn open(
     placement: &Placement,
     sizes: (u64, u64),
 ) -> Result<SpreadRun> {
-    open_in(plan, scans, env, (control, temp), placement, sizes, false)
+    let opening = Opening { control, temp, placement, sizes, counted: false };
+    open_in(plan, scans, env, opening)
 }
 
-/// [`open`], with what its operators do counted when `counted` ([`run_counted`]).
+/// How a spread plan is opened ([`open_in`]).
+struct Opening<'a> {
+    /// The statement's kill and deadline.
+    control: &'a Control,
+    /// The node's temporary store; `None`, its operators spill to memory.
+    temp: Option<Arc<TempStore>>,
+    /// Where its tables are.
+    placement: &'a Placement,
+    /// The statement's seed and the bytes of credit of its exchanges.
+    sizes: (u64, u64),
+    /// Whether it is an `EXPLAIN ANALYZE` ([`run_counted`]): the coordinator counts its operators and its fragments and
+    /// partitions are told to count theirs.
+    counted: bool,
+}
+
+/// [`open`], as `opening` says.
 fn open_in(
     plan: &PhysicalPlan,
     scans: &mut dyn ScanFactory,
     env: &Rc<StatementEnv>,
-    (control, temp): (&Control, Option<Arc<TempStore>>),
-    placement: &Placement,
-    (seed, credit): (u64, u64),
-    counted: bool,
+    opening: Opening<'_>,
 ) -> Result<SpreadRun> {
+    let Opening { control, temp, placement, sizes: (seed, credit), counted } = opening;
     let statement = (u128::from(placement.me.0) << 64) | u128::from(seed);
     let mut inbox = Inbox::open().map_err(|e| SqlError::Internal(e.to_string()))?;
     inbox.listen(Endpoint::Coordinator { statement });
@@ -1069,6 +1088,7 @@ fn open_in(
             seed: env.seed(),
             zone: env.time_zone().map(str::to_owned),
             replica,
+            analyze: counted,
         },
         deadline_ms: deadline_ms(control),
         credit,
@@ -1196,8 +1216,11 @@ impl SpreadRun {
                     sql_spill::execute_in(&mut *spill, disk.as_deref_mut(), request)
                 })?;
             let elapsed = start.elapsed();
-            // The step's time goes to the operator that took it, when it is counted (FR-039).
-            self.stepper.charge(&self.root, u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX));
+            if self.counting.is_some() {
+                // The step's time goes to the operator that took it, under `EXPLAIN ANALYZE` (FR-039).
+                let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+                self.stepper.charge(&self.root, micros);
+            }
             metrics::step(operator, elapsed, options.budget);
             let given = match advanced {
                 Advance::Batch(batch) => Some(batch),

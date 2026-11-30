@@ -23,6 +23,7 @@ fn sample(partial: Option<PartialSpec>) -> FragmentSpec {
             seed: u64::MAX - 3,
             zone: Some("Europe/Madrid".to_owned()),
             replica: None,
+            analyze: false,
         },
         scan: ScanSpec {
             collection: "shop.orders".to_owned(),
@@ -137,6 +138,25 @@ fn a_statement_on_replicas_tells_its_fragments_and_the_specification_of_any_othe
         assert_eq!(back.statement.replica, Some(leader_ok));
         assert_eq!(back, replicas);
     }
+}
+
+#[test]
+fn only_an_explain_analyze_tells_its_fragments_to_count_and_without_the_key_they_do_not() {
+    // FR-039: `analyze` is written only when true; a specification without it (any other statement, or one from a
+    // node that does not know it) reads as false.
+    let plain = sample(None).to_document();
+    let statement = match plain.get("statement") {
+        Some(teseladb_bson::Value::Document(statement)) => statement.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert!(statement.get("analyze").is_none(), "{statement:?}");
+    let back = FragmentSpec::decode(&sample(None).encode().expect("encodes")).expect("decodes");
+    assert!(!back.statement.analyze);
+    let mut analyzed = sample(None);
+    analyzed.statement.analyze = true;
+    let back = FragmentSpec::decode(&analyzed.encode().expect("encodes")).expect("decodes");
+    assert!(back.statement.analyze);
+    assert_eq!(back, analyzed);
 }
 
 #[test]
