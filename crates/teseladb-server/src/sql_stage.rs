@@ -35,7 +35,6 @@ use teseladb_sqlexec::operator::{FunctionEnv, Inputs, Operator, StatementEnv, St
 use teseladb_sqlplan::common::config::ConfigOptions;
 use teseladb_sqlplan::common::{Result, SqlError};
 use teseladb_types::{Bytes, NodeId};
-use teseladb_wire::commands::server_params::SqlParams;
 
 use crate::spill::TempStore;
 use crate::sql::driver::StepOptions;
@@ -322,7 +321,8 @@ fn drive(
     sender.set_max_frame_bytes(MAX_FRAME_ROWS_BYTES);
     let to = frame.outputs.first().map_or(coordinator, |destination| destination.node);
     let mut partition = Partition { me, frame, arrivals: Rc::clone(&arrivals), sender, to };
-    let units = StepOptions::of(&SqlParams::default()).units();
+    // The budget of the steps as `setParameter` left it on this node (FR-028, FR-084).
+    let units = StepOptions::of(&crate::sql_host::live_params()).units();
     let mut stepper = Stepper::new();
     let mut chunk: u32 = 0;
     let mut finished = false;

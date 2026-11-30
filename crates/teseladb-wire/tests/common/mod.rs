@@ -54,6 +54,8 @@ pub struct Mem {
     pub replicas: u32,
     /// The next write fails with this error.
     pub fail_next: Option<CommandError>,
+    /// The shares `setParameter sqlShares` handed the node, in order (025 FR-028).
+    pub sql_shares: Vec<i64>,
     /// The write concerns of the statement barriers asked for (005 FR-036).
     pub statement_barriers: Vec<teseladb_range::ack::WriteConcern>,
     /// Whether the statements of a command wait for a barrier now.
@@ -972,6 +974,10 @@ impl Backend for Mem {
 
     fn sql_frames(&mut self) -> bool {
         !self.old_sql_node
+    }
+
+    fn sql_shares_changed(&mut self, params: &teseladb_wire::commands::server_params::SqlParams) {
+        self.sql_shares.push(params.shares);
     }
 
     fn sql_place(

@@ -167,6 +167,17 @@ pub fn group_shares(params: &SqlParams, dedicated: bool) -> f32 {
     if dedicated { DEDICATED_SHARES } else { params.shares as f32 }
 }
 
+/// Gives the SQL's scheduling group, when a statement already made it, the share `params` ask for on this node
+/// ([`group_shares`]): what `setParameter sqlShares` does (FR-028, FR-084). The change goes on in the background; a
+/// thread that is not the engine's (a command-line tool, a unit test) has no group to change.
+pub fn apply_shares(params: &SqlParams) {
+    if !teseladb_io::engine::wait::in_engine_thread() {
+        return;
+    }
+    let shares = group_shares(params, dedicated());
+    teseladb::engine::core::reactor::internal_misc::run_in_background(group::set_shares(shares));
+}
+
 /// The rows of the batches of a leaf fragment on this node (FR-029, FR-082): on a node dedicated to reads its own,
 /// from `own` (`sqlBatchRows` of this node, or 8,192); elsewhere the `asked` rows of the coordinator.
 #[must_use]

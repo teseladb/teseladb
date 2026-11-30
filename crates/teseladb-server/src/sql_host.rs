@@ -105,6 +105,17 @@ fn node() -> Option<NodeHandle> {
     NODE.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
+/// The parameters of the native SQL of the node whose fragments this process runs, as `setParameter` left them
+/// (FR-028, FR-084): the shares of its group, the budget of its steps, its batches. The defaults before it serves.
+pub fn live_params() -> SqlParams {
+    node().map_or_else(SqlParams::default, |handle| params_of(&handle))
+}
+
+/// The parameters of the native SQL of the node of `handle`.
+fn params_of(handle: &NodeHandle) -> SqlParams {
+    teseladb_wire::commands::lock(&handle.sessions).params.sql
+}
+
 /// The core of this node that holds the start of `frame`'s range, where the fragment runs.
 fn core_of(handle: &NodeHandle, frame: &SqlFragment) -> u32 {
     let core = if StageSpec::is_stage(&frame.spec) {
@@ -129,7 +140,7 @@ fn open(from: NodeId, frame: SqlFrame) {
     let core = core_of(&handle, &fragment);
     let stage = StageSpec::is_stage(&fragment.spec);
     // On a node dedicated to reads the fragments meet no competition on any reactor (FR-082).
-    let shares = driver::group_shares(&SqlParams::default(), driver::dedicated());
+    let shares = driver::group_shares(&params_of(&handle), driver::dedicated());
     // A post fails only once the node's engine stopped: the coordinator then sees the node fall (007 liveness).
     let _ = wait::post(
         core,
@@ -183,7 +194,7 @@ fn run(handle: NodeHandle, coordinator: NodeId, frame: SqlFragment) {
     };
     let env =
         host.env.take().unwrap_or_else(|| StatementEnv::new(0, 0, MemoryAccount::new(usize::MAX)));
-    let units = StepOptions::of(&SqlParams::default()).units();
+    let units = StepOptions::of(&params_of(&host.handle)).units();
     loop {
         let mut out = Vec::new();
         let progress = run.step(&mut host, &env, units, &mut out);
@@ -256,8 +267,7 @@ impl NodeHost {
         if !dedicated {
             return driver::leaf_batch_rows(spec.batch_rows, &SqlParams::default(), false);
         }
-        let sessions = teseladb_wire::commands::lock(&self.handle.sessions);
-        driver::leaf_batch_rows(spec.batch_rows, &sessions.params.sql, true)
+        driver::leaf_batch_rows(spec.batch_rows, &params_of(&self.handle), true)
     }
 
     /// Whether `user` may `find` on `ns`, with this node's users and roles.

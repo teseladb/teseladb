@@ -41,6 +41,12 @@ thread_local! {
     static FORGET_HOOKED: Cell<bool> = const { Cell::new(false) };
 }
 
+/// The shares of the group on this shard, if this shard already knows it (`setParameter sqlShares`, FR-028).
+#[must_use]
+pub fn shares() -> Option<f32> {
+    KNOWN.get().map(|g| g.get_shares())
+}
+
 /// The group, if this shard already knows it; never makes it.
 #[must_use]
 pub fn known() -> Option<SchedulingGroup> {

@@ -3,6 +3,8 @@
 //! set by hand wins on both. Neither the tag alone nor `--non-voting` alone makes a node dedicated.
 #![cfg(target_os = "linux")]
 
+mod common;
+
 use teseladb_server::sql::driver::{WORKLOAD_TAG, batch_rows, is_dedicated};
 use teseladb_wire::commands::server_params::SqlParams;
 
@@ -53,4 +55,25 @@ fn a_leaf_fragment_on_a_dedicated_node_takes_that_nodes_batches() {
     let set = SqlParams { batch_rows: 2_048, ..own };
     assert_eq!(leaf_batch_rows(1_024, &set, true), 2_048, "the dedicated node's own parameter");
     assert_eq!(leaf_batch_rows(0, &own, false), 1, "never an empty batch");
+}
+
+/// FR-028, FR-084: the fragments and keyed stages a node hosts take the shares of their group and the budget of
+/// their steps from that node's parameters as `setParameter` left them, not from the defaults.
+#[test]
+fn the_fragments_a_node_hosts_take_its_parameters_as_set_parameter_left_them() {
+    use teseladb_bson::Document;
+    use teseladb_io::engine::disk::DiskPlace;
+    use teseladb_server::node::Node;
+    let node = Node::start(common::config(Vec::new()), DiskPlace::Memory, None).expect("a node");
+    assert!(node.wait_ready(common::READY));
+    let mut c = common::Client::new(&node);
+    let set = Document::new()
+        .with("setParameter", 1)
+        .with("sqlStepBudgetMicros", 700)
+        .with("sqlShares", 300);
+    let r = c.run("admin", set);
+    assert!(common::ok(&r), "{r:?}");
+    let live = teseladb_server::sql_host::live_params();
+    assert_eq!((live.step_budget_micros, live.shares), (700, 300));
+    node.stop();
 }

@@ -2584,6 +2584,10 @@ impl Backend for ServerBackend {
         Some(crate::sql::metrics::status())
     }
 
+    fn sql_shares_changed(&mut self, params: &teseladb_wire::commands::server_params::SqlParams) {
+        crate::sql::driver::apply_shares(params);
+    }
+
     fn sql_place(
         &mut self,
         params: &teseladb_wire::commands::server_params::SqlParams,
