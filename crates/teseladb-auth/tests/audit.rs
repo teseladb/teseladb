@@ -165,6 +165,43 @@ fn failed_logins_and_logouts_name_who_tried() {
     )));
 }
 
+/// 025 FR-078, T190: a statement of a port of the SQL is a `sqlStatement` event with its user (the connection's),
+/// its transport, its database and its text as the port redacted it; the `sql` command's namespace is its database,
+/// never its text.
+#[test]
+fn a_statement_goes_with_its_user_and_its_transport() {
+    let a = file_json(None);
+    let bi = client(&[("bi", "admin")], &[("read", "shop")]);
+    let param = audit_param::sql_statement(
+        audit_param::Transport::Sql,
+        "shop",
+        "SELECT * FROM orders WHERE country = ?",
+        None,
+    );
+    let got = line(&a, AuditType::SqlStatement, param, 0, &bi);
+    assert!(got.starts_with(&header("sqlStatement")), "{got}");
+    assert!(got.contains(r#""users" : [ { "user" : "bi", "db" : "admin" } ]"#), "{got}");
+    assert!(
+        got.contains(concat!(
+            r#""param" : { "transport" : "sql", "db" : "shop", "#,
+            r#""statement" : "SELECT * FROM orders WHERE country = ?" }, "result" : 0 }"#
+        )),
+        "{got}"
+    );
+    let failed = audit_param::sql_statement(
+        audit_param::Transport::Flight,
+        "shop",
+        "SELEC ?",
+        Some("42601"),
+    );
+    let got = line(&a, AuditType::SqlStatement, failed, 1, &bi);
+    assert!(got.contains(r#""transport" : "flight""#), "{got}");
+    assert!(got.contains(r#""sqlState" : "42601" }, "result" : 1 }"#), "{got}");
+    assert_eq!(AuditType::from_name("sqlStatement"), Some(AuditType::SqlStatement));
+    let sql = Document::new().with("sql", "SELECT 'secret'").with("$db", "shop");
+    assert_eq!(audit_param::auth_check_ns("shop", &sql), "shop");
+}
+
 #[test]
 fn denied_commands_keep_no_password_and_no_document_value() {
     let a = file_json(None);

@@ -26,10 +26,96 @@ pub fn value(v: &Value) -> Value {
     }
 }
 
+/// What a literal of a statement's text is written as.
+pub const SQL_LITERAL: &str = "?";
+
+/// The text of a SQL statement with each literal (numbers and strings of any quoting) written as [`SQL_LITERAL`]
+/// (025 FR-078): its names, keywords, operators, parameters (`$1`) and spacing stay, so the statement can still be
+/// recognised. A text that does not tokenize is written as a whole literal: none of it is known to be safe to show.
+#[must_use]
+pub fn sql_text(text: &str) -> String {
+    use teseladb_sqlparse::dialect::Dialect;
+    use teseladb_sqlparse::tokenizer::{Token, Tokenizer};
+    let Ok(tokens) = Tokenizer::new(&Dialect, text).tokenize() else {
+        return SQL_LITERAL.to_owned();
+    };
+    let mut out = String::with_capacity(text.len());
+    for token in tokens {
+        match token {
+            Token::Number(..)
+            | Token::SingleQuotedString(_)
+            | Token::DollarQuotedString(_)
+            | Token::SingleQuotedByteStringLiteral(_)
+            | Token::DoubleQuotedByteStringLiteral(_)
+            | Token::SingleQuotedRawStringLiteral(_)
+            | Token::DoubleQuotedRawStringLiteral(_)
+            | Token::TripleSingleQuotedRawStringLiteral(_)
+            | Token::TripleDoubleQuotedRawStringLiteral(_)
+            | Token::NationalStringLiteral(_)
+            | Token::QuoteDelimitedStringLiteral(_)
+            | Token::NationalQuoteDelimitedStringLiteral(_)
+            | Token::EscapedStringLiteral(_)
+            | Token::UnicodeStringLiteral(_)
+            | Token::HexStringLiteral(_) => out.push_str(SQL_LITERAL),
+            other => {
+                use std::fmt::Write;
+                let _ = write!(out, "{other}");
+            }
+        }
+    }
+    out
+}
+
+/// The `sql` command `cmd` as the logs, `currentOp`, the profiler and the audit write it with
+/// `redactClientLogData` (025 FR-078): its text with [`sql_text`] and without the values of its `parameters`, which
+/// keep their count; every other field as [`document`] writes it.
+#[must_use]
+pub fn sql_command(cmd: &Document) -> Document {
+    let mut out = Document::new();
+    for (k, v) in cmd.iter() {
+        let kept = match (k, v) {
+            ("sql", Value::String(text)) => Value::String(sql_text(text)),
+            ("parameters", Value::Array(values)) => {
+                Value::Array(values.iter().map(|_| Value::from(REDACTED)).collect())
+            }
+            ("$db", other) => other.clone(),
+            (_, other) => value(other),
+        };
+        out.push(k, kept);
+    }
+    out
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
+
+    /// 025 FR-078, T190.
+    #[test]
+    fn a_statement_keeps_its_shape_and_loses_its_literals() {
+        assert_eq!(
+            sql_text("SELECT name, total FROM orders WHERE country = 'ES' AND total > 100.5"),
+            "SELECT name, total FROM orders WHERE country = ? AND total > ?"
+        );
+        assert_eq!(sql_text("SELECT * FROM t WHERE a = $1"), "SELECT * FROM t WHERE a = $1");
+        assert_eq!(
+            sql_text("SELECT \"Name\" FROM t WHERE x = E'a\\nb'"),
+            "SELECT \"Name\" FROM t WHERE x = ?"
+        );
+        assert_eq!(sql_text("SELECT 'unterminated"), SQL_LITERAL);
+        let cmd = Document::new()
+            .with("sql", "SELECT 1 FROM t WHERE s = 'secret'")
+            .with("parameters", Value::Array(vec![Value::from("card"), Value::Int32(4)]))
+            .with("batchSize", 10)
+            .with("$db", "shop");
+        let want = Document::new()
+            .with("sql", "SELECT ? FROM t WHERE s = ?")
+            .with("parameters", Value::Array(vec![Value::from(REDACTED), Value::from(REDACTED)]))
+            .with("batchSize", REDACTED)
+            .with("$db", "shop");
+        assert_eq!(sql_command(&cmd), want);
+    }
 
     #[test]
     fn values_go_and_names_and_shapes_stay() {
