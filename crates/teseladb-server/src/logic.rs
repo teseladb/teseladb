@@ -3100,7 +3100,8 @@ mod tests {
             let idle = applied(c) == before;
             idle && !routes.sql_frames()
         });
-        assert_eq!(c.logic(1).flags_at, applied(&mut c));
+        let at = applied(&mut c);
+        assert_eq!(c.logic(1).flags_at, at);
         let (tx, rx) = channel();
         let set = CatalogReq::SetSetting { key: b"probe".to_vec(), value: b"1".to_vec() };
         let now = c.now;
@@ -3127,7 +3128,10 @@ mod tests {
         let now = c.now;
         c.logic(1).on_message(NodeMsg::Cores(vec![own]), now);
         let applied = |c: &mut Cluster| c.logic(1).group0().map(|sm| sm.applied);
-        c.run_until(|c| c.logic(1).learners_at.is_some() && c.logic(1).learners_at == applied(c));
+        c.run_until(|c| {
+            let at = applied(c);
+            c.logic(1).learners_at.is_some() && c.logic(1).learners_at == at
+        });
         assert_eq!(c.logic(1).sent_learners, Some(Vec::new()), "no node is non-voting");
         let stale = vec![NodeId(9)];
         c.run_until(|c| {
