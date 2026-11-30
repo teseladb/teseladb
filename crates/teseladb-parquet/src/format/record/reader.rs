@@ -66,7 +66,7 @@ impl TreeBuilder {
     ) -> Result<Reader> {
         // Prepare lookup table of column path -> original column index
         // This allows to prune columns and map schema leaf nodes to the column readers
-        let mut paths: HashMap<ColumnPath, usize> = HashMap::new();
+        let mut paths: HashMap<ColumnPath, usize> = <HashMap<_, _>>::default();
         let row_group_metadata = row_group_reader.metadata();
 
         for col_index in 0..row_group_reader.num_columns() {

@@ -21,10 +21,10 @@ use crate::buffer::bit_chunk_iterator::{BitChunkIterator, BitChunks};
 use crate::buffer::kinds::NullBuffer;
 use crate::buffer::{BooleanBuffer, Buffer, MutableBuffer, ScalarBuffer};
 use crate::data::{ArrayData, ArrayDataBuilder};
+use crate::hash_table::HashSet;
 use crate::schema::{ArrowError, DataType, UnionFields, UnionMode};
 /// Contains the `UnionArray` type.
 use std::any::Any;
-use std::collections::HashSet;
 use std::rc::Rc;
 
 /// An array of [values of varying types](https://arrow.apache.org/docs/format/Columnar.html#union-layout)
@@ -949,7 +949,7 @@ fn without_nulls_selected(type_ids_chunk: &[i8], without_nulls_ids: &[i8]) -> u6
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
+    use crate::hash_table::HashSet;
 
     use crate::array::builder::UnionBuilder;
     use crate::array::cast::AsArray;

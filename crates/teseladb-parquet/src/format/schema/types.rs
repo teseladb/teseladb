@@ -173,7 +173,7 @@ impl Type {
             }
             Type::GroupType { .. } if basic_match && sub_type.is_group() => {
                 // build hashmap of name -> TypePtr
-                let mut field_map = HashMap::new();
+                let mut field_map = <HashMap<_, _>>::default();
                 for field in self.get_fields() {
                     field_map.insert(field.name(), field);
                 }
