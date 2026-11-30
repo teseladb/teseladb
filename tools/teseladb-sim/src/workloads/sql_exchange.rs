@@ -47,6 +47,12 @@
 //!   nothing travels any more (every notice came), whatever a live node still holds of the statement is a leak for
 //!   the checker `sql_resources`; the statement itself has no answer to check. Variant
 //!   `sql_fragment_outlives_coordinator`.
+//! - chained keyed stages (lane STG, 025 FR-043, protocol 9): in most turns the cluster reads them
+//!   (`LeafFactory::stage_chains`) and some statements are an aggregation over a join, a join over an aggregation
+//!   or `NOT IN` against a small table whose groups are sometimes null; the partitions of a stage that feeds another
+//!   send to it through the network as leaves do (by hash, to the partition of their own place, or everywhere), and
+//!   the build side of `NOT IN` sends its null keys and a row of each batch to every partition. The other turns cut
+//!   as a cluster with a node of the build before. Variant `sql_chained_stage_loses_partition`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -61,10 +67,12 @@ use teseladb_sqlexec::driver::{Driver, Node, PlanStats};
 use teseladb_sqlexec::exchange::{
     BatchFrame, CreditFrame, ExchangeReceiver, ExchangeSender, Partitioning,
 };
-use teseladb_sqlexec::fragment::{ExprSpec, FragmentSpec, OutKind};
+use teseladb_sqlexec::fragment::{ExprSpec, FragmentSpec, OutKind, OutSpec};
 use teseladb_sqlexec::fragment_expr::node_functions;
 use teseladb_sqlexec::fragment_plan::{fragment_operators, read_schema};
-use teseladb_sqlexec::keyed::{KeyedCut, KeyedInput, resolve_local, stage_operators};
+use teseladb_sqlexec::keyed::{
+    KeyedCut, KeyedInput, input_schema, resolve_local, resolve_stage_local, stage_operators,
+};
 use teseladb_sqlexec::leaf::{
     LeafCut, LeafFactory, instantiate_spread, instantiate_spread_counted,
 };
@@ -114,6 +122,22 @@ const LOSS_MICROS: u64 = 3_000;
 const MAX_SMALL_ROWS: u64 = 6;
 /// The join of the collection with the small table: `d` is the build side, small enough to be broadcast.
 const JOIN: &str = "SELECT _id, n, dw FROM c JOIN d ON g = dg ORDER BY _id, dw";
+/// The share of turns whose cluster reads chained keyed stages (protocol 9, `LeafFactory::stage_chains`); the others
+/// cut as a cluster with a node of the build before does.
+const CHAINS: f64 = 0.7;
+/// The share of statements drawn from [`CHAINED`].
+const CHAINED_SHARE: f64 = 0.35;
+/// The chance that a row of `d` has no group: the build side of `NOT IN` then holds a null key.
+const NULL_GROUP: f64 = 0.15;
+/// Statements whose plan has keyed stages fed by keyed stages when the cluster reads them (025 FR-043): an
+/// aggregation over a join, a join over an aggregation, and `NOT IN` (a null-aware anti join spread by key, its build
+/// side's null keys sent to every partition).
+const CHAINED: [&str; 3] = [
+    "SELECT g, count(*) AS k, sum(dw) AS s FROM c JOIN d ON g = dg GROUP BY g ORDER BY g",
+    "SELECT t.g, t.k, dw FROM (SELECT g, count(*) AS k FROM c GROUP BY g) AS t JOIN d ON t.g = dg \
+     ORDER BY t.g, dw",
+    "SELECT _id FROM c WHERE g NOT IN (SELECT dg FROM d) ORDER BY _id",
+];
 
 /// How an exchange ended when it did not give its rows.
 #[derive(Debug, Clone)]
@@ -175,7 +199,14 @@ impl SqlExchange {
         let cuts = ranges(w, docs.len());
         let small = small_rows(w);
         let small_cuts = ranges(w, small.len());
-        let sql = if w.rng.chance(JOINS) { JOIN.to_owned() } else { statement(w).sql };
+        let sql = if w.rng.chance(CHAINED_SHARE) {
+            CHAINED[w.rng.range(0, CHAINED.len() as u64) as usize].to_owned()
+        } else if w.rng.chance(JOINS) {
+            JOIN.to_owned()
+        } else {
+            statement(w).sql
+        };
+        let chains = w.rng.chance(CHAINS);
         let analyze = w.rng.chance(ANALYZE);
         let partitions = w.rng.range(2, 5) as u32;
         let chunk_rows = w.rng.range(1, 4) as usize;
@@ -214,6 +245,7 @@ impl SqlExchange {
             chunk_rows,
             now,
             analyze,
+            chains,
             next_exchange: 0,
             next_sender: 0,
             outcome: None,
@@ -254,13 +286,14 @@ impl SqlExchange {
     }
 }
 
-/// The rows of the small table `d`: a group of the collection (or one it lacks) and a weight.
-fn small_rows(w: &mut World) -> Vec<(String, i64)> {
+/// The rows of the small table `d`: a group of the collection (or one it lacks, or none) and a weight.
+fn small_rows(w: &mut World) -> Vec<(Option<String>, i64)> {
     let rows = w.rng.range(1, MAX_SMALL_ROWS + 1);
     (0..rows)
         .map(|_| {
             let group = ["a", "b", "c", "z"][w.rng.range(0, 4) as usize];
-            (group.to_owned(), w.rng.range(0, 50) as i64)
+            let group = (!w.rng.chance(NULL_GROUP)).then(|| group.to_owned());
+            (group, w.rng.range(0, 50) as i64)
         })
         .collect()
 }
@@ -274,9 +307,9 @@ fn small_schema() -> SchemaRef {
 }
 
 /// The rows `rows` of `d` as a batch of [`small_schema`].
-fn small_batch(rows: &[(String, i64)]) -> Result<RecordBatch, String> {
+fn small_batch(rows: &[(Option<String>, i64)]) -> Result<RecordBatch, String> {
     let columns: Vec<ArrayRef> = vec![
-        Rc::new(StringArray::from_iter(rows.iter().map(|(group, _)| Some(group.clone())))),
+        Rc::new(StringArray::from_iter(rows.iter().map(|(group, _)| group.clone()))),
         Rc::new(Int64Array::from_iter_values(rows.iter().map(|(_, weight)| *weight))),
     ];
     RecordBatch::try_new(small_schema(), columns).map_err(|error| format!("a batch of d: {error}"))
@@ -320,6 +353,8 @@ struct Spread<'a> {
     now: i64,
     /// The statement counts its operators, as under `EXPLAIN ANALYZE`.
     analyze: bool,
+    /// Every node of the turn's cluster reads chained keyed stages.
+    chains: bool,
     next_exchange: u32,
     next_sender: u32,
     outcome: Option<Outcome>,
@@ -351,6 +386,10 @@ struct Seen {
     coordinators_lost: u64,
     /// Fragments and partitions that ended on a live node because it lost their coordinator's.
     ended_remotely: u64,
+    /// Exchanges whose senders were the partitions of a keyed stage feeding another.
+    chained: u64,
+    /// Exchanges whose senders sent the build side of `NOT IN` by key, null keys to every partition.
+    null_aware: u64,
 }
 
 impl Seen {
@@ -365,6 +404,8 @@ impl Seen {
         self.counted += other.counted;
         self.coordinators_lost += other.coordinators_lost;
         self.ended_remotely += other.ended_remotely;
+        self.chained += other.chained;
+        self.null_aware += other.null_aware;
     }
 }
 
@@ -478,6 +519,37 @@ fn check_counted(stats: &PlanStats, given: &[RecordBatch], what: &str) -> SqlRes
     Err(SqlError::Execution(format!("{what} gave {rows} rows and its counters say {counted}")))
 }
 
+/// The places in `schema` of the hash keys `keys`, each a column.
+fn key_columns(keys: &[ExprSpec], schema: &SchemaRef) -> SqlResult<Vec<usize>> {
+    keys.iter()
+        .map(|key| match key {
+            ExprSpec::Column(name) => Ok(schema.index_of(name)?),
+            _ => Err(SqlError::Plan("a key that is not a column".into())),
+        })
+        .collect()
+}
+
+/// How partition `partition` of a keyed stage that sends with `out` batches of `schema` sends them to the next stage:
+/// a local exchange to the partition of its own place, as the coordinator resolves it (`keyed::resolve_stage_local`).
+fn stage_partitioning(
+    out: &OutSpec,
+    partition: usize,
+    schema: &SchemaRef,
+) -> SqlResult<Partitioning> {
+    let place = u32::try_from(partition).unwrap_or(u32::MAX);
+    Ok(match resolve_stage_local(out, place) {
+        OutKind::Hash => Partitioning::Hash { keys: key_columns(&out.keys, schema)? },
+        OutKind::HashNullAware => {
+            Partitioning::HashNullAware { keys: key_columns(&out.keys, schema)? }
+        }
+        OutKind::Broadcast => Partitioning::Broadcast,
+        OutKind::Local(to) => Partitioning::To { partition: usize::try_from(to).unwrap_or(0) },
+        OutKind::Gather => {
+            return Err(SqlError::Plan("a stage feeding another gathers".into()));
+        }
+    })
+}
+
 /// `batches` cut into chunks of at most `rows` rows each.
 fn chunks(batches: &[RecordBatch], rows: usize) -> Vec<RecordBatch> {
     let mut out = Vec::new();
@@ -543,6 +615,80 @@ impl Spread<'_> {
         }
         self.seen.counted += counted;
         Ok(out)
+    }
+
+    /// Runs every partition of the keyed stage `cut` over what its inputs bring through the exchange over the
+    /// simulated network: the fragments of its leaves, and the partitions of the stages that feed it (run first, each
+    /// sending as its spec's `out` says, a local exchange to the partition of its own place). What each partition
+    /// gives, in chunks, with the schema it gives.
+    fn run_stage(&mut self, cut: &KeyedCut) -> SqlResult<(Vec<Vec<RecordBatch>>, SchemaRef)> {
+        let partitions = cut.partitions.len();
+        let mut stage = cut.stage.clone();
+        let functions = node_functions();
+        let config = Rc::new(ConfigOptions::default());
+        let mut received: Vec<(Vec<Vec<RecordBatch>>, SchemaRef)> = Vec::new();
+        for (index, input) in cut.inputs.iter().enumerate() {
+            let schema = input_schema(&stage.inputs[index], &functions, &config)?;
+            let (outputs, kinds, sent) = match input {
+                KeyedInput::Leaf(leaf) => {
+                    let outputs = self.leaf_outputs(leaf)?;
+                    let kinds = self.senders_of(leaf, &cut.partitions, outputs.len())?;
+                    (outputs, kinds, Rc::clone(&leaf.schema))
+                }
+                KeyedInput::Stage(below) => {
+                    let (outputs, given) = self.run_stage(below)?;
+                    self.seen.chained += 1;
+                    if below.stage.out.kind == OutKind::HashNullAware {
+                        self.seen.null_aware += 1;
+                    }
+                    let kinds = (0..outputs.len())
+                        .map(|partition| stage_partitioning(&below.stage.out, partition, &given))
+                        .collect::<SqlResult<Vec<_>>>()?;
+                    (outputs, kinds, given)
+                }
+            };
+            let (parts, first, senders) =
+                match self.exchange(&outputs, kinds, Retries::Partitions, partitions, &sent) {
+                    Ok(done) => done,
+                    Err(outcome) => return self.fail_with(outcome),
+                };
+            if let Some(item) = stage.inputs.get_mut(index) {
+                item.exchange = self.next_exchange - 1;
+                item.first_sender = first;
+                item.senders = senders;
+            }
+            received.push((parts, schema));
+        }
+        let mut given = Vec::with_capacity(partitions);
+        let mut schema = Rc::clone(&cut.schema);
+        for partition in 0..partitions {
+            stage.partition = partition as u32;
+            // As the coordinator opens it: a local exchange to the partition of its own place.
+            stage.out.kind = resolve_stage_local(&cut.stage.out, partition as u32);
+            let inputs = received
+                .iter_mut()
+                .map(|(parts, of)| {
+                    let batches = std::mem::take(&mut parts[partition]);
+                    let batches = batches
+                        .iter()
+                        .map(|batch| with_schema(batch, of))
+                        .collect::<SqlResult<Vec<_>>>()?;
+                    Ok(Node::leaf(Box::new(BatchSource::new(Rc::clone(of), batches))))
+                })
+                .collect::<SqlResult<Vec<_>>>()?;
+            let (root, gives) = stage_operators(&stage, inputs, &functions, &config)?;
+            schema = gives;
+            // Under `EXPLAIN ANALYZE` a partition counts its operator, as `sql_stage` does.
+            let stats = Rc::new(PlanStats::default());
+            let mut root = if self.analyze { root.counted(&stats, 0) } else { root };
+            let out = Driver::with_units(&self.env(), 97).run(&mut root)?;
+            if self.analyze {
+                self.seen.counted += 1;
+                check_counted(&stats, &out, "a partition")?;
+            }
+            given.push(chunks(&out, self.chunk_rows));
+        }
+        Ok((given, schema))
     }
 
     /// The node partition `partition` runs on; partition 0 of a gather is the coordinator.
@@ -995,18 +1141,15 @@ impl Spread<'_> {
         senders: usize,
     ) -> SqlResult<Vec<Partitioning>> {
         let base = match &leaf.spec.out.kind {
-            OutKind::Hash => Partitioning::Hash {
-                keys: leaf
-                    .spec
-                    .out
-                    .keys
-                    .iter()
-                    .map(|key| match key {
-                        ExprSpec::Column(name) => Ok(leaf.schema.index_of(name)?),
-                        _ => Err(SqlError::Plan("a key that is not a column".into())),
-                    })
-                    .collect::<SqlResult<Vec<_>>>()?,
-            },
+            OutKind::Hash | OutKind::HashNullAware => {
+                let keys = key_columns(&leaf.spec.out.keys, &leaf.schema)?;
+                if leaf.spec.out.kind == OutKind::HashNullAware {
+                    self.seen.null_aware += 1;
+                    Partitioning::HashNullAware { keys }
+                } else {
+                    Partitioning::Hash { keys }
+                }
+            }
             OutKind::Broadcast => {
                 self.seen.broadcasts += 1;
                 Partitioning::Broadcast
@@ -1092,64 +1235,21 @@ impl LeafFactory for Spread<'_> {
         self.partitions.clone()
     }
 
+    fn stage_chains(&self) -> bool {
+        self.chains
+    }
+
     fn gather_keyed(&mut self, cut: &KeyedCut) -> SqlResult<Box<dyn Operator>> {
-        let partitions = cut.partitions.len();
-        let mut stage = cut.stage.clone();
-        let mut received: Vec<Vec<Vec<RecordBatch>>> = Vec::new();
-        // The workload's cluster does not read chained stages (`LeafFactory::stage_chains`): every input is a leaf.
-        let leaves = cut
-            .inputs
+        let (given, _) = self.run_stage(cut)?;
+        let given: Vec<Vec<RecordBatch>> = given
             .iter()
-            .map(|input| match input {
-                KeyedInput::Leaf(leaf) => Ok(leaf),
-                KeyedInput::Stage(_) => Err(teseladb_sqlexec::error::not_supported(
-                    "a stage fed by another stage in a cluster that does not read them",
-                )),
+            .map(|chunks| {
+                chunks
+                    .iter()
+                    .map(|batch| with_schema(batch, &cut.schema))
+                    .collect::<SqlResult<Vec<_>>>()
             })
-            .collect::<SqlResult<Vec<&LeafCut>>>()?;
-        for (index, leaf) in leaves.iter().enumerate() {
-            let outputs = self.leaf_outputs(leaf)?;
-            let kinds = self.senders_of(leaf, &cut.partitions, outputs.len())?;
-            let (parts, first, senders) =
-                match self.exchange(&outputs, kinds, Retries::Partitions, partitions, &leaf.schema)
-                {
-                    Ok(done) => done,
-                    Err(outcome) => return self.fail_with(outcome),
-                };
-            if let Some(input) = stage.inputs.get_mut(index) {
-                input.exchange = self.next_exchange - 1;
-                input.first_sender = first;
-                input.senders = senders;
-            }
-            received.push(parts);
-        }
-        let config = Rc::new(ConfigOptions::default());
-        let mut given = Vec::with_capacity(partitions);
-        for partition in 0..partitions {
-            stage.partition = partition as u32;
-            let inputs = leaves
-                .iter()
-                .zip(&mut received)
-                .map(|(leaf, parts)| {
-                    let batches = std::mem::take(&mut parts[partition]);
-                    Node::leaf(Box::new(BatchSource::new(Rc::clone(&leaf.schema), batches)))
-                })
-                .collect();
-            let (root, _) = stage_operators(&stage, inputs, &node_functions(), &config)?;
-            // Under `EXPLAIN ANALYZE` a partition counts its operator, as `sql_stage` does.
-            let stats = Rc::new(PlanStats::default());
-            let mut root = if self.analyze { root.counted(&stats, 0) } else { root };
-            let out = Driver::with_units(&self.env(), 97).run(&mut root)?;
-            if self.analyze {
-                self.seen.counted += 1;
-                check_counted(&stats, &out, "a partition")?;
-            }
-            let out = out
-                .iter()
-                .map(|batch| with_schema(batch, &cut.schema))
-                .collect::<SqlResult<Vec<_>>>()?;
-            given.push(chunks(&out, self.chunk_rows));
-        }
+            .collect::<SqlResult<Vec<_>>>()?;
         let kinds = vec![Partitioning::Gather; given.len()];
         match self.exchange(&given, kinds, Retries::Coordinator, 1, &cut.schema) {
             Ok((mut parts, _, _)) => {
@@ -1246,6 +1346,10 @@ mod tests {
         // Coordinators were lost and the live nodes let go of what their statements held there.
         assert!(spread.seen.coordinators_lost > 0 && spread.orphaned > 0, "{:?}", spread.seen);
         assert!(spread.seen.ended_remotely > 0, "{:?}", spread.seen);
+        // Keyed stages fed by keyed stages sent through the network (turns whose cluster reads them), and `NOT IN`
+        // spread by key with its build side's null keys sent everywhere.
+        assert!(spread.seen.chained > 0, "{:?}", spread.seen);
+        assert!(spread.seen.null_aware > 0, "{:?}", spread.seen);
         assert_eq!(spread.finish(&mut w), Ok(()));
     }
 
@@ -1260,7 +1364,7 @@ mod tests {
 
     #[test]
     fn the_small_table_goes_whole_into_its_ranges_with_their_rows_counted() {
-        let rows = vec![("a".to_owned(), 1_i64), ("b".to_owned(), 2), ("z".to_owned(), 3)];
+        let rows = vec![(Some("a".to_owned()), 1_i64), (None, 2), (Some("z".to_owned()), 3)];
         let (parts, infos) = table_ranges(&rows, &[1, 3], 3, 101, small_batch).expect("ranges");
         assert_eq!(parts.iter().map(RecordBatch::num_rows).collect::<Vec<_>>(), vec![1, 2]);
         assert_eq!(
