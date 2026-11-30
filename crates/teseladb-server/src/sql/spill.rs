@@ -414,7 +414,8 @@ pub fn execute(spill: &mut SqlSpill, disk: &mut dyn Disk, request: IoRequest) ->
 /// [`execute`] on `disk`, or without one for a store in memory, which needs none.
 pub fn execute_in(
     spill: &mut SqlSpill,
-    disk: Option<&mut dyn Disk>,
+    // The trait object's lifetime is its own (`Option` does not let `&mut (dyn Disk + 'static)` shorten).
+    disk: Option<&mut (dyn Disk + '_)>,
     request: IoRequest,
 ) -> IoResult {
     match disk {

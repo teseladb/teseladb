@@ -442,6 +442,7 @@ dependencies = [
  "teseladb-sql",
  "teseladb-sqlexec",
  "teseladb-sqlplan",
+ "teseladb-sqlwire",
  "teseladb-stages",
  "teseladb-sys",
  "teseladb-tls",
