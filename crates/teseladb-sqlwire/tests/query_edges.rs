@@ -224,7 +224,7 @@ fn a_row_that_fails_ends_its_portal_and_the_portal_is_gone() {
 }
 
 #[test]
-fn columns_past_the_formats_given_are_sent_as_text() {
+fn each_column_is_sent_in_its_own_format_and_a_short_list_is_refused() {
     let mut engine = FakeEngine::with_user(USER, "admin");
     engine.results.insert(
         "SELECT a, b, c FROM w".into(),
@@ -234,15 +234,27 @@ fn columns_past_the_formats_given_are_sent_as_text() {
         ),
     );
     let mut h = Harness::ready(engine);
+    let bind = |result_formats: Vec<i16>| Frontend::Bind {
+        portal: String::new(),
+        statement: String::new(),
+        param_formats: vec![],
+        params: vec![],
+        result_formats,
+    };
+    // Two formats for three columns: the protocol refuses the Bind and drops the rest until Sync.
     let answer = h.send(&[
         parse("", "SELECT a, b, c FROM w"),
-        Frontend::Bind {
-            portal: String::new(),
-            statement: String::new(),
-            param_formats: vec![],
-            params: vec![],
-            result_formats: vec![1, 0],
-        },
+        bind(vec![1, 0]),
+        execute("", 0),
+        Frontend::Sync,
+    ]);
+    assert_eq!(answer[0], Backend::ParseComplete);
+    assert_eq!(sqlstate_of(&answer[1]), Some(sqlstate::PROTOCOL_VIOLATION), "{answer:?}");
+    assert_eq!(answer[2..], [Backend::ReadyForQuery(TxStatus::Idle)]);
+    // One format per column: the first in binary, the others in text.
+    let answer = h.send(&[
+        parse("", "SELECT a, b, c FROM w"),
+        bind(vec![1, 0, 0]),
         execute("", 0),
         Frontend::Sync,
     ]);

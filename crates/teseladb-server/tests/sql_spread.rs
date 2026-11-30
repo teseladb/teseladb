@@ -60,6 +60,10 @@ fn main() {
                 keyed_stages_fed_by_keyed_stages_run_on_the_cores_and_only_the_top_rows_reach_the_coordinator,
             ),
             (
+                "a_node_that_runs_a_stage_falls_mid_statement_and_the_cut_opened_again_gives_the_rows_of_one_core",
+                a_node_that_runs_a_stage_falls_mid_statement_and_the_cut_opened_again_gives_the_rows_of_one_core,
+            ),
+            (
                 "a_read_at_a_mark_the_views_applied_is_served_by_them_with_the_rows_of_that_mark",
                 a_read_at_a_mark_the_views_applied_is_served_by_them_with_the_rows_of_that_mark,
             ),
@@ -96,7 +100,15 @@ fn main() {
                 a_time_series_gives_its_measurements_not_its_buckets,
             ),
         ],
-        &[("node", |a| config(a.join.clone()))],
+        &[
+            ("node", |a| config(a.join.clone())),
+            // A node whose partitions that feed another stage wait `holdFeedingMs` before they end (test seam).
+            ("held", |a| {
+                let hold = a.param("holdFeedingMs").and_then(|ms| ms.parse().ok()).unwrap_or(0);
+                teseladb_server::sql_stage::hold_feeding_partitions(Duration::from_millis(hold));
+                config(a.join.clone())
+            }),
+        ],
     );
 }
 
@@ -284,6 +296,74 @@ fn keyed_stages_fed_by_keyed_stages_run_on_the_cores_and_only_the_top_rows_reach
     assert!(physical.contains("partition: node"), "{physical}");
     assert_eq!(teseladb_server::sql::metrics::running(), 0);
     node.stop();
+}
+
+/// How long the partitions of the `held` nodes that feed another stage wait before they end: long enough to lose
+/// their node in the middle of the statement.
+#[cfg(target_os = "linux")]
+const HOLD_MS: &str = "holdFeedingMs=15000";
+
+/// `serverStatus.sql.<field>` of the node `c` talks to.
+#[cfg(target_os = "linux")]
+fn sql_status(c: &mut Client, field: &str) -> i64 {
+    let r = c.run("admin", Document::new().with("serverStatus", 1_i32));
+    let Some(Value::Document(sql)) = r.get("sql") else { panic!("no sql in {r:?}") };
+    match sql.get(field) {
+        Some(Value::Int64(n)) => *n,
+        Some(Value::Int32(n)) => i64::from(*n),
+        other => panic!("sql.{field} is {other:?}"),
+    }
+}
+
+/// 025 FR-055 (as amended for lane STG): a node that runs a partition of a keyed stage feeding another falls in the
+/// middle of a statement, before any row of the cut reached the coordinator; the coordinator opens the whole cut
+/// again on the partitions left and the statement gives the rows of one core. Three node processes; the two that may
+/// be lost hold their feeding partitions before they end (`sql_stage::hold_feeding_partitions`), so the statement is
+/// still running when the test kills the one that holds one.
+#[cfg(target_os = "linux")]
+fn a_node_that_runs_a_stage_falls_mid_statement_and_the_cut_opened_again_gives_the_rows_of_one_core()
+ {
+    let first = start_self("node", &[], None, &[]);
+    assert!(first.wait_ready(READY), "the first node did not start");
+    let seed = vec![first.peer_addr().to_string()];
+    let mut others: Vec<_> = (0..2)
+        .map(|_| {
+            let p = start_self("held", &seed, None, &[HOLD_MS]);
+            assert!(p.wait_ready(READY), "a node did not join");
+            p
+        })
+        .collect();
+    load(&first);
+    load_orders(&first);
+    // Every collection answers on the coordinator first, through statements without stages that feed others.
+    let mut c = Client::new(&first);
+    for (table, count) in [("events", i64::from(ROWS)), ("orders", 600), ("customers", 50)] {
+        let sql = format!("SELECT count(*) AS n FROM {table}");
+        let want = vec![Document::new().with("n", Value::Int64(count))];
+        common::until(&format!("{table} on every node"), || {
+            (rows(&mut c, &sql).as_ref() == Ok(&want)).then_some(())
+        });
+    }
+    let reopened = sql_status(&mut c, "cutsReopened");
+    let port = first.client_port();
+    let statement = std::thread::spawn(move || rows(&mut Client::new(&port), TOP_CUSTOMERS));
+    // The statement runs and some node holds a partition that feeds the next stage: the cut cannot end before it.
+    let held = common::until("a feeding partition held", || {
+        others.iter().position(|node| sql_status(&mut Client::new(node), "partitionsHeld") > 0)
+    });
+    assert!(!statement.is_finished(), "the statement ended while a partition was held");
+    others[held].kill();
+    let got = statement.join().expect("the statement's thread");
+    assert_eq!(got, Ok(top_customers()), "the cut opened again gives the rows of one core");
+    assert!(
+        sql_status(&mut c, "cutsReopened") > reopened,
+        "the coordinator opened the cut again instead of failing the statement"
+    );
+    let rest = others.into_iter().enumerate().filter(|&(index, _)| index != held);
+    for (_, node) in rest {
+        assert!(node.stop().success());
+    }
+    assert!(first.stop().success());
 }
 
 /// FR-034, FR-038: the partitions of a keyed stage count their memory in the account of their node's statements, with
@@ -749,6 +829,7 @@ fn the_counters_of_a_fragment_that_ends_without_them_are_left_out() {
         operators: Vec::new(),
         first_fragment: 0,
         exchange: 0,
+        statistics: false,
     });
     let told = |rows, peak| RemoteCounters {
         operators: vec![OperatorStats { rows, steps: 2, ..OperatorStats::default() }],

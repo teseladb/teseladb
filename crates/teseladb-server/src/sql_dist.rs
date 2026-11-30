@@ -247,6 +247,8 @@ fn leaf_stage(
         operators,
         first_fragment: first,
         exchange,
+        // As `Hub::open_leaves` lets them.
+        statistics: place.statistics,
     }
 }
 
@@ -515,6 +517,9 @@ struct Hub {
     /// The fragments and partitions that ended well, with the counters their `SqlEnd` carried: `None` from a node
     /// that sends none (FR-039).
     ends: BTreeMap<u32, Option<RemoteCounters>>,
+    /// Each fragment or partition of a keyed cut opened again, with the one of the cut's first opening it stands for
+    /// (`EXPLAIN ANALYZE`, [`ends_by_first_opening`]).
+    aliases: BTreeMap<u32, u32>,
     /// The dynamic filters sent to each leaf fragment, by its number, column and bytes: a later attempt of the
     /// fragment gets them again when it opens (025 FR-052).
     filters: BTreeMap<u32, Vec<(String, Bytes)>>,
@@ -708,13 +713,13 @@ impl Hub {
             return;
         }
         if let SqlFrame::End {
-            fragment: Some(fragment),
-            reason: SqlEndReason::Done,
-            counters,
-            ..
+            fragment: Some(fragment), reason: SqlEndReason::Done, counters, ..
         } = &frame
+            && self.coordination.is_current_end(from, *fragment)
         {
-            // What it counted, for `EXPLAIN ANALYZE`; empty counters (an older node) are none.
+            // What it counted, for `EXPLAIN ANALYZE`; empty counters (an older node) are none. Only the end of the
+            // attempt that runs now: one replaced may end well too, and its fragment, which still reads, must keep
+            // getting its dynamic filters and count only once.
             self.ends.insert(*fragment, RemoteCounters::decode(counters));
         }
         // A retryable error runs the fragment again on its range's leader, which may have moved, or on another
@@ -856,6 +861,22 @@ struct StageTree {
     delivered: bool,
     /// The fragments of its leaves and its partitions, of its current opening.
     members: BTreeSet<u32>,
+    /// The fragments and partitions of its first opening, in the order they were opened: those `EXPLAIN ANALYZE`
+    /// recorded under its stages.
+    first: Vec<u32>,
+    /// The fragment numbers of the leaf of each input of its last stage, of its current opening: where a top-k over
+    /// it sends its threshold (025 FR-052), looked up each time it sends, so a cut opened again gets it too.
+    inputs: Vec<std::ops::Range<u32>>,
+}
+
+/// The fragments of the leaves of a keyed cut's last stage opened again, as pairs (old, new): fragment `k` of input
+/// `i` of `old` with fragment `k` of input `i` of `new`, which replaces it. A leaf reads the same ranges in every opening, so
+/// the dynamic filters the old one had hold for the new one.
+fn replaced_fragments(
+    old: &[std::ops::Range<u32>],
+    new: &[std::ops::Range<u32>],
+) -> Vec<(u32, u32)> {
+    old.iter().zip(new).flat_map(|(old, new)| old.clone().zip(new.clone())).collect()
 }
 
 /// What an opening of a keyed cut opened.
@@ -866,6 +887,23 @@ struct Opened {
     /// The fragment numbers of the leaf of each input of its last stage (empty for an input another stage feeds),
     /// which a top-k over it sends its threshold to (025 FR-052).
     inputs: Vec<std::ops::Range<u32>>,
+    /// The same, in the order they were opened: an opening of the same cut again opens as many in the same order, so
+    /// the n-th of the one stands for the n-th of the other.
+    order: Vec<u32>,
+}
+
+/// `ends`, the counters the fragments and partitions of a statement sent, by the numbers `EXPLAIN ANALYZE` knows
+/// them by: a fragment of a keyed cut opened again (FR-055) counts as the fragment of the first opening it stands
+/// for (`aliases`), so its stage shows what the opening that finished counted.
+fn ends_by_first_opening(
+    ends: &BTreeMap<u32, Option<RemoteCounters>>,
+    aliases: &BTreeMap<u32, u32>,
+) -> BTreeMap<u32, Option<RemoteCounters>> {
+    ends.iter()
+        .map(|(fragment, counters)| {
+            (aliases.get(fragment).copied().unwrap_or(*fragment), counters.clone())
+        })
+        .collect()
 }
 
 /// `partitions` with each one on a node of `lost` moved to a partition left, in turn: as many partitions as before,
@@ -1123,11 +1161,13 @@ impl Hub {
                 self.send(node, credit_to_wire(self.statement, to, grant));
             }
             opened.members.insert(id);
+            opened.order.push(id);
         }
         for (leaf, place, exchange, first) in leaves {
             self.open_leaves(opener, place, leaf.spec.clone(), (exchange, first), &destinations)?;
             let count = u32::try_from(place.ranges.len()).unwrap_or(u32::MAX);
             opened.members.extend(first..first.saturating_add(count));
+            opened.order.extend(first..first.saturating_add(count));
         }
         let id = stages.as_mut().map(|stages| {
             stages.keyed(
@@ -1182,6 +1222,7 @@ impl Hub {
             }
             let Some(partitions) = moved_partitions(&tree.partitions, &self.lost) else { continue };
             let (members, old_out) = (tree.members.clone(), tree.out);
+            let old_inputs = tree.inputs.clone();
             let cut = tree.cut.on_partitions(&partitions);
             for &fragment in &members {
                 if let Some(&node) = self.senders.get(&fragment)
@@ -1198,19 +1239,43 @@ impl Hub {
             }
             self.coordination.abandon(&members);
             self.receivers.remove(&old_out);
+            // What the abandoned opening counted goes: `EXPLAIN ANALYZE` shows the opening that finishes.
+            self.ends.retain(|fragment, _| !members.contains(fragment));
             match self.open_cut(&opener, &cut, &mut None) {
                 Ok((out, opened)) => {
+                    // The dynamic filters the old leaves had go to those that replace them (025 FR-052).
+                    self.carry_filters(&replaced_fragments(&old_inputs, &opened.inputs));
                     if let Some(tree) = self.trees.get_mut(index) {
+                        // Each new fragment counts as the one of the first opening it stands for.
+                        for (&new, &first) in opened.order.iter().zip(&tree.first) {
+                            self.aliases.insert(new, first);
+                        }
                         tree.out = out;
                         tree.partitions = partitions;
                         tree.openings = tree.openings.saturating_add(1);
                         tree.members = opened.members;
+                        // A top-k over the cut sends its threshold to the new leaves from now on.
+                        tree.inputs = opened.inputs;
                     }
                     CUTS_REOPENED.fetch_add(1, Ordering::Relaxed);
                     metrics::fragment_retried();
                 }
                 Err(error) => self.fail(error),
             }
+        }
+    }
+
+    /// Gives the new fragment of each pair of `replaced` (old, new) the dynamic filters kept for the old one, and
+    /// sends them to it: they hold for it, which reads the same range at the same mark.
+    fn carry_filters(&mut self, replaced: &[(u32, u32)]) {
+        for &(old, new) in replaced {
+            let Some(kept) = self.filters.get(&old).cloned() else { continue };
+            if let Some(&node) = self.senders.get(&new) {
+                for (column, filter) in &kept {
+                    self.send(node, self.filter_frame(new, column, filter.clone()));
+                }
+            }
+            self.filters.entry(new).or_default().extend(kept);
         }
     }
 }
@@ -1297,9 +1362,9 @@ struct Spread<'a> {
     stages: Option<SpreadStages>,
     /// The fragment numbers of the leaf it gathered last, which a hash join over it sends its dynamic filters to.
     last_leaves: Option<std::ops::Range<u32>>,
-    /// The fragment numbers of each input's leaf of the keyed stage it opened last, which a top-k over it sends its
-    /// threshold to (025 FR-052).
-    last_keyed: Vec<std::ops::Range<u32>>,
+    /// The keyed cut it opened last, by its place among the hub's: a top-k over it sends its threshold to the leaf
+    /// fragments of its last stage's inputs, as they are when it sends (025 FR-052).
+    last_tree: Option<usize>,
 }
 
 impl Spread<'_> {
@@ -1356,6 +1421,21 @@ fn filters_to(hub: &Rc<RefCell<Hub>>, fragments: std::ops::Range<u32>) -> Bounds
     }))
 }
 
+/// [`filters_to`] the leaf fragments of input `input` of the last stage of the hub's keyed cut `tree`, those of its
+/// opening when the bounds come: a cut opened again after a node fell (FR-055) gets them in its new leaves.
+fn tree_filters_to(hub: &Rc<RefCell<Hub>>, (tree, input): (usize, usize)) -> BoundsSink {
+    let hub = Rc::clone(hub);
+    BoundsSink(Rc::new(move |bounds: &[KeyBounds]| {
+        let Ok(mut hub) = hub.try_borrow_mut() else { return };
+        let Some(fragments) = hub.trees.get(tree).and_then(|t| t.inputs.get(input)).cloned() else {
+            return;
+        };
+        for filter in bounds.iter().filter_map(DynamicFilter::of_bounds) {
+            hub.send_filter(fragments.clone(), &filter);
+        }
+    }))
+}
+
 /// The core of this node the coordinator runs on.
 fn this_core() -> u16 {
     u16::try_from(wait::this_shard().unwrap_or(0)).unwrap_or(0)
@@ -1389,8 +1469,9 @@ impl LeafFactory for Spread<'_> {
     /// Sends the threshold a top-k over the keyed stage opened last takes to the fragments of that stage's input
     /// `input`, as dynamic filters (025 FR-052).
     fn last_keyed_filters(&mut self, input: usize) -> Option<BoundsSink> {
-        let fragments = self.last_keyed.get(input)?.clone();
-        Some(filters_to(&self.hub, fragments))
+        let tree = self.last_tree?;
+        let known = self.hub.borrow().trees.get(tree).is_some_and(|t| input < t.inputs.len());
+        known.then(|| tree_filters_to(&self.hub, (tree, input)))
     }
 
     /// Whether every node reads chained keyed stages (025 FR-043, protocol 9).
@@ -1407,8 +1488,6 @@ impl LeafFactory for Spread<'_> {
         let tree = {
             let mut hub = self.hub.borrow_mut();
             let (out, opened) = hub.open_cut(&opener, cut, &mut self.stages)?;
-            // A top-k over the cut sends its threshold to the leaf fragments of the cut's last stage (025 FR-052).
-            self.last_keyed = opened.inputs;
             hub.trees.push(StageTree {
                 cut: cut.clone(),
                 partitions: cut.partitions.clone(),
@@ -1416,9 +1495,13 @@ impl LeafFactory for Spread<'_> {
                 openings: 1,
                 delivered: false,
                 members: opened.members,
+                first: opened.order,
+                // A top-k over the cut sends its threshold to the leaf fragments of the cut's last stage (025 FR-052).
+                inputs: opened.inputs,
             });
             hub.trees.len() - 1
         };
+        self.last_tree = Some(tree);
         KEYED_STAGES.fetch_add(u64::try_from(cut.stages().len()).unwrap_or(1), Ordering::Relaxed);
         Ok(Box::new(Gathered {
             hub: Rc::clone(&self.hub),
@@ -1690,8 +1773,6 @@ pub struct SpreadRun {
     spill: SqlSpill,
     disk: Option<Box<dyn Disk>>,
     ended: bool,
-    /// The fragments and partitions it opened.
-    fragments: u32,
     /// With `Some`, it counts what its operators do ([`run_counted`]).
     counting: Option<Counting>,
 }
@@ -1785,6 +1866,7 @@ fn open_in(
         ends: BTreeMap::new(),
         filters: BTreeMap::new(),
         keyed_bounds: Vec::new(),
+        aliases: BTreeMap::new(),
     }));
     let mut spread = Spread {
         local: scans,
@@ -1794,7 +1876,7 @@ fn open_in(
         batch_rows: u32::try_from(env.batch_rows).unwrap_or(u32::MAX),
         stages: counted.then(SpreadStages::default),
         last_leaves: None,
-        last_keyed: Vec::new(),
+        last_tree: None,
     };
     let batch_rows = spread.batch_rows;
     let built = if counted {
@@ -1803,7 +1885,6 @@ fn open_in(
     } else {
         instantiate_spread(plan, &mut spread, batch_rows).map(|root| (root, None))
     };
-    let fragments = hub.borrow().next_fragment;
     let recorded = spread.stages.take();
     let opened = built.and_then(|(root, stats)| {
         // The statement's store opens here, in its engine thread, which may wait for the shard's executor.
@@ -1834,7 +1915,6 @@ fn open_in(
         spill: SqlSpill::new(temp),
         disk,
         ended: false,
-        fragments,
         counting: stats.zip(recorded).map(|(stats, stages)| Counting { stats, stages }),
     })
 }
@@ -1872,11 +1952,10 @@ impl SpreadRun {
     fn wait_for_ends(&mut self, control: &Control) {
         let until = Instant::now() + ENDS_WAIT;
         loop {
-            let ended = self.hub.borrow().ends.len();
-            if ended >= self.fragments as usize
-                || Instant::now() >= until
-                || control.check().is_err()
-            {
+            // Every fragment and partition it still follows ended: those of an abandoned opening of a keyed cut are
+            // followed no more and never send their end (FR-055).
+            let ended = !matches!(self.hub.borrow().coordination.verdict(), Verdict::Running);
+            if ended || Instant::now() >= until || control.check().is_err() {
                 return;
             }
             self.hub.borrow_mut().wait();
@@ -1888,7 +1967,9 @@ impl SpreadRun {
         let Some(counting) = &self.counting else { return AnalyzeCounters::default() };
         let hub = self.hub.borrow();
         let peak = u64::try_from(self.env.memory.peak()).unwrap_or(u64::MAX);
-        counters_of(&counting.stages, &counting.stats, &hub.ends, peak)
+        // A keyed cut opened again counts under its stages as the opening that finished counted.
+        let ends = ends_by_first_opening(&hub.ends, &hub.aliases);
+        counters_of(&counting.stages, &counting.stats, &ends, peak)
     }
 
     /// Drives the plan in this engine thread until its root gives a batch (`Some`) or ends (`None`), parking on the
@@ -1978,6 +2059,34 @@ mod tests {
         assert_eq!(moved_partitions(&partitions, &BTreeSet::new()), Some(partitions.to_vec()));
         let all = BTreeSet::from([NodeId(1), NodeId(2), NodeId(3)]);
         assert_eq!(moved_partitions(&partitions, &all), None, "no partition is left");
+    }
+
+    #[test]
+    fn explain_analyze_counts_a_reopened_cut_under_the_fragments_of_its_first_opening() {
+        // Fragments 3 and 4 were a cut's first opening, which `EXPLAIN ANALYZE` recorded; 9 and 10 the opening that
+        // finished. Fragment 1, of a leaf outside the cut, keeps its number.
+        let counted = |rows: u64| {
+            let mut counters = RemoteCounters::default();
+            counters.held(rows);
+            Some(counters)
+        };
+        let ends = BTreeMap::from([(1, counted(1)), (9, counted(9)), (10, None)]);
+        let aliases = BTreeMap::from([(9, 3), (10, 4)]);
+        let by_first = ends_by_first_opening(&ends, &aliases);
+        assert_eq!(by_first, BTreeMap::from([(1, counted(1)), (3, counted(9)), (4, None)]));
+    }
+
+    #[test]
+    fn the_leaves_of_a_cut_opened_again_replace_those_of_the_same_input_and_range_in_order() {
+        // Input 0 a leaf of three ranges, input 1 fed by another stage (no leaf), input 2 a leaf of two ranges.
+        let old = [10..13, 0..0, 20..22];
+        let new = [40..43, 0..0, 50..52];
+        assert_eq!(
+            replaced_fragments(&old, &new),
+            vec![(10, 40), (11, 41), (12, 42), (20, 50), (21, 51)],
+            "fragment k of each input by fragment k of the same input"
+        );
+        assert!(replaced_fragments(&old, &[]).is_empty(), "nothing opened again");
     }
 
     #[test]

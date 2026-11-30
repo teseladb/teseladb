@@ -565,9 +565,19 @@ pub fn parse_decimal(text: &str) -> Option<(i128, u8)> {
     Some((if negative { -unscaled } else { unscaled }, scale))
 }
 
+/// The last year a date or an instant the client writes may have: the last whole year whose microseconds since 1970
+/// fit 64 bits, so that a year a client typed far past it is refused, never wrapped into another instant.
+const MAX_YEAR: i64 = 294_246;
+
+/// The largest offset from UTC an instant may be written with, in hours (`±15:59`, as the protocol's tools take).
+const MAX_OFFSET_HOURS: i64 = 15;
+
 fn parse_date(text: &str) -> Option<i64> {
     let mut parts = text.splitn(3, '-');
     let year: i64 = parts.next()?.parse().ok()?;
+    if year > MAX_YEAR {
+        return None;
+    }
     let month: u32 = parts.next()?.parse().ok()?;
     let day: u32 = parts.next()?.get(..2)?.parse().ok()?;
     let max = match month {
@@ -614,13 +624,17 @@ pub fn parse_timestamp(text: &str, ctx: Context) -> Option<i64> {
                 body.split_once(':').unwrap_or((body.get(..2)?, body.get(2..).unwrap_or("")));
             let h: i64 = h.parse().ok()?;
             let m: i64 = if m.is_empty() { 0 } else { m.parse().ok()? };
+            if !(0..=MAX_OFFSET_HOURS).contains(&h) || !(0..=59).contains(&m) {
+                return None;
+            }
             sign * (h * 3600 + m * 60)
         }
     };
-    let local = days * MICROS_PER_DAY
-        + ((hours * 60 + minutes) * 60 + seconds) * 1_000_000
-        + micros_of_fraction;
-    Some(local - offset_seconds * 1_000_000)
+    // A text the client wrote may name an instant past what 64 bits of microseconds hold: refused, not wrapped.
+    let clock_micros = ((hours * 60 + minutes) * 60 + seconds) * 1_000_000 + micros_of_fraction;
+    days.checked_mul(MICROS_PER_DAY)?
+        .checked_add(clock_micros)?
+        .checked_sub(offset_seconds.checked_mul(1_000_000)?)
 }
 
 /// The value of a parameter of type `type_oid` sent in `format` (0 text, 1 binary). A parameter of unspecified

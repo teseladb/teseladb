@@ -489,10 +489,9 @@ fn plan_away(
 ) -> Result<(FragmentSpec, Node, SchemaRef, StatementEnv)> {
     let spec = FragmentSpec::decode(&piece.spec)?;
     let (functions, config, env) = statement_tools(&spec, rows)?;
-    backend.set_read_mark(read_mark_at(piece.mark));
-    // A range whose view applied the mark serves the piece on this thread; what it does not serve goes to the range's
-    // core through the node's scan (FR-023, FR-045).
-    backend.set_view_reads_at_mark(true);
+    // As where its fragment runs: at its mark, from the view that applied it, or from this node's replica for a
+    // statement whose read preference reads replicas (FR-023, FR-045, T074b).
+    PieceRead::of(piece.mark, &spec.statement).apply(&mut backend);
     if let Some((root, schema)) =
         statistics_piece(&mut backend, &spec, &piece.span, piece.mark, (&functions, &config))
     {
@@ -978,11 +977,7 @@ impl FragmentHost for NodeHost {
         }
         let mut backend = self.backend.fresh();
         // The mark the fragment reads at (`sql_fragments::read_mark`), not the frame's: the seam of T083 may move it.
-        backend.set_read_mark(read_mark_at(mark));
-        // A range whose view applied the mark serves the piece on this thread (025 FR-023).
-        backend.set_view_reads_at_mark(true);
-        // A statement with a read preference that reads replicas reads this node's replica (T074b).
-        backend.set_replica_reads_at_mark(spec.statement.replica);
+        PieceRead::of(mark, &spec.statement).apply(&mut backend);
         // The dynamic filters the fragment has now: one that came while an earlier piece was read tightens this one
         // (025 FR-052).
         let reader = piece_reader(backend, spec, piece, filters, self.batch_rows(spec))?;
@@ -1011,6 +1006,34 @@ fn read_mark_at(mark: Hlc) -> Option<teseladb_txn::causal::ReadMark> {
         learned: false,
         uncertain_to: None,
     })
+}
+
+/// How a piece of a fragment is read, wherever it is read: where its fragment runs ([`NodeHost::piece_plan`]) or away
+/// from it, on a reactor or a fold thread ([`plan_away`]). Both read it the same way, so a piece that leaves its
+/// fragment's core reads what it would have read there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PieceRead {
+    /// The statement's mark, exactly, without a window of uncertainty (FR-023); none when no mark was given.
+    mark: Option<teseladb_txn::causal::ReadMark>,
+    /// Whether a range whose view applied the mark serves the piece on the thread that reads it (025 FR-023, FR-045).
+    view: bool,
+    /// Of a statement whose read preference reads replicas (T074b): this node's replica, and whether the range's
+    /// leader may serve the mark when the replica cannot (never under `secondary`). `None`: the leaders.
+    replica: Option<bool>,
+}
+
+impl PieceRead {
+    /// How a piece of a fragment of `statement` is read at `mark`.
+    fn of(mark: Hlc, statement: &teseladb_sqlexec::fragment::StatementSpec) -> PieceRead {
+        PieceRead { mark: read_mark_at(mark), view: true, replica: statement.replica }
+    }
+
+    /// Sets `backend` to read so.
+    fn apply(self, backend: &mut ServerBackend) {
+        backend.set_read_mark(self.mark);
+        backend.set_view_reads_at_mark(self.view);
+        backend.set_replica_reads_at_mark(self.replica);
+    }
 }
 
 /// Reads the documents of one piece of a range through the node's scan, a batch of the statement's rows a step.
@@ -1098,5 +1121,37 @@ impl Operator for RangeReader {
 
     fn name(&self) -> &'static str {
         "RangeScan"
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use teseladb_sqlexec::fragment::StatementSpec;
+
+    use super::*;
+
+    #[test]
+    fn a_piece_read_away_from_its_fragment_reads_the_replica_its_statement_reads() {
+        let mark = Hlc { physical: 1_700_000_000_000, logical: 3 };
+        let exact =
+            Some(teseladb_txn::causal::ReadMark { at: mark, learned: false, uncertain_to: None });
+        // `secondary`: this node's replica, never the leader; `secondaryPreferred`: the leader when it cannot.
+        for replica in [Some(false), Some(true)] {
+            let statement = StatementSpec { replica, ..StatementSpec::default() };
+            assert_eq!(
+                PieceRead::of(mark, &statement),
+                PieceRead { mark: exact, view: true, replica },
+                "{replica:?}"
+            );
+        }
+        // On the leaders, from the views that applied the mark.
+        let read = PieceRead::of(mark, &StatementSpec::default());
+        assert_eq!(read, PieceRead { mark: exact, view: true, replica: None });
+        // Without a mark, each range is read as of its latest write.
+        assert_eq!(
+            PieceRead::of(Hlc { physical: 0, logical: 0 }, &StatementSpec::default()).mark,
+            None
+        );
     }
 }

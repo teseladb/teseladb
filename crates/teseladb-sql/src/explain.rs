@@ -103,7 +103,7 @@ pub fn explain_text_with(
     out.push_str("Physical plan:\n");
     for stage in &physical.stages {
         let _ = writeln!(out, "Stage {}: {}", stage.id, place(stage));
-        if let StageKind::Leaf { fragments, collection } = &stage.kind {
+        if let StageKind::Leaf { fragments, collection, .. } = &stage.kind {
             for range in fragments {
                 let _ = writeln!(
                     out,
@@ -112,8 +112,7 @@ pub fn explain_text_with(
                 );
             }
             let released = archived(collection.as_str());
-            if let Some((_, line)) = teseladb_sqlexec::statistics::leaf_statistics(&stage.operators)
-            {
+            if let Some((_, line)) = teseladb_sqlexec::statistics::stage_statistics(stage) {
                 let line = if released { EXPLAIN_ARCHIVE_STATISTICS_LINE } else { line };
                 let _ = writeln!(out, "  {line}");
             }
@@ -192,7 +191,7 @@ fn stage_document(
 ) -> Document {
     let mut doc = Document::new().with("stage", count(stage.id));
     match &stage.kind {
-        StageKind::Leaf { collection, fragments } => {
+        StageKind::Leaf { collection, fragments, .. } => {
             let fragments: Vec<Value> = fragments
                 .iter()
                 .map(|range| {
@@ -209,8 +208,7 @@ fn stage_document(
                 .with("collection", collection.as_str())
                 .with("fragments", fragments);
             let released = archived(collection.as_str());
-            if let Some((kind, _)) = teseladb_sqlexec::statistics::leaf_statistics(&stage.operators)
-            {
+            if let Some((kind, _)) = teseladb_sqlexec::statistics::stage_statistics(stage) {
                 doc = doc.with("statistics", if released { "archive" } else { kind });
             }
             if released {
@@ -289,7 +287,7 @@ fn inputs<'a>(physical: &'a StagedPlan, stage: &'a Stage) -> impl Iterator<Item 
 /// Where a stage runs, as the text says it.
 fn place(stage: &Stage) -> String {
     match &stage.kind {
-        StageKind::Leaf { collection, fragments } => {
+        StageKind::Leaf { collection, fragments, .. } => {
             format!("leaf {collection}, {} fragments", fragments.len())
         }
         StageKind::Partitioned { partitions } => {
