@@ -1552,7 +1552,16 @@ impl Backend for ServerBackend {
                         | RangeError::IntentConflict(_)
                         | RangeError::KeyLocked,
                     )) => self.write(op),
-                    Ok(Err(e)) => Err(from_range(&e, ctx)),
+                    Ok(Err(e)) => {
+                        let e = from_range(&e, ctx);
+                        // A part refused below a release cut counts as a single write's (025 FR-086).
+                        if crate::archive_metrics::is_frozen(&e)
+                            && let Some(first) = op.keys.first()
+                        {
+                            crate::archive_metrics::note_frozen_write(first);
+                        }
+                        Err(e)
+                    }
                     Ok(Ok(other)) => Err(CommandError::new(
                         INTERNAL_ERROR,
                         format!("unexpected answer {other:?}"),
