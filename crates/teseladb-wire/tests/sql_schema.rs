@@ -103,8 +103,10 @@ fn an_empty_schema_takes_the_declared_one_away() {
 #[test]
 fn a_bson_type_the_table_does_not_have_answers_bad_value() {
     let mut m = with_orders();
+    // `regex` is in the table, without a column (read through `_doc`, contracts/schema-catalog.md): a name
+    // that no BSON type has is outside it.
     let bad = json(
-        r#"{"sqlSetSchema":"orders","schema":{"version":1,"jsonSchema":{"bsonType":"object","properties":{"x":{"bsonType":"regex"}}}}}"#,
+        r#"{"sqlSetSchema":"orders","schema":{"version":1,"jsonSchema":{"bsonType":"object","properties":{"x":{"bsonType":"notABsonType"}}}}}"#,
     );
     assert_eq!(code(&m.run("shop", bad)), 2);
     assert_eq!(code(&m.run("shop", json(r#"{"sqlGetSchema":"nowhere"}"#))), 26);
