@@ -158,23 +158,87 @@ fn is_empty_table(factor: &TableFactor) -> bool {
     }
 }
 
-/// Whether the `FROM` of `select` has no rows: one of its tables, joined by an inner join or a comma, never has rows.
+/// Whether the `FROM` of `select` has no rows: one of its tables, joined by an inner join or a comma, never has rows,
+/// and no right or full join of the same item brings rows of another table without it.
 fn from_is_empty(from: &[TableWithJoins]) -> bool {
     from.iter().any(|item| {
-        is_empty_table(&item.relation)
-            || item.joins.iter().any(|join| {
-                matches!(
-                    join.join_operator,
-                    JoinOperator::Join(_) | JoinOperator::Inner(_) | JoinOperator::CrossJoin(_)
-                ) && is_empty_table(&join.relation)
-            })
+        let keeps_other_rows = item.joins.iter().any(|join| {
+            matches!(
+                join.join_operator,
+                JoinOperator::Right(_)
+                    | JoinOperator::RightOuter(_)
+                    | JoinOperator::FullOuter(_)
+                    | JoinOperator::RightSemi(_)
+                    | JoinOperator::RightAnti(_)
+                    | JoinOperator::OuterApply
+            )
+        });
+        !keeps_other_rows
+            && (is_empty_table(&item.relation)
+                || item.joins.iter().any(|join| {
+                    matches!(
+                        join.join_operator,
+                        JoinOperator::Join(_) | JoinOperator::Inner(_) | JoinOperator::CrossJoin(_)
+                    ) && is_empty_table(&join.relation)
+                }))
     })
 }
 
-/// Whether `query` is a single `SELECT` whose `FROM` has no rows.
+/// Whether `select` gives no rows because its `FROM` has none: without grouping, `HAVING` or an aggregate in its
+/// columns, which over no rows still give one row (`SELECT count(*) FROM empty` is `0`, not nothing).
+fn has_no_rows(select: &Select) -> bool {
+    from_is_empty(&select.from)
+        && select.having.is_none()
+        && matches!(&select.group_by,
+            GroupByExpr::Expressions(exprs, modifiers) if exprs.is_empty() && modifiers.is_empty())
+        && !select.projection.iter().any(|item| match item {
+            SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+                aggregates(expr)
+            }
+            _ => false,
+        })
+}
+
+/// Whether `expr` calls an aggregate outside its subqueries (theirs aggregate their own rows).
+fn aggregates(expr: &Expr) -> bool {
+    let mut outside = expr.clone();
+    let _ = visit_expressions_mut(&mut outside, |inner| {
+        match inner {
+            Expr::Subquery(_) | Expr::Exists { .. } => {
+                *inner = Expr::Value(SqlValue::Null.with_empty_span());
+            }
+            Expr::InSubquery { expr: needle, .. } => {
+                let needle = (**needle).clone();
+                *inner = needle;
+            }
+            _ => {}
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    let known = teseladb_sqlfn::aggregate::all_default_aggregate_functions();
+    visit_expressions(&outside, |inner| match inner {
+        Expr::Function(function)
+            if function.over.is_none()
+                && (function.filter.is_some()
+                    || !function.within_group.is_empty()
+                    || last_part(&function.name).is_some_and(|name| {
+                        known.iter().any(|aggregate| {
+                            aggregate.name() == name
+                                || aggregate.aliases().iter().any(|alias| *alias == name)
+                        })
+                    })) =>
+        {
+            ControlFlow::Break(())
+        }
+        _ => ControlFlow::Continue(()),
+    })
+    .is_break()
+}
+
+/// Whether `query` is a single `SELECT` that gives no rows because its `FROM` has none.
 fn reads_an_empty_table(query: &Query) -> bool {
     match query.body.as_ref() {
-        SetExpr::Select(select) => from_is_empty(&select.from),
+        SetExpr::Select(select) => has_no_rows(select),
         _ => false,
     }
 }
@@ -318,7 +382,7 @@ fn rewrite_body(body: &mut SetExpr) {
 /// A `SELECT` with its functions in `FROM` as derived tables and, when its `FROM` has no rows, its subqueries as
 /// NULL.
 fn rewrite_select(select: &mut Select) {
-    if from_is_empty(&select.from) {
+    if has_no_rows(select) {
         for item in &mut select.projection {
             let expr = match item {
                 SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => expr,
@@ -675,6 +739,27 @@ mod tests {
                 "SELECT p.polname, array(SELECT rolname FROM pg_roles WHERE oid = ANY(p.polroles)) FROM pg_catalog.pg_policy p"
             ),
             written("SELECT p.polname, CAST(NULL AS TEXT) FROM pg_catalog.pg_policy p")
+        );
+    }
+
+    #[test]
+    fn an_aggregate_or_an_outer_join_over_an_empty_catalogue_table_keeps_its_subqueries() {
+        // Over no rows, an aggregate still gives one row: `count(*)` is 0, not NULL.
+        let scalar = "SELECT a.k, (SELECT count(*) FROM pg_catalog.pg_inherits i WHERE i.inhrelid = a.k) FROM a";
+        assert_eq!(normalized(scalar), written(scalar));
+        let outer = "SELECT count(*), (SELECT max(x) FROM t) FROM pg_catalog.pg_policy p";
+        assert_eq!(normalized(outer), written(outer));
+        let filtered = "SELECT (SELECT max(v) FILTER (WHERE v > 0) FROM pg_catalog.pg_enum e) FROM a";
+        assert_eq!(normalized(filtered), written(filtered));
+        // A right or full join brings the rows of the other table.
+        let right = "SELECT (SELECT 1 FROM t WHERE t.k = a.k) FROM pg_catalog.pg_policy p RIGHT JOIN a ON p.k = a.k";
+        assert_eq!(normalized(right), written(right));
+        let full = "SELECT (SELECT 1 FROM t WHERE t.k = a.k) FROM pg_catalog.pg_policy p FULL JOIN a ON p.k = a.k";
+        assert_eq!(normalized(full), written(full));
+        // An aggregate inside the subquery does not make the outer statement give a row.
+        assert_eq!(
+            normalized("SELECT (SELECT count(*) FROM t) FROM pg_catalog.pg_policy p"),
+            written("SELECT CAST(NULL AS TEXT) FROM pg_catalog.pg_policy p")
         );
     }
 
