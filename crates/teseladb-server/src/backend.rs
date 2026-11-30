@@ -2899,6 +2899,12 @@ impl Backend for ServerBackend {
         if !outside || span.0 >= span.1 {
             return Ok(None);
         }
+        // A collection with released windows (025 FR-064): its column blocks hold the local copies of released
+        // documents and none of the files' rows, so its parts are read as documents, through the union of
+        // `scan_matching`.
+        if self.released_for(span.0)?.is_some() {
+            return Ok(None);
+        }
         let ask = (concern, at);
         let read = self.scan_pieces_outside(span, examine, ask, filter, Arc::clone(want));
         Ok(read.map(crate::sql::scan::part_of))

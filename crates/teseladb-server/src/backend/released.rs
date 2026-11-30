@@ -218,6 +218,48 @@ impl ServerBackend {
         self.read_mark.map(|m| m.at)
     }
 
+    /// The released entries of the collection whose documents hold `key`, for a SQL fragment that reads its files
+    /// beside its range (025 FR-064, T152-T154); `None` for a collection without them (one flag for any other).
+    ///
+    /// # Errors
+    ///
+    /// The collection's options do not read.
+    pub(crate) fn sql_released(&mut self, key: &[u8]) -> Result<Option<Released>, CommandError> {
+        self.released_for(key)
+    }
+
+    /// The mark a SQL fragment's read is at, which the released entries it takes are chosen by; `None` for the
+    /// latest.
+    pub(crate) fn sql_read_mark(&self) -> Option<Hlc> {
+        self.plain_mark()
+    }
+
+    /// The local side of a SQL fragment's read of `[start, end)` of a collection with the released entries
+    /// `released` (025 FR-064): at most `limit` local documents read, without those a file the read takes holds
+    /// (the same documents, frozen when their window was), each as it is stored (`teseladb_keys::stored`); with how
+    /// many were read and the key to go on from when the limit was met.
+    ///
+    /// # Errors
+    ///
+    /// As the backend's scan.
+    pub(crate) fn sql_local_side(
+        &mut self,
+        released: &Released,
+        (start, end, limit): (&[u8], &[u8], usize),
+        concern: ReadConcern,
+    ) -> Result<(Rows, usize, Option<Vec<u8>>), CommandError> {
+        let read = self.plain_mark();
+        let rows = self.scan_stored(start, end, limit.max(1), concern)?;
+        let examined = rows.len();
+        let next = match examined >= limit.max(1) {
+            true => rows.last().map(|(k, _)| [k.as_slice(), &[0]].concat()),
+            false => None,
+        };
+        let visible: Rows =
+            rows.into_iter().filter(|(k, doc)| !released.hides(k, doc, read)).collect();
+        Ok((visible, examined, next))
+    }
+
     /// [`archive_reads::scan`] of a command's read, its stored values.
     pub(super) fn released_scan(
         &mut self,

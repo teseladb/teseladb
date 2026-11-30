@@ -78,6 +78,24 @@ pub fn explain_text(
     physical: &StagedPlan,
     counters: Option<&AnalyzeCounters>,
 ) -> String {
+    explain_text_with(logical, physical, counters, &|_| false)
+}
+
+/// The line `EXPLAIN` gives a leaf stage over a collection with windows released to the cold tier (025 FR-064).
+pub const EXPLAIN_ARCHIVE_LINE: &str = "archive: each fragment reads its range, then the released files its mark takes for its keys (row groups pruned by statistics, keys and Bloom filters, pages by their index); a key written again locally is taken once, the local one";
+
+/// The line `EXPLAIN` gives, in place of the statistics of the ranges, a leaf stage over such a collection whose
+/// fragments may answer from statistics (025 T240).
+pub const EXPLAIN_ARCHIVE_STATISTICS_LINE: &str = "statistics: the row groups of the released files a fragment takes whole answer from their statistics; its range and the other row groups are read";
+
+/// [`explain_text`] where `archived` says which collections (`database.collection`) released windows to the cold
+/// tier: their leaf stages show what they read of the files.
+pub fn explain_text_with(
+    logical: &LogicalPlan,
+    physical: &StagedPlan,
+    counters: Option<&AnalyzeCounters>,
+    archived: &dyn Fn(&str) -> bool,
+) -> String {
     let mut out = String::from("Logical plan:\n");
     for line in logical.display_indent().to_string().lines() {
         let _ = writeln!(out, "  {line}");
@@ -85,7 +103,7 @@ pub fn explain_text(
     out.push_str("Physical plan:\n");
     for stage in &physical.stages {
         let _ = writeln!(out, "Stage {}: {}", stage.id, place(stage));
-        if let StageKind::Leaf { fragments, .. } = &stage.kind {
+        if let StageKind::Leaf { fragments, collection } = &stage.kind {
             for range in fragments {
                 let _ = writeln!(
                     out,
@@ -93,8 +111,13 @@ pub fn explain_text(
                     range.id, range.node, range.rows
                 );
             }
+            let released = archived(collection.as_str());
             if let Some((_, line)) = teseladb_sqlexec::statistics::stage_statistics(stage) {
+                let line = if released { EXPLAIN_ARCHIVE_STATISTICS_LINE } else { line };
                 let _ = writeln!(out, "  {line}");
+            }
+            if released {
+                let _ = writeln!(out, "  {EXPLAIN_ARCHIVE_LINE}");
             }
         }
         if let StageKind::Partitioned { partitions } = &stage.kind {
@@ -141,10 +164,21 @@ pub fn explain_document(
     physical: &StagedPlan,
     counters: Option<&AnalyzeCounters>,
 ) -> Document {
+    explain_document_with(logical, physical, counters, &|_| false)
+}
+
+/// [`explain_document`] where `archived` says which collections released windows to the cold tier: their leaf
+/// stages have `archive: true`, and their `statistics` are `archive` (025 FR-064, T240).
+pub fn explain_document_with(
+    logical: &LogicalPlan,
+    physical: &StagedPlan,
+    counters: Option<&AnalyzeCounters>,
+    archived: &dyn Fn(&str) -> bool,
+) -> Document {
     let stages: Vec<Value> = physical
         .stages
         .iter()
-        .map(|stage| Value::Document(stage_document(physical, stage, counters)))
+        .map(|stage| Value::Document(stage_document(physical, stage, counters, archived)))
         .collect();
     Document::new().with("logical", logical.display_indent().to_string()).with("stages", stages)
 }
@@ -153,6 +187,7 @@ fn stage_document(
     physical: &StagedPlan,
     stage: &Stage,
     counters: Option<&AnalyzeCounters>,
+    archived: &dyn Fn(&str) -> bool,
 ) -> Document {
     let mut doc = Document::new().with("stage", count(stage.id));
     match &stage.kind {
@@ -172,8 +207,12 @@ fn stage_document(
                 .with("runs", "leaf")
                 .with("collection", collection.as_str())
                 .with("fragments", fragments);
+            let released = archived(collection.as_str());
             if let Some((kind, _)) = teseladb_sqlexec::statistics::stage_statistics(stage) {
-                doc = doc.with("statistics", kind);
+                doc = doc.with("statistics", if released { "archive" } else { kind });
+            }
+            if released {
+                doc = doc.with("archive", true);
             }
         }
         StageKind::Partitioned { partitions } => {

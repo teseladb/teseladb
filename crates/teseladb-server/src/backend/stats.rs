@@ -50,6 +50,24 @@ impl ServerBackend {
         !self.released_number(collection) && !self.unresolved_over(span.0, span.1)
     }
 
+    /// Whether collection `collection` has windows released to the cold tier, whose files the SQL fragments of its
+    /// ranges read beside them (025 FR-064, T152-T154).
+    pub(crate) fn has_released(&mut self, collection: u32) -> bool {
+        self.released_number(collection)
+    }
+
+    /// Whether the row groups of the released files of collection `collection` may stand for their rows in a
+    /// statement over `span` (025 T240): the collection has released windows and no transaction of this node that
+    /// answered its commit has intents not resolved yet in a range of the span (whose writes the local side then
+    /// reads, and which may be over a released key).
+    pub(crate) fn archive_statistics_stand(
+        &mut self,
+        collection: u32,
+        span: (&[u8], &[u8]),
+    ) -> bool {
+        self.released_number(collection) && !self.unresolved_over(span.0, span.1)
+    }
+
     /// The live documents of collection `coll` (tenant and number) in `span` at `at`, from the view of the range of
     /// `span` this node leads, when it holds them exactly ([`ServerBackend::counts_stand_for_documents`] and
     /// [`teseladb_range::view::RangeView::count_at`]); `docs` is the span of the collection's document keys. `None`:

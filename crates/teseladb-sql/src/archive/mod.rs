@@ -18,6 +18,7 @@ pub mod file;
 pub mod job;
 mod prune;
 mod scan;
+pub mod union;
 
 use teseladb_keys::Hlc;
 use teseladb_meta::archive::{ArchiveRule, ArchiveState};
