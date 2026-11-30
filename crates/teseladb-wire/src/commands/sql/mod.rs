@@ -28,7 +28,7 @@ use teseladb_bson::{Decimal128, Document, Value};
 use teseladb_columns::array::{Array, AsArray, RecordBatch};
 use teseladb_columns::datatypes::{DataType, Schema, SchemaRef, TimeUnit};
 use teseladb_meta::catalog::Namespace;
-use teseladb_meta::sql_schema::SqlSchemaEntry;
+use teseladb_meta::sql_schema::{SqlSchemaEntry, SqlSchemaSource};
 use teseladb_sql::catalog::{StatementCatalog, TableName, schema_of};
 use teseladb_sql::explain::{
     AnalyzeCounters, explain_document, explain_text, local_counters, local_stages,
@@ -82,6 +82,8 @@ const DEFAULT_FIRST_BATCH: usize = 101;
 pub struct SqlTable {
     /// The table, as the statement names it with the session's database.
     pub name: TableName,
+    /// The identifier of its collection in the catalogue.
+    pub collection: u32,
     /// The schema the catalog keeps for it, if any.
     pub schema: Option<SqlSchemaEntry>,
     /// The documents the schema is sampled from when the catalog keeps none, as BSON: the first
@@ -297,8 +299,63 @@ fn parse_one(text: &str) -> Result<Analysed, CommandError> {
 /// The codes of `contracts/sql-command.md`.
 pub fn sql<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, CommandError> {
     let job = prepare(ctx)?;
-    let answer = ctx.backend.sql_run(job)?;
+    let sampled: Vec<(u32, u64, Option<u64>)> = job
+        .tables
+        .iter()
+        .filter_map(|t| {
+            let entry = t.schema.as_ref()?;
+            let record = entry.schema.as_ref()?;
+            matches!(record.source, SqlSchemaSource::Sampled).then_some((
+                t.collection,
+                entry.version,
+                record.sampled_at,
+            ))
+        })
+        .collect();
+    let answer = match ctx.backend.sql_run(job) {
+        // A column a sampled schema lacks may have come to the documents since the sample (FR-019): the schemas old
+        // enough are sampled again and the statement runs once more.
+        Err(e) if is_unknown_column(&e) && resample(ctx, &sampled)? => {
+            let job = prepare(ctx)?;
+            ctx.backend.sql_run(job)?
+        }
+        answer => answer?,
+    };
     reply(ctx, answer)
+}
+
+/// Samples again the schemas of `sampled` (collection, version, mark of its sample) whose sample is at least a minute
+/// old, each proposed once at its version (FR-019, contracts/schema-catalog.md); whether any was.
+fn resample<B: Backend + ?Sized>(
+    ctx: &mut Ctx<'_, B>,
+    sampled: &[(u32, u64, Option<u64>)],
+) -> Result<bool, CommandError> {
+    let now = ctx.backend.wall_ms();
+    let params = lock(ctx.shared).params.sql;
+    let n = usize::try_from(params.schema_sample_size).unwrap_or(usize::MAX);
+    let concern = args::read_concern(ctx.cmd, SQL)?;
+    let mut any = false;
+    let collections = ctx.backend.collections()?;
+    for &(id, version, at) in sampled {
+        if !teseladb_sql::catalog::should_resample(at, now, true) {
+            continue;
+        }
+        let Some((_, entry)) = collections.iter().find(|(_, e)| e.id == id) else { continue };
+        let documents = sample_of(ctx, entry, n, concern)?
+            .into_iter()
+            .map(Document::from_stored)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| {
+                CommandError::new(BAD_VALUE, format!("a stored document is not BSON: {e:?}"))
+            })?;
+        let schema =
+            teseladb_sql::schema::SqlSchema { sampled_at: Some(now), ..sample_schema(&documents) };
+        let record = teseladb_sql::catalog::record_of(&schema)
+            .map_err(|e| CommandError::new(BAD_VALUE, e.to_string()))?;
+        ctx.backend.propose_sql_schema(id, version, Some(record), schema_request(id, version))?;
+        any = true;
+    }
+    Ok(any)
 }
 
 /// `explain` of the `sql` command `inner` (FR-037): the plan of its statement as a document, and with `analyze`
@@ -507,7 +564,8 @@ fn table_of_statement<B: Backend + ?Sized>(
         let sample: Vec<Vec<u8>> =
             if kept { Vec::new() } else { documents.iter().take(sample).cloned().collect() };
         let schema = if kept { schema } else { record_schema(ctx, &entry, schema, &sample)? };
-        return Ok(SqlTable { name, schema, sample, data: TableData::Documents(documents) });
+        let data = TableData::Documents(documents);
+        return Ok(SqlTable { name, collection: entry.id, schema, sample, data });
     }
     let (start, end) = super::query::documents_of(&entry);
     let sample: Vec<Vec<u8>> = match kept {
@@ -526,7 +584,8 @@ fn table_of_statement<B: Backend + ?Sized>(
         snapshot.read_from(ctx.backend, &spans, concern)?;
     }
     let fields = ctx.backend.field_numbers(entry.id);
-    Ok(SqlTable { name, schema, sample, data: TableData::Spans { spans, fields } })
+    let data = TableData::Spans { spans, fields };
+    Ok(SqlTable { name, collection: entry.id, schema, sample, data })
 }
 
 /// The schema of a collection that has no record (FR-019): that of its validator's `$jsonSchema`, or a sample of its
@@ -1167,10 +1226,26 @@ pub fn command_error(error: &SqlError) -> CommandError {
         }
         _ => BAD_VALUE,
     };
+    let unknown_column = matches!(
+        error.find_root(),
+        SqlError::SchemaError(e, _)
+            if matches!(**e, teseladb_sqlplan::common::error::SchemaError::FieldNotFound { .. })
+    );
     let mut error = CommandError::new(code, text);
     if code == COMMAND_NOT_SUPPORTED {
         // A statement out of scope (FR-022): the SQLSTATE the port of the BI tools gives for it.
         error.extra.insert("sqlState", Value::from("0A000"));
+    } else if unknown_column {
+        // An unknown column (`contracts/sql-command.md`): the command may sample the schema again (FR-019).
+        error.extra.insert("sqlState", Value::from(UNKNOWN_COLUMN_SQLSTATE));
     }
     error
+}
+
+/// The SQLSTATE of a column the schema does not have.
+const UNKNOWN_COLUMN_SQLSTATE: &str = "42703";
+
+/// Whether `error` is that of a column the schema of a table does not have.
+fn is_unknown_column(error: &CommandError) -> bool {
+    error.extra.get("sqlState") == Some(&Value::from(UNKNOWN_COLUMN_SQLSTATE))
 }
