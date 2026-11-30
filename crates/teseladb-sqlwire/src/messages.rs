@@ -290,8 +290,13 @@ fn end(out: &mut [u8], at: usize) {
     out[at..at + 4].copy_from_slice(&len.to_be_bytes());
 }
 
+/// Writes `s` as a string of the protocol, which ends at its NUL: a NUL inside `s` would end it early and leave the
+/// rest to be read as the message's next field, so `s` is written up to its first NUL and the message stays whole.
+/// The node never means to send one (its variables refuse a value with a NUL, 025 FR-077).
 fn put_str(out: &mut Vec<u8>, s: &str) {
-    out.extend_from_slice(s.as_bytes());
+    let text = s.as_bytes();
+    let end = text.iter().position(|&b| b == 0).unwrap_or(text.len());
+    out.extend_from_slice(&text[..end]);
     out.push(0);
 }
 

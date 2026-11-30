@@ -3,7 +3,7 @@
 # protocol (its messages, the start of a connection with its SCRAM exchange, and a session's messages in any
 # order), Flight SQL, the format's reader and the node's reader of archived files (plain and sealed), the stream
 # of the exchange format, the receiver of an exchange, the fragment specifications and the SQL frames between
-# nodes; and, after them, the rewrites of the BI tools' syntax, the mapper of `?` placeholders, the start's
+# nodes; and, after them, the rewrites of the BI tools' syntax, the session's variables, the mapper of `?` placeholders, the start's
 # negotiation and ParameterStatus of the BI port, the table of failed attempts, the ALPN of direct TLS, the
 # credentials and tokens of Flight SQL, the archive's records and key ring in Group 0 (with `droppedAt`), the
 # restore's catalog and entry, the routes of the backup and the restore, and the counts key's three layouts.
@@ -37,6 +37,7 @@ targets=(
   "teseladb-sqlexec fragment_fuzz"
   "teseladb-io sql_frames_fuzz"
   "teseladb-sql syntax_fuzz"
+  "teseladb-sql vars_fuzz"
   "teseladb-sqlwire placeholders_fuzz"
   "teseladb-sqlwire negotiation_fuzz"
   "teseladb-auth throttle_fuzz"

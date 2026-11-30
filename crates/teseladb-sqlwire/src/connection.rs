@@ -553,8 +553,13 @@ impl Connection {
 
     /// Sends a `ParameterStatus` for each reported parameter the engine changed (a `SET application_name`, the
     /// start's `TimeZone` given to the session), before the statement's own answer, as the protocol does.
+    /// A change whose name or value holds a NUL is not announced: the protocol's strings end at it, so the client
+    /// would be told a value cut short (the node's variables refuse such a value at `SET`).
     pub(crate) fn report_changes(&mut self, engine: &mut dyn Engine) {
         for (name, value) in engine.reported_changes() {
+            if name.contains('\0') || value.contains('\0') {
+                continue;
+            }
             self.send(&Backend::ParameterStatus { name, value });
         }
     }

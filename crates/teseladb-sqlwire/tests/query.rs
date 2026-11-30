@@ -101,6 +101,27 @@ fn a_set_of_a_reported_parameter_is_announced_before_its_completion() {
     assert_eq!(answer[0], Backend::CommandComplete("SET".into()));
 }
 
+/// A NUL ends a string of the protocol: a reported change whose name or value holds one is never announced (the
+/// node's variables refuse such a value at `SET`; the connection does not trust its engine for it).
+#[test]
+fn a_reported_change_with_a_nul_character_is_never_announced() {
+    let mut h = ready();
+    h.engine.on_set = vec![
+        ("application_name".into(), "a\0b".into()),
+        ("Time\0Zone".into(), "UTC".into()),
+        ("DateStyle".into(), "ISO, YMD".into()),
+    ];
+    let answer = h.send(&[Frontend::Query("SET application_name = 'x'".into())]);
+    assert_eq!(
+        answer,
+        [
+            Backend::ParameterStatus { name: "DateStyle".into(), value: "ISO, YMD".into() },
+            Backend::CommandComplete("SET".into()),
+            Backend::ReadyForQuery(TxStatus::Idle),
+        ]
+    );
+}
+
 fn warning_code(message: &Backend) -> Option<&str> {
     match message {
         Backend::NoticeResponse(f) => f.iter().find(|(k, _)| *k == b'C').map(|(_, v)| v.as_str()),

@@ -50,6 +50,26 @@ fn set_and_show_the_time_zone_in_each_of_its_forms() {
     assert_eq!(session.vars().time_zone(), "+02:00", "a refused value changes nothing");
 }
 
+/// A NUL ends a string of the BI protocol: a variable that held one would be announced cut (`ParameterStatus`) or
+/// would cut the message. It is refused at `SET` and at the start, and the refusal does not echo it.
+#[test]
+fn a_value_or_a_name_with_a_nul_character_is_refused_and_changes_nothing() {
+    let mut vars = Vars::default();
+    vars.set("application_name", "tool").unwrap();
+    let refused = vars.set("application_name", "a\0b").unwrap_err().to_string();
+    assert!(refused.contains("invalid value for parameter \"application_name\""), "{refused}");
+    assert!(!refused.contains('\0') && refused.contains("a\\0b"), "{refused:?}");
+    assert_eq!(vars.get("application_name"), Some("tool"), "a refused value changes nothing");
+    let refused = vars.set("my\0name", "x").unwrap_err().to_string();
+    assert!(!refused.contains('\0') && refused.contains("my\\0name"), "{refused:?}");
+    assert_eq!(vars.get("my\0name"), None);
+    assert!(Vars::new([("application_name".to_owned(), "\0".to_owned())]).is_err());
+    // Through `SET` a value without NUL is still taken.
+    let mut session = fresh();
+    run(&mut session, "SET application_name = 'tool'").unwrap();
+    assert_eq!(show(&mut session, "application_name"), "tool");
+}
+
 /// The name column of `SHOW name`.
 fn shown_name(session: &mut Session, name: &str) -> String {
     let Ok(Answer::Rows(batch)) = run(session, &format!("SHOW {name}")) else {
