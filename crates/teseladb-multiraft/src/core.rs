@@ -1245,7 +1245,11 @@ impl<S: StateMachine> MultiRaftCore<S> {
     /// connections open is not.
     #[must_use]
     pub fn silent_peers(&self, now: Nanos) -> Vec<NodeId> {
-        self.heard.iter().filter(|(_, at)| **at + SILENT_AFTER <= now).map(|(node, _)| *node).collect()
+        self.heard
+            .iter()
+            .filter(|(_, at)| **at + SILENT_AFTER <= now)
+            .map(|(node, _)| *node)
+            .collect()
     }
 
     fn retry_reads(&mut self) {
