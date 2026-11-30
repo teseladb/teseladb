@@ -303,6 +303,9 @@ pub struct Lsm {
     /// their snapshots and their local key of counts gained after 0.2.2 (025 FR-056). The LSM
     /// only holds the flag for the ranges, which share it ([`Lsm::set_newer_range_state`]).
     newer_range_state: bool,
+    /// Every node of the cluster reads the exact counts at the end of the snapshots of the ranges
+    /// on this core (007 FR-039, range format 7; [`Lsm::set_snapshot_counts`]).
+    snapshot_counts: bool,
     /// A compaction of everything was asked to write again the files with pieces the versions
     /// no longer allow ([`Lsm::set_column_pieces_by_versions`]).
     pieces_cleanup_asked: bool,
@@ -410,6 +413,7 @@ impl Lsm {
             // A core alone, or a test, runs one binary: the node sets it from the cluster's
             // versions before it opens any range.
             newer_range_state: true,
+            snapshot_counts: true,
             pieces_cleanup_asked: false,
         };
         lsm.refresh_gc();
@@ -516,6 +520,21 @@ impl Lsm {
     #[must_use]
     pub fn newer_range_state(&self) -> bool {
         self.newer_range_state
+    }
+
+    /// Whether every node of the cluster reads the exact counts at the end of a range snapshot
+    /// (007 FR-039, range format 7): a node of an earlier binary refuses a snapshot with bytes past
+    /// what it knows. The node sets it from the cluster's versions with
+    /// [`Lsm::set_newer_range_state`], before it opens the core's ranges.
+    pub fn set_snapshot_counts(&mut self, on: bool) {
+        self.snapshot_counts = on;
+    }
+
+    /// Whether the snapshots of the ranges on this core carry their exact counts
+    /// ([`Lsm::set_snapshot_counts`]).
+    #[must_use]
+    pub fn snapshot_counts(&self) -> bool {
+        self.snapshot_counts
     }
 
     /// The column pieces the flushes and compactions write now.

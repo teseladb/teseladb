@@ -1106,6 +1106,15 @@ impl RangeSm {
         self.lsm.try_borrow().is_ok_and(|l| l.newer_range_state())
     }
 
+    /// Whether a snapshot of the range carries its exact counts (007 FR-039): once every node
+    /// reads range format 7 ([`Lsm::set_snapshot_counts`]), which implies the newer state the
+    /// cold tier's section before them needs (format 6). A node of an earlier binary refuses
+    /// bytes past what it knows; a replica that restores a snapshot without them estimates its
+    /// counts and its leader recounts them. While the LSM is borrowed elsewhere, not.
+    fn snapshot_counts(&self) -> bool {
+        self.lsm.try_borrow().is_ok_and(|l| l.newer_range_state() && l.snapshot_counts())
+    }
+
     /// The live documents of each collection when they are exact and no intent of a transaction
     /// lies on a document of the range (007 FR-039); `None` otherwise: an intent not resolved
     /// yet may hold a commit a read at its mark finds and the counts lack.
@@ -1719,11 +1728,12 @@ impl StateMachine for RangeSm {
         crate::fence::put(&mut e, &self.fences);
         e.u32(self.next_local);
         // Only a range with cuts writes them, or with exact counts after them: its snapshot is the
-        // same as before otherwise. The counts travel only once every node reads them (025
-        // FR-056): a node of 0.2.2 ends its read at `next_local` and refuses any byte after it,
-        // so a snapshot this replica's leader sends it during an upgrade is the one it reads; it
-        // recounts. Cuts exist only once every node reads the cold tier's commands.
-        let counts = self.counts.exact() && self.newer_state();
+        // same as before otherwise. The cold tier's section needs range format 6 on every node and
+        // the counts after it format 7 (025 FR-056, 007 FR-039): a node of 0.2.2 ends its read at
+        // `next_local` and one of format 6 after the cold tier's section, each refusing any byte
+        // after it, so a snapshot this replica's leader sends it during an upgrade is the one it
+        // reads; it recounts. Cuts exist only once every node reads the cold tier's commands.
+        let counts = self.counts.exact() && self.snapshot_counts();
         if !self.archive.is_empty() || counts {
             self.archive.put(&mut e);
         }

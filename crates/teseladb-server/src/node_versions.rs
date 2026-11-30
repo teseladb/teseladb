@@ -176,6 +176,19 @@ pub fn sized_counts(sm: &Group0Sm) -> bool {
         .all(|v| version_of(v, RANGE) >= teseladb_range::command::FORMAT_SIZED)
 }
 
+/// Whether every node that is not removed reads the range snapshots that carry their exact counts
+/// with the intents not resolved yet (007 FR-039): a node of an earlier binary refuses a snapshot
+/// with bytes past what it knows. A node that recorded nothing yet runs this binary. The cold
+/// tier's section that comes before the counts needs format 6 ([`newer_range_state`]); the counts
+/// need 7, which implies it.
+pub fn snapshot_counts(sm: &Group0Sm) -> bool {
+    sm.nodes
+        .values()
+        .filter(|n| n.state != NodeState::Removed)
+        .filter_map(|n| sm.settings.get(&key(n.id)))
+        .all(|v| version_of(v, RANGE) >= teseladb_range::command::FORMAT_SNAPSHOT_COUNTS)
+}
+
 /// The pieces of the column blocks whose measure let them in (025 FR-059): a node writes no other,
 /// whatever its cluster reads. None until the measurement campaign lets one in, which changes this
 /// set; a measurement run pins its own pieces with [`teseladb_lsm::COLUMN_PIECES_ENV`].
@@ -435,6 +448,29 @@ mod tests {
         sm.settings.insert(key(NodeId(2)), no_bounds.to_bytes().unwrap());
         assert_eq!(column_pieces_with(&sm, bounds), Pieces::NONE);
         assert_eq!(column_pieces_with(&sm, Pieces::READ), Pieces::ALL);
+    }
+
+    #[test]
+    fn snapshots_carry_the_counts_only_once_every_node_reads_them() {
+        use NodeState::{Active, Removed};
+        let mut sm = with_nodes(&[(1, Active, None), (2, Active, None)]);
+        assert!(snapshot_counts(&sm), "nodes that recorded nothing run this binary");
+        sm.settings.insert(key(NodeId(1)), ours());
+        sm.settings.insert(key(NodeId(2)), ours());
+        assert!(snapshot_counts(&sm));
+        // A node of the format before (the cold tier's): it refuses a snapshot with the section.
+        let format_6 = Document::new()
+            .with(FCV, "9.0")
+            .with(RANGE, i64::from(teseladb_range::command::FORMAT_ARCHIVE))
+            .to_bytes()
+            .unwrap();
+        sm.settings.insert(key(NodeId(2)), format_6.clone());
+        assert!(!snapshot_counts(&sm));
+        assert!(sized_counts(&sm), "it reads everything else");
+        let mut sm = with_nodes(&[(1, Active, None), (2, Removed, None)]);
+        sm.settings.insert(key(NodeId(1)), ours());
+        sm.settings.insert(key(NodeId(2)), format_6);
+        assert!(snapshot_counts(&sm), "a removed node does not count");
     }
 
     #[test]
