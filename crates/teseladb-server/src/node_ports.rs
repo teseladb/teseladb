@@ -26,6 +26,84 @@ pub const ADMIN: &str = "administration port";
 /// The HTTP port of the REST API (019).
 pub const HTTP: &str = "HTTP port";
 
+/// The port of the BI tools (025 FR-070).
+pub const SQL: &str = crate::sql::listener::PORT_NAME;
+
+/// The running port of the BI tools.
+#[derive(Debug)]
+pub struct SqlListener(crate::sql::listener::SqlPort);
+
+impl SqlListener {
+    /// The addresses it listens on.
+    #[must_use]
+    pub fn addrs(&self) -> &[SocketAddr] {
+        self.0.addrs()
+    }
+
+    /// Stops it and waits for its connections.
+    pub fn stop(self) {
+        let port = self.0;
+        let _ = crate::shard_client::block_on(move || port.stop());
+        let _ = crate::shard_client::block_on(|| crate::engine_jobs::drain(STOP_DRAIN));
+    }
+}
+
+/// How long a stop of a port of the SQL waits for the statements still running.
+const STOP_DRAIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Starts the port of the BI tools of `cfg` with `service` (025 FR-070).
+///
+/// # Errors
+///
+/// When an address does not listen, or outside Linux.
+pub fn start_sql(
+    cfg: crate::sql::listener::SqlPortConfig,
+    service: Arc<crate::sql::listener::SqlService>,
+) -> io::Result<SqlListener> {
+    let port =
+        crate::shard_client::block_on(move || crate::sql::listener::SqlPort::start(cfg, service))?;
+    Ok(SqlListener(port))
+}
+
+/// The running port of Flight SQL (025 FR-076).
+#[derive(Debug)]
+pub struct FlightListener(crate::sql::flight::FlightPort);
+
+impl FlightListener {
+    /// The addresses it listens on.
+    #[must_use]
+    pub fn addrs(&self) -> &[SocketAddr] {
+        self.0.addrs()
+    }
+
+    /// Stops it and waits for its calls.
+    pub fn stop(self) {
+        let port = self.0;
+        let _ = crate::shard_client::block_on(move || port.stop());
+        let _ = crate::shard_client::block_on(|| crate::engine_jobs::drain(STOP_DRAIN));
+    }
+}
+
+/// Starts the port of Flight SQL of `cfg` with `node` (025 FR-076); its TLS is rotated with the node's certificates,
+/// `certs`, as the HTTP port's.
+///
+/// # Errors
+///
+/// When an address does not listen, or outside Linux.
+pub fn start_flight(
+    cfg: crate::sql::flight::FlightPortConfig,
+    node: Arc<crate::sql::flight::FlightNode>,
+    certs: Option<&crate::certs::Certificates>,
+) -> io::Result<FlightListener> {
+    let port_tls = cfg.tls.clone();
+    let port =
+        crate::shard_client::block_on(move || crate::sql::flight::FlightPort::start(cfg, node))?;
+    if let (Some(certs), Some(p)) = (certs, port_tls) {
+        certs.add_shard_port(port.tls().clone(), p);
+    }
+    Ok(FlightListener(port))
+}
+
 /// The error of `port` that could not be opened at `addr`: it keeps the kind of `e` and names
 /// the port and its address, so whoever runs the node knows which one another process holds (as
 /// the reference server names the address it could not listen on).

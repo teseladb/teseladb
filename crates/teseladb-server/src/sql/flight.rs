@@ -1,0 +1,768 @@
+//! The port of Flight SQL (025 FR-076, FR-078, FR-079): `--flight-port` (27310) on the addresses of `--sql-bind`,
+//! gRPC over the HTTP/2 of `teseladb-http` with the node's TLS (ALPN `h2`), or HTTP/2 by prior knowledge with
+//! `--insecure`. Its service is `teseladb-sqlwire`'s state machine ([`teseladb_sqlwire::flight::service`]); its
+//! statements run as the `sql` command of the drivers' port with the call's user ([`super::ports`]).
+//!
+//! Each call carries its credential as a request of the HTTP port does (019 FR-015): an API key or an OIDC token in
+//! `authorization`, or the client's certificate; nothing else (`Handshake` answers `UNIMPLEMENTED`). A user of a
+//! tenant with `httpEnabled` off gets `UNAUTHENTICATED`. The connection counts among the clients' port's
+//! (`net.maxIncomingConnections`) and, from its first call that signs in, among its tenant's (`maxConnections`).
+//!
+//! A connection is a task of the shard that accepted it: its reader feeds HTTP/2 and starts each call as a task, its
+//! writer sends what HTTP/2 has to send. A call's work runs in an engine thread of the shard ([`crate::engine_jobs`]);
+//! the calls of a connection take its service (its prepared statements) one at a time, and a `DoGet` then sends its
+//! messages as the statement's batches come, each read in an engine thread. `grpc-timeout` is the statement's
+//! `maxTimeMS`; a stream the client resets stops and its cursor is killed.
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use teseladb::engine::core::condition_variable::ConditionVariable;
+use teseladb::engine::core::coroutine::make_coroutine;
+use teseladb::engine::core::future::{
+    ExceptionPtr, Future, make_exception_future, make_ready_future,
+};
+use teseladb::engine::core::iostream::DataSink;
+use teseladb::engine::core::reactor::internal_misc::run_in_background;
+use teseladb::engine::net::api::ConnectedSocketInputStreamConfig;
+use teseladb_auth::audit_param::Transport;
+use teseladb_bson::{Document, Value};
+use teseladb_columns::array::RecordBatch;
+use teseladb_columns::schema::{Schema, SchemaRef};
+use teseladb_http::grpc::{self, Code, Status};
+use teseladb_http::http1::Request;
+use teseladb_http::http2::Protocol;
+use teseladb_http::server::{Conn, Incoming, Settings};
+use teseladb_rest::api::Executor;
+use teseladb_sqlwire::flight::service::{
+    Answer, Batches, FlightEngine, FlightService, FlightStream, InfoValue, TableEntry,
+};
+
+use super::ports::{
+    self, Column, Cursor, Failure, NO_DATABASE, Started, arrow_batch, arrow_schema, describe_text,
+    is_query,
+};
+use crate::backend::{NodeHandle, ServerBackend};
+use crate::client_listener::NodeState;
+use crate::http_listener::Caller;
+use crate::rest_executor::{
+    Credential, NodeExecutor, Surface, authenticate, tenant_switch, touch_later,
+};
+use crate::shard_port::{Link, Port, PortConfig, packet};
+use crate::shard_tls::{Policy, ShardTls};
+use crate::tls_port::TlsPort;
+
+/// The default `--flight-port`.
+pub const DEFAULT_FLIGHT_PORT: u16 = 27_310;
+/// The name of the port in its errors.
+pub const PORT_NAME: &str = "Flight SQL port";
+/// The service of Flight.
+pub const SERVICE: &str = "arrow.flight.protocol.FlightService";
+/// The metadata of a call that names the database of the names without one.
+pub const DATABASE_HEADER: &str = "database";
+/// The node's one catalog, as Flight SQL lists it.
+pub const CATALOG: &str = "teseladb";
+/// The protocols the port offers by ALPN.
+const ALPN_H2: &[u8] = b"h2";
+/// How long a connection may take to send its first bytes and end its TLS handshake.
+const HANDSHAKE: Duration = Duration::from_secs(10);
+/// Most connections open at once on the port before `--maxConns` counts them.
+const MAX_CONNECTIONS: usize = 10_000;
+/// The identifiers of Flight SQL's own information.
+const INFO_SERVER_NAME: u32 = 0;
+const INFO_SERVER_VERSION: u32 = 1;
+const INFO_READ_ONLY: u32 = 3;
+/// What the reader asks of the socket at a time.
+const INPUT: ConnectedSocketInputStreamConfig = ConnectedSocketInputStreamConfig {
+    buffer_size: 16 << 10,
+    min_buffer_size: 512,
+    max_buffer_size: 128 << 10,
+};
+/// The output stream's buffer: unused, the sink is detached before any write.
+const OUTPUT: usize = 8 << 10;
+
+/// What the port of Flight SQL needs.
+#[derive(Clone, Debug)]
+pub struct FlightPortConfig {
+    /// Addresses to listen on (`--sql-bind` with `--flight-port`).
+    pub addrs: Vec<SocketAddr>,
+    /// TLS, with HTTP/2 by ALPN; `None` with `--insecure`.
+    pub tls: Option<TlsPort>,
+    /// The settings of each HTTP/2 connection.
+    pub settings: Settings,
+}
+
+/// What every connection of the port shares: the node and its credentials.
+pub struct FlightNode {
+    handle: NodeHandle,
+    state: Arc<dyn NodeState>,
+    /// Calls need a credential (a node started without `--insecure`).
+    auth: bool,
+    oidc: Option<Arc<crate::oidc_client::Oidc>>,
+    mechanisms: Vec<teseladb_auth::sasl::SaslMechanism>,
+    /// The open connections of the clients' port, which this port's count in.
+    open: Arc<AtomicUsize>,
+    /// `--maxConns`.
+    max: usize,
+}
+
+impl FlightNode {
+    /// The node of `handle`; `auth` asks each call for a credential, which the OIDC providers `oidc` and the
+    /// mechanisms `mechanisms` take as on the HTTP port; its connections count in `open` up to `max`.
+    #[must_use]
+    pub fn new(
+        handle: NodeHandle,
+        state: Arc<dyn NodeState>,
+        auth: bool,
+        (oidc, mechanisms): (
+            Option<Arc<crate::oidc_client::Oidc>>,
+            Vec<teseladb_auth::sasl::SaslMechanism>,
+        ),
+        (open, max): (Arc<AtomicUsize>, usize),
+    ) -> FlightNode {
+        FlightNode { handle, state, auth, oidc, mechanisms, open, max }
+    }
+
+    fn executor(&self) -> NodeExecutor {
+        let seed = random_seed();
+        let backend = ServerBackend::new(self.handle.clone(), seed).with_oidc(self.oidc.clone());
+        let mut exec = NodeExecutor::new(&self.handle, backend, self.state.clone());
+        exec.auth_state().mechanisms.clone_from(&self.mechanisms);
+        exec
+    }
+}
+
+fn random_seed() -> u64 {
+    let mut b = [0u8; 8];
+    let _filled = teseladb_sys::fill_random(&mut b);
+    let clock = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+    u64::from_le_bytes(b) ^ clock
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// The port running on every shard.
+#[derive(Clone, Debug)]
+pub struct FlightPort {
+    port: Port,
+    tls: ShardTls,
+}
+
+impl FlightPort {
+    /// Listens on the addresses of `cfg` on every shard and serves the calls with `node`. Runs on shard 0.
+    ///
+    /// # Errors
+    ///
+    /// A failed future when an address does not listen.
+    pub fn start(cfg: FlightPortConfig, node: Arc<FlightNode>) -> Future<FlightPort> {
+        let tls = match &cfg.tls {
+            Some(port) => ShardTls::new(port, Some(vec![ALPN_H2.to_vec()]), Policy::ByMode),
+            None => ShardTls::plain(),
+        };
+        let settings = cfg.settings;
+        let make: crate::shard_port::MakeHandler = Arc::new(move || {
+            let node = node.clone();
+            let h: crate::shard_port::Handler =
+                Rc::new(move |link: Link| serve(link, node.clone(), settings));
+            h
+        });
+        let port_cfg = PortConfig {
+            name: PORT_NAME,
+            addrs: cfg.addrs,
+            tls: tls.clone(),
+            handshake: HANDSHAKE,
+            max_connections: MAX_CONNECTIONS,
+        };
+        Port::start(port_cfg, make)
+            .then(move |port| -> Result<FlightPort, ExceptionPtr> { Ok(FlightPort { port, tls }) })
+    }
+
+    /// The addresses it listens on.
+    #[must_use]
+    pub fn addrs(&self) -> &[SocketAddr] {
+        self.port.addrs()
+    }
+
+    /// Its TLS on the shards, which a rotation publishes to.
+    #[must_use]
+    pub fn tls(&self) -> &ShardTls {
+        &self.tls
+    }
+
+    /// Stops listening and closes the open connections; resolves once they ended.
+    pub fn stop(&self) -> Future<()> {
+        self.port.stop()
+    }
+}
+
+/// The open connections of the port on the node now, and those it took since it started.
+static OPEN: AtomicUsize = AtomicUsize::new(0);
+static TAKEN: AtomicUsize = AtomicUsize::new(0);
+
+/// The lines of `/metrics` of the port's connections (FR-086).
+pub fn metrics(out: &mut String) {
+    use std::fmt::Write;
+    let (open, taken) = (OPEN.load(Ordering::Relaxed), TAKEN.load(Ordering::Relaxed));
+    let _ = writeln!(out, "teseladb_sql_connections{{port=\"flight\"}} {open}");
+    let _ = writeln!(out, "teseladb_sql_connections_total{{port=\"flight\"}} {taken}");
+}
+
+/// A connection counted among the open ones while it lives.
+struct Counted(Arc<AtomicUsize>);
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+        OPEN.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// One connection's state, shared by its tasks and its calls.
+struct Ctx {
+    node: Arc<FlightNode>,
+    caller: Caller,
+    link: Link,
+    conn: RefCell<Conn>,
+    /// Its prepared statements.
+    service: RefCell<FlightService>,
+    /// A call holds the service.
+    busy: Cell<bool>,
+    /// Wakes a call waiting for the service.
+    free: Pin<Rc<ConditionVariable>>,
+    /// The cancellation of each call running, by stream.
+    cancels: RefCell<BTreeMap<u32, Arc<AtomicBool>>>,
+    /// The tenant the connection counts for, once a call signed in.
+    counted: Cell<Option<u32>>,
+    /// A call signed in and was counted (or did not need to be).
+    signed: Cell<bool>,
+    ended: Cell<bool>,
+    dirty: Cell<bool>,
+    write: Pin<Rc<ConditionVariable>>,
+}
+
+impl Ctx {
+    fn kick(&self) {
+        self.dirty.set(true);
+        self.write.signal();
+    }
+
+    fn end(&self) {
+        if self.ended.replace(true) {
+            return;
+        }
+        for (_, c) in std::mem::take(&mut *self.cancels.borrow_mut()) {
+            c.store(true, Ordering::Relaxed);
+        }
+        self.write.signal();
+        self.free.broadcast();
+        let mut s = self.link.socket.borrow_mut();
+        s.shutdown_input();
+        s.shutdown_output();
+    }
+
+    /// Starts the answer of call `id`: status 200 and the media type of gRPC.
+    fn head(&self, id: u32) {
+        if self.ended.get() {
+            return;
+        }
+        self.conn.borrow_mut().start_stream(id, 200, &grpc::response_headers());
+        self.kick();
+    }
+
+    /// Sends message `payload` of call `id` with its prefix.
+    fn message(&self, id: u32, payload: &[u8]) {
+        if self.ended.get() {
+            return;
+        }
+        let mut framed = Vec::with_capacity(grpc::PREFIX + payload.len());
+        grpc::write_message(payload, &mut framed);
+        let mut c = self.conn.borrow_mut();
+        c.touch(now_ms());
+        c.stream(id, &framed);
+        drop(c);
+        self.kick();
+    }
+
+    /// Ends call `id` with `status`.
+    fn finish(&self, id: u32, status: &Status) {
+        self.cancels.borrow_mut().remove(&id);
+        if self.ended.get() {
+            return;
+        }
+        self.conn.borrow_mut().end_stream_with_trailers(id, &status.trailers());
+        self.kick();
+    }
+}
+
+/// One connection.
+fn serve(link: Link, node: Arc<FlightNode>, settings: Settings) -> Future<()> {
+    // Past `--maxConns` (with the clients' port's) a connection closes at once, as there.
+    if node.state.closed() || node.open.load(Ordering::Acquire) >= node.max {
+        let mut s = link.socket.borrow_mut();
+        s.shutdown_input();
+        s.shutdown_output();
+        return make_ready_future(());
+    }
+    node.open.fetch_add(1, Ordering::AcqRel);
+    OPEN.fetch_add(1, Ordering::Relaxed);
+    TAKEN.fetch_add(1, Ordering::Relaxed);
+    let counted = Counted(node.open.clone());
+    // gRPC is HTTP/2: by ALPN over TLS, by prior knowledge in clear.
+    let protocol = link.tls.as_ref().map(|_| Protocol::Http2);
+    let caller = Caller {
+        peer: link.peer,
+        certificates: link.tls.as_ref().map(|t| t.peer_certificates()).unwrap_or_default(),
+        tls: link.tls.is_some(),
+    };
+    let streams = {
+        let mut s = link.socket.borrow_mut();
+        s.input(INPUT).detach().and_then(|i| Ok((i, s.output(OUTPUT).detach()?)))
+    };
+    let (mut input, output) = match streams {
+        Ok(s) => s,
+        Err(e) => return make_exception_future(e),
+    };
+    let ctx = Rc::new(Ctx {
+        node,
+        caller,
+        link,
+        conn: RefCell::new(Conn::new(protocol, settings, now_ms())),
+        service: RefCell::new(FlightService::default()),
+        busy: Cell::new(false),
+        free: Rc::pin(ConditionVariable::new()),
+        cancels: RefCell::new(BTreeMap::new()),
+        counted: Cell::new(None),
+        signed: Cell::new(false),
+        ended: Cell::new(false),
+        dirty: Cell::new(true),
+        write: Rc::pin(ConditionVariable::new()),
+    });
+    let writer = writer(ctx.clone(), output);
+    make_coroutine(async move {
+        let _counted = counted;
+        while !ctx.ended.get() {
+            let bytes = match input.get().await {
+                Ok(b) if !b.empty() => b,
+                _ => break,
+            };
+            let incoming = ctx.conn.borrow_mut().feed(bytes.as_slice(), now_ms());
+            for i in incoming {
+                start(&ctx, i);
+            }
+            ctx.kick();
+        }
+        ctx.end();
+        let _ = writer.await;
+        if let Some(tenant) = ctx.counted.get() {
+            ctx.node.handle.routes.limiter().disconnect(tenant);
+        }
+        Ok(())
+    })
+}
+
+/// Sends what HTTP/2 has to send until the connection ends.
+fn writer(ctx: Rc<Ctx>, mut sink: DataSink) -> Future<()> {
+    make_coroutine(async move {
+        loop {
+            if !ctx.dirty.get() && !ctx.ended.get() {
+                let _ = ctx.write.as_ref().wait().await;
+            }
+            if ctx.ended.get() {
+                break;
+            }
+            ctx.dirty.set(false);
+            let out = ctx.conn.borrow_mut().take_output();
+            if !out.is_empty() && sink.put(packet(out)).await.is_err() {
+                ctx.end();
+                break;
+            }
+            if ctx.conn.borrow().is_closed() && ctx.cancels.borrow().is_empty() && !ctx.dirty.get()
+            {
+                ctx.end();
+                break;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Starts what `incoming` asks for: a call as a task of the shard, or the cancellation of one.
+fn start(ctx: &Rc<Ctx>, incoming: Incoming) {
+    match incoming {
+        Incoming::Cancelled { id } => {
+            if let Some(c) = ctx.cancels.borrow_mut().remove(&id) {
+                c.store(true, Ordering::Relaxed);
+            }
+        }
+        Incoming::Request { id, request } => {
+            let cancel = Arc::new(AtomicBool::new(false));
+            ctx.cancels.borrow_mut().insert(id, cancel.clone());
+            run_in_background(call(ctx.clone(), id, request, cancel));
+        }
+    }
+}
+
+/// What a call answered, from its engine thread.
+enum Answered {
+    /// Its messages, then `OK`.
+    Messages(Vec<Vec<u8>>),
+    /// A stream of `FlightData`, read message by message.
+    Stream(Rc<RefCell<Option<Streaming>>>),
+    /// Its status.
+    Failed(Status),
+}
+
+/// A stream of a `DoGet` and the engine whose executor its batches read with.
+struct Streaming {
+    stream: FlightStream,
+    _engine: NodeFlight,
+}
+
+/// One call: its answer, whole or as a stream, delivered to the connection.
+fn call(ctx: Rc<Ctx>, id: u32, request: Request, cancel: Arc<AtomicBool>) -> Future<()> {
+    make_coroutine(async move {
+        // The calls of a connection take its prepared statements one at a time.
+        while ctx.busy.get() && !ctx.ended.get() {
+            let _ = ctx.free.as_ref().wait().await;
+        }
+        if ctx.ended.get() {
+            return Ok(());
+        }
+        ctx.busy.set(true);
+        let c = ctx.clone();
+        let answered = crate::engine_jobs::run(move || answer(&c, &request)).await;
+        ctx.busy.set(false);
+        ctx.free.signal();
+        let answered = match answered {
+            Ok(a) => a,
+            Err(_) => Answered::Failed(Status::new(Code::Internal, "the call failed")),
+        };
+        ctx.head(id);
+        match answered {
+            Answered::Failed(status) => ctx.finish(id, &status),
+            Answered::Messages(messages) => {
+                for m in &messages {
+                    ctx.message(id, m);
+                }
+                ctx.finish(id, &Status::ok());
+            }
+            Answered::Stream(slot) => {
+                let status = loop {
+                    if cancel.load(Ordering::Relaxed) || ctx.ended.get() {
+                        break Status::new(Code::Cancelled, "the client cancelled the call");
+                    }
+                    let s = slot.clone();
+                    let next = crate::engine_jobs::run(move || {
+                        s.borrow_mut().as_mut().and_then(|s| s.stream.next_message())
+                    })
+                    .await;
+                    match next {
+                        Ok(Some(Ok(m))) => ctx.message(id, &m),
+                        Ok(Some(Err(status))) => break status,
+                        Ok(None) => break Status::ok(),
+                        Err(_) => break Status::new(Code::Internal, "the stream failed"),
+                    }
+                };
+                // The statement's cursor is killed in an engine thread, as its engine drops.
+                let _ = crate::engine_jobs::run(move || drop(slot.borrow_mut().take())).await;
+                ctx.finish(id, &status);
+            }
+        }
+        Ok(())
+    })
+}
+
+/// The status of a refused credential of the HTTP port.
+fn refused(status: u16) -> Status {
+    match status {
+        401 => Status::new(Code::Unauthenticated, "the call carries no credential the node takes"),
+        403 => Status::new(Code::PermissionDenied, "the credential may not use this port"),
+        _ => Status::new(Code::Unavailable, "the node cannot sign the call in now"),
+    }
+}
+
+/// Answers a call in an engine thread: its credential, then the service.
+fn answer(ctx: &Ctx, request: &Request) -> Answered {
+    let call = match grpc::call_of(request, grpc::DEFAULT_MAX_INCOMING) {
+        Ok(c) => c,
+        Err(status) => return Answered::Failed(status),
+    };
+    if call.service != SERVICE {
+        let msg = format!("the service {} is not served", call.service);
+        return Answered::Failed(Status::new(Code::Unimplemented, msg));
+    }
+    if call.method == "Handshake" {
+        return Answered::Failed(Status::new(
+            Code::Unimplemented,
+            "the port takes no user and password: each call carries its credential",
+        ));
+    }
+    let mut exec = ctx.node.executor();
+    let who = Credential::of(&ctx.caller);
+    // The credentials of the HTTP port and nothing else; a tenant with `httpEnabled` off does not get in (FR-079).
+    let login = authenticate(&mut exec, request, &who, ctx.node.auth)
+        .and_then(|key| tenant_switch(&mut exec, Surface::Rest).map(|()| key));
+    match login {
+        Err(r) => return Answered::Failed(refused(r.status)),
+        Ok(Some(key)) => touch_later(&mut exec, key),
+        Ok(None) => {}
+    }
+    if let Err(status) = count_connection(ctx, &mut exec) {
+        return Answered::Failed(status);
+    }
+    let db = teseladb_rest::api::header(request, DATABASE_HEADER).unwrap_or(NO_DATABASE).to_owned();
+    let mut engine = NodeFlight {
+        exec: Rc::new(RefCell::new(exec)),
+        db,
+        max_time_ms: call.timeout_ms,
+        kept: None,
+    };
+    let answered = ctx.service.borrow_mut().call(&call.method, &call.messages, &mut engine);
+    match answered {
+        Ok(Answer::Messages(m)) => Answered::Messages(m),
+        Ok(Answer::Stream(stream)) => {
+            Answered::Stream(Rc::new(RefCell::new(Some(Streaming { stream, _engine: engine }))))
+        }
+        Err(status) => Answered::Failed(status),
+    }
+}
+
+/// Counts the connection among its tenant's at its first call that signs in (FR-079).
+fn count_connection(ctx: &Ctx, exec: &mut NodeExecutor) -> Result<(), Status> {
+    if ctx.signed.get() {
+        return Ok(());
+    }
+    let Some((tenant, name)) = exec.signed_in() else { return Ok(()) };
+    ctx.signed.set(true);
+    if tenant == 0 {
+        return Ok(());
+    }
+    let limits = exec.tenant_state(tenant).map(|s| s.limits).unwrap_or_default();
+    if crate::tenant_limits::is_service_user(&limits, &name) {
+        return Ok(());
+    }
+    if !ctx.node.handle.routes.limiter().connect(
+        tenant,
+        limits.max_connections,
+        crate::clock::wall_ms(),
+    ) {
+        ctx.signed.set(false);
+        return Err(Status::new(Code::ResourceExhausted, "too many connections for the tenant"));
+    }
+    ctx.counted.set(Some(tenant));
+    Ok(())
+}
+
+fn status_of(f: &Failure) -> Status {
+    Status::new(f.grpc(), f.message.clone())
+}
+
+fn internal(e: impl std::fmt::Display) -> Status {
+    Status::new(Code::Internal, e.to_string())
+}
+
+/// The node as the service of one call sees it.
+struct NodeFlight {
+    exec: Rc<RefCell<NodeExecutor>>,
+    /// The database of the names without one (the call's `database` metadata).
+    db: String,
+    /// The call's `grpc-timeout`, the statements' `maxTimeMS`.
+    max_time_ms: Option<u64>,
+    /// A statement that ran to be described, kept for its run in the same call.
+    kept: Option<(String, Started)>,
+}
+
+impl NodeFlight {
+    fn start(&mut self, text: &str) -> Result<Started, Failure> {
+        let mut command = ports::command(text, Vec::new(), None, None);
+        if let Some(ms) = self.max_time_ms {
+            command.push("maxTimeMS", i64::try_from(ms).unwrap_or(i64::MAX));
+        }
+        let mut exec = self.exec.borrow_mut();
+        ports::start(&mut *exec, &self.db, command)
+    }
+
+    fn run_admin(&mut self, db: &str, command: Document) -> Document {
+        self.exec.borrow_mut().run(db, command)
+    }
+
+    /// The columns of `text` without reading a table when it is a query.
+    fn columns(&mut self, text: &str) -> Result<Vec<Column>, Failure> {
+        if is_query(text)
+            && let Ok(mut started) = self.start(&describe_text(text))
+        {
+            started.cursor.close(&mut *self.exec.borrow_mut());
+            return Ok(started.columns);
+        }
+        let started = self.start(text)?;
+        let columns = started.columns.clone();
+        self.drop_kept();
+        self.kept = Some((text.to_owned(), started));
+        Ok(columns)
+    }
+
+    fn drop_kept(&mut self) {
+        if let Some((_, mut started)) = self.kept.take()
+            && let Ok(mut exec) = self.exec.try_borrow_mut()
+        {
+            started.cursor.close(&mut *exec);
+        }
+    }
+
+    /// The names of the first batch of a listing command's reply.
+    fn listed(reply: &Document) -> Vec<Document> {
+        let batch = match reply.get("cursor").and_then(Value::as_document) {
+            Some(c) => c.get("firstBatch"),
+            None => reply.get("databases"),
+        };
+        match batch {
+            Some(Value::Array(items)) => {
+                items.iter().filter_map(Value::as_document).cloned().collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+impl Drop for NodeFlight {
+    fn drop(&mut self) {
+        self.drop_kept();
+    }
+}
+
+fn text_of(d: &Document, key: &str) -> String {
+    match d.get(key) {
+        Some(Value::String(s)) => s.clone(),
+        _ => String::new(),
+    }
+}
+
+/// `name` quoted as an identifier.
+fn quoted(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+impl FlightEngine for NodeFlight {
+    fn describe(&mut self, sql: &str) -> Result<SchemaRef, Status> {
+        self.columns(sql).map(|c| arrow_schema(&c)).map_err(|f| status_of(&f))
+    }
+
+    fn run(&mut self, sql: &str) -> Result<Batches, Status> {
+        let ran = match self.kept.take() {
+            Some((text, started)) if text == sql => Ok(started),
+            Some((_, mut started)) => {
+                started.cursor.close(&mut *self.exec.borrow_mut());
+                self.start(sql)
+            }
+            None => self.start(sql),
+        };
+        // Each statement goes to the audit log with the port's transport (FR-078).
+        let failed = ran.as_ref().err().map(Failure::sqlstate);
+        let db = self.db.clone();
+        self.exec.borrow_mut().audit_statement(Transport::Flight, &db, sql, failed);
+        let started = ran.map_err(|f| status_of(&f))?;
+        Ok(Box::new(BatchIter {
+            exec: self.exec.clone(),
+            columns: started.columns,
+            cursor: started.cursor,
+            done: false,
+        }))
+    }
+
+    fn catalog(&self) -> String {
+        CATALOG.to_owned()
+    }
+
+    fn schemas(&mut self) -> Vec<String> {
+        let list = Document::new()
+            .with("listDatabases", 1)
+            .with("nameOnly", true)
+            .with("authorizedDatabases", true);
+        let reply = self.run_admin(NO_DATABASE, list);
+        NodeFlight::listed(&reply)
+            .iter()
+            .map(|d| text_of(d, "name"))
+            .filter(|n| !n.is_empty() && n != "local" && n != "config")
+            .collect()
+    }
+
+    fn tables(&mut self) -> Vec<TableEntry> {
+        let mut out = Vec::new();
+        for db in self.schemas() {
+            let list =
+                Document::new().with("listCollections", 1).with("authorizedCollections", true);
+            let reply = self.run_admin(&db, list);
+            for entry in NodeFlight::listed(&reply) {
+                let name = text_of(&entry, "name");
+                if name.is_empty() || name.starts_with("system.") {
+                    continue;
+                }
+                let kind = if text_of(&entry, "type") == "view" { "VIEW" } else { "TABLE" };
+                let text = format!("SELECT * FROM {}.{}", quoted(&db), quoted(&name));
+                let columns = match self.start(&describe_text(&text)) {
+                    Ok(mut started) => {
+                        started.cursor.close(&mut *self.exec.borrow_mut());
+                        arrow_schema(&started.columns)
+                    }
+                    Err(_) => Rc::new(Schema::empty()),
+                };
+                out.push(TableEntry { schema: db.clone(), name, kind: kind.to_owned(), columns });
+            }
+        }
+        out
+    }
+
+    fn info(&self) -> Vec<(u32, InfoValue)> {
+        vec![
+            (INFO_SERVER_NAME, InfoValue::Text("TeselaDB".to_owned())),
+            (INFO_SERVER_VERSION, InfoValue::Text(crate::VERSION.to_owned())),
+            (INFO_READ_ONLY, InfoValue::Bool(true)),
+        ]
+    }
+}
+
+/// The batches of a statement: the first batch of its cursor, then one for each `getMore`.
+struct BatchIter {
+    exec: Rc<RefCell<NodeExecutor>>,
+    columns: Vec<Column>,
+    cursor: Cursor,
+    done: bool,
+}
+
+impl Iterator for BatchIter {
+    type Item = Result<RecordBatch, Status>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while !self.done {
+            let rows = {
+                let mut exec = self.exec.borrow_mut();
+                self.cursor.next_batch(&mut *exec)
+            };
+            match rows {
+                Err(f) => {
+                    self.done = true;
+                    return Some(Err(status_of(&f)));
+                }
+                Ok(rows) if rows.is_empty() => self.done = !self.cursor.is_open(),
+                Ok(rows) => return Some(arrow_batch(&self.columns, &rows).map_err(internal)),
+            }
+        }
+        None
+    }
+}
+
+impl Drop for BatchIter {
+    fn drop(&mut self) {
+        if let Ok(mut exec) = self.exec.try_borrow_mut() {
+            self.cursor.close(&mut *exec);
+        }
+    }
+}

@@ -83,6 +83,13 @@ pub struct StartOpts {
     /// Addresses of the HTTP port (`--http-bind`, comma separated, `teseladb.http.bind`); those of
     /// `--bind_ip` without it.
     pub http_bind: String,
+    /// Port of the BI tools (`--sql-port`, `teseladb.sql.port`; 025 FR-070); 0 closes it.
+    pub sql_port: u16,
+    /// Addresses of the ports of the BI tools and of Flight SQL (`--sql-bind`, comma separated,
+    /// `teseladb.sql.bind`); those of `--bind_ip` without it.
+    pub sql_bind: String,
+    /// Port of Flight SQL (`--flight-port`, `teseladb.flight.port`; 025 FR-076); 0 closes it.
+    pub flight_port: u16,
     /// Inter-node addresses of nodes of an existing cluster (comma separated).
     pub join: Vec<String>,
     /// The node's tags (`--tags dc=east,rack=r1`), sorted by name, which reads with a
@@ -179,6 +186,12 @@ pub const BLOCK_COMPRESSOR: &str = teseladb_names::OPTION_BLOCK_COMPRESSOR;
 pub const HTTP_BIND: &str = "http-bind";
 /// `--non-voting` (025 FR-080).
 pub const NON_VOTING: &str = "non-voting";
+/// `--sql-port` (025 FR-070).
+pub const SQL_PORT: &str = "sql-port";
+/// `--sql-bind` (025 FR-070).
+pub const SQL_BIND: &str = "sql-bind";
+/// `--flight-port` (025 FR-076).
+pub const FLIGHT_PORT: &str = "flight-port";
 /// `--tlsCertificateKeyFile`.
 pub const TLS_CERTIFICATE_KEY_FILE: &str = "tlsCertificateKeyFile";
 /// `--tlsPublicCertificateKeyFile`: the chain served by SNI to the names of its certificate (013
@@ -406,6 +419,9 @@ const START: &[Spec] = &[
     ("admin-listen", VALUE),
     (HTTP_PORT, VALUE),
     (HTTP_BIND, VALUE),
+    (SQL_PORT, VALUE),
+    (SQL_BIND, VALUE),
+    (FLIGHT_PORT, VALUE),
     ("join", VALUE),
     ("tags", VALUE),
     (NON_VOTING, FLAG),
@@ -1123,13 +1139,17 @@ fn start(o: &Opts) -> Result<StartOpts, CliError> {
     let advertise = advertise(o, peer_listen)?;
     // Without `--http-bind`, the addresses of `--bind_ip` (contract `cli-base.md` of 001).
     let http_bind = o.get(HTTP_BIND).unwrap_or(&bind_ip).to_string();
+    // Without `--sql-bind`, the addresses of `--bind_ip` (025 FR-070).
+    let sql_bind = o.get(SQL_BIND).unwrap_or(&bind_ip).to_string();
     if insecure && !insecure_allow_remote {
         // `--bind_ip` is a comma separated list: every address in it must be loopback.
         let binds = bind_ip.split(',').map(str::trim).filter(|h| !h.is_empty());
         let http = http_bind.split(',').map(str::trim).filter(|h| !h.is_empty());
+        let sql = sql_bind.split(',').map(str::trim).filter(|h| !h.is_empty());
         let hosts = binds
             .map(|h| ("bind_ip", h.to_owned()))
             .chain(http.map(|h| (HTTP_BIND, h.to_owned())))
+            .chain(sql.map(|h| (SQL_BIND, h.to_owned())))
             .chain([
                 ("peer-listen", peer_listen.ip().to_string()),
                 ("admin-listen", admin_listen.ip().to_string()),
@@ -1157,6 +1177,9 @@ fn start(o: &Opts) -> Result<StartOpts, CliError> {
         admin_listen,
         http_port: o.range(HTTP_PORT, crate::http_listener::DEFAULT_HTTP_PORT, 0, u16::MAX)?,
         http_bind,
+        sql_port: o.range(SQL_PORT, crate::sql::listener::DEFAULT_SQL_PORT, 0, u16::MAX)?,
+        sql_bind,
+        flight_port: o.range(FLIGHT_PORT, crate::sql::flight::DEFAULT_FLIGHT_PORT, 0, u16::MAX)?,
         join: o.list("join"),
         tags: tags(&o.list("tags"))?,
         non_voting: o.flag(NON_VOTING)?,
@@ -1314,6 +1337,7 @@ usage:
                  [--idle-poll-us <µs>]
                  [--${name:OPTION_BLOCK_COMPRESSOR} none|zlib|zstd|lz4]
                  [--bind_ip <addr>] [--port <n>] [--http-bind <addr>,...] [--http-port <n>]
+                 [--sql-bind <addr>,...] [--sql-port <n>] [--flight-port <n>]
                  [--peer-listen <ip:port>] [--advertise <ip|host>] [--admin-listen <ip:port>]
                  [--join <ip:port>,...]
                  [--enroll-token <token>] [--bootstrap-dir <dir>]

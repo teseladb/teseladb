@@ -667,6 +667,36 @@ fn oidc_login<B: Backend + ?Sized>(
     admit(state, backend, identity.user, SaslMechanism::Oidc, identity.roles)
 }
 
+/// The SCRAM-SHA-256 credentials of user `name`, for a port that runs the SCRAM exchange itself (the port of the BI
+/// tools, 025 FR-071): `None` for a user that does not exist, has none or whose document does not read.
+pub fn scram_sha256_credentials<B: Backend + ?Sized>(
+    backend: &mut B,
+    name: &UserName,
+) -> Option<teseladb_auth::scram::Credentials> {
+    login_user(backend, name).ok().flatten().and_then(|u| u.scram_sha256)
+}
+
+/// Logs in user `name`, whose SCRAM-SHA-256 proof a port checked itself against
+/// [`scram_sha256_credentials`] (025 FR-071): the same admission as a login of the drivers' port, with the user's
+/// `authenticationRestrictions`, its tenant's state and access list. `proved` false records a failed attempt of the
+/// port, which answers its client by its own protocol.
+///
+/// # Errors
+///
+/// `Authentication failed.` when the proof failed or the user is not let in.
+pub fn scram_proven_login<B: Backend + ?Sized>(
+    state: &mut AuthState,
+    name: UserName,
+    proved: bool,
+    backend: &mut B,
+) -> Result<(), CommandError> {
+    state.attempt = Some((name.clone(), SaslMechanism::ScramSha256.name().to_owned()));
+    if !proved || login_user(backend, &name)?.is_none() {
+        return Err(sasl_error(&SaslError::AuthenticationFailed));
+    }
+    admit(state, backend, name, SaslMechanism::ScramSha256, None)
+}
+
 /// Logs in with API key `key` (019 FR-015, FR-017): the key found by its SHA-256, not expired,
 /// its user still there and let in from the connection's addresses, and the roles of the key the
 /// user still holds as the connection's roles. Every failure is `Authentication failed.`. The key

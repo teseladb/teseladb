@@ -261,6 +261,8 @@ pub fn node_config(o: &StartOpts) -> NodeConfig {
         native_addr: format!("{}:{}", o.bind_ip, o.port),
         http: http_config(o),
         http_advertise: http_advertise(&o.http_bind, o.http_port),
+        sql: sql_config(o),
+        flight: flight_config(o),
         join: o.join.clone(),
         client: Some(client_config(o)),
         data_dir: Some(o.dbpath.clone()),
@@ -314,6 +316,37 @@ pub fn http_config(o: &StartOpts) -> Option<crate::http_listener::HttpPortConfig
         .collect::<Vec<_>>();
     Some(crate::http_listener::HttpPortConfig {
         addrs,
+        tls: None,
+        settings: teseladb_http::server::Settings::default(),
+    })
+}
+
+/// Each address of `bind` (comma separated, names resolved) with `port`.
+fn bind_addrs(bind: &str, port: u16) -> Vec<std::net::SocketAddr> {
+    use std::net::ToSocketAddrs;
+    bind.split(',')
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .flat_map(|h| {
+            (h, port).to_socket_addrs().map(Iterator::collect).unwrap_or_else(|_| Vec::new())
+        })
+        .collect()
+}
+
+/// The port of the BI tools of `teseladb start` (025 FR-070): each address of `--sql-bind` with `--sql-port`, without
+/// TLS until [`secure`] gives it the clients' port's; `None` with port 0.
+pub fn sql_config(o: &StartOpts) -> Option<crate::sql::listener::SqlPortConfig> {
+    (o.sql_port != 0).then(|| crate::sql::listener::SqlPortConfig {
+        addrs: bind_addrs(&o.sql_bind, o.sql_port),
+        tls: None,
+    })
+}
+
+/// The port of Flight SQL of `teseladb start` (025 FR-076): each address of `--sql-bind` with `--flight-port`, without
+/// TLS until [`secure`] gives it the clients' port's with HTTP/2 by ALPN; `None` with port 0.
+pub fn flight_config(o: &StartOpts) -> Option<crate::sql::flight::FlightPortConfig> {
+    (o.flight_port != 0).then(|| crate::sql::flight::FlightPortConfig {
+        addrs: bind_addrs(&o.sql_bind, o.flight_port),
         tls: None,
         settings: teseladb_http::server::Settings::default(),
     })
@@ -874,6 +907,13 @@ fn secure(
     // The HTTP port speaks TLS as the clients' port does (019 FR-002).
     if let Some(h) = cfg.http.as_mut() {
         h.tls = Some(tls.clone());
+    }
+    // The ports of the SQL speak TLS as the clients' port does (025 FR-070, FR-076): Flight SQL is gRPC over HTTP/2.
+    if let Some(s) = cfg.sql.as_mut() {
+        s.tls = Some(tls.clone());
+    }
+    if let Some(f) = cfg.flight.as_mut() {
+        f.tls = Some(tls.with_alpn(&[b"h2".to_vec()]));
     }
     cfg.root_user = pki::root_user(&o.dbpath, &mut random).map_err(|e| e.to_string())?;
     cfg.client = Some(ClientConfig {

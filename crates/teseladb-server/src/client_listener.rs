@@ -778,6 +778,13 @@ impl ClientListener {
         self.open.load(Ordering::Acquire)
     }
 
+    /// The count of the open connections itself, which the ports of the SQL count theirs in too, so that
+    /// `net.maxIncomingConnections` bounds them all (025 FR-079).
+    #[must_use]
+    pub fn connection_count(&self) -> Arc<std::sync::atomic::AtomicUsize> {
+        Arc::clone(&self.open)
+    }
+
     /// The shards it runs on.
     pub fn shards(&self) -> u32 {
         self.port.shards()

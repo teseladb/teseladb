@@ -66,6 +66,51 @@ impl NodeExecutor {
     pub fn into_backend(self) -> ServerBackend {
         self.backend
     }
+
+    /// Sets the addresses of a connection of a port of the SQL (025 FR-070, FR-076): where the client is, which the
+    /// user's `authenticationRestrictions` and the audit read, and whether its commands need a user.
+    pub fn set_peer(&mut self, peer: &str, required: bool) {
+        self.conn.peer = Some(peer.to_owned());
+        self.conn.auth.client_addr = self.conn.peer.clone();
+        self.conn.auth.required = required;
+    }
+
+    /// The SCRAM-SHA-256 credentials of `user` of `db`, for the port of the BI tools, which runs the exchange itself
+    /// (025 FR-071).
+    pub fn scram_credentials(
+        &mut self,
+        user: &str,
+        db: &str,
+    ) -> Option<teseladb_auth::scram::Credentials> {
+        let name = teseladb_auth::users::UserName::new(user, db);
+        auth::scram_sha256_credentials(&mut self.backend, &name)
+    }
+
+    /// Signs the connection in as `user` of `db` once the port of the BI tools checked the proof (`proved`), or
+    /// records the failed attempt; the authentication goes to the audit log as one of the drivers' port.
+    ///
+    /// # Errors
+    ///
+    /// `Authentication failed.`: the proof failed, or the user is not let in from the connection's address or its
+    /// tenant is suspended.
+    pub fn login_proven(&mut self, user: &str, db: &str, proved: bool) -> Result<(), CommandError> {
+        let name = teseladb_auth::users::UserName::new(user, db);
+        let shared = self.shared.clone();
+        dispatch::login(&mut self.conn, &mut self.backend, &shared, |state, backend| {
+            auth::scram_proven_login(state, name, proved, backend)
+        })
+    }
+
+    /// The tenant and the name of the user the connection signed in as, if it did.
+    #[must_use]
+    pub fn signed_in(&self) -> Option<(u32, teseladb_auth::users::UserName)> {
+        self.conn.auth.user.as_ref().map(|u| (u.tenant, u.name.clone()))
+    }
+
+    /// The node's state of tenant `tenant`.
+    pub fn tenant_state(&mut self, tenant: u32) -> Option<teseladb_meta::tenants::TenantState> {
+        teseladb_wire::commands::Backend::tenant_state(&mut self.backend, tenant)
+    }
 }
 
 /// A `401` problem with the challenge of `WWW-Authenticate`; `invalid` when a credential came
@@ -188,6 +233,30 @@ impl NodeExecutor {
     ) -> Result<std::collections::BTreeMap<String, Vec<u8>>, teseladb_wire::error::CommandError>
     {
         teseladb_wire::commands::Backend::cluster_parameters(&mut self.backend)
+    }
+
+    /// Writes the `sqlStatement` event of a statement of a port of the SQL to the audit log (025 FR-078), with the
+    /// connection's user and addresses: `transport` the port, `text` the statement, written with its literals as `?`,
+    /// and `sql_state` the SQLSTATE of a statement that failed.
+    pub fn audit_statement(
+        &mut self,
+        transport: teseladb_auth::audit_param::Transport,
+        database: &str,
+        text: &str,
+        sql_state: Option<&str>,
+    ) {
+        let redacted = teseladb_wire::redact::sql_text(text);
+        let param =
+            teseladb_auth::audit_param::sql_statement(transport, database, &redacted, sql_state);
+        let result = i32::from(sql_state.is_some());
+        let events = vec![(teseladb_auth::audit::AuditType::SqlStatement, param)];
+        teseladb_wire::commands::audit::record(
+            &self.shared,
+            &mut self.conn,
+            &mut self.backend,
+            events,
+            result,
+        );
     }
 
     /// Writes the `httpRequest` event of the request to the audit log (019 FR-018), with the

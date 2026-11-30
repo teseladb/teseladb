@@ -2,8 +2,13 @@
 //! node's queue of statements and what they count. Nothing here starts before the node's first statement (FR-083).
 
 pub mod admission;
+pub mod bi;
 pub mod driver;
+pub mod flight;
 pub mod group;
+pub mod http;
+pub mod listener;
 pub mod metrics;
+pub mod ports;
 pub mod scan;
 pub mod statement;

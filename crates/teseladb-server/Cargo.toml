@@ -224,6 +224,7 @@ teseladb-tz = { workspace = true }
 teseladb-columns = { path = "../teseladb-columns" }
 teseladb-sql = { path = "../teseladb-sql" }
 teseladb-sqlexec = { path = "../teseladb-sqlexec" }
+teseladb-sqlwire = { path = "../teseladb-sqlwire" }
 teseladb-sqlplan = { path = "../teseladb-sqlplan" }
 
 [dev-dependencies]

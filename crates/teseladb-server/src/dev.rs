@@ -16,6 +16,8 @@ use crate::client_listener::ClientConfig;
 use crate::log::{Format, Level, Logger};
 use crate::node::{Node, NodeConfig, NodeError};
 use crate::procs::NodeProc;
+use crate::sql::flight::DEFAULT_FLIGHT_PORT;
+use crate::sql::listener::DEFAULT_SQL_PORT;
 
 /// The development cluster only listens on loopback.
 const LOOPBACK: Ipv4Addr = Ipv4Addr::LOCALHOST;
@@ -34,6 +36,12 @@ pub fn start(program: &Path, o: &DevOpts, seed: Option<u64>) -> Result<Vec<NodeP
 /// base port).
 fn client_port(base: u16, k: u16) -> u16 {
     if base == 0 { 0 } else { base + k }
+}
+
+/// The port `default + k` of a port of the SQL of node `k` (025 FR-070, FR-076), or 0 (the system chooses) when the
+/// cluster's clients' ports are chosen so (`base` 0).
+fn sql_port(base: u16, default: u16, k: u16) -> u16 {
+    if base == 0 { 0 } else { default + k }
 }
 
 /// The configuration of node `k` with its clients' port at `at`.
@@ -55,6 +63,17 @@ fn node_config(
         // The members of the replica set presentation are the nodes' client addresses.
         native_addr: if at.port() == 0 { String::new() } else { at.to_string() },
         seed: seed.map(|s| s.wrapping_add(u64::from(k))),
+        // The ports of the SQL of node `k` on their default port plus `k` (025 FR-070, FR-076), or on ports the system
+        // chooses when the clients' port is chosen so.
+        sql: Some(crate::sql::listener::SqlPortConfig {
+            addrs: vec![SocketAddr::from((LOOPBACK, sql_port(o.port, DEFAULT_SQL_PORT, k)))],
+            tls: None,
+        }),
+        flight: Some(crate::sql::flight::FlightPortConfig {
+            addrs: vec![SocketAddr::from((LOOPBACK, sql_port(o.port, DEFAULT_FLIGHT_PORT, k)))],
+            tls: None,
+            settings: teseladb_http::server::Settings::default(),
+        }),
         // The administration port on a loopback port the system chooses, which the log names:
         // what splits and merges ranges by hand (007 FR-020).
         admin_listen: Some(SocketAddr::from((LOOPBACK, 0))),
@@ -231,4 +250,28 @@ pub fn run(
     }
     signals.stop();
     code
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use super::*;
+
+    /// 025 FR-070, FR-076, T173: node `k` of `teseladb dev` listens for the BI tools and for Flight SQL on the
+    /// default ports plus `k`, and on ports the system chooses when the clients' ones are chosen so.
+    #[test]
+    fn node_k_of_dev_listens_for_sql_on_the_default_ports_plus_k() {
+        let o = DevOpts { nodes: 3, cores: 1, port: 27_017, test_commands: false };
+        let at = SocketAddr::from((LOOPBACK, 27_019));
+        let cfg = node_config(&o, None, Vec::new(), 2, at);
+        let sql = cfg.sql.expect("the port of the BI tools");
+        assert_eq!(sql.addrs, vec![SocketAddr::from((LOOPBACK, 27_302))]);
+        assert!(sql.tls.is_none(), "a dev cluster runs without TLS");
+        let flight = cfg.flight.expect("the port of Flight SQL");
+        assert_eq!(flight.addrs, vec![SocketAddr::from((LOOPBACK, 27_312))]);
+        let chosen = DevOpts { port: 0, ..o };
+        let cfg = node_config(&chosen, None, Vec::new(), 2, SocketAddr::from((LOOPBACK, 0)));
+        assert_eq!(cfg.sql.expect("open").addrs[0].port(), 0);
+        assert_eq!(cfg.flight.expect("open").addrs[0].port(), 0);
+    }
 }
