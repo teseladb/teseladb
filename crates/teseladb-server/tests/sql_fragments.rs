@@ -370,7 +370,7 @@ fn run_with_queue(
 fn pieces_read_away_in_any_order_give_every_row_once_and_end_their_fragment() {
     for (kind, partitions) in [(OutKind::Hash, 3), (OutKind::Gather, 1), (OutKind::Broadcast, 2)] {
         let mut host = Host::new(10_000, 1_000).with_queue(usize::MAX);
-        let mut fragment = open(&mut host, kind, partitions);
+        let mut fragment = open(&mut host, kind.clone(), partitions);
         let mut exchange = Exchange::new(partitions as usize, 1);
         exchange.open(&mut fragment);
         let progress = run_with_queue(&mut fragment, &mut host, &mut exchange, 100_000);
@@ -431,7 +431,7 @@ fn a_fragment_keeps_at_most_two_pieces_away_and_reads_none_where_it_runs_meanwhi
 fn a_piece_that_fails_away_ends_its_fragment_with_its_code() {
     let mut host = Host::new(10_000, 1_000).with_queue(usize::MAX);
     let mut fragment = open(&mut host, OutKind::Gather, 1);
-    let mut exchange = Exchange::new(1, 1);
+    let exchange = Exchange::new(1, 1);
     exchange.open(&mut fragment);
     let env = env();
     let mut out = Vec::new();

@@ -63,11 +63,6 @@ fn root_user() -> Vec<u8> {
     doc
 }
 
-/// A node that asks for authentication, with the HTTP port, the ports of the SQL and the administration port.
-fn start() -> Node {
-    start_with(None)
-}
-
 /// [`start`] with at most `max` connections on the clients' port and the ports of the SQL (`--maxConns`).
 fn start_with(max: Option<usize>) -> Node {
     let base = config(Vec::new());

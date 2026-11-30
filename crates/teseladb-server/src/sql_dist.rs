@@ -185,7 +185,7 @@ pub fn placement(backend: &mut ServerBackend, job: &SqlJob) -> Placement {
         pref: pref.as_ref(),
         linearizable: matches!(job.concern, ReadConcern::Linearizable),
         non_voting: non_voting.as_slice(),
-        tags: &*all_tags,
+        tags: &all_tags,
     };
     let learners = ask.applies().then_some(&ask);
     let mut tables = BTreeMap::new();

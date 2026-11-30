@@ -70,6 +70,10 @@ pub trait FragmentHost {
     /// them, or the first reactor that is free reads it and gives what it reads back through
     /// [`FragmentRun::on_piece`]. `Err` with the piece when the queue takes none: the fragment reads it where it runs,
     /// with [`FragmentHost::piece_plan`]. A node without a queue takes none.
+    #[expect(
+        clippy::result_large_err,
+        reason = "the piece goes back by value to the fragment that reads it itself, once per piece"
+    )]
     fn send_away(&mut self, piece: AwayPiece) -> std::result::Result<(), AwayPiece> {
         Err(piece)
     }
@@ -197,10 +201,6 @@ pub fn piece_failed(piece: u32, error: &SqlError) -> PieceOut {
 /// batches have `schema`: each batch, after the piece's dynamic filters, goes to `post` encoded for its partitions,
 /// then the piece's end, or its error. `between` runs between two steps (a reactor gives way there); `stopped` says
 /// the fragment ended, and the piece stops without a word. It stops too once `post` says the fragment is gone.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the parts of a piece and the hooks of the thread that reads it"
-)]
 pub fn read_away(
     piece: &AwayPiece,
     spec: &FragmentSpec,

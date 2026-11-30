@@ -121,6 +121,10 @@ impl SqlStream for Live {
 }
 
 /// The rows of a statement, as its plan left them.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one value per open statement, and the tree of operators is the common case"
+)]
 enum Rows {
     /// Its tree of operators on this shard.
     Tree(Option<Drive>),

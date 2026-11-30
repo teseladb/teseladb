@@ -339,7 +339,8 @@ pub fn run_op(a: &NodeAdmin, op: Op) -> Answer {
                     )
                 })
                 .collect();
-            let note = archive_note(&a.catalog()?);
+            let live_catalog = a.catalog()?;
+            let note = archive_note(live_catalog.as_ref());
             let mut manifest = Document::new()
                 .with("format", FORMAT)
                 .with("clusterId", Value::Binary { subtype: 4, bytes: view.cluster_id.to_vec() })
