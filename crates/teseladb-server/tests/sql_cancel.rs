@@ -97,7 +97,23 @@ fn a_statement_runs_as_its_cursor_is_read_and_ends_when_its_cursor_ends() {
     // Before the cursor timeout is shortened: only the client's leaving may end this statement.
     a_client_that_leaves_the_arrow_stream_ends_its_statement(node.http_addrs()[0]);
     an_idle_cursor_ends_its_statement_at_the_cursor_timeout(&mut c);
+    a_node_that_stops_ends_the_statements_its_cursors_keep(&mut c, node);
+}
+
+/// A node that stops with an open SQL cursor ends its statement before its engine stops: the statement's thread,
+/// operators and memory go, not with the process.
+#[cfg(target_os = "linux")]
+fn a_node_that_stops_ends_the_statements_its_cursors_keep(c: &mut Client, node: Node) {
+    // Only the stop may end this one: the cursor timeout the case before shortened is long again.
+    let long = Document::new().with("setParameter", 1).with("cursorTimeoutMillis", 600_000_i64);
+    let r = c.run("admin", long);
+    assert_eq!(r.get("ok"), Some(&Value::Double(1.0)), "{r:?}");
+    let r = c.run("shop", Document::new().with("sql", "SELECT v FROM orders").with("batchSize", 1));
+    let (id, _) = cursor_of(&r, "firstBatch");
+    assert_ne!(id, 0);
+    assert_eq!(cursor::open_statements(), 1, "the statement waits for its cursor");
     node.stop();
+    assert_eq!(cursor::open_statements(), 0, "the stop ended the statement before the engine went");
 }
 
 #[cfg(target_os = "linux")]
