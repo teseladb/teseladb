@@ -934,6 +934,16 @@ pub trait Backend {
     fn ordered_ids(&mut self) -> Result<bool, CommandError> {
         Ok(false)
     }
+    /// The archive rule and manifest of collection `collection` (025 FR-061), as the node's copy
+    /// of Group 0 has them; a backend without a cluster keeps none.
+    fn archive_state(&mut self, _collection: u32) -> Option<teseladb_meta::archive::ArchiveState> {
+        None
+    }
+    /// Whether every node of the cluster that is not removed has `--archive-url` (025 FR-060):
+    /// any replica may have to read an archived file. A backend that does not say has none.
+    fn archive_ready(&mut self) -> bool {
+        false
+    }
     /// Sets a cluster parameter in Group 0 and waits until this node's copy applied it.
     fn set_cluster_parameter(&mut self, name: &str, value: Vec<u8>) -> Result<(), CommandError>;
     /// The time, on the monotonic clock of [`Backend::now_micros`] in milliseconds, at which the

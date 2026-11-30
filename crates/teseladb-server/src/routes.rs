@@ -46,6 +46,8 @@ pub struct SharedRoutes {
     fcv_limit: Published<Option<String>>,
     /// Every node keeps the documents of a new collection in `_id` order (D-153).
     ordered_ids: Arc<std::sync::atomic::AtomicBool>,
+    /// Every node has `--archive-url` (025 FR-060).
+    archive_ready: Arc<std::sync::atomic::AtomicBool>,
     /// Every node reads collections spread over partitions (D-186).
     partitions: Arc<std::sync::atomic::AtomicBool>,
     /// The state of each tenant but the default one: its limits, its access list and whether it
@@ -257,6 +259,16 @@ impl SharedRoutes {
     /// Whether a new collection is spread over partitions (D-186).
     pub fn partitions(&self) -> bool {
         self.partitions.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Records whether every node has `--archive-url` (025 FR-060).
+    pub fn publish_archive_ready(&self, on: bool) {
+        self.archive_ready.store(on, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether every node has `--archive-url`, so that an archive rule may be set.
+    pub fn archive_ready(&self) -> bool {
+        self.archive_ready.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Whether a new collection keeps its documents in `_id` order (D-153).

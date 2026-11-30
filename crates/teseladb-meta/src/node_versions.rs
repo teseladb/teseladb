@@ -23,6 +23,22 @@ pub fn key(node: NodeId) -> Vec<u8> {
     [PREFIX, node.0.to_string().as_bytes()].concat()
 }
 
+/// The field of a node's setting that says it has `--archive-url` (025 FR-060).
+pub const ARCHIVE: &str = "archive";
+
+/// Whether every node that is not removed recorded that it has `--archive-url` (025 FR-060): any
+/// replica may have to read an archived file. A node that recorded nothing has none.
+pub fn all_archive(sm: &Group0Sm) -> bool {
+    let mut nodes = sm.nodes.values().filter(|n| n.state != NodeState::Removed).peekable();
+    nodes.peek().is_some()
+        && nodes.all(|n| {
+            sm.settings
+                .get(&key(n.id))
+                .and_then(|v| RawDoc::from_bytes(v).ok()?.get(ARCHIVE))
+                .is_some_and(|v| matches!(v, RawValue::Boolean(true)))
+        })
+}
+
 /// The snapshot format a node's setting `value` records.
 pub fn format_of(value: &[u8]) -> Option<u8> {
     match RawDoc::from_bytes(value).ok()?.get(FORMAT)? {

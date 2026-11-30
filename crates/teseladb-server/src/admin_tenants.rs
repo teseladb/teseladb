@@ -143,6 +143,7 @@ fn limits_body(set: &[(String, String)]) -> Result<Document, String> {
         let (field, value) = match k.as_str() {
             "http" => (f::HTTP_ENABLED, Value::Boolean(on()?)),
             "mcp" => (f::MCP_ENABLED, Value::Boolean(on()?)),
+            "archive" => (f::ARCHIVE_ENABLED, Value::Boolean(on()?)),
             "service-user" => {
                 (f::SERVICE_USER, Value::Document(Document::new().with("user", v.as_str())))
             }
@@ -217,6 +218,8 @@ fn state_words(t: &Document) -> String {
             (f::HTTP_ENABLED | f::MCP_ENABLED, Value::Boolean(false)) => {
                 words.push(format!("{k}=off"));
             }
+            // Off unless support turns it on (025 FR-079).
+            (f::ARCHIVE_ENABLED, Value::Boolean(true)) => words.push(format!("{k}=on")),
             (f::SERVICE_USER, Value::Document(u)) => {
                 words.push(format!("{k}={}", plain(u.get("user").unwrap_or(&Value::Null))));
             }

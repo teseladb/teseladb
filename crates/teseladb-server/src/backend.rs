@@ -2378,6 +2378,14 @@ impl Backend for ServerBackend {
         Ok(self.h.routes.ordered_ids())
     }
 
+    fn archive_state(&mut self, collection: u32) -> Option<teseladb_meta::archive::ArchiveState> {
+        self.catalog().ok()?.archive_of(collection).cloned()
+    }
+
+    fn archive_ready(&mut self) -> bool {
+        self.h.routes.archive_ready()
+    }
+
     fn tenant_state(&mut self, tenant: u32) -> Option<teseladb_meta::tenants::TenantState> {
         self.h.routes.tenants().get(&tenant).cloned()
     }
