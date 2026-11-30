@@ -166,6 +166,11 @@ brought	crates/teseladb-columns/src/data/transform/structure.rs
 brought	crates/teseladb-columns/src/data/transform/union.rs
 brought	crates/teseladb-columns/src/data/transform/utils.rs
 brought	crates/teseladb-columns/src/data/transform/variable_size.rs
+brought	crates/teseladb-columns/src/row/fixed.rs
+brought	crates/teseladb-columns/src/row/list.rs
+brought	crates/teseladb-columns/src/row/mod.rs
+brought	crates/teseladb-columns/src/row/run.rs
+brought	crates/teseladb-columns/src/row/variable.rs
 brought	crates/teseladb-columns/src/schema/datatype.rs
 brought	crates/teseladb-columns/src/schema/datatype_display.rs
 brought	crates/teseladb-columns/src/schema/datatype_parse.rs

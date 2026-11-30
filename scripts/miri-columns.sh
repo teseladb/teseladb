@@ -44,7 +44,8 @@ STRETCHES=(
   "cast-text|--lib -- compute::cast:: --skip compute::cast::kernels::"
   "string|--lib -- compute::string::"
   "string-x86|--target x86_64-apple-darwin --lib -- compute::string::search:: compute::string::like_pattern::"
-  "rest|--lib -- --skip buffer:: --skip array:: --skip compute::select:: --skip compute::ord:: --skip compute::arith:: --skip compute::cast:: --skip compute::string::"
+  "row|--lib -- row::"
+  "rest|--lib -- --skip buffer:: --skip array:: --skip compute::select:: --skip compute::ord:: --skip compute::arith:: --skip compute::cast:: --skip compute::string:: --skip row::"
   "outside|--test *"
   "examples|--doc"
 )

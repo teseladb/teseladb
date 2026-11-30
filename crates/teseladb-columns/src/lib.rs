@@ -9,6 +9,7 @@ pub mod compute;
 pub mod data;
 pub mod hash_table;
 pub mod num;
+pub mod row;
 pub mod schema;
 pub mod time;
 

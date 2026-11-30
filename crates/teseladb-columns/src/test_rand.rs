@@ -106,6 +106,19 @@ macro_rules! random_integer {
 
 random_integer!(u8, u16, u32, u64, usize, i8, i16, i32, i64);
 
+/// A float from zero up to one, without the one: as many of the high bits of the generator as its mantissa has.
+impl Random for f64 {
+    fn random(rng: &mut Rng) -> Self {
+        (rng.next_u64() >> 11) as f64 / (1_u64 << 53) as f64
+    }
+}
+
+impl Random for f32 {
+    fn random(rng: &mut Rng) -> Self {
+        (rng.next_u64() >> 40) as f32 / (1_u32 << 24) as f32
+    }
+}
+
 impl<A: Random, B: Random> Random for (A, B) {
     fn random(rng: &mut Rng) -> Self {
         (A::random(rng), B::random(rng))
@@ -286,5 +299,19 @@ mod tests {
         let spread: Vec<i8> = (0..4000).map(|_| one.random()).collect();
         assert!(spread.iter().any(|v| *v < 0) && spread.iter().any(|v| *v > 100));
         assert!((0..64).any(|_| one.random::<bool>()) && one.next_u32() != one.next_u32());
+    }
+    #[test]
+    fn a_float_is_drawn_from_zero_up_to_one_without_the_one() {
+        let mut rng = rng();
+        let (mut least, mut most) = (1.0_f64, 0.0_f64);
+        for _ in 0..2_000 {
+            let (double, single): (f64, f32) = (rng.random(), rng.random());
+            assert!(
+                (0.0..1.0).contains(&double) && (0.0..1.0).contains(&single),
+                "{double} {single}"
+            );
+            (least, most) = (least.min(double), most.max(double));
+        }
+        assert!(least < 0.01 && most > 0.99, "the draws reach both ends: {least} {most}");
     }
 }
