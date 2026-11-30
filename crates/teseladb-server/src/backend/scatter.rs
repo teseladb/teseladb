@@ -568,7 +568,7 @@ impl ServerBackend {
                     (program.run_inputs(&inputs), r.examined, r.next)
                 }),
             None => self
-                .scan_matching_outside(span, examine, concern, (&mut keep, &prune))
+                .scan_matching_outside(span, examine, (concern, None), (&mut keep, &prune))
                 .map(|m| (program.run(&m.rows), m.examined, m.next)),
         };
         let Some((found, examined, next)) = read else { return Some(None) };

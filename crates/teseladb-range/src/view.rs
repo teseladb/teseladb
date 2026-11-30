@@ -654,33 +654,50 @@ impl RangeView {
         mut supply: impl FnMut(&BlockNeed) -> bool,
         mut pause: impl FnMut(),
     ) -> Option<Scanned> {
+        if !self.serves_at((start, end), part.docs, at, now, concern) {
+            return None;
+        }
+        self.scan_versions(cache, (start, end), part, at, (&mut supply, &mut pause))
+    }
+
+    /// Whether the view serves a read of `[start, end)` of at most `docs` documents at `at`, a mark the caller fixed
+    /// (025 FR-023): what [`RangeView::scan_at_pausing`] and [`RangeView::scan_matching_at`] ask before they read. A
+    /// read it does not serve counts its reason and goes to the core.
+    fn serves_at(
+        &self,
+        (start, end): (&[u8], &[u8]),
+        docs: usize,
+        at: Hlc,
+        now: impl FnOnce() -> Nanos,
+        concern: ReadConcern,
+    ) -> bool {
         let servable = matches!(concern, ReadConcern::Local | ReadConcern::Majority)
-            && part.docs > 0
+            && docs > 0
             && self.start.as_slice() <= start
             && start <= end
             && end <= self.end.as_slice();
         if !servable {
             Decline::Other.count();
-            return None;
+            return false;
         }
         // Above what it applied, up to the closed mark, no write the view lacks can be at or below `at`.
         if !crate::closed_ts::view_serves_at(at, self.closed) {
             Decline::Early.count();
-            return None;
+            return false;
         }
         if self.lacks_resolution() {
             Decline::Resolved.count();
-            return None;
+            return false;
         }
         if at < self.gc_floor {
             Decline::Other.count();
-            return None;
+            return false;
         }
         if self.gone(now) {
             Decline::Expired.count();
-            return None;
+            return false;
         }
-        self.scan_versions(cache, (start, end), part, at, (&mut supply, &mut pause))
+        true
     }
 
     /// The documents of `[start, end)` at `ts`, at most `part.docs`, the scan of
@@ -841,10 +858,46 @@ impl RangeView {
         (examine, blocks, begun): (usize, usize, &Begun),
         now: impl FnOnce() -> Nanos,
         concern: ReadConcern,
+        supply: impl FnMut(&BlockNeed) -> bool,
+        keep: (impl FnMut(&[&[u8]]) -> u64, &dyn Fn(&dyn Zones) -> bool),
+    ) -> Option<Matched> {
+        let ts = self.applied_for((start, end), (examine, begun), now, concern)?;
+        self.matching_versions(cache, (start, end), (examine, blocks), ts, supply, keep)
+    }
+
+    /// As [`RangeView::scan_matching_begun`], at `at`, a mark the caller fixed (a SQL statement's, 025 FR-023,
+    /// FR-052): the view serves it as [`RangeView::scan_at_pausing`] does, the versions above `at` passed over, and
+    /// `block` rules out the data blocks whose zone maps hold no document `keep` accepts (a fragment's dynamic
+    /// filters). `None` when the read goes to the core.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scan_matching_at(
+        &self,
+        cache: &mut ViewCache,
+        span: (&[u8], &[u8]),
+        (examine, blocks): (usize, usize),
+        at: Hlc,
+        now: impl FnOnce() -> Nanos,
+        concern: ReadConcern,
+        supply: impl FnMut(&BlockNeed) -> bool,
+        keep: (impl FnMut(&[&[u8]]) -> u64, &dyn Fn(&dyn Zones) -> bool),
+    ) -> Option<Matched> {
+        if !self.serves_at(span, examine, at, now, concern) {
+            return None;
+        }
+        self.matching_versions(cache, span, (examine, blocks), at, supply, keep)
+    }
+
+    /// The documents of `[start, end)` at `ts` that `keep` accepts, the scan of [`RangeView::scan_matching_begun`] and
+    /// [`RangeView::scan_matching_at`] once they fixed the mark.
+    fn matching_versions(
+        &self,
+        cache: &mut ViewCache,
+        (start, end): (&[u8], &[u8]),
+        (examine, blocks): (usize, usize),
+        ts: Hlc,
         mut supply: impl FnMut(&BlockNeed) -> bool,
         (mut keep, block): (impl FnMut(&[&[u8]]) -> u64, &dyn Fn(&dyn Zones) -> bool),
     ) -> Option<Matched> {
-        let ts = self.applied_for((start, end), (examine, begun), now, concern)?;
         let view = self.lsm.view_cached(cache);
         let mut scan = view.scan(start, end, ts);
         let mut out = Matched { ts, rows: Vec::new(), seen: Vec::new(), examined: 0, next: None };

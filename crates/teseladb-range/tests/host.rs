@@ -1336,6 +1336,52 @@ fn a_view_serves_a_read_at_a_fixed_mark_at_or_below_its_closed_mark_and_no_later
 }
 
 #[test]
+fn a_matching_scan_at_a_fixed_mark_gives_what_its_filter_accepts_of_that_mark_and_no_later_one() {
+    // 025 FR-023, FR-052: a leaf fragment's dynamic filters run where its range's view reads the documents at the
+    // statement's mark, the versions above it passed over; a mark above the closed one goes to the core.
+    let mut n = Node::new();
+    let key = |i: u8| vec![1, b'k', i];
+    n.host.views().ask_closed();
+    for i in 0..6u8 {
+        n.mutate(&key(i), Box::new(SetKey(key(i), Some(i))), MAJORITY);
+        n.settle();
+    }
+    let first = n.host.views().get(G).expect("the view").applied_mark();
+    // Later writes: one more document the filter accepts, and a new value of one it accepted.
+    n.mutate(&key(6), Box::new(SetKey(key(6), Some(6))), MAJORITY);
+    n.mutate(&key(2), Box::new(SetKey(key(2), Some(9))), MAJORITY);
+    n.settle();
+    let view = n.host.views().get(G).expect("the view");
+    let now = n.now;
+    let mut cache = ViewCache::default();
+    let span: (&[u8], &[u8]) = (&[1, b'k'], &[1, b'l']);
+    let mut at = |mark| {
+        view.scan_matching_at(
+            &mut cache,
+            span,
+            (100, 64),
+            mark,
+            || now,
+            ReadConcern::Local,
+            |_| false,
+            (each(|v| v[0] % 2 == 0), &|_: &dyn Zones| true),
+        )
+    };
+    let then = at(first).expect("served at the first mark");
+    assert_eq!(then.ts, first);
+    let kept: Vec<(Vec<u8>, u8)> = then.rows.iter().map(|(k, (_, v))| (k.clone(), v[0])).collect();
+    assert_eq!(
+        kept,
+        vec![(key(0), 0), (key(2), 2), (key(4), 4)],
+        "the values of that mark, the even ones"
+    );
+    assert_eq!((then.examined, then.seen.clone()), (6, vec![1, 3, 5]));
+    let mut past = view.closed_mark();
+    past.logical += 1;
+    assert!(at(past).is_none(), "a mark above the view's closed mark goes to the core");
+}
+
+#[test]
 fn views_close_at_what_they_applied_and_read_no_clock_while_no_statement_asks_for_closed_marks() {
     // FR-084, MQL at rest: without a SQL statement the core publishes its views without reading the
     // last index of each range nor the clock; a view closes at what it applied. A statement's ask
