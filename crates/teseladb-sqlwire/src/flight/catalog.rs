@@ -1,6 +1,8 @@
 //! The catalog commands of Flight SQL (025 FR-076): `CommandGetCatalogs`, `CommandGetDbSchemas`, `CommandGetTables`,
-//! `CommandGetTableTypes` and `CommandGetSqlInfo`, each with the fixed schema Flight SQL gives it and its rows, in
-//! the order Flight SQL asks for (catalog, schema, table).
+//! `CommandGetTableTypes`, `CommandGetSqlInfo` and the keys (`CommandGetPrimaryKeys`: `_id` of each collection;
+//! `CommandGetExportedKeys`, `CommandGetImportedKeys`, `CommandGetCrossReference`: none, the node declares no foreign
+//! key), each with the fixed schema Flight SQL gives it and its rows, in the order Flight SQL asks for (catalog,
+//! schema, table).
 //!
 //! `GetFlightInfo` gives the schema alone without listing anything; `DoGet` lists. A table's columns are described
 //! only when the command asks for them (`include_schema`) and only for the tables its patterns keep: describing one
@@ -16,7 +18,7 @@ use teseladb_columns::buffer::ScalarBuffer;
 use teseladb_columns::schema::{DataType, Field, Schema, UnionFields, UnionMode};
 use teseladb_http::grpc::{Code, Status};
 
-use super::messages::Command;
+use super::messages::{Command, TableRef};
 use super::service::{FlightEngine, InfoValue, TableEntry, internal, schema_bytes};
 
 /// The kinds of tables.
@@ -156,9 +158,49 @@ pub fn schema(command: &Command) -> Option<Schema> {
             Field::new("info_name", DataType::UInt32, false),
             Field::new("value", DataType::Union(info_union_fields(), UnionMode::Dense), false),
         ],
+        Command::GetPrimaryKeys(_) => vec![
+            utf8("catalog_name", true),
+            utf8("db_schema_name", true),
+            utf8("table_name", false),
+            utf8("column_name", false),
+            utf8("key_name", true),
+            Field::new("key_sequence", DataType::Int32, false),
+        ],
+        Command::GetExportedKeys(_)
+        | Command::GetImportedKeys(_)
+        | Command::GetCrossReference { .. } => vec![
+            utf8("pk_catalog_name", true),
+            utf8("pk_db_schema_name", true),
+            utf8("pk_table_name", false),
+            utf8("pk_column_name", false),
+            utf8("fk_catalog_name", true),
+            utf8("fk_db_schema_name", true),
+            utf8("fk_table_name", false),
+            utf8("fk_column_name", false),
+            Field::new("key_sequence", DataType::Int32, false),
+            utf8("fk_key_name", true),
+            utf8("pk_key_name", true),
+            Field::new("update_rule", DataType::UInt8, false),
+            Field::new("delete_rule", DataType::UInt8, false),
+        ],
         _ => return None,
     };
     Some(Schema::new(fields))
+}
+
+/// The column every collection is keyed by, and the name of its key: the node's primary key of a table.
+pub const PRIMARY_KEY: &str = "_id";
+/// See [`PRIMARY_KEY`].
+pub const PRIMARY_KEY_NAME: &str = "_id_";
+
+/// The tables `CommandGetPrimaryKeys` names, by exact names (no patterns): only collections (`TABLE`) have one.
+fn keyed_tables(table: &TableRef, engine: &mut dyn FlightEngine) -> Vec<TableEntry> {
+    let schema_wanted = |s: &str| table.db_schema.as_deref().is_none_or(|d| d == s);
+    let table_wanted = |t: &TableEntry| t.name == table.table && t.kind == TABLE_TYPES[0];
+    let mut tables = engine.tables(&schema_wanted, &table_wanted, false);
+    tables.retain(|t| schema_wanted(t.schema.as_str()) && table_wanted(t));
+    tables.sort_by(|a, b| a.schema.cmp(&b.schema));
+    tables
 }
 
 fn text(values: Vec<Option<String>>) -> ArrayRef {
@@ -226,6 +268,32 @@ pub fn batch(command: &Command, engine: &mut dyn FlightEngine) -> Result<RecordB
             rows(command, columns)
         }
         Command::GetSqlInfo { info } => sql_info(command, info, engine),
+        Command::GetPrimaryKeys(table) => {
+            let tables = if catalog_matches(&table.catalog) {
+                keyed_tables(table, engine)
+            } else {
+                Vec::new()
+            };
+            let n = tables.len();
+            rows(
+                command,
+                vec![
+                    text(vec![Some(catalog.clone()); n]),
+                    text(tables.iter().map(|t| Some(t.schema.clone())).collect()),
+                    text(tables.iter().map(|t| Some(t.name.clone())).collect()),
+                    text(vec![Some(PRIMARY_KEY.to_owned()); n]),
+                    text(vec![Some(PRIMARY_KEY_NAME.to_owned()); n]),
+                    Rc::new(Int32Array::from(vec![1; n])),
+                ],
+            )
+        }
+        // The node declares no foreign keys: none references a table, and a table references none.
+        Command::GetExportedKeys(_)
+        | Command::GetImportedKeys(_)
+        | Command::GetCrossReference { .. } => {
+            let schema = schema(command).ok_or_else(|| internal("a schema of keys"))?;
+            Ok(RecordBatch::new_empty(Rc::new(schema)))
+        }
         _ => Err(Status::new(Code::Unimplemented, "a command the node does not serve")),
     }
 }
