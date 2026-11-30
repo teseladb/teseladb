@@ -16,7 +16,7 @@
 //!   give all their groups once, and each step gives the stretch of them its budget pays for.
 
 mod groups;
-mod weigh;
+pub(crate) mod weigh;
 
 use std::collections::VecDeque;
 use std::rc::Rc;
