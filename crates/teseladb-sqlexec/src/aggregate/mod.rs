@@ -535,6 +535,7 @@ impl HashAggregate {
                     early.push(self.take_states(part)?);
                 }
             }
+            self.outside.hold(&env.memory, self.held());
             return Ok(Some(early));
         }
         if self.group_by.is_empty() {
@@ -553,6 +554,9 @@ impl HashAggregate {
             return Ok(());
         }
         let states = self.take_states(part)?;
+        // The accumulators gave their states, which are buffers now: what they held is given back to the statement
+        // before the states are encoded, not at the next rows read.
+        self.outside.hold(&env.memory, self.held());
         if self.codec.is_none() {
             self.codec = Some(SpillCodec::try_new(self.state_schema.clone())?);
         }
@@ -686,6 +690,11 @@ impl HashAggregate {
                         .clamp(1, env.batch_rows);
                     let values = self.mode != AggregateMode::Partial;
                     let out = self.take_stretch(part, values, from, count)?;
+                    if from == 0 {
+                        // The accumulators gave all the groups of the partition as columns: their hold is given
+                        // back, the columns are buffers.
+                        self.outside.hold(&env.memory, self.held());
+                    }
                     budget.charge_units(out.num_rows() as u64);
                     let given = from + out.num_rows();
                     let (next, given) =
