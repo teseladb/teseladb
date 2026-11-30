@@ -843,6 +843,11 @@ pub fn encode_restore(
         s.tenants.encode(e);
         s.security.encode(e);
         s.security.encode_keys(e);
+        // The archive's manifests (025 FR-068) after them, only when there are some: a backup
+        // without archive is written as before it. A backup always carries its security.
+        if catalog.has_archive() {
+            catalog.encode_archive(e);
+        }
     }
 }
 
@@ -851,7 +856,7 @@ pub fn decode_restore(
     d: &mut Decoder<'_>,
 ) -> Result<(crate::catalog::Catalog, crate::indexes::Indexes, Option<RestoredSecurity>), DecodeError>
 {
-    let catalog = crate::catalog::Catalog::decode(d)?;
+    let mut catalog = crate::catalog::Catalog::decode(d)?;
     let indexes = crate::indexes::Indexes::decode(d)?;
     if d.remaining() == 0 {
         return Ok((catalog, indexes, None));
@@ -859,5 +864,8 @@ pub fn decode_restore(
     let tenants = crate::tenants::Tenants::decode(d)?;
     let mut security = crate::security::Security::decode(d)?;
     security.decode_keys(d)?;
+    if d.remaining() > 0 {
+        catalog.decode_archive(d)?;
+    }
     Ok((catalog, indexes, Some(RestoredSecurity { tenants, security })))
 }

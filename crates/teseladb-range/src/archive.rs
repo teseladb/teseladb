@@ -210,6 +210,19 @@ impl Archive {
         })
     }
 
+    /// Whether a read at `read` hides the version of `key` whose stored value is `value` (the
+    /// LSM's value, its tag first): a document whose rule field is a date of a window released at
+    /// or below the mark. What is not a document, or has no date there, is never hidden.
+    #[must_use]
+    pub fn hides_stored(&self, key: &[u8], value: &[u8], read: Hlc) -> bool {
+        let Some(f) = self.of(key) else { return false };
+        if f.released.is_empty() || value.first() != Some(&teseladb_lsm::DOCUMENT_VALUE) {
+            return false;
+        }
+        let Ok(doc) = teseladb_keys::stored::raw(&value[1..]) else { return false };
+        date_of(doc, &f.field).is_some_and(|d| self.hides(key, d, read))
+    }
+
     /// What a read at `read` does with a data block whose keys go from `first` to `last` (both
     /// included) and whose rule field's dates, as its zone map gives them, lie in `dates`
     /// (`None`: the zone map does not know, or a document has a value that is not a date).

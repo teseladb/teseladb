@@ -133,7 +133,7 @@ pub use candidates::{ScanPlan, scan_plans};
 pub use columnar::{ColumnChoice, ColumnStep, Columns, column_choices};
 pub use entry::{Kind, RangeTombstone};
 pub use error::LsmError;
-pub use gc::GcTable;
+pub use gc::{GcTable, ReleasedDrop};
 pub use ingest::FileRef;
 pub use lsm::{
     Commit, Completions, EntryWrite, Lsm, MIN_CORE_CACHE, Polled, Pressure, SHARED_CACHE_PERCENT,
