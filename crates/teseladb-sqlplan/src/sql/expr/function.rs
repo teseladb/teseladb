@@ -1088,7 +1088,7 @@ fn all_unique(params: &[LambdaFunctionParameter]) -> bool {
         _ => {
             let mut set = HashSet::with_capacity_and_hasher(
                 params.len(),
-                crate::common::hasher::DefaultHashBuilder::default(),
+                teseladb_columns::hash_table::DefaultHashBuilder::default(),
             );
 
             params
