@@ -338,3 +338,144 @@ mod ord {
         assert_eq!(places, vec![4, 1, 4, 2]);
     }
 }
+
+mod arith {
+    use teseladb_columns::array::{
+        Array, ArrayRef, BooleanArray, Date32Array, Float64Array, Int32Array, UInt8Array,
+    };
+    use teseladb_columns::compute::arith::aggregate::{max, min, sum, sum_checked};
+    use teseladb_columns::compute::arith::arity::{binary, unary};
+    use teseladb_columns::compute::arith::bitwise::bitwise_and;
+    use teseladb_columns::compute::arith::boolean::{and, and_kleene, is_null, not, or_kleene};
+    use teseladb_columns::compute::arith::numeric::{add, add_wrapping, div, mul, neg, rem, sub};
+    use teseladb_columns::compute::arith::temporal::{DatePart, date_part};
+
+    fn integers(array: &ArrayRef) -> Vec<Option<i32>> {
+        array.as_any().downcast_ref::<Int32Array>().expect("integers").iter().collect()
+    }
+
+    fn flags(array: &BooleanArray) -> Vec<Option<bool>> {
+        array.iter().collect()
+    }
+
+    #[test]
+    fn a_sum_of_two_arrays_is_null_where_either_is() {
+        let left = Int32Array::from(vec![Some(1), None, Some(3)]);
+        let right = Int32Array::from(vec![10, 20, 30]);
+
+        let total = add(&left, &right).expect("one type");
+        let difference = sub(&right, &left).expect("one type");
+
+        assert_eq!(integers(&total), vec![Some(11), None, Some(33)]);
+        assert_eq!(integers(&difference), vec![Some(9), None, Some(27)]);
+    }
+
+    #[test]
+    fn an_overflow_is_an_error_and_wraps_when_asked() {
+        let most = Int32Array::from(vec![i32::MAX]);
+        let one = Int32Array::from(vec![1]);
+
+        let checked = add(&most, &one);
+        let wrapped = add_wrapping(&most, &one).expect("one type");
+
+        assert!(checked.is_err());
+        assert_eq!(integers(&wrapped), vec![Some(i32::MIN)]);
+    }
+
+    #[test]
+    fn a_division_by_zero_is_an_error_for_integers_and_infinite_for_floats() {
+        let whole = div(&Int32Array::from(vec![1]), &Int32Array::from(vec![0]));
+        let float =
+            div(&Float64Array::from(vec![1.0]), &Float64Array::from(vec![0.0])).expect("one type");
+
+        assert!(whole.is_err());
+        let float = float.as_any().downcast_ref::<Float64Array>().expect("doubles");
+        assert_eq!(float.value(0), f64::INFINITY);
+    }
+
+    #[test]
+    fn an_array_is_computed_with_one_value_and_with_itself() {
+        let values = Int32Array::from(vec![Some(7), None, Some(-9)]);
+        let four = Int32Array::new_scalar(4);
+
+        let product = mul(&values, &four).expect("one type");
+        let remainder = rem(&values, &four).expect("one type");
+        let negated = neg(&values).expect("a signed type");
+
+        assert_eq!(integers(&product), vec![Some(28), None, Some(-36)]);
+        assert_eq!(integers(&remainder), vec![Some(3), None, Some(-1)]);
+        assert_eq!(integers(&negated), vec![Some(-7), None, Some(9)]);
+    }
+
+    #[test]
+    fn the_logic_of_three_values_knows_what_a_null_cannot_change() {
+        let left = BooleanArray::from(vec![Some(true), Some(false), None, None]);
+        let right = BooleanArray::from(vec![None, None, Some(false), Some(true)]);
+
+        let both = and_kleene(&left, &right).expect("one length");
+        let either = or_kleene(&left, &right).expect("one length");
+        let strict = and(&left, &right).expect("one length");
+
+        assert_eq!(flags(&both), vec![None, Some(false), Some(false), None]);
+        assert_eq!(flags(&either), vec![Some(true), None, None, Some(true)]);
+        assert_eq!(flags(&strict), vec![None, None, None, None]);
+    }
+
+    #[test]
+    fn a_negation_keeps_the_nulls_and_a_null_can_be_asked_for() {
+        let values = BooleanArray::from(vec![Some(true), None, Some(false)]);
+
+        let negated = not(&values).expect("booleans");
+        let missing = is_null(&values).expect("any array");
+
+        assert_eq!(flags(&negated), vec![Some(false), None, Some(true)]);
+        assert_eq!(flags(&missing), vec![Some(false), Some(true), Some(false)]);
+    }
+
+    #[test]
+    fn an_aggregate_skips_the_nulls_and_has_no_value_without_values() {
+        let values = Int32Array::from(vec![Some(5), None, Some(-2), Some(9)]);
+        let none = Int32Array::from(vec![None, None]);
+
+        assert_eq!((sum(&values), min(&values), max(&values)), (Some(12), Some(-2), Some(9)));
+        assert_eq!((sum(&none), min(&none), max(&none)), (None, None, None));
+        assert_eq!(sum_checked(&values).expect("no overflow"), Some(12));
+        assert!(sum_checked(&Int32Array::from(vec![i32::MAX, 1])).is_err());
+    }
+
+    #[test]
+    fn a_function_goes_over_the_values_of_one_array_or_of_two() {
+        let left = Int32Array::from(vec![Some(1), None, Some(3)]);
+        let right = Int32Array::from(vec![Some(10), Some(20), None]);
+
+        let doubled: Int32Array = unary(&left, |value| value * 2);
+        let joined: Int32Array = binary(&left, &right, |a, b| a + b).expect("one length");
+
+        assert_eq!(doubled.iter().collect::<Vec<_>>(), vec![Some(2), None, Some(6)]);
+        assert_eq!(joined.iter().collect::<Vec<_>>(), vec![Some(11), None, None]);
+    }
+
+    #[test]
+    fn the_bits_of_two_arrays_are_combined_one_by_one() {
+        let left = UInt8Array::from(vec![Some(0b1100), None]);
+        let right = UInt8Array::from(vec![Some(0b1010), Some(1)]);
+
+        let common = bitwise_and(&left, &right).expect("one length");
+
+        assert_eq!(common.iter().collect::<Vec<_>>(), vec![Some(0b1000), None]);
+    }
+
+    #[test]
+    fn a_part_of_a_date_is_read_from_its_days() {
+        // 19,782 days after the first of 1970 is the 29th of February of 2024.
+        let dates = Date32Array::from(vec![Some(19_782), None]);
+
+        let year = date_part(&dates, DatePart::Year).expect("a date");
+        let month = date_part(&dates, DatePart::Month).expect("a date");
+        let day = date_part(&dates, DatePart::Day).expect("a date");
+
+        assert_eq!(integers(&year), vec![Some(2024), None]);
+        assert_eq!(integers(&month), vec![Some(2), None]);
+        assert_eq!(integers(&day), vec![Some(29), None]);
+    }
+}

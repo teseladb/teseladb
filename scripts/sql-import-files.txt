@@ -78,6 +78,14 @@ brought	crates/teseladb-columns/src/buffer/util/bit_iterator.rs
 brought	crates/teseladb-columns/src/buffer/util/bit_mask.rs
 brought	crates/teseladb-columns/src/buffer/util/bit_util.rs
 brought	crates/teseladb-columns/src/buffer/util/mod.rs
+brought	crates/teseladb-columns/src/compute/arith/aggregate.rs
+brought	crates/teseladb-columns/src/compute/arith/arithmetic.rs
+brought	crates/teseladb-columns/src/compute/arith/arity.rs
+brought	crates/teseladb-columns/src/compute/arith/bitwise.rs
+brought	crates/teseladb-columns/src/compute/arith/boolean.rs
+brought	crates/teseladb-columns/src/compute/arith/mod.rs
+brought	crates/teseladb-columns/src/compute/arith/numeric.rs
+brought	crates/teseladb-columns/src/compute/arith/temporal.rs
 brought	crates/teseladb-columns/src/compute/cmp/mod.rs
 brought	crates/teseladb-columns/src/compute/ord/cmp.rs
 brought	crates/teseladb-columns/src/compute/ord/comparator.rs
@@ -178,6 +186,7 @@ own	crates/teseladb-columns/src/time/datetime.rs
 own	crates/teseladb-columns/src/time/delta.rs
 own	crates/teseladb-columns/src/time/instant.rs
 own	crates/teseladb-columns/src/time/mod.rs
+own	crates/teseladb-columns/src/time/text.rs
 own	crates/teseladb-columns/src/time/zone.rs
 own	crates/teseladb-sqlparse-derive/src/lib.rs
 own	crates/teseladb-sqlparse/src/depth.rs

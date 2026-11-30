@@ -673,3 +673,218 @@ mod instants {
         assert_eq!(FixedOffset::west_opt(-86_400), None);
     }
 }
+
+mod calendar {
+    use teseladb_columns::time::{Datelike, FixedOffset, NaiveDate, TimeZone, Utc, Weekday};
+
+    fn date(year: i32, month: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(year, month, day).expect("a date of the calendar")
+    }
+
+    #[test]
+    fn a_date_has_its_weekday_from_any_day_of_the_week() {
+        // The first of January of 1970 was a Thursday.
+        let days = [
+            Weekday::Thu,
+            Weekday::Fri,
+            Weekday::Sat,
+            Weekday::Sun,
+            Weekday::Mon,
+            Weekday::Tue,
+            Weekday::Wed,
+        ];
+        for (offset, expected) in days.into_iter().enumerate() {
+            assert_eq!(date(1970, 1, 1 + offset as u32).weekday(), expected);
+        }
+        assert_eq!(date(2024, 2, 29).weekday(), Weekday::Thu);
+        assert_eq!(date(1, 1, 1).weekday(), Weekday::Mon);
+        assert_eq!(date(-1, 12, 31).weekday(), Weekday::Fri);
+    }
+
+    #[test]
+    fn a_weekday_counts_its_days_from_monday_or_from_sunday() {
+        assert_eq!(
+            (Weekday::Mon.num_days_from_monday(), Weekday::Mon.num_days_from_sunday()),
+            (0, 1)
+        );
+        assert_eq!(
+            (Weekday::Sun.num_days_from_monday(), Weekday::Sun.num_days_from_sunday()),
+            (6, 0)
+        );
+        assert_eq!(
+            (Weekday::Sat.num_days_from_monday(), Weekday::Sat.num_days_from_sunday()),
+            (5, 6)
+        );
+    }
+
+    #[test]
+    fn the_week_of_a_date_near_the_new_year_may_be_of_another_year() {
+        let week = |year, month, day| {
+            let week = date(year, month, day).iso_week();
+            (week.year(), week.week())
+        };
+        assert_eq!(week(2024, 2, 29), (2024, 9));
+        // The year 2021 started on a Friday: its first days are of the last week of 2020, which had 53.
+        assert_eq!(week(2021, 1, 1), (2020, 53));
+        assert_eq!(week(2021, 1, 4), (2021, 1));
+        // The last days of 2024 are of the first week of 2025.
+        assert_eq!(week(2024, 12, 30), (2025, 1));
+        assert_eq!(week(2026, 12, 31), (2026, 53));
+    }
+
+    #[test]
+    fn a_date_has_its_quarter_and_its_day_of_the_year() {
+        assert_eq!((date(2024, 1, 1).quarter(), date(2024, 1, 1).ordinal()), (1, 1));
+        assert_eq!((date(2024, 3, 31).quarter(), date(2024, 4, 1).quarter()), (1, 2));
+        assert_eq!((date(2024, 12, 31).quarter(), date(2024, 12, 31).ordinal()), (4, 366));
+        assert_eq!(date(2023, 12, 31).ordinal(), 365);
+    }
+
+    #[test]
+    fn a_date_with_a_time_and_an_instant_have_the_date_their_clocks_show() {
+        let late = date(2024, 12, 31).and_hms_opt(23, 30, 0).expect("a time of day");
+        assert_eq!((late.year(), late.month(), late.day(), late.ordinal()), (2024, 12, 31, 366));
+        assert_eq!(
+            (late.weekday(), late.quarter(), late.iso_week().year()),
+            (Weekday::Tue, 4, 2025)
+        );
+
+        // Half an hour before midnight in UTC is the next day an hour to the east.
+        let instant = Utc.from_utc_datetime(&late);
+        let east =
+            instant.with_timezone(&FixedOffset::east_opt(3_600).expect("an offset under a day"));
+        assert_eq!((instant.year(), instant.day(), instant.weekday()), (2024, 31, Weekday::Tue));
+        assert_eq!((east.year(), east.month(), east.day(), east.ordinal()), (2025, 1, 1, 1));
+        assert_eq!((east.weekday(), east.quarter(), east.iso_week().week()), (Weekday::Wed, 1, 1));
+    }
+}
+
+mod edges {
+    use teseladb_columns::time::{Datelike, FixedOffset, NaiveDate, TimeZone, Timelike, Utc};
+
+    #[test]
+    fn an_instant_whose_zone_shows_a_day_past_the_last_date_still_has_its_parts() {
+        let last = NaiveDate::from_ymd_opt(262_142, 12, 31).expect("the last date");
+        let late = Utc.from_utc_datetime(&last.and_hms_opt(23, 30, 0).expect("a time of day"));
+        let east =
+            late.with_timezone(&FixedOffset::east_opt(3_600).expect("an offset under a day"));
+
+        assert_eq!((east.year(), east.month(), east.day(), east.ordinal()), (262_143, 1, 1, 1));
+        assert_eq!((east.hour(), east.minute(), east.time().second()), (0, 30, 0));
+        assert_eq!(
+            east.weekday().num_days_from_monday(),
+            (last.weekday().num_days_from_monday() + 1) % 7,
+            "the day after the last date"
+        );
+        assert_eq!(
+            (east.quarter(), east.iso_week().week() >= 52 || east.iso_week().week() == 1),
+            (1, true)
+        );
+    }
+
+    #[test]
+    fn an_instant_whose_zone_shows_a_day_before_the_first_date_still_has_its_parts() {
+        let first = NaiveDate::from_ymd_opt(-262_143, 1, 1).expect("the first date");
+        let early = Utc.from_utc_datetime(&first.and_hms_opt(0, 30, 0).expect("a time of day"));
+        let west =
+            early.with_timezone(&FixedOffset::west_opt(3_600).expect("an offset under a day"));
+
+        assert_eq!((west.year(), west.month(), west.day()), (-262_144, 12, 31));
+        assert_eq!(
+            (west.hour(), west.minute(), west.num_seconds_from_midnight()),
+            (23, 30, 84_600)
+        );
+        assert_eq!(
+            (west.weekday().num_days_from_monday() + 1) % 7,
+            first.weekday().num_days_from_monday(),
+            "the day before the first date"
+        );
+    }
+}
+
+mod text {
+    use teseladb_columns::time::{DateTime, Datelike, NaiveDate, ParseError, Timelike};
+
+    /// A date known when the program is built.
+    const TURN_OF_THE_CENTURY: NaiveDate = NaiveDate::from_ymd_opt(2000, 1, 1).unwrap();
+    const DAYS_TO_THE_TURN: i64 = TURN_OF_THE_CENTURY
+        .signed_duration_since(NaiveDate::from_ymd_opt(1970, 1, 1).unwrap())
+        .num_days();
+
+    fn read(text: &str) -> Result<(i64, u32, i32), ParseError> {
+        DateTime::parse_from_rfc3339(text).map(|instant| {
+            (
+                instant.timestamp(),
+                instant.timestamp_subsec_nanos(),
+                instant.offset().local_minus_utc(),
+            )
+        })
+    }
+
+    #[test]
+    fn a_date_is_built_and_measured_before_the_program_runs() {
+        assert_eq!(DAYS_TO_THE_TURN, 10_957);
+        assert_eq!(TURN_OF_THE_CENTURY.to_epoch_days(), 10_957);
+    }
+
+    #[test]
+    fn an_instant_is_read_with_its_zone_written_as_a_letter_or_as_an_offset() {
+        assert_eq!(read("1970-01-01T00:00:00Z"), Ok((0, 0, 0)));
+        assert_eq!(read("2010-04-01T04:00:20Z"), Ok((1_270_094_420, 0, 0)));
+        assert_eq!(read("1960-01-30T04:23:20z"), Ok((-313_097_800, 0, 0)));
+        assert_eq!(read("2024-02-29t12:00:00+02:00"), Ok((1_709_200_800, 0, 7_200)));
+        assert_eq!(read("2024-02-29 12:00:00-05:30"), Ok((1_709_227_800, 0, -19_800)));
+        // The minus sign of the typographers is read as the hyphen is.
+        assert_eq!(read("2024-02-29 12:00:00\u{2212}05:30"), Ok((1_709_227_800, 0, -19_800)));
+    }
+
+    #[test]
+    fn the_fraction_of_a_second_is_read_to_the_nanosecond_and_no_further() {
+        assert_eq!(read("1970-01-01T00:00:01.5Z"), Ok((1, 500_000_000, 0)));
+        assert_eq!(read("1970-01-01T00:00:01.000000001Z"), Ok((1, 1, 0)));
+        assert_eq!(read("1970-01-01T00:00:01.1234567899999Z"), Ok((1, 123_456_789, 0)));
+    }
+
+    #[test]
+    fn a_leap_second_is_read_as_the_last_second_with_a_second_more_of_nanoseconds() {
+        let instant =
+            DateTime::parse_from_rfc3339("2016-12-31T23:59:60.25Z").expect("a leap second");
+        assert_eq!((instant.second(), instant.nanosecond()), (59, 1_250_000_000));
+        assert_eq!((instant.year(), instant.month(), instant.day()), (2016, 12, 31));
+        // Any minute may be written with a second 60: it stays in the second 59, with a whole second of nanoseconds.
+        assert_eq!(read("2016-12-31T23:58:60Z"), Ok((1_483_228_739, 1_000_000_000, 0)));
+    }
+
+    #[test]
+    fn a_text_that_is_not_an_instant_says_why() {
+        assert_eq!(read("1970-01-01T00:00:0"), Err(ParseError::TooShort));
+        assert_eq!(read("1970-01-01T00:00:00"), Err(ParseError::TooShort));
+        assert_eq!(read("1970-01-01T00:00:00+02"), Err(ParseError::TooShort));
+        assert_eq!(read("1970-01-01T00:00:00+02:0"), Err(ParseError::TooShort));
+        assert_eq!(read("1970-01-01T00:00:00."), Err(ParseError::TooShort));
+        assert_eq!(read("1970-01-01T00:00:00Z "), Err(ParseError::TooLong));
+        assert_eq!(read("1970-01-01T00:00:00+02:000"), Err(ParseError::TooLong));
+        assert_eq!(read("1970/01/01T00:00:00Z"), Err(ParseError::Invalid));
+        assert_eq!(read("1970-01-01X00:00:00Z"), Err(ParseError::Invalid));
+        assert_eq!(read("197a-01-01T00:00:00Z"), Err(ParseError::Invalid));
+        assert_eq!(read("1970-01-01T00:00:00.xZ"), Err(ParseError::Invalid));
+        assert_eq!(read("1970-01-01T00:00:00*02:00"), Err(ParseError::Invalid));
+        assert_eq!(read("1970-01-01T00:00:00+0200"), Err(ParseError::Invalid));
+        assert_eq!(read("1970-02-30T00:00:00Z"), Err(ParseError::OutOfRange));
+        assert_eq!(read("1970-13-01X00:00:00Z"), Err(ParseError::OutOfRange));
+        assert_eq!(read("1970-01-01T24:00:00Z"), Err(ParseError::OutOfRange));
+        assert_eq!(read("1970-01-01T00:00:00+02:60"), Err(ParseError::OutOfRange));
+        assert_eq!(read("1970-01-01T00:00:00+24:00"), Err(ParseError::OutOfRange));
+        assert_eq!(ParseError::TooLong.to_string(), "trailing input");
+    }
+
+    #[test]
+    fn a_date_with_a_time_has_the_time_of_its_clock() {
+        let moment = TURN_OF_THE_CENTURY.and_hms_nano_opt(13, 14, 15, 16).expect("a time of day");
+        assert_eq!(
+            (moment.hour(), moment.minute(), moment.second(), moment.nanosecond()),
+            (13, 14, 15, 16)
+        );
+        assert_eq!(moment.num_seconds_from_midnight(), 47_655);
+    }
+}

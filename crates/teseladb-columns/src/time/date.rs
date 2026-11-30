@@ -41,17 +41,20 @@ impl NaiveDate {
 
     /// The date of a year, a month from 1 and a day from 1, when the calendar has it and it is within the bounds.
     #[must_use]
-    pub fn from_ymd_opt(year: i32, month: u32, day: u32) -> Option<Self> {
-        let (wide_year, wide_month, wide_day) = (i64::from(year), i64::from(month), i64::from(day));
-        if !(FIRST_YEAR..=LAST_YEAR).contains(&year)
-            || !(1..=MONTHS_OF_YEAR).contains(&wide_month)
-            || !(1..=month_len(wide_year, wide_month)).contains(&wide_day)
+    pub const fn from_ymd_opt(year: i32, month: u32, day: u32) -> Option<Self> {
+        // A constant function has no conversion to a wider number but the cast, which loses nothing here.
+        let (wide_year, wide_month, wide_day) = (year as i64, month as i64, day as i64);
+        if year < FIRST_YEAR
+            || year > LAST_YEAR
+            || wide_month < 1
+            || wide_month > MONTHS_OF_YEAR
+            || wide_day < 1
+            || wide_day > month_len(wide_year, wide_month)
         {
             return None;
         }
-        i32::try_from(days_from_civil(wide_year, wide_month, wide_day))
-            .ok()
-            .map(|days| Self { days })
+        // A date of a year within the bounds has a day number of 32 bits.
+        Some(Self { days: days_from_civil(wide_year, wide_month, wide_day) as i32 })
     }
 
     /// The date so many days from 1970-01-01, when it is within the bounds.
@@ -215,8 +218,8 @@ impl NaiveDate {
 
     /// The days from another date to this one, as a duration.
     #[must_use]
-    pub fn signed_duration_since(&self, other: Self) -> TimeDelta {
-        TimeDelta::days(i64::from(self.days) - i64::from(other.days))
+    pub const fn signed_duration_since(&self, other: Self) -> TimeDelta {
+        TimeDelta::days(self.days as i64 - other.days as i64)
     }
 }
 
@@ -245,5 +248,153 @@ impl fmt::Debug for NaiveDate {
 impl fmt::Display for NaiveDate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(self, f)
+    }
+}
+
+/// A day of the week.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Weekday {
+    /// Monday.
+    Mon,
+    /// Tuesday.
+    Tue,
+    /// Wednesday.
+    Wed,
+    /// Thursday.
+    Thu,
+    /// Friday.
+    Fri,
+    /// Saturday.
+    Sat,
+    /// Sunday.
+    Sun,
+}
+
+impl Weekday {
+    /// The days of the week in the order the calendar counts them from a day number: Sunday first.
+    const FROM_SUNDAY: [Weekday; 7] =
+        [Self::Sun, Self::Mon, Self::Tue, Self::Wed, Self::Thu, Self::Fri, Self::Sat];
+
+    /// The days since the last Monday: 0 for a Monday and 6 for a Sunday.
+    #[must_use]
+    pub fn num_days_from_monday(&self) -> u32 {
+        (self.num_days_from_sunday() + 6) % 7
+    }
+
+    /// The days since the last Sunday: 0 for a Sunday and 6 for a Saturday.
+    #[must_use]
+    pub fn num_days_from_sunday(&self) -> u32 {
+        match self {
+            Self::Sun => 0,
+            Self::Mon => 1,
+            Self::Tue => 2,
+            Self::Wed => 3,
+            Self::Thu => 4,
+            Self::Fri => 5,
+            Self::Sat => 6,
+        }
+    }
+}
+
+/// The week of a date in the calendar of weeks of ISO 8601, whose year starts on the Monday of the week that has
+/// the fourth of January.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct IsoWeek {
+    year: i32,
+    week: u32,
+}
+
+impl IsoWeek {
+    /// The year the week belongs to, which near the first of January may not be the date's.
+    #[must_use]
+    pub fn year(&self) -> i32 {
+        self.year
+    }
+
+    /// The week of that year, from 1 to 53.
+    #[must_use]
+    pub fn week(&self) -> u32 {
+        self.week
+    }
+}
+
+/// What has a date in the Gregorian calendar.
+pub trait Datelike {
+    /// The year.
+    fn year(&self) -> i32;
+    /// The month, from 1.
+    fn month(&self) -> u32;
+    /// The day of the month, from 1.
+    fn day(&self) -> u32;
+    /// The day of the year, from 1.
+    fn ordinal(&self) -> u32;
+    /// The day of the week.
+    fn weekday(&self) -> Weekday;
+    /// The week in the calendar of weeks.
+    fn iso_week(&self) -> IsoWeek;
+
+    /// The quarter of the year, from 1 to 4.
+    fn quarter(&self) -> u32 {
+        (self.month() - 1) / 3 + 1
+    }
+}
+
+/// A day by its number from 1970-01-01, which may be a day past the bounds of the dates: the one the clocks of a
+/// zone show at an instant next to the first or the last date.
+#[derive(Clone, Copy)]
+pub(super) struct Day(pub(super) i64);
+
+impl Datelike for Day {
+    fn year(&self) -> i32 {
+        // A day within a day of the bounds of the dates has a year of 32 bits.
+        civil_from_days(self.0).0 as i32
+    }
+
+    fn month(&self) -> u32 {
+        civil_from_days(self.0).1 as u32
+    }
+
+    fn day(&self) -> u32 {
+        civil_from_days(self.0).2 as u32
+    }
+
+    fn ordinal(&self) -> u32 {
+        let first = days_from_civil(civil_from_days(self.0).0, 1, 1);
+        (self.0 - first + 1) as u32
+    }
+
+    fn weekday(&self) -> Weekday {
+        Weekday::FROM_SUNDAY[teseladb_tz::civil::weekday(self.0) as usize]
+    }
+
+    fn iso_week(&self) -> IsoWeek {
+        let (year, week) = teseladb_tz::civil::iso_week(self.0);
+        IsoWeek { year: year as i32, week: week as u32 }
+    }
+}
+
+impl Datelike for NaiveDate {
+    fn year(&self) -> i32 {
+        NaiveDate::year(self)
+    }
+
+    fn month(&self) -> u32 {
+        NaiveDate::month(self)
+    }
+
+    fn day(&self) -> u32 {
+        NaiveDate::day(self)
+    }
+
+    fn ordinal(&self) -> u32 {
+        NaiveDate::ordinal(self)
+    }
+
+    fn weekday(&self) -> Weekday {
+        Day(i64::from(self.days)).weekday()
+    }
+
+    fn iso_week(&self) -> IsoWeek {
+        Day(i64::from(self.days)).iso_week()
     }
 }

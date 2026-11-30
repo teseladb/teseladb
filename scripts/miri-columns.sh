@@ -36,7 +36,8 @@ STRETCHES=(
   "filter|--lib -- compute::select::filter:: compute::select::take:: compute::select::zip::"
   "select|--lib -- compute::select:: --skip select::coalesce:: --skip select::filter:: --skip select::take:: --skip select::zip::"
   "ord|--lib -- compute::ord::"
-  "rest|--lib -- --skip buffer:: --skip array:: --skip compute::select:: --skip compute::ord::"
+  "arith|--lib -- compute::arith::"
+  "rest|--lib -- --skip buffer:: --skip array:: --skip compute::select:: --skip compute::ord:: --skip compute::arith::"
   "outside|--test *"
   "examples|--doc"
 )

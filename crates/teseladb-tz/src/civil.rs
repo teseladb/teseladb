@@ -11,7 +11,7 @@ const DAYS_TO_EPOCH: i64 = 719_468;
 /// Days from 1970-01-01 to `year-month-day` (Howard Hinnant's algorithm, public domain).
 #[inline]
 #[must_use]
-pub fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+pub const fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let shifted = if month <= 2 { year - 1 } else { year };
     let era = shifted.div_euclid(400);
     let year_of_era = shifted - era * 400;
@@ -40,14 +40,14 @@ pub fn civil_from_days(days: i64) -> (i64, i64, i64) {
 /// Whether a year has a 29th of February.
 #[inline]
 #[must_use]
-pub fn leap(year: i64) -> bool {
+pub const fn leap(year: i64) -> bool {
     (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
 }
 
 /// The days of a month of a year.
 #[inline]
 #[must_use]
-pub fn month_len(year: i64, month: i64) -> i64 {
+pub const fn month_len(year: i64, month: i64) -> i64 {
     match month {
         2 if leap(year) => 29,
         2 => 28,

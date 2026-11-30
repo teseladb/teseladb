@@ -61,7 +61,14 @@ impl<Tz: TimeZone> DateTime<Tz> {
     /// The time of day of the instant in its zone.
     #[must_use]
     pub fn time(&self) -> NaiveTime {
-        self.naive_local().time()
+        self.local().1
+    }
+
+    /// The day and the time of day the clocks of the zone show. Next to the first and the last date the day may
+    /// be one no date has, and it still has a year and a day of the week.
+    fn local(&self) -> (super::date::Day, NaiveTime) {
+        let (time, days) = self.datetime.time().shifted(self.offset.fix().local_minus_utc());
+        (super::date::Day(i64::from(self.datetime.date().to_epoch_days()) + days), time)
     }
 
     /// The offset of the zone at the instant.
@@ -327,5 +334,32 @@ where
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} {}", self.naive_local(), self.offset)
+    }
+}
+
+/// The date of an instant is the one its zone's clocks show, also when that day is past the bounds of the dates.
+impl<Tz: TimeZone> super::Datelike for DateTime<Tz> {
+    fn year(&self) -> i32 {
+        self.local().0.year()
+    }
+
+    fn month(&self) -> u32 {
+        self.local().0.month()
+    }
+
+    fn day(&self) -> u32 {
+        self.local().0.day()
+    }
+
+    fn ordinal(&self) -> u32 {
+        self.local().0.ordinal()
+    }
+
+    fn weekday(&self) -> super::Weekday {
+        self.local().0.weekday()
+    }
+
+    fn iso_week(&self) -> super::IsoWeek {
+        self.local().0.iso_week()
     }
 }

@@ -107,3 +107,51 @@ impl fmt::Display for NaiveDateTime {
         write!(f, "{} {}", self.date, self.time)
     }
 }
+
+impl super::Datelike for NaiveDateTime {
+    fn year(&self) -> i32 {
+        self.date.year()
+    }
+
+    fn month(&self) -> u32 {
+        self.date.month()
+    }
+
+    fn day(&self) -> u32 {
+        self.date.day()
+    }
+
+    fn ordinal(&self) -> u32 {
+        self.date.ordinal()
+    }
+
+    fn weekday(&self) -> super::Weekday {
+        super::Datelike::weekday(&self.date)
+    }
+
+    fn iso_week(&self) -> super::IsoWeek {
+        super::Datelike::iso_week(&self.date)
+    }
+}
+
+impl super::Timelike for NaiveDateTime {
+    fn hour(&self) -> u32 {
+        self.time.hour()
+    }
+
+    fn minute(&self) -> u32 {
+        self.time.minute()
+    }
+
+    fn second(&self) -> u32 {
+        self.time.second()
+    }
+
+    fn nanosecond(&self) -> u32 {
+        self.time.nanosecond()
+    }
+
+    fn num_seconds_from_midnight(&self) -> u32 {
+        self.time.num_seconds_from_midnight()
+    }
+}
