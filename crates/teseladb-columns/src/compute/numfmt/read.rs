@@ -14,8 +14,6 @@ pub(super) struct Written {
     pub(super) negative: bool,
     pub(super) digits: u64,
     pub(super) exponent: i64,
-    /// Whether the text had more digits than `digits` holds: the rest are in neither field.
-    pub(super) cut: bool,
 }
 
 /// The most digits that always fit 64 bits.
@@ -40,78 +38,58 @@ fn eight_digits(text: &[u8], at: usize) -> Option<u64> {
     Some(low.wrapping_add(high) >> 32)
 }
 
-/// The number a text is, when the whole of it is a sign, digits with or without a point and an exponent. A name
-/// as `inf`, and anything that is not a number, give `None`.
-pub(super) fn scan(text: &[u8]) -> Option<Written> {
-    let mut at = 0;
-    let negative = match text.first() {
-        Some(b'-') => {
-            at = 1;
-            true
-        }
-        Some(b'+') => {
-            at = 1;
-            false
-        }
-        _ => false,
-    };
-    let mut digits = 0_u64;
-    // The digits kept, without the zeros before the first one that is not zero.
-    let mut kept = 0;
-    let mut cut = false;
-    // How many places the point moves for the digits kept to be a whole number.
-    let mut exponent = 0_i64;
-    let whole_from = at;
-    while kept + 8 <= WHOLE_DIGITS {
-        let Some(eight) = eight_digits(text, at) else { break };
-        // The zeros before the first digit that is not zero take no room.
-        kept += if digits == 0 {
-            eight.checked_ilog10().map_or(0, |tens| tens as usize + 1)
-        } else {
-            8
-        };
-        digits = digits * 100_000_000 + eight;
+/// The digits from `at` on, added to `digits`. Returns where they end. A number of more digits than 64 bits hold
+/// wraps around: the caller counts them.
+#[inline(always)]
+fn digits_from(text: &[u8], mut at: usize, digits: &mut u64) -> usize {
+    while let Some(eight) = eight_digits(text, at) {
+        *digits = digits.wrapping_mul(100_000_000).wrapping_add(eight);
         at += 8;
     }
-    while let Some(digit) = text.get(at).filter(|byte| byte.is_ascii_digit()) {
-        if kept < WHOLE_DIGITS {
-            digits = digits * 10 + u64::from(digit - b'0');
-            kept += usize::from(digits != 0);
-        } else {
-            cut |= *digit != b'0';
-            exponent += 1;
+    while at < text.len() {
+        let digit = text[at].wrapping_sub(b'0');
+        if digit > 9 {
+            break;
         }
+        *digits = digits.wrapping_mul(10).wrapping_add(u64::from(digit));
         at += 1;
     }
-    let mut any = at > whole_from;
+    at
+}
+
+/// The number a text is, when the whole of it is a sign, digits with or without a point and an exponent, and its
+/// digits fit 64 bits. A name as `inf`, a number of more digits and anything that is not a number give `None`.
+#[inline(always)]
+pub(super) fn scan(text: &[u8]) -> Option<Written> {
+    let (negative, first) = match text.first() {
+        Some(b'-') => (true, 1),
+        Some(b'+') => (false, 1),
+        _ => (false, 0),
+    };
+    let mut digits = 0_u64;
+    let mut at = digits_from(text, first, &mut digits);
+    let mut count = at - first;
+    // How many places the point moves for the digits to be a whole number.
+    let mut exponent = 0_i64;
     if text.get(at) == Some(&b'.') {
-        at += 1;
-        let fraction_from = at;
-        while kept + 8 <= WHOLE_DIGITS {
-            let Some(eight) = eight_digits(text, at) else { break };
-            kept += if digits == 0 {
-                eight.checked_ilog10().map_or(0, |tens| tens as usize + 1)
-            } else {
-                8
-            };
-            digits = digits * 100_000_000 + eight;
-            exponent -= 8;
-            at += 8;
-        }
-        while let Some(digit) = text.get(at).filter(|byte| byte.is_ascii_digit()) {
-            if kept < WHOLE_DIGITS {
-                digits = digits * 10 + u64::from(digit - b'0');
-                kept += usize::from(digits != 0);
-                exponent -= 1;
-            } else {
-                cut |= *digit != b'0';
-            }
-            at += 1;
-        }
-        any |= at > fraction_from;
+        let from = at + 1;
+        at = digits_from(text, from, &mut digits);
+        count += at - from;
+        exponent = -((at - from) as i64);
     }
-    if !any {
+    if count == 0 {
         return None;
+    }
+    if count > WHOLE_DIGITS {
+        // The zeros before the first digit that is not zero take no room. What still has more digits than
+        // always fit is left to the caller.
+        let zeros = text[first..]
+            .iter()
+            .take_while(|byte| matches!(byte, b'0' | b'.'))
+            .filter(|byte| **byte == b'0');
+        if count - zeros.count() > WHOLE_DIGITS {
+            return None;
+        }
     }
     if matches!(text.get(at), Some(b'e' | b'E')) {
         at += 1;
@@ -128,10 +106,14 @@ pub(super) fn scan(text: &[u8]) -> Option<Written> {
         };
         let from = at;
         let mut written = 0_i64;
-        while let Some(digit) = text.get(at).filter(|byte| byte.is_ascii_digit()) {
+        while at < text.len() {
+            let digit = text[at].wrapping_sub(b'0');
+            if digit > 9 {
+                break;
+            }
             // Past this no float is anything but zero or infinite, and the sum still fits.
             if written < 100_000 {
-                written = written * 10 + i64::from(digit - b'0');
+                written = written * 10 + i64::from(digit);
             }
             at += 1;
         }
@@ -140,7 +122,7 @@ pub(super) fn scan(text: &[u8]) -> Option<Written> {
         }
         exponent += if minus { -written } else { written };
     }
-    (at == text.len()).then_some(Written { negative, digits, exponent, cut })
+    (at == text.len()).then_some(Written { negative, digits, exponent })
 }
 
 /// What a kind of float needs to be put together from decimal digits.
@@ -288,16 +270,12 @@ fn nearest<T: Binary>(digits: u64, power: i64) -> Option<(u64, i32)> {
 /// The float nearest to a written number, or `None` when this method does not settle it.
 #[inline]
 pub(super) fn float<T: Binary>(written: Written) -> Option<T> {
-    let Written { negative, digits, exponent, cut } = written;
-    if !cut && digits <= T::EXACT_DIGITS && (-T::EXACT_POWER..=T::EXACT_POWER).contains(&exponent) {
+    let Written { negative, digits, exponent } = written;
+    if digits <= T::EXACT_DIGITS && (-T::EXACT_POWER..=T::EXACT_POWER).contains(&exponent) {
         // Both the digits and the power of ten are exact floats, and one operation rounds once.
         return Some(T::exact(digits, exponent, negative));
     }
     let (mantissa, field) = nearest::<T>(digits, exponent)?;
-    if cut && nearest::<T>(digits + 1, exponent)? != (mantissa, field) {
-        // The digits left out could tip the rounding.
-        return None;
-    }
     Some(T::from_parts(mantissa, field, negative))
 }
 
@@ -365,24 +343,17 @@ mod tests {
 
     #[test]
     fn a_number_is_scanned_into_its_digits_and_its_power_of_ten() {
-        let written =
-            |negative, digits, exponent, cut| Some(Written { negative, digits, exponent, cut });
-        assert_eq!(scan(b"12.5"), written(false, 125, -1, false));
-        assert_eq!(scan(b"-1e3"), written(true, 1, 3, false));
-        assert_eq!(scan(b"+.5E-2"), written(false, 5, -3, false));
-        assert_eq!(scan(b"7."), written(false, 7, 0, false));
-        assert_eq!(
-            scan(b"000123456789012345678"),
-            written(false, 123_456_789_012_345_678, 0, false)
-        );
-        assert_eq!(
-            scan(b"12345678901234567890"),
-            written(false, 1_234_567_890_123_456_789, 1, false)
-        );
-        assert_eq!(
-            scan(b"1234567890123456789.01"),
-            written(false, 1_234_567_890_123_456_789, 0, true)
-        );
+        let written = |negative, digits, exponent| Some(Written { negative, digits, exponent });
+        assert_eq!(scan(b"12.5"), written(false, 125, -1));
+        assert_eq!(scan(b"-1e3"), written(true, 1, 3));
+        assert_eq!(scan(b"+.5E-2"), written(false, 5, -3));
+        assert_eq!(scan(b"7."), written(false, 7, 0));
+        assert_eq!(scan(b"000123456789012345678"), written(false, 123_456_789_012_345_678, 0));
+        assert_eq!(scan(b"0.0000000000000000000012"), written(false, 12, -22));
+        assert_eq!(scan(b"1234567890123456789"), written(false, 1_234_567_890_123_456_789, 0));
+        // Twenty digits may not fit 64 bits: such a number is left to the caller.
+        assert_eq!(scan(b"12345678901234567890"), None);
+        assert_eq!(scan(b"1234567890123456789.01"), None);
         for other in [
             &b""[..],
             b".",
