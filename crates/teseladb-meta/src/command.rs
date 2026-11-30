@@ -883,17 +883,25 @@ pub struct RestoredSecurity {
 /// Prefix of the Group 0 settings that hold the cluster parameters (`setClusterParameter`).
 pub const CLUSTER_PARAMETER_PREFIX: &[u8] = b"clusterParameter.";
 
-/// The cluster parameters a backup leaves out, which describe the cluster that holds them rather
-/// than its data: the feature compatibility version its nodes run (007 FR-027) and how it
-/// presents itself to the drivers, with its members' addresses (018 FR-007).
-pub const UNRESTORED_PARAMETERS: [&str; 2] =
-    ["featureCompatibilityVersion", "topologyPresentation"];
+/// The cluster parameters a backup leaves out, which describe the cluster that holds them or its
+/// state of the moment rather than how its data is kept: the feature compatibility version its
+/// nodes run (007 FR-027), how it presents itself to the drivers with its members' addresses
+/// (018 FR-007), and the write gates of `fsyncLock` and `setUserWriteBlockMode`, which a backup
+/// is often taken under and a restored cluster must not start with.
+pub const UNRESTORED_PARAMETERS: [&str; 4] =
+    ["featureCompatibilityVersion", "topologyPresentation", "fsyncLock", "userWriteBlockMode"];
+
+/// Prefixes of the names of cluster parameters a backup leaves out: the holds of a member of the
+/// presented replica set, one per host (`topologyHold.<host>`, 018).
+pub const UNRESTORED_PARAMETER_PREFIXES: [&str; 1] = ["topologyHold."];
 
 /// Whether the Group 0 setting `key` is a cluster parameter a backup carries and a restore sets.
 #[must_use]
 pub fn restorable_parameter(key: &[u8]) -> bool {
-    key.strip_prefix(CLUSTER_PARAMETER_PREFIX)
-        .is_some_and(|name| !UNRESTORED_PARAMETERS.iter().any(|u| u.as_bytes() == name))
+    key.strip_prefix(CLUSTER_PARAMETER_PREFIX).is_some_and(|name| {
+        !UNRESTORED_PARAMETERS.iter().any(|u| u.as_bytes() == name)
+            && !UNRESTORED_PARAMETER_PREFIXES.iter().any(|p| name.starts_with(p.as_bytes()))
+    })
 }
 
 /// The cluster parameters of Group 0's `settings` a backup carries ([`restorable_parameter`]).

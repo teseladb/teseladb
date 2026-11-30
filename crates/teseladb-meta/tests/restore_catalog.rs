@@ -331,6 +331,9 @@ fn a_backup_carries_the_cluster_parameters_and_a_restore_sets_them() {
     set(&mut src, param("teselaHistoryRetention"), value(600));
     set(&mut src, param("featureCompatibilityVersion"), value(1));
     set(&mut src, param("topologyPresentation"), value(2));
+    set(&mut src, param("topologyHold.n2:27017"), value(3));
+    set(&mut src, param("fsyncLock"), value(1));
+    set(&mut src, param("userWriteBlockMode"), value(1));
     let src_version = Document::new().with(FORMAT, 27_i64).to_bytes().unwrap();
     set(&mut src, node_key(NodeId(1)), src_version);
     let carried = restorable_parameters(&src.settings);
