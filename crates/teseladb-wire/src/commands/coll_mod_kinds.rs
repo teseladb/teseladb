@@ -423,6 +423,30 @@ pub fn create_archive<B: Backend + ?Sized>(
     Ok(Some(Value::Document(rule)))
 }
 
+/// Checks `create`'s archive `rule` (as [`create_archive`] gave it) against the kind of the
+/// collection about to be created, as `collMod` checks it once the collection exists (025 lane
+/// R47): a view, a capped collection or a rule `collMod` refuses creates nothing, instead of a
+/// collection left without the rule the command failed to set.
+///
+/// # Errors
+///
+/// What `collMod` gives for the same rule on a collection of that kind.
+pub fn check_create_rule(kind: &CollectionKind, rule: &Value) -> Result<(), CommandError> {
+    match kind {
+        CollectionKind::View { .. } => {
+            return Err(invalid(format!("option not supported on a view: {ARCHIVE}")));
+        }
+        CollectionKind::Capped { .. } => {
+            return Err(invalid("the archive rule is not supported on a capped collection"));
+        }
+        _ => {}
+    }
+    let Value::Document(d) = rule else {
+        return Err(wrong_type("create.archive", rule, "object"));
+    };
+    parse_rule(d, kind).map(|_| ())
+}
+
 /// The rule `asked` names, with the `timeField` of a time series as its field.
 fn parse_rule(asked: &Document, kind: &CollectionKind) -> Result<ArchiveRule, CommandError> {
     let missing = |f: &str| {

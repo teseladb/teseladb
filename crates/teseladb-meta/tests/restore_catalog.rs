@@ -387,3 +387,53 @@ fn a_backup_carries_the_cluster_parameters_and_a_restore_sets_them() {
     assert_eq!(other.settings.get(&node_key(NodeId(1))), None);
     assert_eq!(got(&other, "featureCompatibilityVersion"), None);
 }
+
+/// 025 lane R47: a changed backup file names cluster parameters of its own choosing; a restore
+/// sets only those of the allow list, never a name no command reads, a replica set hold, a write
+/// gate or the presentation, which a list of what is left out would have let through.
+#[test]
+fn a_restore_sets_only_the_cluster_parameters_of_the_allow_list() {
+    use teseladb_meta::command::{
+        CLUSTER_PARAMETER_PREFIX, RESTORED_PARAMETERS, SECURITY_PARAMETERS, restorable_parameter,
+    };
+    let param = |name: &str| [CLUSTER_PARAMETER_PREFIX, name.as_bytes()].concat();
+    let value = |n: i64| Document::new().with("seconds", n).to_bytes().unwrap();
+    for name in RESTORED_PARAMETERS {
+        assert!(restorable_parameter(&param(name)), "{name}");
+    }
+    for name in SECURITY_PARAMETERS {
+        assert!(RESTORED_PARAMETERS.contains(&name), "{name} is one a backup carries");
+    }
+    let refused = [
+        "someFutureParameter",
+        "topologyHold.n9:27017",
+        "fsyncLock",
+        "userWriteBlockMode",
+        "topologyPresentation",
+        "featureCompatibilityVersion",
+        "teselaHistoryRetention.extra",
+        "",
+    ];
+    for name in refused {
+        assert!(!restorable_parameter(&param(name)), "{name}");
+    }
+    assert!(!restorable_parameter(b"teselaHistoryRetention"), "a setting without the prefix");
+
+    let mut forged = RestoredSecurity::default();
+    for name in refused {
+        forged.parameters.insert(param(name), value(1));
+    }
+    forged.parameters.insert(param("teselaHistoryRetention"), value(600));
+    let restore = Group0Command::RestoreCatalog {
+        catalog: Box::new(Default::default()),
+        indexes: Box::new(Default::default()),
+        security: Some(Box::new(forged)),
+    };
+    let mut dst = cluster();
+    let before = dst.settings.clone();
+    assert_eq!(run(&mut dst, restore), Group0Result::Ok);
+    for name in refused {
+        assert_eq!(dst.settings.get(&param(name)), before.get(&param(name)), "{name}");
+    }
+    assert_eq!(dst.settings.get(&param("teselaHistoryRetention")), Some(&value(600)));
+}
