@@ -238,7 +238,9 @@ fn rewrite(expr: &Expr, reads: &CatalogueReads) -> Option<Expr> {
             }
         }
         Expr::Subquery(query) if reads_an_empty_table(query, reads) => parsed(NULL_TEXT),
-        Expr::CompoundFieldAccess { root, access_chain } => index_key_at(root, access_chain, reads),
+        Expr::CompoundFieldAccess { root, access_chain } => {
+            index_key_at(root, access_chain, reads).or_else(|| composite_fields(root, access_chain))
+        }
         _ => None,
     }
 }
@@ -266,6 +268,41 @@ fn index_key_at(root: &Expr, chain: &[AccessExpr], reads: &CatalogueReads) -> Op
         _ => return None,
     };
     parsed(&format!("{column}[({index}) + 1]"))
+}
+
+/// `(expr).field`, the protocol's access to a field of a composite value (Metabase's primary keys read
+/// `(information_schema._pg_expandarray(con.conkey)).n` and `(result.KEYS).x`), as the planner's `expr['field']`:
+/// the planner, as the original's, takes a dot after an expression only with a quoted name. A chain that starts with
+/// names (`t.c`, `s.t.c`) names a column up to its first subscript and keeps those dots. A name without quotes is
+/// folded to lower case, as any identifier.
+fn composite_fields(root: &Expr, chain: &[AccessExpr]) -> Option<Expr> {
+    let column_names = if matches!(root, Expr::Identifier(_)) {
+        chain
+            .iter()
+            .take_while(|access| matches!(access, AccessExpr::Dot(Expr::Identifier(_))))
+            .count()
+    } else {
+        0
+    };
+    let mut changed = false;
+    let access_chain: Vec<AccessExpr> = chain
+        .iter()
+        .enumerate()
+        .map(|(at, access)| match access {
+            AccessExpr::Dot(Expr::Identifier(name)) if at >= column_names => {
+                changed = true;
+                let field = match name.quote_style {
+                    Some(_) => name.value.clone(),
+                    None => name.value.to_lowercase(),
+                };
+                AccessExpr::Subscript(Subscript::Index {
+                    index: Expr::Value(SqlValue::SingleQuotedString(field).with_empty_span()),
+                })
+            }
+            other => other.clone(),
+        })
+        .collect();
+    changed.then(|| Expr::CompoundFieldAccess { root: Box::new(root.clone()), access_chain })
 }
 
 /// `user` and `current_catalog`, written without parentheses.
@@ -1539,7 +1576,16 @@ mod tests {
             normalized(
                 "SELECT (information_schema._pg_expandarray(c.conkey)).n FROM pg_constraint c"
             ),
-            written("SELECT (unnest(pg_expandarray(c.conkey))).n FROM pg_constraint c")
+            written("SELECT (unnest(pg_expandarray(c.conkey)))['n'] FROM pg_constraint c")
+        );
+        // The field of a composite value after any expression; a column's qualified name keeps its dots.
+        assert_eq!(
+            normalized(
+                "SELECT r.k FROM (SELECT 1 AS k) r WHERE (r.KEYS).x = r.a.b AND (r.s).\"Y\" = 1"
+            ),
+            written(
+                "SELECT r.k FROM (SELECT 1 AS k) r WHERE (r.KEYS)['x'] = r.a.b AND (r.s)['Y'] = 1"
+            )
         );
         assert_eq!(
             normalized("SELECT array(SELECT rolname FROM pg_roles WHERE oid = 10 ORDER BY 1)"),
