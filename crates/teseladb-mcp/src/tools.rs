@@ -172,8 +172,8 @@ pub const TOOLS: &[Tool] = &[
     read(
         "sql",
         "Run a read-only SQL statement on a database (SELECT, WITH, EXPLAIN, SHOW); its rows come as data.",
-        &[DB, req("query", Kind::Str), BYTES],
-        &["rows", "rowsCount", "appliedLimits"],
+        &[DB, req("sql", Kind::Str), opt("parameters", Kind::Arr), BYTES],
+        &["columns", "rows", "count", "appliedLimits"],
     ),
     read(
         "count",

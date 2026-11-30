@@ -2250,18 +2250,22 @@
     "database": {
      "type": "string"
     },
-    "query": {
-     "type": "string"
+    "parameters": {
+     "items": {},
+     "type": "array"
     },
     "responseBytesLimit": {
      "default": 1048576,
      "type": "number"
+    },
+    "sql": {
+     "type": "string"
     }
    },
    "required": [
     "connectionId",
     "database",
-    "query"
+    "sql"
    ],
    "type": "object"
   },
@@ -2280,17 +2284,37 @@
      },
      "type": "array"
     },
+    "columns": {
+     "items": {
+      "additionalProperties": false,
+      "properties": {
+       "name": {
+        "type": "string"
+       },
+       "type": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "name",
+       "type"
+      ],
+      "type": "object"
+     },
+     "type": "array"
+    },
+    "count": {
+     "type": "number"
+    },
     "rows": {
      "items": {},
      "type": "array"
-    },
-    "rowsCount": {
-     "type": "number"
     }
    },
    "required": [
+    "columns",
     "rows",
-    "rowsCount",
+    "count",
     "appliedLimits"
    ],
    "type": "object"

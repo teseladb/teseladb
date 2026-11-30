@@ -3,13 +3,26 @@
 
 use std::fmt::Write;
 
-use crate::media::{BSON, CANONICAL_JSON, JSON};
+use crate::media::{ARROW_STREAM, BSON, CANONICAL_JSON, JSON};
 use crate::problem::PROBLEM_JSON;
 use crate::routes::{BASE, Op, ROUTES, Route};
 use teseladb_http::sse::EVENT_STREAM;
 
 /// The OpenAPI version of the document.
 pub const OPENAPI_VERSION: &str = "3.1.0";
+
+/// The body of `POST /v1/sql` (025 FR-073, contract `http-arrow-flight.md`).
+const SQL_BODY: &str = "{\"type\":\"object\",\"required\":[\"sql\"],\"additionalProperties\":false,\
+    \"properties\":{\"sql\":{\"type\":\"string\"},\"parameters\":{\"type\":\"array\"},\
+    \"database\":{\"type\":\"string\",\"minLength\":1},\"batchSize\":{\"type\":\"integer\",\"minimum\":0},\
+    \"maxTimeMS\":{\"type\":\"integer\",\"minimum\":0},\"readConcern\":{\"type\":\"object\"},\
+    \"readPreference\":{\"type\":\"object\"}}}";
+
+/// The JSON reply of `POST /v1/sql`: the columns, the rows as arrays in their order and the cursor's public id.
+const SQL_RESULT: &str = "{\"type\":\"object\",\"required\":[\"columns\",\"rows\",\"cursor\"],\
+    \"properties\":{\"columns\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"required\":[\"name\",\"type\"],\
+    \"properties\":{\"name\":{\"type\":\"string\"},\"type\":{\"type\":\"string\"}}}},\
+    \"rows\":{\"type\":\"array\",\"items\":{\"type\":\"array\"}},\"cursor\":{\"type\":[\"string\",\"null\"]}}}";
 
 /// The `operationId` of `route`: its method and path, unique in the table.
 pub fn operation_id(route: &Route) -> String {
@@ -50,17 +63,27 @@ fn operation(route: &Route) -> String {
     if !params.is_empty() {
         let _ = write!(o, ",\"parameters\":[{}]", params.join(","));
     }
+    if route.op == Op::Sql {
+        o.push_str(",\"x-teseladb-specification\":\"025\"");
+    }
     if route.body {
+        let (required, schema) =
+            if route.op == Op::Sql { (true, SQL_BODY) } else { (false, "{\"type\":\"object\"}") };
         let _ = write!(
             o,
-            ",\"requestBody\":{{\"required\":false,\"content\":{{{}}}}}",
-            content("{\"type\":\"object\"}")
+            ",\"requestBody\":{{\"required\":{required},\"content\":{{{}}}}}",
+            content(schema)
         );
     }
-    let ok = if matches!(route.op, Op::WatchCollection | Op::WatchDatabase | Op::WatchCluster) {
-        format!("\"{EVENT_STREAM}\":{{\"schema\":{{\"type\":\"string\"}}}}")
-    } else {
-        content("{\"type\":\"object\"}")
+    let ok = match route.op {
+        Op::WatchCollection | Op::WatchDatabase | Op::WatchCluster => {
+            format!("\"{EVENT_STREAM}\":{{\"schema\":{{\"type\":\"string\"}}}}")
+        }
+        Op::Sql => format!(
+            "{},\"{ARROW_STREAM}\":{{\"schema\":{{\"type\":\"string\",\"format\":\"binary\"}}}}",
+            content(SQL_RESULT)
+        ),
+        _ => content("{\"type\":\"object\"}"),
     };
     let _ = write!(
         o,
