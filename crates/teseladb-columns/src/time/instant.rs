@@ -274,6 +274,59 @@ impl<Tz: TimeZone> Timelike for DateTime<Tz> {
     fn num_seconds_from_midnight(&self) -> u32 {
         self.time().num_seconds_from_midnight()
     }
+
+    fn with_hour(&self, hour: u32) -> Option<Self> {
+        self.map_local(|local| local.with_hour(hour))
+    }
+
+    fn with_minute(&self, minute: u32) -> Option<Self> {
+        self.map_local(|local| local.with_minute(minute))
+    }
+
+    fn with_second(&self, second: u32) -> Option<Self> {
+        self.map_local(|local| local.with_second(second))
+    }
+
+    fn with_nanosecond(&self, nanosecond: u32) -> Option<Self> {
+        self.map_local(|local| local.with_nanosecond(nanosecond))
+    }
+}
+
+impl<Tz: TimeZone> DateTime<Tz> {
+    /// The instant whose local time is `change` of this one's, when the zone's clocks show that time once.
+    fn map_local(
+        &self,
+        change: impl FnOnce(NaiveDateTime) -> Option<NaiveDateTime>,
+    ) -> Option<Self> {
+        let local = change(self.naive_local())?;
+        self.timezone().from_local_datetime(&local).single()
+    }
+}
+
+impl<Tz: TimeZone> std::ops::Add<TimeDelta> for DateTime<Tz> {
+    type Output = Self;
+
+    /// The instant a duration after this one.
+    ///
+    /// # Panics
+    ///
+    /// When the instant falls out of the dates there are.
+    fn add(self, duration: TimeDelta) -> Self {
+        self.checked_add_signed(duration).expect("`DateTime + TimeDelta` overflowed")
+    }
+}
+
+impl<Tz: TimeZone> std::ops::Sub<TimeDelta> for DateTime<Tz> {
+    type Output = Self;
+
+    /// The instant a duration before this one.
+    ///
+    /// # Panics
+    ///
+    /// When the instant falls out of the dates there are.
+    fn sub(self, duration: TimeDelta) -> Self {
+        self.checked_sub_signed(duration).expect("`DateTime - TimeDelta` overflowed")
+    }
 }
 
 impl Default for DateTime<Utc> {
@@ -350,5 +403,21 @@ impl<Tz: TimeZone> super::Datelike for DateTime<Tz> {
 
     fn iso_week(&self) -> super::IsoWeek {
         self.local().0.iso_week()
+    }
+
+    fn with_year(&self, year: i32) -> Option<Self> {
+        self.map_local(|local| super::Datelike::with_year(&local, year))
+    }
+
+    fn with_month(&self, month: u32) -> Option<Self> {
+        self.map_local(|local| super::Datelike::with_month(&local, month))
+    }
+
+    fn with_day(&self, day: u32) -> Option<Self> {
+        self.map_local(|local| super::Datelike::with_day(&local, day))
+    }
+
+    fn with_ordinal(&self, ordinal: u32) -> Option<Self> {
+        self.map_local(|local| super::Datelike::with_ordinal(&local, ordinal))
     }
 }

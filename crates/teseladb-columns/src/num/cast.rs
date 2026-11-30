@@ -244,6 +244,18 @@ macro_rules! as_every_primitive {
 
 as_every_primitive!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64);
 
+impl Zero for crate::buffer::i256 {
+    #[inline]
+    fn zero() -> Self {
+        Self::ZERO
+    }
+
+    #[inline]
+    fn is_zero(&self) -> bool {
+        *self == Self::ZERO
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{AsPrimitive, NumCast, ToPrimitive, Zero, cast};

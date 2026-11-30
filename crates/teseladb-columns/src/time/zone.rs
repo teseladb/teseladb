@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use super::{DateTime, NaiveDateTime};
+use super::{DateTime, NaiveDate, NaiveDateTime};
 
 /// The seconds of a day, of an hour and of a minute, as an offset counts them.
 const DAY: i32 = 86_400;
@@ -43,6 +43,55 @@ pub trait TimeZone: Sized + Clone {
     #[expect(clippy::wrong_self_convention, reason = "the name the brought code calls it by")]
     fn from_utc_datetime(&self, utc: &NaiveDateTime) -> DateTime<Self> {
         DateTime::from_naive_utc_and_offset(*utc, self.offset_from_utc_datetime(utc))
+    }
+
+    /// The instants a date and time of the zone's clocks may be: none when the calendar or the zone does not have
+    /// it, two when the clocks showed it twice.
+    fn with_ymd_and_hms(
+        &self,
+        year: i32,
+        month: u32,
+        day: u32,
+        hour: u32,
+        minute: u32,
+        second: u32,
+    ) -> LocalResult<DateTime<Self>> {
+        match NaiveDate::from_ymd_opt(year, month, day)
+            .and_then(|date| date.and_hms_opt(hour, minute, second))
+        {
+            Some(local) => self.from_local_datetime(&local),
+            None => LocalResult::None,
+        }
+    }
+
+    /// The instant so many seconds and nanoseconds after the start of 1970, read in the zone; none when it is out
+    /// of the dates there are or the nanoseconds pass a second.
+    fn timestamp_opt(&self, seconds: i64, nanoseconds: u32) -> LocalResult<DateTime<Self>> {
+        match DateTime::from_timestamp(seconds, nanoseconds) {
+            Some(utc) => LocalResult::Single(self.from_utc_datetime(&utc.naive_utc())),
+            None => LocalResult::None,
+        }
+    }
+
+    /// The instant so many milliseconds after the start of 1970, read in the zone, when it is within the dates.
+    fn timestamp_millis_opt(&self, milliseconds: i64) -> LocalResult<DateTime<Self>> {
+        match DateTime::from_timestamp_millis(milliseconds) {
+            Some(utc) => LocalResult::Single(self.from_utc_datetime(&utc.naive_utc())),
+            None => LocalResult::None,
+        }
+    }
+
+    /// The instant so many microseconds after the start of 1970, read in the zone, when it is within the dates.
+    fn timestamp_micros(&self, microseconds: i64) -> LocalResult<DateTime<Self>> {
+        match DateTime::from_timestamp_micros(microseconds) {
+            Some(utc) => LocalResult::Single(self.from_utc_datetime(&utc.naive_utc())),
+            None => LocalResult::None,
+        }
+    }
+
+    /// The instant so many nanoseconds after the start of 1970, read in the zone: every count of 64 bits is one.
+    fn timestamp_nanos(&self, nanoseconds: i64) -> DateTime<Self> {
+        self.from_utc_datetime(&DateTime::from_timestamp_nanos(nanoseconds).naive_utc())
     }
 }
 

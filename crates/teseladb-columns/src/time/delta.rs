@@ -134,6 +134,25 @@ impl TimeDelta {
         Self::try_hours(hours).expect("TimeDelta::hours out of bounds")
     }
 
+    /// So many minutes, when they are within the bounds.
+    #[must_use]
+    pub const fn try_minutes(minutes: i64) -> Option<Self> {
+        match minutes.checked_mul(SECONDS_OF_MINUTE) {
+            Some(seconds) => Self::try_seconds(seconds),
+            None => None,
+        }
+    }
+
+    /// So many minutes.
+    ///
+    /// # Panics
+    ///
+    /// When they are out of the bounds.
+    #[must_use]
+    pub const fn minutes(minutes: i64) -> Self {
+        Self::try_minutes(minutes).expect("TimeDelta::minutes out of bounds")
+    }
+
     /// So many seconds, when they are within the bounds.
     #[must_use]
     pub const fn try_seconds(seconds: i64) -> Option<Self> {

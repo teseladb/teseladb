@@ -72,6 +72,18 @@ impl NaiveDate {
         }
     }
 
+    /// The next date, when there is one.
+    #[must_use]
+    pub const fn succ_opt(&self) -> Option<Self> {
+        Self::from_epoch_days(self.days + 1)
+    }
+
+    /// The date before, when there is one.
+    #[must_use]
+    pub const fn pred_opt(&self) -> Option<Self> {
+        Self::from_epoch_days(self.days - 1)
+    }
+
     /// The days from 1970-01-01 to this date.
     #[must_use]
     pub const fn to_epoch_days(&self) -> i32 {
@@ -343,6 +355,63 @@ pub trait Datelike {
     fn quarter(&self) -> u32 {
         (self.month() - 1) / 3 + 1
     }
+
+    /// The same day and month of another year, when that year has it.
+    fn with_year(&self, year: i32) -> Option<Self>
+    where
+        Self: Sized;
+
+    /// The same day of another month, from 1, when that month has it.
+    fn with_month(&self, month: u32) -> Option<Self>
+    where
+        Self: Sized;
+
+    /// The same day of another month, from 0, when that month has it.
+    fn with_month0(&self, month0: u32) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        self.with_month(month0.checked_add(1)?)
+    }
+
+    /// Another day of the same month, from 1, when the month has it.
+    fn with_day(&self, day: u32) -> Option<Self>
+    where
+        Self: Sized;
+
+    /// Another day of the same month, from 0, when the month has it.
+    fn with_day0(&self, day0: u32) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        self.with_day(day0.checked_add(1)?)
+    }
+
+    /// Another day of the same year, from 1, when the year has it.
+    fn with_ordinal(&self, ordinal: u32) -> Option<Self>
+    where
+        Self: Sized;
+
+    /// The days from the last day of the year 0: the first of January of the year 1 is day 1.
+    fn num_days_from_ce(&self) -> i32 {
+        let first =
+            days_from_civil(i64::from(self.year()), 1, 1) + i64::from(DAYS_FROM_CE_TO_EPOCH);
+        // A date the calendar of the columns reaches is within 32 bits of the first year.
+        (first + i64::from(self.ordinal()) - 1) as i32
+    }
+}
+
+/// The day number of a year, a month and a day, when the calendar has that day.
+fn checked_days(year: i64, month: i64, day: i64) -> Option<i64> {
+    ((1..=MONTHS_OF_YEAR).contains(&month) && day >= 1 && day <= month_len(year, month))
+        .then(|| days_from_civil(year, month, day))
+}
+
+/// The day number of a day of a year, from 1, when the year has it.
+fn checked_ordinal(year: i64, ordinal: u32) -> Option<i64> {
+    let first = days_from_civil(year, 1, 1);
+    let length = days_from_civil(year + 1, 1, 1) - first;
+    (ordinal >= 1 && i64::from(ordinal) <= length).then(|| first + i64::from(ordinal) - 1)
 }
 
 /// A day by its number from 1970-01-01, which may be a day past the bounds of the dates: the one the clocks of a
@@ -377,6 +446,25 @@ impl Datelike for Day {
         let (year, week) = teseladb_tz::civil::iso_week(self.0);
         IsoWeek { year: year as i32, week: week as u32 }
     }
+
+    fn with_year(&self, year: i32) -> Option<Self> {
+        let (_, month, day) = civil_from_days(self.0);
+        checked_days(i64::from(year), month, day).map(Day)
+    }
+
+    fn with_month(&self, month: u32) -> Option<Self> {
+        let (year, _, day) = civil_from_days(self.0);
+        checked_days(year, i64::from(month), day).map(Day)
+    }
+
+    fn with_day(&self, day: u32) -> Option<Self> {
+        let (year, month, _) = civil_from_days(self.0);
+        checked_days(year, month, i64::from(day)).map(Day)
+    }
+
+    fn with_ordinal(&self, ordinal: u32) -> Option<Self> {
+        checked_ordinal(civil_from_days(self.0).0, ordinal).map(Day)
+    }
 }
 
 impl Datelike for NaiveDate {
@@ -402,5 +490,26 @@ impl Datelike for NaiveDate {
 
     fn iso_week(&self) -> IsoWeek {
         Day(i64::from(self.days)).iso_week()
+    }
+
+    fn with_year(&self, year: i32) -> Option<Self> {
+        Self::from_ymd_opt(year, self.month(), self.day())
+    }
+
+    fn with_month(&self, month: u32) -> Option<Self> {
+        Self::from_ymd_opt(self.year(), month, self.day())
+    }
+
+    fn with_day(&self, day: u32) -> Option<Self> {
+        Self::from_ymd_opt(self.year(), self.month(), day)
+    }
+
+    fn with_ordinal(&self, ordinal: u32) -> Option<Self> {
+        let days = checked_ordinal(i64::from(self.year()), ordinal)?;
+        Self::from_epoch_days(i32::try_from(days).ok()?)
+    }
+
+    fn num_days_from_ce(&self) -> i32 {
+        NaiveDate::num_days_from_ce(self)
     }
 }

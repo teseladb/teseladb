@@ -1,0 +1,24 @@
+TeselaDB SQL functions
+
+This crate contains software derived from Apache DataFusion
+(https://github.com/apache/datafusion), version 56.0.0, commit
+7e7ae72a820e2bf87da1205b96639fba334ed2f7, and from Apache Arrow arrow-rs
+(https://github.com/apache/arrow-rs), version 60.1.0, commit
+b391e5af7dff9f6909af45c01f7dddb68ba08c0f, both licensed under the Apache License, Version 2.0
+(see LICENSE-APACHE).
+
+Apache DataFusion
+Copyright 2019-2026 The Apache Software Foundation
+
+Apache Arrow
+Copyright 2016-2026 The Apache Software Foundation
+
+This product includes software developed at
+The Apache Software Foundation (http://www.apache.org/).
+
+The derived files have been modified: the crates of the original are modules of this one; what
+a function shares is shared within one thread, counted without an atomic counter, and cannot be
+sent to another; the clock, the random generator and the time zone of a statement are given by
+the caller; regular expressions are compiled by the node's engine, digests are computed by the
+node's cryptographic crates and dates are the node's; identifiers, messages and comments that
+named other products were renamed or rewritten.

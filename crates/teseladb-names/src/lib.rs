@@ -3,6 +3,10 @@
 //! names them through these constants, and test data through [`expand`].
 #![forbid(unsafe_code)]
 
+/// The SQL function that casts a value to the column type its second argument names, as statements and the test
+/// files of the SQL write it (025 FR-005).
+pub const SQL_FUNCTION_CAST_BY_TYPE_NAME: &str = "arrow_cast";
+
 /// The name a router presents itself by: process name, presentation mode and `config` collection.
 pub const ROUTER: &str = "mongos";
 
