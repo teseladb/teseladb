@@ -68,6 +68,26 @@ fn a_peer_that_answers_nothing_turns_silent_and_the_others_stay_heard() {
     assert!(c.nodes[&f].core.silent_peers(c.now).is_empty(), "heard again");
 }
 
+/// The last index of a group's log, read on every poll by the views' publication (025 FR-084), is the one its whole
+/// status gives, on the leader and on a follower, before and after a write, and none for a group the core lacks.
+#[test]
+fn the_last_index_of_a_group_is_the_one_its_status_gives_without_building_it() {
+    let mut c = Cluster::new(3);
+    let l = c.elect();
+    let f = c.others(l)[0];
+    let same = |c: &Cluster, n| {
+        let core = &c.nodes[&n].core;
+        core.last_index(G) == core.status(G).map(|s| s.last_index)
+    };
+    assert!(same(&c, l) && same(&c, f));
+    let before = c.nodes[&l].core.last_index(G).expect("the group");
+    c.propose(l, b"a").unwrap();
+    c.ticks(5);
+    assert!(c.nodes[&l].core.last_index(G).expect("the group") > before, "the write is in the log");
+    assert!(same(&c, l) && same(&c, f));
+    assert_eq!(c.nodes[&l].core.last_index(GroupId(9_999)), None);
+}
+
 /// A quiet follower that stops hearing another follower stays quiet: only its leader's silence
 /// wakes it.
 #[test]

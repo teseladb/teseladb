@@ -180,6 +180,16 @@ fn failed(what: impl std::fmt::Display) -> teseladb_wire::error::CommandError {
     teseladb_wire::error::CommandError::new(teseladb_wire::error::INTERNAL_ERROR, what.to_string())
 }
 
+/// The times this process asked Group 0 for the archive keys ([`refresh`]).
+static REFRESHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many times this process asked Group 0 for the archive keys: none while no collection has
+/// an archive (025 FR-083, FR-084).
+#[must_use]
+pub fn refreshes() -> u64 {
+    REFRESHES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Takes the cluster's archive keys for this node ([`take`]) into `cell`, and records in Group 0
 /// its wrapping of each key it opened only through the shared form.
 ///
@@ -194,6 +204,7 @@ pub fn refresh(
     if own.is_none() && shared.is_none() {
         return Ok(());
     }
+    REFRESHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let h = Holder { node: backend.node_id(), own, shared };
     let keys = backend.archive_keys()?;
     let (rings, record) = take(&keys, &h);

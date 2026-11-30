@@ -304,13 +304,21 @@ pub struct NodeLogic {
     voting_op: Option<OpId>,
     /// The permanent learners last given to this node's cores (core 0).
     sent_learners: Option<Vec<NodeId>>,
+    /// The Group 0 index at which the permanent learners last went to every core: a tick at the same index does not
+    /// list them again (025 FR-084).
+    learners_at: Option<u64>,
     /// The record of this node's versions in Group 0 (007 FR-027), in flight.
     versions_op: Option<OpId>,
+    /// This node's versions record (its key and value), built at the first tick that knows the node.
+    versions_record: Option<(Vec<u8>, Vec<u8>)>,
     /// This node's archive (025 FR-060, FR-066): `--archive-url`, encryption at rest and the PKI;
     /// its versions say so.
     archive: crate::node_versions::ArchiveFlags,
     /// The nodes' tags last published for the client workers.
     sent_tags: Option<crate::routes::NodeTags>,
+    /// The Group 0 index at which the cluster's flags of the archive and the SQL (025) were last published: they
+    /// depend on Group 0's state alone, so a tick at the same index computes none of them (FR-084).
+    flags_at: Option<u64>,
     /// The tenants' states last published for the client workers (007 FR-034), and the index of
     /// Group 0 they were read at: they are read again only after Group 0 applies something.
     sent_tenants: Option<(u64, crate::routes::TenantStates)>,
@@ -411,9 +419,12 @@ impl NodeLogic {
             non_voting_pending: false,
             voting_op: None,
             sent_learners: None,
+            learners_at: None,
             versions_op: None,
+            versions_record: None,
             archive: crate::node_versions::ArchiveFlags::default(),
             sent_tags: None,
+            flags_at: None,
             sent_tenants: None,
             create_op: None,
             balance_op: None,
@@ -859,11 +870,18 @@ impl NodeLogic {
     /// at a time.
     fn announce_versions(&mut self) {
         let Some((id, _)) = &self.me else { return };
-        let (key, value) =
-            (crate::node_versions::key(*id), crate::node_versions::ours_with(self.archive));
-        let differ = self.group0().is_some_and(|sm| sm.settings.get(&key) != Some(&value));
+        // Built once: the record of this binary, its node and its archive never change while it runs, and a tick that
+        // rebuilt it (a key and a BSON document) cost three allocations (025 FR-084).
+        if self.versions_record.is_none() {
+            let record =
+                (crate::node_versions::key(*id), crate::node_versions::ours_with(self.archive));
+            self.versions_record = Some(record);
+        }
+        let Some((key, value)) = &self.versions_record else { return };
+        let differ = self.group0().is_some_and(|sm| sm.settings.get(key) != Some(value));
         if differ && self.versions_op.is_none() {
-            self.versions_op = self.send_group0(Group0Command::SetSetting { key, value });
+            let cmd = Group0Command::SetSetting { key: key.clone(), value: value.clone() };
+            self.versions_op = self.send_group0(cmd);
         }
     }
 
@@ -895,8 +913,14 @@ impl NodeLogic {
     /// 0). A core whose mailbox is full gets them again on the next turn.
     fn sync_learners(&mut self) {
         let Some(sm) = self.group0() else { return };
+        let applied = sm.applied;
+        // Every core has them as Group 0 held them at this index: nothing to list on this tick.
+        if self.learners_at == Some(applied) {
+            return;
+        }
         let set = sm.permanent_learners();
         if self.sent_learners.as_ref() == Some(&set) {
+            self.learners_at = Some(applied);
             return;
         }
         self.core.set_permanent_learners(&set);
@@ -916,6 +940,7 @@ impl NodeLogic {
             .count();
         if full == 0 && !self.cores.is_empty() {
             self.sent_learners = Some(set);
+            self.learners_at = Some(applied);
         }
     }
 
@@ -1083,6 +1108,37 @@ impl NodeLogic {
         }
     }
 
+    /// Publishes the cluster's flags of the cold tier and of the SQL frames for the client workers (core 0, 025 FR-056,
+    /// FR-060, FR-066), once per index Group 0 applied: each reads every node's versions record, so a tick at the same
+    /// index, on a node that receives no SQL, computes none of them (FR-083, FR-084).
+    fn sync_cluster_flags(&mut self) {
+        let (Some(routes), Some(sm)) = (&self.routes, self.group0()) else { return };
+        let applied = sm.applied;
+        if self.flags_at == Some(applied) {
+            return;
+        }
+        routes.publish_archive_ready(teseladb_meta::node_versions::all_archive(sm));
+        routes.publish_archive_unshared(teseladb_meta::node_versions::archive_keys_unshared(sm));
+        routes.publish_archive_encrypts(teseladb_meta::node_versions::any_encrypts(sm));
+        let sql_frames = crate::node_versions::sql_frames(sm);
+        routes.publish_sql_frames(sql_frames);
+        routes.publish_spanned_counts(sql_frames);
+        // `ClearedIndexes` is of the latest format of the archive's commands.
+        let cleared = teseladb_range::command::Command::ClearedIndexes {
+            start: Vec::new(),
+            end: Vec::new(),
+            from: Vec::new(),
+            to: Vec::new(),
+            low: 0,
+            high: 0,
+        };
+        routes.publish_archive_commands(crate::node_versions::reads_range_command(sm, &cleared));
+        if sm.bootstrapped() {
+            routes.publish_cluster_id(sm.cluster_id);
+        }
+        self.flags_at = Some(applied);
+    }
+
     /// Publishes the nodes' tags for the client workers when Group 0's change (core 0, FR-013),
     /// and the cluster's write gates (FR-029).
     fn sync_tags(&mut self) {
@@ -1097,25 +1153,7 @@ impl NodeLogic {
             routes.publish_fcv_limit(limit);
         }
         routes.publish_ordered_ids(crate::node_versions::ordered_ids(sm));
-        routes.publish_archive_ready(teseladb_meta::node_versions::all_archive(sm));
-        routes.publish_archive_unshared(teseladb_meta::node_versions::archive_keys_unshared(sm));
-        routes.publish_archive_encrypts(teseladb_meta::node_versions::any_encrypts(sm));
-        routes.publish_sql_frames(crate::node_versions::sql_frames(sm));
-        // `ClearedIndexes` is of the latest format of the archive's commands.
-        let cleared = teseladb_range::command::Command::ClearedIndexes {
-            start: Vec::new(),
-            end: Vec::new(),
-            from: Vec::new(),
-            to: Vec::new(),
-            low: 0,
-            high: 0,
-        };
-        routes.publish_archive_commands(crate::node_versions::reads_range_command(sm, &cleared));
-        if sm.bootstrapped() {
-            routes.publish_cluster_id(sm.cluster_id);
-        }
         routes.publish_partitions(crate::node_versions::partitions(sm));
-        routes.publish_spanned_counts(crate::node_versions::sql_frames(sm));
         let tags: crate::routes::NodeTags =
             sm.nodes.iter().map(|(id, n)| (*id, n.tags.clone())).collect();
         let applied = sm.applied;
@@ -1231,11 +1269,13 @@ impl NodeLogic {
     /// The peers this core's pings no longer hear (silent past the election timeout, a process that hangs with its
     /// connections open): each that turns silent counts once as lost for the native SQL, as a link that fails does.
     /// No message is added: the core already pings the peers of its groups.
+    /// Runs on every tick: while the silent peers stay the same (none, or a peer that stays down) it walks them without
+    /// allocating (025 FR-084).
     fn sql_silences(&mut self) {
-        let silent: BTreeSet<NodeId> = self.core.silent_peers(self.now).into_iter().collect();
-        if silent.is_empty() && self.sql_silent.is_empty() {
+        if !silences_changed(self.core.silent_peers_iter(self.now), &self.sql_silent) {
             return;
         }
+        let silent: BTreeSet<NodeId> = self.core.silent_peers_iter(self.now).collect();
         for node in silent.difference(&self.sql_silent) {
             crate::sql::peers::lost(*node);
         }
@@ -2030,6 +2070,19 @@ fn takes_away(cmd: &Group0Command) -> bool {
     }
 }
 
+/// Whether the peers silent now (`now`, each once) are not exactly `known`, the ones silent at the last tick; read
+/// without allocating, as every tick asks (025 FR-084).
+fn silences_changed(now: impl Iterator<Item = NodeId>, known: &BTreeSet<NodeId>) -> bool {
+    let mut count = 0_usize;
+    for node in now {
+        if !known.contains(&node) {
+            return true;
+        }
+        count += 1;
+    }
+    count != known.len()
+}
+
 /// Whether Group 0's leader takes `cmd` forwarded by node `from`: a node's own `SetNodeAddrs`,
 /// `NodeBoot` and `SetNodeTags`, what a range's leader asks for its range (`ReplicasSettled`,
 /// the split, the core change and the merge with their completions: Group 0 checks the epoch,
@@ -2117,6 +2170,7 @@ impl CoreLogic for NodeLogic {
         self.announce_tags();
         self.announce_versions();
         self.sync_tags();
+        self.sync_cluster_flags();
         self.create_range();
         self.balance();
         self.reassign_primary();
@@ -2725,6 +2779,26 @@ mod tests {
         });
     }
 
+    /// 025 FR-084: a tick whose silent peers are those of the tick before (none, or a node that stays down) changes
+    /// nothing and allocates nothing; one that gains or loses a silent peer does.
+    #[test]
+    fn the_silent_peers_change_only_when_one_turns_silent_or_is_heard_again() {
+        let known: BTreeSet<NodeId> = [NodeId(2), NodeId(4)].into_iter().collect();
+        let none = BTreeSet::new();
+        assert!(!silences_changed(std::iter::empty(), &none), "nobody silent, as before");
+        assert!(
+            !silences_changed([NodeId(2), NodeId(4)].into_iter(), &known),
+            "the same peers stay down"
+        );
+        assert!(
+            silences_changed([NodeId(2), NodeId(3), NodeId(4)].into_iter(), &known),
+            "one more"
+        );
+        assert!(silences_changed([NodeId(2)].into_iter(), &known), "one heard again");
+        assert!(silences_changed([NodeId(2), NodeId(5)].into_iter(), &known), "one for another");
+        assert!(silences_changed([NodeId(9)].into_iter(), &none), "the first one");
+    }
+
     #[test]
     fn every_node_records_its_tags_in_group_0() {
         let mut c = Cluster::new();
@@ -2787,6 +2861,15 @@ mod tests {
         // Started as a node does, knowing who it is: it records them through Group 0's leader.
         c.restart(2, &addr(2));
         c.run_until(|c| recorded(c, 2));
+        // 025 FR-084: the record is built once and kept, not rebuilt on every tick.
+        assert_eq!(c.logic(2).versions_record, Some((key(NodeId(2)), ours())));
+        let built = c.logic(2).versions_record.as_ref().map(|(_, v)| v.as_ptr());
+        c.step();
+        assert_eq!(
+            c.logic(2).versions_record.as_ref().map(|(_, v)| v.as_ptr()),
+            built,
+            "the same bytes, not a new copy"
+        );
         assert!(forward_allowed(
             &Group0Command::SetSetting { key: key(NodeId(2)), value: ours() },
             NodeId(2)
@@ -2884,6 +2967,77 @@ mod tests {
             answered.is_some()
         });
         assert!(matches!(answered, Some(CatalogAnswer::Done(_))), "{answered:?}");
+    }
+
+    /// 025 FR-083, FR-084: the cluster's flags of the archive and of the SQL frames read every node's versions record,
+    /// so core 0 computes them once per index Group 0 applies, not on every tick: a tick at the same index leaves what
+    /// the workers read as it is, and the next change of Group 0 publishes them again.
+    #[test]
+    fn the_cluster_flags_are_published_once_per_change_of_group0_not_on_every_tick() {
+        use crate::catalog_ops::CatalogAnswer;
+        let mut c = Cluster::new();
+        c.found();
+        c.run_until(|c| c.logic(1).view().bootstrapped);
+        let routes = SharedRoutes::default();
+        c.logic(1).routes = Some(routes.clone());
+        c.run_until(|_| routes.sql_frames());
+        let applied = |c: &mut Cluster| c.logic(1).group0().map(|sm| sm.applied);
+        // A tick in which Group 0 applied nothing: the flag a worker reads stays as it was put.
+        c.run_until(|c| {
+            let before = applied(c);
+            routes.publish_sql_frames(false);
+            c.step();
+            let idle = applied(c) == before;
+            idle && !routes.sql_frames()
+        });
+        assert_eq!(c.logic(1).flags_at, applied(&mut c));
+        let (tx, rx) = channel();
+        let set = CatalogReq::SetSetting { key: b"probe".to_vec(), value: b"1".to_vec() };
+        let now = c.now;
+        c.logic(1).on_message(NodeMsg::Catalog(set, tx), now);
+        let mut answered = None;
+        c.run_until(|_| {
+            answered = rx.try_recv().ok();
+            answered.is_some()
+        });
+        assert!(matches!(answered, Some(CatalogAnswer::Done(_))), "{answered:?}");
+        c.run_until(|_| routes.sql_frames());
+    }
+
+    /// 025 FR-080, FR-084: core 0 lists the permanent learners from Group 0 once per index it applies, not on every
+    /// tick. A core whose learners were changed behind core 0's back keeps them through ticks at the same index (core 0
+    /// did not look again) and gets Group 0's again at its next change.
+    #[test]
+    fn the_permanent_learners_are_listed_once_per_change_of_group0_not_on_every_tick() {
+        use crate::catalog_ops::CatalogAnswer;
+        let mut c = Cluster::new();
+        c.found();
+        c.run_until(|c| c.logic(1).view().bootstrapped);
+        let (own, _own_rx) = teseladb_io::engine::core_channel();
+        let now = c.now;
+        c.logic(1).on_message(NodeMsg::Cores(vec![own]), now);
+        let applied = |c: &mut Cluster| c.logic(1).group0().map(|sm| sm.applied);
+        c.run_until(|c| c.logic(1).learners_at.is_some() && c.logic(1).learners_at == applied(c));
+        assert_eq!(c.logic(1).sent_learners, Some(Vec::new()), "no node is non-voting");
+        let stale = vec![NodeId(9)];
+        c.run_until(|c| {
+            let before = applied(c);
+            c.logic(1).core.set_permanent_learners(&stale);
+            c.logic(1).sent_learners = Some(stale.clone());
+            c.step();
+            applied(c) == before && c.logic(1).core.permanent_learners() == stale.as_slice()
+        });
+        let (tx, rx) = channel();
+        let set = CatalogReq::SetSetting { key: b"probe".to_vec(), value: b"1".to_vec() };
+        let now = c.now;
+        c.logic(1).on_message(NodeMsg::Catalog(set, tx), now);
+        let mut answered = None;
+        c.run_until(|_| {
+            answered = rx.try_recv().ok();
+            answered.is_some()
+        });
+        assert!(matches!(answered, Some(CatalogAnswer::Done(_))), "{answered:?}");
+        c.run_until(|c| c.logic(1).core.permanent_learners().is_empty());
     }
 
     #[test]
