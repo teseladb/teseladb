@@ -115,7 +115,7 @@ pub fn run(mut scan: ArchiveScan, store: &HashMap<String, Vec<u8>>) -> Run {
         let mut budget = Budget::new(1 << 20);
         match scan.step(&mut budget, &mut inputs, &env) {
             Step::Output(batch) => out.batches.push(batch),
-            Step::NeedIo(IoRequest::ArchiveRead { file, offset, len }) => {
+            Step::NeedIo(IoRequest::ArchiveRead { file, offset, len, .. }) => {
                 out.requests.push((file.to_string(), offset, len));
                 let result = match store.get(file.as_ref()) {
                     Some(bytes) => {

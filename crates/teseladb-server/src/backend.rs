@@ -2757,7 +2757,10 @@ impl Backend for ServerBackend {
     }
 
     fn archive_status(&mut self) -> Option<teseladb_bson::Document> {
-        self.h.routes.archive_files().map(|_| crate::archive_metrics::document())
+        // With the node's cache of the files' footers and page indexes the SQL scans read (025 FR-067).
+        self.h.routes.archive_files().map(|files| {
+            crate::archive_metrics::document().with("footerCache", files.footer_cache_document())
+        })
     }
 
     fn sql_schema(&mut self, collection: u32) -> Option<teseladb_meta::catalog::SqlSchemaEntry> {

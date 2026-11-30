@@ -250,6 +250,71 @@ pub fn bound_prefilter(
     condition_of(schema, name, op, literal)
 }
 
+/// The query filter a fragment's filter `filter` (its `FragmentSpec::filter`, over the columns of `schema`) lets
+/// through at least the rows of: its conjuncts that compare a column with a literal that is not NULL, each as
+/// [`bound_prefilter`] gives it, joined by `$and`; the other conjuncts are left out, so the filter keeps more, never
+/// fewer (025 FR-067: what rules out the archived files and row groups a fragment would not keep a row of). `None`
+/// when no conjunct can be sent.
+#[must_use]
+pub fn fragment_prefilter(
+    schema: &Schema,
+    filter: &teseladb_sqlexec::fragment::ExprSpec,
+) -> Option<Document> {
+    use teseladb_sqlexec::fragment::{ExprSpec, Literal};
+    fn conjuncts<'a>(e: &'a ExprSpec, out: &mut Vec<&'a ExprSpec>) {
+        match e {
+            ExprSpec::Call { name, args } if name.eq_ignore_ascii_case("$and") => {
+                for a in args {
+                    conjuncts(a, out);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    let scalar = |l: &Literal| match l {
+        Literal::Int64(v) => Some(ScalarValue::Int64(Some(*v))),
+        Literal::Float64(v) => Some(ScalarValue::Float64(Some(*v))),
+        Literal::Utf8(v) => Some(ScalarValue::Utf8(Some(v.clone()))),
+        Literal::Boolean(v) => Some(ScalarValue::Boolean(Some(*v))),
+        _ => None,
+    };
+    let operator = |name: &str| match name {
+        "$=" => Some(Operator::Eq),
+        "$<" => Some(Operator::Lt),
+        "$<=" => Some(Operator::LtEq),
+        "$>" => Some(Operator::Gt),
+        "$>=" => Some(Operator::GtEq),
+        _ => None,
+    };
+    let mut all = Vec::new();
+    conjuncts(filter, &mut all);
+    let mut parts: Vec<Value> = all
+        .into_iter()
+        .filter_map(|c| {
+            let ExprSpec::Call { name, args } = c else { return None };
+            let op = operator(name)?;
+            match args.as_slice() {
+                [ExprSpec::Column(column), ExprSpec::Literal(l)] => {
+                    bound_prefilter(schema, column, op, &scalar(l)?)
+                }
+                [ExprSpec::Literal(l), ExprSpec::Column(column)] => {
+                    bound_prefilter(schema, column, op.swap()?, &scalar(l)?)
+                }
+                _ => None,
+            }
+        })
+        .map(Value::from)
+        .collect();
+    match parts.len() {
+        0 => None,
+        1 => match parts.pop() {
+            Some(Value::Document(d)) => Some(d),
+            _ => None,
+        },
+        _ => Some(Document::new().with("$and", parts)),
+    }
+}
+
 fn condition_of(
     schema: &Schema,
     name: &str,
