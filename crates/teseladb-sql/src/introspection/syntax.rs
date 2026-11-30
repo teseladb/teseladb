@@ -563,16 +563,20 @@ fn rewrite_select(select: &mut Select) {
             }
         }
     }
+    let mut bare_series = Vec::new();
     for item in &mut select.from {
-        if let Some(derived) = derived_of(&item.relation) {
+        if let Some((derived, bare)) = derived_of(&item.relation) {
             item.relation = derived;
+            bare_series.extend(bare);
         }
         for join in &mut item.joins {
-            if let Some(derived) = derived_of(&join.relation) {
+            if let Some((derived, bare)) = derived_of(&join.relation) {
                 join.relation = derived;
+                bare_series.extend(bare);
             }
         }
     }
+    value_of_bare_alias(select, &bare_series);
 }
 
 /// The protocol's set-returning functions (a row per element) that the node has no list form of to unnest.
@@ -613,7 +617,7 @@ const UNEXPANDED_SET_FUNCTIONS: [&str; 30] = [
 /// `generate_subscripts` a row per element of their list, `unnest` a row per element, any other function one row
 /// with its value (a scalar function in `FROM` is one row); the column takes the alias's name (or the function's).
 /// A set-returning function without a list form ([`UNEXPANDED_SET_FUNCTIONS`]) is left for the planner to refuse.
-fn derived_of(factor: &TableFactor) -> Option<TableFactor> {
+fn derived_of(factor: &TableFactor) -> Option<(TableFactor, Option<Ident>)> {
     // `WITH ORDINALITY` adds a column, and `LATERAL` reads the tables before it: neither is this derived table.
     let (name, args, alias) = match factor {
         TableFactor::Table { name, args: Some(args), alias, with_ordinality: false, .. } => {
@@ -625,12 +629,20 @@ fn derived_of(factor: &TableFactor) -> Option<TableFactor> {
         _ => return None,
     };
     let function = last_part(name)?;
-    // `AS t(c)` names the table `t` and its column `c`; more than one column is not a function of one value.
-    let (alias, column) = match alias {
-        None => (function.clone(), function.clone()),
+    // `AS t(c)` names the table `t` and its column `c`; more than one column is not a function of one value. The
+    // series (`generate_series`, `range`) name their column `value`, as the reference's table functions do, unless
+    // the alias names it; under `AS t` alone, a bare `t` is that value too, as the protocol reads it
+    // ([`value_of_bare_alias`]).
+    let series = matches!(function.as_str(), "generate_series" | "range");
+    let (alias, column, bare) = match alias {
+        None if series => (function.clone(), SERIES_COLUMN.to_owned(), None),
+        None => (function.clone(), function.clone(), None),
         Some(alias) => match alias.columns.as_slice() {
-            [] => (alias.name.to_string(), alias.name.to_string()),
-            [column] => (alias.name.to_string(), column.name.to_string()),
+            [] if series => {
+                (alias.name.to_string(), SERIES_COLUMN.to_owned(), Some(alias.name.clone()))
+            }
+            [] => (alias.name.to_string(), alias.name.to_string(), None),
+            [column] => (alias.name.to_string(), column.name.to_string(), None),
             _ => return None,
         },
     };
@@ -662,7 +674,65 @@ fn derived_of(factor: &TableFactor) -> Option<TableFactor> {
     let SetExpr::Select(select) = *query.body else {
         return None;
     };
-    select.from.into_iter().next().map(|item| item.relation)
+    select.from.into_iter().next().map(|item| (item.relation, bare))
+}
+
+/// The column of a series in `FROM` (`generate_series`, `range`) without a column alias.
+const SERIES_COLUMN: &str = "value";
+
+/// Whether `factor` reads a collection: a table that is not one of the catalogue's (under `pg_catalog` or
+/// `information_schema`, or a `pg_` name alone), whose columns the text does not tell.
+fn reads_a_collection(factor: &TableFactor) -> bool {
+    match factor {
+        TableFactor::Table { name, args: None, .. } => match name.0.len() {
+            1 => !last_part(name).is_some_and(|table| table.starts_with("pg_")),
+            2 => !last_part(&ObjectName(vec![name.0[0].clone()]))
+                .is_some_and(|schema| schema == PG_CATALOG || schema == INFORMATION_SCHEMA),
+            _ => true,
+        },
+        TableFactor::NestedJoin { .. } => true,
+        TableFactor::Derived { .. } => !is_function_table(factor),
+        _ => false,
+    }
+}
+
+/// `select` with each bare `t` of a series written `AS t` (in `aliases`) as `t.value`, as the protocol reads the
+/// alias of a function of one column as its value (Grafana's builder writes `s[i]` over `generate_series(...) AS
+/// i`); a bare `t` in its columns keeps the name `t`. Only when no collection is read beside, whose own column `t`
+/// would come first.
+fn value_of_bare_alias(select: &mut Select, aliases: &[Ident]) {
+    let collection = select.from.iter().any(|item| {
+        reads_a_collection(&item.relation)
+            || item.joins.iter().any(|join| reads_a_collection(&join.relation))
+    });
+    if aliases.is_empty() || collection {
+        return;
+    }
+    let names = |ident: &Ident| {
+        aliases.iter().any(|alias| match (alias.quote_style, ident.quote_style) {
+            (None, None) => alias.value.eq_ignore_ascii_case(&ident.value),
+            _ => alias.value == ident.value,
+        })
+    };
+    let value_of =
+        |ident: &Ident| Expr::CompoundIdentifier(vec![ident.clone(), Ident::new(SERIES_COLUMN)]);
+    for item in &mut select.projection {
+        if let SelectItem::UnnamedExpr(Expr::Identifier(ident)) = item
+            && names(ident)
+        {
+            let alias = ident.clone();
+            *item = SelectItem::ExprWithAlias { expr: value_of(&alias), alias };
+        }
+    }
+    let _ = visit_expressions_mut(select, |expr| {
+        if let Expr::Identifier(ident) = expr
+            && names(ident)
+        {
+            let value = value_of(ident);
+            *expr = value;
+        }
+        ControlFlow::<()>::Continue(())
+    });
 }
 
 /// `array(SELECT e FROM ... WHERE ... ORDER BY ...)` as `(SELECT array_agg(e ORDER BY ...) FROM ... WHERE ...)`.
@@ -1141,7 +1211,7 @@ mod tests {
             normalized("SELECT s FROM string_to_table('a,b', ',') AS s, range(1, 3) AS r"),
             written(
                 "SELECT s FROM (SELECT unnest(string_to_array('a,b', ',')) AS s) AS s, \
-                 (SELECT unnest(range(1, 3)) AS r) AS r"
+                 (SELECT unnest(range(1, 3)) AS value) AS r"
             )
         );
         assert_eq!(
@@ -1177,9 +1247,42 @@ mod tests {
                 "SELECT s[i] FROM generate_series(1, 2) AS i, string_to_array('a,b', ',') s"
             ),
             written(
-                "SELECT s[i] FROM (SELECT unnest(generate_series(1, 2)) AS i) AS i, \
+                "SELECT s[i.value] FROM (SELECT unnest(generate_series(1, 2)) AS value) AS i, \
                  (SELECT string_to_array('a,b', ',') AS s) AS s"
             )
+        );
+    }
+
+    #[test]
+    fn a_series_in_from_names_its_column_value_unless_the_alias_names_it() {
+        // As the reference's table functions: `value`, under the function's name or the table alias.
+        assert_eq!(
+            normalized("SELECT value FROM generate_series(1, 3)"),
+            written(
+                "SELECT value FROM (SELECT unnest(generate_series(1, 3)) AS value) AS generate_series"
+            )
+        );
+        assert_eq!(
+            normalized("SELECT t.value FROM range(3) AS t"),
+            written("SELECT t.value FROM (SELECT unnest(range(3)) AS value) AS t")
+        );
+        // `AS t(v)` names the column.
+        assert_eq!(
+            normalized("SELECT v FROM generate_series(1, 3) AS t(v)"),
+            written("SELECT v FROM (SELECT unnest(generate_series(1, 3)) AS v) AS t")
+        );
+        // A bare alias is the value, as the protocol reads it, and keeps its name as a column.
+        assert_eq!(
+            normalized("SELECT i, i + 1 FROM generate_series(1, 3) AS i"),
+            written(
+                "SELECT i.value AS i, i.value + 1 FROM \
+                 (SELECT unnest(generate_series(1, 3)) AS value) AS i"
+            )
+        );
+        // Beside a collection, whose own column `i` would come first, a bare `i` stays as written.
+        assert_eq!(
+            normalized("SELECT i FROM orders, generate_series(1, 3) AS i"),
+            written("SELECT i FROM orders, (SELECT unnest(generate_series(1, 3)) AS value) AS i")
         );
     }
 
@@ -1192,14 +1295,14 @@ mod tests {
             ),
             written(
                 "SELECT 1 FROM t WHERE CASE WHEN (CASE \
-                 WHEN (SELECT count(*) FROM (SELECT unnest(generate_series(1, 2)) AS i) AS i, \
+                 WHEN (SELECT count(*) FROM (SELECT unnest(generate_series(1, 2)) AS value) AS i, \
                  (SELECT string_to_array('a,b', ',') AS s) AS s) = 0 THEN false \
                  WHEN (x) IS NULL THEN NULL \
-                 WHEN array_has((SELECT array_agg(trim(s[i])) FROM \
-                 (SELECT unnest(generate_series(1, 2)) AS i) AS i, \
+                 WHEN array_has((SELECT array_agg(trim(s[i.value])) FROM \
+                 (SELECT unnest(generate_series(1, 2)) AS value) AS i, \
                  (SELECT string_to_array('a,b', ',') AS s) AS s), x) THEN true \
-                 WHEN (SELECT count(*) - count(trim(s[i])) FROM \
-                 (SELECT unnest(generate_series(1, 2)) AS i) AS i, \
+                 WHEN (SELECT count(*) - count(trim(s[i.value])) FROM \
+                 (SELECT unnest(generate_series(1, 2)) AS value) AS i, \
                  (SELECT string_to_array('a,b', ',') AS s) AS s) > 0 THEN NULL \
                  ELSE false END) THEN true END"
             )
