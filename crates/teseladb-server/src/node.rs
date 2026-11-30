@@ -613,6 +613,8 @@ struct Group0Spec {
     boot_epoch: u32,
     /// This node's tags (`--tags`, 007 FR-013).
     tags: Vec<(String, String)>,
+    /// This node has `--archive-url` (025 FR-060).
+    archive: bool,
 }
 
 /// What a core needs to build its state on its shard.
@@ -725,6 +727,7 @@ fn build_core<D: Disk>(
         Some((founder, me, boot_epoch, tags)) => NodeLogic::new(core, founder, Some(me))
             .with_boot_epoch(boot_epoch)
             .with_tags(tags.clone())
+            .with_archive(spec.group0.as_ref().is_some_and(|g| g.archive))
             .with_zone(crate::local_zone::local_zone()),
         None => NodeLogic::new(core, None, None),
     };
@@ -1330,6 +1333,7 @@ impl Node {
                 addrs: addrs.clone(),
                 boot_epoch: meta.boot_epoch,
                 tags: cfg.tags.clone(),
+                archive: cfg.client.as_ref().is_some_and(|c| c.archive.is_some()),
             });
             let spec = CoreSpec {
                 core: k,

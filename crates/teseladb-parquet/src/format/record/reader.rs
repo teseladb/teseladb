@@ -852,7 +852,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_file_reader_rows_nulls() {
         let rows = test_file_reader_rows("nulls.snappy.parquet", None).unwrap();
         let expected_rows = vec![
@@ -869,7 +868,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_file_reader_rows_nonnullable() {
         let rows = test_file_reader_rows("nonnullable.impala.parquet", None).unwrap();
         let expected_rows = vec![row![
@@ -904,7 +902,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_file_reader_rows_nullable() {
         let rows = test_file_reader_rows("nullable.impala.parquet", None).unwrap();
         let expected_rows = vec![
@@ -1188,7 +1185,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_file_reader_rows_projection() {
         let schema = "
       message spark_schema {
@@ -1238,7 +1234,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_file_reader_rows_projection_map() {
         let schema = "
       message spark_schema {
@@ -1291,7 +1286,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_file_reader_rows_projection_list() {
         let schema = "
       message spark_schema {
@@ -1349,7 +1343,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_file_reader_rows_invalid_projection() {
         let schema = "
       message spark_schema {
@@ -1366,7 +1359,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_row_group_rows_invalid_projection() {
         let schema = "
       message spark_schema {
@@ -1383,7 +1375,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_file_reader_rows_nested_map_type() {
         let schema = "
       message spark_schema {
@@ -1404,7 +1395,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_file_reader_iter() {
         let path = get_test_path("alltypes_plain.parquet");
         let reader = SerializedFileReader::try_from(path.as_path()).unwrap();
@@ -1415,7 +1405,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_file_reader_iter_projection() {
         let path = get_test_path("alltypes_plain.parquet");
         let reader = SerializedFileReader::try_from(path.as_path()).unwrap();
@@ -1429,7 +1418,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_file_reader_iter_projection_err() {
         let schema = "
       message spark_schema {
@@ -1449,7 +1437,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_tree_reader_handle_repeated_fields_with_no_annotation() {
         // Array field `phoneNumbers` does not contain LIST annotation.
         // We parse it as struct with `phone` repeated field as array.
@@ -1613,7 +1600,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_tree_reader_handle_primitive_repeated_fields_with_no_annotation() {
         // In this test the REPEATED fields are primitives
         let rows = test_file_reader_rows("repeated_primitive_no_list.parquet", None).unwrap();
@@ -1728,7 +1714,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_map_no_value() {
         // File schema:
         // message schema {
@@ -1759,7 +1744,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "arrow")]
     fn test_compound_map_key() {
         use crate::format::arrow::ArrowWriter;
         use teseladb_columns::array::builder::{Int32Builder, ListBuilder};
@@ -1868,7 +1852,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_read_old_nested_list() {
         let rows = test_file_reader_rows("old_list_structure.parquet", None).unwrap();
         let expected_rows = vec![row![(
@@ -1912,19 +1895,16 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_reader_iter_returns_error_when_num_records_exceeds_data() {
         assert_err_on_overcount("nulls.snappy.parquet", None);
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_reader_iter_returns_error_for_repeated_field_when_num_records_exceeds_data() {
         assert_err_on_overcount("repeated_primitive_no_list.parquet", None);
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_reader_iter_returns_error_for_map_field_when_num_records_exceeds_data() {
         let schema = parse_message_type(
             "message schema {

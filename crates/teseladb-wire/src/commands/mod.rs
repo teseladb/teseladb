@@ -940,6 +940,12 @@ pub trait Backend {
     fn archive_state(&mut self, _collection: u32) -> Option<teseladb_meta::archive::ArchiveState> {
         None
     }
+    /// Whether collection `collection`'s manifest has released entries (025 FR-063, T157): its
+    /// reads take the files, so no index plans it (the files' documents have no index entries).
+    /// A backend asks only a flag for a collection without them; by default none has.
+    fn archive_released(&mut self, _collection: u32) -> bool {
+        false
+    }
     /// The SQL schema of collection `collection` and its version (025 FR-019), as the node's copy
     /// of Group 0 has it; a backend without a cluster keeps none.
     fn sql_schema(&mut self, _collection: u32) -> Option<teseladb_meta::catalog::SqlSchemaEntry> {

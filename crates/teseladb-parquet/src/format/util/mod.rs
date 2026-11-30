@@ -29,5 +29,5 @@ pub mod utf8;
 #[cfg(test)]
 pub use self::test_common::page_util::{DataPageBuilder, DataPageBuilderImpl};
 
-#[cfg(all(test, feature = "arrow"))]
+#[cfg(test)]
 pub use self::test_common::page_util::InMemoryPageIterator;

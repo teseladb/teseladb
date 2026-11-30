@@ -1286,6 +1286,37 @@ impl DataCore {
             }
             // A resharding's write fence, on the leader (018 FR-002).
             RemoteReq::Fence { start, end, on } => self.host.fence(core, (g, start, end), on, now),
+            // The archive's range commands, on the leader (025 FR-065).
+            RemoteReq::Archive { cmd } => match teseladb_range::command::Command::decode(&cmd) {
+                Ok(cmd) => self.host.archive(core, g, cmd, now),
+                Err(_) => {
+                    let e = RangeError::Mutation(teseladb_range::host::MutationError(
+                        "an archive command that does not decode".to_owned(),
+                    ));
+                    self.send_answer(core, client, Err(e), now);
+                    return;
+                }
+            },
+            // The range's archive state, from its leader's state machine at once (025 FR-065).
+            RemoteReq::ArchiveState => {
+                let st = core.status(g);
+                let leads =
+                    st.as_ref().is_some_and(|s| s.role == Role::Leader) && core.leader_ready(g);
+                let hint = st.map_or(NodeId(0), |s| s.leader);
+                let sm = core.state_machine(g).and_then(CoreSm::range).filter(|_| leads);
+                let r = sm.map(|sm| {
+                    let (start, end) = sm.bounds();
+                    RemoteReply::ArchiveState {
+                        archive: sm.archive().encode(),
+                        start: start.to_vec(),
+                        end: end.to_vec(),
+                        applied: teseladb_range::sm::RangeState::applied_mark(sm),
+                        gc: teseladb_range::sm::RangeState::gc_threshold(sm),
+                    }
+                });
+                self.send_answer(core, client, r.ok_or(RangeError::NotLeader { hint }), now);
+                return;
+            }
             // A command's statement barrier, on the leader (005 FR-036).
             RemoteReq::Barrier { entries, wc } => {
                 let req = teseladb_range::host::BarrierReq { g, entries, wc };

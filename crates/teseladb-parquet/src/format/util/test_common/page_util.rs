@@ -19,7 +19,6 @@ use crate::bytes::Bytes;
 
 use crate::format::basic::Encoding;
 use crate::format::column::page::Page;
-#[cfg(feature = "arrow")]
 use crate::format::column::page::PageIterator;
 use crate::format::column::page::{PageMetadata, PageReader};
 use crate::format::data_type::DataType;
@@ -219,20 +218,17 @@ impl<P: Iterator<Item = Page>> Iterator for InMemoryPageReader<P> {
 }
 
 /// A utility page iterator which stores page readers in memory, used for tests.
-#[cfg(feature = "arrow")]
 #[derive(Clone)]
 pub struct InMemoryPageIterator<I: Iterator<Item = Vec<Page>>> {
     page_reader_iter: I,
 }
 
-#[cfg(feature = "arrow")]
 impl<I: Iterator<Item = Vec<Page>>> InMemoryPageIterator<I> {
     pub fn new(pages: impl IntoIterator<Item = Vec<Page>, IntoIter = I>) -> Self {
         Self { page_reader_iter: pages.into_iter() }
     }
 }
 
-#[cfg(feature = "arrow")]
 impl<I: Iterator<Item = Vec<Page>>> Iterator for InMemoryPageIterator<I> {
     type Item = Result<Box<dyn PageReader>>;
 
@@ -243,7 +239,6 @@ impl<I: Iterator<Item = Vec<Page>>> Iterator for InMemoryPageIterator<I> {
     }
 }
 
-#[cfg(feature = "arrow")]
 impl<I: Iterator<Item = Vec<Page>>> PageIterator for InMemoryPageIterator<I> {}
 
 #[cfg(test)]

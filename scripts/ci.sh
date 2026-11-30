@@ -78,6 +78,23 @@ gate "2. collation tables match their generator (D-043)" cargo run -q --offline 
 gate "2. IANA time zone database 2024a (D-169)" scripts/fetch-pinned.sh scripts/tzdata.sha256
 gate "2. time zone tables match their generator (D-169)" \
   cargo run -q --offline -p teseladb-tzgen -- .tools/tzdata/tzdata2024a.tar.gz --check
+# The Parquet format's shared test files (025): the archive of the pinned commit, unpacked once next to it. The
+# tests of teseladb-parquet find them through PARQUET_TEST_DATA, here and in every gate after this one.
+PARQUET_TESTING_LIST=scripts/parquet-testing.sha256
+PARQUET_TESTING_COMMIT=$(sed -nE 's/^[0-9a-f]{64}  ([0-9a-f]{40})\.tar\.gz$/\1/p' "$PARQUET_TESTING_LIST")
+PARQUET_TESTING_DIR=.tools/parquet-testing/parquet-testing-$PARQUET_TESTING_COMMIT
+unpack_parquet_testing() {
+  local work
+  [[ -d $PARQUET_TESTING_DIR/data ]] && return 0
+  # Unpacked aside and moved in whole, so that an interrupted run never leaves half a tree behind.
+  work=$(mktemp -d .tools/parquet-testing/unpack.XXXXXX)
+  tar -xzf ".tools/parquet-testing/$PARQUET_TESTING_COMMIT.tar.gz" -C "$work"
+  mv "$work/parquet-testing-$PARQUET_TESTING_COMMIT" "$PARQUET_TESTING_DIR"
+  rmdir "$work"
+}
+gate "2. Parquet shared test files (025)" scripts/fetch-pinned.sh "$PARQUET_TESTING_LIST"
+gate "2. Parquet shared test files unpacked (025)" unpack_parquet_testing
+export PARQUET_TEST_DATA=$PWD/$PARQUET_TESTING_DIR/data
 gate "3. tests" cargo test --workspace ${HOST_EXCLUDE[@]+"${HOST_EXCLUDE[@]}"} --offline -q
 [[ $QUICK -eq 1 ]] && exit 0
 
