@@ -618,7 +618,7 @@ impl ArchiveJob {
         let bucketed =
             matches!(teseladb_wire::commands::kinds::kind_of(coll)?, CollectionKind::TimeSeries(_));
         let Some((mark, docs)) =
-            self.read_window(backend, (span, window), (rule, bucketed), frozen_at)?
+            self.read_window(backend, (span, window), (rule, bucketed), frozen_at, coll.id)?
         else {
             report.waited += 1;
             return Ok(false);
@@ -689,6 +689,7 @@ impl ArchiveJob {
         (span, window): (&Span, (i64, i64)),
         (rule, bucketed): (&ArchiveRule, bool),
         frozen_at: Hlc,
+        collection: u32,
     ) -> Result<Option<(Hlc, Vec<Read>)>, StepError> {
         'rounds: for _ in 0..INTENT_ROUNDS {
             let now = backend.clock_mark();
@@ -711,6 +712,12 @@ impl ArchiveJob {
                 from = [last.as_slice(), &[0]].concat();
                 let full = rows.len() == SCAN_BATCH;
                 for (key, doc) in rows {
+                    // A stored document that does not read as one is not archived: it is counted and logged, and
+                    // the pass goes on with the others (before, the window's test dropped it without a trace).
+                    if let Err(e) = teseladb_bson::RawDoc::from_bytes(&doc) {
+                        crate::archive_metrics::corrupt_skipped(collection, &key, &e);
+                        continue;
+                    }
                     let inside = if bucketed {
                         job::bucket_in_window(&doc, &rule.field, window)
                     } else {
@@ -828,7 +835,9 @@ impl ArchiveJob {
 }
 
 /// The date of a document (or a bucket's last measurement) that orders it in the files and
-/// places it in a file's sub-window: the date the range freezes and hides it by.
+/// places it in a file's sub-window: the date the range freezes and hides it by. The document was read once
+/// already (a corrupt one is skipped before), so `.ok()` here drops nothing; a document without the date sorts
+/// first.
 fn date_of(doc: &[u8], field: &str, bucketed: bool) -> i64 {
     let path = job::frozen_field(field, bucketed);
     teseladb_bson::RawDoc::from_bytes(doc)
