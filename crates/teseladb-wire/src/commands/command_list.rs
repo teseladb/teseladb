@@ -51,7 +51,7 @@ pub(crate) fn in_api_v1(name: &str) -> bool {
 const T: bool = true;
 const F: bool = false;
 
-pub(super) const COMMANDS: [CommandInfo; 163] = [
+pub(super) const COMMANDS: [CommandInfo; 164] = [
     c("_mergeAuthzCollections", "no help defined", [T, T, F, T, F, F]),
     c(
         "abortMoveCollection",
@@ -389,6 +389,12 @@ pub(super) const COMMANDS: [CommandInfo; 163] = [
         [T, T, T, T, F, F],
     ),
     c("splitVector", "no help defined", [T, T, T, F, F, F]),
+    // TeselaDB's own (025 FR-037): a statement of the native SQL, answered as a cursor.
+    c(
+        super::sql::SQL,
+        "run a statement of SQL and answer its rows as a cursor",
+        [T, T, T, F, F, F],
+    ),
     c("startSession", "start a logical session", [T, F, T, F, F, F]),
     c("startShardDraining", "start draining a shard from the system.", [T, T, F, T, F, F]),
     c("stopShardDraining", "stop draining a shard from the system.", [T, T, F, T, F, F]),

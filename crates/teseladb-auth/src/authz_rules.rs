@@ -53,6 +53,9 @@ const ROWS: &[Row] = &[
     ("ping", On::Open, &[]),
     ("buildInfo", On::Open, &[]),
     ("whatsmyuri", On::Open, &[]),
+    // A statement of the native SQL checks `find` on each table it reads itself, before it resolves their names
+    // (025 FR-024), and refuses a connection without a user.
+    ("sql", On::Open, &[]),
     // The API keys check the user's own keys or the privilege on its database themselves
     // (019 FR-016): which user a `revokeApiKey` touches is only known once its key is read.
     ("createApiKey", On::Open, &[]),

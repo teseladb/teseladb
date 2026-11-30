@@ -390,8 +390,8 @@ pub fn tenant_end(tenant: u32) -> Vec<u8> {
 }
 
 /// The data `tenant` uses in the cluster (FR-031): the live bytes of each range inside its key
-/// interval, as its state machine keeps them, and the stored bytes of the part of a range that
-/// holds other data too.
+/// interval, as its state machine keeps them, the stored bytes of the part of a range that
+/// holds other data too, and the bytes of its archive objects (025 FR-079).
 pub fn storage_of<B: teseladb_wire::commands::Backend + ?Sized>(
     b: &mut B,
     tenant: u32,
@@ -416,7 +416,8 @@ pub fn storage_of<B: teseladb_wire::commands::Backend + ?Sized>(
             b.stored_bytes(&from, &to)?
         };
     }
-    Ok(total)
+    // The tenant's archive objects count too (025 FR-079): they are its data in the cold tier.
+    Ok(total.saturating_add(b.archive_bytes(tenant)))
 }
 
 /// Reads again the data each tenant uses and gives every tenant a new margin on this node. A

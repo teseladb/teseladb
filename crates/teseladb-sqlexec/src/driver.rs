@@ -135,10 +135,117 @@ pub struct StepStats {
     pub over_budget: u64,
 }
 
+/// What one step of a tree did, as [`Stepper::advance`] tells it.
+#[derive(Debug)]
+pub enum Advance {
+    /// The root gave a batch.
+    Batch(Batch),
+    /// The root ended.
+    Done,
+    /// An operator below the root stepped, or the root yielded or asked for a disk operation: call again.
+    Stepped(StepKind),
+}
+
+/// What the step of one operator answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepKind {
+    /// A batch.
+    Output,
+    /// A batch of one of its inputs.
+    NeedInput,
+    /// A disk operation, done before the next step.
+    NeedIo,
+    /// Its budget ran out.
+    Yield,
+    /// Its end.
+    Done,
+}
+
+/// Steps a tree of operators one operator step at a time, so that whoever drives it can give the core back between
+/// two steps (FR-028): the shard's coroutine yields to the engine, a plain loop calls again. It keeps which operator
+/// steps next; the tree, the environment, the budget and the disk are the caller's at each call.
+#[derive(Debug, Default)]
+pub struct Stepper {
+    /// The inputs taken from the root down to the operator that steps next.
+    path: Vec<usize>,
+}
+
+impl Stepper {
+    /// A stepper at the root of its tree.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The name of the operator that steps next.
+    pub fn operator(&self, root: &Node) -> &'static str {
+        self.path.iter().fold(root, |node, &i| &node.children[i]).op.name()
+    }
+
+    /// Takes one step of the operator whose turn it is, with `budget`; a disk operation it asks for is done by `io`
+    /// and its result handed to the operator's next step.
+    ///
+    /// # Errors
+    ///
+    /// The error an operator failed with, or an input asked for that the operator does not have.
+    pub fn advance(
+        &mut self,
+        root: &mut Node,
+        env: &StatementEnv,
+        budget: &mut Budget,
+        io: &mut dyn FnMut(IoRequest) -> IoResult,
+    ) -> Result<Advance> {
+        let node = descend(root, &self.path);
+        let step = {
+            let _entered = env.memory.enter();
+            node.op.step(budget, &mut node.inputs, env)
+        };
+        match step {
+            Step::Output(batch) => match self.path.pop() {
+                None => Ok(Advance::Batch(batch)),
+                Some(id) => {
+                    descend(root, &self.path).inputs.push(InputId(id), batch);
+                    Ok(Advance::Stepped(StepKind::Output))
+                }
+            },
+            Step::Done => match self.path.pop() {
+                None => Ok(Advance::Done),
+                Some(id) => {
+                    descend(root, &self.path).inputs.finish(InputId(id));
+                    Ok(Advance::Stepped(StepKind::Done))
+                }
+            },
+            Step::NeedInput(id) => {
+                if id.0 >= node.children.len() {
+                    return Err(SqlError::Internal(format!(
+                        "{} asked for input {} it does not have",
+                        node.op.name(),
+                        id.0
+                    )));
+                }
+                self.path.push(id.0);
+                Ok(Advance::Stepped(StepKind::NeedInput))
+            }
+            Step::NeedIo(request) => {
+                let result = io(request);
+                node.inputs.complete_io(result);
+                Ok(Advance::Stepped(StepKind::NeedIo))
+            }
+            Step::Yield => Ok(Advance::Stepped(StepKind::Yield)),
+            Step::Failed(error) => Err(error),
+        }
+    }
+}
+
+/// The operator `path` leads to from `root`.
+fn descend<'n>(root: &'n mut Node, path: &[usize]) -> &'n mut Node {
+    path.iter().fold(root, |node, &i| &mut node.children[i])
+}
+
 /// Drives a tree of operators to its end.
 pub struct Driver<'a> {
     env: &'a StatementEnv,
     budget: Box<dyn FnMut() -> Budget + 'a>,
+    stepper: Stepper,
     /// The temporary store.
     pub store: MemorySpillStore,
     /// What the steps did.
@@ -157,6 +264,7 @@ impl<'a> Driver<'a> {
         Self {
             env,
             budget: Box::new(budget),
+            stepper: Stepper::new(),
             store: MemorySpillStore::default(),
             stats: StepStats::default(),
         }
@@ -176,56 +284,44 @@ impl<'a> Driver<'a> {
         Ok(out)
     }
 
-    /// Steps `node` until it gives a batch or ends.
-    pub fn pull(&mut self, node: &mut Node) -> Result<Option<Batch>> {
+    /// Steps the tree under `root` until `root` gives a batch or ends. A driver drives one tree: it keeps which of
+    /// its operators steps next between calls.
+    pub fn pull(&mut self, root: &mut Node) -> Result<Option<Batch>> {
         loop {
             let mut budget = (self.budget)();
-            let step = {
-                let _entered = self.env.memory.enter();
-                node.op.step(&mut budget, &mut node.inputs, self.env)
-            };
-            self.count(&budget, &step);
-            match step {
-                Step::Output(batch) => return Ok(Some(batch)),
-                Step::NeedInput(id) => self.feed(node, id)?,
-                Step::NeedIo(request) => {
-                    let result = self.store.execute(request);
-                    node.inputs.complete_io(result);
+            let store = &mut self.store;
+            let advance = self
+                .stepper
+                .advance(root, self.env, &mut budget, &mut |request| store.execute(request))?;
+            let kind = match advance {
+                Advance::Batch(batch) => {
+                    self.stats.count(&budget, StepKind::Output);
+                    return Ok(Some(batch));
                 }
-                Step::Yield => {}
-                Step::Done => return Ok(None),
-                Step::Failed(error) => return Err(error),
-            }
+                Advance::Done => {
+                    self.stats.count(&budget, StepKind::Done);
+                    return Ok(None);
+                }
+                Advance::Stepped(kind) => kind,
+            };
+            self.stats.count(&budget, kind);
         }
     }
+}
 
-    fn feed(&mut self, node: &mut Node, id: InputId) -> Result<()> {
-        let Some(child) = node.children.get_mut(id.0) else {
-            return Err(SqlError::Internal(format!(
-                "{} asked for input {} it does not have",
-                node.op.name(),
-                id.0
-            )));
-        };
-        match self.pull(child)? {
-            Some(batch) => node.inputs.push(id, batch),
-            None => node.inputs.finish(id),
-        }
-        Ok(())
-    }
-
-    fn count(&mut self, budget: &Budget, step: &Step) {
-        let stats = &mut self.stats;
-        stats.steps += 1;
-        stats.most_rows = stats.most_rows.max(budget.rows());
-        stats.most_units = stats.most_units.max(budget.spent());
+impl StepStats {
+    /// Counts a step that spent `budget` and answered `kind`.
+    pub fn count(&mut self, budget: &Budget, kind: StepKind) {
+        self.steps += 1;
+        self.most_rows = self.most_rows.max(budget.rows());
+        self.most_units = self.most_units.max(budget.spent());
         if budget.spent() > budget.limit() && budget.rows() > 1 {
-            stats.over_budget += 1;
+            self.over_budget += 1;
         }
-        match step {
-            Step::Yield => stats.yields += 1,
-            Step::NeedIo(_) => stats.io_requests += 1,
-            _ => {}
+        match kind {
+            StepKind::Yield => self.yields += 1,
+            StepKind::NeedIo => self.io_requests += 1,
+            StepKind::Output | StepKind::NeedInput | StepKind::Done => {}
         }
     }
 }

@@ -1153,6 +1153,14 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         self.inner.archive_state(collection)
     }
 
+    fn sql_schema(&mut self, collection: u32) -> Option<teseladb_meta::catalog::SqlSchemaEntry> {
+        self.inner.sql_schema(collection)
+    }
+
+    fn archive_bytes(&mut self, tenant: u32) -> u64 {
+        self.inner.archive_bytes(tenant)
+    }
+
     fn archive_ready(&mut self) -> bool {
         self.inner.archive_ready()
     }
