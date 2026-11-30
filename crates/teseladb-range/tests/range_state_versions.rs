@@ -72,3 +72,27 @@ fn the_local_key_of_counts_keeps_the_released_layout_while_a_released_node_runs(
     assert!(!back.exact());
     assert_eq!(Counts::decode(&newer), Some(c));
 }
+
+#[test]
+fn counts_without_unresolved_intents_keep_the_released_length_and_read_back_exact() {
+    // MQLR row 13: a counted write outside transactions does not pay the intents word.
+    let mut c = Counts::default();
+    c.apply(&[((1, 2), teseladb_range::doc_count::Change::sized(3, 300, 30))], 7);
+    assert!(c.exact() && c.intents == 0);
+    let short = c.encode_for(true);
+    assert_eq!(short.len(), c.encode().len() - 8, "8 bytes less than with the intents word");
+    assert!(released_reads(&short), "the layout 0.2.2 reads");
+    assert_eq!(Counts::decode(&short), Some(c.clone()), "exact, with no intent");
+    // With an intent unresolved the word is written, and without the newer state the layout of
+    // 0.2.2 as before.
+    let mut pending = c.clone();
+    pending.change_intents(1, 8);
+    assert_eq!(pending.encode_for(true), pending.encode());
+    assert_eq!(Counts::decode(&pending.encode_for(true)), Some(pending.clone()));
+    assert_eq!(c.encode_for(false), c.encode_as(false));
+    assert!(!Counts::decode(&c.encode_for(false)).expect("reads").exact());
+    // Estimated counts stay estimated through the short layout.
+    let mut dirty = c.clone();
+    dirty.dirty(9);
+    assert_eq!(Counts::decode(&dirty.encode_for(true)), Some(dirty));
+}

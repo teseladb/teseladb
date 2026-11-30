@@ -127,7 +127,7 @@ impl RangeHost {
             }
             // A proposed `Freeze` holds the write latch of its span (025 FR-065): the write is
             // evaluated once the cut is applied.
-            if fenced_work && self.freeze_holds(m.g, &m.keys) {
+            if fenced_work && crate::archive::in_use() && self.freeze_holds(m.g, &m.keys) {
                 self.reqs.insert(id, Req::Mut(m));
                 return false;
             }
@@ -450,9 +450,15 @@ impl RangeHost {
         };
         // A collection's release cut (025 FR-065): the replicas check the new documents, the
         // leader the old ones of the keys the write changes or deletes. A range without cuts
-        // looks at nothing more.
-        let archive =
-            core.state_machine(m.g).and_then(RangeState::shared_archive).filter(|a| !a.is_empty());
+        // looks at nothing more, and a process where no range ever had a cut does not even look up
+        // the range's state (one load, MQLR row 12).
+        let archive = match crate::archive::in_use() {
+            true => core
+                .state_machine(m.g)
+                .and_then(RangeState::shared_archive)
+                .filter(|a| !a.is_empty()),
+            false => None,
+        };
         // The numbers the range gave its documents so far (009 FR-023).
         let applied_next = core.state_machine(m.g).map_or(0, RangeState::next_local_id);
         let local_ids = self.local_ids;

@@ -1126,8 +1126,9 @@ impl RangeSm {
     /// and the leader recounts them.
     fn counts_bytes(&self, c: &Counts) -> Vec<u8> {
         // The range's own count of the intents, which an entry of intents changes without
-        // writing the counts again.
-        c.encode_with(self.newer_state().then_some(self.intents))
+        // writing the counts again; without the intents word while none is unresolved (MQLR row
+        // 13): 8 bytes less per counted write outside transactions.
+        c.encode_counted(self.newer_state(), self.intents)
     }
 
     /// Entry `index` put intents on `delta` keys of documents that had none of their transaction
@@ -1598,8 +1599,10 @@ impl StateMachine for RangeSm {
             {
                 RangeOutput::Fenced
             }
+            // One check per entry for a range without cuts, not one per put (MQLR row 12).
             Command::Write { puts, .. }
-                if puts.iter().any(|p| self.frozen_put(&p.key, p.value_type, &p.value)) =>
+                if !self.archive.is_empty()
+                    && puts.iter().any(|p| self.frozen_put(&p.key, p.value_type, &p.value)) =>
             {
                 RangeOutput::Frozen
             }
@@ -1612,12 +1615,13 @@ impl StateMachine for RangeSm {
                 RangeOutput::Fenced
             }
             Command::PutIntents { intents, .. }
-                if intents.iter().any(|i| match &i.op {
-                    crate::intents::IntentOp::Put { value_type, value } => {
-                        self.frozen_put(&i.key, *value_type, value)
-                    }
-                    _ => false,
-                }) =>
+                if !self.archive.is_empty()
+                    && intents.iter().any(|i| match &i.op {
+                        crate::intents::IntentOp::Put { value_type, value } => {
+                            self.frozen_put(&i.key, *value_type, value)
+                        }
+                        _ => false,
+                    }) =>
             {
                 RangeOutput::Frozen
             }

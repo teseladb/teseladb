@@ -18,6 +18,8 @@
 //!
 //! The state lives in a local key of the range and in its snapshots.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use teseladb_bson::RawValue;
 use teseladb_hlc::Hlc;
 use teseladb_types::{DecodeError, Decoder, Encoder};
@@ -138,6 +140,27 @@ pub fn date_of(doc: teseladb_bson::RawDoc<'_>, field: &str) -> Option<i64> {
     None
 }
 
+/// Whether any range of this process ever had a cut or a proposed `Freeze` (025 FR-065): a cut
+/// comes only from [`Archive::freeze`] or from reading one ([`Archive::get`]), and a proposal
+/// from `RangeHost::archive`. Until then the leader's write evaluation looks at no archive
+/// state (MQLR row 12): one load per write instead of a lookup of the range's state machine and
+/// of its pending freezes. Never cleared: a node that once had a cut keeps the checks, which find
+/// nothing for a range without one.
+static IN_USE: AtomicBool = AtomicBool::new(false);
+
+/// Whether any range of this process ever had a cut or a proposed `Freeze` ([`IN_USE`]).
+#[must_use]
+pub fn in_use() -> bool {
+    IN_USE.load(Ordering::Relaxed)
+}
+
+/// Notes that a range of this process has a cut or proposes a `Freeze`.
+pub(crate) fn note_in_use() {
+    if !IN_USE.load(Ordering::Relaxed) {
+        IN_USE.store(true, Ordering::Relaxed);
+    }
+}
+
 impl Archive {
     /// The collections with a cut.
     #[must_use]
@@ -161,6 +184,7 @@ impl Archive {
     ///
     /// A [`Refusal`]: a cut that does not rise, another field, a span over another collection's.
     pub fn freeze(&self, span: &Span, field: &str, below: i64) -> Result<Archive, Refusal> {
+        note_in_use();
         let mut out = self.clone();
         match out.frozen.iter_mut().find(|f| f.span == *span) {
             Some(f) if f.field != field => return Err(Refusal::OtherField),
@@ -387,6 +411,9 @@ impl Archive {
     /// A [`DecodeError`] for bytes it did not write.
     pub fn get(d: &mut Decoder<'_>) -> Result<Archive, DecodeError> {
         let n = d.var()?;
+        if n > 0 {
+            note_in_use();
+        }
         let mut frozen = Vec::new();
         for _ in 0..n {
             let span = (d.bytes()?.to_vec(), d.bytes()?.to_vec());
