@@ -137,7 +137,7 @@ impl History {
     /// The documents `before` after the writes `seen` keeps, in the order of their marks.
     fn state(&self, before: &[Document], seen: impl Fn(&Write) -> bool) -> Vec<Document> {
         let mut docs = before.to_vec();
-        for write in self.writes.iter().filter(|write| seen(*write)) {
+        for write in self.writes.iter().filter(|write| seen(write)) {
             docs[write.doc] = raised(&docs[write.doc]);
         }
         docs

@@ -637,7 +637,7 @@ impl FlightService {
                 let parameter_schema = if count == 0 {
                     Vec::new()
                 } else {
-                    schema_bytes(&engine.parameter_schema(&query, count)?)?
+                    schema_bytes(engine.parameter_schema(&query, count)?.as_ref())?
                 };
                 self.next_handle += 1;
                 let handle = format!("p{}", self.next_handle).into_bytes();

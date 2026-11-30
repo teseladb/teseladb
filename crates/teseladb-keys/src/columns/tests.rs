@@ -480,7 +480,7 @@ fn a_block_keeps_the_bounds_of_each_field_by_type_when_told_to() {
     assert_eq!(ColumnsView::parse(&plain).unwrap().bounds("n"), None);
     assert!(!view_pieces(&plain).bounds);
     assert_eq!(Pieces::from_bits(bounds_piece().bits()), Some(bounds_piece()));
-    assert!(!Pieces::ALL.bounds, "not one of FR-058's pieces");
+    const { assert!(!Pieces::ALL.bounds, "not one of FR-058's pieces") };
 }
 
 #[test]

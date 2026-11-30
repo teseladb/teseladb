@@ -48,7 +48,7 @@ fn typed_document(i: u8) -> Vec<u8> {
         .with("createdAt", Value::DateTime(i64::from(i) * support::DAY))
         .with("total", i64::from(i) * 7)
         .with("price", Value::Double(f64::from(i) / 4.0))
-        .with("paid", Value::Boolean(i % 2 == 0))
+        .with("paid", Value::Boolean(i.is_multiple_of(2)))
         .with("country", Value::String(format!("country {i} with a long name to pass the bounds")))
         .with(
             "address",

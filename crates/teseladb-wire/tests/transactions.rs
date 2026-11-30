@@ -341,6 +341,7 @@ fn select_one() -> teseladb_wire::commands::sql::SqlJob {
         user: None,
         concern: teseladb_range::read::ReadConcern::Local,
         after_cluster_time: None,
+        parameter_types: false,
         reader: Box::new(Snapshot::default()),
         explain: None,
         introspection: None,

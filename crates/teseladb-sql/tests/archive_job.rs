@@ -350,8 +350,9 @@ fn garbage_takes_objects_of_both_names_and_keeps_those_an_entry_names() {
         vec!["p/cl/7/1-9-0.parquet".to_owned(), "p/cl/7/1-9-1.parquet.sealed".to_owned()]
     );
     // A sealed object an entry names is never garbage.
-    let manifest_with_sealed =
-        |sealed: ManifestEntry| manifest(vec![entry(1, (FIRST, 90 * DAY_MS), false), sealed]);
+    let manifest_with_sealed = |sealed: ManifestEntry| {
+        crate::manifest(vec![entry(1, (FIRST, 90 * DAY_MS), false), sealed])
+    };
     let mut sealed_entry = entry(2, (90 * DAY_MS, 91 * DAY_MS), false);
     sealed_entry.object = "p/cl/7/1-9-1.parquet.sealed".into();
     let both = manifest_with_sealed(sealed_entry);
