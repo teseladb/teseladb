@@ -220,6 +220,12 @@ fn run(handle: NodeHandle, coordinator: NodeId, frame: SqlFragment) {
                 return;
             }
         }
+        // Frames for the fragment were dropped (its credits, its filters, its end): it ends and says why.
+        if inbox.overflowed() {
+            let error = sql_exchange::mailbox_overflow();
+            sql_exchange::send(me, coordinator, end_frame(statement, fragment, &error));
+            return;
+        }
         while let Some(out) = inbox.try_piece() {
             heard = true;
             run.on_piece(if host.copies_away() { on_shard(out) } else { out });

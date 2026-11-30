@@ -142,6 +142,43 @@ fn every_frame_goes_to_the_endpoint_of_its_statement() {
 }
 
 #[test]
+fn a_mailbox_holds_a_bounded_number_of_frames_and_bytes_and_says_it_overflowed() {
+    use teseladb_server::sql_exchange::{
+        MAX_MAILBOX_BYTES, MAX_MAILBOX_FRAMES, MailboxQueue, mailbox_overflow,
+    };
+    // Before, a mailbox grew with every frame posted to it, whatever its reader did.
+    let mut queue = MailboxQueue::default();
+    let credit =
+        credit_to_wire(STATEMENT, 0, CreditFrame { attempt: 1, exchange: 1, sender: 4, bytes: 9 });
+    for _ in 0..MAX_MAILBOX_FRAMES {
+        assert!(queue.push(NodeId(3), credit.clone()));
+    }
+    assert!(!queue.overflowed());
+    assert!(!queue.push(NodeId(3), credit.clone()), "one frame past the bound");
+    assert!(queue.overflowed());
+    assert_eq!(queue.held().0, MAX_MAILBOX_FRAMES);
+    // Once it overflowed it takes nothing, even with room again: its reader ends the statement.
+    assert!(queue.pop().is_some());
+    assert!(!queue.push(NodeId(3), credit));
+    let error = mailbox_overflow();
+    assert_eq!(
+        teseladb_sqlexec::error::code_of(&error),
+        Some(teseladb_sqlexec::error::EXCEEDED_MEMORY_LIMIT)
+    );
+    let mut queue = MailboxQueue::default();
+    let big = batch_to_wire(STATEMENT, 0, &batch_frame(vec![0; 1 << 20]));
+    let mut taken = 0;
+    while queue.push(NodeId(3), big.clone()) {
+        taken += 1;
+    }
+    assert!(queue.overflowed());
+    assert!(queue.held().1 <= MAX_MAILBOX_BYTES);
+    assert!(taken < MAX_MAILBOX_BYTES / (1 << 20), "{taken}");
+    while queue.pop().is_some() {}
+    assert_eq!(queue.held(), (0, 0));
+}
+
+#[test]
 fn the_end_of_a_whole_statement_counts_only_from_its_coordinator() {
     use teseladb_server::sql_exchange::{coordinator_of, statement_id};
     assert_eq!(coordinator_of(STATEMENT), COORDINATOR);

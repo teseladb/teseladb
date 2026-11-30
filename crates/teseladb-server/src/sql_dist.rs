@@ -367,6 +367,10 @@ impl Hub {
         while let Some((from, frame)) = self.inbox.try_recv() {
             self.take(from, frame);
         }
+        // Frames were dropped: the statement cannot be answered whole, and ends.
+        if self.inbox.overflowed() {
+            self.fail(sql_exchange::mailbox_overflow());
+        }
     }
 
     /// Parks until a frame comes or `WAIT` passes.
