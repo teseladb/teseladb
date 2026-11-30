@@ -304,6 +304,9 @@ pub struct NodeLogic {
     voting_op: Option<OpId>,
     /// The permanent learners last given to this node's cores (core 0).
     sent_learners: Option<Vec<NodeId>>,
+    /// The Group 0 index at which the permanent learners last went to every core: a tick at the same index does not
+    /// list them again (025 FR-084).
+    learners_at: Option<u64>,
     /// The record of this node's versions in Group 0 (007 FR-027), in flight.
     versions_op: Option<OpId>,
     /// This node's archive (025 FR-060, FR-066): `--archive-url`, encryption at rest and the PKI;
@@ -414,6 +417,7 @@ impl NodeLogic {
             non_voting_pending: false,
             voting_op: None,
             sent_learners: None,
+            learners_at: None,
             versions_op: None,
             archive: crate::node_versions::ArchiveFlags::default(),
             sent_tags: None,
@@ -899,8 +903,14 @@ impl NodeLogic {
     /// 0). A core whose mailbox is full gets them again on the next turn.
     fn sync_learners(&mut self) {
         let Some(sm) = self.group0() else { return };
+        let applied = sm.applied;
+        // Every core has them as Group 0 held them at this index: nothing to list on this tick.
+        if self.learners_at == Some(applied) {
+            return;
+        }
         let set = sm.permanent_learners();
         if self.sent_learners.as_ref() == Some(&set) {
+            self.learners_at = Some(applied);
             return;
         }
         self.core.set_permanent_learners(&set);
@@ -920,6 +930,7 @@ impl NodeLogic {
             .count();
         if full == 0 && !self.cores.is_empty() {
             self.sent_learners = Some(set);
+            self.learners_at = Some(applied);
         }
     }
 
@@ -2966,6 +2977,42 @@ mod tests {
         });
         assert!(matches!(answered, Some(CatalogAnswer::Done(_))), "{answered:?}");
         c.run_until(|_| routes.sql_frames());
+    }
+
+    /// 025 FR-080, FR-084: core 0 lists the permanent learners from Group 0 once per index it applies, not on every
+    /// tick. A core whose learners were changed behind core 0's back keeps them through ticks at the same index (core 0
+    /// did not look again) and gets Group 0's again at its next change.
+    #[test]
+    fn the_permanent_learners_are_listed_once_per_change_of_group0_not_on_every_tick() {
+        use crate::catalog_ops::CatalogAnswer;
+        let mut c = Cluster::new();
+        c.found();
+        c.run_until(|c| c.logic(1).view().bootstrapped);
+        let (own, _own_rx) = teseladb_io::engine::core_channel();
+        let now = c.now;
+        c.logic(1).on_message(NodeMsg::Cores(vec![own]), now);
+        let applied = |c: &mut Cluster| c.logic(1).group0().map(|sm| sm.applied);
+        c.run_until(|c| c.logic(1).learners_at.is_some() && c.logic(1).learners_at == applied(c));
+        assert_eq!(c.logic(1).sent_learners, Some(Vec::new()), "no node is non-voting");
+        let stale = vec![NodeId(9)];
+        c.run_until(|c| {
+            let before = applied(c);
+            c.logic(1).core.set_permanent_learners(&stale);
+            c.logic(1).sent_learners = Some(stale.clone());
+            c.step();
+            applied(c) == before && c.logic(1).core.permanent_learners() == stale.as_slice()
+        });
+        let (tx, rx) = channel();
+        let set = CatalogReq::SetSetting { key: b"probe".to_vec(), value: b"1".to_vec() };
+        let now = c.now;
+        c.logic(1).on_message(NodeMsg::Catalog(set, tx), now);
+        let mut answered = None;
+        c.run_until(|_| {
+            answered = rx.try_recv().ok();
+            answered.is_some()
+        });
+        assert!(matches!(answered, Some(CatalogAnswer::Done(_))), "{answered:?}");
+        c.run_until(|c| c.logic(1).core.permanent_learners().is_empty());
     }
 
     #[test]
