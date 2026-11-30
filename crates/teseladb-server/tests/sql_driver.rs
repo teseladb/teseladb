@@ -50,6 +50,7 @@ mod cases {
             ),
             ("a_kill_and_a_deadline_end_a_statement_between_two_steps", kill_and_deadline),
             ("a_step_longer_than_its_budget_counts_over_budget", over_budget),
+            ("a_change_of_the_shares_reaches_the_group_with_the_next_statement", shares_change),
         ];
         for (name, case) in cases {
             let at = Instant::now();
@@ -329,6 +330,21 @@ mod cases {
         assert_eq!(long.0, 3, "the three long steps of spin");
         assert!(long.1 >= 5, "every step counted: {}", long.1);
         assert_eq!(short, 0, "steps within their budget");
+    }
+
+    /// `setParameter sqlShares` after the first statement: the next statement of a shard runs with the new share,
+    /// not with the one the group was made with.
+    fn shares_change() {
+        let shares = |wanted: f32| {
+            on_shard(1, move || {
+                driver::in_sql_group(wanted, || group::known().map(|g| g.get_shares()))
+                    .get()
+                    .expect("the statement's thread")
+            })
+        };
+        assert_eq!(shares(SHARES), Some(SHARES), "the group made by the first statement");
+        assert_eq!(shares(250.0), Some(250.0), "the share of the next statement's moment");
+        assert_eq!(shares(SHARES), Some(SHARES), "and back");
     }
 
     fn group_goes_with_its_engine() {

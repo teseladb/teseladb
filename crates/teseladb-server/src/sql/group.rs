@@ -56,19 +56,32 @@ pub fn made() -> Future<bool> {
     })
 }
 
-/// The group of the running engine, made on every shard with `shares` the first time.
+/// The group of the running engine, made on every shard with `shares` the first time. A group made before with other
+/// shares takes `shares` on the calling shard (`setParameter sqlShares`, which reaches each shard with its next
+/// statement or fragment): without it the group kept the share of the first statement for the life of the engine.
 pub fn get_or_create(shares: f32) -> Future<SchedulingGroup> {
     if let Some(g) = KNOWN.get() {
+        share_here(g, shares);
         return make_ready_future(g);
     }
-    Smp::submit_to(CREATOR_SHARD, move || create_once(shares)).then(|g: SchedulingGroup| {
+    Smp::submit_to(CREATOR_SHARD, move || create_once(shares)).then(move |g: SchedulingGroup| {
         remember(g);
+        share_here(g, shares);
         Ok::<_, ExceptionPtr>(g)
     })
 }
 
-/// Gives the group `shares` on every shard (`setParameter sqlShares`); nothing when no statement made it yet, since
-/// the first one makes it with the share of that moment.
+/// Gives `g` `shares` on the calling shard when it has others; the default group, which an engine without a group
+/// left gives, keeps its own.
+fn share_here(g: SchedulingGroup, shares: f32) {
+    if g != default_scheduling_group() && g.get_shares().to_bits() != shares.to_bits() {
+        g.set_shares(shares);
+    }
+}
+
+/// Gives the group `shares` on every shard at once; nothing when no statement made it yet, since the first one makes
+/// it with the share of that moment. (A statement or fragment also gives its shard the share of its moment,
+/// [`get_or_create`].)
 pub fn set_shares(shares: f32) -> Future<()> {
     Smp::submit_to(CREATOR_SHARD, || {
         make_ready_future(CREATION.with(|c| match &*c.borrow() {
