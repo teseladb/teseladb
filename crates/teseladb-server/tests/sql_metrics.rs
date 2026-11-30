@@ -284,7 +284,7 @@ fn the_values_that_do_not_fit_their_column_count_under_their_table_in_the_metric
         let grew = sample(&after, &series) - had.unwrap_or(0.0);
         assert!(grew >= 200.0, "{cores} cores: {grew} values counted of 200: {after}");
         assert!(sql_status(&mut c, "schemaMismatches") - status_before >= 200, "{cores} cores");
-        for kind in ["columns", "rows", "pruned"] {
+        for kind in ["columns", "rows", "pruned", "core_pruned"] {
             let line = format!("teseladb_sql_blocks_total{{kind=\"{kind}\"}}");
             assert!(sample(&after, &line) >= 0.0, "{line} in {after}");
         }

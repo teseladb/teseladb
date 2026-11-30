@@ -63,6 +63,18 @@ pub enum Worked {
 const FOLD: u8 = 0;
 const FILTER: u8 = 1;
 const FILTER_AT: u8 = 2;
+
+/// Data blocks this node's cores passed over by their zone maps in the parts of SQL fragments' scans at their
+/// statements' marks ([`Work::FilterAt`], 025 FR-052).
+static CORE_BLOCKS_PRUNED: AtomicU64 = AtomicU64::new(0);
+
+/// The data blocks this node's cores passed over by the zone maps of a SQL fragment's filters, reading the parts at the
+/// statement's mark that the views did not serve, since the node started:
+/// `teseladb_sql_blocks_total{kind="core_pruned"}`. The blocks a view passes over count in `kind="pruned"` on the node
+/// that reads; these count on the node whose core read them.
+pub fn core_blocks_pruned_total() -> u64 {
+    CORE_BLOCKS_PRUNED.load(Ordering::Relaxed)
+}
 const FOLDED: u8 = 0;
 const DECLINED: u8 = 1;
 const MATCHED: u8 = 2;
@@ -287,7 +299,11 @@ impl Work {
         let sent = std::rc::Rc::new(SentFilter::parse(filter, key)?);
         let prune: teseladb_range::push::BlockFilter =
             std::rc::Rc::new(move |zones: &dyn teseladb_keys::zone::Zones| {
-                sent.block_may_match(zones)
+                let may = sent.block_may_match(zones);
+                if !may {
+                    CORE_BLOCKS_PRUNED.fetch_add(1, Ordering::Relaxed);
+                }
+                may
             });
         Some((prune, None))
     }
@@ -416,6 +432,44 @@ mod tests {
         };
         let rows: Rows = (0..20).map(doc).collect();
         assert_eq!(at.apply(rows.clone(), 100), Work::Filter(filter).apply(rows, 100));
+    }
+
+    /// 025 FR-052: each data block a filtered part at a mark passes over on the core counts in
+    /// `teseladb_sql_blocks_total{kind="core_pruned"}`; a block that may hold a match does not.
+    #[test]
+    fn a_block_the_core_passes_over_counts_as_core_pruned_in_the_metrics() {
+        use teseladb_keys::zone::{Bounds, Zones};
+        struct Without;
+        impl Zones for Without {
+            fn field(&self, _: &str) -> Bounds<'_> {
+                Bounds::Absent
+            }
+        }
+        struct Unknown;
+        impl Zones for Unknown {
+            fn field(&self, _: &str) -> Bounds<'_> {
+                Bounds::Unknown
+            }
+        }
+        let filter = teseladb_bson::Document::new()
+            .with("v", teseladb_bson::Document::new().with("$gte", 10))
+            .to_bytes()
+            .expect("a filter");
+        let at = Work::FilterAt(teseladb_hlc::Hlc { physical: 5, logical: 0 }, filter);
+        let (prune, _) = at.block_filter(&[]).expect("a block filter");
+        let before = core_blocks_pruned_total();
+        assert!(!prune(&Without), "no block without the field holds a match");
+        assert!(core_blocks_pruned_total() > before);
+        let counted = core_blocks_pruned_total();
+        assert!(prune(&Unknown), "a block that knows nothing may hold one");
+        let mut out = String::new();
+        crate::sql::metrics::render(&mut out);
+        let shown: u64 = out
+            .lines()
+            .find_map(|l| l.strip_prefix("teseladb_sql_blocks_total{kind=\"core_pruned\"} "))
+            .and_then(|n| n.parse().ok())
+            .expect("the series");
+        assert!(shown >= counted, "{shown} of {counted} in {out}");
     }
 
     #[test]
