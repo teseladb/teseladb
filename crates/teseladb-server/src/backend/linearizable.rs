@@ -6,12 +6,16 @@
 use teseladb_hlc::Hlc;
 use teseladb_range::push::TxnView;
 use teseladb_range::read::ReadConcern;
+use teseladb_router::read_pref::{Replica, candidates};
 use teseladb_router::table::RouteEntry;
+use teseladb_types::NodeId;
 use teseladb_wire::commands::Backend;
-use teseladb_wire::error::{CommandError, INTERNAL_ERROR};
+use teseladb_wire::error::{CommandError, INTERNAL_ERROR, NOT_WRITABLE_PRIMARY};
+use teseladb_wire::generic::LINEARIZABLE_ON_NON_PRIMARY;
 
 use super::ServerBackend;
 use crate::data_wire::{RemoteReply, RemoteReq};
+use crate::routes::NodeTags;
 
 impl ServerBackend {
     /// The highest of this node's clock and the marks the leaders of the ranges of `keys` (one key of each range) read
@@ -39,6 +43,61 @@ impl ServerBackend {
         self.observe_mark(mark);
         Ok(mark)
     }
+}
+
+impl ServerBackend {
+    /// Whether a `linearizable` read of the spans `spans` with `secondaryPreferred` or `nearest` (set by the
+    /// dispatcher, [`teseladb_wire::commands::Backend::set_linearizable_on_chosen`]) goes to the ranges' leaders:
+    /// `Ok(true)` when the node the preference picks for every range is its leader, and the read then runs as a
+    /// `primary` one, confirming each leadership with ReadIndex; `NotWritablePrimary` (10107) when it picks another
+    /// node for some range, as the reference's secondary answers; `Ok(false)` without that rule.
+    ///
+    /// # Errors
+    ///
+    /// `NotWritablePrimary` as above.
+    pub(super) fn linearizable_leaders(
+        &self,
+        spans: &[(&[u8], &[u8])],
+    ) -> Result<bool, CommandError> {
+        let Some(pref) = self.read_pref.as_ref().filter(|_| self.linearizable_on_chosen) else {
+            return Ok(false);
+        };
+        let tags = self.h.routes.tags();
+        for &(start, end) in spans {
+            let mut from = start.to_vec();
+            while from.as_slice() < end {
+                // A range not known yet is read as any read waits for it, on its leader.
+                let Some(e) = self.h.routes.lookup(&from) else { break };
+                let replicas = replicas_of(&e, self.h.node, &tags);
+                if candidates(pref, &replicas).first() != e.leader_hint.as_ref() {
+                    return Err(CommandError::new(
+                        NOT_WRITABLE_PRIMARY,
+                        LINEARIZABLE_ON_NON_PRIMARY,
+                    ));
+                }
+                if e.end.is_empty() || e.end.as_slice() <= from.as_slice() {
+                    break;
+                }
+                from = e.end.clone();
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// The replicas of range `e` as a read preference ranks them: this node (`me`) nearest, then the others; each with
+/// its node's tags.
+pub(crate) fn replicas_of(e: &RouteEntry, me: NodeId, tags: &NodeTags) -> Vec<Replica> {
+    e.voters
+        .iter()
+        .map(|n| Replica {
+            node: *n,
+            leader: e.leader_hint == Some(*n),
+            // No round trips are measured yet: this node's replica is the nearest.
+            latency_ms: u64::from(*n != me),
+            tags: tags.get(n).cloned().unwrap_or_default(),
+        })
+        .collect()
 }
 
 /// The read of `key` at the mark its leader takes under its clock rule, once it confirmed its leadership with

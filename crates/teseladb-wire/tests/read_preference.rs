@@ -154,24 +154,39 @@ fn it_is_checked_in_the_order_of_the_fields() {
 /// does. `primary` and `primaryPreferred` read the primary; the `sql` command reads the leaders.
 #[test]
 fn a_linearizable_read_with_a_preference_for_secondaries_is_refused_with_not_writable_primary() {
-    use teseladb_wire::generic::{LINEARIZABLE_ON_NON_PRIMARY, linearizable_on_secondary};
-    let with = |name: &str, mode: &str| {
+    use teseladb_wire::generic::{
+        LINEARIZABLE_ON_NON_PRIMARY, linearizable_on_chosen_node, linearizable_on_secondary,
+    };
+    let generic = |name: &str, mode: &str| {
         let cmd = d(&[
             (name, s("c")),
             ("readConcern", Value::Document(d(&[("level", s("linearizable"))]))),
             ("$readPreference", Value::Document(d(&[("mode", s(mode))]))),
         ]);
-        linearizable_on_secondary(name, &parse(&cmd, name).unwrap())
-            .map(|e| (e.code.code, e.errmsg))
+        parse(&cmd, name).unwrap()
     };
+    let with = |name: &str, mode: &str| {
+        linearizable_on_secondary(name, &generic(name, mode)).map(|e| (e.code.code, e.errmsg))
+    };
+    let chosen = |name: &str, mode: &str| linearizable_on_chosen_node(name, &generic(name, mode));
+    // `secondary` always picks a secondary: refused before the read.
+    let refused = Some((10107, LINEARIZABLE_ON_NON_PRIMARY.to_owned()));
+    assert_eq!(with("find", "secondary"), refused);
+    assert_eq!(with("aggregate", "secondary"), refused);
+    assert!(!chosen("find", "secondary"));
+    // `secondaryPreferred` and `nearest`: refused by the backend only for a range whose picked node
+    // does not lead it.
+    for mode in ["secondaryPreferred", "nearest"] {
+        assert_eq!(with("find", mode), None, "{mode}");
+        assert!(chosen("find", mode), "{mode}");
+    }
     for mode in ["secondary", "secondaryPreferred", "nearest"] {
-        let refused = Some((10107, LINEARIZABLE_ON_NON_PRIMARY.to_owned()));
-        assert_eq!(with("find", mode), refused, "{mode}");
-        assert_eq!(with("aggregate", mode), refused, "{mode}");
         assert_eq!(with("sql", mode), None, "{mode}: the sql command reads the leaders");
+        assert!(!chosen("sql", mode), "{mode}");
     }
     for mode in ["primary", "primaryPreferred"] {
         assert_eq!(with("find", mode), None, "{mode}");
+        assert!(!chosen("find", mode), "{mode}");
     }
     // Another level on a secondary is not refused.
     let local = d(&[

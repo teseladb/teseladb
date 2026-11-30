@@ -912,6 +912,10 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         self.inner.set_read_preference(pref);
     }
 
+    fn set_linearizable_on_chosen(&mut self, on: bool) {
+        self.inner.set_linearizable_on_chosen(on);
+    }
+
     fn txn_route(&self, key: &[u8]) -> Option<teseladb_types::GroupId> {
         self.inner.txn_route(key)
     }

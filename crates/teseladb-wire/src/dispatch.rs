@@ -397,8 +397,10 @@ fn command<B: Backend + ?Sized>(
     let own_limit = generic.max_time_ms;
     // Answered after the authorization, as the secondary the reference router targets answers it.
     let linearizable_refused = crate::generic::linearizable_on_secondary(name, &generic);
+    let linearizable_on_chosen = crate::generic::linearizable_on_chosen_node(name, &generic);
     if let Some((backend, _)) = cmds.as_mut() {
         backend.set_read_preference(generic.read_pref);
+        backend.set_linearizable_on_chosen(linearizable_on_chosen);
     }
     // The reference router reads and checks `$clusterTime` after the command's arguments and before
     // it authorizes (measured).
