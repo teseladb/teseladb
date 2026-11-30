@@ -160,6 +160,31 @@ pub fn read_all(mut bytes: &[u8]) -> Vec<Backend> {
     out
 }
 
+/// Checks that the node wrote whole messages. The one-byte answers to the requests of encryption (`S`, `N`) come
+/// before them and are not messages.
+pub fn whole_messages(mut out: &[u8]) {
+    loop {
+        let mut rest = out;
+        let mut whole = true;
+        while !rest.is_empty() {
+            match read_backend(rest) {
+                Ok(Some((_, used))) => rest = &rest[used..],
+                _ => {
+                    whole = false;
+                    break;
+                }
+            }
+        }
+        if whole {
+            return;
+        }
+        match out.split_first() {
+            Some((b'S' | b'N', after)) => out = after,
+            _ => panic!("the node wrote a partial or wrong message: {out:?}"),
+        }
+    }
+}
+
 impl Harness {
     pub fn new(engine: FakeEngine) -> Harness {
         Harness { conn: Connection::new(config(), 0), engine, now: 0, last_step: Step::Continue }

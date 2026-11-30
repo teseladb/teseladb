@@ -284,3 +284,4 @@ teseladb-sqlplan = { path = "../teseladb-sqlplan" }
 
 [dev-dependencies]
 teseladb-session = { path = "../teseladb-session" }
+teseladb-sqltest = { path = "../teseladb-sqltest" }

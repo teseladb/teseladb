@@ -15,6 +15,9 @@
 
 pub mod source;
 
+#[cfg(test)]
+mod fuzz;
+
 use std::fmt::Write as _;
 use std::io::Write;
 use std::path::{Path, PathBuf};
