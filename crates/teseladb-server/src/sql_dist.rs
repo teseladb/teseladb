@@ -46,7 +46,7 @@ use crate::backend::ServerBackend;
 use crate::spill::{ShardSpillDisk, SpillDisk, TempStore};
 use crate::sql::driver::{Control, StepOptions};
 use crate::sql::spill::{self as sql_spill, SqlSpill};
-use crate::sql::{mark, metrics};
+use crate::sql::{mark, metrics, replica};
 use crate::sql_exchange::{self, Endpoint, Inbox, batch_from_wire, credit_to_wire};
 use crate::sql_fragments::{Coordination, Verdict};
 
@@ -85,6 +85,9 @@ pub struct Placement {
     database: String,
     user: Option<(String, String)>,
     mark: Hlc,
+    /// With a read preference that reads replicas (T074b): its fragments run on the replicas it picked and read them
+    /// at the mark, and whether a range's leader may serve it when the replica cannot.
+    replica: Option<bool>,
 }
 
 impl Placement {
@@ -120,10 +123,13 @@ fn table_of(reference: &TableReference, database: &str) -> Option<TableName> {
     TableName::resolve(&parts, database)
 }
 
-/// The ranges of the keys `[start, end)` as `backend`'s routing table cuts them.
+/// The ranges of the keys `[start, end)` as `backend`'s routing table cuts them, each on its leader, or, with a read
+/// preference that reads replicas (T074b), on the replica the preference picks.
 fn ranges_of(backend: &ServerBackend, me: NodeId, start: &[u8], end: &[u8]) -> Vec<RangePlace> {
     let mut out = Vec::new();
     let mut from = start.to_vec();
+    let prefer = backend.read_preference().filter(|p| replica::reads_replicas(Some(p)).is_some());
+    let tags = prefer.map(|_| backend.node_tags());
     while from.as_slice() < end {
         let Some(entry) = backend.routes().lookup(&from) else { break };
         let stop = if entry.end.is_empty() || entry.end.as_slice() > end {
@@ -131,7 +137,13 @@ fn ranges_of(backend: &ServerBackend, me: NodeId, start: &[u8], end: &[u8]) -> V
         } else {
             entry.end.clone()
         };
-        let node = entry.leader_hint.or_else(|| entry.voters.first().copied()).unwrap_or(me);
+        let leader = entry.leader_hint.or_else(|| entry.voters.first().copied()).unwrap_or(me);
+        let node = match (prefer, &tags) {
+            (Some(pref), Some(tags)) => {
+                replica::replica_node(pref, &entry, me, tags).unwrap_or(leader)
+            }
+            _ => leader,
+        };
         out.push(RangePlace {
             id: entry.group.0,
             node,
@@ -164,13 +176,21 @@ pub fn placement(backend: &mut ServerBackend, job: &SqlJob) -> Placement {
         let collection = table.name.namespace();
         tables.insert(table.name.clone(), TablePlace { collection, schema_version, ranges });
     }
-    let mark = statement_mark(backend, job.concern, &tables);
+    let replica = replica::reads_replicas(backend.read_preference());
+    let mark = match replica {
+        // On replicas: the command's mark, or one the leaders closed (T074b).
+        Some(_) => backend
+            .read_mark()
+            .map_or_else(|| replica::replica_mark(backend.cluster_mark()), |mark| mark.at),
+        None => statement_mark(backend, job.concern, &tables),
+    };
     Placement {
         me,
         tables,
         database: job.database.clone(),
         user: job.user.as_ref().map(|user| (user.user.clone(), user.db.clone())),
         mark,
+        replica,
     }
 }
 
@@ -686,6 +706,7 @@ pub fn run(
         failed: None,
         starved: false,
     }));
+    let replica = placement.replica;
     let mut spread = Spread {
         local: scans,
         placement,
@@ -694,6 +715,7 @@ pub fn run(
             now_micros: env.now_micros(),
             seed: env.seed(),
             zone: env.time_zone().map(str::to_owned),
+            replica,
         },
         deadline_ms: deadline_ms(control),
         credit,

@@ -56,6 +56,10 @@ fn main() {
                 a_read_at_a_mark_the_views_applied_is_served_by_them_with_the_rows_of_that_mark,
             ),
             (
+                "a_secondary_statement_reads_the_followers_at_a_mark_the_leaders_closed",
+                a_secondary_statement_reads_the_followers_at_a_mark_the_leaders_closed,
+            ),
+            (
                 "a_statement_over_idle_ranges_reads_at_their_closed_mark_and_the_views_serve_it",
                 a_statement_over_idle_ranges_reads_at_their_closed_mark_and_the_views_serve_it,
             ),
@@ -272,6 +276,51 @@ fn a_statement_over_a_three_node_cluster_gives_the_same_rows_on_every_node() {
             };
             assert_eq!(got, Ok(want), "{sql} on {:?}", node.client_port());
         }
+    }
+    assert!(others.into_iter().chain([first]).map(|p| p.stop()).all(|s| s.success()));
+}
+
+/// T074b (FR-023, 007 FR-012): a statement with `readPreference` `secondary` places its fragments on followers, which
+/// read their replicas at one mark the leaders closed: once that mark is past the load, the rows are those of one
+/// core.
+#[cfg(target_os = "linux")]
+fn a_secondary_statement_reads_the_followers_at_a_mark_the_leaders_closed() {
+    let first = start_self("node", &[], None, &[]);
+    assert!(first.wait_ready(READY), "the first node did not start");
+    let seed = vec![first.peer_addr().to_string()];
+    let others: Vec<_> = (0..2)
+        .map(|_| {
+            let p = start_self("node", &seed, None, &[]);
+            assert!(p.wait_ready(READY), "a node did not join");
+            p
+        })
+        .collect();
+    load(&first);
+    // The statement's mark trails the clock by the leaders' lag: the load is under it after the lag.
+    let lag = Duration::from_millis(teseladb_server::sql::replica::REPLICA_LAG_MS + 500);
+    std::thread::sleep(lag);
+    let mut c = Client::new(&first);
+    let secondary = Document::new().with("mode", "secondary");
+    for (sql, want) in statements() {
+        // The ranges get their followers and the followers their closed marks a moment after the cluster forms.
+        let end = Instant::now() + READY + lag;
+        let got = loop {
+            let r = c.run(
+                DB,
+                Document::new()
+                    .with("sql", sql)
+                    .with("batchSize", 100_000)
+                    .with("$readPreference", secondary.clone()),
+            );
+            let got: Result<Vec<Value>, Document> =
+                if ok(&r) { Ok(batch(&r, "firstBatch")) } else { Err(r) };
+            let want: Vec<Value> = want.iter().cloned().map(Value::Document).collect();
+            if got.as_ref() == Ok(&want) || Instant::now() >= end {
+                break got.map(|rows| rows == want);
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        };
+        assert_eq!(got, Ok(true), "{sql}: the rows of the load");
     }
     assert!(others.into_iter().chain([first]).map(|p| p.stop()).all(|s| s.success()));
 }

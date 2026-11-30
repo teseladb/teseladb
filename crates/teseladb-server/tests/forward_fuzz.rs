@@ -33,6 +33,7 @@ fn requests() -> Vec<RemoteReq> {
             max_stale_ms: Some(90_000),
             nodes: vec![(NodeId(2), false), (NodeId(1), true)],
             backward: false,
+            at: None,
         },
         // Backward scans (H-003) go under tags of their own.
         RemoteReq::Scan {
@@ -49,6 +50,17 @@ fn requests() -> Vec<RemoteReq> {
             max_stale_ms: None,
             nodes: vec![(NodeId(3), true)],
             backward: true,
+            at: None,
+        },
+        // A SQL statement's scan at its mark (025 T074b), under tags of its own.
+        RemoteReq::FollowerScan {
+            start: vec![1],
+            end: vec![5],
+            limit: 2,
+            max_stale_ms: None,
+            nodes: vec![(NodeId(3), false)],
+            backward: false,
+            at: Some(at),
         },
         RemoteReq::Read { key: vec![1, 2, 3], at: Some(at) },
         RemoteReq::Read { key: vec![], at: None },

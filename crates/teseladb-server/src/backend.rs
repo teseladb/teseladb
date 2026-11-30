@@ -16,6 +16,7 @@ mod pace;
 mod piece_queue;
 mod pushed_scan;
 mod released;
+mod replica_at;
 mod scatter;
 mod span;
 mod spans;
@@ -187,6 +188,10 @@ pub struct ServerBackend {
     /// its ranges ([`ServerBackend::set_view_reads_at_mark`]): only the fragments of SQL
     /// statements set it (025 FR-023).
     view_at_mark: bool,
+    /// Whether a scan at `read_mark` reads the replica of this node ([`ServerBackend::set_replica_reads_at_mark`]),
+    /// and whether the leader may serve it when that replica cannot: only the fragments of a SQL statement with a read
+    /// preference other than `primary` set it (025 T074b).
+    replica_at_mark: Option<bool>,
     /// The highest commit mark this backend's transactions got: the clock takes a received mark
     /// with its own node number, which in the same millisecond and sequence sorts below another
     /// node's, so the cluster time this backend reads at is never below it (017 SC-002).
@@ -247,6 +252,7 @@ impl ServerBackend {
             selection: None,
             read_mark: None,
             view_at_mark: false,
+            replica_at_mark: None,
             committed: Hlc { physical: 0, logical: 0 },
             cancel: None,
             across: outside::AcrossMarks::default(),
@@ -1180,6 +1186,10 @@ impl ServerBackend {
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CommandError> {
         // At the command's mark: on the leaders, which serve it once their clock gets there.
         if let Some(mark) = self.read_mark {
+            // A SQL fragment placed on a replica reads it at the statement's mark (025 T074b).
+            if let Some(leader_ok) = self.replica_at_mark {
+                return self.scan_replica_at((start, end, limit), mark.at, leader_ok);
+            }
             let primary = self.read_pref.as_ref().is_none_or(|p| p.mode == Mode::Primary);
             if self.view_at_mark && primary && mark.uncertain_to.is_none() {
                 return self.scan_at_from_views((start, end, limit), mark, concern);
@@ -3019,7 +3029,7 @@ pub(crate) fn scan_req(
     let leader_ok = pref.mode != Mode::Secondary;
     let nodes = candidates(pref, &replicas).into_iter().map(|n| (n, leader_ok)).collect();
     let max_stale_ms = pref.max_staleness_ms;
-    RemoteReq::FollowerScan { start, end, limit, max_stale_ms, nodes, backward }
+    RemoteReq::FollowerScan { start, end, limit, max_stale_ms, nodes, backward, at: None }
 }
 
 /// Counts in `stage` the time since `began` (012 FR-015).

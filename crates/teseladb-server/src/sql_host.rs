@@ -341,6 +341,8 @@ impl FragmentHost for NodeHost {
         backend.set_read_mark(read_mark_at(mark));
         // A range whose view applied the mark serves the piece on this thread (025 FR-023).
         backend.set_view_reads_at_mark(true);
+        // A statement with a read preference that reads replicas reads this node's replica (T074b).
+        backend.set_replica_reads_at_mark(spec.statement.replica);
         let reader = RangeReader {
             backend,
             schema: read_schema(spec)?,

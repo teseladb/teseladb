@@ -155,6 +155,10 @@ pub struct StatementSpec {
     pub seed: u64,
     /// The time zone, `None` for UTC.
     pub zone: Option<String>,
+    /// With a read preference that reads replicas (025 T074b): the fragment reads the replica of the node it runs on
+    /// at the statement's mark, and whether the range's leader may serve the mark when that replica cannot (`false`
+    /// for `secondary`). `None`: the leaders.
+    pub replica: Option<bool>,
 }
 
 /// The specification of a leaf fragment.
@@ -467,6 +471,10 @@ impl FragmentSpec {
         if let Some(zone) = &self.statement.zone {
             statement.push("zone", zone.clone());
         }
+        // Only with a read preference that reads replicas: the specification of every other statement is unchanged.
+        if let Some(leader_ok) = self.statement.replica {
+            statement.push("replica", Value::Boolean(leader_ok));
+        }
         doc.push("statement", Value::Document(statement));
         doc.push("scan", Value::Document(scan));
         if let Some(filter) = &self.filter {
@@ -619,6 +627,7 @@ impl FragmentSpec {
                     now_micros: int(env, "now")?,
                     seed: int(env, "seed")? as u64,
                     zone: env.get("zone").map(|_| string(env, "zone")).transpose()?,
+                    replica: env.get("replica").map(|_| boolean(env, "replica")).transpose()?,
                 }
             }
         };

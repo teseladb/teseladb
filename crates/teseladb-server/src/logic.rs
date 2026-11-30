@@ -3282,6 +3282,7 @@ mod tests {
             max_stale_ms: None,
             nodes: Vec::new(),
             backward: false,
+            at: None,
         };
         assert_eq!(remote_class(&scan(LONG_SCAN_DOCS)), ServiceClass::Foreground);
         assert_eq!(remote_class(&scan(LONG_SCAN_DOCS + 1)), ServiceClass::Background);
@@ -3632,6 +3633,7 @@ mod tests {
                 max_stale_ms,
                 nodes,
                 backward: false,
+                at: None,
             };
             DataReq::Remote(DATA_RANGE, r)
         };

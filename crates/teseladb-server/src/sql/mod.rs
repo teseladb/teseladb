@@ -8,6 +8,7 @@ pub mod mark;
 pub mod memory;
 pub mod metrics;
 pub mod pieces;
+pub mod replica;
 pub mod scan;
 pub mod spill;
 pub mod statement;
