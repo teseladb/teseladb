@@ -8,6 +8,8 @@
 #![cfg(target_os = "linux")]
 
 mod common;
+#[path = "common/flight_client.rs"]
+mod flight_client;
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -67,8 +69,14 @@ fn start() -> Node {
         tls: None,
         settings: Settings::default(),
     };
+    let flight = teseladb_server::sql::flight::FlightPortConfig {
+        addrs: vec![SocketAddr::from(([127, 0, 0, 1], 0))],
+        tls: None,
+        settings: Settings::default(),
+    };
     let cfg = NodeConfig {
         http: Some(http),
+        flight: Some(flight),
         client: Some(client),
         admin_listen: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
         root_user: Some(root_user()),
@@ -238,6 +246,65 @@ fn the_switches_close_each_part_of_the_http_port_and_the_service_user_passes() {
     assert_eq!((rest(at, &own), mcp(at, &own)), (200, 200));
     node.stop();
 }
+
+/// The status and the `code` of the problem of `POST /v1/sql` of `SELECT 1` with `key`.
+fn sql_over_http(at: SocketAddr, key: &str) -> (u16, Option<i32>) {
+    let req = Request::new("POST", "/v1/sql")
+        .header("Authorization", &format!("Bearer {key}"))
+        .header("Content-Type", "application/json")
+        .body(br#"{"sql":"SELECT 1 AS one"}"#.to_vec());
+    let r = send(at, req);
+    let body = teseladb_bson::extjson::parse(&String::from_utf8_lossy(&r.body)).ok();
+    (r.status, body.as_ref().and_then(code))
+}
+
+/// The status of gRPC of a `GetFlightInfo` of `SELECT 1` with `key`.
+fn sql_over_flight(at: SocketAddr, key: &str) -> i32 {
+    use teseladb_sqlwire::flight::messages::{Command, FlightDescriptor};
+    let query = Command::StatementQuery { query: "SELECT 1 AS one".into() };
+    let auth = format!("Bearer {key}");
+    let mut h2 = flight_client::H2::connect(at);
+    h2.call(
+        "GetFlightInfo",
+        &[FlightDescriptor::of_command(&query).encode()],
+        &[("authorization", auth.as_str())],
+    )
+    .status
+}
+
+/// 025 FR-079, T191: the tenant's `sqlEnabled` holds its users' statements by every port (the drivers', HTTP and
+/// Flight SQL answer as with the node's switch off), and Flight SQL, which takes the credentials of the HTTP port,
+/// obeys `httpEnabled` too; the service user is held by neither.
+#[test]
+fn the_sql_switch_holds_every_port_and_flight_follows_the_http_switch() {
+    let (node, mut root) = tenant_node();
+    let (http, flight) = (node.http_addrs()[0], node.flight_addrs()[0]);
+    limits(&node, &["--service-user", "svc"]);
+    let ann = key_of(&create_key(&mut root, "ann", true));
+    let svc = key_of(&create_key(&mut root, "svc", true));
+    becomes("ann's statement over HTTP", &200, || sql_over_http(http, &ann).0);
+    assert_eq!(sql_over_flight(flight, &ann), 0);
+    let mut c = Client::new(&node);
+    assert!(ok(&login(&mut c, "ann", PASSWORD)));
+    assert!(ok(&c.run("admin", Document::new().with("sql", "SELECT 1 AS one"))));
+    // SQL off for the tenant: every port answers as the node's switch does (59; Flight's UNIMPLEMENTED).
+    limits(&node, &["--sql", "off"]);
+    becomes("SQL off over HTTP", &Some(COMMAND_NOT_FOUND), || sql_over_http(http, &ann).1);
+    assert_eq!(
+        code(&c.run("admin", Document::new().with("sql", "SELECT 1"))),
+        Some(COMMAND_NOT_FOUND)
+    );
+    assert_eq!(sql_over_flight(flight, &ann), 12, "UNIMPLEMENTED");
+    limits(&node, &["--sql", "on"]);
+    becomes("SQL on over HTTP", &200, || sql_over_http(http, &ann).0);
+    // HTTP off: Flight SQL refuses her as the REST API does; the service user passes.
+    limits(&node, &["--http", "off"]);
+    becomes("Flight SQL off", &16, || sql_over_flight(flight, &ann));
+    assert_eq!(sql_over_flight(flight, &svc), 0);
+    node.stop();
+}
+
+const COMMAND_NOT_FOUND: i32 = 59;
 
 /// The body of `r` as text.
 fn text(r: &Response) -> String {

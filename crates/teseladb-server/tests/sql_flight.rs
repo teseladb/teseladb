@@ -1,0 +1,200 @@
+//! The port of Flight SQL of a running node (025 T187; FR-076, FR-079, FR-094): gRPC over HTTP/2 (by prior knowledge
+//! on a node without TLS), the information and schema of each command, the stream of a query's rows, prepared
+//! statements, writes refused, the states of errors, `Handshake` refused (the port takes the credentials of the HTTP
+//! port and nothing else), and the port closed without a configuration (`--flight-port 0`). Its options and
+//! `teseladb dev`'s ports are in `tests/cli.rs` and `src/dev.rs`.
+#![cfg(target_os = "linux")]
+
+mod common;
+#[path = "common/flight_client.rs"]
+mod flight_client;
+
+use std::net::SocketAddr;
+
+use common::{Client, READY, config, ok};
+use flight_client::{Answered, H2};
+use teseladb_bson::{Document, Value};
+use teseladb_columns::array::{Array, Int64Array, RecordBatch, StringArray};
+use teseladb_columns::ipc::{StreamItem, StreamReader};
+use teseladb_columns::schema::{DataType, SchemaRef};
+use teseladb_http::grpc::Code;
+use teseladb_http::server::Settings;
+use teseladb_io::engine::disk::DiskPlace;
+use teseladb_server::node::{Node, NodeConfig};
+use teseladb_server::sql::flight::FlightPortConfig;
+use teseladb_sqlwire::flight::messages::{
+    Action, Command, FlightData, FlightDescriptor, FlightInfo,
+};
+use teseladb_sqlwire::flight::service::{ACTION_CLOSE_PREPARED, ACTION_CREATE_PREPARED};
+
+/// A node with the port of Flight SQL in clear and a few orders in `shop`.
+fn node() -> Node {
+    let flight = FlightPortConfig {
+        addrs: vec![SocketAddr::from(([127, 0, 0, 1], 0))],
+        tls: None,
+        settings: Settings::default(),
+    };
+    let cfg = NodeConfig { flight: Some(flight), ..config(Vec::new()) };
+    let node = Node::start(cfg, DiskPlace::Memory, None).unwrap();
+    assert!(node.wait_ready(READY));
+    let mut c = Client::new(&node);
+    let docs: Vec<Value> = (0..5)
+        .map(|i| {
+            let country = if i % 2 == 0 { "ES" } else { "FR" };
+            Value::Document(Document::new().with("_id", i).with("country", country))
+        })
+        .collect();
+    let r = c.run("shop", Document::new().with("insert", "orders").with("documents", docs));
+    assert!(ok(&r), "{r:?}");
+    node
+}
+
+const SHOP: &[(&str, &str)] = &[("database", "shop")];
+
+fn info(h2: &mut H2, command: &Command, metadata: &[(&str, &str)]) -> Answered {
+    h2.call("GetFlightInfo", &[FlightDescriptor::of_command(command).encode()], metadata)
+}
+
+/// The schema and batches of the `FlightData` of a `DoGet`.
+fn batches(data: &[Vec<u8>]) -> (SchemaRef, Vec<RecordBatch>) {
+    let mut reader = StreamReader::default();
+    for d in data {
+        let d = FlightData::decode(d).expect("FlightData");
+        reader.push(&0xFFFF_FFFFu32.to_le_bytes());
+        reader.push(&i32::try_from(d.data_header.len()).unwrap().to_le_bytes());
+        reader.push(&d.data_header);
+        reader.push(&d.data_body);
+    }
+    reader.push(&teseladb_columns::ipc::END_OF_STREAM);
+    let (mut schema, mut out) = (None, Vec::new());
+    loop {
+        match reader.next_item().expect("valid").expect("whole") {
+            StreamItem::Schema(s) => schema = Some(s),
+            StreamItem::Batch(b) => out.push(b),
+            StreamItem::End => break,
+        }
+    }
+    (schema.expect("a schema"), out)
+}
+
+/// `DoGet` of the ticket of `answered` (a `FlightInfo`).
+fn fetch(
+    h2: &mut H2,
+    answered: &Answered,
+    metadata: &[(&str, &str)],
+) -> (SchemaRef, Vec<RecordBatch>) {
+    assert_eq!(answered.status, 0, "{answered:?}");
+    let info = FlightInfo::decode(&answered.messages[0]).unwrap();
+    let got = h2.call("DoGet", &[info.endpoints[0].ticket.encode()], metadata);
+    assert_eq!(got.status, 0, "{got:?}");
+    batches(&got.messages)
+}
+
+#[test]
+fn a_query_gives_its_schema_and_then_its_rows_as_a_stream() {
+    let node = node();
+    let mut h2 = H2::connect(node.flight_addrs()[0]);
+    let query = Command::StatementQuery {
+        query: "SELECT country, count(*) AS n FROM orders GROUP BY country ORDER BY country".into(),
+    };
+    let answered = info(&mut h2, &query, SHOP);
+    let (schema, got) = fetch(&mut h2, &answered, SHOP);
+    assert_eq!(schema.field(0).data_type(), &DataType::Utf8);
+    assert_eq!(schema.field(1).data_type(), &DataType::Int64);
+    let rows: usize = got.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(rows, 2);
+    let countries = got[0].column(0).as_any().downcast_ref::<StringArray>().unwrap();
+    let counts = got[0].column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+    assert_eq!((countries.value(0), counts.value(0)), ("ES", 3));
+    // `GetSchema` gives the same schema without running the query.
+    let schema_only = h2.call("GetSchema", &[FlightDescriptor::of_command(&query).encode()], SHOP);
+    assert_eq!(schema_only.status, 0, "{schema_only:?}");
+    // Without the database a name without one is not found.
+    let lost = info(&mut h2, &query, &[]);
+    assert_eq!(lost.status, Code::NotFound as i32, "{lost:?}");
+    node.stop();
+}
+
+#[test]
+fn the_catalogue_commands_list_what_the_user_can_list() {
+    let node = node();
+    let mut h2 = H2::connect(node.flight_addrs()[0]);
+    let (_, catalogs) = fetch(&mut h2, &info(&mut h2, &Command::GetCatalogs, &[]), &[]);
+    let names = catalogs[0].column(0).as_any().downcast_ref::<StringArray>().unwrap();
+    assert_eq!(names.value(0), "teseladb");
+    let schemas = Command::GetDbSchemas { catalog: None, pattern: Some("sh%".into()) };
+    let (_, schemas) = fetch(&mut h2, &info(&mut h2, &schemas, &[]), &[]);
+    assert_eq!(schemas[0].num_rows(), 1);
+    let tables = Command::GetTables {
+        catalog: None,
+        schema_pattern: Some("shop".into()),
+        table_pattern: Some("ord%".into()),
+        table_types: Vec::new(),
+        include_schema: true,
+    };
+    let (_, tables) = fetch(&mut h2, &info(&mut h2, &tables, &[]), &[]);
+    assert_eq!(tables[0].num_rows(), 1);
+    let (_, types) = fetch(&mut h2, &info(&mut h2, &Command::GetTableTypes, &[]), &[]);
+    assert_eq!(types[0].num_rows(), 2);
+    let (_, sql_info) =
+        fetch(&mut h2, &info(&mut h2, &Command::GetSqlInfo { info: vec![0, 3] }, &[]), &[]);
+    assert_eq!(sql_info[0].num_rows(), 2);
+    node.stop();
+}
+
+#[test]
+fn a_prepared_statement_runs_until_it_is_closed() {
+    let node = node();
+    let mut h2 = H2::connect(node.flight_addrs()[0]);
+    let create = Action {
+        kind: ACTION_CREATE_PREPARED.into(),
+        body: Command::CreatePreparedStatementRequest { query: "SELECT _id FROM orders".into() }
+            .to_any(),
+    };
+    let created = h2.call("DoAction", &[create.encode()], SHOP);
+    assert_eq!(created.status, 0, "{created:?}");
+    let body = Action::decode_result(&created.messages[0]).unwrap();
+    let Ok(Command::CreatePreparedStatementResult { handle, .. }) = Command::from_any(&body) else {
+        panic!("not a prepared statement");
+    };
+    let run = Command::PreparedStatementQuery { handle: handle.clone() };
+    let (_, got) = fetch(&mut h2, &info(&mut h2, &run, SHOP), SHOP);
+    assert_eq!(got.iter().map(RecordBatch::num_rows).sum::<usize>(), 5);
+    let close = Action {
+        kind: ACTION_CLOSE_PREPARED.into(),
+        body: Command::ClosePreparedStatementRequest { handle }.to_any(),
+    };
+    assert_eq!(h2.call("DoAction", &[close.encode()], SHOP).status, 0);
+    assert_eq!(info(&mut h2, &run, SHOP).status, Code::NotFound as i32);
+    node.stop();
+}
+
+#[test]
+fn writes_errors_and_the_handshake_get_their_states() {
+    let node = node();
+    let mut h2 = H2::connect(node.flight_addrs()[0]);
+    let write = Command::StatementUpdate { query: "DELETE FROM orders".into() };
+    assert_eq!(info(&mut h2, &write, SHOP).status, Code::Unimplemented as i32);
+    assert_eq!(h2.call("DoPut", &[Vec::new()], SHOP).status, Code::Unimplemented as i32);
+    let syntax = Command::StatementQuery { query: "SELEC 1".into() };
+    assert_eq!(info(&mut h2, &syntax, SHOP).status, Code::InvalidArgument as i32);
+    let handshake = h2.call("Handshake", &[Vec::new()], &[]);
+    assert_eq!(handshake.status, Code::Unimplemented as i32, "{handshake:?}");
+    // With `sqlEnabled` off the statements are not served.
+    let mut c = Client::new(&node);
+    let off = Document::new().with("setParameter", 1).with("sqlEnabled", false);
+    assert!(ok(&c.run("admin", off)));
+    let query = Command::StatementQuery { query: "SELECT 1".into() };
+    assert_eq!(info(&mut h2, &query, SHOP).status, Code::Unimplemented as i32);
+    node.stop();
+}
+
+#[test]
+fn a_node_without_the_port_does_not_open_it() {
+    let cfg = config(Vec::new());
+    assert!(cfg.flight.is_none());
+    let node = Node::start(cfg, DiskPlace::Memory, None).unwrap();
+    assert!(node.wait_ready(READY));
+    assert!(node.flight_addrs().is_empty());
+    node.stop();
+}

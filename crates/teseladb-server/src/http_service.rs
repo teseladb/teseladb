@@ -611,16 +611,24 @@ impl NodeHttp {
         let mut key_id = None;
         let login = authenticate(&mut exec, request, who, self.auth)
             .and_then(|key| tenant_switch(&mut exec, Surface::Rest).map(|()| key));
+        let mut arrow = None;
         let (answer, stream) = match login {
             Ok(key) => {
                 if let Some(k) = key {
                     key_id = Some(k.key_id.clone());
                     touch_later(&mut exec, k);
                 }
-                match teseladb_rest::api::watch(request) {
-                    None => (teseladb_rest::api::handle(request, &mut exec), None),
-                    Some(Err(r)) => (r, None),
-                    Some(Ok((db, cmd))) => open_stream(&mut exec, db, cmd),
+                if crate::sql::http::wants_arrow_stream(request) {
+                    // A statement answered as the Arrow stream (025 FR-074).
+                    let (head, rows) = crate::sql::http::open(&mut exec, request);
+                    arrow = rows;
+                    (head, None)
+                } else {
+                    match teseladb_rest::api::watch(request) {
+                        None => (teseladb_rest::api::handle(request, &mut exec), None),
+                        Some(Err(r)) => (r, None),
+                        Some(Ok((db, cmd))) => open_stream(&mut exec, db, cmd),
+                    }
                 }
             }
             Err(r) => (r, None),
@@ -640,6 +648,13 @@ impl NodeHttp {
                 key_id.as_deref(),
             );
             exec.audit(p, answer.status);
+        }
+        if let Some(rows) = arrow {
+            return Reply::Stream {
+                status: answer.status,
+                headers: answer.headers,
+                pieces: rows.into_pieces(exec),
+            };
         }
         let Some(stream) = stream else {
             self.backends.lock().unwrap_or_else(PoisonError::into_inner).push(exec.into_backend());

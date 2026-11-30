@@ -129,11 +129,17 @@ pub fn run(
 
 /// [`run`], without counting how it ended.
 fn run_admitted(
-    job: SqlJob,
+    mut job: SqlJob,
     deadline: Option<Instant>,
     placement: Placement,
     node: NodeSql,
 ) -> Result<SqlAnswer, CommandError> {
+    // On a node dedicated to reads the batches have a fold thread's rows (FR-029, FR-082); `sqlBatchRows` set by hand
+    // still wins.
+    if driver::dedicated() && job.params.batch_rows == 0 {
+        let rows = driver::batch_rows(&job.params, true);
+        job.params.batch_rows = i64::try_from(rows).unwrap_or(i64::MAX);
+    }
     let limit = admission::limit_of(&job.params);
     if !wait::in_engine_thread() {
         // A thread that is not the engine's (a command-line tool, a unit test) has no group to run in.

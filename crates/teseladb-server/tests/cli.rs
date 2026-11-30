@@ -397,6 +397,45 @@ fn the_http_port_and_its_addresses() {
     }
 }
 
+/// 025 FR-070, FR-076, FR-094, T173: the port of the BI tools on 27300 and that of Flight SQL on 27310, both on the
+/// addresses of `--sql-bind` (those of `--bind_ip` without it); 0 closes each; with `--insecure` their addresses are
+/// loopback; the configuration file names them `teseladb.sql.port`, `teseladb.sql.bind` and `teseladb.flight.port`.
+#[test]
+fn the_ports_of_the_sql_and_their_addresses() {
+    let o = start("start --insecure --bind_ip 127.0.0.1,localhost");
+    assert_eq!(
+        (o.sql_port, o.flight_port, o.sql_bind.as_str()),
+        (27_300, 27_310, "127.0.0.1,localhost")
+    );
+    let o = start("start --insecure --sql-port 0 --flight-port 0 --sql-bind ::1");
+    assert!(teseladb_server::sql_config(&o).is_none());
+    assert!(teseladb_server::flight_config(&o).is_none());
+    let o = start("start --insecure --sql-port=28300 --flight-port 28310 --sql-bind 127.0.0.1");
+    let sql = teseladb_server::sql_config(&o).expect("the port");
+    assert_eq!(sql.addrs, ["127.0.0.1:28300".parse().unwrap()]);
+    assert!(sql.tls.is_none(), "--insecure gives no TLS");
+    let flight = teseladb_server::flight_config(&o).expect("the port");
+    assert_eq!(flight.addrs, ["127.0.0.1:28310".parse().unwrap()]);
+    let cfg = teseladb_server::node_config(&o);
+    assert!(cfg.sql.is_some() && cfg.flight.is_some());
+    let e = bad("start --insecure --sql-bind 10.0.0.1");
+    assert!(e.contains("--sql-bind 10.0.0.1: with --insecure only loopback"), "{e}");
+    assert!(bad("start --insecure --flight-port 70000").contains("flight-port"));
+    let file = |_: &std::path::Path| {
+        Ok(b"teseladb:\n  insecure: true\n  sql:\n    port: 29300\n    bind: 127.0.0.2\n  flight:\n    port: 29310\n"
+            .to_vec())
+    };
+    match parse_with(&args("start --config c.yaml"), &file) {
+        Ok(Command::Start(o)) => {
+            assert_eq!(
+                (o.sql_port, o.flight_port, o.sql_bind.as_str()),
+                (29_300, 29_310, "127.0.0.2")
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
 /// 013 FR-031 and FR-025: `ocspEnabled` takes `1`/`0` as well as `true`/`false`, the last one
 /// given counts, another parameter leaves it on, and in FIPS mode the mechanisms named are kept as
 /// given.

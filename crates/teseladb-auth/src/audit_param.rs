@@ -66,6 +66,10 @@ pub enum Transport {
     Rest,
     /// MCP.
     Mcp,
+    /// The port of the BI tools (025 FR-078).
+    Sql,
+    /// Flight SQL (025 FR-078).
+    Flight,
 }
 
 impl Transport {
@@ -75,8 +79,34 @@ impl Transport {
         match self {
             Transport::Rest => "rest",
             Transport::Mcp => "mcp",
+            Transport::Sql => "sql",
+            Transport::Flight => "flight",
         }
     }
+}
+
+/// The command of a statement of the native SQL, whose first value is its text.
+pub const SQL_COMMAND: &str = "sql";
+
+/// `sqlStatement` (025 FR-078), a TeselaDB action type: a statement that came by a port of the SQL (the BI tools'
+/// or Flight SQL), with its transport, the database of its names without one, its text with its literals as `?`
+/// (the port redacts it: this crate does not read SQL) and, when it failed, the SQLSTATE it got. Its user and
+/// addresses are the connection's, as for every event; the values of its parameters are never written.
+#[must_use]
+pub fn sql_statement(
+    transport: Transport,
+    database: &str,
+    redacted_text: &str,
+    sql_state: Option<&str>,
+) -> Document {
+    let mut d = Document::new()
+        .with("transport", transport.name())
+        .with("db", database)
+        .with("statement", redacted_text);
+    if let Some(s) = sql_state {
+        d.push("sqlState", s);
+    }
+    d
 }
 
 /// `httpRequest` (019 FR-018), a TeselaDB action type: how it came, its method, the route's
@@ -121,6 +151,8 @@ pub fn auth_check(command: &str, ns: &str, args: Option<&Document>) -> Document 
 /// first value is a non-empty string, else the database.
 pub fn auth_check_ns(db: &str, cmd: &Document) -> String {
     match cmd.iter().next() {
+        // The first value of `sql` is a statement, not a collection: the namespace is the database (025 FR-078).
+        Some((SQL_COMMAND, _)) => db.to_owned(),
         Some((_, Value::String(s))) if !s.is_empty() => format!("{db}.{s}"),
         _ => db.to_owned(),
     }

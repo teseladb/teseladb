@@ -25,7 +25,9 @@ use teseladb_io::engine::stacks;
 use teseladb_sqlexec::budget::Budget;
 use teseladb_sqlexec::driver::{Advance, Node, Stepper, Stepping};
 use teseladb_sqlexec::error::{interrupted, max_time_expired};
-use teseladb_sqlexec::operator::{Batch, IoRequest, REACTOR_BATCH_ROWS, StatementEnv};
+use teseladb_sqlexec::operator::{
+    Batch, FOLD_BATCH_ROWS, IoRequest, REACTOR_BATCH_ROWS, StatementEnv,
+};
 use teseladb_sqlplan::common::config::ConfigOptions;
 use teseladb_sqlplan::common::{Result, SqlError};
 use teseladb_sqlplan::expr::LogicalPlan;
@@ -117,13 +119,45 @@ impl StepOptions {
     }
 }
 
+/// The tag of a node dedicated to reads (025 FR-082), with `--non-voting`.
+pub const WORKLOAD_TAG: (&str, &str) = ("workload", "analytics");
+
+/// Whether this node is dedicated to reads: started with `--non-voting` and the tag `workload=analytics` (FR-082).
+/// Set once at the node's start; a process runs one node.
+static DEDICATED: AtomicBool = AtomicBool::new(false);
+
+/// Whether a node with `non_voting` and `tags` is dedicated to reads (FR-082).
+#[must_use]
+pub fn is_dedicated(non_voting: bool, tags: &[(String, String)]) -> bool {
+    non_voting && tags.iter().any(|(k, v)| k == WORKLOAD_TAG.0 && v == WORKLOAD_TAG.1)
+}
+
+/// Records whether the node of this process is dedicated to reads (FR-082): its statements' batches have the rows of
+/// a fold thread's, as nothing transactional runs there to give the cores back to.
+pub fn set_dedicated(dedicated: bool) {
+    DEDICATED.store(dedicated, Ordering::Relaxed);
+}
+
+/// Whether the node of this process is dedicated to reads.
+#[must_use]
+pub fn dedicated() -> bool {
+    DEDICATED.load(Ordering::Relaxed)
+}
+
+/// The rows of a statement's batches (FR-029): `sqlBatchRows` when set, else 1,024 on a reactor and 8,192 on a node
+/// dedicated to reads.
+#[must_use]
+pub fn batch_rows(params: &SqlParams, dedicated: bool) -> usize {
+    let default = if dedicated { FOLD_BATCH_ROWS } else { REACTOR_BATCH_ROWS };
+    usize::try_from(params.batch_rows).ok().filter(|&r| r > 0).unwrap_or(default)
+}
+
 /// The environment of a statement on a reactor: its instant, its seed, its memory account, and the batch and operator
 /// limits of the node's parameters.
 #[must_use]
 pub fn statement_env(now_micros: i64, seed: u64, params: &SqlParams) -> StatementEnv {
     let limit = usize::try_from(params.statement_memory_bytes).unwrap_or(usize::MAX);
-    let rows =
-        usize::try_from(params.batch_rows).ok().filter(|&r| r > 0).unwrap_or(REACTOR_BATCH_ROWS);
+    let rows = batch_rows(params, dedicated());
     StatementEnv::new(now_micros, seed, MemoryAccount::new(usize::MAX))
         .with_batch_rows(rows)
         .with_operator_memory_limit(limit)

@@ -960,7 +960,15 @@ fn audit_auth_check<B: Backend + ?Sized, T>(
     }
     let name = req.name();
     let ns = audit_param::auth_check_ns(&req.db, &req.command);
-    let p = audit_param::auth_check(name, &ns, Some(&req.command));
+    // A statement's text keeps no literal and its parameters no value (025 FR-078).
+    let redacted;
+    let args = if name == audit_param::SQL_COMMAND {
+        redacted = crate::redact::sql_audit_command(&req.command);
+        &redacted
+    } else {
+        &req.command
+    };
+    let p = audit_param::auth_check(name, &ns, Some(args));
     audit::record(shared, conn, backend, vec![(AuditType::AuthCheck, p)], code);
 }
 

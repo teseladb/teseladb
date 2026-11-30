@@ -303,6 +303,10 @@ pub struct NodeConfig {
     /// when `mcpOptions.resourceUri` is not set (019 FR-027); `None`: the first address the port
     /// listens on that is not a wildcard, and without one the node does not know it.
     pub http_advertise: Option<String>,
+    /// The port of the BI tools (`--sql-port`, 025 FR-070); `None`: the node does not open it.
+    pub sql: Option<crate::sql::listener::SqlPortConfig>,
+    /// The port of Flight SQL (`--flight-port`, 025 FR-076); `None`: the node does not open it.
+    pub flight: Option<crate::sql::flight::FlightPortConfig>,
     /// TLS on the administration port, on a node with a PKI (013 FR-017).
     pub admin_tls: Option<crate::admin_http::AdminTls>,
     /// The issuer of the clients' certificate when it names an OCSP responder: the node keeps
@@ -387,6 +391,8 @@ impl Default for NodeConfig {
             admin_listen: None,
             http: None,
             http_advertise: None,
+            sql: None,
+            flight: None,
             admin_tls: None,
             ocsp_issuer: None,
             data_dir: None,
@@ -824,6 +830,10 @@ pub struct Node {
     /// The administration port (007 FR-020).
     admin: Option<crate::node_ports::AdminPort>,
     http: Option<crate::node_ports::HttpPort>,
+    /// The port of the BI tools (025 FR-070).
+    sql: Option<crate::node_ports::SqlListener>,
+    /// The port of Flight SQL (025 FR-076).
+    flight: Option<crate::node_ports::FlightListener>,
     clock: ClockKeeper,
     routes: SharedRoutes,
     /// Issues enrollment tokens, on a node with a PKI.
@@ -1661,6 +1671,147 @@ impl Node {
                 }
             }
         };
+        // A non-voting node tagged `workload=analytics` is dedicated to reads (025 FR-082).
+        crate::sql::driver::set_dedicated(crate::sql::driver::is_dedicated(
+            cfg.non_voting,
+            &cfg.tags,
+        ));
+        // The port of the BI tools (025 FR-070): its connections count among the clients' port's.
+        let sql = match cfg.sql.clone() {
+            None => None,
+            Some(s) => {
+                let handle = NodeHandle {
+                    node: node_id,
+                    senders: senders.iter().map(CoreSender::senders).collect(),
+                    clock: clock.clone(),
+                    sessions: sessions.clone(),
+                    routes: routes.clone(),
+                    auth: auth.clone(),
+                    shutdown: shutdown.clone(),
+                    views: views.clone(),
+                    origin,
+                    data_dir: cfg.data_dir.clone(),
+                    folds: folds.clone(),
+                    fold_pieces,
+                    fold_spans,
+                };
+                let mut state = NodeClockState::new(clock.clone(), random_u64())
+                    .with_handle(handle.clone())
+                    .with_presence(presence.clone());
+                if let Some((_, slot)) = &keys {
+                    state = state.with_keys(slot.clone());
+                }
+                let open = client.as_ref().map_or_else(
+                    || Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    ClientListener::connection_count,
+                );
+                let max = cfg
+                    .client
+                    .as_ref()
+                    .map_or(crate::client_listener::DEFAULT_MAX_CONNECTIONS, |c| c.max_connections);
+                let service = Arc::new(crate::sql::listener::SqlService::new(
+                    handle,
+                    Arc::new(state),
+                    s.tls.clone(),
+                    open,
+                    max,
+                ));
+                match crate::node_ports::start_sql(s, service) {
+                    Ok(l) => {
+                        for a in l.addrs() {
+                            log.step("listening for the BI tools", &[("addr", a)]);
+                        }
+                        Some(l)
+                    }
+                    Err(e) => {
+                        if let Some(h) = http {
+                            h.stop();
+                        }
+                        if let Some(a) = admin {
+                            a.stop();
+                        }
+                        if let Some(c) = client {
+                            c.stop();
+                        }
+                        engine.stop_peers(None);
+                        stop_cores(&senders, threads);
+                        return Err(NodeError::Io(e));
+                    }
+                }
+            }
+        };
+        // The port of Flight SQL (025 FR-076): the credentials of the HTTP port, its connections among the clients'.
+        let flight = match cfg.flight.clone() {
+            None => None,
+            Some(f) => {
+                let handle = NodeHandle {
+                    node: node_id,
+                    senders: senders.iter().map(CoreSender::senders).collect(),
+                    clock: clock.clone(),
+                    sessions: sessions.clone(),
+                    routes: routes.clone(),
+                    auth: auth.clone(),
+                    shutdown: shutdown.clone(),
+                    views: views.clone(),
+                    origin,
+                    data_dir: cfg.data_dir.clone(),
+                    folds: folds.clone(),
+                    fold_pieces,
+                    fold_spans,
+                };
+                let mut state = NodeClockState::new(clock.clone(), random_u64())
+                    .with_handle(handle.clone())
+                    .with_presence(presence.clone());
+                if let Some((_, slot)) = &keys {
+                    state = state.with_keys(slot.clone());
+                }
+                let open = client.as_ref().map_or_else(
+                    || Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    ClientListener::connection_count,
+                );
+                let max = cfg
+                    .client
+                    .as_ref()
+                    .map_or(crate::client_listener::DEFAULT_MAX_CONNECTIONS, |c| c.max_connections);
+                let auth_on = cfg.client.as_ref().is_some_and(|c| c.auth);
+                let oidc = cfg.client.as_ref().and_then(|c| c.oidc.clone());
+                let mechanisms =
+                    cfg.client.as_ref().map(|c| c.mechanisms.clone()).unwrap_or_default();
+                let node = Arc::new(crate::sql::flight::FlightNode::new(
+                    handle,
+                    Arc::new(state),
+                    auth_on,
+                    (oidc, mechanisms),
+                    (open, max),
+                ));
+                let certs = cfg.client.as_ref().and_then(|c| c.certificates.as_deref());
+                match crate::node_ports::start_flight(f, node, certs) {
+                    Ok(l) => {
+                        for a in l.addrs() {
+                            log.step("listening for Flight SQL", &[("addr", a)]);
+                        }
+                        Some(l)
+                    }
+                    Err(e) => {
+                        if let Some(s) = sql {
+                            s.stop();
+                        }
+                        if let Some(h) = http {
+                            h.stop();
+                        }
+                        if let Some(a) = admin {
+                            a.stop();
+                        }
+                        if let Some(c) = client {
+                            c.stop();
+                        }
+                        engine.stop_peers(None);
+                        stop_cores(&senders, threads);
+                        return Err(NodeError::Io(e));
+                    }
+                }
+            }
+        };
         Ok(Node {
             node_id,
             cluster_id: meta.cluster_id,
@@ -1673,6 +1824,8 @@ impl Node {
             replica_port,
             admin,
             http,
+            sql,
+            flight,
             clock: clock_keeper,
             routes,
             enroller: cfg.enroller.clone(),
@@ -1739,6 +1892,16 @@ impl Node {
     /// The addresses the HTTP port listens on; none if the node did not open it.
     pub fn http_addrs(&self) -> Vec<SocketAddr> {
         self.http.as_ref().map(|h| h.addrs().to_vec()).unwrap_or_default()
+    }
+
+    /// The addresses the port of the BI tools listens on; none if the node did not open it.
+    pub fn sql_addrs(&self) -> Vec<SocketAddr> {
+        self.sql.as_ref().map(|s| s.addrs().to_vec()).unwrap_or_default()
+    }
+
+    /// The addresses the port of Flight SQL listens on; none if the node did not open it.
+    pub fn flight_addrs(&self) -> Vec<SocketAddr> {
+        self.flight.as_ref().map(|f| f.addrs().to_vec()).unwrap_or_default()
     }
 
     /// Where the administration port listens, if the node opened it.
@@ -1929,6 +2092,12 @@ impl Node {
         }
         if let Some(a) = self.admin.take() {
             a.stop();
+        }
+        if let Some(f) = self.flight.take() {
+            f.stop();
+        }
+        if let Some(s) = self.sql.take() {
+            s.stop();
         }
         if let Some(h) = self.http.take() {
             h.stop();

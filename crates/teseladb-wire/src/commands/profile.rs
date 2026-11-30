@@ -555,7 +555,9 @@ pub fn after_command<B: Backend + ?Sized>(backend: &mut B, shared: &super::Share
     let millis = i64::try_from(e.micros / 1000).unwrap_or(i64::MAX);
     let sampled = rate >= 1.0 || (backend.random() as f64 / u64::MAX as f64) < rate;
     let now = i64::try_from(backend.wall_ms()).unwrap_or(i64::MAX);
-    // The description is built only when a filter or the profiler reads it.
+    // The description is built only when a filter or the profiler reads it. A statement of the SQL is written
+    // without its literals and its parameters' values with `redactClientLogData` (025 FR-078); other commands as
+    // before.
     let redact =
         super::hot::of(shared).redact_client_log_data.load(std::sync::atomic::Ordering::Relaxed);
     let doc = (filter.is_some() || level > 0).then(|| describe(e, now, redact));

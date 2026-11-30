@@ -66,6 +66,10 @@ name = "node_voting"
 harness = false
 
 [[test]]
+name = "procs_non_voting"
+harness = false
+
+[[test]]
 name = "crud"
 harness = false
 
@@ -254,6 +258,7 @@ teseladb-objstore = { path = "../teseladb-objstore" }
 teseladb-parquet = { path = "../teseladb-parquet" }
 teseladb-sql = { path = "../teseladb-sql" }
 teseladb-sqlexec = { path = "../teseladb-sqlexec" }
+teseladb-sqlwire = { path = "../teseladb-sqlwire" }
 teseladb-sqlplan = { path = "../teseladb-sqlplan" }
 
 [dev-dependencies]

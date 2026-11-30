@@ -334,6 +334,18 @@ impl Conn {
         }
     }
 
+    /// Ends the stream `id` with `trailers`, sent once its data has gone (the status of a call of gRPC, 025 FR-076).
+    /// HTTP/1.1 has no trailers in this server: the stream ends as [`Conn::end_stream`] ends it.
+    pub fn end_stream_with_trailers(&mut self, id: u32, trailers: &[(String, String)]) {
+        match &mut self.wire {
+            Wire::Http2(h2) => {
+                let _closed = h2.send_trailers(id, trailers);
+                self.out.extend(h2.take_output());
+            }
+            _ => self.end_stream(id),
+        }
+    }
+
     /// Writes the HTTP/1.1 answers whose turn it is: whole ones, and what a stream has so far.
     fn flush_h1(&mut self) {
         let Wire::Http1 { order, slots, .. } = &mut self.wire else {

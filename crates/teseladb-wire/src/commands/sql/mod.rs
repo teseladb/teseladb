@@ -394,7 +394,11 @@ pub fn explain<B: Backend + ?Sized>(
 /// where their rows come from.
 fn prepare<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<SqlJob, CommandError> {
     let params = lock(ctx.shared).params.sql;
-    if !params.enabled {
+    // The node's switch and its user's tenant's (FR-079): every port of the SQL runs its statements here.
+    let tenant = ctx.backend.tenant();
+    let tenant_off = tenant != teseladb_meta::tenants::DEFAULT_TENANT
+        && ctx.backend.tenant_state(tenant).is_some_and(|s| !s.limits.sql_enabled);
+    if !params.enabled || tenant_off {
         return Err(CommandError::new(COMMAND_NOT_FOUND, format!("no such command: '{SQL}'")));
     }
     // A node of the version before would get frames it does not read (FR-056, SC-017).

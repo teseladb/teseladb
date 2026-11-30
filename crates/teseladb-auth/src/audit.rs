@@ -77,6 +77,7 @@ audit_types! {
     SetClusterParameter => "setClusterParameter",
     ShardCollection => "shardCollection",
     Shutdown => "shutdown",
+    SqlStatement => "sqlStatement",
     Startup => "startup",
     UpdateCachedClusterServerParameter => "updateCachedClusterServerParameter",
     UpdateRole => "updateRole",

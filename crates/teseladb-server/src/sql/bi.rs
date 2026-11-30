@@ -1,0 +1,285 @@
+//! The node as the BI protocol sees it (025 FR-069 to FR-072, FR-077): the [`Engine`] of a connection of the port of
+//! the BI tools. Its statements run as the `sql` command with the connection's user and its logical session
+//! ([`super::ports`]), so `SET` and `SHOW` keep their variables for the connection; its rows come from the command's
+//! cursor, batch by batch, as the client takes them; a cancellation from another connection ends them with `57014`.
+//!
+//! A statement described before it runs (`Parse`, `Describe`) is a query run with a limit of zero rows, which plans
+//! it without reading a table; anything else (`SHOW`, `EXPLAIN`) runs, and its rows wait for its `Execute`.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use teseladb_auth::audit_param::Transport;
+use teseladb_auth::scram::Credentials;
+use teseladb_bson::Value;
+use teseladb_rest::api::Executor;
+use teseladb_sqlwire::engine::{
+    Column as BiColumn, Description, Engine, Outcome, Rows, SessionInfo,
+};
+use teseladb_sqlwire::errors::{SqlError, sqlstate};
+use teseladb_sqlwire::types::{ColumnType, Context, Value as BiValue, oid};
+
+use super::ports::{
+    self, Column, Cursor, Failure, NO_DATABASE, Started, bi_type, bi_value, bson_param,
+    describe_text, is_query, parameter_count, row_values,
+};
+use crate::rest_executor::NodeExecutor;
+
+/// The settings of a start that are the protocol's own, not variables of the session.
+const NOT_VARIABLES: [&str; 4] = ["user", "database", "options", "replication"];
+
+/// The error of a failed command, with the SQLSTATE of the contract.
+fn sql_error(f: &Failure) -> SqlError {
+    SqlError::error(f.sqlstate(), f.message.clone())
+}
+
+/// The engine of one connection.
+pub struct BiEngine {
+    exec: Rc<RefCell<NodeExecutor>>,
+    /// The logical session of the connection, whose variables its statements share (FR-077).
+    lsid: [u8; 16],
+    /// Set by a cancellation from another connection (FR-025).
+    cancel: Arc<AtomicBool>,
+    /// The settings of the start were given to the session.
+    settings_given: bool,
+    /// A statement that ran to be described, kept for its `Execute`: its text and what it gave.
+    pending: Option<(String, Started)>,
+    /// The user and authentication database the last start asked credentials for: what a failed authentication
+    /// records.
+    asked: Option<(String, String)>,
+}
+
+impl BiEngine {
+    /// The engine of a connection that runs its commands with `exec`, in logical session `lsid`, cut by `cancel`.
+    #[must_use]
+    pub fn new(
+        exec: Rc<RefCell<NodeExecutor>>,
+        lsid: [u8; 16],
+        cancel: Arc<AtomicBool>,
+    ) -> BiEngine {
+        BiEngine { exec, lsid, cancel, settings_given: false, pending: None, asked: None }
+    }
+
+    /// The executor of the connection.
+    #[must_use]
+    pub fn executor(&self) -> &Rc<RefCell<NodeExecutor>> {
+        &self.exec
+    }
+
+    /// The user and authentication database the start asked for, if it did.
+    #[must_use]
+    pub fn asked(&self) -> Option<&(String, String)> {
+        self.asked.as_ref()
+    }
+
+    fn database(session: &SessionInfo) -> &str {
+        session.database.as_deref().unwrap_or(NO_DATABASE)
+    }
+
+    /// Runs `text` with `params` as the `sql` command.
+    fn run(
+        &mut self,
+        session: &SessionInfo,
+        text: &str,
+        params: Vec<Value>,
+    ) -> Result<Started, Failure> {
+        let command = ports::command(text, params, None, Some(self.lsid));
+        let mut exec = self.exec.borrow_mut();
+        ports::start(&mut *exec, Self::database(session), command)
+    }
+
+    /// Gives the session the settings of the start once (`application_name`, `DateStyle`…): a variable the node
+    /// does not use is kept without effect (FR-077), and one it does not take is left out.
+    fn give_settings(&mut self, session: &SessionInfo) {
+        if self.settings_given {
+            return;
+        }
+        self.settings_given = true;
+        for (name, value) in &session.settings {
+            let plain = !name.is_empty()
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
+            if !plain || NOT_VARIABLES.contains(&name.as_str()) {
+                continue;
+            }
+            let text = format!("SET {name} = '{}'", value.replace('\'', "''"));
+            if let Ok(mut started) = self.run(session, &text, Vec::new()) {
+                started.cursor.close(&mut *self.exec.borrow_mut());
+            }
+        }
+    }
+
+    /// Kills the cursor of the statement kept for its `Execute`, if any.
+    fn drop_pending(&mut self) {
+        if let Some((_, mut started)) = self.pending.take()
+            && let Ok(mut exec) = self.exec.try_borrow_mut()
+        {
+            started.cursor.close(&mut *exec);
+        }
+    }
+}
+
+impl Drop for BiEngine {
+    fn drop(&mut self) {
+        self.drop_pending();
+    }
+}
+
+/// The columns of a command's answer as the protocol announces them.
+fn bi_columns(columns: &[Column]) -> Vec<BiColumn> {
+    columns.iter().map(|c| BiColumn { name: c.name.clone(), ty: bi_type(&c.data_type()) }).collect()
+}
+
+/// The first word of a statement, upper case: the tag of a statement without rows (`SET`, `RESET`).
+fn first_word(text: &str) -> String {
+    text.split_whitespace().next().unwrap_or_default().to_ascii_uppercase()
+}
+
+impl Engine for BiEngine {
+    fn credentials(&mut self, user: &str, auth_source: &str) -> Option<Credentials> {
+        self.asked = Some((user.to_owned(), auth_source.to_owned()));
+        self.exec.borrow_mut().scram_credentials(user, auth_source)
+    }
+
+    fn describe(
+        &mut self,
+        session: &SessionInfo,
+        sql: &str,
+        param_types: &[u32],
+    ) -> Result<Description, SqlError> {
+        self.give_settings(session);
+        self.drop_pending();
+        let count = parameter_count(sql);
+        let param_types: Vec<u32> = (0..count)
+            .map(|i| {
+                param_types.get(i).copied().filter(|t| *t != oid::UNSPECIFIED).unwrap_or(oid::TEXT)
+            })
+            .collect();
+        if ports::trimmed(sql).trim().is_empty() {
+            return Ok(Description { param_types, columns: None });
+        }
+        if is_query(sql) {
+            // NULL for each parameter: the plan of a limit of zero rows reads nothing whatever they are.
+            let nulls = vec![Value::Null; count];
+            if let Ok(mut started) = self.run(session, &describe_text(sql), nulls) {
+                started.cursor.close(&mut *self.exec.borrow_mut());
+                return Ok(Description {
+                    param_types,
+                    columns: Some(bi_columns(&started.columns)),
+                });
+            }
+            // A query the wrapping does not take (two columns of one name): run as it is below.
+        }
+        if count > 0 {
+            // Without its parameters it cannot run: its rows are described when it runs.
+            return Ok(Description { param_types, columns: None });
+        }
+        let started = self.run(session, sql, Vec::new()).map_err(|f| sql_error(&f))?;
+        let columns = (!started.columns.is_empty()).then(|| bi_columns(&started.columns));
+        self.pending = Some((sql.to_owned(), started));
+        Ok(Description { param_types, columns })
+    }
+
+    fn execute(
+        &mut self,
+        session: &SessionInfo,
+        sql: &str,
+        params: &[BiValue],
+    ) -> Result<Outcome, SqlError> {
+        // A cancellation that came while nothing ran cuts nothing.
+        self.cancel.store(false, Ordering::Relaxed);
+        self.give_settings(session);
+        let kept = match self.pending.take() {
+            Some((text, started)) if text == sql && params.is_empty() => Some(started),
+            Some((_, mut started)) => {
+                started.cursor.close(&mut *self.exec.borrow_mut());
+                None
+            }
+            None => None,
+        };
+        let ran = match kept {
+            Some(s) => Ok(s),
+            None => {
+                let params = params.iter().map(bson_param).collect();
+                self.run(session, sql, params)
+            }
+        };
+        // Each statement goes to the audit log with the port's transport (FR-078).
+        let failed = ran.as_ref().err().map(Failure::sqlstate);
+        self.exec.borrow_mut().audit_statement(
+            Transport::Sql,
+            Self::database(session),
+            sql,
+            failed,
+        );
+        let started = ran.map_err(|f| sql_error(&f))?;
+        if started.columns.is_empty() && !started.cursor.is_open() {
+            return Ok(Outcome::Command(first_word(sql)));
+        }
+        let types: Vec<ColumnType> =
+            started.columns.iter().map(|c| bi_type(&c.data_type())).collect();
+        let announced = started
+            .columns
+            .iter()
+            .zip(&types)
+            .map(|(c, ty)| BiColumn { name: c.name.clone(), ty: ty.clone() })
+            .collect();
+        let rows = CursorRows {
+            exec: self.exec.clone(),
+            cursor: started.cursor,
+            columns: started.columns,
+            types,
+            cancel: self.cancel.clone(),
+        };
+        Ok(Outcome::Rows { columns: announced, rows: Box::new(rows) })
+    }
+
+    fn context(&self, _session: &SessionInfo) -> Context {
+        // The text of an instant is written in UTC: the session's time zone changes what the statement computes, and
+        // the `TimeZone` announced at the start is UTC.
+        Context::default()
+    }
+}
+
+/// The rows of a statement, read from its cursor as the client takes them.
+struct CursorRows {
+    exec: Rc<RefCell<NodeExecutor>>,
+    cursor: Cursor,
+    columns: Vec<Column>,
+    types: Vec<ColumnType>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Rows for CursorRows {
+    fn next_row(&mut self) -> Option<Result<Vec<BiValue>, SqlError>> {
+        let mut exec = self.exec.borrow_mut();
+        if self.cancel.swap(false, Ordering::Relaxed) {
+            self.cursor.close(&mut *exec);
+            return Some(Err(SqlError::error(
+                sqlstate::QUERY_CANCELED,
+                "canceling statement due to user request",
+            )));
+        }
+        let executor: &mut dyn Executor = &mut *exec;
+        match self.cursor.next_row(executor)? {
+            Err(f) => Some(Err(sql_error(&f))),
+            Ok(row) => {
+                let values = row_values(&row, &self.columns)
+                    .into_iter()
+                    .zip(&self.types)
+                    .map(|(v, ty)| bi_value(v, ty))
+                    .collect();
+                Some(Ok(values))
+            }
+        }
+    }
+}
+
+impl Drop for CursorRows {
+    fn drop(&mut self) {
+        if let Ok(mut exec) = self.exec.try_borrow_mut() {
+            self.cursor.close(&mut *exec);
+        }
+    }
+}

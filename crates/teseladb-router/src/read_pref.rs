@@ -237,3 +237,75 @@ fn nearest(pref: &ReadPreference, pool: &[&Replica]) -> Vec<NodeId> {
     chosen.sort_by_key(|r| (r.latency_ms, r.node));
     chosen.into_iter().map(|r| r.node).collect()
 }
+
+/// Where the leaf fragments of a statement of the SQL read a range (025 FR-081): the nodes to try, in order, and
+/// whether they read at the closed mark of their replica rather than at the leader's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeafPlacement {
+    /// The nodes to try, in order.
+    pub nodes: Vec<NodeId>,
+    /// They read at the closed mark of their replica (a learner, or a follower a preference allows); otherwise the
+    /// leader reads at its own mark.
+    pub at_closed_mark: bool,
+}
+
+/// The node a statement came to, as the placement of its leaf fragments sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Coordinator<'a> {
+    /// The node.
+    pub node: NodeId,
+    /// It was started with `--non-voting` (025 FR-080).
+    pub non_voting: bool,
+    /// Its tags.
+    pub tags: &'a [(String, String)],
+}
+
+/// Where the leaf fragments of a statement read a range with `replicas` (025 FR-081). A `linearizable` read goes to
+/// the leader, as in the router. A statement that came to a non-voting node, or whose `readPreference` names tags,
+/// reads the learner replicas on the non-voting nodes (`non_voting`) of those tags (the coordinator's own tags when it
+/// is non-voting and the preference names none), the coordinator's own replica first and then the nearest, each at
+/// its closed mark. Without such a learner, or otherwise, the read goes where the preference sends any read
+/// ([`candidates`]; the leader without one).
+#[must_use]
+pub fn sql_leaf_placement(
+    pref: Option<&ReadPreference>,
+    linearizable: bool,
+    here: &Coordinator<'_>,
+    replicas: &[Replica],
+    non_voting: &[NodeId],
+) -> LeafPlacement {
+    let leaders =
+        || -> Vec<NodeId> { replicas.iter().filter(|r| r.leader).map(|r| r.node).collect() };
+    if linearizable {
+        return LeafPlacement { nodes: leaders(), at_closed_mark: false };
+    }
+    let named = pref.filter(|p| !p.tag_sets.is_empty()).map(|p| p.tag_sets.clone());
+    let sets = match (named, here.non_voting) {
+        (Some(sets), _) => Some(sets),
+        (None, true) => Some(vec![Some(here.tags.to_vec())]),
+        (None, false) => None,
+    };
+    if let Some(sets) = sets {
+        let learners: Vec<&Replica> =
+            replicas.iter().filter(|r| !r.leader && non_voting.contains(&r.node)).collect();
+        let tagged = ReadPreference { mode: Mode::Nearest, max_staleness_ms: None, tag_sets: sets };
+        let mut nodes = nearest(&tagged, &learners);
+        if let Some(i) = nodes.iter().position(|n| *n == here.node) {
+            let own = nodes.remove(i);
+            nodes.insert(0, own);
+        }
+        if !nodes.is_empty() {
+            return LeafPlacement { nodes, at_closed_mark: true };
+        }
+    }
+    match pref {
+        Some(p) => LeafPlacement {
+            nodes: candidates(p, replicas),
+            at_closed_mark: matches!(
+                p.mode,
+                Mode::Secondary | Mode::SecondaryPreferred | Mode::Nearest
+            ),
+        },
+        None => LeafPlacement { nodes: leaders(), at_closed_mark: false },
+    }
+}
