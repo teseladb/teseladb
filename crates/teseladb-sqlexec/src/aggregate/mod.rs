@@ -386,6 +386,10 @@ impl HashAggregate {
     fn read(&mut self, budget: &mut Budget, env: &StatementEnv) -> Result<Option<Step>> {
         let Some((batch, from)) = self.pending.take() else { return Ok(None) };
         let rows = rows_within(&batch, from, budget);
+        if rows == 0 {
+            self.pending = Some((batch, from));
+            return Ok(Some(Step::Yield));
+        }
         budget.charge(rows, rows_bytes(&batch, from, from + rows));
         self.input_rows += rows as u64;
         let slice = batch.slice(from, rows);
@@ -482,6 +486,10 @@ impl HashAggregate {
                     if let Some((states, from)) = read.take() {
                         // The states of a chunk merge in slices the budget pays for.
                         let rows = rows_within(&states, from, budget);
+                        if rows == 0 {
+                            *read = Some((states, from));
+                            return Ok(Step::Yield);
+                        }
                         budget.charge(rows, rows_bytes(&states, from, from + rows));
                         if from + rows < states.num_rows() {
                             *read = Some((states.clone(), from + rows));

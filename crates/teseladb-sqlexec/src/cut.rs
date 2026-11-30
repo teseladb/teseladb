@@ -50,14 +50,18 @@ pub fn rows_bytes(batch: &RecordBatch, from: usize, to: usize) -> usize {
     batch.columns().iter().map(|column| column_bytes(column.as_ref(), from, to)).sum()
 }
 
-/// How many rows from `from` the remaining budget pays for: at least one when a row is left, so a step always
-/// advances, and never past the end of the batch.
+/// How many rows from `from` the remaining budget pays for, never past the end of the batch. A step that spent
+/// nothing yet takes at least one row, so it always advances; a step that already worked takes none when the next
+/// row costs more than what remains, and the operator yields.
 pub fn rows_within(batch: &RecordBatch, from: usize, budget: &Budget) -> usize {
     let left = batch.num_rows() - from;
     if left == 0 {
         return 0;
     }
     let remaining = budget.remaining();
+    if budget.spent() > 0 && Budget::cost(1, rows_bytes(batch, from, from + 1)) > remaining {
+        return 0;
+    }
     if Budget::cost(left, rows_bytes(batch, from, batch.num_rows())) <= remaining {
         return left;
     }

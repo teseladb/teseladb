@@ -1,0 +1,353 @@
+//! The external sort (025 FR-033) and the merge of sorted inputs (FR-053).
+//!
+//! The algorithm is the original's: each batch is sorted when it arrives, by its keys in the row format; the sorted
+//! batches are merged by a tree of losers; past the memory limit the sorted batches in memory are merged into one run
+//! on the temporary store, and at the end the runs are merged, in passes of at most `fan-in` runs when there are more.
+//! The wrapper is the node's: every piece, the sort of a slice, the merge of a run and the read or write of a chunk,
+//! advances as far as the budget of a step pays for and resumes where it stopped.
+
+pub mod keys;
+pub mod merge;
+
+use std::collections::VecDeque;
+use std::rc::Rc;
+
+use teseladb_columns::account::MemoryError;
+use teseladb_columns::datatypes::SchemaRef;
+use teseladb_columns::row::Rows;
+use teseladb_sqlplan::common::{Result, SqlError};
+use teseladb_sqlplan::physical_common::sort_expr::PhysicalSortExpr;
+
+use self::keys::{SortKeys, sort_batch};
+use self::merge::{MergeStep, Merger, RunSource};
+use crate::budget::Budget;
+use crate::cut::{rows_bytes, rows_within};
+use crate::error;
+use crate::operator::{
+    Batch, InputId, Inputs, Operator, SPILL_CHUNK_BYTES, SpillFile, StatementEnv, Step,
+};
+use crate::spill::{SpillCodec, SpillReader, SpillWriter};
+
+const INPUT: InputId = InputId(0);
+/// The most runs one merge reads at once.
+pub const MAX_FAN_IN: usize = 64;
+
+/// Where the sort goes once a spill ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum After {
+    Reading,
+    Finishing,
+}
+
+#[derive(Debug)]
+enum Phase {
+    Reading,
+    /// Merges runs into `file`: the sorted batches in memory, or a pass over runs on disk.
+    Spilling {
+        merger: Box<Merger>,
+        file: SpillFile,
+        after: After,
+    },
+    Output(Box<Merger>),
+    Done,
+}
+
+/// The sort of its input by its keys, with the temporary store when it does not fit.
+#[derive(Debug)]
+pub struct ExternalSort {
+    keys: Rc<SortKeys>,
+    schema: SchemaRef,
+    codec: Rc<SpillCodec>,
+    fetch: Option<usize>,
+    runs: VecDeque<(Batch, Rows)>,
+    held: usize,
+    disk_runs: VecDeque<(SpillFile, u32)>,
+    files: Vec<SpillFile>,
+    writer: SpillWriter,
+    pending: Option<(Batch, usize)>,
+    phase: Phase,
+}
+
+impl ExternalSort {
+    /// The sort of an input with `schema` by `exprs`.
+    pub fn try_new(exprs: Vec<PhysicalSortExpr>, schema: SchemaRef) -> Result<Self> {
+        let keys = SortKeys::try_new(exprs, &schema)?;
+        let codec = Rc::new(SpillCodec::try_new(schema.clone())?);
+        Ok(Self {
+            keys,
+            schema,
+            codec,
+            fetch: None,
+            runs: VecDeque::new(),
+            held: 0,
+            disk_runs: VecDeque::new(),
+            files: Vec::new(),
+            writer: SpillWriter::default(),
+            pending: None,
+            phase: Phase::Reading,
+        })
+    }
+
+    /// The same sort, giving only its first `fetch` rows.
+    pub fn with_fetch(mut self, fetch: Option<usize>) -> Self {
+        self.fetch = fetch;
+        self
+    }
+
+    fn fan_in(env: &StatementEnv) -> usize {
+        (env.operator_memory_limit / (4 * SPILL_CHUNK_BYTES)).clamp(2, MAX_FAN_IN)
+    }
+
+    fn memory_runs(&mut self) -> Vec<RunSource> {
+        self.held = 0;
+        self.runs.drain(..).map(|run| RunSource::Memory(VecDeque::from([run]))).collect()
+    }
+
+    fn merger(
+        &self,
+        sources: Vec<RunSource>,
+        env: &StatementEnv,
+        fetch: Option<usize>,
+    ) -> Box<Merger> {
+        Box::new(Merger::new(
+            self.keys.clone(),
+            Some(self.codec.clone()),
+            self.schema.clone(),
+            sources,
+            env.batch_rows,
+            fetch,
+        ))
+    }
+
+    /// Sorts the rows the budget pays for into a run; false when it pays for none and the step must yield.
+    fn sort_slice(&mut self, budget: &mut Budget, env: &StatementEnv) -> Result<bool> {
+        let Some((batch, from)) = self.pending.take() else { return Ok(true) };
+        // Sorting a row costs its pass and one more unit for its place: the slice takes half the budget's rows.
+        if rows_within(&batch, from, budget) < 2 && budget.spent() > 0 {
+            self.pending = Some((batch, from));
+            return Ok(false);
+        }
+        let rows = rows_within(&batch, from, &Budget::new((budget.remaining() / 2).max(1)));
+        budget.charge(rows, rows_bytes(&batch, from, from + rows));
+        budget.charge_units(rows as u64);
+        let slice = batch.slice(from, rows);
+        if from + rows < batch.num_rows() {
+            self.pending = Some((batch, from + rows));
+        }
+        let (sorted, keys) = sort_batch(&self.keys, &slice)?;
+        self.held += sorted.get_array_memory_size() + keys.size();
+        self.runs.push_back((sorted, keys));
+        let pressure = match env.memory.check() {
+            Err(error @ MemoryError::StatementLimit { .. }) => {
+                return Err(error::from_memory(&error));
+            }
+            Err(_) => true,
+            Ok(()) => self.held > env.operator_memory_limit,
+        };
+        if pressure && self.runs.len() > 1 {
+            let sources = self.memory_runs();
+            self.spill_to(sources, env, After::Reading);
+        }
+        Ok(true)
+    }
+
+    /// Merges `sources` into a new run on the temporary store, then goes on as `after` says.
+    fn spill_to(&mut self, sources: Vec<RunSource>, env: &StatementEnv, after: After) {
+        let file = env.new_spill_file();
+        self.files.push(file);
+        self.phase = Phase::Spilling { merger: self.merger(sources, env, None), file, after };
+    }
+
+    /// The step once the input ended.
+    fn finish(&mut self, env: &StatementEnv) {
+        if self.disk_runs.is_empty() {
+            let sources = self.memory_runs();
+            self.phase = Phase::Output(self.merger(sources, env, self.fetch));
+        } else if !self.runs.is_empty() {
+            let sources = self.memory_runs();
+            self.spill_to(sources, env, After::Finishing);
+        } else if self.disk_runs.len() > Self::fan_in(env) {
+            let pass = self.disk_runs.drain(..Self::fan_in(env)).map(disk_source).collect();
+            self.spill_to(pass, env, After::Finishing);
+        } else {
+            let sources = self.disk_runs.drain(..).map(disk_source).collect();
+            self.phase = Phase::Output(self.merger(sources, env, self.fetch));
+        }
+    }
+
+    fn step_inner(
+        &mut self,
+        budget: &mut Budget,
+        input: &mut Inputs,
+        env: &StatementEnv,
+    ) -> Result<Step> {
+        loop {
+            if self.writer.is_busy() {
+                if let Some(request) = self.writer.advance(input.take_io())? {
+                    return Ok(Step::NeedIo(request));
+                }
+                continue;
+            }
+            match &mut self.phase {
+                Phase::Reading => {
+                    if self.pending.is_none() {
+                        match input.take(INPUT) {
+                            Some(batch) if batch.num_rows() == 0 => continue,
+                            Some(batch) => self.pending = Some((batch, 0)),
+                            None if input.is_finished(INPUT) => {
+                                self.finish(env);
+                                continue;
+                            }
+                            None => return Ok(Step::NeedInput(INPUT)),
+                        }
+                    }
+                    if budget.is_exhausted() {
+                        return Ok(Step::Yield);
+                    }
+                    if !self.sort_slice(budget, env)? {
+                        return Ok(Step::Yield);
+                    }
+                }
+                Phase::Spilling { merger, file, after } => match merger.step(budget, input)? {
+                    MergeStep::Batch(batch) => {
+                        let mut bytes = Vec::new();
+                        self.codec.encode_into(&batch, &mut bytes)?;
+                        self.writer.queue(*file, bytes);
+                    }
+                    MergeStep::Io(request) => return Ok(Step::NeedIo(request)),
+                    MergeStep::Input(_) => {
+                        return Err(SqlError::Internal("a spill merge read the input".into()));
+                    }
+                    MergeStep::Yield => return Ok(Step::Yield),
+                    MergeStep::Done => {
+                        let (file, after) = (*file, *after);
+                        self.disk_runs.push_back((file, self.writer.chunks_of(file)));
+                        match after {
+                            After::Reading => self.phase = Phase::Reading,
+                            After::Finishing => self.finish(env),
+                        }
+                    }
+                },
+                Phase::Output(merger) => {
+                    return Ok(match merger.step(budget, input)? {
+                        MergeStep::Batch(batch) => Step::Output(batch),
+                        MergeStep::Io(request) => Step::NeedIo(request),
+                        MergeStep::Input(_) => {
+                            return Err(SqlError::Internal("a sort merge read the input".into()));
+                        }
+                        MergeStep::Yield => Step::Yield,
+                        MergeStep::Done => {
+                            self.phase = Phase::Done;
+                            continue;
+                        }
+                    });
+                }
+                Phase::Done => {
+                    // A merge that stopped at its limit left runs unread: their files are removed. Removing a file
+                    // already removed is nothing.
+                    let _ = input.take_io();
+                    if self.fetch.is_some()
+                        && let Some(file) = self.files.pop()
+                    {
+                        return Ok(Step::NeedIo(crate::operator::IoRequest::SpillDelete { file }));
+                    }
+                    return Ok(Step::Done);
+                }
+            }
+        }
+    }
+}
+
+fn disk_source((file, chunks): (SpillFile, u32)) -> RunSource {
+    RunSource::Disk(SpillReader::new(file, chunks))
+}
+
+impl Operator for ExternalSort {
+    fn step(&mut self, budget: &mut Budget, input: &mut Inputs, env: &StatementEnv) -> Step {
+        self.step_inner(budget, input, env).unwrap_or_else(Step::Failed)
+    }
+
+    fn schema(&self) -> SchemaRef {
+        self.schema.clone()
+    }
+
+    fn inputs(&self) -> usize {
+        1
+    }
+
+    fn name(&self) -> &'static str {
+        "Sort"
+    }
+}
+
+/// The merge of inputs each sorted by the same keys, as the coordinator does with the sorted runs its partitions
+/// send (FR-053): it gives the merged order and stops once it gave `fetch` rows.
+#[derive(Debug)]
+pub struct SortedMerge {
+    schema: SchemaRef,
+    inputs: usize,
+    exprs: Vec<PhysicalSortExpr>,
+    fetch: Option<usize>,
+    merger: Option<Box<Merger>>,
+}
+
+impl SortedMerge {
+    /// The merge of `inputs` inputs with `schema`, sorted by `exprs`.
+    pub fn try_new(
+        exprs: Vec<PhysicalSortExpr>,
+        schema: SchemaRef,
+        inputs: usize,
+        fetch: Option<usize>,
+    ) -> Result<Self> {
+        SortKeys::try_new(exprs.clone(), &schema)?;
+        Ok(Self { schema, inputs, exprs, fetch, merger: None })
+    }
+
+    fn step_inner(
+        &mut self,
+        budget: &mut Budget,
+        input: &mut Inputs,
+        env: &StatementEnv,
+    ) -> Result<Step> {
+        if self.merger.is_none() {
+            let keys = SortKeys::try_new(self.exprs.clone(), &self.schema)?;
+            let sources = (0..self.inputs).map(|index| RunSource::Input(InputId(index))).collect();
+            self.merger = Some(Box::new(Merger::new(
+                keys,
+                None,
+                self.schema.clone(),
+                sources,
+                env.batch_rows,
+                self.fetch,
+            )));
+        }
+        let merger = self.merger.as_mut().ok_or_else(|| SqlError::Internal("no merger".into()))?;
+        Ok(match merger.step(budget, input)? {
+            MergeStep::Batch(batch) => Step::Output(batch),
+            MergeStep::Io(_) => {
+                return Err(SqlError::Internal("a merge of inputs asked for the disk".into()));
+            }
+            MergeStep::Input(id) => Step::NeedInput(id),
+            MergeStep::Yield => Step::Yield,
+            MergeStep::Done => Step::Done,
+        })
+    }
+}
+
+impl Operator for SortedMerge {
+    fn step(&mut self, budget: &mut Budget, input: &mut Inputs, env: &StatementEnv) -> Step {
+        self.step_inner(budget, input, env).unwrap_or_else(Step::Failed)
+    }
+
+    fn schema(&self) -> SchemaRef {
+        self.schema.clone()
+    }
+
+    fn inputs(&self) -> usize {
+        self.inputs
+    }
+
+    fn name(&self) -> &'static str {
+        "SortedMerge"
+    }
+}

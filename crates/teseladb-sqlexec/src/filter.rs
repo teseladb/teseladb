@@ -34,9 +34,14 @@ impl Filter {
         Self { predicate, schema, coalescer: None, pending: None, flushed: false }
     }
 
-    fn filter_rows(&mut self, budget: &mut Budget) -> Result<()> {
-        let Some((batch, from)) = self.pending.take() else { return Ok(()) };
+    /// Filters the rows the budget pays for; false when it pays for none and the step must yield.
+    fn filter_rows(&mut self, budget: &mut Budget) -> Result<bool> {
+        let Some((batch, from)) = self.pending.take() else { return Ok(true) };
         let rows = rows_within(&batch, from, budget);
+        if rows == 0 {
+            self.pending = Some((batch, from));
+            return Ok(false);
+        }
         budget.charge(rows, rows_bytes(&batch, from, from + rows));
         let slice = batch.slice(from, rows);
         let mask = self.predicate.evaluate(&slice)?.into_array(rows)?;
@@ -49,7 +54,7 @@ impl Filter {
         let coalescer =
             self.coalescer.as_mut().ok_or_else(|| SqlError::Internal("no coalescer".into()))?;
         coalescer.push_batch_with_filter(slice, mask)?;
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -86,8 +91,10 @@ impl Operator for Filter {
             if budget.is_exhausted() {
                 return Step::Yield;
             }
-            if let Err(error) = self.filter_rows(budget) {
-                return Step::Failed(error);
+            match self.filter_rows(budget) {
+                Ok(true) => {}
+                Ok(false) => return Step::Yield,
+                Err(error) => return Step::Failed(error),
             }
         }
     }
