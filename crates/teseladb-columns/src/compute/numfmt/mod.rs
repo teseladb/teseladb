@@ -33,68 +33,75 @@ pub trait Integer: Copy {
 }
 
 /// The two digits of a number under a hundred, at `at`.
+///
+/// # Safety
+/// `value` is under a hundred, and `at` may be written for two bytes.
 #[inline(always)]
-fn pair(out: &mut [u8], at: usize, value: u32) {
-    debug_assert!(value < 100 && at + 2 <= out.len());
-    // SAFETY: every caller gives a number under a hundred, so its two digits are inside the two hundred of the
-    // table, and a place that leaves room for two bytes in `out`: the callers write a number of known length
-    // backwards from an end that is inside `out`.
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            PAIRS.as_ptr().add(value as usize * 2),
-            out.as_mut_ptr().add(at),
-            2,
-        );
-    }
+unsafe fn pair(at: *mut u8, value: u32) {
+    debug_assert!(value < 100);
+    // SAFETY: the caller answers for the value, whose two digits are then inside the two hundred of the table,
+    // and for the two bytes at `at`.
+    unsafe { std::ptr::copy_nonoverlapping(PAIRS.as_ptr().add(value as usize * 2), at, 2) }
 }
 
-/// The decimal digits of `magnitude` in `out`, the last of them before `end`. Returns where the first one is.
+/// The decimal digits of `magnitude`, the last of them in the byte before `end`.
+///
+/// # Safety
+/// The bytes before `end` may be written for as many digits as `magnitude` has.
 #[inline(always)]
-fn write_digits(mut magnitude: u64, out: &mut [u8], end: usize) -> usize {
-    let mut start = end;
-    // Eight digits for each division of 64 bits, and divisions of 32 bits as soon as the rest fits in them.
-    while magnitude > u64::from(u32::MAX) {
-        let rest = (magnitude % 100_000_000) as u32;
-        magnitude /= 100_000_000;
-        let (high, low) = (rest / 10_000, rest % 10_000);
-        start -= 8;
-        pair(out, start, high / 100);
-        pair(out, start + 2, high % 100);
-        pair(out, start + 4, low / 100);
-        pair(out, start + 6, low % 100);
+unsafe fn write_digits(mut magnitude: u64, end: *mut u8) {
+    let mut at = end;
+    // SAFETY: each step writes the digits it takes off the number in the bytes before the ones already written,
+    // and the caller answers for the room of all of them. Every value given to `pair` is a remainder of a
+    // division by a hundred, or a number found to be under a hundred.
+    unsafe {
+        // Eight digits for each division of 64 bits, and divisions of 32 bits as soon as the rest fits in them.
+        while magnitude > u64::from(u32::MAX) {
+            let rest = (magnitude % 100_000_000) as u32;
+            magnitude /= 100_000_000;
+            let (high, low) = (rest / 10_000, rest % 10_000);
+            at = at.sub(8);
+            pair(at, high / 100);
+            pair(at.add(2), high % 100);
+            pair(at.add(4), low / 100);
+            pair(at.add(6), low % 100);
+        }
+        let mut small = magnitude as u32;
+        while small >= 10_000 {
+            let rest = small % 10_000;
+            small /= 10_000;
+            at = at.sub(4);
+            pair(at, rest / 100);
+            pair(at.add(2), rest % 100);
+        }
+        if small >= 100 {
+            let rest = small % 100;
+            small /= 100;
+            at = at.sub(2);
+            pair(at, rest);
+        }
+        if small >= 10 {
+            pair(at.sub(2), small);
+        } else {
+            at.sub(1).write(b'0' + small as u8);
+        }
     }
-    let mut small = magnitude as u32;
-    while small >= 10_000 {
-        let rest = small % 10_000;
-        small /= 10_000;
-        start -= 4;
-        pair(out, start, rest / 100);
-        pair(out, start + 2, rest % 100);
-    }
-    if small >= 100 {
-        let rest = small % 100;
-        small /= 100;
-        start -= 2;
-        pair(out, start, rest);
-    }
-    if small >= 10 {
-        start -= 2;
-        pair(out, start, small);
-    } else {
-        start -= 1;
-        out[start] = b'0' + small as u8;
-    }
-    start
 }
 
 /// The eight digits of a number under a hundred million, zeros at the front included, at `at`.
 #[inline(always)]
 fn write_eight(out: &mut [u8; INTEGER_LEN], at: usize, value: u32) {
+    assert!(at + 8 <= INTEGER_LEN && value < 100_000_000);
     let (high, low) = (value / 10_000, value % 10_000);
-    pair(out, at, high / 100);
-    pair(out, at + 2, high % 100);
-    pair(out, at + 4, low / 100);
-    pair(out, at + 6, low % 100);
+    // SAFETY: the eight bytes from `at` are inside `out`, as checked above, and each of the four values is a
+    // quotient or a remainder by a hundred of a number under ten thousand.
+    unsafe {
+        let at = out.as_mut_ptr().add(at);
+        pair(at, high / 100);
+        pair(at.add(2), high % 100);
+        pair(at.add(4), low / 100);
+        pair(at.add(6), low % 100);
+    }
 }
 
 /// The decimal digits of `magnitude` in the end of `out`, after a `-` if `negative`.
@@ -108,9 +115,14 @@ fn write_magnitude(magnitude: u64, negative: bool, out: &mut [u8; INTEGER_LEN]) 
         let rest = magnitude / 100_000_000;
         write_eight(out, 4, (rest % 100_000_000) as u32);
         if rest >= 100_000_000 {
+            // What is left of a number of 64 bits after sixteen digits is under ten thousand.
             let top = (rest / 100_000_000) as u32;
-            pair(out, 0, top / 100);
-            pair(out, 2, top % 100);
+            // SAFETY: the four bytes are the first of the twenty of `out`, and each value is a quotient or a
+            // remainder by a hundred of a number under ten thousand.
+            unsafe {
+                pair(out.as_mut_ptr(), top / 100);
+                pair(out.as_mut_ptr().add(2), top % 100);
+            }
         }
     }
     let mut start = INTEGER_LEN - digits_of(magnitude).max(1);
@@ -239,82 +251,125 @@ impl Float for f32 {
     }
 }
 
-/// The text of a float in `out`: its fewest digits, plain while the decimal point falls from five places before
-/// them to sixteen after their start (six and thirteen for 32 bits), as `0.00001` and `1000000000000000.0`, and
-/// with an exponent outside that, as `1e16` and `1.5e-7`.
+/// Room for the text of one float. Nothing is in it until a float is written: making one costs nothing.
+pub struct FloatText {
+    bytes: std::mem::MaybeUninit<[u8; FLOAT_LEN]>,
+}
+
+impl Default for FloatText {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FloatText {
+    /// Room with nothing in it.
+    #[inline]
+    pub const fn new() -> Self {
+        Self { bytes: std::mem::MaybeUninit::uninit() }
+    }
+
+    /// The text of a float: its fewest digits, plain while the decimal point falls from five places before
+    /// them to sixteen after their start (six and thirteen for 32 bits), as `0.00001` and
+    /// `1000000000000000.0`, and with an exponent outside that, as `1e16` and `1.5e-7`.
+    #[inline]
+    pub fn write<T: Float>(&mut self, value: T) -> &str {
+        let (negative, decimal) = match value.shortest() {
+            Ok(found) => found,
+            Err(name) => return name,
+        };
+        let start = self.bytes.as_mut_ptr().cast::<u8>();
+        // SAFETY: `start` is the first of the `FLOAT_LEN` bytes this value owns, which may all be written, and
+        // `laid_out` says how many of them it wrote, all with ASCII.
+        unsafe {
+            let len = laid_out::<T>(start, negative, decimal);
+            std::str::from_utf8_unchecked(std::slice::from_raw_parts(start, len))
+        }
+    }
+}
+
+/// The text of a float in `out`, as [`FloatText::write`] gives it.
 pub fn write_float<T: Float>(value: T, out: &mut [u8; FLOAT_LEN]) -> &str {
     let (negative, decimal) = match value.shortest() {
         Ok(found) => found,
         Err(name) => return name,
     };
+    // SAFETY: `out` is `FLOAT_LEN` bytes that may all be written, and `laid_out` says how many of them it
+    // wrote, all with ASCII.
+    unsafe {
+        let len = laid_out::<T>(out.as_mut_ptr(), negative, decimal);
+        std::str::from_utf8_unchecked(&out[..len])
+    }
+}
+
+/// Writes the sign and the digits of a float from `start` and returns how many bytes the text takes.
+///
+/// # Safety
+/// The `FLOAT_LEN` bytes from `start` may be written. They need not hold anything: this writes every byte of the
+/// text, and moves the bytes past it without looking at them.
+#[inline(always)]
+unsafe fn laid_out<T: Float>(start: *mut u8, negative: bool, decimal: shortest::Decimal) -> usize {
     let count = digits_of(decimal.digits);
     // Where the decimal point is, counted from the start of the digits.
     let point = count as i32 + decimal.exponent;
-    // The longest text is a sign, seventeen digits, a point and an exponent of five bytes: it fits `out`.
-    out[0] = b'-';
     let sign = usize::from(negative);
-    let len = if decimal.exponent >= 0 && point <= T::PLAIN_PLACES {
-        // 1234e2 is 123400.0
-        let end = sign + count;
-        write_digits(decimal.digits, out, end);
-        let zeros = decimal.exponent as usize;
-        // SAFETY: the digits and the zeros are at most `PLAIN_PLACES`, sixteen, after a sign: the zeros start
-        // at byte 17 or before. Sixteen of them are written whatever the number needs, up to byte 33, and the
-        // point and its zero go over them, at byte 18 or before. All of it is inside the forty bytes of `out`.
-        unsafe {
-            let at = out.as_mut_ptr().add(end);
-            std::ptr::write_bytes(at, b'0', 16);
-            at.add(zeros).write(b'.');
-            at.add(zeros + 1).write(b'0');
-        }
-        end + zeros + 2
-    } else if 0 < point && point <= T::PLAIN_PLACES {
-        // 1234e-2 is 12.34: the digits are written one place on and those before the point move back
-        let point = point as usize;
-        write_digits(decimal.digits, out, sign + 1 + count);
-        // The digits before the point move back one place. A move of sixteen bytes covers them whatever their
-        // number; it also moves the digits after the point, which are put back from a copy taken before.
-        // SAFETY: `point` is at most `PLAIN_PLACES`, sixteen, and the sign one byte: the four ranges of sixteen
-        // bytes start at byte 18 or before and end at byte 34 or before, inside the forty of `out`, which are
-        // all initialized.
-        unsafe {
-            let at = out.as_mut_ptr().add(sign);
-            let after = at.add(1 + point).cast::<[u8; 16]>().read_unaligned();
-            let before = at.add(1).cast::<[u8; 16]>().read_unaligned();
-            at.cast::<[u8; 16]>().write_unaligned(before);
+    // SAFETY: the longest text is a sign, seventeen digits, a point and an exponent of five bytes, 24 in all. The
+    // plain layouts have at most a sign and `PLAIN_PLACES` places, sixteen, before the point: the fills and
+    // the moves of sixteen bytes they make start at byte 18 or before and end at byte 34 or before. All of it
+    // is inside the `FLOAT_LEN` bytes, forty, the caller answers for. Each call of `write_digits` ends where
+    // the `count` digits of the number end.
+    unsafe {
+        start.write(b'-');
+        let at = start.add(sign);
+        if decimal.exponent >= 0 && point <= T::PLAIN_PLACES {
+            // 1234e2 is 123400.0: sixteen zeros are written whatever the number needs
+            let zeros = decimal.exponent as usize;
+            let after = at.add(count);
+            write_digits(decimal.digits, after);
+            std::ptr::write_bytes(after, b'0', 16);
+            after.add(zeros).write(b'.');
+            after.add(zeros + 1).write(b'0');
+            sign + count + zeros + 2
+        } else if 0 < point && point <= T::PLAIN_PLACES {
+            // 1234e-2 is 12.34: the digits are written one place on and those before the point move back. A
+            // move of sixteen bytes covers them whatever their number; it also moves the digits after the
+            // point, which are put back from a copy taken before.
+            let point = point as usize;
+            write_digits(decimal.digits, at.add(1 + count));
+            let mut kept = std::mem::MaybeUninit::<[u8; 16]>::uninit();
+            std::ptr::copy_nonoverlapping(at.add(1 + point), kept.as_mut_ptr().cast::<u8>(), 16);
+            std::ptr::copy(at.add(1), at, 16);
             at.add(point).write(b'.');
-            at.add(point + 1).cast::<[u8; 16]>().write_unaligned(after);
+            std::ptr::copy_nonoverlapping(kept.as_ptr().cast::<u8>(), at.add(point + 1), 16);
+            sign + 1 + count
+        } else if T::PLAIN_ZEROS < point && point <= 0 {
+            // 1234e-6 is 0.001234: at most five zeros after the point, so eight bytes of them cover it
+            let zeros = (-point) as usize;
+            std::ptr::write_bytes(at, b'0', 8);
+            at.add(1).write(b'.');
+            write_digits(decimal.digits, at.add(2 + zeros + count));
+            sign + 2 + zeros + count
+        } else {
+            // 1234e30 is 1.234e33, and 1e30 has no point
+            write_digits(decimal.digits, at.add(1 + count));
+            at.write(at.add(1).read());
+            let mut end = at.add(1);
+            if count > 1 {
+                end.write(b'.');
+                end = end.add(count);
+            }
+            end.write(b'e');
+            let exponent = point - 1;
+            if exponent < 0 {
+                end = end.add(1);
+                end.write(b'-');
+            }
+            let magnitude = u64::from(exponent.unsigned_abs());
+            let places = digits_of(magnitude);
+            write_digits(magnitude, end.add(1 + places));
+            end.add(1 + places).offset_from(start) as usize
         }
-        sign + 1 + count
-    } else if T::PLAIN_ZEROS < point && point <= 0 {
-        // 1234e-6 is 0.001234
-        let zeros = (-point) as usize;
-        out[sign..sign + 2 + zeros].fill(b'0');
-        out[sign + 1] = b'.';
-        write_digits(decimal.digits, out, sign + 2 + zeros + count);
-        sign + 2 + zeros + count
-    } else {
-        // 1234e30 is 1.234e33, and 1e30 has no point
-        write_digits(decimal.digits, out, sign + 1 + count);
-        out[sign] = out[sign + 1];
-        let mut end = sign + 1;
-        if count > 1 {
-            out[sign + 1] = b'.';
-            end += count;
-        }
-        out[end] = b'e';
-        let exponent = point - 1;
-        if exponent < 0 {
-            out[end + 1] = b'-';
-            end += 1;
-        }
-        let magnitude = u64::from(exponent.unsigned_abs());
-        let places = digits_of(magnitude);
-        write_digits(magnitude, out, end + 1 + places);
-        end + 1 + places
-    };
-    // SAFETY: every byte up to `len` was written above with ASCII.
-    unsafe { std::str::from_utf8_unchecked(&out[..len]) }
+    }
 }
 
 /// The float a text is, or `None` when the whole of it is not one: a sign, digits with or without a point, an
@@ -340,7 +395,7 @@ mod tests {
     }
 
     fn display<T: Float>(value: T) -> String {
-        write_float(value, &mut [0; FLOAT_LEN]).to_string()
+        FloatText::new().write(value).to_string()
     }
 
     #[test]
@@ -467,6 +522,21 @@ mod tests {
         // Every whole number a float of 32 bits holds exactly, one in 1,009 when interpreted.
         for whole in (1..=1_u32 << 24).step_by(if cfg!(miri) { 1_009 * 64 } else { 1_009 }) {
             assert_eq!(display(whole as f32), format!("{whole}.0"));
+        }
+    }
+
+    #[test]
+    fn room_that_holds_bytes_already_takes_the_same_text() {
+        for value in
+            [0.0, -1.5, 123_456.789, 1e15, 1e-5, 1.5e-7, f64::MAX, f64::NAN, f64::NEG_INFINITY]
+        {
+            // Bytes that are no digits, to see that none of them is left in the text.
+            let mut room = [0xff; FLOAT_LEN];
+
+            let text = write_float(value, &mut room).to_string();
+
+            assert_eq!(text, display(value));
+            assert_eq!(write_float(value as f32, &mut room), display(value as f32));
         }
     }
 
