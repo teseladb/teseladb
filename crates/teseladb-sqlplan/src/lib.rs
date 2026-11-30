@@ -6,4 +6,8 @@
 
 /// What the plan, the expressions and the rules share: values, names, schemas, errors, trees and statistics.
 pub mod common;
+/// The documentation of a function: what it does, how it is written and what its arguments are.
+pub mod doc;
 pub mod expr_common;
+pub mod function_args;
+pub mod physical_common;

@@ -6,7 +6,6 @@
 //!
 //! This crate contains types and traits that are used by both Logical and Physical expressions.
 //! They are kept in their own crate to avoid physical expressions depending on logical expressions.
-//!
 
 // Make sure fast / cheap clones on Rc are explicit:
 #![deny(clippy::clone_on_ref_ptr)]

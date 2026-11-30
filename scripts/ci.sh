@@ -145,9 +145,10 @@ gate "1. Miri on the arch modules of hash, crypto and BSON (x86_64)" miri_arch x
 # The columns of the native SQL (025 FR-010): a system crate, whose buffers and kernels are unsafe code. Its
 # tests run in stretches at once (scripts/miri-columns.sh).
 gate "1. Miri on the columns of the SQL" scripts/miri-columns.sh
-# The hashing of the values of a column (D-151): its unchecked reads of a column, under Miri.
+# The two modules of the plan with unsafe code (D-151), under Miri: the hashing of the values of a column and the
+# spreading of selected values back to their places.
 gate "1. Miri on the hashing of columns of the SQL plan" env MIRIFLAGS=-Zmiri-disable-isolation \
-  "${MIRI_TEST[@]}" -q -p teseladb-sqlplan --lib -- common::hash_utils::
+  "${MIRI_TEST[@]}" -q -p teseladb-sqlplan --lib -- common::hash_utils:: physical_common::utils::
 gate "2. tests of check-deps" scripts/tests/check_deps_test.sh
 gate "2. tests of check-sql-import" scripts/tests/check_sql_import_test.sh
 gate "2. tests of fetch-pinned" scripts/tests/fetch_pinned_test.sh

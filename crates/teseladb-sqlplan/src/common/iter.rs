@@ -50,6 +50,30 @@ pub trait Itertools: Iterator {
 
 impl<I: Iterator> Itertools for I {}
 
+/// Several iterators walked together, with their items in one tuple for each step: as long as the shortest.
+macro_rules! izip {
+    ($first:expr $(,)?) => {
+        ::std::iter::IntoIterator::into_iter($first)
+    };
+    ($first:expr, $second:expr $(,)?) => {
+        ::std::iter::IntoIterator::into_iter($first).zip($second)
+    };
+    ($first:expr, $second:expr, $third:expr $(,)?) => {
+        ::std::iter::IntoIterator::into_iter($first)
+            .zip($second)
+            .zip($third)
+            .map(|((a, b), c)| (a, b, c))
+    };
+    ($first:expr, $second:expr, $third:expr, $fourth:expr $(,)?) => {
+        ::std::iter::IntoIterator::into_iter($first)
+            .zip($second)
+            .zip($third)
+            .zip($fourth)
+            .map(|(((a, b), c), d)| (a, b, c, d))
+    };
+}
+pub(crate) use izip;
+
 #[cfg(test)]
 mod tests {
     use super::Itertools;
@@ -73,5 +97,16 @@ mod tests {
         let nothing: Vec<Vec<u8>> =
             Vec::<Vec<u8>>::new().into_iter().multi_cartesian_product().collect();
         assert_eq!(nothing, [Vec::<u8>::new()], "no list has the one way that takes nothing");
+    }
+
+    #[test]
+    fn several_iterators_are_walked_together_as_far_as_the_shortest() {
+        assert_eq!(izip!([1, 2, 3]).collect::<Vec<_>>(), [1, 2, 3]);
+        assert_eq!(izip!([1, 2, 3], ["a", "b"]).collect::<Vec<_>>(), [(1, "a"), (2, "b")]);
+        assert_eq!(
+            izip!([1, 2], ["a", "b"], [true, false]).collect::<Vec<_>>(),
+            [(1, "a", true), (2, "b", false)]
+        );
+        assert_eq!(izip!([1], ["a"], [true], [0.5]).collect::<Vec<_>>(), [(1, "a", true, 0.5)]);
     }
 }

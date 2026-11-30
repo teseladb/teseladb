@@ -5,28 +5,52 @@
 //! by its hash.
 
 use std::borrow::Borrow;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fmt;
-use std::hash::{BuildHasher, Hash};
-
-use teseladb_columns::hash_table::HashTable;
+use std::hash::{BuildHasher, BuildHasherDefault, Hash, Hasher};
 
 use crate::common::DefaultHashBuilder;
 
+/// The hasher of a table whose keys are hashes already: it gives back the hash it is fed.
+#[derive(Debug, Default, Clone, Copy)]
+struct Hashed(u64);
+
+impl Hasher for Hashed {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(*byte);
+        }
+    }
+
+    fn write_u64(&mut self, hash: u64) {
+        self.0 = hash;
+    }
+}
+
+/// Where the keys of one hash are among the entries: nearly always one place.
+#[derive(Debug, Clone)]
+enum Places {
+    One(usize),
+    Several(Vec<usize>),
+}
+
 /// A map whose entries are walked in the order their keys were first put in.
+#[derive(Clone)]
 pub struct IndexMap<K, V> {
     entries: Vec<(K, V)>,
-    /// The place in `entries` of each key, found by the hash of the key.
-    places: HashTable<usize>,
+    /// The places in `entries` of the keys of each hash.
+    places: HashMap<u64, Places, BuildHasherDefault<Hashed>>,
     hasher: DefaultHashBuilder,
 }
 
 impl<K, V> Default for IndexMap<K, V> {
     fn default() -> Self {
-        Self {
-            entries: Vec::new(),
-            places: HashTable::new(),
-            hasher: DefaultHashBuilder::default(),
-        }
+        Self::with_capacity(0)
     }
 }
 
@@ -34,6 +58,15 @@ impl<K, V> IndexMap<K, V> {
     /// A map with no entries.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A map with no entries and room for so many.
+    pub fn with_capacity(entries: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(entries),
+            places: HashMap::with_capacity_and_hasher(entries, BuildHasherDefault::default()),
+            hasher: DefaultHashBuilder::default(),
+        }
     }
 
     /// How many entries the map has.
@@ -79,8 +112,11 @@ impl<K: Hash + Eq, V> IndexMap<K, V> {
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let hash = self.hasher.hash_one(key);
-        self.places.find(hash, |place| self.entries[*place].0.borrow() == key).copied()
+        let is_key = |place: &usize| self.entries[*place].0.borrow() == key;
+        match self.places.get(&self.hasher.hash_one(key))? {
+            Places::One(place) => is_key(place).then_some(*place),
+            Places::Several(places) => places.iter().copied().find(|place| is_key(place)),
+        }
     }
 
     /// Whether the map has the key.
@@ -115,20 +151,61 @@ impl<K: Hash + Eq, V> IndexMap<K, V> {
         if let Some(place) = self.get_index_of(&key) {
             return Some(std::mem::replace(&mut self.entries[place].1, value));
         }
-        self.places.insert(self.hasher.hash_one(&key), self.entries.len());
+        let place = self.entries.len();
+        match self.places.entry(self.hasher.hash_one(&key)) {
+            Entry::Vacant(free) => {
+                free.insert(Places::One(place));
+            }
+            Entry::Occupied(mut taken) => match taken.get_mut() {
+                Places::One(other) => *taken.get_mut() = Places::Several(vec![*other, place]),
+                Places::Several(places) => places.push(place),
+            },
+        }
         self.entries.push((key, value));
         None
     }
-}
 
-impl<K: Clone, V: Clone> Clone for IndexMap<K, V> {
-    fn clone(&self) -> Self {
-        // The places are found by hashes of this map's hasher, which the copy keeps: they are the same table.
-        let mut places = HashTable::with_capacity(self.entries.len());
-        for (hash, place) in self.places.iter() {
-            places.insert(hash, *place);
+    /// Takes a key out with its value. The last entry takes its place, so the order of the others stays and the
+    /// last one moves: it is the way that costs the same whatever the size of the map.
+    pub fn swap_remove<Q>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let place = self.get_index_of(key)?;
+        self.forget(self.hasher.hash_one(key), place);
+        let (_, value) = self.entries.swap_remove(place);
+        // The entry that was last is at the place of the one that left: its hash must say so.
+        if let Some((moved, _)) = self.entries.get(place) {
+            let last = self.entries.len();
+            match self.places.get_mut(&self.hasher.hash_one(moved)) {
+                Some(Places::One(old)) => *old = place,
+                Some(Places::Several(places)) => {
+                    for old in places.iter_mut().filter(|old| **old == last) {
+                        *old = place;
+                    }
+                }
+                None => {}
+            }
         }
-        Self { entries: self.entries.clone(), places, hasher: self.hasher }
+        Some(value)
+    }
+
+    /// Takes a place out of those of a hash.
+    fn forget(&mut self, hash: u64, place: usize) {
+        if let Entry::Occupied(mut taken) = self.places.entry(hash) {
+            match taken.get_mut() {
+                Places::One(_) => {
+                    taken.remove();
+                }
+                Places::Several(places) => {
+                    places.retain(|other| *other != place);
+                    if let [only] = places.as_slice() {
+                        *taken.get_mut() = Places::One(*only);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -189,6 +266,11 @@ impl<T> IndexSet<T> {
         Self::default()
     }
 
+    /// A set with no values and room for so many.
+    pub fn with_capacity(values: usize) -> Self {
+        Self { map: IndexMap::with_capacity(values) }
+    }
+
     /// How many values the set has.
     pub fn len(&self) -> usize {
         self.map.len()
@@ -222,6 +304,15 @@ impl<T: Hash + Eq> IndexSet<T> {
         Q: Hash + Eq + ?Sized,
     {
         self.map.contains_key(value)
+    }
+
+    /// Takes a value out. The last value takes its place. False when the set did not have it.
+    pub fn swap_remove<Q>(&mut self, value: &Q) -> bool
+    where
+        T: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.map.swap_remove(value).is_some()
     }
 
     /// The place of a value among those of the set, when the set has it.
@@ -368,6 +459,30 @@ mod tests {
             IndexSet::from([1, 2, 3]) != IndexSet::from([1, 2])
                 && IndexSet::from([1, 2]) != IndexSet::from([1, 4])
         );
+    }
+
+    #[test]
+    fn a_key_taken_out_leaves_its_place_to_the_last_one_and_the_rest_are_still_found() {
+        let mut map: IndexMap<u64, u64> = (0..1_000).map(|key| (key * 3, key)).collect();
+        assert_eq!(map.swap_remove(&9), Some(3));
+        assert_eq!(map.swap_remove(&9), None, "it was already out");
+        assert_eq!(
+            (map.len(), map.get_index_of(&2_997)),
+            (999, Some(3)),
+            "the last one took the place"
+        );
+        assert!((0..1_000).filter(|key| *key != 3).all(|key| map.get(&(key * 3)) == Some(&key)));
+        for key in (0..1_000).filter(|key| key % 2 == 0) {
+            map.swap_remove(&(key * 3));
+        }
+        assert!((0..1_000).all(|key| map.contains_key(&(key * 3)) == (key % 2 == 1 && key != 3)));
+        assert_eq!(map.insert(0, 7), None);
+        assert_eq!(map.get(&0), Some(&7));
+        let mut set = IndexSet::with_capacity(4);
+        set.extend(["a", "b", "c"]);
+        assert!(set.swap_remove("a") && !set.swap_remove("z"));
+        assert_eq!(set.iter().copied().collect::<Vec<_>>(), ["c", "b"]);
+        assert!(IndexMap::<u8, u8>::with_capacity(8).is_empty());
     }
 
     #[test]

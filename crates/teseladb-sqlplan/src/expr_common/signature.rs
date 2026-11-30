@@ -141,7 +141,6 @@ pub enum TypeSignature {
     Variadic(Vec<DataType>),
     /// The acceptable signature and coercions rules are special for this
     /// function.
-    ///
     UserDefined,
     /// One or more arguments with arbitrary types
     VariadicAny,
