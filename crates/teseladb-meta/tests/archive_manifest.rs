@@ -119,9 +119,12 @@ fn the_archive_key_is_unshared_when_a_node_encrypts_without_a_pki() {
     record(&mut sm, first, false, false);
     record(&mut sm, second, false, false);
     assert!(!archive_keys_unshared(&sm));
-    // One node encrypts: refused on every node, the one that does not encrypt too.
+    assert!(!teseladb_meta::node_versions::any_encrypts(&sm), "objects in clear");
+    // One node encrypts: refused on every node, the one that does not encrypt too; every node
+    // would seal (decision (a)).
     record(&mut sm, second, true, false);
     assert!(archive_keys_unshared(&sm));
+    assert!(teseladb_meta::node_versions::any_encrypts(&sm));
     // With the PKI on every node, the key is shared.
     record(&mut sm, first, false, true);
     record(&mut sm, second, true, true);

@@ -1095,6 +1095,7 @@ impl NodeLogic {
         routes.publish_ordered_ids(crate::node_versions::ordered_ids(sm));
         routes.publish_archive_ready(teseladb_meta::node_versions::all_archive(sm));
         routes.publish_archive_unshared(teseladb_meta::node_versions::archive_keys_unshared(sm));
+        routes.publish_archive_encrypts(teseladb_meta::node_versions::any_encrypts(sm));
         routes.publish_sql_frames(crate::node_versions::sql_frames(sm));
         // `ClearedIndexes` is of the latest format of the archive's commands.
         let cleared = teseladb_range::command::Command::ClearedIndexes {

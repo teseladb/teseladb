@@ -90,13 +90,18 @@ const CLUSTER_MASTER: [u8; 32] = [9; 32];
 fn keys_config(a: &teseladb_server::procs::NodeArgs) -> NodeConfig {
     use teseladb_crypto::at_rest::CipherMode;
     let store = a.param("store").expect("store=");
-    let master: u8 = a.param("master").and_then(|m| m.parse().ok()).expect("master=");
+    // `master=none`: a node without encryption at rest, which still seals and reads with the
+    // cluster's keys (decisions (5) and (a) of 30-11-2026).
+    let master: Option<u8> = match a.param("master").expect("master=") {
+        "none" => None,
+        n => Some(n.parse().expect("master=<n>")),
+    };
     let mut cfg = config(a.join.clone());
     if let Some(c) = cfg.client.as_mut() {
         c.archive = Some(ArchiveConfig {
             url: format!("file://{store}"),
             every: Duration::from_millis(100),
-            encryption: Some(teseladb_server::at_rest::ring(&[master; 32], CipherMode::Gcm)),
+            encryption: master.map(|m| teseladb_server::at_rest::ring(&[m; 32], CipherMode::Gcm)),
             shared: Some(teseladb_server::archive_keys::shared_ring(
                 &CLUSTER_MASTER,
                 CipherMode::Gcm,
@@ -137,6 +142,10 @@ fn nodes_with_different_master_keys_read_each_others_encrypted_objects() {
     let seeds = vec![n1.peer_addr().to_string()];
     let n2 = start_self("keys", &seeds, None, &[&at, "master=2"]);
     assert!(n2.wait_ready(READY));
+    // A node without encryption at rest: whatever windows it archives are sealed all the same
+    // (every object below names a key), and it reads the others'.
+    let n0 = start_self("keys", &seeds, None, &[&at, "master=none"]);
+    assert!(n0.wait_ready(READY));
     let mut c1 = Client::new(&n1);
     seed(&mut c1, "events");
     rule(&mut c1, "events", true);
@@ -146,7 +155,7 @@ fn nodes_with_different_master_keys_read_each_others_encrypted_objects() {
     assert!(!ids.is_empty() && ids.iter().all(|id| *id == 1), "{ids:?}");
     // Each node reads them once its job took the key (a pass every 100 ms): a key not taken yet
     // answers 6.
-    for node in [&n1, &n2] {
+    for node in [&n1, &n2, &n0] {
         let mut c = Client::new(node);
         until("a node reads the other's encrypted objects", || {
             let filter = Document::new().with("_id", 2);
@@ -178,7 +187,7 @@ fn nodes_with_different_master_keys_read_each_others_encrypted_objects() {
     let ids = key_ids(&store);
     assert!(ids.contains(&1) && ids.contains(&2), "{ids:?}");
     until("every node reads both collections", || {
-        let all = [&n1, &n2, &n3].iter().all(|n| {
+        let all = [&n1, &n2, &n3, &n0].iter().all(|n| {
             let mut c = Client::new(*n);
             let a = c.run("app", Document::new().with("find", "events"));
             let b = c.run("app", Document::new().with("find", "later"));
@@ -189,6 +198,7 @@ fn nodes_with_different_master_keys_read_each_others_encrypted_objects() {
         });
         all.then_some(())
     });
+    drop(n0);
     drop(n3);
     drop(n2);
     n1.stop();

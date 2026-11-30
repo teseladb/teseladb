@@ -62,6 +62,17 @@ pub fn archive_keys_unshared(sm: &Group0Sm) -> bool {
     live.iter().any(|n| flag(n, ENCRYPTS)) && live.iter().any(|n| !flag(n, PKI))
 }
 
+/// Whether some node that is not removed encrypts at rest: the cluster's archive objects are then
+/// all sealed with its archive keys, by every node (decision of 30-11-2026).
+pub fn any_encrypts(sm: &Group0Sm) -> bool {
+    sm.nodes.values().filter(|n| n.state != NodeState::Removed).any(|n| {
+        sm.settings
+            .get(&key(n.id))
+            .and_then(|v| RawDoc::from_bytes(v).ok()?.get(ENCRYPTS))
+            .is_some_and(|v| matches!(v, RawValue::Boolean(true)))
+    })
+}
+
 /// The snapshot format a node's setting `value` records.
 pub fn format_of(value: &[u8]) -> Option<u8> {
     match RawDoc::from_bytes(value).ok()?.get(FORMAT)? {

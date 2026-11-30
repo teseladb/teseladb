@@ -56,6 +56,8 @@ pub struct SharedRoutes {
     /// Some node encrypts at rest and some node has no PKI: the archive key cannot be shared
     /// (025 FR-066, decision of 30-11-2026).
     archive_unshared: Arc<std::sync::atomic::AtomicBool>,
+    /// Some node encrypts at rest: every node seals the archive's objects with the cluster's keys.
+    archive_encrypts: Arc<std::sync::atomic::AtomicBool>,
     /// Every node speaks the protocol of the SQL frames (025 FR-056).
     sql_frames: Arc<std::sync::atomic::AtomicBool>,
     /// Every node reads the archive's range commands (025 FR-056).
@@ -362,6 +364,16 @@ impl SharedRoutes {
     /// Records whether some node encrypts at rest while some node has no PKI.
     pub fn publish_archive_unshared(&self, on: bool) {
         self.archive_unshared.store(on, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Records whether some node encrypts at rest.
+    pub fn publish_archive_encrypts(&self, on: bool) {
+        self.archive_encrypts.store(on, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether some node of the cluster encrypts at rest.
+    pub fn archive_encrypts(&self) -> bool {
+        self.archive_encrypts.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Whether the cluster could not share the archive key its objects would be sealed with.
