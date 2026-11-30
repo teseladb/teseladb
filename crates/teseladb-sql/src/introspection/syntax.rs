@@ -31,10 +31,10 @@
 use std::ops::ControlFlow;
 
 use teseladb_sqlparse::ast::{
-    ArrayElemTypeDef, BinaryOperator, CastKind, DataType as SqlType, Expr, FunctionArg,
-    FunctionArgExpr, FunctionArguments, GroupByExpr, JoinOperator, ObjectName, ObjectNamePart,
-    OrderByKind, Query, Select, SelectItem, SetExpr, Statement, TableFactor, TableWithJoins,
-    Value as SqlValue, visit_expressions, visit_expressions_mut,
+    AccessExpr, ArrayElemTypeDef, BinaryOperator, CastKind, DataType as SqlType, Expr,
+    FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, JoinOperator, ObjectName,
+    ObjectNamePart, OrderByKind, Query, Select, SelectItem, SetExpr, Statement, Subscript,
+    TableFactor, TableWithJoins, Value as SqlValue, visit_expressions, visit_expressions_mut,
 };
 use teseladb_sqlparse::dialect::Dialect;
 use teseladb_sqlparse::parser::Parser;
@@ -115,8 +115,30 @@ fn rewrite(expr: &Expr) -> Option<Expr> {
             }
         }
         Expr::Subquery(query) if reads_an_empty_table(query) => parsed(NULL_TEXT),
+        Expr::CompoundFieldAccess { root, access_chain } if is_index_key(root) => {
+            match access_chain.as_slice() {
+                [AccessExpr::Subscript(Subscript::Index { index })] => {
+                    parsed(&format!("{root}[({index}) + 1]"))
+                }
+                _ => None,
+            }
+        }
         _ => None,
     }
+}
+
+/// Whether `expr` is the column `indkey` of `pg_index`: an `int2vector` of the protocol, whose subscripts count from
+/// 0, kept as a list, whose subscripts count from 1 (the ODBC driver's primary keys read `i.indkey[ia.attnum - 1]`).
+fn is_index_key(expr: &Expr) -> bool {
+    let name = match expr {
+        Expr::Identifier(ident) => &ident.value,
+        Expr::CompoundIdentifier(parts) => match parts.last() {
+            Some(ident) => &ident.value,
+            None => return false,
+        },
+        _ => return false,
+    };
+    name.eq_ignore_ascii_case("indkey")
 }
 
 /// `user` and `current_catalog`, written without parentheses.
@@ -763,6 +785,21 @@ mod tests {
     /// The statement `sql` as the parser writes it back, to compare with what a rewrite gives.
     fn written(sql: &str) -> String {
         Parser::parse_sql(&Dialect, sql).unwrap().remove(0).to_string()
+    }
+
+    #[test]
+    fn a_subscript_of_the_index_key_counts_from_one() {
+        let sql =
+            "SELECT 1 FROM pg_index i, pg_attribute ta WHERE ta.attnum = i.indkey[ia.attnum-1]";
+        assert_eq!(
+            normalized(sql),
+            written(
+                "SELECT 1 FROM pg_index i, pg_attribute ta WHERE ta.attnum = i.indkey[(ia.attnum - 1) + 1]"
+            )
+        );
+        // Another list keeps its subscripts.
+        let other = "SELECT conkey[1] FROM pg_constraint";
+        assert_eq!(normalized(other), written(other));
     }
 
     #[test]

@@ -9,8 +9,8 @@ use teseladb_keys::Hlc;
 use teseladb_meta::archive::{ArchiveRule, ArchiveState, ManifestEntry};
 use teseladb_range::archive::{Archive, FIRST, Released, Span};
 use teseladb_sql::archive::job::{
-    DAY_MS, Next, PassInput, bucket_in_window, cut, frozen_field, garbage, in_window, next_step,
-    object_name, split_files,
+    DAY_MS, Next, OBJECT_SUFFIX, PassInput, SEALED_OBJECT_SUFFIX, bucket_in_window, cut,
+    frozen_field, garbage, in_window, is_object, next_step, object_name, split_files,
 };
 
 const COLLECTION: (&[u8], &[u8]) = (b"c", b"d");
@@ -312,12 +312,50 @@ fn a_window_s_documents_are_cut_into_files_below_the_most_bytes_of_a_file() {
 
 #[test]
 fn objects_are_named_by_cluster_collection_range_mark_and_sequence() {
-    let name = object_name("archive", "cl1", 7, 12, Hlc { physical: 99, logical: 3 }, 2);
+    let name = object_name("archive", "cl1", 7, (12, Hlc { physical: 99, logical: 3 }, 2), false);
     assert_eq!(name, "archive/cl1/7/12-99.3-2.parquet");
     assert_eq!(
-        object_name("", "cl1", 7, 12, Hlc { physical: 99, logical: 0 }, 0),
+        object_name("", "cl1", 7, (12, Hlc { physical: 99, logical: 0 }, 0), false),
         "cl1/7/12-99.0-0.parquet"
     );
+}
+
+#[test]
+fn a_sealed_object_s_name_says_it_is_not_a_parquet_file_of_its_own() {
+    let mark = Hlc { physical: 99, logical: 3 };
+    let sealed = object_name("archive", "cl1", 7, (12, mark, 2), true);
+    assert_eq!(sealed, "archive/cl1/7/12-99.3-2.parquet.sealed");
+    assert!(sealed.ends_with(SEALED_OBJECT_SUFFIX));
+    // Both names are archive objects; anything else in the folder is not.
+    assert!(is_object(&sealed));
+    assert!(is_object(&object_name("archive", "cl1", 7, (12, mark, 2), false)));
+    assert!(!is_object("archive/cl1/7/12-99.3-2.tmp"));
+}
+
+#[test]
+fn garbage_takes_objects_of_both_names_and_keeps_those_an_entry_names() {
+    // An entry written before sealed objects had their own name keeps its `.parquet` object.
+    let manifest = manifest(vec![entry(1, (FIRST, 90 * DAY_MS), false)]);
+    let kept = manifest.entries.values().next().unwrap().object.clone();
+    assert!(kept.ends_with(OBJECT_SUFFIX));
+    let old = NOW - 2 * 3_600_000;
+    let listed = vec![
+        (kept.clone(), old),
+        ("p/cl/7/1-9-0.parquet".to_owned(), old),
+        ("p/cl/7/1-9-1.parquet.sealed".to_owned(), old),
+        ("p/cl/7/1-9-2.parquet.sealed".to_owned(), NOW - 60_000),
+    ];
+    assert_eq!(
+        garbage(&listed, &manifest, NOW),
+        vec!["p/cl/7/1-9-0.parquet".to_owned(), "p/cl/7/1-9-1.parquet.sealed".to_owned()]
+    );
+    // A sealed object an entry names is never garbage.
+    let manifest_with_sealed =
+        |sealed: ManifestEntry| manifest(vec![entry(1, (FIRST, 90 * DAY_MS), false), sealed]);
+    let mut sealed_entry = entry(2, (90 * DAY_MS, 91 * DAY_MS), false);
+    sealed_entry.object = "p/cl/7/1-9-1.parquet.sealed".into();
+    let both = manifest_with_sealed(sealed_entry);
+    assert_eq!(garbage(&listed, &both, NOW), vec!["p/cl/7/1-9-0.parquet".to_owned()]);
 }
 
 #[test]

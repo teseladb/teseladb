@@ -232,8 +232,102 @@ fn a_command_of_another_type_or_unknown_is_told_apart() {
     w.str(1, "type.googleapis.com/other.Message");
     assert!(Command::from_any(&w.out).is_err());
     let mut w = teseladb_sqlwire::flight::proto::Writer::default();
-    w.str(1, "type.googleapis.com/arrow.flight.protocol.sql.CommandGetXdbcTypeInfo");
-    assert_eq!(Command::from_any(&w.out), Ok(Command::Other("CommandGetXdbcTypeInfo".into())));
+    w.str(1, "type.googleapis.com/arrow.flight.protocol.sql.CommandStatementSubstraitPlan");
+    assert_eq!(
+        Command::from_any(&w.out),
+        Ok(Command::Other("CommandStatementSubstraitPlan".into()))
+    );
+}
+
+#[test]
+fn the_commands_of_keys_and_types_are_read_as_they_are_written() {
+    use teseladb_sqlwire::flight::messages::TableRef;
+    let orders = TableRef {
+        catalog: Some("teseladb".into()),
+        db_schema: Some(String::new()),
+        table: "orders".into(),
+    };
+    let leads = TableRef { catalog: None, db_schema: None, table: "leads".into() };
+    for command in [
+        Command::GetPrimaryKeys(orders.clone()),
+        Command::GetExportedKeys(leads.clone()),
+        Command::GetImportedKeys(orders.clone()),
+        Command::GetCrossReference { pk: orders, fk: leads },
+        Command::GetXdbcTypeInfo { data_type: None },
+        Command::GetXdbcTypeInfo { data_type: Some(0) },
+        Command::GetXdbcTypeInfo { data_type: Some(-5) },
+    ] {
+        assert_eq!(Command::from_any(&command.to_any()), Ok(command.clone()), "{command:?}");
+    }
+}
+
+/// The drivers list the node's types (`getTypeInfo`): each with Flight SQL's 19 columns, sorted by data type, and
+/// those of one data type when it is asked for.
+#[test]
+fn the_types_of_the_node_are_listed_by_data_type() {
+    let (mut service, mut engine) = (FlightService::default(), Engine::default());
+    let all = Command::GetXdbcTypeInfo { data_type: None };
+    let info = info_of(&mut service, &mut engine, &all).expect("types");
+    assert_eq!(schema_of_message(&info.schema).expect("schema").fields.len(), 19);
+    let (_, got) = fetch(&mut service, &mut engine, &info);
+    let codes = got[0]
+        .column(1)
+        .as_any()
+        .downcast_ref::<teseladb_columns::array::Int32Array>()
+        .expect("int32")
+        .values()
+        .to_vec();
+    let mut sorted = codes.clone();
+    sorted.sort_unstable();
+    assert_eq!(codes, sorted);
+    let names = got[0].column(0).as_any().downcast_ref::<StringArray>().expect("text");
+    let names: Vec<&str> = (0..names.len()).map(|i| names.value(i)).collect();
+    for name in ["BIGINT", "VARCHAR", "TIMESTAMP", "DECIMAL", "BOOLEAN"] {
+        assert!(names.contains(&name), "{name} in {names:?}");
+    }
+    let bigint = Command::GetXdbcTypeInfo { data_type: Some(-5) };
+    let info = info_of(&mut service, &mut engine, &bigint).expect("types");
+    let (_, got) = fetch(&mut service, &mut engine, &info);
+    assert_eq!(got[0].num_rows(), 1);
+    let none = Command::GetXdbcTypeInfo { data_type: Some(1_000) };
+    let info = info_of(&mut service, &mut engine, &none).expect("types");
+    assert_eq!(fetch(&mut service, &mut engine, &info).1[0].num_rows(), 0);
+}
+
+/// Every collection is keyed by `_id` (`_id_`), named exactly, not by pattern; a view has no key and the node
+/// declares no foreign key, so the commands of foreign keys answer no row with Flight SQL's schema.
+#[test]
+fn a_collection_is_keyed_by_its_id_and_no_foreign_key_is_declared() {
+    use teseladb_sqlwire::flight::messages::TableRef;
+    let (mut service, mut engine) = (FlightService::default(), Engine::default());
+    let keys = |table: &str, db_schema: Option<&str>| {
+        Command::GetPrimaryKeys(TableRef {
+            catalog: None,
+            db_schema: db_schema.map(str::to_owned),
+            table: table.into(),
+        })
+    };
+    let info = info_of(&mut service, &mut engine, &keys("orders", Some("shop"))).expect("keys");
+    assert_eq!(schema_of_message(&info.schema).expect("schema").fields.len(), 6);
+    let (_, got) = fetch(&mut service, &mut engine, &info);
+    assert_eq!(got[0].num_rows(), 1);
+    let column = got[0].column(3).as_any().downcast_ref::<StringArray>().expect("text");
+    assert_eq!(column.value(0), "_id");
+    for (table, schema) in [("order_view", None), ("ord%", None), ("orders", Some("sales"))] {
+        let info = info_of(&mut service, &mut engine, &keys(table, schema)).expect("keys");
+        assert_eq!(fetch(&mut service, &mut engine, &info).1[0].num_rows(), 0, "{table}");
+    }
+    let leads = TableRef { catalog: None, db_schema: None, table: "leads".into() };
+    for command in [
+        Command::GetExportedKeys(leads.clone()),
+        Command::GetImportedKeys(leads.clone()),
+        Command::GetCrossReference { pk: leads.clone(), fk: leads },
+    ] {
+        let info = info_of(&mut service, &mut engine, &command).expect("keys");
+        let (schema, got) = fetch(&mut service, &mut engine, &info);
+        assert_eq!(schema.fields.len(), 13);
+        assert_eq!(got.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+    }
 }
 
 #[test]
@@ -263,6 +357,27 @@ fn a_query_gives_its_schema_then_its_rows_through_its_ticket() {
     )
     .expect("SchemaResult");
     assert_eq!(schema_of_message(&schema).expect("schema").fields, rows_schema().fields);
+}
+
+/// `PollFlightInfo` answers at the first poll with the whole flight, complete (no descriptor to poll again) and its
+/// progress done, whose ticket `DoGet` fetches as `GetFlightInfo`'s; an error is the same status.
+#[test]
+fn poll_flight_info_answers_the_complete_flight_at_once() {
+    use teseladb_sqlwire::flight::messages::PollInfo;
+    let (mut service, mut engine) = (FlightService::default(), Engine::default());
+    let query = Command::StatementQuery { query: "SELECT n, s FROM t".into() };
+    let descriptor = FlightDescriptor::of_command(&query).encode();
+    let answer = service.call("PollFlightInfo", &[descriptor], &mut engine).expect("polled");
+    let poll = PollInfo::decode(&messages(answer)[0]).expect("PollInfo");
+    assert_eq!(PollInfo::decode(&poll.encode()), Ok(poll.clone()));
+    assert_eq!(poll.flight_descriptor, None, "complete");
+    assert_eq!(poll.progress, Some(1.0));
+    let (schema, got) = fetch(&mut service, &mut engine, &poll.info);
+    assert_eq!(schema.fields, rows_schema().fields);
+    assert_eq!(got.len(), 2);
+    let bad = FlightDescriptor::of_command(&Command::StatementQuery { query: "nonsense".into() });
+    let refused = service.call("PollFlightInfo", &[bad.encode()], &mut engine).err();
+    assert_eq!(refused.map(|s| s.code), Some(Code::InvalidArgument));
 }
 
 #[test]
@@ -443,7 +558,7 @@ fn writes_and_methods_not_served_are_refused() {
             "{write:?}"
         );
     }
-    for method in ["DoExchange", "ListFlights", "PollFlightInfo", "Nonsense"] {
+    for method in ["DoExchange", "ListFlights", "Nonsense"] {
         assert_eq!(
             service.call(method, &[], &mut engine).err().map(|s| s.code),
             Some(Code::Unimplemented),
@@ -474,6 +589,34 @@ fn the_handshake_answers_with_its_payload_and_the_actions_are_listed() {
 
 /// 025 FR-076 (the contract's `DoAction` takes `CancelFlightInfo`): the action's body is the request itself, not a
 /// command in an `Any`; the service gives the server the tickets of the flight to stop and the reply `CANCELLED`.
+/// The deprecated `CancelQuery` is an alias of `CancelFlightInfo`: its body is the `FlightInfo` as bytes in a command
+/// in its `Any`, and its result `CANCEL_RESULT_CANCELLED` in one too; the tickets to stop are the same.
+#[test]
+fn cancel_query_is_the_alias_of_cancel_flight_info() {
+    use teseladb_sqlwire::flight::service::ACTION_CANCEL_QUERY;
+    let (mut service, mut engine) = (FlightService::default(), Engine::default());
+    let info = info_of(
+        &mut service,
+        &mut engine,
+        &Command::StatementQuery { query: "SELECT n, s FROM t".into() },
+    )
+    .expect("planned");
+    let request = Command::CancelQueryRequest { info: info.encode() };
+    assert_eq!(Command::from_any(&request.to_any()), Ok(request.clone()));
+    let action = Action { kind: ACTION_CANCEL_QUERY.into(), body: request.to_any() };
+    let Answer::Cancel { tickets, reply } =
+        service.call("DoAction", &[action.encode()], &mut engine).expect("cancelled")
+    else {
+        panic!("not a cancellation");
+    };
+    assert_eq!(tickets, [info.endpoints[0].ticket.ticket.clone()]);
+    let body = Action::decode_result(&reply[0]).expect("Result");
+    assert_eq!(Command::from_any(&body), Ok(Command::CancelQueryResult { result: 1 }));
+    let wrong = Action { kind: ACTION_CANCEL_QUERY.into(), body: Command::GetCatalogs.to_any() };
+    let refused = service.call("DoAction", &[wrong.encode()], &mut engine).err();
+    assert_eq!(refused.map(|s| s.code), Some(Code::InvalidArgument));
+}
+
 #[test]
 fn cancel_flight_info_names_the_tickets_to_stop_and_answers_cancelled() {
     use teseladb_sqlwire::flight::messages::{
@@ -518,7 +661,7 @@ fn actions_the_node_does_not_take_answer_unimplemented_whatever_their_body() {
         Action { kind: "SetSessionOptions".into(), body: vec![0x0a, 0x00] },
         begin,
         Action { kind: "EndTransaction".into(), body: vec![0x0a, 0x01, 0x01] },
-        Action { kind: "CancelQuery".into(), body: vec![0xff] },
+        Action { kind: "CreatePreparedSubstraitPlan".into(), body: vec![0xff] },
     ] {
         let refused = service.call("DoAction", &[action.encode()], &mut engine).err();
         assert_eq!(refused.map(|s| s.code), Some(Code::Unimplemented), "{}", action.kind);

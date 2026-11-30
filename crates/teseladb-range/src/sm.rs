@@ -706,7 +706,7 @@ impl RangeSm {
         self.recent.clear();
         self.recent_from = self.applied;
         let ts = Hlc { physical: self.last_mark.physical, logical: u32::MAX };
-        let (key, value) = (local_key(self.range, COUNTS), self.counts.encode());
+        let (key, value) = (local_key(self.range, COUNTS), self.counts_bytes(&self.counts));
         let w = [EntryWrite { key: &key, kind: Kind::Put, value: &value }];
         // An LSM that cannot take it has stopped: the replica stops with it at its next entry.
         let _ = self.lsm.borrow_mut().write_entry(self.range, self.applied, ts, &w);
@@ -977,7 +977,7 @@ impl RangeSm {
         if let Some(delta) = docs.filter(|d| !d.is_empty()) {
             self.remember(ctx.index, delta.to_vec());
         }
-        let counts_value = (counts != *self.counts).then(|| counts.encode());
+        let counts_value = (counts != *self.counts).then(|| self.counts_bytes(&counts));
         let counts_key = local_key(self.range, COUNTS);
         if let Some(v) = &counts_value {
             writes.push(EntryWrite { key: &counts_key, kind: Kind::Put, value: v });
@@ -1045,7 +1045,7 @@ impl RangeSm {
         for (i, delta) in self.recent.iter().filter(|(i, _)| *i > base) {
             now.apply(delta, *i);
         }
-        let (key, value) = (local_key(self.range, COUNTS), now.encode());
+        let (key, value) = (local_key(self.range, COUNTS), self.counts_bytes(&now));
         let (mark_key, mark) = (last_mark_key(self.range), encode_hlc(ctx.ts));
         self.write(
             ctx.index,
@@ -1075,7 +1075,7 @@ impl RangeSm {
         }
         (counts != *self.counts).then(|| {
             self.counts = Arc::new(counts);
-            (local_key(self.range, COUNTS), self.counts.encode())
+            (local_key(self.range, COUNTS), self.counts_bytes(&self.counts))
         })
     }
 
@@ -1087,8 +1087,32 @@ impl RangeSm {
         counts.dirty(index);
         (counts != *self.counts).then(|| {
             self.counts = Arc::new(counts);
-            (local_key(self.range, COUNTS), self.counts.encode())
+            (local_key(self.range, COUNTS), self.counts_bytes(&self.counts))
         })
+    }
+
+    /// The bytes of the local key of counts `c`: with the intents not resolved yet only once
+    /// every node reads them (025 FR-056, [`Lsm::set_newer_range_state`]). A node of 0.2.2 takes
+    /// a key with them for corrupt and does not open the range, so a node rolled back to it
+    /// during an upgrade finds the layout it wrote; read again here, such counts are estimated
+    /// and the leader recounts them.
+    fn counts_bytes(&self, c: &Counts) -> Vec<u8> {
+        c.encode_as(self.newer_state())
+    }
+
+    /// Whether every node reads the range's newer state ([`Lsm::set_newer_range_state`]); while
+    /// the LSM is borrowed elsewhere, the older one, which every node reads.
+    fn newer_state(&self) -> bool {
+        self.lsm.try_borrow().is_ok_and(|l| l.newer_range_state())
+    }
+
+    /// Whether a snapshot of the range carries its exact counts (007 FR-039): once every node
+    /// reads range format 7 ([`Lsm::set_snapshot_counts`]), which implies the newer state the
+    /// cold tier's section before them needs (format 6). A node of an earlier binary refuses
+    /// bytes past what it knows; a replica that restores a snapshot without them estimates its
+    /// counts and its leader recounts them. While the LSM is borrowed elsewhere, not.
+    fn snapshot_counts(&self) -> bool {
+        self.lsm.try_borrow().is_ok_and(|l| l.newer_range_state() && l.snapshot_counts())
     }
 
     /// The live documents of each collection when they are exact and no intent of a transaction
@@ -1165,7 +1189,7 @@ impl RangeSm {
         // got that far (H-004 of the native tests).
         let own_counts = self.counts_dirty_write(ctx.index);
         let (new_counts_key, new_counts) =
-            (local_key(new_range, COUNTS), Counts::unknown(0).encode());
+            (local_key(new_range, COUNTS), self.counts_bytes(&Counts::unknown(0)));
         // The new range goes on numbering its documents where this one is (009 FR-023): the
         // numbers of the documents it takes stay unique in it.
         let (new_next_key, new_next) = (next_local_key(new_range), self.next_local.to_be_bytes());
@@ -1704,8 +1728,12 @@ impl StateMachine for RangeSm {
         crate::fence::put(&mut e, &self.fences);
         e.u32(self.next_local);
         // Only a range with cuts writes them, or with exact counts after them: its snapshot is the
-        // same as before otherwise.
-        let counts = self.counts.exact();
+        // same as before otherwise. The cold tier's section needs range format 6 on every node and
+        // the counts after it format 7 (025 FR-056, 007 FR-039): a node of 0.2.2 ends its read at
+        // `next_local` and one of format 6 after the cold tier's section, each refusing any byte
+        // after it, so a snapshot this replica's leader sends it during an upgrade is the one it
+        // reads; it recounts. Cuts exist only once every node reads the cold tier's commands.
+        let counts = self.counts.exact() && self.snapshot_counts();
         if !self.archive.is_empty() || counts {
             self.archive.put(&mut e);
         }

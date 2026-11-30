@@ -160,11 +160,25 @@ impl Prepared {
     pub fn param_types(&self) -> Vec<Option<teseladb_columns::datatypes::DataType>> {
         let Some(plan) = &self.plan else { return Vec::new() };
         let Ok(types) = plan.get_parameter_types() else { return Vec::new() };
-        let mut numbered: Vec<(usize, Option<_>)> = types
-            .into_iter()
-            .filter_map(|(name, ty)| Some((name.strip_prefix('$')?.parse().ok()?, ty)))
-            .collect();
-        numbered.sort_by_key(|(number, _)| *number);
-        numbered.into_iter().map(|(_, ty)| ty).collect()
+        by_number(types)
     }
+}
+
+/// The types of a plan's parameters (`$1`, `$2`…) by name, as a list by number: `None` where the plan cannot infer
+/// one and for a number the statement skips (`$1`, `$3`), up to its highest; a parameter of another name is not
+/// counted.
+pub fn by_number(
+    types: impl IntoIterator<Item = (String, Option<teseladb_columns::datatypes::DataType>)>,
+) -> Vec<Option<teseladb_columns::datatypes::DataType>> {
+    let numbered: Vec<(usize, Option<_>)> = types
+        .into_iter()
+        .filter_map(|(name, ty)| Some((name.strip_prefix('$')?.parse::<usize>().ok()?, ty)))
+        .filter(|(number, _)| *number > 0)
+        .collect();
+    let count = numbered.iter().map(|(number, _)| *number).max().unwrap_or(0);
+    let mut out = vec![None; count];
+    for (number, ty) in numbered {
+        out[number - 1] = ty;
+    }
+    out
 }

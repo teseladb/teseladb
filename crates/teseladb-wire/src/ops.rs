@@ -1184,6 +1184,10 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         self.call(|b| b.fcv_limit())
     }
 
+    fn wait_column_pieces_rewritten(&mut self) -> Result<(), CommandError> {
+        self.call(|b| b.wait_column_pieces_rewritten())
+    }
+
     fn ordered_ids(&mut self) -> Result<bool, CommandError> {
         self.call(|b| b.ordered_ids())
     }

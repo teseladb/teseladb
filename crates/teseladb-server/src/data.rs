@@ -904,8 +904,19 @@ impl DataCore {
         core.group_ids().into_iter().map(|g| self.host.load(g)).sum()
     }
 
+    /// The core's data files with column pieces, plus one while it still writes them (025
+    /// FR-056, `Lsm::column_pieces_left`).
+    pub fn column_pieces_left(&self) -> u64 {
+        u64::try_from(self.lsm.borrow().column_pieces_left()).unwrap_or(u64::MAX)
+    }
+
     /// Group 0's ranges changed (from core 0).
     pub fn set_ranges(&mut self, ranges: &Ranges) {
+        // Before any range opens or sends a snapshot: what every node reads (025 FR-056).
+        // The cold tier's section and the 0.2.2 layout of the local key of counts follow format 6;
+        // the exact counts at the end of a snapshot follow format 7 (007 FR-039).
+        self.lsm.borrow_mut().set_newer_range_state(!ranges.older_range_state);
+        self.lsm.borrow_mut().set_snapshot_counts(ranges.snapshot_counts);
         self.router.refresh_ranges(ranges.descs.iter());
         self.leaders.set(ranges);
         self.replicas.set(ranges);

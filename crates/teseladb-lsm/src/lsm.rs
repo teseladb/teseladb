@@ -299,6 +299,16 @@ pub struct Lsm {
     /// Where the newest separated values its flushes wrote are, by key (FR-052): its flushes
     /// and compactions move it on, and the caches let go of what it drops.
     pub(crate) value_track: crate::value_track::SharedTrack,
+    /// Every node of the cluster reads the newer state of the ranges on this core: the sections
+    /// their snapshots and their local key of counts gained after 0.2.2 (025 FR-056). The LSM
+    /// only holds the flag for the ranges, which share it ([`Lsm::set_newer_range_state`]).
+    newer_range_state: bool,
+    /// Every node of the cluster reads the exact counts at the end of the snapshots of the ranges
+    /// on this core (007 FR-039, range format 7; [`Lsm::set_snapshot_counts`]).
+    snapshot_counts: bool,
+    /// A compaction of everything was asked to write again the files with pieces the versions
+    /// no longer allow ([`Lsm::set_column_pieces_by_versions`]).
+    pieces_cleanup_asked: bool,
 }
 
 impl Lsm {
@@ -400,6 +410,11 @@ impl Lsm {
             dict_written: crate::dict::Written::new(),
             shared,
             value_track: Default::default(),
+            // A core alone, or a test, runs one binary: the node sets it from the cluster's
+            // versions before it opens any range.
+            newer_range_state: true,
+            snapshot_counts: true,
+            pieces_cleanup_asked: false,
         };
         lsm.refresh_gc();
         Ok((lsm, flushed))
@@ -457,11 +472,69 @@ impl Lsm {
         &mut self,
         allowed: teseladb_keys::columns::Pieces,
     ) -> bool {
-        if self.cfg.column_pieces_pinned || self.cfg.column_pieces == allowed {
+        if self.cfg.column_pieces_pinned {
             return false;
         }
+        let changed = self.cfg.column_pieces != allowed;
         self.cfg.column_pieces = allowed;
-        true
+        // Fewer pieces than some file holds (a node of the version before, the cluster on its way
+        // down to it, or a node restarted without the pieces it pinned, FR-056): one compaction
+        // of everything writes those files again with the pieces allowed, so that the version
+        // before reads every file left. Asked once since the LSM opened and at every change.
+        let ask = changed || !self.pieces_cleanup_asked;
+        if ask && self.files_with_column_pieces_beyond(allowed) > 0 {
+            self.compact_all();
+            self.pieces_cleanup_asked = true;
+        }
+        changed
+    }
+
+    /// The data files of the current version whose column blocks use a piece outside `allowed`.
+    #[must_use]
+    pub fn files_with_column_pieces_beyond(
+        &self,
+        allowed: teseladb_keys::columns::Pieces,
+    ) -> usize {
+        self.version
+            .files()
+            .filter(|t| t.column_pieces.intersect(allowed) != t.column_pieces)
+            .count()
+    }
+
+    /// The data files with column pieces plus one while the flushes and compactions still write
+    /// some: zero once the version before reads everything this LSM holds and writes (FR-056).
+    #[must_use]
+    pub fn column_pieces_left(&self) -> usize {
+        self.files_with_column_pieces() + usize::from(!self.cfg.column_pieces.is_none())
+    }
+
+    /// Whether every node of the cluster reads the newer state of the ranges on this core (025
+    /// FR-056): a node of 0.2.2 refuses a range snapshot with the sections of the counts and the
+    /// cold tier, and a local key of counts with the intents not resolved yet, as corrupt. The
+    /// node sets it from the cluster's versions before it opens the core's ranges.
+    pub fn set_newer_range_state(&mut self, on: bool) {
+        self.newer_range_state = on;
+    }
+
+    /// Whether the ranges on this core write their newer state ([`Lsm::set_newer_range_state`]).
+    #[must_use]
+    pub fn newer_range_state(&self) -> bool {
+        self.newer_range_state
+    }
+
+    /// Whether every node of the cluster reads the exact counts at the end of a range snapshot
+    /// (007 FR-039, range format 7): a node of an earlier binary refuses a snapshot with bytes past
+    /// what it knows. The node sets it from the cluster's versions with
+    /// [`Lsm::set_newer_range_state`], before it opens the core's ranges.
+    pub fn set_snapshot_counts(&mut self, on: bool) {
+        self.snapshot_counts = on;
+    }
+
+    /// Whether the snapshots of the ranges on this core carry their exact counts
+    /// ([`Lsm::set_snapshot_counts`]).
+    #[must_use]
+    pub fn snapshot_counts(&self) -> bool {
+        self.snapshot_counts
     }
 
     /// The column pieces the flushes and compactions write now.

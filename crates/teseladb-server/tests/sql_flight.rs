@@ -356,7 +356,10 @@ fn a_prepared_statement_runs_with_the_parameters_do_put_binds() {
         panic!("not a prepared statement");
     };
     assert_eq!(schema_of_message(&dataset_schema).unwrap().field(0).name(), "_id");
-    assert_eq!(schema_of_message(&parameter_schema).unwrap().fields().len(), 1);
+    let announced = schema_of_message(&parameter_schema).unwrap();
+    assert_eq!(announced.fields().len(), 1);
+    // The plan infers `$1` from `_id`: a driver binds it as that type, not as text.
+    assert_eq!(announced.field(0).data_type(), &DataType::Int32, "{announced:?}");
     let values = RecordBatch::try_new(
         std::rc::Rc::new(Schema::new(vec![Field::new("from", DataType::Int64, true)])),
         vec![std::rc::Rc::new(Int64Array::from(vec![3]))],

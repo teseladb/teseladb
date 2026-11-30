@@ -129,6 +129,8 @@ fn key_ids(store: &std::path::Path) -> Vec<u16> {
         .map(|o| {
             let b = std::fs::read(o).unwrap();
             assert_eq!(&b[..4], b"TSA1", "{o:?} is sealed");
+            let sealed = teseladb_sql::archive::job::SEALED_OBJECT_SUFFIX;
+            assert!(o.to_str().is_some_and(|n| n.ends_with(sealed)), "{o:?} is named sealed");
             u16::from_le_bytes([b[6], b[7]])
         })
         .collect()
@@ -311,7 +313,7 @@ fn objects(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
                 if p.file_name().is_some_and(|n| n != ".uploads") {
                     dirs.push(p);
                 }
-            } else if p.extension().is_some_and(|x| x == "parquet") {
+            } else if p.to_str().is_some_and(teseladb_sql::archive::job::is_object) {
                 found.push(p);
             }
         }

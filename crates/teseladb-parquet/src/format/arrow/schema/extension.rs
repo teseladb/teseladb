@@ -70,8 +70,11 @@ pub(crate) fn logical_type_for_string(_field: &Field) -> Option<LogicalType> {
     Some(LogicalType::String)
 }
 
-pub(crate) fn logical_type_for_binary(_field: &Field) -> Option<LogicalType> {
-    None
+/// The logical type of a binary column: `BSON` when its field's metadata asks for it
+/// ([`PARQUET_LOGICAL_TYPE_META_KEY`](crate::format::arrow::PARQUET_LOGICAL_TYPE_META_KEY)), else none.
+pub(crate) fn logical_type_for_binary(field: &Field) -> Option<LogicalType> {
+    let asked = field.metadata().get(crate::format::arrow::PARQUET_LOGICAL_TYPE_META_KEY)?;
+    (asked == crate::format::arrow::BSON_LOGICAL_TYPE).then_some(LogicalType::Bson)
 }
 
 pub(crate) fn logical_type_for_binary_view(_field: &Field) -> Option<LogicalType> {

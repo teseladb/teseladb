@@ -159,3 +159,22 @@ fn a_downgrade_refuses_collections_with_options_of_newer_versions() {
     let r = m.run("admin", set(Value::from("8.3"), YES));
     assert_eq!(field(&r, "ok"), &Value::Double(1.0), "{r:?}");
 }
+
+/// 025 FR-056: leaving the latest version turns the column pieces off on every node, and the
+/// command answers only once no node holds a data file with them, which the version before does
+/// not read. Until then it fails and the version stays set, so running it again waits again.
+#[test]
+fn the_way_down_waits_until_no_node_holds_column_pieces() {
+    let mut m = Mem::new();
+    m.piece_holders = 1;
+    let r = m.run("admin", set(Value::from("8.3"), YES));
+    assert_eq!(field(&r, "codeName"), &Value::from("ConflictingOperationInProgress"), "{r:?}");
+    assert_eq!(version(&mut m), Value::from("8.3"), "set: the nodes stop writing pieces");
+    let r = m.run("admin", set(Value::from("8.3"), YES));
+    assert_eq!(field(&r, "ok"), &Value::Double(1.0), "{r:?}");
+    assert_eq!(m.piece_waits, 2);
+    // Back at the latest version nothing waits: the pieces are written again.
+    let r = m.run("admin", set(Value::from("9.0"), YES));
+    assert_eq!(field(&r, "ok"), &Value::Double(1.0), "{r:?}");
+    assert_eq!(m.piece_waits, 2);
+}

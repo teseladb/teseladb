@@ -111,6 +111,13 @@ pub struct Ranges {
     /// The pieces of the column blocks every node reads (025 FR-056) whose measure let them in
     /// (FR-059): those the cores' flushes and compactions write.
     pub column_pieces: teseladb_keys::columns::Pieces,
+    /// Some node that is not removed does not read the ranges' newer state (025 FR-056): the
+    /// sections of their snapshots and the intents in their local key of counts, which 0.2.2
+    /// refuses. False by default, as in a cluster of this binary alone.
+    pub older_range_state: bool,
+    /// Every node reads the range snapshots that carry their exact counts (007 FR-039): range
+    /// format 7. False by default, as in a cluster whose versions were not read yet.
+    pub snapshot_counts: bool,
 }
 
 /// The stored value of cluster parameter `name` in a copy of Group 0.
@@ -187,6 +194,8 @@ impl Ranges {
             local_ids: crate::node_versions::local_ids(sm),
             sized_counts: crate::node_versions::sized_counts(sm),
             column_pieces: crate::node_versions::column_pieces(sm),
+            older_range_state: !crate::node_versions::newer_range_state(sm),
+            snapshot_counts: crate::node_versions::snapshot_counts(sm),
         }
     }
 }

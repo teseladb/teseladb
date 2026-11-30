@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 BREAKS = ("reference-c8", "plan-differs", "coverage-low", "cycle-slow", "lock-third-party", "slow-operator",
           "sim-fail", "sim-short", "slt-failure", "scale", "piece-worse", "fuzz-short", "fuzz-missing",
           "miri-failed", "mutant-undetected", "battery-new-difference", "no-nonvoting", "parser-defect",
-          "traceability")
+          "traceability", "budget-steps", "options-starting", "credit-missing")
 NINE = ("teseladb-sqlparse", "teseladb-sqlplan", "teseladb-columns", "teseladb-sqlfn", "teseladb-sqlexec",
         "teseladb-parquet", "teseladb-objstore", "teseladb-sql", "teseladb-sqlwire")
 BROUGHT = NINE[:6]
@@ -69,8 +69,17 @@ def specs(d, broken):
     write(spec / "contracts/import-scope.md", "Las cuenta el inventario: 3 ficheros, cada uno con su fila.\n"
           "La lista: entran 2 ficheros con 15 líneas\ny quedan fuera 1, cada uno con su motivo.\n")
     cited = [f"t122-{STAMP}-{g}" for g in ("operators", "tpch-sf1", "tpch-sf10", "clickbench")]
-    write(spec / "research.md", "## R27. Campaña final\n\n" + ", ".join(cited + [f"t089-{STAMP}", f"t090-{STAMP}"])
-          + "\n")
+    # The values the sweeps of the fixtures fix (runs()): the budget 400, the shares 100 and the credit 4 MiB.
+    shares = "100 de partida" if broken("options-starting") else "100"
+    write(spec / "contracts/options-metrics.md", "| Parámetro | Valor | Qué es |\n|---|---|---|\n"
+          "| `sqlExchangeCreditBytes` | 4.194.304 | crédito de un receptor |\n"
+          "| `sqlStepBudgetMicros` | 400 | trabajo máximo de un paso |\n"
+          f"| `sqlShares` | {shares} | cuota del SQL |\n")
+    write(spec / "research.md", "## R12. Valores que fija la medida\n\n"
+          "| Parámetro | Valor de partida | Valor fijado |\n|---|---|---|\n"
+          "| `sqlStepBudgetMicros` | 200 | 400 |\n| `sqlShares` | 100 | 100 |\n"
+          "| `sqlExchangeCreditBytes` | 4 MiB | 4 MiB |\n\n"
+          "## R27. Campaña final\n\n" + ", ".join(cited + [f"t089-{STAMP}", f"t090-{STAMP}"]) + "\n")
     rows = "".join(f"| crates/{c} | origen | 1.2.3 (commit `{'a' * 40}`) | Apache-2.0 | 2026-11-29 | cambios |\n"
                    for c in BROUGHT)
     write(d / "specs/docs/origen.md", "| Destino | Origen | Versión | Licencia | Fecha | Cambios |\n" + rows)
@@ -98,6 +107,11 @@ def compat(d, broken):
     write(d / "parser-differential.tsv", parser_rows)
     write_json(d / f"measures/t119-{STAMP}/t119-volume.json",
                {"series": f"t119-{STAMP}", "ratio": 4.5, "four_times": True, "peaks_within_memory": True})
+    steps = {f"b{b}": {"budget_micros": b, "p99_within_budget": True, "p999_within_twice": True}
+             for b in (100, 200, 400, 800)}
+    if broken("budget-steps"):
+        steps["b400"]["p999_within_twice"] = False
+    write_json(d / f"measures/t088-{STAMP}/t088b-{STAMP}.steps.json", steps)
     write_json(d / f"measures/t090-{STAMP}/t090-{STAMP}.json",
                {"labels": {}, "comparisons": [{"label": "node", "keeps_sc015": True}]})
     return ["--compat", str(d / "compat"), "--plans", str(plans), "--slt", str(d / "slt.json"),
@@ -136,6 +150,22 @@ def runs(d, broken):
              ("t129", "T129", ("insert_one p99_ms",) if broken("piece-worse") else ()), ("t131", "T131", ())]
     for prefix, task, worse in links:
         write_json(sql / f"load/{prefix}-{STAMP}.json", load_link(f"{prefix}-{STAMP}", task, worse=worse))
+    # T088's sweeps: b800 moves the p99 of find_id out of the noise, so the budget is 400; s200 makes an indicator
+    # worse, so the shares are 100.
+    for prefix, sweep in (("t088b", {"b100": (), "b200": (), "b400": (), "b800": ("find_id",)}),
+                          ("t088s", {"s50": (), "s100": (), "s200": ("insert_one",)})):
+        link = load_link(f"{prefix}-{STAMP}", "T088", ("control", *sweep))
+        link["comparisons"] = [
+            {"new": label, "base": "control", "rounds": 3, "counts": {}, "total_ops_s": {}, "sql": [],
+             "worse": [{"kind": kind, "field": "p99_ms", "change_pct": 6.0} for kind in worse]}
+            for label, worse in sweep.items()]
+        write_json(sql / f"load/{prefix}-{STAMP}.json", link)
+    # T121's sweep: 4 MiB gives the fastest join.
+    for credit, ms in ((1 << 20, 900.0), (4 << 20, 700.0), (16 << 20, 720.0)):
+        if broken("credit-missing") and credit == 16 << 20:
+            continue
+        sid = f"t121-{STAMP}-credit{credit}"
+        write_json(sql / f"series/{sid}.json", series(sid, [], {"node": {"2": {"sum_median_ms": ms}}}, ("node",)))
     if not broken("no-nonvoting"):
         write_json(sql / f"load/t215-{STAMP}.json", load_link(f"t215-{STAMP}", "T215", ("control", "non-voting")))
     return ["--runs", str(d / "runs")]

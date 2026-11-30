@@ -173,6 +173,16 @@ pub const ARROW_SCHEMA_META_KEY: &str = "ARROW:schema";
 /// [`BasicTypeInfo::id`]: crate::format::schema::types::BasicTypeInfo::id
 pub const PARQUET_FIELD_ID_META_KEY: &str = "PARQUET:field_id";
 
+/// The key of a binary [`Field`]'s metadata that names the format's logical type its column is written with:
+/// [`BSON_LOGICAL_TYPE`] writes the column as `BSON`, so other readers know its values are BSON documents. A
+/// column without it, or with another value, is written without a logical type.
+///
+/// [`Field`]: teseladb_columns::schema::Field
+pub const PARQUET_LOGICAL_TYPE_META_KEY: &str = "PARQUET:logical_type";
+
+/// The value of [`PARQUET_LOGICAL_TYPE_META_KEY`] for a column of BSON documents.
+pub const BSON_LOGICAL_TYPE: &str = "BSON";
+
 /// A [`ProjectionMask`] identifies a set of columns within a potentially nested schema to project
 ///
 /// In particular, a [`ProjectionMask`] can be constructed from a list of leaf column indices

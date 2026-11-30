@@ -48,9 +48,15 @@ pub const KIND_FENCE: u16 = 16;
 /// [`KIND_WRITE_REACHING`], [`KIND_SPLIT_REACHING`] and [`KIND_MERGE_REACHING`], 4 the writes
 /// that number their new documents ([`FORMAT_LOCAL_IDS`]), 5 [`KIND_WRITE_SIZED`],
 /// [`KIND_RESOLVE_INTENTS_SIZED`] and [`KIND_ADJUST_SIZED`], 6 [`KIND_FREEZE`], [`KIND_RELEASE`]
-/// and [`KIND_MERGE_ARCHIVE`]. A node records it in Group 0 (FR-027), and a leader writes a
+/// and [`KIND_MERGE_ARCHIVE`], 7 no command but the snapshots that carry exact counts
+/// ([`FORMAT_SNAPSHOT_COUNTS`]). A node records it in Group 0 (FR-027), and a leader writes a
 /// command of a format only once every node that is not removed records it.
-pub const FORMAT: u8 = 6;
+pub const FORMAT: u8 = 7;
+/// The format from which a node reads the section of a range's snapshot that carries its exact
+/// counts with the intents not resolved yet (007 FR-039): a replica writes it only once every
+/// node that is not removed records this format (`Lsm::set_snapshot_counts`), since a
+/// node of an earlier one refuses a snapshot with bytes past what it knows.
+pub const FORMAT_SNAPSHOT_COUNTS: u8 = 7;
 /// The format of the cold tier's commands (025 FR-056, FR-065): [`KIND_FREEZE`],
 /// [`KIND_RELEASE`], [`KIND_MERGE_ARCHIVE`] and [`KIND_CLEARED_INDEXES`].
 pub const FORMAT_ARCHIVE: u8 = 6;

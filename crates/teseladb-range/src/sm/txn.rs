@@ -65,8 +65,9 @@ impl RangeSm {
         };
         // The change of the intents alone moves no document: its local key goes all the same.
         let counts = counts.or_else(|| {
-            (intents != 0)
-                .then(|| (super::local_key(self.range, super::COUNTS), self.counts.encode()))
+            (intents != 0).then(|| {
+                (super::local_key(self.range, super::COUNTS), self.counts_bytes(&self.counts))
+            })
         });
         if let Some((key, value)) = &counts {
             versions.push(VersionWrite { key, ts: ctx.ts, kind: Kind::Put, value });
