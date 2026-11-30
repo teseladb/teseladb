@@ -123,6 +123,28 @@ fn an_aggregation_without_keys_fails_with_146_only_past_the_limit_of_its_stateme
 }
 
 #[test]
+fn a_group_that_cannot_be_split_is_bounded_by_the_statement_limit_only() {
+    // One group's list is larger than the operator's limit of 64 KiB: a spilled partition merged back cannot split
+    // it, so it may pass that limit, like the one group of an aggregation without keys. Under a statement limit of
+    // 10 MiB the statement ends; under 8 MiB it fails with 146 for the statement's limit, not the operator's.
+    let catalogue = Catalogue::operators();
+    let sql = VARIABLE_STATES[0];
+    let run = |statement_mib: usize| {
+        let env =
+            StatementEnv::new(1_700_000_000_000_000, 42, MemoryAccount::new(statement_mib << 20))
+                .with_operator_memory_limit(64 << 10);
+        catalogue.run_in(sql, None, &env)
+    };
+    let (out, stats) = run(10).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    assert!(stats.io_requests > 0, "the states spill");
+    let (expected, _) = catalogue.run_with(sql, None).expect("a run");
+    assert_eq!(sorted(text_rows(&out)), sorted(text_rows(&expected)));
+    let error = run(8).expect_err("past the statement's limit");
+    assert_eq!(teseladb_sqlexec::error::code_of(&error), Some(146), "{error}");
+    assert!(error.to_string().contains("the statement holds"), "{error}");
+}
+
+#[test]
 fn a_partition_of_an_aggregation_is_given_by_stretches_within_the_budget() {
     let catalogue = Catalogue::operators();
     // One group per event: each of the 16 partitions holds about 190 groups to give.

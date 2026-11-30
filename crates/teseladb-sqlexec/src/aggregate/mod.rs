@@ -787,8 +787,9 @@ impl HashAggregate {
     }
 
     /// Past the operator's limit while merging back, writes the largest of the new partitions to the temporary store,
-    /// to be split again in its turn. A partition of one group cannot be split: then, or past [`MAX_LEVEL`] splits,
-    /// the statement ends with `ExceededMemoryLimit`.
+    /// to be split again in its turn. A part of one group cannot be split: like the one group of an aggregation
+    /// without keys, it may pass the operator's limit and is bounded by the statement's only. Past [`MAX_LEVEL`]
+    /// splits the statement ends with `ExceededMemoryLimit`.
     fn relieve_merge(&mut self, env: &StatementEnv) -> Result<()> {
         self.outside.hold(&env.memory, self.held());
         if let Err(error @ MemoryError::StatementLimit { .. }) = env.memory.check() {
@@ -801,7 +802,10 @@ impl HashAggregate {
         let largest =
             (0..self.fanout).max_by_key(|&part| self.partitions[part].groups.len()).unwrap_or(0);
         let groups = self.partitions[largest].groups.len();
-        if groups <= 1 || self.level >= MAX_LEVEL {
+        if groups <= 1 {
+            return Ok(());
+        }
+        if self.level >= MAX_LEVEL {
             return Err(error::exceeded_memory_limit(format!(
                 "a spilled partition of the aggregation holds {held} bytes merged, over the limit of {} bytes, \
                  with {groups} groups in its largest part after {} splits",
