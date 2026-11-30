@@ -8,11 +8,13 @@ use teseladb_columns::ipc::{StreamItem, StreamReader, schema_of_message};
 use teseladb_columns::schema::{DataType, Field, Schema, SchemaRef};
 use teseladb_http::grpc::{Code, Status};
 use teseladb_sqlwire::flight::messages::{
-    Action, Command, FlightData, FlightDescriptor, FlightInfo, Handshake, Ticket,
+    Action, CancelFlightInfoRequest, CancelStatus, Command, FlightData, FlightDescriptor,
+    FlightInfo, Handshake, Ticket,
 };
 use teseladb_sqlwire::flight::service::{
-    ACTION_CLOSE_PREPARED, ACTION_CREATE_PREPARED, Answer, Batches, FlightEngine, FlightService,
-    InfoValue, MAX_PATTERN, MAX_PREPARED, MAX_PREPARED_BYTES, TableEntry, like,
+    ACTION_CANCEL_FLIGHT_INFO, ACTION_CLOSE_PREPARED, ACTION_CREATE_PREPARED, Answer, Batches,
+    FlightEngine, FlightService, InfoValue, MAX_PATTERN, MAX_PREPARED, MAX_PREPARED_BYTES,
+    TableEntry, like,
 };
 
 fn rows_schema() -> SchemaRef {
@@ -36,6 +38,8 @@ fn rows() -> RecordBatch {
 #[derive(Default)]
 struct Engine {
     ran: Vec<String>,
+    /// The tickets whose statements run, as the node keeps those of its `DoGet` calls.
+    running: Vec<Vec<u8>>,
 }
 
 impl FlightEngine for Engine {
@@ -89,6 +93,12 @@ impl FlightEngine for Engine {
             (1, InfoValue::Text("0.3.0".into())),
             (3, InfoValue::Bool(true)),
         ]
+    }
+
+    fn cancel(&mut self, tickets: &[Vec<u8>]) -> bool {
+        let before = self.running.len();
+        self.running.retain(|t| !tickets.contains(t));
+        self.running.len() < before
     }
 }
 
@@ -376,7 +386,49 @@ fn the_handshake_answers_with_its_payload_and_the_actions_are_listed() {
         messages(service.call("Handshake", &[h.encode()], &mut engine).expect("handshake")),
         [h.encode()]
     );
-    assert_eq!(messages(service.call("ListActions", &[], &mut engine).expect("actions")).len(), 2);
+    assert_eq!(messages(service.call("ListActions", &[], &mut engine).expect("actions")).len(), 3);
+}
+
+/// 025 T229 (FR-076): `CancelFlightInfo` takes the `FlightInfo` itself (not a command in an `Any`), cancels the
+/// statement running for its ticket and answers `CANCELLED`; a flight with nothing running is `NOT_FOUND`.
+#[test]
+fn cancel_flight_info_cancels_the_statement_of_the_flight_s_ticket() {
+    let (mut service, mut engine) = (FlightService::default(), Engine::default());
+    let query = Command::StatementQuery { query: "SELECT n, s FROM t".into() };
+    let info = info_of(&mut service, &mut engine, &query).expect("info");
+    let other =
+        info_of(&mut service, &mut engine, &Command::StatementQuery { query: "SELECT 2".into() })
+            .expect("info");
+    engine.running =
+        vec![other.endpoints[0].ticket.ticket.clone(), info.endpoints[0].ticket.ticket.clone()];
+    let cancel = Action {
+        kind: ACTION_CANCEL_FLIGHT_INFO.into(),
+        body: CancelFlightInfoRequest { info: info.clone() }.encode(),
+    };
+    let answered =
+        messages(service.call("DoAction", &[cancel.encode()], &mut engine).expect("cancelled"));
+    let body = Action::decode_result(&answered[0]).expect("a result");
+    assert_eq!(CancelStatus::decode_result(&body).expect("a status"), CancelStatus::Cancelled);
+    assert_eq!(
+        engine.running,
+        [other.endpoints[0].ticket.ticket.clone()],
+        "only that flight's statement"
+    );
+    // Cancelled once, the flight has nothing running.
+    let again = service.call("DoAction", &[cancel.encode()], &mut engine).err().map(|s| s.code);
+    assert_eq!(again, Some(Code::NotFound));
+    // The request is read as itself: a body that is not one is refused.
+    let wrong = Action { kind: ACTION_CANCEL_FLIGHT_INFO.into(), body: vec![0xFF] };
+    let refused = service.call("DoAction", &[wrong.encode()], &mut engine).err().map(|s| s.code);
+    assert_eq!(refused, Some(Code::InvalidArgument));
+    // A request and its result read back as they were written.
+    let request = CancelFlightInfoRequest { info };
+    assert_eq!(CancelFlightInfoRequest::decode(&request.encode()).expect("request"), request);
+    for status in
+        [CancelStatus::Unspecified, CancelStatus::Cancelling, CancelStatus::NotCancellable]
+    {
+        assert_eq!(CancelStatus::decode_result(&status.encode_result()).expect("status"), status);
+    }
 }
 
 #[test]

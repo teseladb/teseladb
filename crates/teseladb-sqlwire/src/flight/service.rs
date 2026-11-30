@@ -2,7 +2,8 @@
 //! and the messages of a gRPC call and sends what it answers; the statements run in a [`FlightEngine`].
 //!
 //! A query's ticket carries its text, so any node can serve it. Prepared statements are the connection's, by a
-//! handle the service gives. Writes (`CommandStatementUpdate`, `DoPut`) are refused: the SQL of the node only reads.
+//! handle the service gives. `CancelFlightInfo` cancels, through the engine, the statements running for the tickets
+//! of the flight it names. Writes (`CommandStatementUpdate`, `DoPut`) are refused: the SQL of the node only reads.
 
 use std::rc::Rc;
 use teseladb_columns::hash_table::HashMap;
@@ -17,8 +18,8 @@ use teseladb_columns::schema::{DataType, Field, Schema, SchemaRef, UnionFields, 
 use teseladb_http::grpc::{Code, Status};
 
 use super::messages::{
-    Action, Command, FlightData, FlightDescriptor, FlightEndpoint, FlightInfo, Handshake, Ticket,
-    schema_result,
+    Action, CancelFlightInfoRequest, CancelStatus, Command, FlightData, FlightDescriptor,
+    FlightEndpoint, FlightInfo, Handshake, Ticket, schema_result,
 };
 
 /// The rows of a statement, batch by batch.
@@ -62,12 +63,20 @@ pub trait FlightEngine {
     fn tables(&mut self) -> Vec<TableEntry>;
     /// The information the service gives of itself, by the identifiers of Flight SQL.
     fn info(&self) -> Vec<(u32, InfoValue)>;
+    /// Cancels the statements running for `tickets` (the tickets of a flight's endpoints), letting go of their
+    /// cursors; whether one was running. An engine that runs nothing in the background has none to cancel.
+    fn cancel(&mut self, tickets: &[Vec<u8>]) -> bool {
+        let _ = tickets;
+        false
+    }
 }
 
 /// The actions the service takes.
 pub const ACTION_CREATE_PREPARED: &str = "CreatePreparedStatement";
 /// See [`ACTION_CREATE_PREPARED`].
 pub const ACTION_CLOSE_PREPARED: &str = "ClosePreparedStatement";
+/// See [`ACTION_CREATE_PREPARED`]: its body is a `CancelFlightInfoRequest`, not a command in an `Any`.
+pub const ACTION_CANCEL_FLIGHT_INFO: &str = "CancelFlightInfo";
 /// The kinds of tables.
 const TABLE_TYPES: [&str; 2] = ["TABLE", "VIEW"];
 
@@ -244,6 +253,22 @@ fn info_union_fields() -> UnionFields {
     .expect("the union of Flight SQL's information is valid")
 }
 
+/// `CancelFlightInfo` (025 FR-076): the statements running for the tickets of the flight's endpoints are cancelled
+/// and their cursors let go; the result says `CANCELLED`. A flight with no statement running (never fetched, or
+/// already ended) is `NOT_FOUND`, as Flight asks of a query the server does not know.
+fn cancel_flight_info(body: &[u8], engine: &mut dyn FlightEngine) -> Result<Vec<Vec<u8>>, Status> {
+    let request = CancelFlightInfoRequest::decode(body).map_err(decode_error)?;
+    let tickets: Vec<Vec<u8>> =
+        request.info.endpoints.into_iter().map(|endpoint| endpoint.ticket.ticket).collect();
+    if tickets.is_empty() {
+        return Err(Status::new(Code::InvalidArgument, "the flight has no endpoint to cancel"));
+    }
+    if !engine.cancel(&tickets) {
+        return Err(Status::new(Code::NotFound, "no statement of that flight is running"));
+    }
+    Ok(vec![Action::result(&CancelStatus::Cancelled.encode_result())])
+}
+
 impl FlightService {
     /// Answers a call of `method` with its messages.
     pub fn call(
@@ -291,6 +316,10 @@ impl FlightService {
                         "Prepares a statement: its handle and the schema of its rows.",
                     ),
                     (ACTION_CLOSE_PREPARED, "Closes a prepared statement."),
+                    (
+                        ACTION_CANCEL_FLIGHT_INFO,
+                        "Cancels the statement of a flight, letting go of its cursor.",
+                    ),
                 ];
                 let out = types
                     .iter()
@@ -526,6 +555,9 @@ impl FlightService {
         action: &Action,
         engine: &mut dyn FlightEngine,
     ) -> Result<Vec<Vec<u8>>, Status> {
+        if action.kind == ACTION_CANCEL_FLIGHT_INFO {
+            return cancel_flight_info(&action.body, engine);
+        }
         let command = Command::from_any(&action.body).map_err(decode_error)?;
         match (action.kind.as_str(), command) {
             (ACTION_CREATE_PREPARED, Command::CreatePreparedStatementRequest { query }) => {
