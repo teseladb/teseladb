@@ -16,73 +16,56 @@
 // under the License.
 
 use crate::format::errors::{ParquetError, Result};
-use crate::format::file::{FOOTER_SIZE, PARQUET_MAGIC, PARQUET_MAGIC_ENCR_FOOTER};
+use crate::format::file::{FOOTER_SIZE, PARQUET_MAGIC};
 
 /// Parsed Parquet footer tail (last 8 bytes of a Parquet file)
 ///
 /// There are 8 bytes at the end of the Parquet footer with the following layout:
 /// * 4 bytes for the metadata length
-/// * 4 bytes for the magic bytes 'PAR1' or 'PARE' (encrypted footer)
+/// * 4 bytes for the magic bytes 'PAR1'
+///
+/// A footer of the format's modular encryption (`PARE`) is refused as any other magic: an archived object is
+/// encrypted whole (`crate::crypt`), never by the format (025 FR-066, D-204).
 ///
 /// ```text
-/// +-----+------------------+
-/// | len | 'PAR1' or 'PARE' |
-/// +-----+------------------+
+/// +-----+--------+
+/// | len | 'PAR1' |
+/// +-----+--------+
 /// ```
 ///
 /// # Examples
 /// ```
 /// # use teseladb_parquet::format::file::metadata::FooterTail;
-/// // a non encrypted footer with 28 bytes of metadata
+/// // a footer with 28 bytes of metadata
 /// let last_8_bytes: [u8; 8] = [0x1C, 0x00, 0x00, 0x00, b'P', b'A', b'R', b'1'];
 /// let footer_tail = FooterTail::try_from(last_8_bytes).unwrap();
 /// assert_eq!(footer_tail.metadata_length(), 28);
-/// assert_eq!(footer_tail.is_encrypted_footer(), false);
-/// ```
-///
-/// ```
-/// # use teseladb_parquet::format::file::metadata::FooterTail;
-/// // an encrypted footer with 512 bytes of metadata
-/// let last_8_bytes = vec![0x00, 0x02, 0x00, 0x00, b'P', b'A', b'R', b'E'];
-/// let footer_tail = FooterTail::try_from(&last_8_bytes[..]).unwrap();
-/// assert_eq!(footer_tail.metadata_length(), 512);
-/// assert_eq!(footer_tail.is_encrypted_footer(), true);
+/// let encrypted = [0x00, 0x02, 0x00, 0x00, b'P', b'A', b'R', b'E'];
+/// assert!(FooterTail::try_from(&encrypted[..]).is_err());
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FooterTail {
     metadata_length: usize,
-    encrypted_footer: bool,
 }
 
 impl FooterTail {
     /// Try to decode the footer tail from the given 8 bytes
     pub fn try_new(slice: &[u8; FOOTER_SIZE]) -> Result<FooterTail> {
-        let magic = &slice[4..];
-        let encrypted_footer = if magic == PARQUET_MAGIC_ENCR_FOOTER {
-            true
-        } else if magic == PARQUET_MAGIC {
-            false
-        } else {
+        if slice[4..] != PARQUET_MAGIC {
             return Err(general_err!("Invalid Parquet file. Corrupt footer"));
-        };
+        }
         // get the metadata length from the footer
         let metadata_len = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
 
         Ok(FooterTail {
             // u32 won't be larger than usize in most cases
             metadata_length: metadata_len.try_into()?,
-            encrypted_footer,
         })
     }
 
     /// The length of the footer metadata in bytes
     pub fn metadata_length(&self) -> usize {
         self.metadata_length
-    }
-
-    /// Whether the footer metadata is encrypted
-    pub fn is_encrypted_footer(&self) -> bool {
-        self.encrypted_footer
     }
 }
 

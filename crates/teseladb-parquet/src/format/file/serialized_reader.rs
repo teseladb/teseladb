@@ -634,17 +634,6 @@ impl<R: ChunkReader> SerializedPageReader<R> {
         )
     }
 
-    /// Stub No-op implementation when encryption is disabled.
-    pub(crate) fn add_crypto_context(
-        self,
-        _rg_idx: usize,
-        _column_idx: usize,
-        _parquet_meta_data: &ParquetMetaData,
-        _column_chunk_metadata: &ColumnChunkMetaData,
-    ) -> Result<SerializedPageReader<R>> {
-        Ok(self)
-    }
-
     /// Creates a new serialized page with custom options.
     pub fn new_with_properties(
         reader: Rc<R>,

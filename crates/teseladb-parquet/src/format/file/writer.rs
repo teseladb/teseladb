@@ -28,7 +28,6 @@ use std::fmt::Debug;
 use std::io::{BufWriter, IoSlice, Read};
 use std::{io::Write, rc::Rc};
 
-use crate::format::column::page_encryption::PageEncryptor;
 use crate::format::column::writer::{
     ColumnCloseResult, ColumnWriterImpl, get_typed_column_writer_mut,
 };
@@ -581,16 +580,12 @@ impl<'a, W: Write> SerializedRowGroupWriter<'a, W> {
     {
         self.assert_previous_writer_closed()?;
 
-        let encryptor_context = self.get_page_encryptor_context();
-
         Ok(match self.next_column_desc() {
             Some(column) => {
                 let props = self.props.clone();
                 let (buf, on_close) = self.get_on_close();
 
                 let page_writer = SerializedPageWriter::new(buf);
-                let page_writer =
-                    Self::set_page_writer_encryptor(&column, encryptor_context, page_writer)?;
 
                 Some(factory(column, props, Box::new(page_writer), Box::new(on_close))?)
             }
@@ -771,7 +766,6 @@ impl<'a, W: Write> SerializedRowGroupWriter<'a, W> {
         if let Some(page_encoding_stats) = metadata.page_encoding_stats() {
             builder = builder.set_page_encoding_stats(page_encoding_stats.clone())
         }
-        builder = self.set_column_crypto_metadata(builder, &metadata);
         close.metadata = builder.build()?;
 
         if let Some(offsets) = close.offset_index.as_mut() {
@@ -816,28 +810,6 @@ impl<'a, W: Write> SerializedRowGroupWriter<'a, W> {
         Ok(metadata)
     }
 
-    /// No-op implementation of setting the column crypto metadata for a column chunk
-    fn set_column_crypto_metadata(
-        &self,
-        builder: ColumnChunkMetaDataBuilder,
-        _metadata: &ColumnChunkMetaData,
-    ) -> ColumnChunkMetaDataBuilder {
-        builder
-    }
-
-    fn get_page_encryptor_context(&self) -> PageEncryptorContext {
-        PageEncryptorContext {}
-    }
-
-    /// No-op implementation of setting a [`PageEncryptor`] for when encryption is disabled
-    fn set_page_writer_encryptor<'b>(
-        _column: &ColumnDescPtr,
-        _context: PageEncryptorContext,
-        page_writer: SerializedPageWriter<'b, W>,
-    ) -> Result<SerializedPageWriter<'b, W>> {
-        Ok(page_writer)
-    }
-
     #[inline]
     fn assert_previous_writer_closed(&self) -> Result<()> {
         if self.column_index != self.column_chunks.len() {
@@ -847,8 +819,6 @@ impl<'a, W: Write> SerializedRowGroupWriter<'a, W> {
         }
     }
 }
-
-struct PageEncryptorContext {}
 
 /// A wrapper around a [`ColumnWriter`] that invokes a callback on [`Self::close`]
 pub struct SerializedColumnWriter<'a> {
@@ -903,41 +873,14 @@ impl<'a, W: Write> SerializedPageWriter<'a, W> {
     #[inline]
     fn serialize_page_header(&mut self, header: PageHeader) -> Result<usize> {
         let start_pos = self.sink.bytes_written();
-        match self.page_encryptor_and_sink_mut() {
-            Some((page_encryptor, sink)) => {
-                page_encryptor.encrypt_page_header(&header, sink)?;
-            }
-            None => {
-                let mut protocol = ThriftCompactOutputProtocol::new(&mut *self.sink);
-                header.write_thrift(&mut protocol)?;
-            }
-        }
+        let mut protocol = ThriftCompactOutputProtocol::new(&mut *self.sink);
+        header.write_thrift(&mut protocol)?;
         Ok(self.sink.bytes_written() - start_pos)
-    }
-}
-
-// These mirror the signatures of the encryption-enabled versions above, so that the
-// callers do not need a `cfg` of their own.
-#[expect(clippy::needless_pass_by_ref_mut, reason = "mirrors the encryption-enabled signatures")]
-impl<W: Write> SerializedPageWriter<'_, W> {
-    fn page_encryptor_mut(&mut self) -> Option<&mut PageEncryptor> {
-        None
-    }
-
-    fn page_encryptor_and_sink_mut(
-        &mut self,
-    ) -> Option<(&mut PageEncryptor, &mut TrackedWrite<W>)> {
-        None
     }
 }
 
 impl<W: Write> PageWriter for SerializedPageWriter<'_, W> {
     fn write_page(&mut self, page: CompressedPage) -> Result<PageWriteSpec> {
-        let page = match self.page_encryptor_mut() {
-            Some(page_encryptor) => page_encryptor.encrypt_compressed_page(page)?,
-            None => page,
-        };
-
         let page_type = page.page_type();
         let start_pos = self.sink.bytes_written() as u64;
 
@@ -953,12 +896,6 @@ impl<W: Write> PageWriter for SerializedPageWriter<'_, W> {
         spec.offset = start_pos;
         spec.bytes_written = self.sink.bytes_written() as u64 - start_pos;
         spec.num_values = page.num_values();
-
-        if let Some(page_encryptor) = self.page_encryptor_mut()
-            && page.compressed_page().is_data_page()
-        {
-            page_encryptor.increment_page();
-        }
         Ok(spec)
     }
 

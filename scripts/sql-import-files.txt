@@ -259,7 +259,6 @@ brought	crates/teseladb-parquet/src/format/column/chunker/cdc_generated.rs
 brought	crates/teseladb-parquet/src/format/column/chunker/mod.rs
 brought	crates/teseladb-parquet/src/format/column/mod.rs
 brought	crates/teseladb-parquet/src/format/column/page.rs
-brought	crates/teseladb-parquet/src/format/column/page_encryption.rs
 brought	crates/teseladb-parquet/src/format/column/page_store.rs
 brought	crates/teseladb-parquet/src/format/column/reader.rs
 brought	crates/teseladb-parquet/src/format/column/reader/decoder.rs
