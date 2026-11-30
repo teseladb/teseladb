@@ -873,7 +873,8 @@ impl NodeLogic {
         // Built once: the record of this binary, its node and its archive never change while it runs, and a tick that
         // rebuilt it (a key and a BSON document) cost three allocations (025 FR-084).
         if self.versions_record.is_none() {
-            let record = (crate::node_versions::key(*id), crate::node_versions::ours_with(self.archive));
+            let record =
+                (crate::node_versions::key(*id), crate::node_versions::ours_with(self.archive));
             self.versions_record = Some(record);
         }
         let Some((key, value)) = &self.versions_record else { return };
@@ -2785,8 +2786,14 @@ mod tests {
         let known: BTreeSet<NodeId> = [NodeId(2), NodeId(4)].into_iter().collect();
         let none = BTreeSet::new();
         assert!(!silences_changed(std::iter::empty(), &none), "nobody silent, as before");
-        assert!(!silences_changed([NodeId(2), NodeId(4)].into_iter(), &known), "the same peers stay down");
-        assert!(silences_changed([NodeId(2), NodeId(3), NodeId(4)].into_iter(), &known), "one more");
+        assert!(
+            !silences_changed([NodeId(2), NodeId(4)].into_iter(), &known),
+            "the same peers stay down"
+        );
+        assert!(
+            silences_changed([NodeId(2), NodeId(3), NodeId(4)].into_iter(), &known),
+            "one more"
+        );
         assert!(silences_changed([NodeId(2)].into_iter(), &known), "one heard again");
         assert!(silences_changed([NodeId(2), NodeId(5)].into_iter(), &known), "one for another");
         assert!(silences_changed([NodeId(9)].into_iter(), &none), "the first one");
