@@ -103,8 +103,13 @@ pub enum Op {
         /// Where in the file.
         offset: u64,
     },
-    /// Checks that the cluster is empty: its data range and the range's replicas.
-    Prepare,
+    /// Checks that the cluster is empty: its data range and the range's replicas; and that every
+    /// node that is not removed reads the column pieces the backup's files may carry.
+    Prepare {
+        /// Those pieces, as `Pieces::bits` (025 FR-056, FR-058): 0 for a backup without them or
+        /// made before the manifest said so.
+        columns: u8,
+    },
     /// A piece of a restore's file for the replica of range `range` on node `node`.
     Piece {
         /// Range.
@@ -176,6 +181,24 @@ fn body(req: &HttpRequest) -> Result<Document, AdminError> {
         .map_err(|e| AdminError::bad(format!("the body is not an Extended JSON document: {e:?}")))
 }
 
+/// The field of the manifest, and of a restore's `prepare`, with the column pieces the backup's
+/// files may carry (025 FR-056, FR-058), as `Pieces::bits`; absent when none.
+pub const COLUMNS: &str = "columns";
+
+/// The [`COLUMNS`] of a `prepare`'s body: 0 without a body or without the field.
+fn prepare_columns(req: &HttpRequest) -> Result<u8, AdminError> {
+    if req.body.is_empty() {
+        return Ok(0);
+    }
+    let d = body(req)?;
+    match d.get(COLUMNS) {
+        None => Ok(0),
+        v => int(v)
+            .and_then(|n| u8::try_from(n).ok())
+            .ok_or_else(|| AdminError::bad(format!("{COLUMNS}: a number from 0 to 255"))),
+    }
+}
+
 /// The operation of a request under [`BACKUP`] or [`RESTORE`]: `POST /admin/backup?at=`,
 /// `GET /admin/backup/<range>/<file>?at=&offset=`, `POST /admin/restore/prepare`,
 /// `POST /admin/restore/<range>/<node>/<file>?offset=` with `{data}`,
@@ -214,7 +237,7 @@ pub fn parse(req: &HttpRequest) -> Option<Result<Op, AdminError>> {
         return None;
     }
     if rest == "prepare" {
-        return Some(Ok(Op::Prepare));
+        return Some(prepare_columns(req).map(|columns| Op::Prepare { columns }));
     }
     if rest == "finish" {
         return Some(body(req).and_then(|d| {
@@ -355,6 +378,11 @@ pub fn run_op(a: &NodeAdmin, op: Op) -> Answer {
             if let Some(note) = note {
                 manifest.push(ARCHIVE_NOTE, note);
             }
+            // The ranges' files go whole: a restore checks that its nodes read their pieces.
+            let pieces = crate::node_versions::backup_pieces(&settings(a)?).bits();
+            if pieces != 0 {
+                manifest.push(COLUMNS, i32::from(pieces));
+            }
             Ok(manifest)
         }
         Op::Fetch { range, at, file, offset } => {
@@ -372,8 +400,9 @@ pub fn run_op(a: &NodeAdmin, op: Op) -> Answer {
                 other => Err(AdminError::unavailable(format!("unexpected answer {other:?}"))),
             }
         }
-        Op::Prepare => {
+        Op::Prepare { columns } => {
             no_collections(a)?;
+            reads_columns(a, columns)?;
             // A node that has just started may not know its data range yet.
             let until = Instant::now() + crate::admin::CORE_WAIT;
             let mut ranges = data_ranges(a);
@@ -424,6 +453,39 @@ pub fn run_op(a: &NodeAdmin, op: Op) -> Answer {
             })?;
             Ok(Document::new().with("ok", 1.0))
         }
+    }
+}
+
+/// Group 0's settings, as this node's copy holds them.
+fn settings(a: &NodeAdmin) -> Result<std::collections::BTreeMap<Vec<u8>, Vec<u8>>, AdminError> {
+    match a.ask(0, |tx| NodeMsg::Catalog(CatalogReq::Settings, tx)) {
+        Some(CatalogAnswer::Settings(all)) => Ok(all),
+        _ => Err(AdminError::unavailable("Group 0 did not answer")),
+    }
+}
+
+/// `BadValue` unless every node that is not removed reads the column pieces `columns` (as
+/// `Pieces::bits`) of a backup's files (025 FR-056): a restore ingests the files as they are,
+/// and a node of a version before a piece would not read them.
+fn reads_columns(a: &NodeAdmin, columns: u8) -> Result<(), AdminError> {
+    if columns == 0 {
+        return Ok(());
+    }
+    let Some(carried) = teseladb_keys::columns::Pieces::from_bits(columns) else {
+        return Err(AdminError::bad(format!(
+            "the backup's files carry column pieces this node does not know ({columns})"
+        )));
+    };
+    let Some(view) = a.ask(0, NodeMsg::View).filter(|v| v.bootstrapped) else {
+        return Err(AdminError::unavailable("Group 0 did not answer"));
+    };
+    let read = crate::node_versions::pieces_read_by(view.node_states.clone(), &settings(a)?);
+    match read.intersect(carried) == carried {
+        true => Ok(()),
+        false => Err(AdminError::bad(
+            "the backup's files carry column pieces that some node of the cluster does not \
+             read: restore it once every node runs the version that reads them",
+        )),
     }
 }
 
@@ -574,7 +636,12 @@ impl Cli<'_> {
                 files.push(data);
             }
         }
-        let prepared = self.post(&format!("{RESTORE}/prepare"), &Document::new())?;
+        // The column pieces the files may carry, which every node of the cluster must read.
+        let mut prepare = Document::new();
+        if let Some(columns) = manifest.get(COLUMNS) {
+            prepare.push(COLUMNS, columns.clone());
+        }
+        let prepared = self.post(&format!("{RESTORE}/prepare"), &prepare)?;
         let range = int(prepared.get("range")).ok_or("the node named no range")?;
         let nodes: Vec<i64> = match prepared.get("nodes") {
             Some(Value::Array(a)) => a.iter().filter_map(|v| int(Some(v))).collect(),
@@ -764,7 +831,13 @@ mod tests {
         assert_eq!(start, Some(Ok(Op::Start(Some(MARK)))));
         let fetch = op(Method::Get, &format!("/admin/backup/7/2?at={at}&offset=9"), none());
         assert_eq!(fetch, Some(Ok(Op::Fetch { range: GroupId(7), at: MARK, file: 2, offset: 9 })));
-        assert_eq!(op(Method::Post, "/admin/restore/prepare", none()), Some(Ok(Op::Prepare)));
+        let prepare = op(Method::Post, "/admin/restore/prepare", none());
+        assert_eq!(prepare, Some(Ok(Op::Prepare { columns: 0 })));
+        // The column pieces of a backup's manifest (025 FR-056).
+        let prepare = op(Method::Post, "/admin/restore/prepare", none().with(COLUMNS, 15));
+        assert_eq!(prepare, Some(Ok(Op::Prepare { columns: 15 })));
+        let wrong = op(Method::Post, "/admin/restore/prepare", none().with(COLUMNS, 300));
+        assert!(matches!(wrong, Some(Err(_))), "{wrong:?}");
         let finish = op(Method::Post, "/admin/restore/finish", none().with("catalog", bin(&[1])));
         assert_eq!(finish, Some(Ok(Op::Finish { catalog: vec![1] })));
         let piece =
@@ -978,7 +1051,8 @@ mod tests {
                         .with("sizes", Value::Array(sizes))
                         .with("data", bin(&f[from..to]))
                 }
-                Op::Prepare => Document::new()
+                Op::Prepare { columns } => Document::new()
+                    .with("columns", i32::from(columns))
                     .with("range", 5)
                     .with("nodes", Value::Array(vec![Value::Int64(1), Value::Int64(2)])),
                 Op::Piece { node, file, offset, data, .. } => {
@@ -1066,6 +1140,34 @@ mod tests {
         assert_eq!(node.received.borrow().get(&(2, 0)).map(Vec::as_slice), Some(&b"abcd"[..]));
         let pieces = node.log.borrow().iter().filter(|t| t.contains("/5/2/0?offset=")).count();
         assert_eq!(pieces, 2, "{:?}", node.log.borrow());
+    }
+
+    /// The manifest's column pieces (025 FR-056) go with the restore's `prepare`, where the node
+    /// checks that every node reads them before any file moves; a manifest without them sends
+    /// none, as before.
+    #[test]
+    fn a_restore_asks_the_cluster_to_read_the_column_pieces_of_its_files() {
+        let dir = Dir::new("columns");
+        let node = FakeNode::new(vec![b"abcd".to_vec()]);
+        let prepared = RefCell::new(Vec::new());
+        let call = |m: Method, t: &str, b: &[u8]| {
+            if t.ends_with("/prepare") {
+                prepared.borrow_mut().push(
+                    teseladb_rest::media::decode(b, teseladb_rest::media::Format::Relaxed).unwrap(),
+                );
+            }
+            node.call(m, t, b)
+        };
+        let c = cli(&call);
+        let manifest = c.backup(None, &dir.0).unwrap();
+        *node.asked.borrow_mut() = 0;
+        c.restore(&dir.0).unwrap();
+        assert_eq!(prepared.borrow()[0].get(COLUMNS), None);
+        let with = manifest.with(COLUMNS, 15);
+        std::fs::write(dir.0.join(MANIFEST), with.to_bytes().unwrap()).unwrap();
+        *node.asked.borrow_mut() = 0;
+        c.restore(&dir.0).unwrap();
+        assert_eq!(int(prepared.borrow()[1].get(COLUMNS)), Some(15));
     }
 
     #[test]
