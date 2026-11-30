@@ -31,10 +31,10 @@
 use std::ops::ControlFlow;
 
 use teseladb_sqlparse::ast::{
-    ArrayElemTypeDef, BinaryOperator, CastKind, DataType as SqlType, Expr, FunctionArg, FunctionArgExpr,
-    FunctionArguments, GroupByExpr, JoinOperator, ObjectName, ObjectNamePart, OrderByKind, Query,
-    Select, SelectItem, SetExpr, Statement, TableFactor, TableWithJoins, Value as SqlValue,
-    visit_expressions, visit_expressions_mut,
+    ArrayElemTypeDef, BinaryOperator, CastKind, DataType as SqlType, Expr, FunctionArg,
+    FunctionArgExpr, FunctionArguments, GroupByExpr, JoinOperator, ObjectName, ObjectNamePart,
+    OrderByKind, Query, Select, SelectItem, SetExpr, Statement, TableFactor, TableWithJoins,
+    Value as SqlValue, visit_expressions, visit_expressions_mut,
 };
 use teseladb_sqlparse::dialect::Dialect;
 use teseladb_sqlparse::parser::Parser;
@@ -616,20 +616,20 @@ fn array_cast(inner: &Expr, element: &ArrayElemTypeDef, data_type: &SqlType) -> 
     | ArrayElemTypeDef::SquareBracket(element, _)
     | ArrayElemTypeDef::Qualified(element, _)) = element;
     let texts = matches!(
-            element.as_ref(),
-            SqlType::Text
-                | SqlType::TinyText
-                | SqlType::MediumText
-                | SqlType::LongText
-                | SqlType::String(_)
-                | SqlType::Char(_)
-                | SqlType::Character(_)
-                | SqlType::CharVarying(_)
-                | SqlType::CharacterVarying(_)
-                | SqlType::Varchar(_)
-                | SqlType::Nvarchar(_)
-                | SqlType::Custom(..)
-                | SqlType::Regclass
+        element.as_ref(),
+        SqlType::Text
+            | SqlType::TinyText
+            | SqlType::MediumText
+            | SqlType::LongText
+            | SqlType::String(_)
+            | SqlType::Char(_)
+            | SqlType::Character(_)
+            | SqlType::CharVarying(_)
+            | SqlType::CharacterVarying(_)
+            | SqlType::Varchar(_)
+            | SqlType::Nvarchar(_)
+            | SqlType::Custom(..)
+            | SqlType::Regclass
     );
     if let Some(list) = list_literal_of_texts(inner) {
         return if texts { parsed(&list) } else { parsed(&format!("CAST({list} AS {data_type})")) };
@@ -690,8 +690,9 @@ fn names_the_sessions_user(arg: &FunctionArg) -> bool {
         return false;
     };
     matches!(function.args, FunctionArguments::None)
-        && last_part(&function.name)
-            .is_some_and(|name| matches!(name.as_str(), "current_user" | "session_user" | "current_role"))
+        && last_part(&function.name).is_some_and(|name| {
+            matches!(name.as_str(), "current_user" | "session_user" | "current_role")
+        })
 }
 
 /// Whether `name` is written alone or under `information_schema`.
@@ -964,7 +965,8 @@ mod tests {
         assert_eq!(normalized(scalar), written(scalar));
         let outer = "SELECT count(*), (SELECT max(x) FROM t) FROM pg_catalog.pg_policy p";
         assert_eq!(normalized(outer), written(outer));
-        let filtered = "SELECT (SELECT max(v) FILTER (WHERE v > 0) FROM pg_catalog.pg_enum e) FROM a";
+        let filtered =
+            "SELECT (SELECT max(v) FILTER (WHERE v > 0) FROM pg_catalog.pg_enum e) FROM a";
         assert_eq!(normalized(filtered), written(filtered));
         // A right or full join brings the rows of the other table.
         let right = "SELECT (SELECT 1 FROM t WHERE t.k = a.k) FROM pg_catalog.pg_policy p RIGHT JOIN a ON p.k = a.k";

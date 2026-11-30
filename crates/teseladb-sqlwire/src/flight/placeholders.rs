@@ -65,9 +65,8 @@ fn comment_end(b: &[u8], from: usize) -> usize {
 /// `text` when it does not close. A tag does not start with a digit: `$1` is a parameter.
 fn dollar_quote_end(text: &str, i: usize) -> Option<usize> {
     let b = text.as_bytes();
-    let tag = b[i + 1..]
-        .iter()
-        .position(|c| !(c.is_ascii_alphanumeric() || *c == b'_' || *c >= 0x80))?;
+    let tag =
+        b[i + 1..].iter().position(|c| !(c.is_ascii_alphanumeric() || *c == b'_' || *c >= 0x80))?;
     if b.get(i + 1 + tag) != Some(&b'$') || (tag > 0 && b[i + 1].is_ascii_digit()) {
         return None;
     }
@@ -201,7 +200,10 @@ mod tests {
     #[test]
     fn a_dollar_and_digit_inside_a_name_or_a_quote_does_not_number_the_statement() {
         assert_eq!(numbered("SELECT a$1 FROM t WHERE b = ?"), "SELECT a$1 FROM t WHERE b = $1");
-        assert_eq!(numbered("SELECT '$1', $q$ $2 $q$ WHERE b = ?"), "SELECT '$1', $q$ $2 $q$ WHERE b = $1");
+        assert_eq!(
+            numbered("SELECT '$1', $q$ $2 $q$ WHERE b = ?"),
+            "SELECT '$1', $q$ $2 $q$ WHERE b = $1"
+        );
         // A doubled quote inside a quote, and a name ending in E before a quote, are not escape strings.
         assert_eq!(numbered("SELECT 'it''s ?', ?"), "SELECT 'it''s ?', $1");
         assert_eq!(numbered("SELECT name'\\', ?"), "SELECT name'\\', $1");
