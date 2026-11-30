@@ -188,15 +188,48 @@ pub fn answer(req: &HttpRequest, caller: &Caller, b: &dyn AdminBackend) -> HttpR
         }
         Caller::User(name) => UserName::new(name.clone(), EXTERNAL_DB),
     };
-    let role = if req.path == METRICS { METRICS_ROLE } else { COMMANDS_ROLE };
-    let needed = privileges::builtin(&RoleName::new(role, "admin")).unwrap_or_default();
+    let roles = roles_for(&req.path);
+    let needed: Vec<Privilege> = roles
+        .iter()
+        .flat_map(|role| privileges::builtin(&RoleName::new(*role, "admin")).unwrap_or_default())
+        .collect();
     match b.privileges(&user) {
         Ok(has) if authz::holds_all(&has, &needed) => route(req, b),
         Ok(_) => refused(
             403,
-            format!("{user} is not authorized: {} needs the privileges of {role}", req.path),
+            format!(
+                "{user} is not authorized: {} needs the privileges of {}",
+                req.path,
+                roles.join(" and ")
+            ),
         ),
         Err(e) => json(Err(e)),
+    }
+}
+
+/// The built-in role whose privileges a backup asks for besides `clusterAdmin`'s (025 lane R47):
+/// it reads every document of the cluster, which `clusterAdmin` alone may not.
+pub const BACKUP_ROLE: &str = "backup";
+/// The built-in role whose privileges a restore asks for besides `clusterAdmin`'s (025 lane R47):
+/// it writes every document and replaces the users and roles (007 FR-037), which `clusterAdmin`
+/// alone may not.
+pub const RESTORE_ROLE: &str = "restore";
+
+/// The built-in roles whose privileges a route of the port asks for: `clusterMonitor`'s for
+/// `/metrics`, `clusterAdmin`'s for the others, and with them `backup`'s for the routes of a
+/// backup and `restore`'s for those of a restore, as the reference tools ask a user of the
+/// reference server.
+fn roles_for(path: &str) -> Vec<&'static str> {
+    let under =
+        |root: &str| path == root || path.strip_prefix(root).is_some_and(|r| r.starts_with('/'));
+    if path == METRICS {
+        vec![METRICS_ROLE]
+    } else if under(crate::backup::BACKUP) {
+        vec![COMMANDS_ROLE, BACKUP_ROLE]
+    } else if under(crate::backup::RESTORE) {
+        vec![COMMANDS_ROLE, RESTORE_ROLE]
+    } else {
+        vec![COMMANDS_ROLE]
     }
 }
 
@@ -2408,6 +2441,17 @@ mod tests {
         fn privileges(&self, user: &UserName) -> Result<Vec<Privilege>, AdminError> {
             match user.user.as_str() {
                 "CN=broken" => Err(AdminError::unavailable("Group 0 did not answer")),
+                "CN=operator" | "CN=backups" | "CN=restores" => {
+                    let extra = match user.user.as_str() {
+                        "CN=backups" => Some(BACKUP_ROLE),
+                        "CN=restores" => Some(RESTORE_ROLE),
+                        _ => None,
+                    };
+                    let roles = std::iter::once(COMMANDS_ROLE).chain(extra);
+                    Ok(roles
+                        .flat_map(|r| privileges::builtin(&RoleName::new(r, "admin")).unwrap())
+                        .collect())
+                }
                 "CN=monitor" => {
                     Ok(privileges::builtin(&RoleName::new(METRICS_ROLE, "admin")).unwrap())
                 }
@@ -2642,6 +2686,48 @@ mod tests {
             ))
         );
         assert_eq!(b.calls.lock().unwrap().len(), 3, "only the allowed requests ran");
+    }
+
+    /// 025 lane R47: a backup reads every document and a restore writes them and replaces the
+    /// users and roles; `clusterAdmin` alone reaches neither, as on the reference server, where
+    /// the reference tools need the `backup` and `restore` roles.
+    #[test]
+    fn a_backup_needs_the_backup_role_and_a_restore_the_restore_role_besides_cluster_admin() {
+        let b = Fake::default();
+        let user = |n: &str| Caller::User(n.to_owned());
+        let post = |c: &Caller, t: &str| answer(&req(Method::Post, t, ""), c, &b).status;
+        let backup = "/admin/backup";
+        let fetch = "/admin/backup/7/0?at=1.1";
+        let restore = "/admin/restore/prepare";
+        let finish = "/admin/restore/finish";
+        let get = |c: &Caller, t: &str| answer(&req(Method::Get, t, ""), c, &b).status;
+        // clusterAdmin alone: every other route, no backup or restore.
+        assert_eq!(get(&user("CN=operator"), NODES), 200);
+        for t in [backup, restore, finish] {
+            assert_eq!(post(&user("CN=operator"), t), 403, "{t}");
+        }
+        assert_eq!(get(&user("CN=operator"), fetch), 403);
+        // With backup: backups only.
+        assert_ne!(post(&user("CN=backups"), backup), 403);
+        assert_ne!(get(&user("CN=backups"), fetch), 403);
+        assert_eq!(post(&user("CN=backups"), restore), 403);
+        // With restore: restores only.
+        assert_ne!(post(&user("CN=restores"), restore), 403);
+        assert_ne!(post(&user("CN=restores"), finish), 403);
+        assert_eq!(post(&user("CN=restores"), backup), 403);
+        // root holds both; a path that only starts like them is not theirs.
+        assert_ne!(post(&user("CN=admin"), backup), 403);
+        assert_ne!(post(&user("CN=admin"), restore), 403);
+        assert_eq!(roles_for("/admin/backups"), vec![COMMANDS_ROLE]);
+        assert_eq!(roles_for("/admin/restore"), vec![COMMANDS_ROLE, RESTORE_ROLE]);
+        let r = answer(&req(Method::Post, backup, ""), &user("CN=operator"), &b);
+        let d = media::decode(&r.body, Format::Relaxed).unwrap();
+        assert_eq!(
+            d.get("error"),
+            Some(&Value::String(
+                "$external.CN=operator is not authorized: /admin/backup needs the privileges of clusterAdmin and backup".into()
+            ))
+        );
     }
 
     #[test]
