@@ -223,6 +223,17 @@ pub const ADVICE_CORRUPT_NAMESPACE: &str = "A corrupt namespace has been detecte
 /// The middle part of the text whose hex MD5 digest SCRAM-SHA-1 derives from: `user:<this>:password`.
 pub const SCRAM_SHA1_DIGEST_MIDDLE: &str = "mongo";
 
+/// The name of the protocol the BI port speaks (025 contracts/bi-wire.md): the tools read it at the start of what
+/// `version()` answers.
+pub const SQL_WIRE_PROTOCOL: &str = "PostgreSQL";
+
+/// The database the BI tools connect to when they name none, which the port accepts as the session's default.
+pub const SQL_WIRE_DEFAULT_DATABASE: &str = "postgres";
+
+/// The SQL function that casts a value to a type written as text, called with the value and the name of the type
+/// (`'Int64'`).
+pub const SQL_FN_CAST_TO_TYPE: &str = "arrow_cast";
+
 /// Every constant with its name, for [`expand`].
 pub const ALL: &[(&str, &str)] = &[
     ("ROUTER", ROUTER),
@@ -294,6 +305,9 @@ pub const ALL: &[(&str, &str)] = &[
     ("DOC_FCV_RELEASE_NOTES", DOC_FCV_RELEASE_NOTES),
     ("ADVICE_CORRUPT_NAMESPACE", ADVICE_CORRUPT_NAMESPACE),
     ("SCRAM_SHA1_DIGEST_MIDDLE", SCRAM_SHA1_DIGEST_MIDDLE),
+    ("SQL_WIRE_PROTOCOL", SQL_WIRE_PROTOCOL),
+    ("SQL_WIRE_DEFAULT_DATABASE", SQL_WIRE_DEFAULT_DATABASE),
+    ("SQL_FN_CAST_TO_TYPE", SQL_FN_CAST_TO_TYPE),
 ];
 
 /// A mark `${name:X}` whose `X` is not a constant of this crate.
