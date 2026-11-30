@@ -217,8 +217,11 @@ fn a_restored_catalog_keeps_its_records() {
     apply(&mut sm, 2, create(ns("db", "c"), 1, None));
     let id = id_of(&sm, &ns("db", "c"));
     apply(&mut sm, 3, set(id, 0, Some(record(SqlSchemaSource::Declared, "a"))));
-    let security =
-        RestoredSecurity { tenants: (*sm.tenants).clone(), security: sm.security.clone() };
+    let security = RestoredSecurity {
+        tenants: (*sm.tenants).clone(),
+        security: sm.security.clone(),
+        archive_keys: sm.archive_keys.shared_only(),
+    };
     let mut e = teseladb_types::Encoder::new();
     encode_restore(&mut e, &sm.catalog, &sm.indexes, Some(&security));
     let bytes = e.finish();

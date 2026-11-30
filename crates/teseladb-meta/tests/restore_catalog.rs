@@ -158,6 +158,7 @@ fn secured_restore_of(sm: &Group0Sm) -> Group0Command {
         security: Some(Box::new(RestoredSecurity {
             tenants: (*sm.tenants).clone(),
             security: sm.security.clone(),
+            archive_keys: sm.archive_keys.shared_only(),
         })),
     }
 }

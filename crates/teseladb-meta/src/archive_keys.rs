@@ -84,6 +84,20 @@ impl ArchiveKeys {
         Ok(())
     }
 
+    /// The keys as a backup carries them (decision of 30-11-2026): only their shared form, which a
+    /// cluster with the same PKI opens; the nodes' own wrappings, which only those nodes' master
+    /// keys open, are left out, and so is a key without a shared form.
+    #[must_use]
+    pub fn shared_only(&self) -> ArchiveKeys {
+        let keys = self
+            .keys
+            .iter()
+            .filter(|(_, k)| !k.shared.is_empty())
+            .map(|(id, k)| (*id, ArchiveKey { shared: k.shared.clone(), nodes: BTreeMap::new() }))
+            .collect();
+        ArchiveKeys { current: self.current, keys }
+    }
+
     /// Whether the cluster has no archive key.
     #[must_use]
     pub fn is_empty(&self) -> bool {
