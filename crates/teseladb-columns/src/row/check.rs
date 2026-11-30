@@ -116,12 +116,17 @@ fn stateless_len(data_type: &DataType, options: SortOptions, row: &[u8]) -> Opti
         // Validity and the value.
         DataType::Boolean => 2,
         DataType::FixedSizeBinary(size) => 1 + usize::try_from(*size).ok()?,
-        DataType::Binary
-        | DataType::LargeBinary
-        | DataType::BinaryView
-        | DataType::Utf8
-        | DataType::LargeUtf8
-        | DataType::Utf8View => variable_item(row, options)?.0,
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
+            variable_item(row, options)?.0
+        }
+        // The decoder of a text refuses one that is not UTF-8 by stopping the process: it is refused here first.
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
+            let (len, held) = variable_item(row, options)?;
+            if let Some(held) = held {
+                std::str::from_utf8(&held).ok()?;
+            }
+            len
+        }
         other => 1 + other.primitive_width()?,
     };
     (row.len() >= len).then_some(len)
@@ -241,6 +246,29 @@ mod tests {
         row.extend_from_slice(&[1, 1]);
         assert!(converter.check_row(&row).is_err());
         assert!(converter.check_row(&[]).is_err());
+    }
+
+    #[test]
+    fn a_text_whose_bytes_are_not_utf8_is_refused_in_either_order() {
+        for descending in [false, true] {
+            let options = SortOptions { descending, nulls_first: descending };
+            let bytes =
+                RowConverter::new(vec![SortField::new_with_options(DataType::Binary, options)])
+                    .expect("a converter");
+            let rows = rows_of(
+                &bytes,
+                &[Rc::new(crate::array::BinaryArray::from_iter_values([
+                    &[0xC3_u8][..],
+                    &[b'a'; 40][..],
+                ]))],
+            );
+            for data_type in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
+                let text = RowConverter::new(vec![SortField::new_with_options(data_type, options)])
+                    .expect("a converter");
+                assert!(text.check_row(&rows[0]).is_err(), "{rows:?}");
+                text.check_row(&rows[1]).expect("bytes that are UTF-8");
+            }
+        }
     }
 
     fn texts_list() -> ArrayRef {
