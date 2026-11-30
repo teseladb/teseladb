@@ -6,6 +6,8 @@ pub mod bi;
 pub mod cursor;
 pub mod driver;
 pub mod flight;
+mod flight_auth;
+mod flight_engine;
 pub mod flight_info;
 pub mod group;
 pub mod horizon;

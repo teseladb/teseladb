@@ -33,22 +33,17 @@ use teseladb::engine::core::iostream::DataSink;
 use teseladb::engine::core::reactor::internal_misc::run_in_background;
 use teseladb::engine::core::timer::{Clock, SteadyClockType, SteadyTimePoint};
 use teseladb::engine::net::api::ConnectedSocketInputStreamConfig;
-use teseladb_auth::audit_param::Transport;
-use teseladb_bson::{Document, Value};
-use teseladb_columns::array::RecordBatch;
-use teseladb_columns::schema::{Schema, SchemaRef};
 use teseladb_http::grpc::{self, Code, Status};
 use teseladb_http::http1::Request;
 use teseladb_http::http2::Protocol;
 use teseladb_http::server::{Conn, Incoming, Settings};
-use teseladb_rest::api::Executor;
-use teseladb_sqlwire::flight::service::{
-    Answer, Batches, FlightEngine, FlightService, FlightStream, InfoValue, TableEntry,
-};
+use teseladb_sqlwire::flight::service::{Answer, FlightService, FlightStream};
 
-use super::ports::{
-    self, ArrowRows, Cursor, Failure, NO_DATABASE, Started, describe_text, is_query,
+use super::flight_auth::{
+    Fetching, Signer, count_connection, counts_as_failed, may_cancel, presents_credential, refused,
 };
+use super::flight_engine::NodeFlight;
+use super::ports::NO_DATABASE;
 use crate::backend::{NodeHandle, ServerBackend};
 use crate::client_listener::NodeState;
 use crate::http_listener::Caller;
@@ -532,15 +527,6 @@ fn call(ctx: Rc<Ctx>, id: u32, request: Request, cancel: Arc<AtomicBool>) -> Fut
     })
 }
 
-/// The status of a refused credential of the HTTP port.
-fn refused(status: u16) -> Status {
-    match status {
-        401 => Status::new(Code::Unauthenticated, "the call carries no credential the node takes"),
-        403 => Status::new(Code::PermissionDenied, "the credential may not use this port"),
-        _ => Status::new(Code::Unavailable, "the node cannot sign the call in now"),
-    }
-}
-
 /// Stops each `DoGet` of the connection whose ticket is among `tickets` (`CancelFlightInfo`): its stream ends with
 /// `CANCELLED` at its next message and its cursor is killed.
 fn cancel_tickets(ctx: &Ctx, tickets: &[Vec<u8>], caller: &Signer) {
@@ -552,22 +538,6 @@ fn cancel_tickets(ctx: &Ctx, tickets: &[Vec<u8>], caller: &Signer) {
             cancel.store(true, Ordering::Relaxed);
         }
     }
-}
-
-/// Who signed a call in: its tenant and user, `None` on a node without credentials.
-type Signer = Option<(u32, teseladb_auth::users::UserName)>;
-
-/// A `DoGet` streaming: its ticket and who signed it in.
-type Fetching = (Vec<u8>, Signer);
-
-/// Whether a `CancelFlightInfo` of `caller` naming `tickets` stops the `DoGet` `streaming`. Only the connection's own
-/// `DoGet` calls are looked at (the tickets are kept per connection), and among them only those signed in by the same
-/// user of the same tenant: a ticket carries its statement's text, which anyone could guess, and the calls of one
-/// connection may carry the credentials of different users, so the ticket alone does not let one stop another's
-/// statement.
-fn may_cancel(fetching: &Fetching, tickets: &[Vec<u8>], caller: &Signer) -> bool {
-    let (ticket, owner) = fetching;
-    tickets.contains(ticket) && owner == caller
 }
 
 /// The ticket a `DoGet` call carries, kept while it streams so that `CancelFlightInfo` finds it.
@@ -622,17 +592,12 @@ fn answer(ctx: &Ctx, id: u32, request: &Request) -> Answered {
         Ok(Some(key)) => touch_later(&mut exec, key),
         Ok(None) => {}
     }
-    if let Err(status) = count_connection(ctx, &mut exec) {
+    if let Err(status) = count_connection(&ctx.counted, &ctx.node.handle, &mut exec) {
         return Answered::Failed(status);
     }
     let db = teseladb_rest::api::header(request, DATABASE_HEADER).unwrap_or(NO_DATABASE).to_owned();
     let signer = exec.signed_in();
-    let mut engine = NodeFlight {
-        exec: Rc::new(RefCell::new(exec)),
-        db,
-        max_time_ms: call.timeout_ms,
-        kept: None,
-    };
+    let mut engine = NodeFlight::new(exec, db, call.timeout_ms);
     let answered = ctx.service.borrow_mut().call(&call.method, &call.messages, &mut engine);
     match answered {
         Ok(Answer::Messages(m)) => Answered::Messages(m),
@@ -652,363 +617,9 @@ fn answer(ctx: &Ctx, id: u32, request: &Request) -> Answered {
     }
 }
 
-/// Whether a call signed in to `tenant` must count the connection among that tenant's: the default tenant counts
-/// nothing, and a tenant the connection already counts for is not counted twice.
-fn needs_count(counted: &BTreeSet<u32>, tenant: u32) -> bool {
-    tenant != 0 && !counted.contains(&tenant)
-}
-
-/// Whether the call presents a credential: an `authorization` field or a client certificate.
-fn presents_credential(request: &Request, who: &Credential) -> bool {
-    teseladb_rest::api::header(request, "authorization").is_some() || who.x509_user.is_some()
-}
-
-/// Whether a refused sign-in counts as a failed attempt of its address: a credential that was presented and did
-/// not verify (`401`). A call with no credential at all guesses nothing and is not counted.
-fn counts_as_failed(status: u16, presented: bool) -> bool {
-    status == 401 && presented
-}
-
-/// Counts the connection among the connections of the tenant of each call's own credential, once per tenant
-/// (FR-079): a connection whose calls carry credentials of several tenants counts in each of them, so a second
-/// tenant's credential cannot ride a connection the first one paid for.
-fn count_connection(ctx: &Ctx, exec: &mut NodeExecutor) -> Result<(), Status> {
-    let Some((tenant, name)) = exec.signed_in() else { return Ok(()) };
-    if !needs_count(&ctx.counted.borrow(), tenant) {
-        return Ok(());
-    }
-    let limits = exec.tenant_state(tenant).map(|s| s.limits).unwrap_or_default();
-    if crate::tenant_limits::is_service_user(&limits, &name) {
-        return Ok(());
-    }
-    if !ctx.node.handle.routes.limiter().connect(
-        tenant,
-        limits.max_connections,
-        crate::clock::wall_ms(),
-    ) {
-        return Err(Status::new(Code::ResourceExhausted, "too many connections for the tenant"));
-    }
-    ctx.counted.borrow_mut().insert(tenant);
-    Ok(())
-}
-
-fn status_of(f: &Failure) -> Status {
-    Status::new(f.grpc(), f.message.clone())
-}
-
-fn internal(e: impl std::fmt::Display) -> Status {
-    Status::new(Code::Internal, e.to_string())
-}
-
-/// The node as the service of one call sees it.
-struct NodeFlight {
-    exec: Rc<RefCell<NodeExecutor>>,
-    /// The database of the names without one (the call's `database` metadata).
-    db: String,
-    /// The call's `grpc-timeout`, the statements' `maxTimeMS`.
-    max_time_ms: Option<u64>,
-    /// A statement that ran to be described, kept for its run in the same call.
-    kept: Option<(String, Started)>,
-}
-
-impl NodeFlight {
-    /// Runs `text` with the values of its parameters and its cursor asked for as Arrow (FR-076): the statement's
-    /// batches come with its types.
-    fn start(&mut self, text: &str, parameters: Vec<Value>) -> Result<Started, Failure> {
-        let first = Some(ports::ARROW_FIRST_BATCH);
-        let mut command = ports::arrow_command(text, parameters, first, None);
-        if let Some(ms) = self.max_time_ms {
-            command.push("maxTimeMS", i64::try_from(ms).unwrap_or(i64::MAX));
-        }
-        let mut exec = self.exec.borrow_mut();
-        let started = ports::start(&mut *exec, &self.db, command)?;
-        Ok(Started { cursor: started.cursor.with_batch(ports::ARROW_NEXT_BATCH), ..started })
-    }
-
-    fn run_admin(&mut self, db: &str, command: Document) -> Document {
-        self.exec.borrow_mut().run(db, command)
-    }
-
-    /// The schema of the result of `text`, which takes `parameters`, from the message its cursor gives first,
-    /// without reading a table when it is a query: its parameters are NULL there, as the BI port describes one. A
-    /// statement that is not a query and takes parameters cannot run without them: its rows are described when it
-    /// runs.
-    fn schema_of(&mut self, text: &str, parameters: usize) -> Result<SchemaRef, Failure> {
-        let unreadable = |e: teseladb_columns::error::ArrowError| Failure {
-            code: teseladb_wire::error::INTERNAL_ERROR.code,
-            message: e.to_string(),
-            sql_state: None,
-            labels: Vec::new(),
-        };
-        if is_query(text)
-            && let Ok(mut started) = self.start(&describe_text(text), vec![Value::Null; parameters])
-        {
-            let schema = ports::arrow_schema_of(&started.cursor);
-            started.cursor.close(&mut *self.exec.borrow_mut());
-            return schema.map_err(unreadable);
-        }
-        if parameters > 0 {
-            return Ok(Rc::new(Schema::empty()));
-        }
-        let started = self.start(text, Vec::new())?;
-        let schema = ports::arrow_schema_of(&started.cursor);
-        self.drop_kept();
-        self.kept = Some((text.to_owned(), started));
-        schema.map_err(unreadable)
-    }
-
-    fn drop_kept(&mut self) {
-        if let Some((_, mut started)) = self.kept.take()
-            && let Ok(mut exec) = self.exec.try_borrow_mut()
-        {
-            started.cursor.close(&mut *exec);
-        }
-    }
-
-    /// The columns of table `name` of database `db`, from a statement of no rows on it; none when it cannot be
-    /// described.
-    fn table_columns(&mut self, db: &str, name: &str) -> SchemaRef {
-        let text = format!("SELECT * FROM {}.{}", quoted(db), quoted(name));
-        match self.start(&describe_text(&text), Vec::new()) {
-            Ok(mut started) => {
-                let schema = ports::arrow_schema_of(&started.cursor);
-                started.cursor.close(&mut *self.exec.borrow_mut());
-                schema.unwrap_or_else(|_| Rc::new(Schema::empty()))
-            }
-            Err(_) => Rc::new(Schema::empty()),
-        }
-    }
-
-    /// The names of the first batch of a listing command's reply.
-    fn listed(reply: &Document) -> Vec<Document> {
-        let batch = match reply.get("cursor").and_then(Value::as_document) {
-            Some(c) => c.get("firstBatch"),
-            None => reply.get("databases"),
-        };
-        match batch {
-            Some(Value::Array(items)) => {
-                items.iter().filter_map(Value::as_document).cloned().collect()
-            }
-            _ => Vec::new(),
-        }
-    }
-}
-
-impl Drop for NodeFlight {
-    fn drop(&mut self) {
-        self.drop_kept();
-    }
-}
-
-fn text_of(d: &Document, key: &str) -> String {
-    match d.get(key) {
-        Some(Value::String(s)) => s.clone(),
-        _ => String::new(),
-    }
-}
-
-/// `name` quoted as an identifier.
-fn quoted(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
-}
-
-impl FlightEngine for NodeFlight {
-    fn describe(&mut self, sql: &str) -> Result<SchemaRef, Status> {
-        let parameters = self.parameters(sql)?;
-        self.schema_of(sql, parameters).map_err(|f| status_of(&f))
-    }
-
-    fn parameters(&self, sql: &str) -> Result<usize, Status> {
-        // The count is the highest `$n` of the client's text: checked before anything of its size is made.
-        let count = ports::parameter_count(sql);
-        teseladb_sqlwire::connection::check_parameters(count)
-            .map_err(|e| Status::new(Code::InvalidArgument, e.message))?;
-        Ok(count)
-    }
-
-    fn run(
-        &mut self,
-        sql: &str,
-        parameters: &[teseladb_sqlwire::types::Value],
-    ) -> Result<(SchemaRef, Batches), Status> {
-        let values = || parameters.iter().map(ports::bson_param).collect::<Vec<_>>();
-        let ran = match self.kept.take() {
-            Some((text, started)) if text == sql && parameters.is_empty() => Ok(started),
-            Some((_, mut started)) => {
-                started.cursor.close(&mut *self.exec.borrow_mut());
-                self.start(sql, values())
-            }
-            None => self.start(sql, values()),
-        };
-        // Each statement goes to the audit log with the port's transport (FR-078).
-        let failed = ran.as_ref().err().map(Failure::sqlstate);
-        let db = self.db.clone();
-        self.exec.borrow_mut().audit_statement(Transport::Flight, &db, sql, failed);
-        let mut started = ran.map_err(|f| status_of(&f))?;
-        // The stream's schema is the one the statement's cursor gives first, the schema of its batches.
-        let schema = match ports::arrow_schema_of(&started.cursor) {
-            Ok(schema) => schema,
-            Err(e) => {
-                started.cursor.close(&mut *self.exec.borrow_mut());
-                return Err(internal(e));
-            }
-        };
-        let batches: Batches = Box::new(BatchIter {
-            exec: self.exec.clone(),
-            rows: ArrowRows::default(),
-            cursor: started.cursor,
-            ready: std::collections::VecDeque::new(),
-            done: false,
-        });
-        Ok((schema, batches))
-    }
-
-    fn catalog(&self) -> String {
-        CATALOG.to_owned()
-    }
-
-    fn schemas(&mut self) -> Vec<String> {
-        let list = Document::new()
-            .with("listDatabases", 1)
-            .with("nameOnly", true)
-            .with("authorizedDatabases", true);
-        let reply = self.run_admin(NO_DATABASE, list);
-        NodeFlight::listed(&reply)
-            .iter()
-            .map(|d| text_of(d, "name"))
-            .filter(|n| !n.is_empty() && n != "local" && n != "config")
-            .collect()
-    }
-
-    fn tables(
-        &mut self,
-        schema: &dyn Fn(&str) -> bool,
-        table: &dyn Fn(&TableEntry) -> bool,
-        columns: bool,
-    ) -> Vec<TableEntry> {
-        let mut out = Vec::new();
-        // Only the databases and tables the command keeps are listed and, when it asks, described: describing a
-        // table plans a statement on it (and may sample its documents).
-        for db in self.schemas().into_iter().filter(|db| schema(db.as_str())) {
-            let list =
-                Document::new().with("listCollections", 1).with("authorizedCollections", true);
-            let reply = self.run_admin(&db, list);
-            for listed in NodeFlight::listed(&reply) {
-                let name = text_of(&listed, "name");
-                if name.is_empty() || name.starts_with("system.") {
-                    continue;
-                }
-                let kind = if text_of(&listed, "type") == "view" { "VIEW" } else { "TABLE" };
-                let mut entry = TableEntry {
-                    schema: db.clone(),
-                    name,
-                    kind: kind.to_owned(),
-                    columns: Rc::new(Schema::empty()),
-                };
-                if !table(&entry) {
-                    continue;
-                }
-                if columns {
-                    entry.columns = self.table_columns(&db, &entry.name);
-                }
-                out.push(entry);
-            }
-        }
-        out
-    }
-
-    fn info(&self) -> Vec<(u32, InfoValue)> {
-        super::flight_info::server_info()
-    }
-}
-
-/// The batches of a statement as it made them (FR-076): read from the Arrow messages of its cursor, the first batch
-/// of its cursor and then each `getMore`'s, which make the statement's next batches as the call reads them.
-struct BatchIter {
-    exec: Rc<RefCell<NodeExecutor>>,
-    rows: ArrowRows,
-    cursor: Cursor,
-    /// Batches read and not given yet.
-    ready: std::collections::VecDeque<RecordBatch>,
-    done: bool,
-}
-
-impl Iterator for BatchIter {
-    type Item = Result<RecordBatch, Status>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if let Some(batch) = self.ready.pop_front() {
-                return Some(Ok(batch));
-            }
-            if self.done {
-                return None;
-            }
-            let documents = {
-                let mut exec = self.exec.borrow_mut();
-                self.cursor.next_batch(&mut *exec)
-            };
-            match documents {
-                Err(f) => {
-                    self.done = true;
-                    return Some(Err(status_of(&f)));
-                }
-                Ok(documents) if documents.is_empty() => self.done = !self.cursor.is_open(),
-                Ok(documents) => match self.rows.read(&documents) {
-                    Ok(batches) => self.ready.extend(batches),
-                    Err(e) => {
-                        self.done = true;
-                        return Some(Err(internal(e)));
-                    }
-                },
-            }
-        }
-    }
-}
-
-impl Drop for BatchIter {
-    fn drop(&mut self) {
-        if let Ok(mut exec) = self.exec.try_borrow_mut() {
-            self.cursor.close(&mut *exec);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn each_tenant_whose_credential_a_call_carries_counts_the_connection_once() {
-        let mut counted = BTreeSet::new();
-        assert!(needs_count(&counted, 7), "the first call of tenant 7 counts");
-        counted.insert(7);
-        assert!(!needs_count(&counted, 7), "its next calls do not count again");
-        assert!(
-            needs_count(&counted, 9),
-            "a call of another tenant on the same connection counts in it"
-        );
-        assert!(!needs_count(&counted, 0), "the default tenant counts nothing");
-    }
-
-    #[test]
-    fn only_a_presented_credential_that_does_not_verify_counts_as_a_failed_attempt() {
-        assert!(counts_as_failed(401, true));
-        assert!(!counts_as_failed(401, false), "no credential guesses nothing");
-        assert!(
-            !counts_as_failed(503, true),
-            "the node could not sign it in: no guess was refused"
-        );
-        let mut r = Request::new("POST", "/arrow.flight.protocol.FlightService/DoGet");
-        let nobody = Credential::default();
-        assert!(!presents_credential(&r, &nobody));
-        r.headers.push(("Authorization".to_owned(), "Bearer tdb_x".to_owned()));
-        assert!(presents_credential(&r, &nobody));
-        let certified =
-            Credential { x509_user: Some("CN=ana".to_owned()), ..Credential::default() };
-        assert!(presents_credential(&Request::new("POST", "/"), &certified));
-    }
-
     /// 025 T187 (the contract of HTTP and Flight): a message of a call takes what a body of the HTTP port takes, not
     /// only the 4 MiB of gRPC by default.
     #[test]
@@ -1025,34 +636,6 @@ mod tests {
         let refused =
             grpc::call_of(&request, grpc::DEFAULT_MAX_INCOMING).expect_err("the old limit");
         assert_eq!(refused.code, Code::ResourceExhausted);
-    }
-
-    /// A ticket carries its statement's text, which anyone could guess: `CancelFlightInfo` stops a `DoGet` of its
-    /// connection only when the same user of the same tenant signed both in, never another user's or another
-    /// tenant's of the same name, and never a `DoGet` of another ticket.
-    #[test]
-    fn cancel_flight_info_stops_only_the_callers_own_do_get() {
-        use teseladb_auth::users::UserName;
-        let user = |tenant: u32, name: &str| Some((tenant, UserName::new(name, "admin")));
-        let ticket = b"SELECT * FROM orders".to_vec();
-        let running = (ticket.clone(), user(7, "ana"));
-        let named = [ticket.clone()];
-        assert!(may_cancel(&running, &named, &user(7, "ana")), "the same user stops it");
-        assert!(!may_cancel(&running, &named, &user(7, "eva")), "another user does not");
-        assert!(
-            !may_cancel(&running, &named, &user(9, "ana")),
-            "nor the same name in another tenant"
-        );
-        assert!(!may_cancel(&running, &named, &None), "nor a call with no credential");
-        assert!(
-            !may_cancel(&running, &[b"SELECT 1".to_vec()], &user(7, "ana")),
-            "nor another ticket"
-        );
-        let open_node = (ticket, None);
-        assert!(
-            may_cancel(&open_node, &named, &None),
-            "a node without credentials: the connection's own"
-        );
     }
 
     #[test]
