@@ -198,12 +198,37 @@ pub const MEASURED_PIECES: Pieces = Pieces::NONE;
 /// that recorded nothing yet runs this binary; a node that recorded its versions without the
 /// pieces reads none, and a piece a node records that this binary does not know is left out.
 pub fn column_pieces_read(sm: &Group0Sm) -> Pieces {
-    sm.nodes
-        .values()
-        .filter(|n| n.state != NodeState::Removed)
-        .filter_map(|n| sm.settings.get(&key(n.id)))
+    pieces_read_by(sm.nodes.values().map(|n| (n.id, n.state)), &sm.settings)
+}
+
+/// [`column_pieces_read`] of the nodes `nodes`, with their states, and Group 0's `settings`.
+pub fn pieces_read_by(
+    nodes: impl IntoIterator<Item = (teseladb_types::NodeId, NodeState)>,
+    settings: &std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
+) -> Pieces {
+    nodes
+        .into_iter()
+        .filter(|(_, state)| *state != NodeState::Removed)
+        .filter_map(|(id, _)| settings.get(&key(id)))
         .map(|v| Pieces::from_bits(version_of(v, COLUMNS) & Pieces::READ.bits()))
         .fold(Pieces::READ, |all, one| all.intersect(one.unwrap_or(Pieces::NONE)))
+}
+
+/// The column pieces the data files of a backup taken now may carry (025 FR-056, FR-058): a
+/// backup links the ranges' files whole, so a file with pieces goes as it is. None while no node
+/// records [`PIECE_FILES`] in Group 0's `settings`; otherwise this binary's pieces, which hold
+/// every piece the cluster wrote, since a piece is written only once every node reads it and this
+/// node is one of them. A removed node's record only makes the answer wider, never narrower.
+pub fn backup_pieces(settings: &std::collections::BTreeMap<Vec<u8>, Vec<u8>>) -> Pieces {
+    let holds = settings.range(PREFIX.to_vec()..).take_while(|(k, _)| k.starts_with(PREFIX)).any(
+        |(_, v)| {
+            RawDoc::from_bytes(v)
+                .ok()
+                .and_then(|d| d.get(PIECE_FILES))
+                .is_some_and(|f| matches!(f, teseladb_bson::RawValue::Boolean(true)))
+        },
+    );
+    if holds { Pieces::READ } else { Pieces::NONE }
 }
 
 /// The pieces a node's flushes and compactions write: those every node reads (FR-056,
@@ -428,6 +453,33 @@ mod tests {
         sm.settings.insert(key(NodeId(1)), ours());
         sm.settings.insert(key(NodeId(2)), before);
         assert_eq!(read(&sm), Pieces::READ);
+    }
+
+    #[test]
+    fn a_backup_says_which_column_pieces_its_files_may_carry_and_a_restore_checks_them() {
+        use NodeState::{Active, Removed};
+        let mut source = with_nodes(&[(1, Active, None), (2, Active, None)]);
+        source.settings.insert(key(NodeId(1)), ours());
+        source.settings.insert(key(NodeId(2)), ours());
+        assert_eq!(backup_pieces(&source.settings), Pieces::NONE, "no node holds pieces");
+        source.settings.insert(key(NodeId(2)), ours_holding(ArchiveFlags::default(), true));
+        let carried = backup_pieces(&source.settings);
+        assert_eq!(carried, Pieces::READ);
+
+        // A target where a node of the version before the pieces is active does not read them.
+        let mut target = with_nodes(&[(1, Active, None), (2, Active, None)]);
+        target.settings.insert(key(NodeId(1)), ours());
+        let before = Document::new().with(FCV, "9.0").to_bytes().unwrap();
+        target.settings.insert(key(NodeId(2)), before);
+        let nodes =
+            |sm: &Group0Sm| -> Vec<_> { sm.nodes.values().map(|n| (n.id, n.state)).collect() };
+        let read = pieces_read_by(nodes(&target), &target.settings);
+        assert_ne!(read.intersect(carried), carried);
+        assert_eq!(read, column_pieces_read(&target));
+        // Once that node is removed, every node left reads them.
+        target.nodes.get_mut(&NodeId(2)).unwrap().state = Removed;
+        let read = pieces_read_by(nodes(&target), &target.settings);
+        assert_eq!(read.intersect(carried), carried);
     }
 
     #[test]
