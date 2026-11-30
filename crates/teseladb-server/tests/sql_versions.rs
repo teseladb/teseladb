@@ -58,6 +58,7 @@ fn release() -> Command {
         low: i64::MIN,
         high: 1_000,
         entry: 0,
+        no_indexes: false,
     }
 }
 
