@@ -696,9 +696,10 @@ fn map_reduce(db: &str, cmd: &Document) -> Check {
     Check::Needs(vec![Requirement { options: vec![out] }])
 }
 
-/// The options of `create` that set a record `collMod` changes otherwise (025): the rule of the
-/// cold tier (FR-060), as `listCollections` shows it so that a dump restores it.
-const COLL_MOD_OPTIONS: [&str; 1] = ["archive"];
+/// The options of `create` that set a record `collMod` changes otherwise (025), as
+/// `listCollections` shows them so that a dump restores them: the rule of the cold tier (FR-060)
+/// and the declared SQL schema, which `sqlSetSchema` sets with `collMod` (FR-019).
+const COLL_MOD_OPTIONS: [&str; 2] = ["archive", "sqlSchema"];
 
 fn create(db: &str, cmd: &Document) -> Check {
     let target = coll(db, cmd);

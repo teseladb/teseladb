@@ -202,3 +202,59 @@ fn generate_schema_runs_on_admin_and_without_set_schemas_records_nothing() {
     let missing = json(r#"{"sqlGenerateSchema":1,"sampleNamespaces":["shop.nowhere"]}"#);
     assert_eq!(code(&m.run("admin", missing)), 26);
 }
+
+/// The options of `orders` as `listCollections` shows them.
+fn listed_options(m: &mut Mem, coll: &str) -> Document {
+    let filter = doc(&[("name", Value::from(coll))]);
+    let cmd = doc(&[("listCollections", Value::Int32(1)), ("filter", Value::Document(filter))]);
+    let r = ok(m, "shop", cmd);
+    match field(&r, "cursor.firstBatch.0.options") {
+        Value::Document(o) => o.clone(),
+        other => panic!("{other:?} in {r:?}"),
+    }
+}
+
+/// A declared schema goes through the reference dump and restore tools (decision of 30-11-2026):
+/// `listCollections` shows it in the options as `sqlSchema`, and `create` with those options declares
+/// it again, checked as `sqlSetSchema` checks it, so the restored collection gives the same columns.
+/// A sampled schema is not listed: the restored collection samples its own.
+#[test]
+fn a_declared_schema_goes_through_the_options_listcollections_shows_and_create_takes() {
+    let mut m = with_orders();
+    ok(&mut m, "shop", declared());
+    let options = listed_options(&mut m, "orders");
+    let Some(Value::Document(listed)) = options.get("sqlSchema").cloned() else {
+        panic!("no sqlSchema in {options:?}")
+    };
+    assert_eq!(field(&listed, "version"), &Value::Int32(1));
+    ok(&mut m, "shop", json(r#"{"sqlGetSchema":"items"}"#));
+    assert_eq!(listed_options(&mut m, "items").get("sqlSchema"), None, "sampled, not listed");
+
+    // A restore: `create` with the listed options, then the documents.
+    let mut create = doc(&[("create", Value::from("copy"))]);
+    for (k, v) in options.iter() {
+        create.push(k, v.clone());
+    }
+    ok(&mut m, "shop", create);
+    let insert = json(
+        r#"{"insert":"copy","documents":[{"_id":1,"total":{"$numberDecimal":"10.50"},"country":"ES","lines":[]}]}"#,
+    );
+    ok(&mut m, "shop", insert);
+    let r = ok(&mut m, "shop", json(r#"{"sqlGetSchema":"copy"}"#));
+    assert_eq!(field(&r, "source"), &Value::from("declared"));
+    assert_eq!(column_type(&mut m, "SELECT total FROM copy", "total"), "Decimal128(38, 2)");
+    assert_eq!(listed_options(&mut m, "copy").get("sqlSchema"), Some(&Value::Document(listed)));
+
+    // `sqlSetSchema`'s checks: a type outside the table, and no SQL on a node of an earlier version.
+    let unknown = json(
+        r#"{"create":"bad","sqlSchema":{"version":1,"jsonSchema":{"bsonType":"object","properties":{"a":{"bsonType":"nope"}}}}}"#,
+    );
+    assert_eq!(code(&m.run("shop", unknown)), 2);
+    m.old_sql_node = true;
+    let old =
+        json(r#"{"create":"old","sqlSchema":{"version":1,"jsonSchema":{"bsonType":"object"}}}"#);
+    assert_eq!(code(&m.run("shop", old)), 115);
+    m.old_sql_node = false;
+    let names = |m: &Mem| m.catalog.collections.keys().map(|n| n.coll.clone()).collect::<Vec<_>>();
+    assert!(!names(&m).contains(&"bad".to_owned()) && !names(&m).contains(&"old".to_owned()));
+}
