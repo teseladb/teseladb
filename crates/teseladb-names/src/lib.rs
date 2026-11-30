@@ -3,10 +3,6 @@
 //! names them through these constants, and test data through [`expand`].
 #![forbid(unsafe_code)]
 
-/// The SQL function that casts a value to the column type its second argument names, as statements and the test
-/// files of the SQL write it (025 FR-005).
-pub const SQL_FUNCTION_CAST_BY_TYPE_NAME: &str = "arrow_cast";
-
 /// The name a router presents itself by: process name, presentation mode and `config` collection.
 pub const ROUTER: &str = "mongos";
 
@@ -235,9 +231,9 @@ pub const SQL_WIRE_PROTOCOL: &str = "PostgreSQL";
 /// no default database (`contracts/bi-wire.md`).
 pub const SQL_WIRE_DEFAULT_DATABASE: &str = "postgres";
 
-/// The SQL function that casts a value to a type written as text, called with the value and the name of the type
-/// (`'Int64'`).
-pub const SQL_FN_CAST_TO_TYPE: &str = "arrow_cast";
+/// The SQL function that casts a value to the column type its second argument names (`'Int64'`), as statements and
+/// the test files of the SQL write it (025 FR-005). Its function in the code is `cast_by_type_name`.
+pub const SQL_FN_CAST_BY_TYPE_NAME: &str = "arrow_cast";
 
 /// Every constant with its name, for [`expand`].
 pub const ALL: &[(&str, &str)] = &[
@@ -312,7 +308,7 @@ pub const ALL: &[(&str, &str)] = &[
     ("SCRAM_SHA1_DIGEST_MIDDLE", SCRAM_SHA1_DIGEST_MIDDLE),
     ("SQL_WIRE_PROTOCOL", SQL_WIRE_PROTOCOL),
     ("SQL_WIRE_DEFAULT_DATABASE", SQL_WIRE_DEFAULT_DATABASE),
-    ("SQL_FN_CAST_TO_TYPE", SQL_FN_CAST_TO_TYPE),
+    ("SQL_FN_CAST_BY_TYPE_NAME", SQL_FN_CAST_BY_TYPE_NAME),
 ];
 
 /// A mark `${name:X}` whose `X` is not a constant of this crate.

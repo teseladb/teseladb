@@ -1,8 +1,6 @@
-//! The time to build a field's statistics from the values of a large range, against the sort
-//! that serialized both values at each comparison (010 FR-029). Run by hand, in release:
-//! `cargo test --release -p teseladb-plan --test stats_build_time -- --ignored --nocapture`.
-
-use std::time::Instant;
+//! The statistics of a field built from the values of a large range give what the sort that
+//! serialized both values at each comparison gave, and pause while they build (010 FR-029).
+//! Their time is measured by the sustained load with its profile, not by a test.
 
 use teseladb_bson::Value;
 use teseladb_plan::logical::compare_values;
@@ -33,28 +31,15 @@ fn old_runs(mut v: Vec<Value>) -> usize {
 }
 
 #[test]
-#[ignore = "a measure, run by hand in release"]
-fn build_time_of_a_large_field() {
-    for (n, shuffled, strings) in [
-        (200_000, false, false),
-        (200_000, true, false),
-        (200_000, true, true),
-        (1_000_000, true, false),
-    ] {
+fn a_large_field_counts_the_distinct_values_the_sort_counted_and_pauses_while_it_builds() {
+    for (n, shuffled, strings) in
+        [(200_000, false, false), (200_000, true, false), (200_000, true, true)]
+    {
         let v = values(n, shuffled, strings);
-        let t = Instant::now();
         let old = old_runs(v.clone());
-        let old_ms = t.elapsed().as_secs_f64() * 1e3;
-        let t = Instant::now();
         let mut pauses = 0u64;
         let new = FieldStats::build_pausing(v, &mut || pauses += 1);
-        let new_ms = t.elapsed().as_secs_f64() * 1e3;
-        assert_eq!(new.distinct as usize, old);
-        println!(
-            "n={n} shuffled={shuffled} strings={strings}: old {old_ms:.1} ms, new {new_ms:.1} ms \
-             ({:.1}x), {pauses} pauses, mean stretch {:.3} ms",
-            old_ms / new_ms,
-            new_ms / pauses.max(1) as f64
-        );
+        assert_eq!(new.distinct as usize, old, "n={n} shuffled={shuffled} strings={strings}");
+        assert!(pauses > 0, "n={n} shuffled={shuffled} strings={strings}: no pause");
     }
 }
