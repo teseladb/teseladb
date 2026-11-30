@@ -8,6 +8,7 @@ pub mod budget;
 pub mod cut;
 pub mod driver;
 pub mod error;
+pub mod exchange;
 pub mod filter;
 pub mod fragment;
 pub mod operator;

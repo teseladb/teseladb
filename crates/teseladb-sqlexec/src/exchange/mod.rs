@@ -1,0 +1,69 @@
+//! The exchange between stages (025 FR-036, FR-046, FR-047, FR-055, `contracts/exchange-frames.md`), as two state
+//! machines without I/O: the sender of a fragment or a stage and the receiver of one partition of the next stage.
+//! Whoever drives them carries their frames, between cores by the engine's queues and between nodes by the port
+//! between nodes.
+//!
+//! - A batch crosses the frontier as bytes, in the row format, and the receiver builds it again in its own memory:
+//!   no batch is freed on a shard that did not reserve it.
+//! - The sender sends to the partition of the hash of the key, with the statement's seed, to every partition
+//!   (broadcast) or to the coordinator (gather). It sends no byte over the credit its receiver granted; a batch over
+//!   the credit waits in it, and while one waits it asks its fragment for no more chunks.
+//! - The receiver gives back the credit of a batch when it keeps it, and none while its stage is over its memory
+//!   limit. Bytes over the credit end the statement.
+//! - A chunk reaches the stage only once whole; the receiver takes each chunk once, from the attempt that completes
+//!   it first, and drops the rest; the sequence of the frames of a chunk is consecutive, and a gap ends the statement.
+
+mod receiver;
+mod sender;
+
+pub use receiver::ExchangeReceiver;
+pub use sender::ExchangeSender;
+
+/// The number of the chunk of the frame that says a sender ended.
+pub const END_OF_SENDER: u32 = u32::MAX;
+
+/// How a sender spreads its rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Partitioning {
+    /// To the partition of the hash of these columns.
+    Hash {
+        /// The columns of the key.
+        keys: Vec<usize>,
+    },
+    /// To every partition.
+    Broadcast,
+    /// To the one partition, the coordinator.
+    Gather,
+}
+
+/// A batch of an exchange: the frame `SqlBatch` without its header of the port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchFrame {
+    /// The exchange.
+    pub exchange: u32,
+    /// The sender.
+    pub sender: u32,
+    /// The attempt of the sender, from 1.
+    pub attempt: u8,
+    /// The chunk the rows come from, or [`END_OF_SENDER`].
+    pub chunk: u32,
+    /// The place of the frame among those of its chunk to its partition, from 0.
+    pub seq: u32,
+    /// The last frame of its chunk to its partition.
+    pub last_of_chunk: bool,
+    /// The last frame of its sender to its partition.
+    pub last_of_sender: bool,
+    /// The rows in the row format, each with its length; empty for a mark.
+    pub bytes: Vec<u8>,
+}
+
+/// The credit a receiver grants a sender: the frame `SqlCredit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CreditFrame {
+    /// The exchange.
+    pub exchange: u32,
+    /// The sender.
+    pub sender: u32,
+    /// The bytes granted.
+    pub bytes: u32,
+}
