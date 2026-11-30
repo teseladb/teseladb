@@ -187,6 +187,9 @@ fn every_kind_round_trips() {
     assert_eq!(kinds.len(), 24);
     // A `RaftBatch` that does not fit a frame of 1 MiB travels in `RaftChunk` pieces (005 FR-023).
     kinds.insert(RAFT_CHUNK_KIND);
+    // The frames of the native SQL (025 FR-046); their own round trips are in the server's
+    // `tests/sql_frames.rs`.
+    kinds.extend(teseladb_io::peer::SQL_FRAGMENT_KIND..=teseladb_io::peer::SQL_END_KIND);
     // Every other kind is rejected as unknown: the decoder knows exactly these.
     for kind in 0..=u8::MAX {
         let unknown = decode_frame(&[4, 0, 0, 0, kind]) == Err(FrameError::UnknownKind(kind));

@@ -37,8 +37,10 @@ pub(super) const RAFT_BATCH_KIND: u8 = 0x02;
 pub(super) const FORWARD_KIND: u8 = 0x30;
 /// `kind` of a `ForwardResp`.
 pub(super) const FORWARD_RESP_KIND: u8 = 0x31;
-/// The kinds of a forwarded request or answer, with its sender's HLC (`0x35`, `0x36`) or without.
-const FORWARD_KINDS: [u8; 4] = [FORWARD_KIND, FORWARD_RESP_KIND, 0x35, 0x36];
+/// The kinds that go in pieces of version [`FORWARD_CHUNK_VERSION`]: a forwarded request or
+/// answer, with its sender's HLC (`0x35`, `0x36`) or without, and an SQL batch (025 FR-046).
+const FORWARD_KINDS: [u8; 5] =
+    [FORWARD_KIND, FORWARD_RESP_KIND, 0x35, 0x36, super::sql::SQL_BATCH_KIND];
 
 /// Bytes of a piece's body before its data.
 const PIECE_PREFIX: usize = 1 + 8 + 8;

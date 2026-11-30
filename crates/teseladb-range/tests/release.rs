@@ -17,8 +17,8 @@ use teseladb_multiraft::{ApplyCtx, StateMachine};
 use teseladb_raftlog::MemDisk;
 use teseladb_range::archive::{FIRST, Hide};
 use teseladb_range::command::{
-    Absorbed, Command, FORMAT, FORMAT_ARCHIVE, IntentPut, KIND_FREEZE, KIND_MERGE_ARCHIVE,
-    KIND_RELEASE, Put,
+    Absorbed, Command, FORMAT, FORMAT_ARCHIVE, IntentPut, KIND_CLEARED_INDEXES, KIND_FREEZE,
+    KIND_MERGE_ARCHIVE, KIND_RELEASE, Put,
 };
 use teseladb_range::intents::{IntentOp, TxnId, record_key};
 use teseladb_range::sm::{RangeOutput, RangeSm};
@@ -109,7 +109,20 @@ fn freeze(below: i64) -> Command {
     Command::Freeze { start: FROM.to_vec(), end: TO.to_vec(), field: "t".into(), below }
 }
 
+/// A `Release` of a collection without secondary or search indexes: its window needs no
+/// cleaning of index entries.
 fn release(from: &[u8], to: &[u8], low: i64, high: i64, entry: u64) -> Command {
+    release_with(from, to, low, high, entry, true)
+}
+
+fn release_with(
+    from: &[u8],
+    to: &[u8],
+    low: i64,
+    high: i64,
+    entry: u64,
+    no_indexes: bool,
+) -> Command {
     Command::Release {
         start: FROM.to_vec(),
         end: TO.to_vec(),
@@ -118,7 +131,56 @@ fn release(from: &[u8], to: &[u8], low: i64, high: i64, entry: u64) -> Command {
         low,
         high,
         entry,
+        no_indexes,
     }
+}
+
+fn cleared(from: &[u8], to: &[u8], low: i64, high: i64) -> Command {
+    Command::ClearedIndexes {
+        start: FROM.to_vec(),
+        end: TO.to_vec(),
+        from: from.to_vec(),
+        to: to.to_vec(),
+        low,
+        high,
+    }
+}
+
+#[test]
+fn a_window_reaches_the_compaction_only_once_its_index_entries_are_cleared() {
+    use teseladb_range::sm::RangeState;
+    let mut core = Core::new();
+    let mut sm = core.open(G, START, END);
+    apply(&mut sm, G, 1, ts(10), &freeze(CUT));
+    apply(&mut sm, G, 2, ts(20), &release_with(FROM, TO, FIRST, 500, 1, false));
+    apply(&mut sm, G, 3, ts(21), &Command::SetGcThreshold { ts: ts(20) });
+    assert!(sm.released_drops().is_empty(), "the index entries are not cleared yet");
+    // Reads hide the window from the `Release` all the same.
+    assert!(sm.archive().hides(b"\x01d", 100, ts(20)));
+    // A window that was not released is refused and changes nothing.
+    let other = cleared(FROM, TO, 500, 900);
+    assert_eq!(apply(&mut sm, G, 4, ts(22), &other), RangeOutput::ArchiveRefused);
+    assert_eq!(apply(&mut sm, G, 5, ts(23), &cleared(FROM, TO, FIRST, 500)), applied(23));
+    let drops = sm.released_drops();
+    assert_eq!(drops.len(), 1);
+    assert_eq!((drops[0].low, drops[0].high), (FIRST, 500));
+    // A new leader that clears again changes nothing.
+    assert_eq!(apply(&mut sm, G, 6, ts(24), &cleared(FROM, TO, FIRST, 500)), applied(24));
+    assert_eq!(sm.released_drops().len(), 1);
+    // The mark travels with the state.
+    let a = sm.archive();
+    let again = teseladb_range::archive::Archive::decode(&a.encode()).unwrap();
+    assert_eq!(&again, a);
+    assert!(again.frozen()[0].released[0].indexes_cleared);
+}
+
+#[test]
+fn cleared_indexes_and_a_release_without_indexes_are_of_the_archive_format() {
+    for c in [cleared(FROM, TO, FIRST, 500), release_with(FROM, TO, FIRST, 500, 1, false)] {
+        assert_eq!(c.format(), FORMAT_ARCHIVE);
+        assert_eq!(Command::decode(&c.encode()).unwrap(), c);
+    }
+    assert_eq!(cleared(FROM, TO, FIRST, 500).kind(), KIND_CLEARED_INDEXES);
 }
 
 #[test]

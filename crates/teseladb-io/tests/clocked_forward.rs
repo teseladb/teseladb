@@ -39,7 +39,8 @@ fn decode_all(stream: &[u8]) -> Vec<PeerMsg> {
 
 #[test]
 fn protocol_7_carries_the_clock_of_a_forward() {
-    assert_eq!(PROTOCOL_VERSION, 7);
+    // Protocol 8 (the SQL frames, 025 FR-046) keeps what 7 brought.
+    assert_eq!(PROTOCOL_VERSION, 8);
     assert_eq!(CLOCKED_FORWARD_VERSION, 7);
 }
 

@@ -136,6 +136,44 @@ pub fn partitions(sm: &Group0Sm) -> bool {
         .all(|v| version_of(v, KEYS) >= KEYS_PARTITIONS)
 }
 
+/// The highest format of range commands every node that is not removed reads (007 FR-039): a node
+/// that recorded its versions without one reads only the first format, and a node that recorded
+/// nothing yet runs this binary.
+pub fn range_format(sm: &Group0Sm) -> u8 {
+    sm.nodes
+        .values()
+        .filter(|n| n.state != NodeState::Removed)
+        .filter_map(|n| sm.settings.get(&key(n.id)))
+        .map(|v| version_of(v, RANGE))
+        .min()
+        .unwrap_or(teseladb_range::command::FORMAT)
+}
+
+/// Whether every node that is not removed reads the range command `cmd` (025 FR-056): a leader
+/// proposes `Freeze`, `Release`, or a merge that carries the cut, only once this is true, since a
+/// node of the version before stops applying its range at a command it does not decode.
+pub fn reads_range_command(sm: &Group0Sm, cmd: &teseladb_range::command::Command) -> bool {
+    cmd.format() <= range_format(sm)
+}
+
+/// Whether every node that is not removed speaks the protocol of the SQL frames (025 FR-056,
+/// SC-017): until then the `sql` command answers `CommandNotSupported` and no node is sent a
+/// fragment. A draining node still counts: it may still own ranges a fragment reads.
+pub fn sql_frames(sm: &Group0Sm) -> bool {
+    sm.nodes
+        .values()
+        .filter(|n| n.state != NodeState::Removed)
+        .filter_map(|n| sm.settings.get(&key(n.id)))
+        .all(|v| {
+            let version = match RawDoc::from_bytes(v).ok().and_then(|d| d.get(PROTOCOL)) {
+                Some(teseladb_bson::RawValue::Int64(p)) => u16::try_from(p).unwrap_or(0),
+                Some(teseladb_bson::RawValue::Int32(p)) => u16::try_from(p).unwrap_or(0),
+                _ => 0,
+            };
+            version >= teseladb_io::peer::SQL_FRAMES_VERSION
+        })
+}
+
 /// The highest feature compatibility version every node that is not removed runs, if one runs
 /// less than this binary's latest. A node that recorded nothing yet runs this binary.
 pub fn fcv_limit(sm: &Group0Sm) -> Option<String> {

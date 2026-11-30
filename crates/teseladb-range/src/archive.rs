@@ -41,6 +41,11 @@ pub struct Released {
     pub entry: u64,
     /// The mark of the `Release`: reads at or above it hide the local documents.
     pub mark: Hlc,
+    /// The leader deleted the index entries of the window's documents
+    /// ([`crate::command::Command::ClearedIndexes`], or a `Release` of a collection without
+    /// indexes): only then may the compaction drop the documents, whose index keys nobody could
+    /// compute afterwards.
+    pub indexes_cleared: bool,
 }
 
 /// One collection's cut and released windows in the range.
@@ -71,6 +76,8 @@ pub enum Refusal {
     AboveCut,
     /// A `Release` whose window does not start where every key's released windows end.
     NotNext,
+    /// A `ClearedIndexes` of a window that was not released.
+    NotReleased,
 }
 
 /// What a read does with the local documents of one data block.
@@ -184,6 +191,33 @@ impl Archive {
         }
         f.released.push(part);
         Ok(out)
+    }
+
+    /// The state with the index entries of the released window `[low, high)` of the keys `span`
+    /// cleared, in the collection of `collection`: every released part of that window inside
+    /// `span` gets the mark. Clearing again changes nothing (a new leader repeats the work).
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::NotFrozen`] without a cut for the collection, [`Refusal::NotReleased`] when no
+    /// part of that window inside `span` was released.
+    pub fn clear_indexes(
+        &self,
+        collection: &Span,
+        span: &Span,
+        low: i64,
+        high: i64,
+    ) -> Result<Archive, Refusal> {
+        let mut out = self.clone();
+        let f = out.frozen.iter_mut().find(|f| f.span == *collection).ok_or(Refusal::NotFrozen)?;
+        let mut found = false;
+        for r in f.released.iter_mut().filter(|r| r.low == low && r.high == high) {
+            if overlap(&r.span, span).is_some_and(|o| o == r.span) {
+                r.indexes_cleared = true;
+                found = true;
+            }
+        }
+        if found { Ok(out) } else { Err(Refusal::NotReleased) }
     }
 
     /// Whether a write of document `doc` at `key` is refused: its rule field is a date below
@@ -304,7 +338,7 @@ impl Archive {
             e.var(f.released.len() as u64);
             for r in &f.released {
                 e.bytes(&r.span.0).bytes(&r.span.1).i64(r.low).i64(r.high).u64(r.entry);
-                e.u64(r.mark.physical).u32(r.mark.logical);
+                e.u64(r.mark.physical).u32(r.mark.logical).bool(r.indexes_cleared);
             }
         }
     }
@@ -329,7 +363,8 @@ impl Archive {
                 let span = (d.bytes()?.to_vec(), d.bytes()?.to_vec());
                 let (low, high, entry) = (d.i64()?, d.i64()?, d.u64()?);
                 let mark = Hlc { physical: d.u64()?, logical: d.u32()? };
-                released.push(Released { span, low, high, entry, mark });
+                let indexes_cleared = d.bool()?;
+                released.push(Released { span, low, high, entry, mark, indexes_cleared });
             }
             frozen.push(Frozen { span, field, below, released });
         }
@@ -413,7 +448,7 @@ mod tests {
     }
 
     fn part(s: &[u8], e: &[u8], low: i64, high: i64, entry: u64, at: u64) -> Released {
-        Released { span: span(s, e), low, high, entry, mark: mark(at) }
+        Released { span: span(s, e), low, high, entry, mark: mark(at), indexes_cleared: false }
     }
 
     const C: (&[u8], &[u8]) = (b"\x01c", b"\x01p");

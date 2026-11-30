@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 
 use teseladb_bson::{Document, RawDoc, Value};
+use teseladb_meta::catalog::{CatalogCommand, SqlSchemaSource};
 
 use super::admin::admin_only;
 use super::{Backend, Ctx};
@@ -111,10 +112,37 @@ pub fn set_fcv<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Co
     }
     if to > from {
         check_downgrade(ctx.backend, from, to)?;
+        if loses(from, to, CONSTRAINT_FROM) {
+            drop_derived_sql_schemas(ctx.backend)?;
+        }
     }
     let stored = Document::new().with(VERSION, target.as_str()).to_bytes()?;
     ctx.backend.set_cluster_parameter(FCV, stored)?;
     Ok(Document::new().with("ok", 1.0))
+}
+
+/// Whether going from rank `from` to rank `to` leaves what came with the version of rank `first`.
+fn loses(from: usize, to: usize, first: usize) -> bool {
+    from <= first && to > first
+}
+
+/// Takes away the SQL schemas that came from a validator or from a sample (025 FR-056): a
+/// statement computes them again once the cluster is back on the latest version. Each goes as a
+/// `SetSqlSchema` at the version found, so one that changed meanwhile is left as it is.
+fn drop_derived_sql_schemas<B: Backend + ?Sized>(backend: &mut B) -> Result<(), CommandError> {
+    for (_, c) in backend.collections()? {
+        let Some(entry) = backend.sql_schema(c.id) else { continue };
+        if entry.schema.as_ref().is_none_or(|s| s.source == SqlSchemaSource::Declared) {
+            continue;
+        }
+        let cmd = CatalogCommand::SetSqlSchema {
+            collection: c.id,
+            expected_version: entry.version,
+            schema: None,
+        };
+        backend.catalog_write(cmd)?;
+    }
+    Ok(())
 }
 
 /// The first version, as its rank in [`VERSIONS`], with `validationAction: "errorAndLog"` (8.1:
@@ -133,8 +161,8 @@ fn check_downgrade<B: Backend + ?Sized>(
     from: usize,
     to: usize,
 ) -> Result<(), CommandError> {
-    let lost = |first: usize| from <= first && to > first;
-    let (error_and_log, constraint) = (lost(ERROR_AND_LOG_FROM), lost(CONSTRAINT_FROM));
+    let (error_and_log, constraint) =
+        (loses(from, to, ERROR_AND_LOG_FROM), loses(from, to, CONSTRAINT_FROM));
     if !error_and_log && !constraint {
         return Ok(());
     }
@@ -147,8 +175,15 @@ fn check_downgrade<B: Backend + ?Sized>(
         // The archive's records need Group 0's newest format (025 FR-056): leaving the latest
         // version waits until no collection has an archive rule or manifest.
         let archived = constraint && backend.archive_state(c.id).is_some();
+        // A declared SQL schema is the user's and is not computed again (025 FR-056).
+        let declared = constraint
+            && backend.sql_schema(c.id).is_some_and(|e| {
+                e.schema.as_ref().is_some_and(|s| s.source == SqlSchemaSource::Declared)
+            });
         let found = if archived {
             Some(("an archive rule", "an archive rule"))
+        } else if declared {
+            Some(("a declared SQL schema", "a declared SQL schema"))
         } else if error_and_log && is("validationAction", "errorAndLog") {
             Some(("'errorAndLog' validation action", "'errorAndLog' enabled"))
         } else if constraint && is("validationLevel", "constraint") {

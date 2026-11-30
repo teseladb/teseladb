@@ -83,7 +83,7 @@ pub fn route(path: &str, req: &HttpRequest, b: &dyn AdminBackend) -> Option<Http
 }
 
 /// The options of `tenant limits`, as the command line names them.
-pub const LIMIT_OPTIONS: [&str; 14] = [
+pub const LIMIT_OPTIONS: [&str; 15] = [
     "storage-bytes",
     "max-connections",
     "ops-per-second",
@@ -97,6 +97,7 @@ pub const LIMIT_OPTIONS: [&str; 14] = [
     "sql",
     "http",
     "mcp",
+    "archive",
     "service-user",
 ];
 /// The options of `tenant access`.
@@ -514,6 +515,7 @@ mod tests {
             opt("sql", "off"),
             opt("http", "off"),
             opt("mcp", "on"),
+            opt("archive", "on"),
             opt("service-user", "svc.x"),
         ];
         let limits = parse(&["tenant", "limits", "acme"], &set).unwrap().unwrap();
@@ -526,6 +528,7 @@ mod tests {
         assert_eq!((l.storage_bytes, l.max_search_indexes, l.http_enabled), (1024, 13, false));
         // The SQL of a tenant is on unless support turns it off (025 FR-079).
         assert!(!l.sql_enabled);
+        assert!(l.archive_enabled, "--archive goes with tenant limits");
         assert!(state_words(&crate::admin_tenant_state::limits_doc(&l)).contains("sqlEnabled=off"));
         let show = TenantAction::Limits { name: "acme".into(), set: Vec::new() };
         assert_eq!(request(&show).unwrap().0, Method::Get);
