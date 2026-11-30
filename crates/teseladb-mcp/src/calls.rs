@@ -203,6 +203,34 @@ impl<E: Executor + ?Sized> Ctx<'_, E> {
 }
 
 /// Refuses `$out` and `$merge`, so the aggregation tools only read.
+/// The first words a statement of the `sql` tool may start with: it only reads (025 FR-075). The node refuses
+/// the others too; the tool refuses them before sending anything.
+const SQL_READS: &[&str] = &["select", "with", "explain", "show", "values", "describe"];
+
+/// Refuses a statement of the `sql` tool that does not read, by its first word outside comments.
+fn read_only_sql(query: &str) -> Result<(), Failure> {
+    let mut rest = query;
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix("--") {
+            rest = after.split_once('\n').map_or("", |(_, r)| r);
+        } else if let Some(after) = rest.strip_prefix("/*") {
+            rest = after.split_once("*/").map_or("", |(_, r)| r);
+        } else {
+            break;
+        }
+    }
+    let word: String = rest.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+    if SQL_READS.contains(&word.to_ascii_lowercase().as_str()) {
+        Ok(())
+    } else {
+        Err(format!(
+            "the sql tool only reads: a statement starts with {}",
+            SQL_READS.iter().map(|w| w.to_ascii_uppercase()).collect::<Vec<_>>().join(", ")
+        ))
+    }
+}
+
 fn read_only_pipeline(pipeline: &[Bson]) -> Result<(), Failure> {
     let writes = pipeline
         .iter()
@@ -535,6 +563,26 @@ pub fn call<E: Executor + ?Sized>(
             let st = structured(vec![
                 ("documents", Value::Array(kept)),
                 (count, int(docs.len() as i64)),
+                ("appliedLimits", Value::Array(applied)),
+            ]);
+            Ok(Output { data: Some(text), ..out(summary, st) })
+        }
+        "sql" => {
+            let query = arg_str(args, "query");
+            read_only_sql(query)?;
+            let batch = i64::try_from(c.limits.max_documents).unwrap_or(i64::MAX);
+            let r =
+                c.run(&db, Document::new().with("sql", query).with("batchSize", batch), true)?;
+            let rows = c.drain(&db, r, c.limits.max_documents as usize)?;
+            let (kept, text, applied) = c.limit(&rows, bytes);
+            let summary = format!(
+                "The statement resulted in {} rows. Returning {} rows.",
+                rows.len(),
+                kept.len()
+            );
+            let st = structured(vec![
+                ("rows", Value::Array(kept)),
+                ("rowsCount", int(rows.len() as i64)),
                 ("appliedLimits", Value::Array(applied)),
             ]);
             Ok(Output { data: Some(text), ..out(summary, st) })
