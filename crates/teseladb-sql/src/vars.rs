@@ -108,7 +108,8 @@ impl Vars {
         Ok(())
     }
 
-    /// The value of `name`: the one set, else its default for the variables with an effect.
+    /// The value of `name`: the one set, else its default for the variables with an effect or the value the protocol
+    /// reports for it (`standard_conforming_strings`, `server_version`...).
     pub fn get(&self, name: &str) -> Option<&str> {
         let name = canonical_name(name);
         match self.values.get(&name) {
@@ -159,11 +160,29 @@ impl Vars {
     }
 }
 
-/// The value of a variable with an effect that was not set.
+/// What the node is, as the BI protocol's connectors read it with `SHOW` or `current_setting` when they connect (the
+/// SQL toolkit behind several BI tools runs `SHOW standard_conforming_strings` and fails on an error): the values the
+/// start of a session announces and the protocol's fixed settings. A session may `SET` them without an effect.
+const PROTOCOL_SETTINGS: [(&str, &str); 11] = [
+    ("server_version", teseladb_names::sql_wire_types::ANNOUNCED_SERVER_VERSION),
+    ("server_encoding", "UTF8"),
+    ("client_encoding", "UTF8"),
+    ("datestyle", "ISO, YMD"),
+    ("intervalstyle", "postgres"),
+    ("integer_datetimes", "on"),
+    ("standard_conforming_strings", "on"),
+    ("application_name", ""),
+    // The SQL of the node only reads (FR-022): a connector that asks is told so.
+    ("transaction_read_only", "on"),
+    ("default_transaction_read_only", "on"),
+    ("max_identifier_length", "63"),
+];
+
+/// The value of a variable that was not set: the default of one with an effect, or what the protocol reports.
 fn default_of(name: &str) -> Option<&'static str> {
     match name {
         TIME_ZONE => Some(DEFAULT_TIME_ZONE),
         STATEMENT_TIMEOUT => Some("0"),
-        _ => None,
+        _ => PROTOCOL_SETTINGS.iter().find(|(n, _)| *n == name).map(|(_, v)| *v),
     }
 }
