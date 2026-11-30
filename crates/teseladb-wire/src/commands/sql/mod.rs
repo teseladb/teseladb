@@ -199,7 +199,8 @@ impl Runner for PlainRunner {
         teseladb_sql::planning::prepare_thread();
         let plan = Analyzer::new().execute_and_check(plan, options, |_, _| {})?;
         let mut context = OptimizerContext::new_with_config_options(Rc::new(options.clone()))
-            .with_skip_failing_rules(false);
+            .with_skip_failing_rules(false)
+            .with_function_registry(teseladb_sql::catalog::function_registry());
         if let Some(instant) = teseladb_columns::time::DateTime::from_timestamp_micros(now_micros) {
             context = context.with_query_execution_start_time(instant);
         }
@@ -830,5 +831,10 @@ pub fn command_error(error: &SqlError) -> CommandError {
         }
         _ => BAD_VALUE,
     };
-    CommandError::new(code, text)
+    let mut error = CommandError::new(code, text);
+    if code == COMMAND_NOT_SUPPORTED {
+        // A statement out of scope (FR-022): the SQLSTATE the port of the BI tools gives for it.
+        error.extra.insert("sqlState", Value::from("0A000"));
+    }
+    error
 }

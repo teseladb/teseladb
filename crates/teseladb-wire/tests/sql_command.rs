@@ -211,6 +211,41 @@ fn a_statement_over_a_collection_without_schema_records_the_sampled_one_once() {
 }
 
 #[test]
+fn distinct_on_keeps_the_first_row_of_each_key_in_the_order_given() {
+    let mut m = with_orders();
+    let r = ok(
+        &mut m,
+        r#"{"sql":"SELECT DISTINCT ON (country) country, n FROM orders WHERE country IS NOT NULL ORDER BY country, n DESC"}"#,
+    );
+    let rows: Vec<(Value, Value)> = batch(cursor(&r), "firstBatch")
+        .into_iter()
+        .map(|d| (field(d, "country").clone(), field(d, "n").clone()))
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (Value::from("ES"), Value::Int64(9)),
+            (Value::from("FR"), Value::Int64(3)),
+            (Value::from("PT"), Value::Int64(7)),
+        ]
+    );
+}
+
+#[test]
+fn a_statement_the_sql_does_not_run_answers_115_with_its_sqlstate() {
+    let mut m = with_orders();
+    let r = m.run("shop", sql("SELECT n INTO copy FROM orders"));
+    assert_eq!(r.get("code"), Some(&Value::Int32(115)), "{r:?}");
+    // The SQLSTATE the port of the BI tools gives for it (contracts/sql-command.md).
+    assert_eq!(r.get("sqlState"), Some(&Value::from("0A000")), "{r:?}");
+    let r = m.run(
+        "shop",
+        sql("WITH RECURSIVE t(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM t) SELECT x FROM t"),
+    );
+    assert_eq!(r.get("code"), Some(&Value::Int32(115)), "{r:?}");
+}
+
+#[test]
 fn the_proposal_of_a_schema_has_the_same_request_on_every_node() {
     use teseladb_wire::commands::sql::schema_request;
     assert_eq!(schema_request(7, 0), schema_request(7, 0));

@@ -16,6 +16,7 @@ use teseladb_sqlplan::common::config::ConfigOptions;
 use teseladb_sqlplan::common::{Result as PlanResult, SqlError, TableReference};
 use teseladb_sqlplan::expr::logical_plan::builder::table_source;
 use teseladb_sqlplan::expr::planner::{ContextProvider, ExprPlanner};
+use teseladb_sqlplan::expr::registry::{FunctionRegistry, MemoryFunctionRegistry};
 use teseladb_sqlplan::expr::{AggregateUDF, ScalarUDF, TableSource, WindowUDF};
 
 use crate::schema::{SchemaError, Source, SqlSchema};
@@ -250,6 +251,29 @@ impl Functions {
 
 thread_local! {
     static FUNCTIONS: Rc<Functions> = Rc::new(Functions::new());
+    static REGISTRY: Rc<dyn FunctionRegistry> = FUNCTIONS.with(|f| registry_of(f));
+}
+
+/// The node's functions as the optimizer's rules ask for them
+/// (`OptimizerContext::with_function_registry`): `DISTINCT ON` and the two phases of a single distinct `count` need
+/// them. One per thread, made at its first statement.
+pub fn function_registry() -> Rc<dyn FunctionRegistry> {
+    REGISTRY.with(Rc::clone)
+}
+
+fn registry_of(functions: &Functions) -> Rc<dyn FunctionRegistry> {
+    let mut registry = MemoryFunctionRegistry::new();
+    // Registering in memory cannot fail; the names are those of the planner, lower case.
+    for f in functions.scalars.values() {
+        let _ = registry.register_udf(Rc::clone(f));
+    }
+    for f in functions.aggregates.values() {
+        let _ = registry.register_udaf(Rc::clone(f));
+    }
+    for f in functions.windows.values() {
+        let _ = registry.register_udwf(Rc::clone(f));
+    }
+    Rc::new(registry)
 }
 
 /// What the planner of one statement sees: the tables the statement names, resolved before planning, and the

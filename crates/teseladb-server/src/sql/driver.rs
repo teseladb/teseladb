@@ -161,7 +161,8 @@ pub fn optimize(
 ) -> Result<LogicalPlan> {
     let plan = Analyzer::new().execute_and_check(plan, options, |_, _| yield_point())?;
     let mut context = OptimizerContext::new_with_config_options(Rc::new(options.clone()))
-        .with_skip_failing_rules(false);
+        .with_skip_failing_rules(false)
+        .with_function_registry(teseladb_sql::catalog::function_registry());
     if let Some(instant) = DateTime::from_timestamp_micros(now_micros) {
         context = context.with_query_execution_start_time(instant);
     }

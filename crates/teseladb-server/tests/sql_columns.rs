@@ -85,5 +85,19 @@ fn a_statement_takes_the_compacted_blocks_as_columns_without_decoding_their_docu
         assert_eq!(int(row.get("s")), sum, "{row:?}");
         assert_eq!(int(row.get("n")), i64::try_from(ids.count()).unwrap(), "{row:?}");
     }
+    // DISTINCT ON is planned with the session's functions in the SQL group too: the largest `v` of each key.
+    let distinct_on = Document::new()
+        .with("sql", "SELECT DISTINCT ON (k) k, v FROM c ORDER BY k, v DESC")
+        .with("batchSize", 100);
+    let r = c.run("app", distinct_on);
+    assert!(ok(&r), "{r:?}");
+    let rows = batch(&r, "firstBatch");
+    assert_eq!(rows.len(), 7, "{rows:?}");
+    for (k, row) in rows.iter().enumerate() {
+        let Value::Document(row) = row else { panic!("{row:?}") };
+        let k = i32::try_from(k).unwrap();
+        let top = (0..DOCS).filter(|i| i % 7 == k).max().unwrap();
+        assert_eq!(int(row.get("v")), i64::from(top) * 10, "{row:?}");
+    }
     node.stop();
 }
