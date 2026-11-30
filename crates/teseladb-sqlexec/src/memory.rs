@@ -230,9 +230,11 @@ impl ScanFactory for Scans<'_> {
                     columns.iter().map(|&c| Rc::clone(batch.column(c))).collect(),
                     &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
                 )?),
-                None => {
-                    Ok(RecordBatch::try_new(Rc::clone(&spec.schema), batch.columns().to_vec())?)
-                }
+                None => Ok(RecordBatch::try_new_with_options(
+                    Rc::clone(&spec.schema),
+                    batch.columns().to_vec(),
+                    &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+                )?),
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(Box::new(BatchSource::new(Rc::clone(&spec.schema), batches)))

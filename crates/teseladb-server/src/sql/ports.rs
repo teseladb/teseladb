@@ -14,7 +14,8 @@ use std::rc::Rc;
 use teseladb_bson::{Decimal, Decimal128, Document, RawDoc, Value};
 use teseladb_columns::array::{
     ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, FixedSizeBinaryArray,
-    Float64Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
+    Float64Array, Int64Array, RecordBatch, RecordBatchOptions, StringArray,
+    TimestampMicrosecondArray,
 };
 use teseladb_columns::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use teseladb_http::grpc::Code;
@@ -882,7 +883,9 @@ pub fn arrow_batch(
             rows.iter().map(|r| r.get(&column.name).unwrap_or(&Value::Null)).collect();
         arrays.push(column_array(field.data_type(), &values)?);
     }
-    RecordBatch::try_new(schema, arrays)
+    // A statement may give rows without columns: the batch keeps them by their count.
+    let options = RecordBatchOptions::new().with_row_count(Some(rows.len()));
+    RecordBatch::try_new_with_options(schema, arrays, &options)
 }
 
 fn present(v: &Value) -> bool {
