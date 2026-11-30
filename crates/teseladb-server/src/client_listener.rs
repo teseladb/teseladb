@@ -136,6 +136,9 @@ pub struct ClientConfig {
     pub ingress: Vec<teseladb_wire::ingress::Setting>,
     /// The other parameters of `--setParameter` (006 FR-037), applied in order after the rest.
     pub startup: Vec<teseladb_wire::commands::server_params::Startup>,
+    /// The cold tier's store (`--archive-url`, 025 FR-063) and how its job runs; `None`: the
+    /// node has no cold tier.
+    pub archive: Option<crate::archive_job::ArchiveConfig>,
 }
 
 impl ClientConfig {
@@ -198,6 +201,7 @@ impl ClientConfig {
             mechanisms: Vec::new(),
             ingress: Vec::new(),
             startup: Vec::new(),
+            archive: None,
         }
     }
 }
@@ -703,6 +707,18 @@ impl ClientListener {
             crate::tenant_limits::run_reader(backend, stop);
         });
         self.tasks.push(spawn(shard(1), usage).ok_or_else(gone)?);
+        // The archive job (025 FR-061, FR-065): its own task, so a pass that writes files of
+        // 256 MiB holds none of the keeper's periodic work.
+        if let Some(cfg) = cfg.archive.clone() {
+            let ha = h.clone();
+            let archive = Box::new(move |stop: &crate::client_tasks::TaskStop| {
+                let backend = ServerBackend::new(ha, seed(u64::MAX - 4 - RESOLVERS as u64))
+                    .waiting_intents()
+                    .cancelled_by(stop.flag());
+                crate::archive_job::run(&cfg, backend, stop);
+            });
+            self.tasks.push(spawn(shard(0), archive).ok_or_else(gone)?);
+        }
         // The statistics of the ranges compactions rewrote (010 FR-029), in the background's
         // group of its shard (023 FR-012): a pass reads and sorts every value of the indexes of
         // each range, and gives the shard back whenever the reactor asks for it.

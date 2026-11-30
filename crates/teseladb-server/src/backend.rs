@@ -6,6 +6,7 @@
 //! [`REQUEST_DEADLINE`], and a write that may have been proposed only if it is retryable.
 
 mod across;
+pub mod archive;
 mod barrier;
 mod intent_wait;
 mod lookups;
@@ -200,6 +201,9 @@ pub struct ServerBackend {
     ahead: pushed_scan::ReadAhead,
     /// Whether it yields before each part of a scan ([`ServerBackend::yielding_reads`]).
     yield_reads: bool,
+    /// Whether a read that meets an intent fails instead of pushing its transaction
+    /// ([`ServerBackend::waiting_intents`]).
+    wait_intents: bool,
 }
 
 impl ServerBackend {
@@ -239,6 +243,7 @@ impl ServerBackend {
             statements: None,
             ahead: pushed_scan::ReadAhead::default(),
             yield_reads: false,
+            wait_intents: false,
         }
     }
 
@@ -422,6 +427,7 @@ impl ServerBackend {
                     | RemoteReply::Changes { .. }
                     | RemoteReply::Fenced { .. }
                     | RemoteReply::Live { .. }
+                    | RemoteReply::ArchiveState { .. }
                     | RemoteReply::DocCount { .. }
                     | RemoteReply::DocTally { .. }
                     | RemoteReply::Pushed(_)
@@ -821,6 +827,11 @@ impl ServerBackend {
                     wait::sleep(RETRY_PAUSE);
                     paused = true;
                     true
+                }
+                // The archive job's read of a window never pushes an intent (025 FR-065): it
+                // stops, waits for the transaction and reads again at a later mark.
+                RangeError::ReadIntent { .. } if self.wait_intents => {
+                    return Err(archive::intent_pending());
                 }
                 // A read pushes the owner above its mark and reads again knowing it (008 FR-003).
                 RangeError::ReadIntent { owner, at } => {
@@ -1524,6 +1535,7 @@ impl Backend for ServerBackend {
             | RemoteReply::Changes { .. }
             | RemoteReply::Fenced { .. }
             | RemoteReply::Live { .. }
+            | RemoteReply::ArchiveState { .. }
             | RemoteReply::DocCount { .. }
             | RemoteReply::DocTally { .. }
             | RemoteReply::Pushed(_)

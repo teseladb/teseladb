@@ -60,6 +60,48 @@ pub fn ring(key: &[u8; KEY_LEN], mode: CipherMode) -> Encryption {
     Encryption(Arc::new(KeyRing::new(key, mode, teseladb_sys::fill_random, AT_REST_DOMAIN)))
 }
 
+/// The object `plain` of the cold tier sealed with the node's ring under its name `name` (025
+/// FR-066, `teseladb_parquet::crypt`): chunks of 1 MiB, each authenticated with its number, so a
+/// changed, moved, dropped or cut chunk, or an object stored under another name, does not open.
+///
+/// # Errors
+///
+/// The ring cannot make a data key.
+pub fn seal_object(ring: &Encryption, name: &str, plain: &[u8]) -> Result<Vec<u8>, String> {
+    let err = |e: teseladb_parquet::format::errors::ParquetError| e.to_string();
+    let mut sealer = teseladb_parquet::crypt::Sealer::new(&ring.0, name.as_bytes()).map_err(err)?;
+    let mut out = sealer.push(plain).map_err(err)?;
+    out.extend(sealer.finish().map_err(err)?);
+    Ok(out)
+}
+
+/// The plain bytes of the sealed object `sealed` stored under `name`, whole.
+///
+/// # Errors
+///
+/// It was not sealed by this cluster's ring under that name, or it was changed.
+pub fn open_object(ring: &Encryption, name: &str, sealed: &[u8]) -> Result<Vec<u8>, String> {
+    use teseladb_parquet::crypt::{Opened, edges};
+
+    let err = |e: teseladb_parquet::format::errors::ParquetError| e.to_string();
+    let len = sealed.len() as u64;
+    let (head, tail) = edges(len).map_err(err)?;
+    let part = |r: std::ops::Range<u64>| {
+        sealed.get(
+            usize::try_from(r.start).unwrap_or(usize::MAX)
+                ..usize::try_from(r.end).unwrap_or(usize::MAX),
+        )
+    };
+    let (Some(h), Some(t)) = (part(head), part(tail)) else {
+        return Err("a sealed object shorter than its header and tail".to_owned());
+    };
+    let opened = Opened::new(&ring.0, name.as_bytes(), len, h, t).map_err(err)?;
+    let all = 0..opened.plain_len();
+    let range = opened.encrypted_range(all.clone());
+    let bytes = part(range.clone()).ok_or("a sealed object shorter than its chunks")?;
+    Ok(opened.read(all, range.start, bytes).map_err(err)?.to_vec())
+}
+
 /// The at-rest master key derived from the cluster's master key.
 fn derived(cluster: &[u8; KEY_LEN]) -> [u8; KEY_LEN] {
     let prk = hkdf::extract::<Sha256>(b"", cluster);
@@ -106,4 +148,36 @@ pub fn from_opts(
     let r = ring(&key, o.mode);
     key.fill(0);
     Ok(Some(r))
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_archive_object_opens_only_under_its_name_and_unchanged() {
+        for mode in [CipherMode::Cbc, CipherMode::Gcm] {
+            let r = ring(&[7; KEY_LEN], mode);
+            let plain: Vec<u8> = (0..(3 << 20) + 17).map(|i| (i % 251) as u8).collect();
+            let sealed = seal_object(&r, "c/7/3-1.0-0.parquet", &plain).unwrap();
+            assert_ne!(&sealed[..plain.len().min(64)], &plain[..64], "sealed, not plain");
+            assert_eq!(open_object(&r, "c/7/3-1.0-0.parquet", &sealed).unwrap(), plain);
+            assert!(open_object(&r, "c/7/3-1.0-1.parquet", &sealed).is_err(), "another name");
+            let mut changed = sealed.clone();
+            changed[(1 << 20) + 100] ^= 1;
+            assert!(open_object(&r, "c/7/3-1.0-0.parquet", &changed).is_err(), "a changed byte");
+            let cut = &sealed[..sealed.len() - 1];
+            assert!(open_object(&r, "c/7/3-1.0-0.parquet", cut).is_err(), "a cut object");
+            let other = ring(&[8; KEY_LEN], mode);
+            assert!(open_object(&other, "c/7/3-1.0-0.parquet", &sealed).is_err(), "another key");
+        }
+    }
+
+    #[test]
+    fn an_empty_archive_object_seals_and_opens() {
+        let r = ring(&[1; KEY_LEN], CipherMode::Gcm);
+        let sealed = seal_object(&r, "x", &[]).unwrap();
+        assert!(open_object(&r, "x", &sealed).unwrap().is_empty());
+    }
 }

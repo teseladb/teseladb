@@ -167,6 +167,11 @@ harness = false
 name = "stop"
 harness = false
 
+# Its own `main`: nodes with a cold tier on a folder, in this process, one after another (D4).
+[[test]]
+name = "sql_archive_job"
+harness = false
+
 [dependencies]
 teseladb-names = { workspace = true }
 teseladb-stages = { path = "../teseladb-stages" }
@@ -202,6 +207,10 @@ teseladb-tls = { workspace = true }
 teseladb-http = { workspace = true }
 teseladb-txn = { path = "../teseladb-txn" }
 teseladb-tz = { workspace = true }
+teseladb-columns = { path = "../teseladb-columns" }
+teseladb-objstore = { path = "../teseladb-objstore" }
+teseladb-parquet = { path = "../teseladb-parquet" }
+teseladb-sql = { path = "../teseladb-sql" }
 
 [dev-dependencies]
 teseladb-session = { path = "../teseladb-session" }

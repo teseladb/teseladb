@@ -48,6 +48,11 @@ pub struct SharedRoutes {
     ordered_ids: Arc<std::sync::atomic::AtomicBool>,
     /// Every node has `--archive-url` (025 FR-060).
     archive_ready: Arc<std::sync::atomic::AtomicBool>,
+    /// Every node reads the archive's range commands (025 FR-056).
+    archive_commands: Arc<std::sync::atomic::AtomicBool>,
+    /// The cluster's identifier, once Group 0 has it: it names the cluster's objects in the
+    /// cold tier's store (025 FR-061).
+    cluster_id: Arc<std::sync::OnceLock<[u8; 16]>>,
     /// Every node reads collections spread over partitions (D-186).
     partitions: Arc<std::sync::atomic::AtomicBool>,
     /// The state of each tenant but the default one: its limits, its access list and whether it
@@ -264,6 +269,26 @@ impl SharedRoutes {
     /// Records whether every node has `--archive-url` (025 FR-060).
     pub fn publish_archive_ready(&self, on: bool) {
         self.archive_ready.store(on, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Records the cluster's identifier; it never changes once set.
+    pub fn publish_cluster_id(&self, id: [u8; 16]) {
+        let _ = self.cluster_id.set(id);
+    }
+
+    /// The cluster's identifier in hexadecimal, once Group 0 has it.
+    pub fn cluster_hex(&self) -> Option<String> {
+        self.cluster_id.get().map(|id| id.iter().map(|b| format!("{b:02x}")).collect())
+    }
+
+    /// Records whether every node reads `Freeze`, `Release` and `ClearedIndexes` (025 FR-056).
+    pub fn publish_archive_commands(&self, on: bool) {
+        self.archive_commands.store(on, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether every node reads the archive's range commands, so that a leader may propose them.
+    pub fn archive_commands(&self) -> bool {
+        self.archive_commands.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Whether every node has `--archive-url`, so that an archive rule may be set.

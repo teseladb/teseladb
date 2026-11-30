@@ -290,6 +290,8 @@ pub struct NodeLogic {
     tags_op: Option<OpId>,
     /// The record of this node's versions in Group 0 (007 FR-027), in flight.
     versions_op: Option<OpId>,
+    /// This node has `--archive-url` (025 FR-060): its versions say so.
+    archive: bool,
     /// The nodes' tags last published for the client workers.
     sent_tags: Option<crate::routes::NodeTags>,
     /// The tenants' states last published for the client workers (007 FR-034), and the index of
@@ -389,6 +391,7 @@ impl NodeLogic {
             tags: Vec::new(),
             tags_op: None,
             versions_op: None,
+            archive: false,
             sent_tags: None,
             sent_tenants: None,
             create_op: None,
@@ -624,6 +627,12 @@ impl NodeLogic {
         NodeLogic { tags, ..self }
     }
 
+    /// This node started with `--archive-url` (core 0): the versions it records in Group 0 say
+    /// so, and a rule of the cold tier waits until every node's do (025 FR-060).
+    pub fn with_archive(self, archive: bool) -> NodeLogic {
+        NodeLogic { archive, ..self }
+    }
+
     /// The node's time zone (core 0), where the balancer reads the window of `config.settings`
     /// (007 FR-017).
     pub fn with_zone(self, zone: Option<teseladb_tz::Zone>) -> NodeLogic {
@@ -817,7 +826,8 @@ impl NodeLogic {
     /// at a time.
     fn announce_versions(&mut self) {
         let Some((id, _)) = &self.me else { return };
-        let (key, value) = (crate::node_versions::key(*id), crate::node_versions::ours());
+        let (key, value) =
+            (crate::node_versions::key(*id), crate::node_versions::ours_with(self.archive));
         let differ = self.group0().is_some_and(|sm| sm.settings.get(&key) != Some(&value));
         if differ && self.versions_op.is_none() {
             self.versions_op = self.send_group0(Group0Command::SetSetting { key, value });
@@ -1003,6 +1013,19 @@ impl NodeLogic {
         }
         routes.publish_ordered_ids(crate::node_versions::ordered_ids(sm));
         routes.publish_archive_ready(teseladb_meta::node_versions::all_archive(sm));
+        // `ClearedIndexes` is of the latest format of the archive's commands.
+        let cleared = teseladb_range::command::Command::ClearedIndexes {
+            start: Vec::new(),
+            end: Vec::new(),
+            from: Vec::new(),
+            to: Vec::new(),
+            low: 0,
+            high: 0,
+        };
+        routes.publish_archive_commands(crate::node_versions::reads_range_command(sm, &cleared));
+        if sm.bootstrapped() {
+            routes.publish_cluster_id(sm.cluster_id);
+        }
         routes.publish_partitions(crate::node_versions::partitions(sm));
         let tags: crate::routes::NodeTags =
             sm.nodes.iter().map(|(id, n)| (*id, n.tags.clone())).collect();

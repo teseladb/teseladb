@@ -55,6 +55,7 @@ pub(super) fn reply_of(r: RemoteReply) -> Result<Reply, RangeError> {
         | RemoteReply::Changes { .. }
         | RemoteReply::Fenced { .. }
         | RemoteReply::Live { .. }
+        | RemoteReply::ArchiveState { .. }
         | RemoteReply::DocCount { .. }
         | RemoteReply::DocTally { .. }
         | RemoteReply::Pushed(_)

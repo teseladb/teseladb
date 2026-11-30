@@ -160,6 +160,14 @@ pub enum RemoteReq {
     /// The range's live bytes (007 FR-005, D-068), which its state machine keeps: what the
     /// commands that weigh the data read without scanning it (018 FR-017).
     Live,
+    /// One of the archive's range commands (`Freeze`, `Release`, `ClearedIndexes`, encoded), on
+    /// the leader (025 FR-065).
+    Archive {
+        /// The encoded command.
+        cmd: Vec<u8>,
+    },
+    /// The range's archive state, from its leader's state machine (025 FR-065).
+    ArchiveState,
     /// The live documents of a collection the range holds, from its leader's counts (007
     /// FR-039).
     DocCount {
@@ -306,6 +314,21 @@ pub enum RemoteReply {
         /// The bytes.
         bytes: u64,
     },
+    /// The range's archive state (`teseladb_range::archive::Archive::encode`) and its bounds.
+    ArchiveState {
+        /// The encoded state.
+        archive: Vec<u8>,
+        /// The range's first key.
+        start: Vec<u8>,
+        /// The range's end (empty: none).
+        end: Vec<u8>,
+        /// The mark of the last entry the range applied that wrote anything: a read above it
+        /// sees every command of the state given, a `Freeze` among them.
+        applied: Hlc,
+        /// The range's GC threshold: the archive's cleanup of a released window waits for it to
+        /// pass the window's `Release`.
+        gc: Hlc,
+    },
     /// The live documents of a collection in the range; `None` while its counts are estimated.
     DocCount {
         /// Documents.
@@ -344,6 +367,8 @@ const PUSHED: u8 = 16;
 const LOOKUP: u8 = 17;
 const BARRIER: u8 = 18;
 const DOC_TALLY: u8 = 19;
+const ARCHIVE: u8 = 20;
+const ARCHIVE_STATE: u8 = 21;
 
 fn put_hlc(e: &mut Encoder, ts: Hlc) {
     e.u64(ts.physical).u32(ts.logical);
@@ -519,6 +544,12 @@ impl RemoteReq {
             RemoteReq::Live => {
                 e.u8(LIVE);
             }
+            RemoteReq::Archive { cmd } => {
+                e.u8(ARCHIVE).bytes(cmd);
+            }
+            RemoteReq::ArchiveState => {
+                e.u8(ARCHIVE_STATE);
+            }
             RemoteReq::DocCount { tenant, collection } => {
                 e.u8(DOC_COUNT).u32(*tenant).u32(*collection);
             }
@@ -646,6 +677,8 @@ impl RemoteReq {
                 on: d.bool()?,
             },
             LIVE => RemoteReq::Live,
+            ARCHIVE => RemoteReq::Archive { cmd: d.bytes()?.to_vec() },
+            ARCHIVE_STATE => RemoteReq::ArchiveState,
             DOC_COUNT => RemoteReq::DocCount { tenant: d.u32()?, collection: d.u32()? },
             DOC_TALLY => RemoteReq::DocTally { tenant: d.u32()?, collection: d.u32()? },
             PUSHED => RemoteReq::Pushed {
@@ -702,6 +735,7 @@ const OK_LOOKED: u8 = 13;
 const OK_WRITTEN_AT: u8 = 14;
 const OK_SETTLED: u8 = 15;
 const OK_DOC_TALLY: u8 = 16;
+const OK_ARCHIVE_STATE: u8 = 17;
 
 fn put_error(e: &mut Encoder, err: &RangeError) {
     let (tag, hint, text): (u8, u64, &str) = match err {
@@ -845,6 +879,11 @@ pub fn encode_reply(r: &Result<RemoteReply, RangeError>) -> Vec<u8> {
         Ok(RemoteReply::Live { bytes }) => {
             e.u8(OK_LIVE).u64(*bytes);
         }
+        Ok(RemoteReply::ArchiveState { archive, start, end, applied, gc }) => {
+            e.u8(OK_ARCHIVE_STATE).bytes(archive).bytes(start).bytes(end);
+            put_mark(&mut e, *applied);
+            put_mark(&mut e, *gc);
+        }
         Ok(RemoteReply::DocCount { n }) => {
             e.u8(OK_DOC_COUNT).bool(n.is_some()).u64(n.unwrap_or(0));
         }
@@ -939,6 +978,13 @@ pub fn decode_reply(b: &[u8]) -> Result<Result<RemoteReply, RangeError>, DecodeE
         }
         OK_FENCED => Ok(RemoteReply::Fenced { ts: get_mark(&mut d)? }),
         OK_LIVE => Ok(RemoteReply::Live { bytes: d.u64()? }),
+        OK_ARCHIVE_STATE => Ok(RemoteReply::ArchiveState {
+            archive: d.bytes()?.to_vec(),
+            start: d.bytes()?.to_vec(),
+            end: d.bytes()?.to_vec(),
+            applied: get_mark(&mut d)?,
+            gc: get_mark(&mut d)?,
+        }),
         OK_DOC_COUNT => {
             let (some, n) = (d.bool()?, d.u64()?);
             Ok(RemoteReply::DocCount { n: some.then_some(n) })
@@ -1106,6 +1152,8 @@ mod tests {
             RemoteReq::Fence { start: vec![1], end: vec![2], on: true },
             RemoteReq::Fence { start: vec![], end: vec![9], on: false },
             RemoteReq::Live,
+            RemoteReq::Archive { cmd: vec![4, 5, 6] },
+            RemoteReq::ArchiveState,
             RemoteReq::Pushed {
                 start: vec![1],
                 end: vec![2],
@@ -1164,6 +1212,13 @@ mod tests {
             Ok(RemoteReply::Intents { ts: Hlc { physical: 6, logical: 0 } }),
             Ok(RemoteReply::Fenced { ts: Hlc { physical: 6, logical: 4 } }),
             Ok(RemoteReply::Live { bytes: 1 << 40 }),
+            Ok(RemoteReply::ArchiveState {
+                archive: vec![1],
+                start: vec![2],
+                end: Vec::new(),
+                applied: Hlc { physical: 8, logical: 2 },
+                gc: Hlc { physical: 3, logical: 1 },
+            }),
             Ok(RemoteReply::Pushed(crate::pushed::Worked::Declined)),
             Ok(RemoteReply::Looked(vec![
                 None,
