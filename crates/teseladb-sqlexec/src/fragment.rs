@@ -28,6 +28,14 @@ pub enum Literal {
     Utf8(String),
     /// Bytes.
     Binary(Vec<u8>),
+    /// A value of any other type: the name of its type, as the types print, and the value as one row in the
+    /// node's row format (the format of the exchange's rows), so it comes back exact.
+    Typed {
+        /// The type.
+        data_type: String,
+        /// The row.
+        row: Vec<u8>,
+    },
 }
 
 /// An expression over the columns of the scan.
@@ -216,6 +224,7 @@ impl Literal {
             Literal::Float64(value) => Value::Double(*value),
             Literal::Utf8(value) => Value::String(value.clone()),
             Literal::Binary(value) => binary(value),
+            Literal::Typed { row, .. } => binary(row),
         }
     }
 
@@ -249,7 +258,12 @@ impl ExprSpec {
         let mut doc = Document::new();
         match self {
             ExprSpec::Column(name) => doc.push("c", name.clone()),
-            ExprSpec::Literal(literal) => doc.push("l", literal.to_value()),
+            ExprSpec::Literal(literal) => {
+                doc.push("l", literal.to_value());
+                if let Literal::Typed { data_type, .. } = literal {
+                    doc.push("t", data_type.clone());
+                }
+            }
             ExprSpec::Call { name, args } => {
                 for arg in args {
                     arg.postfix(nodes);
@@ -270,7 +284,14 @@ impl ExprSpec {
             let expr = if let Some(Value::String(name)) = doc.get("c") {
                 (ExprSpec::Column(name.clone()), 1)
             } else if let Some(value) = doc.get("l") {
-                (ExprSpec::Literal(Literal::from_value(value)?), 1)
+                let literal = match (doc.get("t"), value) {
+                    (None, _) => Literal::from_value(value)?,
+                    (Some(Value::String(data_type)), Value::Binary { bytes, .. }) => {
+                        Literal::Typed { data_type: data_type.clone(), row: bytes.clone() }
+                    }
+                    _ => return Err(bad("literal")),
+                };
+                (ExprSpec::Literal(literal), 1)
             } else {
                 let name = string(doc, "f")?;
                 let count = usize::try_from(int(doc, "n")?).map_err(|_| bad(what))?;

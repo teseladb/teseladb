@@ -48,11 +48,22 @@ fn to_value(literal: &Literal) -> Value {
         Literal::Float64(v) => Value::Double(*v),
         Literal::Utf8(v) => Value::String(v.clone()),
         Literal::Binary(v) => Value::Binary { subtype: 0, bytes: v.clone() },
+        Literal::Typed { data_type, row } => Value::Document(
+            Document::new()
+                .with("t", data_type.clone())
+                .with("row", Value::Binary { subtype: 0, bytes: row.clone() }),
+        ),
     }
 }
 
 fn from_value(value: &Value) -> Result<Literal> {
     Ok(match value {
+        Value::Document(doc) => match (doc.get("t"), doc.get("row")) {
+            (Some(Value::String(data_type)), Some(Value::Binary { bytes, .. })) => {
+                Literal::Typed { data_type: data_type.clone(), row: bytes.clone() }
+            }
+            _ => return Err(bad("value")),
+        },
         Value::Null => Literal::Null,
         Value::Boolean(v) => Literal::Boolean(*v),
         Value::Int32(v) => Literal::Int64(i64::from(*v)),
@@ -64,15 +75,8 @@ fn from_value(value: &Value) -> Result<Literal> {
     })
 }
 
-fn scalar(literal: &Literal) -> ScalarValue {
-    match literal {
-        Literal::Null => ScalarValue::Null,
-        Literal::Boolean(v) => ScalarValue::Boolean(Some(*v)),
-        Literal::Int64(v) => ScalarValue::Int64(Some(*v)),
-        Literal::Float64(v) => ScalarValue::Float64(Some(*v)),
-        Literal::Utf8(v) => ScalarValue::Utf8(Some(v.clone())),
-        Literal::Binary(v) => ScalarValue::Binary(Some(v.clone())),
-    }
+fn scalar(literal: &Literal) -> Result<ScalarValue> {
+    teseladb_sqlexec::fragment_expr::scalar_of(literal)
 }
 
 impl DynamicFilter {
@@ -131,7 +135,7 @@ impl DynamicFilter {
         let kind = schema.field(index).data_type();
         let column: Rc<dyn PhysicalExpr> = Rc::new(Column::new(&self.column, index));
         let value = |literal: &Literal| -> Result<Rc<dyn PhysicalExpr>> {
-            Ok(Rc::new(LiteralExpr::new(scalar(literal).cast_to(kind)?)))
+            Ok(Rc::new(LiteralExpr::new(scalar(literal)?.cast_to(kind)?)))
         };
         let mut parts: Vec<Rc<dyn PhysicalExpr>> = Vec::new();
         if let Some(low) = &self.low {
