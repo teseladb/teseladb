@@ -1,4 +1,4 @@
-//! `POST /v1/sql` (025 T179, T183, FR-073, FR-074, contract `http-arrow-flight.md`): the `sql` command each body
+//! `POST /v1/sql` (025 T179, T183, FR-073, FR-074, the contract of the HTTP and Flight SQL ports): the `sql` command each body
 //! builds, the first batch as `{columns, rows, cursor}`, the cursor followed by `GET /v1/cursors/{id}` here and on the
 //! node that opened it, the errors as problems with their SQLSTATE, `TeselaDB-Operation-Time`, the route in the
 //! OpenAPI document, 59 while `sqlEnabled` is `false`, and the reply in the Arrow stream.

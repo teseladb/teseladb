@@ -45,8 +45,8 @@ use teseladb_sqlwire::flight::service::{
 };
 
 use super::ports::{
-    self, Column, Cursor, Failure, NO_DATABASE, Started, arrow_batch, arrow_schema, describe_text,
-    is_query,
+    self, Column, Cursor, Failure, NO_DATABASE, Started, arrow_batch, columns_schema,
+    describe_text, is_query,
 };
 use crate::backend::{NodeHandle, ServerBackend};
 use crate::client_listener::NodeState;
@@ -652,7 +652,7 @@ fn quoted(name: &str) -> String {
 
 impl FlightEngine for NodeFlight {
     fn describe(&mut self, sql: &str) -> Result<SchemaRef, Status> {
-        self.columns(sql).map(|c| arrow_schema(&c)).map_err(|f| status_of(&f))
+        self.columns(sql).map(|c| columns_schema(&c)).map_err(|f| status_of(&f))
     }
 
     fn run(&mut self, sql: &str) -> Result<Batches, Status> {
@@ -710,7 +710,7 @@ impl FlightEngine for NodeFlight {
                 let columns = match self.start(&describe_text(&text)) {
                     Ok(mut started) => {
                         started.cursor.close(&mut *self.exec.borrow_mut());
-                        arrow_schema(&started.columns)
+                        columns_schema(&started.columns)
                     }
                     Err(_) => Rc::new(Schema::empty()),
                 };

@@ -11,7 +11,7 @@ use teseladb_http::sse::EVENT_STREAM;
 /// The OpenAPI version of the document.
 pub const OPENAPI_VERSION: &str = "3.1.0";
 
-/// The body of `POST /v1/sql` (025 FR-073, contract `http-arrow-flight.md`).
+/// The body of `POST /v1/sql` (025 FR-073, the contract of the HTTP and Flight SQL ports).
 const SQL_BODY: &str = "{\"type\":\"object\",\"required\":[\"sql\"],\"additionalProperties\":false,\
     \"properties\":{\"sql\":{\"type\":\"string\"},\"parameters\":{\"type\":\"array\"},\
     \"database\":{\"type\":\"string\",\"minLength\":1},\"batchSize\":{\"type\":\"integer\",\"minimum\":0},\

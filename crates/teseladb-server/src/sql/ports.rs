@@ -164,7 +164,7 @@ impl Failure {
         }
     }
 
-    /// The status of gRPC Flight SQL gives it (`contracts/http-arrow-flight.md`).
+    /// The status of gRPC Flight SQL gives it (the contract of the HTTP and Flight SQL ports).
     #[must_use]
     pub fn grpc(&self) -> Code {
         if self.labels.iter().any(|l| l == RETRYABLE) {
@@ -676,13 +676,13 @@ pub fn arrow_type(ty: &DataType) -> DataType {
 
 /// The Arrow schema a port sends the rows of `columns` with ([`arrow_type`]).
 #[must_use]
-pub fn arrow_schema(columns: &[Column]) -> SchemaRef {
+pub fn columns_schema(columns: &[Column]) -> SchemaRef {
     let fields: Vec<Field> =
         columns.iter().map(|c| Field::new(&c.name, arrow_type(&c.data_type()), true)).collect();
     Rc::new(Schema::new(fields))
 }
 
-/// The rows of `columns` as one Arrow batch of [`arrow_schema`].
+/// The rows of `columns` as one Arrow batch of [`columns_schema`].
 ///
 /// # Errors
 ///
@@ -691,12 +691,12 @@ pub fn arrow_batch(
     columns: &[Column],
     rows: &[Document],
 ) -> Result<RecordBatch, teseladb_columns::error::ArrowError> {
-    let schema = arrow_schema(columns);
+    let schema = columns_schema(columns);
     let mut arrays: Vec<ArrayRef> = Vec::with_capacity(columns.len());
     for (field, column) in schema.fields().iter().zip(columns) {
         let values: Vec<&Value> =
             rows.iter().map(|r| r.get(&column.name).unwrap_or(&Value::Null)).collect();
-        arrays.push(arrow_array(field.data_type(), &values)?);
+        arrays.push(column_array(field.data_type(), &values)?);
     }
     RecordBatch::try_new(schema, arrays)
 }
@@ -706,7 +706,7 @@ fn present(v: &Value) -> bool {
 }
 
 /// The values of a column as an array of `ty` (one of [`arrow_type`]'s).
-fn arrow_array(
+fn column_array(
     ty: &DataType,
     values: &[&Value],
 ) -> Result<ArrayRef, teseladb_columns::error::ArrowError> {

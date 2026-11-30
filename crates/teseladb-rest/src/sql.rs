@@ -1,4 +1,4 @@
-//! `POST /v1/sql` (025 FR-073, FR-074, contract `http-arrow-flight.md`): the `sql` command of a body, its first batch
+//! `POST /v1/sql` (025 FR-073, FR-074, the contract of the HTTP and Flight SQL ports): the `sql` command of a body, its first batch
 //! as `{columns, rows, cursor}` with each row an array in the order of the columns, the next batches of its cursor as
 //! `{rows, cursor}`, and the reply in the Arrow stream, in pieces, from the batches the node gives
 //! ([`crate::api::Executor::sql_batches`]).
