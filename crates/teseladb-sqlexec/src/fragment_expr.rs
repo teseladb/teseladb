@@ -198,6 +198,16 @@ fn row_converter(data_type: &DataType) -> Result<RowConverter> {
     Ok(RowConverter::new(vec![SortField::new(data_type.clone())])?)
 }
 
+/// The literal of a fragment specification for `value`, which [`scalar_of`] gives back exact: a dynamic filter's bound
+/// travels so (025 FR-052).
+///
+/// # Errors
+///
+/// A value of a type the specification cannot name.
+pub fn literal_of_value(value: &ScalarValue) -> Result<Literal> {
+    literal_spec(value)
+}
+
 fn literal_spec(value: &ScalarValue) -> Result<Literal> {
     Ok(match value {
         ScalarValue::Null => Literal::Null,

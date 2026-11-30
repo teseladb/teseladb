@@ -295,3 +295,102 @@ fn a_null_aware_anti_join_refuses_to_build_its_left_side() {
     let mut driver = Driver::with_units(&env, 97);
     assert!(driver.run(&mut node).is_err());
 }
+
+/// The rows of `keys` whose key `keep` keeps, labelled by their place among all of `keys`, in batches of `per_batch`.
+fn side_kept(
+    prefix: &str,
+    keys: &[Option<i64>],
+    per_batch: usize,
+    keep: &dyn Fn(Option<i64>) -> bool,
+) -> Node {
+    let schema = side_schema(prefix);
+    let kept: Vec<(usize, Option<i64>)> =
+        keys.iter().copied().enumerate().filter(|&(_, key)| keep(key)).collect();
+    let batches = kept
+        .chunks(per_batch)
+        .map(|rows| {
+            let k: ArrayRef =
+                Rc::new(Int64Array::from(rows.iter().map(|&(_, k)| k).collect::<Vec<_>>()));
+            let v: ArrayRef = Rc::new(StringArray::from_iter_values(
+                rows.iter().map(|&(i, _)| format!("{prefix}{i}")),
+            ));
+            RecordBatch::try_new(schema.clone(), vec![k, v]).expect("a batch")
+        })
+        .collect();
+    Node::leaf(Box::new(BatchSource::new(schema, batches)))
+}
+
+/// 025 FR-052: a join that never gives a probe row without a match sends, once its build side is whole, the bounds of
+/// the build side's keys named by the probe side's key column; dropping the probe rows outside them (the null keys
+/// too) changes nothing of what it gives. Any other join sends none.
+#[test]
+fn the_bounds_a_join_sends_of_its_build_side_never_drop_a_probe_row_that_matches() {
+    use std::cell::RefCell;
+    use teseladb_sqlexec::join::{BoundsSink, KeyBounds, drops_unmatched_probe_rows};
+    use teseladb_sqlplan::common::ScalarValue;
+
+    let left = keys(700, 500, true);
+    // The right keys cover a part of the left ones, and a few are far outside them.
+    let right: Vec<Option<i64>> =
+        keys(60, 130, true).into_iter().map(|k| k.map(|k| k + 200)).chain([Some(9_999)]).collect();
+    for kind in KINDS {
+        for build in [BuildSide::Right, BuildSide::Left] {
+            let sent: Rc<RefCell<Vec<KeyBounds>>> = Rc::default();
+            let into = Rc::clone(&sent);
+            let sink = BoundsSink(Rc::new(move |bounds: &[KeyBounds]| {
+                into.borrow_mut().extend_from_slice(bounds)
+            }));
+            let op = HashJoin::try_new(
+                kind,
+                side_schema("l"),
+                side_schema("r"),
+                vec![0],
+                vec![0],
+                build,
+            )
+            .expect("a join")
+            .with_build_bounds(Some(sink))
+            .expect("bounds");
+            let mut whole =
+                Node::new(Box::new(op), vec![side("l", &left, 64), side("r", &right, 50)]);
+            let (out, _) = run_with(&env(), &mut whole, Some(97));
+            let columns = if matches!(kind, JoinType::Semi | JoinType::Anti) { 2 } else { 4 };
+            let expected = oracle(kind, &left, &right);
+            assert_eq!(pairs(&out, columns), expected, "{kind:?} building {build:?}");
+            let sent = sent.borrow().clone();
+            if !drops_unmatched_probe_rows(kind, build, false, false) {
+                assert!(sent.is_empty(), "{kind:?} building {build:?} sends no bounds");
+                continue;
+            }
+            let [bounds] = sent.as_slice() else { panic!("one key's bounds: {sent:?}") };
+            let probe = if build == BuildSide::Right { "lk" } else { "rk" };
+            assert_eq!(bounds.column, probe);
+            let int = |v: &Option<ScalarValue>| match v {
+                Some(ScalarValue::Int64(Some(v))) => *v,
+                other => panic!("an integer bound: {other:?}"),
+            };
+            let (low, high) = (int(&bounds.low), int(&bounds.high));
+            let within = move |key: Option<i64>| key.is_some_and(|k| low <= k && k <= high);
+            let (l, r) = match build {
+                BuildSide::Right => (side_kept("l", &left, 64, &within), side("r", &right, 50)),
+                BuildSide::Left => (side("l", &left, 64), side_kept("r", &right, 50, &within)),
+            };
+            let op = HashJoin::try_new(
+                kind,
+                side_schema("l"),
+                side_schema("r"),
+                vec![0],
+                vec![0],
+                build,
+            )
+            .expect("a join");
+            let (filtered, _) =
+                run_with(&env(), &mut Node::new(Box::new(op), vec![l, r]), Some(97));
+            assert_eq!(
+                pairs(&filtered, columns),
+                expected,
+                "{kind:?} building {build:?}, probe filtered"
+            );
+        }
+    }
+}

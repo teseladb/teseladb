@@ -40,7 +40,8 @@ use teseladb_sqlexec::driver::{Advance, Node, PlanStats, Stepper};
 use teseladb_sqlexec::exchange::{CreditFrame, ExchangeReceiver};
 use teseladb_sqlexec::fragment::{FragmentSpec, StatementSpec};
 use teseladb_sqlexec::fragment_plan::scan_fragment;
-use teseladb_sqlexec::keyed::KeyedCut;
+use teseladb_sqlexec::join::{BoundsSink, BuildSide, KeyBounds, drops_unmatched_probe_rows};
+use teseladb_sqlexec::keyed::{KeyedCut, StageOp};
 use teseladb_sqlexec::leaf::{
     LeafCut, LeafFactory, instantiate_spread, instantiate_spread_counted, scan_operators,
 };
@@ -63,6 +64,7 @@ use crate::sql::peers::Watch;
 use crate::sql::spill::{self as sql_spill, SqlSpill};
 use crate::sql::{mark, metrics, replica};
 use crate::sql_exchange::{self, Endpoint, Inbox, batch_from_wire, credit_to_wire};
+use crate::sql_filters::DynamicFilter;
 use crate::sql_fragments::{Coordination, Verdict};
 
 /// How long the coordinator parks at most while its receivers wait: it looks at the statement's kill and deadline
@@ -474,6 +476,24 @@ struct Hub {
     /// The fragments and partitions that ended well, with the counters their `SqlEnd` carried: `None` from a node
     /// that sends none (FR-039).
     ends: BTreeMap<u32, Option<RemoteCounters>>,
+    /// The dynamic filters sent to each leaf fragment, by its number, column and bytes: a later attempt of the
+    /// fragment gets them again when it opens (025 FR-052).
+    filters: BTreeMap<u32, Vec<(String, Bytes)>>,
+    /// The hash joins of keyed stages whose partitions send the bounds of their parts of the build side.
+    keyed_bounds: Vec<KeyedBounds>,
+}
+
+/// A hash join of a keyed stage whose unmatched probe rows may be dropped: the coordinator joins the bounds each of
+/// its partitions sends of its part of the build side and, once every partition sent them for a column, sends the
+/// filter to the fragments of the probe side (025 FR-052).
+#[derive(Debug)]
+struct KeyedBounds {
+    /// The fragment numbers of its partitions.
+    partitions: BTreeSet<u32>,
+    /// The fragment numbers of the leaf that reads its probe side.
+    probe: std::ops::Range<u32>,
+    /// By column of the probe side: the partitions that sent their bounds and the union of those bounds.
+    heard: BTreeMap<String, (BTreeSet<u32>, DynamicFilter)>,
 }
 
 /// What places the next attempt of a fragment: the parts of the coordinator it reads.
@@ -519,6 +539,53 @@ impl Hub {
         sql_exchange::send(self.me, to, frame);
     }
 
+    /// Sends `filter` to the leaf fragments `fragments` that still read, and keeps it for their later attempts (025
+    /// FR-052). A filter that keeps every row is not sent.
+    fn send_filter(&mut self, fragments: std::ops::Range<u32>, filter: &DynamicFilter) {
+        if filter.low.is_none() && filter.high.is_none() && filter.values.is_none() {
+            return;
+        }
+        let Ok(bytes) = filter.encode() else { return };
+        for fragment in fragments {
+            // A fragment that ended has nothing left to read.
+            if self.ends.contains_key(&fragment) {
+                continue;
+            }
+            self.filters.entry(fragment).or_default().push((filter.column.clone(), bytes.clone()));
+            if let Some(&node) = self.senders.get(&fragment) {
+                self.send(node, self.filter_frame(fragment, &filter.column, bytes.clone()));
+            }
+            FILTERS_SENT.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn filter_frame(&self, fragment: u32, column: &str, filter: Bytes) -> SqlFrame {
+        SqlFrame::Filter { statement: self.statement, fragment, column: column.to_owned(), filter }
+    }
+
+    /// Takes the bounds a partition of a keyed stage sent of its part of the build side (`bytes`, on `column`): once
+    /// every partition of its join sent them, their union goes to the fragments of the join's probe side.
+    fn take_bounds(&mut self, column: &str, bytes: &[u8]) {
+        let Some(part) = DynamicFilter::part_of(bytes) else { return };
+        let Ok(filter) = DynamicFilter::decode(column, bytes) else { return };
+        let Some(join) = self.keyed_bounds.iter_mut().find(|join| join.partitions.contains(&part))
+        else {
+            return;
+        };
+        let (parts, joined) = join
+            .heard
+            .entry(column.to_owned())
+            .or_insert_with(|| (BTreeSet::new(), filter.clone()));
+        if parts.insert(part) && parts.len() > 1 {
+            *joined = joined.union(&filter);
+        }
+        if *parts != join.partitions {
+            return;
+        }
+        let (joined, probe) = (joined.clone(), join.probe.clone());
+        self.send_filter(probe, &joined);
+    }
+
     fn fail(&mut self, error: SqlError) {
         if self.failed.is_none() {
             self.failed = Some(error);
@@ -557,6 +624,10 @@ impl Hub {
                         self.send(to, credit_to_wire(self.statement, partition, grant));
                     }
                 }
+                // The dynamic filters the earlier attempts had (025 FR-052).
+                for (column, filter) in self.filters.get(&id).cloned().unwrap_or_default() {
+                    self.send(to, self.filter_frame(id, &column, filter));
+                }
                 continue;
             }
             self.send(to, frame);
@@ -580,6 +651,16 @@ impl Hub {
             // The receiver owes the bytes back once it holds them, whole chunk or not: a piece larger than the
             // credit would wait forever otherwise.
             self.credits(exchange);
+            return;
+        }
+        if let SqlFrame::Filter {
+            fragment: crate::sql_filters::TO_COORDINATOR,
+            column,
+            filter,
+            ..
+        } = &frame
+        {
+            self.take_bounds(column, filter);
             return;
         }
         if let SqlFrame::End {
@@ -746,6 +827,8 @@ struct Spread<'a> {
     next_fragment: u32,
     /// With `Some`, the leaves and keyed stages it opens are recorded, for `EXPLAIN ANALYZE` (FR-039).
     stages: Option<SpreadStages>,
+    /// The fragment numbers of the leaf it gathered last, which a hash join over it sends its dynamic filters to.
+    last_leaves: Option<std::ops::Range<u32>>,
 }
 
 impl Spread<'_> {
@@ -780,6 +863,7 @@ impl Spread<'_> {
         )?;
         let here = vec![SqlDestination { node: self.placement.me, core: this_core() }];
         self.open_leaves(place, fragment, exchange, &here)?;
+        self.last_leaves = Some(first..self.next_fragment);
         if let Some(stages) = &mut self.stages {
             stages.leaf(leaf_stage(place, operators, first, exchange));
         }
@@ -902,6 +986,20 @@ impl LeafFactory for Spread<'_> {
         self.placement.partitions_of(scans)
     }
 
+    /// Sends the bounds a hash join over the last leaf gathered here takes of its build side to that leaf's
+    /// fragments, as dynamic filters (025 FR-052).
+    fn last_gather_filters(&mut self) -> Option<BoundsSink> {
+        let fragments = self.last_leaves.clone()?;
+        let hub = Rc::clone(&self.hub);
+        Some(BoundsSink(Rc::new(move |bounds: &[KeyBounds]| {
+            // The join runs in the statement's driver, never inside a step of a receiver that holds the hub.
+            let Ok(mut hub) = hub.try_borrow_mut() else { return };
+            for filter in bounds.iter().filter_map(DynamicFilter::of_bounds) {
+                hub.send_filter(fragments.clone(), &filter);
+            }
+        })))
+    }
+
     /// Opens the partitions of `cut` on their nodes and cores, then the fragments of its leaves, which send to them by
     /// the hash of their keys; the partitions send to the coordinator, which gathers.
     fn gather_keyed(&mut self, cut: &KeyedCut) -> Result<Box<dyn Operator>> {
@@ -949,6 +1047,19 @@ impl LeafFactory for Spread<'_> {
             first += senders;
         }
         let first_partition = first;
+        // A hash join that drops unmatched probe rows: its partitions send the bounds of their build sides here.
+        if let StageOp::HashJoin { kind, build, null_equal, .. } = &stage.op
+            && drops_unmatched_probe_rows(*kind, *build, *null_equal, false)
+        {
+            let probe = usize::from(*build == BuildSide::Left);
+            if let Some(input) = stage.inputs.get(probe) {
+                self.hub.borrow_mut().keyed_bounds.push(KeyedBounds {
+                    partitions: (first_partition..first_partition + partitions).collect(),
+                    probe: input.first_sender..input.first_sender + input.senders,
+                    heard: BTreeMap::new(),
+                });
+            }
+        }
         let out = self.gather_into(partitions, first_partition, &cut.schema)?;
         let here = vec![SqlDestination { node: self.placement.me, core: this_core() }];
         stage.out.destinations = vec![(node_u32(self.placement.me), u32::from(this_core()))];
@@ -994,6 +1105,15 @@ impl LeafFactory for Spread<'_> {
             schema: Rc::clone(&cut.schema),
         }))
     }
+}
+
+/// The dynamic filters the coordinators of this node sent to leaf fragments since it started, one per fragment.
+static FILTERS_SENT: AtomicU64 = AtomicU64::new(0);
+
+/// The dynamic filters (the bounds of a hash join's build side) the statements this node coordinated sent to the
+/// leaf fragments of their probe sides, one per fragment (025 FR-052).
+pub fn filters_sent() -> u64 {
+    FILTERS_SENT.load(Ordering::Relaxed)
 }
 
 /// The keyed stages the coordinators of this node spread since it started.
@@ -1303,6 +1423,8 @@ fn open_in(
         starts: BTreeMap::new(),
         prefer: placement.prefer.clone(),
         ends: BTreeMap::new(),
+        filters: BTreeMap::new(),
+        keyed_bounds: Vec::new(),
     }));
     let replica = placement.replica;
     let mut spread = Spread {
@@ -1324,6 +1446,7 @@ fn open_in(
             .map(|rows| u32::try_from(rows).unwrap_or(u32::MAX)),
         next_fragment: 0,
         stages: counted.then(SpreadStages::default),
+        last_leaves: None,
     };
     let batch_rows = spread.batch_rows;
     let built = if counted {

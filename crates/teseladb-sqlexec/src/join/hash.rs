@@ -21,7 +21,7 @@ use teseladb_hash::Keyed;
 use teseladb_sqlplan::common::utils::memory::RecordBatchMemoryTracker;
 use teseladb_sqlplan::common::{Result, SqlError};
 
-use super::{BuildSide, JoinType};
+use super::{BoundsSink, BoundsTracker, BuildSide, JoinType, drops_unmatched_probe_rows};
 use crate::budget::Budget;
 use crate::cut::{rows_bytes, rows_within};
 use crate::error;
@@ -104,6 +104,8 @@ pub struct HashJoin {
     /// A probe batch whose walk stopped inside the chain of a row, the partition it probes (all, when `None`) and
     /// where it resumes.
     resume: Option<(RecordBatch, Option<usize>, Resume)>,
+    /// Where the bounds of the build side's keys go once it is whole, and what it gathered of them (025 FR-052).
+    bounds: Option<(BoundsSink, BoundsTracker)>,
 }
 
 fn nullable(schema: &Schema, nullable: bool) -> Vec<FieldRef> {
@@ -171,6 +173,7 @@ impl HashJoin {
             build_rows: 0,
             build_has_null: false,
             resume: None,
+            bounds: None,
             kind,
             build,
             left_keys,
@@ -211,6 +214,41 @@ impl HashJoin {
     pub fn with_null_aware(mut self, null_aware: bool) -> Self {
         self.null_aware = null_aware;
         self
+    }
+
+    /// The same join, which sends the bounds of its build side's keys to `sink` once the build side is whole (025
+    /// FR-052), named by the probe side's key columns. Only a join that never gives a probe row without a match
+    /// ([`drops_unmatched_probe_rows`]) sends them: set the null semantics first; for any other the sink is dropped.
+    ///
+    /// # Errors
+    ///
+    /// A key type the row format does not take.
+    pub fn with_build_bounds(mut self, sink: Option<BoundsSink>) -> Result<Self> {
+        let Some(sink) = sink else { return Ok(self) };
+        if self.build_keys().is_empty()
+            || !drops_unmatched_probe_rows(self.kind, self.build, self.null_equal, self.null_aware)
+        {
+            return Ok(self);
+        }
+        let (build_schema, probe_schema) = match self.build {
+            BuildSide::Left => (&self.left_schema, &self.right_schema),
+            BuildSide::Right => (&self.right_schema, &self.left_schema),
+        };
+        let names =
+            self.probe_keys().iter().map(|&k| probe_schema.field(k).name().clone()).collect();
+        let types: Vec<DataType> =
+            self.build_keys().iter().map(|&k| build_schema.field(k).data_type().clone()).collect();
+        let tracker = BoundsTracker::try_new(names, &types)?;
+        self.bounds = Some((sink, tracker));
+        Ok(self)
+    }
+
+    /// Sends the bounds of the build side's keys, once: the build side is whole.
+    fn send_bounds(&mut self) -> Result<()> {
+        if let Some((sink, tracker)) = self.bounds.take() {
+            (sink.0)(&tracker.bounds()?);
+        }
+        Ok(())
     }
 
     /// Whether an anti join gives a probe row: one without a match, under the semantics of `NOT IN` when the join
@@ -306,6 +344,16 @@ impl HashJoin {
     /// Adds the rows of `batch` to the build side of their partitions, or to the files of the spilled ones.
     fn add_build(&mut self, batch: &RecordBatch) -> Result<()> {
         let (keys, hashes, valid) = self.keys_of(batch, self.build_keys())?;
+        if let Some((_, tracker)) = &mut self.bounds {
+            let columns: Vec<ArrayRef> = match self.build {
+                BuildSide::Left => &self.left_keys,
+                BuildSide::Right => &self.right_keys,
+            }
+            .iter()
+            .map(|&column| Rc::clone(batch.column(column)))
+            .collect();
+            tracker.add(&columns)?;
+        }
         self.build_rows += batch.num_rows() as u64;
         self.build_has_null |= valid.iter().any(|valid| !valid);
         let mut by_part: Vec<Vec<u32>> = vec![Vec::new(); FANOUT];
@@ -764,6 +812,10 @@ impl HashJoin {
                             None if input.is_finished(id) => {
                                 self.phase =
                                     if building { Phase::Probe } else { Phase::Unmatched(0) };
+                                if building {
+                                    // The build side is whole: its bounds go to the probe side's leaves.
+                                    self.send_bounds()?;
+                                }
                                 continue;
                             }
                             None => return Ok(Step::NeedInput(id)),
