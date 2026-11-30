@@ -22,6 +22,8 @@ fn oid_of(data_type: &DataType) -> u32 {
         DataType::Decimal128(_, _) | DataType::Decimal256(_, _) => oid::NUMERIC,
         DataType::Timestamp(_, _) => oid::TIMESTAMPTZ,
         DataType::Date32 | DataType::Date64 => oid::DATE,
+        DataType::Time32(_) | DataType::Time64(_) => oid::TIME,
+        DataType::Interval(_) | DataType::Duration(_) => oid::INTERVAL,
         DataType::Binary | DataType::LargeBinary => oid::BYTEA,
         DataType::FixedSizeBinary(12) => oid::TEXT,
         DataType::FixedSizeBinary(_) => oid::BYTEA,

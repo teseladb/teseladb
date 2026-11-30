@@ -615,7 +615,8 @@ pub fn bi_type(ty: &DataType) -> ColumnType {
         DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => {
             ColumnType::List(Box::new(bi_type(f.data_type())))
         }
-        DataType::Interval(_) => ColumnType::Interval,
+        DataType::Interval(_) | DataType::Duration(_) => ColumnType::Interval,
+        DataType::Time32(_) | DataType::Time64(_) => ColumnType::Time,
         DataType::Struct(_) | DataType::Map(..) => ColumnType::Struct,
         _ => ColumnType::Utf8,
     }
@@ -710,11 +711,51 @@ pub fn bi_value(value: &Value, ty: &ColumnType) -> BiValue {
             }
         }
         ColumnType::Interval => interval_of(value).unwrap_or(BiValue::Null),
+        // Microseconds since midnight; [`bi_value_of`] brings the other units to them.
+        ColumnType::Time => integer_of(value).map_or(BiValue::Null, BiValue::Time),
         ColumnType::Struct | ColumnType::List(_) => BiValue::Json(json(value)),
         ColumnType::Utf8 => match value {
             Value::String(s) => BiValue::Utf8(s.clone()),
             other => BiValue::Utf8(json(other)),
         },
+    }
+}
+
+/// The integer of a value the command writes for a time or a duration: the number itself, or its text (the command
+/// writes the scalars it has no BSON type for as their text, which for these is the count of their unit).
+fn integer_of(value: &Value) -> Option<i64> {
+    match value {
+        Value::Int64(n) => Some(*n),
+        Value::Int32(n) => Some(i64::from(*n)),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// How many microseconds one of `unit` is, as a multiplier and a divisor.
+fn micros_of(unit: TimeUnit) -> (i64, i64) {
+    match unit {
+        TimeUnit::Second => (1_000_000, 1),
+        TimeUnit::Millisecond => (1_000, 1),
+        TimeUnit::Microsecond => (1, 1),
+        TimeUnit::Nanosecond => (1, 1_000),
+    }
+}
+
+/// The value of a column of type `data_type`, announced as `ty`, as a value of the BI protocol: [`bi_value`], with the
+/// times of day and the durations brought from their column's unit to the protocol's microseconds.
+#[must_use]
+pub fn bi_value_of(value: &Value, data_type: &DataType, ty: &ColumnType) -> BiValue {
+    let unit = match data_type {
+        DataType::Time32(unit) | DataType::Time64(unit) | DataType::Duration(unit) => *unit,
+        _ => return bi_value(value, ty),
+    };
+    let Some(count) = integer_of(value) else { return BiValue::Null };
+    let (times, by) = micros_of(unit);
+    let micros = count.saturating_mul(times) / by;
+    match data_type {
+        DataType::Duration(_) => BiValue::Interval { months: 0, days: 0, micros },
+        _ => BiValue::Time(micros),
     }
 }
 
@@ -760,10 +801,14 @@ pub fn bson_param(value: &BiValue) -> Value {
                 .unwrap_or_else(|| Value::String(text.clone()))
         }
         BiValue::List(items) => Value::Array(items.iter().map(bson_param).collect()),
-        // As text the statement casts: `$1::interval`.
+        // As text the statement casts: `$1::interval`, `$1::time`.
         BiValue::Interval { months, days, micros } => {
             Value::String(format!("{months} mons {days} days {micros} microseconds"))
         }
+        BiValue::Time(_) => Value::String(
+            teseladb_sqlwire::types::to_text(value, &ColumnType::Time, Default::default())
+                .unwrap_or_default(),
+        ),
     }
 }
 
@@ -950,6 +995,32 @@ mod tests {
 
     fn col(name: &str, ty: &str) -> Column {
         Column { name: name.to_owned(), type_text: ty.to_owned() }
+    }
+
+    #[test]
+    fn times_and_durations_are_announced_with_their_protocol_types_in_microseconds() {
+        let time_ns = col("t", "Time64(Nanosecond)").data_type();
+        assert_eq!(bi_type(&time_ns), ColumnType::Time);
+        assert_eq!(bi_type(&col("t", "Time32(Second)").data_type()), ColumnType::Time);
+        let duration_ms = col("d", "Duration(Millisecond)").data_type();
+        assert_eq!(bi_type(&duration_ms), ColumnType::Interval);
+        // The command writes these scalars as the text of their count.
+        let noon = Value::String("43200000000000".into());
+        assert_eq!(bi_value_of(&noon, &time_ns, &ColumnType::Time), BiValue::Time(43_200_000_000));
+        let secs = col("t", "Time32(Second)").data_type();
+        assert_eq!(
+            bi_value_of(&Value::Int64(60), &secs, &ColumnType::Time),
+            BiValue::Time(60_000_000)
+        );
+        assert_eq!(
+            bi_value_of(&Value::String("1500".into()), &duration_ms, &ColumnType::Interval),
+            BiValue::Interval { months: 0, days: 0, micros: 1_500_000 }
+        );
+        // Not a count: NULL (DV-111).
+        let wrong = Value::String("soon".into());
+        assert_eq!(bi_value_of(&wrong, &time_ns, &ColumnType::Time), BiValue::Null);
+        // A parameter of time goes as its text.
+        assert_eq!(bson_param(&BiValue::Time(43_200_500_000)), Value::String("12:00:00.5".into()));
     }
 
     #[test]

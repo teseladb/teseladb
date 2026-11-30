@@ -24,10 +24,11 @@ use teseladb_sqlwire::types::{ColumnType, Context, Value as BiValue, oid};
 use teseladb_wire::ops::{Interrupt, with_connection_interrupt};
 
 use super::ports::{
-    self, Column, Cursor, Failure, NO_DATABASE, Started, bi_type, bi_value, bson_param,
+    self, Column, Cursor, Failure, NO_DATABASE, Started, bi_type, bi_value_of, bson_param,
     describe_text, is_query, parameter_count, row_values,
 };
 use crate::rest_executor::NodeExecutor;
+use teseladb_columns::datatypes::DataType;
 
 /// The settings of a start that are the protocol's own, not variables of the session.
 const NOT_VARIABLES: [&str; 4] = ["user", "database", "options", "replication"];
@@ -487,8 +488,9 @@ impl Engine for BiEngine {
         if started.columns.is_empty() && !started.cursor.is_open() {
             return Ok(Outcome::Command(first_word(sql)));
         }
-        let types: Vec<ColumnType> =
-            started.columns.iter().map(|c| bi_type(&c.data_type())).collect();
+        let data_types: Vec<DataType> = started.columns.iter().map(Column::data_type).collect();
+        let types: Vec<(DataType, ColumnType)> =
+            data_types.into_iter().map(|d| (d.clone(), bi_type(&d))).collect();
         let (columns, skip) = announced(sql, &started.columns);
         let rows = CursorRows {
             exec: self.exec.clone(),
@@ -519,7 +521,8 @@ struct CursorRows {
     exec: Rc<RefCell<NodeExecutor>>,
     cursor: Cursor,
     columns: Vec<Column>,
-    types: Vec<ColumnType>,
+    /// The type of each column and the type it is announced as.
+    types: Vec<(DataType, ColumnType)>,
     /// The leading columns the port leaves out ([`announced`]).
     skip: usize,
     cancel: Arc<AtomicBool>,
@@ -554,7 +557,7 @@ impl Rows for CursorRows {
                     .into_iter()
                     .zip(&self.types)
                     .skip(self.skip)
-                    .map(|(v, ty)| bi_value(v, ty))
+                    .map(|(v, (data_type, ty))| bi_value_of(v, data_type, ty))
                     .collect();
                 Some(Ok(values))
             }

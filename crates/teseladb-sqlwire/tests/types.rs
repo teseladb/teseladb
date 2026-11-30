@@ -264,6 +264,24 @@ fn parameters_of_the_types_drivers_bind_beyond_the_contracts_are_taken() {
 }
 
 #[test]
+fn times_of_day_are_announced_and_written_as_the_protocol_writes_them() {
+    assert_eq!((ColumnType::Time.oid(), ColumnType::Time.size()), (1083, 8));
+    assert_eq!(ColumnType::List(Box::new(ColumnType::Time)).oid(), 1183);
+    for (micros, expected) in [
+        (0, "00:00:00"),
+        (45_296_000_000, "12:34:56"),
+        (45_296_500_000, "12:34:56.5"),
+        (86_399_999_999, "23:59:59.999999"),
+    ] {
+        assert_eq!(text(Value::Time(micros), ColumnType::Time).as_deref(), Some(expected));
+    }
+    let value = Value::Time(45_296_000_001);
+    let bytes = to_binary(&value, &ColumnType::Time, UTC).unwrap();
+    assert_eq!(bytes, 45_296_000_001i64.to_be_bytes().to_vec());
+    assert_eq!(parse_param(Some(&bytes), oid::TIME, FORMAT_BINARY, UTC).unwrap(), value);
+}
+
+#[test]
 fn intervals_are_announced_and_written_as_the_protocol_writes_them() {
     let ty = ColumnType::Interval;
     assert_eq!((ty.oid(), ty.size()), (1186, 16));
