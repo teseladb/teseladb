@@ -71,6 +71,10 @@ fn main() {
                 "a_causal_statement_on_followers_reads_at_its_after_cluster_time_without_waiting_for_the_clock",
                 a_causal_statement_on_followers_reads_at_its_after_cluster_time_without_waiting_for_the_clock,
             ),
+            (
+                "a_time_series_gives_its_measurements_not_its_buckets",
+                a_time_series_gives_its_measurements_not_its_buckets,
+            ),
         ],
         &[("node", |a| config(a.join.clone()))],
     );
@@ -529,6 +533,43 @@ fn a_causal_statement_on_followers_reads_at_its_after_cluster_time_without_waiti
     assert_eq!(batch(&r, "firstBatch"), want, "the session's write");
     assert!(took < lag, "the statement waited {took:?}, as long as the leaders' lag {lag:?}");
     assert!(nodes.into_iter().map(|p| p.stop()).all(|s| s.success()));
+}
+
+/// Lane R8: a time series is read through its measurements, which the command unpacks from its
+/// buckets, also on a node whose collections have ranges: no leaf fragment reads its buckets as rows.
+#[cfg(target_os = "linux")]
+fn a_time_series_gives_its_measurements_not_its_buckets() {
+    let node =
+        Node::start(NodeConfig { cores: Some(4), ..config(Vec::new()) }, DiskPlace::Memory, None)
+            .expect("a node");
+    assert!(node.wait_ready(READY));
+    let mut c = Client::new(&node);
+    let create = Document::new()
+        .with("create", "readings")
+        .with("timeseries", Document::new().with("timeField", "t"));
+    let r = c.run(DB, create);
+    assert!(ok(&r), "{r:?}");
+    const DAY_MS: i64 = 86_400_000;
+    let measurements: Vec<Value> = (0..5_i64)
+        .map(|i| {
+            Value::Document(
+                Document::new()
+                    .with("t", Value::DateTime(1_700_000_000_000 + i * 60_000))
+                    .with("m", Value::Int64(i)),
+            )
+        })
+        .chain(std::iter::once(Value::Document(
+            Document::new()
+                .with("t", Value::DateTime(1_700_000_000_000 + 30 * DAY_MS))
+                .with("m", Value::Int64(5)),
+        )))
+        .collect();
+    let r = c.run(DB, Document::new().with("insert", "readings").with("documents", measurements));
+    assert!(ok(&r), "{r:?}");
+    let got = rows(&mut c, "SELECT count(*) AS n, sum(m) AS s FROM readings");
+    let want = Document::new().with("n", Value::Int64(6)).with("s", Value::Int64(15));
+    assert_eq!(got, Ok(vec![want]), "the six measurements, not their buckets");
+    node.stop();
 }
 
 /// The tests run on Linux only (D-177): elsewhere the program does nothing.

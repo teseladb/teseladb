@@ -41,7 +41,7 @@ use teseladb_sqlexec::stage::RangeInfo;
 use teseladb_sqlplan::common::{Result, SqlError, TableReference};
 use teseladb_types::{Bytes, GroupId, NodeId};
 use teseladb_wire::commands::Backend;
-use teseladb_wire::commands::sql::SqlJob;
+use teseladb_wire::commands::sql::{SqlJob, TableData};
 
 use crate::backend::ServerBackend;
 use crate::spill::{ShardSpillDisk, SpillDisk, TempStore};
@@ -192,6 +192,10 @@ pub fn placement(backend: &mut ServerBackend, job: &SqlJob) -> Placement {
     let prefer = replica::replica_preference(pref.as_ref(), linearizable);
     let mut tables = BTreeMap::new();
     for table in &job.tables {
+        // The measurements of a time series were read and unpacked by the command: no fragment reads its buckets.
+        if matches!(table.data, TableData::Documents(_)) {
+            continue;
+        }
         let ns = Namespace { db: table.name.database.clone(), coll: table.name.collection.clone() };
         let Ok(Some(entry)) = backend.collection(&ns) else { continue };
         let (start, end) = teseladb_wire::commands::query::documents_of(&entry);
