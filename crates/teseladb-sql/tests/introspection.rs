@@ -2109,8 +2109,10 @@ fn a_collection_named_pg_index_keeps_its_own_columns_unrewritten() {
 
 #[test]
 fn an_array_of_a_subquery_without_rows_is_the_empty_list() {
+    // The node's array_length is the original's: 0 for the empty list in its first dimension (a NULL list would
+    // give NULL), which psql's `\l` compares with `= 0`.
     let rows = rows_of_statement(
-        "SELECT array_length(array(SELECT _id FROM orders WHERE _id = 'none'), 1) IS NULL, \
+        "SELECT array_length(array(SELECT _id FROM orders WHERE _id = 'none'), 1) = 0, \
          array_to_string(array(SELECT _id FROM orders WHERE _id = 'none'), ',') = '', \
          array(SELECT _id FROM orders WHERE _id = 'none') IS NULL",
     );
