@@ -1,13 +1,18 @@
 //! The protocol's catalogue: `pg_namespace`, `pg_class`, `pg_attribute`, `pg_type`, `pg_database`, `pg_description`,
 //! `pg_index`, `pg_constraint`, `pg_attrdef`, `pg_roles`, `pg_settings`, `pg_tables`, `pg_views`, `pg_range`,
-//! `pg_enum`, `pg_proc` and `pg_am`.
+//! `pg_enum`, `pg_proc` and `pg_am` (contracts/bi-wire.md), and those the traces of the tools read besides (T176):
+//! `pg_collation`, `pg_extension`, `pg_inherits`, `pg_policy`, `pg_statistic_ext`, `pg_publication`,
+//! `pg_publication_namespace`, `pg_publication_rel`, `pg_matviews` and `pg_stat_user_tables`, empty or with what
+//! a node has (no inheritance, policies, statistics objects, publications or materialized views).
 //!
 //! Identifiers are given in a fixed order for each statement: the two catalogue schemas keep the protocol's own
 //! (11 and [`INFORMATION_SCHEMA_OID`]); each database is a schema from [`FIRST_SCHEMA_OID`]; each relation takes
 //! two from [`FIRST_RELATION_OID`], its own and its primary key's index; the user is role [`USER_OID`].
 
 use super::table::{Cell, Kind, batch};
-use super::{CatalogTable, INFORMATION_SCHEMA, PG_CATALOG, RelationKind, Visible, pg_types};
+use super::{
+    CatalogTable, INFORMATION_SCHEMA, PG_CATALOG, Relation, RelationKind, Visible, pg_types,
+};
 use crate::catalog::TableName;
 use crate::schema::ID_COLUMN;
 use crate::vars::Vars;
@@ -26,10 +31,36 @@ pub const FIRST_RELATION_OID: i64 = 100_000;
 pub const FIRST_CONSTRAINT_OID: i64 = 200_000;
 /// The identifier of the session's user.
 pub const USER_OID: i64 = 10;
+/// The identifier the protocol gives `pg_class` itself, which the tools name as `'pg_class'::regclass`.
+pub const PG_CLASS_OID: i64 = 1_259;
 /// The protocol's number of the UTF8 encoding.
 const UTF8_ENCODING: i64 = 6;
+/// The access method of the tables.
+const HEAP_OID: i64 = 2;
 /// The access method of the primary keys.
 const BTREE_OID: i64 = 403;
+/// The collation every text column has.
+const DEFAULT_COLLATION_OID: i64 = 100;
+
+/// The tables of the catalogue a node never has rows in: no defaults, comments, enumerations, ranges, collations
+/// other than the bytes' order, extensions, inheritance, policies, statistics objects, publications or
+/// materialized views. A statement that reads one of them in its `FROM` has no rows, so the syntax rewrite may drop
+/// what such a statement would only compute per row ([`super::syntax`]).
+pub const ALWAYS_EMPTY: [&str; 13] = [
+    "pg_attrdef",
+    "pg_collation",
+    "pg_description",
+    "pg_enum",
+    "pg_extension",
+    "pg_inherits",
+    "pg_matviews",
+    "pg_policy",
+    "pg_publication",
+    "pg_publication_namespace",
+    "pg_publication_rel",
+    "pg_range",
+    "pg_statistic_ext",
+];
 
 /// The functions of the introspection, as `pg_proc` lists them, with the type each gives.
 const FUNCTIONS: [(&str, i64); 14] = [
@@ -53,6 +84,57 @@ fn int(n: usize) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
 }
 
+/// A relation the user can list with the identifiers the catalogue gives it.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Numbered<'a> {
+    /// Its schema: the database's name.
+    pub schema: &'a str,
+    /// The identifier of its schema.
+    pub schema_oid: i64,
+    /// The relation.
+    pub relation: &'a Relation,
+    /// Its identifier; its primary key's index is the next one.
+    pub oid: i64,
+    /// The identifier of its primary key's constraint.
+    pub constraint_oid: i64,
+    /// Whether it has a primary key: a collection with `_id`.
+    pub keyed: bool,
+}
+
+impl Numbered<'_> {
+    /// The identifier of its primary key's index.
+    pub fn index_oid(&self) -> i64 {
+        self.oid + 1
+    }
+
+    /// The place of `_id` among its columns, from 1.
+    pub fn id_number(&self) -> i64 {
+        self.relation.schema.index_of(ID_COLUMN).map_or(1, |at| int(at + 1))
+    }
+}
+
+/// Every relation of `visible` with its identifiers, in the order the catalogue gives them.
+pub(super) fn numbered(visible: &Visible) -> Vec<Numbered<'_>> {
+    let mut out = Vec::new();
+    for (d, database) in visible.databases.iter().enumerate() {
+        let schema_oid = FIRST_SCHEMA_OID + int(d);
+        for relation in &database.relations {
+            let number = int(out.len());
+            let keyed =
+                relation.kind == RelationKind::Table && relation.schema.index_of(ID_COLUMN).is_ok();
+            out.push(Numbered {
+                schema: database.name.as_str(),
+                schema_oid,
+                relation,
+                oid: FIRST_RELATION_OID + 2 * number,
+                constraint_oid: FIRST_CONSTRAINT_OID + number,
+                keyed,
+            });
+        }
+    }
+    out
+}
+
 /// The tables of the protocol's catalogue for `visible` and the session's `vars`.
 pub(super) fn tables(visible: &Visible, vars: &Vars) -> Vec<CatalogTable> {
     let user: Cell = visible.user.as_str().into();
@@ -61,89 +143,124 @@ pub(super) fn tables(visible: &Visible, vars: &Vars) -> Vec<CatalogTable> {
         vec![INFORMATION_SCHEMA_OID.into(), INFORMATION_SCHEMA.into(), USER_OID.into()],
     ];
     let mut databases = Vec::new();
-    let (mut classes, mut attributes, mut indexes, mut constraints) =
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let (mut pg_tables, mut pg_views) = (Vec::new(), Vec::new());
-    let mut relation_number = 0;
     for (d, database) in visible.databases.iter().enumerate() {
-        let schema_oid = FIRST_SCHEMA_OID + int(d);
         let schema: Cell = database.name.as_str().into();
-        namespaces.push(vec![schema_oid.into(), schema.clone(), USER_OID.into()]);
+        namespaces.push(vec![(FIRST_SCHEMA_OID + int(d)).into(), schema.clone(), USER_OID.into()]);
         databases.push(vec![
             (FIRST_DATABASE_OID + int(d)).into(),
-            schema.clone(),
+            schema,
             USER_OID.into(),
             UTF8_ENCODING.into(),
             "C".into(),
             "C".into(),
             true.into(),
             false.into(),
+            "c".into(),
+            Cell::Null,
+            Cell::Null,
+            Cell::Null,
         ]);
-        for relation in &database.relations {
-            let oid = FIRST_RELATION_OID + 2 * relation_number;
-            let constraint_oid = FIRST_CONSTRAINT_OID + relation_number;
-            relation_number += 1;
-            let name: Cell = relation.name.as_str().into();
-            let is_table = relation.kind == RelationKind::Table;
-            let keyed = is_table && relation.schema.index_of(ID_COLUMN).is_ok();
-            let relkind = if is_table { "r" } else { "v" };
-            classes.push(class_row(oid, name.clone(), schema_oid, relkind, keyed));
-            for (at, field) in relation.schema.fields().iter().enumerate() {
-                attributes.push(vec![
-                    oid.into(),
-                    field.name().as_str().into(),
-                    i64::from(pg_types::of(field.data_type()).oid).into(),
-                    int(at + 1).into(),
-                    (!field.is_nullable()).into(),
-                    false.into(),
-                    false.into(),
-                    Cell::Int(-1),
-                ]);
-            }
-            match &relation.kind {
-                RelationKind::Table => pg_tables.push(vec![
+    }
+    let (mut classes, mut attributes, mut indexes, mut constraints) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut pg_tables, mut pg_views, mut statistics) = (Vec::new(), Vec::new(), Vec::new());
+    for numbered in numbered(visible) {
+        let relation = numbered.relation;
+        let schema: Cell = numbered.schema.into();
+        let name: Cell = relation.name.as_str().into();
+        let is_table = relation.kind == RelationKind::Table;
+        let relkind = if is_table { "r" } else { "v" };
+        classes.push(class_row(
+            numbered.oid,
+            name.clone(),
+            numbered.schema_oid,
+            relkind,
+            numbered.keyed,
+        ));
+        for (at, field) in relation.schema.fields().iter().enumerate() {
+            let pg = pg_types::of(field.data_type());
+            let collation = if pg.category == "S" { DEFAULT_COLLATION_OID } else { 0 };
+            attributes.push(vec![
+                numbered.oid.into(),
+                field.name().as_str().into(),
+                i64::from(pg.oid).into(),
+                int(at + 1).into(),
+                (!field.is_nullable()).into(),
+                false.into(),
+                false.into(),
+                Cell::Int(-1),
+                collation.into(),
+                "".into(),
+                "".into(),
+            ]);
+        }
+        match &relation.kind {
+            RelationKind::Table => {
+                pg_tables.push(vec![
                     schema.clone(),
                     name.clone(),
                     user.clone(),
                     Cell::Null,
-                    keyed.into(),
+                    numbered.keyed.into(),
                     false.into(),
                     false.into(),
                     false.into(),
-                ]),
-                RelationKind::View { definition } => pg_views.push(vec![
+                ]);
+                statistics.push(vec![
+                    numbered.oid.into(),
                     schema.clone(),
                     name.clone(),
-                    user.clone(),
-                    definition.as_str().into(),
-                ]),
-            }
-            if keyed {
-                let key = super::information_schema::primary_key_name(&relation.name);
-                let id_number = relation.schema.index_of(ID_COLUMN).map_or(1, |at| int(at + 1));
-                classes.push(class_row(oid + 1, key.as_str().into(), schema_oid, "i", false));
-                indexes.push(vec![
-                    (oid + 1).into(),
-                    oid.into(),
-                    true.into(),
-                    true.into(),
-                    id_number.to_string().into(),
-                ]);
-                constraints.push(vec![
-                    constraint_oid.into(),
-                    key.as_str().into(),
-                    schema_oid.into(),
-                    "p".into(),
-                    oid.into(),
-                    (oid + 1).into(),
-                    format!("{{{id_number}}}").into(),
+                    Cell::Null,
                 ]);
             }
+            RelationKind::View { definition } => pg_views.push(vec![
+                schema.clone(),
+                name.clone(),
+                user.clone(),
+                definition.as_str().into(),
+            ]),
+        }
+        if numbered.keyed {
+            let key = super::information_schema::primary_key_name(&relation.name);
+            let id_number = numbered.id_number();
+            classes.push(class_row(
+                numbered.index_oid(),
+                key.as_str().into(),
+                numbered.schema_oid,
+                "i",
+                false,
+            ));
+            indexes.push(vec![
+                numbered.index_oid().into(),
+                numbered.oid.into(),
+                true.into(),
+                true.into(),
+                id_number.to_string().into(),
+                false.into(),
+                true.into(),
+                false.into(),
+            ]);
+            constraints.push(vec![
+                numbered.constraint_oid.into(),
+                key.as_str().into(),
+                numbered.schema_oid.into(),
+                "p".into(),
+                numbered.oid.into(),
+                numbered.index_oid().into(),
+                Cell::IntList(vec![id_number]),
+                false.into(),
+                false.into(),
+                false.into(),
+                0_i64.into(),
+                0_i64.into(),
+                Cell::Null,
+            ]);
         }
     }
     let types: Vec<Vec<Cell>> = pg_types::TYPES
         .iter()
         .map(|t| {
+            let collation = if t.category == "S" { DEFAULT_COLLATION_OID } else { 0 };
             vec![
                 i64::from(t.oid).into(),
                 t.name.into(),
@@ -158,6 +275,7 @@ pub(super) fn tables(visible: &Visible, vars: &Vars) -> Vec<CatalogTable> {
                 false.into(),
                 0_i64.into(),
                 ",".into(),
+                collation.into(),
             ]
         })
         .collect();
@@ -205,12 +323,11 @@ pub(super) fn tables(visible: &Visible, vars: &Vars) -> Vec<CatalogTable> {
         })
         .collect();
     let am = vec![
-        vec![2_i64.into(), "heap".into(), "t".into()],
+        vec![HEAP_OID.into(), "heap".into(), "t".into()],
         vec![BTREE_OID.into(), "btree".into(), "i".into()],
     ];
-    let name = |table: &str| TableName::new(PG_CATALOG, table);
     let table = |table: &str, columns: &[(&str, Kind)], rows: &[Vec<Cell>]| CatalogTable {
-        name: name(table),
+        name: TableName::new(PG_CATALOG, table),
         rows: batch(columns, rows),
     };
     vec![
@@ -231,11 +348,27 @@ pub(super) fn tables(visible: &Visible, vars: &Vars) -> Vec<CatalogTable> {
         table("pg_enum", &ENUM, &[]),
         table("pg_proc", &PROC, &procs),
         table("pg_am", &AM, &am),
+        // The text columns name the default collation (attcollation = typcollation), which has no row: psql's
+        // `\d` asks for a collation only where they differ.
+        table("pg_collation", &COLLATION, &[]),
+        table("pg_extension", &EXTENSION, &[]),
+        table("pg_inherits", &INHERITS, &[]),
+        table("pg_policy", &POLICY, &[]),
+        table("pg_statistic_ext", &STATISTIC_EXT, &[]),
+        table("pg_publication", &PUBLICATION, &[]),
+        table("pg_publication_namespace", &PUBLICATION_NAMESPACE, &[]),
+        table("pg_publication_rel", &PUBLICATION_REL, &[]),
+        table("pg_matviews", &MATVIEWS, &[]),
+        table("pg_stat_user_tables", &STAT_USER_TABLES, &statistics),
     ]
 }
 
 fn class_row(oid: i64, name: Cell, namespace: i64, relkind: &str, has_index: bool) -> Vec<Cell> {
-    let access_method = if relkind == "i" { BTREE_OID } else { 0 };
+    let access_method = match relkind {
+        "i" => BTREE_OID,
+        "r" => HEAP_OID,
+        _ => 0,
+    };
     vec![
         oid.into(),
         name,
@@ -247,13 +380,23 @@ fn class_row(oid: i64, name: Cell, namespace: i64, relkind: &str, has_index: boo
         "p".into(),
         false.into(),
         Cell::Float(-1.0),
+        0_i64.into(),
+        false.into(),
+        false.into(),
+        false.into(),
+        false.into(),
+        0_i64.into(),
+        0_i64.into(),
+        "d".into(),
+        0_i64.into(),
+        Cell::Null,
     ]
 }
 
 const NAMESPACE: [(&str, Kind); 3] =
     [("oid", Kind::Int), ("nspname", Kind::Text), ("nspowner", Kind::Int)];
 
-const CLASS: [(&str, Kind); 10] = [
+const CLASS: [(&str, Kind); 20] = [
     ("oid", Kind::Int),
     ("relname", Kind::Text),
     ("relnamespace", Kind::Int),
@@ -264,9 +407,19 @@ const CLASS: [(&str, Kind); 10] = [
     ("relpersistence", Kind::Text),
     ("relispartition", Kind::Bool),
     ("reltuples", Kind::Float),
+    ("relchecks", Kind::Int),
+    ("relhasrules", Kind::Bool),
+    ("relhastriggers", Kind::Bool),
+    ("relrowsecurity", Kind::Bool),
+    ("relforcerowsecurity", Kind::Bool),
+    ("reltablespace", Kind::Int),
+    ("reloftype", Kind::Int),
+    ("relreplident", Kind::Text),
+    ("reltoastrelid", Kind::Int),
+    ("relpartbound", Kind::Text),
 ];
 
-const ATTRIBUTE: [(&str, Kind); 8] = [
+const ATTRIBUTE: [(&str, Kind); 11] = [
     ("attrelid", Kind::Int),
     ("attname", Kind::Text),
     ("atttypid", Kind::Int),
@@ -275,9 +428,12 @@ const ATTRIBUTE: [(&str, Kind); 8] = [
     ("attisdropped", Kind::Bool),
     ("atthasdef", Kind::Bool),
     ("atttypmod", Kind::Int),
+    ("attcollation", Kind::Int),
+    ("attidentity", Kind::Text),
+    ("attgenerated", Kind::Text),
 ];
 
-const TYPE: [(&str, Kind); 13] = [
+const TYPE: [(&str, Kind); 14] = [
     ("oid", Kind::Int),
     ("typname", Kind::Text),
     ("typnamespace", Kind::Int),
@@ -291,9 +447,10 @@ const TYPE: [(&str, Kind); 13] = [
     ("typnotnull", Kind::Bool),
     ("typrelid", Kind::Int),
     ("typdelim", Kind::Text),
+    ("typcollation", Kind::Int),
 ];
 
-const DATABASE: [(&str, Kind); 8] = [
+const DATABASE: [(&str, Kind); 12] = [
     ("oid", Kind::Int),
     ("datname", Kind::Text),
     ("datdba", Kind::Int),
@@ -302,6 +459,10 @@ const DATABASE: [(&str, Kind); 8] = [
     ("datctype", Kind::Text),
     ("datallowconn", Kind::Bool),
     ("datistemplate", Kind::Bool),
+    ("datlocprovider", Kind::Text),
+    ("datlocale", Kind::Text),
+    ("daticurules", Kind::Text),
+    ("datacl", Kind::TextList),
 ];
 
 const DESCRIPTION: [(&str, Kind); 4] = [
@@ -311,22 +472,31 @@ const DESCRIPTION: [(&str, Kind); 4] = [
     ("description", Kind::Text),
 ];
 
-const INDEX: [(&str, Kind); 5] = [
+const INDEX: [(&str, Kind); 8] = [
     ("indexrelid", Kind::Int),
     ("indrelid", Kind::Int),
     ("indisunique", Kind::Bool),
     ("indisprimary", Kind::Bool),
     ("indkey", Kind::Text),
+    ("indisclustered", Kind::Bool),
+    ("indisvalid", Kind::Bool),
+    ("indisreplident", Kind::Bool),
 ];
 
-const CONSTRAINT: [(&str, Kind); 7] = [
+const CONSTRAINT: [(&str, Kind); 13] = [
     ("oid", Kind::Int),
     ("conname", Kind::Text),
     ("connamespace", Kind::Int),
     ("contype", Kind::Text),
     ("conrelid", Kind::Int),
     ("conindid", Kind::Int),
-    ("conkey", Kind::Text),
+    ("conkey", Kind::IntList),
+    ("condeferrable", Kind::Bool),
+    ("condeferred", Kind::Bool),
+    ("conperiod", Kind::Bool),
+    ("conparentid", Kind::Int),
+    ("confrelid", Kind::Int),
+    ("confkey", Kind::IntList),
 ];
 
 const ATTRDEF: [(&str, Kind); 4] =
@@ -394,3 +564,65 @@ const PROC: [(&str, Kind); 6] = [
 ];
 
 const AM: [(&str, Kind); 3] = [("oid", Kind::Int), ("amname", Kind::Text), ("amtype", Kind::Text)];
+
+const COLLATION: [(&str, Kind); 3] =
+    [("oid", Kind::Int), ("collname", Kind::Text), ("collnamespace", Kind::Int)];
+
+const EXTENSION: [(&str, Kind); 3] =
+    [("oid", Kind::Int), ("extname", Kind::Text), ("extversion", Kind::Text)];
+
+const INHERITS: [(&str, Kind); 4] = [
+    ("inhrelid", Kind::Int),
+    ("inhparent", Kind::Int),
+    ("inhseqno", Kind::Int),
+    ("inhdetachpending", Kind::Bool),
+];
+
+const POLICY: [(&str, Kind); 8] = [
+    ("oid", Kind::Int),
+    ("polname", Kind::Text),
+    ("polrelid", Kind::Int),
+    ("polcmd", Kind::Text),
+    ("polpermissive", Kind::Bool),
+    ("polroles", Kind::IntList),
+    ("polqual", Kind::Text),
+    ("polwithcheck", Kind::Text),
+];
+
+const STATISTIC_EXT: [(&str, Kind); 6] = [
+    ("oid", Kind::Int),
+    ("stxrelid", Kind::Int),
+    ("stxname", Kind::Text),
+    ("stxnamespace", Kind::Int),
+    ("stxkind", Kind::TextList),
+    ("stxstattarget", Kind::Int),
+];
+
+const PUBLICATION: [(&str, Kind); 3] =
+    [("oid", Kind::Int), ("pubname", Kind::Text), ("puballtables", Kind::Bool)];
+
+const PUBLICATION_NAMESPACE: [(&str, Kind); 3] =
+    [("oid", Kind::Int), ("pnpubid", Kind::Int), ("pnnspid", Kind::Int)];
+
+const PUBLICATION_REL: [(&str, Kind); 5] = [
+    ("oid", Kind::Int),
+    ("prpubid", Kind::Int),
+    ("prrelid", Kind::Int),
+    ("prqual", Kind::Text),
+    ("prattrs", Kind::IntList),
+];
+
+const MATVIEWS: [(&str, Kind); 4] = [
+    ("schemaname", Kind::Text),
+    ("matviewname", Kind::Text),
+    ("matviewowner", Kind::Text),
+    ("definition", Kind::Text),
+];
+
+/// The node keeps no estimate of a collection's rows here: `n_live_tup` is NULL, which the tools take as unknown.
+const STAT_USER_TABLES: [(&str, Kind); 4] = [
+    ("relid", Kind::Int),
+    ("schemaname", Kind::Text),
+    ("relname", Kind::Text),
+    ("n_live_tup", Kind::Int),
+];

@@ -2050,6 +2050,10 @@ impl Backend for TxnBackend<'_> {
         self.inner.set_read_preference(pref);
     }
 
+    fn set_linearizable_on_chosen(&mut self, on: bool) {
+        self.inner.set_linearizable_on_chosen(on);
+    }
+
     fn txn_memory_budget(&self) -> usize {
         self.inner.txn_memory_budget()
     }

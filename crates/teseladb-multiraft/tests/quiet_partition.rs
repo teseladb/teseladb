@@ -44,6 +44,30 @@ fn a_quiet_group_elects_a_new_leader_when_its_leader_is_cut_off_silently() {
     assert!(c.sm(l).data.ends_with(b"b"));
 }
 
+/// A peer whose connections stay open but that answers nothing (a paused process, packets dropped) turns silent for
+/// every other node once the pings of their cores no longer hear it, quiescent groups or not; the others stay heard
+/// (025 FR-025: the native SQL counts a peer that turns silent as lost).
+#[test]
+fn a_peer_that_answers_nothing_turns_silent_and_the_others_stay_heard() {
+    let mut c = Cluster::new(3);
+    let l = c.elect();
+    c.propose(l, b"a").unwrap();
+    c.ticks(400);
+    assert!(c.nodes.values().all(|n| n.core.is_quiesced(G)), "quiescent");
+    for n in c.nodes.keys().copied().collect::<Vec<_>>() {
+        assert!(c.nodes[&n].core.silent_peers(c.now).is_empty(), "quiet groups still ping");
+    }
+    let others = c.others(l);
+    let (f, g) = (others[0], others[1]);
+    c.isolate(g);
+    c.ticks(ELECT_WITHIN_TICKS);
+    assert_eq!(c.nodes[&f].core.silent_peers(c.now), vec![g]);
+    assert_eq!(c.nodes[&l].core.silent_peers(c.now), vec![g]);
+    c.heal();
+    c.ticks(100);
+    assert!(c.nodes[&f].core.silent_peers(c.now).is_empty(), "heard again");
+}
+
 /// A quiet follower that stops hearing another follower stays quiet: only its leader's silence
 /// wakes it.
 #[test]

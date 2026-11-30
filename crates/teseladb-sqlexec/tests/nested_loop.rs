@@ -114,6 +114,23 @@ fn a_cross_join_gives_every_pair_with_a_bounded_step() {
 }
 
 #[test]
+fn a_right_side_given_as_slices_of_one_batch_weighs_that_batch_once() {
+    // A right side of 1,000 rows (8,000 bytes) given in ten slices of one batch, as an operator gives a batch in
+    // steps, kept within 16 KiB: weighed slice by slice it would be counted ten times.
+    let (left_schema, left) = side("a", vec![1, 2, 3], 37);
+    let right_schema = Rc::new(Schema::new(vec![Field::new("b", DataType::Int64, false)]));
+    let column: ArrayRef = Rc::new(Int64Array::from_iter_values(0..1_000));
+    let whole = RecordBatch::try_new(right_schema.clone(), vec![column]).expect("a batch");
+    let slices = (0..1_000).step_by(100).map(|from| whole.slice(from, 100)).collect();
+    let right = Node::leaf(Box::new(BatchSource::new(right_schema.clone(), slices)));
+    let op =
+        NestedLoopJoin::try_new(JoinType::Cross, left_schema, right_schema, None).expect("a join");
+    let env = env().with_operator_memory_limit(16 << 10);
+    let (out, _) = run_with(&env, &mut Node::new(Box::new(op), vec![left, right]), Some(97));
+    assert_eq!(out.iter().map(|batch| batch.num_rows()).sum::<usize>(), 3_000);
+}
+
+#[test]
 fn the_nested_loop_gives_the_same_batches_under_any_budget() {
     assert_contract("nested loop", || {
         join(JoinType::Inner, (0..120).collect(), (0..40).collect(), true)

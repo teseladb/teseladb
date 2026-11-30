@@ -88,13 +88,14 @@ impl SqlSchema {
         Ok(Self::new(fields.iter().map(|field| field.as_ref().clone()).collect(), source))
     }
 
-    /// The schema of the table: `_id` first, the columns of the fields, then `_doc`.
+    /// The schema of the table: `_id` first, the columns of the fields, then `_doc`. `_id` is never NULL, whatever
+    /// the declared schema says, as every document has one (the introspection reports it as `NOT NULL`).
     pub fn table_schema(&self) -> Schema {
         let id = self
             .columns
             .iter()
             .find(|column| column.name() == ID_COLUMN)
-            .cloned()
+            .map(|column| column.clone().with_nullable(false))
             .unwrap_or_else(|| Field::new(ID_COLUMN, DEFAULT_ID_TYPE, false));
         let mut fields = vec![id];
         fields.extend(self.columns.iter().filter(|column| column.name() != ID_COLUMN).cloned());

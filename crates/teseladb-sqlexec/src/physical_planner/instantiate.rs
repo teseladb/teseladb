@@ -4,12 +4,14 @@ use std::rc::Rc;
 
 use teseladb_sqlplan::common::{Result, SqlError};
 
-use super::{OperatorSpec, PhysicalPlan, ScanSpec};
-use crate::aggregate::HashAggregate;
+use teseladb_columns::datatypes::SchemaRef;
+
+use super::{AggregateLimit, AggregateSpec, OperatorSpec, PhysicalPlan, ScanSpec};
+use crate::aggregate::{AggregateMode, DistinctLimit, HashAggregate, TopKAggregate};
 use crate::driver::{Node, PlanStats};
 use crate::expand::Expand;
 use crate::filter::Filter;
-use crate::join::{HashJoin, NestedLoopJoin, choose_build_side};
+use crate::join::{HashJoin, NestedLoopJoin};
 use crate::limit::Limit;
 use crate::operator::Operator;
 use crate::physical_expr::conjunction;
@@ -25,6 +27,45 @@ use crate::window::WindowOperator;
 /// The most rows a sort with a limit keeps in the heap of the top-k; past them it is the external sort with a limit,
 /// which can spill.
 pub const TOP_K_MAX_ROWS: usize = 1 << 16;
+
+/// The operator of an aggregation a limit above it bounds, giving `schema`; `None` when it has no bound or the bound
+/// does not apply to its half (a top-k bounds the whole aggregation and its partial half; its final half merges the
+/// candidates whole).
+fn limited_aggregate(
+    spec: &AggregateSpec,
+    schema: &SchemaRef,
+) -> Result<Option<Box<dyn Operator>>> {
+    let op: Box<dyn Operator> = match spec.limit {
+        Some(AggregateLimit::Distinct(limit)) if spec.aggregates.is_empty() => {
+            let keys = spec.group_by.iter().map(|(expr, _)| Rc::clone(expr)).collect();
+            Box::new(DistinctLimit::try_new(keys, &spec.input_schema, Rc::clone(schema), limit)?)
+        }
+        Some(AggregateLimit::TopK { limit, options })
+            if spec.mode != AggregateMode::Final && spec.aggregates.len() <= 1 =>
+        {
+            let [(key, _)] = spec.group_by.as_slice() else { return Ok(None) };
+            let value = match spec.aggregates.first() {
+                Some(aggregate) => {
+                    let Some(argument) = aggregate.expressions().into_iter().next() else {
+                        return Ok(None);
+                    };
+                    Some(argument)
+                }
+                None => None,
+            };
+            Box::new(TopKAggregate::try_new(
+                Rc::clone(key),
+                value,
+                options,
+                &spec.input_schema,
+                Rc::clone(schema),
+                limit,
+            )?)
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(op))
+}
 
 /// Gives the operators that read the tables: the seam between the execution and the store of the node.
 pub trait ScanFactory {
@@ -139,15 +180,18 @@ impl PhysicalPlan {
                 id_name,
                 &input(0)?.schema,
             )?),
-            OperatorSpec::Aggregate(spec) => Box::new(
-                HashAggregate::try_new(
-                    spec.mode,
-                    spec.group_by.clone(),
-                    spec.aggregates.clone(),
-                    Rc::clone(&spec.input_schema),
-                )?
-                .with_filters(spec.filters.clone()),
-            ),
+            OperatorSpec::Aggregate(spec) => match limited_aggregate(spec, &self.schema)? {
+                Some(op) => op,
+                None => Box::new(
+                    HashAggregate::try_new(
+                        spec.mode,
+                        spec.group_by.clone(),
+                        spec.aggregates.clone(),
+                        Rc::clone(&spec.input_schema),
+                    )?
+                    .with_filters(spec.filters.clone()),
+                ),
+            },
             OperatorSpec::Sort { exprs, fetch } => {
                 let schema = Rc::clone(&input(0)?.schema);
                 match fetch {
@@ -168,7 +212,6 @@ impl PhysicalPlan {
             }
             OperatorSpec::HashJoin(spec) => {
                 let (left, right) = (input(0)?, input(1)?);
-                let build = choose_build_side(spec.kind, left.rows, right.rows);
                 Box::new(
                     HashJoin::try_new(
                         spec.kind,
@@ -176,7 +219,7 @@ impl PhysicalPlan {
                         Rc::clone(&right.schema),
                         spec.left_keys.clone(),
                         spec.right_keys.clone(),
-                        build,
+                        spec.build,
                     )?
                     .with_filter(spec.filter.clone())
                     .with_null_equal(spec.null_equal)

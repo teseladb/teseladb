@@ -20,12 +20,12 @@ use teseladb_sqlplan::common::{Result, SqlError};
 use teseladb_columns::schema::SortOptions;
 use teseladb_sqlplan::physical_common::sort_expr::PhysicalSortExpr;
 
-use crate::aggregate::{AggregateMode, HashAggregate};
+use crate::aggregate::{AggregateMode, HashAggregate, TopKAggregate};
 use crate::driver::Node;
 use crate::error;
 use crate::filter::Filter;
 use crate::fragment::{
-    AggregateSpec, ExprSpec, FragmentSpec, OrderSpec, OutKind, OutSpec, PartialSpec,
+    AggregateSpec, ExprSpec, FragmentSpec, OrderSpec, OutKind, OutSpec, PartialSpec, PartialTop,
     ScanSpec as FragmentScan, StatementSpec,
 };
 use crate::fragment_expr::{NodeFunctions, physical_of, spec_of};
@@ -35,7 +35,7 @@ use crate::physical_expr::aggregate::AggregateExprBuilder;
 use crate::physical_expr::{PhysicalExpr, conjunction_opt};
 use crate::physical_planner::{OperatorSpec, ScanSpec};
 use crate::project::Projection;
-use crate::stage::{ExchangeKind, Stage, StageKind, StagedPlan};
+use crate::stage::{ExchangeKind, Stage, StageKind, StagedPlan, split_aggregate};
 use crate::topk::TopK;
 
 /// The filter of `filters` as a specification, if a fragment can carry it: the plan applies the scan's filters again
@@ -174,6 +174,8 @@ pub fn leaf_spec(
         }
         ExchangeKind::Broadcast => spec.out.kind = OutKind::Broadcast,
         ExchangeKind::Gather => spec.out.kind = OutKind::Gather,
+        // The opener resolves each fragment's own partition (`keyed::resolve_local`).
+        ExchangeKind::Local => spec.out.kind = OutKind::Local(0),
     }
     Ok(spec)
 }
@@ -233,7 +235,10 @@ pub fn fragment_operators(
     }
     let reduce: Option<Box<dyn Operator>> = match &spec.partial {
         None => None,
-        Some(PartialSpec::Aggregate { group_by, aggregates }) => {
+        Some(PartialSpec::Aggregate { group_by, aggregates, top: Some(top) }) => {
+            Some(partial_top(group_by, aggregates, top, &schema, functions, config)?)
+        }
+        Some(PartialSpec::Aggregate { group_by, aggregates, top: None }) => {
             Some(Box::new(partial_aggregate(group_by, aggregates, &schema, functions, config)?))
         }
         Some(PartialSpec::TopK { order, limit }) => {
@@ -290,6 +295,60 @@ fn partial_aggregate(
     .with_filters(parts.filters))
 }
 
+/// The partial half of an aggregation a top-k above bounds ([`PartialTop`]): at most `limit` groups by its one key,
+/// each with the value of its single `min` or `max` (or its key) as the state the final half merges. An aggregation
+/// whose shape does not take the bound gets the unbounded partial half, which gives the same rows.
+fn partial_top(
+    group_by: &[(String, ExprSpec)],
+    aggregates: &[AggregateSpec],
+    top: &PartialTop,
+    schema: &SchemaRef,
+    functions: &NodeFunctions,
+    config: &Rc<ConfigOptions>,
+) -> Result<Box<dyn Operator>> {
+    let parts = aggregation_of(group_by, aggregates, schema, functions, config)?;
+    let (_, last) = split_aggregate(&parts)?;
+    let states = last.input_schema;
+    let value = match parts.aggregates.as_slice() {
+        [] => Some(None),
+        [aggregate] => match aggregate.expressions().as_slice() {
+            [argument] => Some(Some(Rc::clone(argument))),
+            _ => None,
+        },
+        _ => None,
+    };
+    let limit = usize::try_from(top.limit).ok().filter(|&limit| limit > 0);
+    let bounded = match (parts.group_by.as_slice(), value, limit) {
+        ([(key, _)], Some(value), Some(limit))
+            if parts.filters.iter().all(Option::is_none)
+                && states.fields().len() == 1 + parts.aggregates.len() =>
+        {
+            let options = SortOptions { descending: top.descending, nulls_first: top.nulls_first };
+            Some(TopKAggregate::try_new(
+                Rc::clone(key),
+                value,
+                options,
+                &parts.input_schema,
+                Rc::clone(&states),
+                limit,
+            )?)
+        }
+        _ => None,
+    };
+    if let Some(bounded) = bounded {
+        return Ok(Box::new(bounded));
+    }
+    Ok(Box::new(
+        HashAggregate::try_new(
+            AggregateMode::Partial,
+            parts.group_by,
+            parts.aggregates,
+            parts.input_schema,
+        )?
+        .with_filters(parts.filters),
+    ))
+}
+
 /// The aggregation of `group_by` and `aggregates` over the rows of `schema`, as the physical plan holds it, in its
 /// partial mode: what the partial half of a fragment and the final half of a keyed stage are both built from.
 ///
@@ -343,5 +402,6 @@ pub(crate) fn aggregation_of(
         aggregates: built,
         filters,
         input_schema: Rc::clone(schema),
+        limit: None,
     })
 }

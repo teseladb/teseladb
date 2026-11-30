@@ -10,7 +10,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use teseladb_objstore::client::{Op, Reply};
-use teseladb_wire::archive_reads::{FileEntries, FileRows, damaged_file, unreachable_store};
+use teseladb_wire::archive_reads::{
+    FileEntries, FileRows, ReleasedFile, damaged_file, unreachable_store,
+};
 use teseladb_wire::error::CommandError;
 
 use crate::archive_job::ArchiveConfig;
@@ -49,6 +51,12 @@ fn kept(m: &Mutex<Kept>) -> std::sync::MutexGuard<'_, Kept> {
     k
 }
 
+/// The error of a read whose file the store says it does not have: `DataCorruptionDetected`
+/// (347), which drivers do not retry; only a store that does not answer is `HostUnreachable` (6).
+fn missing_object(object: &str) -> CommandError {
+    damaged_file(object, "the store has no such object")
+}
+
 /// The store of the reads of released windows and the files they took.
 pub struct ArchiveFiles {
     config: ArchiveConfig,
@@ -73,6 +81,19 @@ impl ArchiveFiles {
         ArchiveFiles { config, kept: Mutex::new(Kept::default()) }
     }
 
+    /// Whether this node encrypts at rest without a PKI to share the archive keys with the other
+    /// nodes (`crate::archive_keys::UNSHARED`).
+    #[must_use]
+    pub fn keys_unshared(&self) -> bool {
+        self.config.encryption.is_some() && self.config.shared.is_none()
+    }
+
+    /// The node's archive configuration: its rings and the keys it took, shared with its job.
+    #[must_use]
+    pub fn config(&self) -> &ArchiveConfig {
+        &self.config
+    }
+
     /// The entries of the index whose keys start with `prefix` that the documents of object
     /// `object` give, as inserts of them would write them with the collection's rules `rules`
     /// ([`teseladb_wire::archive_reads::file_entries`]), in key order. They are kept with the
@@ -84,15 +105,15 @@ impl ArchiveFiles {
     /// As [`ArchiveFiles::rows`], and a document whose entries cannot be made.
     pub fn entries(
         &self,
-        object: &str,
+        file: &ReleasedFile,
         prefix: &[u8],
         rules: &teseladb_wire::commands::mutation::Rules,
     ) -> Result<FileEntries, CommandError> {
-        let name = (object.to_owned(), prefix.to_vec());
+        let name = (file.object.clone(), prefix.to_vec());
         if let Some(entries) = kept(&self.kept).entries.get(&name) {
             return Ok(Arc::clone(entries));
         }
-        let rows = self.rows(object)?;
+        let rows = self.rows(file)?;
         let entries = teseladb_wire::archive_reads::file_entries(rules, prefix, &rows)?;
         let size: usize = entries.iter().map(|(k, v, d)| k.len() + v.len() + d.len()).sum();
         let entries: FileEntries = Arc::new(entries);
@@ -109,32 +130,38 @@ impl ArchiveFiles {
 
     /// Whether object `object`, of `len` bytes, may hold the row of `key`, as the Bloom filters
     /// of its `_key` column say (`teseladb_sql::archive::file::may_hold_key`): only its footer and
-    /// filters are read, by ranges. A file whose rows the node keeps is searched instead, and a
-    /// sealed object (encryption at rest), whose ranges would need its chunks opened, is taken as
-    /// one that may.
+    /// filters are read, by ranges. A file whose rows the node keeps is searched instead. An
+    /// object whose footer does not read by ranges (a sealed one, encryption at rest, whose ranges
+    /// would need its chunks opened, or a damaged one) is taken as one that may: the read of its
+    /// rows then opens and checks it whole.
     ///
     /// # Errors
     ///
-    /// As [`ArchiveFiles::rows`].
+    /// [`unreachable_store`] when the store does not answer, [`damaged_file`] when it has no such
+    /// object.
     pub fn may_hold(&self, object: &str, len: u64, key: &[u8]) -> Result<bool, CommandError> {
-        if kept(&self.kept).files.contains_key(object) || self.config.encryption.is_some() {
+        if kept(&self.kept).files.contains_key(object) {
             return Ok(true);
         }
         let c = &self.config;
         let mut store = ArchiveStore::open(&c.url, c.insecure, c.fips)
             .map_err(|_| unreachable_store(object, "the store does not open"))?;
         // The store's error, kept apart from the file's so that each maps to its own code.
-        let mut failed: Option<String> = None;
+        let mut failed: Option<CommandError> = None;
         let mut fetch = |r: std::ops::Range<u64>| {
             let op = Op::Get { key: object.to_owned(), range: Some((r.start, r.end)) };
             match store.run(op) {
                 Ok(Reply::Bytes(bytes)) => Ok(bytes),
-                Ok(_) => {
-                    failed = Some("the store answered no object".to_owned());
+                Ok(Reply::Missing) => {
+                    failed = Some(missing_object(object));
                     Err(teseladb_sql::archive::ArchiveError::File("no object".into()))
                 }
+                Ok(_) => {
+                    failed = Some(unreachable_store(object, "the store answered wrong"));
+                    Err(teseladb_sql::archive::ArchiveError::File("the store".into()))
+                }
                 Err(e) => {
-                    failed = Some(e.to_string());
+                    failed = Some(unreachable_store(object, &e.to_string()));
                     Err(teseladb_sql::archive::ArchiveError::File("the store".into()))
                 }
             }
@@ -142,18 +169,20 @@ impl ArchiveFiles {
         let found = teseladb_sql::archive::file::may_hold_key(len, key, &mut fetch);
         match (found, failed) {
             (Ok(may), _) => Ok(may),
-            (Err(_), Some(why)) => Err(unreachable_store(object, &why)),
-            (Err(e), None) => Err(damaged_file(object, &e.to_string())),
+            (Err(_), Some(e)) => Err(e),
+            (Err(_), None) => Ok(true),
         }
     }
 
-    /// The rows of object `object`, in key order.
+    /// The rows of the object of `file`, in key order, once the object is checked against the
+    /// manifest entry: its rows and the checksum of its documents.
     ///
     /// # Errors
     ///
     /// [`unreachable_store`] when the store does not open or answer, [`damaged_file`] when the object does not
-    /// open with the node's ring or does not read.
-    pub fn rows(&self, object: &str) -> Result<FileRows, CommandError> {
+    /// open with the node's ring, does not read, or is not the one the manifest entry names.
+    pub fn rows(&self, file: &ReleasedFile) -> Result<FileRows, CommandError> {
+        let object = file.object.as_str();
         if let Some(rows) = kept(&self.kept).files.get(object) {
             return Ok(Arc::clone(rows));
         }
@@ -162,15 +191,26 @@ impl ArchiveFiles {
             .map_err(|_| unreachable_store(object, "the store does not open"))?;
         let bytes = match store.run(Op::Get { key: object.to_owned(), range: None }) {
             Ok(Reply::Bytes(bytes)) => bytes,
-            Ok(_) => return Err(unreachable_store(object, "the store answered no object")),
+            // The manifest names it and the store answers that it does not have it: lost, not
+            // a store that does not answer (decision of 30-11-2026).
+            Ok(Reply::Missing) => return Err(missing_object(object)),
+            Ok(_) => return Err(unreachable_store(object, "the store answered wrong")),
             Err(e) => return Err(unreachable_store(object, &e.to_string())),
         };
-        let plain = match &c.encryption {
-            Some(ring) => crate::at_rest::open_object(ring, object, &bytes)
-                .map_err(|e| damaged_file(object, &e))?,
-            None => bytes,
-        };
-        let rows = teseladb_sql::archive::file::key_rows(&plain)
+        let plain =
+            match crate::at_rest::open_archived(&c.keys, c.encryption.as_ref(), object, &bytes) {
+                Ok(plain) => plain,
+                // A key this node has not taken yet (its job takes them each pass): retryable.
+                Err(e @ crate::at_rest::OpenError::NoKey(_)) => {
+                    return Err(unreachable_store(object, &e.to_string()));
+                }
+                Err(e @ crate::at_rest::OpenError::Damaged(_)) => {
+                    return Err(damaged_file(object, &e.to_string()));
+                }
+            };
+        let expected =
+            teseladb_sql::archive::file::Expected { rows: file.rows, checksum: file.checksum };
+        let rows = teseladb_sql::archive::file::key_rows(&plain, expected)
             .map_err(|e| damaged_file(object, &e.to_string()))?;
         let size: usize = rows.iter().map(|(k, d)| k.len() + d.len()).sum();
         let rows: FileRows = Arc::new(rows);
@@ -183,5 +223,86 @@ impl ArchiveFiles {
             held.files.insert(object.to_owned(), Arc::clone(&rows));
         }
         Ok(rows)
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use std::rc::Rc;
+
+    use teseladb_objstore::client::Op;
+    use teseladb_sql::archive::file::{FileHeader, FileLayout, WrittenFile, write_file};
+    use teseladb_sql::schema::{Source, SqlSchema};
+
+    use super::*;
+
+    /// A file of `n` documents `{_id: i}`, keys `k·i`.
+    fn file(n: i32) -> WrittenFile {
+        let table = SqlSchema::new(Vec::new(), Source::Sampled).table_schema();
+        let fields: Vec<teseladb_columns::datatypes::Field> =
+            table.fields().iter().map(|f| f.as_ref().clone().with_nullable(true)).collect();
+        let schema = Rc::new(teseladb_columns::datatypes::Schema::new(fields));
+        let rows = (0..n)
+            .map(|i| teseladb_sql::archive::file::ArchiveRow {
+                key: vec![b'k', u8::try_from(i).unwrap_or(u8::MAX)],
+                doc: teseladb_bson::Document::new()
+                    .with("_id", teseladb_bson::Value::Int32(i))
+                    .to_bytes()
+                    .unwrap(),
+            })
+            .collect();
+        let header = FileHeader {
+            mark: teseladb_keys::Hlc { physical: 1, logical: 0 },
+            span: (b"k".to_vec(), Vec::new()),
+            collection: 1,
+            schema_version: 0,
+            field: "at".into(),
+        };
+        write_file(&schema, &header, rows, FileLayout::default()).unwrap()
+    }
+
+    fn released(object: &str, written: &WrittenFile) -> ReleasedFile {
+        ReleasedFile {
+            object: object.to_owned(),
+            span: (b"k".to_vec(), Vec::new()),
+            window: (0, 1),
+            mark: teseladb_hlc::Hlc { physical: 1, logical: 0 },
+            bytes: written.bytes.len() as u64,
+            rows: written.rows,
+            checksum: written.checksum,
+        }
+    }
+
+    /// contracts/archive.md, «Objetos» and «Lecturas»: the node checks an object against its
+    /// manifest entry before it gives (and keeps) its rows. An object that reads but is not the
+    /// entry's (another file under its name: fewer rows, other documents) fails with
+    /// `DataCorruptionDetected` (347), never giving fewer rows.
+    #[test]
+    fn an_object_that_is_not_its_manifest_entrys_fails_the_read_with_347() {
+        let dir = std::env::temp_dir()
+            .join(format!("teseladb-archive-reads-check-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let url = format!("file://{}", dir.display());
+        let mut store = ArchiveStore::open(&url, false, false).unwrap();
+        let (whole, short) = (file(5), file(4));
+        let put = |store: &mut ArchiveStore, key: &str, body: &[u8]| {
+            store.run(Op::Put { key: key.into(), body: body.to_vec() }).unwrap();
+        };
+        put(&mut store, "c/1/whole.parquet", &whole.bytes);
+        // The entry names five rows; the object under its name holds four.
+        put(&mut store, "c/1/short.parquet", &short.bytes);
+        let files = ArchiveFiles::new(ArchiveConfig { url, ..ArchiveConfig::default() });
+
+        let rows = files.rows(&released("c/1/whole.parquet", &whole)).unwrap();
+        assert_eq!(rows.len(), 5);
+        let e = files.rows(&released("c/1/short.parquet", &whole)).unwrap_err();
+        assert_eq!(e.code.code, 347, "{e:?}");
+        let mut other = released("c/1/whole.parquet", &whole);
+        other.checksum ^= 1;
+        crate::archive_reads::forget();
+        let e = files.rows(&other).unwrap_err();
+        assert_eq!(e.code.code, 347, "{e:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

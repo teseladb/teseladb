@@ -487,12 +487,17 @@ impl<S: SpillDisk> SpillStore for DiskSpill<S> {
         let op = IoOp::WriteAt { file: f, offset: 0, data, batch: 0 };
         let written = done(d.execute(op), "write");
         let _closed = d.execute(IoOp::Close { file: f });
+        if let Err(e) = written {
+            // Nobody learns the number of a run whose write failed, so nobody would remove it: it goes now, and its
+            // bytes are never counted in the temporary store (a full disk would otherwise keep them there for good).
+            let _removed = d.execute(IoOp::Remove { path: path(run) });
+            return Err(e);
+        }
         if let Some(temp) = &self.temp {
-            // Counted once created: a write that failed half way still holds what it wrote.
             temp.add_held(size);
             self.sizes.lock().unwrap_or_else(PoisonError::into_inner).insert(run, size);
         }
-        written.map(|()| run)
+        Ok(run)
     }
 
     fn read(&self, run: u64, offset: u64, len: usize) -> Result<Vec<u8>, MqlError> {
@@ -608,6 +613,45 @@ mod tests {
         let out = teseladb_exec::pipeline::spill::sort_runs(&spec, docs, None, 4_096, &s).unwrap();
         assert_eq!(out, expected);
         assert!(names(&d).is_empty(), "every run is removed");
+    }
+
+    /// A disk whose writes fail as those of a full volume do.
+    #[derive(Debug, Clone, Default)]
+    struct Full(Shared);
+
+    impl Disk for Full {
+        fn list(&mut self, dir: &Path) -> Result<Vec<PathBuf>, IoErrno> {
+            self.0.list(dir)
+        }
+
+        fn read_all(&mut self, path: &Path) -> Result<Vec<u8>, IoErrno> {
+            self.0.read_all(path)
+        }
+
+        fn execute(&mut self, op: IoOp) -> IoDone {
+            match op {
+                IoOp::WriteAt { .. } => {
+                    IoDone::Err { op: op.without_data(), errno: IoErrno::NoSpace }
+                }
+                other => self.0.execute(other),
+            }
+        }
+    }
+
+    impl SpillDisk for Full {
+        fn disk(&self) -> Result<Box<dyn Disk>, MqlError> {
+            Ok(Box::new(self.clone()))
+        }
+    }
+
+    #[test]
+    fn a_run_whose_write_fails_is_removed_at_once_and_counts_nothing_in_the_store() {
+        let d = Full::default();
+        let temp = Arc::new(TempStore::new(PathBuf::from("tmp"), PathBuf::from("."), None));
+        let s = DiskSpill::in_temp(d.clone(), Arc::clone(&temp));
+        assert!(s.write(b"rows of an aggregation").is_err());
+        assert_eq!(temp.held(), 0, "nobody could remove it, so it never counts");
+        assert!(names(&d.0).is_empty(), "the file goes with the failed write");
     }
 
     #[test]

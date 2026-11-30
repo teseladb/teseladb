@@ -912,6 +912,10 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         self.inner.set_read_preference(pref);
     }
 
+    fn set_linearizable_on_chosen(&mut self, on: bool) {
+        self.inner.set_linearizable_on_chosen(on);
+    }
+
     fn txn_route(&self, key: &[u8]) -> Option<teseladb_types::GroupId> {
         self.inner.txn_route(key)
     }
@@ -1247,6 +1251,14 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
 
     fn archive_ready(&mut self) -> bool {
         self.inner.archive_ready()
+    }
+
+    fn archive_keys_unshared(&mut self) -> Option<String> {
+        self.inner.archive_keys_unshared()
+    }
+
+    fn archive_rotate_key(&mut self) -> Result<u16, CommandError> {
+        self.inner.archive_rotate_key()
     }
 
     fn non_voting_hosts(&mut self) -> Result<Vec<String>, CommandError> {

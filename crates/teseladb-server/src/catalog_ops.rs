@@ -91,6 +91,11 @@ pub enum CatalogReq {
         /// Whether it votes.
         voting: bool,
     },
+    /// The cluster's archive keys of this node's copy, wrapped (025 FR-066): answered with
+    /// [`CatalogAnswer::Dump`] of `ArchiveKeys::to_bytes`.
+    ArchiveKeys,
+    /// A `Group0Command::ArchiveKey` of this node: a new archive key or its wrapping of one.
+    ArchiveKey(teseladb_meta::command::Group0Command),
 }
 
 /// The answer to a [`CatalogReq`].

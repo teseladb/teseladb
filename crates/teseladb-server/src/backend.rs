@@ -9,6 +9,7 @@ mod across;
 pub mod archive;
 mod barrier;
 mod intent_wait;
+mod linearizable;
 mod lookups;
 mod new_partitions;
 mod outside;
@@ -72,7 +73,7 @@ use teseladb_range::command::DedupKey;
 use teseladb_range::host::RangeError;
 use teseladb_range::push::TxnView;
 use teseladb_range::read::ReadConcern;
-use teseladb_router::read_pref::{Mode, ReadPreference, Replica, candidates};
+use teseladb_router::read_pref::{Mode, ReadPreference, candidates};
 use teseladb_router::table::RouteEntry;
 use teseladb_types::NodeId;
 use teseladb_wire::commands::session::KillScope;
@@ -196,6 +197,10 @@ pub struct ServerBackend {
     /// and whether the leader may serve it when that replica cannot: only the fragments of a SQL statement with a read
     /// preference other than `primary` set it (025 T074b).
     replica_at_mark: Option<bool>,
+    /// The command reads `linearizable` with a preference that picks a node per range (`secondaryPreferred`,
+    /// `nearest`): each range is read on its leader when the preference picks it, and refused with
+    /// `NotWritablePrimary` otherwise ([`ServerBackend::linearizable_leaders`]).
+    linearizable_on_chosen: bool,
     /// The highest commit mark this backend's transactions got: the clock takes a received mark
     /// with its own node number, which in the same millisecond and sequence sorts below another
     /// node's, so the cluster time this backend reads at is never below it (017 SC-002).
@@ -258,6 +263,7 @@ impl ServerBackend {
             read_mark: None,
             view_at_mark: false,
             replica_at_mark: None,
+            linearizable_on_chosen: false,
             committed: Hlc { physical: 0, logical: 0 },
             cancel: None,
             across: outside::AcrossMarks::default(),
@@ -1209,6 +1215,13 @@ impl ServerBackend {
             }
             return self.scan_at((start, end, limit), mark, false);
         }
+        // `linearizable` with `secondaryPreferred` or `nearest`: on the leaders the preference picks, as `primary`.
+        if self.linearizable_leaders(&[(start, end)])? {
+            let pref = self.read_pref.take();
+            let rows = self.scan_stored(start, end, limit, concern);
+            self.read_pref = pref;
+            return rows;
+        }
         // A scan of one key on its leader, on this thread when its range's view serves it (005
         // FR-028): a find by `_id` asks for one.
         let primary = self.read_pref.as_ref().is_none_or(|p| p.mode == Mode::Primary);
@@ -1245,6 +1258,12 @@ impl ServerBackend {
         if let Some(mark) = self.read_mark {
             return self.scan_at((start, end, limit), mark, true);
         }
+        if self.linearizable_leaders(&[(start, end)])? {
+            let pref = self.read_pref.take();
+            let rows = self.scan_back_stored(start, end, limit, concern);
+            self.read_pref = pref;
+            return rows;
+        }
         self.selection = self
             .read_pref
             .as_ref()
@@ -1262,6 +1281,14 @@ impl ServerBackend {
         spans: &[teseladb_wire::commands::Span],
         concern: ReadConcern,
     ) -> Result<Vec<teseladb_wire::commands::Rows>, CommandError> {
+        let keys: Vec<(&[u8], &[u8])> =
+            spans.iter().map(|s| (s.start.as_slice(), s.end.as_slice())).collect();
+        if self.linearizable_leaders(&keys)? {
+            let pref = self.read_pref.take();
+            let rows = self.spans_together(spans, concern);
+            self.read_pref = pref;
+            return rows;
+        }
         self.spans_together(spans, concern)
     }
 
@@ -2635,7 +2662,7 @@ impl Backend for ServerBackend {
         &mut self,
         job: teseladb_wire::commands::sql::SqlJob,
     ) -> Result<teseladb_wire::commands::sql::SqlAnswer, CommandError> {
-        let placement = crate::sql_dist::placement(self, &job);
+        let placement = crate::sql_dist::placement(self, &job)?;
         let node = {
             let s = teseladb_wire::commands::lock(&self.h.sessions);
             crate::sql::statement::NodeSql::of(&s.spill, s.params.operation_memory)
@@ -2647,7 +2674,7 @@ impl Backend for ServerBackend {
         &mut self,
         job: teseladb_wire::commands::sql::SqlJob,
     ) -> Result<teseladb_wire::commands::sql::SqlOpened, CommandError> {
-        let placement = crate::sql_dist::placement(self, &job);
+        let placement = crate::sql_dist::placement(self, &job)?;
         let node = {
             let s = teseladb_wire::commands::lock(&self.h.sessions);
             crate::sql::statement::NodeSql::of(&s.spill, s.params.operation_memory)
@@ -2767,6 +2794,22 @@ impl Backend for ServerBackend {
         self.h.routes.archive_ready()
     }
 
+    fn archive_keys_unshared(&mut self) -> Option<String> {
+        let files = self.h.routes.archive_files()?;
+        files.keys_unshared().then(|| crate::archive_keys::UNSHARED.to_owned())
+    }
+
+    fn archive_rotate_key(&mut self) -> Result<u16, CommandError> {
+        let Some(files) = self.h.routes.archive_files() else {
+            return Err(CommandError::new(
+                teseladb_wire::error::ILLEGAL_OPERATION,
+                "this node has no archive (--archive-url) to rotate the key of",
+            ));
+        };
+        let c = files.config();
+        crate::archive_keys::rotate(self, (c.encryption.as_ref(), c.shared.as_ref()), &c.keys)
+    }
+
     fn non_voting_hosts(&mut self) -> Result<Vec<String>, CommandError> {
         let nodes = self.h.routes.non_voting();
         if nodes.is_empty() {
@@ -2829,6 +2872,10 @@ impl Backend for ServerBackend {
     fn set_read_preference(&mut self, pref: Option<ReadPreference>) {
         self.read_pref = pref;
         self.selection = None;
+    }
+
+    fn set_linearizable_on_chosen(&mut self, on: bool) {
+        self.linearizable_on_chosen = on;
     }
 
     fn set_read_mark(&mut self, at: Option<teseladb_txn::causal::ReadMark>) {
@@ -3109,17 +3156,7 @@ pub(crate) fn scan_req(
     let Some(pref) = pref.as_ref().filter(|p| p.mode != Mode::Primary) else {
         return RemoteReq::Scan { start, end, limit, concern, backward };
     };
-    let replicas: Vec<Replica> = e
-        .voters
-        .iter()
-        .map(|n| Replica {
-            node: *n,
-            leader: e.leader_hint == Some(*n),
-            // No round trips are measured yet: this node's replica is the nearest.
-            latency_ms: u64::from(n != me),
-            tags: tags.get(n).cloned().unwrap_or_default(),
-        })
-        .collect();
+    let replicas = linearizable::replicas_of(e, *me, tags);
     // Each candidate goes with whether the leader may serve the read, should it turn out to lead
     // the range: `secondary` never reads the primary, whatever the router knows of the leader.
     let leader_ok = pref.mode != Mode::Secondary;

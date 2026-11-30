@@ -128,3 +128,86 @@ fn identifiers_keep_their_capitals() {
         expected(r#"[{"Name":"one"}]"#)
     );
 }
+
+/// The declared schema of the scenario's collection `typed`: `_id` and `a` as long.
+const TYPED_SCHEMA: &str = r#"{"sqlSetSchema":"typed","schema":{"version":1,"jsonSchema":{"bsonType":"object","properties":{"_id":{"bsonType":"long"},"a":{"bsonType":"long"}}}}}"#;
+
+/// The items of the scenario and its collection `typed`, whose second document holds a string where the declared
+/// schema says long.
+fn with_typed() -> Mem {
+    let mut m = with_items();
+    let r = m.run(
+        "sql_extension",
+        json(
+            r#"{"insert":"typed","documents":[
+            {"_id":{"$numberLong":"1"},"a":{"$numberLong":"1"}},
+            {"_id":{"$numberLong":"2"},"a":"two"}]}"#,
+        ),
+    );
+    assert_eq!(field(&r, "ok"), &Value::Double(1.0), "{r:?}");
+    let r = m.run("sql_extension", json(TYPED_SCHEMA));
+    assert_eq!(r, json(r#"{"ok":{"$numberDouble":"1.0"}}"#));
+    m
+}
+
+/// The code and the name of an error reply.
+fn error_of(r: &Document) -> (Value, Value) {
+    (
+        r.get("code").cloned().unwrap_or(Value::Null),
+        r.get("codeName").cloned().unwrap_or(Value::Null),
+    )
+}
+
+#[test]
+fn a_value_that_does_not_fit_its_column_s_type_comes_back_as_null() {
+    let mut m = with_typed();
+    let reply = m
+        .run("sql_extension", Document::new().with("sql", "SELECT _id, a FROM typed ORDER BY _id"));
+    assert_eq!(
+        reply,
+        json(
+            r#"{"cursor":{"id":{"$numberLong":"0"},"ns":"sql_extension.$cmd.sql","firstBatch":[{"_id":{"$numberLong":"1"},"a":{"$numberLong":"1"}},{"_id":{"$numberLong":"2"},"a":null}]},"columns":[{"name":"_id","type":"Int64"},{"name":"a","type":"Int64"}],"ok":{"$numberDouble":"1.0"}}"#
+        )
+    );
+}
+
+#[test]
+fn sql_get_schema_answers_the_declared_schema_the_scenario_expects() {
+    let mut m = with_typed();
+    let reply = m.run("sql_extension", json(r#"{"sqlGetSchema":"typed"}"#));
+    assert_eq!(
+        reply,
+        json(
+            r#"{"ok":{"$numberDouble":"1.0"},"metadata":{"description":"declared with sqlSetSchema"},"schema":{"version":{"$numberInt":"1"},"jsonSchema":{"bsonType":"object","properties":{"_id":{"bsonType":"long"},"a":{"bsonType":"long"}}}},"source":"declared"}"#
+        )
+    );
+}
+
+#[test]
+fn the_schema_commands_answer_the_scenario_s_error_codes() {
+    let mut m = with_typed();
+    let unknown_type = m.run(
+        "sql_extension",
+        json(
+            r#"{"sqlSetSchema":"typed","schema":{"version":1,"jsonSchema":{"bsonType":"object","properties":{"x":{"bsonType":"notABsonType"}}}}}"#,
+        ),
+    );
+    assert_eq!(error_of(&unknown_type), (Value::Int32(2), Value::from("BadValue")));
+    let missing = m.run("sql_extension", json(r#"{"sqlGetSchema":"nowhere"}"#));
+    assert_eq!(error_of(&missing), (Value::Int32(26), Value::from("NamespaceNotFound")));
+}
+
+#[test]
+fn sql_generate_schema_answers_ok_and_its_schemas_on_admin() {
+    let mut m = with_typed();
+    let reply = m.run(
+        "admin",
+        json(
+            r#"{"sqlGenerateSchema":1,"sampleNamespaces":["sql_extension.items"],"sampleSize":10}"#,
+        ),
+    );
+    let keys: Vec<&str> = reply.iter().map(|(k, _)| k).collect();
+    assert_eq!(keys, ["ok", "schemas"], "{reply:?}");
+    assert_eq!(field(&reply, "ok"), &Value::Double(1.0));
+    assert!(matches!(field(&reply, "schemas"), Value::Array(_)), "{reply:?}");
+}

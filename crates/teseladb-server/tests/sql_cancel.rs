@@ -14,13 +14,24 @@ mod common;
 mod procs;
 
 #[cfg(target_os = "linux")]
+use std::io::{Read, Write};
+#[cfg(target_os = "linux")]
+use std::net::{SocketAddr, TcpStream};
+#[cfg(target_os = "linux")]
+use std::time::Duration;
+
+#[cfg(target_os = "linux")]
 use common::{Client, READY, batch, config, until};
 #[cfg(target_os = "linux")]
 use teseladb_bson::{Document, Value};
 #[cfg(target_os = "linux")]
+use teseladb_http::server::Settings;
+#[cfg(target_os = "linux")]
 use teseladb_io::engine::disk::DiskPlace;
 #[cfg(target_os = "linux")]
-use teseladb_server::node::Node;
+use teseladb_server::http_listener::HttpPortConfig;
+#[cfg(target_os = "linux")]
+use teseladb_server::node::{Node, NodeConfig};
 #[cfg(target_os = "linux")]
 use teseladb_server::sql::{cursor, metrics};
 
@@ -64,7 +75,13 @@ fn more(id: i64) -> Document {
 
 #[cfg(target_os = "linux")]
 fn a_statement_runs_as_its_cursor_is_read_and_ends_when_its_cursor_ends() {
-    let node = Node::start(config(Vec::new()), DiskPlace::Memory, None).unwrap();
+    let http = HttpPortConfig {
+        addrs: vec![SocketAddr::from(([127, 0, 0, 1], 0))],
+        tls: None,
+        settings: Settings::default(),
+    };
+    let cfg = NodeConfig { http: Some(http), ..config(Vec::new()) };
+    let node = Node::start(cfg, DiskPlace::Memory, None).unwrap();
     assert!(node.wait_ready(READY));
     let mut c = Client::new(&node);
     let r =
@@ -77,8 +94,26 @@ fn a_statement_runs_as_its_cursor_is_read_and_ends_when_its_cursor_ends() {
     a_large_result_is_not_computed_before_its_first_batch(&mut c);
     killing_the_cursor_halfway_ends_its_statement(&mut c);
     an_error_halfway_ends_the_statement_and_its_cursor(&mut c);
+    // Before the cursor timeout is shortened: only the client's leaving may end this statement.
+    a_client_that_leaves_the_arrow_stream_ends_its_statement(node.http_addrs()[0]);
     an_idle_cursor_ends_its_statement_at_the_cursor_timeout(&mut c);
+    a_node_that_stops_ends_the_statements_its_cursors_keep(&mut c, node);
+}
+
+/// A node that stops with an open SQL cursor ends its statement before its engine stops: the statement's thread,
+/// operators and memory go, not with the process.
+#[cfg(target_os = "linux")]
+fn a_node_that_stops_ends_the_statements_its_cursors_keep(c: &mut Client, node: Node) {
+    // Only the stop may end this one: the cursor timeout the case before shortened is long again.
+    let long = Document::new().with("setParameter", 1).with("cursorTimeoutMillis", 600_000_i64);
+    let r = c.run("admin", long);
+    assert_eq!(r.get("ok"), Some(&Value::Double(1.0)), "{r:?}");
+    let r = c.run("shop", Document::new().with("sql", "SELECT v FROM orders").with("batchSize", 1));
+    let (id, _) = cursor_of(&r, "firstBatch");
+    assert_ne!(id, 0);
+    assert_eq!(cursor::open_statements(), 1, "the statement waits for its cursor");
     node.stop();
+    assert_eq!(cursor::open_statements(), 0, "the stop ended the statement before the engine went");
 }
 
 #[cfg(target_os = "linux")]
@@ -125,6 +160,8 @@ fn a_large_result_is_not_computed_before_its_first_batch(c: &mut Client) {
 #[cfg(target_os = "linux")]
 fn killing_the_cursor_halfway_ends_its_statement(c: &mut Client) {
     let before = cursor::rows_produced();
+    let (ok_before, killed_before) =
+        (metrics::finished_of(metrics::Port::Wire).0, metrics::killed_of(metrics::Port::Wire));
     let r = c.run("shop", Document::new().with("sql", "SELECT v FROM orders").with("batchSize", 1));
     let (id, _) = cursor_of(&r, "firstBatch");
     assert_eq!(cursor::open_statements(), 1);
@@ -134,6 +171,9 @@ fn killing_the_cursor_halfway_ends_its_statement(c: &mut Client) {
     let r = c.run("shop", kill);
     assert_eq!(r.get("cursorsKilled"), Some(&Value::Array(vec![Value::Int64(id)])), "{r:?}");
     until("the killed statement to end", || (cursor::open_statements() == 0).then_some(()));
+    // Counted as killed, not as a statement that ended well.
+    assert_eq!(metrics::killed_of(metrics::Port::Wire), killed_before + 1);
+    assert_eq!(metrics::finished_of(metrics::Port::Wire).0, ok_before);
     // Nothing more was computed for it.
     let made = cursor::rows_produced() - before;
     assert!(made <= u64::try_from(2 * BATCH_ROWS).unwrap(), "{made} rows made");
@@ -159,6 +199,36 @@ fn an_error_halfway_ends_the_statement_and_its_cursor(c: &mut Client) {
     until("the failed statement to end", || (cursor::open_statements() == 0).then_some(()));
     let r = c.run("shop", more(id));
     assert_eq!(r.get("code"), Some(&Value::Int32(43)), "the error killed the cursor: {r:?}");
+}
+
+/// `POST /v1/sql` asking for the Arrow stream, whose client reads the head of the answer and leaves: the listener stops
+/// calling the stream, and the stream's cursor, and with it the statement, must still go at once, not at the cursor
+/// timeout (10 minutes by default).
+#[cfg(target_os = "linux")]
+fn a_client_that_leaves_the_arrow_stream_ends_its_statement(at: SocketAddr) {
+    // Four million rows: far more than the connection's buffers take before the client leaves.
+    let body: &[u8] =
+        br#"{"sql":"SELECT a.v FROM orders a CROSS JOIN orders b","database":"shop"}"#;
+    let head = format!(
+        "POST /v1/sql HTTP/1.1\r\nHost: h\r\nAccept: application/vnd.apache.arrow.stream\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    let mut s = TcpStream::connect(at).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    s.write_all(head.as_bytes()).unwrap();
+    s.write_all(body).unwrap();
+    let mut first = [0u8; 4096];
+    let n = s.read(&mut first).unwrap();
+    assert!(first[..n].starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&first[..n]));
+    assert_eq!(cursor::open_statements(), 1, "the statement streams its rows");
+    drop(s);
+    until("the statement of the client that left to end", || {
+        (cursor::open_statements() == 0).then_some(())
+    });
+    let made = cursor::rows_produced();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(cursor::rows_produced(), made, "nothing more is computed for it");
 }
 
 #[cfg(target_os = "linux")]

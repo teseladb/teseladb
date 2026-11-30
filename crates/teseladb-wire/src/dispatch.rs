@@ -111,7 +111,7 @@ pub fn dispatch_with<B: Backend + ?Sized>(
         Kind::Query => match cluster_time::check(&req.command, req.name(), node) {
             Ok(()) => {
                 if let Some((_, shared)) = &cmds {
-                    conn.auth.members_by_x509 = members_by_x509(shared);
+                    prepare_auth(conn, shared);
                 }
                 hello(conn, req, node, cmds.map(|(b, _)| b))
             }
@@ -395,8 +395,12 @@ fn command<B: Backend + ?Sized>(
     api_version::check_strict(&req.command, name, &api)?;
     crate::internal_fields::check_privileged(req, canonical(name))?;
     let own_limit = generic.max_time_ms;
+    // Answered after the authorization, as the secondary the reference router targets answers it.
+    let linearizable_refused = crate::generic::linearizable_on_secondary(name, &generic);
+    let linearizable_on_chosen = crate::generic::linearizable_on_chosen_node(name, &generic);
     if let Some((backend, _)) = cmds.as_mut() {
         backend.set_read_preference(generic.read_pref);
+        backend.set_linearizable_on_chosen(linearizable_on_chosen);
     }
     // The reference router reads and checks `$clusterTime` after the command's arguments and before
     // it authorizes (measured).
@@ -423,6 +427,10 @@ fn command<B: Backend + ?Sized>(
         }
         _ => None,
     };
+    // A `linearizable` read sent to a secondary, after the authorization (lane R8).
+    if let (Some(_), Some(e)) = (cmds.as_ref(), linearizable_refused) {
+        return Err(e);
+    }
     // A command a transaction cannot run, after its arguments and its authorization (008 T019,
     // measured on the reference router 9.0.4).
     if let (Some(_), Some(e)) = (cmds.as_ref(), txn::refused(name, &req.command)) {
@@ -659,7 +667,7 @@ fn run_command<B: Backend + ?Sized>(
         let Some((backend, shared)) = cmds else {
             return Ok(hello::<B>(conn, req, node, None));
         };
-        conn.auth.members_by_x509 = members_by_x509(shared);
+        prepare_auth(conn, shared);
         let action = hello(conn, req, node, Some(&mut *backend));
         count_hello_auth(shared, req, before.as_ref(), conn.auth.user.as_ref());
         if let (false, Some(metadata)) = (greeted, conn.hello.metadata.clone()) {
@@ -677,7 +685,7 @@ fn run_command<B: Backend + ?Sized>(
     }
     if let (Some((backend, shared)), true) = (cmds.as_mut(), auth::is_auth_command(name)) {
         let (before, started) = (conn.auth.user.clone(), backend.now_micros());
-        conn.auth.members_by_x509 = members_by_x509(shared);
+        prepare_auth(conn, shared);
         let r = auth::run(&mut conn.auth, &req.db, &req.command, &mut **backend);
         let micros = backend.now_micros().saturating_sub(started);
         count_authentication(shared, req, before.as_ref(), conn.auth.user.as_ref(), micros);
@@ -877,6 +885,14 @@ fn interrupted_find(e: CommandError, name: &str, db: &str, cmd: &Document) -> Co
 /// (013 FR-034).
 fn members_by_x509(shared: &Shared) -> bool {
     crate::commands::lock(shared).params.cluster_auth_mode.accepts_member_certificates()
+}
+
+/// What an authentication command reads of the node: whether a member's certificate logs in as `__system`, and the
+/// node's failed password attempts (013), so that `saslStart`, `saslContinue` and `speculativeAuthenticate` all
+/// meet the same limit.
+fn prepare_auth(conn: &mut Connection, shared: &Shared) {
+    conn.auth.members_by_x509 = members_by_x509(shared);
+    conn.auth.failed_logins = Some(crate::commands::lock(shared).failed_logins.clone());
 }
 
 fn hello<B: Backend + ?Sized>(

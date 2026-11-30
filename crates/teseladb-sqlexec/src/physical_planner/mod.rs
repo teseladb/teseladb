@@ -18,6 +18,7 @@ mod lower;
 use std::fmt;
 use std::rc::Rc;
 
+use teseladb_columns::compute::SortOptions;
 use teseladb_columns::datatypes::{DataType, SchemaRef};
 use teseladb_sqlplan::common::{Result, TableReference};
 use teseladb_sqlplan::expr::LogicalPlan;
@@ -27,7 +28,7 @@ pub use instantiate::ScanFactory;
 pub use lower::{Ranges, create_physical_plan};
 
 use crate::aggregate::AggregateMode;
-use crate::join::JoinType;
+use crate::join::{BuildSide, JoinType};
 use crate::operator::Batch;
 use crate::physical_expr::aggregate::AggregateFunctionExpr;
 use crate::physical_expr::window::WindowExpr;
@@ -65,6 +66,25 @@ pub struct AggregateSpec {
     pub filters: Vec<Option<Rc<dyn PhysicalExpr>>>,
     /// The schema of its input.
     pub input_schema: SchemaRef,
+    /// What a limit above it lets it skip, as the original's `LimitedDistinctAggregation` and `TopKAggregation` let
+    /// it.
+    pub limit: Option<AggregateLimit>,
+}
+
+/// What a limit above an aggregation lets it skip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AggregateLimit {
+    /// Groups without aggregates under a limit of this many rows, with no order: any that many groups answer, and
+    /// the aggregation stops reading once it has them.
+    Distinct(usize),
+    /// The first `limit` groups of one key in the order `options` of their single `min` or `max`, or of their key
+    /// when there is no aggregate: the aggregation keeps only that many groups.
+    TopK {
+        /// The groups it keeps.
+        limit: usize,
+        /// The order of the value.
+        options: SortOptions,
+    },
 }
 
 /// The hash join of a plan.
@@ -83,6 +103,13 @@ pub struct HashJoinSpec {
     /// Whether an anti join keeps the semantics of `NOT IN`: no row when the right side has a null key, and no left
     /// row with a null key unless the right side is empty.
     pub null_aware: bool,
+    /// The side that builds, chosen with the rows the plan expects of each side, as the original's join selection
+    /// chooses it ([`crate::join::choose_build_side`]).
+    pub build: BuildSide,
+    /// Whether the side that builds is small enough to go whole to every partition of the other, which is not
+    /// repartitioned by its keys, as the original collects a small build side
+    /// ([`crate::join::broadcasts_build`]).
+    pub broadcast: bool,
 }
 
 /// The window functions of a plan over its input, sorted by the keys of their partitions and their order.
@@ -262,7 +289,16 @@ impl fmt::Display for OperatorSpec {
             Self::Aggregate(spec) => {
                 let keys = list(&spec.group_by, |(_, alias)| alias.clone());
                 let aggregates = list(&spec.aggregates, |aggregate| aggregate.name().to_owned());
-                write!(f, "{name}([{keys}]: {aggregates})")
+                write!(f, "{name}([{keys}]: {aggregates}")?;
+                match spec.limit {
+                    Some(AggregateLimit::Distinct(limit)) => write!(f, " distinct limit {limit}")?,
+                    Some(AggregateLimit::TopK { limit, options }) => {
+                        let order = if options.descending { " DESC" } else { "" };
+                        write!(f, " top {limit}{order}")?;
+                    }
+                    None => {}
+                }
+                write!(f, ")")
             }
             Self::Expand { keys, sets, .. } => write!(
                 f,
@@ -299,6 +335,12 @@ impl fmt::Display for OperatorSpec {
                 }
                 if let Some(filter) = &spec.filter {
                     write!(f, " if {filter}")?;
+                }
+                if spec.build == BuildSide::Left {
+                    write!(f, " build left")?;
+                }
+                if spec.broadcast {
+                    write!(f, " broadcast")?;
                 }
                 write!(f, ")")
             }

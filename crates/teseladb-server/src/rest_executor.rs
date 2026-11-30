@@ -101,6 +101,15 @@ impl NodeExecutor {
         })
     }
 
+    /// The node's failed password attempts, which the drivers' port, the BI port and Flight SQL share (013, 025
+    /// FR-071, FR-076).
+    #[must_use]
+    pub fn failed_logins(
+        &self,
+    ) -> std::sync::Arc<std::sync::Mutex<teseladb_auth::throttle::FailedLogins>> {
+        teseladb_wire::commands::lock(&self.shared).failed_logins.clone()
+    }
+
     /// The tenant and the name of the user the connection signed in as, if it did.
     #[must_use]
     pub fn signed_in(&self) -> Option<(u32, teseladb_auth::users::UserName)> {
@@ -465,14 +474,9 @@ impl Executor for NodeExecutor {
         decode_response(&answer).ok()
     }
 
-    fn sql_batches(
-        &mut self,
-        db: &str,
-        command: teseladb_bson::Document,
-    ) -> Result<teseladb_rest::sql::SqlBatches, teseladb_wire::error::CommandError> {
-        // The statement's own batches, from its cursor asked for Arrow (025 FR-074, T228).
-        self.sql_arrow_batches(db, command)
-    }
+    // `sql_batches` keeps the trait's default: the node answers the Arrow stream of `POST /v1/sql` only through
+    // `crate::sql::http::open`, which streams the statement's batches as they come; nothing of the node reaches the
+    // whole answer of `teseladb_rest::api::sql_arrow`, which would hold every batch in memory.
 }
 
 /// Namespace `ns` of a cursor as the user who opened it names it: the node keeps a tenant's databases qualified by the

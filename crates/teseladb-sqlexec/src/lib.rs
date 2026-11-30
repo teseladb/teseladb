@@ -5,6 +5,7 @@
 
 pub mod aggregate;
 pub mod budget;
+pub mod counters;
 pub mod cut;
 pub mod driver;
 pub mod error;
@@ -28,6 +29,7 @@ pub mod project;
 pub mod sort;
 pub mod source;
 pub mod spill;
+pub mod spread_stages;
 pub mod stage;
 pub mod subquery;
 pub mod topk;

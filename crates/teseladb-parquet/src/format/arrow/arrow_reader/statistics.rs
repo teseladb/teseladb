@@ -2091,25 +2091,24 @@ impl<'a> StatisticsConverter<'a> {
                 continue;
             };
             let page_locations = offset_index.page_locations();
-
-            let row_count_per_page = page_locations
-                .windows(2)
-                .map(|loc| Some(loc[1].first_row_index as u64 - loc[0].first_row_index as u64));
-
-            // append the last page row count
-            let num_rows_in_row_group = &row_group_metadatas[*rg_idx].num_rows();
-            let row_count_per_page = row_count_per_page.chain(std::iter::once(Some(
-                *num_rows_in_row_group as u64
-                    - page_locations.last().unwrap().first_row_index as u64,
-            )));
-
-            row_counts.extend(row_count_per_page.clone().map(|x| x.unwrap_or(0)));
-            for val in row_count_per_page {
-                if val.is_some() {
-                    nulls.append_non_null();
-                } else {
-                    nulls.append_null();
-                }
+            // The page index carries no checksum: first rows that do not rise, or pass the row
+            // group's rows, are an error of the file, not a wrapped count or a panic (025 FR-062).
+            let num_rows_in_row_group = row_group_metadatas[*rg_idx].num_rows();
+            let starts = page_locations.iter().map(|loc| loc.first_row_index);
+            let ends = starts.clone().skip(1).chain(std::iter::once(num_rows_in_row_group));
+            for (start, end) in starts.zip(ends) {
+                let count = end
+                    .checked_sub(start)
+                    .and_then(|n| u64::try_from(n).ok())
+                    .filter(|_| start >= 0)
+                    .ok_or_else(|| {
+                        ParquetError::General(format!(
+                            "an offset index whose pages start at rows {start} and {end} of a row \
+                             group of {num_rows_in_row_group}"
+                        ))
+                    })?;
+                row_counts.push(count);
+                nulls.append_non_null();
             }
         }
 

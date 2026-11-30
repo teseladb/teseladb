@@ -33,4 +33,5 @@ pub mod saslprep;
 pub mod scram;
 pub mod shell_json;
 mod stringprep_tables;
+pub mod throttle;
 pub mod users;

@@ -24,7 +24,7 @@ Sale con 0 si pasan todas las fases elegidas, 1 si falla alguna y 2 si la llamad
 | Paso | Fases | Qué lanza |
 |------|-------|-----------|
 | 0 | `build` | compila en release el simulador, el banco y el servidor |
-| 1 | `fuzz` | 24 h por objetivo (`TESELADB_FUZZ_SECS=86400`), en paralelo, un objetivo por núcleo: los federados, la configuración y OCSP de 013, `forward_fuzz`, 016 T009 y los cuatro de 019 T034. Con `FINAL_FUZZ_ALL=1` también los que ya pasaron sus 24 h (006, 007 y los primeros de 013) |
+| 1 | `fuzz` | 24 h por objetivo (`TESELADB_FUZZ_SECS=86400`), en paralelo, un objetivo por núcleo: los federados, la configuración y OCSP de 013, `forward_fuzz`, 016 T009, los cuatro de 019 T034 y los once de 025 T211 (`scripts/fuzz-sql-24h.sh --list`). Con `FINAL_FUZZ_ALL=1` también los que ya pasaron sus 24 h (006, 007 y los primeros de 013) |
 | 2 | `mutants` | `scripts/sim-mutants.sh` completo |
 | 3 | `sim-<carga>-<plan>`, `tlc` | 1 000 semillas de cada carga con los planes `none`, `light`, `default` y `heavy`; 5 000 con `default` en `search`, `vector` (011 T042) y `special-collections` (015 T018); después `scripts/tlc.sh --all` con su test |
 | 4 | `coverage-<crate>`, `coverage-clean`, `ci` | `scripts/coverage.sh` crate a crate con el umbral del 95 %, borrando los perfiles tras cada uno; después `scripts/ci.sh` sin las pasadas largas que ya han corrido (`TESELADB_CI_LONG=0`) |

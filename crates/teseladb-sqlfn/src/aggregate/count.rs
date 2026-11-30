@@ -491,6 +491,18 @@ impl SlidingDistinctCountAccumulator {
     pub fn try_new(data_type: &DataType) -> Result<Self> {
         Ok(Self { counts: HashMap::default(), data_type: data_type.clone() })
     }
+
+    /// Counts one more `value`. A nested value is a slice of its array, which keeps (and `size` would weigh) the
+    /// whole array it was cut from: a value seen for the first time is kept as a copy of itself alone.
+    fn add(&mut self, mut value: ScalarValue) {
+        match self.counts.get_mut(&value) {
+            Some(count) => *count += 1,
+            None => {
+                value.compact();
+                self.counts.insert(value, 1);
+            }
+        }
+    }
 }
 
 impl Accumulator for SlidingDistinctCountAccumulator {
@@ -507,7 +519,7 @@ impl Accumulator for SlidingDistinctCountAccumulator {
         for i in 0..arr.len() {
             let v = ScalarValue::try_from_array(arr, i)?;
             if !v.is_null() {
-                *self.counts.entry(v).or_default() += 1;
+                self.add(v);
             }
         }
         Ok(())
@@ -534,7 +546,7 @@ impl Accumulator for SlidingDistinctCountAccumulator {
         for inner in list_arr.iter().flatten() {
             for j in 0..inner.len() {
                 let v = ScalarValue::try_from_array(&*inner, j)?;
-                *self.counts.entry(v).or_default() += 1;
+                self.add(v);
             }
         }
         Ok(())
@@ -865,8 +877,11 @@ impl Accumulator for DistinctCountAccumulator {
         }
 
         (0..arr.len()).try_for_each(|index| {
-            let scalar = ScalarValue::try_from_array(arr, index)?;
-            if !scalar.is_null() {
+            let mut scalar = ScalarValue::try_from_array(arr, index)?;
+            if !scalar.is_null() && !self.values.contains(&scalar) {
+                // A nested value is a slice of `arr`, which keeps (and `size` would weigh) the whole array it was
+                // cut from: the set keeps a copy of the value alone.
+                scalar.compact();
                 self.values.insert(scalar);
             }
             Ok(())
@@ -929,6 +944,55 @@ mod tests {
         let values = StringArray::from(vec![Some("a"), None, Some("c")]);
         let keys = Int32Array::from(vec![0, 1, 2, 0, 1]); // references "a", null, "c", "a", null
         Ok(DictionaryArray::<Int32Type>::try_new(keys, Rc::new(values))?)
+    }
+
+    /// Four lists, one of a thousand values, and the last of them built alone.
+    fn lists_and_the_last_alone() -> (ArrayRef, ArrayRef) {
+        use teseladb_columns::array::ListArray;
+        let long: Vec<Option<i64>> = (0..1_000).map(Some).collect();
+        let lists: ArrayRef = Rc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(vec![
+            Some(long),
+            Some(vec![Some(1)]),
+            Some(vec![Some(4), Some(5)]),
+            Some(vec![Some(2), Some(3)]),
+        ]));
+        let alone: ArrayRef = Rc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(vec![
+            Some(vec![Some(2), Some(3)]),
+        ]));
+        (lists, alone)
+    }
+
+    #[test]
+    fn a_distinct_list_cut_from_a_batch_weighs_what_the_same_list_alone_weighs() -> Result<()> {
+        let (lists, alone) = lists_and_the_last_alone();
+        let data_type = lists.data_type().clone();
+        let mut cut = DistinctCountAccumulator {
+            values: HashSet::default(),
+            state_data_type: data_type.clone(),
+        };
+        cut.update_batch(&[lists.slice(3, 1)])?;
+        let mut whole =
+            DistinctCountAccumulator { values: HashSet::default(), state_data_type: data_type };
+        whole.update_batch(&[alone])?;
+
+        assert_eq!(cut.size(), whole.size());
+        assert_eq!(cut.evaluate()?, ScalarValue::Int64(Some(1)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_sliding_distinct_list_cut_from_a_batch_weighs_what_the_same_list_alone_weighs()
+    -> Result<()> {
+        let (lists, alone) = lists_and_the_last_alone();
+        let mut cut = SlidingDistinctCountAccumulator::try_new(lists.data_type())?;
+        cut.update_batch(&[lists.slice(3, 1)])?;
+        let mut whole = SlidingDistinctCountAccumulator::try_new(lists.data_type())?;
+        whole.update_batch(&[alone])?;
+
+        assert_eq!(cut.size(), whole.size());
+        cut.retract_batch(&[lists.slice(3, 1)])?;
+        assert_eq!(cut.evaluate()?, ScalarValue::Int64(Some(0)));
+        Ok(())
     }
 
     #[test]

@@ -20,6 +20,7 @@ use teseladb_server::sql_fragments::{
     Coordination, FragmentRun, MOST_PIECES_AWAY, Outcome, PieceOut, Progress, Verdict, end_frame,
     next_tick, read_mark,
 };
+use teseladb_sqlexec::counters::RemoteCounters;
 use teseladb_sqlexec::driver::MemorySpillStore;
 use teseladb_sqlexec::error::{CodedError, code_of};
 use teseladb_sqlexec::fragment::OutKind;
@@ -55,6 +56,53 @@ fn a_fragment_gives_every_row_of_its_range_once_telling_its_pieces_first_and_its
     for receiver in &exchange.receivers {
         assert!(receiver.is_finished());
     }
+}
+
+/// A fragment of `spec(kind, partitions)` of an `EXPLAIN ANALYZE`: its specification tells it to count.
+fn open_analyzed(host: &mut Host, kind: OutKind, partitions: u32) -> FragmentRun {
+    let mut analyzed = spec(kind, partitions);
+    analyzed.statement.analyze = true;
+    FragmentRun::open(COORDINATOR, frame(&analyzed, 0), host).expect("opened")
+}
+
+/// The counters of the `SqlEnd` a fragment ended well with, last of what it sent its coordinator.
+fn end_counters(exchange: &Exchange) -> &Bytes {
+    let last = exchange.to_coordinator.last().expect("a last frame");
+    let SqlFrame::End { reason: SqlEndReason::Done, counters, .. } = last else {
+        panic!("its end last: {last:?}")
+    };
+    counters
+}
+
+/// FR-039: the `SqlEnd` of a fragment of an `EXPLAIN ANALYZE` that ends well carries what its operators did over
+/// every piece, by their number; that of any other statement carries none, and its fragment counted nothing.
+#[test]
+fn only_a_fragment_of_an_explain_analyze_tells_its_coordinator_what_its_operators_did() {
+    let mut host = Host::new(10_000, 1_000);
+    let mut fragment = open(&mut host, OutKind::Gather, 1);
+    let mut exchange = Exchange::new(1, 1);
+    exchange.open(&mut fragment);
+    let progress = run(&mut fragment, &mut host, &mut exchange, 100_000);
+    assert_eq!(progress, Some(Progress::Ended(Outcome::Done)));
+    assert!(end_counters(&exchange).is_empty(), "a plain statement's end carries no counters");
+    assert!(fragment.counters().operators.is_empty(), "and its fragment counted nothing");
+
+    let mut host = Host::new(10_000, 1_000);
+    let mut fragment = open_analyzed(&mut host, OutKind::Gather, 1);
+    let mut exchange = Exchange::new(1, 1);
+    exchange.open(&mut fragment);
+    let progress = run(&mut fragment, &mut host, &mut exchange, 100_000);
+    assert_eq!(progress, Some(Progress::Ended(Outcome::Done)));
+    let counters =
+        RemoteCounters::decode(end_counters(&exchange)).expect("counters of this version");
+    assert_eq!(&counters, fragment.counters());
+    let reader = counters.operators.first().expect("the reader counted");
+    assert_eq!(reader.rows, 10_000, "every row of the ten pieces");
+    assert!(reader.batches >= 10, "{reader:?}");
+    assert!(counters.operators.iter().all(|op| op.steps > 0), "{counters:?}");
+    // What its top operator gave is what it sent.
+    let top = counters.operators.last().expect("a top operator");
+    assert_eq!(top.rows, exchange.numbers().len() as u64);
 }
 
 #[test]
@@ -207,6 +255,68 @@ fn bytes_that_are_not_a_specification_are_refused_without_a_fault() {
 }
 
 #[test]
+fn a_fragment_frame_without_a_destination_is_refused_instead_of_faulting_the_node() {
+    // Before, the fragment opened and its first batch indexed the empty list of destinations: a panic on the node.
+    let mut host = Host::new(1_000, 100);
+    for kind in [OutKind::Gather, OutKind::Hash, OutKind::Broadcast] {
+        let mut lost = frame(&spec(kind, 2), 0);
+        lost.outputs.clear();
+        let error = FragmentRun::open(COORDINATOR, lost, &mut host).expect_err("refused");
+        assert_eq!(code_of(&error), Some(teseladb_sqlexec::error::INTERNAL_ERROR), "{error}");
+    }
+}
+
+#[test]
+fn a_fragment_frame_of_an_attempt_the_coordinator_never_runs_is_refused() {
+    let mut host = Host::new(1_000, 100);
+    for attempt in [0, teseladb_server::sql_fragments::MAX_ATTEMPTS + 1, u8::MAX] {
+        let mut wrong = frame(&spec(OutKind::Gather, 1), 0);
+        wrong.attempt = attempt;
+        FragmentRun::open(COORDINATOR, wrong, &mut host).expect_err("refused");
+    }
+}
+
+#[test]
+fn a_retry_whose_pieces_leave_the_span_of_its_specification_is_refused() {
+    let mut host = Host::new(1_000, 100);
+    let mut narrow = spec(OutKind::Gather, 1);
+    narrow.scan.start = key(100);
+    narrow.scan.end = key(200);
+    let inside = teseladb_io::peer::KeySpan { start: key(100), end: key(150) };
+    let mut retry = frame(&narrow, 0);
+    retry.attempt = 2;
+    retry.pieces = vec![inside.clone()];
+    FragmentRun::open(COORDINATOR, retry, &mut host).expect("a piece inside its span");
+    for outside in [
+        teseladb_io::peer::KeySpan { start: key(50), end: key(150) },
+        teseladb_io::peer::KeySpan { start: key(150), end: key(250) },
+        teseladb_io::peer::KeySpan { start: key(150), end: Vec::new() },
+        teseladb_io::peer::KeySpan { start: key(180), end: key(120) },
+        // Keys of another collection, which the user was not authorized on.
+        teseladb_io::peer::KeySpan { start: vec![0xff; 9], end: vec![0xff; 10] },
+    ] {
+        let mut retry = frame(&narrow, 0);
+        retry.attempt = 2;
+        retry.pieces = vec![inside.clone(), outside.clone()];
+        let error = FragmentRun::open(COORDINATOR, retry, &mut host).expect_err("refused");
+        assert_eq!(code_of(&error), Some(teseladb_sqlexec::error::INTERNAL_ERROR), "{outside:?}");
+    }
+}
+
+#[test]
+fn a_span_lies_within_another_when_both_its_ends_do_and_an_empty_end_is_the_end_of_the_keys() {
+    use teseladb_server::sql_fragments::span_within;
+    assert!(span_within(b"b", b"c", b"a", b"d"));
+    assert!(span_within(b"a", b"d", b"a", b"d"));
+    assert!(span_within(b"b", b"", b"a", b""));
+    assert!(span_within(b"b", b"z", b"a", b""));
+    assert!(!span_within(b"b", b"", b"a", b"d"));
+    assert!(!span_within(b"0", b"c", b"a", b"d"));
+    assert!(!span_within(b"b", b"e", b"a", b"d"));
+    assert!(!span_within(b"c", b"b", b"a", b"d"));
+}
+
+#[test]
 fn a_fragment_ends_when_the_deadline_of_its_statement_passes() {
     let mut host = Host::new(10_000, 100);
     let mut fragment = open(&mut host, OutKind::Gather, 1);
@@ -289,6 +399,33 @@ fn kill_op_or_the_deadline_on_the_coordinator_end_every_fragment_with_sql_end() 
 }
 
 #[test]
+fn the_end_of_a_statement_reaches_every_node_it_sent_a_fragment_to_also_once_they_ended() {
+    // A node forgets a statement only at its `SqlEnd`; one left out keeps, for an endpoint that never comes back, the
+    // frames that reach it after its fragments ended: the credit given back for their last chunks.
+    let mut coordination = Coordination::new(STATEMENT);
+    let gather = spec(OutKind::Gather, 1);
+    coordination.open(NodeId(2), frame(&gather, 0));
+    coordination.open(NodeId(3), frame(&gather, 1));
+    let ended = |fragment, reason| SqlFrame::End {
+        statement: STATEMENT,
+        fragment: Some(fragment),
+        reason,
+        counters: Bytes::default(),
+    };
+    coordination.on_frame(NodeId(2), &ended(0, SqlEndReason::Done), &|_| None);
+    // Fragment 1 fails with a retryable error on node 3 and runs again on node 5, where it ends.
+    let failed = SqlEndReason::Error { code: 11602, message: "stepped down".into() };
+    let retry = coordination.on_frame(NodeId(3), &ended(1, failed), &|_| Some(NodeId(5)));
+    assert!(retry.iter().any(|(to, f)| *to == NodeId(5) && matches!(f, SqlFrame::Fragment(_))));
+    coordination.on_frame(NodeId(5), &ended(1, SqlEndReason::Done), &|_| None);
+    assert_eq!(coordination.verdict(), Verdict::Done);
+    let ends = coordination.kill(SqlEndReason::Done);
+    let nodes: Vec<NodeId> = ends.iter().map(|(node, _)| *node).collect();
+    assert_eq!(nodes, vec![NodeId(2), NodeId(3), NodeId(5)], "one SqlEnd per node reached");
+    assert!(ends.iter().all(|(_, end)| matches!(end, SqlFrame::End { fragment: None, .. })));
+}
+
+#[test]
 fn the_coordinator_is_done_once_every_leaf_fragment_ended() {
     let mut coordination = Coordination::new(STATEMENT);
     let gather = spec(OutKind::Gather, 1);
@@ -329,6 +466,45 @@ fn a_fragment_whose_range_dropped_the_statements_mark_ends_it_with_snapshot_too_
     assert!(out.is_empty(), "no retry: {out:?}");
     let Verdict::Failed(error) = coordination.verdict() else { panic!("failed") };
     assert_eq!((error.code, error.name), (239, "SnapshotTooOld"));
+}
+
+#[test]
+fn the_coordinator_takes_the_pieces_and_the_ends_of_a_fragment_only_from_the_node_that_runs_it() {
+    let mut coordination = Coordination::new(STATEMENT);
+    let leader = |_| None;
+    coordination.open(NodeId(2), frame(&spec(OutKind::Gather, 1), 0));
+    coordination.open_stage(NodeId(3), frame(&spec(OutKind::Gather, 1), 1));
+    // Before, any node could tell the pieces of fragment 0, which its next attempt reads, or end partition 1.
+    let forged = SqlFrame::Batch(SqlBatch {
+        statement: STATEMENT,
+        exchange: EXCHANGE,
+        sender: 0,
+        partition: 0,
+        attempt: 1,
+        piece: 0,
+        seq: 0,
+        last_of_piece: false,
+        last_of_sender: false,
+        body: SqlBatchBody::Pieces(vec![(0, teseladb_io::peer::KeySpan::default())]),
+    });
+    coordination.on_frame(NodeId(9), &forged, &leader);
+    let full = SqlEndReason::Error { code: 146, message: "forged".into() };
+    coordination.on_frame(NodeId(9), &ended(1, full), &leader);
+    coordination.on_frame(NodeId(9), &ended(1, SqlEndReason::Done), &leader);
+    assert_eq!(coordination.verdict(), Verdict::Running);
+    // The retry carries no forged piece: it cuts its range again.
+    let retry = coordination.leader_moved(0, NodeId(4));
+    let reopened = retry
+        .iter()
+        .find_map(|(_, frame)| match frame {
+            SqlFrame::Fragment(f) => Some(f.clone()),
+            _ => None,
+        })
+        .expect("a retry");
+    assert!(reopened.pieces.is_empty(), "{:?}", reopened.pieces);
+    coordination.on_frame(NodeId(4), &ended(0, SqlEndReason::Done), &leader);
+    coordination.on_frame(NodeId(3), &ended(1, SqlEndReason::Done), &leader);
+    assert_eq!(coordination.verdict(), Verdict::Done);
 }
 
 #[test]
@@ -405,6 +581,22 @@ fn pieces_read_away_in_any_order_give_every_row_once_and_end_their_fragment() {
         // Every piece was read away: ten plans, each at the fragment's mark, after the cut.
         assert_eq!(host.marks.borrow().len(), 11);
     }
+}
+
+/// FR-039: what the pieces of a fragment of an `EXPLAIN ANALYZE` read away count reaches its fragment's counters.
+#[test]
+fn what_pieces_read_away_count_reaches_their_fragments_counters() {
+    let mut host = Host::new(10_000, 1_000).with_queue(usize::MAX);
+    let mut fragment = open_analyzed(&mut host, OutKind::Gather, 1);
+    let mut exchange = Exchange::new(1, 1);
+    exchange.open(&mut fragment);
+    let progress = run_with_queue(&mut fragment, &mut host, &mut exchange, 100_000);
+    assert_eq!(progress, Some(Progress::Ended(Outcome::Done)));
+    assert_eq!(host.marks.borrow().len(), 11, "every piece was read away");
+    let counters = RemoteCounters::decode(end_counters(&exchange)).expect("counters");
+    let reader = counters.operators.first().copied().unwrap_or_default();
+    assert_eq!(reader.rows, 10_000);
+    assert!(counters.operators.iter().all(|op| op.steps > 0), "{counters:?}");
 }
 
 #[test]

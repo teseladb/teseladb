@@ -83,7 +83,7 @@ impl Reader {
             .as_mut()
             .ok_or_else(|| general_err!("a file shorter than the format's footer"))?;
         match decoder.try_decode()? {
-            DecodeResult::NeedsData(ranges) => Ok(Step::Need(ranges)),
+            DecodeResult::NeedsData(ranges) => Ok(Step::Need(within(ranges, self.len)?)),
             DecodeResult::Data(metadata) => {
                 let metadata = Rc::new(metadata);
                 self.metadata = Some(Rc::clone(&metadata));
@@ -138,7 +138,7 @@ impl Reader {
             }
         }
         if !missing.is_empty() {
-            return Ok(Step::Need(missing));
+            return Ok(Step::Need(within(missing, self.len)?));
         }
         Ok(Step::Ready(Columns {
             metadata,
@@ -233,6 +233,16 @@ impl Reader {
         let filter = Some(Rc::new(Sbbf::from_bytes(&bytes)?));
         self.filters.insert((row_group, column), filter.clone());
         Ok(Step::Ready(filter))
+    }
+}
+
+/// `ranges`, when every one ends inside a file of `len` bytes. The footer and the page index carry
+/// no checksum: a damaged one can name a page index or a column chunk past the file's end, which is
+/// an error of the file (the read's 347), not a range for the store to fail or retry.
+fn within(ranges: Vec<Range<u64>>, len: u64) -> Result<Vec<Range<u64>>> {
+    match ranges.iter().find(|r| r.start > r.end || r.end > len) {
+        Some(r) => Err(general_err!("a range {r:?} outside a file of {len} bytes")),
+        None => Ok(ranges),
     }
 }
 

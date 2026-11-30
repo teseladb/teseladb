@@ -230,6 +230,18 @@ fn exchange(
     })
 }
 
+/// Syncs the folder that holds `path`, so that a file renamed into it stays after a crash, and the
+/// two above it, which the first object of a collection creates (`<cluster>/<collection>/`).
+fn sync_folder(path: &str) -> std::io::Result<()> {
+    for dir in std::path::Path::new(path).ancestors().skip(1).take(3) {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
 /// Runs a file action of a `file://` store on the node's file system.
 pub fn run_file(action: &FileAction) -> FileResult {
     use std::io::{Read, Seek, SeekFrom, Write};
@@ -247,7 +259,11 @@ pub fn run_file(action: &FileAction) -> FileResult {
             f.write_all(b)?;
         }
         f.sync_all()?;
-        std::fs::rename(temp, path)
+        std::fs::rename(temp, path)?;
+        // The rename is durable only once its folder is: without this a crash after the
+        // manifest entry was committed could lose the object it names (FR-061: the entry is
+        // proposed only after the object is written and checked).
+        sync_folder(path)
     };
     let done = |r: std::io::Result<()>| r.map_or_else(failed, |()| FileResult::Done);
     match action {
@@ -537,6 +553,16 @@ impl ArchiveStore {
             ArchiveStore::Folder(store) => {
                 let action = store.action(&op)?;
                 let result = run_file(&action);
+                // A folder that is not there (a mount gone, a store moved away) is a store that
+                // does not answer, retryable; a missing object in a folder that is there is lost.
+                if matches!(result, FileResult::NotFound)
+                    && !std::path::Path::new(store.root()).is_dir()
+                {
+                    return Err(ObjError::Transient(format!(
+                        "the store's folder {} is not there",
+                        store.root()
+                    )));
+                }
                 match action {
                     FileAction::Answer(reply) => Ok(reply),
                     _ => store.reply(&op, result),

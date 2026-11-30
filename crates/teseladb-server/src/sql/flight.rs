@@ -15,7 +15,7 @@
 //! `maxTimeMS`; a stream the client resets stops and its cursor is killed.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -30,6 +30,7 @@ use teseladb::engine::core::future::{
 };
 use teseladb::engine::core::iostream::DataSink;
 use teseladb::engine::core::reactor::internal_misc::run_in_background;
+use teseladb::engine::core::timer::{Clock, SteadyClockType, SteadyTimePoint};
 use teseladb::engine::net::api::ConnectedSocketInputStreamConfig;
 use teseladb_auth::audit_param::Transport;
 use teseladb_bson::{Document, Value};
@@ -240,13 +241,13 @@ struct Ctx {
     free: Pin<Rc<ConditionVariable>>,
     /// The cancellation of each call running, by stream.
     cancels: RefCell<BTreeMap<u32, Arc<AtomicBool>>>,
-    /// The tenant the connection counts for, once a call signed in.
-    counted: Cell<Option<u32>>,
-    /// A call signed in and was counted (or did not need to be).
-    signed: Cell<bool>,
+    /// The tenants the connection counts for: each call's credential counts it in its own tenant once (FR-079).
+    counted: RefCell<BTreeSet<u32>>,
     ended: Cell<bool>,
     dirty: Cell<bool>,
     write: Pin<Rc<ConditionVariable>>,
+    /// Wakes the task that closes the connection once it stays idle past its deadline.
+    deadline: Pin<Rc<ConditionVariable>>,
 }
 
 impl Ctx {
@@ -264,6 +265,7 @@ impl Ctx {
         }
         self.write.signal();
         self.free.broadcast();
+        self.deadline.signal();
         let mut s = self.link.socket.borrow_mut();
         s.shutdown_input();
         s.shutdown_output();
@@ -340,13 +342,14 @@ fn serve(link: Link, node: Arc<FlightNode>, settings: Settings) -> Future<()> {
         busy: Cell::new(false),
         free: Rc::pin(ConditionVariable::new()),
         cancels: RefCell::new(BTreeMap::new()),
-        counted: Cell::new(None),
-        signed: Cell::new(false),
+        counted: RefCell::new(BTreeSet::new()),
         ended: Cell::new(false),
         dirty: Cell::new(true),
         write: Rc::pin(ConditionVariable::new()),
+        deadline: Rc::pin(ConditionVariable::new()),
     });
     let writer = writer(ctx.clone(), output);
+    let deadline = deadline(ctx.clone());
     make_coroutine(async move {
         let _counted = counted;
         while !ctx.ended.get() {
@@ -359,10 +362,14 @@ fn serve(link: Link, node: Arc<FlightNode>, settings: Settings) -> Future<()> {
                 start(&ctx, i);
             }
             ctx.kick();
+            // The bytes move the deadline (the header timeout of a request not whole yet starts at its first
+            // byte): the deadline task looks at it again.
+            ctx.deadline.signal();
         }
         ctx.end();
         let _ = writer.await;
-        if let Some(tenant) = ctx.counted.get() {
+        let _ = deadline.await;
+        for tenant in std::mem::take(&mut *ctx.counted.borrow_mut()) {
             ctx.node.handle.routes.limiter().disconnect(tenant);
         }
         Ok(())
@@ -390,6 +397,38 @@ fn writer(ctx: Rc<Ctx>, mut sink: DataSink) -> Future<()> {
                 ctx.end();
                 break;
             }
+        }
+        Ok(())
+    })
+}
+
+/// How often the deadline task looks again at a connection past its deadline with a call still running.
+const RECHECK: Duration = Duration::from_secs(1);
+
+/// Whether a connection whose deadline is `due_ms` closes at `now_ms`: past it with no call running. The deadline is
+/// the HTTP port's (`teseladb_http::limits`): `IDLE_TIMEOUT_MS` after the last activity, `HEADER_TIMEOUT_MS` after
+/// the first byte of a request not whole yet, so a Flight SQL session idles out and a slow sender is cut as on the
+/// HTTP port.
+fn idle_past(due_ms: u64, calls_running: bool, now_ms: u64) -> bool {
+    !calls_running && now_ms >= due_ms
+}
+
+/// Ends the connection when it stays idle past its deadline with no call running.
+fn deadline(ctx: Rc<Ctx>) -> Future<()> {
+    make_coroutine(async move {
+        while !ctx.ended.get() {
+            let due = ctx.conn.borrow().deadline_ms();
+            let running = !ctx.cancels.borrow().is_empty();
+            let now = now_ms();
+            if idle_past(due, running, now) {
+                ctx.end();
+                break;
+            }
+            let wait = if now >= due { RECHECK } else { Duration::from_millis(due - now) };
+            let nanos = i64::try_from(wait.as_nanos()).unwrap_or(i64::MAX);
+            let until = SteadyTimePoint(SteadyClockType::now().0.saturating_add(nanos));
+            // Woken early when the connection ends or reads; a timeout is the deadline to look at.
+            let _ = ctx.deadline.as_ref().wait_until::<SteadyClockType>(until).await;
         }
         Ok(())
     })
@@ -508,9 +547,25 @@ fn answer(ctx: &Ctx, request: &Request) -> Answered {
     }
     let mut exec = ctx.node.executor();
     let who = Credential::of(&ctx.caller);
+    // An address past its failed attempts is refused before its credential is verified (FR-076).
+    let address = ctx.caller.peer.ip().to_string();
+    let now = crate::clock::wall_ms();
+    let refused = ctx.node.auth
+        && super::listener::with_failed_logins(&exec, |f| f.refuses(Some(&address), None, now));
+    if refused {
+        return Answered::Failed(Status::new(
+            Code::Unauthenticated,
+            "too many failed attempts from this address: try again later",
+        ));
+    }
     // The credentials of the HTTP port and nothing else; a tenant with `httpEnabled` off does not get in (FR-079).
-    let login = authenticate(&mut exec, request, &who, ctx.node.auth)
-        .and_then(|key| tenant_switch(&mut exec, Surface::Rest).map(|()| key));
+    let login = authenticate(&mut exec, request, &who, ctx.node.auth);
+    if let Err(r) = &login
+        && counts_as_failed(r.status, presents_credential(request, &who))
+    {
+        super::listener::with_failed_logins(&exec, |f| f.failed(Some(&address), None, now));
+    }
+    let login = login.and_then(|key| tenant_switch(&mut exec, Surface::Rest).map(|()| key));
     match login {
         Err(r) => return Answered::Failed(refused(r.status)),
         Ok(Some(key)) => touch_later(&mut exec, key),
@@ -536,14 +591,29 @@ fn answer(ctx: &Ctx, request: &Request) -> Answered {
     }
 }
 
-/// Counts the connection among its tenant's at its first call that signs in (FR-079).
+/// Whether a call signed in to `tenant` must count the connection among that tenant's: the default tenant counts
+/// nothing, and a tenant the connection already counts for is not counted twice.
+fn needs_count(counted: &BTreeSet<u32>, tenant: u32) -> bool {
+    tenant != 0 && !counted.contains(&tenant)
+}
+
+/// Whether the call presents a credential: an `authorization` field or a client certificate.
+fn presents_credential(request: &Request, who: &Credential) -> bool {
+    teseladb_rest::api::header(request, "authorization").is_some() || who.x509_user.is_some()
+}
+
+/// Whether a refused sign-in counts as a failed attempt of its address: a credential that was presented and did
+/// not verify (`401`). A call with no credential at all guesses nothing and is not counted.
+fn counts_as_failed(status: u16, presented: bool) -> bool {
+    status == 401 && presented
+}
+
+/// Counts the connection among the connections of the tenant of each call's own credential, once per tenant
+/// (FR-079): a connection whose calls carry credentials of several tenants counts in each of them, so a second
+/// tenant's credential cannot ride a connection the first one paid for.
 fn count_connection(ctx: &Ctx, exec: &mut NodeExecutor) -> Result<(), Status> {
-    if ctx.signed.get() {
-        return Ok(());
-    }
     let Some((tenant, name)) = exec.signed_in() else { return Ok(()) };
-    ctx.signed.set(true);
-    if tenant == 0 {
+    if !needs_count(&ctx.counted.borrow(), tenant) {
         return Ok(());
     }
     let limits = exec.tenant_state(tenant).map(|s| s.limits).unwrap_or_default();
@@ -555,10 +625,9 @@ fn count_connection(ctx: &Ctx, exec: &mut NodeExecutor) -> Result<(), Status> {
         limits.max_connections,
         crate::clock::wall_ms(),
     ) {
-        ctx.signed.set(false);
         return Err(Status::new(Code::ResourceExhausted, "too many connections for the tenant"));
     }
-    ctx.counted.set(Some(tenant));
+    ctx.counted.borrow_mut().insert(tenant);
     Ok(())
 }
 
@@ -792,5 +861,54 @@ impl Drop for BatchIter {
         if let Ok(mut exec) = self.exec.try_borrow_mut() {
             self.cursor.close(&mut *exec);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_tenant_whose_credential_a_call_carries_counts_the_connection_once() {
+        let mut counted = BTreeSet::new();
+        assert!(needs_count(&counted, 7), "the first call of tenant 7 counts");
+        counted.insert(7);
+        assert!(!needs_count(&counted, 7), "its next calls do not count again");
+        assert!(
+            needs_count(&counted, 9),
+            "a call of another tenant on the same connection counts in it"
+        );
+        assert!(!needs_count(&counted, 0), "the default tenant counts nothing");
+    }
+
+    #[test]
+    fn only_a_presented_credential_that_does_not_verify_counts_as_a_failed_attempt() {
+        assert!(counts_as_failed(401, true));
+        assert!(!counts_as_failed(401, false), "no credential guesses nothing");
+        assert!(
+            !counts_as_failed(503, true),
+            "the node could not sign it in: no guess was refused"
+        );
+        let mut r = Request::new("POST", "/arrow.flight.protocol.FlightService/DoGet");
+        let nobody = Credential::default();
+        assert!(!presents_credential(&r, &nobody));
+        r.headers.push(("Authorization".to_owned(), "Bearer tdb_x".to_owned()));
+        assert!(presents_credential(&r, &nobody));
+        let certified =
+            Credential { x509_user: Some("CN=ana".to_owned()), ..Credential::default() };
+        assert!(presents_credential(&Request::new("POST", "/"), &certified));
+    }
+
+    #[test]
+    fn a_session_idle_past_its_deadline_closes_unless_a_call_runs() {
+        use teseladb_http::limits::{IDLE_TIMEOUT_MS, deadline_ms};
+        let due = deadline_ms(1_000, None);
+        assert_eq!(due, 1_000 + IDLE_TIMEOUT_MS);
+        assert!(!idle_past(due, false, due - 1));
+        assert!(idle_past(due, false, due));
+        assert!(!idle_past(due, true, due + 60_000), "a running call keeps it open");
+        // A request whose fields are not whole closes at the header timeout of the HTTP port.
+        let slow = deadline_ms(1_000, Some(2_000));
+        assert_eq!(slow, 2_000 + teseladb_http::limits::HEADER_TIMEOUT_MS);
     }
 }

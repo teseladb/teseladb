@@ -64,6 +64,30 @@ fn a_value_set_is_stored_and_read_back() {
     assert!(matches!(p.get("clusterParameterTime"), Some(Value::Timestamp { .. })));
 }
 
+/// 025 FR-068 (decision of 30-11-2026): `teselaArchiveBackupRetention`, the seconds the objects of
+/// a dropped or purged collection are kept before they are deleted; 0 (the default) at once.
+#[test]
+fn the_archive_backup_retention_is_whole_seconds_from_zero() {
+    use teseladb_wire::commands::parameters::{
+        ARCHIVE_BACKUP_RETENTION, archive_backup_retention_ms,
+    };
+    let mut m = Mem::new();
+    assert_eq!(archive_backup_retention_ms(None), 0);
+    let stored = |m: &Mem| {
+        archive_backup_retention_ms(m.params.get(ARCHIVE_BACKUP_RETENTION).map(Vec::as_slice))
+    };
+    let r = m.run("admin", set(ARCHIVE_BACKUP_RETENTION, Document::new().with("seconds", 86_400)));
+    assert_eq!(r.get("ok"), Some(&Value::Double(1.0)), "{r:?}");
+    assert_eq!(stored(&m), 86_400_000);
+    let r = m.run("admin", set(ARCHIVE_BACKUP_RETENTION, Document::new().with("seconds", 0)));
+    assert_eq!(r.get("ok"), Some(&Value::Double(1.0)), "{r:?}");
+    assert_eq!(stored(&m), 0);
+    for bad in [Value::Int32(-1), Value::from("a day")] {
+        let r = m.run("admin", set(ARCHIVE_BACKUP_RETENTION, Document::new().with("seconds", bad)));
+        assert_ne!(r.get("ok"), Some(&Value::Double(1.0)), "{r:?}");
+    }
+}
+
 #[test]
 fn values_that_are_not_whole_positive_numbers_are_refused() {
     let mut m = Mem::new();

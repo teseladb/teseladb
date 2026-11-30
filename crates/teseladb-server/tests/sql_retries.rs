@@ -84,6 +84,37 @@ fn a_leader_change_in_the_middle_repeats_no_row_and_loses_none() {
     assert_eq!(numbers.len() + taken_before, 10_000, "no row lost");
 }
 
+/// 025 FR-086: the coordinator counts each retry where it sends the fragment again, and the attempt that ends counts
+/// by its result, in the text the node's `/metrics` writes (`teseladb_sql_fragment_retries_total`,
+/// `teseladb_sql_fragments_total{result}`), after the same simulated leader change as the test above.
+#[test]
+fn a_retry_and_the_end_of_its_attempt_count_in_the_node_s_metrics() {
+    use teseladb_server::sql::metrics::{
+        FragmentResult, fragment_retries, fragments_ended, render,
+    };
+    let sample = |text: &str, name: &str| -> f64 {
+        text.lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.trim().parse().ok())
+            .unwrap_or_else(|| panic!("{name} in {text}"))
+    };
+    let mut before = String::new();
+    render(&mut before);
+    let (retries, done) = (fragment_retries(), fragments_ended(FragmentResult::Ok));
+    let mut coordination = Coordination::new(STATEMENT);
+    let mut exchange = Exchange::new(2, 1);
+    let _old = first_attempt(&mut coordination, &mut exchange, 35);
+    let retry = coordination.leader_moved(0, NEW_LEADER);
+    second_attempt(opened(&retry, NEW_LEADER), &mut Host::new(10_000, 1_000), &mut exchange);
+    assert!(fragment_retries() > retries, "the retry was not counted");
+    assert!(fragments_ended(FragmentResult::Ok) > done, "the second attempt's end was not counted");
+    let mut after = String::new();
+    render(&mut after);
+    let name = "teseladb_sql_fragment_retries_total";
+    assert!(sample(&after, name) > sample(&before, name), "{after}");
+    let ok = "teseladb_sql_fragments_total{result=\"ok\"}";
+    assert!(sample(&after, ok) > sample(&before, ok), "{after}");
+}
+
 #[test]
 fn the_fall_of_a_node_runs_its_fragments_again_on_their_new_leaders() {
     let mut coordination = Coordination::new(STATEMENT);
@@ -138,6 +169,39 @@ fn a_retryable_error_of_a_fragment_runs_it_again_and_another_error_ends_the_stat
     assert!(coordination.on_frame(NEW_LEADER, &full, &|_| None).is_empty());
     let Verdict::Failed(error) = coordination.verdict() else { panic!("failed") };
     assert_eq!((error.code, error.retryable), (146, false));
+}
+
+#[test]
+fn a_fragment_that_failed_with_a_retryable_error_is_not_told_to_end_where_its_next_attempt_runs() {
+    // The attempt that answered the error ended. An end sent to its node would wait there, for an endpoint nobody
+    // listens to, until the next attempt (on the same node, its range's leader unknown) registers it and ends with it,
+    // telling the coordinator nothing.
+    let mut coordination = Coordination::new(STATEMENT);
+    coordination.open(OLD_LEADER, frame(&spec(OutKind::Gather, 1), 0));
+    let moved = SqlFrame::End {
+        statement: STATEMENT,
+        fragment: Some(0),
+        reason: SqlEndReason::Error { code: 11602, message: "interrupted at shutdown".into() },
+        counters: Bytes::default(),
+    };
+    let retry = coordination.on_frame(OLD_LEADER, &moved, &|_| None);
+    assert_eq!(opened(&retry, OLD_LEADER).attempt, 2, "the same node runs it again");
+    assert!(
+        retry.iter().all(|(to, f)| *to != OLD_LEADER || matches!(f, SqlFrame::Fragment(_))),
+        "only the next attempt goes to the node: {retry:?}"
+    );
+    // The receivers still drop the chunks the failed attempt left half sent.
+    assert!(
+        retry.iter().any(|(to, f)| *to == NodeId(10)
+            && matches!(
+                f,
+                SqlFrame::End { fragment: Some(0), reason: SqlEndReason::Cancelled, .. }
+            )),
+        "{retry:?}"
+    );
+    // A leader change, where the old attempt may still run, still ends it.
+    let moved_on = coordination.leader_moved(0, NEW_LEADER);
+    assert!(moved_on.iter().any(|(to, f)| *to == OLD_LEADER && matches!(f, SqlFrame::End { .. })));
 }
 
 #[test]

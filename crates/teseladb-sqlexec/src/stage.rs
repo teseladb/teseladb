@@ -18,9 +18,10 @@ use teseladb_columns::datatypes::{Field, FieldRef, Schema, SchemaRef};
 use teseladb_sqlplan::common::{Result, SqlError};
 
 use crate::aggregate::AggregateMode;
+use crate::join::BuildSide;
 use crate::physical_expr::PhysicalExpr;
 use crate::physical_expr::expressions::Column;
-use crate::physical_planner::{AggregateSpec, OperatorSpec, PhysicalPlan};
+use crate::physical_planner::{AggregateLimit, AggregateSpec, OperatorSpec, PhysicalPlan};
 
 /// The number of a stage in its plan.
 pub type StageId = usize;
@@ -107,6 +108,9 @@ pub enum ExchangeKind {
     Broadcast,
     /// To the coordinator.
     Gather,
+    /// Each fragment to the partition on its own core: the probe side of a join whose build side is broadcast,
+    /// which is not repartitioned.
+    Local,
 }
 
 /// An exchange between two stages.
@@ -175,6 +179,9 @@ pub(crate) fn split_aggregate(spec: &AggregateSpec) -> Result<(AggregateSpec, Ag
         fields.extend(aggregate.state_fields()?);
     }
     let states: SchemaRef = Rc::new(Schema::new(fields));
+    let distinct = spec.limit.filter(|limit| matches!(limit, AggregateLimit::Distinct(_)));
+    // The partial half keeps both bounds: a top-k keeps each fragment's first groups, which hold every group of the
+    // first ones of all with its best value.
     let partial = AggregateSpec { mode: AggregateMode::Partial, ..spec.clone() };
     let group_by = spec
         .group_by
@@ -191,6 +198,9 @@ pub(crate) fn split_aggregate(spec: &AggregateSpec) -> Result<(AggregateSpec, Ag
         aggregates: spec.aggregates.clone(),
         filters: vec![None; spec.aggregates.len()],
         input_schema: states,
+        // Any `n` groups of either half answer a limit without order; the final half of a top-k merges every
+        // fragment's candidates whole.
+        limit: distinct,
     };
     Ok((partial, last))
 }
@@ -307,9 +317,27 @@ impl Cutter<'_> {
                 let right = self.input(plan, 1)?;
                 let left_key = key_of(&left.schema, &spec.left_keys);
                 let right_key = key_of(&right.schema, &spec.right_keys);
-                let stage =
-                    self.keyed(&[(left.stage, left_key), (right.stage, right_key)], vec![op]);
-                Part { stage, schema }
+                if !spec.broadcast {
+                    let stage =
+                        self.keyed(&[(left.stage, left_key), (right.stage, right_key)], vec![op]);
+                    return Ok(Part { stage, schema });
+                }
+                // A small build side goes whole to every partition of the other, which is not repartitioned: each
+                // of its fragments sends to the partition on its own core. The inputs keep their order, left then
+                // right.
+                let partitions = self.cluster.partitions();
+                let to = self.stage(StageKind::Partitioned { partitions }, vec![op]);
+                match spec.build {
+                    BuildSide::Left => {
+                        self.exchange(ExchangeKind::Broadcast, left.stage, to);
+                        self.exchange(ExchangeKind::Local, right.stage, to);
+                    }
+                    BuildSide::Right => {
+                        self.exchange(ExchangeKind::Local, left.stage, to);
+                        self.exchange(ExchangeKind::Broadcast, right.stage, to);
+                    }
+                }
+                Part { stage: to, schema }
             }
             OperatorSpec::NestedLoopJoin { .. } => {
                 // The right side, kept whole by the operator, goes to every partition of the left one.
@@ -321,11 +349,15 @@ impl Cutter<'_> {
                 Part { stage, schema }
             }
             OperatorSpec::Window(spec) => {
-                // The sort the planner put under the window runs in the stage of the window.
+                // The sort the planner put under the window runs in the stage of the window, with the rows a limit
+                // above the window let it keep (`LimitPushPastWindows`): with partitions, each keyed partition keeps
+                // its first rows, which hold every one of the first rows of all that fall in it. A window with
+                // partitions always has the planner's sort under it, so a sort with a limit of the statement's own
+                // never lands here.
                 let sorted = plan
                     .inputs
                     .first()
-                    .filter(|input| matches!(input.op, OperatorSpec::Sort { fetch: None, .. }));
+                    .filter(|input| matches!(input.op, OperatorSpec::Sort { .. }));
                 let (part, mut ops) = match sorted {
                     Some(sort) => (self.input(sort, 0)?, vec![sort.op.clone()]),
                     None => (self.input(plan, 0)?, Vec::new()),
@@ -458,11 +490,17 @@ pub fn explain(plan: &StagedPlan) -> String {
                 );
             }
         }
+        if let StageKind::Partitioned { partitions } = &stage.kind {
+            for (node, core) in partitions {
+                let _ = writeln!(out, "  partition: node {node} core {core}");
+            }
+        }
         for exchange in plan.exchanges.iter().filter(|exchange| exchange.to == stage.id) {
             let kind = match &exchange.kind {
                 ExchangeKind::Hash { keys, .. } => format!("hash [{}]", keys.join(", ")),
                 ExchangeKind::Broadcast => "broadcast".to_owned(),
                 ExchangeKind::Gather => "gather".to_owned(),
+                ExchangeKind::Local => "local".to_owned(),
             };
             let _ =
                 writeln!(out, "  <- exchange {kind} {} from stage {}", exchange.id, exchange.from);

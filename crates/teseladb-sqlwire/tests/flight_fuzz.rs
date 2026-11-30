@@ -1,11 +1,16 @@
 //! Damaged bytes given to the Flight SQL decoder and service give a message or an error, never a panic
 //! (025 FR-092).
+//!
+//! By default a fixed number of inputs from fixed seeds; `TESELADB_FUZZ_SECS=<n>` runs `n` seconds with seeds that
+//! change every batch (`scripts/fuzz-sql-24h.sh`), and `TESELADB_FUZZ_SEED` replays one seed.
 
 use std::rc::Rc;
+use std::time::Instant;
 
 use teseladb_columns::array::RecordBatch;
 use teseladb_columns::schema::{DataType, Field, Schema, SchemaRef};
 use teseladb_http::grpc::Status;
+use teseladb_sqltest::fuzz::{self, Budget};
 use teseladb_sqltest::rand::StdRng;
 use teseladb_sqlwire::flight::messages::{
     Action, Command, FlightData, FlightDescriptor, FlightInfo, Handshake, Ticket,
@@ -14,7 +19,7 @@ use teseladb_sqlwire::flight::service::{
     Answer, Batches, FlightEngine, FlightService, InfoValue, TableEntry,
 };
 
-const CASES: usize = if cfg!(miri) { 200 } else { 30_000 };
+const CASES: u64 = if cfg!(miri) { 200 } else { 30_000 };
 
 struct Engine;
 
@@ -74,6 +79,13 @@ fn samples() -> Vec<Vec<u8>> {
         .encode(),
         FlightDescriptor::of_command(&Command::GetSqlInfo { info: vec![0, 1] }).encode(),
         Handshake { protocol_version: 1, payload: vec![1, 2, 3] }.encode(),
+        FlightData {
+            descriptor: Some(FlightDescriptor::of_command(&query)),
+            data_header: vec![0x10, 0, 0, 0, 0x0c, 0, 0x0e, 0],
+            app_metadata: b"meta".to_vec(),
+            data_body: vec![1, 0, 0, 0, 0, 0, 0, 0],
+        }
+        .encode(),
     ]
 }
 
@@ -101,32 +113,46 @@ fn try_all(bytes: &[u8], service: &mut FlightService) {
     }
 }
 
+fn budget() -> Budget {
+    Budget::parse(
+        std::env::var("TESELADB_FUZZ_SECS").ok().as_deref(),
+        std::env::var("TESELADB_FUZZ_SEED").ok().as_deref(),
+    )
+}
+
 #[test]
 fn damaged_messages_give_an_answer_or_a_status() {
-    let mut rng = StdRng::seed_from_u64(0x464c_4954);
     let samples = samples();
     let mut service = FlightService::default();
-    for case in 0..CASES {
-        let mut bytes = samples[case % samples.len()].clone();
-        for _ in 0..rng.random_range(1..=4usize) {
-            let at = rng.random_range(0..bytes.len());
-            bytes[at] = rng.random::<u8>();
-        }
-        if rng.random_bool(0.2) {
-            let keep = rng.random_range(0..=bytes.len());
-            bytes.truncate(keep);
-        }
-        try_all(&bytes, &mut service);
-    }
+    let start = Instant::now();
+    fuzz::run(
+        budget(),
+        0x464c_4954,
+        CASES,
+        || start.elapsed(),
+        |rng: &mut StdRng| {
+            let bytes = fuzz::pick(rng, &samples);
+            let other = fuzz::pick(rng, &samples);
+            try_all(&fuzz::damage(rng, bytes, 4, other), &mut service);
+            if rng.random_bool(0.01) {
+                // A service that has seen damaged calls goes on as a new one would.
+                service = FlightService::default();
+            }
+        },
+    );
 }
 
 #[test]
 fn random_bytes_give_an_answer_or_a_status() {
-    let mut rng = StdRng::seed_from_u64(0x464c_4955);
     let mut service = FlightService::default();
-    for _ in 0..CASES {
-        let mut bytes = vec![0u8; rng.random_range(0..48usize)];
-        rng.fill_bytes(&mut bytes);
-        try_all(&bytes, &mut service);
-    }
+    let start = Instant::now();
+    fuzz::run(
+        budget(),
+        0x464c_4955,
+        CASES,
+        || start.elapsed(),
+        |rng: &mut StdRng| {
+            try_all(&fuzz::random_bytes(rng, 48), &mut service);
+        },
+    );
 }

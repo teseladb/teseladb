@@ -62,6 +62,14 @@ fn main() {
                 "a_restored_cluster_reads_the_original_objects_and_never_deletes_them",
                 a_restored_cluster_reads_the_original_objects_and_never_deletes_them,
             ),
+            (
+                "the_metrics_give_each_collection_s_archive_and_what_it_released",
+                the_metrics_give_each_collection_s_archive_and_what_it_released,
+            ),
+            (
+                "a_dropped_collections_objects_wait_for_the_backup_retention",
+                a_dropped_collections_objects_wait_for_the_backup_retention,
+            ),
         ],
         &[],
     );
@@ -329,6 +337,16 @@ fn the_reads_of_a_released_window_take_its_files() {
         matches!(first.first(), Some(Value::Document(d)) if d.get("n") == Some(&Value::Int32(7))),
         "{r:?}"
     );
+
+    // Decision of 30-11-2026: with the store answering, an object the manifest names and the
+    // store does not have is lost, not unreachable: `DataCorruptionDetected` (347), which drivers
+    // do not retry. The store's folder moved away above was the store not answering (6).
+    for object in objects(&dir) {
+        std::fs::remove_file(&object).unwrap();
+    }
+    teseladb_server::archive_reads::forget();
+    let r = c.run("app", Document::new().with("find", "events"));
+    assert_eq!(code(&r), Some(Value::Int32(347)), "{r:?}");
     drop(node);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -616,6 +634,38 @@ fn dropping_a_collection_deletes_its_objects_once_the_store_answers() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Decision of 30-11-2026 (FR-068): the objects of a dropped collection wait as a tombstone for
+/// the cluster's backup retention (`teselaArchiveBackupRetention`), so that a backup taken before
+/// the drop and restored within it still finds them; with the retention back at 0 they go.
+#[cfg(target_os = "linux")]
+fn a_dropped_collections_objects_wait_for_the_backup_retention() {
+    let (node, dir) = node("tombstone");
+    let mut c = Client::new(&node);
+    let retention = |c: &mut Client, seconds: i64| {
+        let value = Document::new().with("seconds", seconds);
+        let set = Document::new().with("teselaArchiveBackupRetention", value);
+        let r = c.run("admin", Document::new().with("setClusterParameter", set));
+        assert!(ok(&r), "{r:?}");
+    };
+    retention(&mut c, 3_600);
+    seed(&mut c, "events");
+    rule(&mut c, "events", true);
+    archived(&mut c, "events", 5);
+    released(&mut c, "events");
+    let written = objects(&dir).len();
+    assert!(written >= 1);
+    let r = c.run("app", Document::new().with("drop", "events"));
+    assert!(ok(&r), "{r:?}");
+    // Ten passes (one every 100 ms) within the hour of retention: nothing is deleted, not even
+    // as garbage.
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(objects(&dir).len(), written, "the tombstone keeps the objects");
+    retention(&mut c, 0);
+    objects_become(&dir, 0);
+    drop(node);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `teseladb admin` against `node`'s administration port.
 #[cfg(target_os = "linux")]
 fn admin(node: &Node, args: &[&str]) -> (i32, String, String) {
@@ -722,4 +772,58 @@ fn a_restored_cluster_reads_the_original_objects_and_never_deletes_them() {
     drop(fresh);
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&out);
+}
+
+/// The sample `name{collection="app.<coll>"}` of the node's `/metrics` at `at`, or `None` while it has none.
+#[cfg(target_os = "linux")]
+fn collection_sample(at: &str, name: &str, coll: &str) -> Option<f64> {
+    use teseladb_server::admin_http::{Method, request};
+    let (status, body) = request(at, Method::Get, "/metrics", b"").ok()?;
+    assert_eq!(status, 200);
+    let prefix = format!("{name}{{collection=\"app.{coll}\"}} ");
+    String::from_utf8(body).ok()?.lines().find_map(|l| l.strip_prefix(&prefix)?.trim().parse().ok())
+}
+
+/// 025 FR-086 (`contracts/options-metrics.md`): the node's `/metrics` gives the archive of each collection with a
+/// manifest, labelled by its namespace: its files and bytes as `collStats.archive` gives them, the rows archived,
+/// the bytes released from local storage once the window is released, and the writes refused below the cut. The
+/// series the measures of the cold tier wait on (025 T162).
+#[cfg(target_os = "linux")]
+fn the_metrics_give_each_collection_s_archive_and_what_it_released() {
+    let dir = std::env::temp_dir().join(format!("teseladb-archive-metrics-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let node = node_on(&dir, true);
+    let at = node.admin_addr().expect("the administration port").to_string();
+    let mut c = Client::new(&node);
+    seed(&mut c, "metered");
+    assert_eq!(
+        collection_sample(&at, "teseladb_archive_rows_total", "metered"),
+        None,
+        "no manifest yet"
+    );
+    rule(&mut c, "metered", true);
+    let stats = archived(&mut c, "metered", 5);
+    released(&mut c, "metered");
+    let old = Document::new().with("_id", 60).with("t", Value::DateTime(JAN_2020));
+    let r = c.run(
+        "app",
+        Document::new().with("insert", "metered").with("documents", vec![Value::Document(old)]),
+    );
+    assert_eq!(write_error_code(&r), Some(Value::Int32(20)), "{r:?}");
+    let released_bytes = until("the released bytes in the metrics", || {
+        collection_sample(&at, "teseladb_archive_released_bytes_total", "metered")
+            .filter(|b| *b > 0.0)
+    });
+    assert_eq!(collection_sample(&at, "teseladb_archive_rows_total", "metered"), Some(5.0));
+    let files = collection_sample(&at, "teseladb_archive_files", "metered").expect("files");
+    let bytes = collection_sample(&at, "teseladb_archive_bytes", "metered").expect("bytes");
+    assert_eq!(files as i64, count(&stats, "files"), "{stats:?}");
+    assert_eq!(bytes as i64, count(&stats, "bytes"), "{stats:?}");
+    assert!(released_bytes <= bytes, "{released_bytes} released of {bytes}");
+    let refused =
+        collection_sample(&at, "teseladb_archive_frozen_writes_total", "metered").expect("refused");
+    assert!(refused >= 1.0, "the refused write was not counted: {refused}");
+    drop(node);
+    let _ = std::fs::remove_dir_all(&dir);
 }

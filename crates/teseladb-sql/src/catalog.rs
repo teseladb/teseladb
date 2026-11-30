@@ -236,6 +236,9 @@ impl Functions {
             Rc::new(aggregate::planner::AggregateFunctionPlanner),
             Rc::new(window::planner::WindowFunctionPlanner),
         ];
+        // The functions the BI protocol's syntax becomes (`#>>`, a document cast to text, `_pg_expandarray`): any
+        // statement may use them, not only those that read the catalogue.
+        scalars.extend(crate::introspection::values::functions());
         Self {
             scalars: by_name(scalars, |f| all_names(f.name(), f.aliases())),
             aggregates: by_name(aggregate::all_default_aggregate_functions(), |f| {

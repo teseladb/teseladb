@@ -31,12 +31,12 @@ use crate::aggregate::{AggregateMode, HashAggregate};
 use crate::driver::Node;
 use crate::error;
 use crate::fragment::{
-    ExprSpec, FragmentSpec, OutKind, OutSpec, PartialSpec, SPEC_VERSION, StatementSpec, array, bad,
-    boolean, document, get, int, string,
+    ExprSpec, FragmentSpec, MAX_BATCH_ROWS, OutKind, OutSpec, PartialSpec, SPEC_VERSION,
+    StatementSpec, array, bad, boolean, document, get, int, string,
 };
 use crate::fragment_expr::{NodeFunctions, physical_of, spec_of};
 use crate::fragment_plan::{aggregation_of, fragment_operators, read_schema};
-use crate::join::{BuildSide, HashJoin, JoinType, choose_build_side};
+use crate::join::{BuildSide, HashJoin, JoinType};
 use crate::leaf::{LeafCut, LeafFactory, leaf_cut};
 use crate::operator::Operator;
 use crate::physical_planner::{OperatorSpec, PhysicalPlan, ScanSpec};
@@ -114,6 +114,9 @@ pub struct KeyedCut {
     pub partitions: Vec<(u32, u32)>,
     /// The schema of what each partition sends.
     pub schema: SchemaRef,
+    /// What each partition runs, as the plan's operator: the final half of the aggregation, or the join. `EXPLAIN`
+    /// shows it as the stage's one operator, and a partition's counters are its (FR-039).
+    pub operator: OperatorSpec,
 }
 
 fn join_name(kind: JoinType) -> Option<&'static str> {
@@ -298,7 +301,7 @@ impl StageSpec {
             _ => return Err(bad("kind of keyed stage")),
         };
         let batch_rows = u32_of(stage, "batchRows")?;
-        if batch_rows == 0 {
+        if batch_rows == 0 || batch_rows > MAX_BATCH_ROWS {
             return Err(bad("batchRows"));
         }
         Ok(Self {
@@ -355,6 +358,25 @@ fn keyed_out(leaf: &mut LeafCut, names: &[String]) {
     leaf.spec.out.keys = names.iter().map(|name| ExprSpec::Column(name.clone())).collect();
 }
 
+/// The kind of exchange the fragment of `spec` reading a range on `here` (node, core) sends with: a local exchange
+/// resolves to the place of `here` among the destinations `outputs`; when no partition runs there, to the hash of its
+/// keys, or without keys to the first partition (any partition joins the rows of a broadcast build). Any other kind
+/// stays.
+pub fn resolve_local(spec: &FragmentSpec, outputs: &[(u32, u32)], here: (u32, u32)) -> OutKind {
+    let OutKind::Local(_) = spec.out.kind else { return spec.out.kind.clone() };
+    match outputs.iter().position(|&output| output == here) {
+        Some(place) => OutKind::Local(u32::try_from(place).unwrap_or(0)),
+        None if spec.out.keys.is_empty() => OutKind::Local(0),
+        None => OutKind::Hash,
+    }
+}
+
+/// `leaf` sends all its rows to every partition instead of by a hash.
+fn broadcast_out(leaf: &mut LeafCut) {
+    leaf.spec.out.kind = OutKind::Broadcast;
+    leaf.spec.out.keys = Vec::new();
+}
+
 /// A leaf that carries a chain over its scan and nothing above it.
 fn plain_leaf(plan: &PhysicalPlan, leaves: &dyn LeafFactory, batch_rows: u32) -> Option<LeafCut> {
     let leaf = leaf_cut(plan, leaves, batch_rows)?;
@@ -379,7 +401,7 @@ pub fn keyed_cut(
     leaves: &dyn LeafFactory,
     batch_rows: u32,
 ) -> Option<KeyedCut> {
-    let (mut inputs, op) = match &plan.op {
+    let (mut inputs, op, operator) = match &plan.op {
         OperatorSpec::Aggregate(aggregate)
             if aggregate.mode == AggregateMode::Single && !aggregate.group_by.is_empty() =>
         {
@@ -391,8 +413,9 @@ pub fn keyed_cut(
             let columns: Vec<usize> = (0..aggregate.group_by.len()).collect();
             let names = key_names(&leaf.schema, &columns)?;
             keyed_out(&mut leaf, &names);
-            leaf.above = None;
-            (vec![leaf], StageOp::FinalAggregate)
+            // The final half, which the partitions run instead of the coordinator.
+            let last = leaf.above.take()?;
+            (vec![leaf], StageOp::FinalAggregate, last)
         }
         OperatorSpec::HashJoin(join) if !join.null_aware && !join.left_keys.is_empty() => {
             join_name(join.kind)?;
@@ -420,15 +443,27 @@ pub fn keyed_cut(
             };
             keyed_out(&mut left, &left_names);
             keyed_out(&mut right, &right_names);
+            // A small build side goes whole to every partition (the original's collected build side); the probe side
+            // is not repartitioned: each fragment sends its rows to the partition on its own core, which joins them
+            // with the whole build side, so they never cross the network before the join. The probe keeps its keys
+            // for a fragment whose core runs no partition.
+            if join.broadcast {
+                let (build, probe) = match join.build {
+                    BuildSide::Left => (&mut left, &mut right),
+                    BuildSide::Right => (&mut right, &mut left),
+                };
+                broadcast_out(build);
+                probe.spec.out.kind = OutKind::Local(0);
+            }
             let op = StageOp::HashJoin {
                 kind: join.kind,
                 left_keys: join.left_keys.clone(),
                 right_keys: join.right_keys.clone(),
                 filter,
                 null_equal: join.null_equal,
-                build: choose_build_side(join.kind, left_plan.rows, right_plan.rows),
+                build: join.build,
             };
-            (vec![left, right], op)
+            (vec![left, right], op, plan.op.clone())
         }
         _ => return None,
     };
@@ -459,7 +494,7 @@ pub fn keyed_cut(
         batch_rows,
         credit: 0,
     };
-    Some(KeyedCut { inputs, stage, partitions, schema: Rc::clone(&plan.schema) })
+    Some(KeyedCut { inputs, stage, partitions, schema: Rc::clone(&plan.schema), operator })
 }
 
 /// The schema of what `input` brings: what the fragments of its leaf send.
@@ -482,7 +517,7 @@ fn final_aggregate(
     functions: &NodeFunctions,
     config: &Rc<ConfigOptions>,
 ) -> Result<HashAggregate> {
-    let Some(PartialSpec::Aggregate { group_by, aggregates }) = &leaf.partial else {
+    let Some(PartialSpec::Aggregate { group_by, aggregates, .. }) = &leaf.partial else {
         return Err(bad("input of a final aggregation"));
     };
     // The rows the partial half reads: the leaf without its partial half and its limit.
@@ -526,6 +561,16 @@ pub fn stage_operators(
             };
             let left = input_schema(left, functions, config)?;
             let right = input_schema(right, functions, config)?;
+            // The key columns come from another node: each names a column of its side, and both sides of a key have
+            // one type (the join indexes the columns by these numbers and compares their rows with one converter).
+            for (&l, &r) in left_keys.iter().zip(right_keys) {
+                let (Some(l), Some(r)) = (left.fields().get(l), right.fields().get(r)) else {
+                    return Err(bad("key column of a join"));
+                };
+                if l.data_type() != r.data_type() {
+                    return Err(bad("pair of keys of a join of one type"));
+                }
+            }
             let filter = match filter {
                 None => None,
                 Some(filter) => {

@@ -700,7 +700,8 @@ impl SpilledPartition {
             plan.first(batch)?;
         }
         self.rows += batch.num_rows() as u64;
-        self.bytes += batch.get_array_memory_size() as u64;
+        // The bytes of its rows as the budget weighs them: a slice is not weighed by the buffers of its batch.
+        self.bytes += crate::cut::rows_bytes(batch, 0, batch.num_rows()) as u64;
         Ok(())
     }
 
@@ -814,7 +815,36 @@ fn streamed_schema(
 
 #[cfg(test)]
 mod tests {
-    use super::ntile_of;
+    use std::rc::Rc;
+
+    use teseladb_columns::array::{ArrayRef, Int64Array, StringArray};
+    use teseladb_columns::datatypes::{DataType, Field, Schema};
+    use teseladb_columns::record_batch::RecordBatch;
+
+    use super::{SpilledPartition, ntile_of};
+
+    #[test]
+    fn the_rows_of_a_first_pass_cost_the_same_whole_or_in_slices() {
+        let schema = Rc::new(Schema::new(vec![
+            Field::new("n", DataType::Int64, false),
+            Field::new("s", DataType::Utf8, false),
+        ]));
+        let n: ArrayRef = Rc::new(Int64Array::from_iter_values(0..1_000));
+        let s: ArrayRef =
+            Rc::new(StringArray::from_iter_values((0..1_000).map(|v| format!("value {v}"))));
+        let batch = RecordBatch::try_new(Rc::clone(&schema), vec![n, s]).expect("a batch");
+
+        let mut whole = SpilledPartition::try_new(&[], &schema, &schema).expect("a partition");
+        whole.first(&batch).expect("first pass");
+        let mut sliced = SpilledPartition::try_new(&[], &schema, &schema).expect("a partition");
+        for from in (0..1_000).step_by(10) {
+            sliced.first(&batch.slice(from, 10)).expect("first pass");
+        }
+
+        assert_eq!(whole.bytes, crate::cut::rows_bytes(&batch, 0, 1_000) as u64);
+        assert_eq!(sliced.bytes, whole.bytes);
+        assert_eq!(sliced.units_per_row(), whole.units_per_row());
+    }
 
     #[test]
     fn ntile_gives_the_first_buckets_one_row_more() {

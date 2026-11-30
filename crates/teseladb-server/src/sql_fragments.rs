@@ -23,12 +23,16 @@
 //! The seam with the node is [`FragmentHost`]; with the command path, [`Coordination`] (see `lanes/B5-frag.md`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use teseladb_columns::datatypes::SchemaRef;
 use teseladb_io::peer::{KeySpan, SqlBatch, SqlBatchBody, SqlEndReason, SqlFragment, SqlFrame};
 use teseladb_keys::Hlc;
 use teseladb_sqlexec::budget::Budget;
-use teseladb_sqlexec::driver::{Advance, MemorySpillStore, Node, Stepper};
+use teseladb_sqlexec::counters::RemoteCounters;
+use teseladb_sqlexec::driver::{
+    Advance, MemorySpillStore, Node, OperatorStats, PlanStats, Stepper,
+};
 use teseladb_sqlexec::error::{self as coded, CodedError, code_of};
 use teseladb_sqlexec::exchange::{ExchangeSender, Partitioning};
 use teseladb_sqlexec::fragment::{ExprSpec, FragmentSpec, OutKind};
@@ -40,8 +44,9 @@ use teseladb_types::{Bytes, NodeId};
 use crate::sql_exchange::{MAX_FRAME_ROWS_BYTES, batch_to_wire};
 use crate::sql_filters::DynamicFilter;
 
-/// Attempts of a leaf fragment before its statement ends with a `RetryableError`.
-pub const MAX_ATTEMPTS: u8 = 3;
+/// Attempts of a leaf fragment before its statement ends with a `RetryableError`: the receivers refuse a frame of any
+/// other attempt.
+pub const MAX_ATTEMPTS: u8 = teseladb_sqlexec::exchange::MAX_ATTEMPTS;
 
 /// The codes a fragment may end with that the coordinator retries on another attempt: the range's leader changed
 /// or moved (`NotWritablePrimary`, `InterruptedDueToReplStateChange`, `StaleConfig`, `NotPrimaryNoSecondaryOk`), the
@@ -161,6 +166,9 @@ pub enum PieceOut {
     Done {
         /// The piece.
         piece: u32,
+        /// What each operator of the piece did, by its number ([`Node::counted_each`]): the fragment adds them to
+        /// the counters it sends its coordinator (FR-039).
+        counters: Vec<OperatorStats>,
     },
     /// Reading the piece failed: the fragment ends with this error.
     Failed {
@@ -204,7 +212,7 @@ pub fn piece_failed(piece: u32, error: &SqlError) -> PieceOut {
 pub fn read_away(
     piece: &AwayPiece,
     spec: &FragmentSpec,
-    mut root: Node,
+    root: Node,
     schema: SchemaRef,
     env: &StatementEnv,
     units: u64,
@@ -223,23 +231,33 @@ pub fn read_away(
     };
     let mut stepper = Stepper::new();
     let mut store = MemorySpillStore::default();
+    // Only under `EXPLAIN ANALYZE` the piece's operators count (FR-039).
+    let (mut root, mut count) = PieceCount::start(root, spec.statement.analyze);
     loop {
         if stopped() {
             return;
         }
         let mut budget = Budget::new(units);
-        let advanced = stepper
-            .advance(&mut root, env, &mut budget, &mut |request| store.execute(request))
-            .and_then(|advanced| match advanced {
-                Advance::Batch(mut batch) => {
-                    for filter in &piece.filters {
-                        batch = filter.apply(&batch)?;
-                    }
-                    Ok(Some(encoder.encode(&batch)?))
+        let start = count.as_ref().map(|_| std::time::Instant::now());
+        let stepped =
+            stepper.advance(&mut root, env, &mut budget, &mut |request| store.execute(request));
+        if let Some(start) = start {
+            stepper.charge(&root, micros_since(start));
+        }
+        let advanced = stepped.and_then(|advanced| match advanced {
+            Advance::Batch(mut batch) => {
+                let given = batch.num_rows();
+                for filter in &piece.filters {
+                    batch = filter.apply(&batch)?;
                 }
-                Advance::Done => Ok(None),
-                Advance::Stepped(_) => Ok(Some(Vec::new())),
-            });
+                if let Some(count) = &mut count {
+                    count.filtered(given, batch.num_rows());
+                }
+                Ok(Some(encoder.encode(&batch)?))
+            }
+            Advance::Done => Ok(None),
+            Advance::Stepped(_) => Ok(Some(Vec::new())),
+        });
         match advanced {
             Ok(Some(rows)) => {
                 for (partition, bytes) in rows {
@@ -249,7 +267,8 @@ pub fn read_away(
                 }
             }
             Ok(None) => {
-                post(PieceOut::Done { piece: number });
+                let counters = count.as_ref().map(PieceCount::counters).unwrap_or_default();
+                post(PieceOut::Done { piece: number, counters });
                 return;
             }
             Err(error) => {
@@ -278,6 +297,52 @@ pub enum Progress {
     Waiting,
     /// It ended: its memory and files can go.
     Ended(Outcome),
+}
+
+/// What the operators of one piece do under `EXPLAIN ANALYZE` (FR-039): numbered by [`Node::counted_each`], with the
+/// rows of its top operator that the fragment's dynamic filters dropped after it, so its rows are those sent.
+#[derive(Debug)]
+struct PieceCount {
+    stats: Rc<PlanStats>,
+    /// Rows the top operator gave that the dynamic filters dropped.
+    dropped: u64,
+}
+
+impl PieceCount {
+    /// `root`, counted when `analyze`; otherwise as it is, with nothing to count.
+    fn start(root: Node, analyze: bool) -> (Node, Option<PieceCount>) {
+        if !analyze {
+            return (root, None);
+        }
+        let stats = Rc::new(PlanStats::default());
+        let root = root.counted_each(&stats);
+        (root, Some(PieceCount { stats, dropped: 0 }))
+    }
+
+    /// The top operator gave `given` rows of which `kept` passed the dynamic filters.
+    fn filtered(&mut self, given: usize, kept: usize) {
+        self.dropped += given.saturating_sub(kept) as u64;
+    }
+
+    /// What each operator did, by its number: the top one (the last) without the rows the dynamic filters dropped.
+    fn counters(&self) -> Vec<OperatorStats> {
+        let mut all = self.stats.all();
+        if let Some(top) = all.last_mut() {
+            top.rows = top.rows.saturating_sub(self.dropped);
+        }
+        all
+    }
+}
+
+/// The microseconds since `start`, as the counters of `EXPLAIN ANALYZE` take a step's time.
+pub fn micros_since(start: std::time::Instant) -> u64 {
+    u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
+/// `counters` as the bytes of the `SqlEnd` a fragment or a partition ends well with: what its operators did, by their
+/// number, and the peak of its memory (FR-039, `exchange-frames.md`).
+pub fn counters_bytes(counters: &RemoteCounters) -> Bytes {
+    Bytes::from_vec(counters.encode())
 }
 
 /// The seed of the statement's hash partitions: every sender of the statement takes the same.
@@ -320,6 +385,8 @@ struct Current {
     number: u32,
     root: Node,
     stepper: Stepper,
+    /// What its operators do, under `EXPLAIN ANALYZE` only.
+    count: Option<PieceCount>,
 }
 
 /// A leaf fragment on the node that holds its range.
@@ -342,6 +409,11 @@ pub struct FragmentRun {
     away: BTreeMap<u32, Away>,
     /// The error a piece read away failed with: the fragment ends with it at its next step.
     away_error: Option<CodedError>,
+    /// What its operators did over the pieces read to their end, here or away, and the peak of its memory: the
+    /// counters of its `SqlEnd` (FR-039).
+    counters: RemoteCounters,
+    /// Whether its sender is waiting for credit now: a wait counts once, when it starts (FR-086).
+    credit_waiting: bool,
 }
 
 impl Drop for FragmentRun {
@@ -367,6 +439,9 @@ fn partitioning(spec: &FragmentSpec, schema: &SchemaRef) -> Result<Partitioning>
     Ok(match spec.out.kind {
         OutKind::Gather => Partitioning::Gather,
         OutKind::Broadcast => Partitioning::Broadcast,
+        OutKind::Local(partition) => {
+            Partitioning::To { partition: usize::try_from(partition).unwrap_or(0) }
+        }
         OutKind::Hash => {
             let keys = spec
                 .out
@@ -382,6 +457,40 @@ fn partitioning(spec: &FragmentSpec, schema: &SchemaRef) -> Result<Partitioning>
     })
 }
 
+/// Whether the keys `[start, end)` lie inside `[outer_start, outer_end)`; an empty end is the end of the key space.
+pub fn span_within(start: &[u8], end: &[u8], outer_start: &[u8], outer_end: &[u8]) -> bool {
+    let ends_inside = outer_end.is_empty() || (!end.is_empty() && end <= outer_end);
+    let ordered = end.is_empty() || start <= end;
+    start >= outer_start && ends_inside && ordered
+}
+
+/// What a fragment frame from another node must hold before anything runs: an attempt the coordinator runs (1 to
+/// [`MAX_ATTEMPTS`]), a destination for its output (the sender indexes them by partition), and, on a retry, pieces
+/// inside the span of its specification (they are read as they come: a piece outside it would read keys of another
+/// collection than the one the user was authorized on).
+fn check_frame(frame: &SqlFragment, spec: &FragmentSpec) -> Result<()> {
+    if frame.attempt == 0 || frame.attempt > MAX_ATTEMPTS {
+        return Err(coded::internal(format!(
+            "fragment {} opened at attempt {}, outside 1 to {MAX_ATTEMPTS}",
+            frame.fragment, frame.attempt
+        )));
+    }
+    if frame.outputs.is_empty() {
+        return Err(coded::internal(format!(
+            "fragment {} opened without a destination",
+            frame.fragment
+        )));
+    }
+    let (start, end) = (&spec.scan.start, &spec.scan.end);
+    if frame.pieces.iter().any(|piece| !span_within(&piece.start, &piece.end, start, end)) {
+        return Err(coded::internal(format!(
+            "fragment {} retried with a piece outside its span",
+            frame.fragment
+        )));
+    }
+    Ok(())
+}
+
 impl FragmentRun {
     /// Opens the fragment `frame` came with from `coordinator`.
     ///
@@ -395,6 +504,7 @@ impl FragmentRun {
         host: &mut dyn FragmentHost,
     ) -> Result<Self> {
         let spec = FragmentSpec::decode(&frame.spec)?;
+        check_frame(&frame, &spec)?;
         host.admit(&frame, &spec)?;
         let schema = host.output_schema(&spec)?;
         let mark = read_mark(&frame);
@@ -426,7 +536,37 @@ impl FragmentRun {
             ended: None,
             away: BTreeMap::new(),
             away_error: None,
+            counters: RemoteCounters::default(),
+            credit_waiting: false,
         })
+    }
+
+    /// What its operators did so far, by their number, and the peak of its memory: what its `SqlEnd` carries when it
+    /// ends well.
+    pub fn counters(&self) -> &RemoteCounters {
+        &self.counters
+    }
+
+    /// Notes whether its sender waits for credit now, counting each wait once, when it starts
+    /// (`teseladb_sql_exchange_credit_waits_total`).
+    fn note_credit(&mut self, waiting: bool) {
+        if waiting && !self.credit_waiting {
+            crate::sql::metrics::credit_wait();
+        }
+        self.credit_waiting = waiting;
+    }
+
+    /// Ends it with `outcome`, counting the end once by its result (`teseladb_sql_fragments_total{result}`).
+    fn record_end(&mut self, outcome: Outcome) {
+        use crate::sql::metrics::{FragmentResult, fragment_ended};
+        if self.ended.is_none() {
+            fragment_ended(match outcome {
+                Outcome::Done => FragmentResult::Ok,
+                Outcome::Cancelled => FragmentResult::Cancelled,
+                Outcome::Failed(_) => FragmentResult::Error,
+            });
+        }
+        self.ended = Some(outcome);
     }
 
     /// The same fragment, its operators spilling to `store` (the node's temporary store on the shard it runs on).
@@ -450,9 +590,10 @@ impl FragmentRun {
                     None => {}
                 }
             }
-            PieceOut::Done { piece } => {
+            PieceOut::Done { piece, counters } => {
                 if let Some(away) = self.away.get_mut(&piece) {
                     away.done = true;
+                    self.counters.add(&counters);
                     self.settle();
                 }
             }
@@ -541,7 +682,7 @@ impl FragmentRun {
             SqlFrame::Filter { column, filter, .. } => {
                 self.filters.push(DynamicFilter::decode(column, filter)?);
             }
-            SqlFrame::End { .. } => self.ended = Some(Outcome::Cancelled),
+            SqlFrame::End { .. } => self.record_end(Outcome::Cancelled),
             _ => {}
         }
         Ok(())
@@ -558,7 +699,7 @@ impl FragmentRun {
         self.current = None;
         self.store.clear();
         self.away.clear();
-        self.ended = Some(outcome.clone());
+        self.record_end(outcome.clone());
         Progress::Ended(outcome)
     }
 
@@ -592,10 +733,24 @@ impl FragmentRun {
         }
         self.flush(out);
         if self.finished {
-            if self.sender.waiting_frames() > 0 {
+            let waiting = self.sender.waiting_frames() > 0;
+            self.note_credit(waiting);
+            if waiting {
                 return Progress::Waiting;
             }
-            let done = done_frame(self.frame.statement, self.frame.fragment, SqlEndReason::Done);
+            // Counters only under `EXPLAIN ANALYZE`: any other statement's end carries none.
+            let counters = if self.spec.statement.analyze {
+                self.counters.held(env.memory.peak() as u64);
+                counters_bytes(&self.counters)
+            } else {
+                Bytes::default()
+            };
+            let done = SqlFrame::End {
+                statement: self.frame.statement,
+                fragment: Some(self.frame.fragment),
+                reason: SqlEndReason::Done,
+                counters,
+            };
             out.push((self.coordinator, done));
             return self.end(Outcome::Done);
         }
@@ -626,7 +781,9 @@ impl FragmentRun {
                 self.finished = true;
                 return Ok(Progress::Working);
             }
-            if !self.sender.wants_chunks() || self.away.len() >= MOST_PIECES_AWAY {
+            let no_credit = !self.sender.wants_chunks();
+            self.note_credit(no_credit);
+            if no_credit || self.away.len() >= MOST_PIECES_AWAY {
                 return Ok(Progress::Waiting);
             }
             let number = self.next_piece as u32;
@@ -641,9 +798,10 @@ impl FragmentRun {
                 return Ok(Progress::Waiting);
             }
             let piece = &self.pieces[self.next_piece];
-            let root = host.piece_plan(&self.spec, piece, self.mark, &self.filters)?;
+            let planned = host.piece_plan(&self.spec, piece, self.mark, &self.filters)?;
+            let (root, count) = PieceCount::start(planned, self.spec.statement.analyze);
             self.next_piece += 1;
-            self.current = Some(Current { number, root, stepper: Stepper::new() });
+            self.current = Some(Current { number, root, stepper: Stepper::new(), count });
         }
         let Some(current) = self.current.as_mut() else {
             return Ok(Progress::Working);
@@ -661,16 +819,29 @@ impl FragmentRun {
                 store.execute(request)
             })?;
         let allowed = std::time::Duration::from_micros(units / crate::sql::driver::UNITS_PER_MICRO);
-        crate::sql::metrics::step(operator, start.elapsed(), allowed);
+        let elapsed = start.elapsed();
+        if current.count.is_some() {
+            // The step's time goes to the operator that took it, for `EXPLAIN ANALYZE` (FR-039).
+            let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+            current.stepper.charge(&current.root, micros);
+        }
+        crate::sql::metrics::step(operator, elapsed, allowed);
         match advanced {
             Advance::Batch(batch) => {
+                let given = batch.num_rows();
                 let mut batch = batch;
                 for filter in &self.filters {
                     batch = filter.apply(&batch)?;
                 }
+                if let Some(count) = &mut current.count {
+                    count.filtered(given, batch.num_rows());
+                }
                 self.sender.push(current.number, &batch)?;
             }
             Advance::Done => {
+                if let Some(count) = &current.count {
+                    self.counters.add(&count.counters());
+                }
                 self.sender.end_chunk(current.number);
                 self.current = None;
             }
@@ -724,6 +895,10 @@ pub struct Coordination {
     inner: BTreeSet<NodeId>,
     /// The partitions of keyed stages (T225), by their fragment number: the node each runs on and whether it ended.
     stages: BTreeMap<u32, (NodeId, bool)>,
+    /// Every node a fragment of the statement was sent to, attempts replaced and fragments ended included: each must
+    /// hear the statement's end to forget it, or the frames that reach it late (the credit given back for a last
+    /// chunk) wait in its router for an endpoint that never comes.
+    reached: BTreeSet<NodeId>,
     failed: Option<CodedError>,
     retries: u64,
 }
@@ -752,6 +927,7 @@ impl Coordination {
             leaves: BTreeMap::new(),
             inner: BTreeSet::new(),
             stages: BTreeMap::new(),
+            reached: BTreeSet::new(),
             failed: None,
             retries: 0,
         }
@@ -761,6 +937,7 @@ impl Coordination {
     /// retried: its node falling or its error ends the statement (`RetryableError` when the error is one).
     pub fn open_stage(&mut self, node: NodeId, frame: SqlFragment) -> (NodeId, SqlFrame) {
         self.inner.insert(node);
+        self.reached.insert(node);
         self.stages.insert(frame.fragment, (node, false));
         (node, SqlFrame::Fragment(Box::new(frame)))
     }
@@ -781,6 +958,7 @@ impl Coordination {
     /// Opens the leaf fragment `frame` (attempt 1) on `node`, the leader of its range: the frame to send.
     pub fn open(&mut self, node: NodeId, frame: SqlFragment) -> (NodeId, SqlFrame) {
         let wire = SqlFrame::Fragment(Box::new(frame.clone()));
+        self.reached.insert(node);
         self.leaves.insert(frame.fragment, Leaf { node, frame, done: false });
         (node, wire)
     }
@@ -788,6 +966,7 @@ impl Coordination {
     /// A stage other than a leaf runs on `node`: its fall ends the statement.
     pub fn inner_stage_on(&mut self, node: NodeId) {
         self.inner.insert(node);
+        self.reached.insert(node);
     }
 
     /// Retries made.
@@ -825,7 +1004,9 @@ impl Coordination {
                 body: SqlBatchBody::Pieces(pieces),
                 ..
             }) => {
+                // Only the node that runs the attempt tells its pieces: the next attempt reads them as they are.
                 if let Some(leaf) = self.leaves.get_mut(sender)
+                    && leaf.node == from
                     && leaf.frame.attempt == *attempt
                     && leaf.frame.pieces.is_empty()
                 {
@@ -834,8 +1015,11 @@ impl Coordination {
                 Vec::new()
             }
             SqlFrame::End { fragment: Some(fragment), reason, .. } => {
-                if self.stages.contains_key(fragment) {
-                    self.stage_ended(*fragment, reason);
+                if let Some(&(node, _)) = self.stages.get(fragment) {
+                    // The end of a partition counts only from the node that runs it, as a leaf's does.
+                    if node == from {
+                        self.stage_ended(*fragment, reason);
+                    }
                     return Vec::new();
                 }
                 let Some(leaf) = self.leaves.get_mut(fragment) else {
@@ -854,7 +1038,8 @@ impl Coordination {
                     SqlEndReason::Error { code, message } => {
                         if RETRYABLE_CODES.contains(code) {
                             let node = leader_of(*fragment).unwrap_or(from);
-                            self.retry(*fragment, node)
+                            // The attempt that failed ended there: it hears no end of its own.
+                            self.retry(*fragment, node, false)
                         } else {
                             self.fail(coded_error(*code, message.clone(), false));
                             Vec::new()
@@ -869,7 +1054,7 @@ impl Coordination {
     /// The leader of fragment `fragment`'s range is now `node`: the next attempt runs there.
     pub fn leader_moved(&mut self, fragment: u32, node: NodeId) -> Vec<(NodeId, SqlFrame)> {
         match self.leaves.get(&fragment) {
-            Some(leaf) if !leaf.done && leaf.node != node => self.retry(fragment, node),
+            Some(leaf) if !leaf.done && leaf.node != node => self.retry(fragment, node, true),
             _ => Vec::new(),
         }
     }
@@ -898,7 +1083,7 @@ impl Coordination {
         let mut out = Vec::new();
         for fragment in on_it {
             match leader_of(fragment) {
-                Some(leader) if leader != node => out.extend(self.retry(fragment, leader)),
+                Some(leader) if leader != node => out.extend(self.retry(fragment, leader, true)),
                 _ => self.fail(coded_error(
                     coded::INTERNAL_ERROR,
                     format!("the range of fragment {fragment} has no leader"),
@@ -909,7 +1094,11 @@ impl Coordination {
         out
     }
 
-    fn retry(&mut self, fragment: u32, node: NodeId) -> Vec<(NodeId, SqlFrame)> {
+    /// Runs `fragment` again on `node`. `old_running`: whether its current attempt may still run, and must be told
+    /// to end. One that ended on its own (it answered a retryable error) is not: its node holds a frame for an
+    /// endpoint nobody listens to until the next one registers it, so an end sent there would end the next attempt
+    /// when it runs on the same node, without a word to the coordinator, which would then wait for it forever.
+    fn retry(&mut self, fragment: u32, node: NodeId, old_running: bool) -> Vec<(NodeId, SqlFrame)> {
         let Some(leaf) = self.leaves.get_mut(&fragment) else {
             return Vec::new();
         };
@@ -918,30 +1107,31 @@ impl Coordination {
         if leaf.frame.attempt >= MAX_ATTEMPTS {
             let message = format!("fragment {fragment} failed {MAX_ATTEMPTS} attempts");
             self.fail(coded_error(coded::INTERNAL_ERROR, message, true));
-            return vec![(old, ended)];
+            return if old_running { vec![(old, ended)] } else { Vec::new() };
         }
         leaf.frame.attempt += 1;
         leaf.node = node;
+        self.reached.insert(node);
         self.retries += 1;
+        crate::sql::metrics::fragment_retried();
         // The old attempt ends, and so do its chunks not whole at the receivers, which grant the next attempt.
         let mut nodes: BTreeSet<NodeId> =
             leaf.frame.outputs.iter().map(|destination| destination.node).collect();
-        nodes.insert(old);
+        if old_running {
+            nodes.insert(old);
+        }
         let mut out: Vec<(NodeId, SqlFrame)> =
             nodes.into_iter().map(|to| (to, ended.clone())).collect();
         out.push((node, SqlFrame::Fragment(Box::new(leaf.frame.clone()))));
         out
     }
 
-    /// `killOp`, a closed cursor or the deadline: every node with a fragment gets `SqlEnd` for all of them.
+    /// `killOp`, a closed cursor, the deadline or the statement's end: every node a fragment of it was sent to gets
+    /// `SqlEnd` for all of them, also one whose fragments all ended, so that it forgets the statement and drops the
+    /// frames that reach it after its fragments (025 FR-025).
     pub fn kill(&mut self, reason: SqlEndReason) -> Vec<(NodeId, SqlFrame)> {
-        let nodes: BTreeSet<NodeId> = self
-            .leaves
-            .values()
-            .filter(|leaf| !leaf.done)
-            .map(|leaf| leaf.node)
-            .chain(self.inner.iter().copied())
-            .collect();
+        let nodes: BTreeSet<NodeId> =
+            self.reached.iter().chain(self.inner.iter()).copied().collect();
         if self.failed.is_none() {
             let (code, message) = match &reason {
                 SqlEndReason::Error { code, message } => (*code, message.clone()),

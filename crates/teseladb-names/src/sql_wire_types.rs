@@ -3,6 +3,11 @@
 //! port that speaks the protocol and the catalogue tables the tools query name them from here, so that what a
 //! column is announced as and what the catalogue says of it are one table.
 
+/// The version of the protocol's server the node announces, which the tools accept; TeselaDB's follows it. The port
+/// announces it at the start of a session, and `version()` and `current_setting('server_version_num')` of the
+/// catalogue give it, so that a tool that asks again reads the same.
+pub const ANNOUNCED_SERVER_VERSION: &str = "16.0";
+
 /// The identifiers of the types the node announces and reads.
 pub mod oid {
     /// Unspecified: the node decides.

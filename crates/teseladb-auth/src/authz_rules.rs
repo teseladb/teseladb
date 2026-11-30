@@ -169,6 +169,9 @@ const ROWS: &[Row] = &[
     ("setClusterParameter", On::Cluster, &[A::SetClusterParameter]),
     ("setFeatureCompatibilityVersion", On::Cluster, &[A::SetFeatureCompatibilityVersion]),
     ("rotateCertificates", On::Cluster, &[A::RotateCertificates]),
+    // The cluster's archive key (025 FR-066): a change of the cluster's settings, which
+    // clusterAdmin (through clusterManager) holds.
+    ("archiveRotateKey", On::Cluster, &[A::SetClusterParameter]),
     ("top", On::Cluster, &[A::Top]),
     ("shardingState", On::Cluster, &[A::ShardingState]),
     ("replSetGetStatus", On::Cluster, &[A::ReplSetGetStatus]),

@@ -24,6 +24,30 @@ fn ring(mode: CipherMode) -> KeyRing {
     )
 }
 
+/// 025 FR-066: the cluster's archive key is kept wrapped with each node's master key. It opens
+/// with that master key only, and never as a data key (nor a data key as it).
+#[test]
+fn a_key_wrapped_with_a_master_key_opens_with_it_only_and_never_as_a_data_key() {
+    let ring = ring(CipherMode::Gcm);
+    let key = [42u8; 32];
+    let wrapped = ring.wrap_key(&key).expect("the key wraps");
+    assert_eq!(wrapped.len(), WRAPPED_KEY_LEN);
+    assert!(!wrapped.windows(32).any(|w| w == key), "the key does not show");
+    assert_eq!(ring.unwrap_key(&wrapped), Ok(key));
+    let seed = |b: &mut [u8]| {
+        b.fill(1);
+        Ok(())
+    };
+    let other = KeyRing::new(&[8; 32], CipherMode::Gcm, seed, DOMAIN);
+    assert_eq!(other.unwrap_key(&wrapped), Err(AtRestError::WrongKey));
+    assert_eq!(ring.open_file_key(&wrapped).err(), Some(AtRestError::WrongKey));
+    let (_, data) = ring.new_file_key().expect("a file key");
+    assert_eq!(ring.unwrap_key(&data), Err(AtRestError::WrongKey));
+    let mut bad = wrapped;
+    bad[40] ^= 1;
+    assert_eq!(ring.unwrap_key(&bad), Err(AtRestError::WrongKey));
+}
+
 #[test]
 fn blocks_round_trip_in_both_modes_and_hide_their_bytes() {
     for mode in [CipherMode::Cbc, CipherMode::Gcm] {

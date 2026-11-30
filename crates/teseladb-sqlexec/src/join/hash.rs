@@ -18,6 +18,7 @@ use teseladb_columns::hash_table::HashTable;
 use teseladb_columns::record_batch::{RecordBatch, RecordBatchOptions};
 use teseladb_columns::row::{RowConverter, Rows, SortField};
 use teseladb_hash::Keyed;
+use teseladb_sqlplan::common::utils::memory::RecordBatchMemoryTracker;
 use teseladb_sqlplan::common::{Result, SqlError};
 
 use super::{BuildSide, JoinType};
@@ -40,6 +41,8 @@ struct Part {
     table: HashTable<u32>,
     next: Vec<u32>,
     matched: Vec<bool>,
+    /// The bytes of its rows and of their links, which choose the partition to spill; what the operator holds is
+    /// counted by buffer (`HashJoin::buffers`).
     held: usize,
     build_file: Option<SpillFile>,
     probe_file: Option<SpillFile>,
@@ -75,6 +78,10 @@ pub struct HashJoin {
     converter: RowConverter,
     keyed: Option<Keyed>,
     parts: Vec<Part>,
+    /// The buffers the batches of the partitions in memory keep, each counted once for the whole operator: the
+    /// parts of a batch split by `take` share the data buffers of its view columns and the values of its
+    /// dictionaries, and a batch read back is shared by nothing else.
+    buffers: RecordBatchMemoryTracker,
     build_codec: SpillCodec,
     probe_codec: SpillCodec,
     writer: SpillWriter,
@@ -127,9 +134,6 @@ impl HashJoin {
         if left_keys.len() != right_keys.len() {
             return Err(SqlError::Plan("a hash join has as many keys on each side".into()));
         }
-        if matches!(kind, JoinType::Semi | JoinType::Anti) && build == BuildSide::Left {
-            return Err(SqlError::Plan("a semi or anti join builds its right side".into()));
-        }
         let (left_keys, right_keys) = if kind == JoinType::Cross {
             (Vec::new(), Vec::new())
         } else {
@@ -177,6 +181,7 @@ impl HashJoin {
             converter: RowConverter::new(fields)?,
             keyed: None,
             parts: (0..FANOUT).map(|_| Part::default()).collect(),
+            buffers: RecordBatchMemoryTracker::new(),
             build_codec: SpillCodec::try_new(build_schema)?,
             probe_codec: SpillCodec::try_new(probe_schema)?,
             writer: SpillWriter::default(),
@@ -243,6 +248,12 @@ impl HashJoin {
             BuildSide::Left => &self.right_keys,
             BuildSide::Right => &self.left_keys,
         }
+    }
+
+    /// Whether this is a semi or anti join that builds its left side: the probe rows only mark the build rows they
+    /// match, and the build rows are given at the end, the matched ones (semi) or the others (anti).
+    fn marks_build(&self) -> bool {
+        self.build == BuildSide::Left && matches!(self.kind, JoinType::Semi | JoinType::Anti)
     }
 
     /// Whether the build rows without a match are given, with nulls on the probe side.
@@ -328,9 +339,10 @@ impl HashJoin {
         keys: &Rows,
         rows: &[(usize, u64, bool)],
     ) {
+        self.buffers.count_batch(&slice);
         let part = &mut self.parts[index];
         let batch = part.batches.len() as u32;
-        part.held += slice.get_array_memory_size();
+        part.held += rows_bytes(&slice, 0, slice.num_rows());
         part.batches.push(slice);
         self.link(index, keys, rows, |position| (batch, position as u32));
     }
@@ -354,7 +366,8 @@ impl HashJoin {
         let gather = part.gather.get_or_insert_with(|| BatchCoalescer::new(piece.schema(), target));
         gather.push_batch(piece)?;
         while let Some(batch) = gather.next_completed_batch() {
-            part.held += batch.get_array_memory_size();
+            self.buffers.count_batch(&batch);
+            part.held += rows_bytes(&batch, 0, batch.num_rows());
             part.batches.push(batch);
         }
         Ok(())
@@ -366,11 +379,21 @@ impl HashJoin {
         if let Some(mut gather) = part.gather.take() {
             gather.finish_buffered_batch()?;
             while let Some(batch) = gather.next_completed_batch() {
-                part.held += batch.get_array_memory_size();
+                self.buffers.count_batch(&batch);
+                part.held += rows_bytes(&batch, 0, batch.num_rows());
                 part.batches.push(batch);
             }
         }
         Ok(())
+    }
+
+    /// Takes partition `index` out of memory, leaving an empty one: its batches' buffers are no longer held by it.
+    fn take_part(&mut self, index: usize) -> Part {
+        let part = std::mem::take(&mut self.parts[index]);
+        for batch in &part.batches {
+            self.buffers.uncount_batch(batch);
+        }
+        part
     }
 
     /// Links the build rows `rows` of `keys` into the table of partition `index`, each stored at `place(position)`.
@@ -407,13 +430,19 @@ impl HashJoin {
         part.held += rows.len() * 16;
     }
 
+    /// The bytes the partitions in memory hold: the buffers of their batches, each once, and the links, keys and
+    /// table of each.
     fn held(&self) -> usize {
-        self.parts
-            .iter()
-            .map(|part| {
-                part.held + part.keys.as_ref().map_or(0, Rows::size) + part.table.allocated_bytes()
-            })
-            .sum()
+        self.buffers.memory_usage()
+            + self
+                .parts
+                .iter()
+                .map(|part| {
+                    part.rows.len() * 16
+                        + part.keys.as_ref().map_or(0, Rows::size)
+                        + part.table.allocated_bytes()
+                })
+                .sum::<usize>()
     }
 
     /// Sends the largest partition in memory to the temporary store.
@@ -427,7 +456,7 @@ impl HashJoin {
             return Ok(false);
         };
         let file = env.new_spill_file();
-        let part = std::mem::take(&mut self.parts[index]);
+        let part = self.take_part(index);
         let mut bytes = Vec::new();
         for batch in &part.batches {
             self.build_codec.encode_into(batch, &mut bytes)?;
@@ -520,8 +549,12 @@ impl HashJoin {
         let probe_keys = self.probe_keys().to_vec();
         let (keys, hashes, valid) = self.keys_of(batch, &probe_keys)?;
         let semi_like = matches!(self.kind, JoinType::Semi | JoinType::Anti);
-        // A semi or anti join without a condition needs one match of a row, not all of them.
-        let first_only = semi_like && self.filter.is_none();
+        let marks_build = self.marks_build();
+        // A semi or anti join without a condition that probes with its left rows needs one match of a row, not all of
+        // them. One that builds its left side marks every build row of the key instead, and a chain whose head is
+        // already marked was marked whole by an earlier probe row, so it is not walked again.
+        let first_only = semi_like && !marks_build && self.filter.is_none();
+        let skip_marked = marks_build && self.filter.is_none();
         let cap = budget.remaining().max(1) as usize;
         let (first, mut resumed_entry, mut carried) = match from {
             Some(Resume { row, entry, found }) => (row, Some(entry), found),
@@ -546,6 +579,7 @@ impl HashJoin {
                     .table
                     .find(hashes[row], |&head| stored_row_eq(stored, head, &keys, row))
                     .copied()
+                    .filter(|&head| !(skip_marked && part.matched[head as usize]))
                     .unwrap_or(NONE),
                 _ => NONE,
             };
@@ -597,6 +631,8 @@ impl HashJoin {
                 break;
             }
             let give_alone = match self.kind {
+                // The build rows of a join that builds its left side are given at the end.
+                JoinType::Semi | JoinType::Anti if marks_build => false,
                 JoinType::Semi => found,
                 JoinType::Anti => self.anti_keeps(found, valid[row as usize]),
                 _ => !found && self.probe_outer(),
@@ -632,17 +668,20 @@ impl HashJoin {
         Ok(())
     }
 
-    /// The build rows of partition `index` that found no match, with nulls on the probe side.
+    /// The build rows of partition `index` that found no match, with nulls on the probe side; for a semi or anti join
+    /// that builds its left side, its matched build rows (semi) or the others (anti), alone.
     fn unmatched(&mut self, index: usize) -> Result<()> {
-        if !self.build_outer() {
+        let marks_build = self.marks_build();
+        if !self.build_outer() && !marks_build {
             return Ok(());
         }
+        let keep_matched = marks_build && self.kind == JoinType::Semi;
         let part = &self.parts[index];
         let refs: Vec<Option<BuildRef>> = part
             .matched
             .iter()
             .enumerate()
-            .filter(|(_, matched)| !**matched)
+            .filter(|(_, matched)| **matched == keep_matched)
             .map(|(entry, _)| {
                 let (batch, row) = part.rows[entry];
                 Some((index, batch, row))
@@ -650,6 +689,15 @@ impl HashJoin {
             .collect();
         if refs.is_empty() {
             return Ok(());
+        }
+        if marks_build {
+            let build = build_columns(&self.left_schema, &self.parts, refs.iter().copied())?;
+            let out = RecordBatch::try_new_with_options(
+                self.schema.clone(),
+                build,
+                &RecordBatchOptions::new().with_row_count(Some(refs.len())),
+            )?;
+            return self.push_out(out);
         }
         let probe_schema = match self.build {
             BuildSide::Left => &self.right_schema,
@@ -676,6 +724,11 @@ impl HashJoin {
         env: &StatementEnv,
     ) -> Result<Step> {
         if self.keyed.is_none() {
+            if self.null_aware && self.marks_build() {
+                // `NOT IN` decides a left row by whether the right side has a null key, known only once it is
+                // built: the original never swaps it either.
+                return Err(SqlError::Plan("a null-aware anti join builds its right side".into()));
+            }
             self.keyed = Some(Keyed::new(env.seed()));
             self.out = Some(BatchCoalescer::new(self.schema.clone(), env.batch_rows));
         }
@@ -757,7 +810,7 @@ impl HashJoin {
                     }
                     if self.parts[index].probe_file.is_none() {
                         self.unmatched(index)?;
-                        self.parts[index] = Part::default();
+                        self.take_part(index);
                     }
                     self.phase = Phase::Unmatched(index + 1);
                 }
@@ -812,7 +865,7 @@ impl HashJoin {
                                 };
                             } else {
                                 self.unmatched(index)?;
-                                self.parts[index] = Part::default();
+                                self.take_part(index);
                                 self.phase = self.next_spilled(index + 1);
                             }
                         }
@@ -921,5 +974,51 @@ impl Operator for HashJoin {
 
     fn name(&self) -> &'static str {
         "HashJoin"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use teseladb_columns::array::{AsArray, Int64Array, StringViewArray};
+
+    use super::*;
+
+    #[test]
+    fn the_parts_of_a_build_batch_count_the_view_data_they_share_once() -> Result<()> {
+        let schema = Rc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Utf8View, false),
+        ]));
+        let keys: ArrayRef = Rc::new(Int64Array::from_iter_values(0..1_000));
+        // Values longer than a view holds: they live in the data buffers every part of the batch keeps.
+        let views: ArrayRef =
+            Rc::new(StringViewArray::from_iter_values((0..1_000).map(|v| format!("{v:0>200}"))));
+        let data: usize =
+            views.as_string_view().data_buffers().iter().map(|buffer| buffer.capacity()).sum();
+        let batch = RecordBatch::try_new(Rc::clone(&schema), vec![keys, views]).expect("a batch");
+        let mut join = HashJoin::try_new(
+            JoinType::Inner,
+            Rc::clone(&schema),
+            Rc::clone(&schema),
+            vec![0],
+            vec![0],
+            BuildSide::Right,
+        )?;
+        join.keyed = Some(Keyed::new(42));
+        join.add_build(&batch)?;
+
+        let parts = join.parts.iter().filter(|part| !part.batches.is_empty()).count();
+        assert!(parts > 1, "the batch is split into {parts} parts");
+        // The data once, plus the views and keys each part copied.
+        assert!(
+            join.buffers.memory_usage() < 2 * data,
+            "{} bytes held for {data} bytes of data in {parts} parts",
+            join.buffers.memory_usage()
+        );
+        for index in 0..FANOUT {
+            join.take_part(index);
+        }
+        assert_eq!(join.buffers.memory_usage(), 0);
+        Ok(())
     }
 }

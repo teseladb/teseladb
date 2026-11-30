@@ -12,6 +12,7 @@ pub mod listener;
 pub mod mark;
 pub mod memory;
 pub mod metrics;
+pub mod peers;
 pub mod pieces;
 pub mod ports;
 pub mod replica;

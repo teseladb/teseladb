@@ -878,6 +878,22 @@ pub fn encode_frame_for(
     }
 }
 
+/// The protocol version a frame of `msg` is written for on a link whose last connection spoke
+/// `link` (0: no connection yet). An SQL frame to a node not reached yet is written for
+/// [`SQL_FRAMES_VERSION`] and waits for the connection with the link's other frames: the cluster
+/// sends one only once every node speaks it (025 FR-056). Written for 0, it was refused and dropped
+/// without a word, and its statement waited for its deadline.
+pub fn version_for(link: u16, msg: &PeerMsg) -> u16 {
+    if link == 0 && matches!(msg, PeerMsg::Sql(_)) { SQL_FRAMES_VERSION } else { link }
+}
+
+/// Whether a connection whose nodes agreed on protocol `version` carries `msg`: an SQL frame needs
+/// [`SQL_FRAMES_VERSION`]. A node that sends one on a connection of an older protocol breaks it,
+/// and the connection closes as at any other invalid frame.
+pub fn carries(version: u16, msg: &PeerMsg) -> bool {
+    !matches!(msg, PeerMsg::Sql(_)) || version >= SQL_FRAMES_VERSION
+}
+
 /// `msg` without its sender's HLC, for a node of a protocol that does not read it (`None`: `msg` has
 /// none).
 fn without_clock(msg: &PeerMsg) -> Option<PeerMsg> {
@@ -980,6 +996,44 @@ mod tests {
     #[test]
     fn an_unknown_kind_is_not_decoded() {
         assert!(PeerMsg::decode_payload(0x05, &mut Decoder::new(&[])).is_err());
+    }
+
+    fn goodbye() -> PeerMsg {
+        PeerMsg::Goodbye { reason: "bye".into() }
+    }
+
+    fn sql_end() -> PeerMsg {
+        PeerMsg::Sql(SqlFrame::End {
+            statement: 7,
+            fragment: None,
+            reason: SqlEndReason::Done,
+            counters: Bytes::default(),
+        })
+    }
+
+    #[test]
+    fn an_sql_frame_to_a_node_not_reached_yet_is_written_for_the_sql_protocol_and_not_dropped() {
+        let msg = sql_end();
+        assert_eq!(version_for(0, &msg), SQL_FRAMES_VERSION);
+        let mut out = Vec::new();
+        encode_frame_for(&msg, false, version_for(0, &msg), &mut out).expect("written");
+        assert!(!out.is_empty());
+        // A link that spoke a protocol keeps it, for SQL frames too: one below 8 still refuses them.
+        assert_eq!(version_for(7, &msg), 7);
+        assert!(encode_frame_for(&msg, false, version_for(7, &msg), &mut Vec::new()).is_err());
+        // Other frames keep the link's version, 0 included.
+        assert_eq!(version_for(0, &goodbye()), 0);
+    }
+
+    #[test]
+    fn a_connection_of_a_protocol_before_the_sql_frames_does_not_carry_them() {
+        let msg = sql_end();
+        assert!(carries(SQL_FRAMES_VERSION, &msg));
+        assert!(carries(PROTOCOL_VERSION, &msg));
+        for version in [0, PROTOCOL_MIN, SQL_FRAMES_VERSION - 1] {
+            assert!(!carries(version, &msg), "{version}");
+            assert!(carries(version, &goodbye()), "{version}");
+        }
     }
 
     #[test]

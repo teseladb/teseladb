@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use teseladb::engine::core::future::{Future, make_ready_future};
 use teseladb::engine::core::reactor::internal_misc::run_in_background;
 use teseladb_auth::actions::ActionType;
 use teseladb_auth::authz::{self, Target};
@@ -62,6 +63,7 @@ use crate::sql_exchange::{self, Endpoint, Inbox, PiecePost};
 use crate::sql_filters::DynamicFilter;
 use crate::sql_fragments::{
     AwayPiece, FragmentHost, FragmentRun, PieceOut, Progress, end_frame, piece_failed, read_away,
+    span_within,
 };
 
 /// How long the loop of a fragment parks at most while it waits for a frame: it looks at its deadline and at the
@@ -108,6 +110,32 @@ pub fn fragments_run() -> (u64, u64) {
     (FRAGMENTS.load(Ordering::Relaxed), CORES.load(Ordering::Relaxed))
 }
 
+/// Leaf fragments and keyed-stage partitions running on this node now.
+static RUNNING: AtomicU64 = AtomicU64::new(0);
+
+/// The leaf fragments and keyed-stage partitions running on this node now (`serverStatus.sql.fragments`): what a
+/// statement that ended, or whose coordinator was lost, must not leave behind.
+pub fn fragments_running() -> u64 {
+    RUNNING.load(Ordering::Relaxed)
+}
+
+/// One fragment or partition counted in [`fragments_running`] while it lives.
+pub(crate) struct Running(());
+
+impl Running {
+    /// Counts one more running.
+    pub(crate) fn start() -> Running {
+        RUNNING.fetch_add(1, Ordering::Relaxed);
+        Running(())
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNNING.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 fn node() -> Option<NodeHandle> {
     NODE.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
@@ -149,18 +177,30 @@ fn open(from: NodeId, frame: SqlFrame) {
     // The node's `sqlShares` as it is now; on a node dedicated to reads the fragments meet no competition on any
     // reactor (FR-082).
     let shares = driver::group_shares(&params_of(&handle), driver::dedicated());
-    // A post fails only once the node's engine stopped: the coordinator then sees the node fall (007 liveness).
+    // The coordinator as this node saw it when its frame came: a loss of it from now on ends the fragment.
+    let seen = crate::sql::peers::losses(from);
+    let (me, statement, number) = (handle.node, fragment.statement, fragment.fragment);
+    // A post fails only once the node's engine stopped: the coordinator then loses its link to this node.
     let _ = wait::post(
         core,
         Box::new(move || {
-            run_in_background(driver::in_sql_group(shares, move || {
+            let ran = driver::in_sql_group(shares, move || {
                 // Made on the shard: the temporary store's handle is let go there.
                 let node = FragmentNode::of(&handle);
                 if stage {
-                    crate::sql_stage::run(handle.node, from, *fragment, &node);
+                    crate::sql_stage::run(handle.node, (from, seen), *fragment, &node);
                 } else {
-                    run(handle, from, *fragment, node);
+                    run(handle, (from, seen), *fragment, node);
                 }
+            });
+            run_in_background(ran.then_wrapped(move |done: Future<()>| {
+                if done.get().is_err() {
+                    // Its engine thread could not be made: the coordinator hears it, as a failure another attempt
+                    // may not meet, instead of waiting for a fragment that never runs.
+                    let error = unstarted();
+                    sql_exchange::send(me, from, end_frame(statement, number, &error));
+                }
+                make_ready_future(())
             }));
         }),
     );
@@ -229,13 +269,30 @@ impl FragmentNode {
     }
 }
 
-/// Runs the fragment `frame` that `coordinator` opened, to its end.
-fn run(handle: NodeHandle, coordinator: NodeId, frame: SqlFragment, node: FragmentNode) {
+/// The error of a fragment whose engine thread could not be made: `HostUnreachable` (6), one the coordinator runs again.
+fn unstarted() -> SqlError {
+    coded(6, "HostUnreachable", "the node could not start an engine thread for the fragment")
+}
+
+/// Runs the fragment `frame` that `coordinator` opened, to its end, or until this node loses its link to the
+/// coordinator, which had been lost `seen` times when the frame came.
+fn run(
+    handle: NodeHandle,
+    (coordinator, seen): (NodeId, u64),
+    frame: SqlFragment,
+    node: FragmentNode,
+) {
     let me = handle.node;
     let (statement, fragment) = (frame.statement, frame.fragment);
     let Ok(mut inbox) = Inbox::open() else { return };
     inbox.listen(Endpoint::Fragment { statement, fragment });
     inbox.listen(Endpoint::Sender { statement, exchange: frame.exchange, sender: fragment });
+    // A statement that ended while this fragment was being opened (a `LIMIT` met, a kill, an error) sent its end
+    // before the fragment listened, and dropped its credit: run, it would wait for credit for good.
+    if sql_exchange::has_ended(statement) {
+        return;
+    }
+    let _running = Running::start();
     FRAGMENTS.fetch_add(1, Ordering::Relaxed);
     if let Some(core) = wait::this_shard().filter(|&core| core < 64) {
         CORES.fetch_or(1 << core, Ordering::Relaxed);
@@ -252,6 +309,7 @@ fn run(handle: NodeHandle, coordinator: NodeId, frame: SqlFragment, node: Fragme
         }
     };
     let mut host = NodeHost::new(handle, Some(inbox.piece_post()), node);
+    host.peers.watch_from(coordinator, seen);
     let mut run = match FragmentRun::open(coordinator, frame, &mut host) {
         Ok(run) => run.with_spill(Box::new(store)),
         Err(error) => {
@@ -277,6 +335,12 @@ fn run(handle: NodeHandle, coordinator: NodeId, frame: SqlFragment, node: Fragme
                 sql_exchange::send(me, coordinator, end_frame(statement, fragment, &error));
                 return;
             }
+        }
+        // Frames for the fragment were dropped (its credits, its filters, its end): it ends and says why.
+        if inbox.overflowed() {
+            let error = sql_exchange::mailbox_overflow();
+            sql_exchange::send(me, coordinator, end_frame(statement, fragment, &error));
+            return;
         }
         while let Some(out) = inbox.try_piece() {
             heard = true;
@@ -459,6 +523,8 @@ struct NodeHost {
     stop: Arc<AtomicBool>,
     /// What the fragment takes of the node: its parameters and limits of memory.
     node: FragmentNode,
+    /// The coordinator as this node saw it when the fragment came: a loss of the link to it since ends the fragment.
+    peers: crate::sql::peers::Watch,
 }
 
 impl Drop for NodeHost {
@@ -479,6 +545,7 @@ impl NodeHost {
             post,
             stop: Arc::new(AtomicBool::new(false)),
             node,
+            peers: crate::sql::peers::Watch::default(),
         }
     }
 
@@ -530,6 +597,20 @@ impl FragmentHost for NodeHost {
         let entry = self.backend.collection(&ns).map_err(from_command)?.ok_or_else(|| {
             coded(26, "NamespaceNotFound", format!("table '{}' not found", spec.scan.collection))
         })?;
+        // The keys the fragment reads are the collection's documents (of one of its partitions): the user is
+        // authorized below on the collection the specification names, and a span of other keys would read another
+        // collection's documents, or its indexes, under that authorization.
+        let (first, past) = teseladb_wire::commands::query::documents_of(&entry);
+        let spans = teseladb_wire::commands::partition_spans(&mut self.backend, &first, &past)
+            .unwrap_or_else(|| vec![(first, past)]);
+        let (start, end) = (&spec.scan.start, &spec.scan.end);
+        if !spans.iter().any(|(first, past)| span_within(start, end, first, past)) {
+            return Err(coded(
+                13,
+                "Unauthorized",
+                format!("a fragment of {} reads keys that are not its documents", ns.coll),
+            ));
+        }
         if spec.scan.schema_version > 0 {
             let kept = self
                 .backend
@@ -623,8 +704,8 @@ impl FragmentHost for NodeHost {
         Ok(fragment_operators(spec, Node::leaf(Box::new(reader)), &self.functions, &self.config)?.0)
     }
 
-    fn is_alive(&self, _node: NodeId) -> bool {
-        true
+    fn is_alive(&self, node: NodeId) -> bool {
+        self.peers.is_alive(node)
     }
 
     fn now_ms(&self) -> u64 {

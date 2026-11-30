@@ -130,6 +130,9 @@ pub struct SqlJob {
     pub user: Option<teseladb_auth::users::UserName>,
     /// The statement's read concern.
     pub concern: ReadConcern,
+    /// The `afterClusterTime` of its read concern, as the client gave it: a statement on replicas reads at it or at a
+    /// later mark the leaders closed, not at the clock now that the command's read mark raises it to (FR-023, T074b).
+    pub after_cluster_time: Option<teseladb_hlc::Hlc>,
     /// What reads its tables.
     pub reader: Box<dyn scan::TableRead>,
     /// With `Some`, the `explain` command asks for the plan of the statement as a document instead of its rows.
@@ -592,28 +595,11 @@ fn prepare<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<SqlJob, CommandE
         return Err(super::txn::sql_in_transaction());
     }
     let concern = args::read_concern(ctx.cmd, SQL)?;
+    let after_cluster_time = crate::concerns::ReadConcernArgs::parse(ctx.cmd, SQL)?
+        .and_then(|rc| rc.after_cluster_time)
+        .map(teseladb_hlc::from_timestamp);
     let statement = parse_one(&text)?;
     let named = statement.tables(ctx.db).map_err(|e| command_error(&e))?;
-    // The tables of the introspection are computed from what the user can list, not read or authorized as
-    // collections; the tools of the BI protocol name those of its catalogue without their schema.
-    let mut names = Vec::with_capacity(named.len());
-    let mut catalogue = false;
-    for name in named {
-        let unqualified_catalogue = name.database == ctx.db
-            && name.collection.starts_with("pg_")
-            && ctx
-                .backend
-                .collection(&Namespace {
-                    db: name.database.clone(),
-                    coll: name.collection.clone(),
-                })?
-                .is_none();
-        if is_catalog_schema(&name.database) || unqualified_catalogue {
-            catalogue = true;
-        } else {
-            names.push(name);
-        }
-    }
     let privileges = ctx.backend.privileges();
     if privileges.is_some() && ctx.backend.authenticated_user().is_none() {
         return Err(CommandError::new(
@@ -621,10 +607,34 @@ fn prepare<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<SqlJob, CommandE
             format!("command {SQL} requires authentication"),
         ));
     }
+    // The tables of the introspection are computed from what the user can list, not read or authorized as
+    // collections; the tools of the BI protocol name those of its catalogue without their schema. A collection of
+    // the database named like one of them (`pg_class`) is that collection only for a user who may read it: for any
+    // other the name is the catalogue's, so whether the collection exists is never looked up for them.
+    let mut names = Vec::with_capacity(named.len());
+    // A statement without tables (`SELECT current_setting(...)`, `SELECT version()`, `SELECT current_schema()`)
+    // may call the catalogue's functions, which the tools send on their own.
+    let mut catalogue = named.is_empty();
+    for name in named {
+        let unqualified_catalogue = name.database == ctx.db
+            && name.collection.starts_with("pg_")
+            && (!may_find(privileges.as_deref(), &name)
+                || ctx
+                    .backend
+                    .collection(&Namespace {
+                        db: name.database.clone(),
+                        coll: name.collection.clone(),
+                    })?
+                    .is_none());
+        if is_catalog_schema(&name.database) || unqualified_catalogue {
+            catalogue = true;
+        } else {
+            names.push(name);
+        }
+    }
     // `find` on every table before any is resolved: one the user may not read answers 13 whether it exists or not.
     for name in &names {
-        let target = Target::collection(&name.database, &name.collection);
-        if privileges.as_ref().is_some_and(|p| !authz::allows(p, &target, ActionType::Find)) {
+        if !may_find(privileges.as_deref(), name) {
             return Err(CommandError::new(
                 UNAUTHORIZED,
                 format!("not authorized on {} to execute command {{ {SQL}: ... }}", name.database),
@@ -664,11 +674,18 @@ fn prepare<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<SqlJob, CommandE
         params,
         user: privileges.as_ref().and_then(|_| ctx.backend.authenticated_user()),
         concern,
+        after_cluster_time,
         reader,
         explain: None,
         introspection,
         interrupt: None,
     })
+}
+
+/// Whether a user with `privileges` may read table `name` (`find`, FR-024); every table without authorization.
+fn may_find(privileges: Option<&[Privilege]>, name: &TableName) -> bool {
+    let target = Target::collection(&name.database, &name.collection);
+    privileges.is_none_or(|p| authz::allows(p, &target, ActionType::Find))
 }
 
 /// Whether a user with `privileges` can list collection `collection` of `database` (FR-024, FR-072): with
@@ -731,6 +748,7 @@ fn table_of_statement<B: Backend + ?Sized>(
     let schema = ctx.backend.sql_schema(entry.id);
     let kept = schema.as_ref().is_some_and(|e| e.schema.is_some());
     if super::query::reads_measurements(&entry, ctx.cmd)? {
+        pin_statement_mark(ctx.backend);
         let mut documents = Vec::new();
         super::query::for_each_doc(
             ctx.backend,
@@ -769,6 +787,22 @@ fn table_of_statement<B: Backend + ?Sized>(
     let fields = ctx.backend.field_numbers(entry.id);
     let data = TableData::Spans { spans, fields };
     Ok(SqlTable { name, collection: entry.id, schema, sample, data })
+}
+
+/// Fixes the statement's mark before the command reads the measurements of a time series (FR-023): the clock now,
+/// exactly there, when the read concern gives none. The measurements are read here, before the statement runs; with
+/// the mark fixed, they and the ranges of its other tables, which its fragments read later, are at the same mark (the
+/// node takes the command's read mark as the statement's).
+fn pin_statement_mark<B: Backend + ?Sized>(backend: &mut B) {
+    if backend.read_mark().is_some() {
+        return;
+    }
+    let at = backend.cluster_mark();
+    backend.set_read_mark(Some(teseladb_txn::causal::ReadMark {
+        at,
+        learned: false,
+        uncertain_to: None,
+    }));
 }
 
 /// The schema of a collection that has no record (FR-019): that of its validator's `$jsonSchema`, or a sample of its
@@ -981,7 +1015,12 @@ pub fn open_job(job: SqlJob, runner: &mut dyn Runner) -> Result<Opened, CommandE
         };
         let tables = catalog_tables(visible, &vars);
         let facts = SessionFacts {
-            version: format!("TeselaDB {}", env!("CARGO_PKG_VERSION")),
+            // What the BI port announces as `server_version`: the tools read the protocol's version first.
+            version: format!(
+                "{} (TeselaDB {})",
+                teseladb_names::sql_wire_types::ANNOUNCED_SERVER_VERSION,
+                env!("CARGO_PKG_VERSION")
+            ),
             backend_pid: 0,
         };
         catalog = register(catalog, &tables, functions(visible, &vars, &facts));
@@ -1584,7 +1623,8 @@ fn compacted(batch: &RecordBatch, offset: usize, len: usize) -> Result<RecordBat
 
 /// The BSON value of row `row` of `array` (`contracts/sql-command.md`, types of the result).
 fn value_at(array: &dyn Array, row: usize) -> Result<Value, CommandError> {
-    if array.is_null(row) {
+    // A column of type Null (`SELECT NULL AS role`, as Metabase writes) has no null buffer, so `is_null` is false.
+    if array.is_null(row) || *array.data_type() == DataType::Null {
         return Ok(Value::Null);
     }
     match array.data_type() {
