@@ -1,8 +1,10 @@
 //! The joins (025 FR-049, FR-050): the hash join and the nested loop join.
 
 mod hash;
+mod nested_loop;
 
 pub use hash::HashJoin;
+pub use nested_loop::NestedLoopJoin;
 
 /// The kind of a join.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

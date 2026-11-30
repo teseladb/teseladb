@@ -725,6 +725,7 @@ own	crates/teseladb-sqlexec/src/filter.rs
 own	crates/teseladb-sqlexec/src/fragment.rs
 own	crates/teseladb-sqlexec/src/join/hash.rs
 own	crates/teseladb-sqlexec/src/join/mod.rs
+own	crates/teseladb-sqlexec/src/join/nested_loop.rs
 own	crates/teseladb-sqlexec/src/lib.rs
 own	crates/teseladb-sqlexec/src/operator.rs
 own	crates/teseladb-sqlexec/src/project.rs
