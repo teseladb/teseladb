@@ -24,6 +24,34 @@ fn ok(m: &mut Mem, db: &str, cmd: Document) -> Document {
     r
 }
 
+/// Runs `cmd` on `db` through the dispatcher, as a client's command: the profiler and the slow
+/// query log see only what the dispatcher ends (`Mem::run` calls the command alone).
+fn dispatched(m: &mut Mem, db: &str, cmd: Document) -> Document {
+    use teseladb_wire::connection::Connection;
+    use teseladb_wire::dispatch::{Action, ClusterTime, NodeInfo, Topology, dispatch_with};
+    let info = NodeInfo {
+        topology: Topology { process_id: [1; 12], counter: 0 },
+        cluster_time: ClusterTime { time: 1, increment: 1 },
+        now_ms: 0,
+        keys: None,
+        replica_set: None,
+    };
+    let bytes =
+        teseladb_wire::msg::OpMsg::encode(1, 0, 0, &cmd.with("$db", db).to_bytes().unwrap());
+    let mut client = Connection::new(9);
+    client.receive(&bytes);
+    let request = client.next_request().unwrap().unwrap();
+    let shared = std::mem::take(&mut m.shared);
+    let mut conn = Connection::new(1);
+    let r = match dispatch_with(&mut conn, &request, &info, Some((m, &shared))) {
+        Action::Reply(d) => d,
+        other => panic!("{other:?}"),
+    };
+    m.shared = shared;
+    assert_eq!(field(&r, "ok"), &Value::Double(1.0), "{r:?}");
+    r
+}
+
 fn statement() -> Document {
     doc(&[("sql", Value::from(TEXT)), ("parameters", Value::Array(vec![Value::from("card-4111")]))])
 }
@@ -70,7 +98,7 @@ fn shown(m: &mut Mem) -> [(Value, Value); 2] {
 #[test]
 fn the_profiler_and_the_slow_query_log_show_a_statement_without_its_literals_under_redaction() {
     let mut m = node(true);
-    ok(&mut m, "shop", statement());
+    dispatched(&mut m, "shop", statement());
     for (text, parameters) in shown(&mut m) {
         assert_eq!(text, Value::from(REDACTED_TEXT));
         assert_eq!(parameters, Value::Array(vec![Value::from("?")]), "no parameter's value");
@@ -80,7 +108,7 @@ fn the_profiler_and_the_slow_query_log_show_a_statement_without_its_literals_und
 #[test]
 fn without_redaction_a_statement_shows_as_it_came() {
     let mut m = node(false);
-    ok(&mut m, "shop", statement());
+    dispatched(&mut m, "shop", statement());
     for (text, parameters) in shown(&mut m) {
         assert_eq!(text, Value::from(TEXT));
         assert_eq!(parameters, Value::Array(vec![Value::from("card-4111")]));
