@@ -62,6 +62,35 @@ pub fn stages_run() -> (u64, u64) {
     (STAGES.load(Ordering::Relaxed), STAGE_CORES.load(Ordering::Relaxed))
 }
 
+/// How long a partition that feeds another stage waits before it ends, once it gave every batch, in milliseconds:
+/// 0 (none) unless a test sets it ([`hold_feeding_partitions`]).
+static HOLD_FEEDING_MS: AtomicU64 = AtomicU64::new(0);
+/// The partitions held by [`hold_feeding_partitions`] since the node started.
+static HELD_PARTITIONS: AtomicU64 = AtomicU64::new(0);
+
+/// Test seam: every partition of this node that feeds another stage (its `out` is not the coordinator), once it gave
+/// every batch, waits `hold` before it sends its end, still answering credit and its end. The stage it feeds then
+/// cannot end meanwhile, so a test can lose this node in the middle of a statement whose keyed cut nothing of has
+/// reached the coordinator yet. `Duration::ZERO` lets them end at once again.
+pub fn hold_feeding_partitions(hold: Duration) {
+    HOLD_FEEDING_MS.store(u64::try_from(hold.as_millis()).unwrap_or(u64::MAX), Ordering::Relaxed);
+}
+
+/// The partitions [`hold_feeding_partitions`] held since the node started.
+pub fn feeding_partitions_held() -> u64 {
+    HELD_PARTITIONS.load(Ordering::Relaxed)
+}
+
+/// Until when a partition sending with `out` that just gave its last batch waits before it ends: `None`, it ends now.
+fn held_until(out: &teseladb_sqlexec::fragment::OutSpec) -> Option<Instant> {
+    let hold = HOLD_FEEDING_MS.load(Ordering::Relaxed);
+    if hold == 0 || out.kind == OutKind::Gather {
+        return None;
+    }
+    HELD_PARTITIONS.fetch_add(1, Ordering::Relaxed);
+    Some(Instant::now() + Duration::from_millis(hold))
+}
+
 /// What the inputs of a partition received, shared by its input operators and its loop.
 struct Arrivals {
     /// The exchange of each input, in the order of the inputs.
@@ -404,11 +433,20 @@ fn drive(
     let mut chunk: u32 = 0;
     let mut finished = false;
     let mut credit_waiting = false;
+    // Its last batch given, it ends once this passes (the test seam [`hold_feeding_partitions`]).
+    let mut ending: Option<Instant> = None;
     loop {
         while let Some((from, heard)) = inbox.try_recv() {
             if !partition.on_frame(from, heard)? {
                 return Ok(false);
             }
+        }
+        if let Some(at) = ending
+            && Instant::now() >= at
+        {
+            ending = None;
+            partition.sender.finish();
+            finished = true;
         }
         // Rows or credits for the partition were dropped: it cannot give its rows whole.
         if inbox.overflowed() {
@@ -435,7 +473,7 @@ fn drive(
             crate::sql::metrics::credit_wait();
         }
         credit_waiting = no_credit;
-        let mut parked = finished || no_credit;
+        let mut parked = finished || no_credit || ending.is_some();
         if !parked {
             let mut budget = Budget::new(units);
             // The step and what it spills count in the node's metrics as a statement's own steps do (FR-086).
@@ -457,10 +495,13 @@ fn drive(
                     partition.sender.end_chunk(chunk);
                     chunk = chunk.wrapping_add(1);
                 }
-                Advance::Done => {
-                    partition.sender.finish();
-                    finished = true;
-                }
+                Advance::Done => match held_until(&spec.out) {
+                    Some(at) => ending = Some(at),
+                    None => {
+                        partition.sender.finish();
+                        finished = true;
+                    }
+                },
                 Advance::Stepped(_) => {}
             }
             parked = std::mem::replace(&mut arrivals.borrow_mut().starved, false);
