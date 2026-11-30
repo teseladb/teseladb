@@ -4981,9 +4981,9 @@ mod tests {
     use crate::common::tree_node::{TransformedResult, TreeNodeRewriter, TreeNodeVisitor};
     use crate::common::{Constraint, RecursionUnnestOption};
     use crate::expr::builder::LogicalTableSource;
+    use crate::expr::function_stub::{count, count_udaf};
     use crate::expr::logical_plan::table_scan;
     use crate::expr::select_expr::SelectExpr;
-    use crate::expr::test::function_stub::{count, count_udaf};
     use crate::expr::{
         GroupingSet, binary_expr, col, exists, in_subquery, lit, placeholder, scalar_subquery,
     };

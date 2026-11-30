@@ -789,8 +789,8 @@ mod tests {
     use crate::common::HashMap;
 
     use super::*;
+    use crate::expr::function_stub::count;
     use crate::expr::logical_plan::builder::LogicalTableSource;
-    use crate::expr::test::function_stub::count;
     use crate::expr::{
         LogicalPlanBuilder, and, col, in_subquery, lit, not, or, out_ref_col_with_metadata,
         scalar_subquery, when,

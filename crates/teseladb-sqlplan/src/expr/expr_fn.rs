@@ -629,8 +629,9 @@ pub fn interval_month_day_nano_lit(value: &str) -> Expr {
 /// ```no_run
 /// # use teseladb_sqlplan::common::Result;
 /// # use teseladb_sqlplan::expr::expr::NullTreatment;
-/// # use teseladb_sqlplan::expr::test::function_stub::count;
 /// # use teseladb_sqlplan::expr::{ExprFunctionExt, lit, Expr, col};
+/// # // count is an aggregate function of another crate too
+/// # fn count(_arg: Expr) -> Expr { unimplemented!() }
 /// # // first_value is an aggregate function in another crate
 /// # fn first_value(_arg: Expr) -> Expr {
 /// unimplemented!() }

@@ -653,19 +653,6 @@ pub fn snapshot_generation(expr: &Rc<dyn PhysicalExpr>) -> u64 {
     generation
 }
 
-/// Check if the given `PhysicalExpr` is dynamic.
-/// Internally this calls [`snapshot_generation`] to check if the generation is non-zero,
-/// any dynamic `PhysicalExpr` should have a non-zero generation.
-#[deprecated(
-    since = "55.0.0",
-    note = "Downcast to `DynamicFilterPhysicalExpr`, or use \
-    `DynamicFilterTracking::classify(expr).contains_dynamic_filter()`"
-)]
-pub fn is_dynamic_physical_expr(expr: &Rc<dyn PhysicalExpr>) -> bool {
-    // If the generation is non-zero, then this `PhysicalExpr` is dynamic.
-    snapshot_generation(expr) != 0
-}
-
 /// Returns true if the expression is volatile, i.e. whether it can return different
 /// results when evaluated multiple times with the same input.
 ///

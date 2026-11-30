@@ -11,15 +11,16 @@ use std::vec;
 
 use common::MockContextProvider;
 use teseladb_columns::datatypes::{TimeUnit::Nanosecond, *};
-use teseladb_sqlplan::assert_contains;
 use teseladb_sqlplan::common::{DFSchema, Result, SqlError};
 use teseladb_sqlplan::expr::{
     ColumnarValue, ExprSchemable, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
     Volatility,
     logical_plan::LogicalPlan,
     planner::{ExprPlanner, PlannerResult, RawScalarExpr},
-    test::function_stub::{avg_udaf, sum_udaf},
 };
+use teseladb_sqltest::assert_contains;
+
+use crate::function_stub::{avg_udaf, sum_udaf};
 use teseladb_sqlplan::sql::planner::{NullOrdering, ParserOptions, PlannerContext, SqlToRel};
 
 use crate::common::functions::{
@@ -36,6 +37,9 @@ use teseladb_sqltest::assert_snapshot;
 mod cases;
 #[path = "sql_integration/common/mod.rs"]
 mod common;
+#[path = "support/function_stub.rs"]
+#[expect(dead_code, reason = "the planner's tests take two of the stubs the unit tests share")]
+mod function_stub;
 
 #[test]
 fn parse_decimals_1() {

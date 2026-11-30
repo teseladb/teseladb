@@ -3,9 +3,9 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use teseladb_sqlparse::{dialect::Dialect, parser::Parser};
-use teseladb_sqlplan::assert_contains;
 use teseladb_sqlplan::common::SqlError;
 use teseladb_sqlplan::sql::planner::SqlToRel;
+use teseladb_sqltest::assert_contains;
 
 use crate::{MockContextProvider, MockSessionState};
 

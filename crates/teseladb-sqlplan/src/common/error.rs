@@ -638,7 +638,7 @@ impl SqlError {
 ///
 /// # Example: with errors
 /// ```
-/// # use teseladb_sqlplan::assert_contains;
+/// # use teseladb_sqltest::assert_contains;
 /// # use teseladb_sqlplan::common::SqlError;
 /// let mut builder = SqlError::builder();
 /// builder.add_error(SqlError::Internal("foo".to_owned()));
@@ -661,7 +661,7 @@ impl SqlErrorBuilder {
     ///
     /// # Example
     /// ```
-    /// # use teseladb_sqlplan::assert_contains;
+    /// # use teseladb_sqltest::assert_contains;
     /// # use teseladb_sqlplan::common::SqlError;
     /// let mut builder = SqlError::builder();
     /// builder.add_error(SqlError::Internal("foo".to_owned()));
@@ -678,7 +678,7 @@ impl SqlErrorBuilder {
     ///
     /// # Example
     /// ```
-    /// # use teseladb_sqlplan::assert_contains;
+    /// # use teseladb_sqltest::assert_contains;
     /// # use teseladb_sqlplan::common::SqlError;
     /// let builder = SqlError::builder()
     ///     .with_error(SqlError::Internal("foo".to_owned()));

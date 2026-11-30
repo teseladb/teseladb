@@ -1058,7 +1058,6 @@ pub fn has_one_of_more_common_fields(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::assert_contains;
     use crate::common::format::DEFAULT_CAST_OPTIONS;
     use teseladb_columns::schema::Fields;
     use teseladb_columns::{
@@ -1070,6 +1069,7 @@ mod tests {
         buffer::{NullBuffer, OffsetBuffer, ScalarBuffer},
         datatypes::{DataType, Field, FieldRef, Int32Type},
     };
+    use teseladb_sqltest::assert_contains;
 
     /// Macro to extract and downcast a column from a StructArray
     macro_rules! get_column_as {

@@ -847,9 +847,9 @@ mod tests {
     };
     use teseladb_columns::datatypes::{Field, TimeUnit};
     use teseladb_columns::time::{DateTime, FixedOffset, Utc};
-    use teseladb_sqlplan::assert_contains;
     use teseladb_sqlplan::common::SqlError;
     use teseladb_sqlplan::expr::ScalarFunctionImplementation;
+    use teseladb_sqltest::assert_contains;
 
     use super::*;
 

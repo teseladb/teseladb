@@ -4,6 +4,11 @@
 //! Its nodes are shared within one thread: a statement is planned by the thread that received it.
 #![deny(unsafe_code)]
 
+// The helpers of the tests live under `tests/` and name the crate by its name, so that the unit tests and the
+// integration tests can both take them.
+#[cfg(test)]
+extern crate self as teseladb_sqlplan;
+
 /// What the plan, the expressions and the rules share: values, names, schemas, errors, trees and statistics.
 pub mod common;
 /// The documentation of a function: what it does, how it is written and what its arguments are.
