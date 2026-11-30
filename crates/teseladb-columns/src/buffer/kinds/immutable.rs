@@ -440,8 +440,10 @@ impl Buffer {
             // SAFETY: `try_unwrap` gave the only owner of the bytes, and the checks above found a
             // standard allocation with the layout of a `Vec<T>` of `v_capacity` values, read from
             // its start. The bytes are forgotten, so the `Vec` is the one that frees the memory.
-            .map(|bytes| unsafe {
+            .map(|mut bytes| unsafe {
                 let ptr = bytes.ptr().as_ptr().cast();
+                // The memory leaves the buffers for a `Vec`: its bytes go back to their statement.
+                drop(bytes.take_charge());
                 std::mem::forget(bytes);
                 Vec::from_raw_parts(ptr, v_len, v_capacity)
             })

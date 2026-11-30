@@ -14,6 +14,8 @@ workspace = true
 teseladb-names = { workspace = true }
 teseladb-auth = { path = "../teseladb-auth" }
 teseladb-crypto = { workspace = true }
+teseladb-columns = { path = "../teseladb-columns" }
+teseladb-http = { workspace = true }
 
 [dev-dependencies]
 teseladb-sqltest = { path = "../teseladb-sqltest" }

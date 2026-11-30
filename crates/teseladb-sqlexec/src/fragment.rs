@@ -1,0 +1,551 @@
+//! The specification of a leaf fragment (025 FR-044, `contracts/exchange-frames.md`): what the node that holds a range
+//! runs for a statement, as a document of the node's own BSON, without the original's serialization of plans.
+//!
+//! The expressions travel as a tree with the name of each function and its arguments. The node that receives a
+//! fragment checks every name against the functions it knows and refuses the fragment with `CommandNotSupported`
+//! when one is unknown; bytes that are not a specification give an error, never a fault.
+
+use teseladb_bson::{Document, Limits, RawDoc, Value};
+use teseladb_sqlplan::common::{Result, SqlError};
+
+use crate::error;
+
+/// The version of the specification this node writes.
+pub const SPEC_VERSION: i32 = 1;
+
+/// A literal of an expression.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Literal {
+    /// Null.
+    Null,
+    /// A boolean.
+    Boolean(bool),
+    /// A 64-bit integer.
+    Int64(i64),
+    /// A double.
+    Float64(f64),
+    /// A string.
+    Utf8(String),
+    /// Bytes.
+    Binary(Vec<u8>),
+}
+
+/// An expression over the columns of the scan.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExprSpec {
+    /// A column, by name.
+    Column(String),
+    /// A literal.
+    Literal(Literal),
+    /// A function or an operator, by name, with its arguments.
+    Call {
+        /// The name, as `+`, `and`, `not` or a function's name.
+        name: String,
+        /// Its arguments.
+        args: Vec<ExprSpec>,
+    },
+}
+
+/// The scan of a fragment: a stretch of keys of one range of a collection.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScanSpec {
+    /// The collection, as `db.collection`.
+    pub collection: String,
+    /// The version of its schema the coordinator planned with.
+    pub schema_version: i64,
+    /// The first key of the stretch.
+    pub start: Vec<u8>,
+    /// The key after the stretch.
+    pub end: Vec<u8>,
+    /// The columns read.
+    pub columns: Vec<String>,
+    /// The rows the scan stops at.
+    pub limit: Option<i64>,
+}
+
+/// An aggregate of the partial aggregation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AggregateSpec {
+    /// The function.
+    pub function: String,
+    /// Its arguments.
+    pub args: Vec<ExprSpec>,
+    /// The name of its output.
+    pub name: String,
+}
+
+/// A key of an order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OrderSpec {
+    /// The expression.
+    pub expr: ExprSpec,
+    /// Descending.
+    pub descending: bool,
+    /// Nulls before the values.
+    pub nulls_first: bool,
+}
+
+/// What a fragment reduces before it sends.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PartialSpec {
+    /// A partial aggregation by `group_by`.
+    Aggregate {
+        /// The keys of the groups.
+        group_by: Vec<ExprSpec>,
+        /// The aggregates.
+        aggregates: Vec<AggregateSpec>,
+    },
+    /// The first `limit` rows by `order`.
+    TopK {
+        /// The order.
+        order: Vec<OrderSpec>,
+        /// The rows.
+        limit: i64,
+    },
+}
+
+/// The kind of the exchange a fragment sends to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutKind {
+    /// By the hash of keys.
+    Hash,
+    /// To every partition.
+    Broadcast,
+    /// To the coordinator.
+    Gather,
+}
+
+/// Where a fragment sends its batches.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutSpec {
+    /// The kind of the exchange.
+    pub kind: OutKind,
+    /// The keys of a hash exchange.
+    pub keys: Vec<ExprSpec>,
+    /// The destination of each partition, as (node, core).
+    pub destinations: Vec<(u32, u32)>,
+}
+
+/// The specification of a leaf fragment.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FragmentSpec {
+    /// The scan.
+    pub scan: ScanSpec,
+    /// The filter over the columns of the scan.
+    pub filter: Option<ExprSpec>,
+    /// The output expressions with their names; empty for the columns of the scan.
+    pub project: Vec<(String, ExprSpec)>,
+    /// What the fragment reduces before it sends.
+    pub partial: Option<PartialSpec>,
+    /// Whether the collection has an archive the fragment adds to what is local (`archive.md`).
+    pub archive: bool,
+    /// Where it sends.
+    pub out: OutSpec,
+    /// The rows of a batch the coordinator asks for.
+    pub batch_rows: u32,
+}
+
+fn bad(what: &str) -> SqlError {
+    SqlError::Plan(format!("a fragment specification without a valid {what}"))
+}
+
+fn get<'a>(doc: &'a Document, key: &str) -> Result<&'a Value> {
+    doc.get(key).ok_or_else(|| bad(key))
+}
+
+fn string(doc: &Document, key: &str) -> Result<String> {
+    match get(doc, key)? {
+        Value::String(value) => Ok(value.clone()),
+        _ => Err(bad(key)),
+    }
+}
+
+fn int(doc: &Document, key: &str) -> Result<i64> {
+    match get(doc, key)? {
+        Value::Int64(value) => Ok(*value),
+        Value::Int32(value) => Ok(i64::from(*value)),
+        _ => Err(bad(key)),
+    }
+}
+
+fn boolean(doc: &Document, key: &str) -> Result<bool> {
+    match get(doc, key)? {
+        Value::Boolean(value) => Ok(*value),
+        _ => Err(bad(key)),
+    }
+}
+
+fn bytes(doc: &Document, key: &str) -> Result<Vec<u8>> {
+    match get(doc, key)? {
+        Value::Binary { bytes, .. } => Ok(bytes.clone()),
+        _ => Err(bad(key)),
+    }
+}
+
+fn array<'a>(doc: &'a Document, key: &str) -> Result<&'a [Value]> {
+    match get(doc, key)? {
+        Value::Array(values) => Ok(values),
+        _ => Err(bad(key)),
+    }
+}
+
+fn document<'a>(value: &'a Value, what: &str) -> Result<&'a Document> {
+    value.as_document().ok_or_else(|| bad(what))
+}
+
+fn strings(doc: &Document, key: &str) -> Result<Vec<String>> {
+    array(doc, key)?
+        .iter()
+        .map(|value| match value {
+            Value::String(value) => Ok(value.clone()),
+            _ => Err(bad(key)),
+        })
+        .collect()
+}
+
+fn binary(bytes: &[u8]) -> Value {
+    Value::Binary { subtype: 0, bytes: bytes.to_vec() }
+}
+
+impl Literal {
+    fn to_value(&self) -> Value {
+        match self {
+            Literal::Null => Value::Null,
+            Literal::Boolean(value) => Value::Boolean(*value),
+            Literal::Int64(value) => Value::Int64(*value),
+            Literal::Float64(value) => Value::Double(*value),
+            Literal::Utf8(value) => Value::String(value.clone()),
+            Literal::Binary(value) => binary(value),
+        }
+    }
+
+    fn from_value(value: &Value) -> Result<Self> {
+        Ok(match value {
+            Value::Null => Literal::Null,
+            Value::Boolean(value) => Literal::Boolean(*value),
+            Value::Int64(value) => Literal::Int64(*value),
+            Value::Int32(value) => Literal::Int64(i64::from(*value)),
+            Value::Double(value) => Literal::Float64(*value),
+            Value::String(value) => Literal::Utf8(value.clone()),
+            Value::Binary { bytes, .. } => Literal::Binary(bytes.clone()),
+            _ => return Err(bad("literal")),
+        })
+    }
+}
+
+/// The tallest expression a specification may hold: the height the planner allows a plan (FR-009).
+pub const MAX_EXPR_HEIGHT: usize = 1024;
+
+impl ExprSpec {
+    /// The expression as its nodes in postfix order, each a flat document: `{c: name}`, `{l: value}` or
+    /// `{f: name, n: arguments}`. A tree as tall as the planner allows stays within the nesting BSON admits.
+    fn to_value(&self) -> Value {
+        let mut nodes = Vec::new();
+        self.postfix(&mut nodes);
+        Value::Array(nodes)
+    }
+
+    fn postfix(&self, nodes: &mut Vec<Value>) {
+        let mut doc = Document::new();
+        match self {
+            ExprSpec::Column(name) => doc.push("c", name.clone()),
+            ExprSpec::Literal(literal) => doc.push("l", literal.to_value()),
+            ExprSpec::Call { name, args } => {
+                for arg in args {
+                    arg.postfix(nodes);
+                }
+                doc.push("f", name.clone());
+                doc.push("n", Value::Int64(args.len() as i64));
+            }
+        }
+        nodes.push(Value::Document(doc));
+    }
+
+    fn from_value(value: &Value, what: &str) -> Result<Self> {
+        let Value::Array(nodes) = value else { return Err(bad(what)) };
+        // The height of each expression on the stack goes with it.
+        let mut stack: Vec<(ExprSpec, usize)> = Vec::new();
+        for node in nodes {
+            let doc = document(node, what)?;
+            let expr = if let Some(Value::String(name)) = doc.get("c") {
+                (ExprSpec::Column(name.clone()), 1)
+            } else if let Some(value) = doc.get("l") {
+                (ExprSpec::Literal(Literal::from_value(value)?), 1)
+            } else {
+                let name = string(doc, "f")?;
+                let count = usize::try_from(int(doc, "n")?).map_err(|_| bad(what))?;
+                if count > stack.len() {
+                    return Err(bad(what));
+                }
+                let args = stack.split_off(stack.len() - count);
+                let height = 1 + args.iter().map(|(_, height)| *height).max().unwrap_or(0);
+                if height > MAX_EXPR_HEIGHT {
+                    return Err(SqlError::Plan("an expression of a fragment is too tall".into()));
+                }
+                (
+                    ExprSpec::Call { name, args: args.into_iter().map(|(arg, _)| arg).collect() },
+                    height,
+                )
+            };
+            stack.push(expr);
+        }
+        match (stack.pop(), stack.is_empty()) {
+            (Some((expr, _)), true) => Ok(expr),
+            _ => Err(bad(what)),
+        }
+    }
+
+    /// Every function the expression names.
+    pub fn functions<'a>(&'a self, out: &mut Vec<&'a str>) {
+        if let ExprSpec::Call { name, args } = self {
+            out.push(name);
+            for arg in args {
+                arg.functions(out);
+            }
+        }
+    }
+}
+
+fn exprs(values: &[Value], what: &str) -> Result<Vec<ExprSpec>> {
+    values.iter().map(|value| ExprSpec::from_value(value, what)).collect()
+}
+
+fn expr_array(list: &[ExprSpec]) -> Value {
+    Value::Array(list.iter().map(ExprSpec::to_value).collect())
+}
+
+impl FragmentSpec {
+    /// The specification as a document.
+    pub fn to_document(&self) -> Document {
+        let mut scan = Document::new();
+        scan.push("collection", self.scan.collection.clone());
+        scan.push("schemaVersion", Value::Int64(self.scan.schema_version));
+        scan.push("start", binary(&self.scan.start));
+        scan.push("end", binary(&self.scan.end));
+        scan.push(
+            "columns",
+            Value::Array(self.scan.columns.iter().cloned().map(Value::String).collect()),
+        );
+        if let Some(limit) = self.scan.limit {
+            scan.push("limit", Value::Int64(limit));
+        }
+        let mut doc = Document::new();
+        doc.push("v", Value::Int32(SPEC_VERSION));
+        doc.push("scan", Value::Document(scan));
+        if let Some(filter) = &self.filter {
+            doc.push("filter", filter.to_value());
+        }
+        let project = self
+            .project
+            .iter()
+            .map(|(name, expr)| {
+                let mut item = Document::new();
+                item.push("name", name.clone());
+                item.push("expr", expr.to_value());
+                Value::Document(item)
+            })
+            .collect();
+        doc.push("project", Value::Array(project));
+        if let Some(partial) = &self.partial {
+            let mut part = Document::new();
+            match partial {
+                PartialSpec::Aggregate { group_by, aggregates } => {
+                    part.push("groupBy", expr_array(group_by));
+                    let list = aggregates
+                        .iter()
+                        .map(|aggregate| {
+                            let mut item = Document::new();
+                            item.push("fn", aggregate.function.clone());
+                            item.push("args", expr_array(&aggregate.args));
+                            item.push("name", aggregate.name.clone());
+                            Value::Document(item)
+                        })
+                        .collect();
+                    part.push("aggregates", Value::Array(list));
+                }
+                PartialSpec::TopK { order, limit } => {
+                    let list = order
+                        .iter()
+                        .map(|key| {
+                            let mut item = Document::new();
+                            item.push("expr", key.expr.to_value());
+                            item.push("desc", key.descending);
+                            item.push("nullsFirst", key.nulls_first);
+                            Value::Document(item)
+                        })
+                        .collect();
+                    part.push("order", Value::Array(list));
+                    part.push("limit", Value::Int64(*limit));
+                }
+            }
+            doc.push("partial", Value::Document(part));
+        }
+        doc.push("archive", self.archive);
+        let mut out = Document::new();
+        out.push(
+            "kind",
+            match self.out.kind {
+                OutKind::Hash => "hash",
+                OutKind::Broadcast => "broadcast",
+                OutKind::Gather => "gather",
+            },
+        );
+        out.push("keys", expr_array(&self.out.keys));
+        let destinations = self
+            .out
+            .destinations
+            .iter()
+            .map(|(node, core)| {
+                let mut item = Document::new();
+                item.push("node", Value::Int64(i64::from(*node)));
+                item.push("core", Value::Int64(i64::from(*core)));
+                Value::Document(item)
+            })
+            .collect();
+        out.push("destinations", Value::Array(destinations));
+        doc.push("out", Value::Document(out));
+        doc.push("batchRows", Value::Int64(i64::from(self.batch_rows)));
+        doc
+    }
+
+    /// The specification as bytes of BSON.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        self.to_document()
+            .to_bytes()
+            .map_err(|e| SqlError::Internal(format!("a fragment does not encode: {e}")))
+    }
+
+    /// The specification in `bytes`, which come from another node: whatever they hold, the answer is a
+    /// specification or an error.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let raw = RawDoc::from_bytes_with(bytes, Limits::default())
+            .map_err(|e| SqlError::Plan(format!("a fragment specification is not BSON: {e}")))?;
+        Self::from_document(&Document::from(raw))
+    }
+
+    /// The specification of a document.
+    pub fn from_document(doc: &Document) -> Result<Self> {
+        if int(doc, "v")? != i64::from(SPEC_VERSION) {
+            return Err(SqlError::Plan("a fragment specification of another version".into()));
+        }
+        let scan_doc = document(get(doc, "scan")?, "scan")?;
+        let scan = ScanSpec {
+            collection: string(scan_doc, "collection")?,
+            schema_version: int(scan_doc, "schemaVersion")?,
+            start: bytes(scan_doc, "start")?,
+            end: bytes(scan_doc, "end")?,
+            columns: strings(scan_doc, "columns")?,
+            limit: scan_doc.get("limit").map(|_| int(scan_doc, "limit")).transpose()?,
+        };
+        let filter =
+            doc.get("filter").map(|value| ExprSpec::from_value(value, "filter")).transpose()?;
+        let project = array(doc, "project")?
+            .iter()
+            .map(|value| {
+                let item = document(value, "project")?;
+                Ok((string(item, "name")?, ExprSpec::from_value(get(item, "expr")?, "expr")?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let partial = match doc.get("partial") {
+            None => None,
+            Some(value) => {
+                let part = document(value, "partial")?;
+                if part.get("groupBy").is_some() {
+                    let aggregates = array(part, "aggregates")?
+                        .iter()
+                        .map(|value| {
+                            let item = document(value, "aggregate")?;
+                            Ok(AggregateSpec {
+                                function: string(item, "fn")?,
+                                args: exprs(array(item, "args")?, "argument")?,
+                                name: string(item, "name")?,
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    Some(PartialSpec::Aggregate {
+                        group_by: exprs(array(part, "groupBy")?, "key")?,
+                        aggregates,
+                    })
+                } else {
+                    let order = array(part, "order")?
+                        .iter()
+                        .map(|value| {
+                            let item = document(value, "order")?;
+                            Ok(OrderSpec {
+                                expr: ExprSpec::from_value(get(item, "expr")?, "expr")?,
+                                descending: boolean(item, "desc")?,
+                                nulls_first: boolean(item, "nullsFirst")?,
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    Some(PartialSpec::TopK { order, limit: int(part, "limit")? })
+                }
+            }
+        };
+        let out_doc = document(get(doc, "out")?, "out")?;
+        let kind = match string(out_doc, "kind")?.as_str() {
+            "hash" => OutKind::Hash,
+            "broadcast" => OutKind::Broadcast,
+            "gather" => OutKind::Gather,
+            _ => return Err(bad("kind of exchange")),
+        };
+        let destinations = array(out_doc, "destinations")?
+            .iter()
+            .map(|value| {
+                let item = document(value, "destination")?;
+                let node = u32::try_from(int(item, "node")?).map_err(|_| bad("node"))?;
+                let core = u32::try_from(int(item, "core")?).map_err(|_| bad("core"))?;
+                Ok((node, core))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let out = OutSpec { kind, keys: exprs(array(out_doc, "keys")?, "key")?, destinations };
+        let batch_rows = u32::try_from(int(doc, "batchRows")?).map_err(|_| bad("batchRows"))?;
+        if batch_rows == 0 {
+            return Err(bad("batchRows"));
+        }
+        Ok(Self {
+            scan,
+            filter,
+            project,
+            partial,
+            archive: boolean(doc, "archive")?,
+            out,
+            batch_rows,
+        })
+    }
+
+    /// Every function the specification names.
+    pub fn functions(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut all: Vec<&ExprSpec> = Vec::new();
+        all.extend(self.filter.iter());
+        all.extend(self.project.iter().map(|(_, expr)| expr));
+        all.extend(self.out.keys.iter());
+        match &self.partial {
+            Some(PartialSpec::Aggregate { group_by, aggregates }) => {
+                all.extend(group_by.iter());
+                for aggregate in aggregates {
+                    out.push(aggregate.function.as_str());
+                    all.extend(aggregate.args.iter());
+                }
+            }
+            Some(PartialSpec::TopK { order, .. }) => all.extend(order.iter().map(|key| &key.expr)),
+            None => {}
+        }
+        for expr in all {
+            expr.functions(&mut out);
+        }
+        out
+    }
+
+    /// Checks that the node knows every function the specification names; an unknown one refuses the fragment with
+    /// `CommandNotSupported`.
+    pub fn check_functions(&self, known: impl Fn(&str) -> bool) -> Result<()> {
+        match self.functions().into_iter().find(|name| !known(name)) {
+            Some(name) => Err(error::not_supported(format!(
+                "the function {name} of a fragment is not known here"
+            ))),
+            None => Ok(()),
+        }
+    }
+}

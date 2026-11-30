@@ -1,0 +1,391 @@
+//! The node's codec of Flight and Flight SQL and its service as a state machine (025 FR-076): each message read as
+//! it is written, the schema and the stream of each command, prepared statements, and writes refused.
+
+use std::rc::Rc;
+
+use teseladb_columns::array::{Array, Int64Array, RecordBatch, StringArray, UnionArray};
+use teseladb_columns::ipc::{StreamItem, StreamReader, schema_of_message};
+use teseladb_columns::schema::{DataType, Field, Schema, SchemaRef};
+use teseladb_http::grpc::{Code, Status};
+use teseladb_sqlwire::flight::messages::{
+    Action, Command, FlightData, FlightDescriptor, FlightInfo, Handshake, Ticket,
+};
+use teseladb_sqlwire::flight::service::{
+    ACTION_CLOSE_PREPARED, ACTION_CREATE_PREPARED, Answer, Batches, FlightEngine, FlightService,
+    InfoValue, TableEntry, like,
+};
+
+fn rows_schema() -> SchemaRef {
+    Rc::new(Schema::new(vec![
+        Field::new("n", DataType::Int64, true),
+        Field::new("s", DataType::Utf8, true),
+    ]))
+}
+
+fn rows() -> RecordBatch {
+    RecordBatch::try_new(
+        rows_schema(),
+        vec![
+            Rc::new(Int64Array::from(vec![Some(1), None])),
+            Rc::new(StringArray::from(vec![Some("año"), Some("b")])),
+        ],
+    )
+    .expect("a batch")
+}
+
+#[derive(Default)]
+struct Engine {
+    ran: Vec<String>,
+}
+
+impl FlightEngine for Engine {
+    fn describe(&mut self, sql: &str) -> Result<SchemaRef, Status> {
+        if sql.starts_with("SELECT") {
+            Ok(rows_schema())
+        } else {
+            Err(Status::new(Code::InvalidArgument, "syntax error"))
+        }
+    }
+
+    fn run(&mut self, sql: &str) -> Result<Batches, Status> {
+        self.ran.push(sql.to_owned());
+        Ok(Box::new(vec![Ok(rows()), Ok(rows().slice(1, 1))].into_iter()))
+    }
+
+    fn catalog(&self) -> String {
+        "teseladb".into()
+    }
+
+    fn schemas(&mut self) -> Vec<String> {
+        vec!["shop".into(), "sales".into()]
+    }
+
+    fn tables(&mut self) -> Vec<TableEntry> {
+        vec![
+            TableEntry {
+                schema: "shop".into(),
+                name: "orders".into(),
+                kind: "TABLE".into(),
+                columns: rows_schema(),
+            },
+            TableEntry {
+                schema: "shop".into(),
+                name: "order_view".into(),
+                kind: "VIEW".into(),
+                columns: rows_schema(),
+            },
+            TableEntry {
+                schema: "sales".into(),
+                name: "leads".into(),
+                kind: "TABLE".into(),
+                columns: rows_schema(),
+            },
+        ]
+    }
+
+    fn info(&self) -> Vec<(u32, InfoValue)> {
+        vec![
+            (0, InfoValue::Text("TeselaDB".into())),
+            (1, InfoValue::Text("0.3.0".into())),
+            (3, InfoValue::Bool(true)),
+        ]
+    }
+}
+
+fn messages(answer: Answer) -> Vec<Vec<u8>> {
+    match answer {
+        Answer::Messages(m) => m,
+        Answer::Stream(mut s) => {
+            let mut out = Vec::new();
+            while let Some(m) = s.next_message() {
+                out.push(m.expect("the stream does not fail"));
+            }
+            out
+        }
+    }
+}
+
+/// The batches of a stream of `FlightData`, read back through the exchange format.
+fn batches(data: &[Vec<u8>]) -> (SchemaRef, Vec<RecordBatch>) {
+    let mut reader = StreamReader::default();
+    for d in data {
+        let d = FlightData::decode(d).expect("FlightData");
+        reader.push(&0xFFFF_FFFFu32.to_le_bytes());
+        reader.push(&i32::try_from(d.data_header.len()).expect("small").to_le_bytes());
+        reader.push(&d.data_header);
+        reader.push(&d.data_body);
+    }
+    reader.push(&teseladb_columns::ipc::END_OF_STREAM);
+    let mut schema = None;
+    let mut out = Vec::new();
+    loop {
+        match reader.next_item().expect("valid").expect("whole") {
+            StreamItem::Schema(s) => schema = Some(s),
+            StreamItem::Batch(b) => out.push(b),
+            StreamItem::End => break,
+        }
+    }
+    (schema.expect("a schema"), out)
+}
+
+fn info_of(
+    service: &mut FlightService,
+    engine: &mut Engine,
+    command: &Command,
+) -> Result<FlightInfo, Status> {
+    let descriptor = FlightDescriptor::of_command(command).encode();
+    let answer = service.call("GetFlightInfo", &[descriptor], engine)?;
+    Ok(FlightInfo::decode(&messages(answer)[0]).expect("FlightInfo"))
+}
+
+fn fetch(
+    service: &mut FlightService,
+    engine: &mut Engine,
+    info: &FlightInfo,
+) -> (SchemaRef, Vec<RecordBatch>) {
+    let ticket = info.endpoints[0].ticket.encode();
+    let answer = service.call("DoGet", &[ticket], engine).expect("DoGet");
+    batches(&messages(answer))
+}
+
+#[test]
+fn each_message_is_read_as_it_is_written() {
+    let d = FlightDescriptor { kind: 1, cmd: vec![], path: vec!["a".into(), String::new()] };
+    assert_eq!(FlightDescriptor::decode(&d.encode()), Ok(d.clone()));
+    let info = FlightInfo {
+        schema: vec![1, 2],
+        descriptor: Some(d),
+        endpoints: vec![teseladb_sqlwire::flight::messages::FlightEndpoint {
+            ticket: Ticket { ticket: vec![9] },
+            locations: vec!["grpc+tls://node:27310".into()],
+        }],
+        total_records: -1,
+        total_bytes: 42,
+        ordered: true,
+    };
+    assert_eq!(FlightInfo::decode(&info.encode()), Ok(info));
+    let data = FlightData {
+        descriptor: None,
+        data_header: vec![1],
+        app_metadata: vec![],
+        data_body: vec![2; 300],
+    };
+    assert_eq!(FlightData::decode(&data.encode()), Ok(data));
+    let action = Action { kind: "CreatePreparedStatement".into(), body: vec![7] };
+    assert_eq!(Action::decode(&action.encode()), Ok(action));
+    assert_eq!(Action::decode_result(&Action::result(b"x")), Ok(b"x".to_vec()));
+    let h = Handshake { protocol_version: 1, payload: b"token".to_vec() };
+    assert_eq!(Handshake::decode(&h.encode()), Ok(h));
+    for command in [
+        Command::StatementQuery { query: "SELECT 1".into() },
+        Command::TicketStatementQuery { handle: b"SELECT 1".to_vec() },
+        Command::PreparedStatementQuery { handle: b"p1".to_vec() },
+        Command::GetCatalogs,
+        Command::GetDbSchemas { catalog: Some(String::new()), pattern: Some("s%".into()) },
+        Command::GetTables {
+            catalog: None,
+            schema_pattern: Some("shop".into()),
+            table_pattern: None,
+            table_types: vec!["TABLE".into(), "VIEW".into()],
+            include_schema: true,
+        },
+        Command::GetTableTypes,
+        Command::GetSqlInfo { info: vec![0, 1, 500] },
+        Command::StatementUpdate { query: "DELETE FROM t".into() },
+        Command::CreatePreparedStatementRequest { query: "SELECT 2".into() },
+        Command::CreatePreparedStatementResult {
+            handle: b"p1".to_vec(),
+            dataset_schema: vec![1],
+            parameter_schema: vec![],
+        },
+        Command::ClosePreparedStatementRequest { handle: b"p1".to_vec() },
+    ] {
+        assert_eq!(Command::from_any(&command.to_any()), Ok(command.clone()), "{command:?}");
+    }
+}
+
+#[test]
+fn a_command_of_another_type_or_unknown_is_told_apart() {
+    let mut w = teseladb_sqlwire::flight::proto::Writer::default();
+    w.str(1, "type.googleapis.com/other.Message");
+    assert!(Command::from_any(&w.out).is_err());
+    let mut w = teseladb_sqlwire::flight::proto::Writer::default();
+    w.str(1, "type.googleapis.com/arrow.flight.protocol.sql.CommandGetXdbcTypeInfo");
+    assert_eq!(Command::from_any(&w.out), Ok(Command::Other("CommandGetXdbcTypeInfo".into())));
+}
+
+#[test]
+fn a_query_gives_its_schema_then_its_rows_through_its_ticket() {
+    let (mut service, mut engine) = (FlightService::default(), Engine::default());
+    let info = info_of(
+        &mut service,
+        &mut engine,
+        &Command::StatementQuery { query: "SELECT n, s FROM t".into() },
+    )
+    .expect("planned");
+    assert_eq!(schema_of_message(&info.schema).expect("schema").fields, rows_schema().fields);
+    assert_eq!(info.total_records, -1);
+    assert!(engine.ran.is_empty(), "planning does not run the query");
+    let (schema, got) = fetch(&mut service, &mut engine, &info);
+    assert_eq!(schema.fields, rows_schema().fields);
+    assert_eq!(got, [rows(), rows().slice(1, 1)]);
+    assert_eq!(engine.ran, ["SELECT n, s FROM t"]);
+    let answer = service.call(
+        "GetSchema",
+        &[FlightDescriptor::of_command(&Command::StatementQuery { query: "SELECT 1".into() })
+            .encode()],
+        &mut engine,
+    );
+    let schema = teseladb_sqlwire::flight::messages::Action::decode_result(
+        &messages(answer.expect("schema"))[0],
+    )
+    .expect("SchemaResult");
+    assert_eq!(schema_of_message(&schema).expect("schema").fields, rows_schema().fields);
+}
+
+#[test]
+fn a_query_with_an_error_gives_its_status() {
+    let (mut service, mut engine) = (FlightService::default(), Engine::default());
+    let err =
+        info_of(&mut service, &mut engine, &Command::StatementQuery { query: "nonsense".into() })
+            .expect_err("refused");
+    assert_eq!(err.code, Code::InvalidArgument);
+}
+
+#[test]
+fn the_catalog_commands_list_what_the_engine_gives() {
+    let (mut service, mut engine) = (FlightService::default(), Engine::default());
+    let info = info_of(&mut service, &mut engine, &Command::GetCatalogs).expect("catalogs");
+    let (_, got) = fetch(&mut service, &mut engine, &info);
+    assert_eq!(got[0].num_rows(), 1);
+    let command = Command::GetDbSchemas { catalog: None, pattern: Some("s_l%".into()) };
+    let info = info_of(&mut service, &mut engine, &command).expect("schemas");
+    let (_, got) = fetch(&mut service, &mut engine, &info);
+    let names =
+        got[0].column(1).as_any().downcast_ref::<StringArray>().expect("text").value(0).to_owned();
+    assert_eq!((got[0].num_rows(), names.as_str()), (1, "sales"));
+    let command = Command::GetTables {
+        catalog: Some("teseladb".into()),
+        schema_pattern: Some("shop".into()),
+        table_pattern: Some("%order%".into()),
+        table_types: vec!["TABLE".into()],
+        include_schema: true,
+    };
+    let info = info_of(&mut service, &mut engine, &command).expect("tables");
+    let (schema, got) = fetch(&mut service, &mut engine, &info);
+    assert_eq!(schema.fields.len(), 5);
+    assert_eq!(got[0].num_rows(), 1);
+    let table_schema = got[0]
+        .column(4)
+        .as_any()
+        .downcast_ref::<teseladb_columns::array::BinaryArray>()
+        .expect("bytes")
+        .value(0)
+        .to_vec();
+    assert_eq!(schema_of_message(&table_schema).expect("schema").fields, rows_schema().fields);
+    let other_catalog = Command::GetTables {
+        catalog: Some("another".into()),
+        schema_pattern: None,
+        table_pattern: None,
+        table_types: vec![],
+        include_schema: false,
+    };
+    let info = info_of(&mut service, &mut engine, &other_catalog).expect("tables");
+    assert_eq!(fetch(&mut service, &mut engine, &info).1[0].num_rows(), 0);
+    let info = info_of(&mut service, &mut engine, &Command::GetTableTypes).expect("types");
+    assert_eq!(fetch(&mut service, &mut engine, &info).1[0].num_rows(), 2);
+}
+
+#[test]
+fn the_services_information_is_a_dense_union_by_identifier() {
+    let (mut service, mut engine) = (FlightService::default(), Engine::default());
+    let info = info_of(&mut service, &mut engine, &Command::GetSqlInfo { info: vec![1, 3] })
+        .expect("info");
+    let (_, got) = fetch(&mut service, &mut engine, &info);
+    let values = got[0].column(1).as_any().downcast_ref::<UnionArray>().expect("union");
+    assert_eq!(values.len(), 2);
+    assert_eq!(values.type_ids(), &[0, 1]);
+    let all =
+        info_of(&mut service, &mut engine, &Command::GetSqlInfo { info: vec![] }).expect("info");
+    assert_eq!(fetch(&mut service, &mut engine, &all).1[0].num_rows(), 3);
+}
+
+#[test]
+fn a_prepared_statement_is_created_run_and_closed() {
+    let (mut service, mut engine) = (FlightService::default(), Engine::default());
+    let create = Action {
+        kind: ACTION_CREATE_PREPARED.into(),
+        body: Command::CreatePreparedStatementRequest { query: "SELECT n FROM t".into() }.to_any(),
+    };
+    let results =
+        messages(service.call("DoAction", &[create.encode()], &mut engine).expect("created"));
+    let body = Action::decode_result(&results[0]).expect("Result");
+    let Ok(Command::CreatePreparedStatementResult { handle, dataset_schema, .. }) =
+        Command::from_any(&body)
+    else {
+        panic!("not a prepared statement");
+    };
+    assert_eq!(schema_of_message(&dataset_schema).expect("schema").fields, rows_schema().fields);
+    let run = Command::PreparedStatementQuery { handle: handle.clone() };
+    let info = info_of(&mut service, &mut engine, &run).expect("planned");
+    assert_eq!(fetch(&mut service, &mut engine, &info).1.len(), 2);
+    let close = Action {
+        kind: ACTION_CLOSE_PREPARED.into(),
+        body: Command::ClosePreparedStatementRequest { handle }.to_any(),
+    };
+    assert!(
+        messages(service.call("DoAction", &[close.encode()], &mut engine).expect("closed"))
+            .is_empty()
+    );
+    assert_eq!(info_of(&mut service, &mut engine, &run).expect_err("gone").code, Code::NotFound);
+}
+
+#[test]
+fn writes_and_methods_not_served_are_refused() {
+    let (mut service, mut engine) = (FlightService::default(), Engine::default());
+    let err = info_of(
+        &mut service,
+        &mut engine,
+        &Command::StatementUpdate { query: "DELETE FROM t".into() },
+    )
+    .expect_err("refused");
+    assert_eq!(err.code, Code::Unimplemented);
+    for method in ["DoPut", "DoExchange", "ListFlights", "PollFlightInfo", "Nonsense"] {
+        assert_eq!(
+            service.call(method, &[], &mut engine).err().map(|s| s.code),
+            Some(Code::Unimplemented),
+            "{method}"
+        );
+    }
+    assert_eq!(
+        service.call("DoGet", &[], &mut engine).err().map(|s| s.code),
+        Some(Code::InvalidArgument)
+    );
+    let path = FlightDescriptor { kind: 1, cmd: vec![], path: vec!["t".into()] }.encode();
+    assert_eq!(
+        service.call("GetFlightInfo", &[path], &mut engine).err().map(|s| s.code),
+        Some(Code::InvalidArgument)
+    );
+}
+
+#[test]
+fn the_handshake_answers_with_its_payload_and_the_actions_are_listed() {
+    let (mut service, mut engine) = (FlightService::default(), Engine::default());
+    let h = Handshake { protocol_version: 0, payload: b"x".to_vec() };
+    assert_eq!(
+        messages(service.call("Handshake", &[h.encode()], &mut engine).expect("handshake")),
+        [h.encode()]
+    );
+    assert_eq!(messages(service.call("ListActions", &[], &mut engine).expect("actions")).len(), 2);
+}
+
+#[test]
+fn patterns_match_as_like_does() {
+    assert!(like("%", ""));
+    assert!(like("s_l%", "sales"));
+    assert!(!like("s_l%", "shop"));
+    assert!(like("a%b%c", "aXXbYc"));
+    assert!(!like("a%b%c", "aXXcYb"));
+    assert!(like("año", "año"));
+    assert!(!like("_", ""));
+}

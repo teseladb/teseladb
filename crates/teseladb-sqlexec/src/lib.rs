@@ -8,7 +8,9 @@ pub mod budget;
 pub mod cut;
 pub mod driver;
 pub mod error;
+pub mod exchange;
 pub mod filter;
+pub mod fragment;
 pub mod operator;
 /// The physical expressions: what gives a value for each row of a batch, and the aggregates and window functions over them.
 pub mod physical_expr;
@@ -16,4 +18,5 @@ pub mod project;
 pub mod sort;
 pub mod source;
 pub mod spill;
+pub mod stage;
 pub mod topk;
