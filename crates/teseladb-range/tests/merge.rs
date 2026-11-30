@@ -136,6 +136,7 @@ fn absorb(core: &mut Core, r: &RangeSm) -> Command {
         live: r.live_bytes(),
         records,
         fences: r.fences().to_vec(),
+        archive: r.archive().clone(),
     };
     Command::Merge { right: R, merge: MERGE, absorb: Some(absorbed) }
 }

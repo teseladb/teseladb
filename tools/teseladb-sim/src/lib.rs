@@ -14,6 +14,7 @@ pub mod faults;
 pub mod history;
 pub mod net;
 pub mod node;
+pub mod objstore;
 pub mod registry;
 pub mod trace;
 pub mod variants;

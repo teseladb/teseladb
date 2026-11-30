@@ -21,6 +21,7 @@ use teseladb_multiraft::{ApplyCtx, ApplyError, RestoreError, StateMachine};
 use teseladb_raftlog::Disk;
 use teseladb_types::{DecodeError, Decoder, Encoder, GroupId, Nanos};
 
+use crate::archive::Archive;
 use crate::command::{Command, DedupRecord, Put};
 use crate::doc_count::{self, Change, Coll, Counts};
 use crate::fence::Span;
@@ -64,6 +65,9 @@ const COUNTS: u8 = 0x0E;
 /// Local key of the next local identifier the range gives a new document (009 FR-023,
 /// [`crate::local_ids`]): a big-endian `u32`.
 const NEXT_LOCAL: u8 = 0x0F;
+/// Local key of the cold tier's cuts and released windows (025 FR-065, [`crate::archive`]),
+/// written only by a range that has one.
+const ARCHIVE: u8 = 0x10;
 /// The mark of a range nothing was written to.
 const ZERO: Hlc = Hlc { physical: 0, logical: 0 };
 /// The newest mark: reads of local keys see their last version.
@@ -224,6 +228,12 @@ pub enum RangeOutput {
     },
     /// A `Write` or `PutIntents` with a key a fence holds (018): nothing of it was written.
     Fenced,
+    /// A `Write` or `PutIntents` of a document whose rule field is a date below its collection's
+    /// cut (025 FR-065): nothing of it was written. The client gets `IllegalOperation` (20).
+    Frozen,
+    /// A `Freeze` whose cut does not rise, or a `Release` that is not the next window below the
+    /// cut (025 FR-065): nothing changed.
+    ArchiveRefused,
 }
 
 /// What the host of a core reads from the state machine of each of its ranges.
@@ -364,6 +374,8 @@ pub struct RangeSm {
     recent_from: u64,
     /// The next local identifier of a new document (009 FR-023): past every one a write gave.
     next_local: u32,
+    /// The cold tier's cuts and released windows (025 FR-065).
+    archive: Archive,
 }
 
 /// What a `Write` carries besides its versions: its idempotence record, and its change of the
@@ -403,6 +415,7 @@ struct SnapState {
     cut: Option<GroupId>,
     fences: Vec<Span>,
     next_local: u32,
+    archive: Archive,
 }
 
 /// What a range keeps of merges: the merge it is frozen for, the last range it absorbed and the
@@ -439,6 +452,8 @@ struct LocalState {
     counts: Option<Counts>,
     /// The next local identifier of local key `0F`; 0 for a range that never gave one.
     next_local: u32,
+    /// The cold tier's state of local key `10`; empty for a range that has none.
+    archive: Archive,
 }
 
 /// The value of local key `0B`: the target core (u16) and the intent (u64).
@@ -477,6 +492,7 @@ fn read_state(
         FENCES,
         COUNTS,
         NEXT_LOCAL,
+        ARCHIVE,
     ];
     for sub in subs {
         match read(&local_key(range, sub))? {
@@ -529,6 +545,10 @@ fn read_state(
         next_local: match &values[13] {
             Some(v) => decode_u32(v).ok_or_else(corrupt)?,
             None => 0,
+        },
+        archive: match &values[14] {
+            Some(v) => Archive::decode(v).map_err(|_| corrupt())?,
+            None => Archive::default(),
         },
     }))
 }
@@ -636,6 +656,7 @@ impl RangeSm {
             recent_from: applied,
             fences: s.fences,
             next_local: s.next_local,
+            archive: s.archive,
         }
     }
 
@@ -1092,6 +1113,16 @@ impl RangeSm {
         // The new range goes on numbering its documents where this one is (009 FR-023): the
         // numbers of the documents it takes stay unique in it.
         let (new_next_key, new_next) = (next_local_key(new_range), self.next_local.to_be_bytes());
+        // Each half keeps the cuts and released windows of its keys (025 FR-065); a range
+        // without them writes nothing of them.
+        let left_archive = self.archive.clip(&self.start, at);
+        let archive_writes = match self.archive.is_empty() {
+            true => Vec::new(),
+            false => vec![
+                (local_key(self.range, ARCHIVE), left_archive.encode()),
+                (local_key(new_range, ARCHIVE), self.archive.clip(at, &self.end).encode()),
+            ],
+        };
         let writes: Vec<EntryWrite<'_>> = born
             .iter()
             .map(|(k, v)| EntryWrite { key: k, kind: Kind::Put, value: v })
@@ -1107,6 +1138,11 @@ impl RangeSm {
                 EntryWrite { key: &own_fences_key, kind: Kind::Put, value: &own_fences },
                 EntryWrite { key: &new_fences_key, kind: Kind::Put, value: &new_fences },
             ])
+            .chain(archive_writes.iter().map(|(k, v)| EntryWrite {
+                key: k,
+                kind: Kind::Put,
+                value: v,
+            }))
             .collect();
         self.write(ctx.index, ctx.ts, &writes)?;
         self.end = at.to_vec();
@@ -1114,6 +1150,7 @@ impl RangeSm {
         self.last_split = ctx.index;
         self.cut = Some(new_range);
         self.fences = left_fences;
+        self.archive = left_archive;
         Ok(())
     }
 
@@ -1187,6 +1224,11 @@ impl RangeSm {
         let fences =
             a.fences.iter().fold(self.fences.clone(), |f, s| crate::fence::with(&f, s, true));
         writes.push((local_key(self.range, FENCES), crate::fence::encode(&fences)));
+        // The higher cut of each collection and both lists of released windows (025 FR-065).
+        let archive = self.archive.merged(&a.archive);
+        if !archive.is_empty() {
+            writes.push((local_key(self.range, ARCHIVE), archive.encode()));
+        }
         // The absorbed range's documents are counted again with this range's (007 FR-039).
         writes.extend(self.counts_dirty_write(ctx.index));
         let entries: Vec<EntryWrite<'_>> =
@@ -1196,8 +1238,38 @@ impl RangeSm {
         (self.gc_threshold, self.last_mark, self.live) = (gc, mark, live);
         self.merged = Some((right, merge));
         self.fences = fences;
+        self.archive = archive;
         self.last_split = ctx.index;
         Ok(RangeOutput::Merged { right, merge })
+    }
+
+    /// The cold tier's cuts and released windows (025 FR-065).
+    #[must_use]
+    pub fn archive(&self) -> &Archive {
+        &self.archive
+    }
+
+    /// `Freeze` or `Release` (025 FR-065): the new state, written to the range's local key, or
+    /// nothing when it is refused.
+    fn apply_archive(
+        &mut self,
+        next: Result<Archive, crate::archive::Refusal>,
+        ctx: &ApplyCtx,
+    ) -> Result<RangeOutput, ApplyError> {
+        let Ok(archive) = next else { return Ok(RangeOutput::ArchiveRefused) };
+        let (key, value) = (local_key(self.range, ARCHIVE), archive.encode());
+        self.write(ctx.index, ctx.ts, &[EntryWrite { key: &key, kind: Kind::Put, value: &value }])?;
+        self.archive = archive;
+        Ok(RangeOutput::Applied { ts: ctx.ts })
+    }
+
+    /// Whether a document `value` of type `value_type` written at `key` is refused by a cut
+    /// (025 FR-065). A range without cuts reads nothing of it.
+    fn frozen_put(&self, key: &[u8], value_type: u8, value: &[u8]) -> bool {
+        if self.archive.is_empty() || value_type != teseladb_lsm::DOCUMENT_VALUE {
+            return false;
+        }
+        teseladb_keys::stored::raw(value).is_ok_and(|doc| self.archive.refuses(key, doc))
     }
 
     fn decode_snapshot(&self, snap: &[u8]) -> Result<SnapState, DecodeError> {
@@ -1243,6 +1315,11 @@ impl RangeSm {
             0 => 0,
             _ => d.u32()?,
         };
+        // And those of a range without the cold tier's cuts (025 FR-065).
+        let archive = match d.remaining() {
+            0 => Archive::default(),
+            _ => Archive::get(&mut d)?,
+        };
         d.finish()?;
         Ok(SnapState {
             applied,
@@ -1256,6 +1333,7 @@ impl RangeSm {
             cut,
             fences,
             next_local,
+            archive,
         })
     }
 }
@@ -1348,6 +1426,11 @@ impl StateMachine for RangeSm {
             {
                 RangeOutput::Fenced
             }
+            Command::Write { puts, .. }
+                if puts.iter().any(|p| self.frozen_put(&p.key, p.value_type, &p.value)) =>
+            {
+                RangeOutput::Frozen
+            }
             Command::Write { puts, deletes, dedup, live_delta, docs } => {
                 let counted = (live_delta, docs.as_deref());
                 self.apply_write(&puts, &deletes, (dedup.as_ref(), counted), ctx)?;
@@ -1355,6 +1438,26 @@ impl StateMachine for RangeSm {
             }
             Command::PutIntents { intents, .. } if intents.iter().any(|i| self.fenced(&i.key)) => {
                 RangeOutput::Fenced
+            }
+            Command::PutIntents { intents, .. }
+                if intents.iter().any(|i| match &i.op {
+                    crate::intents::IntentOp::Put { value_type, value } => {
+                        self.frozen_put(&i.key, *value_type, value)
+                    }
+                    _ => false,
+                }) =>
+            {
+                RangeOutput::Frozen
+            }
+            Command::Freeze { start, end, field, below } => {
+                let next = self.archive.freeze(&(start, end), &field, below);
+                self.apply_archive(next, ctx)?
+            }
+            Command::Release { start, end, from, to, low, high, entry } => {
+                let part =
+                    crate::archive::Released { span: (from, to), low, high, entry, mark: ctx.ts };
+                let next = self.archive.release(&(start, end), part);
+                self.apply_archive(next, ctx)?
             }
             Command::Fence { start, end, on } => {
                 self.apply_fence(&(start, end), on, ctx)?;
@@ -1492,6 +1595,10 @@ impl StateMachine for RangeSm {
         e.u64(self.cut.map_or(0, |g| g.0));
         crate::fence::put(&mut e, &self.fences);
         e.u32(self.next_local);
+        // Only a range with cuts writes them: its snapshot is the same as before otherwise.
+        if !self.archive.is_empty() {
+            self.archive.put(&mut e);
+        }
         e.finish()
     }
 
@@ -1508,6 +1615,7 @@ impl StateMachine for RangeSm {
             cut,
             fences,
             next_local,
+            archive,
         } = self
             .decode_snapshot(snap)
             .map_err(|e| RestoreError(format!("range {}: {e}", self.range.0)))?;
@@ -1535,6 +1643,7 @@ impl StateMachine for RangeSm {
         self.cut = cut;
         self.fences = fences;
         self.next_local = next_local;
+        self.archive = archive;
         // The snapshot does not carry the counts yet (007 T073, step 4): they are estimated from
         // its index until a recount.
         self.counts = Arc::new(Counts::unknown(applied));
@@ -1624,7 +1733,9 @@ fn touches_records(cmd: &Command) -> bool {
         | Command::SetGcThreshold { .. }
         | Command::ComputeChecksum { .. }
         | Command::AdjustCounts { .. }
-        | Command::Fence { .. } => false,
+        | Command::Fence { .. }
+        | Command::Freeze { .. }
+        | Command::Release { .. } => false,
         Command::Write { puts, deletes, .. } => puts
             .iter()
             .map(|p| &p.key)

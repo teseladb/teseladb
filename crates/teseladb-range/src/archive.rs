@@ -1,0 +1,507 @@
+//! The cold tier's state of a range (025 FR-065, D-196, `contracts/archive.md`,
+//! `spec/tla/ArchiveRelease.tla`): for each collection with `archive.release`, the cut below which
+//! its documents are frozen and the spans of keys whose windows of dates were released to archived
+//! files.
+//!
+//! - [`crate::command::Command::Freeze`] raises a collection's cut; it only rises. From its entry
+//!   a write of a document whose rule field is a date below the cut is refused at every replica
+//!   ([`crate::sm::RangeOutput::Frozen`]). The old version of a changed or deleted document is the
+//!   leader's to check under the collection's latches before proposing, as for write fences.
+//! - [`crate::command::Command::Release`] notes, at its mark, a span and a window `[low, high)`
+//!   as released with the manifest entry that holds its rows. The window starts where the windows
+//!   already released for every key of the span end, and ends at or below the cut: no key is
+//!   released twice, and none skips a window.
+//! - A read at a mark hides the local documents of the windows released at or below it
+//!   ([`Archive::hides`], [`Archive::block`]), and reads the files' rows instead.
+//! - A split gives each half the parts of the spans of its keys and the cuts; a merge takes the
+//!   higher cut of a collection and both lists of released spans, without mixing them.
+//!
+//! The state lives in a local key of the range and in its snapshots.
+
+use teseladb_bson::RawValue;
+use teseladb_hlc::Hlc;
+use teseladb_types::{DecodeError, Decoder, Encoder};
+
+/// A span `[start, end)` of the data space.
+pub type Span = (Vec<u8>, Vec<u8>);
+
+/// The lowest date: the start of a collection's first window.
+pub const FIRST: i64 = i64::MIN;
+
+/// A window of dates released for a span of keys.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Released {
+    /// The keys.
+    pub span: Span,
+    /// The first date of the window, in milliseconds since the epoch ([`FIRST`] for the first).
+    pub low: i64,
+    /// The first date past the window.
+    pub high: i64,
+    /// The manifest entry whose file holds the window's rows.
+    pub entry: u64,
+    /// The mark of the `Release`: reads at or above it hide the local documents.
+    pub mark: Hlc,
+}
+
+/// One collection's cut and released windows in the range.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Frozen {
+    /// The keys of the collection's documents in the range.
+    pub span: Span,
+    /// The rule's date field: a dotted path.
+    pub field: String,
+    /// The cut: a document whose field is a date below it is frozen.
+    pub below: i64,
+    /// The released windows.
+    pub released: Vec<Released>,
+}
+
+/// Why a `Freeze` or a `Release` changes nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// A `Freeze` whose cut is not above the collection's.
+    CutDoesNotRise,
+    /// A `Freeze` of another field than the collection's cut has.
+    OtherField,
+    /// A `Freeze` whose span overlaps another collection's.
+    Overlaps,
+    /// A `Release` of a collection the range has no cut for, or of keys outside it.
+    NotFrozen,
+    /// A `Release` whose window is empty or ends above the cut.
+    AboveCut,
+    /// A `Release` whose window does not start where every key's released windows end.
+    NotNext,
+}
+
+/// What a read does with the local documents of one data block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hide {
+    /// Nothing of it is released: every document is read.
+    Nothing,
+    /// All of it is released: no document is read.
+    All,
+    /// Each document's date decides.
+    Each,
+}
+
+/// The cold tier's state of a range.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Archive {
+    frozen: Vec<Frozen>,
+}
+
+fn inside(span: &Span, key: &[u8]) -> bool {
+    span.0.as_slice() <= key && (span.1.is_empty() || key < span.1.as_slice())
+}
+
+fn overlap(a: &Span, b: &Span) -> Option<Span> {
+    let start = a.0.as_slice().max(b.0.as_slice()).to_vec();
+    let end = match (a.1.is_empty(), b.1.is_empty()) {
+        (true, true) => Vec::new(),
+        (true, false) => b.1.clone(),
+        (false, true) => a.1.clone(),
+        (false, false) => a.1.as_slice().min(b.1.as_slice()).to_vec(),
+    };
+    (end.is_empty() || start < end).then_some((start, end))
+}
+
+/// The date of path `field` in document `doc`, when it is a date.
+pub fn date_of(doc: teseladb_bson::RawDoc<'_>, field: &str) -> Option<i64> {
+    let mut d = doc;
+    let mut steps = field.split('.').peekable();
+    while let Some(step) = steps.next() {
+        match (d.get(step)?, steps.peek()) {
+            (RawValue::DateTime(ms), None) => return Some(ms),
+            (RawValue::Document(inner), Some(_)) => d = inner,
+            _ => return None,
+        }
+    }
+    None
+}
+
+impl Archive {
+    /// The collections with a cut.
+    #[must_use]
+    pub fn frozen(&self) -> &[Frozen] {
+        &self.frozen
+    }
+
+    /// Whether the range has no cut.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.frozen.is_empty()
+    }
+
+    fn of(&self, key: &[u8]) -> Option<&Frozen> {
+        self.frozen.iter().find(|f| inside(&f.span, key))
+    }
+
+    /// The state with the cut of the collection of `span` raised to `below` on `field`.
+    ///
+    /// # Errors
+    ///
+    /// A [`Refusal`]: a cut that does not rise, another field, a span over another collection's.
+    pub fn freeze(&self, span: &Span, field: &str, below: i64) -> Result<Archive, Refusal> {
+        let mut out = self.clone();
+        match out.frozen.iter_mut().find(|f| f.span == *span) {
+            Some(f) if f.field != field => return Err(Refusal::OtherField),
+            Some(f) if below <= f.below => return Err(Refusal::CutDoesNotRise),
+            Some(f) => f.below = below,
+            None if self.frozen.iter().any(|f| overlap(&f.span, span).is_some()) => {
+                return Err(Refusal::Overlaps);
+            }
+            None => {
+                out.frozen.push(Frozen {
+                    span: span.clone(),
+                    field: field.to_owned(),
+                    below,
+                    released: Vec::new(),
+                });
+                out.frozen.sort_by(|a, b| a.span.cmp(&b.span));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The state with `part` released in the collection of `collection`.
+    ///
+    /// # Errors
+    ///
+    /// A [`Refusal`]: no cut for the collection or keys outside it, an empty window or one above
+    /// the cut, or a window that does not start where every key's released windows end.
+    pub fn release(&self, collection: &Span, part: Released) -> Result<Archive, Refusal> {
+        let mut out = self.clone();
+        let f = out.frozen.iter_mut().find(|f| f.span == *collection).ok_or(Refusal::NotFrozen)?;
+        let within = overlap(&f.span, &part.span).is_some_and(|o| o == part.span);
+        if !within || part.span.0 >= part.span.1 && !part.span.1.is_empty() {
+            return Err(Refusal::NotFrozen);
+        }
+        if part.low >= part.high || part.high > f.below {
+            return Err(Refusal::AboveCut);
+        }
+        if !next_window(&f.released, &part) {
+            return Err(Refusal::NotNext);
+        }
+        f.released.push(part);
+        Ok(out)
+    }
+
+    /// Whether a write of document `doc` at `key` is refused: its rule field is a date below
+    /// the cut of its collection.
+    #[must_use]
+    pub fn refuses(&self, key: &[u8], doc: teseladb_bson::RawDoc<'_>) -> bool {
+        self.of(key).is_some_and(|f| date_of(doc, &f.field).is_some_and(|d| d < f.below))
+    }
+
+    /// The cut of the collection of `key` and its field, when it has one: what the leader checks
+    /// the old version of a document against.
+    #[must_use]
+    pub fn cut_of(&self, key: &[u8]) -> Option<(&str, i64)> {
+        self.of(key).map(|f| (f.field.as_str(), f.below))
+    }
+
+    /// Whether a read at `read` hides the local document at `key` whose rule field is `date`.
+    #[must_use]
+    pub fn hides(&self, key: &[u8], date: i64, read: Hlc) -> bool {
+        self.of(key).is_some_and(|f| {
+            f.released
+                .iter()
+                .any(|r| r.mark <= read && inside(&r.span, key) && r.low <= date && date < r.high)
+        })
+    }
+
+    /// What a read at `read` does with a data block whose keys go from `first` to `last` (both
+    /// included) and whose rule field's dates, as its zone map gives them, lie in `dates`
+    /// (`None`: the zone map does not know, or a document has a value that is not a date).
+    #[must_use]
+    pub fn block(&self, first: &[u8], last: &[u8], dates: Option<(i64, i64)>, read: Hlc) -> Hide {
+        let Some(f) = self.of(first) else { return Hide::Nothing };
+        let seen: Vec<&Released> = f
+            .released
+            .iter()
+            .filter(|r| r.mark <= read)
+            .filter(|r| {
+                r.span.0.as_slice() <= last && (r.span.1.is_empty() || first < r.span.1.as_slice())
+            })
+            .collect();
+        if seen.is_empty() {
+            return Hide::Nothing;
+        }
+        let Some((min, max)) = dates else { return Hide::Each };
+        if seen.iter().all(|r| max < r.low || min >= r.high) {
+            return Hide::Nothing;
+        }
+        let whole = seen.iter().any(|r| {
+            inside(&r.span, first) && inside(&r.span, last) && r.low <= min && max < r.high
+        });
+        if whole && inside(&f.span, last) { Hide::All } else { Hide::Each }
+    }
+
+    /// The part of the state for keys `[start, end)` (an empty `end`: no end): what each half of a
+    /// split keeps.
+    #[must_use]
+    pub fn clip(&self, start: &[u8], end: &[u8]) -> Archive {
+        let bounds = (start.to_vec(), end.to_vec());
+        let frozen = self
+            .frozen
+            .iter()
+            .filter_map(|f| {
+                let span = overlap(&f.span, &bounds)?;
+                let released = f
+                    .released
+                    .iter()
+                    .filter_map(|r| {
+                        let span = overlap(&r.span, &bounds)?;
+                        Some(Released { span, ..r.clone() })
+                    })
+                    .collect();
+                Some(Frozen { span, field: f.field.clone(), below: f.below, released })
+            })
+            .collect();
+        Archive { frozen }
+    }
+
+    /// The state of a merge with `right`'s: a collection on both sides takes the higher cut and
+    /// both lists of released windows; one on a side keeps its own.
+    #[must_use]
+    pub fn merged(&self, right: &Archive) -> Archive {
+        let mut out = self.clone();
+        for r in &right.frozen {
+            let joined =
+                out.frozen.iter_mut().find(|f| f.field == r.field && touches(&f.span, &r.span));
+            match joined {
+                Some(f) => {
+                    f.span =
+                        (f.span.0.clone().min(r.span.0.clone()), wider_end(&f.span.1, &r.span.1));
+                    f.below = f.below.max(r.below);
+                    f.released.extend(r.released.iter().cloned());
+                }
+                None => out.frozen.push(r.clone()),
+            }
+        }
+        out.frozen.sort_by(|a, b| a.span.cmp(&b.span));
+        out
+    }
+
+    /// Writes the state with `e`.
+    pub fn put(&self, e: &mut Encoder) {
+        e.var(self.frozen.len() as u64);
+        for f in &self.frozen {
+            e.bytes(&f.span.0).bytes(&f.span.1).bytes(f.field.as_bytes()).i64(f.below);
+            e.var(f.released.len() as u64);
+            for r in &f.released {
+                e.bytes(&r.span.0).bytes(&r.span.1).i64(r.low).i64(r.high).u64(r.entry);
+                e.u64(r.mark.physical).u32(r.mark.logical);
+            }
+        }
+    }
+
+    /// Reads a state [`Archive::put`] wrote.
+    ///
+    /// # Errors
+    ///
+    /// A [`DecodeError`] for bytes it did not write.
+    pub fn get(d: &mut Decoder<'_>) -> Result<Archive, DecodeError> {
+        let n = d.var()?;
+        let mut frozen = Vec::new();
+        for _ in 0..n {
+            let span = (d.bytes()?.to_vec(), d.bytes()?.to_vec());
+            let at = d.position();
+            let field = String::from_utf8(d.bytes()?.to_vec())
+                .map_err(|_| DecodeError::InvalidValue { offset: at })?;
+            let below = d.i64()?;
+            let m = d.var()?;
+            let mut released = Vec::new();
+            for _ in 0..m {
+                let span = (d.bytes()?.to_vec(), d.bytes()?.to_vec());
+                let (low, high, entry) = (d.i64()?, d.i64()?, d.u64()?);
+                let mark = Hlc { physical: d.u64()?, logical: d.u32()? };
+                released.push(Released { span, low, high, entry, mark });
+            }
+            frozen.push(Frozen { span, field, below, released });
+        }
+        Ok(Archive { frozen })
+    }
+
+    /// The value of the range's local key.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut e = Encoder::new();
+        self.put(&mut e);
+        e.finish()
+    }
+
+    /// The state from the value [`Archive::encode`] gave.
+    ///
+    /// # Errors
+    ///
+    /// A [`DecodeError`] for bytes it did not write.
+    pub fn decode(v: &[u8]) -> Result<Archive, DecodeError> {
+        let mut d = Decoder::new(v);
+        let out = Archive::get(&mut d)?;
+        d.finish()?;
+        Ok(out)
+    }
+}
+
+/// Whether two spans of one collection meet or overlap: the two halves of a split meet.
+fn touches(a: &Span, b: &Span) -> bool {
+    overlap(a, b).is_some() || a.1 == b.0 || b.1 == a.0
+}
+
+fn wider_end(a: &[u8], b: &[u8]) -> Vec<u8> {
+    if a.is_empty() || b.is_empty() { Vec::new() } else { a.max(b).to_vec() }
+}
+
+/// Whether `part` starts where the windows released for each of its keys end: with [`FIRST`],
+/// no window overlaps its span; otherwise none ends past its start, and those that end there
+/// cover its whole span.
+fn next_window(released: &[Released], part: &Released) -> bool {
+    let mine: Vec<(Span, i64)> =
+        released.iter().filter_map(|r| overlap(&r.span, &part.span).map(|s| (s, r.high))).collect();
+    if part.low == FIRST {
+        return mine.is_empty();
+    }
+    if mine.iter().any(|(_, high)| *high > part.low) {
+        return false;
+    }
+    let mut ending: Vec<Span> =
+        mine.into_iter().filter(|(_, high)| *high == part.low).map(|(s, _)| s).collect();
+    ending.sort();
+    // The spans that end at the window's start, in order, cover the part's span with no gap.
+    let mut at = part.span.0.clone();
+    for (s, e) in ending {
+        if s > at {
+            return false;
+        }
+        if e.is_empty() {
+            return true;
+        }
+        if e > at {
+            at = e;
+        }
+    }
+    !part.span.1.is_empty() && at >= part.span.1
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use teseladb_bson::Document;
+
+    use super::*;
+
+    fn span(s: &[u8], e: &[u8]) -> Span {
+        (s.to_vec(), e.to_vec())
+    }
+
+    fn mark(p: u64) -> Hlc {
+        Hlc { physical: p, logical: 0 }
+    }
+
+    fn part(s: &[u8], e: &[u8], low: i64, high: i64, entry: u64, at: u64) -> Released {
+        Released { span: span(s, e), low, high, entry, mark: mark(at) }
+    }
+
+    const C: (&[u8], &[u8]) = (b"\x01c", b"\x01p");
+
+    fn coll() -> Span {
+        span(C.0, C.1)
+    }
+
+    #[test]
+    fn a_cut_only_rises_on_its_field() {
+        let a = Archive::default().freeze(&coll(), "t", 100).unwrap();
+        assert_eq!(a.freeze(&coll(), "t", 100), Err(Refusal::CutDoesNotRise));
+        assert_eq!(a.freeze(&coll(), "t", 50), Err(Refusal::CutDoesNotRise));
+        assert_eq!(a.freeze(&coll(), "u", 200), Err(Refusal::OtherField));
+        assert_eq!(a.freeze(&span(b"\x01d", b"\x01z"), "t", 200), Err(Refusal::Overlaps));
+        let b = a.freeze(&coll(), "t", 200).unwrap();
+        assert_eq!(b.cut_of(b"\x01d"), Some(("t", 200)));
+        assert_eq!(b.cut_of(b"\x01p"), None);
+    }
+
+    #[test]
+    fn a_write_of_a_date_below_the_cut_is_refused() {
+        let a = Archive::default().freeze(&coll(), "o.t", 100).unwrap();
+        let doc = |d: Document| d.to_bytes().unwrap();
+        let old = doc(Document::new()
+            .with("o", Document::new().with("t", teseladb_bson::Value::DateTime(50))));
+        let new = doc(Document::new()
+            .with("o", Document::new().with("t", teseladb_bson::Value::DateTime(150))));
+        let none = doc(Document::new().with("x", 1));
+        let number = doc(Document::new().with("o", Document::new().with("t", 5)));
+        fn raw(b: &[u8]) -> teseladb_bson::RawDoc<'_> {
+            teseladb_bson::RawDoc::from_bytes(b).unwrap()
+        }
+        assert!(a.refuses(b"\x01d", raw(&old)));
+        assert!(!a.refuses(b"\x01d", raw(&new)));
+        assert!(!a.refuses(b"\x01d", raw(&none)), "without the field it stays local");
+        assert!(!a.refuses(b"\x01d", raw(&number)), "a field that is no date stays local");
+        assert!(!a.refuses(b"\x01b", raw(&old)), "outside the collection");
+    }
+
+    #[test]
+    fn windows_are_released_one_after_the_other_below_the_cut() {
+        let a = Archive::default().freeze(&coll(), "t", 100).unwrap();
+        let first = part(C.0, C.1, FIRST, 50, 1, 10);
+        assert_eq!(Archive::default().release(&coll(), first.clone()), Err(Refusal::NotFrozen));
+        assert_eq!(a.release(&coll(), part(C.0, C.1, FIRST, 150, 1, 10)), Err(Refusal::AboveCut));
+        assert_eq!(
+            a.release(&coll(), part(C.0, b"\x01z", FIRST, 50, 1, 10)),
+            Err(Refusal::NotFrozen)
+        );
+        assert_eq!(a.release(&coll(), part(C.0, C.1, 10, 50, 1, 10)), Err(Refusal::NotNext));
+        let b = a.release(&coll(), first.clone()).unwrap();
+        assert_eq!(b.release(&coll(), first), Err(Refusal::NotNext), "the same window twice");
+        assert_eq!(b.release(&coll(), part(C.0, C.1, 40, 90, 2, 11)), Err(Refusal::NotNext));
+        assert_eq!(b.release(&coll(), part(C.0, C.1, 60, 90, 2, 11)), Err(Refusal::NotNext));
+        // A part of the span may go on alone, and the rest after it.
+        let c = b.release(&coll(), part(C.0, b"\x01h", 50, 90, 2, 11)).unwrap();
+        assert_eq!(c.release(&coll(), part(C.0, C.1, 90, 100, 3, 12)), Err(Refusal::NotNext));
+        let d = c.release(&coll(), part(b"\x01h", C.1, 50, 90, 3, 12)).unwrap();
+        assert!(d.release(&coll(), part(C.0, C.1, 90, 100, 4, 13)).is_ok());
+    }
+
+    #[test]
+    fn a_read_hides_the_released_documents_from_the_mark_of_the_release() {
+        let a = Archive::default().freeze(&coll(), "t", 100).unwrap();
+        let a = a.release(&coll(), part(C.0, C.1, FIRST, 50, 1, 10)).unwrap();
+        assert!(a.hides(b"\x01d", 20, mark(10)));
+        assert!(!a.hides(b"\x01d", 20, mark(9)), "a read before the release sees it");
+        assert!(!a.hides(b"\x01d", 50, mark(10)), "past the window");
+        assert!(!a.hides(b"\x01b", 20, mark(10)), "outside the collection");
+        let (first, last) = (b"\x01d".as_slice(), b"\x01f".as_slice());
+        assert_eq!(a.block(first, last, Some((10, 40)), mark(10)), Hide::All);
+        assert_eq!(a.block(first, last, Some((10, 40)), mark(9)), Hide::Nothing);
+        assert_eq!(a.block(first, last, Some((60, 90)), mark(10)), Hide::Nothing);
+        assert_eq!(a.block(first, last, Some((40, 60)), mark(10)), Hide::Each);
+        assert_eq!(a.block(first, last, None, mark(10)), Hide::Each);
+        assert_eq!(a.block(b"\x01d", b"\x01q", Some((10, 40)), mark(10)), Hide::Each);
+        assert_eq!(a.block(b"\x01a", b"\x01b", Some((10, 40)), mark(10)), Hide::Nothing);
+    }
+
+    #[test]
+    fn a_split_cuts_the_spans_and_a_merge_joins_them_without_mixing() {
+        let a = Archive::default().freeze(&coll(), "t", 100).unwrap();
+        let a = a.release(&coll(), part(C.0, C.1, FIRST, 50, 1, 10)).unwrap();
+        let (left, right) = (a.clip(b"\x01a", b"\x01h"), a.clip(b"\x01h", b""));
+        assert_eq!(left.frozen()[0].span, span(C.0, b"\x01h"));
+        assert_eq!(right.frozen()[0].released[0].span, span(b"\x01h", C.1));
+        assert!(left.hides(b"\x01d", 20, mark(10)) && right.hides(b"\x01k", 20, mark(10)));
+        assert!(!left.hides(b"\x01k", 20, mark(10)));
+        // The right half goes on alone: a higher cut and a window of its own.
+        let right = right.freeze(&span(b"\x01h", C.1), "t", 200).unwrap();
+        let right =
+            right.release(&span(b"\x01h", C.1), part(b"\x01h", C.1, 50, 150, 2, 20)).unwrap();
+        let joined = left.merged(&right);
+        assert_eq!(joined.frozen().len(), 1);
+        assert_eq!(joined.frozen()[0].span, coll());
+        assert_eq!(joined.frozen()[0].below, 200, "the higher cut");
+        assert!(joined.hides(b"\x01k", 120, mark(20)) && !joined.hides(b"\x01d", 120, mark(20)));
+        assert_eq!(joined.frozen()[0].released.len(), 3, "the windows are not mixed");
+        assert_eq!(Archive::decode(&joined.encode()), Ok(joined.clone()));
+        assert!(Archive::decode(&[1]).is_err());
+        assert_eq!(Archive::default().clip(b"\x01a", b""), Archive::default());
+    }
+}
