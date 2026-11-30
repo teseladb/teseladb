@@ -213,10 +213,29 @@ impl Counts {
         self.encode_as(true)
     }
 
+    /// The bytes of the local key a range writes with every counted write (MQLR row 13): with
+    /// the newer state (`newer`, every node reads the intents) and no intent unresolved, the
+    /// layout of 0.2.2, 8 bytes shorter, with [`NO_INTENTS`] in the entry that left the bytes
+    /// estimated, so [`Counts::decode`] reads them back exact with no intent; with intents, the
+    /// layout with them ([`Counts::encode`]); without the newer state, the layout of 0.2.2
+    /// ([`Counts::encode_as`]).
+    pub fn encode_for(&self, newer: bool) -> Vec<u8> {
+        match (newer, self.intents) {
+            (true, 0) => self.encode_layout(false, NO_INTENTS),
+            (newer, _) => self.encode_as(newer),
+        }
+    }
+
     /// [`Counts::encode`], with the intents not resolved yet or without them: the layout of 0.2.2,
     /// which ends after the bytes and which [`Counts::decode`] reads back as estimated counts
     /// (025 FR-056).
     pub fn encode_as(&self, intents: bool) -> Vec<u8> {
+        self.encode_layout(intents, 0)
+    }
+
+    /// The layout with the intents or without, with `mark` in the high bit of the entry that left
+    /// the bytes estimated.
+    fn encode_layout(&self, intents: bool, mark: u64) -> Vec<u8> {
         let mut out = Vec::with_capacity(32 + self.docs.len() * 16 + self.sizes.len() * 24);
         out.extend_from_slice(&self.dirty_at.to_be_bytes());
         out.extend_from_slice(&(self.docs.len() as u64).to_be_bytes());
@@ -225,7 +244,7 @@ impl Counts {
             out.extend_from_slice(&collection.to_be_bytes());
             out.extend_from_slice(&n.to_be_bytes());
         }
-        out.extend_from_slice(&self.unsized_at.to_be_bytes());
+        out.extend_from_slice(&(self.unsized_at | mark).to_be_bytes());
         out.extend_from_slice(&(self.sizes.len() as u64).to_be_bytes());
         for ((tenant, collection), (bytes, keys)) in &self.sizes {
             out.extend_from_slice(&tenant.to_be_bytes());
@@ -271,6 +290,15 @@ impl Counts {
             sizes.insert((half(at)?, half(at + 4)?), (word(at + 8)?, word(at + 16)?));
         }
         match v.len() {
+            // Written with the newer state and no intent unresolved ([`Counts::encode_for`]): an
+            // entry index never reaches the mark's bit, and no earlier binary writes it.
+            n if n == intents_at && unsized_at & NO_INTENTS != 0 => Some(Counts {
+                docs,
+                dirty_at,
+                sizes,
+                unsized_at: unsized_at & !NO_INTENTS,
+                intents: 0,
+            }),
             n if n == intents_at => Some(Counts {
                 docs,
                 dirty_at: no_intents,
@@ -290,6 +318,14 @@ impl Counts {
 /// the requests of its core go on between two. A recount that walked its range in one step held
 /// the core for up to 31 ms (H-060 of the native tests).
 pub const RECOUNT_STEP: usize = 512;
+
+/// The high bit of the entry that left the bytes estimated, in the local key of counts written
+/// without the intents word because none is unresolved ([`Counts::encode_for`]). A node of 0.2.2
+/// reads such a key (the layout is its own) and takes the bytes for estimated from an entry it
+/// never reaches; it opens the range, where a key with the intents word stops it. Only written
+/// once every node reads the intents, so such a node runs only after a rollback that 025's
+/// newer state does not support anyway.
+pub const NO_INTENTS: u64 = 1 << 63;
 
 /// A recount of the live documents of each collection in `[start, end)` at the newest versions,
 /// [`RECOUNT_STEP`] versions at a time, as the leader runs it for

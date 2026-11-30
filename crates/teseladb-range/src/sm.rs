@@ -1097,7 +1097,9 @@ impl RangeSm {
     /// during an upgrade finds the layout it wrote; read again here, such counts are estimated
     /// and the leader recounts them.
     fn counts_bytes(&self, c: &Counts) -> Vec<u8> {
-        c.encode_as(self.newer_state())
+        // Without the intents word while none is unresolved (MQLR row 13): 8 bytes less per
+        // counted write outside transactions.
+        c.encode_for(self.newer_state())
     }
 
     /// Whether every node reads the range's newer state ([`Lsm::set_newer_range_state`]); while
