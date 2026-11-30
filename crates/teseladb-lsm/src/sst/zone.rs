@@ -25,6 +25,13 @@
 //! their whole interval for it). A reader from before the marks takes the name for one more
 //! field, which no filter names; a file from before them has none.
 //!
+//! A file written with the nested paths of 025 FR-058 also counts the paths into the subdocuments
+//! of its documents, named as `teseladb_keys::columns::path_key` names them, down to
+//! `MAX_DEPTH` steps, the first [`MAX_TRACKED`] of them besides the top-level fields it counts;
+//! they take places among the [`MAX_FIELDS`] it keeps as top-level fields do. A path whose way crosses an array in a
+//! version of a block is unknown in that block. A reader from before the paths takes their names
+//! for fields no filter names.
+//!
 //! The bounds are encodings of `teseladb_keys::encode_value` and cover every version of the
 //! block, old ones too, since a read below the newest version of a key sees an older one. A
 //! deletion and a history value match no filter and leave the bounds as they are. A block with
@@ -33,6 +40,7 @@
 //! bytes in that block.
 
 use teseladb_bson::{RawDoc, RawValue};
+use teseladb_keys::columns::{MAX_DEPTH, PATH_SEPARATOR};
 use teseladb_keys::zone::{Bounds, Zones};
 use teseladb_keys::{Direction, Hlc, TypeBits, VERSION_LEN, encode_value, space};
 
@@ -153,6 +161,9 @@ struct Open {
     fields: Vec<Field>,
     /// The highest mark of its versions so far.
     mark: Option<Hlc>,
+    /// The tracked fields that are an array in one of its versions: the paths under them are
+    /// unknown in the block.
+    opaque: Vec<usize>,
 }
 
 /// Builds the zone map of a file as its versions go in.
@@ -166,6 +177,12 @@ pub(crate) struct ZoneBuilder {
     open: Open,
     any: bool,
     encoded: Vec<u8>,
+    /// Whether it counts nested paths (025 FR-058).
+    nested: bool,
+    /// How many of the tracked names are paths.
+    paths: usize,
+    /// The path of the subdocument being walked.
+    path: String,
 }
 
 impl Default for ZoneBuilder {
@@ -178,11 +195,19 @@ impl Default for ZoneBuilder {
             open: Open { summarised: true, ..Open::default() },
             any: false,
             encoded: Vec::new(),
+            nested: false,
+            paths: 0,
+            path: String::new(),
         }
     }
 }
 
 impl ZoneBuilder {
+    /// A builder that counts nested paths too when `nested` (025 FR-058).
+    pub(crate) fn with_nested(nested: bool) -> ZoneBuilder {
+        ZoneBuilder { nested, ..ZoneBuilder::default() }
+    }
+
     /// Counts a version of the open block; `value` is `None` when it is in a value file.
     pub(crate) fn add(&mut self, ikey: &[u8], kind: Kind, value: Option<&[u8]>) {
         self.any = true;
@@ -208,22 +233,85 @@ impl ZoneBuilder {
 
     fn document(&mut self, doc: RawDoc<'_>) {
         self.docs += 1;
-        for (name, value) in doc.iter() {
-            let at = match self.names.iter().position(|n| n == name) {
-                Some(at) => at,
-                None if self.names.len() < MAX_TRACKED => {
-                    self.names.push(name.to_owned());
-                    self.counts.push(0);
-                    self.names.len() - 1
-                }
-                None => continue,
-            };
-            self.counts[at] += 1;
-            if self.open.fields.len() <= at {
-                self.open.fields.resize(at + 1, Field::Absent);
-            }
-            self.open.fields[at].widen(bound(value, &mut self.encoded));
+        if self.nested {
+            self.path.clear();
+            self.walk(doc, 1);
+            return;
         }
+        for (name, value) in doc.iter() {
+            if let Some(at) = self.tracked(name) {
+                self.count(at, value);
+            }
+        }
+    }
+
+    /// The number of tracked field `name`, taking a new one while there is room: the paths
+    /// have their own room, so they leave the top-level fields theirs.
+    fn tracked(&mut self, name: &str) -> Option<usize> {
+        let path = name.contains(PATH_SEPARATOR);
+        match self.names.iter().position(|n| n == name) {
+            Some(at) => Some(at),
+            None if (if path { self.paths } else { self.names.len() - self.paths })
+                < MAX_TRACKED =>
+            {
+                self.names.push(name.to_owned());
+                self.counts.push(0);
+                self.paths += usize::from(path);
+                Some(self.names.len() - 1)
+            }
+            None => None,
+        }
+    }
+
+    fn count(&mut self, at: usize, value: RawValue<'_>) {
+        self.counts[at] += 1;
+        if self.open.fields.len() <= at {
+            self.open.fields.resize(at + 1, Field::Absent);
+        }
+        self.open.fields[at].widen(bound(value, &mut self.encoded));
+    }
+
+    /// Counts the fields of `doc`, the subdocument at `self.path`, at step `depth` of their
+    /// paths.
+    fn walk(&mut self, doc: RawDoc<'_>, depth: usize) {
+        let base = self.path.len();
+        for (name, value) in doc.iter() {
+            if depth > 1 {
+                self.path.push(PATH_SEPARATOR);
+            }
+            self.path.push_str(name);
+            // The one path whose name is that of the marks keeps no zone.
+            let at = if self.path == MARK {
+                None
+            } else {
+                let path = std::mem::take(&mut self.path);
+                let at = self.tracked(&path);
+                self.path = path;
+                at
+            };
+            if let Some(at) = at {
+                self.count(at, value);
+            }
+            match value {
+                RawValue::Document(inner) if depth < MAX_DEPTH => self.walk(inner, depth + 1),
+                RawValue::Array(_) => {
+                    if let Some(at) = at.filter(|at| !self.open.opaque.contains(at)) {
+                        self.open.opaque.push(at);
+                    }
+                }
+                _ => {}
+            }
+            self.path.truncate(base);
+        }
+    }
+
+    /// Whether a step before the last of path `name` is an array in a version of `block`, or is
+    /// not tracked: the path is unknown there.
+    fn under_array(&self, name: &str, block: &Open) -> bool {
+        name.match_indices(PATH_SEPARATOR).any(|(end, _)| {
+            let prefix = &name[..end];
+            self.names.iter().position(|n| n == prefix).is_none_or(|i| block.opaque.contains(&i))
+        })
     }
 
     /// Ends the open block.
@@ -266,6 +354,10 @@ impl ZoneBuilder {
                 continue;
             }
             for &i in &kept {
+                if self.nested && self.under_array(&self.names[i], b) {
+                    out.push(UNKNOWN);
+                    continue;
+                }
                 match b.fields.get(i).unwrap_or(&Field::Absent) {
                     Field::Unknown => out.push(UNKNOWN),
                     Field::Absent => out.push(ABSENT),

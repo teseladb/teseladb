@@ -298,6 +298,15 @@ name = "teseladb-names"
 version = "0.1.0"
 
 [[package]]
+name = "teseladb-objstore"
+version = "0.1.0"
+dependencies = [
+ "teseladb-auth",
+ "teseladb-hash",
+ "teseladb-http",
+]
+
+[[package]]
 name = "teseladb-plan"
 version = "0.1.0"
 dependencies = [
@@ -439,6 +448,7 @@ dependencies = [
  "teseladb-meta",
  "teseladb-mql",
  "teseladb-multiraft",
+ "teseladb-objstore",
  "teseladb-raft",
  "teseladb-raftlog",
  "teseladb-range",
@@ -447,6 +457,16 @@ dependencies = [
  "teseladb-txn",
  "teseladb-types",
  "teseladb-wire",
+]
+
+[[package]]
+name = "teseladb-sqlexec"
+version = "0.1.0"
+dependencies = [
+ "teseladb-columns",
+ "teseladb-hash",
+ "teseladb-sqlplan",
+ "teseladb-sqltest",
 ]
 
 [[package]]
@@ -495,6 +515,16 @@ name = "teseladb-sqltest"
 version = "0.1.0"
 dependencies = [
  "teseladb-types",
+]
+
+[[package]]
+name = "teseladb-sqlwire"
+version = "0.1.0"
+dependencies = [
+ "teseladb-auth",
+ "teseladb-crypto",
+ "teseladb-names",
+ "teseladb-sqltest",
 ]
 
 [[package]]

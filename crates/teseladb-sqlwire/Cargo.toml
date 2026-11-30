@@ -1,0 +1,19 @@
+[package]
+name = "teseladb-sqlwire"
+version = "0.1.0"
+description = "The BI protocol of the native SQL as a state machine without I/O: messages, start, SCRAM, the two query flows, types and cancellation."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+teseladb-names = { workspace = true }
+teseladb-auth = { path = "../teseladb-auth" }
+teseladb-crypto = { workspace = true }
+
+[dev-dependencies]
+teseladb-sqltest = { path = "../teseladb-sqltest" }

@@ -585,6 +585,9 @@ pub trait AggregateUDFImpl: Debug + DynEq + DynHash + Any {
     /// `[Self::create_groups_accumulator]` will be called.
     ///
     /// # Notes
+    ///
+    /// Even if this function returns true, the plan still uses [`Self::accumulator`] for some queries, such as
+    /// when this aggregate is used as a window function or when the query has no GROUP BY columns.
     fn groups_accumulator_supported(&self, _args: AccumulatorArgs) -> bool {
         false
     }

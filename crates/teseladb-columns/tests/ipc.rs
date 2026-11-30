@@ -1,0 +1,203 @@
+//! The stream of the exchange format (025 FR-074): schema, dictionaries, batches and end marker, read as they are
+//! written.
+
+use std::rc::Rc;
+
+use teseladb_columns::array::{
+    Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, FixedSizeBinaryArray,
+    Float64Array, Int32DictionaryArray, Int64Array, ListArray, RecordBatch, StringArray,
+    StringViewArray, StructArray, TimestampMicrosecondArray,
+};
+use teseladb_columns::datatypes::Int64Type;
+use teseladb_columns::ipc::{END_OF_STREAM, StreamItem, StreamReader, StreamWriter};
+use teseladb_columns::schema::{DataType, Field, Schema};
+
+fn batch_of(columns: Vec<(&str, ArrayRef)>) -> RecordBatch {
+    let fields: Vec<Field> =
+        columns.iter().map(|(n, a)| Field::new(*n, a.data_type().clone(), true)).collect();
+    RecordBatch::try_new(
+        Rc::new(Schema::new(fields)),
+        columns.into_iter().map(|(_, a)| a).collect(),
+    )
+    .unwrap()
+}
+
+fn write(batches: &[RecordBatch]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut w = StreamWriter::try_new(batches[0].schema(), &mut out).unwrap();
+    for b in batches {
+        w.write(b, &mut out).unwrap();
+    }
+    w.finish(&mut out);
+    out
+}
+
+fn read(bytes: &[u8]) -> (Rc<Schema>, Vec<RecordBatch>) {
+    let mut r = StreamReader::default();
+    r.push(bytes);
+    let mut schema = None;
+    let mut batches = Vec::new();
+    loop {
+        match r.next_item().unwrap().expect("the whole stream was given") {
+            StreamItem::Schema(s) => schema = Some(s),
+            StreamItem::Batch(b) => batches.push(b),
+            StreamItem::End => break,
+        }
+    }
+    (schema.expect("a schema first"), batches)
+}
+
+fn the_types() -> RecordBatch {
+    let id = FixedSizeBinaryArray::try_from_iter(vec![[1u8; 12], [2u8; 12], [3u8; 12]].into_iter())
+        .unwrap();
+    let address = StructArray::from(vec![
+        (
+            Rc::new(Field::new("city", DataType::Utf8, true)),
+            Rc::new(StringArray::from(vec![Some("Madrid"), None, Some("Lyon")])) as ArrayRef,
+        ),
+        (
+            Rc::new(Field::new("zip", DataType::Int64, true)),
+            Rc::new(Int64Array::from(vec![Some(28001), Some(1), None])) as ArrayRef,
+        ),
+    ]);
+    let tags = ListArray::from_iter_primitive::<Int64Type, _, _>(vec![
+        Some(vec![Some(1), Some(2)]),
+        None,
+        Some(vec![]),
+    ]);
+    batch_of(vec![
+        ("_id", Rc::new(id)),
+        ("n", Rc::new(Int64Array::from(vec![Some(1), None, Some(i64::MIN)]))),
+        ("x", Rc::new(Float64Array::from(vec![0.5, f64::NAN, -0.0]))),
+        ("ok", Rc::new(BooleanArray::from(vec![Some(true), Some(false), None]))),
+        ("name", Rc::new(StringArray::from(vec![Some("año"), Some(""), None]))),
+        (
+            "view",
+            Rc::new(StringViewArray::from(vec![
+                Some("short"),
+                Some("a text longer than twelve bytes"),
+                None,
+            ])),
+        ),
+        ("bytes", Rc::new(BinaryArray::from(vec![&b"\x00\x01"[..], b"", b"z"]))),
+        ("day", Rc::new(Date32Array::from(vec![0, 20_000, -1]))),
+        (
+            "at",
+            Rc::new(
+                TimestampMicrosecondArray::from(vec![Some(1), None, Some(-5)]).with_timezone("UTC"),
+            ),
+        ),
+        (
+            "price",
+            Rc::new(
+                Decimal128Array::from(vec![Some(12_345), None, Some(-1)])
+                    .with_precision_and_scale(15, 2)
+                    .unwrap(),
+            ),
+        ),
+        ("address", Rc::new(address)),
+        ("tags", Rc::new(tags)),
+    ])
+}
+
+#[test]
+fn every_type_of_a_column_is_read_as_it_is_written() {
+    let batch = the_types();
+    let (schema, batches) = read(&write(std::slice::from_ref(&batch)));
+    assert_eq!(schema.fields, batch.schema().fields);
+    assert_eq!(batches, [batch]);
+}
+
+#[test]
+fn a_stream_of_several_batches_keeps_their_order_and_ends_with_its_marker() {
+    let a = batch_of(vec![("n", Rc::new(Int64Array::from(vec![1, 2])))]);
+    let b = batch_of(vec![("n", Rc::new(Int64Array::from(vec![3])))]);
+    let empty = batch_of(vec![("n", Rc::new(Int64Array::from(Vec::<i64>::new())))]);
+    let bytes = write(&[a.clone(), empty.clone(), b.clone()]);
+    assert_eq!(bytes[bytes.len() - 8..], END_OF_STREAM);
+    let (_, batches) = read(&bytes);
+    assert_eq!(batches, [a, empty, b]);
+}
+
+#[test]
+fn a_slice_is_written_from_its_first_row() {
+    let batch = the_types().slice(1, 2);
+    let (_, batches) = read(&write(std::slice::from_ref(&batch)));
+    assert_eq!(batches, [batch]);
+}
+
+#[test]
+fn dictionaries_go_before_the_batch_that_uses_them() {
+    let dict: Int32DictionaryArray = vec!["a", "b", "a", "c"].into_iter().collect();
+    let batch = batch_of(vec![("k", Rc::new(dict))]);
+    let bytes = write(std::slice::from_ref(&batch));
+    let (schema, batches) = read(&bytes);
+    assert!(matches!(schema.field(0).data_type(), DataType::Dictionary(..)));
+    assert_eq!(batches, [batch]);
+}
+
+#[test]
+fn the_stream_is_read_as_its_bytes_arrive() {
+    let bytes = write(&[the_types()]);
+    let mut r = StreamReader::default();
+    let mut items = Vec::new();
+    for byte in &bytes {
+        r.push(std::slice::from_ref(byte));
+        while let Some(item) = r.next_item().unwrap() {
+            let end = matches!(item, StreamItem::End);
+            items.push(item);
+            if end {
+                break;
+            }
+        }
+        if matches!(items.last(), Some(StreamItem::End)) {
+            break;
+        }
+    }
+    assert!(matches!(items[0], StreamItem::Schema(_)));
+    assert!(matches!(&items[1], StreamItem::Batch(b) if *b == the_types()));
+    assert!(matches!(items[2], StreamItem::End));
+}
+
+#[test]
+fn every_message_is_aligned_to_eight_bytes() {
+    let bytes = write(&[the_types()]);
+    let mut at = 0;
+    while at < bytes.len() {
+        assert_eq!(at % 8, 0);
+        let meta = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize;
+        if meta == 0 {
+            break;
+        }
+        assert_eq!(meta % 8, 0);
+        // The body length is the fourth field of the message; the reader checks it, here it is enough to find the
+        // next marker after the metadata at an 8-byte boundary.
+        let next = (at + 8 + meta..bytes.len())
+            .step_by(8)
+            .find(|i| bytes[*i..*i + 4] == [0xFF; 4])
+            .unwrap();
+        at = next;
+    }
+}
+
+#[test]
+fn a_batch_of_another_schema_is_refused_by_the_writer() {
+    let mut out = Vec::new();
+    let a = batch_of(vec![("n", Rc::new(Int64Array::from(vec![1])))]);
+    let b = batch_of(vec![("m", Rc::new(Int64Array::from(vec![1])))]);
+    let mut w = StreamWriter::try_new(a.schema(), &mut out).unwrap();
+    assert!(w.write(&b, &mut out).is_err());
+}
+
+#[test]
+fn a_stream_without_its_marker_or_with_a_batch_first_is_refused() {
+    let bytes = write(&[the_types()]);
+    let mut r = StreamReader::default();
+    r.push(&bytes[4..]);
+    assert!(r.next_item().is_err());
+    // The batch without the schema before it.
+    let schema_len = 8 + u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    let mut r = StreamReader::default();
+    r.push(&bytes[schema_len..]);
+    assert!(r.next_item().is_err());
+}

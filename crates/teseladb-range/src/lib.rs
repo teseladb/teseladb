@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod ack;
+pub mod archive;
 pub mod batch;
 pub mod capped;
 pub mod changes;

@@ -15,6 +15,10 @@
 (* Invariants: no acknowledged key is lost or served by the wrong range, no request is applied  *)
 (* twice, a split and a collection never overlap, and a write is only applied with its range's  *)
 (* current replica epoch.                                                                        *)
+(* The cold tier (025 FR-065): a range keeps a cut (Freeze, which only rises) and the keys it    *)
+(* released to archived files. SetRangeBounds puts in G''s snapshot the cut and the released    *)
+(* keys under P, which leave G at the same index; G' starts with them. Invariants: a released   *)
+(* key stays released in exactly one range, and G' never starts with a lower cut than G had.    *)
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS Key, Under, Req, Val, WholeTable
@@ -39,10 +43,19 @@ VARIABLES
     epoch0,     \* Group 0's replica epoch of the partition
     gEpoch,     \* G's replica epoch
     g2Epoch,    \* G''s replica epoch
-    stale       \* a write was applied with an epoch that is not its range's
+    stale,      \* a write was applied with an epoch that is not its range's
+    arch        \* the cold tier: each range's cut and released keys, those of the snapshot, and
+                \* (ghost) every key ever released
 
-vars == <<pending, done, gc, out, gKeys, gDedup, snap, g2Keys, g2Dedup, fresh, reqs, issued,
-          acked, applied, epoch0, gEpoch, g2Epoch, stale>>
+oldvars == <<pending, done, gc, out, gKeys, gDedup, snap, g2Keys, g2Dedup, fresh, reqs, issued,
+             acked, applied, epoch0, gEpoch, g2Epoch, stale>>
+vars == <<oldvars, arch>>
+
+\* The highest cut the model takes.
+MaxCut == 2
+
+NoArch == [gCut |-> 0, gReleased |-> {}, snapCut |-> 0, snapReleased |-> {},
+           g2Cut |-> 0, g2Released |-> {}, ever |-> {}]
 
 NoSnap == [ok |-> FALSE, keys |-> [k \in Key |-> None], dedup |-> {}, epoch |-> 0]
 
@@ -56,6 +69,7 @@ Init ==
     /\ acked = [k \in Key |-> None]
     /\ applied = [id \in Req |-> 0]
     /\ epoch0 = 1 /\ gEpoch = 1 /\ g2Epoch = 1 /\ stale = FALSE
+    /\ arch = NoArch
 
 \* The client issues a write of `v` to `k` under a new id once its previous one was answered
 \* (writes are sequential, so the last acknowledged value is the one every range must serve).
@@ -174,15 +188,42 @@ EpochG2 ==
     /\ UNCHANGED <<pending, done, gc, out, gKeys, gDedup, snap, g2Keys, g2Dedup, fresh, reqs,
                    issued, acked, applied, epoch0, gEpoch, stale>>
 
+\* The cold tier's own steps: Freeze raises a range's cut, Release notes a key it owns as
+\* released. G' has neither until it exists, and G owns no key under P once SetRangeBounds applied.
+FreezeG ==
+    /\ arch.gCut < MaxCut
+    /\ arch' = [arch EXCEPT !.gCut = @ + 1]
+FreezeG2 ==
+    /\ done /\ arch.g2Cut < MaxCut
+    /\ arch' = [arch EXCEPT !.g2Cut = @ + 1]
+ReleaseG(k) ==
+    /\ ~(k \in Under /\ out) /\ k \notin arch.gReleased
+    /\ arch' = [arch EXCEPT !.gReleased = @ \cup {k}, !.ever = @ \cup {k}]
+ReleaseG2(k) ==
+    /\ done /\ k \in Under /\ k \notin arch.g2Released
+    /\ arch' = [arch EXCEPT !.g2Released = @ \cup {k}, !.ever = @ \cup {k}]
+
+\* SetRangeBounds moves the cut and the released keys under P to the snapshot at its index;
+\* CompleteSplit starts G' with them.
+ArchSplit ==
+    arch' = [arch EXCEPT !.snapCut = arch.gCut, !.snapReleased = arch.gReleased \cap Under,
+                         !.gReleased = arch.gReleased \ Under]
+ArchComplete == arch' = [arch EXCEPT !.g2Cut = arch.snapCut, !.g2Released = arch.snapReleased]
+
 \* A write whose range's epoch differs from Group 0's is refused (PartitionMoving) and retried:
 \* only matching epochs apply, which the guards below encode.
 Next ==
-    \/ \E id \in Req, k \in Key, v \in Val : Issue(id, k, v)
-    \/ \E id \in DOMAIN reqs, lost \in BOOLEAN :
-          \/ (gEpoch = epoch0 /\ ToG(id, lost))
-          \/ (g2Epoch = epoch0 /\ ToG2(id, lost))
-    \/ SplitIntent \/ GcStart \/ GcFinish \/ SetBounds \/ Complete \/ Refresh
-    \/ ChangeReplicas \/ EpochG \/ EpochG2
+    \/ /\ \/ \E id \in Req, k \in Key, v \in Val : Issue(id, k, v)
+          \/ \E id \in DOMAIN reqs, lost \in BOOLEAN :
+                \/ (gEpoch = epoch0 /\ ToG(id, lost))
+                \/ (g2Epoch = epoch0 /\ ToG2(id, lost))
+          \/ SplitIntent \/ GcStart \/ GcFinish \/ Refresh
+          \/ ChangeReplicas \/ EpochG \/ EpochG2
+       /\ UNCHANGED arch
+    \/ SetBounds /\ ArchSplit
+    \/ Complete /\ ArchComplete
+    \/ /\ \/ FreezeG \/ FreezeG2 \/ \E k \in Key : ReleaseG(k) \/ ReleaseG2(k)
+       /\ UNCHANGED oldvars
 
 Spec == Init /\ [][Next]_vars
 
@@ -204,4 +245,16 @@ AtMostOnce == \A id \in Req : applied[id] <= 1
 SplitAndGcExclusive == ~(gc /\ pending)
 
 NoStaleWrite == ~stale
+
+\* Every key ever released is released in exactly one range (in the snapshot while it is in
+\* flight), and only by the range that owns it.
+ReleasedOnce ==
+    /\ arch.ever = arch.gReleased \cup arch.g2Released
+                   \cup (IF out /\ ~done THEN arch.snapReleased ELSE {})
+    /\ arch.gReleased \cap arch.g2Released = {}
+    /\ out => arch.gReleased \cap Under = {}
+    /\ arch.g2Released \subseteq Under
+
+\* G' starts with G's cut at the index of SetRangeBounds, and a cut never goes down.
+CutKept == done => arch.g2Cut >= arch.snapCut
 =============================================================================

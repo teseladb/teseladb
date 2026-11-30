@@ -440,6 +440,28 @@ impl Lsm {
         (all, self.version.memtables[0].bytes())
     }
 
+    /// The column pieces of 025 FR-058 that the flushes and compactions started from now on
+    /// write. The node turns a piece on once every node of the cluster reads it (FR-056) and
+    /// its measure let it in (FR-059). Before lowering its version it turns them all off and
+    /// compacts until [`Lsm::files_with_column_pieces`] is zero: the files written since read
+    /// as before the pieces.
+    pub fn set_column_pieces(&mut self, pieces: teseladb_keys::columns::Pieces) {
+        self.cfg.column_pieces = pieces;
+    }
+
+    /// The column pieces the flushes and compactions write now.
+    #[must_use]
+    pub fn column_pieces(&self) -> teseladb_keys::columns::Pieces {
+        self.cfg.column_pieces
+    }
+
+    /// The data files of the current version whose column blocks use a piece of 025 FR-058,
+    /// which a node from before the pieces does not read.
+    #[must_use]
+    pub fn files_with_column_pieces(&self) -> usize {
+        self.version.files().filter(|t| !t.column_pieces.is_none()).count()
+    }
+
     /// Freezes the active memtable now (before a shutdown, an export or a test).
     pub fn flush(&mut self) {
         if self.freeze() {

@@ -3,10 +3,6 @@
 //! names them through these constants, and test data through [`expand`].
 #![forbid(unsafe_code)]
 
-/// The SQL function that casts a value to the column type its second argument names, as statements and the test
-/// files of the SQL write it (025 FR-005).
-pub const SQL_FUNCTION_CAST_BY_TYPE_NAME: &str = "arrow_cast";
-
 /// The name a router presents itself by: process name, presentation mode and `config` collection.
 pub const ROUTER: &str = "mongos";
 
@@ -227,6 +223,18 @@ pub const ADVICE_CORRUPT_NAMESPACE: &str = "A corrupt namespace has been detecte
 /// The middle part of the text whose hex MD5 digest SCRAM-SHA-1 derives from: `user:<this>:password`.
 pub const SCRAM_SHA1_DIGEST_MIDDLE: &str = "mongo";
 
+/// The name of the protocol the BI port speaks (025 contracts/bi-wire.md): the tools read it at the start of what
+/// `version()` answers.
+pub const SQL_WIRE_PROTOCOL: &str = "PostgreSQL";
+
+/// The database the tools of the BI protocol (025 FR-069) connect to when the user names none: the node takes it as
+/// no default database (`contracts/bi-wire.md`).
+pub const SQL_WIRE_DEFAULT_DATABASE: &str = "postgres";
+
+/// The SQL function that casts a value to the column type its second argument names (`'Int64'`), as statements and
+/// the test files of the SQL write it (025 FR-005). Its function in the code is `cast_by_type_name`.
+pub const SQL_FN_CAST_BY_TYPE_NAME: &str = "arrow_cast";
+
 /// Every constant with its name, for [`expand`].
 pub const ALL: &[(&str, &str)] = &[
     ("ROUTER", ROUTER),
@@ -298,6 +306,9 @@ pub const ALL: &[(&str, &str)] = &[
     ("DOC_FCV_RELEASE_NOTES", DOC_FCV_RELEASE_NOTES),
     ("ADVICE_CORRUPT_NAMESPACE", ADVICE_CORRUPT_NAMESPACE),
     ("SCRAM_SHA1_DIGEST_MIDDLE", SCRAM_SHA1_DIGEST_MIDDLE),
+    ("SQL_WIRE_PROTOCOL", SQL_WIRE_PROTOCOL),
+    ("SQL_WIRE_DEFAULT_DATABASE", SQL_WIRE_DEFAULT_DATABASE),
+    ("SQL_FN_CAST_BY_TYPE_NAME", SQL_FN_CAST_BY_TYPE_NAME),
 ];
 
 /// A mark `${name:X}` whose `X` is not a constant of this crate.

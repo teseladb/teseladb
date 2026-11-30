@@ -1,0 +1,21 @@
+TeselaDB SQL execution
+
+This crate contains software derived from Apache DataFusion
+(https://github.com/apache/datafusion), version 56.0.0, commit
+7e7ae72a820e2bf87da1205b96639fba334ed2f7, licensed under the Apache License, Version 2.0 (see
+LICENSE-APACHE).
+
+Apache DataFusion
+Copyright 2019-2026 The Apache Software Foundation
+
+This product includes software developed at
+The Apache Software Foundation (http://www.apache.org/).
+
+The derived files have been modified: the physical expressions of the original are a module of
+this crate, shared within one thread and counted without an atomic counter; the operators keep
+the algorithms of the original (grouping by hash with partial and final halves, sorting in runs
+merged by a tree of losers, the heap of the top-k, the build and probe of the hash join, the
+frames of the window functions) and are rewritten as state machines that take a budget of work
+and ask their driver for input and for disk operations, with no asynchronous code and no
+threads; identifiers, messages and comments that named other products were renamed or
+rewritten.

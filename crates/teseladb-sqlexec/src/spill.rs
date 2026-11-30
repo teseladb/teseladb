@@ -1,0 +1,300 @@
+//! The spill of an operator to the node's temporary store (025 FR-035), as requests to its driver.
+//!
+//! A batch is written in the row format of `teseladb-columns`, each row as its length and its bytes, and the stream
+//! of rows is cut into chunks of at most [`SPILL_CHUNK_BYTES`], whatever the rows: a row larger than a chunk spans
+//! several. The operator asks its driver to append each chunk with [`IoRequest::SpillWrite`] and reads them back one
+//! by one with [`IoRequest::SpillRead`]; no step writes or reads more than one chunk.
+
+use std::collections::VecDeque;
+
+use teseladb_columns::array::ArrayRef;
+use teseladb_columns::datatypes::SchemaRef;
+use teseladb_columns::record_batch::RecordBatch;
+use teseladb_columns::row::{RowConverter, SortField};
+use teseladb_sqlplan::common::{Result, SqlError};
+
+use crate::error;
+use crate::operator::{IoRequest, IoResult, SPILL_CHUNK_BYTES, SpillFile};
+
+/// Turns batches of one schema into chunks of the temporary store and back.
+#[derive(Debug)]
+pub struct SpillCodec {
+    schema: SchemaRef,
+    converter: RowConverter,
+}
+
+impl SpillCodec {
+    /// A codec of batches with `schema`.
+    pub fn try_new(schema: SchemaRef) -> Result<Self> {
+        let fields =
+            schema.fields().iter().map(|field| SortField::new(field.data_type().clone())).collect();
+        Ok(Self { schema, converter: RowConverter::new(fields)? })
+    }
+
+    /// The schema of the batches.
+    pub fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    /// Appends the rows of `batch` to `out`, each as its length in four bytes and its bytes.
+    pub fn encode_into(&self, batch: &RecordBatch, out: &mut Vec<u8>) -> Result<()> {
+        if batch.num_rows() == 0 {
+            return Ok(());
+        }
+        let rows = self.converter.convert_columns(batch.columns())?;
+        for row in rows.iter() {
+            let data = row.data();
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(data);
+        }
+        Ok(())
+    }
+
+    /// The batch of `rows`, each the bytes of one row.
+    fn decode_rows(&self, rows: &[&[u8]]) -> Result<RecordBatch> {
+        let parser = self.converter.parser();
+        let columns: Vec<ArrayRef> =
+            self.converter.convert_rows(rows.iter().map(|bytes| parser.parse(bytes)))?;
+        Ok(RecordBatch::try_new(self.schema.clone(), columns)?)
+    }
+}
+
+/// Bytes waiting to be written, cut into chunks of at most [`SPILL_CHUNK_BYTES`].
+#[derive(Debug, Default)]
+pub struct SpillWriter {
+    chunks: VecDeque<(SpillFile, Vec<u8>)>,
+    written: Vec<(SpillFile, u32)>,
+    waiting: bool,
+    bytes: u64,
+}
+
+impl SpillWriter {
+    /// Queues `bytes` to append to `file`, in chunks.
+    pub fn queue(&mut self, file: SpillFile, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.bytes += bytes.len() as u64;
+        if bytes.len() <= SPILL_CHUNK_BYTES {
+            self.chunks.push_back((file, bytes));
+            return;
+        }
+        for piece in bytes.chunks(SPILL_CHUNK_BYTES) {
+            self.chunks.push_back((file, piece.to_vec()));
+        }
+    }
+
+    /// Whether chunks wait to be written, or a write waits for its result.
+    pub fn is_busy(&self) -> bool {
+        self.waiting || !self.chunks.is_empty()
+    }
+
+    /// The bytes queued so far.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// The chunks written to `file`.
+    pub fn chunks_of(&self, file: SpillFile) -> u32 {
+        self.written.iter().find(|(written, _)| *written == file).map_or(0, |(_, count)| *count)
+    }
+
+    /// Takes the result of the last write, if one was waiting, and gives the next request, if a chunk waits.
+    pub fn advance(&mut self, result: Option<IoResult>) -> Result<Option<IoRequest>> {
+        if self.waiting {
+            match result {
+                Some(IoResult::Written { file, .. }) => {
+                    self.waiting = false;
+                    match self.written.iter_mut().find(|(written, _)| *written == file) {
+                        Some((_, count)) => *count += 1,
+                        None => self.written.push((file, 1)),
+                    }
+                }
+                Some(other) => return Err(io_failure(other)),
+                None => return Err(SqlError::Internal("a spill write gave no result".into())),
+            }
+        }
+        Ok(self.chunks.pop_front().map(|(file, chunk)| {
+            self.waiting = true;
+            IoRequest::SpillWrite { file, chunk }
+        }))
+    }
+}
+
+/// The error a failed disk operation ends the statement with.
+pub fn io_failure(result: IoResult) -> SqlError {
+    match result {
+        IoResult::Failed { code, message } if code == error::OUT_OF_DISK_SPACE => {
+            error::out_of_disk_space(message)
+        }
+        IoResult::Failed { message, .. } => error::internal(message),
+        other => SqlError::Internal(format!("a disk operation gave {other:?}")),
+    }
+}
+
+/// Reads a file of the temporary store back as batches, one chunk per request.
+#[derive(Debug)]
+pub struct SpillReader {
+    file: SpillFile,
+    chunks: u32,
+    next: u32,
+    waiting: bool,
+    carry: Vec<u8>,
+    deleted: bool,
+}
+
+/// What a reader needs or gives.
+#[derive(Debug)]
+pub enum ReadStep {
+    /// The driver must execute this request.
+    Io(IoRequest),
+    /// The rows of the chunk just read, if it completed any.
+    Batch(Option<RecordBatch>),
+    /// The file was read and removed.
+    Done,
+}
+
+impl SpillReader {
+    /// A reader of the `chunks` chunks of `file`.
+    pub fn new(file: SpillFile, chunks: u32) -> Self {
+        Self { file, chunks, next: 0, waiting: false, carry: Vec::new(), deleted: false }
+    }
+
+    /// Takes the result of the last request and gives what comes next.
+    pub fn advance(&mut self, codec: &SpillCodec, result: Option<IoResult>) -> Result<ReadStep> {
+        if self.waiting {
+            self.waiting = false;
+            match result {
+                Some(IoResult::Bytes(bytes)) => {
+                    self.next += 1;
+                    return Ok(ReadStep::Batch(self.decode(codec, &bytes)?));
+                }
+                Some(IoResult::Deleted) => {
+                    self.deleted = true;
+                    return Ok(ReadStep::Done);
+                }
+                Some(other) => return Err(io_failure(other)),
+                None => return Err(SqlError::Internal("a spill read gave no result".into())),
+            }
+        }
+        if self.deleted {
+            return Ok(ReadStep::Done);
+        }
+        self.waiting = true;
+        if self.next < self.chunks {
+            return Ok(ReadStep::Io(IoRequest::SpillRead { file: self.file, chunk: self.next }));
+        }
+        if !self.carry.is_empty() {
+            return Err(error::internal("a spill file ends in the middle of a row"));
+        }
+        Ok(ReadStep::Io(IoRequest::SpillDelete { file: self.file }))
+    }
+
+    fn decode(&mut self, codec: &SpillCodec, bytes: &[u8]) -> Result<Option<RecordBatch>> {
+        self.carry.extend_from_slice(bytes);
+        let mut rows = Vec::new();
+        let mut at = 0;
+        while self.carry.len() - at >= 4 {
+            let len = u32::from_le_bytes([
+                self.carry[at],
+                self.carry[at + 1],
+                self.carry[at + 2],
+                self.carry[at + 3],
+            ]) as usize;
+            if self.carry.len() - at - 4 < len {
+                break;
+            }
+            rows.push(at + 4..at + 4 + len);
+            at += 4 + len;
+        }
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let slices: Vec<&[u8]> = rows.iter().map(|range| &self.carry[range.clone()]).collect();
+        let batch = codec.decode_rows(&slices)?;
+        self.carry.drain(..at);
+        Ok(Some(batch))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use teseladb_columns::array::{Int64Array, StringArray};
+    use teseladb_columns::datatypes::{DataType, Field, Schema};
+
+    use super::*;
+    use crate::driver::MemorySpillStore;
+
+    fn batch(rows: i64, text: &str) -> RecordBatch {
+        let schema = Rc::new(Schema::new(vec![
+            Field::new("n", DataType::Int64, true),
+            Field::new("s", DataType::Utf8, true),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Rc::new(Int64Array::from_iter((0..rows).map(|n| (n % 5 != 0).then_some(n)))),
+                Rc::new(StringArray::from_iter_values((0..rows).map(|n| format!("{text}{n}")))),
+            ],
+        )
+        .expect("a batch")
+    }
+
+    fn round_trip(original: &RecordBatch) -> (Vec<RecordBatch>, MemorySpillStore) {
+        let codec = SpillCodec::try_new(original.schema()).expect("a codec");
+        let mut bytes = Vec::new();
+        codec.encode_into(original, &mut bytes).expect("encodes");
+        let mut writer = SpillWriter::default();
+        writer.queue(SpillFile(3), bytes);
+        let mut store = MemorySpillStore::default();
+        let mut result = None;
+        while let Some(request) = writer.advance(result.take()).expect("writes") {
+            result = Some(store.execute(request));
+        }
+        let mut reader = SpillReader::new(SpillFile(3), writer.chunks_of(SpillFile(3)));
+        let mut out = Vec::new();
+        let mut result = None;
+        loop {
+            match reader.advance(&codec, result.take()).expect("reads") {
+                ReadStep::Io(request) => result = Some(store.execute(request)),
+                ReadStep::Batch(batch) => out.extend(batch),
+                ReadStep::Done => break,
+            }
+        }
+        (out, store)
+    }
+
+    #[test]
+    fn batches_come_back_from_the_store_as_they_went() {
+        let original = batch(10_000, "row ");
+        let (out, store) = round_trip(&original);
+        let schema = original.schema();
+        let back = teseladb_columns::compute::concat_batches(&schema, &out).expect("concat");
+        assert_eq!(back, original);
+        assert_eq!(store.open_files(), 0, "the file is removed once read");
+    }
+
+    #[test]
+    fn no_chunk_is_larger_than_a_mebibyte_even_with_rows_larger_than_one() {
+        let long = "y".repeat(3 << 20);
+        let original = batch(3, &long);
+        let (out, store) = round_trip(&original);
+        assert!(store.largest_chunk <= SPILL_CHUNK_BYTES, "{}", store.largest_chunk);
+        let back =
+            teseladb_columns::compute::concat_batches(&original.schema(), &out).expect("concat");
+        assert_eq!(back, original);
+    }
+
+    #[test]
+    fn a_full_disk_ends_with_out_of_disk_space() {
+        let mut writer = SpillWriter::default();
+        writer.queue(SpillFile(0), vec![1; 100]);
+        let mut store = MemorySpillStore::default();
+        store.disk_bytes = Some(10);
+        let request = writer.advance(None).expect("a request").expect("a write");
+        let error = writer.advance(Some(store.execute(request))).expect_err("the disk is full");
+        assert_eq!(error::code_of(&error), Some(error::OUT_OF_DISK_SPACE));
+    }
+}

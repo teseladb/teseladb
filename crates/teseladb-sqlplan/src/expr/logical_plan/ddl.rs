@@ -865,9 +865,6 @@ impl DropCatalogBuilder {
 /// Arguments passed to the `CREATE FUNCTION` statement
 ///
 /// These statements are turned into executable functions using [`FunctionFactory`]
-///
-/// # Notes
-///
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct CreateFunction {
     /// Whether a function that already has the name is replaced.

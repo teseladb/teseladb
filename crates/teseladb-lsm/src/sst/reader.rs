@@ -56,6 +56,8 @@ pub struct Table {
     pub(crate) zones: Option<ZoneMap>,
     /// Its column blocks by data block (010 FR-033), when it has any.
     pub(crate) columns: Option<Box<[Option<ColumnEntry>]>>,
+    /// The pieces of 025 FR-058 its column blocks use.
+    pub(crate) column_pieces: teseladb_keys::columns::Pieces,
 }
 
 /// The slots of the cache and of the reads that stand for column blocks: data block `i`'s column
@@ -209,18 +211,21 @@ impl Table {
                 Some(ZoneMap::decode(&block(Handle { offset, len })?, last_keys.len())?)
             }
         };
-        let columns = match props.columns {
-            None => None,
+        let (columns, column_pieces) = match props.columns {
+            None => (None, teseladb_keys::columns::Pieces::NONE),
             Some((offset, len)) => {
                 let first = bounds.last().copied().ok_or(Bad)?;
                 let dir = block(Handle { offset, len })?;
-                Some(decode_directory(&dir, last_keys.len(), (first, meta_start))?)
+                let (columns, pieces) =
+                    decode_directory(&dir, last_keys.len(), (first, meta_start))?;
+                (Some(columns), pieces)
             }
         };
         Ok(Table {
             short_keys: footer.short_keys,
             zones,
             columns,
+            column_pieces,
             number,
             size,
             props,

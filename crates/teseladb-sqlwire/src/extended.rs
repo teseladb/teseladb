@@ -1,0 +1,254 @@
+//! The extended query of the BI protocol (025 FR-069, `contracts/bi-wire.md`, "Consultas"): prepared statements and
+//! portals of the connection. `Execute` with a limit of rows suspends its portal and the next `Execute` goes on.
+//! After an error the node drops every message until `Sync`, which answers `ReadyForQuery`.
+
+use crate::connection::{Connection, Portal, PortalState, Statement};
+use crate::engine::{Engine, Outcome};
+use crate::errors::{SqlError, sqlstate};
+use crate::messages::{Backend, Frontend, Target};
+use crate::simple::{Kind, answer_itself, classify, is_blank, row_description, split};
+use crate::types::{self, oid};
+
+impl Connection {
+    /// Takes one message of the extended query.
+    pub(crate) fn extended(&mut self, message: Frontend, engine: &mut dyn Engine) {
+        if let Frontend::Sync = message {
+            self.skipping = false;
+            // The unnamed portal lives until the end of its query.
+            self.portals.remove("");
+            let tx = self.tx;
+            self.send(&Backend::ReadyForQuery(tx));
+            return;
+        }
+        if self.skipping {
+            return;
+        }
+        let done = match message {
+            Frontend::Parse { name, query, param_types } => {
+                self.parse(name, query, param_types, engine)
+            }
+            Frontend::Bind { portal, statement, param_formats, params, result_formats } => {
+                self.bind(portal, &statement, &param_formats, &params, result_formats, engine)
+            }
+            Frontend::Describe { target, name } => self.describe(target, &name),
+            Frontend::Execute { portal, max_rows } => self.execute(&portal, max_rows, engine),
+            Frontend::Close { target, name } => {
+                match target {
+                    Target::Statement => self.statements.remove(&name).map(drop),
+                    Target::Portal => self.portals.remove(&name).map(drop),
+                };
+                self.send(&Backend::CloseComplete);
+                Ok(())
+            }
+            // The output is written as the messages run: there is nothing held back to flush.
+            Frontend::Flush => Ok(()),
+            Frontend::CopyData(_)
+            | Frontend::CopyDone
+            | Frontend::CopyFail(_)
+            | Frontend::FunctionCall(_) => Err(SqlError::error(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "copies and function calls are not supported",
+            )),
+            Frontend::Query(_) | Frontend::Sync | Frontend::Terminate | Frontend::Password(_) => {
+                Ok(())
+            }
+        };
+        if let Err(e) = done {
+            self.send(&e.response());
+            self.skipping = true;
+        }
+    }
+
+    fn parse(
+        &mut self,
+        name: String,
+        query: String,
+        param_types: Vec<u32>,
+        engine: &mut dyn Engine,
+    ) -> Result<(), SqlError> {
+        let statements: Vec<&str> = split(&query).into_iter().filter(|s| !is_blank(s)).collect();
+        if statements.len() > 1 {
+            return Err(SqlError::error(
+                sqlstate::SYNTAX_ERROR,
+                "cannot insert multiple commands into a prepared statement",
+            ));
+        }
+        if !name.is_empty() && self.statements.contains_key(&name) {
+            return Err(SqlError::error(
+                sqlstate::INVALID_STATEMENT_NAME,
+                format!("prepared statement \"{name}\" already exists"),
+            ));
+        }
+        let (param_types, columns) = match classify(&query) {
+            Kind::Run => {
+                let session = self.session.as_ref().expect("a ready connection has its session");
+                let description = engine.describe(session, &query, &param_types)?;
+                (description.param_types, description.columns)
+            }
+            Kind::Refused(what) => return Err(crate::simple::refused(&what)),
+            _ => (param_types, None),
+        };
+        self.statements.insert(name, Statement { sql: query, param_types, columns });
+        self.send(&Backend::ParseComplete);
+        Ok(())
+    }
+
+    fn bind(
+        &mut self,
+        portal: String,
+        statement: &str,
+        param_formats: &[i16],
+        params: &[Option<Vec<u8>>],
+        result_formats: Vec<i16>,
+        engine: &mut dyn Engine,
+    ) -> Result<(), SqlError> {
+        let ctx = self.context(engine);
+        let stmt = self.statements.get(statement).ok_or_else(|| {
+            SqlError::error(
+                sqlstate::INVALID_STATEMENT_NAME,
+                format!("prepared statement \"{statement}\" does not exist"),
+            )
+        })?;
+        if params.len() != stmt.param_types.len() {
+            return Err(SqlError::error(
+                sqlstate::PROTOCOL_VIOLATION,
+                format!(
+                    "bind message supplies {} parameters, but prepared statement \"{statement}\" requires {}",
+                    params.len(),
+                    stmt.param_types.len()
+                ),
+            ));
+        }
+        if param_formats.len() > 1 && param_formats.len() != params.len() {
+            return Err(SqlError::error(
+                sqlstate::PROTOCOL_VIOLATION,
+                "the formats of the parameters do not match them",
+            ));
+        }
+        let values = params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let ty = stmt.param_types.get(i).copied().unwrap_or(oid::UNSPECIFIED);
+                types::parse_param(
+                    p.as_deref(),
+                    ty,
+                    crate::connection::format_of(param_formats, i),
+                    ctx,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let bound = Portal {
+            sql: stmt.sql.clone(),
+            columns: stmt.columns.clone(),
+            formats: result_formats,
+            state: PortalState::Bound(values),
+        };
+        self.portals.insert(portal, bound);
+        self.send(&Backend::BindComplete);
+        Ok(())
+    }
+
+    fn describe(&mut self, target: Target, name: &str) -> Result<(), SqlError> {
+        match target {
+            Target::Statement => {
+                let stmt = self.statements.get(name).ok_or_else(|| {
+                    SqlError::error(
+                        sqlstate::INVALID_STATEMENT_NAME,
+                        format!("prepared statement \"{name}\" does not exist"),
+                    )
+                })?;
+                let params = Backend::ParameterDescription(stmt.param_types.clone());
+                let rows =
+                    stmt.columns.as_ref().map_or(Backend::NoData, |c| row_description(c, &[]));
+                self.send(&params);
+                self.send(&rows);
+            }
+            Target::Portal => {
+                let portal = self.portals.get(name).ok_or_else(|| {
+                    SqlError::error(
+                        sqlstate::INVALID_CURSOR_NAME,
+                        format!("portal \"{name}\" does not exist"),
+                    )
+                })?;
+                let rows = portal
+                    .columns
+                    .as_ref()
+                    .map_or(Backend::NoData, |c| row_description(c, &portal.formats));
+                self.send(&rows);
+            }
+        }
+        Ok(())
+    }
+
+    fn execute(
+        &mut self,
+        name: &str,
+        max_rows: i32,
+        engine: &mut dyn Engine,
+    ) -> Result<(), SqlError> {
+        let mut portal = self.portals.remove(name).ok_or_else(|| {
+            SqlError::error(
+                sqlstate::INVALID_CURSOR_NAME,
+                format!("portal \"{name}\" does not exist"),
+            )
+        })?;
+        let result = self.execute_portal(&mut portal, max_rows, engine);
+        // A portal that failed is gone; one that ran keeps its place for the next `Execute` or its `Close`.
+        if result.is_ok() {
+            self.portals.insert(name.to_owned(), portal);
+        }
+        result
+    }
+
+    fn execute_portal(
+        &mut self,
+        portal: &mut Portal,
+        max_rows: i32,
+        engine: &mut dyn Engine,
+    ) -> Result<(), SqlError> {
+        if matches!(portal.state, PortalState::Bound(_)) {
+            let PortalState::Bound(values) =
+                std::mem::replace(&mut portal.state, PortalState::Done)
+            else {
+                unreachable!("the state was just matched as bound");
+            };
+            let kind = classify(&portal.sql);
+            if kind == Kind::Empty {
+                self.send(&Backend::EmptyQueryResponse);
+                return Ok(());
+            }
+            if let Some(tag) = answer_itself(self, &kind, engine)? {
+                self.send(&Backend::CommandComplete(tag));
+                return Ok(());
+            }
+            match self.run(&portal.sql, &values, engine)? {
+                Outcome::Command(tag) => {
+                    self.send(&Backend::CommandComplete(tag));
+                    return Ok(());
+                }
+                Outcome::Rows { columns, rows } => {
+                    portal.columns = Some(columns);
+                    portal.state = PortalState::Running(rows, 0);
+                }
+            }
+        }
+        let PortalState::Running(mut rows, mut sent) =
+            std::mem::replace(&mut portal.state, PortalState::Done)
+        else {
+            // A portal that already ended completes again with no rows.
+            self.send(&Backend::CommandComplete("SELECT 0".to_owned()));
+            return Ok(());
+        };
+        let columns = portal.columns.clone().unwrap_or_default();
+        let ctx = self.context(engine);
+        let limit = u64::try_from(max_rows.max(0)).unwrap_or(0);
+        if self.send_rows(rows.as_mut(), &columns, &portal.formats, limit, &mut sent, ctx)? {
+            self.send(&Backend::CommandComplete(format!("SELECT {sent}")));
+        } else {
+            portal.state = PortalState::Running(rows, sent);
+            self.send(&Backend::PortalSuspended);
+        }
+        Ok(())
+    }
+}

@@ -38,7 +38,7 @@ pub struct ArrowCastFunc {
 impl ArrowCastFunc {
     fn doc(&self) -> Option<&teseladb_sqlplan::doc::Documentation> {
         crate::doc::documentation!(|| {
-            teseladb_sqlplan::doc::Documentation::builder(crate::doc::section("Other Functions"), "Casts a value to a specific Arrow data type.".to_string(), format!("{}(expression, datatype)", teseladb_names::SQL_FUNCTION_CAST_BY_TYPE_NAME))
+            teseladb_sqlplan::doc::Documentation::builder(crate::doc::section("Other Functions"), "Casts a value to a specific Arrow data type.".to_string(), format!("{}(expression, datatype)", teseladb_names::SQL_FN_CAST_BY_TYPE_NAME))
                 .with_sql_example(r#"```sql
 > select
   cast_by_type_name(-5,    'Int8') as a,
@@ -60,7 +60,7 @@ impl ArrowCastFunc {
 +---------------------------+---------------------+
 | 2023-01-02T12:53:02+08:00 | 2023-01-02T12:53:02 |
 +---------------------------+---------------------+
-```"#.replace("cast_by_type_name(", &format!("{}(", teseladb_names::SQL_FUNCTION_CAST_BY_TYPE_NAME)))
+```"#.replace("cast_by_type_name(", &format!("{}(", teseladb_names::SQL_FN_CAST_BY_TYPE_NAME)))
                 .with_argument("expression", "Expression to cast. The expression can be a constant, column, or function, and any combination of operators.")
                 .with_argument("datatype", "[Arrow data type](https://docs.rs/arrow/latest/arrow/datatypes/enum.DataType.html) name to cast to, as a string. The format is the same as that returned by [`arrow_typeof`]")
                 .build()
@@ -91,7 +91,7 @@ impl ArrowCastFunc {
 
 impl ScalarUDFImpl for ArrowCastFunc {
     fn name(&self) -> &str {
-        teseladb_names::SQL_FUNCTION_CAST_BY_TYPE_NAME
+        teseladb_names::SQL_FN_CAST_BY_TYPE_NAME
     }
 
     fn signature(&self) -> &Signature {
@@ -125,7 +125,7 @@ impl ScalarUDFImpl for ArrowCastFunc {
     fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         internal_err!(
             "{} should have been simplified to cast",
-            teseladb_names::SQL_FUNCTION_CAST_BY_TYPE_NAME
+            teseladb_names::SQL_FN_CAST_BY_TYPE_NAME
         )
     }
 
