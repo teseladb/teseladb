@@ -184,6 +184,17 @@ fn the_result_carries_the_bson_type_of_each_column() {
 }
 
 #[test]
+fn the_text_of_a_statement_is_parsed_once() {
+    let mut m = with_orders();
+    let before = teseladb_wire::commands::sql::statements_parsed();
+    ok(
+        &mut m,
+        r#"{"sql":"SELECT o.n FROM orders o JOIN shop.orders p ON o._id = p._id WHERE o.n > 2"}"#,
+    );
+    assert_eq!(teseladb_wire::commands::sql::statements_parsed() - before, 1);
+}
+
+#[test]
 fn set_answers_an_empty_cursor_and_show_reads_the_variable() {
     let mut m = with_orders();
     let r = ok(&mut m, r#"{"sql":"SET TIME ZONE 'Europe/Madrid'"}"#);

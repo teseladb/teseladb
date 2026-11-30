@@ -96,8 +96,8 @@ pub enum TableData {
 
 /// A statement and everything it reads, owned, so that the node may run it in another thread of its shard.
 pub struct SqlJob {
-    /// The text.
-    pub text: String,
+    /// The statement, as the command parsed and analysed it: its text is parsed once.
+    pub statement: Analysed,
     /// The database of the names without one.
     pub database: String,
     /// The logical session whose variables `SET` and `SHOW` change and read, by its `lsid`.
@@ -121,7 +121,7 @@ pub struct SqlJob {
 impl std::fmt::Debug for SqlJob {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SqlJob")
-            .field("text", &self.text)
+            .field("statement", &self.statement.statement().to_string())
             .field("database", &self.database)
             .field("tables", &self.tables)
             .field("params", &self.params)
@@ -214,6 +214,24 @@ impl Runner for PlainRunner {
 thread_local! {
     /// The sessions of the SQL of this shard (one per shard, FR-007), by the `lsid` of their commands.
     static SESSIONS: RefCell<Sessions> = RefCell::new(Sessions::default());
+    /// The texts of statements this thread parsed.
+    static PARSED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The texts of statements the command parsed in this thread: each text once, its tables, its privileges and its plan
+/// all taken from that one analysis.
+pub fn statements_parsed() -> u64 {
+    PARSED.get()
+}
+
+/// The one statement of `text`, parsed and analysed.
+fn parse_one(text: &str) -> Result<Analysed, CommandError> {
+    PARSED.set(PARSED.get() + 1);
+    let mut statements = Analysed::parse_all(text).map_err(|e| command_error(&e))?;
+    match (statements.pop(), statements.is_empty()) {
+        (Some(statement), true) => Ok(statement),
+        _ => Err(CommandError::new(BAD_VALUE, "the sql command runs one statement")),
+    }
 }
 
 /// The command.
@@ -246,10 +264,7 @@ pub fn sql<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Comman
         ));
     }
     let concern = args::read_concern(ctx.cmd, SQL)?;
-    let statements = Analysed::parse_all(&text).map_err(|e| command_error(&e))?;
-    let [statement] = statements.as_slice() else {
-        return Err(CommandError::new(BAD_VALUE, "the sql command runs one statement"));
-    };
+    let statement = parse_one(&text)?;
     let names = statement.tables(ctx.db).map_err(|e| command_error(&e))?;
     let privileges = ctx.backend.privileges();
     if privileges.is_some() && ctx.backend.authenticated_user().is_none() {
@@ -286,7 +301,7 @@ pub fn sql<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Comman
         Some(_) => return Err(CommandError::new(TYPE_MISMATCH, "parameters must be an array")),
     };
     let job = SqlJob {
-        text,
+        statement,
         database: ctx.db.to_owned(),
         session,
         parameters,
@@ -417,10 +432,7 @@ fn reply<B: Backend + ?Sized>(
 ///
 /// The statement's error with its code.
 pub fn run_job(job: SqlJob, runner: &mut dyn Runner) -> Result<SqlAnswer, CommandError> {
-    let statements = Analysed::parse_all(&job.text).map_err(|e| command_error(&e))?;
-    let [statement] = statements.as_slice() else {
-        return Err(CommandError::new(BAD_VALUE, "the sql command runs one statement"));
-    };
+    let statement = &job.statement;
     let mut catalog = StatementCatalog::new(job.database.clone());
     let mut tables = BTreeMap::new();
     for table in job.tables {
