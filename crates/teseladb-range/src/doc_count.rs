@@ -226,10 +226,15 @@ impl Counts {
     }
 
     /// [`Counts::encode_for`] with `intents` in place of [`Counts::intents`]: what a range writes,
-    /// whose own count of the intents changes without its counts being written again.
+    /// whose own count of the intents changes without its counts being written again. The faulty
+    /// variant `counts_short_layout_drops_intents` writes the short layout also while intents are
+    /// unresolved: the key then says none; the simulator's `doc_counts` check catches it.
     pub fn encode_counted(&self, newer: bool, intents: u64) -> Vec<u8> {
         match (newer, intents) {
             (true, 0) => self.encode_layout(None, NO_INTENTS),
+            (true, _) if cfg!(teseladb_bug = "counts_short_layout_drops_intents") => {
+                self.encode_layout(None, NO_INTENTS)
+            }
             (true, n) => self.encode_layout(Some(n), 0),
             (false, _) => self.encode_layout(None, 0),
         }
@@ -479,6 +484,18 @@ mod tests {
         // More resolved than were put: the exact counts were wrong, a recount sets them again.
         c.change_intents(-1, 9);
         assert_eq!((c.intents, c.dirty_at), (0, 9));
+    }
+
+    #[test]
+    fn the_key_a_range_writes_carries_its_unresolved_intents_and_the_short_layout_only_without_them()
+     {
+        let c = Counts { docs: [((1, 7), 3)].into_iter().collect(), ..Counts::default() };
+        let pending = Counts::decode(&c.encode_counted(true, 2)).expect("counts");
+        assert_eq!((pending.exact(), pending.intents), (true, 2));
+        let none = c.encode_counted(true, 0);
+        assert_eq!(none.len() + 8, c.encode_counted(true, 2).len(), "8 bytes shorter");
+        let none = Counts::decode(&none).expect("counts");
+        assert_eq!((none.exact(), none.intents, none.docs), (true, 0, c.docs));
     }
 
     #[test]

@@ -72,6 +72,11 @@ variants!(
     // reading its record and read below the intent, and the transaction commits at or below that
     // read: seed 6 of `txn-append` closes a cycle (measured 08-11-2026 on t043 d505e97).
     ("commit_below_record_reads", "snapshot-isolation", Default, 1000),
+    // A range writes the counts' key without the intents word while intents are unresolved (007
+    // FR-039, MQLR row 13): `indexes`, whose writes are transactions on documents, applies a
+    // counted resolution while another transaction's intents lie on a document, and the key that
+    // entry wrote says none (`doc_counts`).
+    ("counts_short_layout_drops_intents", "doc_counts", Default, 1000),
     // A recovery that looks for another transaction's record (008): it finds none, answers that
     // the transaction never began and leaves that record aborted; the transaction itself goes on
     // and commits, and `txn_recovery` finds the recovery that answered «not committed».

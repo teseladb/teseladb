@@ -1,6 +1,7 @@
 //! Checkers. Those of 002 (documents, transactions, indexes) are added with them.
 
 pub mod changestream_delivery;
+pub mod doc_counts;
 pub mod durability;
 pub mod index_consistency;
 pub mod linearizable;

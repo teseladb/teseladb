@@ -29,7 +29,8 @@ use teseladb_types::{GroupId, Nanos, NodeId};
 use teseladb_raftlog::Completions;
 
 use crate::checkers::Violation;
-use crate::node::{NodeOutput, SmKind};
+use crate::checkers::doc_counts::{self, Checked};
+use crate::node::{NodeOutput, NodeSm, SmKind};
 use crate::workloads::Workload;
 use crate::workloads::data_ship::Shipper;
 use crate::world::{Event as WorldEvent, World};
@@ -79,6 +80,9 @@ pub const TXN_RECOVERY: &str = "txn_recovery";
 const RECOVERY_RACE: f64 = 0.1;
 /// How often the reaper reads the records (008 FR-007 and record GC), in the run's time.
 const REAP_EVERY: Nanos = Nanos::from_millis(500);
+/// How often every live replica's counts of documents are checked (`doc_counts`, 007 FR-039),
+/// besides once right after each restart.
+const COUNTS_CHECK_EVERY: Nanos = Nanos::from_millis(25);
 /// How long a client transaction's record stays after its last activity: the reference server's 30
 /// minutes would outlast a run, so the reaper also removes records by age within it; most go
 /// earlier, once their session's next transaction exists. The checkers run with them gone.
@@ -281,6 +285,11 @@ pub struct TxnDriver {
     last_number: BTreeMap<u128, i64>,
     /// The first record the reaper removed without a rule that allows it.
     early: Option<String>,
+    /// When the replicas' counts of documents are checked next, how many checks compared them
+    /// with a scan, and the first that did not hold (`doc_counts`).
+    next_counts_check: Nanos,
+    counts_compared: u64,
+    counts_failure: Option<String>,
 }
 
 impl TxnDriver {
@@ -312,6 +321,34 @@ impl TxnDriver {
             ended_at: BTreeMap::new(),
             last_number: BTreeMap::new(),
             early: None,
+            next_counts_check: Nanos::ZERO,
+            counts_compared: 0,
+            counts_failure: None,
+        }
+    }
+
+    /// Runs the `doc_counts` check on the replicas of both ranges on `nodes` that are alive: their
+    /// exact counts against a scan, and the counts' key against the intents unresolved.
+    fn check_counts(&mut self, w: &mut World, nodes: impl IntoIterator<Item = u32>) {
+        for node in nodes {
+            if self.counts_failure.is_some() || !w.nodes[node as usize].alive {
+                continue;
+            }
+            let Some(lsm) = w.nodes[node as usize].cores[self.core as usize].lsm.clone() else {
+                continue;
+            };
+            let Some(c) = w.paused_core(node, self.core) else { continue };
+            for g in [self.ranges.0, self.ranges.1] {
+                let Some(NodeSm::Range(sm)) = c.state_machine(g) else { continue };
+                match doc_counts::check(g, sm, &lsm) {
+                    Ok(Checked::Compared) => self.counts_compared += 1,
+                    Ok(Checked::Skipped) => {}
+                    Err(detail) => {
+                        self.counts_failure = Some(format!("node {node}: {detail}"));
+                        break;
+                    }
+                }
+            }
         }
     }
 
@@ -966,6 +1003,10 @@ impl TxnDriver {
         }
         self.step_recoveries(w);
         self.reap(w);
+        if w.now() >= self.next_counts_check {
+            self.next_counts_check = w.now() + COUNTS_CHECK_EVERY;
+            self.check_counts(w, 0..self.nodes);
+        }
         let clients: Vec<u32> = self.clients.keys().copied().collect();
         for client in clients {
             let route = self.route();
@@ -1013,6 +1054,8 @@ impl TxnDriver {
             w.settle(node, core);
         }
         self.open_host(w, node);
+        // The ranges as the node opened them again, from their local keys.
+        self.check_counts(w, [node]);
     }
 
     /// Reads the records on their range's leader when it is time.
@@ -1187,6 +1230,12 @@ impl<S: Script> TxnWorkload<S> {
     pub fn counts(&self) -> (u64, u64, u64) {
         self.driver.counts
     }
+
+    /// Checks of the replicas' counts of documents that compared them with a scan so far
+    /// (`doc_counts`).
+    pub fn counts_compared(&self) -> u64 {
+        self.driver.counts_compared
+    }
 }
 
 impl<S: Script> Workload for TxnWorkload<S> {
@@ -1245,6 +1294,9 @@ impl<S: Script> Workload for TxnWorkload<S> {
             });
         }
         self.driver.check_recoveries()?;
+        if let Some(detail) = &self.driver.counts_failure {
+            return Err(Violation::safety(doc_counts::CHECKER, detail.clone()));
+        }
         self.script.finish()
     }
 }
@@ -1479,5 +1531,16 @@ mod tests {
         wl.driver.plain_failures.push("t=1 client 0".into());
         let v = wl.finish(&mut w).expect_err("failed");
         assert_eq!(v.checker, PLAIN_WRITES);
+    }
+
+    #[test]
+    fn counts_that_differ_from_a_scan_fail_the_workload_under_their_checker() {
+        let mut wl = TxnWorkload::new("probe", (3, 1), 1, Quiet::default());
+        assert_eq!(wl.counts_compared(), 0);
+        let mut w = World::cluster(1, 3, 1, false);
+        wl.finish(&mut w).expect("nothing failed");
+        wl.driver.counts_failure = Some("node 1: range 1 at entry 9: ...".into());
+        let v = wl.finish(&mut w).expect_err("failed");
+        assert_eq!((v.checker, v.liveness), (doc_counts::CHECKER, false));
     }
 }
