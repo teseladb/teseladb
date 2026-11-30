@@ -30,6 +30,15 @@ pub struct Answered {
     pub messages: Vec<Vec<u8>>,
     pub status: i32,
     pub message: String,
+    /// The fields of its metadata, initial and trailing, without the pseudo-fields.
+    pub headers: Vec<(String, String)>,
+}
+
+impl Answered {
+    /// The value of metadata field `name`.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
+    }
 }
 
 /// A client of gRPC over HTTP/2 by prior knowledge.
@@ -120,6 +129,7 @@ impl H2 {
         let mut data: Vec<Vec<u8>> = vec![Vec::new(); streams.len()];
         let mut status: Vec<Option<i32>> = vec![None; streams.len()];
         let mut message: Vec<String> = vec![String::new(); streams.len()];
+        let mut headers: Vec<Vec<(String, String)>> = vec![Vec::new(); streams.len()];
         while status.iter().any(Option::is_none) {
             let Some((k, flags, id, payload)) = self.frame() else { break };
             let at = streams.iter().position(|s| *s == id);
@@ -135,6 +145,9 @@ impl H2 {
                             String::from_utf8(f.name).unwrap(),
                             String::from_utf8(f.value).unwrap(),
                         );
+                        if !name.starts_with(':') {
+                            headers[at].push((name.clone(), value.clone()));
+                        }
                         match name.as_str() {
                             "grpc-status" => status[at] = value.parse().ok(),
                             "grpc-message" => message[at] = value,
@@ -158,10 +171,12 @@ impl H2 {
         data.iter()
             .zip(status)
             .zip(message)
-            .map(|((data, status), message)| Answered {
+            .zip(headers)
+            .map(|(((data, status), message), headers)| Answered {
                 messages: grpc::read_messages(data, usize::MAX).unwrap_or_default(),
                 status: status.unwrap_or(-1),
                 message,
+                headers,
             })
             .collect()
     }
