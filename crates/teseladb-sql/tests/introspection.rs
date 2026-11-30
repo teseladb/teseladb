@@ -2055,3 +2055,24 @@ fn a_cast_to_text_of_a_document_gives_its_json_text() {
     let rows = rows_of_statement("SELECT address::text FROM orders WHERE _id = 'o1'");
     assert_eq!(rows, owned(&[&[Some(r#"{"city": "city 1", "zip": "00013"}"#)]]));
 }
+
+#[test]
+fn a_set_returning_function_in_from_gives_a_row_per_element_or_is_refused_by_name() {
+    let rows = rows_of_statement("SELECT s FROM string_to_table('a,b', ',') AS s ORDER BY s");
+    assert_eq!(rows, owned(&[&[Some("a")], &[Some("b")]]));
+    let mut session = Session::new(Vars::default());
+    match run_traced(&mut session, "SELECT * FROM regexp_split_to_table('a b', ' ') AS w", &[]) {
+        Err(message) => assert!(message.contains("regexp_split_to_table"), "{message}"),
+        Ok(other) => panic!("a refusal expected, got {other:?}"),
+    }
+}
+
+#[test]
+fn an_array_of_a_subquery_without_rows_is_the_empty_list() {
+    let rows = rows_of_statement(
+        "SELECT array_length(array(SELECT _id FROM orders WHERE _id = 'none'), 1) IS NULL, \
+         array_to_string(array(SELECT _id FROM orders WHERE _id = 'none'), ',') = '', \
+         array(SELECT _id FROM orders WHERE _id = 'none') IS NULL",
+    );
+    assert_eq!(rows, owned(&[&[Some("t"), Some("t"), Some("f")]]));
+}
