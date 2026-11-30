@@ -165,7 +165,6 @@ fn rewrite(expr: &Expr, reads: &CatalogueReads) -> Option<Expr> {
         Expr::Cast { kind: CastKind::Cast | CastKind::DoubleColon, expr, data_type, .. } => {
             cast(expr, data_type)
         }
-        Expr::Identifier(ident) if ident.quote_style.is_none() => session_word(&ident.value),
         Expr::Function(function) => {
             let name = last_part(&function.name)?;
             match &function.args {
@@ -956,6 +955,14 @@ mod tests {
             normalized("SELECT 1 FROM pg_catalog.pg_constraint WHERE conkey = '{1,2}'"),
             written("SELECT 1 FROM pg_catalog.pg_constraint WHERE conkey = make_array(1, 2)")
         );
+    }
+
+    #[test]
+    fn a_field_named_user_after_a_dot_stays_a_field() {
+        // The parser reads `user` alone as the function; after a dot, in an access chain, it is a field's name.
+        let sql = "SELECT o.user[1], o.current_catalog[1] FROM orders o";
+        assert_eq!(normalized(sql), written(sql));
+        assert_eq!(normalized("SELECT user"), written("SELECT current_user"));
     }
 
     #[test]
