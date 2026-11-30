@@ -18,7 +18,8 @@
 //! Contains structs and methods to build Parquet schema and schema descriptors.
 
 use std::vec::IntoIter;
-use std::{collections::HashMap, fmt, rc::Rc};
+use std::{fmt, rc::Rc};
+use teseladb_columns::hash_table::HashMap;
 
 use crate::format::file::metadata::HeapSize;
 use crate::format::file::metadata::thrift::SchemaElement;

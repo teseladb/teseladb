@@ -1114,9 +1114,9 @@ impl ColumnStatistics {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::assert_contains;
     use std::rc::Rc;
     use teseladb_columns::datatypes::Field;
+    use teseladb_sqltest::assert_contains;
 
     #[test]
     fn test_get_value() {

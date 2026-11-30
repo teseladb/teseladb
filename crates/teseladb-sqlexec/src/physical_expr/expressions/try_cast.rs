@@ -257,8 +257,6 @@ pub fn try_cast_with_target_field(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use super::*;
     use crate::physical_expr::expressions::col;
     use teseladb_columns::array::{
@@ -638,15 +636,15 @@ mod tests {
     #[test]
     fn field_aware_try_cast_uses_exact_target_metadata() -> Result<()> {
         // When using field-aware cast, target's metadata should be used exactly
-        let source_meta = HashMap::from([
+        let source_meta = [
             (EXTENSION_TYPE_NAME_KEY.to_string(), "source.type".to_string()),
             ("source_key".to_string(), "source_value".to_string()),
-        ]);
-        let target_meta = HashMap::from([
+        ];
+        let target_meta = [
             (EXTENSION_TYPE_NAME_KEY.to_string(), "target.type".to_string()),
             (EXTENSION_TYPE_METADATA_KEY.to_string(), "target_ext_meta".to_string()),
             ("target_key".to_string(), "target_value".to_string()),
-        ]);
+        ];
         let schema = Schema::new(vec![
             Field::new("a", DataType::FixedSizeBinary(16), false).with_metadata(source_meta),
         ]);
@@ -685,7 +683,7 @@ mod tests {
     fn field_aware_try_cast_preserves_target_field_semantics() -> Result<()> {
         // Target field metadata should be preserved exactly (no merging with source).
         // TRY_CAST is always nullable regardless of target field's nullability.
-        let metadata = HashMap::from([("target_meta".to_string(), "1".to_string())]);
+        let metadata = [("target_meta".to_string(), "1".to_string())];
 
         for child_nullable in [true, false] {
             let schema = Schema::new(vec![Field::new("a", DataType::Int32, child_nullable)]);
@@ -717,11 +715,11 @@ mod tests {
     #[test]
     fn type_only_try_cast_strips_extension_keys() -> Result<()> {
         // Type-only cast should strip extension keys but preserve other source metadata
-        let source_meta = HashMap::from([
+        let source_meta = [
             (EXTENSION_TYPE_NAME_KEY.to_string(), "source.extension".to_string()),
             (EXTENSION_TYPE_METADATA_KEY.to_string(), "ext_meta".to_string()),
             ("custom_key".to_string(), "custom_value".to_string()),
-        ]);
+        ];
         let schema =
             Schema::new(vec![Field::new("a", DataType::Int32, false).with_metadata(source_meta)]);
 

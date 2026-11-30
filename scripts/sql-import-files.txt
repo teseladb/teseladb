@@ -674,7 +674,6 @@ brought	crates/teseladb-sqlplan/src/common/schema_reference.rs
 brought	crates/teseladb-sqlplan/src/common/spans.rs
 brought	crates/teseladb-sqlplan/src/common/stats.rs
 brought	crates/teseladb-sqlplan/src/common/table_reference.rs
-brought	crates/teseladb-sqlplan/src/common/test_util.rs
 brought	crates/teseladb-sqlplan/src/common/tree_node.rs
 brought	crates/teseladb-sqlplan/src/common/types/builtin.rs
 brought	crates/teseladb-sqlplan/src/common/types/field.rs
@@ -726,8 +725,6 @@ brought	crates/teseladb-sqlplan/src/expr/registry.rs
 brought	crates/teseladb-sqlplan/src/expr/select_expr.rs
 brought	crates/teseladb-sqlplan/src/expr/simplify.rs
 brought	crates/teseladb-sqlplan/src/expr/table_source.rs
-brought	crates/teseladb-sqlplan/src/expr/test/function_stub.rs
-brought	crates/teseladb-sqlplan/src/expr/test/mod.rs
 brought	crates/teseladb-sqlplan/src/expr/tree_node.rs
 brought	crates/teseladb-sqlplan/src/expr/type_coercion/functions.rs
 brought	crates/teseladb-sqlplan/src/expr/type_coercion/mod.rs
@@ -814,10 +811,6 @@ brought	crates/teseladb-sqlplan/src/optimizer/simplify_expressions/simplify_pred
 brought	crates/teseladb-sqlplan/src/optimizer/simplify_expressions/udf_preimage.rs
 brought	crates/teseladb-sqlplan/src/optimizer/simplify_expressions/utils.rs
 brought	crates/teseladb-sqlplan/src/optimizer/single_distinct_to_groupby.rs
-brought	crates/teseladb-sqlplan/src/optimizer/test/integration.rs
-brought	crates/teseladb-sqlplan/src/optimizer/test/mod.rs
-brought	crates/teseladb-sqlplan/src/optimizer/test/udfs.rs
-brought	crates/teseladb-sqlplan/src/optimizer/test/user_defined.rs
 brought	crates/teseladb-sqlplan/src/optimizer/unions_to_filter.rs
 brought	crates/teseladb-sqlplan/src/optimizer/utils.rs
 brought	crates/teseladb-sqlplan/src/physical_common/datum.rs
@@ -848,6 +841,12 @@ brought	crates/teseladb-sqlplan/src/sql/set_expr.rs
 brought	crates/teseladb-sqlplan/src/sql/statement.rs
 brought	crates/teseladb-sqlplan/src/sql/utils.rs
 brought	crates/teseladb-sqlplan/src/sql/values.rs
+brought	crates/teseladb-sqlplan/tests/support/function_stub.rs
+brought	crates/teseladb-sqlplan/tests/support/optimizer/integration.rs
+brought	crates/teseladb-sqlplan/tests/support/optimizer/mod.rs
+brought	crates/teseladb-sqlplan/tests/support/optimizer/udfs.rs
+brought	crates/teseladb-sqlplan/tests/support/optimizer/user_defined.rs
+brought	crates/teseladb-sqlplan/tests/support/test_util.rs
 own	crates/teseladb-columns/src/account.rs
 own	crates/teseladb-columns/src/buffer/bigint/oracle.rs
 own	crates/teseladb-columns/src/compute/cast/text_table/mod.rs
@@ -938,6 +937,7 @@ own	crates/teseladb-sqlexec/src/unnest.rs
 own	crates/teseladb-sqlexec/src/window/frame.rs
 own	crates/teseladb-sqlexec/src/window/mod.rs
 own	crates/teseladb-sqlexec/src/window/operator.rs
+own	crates/teseladb-sqlexec/src/window/pick.rs
 own	crates/teseladb-sqlexec/src/window/spilled.rs
 own	crates/teseladb-sqlexec/src/window/stream.rs
 own	crates/teseladb-sqlfn/src/aggregate/common/mod.rs
@@ -961,12 +961,13 @@ own	crates/teseladb-sqlplan/src/function_args/mod.rs
 own	crates/teseladb-sqlplan/src/lib.rs
 own	crates/teseladb-sqlplan/src/optimizer/evaluator.rs
 own	crates/teseladb-sqlplan/src/optimizer/simplify_expressions/regex_shape.rs
-own	crates/teseladb-sqlplan/src/optimizer/test/evaluator.rs
-own	crates/teseladb-sqlplan/src/optimizer/test/functions.rs
 own	crates/teseladb-sqlplan/src/sql/height.rs
 own	crates/teseladb-sqlplan/src/sql/scope.rs
 own	crates/teseladb-sqlplan/src/sql/test_functions.rs
 own	crates/teseladb-sqlplan/src/stats.rs
+own	crates/teseladb-sqlplan/tests/support/optimizer/evaluator.rs
+own	crates/teseladb-sqlplan/tests/support/optimizer/functions.rs
+own	crates/teseladb-sqltest/src/contains.rs
 own	crates/teseladb-sqltest/src/lib.rs
 own	crates/teseladb-sqltest/src/rand.rs
 own	crates/teseladb-sqltest/src/snapshot.rs

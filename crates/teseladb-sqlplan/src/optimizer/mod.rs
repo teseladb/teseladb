@@ -50,7 +50,9 @@ pub mod single_distinct_to_groupby;
 pub mod unions_to_filter;
 pub mod utils;
 
+/// What the tests of the rules share. Test code, kept under `tests/`.
 #[cfg(test)]
+#[path = "../../tests/support/optimizer/mod.rs"]
 mod test;
 
 pub use analyzer::{Analyzer, AnalyzerRule};

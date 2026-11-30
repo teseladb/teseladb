@@ -407,3 +407,36 @@ fn a_receiver_takes_the_senders_numbered_from_its_first_and_refuses_the_others()
     receiver.receive(end(6)).expect("sender 6");
     assert!(receiver.is_finished());
 }
+
+/// Two senders of the same exchange, one that pushes batches and one that queues the rows another sender encoded
+/// on another thread (025 FR-045: a piece read away from its fragment), send the same frames.
+#[test]
+fn rows_encoded_by_another_sender_of_the_exchange_go_out_as_the_rows_of_a_pushed_batch() {
+    for (partitioning, partitions) in [
+        (Partitioning::Hash { keys: vec![1] }, 4),
+        (Partitioning::Broadcast, 3),
+        (Partitioning::Gather, 1),
+    ] {
+        let mut pushed = sender(0, partitioning.clone(), partitions);
+        let mut queued = sender(0, partitioning.clone(), partitions);
+        // The encoder of the thread that read the piece: no exchange, sender or attempt of its own.
+        let encoder =
+            ExchangeSender::try_new(0, 0, 0, partitioning, partitions, numbers_schema(), 42)
+                .expect("an encoder");
+        for partition in 0..partitions {
+            pushed.grant(partition, CREDIT);
+            queued.grant(partition, CREDIT);
+        }
+        for (chunk, batch) in numbers(3_000, 1000).into_iter().enumerate() {
+            pushed.push(chunk as u32, &batch).expect("pushed");
+            for (partition, bytes) in encoder.encode(&batch).expect("encoded") {
+                queued.push_rows(chunk as u32, partition, bytes);
+            }
+            pushed.end_chunk(chunk as u32);
+            queued.end_chunk(chunk as u32);
+        }
+        pushed.finish();
+        queued.finish();
+        assert_eq!(drain(&mut queued), drain(&mut pushed));
+    }
+}

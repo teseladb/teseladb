@@ -180,7 +180,7 @@ mod tests {
             T: teseladb_columns::datatypes::ArrowPrimitiveType,
             T::Native: ToHashableKey,
         {
-            _map: std::collections::HashSet<<T::Native as ToHashableKey>::HashableKey>,
+            _map: teseladb_sqlplan::common::HashSet<<T::Native as ToHashableKey>::HashableKey>,
         }
 
         macro_rules! create_matching_set {

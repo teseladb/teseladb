@@ -79,7 +79,7 @@ mod tests {
     use crate::optimizer::test::*;
 
     use crate::assert_optimized_plan_eq_snapshot;
-    use crate::expr::test::function_stub::sum;
+    use crate::expr::function_stub::sum;
     use crate::optimizer::push_down_limit::PushDownLimit;
 
     macro_rules! assert_optimized_plan_equal {

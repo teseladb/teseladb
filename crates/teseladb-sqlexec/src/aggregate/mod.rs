@@ -538,8 +538,8 @@ impl HashAggregate {
             return Ok(Some(early));
         }
         if self.group_by.is_empty() {
-            // One group cannot spill: neither the operator's limit nor the shard's share ends it. Only the
-            // statement's limit, checked above, does (decision on lane C6's question, 30-11-2026).
+            // One group cannot spill: past the operator's limit or the share's ceiling it goes on, and only the
+            // statement's limit, checked above, ends it with 146 (FR-034), as the original ends when its pool is full.
             return Ok(None);
         }
         let largest =

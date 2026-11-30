@@ -424,6 +424,8 @@ struct Spread<'a> {
     deadline_ms: u64,
     credit: u64,
     batch_rows: u32,
+    /// `sqlBatchRows` as the client set it, which every leaf fragment carries (FR-029).
+    client_batch_rows: Option<u32>,
     next_fragment: u32,
 }
 
@@ -518,6 +520,7 @@ impl Spread<'_> {
         outputs: &[SqlDestination],
     ) -> Result<()> {
         fragment.statement = self.statement.clone();
+        fragment.client_batch_rows = self.client_batch_rows;
         let bytes = u32::try_from(self.credit).unwrap_or(u32::MAX);
         for range in &place.ranges {
             let id = self.next_fragment;
@@ -768,6 +771,9 @@ pub fn open(
         deadline_ms: deadline_ms(control),
         credit,
         batch_rows: u32::try_from(env.batch_rows).unwrap_or(u32::MAX),
+        client_batch_rows: env
+            .client_batch_rows
+            .map(|rows| u32::try_from(rows).unwrap_or(u32::MAX)),
         next_fragment: 0,
     };
     let batch_rows = spread.batch_rows;

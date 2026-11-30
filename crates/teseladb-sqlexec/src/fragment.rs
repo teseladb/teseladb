@@ -180,6 +180,9 @@ pub struct FragmentSpec {
     pub out: OutSpec,
     /// The rows of a batch the coordinator asks for.
     pub batch_rows: u32,
+    /// `sqlBatchRows` as the client set it on the coordinator; `None` when it set none (025 FR-029): a fold thread
+    /// that reads a piece then takes its own 8,192 rows, and the client's number otherwise.
+    pub client_batch_rows: Option<u32>,
 }
 
 pub(crate) fn bad(what: &str) -> SqlError {
@@ -531,6 +534,9 @@ impl FragmentSpec {
         doc.push("archive", self.archive);
         doc.push("out", self.out.to_value());
         doc.push("batchRows", Value::Int64(i64::from(self.batch_rows)));
+        if let Some(rows) = self.client_batch_rows {
+            doc.push("sqlBatchRows", Value::Int64(i64::from(rows)));
+        }
         doc
     }
 
@@ -619,6 +625,18 @@ impl FragmentSpec {
         if batch_rows == 0 {
             return Err(bad("batchRows"));
         }
+        let client_batch_rows = match doc.get("sqlBatchRows") {
+            None => None,
+            Some(_) => {
+                let rows = int(doc, "sqlBatchRows")?;
+                Some(
+                    u32::try_from(rows)
+                        .ok()
+                        .filter(|&rows| rows > 0)
+                        .ok_or_else(|| bad("sqlBatchRows"))?,
+                )
+            }
+        };
         let statement = match doc.get("statement") {
             None => StatementSpec::default(),
             Some(value) => {
@@ -640,6 +658,7 @@ impl FragmentSpec {
             archive: boolean(doc, "archive")?,
             out,
             batch_rows,
+            client_batch_rows,
         })
     }
 

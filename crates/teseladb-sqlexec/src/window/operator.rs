@@ -14,6 +14,7 @@
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+use teseladb_columns::account::{Charge, MemoryError};
 use teseladb_columns::array::ArrayRef;
 use teseladb_columns::compute::concat_batches;
 use teseladb_columns::compute::select::coalesce::BatchCoalescer;
@@ -70,6 +71,8 @@ pub struct WindowOperator {
     spill: Option<Spill>,
     codec: Option<SpillCodec>,
     writer: SpillWriter,
+    /// What the pickers of the spilled partition keep outside the buffers, charged to the statement (FR-034).
+    picks: Charge,
 }
 
 impl WindowOperator {
@@ -119,6 +122,7 @@ impl WindowOperator {
             ready: VecDeque::new(),
             finished: false,
             close_next: false,
+            picks: Charge::default(),
         })
     }
 
@@ -162,7 +166,8 @@ impl WindowOperator {
         if let Some(spill) = &mut self.spill {
             spill.partition.first(&rows)?;
             let file = spill.file;
-            return self.write(file, &rows);
+            self.write(file, &rows)?;
+            return self.charge_picks(env);
         }
         self.held += rows.get_array_memory_size();
         self.open.push(rows);
@@ -200,6 +205,18 @@ impl WindowOperator {
         }
         self.held = 0;
         self.spill = Some(Spill { file, partition, closed: false, reader: None });
+        self.charge_picks(env)
+    }
+
+    /// Charges to the statement what the pickers of the spilled partition keep outside the buffers, and ends the
+    /// statement with 146 once its account passes its limit: the values a picker keeps grow with `|n|` and with the
+    /// values that are not NULL after a frame's start, and they are not the operator's to spill (FR-034).
+    fn charge_picks(&mut self, env: &StatementEnv) -> Result<()> {
+        let bytes = self.spill.as_ref().map_or(0, |spill| spill.partition.picked_bytes());
+        self.picks.hold(&env.memory, bytes);
+        if let Err(error @ MemoryError::StatementLimit { .. }) = env.memory.check() {
+            return Err(error::from_memory(&error));
+        }
         Ok(())
     }
 
@@ -234,6 +251,7 @@ impl WindowOperator {
             ReadStep::Batch(Some(batch)) => {
                 budget.charge(batch.num_rows(), rows_bytes(&batch, 0, batch.num_rows()));
                 let out = spill.partition.second(batch)?;
+                self.charge_picks(env)?;
                 self.emit(out, env)?;
                 Ok(None)
             }
@@ -243,6 +261,7 @@ impl WindowOperator {
                 }
                 let out = spill.partition.finish()?;
                 self.spill = None;
+                self.charge_picks(env)?;
                 self.emit(out, env)?;
                 self.flush()?;
                 Ok(None)

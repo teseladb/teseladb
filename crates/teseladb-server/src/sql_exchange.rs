@@ -14,7 +14,8 @@
 //! - [`Inbox`] is an endpoint's mailbox on its shard: [`deliver`] (from the core's `on_peer`) posts each frame to
 //!   the shard of its endpoint and wakes the engine thread that waits for it. [`send`] hands a frame to the core of
 //!   the caller's shard, which writes it on its connection to the node; a frame for the node itself does not leave
-//!   it.
+//!   it. A piece of a fragment read away (025 FR-045) sends what it reads to its fragment's mailbox through a
+//!   [`PiecePost`].
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -28,6 +29,7 @@ use teseladb_sqlexec::exchange::{BatchFrame, CreditFrame};
 use teseladb_types::{Bytes, NodeId};
 
 use crate::logic::NodeMsg;
+use crate::sql_fragments::PieceOut;
 
 /// The most bytes of rows a sender puts in one frame: 1 MiB less the frame's header and the fields of `SqlBatch`
 /// (statement 16, exchange, sender, partition, piece and sequence 4 each, attempt 1, two flags, the body's tag and
@@ -434,7 +436,49 @@ pub fn forget(statement: u128) {
 #[derive(Default)]
 struct Mailbox {
     frames: VecDeque<(NodeId, SqlFrame)>,
+    /// What the pieces of its fragment read away gave (025 FR-045), as they came.
+    pieces: VecDeque<PieceOut>,
     waiter: Option<answer::Sender<()>>,
+}
+
+impl Mailbox {
+    fn wake(&mut self) {
+        if let Some(waiter) = self.waiter.take() {
+            let _ = waiter.send(());
+        }
+    }
+}
+
+/// Where the thread that reads a piece of a fragment away (a fold thread or another reactor) sends what it reads:
+/// the fragment's mailbox on its shard.
+#[derive(Debug, Clone, Copy)]
+pub struct PiecePost {
+    shard: u32,
+    mailbox: u64,
+}
+
+impl PiecePost {
+    /// Sends `out` to the fragment, from any thread: `false` once no engine runs. A fragment that ended has no
+    /// mailbox, and `out` is dropped on its shard.
+    pub fn post(&self, out: PieceOut) -> bool {
+        let mailbox = self.mailbox;
+        wait::post(
+            self.shard,
+            Box::new(move || {
+                MAILBOXES.with(|boxes| {
+                    if let Some(mailbox) = boxes.borrow_mut().get_mut(&mailbox) {
+                        mailbox.pieces.push_back(out);
+                        mailbox.wake();
+                    }
+                });
+            }),
+        )
+    }
+
+    /// The shard of the fragment.
+    pub fn shard(&self) -> u32 {
+        self.shard
+    }
 }
 
 thread_local! {
@@ -448,9 +492,7 @@ fn post(shard: u32, mailbox: u64, from: NodeId, frame: SqlFrame) {
             MAILBOXES.with(|boxes| {
                 if let Some(mailbox) = boxes.borrow_mut().get_mut(&mailbox) {
                     mailbox.frames.push_back((from, frame));
-                    if let Some(waiter) = mailbox.waiter.take() {
-                        let _ = waiter.send(());
-                    }
+                    mailbox.wake();
                 }
             });
         }),
@@ -499,11 +541,29 @@ impl Inbox {
         MAILBOXES.with(|boxes| boxes.borrow_mut().get_mut(&self.id)?.frames.pop_front())
     }
 
-    /// The next frame, waiting for it until `deadline` (the engine thread parks meanwhile).
+    /// Where the pieces of this mailbox's fragment read away send what they read.
+    pub fn piece_post(&self) -> PiecePost {
+        PiecePost { shard: self.shard, mailbox: self.id }
+    }
+
+    /// What a piece read away gave next, if anything is here.
+    pub fn try_piece(&self) -> Option<PieceOut> {
+        MAILBOXES.with(|boxes| boxes.borrow_mut().get_mut(&self.id)?.pieces.pop_front())
+    }
+
+    fn has_pieces(&self) -> bool {
+        MAILBOXES.with(|boxes| boxes.borrow().get(&self.id).is_some_and(|m| !m.pieces.is_empty()))
+    }
+
+    /// The next frame, waiting for it until `deadline` (the engine thread parks meanwhile). `None` also once a
+    /// piece read away gave something ([`Inbox::try_piece`]).
     pub fn recv_until(&self, deadline: Instant) -> Option<(NodeId, SqlFrame)> {
         loop {
             if let Some(frame) = self.try_recv() {
                 return Some(frame);
+            }
+            if self.has_pieces() {
+                return None;
             }
             let (tx, rx) = answer::channel::<()>();
             MAILBOXES.with(|boxes| {

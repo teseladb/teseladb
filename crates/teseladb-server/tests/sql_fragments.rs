@@ -2,7 +2,10 @@
 //! authorizes the user with its own authorization state, also after a revocation; it runs it into the exchange,
 //! telling the coordinator its pieces first and its end last; it ends it when the statement's deadline passes or when
 //! liveness holds the coordinator's node dead; `SqlEnd` ends it; and a `killOp` or the deadline on the coordinator
-//! send `SqlEnd` to every node with a fragment of the statement.
+//! send `SqlEnd` to every node with a fragment of the statement. T102 (FR-045): a fragment hands its pieces to the
+//! node's common queue, at most [`MOST_PIECES_AWAY`] at once, and passes on what each gives in the order of its
+//! pieces, whatever order they end in; a piece that fails away ends the fragment with its code; a queue that takes no
+//! piece leaves the fragment reading them where it runs.
 
 mod sql_frag_host;
 
@@ -14,10 +17,11 @@ use teseladb_io::peer::{SqlBatch, SqlBatchBody, SqlEndReason, SqlFrame};
 use teseladb_keys::Hlc;
 use teseladb_server::sql_fragments::FragmentSpill;
 use teseladb_server::sql_fragments::{
-    Coordination, FragmentRun, Outcome, Progress, Verdict, end_frame, next_tick, read_mark,
+    Coordination, FragmentRun, MOST_PIECES_AWAY, Outcome, PieceOut, Progress, Verdict, end_frame,
+    next_tick, read_mark,
 };
 use teseladb_sqlexec::driver::MemorySpillStore;
-use teseladb_sqlexec::error::code_of;
+use teseladb_sqlexec::error::{CodedError, code_of};
 use teseladb_sqlexec::fragment::OutKind;
 use teseladb_sqlexec::fragment_mark::fragment_read_mark;
 use teseladb_sqlexec::operator::{IoRequest, IoResult};
@@ -331,4 +335,153 @@ fn the_partitions_of_a_keyed_stage_count_until_they_end_and_an_error_of_one_ends
     assert!(coordination.node_down(NodeId(3), &leader).is_empty());
     let Verdict::Failed(error) = coordination.verdict() else { panic!("failed") };
     assert!(error.retryable);
+}
+
+/// Steps `run` until it ends, or `steps` steps, carrying its frames; the pieces in the node's queue are read away
+/// in batches of what waits, the last queued first, and what each gives reaches the fragment.
+fn run_with_queue(
+    run: &mut FragmentRun,
+    host: &mut Host,
+    exchange: &mut Exchange,
+    steps: usize,
+) -> Option<Progress> {
+    let env = env();
+    let mut most_away = 0;
+    for _ in 0..steps {
+        let mut out = Vec::new();
+        let progress = run.step(host, &env, 1_000, &mut out);
+        exchange.carry(run, out).expect("carried");
+        if let Progress::Ended(_) = progress {
+            assert!(most_away <= MOST_PIECES_AWAY, "{most_away} pieces away at once");
+            return Some(progress);
+        }
+        let queued = host.take_queued();
+        most_away = most_away.max(queued.len());
+        for piece in queued.iter().rev() {
+            for out in host.read_away(piece) {
+                run.on_piece(out);
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn pieces_read_away_in_any_order_give_every_row_once_and_end_their_fragment() {
+    for (kind, partitions) in [(OutKind::Hash, 3), (OutKind::Gather, 1), (OutKind::Broadcast, 2)] {
+        let mut host = Host::new(10_000, 1_000).with_queue(usize::MAX);
+        let mut fragment = open(&mut host, kind, partitions);
+        let mut exchange = Exchange::new(partitions as usize, 1);
+        exchange.open(&mut fragment);
+        let progress = run_with_queue(&mut fragment, &mut host, &mut exchange, 100_000);
+        assert_eq!(progress, Some(Progress::Ended(Outcome::Done)), "{kind:?}");
+        let copies = if kind == OutKind::Broadcast { partitions as usize } else { 1 };
+        let want: Vec<i64> = (0..10_000).flat_map(|n| std::iter::repeat_n(n, copies)).collect();
+        assert_eq!(exchange.numbers(), want, "{kind:?}");
+        for receiver in &exchange.receivers {
+            assert!(receiver.is_finished());
+        }
+        // Every piece was read away: ten plans, each at the fragment's mark, after the cut.
+        assert_eq!(host.marks.borrow().len(), 11);
+    }
+}
+
+#[test]
+fn a_fragment_keeps_at_most_two_pieces_away_and_reads_none_where_it_runs_meanwhile() {
+    let mut host = Host::new(10_000, 1_000).with_queue(usize::MAX);
+    let mut fragment = open(&mut host, OutKind::Gather, 1);
+    let mut exchange = Exchange::new(1, 1);
+    exchange.open(&mut fragment);
+    let env = env();
+    let mut progress = Progress::Working;
+    for _ in 0..50 {
+        let mut out = Vec::new();
+        progress = fragment.step(&mut host, &env, 1_000, &mut out);
+        exchange.carry(&mut fragment, out).expect("carried");
+    }
+    assert_eq!(progress, Progress::Waiting, "it waits for its pieces");
+    let queued = host.take_queued();
+    assert_eq!(queued.len(), MOST_PIECES_AWAY);
+    let numbers: Vec<u32> = queued.iter().map(|piece| piece.number).collect();
+    assert_eq!(numbers, (0..MOST_PIECES_AWAY as u32).collect::<Vec<_>>());
+    assert!(
+        queued
+            .iter()
+            .all(|piece| piece.mark == MARK
+                && piece.span == fragment.pieces()[piece.number as usize])
+    );
+    assert_eq!(host.marks.borrow().len(), 1, "only the cut: no piece was planned where it runs");
+    // The second piece ends first: nothing of it reaches the exchange before the first ends.
+    for out in host.read_away(&queued[1]) {
+        fragment.on_piece(out);
+    }
+    let mut out = Vec::new();
+    fragment.step(&mut host, &env, 1_000, &mut out);
+    exchange.carry(&mut fragment, out).expect("carried");
+    assert!(exchange.numbers().is_empty(), "the second piece waits for the first");
+    for out in host.read_away(&queued[0]) {
+        fragment.on_piece(out);
+    }
+    let progress = run_with_queue(&mut fragment, &mut host, &mut exchange, 100_000);
+    assert_eq!(progress, Some(Progress::Ended(Outcome::Done)));
+    assert_eq!(exchange.numbers(), (0..10_000).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_piece_that_fails_away_ends_its_fragment_with_its_code() {
+    let mut host = Host::new(10_000, 1_000).with_queue(usize::MAX);
+    let mut fragment = open(&mut host, OutKind::Gather, 1);
+    let mut exchange = Exchange::new(1, 1);
+    exchange.open(&mut fragment);
+    let env = env();
+    let mut out = Vec::new();
+    fragment.step(&mut host, &env, 1_000, &mut out);
+    fragment.step(&mut host, &env, 1_000, &mut out);
+    let queued = host.take_queued();
+    assert!(!queued.is_empty());
+    let moved = CodedError {
+        code: 13_435,
+        name: "NotPrimaryNoSecondaryOk",
+        message: "the range's leader moved".into(),
+        retryable: false,
+    };
+    fragment.on_piece(PieceOut::Failed { piece: queued[0].number, error: moved });
+    let progress = fragment.step(&mut host, &env, 1_000, &mut out);
+    assert_eq!(progress, Progress::Ended(Outcome::Failed(13_435)));
+    let (to, last) = out.last().expect("its end");
+    assert_eq!(*to, COORDINATOR);
+    assert!(
+        matches!(last, SqlFrame::End { reason: SqlEndReason::Error { code: 13_435, .. }, .. }),
+        "{last:?}"
+    );
+    // What the other piece still gives is dropped: the fragment ended.
+    for out in host.read_away(&queued[queued.len() - 1]) {
+        fragment.on_piece(out);
+    }
+    assert_eq!(fragment.step(&mut host, &env, 1_000, &mut Vec::new()), progress);
+}
+
+#[test]
+fn a_fragment_reads_its_pieces_where_it_runs_when_the_node_queue_takes_none() {
+    let mut host = Host::new(10_000, 1_000).with_queue(0);
+    let mut fragment = open(&mut host, OutKind::Hash, 3);
+    let mut exchange = Exchange::new(3, 1);
+    exchange.open(&mut fragment);
+    let progress = run_with_queue(&mut fragment, &mut host, &mut exchange, 100_000);
+    assert_eq!(progress, Some(Progress::Ended(Outcome::Done)));
+    assert_eq!(exchange.numbers(), (0..10_000).collect::<Vec<_>>());
+    assert!(host.take_queued().is_empty());
+}
+
+#[test]
+fn a_queue_that_takes_some_pieces_and_then_none_still_gives_every_row_once() {
+    // The first three pieces go away; the queue then takes none, and the rest are read where the fragment runs once
+    // nothing is away.
+    let mut host = Host::new(10_000, 1_000).with_queue(3);
+    let mut fragment = open(&mut host, OutKind::Hash, 2);
+    let mut exchange = Exchange::new(2, 1);
+    exchange.open(&mut fragment);
+    let progress = run_with_queue(&mut fragment, &mut host, &mut exchange, 100_000);
+    assert_eq!(progress, Some(Progress::Ended(Outcome::Done)));
+    assert_eq!(exchange.numbers(), (0..10_000).collect::<Vec<_>>());
 }

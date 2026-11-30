@@ -17,8 +17,8 @@
 
 //! Converting Parquet schema <--> Arrow schema: [`ArrowSchemaConverter`] and [parquet_to_arrow_schema]
 
-use std::collections::HashMap;
 use std::rc::Rc;
+use teseladb_columns::hash_table::HashMap;
 
 use teseladb_columns::schema::{DataType, Field, FieldRef, Fields, Schema, TimeUnit};
 
@@ -631,7 +631,7 @@ pub fn parquet_to_arrow_field(parquet_column: &ColumnDescriptor) -> Result<Field
     if hash_map_size == 0 {
         return Ok(ret);
     }
-    ret.set_metadata(HashMap::with_capacity(hash_map_size));
+    ret.set_metadata(<HashMap<_, _>>::with_capacity_and_hasher(hash_map_size, Default::default()));
     if basic_info.has_id() {
         ret.metadata_mut()
             .insert(PARQUET_FIELD_ID_META_KEY.to_string(), basic_info.id().to_string());
@@ -961,7 +961,8 @@ fn field_id(field: &Field) -> Option<i32> {
 mod tests {
     use super::*;
 
-    use std::{collections::HashMap, rc::Rc};
+    use std::rc::Rc;
+    use teseladb_columns::hash_table::HashMap;
 
     use crate::format::arrow::PARQUET_FIELD_ID_META_KEY;
     use crate::format::file::metadata::KeyValue;
@@ -2287,7 +2288,7 @@ mod tests {
             KeyValue::new("baz".to_owned(), None),
         ];
 
-        let mut expected_metadata: HashMap<String, String> = HashMap::new();
+        let mut expected_metadata: HashMap<String, String> = <HashMap<_, _>>::default();
         expected_metadata.insert("foo".to_owned(), "bar".to_owned());
 
         let parquet_schema = SchemaDescriptor::new(Rc::new(parquet_group_type));
@@ -2520,7 +2521,7 @@ mod tests {
                 Field::new("c2", DataType::Utf8, true)
                     .with_metadata(meta(&[(PARQUET_FIELD_ID_META_KEY, "2")])),
             ],
-            HashMap::new(),
+            <HashMap<_, _>>::default(),
         );
 
         let writer = ArrowWriter::try_new(vec![], Rc::new(schema.clone()), None)?;
@@ -2547,7 +2548,8 @@ mod tests {
 
     #[test]
     fn test_arrow_schema_roundtrip_lists() -> Result<()> {
-        let metadata = HashMap::from([("Key".to_string(), "Value".to_string())]);
+        let metadata: HashMap<String, String> =
+            [("Key".to_string(), "Value".to_string())].into_iter().collect();
 
         let schema = Schema::new_with_metadata(
             vec![

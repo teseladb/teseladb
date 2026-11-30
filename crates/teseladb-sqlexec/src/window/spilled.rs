@@ -10,7 +10,8 @@
 //!   the second pass takes those rows out of the first pass's accumulator (`retract_batch`) as the start moves, and
 //!   computes the value of each start once;
 //! - `first_value` and `nth_value` take the value of the row at the start (or `n − 1` rows after it), held from the
-//!   start on; `last_value` is the last row of the partition, or NULL when the frame is empty;
+//!   start on; `last_value` is the last row of the partition, or NULL when the frame is empty; with `IGNORE NULLS`,
+//!   counted from the end of the frame or with `n` = 0 they go through a `Picker` (`pick`);
 //! - `ntile` and `percent_rank` need only the number of rows of the partition and the peers of each row; `cume_dist`
 //!   needs the end of each peer group: the next group's first row read back, the end of the partition, or, for a
 //!   group of more than [`LARGE_PEER_GROUP_ROWS`] rows, the end the first pass noted;
@@ -21,9 +22,9 @@
 //!
 //! So no partition is held whole: the second pass holds the rows a frame start has not passed yet, the rows up to the
 //! row a frame start ahead of the current one needs (at most `n` peer groups of up to [`LARGE_PEER_GROUP_ROWS`] rows,
-//! or the rows within a `RANGE` offset, as the bounded stream holds them) and the rows of a stretch. Still held in
-//! memory (146 past the limit): `first_value`, `last_value` and `nth_value` with `IGNORE NULLS`, and `nth_value` from
-//! the end of the frame (a negative `n`, or a reversed `nth_value`).
+//! or the rows within a `RANGE` offset, as the bounded stream holds them, or up to `n` values after a run of NULLs
+//! shorter than `pick::LARGE_NULL_RUN_ROWS` with `IGNORE NULLS`) and the rows of a stretch. Every window function of
+//! the node spills this way; a partition is held in memory (146 past the limit) only for a function that could not.
 
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -42,6 +43,7 @@ use crate::physical_expr::window::{
     AggregateWindowExpr, PlainAggregateWindowExpr, SlidingAggregateWindowExpr, WindowExpr,
 };
 use crate::window::frame::{Kind, LARGE_PEER_GROUP_ROWS, Peers, Pick, Start, Tail, kind_of};
+use crate::window::pick::Picker;
 use crate::window::stream::PartitionStream;
 
 /// The arguments of an aggregate and its `FILTER`, evaluated over a batch.
@@ -144,6 +146,8 @@ struct Plan {
     lo: u64,
     /// Second pass: the values a `first_value` or `nth_value` gives, from the current frame start on.
     picked: Option<Tail>,
+    /// Both passes: what a pick with `IGNORE NULLS`, from the end of the frame or with `n` = 0 keeps (`pick`).
+    picker: Option<Picker>,
     /// The rows answered, and the value of the last start, which the rows of the same start share.
     answered: u64,
     last: Option<(u64, ScalarValue)>,
@@ -183,6 +187,10 @@ impl Plan {
             ),
             _ => (None, ScalarValue::Null),
         };
+        let picker = match &kind {
+            Kind::Pick(_, pick) => Picker::new(*pick, null.clone()),
+            _ => None,
+        };
         let options = expr.order_by().first().map(|sort| sort.options).unwrap_or_default();
         Ok(Self {
             expr: Rc::clone(expr),
@@ -206,9 +214,19 @@ impl Plan {
             order,
             lo: 0,
             picked,
+            picker,
             answered: 0,
             last: None,
         })
+    }
+
+    /// The value argument of the expression over `batch`.
+    fn value_arg(&self, batch: &RecordBatch) -> Result<ArrayRef> {
+        self.expr
+            .evaluate_args(batch)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| SqlError::Internal("a window function without its value".into()))
     }
 
     fn accumulator(&mut self) -> Result<&mut Box<dyn Accumulator>> {
@@ -235,6 +253,12 @@ impl Plan {
                 }
             }
             _ => {}
+        }
+        if self.picker.is_some() {
+            let arg = self.value_arg(batch)?;
+            if let Some(picker) = &mut self.picker {
+                picker.first(&arg)?;
+            }
         }
         let starts = match &mut self.first_peers {
             Some(peers) => Some(peers.starts(&self.expr, batch, self.first_rows)?),
@@ -267,12 +291,14 @@ impl Plan {
                 .ok_or_else(|| SqlError::Internal("a RANGE frame without its order".into()))?;
             order.push(column.values);
         }
-        if let Some(picked) = &mut self.picked {
-            let arg =
-                self.expr.evaluate_args(batch)?.into_iter().next().ok_or_else(|| {
-                    SqlError::Internal("a window function without its value".into())
-                })?;
-            picked.push(arg);
+        if self.picked.is_some() || self.picker.is_some() {
+            let arg = self.value_arg(batch)?;
+            if let Some(picker) = &mut self.picker {
+                picker.second(&arg, at)?;
+            }
+            if let Some(picked) = &mut self.picked {
+                picked.push(arg);
+            }
         }
         let starts = match &mut self.peers {
             Some(peers) => Some(peers.starts(&self.expr, batch, at)?),
@@ -477,6 +503,12 @@ impl Plan {
                 None => None,
                 Some(start) if start >= rows => Some(self.null.clone()),
                 Some(start) => match pick {
+                    Pick::FromEnd(_) | Pick::ValidAt(_) | Pick::ValidFromEnd(_) | Pick::Never => {
+                        let picker = self.picker.as_mut().ok_or_else(|| {
+                            SqlError::Internal("a window function without its picker".into())
+                        })?;
+                        picker.value(start, arrived, rows)?
+                    }
                     Pick::Last => Some(self.last_row.clone().unwrap_or_else(|| self.null.clone())),
                     Pick::At(after) => {
                         let at = start.saturating_add(*after);
@@ -670,6 +702,12 @@ impl SpilledPartition {
         self.rows += batch.num_rows() as u64;
         self.bytes += batch.get_array_memory_size() as u64;
         Ok(())
+    }
+
+    /// The bytes its pickers keep outside the buffers of the columns (`Picker::scalar_bytes`), which the operator
+    /// charges to the statement.
+    pub(crate) fn picked_bytes(&self) -> usize {
+        self.plans.iter().filter_map(|plan| plan.picker.as_ref()).map(Picker::scalar_bytes).sum()
     }
 
     /// The units of the budget one row costs, on average over the first pass.

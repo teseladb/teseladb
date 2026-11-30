@@ -76,7 +76,7 @@ const INLINE_BUFFER_IDS: usize = 16;
 ///
 /// ```rust
 /// # use teseladb_sqlplan::common::utils::memory::estimate_memory_size;
-/// # use std::collections::HashMap;
+/// # use teseladb_sqlplan::common::HashMap;
 ///
 /// let num_rows = 100;
 /// let fixed_size = std::mem::size_of::<HashMap<u64, u64>>();
@@ -777,26 +777,28 @@ impl BufferIdMap {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashSet, mem::size_of};
+    use std::mem::size_of;
 
     use super::estimate_memory_size;
+    use crate::common::HashSet;
 
     #[test]
     fn test_estimate_memory() {
-        // size (bytes): 48
+        // size (bytes): 64, the table's 32 and the node hasher's 32 (four keys)
         let fixed_size = size_of::<HashSet<u32>>();
+        assert_eq!(fixed_size, 64);
 
         // estimated buckets: 16 = (8 * 8 / 7).next_power_of_two()
         let num_elements = 8;
-        // size (bytes): 128 = 16 * 4 + 16 + 48
+        // size (bytes): 144 = 16 * 4 + 16 + 64
         let estimated = estimate_memory_size::<u32>(num_elements, fixed_size).unwrap();
-        assert_eq!(estimated, 128);
+        assert_eq!(estimated, 144);
 
         // estimated buckets: 64 = (40 * 8 / 7).next_power_of_two()
         let num_elements = 40;
-        // size (bytes): 368 = 64 * 4 + 64 + 48
+        // size (bytes): 384 = 64 * 4 + 64 + 64
         let estimated = estimate_memory_size::<u32>(num_elements, fixed_size).unwrap();
-        assert_eq!(estimated, 368);
+        assert_eq!(estimated, 384);
     }
 
     #[test]

@@ -223,11 +223,10 @@ pub fn merge_metadata_for_union<'a>(metadatas: impl IntoIterator<Item = &'a Meta
 ///
 /// # Example: Create [`FieldMetadata`] from a [`Field`]
 /// ```
-/// # use std::collections::HashMap;
 /// # use teseladb_sqlplan::common::metadata::FieldMetadata;
 /// # use teseladb_columns::datatypes::{Field, DataType};
 /// # let field = Field::new("c1", DataType::Int32, true)
-/// #  .with_metadata(HashMap::from([("foo".to_string(), "bar".to_string())]));
+/// #  .with_metadata([("foo".to_string(), "bar".to_string())]);
 /// // Create a new `FieldMetadata` instance from a `Field`
 /// let metadata = FieldMetadata::new_from_field(&field);
 /// // There is also a `From` impl:
@@ -447,16 +446,14 @@ mod tests {
 
     #[test]
     fn coerced_fields_metadata_merges_with_earlier_precedence() {
-        let a =
-            Field::new("a", DataType::Binary, true).with_metadata(crate::common::HashMap::from([
-                ("k".to_string(), "v1".to_string()),
-                ("only_a".to_string(), "a".to_string()),
-            ]));
-        let b =
-            Field::new("b", DataType::Binary, true).with_metadata(crate::common::HashMap::from([
-                ("k".to_string(), "v2".to_string()),
-                ("only_b".to_string(), "b".to_string()),
-            ]));
+        let a = Field::new("a", DataType::Binary, true).with_metadata([
+            ("k".to_string(), "v1".to_string()),
+            ("only_a".to_string(), "a".to_string()),
+        ]);
+        let b = Field::new("b", DataType::Binary, true).with_metadata([
+            ("k".to_string(), "v2".to_string()),
+            ("only_b".to_string(), "b".to_string()),
+        ]);
         let result = coerced_fields_metadata([&a, &b]).unwrap();
         assert_eq!(result.inner().get("k").map(String::as_str), Some("v1"));
         assert_eq!(result.inner().get("only_a").map(String::as_str), Some("a"));
@@ -467,7 +464,7 @@ mod tests {
     fn coerced_fields_metadata_skips_null_typed_fields() {
         let null = Field::new("null", DataType::Null, true);
         let b = Field::new("b", DataType::Binary, true)
-            .with_metadata(crate::common::HashMap::from([("k".to_string(), "v".to_string())]));
+            .with_metadata([("k".to_string(), "v".to_string())]);
         let result = coerced_fields_metadata([&null, &b]).unwrap();
         assert_eq!(result.inner().get("k").map(String::as_str), Some("v"));
     }
@@ -481,14 +478,10 @@ mod tests {
 
     #[test]
     fn coerced_fields_metadata_errors_on_differing_extension_names() {
-        let a =
-            Field::new("a", DataType::Binary, true).with_metadata(crate::common::HashMap::from([
-                (EXTENSION_TYPE_NAME_KEY.to_string(), "arrow.json".to_string()),
-            ]));
-        let b =
-            Field::new("b", DataType::Binary, true).with_metadata(crate::common::HashMap::from([
-                (EXTENSION_TYPE_NAME_KEY.to_string(), "geoarrow.wkb".to_string()),
-            ]));
+        let a = Field::new("a", DataType::Binary, true)
+            .with_metadata([(EXTENSION_TYPE_NAME_KEY.to_string(), "arrow.json".to_string())]);
+        let b = Field::new("b", DataType::Binary, true)
+            .with_metadata([(EXTENSION_TYPE_NAME_KEY.to_string(), "geoarrow.wkb".to_string())]);
         let err = coerced_fields_metadata([&a, &b]).unwrap_err();
         assert!(err.to_string().contains("arrow.json"), "{err}");
         assert!(err.to_string().contains("geoarrow.wkb"), "{err}");
@@ -500,15 +493,12 @@ mod tests {
         // extension name: byte-wise differences for the same name are
         // tolerated, and a bare extension name never picks up another
         // field's parameters.
-        let a =
-            Field::new("a", DataType::Binary, true).with_metadata(crate::common::HashMap::from([
-                (EXTENSION_TYPE_NAME_KEY.to_string(), "ext.type".to_string()),
-            ]));
-        let b =
-            Field::new("b", DataType::Binary, true).with_metadata(crate::common::HashMap::from([
-                (EXTENSION_TYPE_NAME_KEY.to_string(), "ext.type".to_string()),
-                (EXTENSION_TYPE_METADATA_KEY.to_string(), "{\"param\": 1}".to_string()),
-            ]));
+        let a = Field::new("a", DataType::Binary, true)
+            .with_metadata([(EXTENSION_TYPE_NAME_KEY.to_string(), "ext.type".to_string())]);
+        let b = Field::new("b", DataType::Binary, true).with_metadata([
+            (EXTENSION_TYPE_NAME_KEY.to_string(), "ext.type".to_string()),
+            (EXTENSION_TYPE_METADATA_KEY.to_string(), "{\"param\": 1}".to_string()),
+        ]);
         let result = coerced_fields_metadata([&a, &b]).unwrap();
         assert_eq!(
             result.inner().get(EXTENSION_TYPE_NAME_KEY).map(String::as_str),

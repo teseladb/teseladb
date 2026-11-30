@@ -2269,7 +2269,7 @@ mod tests {
         Constraint, Dependency, FunctionalDependence, FunctionalDependencies,
         RecursionUnnestOption, SchemaError, SqlError,
     };
-    use crate::expr::test::function_stub::sum;
+    use crate::expr::function_stub::sum;
     use teseladb_sqltest::assert_snapshot;
 
     #[test]
@@ -2953,7 +2953,7 @@ mod tests {
         let sum_over = |arg| {
             Expr::from(expr::WindowFunction::new(
                 crate::expr::WindowFunctionDefinition::AggregateUDF(
-                    crate::expr::test::function_stub::sum_udaf(),
+                    crate::expr::function_stub::sum_udaf(),
                 ),
                 vec![arg],
             ))
@@ -2975,7 +2975,7 @@ mod tests {
         let sum_over = |arg| {
             Expr::from(expr::WindowFunction::new(
                 crate::expr::WindowFunctionDefinition::AggregateUDF(
-                    crate::expr::test::function_stub::sum_udaf(),
+                    crate::expr::function_stub::sum_udaf(),
                 ),
                 vec![arg],
             ))

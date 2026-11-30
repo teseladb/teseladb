@@ -75,6 +75,23 @@ fn pull(reactor: usize) {
     }
 }
 
+/// Queues `piece` in the node's common queue of pieces (012 FR-039), for the first of its `reactors` reactors whose
+/// scheduling group of the folds gets the CPU ([`pull`]): the pieces of the folds and those of the SQL statements
+/// (025 FR-045) wait in this one queue and are taken in the order they came. `Err` with the piece when no reactor can
+/// take it (no engine runs).
+pub(crate) fn queue_piece(
+    reactors: usize,
+    piece: Box<dyn FnOnce() + Send>,
+) -> Result<(), Box<dyn FnOnce() + Send>> {
+    let wake = |reactor: usize| {
+        let shard = u32::try_from(reactor).unwrap_or(0);
+        let puller = Box::new(move |_stop: &crate::client_tasks::TaskStop| pull(reactor));
+        crate::client_tasks::spawn_fold(shard, puller).is_some()
+    };
+    let queued = Queued { since: Instant::now(), fold: piece };
+    PIECES.offer(reactors, queued, wake).map_err(|queued| queued.fold)
+}
+
 /// Documents of an aggregation's part a core folds at once: a part of `CORE_SCAN_PART` took the
 /// core 0.3 to 1 ms in one go, past its turn's quota, and the writes on that core waited behind
 /// it (p12's diagnosis: shards almost never asleep, 47 % of their CPU in scans).
@@ -488,13 +505,7 @@ impl ServerBackend {
         let h = super::NodeHandle { folds: None, fold_pieces: 0, ..self.h.clone() };
         let seed = self.rng ^ u64::from(turn);
         let fold = Box::new(move || ServerBackend::new(h, seed).fold_range_for(ask, to));
-        let wake = |reactor: usize| {
-            let shard = u32::try_from(reactor).unwrap_or(0);
-            let puller = Box::new(move |_stop: &crate::client_tasks::TaskStop| pull(reactor));
-            crate::client_tasks::spawn_fold(shard, puller).is_some()
-        };
-        let piece = Queued { since: Instant::now(), fold };
-        PIECES.offer(self.h.senders.len(), piece, wake).is_ok()
+        queue_piece(self.h.senders.len(), fold).is_ok()
     }
 
     /// The ranges of `pending` cut into the pieces the node's reactors fold (012 FR-039): each

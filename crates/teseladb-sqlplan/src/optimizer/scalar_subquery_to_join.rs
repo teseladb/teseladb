@@ -396,7 +396,7 @@ mod tests {
     use super::*;
     use crate::optimizer::test::*;
 
-    use crate::expr::test::function_stub::sum;
+    use crate::expr::function_stub::sum;
     use teseladb_columns::datatypes::DataType;
 
     use crate::assert_optimized_plan_eq_display_indent_snapshot;

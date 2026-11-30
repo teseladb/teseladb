@@ -23,10 +23,10 @@ use crate::format::arrow::arrow_reader::metrics::ArrowReaderMetrics;
 use crate::format::errors::Result;
 use std::any::Any;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 use teseladb_columns::array::{ArrayRef, BooleanArray, new_empty_array};
 use teseladb_columns::buffer::BooleanBufferBuilder;
+use teseladb_columns::hash_table::HashMap;
 use teseladb_columns::schema::DataType as ArrowType;
 
 /// Role of the cached array reader
@@ -113,7 +113,7 @@ impl CachedArrayReader {
             batch_size,
             selections: BooleanBufferBuilder::new(0),
             role,
-            local_cache: HashMap::new(),
+            local_cache: <HashMap<_, _>>::default(),
             metrics,
             cleaned_up_to: 0,
         }

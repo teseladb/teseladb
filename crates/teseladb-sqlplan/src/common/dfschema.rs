@@ -58,11 +58,11 @@ pub type DFSchemaRef = Rc<DFSchema>;
 /// ```rust
 /// use teseladb_columns::datatypes::{Field, Schema};
 /// use teseladb_sqlplan::common::DFSchema;
-/// use std::collections::HashMap;
+/// use teseladb_sqlplan::common::HashMap;
 ///
 /// let df_schema = DFSchema::from_unqualified_fields(
 ///     vec![Field::new("c1", teseladb_columns::datatypes::DataType::Int32, false)].into(),
-///     HashMap::new(),
+///     <HashMap<String, String>>::default(),
 /// )
 /// .unwrap();
 /// let schema: &Schema = df_schema.as_arrow();
@@ -808,7 +808,7 @@ impl DFSchema {
     /// ```
     /// use teseladb_columns::datatypes::{DataType, Field, Schema};
     /// use teseladb_sqlplan::common::DFSchema;
-    /// use std::collections::HashMap;
+    /// use teseladb_sqlplan::common::HashMap;
     ///
     /// let schema = DFSchema::from_unqualified_fields(
     ///     vec![
@@ -816,7 +816,7 @@ impl DFSchema {
     ///         Field::new("name", DataType::Utf8, true),
     ///     ]
     ///     .into(),
-    ///     HashMap::new(),
+    ///     <HashMap<String, String>>::default(),
     /// )
     /// .unwrap();
     ///
@@ -1269,8 +1269,8 @@ pub fn qualified_name(qualifier: Option<&TableReference>, name: &str) -> String 
 
 #[cfg(test)]
 mod tests {
-    use crate::assert_contains;
     use crate::common::HashMap;
+    use teseladb_sqltest::assert_contains;
 
     use super::*;
 

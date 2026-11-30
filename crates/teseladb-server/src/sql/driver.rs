@@ -160,6 +160,7 @@ pub fn statement_env(now_micros: i64, seed: u64, params: &SqlParams) -> Statemen
     let rows = batch_rows(params, dedicated());
     StatementEnv::new(now_micros, seed, MemoryAccount::new(usize::MAX))
         .with_batch_rows(rows)
+        .with_client_batch_rows(usize::try_from(params.batch_rows).ok())
         .with_operator_memory_limit(limit)
 }
 

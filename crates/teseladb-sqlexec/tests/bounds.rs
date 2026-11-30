@@ -1,6 +1,7 @@
 //! No step works on all the accumulated input (025 FR-027): a probe row of a hash join with more matches than its
 //! budget gives them over several steps, and the result is the same under any budget; an aggregation whose states
-//! grow with the strings it takes in spills before it holds more than the operator's limit.
+//! grow with the strings it takes in spills before it holds more than the operator's limit; an aggregation without
+//! keys, which cannot spill, fails with 146 only past the limit of its statement.
 
 mod sql;
 
@@ -99,6 +100,26 @@ fn an_aggregation_without_keys_past_the_statement_limit_fails_with_exceeded_memo
         .run_in(KEYLESS_LIST, Some(97), &small)
         .expect_err("1.8 MB of strings do not fit in a statement of 256 KiB");
     assert_eq!(code_of(&error), Some(EXCEEDED_MEMORY_LIMIT), "{error}");
+}
+
+#[test]
+fn an_aggregation_without_keys_fails_with_146_only_past_the_limit_of_its_statement() {
+    // One group cannot spill: some 1.8 MB of strings in it pass an operator limit of 64 KiB, and the aggregation
+    // goes on; only the statement's limit stops it (FR-034), as the original stops when its pool is full.
+    let catalogue = Catalogue::operators();
+    let sql = "SELECT cardinality(array_agg(concat(repeat(device, 300), _id))) FROM events";
+    for units in [None, Some(97u64)] {
+        let roomy = StatementEnv::new(1_700_000_000_000_000, 42, MemoryAccount::new(1 << 34))
+            .with_operator_memory_limit(64 << 10);
+        let (out, _) = catalogue
+            .run_in(sql, units, &roomy)
+            .unwrap_or_else(|e| panic!("only the statement's limit stops it ({units:?}): {e}"));
+        assert_eq!(text_rows(&out), vec![tables::events().len().to_string()]);
+        let tight = StatementEnv::new(1_700_000_000_000_000, 42, MemoryAccount::new(256 << 10))
+            .with_operator_memory_limit(64 << 10);
+        let error = catalogue.run_in(sql, units, &tight).expect_err("past the statement's limit");
+        assert_eq!(teseladb_sqlexec::error::code_of(&error), Some(146), "{error}");
+    }
 }
 
 #[test]

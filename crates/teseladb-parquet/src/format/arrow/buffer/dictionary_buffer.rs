@@ -18,7 +18,6 @@
 use crate::format::arrow::buffer::offset_buffer::OffsetBuffer;
 use crate::format::arrow::record_reader::buffer::ValuesBuffer;
 use crate::format::errors::{ParquetError, Result};
-use std::collections::HashMap as HbHashMap;
 use std::collections::hash_map::Entry;
 use std::hash::{BuildHasher, Hasher};
 use std::rc::Rc;
@@ -34,6 +33,7 @@ use teseladb_columns::array::{
 };
 use teseladb_columns::buffer::{ArrowNativeType, BooleanBuffer, Buffer, NullBuffer, ScalarBuffer};
 use teseladb_columns::downcast_integer;
+use teseladb_columns::hash_table::HashMap as HbHashMap;
 use teseladb_columns::hash_table::thread_keyed;
 use teseladb_columns::schema::DataType as ArrowType;
 

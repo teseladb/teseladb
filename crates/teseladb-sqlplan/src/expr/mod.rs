@@ -62,16 +62,17 @@ pub mod sort_properties {
 pub mod statistics {
     pub use crate::expr_common::statistics::*;
 }
+/// What the unit tests of the plan share: stubs of aggregate functions. Test code, kept under `tests/`, where the
+/// integration tests take it too.
+#[cfg(test)]
+#[path = "../../tests/support/function_stub.rs"]
+#[expect(missing_docs, reason = "test stubs, compiled only into the unit tests")]
+pub mod function_stub;
 mod predicate_bounds;
 /// The inputs for which a function gives a value.
 pub mod preimage;
 /// Equality and hashing of what is behind a shared pointer, by its value or by its address.
 pub mod ptr_eq;
-/// # Public Only for Internal Use:
-///
-/// This is not a public API and is for internal use only; see [API policy] for details.
-#[doc(hidden)]
-pub mod test;
 pub mod tree_node;
 pub mod type_coercion;
 /// Equality and hashing of the functions held behind a pointer.

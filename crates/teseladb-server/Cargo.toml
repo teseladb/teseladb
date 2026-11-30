@@ -223,6 +223,12 @@ harness = false
 name = "sql_secrets"
 harness = false
 
+# Its own `main`: nodes whose pieces are read where their fragment runs, by the reactors or by fold threads, each in
+# a process of its own (the size of a piece is set for the process).
+[[test]]
+name = "sql_pieces"
+harness = false
+
 [dependencies]
 teseladb-names = { workspace = true }
 teseladb-stages = { path = "../teseladb-stages" }
