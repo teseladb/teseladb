@@ -2088,7 +2088,9 @@ fn a_collection_named_pg_index_keeps_its_own_columns_unrewritten() {
     ]);
     let own =
         StatementCatalog::new("shop").with_table(TableName::new("shop", "pg_index"), &collection);
-    let sql = "SELECT indkey[indexrelid], i.indkey[indexrelid] FROM pg_index i";
+    // Each subscript has its alias: unqualified and qualified they are the same expression, and a projection
+    // takes each name once, as the original's planner asks.
+    let sql = "SELECT indkey[indexrelid] AS bare, i.indkey[indexrelid] AS qualified FROM pg_index i";
     let plan = plan_text(sql, &own);
     assert!(!plan.contains("+ Int64(1)"), "{plan}");
     // Without the collection, the name is the catalogue's, whose int2vector counts from 0.
