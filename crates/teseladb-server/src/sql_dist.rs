@@ -487,6 +487,9 @@ struct Hub {
     /// The fragments and partitions that ended well, with the counters their `SqlEnd` carried: `None` from a node
     /// that sends none (FR-039).
     ends: BTreeMap<u32, Option<RemoteCounters>>,
+    /// Each fragment or partition of a keyed cut opened again, with the one of the cut's first opening it stands for
+    /// (`EXPLAIN ANALYZE`, [`ends_by_first_opening`]).
+    aliases: BTreeMap<u32, u32>,
 }
 
 /// What places the next attempt of a fragment: the parts of the coordinator it reads.
@@ -744,6 +747,9 @@ struct StageTree {
     delivered: bool,
     /// The fragments of its leaves and its partitions, of its current opening.
     members: BTreeSet<u32>,
+    /// The fragments and partitions of its first opening, in the order they were opened: those `EXPLAIN ANALYZE`
+    /// recorded under its stages.
+    first: Vec<u32>,
 }
 
 /// What an opening of a keyed cut opened.
@@ -751,6 +757,23 @@ struct StageTree {
 struct Opened {
     /// The fragments of its leaves and its partitions.
     members: BTreeSet<u32>,
+    /// The same, in the order they were opened: an opening of the same cut again opens as many in the same order, so
+    /// the n-th of the one stands for the n-th of the other.
+    order: Vec<u32>,
+}
+
+/// `ends`, the counters the fragments and partitions of a statement sent, by the numbers `EXPLAIN ANALYZE` knows
+/// them by: a fragment of a keyed cut opened again (FR-055) counts as the fragment of the first opening it stands
+/// for (`aliases`), so its stage shows what the opening that finished counted.
+fn ends_by_first_opening(
+    ends: &BTreeMap<u32, Option<RemoteCounters>>,
+    aliases: &BTreeMap<u32, u32>,
+) -> BTreeMap<u32, Option<RemoteCounters>> {
+    ends.iter()
+        .map(|(fragment, counters)| {
+            (aliases.get(fragment).copied().unwrap_or(*fragment), counters.clone())
+        })
+        .collect()
 }
 
 /// `partitions` with each one on a node of `lost` moved to a partition left, in turn: as many partitions as before,
@@ -969,11 +992,13 @@ impl Hub {
                 self.send(node, credit_to_wire(self.statement, to, grant));
             }
             opened.members.insert(id);
+            opened.order.push(id);
         }
         for (leaf, place, exchange, first) in leaves {
             self.open_leaves(opener, place, leaf.spec.clone(), (exchange, first), &destinations)?;
             let count = u32::try_from(place.ranges.len()).unwrap_or(u32::MAX);
             opened.members.extend(first..first.saturating_add(count));
+            opened.order.extend(first..first.saturating_add(count));
         }
         let id = stages.as_mut().map(|stages| {
             stages.keyed(
@@ -1044,9 +1069,15 @@ impl Hub {
             }
             self.coordination.abandon(&members);
             self.receivers.remove(&old_out);
+            // What the abandoned opening counted goes: `EXPLAIN ANALYZE` shows the opening that finishes.
+            self.ends.retain(|fragment, _| !members.contains(fragment));
             match self.open_cut(&opener, &cut, &mut None) {
                 Ok((out, opened)) => {
                     if let Some(tree) = self.trees.get_mut(index) {
+                        // Each new fragment counts as the one of the first opening it stands for.
+                        for (&new, &first) in opened.order.iter().zip(&tree.first) {
+                            self.aliases.insert(new, first);
+                        }
                         tree.out = out;
                         tree.partitions = partitions;
                         tree.openings = tree.openings.saturating_add(1);
@@ -1227,6 +1258,7 @@ impl LeafFactory for Spread<'_> {
                 openings: 1,
                 delivered: false,
                 members: opened.members,
+                first: opened.order,
             });
             hub.trees.len() - 1
         };
@@ -1492,8 +1524,6 @@ pub struct SpreadRun {
     spill: SqlSpill,
     disk: Option<Box<dyn Disk>>,
     ended: bool,
-    /// The fragments and partitions it opened.
-    fragments: u32,
     /// With `Some`, it counts what its operators do ([`run_counted`]).
     counting: Option<Counting>,
 }
@@ -1585,6 +1615,7 @@ fn open_in(
         starts: BTreeMap::new(),
         prefer: placement.prefer.clone(),
         ends: BTreeMap::new(),
+        aliases: BTreeMap::new(),
     }));
     let mut spread = Spread {
         local: scans,
@@ -1601,7 +1632,6 @@ fn open_in(
     } else {
         instantiate_spread(plan, &mut spread, batch_rows).map(|root| (root, None))
     };
-    let fragments = hub.borrow().next_fragment;
     let recorded = spread.stages.take();
     let opened = built.and_then(|(root, stats)| {
         // The statement's store opens here, in its engine thread, which may wait for the shard's executor.
@@ -1632,7 +1662,6 @@ fn open_in(
         spill: SqlSpill::new(temp),
         disk,
         ended: false,
-        fragments,
         counting: stats.zip(recorded).map(|(stats, stages)| Counting { stats, stages }),
     })
 }
@@ -1670,11 +1699,10 @@ impl SpreadRun {
     fn wait_for_ends(&mut self, control: &Control) {
         let until = Instant::now() + ENDS_WAIT;
         loop {
-            let ended = self.hub.borrow().ends.len();
-            if ended >= self.fragments as usize
-                || Instant::now() >= until
-                || control.check().is_err()
-            {
+            // Every fragment and partition it still follows ended: those of an abandoned opening of a keyed cut are
+            // followed no more and never send their end (FR-055).
+            let ended = !matches!(self.hub.borrow().coordination.verdict(), Verdict::Running);
+            if ended || Instant::now() >= until || control.check().is_err() {
                 return;
             }
             self.hub.borrow_mut().wait();
@@ -1686,7 +1714,9 @@ impl SpreadRun {
         let Some(counting) = &self.counting else { return AnalyzeCounters::default() };
         let hub = self.hub.borrow();
         let peak = u64::try_from(self.env.memory.peak()).unwrap_or(u64::MAX);
-        counters_of(&counting.stages, &counting.stats, &hub.ends, peak)
+        // A keyed cut opened again counts under its stages as the opening that finished counted.
+        let ends = ends_by_first_opening(&hub.ends, &hub.aliases);
+        counters_of(&counting.stages, &counting.stats, &ends, peak)
     }
 
     /// Drives the plan in this engine thread until its root gives a batch (`Some`) or ends (`None`), parking on the
@@ -1776,6 +1806,21 @@ mod tests {
         assert_eq!(moved_partitions(&partitions, &BTreeSet::new()), Some(partitions.to_vec()));
         let all = BTreeSet::from([NodeId(1), NodeId(2), NodeId(3)]);
         assert_eq!(moved_partitions(&partitions, &all), None, "no partition is left");
+    }
+
+    #[test]
+    fn explain_analyze_counts_a_reopened_cut_under_the_fragments_of_its_first_opening() {
+        // Fragments 3 and 4 were a cut's first opening, which `EXPLAIN ANALYZE` recorded; 9 and 10 the opening that
+        // finished. Fragment 1, of a leaf outside the cut, keeps its number.
+        let counted = |rows: u64| {
+            let mut counters = RemoteCounters::default();
+            counters.held(rows);
+            Some(counters)
+        };
+        let ends = BTreeMap::from([(1, counted(1)), (9, counted(9)), (10, None)]);
+        let aliases = BTreeMap::from([(9, 3), (10, 4)]);
+        let by_first = ends_by_first_opening(&ends, &aliases);
+        assert_eq!(by_first, BTreeMap::from([(1, counted(1)), (3, counted(9)), (4, None)]));
     }
 
     #[test]
