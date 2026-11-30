@@ -357,6 +357,10 @@ fn drive(
                 return Ok(false);
             }
         }
+        // Rows or credits for the partition were dropped: it cannot give its rows whole.
+        if inbox.overflowed() {
+            return Err(sql_exchange::mailbox_overflow());
+        }
         partition.flush();
         if finished && partition.sender.waiting_frames() == 0 {
             if let (Some(counters), Some(stats)) = (counters.as_mut(), &stats) {

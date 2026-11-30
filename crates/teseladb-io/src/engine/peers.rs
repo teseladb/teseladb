@@ -44,7 +44,9 @@ use crate::handshake::{
     AcceptorOptions, HANDSHAKE_TIMEOUT, HandshakeError, Handshaked, JOIN_TIMEOUT, JoinRequest,
     validate,
 };
-use crate::peer::{Hello, PeerMsg, decode_frame, encode_frame, encode_frame_for};
+use crate::peer::{
+    Hello, PeerMsg, carries, decode_frame, encode_frame, encode_frame_for, version_for,
+};
 use crate::secure::PeerTls;
 
 /// Bytes an output stream of a peer connection buffers before it writes.
@@ -610,6 +612,9 @@ struct Conn {
     sock: Option<Rc<RefCell<ConnectedSocket>>>,
     /// The shard and number of the relay that holds it.
     relay: Option<(u32, u64)>,
+    /// The protocol version both nodes agreed on in its handshake: an SQL frame on a connection
+    /// below [`crate::peer::SQL_FRAMES_VERSION`] closes it.
+    version: u16,
 }
 
 enum LinkState {
@@ -737,12 +742,12 @@ impl Net {
                 NetEvent::Accepted(e) => {
                     self.learned.insert(e.got.hello.node_id, e.got.hello.peer_addr.clone());
                     let peer = e.got.hello.node_id;
-                    let token = self.add_conn(e.stream, peer, false, e.got.rest);
+                    let token = self.add_conn(e.stream, peer, false, e.got.version, e.got.rest);
                     self.deliver(token, logic, now);
                 }
                 NetEvent::Dialed(node, Ok(e)) => {
                     let version = e.got.version;
-                    let token = self.add_conn(e.stream, node, true, e.got.rest);
+                    let token = self.add_conn(e.stream, node, true, version, e.got.rest);
                     let link = self.links.entry(node).or_insert_with(Link::new);
                     link.state = LinkState::Up(token);
                     link.backoff_ms = 0;
@@ -772,6 +777,7 @@ impl Net {
                     out: None,
                     sock: None,
                     relay: Some(from),
+                    version: got.version,
                 };
                 self.conns.insert(token, conn);
                 self.relays.insert(from, token);
@@ -790,15 +796,29 @@ impl Net {
         }
     }
 
-    fn add_conn(&mut self, stream: Stream, peer: NodeId, outbound: bool, rest: Vec<u8>) -> u64 {
+    fn add_conn(
+        &mut self,
+        stream: Stream,
+        peer: NodeId,
+        outbound: bool,
+        version: u16,
+        rest: Vec<u8>,
+    ) -> u64 {
         let token = self.next_token;
         self.next_token += 1;
         let Stream { sock, input, output } = stream;
         let out = Rc::new(OutQueue::default());
         drop(make_coroutine(reader(input, token, self.io.clone())));
         drop(make_coroutine(writer(out.clone(), output, token, self.io.clone())));
-        let conn =
-            Conn { peer, outbound, rbuf: rest, out: Some(out), sock: Some(sock), relay: None };
+        let conn = Conn {
+            peer,
+            outbound,
+            rbuf: rest,
+            out: Some(out),
+            sock: Some(sock),
+            relay: None,
+            version,
+        };
         self.conns.insert(token, conn);
         token
     }
@@ -826,6 +846,8 @@ impl Net {
         let mut pos = 0;
         let valid = loop {
             match decode_frame(&conn.rbuf[pos..]) {
+                // A frame of a protocol the connection's nodes did not agree on is invalid there.
+                Ok(Some((msg, _))) if !carries(conn.version, &msg) => break false,
                 Ok(Some((msg, used))) => {
                     pos += used;
                     logic.on_peer(conn.peer, msg, now);
@@ -934,7 +956,7 @@ impl Net {
         // A forwarded request or answer larger than a frame goes in pieces to a node that reads
         // them (protocol 6). A frame that cannot be encoded even so is the logic's bug; it is
         // dropped like a lost message rather than taking the core down.
-        let version = self.links.get(&node).map_or(0, |l| l.version);
+        let version = version_for(self.links.get(&node).map_or(0, |l| l.version), msg);
         if encode_frame_for(msg, false, version, &mut frame).is_ok() {
             self.send_bytes(node, &frame, logic);
         }

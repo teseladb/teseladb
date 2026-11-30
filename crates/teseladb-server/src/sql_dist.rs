@@ -543,6 +543,10 @@ impl Hub {
         while let Some((from, frame)) = self.inbox.try_recv() {
             self.take(from, frame);
         }
+        // Frames were dropped: the statement cannot be answered whole, and ends.
+        if self.inbox.overflowed() {
+            self.fail(sql_exchange::mailbox_overflow());
+        }
     }
 
     /// Parks until a frame comes or `WAIT` passes.
@@ -1159,7 +1163,8 @@ fn open_in(
     opening: Opening<'_>,
 ) -> Result<SpreadRun> {
     let Opening { control, temp, placement, sizes: (seed, credit), counted } = opening;
-    let statement = (u128::from(placement.me.0) << 64) | u128::from(seed);
+    // The coordinator's node in the id: the nodes accept the end of the whole statement only from it.
+    let statement = sql_exchange::statement_id(placement.me, seed);
     let mut inbox = Inbox::open().map_err(|e| SqlError::Internal(e.to_string()))?;
     inbox.listen(Endpoint::Coordinator { statement });
     let hub = Rc::new(RefCell::new(Hub {

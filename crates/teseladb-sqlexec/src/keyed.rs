@@ -31,8 +31,8 @@ use crate::aggregate::{AggregateMode, HashAggregate};
 use crate::driver::Node;
 use crate::error;
 use crate::fragment::{
-    ExprSpec, FragmentSpec, OutKind, OutSpec, PartialSpec, SPEC_VERSION, StatementSpec, array, bad,
-    boolean, document, get, int, string,
+    ExprSpec, FragmentSpec, MAX_BATCH_ROWS, OutKind, OutSpec, PartialSpec, SPEC_VERSION,
+    StatementSpec, array, bad, boolean, document, get, int, string,
 };
 use crate::fragment_expr::{NodeFunctions, physical_of, spec_of};
 use crate::fragment_plan::{aggregation_of, fragment_operators, read_schema};
@@ -301,7 +301,7 @@ impl StageSpec {
             _ => return Err(bad("kind of keyed stage")),
         };
         let batch_rows = u32_of(stage, "batchRows")?;
-        if batch_rows == 0 {
+        if batch_rows == 0 || batch_rows > MAX_BATCH_ROWS {
             return Err(bad("batchRows"));
         }
         Ok(Self {
@@ -530,6 +530,16 @@ pub fn stage_operators(
             };
             let left = input_schema(left, functions, config)?;
             let right = input_schema(right, functions, config)?;
+            // The key columns come from another node: each names a column of its side, and both sides of a key have
+            // one type (the join indexes the columns by these numbers and compares their rows with one converter).
+            for (&l, &r) in left_keys.iter().zip(right_keys) {
+                let (Some(l), Some(r)) = (left.fields().get(l), right.fields().get(r)) else {
+                    return Err(bad("key column of a join"));
+                };
+                if l.data_type() != r.data_type() {
+                    return Err(bad("pair of keys of a join of one type"));
+                }
+            }
             let filter = match filter {
                 None => None,
                 Some(filter) => {

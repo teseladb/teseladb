@@ -316,6 +316,61 @@ fn what_cannot_be_spread_by_key_stays_at_the_coordinator_with_the_same_rows() {
 }
 
 #[test]
+fn a_join_stage_whose_keys_name_no_column_or_columns_of_two_types_is_refused_without_a_fault() {
+    // Before, a key number past the columns of its side reached `HashJoin::try_new`, which indexed the schema with it:
+    // a panic on the node that runs the partition.
+    let catalogue = Catalogue::operators();
+    let sql = "SELECT e._id, u.segment FROM events AS e JOIN users AS u ON e.user_id = u._id";
+    let (_, spread) = spread_rows(&catalogue, sql, layouts()[0].clone());
+    let stage = spread
+        .stages
+        .iter()
+        .find(|stage| matches!(stage.op, StageOp::HashJoin { .. }))
+        .expect("a join stage")
+        .clone();
+    let functions = node_functions();
+    let config = Rc::new(ConfigOptions::default());
+    let inputs = |stage: &StageSpec| -> Vec<Node> {
+        stage
+            .inputs
+            .iter()
+            .map(|input| {
+                let schema = teseladb_sqlexec::keyed::input_schema(input, &functions, &config)
+                    .expect("its schema");
+                Node::leaf(Box::new(BatchSource::new(schema, Vec::new())))
+            })
+            .collect()
+    };
+    stage_operators(&stage, inputs(&stage), &functions, &config).expect("the stage as it came");
+    let StageOp::HashJoin { right_keys, .. } = &stage.op else { unreachable!() };
+    let right_key = right_keys[0];
+    let mutated = |left: usize, right: usize| {
+        let mut wrong = stage.clone();
+        if let StageOp::HashJoin { left_keys, right_keys, .. } = &mut wrong.op {
+            left_keys[0] = left;
+            right_keys[0] = right;
+        }
+        StageSpec::decode(&wrong.encode().expect("encoded")).expect("it travels")
+    };
+    for wrong in [mutated(999, right_key), mutated(0, 999), mutated(usize::MAX >> 1, right_key)] {
+        stage_operators(&wrong, inputs(&wrong), &functions, &config).expect_err("refused");
+    }
+    // A left key of another type than its right key: `_id` of events against the right key.
+    let left_schema =
+        teseladb_sqlexec::keyed::input_schema(&stage.inputs[0], &functions, &config).expect("left");
+    let right_schema = teseladb_sqlexec::keyed::input_schema(&stage.inputs[1], &functions, &config)
+        .expect("right");
+    let other = left_schema
+        .fields()
+        .iter()
+        .position(|field| field.data_type() != right_schema.field(right_key).data_type());
+    if let Some(other) = other {
+        let wrong = mutated(other, right_key);
+        stage_operators(&wrong, inputs(&wrong), &functions, &config).expect_err("refused");
+    }
+}
+
+#[test]
 fn a_keyed_stage_that_is_not_one_or_names_an_unknown_function_is_refused() {
     StageSpec::decode(&[9, 0, 0, 0, 1, 2, 3, 4, 5]).expect_err("not BSON");
     let catalogue = Catalogue::operators();

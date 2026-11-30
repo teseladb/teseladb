@@ -44,8 +44,9 @@ use teseladb_types::{Bytes, NodeId};
 use crate::sql_exchange::{MAX_FRAME_ROWS_BYTES, batch_to_wire};
 use crate::sql_filters::DynamicFilter;
 
-/// Attempts of a leaf fragment before its statement ends with a `RetryableError`.
-pub const MAX_ATTEMPTS: u8 = 3;
+/// Attempts of a leaf fragment before its statement ends with a `RetryableError`: the receivers refuse a frame of any
+/// other attempt.
+pub const MAX_ATTEMPTS: u8 = teseladb_sqlexec::exchange::MAX_ATTEMPTS;
 
 /// The codes a fragment may end with that the coordinator retries on another attempt: the range's leader changed
 /// or moved (`NotWritablePrimary`, `InterruptedDueToReplStateChange`, `StaleConfig`, `NotPrimaryNoSecondaryOk`), the
@@ -453,6 +454,40 @@ fn partitioning(spec: &FragmentSpec, schema: &SchemaRef) -> Result<Partitioning>
     })
 }
 
+/// Whether the keys `[start, end)` lie inside `[outer_start, outer_end)`; an empty end is the end of the key space.
+pub fn span_within(start: &[u8], end: &[u8], outer_start: &[u8], outer_end: &[u8]) -> bool {
+    let ends_inside = outer_end.is_empty() || (!end.is_empty() && end <= outer_end);
+    let ordered = end.is_empty() || start <= end;
+    start >= outer_start && ends_inside && ordered
+}
+
+/// What a fragment frame from another node must hold before anything runs: an attempt the coordinator runs (1 to
+/// [`MAX_ATTEMPTS`]), a destination for its output (the sender indexes them by partition), and, on a retry, pieces
+/// inside the span of its specification (they are read as they come: a piece outside it would read keys of another
+/// collection than the one the user was authorized on).
+fn check_frame(frame: &SqlFragment, spec: &FragmentSpec) -> Result<()> {
+    if frame.attempt == 0 || frame.attempt > MAX_ATTEMPTS {
+        return Err(coded::internal(format!(
+            "fragment {} opened at attempt {}, outside 1 to {MAX_ATTEMPTS}",
+            frame.fragment, frame.attempt
+        )));
+    }
+    if frame.outputs.is_empty() {
+        return Err(coded::internal(format!(
+            "fragment {} opened without a destination",
+            frame.fragment
+        )));
+    }
+    let (start, end) = (&spec.scan.start, &spec.scan.end);
+    if frame.pieces.iter().any(|piece| !span_within(&piece.start, &piece.end, start, end)) {
+        return Err(coded::internal(format!(
+            "fragment {} retried with a piece outside its span",
+            frame.fragment
+        )));
+    }
+    Ok(())
+}
+
 impl FragmentRun {
     /// Opens the fragment `frame` came with from `coordinator`.
     ///
@@ -466,6 +501,7 @@ impl FragmentRun {
         host: &mut dyn FragmentHost,
     ) -> Result<Self> {
         let spec = FragmentSpec::decode(&frame.spec)?;
+        check_frame(&frame, &spec)?;
         host.admit(&frame, &spec)?;
         let schema = host.output_schema(&spec)?;
         let mark = read_mark(&frame);
@@ -965,7 +1001,9 @@ impl Coordination {
                 body: SqlBatchBody::Pieces(pieces),
                 ..
             }) => {
+                // Only the node that runs the attempt tells its pieces: the next attempt reads them as they are.
                 if let Some(leaf) = self.leaves.get_mut(sender)
+                    && leaf.node == from
                     && leaf.frame.attempt == *attempt
                     && leaf.frame.pieces.is_empty()
                 {
@@ -974,8 +1012,11 @@ impl Coordination {
                 Vec::new()
             }
             SqlFrame::End { fragment: Some(fragment), reason, .. } => {
-                if self.stages.contains_key(fragment) {
-                    self.stage_ended(*fragment, reason);
+                if let Some(&(node, _)) = self.stages.get(fragment) {
+                    // The end of a partition counts only from the node that runs it, as a leaf's does.
+                    if node == from {
+                        self.stage_ended(*fragment, reason);
+                    }
                     return Vec::new();
                 }
                 let Some(leaf) = self.leaves.get_mut(fragment) else {

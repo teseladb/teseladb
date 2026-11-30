@@ -440,3 +440,205 @@ fn rows_encoded_by_another_sender_of_the_exchange_go_out_as_the_rows_of_a_pushed
         assert_eq!(drain(&mut queued), drain(&mut pushed));
     }
 }
+
+/// The first frame a sender of `attempt` sends with a credit far above the receiver's.
+fn frame_of_attempt(attempt: u8) -> BatchFrame {
+    let mut sender =
+        ExchangeSender::try_new(7, 0, attempt, Partitioning::Gather, 1, numbers_schema(), 42)
+            .expect("a sender");
+    sender.grant(0, 1 << 30);
+    sender.push(0, &numbers(1000, 1000)[0]).expect("pushed");
+    sender.next_frame().expect("a frame").1
+}
+
+#[test]
+fn a_frame_of_an_attempt_the_coordinator_never_runs_ends_the_statement() {
+    use teseladb_sqlexec::exchange::MAX_ATTEMPTS;
+    for attempt in [0, MAX_ATTEMPTS + 1, u8::MAX] {
+        let mut receiver = receiver(1);
+        let error = receiver.receive(frame_of_attempt(attempt)).expect_err("attempt out of range");
+        assert_eq!(code_of(&error), Some(INTERNAL_ERROR), "attempt {attempt}: {error}");
+    }
+    for attempt in 1..=MAX_ATTEMPTS {
+        receiver(1).receive(frame_of_attempt(attempt)).expect("an attempt the coordinator runs");
+    }
+}
+
+#[test]
+fn a_sender_cannot_pass_its_credit_by_naming_new_attempts() {
+    // Before, every attempt number a frame named opened a ledger with the whole credit: a hostile sender that
+    // ignored its credit sent 255 times the credit before the receiver said a word.
+    let one = frame_of_attempt(1).bytes.len() as u64;
+    let mut receiver = ExchangeReceiver::try_new(7, 1, one, numbers_schema()).expect("a receiver");
+    let mut refused = None;
+    for attempt in 1..=u8::MAX {
+        if let Err(error) = receiver.receive(frame_of_attempt(attempt)) {
+            refused = Some(attempt);
+            assert_eq!(code_of(&error), Some(INTERNAL_ERROR), "{error}");
+            break;
+        }
+    }
+    let used = refused.expect("the receiver refuses an attempt");
+    assert!(used <= teseladb_sqlexec::exchange::MAX_ATTEMPTS + 1, "refused only at attempt {used}");
+}
+
+/// The frames of a sender of one chunk of 2,000 rows in two batches, its end and the sender's end.
+fn one_chunk_and_end() -> Vec<BatchFrame> {
+    let mut sender = sender(0, Partitioning::Gather, 1);
+    sender.grant(0, 1 << 30);
+    for batch in numbers(2000, 1000) {
+        sender.push(0, &batch).expect("pushed");
+    }
+    sender.end_chunk(0);
+    sender.finish();
+    drain(&mut sender).into_iter().map(|(_, frame)| frame).collect()
+}
+
+#[test]
+fn a_sender_that_ends_with_a_chunk_not_whole_ends_the_statement() {
+    // The frame that closes chunk 0 is lost: before, the receiver took the sender's end, said it was finished and the
+    // rows of the chunk were missing without an error.
+    let mut frames = one_chunk_and_end();
+    let closing = frames.iter().position(|frame| frame.last_of_chunk).expect("the chunk's mark");
+    frames.remove(closing);
+    let mut receiver = receiver(1);
+    let mut outcome = Ok(());
+    for frame in frames {
+        outcome = receiver.receive(frame);
+        if outcome.is_err() {
+            break;
+        }
+    }
+    let error = outcome.expect_err("the end of a sender with a chunk half sent");
+    assert_eq!(code_of(&error), Some(INTERNAL_ERROR), "{error}");
+    assert!(!receiver.is_finished());
+}
+
+#[test]
+fn a_frame_after_its_senders_end_ends_the_statement() {
+    let frames = one_chunk_and_end();
+    let mut receiver = receiver(1);
+    for frame in frames.iter().cloned() {
+        receiver.receive(frame).expect("received");
+    }
+    assert!(receiver.is_finished());
+    for again in [frames.last().cloned().expect("the end"), frames[0].clone()] {
+        let error = receiver.receive(again).expect_err("a frame after the end");
+        assert_eq!(code_of(&error), Some(INTERNAL_ERROR), "{error}");
+    }
+}
+
+#[test]
+fn credit_granted_past_the_largest_number_saturates_and_a_grant_to_no_partition_is_ignored() {
+    let mut sender = sender(0, Partitioning::Gather, 1);
+    sender.grant(0, u64::MAX);
+    sender.grant(0, u64::MAX);
+    sender.grant(1, u64::MAX);
+    sender.grant(usize::MAX, 1);
+    sender.push(0, &numbers(1000, 1000)[0]).expect("pushed");
+    assert!(sender.next_frame().is_some(), "the saturated credit lets the frame go");
+}
+
+#[test]
+fn rows_of_a_frame_that_are_not_rows_of_its_schema_end_the_statement_without_a_fault() {
+    // Before, the receiver handed another node's bytes to the row decoders, which index them as well formed: a row
+    // cut short stopped the node (panics abort it) instead of failing the statement.
+    let good = frame_of_attempt(1);
+    let first_row_len =
+        u32::from_le_bytes([good.bytes[0], good.bytes[1], good.bytes[2], good.bytes[3]]) as usize;
+    let mut hostile: Vec<Vec<u8>> = vec![
+        vec![1, 2, 3],
+        vec![4, 0, 0, 0, 1, 2, 3, 4],
+        vec![0xff, 0xff, 0xff, 0x7f, 1],
+        good.bytes[..4 + first_row_len - 1].to_vec(),
+    ];
+    // The first row with its text's sentinel saying a block holds more than a block.
+    let mut long_block = good.bytes[..4 + first_row_len].to_vec();
+    let text_at = 4 + 9 + 9;
+    long_block[text_at] = 2;
+    long_block.truncate(text_at + 1);
+    long_block.extend_from_slice(&[b'1'; 8]);
+    long_block.push(200);
+    let len = u32::try_from(long_block.len() - 4).expect("small");
+    long_block[..4].copy_from_slice(&len.to_le_bytes());
+    hostile.push(long_block);
+    for bytes in hostile {
+        let frame = BatchFrame { bytes: bytes.clone(), ..good.clone() };
+        let error = receiver(1).receive(frame).expect_err("not rows");
+        assert_eq!(code_of(&error), Some(INTERNAL_ERROR), "{bytes:?}: {error}");
+    }
+    receiver(1).receive(good).expect("the rows a sender writes");
+}
+
+/// A frame without rows of `chunk`, first of its chunk, that closes it or not.
+fn empty_frame(chunk: u32, last_of_chunk: bool) -> BatchFrame {
+    BatchFrame {
+        exchange: 7,
+        sender: 0,
+        attempt: 1,
+        chunk,
+        seq: 0,
+        last_of_chunk,
+        last_of_sender: false,
+        bytes: Vec::new(),
+    }
+}
+
+#[test]
+fn frames_without_rows_do_not_grow_the_table_of_chunks() {
+    use teseladb_sqlexec::exchange::MAX_EMPTY_OPENINGS;
+    // Before, each frame without rows of a new chunk kept an entry: they cost no credit, so a sender grew the table
+    // without bound.
+    let mut marks = receiver(1);
+    for chunk in 0..200_000 {
+        marks.receive(empty_frame(chunk, true)).expect("a chunk with no row here");
+    }
+    assert_eq!(marks.chunks_held(), 0, "a chunk with no row keeps nothing");
+    let mut openings = receiver(1);
+    let mut refused = None;
+    for chunk in 0..(MAX_EMPTY_OPENINGS + 10) {
+        if let Err(error) = openings.receive(empty_frame(chunk, false)) {
+            assert_eq!(code_of(&error), Some(INTERNAL_ERROR), "{error}");
+            refused = Some(chunk);
+            break;
+        }
+    }
+    assert_eq!(refused, Some(MAX_EMPTY_OPENINGS));
+    assert!(openings.chunks_held() <= MAX_EMPTY_OPENINGS as usize);
+}
+
+#[test]
+fn a_hash_exchange_whose_partitions_get_no_row_of_most_chunks_keeps_only_the_chunks_with_rows() {
+    let mut sender = sender(0, Partitioning::Hash { keys: vec![1] }, 8);
+    let mut receivers: Vec<_> = (0..8).map(|_| receiver(1)).collect();
+    for partition in 0..8 {
+        sender.grant(partition, 1 << 30);
+    }
+    // One row per chunk: seven partitions of eight get only its mark.
+    for (chunk, batch) in numbers(300, 1).into_iter().enumerate() {
+        sender.push(chunk as u32, &batch).expect("pushed");
+        sender.end_chunk(chunk as u32);
+    }
+    sender.finish();
+    for (partition, frame) in drain(&mut sender) {
+        receivers[partition].receive(frame).expect("received");
+    }
+    let mut all = Vec::new();
+    let mut held = 0;
+    for receiver in &mut receivers {
+        held += receiver.chunks_held();
+        all.extend(ints(&delivered(receiver), 0));
+        assert!(receiver.is_finished());
+    }
+    all.sort();
+    assert_eq!(all, (0..300).map(Some).collect::<Vec<_>>());
+    assert_eq!(held, 300, "one chunk kept per row, not one per partition");
+}
+
+#[test]
+fn a_mark_of_the_end_of_chunks_that_does_not_end_its_sender_ends_the_statement() {
+    let mut end = one_chunk_and_end().pop().expect("the end");
+    end.last_of_sender = false;
+    let error = receiver(1).receive(end).expect_err("an end that is not one");
+    assert_eq!(code_of(&error), Some(INTERNAL_ERROR), "{error}");
+}

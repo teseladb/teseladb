@@ -63,6 +63,7 @@ use crate::sql_exchange::{self, Endpoint, Inbox, PiecePost};
 use crate::sql_filters::DynamicFilter;
 use crate::sql_fragments::{
     AwayPiece, FragmentHost, FragmentRun, PieceOut, Progress, end_frame, piece_failed, read_away,
+    span_within,
 };
 
 /// How long the loop of a fragment parks at most while it waits for a frame: it looks at its deadline and at the
@@ -330,6 +331,12 @@ fn run(handle: NodeHandle, (coordinator, seen): (NodeId, u64), frame: SqlFragmen
                 return;
             }
         }
+        // Frames for the fragment were dropped (its credits, its filters, its end): it ends and says why.
+        if inbox.overflowed() {
+            let error = sql_exchange::mailbox_overflow();
+            sql_exchange::send(me, coordinator, end_frame(statement, fragment, &error));
+            return;
+        }
         while let Some(out) = inbox.try_piece() {
             heard = true;
             run.on_piece(if host.copies_away() { on_shard(out) } else { out });
@@ -585,6 +592,20 @@ impl FragmentHost for NodeHost {
         let entry = self.backend.collection(&ns).map_err(from_command)?.ok_or_else(|| {
             coded(26, "NamespaceNotFound", format!("table '{}' not found", spec.scan.collection))
         })?;
+        // The keys the fragment reads are the collection's documents (of one of its partitions): the user is
+        // authorized below on the collection the specification names, and a span of other keys would read another
+        // collection's documents, or its indexes, under that authorization.
+        let (first, past) = teseladb_wire::commands::query::documents_of(&entry);
+        let spans = teseladb_wire::commands::partition_spans(&mut self.backend, &first, &past)
+            .unwrap_or_else(|| vec![(first, past)]);
+        let (start, end) = (&spec.scan.start, &spec.scan.end);
+        if !spans.iter().any(|(first, past)| span_within(start, end, first, past)) {
+            return Err(coded(
+                13,
+                "Unauthorized",
+                format!("a fragment of {} reads keys that are not its documents", ns.coll),
+            ));
+        }
         if spec.scan.schema_version > 0 {
             let kept = self
                 .backend

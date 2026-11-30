@@ -39,8 +39,51 @@ pub const MAX_FRAME_ROWS_BYTES: usize = MAX_SQL_FRAME_LEN - 64;
 /// Frames of one statement that may wait for their endpoint on a node.
 pub const MAX_HELD_FRAMES: usize = 4096;
 
+/// Frames that may wait for their endpoint on a node, of all its statements together: the bound per statement does
+/// not bound frames of statements whose endpoints never come (a peer's frames for a statement that does not run here).
+pub const MAX_HELD_FRAMES_ON_NODE: usize = 16 * MAX_HELD_FRAMES;
+
+/// Bytes that may wait for their endpoints on a node (rows, filters, lists of pieces, and a fixed cost per frame).
+pub const MAX_HELD_BYTES_ON_NODE: usize = 256 << 20;
+
+/// What a waiting frame costs besides its variable bytes.
+const HELD_FRAME_COST: usize = 64;
+
 /// Statements whose end a node remembers, to drop their late frames.
 const ENDED_REMEMBERED: usize = 4096;
+
+/// The node that coordinates `statement`: a coordinator numbers its statements with its node in the high 64 bits
+/// (`sql_dist`, `(node << 64) | seed`).
+pub fn coordinator_of(statement: u128) -> NodeId {
+    NodeId(u64::try_from(statement >> 64).unwrap_or(u64::MAX))
+}
+
+/// The id of a statement that `node` coordinates, with `seed` in its low 64 bits.
+pub fn statement_id(node: NodeId, seed: u64) -> u128 {
+    (u128::from(node.0) << 64) | u128::from(seed)
+}
+
+/// The bytes a frame holds while it waits for its endpoint.
+fn held_size(frame: &SqlFrame) -> usize {
+    let span = |s: &teseladb_io::peer::KeySpan| s.start.len() + s.end.len();
+    HELD_FRAME_COST
+        + match frame {
+            SqlFrame::Fragment(f) => f.spec.len() + f.pieces.iter().map(span).sum::<usize>(),
+            SqlFrame::Batch(SqlBatch { body: SqlBatchBody::Rows(rows), .. }) => rows.len(),
+            SqlFrame::Batch(SqlBatch { body: SqlBatchBody::Pieces(pieces), .. }) => {
+                pieces.iter().map(|(_, s)| 4 + span(s)).sum()
+            }
+            SqlFrame::Credit { .. } => 0,
+            SqlFrame::Filter { column, filter, .. } => column.len() + filter.len(),
+            SqlFrame::End { reason, counters, .. } => {
+                counters.len()
+                    + match reason {
+                        teseladb_io::peer::SqlEndReason::Error { message, .. } => message.len(),
+                        _ => 0,
+                    }
+            }
+        }
+}
 
 /// The port's frame of `frame`, of `statement`, to `partition`.
 pub fn batch_to_wire(statement: u128, partition: u32, frame: &BatchFrame) -> SqlFrame {
@@ -171,8 +214,16 @@ pub enum Route {
 #[derive(Debug, Default)]
 pub struct Router {
     routes: HashMap<Endpoint, (u32, u64)>,
-    held: HashMap<Endpoint, Vec<(NodeId, SqlFrame)>>,
+    /// The frames waiting, by statement and endpoint.
+    held: HashMap<u128, HashMap<Endpoint, Vec<(NodeId, SqlFrame)>>>,
     held_of: HashMap<u128, usize>,
+    /// The statements with frames waiting, oldest first: when the node's bound is reached, the frames of the oldest
+    /// go first (a statement that never came to this node does not keep its frames for ever). It may name statements
+    /// that wait no more; they are skipped, and swept when they outnumber those that wait.
+    held_order: VecDeque<u128>,
+    /// Frames and bytes waiting, of every statement.
+    held_total: usize,
+    held_bytes: usize,
     ended: HashSet<u128>,
     ended_order: VecDeque<u128>,
     dropped: u64,
@@ -187,16 +238,76 @@ impl Router {
         mailbox: u64,
     ) -> Vec<(NodeId, SqlFrame)> {
         self.routes.insert(endpoint, (shard, mailbox));
-        let waited = self.held.remove(&endpoint).unwrap_or_default();
-        if !waited.is_empty()
-            && let Some(count) = self.held_of.get_mut(&endpoint.statement())
-        {
-            *count -= waited.len();
+        let statement = endpoint.statement();
+        let waited = match self.held.get_mut(&statement) {
+            Some(endpoints) => {
+                let waited = endpoints.remove(&endpoint).unwrap_or_default();
+                if endpoints.is_empty() {
+                    self.held.remove(&statement);
+                }
+                waited
+            }
+            None => Vec::new(),
+        };
+        self.released(statement, &waited);
+        waited
+    }
+
+    /// `frames` of `statement` wait no more.
+    fn released(&mut self, statement: u128, frames: &[(NodeId, SqlFrame)]) {
+        if frames.is_empty() {
+            return;
+        }
+        let bytes: usize = frames.iter().map(|(_, frame)| held_size(frame)).sum();
+        self.held_total = self.held_total.saturating_sub(frames.len());
+        self.held_bytes = self.held_bytes.saturating_sub(bytes);
+        if let Some(count) = self.held_of.get_mut(&statement) {
+            *count = count.saturating_sub(frames.len());
             if *count == 0 {
-                self.held_of.remove(&endpoint.statement());
+                self.held_of.remove(&statement);
             }
         }
-        waited
+    }
+
+    /// Drops every frame of `statement` that waits; gives how many there were.
+    fn drop_held(&mut self, statement: u128) -> usize {
+        let gone: Vec<(NodeId, SqlFrame)> = self
+            .held
+            .remove(&statement)
+            .into_iter()
+            .flat_map(|endpoints| endpoints.into_values())
+            .flatten()
+            .collect();
+        self.released(statement, &gone);
+        self.held_of.remove(&statement);
+        gone.len()
+    }
+
+    /// Makes room for a frame of `size` bytes of `statement` under the node's bounds, dropping the frames of the
+    /// statements that wait longest; `false` when the room would only come from `statement` itself.
+    fn room_for(&mut self, statement: u128, size: usize) -> bool {
+        let full = |router: &Router| {
+            router.held_total >= MAX_HELD_FRAMES_ON_NODE
+                || router.held_bytes.saturating_add(size) > MAX_HELD_BYTES_ON_NODE
+        };
+        while full(self) {
+            let Some(oldest) = self.held_order.pop_front() else { return false };
+            if oldest == statement && self.held_of.contains_key(&statement) {
+                self.held_order.push_front(oldest);
+                return false;
+            }
+            let gone = self.drop_held(oldest);
+            self.dropped += gone as u64;
+        }
+        true
+    }
+
+    /// Leaves in the order of waiting only the statements that wait, each once, at its oldest place.
+    fn sweep_order(&mut self) {
+        let mut seen = HashSet::new();
+        let held_of = &self.held_of;
+        self.held_order
+            .retain(|statement| held_of.contains_key(statement) && seen.insert(*statement));
     }
 
     /// `endpoint` reads no more from `mailbox` of `shard`. A route that another mailbox took since (the next attempt
@@ -211,8 +322,7 @@ impl Router {
     /// will be.
     pub fn forget(&mut self, statement: u128) {
         self.routes.retain(|endpoint, _| endpoint.statement() != statement);
-        self.held.retain(|endpoint, _| endpoint.statement() != statement);
-        self.held_of.remove(&statement);
+        self.drop_held(statement);
         if self.ended.insert(statement) {
             self.ended_order.push_back(statement);
             if self.ended_order.len() > ENDED_REMEMBERED
@@ -231,7 +341,12 @@ impl Router {
 
     /// Frames waiting for their endpoint.
     pub fn held_frames(&self) -> usize {
-        self.held_of.values().sum()
+        self.held_total
+    }
+
+    /// Bytes of the frames waiting for their endpoint, with the fixed cost of each.
+    pub fn held_bytes(&self) -> usize {
+        self.held_bytes
     }
 
     /// Frames dropped because their statement ended or too many waited.
@@ -292,6 +407,11 @@ impl Router {
                     return Route::Each(each);
                 }
             }
+            SqlFrame::End { fragment: None, .. } if from != coordinator_of(statement) => {
+                // Only the statement's coordinator ends all of it: its node is in the statement's id.
+                self.dropped += 1;
+                return Route::Dropped;
+            }
             SqlFrame::End { fragment: None, .. } => {
                 let each: Vec<(u32, u64)> = self
                     .routes
@@ -308,13 +428,23 @@ impl Router {
         if let Some(&(shard, mailbox)) = self.routes.get(&endpoint) {
             return Route::To { shard, mailbox };
         }
-        let count = self.held_of.entry(statement).or_insert(0);
-        if *count >= MAX_HELD_FRAMES {
+        let count = self.held_of.get(&statement).copied().unwrap_or(0);
+        let size = held_size(&frame);
+        if count >= MAX_HELD_FRAMES || !self.room_for(statement, size) {
             self.dropped += 1;
             return Route::Dropped;
         }
-        *count += 1;
-        self.held.entry(endpoint).or_default().push((from, frame));
+        // `room_for` drops the frames of other statements only: this one's count stands.
+        self.held_of.insert(statement, count + 1);
+        if count == 0 {
+            self.held_order.push_back(statement);
+            if self.held_order.len() > 2 * self.held_of.len() + 64 {
+                self.sweep_order();
+            }
+        }
+        self.held_total += 1;
+        self.held_bytes += size;
+        self.held.entry(statement).or_default().entry(endpoint).or_default().push((from, frame));
         Route::Held
     }
 }
@@ -453,11 +583,66 @@ pub fn forget(statement: u128) {
 /// on its endpoints, since an end that came while it was being opened reached none of them.
 pub fn has_ended(statement: u128) -> bool {
     router().has_ended(statement)
+/// Frames one mailbox may hold before its reader takes them.
+pub const MAX_MAILBOX_FRAMES: usize = 65_536;
+
+/// Bytes one mailbox may hold before its reader takes them (counted as the router counts waiting frames).
+pub const MAX_MAILBOX_BYTES: usize = 256 << 20;
+
+/// The frames of one mailbox, bounded: a reader that falls behind (or peers that send past their credit faster than it
+/// reads) makes it overflow rather than grow without bound. Once it overflowed it takes no more frames, and its
+/// reader ends its statement with [`mailbox_overflow`].
+#[derive(Debug, Default)]
+pub struct MailboxQueue {
+    frames: VecDeque<(NodeId, SqlFrame)>,
+    bytes: usize,
+    overflowed: bool,
+}
+
+impl MailboxQueue {
+    /// Takes `frame` from `from`; `false` when the queue is full (it overflowed, now or before) and drops it.
+    pub fn push(&mut self, from: NodeId, frame: SqlFrame) -> bool {
+        let size = held_size(&frame);
+        if self.overflowed
+            || self.frames.len() >= MAX_MAILBOX_FRAMES
+            || self.bytes.saturating_add(size) > MAX_MAILBOX_BYTES
+        {
+            self.overflowed = true;
+            return false;
+        }
+        self.bytes += size;
+        self.frames.push_back((from, frame));
+        true
+    }
+
+    /// The oldest frame.
+    pub fn pop(&mut self) -> Option<(NodeId, SqlFrame)> {
+        let (from, frame) = self.frames.pop_front()?;
+        self.bytes = self.bytes.saturating_sub(held_size(&frame));
+        Some((from, frame))
+    }
+
+    /// Whether a frame was dropped because the queue was full.
+    pub fn overflowed(&self) -> bool {
+        self.overflowed
+    }
+
+    /// Frames and bytes it holds.
+    pub fn held(&self) -> (usize, usize) {
+        (self.frames.len(), self.bytes)
+    }
+}
+
+/// The error a statement ends with when one of its mailboxes overflowed: its frames are no longer all there.
+pub fn mailbox_overflow() -> teseladb_sqlplan::common::SqlError {
+    teseladb_sqlexec::error::exceeded_memory_limit(format!(
+        "a mailbox of the statement's exchange passed {MAX_MAILBOX_FRAMES} frames or {MAX_MAILBOX_BYTES} bytes"
+    ))
 }
 
 #[derive(Default)]
 struct Mailbox {
-    frames: VecDeque<(NodeId, SqlFrame)>,
+    frames: MailboxQueue,
     /// What the pieces of its fragment read away gave (025 FR-045), as they came.
     pieces: VecDeque<PieceOut>,
     waiter: Option<answer::Sender<()>>,
@@ -515,7 +700,10 @@ fn post(shard: u32, mailbox: u64, from: NodeId, frame: SqlFrame) {
         Box::new(move || {
             MAILBOXES.with(|boxes| {
                 if let Some(mailbox) = boxes.borrow_mut().get_mut(&mailbox) {
-                    mailbox.frames.push_back((from, frame));
+                    if !mailbox.frames.push(from, frame) {
+                        DROPPED.fetch_add(1, Ordering::Relaxed);
+                    }
+                    // Woken also on an overflow: its reader ends the statement.
                     mailbox.wake();
                 }
             });
@@ -557,14 +745,21 @@ impl Inbox {
         let waited = router().register(endpoint, self.shard, self.id);
         MAILBOXES.with(|boxes| {
             if let Some(mailbox) = boxes.borrow_mut().get_mut(&self.id) {
-                mailbox.frames.extend(waited);
+                for (from, frame) in waited {
+                    mailbox.frames.push(from, frame);
+                }
             }
         });
     }
 
     /// The next frame, if one is here.
     pub fn try_recv(&self) -> Option<(NodeId, SqlFrame)> {
-        MAILBOXES.with(|boxes| boxes.borrow_mut().get_mut(&self.id)?.frames.pop_front())
+        MAILBOXES.with(|boxes| boxes.borrow_mut().get_mut(&self.id)?.frames.pop())
+    }
+
+    /// Whether the mailbox overflowed ([`MailboxQueue`]): its reader ends the statement with [`mailbox_overflow`].
+    pub fn overflowed(&self) -> bool {
+        MAILBOXES.with(|boxes| boxes.borrow().get(&self.id).is_some_and(|m| m.frames.overflowed()))
     }
 
     /// Where the pieces of this mailbox's fragment read away send what they read.
@@ -582,13 +777,13 @@ impl Inbox {
     }
 
     /// The next frame, waiting for it until `deadline` (the engine thread parks meanwhile). `None` also once a
-    /// piece read away gave something ([`Inbox::try_piece`]).
+    /// piece read away gave something ([`Inbox::try_piece`]), and once the mailbox overflowed ([`Inbox::overflowed`]).
     pub fn recv_until(&self, deadline: Instant) -> Option<(NodeId, SqlFrame)> {
         loop {
             if let Some(frame) = self.try_recv() {
                 return Some(frame);
             }
-            if self.has_pieces() {
+            if self.has_pieces() || self.overflowed() {
                 return None;
             }
             let (tx, rx) = answer::channel::<()>();

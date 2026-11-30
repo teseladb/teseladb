@@ -16,11 +16,16 @@
 mod receiver;
 mod sender;
 
-pub use receiver::ExchangeReceiver;
+pub use receiver::{ExchangeReceiver, MAX_EMPTY_OPENINGS};
 pub use sender::ExchangeSender;
 
 /// The number of the chunk of the frame that says a sender ended.
 pub const END_OF_SENDER: u32 = u32::MAX;
+
+/// The attempts of a sender, numbered from 1: the coordinator runs a fragment at most this many times. A frame of
+/// attempt 0 or of a higher one ends the statement: each attempt starts with the whole credit, so an attempt number
+/// the coordinator never ran would let a sender go past the credit its receiver granted.
+pub const MAX_ATTEMPTS: u8 = 3;
 
 /// How a sender spreads its rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
