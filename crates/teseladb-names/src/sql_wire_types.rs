@@ -42,6 +42,14 @@ pub mod oid {
     pub const TIMESTAMP: u32 = 1114;
     /// `timestamptz`.
     pub const TIMESTAMPTZ: u32 = 1184;
+    /// `bpchar`, the blank-padded `char(n)`: read as text in parameters.
+    pub const BPCHAR: u32 = 1042;
+    /// `uuid`: read in parameters as its text.
+    pub const UUID: u32 = 2950;
+    /// `interval`.
+    pub const INTERVAL: u32 = 1186;
+    /// The array of `interval`.
+    pub const INTERVAL_ARRAY: u32 = 1187;
     /// `numeric`.
     pub const NUMERIC: u32 = 1700;
     /// `jsonb`.
@@ -117,7 +125,7 @@ const fn array_of(oid: u32, name: &'static str, element: u32) -> SqlWireType {
 }
 
 /// Every type the node announces or reads, each base type with its array type.
-pub const SQL_WIRE_TYPES: [SqlWireType; 34] = [
+pub const SQL_WIRE_TYPES: [SqlWireType; 36] = [
     base(oid::BOOL, "bool", "boolean", 1, "B", oid::BOOL_ARRAY),
     base(oid::BYTEA, "bytea", "bytea", -1, "U", oid::BYTEA_ARRAY),
     base(oid::NAME, "name", "name", 64, "S", oid::NAME_ARRAY),
@@ -140,6 +148,7 @@ pub const SQL_WIRE_TYPES: [SqlWireType; 34] = [
         "D",
         oid::TIMESTAMPTZ_ARRAY,
     ),
+    base(oid::INTERVAL, "interval", "interval", 16, "T", oid::INTERVAL_ARRAY),
     base(oid::NUMERIC, "numeric", "numeric", -1, "N", oid::NUMERIC_ARRAY),
     base(oid::JSONB, "jsonb", "jsonb", -1, "U", oid::JSONB_ARRAY),
     array_of(oid::BOOL_ARRAY, "_bool", oid::BOOL),
@@ -157,6 +166,7 @@ pub const SQL_WIRE_TYPES: [SqlWireType; 34] = [
     array_of(oid::DATE_ARRAY, "_date", oid::DATE),
     array_of(oid::TIMESTAMP_ARRAY, "_timestamp", oid::TIMESTAMP),
     array_of(oid::TIMESTAMPTZ_ARRAY, "_timestamptz", oid::TIMESTAMPTZ),
+    array_of(oid::INTERVAL_ARRAY, "_interval", oid::INTERVAL),
     array_of(oid::NUMERIC_ARRAY, "_numeric", oid::NUMERIC),
     array_of(oid::JSONB_ARRAY, "_jsonb", oid::JSONB),
 ];

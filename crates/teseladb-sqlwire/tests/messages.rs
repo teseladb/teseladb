@@ -121,6 +121,22 @@ fn every_start_of_a_connection_is_read_as_it_is_written() {
 }
 
 #[test]
+fn a_start_of_a_later_minor_version_and_its_negotiation_are_read_as_written() {
+    initial_round_trip(Initial::StartupNewer {
+        minor: 2,
+        params: vec![("user".into(), "ana".into()), ("_pq_.option".into(), "x".into())],
+    });
+    backend_round_trip(Backend::NegotiateProtocolVersion {
+        newest_minor: 0,
+        unrecognized: vec!["_pq_.option".into()],
+    });
+    // 3.0 stays the plain start.
+    let mut bytes = Vec::new();
+    Initial::Startup { params: vec![("user".into(), "ana".into())] }.write(&mut bytes);
+    assert!(matches!(read_initial(&bytes), Ok(Some((Initial::Startup { .. }, _)))));
+}
+
+#[test]
 fn a_start_of_another_version_of_the_protocol_is_refused() {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(&8i32.to_be_bytes());

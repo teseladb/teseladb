@@ -52,6 +52,9 @@ pub struct BiEngine {
     asked: Option<(String, String)>,
     /// The client's address (its IP, without the port), which the limit of failed password attempts follows.
     address: String,
+    /// The session's `statement_timeout`, sent as the `maxTimeMS` of each statement; `None` without one. Read again
+    /// after each statement that may change it (`SET`, `RESET`, `DISCARD`) and after the start's settings.
+    timeout_ms: Option<u64>,
 }
 
 impl BiEngine {
@@ -64,7 +67,16 @@ impl BiEngine {
         cancel: Arc<AtomicBool>,
         address: String,
     ) -> BiEngine {
-        BiEngine { exec, lsid, cancel, settings_given: false, pending: None, asked: None, address }
+        BiEngine {
+            exec,
+            lsid,
+            cancel,
+            settings_given: false,
+            pending: None,
+            asked: None,
+            address,
+            timeout_ms: None,
+        }
     }
 
     /// The client's address, as the limit of failed password attempts follows it.
@@ -96,18 +108,56 @@ impl BiEngine {
         text: &str,
         params: Vec<Value>,
     ) -> Result<Started, Failure> {
-        let command = ports::command(text, params, None, Some(self.lsid));
+        self.run_with_batch(session, text, params, None)
+    }
+
+    /// Runs `text` with `params` as the `sql` command, its first batch of `first_batch` rows when given.
+    fn run_with_batch(
+        &mut self,
+        session: &SessionInfo,
+        text: &str,
+        params: Vec<Value>,
+        first_batch: Option<i64>,
+    ) -> Result<Started, Failure> {
+        let mut command = ports::command(text, params, first_batch, Some(self.lsid));
+        if let Some(ms) = self.timeout_ms {
+            command.push("maxTimeMS", i64::try_from(ms).unwrap_or(i64::MAX));
+        }
         let mut exec = self.exec.borrow_mut();
         ports::start(&mut *exec, Self::database(session), command)
     }
 
-    /// Gives the session the settings of the start once (`application_name`, `DateStyle`…): a variable the node
-    /// does not use is kept without effect (FR-077), and one it does not take is left out.
+    /// Reads the session's `statement_timeout` again, as `SET`, `RESET` or `DISCARD` may have changed it.
+    fn read_timeout(&mut self, session: &SessionInfo) {
+        let Ok(mut started) = self.run(session, "SHOW statement_timeout", Vec::new()) else {
+            return;
+        };
+        let mut exec = self.exec.borrow_mut();
+        let executor: &mut dyn Executor = &mut *exec;
+        let value = match started.cursor.next_row(executor) {
+            Some(Ok(row)) => match row.get("value") {
+                Some(Value::String(text)) => teseladb_sql::vars::parse_duration_ms(text),
+                _ => None,
+            },
+            _ => None,
+        };
+        started.cursor.close(executor);
+        self.timeout_ms = value.filter(|ms| *ms > 0);
+    }
+
+    /// Gives the session the settings of the start once (`application_name`, `DateStyle`, `statement_timeout`…): a
+    /// variable the node does not use is kept without effect (FR-077), and one it does not take is left out.
     fn give_settings(&mut self, session: &SessionInfo) {
         if self.settings_given {
             return;
         }
         self.settings_given = true;
+        self.give_start_settings(session);
+        self.read_timeout(session);
+    }
+
+    /// `SET`s each setting of the start.
+    fn give_start_settings(&mut self, session: &SessionInfo) {
         for (name, value) in &session.settings {
             let plain = !name.is_empty()
                 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
@@ -145,6 +195,70 @@ fn bi_columns(columns: &[Column]) -> Vec<BiColumn> {
 /// The first word of a statement, upper case: the tag of a statement without rows (`SET`, `RESET`).
 fn first_word(text: &str) -> String {
     text.split_whitespace().next().unwrap_or_default().to_ascii_uppercase()
+}
+
+/// What a statement does to the session's variables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VariablesChange {
+    /// Nothing.
+    None,
+    /// It may change some (`SET`, `RESET x`, `DISCARD PLANS`).
+    Some,
+    /// It takes all of them back to their start (`RESET ALL`, `DISCARD ALL`).
+    All,
+}
+
+/// What statement `text` does to the session's variables, by its first words.
+fn variables_change(text: &str) -> VariablesChange {
+    let mut words = text.split_whitespace().map(str::to_ascii_lowercase);
+    let first = words.next().unwrap_or_default();
+    let second = words.next().unwrap_or_default();
+    let second = second.trim_end_matches(';');
+    match first.as_str() {
+        "reset" | "discard" if second == "all" => VariablesChange::All,
+        "set" | "reset" | "discard" => VariablesChange::Some,
+        _ => VariablesChange::None,
+    }
+}
+
+/// The words after `SHOW` that list something rather than name one variable.
+const SHOW_LISTS: [&str; 5] = ["all", "tables", "columns", "functions", "create"];
+
+/// The name of the column of `SHOW <variable>` as the protocol answers it, or `None` for any other statement: one
+/// column named by the variable, holding its value, which the connectors read as the first column (the drivers'
+/// `getTransactionIsolation`, the toolkits' `scalar()`). The session answers a `name` and a `value` column; the
+/// port gives the value alone.
+fn shown_variable(text: &str) -> Option<String> {
+    let mut words = ports::trimmed(text).split_whitespace();
+    if !words.next()?.eq_ignore_ascii_case("show") {
+        return None;
+    }
+    let rest: Vec<String> = words.map(str::to_ascii_lowercase).collect();
+    let first = rest.first()?;
+    if SHOW_LISTS.contains(&first.as_str()) {
+        return None;
+    }
+    Some(match rest.join(" ").as_str() {
+        "transaction isolation level" => "transaction_isolation".to_owned(),
+        "time zone" => "timezone".to_owned(),
+        name => name.trim_matches('"').to_owned(),
+    })
+}
+
+/// Whether a command's columns are those of the session's `SHOW` of a variable: `name` then `value`.
+fn is_name_and_value(columns: &[Column]) -> bool {
+    matches!(columns, [n, v] if n.name == "name" && v.name == "value")
+}
+
+/// The columns the port announces for a statement's answer, and how many of the command's leading columns its rows
+/// leave out: `SHOW <variable>` gives its value alone, under the variable's name.
+fn announced(sql: &str, columns: &[Column]) -> (Vec<BiColumn>, usize) {
+    match shown_variable(sql) {
+        Some(name) if is_name_and_value(columns) => {
+            (vec![BiColumn { name, ty: ColumnType::Utf8 }], 1)
+        }
+        _ => (bi_columns(columns), 0),
+    }
 }
 
 impl Engine for BiEngine {
@@ -192,14 +306,27 @@ impl Engine for BiEngine {
                     columns: Some(bi_columns(&started.columns)),
                 });
             }
-            // A query the wrapping does not take (two columns of one name): run as it is below.
+            // A query the wrapping does not take (two columns of one name, as a join of two tables with an `id`
+            // each gives): with parameters, it is planned as it is with NULL for each and a first batch of no rows,
+            // and closed. A `NoData` here would leave the client without the description of the rows its
+            // `Execute` sends, which the drivers refuse.
+            if count > 0 {
+                let nulls = vec![Value::Null; count];
+                if let Ok(mut started) = self.run_with_batch(session, sql, nulls, Some(0)) {
+                    started.cursor.close(&mut *self.exec.borrow_mut());
+                    let columns =
+                        (!started.columns.is_empty()).then(|| bi_columns(&started.columns));
+                    return Ok(Description { param_types, columns });
+                }
+            }
+            // Without parameters it runs as it is below.
         }
         if count > 0 {
             // Without its parameters it cannot run: its rows are described when it runs.
             return Ok(Description { param_types, columns: None });
         }
         let started = self.run(session, sql, Vec::new()).map_err(|f| sql_error(&f))?;
-        let columns = (!started.columns.is_empty()).then(|| bi_columns(&started.columns));
+        let columns = (!started.columns.is_empty()).then(|| announced(sql, &started.columns).0);
         self.pending = Some((sql.to_owned(), started));
         Ok(Description { param_types, columns })
     }
@@ -237,25 +364,30 @@ impl Engine for BiEngine {
             failed,
         );
         let started = ran.map_err(|f| sql_error(&f))?;
+        match variables_change(sql) {
+            VariablesChange::None => {}
+            // Back to the values of the start (contracts/bi-wire.md, "Limpieza"): those the start gave as `SET`.
+            VariablesChange::All => {
+                self.give_start_settings(session);
+                self.read_timeout(session);
+            }
+            VariablesChange::Some => self.read_timeout(session),
+        }
         if started.columns.is_empty() && !started.cursor.is_open() {
             return Ok(Outcome::Command(first_word(sql)));
         }
         let types: Vec<ColumnType> =
             started.columns.iter().map(|c| bi_type(&c.data_type())).collect();
-        let announced = started
-            .columns
-            .iter()
-            .zip(&types)
-            .map(|(c, ty)| BiColumn { name: c.name.clone(), ty: ty.clone() })
-            .collect();
+        let (columns, skip) = announced(sql, &started.columns);
         let rows = CursorRows {
             exec: self.exec.clone(),
             cursor: started.cursor,
             columns: started.columns,
             types,
+            skip,
             cancel: self.cancel.clone(),
         };
-        Ok(Outcome::Rows { columns: announced, rows: Box::new(rows) })
+        Ok(Outcome::Rows { columns, rows: Box::new(rows) })
     }
 
     fn context(&self, _session: &SessionInfo) -> Context {
@@ -271,6 +403,8 @@ struct CursorRows {
     cursor: Cursor,
     columns: Vec<Column>,
     types: Vec<ColumnType>,
+    /// The leading columns the port leaves out ([`announced`]).
+    skip: usize,
     cancel: Arc<AtomicBool>,
 }
 
@@ -291,6 +425,7 @@ impl Rows for CursorRows {
                 let values = row_values(&row, &self.columns)
                     .into_iter()
                     .zip(&self.types)
+                    .skip(self.skip)
                     .map(|(v, ty)| bi_value(v, ty))
                     .collect();
                 Some(Ok(values))
@@ -303,6 +438,36 @@ impl Drop for CursorRows {
     fn drop(&mut self) {
         if let Ok(mut exec) = self.exec.try_borrow_mut() {
             self.cursor.close(&mut *exec);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_statements_that_change_variables_are_told_apart_from_the_rest() {
+        assert_eq!(variables_change("SET statement_timeout = '5s'"), VariablesChange::Some);
+        assert_eq!(variables_change("reset statement_timeout"), VariablesChange::Some);
+        assert_eq!(variables_change("RESET ALL"), VariablesChange::All);
+        assert_eq!(variables_change("discard all;"), VariablesChange::All);
+        assert_eq!(variables_change("SELECT 1"), VariablesChange::None);
+        assert_eq!(variables_change("SHOW statement_timeout"), VariablesChange::None);
+    }
+
+    #[test]
+    fn show_of_one_variable_is_named_by_it_and_the_lists_are_not() {
+        assert_eq!(shown_variable("SHOW DateStyle;").as_deref(), Some("datestyle"));
+        assert_eq!(
+            shown_variable("show transaction isolation level").as_deref(),
+            Some("transaction_isolation")
+        );
+        assert_eq!(shown_variable("SHOW TIME ZONE").as_deref(), Some("timezone"));
+        for list in
+            ["SHOW ALL", "SHOW TABLES", "SHOW COLUMNS FROM orders", "SHOW FUNCTIONS", "SELECT 1"]
+        {
+            assert_eq!(shown_variable(list), None, "{list}");
         }
     }
 }

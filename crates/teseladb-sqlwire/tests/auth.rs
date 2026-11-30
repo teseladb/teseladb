@@ -190,3 +190,37 @@ fn a_large_message_before_authentication_closes_the_connection() {
     assert_eq!(sqlstate_of(&answer[0]), Some("08P01"));
     assert_eq!(h.last_step, Step::Close);
 }
+
+#[test]
+fn a_start_that_asks_for_a_later_minor_version_is_answered_with_3_0_and_goes_on() {
+    let mut h = Harness::new(FakeEngine::with_user(USER, "admin"));
+    let answer = h.initial(&Initial::StartupNewer {
+        minor: 2,
+        params: vec![("user".into(), USER.into()), ("_pq_.unknown_option".into(), "on".into())],
+    });
+    assert_eq!(
+        answer[0],
+        Backend::NegotiateProtocolVersion {
+            newest_minor: 0,
+            unrecognized: vec!["_pq_.unknown_option".into()],
+        }
+    );
+    assert!(matches!(&answer[1], Backend::AuthenticationSasl(_)), "{answer:?}");
+    assert_eq!(answer.len(), 2);
+    // A 3.0 start without options of the protocol gets no negotiation.
+    let mut plain = Harness::new(FakeEngine::with_user(USER, "admin"));
+    let answer = plain.startup(&[("user", USER)]);
+    assert!(matches!(answer.as_slice(), [Backend::AuthenticationSasl(_)]), "{answer:?}");
+}
+
+#[test]
+fn the_application_name_of_the_start_is_announced_and_kept_by_the_session() {
+    let params = [
+        ("user".to_owned(), USER.to_owned()),
+        ("application_name".to_owned(), "a tool".to_owned()),
+    ];
+    let started = teseladb_sqlwire::startup::StartupParams::from_params(&params).expect("a start");
+    assert_eq!(started.application_name.as_deref(), Some("a tool"));
+    // The session gets it as a `SET`, so `SHOW application_name` gives it back.
+    assert_eq!(started.settings, vec![("application_name".to_owned(), "a tool".to_owned())]);
+}

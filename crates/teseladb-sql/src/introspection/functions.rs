@@ -11,6 +11,7 @@ use teseladb_columns::array::{
     Array, ArrayRef, Int64Array, ListBuilder, StringArray, StringBuilder,
 };
 use teseladb_columns::datatypes::DataType;
+use teseladb_names::sql_wire_types::ANNOUNCED_SERVER_VERSION;
 use teseladb_sqlplan::common::{Result as PlanResult, ScalarValue, SqlError};
 use teseladb_sqlplan::expr::{ColumnarValue, ScalarUDF, Volatility, create_udf};
 
@@ -353,10 +354,11 @@ fn naming_functions(visible: &Visible, schema: &str) -> Vec<Rc<ScalarUDF>> {
     ]
 }
 
-/// `current_setting(name)`: the session's variable, or what the protocol's tools read of the server: its version,
-/// its number and the search path (the session's schema).
-fn current_setting(vars: &Vars, facts: &SessionFacts, schema: &str) -> Rc<ScalarUDF> {
-    let version = facts.version.split_whitespace().next().unwrap_or_default().to_owned();
+/// `current_setting(name)`: the session's variable, or what the protocol's tools read of the server: its version
+/// (the one announced, not the text of `version()`, which starts with the protocol's name), its number and the
+/// search path (the session's schema).
+fn current_setting(vars: &Vars, schema: &str) -> Rc<ScalarUDF> {
+    let version = ANNOUNCED_SERVER_VERSION.to_owned();
     let number = version_number(&version);
     let search_path = format!("\"$user\", {}", quote_ident(schema));
     let vars = vars.clone();
@@ -378,7 +380,7 @@ pub fn functions(visible: &Visible, vars: &Vars, facts: &SessionFacts) -> Vec<Rc
         &DataType::Utf8,
     ));
     let mut out = naming_functions(visible, &schema);
-    out.push(current_setting(vars, facts, &schema));
+    out.push(current_setting(vars, &schema));
     out.push(text_to_text("quote_ident", |name| Some(quote_ident(name))));
     out.push(parse_ident());
     out.push(per_row(

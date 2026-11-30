@@ -40,7 +40,11 @@ impl StartupParams {
             match name.as_str() {
                 "user" => user = Some(value.clone()),
                 "database" => database = Some(value.clone()),
-                "application_name" => application_name = Some(value.clone()),
+                // Announced, and kept by the session so that `SHOW application_name` gives it back.
+                "application_name" => {
+                    application_name = Some(value.clone());
+                    settings.push((name.clone(), value.clone()));
+                }
                 "options" => {
                     for (option, setting) in options(value)? {
                         if option == "auth_source" {

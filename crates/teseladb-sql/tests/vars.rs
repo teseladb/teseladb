@@ -109,6 +109,34 @@ fn a_variable_the_node_does_not_use_is_kept_without_an_effect() {
     assert!(unknown.contains("unrecognized configuration parameter"), "{unknown}");
 }
 
+#[test]
+fn show_gives_what_the_protocol_reports_before_any_set() {
+    // What the connectors of the BI protocol read when they connect: an error there ends their connection.
+    let mut session = fresh();
+    for (name, value) in [
+        ("standard_conforming_strings", "on"),
+        ("integer_datetimes", "on"),
+        ("client_encoding", "UTF8"),
+        ("server_encoding", "UTF8"),
+        ("DateStyle", "ISO, YMD"),
+        ("IntervalStyle", "postgres"),
+        ("server_version", teseladb_names::sql_wire_types::ANNOUNCED_SERVER_VERSION),
+        ("transaction_read_only", "on"),
+        ("max_identifier_length", "63"),
+        ("application_name", ""),
+    ] {
+        assert_eq!(show(&mut session, name), value, "{name}");
+    }
+    // Kept without an effect when a session sets it, and back to the reported value after `RESET`.
+    run(&mut session, "SET application_name = 'a tool'").unwrap();
+    assert_eq!(show(&mut session, "application_name"), "a tool");
+    run(&mut session, "RESET application_name").unwrap();
+    assert_eq!(show(&mut session, "application_name"), "");
+    // `SHOW ALL` still lists the variables of the session, not the protocol's fixed values.
+    let Ok(Answer::Rows(all)) = run(&mut session, "SHOW ALL") else { panic!("rows") };
+    assert_eq!(all.num_rows(), 2, "statement_timeout and timezone");
+}
+
 fn rows(from: i64, to: i64) -> RecordBatch {
     let schema = Rc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
     RecordBatch::try_new(schema, vec![Rc::new(Int64Array::from((from..to).collect::<Vec<_>>()))])

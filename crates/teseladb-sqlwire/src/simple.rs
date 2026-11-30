@@ -19,6 +19,9 @@ pub enum Kind {
     Begin(&'static str),
     /// Ends the block, without effect; its tag.
     End(&'static str),
+    /// `SAVEPOINT`, `RELEASE [SAVEPOINT]` or `ROLLBACK TO [SAVEPOINT]`: without effect inside a block, as the SQL of
+    /// the node writes nothing to undo; refused outside one, as the protocol does. Its tag.
+    Savepoint(&'static str),
     /// Closes every statement and portal of the connection and resets the session's variables.
     DiscardAll,
     /// Closes one prepared statement, or all of them with `None`.
@@ -65,8 +68,6 @@ const REFUSED: &[&str] = &[
     "fetch",
     "move",
     "close",
-    "savepoint",
-    "release",
     "reassign",
     "replace",
 ];
@@ -189,10 +190,17 @@ pub fn classify(statement: &str) -> Kind {
     let w: Vec<String> = words(statement).take(3).collect();
     let first = w.first().map(String::as_str);
     let second = w.get(1).map(String::as_str);
+    let third = w.get(2).map(String::as_str);
+    // `ROLLBACK [WORK | TRANSACTION] TO [SAVEPOINT] name` stays in its block.
+    let rollback_to = second == Some("to")
+        || (matches!(second, Some("work" | "transaction")) && third == Some("to"));
     match (first, second) {
         (None, _) if is_blank(statement) => Kind::Empty,
         // Symbols without a word: the engine refuses them with their syntax error.
         (None, _) => Kind::Run,
+        (Some("savepoint"), _) => Kind::Savepoint("SAVEPOINT"),
+        (Some("release"), _) => Kind::Savepoint("RELEASE"),
+        (Some("rollback"), _) if rollback_to => Kind::Savepoint("ROLLBACK"),
         (Some("begin"), _) => Kind::Begin("BEGIN"),
         (Some("start"), Some("transaction")) => Kind::Begin("START TRANSACTION"),
         (Some("commit" | "end"), _) => Kind::End("COMMIT"),
@@ -210,6 +218,16 @@ pub fn classify(statement: &str) -> Kind {
     }
 }
 
+/// A `NoticeResponse` of severity `WARNING`, which the clients log and the statement goes on after.
+fn warning(code: &str, message: &str) -> Backend {
+    Backend::NoticeResponse(vec![
+        (b'S', "WARNING".to_owned()),
+        (b'V', "WARNING".to_owned()),
+        (b'C', code.to_owned()),
+        (b'M', message.to_owned()),
+    ])
+}
+
 /// The error of a statement the node does not run.
 pub fn refused(what: &str) -> SqlError {
     SqlError::error(
@@ -225,13 +243,40 @@ pub(crate) fn answer_itself(
     kind: &Kind,
     engine: &mut dyn Engine,
 ) -> Result<Option<String>, SqlError> {
+    let in_block = conn.tx == TxStatus::InTransaction;
     Ok(Some(match kind {
         Kind::Begin(tag) => {
+            if in_block {
+                conn.send(&warning(
+                    sqlstate::ACTIVE_TRANSACTION,
+                    "there is already a transaction in progress",
+                ));
+            }
             conn.tx = TxStatus::InTransaction;
             (*tag).to_owned()
         }
         Kind::End(tag) => {
+            if !in_block {
+                conn.send(&warning(
+                    sqlstate::NO_ACTIVE_TRANSACTION,
+                    "there is no transaction in progress",
+                ));
+            }
             conn.tx = TxStatus::Idle;
+            (*tag).to_owned()
+        }
+        Kind::Savepoint(tag) => {
+            if !in_block {
+                let what = match *tag {
+                    "RELEASE" => "RELEASE SAVEPOINT",
+                    "ROLLBACK" => "ROLLBACK TO SAVEPOINT",
+                    other => other,
+                };
+                return Err(SqlError::error(
+                    sqlstate::NO_ACTIVE_TRANSACTION,
+                    format!("{what} can only be used in transaction blocks"),
+                ));
+            }
             (*tag).to_owned()
         }
         Kind::DiscardAll => {

@@ -35,6 +35,10 @@ pub mod sqlstate {
     pub const PROGRAM_LIMIT_EXCEEDED: &str = "54000";
     /// More columns than a message of the protocol can count.
     pub const TOO_MANY_COLUMNS: &str = "54011";
+    /// `BEGIN` inside a transaction block (a warning).
+    pub const ACTIVE_TRANSACTION: &str = "25001";
+    /// The end of a block, or a savepoint, outside one.
+    pub const NO_ACTIVE_TRANSACTION: &str = "25P01";
 }
 
 /// How bad an error is.

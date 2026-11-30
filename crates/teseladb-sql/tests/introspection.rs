@@ -196,8 +196,13 @@ fn only_the_databases_of_the_users_tenant_the_user_and_the_sessions_variables() 
 }
 
 fn session_functions() -> Vec<Rc<ScalarUDF>> {
-    let facts = SessionFacts { version: "16.0 (TeselaDB 0.3.0)".into(), backend_pid: 4242 };
+    let facts = SessionFacts { version: version_text(), backend_pid: 4242 };
     functions(&listed(&cluster()), &Vars::default(), &facts)
+}
+
+/// What the node answers to `version()`: the protocol's name, the version it announces and its own.
+fn version_text() -> String {
+    format!("{} 16.0 (TeselaDB 0.3.0)", teseladb_names::SQL_WIRE_PROTOCOL)
 }
 
 fn call(name: &str, args: Vec<ColumnarValue>, rows: usize) -> ColumnarValue {
@@ -224,9 +229,33 @@ fn scalar(value: ColumnarValue) -> ScalarValue {
 }
 
 #[test]
+fn the_version_starts_with_the_protocols_name_and_the_setting_keeps_the_announced_number() {
+    // The connectors read `<protocol name> <major>.<minor>` from `version()` and fail to connect without it; the
+    // setting `server_version` is the announced version alone, as the start of the session announces it.
+    let text = |v: &str| ScalarValue::Utf8(Some(v.to_owned()));
+    let version = scalar(call("version", vec![], 1));
+    let ScalarValue::Utf8(Some(version)) = version else { panic!("a text") };
+    let mut words = version.split(' ');
+    assert_eq!(words.next(), Some(teseladb_names::SQL_WIRE_PROTOCOL));
+    assert_eq!(words.next(), Some(teseladb_names::sql_wire_types::ANNOUNCED_SERVER_VERSION));
+    let setting = |name: &str| {
+        scalar(call(
+            "current_setting",
+            vec![ColumnarValue::Scalar(ScalarValue::Utf8(Some(name.to_owned())))],
+            1,
+        ))
+    };
+    assert_eq!(
+        setting("server_version"),
+        text(teseladb_names::sql_wire_types::ANNOUNCED_SERVER_VERSION)
+    );
+    assert_eq!(setting("server_version_num"), text("160000"));
+}
+
+#[test]
 fn the_functions_of_the_catalogue_give_the_sessions_values() {
     let text = |v: &str| ScalarValue::Utf8(Some(v.to_owned()));
-    assert_eq!(scalar(call("version", vec![], 1)), text("16.0 (TeselaDB 0.3.0)"));
+    assert_eq!(scalar(call("version", vec![], 1)), text(&version_text()));
     assert_eq!(scalar(call("current_database", vec![], 1)), text("shop"));
     assert_eq!(scalar(call("current_schema", vec![], 1)), text("shop"));
     assert_eq!(scalar(call("current_user", vec![], 1)), text("ana"));
@@ -573,7 +602,7 @@ fn run_traced(session: &mut Session, sql: &str, params: &[Value]) -> Result<Outc
     let vars = session.vars().clone();
     let tables = catalog_tables(&listed, &vars);
     let rows = traced_rows(&tables);
-    let facts = SessionFacts { version: "16.0 (TeselaDB 0.3.0)".into(), backend_pid: 7 };
+    let facts = SessionFacts { version: version_text(), backend_pid: 7 };
     let mut catalog = StatementCatalog::new("shop");
     for collection in ["orders", "big_orders", "customers"] {
         let name = TableName::new("shop", collection);

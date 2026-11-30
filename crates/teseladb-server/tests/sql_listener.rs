@@ -358,6 +358,99 @@ fn a_wrong_password_and_an_unknown_user_get_the_same_refusal() {
     node.stop();
 }
 
+/// The names of the columns of the `RowDescription` of an answer.
+fn column_names(messages: &[Backend]) -> Vec<String> {
+    messages
+        .iter()
+        .find_map(|m| match m {
+            Backend::RowDescription(fields) => {
+                Some(fields.iter().map(|f| f.name.clone()).collect())
+            }
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+/// `SHOW <variable>` answers as the protocol does: one column named by the variable with its value, which the
+/// connectors read as the first column; the values the start announced are there before any `SET`.
+#[test]
+fn show_of_a_variable_answers_its_value_in_one_column_named_by_it() {
+    let pki = pki();
+    let node = node(&pki, TlsMode::RequireTls, 1_000);
+    let mut bi = Bi::connect(node.sql_addrs()[0], &pki, true).unwrap();
+    assert!(signed_in(&bi.login(USER, PASSWORD)));
+    for (sql, name, value) in [
+        ("SHOW standard_conforming_strings", "standard_conforming_strings", "on"),
+        ("show transaction isolation level", "transaction_isolation", "read committed"),
+        ("SHOW application_name;", "application_name", "sql_listener"),
+        ("SHOW TIME ZONE", "timezone", "UTC"),
+    ] {
+        let r = bi.query(sql);
+        assert_eq!(column_names(&r), vec![name.to_owned()], "{sql}: {r:?}");
+        assert_eq!(rows(&r), vec![vec![Some(value.to_owned())]], "{sql}: {r:?}");
+    }
+    // `SHOW ALL` keeps its list of names and values.
+    let all = bi.query("SHOW ALL");
+    assert_eq!(column_names(&all), vec!["name".to_owned(), "value".to_owned()], "{all:?}");
+    node.stop();
+}
+
+/// `DISCARD ALL`, which connection pools send when a connection goes back to them, takes the variables back to the
+/// values of the start, not to the node's defaults; `statement_timeout` set by the session holds its statements.
+#[test]
+fn discard_all_takes_the_variables_back_to_the_start_and_the_timeout_holds() {
+    let pki = pki();
+    let node = node(&pki, TlsMode::RequireTls, 1_000);
+    let mut bi = Bi::connect(node.sql_addrs()[0], &pki, true).unwrap();
+    assert!(signed_in(&bi.login(USER, PASSWORD)));
+    let set = bi.query("SET application_name = 'other'; SET statement_timeout = '30s'");
+    assert_eq!(sqlstate(&set), None, "{set:?}");
+    assert_eq!(rows(&bi.query("SHOW application_name")), vec![vec![Some("other".to_owned())]]);
+    // A statement under its 30 s runs as before.
+    let quick = bi.query("SELECT 1 AS a");
+    assert_eq!(rows(&quick), vec![vec![Some("1".to_owned())]], "{quick:?}");
+    let discarded = bi.query("DISCARD ALL");
+    assert_eq!(sqlstate(&discarded), None, "{discarded:?}");
+    let name = bi.query("SHOW application_name");
+    assert_eq!(rows(&name), vec![vec![Some("sql_listener".to_owned())]], "{name:?}");
+    let timeout = bi.query("SHOW statement_timeout");
+    assert_eq!(rows(&timeout), vec![vec![Some("0".to_owned())]], "{timeout:?}");
+    node.stop();
+}
+
+/// A query with parameters whose columns share a name (a join of two tables with an `id` each) is described with
+/// its columns, not `NoData`: the drivers refuse rows that come without their description.
+#[test]
+fn a_query_with_parameters_and_columns_of_one_name_is_described_with_its_columns() {
+    let pki = pki();
+    let node = node(&pki, TlsMode::RequireTls, 1_000);
+    let mut bi = Bi::connect(node.sql_addrs()[0], &pki, true).unwrap();
+    assert!(signed_in(&bi.login(USER, PASSWORD)));
+    let query = "SELECT a.x, b.x FROM (VALUES (1)) AS a(x), (VALUES (2)) AS b(x) WHERE a.x = $1";
+    bi.send(&[
+        Frontend::Parse { name: "s".to_owned(), query: query.to_owned(), param_types: vec![20] },
+        Frontend::Describe {
+            target: teseladb_sqlwire::messages::Target::Statement,
+            name: "s".to_owned(),
+        },
+        Frontend::Bind {
+            portal: String::new(),
+            statement: "s".to_owned(),
+            param_formats: Vec::new(),
+            params: vec![Some(b"1".to_vec())],
+            result_formats: Vec::new(),
+        },
+        Frontend::Execute { portal: String::new(), max_rows: 0 },
+        Frontend::Sync,
+    ]);
+    let answer = bi.until_ready();
+    assert_eq!(sqlstate(&answer), None, "{answer:?}");
+    assert!(!answer.contains(&Backend::NoData), "{answer:?}");
+    assert_eq!(column_names(&answer).len(), 2, "{answer:?}");
+    assert_eq!(rows(&answer), vec![vec![Some("1".to_owned()), Some("2".to_owned())]], "{answer:?}");
+    node.stop();
+}
+
 #[test]
 fn with_sql_off_a_statement_answers_feature_not_supported() {
     let pki = pki();
