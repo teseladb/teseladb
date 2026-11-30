@@ -64,7 +64,7 @@ use teseladb_sqlexec::exchange::{
 use teseladb_sqlexec::fragment::{ExprSpec, FragmentSpec, OutKind};
 use teseladb_sqlexec::fragment_expr::node_functions;
 use teseladb_sqlexec::fragment_plan::{fragment_operators, read_schema};
-use teseladb_sqlexec::keyed::{KeyedCut, resolve_local, stage_operators};
+use teseladb_sqlexec::keyed::{KeyedCut, KeyedInput, resolve_local, stage_operators};
 use teseladb_sqlexec::leaf::{
     LeafCut, LeafFactory, instantiate_spread, instantiate_spread_counted,
 };
@@ -1096,7 +1096,18 @@ impl LeafFactory for Spread<'_> {
         let partitions = cut.partitions.len();
         let mut stage = cut.stage.clone();
         let mut received: Vec<Vec<Vec<RecordBatch>>> = Vec::new();
-        for (index, leaf) in cut.inputs.iter().enumerate() {
+        // The workload's cluster does not read chained stages (`LeafFactory::stage_chains`): every input is a leaf.
+        let leaves = cut
+            .inputs
+            .iter()
+            .map(|input| match input {
+                KeyedInput::Leaf(leaf) => Ok(leaf),
+                KeyedInput::Stage(_) => Err(teseladb_sqlexec::error::not_supported(
+                    "a stage fed by another stage in a cluster that does not read them",
+                )),
+            })
+            .collect::<SqlResult<Vec<&LeafCut>>>()?;
+        for (index, leaf) in leaves.iter().enumerate() {
             let outputs = self.leaf_outputs(leaf)?;
             let kinds = self.senders_of(leaf, &cut.partitions, outputs.len())?;
             let (parts, first, senders) =
@@ -1116,8 +1127,7 @@ impl LeafFactory for Spread<'_> {
         let mut given = Vec::with_capacity(partitions);
         for partition in 0..partitions {
             stage.partition = partition as u32;
-            let inputs = cut
-                .inputs
+            let inputs = leaves
                 .iter()
                 .zip(&mut received)
                 .map(|(leaf, parts)| {

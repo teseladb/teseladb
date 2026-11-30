@@ -16,12 +16,14 @@ use teseladb_sqlexec::driver::{Driver, Node, PlanStats};
 use teseladb_sqlexec::fragment::FragmentSpec;
 use teseladb_sqlexec::fragment_expr::node_functions;
 use teseladb_sqlexec::fragment_plan::{fragment_operators, read_schema};
-use teseladb_sqlexec::keyed::{KeyedCut, stage_operators};
+use teseladb_sqlexec::keyed::{KeyedCut, KeyedInput, input_schema, stage_operators};
 use teseladb_sqlexec::leaf::{LeafCut, LeafFactory, instantiate_spread_counted};
 use teseladb_sqlexec::operator::Operator;
 use teseladb_sqlexec::physical_planner::{OperatorSpec, ScanFactory, ScanSpec};
 use teseladb_sqlexec::source::BatchSource;
-use teseladb_sqlexec::spread_stages::{LeafStage, SpreadStages, hash_exchange};
+use teseladb_sqlexec::spread_stages::{
+    LeafStage, SpreadStages, StageFeed, leaf_exchange, stage_exchange,
+};
 use teseladb_sqlexec::stage::{ExchangeKind, StageKind, StagedPlan};
 use teseladb_sqlplan::common::Result;
 use teseladb_sqlplan::common::config::ConfigOptions;
@@ -90,6 +92,8 @@ struct Counted<'a> {
     remote: BTreeMap<u32, RemoteCounters>,
     next_fragment: u32,
     next_exchange: u32,
+    /// Whether every node reads chained stages.
+    chains: bool,
 }
 
 impl Counted<'_> {
@@ -148,22 +152,51 @@ impl LeafFactory for Counted<'_> {
         self.partitions.clone()
     }
 
+    fn stage_chains(&self) -> bool {
+        self.chains
+    }
+
     /// One partition runs every key: the stage's other partitions, if any, count nothing, as those of a node that
     /// sends no counters.
     fn gather_keyed(&mut self, cut: &KeyedCut) -> Result<Box<dyn Operator>> {
-        let mut first = self.next_fragment;
-        let mut inputs = Vec::new();
-        let mut nodes = Vec::new();
-        for leaf in &cut.inputs {
-            let exchange = self.exchange();
-            let batches = self.fragments(leaf, first)?;
-            nodes.push(Node::leaf(Box::new(BatchSource::new(Rc::clone(&leaf.schema), batches))));
-            inputs.push((Self::leaf_stage(leaf, first, exchange), hash_exchange(leaf)));
-            first += leaf.scan.ranges.len() as u32;
-        }
-        let out_exchange = self.exchange();
+        let (out, _) = self.keyed(cut)?;
+        let out = out.iter().map(|batch| with_schema(batch, &cut.schema)).collect();
+        Ok(Box::new(BatchSource::new(Rc::clone(&cut.schema), out)))
+    }
+}
+
+impl Counted<'_> {
+    /// Runs the keyed stage `cut` on one partition, after the stages that feed it, recording each as the coordinator
+    /// opens it: what it gives, and its number.
+    fn keyed(&mut self, cut: &KeyedCut) -> Result<(Vec<RecordBatch>, usize)> {
         let config = Rc::new(ConfigOptions::default());
-        let (root, _) = stage_operators(&cut.stage, nodes, &node_functions(), &config)?;
+        let functions = node_functions();
+        let mut feeds = Vec::new();
+        let mut nodes = Vec::new();
+        for (index, input) in cut.inputs.iter().enumerate() {
+            let received = input_schema(&cut.stage.inputs[index], &functions, &config)?;
+            let batches = match input {
+                KeyedInput::Leaf(leaf) => {
+                    let first = self.next_fragment;
+                    let exchange = self.exchange();
+                    let batches = self.fragments(leaf, first)?;
+                    self.next_fragment += leaf.scan.ranges.len() as u32;
+                    let feed = StageFeed::Leaf(Self::leaf_stage(leaf, first, exchange));
+                    feeds.push((feed, leaf_exchange(leaf)));
+                    batches
+                }
+                KeyedInput::Stage(below) => {
+                    let (batches, id) = self.keyed(below)?;
+                    feeds.push((StageFeed::Stage(id), stage_exchange(below)));
+                    batches
+                }
+            };
+            let batches = batches.iter().map(|batch| with_schema(batch, &received)).collect();
+            nodes.push(Node::leaf(Box::new(BatchSource::new(received, batches))));
+        }
+        let first = self.next_fragment;
+        let out_exchange = self.exchange();
+        let (root, _) = stage_operators(&cut.stage, nodes, &functions, &config)?;
         let stats = Rc::new(PlanStats::default());
         let mut root = root.counted(&stats, 0);
         let out = Driver::with_units(&env(), 97).run(&mut root)?;
@@ -171,13 +204,12 @@ impl LeafFactory for Counted<'_> {
         counters.add(&stats.all());
         self.remote.insert(first, counters);
         self.next_fragment = first + cut.partitions.len() as u32;
-        self.stages.keyed(
-            inputs,
+        let id = self.stages.keyed(
+            feeds,
             cut.partitions.clone(),
             (cut.operator.clone(), first, out_exchange),
         );
-        let out = out.iter().map(|batch| with_schema(batch, &cut.schema)).collect();
-        Ok(Box::new(BatchSource::new(Rc::clone(&cut.schema), out)))
+        Ok((out, id))
     }
 }
 
@@ -193,6 +225,16 @@ struct Analyzed {
 }
 
 fn analyze(catalogue: &Catalogue, sql: &str, partitions: Vec<(u32, u32)>) -> Analyzed {
+    analyze_with(catalogue, sql, partitions, false)
+}
+
+/// [`analyze`] with chained stages when `chains`.
+fn analyze_with(
+    catalogue: &Catalogue,
+    sql: &str,
+    partitions: Vec<(u32, u32)>,
+    chains: bool,
+) -> Analyzed {
     let plan = catalogue.physical(sql).expect("planned");
     let mut factory = Counted {
         catalogue,
@@ -201,6 +243,7 @@ fn analyze(catalogue: &Catalogue, sql: &str, partitions: Vec<(u32, u32)>) -> Ana
         remote: BTreeMap::new(),
         next_fragment: 0,
         next_exchange: 0,
+        chains,
     };
     let mut spread = instantiate_spread_counted(&plan, &mut factory, 512)
         .unwrap_or_else(|e| panic!("{sql}: {e}"));
@@ -347,10 +390,79 @@ fn a_fragment_number_belongs_to_the_stage_that_opened_it() {
         remote: BTreeMap::new(),
         next_fragment: 0,
         next_exchange: 0,
+        chains: false,
     };
     instantiate_spread_counted(&plan, &mut factory, 512).expect("built");
     // Three ranges of the leaf (0, 1, 2), then the two partitions (3, 4).
     let stages: Vec<Option<usize>> = (0..6).map(|n| factory.stages.stage_of(n)).collect();
     assert_eq!(stages, vec![Some(0), Some(0), Some(0), Some(1), Some(1), None]);
     assert_eq!(factory.stages.coordinator(), 2);
+}
+
+#[test]
+fn explain_shows_stages_fed_by_stages_and_only_the_final_merge_at_the_coordinator() {
+    // The shape of TPC-H Q3: two joins and the aggregation each run on the partitions, the second join and the
+    // aggregation fed by the stage below them, and the coordinator only merges the partitions' top-k.
+    let catalogue = Catalogue::operators();
+    let sql = "SELECT s._id AS sid, s.pages, sum(e.qty) AS revenue FROM users AS u \
+               JOIN sessions AS s ON s.user_id = u._id JOIN events AS e ON e.session_id = s._id \
+               WHERE u.segment IN ('a', 'b', 'c') AND e.qty > 2 \
+               GROUP BY s._id, s.pages ORDER BY revenue DESC, sid LIMIT 10";
+    let partitions = vec![(0, 0), (0, 1)];
+    let analyzed = analyze_with(&catalogue, sql, partitions.clone(), true);
+    assert_eq!(sorted(analyzed.rows.clone()), sorted(catalogue.rows(sql)), "{sql}");
+    let plan = &analyzed.plan;
+    let partitioned: Vec<_> = plan
+        .stages
+        .iter()
+        .filter(|stage| matches!(stage.kind, StageKind::Partitioned { .. }))
+        .collect();
+    assert!(partitioned.len() >= 3, "two joins and an aggregation: {:?}", plan.stages);
+    for stage in &partitioned {
+        let StageKind::Partitioned { partitions: cores } = &stage.kind else { unreachable!() };
+        assert_eq!(cores, &partitions, "every stage of the cut runs on the same partitions");
+        assert_eq!(stage.operators.len(), 1, "{:?}", stage.operators);
+    }
+    let leaves =
+        plan.stages.iter().filter(|stage| matches!(stage.kind, StageKind::Leaf { .. })).count();
+    assert_eq!(leaves, 3, "one leaf per table: {:?}", plan.stages);
+    // Stages fed by stages: an exchange between two partitioned stages, and only the last one gathers.
+    let is_partitioned = |id: usize| {
+        plan.stages
+            .iter()
+            .any(|stage| stage.id == id && matches!(stage.kind, StageKind::Partitioned { .. }))
+    };
+    let between = plan
+        .exchanges
+        .iter()
+        .filter(|exchange| is_partitioned(exchange.from) && is_partitioned(exchange.to))
+        .count();
+    assert!(between >= 2, "{:?}", plan.exchanges);
+    let coordinator = plan.stages.last().expect("the coordinator");
+    assert!(matches!(coordinator.kind, StageKind::Coordinator));
+    let gathers: Vec<_> =
+        plan.exchanges.iter().filter(|exchange| exchange.to == coordinator.id).collect();
+    assert_eq!(gathers.len(), 1, "{:?}", plan.exchanges);
+    assert_eq!(gathers[0].kind, ExchangeKind::Gather);
+    // The coordinator runs no join and no aggregation, only the merge of the top-k.
+    assert!(
+        coordinator
+            .operators
+            .iter()
+            .all(|op| !matches!(op, OperatorSpec::HashJoin(_) | OperatorSpec::Aggregate(_))),
+        "{:?}",
+        coordinator.operators
+    );
+    assert!(
+        coordinator
+            .operators
+            .iter()
+            .any(|op| matches!(op, OperatorSpec::Sort { fetch: Some(10), .. })),
+        "{:?}",
+        coordinator.operators
+    );
+    // Each partitioned stage counted where it ran.
+    for stage in &partitioned {
+        assert_eq!(analyzed.counted_fragments.get(&stage.id), Some(&1), "stage {}", stage.id);
+    }
 }

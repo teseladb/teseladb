@@ -1,6 +1,7 @@
-//! Keyed stages spread over partitions (025 FR-039, FR-043, FR-046, T225): the final half of an aggregation with
-//! groups and the hash join run on the partitions the cut gives them, each over the rows whose key hashes to it, sent
-//! through the exchange by the fragments of the leaves; together they give the rows one core gives.
+//! Keyed stages spread over partitions (025 FR-039, FR-043, FR-046, FR-048, FR-049, T225): the final half of an
+//! aggregation with groups and the hash join run on the partitions the cut gives them, each over the rows whose key
+//! hashes to it, sent through the exchange by the fragments of the leaves or by the partitions of the stages below;
+//! together they give the rows one core gives.
 
 mod sql;
 
@@ -12,10 +13,13 @@ use teseladb_columns::datatypes::SchemaRef;
 use teseladb_sqlexec::driver::{Driver, Node};
 use teseladb_sqlexec::error::{COMMAND_NOT_SUPPORTED, code_of};
 use teseladb_sqlexec::exchange::{ExchangeReceiver, ExchangeSender, Partitioning};
-use teseladb_sqlexec::fragment::{ExprSpec, FragmentSpec, OutKind, PartialSpec};
+use teseladb_sqlexec::fragment::{ExprSpec, FragmentSpec, OutKind, OutSpec, PartialSpec};
 use teseladb_sqlexec::fragment_expr::node_functions;
 use teseladb_sqlexec::fragment_plan::{fragment_operators, read_schema};
-use teseladb_sqlexec::keyed::{KeyedCut, StageOp, StageSpec, resolve_local, stage_operators};
+use teseladb_sqlexec::keyed::{
+    KeyedCut, KeyedInput, StageOp, StageSource, StageSpec, input_schema, resolve_local,
+    resolve_stage_local, stage_operators,
+};
 use teseladb_sqlexec::leaf::{LeafCut, LeafFactory, instantiate_spread};
 use teseladb_sqlexec::operator::Operator;
 use teseladb_sqlexec::physical_planner::{ScanFactory, ScanSpec};
@@ -81,6 +85,40 @@ struct Spread<'a> {
     busy: Vec<usize>,
     /// The rows that crossed into the coordinator.
     gathered: usize,
+    /// Whether every node reads chained stages.
+    chains: bool,
+    /// The partitions the coordinator opens the cut on again after a node fell, if one fell.
+    moved: Option<Vec<(u32, u32)>>,
+}
+
+/// How a sender sending with `out` sends batches of `schema`.
+fn partitioning_of(out: &OutSpec, schema: &SchemaRef) -> Partitioning {
+    match out.kind {
+        OutKind::Hash => Partitioning::Hash {
+            keys: out
+                .keys
+                .iter()
+                .map(|key| match key {
+                    ExprSpec::Column(name) => schema.index_of(name).expect("a key column"),
+                    other => panic!("a key that is not a column: {other:?}"),
+                })
+                .collect(),
+        },
+        // A small build side goes whole to every partition.
+        OutKind::Broadcast => Partitioning::Broadcast,
+        OutKind::Local(partition) => {
+            Partitioning::To { partition: usize::try_from(partition).expect("a place") }
+        }
+        OutKind::Gather => panic!("a sender into a keyed stage gathers: {out:?}"),
+    }
+}
+
+/// Whether a stage of `spread` is fed by another stage.
+fn chained(spread: &Spread<'_>) -> bool {
+    spread
+        .stages
+        .iter()
+        .any(|stage| stage.inputs.iter().any(|input| matches!(input.source, StageSource::Stage(_))))
 }
 
 impl ScanFactory for Spread<'_> {
@@ -89,60 +127,41 @@ impl ScanFactory for Spread<'_> {
     }
 }
 
+/// The senders of one exchange: each its partitioning and its batches.
+type Senders = Vec<(Partitioning, Vec<RecordBatch>)>;
+
 impl Spread<'_> {
-    /// What the fragments of `leaf` send, by partition, through real senders and receivers of the exchange.
-    fn send(&self, leaf: &LeafCut, exchange: u32, first: u32) -> Result<Vec<Vec<RecordBatch>>> {
-        let spec = FragmentSpec::decode(&leaf.spec.encode()?)?;
-        let partitioning = match spec.out.kind {
-            OutKind::Hash => Partitioning::Hash {
-                keys: spec
-                    .out
-                    .keys
-                    .iter()
-                    .map(|key| match key {
-                        ExprSpec::Column(name) => leaf.schema.index_of(name).expect("a key column"),
-                        other => panic!("a key that is not a column: {other:?}"),
-                    })
-                    .collect(),
-            },
-            // A small build side goes whole to every partition.
-            OutKind::Broadcast => Partitioning::Broadcast,
-            // Resolved for each fragment below: to the partition on its own core.
-            OutKind::Local(_) => Partitioning::To { partition: 0 },
-            OutKind::Gather => panic!("a leaf of a keyed stage gathers: {spec:?}"),
-        };
-        let ranges = table_ranges(&spec, leaf.scan.table.table(), self.parts);
-        let senders = u32::try_from(ranges.len()).expect("few ranges");
-        let mut receivers = (0..self.partitions.len())
+    /// What `senders`, numbered from `first`, send through exchange `exchange` (batches of `schema`) to `partitions`
+    /// partitions, through real senders and receivers; the receivers decode with `received`.
+    fn exchange(
+        &self,
+        (exchange, first): (u32, u32),
+        senders: Senders,
+        (schema, received): (&SchemaRef, &SchemaRef),
+        partitions: usize,
+    ) -> Result<Vec<Vec<RecordBatch>>> {
+        let count = u32::try_from(senders.len()).expect("few senders");
+        let mut receivers = (0..partitions)
             .map(|_| {
-                ExchangeReceiver::try_new(exchange, senders, CREDIT, Rc::clone(&leaf.schema))
+                ExchangeReceiver::try_new(exchange, count, CREDIT, Rc::clone(received))
                     .map(|receiver| receiver.with_first_sender(first))
             })
             .collect::<Result<Vec<_>>>()?;
-        for (index, range) in ranges.into_iter().enumerate() {
-            // The fragment of range `index` runs on the core of partition `index` modulo the partitions, as a range
-            // of the node runs on a core that also runs a partition.
-            let here = self.partitions[index % self.partitions.len()];
-            let partitioning = match resolve_local(&spec, &self.partitions, here) {
-                OutKind::Local(partition) => {
-                    Partitioning::To { partition: usize::try_from(partition).expect("a place") }
-                }
-                _ => partitioning.clone(),
-            };
+        for (index, (partitioning, batches)) in senders.into_iter().enumerate() {
             let mut sender = ExchangeSender::try_new(
                 exchange,
                 first + index as u32,
                 1,
                 partitioning,
-                self.partitions.len(),
-                Rc::clone(&leaf.schema),
+                partitions,
+                Rc::clone(schema),
                 SEED,
             )?;
-            for partition in 0..self.partitions.len() {
+            for partition in 0..partitions {
                 sender.grant(partition, CREDIT);
             }
-            for batch in run_fragment(&spec, range) {
-                sender.push(0, &with_schema(&batch, &leaf.schema))?;
+            for batch in batches {
+                sender.push(0, &with_schema(&batch, schema))?;
             }
             sender.end_chunk(0);
             sender.finish();
@@ -159,6 +178,113 @@ impl Spread<'_> {
                 batches
             })
             .collect())
+    }
+
+    /// What the fragments of `leaf` send to `partitions`, by partition.
+    fn send_leaf(
+        &self,
+        leaf: &LeafCut,
+        (exchange, first): (u32, u32),
+        partitions: &[(u32, u32)],
+        received: &SchemaRef,
+    ) -> Result<Vec<Vec<RecordBatch>>> {
+        let spec = FragmentSpec::decode(&leaf.spec.encode()?)?;
+        let senders = table_ranges(&spec, leaf.scan.table.table(), self.parts)
+            .into_iter()
+            .enumerate()
+            .map(|(index, range)| {
+                // The fragment of range `index` runs on the core of partition `index` modulo the partitions, as a
+                // range of the node runs on a core that also runs a partition.
+                let here = partitions[index % partitions.len()];
+                let mut out = spec.out.clone();
+                out.kind = resolve_local(&spec, partitions, here);
+                (partitioning_of(&out, &leaf.schema), run_fragment(&spec, range))
+            })
+            .collect();
+        self.exchange((exchange, first), senders, (&leaf.schema, received), partitions.len())
+    }
+
+    /// Runs every partition of `cut`, fed through real exchanges by the fragments of its leaves and by the partitions
+    /// of the stages below it, numbering exchanges and senders from `next`: what each partition gives, with the
+    /// schema it gives.
+    fn run_stage(
+        &mut self,
+        cut: &KeyedCut,
+        next: &mut (u32, u32),
+    ) -> Result<(Vec<Vec<RecordBatch>>, SchemaRef)> {
+        let partitions = cut.partitions.clone();
+        let functions = node_functions();
+        let config = Rc::new(ConfigOptions::default());
+        let mut stage = cut.stage.clone();
+        let mut sent = Vec::new();
+        for (index, input) in cut.inputs.iter().enumerate() {
+            let exchange = next.0;
+            next.0 += 1;
+            let received = input_schema(&stage.inputs[index], &functions, &config)?;
+            let (first, senders, by_partition) = match input {
+                KeyedInput::Leaf(leaf) => {
+                    let first = next.1;
+                    let by = self.send_leaf(leaf, (exchange, first), &partitions, &received)?;
+                    (first, u32::try_from(self.parts).expect("few ranges"), by)
+                }
+                KeyedInput::Stage(below) => {
+                    let (outputs, schema) = self.run_stage(below, next)?;
+                    let first = next.1;
+                    let senders: Senders = outputs
+                        .into_iter()
+                        .enumerate()
+                        .map(|(partition, batches)| {
+                            let mut out = below.stage.out.clone();
+                            out.kind = resolve_stage_local(&below.stage.out, partition as u32);
+                            (partitioning_of(&out, &schema), batches)
+                        })
+                        .collect();
+                    let count = u32::try_from(senders.len()).expect("few partitions");
+                    let by = self.exchange(
+                        (exchange, first),
+                        senders,
+                        (&schema, &received),
+                        partitions.len(),
+                    )?;
+                    (first, count, by)
+                }
+            };
+            next.1 += senders;
+            stage.inputs[index].exchange = exchange;
+            stage.inputs[index].first_sender = first;
+            stage.inputs[index].senders = senders;
+            sent.push((by_partition, received));
+        }
+        let mut outputs = Vec::new();
+        let mut given = Rc::clone(&cut.schema);
+        let mut busy = 0;
+        for (partition, &(_, core)) in partitions.iter().enumerate() {
+            stage.partition = partition as u32;
+            stage.core = core;
+            // As the coordinator opens it: a local exchange to the partition of its own place.
+            stage.out.kind = resolve_stage_local(&cut.stage.out, partition as u32);
+            // As it travels.
+            let travelled = StageSpec::decode(&stage.encode()?)?;
+            assert_eq!(travelled, stage);
+            let mut received = 0;
+            let inputs: Vec<Node> = sent
+                .iter_mut()
+                .map(|(by_partition, schema)| {
+                    let batches = std::mem::take(&mut by_partition[partition]);
+                    received += batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+                    Node::leaf(Box::new(BatchSource::new(Rc::clone(schema), batches)))
+                })
+                .collect();
+            if received > 0 {
+                busy += 1;
+            }
+            let (mut root, schema) = stage_operators(&travelled, inputs, &functions, &config)?;
+            given = schema;
+            outputs.push(Driver::with_units(&env(), 97).run(&mut root)?);
+            self.stages.push(travelled);
+        }
+        self.busy.push(busy);
+        Ok((outputs, given))
     }
 }
 
@@ -183,53 +309,24 @@ impl LeafFactory for Spread<'_> {
         self.partitions.clone()
     }
 
+    fn stage_chains(&self) -> bool {
+        self.chains
+    }
+
     fn gather_keyed(&mut self, cut: &KeyedCut) -> Result<Box<dyn Operator>> {
         assert_eq!(cut.partitions, self.partitions);
-        let mut stage = cut.stage.clone();
-        let mut sent = Vec::new();
-        let mut first = 0;
-        for (index, leaf) in cut.inputs.iter().enumerate() {
-            let exchange = index as u32;
-            let by_partition = self.send(leaf, exchange, first)?;
-            let senders = u32::try_from(self.parts).expect("few ranges");
-            stage.inputs[index].exchange = exchange;
-            stage.inputs[index].first_sender = first;
-            stage.inputs[index].senders = senders;
-            first += senders;
-            sent.push(by_partition);
-        }
-        let functions = node_functions();
-        let config = Rc::new(ConfigOptions::default());
+        // A node fell: the coordinator opens the whole cut again on the partitions left (FR-055).
+        let cut = match &self.moved {
+            Some(moved) => cut.on_partitions(moved),
+            None => cut.clone(),
+        };
+        let mut next = (0, 0);
+        let (outputs, _) = self.run_stage(&cut, &mut next)?;
         let mut out = Vec::new();
-        let mut busy = 0;
-        for (partition, &(_, core)) in self.partitions.iter().enumerate() {
-            stage.partition = partition as u32;
-            stage.core = core;
-            // As it travels.
-            let travelled = StageSpec::decode(&stage.encode()?)?;
-            assert_eq!(travelled, stage);
-            let mut received = 0;
-            let inputs: Vec<Node> = cut
-                .inputs
-                .iter()
-                .zip(&mut sent)
-                .map(|(leaf, by_partition)| {
-                    let batches = std::mem::take(&mut by_partition[partition]);
-                    received += batches.iter().map(RecordBatch::num_rows).sum::<usize>();
-                    Node::leaf(Box::new(BatchSource::new(Rc::clone(&leaf.schema), batches)))
-                })
-                .collect();
-            if received > 0 {
-                busy += 1;
-            }
-            let (mut root, _) = stage_operators(&travelled, inputs, &functions, &config)?;
-            for batch in Driver::with_units(&env(), 97).run(&mut root)? {
-                self.gathered += batch.num_rows();
-                out.push(with_schema(&batch, &cut.schema));
-            }
-            self.stages.push(travelled);
+        for batch in outputs.into_iter().flatten() {
+            self.gathered += batch.num_rows();
+            out.push(with_schema(&batch, &cut.schema));
         }
-        self.busy.push(busy);
         Ok(Box::new(BatchSource::new(Rc::clone(&cut.schema), out)))
     }
 }
@@ -244,6 +341,16 @@ fn spread_rows<'a>(
     sql: &str,
     partitions: Vec<(u32, u32)>,
 ) -> (Vec<String>, Spread<'a>) {
+    spread_rows_with(catalogue, sql, partitions, (true, None))
+}
+
+/// The rows of `sql` spread over `partitions`, with chained stages or not, and opened again on `moved` if given.
+fn spread_rows_with<'a>(
+    catalogue: &'a Catalogue,
+    sql: &str,
+    partitions: Vec<(u32, u32)>,
+    (chains, moved): (bool, Option<Vec<(u32, u32)>>),
+) -> (Vec<String>, Spread<'a>) {
     let plan = catalogue.physical(sql).expect("planned");
     let mut spread = Spread {
         catalogue,
@@ -252,6 +359,8 @@ fn spread_rows<'a>(
         stages: Vec::new(),
         busy: Vec::new(),
         gathered: 0,
+        chains,
+        moved,
     };
     let mut root =
         instantiate_spread(&plan, &mut spread, 512).unwrap_or_else(|e| panic!("{sql}: {e}"));
@@ -274,10 +383,20 @@ fn the_final_half_of_an_aggregation_with_groups_runs_on_every_partition_and_give
         for sql in statements {
             let (rows, spread) = spread_rows(&catalogue, sql, partitions.clone());
             assert_eq!(sorted(rows), sorted(catalogue.rows(sql)), "{sql}");
-            assert_eq!(spread.stages.len(), count, "{sql}: one stage per partition");
+            // One stage per partition, and one more for the aggregation by `k` above the one by `k` and `country`
+            // when the optimizer turns `count(DISTINCT country)` into two.
+            let levels = if sql.contains("DISTINCT") { 2 } else { 1 };
+            let stages = spread.stages.len();
+            assert!(
+                stages % count == 0 && (1..=levels).contains(&(stages / count)),
+                "{sql}: {stages} partitions run over {count} partitions"
+            );
             assert!(
                 spread.stages.iter().all(|stage| stage.op == StageOp::FinalAggregate
-                    && matches!(stage.inputs[0].leaf.partial, Some(PartialSpec::Aggregate { .. }))),
+                    && matches!(
+                        stage.inputs[0].source.spec().partial,
+                        Some(PartialSpec::Aggregate { .. })
+                    )),
                 "{sql}: {:?}",
                 spread.stages
             );
@@ -332,7 +451,7 @@ fn a_small_build_side_goes_whole_to_every_partition_and_the_join_gives_the_rows_
         assert!(!joins.is_empty(), "no join was spread");
         for stage in joins {
             let kinds: Vec<OutKind> =
-                stage.inputs.iter().map(|input| input.leaf.out.kind.clone()).collect();
+                stage.inputs.iter().map(|input| input.source.spec().out.kind.clone()).collect();
             assert!(
                 matches!(kinds.as_slice(), [OutKind::Local(_), OutKind::Broadcast]),
                 "{stage:?}"
@@ -374,7 +493,7 @@ fn a_top_k_aggregation_keeps_k_groups_in_each_fragment_and_the_final_half_gives_
             .stages
             .iter()
             .flat_map(|stage| stage.inputs.iter())
-            .map(|input| match &input.leaf.partial {
+            .map(|input| match &input.source.spec().partial {
                 Some(PartialSpec::Aggregate { top, .. }) => top.clone(),
                 _ => None,
             })
@@ -387,7 +506,10 @@ fn a_top_k_aggregation_keeps_k_groups_in_each_fragment_and_the_final_half_gives_
         );
         assert!(
             plain_spread.stages.iter().flat_map(|stage| stage.inputs.iter()).all(|input| {
-                matches!(&input.leaf.partial, Some(PartialSpec::Aggregate { top: None, .. }))
+                matches!(
+                    &input.source.spec().partial,
+                    Some(PartialSpec::Aggregate { top: None, .. })
+                )
             }),
             "the unbounded plan bounds nothing"
         );
@@ -455,7 +577,7 @@ fn the_partitions_of_a_join_run_the_partial_half_of_the_aggregation_above_it_and
 }
 
 #[test]
-fn a_chain_of_a_keyed_stage_over_other_columns_or_after_a_final_aggregation_is_refused() {
+fn a_chain_of_a_keyed_stage_over_other_columns_or_that_reduces_before_its_end_is_refused() {
     let catalogue = Catalogue::operators();
     let sql = "SELECT u.segment, count(*) AS n FROM events AS e JOIN users AS u ON e.user_id = u._id \
                GROUP BY u.segment";
@@ -485,7 +607,8 @@ fn a_chain_of_a_keyed_stage_over_other_columns_or_after_a_final_aggregation_is_r
     wrong.post[0].scan.columns[0] = "not_a_column".into();
     let wrong = StageSpec::decode(&wrong.encode().expect("encoded")).expect("it travels");
     stage_operators(&wrong, inputs(&wrong), &functions, &config).expect_err("refused");
-    // A chain after the final half of an aggregation never travels.
+    // A chain after the final half of an aggregation travels (a `HAVING`, a projection, the partial half of the next
+    // aggregation), but one over the columns of a join is refused where it would run.
     let (_, grouped) = spread_rows(
         &catalogue,
         "SELECT user_id, count(*) FROM events GROUP BY user_id",
@@ -493,16 +616,23 @@ fn a_chain_of_a_keyed_stage_over_other_columns_or_after_a_final_aggregation_is_r
     );
     let mut wrong = grouped.stages.first().expect("a stage").clone();
     wrong.post = stage.post.clone();
+    let wrong = StageSpec::decode(&wrong.encode().expect("encoded")).expect("it travels");
+    assert!(wrong.chained(), "a stage with a chain is of the chained version");
+    stage_operators(&wrong, inputs(&wrong), &functions, &config).expect_err("refused");
+    // A step that reduces before the end of the chain never travels.
+    let reducing = stage.post.last().expect("a step").clone();
+    assert!(reducing.partial.is_some(), "{reducing:?}");
+    let mut wrong = stage.clone();
+    wrong.post = vec![reducing.clone(), reducing];
     StageSpec::decode(&wrong.encode().expect("encoded")).expect_err("refused");
 }
 
 #[test]
 fn a_local_exchange_resolves_to_the_partition_on_the_fragments_own_core() {
-    use teseladb_sqlexec::fragment::OutSpec;
     let catalogue = Catalogue::operators();
     let sql = "SELECT user_id, count(*) FROM events GROUP BY user_id";
     let (_, spread) = spread_rows(&catalogue, sql, layouts()[1].clone());
-    let mut spec = spread.stages.first().expect("a stage").inputs[0].leaf.clone();
+    let mut spec = spread.stages.first().expect("a stage").inputs[0].source.spec().clone();
     let outputs = vec![(0, 1), (1, 1), (2, 1)];
     spec.out = OutSpec { kind: OutKind::Local(0), keys: Vec::new(), destinations: outputs.clone() };
     assert_eq!(resolve_local(&spec, &outputs, (1, 1)), OutKind::Local(1));
@@ -604,9 +734,194 @@ fn a_keyed_stage_that_is_not_one_or_names_an_unknown_function_is_refused() {
     let stage = spread.stages.first().expect("a stage").clone();
     let bytes = stage.encode().expect("encoded");
     assert!(StageSpec::is_stage(&bytes));
-    assert!(!StageSpec::is_stage(&stage.inputs[0].leaf.encode().expect("a leaf")));
+    assert!(!StageSpec::is_stage(&stage.inputs[0].source.spec().encode().expect("a leaf")));
+    // A stage over a leaf that sends to the coordinator, as a cluster without chained stages cuts it, keeps the first
+    // version of the specification.
+    let (_, plain) = spread_rows_with(&catalogue, sql, layouts()[0].clone(), (false, None));
+    let first = plain.stages.first().expect("a stage");
+    assert!(!first.chained(), "{first:?}");
     let functions = node_functions();
     stage.check_functions(|name| functions.knows(name)).expect("known");
     let error = stage.check_functions(|name| name != "count").expect_err("refused");
     assert_eq!(code_of(&error), Some(COMMAND_NOT_SUPPORTED));
+}
+
+/// The shapes of TPC-H Q3, Q5, Q18 and Q21 over the tables of the operator queries (users as customers, sessions as
+/// orders, events as line items), each with the most rows that may reach the coordinator over `partitions`
+/// partitions: the top-k of every partition, or the groups of the final aggregation.
+fn tpch_shapes() -> Vec<(&'static str, &'static str, Box<dyn Fn(usize) -> usize>)> {
+    let countries = tables::COUNTRIES.len();
+    vec![
+        (
+            // Q3: three tables joined in two levels, grouped by the order, the first ten by revenue.
+            "Q3",
+            "SELECT s._id AS sid, s.pages, sum(e.qty) AS revenue FROM users AS u \
+             JOIN sessions AS s ON s.user_id = u._id JOIN events AS e ON e.session_id = s._id \
+             WHERE u.segment IN ('a', 'b', 'c') AND e.qty > 2 \
+             GROUP BY s._id, s.pages ORDER BY revenue DESC, sid LIMIT 10",
+            Box::new(|partitions| 10 * partitions),
+        ),
+        (
+            // Q5: a join on two keys across levels (the customer's nation is the supplier's), grouped by nation.
+            "Q5",
+            "SELECT u.country AS nation, sum(e.qty) AS revenue FROM users AS u \
+             JOIN sessions AS s ON s.user_id = u._id \
+             JOIN events AS e ON e.session_id = s._id AND e.country = u.country \
+             GROUP BY u.country ORDER BY revenue DESC, nation",
+            Box::new(move |_| countries),
+        ),
+        (
+            // Q18: the orders whose line items add up to a large quantity (an aggregation with HAVING under a semi
+            // join), joined to their customers and line items, the first twenty.
+            "Q18",
+            "SELECT u._id AS uid, s._id AS sid, s.pages, sum(e.qty) AS q FROM users AS u \
+             JOIN sessions AS s ON s.user_id = u._id JOIN events AS e ON e.session_id = s._id \
+             WHERE s._id IN (SELECT session_id FROM events GROUP BY session_id HAVING sum(qty) > 30) \
+             GROUP BY u._id, s._id, s.pages ORDER BY q DESC, sid LIMIT 20",
+            Box::new(|partitions| 20 * partitions),
+        ),
+        (
+            // Q21: a line item of an order with another supplier's line item (EXISTS) and none of another supplier
+            // late (NOT EXISTS), three copies of the line items, grouped by supplier, the first five.
+            "Q21",
+            "SELECT u.segment AS supplier, count(*) AS numwait FROM users AS u \
+             JOIN events AS l1 ON l1.user_id = u._id \
+             WHERE l1.qty > 4 \
+             AND EXISTS (SELECT 1 FROM events AS l2 WHERE l2.session_id = l1.session_id \
+                         AND l2.user_id <> l1.user_id) \
+             AND NOT EXISTS (SELECT 1 FROM events AS l3 WHERE l3.session_id = l1.session_id \
+                             AND l3.user_id <> l1.user_id AND l3.qty > 7) \
+             GROUP BY u.segment ORDER BY numwait DESC, supplier LIMIT 5",
+            Box::new(|partitions| 5 * partitions),
+        ),
+    ]
+}
+
+#[test]
+fn joins_and_aggregations_over_other_stages_run_on_the_partitions_and_give_the_rows_of_one_core() {
+    // Before, only an aggregation over a leaf or a join of two leaves ran on the partitions: every join and
+    // aggregation above them ran on the coordinator's one core over every row gathered (TPC-H Q3, Q5, Q18 and Q21
+    // gathered millions of rows). Now each is a stage fed by the stages below, and the coordinator receives only the
+    // top-k of each partition or the groups of the last aggregation.
+    let catalogue = Catalogue::operators();
+    for partitions in layouts() {
+        for (name, sql, most) in tpch_shapes() {
+            let (rows, spread) = spread_rows(&catalogue, sql, partitions.clone());
+            assert_eq!(sorted(rows), sorted(catalogue.rows(sql)), "{name}: {sql}");
+            assert!(chained(&spread), "{name}: no stage is fed by another: {:?}", spread.stages);
+            let joins: std::collections::BTreeSet<String> = spread
+                .stages
+                .iter()
+                .filter(|stage| matches!(stage.op, StageOp::HashJoin { .. }))
+                .map(|stage| format!("{:?}", stage.inputs))
+                .collect();
+            assert!(joins.len() >= 2, "{name}: {} joins ran on the partitions", joins.len());
+            assert!(
+                spread.gathered <= most(partitions.len()),
+                "{name}: {} rows reached the coordinator over {} partitions",
+                spread.gathered,
+                partitions.len()
+            );
+        }
+    }
+}
+
+#[test]
+fn the_same_statements_without_chained_stages_give_the_same_rows_and_gather_more() {
+    // A cluster with a node that does not read chained stages keeps the cut of the build before: the same rows, the
+    // joins above the first level at the coordinator.
+    let catalogue = Catalogue::operators();
+    for (name, sql, _) in tpch_shapes() {
+        let (rows, plain) = spread_rows_with(&catalogue, sql, layouts()[1].clone(), (false, None));
+        assert_eq!(sorted(rows), sorted(catalogue.rows(sql)), "{name}: {sql}");
+        assert!(!chained(&plain), "{name}: {:?}", plain.stages);
+        assert!(plain.stages.iter().all(|stage| !stage.chained()), "{name}");
+        let (_, staged) = spread_rows(&catalogue, sql, layouts()[1].clone());
+        assert!(
+            staged.gathered < plain.gathered,
+            "{name}: {} rows gathered chained, {} without",
+            staged.gathered,
+            plain.gathered
+        );
+    }
+}
+
+#[test]
+fn a_stage_whose_rows_are_spread_by_the_keys_the_next_needs_sends_them_to_its_own_core() {
+    // The original keeps a partitioning that already satisfies the next requirement (TPC-H Q13). Here the left join
+    // of users and events by the user (both sides hashed: the small side is the preserved one) gives rows spread by
+    // the user, which the aggregation by the user groups where they are: the join's partitions send their states to
+    // the partition of the same place, never by a hash.
+    let catalogue = Catalogue::operators();
+    let sql = "SELECT u._id AS id, count(e.qty) AS c, sum(e.qty) AS q FROM users AS u \
+               LEFT JOIN events AS e ON e.user_id = u._id GROUP BY u._id";
+    for partitions in layouts() {
+        let (rows, spread) = spread_rows(&catalogue, sql, partitions.clone());
+        assert_eq!(sorted(rows), sorted(catalogue.rows(sql)), "{sql}");
+        let join = spread
+            .stages
+            .iter()
+            .find(|stage| matches!(stage.op, StageOp::HashJoin { .. }))
+            .expect("a join on the partitions");
+        let reused = matches!(join.out.kind, OutKind::Local(_));
+        // A join with a broadcast build side keeps the probe's rows where they are: spread by nothing.
+        let hashed = join.inputs.iter().all(|input| input.source.spec().out.kind == OutKind::Hash);
+        if hashed {
+            assert!(reused, "{sql}: the join's states went by a hash: {:?}", join.out);
+            // Each partition's states go to the partition of its own place.
+            let places: Vec<u32> = spread
+                .stages
+                .iter()
+                .filter(|stage| matches!(stage.op, StageOp::HashJoin { .. }))
+                .map(|stage| match stage.out.kind {
+                    OutKind::Local(place) => place,
+                    _ => u32::MAX,
+                })
+                .collect();
+            let own: Vec<u32> = (0..places.len() as u32).collect();
+            assert_eq!(places, own, "{sql}");
+        } else {
+            assert!(!reused, "{sql}: rows spread by nothing were kept in place: {:?}", join.out);
+        }
+        assert!(spread.gathered <= rows_of(&catalogue, sql), "{sql}");
+    }
+}
+
+/// The rows `sql` gives on one core.
+fn rows_of(catalogue: &Catalogue, sql: &str) -> usize {
+    catalogue.rows(sql).len()
+}
+
+#[test]
+fn a_cut_opened_again_on_the_partitions_left_after_a_node_falls_gives_the_rows_of_one_core() {
+    // Three nodes; node 1 falls before any row of the cut reached the coordinator. The coordinator opens every stage
+    // of the cut again (FR-055): either with node 1's partition on a core of a node left, or on fewer partitions.
+    // Every sender hashes over the destinations it is given, so both give the rows of one core.
+    let catalogue = Catalogue::operators();
+    let three = layouts()[1].clone();
+    let moved = vec![(0, 1), (2, 1), (2, 1)];
+    let fewer = vec![(0, 1), (2, 1)];
+    for (name, sql, _) in tpch_shapes() {
+        for after in [moved.clone(), fewer.clone()] {
+            let (rows, spread) =
+                spread_rows_with(&catalogue, sql, three.clone(), (true, Some(after.clone())));
+            assert_eq!(sorted(rows), sorted(catalogue.rows(sql)), "{name} on {after:?}");
+            assert!(chained(&spread), "{name}");
+            // No stage runs on, and no sender sends to, the node that fell.
+            for stage in &spread.stages {
+                assert!(
+                    stage.out.destinations.iter().all(|&(node, _)| node != 1),
+                    "{name}: {:?}",
+                    stage.out
+                );
+                for input in &stage.inputs {
+                    if let StageSource::Leaf(leaf) = &input.source {
+                        assert!(leaf.out.destinations.iter().all(|&(node, _)| node != 1), "{name}");
+                    }
+                }
+            }
+            let runs = spread.stages.len();
+            assert_eq!(runs % after.len(), 0, "{name}: {runs} partitions run");
+        }
+    }
 }

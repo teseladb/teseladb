@@ -114,8 +114,17 @@ pub trait LeafFactory: ScanFactory {
         Vec::new()
     }
 
-    /// Opens the keyed stage `cut` on its partitions and the fragments of the leaves that feed it: the operator that
-    /// receives what the partitions send. Called only when [`LeafFactory::partitions`] gave partitions.
+    /// Whether keyed stages may chain ([`crate::keyed::CHAINED_SPEC_VERSION`]): a stage fed by another stage, a stage
+    /// with a chain of filters, projections and a partial reduction over its operator, a stage that sends to another
+    /// stage. Only once every node that may run a stage reads them; by default not, and the cut opens only stages over
+    /// leaves that send to the coordinator.
+    fn stage_chains(&self) -> bool {
+        false
+    }
+
+    /// Opens the keyed stage `cut` on its partitions, the stages that feed it ([`crate::keyed::KeyedInput::Stage`]),
+    /// each on the same partitions and sending to it, and the fragments of every leaf under them: the operator that
+    /// receives what the partitions of `cut` send. Called only when [`LeafFactory::partitions`] gave partitions.
     ///
     /// # Errors
     ///

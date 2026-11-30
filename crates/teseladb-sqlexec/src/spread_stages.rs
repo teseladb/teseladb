@@ -10,7 +10,8 @@
 
 use std::ops::Range;
 
-use crate::fragment::ExprSpec;
+use crate::fragment::{ExprSpec, OutKind, OutSpec};
+use crate::keyed::{KeyedCut, unique_names};
 use crate::leaf::LeafCut;
 use crate::physical_planner::OperatorSpec;
 use crate::stage::{Exchange, ExchangeKind, RangeInfo, Stage, StageId, StageKind, StagedPlan};
@@ -31,6 +32,15 @@ pub struct LeafStage {
     pub first_fragment: u32,
     /// The exchange its fragments send through.
     pub exchange: u32,
+}
+
+/// What feeds a keyed stage, as [`SpreadStages::keyed`] records it.
+#[derive(Debug, Clone)]
+pub enum StageFeed {
+    /// A leaf whose fragments send to the stage, recorded with it.
+    Leaf(LeafStage),
+    /// A keyed stage recorded before, by its number, whose partitions send to the stage.
+    Stage(StageId),
 }
 
 /// The stages of a statement spread over ranges, as its coordinator opened them.
@@ -61,18 +71,32 @@ impl SpreadStages {
         id
     }
 
-    /// Records a keyed stage: its leaves, each with the exchange by the hash of its keys that feeds the stage, then
-    /// the stage over `partitions` (node, core) whose partitions are numbered from `first_partition` and send to the
-    /// coordinator through `exchange`, each running `operator`. Its number.
+    /// Records a keyed stage: what feeds it, each with the exchange that brings it to the stage (a leaf recorded
+    /// here, or a keyed stage recorded before, whose exchange to the coordinator becomes the one into this stage),
+    /// then the stage over `partitions` (node, core) whose partitions are numbered from `first_partition` and send to
+    /// the coordinator through `exchange`, each running `operator`. Its number.
     pub fn keyed(
         &mut self,
-        inputs: Vec<(LeafStage, ExchangeKind)>,
+        inputs: Vec<(StageFeed, ExchangeKind)>,
         partitions: Vec<(u32, u32)>,
         (operator, first_partition, exchange): (OperatorSpec, u32, u32),
     ) -> StageId {
-        let id = self.stages.len() + inputs.len();
-        for (leaf, kind) in inputs {
-            self.push_leaf(leaf, kind, id);
+        let leaves = inputs.iter().filter(|(feed, _)| matches!(feed, StageFeed::Leaf(_))).count();
+        let id = self.stages.len() + leaves;
+        for (feed, kind) in inputs {
+            match feed {
+                StageFeed::Leaf(leaf) => {
+                    self.push_leaf(leaf, kind, id);
+                }
+                StageFeed::Stage(from) => {
+                    if let Some(out) =
+                        self.exchanges.iter_mut().find(|exchange| exchange.from == from)
+                    {
+                        out.kind = kind;
+                        out.to = id;
+                    }
+                }
+            }
         }
         let count = u32::try_from(partitions.len()).unwrap_or(u32::MAX);
         self.stages.push(Stage {
@@ -145,4 +169,42 @@ pub fn hash_exchange(leaf: &LeafCut) -> ExchangeKind {
         })
         .unzip();
     ExchangeKind::Hash { keys, columns }
+}
+
+/// The exchange by which a leaf's fragments or a keyed stage's partitions, sending with `out` batches whose columns
+/// are named `names`, send to the next stage.
+fn exchange_of(out: &OutSpec, names: &[String]) -> ExchangeKind {
+    match out.kind {
+        OutKind::Hash => {
+            let (keys, columns) = out
+                .keys
+                .iter()
+                .filter_map(|key| match key {
+                    ExprSpec::Column(name) => names
+                        .iter()
+                        .position(|other| other == name)
+                        .map(|column| (name.clone(), column)),
+                    _ => None,
+                })
+                .unzip();
+            ExchangeKind::Hash { keys, columns }
+        }
+        OutKind::Broadcast => ExchangeKind::Broadcast,
+        OutKind::Gather => ExchangeKind::Gather,
+        OutKind::Local(_) => ExchangeKind::Local,
+    }
+}
+
+/// The exchange by which `leaf`'s fragments send to a keyed stage: by the hash of its keys, whole to every partition
+/// (a small build side), or to the partition on their own core (the probe side of a join with a broadcast build
+/// side).
+pub fn leaf_exchange(leaf: &LeafCut) -> ExchangeKind {
+    let names: Vec<String> =
+        leaf.schema.fields().iter().map(|field| field.name().clone()).collect();
+    exchange_of(&leaf.spec.out, &names)
+}
+
+/// The exchange by which the partitions of `stage` send to the next stage.
+pub fn stage_exchange(stage: &KeyedCut) -> ExchangeKind {
+    exchange_of(&stage.stage.out, &unique_names(&stage.schema))
 }
