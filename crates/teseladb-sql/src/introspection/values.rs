@@ -289,6 +289,10 @@ fn path_at(path: &dyn Array, row: usize) -> Option<Vec<String>> {
 fn field_text(document: &ArrayRef, row: usize, names: &[String]) -> Option<String> {
     let mut current = Rc::clone(document);
     for name in names {
+        // A child's values under a NULL document are not the document's: a NULL on the way is a missing field.
+        if current.is_null(row) {
+            return None;
+        }
         let fields = current.as_any().downcast_ref::<StructArray>()?;
         let next = Rc::clone(fields.column_by_name(name)?);
         current = next;
@@ -416,5 +420,33 @@ impl ScalarUDFImpl for PgExpandArray {
             Some(NullBuffer::from(valid)),
         )?;
         answer(Rc::new(out), scalars)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_through_a_null_subdocument_gives_null_not_the_childs_stale_value() {
+        // `address` is NULL in the row, but its child column still holds a value there, as arrow allows.
+        let city = Fields::from(vec![Field::new("city", DataType::Utf8, true)]);
+        let address = StructArray::try_new(
+            city.clone(),
+            vec![Rc::new(StringArray::from(vec!["stale"])) as ArrayRef],
+            Some(NullBuffer::from(vec![false])),
+        )
+        .unwrap();
+        let document: ArrayRef = Rc::new(
+            StructArray::try_new(
+                Fields::from(vec![Field::new("address", DataType::Struct(city), true)]),
+                vec![Rc::new(address) as ArrayRef],
+                None,
+            )
+            .unwrap(),
+        );
+        let names = ["address".to_owned(), "city".to_owned()];
+        assert_eq!(field_text(&document, 0, &names), None);
+        assert_eq!(field_text(&document, 0, &names[..1]), None);
     }
 }
