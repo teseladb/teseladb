@@ -326,6 +326,19 @@ fn map_reduce_create_and_rename_need_their_sources_and_targets() {
             needs(&p, &[A::Insert]),
         )])
     );
+    // A rule of the cold tier given to `create` (025 FR-060) takes `collMod` too, as setting it
+    // afterwards does; `archive: null` sets nothing.
+    let rule = Value::Document(doc(&[("field", "t".into()), ("afterSeconds", 60.into())]));
+    let archived = doc(&[("create", "p".into()), ("archive", rule)]);
+    assert_eq!(
+        of(&archived),
+        Check::Needs(vec![
+            Requirement::either(needs(&p, &[A::CreateCollection]), needs(&p, &[A::Insert])),
+            Requirement::all(&p, &[A::CollMod]),
+        ])
+    );
+    let none = doc(&[("create", "p".into()), ("archive", Value::Null)]);
+    assert_eq!(of(&none), of(&plain));
 
     let (from, to) = (Target::collection("a", "x"), Target::collection("a", "y"));
     let mut copy = needs(&from, &[A::Find, A::DropCollection]);

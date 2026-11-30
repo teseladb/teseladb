@@ -1439,6 +1439,8 @@ impl NodeLogic {
                             security: sm.security.clone(),
                             // The archive keys in their shared form (025 FR-066, FR-068).
                             archive_keys: sm.archive_keys.shared_only(),
+                            // The cluster parameters (decision of 30-11-2026).
+                            parameters: teseladb_meta::command::restorable_parameters(&sm.settings),
                         };
                         let (catalog, indexes) = (&sm.catalog, &sm.indexes);
                         teseladb_meta::command::encode_restore(

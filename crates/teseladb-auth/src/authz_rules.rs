@@ -696,20 +696,38 @@ fn map_reduce(db: &str, cmd: &Document) -> Check {
     Check::Needs(vec![Requirement { options: vec![out] }])
 }
 
+/// The options of `create` that set a record `collMod` changes otherwise (025): the rule of the
+/// cold tier (FR-060), as `listCollections` shows it so that a dump restores it.
+const COLL_MOD_OPTIONS: [&str; 1] = ["archive"];
+
 fn create(db: &str, cmd: &Document) -> Check {
     let target = coll(db, cmd);
+    let kind = create_kind(&target, cmd);
+    let records =
+        COLL_MOD_OPTIONS.iter().any(|f| cmd.get(f).is_some_and(|v| !matches!(v, Value::Null)));
+    match kind {
+        // Setting such a record at creation takes what setting it afterwards takes.
+        Check::Needs(mut reqs) if records => {
+            reqs.push(Requirement::all(&target, &[A::CollMod]));
+            Check::Needs(reqs)
+        }
+        other => other,
+    }
+}
+
+fn create_kind(target: &Target, cmd: &Document) -> Check {
     if cmd.get("viewOn").is_some() {
-        return all(&target, &[A::CreateCollection]);
+        return all(target, &[A::CreateCollection]);
     }
     if truthy(cmd, "capped") {
         return Check::Needs(vec![Requirement::either(
-            needs(&target, &[A::CreateCollection, A::ConvertToCapped]),
-            needs(&target, &[A::Insert, A::ConvertToCapped]),
+            needs(target, &[A::CreateCollection, A::ConvertToCapped]),
+            needs(target, &[A::Insert, A::ConvertToCapped]),
         )]);
     }
     Check::Needs(vec![Requirement::either(
-        needs(&target, &[A::CreateCollection]),
-        needs(&target, &[A::Insert]),
+        needs(target, &[A::CreateCollection]),
+        needs(target, &[A::Insert]),
     )])
 }
 

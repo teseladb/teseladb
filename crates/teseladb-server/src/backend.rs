@@ -1032,7 +1032,7 @@ fn committed_mark(reply: &teseladb_range::host::Reply) -> Option<Hlc> {
 }
 
 /// Prefix of the Group 0 settings that hold the cluster parameters (`setClusterParameter`).
-pub const PARAMETER_PREFIX: &[u8] = b"clusterParameter.";
+pub const PARAMETER_PREFIX: &[u8] = teseladb_meta::command::CLUSTER_PARAMETER_PREFIX;
 
 /// The cluster parameters among Group 0's settings, by name: the settings under
 /// [`PARAMETER_PREFIX`], which the ordered map keeps together.

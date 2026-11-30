@@ -159,6 +159,7 @@ fn secured_restore_of(sm: &Group0Sm) -> Group0Command {
             tenants: (*sm.tenants).clone(),
             security: sm.security.clone(),
             archive_keys: sm.archive_keys.shared_only(),
+            parameters: teseladb_meta::command::restorable_parameters(&sm.settings),
         })),
     }
 }
@@ -233,6 +234,7 @@ fn the_field_name_dictionaries_go_through_a_backup() {
         tenants: (*src.tenants).clone(),
         security: src.security.clone(),
         archive_keys: src.archive_keys.shared_only(),
+        ..RestoredSecurity::default()
     };
     let mut e = teseladb_types::Encoder::new();
     encode_restore(&mut e, &src.catalog, &src.indexes, Some(&security));
@@ -285,6 +287,7 @@ fn a_tenants_sql_and_archive_switches_go_through_a_backup() {
         tenants: (*src.tenants).clone(),
         security: src.security.clone(),
         archive_keys: src.archive_keys.shared_only(),
+        ..RestoredSecurity::default()
     };
     let mut e = teseladb_types::Encoder::new();
     encode_restore(&mut e, &src.catalog, &src.indexes, Some(&security));
@@ -307,4 +310,80 @@ fn a_tenants_sql_and_archive_switches_go_through_a_backup() {
     let restored = &dst.tenants.state(2).expect("tenant").limits;
     assert!(!restored.sql_enabled && restored.archive_enabled && !restored.http_enabled);
     assert_eq!(dst.tenants.state(1), src.tenants.state(1));
+}
+
+/// A backup carries the cluster parameters (decision of 30-11-2026), `teselaArchiveBackupRetention`
+/// among them, and a restore sets them over the cluster's own; the feature compatibility version
+/// and the topology presentation, which describe the cluster itself, and every other setting
+/// (the nodes' versions records) stay the target's.
+#[test]
+fn a_backup_carries_the_cluster_parameters_and_a_restore_sets_them() {
+    use teseladb_meta::command::{
+        CLUSTER_PARAMETER_PREFIX, decode_restore, encode_restore, restorable_parameters,
+    };
+    let param = |name: &str| [CLUSTER_PARAMETER_PREFIX, name.as_bytes()].concat();
+    let value = |n: i64| Document::new().with("seconds", n).to_bytes().unwrap();
+    let set = |sm: &mut Group0Sm, key: Vec<u8>, v: Vec<u8>| {
+        assert_eq!(run(sm, Group0Command::SetSetting { key, value: v }), Group0Result::Ok);
+    };
+    let mut src = secured_source();
+    set(&mut src, param("teselaArchiveBackupRetention"), value(86_400));
+    set(&mut src, param("teselaHistoryRetention"), value(600));
+    set(&mut src, param("featureCompatibilityVersion"), value(1));
+    set(&mut src, param("topologyPresentation"), value(2));
+    set(&mut src, param("topologyHold.n2:27017"), value(3));
+    set(&mut src, param("fsyncLock"), value(1));
+    set(&mut src, param("userWriteBlockMode"), value(1));
+    let src_version = Document::new().with(FORMAT, 27_i64).to_bytes().unwrap();
+    set(&mut src, node_key(NodeId(1)), src_version);
+    let carried = restorable_parameters(&src.settings);
+    let names: Vec<&[u8]> = carried.keys().map(Vec::as_slice).collect();
+    let want = [param("teselaArchiveBackupRetention"), param("teselaHistoryRetention")];
+    assert_eq!(names, want.iter().map(Vec::as_slice).collect::<Vec<_>>());
+
+    let security = RestoredSecurity {
+        tenants: (*src.tenants).clone(),
+        security: src.security.clone(),
+        archive_keys: src.archive_keys.shared_only(),
+        parameters: carried.clone(),
+    };
+    let mut e = teseladb_types::Encoder::new();
+    encode_restore(&mut e, &src.catalog, &src.indexes, Some(&security));
+    let bytes = e.finish();
+    let (catalog, indexes, read) =
+        decode_restore(&mut teseladb_types::Decoder::new(&bytes)).expect("decode");
+    assert_eq!(read.as_ref().map(|s| &s.parameters), Some(&carried));
+    let restore = Group0Command::RestoreCatalog {
+        catalog: Box::new(catalog),
+        indexes: Box::new(indexes),
+        security: read.map(Box::new),
+    };
+    assert_eq!(Group0Command::decode(&restore.encode()), Ok(restore.clone()));
+
+    let mut dst = cluster();
+    set(&mut dst, param("teselaArchiveBackupRetention"), value(5));
+    set(&mut dst, param("defaultMaxTimeMS"), value(7));
+    set(&mut dst, param("featureCompatibilityVersion"), value(3));
+    assert_eq!(run(&mut dst, restore), Group0Result::Ok);
+    let got = |sm: &Group0Sm, name: &str| sm.settings.get(&param(name)).cloned();
+    assert_eq!(got(&dst, "teselaArchiveBackupRetention"), Some(value(86_400)));
+    assert_eq!(got(&dst, "teselaHistoryRetention"), Some(value(600)));
+    assert_eq!(got(&dst, "defaultMaxTimeMS"), Some(value(7)), "the cluster's own stays");
+    assert_eq!(got(&dst, "featureCompatibilityVersion"), Some(value(3)));
+    assert_eq!(got(&dst, "topologyPresentation"), None);
+    assert_eq!(dst.settings.get(&node_key(NodeId(1))), None, "no node's versions record");
+
+    // A restore entry that names a setting outside the restorable parameters sets nothing of it.
+    let mut forged = RestoredSecurity::default();
+    forged.parameters.insert(node_key(NodeId(1)), value(1));
+    forged.parameters.insert(param("featureCompatibilityVersion"), value(9));
+    let restore = Group0Command::RestoreCatalog {
+        catalog: Box::new(Default::default()),
+        indexes: Box::new(Default::default()),
+        security: Some(Box::new(forged)),
+    };
+    let mut other = cluster();
+    assert_eq!(run(&mut other, restore), Group0Result::Ok);
+    assert_eq!(other.settings.get(&node_key(NodeId(1))), None);
+    assert_eq!(got(&other, "featureCompatibilityVersion"), None);
 }
