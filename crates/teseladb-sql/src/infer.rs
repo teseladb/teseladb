@@ -123,8 +123,15 @@ pub fn sample_schema(samples: &[Document]) -> SqlSchema {
 }
 
 /// The column type the rule of the sample gives values of these column types, and decimals when `decimal`, as a
-/// property of a `$jsonSchema` with several `bsonType` does.
+/// property of a `$jsonSchema` with several `bsonType` does. Each column type counts once, as the sample keeps it:
+/// `int` and `long` are both `Int64`, one type of number and not several.
 pub(crate) fn merged_type(types: Vec<DataType>, decimal: bool) -> Option<DataType> {
-    let seen = Seen { scalars: types, decimal, ..Seen::default() };
+    let mut scalars: Vec<DataType> = Vec::with_capacity(types.len());
+    for data_type in types {
+        if !scalars.contains(&data_type) {
+            scalars.push(data_type);
+        }
+    }
+    let seen = Seen { scalars, decimal, ..Seen::default() };
     seen.data_type()
 }
