@@ -101,6 +101,8 @@ pub struct HashJoin {
     /// The rows of the build side, and whether one of them has a null key.
     build_rows: u64,
     build_has_null: bool,
+    /// The build rows so far whose key matches nothing, dealt in turn among the partitions.
+    unmatchable: usize,
     /// A probe batch whose walk stopped inside the chain of a row, the partition it probes (all, when `None`) and
     /// where it resumes.
     resume: Option<(RecordBatch, Option<usize>, Resume)>,
@@ -172,6 +174,7 @@ impl HashJoin {
             null_aware: false,
             build_rows: 0,
             build_has_null: false,
+            unmatchable: 0,
             resume: None,
             bounds: None,
             kind,
@@ -358,7 +361,18 @@ impl HashJoin {
         self.build_has_null |= valid.iter().any(|valid| !valid);
         let mut by_part: Vec<Vec<u32>> = vec![Vec::new(); FANOUT];
         for (row, hash) in hashes.iter().enumerate() {
-            by_part[Self::partition(*hash)].push(row as u32);
+            // A row whose key matches nothing is never looked up, so any partition holds it: the rows are dealt in
+            // turn instead of by their hash, which is the same for every null key and would put them all in one
+            // partition, too large to join when it comes back from the spill (FR-034). The turn follows the rows'
+            // order, so the spill points do not depend on the budget.
+            let index = if valid[row] {
+                Self::partition(*hash)
+            } else {
+                let index = self.unmatchable % FANOUT;
+                self.unmatchable += 1;
+                index
+            };
+            by_part[index].push(row as u32);
         }
         for (index, rows) in by_part.into_iter().enumerate() {
             if rows.is_empty() {
