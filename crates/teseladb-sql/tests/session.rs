@@ -47,6 +47,26 @@ fn one(session: &mut Session, sql: &str) -> Analysed {
 }
 
 #[test]
+fn an_alias_the_outer_select_repeats_takes_the_suffix_of_the_results_repeated_names() {
+    // `contracts/sql-command.md`: two columns with the same name get `_2`, `_3`…; the original refuses this projection.
+    let mut session = session();
+    let names = |session: &mut Session, sql: &str| -> Vec<String> {
+        let statement = one(session, sql);
+        let plan = plan_of(session.run(&statement, &catalog(), &[]).expect(sql));
+        plan.schema().fields().iter().map(|f| f.name().clone()).collect()
+    };
+    assert_eq!(
+        names(&mut session, "SELECT 1 AS n, 2 AS n, 3 AS N, 4 AS m"),
+        ["n", "n_2", "n_3", "m"]
+    );
+    assert_eq!(names(&mut session, r#"SELECT 1 AS "N", 2 AS "N", 3 AS n"#), ["N", "N_2", "n"]);
+    assert_eq!(names(&mut session, "SELECT total AS t, country AS t FROM orders"), ["t", "t_2"]);
+    // Inside a subquery the names stay as the original requires them.
+    let inner = one(&mut session, "SELECT * FROM (SELECT 1 AS n, 2 AS n) AS s");
+    assert!(session.run(&inner, &catalog(), &[]).is_err());
+}
+
+#[test]
 fn a_query_becomes_the_plan_the_node_runs_with_the_tables_it_names() {
     let mut session = session();
     let statement = one(&mut session, "SELECT country, total FROM orders WHERE total > 5");
