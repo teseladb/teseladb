@@ -12,7 +12,8 @@ use std::fmt::Write as _;
 use std::rc::Rc;
 
 use teseladb_columns::array::{
-    Array, ArrayRef, BooleanArray, Int64Array, ListArray, StringArray, StructArray,
+    Array, ArrayRef, BooleanArray, FixedSizeListArray, Int64Array, LargeListArray, ListArray,
+    MapArray, StringArray, StructArray,
 };
 use teseladb_columns::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use teseladb_columns::compute::cast::cast;
@@ -176,12 +177,17 @@ fn write_json(out: &mut String, array: &dyn Array, row: usize) {
             }
             out.push('}');
         }
-        DataType::List(_) => {
-            let Some(lists) = array.as_any().downcast_ref::<ListArray>() else {
+        DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(_, _) => {
+            let values = if let Some(lists) = array.as_any().downcast_ref::<ListArray>() {
+                lists.value(row)
+            } else if let Some(lists) = array.as_any().downcast_ref::<LargeListArray>() {
+                lists.value(row)
+            } else if let Some(lists) = array.as_any().downcast_ref::<FixedSizeListArray>() {
+                lists.value(row)
+            } else {
                 out.push_str("null");
                 return;
             };
-            let values = lists.value(row);
             out.push('[');
             for at in 0..values.len() {
                 if at > 0 {
@@ -190,6 +196,25 @@ fn write_json(out: &mut String, array: &dyn Array, row: usize) {
                 write_json(out, values.as_ref(), at);
             }
             out.push(']');
+        }
+        // A map is an object whose names are its keys as text.
+        DataType::Map(_, _) => {
+            let Some(maps) = array.as_any().downcast_ref::<MapArray>() else {
+                out.push_str("null");
+                return;
+            };
+            let entries = maps.value(row);
+            let (keys, values) = (entries.column(0), entries.column(1));
+            out.push('{');
+            for at in 0..entries.len() {
+                if at > 0 {
+                    out.push_str(", ");
+                }
+                write_string(out, &text_at(keys.as_ref(), at).unwrap_or_default());
+                out.push_str(": ");
+                write_json(out, values.as_ref(), at);
+            }
+            out.push('}');
         }
         DataType::Boolean => {
             let value = array.as_any().downcast_ref::<BooleanArray>().is_some_and(|b| b.value(row));
@@ -243,7 +268,7 @@ impl ScalarUDFImpl for PgText {
         };
         let out: ArrayRef = match input.data_type() {
             DataType::Utf8 => Rc::clone(input),
-            DataType::Struct(_) | DataType::List(_) => {
+            data_type if is_nested(data_type) => {
                 let texts: StringArray = (0..input.len())
                     .map(|row| {
                         (!input.is_null(row)).then(|| {
@@ -426,6 +451,24 @@ impl ScalarUDFImpl for PgExpandArray {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_map_is_written_as_a_json_object_and_a_large_list_as_an_array() {
+        let values = Int64Array::from(vec![1, 2]);
+        let map = MapArray::new_from_strings(["a", "b"].into_iter(), &values, &[0, 2]).unwrap();
+        assert!(is_nested(map.data_type()));
+        let mut text = String::new();
+        write_json(&mut text, &map, 0);
+        assert_eq!(text, r#"{"a": 1, "b": 2}"#);
+
+        let large =
+            LargeListArray::from_iter_primitive::<teseladb_columns::array::types::Int64Type, _, _>(
+                vec![Some(vec![Some(1), None])],
+            );
+        let mut text = String::new();
+        write_json(&mut text, &large, 0);
+        assert_eq!(text, "[1, null]");
+    }
 
     #[test]
     fn a_path_through_a_null_subdocument_gives_null_not_the_childs_stale_value() {
