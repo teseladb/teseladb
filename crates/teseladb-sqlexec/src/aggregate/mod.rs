@@ -538,9 +538,9 @@ impl HashAggregate {
             return Ok(Some(early));
         }
         if self.group_by.is_empty() {
-            return Err(error::exceeded_memory_limit(
-                "an aggregation without keys holds one group and cannot spill",
-            ));
+            // One group cannot spill: past the operator's limit or the share's ceiling it goes on, and only the
+            // statement's limit, checked above, ends it with 146 (FR-034), as the original ends when its pool is full.
+            return Ok(None);
         }
         let largest =
             (0..self.fanout).max_by_key(|&part| self.partitions[part].groups.len()).unwrap_or(0);

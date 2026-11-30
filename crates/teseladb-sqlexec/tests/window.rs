@@ -1,7 +1,8 @@
 //! The window functions (025 FR-051): the input sorted by the keys of the partitions and the order, each partition
 //! evaluated with its frames `ROWS`, `RANGE` and `GROUPS`, a window without partition over the whole input, the same
-//! rows under any budget, a partition over the memory of the operator spilled and read twice, and a partition that
-//! can be neither streamed nor spilled failing with 146.
+//! rows under any budget, and a partition over the memory of the operator spilled and read twice, also for the values
+//! picked with `IGNORE NULLS` or counted from the end of the frame: no window function of the node holds its
+//! partition past the memory of the operator.
 
 mod sql;
 
@@ -217,12 +218,67 @@ fn cume_dist_over_spilled_peer_groups_is_the_share_of_rows_up_to_the_end_of_each
     assert_eq!(sorted(text_rows(&out)), sorted(expected));
 }
 
+/// Statements with `first_value`, `last_value` and `nth_value` with `IGNORE NULLS`, and `nth_value` counted from the
+/// end of the frame (a negative `n`) or with `n` = 0, over frames to the end of the partition: the last ones that held
+/// their partition. The first has runs of ~1,500 NULLs ordered by `_id`, longer than the groups the first pass notes;
+/// the second has NULLs between most values; the third none.
+const IGNORE_NULLS_AND_FROM_THE_END: [&str; 3] = [
+    "SELECT _id, first_value(CASE WHEN _id % 1500 < 5 THEN _id END) IGNORE NULLS OVER (ORDER BY _id ROWS BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING), nth_value(CASE WHEN _id % 1500 < 5 THEN _id END, 3) IGNORE NULLS OVER (ORDER BY _id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), last_value(CASE WHEN _id % 1500 < 5 THEN _id END) IGNORE NULLS OVER (ORDER BY _id ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING), nth_value(CASE WHEN _id % 1500 < 5 THEN _id END, -2) IGNORE NULLS OVER (ORDER BY _id ROWS BETWEEN 3 PRECEDING AND UNBOUNDED FOLLOWING) FROM events",
+    "SELECT country, _id, first_value(CASE WHEN qty > 6 THEN _id END) IGNORE NULLS OVER (PARTITION BY country ORDER BY _id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), nth_value(CASE WHEN qty > 6 THEN _id END, 2) IGNORE NULLS OVER (PARTITION BY country ORDER BY _id GROUPS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING), last_value(CASE WHEN qty < 3 THEN _id END) IGNORE NULLS OVER (PARTITION BY country ORDER BY _id ROWS BETWEEN 10 FOLLOWING AND UNBOUNDED FOLLOWING) FROM events",
+    "SELECT _id, nth_value(_id, -2) OVER (ORDER BY _id ROWS BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING), nth_value(qty, -1) OVER (PARTITION BY country ORDER BY _id ROWS BETWEEN 5 FOLLOWING AND UNBOUNDED FOLLOWING), nth_value(_id, -40) OVER (PARTITION BY device ORDER BY _id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), nth_value(_id, 0) OVER (ORDER BY _id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM events",
+];
+
 #[test]
-fn a_frame_that_is_not_streamed_nor_spilled_past_the_memory_of_the_operator_fails_with_146() {
+fn values_picked_ignoring_nulls_or_counted_from_the_end_are_spilled_with_the_same_rows() {
     let catalogue = Catalogue::operators();
-    let small = env().with_operator_memory_limit(16 * 1024);
-    // `nth_value` from the end of the frame (a negative `n`) still holds its partition.
-    let sql = "SELECT nth_value(qty, -2) OVER (ORDER BY _id ROWS BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING) FROM events";
-    let error = catalogue.run_in(sql, Some(97), &small).expect_err("the partition does not fit");
-    assert_eq!(teseladb_sqlexec::error::code_of(&error), Some(146), "{error}");
+    let small = env().with_operator_memory_limit(8 * 1024);
+    for sql in IGNORE_NULLS_AND_FROM_THE_END {
+        let (expected, _) = catalogue.run_in(sql, None, &env()).expect("a run");
+        for units in [None, Some(7u64), Some(97)] {
+            let (out, stats) = catalogue
+                .run_in(sql, units, &small)
+                .unwrap_or_else(|e| panic!("{sql} at {units:?}: {e}"));
+            assert_eq!(sorted(text_rows(&out)), sorted(text_rows(&expected)), "{sql} {units:?}");
+            assert!(stats.io_requests > 0, "{sql}: the partitions are spilled");
+            assert_eq!(stats.over_budget, 0, "{sql} {units:?}: {stats:?}");
+        }
+    }
+}
+
+#[test]
+fn the_first_value_ignoring_nulls_is_the_first_value_that_is_not_null_from_the_frame_start() {
+    // An oracle of its own, so a spilled run is not only compared with the run that holds the partition.
+    let catalogue = Catalogue::operators();
+    let small = env().with_operator_memory_limit(8 * 1024);
+    let mut ids: Vec<i64> = tables::events().iter().map(|e| e.id).collect();
+    ids.sort_unstable();
+    let sparse = |id: i64| (id % 1500 < 5).then_some(id);
+    let mut expected: Vec<String> = Vec::new();
+    for (row, &id) in ids.iter().enumerate() {
+        let first = ids[row.saturating_sub(2)..].iter().find_map(|&later| sparse(later));
+        let last = ids[(row + 1).min(ids.len())..].iter().rev().find_map(|&later| sparse(later));
+        let show = |value: Option<i64>| value.map_or_else(|| "NULL".to_owned(), |v| v.to_string());
+        expected.push(format!("{id}|{}|{}", show(first), show(last)));
+    }
+    let sql = "SELECT _id, first_value(CASE WHEN _id % 1500 < 5 THEN _id END) IGNORE NULLS OVER (ORDER BY _id ROWS BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING), last_value(CASE WHEN _id % 1500 < 5 THEN _id END) IGNORE NULLS OVER (ORDER BY _id ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) FROM events";
+    let (out, stats) = catalogue.run_in(sql, Some(97), &small).expect("spilled");
+    assert!(stats.io_requests > 0, "the partition is spilled");
+    assert_eq!(sorted(text_rows(&out)), sorted(expected));
+}
+
+#[test]
+fn no_window_function_of_the_node_holds_its_partition_past_the_memory_of_the_operator() {
+    // Every window function streams its bounded frames and spills a partition whose frames reach its end; the 146
+    // of a held partition is left to a function the node does not have.
+    let catalogue = Catalogue::operators();
+    let small = env().with_operator_memory_limit(8 * 1024);
+    let w = "OVER (ORDER BY _id ROWS BETWEEN 3 PRECEDING AND UNBOUNDED FOLLOWING)";
+    let sql = format!(
+        "SELECT _id, row_number() {w}, rank() {w}, dense_rank() {w}, percent_rank() {w}, cume_dist() {w}, ntile(3) {w}, lag(qty, 2) {w}, lead(qty) {w}, first_value(qty) IGNORE NULLS {w}, last_value(qty) {w}, nth_value(qty, 5) {w}, nth_value(qty, -5) IGNORE NULLS {w}, sum(qty) {w} FROM events"
+    );
+    let sql = sql.as_str();
+    let (expected, _) = catalogue.run_in(sql, None, &env()).expect("a run");
+    let (out, stats) = catalogue.run_in(sql, Some(97), &small).expect("no 146");
+    assert!(stats.io_requests > 0, "the partition is spilled");
+    assert_eq!(sorted(text_rows(&out)), sorted(text_rows(&expected)));
 }

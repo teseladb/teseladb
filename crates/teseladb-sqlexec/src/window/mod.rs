@@ -4,6 +4,7 @@
 pub mod expr;
 mod frame;
 mod operator;
+mod pick;
 mod spilled;
 mod stream;
 
