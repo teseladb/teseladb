@@ -45,8 +45,7 @@ use teseladb_sqlwire::flight::service::{
 };
 
 use super::ports::{
-    self, Column, Cursor, Failure, NO_DATABASE, Started, arrow_batch, columns_schema,
-    describe_text, is_query,
+    self, ArrowRows, Cursor, Failure, NO_DATABASE, Started, describe_text, is_query,
 };
 use crate::backend::{NodeHandle, ServerBackend};
 use crate::client_listener::NodeState;
@@ -583,32 +582,43 @@ struct NodeFlight {
 }
 
 impl NodeFlight {
+    /// Runs `text` with its cursor asked for as Arrow (FR-076): the statement's batches come with its types.
     fn start(&mut self, text: &str) -> Result<Started, Failure> {
-        let mut command = ports::command(text, Vec::new(), None, None);
+        let first = Some(ports::ARROW_FIRST_BATCH);
+        let mut command = ports::arrow_command(text, Vec::new(), first, None);
         if let Some(ms) = self.max_time_ms {
             command.push("maxTimeMS", i64::try_from(ms).unwrap_or(i64::MAX));
         }
         let mut exec = self.exec.borrow_mut();
-        ports::start(&mut *exec, &self.db, command)
+        let started = ports::start(&mut *exec, &self.db, command)?;
+        Ok(Started { cursor: started.cursor.with_batch(ports::ARROW_NEXT_BATCH), ..started })
     }
 
     fn run_admin(&mut self, db: &str, command: Document) -> Document {
         self.exec.borrow_mut().run(db, command)
     }
 
-    /// The columns of `text` without reading a table when it is a query.
-    fn columns(&mut self, text: &str) -> Result<Vec<Column>, Failure> {
+    /// The schema of the result of `text`, from the message its cursor gives first, without reading a table when it
+    /// is a query.
+    fn schema_of(&mut self, text: &str) -> Result<SchemaRef, Failure> {
+        let unreadable = |e: teseladb_columns::error::ArrowError| Failure {
+            code: teseladb_wire::error::INTERNAL_ERROR.code,
+            message: e.to_string(),
+            sql_state: None,
+            labels: Vec::new(),
+        };
         if is_query(text)
             && let Ok(mut started) = self.start(&describe_text(text))
         {
+            let schema = ports::arrow_schema_of(&started.cursor);
             started.cursor.close(&mut *self.exec.borrow_mut());
-            return Ok(started.columns);
+            return schema.map_err(unreadable);
         }
         let started = self.start(text)?;
-        let columns = started.columns.clone();
+        let schema = ports::arrow_schema_of(&started.cursor);
         self.drop_kept();
         self.kept = Some((text.to_owned(), started));
-        Ok(columns)
+        schema.map_err(unreadable)
     }
 
     fn drop_kept(&mut self) {
@@ -654,7 +664,7 @@ fn quoted(name: &str) -> String {
 
 impl FlightEngine for NodeFlight {
     fn describe(&mut self, sql: &str) -> Result<SchemaRef, Status> {
-        self.columns(sql).map(|c| columns_schema(&c)).map_err(|f| status_of(&f))
+        self.schema_of(sql).map_err(|f| status_of(&f))
     }
 
     fn run(&mut self, sql: &str) -> Result<Batches, Status> {
@@ -673,8 +683,9 @@ impl FlightEngine for NodeFlight {
         let started = ran.map_err(|f| status_of(&f))?;
         Ok(Box::new(BatchIter {
             exec: self.exec.clone(),
-            columns: started.columns,
+            rows: ArrowRows::default(),
             cursor: started.cursor,
+            ready: std::collections::VecDeque::new(),
             done: false,
         }))
     }
@@ -711,8 +722,9 @@ impl FlightEngine for NodeFlight {
                 let text = format!("SELECT * FROM {}.{}", quoted(&db), quoted(&name));
                 let columns = match self.start(&describe_text(&text)) {
                     Ok(mut started) => {
+                        let schema = ports::arrow_schema_of(&started.cursor);
                         started.cursor.close(&mut *self.exec.borrow_mut());
-                        columns_schema(&started.columns)
+                        schema.unwrap_or_else(|_| Rc::new(Schema::empty()))
                     }
                     Err(_) => Rc::new(Schema::empty()),
                 };
@@ -731,11 +743,14 @@ impl FlightEngine for NodeFlight {
     }
 }
 
-/// The batches of a statement: the first batch of its cursor, then one for each `getMore`.
+/// The batches of a statement as it made them (FR-076): read from the Arrow messages of its cursor, the first batch
+/// of its cursor and then each `getMore`'s, which make the statement's next batches as the call reads them.
 struct BatchIter {
     exec: Rc<RefCell<NodeExecutor>>,
-    columns: Vec<Column>,
+    rows: ArrowRows,
     cursor: Cursor,
+    /// Batches read and not given yet.
+    ready: std::collections::VecDeque<RecordBatch>,
     done: bool,
 }
 
@@ -743,21 +758,32 @@ impl Iterator for BatchIter {
     type Item = Result<RecordBatch, Status>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        while !self.done {
-            let rows = {
+        loop {
+            if let Some(batch) = self.ready.pop_front() {
+                return Some(Ok(batch));
+            }
+            if self.done {
+                return None;
+            }
+            let documents = {
                 let mut exec = self.exec.borrow_mut();
                 self.cursor.next_batch(&mut *exec)
             };
-            match rows {
+            match documents {
                 Err(f) => {
                     self.done = true;
                     return Some(Err(status_of(&f)));
                 }
-                Ok(rows) if rows.is_empty() => self.done = !self.cursor.is_open(),
-                Ok(rows) => return Some(arrow_batch(&self.columns, &rows).map_err(internal)),
+                Ok(documents) if documents.is_empty() => self.done = !self.cursor.is_open(),
+                Ok(documents) => match self.rows.read(&documents) {
+                    Ok(batches) => self.ready.extend(batches),
+                    Err(e) => {
+                        self.done = true;
+                        return Some(Err(internal(e)));
+                    }
+                },
             }
         }
-        None
     }
 }
 

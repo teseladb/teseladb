@@ -19,10 +19,11 @@ use crate::format::arrow::array_reader::ArrayReader;
 use crate::format::errors::{ParquetError, Result};
 use crate::format::file::metadata::{ParquetMetaData, RowGroupMetaData};
 use std::any::Any;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::rc::Rc;
 use teseladb_columns::array::{ArrayRef, Int64Array};
+use teseladb_columns::hash_table::HashMap;
 use teseladb_columns::schema::DataType;
 
 /// Tracks row numbers within a Parquet file and emits them as an `Int64Array`.
@@ -45,7 +46,7 @@ impl RowNumberReader {
     ) -> Result<Self> {
         // Pass 1: Build a map from ordinal to first_row_index
         // This is O(M) where M is the total number of row groups in the file
-        let mut ordinal_to_offset: HashMap<i32, i64> = HashMap::new();
+        let mut ordinal_to_offset: HashMap<i32, i64> = <HashMap<_, _>>::default();
         let mut first_row_index: i64 = 0;
         let mut missing_ordinals: usize = 0;
 

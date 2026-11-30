@@ -233,7 +233,7 @@ mod tests {
         for (udaf, arg_fields) in cases {
             let field = udaf.return_field(&arg_fields)?;
             assert_eq!(
-                udaf.is_nullable(),
+                udaf.inner().is_nullable(),
                 field.is_nullable(),
                 "is_nullable and return_field disagree for {}",
                 udaf.name()

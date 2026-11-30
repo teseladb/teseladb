@@ -196,6 +196,9 @@ pub struct StatementEnv {
     pub batch_rows: usize,
     /// What one operator may hold before it spills.
     pub operator_memory_limit: usize,
+    /// `sqlBatchRows` as the client set it, `None` when it set none: the fragments carry it, so a fold thread knows
+    /// whether to take its own 8,192 rows (FR-029).
+    pub client_batch_rows: Option<usize>,
     next_spill_file: Rc<Cell<u64>>,
 }
 
@@ -216,8 +219,16 @@ impl StatementEnv {
             memory,
             batch_rows: REACTOR_BATCH_ROWS,
             operator_memory_limit: OPERATOR_MEMORY_LIMIT,
+            client_batch_rows: None,
             next_spill_file: Rc::new(Cell::new(0)),
         }
+    }
+
+    /// The same environment with the `sqlBatchRows` the client set, `None` for none; it does not change
+    /// [`StatementEnv::batch_rows`].
+    pub fn with_client_batch_rows(mut self, rows: Option<usize>) -> Self {
+        self.client_batch_rows = rows.filter(|&rows| rows > 0);
+        self
     }
 
     /// The instant of the statement, in microseconds since 1970.

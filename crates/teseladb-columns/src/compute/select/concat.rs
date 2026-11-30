@@ -42,9 +42,10 @@ use crate::buffer::{
 };
 use crate::compute::select::dictionary::{merge_dictionary_values, should_merge_dictionary_values};
 use crate::data::transform::{Capacities, MutableArrayData};
+use crate::hash_table::HashSet;
 use crate::schema::{ArrowError, DataType, FieldRef, Fields, SchemaRef};
 use crate::{downcast_integer, downcast_primitive};
-use std::{collections::HashSet, ops::Add, rc::Rc};
+use std::{ops::Add, rc::Rc};
 
 fn binary_capacity<T: ByteArrayType>(arrays: &[&dyn Array]) -> Capacities {
     let mut item_capacity = 0;

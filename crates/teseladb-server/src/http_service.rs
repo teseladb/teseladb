@@ -620,7 +620,7 @@ impl NodeHttp {
                     key_id = Some(k.key_id.clone());
                     touch_later(&mut exec, k);
                 }
-                if crate::sql::http::wants_arrow_stream(request) {
+                if crate::sql::http::wants_columnar_stream(request) {
                     // A statement answered as the Arrow stream (025 FR-074).
                     let (head, rows) = crate::sql::http::open(&mut exec, request);
                     arrow = rows;

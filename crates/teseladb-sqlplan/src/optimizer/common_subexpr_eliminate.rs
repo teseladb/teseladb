@@ -780,7 +780,7 @@ mod test {
 
     use super::*;
     use crate::assert_optimized_plan_eq_snapshot;
-    use crate::expr::test::function_stub::{avg, count, sum, sum_udaf};
+    use crate::expr::function_stub::{avg, count, sum, sum_udaf};
     use crate::optimizer::optimizer::OptimizerContext;
     use crate::optimizer::test::functions::row_number_udwf;
     use crate::optimizer::test::udfs::leaf_udf_expr;

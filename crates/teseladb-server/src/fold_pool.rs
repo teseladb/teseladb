@@ -10,6 +10,10 @@
 //! takes the CPU the shards leave, and a shard that wakes takes its CPU back. The node's CPUs
 //! are those it was given, not every CPU of its container: a node started on eight of twelve
 //! does not fold on the other four.
+//!
+//! The pieces of the SQL statements' fragments go to these threads too when the node has them (025 FR-045,
+//! `sql_host`): a fold thread reads a piece from the view at the fragment's mark, in batches of 8,192 rows (FR-029),
+//! and sends its rows, encoded for the fragment's exchange, to the fragment's shard, which copies them (FR-036).
 
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};

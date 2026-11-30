@@ -3,7 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use super::*;
-use crate::assert_contains;
+use teseladb_sqltest::assert_contains;
 
 #[test]
 fn test_coercion_error() -> Result<()> {

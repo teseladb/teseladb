@@ -30,6 +30,7 @@ pub use lookups::{
 pub use new_partitions::{NEW_PARTITIONS_ENV, partitions_of_new};
 pub use outside::{blocks_read_outside, declined_outside, served_outside, unchanged_outside};
 pub use pushed_scan::{filtered_parts_sent, parts_taken_ahead};
+pub(crate) use scatter::queue_piece;
 
 /// Spans of collections whose documents and bytes the counts of their ranges gave
 /// (`collStats`, 007 FR-039).
@@ -2633,12 +2634,41 @@ impl Backend for ServerBackend {
         crate::sql::statement::run(job, self.max_until, (placement, node), self.sql_port)
     }
 
+    fn sql_open(
+        &mut self,
+        job: teseladb_wire::commands::sql::SqlJob,
+    ) -> Result<teseladb_wire::commands::sql::SqlOpened, CommandError> {
+        let placement = crate::sql_dist::placement(self, &job);
+        let node = {
+            let s = teseladb_wire::commands::lock(&self.h.sessions);
+            crate::sql::statement::NodeSql::of(&s.spill, s.params.operation_memory)
+        };
+        crate::sql::statement::open(job, self.max_until, placement, node)
+    }
+
+    fn sql_more(
+        &mut self,
+        rows: &teseladb_wire::commands::sql::SqlRows,
+        want: teseladb_wire::commands::sql::SqlWant,
+        limits: teseladb_wire::commands::sql::SqlLimits,
+    ) -> Result<teseladb_wire::commands::sql::SqlPart, CommandError> {
+        // The deadline of the command that asks: a `getMore`'s, or the tenant's `maxTimeMS` (007 FR-036).
+        let time_left = limits
+            .time_left
+            .or_else(|| self.max_until.map(|m| m.saturating_duration_since(Instant::now())));
+        rows.more(want, teseladb_wire::commands::sql::SqlLimits { time_left, ..limits })
+    }
+
     fn sql_frames(&mut self) -> bool {
         self.h.routes.sql_frames()
     }
 
     fn sql_status(&mut self) -> Option<teseladb_bson::Document> {
         Some(crate::sql::metrics::status())
+    }
+
+    fn sql_shares_changed(&mut self, params: &teseladb_wire::commands::server_params::SqlParams) {
+        crate::sql::driver::apply_shares(params);
     }
 
     fn sql_place(

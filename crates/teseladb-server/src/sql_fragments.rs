@@ -4,9 +4,11 @@
 //! - [`FragmentRun`] runs on the node that holds a range: it opens from an `SqlFragment` (the node checks the
 //!   specification against its catalogue and authorizes the user with its own state, [`FragmentHost::admit`]), cuts
 //!   its range into pieces at the statement's mark (or takes the pieces of the first attempt on a retry), tells the
-//!   coordinator its pieces in its first `SqlBatch`, then runs one piece at a time into the exchange's sender: a
-//!   piece's batches go to their partitions and each piece ends with its mark in every partition. It asks for no
-//!   piece while its sender has no credit. Dynamic filters (`SqlFilter`) apply to what it still reads. It ends on
+//!   coordinator its pieces in its first `SqlBatch`, then hands its pieces to the node's common queue (FR-045,
+//!   [`FragmentHost::send_away`]), at most [`MOST_PIECES_AWAY`] at once, and passes what each gives on to the
+//!   exchange's sender in the order of its pieces ([`FragmentRun::on_piece`]); a piece the queue does not take it
+//!   reads itself, one at a time. A piece's batches go to their partitions and each piece ends with its mark in every
+//!   partition. It asks for no piece while its sender has no credit. Dynamic filters (`SqlFilter`) apply to what it still reads. It ends on
 //!   `SqlEnd`, when the statement's deadline passes and when the coordinator's node is dead (007 liveness), and it
 //!   tells the coordinator its end. It does not take a place in the node's queue of statements (FR-038): the
 //!   coordinator's statement holds it.
@@ -64,6 +66,17 @@ pub trait FragmentHost {
         mark: Hlc,
         filters: &[DynamicFilter],
     ) -> Result<Node>;
+    /// Hands `piece` to the node's common queue of pieces (FR-045, 012 FR-039): a fold thread, when the node has
+    /// them, or the first reactor that is free reads it and gives what it reads back through
+    /// [`FragmentRun::on_piece`]. `Err` with the piece when the queue takes none: the fragment reads it where it runs,
+    /// with [`FragmentHost::piece_plan`]. A node without a queue takes none.
+    #[expect(
+        clippy::result_large_err,
+        reason = "the piece goes back by value to the fragment that reads it itself, once per piece"
+    )]
+    fn send_away(&mut self, piece: AwayPiece) -> std::result::Result<(), AwayPiece> {
+        Err(piece)
+    }
     /// Whether 007's liveness holds `node` alive.
     fn is_alive(&self, node: NodeId) -> bool;
     /// The node's wall clock, Unix milliseconds.
@@ -99,6 +112,161 @@ pub enum Outcome {
     Cancelled,
     /// It failed with this code.
     Failed(i32),
+}
+
+/// The pieces of one fragment in the node's common queue or being read away at once (FR-045): two let a piece be
+/// read while the one before it is passed on, and bound what the fragment holds to the rows of one piece that ended
+/// before the piece in front of it.
+pub const MOST_PIECES_AWAY: usize = 2;
+
+/// A piece of a fragment for the node's common queue (FR-045, 012 FR-039): everything the thread that takes it needs
+/// to read it without its fragment, which stays on its core.
+#[derive(Debug, Clone)]
+pub struct AwayPiece {
+    /// The statement.
+    pub statement: u128,
+    /// The fragment.
+    pub fragment: u32,
+    /// Its attempt.
+    pub attempt: u8,
+    /// The fragment's specification, in the bytes it came in.
+    pub spec: Bytes,
+    /// The piece's number, its chunk in the exchange.
+    pub number: u32,
+    /// The keys it covers.
+    pub span: KeySpan,
+    /// The mark it is read at: the fragment's ([`read_mark`]).
+    pub mark: Hlc,
+    /// The dynamic filters known when it went away; it applies them to what it reads.
+    pub filters: Vec<DynamicFilter>,
+    /// The partitions of the fragment's exchange.
+    pub partitions: usize,
+    /// The seed of the statement's hash partitions ([`statement_seed`]).
+    pub seed: u64,
+}
+
+/// What a piece read away gives its fragment, in order: its rows, then its end or its error.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PieceOut {
+    /// Rows of the piece for `partition`, in the bytes of the exchange ([`ExchangeSender::encode`]).
+    Rows {
+        /// The piece.
+        piece: u32,
+        /// The partition they go to.
+        partition: usize,
+        /// The rows.
+        bytes: Vec<u8>,
+    },
+    /// The piece was read to its end.
+    Done {
+        /// The piece.
+        piece: u32,
+    },
+    /// Reading the piece failed: the fragment ends with this error.
+    Failed {
+        /// The piece.
+        piece: u32,
+        /// The error, with its code.
+        error: CodedError,
+    },
+}
+
+/// The encoder of the batches of an away piece: a sender with the partitioning, the partitions and the seed of its
+/// fragment's, so the bytes it gives are those the fragment's sender would make (`schema`: the piece's output).
+///
+/// # Errors
+///
+/// A hash key that is not a column of `schema`.
+pub fn piece_encoder(
+    spec: &FragmentSpec,
+    schema: &SchemaRef,
+    partitions: usize,
+    seed: u64,
+) -> Result<ExchangeSender> {
+    ExchangeSender::try_new(0, 0, 0, partitioning(spec, schema)?, partitions, schema.clone(), seed)
+}
+
+/// What piece `piece` gives its fragment when reading it failed with `error`: its code, or `InternalError`.
+pub fn piece_failed(piece: u32, error: &SqlError) -> PieceOut {
+    let error = coded::coded_of(error).cloned().unwrap_or_else(|| CodedError {
+        code: coded::INTERNAL_ERROR,
+        name: "InternalError",
+        message: error.to_string(),
+        retryable: false,
+    });
+    PieceOut::Failed { piece, error }
+}
+
+/// Reads `piece` to its end away from its fragment, with `root`, its plan built on the thread that took it, whose
+/// batches have `schema`: each batch, after the piece's dynamic filters, goes to `post` encoded for its partitions,
+/// then the piece's end, or its error. `between` runs between two steps (a reactor gives way there); `stopped` says
+/// the fragment ended, and the piece stops without a word. It stops too once `post` says the fragment is gone.
+pub fn read_away(
+    piece: &AwayPiece,
+    spec: &FragmentSpec,
+    mut root: Node,
+    schema: SchemaRef,
+    env: &StatementEnv,
+    units: u64,
+    stopped: &dyn Fn() -> bool,
+    between: &mut dyn FnMut(),
+    post: &mut dyn FnMut(PieceOut) -> bool,
+) {
+    let number = piece.number;
+    let failed = |error: &SqlError| piece_failed(number, error);
+    let encoder = match piece_encoder(spec, &schema, piece.partitions, piece.seed) {
+        Ok(encoder) => encoder,
+        Err(error) => {
+            post(failed(&error));
+            return;
+        }
+    };
+    let mut stepper = Stepper::new();
+    let mut store = MemorySpillStore::default();
+    loop {
+        if stopped() {
+            return;
+        }
+        let mut budget = Budget::new(units);
+        let advanced = stepper
+            .advance(&mut root, env, &mut budget, &mut |request| store.execute(request))
+            .and_then(|advanced| match advanced {
+                Advance::Batch(mut batch) => {
+                    for filter in &piece.filters {
+                        batch = filter.apply(&batch)?;
+                    }
+                    Ok(Some(encoder.encode(&batch)?))
+                }
+                Advance::Done => Ok(None),
+                Advance::Stepped(_) => Ok(Some(Vec::new())),
+            });
+        match advanced {
+            Ok(Some(rows)) => {
+                for (partition, bytes) in rows {
+                    if !post(PieceOut::Rows { piece: number, partition, bytes }) {
+                        return;
+                    }
+                }
+            }
+            Ok(None) => {
+                post(PieceOut::Done { piece: number });
+                return;
+            }
+            Err(error) => {
+                post(failed(&error));
+                return;
+            }
+        }
+        between();
+    }
+}
+
+/// A piece in the node's queue or being read away: the rows it gave before the piece in front of it ended, and
+/// whether it ended.
+#[derive(Debug, Default)]
+struct Away {
+    rows: Vec<(usize, Vec<u8>)>,
+    done: bool,
 }
 
 /// What [`FragmentRun::step`] did.
@@ -170,6 +338,10 @@ pub struct FragmentRun {
     filters: Vec<DynamicFilter>,
     store: Box<dyn FragmentSpill>,
     ended: Option<Outcome>,
+    /// The pieces in the node's queue or being read away, by number: the first is the one whose rows go on now.
+    away: BTreeMap<u32, Away>,
+    /// The error a piece read away failed with: the fragment ends with it at its next step.
+    away_error: Option<CodedError>,
 }
 
 impl Drop for FragmentRun {
@@ -252,6 +424,8 @@ impl FragmentRun {
             filters: Vec::new(),
             store: Box::new(MemorySpillStore::default()),
             ended: None,
+            away: BTreeMap::new(),
+            away_error: None,
         })
     }
 
@@ -261,6 +435,68 @@ impl FragmentRun {
         self.store.clear();
         self.store = store;
         self
+    }
+
+    /// Takes what a piece read away gave (FR-045): the rows of the first piece away go to the exchange at once,
+    /// those of a later piece wait until every piece before it ended, so the chunks leave in the order of the
+    /// pieces. What comes for a piece that is not away (the fragment ended, or another attempt sent it) is dropped.
+    pub fn on_piece(&mut self, out: PieceOut) {
+        match out {
+            PieceOut::Rows { piece, partition, bytes } => {
+                let first = self.away.keys().next() == Some(&piece);
+                match self.away.get_mut(&piece) {
+                    Some(_) if first => self.sender.push_rows(piece, partition, bytes),
+                    Some(away) => away.rows.push((partition, bytes)),
+                    None => {}
+                }
+            }
+            PieceOut::Done { piece } => {
+                if let Some(away) = self.away.get_mut(&piece) {
+                    away.done = true;
+                    self.settle();
+                }
+            }
+            PieceOut::Failed { piece, error } => {
+                if self.away.contains_key(&piece) && self.away_error.is_none() {
+                    self.away_error = Some(error);
+                }
+            }
+        }
+    }
+
+    /// The pieces away that ended, from the first: each ends its chunk, and the next piece's rows go on.
+    fn settle(&mut self) {
+        while let Some(mut first) = self.away.first_entry() {
+            let number = *first.key();
+            for (partition, bytes) in std::mem::take(&mut first.get_mut().rows) {
+                self.sender.push_rows(number, partition, bytes);
+            }
+            if !first.get().done {
+                break;
+            }
+            first.remove();
+            self.sender.end_chunk(number);
+        }
+    }
+
+    /// The pieces in the node's queue or being read away.
+    pub fn pieces_away(&self) -> usize {
+        self.away.len()
+    }
+
+    fn away_piece(&self, number: u32) -> AwayPiece {
+        AwayPiece {
+            statement: self.frame.statement,
+            fragment: self.frame.fragment,
+            attempt: self.frame.attempt,
+            spec: self.frame.spec.clone(),
+            number,
+            span: self.pieces[number as usize].clone(),
+            mark: self.mark,
+            filters: self.filters.clone(),
+            partitions: self.frame.outputs.len(),
+            seed: statement_seed(self.frame.statement),
+        }
     }
 
     /// The statement.
@@ -321,6 +557,7 @@ impl FragmentRun {
     fn end(&mut self, outcome: Outcome) -> Progress {
         self.current = None;
         self.store.clear();
+        self.away.clear();
         self.ended = Some(outcome.clone());
         Progress::Ended(outcome)
     }
@@ -377,16 +614,32 @@ impl FragmentRun {
         env: &StatementEnv,
         units: u64,
     ) -> Result<Progress> {
+        if let Some(error) = self.away_error.take() {
+            return Err(SqlError::External(Box::new(error)));
+        }
         if self.current.is_none() {
             if self.next_piece == self.pieces.len() {
+                if !self.away.is_empty() {
+                    return Ok(Progress::Waiting);
+                }
                 self.sender.finish();
                 self.finished = true;
                 return Ok(Progress::Working);
             }
-            if !self.sender.wants_chunks() {
+            if !self.sender.wants_chunks() || self.away.len() >= MOST_PIECES_AWAY {
                 return Ok(Progress::Waiting);
             }
             let number = self.next_piece as u32;
+            // FR-045: the piece waits in the node's common queue; one the queue does not take is read here, once no
+            // piece before it is away, so the chunks leave in order.
+            if host.send_away(self.away_piece(number)).is_ok() {
+                self.away.insert(number, Away::default());
+                self.next_piece += 1;
+                return Ok(Progress::Working);
+            }
+            if !self.away.is_empty() {
+                return Ok(Progress::Waiting);
+            }
             let piece = &self.pieces[self.next_piece];
             let root = host.piece_plan(&self.spec, piece, self.mark, &self.filters)?;
             self.next_piece += 1;

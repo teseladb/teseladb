@@ -41,6 +41,12 @@ thread_local! {
     static FORGET_HOOKED: Cell<bool> = const { Cell::new(false) };
 }
 
+/// The shares of the group on this shard, if this shard already knows it (`setParameter sqlShares`, FR-028).
+#[must_use]
+pub fn shares() -> Option<f32> {
+    KNOWN.get().map(|g| g.get_shares())
+}
+
 /// The group, if this shard already knows it; never makes it.
 #[must_use]
 pub fn known() -> Option<SchedulingGroup> {
@@ -56,32 +62,19 @@ pub fn made() -> Future<bool> {
     })
 }
 
-/// The group of the running engine, made on every shard with `shares` the first time. A group made before with other
-/// shares takes `shares` on the calling shard (`setParameter sqlShares`, which reaches each shard with its next
-/// statement or fragment): without it the group kept the share of the first statement for the life of the engine.
+/// The group of the running engine, made on every shard with `shares` the first time.
 pub fn get_or_create(shares: f32) -> Future<SchedulingGroup> {
     if let Some(g) = KNOWN.get() {
-        share_here(g, shares);
         return make_ready_future(g);
     }
-    Smp::submit_to(CREATOR_SHARD, move || create_once(shares)).then(move |g: SchedulingGroup| {
+    Smp::submit_to(CREATOR_SHARD, move || create_once(shares)).then(|g: SchedulingGroup| {
         remember(g);
-        share_here(g, shares);
         Ok::<_, ExceptionPtr>(g)
     })
 }
 
-/// Gives `g` `shares` on the calling shard when it has others; the default group, which an engine without a group
-/// left gives, keeps its own.
-fn share_here(g: SchedulingGroup, shares: f32) {
-    if g != default_scheduling_group() && g.get_shares().to_bits() != shares.to_bits() {
-        g.set_shares(shares);
-    }
-}
-
-/// Gives the group `shares` on every shard at once; nothing when no statement made it yet, since the first one makes
-/// it with the share of that moment. (A statement or fragment also gives its shard the share of its moment,
-/// [`get_or_create`].)
+/// Gives the group `shares` on every shard (`setParameter sqlShares`); nothing when no statement made it yet, since
+/// the first one makes it with the share of that moment.
 pub fn set_shares(shares: f32) -> Future<()> {
     Smp::submit_to(CREATOR_SHARD, || {
         make_ready_future(CREATION.with(|c| match &*c.borrow() {

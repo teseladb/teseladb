@@ -5,8 +5,8 @@
 //! with those of its equivalent aggregation at the same mark. The node's catalogue reads its collections instead;
 //! the functions and the planners of expressions registered here are the node's.
 
-use std::collections::HashMap;
 use std::rc::Rc;
+use teseladb_columns::hash_table::HashMap;
 
 use teseladb_columns::datatypes::{DataType, SchemaRef};
 use teseladb_columns::record_batch::RecordBatch;
@@ -67,7 +67,7 @@ fn by_name<F>(
     functions: impl IntoIterator<Item = Rc<F>>,
     names: impl Fn(&F) -> Vec<String>,
 ) -> HashMap<String, Rc<F>> {
-    let mut out = HashMap::new();
+    let mut out = <HashMap<_, _>>::default();
     for function in functions {
         for name in names(&function) {
             out.insert(name, Rc::clone(&function));
@@ -112,7 +112,7 @@ impl MemoryCatalogue {
             },
         );
         Self {
-            tables: HashMap::new(),
+            tables: <HashMap<_, _>>::default(),
             scalars,
             aggregates,
             windows,

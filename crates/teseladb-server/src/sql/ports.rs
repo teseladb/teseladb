@@ -303,6 +303,18 @@ impl Cursor {
         Cursor { db: db.to_owned(), id, buffered: batch.into(), batch: NEXT_BATCH }
     }
 
+    /// The cursor, asking for `batch` documents in each `getMore`.
+    #[must_use]
+    pub fn with_batch(self, batch: i64) -> Cursor {
+        Cursor { batch, ..self }
+    }
+
+    /// The first document in hand, left there.
+    #[must_use]
+    pub fn first_buffered(&self) -> Option<&Document> {
+        self.buffered.front().and_then(Value::as_document)
+    }
+
     /// Whether rows may still come from the node.
     #[must_use]
     pub fn is_open(&self) -> bool {
@@ -383,6 +395,96 @@ impl Cursor {
             self.id = 0;
         }
     }
+}
+
+/// The documents each `getMore` of a cursor asked for as Arrow takes: each carries the messages of a batch of the
+/// statement, at most 8 MiB, under the 16 MiB of an answer.
+pub const ARROW_NEXT_BATCH: i64 = 2;
+/// The documents of the first batch of a cursor asked for as Arrow: the schema's message and the first batch's.
+pub const ARROW_FIRST_BATCH: i64 = 2;
+
+/// The `sql` command of a port that reads the statement's batches as the messages of the Arrow stream (FR-074,
+/// FR-076): [`command`] with `arrow: true`, whose cursor gives the schema's message and then the messages of each
+/// batch as the statement makes them, with its types and the unique names of `columns`.
+#[must_use]
+pub fn arrow_command(
+    text: &str,
+    parameters: Vec<Value>,
+    first_batch: Option<i64>,
+    lsid: Option<[u8; 16]>,
+) -> Document {
+    command(text, parameters, first_batch, lsid)
+        .with(teseladb_wire::commands::sql::ARROW_FIELD, true)
+}
+
+/// The bytes of the Arrow messages of `documents`, a cursor's batch asked for as Arrow, joined as the stream has them.
+#[must_use]
+pub fn arrow_bytes(documents: &[Document]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for d in documents {
+        if let Some(bytes) = teseladb_wire::commands::sql::arrow_bytes(d) {
+            out.extend_from_slice(bytes);
+        }
+    }
+    out
+}
+
+/// A reader of the Arrow messages of a cursor: the schema, then each batch as it was made.
+#[derive(Default)]
+pub struct ArrowRows {
+    reader: teseladb_columns::ipc::StreamReader,
+    schema: Option<SchemaRef>,
+}
+
+impl std::fmt::Debug for ArrowRows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ArrowRows").field("schema", &self.schema).finish_non_exhaustive()
+    }
+}
+
+impl ArrowRows {
+    /// The batches of `documents`, after the schema's message when it comes first.
+    ///
+    /// # Errors
+    ///
+    /// The reader's error for messages that do not read.
+    pub fn read(
+        &mut self,
+        documents: &[Document],
+    ) -> Result<Vec<RecordBatch>, teseladb_columns::error::ArrowError> {
+        use teseladb_columns::ipc::StreamItem;
+        self.reader.push(&arrow_bytes(documents));
+        let mut batches = Vec::new();
+        while let Some(item) = self.reader.next_item()? {
+            match item {
+                StreamItem::Schema(schema) => self.schema = Some(schema),
+                StreamItem::Batch(batch) => batches.push(batch),
+                StreamItem::End => break,
+            }
+        }
+        Ok(batches)
+    }
+
+    /// The schema, once its message was read.
+    #[must_use]
+    pub fn schema(&self) -> Option<&SchemaRef> {
+        self.schema.as_ref()
+    }
+}
+
+/// The schema of a cursor asked for as Arrow, from the message its first document carries.
+///
+/// # Errors
+///
+/// The reader's error, or an empty schema's absence when the cursor has no document.
+pub fn arrow_schema_of(cursor: &Cursor) -> Result<SchemaRef, teseladb_columns::error::ArrowError> {
+    let mut rows = ArrowRows::default();
+    if let Some(first) = cursor.first_buffered() {
+        rows.read(std::slice::from_ref(first))?;
+    }
+    rows.schema.ok_or_else(|| {
+        teseladb_columns::error::ArrowError::IpcError("the cursor gave no schema".to_owned())
+    })
 }
 
 /// The values of a row in the order of `columns`: the command writes a key per column, in their order.

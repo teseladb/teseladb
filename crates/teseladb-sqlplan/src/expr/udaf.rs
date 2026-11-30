@@ -180,13 +180,6 @@ impl AggregateUDF {
         self.inner.window_function_display_name(params)
     }
 
-    /// Whether the function may give null.
-    #[deprecated(since = "56.0.0", note = "Use `AggregateUDF::return_field` instead.")]
-    pub fn is_nullable(&self) -> bool {
-        #[expect(deprecated)]
-        self.inner.is_nullable()
-    }
-
     /// Returns this function's signature (what input types are accepted)
     ///
     /// See [`AggregateUDFImpl::signature`] for more details.

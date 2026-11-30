@@ -138,11 +138,11 @@ mod test {
     };
 
     use super::*;
-    use crate::expr::test::function_stub::avg;
-    use crate::expr::test::function_stub::count;
-    use crate::expr::test::function_stub::max;
-    use crate::expr::test::function_stub::min;
-    use crate::expr::test::function_stub::sum;
+    use crate::expr::function_stub::avg;
+    use crate::expr::function_stub::count;
+    use crate::expr::function_stub::max;
+    use crate::expr::function_stub::min;
+    use crate::expr::function_stub::sum;
 
     #[test]
     fn rewrite_sort_cols_by_agg() {

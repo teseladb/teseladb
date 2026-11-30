@@ -44,7 +44,9 @@ pub mod scalar;
 /// The places of the text of a statement a part of the plan came from.
 pub mod spans;
 pub mod stats;
-/// What the tests of the plan share: batches as text and arrays from literals.
+/// What the tests of the plan share: batches as text and arrays from literals. Test code, kept under `tests/`.
+#[cfg(test)]
+#[path = "../../tests/support/test_util.rs"]
 pub mod test_util;
 pub mod tree_node;
 /// The logical types: what a value means, apart from how its column stores it.

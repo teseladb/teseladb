@@ -535,11 +535,12 @@ impl HashAggregate {
                     early.push(self.take_states(part)?);
                 }
             }
+            self.outside.hold(&env.memory, self.held());
             return Ok(Some(early));
         }
         if self.group_by.is_empty() {
-            // One group cannot spill: neither the operator's limit nor the shard's share ends it. Only the
-            // statement's limit, checked above, does (decision on lane C6's question, 30-11-2026).
+            // One group cannot spill: past the operator's limit or the share's ceiling it goes on, and only the
+            // statement's limit, checked above, ends it with 146 (FR-034), as the original ends when its pool is full.
             return Ok(None);
         }
         let largest =
@@ -553,6 +554,9 @@ impl HashAggregate {
             return Ok(());
         }
         let states = self.take_states(part)?;
+        // The accumulators gave their states, which are buffers now: what they held is given back to the statement
+        // before the states are encoded, not at the next rows read.
+        self.outside.hold(&env.memory, self.held());
         if self.codec.is_none() {
             self.codec = Some(SpillCodec::try_new(self.state_schema.clone())?);
         }
@@ -686,6 +690,11 @@ impl HashAggregate {
                         .clamp(1, env.batch_rows);
                     let values = self.mode != AggregateMode::Partial;
                     let out = self.take_stretch(part, values, from, count)?;
+                    if from == 0 {
+                        // The accumulators gave all the groups of the partition as columns: their hold is given
+                        // back, the columns are buffers.
+                        self.outside.hold(&env.memory, self.held());
+                    }
                     budget.charge_units(out.num_rows() as u64);
                     let given = from + out.num_rows();
                     let (next, given) =
@@ -787,8 +796,9 @@ impl HashAggregate {
     }
 
     /// Past the operator's limit while merging back, writes the largest of the new partitions to the temporary store,
-    /// to be split again in its turn. A partition of one group cannot be split: then, or past [`MAX_LEVEL`] splits,
-    /// the statement ends with `ExceededMemoryLimit`.
+    /// to be split again in its turn. A part of one group cannot be split: like the one group of an aggregation
+    /// without keys, it may pass the operator's limit and is bounded by the statement's only. Past [`MAX_LEVEL`]
+    /// splits the statement ends with `ExceededMemoryLimit`.
     fn relieve_merge(&mut self, env: &StatementEnv) -> Result<()> {
         self.outside.hold(&env.memory, self.held());
         if let Err(error @ MemoryError::StatementLimit { .. }) = env.memory.check() {
@@ -801,7 +811,10 @@ impl HashAggregate {
         let largest =
             (0..self.fanout).max_by_key(|&part| self.partitions[part].groups.len()).unwrap_or(0);
         let groups = self.partitions[largest].groups.len();
-        if groups <= 1 || self.level >= MAX_LEVEL {
+        if groups <= 1 {
+            return Ok(());
+        }
+        if self.level >= MAX_LEVEL {
             return Err(error::exceeded_memory_limit(format!(
                 "a spilled partition of the aggregation holds {held} bytes merged, over the limit of {} bytes, \
                  with {groups} groups in its largest part after {} splits",

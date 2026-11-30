@@ -15,8 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::collections::HashMap;
 use teseladb_columns::array::{Array, ArrayRef};
+use teseladb_columns::hash_table::HashMap;
 use teseladb_columns::schema::DataType;
 
 /// Starting row ID for this batch
@@ -75,7 +75,12 @@ pub struct RowGroupCache {
 impl RowGroupCache {
     /// Creates a new empty row group cache
     pub fn new(batch_size: usize, max_cache_bytes: usize) -> Self {
-        Self { cache: HashMap::new(), batch_size, max_cache_bytes, current_cache_size: 0 }
+        Self {
+            cache: <HashMap<_, _>>::default(),
+            batch_size,
+            max_cache_bytes,
+            current_cache_size: 0,
+        }
     }
 
     /// Inserts an array into the cache for the given column and starting row ID

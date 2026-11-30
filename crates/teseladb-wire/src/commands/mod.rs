@@ -963,6 +963,30 @@ pub trait Backend {
     fn sql_run(&mut self, job: sql::SqlJob) -> Result<sql::SqlAnswer, CommandError> {
         sql::run_job(job, &mut sql::PlainRunner)
     }
+    /// Opens a statement of the native SQL for the `sql` command's cursor (025 FR-025, FR-038): a node plans it and
+    /// keeps its operators in its shard, which make its rows as the cursor asks ([`sql::SqlOpened::Stream`]); by
+    /// default it runs whole with [`Backend::sql_run`].
+    ///
+    /// # Errors
+    ///
+    /// The statement's error before its first row: its text, its plan, its place in the queue.
+    fn sql_open(&mut self, job: sql::SqlJob) -> Result<sql::SqlOpened, CommandError> {
+        self.sql_run(job).map(sql::SqlOpened::Whole)
+    }
+    /// The next batch of the statement `rows` that [`Backend::sql_open`] opened, asked with `limits`: a node adds the
+    /// deadline of the command that asks.
+    ///
+    /// # Errors
+    ///
+    /// What the statement failed with; it is then ended.
+    fn sql_more(
+        &mut self,
+        rows: &sql::SqlRows,
+        want: sql::SqlWant,
+        limits: sql::SqlLimits,
+    ) -> Result<sql::SqlPart, CommandError> {
+        rows.more(want, limits)
+    }
     /// Whether every node of the cluster that is not removed speaks the protocol of the SQL frames (025 FR-056,
     /// SC-017): until then the `sql` command answers `CommandNotSupported`. A backend without a cluster does.
     fn sql_frames(&mut self) -> bool {
@@ -1010,6 +1034,10 @@ pub trait Backend {
     fn sql_status(&mut self) -> Option<Document> {
         None
     }
+    /// `setParameter sqlShares` changed the parameters of the native SQL to `params` (025 FR-028, FR-084): a node gives
+    /// the scheduling groups of the SQL it already made the new share. Nothing by default: a backend without a node has
+    /// no group.
+    fn sql_shares_changed(&mut self, _params: &server_params::SqlParams) {}
     /// What reads the tables of a statement of the native SQL from the thread the statement runs in (025 FR-030): a
     /// node gives a reader of its own, made for that thread, that reads the ranges' published views and their
     /// column blocks. `None` by default: the command reads the documents first, and the statement reads them.

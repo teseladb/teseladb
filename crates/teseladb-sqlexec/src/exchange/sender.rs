@@ -178,9 +178,21 @@ impl ExchangeSender {
     /// Adds the rows of `batch`, from chunk `chunk`, to the frames of their partitions. The batch is copied into
     /// bytes: what crosses the frontier is not the sender's memory.
     pub fn push(&mut self, chunk: u32, batch: &RecordBatch) -> Result<()> {
-        if batch.num_rows() == 0 {
-            return Ok(());
+        for (partition, bytes) in self.encode(batch)? {
+            self.rows(partition, chunk, bytes);
         }
+        Ok(())
+    }
+
+    /// The rows of `batch` in the bytes each partition gets, without queuing them: what [`ExchangeSender::push`]
+    /// queues. A piece read away from its fragment (FR-045) is encoded by a sender of the same partitioning,
+    /// partitions and seed on the thread that read it, and its fragment queues the bytes with
+    /// [`ExchangeSender::push_rows`].
+    pub fn encode(&self, batch: &RecordBatch) -> Result<Vec<(usize, Vec<u8>)>> {
+        if batch.num_rows() == 0 {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
         match self.partitioning {
             Partitioning::Hash { .. } => {
                 let partitions = self.partitions_of(batch)?;
@@ -195,18 +207,28 @@ impl ExchangeSender {
                     let part = take_record_batch(batch, &UInt32Array::from(indices))?;
                     let mut bytes = Vec::new();
                     self.codec.encode_into(&part, &mut bytes)?;
-                    self.rows(partition, chunk, bytes);
+                    out.push((partition, bytes));
                 }
             }
             Partitioning::Broadcast | Partitioning::Gather => {
                 let mut bytes = Vec::new();
                 self.codec.encode_into(batch, &mut bytes)?;
-                for partition in 0..self.outlets.len() {
-                    self.rows(partition, chunk, bytes.clone());
+                let last = self.outlets.len() - 1;
+                for partition in 0..last {
+                    out.push((partition, bytes.clone()));
                 }
+                out.push((last, bytes));
             }
         }
-        Ok(())
+        Ok(out)
+    }
+
+    /// Queues `bytes`, rows of `chunk` for `partition` that [`ExchangeSender::encode`] gave; bytes for a partition
+    /// the sender does not have are dropped.
+    pub fn push_rows(&mut self, chunk: u32, partition: usize, bytes: Vec<u8>) {
+        if partition < self.outlets.len() && !bytes.is_empty() {
+            self.rows(partition, chunk, bytes);
+        }
     }
 
     /// Chunk `chunk` ended: every partition gets its mark, also those that got no row of it.

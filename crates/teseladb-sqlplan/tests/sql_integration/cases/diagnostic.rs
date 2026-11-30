@@ -11,10 +11,10 @@ use teseladb_sqlparse::parser::Parser;
 use teseladb_sqlparse::tokenizer::Span as SQLParserSpan;
 use teseladb_sqlplan::common::diagnostic::DiagnosticKind;
 use teseladb_sqlplan::common::{Diagnostic, Location, Result, Span};
-use teseladb_sqlplan::expr::test::function_stub::sum_udaf;
 use teseladb_sqlplan::sql::planner::{ParserOptions, SqlToRel};
 
 use crate::common::functions::concat;
+use crate::function_stub::sum_udaf;
 
 use crate::{MockContextProvider, MockSessionState};
 

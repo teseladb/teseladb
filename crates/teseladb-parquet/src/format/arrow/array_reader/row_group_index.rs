@@ -19,9 +19,9 @@ use crate::format::arrow::array_reader::ArrayReader;
 use crate::format::errors::{ParquetError, Result};
 use crate::format::file::metadata::{ParquetMetaData, RowGroupMetaData};
 use std::any::Any;
-use std::collections::HashMap;
 use std::rc::Rc;
 use teseladb_columns::array::{ArrayRef, Int64Array};
+use teseladb_columns::hash_table::HashMap;
 use teseladb_columns::schema::DataType;
 
 pub(crate) struct RowGroupIndexReader {

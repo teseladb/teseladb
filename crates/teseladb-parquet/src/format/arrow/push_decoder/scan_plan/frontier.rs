@@ -20,8 +20,9 @@
 use crate::format::arrow::arrow_reader::{RowGroupPlan, RowGroupSelection, RowSelection};
 use crate::format::errors::ParquetError;
 use crate::format::file::metadata::ParquetMetaData;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::rc::Rc;
+use teseladb_columns::hash_table::HashMap;
 
 use super::budget::RowBudget;
 
@@ -62,7 +63,7 @@ impl QueuedRowGroups {
         row_group_plan: RowGroupPlan,
     ) -> Result<Self, ParquetError> {
         let queue = Queue::try_new(parquet_metadata, row_group_plan)?;
-        let mut counts = HashMap::new();
+        let mut counts = <HashMap<_, _>>::default();
         for row_group_idx in queue.row_group_indices() {
             *counts.entry(row_group_idx).or_default() += 1;
         }

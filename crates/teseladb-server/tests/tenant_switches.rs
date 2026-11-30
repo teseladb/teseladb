@@ -4,12 +4,18 @@
 //! asks for it, and any key when both parts are off; the service user is held by neither. A
 //! command of the tenant's users runs for at most the tenant's `maxTimeMS`, the `getMore` of a
 //! plain cursor too, save the `getMore` of a change stream or a tailable cursor and the end of a
-//! transaction.
+//! transaction. 025 T191 (FR-079): the tenant's `sqlEnabled` holds every port of the SQL and Flight SQL obeys
+//! `httpEnabled`; a statement counts in the tenant's commands per second by the drivers', BI, HTTP, MCP and Flight SQL
+//! ports; the connections of the BI port and of Flight SQL count in the tenant's `maxConnections` and in `--maxConns`.
 #![cfg(target_os = "linux")]
 
+#[path = "common/bi_client.rs"]
+mod bi_client;
 mod common;
 #[path = "common/flight_client.rs"]
 mod flight_client;
+
+use bi_client::{Bi, signed_in, sqlstate};
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -57,12 +63,18 @@ fn root_user() -> Vec<u8> {
     doc
 }
 
-/// A node that asks for authentication, with the HTTP port and the administration port.
-fn start() -> Node {
+/// [`start`] with at most `max` connections on the clients' port and the ports of the SQL (`--maxConns`).
+fn start_with(max: Option<usize>) -> Node {
     let base = config(Vec::new());
+    let drivers = base.client.clone().unwrap();
     let client = teseladb_server::client_listener::ClientConfig {
         auth: true,
-        ..base.client.clone().unwrap()
+        max_connections: max.unwrap_or(drivers.max_connections),
+        ..drivers
+    };
+    let sql = teseladb_server::sql::listener::SqlPortConfig {
+        addrs: vec![SocketAddr::from(([127, 0, 0, 1], 0))],
+        tls: None,
     };
     let http = HttpPortConfig {
         addrs: vec![SocketAddr::from(([127, 0, 0, 1], 0))],
@@ -76,6 +88,7 @@ fn start() -> Node {
     };
     let cfg = NodeConfig {
         http: Some(http),
+        sql: Some(sql),
         flight: Some(flight),
         client: Some(client),
         admin_listen: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
@@ -204,7 +217,12 @@ fn becomes<T: PartialEq>(what: &str, want: &T, mut f: impl FnMut() -> T) {
 
 /// A node with tenant `acme`, its users `ann` and `svc`, and `root` signed in.
 fn tenant_node() -> (Node, Client) {
-    let node = start();
+    tenant_node_with(None)
+}
+
+/// [`tenant_node`] on [`start_with`] `max`.
+fn tenant_node_with(max: Option<usize>) -> (Node, Client) {
+    let node = start_with(max);
     admin(&node, &["tenant", "create", TENANT]);
     let mut root = Client::new(&node);
     assert!(ok(&login(&mut root, "root", ROOT_PASSWORD)));
@@ -260,16 +278,32 @@ fn sql_over_http(at: SocketAddr, key: &str) -> (u16, Option<i32>) {
 
 /// The status of gRPC of a `GetFlightInfo` of `SELECT 1` with `key`.
 fn sql_over_flight(at: SocketAddr, key: &str) -> i32 {
+    flight_call(&mut flight_client::H2::connect(at), key)
+}
+
+/// The status of gRPC of a `GetFlightInfo` of `SELECT 1` with `key` on the connection `h2`.
+fn flight_call(h2: &mut flight_client::H2, key: &str) -> i32 {
     use teseladb_sqlwire::flight::messages::{Command, FlightDescriptor};
     let query = Command::StatementQuery { query: "SELECT 1 AS one".into() };
     let auth = format!("Bearer {key}");
-    let mut h2 = flight_client::H2::connect(at);
     h2.call(
         "GetFlightInfo",
         &[FlightDescriptor::of_command(&query).encode()],
         &[("authorization", auth.as_str())],
     )
     .status
+}
+
+/// The body of the answer of the MCP tool `sql` of `SELECT 1` with `key`.
+fn sql_over_mcp(at: SocketAddr, key: &str) -> String {
+    let call = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sql","arguments":{"database":"app","query":"SELECT 1 AS one"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}"#;
+    let req = Request::new("POST", "/mcp")
+        .header("Authorization", &format!("Bearer {key}"))
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", "2026-07-28")
+        .body(call.as_bytes().to_vec());
+    text(&send(at, req))
 }
 
 /// 025 FR-079, T191: the tenant's `sqlEnabled` holds its users' statements by every port (the drivers', HTTP and
@@ -305,6 +339,129 @@ fn the_sql_switch_holds_every_port_and_flight_follows_the_http_switch() {
 }
 
 const COMMAND_NOT_FOUND: i32 = 59;
+/// The command error of a tenant past a limit, `IngressRequestRateLimitExceeded`.
+const RATE_LIMITED: i32 = 462;
+/// The SQLSTATE of the BI port for a tenant past a limit (`contracts/sql-command.md`) and for a connection past the
+/// tenant's or the node's (`contracts/bi-wire.md`).
+const OVER_THE_LIMIT: &str = teseladb_sqlwire::errors::sqlstate::TOO_MANY_CONNECTIONS;
+/// The status of gRPC `RESOURCE_EXHAUSTED`.
+const RESOURCE_EXHAUSTED: i32 = 8;
+/// The error the MCP tool gives for a tenant past its commands per second.
+const OVER_THE_RATE: &str = "over its limit of commands per second";
+/// The commands per second of the tenant in the test of the rate.
+const RATE: &str = "5";
+/// The statements of a burst: far more than [`RATE`] a second plus what a command may wait.
+const BURST: usize = 40;
+
+/// Whether one of [`BURST`] calls of `refused` in a row says it was refused.
+fn refused_in_burst(mut refused: impl FnMut() -> bool) -> bool {
+    (0..BURST).any(|_| refused())
+}
+
+/// Whether a connection to `at` stays open for a moment: a port past `--maxConns` closes it at once.
+fn stays_open(at: SocketAddr) -> bool {
+    let Ok(mut s) = TcpStream::connect(at) else { return false };
+    s.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+    let mut b = [0u8; 1];
+    matches!(
+        s.read(&mut b),
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+    )
+}
+
+/// 025 FR-079, T191: a statement counts in its tenant's commands per second by every port, as any command does: past
+/// the limit the drivers' port answers 462, the BI port 53300, `POST /v1/sql` a problem with 462, the MCP tool its
+/// error and Flight SQL `RESOURCE_EXHAUSTED`; the service user is held by none.
+#[test]
+fn a_statement_by_any_port_counts_in_the_tenants_commands_per_second() {
+    let (node, mut root) = tenant_node();
+    let (http, flight, bi) = (node.http_addrs()[0], node.flight_addrs()[0], node.sql_addrs()[0]);
+    limits(&node, &["--service-user", "svc"]);
+    let ann = key_of(&create_key(&mut root, "ann", true));
+    let svc = key_of(&create_key(&mut root, "svc", true));
+    becomes("ann's statement over HTTP", &200, || sql_over_http(http, &ann).0);
+    let mut c = Client::new(&node);
+    assert!(ok(&login(&mut c, "ann", PASSWORD)));
+    let mut b = Bi::connect(bi);
+    let started = b.login("ann", PASSWORD, "app");
+    assert!(signed_in(&started), "{started:?}");
+    limits(&node, &["--ops-per-second", RATE]);
+    // The node applies the limit a moment after Group 0 publishes it; from then on a burst meets it on every port.
+    let statement = || Document::new().with("sql", "SELECT 1 AS one");
+    until("the rate on the drivers' port", || {
+        refused_in_burst(|| code(&c.run("admin", statement())) == Some(RATE_LIMITED)).then_some(())
+    });
+    assert!(
+        refused_in_burst(
+            || sqlstate(&b.query("SELECT 1 AS one")).as_deref() == Some(OVER_THE_LIMIT)
+        ),
+        "the BI port"
+    );
+    assert!(refused_in_burst(|| sql_over_http(http, &ann).1 == Some(RATE_LIMITED)), "POST /v1/sql");
+    assert!(refused_in_burst(|| sql_over_mcp(http, &ann).contains(OVER_THE_RATE)), "the MCP tool");
+    assert!(refused_in_burst(|| sql_over_flight(flight, &ann) == RESOURCE_EXHAUSTED), "Flight SQL");
+    assert!(
+        !refused_in_burst(|| sql_over_http(http, &svc).1 == Some(RATE_LIMITED)),
+        "the service user is held by no limit"
+    );
+    node.stop();
+}
+
+/// 025 FR-079, T191: the connections of the BI port and of Flight SQL count in the tenant's `maxConnections` with
+/// each other's, from the moment their user signs in: past it the BI port ends the start with 53300 and
+/// Flight SQL's call answers `RESOURCE_EXHAUSTED`; a place frees when the connection closes.
+#[test]
+fn bi_and_flight_connections_count_in_the_tenants_max_connections() {
+    let (node, mut root) = tenant_node();
+    let (flight, bi) = (node.flight_addrs()[0], node.sql_addrs()[0]);
+    let ann = key_of(&create_key(&mut root, "ann", true));
+    becomes("ann's key on Flight SQL", &0, || sql_over_flight(flight, &ann));
+    limits(&node, &["--max-connections", "1"]);
+    // One BI connection holds the only place once the node applies the limit; the next one is refused as it signs in.
+    let first = until("the limit on the BI port", || {
+        let mut first = Bi::connect(bi);
+        if !signed_in(&first.login("ann", PASSWORD, "app")) {
+            return None;
+        }
+        let refused = Bi::connect(bi).login("ann", PASSWORD, "app");
+        (sqlstate(&refused).as_deref() == Some(OVER_THE_LIMIT)).then_some(first)
+    });
+    // So is Flight SQL's first call that signs in.
+    assert_eq!(sql_over_flight(flight, &ann), RESOURCE_EXHAUSTED);
+    drop(first);
+    // Once it closed, a connection of Flight SQL takes the place, and the BI port refuses the next one.
+    let held = until("the place free for Flight SQL", || {
+        let mut h2 = flight_client::H2::connect(flight);
+        (flight_call(&mut h2, &ann) == 0).then_some(h2)
+    });
+    let refused = Bi::connect(bi).login("ann", PASSWORD, "app");
+    assert_eq!(sqlstate(&refused).as_deref(), Some(OVER_THE_LIMIT), "{refused:?}");
+    drop(held);
+    until("the place free for the BI port", || {
+        signed_in(&Bi::connect(bi).login("ann", PASSWORD, "app")).then_some(())
+    });
+    node.stop();
+}
+
+/// 025 FR-079, T191: a connection of Flight SQL counts among `--maxConns` (`net.maxIncomingConnections`) with those of
+/// the clients' port and of the BI port; past it, a new connection on either SQL port is closed at once.
+#[test]
+fn flight_connections_count_in_max_conns_with_the_clients_and_the_bi_ports() {
+    // Root's connection, one of Flight SQL and one of the BI port fill the three places.
+    let (node, mut root) = tenant_node_with(Some(3));
+    let (flight, bi) = (node.flight_addrs()[0], node.sql_addrs()[0]);
+    let ann = key_of(&create_key(&mut root, "ann", true));
+    let mut held = flight_client::H2::connect(flight);
+    becomes("ann's key on Flight SQL", &0, || flight_call(&mut held, &ann));
+    let mut b = Bi::connect(bi);
+    assert!(signed_in(&b.login("ann", PASSWORD, "app")));
+    assert!(!stays_open(flight), "Flight SQL past --maxConns");
+    assert!(!stays_open(bi), "the BI port past --maxConns");
+    drop(held);
+    until("a place again on Flight SQL", || stays_open(flight).then_some(()));
+    drop(b);
+    node.stop();
+}
 
 /// The body of `r` as text.
 fn text(r: &Response) -> String {

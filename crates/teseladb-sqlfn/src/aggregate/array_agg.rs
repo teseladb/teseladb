@@ -742,30 +742,30 @@ impl GroupsAccumulator for ArrayAggGroupsAccumulator {
 
         self.num_groups = self.num_groups.max(total_num_groups);
 
-        // Push the ListArray's backing values array as a single batch.
-        let list_values = input_list.values();
+        // Push the span of the ListArray's backing values its offsets cover as a single batch. A sliced list keeps
+        // its whole child array: pushing that child would make `size` count, at every merge of a slice, the values of
+        // every row of the array it was cut from, and a state read back row by row would be weighed many times over.
         let list_offsets = input_list.offsets();
+        let (span_start, span_len) = offset_span(list_offsets);
+        let list_values = input_list.values().slice(span_start, span_len);
 
         // Without null rows, every value in the offset span becomes an entry
-        let mut entries = if input_list.null_count() == 0 {
-            Vec::with_capacity(offset_span(list_offsets).1)
-        } else {
-            Vec::new()
-        };
+        let mut entries =
+            if input_list.null_count() == 0 { Vec::with_capacity(span_len) } else { Vec::new() };
 
         for (row_idx, &group_idx) in group_indices.iter().enumerate() {
             if input_list.is_null(row_idx) {
                 continue;
             }
-            let start = list_offsets[row_idx] as u32;
-            let end = list_offsets[row_idx + 1] as u32;
+            let start = (list_offsets[row_idx] as usize - span_start) as u32;
+            let end = (list_offsets[row_idx + 1] as usize - span_start) as u32;
             for pos in start..end {
                 entries.push((group_idx as u32, pos));
             }
         }
 
         if !entries.is_empty() {
-            self.batches.push(Rc::clone(list_values));
+            self.batches.push(list_values);
             self.batch_entries.push(entries);
         }
 
@@ -3829,6 +3829,29 @@ mod tests {
         assert_eq!(vals[0], Some(vec![Some(1), Some(3), Some(5)]));
         assert_eq!(vals[1], Some(vec![Some(2), Some(4)]));
 
+        Ok(())
+    }
+
+    #[test]
+    fn a_merged_slice_of_states_is_weighed_by_its_own_values_only() -> Result<()> {
+        // Four groups of two values each; one row of their states, cut from the four, merged alone.
+        let mut partial = ArrayAggGroupsAccumulator::new(DataType::Int32, false);
+        let values: ArrayRef = Rc::new(Int32Array::from(vec![1, 2, 3, 4, 5, 6, 7, 8]));
+        partial.update_batch(&[values], &[0, 0, 1, 1, 2, 2, 3, 3], None, 4)?;
+        let states = partial.state(EmitTo::All)?;
+        let mut sliced = ArrayAggGroupsAccumulator::new(DataType::Int32, false);
+        sliced.merge_batch(&[states[0].slice(3, 1)], &[0], 1)?;
+
+        // The same row of states built alone.
+        let mut alone = ArrayAggGroupsAccumulator::new(DataType::Int32, false);
+        let values: ArrayRef = Rc::new(Int32Array::from(vec![7, 8]));
+        alone.update_batch(&[values], &[0, 0], None, 1)?;
+        let state = alone.state(EmitTo::All)?;
+        let mut whole = ArrayAggGroupsAccumulator::new(DataType::Int32, false);
+        whole.merge_batch(&state, &[0], 1)?;
+
+        assert_eq!(sliced.size(), whole.size());
+        assert_eq!(eval_i32_lists(&mut sliced, EmitTo::All)?, vec![Some(vec![Some(7), Some(8)])]);
         Ok(())
     }
 

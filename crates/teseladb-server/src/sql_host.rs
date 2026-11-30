@@ -10,12 +10,17 @@
 //! the range at the statement's mark through the node's scan, decoding the documents into batches of the columns the
 //! coordinator planned with (`teseladb_sql::source`), under the fragment's filter and projection.
 //!
+//! The pieces wait in the node's common queue of pieces (FR-045, T102): a fold thread reads them when the node has
+//! them, and the first free reactor otherwise, in the SQL's scheduling group; each builds the piece's operators again
+//! from the specification and sends its rows, encoded for the exchange, to the fragment's mailbox. A node with one
+//! reactor and no fold thread, or told to fold on its cores (`TESELADB_FOLD_PIECES=0`), reads them here.
+//!
 //! The loop steps the fragment, sends what it gives, takes the frames of its endpoints (credits, dynamic filters,
 //! its end) and parks the engine thread while it waits for credit. Its inbox listens to the endpoints of its attempt:
 //! a retry of the fragment on the same node does not lose its route when the old attempt's inbox goes (task 3).
 
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -53,9 +58,11 @@ use crate::backend::{NodeHandle, ServerBackend};
 use crate::spill::TempStore;
 use crate::sql::driver::{self, StepOptions};
 use crate::sql::spill::FragmentStore;
-use crate::sql_exchange::{self, Endpoint, Inbox};
+use crate::sql_exchange::{self, Endpoint, Inbox, PiecePost};
 use crate::sql_filters::DynamicFilter;
-use crate::sql_fragments::{FragmentHost, FragmentRun, Progress, end_frame};
+use crate::sql_fragments::{
+    AwayPiece, FragmentHost, FragmentRun, PieceOut, Progress, end_frame, piece_failed, read_away,
+};
 
 /// How long the loop of a fragment parks at most while it waits for a frame: it looks at its deadline and at the
 /// coordinator's liveness again after it.
@@ -105,6 +112,17 @@ fn node() -> Option<NodeHandle> {
     NODE.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
+/// The parameters of the native SQL of the node whose fragments this process runs, as `setParameter` left them
+/// (FR-028, FR-084): the shares of its group, the budget of its steps, its batches. The defaults before it serves.
+pub fn live_params() -> SqlParams {
+    node().map_or_else(SqlParams::default, |handle| params_of(&handle))
+}
+
+/// The parameters of the native SQL of the node of `handle`.
+fn params_of(handle: &NodeHandle) -> SqlParams {
+    teseladb_wire::commands::lock(&handle.sessions).params.sql
+}
+
 /// The core of this node that holds the start of `frame`'s range, where the fragment runs.
 fn core_of(handle: &NodeHandle, frame: &SqlFragment) -> u32 {
     let core = if StageSpec::is_stage(&frame.spec) {
@@ -128,12 +146,9 @@ fn open(from: NodeId, frame: SqlFrame) {
     let Some(handle) = node() else { return };
     let core = core_of(&handle, &fragment);
     let stage = StageSpec::is_stage(&fragment.spec);
-    // The node's `sqlShares` as it is now, as a statement of this node runs with.
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "a share is a small number of the parameter's range"
-    )]
-    let shares = teseladb_wire::commands::lock(&handle.sessions).params.sql.shares as f32;
+    // The node's `sqlShares` as it is now; on a node dedicated to reads the fragments meet no competition on any
+    // reactor (FR-082).
+    let shares = driver::group_shares(&params_of(&handle), driver::dedicated());
     // A post fails only once the node's engine stopped: the coordinator then sees the node fall (007 liveness).
     let _ = wait::post(
         core,
@@ -202,6 +217,16 @@ impl FragmentNode {
         let memory = crate::sql::memory::account(self.node.per_operation, self.node.share_ceiling);
         driver::fragment_env(functions, rows, &self.params, memory)
     }
+
+    /// `env` with this node's limits, on the shard that runs the fragment: its account in this shard's share and the
+    /// node's `sqlStatementMemoryLimitBytes` for each operator (FR-034, FR-038).
+    #[must_use]
+    pub fn bound(&self, env: StatementEnv) -> StatementEnv {
+        let limit = usize::try_from(self.params.statement_memory_bytes).unwrap_or(usize::MAX);
+        let mut env = env.with_operator_memory_limit(limit);
+        env.memory = crate::sql::memory::account(self.node.per_operation, self.node.share_ceiling);
+        env
+    }
 }
 
 /// Runs the fragment `frame` that `coordinator` opened, to its end.
@@ -226,7 +251,7 @@ fn run(handle: NodeHandle, coordinator: NodeId, frame: SqlFragment, node: Fragme
             return;
         }
     };
-    let mut host = NodeHost::new(handle, node);
+    let mut host = NodeHost::new(handle, Some(inbox.piece_post()), node);
     let mut run = match FragmentRun::open(coordinator, frame, &mut host) {
         Ok(run) => run.with_spill(Box::new(store)),
         Err(error) => {
@@ -252,6 +277,10 @@ fn run(handle: NodeHandle, coordinator: NodeId, frame: SqlFragment, node: Fragme
                 sql_exchange::send(me, coordinator, end_frame(statement, fragment, &error));
                 return;
             }
+        }
+        while let Some(out) = inbox.try_piece() {
+            heard = true;
+            run.on_piece(if host.copies_away() { on_shard(out) } else { out });
         }
         if progress == Progress::Waiting && !heard {
             if let Some((_, frame)) = inbox.recv_until(Instant::now() + WAIT)
@@ -279,6 +308,143 @@ fn from_command(error: CommandError) -> SqlError {
     coded(error.code.code, error.code.name, error.errmsg)
 }
 
+/// The functions, the configuration and the environment of the statement a fragment of `spec` runs for, with
+/// batches of `rows` rows: what [`NodeHost::admit`] sets for the fragment and what a thread that reads one of its
+/// pieces away builds again.
+fn statement_tools(
+    spec: &FragmentSpec,
+    rows: usize,
+) -> Result<(NodeFunctions, Rc<ConfigOptions>, StatementEnv)> {
+    let statement = &spec.statement;
+    let instant = DateTime::from_timestamp_micros(statement.now_micros)
+        .unwrap_or_else(|| DateTime::from_timestamp_nanos(0));
+    let functions = FunctionEnv::new(instant, statement.seed, statement.zone.clone());
+    let node = node_functions().with_functions(functions.seeded_functions());
+    let mut config = ConfigOptions::default();
+    functions.configure(&mut config)?;
+    let env = StatementEnv::with_functions(functions, MemoryAccount::new(usize::MAX))
+        .with_batch_rows(rows.max(1));
+    Ok((node, Rc::new(config), env))
+}
+
+/// Pieces of fragments read where their fragment runs, by a reactor that took them from the node's queue, and by a
+/// fold thread, since the process started (FR-045).
+static PIECES_HERE: AtomicU64 = AtomicU64::new(0);
+static PIECES_ON_REACTORS: AtomicU64 = AtomicU64::new(0);
+static PIECES_ON_FOLD_THREADS: AtomicU64 = AtomicU64::new(0);
+
+/// The pieces of fragments this node read since it started: where their fragment runs, by a reactor that took them
+/// from the node's common queue, and by a fold thread (025 FR-045, 012 FR-037 and FR-039).
+pub fn pieces_read() -> (u64, u64, u64) {
+    (
+        PIECES_HERE.load(Ordering::Relaxed),
+        PIECES_ON_REACTORS.load(Ordering::Relaxed),
+        PIECES_ON_FOLD_THREADS.load(Ordering::Relaxed),
+    )
+}
+
+/// A piece of a fragment in the node's common queue (FR-045): the piece, where what it reads goes, and whether its
+/// fragment ended.
+struct AwayJob {
+    piece: AwayPiece,
+    post: PiecePost,
+    stop: Arc<AtomicBool>,
+}
+
+impl AwayJob {
+    /// Taken by the puller of a free reactor: the piece is read on that reactor in an engine thread of the SQL's
+    /// scheduling group (FR-028), which gives way between steps, with batches of the fragment's rows (FR-029), so
+    /// the puller goes on to the next piece of the queue at once.
+    fn on_reactor(self, h: NodeHandle, seed: u64) {
+        // The node's `sqlShares` as it is now, as its own fragments take it.
+        let shares = driver::group_shares(&params_of(&h), driver::dedicated());
+        run_in_background(driver::in_sql_group(shares, move || {
+            PIECES_ON_REACTORS.fetch_add(1, Ordering::Relaxed);
+            let rows = usize::try_from(self.piece_rows()).unwrap_or(1);
+            self.read(ServerBackend::new(h, seed), rows);
+        }));
+    }
+
+    /// Taken by a fold thread: batches of 8,192 rows when the client set no `sqlBatchRows`, and its number when it set
+    /// one (FR-029).
+    fn on_fold_thread(self, backend: &mut ServerBackend) {
+        PIECES_ON_FOLD_THREADS.fetch_add(1, Ordering::Relaxed);
+        let client =
+            FragmentSpec::decode(&self.piece.spec).ok().and_then(|spec| spec.client_batch_rows);
+        let rows = crate::sql::pieces::fold_thread_rows(client);
+        let backend = backend.fresh();
+        self.read(backend, rows);
+    }
+
+    /// The rows of the fragment's batches, from its specification; 1 when it is not one (its read then fails).
+    fn piece_rows(&self) -> u32 {
+        FragmentSpec::decode(&self.piece.spec).map_or(1, |spec| spec.batch_rows)
+    }
+
+    /// Reads the piece at its mark with `backend`, a batch of `rows` rows a step, into its fragment's mailbox.
+    fn read(self, backend: ServerBackend, rows: usize) {
+        let AwayJob { piece, post, stop } = self;
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let (spec, root, schema, env) = match plan_away(&piece, backend, rows) {
+            Ok(plan) => plan,
+            Err(error) => {
+                post.post(piece_failed(piece.number, &error));
+                return;
+            }
+        };
+        let units = StepOptions::of(&live_params()).units();
+        read_away(
+            &piece,
+            &spec,
+            root,
+            schema,
+            &env,
+            units,
+            &|| stop.load(Ordering::Relaxed),
+            &mut || wait::yield_if_asked(),
+            &mut |out| post.post(out),
+        );
+    }
+}
+
+/// The specification of `piece`'s fragment, the operators that read the piece at its mark with `backend` in batches
+/// of `rows` rows, their output schema and the statement's environment.
+fn plan_away(
+    piece: &AwayPiece,
+    mut backend: ServerBackend,
+    rows: usize,
+) -> Result<(FragmentSpec, Node, SchemaRef, StatementEnv)> {
+    let spec = FragmentSpec::decode(&piece.spec)?;
+    let (functions, config, env) = statement_tools(&spec, rows)?;
+    backend.set_read_mark(read_mark_at(piece.mark));
+    // A range whose view applied the mark serves the piece on this thread; what it does not serve goes to the range's
+    // core through the node's scan (FR-023, FR-045).
+    backend.set_view_reads_at_mark(true);
+    let reader = RangeReader {
+        backend,
+        schema: read_schema(&spec)?,
+        next: Some(piece.span.start.clone()),
+        end: piece.span.end.clone(),
+        rows,
+    };
+    let (root, schema) =
+        fragment_operators(&spec, Node::leaf(Box::new(reader)), &functions, &config)?;
+    Ok((spec, root, schema, env))
+}
+
+/// `out` in the memory of the fragment's shard: rows a fold thread read were reserved off the shards, and a batch is
+/// freed where it was reserved (FR-036), so the fragment sends a copy and the thread's bytes are freed here, at once.
+fn on_shard(out: PieceOut) -> PieceOut {
+    match out {
+        PieceOut::Rows { piece, partition, bytes } => {
+            PieceOut::Rows { piece, partition, bytes: bytes.as_slice().to_vec() }
+        }
+        other => other,
+    }
+}
+
 /// What a fragment needs of this node.
 struct NodeHost {
     /// The node: its routes and the views its cores publish, to cut a range into pieces.
@@ -287,12 +453,22 @@ struct NodeHost {
     functions: NodeFunctions,
     config: Rc<ConfigOptions>,
     env: Option<StatementEnv>,
+    /// Where the pieces read away send what they read: the fragment's mailbox; `None`, every piece is read here.
+    post: Option<PiecePost>,
+    /// Set when the fragment ends: its pieces still in the queue or being read away stop.
+    stop: Arc<AtomicBool>,
     /// What the fragment takes of the node: its parameters and limits of memory.
     node: FragmentNode,
 }
 
+impl Drop for NodeHost {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
 impl NodeHost {
-    fn new(handle: NodeHandle, node: FragmentNode) -> Self {
+    fn new(handle: NodeHandle, post: Option<PiecePost>, node: FragmentNode) -> Self {
         let seed = handle.node.0;
         Self {
             handle: handle.clone(),
@@ -300,8 +476,30 @@ impl NodeHost {
             functions: node_functions(),
             config: Rc::new(ConfigOptions::default()),
             env: None,
+            post,
+            stop: Arc::new(AtomicBool::new(false)),
             node,
         }
+    }
+
+    /// A seed for the backend of a piece read on another reactor.
+    fn backend_seed(&mut self) -> u64 {
+        teseladb_wire::commands::Backend::random(&mut self.backend)
+    }
+
+    /// Whether what its pieces read away comes from fold threads, whose rows are copied onto the fragment's shard.
+    fn copies_away(&self) -> bool {
+        self.handle.folds.is_some()
+    }
+
+    /// The rows of the batches of the fragment `spec` here (FR-029, FR-082): on a node dedicated to reads, this node's
+    /// `sqlBatchRows` or 8,192; elsewhere the coordinator's.
+    fn batch_rows(&self, spec: &FragmentSpec) -> usize {
+        let dedicated = driver::dedicated();
+        if !dedicated {
+            return driver::leaf_batch_rows(spec.batch_rows, &self.node.params, false);
+        }
+        driver::leaf_batch_rows(spec.batch_rows, &self.node.params, true)
     }
 
     /// Whether `user` may `find` on `ns`, with this node's users and roles.
@@ -348,19 +546,41 @@ impl FragmentHost for NodeHost {
             let user = UserName { user: frame.user.clone(), db: frame.auth_db.clone() };
             self.authorize(&user, &ns)?;
         }
-        let statement = &spec.statement;
-        let instant = DateTime::from_timestamp_micros(statement.now_micros)
-            .unwrap_or_else(|| DateTime::from_timestamp_nanos(0));
-        let functions = FunctionEnv::new(instant, statement.seed, statement.zone.clone());
-        self.functions = node_functions().with_functions(functions.seeded_functions());
-        let mut config = ConfigOptions::default();
-        functions.configure(&mut config)?;
-        self.config = Rc::new(config);
+        // On a node dedicated to reads its own batch rows (lane L, T200); elsewhere the coordinator's.
+        let rows = self.batch_rows(spec);
+        let (functions, config, env) = statement_tools(spec, rows)?;
+        self.functions = functions;
+        self.config = config;
         spec.check_functions(|name| self.functions.knows(name))?;
-        let rows = usize::try_from(spec.batch_rows).unwrap_or(1);
-        self.env = Some(self.node.env(functions, rows));
+        // In the shard's share and with the node's operator limit (FR-034, FR-038).
+        self.env = Some(self.node.bound(env));
         self.backend.set_read_mark(read_mark_at(frame.mark));
         Ok(())
+    }
+
+    fn send_away(&mut self, piece: AwayPiece) -> std::result::Result<(), AwayPiece> {
+        let Some(post) = self.post else { return Err(piece) };
+        let reactors = self.handle.senders.len();
+        // As the folds: a node told to fold each range on its core (`TESELADB_FOLD_PIECES=0`) or with one reactor
+        // and no fold thread reads each piece where its fragment runs.
+        if self.handle.folds.is_none() && (self.handle.fold_pieces == 0 || reactors < 2) {
+            return Err(piece);
+        }
+        let seed = self.backend_seed();
+        let h = &self.handle;
+        let kept = piece.clone();
+        let job = AwayJob { piece, post, stop: Arc::clone(&self.stop) };
+        let queued = match h.folds.as_ref() {
+            Some(pool) => pool
+                .submit(Box::new(move |backend: &mut ServerBackend| job.on_fold_thread(backend)))
+                .is_ok(),
+            None => {
+                let h = NodeHandle { folds: None, fold_pieces: 0, ..h.clone() };
+                crate::backend::queue_piece(reactors, Box::new(move || job.on_reactor(h, seed)))
+                    .is_ok()
+            }
+        };
+        if queued { Ok(()) } else { Err(kept) }
     }
 
     fn output_schema(&mut self, spec: &FragmentSpec) -> Result<SchemaRef> {
@@ -385,6 +605,7 @@ impl FragmentHost for NodeHost {
         mark: Hlc,
         _filters: &[DynamicFilter],
     ) -> Result<Node> {
+        PIECES_HERE.fetch_add(1, Ordering::Relaxed);
         let mut backend = self.backend.fresh();
         // The mark the fragment reads at (`sql_fragments::read_mark`), not the frame's: the seam of T083 may move it.
         backend.set_read_mark(read_mark_at(mark));
@@ -397,7 +618,7 @@ impl FragmentHost for NodeHost {
             schema: read_schema(spec)?,
             next: Some(piece.start.clone()),
             end: piece.end.clone(),
-            rows: usize::try_from(spec.batch_rows).unwrap_or(1).max(1),
+            rows: self.batch_rows(spec),
         };
         Ok(fragment_operators(spec, Node::leaf(Box::new(reader)), &self.functions, &self.config)?.0)
     }

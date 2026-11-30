@@ -52,6 +52,25 @@ pub(super) enum Pick {
     At(u64),
     /// The last row of the partition, which is the last of the frame.
     Last,
+    /// The row this many rows from the end of the partition, `1` the last (`nth_value` with a negative `n`, or
+    /// reversed): the frame's, when it is not before the frame's start.
+    FromEnd(u64),
+    /// With `IGNORE NULLS`, the value that is this many values after the first one that is not NULL from the start
+    /// of the frame (`0` for `first_value`).
+    ValidAt(u64),
+    /// With `IGNORE NULLS`, the value that is this many values from the last one that is not NULL in the partition,
+    /// `1` the last (`last_value`, `nth_value` from the end): the frame's, when it is not before the frame's start.
+    ValidFromEnd(u64),
+    /// No row: `nth_value` with `n` = 0 gives NULL.
+    Never,
+}
+
+impl Pick {
+    /// Whether the plan of the partition holds the values from the frame start on (`spilled`), and not a `Picker` of
+    /// its own (`pick`).
+    pub(super) fn is_plain(self) -> bool {
+        matches!(self, Pick::At(_) | Pick::Last)
+    }
 }
 
 /// How an expression gets its values when its partition is spilled.
@@ -168,19 +187,53 @@ pub(super) fn kind_of(expr: &Rc<dyn WindowExpr>) -> Option<Kind> {
         "percent_rank" => Some(Kind::PercentRank),
         "cume_dist" => Some(Kind::CumeDist),
         "ntile" => rows_of(&literal(udf.args().first()?)?).filter(|&n| n > 0).map(Kind::Ntile),
-        // With IGNORE NULLS the row a frame gives depends on the nulls after its start: held.
-        "first_value" | "last_value" | "nth_value" if udf.ignore_nulls() => None,
-        "first_value" => start_of(expr).map(|start| Kind::Pick(start, Pick::At(0))),
-        "last_value" => start_of(expr).map(|start| Kind::Pick(start, Pick::Last)),
-        "nth_value" => {
-            // A reversed `nth_value` counts from the end of the frame, as a negative `n` does: held.
-            if udf.is_reversed() {
-                return None;
-            }
-            let n = rows_of(&literal(udf.args().get(1)?)?)?;
-            let at = n.checked_sub(1)?;
-            start_of(expr).map(|start| Kind::Pick(start, Pick::At(at)))
+        "first_value" | "last_value" | "nth_value" => {
+            let pick = pick_of(udf)?;
+            start_of(expr).map(|start| Kind::Pick(start, pick))
         }
+        _ => None,
+    }
+}
+
+/// The row of its frame that `first_value`, `last_value` or `nth_value` gives, with or without `IGNORE NULLS`, as the
+/// original's evaluator: a reversed `nth_value` counts from the end of the frame, as a negative `n` does, and `n` = 0
+/// gives NULL.
+fn pick_of(udf: &WindowUDFExpr) -> Option<Pick> {
+    let ignore = udf.ignore_nulls();
+    Some(match udf.fun().name() {
+        "first_value" if ignore => Pick::ValidAt(0),
+        "first_value" => Pick::At(0),
+        "last_value" if ignore => Pick::ValidFromEnd(1),
+        "last_value" => Pick::Last,
+        _ => {
+            let n = signed_of(&literal(udf.args().get(1)?)?)?;
+            let n = if udf.is_reversed() { n.checked_neg()? } else { n };
+            match n.cmp(&0) {
+                std::cmp::Ordering::Greater => {
+                    let at = n.unsigned_abs() - 1;
+                    if ignore { Pick::ValidAt(at) } else { Pick::At(at) }
+                }
+                std::cmp::Ordering::Less => {
+                    let back = n.unsigned_abs();
+                    if ignore { Pick::ValidFromEnd(back) } else { Pick::FromEnd(back) }
+                }
+                std::cmp::Ordering::Equal => Pick::Never,
+            }
+        }
+    })
+}
+
+/// A signed integer written as a constant (`nth_value`'s `n`).
+fn signed_of(value: &ScalarValue) -> Option<i64> {
+    match value {
+        ScalarValue::Int64(Some(n)) => Some(*n),
+        ScalarValue::Int32(Some(n)) => Some(i64::from(*n)),
+        ScalarValue::Int16(Some(n)) => Some(i64::from(*n)),
+        ScalarValue::Int8(Some(n)) => Some(i64::from(*n)),
+        ScalarValue::UInt64(Some(n)) => i64::try_from(*n).ok(),
+        ScalarValue::UInt32(Some(n)) => Some(i64::from(*n)),
+        ScalarValue::UInt16(Some(n)) => Some(i64::from(*n)),
+        ScalarValue::UInt8(Some(n)) => Some(i64::from(*n)),
         _ => None,
     }
 }

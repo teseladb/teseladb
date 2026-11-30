@@ -146,8 +146,8 @@ mod tests {
 
     use teseladb_columns::array::{Array, StringArray};
     use teseladb_columns::datatypes::Field;
-    use teseladb_sqlplan::assert_contains;
     use teseladb_sqlplan::common::config::ConfigOptions;
+    use teseladb_sqltest::assert_contains;
 
     fn invoke_chr(arg: ColumnarValue, number_rows: usize) -> Result<ColumnarValue> {
         ChrFunc::new().invoke_with_args(ScalarFunctionArgs {

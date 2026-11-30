@@ -11,13 +11,13 @@ use teseladb_columns::datatypes::{
     DataType, Field, FieldRef,
 };
 
-use crate::common::error::_plan_err as plan_err;
-use crate::common::error::{_exec_err as exec_err, _not_impl_err as not_impl_err};
-use crate::common::{Result, utils::take_function_args};
+use teseladb_sqlplan::common::error::_plan_err as plan_err;
+use teseladb_sqlplan::common::error::{_exec_err as exec_err, _not_impl_err as not_impl_err};
+use teseladb_sqlplan::common::{Result, utils::take_function_args};
 
-use crate::common::types::{NativeType, logical_float64};
-use crate::expr::Volatility::Immutable;
-use crate::expr::{
+use teseladb_sqlplan::common::types::{NativeType, logical_float64};
+use teseladb_sqlplan::expr::Volatility::Immutable;
+use teseladb_sqlplan::expr::{
     Accumulator, AggregateUDFImpl, Coercion, Expr, GroupsAccumulator, ReversedUDAF, Signature,
     TypeSignature, TypeSignatureClass,
     expr::AggregateFunction,
@@ -27,12 +27,12 @@ use crate::expr::{
 
 macro_rules! create_func {
     ($UDAF:ty, $AGGREGATE_UDF_FN:ident) => {
-            #[doc = concat!("AggregateFunction that returns a [AggregateUDF](crate::expr::AggregateUDF) for [`", stringify!($UDAF), "`]")]
-            pub fn $AGGREGATE_UDF_FN() -> std::rc::Rc<crate::expr::AggregateUDF> {
+            #[doc = concat!("AggregateFunction that returns a [AggregateUDF](teseladb_sqlplan::expr::AggregateUDF) for [`", stringify!($UDAF), "`]")]
+            pub fn $AGGREGATE_UDF_FN() -> std::rc::Rc<teseladb_sqlplan::expr::AggregateUDF> {
                 // Singleton instance of [$UDAF], ensures the UDAF is only created once
                 thread_local! {
-                    static INSTANCE: std::rc::Rc<crate::expr::AggregateUDF> =
-                        std::rc::Rc::new(crate::expr::AggregateUDF::from(<$UDAF>::default()));
+                    static INSTANCE: std::rc::Rc<teseladb_sqlplan::expr::AggregateUDF> =
+                        std::rc::Rc::new(teseladb_sqlplan::expr::AggregateUDF::from(<$UDAF>::default()));
                 }
                 INSTANCE.with(std::rc::Rc::clone)
             }

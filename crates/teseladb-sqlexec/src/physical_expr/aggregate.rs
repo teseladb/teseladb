@@ -1116,10 +1116,9 @@ mod tests {
     use super::*;
 
     use teseladb_columns::datatypes::Field;
+    use teseladb_sqlfn::aggregate::expr_fn::sum;
     use teseladb_sqlplan::common::metadata::FieldMetadata;
-    use teseladb_sqlplan::expr::{
-        AggregateUDFImpl, Signature, Volatility, col, test::function_stub::sum,
-    };
+    use teseladb_sqlplan::expr::{AggregateUDFImpl, Signature, Volatility, col};
 
     fn aggregate_test_schema() -> Result<(Schema, DFSchema)> {
         let schema = Schema::new(vec![Field::new("column1", DataType::Int64, true)]);

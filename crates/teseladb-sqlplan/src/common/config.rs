@@ -637,8 +637,8 @@ pub trait Visit {
 
 #[cfg(test)]
 mod tests {
-    use crate::assert_contains;
     use crate::common::config::ConfigField;
+    use teseladb_sqltest::assert_contains;
 
     #[test]
     fn reset_nested_scalar_reports_helpful_error() {

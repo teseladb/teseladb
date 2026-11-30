@@ -18,7 +18,7 @@
 //! Generated row numbers and row-group indices, including ordering and filtering.
 
 use super::*;
-use std::collections::HashMap;
+use teseladb_columns::hash_table::HashMap;
 
 #[test]
 fn test_read_row_numbers() {
@@ -75,7 +75,8 @@ fn test_supplied_schema_keeps_virtual_columns() {
         Field::new("row_group_index", ArrowDataType::Int64, false)
             .with_extension_type(RowGroupIndex),
     );
-    let supplied_metadata = HashMap::from([("k".to_string(), "v".to_string())]);
+    let supplied_metadata: HashMap<String, String> =
+        [("k".to_string(), "v".to_string())].into_iter().collect();
 
     let options = ArrowReaderOptions::new()
         .with_schema(Rc::new(Schema::new_with_metadata(supplied_fields, supplied_metadata.clone())))

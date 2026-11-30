@@ -19,3 +19,11 @@ fn spread_statements_give_the_rows_of_one_core_over_a_faulty_network() {
     let r = run_workload(&cfg(FaultPlan::None), 9, SqlExchange::boxed(3, 1));
     assert_eq!(r.verdict, Verdict::Pass);
 }
+
+#[test]
+fn spread_statements_give_the_rows_of_one_core_under_heavy_faults() {
+    for seed in 11..=13 {
+        let r = run_workload(&cfg(FaultPlan::Heavy), seed, SqlExchange::boxed(3, 2));
+        assert_eq!(r.verdict, Verdict::Pass, "sql-exchange heavy seed {seed}");
+    }
+}

@@ -251,7 +251,7 @@ mod tests {
     use crate::expr::{Expr, col, lit, logical_plan::builder::LogicalPlanBuilder};
     use crate::optimizer::OptimizerContext;
 
-    use crate::expr::test::function_stub::sum;
+    use crate::expr::function_stub::sum;
     use crate::optimizer::eliminate_filter::{
         EliminateFilter, FilterPredicate, simplify_filter_predicate,
     };
