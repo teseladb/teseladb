@@ -893,8 +893,12 @@ pub fn encode_restore(
         // The archive's manifests (025 FR-068) after them, only when there are some: a backup
         // without archive is written as before it. A backup always carries its security.
         // The SQL schemas (025 FR-019) after the archive, which is then written even empty.
-        // The archive keys (shared form) last, after both, which are then written even empty.
-        let keys = !s.archive_keys.is_empty();
+        // The archive keys (shared form) after both, which are then written even empty.
+        // The dictionaries of field names (003 FR-022) last, after the keys, which are then
+        // written even empty: the stored tables name their dictionary, and a restore that kept
+        // the documents without it would make a new one under another identifier.
+        let fields = !catalog.fields.is_empty();
+        let keys = !s.archive_keys.is_empty() || fields;
         let schemas = !catalog.sql_schemas.is_empty() || keys;
         if catalog.has_archive() || schemas {
             catalog.encode_archive(e);
@@ -904,6 +908,9 @@ pub fn encode_restore(
         }
         if keys {
             s.archive_keys.encode(e);
+        }
+        if fields {
+            catalog.encode_fields(e);
         }
     }
 }
@@ -931,5 +938,8 @@ pub fn decode_restore(
         0 => crate::archive_keys::ArchiveKeys::default(),
         _ => crate::archive_keys::ArchiveKeys::decode(d)?,
     };
+    if d.remaining() > 0 {
+        catalog.decode_fields(d)?;
+    }
     Ok((catalog, indexes, Some(RestoredSecurity { tenants, security, archive_keys })))
 }

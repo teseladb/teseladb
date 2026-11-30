@@ -167,6 +167,9 @@ pub fn restore_format(catalog: &Catalog, security: Option<&RestoredSecurity>) ->
             .any(|(id, _)| s.tenants.state(*id).is_some_and(|t| switched(&t.limits)))
     });
     match (catalog.has_archive(), security) {
+        // The dictionaries of field names go after the archive keys (025 lane R30): only this
+        // format's nodes decode a restore that carries them.
+        (_, Some(_)) if !catalog.fields.is_empty() => Some(SNAPSHOT_VERSION),
         (_, Some(s)) if !s.archive_keys.is_empty() => Some(SNAPSHOT_VERSION),
         _ if !catalog.sql_schemas.is_empty() => Some(SNAPSHOT_VERSION_WITHOUT_NODE_VOTING),
         (true, _) => Some(SNAPSHOT_VERSION_WITHOUT_SQL_SCHEMAS),

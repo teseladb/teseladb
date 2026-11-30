@@ -213,6 +213,56 @@ fn the_security_state_waits_until_every_node_reads_it() {
     assert_eq!(run(&mut dst, restore_of(&src)), Group0Result::Ok);
 }
 
+/// The dictionaries of field names (003 FR-022) go through the backup's bytes and the restore
+/// with their identifiers and numbers, so the stored tables of the restored documents name a
+/// dictionary the cluster has; only nodes of the format that decodes that section take it.
+#[test]
+fn the_field_name_dictionaries_go_through_a_backup() {
+    use teseladb_meta::command::{decode_restore, encode_restore};
+    let mut src = secured_source();
+    let id = create(&mut src, "app", "wide");
+    let names = vec![b"_id".to_vec(), b"a".to_vec(), b"b".to_vec()];
+    let add = CatalogCommand::AddFieldNames { collection: id, dictionary: 77, names };
+    assert_eq!(run(&mut src, Group0Command::Catalog(add)), Group0Result::Ok);
+    let more =
+        CatalogCommand::AddFieldNames { collection: id, dictionary: 9, names: vec![b"c".to_vec()] };
+    assert_eq!(run(&mut src, Group0Command::Catalog(more)), Group0Result::Ok);
+    let dict = src.catalog.fields_of(id).expect("a dictionary").clone();
+    assert_eq!(dict.dictionary(), 77, "a dictionary keeps its first identifier");
+    let security = RestoredSecurity {
+        tenants: (*src.tenants).clone(),
+        security: src.security.clone(),
+        archive_keys: src.archive_keys.shared_only(),
+    };
+    let mut e = teseladb_types::Encoder::new();
+    encode_restore(&mut e, &src.catalog, &src.indexes, Some(&security));
+    let bytes = e.finish();
+    let (catalog, indexes, read) =
+        decode_restore(&mut teseladb_types::Decoder::new(&bytes)).expect("decode");
+    assert_eq!(catalog.fields, src.catalog.fields);
+    let restore = Group0Command::RestoreCatalog {
+        catalog: Box::new(catalog),
+        indexes: Box::new(indexes),
+        security: read.map(Box::new),
+    };
+    assert_eq!(Group0Command::decode(&restore.encode()), Ok(restore.clone()));
+    let mut old = cluster();
+    let format_26 = Document::new().with(FORMAT, 26_i64).to_bytes().unwrap();
+    run(&mut old, Group0Command::SetSetting { key: node_key(NodeId(1)), value: format_26 });
+    assert_eq!(run(&mut old, restore.clone()), Group0Result::Err(Group0Error::NotEveryNodeRunsIt));
+    let mut dst = cluster();
+    assert_eq!(run(&mut dst, restore), Group0Result::Ok);
+    assert_eq!(dst.catalog.fields_of(id), Some(&dict));
+    // A name the restored cluster adds gets the next number of the same dictionary.
+    let next =
+        CatalogCommand::AddFieldNames { collection: id, dictionary: 5, names: vec![b"d".to_vec()] };
+    assert_eq!(run(&mut dst, Group0Command::Catalog(next)), Group0Result::Ok);
+    let grown = dst.catalog.fields_of(id).expect("a dictionary");
+    assert_eq!(grown.dictionary(), 77);
+    assert_eq!(grown.get(b"a"), dict.get(b"a"));
+    assert_eq!(grown.get(b"d"), Some(4));
+}
+
 /// The switches 025 gave a tenant (FR-079: `sqlEnabled` off, `archiveEnabled` on) go through the
 /// backup's bytes and the restore with the other limits, so the restored tenant's users get the
 /// same answers; and a node that reads no switch holds the restore back (FR-056).
