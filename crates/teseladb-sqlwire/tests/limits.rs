@@ -6,6 +6,7 @@
 mod support;
 
 use support::{FakeEngine, Harness, USER, int_column, read_all, sqlstate_of};
+use teseladb_auth::scram::{ClientSession, Mechanism};
 use teseladb_sqlwire::connection::{OUTPUT_HIGH_WATER, check_parameters};
 use teseladb_sqlwire::engine::Column;
 use teseladb_sqlwire::messages::{Backend, Frontend, MAX_COUNT, MAX_MESSAGE, Target, TxStatus};
@@ -150,4 +151,41 @@ fn a_row_over_the_size_of_a_message_is_an_error_and_not_a_panic() {
     assert!(matches!(answer[0], Backend::RowDescription(_)));
     assert_eq!(sqlstate_of(&answer[1]), Some("54000"), "{:?}", answer.get(1));
     assert_eq!(answer[2..], [Backend::ReadyForQuery(TxStatus::Idle)]);
+}
+
+#[test]
+fn a_query_sent_with_the_last_proof_waits_until_the_server_admitted_the_user() {
+    let mut h = Harness::new(engine());
+    h.startup(&[("user", USER)]);
+    let mech = Mechanism::ScramSha256;
+    let prepared = mech.prepare_password("", support::PASSWORD, false).unwrap();
+    let (mut client, first) = ClientSession::start(mech, "", &prepared, "clientnonce");
+    let mut initial = b"SCRAM-SHA-256\0".to_vec();
+    initial.extend_from_slice(&i32::try_from(first.len()).unwrap().to_be_bytes());
+    initial.extend_from_slice(&first);
+    let answer = h.send(&[Frontend::Password(initial)]);
+    let Some(Backend::AuthenticationSaslContinue(server_first)) = answer.first() else {
+        panic!("{answer:?}");
+    };
+    let last = client.respond(server_first).unwrap();
+    // The proof and a query in one write, as a hostile client pipelines them.
+    let mut bytes = Vec::new();
+    Frontend::Password(last).write(&mut bytes);
+    Frontend::Query("SELECT n FROM t".into()).write(&mut bytes);
+    let answer = read_all(&h.raw(&bytes));
+    assert_eq!(answer.last(), Some(&Backend::ReadyForQuery(TxStatus::Idle)));
+    assert!(h.conn.is_ready());
+    assert!(h.engine.executed.is_empty(), "no statement before the server admitted the user");
+    assert!(h.conn.has_pending(), "the query is kept for the next call");
+    // The server admitted the user: the next call, with no bytes, runs it.
+    let answer = read_all(&h.raw(&[]));
+    assert_eq!(h.engine.executed.len(), 1);
+    assert_eq!(answer[answer.len() - 2], Backend::CommandComplete("SELECT 5".into()));
+    assert!(!h.conn.has_pending());
+}
+
+#[test]
+fn a_proof_with_nothing_after_it_leaves_nothing_pending() {
+    let h = Harness::ready(engine());
+    assert!(!h.conn.has_pending());
 }

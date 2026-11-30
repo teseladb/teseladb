@@ -147,6 +147,9 @@ pub struct Connection {
     pub(crate) cancelled: bool,
     /// A result that waits for its output to be sent; no message is read until it ends.
     pub(crate) paused: Option<Paused>,
+    /// The authentication just ended with bytes left after it: they wait for the next call, so that the server
+    /// admits the user (address restrictions, its tenant's state and connections) before any statement runs.
+    held: bool,
 }
 
 impl Connection {
@@ -167,13 +170,14 @@ impl Connection {
             skipping: false,
             cancelled: false,
             paused: None,
+            held: false,
         }
     }
 
     /// Whether the connection has more to do without new bytes: once its output was sent, the server calls
     /// [`Connection::receive`] again with no bytes instead of waiting for the client.
     pub fn has_pending(&self) -> bool {
-        self.paused.is_some()
+        self.paused.is_some() || self.held
     }
 
     /// The key of this connection.
@@ -242,8 +246,10 @@ impl Connection {
             return Step::Close;
         }
         self.input.extend_from_slice(bytes);
+        self.held = false;
         let mut used = 0;
         let step = loop {
+            let was_ready = self.is_ready();
             if self.paused.is_some() {
                 self.go_on(engine);
                 if self.paused.is_some() {
@@ -278,6 +284,12 @@ impl Connection {
             };
             if step != Step::Continue {
                 break step;
+            }
+            if !was_ready && self.is_ready() {
+                // The proof was answered: what the client sent after it is read on the next call, once the server
+                // admitted the user. Until then no statement runs.
+                self.held = used < self.input.len();
+                break Step::Continue;
             }
         };
         if step == Step::StartTls {
