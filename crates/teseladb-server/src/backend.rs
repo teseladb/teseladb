@@ -1497,7 +1497,11 @@ impl Backend for ServerBackend {
         Ok(self.catalog()?.get(ns).cloned())
     }
 
-    fn audit_event(&mut self, atype: teseladb_auth::audit::AuditType, param: Document) {
+    fn audit_event(
+        &mut self,
+        atype: teseladb_auth::audit::AuditType,
+        param: teseladb_bson::Document,
+    ) {
         if let Some(events) = self.audit_events.as_mut() {
             events.push((atype, param));
         }
@@ -2897,6 +2901,12 @@ impl Backend for ServerBackend {
             || (self.read_mark.is_none()
                 && self.read_pref.as_ref().is_none_or(|p| p.mode == Mode::Primary));
         if !outside || span.0 >= span.1 {
+            return Ok(None);
+        }
+        // A collection with released windows (025 FR-064): its column blocks hold the local copies of released
+        // documents and none of the files' rows, so its parts are read as documents, through the union of
+        // `scan_matching`.
+        if self.released_for(span.0)?.is_some() {
             return Ok(None);
         }
         let ask = (concern, at);

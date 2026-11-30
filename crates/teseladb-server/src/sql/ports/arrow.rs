@@ -61,7 +61,9 @@ pub fn arrow_batch(
             rows.iter().map(|r| r.get(&column.name).unwrap_or(&Value::Null)).collect();
         arrays.push(column_array(field.data_type(), &values)?);
     }
-    RecordBatch::try_new(schema, arrays)
+    // A statement may give rows without columns: the batch keeps them by their count.
+    let options = RecordBatchOptions::new().with_row_count(Some(rows.len()));
+    RecordBatch::try_new_with_options(schema, arrays, &options)
 }
 
 fn present(v: &Value) -> bool {

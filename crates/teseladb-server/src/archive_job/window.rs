@@ -139,8 +139,16 @@ impl ArchiveJob {
             match self.store.run(op) {
                 Ok(reply) => upload.done(reply).map_err(internal)?,
                 Err(e) => {
-                    if let Some(abort) = upload.abort() {
-                        let _ = self.store.run(abort);
+                    // The upload's own failure is the one returned; an abort that fails too leaves the parts in the
+                    // store until its own rule for unfinished uploads removes them, and the log says so.
+                    if let Some(abort) = upload.abort()
+                        && let Err(abort_error) = self.store.run(abort)
+                    {
+                        crate::log::defer_failure(
+                            crate::log::Level::Warn,
+                            "An unfinished upload to the archive's store was not aborted",
+                            &abort_error,
+                        );
                     }
                     return Err(e.into());
                 }

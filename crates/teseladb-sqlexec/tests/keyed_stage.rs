@@ -27,6 +27,9 @@ use teseladb_sqlexec::source::BatchSource;
 use teseladb_sqlplan::common::Result;
 use teseladb_sqlplan::common::config::ConfigOptions;
 
+/// The most rows that may reach the coordinator over a number of partitions.
+type MostRows = Box<dyn Fn(usize) -> usize>;
+
 /// The credit of every receiver: the test moves every frame at once.
 const CREDIT: u64 = 1 << 40;
 /// The seed of the statement's hash.
@@ -528,7 +531,7 @@ fn the_partitions_of_a_join_run_the_partial_half_of_the_aggregation_above_it_and
     let groups = tables::USER_SEGMENTS.len();
     let users = usize::try_from(tables::USERS).expect("few users");
     let countries = tables::COUNTRIES.len();
-    let statements: [(&str, Box<dyn Fn(usize) -> usize>); 4] = [
+    let statements: [(&str, MostRows); 4] = [
         (
             "SELECT u.segment, count(*) AS n, sum(e.qty * e.user_id) AS s FROM events AS e \
              JOIN users AS u ON e.user_id = u._id WHERE e.qty > 2 GROUP BY u.segment",
@@ -750,7 +753,7 @@ fn a_keyed_stage_that_is_not_one_or_names_an_unknown_function_is_refused() {
 /// The shapes of TPC-H Q3, Q5, Q18 and Q21 over the tables of the operator queries (users as customers, sessions as
 /// orders, events as line items), each with the most rows that may reach the coordinator over `partitions`
 /// partitions: the top-k of every partition, or the groups of the final aggregation.
-fn tpch_shapes() -> Vec<(&'static str, &'static str, Box<dyn Fn(usize) -> usize>)> {
+fn tpch_shapes() -> Vec<(&'static str, &'static str, MostRows)> {
     let countries = tables::COUNTRIES.len();
     vec![
         (

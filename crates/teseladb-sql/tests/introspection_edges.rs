@@ -125,7 +125,8 @@ fn each_database_and_relation_takes_its_identifiers_in_order() {
     let classes = table(&tables, "pg_catalog", "pg_class");
     assert_eq!(texts(&classes, "relname"), some(&["events", "events_pkey", "raw", "recent"]));
     assert_eq!(ints(&classes, "oid"), [Some(100_000), Some(100_001), Some(100_002), Some(100_004)]);
-    assert_eq!(ints(&classes, "relam"), [Some(0), Some(403), Some(0), Some(0)]);
+    // A table uses the heap access method (2), its primary key the B-tree one (403), a view none.
+    assert_eq!(ints(&classes, "relam"), [Some(2), Some(403), Some(2), Some(0)]);
     assert_eq!(
         ints(&classes, "relnamespace"),
         [Some(16_384), Some(16_384), Some(16_384), Some(16_385)]

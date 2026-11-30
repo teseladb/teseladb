@@ -18,6 +18,7 @@ dependencies = [
  "teseladb-mql",
  "teseladb-names",
  "teseladb-search",
+ "teseladb-sqltest",
  "teseladb-types",
  "teseladb-x509",
 ]
@@ -275,6 +276,7 @@ dependencies = [
  "teseladb-multiraft",
  "teseladb-raft",
  "teseladb-raftlog",
+ "teseladb-sqltest",
  "teseladb-types",
 ]
 
@@ -365,6 +367,7 @@ dependencies = [
  "teseladb-multiraft",
  "teseladb-raft",
  "teseladb-raftlog",
+ "teseladb-sqltest",
  "teseladb-stages",
  "teseladb-types",
 ]
@@ -442,6 +445,7 @@ dependencies = [
  "teseladb-sql",
  "teseladb-sqlexec",
  "teseladb-sqlplan",
+ "teseladb-sqltest",
  "teseladb-sqlwire",
  "teseladb-stages",
  "teseladb-sys",
@@ -507,6 +511,7 @@ dependencies = [
  "teseladb-sqlfn",
  "teseladb-sqlparse",
  "teseladb-sqlplan",
+ "teseladb-sqltest",
 ]
 
 [[package]]
@@ -612,6 +617,8 @@ name = "teseladb-tls"
 version = "0.2.0"
 dependencies = [
  "teseladb-crypto",
+ "teseladb-names",
+ "teseladb-sqltest",
  "teseladb-types",
  "teseladb-x509",
 ]

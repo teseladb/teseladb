@@ -333,7 +333,16 @@ impl ArchiveJob {
         };
         let collections = match backend.collections() {
             Ok(c) => c,
-            Err(_) => return report,
+            // The pass is over before it began; the next one asks again, and the job's figures and log say why.
+            Err(e) => {
+                crate::archive_metrics::record_error(&e.errmsg);
+                crate::log::defer_failure(
+                    crate::log::Level::Warn,
+                    "The archive pass could not list the collections",
+                    &e.errmsg,
+                );
+                return report;
+            }
         };
         // Only the collections with an archive (a rule, or entries of one) have steps or objects.
         let archived: Vec<_> = collections

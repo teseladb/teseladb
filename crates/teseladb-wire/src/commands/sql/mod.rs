@@ -33,13 +33,13 @@ use teseladb_auth::actions::ActionType;
 use teseladb_auth::authz::{self, Target};
 use teseladb_auth::privileges::Privilege;
 use teseladb_bson::{Decimal128, Document, Value};
-use teseladb_columns::array::{Array, AsArray, RecordBatch};
+use teseladb_columns::array::{Array, ArrayRef, AsArray, RecordBatch, RecordBatchOptions};
 use teseladb_columns::datatypes::{DataType, Schema, SchemaRef, TimeUnit};
 use teseladb_meta::catalog::Namespace;
 use teseladb_meta::sql_schema::{SqlSchemaEntry, SqlSchemaSource};
 use teseladb_sql::catalog::{StatementCatalog, TableName, schema_of};
 use teseladb_sql::explain::{
-    AnalyzeCounters, explain_document, explain_text, local_counters, local_stages,
+    AnalyzeCounters, explain_document_with, explain_text_with, local_counters, local_stages,
 };
 use teseladb_sql::infer::sample_schema;
 use teseladb_sql::introspection::{
@@ -358,6 +358,13 @@ pub trait Runner {
     /// by default: the plan runs whole on this shard.
     fn ranges(&self, _table: &TableReference, _database: &str) -> Vec<RangeInfo> {
         Vec::new()
+    }
+
+    /// Whether the fragments over table `table` (its name, as a leaf stage names it) read the files of windows its
+    /// collection released to the cold tier beside their ranges, which `EXPLAIN` shows (025 FR-064). None, by
+    /// default.
+    fn archived(&self, _table: &str) -> bool {
+        false
     }
 
     /// Every batch of `plan`: by default its operators are made here with `scans` and driven with
@@ -776,4 +783,14 @@ fn cursor_reply<B: Backend + ?Sized>(
         .collect();
     let cursor = Document::new().with("id", id).with("ns", ns).with("firstBatch", batch);
     Ok(Document::new().with("cursor", cursor).with("columns", columns).with("ok", 1.0))
+}
+
+/// The batch of `columns` under `schema` with `rows` rows: a batch without columns keeps its rows by their count.
+pub(crate) fn with_rows(
+    schema: &SchemaRef,
+    columns: Vec<ArrayRef>,
+    rows: usize,
+) -> Result<RecordBatch, teseladb_columns::error::ArrowError> {
+    let options = RecordBatchOptions::new().with_row_count(Some(rows));
+    RecordBatch::try_new_with_options(Rc::clone(schema), columns, &options)
 }

@@ -307,13 +307,14 @@ fn explained(
         true => Some(runner.analyze_plan(physical.clone(), scans, env)?.1),
         false => None,
     };
+    let archived = |table: &str| runner.archived(table);
     let rows: Vec<(&str, String)> = match explaining {
         Explaining::Document(_) => {
-            let document = explain_document(logical, &staged, counters.as_ref());
+            let document = explain_document_with(logical, &staged, counters.as_ref(), &archived);
             return Ok(SqlAnswer { explained: Some(document), ..SqlAnswer::default() });
         }
         Explaining::Rows { analyze: true, .. } => {
-            let text = explain_text(logical, &staged, counters.as_ref());
+            let text = explain_text_with(logical, &staged, counters.as_ref(), &archived);
             let stages = text.split_once("Physical plan:\n").map_or(text.as_str(), |(_, s)| s);
             vec![
                 ("logical_plan", logical.display_indent().to_string()),
@@ -322,7 +323,7 @@ fn explained(
         }
         Explaining::Rows { format: ExplainFormat::Indent, .. } => vec![
             ("logical_plan", logical.display_indent().to_string()),
-            ("physical_plan", teseladb_sqlexec::stage::explain(&staged)),
+            ("physical_plan", teseladb_sqlexec::stage::explain_with(&staged, &archived)),
         ],
         Explaining::Rows { format: ExplainFormat::Tree, .. } => {
             vec![("physical_plan", physical.to_string())]
@@ -377,6 +378,7 @@ struct LogicalScan {
 /// The scans of `plan` and of its subqueries.
 fn logical_scans(plan: &LogicalPlan) -> Vec<LogicalScan> {
     let mut scans = Vec::new();
+    // The visit fails only when its closure does, and this one always goes on.
     let _ = plan.apply_with_subqueries(|node| {
         if let LogicalPlan::TableScan(scan) = node {
             let table = scan.source.schema();
@@ -429,7 +431,9 @@ impl ScanFactory for Scans<'_> {
                 Some(columns) => rows.project(columns)?,
                 None => rows.clone(),
             };
-            let batch = RecordBatch::try_new(Rc::clone(&spec.schema), read.columns().to_vec())?;
+            // A scan may read no column of the table (`x IN (SELECT ... FROM information_schema...)` that only
+            // counts its rows): the batch keeps its rows by their count.
+            let batch = with_rows(&spec.schema, read.columns().to_vec(), read.num_rows())?;
             return Ok(Box::new(BatchSource::new(Rc::clone(&spec.schema), vec![batch])));
         }
         let (source, data) = self
@@ -474,9 +478,11 @@ impl ScanFactory for Scans<'_> {
                             .map_err(|e| SqlError::Execution(e.to_string()))?;
                     }
                     let batch = decoder.finish().map_err(|e| SqlError::Execution(e.to_string()))?;
-                    batches.push(RecordBatch::try_new(
-                        Rc::clone(&spec.schema),
+                    // A scan may read no column (`count(*)`): the batch keeps its rows by their count.
+                    batches.push(with_rows(
+                        &spec.schema,
                         batch.columns().to_vec(),
+                        batch.num_rows(),
                     )?);
                 }
                 scan::count_mismatches(&name.database, &name.collection, decoder.mismatches());

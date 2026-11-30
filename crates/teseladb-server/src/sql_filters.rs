@@ -310,7 +310,6 @@ impl DynamicFilter {
     /// drop the rows it rules out as soon as its scan reads them: it sends its rows as they are read (no partial
     /// half, no limit), and its column is a scan column, by name or through a projection that only names it. `None`
     /// otherwise: the filter applies to what the fragment sends.
-    #[must_use]
     ///
     /// Under a partial half, a filter goes to the scan too where the rows it drops could change nothing of what the
     /// coordinator gives: on a key of the groups of a partial aggregation (a group ruled out is ruled out whole), and

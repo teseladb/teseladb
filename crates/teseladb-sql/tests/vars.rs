@@ -84,16 +84,23 @@ fn show_answers_with_the_name_the_client_asked_for() {
     let mut session = fresh();
     run(&mut session, "SET TIME ZONE '+05:00'").unwrap();
     // The alias of the protocol and the planner's option, as the original's prefix becomes the node's: each is
-    // answered under the name it was asked by, with the value of the one time zone.
-    for asked in ["TimeZone", "timezone", "teseladb.execution.time_zone"] {
-        assert_eq!(shown_name(&mut session, asked), asked, "{asked}");
+    // answered under the name it was asked by, with the value of the one time zone. A name without quotes is folded
+    // to lower case as every identifier is, as the original's planner folds it; a quoted one keeps its case.
+    for (asked, named) in [
+        ("TimeZone", "timezone"),
+        ("\"TimeZone\"", "TimeZone"),
+        ("timezone", "timezone"),
+        ("teseladb.execution.time_zone", "teseladb.execution.time_zone"),
+    ] {
+        assert_eq!(shown_name(&mut session, asked), named, "{asked}");
         assert_eq!(show(&mut session, asked), "+05:00", "{asked}");
     }
     run(&mut session, "SET teseladb.execution.time_zone = 'Europe/Madrid'").unwrap();
     assert_eq!(session.vars().time_zone(), "Europe/Madrid");
     assert_eq!(shown_name(&mut session, "timezone"), "timezone");
     run(&mut session, "SET application_name = 'Metabase'").unwrap();
-    assert_eq!(shown_name(&mut session, "Application_Name"), "Application_Name");
+    assert_eq!(shown_name(&mut session, "Application_Name"), "application_name");
+    assert_eq!(shown_name(&mut session, "\"Application_Name\""), "Application_Name");
 }
 
 #[test]

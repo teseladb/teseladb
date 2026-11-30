@@ -150,6 +150,8 @@ fn formatted(array: &dyn Array, row: usize) -> String {
     let options = FormatOptions::default();
     match ArrayFormatter::try_new(array, &options) {
         Ok(formatter) => formatter.value(row).to_string(),
+        // Refused only for a type the formatter has no text for: such a value of the catalogue is shown empty, as a
+        // listing goes on past it.
         Err(_) => String::new(),
     }
 }

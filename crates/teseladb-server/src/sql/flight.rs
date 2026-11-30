@@ -50,6 +50,7 @@ use super::ports::NO_DATABASE;
 use crate::backend::{NodeHandle, ServerBackend};
 use crate::client_listener::NodeState;
 use crate::http_listener::Caller;
+use crate::log::Level;
 use crate::rest_executor::{
     Credential, NodeExecutor, Surface, authenticate, tenant_switch, touch_later,
 };
@@ -383,8 +384,21 @@ fn serve(link: Link, node: Arc<FlightNode>, settings: Settings) -> Future<()> {
             ctx.deadline.signal();
         }
         ctx.end();
-        let _ = writer.await;
-        let _ = deadline.await;
+        // The connection is over either way; what ended its writer or its deadline task badly is logged.
+        if let Err(e) = writer.await {
+            crate::log::defer_failure(
+                Level::Debug,
+                "The writer of a Flight SQL connection failed",
+                &e,
+            );
+        }
+        if let Err(e) = deadline.await {
+            crate::log::defer_failure(
+                Level::Debug,
+                "The deadline of a Flight SQL connection failed",
+                &e,
+            );
+        }
         for tenant in std::mem::take(&mut *ctx.counted.borrow_mut()) {
             ctx.node.handle.routes.limiter().disconnect(tenant);
         }
@@ -396,8 +410,9 @@ fn serve(link: Link, node: Arc<FlightNode>, settings: Settings) -> Future<()> {
 fn writer(ctx: Rc<Ctx>, mut sink: DataSink) -> Future<()> {
     make_coroutine(async move {
         loop {
-            if !ctx.dirty.get() && !ctx.ended.get() {
-                let _ = ctx.write.as_ref().wait().await;
+            // A wait that fails (its condition broken) would not wait again: the connection ends.
+            if !ctx.dirty.get() && !ctx.ended.get() && ctx.write.as_ref().wait().await.is_err() {
+                ctx.end();
             }
             if ctx.ended.get() {
                 break;
@@ -494,7 +509,10 @@ fn call(ctx: Rc<Ctx>, id: u32, request: Request, cancel: Arc<AtomicBool>) -> Fut
     make_coroutine(async move {
         // The calls of a connection take its prepared statements one at a time.
         while ctx.busy.get() && !ctx.ended.get() {
-            let _ = ctx.free.as_ref().wait().await;
+            // A wait that fails (its condition broken) would not wait again: the connection ends.
+            if ctx.free.as_ref().wait().await.is_err() {
+                ctx.end();
+            }
         }
         if ctx.ended.get() {
             return Ok(());
@@ -506,7 +524,15 @@ fn call(ctx: Rc<Ctx>, id: u32, request: Request, cancel: Arc<AtomicBool>) -> Fut
         ctx.free.signal();
         let answered = match answered {
             Ok(a) => a,
-            Err(_) => Answered::Failed(Status::new(Code::Internal, "the call failed")),
+            // The client is told only that the call failed; why is the node's to keep.
+            Err(e) => {
+                crate::log::defer_failure(
+                    Level::Warn,
+                    "A Flight SQL call failed in its engine thread",
+                    &e,
+                );
+                Answered::Failed(Status::new(Code::Internal, "the call failed"))
+            }
         };
         let extra = match &answered {
             Answered::Shaken { token, .. } => {
@@ -537,11 +563,27 @@ fn call(ctx: Rc<Ctx>, id: u32, request: Request, cancel: Arc<AtomicBool>) -> Fut
                         Ok(Some(Ok(m))) => ctx.message(id, &m),
                         Ok(Some(Err(status))) => break status,
                         Ok(None) => break Status::ok(),
-                        Err(_) => break Status::new(Code::Internal, "the stream failed"),
+                        Err(e) => {
+                            crate::log::defer_failure(
+                                Level::Warn,
+                                "A Flight SQL stream failed in its engine thread",
+                                &e,
+                            );
+                            break Status::new(Code::Internal, "the stream failed");
+                        }
                     }
                 };
-                // The statement's cursor is killed in an engine thread, as its engine drops.
-                let _ = crate::engine_jobs::run(move || drop(slot.borrow_mut().take())).await;
+                // The statement's cursor is killed in an engine thread, as its engine drops; one that could not be
+                // ends at the cursors' idle timeout, and the log says so.
+                if let Err(e) =
+                    crate::engine_jobs::run(move || drop(slot.borrow_mut().take())).await
+                {
+                    crate::log::defer_failure(
+                        Level::Warn,
+                        "The cursor of a Flight SQL stream was not killed",
+                        &e,
+                    );
+                }
                 ctx.finish(id, &status);
             }
         }

@@ -47,6 +47,57 @@ fn one(session: &mut Session, sql: &str) -> Analysed {
 }
 
 #[test]
+fn an_alias_the_outer_select_repeats_takes_the_suffix_of_the_results_repeated_names() {
+    // `contracts/sql-command.md`: two columns with the same name get `_2`, `_3`…; the original refuses this projection.
+    let mut session = session();
+    let names = |session: &mut Session, sql: &str| -> Vec<String> {
+        let statement = one(session, sql);
+        let plan = plan_of(session.run(&statement, &catalog(), &[]).expect(sql));
+        plan.schema().fields().iter().map(|f| f.name().clone()).collect()
+    };
+    assert_eq!(
+        names(&mut session, "SELECT 1 AS n, 2 AS n, 3 AS N, 4 AS m"),
+        ["n", "n_2", "n_3", "m"]
+    );
+    assert_eq!(names(&mut session, r#"SELECT 1 AS "N", 2 AS "N", 3 AS n"#), ["N", "N_2", "n"]);
+    assert_eq!(names(&mut session, "SELECT total AS t, country AS t FROM orders"), ["t", "t_2"]);
+    // A `SELECT *` that only passes the rows on shows the names of its query, as the ports' description reads them.
+    assert_eq!(
+        names(&mut session, "SELECT * FROM (\nSELECT 1 AS n, 2 AS n\n) AS described LIMIT 0"),
+        ["n", "n_2"]
+    );
+    // Inside a subquery read otherwise the names stay as the original requires them.
+    for sql in [
+        "SELECT s.n FROM (SELECT 1 AS n, 2 AS n) AS s",
+        "SELECT * FROM (SELECT 1 AS n, 2 AS n) AS s WHERE true",
+    ] {
+        let inner = one(&mut session, sql);
+        assert!(session.run(&inner, &catalog(), &[]).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn explain_and_a_prepared_statement_show_the_names_the_rows_of_repeated_aliases_take() {
+    let mut session = session();
+    for sql in [
+        "EXPLAIN SELECT 1 AS n, 2 AS n",
+        "EXPLAIN ANALYZE SELECT total AS t, country AS t FROM orders",
+    ] {
+        let statement = one(&mut session, sql);
+        let plan = plan_of(session.run(&statement, &catalog(), &[]).expect(sql));
+        let text = plan.display_indent().to_string();
+        assert!(text.contains("_2"), "{sql}: {text}");
+    }
+    // A prepared statement declares the names its rows come with (the BI port's `Describe`, Flight SQL's schema).
+    let prepared = session
+        .prepare("p", "SELECT total AS t, country AS t FROM orders WHERE total > $1", &catalog())
+        .expect("prepared");
+    let plan = prepared.plan().expect("a planned query");
+    let names: Vec<String> = plan.schema().fields().iter().map(|f| f.name().clone()).collect();
+    assert_eq!(names, ["t", "t_2"]);
+}
+
+#[test]
 fn a_query_becomes_the_plan_the_node_runs_with_the_tables_it_names() {
     let mut session = session();
     let statement = one(&mut session, "SELECT country, total FROM orders WHERE total > 5");

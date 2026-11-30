@@ -191,6 +191,10 @@ pub struct StageSpec {
 
 /// What feeds an input of a keyed stage, as the coordinator opens it.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a cut is built once per statement and most inputs are leaves; boxing the leaf adds an allocation to the common case"
+)]
 pub enum KeyedInput {
     /// The fragments of a leaf.
     Leaf(LeafCut),

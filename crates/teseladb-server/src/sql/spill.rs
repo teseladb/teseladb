@@ -137,8 +137,12 @@ impl Drop for SqlSpill {
         let paths: Vec<PathBuf> = self.files.values().map(|f| temp.root().join(&f.path)).collect();
         drop(self.clear());
         for path in paths {
-            // One that cannot go stays until the node's next start removes it.
-            let _ = std::fs::remove_file(path);
+            // One that cannot go stays until the node's next start removes it; the log says which and why.
+            if let Err(e) = std::fs::remove_file(&path) {
+                let what =
+                    format!("A spill file of a statement was not removed: {}", path.display());
+                crate::log::defer_failure(crate::log::Level::Warn, &what, &e);
+            }
         }
     }
 }
@@ -448,7 +452,16 @@ pub fn execute_in(
 /// Removes the files of the statement still there on `disk`, as [`execute`] does its operations.
 pub fn clear(spill: &mut SqlSpill, disk: &mut dyn Disk) {
     for op in spill.clear() {
-        let _ = disk.execute(op);
+        log_failed_removal(&disk.execute(op));
+    }
+}
+
+/// A removal of a spill file that failed is logged: the file stays until the node's next start removes it, and
+/// nothing else would tell why the temporary store holds it.
+fn log_failed_removal(done: &IoDone) {
+    if let IoDone::Err { op, errno } = done {
+        let what = format!("A spill file of a statement was not removed ({op:?})");
+        crate::log::defer_failure(crate::log::Level::Warn, &what, &format!("{errno:?}"));
     }
 }
 
@@ -492,7 +505,7 @@ pub async fn execute_on_shard(
 /// Removes the files of the statement still there, from the shard's coroutine.
 pub async fn clear_on_shard(spill: &mut SqlSpill, disk: &ShardDisk) {
     for op in spill.clear() {
-        let _ = call(disk, op).await;
+        log_failed_removal(&call(disk, op).await);
     }
 }
 

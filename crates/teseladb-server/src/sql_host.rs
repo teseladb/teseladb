@@ -201,9 +201,14 @@ fn open(from: NodeId, frame: SqlFrame) {
                 }
             });
             run_in_background(ran.then_wrapped(move |done: Future<()>| {
-                if done.get().is_err() {
+                if let Err(e) = done.get() {
                     // Its engine thread could not be made: the coordinator hears it, as a failure another attempt
-                    // may not meet, instead of waiting for a fragment that never runs.
+                    // may not meet, instead of waiting for a fragment that never runs; this node's log says why.
+                    crate::log::defer_failure(
+                        crate::log::Level::Warn,
+                        "A fragment of a SQL statement could not start",
+                        &e,
+                    );
                     let error = unstarted();
                     sql_exchange::send(me, from, end_frame(statement, number, &error));
                 }
@@ -375,7 +380,7 @@ fn coded(code: i32, name: &'static str, message: impl Into<String>) -> SqlError 
     }))
 }
 
-fn from_command(error: CommandError) -> SqlError {
+pub(crate) fn from_command(error: CommandError) -> SqlError {
     coded(error.code.code, error.code.name, error.errmsg)
 }
 
@@ -411,6 +416,21 @@ pub fn pieces_read() -> (u64, u64, u64) {
         PIECES_HERE.load(Ordering::Relaxed),
         PIECES_ON_REACTORS.load(Ordering::Relaxed),
         PIECES_ON_FOLD_THREADS.load(Ordering::Relaxed),
+    )
+}
+
+/// Pieces read away from their fragment (FR-045) on this node's replicas, for a statement whose read preference reads
+/// replicas (T074b), and on the leaders, since the process started.
+static PIECES_AWAY_ON_REPLICAS: AtomicU64 = AtomicU64::new(0);
+static PIECES_AWAY_ON_LEADERS: AtomicU64 = AtomicU64::new(0);
+
+/// The pieces this node read away from their fragment, on a reactor or a fold thread, since it started (FR-045): from
+/// its replicas, as a statement whose read preference reads replicas asks (T074b), and from the leaders
+/// (`serverStatus.sql.piecesAway`).
+pub fn pieces_away_by_source() -> (u64, u64) {
+    (
+        PIECES_AWAY_ON_REPLICAS.load(Ordering::Relaxed),
+        PIECES_AWAY_ON_LEADERS.load(Ordering::Relaxed),
     )
 }
 
@@ -489,10 +509,13 @@ fn plan_away(
 ) -> Result<(FragmentSpec, Node, SchemaRef, StatementEnv)> {
     let spec = FragmentSpec::decode(&piece.spec)?;
     let (functions, config, env) = statement_tools(&spec, rows)?;
-    backend.set_read_mark(read_mark_at(piece.mark));
-    // A range whose view applied the mark serves the piece on this thread; what it does not serve goes to the range's
-    // core through the node's scan (FR-023, FR-045).
-    backend.set_view_reads_at_mark(true);
+    // As where its fragment runs: at its mark, from the view that applied it, or from this node's replica for a
+    // statement whose read preference reads replicas (FR-023, FR-045, T074b).
+    let read = PieceRead::of(piece.mark, &spec.statement);
+    read.apply(&mut backend);
+    let source =
+        if read.replica.is_some() { &PIECES_AWAY_ON_REPLICAS } else { &PIECES_AWAY_ON_LEADERS };
+    source.fetch_add(1, Ordering::Relaxed);
     if let Some((root, schema)) =
         statistics_piece(&mut backend, &spec, &piece.span, piece.mark, (&functions, &config))
     {
@@ -519,7 +542,14 @@ fn piece_reader(
 ) -> Result<Box<dyn Operator>> {
     let schema = read_schema(spec)?;
     let table = table_of(spec);
+    // A range whose collection released windows: its local side, then the files the read takes (025 FR-064).
+    let archive = crate::sql_released::archive_plan(&mut backend, spec, span)?;
+    let statistics = archive_statistics_of(spec, &schema, backend.sql_read_mark().is_some());
     if schema.fields().is_empty() {
+        if let Some(plan) = archive {
+            let local = Box::new(plan.local_count(backend, Rc::clone(&schema), span, rows));
+            return Ok(plan.union(local, &schema, None, statistics));
+        }
         let (next, end) = (Some(span.start.clone()), span.end.clone());
         return Ok(Box::new(RangeReader { backend, schema, next, end, rows, table }));
     }
@@ -551,7 +581,12 @@ fn piece_reader(
         pipeline: None,
         unpack: None,
     };
-    let reader: Rc<RefCell<dyn TableRead>> = Rc::new(RefCell::new(BackendRead(backend)));
+    // The files are pruned by the same filter (025 FR-067); the rows it lets through are filtered again below.
+    let archive_prefilter = request.prefilter.clone();
+    let reader: Rc<RefCell<dyn TableRead>> = match &archive {
+        Some(plan) => Rc::new(RefCell::new(plan.local_read(backend))),
+        None => Rc::new(RefCell::new(BackendRead(backend))),
+    };
     let projection: Vec<usize> = (0..schema.fields().len()).collect();
     let spans = vec![(span.start.clone(), span.end.clone())];
     let open = |request: &ScanRequest, fields| {
@@ -575,8 +610,33 @@ fn piece_reader(
         }
         Err(error) => return Err(from_command(error)),
     };
-    let scan = scan.of_table(&table.0, &table.1);
+    let scan: Box<dyn Operator> = Box::new(scan.of_table(&table.0, &table.1));
+    let scan = match archive {
+        Some(plan) => plan.union(scan, &schema, archive_prefilter, statistics),
+        None => scan,
+    };
     Ok(Box::new(EarlyFiltered { scan, filters: early }))
+}
+
+/// What the row groups of the released files a fragment of `spec` reads may give from their statistics (025 T240):
+/// for a fragment its coordinator lets answer so ([`teseladb_sqlexec::statistics::archive_statistics`]), at a mark,
+/// on the leaders; the columns of `schema`, the columns it reads, are those of its `min` and `max`, or none for a
+/// count. `None`: every row group the read takes is read.
+fn archive_statistics_of(
+    spec: &FragmentSpec,
+    schema: &SchemaRef,
+    at_mark: bool,
+) -> Option<teseladb_sql::archive::ArchiveStatistics> {
+    if !at_mark || spec.statement.replica.is_some() {
+        return None;
+    }
+    let shape = teseladb_sqlexec::statistics::archive_statistics(spec)?;
+    let columns = shape.columns();
+    let fits = schema.fields().iter().all(|field| columns.contains(field.name()));
+    fits.then(|| teseladb_sql::archive::ArchiveStatistics {
+        columns,
+        ..teseladb_sql::archive::ArchiveStatistics::default()
+    })
 }
 
 /// Whether column blocks can give every column of `schema`, the columns a fragment reads, as a statement's scan asks
@@ -593,7 +653,8 @@ fn columns_serve(schema: &teseladb_columns::datatypes::Schema) -> bool {
 /// The scan of a piece with the dynamic filters on its columns applied to each batch it reads (025 FR-052).
 #[derive(Debug)]
 struct EarlyFiltered {
-    scan: TableScan,
+    /// The range's scan, and with released windows the scan of their files after it (`crate::sql_released`).
+    scan: Box<dyn Operator>,
     filters: Vec<DynamicFilter>,
 }
 
@@ -940,11 +1001,7 @@ impl FragmentHost for NodeHost {
         }
         let mut backend = self.backend.fresh();
         // The mark the fragment reads at (`sql_fragments::read_mark`), not the frame's: the seam of T083 may move it.
-        backend.set_read_mark(read_mark_at(mark));
-        // A range whose view applied the mark serves the piece on this thread (025 FR-023).
-        backend.set_view_reads_at_mark(true);
-        // A statement with a read preference that reads replicas reads this node's replica (T074b).
-        backend.set_replica_reads_at_mark(spec.statement.replica);
+        PieceRead::of(mark, &spec.statement).apply(&mut backend);
         // The dynamic filters the fragment has now: one that came while an earlier piece was read tightens this one
         // (025 FR-052).
         let reader = piece_reader(backend, spec, piece, filters, self.batch_rows(spec))?;
@@ -973,6 +1030,34 @@ fn read_mark_at(mark: Hlc) -> Option<teseladb_txn::causal::ReadMark> {
         learned: false,
         uncertain_to: None,
     })
+}
+
+/// How a piece of a fragment is read, wherever it is read: where its fragment runs ([`NodeHost::piece_plan`]) or away
+/// from it, on a reactor or a fold thread ([`plan_away`]). Both read it the same way, so a piece that leaves its
+/// fragment's core reads what it would have read there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PieceRead {
+    /// The statement's mark, exactly, without a window of uncertainty (FR-023); none when no mark was given.
+    mark: Option<teseladb_txn::causal::ReadMark>,
+    /// Whether a range whose view applied the mark serves the piece on the thread that reads it (025 FR-023, FR-045).
+    view: bool,
+    /// Of a statement whose read preference reads replicas (T074b): this node's replica, and whether the range's
+    /// leader may serve the mark when the replica cannot (never under `secondary`). `None`: the leaders.
+    replica: Option<bool>,
+}
+
+impl PieceRead {
+    /// How a piece of a fragment of `statement` is read at `mark`.
+    fn of(mark: Hlc, statement: &teseladb_sqlexec::fragment::StatementSpec) -> PieceRead {
+        PieceRead { mark: read_mark_at(mark), view: true, replica: statement.replica }
+    }
+
+    /// Sets `backend` to read so.
+    fn apply(self, backend: &mut ServerBackend) {
+        backend.set_read_mark(self.mark);
+        backend.set_view_reads_at_mark(self.view);
+        backend.set_replica_reads_at_mark(self.replica);
+    }
 }
 
 /// Reads the documents of one piece of a range through the node's scan, a batch of the statement's rows a step.
@@ -1060,5 +1145,37 @@ impl Operator for RangeReader {
 
     fn name(&self) -> &'static str {
         "RangeScan"
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use teseladb_sqlexec::fragment::StatementSpec;
+
+    use super::*;
+
+    #[test]
+    fn a_piece_read_away_from_its_fragment_reads_the_replica_its_statement_reads() {
+        let mark = Hlc { physical: 1_700_000_000_000, logical: 3 };
+        let exact =
+            Some(teseladb_txn::causal::ReadMark { at: mark, learned: false, uncertain_to: None });
+        // `secondary`: this node's replica, never the leader; `secondaryPreferred`: the leader when it cannot.
+        for replica in [Some(false), Some(true)] {
+            let statement = StatementSpec { replica, ..StatementSpec::default() };
+            assert_eq!(
+                PieceRead::of(mark, &statement),
+                PieceRead { mark: exact, view: true, replica },
+                "{replica:?}"
+            );
+        }
+        // On the leaders, from the views that applied the mark.
+        let read = PieceRead::of(mark, &StatementSpec::default());
+        assert_eq!(read, PieceRead { mark: exact, view: true, replica: None });
+        // Without a mark, each range is read as of its latest write.
+        assert_eq!(
+            PieceRead::of(Hlc { physical: 0, logical: 0 }, &StatementSpec::default()).mark,
+            None
+        );
     }
 }

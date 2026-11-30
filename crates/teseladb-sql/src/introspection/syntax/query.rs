@@ -3,13 +3,17 @@
 
 use super::*;
 
-/// Whether `factor` is a table of the catalogue that never has rows. Only under `pg_catalog`, as psql writes them:
-/// written alone, the name is first the session's database's own collection (a user's `pg_policy` has rows), and
-/// the catalogue's only when there is none ([`crate::catalog::StatementCatalog`]), which the text does not tell.
-fn is_empty_table(factor: &TableFactor) -> bool {
+/// Whether `factor` is a table of the catalogue that never has rows: under `pg_catalog`, as psql writes them, or
+/// written alone (as the .NET driver writes `pg_range`) when the session's database has no collection of that name,
+/// which is what the name is first ([`crate::catalog::StatementCatalog`]; a user's `pg_policy` has rows): such a
+/// statement is normalized again over the collection ([`shadowable_tables`], [`normalize_over`]).
+fn is_empty_table(factor: &TableFactor, reads: &CatalogueReads) -> bool {
     match factor {
-        TableFactor::Table { name, args: None, .. } if name.0.len() == 2 => {
-            names_catalogue_table(name).is_some_and(|table| ALWAYS_EMPTY.contains(&table.as_str()))
+        TableFactor::Table { name, args: None, .. } => {
+            names_catalogue_table(name).is_some_and(|table| {
+                ALWAYS_EMPTY.contains(&table.as_str())
+                    && (name.0.len() == 2 || !reads.shadows(&table))
+            })
         }
         _ => false,
     }
@@ -17,7 +21,7 @@ fn is_empty_table(factor: &TableFactor) -> bool {
 
 /// Whether the `FROM` of `select` has no rows: one of its tables, joined by an inner join or a comma, never has rows,
 /// and no right or full join of the same item brings rows of another table without it.
-fn from_is_empty(from: &[TableWithJoins]) -> bool {
+fn from_is_empty(from: &[TableWithJoins], reads: &CatalogueReads) -> bool {
     from.iter().any(|item| {
         let keeps_other_rows = item.joins.iter().any(|join| {
             matches!(
@@ -31,20 +35,20 @@ fn from_is_empty(from: &[TableWithJoins]) -> bool {
             )
         });
         !keeps_other_rows
-            && (is_empty_table(&item.relation)
+            && (is_empty_table(&item.relation, reads)
                 || item.joins.iter().any(|join| {
                     matches!(
                         join.join_operator,
                         JoinOperator::Join(_) | JoinOperator::Inner(_) | JoinOperator::CrossJoin(_)
-                    ) && is_empty_table(&join.relation)
+                    ) && is_empty_table(&join.relation, reads)
                 }))
     })
 }
 
 /// Whether `select` gives no rows because its `FROM` has none: without grouping, `HAVING` or an aggregate in its
 /// columns, which over no rows still give one row (`SELECT count(*) FROM empty` is `0`, not nothing).
-fn has_no_rows(select: &Select) -> bool {
-    from_is_empty(&select.from)
+fn has_no_rows(select: &Select, reads: &CatalogueReads) -> bool {
+    from_is_empty(&select.from, reads)
         && select.having.is_none()
         && matches!(&select.group_by,
             GroupByExpr::Expressions(exprs, modifiers) if exprs.is_empty() && modifiers.is_empty())
@@ -92,9 +96,9 @@ fn aggregates(expr: &Expr) -> bool {
 }
 
 /// Whether `query` is a single `SELECT` that gives no rows because its `FROM` has none.
-pub(super) fn reads_an_empty_table(query: &Query) -> bool {
+pub(super) fn reads_an_empty_table(query: &Query, reads: &CatalogueReads) -> bool {
     match query.body.as_ref() {
-        SetExpr::Select(select) => has_no_rows(select),
+        SetExpr::Select(select) => has_no_rows(select, reads),
         _ => false,
     }
 }
@@ -197,8 +201,8 @@ fn is_function_table(factor: &TableFactor) -> bool {
 }
 
 /// The rewrites of the `SELECT`s of `query`'s body (each branch of a set operation), then of its `ORDER BY`.
-pub(super) fn rewrite_query(query: &mut Query) {
-    rewrite_body(&mut query.body);
+pub(super) fn rewrite_query(query: &mut Query, reads: &CatalogueReads) {
+    rewrite_body(&mut query.body, reads);
     if let Some(sorted) = sorted_by_subquery(query) {
         *query = sorted;
     }
@@ -266,13 +270,13 @@ fn sorted_by_subquery(query: &Query) -> Option<Query> {
     }
 }
 
-fn rewrite_body(body: &mut SetExpr) {
+fn rewrite_body(body: &mut SetExpr, reads: &CatalogueReads) {
     match body {
-        SetExpr::Select(select) => rewrite_select(select),
-        SetExpr::Query(query) => rewrite_query(query),
+        SetExpr::Select(select) => rewrite_select(select, reads),
+        SetExpr::Query(query) => rewrite_query(query, reads),
         SetExpr::SetOperation { left, right, .. } => {
-            rewrite_body(left);
-            rewrite_body(right);
+            rewrite_body(left, reads);
+            rewrite_body(right, reads);
         }
         _ => {}
     }
@@ -280,8 +284,8 @@ fn rewrite_body(body: &mut SetExpr) {
 
 /// A `SELECT` with its functions in `FROM` as derived tables and, when its `FROM` has no rows, its subqueries as
 /// NULL.
-fn rewrite_select(select: &mut Select) {
-    if has_no_rows(select) {
+fn rewrite_select(select: &mut Select, reads: &CatalogueReads) {
+    if has_no_rows(select, reads) {
         for item in &mut select.projection {
             let expr = match item {
                 SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => expr,

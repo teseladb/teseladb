@@ -165,6 +165,9 @@ fn plain_keyed_cut(
     })
 }
 
+/// A projection of a stage's chain: its expressions with their names, and the names of its columns.
+type PostProjection<'a> = (&'a [(Rc<dyn PhysicalExpr>, String)], &'a [String]);
+
 /// A step of a keyed stage's chain over the rows of `input`, whose columns travel as `names`: the filter `filter`,
 /// the projection `project` with the names of its columns, the reduction `partial`; `None` when a step cannot carry
 /// them (a type that cannot travel by its name, an expression a fragment cannot name, a projection without columns).
@@ -172,7 +175,7 @@ pub(super) fn post_step(
     input: &Schema,
     names: &[String],
     filter: Option<&Rc<dyn PhysicalExpr>>,
-    project: Option<(&[(Rc<dyn PhysicalExpr>, String)], &[String])>,
+    project: Option<PostProjection<'_>>,
     partial: Option<PartialSpec>,
     batch_rows: u32,
 ) -> Option<FragmentSpec> {

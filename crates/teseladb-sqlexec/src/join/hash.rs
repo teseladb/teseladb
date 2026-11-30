@@ -104,6 +104,8 @@ pub struct HashJoin {
     /// The rows of the build side, and whether one of them has a null key.
     build_rows: u64,
     build_has_null: bool,
+    /// The build rows so far whose key matches nothing, dealt in turn among the partitions.
+    unmatchable: usize,
     /// A probe batch whose walk stopped inside the chain of a row, the partition it probes (all, when `None`) and
     /// where it resumes.
     resume: Option<(RecordBatch, Option<usize>, Resume)>,
@@ -175,6 +177,7 @@ impl HashJoin {
             null_aware: false,
             build_rows: 0,
             build_has_null: false,
+            unmatchable: 0,
             resume: None,
             bounds: None,
             kind,

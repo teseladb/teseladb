@@ -124,6 +124,7 @@ pub fn acquire(limit: usize, deadline: Option<Instant>) -> Result<Permit> {
     post_to_queue(move || {
         let now = QUEUE.with(|q| q.borrow_mut().arrive(ticket, limit));
         if now {
+            // A send fails only when the statement gave up waiting: its `leave` gives the place back.
             let _ = tx.send(());
         } else {
             WAKE.with(|w| w.borrow_mut().insert(ticket, tx));
@@ -162,6 +163,7 @@ pub fn acquire(limit: usize, deadline: Option<Instant>) -> Result<Permit> {
 pub fn state() -> std::io::Result<(usize, usize)> {
     let (tx, rx) = answer::channel::<(usize, usize)>();
     post_to_queue(move || {
+        // A send fails only when the caller is gone: nobody reads the state any more.
         let _ = tx.send(QUEUE.with(|q| (q.borrow().running(), q.borrow().waiting())));
     });
     rx.recv().map_err(|_| std::io::Error::other("the engine stopped"))
@@ -173,6 +175,7 @@ fn wake(tickets: &[u64]) {
         let mut w = w.borrow_mut();
         for t in tickets {
             if let Some(tx) = w.remove(t) {
+                // A send fails only when the statement gave up waiting: its `leave` gives the place back.
                 let _ = tx.send(());
             }
         }

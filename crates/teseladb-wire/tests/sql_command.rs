@@ -17,6 +17,36 @@ fn ok(m: &mut Mem, cmd: &str) -> Document {
     r
 }
 
+/// What the node's dispatcher answers `cmd` on database `db`: its generic arguments and the checks it makes before the
+/// command (a `linearizable` read on a secondary, lane R8), then the command.
+fn dispatched(m: &mut Mem, db: &str, cmd: Document) -> Document {
+    use teseladb_wire::connection::{Connection, Request};
+    use teseladb_wire::dispatch::{Action, ClusterTime, NodeInfo, Topology, dispatch_with};
+    let info = NodeInfo {
+        topology: Topology { process_id: [1; 12], counter: 0 },
+        cluster_time: ClusterTime { time: 1, increment: 1 },
+        now_ms: 0,
+        keys: None,
+        replica_set: None,
+    };
+    let bytes = teseladb_wire::msg::OpMsg::encode(
+        1,
+        0,
+        0,
+        &cmd.with("$db", db).to_bytes().expect("the command's bytes"),
+    );
+    let mut conn = Connection::new(9);
+    conn.receive(&bytes);
+    let req: Request = conn.next_request().expect("a request").expect("a whole request");
+    let shared = std::mem::take(&mut m.shared);
+    let r = dispatch_with(&mut conn, &req, &info, Some((&mut *m, &shared)));
+    m.shared = shared;
+    match r {
+        Action::Reply(d) => d,
+        other => panic!("{other:?}"),
+    }
+}
+
 fn code(m: &mut Mem, cmd: Document) -> i32 {
     let r = m.run("shop", cmd.clone());
     match r.get("code") {
@@ -409,7 +439,8 @@ fn the_sql_command_refuses_autocommit_false_with_263_on_its_own() {
 #[test]
 fn a_linearizable_find_on_a_secondary_is_refused_and_the_sql_command_reads_the_leaders() {
     let mut m = with_orders();
-    let r = m.run(
+    let r = dispatched(
+        &mut m,
         "shop",
         json(
             r#"{"find":"orders","readConcern":{"level":"linearizable"},
@@ -427,11 +458,16 @@ fn a_linearizable_find_on_a_secondary_is_refused_and_the_sql_command_reads_the_l
         &mut m,
         r#"{"find":"orders","readConcern":{"level":"linearizable"},"$readPreference":{"mode":"primary"}}"#,
     );
-    ok(
+    // The `sql` command takes `linearizable` (its generic arguments' check too) and reads the leaders.
+    let r = dispatched(
         &mut m,
-        r#"{"sql":"SELECT count(*) AS n FROM orders","readConcern":{"level":"linearizable"},
-            "$readPreference":{"mode":"secondary"}}"#,
+        "shop",
+        json(
+            r#"{"sql":"SELECT count(*) AS n FROM orders","readConcern":{"level":"linearizable"},
+                "$readPreference":{"mode":"secondary"}}"#,
+        ),
     );
+    assert_eq!(field(&r, "ok"), &Value::Double(1.0), "{r:?}");
 }
 
 /// FR-023 (lane R8): the measurements of a time series, which the command reads before the statement runs, are read

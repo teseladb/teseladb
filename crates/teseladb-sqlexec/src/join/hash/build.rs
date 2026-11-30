@@ -21,7 +21,18 @@ impl HashJoin {
         self.build_has_null |= valid.iter().any(|valid| !valid);
         let mut by_part: Vec<Vec<u32>> = vec![Vec::new(); FANOUT];
         for (row, hash) in hashes.iter().enumerate() {
-            by_part[Self::partition(*hash)].push(row as u32);
+            // A row whose key matches nothing is never looked up, so any partition holds it: the rows are dealt in
+            // turn instead of by their hash, which is the same for every null key and would put them all in one
+            // partition, too large to join when it comes back from the spill (FR-034). The turn follows the rows'
+            // order, so the spill points do not depend on the budget.
+            let index = if valid[row] {
+                Self::partition(*hash)
+            } else {
+                let index = self.unmatchable % FANOUT;
+                self.unmatchable += 1;
+                index
+            };
+            by_part[index].push(row as u32);
         }
         for (index, rows) in by_part.into_iter().enumerate() {
             if rows.is_empty() {

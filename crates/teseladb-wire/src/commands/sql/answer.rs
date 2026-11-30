@@ -105,8 +105,9 @@ pub fn arrow_documents(batch: &Batch, schema: &SchemaRef) -> Result<Vec<Document
     if batch.num_rows() == 0 {
         return Ok(Vec::new());
     }
+    // A result without columns keeps its rows by their count.
     let batch =
-        RecordBatch::try_new(Rc::clone(schema), batch.columns().to_vec()).map_err(arrow_error)?;
+        with_rows(schema, batch.columns().to_vec(), batch.num_rows()).map_err(arrow_error)?;
     let mut out = Vec::new();
     arrow_halves(&batch, &mut out)?;
     Ok(out)
@@ -195,7 +196,7 @@ fn compacted(batch: &RecordBatch, offset: usize, len: usize) -> Result<RecordBat
         copy.try_extend(0, offset, offset + len).map_err(arrow_error)?;
         columns.push(teseladb_columns::array::make_array(copy.freeze()));
     }
-    RecordBatch::try_new(batch.schema(), columns).map_err(arrow_error)
+    with_rows(&batch.schema(), columns, len).map_err(arrow_error)
 }
 
 /// The BSON value of row `row` of `array` (`contracts/sql-command.md`, types of the result).
