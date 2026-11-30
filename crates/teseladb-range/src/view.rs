@@ -1241,6 +1241,10 @@ impl RangeView {
     ///   after the release and still counted), `at` at or above the GC threshold, and the view still stands at `now`.
     ///
     /// `None` otherwise: the caller scans.
+    #[expect(
+        clippy::type_complexity,
+        reason = "the fragment's span and the collection's document span, read together"
+    )]
     pub fn count_at(
         &self,
         coll: Coll,

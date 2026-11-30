@@ -49,7 +49,7 @@ fn counts_rows(aggregate: &AggregateSpec) -> bool {
 /// collection without an archive the fragment adds.
 #[must_use]
 pub fn counts_only(spec: &FragmentSpec) -> bool {
-    let Some(PartialSpec::Aggregate { group_by, aggregates }) = &spec.partial else {
+    let Some(PartialSpec::Aggregate { group_by, aggregates, .. }) = &spec.partial else {
         return false;
     };
     group_by.is_empty()

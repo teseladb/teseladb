@@ -414,7 +414,7 @@ mod tests {
         // Exact counts of an earlier binary say nothing of the intents: estimated.
         let bytes = c.encode();
         let before = Counts::decode(&bytes[..bytes.len() - 8]).expect("reads");
-        assert_eq!((before.docs, before.sizes), (c.docs.clone(), c.sizes.clone()));
+        assert_eq!((&before.docs, &before.sizes), (&c.docs, &c.sizes));
         assert!(!before.exact());
         // More resolved than were put: the exact counts were wrong, a recount sets them again.
         c.change_intents(-1, 9);
