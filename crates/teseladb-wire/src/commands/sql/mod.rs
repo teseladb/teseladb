@@ -244,6 +244,13 @@ pub fn sql<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Comman
     if !params.enabled {
         return Err(CommandError::new(COMMAND_NOT_FOUND, format!("no such command: '{SQL}'")));
     }
+    // A node of the version before would get frames it does not read (FR-056, SC-017).
+    if !ctx.backend.sql_frames() {
+        return Err(CommandError::new(
+            COMMAND_NOT_SUPPORTED,
+            "the sql command runs once every node of the cluster runs a version with the SQL",
+        ));
+    }
     let Value::String(text) = ctx.first() else {
         return Err(CommandError::new(
             TYPE_MISMATCH,
@@ -359,12 +366,13 @@ fn table_of_statement<B: Backend + ?Sized>(
                 Ok(true)
             },
         )?;
-        let sample =
+        let sample: Vec<Vec<u8>> =
             if kept { Vec::new() } else { documents.iter().take(sample).cloned().collect() };
+        let schema = if kept { schema } else { record_schema(ctx, &entry, schema, &sample)? };
         return Ok(SqlTable { name, schema, sample, data: TableData::Documents(documents) });
     }
     let (start, end) = super::query::documents_of(&entry);
-    let sample = match kept {
+    let sample: Vec<Vec<u8>> = match kept {
         true => Vec::new(),
         false => ctx
             .backend
@@ -373,6 +381,7 @@ fn table_of_statement<B: Backend + ?Sized>(
             .map(|(_, stored)| teseladb_keys::stored::strip(stored))
             .collect(),
     };
+    let schema = if kept { schema } else { record_schema(ctx, &entry, schema, &sample)? };
     let spans =
         super::partition_spans(ctx.backend, &start, &end).unwrap_or_else(|| vec![(start, end)]);
     if let Some(snapshot) = snapshot {
@@ -380,6 +389,46 @@ fn table_of_statement<B: Backend + ?Sized>(
     }
     let fields = ctx.backend.field_numbers(entry.id);
     Ok(SqlTable { name, schema, sample, data: TableData::Spans { spans, fields } })
+}
+
+/// The schema of a collection that has no record (FR-019): that of its validator's `$jsonSchema`, or a sample of its
+/// documents, proposed once as its record with a request every node makes the same; then the record the catalogue
+/// applied, which may be another statement's. A backend that keeps none gives the one computed here.
+fn record_schema<B: Backend + ?Sized>(
+    ctx: &mut Ctx<'_, B>,
+    entry: &teseladb_meta::catalog::CollectionEntry,
+    found: Option<SqlSchemaEntry>,
+    sample: &[Vec<u8>],
+) -> Result<Option<SqlSchemaEntry>, CommandError> {
+    let bad = |e: teseladb_sql::schema::SchemaError| CommandError::new(BAD_VALUE, e.to_string());
+    let computed = match teseladb_sql::catalog::validator_schema(&entry.options).map_err(bad)? {
+        Some(schema) => schema,
+        None => {
+            let docs = sample
+                .iter()
+                .map(|bytes| Document::from_stored(bytes.clone()))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| {
+                    CommandError::new(BAD_VALUE, format!("a stored document is not BSON: {e:?}"))
+                })?;
+            let sampled_at = Some(ctx.backend.wall_ms());
+            teseladb_sql::schema::SqlSchema { sampled_at, ..sample_schema(&docs) }
+        }
+    };
+    let record = teseladb_sql::catalog::record_of(&computed).map_err(bad)?;
+    let expected_version = found.as_ref().map_or(0, |e| e.version);
+    let request = schema_request(entry.id, expected_version);
+    ctx.backend.propose_sql_schema(entry.id, expected_version, record.clone(), request)?;
+    let applied = ctx.backend.sql_schema(entry.id).filter(|e| e.schema.is_some());
+    Ok(applied.or(Some(SqlSchemaEntry { version: expected_version + 1, schema: Some(record) })))
+}
+
+/// The request of the proposal of a schema record for collection `collection` at `expected_version`
+/// ([`teseladb_sql::catalog::proposal_id`]): the first eight bytes of its digest, the same on every node.
+pub fn schema_request(collection: u32, expected_version: u64) -> u64 {
+    let id = teseladb_sql::catalog::proposal_id(&collection.to_string(), expected_version);
+    let digest = id.rsplit('-').next().unwrap_or_default();
+    u64::from_str_radix(digest, 16).unwrap_or_default()
 }
 
 /// The cursor of `answer`, with its first batch and its columns.

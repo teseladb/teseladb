@@ -195,6 +195,39 @@ fn the_text_of_a_statement_is_parsed_once() {
 }
 
 #[test]
+fn a_statement_over_a_collection_without_schema_records_the_sampled_one_once() {
+    let mut m = with_orders();
+    let ns = teseladb_meta::catalog::Namespace { db: "shop".into(), coll: "orders".into() };
+    let id = m.catalog.get(&ns).expect("orders").id;
+    assert!(m.catalog.sql_schema(id).is_none());
+    ok(&mut m, r#"{"sql":"SELECT n FROM orders"}"#);
+    let entry = m.catalog.sql_schema(id).cloned().expect("a schema record");
+    let record = entry.schema.clone().expect("a schema");
+    assert_eq!(record.source, teseladb_meta::sql_schema::SqlSchemaSource::Sampled);
+    assert!(record.sampled_at.is_some());
+    // The next statement reads it as it is: no second proposal.
+    ok(&mut m, r#"{"sql":"SELECT country FROM orders"}"#);
+    assert_eq!(m.catalog.sql_schema(id), Some(&entry));
+}
+
+#[test]
+fn the_proposal_of_a_schema_has_the_same_request_on_every_node() {
+    use teseladb_wire::commands::sql::schema_request;
+    assert_eq!(schema_request(7, 0), schema_request(7, 0));
+    assert_ne!(schema_request(7, 0), schema_request(7, 1));
+    assert_ne!(schema_request(7, 0), schema_request(8, 0));
+}
+
+#[test]
+fn a_statement_answers_115_while_a_node_lacks_the_sql_frames() {
+    let mut m = with_orders();
+    m.old_sql_node = true;
+    assert_eq!(code(&mut m, sql("SELECT n FROM orders")), 115);
+    m.old_sql_node = false;
+    ok(&mut m, r#"{"sql":"SELECT n FROM orders"}"#);
+}
+
+#[test]
 fn set_answers_an_empty_cursor_and_show_reads_the_variable() {
     let mut m = with_orders();
     let r = ok(&mut m, r#"{"sql":"SET TIME ZONE 'Europe/Madrid'"}"#);

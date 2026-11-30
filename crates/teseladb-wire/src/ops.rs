@@ -1168,6 +1168,20 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         self.inner.sql_reader()
     }
 
+    fn sql_frames(&mut self) -> bool {
+        self.inner.sql_frames()
+    }
+
+    fn propose_sql_schema(
+        &mut self,
+        collection: u32,
+        expected_version: u64,
+        schema: teseladb_meta::sql_schema::SqlSchemaRecord,
+        request: u64,
+    ) -> Result<(), CommandError> {
+        self.inner.propose_sql_schema(collection, expected_version, schema, request)
+    }
+
     fn scan_columns(
         &mut self,
         span: (&[u8], &[u8]),
