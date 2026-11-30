@@ -237,6 +237,10 @@ pub const SQL_WIRE_INTERVAL_STYLE: &str = "postgres";
 /// no default database (`contracts/bi-wire.md`).
 pub const SQL_WIRE_DEFAULT_DATABASE: &str = "postgres";
 
+/// The ALPN protocol of the BI port (025 contracts/bi-wire.md): the clients that start TLS at once, without asking
+/// for it first (direct TLS), offer it, and the port takes only them.
+pub const SQL_WIRE_ALPN: &str = "postgresql";
+
 /// The SQL function that casts a value to the column type its second argument names (`'Int64'`), as statements and
 /// the test files of the SQL write it (025 FR-005). Its function in the code is `cast_by_type_name`.
 pub const SQL_FN_CAST_BY_TYPE_NAME: &str = "arrow_cast";
@@ -315,6 +319,7 @@ pub const ALL: &[(&str, &str)] = &[
     ("SQL_WIRE_PROTOCOL", SQL_WIRE_PROTOCOL),
     ("SQL_WIRE_INTERVAL_STYLE", SQL_WIRE_INTERVAL_STYLE),
     ("SQL_WIRE_DEFAULT_DATABASE", SQL_WIRE_DEFAULT_DATABASE),
+    ("SQL_WIRE_ALPN", SQL_WIRE_ALPN),
     ("SQL_FN_CAST_BY_TYPE_NAME", SQL_FN_CAST_BY_TYPE_NAME),
 ];
 

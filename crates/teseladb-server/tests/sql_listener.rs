@@ -154,6 +154,20 @@ impl Bi {
         Ok(Bi { io: Box::new(t), buf: Vec::new(), binding: Some(binding) })
     }
 
+    /// Connects to `at` with TLS at once, without `SSLRequest` (direct TLS), offering the protocol's ALPN or none.
+    fn connect_direct(at: SocketAddr, pki: &Pki, alpn: bool) -> Result<Bi, String> {
+        let s = TcpStream::connect(at).map_err(|e| e.to_string())?;
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let mut cc = teseladb_tls::ClientConfig::new(Trust::anchors(vec![pki.ca.clone()]));
+        if alpn {
+            cc.alpn = vec![teseladb_names::SQL_WIRE_ALPN.as_bytes().to_vec()];
+        }
+        let t = TlsStream::client(s, Arc::new(cc), "localhost")?;
+        let leaf = pki.server.chain[0].der();
+        let binding = teseladb_crypto::HashAlgorithm::Sha256.hash(leaf).as_ref().to_vec();
+        Ok(Bi { io: Box::new(t), buf: Vec::new(), binding: Some(binding) })
+    }
+
     fn send(&mut self, messages: &[Frontend]) {
         let mut out = Vec::new();
         for m in messages {
@@ -535,6 +549,29 @@ fn key_of(answer: &[Backend]) -> (i32, i32) {
             _ => None,
         })
         .expect("the key of the connection")
+}
+
+/// A client that opens TLS at once (direct TLS) with the protocol's ALPN signs in, bound to the certificate, with
+/// `requireTLS`; one without the ALPN is not served.
+#[test]
+fn direct_tls_with_the_protocols_alpn_signs_in() {
+    let pki = pki();
+    let node = node(&pki, TlsMode::RequireTls, 1_000);
+    let at = node.sql_addrs()[0];
+    let mut bi = Bi::connect_direct(at, &pki, true).unwrap();
+    let answer = bi.login(USER, PASSWORD);
+    assert!(signed_in(&answer), "{answer:?}");
+    assert!(
+        matches!(&answer[0], Backend::AuthenticationSasl(m) if m.iter().any(|m| m == "SCRAM-SHA-256-PLUS")),
+        "the start inside TLS is offered the bound mechanism: {answer:?}"
+    );
+    assert_eq!(rows(&bi.query("SELECT 1 AS a")), vec![vec![Some("1".to_owned())]]);
+    // Without the ALPN the port does not serve it.
+    if let Ok(mut other) = Bi::connect_direct(at, &pki, false) {
+        let refused = other.login(USER, PASSWORD);
+        assert!(!signed_in(&refused), "{refused:?}");
+    }
+    node.stop();
 }
 
 /// A `SET` of a parameter the protocol reports is announced with `ParameterStatus`, as the protocol does.
