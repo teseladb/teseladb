@@ -12,7 +12,8 @@
 //! writer sends what HTTP/2 has to send. A call's work runs in an engine thread of the shard ([`crate::engine_jobs`]);
 //! the calls of a connection take its service (its prepared statements) one at a time, and a `DoGet` then sends its
 //! messages as the statement's batches come, each read in an engine thread. `grpc-timeout` is the statement's
-//! `maxTimeMS`; a stream the client resets stops and its cursor is killed.
+//! `maxTimeMS`; a stream the client resets stops and its cursor is killed, and so does a `DoGet` of the connection
+//! whose ticket a `CancelFlightInfo` names.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -41,6 +42,7 @@ use teseladb_http::http1::Request;
 use teseladb_http::http2::Protocol;
 use teseladb_http::server::{Conn, Incoming, Settings};
 use teseladb_rest::api::Executor;
+use teseladb_sqlwire::flight::messages::Ticket;
 use teseladb_sqlwire::flight::service::{
     Answer, Batches, FlightEngine, FlightService, FlightStream, InfoValue, TableEntry,
 };
@@ -241,6 +243,8 @@ struct Ctx {
     free: Pin<Rc<ConditionVariable>>,
     /// The cancellation of each call running, by stream.
     cancels: RefCell<BTreeMap<u32, Arc<AtomicBool>>>,
+    /// The ticket of each `DoGet` streaming, by stream: what `CancelFlightInfo` names.
+    tickets: RefCell<BTreeMap<u32, Vec<u8>>>,
     /// The tenants the connection counts for: each call's credential counts it in its own tenant once (FR-079).
     counted: RefCell<BTreeSet<u32>>,
     ended: Cell<bool>,
@@ -294,9 +298,26 @@ impl Ctx {
         self.kick();
     }
 
+    /// Cancels the `DoGet` calls of the connection that stream one of `tickets` (`CancelFlightInfo`): each stops before
+    /// its next message and its cursor is killed, which ends its statement, as when the client resets the stream.
+    /// Whether one was streaming.
+    fn cancel_tickets(&self, tickets: &[Vec<u8>]) -> bool {
+        let streaming = self.tickets.borrow();
+        let cancels = self.cancels.borrow();
+        let mut any = false;
+        for (id, _) in streaming.iter().filter(|(_, ticket)| tickets.contains(ticket)) {
+            if let Some(cancel) = cancels.get(id) {
+                cancel.store(true, Ordering::Relaxed);
+                any = true;
+            }
+        }
+        any
+    }
+
     /// Ends call `id` with `status`.
     fn finish(&self, id: u32, status: &Status) {
         self.cancels.borrow_mut().remove(&id);
+        self.tickets.borrow_mut().remove(&id);
         if self.ended.get() {
             return;
         }
@@ -342,6 +363,7 @@ fn serve(link: Link, node: Arc<FlightNode>, settings: Settings) -> Future<()> {
         busy: Cell::new(false),
         free: Rc::pin(ConditionVariable::new()),
         cancels: RefCell::new(BTreeMap::new()),
+        tickets: RefCell::new(BTreeMap::new()),
         counted: RefCell::new(BTreeSet::new()),
         ended: Cell::new(false),
         dirty: Cell::new(true),
@@ -478,7 +500,7 @@ fn call(ctx: Rc<Ctx>, id: u32, request: Request, cancel: Arc<AtomicBool>) -> Fut
         }
         ctx.busy.set(true);
         let c = ctx.clone();
-        let answered = crate::engine_jobs::run(move || answer(&c, &request)).await;
+        let answered = crate::engine_jobs::run(move || answer(&c, id, &request)).await;
         ctx.busy.set(false);
         ctx.free.signal();
         let answered = match answered {
@@ -529,8 +551,9 @@ fn refused(status: u16) -> Status {
     }
 }
 
-/// Answers a call in an engine thread: its credential, then the service.
-fn answer(ctx: &Ctx, request: &Request) -> Answered {
+/// Answers call `id` in an engine thread: its credential, then the service. A `DoGet` that streams keeps its ticket
+/// on the connection until it ends, for `CancelFlightInfo`.
+fn answer(ctx: &Rc<Ctx>, id: u32, request: &Request) -> Answered {
     let call = match grpc::call_of(request, grpc::DEFAULT_MAX_INCOMING) {
         Ok(c) => c,
         Err(status) => return Answered::Failed(status),
@@ -580,11 +603,18 @@ fn answer(ctx: &Ctx, request: &Request) -> Answered {
         db,
         max_time_ms: call.timeout_ms,
         kept: None,
+        conn: Rc::clone(ctx),
     };
     let answered = ctx.service.borrow_mut().call(&call.method, &call.messages, &mut engine);
     match answered {
         Ok(Answer::Messages(m)) => Answered::Messages(m),
         Ok(Answer::Stream(stream)) => {
+            if call.method == "DoGet"
+                && let [message] = call.messages.as_slice()
+                && let Ok(ticket) = Ticket::decode(message)
+            {
+                ctx.tickets.borrow_mut().insert(id, ticket.ticket);
+            }
             Answered::Stream(Rc::new(RefCell::new(Some(Streaming { stream, _engine: engine }))))
         }
         Err(status) => Answered::Failed(status),
@@ -648,6 +678,8 @@ struct NodeFlight {
     max_time_ms: Option<u64>,
     /// A statement that ran to be described, kept for its run in the same call.
     kept: Option<(String, Started)>,
+    /// The connection of the call, whose streaming `DoGet` calls `CancelFlightInfo` cancels.
+    conn: Rc<Ctx>,
 }
 
 impl NodeFlight {
@@ -809,6 +841,11 @@ impl FlightEngine for NodeFlight {
             (INFO_SERVER_VERSION, InfoValue::Text(crate::VERSION.to_owned())),
             (INFO_READ_ONLY, InfoValue::Bool(true)),
         ]
+    }
+
+    /// The `DoGet` calls of this connection streaming one of `tickets` stop and kill their cursors (T229).
+    fn cancel(&mut self, tickets: &[Vec<u8>]) -> bool {
+        self.conn.cancel_tickets(tickets)
     }
 }
 

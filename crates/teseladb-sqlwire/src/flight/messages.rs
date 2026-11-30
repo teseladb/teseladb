@@ -281,6 +281,83 @@ impl Action {
     }
 }
 
+/// The body of the `CancelFlightInfo` action (`CancelFlightInfoRequest`, not inside an `Any`): the flight whose
+/// statement is cancelled.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CancelFlightInfoRequest {
+    /// The flight, as `GetFlightInfo` answered it.
+    pub info: FlightInfo,
+}
+
+impl CancelFlightInfoRequest {
+    /// Its bytes.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.message(1, &self.info.encode());
+        w.out
+    }
+
+    /// Reads one.
+    pub fn decode(bytes: &[u8]) -> Result<CancelFlightInfoRequest, DecodeError> {
+        let mut info = FlightInfo::default();
+        fields(bytes, |f, v| {
+            if f == 1 {
+                info = FlightInfo::decode(v.bytes()?)?;
+            }
+            Ok(())
+        })?;
+        Ok(CancelFlightInfoRequest { info })
+    }
+}
+
+/// How a cancellation ended (`CancelStatus` of `CancelFlightInfoResult`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CancelStatus {
+    /// Unknown.
+    Unspecified,
+    /// The statement was cancelled.
+    Cancelled,
+    /// The cancellation is on its way.
+    Cancelling,
+    /// The statement cannot be cancelled.
+    NotCancellable,
+}
+
+impl CancelStatus {
+    fn number(self) -> u64 {
+        match self {
+            CancelStatus::Unspecified => 0,
+            CancelStatus::Cancelled => 1,
+            CancelStatus::Cancelling => 2,
+            CancelStatus::NotCancellable => 3,
+        }
+    }
+
+    /// The bytes of the `CancelFlightInfoResult` with this status, the body of the action's result.
+    pub fn encode_result(self) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.uint(1, self.number());
+        w.out
+    }
+
+    /// The status of a `CancelFlightInfoResult`.
+    pub fn decode_result(bytes: &[u8]) -> Result<CancelStatus, DecodeError> {
+        let mut status = CancelStatus::Unspecified;
+        fields(bytes, |f, v| {
+            if f == 1 {
+                status = match v.uint()? {
+                    1 => CancelStatus::Cancelled,
+                    2 => CancelStatus::Cancelling,
+                    3 => CancelStatus::NotCancellable,
+                    _ => CancelStatus::Unspecified,
+                };
+            }
+            Ok(())
+        })?;
+        Ok(status)
+    }
+}
+
 /// The schema of a flight, alone (`SchemaResult`).
 pub fn schema_result(schema: &[u8]) -> Vec<u8> {
     let mut w = Writer::default();

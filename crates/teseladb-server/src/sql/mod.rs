@@ -7,6 +7,7 @@ pub mod cursor;
 pub mod driver;
 pub mod flight;
 pub mod group;
+pub mod horizon;
 pub mod http;
 pub mod listener;
 pub mod mark;

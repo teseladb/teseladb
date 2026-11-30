@@ -1,7 +1,7 @@
 //! The port of Flight SQL of a running node (025 T187; FR-076, FR-079, FR-094): gRPC over HTTP/2 (by prior knowledge
 //! on a node without TLS), the information and schema of each command, the stream of a query's rows, prepared
-//! statements, writes refused, the states of errors, `Handshake` refused (the port takes the credentials of the HTTP
-//! port and nothing else), and the port closed without a configuration (`--flight-port 0`). Its options and
+//! statements, `CancelFlightInfo` of a streaming flight, writes refused, the states of errors, `Handshake` refused
+//! (the port takes the credentials of the HTTP port and nothing else), and the port closed without a configuration (`--flight-port 0`). Its options and
 //! `teseladb dev`'s ports are in `tests/cli.rs` and `src/dev.rs`.
 #![cfg(target_os = "linux")]
 
@@ -23,9 +23,12 @@ use teseladb_io::engine::disk::DiskPlace;
 use teseladb_server::node::{Node, NodeConfig};
 use teseladb_server::sql::flight::FlightPortConfig;
 use teseladb_sqlwire::flight::messages::{
-    Action, Command, FlightData, FlightDescriptor, FlightInfo,
+    Action, CancelFlightInfoRequest, CancelStatus, Command, FlightData, FlightDescriptor,
+    FlightInfo,
 };
-use teseladb_sqlwire::flight::service::{ACTION_CLOSE_PREPARED, ACTION_CREATE_PREPARED};
+use teseladb_sqlwire::flight::service::{
+    ACTION_CANCEL_FLIGHT_INFO, ACTION_CLOSE_PREPARED, ACTION_CREATE_PREPARED,
+};
 
 /// A node with the port of Flight SQL in clear and a few orders in `shop`.
 fn node() -> Node {
@@ -156,6 +159,62 @@ fn a_long_query_streams_its_batches_with_their_types() {
     assert_eq!(schema.field(0).name(), "_id");
     assert_eq!(schema.field(0).data_type(), &DataType::Int32, "the column's type, not Int64");
     assert_eq!(got.iter().map(RecordBatch::num_rows).collect::<Vec<_>>(), [2, 2, 1]);
+    node.stop();
+}
+
+/// The cursors open on the node of `c`, as `serverStatus` counts them.
+fn open_cursors(c: &mut Client) -> i64 {
+    let s = c.run("admin", Document::new().with("serverStatus", 1));
+    let Some(Value::Document(m)) = s.get("metrics") else { panic!("{s:?}") };
+    let Some(Value::Document(cursor)) = m.get("cursor") else { panic!("{m:?}") };
+    let Some(Value::Document(open)) = cursor.get("open") else { panic!("{cursor:?}") };
+    match open.get("total") {
+        Some(Value::Int64(n)) => *n,
+        Some(Value::Int32(n)) => i64::from(*n),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// 025 T229 (FR-076): `CancelFlightInfo` with the `FlightInfo` of a `DoGet` that streams stops that `DoGet`
+/// (`CANCELLED`) and kills its cursor, which ends its statement; the action answers `CANCELLED`, and once nothing of
+/// the flight runs, `NOT_FOUND`.
+#[test]
+fn cancel_flight_info_stops_the_stream_of_its_flight_and_frees_its_cursor() {
+    let node = node();
+    let mut c = Client::new(&node);
+    let r = c.run("admin", Document::new().with("setParameter", 1).with("sqlBatchRows", 2_i64));
+    assert!(ok(&r), "{r:?}");
+    let docs: Vec<Value> =
+        (0..1_000).map(|i| Value::Document(Document::new().with("_id", i))).collect();
+    let r = c.run("shop", Document::new().with("insert", "lines").with("documents", docs));
+    assert!(ok(&r), "{r:?}");
+    let mut h2 = H2::connect(node.flight_addrs()[0]);
+    // A million rows in batches of two: the stream is far from its end when the cancellation comes.
+    let query =
+        Command::StatementQuery { query: "SELECT a._id FROM lines a CROSS JOIN lines b".into() };
+    let answered = info(&mut h2, &query, SHOP);
+    assert_eq!(answered.status, 0, "{answered:?}");
+    let flight = FlightInfo::decode(&answered.messages[0]).unwrap();
+    let streaming = h2.send("DoGet", &[flight.endpoints[0].ticket.encode()], SHOP);
+    common::until("the stream's cursor to open", || (open_cursors(&mut c) == 1).then_some(()));
+    let cancel = Action {
+        kind: ACTION_CANCEL_FLIGHT_INFO.into(),
+        body: CancelFlightInfoRequest { info: flight }.encode(),
+    };
+    let cancelling = h2.send("DoAction", &[cancel.encode()], SHOP);
+    let mut got = h2.answers(&[streaming, cancelling]).into_iter();
+    let (stream, cancelled) = (got.next().unwrap(), got.next().unwrap());
+    assert_eq!(cancelled.status, 0, "{cancelled:?}");
+    let body = Action::decode_result(&cancelled.messages[0]).unwrap();
+    assert_eq!(CancelStatus::decode_result(&body).unwrap(), CancelStatus::Cancelled);
+    assert_eq!(stream.status, Code::Cancelled as i32, "{:?}", stream.status);
+    assert!(stream.messages.len() < 500_000, "the stream stopped before its end");
+    common::until("the cursor of the cancelled stream to go", || {
+        (open_cursors(&mut c) == 0).then_some(())
+    });
+    // Nothing of the flight runs now.
+    let again = h2.call("DoAction", &[cancel.encode()], SHOP);
+    assert_eq!(again.status, Code::NotFound as i32, "{again:?}");
     node.stop();
 }
 

@@ -2683,7 +2683,13 @@ impl Backend for ServerBackend {
             let s = teseladb_wire::commands::lock(&self.h.sessions);
             crate::sql::statement::NodeSql::of(&s.spill, s.params.operation_memory)
         };
-        crate::sql::statement::open(job, self.max_until, placement, node)
+        // The statement's own backend asks the ranges' GC thresholds from its thread at each ask of its cursor.
+        let horizon = crate::sql::horizon::Horizon::new(
+            ServerBackend::new(self.h.clone(), self.random()),
+            placement.mark(),
+            placement.range_keys(),
+        );
+        crate::sql::statement::open(job, self.max_until, placement, (node, horizon))
     }
 
     fn sql_more(

@@ -2,7 +2,8 @@
 //! operators stay in its shard between two `getMore`s and each `getMore` steps them until it has a batch, so a large
 //! result is not computed before its first batch; `killCursors`, an error halfway and the cursor timeout of an idle
 //! cursor end the statement and let go of what it holds; between two `getMore`s the statement holds no place of the
-//! node's queue.
+//! node's queue. An open cursor does not hold the history back: once the GC threshold passes its statement's mark,
+//! its next `getMore` fails with `SnapshotTooOld` (239) and the statement goes.
 //!
 //! The counters these cases read (`sql::cursor`) are the process's, so the cases run one after another on one node,
 //! in one test.
@@ -97,6 +98,8 @@ fn a_statement_runs_as_its_cursor_is_read_and_ends_when_its_cursor_ends() {
     // Before the cursor timeout is shortened: only the client's leaving may end this statement.
     a_client_that_leaves_the_arrow_stream_ends_its_statement(node.http_addrs()[0]);
     an_idle_cursor_ends_its_statement_at_the_cursor_timeout(&mut c);
+    // After the cursor timeout: it lengthens the timeout again, and shortens the history for the rest of the node.
+    a_cursor_whose_mark_the_history_left_behind_ends_with_snapshot_too_old(&mut c);
     a_node_that_stops_ends_the_statements_its_cursors_keep(&mut c, node);
 }
 
@@ -245,6 +248,56 @@ fn an_idle_cursor_ends_its_statement_at_the_cursor_timeout(c: &mut Client) {
     until("the idle statement to end", || (cursor::open_statements() == 0).then_some(()));
     let r = c.run("shop", more(id));
     assert_eq!(r.get("code"), Some(&Value::Int32(43)), "{r:?}");
+}
+
+/// How long the GC threshold takes to pass the marks of the open statements once the history is one second: the
+/// window and a round of the threshold, which rises every second at most.
+#[cfg(target_os = "linux")]
+const HISTORY_SETTLE: Duration = Duration::from_secs(3);
+
+/// An open cursor does not hold the ranges' GC threshold back (FR-023, as no MQL cursor does): once the threshold
+/// passes the statement's mark, its next `getMore` fails with `SnapshotTooOld` (239) and the statement and the cursor
+/// go. It holds for a statement whose next rows read the table again and for one whose sort already read all of it.
+#[cfg(target_os = "linux")]
+fn a_cursor_whose_mark_the_history_left_behind_ends_with_snapshot_too_old(c: &mut Client) {
+    let long = Document::new().with("setParameter", 1).with("cursorTimeoutMillis", 600_000_i64);
+    let r = c.run("admin", long);
+    assert_eq!(r.get("ok"), Some(&Value::Double(1.0)), "{r:?}");
+    let mut open = |text: &str| {
+        let r = c.run("shop", Document::new().with("sql", text).with("batchSize", 1));
+        let (id, first) = cursor_of(&r, "firstBatch");
+        assert_eq!((first, id != 0), (1, true), "{r:?}");
+        id
+    };
+    let scanning = open("SELECT v FROM orders");
+    // The sort reads the whole table for its first row: its next rows read no range.
+    let sorted = open("SELECT v FROM orders ORDER BY v DESC");
+    assert_eq!(cursor::open_statements(), 2, "both statements wait for their cursors");
+    let window = Document::new().with("seconds", 1);
+    let set = Document::new().with("teselaHistoryRetention", window);
+    let r = c.run("admin", Document::new().with("setClusterParameter", set));
+    assert_eq!(r.get("ok"), Some(&Value::Double(1.0)), "{r:?}");
+    std::thread::sleep(HISTORY_SETTLE);
+    for id in [scanning, sorted] {
+        // A round of the threshold may still be on its way: the cursor reads on until it ends, which must be 239.
+        let failed = until("the threshold to pass the statement's mark", || {
+            let r = c.run("shop", more(id).with("batchSize", 1));
+            if r.get("ok") != Some(&Value::Double(1.0)) {
+                return Some(r);
+            }
+            assert_ne!(cursor_of(&r, "nextBatch").0, 0, "the rows ended first: {r:?}");
+            None
+        });
+        assert_eq!(failed.get("code"), Some(&Value::Int32(239)), "{failed:?}");
+        let r = c.run("shop", more(id));
+        assert_eq!(r.get("code"), Some(&Value::Int32(43)), "the error killed the cursor: {r:?}");
+    }
+    until("both statements to end", || (cursor::open_statements() == 0).then_some(()));
+    // The node keeps its day of history again for what follows.
+    let window = Document::new().with("seconds", 86_400);
+    let set = Document::new().with("teselaHistoryRetention", window);
+    let r = c.run("admin", Document::new().with("setClusterParameter", set));
+    assert_eq!(r.get("ok"), Some(&Value::Double(1.0)), "{r:?}");
 }
 
 #[cfg(not(target_os = "linux"))]

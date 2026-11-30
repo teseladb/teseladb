@@ -146,6 +146,25 @@ impl Placement {
             .collect()
     }
 
+    /// The one mark the statement reads every range at.
+    #[must_use]
+    pub fn mark(&self) -> Hlc {
+        self.mark
+    }
+
+    /// A key of each range the statement reads, once per range: what an open cursor asks for the ranges' GC
+    /// thresholds (FR-023).
+    #[must_use]
+    pub fn range_keys(&self) -> Vec<Vec<u8>> {
+        let mut seen = BTreeSet::new();
+        self.tables
+            .values()
+            .flat_map(|table| &table.ranges)
+            .filter(|range| seen.insert(range.id))
+            .map(|range| range.start.clone())
+            .collect()
+    }
+
     /// Whether `plan` reads a table with ranges.
     pub fn spreads(&self, plan: &PhysicalPlan) -> bool {
         matches!(&plan.op, OperatorSpec::Scan(scan) if !scan.ranges.is_empty())
