@@ -43,6 +43,88 @@ pub trait Executor {
     /// The reply of `command` run by the node itself, without the request's credential: the
     /// records of `Idempotency-Key` in `config` (FR-010), which no user writes.
     fn run_internal(&mut self, db: &str, command: Document) -> Document;
+    /// The batches of the statement of `command` (an `sql` command, as [`crate::sql::command`] builds it) on
+    /// database `db`, for the reply in the Arrow stream (025 FR-074): its schema and its batches as the node runs it,
+    /// with no cursor. By default the node does not answer in that stream.
+    ///
+    /// # Errors
+    ///
+    /// The statement's error with its code, before any batch: the reply is then a problem and not a stream.
+    fn sql_batches(
+        &mut self,
+        _db: &str,
+        _command: Document,
+    ) -> Result<crate::sql::SqlBatches, CommandError> {
+        Err(CommandError::new(
+            teseladb_wire::error::COMMAND_NOT_SUPPORTED,
+            "this node does not answer SQL in the Arrow stream",
+        ))
+    }
+}
+
+/// The Arrow reply of `POST /v1/sql` (025 FR-074): its status and fields, and its body in pieces.
+pub struct ArrowAnswer {
+    /// The status, 200.
+    pub status: u16,
+    /// `Content-Type`, `Cache-Control` and, when the node gives it, `TeselaDB-Operation-Time`.
+    pub headers: Vec<(String, String)>,
+    /// The body, a piece at a time.
+    pub pieces: crate::sql::ArrowPieces,
+}
+
+impl ArrowAnswer {
+    /// The answer with its whole body: the pieces joined, cut short after an error halfway.
+    #[must_use]
+    pub fn whole(self) -> Response {
+        let ArrowAnswer { status, headers, pieces } = self;
+        Response { status, headers, body: pieces.flatten().collect() }
+    }
+}
+
+/// The Arrow reply of `req` (025 FR-074) when it is a `POST /v1/sql` whose `Accept` asks for the Arrow stream; `None`
+/// otherwise. A body that does not read, a wrong field and an error of the statement before its first batch are
+/// problems, as in JSON. The server sends the pieces as they come; [`handle`] joins them.
+pub fn sql_arrow<E: Executor + ?Sized>(
+    req: &Request,
+    exec: &mut E,
+) -> Option<Result<ArrowAnswer, Response>> {
+    let path = req.target.split_once('?').map_or(req.target.as_str(), |(p, _)| p);
+    let (route, _) = find(&req.method, path).ok()?;
+    if route.op != Op::Sql || !crate::media::wants_arrow(header(req, "Accept")) {
+        return None;
+    }
+    let body = match read_body(req, true) {
+        Ok(b) => b,
+        Err(e) => return Some(Err(media_error(&e))),
+    };
+    let (db, mut command) = match crate::sql::command(&body) {
+        Ok(c) => c,
+        Err(e) => return Some(Err(error_response(&e, Format::Relaxed))),
+    };
+    if let Some(h) = header(req, AFTER_CLUSTER_TIME)
+        && let Err(e) = after_cluster_time(&mut command, h)
+    {
+        return Some(Err(error_response(&e, Format::Relaxed)));
+    }
+    let batches = match exec.sql_batches(&db, command) {
+        Ok(b) => b,
+        Err(e) => return Some(Err(error_response(&e, Format::Relaxed))),
+    };
+    let pieces = match crate::sql::ArrowPieces::new(&batches.schema, batches.batches) {
+        Ok(p) => p,
+        Err(e) => return Some(Err(media_error(&e))),
+    };
+    let mut headers = vec![
+        ("Content-Type".to_owned(), crate::media::ARROW_STREAM.to_owned()),
+        ("Cache-Control".to_owned(), "no-store".to_owned()),
+    ];
+    if let Some(t) = batches
+        .operation_time
+        .and_then(|t| operation_time(&Document::new().with("operationTime", t)))
+    {
+        headers.push((OPERATION_TIME.to_owned(), t));
+    }
+    Some(Ok(ArrowAnswer { status: 200, headers, pieces }))
 }
 
 /// Field `name` of `req`, case-insensitively.
@@ -117,6 +199,14 @@ pub fn handle<E: Executor>(req: &Request, exec: &mut E) -> Response {
             return r;
         }
     };
+    if route.op == Op::Sql
+        && let Some(arrow) = sql_arrow(req, exec)
+    {
+        return match arrow {
+            Ok(answer) => answer.whole(),
+            Err(problem) => problem,
+        };
+    }
     let format = match response_format(header(req, "Accept")) {
         Ok(f) => f,
         Err(e) => return media_error(&e),
@@ -296,11 +386,9 @@ fn cursor_route<E: Executor + ?Sized>(
         _ => cursors::kill(id, coll),
     };
     let reply = exec.run(db, command);
-    // The cursor of a statement goes on as rows (025 FR-073).
-    let statement = coll == teseladb_wire::commands::sql::CURSOR_COLLECTION;
-    let shape = match (op, statement) {
-        (Op::GetMore, true) => Shape::SqlMore,
-        (Op::GetMore, false) => Shape::Cursor,
+    let shape = match op {
+        Op::GetMore if coll == teseladb_wire::commands::sql::CURSOR_COLLECTION => Shape::SqlMore,
+        Op::GetMore => Shape::Cursor,
         _ => Shape::Plain,
     };
     let batch = cursors::get_more_batch(query);
@@ -365,35 +453,6 @@ fn batch_size(command: &Document) -> Option<i64> {
     }
 }
 
-/// The answer of a statement (025 FR-073, `contracts/http-arrow-flight.md`): with `columns`, the command's columns;
-/// `rows`, each row of batch `field` as an array of its values in the order of the columns (the command writes a key
-/// for each column, in their order); `cursor`, the cursor's public id, or `null` once the rows ended.
-fn sql_rows(reply: &Document, field: &str, columns: bool) -> Document {
-    let cursor = reply.get("cursor").and_then(Value::as_document);
-    let rows: Vec<Value> = match cursor.and_then(|c| c.get(field)) {
-        Some(Value::Array(rows)) => rows
-            .iter()
-            .map(|r| match r {
-                Value::Document(d) => Value::Array(d.iter().map(|(_, v)| v.clone()).collect()),
-                other => other.clone(),
-            })
-            .collect(),
-        _ => Vec::new(),
-    };
-    let id = match cursor.and_then(|c| c.get("id")) {
-        Some(Value::Int64(id)) => *id,
-        Some(Value::Int32(id)) => i64::from(*id),
-        _ => 0,
-    };
-    let mut d = Document::new();
-    if columns {
-        d.push("columns", reply.get("columns").cloned().unwrap_or(Value::Array(Vec::new())));
-    }
-    d.push("rows", Value::Array(rows));
-    d.push("cursor", if id == 0 { Value::Null } else { Value::from(cursors::public_id(id)) });
-    d
-}
-
 /// The HTTP answer of `reply` shaped as `shape`; the link to a cursor's next batch asks for
 /// `batch` documents.
 pub fn answer(reply: Document, shape: &Shape, format: Format, batch: Option<i64>) -> Response {
@@ -415,9 +474,9 @@ fn ok_answer(reply: &Document, shape: &Shape, format: Format, batch: Option<i64>
     let doc = match shape {
         Shape::Plain => body,
         Shape::Cursor => cursors::shape(body, batch),
+        Shape::Sql => crate::sql::first_answer(reply),
+        Shape::SqlMore => crate::sql::next_answer(reply),
         Shape::Count => Document::new().with("count", count_of(reply.get("n"))),
-        Shape::Sql => sql_rows(reply, "firstBatch", true),
-        Shape::SqlMore => sql_rows(reply, "nextBatch", false),
         Shape::CountDocuments => {
             let n = first_batch(reply)
                 .and_then(|b| b.first())

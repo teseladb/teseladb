@@ -89,19 +89,24 @@ fn the_tool_is_listed_as_read_only() {
 #[test]
 fn a_statement_runs_and_its_rows_are_read_across_its_cursor() {
     let first = d(
-        r#"{"cursor":{"id":{"$numberLong":"5"},"ns":"shop.$cmd.sql","firstBatch":[{"country":"ES","n":2}]},"ok":1.0}"#,
+        r#"{"cursor":{"id":{"$numberLong":"5"},"ns":"shop.$cmd.sql","firstBatch":[{"country":"ES","n":2}]},
+            "columns":[{"name":"country","type":"Utf8"},{"name":"n","type":"Int64"}],"ok":1.0}"#,
     );
     let next =
         d(r#"{"cursor":{"id":{"$numberLong":"0"},"nextBatch":[{"country":"FR","n":1}]},"ok":1.0}"#);
     let (out, ran) = run(
         vec![first, next],
         LIMITS,
-        r#"{"database":"shop","query":"SELECT country, count(*) AS n FROM orders GROUP BY country"}"#,
+        r#"{"database":"shop","sql":"SELECT country, count(*) AS n FROM orders GROUP BY country"}"#,
     );
     let out = out.expect("the call answers");
     assert_eq!(ran.iter().map(first_word).collect::<Vec<_>>(), ["sql", "getMore"]);
     assert_eq!(ran[1].get("collection"), Some(&teseladb_bson::Value::from("$cmd.sql")));
-    assert_eq!(out.structured.get("rowsCount").and_then(Value::as_i64), Some(2));
+    assert_eq!(out.structured.get("count").and_then(Value::as_i64), Some(2));
+    let columns = out.structured.get("columns").and_then(Value::as_array).expect("the columns");
+    let names: Vec<&str> =
+        columns.iter().filter_map(|c| c.get("name").and_then(Value::as_str)).collect();
+    assert_eq!(names, ["country", "n"]);
     assert!(
         out.data.as_deref().is_some_and(|d| d.contains("FR")),
         "the rows go in the untrusted block"
@@ -116,7 +121,7 @@ fn the_bytes_of_the_rows_are_limited() {
     let (out, _) = run(
         vec![rows],
         LIMITS,
-        r#"{"database":"db","query":"SELECT t FROM c","responseBytesLimit":10}"#,
+        r#"{"database":"db","sql":"SELECT t FROM c","responseBytesLimit":10}"#,
     );
     let applied = out.expect("answers").structured.get("appliedLimits").cloned();
     assert_eq!(applied, Some(Value::Array(vec![Value::from("tool.responseBytesLimit")])));
@@ -128,7 +133,7 @@ fn a_statement_that_is_not_a_read_is_refused_before_it_is_sent() {
         ["DELETE FROM c", "insert into c values (1)", "  drop table c", "COPY c TO STDOUT", ""]
     {
         let (out, ran) =
-            run(Vec::new(), LIMITS, &format!(r#"{{"database":"db","query":{}}}"#, quote(query)));
+            run(Vec::new(), LIMITS, &format!(r#"{{"database":"db","sql":{}}}"#, quote(query)));
         assert!(out.is_err(), "{query}");
         assert!(ran.is_empty(), "{query} was sent");
     }
@@ -142,10 +147,31 @@ fn a_statement_that_is_not_a_read_is_refused_before_it_is_sent() {
         let (out, _) = run(
             vec![d(r#"{"cursor":{"id":0,"firstBatch":[]},"ok":1.0}"#)],
             LIMITS,
-            &format!(r#"{{"database":"db","query":{}}}"#, quote(query)),
+            &format!(r#"{{"database":"db","sql":{}}}"#, quote(query)),
         );
         assert!(out.is_ok(), "{query}");
     }
+}
+
+#[test]
+fn the_parameters_go_with_the_statement() {
+    let (out, ran) = run(
+        vec![d(r#"{"cursor":{"id":0,"firstBatch":[]},"columns":[],"ok":1.0}"#)],
+        LIMITS,
+        r#"{"database":"db","sql":"SELECT a FROM c WHERE a > $1 AND b = $2","parameters":[5,"x"]}"#,
+    );
+    assert!(out.is_ok());
+    assert_eq!(
+        ran[0].get("parameters"),
+        Some(&teseladb_bson::Value::Array(vec![
+            teseladb_bson::Value::Int32(5),
+            teseladb_bson::Value::from("x"),
+        ]))
+    );
+    let (out, ran) =
+        run(Vec::new(), LIMITS, r#"{"database":"db","sql":"SELECT 1","parameters":5}"#);
+    assert!(out.is_err(), "parameters that are not an array");
+    assert!(ran.is_empty());
 }
 
 #[test]
@@ -153,7 +179,7 @@ fn an_error_of_the_node_is_the_calls_error() {
     let refused = d(
         r#"{"ok":0.0,"errmsg":"syntax error at line 1, column 8","code":9,"codeName":"FailedToParse"}"#,
     );
-    let (out, _) = run(vec![refused], LIMITS, r#"{"database":"db","query":"SELECT FROM"}"#);
+    let (out, _) = run(vec![refused], LIMITS, r#"{"database":"db","sql":"SELECT FROM"}"#);
     assert!(out.expect_err("refused").contains("syntax error"));
 }
 

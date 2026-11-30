@@ -74,15 +74,12 @@ pub fn open(exec: &mut NodeExecutor, request: &Request) -> (Response, Option<Arr
             return problem(bad);
         }
     };
-    if let Err(e) = teseladb_rest::commands::check_session_fields(&body) {
-        return problem(e);
-    }
-    let built = match teseladb_rest::commands::sql(&body) {
+    let (db, command) = match teseladb_rest::sql::command(&body) {
         Ok(b) => b,
         Err(e) => return problem(e),
     };
-    let reply = exec.run(&built.db, built.command);
-    let Started { columns, cursor } = match started(&built.db, &reply) {
+    let reply = exec.run(&db, command);
+    let Started { columns, cursor } = match started(&db, &reply) {
         Ok(s) => s,
         Err(_) => {
             let answer = teseladb_rest::api::answer(reply, &Shape::Plain, Format::Relaxed, None);

@@ -51,10 +51,9 @@ pub enum Shape {
         /// The route names one document by `_id`.
         missing: bool,
     },
-    /// The answer of a statement (025 FR-073): `{columns, rows, cursor}`, each row an array in the order of
-    /// `columns`, the cursor's public id or `null`.
+    /// The first batch of a statement of the SQL as `{columns, rows, cursor}` (025 FR-073).
     Sql,
-    /// A `getMore` of a statement's cursor: `{rows, cursor}`.
+    /// A next batch of a statement's cursor as `{rows, cursor}`.
     SqlMore,
     /// An insert, with the `_id` of each document.
     Insert {
@@ -434,7 +433,10 @@ pub fn build(
             _ => return Err(CommandError::new(FAILED_TO_PARSE, "user must be a string")),
         },
         Op::RevokeApiKey => plain("admin", Document::new().with("revokeApiKey", p.id.as_str())),
-        Op::Sql => sql(body)?,
+        Op::Sql => {
+            let (db, command) = crate::sql::command(body)?;
+            Built { db, command, shape: Shape::Sql, reads: true }
+        }
         Op::GetMore
         | Op::KillCursor
         | Op::OpenApi
@@ -446,53 +448,6 @@ pub fn build(
         }
     };
     Ok(built)
-}
-
-/// The database of `POST /v1/sql` without `database`: `admin`, where no table of a user lives.
-pub const SQL_NO_DATABASE: &str = "admin";
-/// The rows of the first batch of `POST /v1/sql` without `batchSize`.
-pub const SQL_FIRST_BATCH: i64 = 101;
-
-/// The `sql` command of `POST /v1/sql` (025 FR-073, `contracts/http-arrow-flight.md`): `sql`, `parameters` (Extended
-/// JSON v2 values for `$1`, `$2`…), `database`, `batchSize`, `maxTimeMS`, `readConcern` and `readPreference`.
-///
-/// # Errors
-///
-/// `FailedToParse` without `sql`, `BadValue` for a field of the wrong type or one the route does not take.
-pub fn sql(body: &Document) -> Result<Built, CommandError> {
-    let text = match body.get("sql") {
-        Some(Value::String(s)) => s.clone(),
-        Some(_) => return Err(bad("sql must be a string")),
-        None => return Err(CommandError::new(FAILED_TO_PARSE, "sql is required")),
-    };
-    let db = match body.get("database") {
-        None => SQL_NO_DATABASE.to_owned(),
-        Some(Value::String(s)) if !s.is_empty() => s.clone(),
-        Some(_) => return Err(bad("database must be a string that is not empty")),
-    };
-    let mut command = Document::new().with("sql", text);
-    for (k, v) in body.iter() {
-        match (k, v) {
-            ("sql" | "database", _) => {}
-            ("parameters", Value::Array(_)) | ("readConcern", Value::Document(_)) => {
-                command.push(k, v.clone());
-            }
-            ("batchSize" | "maxTimeMS", Value::Int32(_) | Value::Int64(_) | Value::Double(_)) => {
-                command.push(k, v.clone());
-            }
-            ("readPreference", Value::Document(_)) => command.push("$readPreference", v.clone()),
-            ("parameters", _) => return Err(bad("parameters must be an array")),
-            ("readConcern" | "readPreference", _) => {
-                return Err(bad(format!("{k} must be a document")));
-            }
-            ("batchSize" | "maxTimeMS", _) => return Err(bad(format!("{k} must be a number"))),
-            (other, _) => return Err(bad(format!("{other} is not a field of a statement"))),
-        }
-    }
-    if command.get("batchSize").is_none() {
-        command.push("batchSize", SQL_FIRST_BATCH);
-    }
-    Ok(Built { db, command, shape: Shape::Sql, reads: true })
 }
 
 fn read(db: &str, command: Document, shape: Shape) -> Built {
