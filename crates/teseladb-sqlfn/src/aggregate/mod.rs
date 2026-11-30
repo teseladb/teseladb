@@ -195,14 +195,14 @@ mod tests {
     use crate::aggregate::approx_distinct::approx_distinct_udaf;
     use crate::aggregate::count::count_udaf;
     use crate::aggregate::regr::{regr_count_udaf, regr_slope_udaf};
-    use std::collections::HashSet;
     use std::rc::Rc;
     use teseladb_columns::datatypes::{DataType, Field};
+    use teseladb_sqlplan::common::HashSet;
     use teseladb_sqlplan::common::Result;
 
     #[test]
     fn test_no_duplicate_name() -> Result<()> {
-        let mut names = HashSet::new();
+        let mut names = <HashSet<_>>::default();
         for func in all_default_aggregate_functions() {
             assert!(
                 names.insert(func.name().to_string().to_lowercase()),

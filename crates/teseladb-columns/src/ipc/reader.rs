@@ -1,6 +1,6 @@
 //! The reader of a stream of the exchange format: bytes in as they arrive, the schema and each batch out.
 
-use std::collections::HashMap;
+use crate::hash_table::HashMap;
 use std::rc::Rc;
 
 use super::format::{BatchMeta, Header, read_message};
@@ -248,7 +248,7 @@ impl StreamReader {
             max_message,
             schema: None,
             dict_ids: Vec::new(),
-            dictionaries: HashMap::new(),
+            dictionaries: <HashMap<_, _>>::default(),
             ended: false,
         }
     }

@@ -1175,9 +1175,9 @@ impl<R: ChunkReader> PageReader for SerializedPageReader<R> {
 #[cfg(test)]
 mod tests {
     use crate::format::record::Row;
-    use std::collections::HashSet;
     use std::fs::File;
     use std::path::Path;
+    use teseladb_columns::hash_table::HashSet;
 
     use crate::format::file::page_index::column_index::{
         ByteArrayColumnIndex, ColumnIndexMetaData, PrimitiveColumnIndex,
@@ -1734,7 +1734,7 @@ mod tests {
         let test_file = get_test_file("alltypes_plain.parquet");
         let reader = SerializedFileReader::new(test_file)?;
 
-        let mut offset_set = HashSet::new();
+        let mut offset_set = <HashSet<_>>::default();
         let num_row_groups = reader.metadata.num_row_groups();
         for row_group in 0..num_row_groups {
             let num_columns = reader.metadata.row_group(row_group).num_columns();

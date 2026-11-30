@@ -5,13 +5,13 @@
 use crate::iter::izip;
 use crate::scalar::kernels::engine::Regex;
 use crate::scalar::regex::{compile_and_cache_regex, compile_regex, start_to_byte_offset};
-use std::collections::HashMap;
 use std::rc::Rc;
 use teseladb_columns::array::{Array, ArrayRef, AsArray, Datum, Int64Array, StringArrayType};
 use teseladb_columns::datatypes::{DataType, Int64Type};
 use teseladb_columns::datatypes::{
     DataType::Int64, DataType::LargeUtf8, DataType::Utf8, DataType::Utf8View,
 };
+use teseladb_sqlplan::common::HashMap;
 use teseladb_sqlplan::common::{Result, ScalarValue};
 use teseladb_sqlplan::expr::{
     ColumnarValue, Documentation, ScalarFunctionArgs, ScalarUDFImpl, Signature,
@@ -266,7 +266,7 @@ where
     // A `flags_scalar` of None means no flags were supplied
     let flags_scalar = if is_flags_scalar { flags_array.map(|array| array.value(0)) } else { None };
 
-    let mut regex_cache = HashMap::new();
+    let mut regex_cache = <HashMap<_, _>>::default();
 
     match (regex_scalar, is_start_scalar, is_flags_scalar) {
         (Some(regex), true, true) => {

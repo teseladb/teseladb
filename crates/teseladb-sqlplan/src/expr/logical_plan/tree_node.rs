@@ -29,11 +29,11 @@ use std::rc::Rc;
 use crate::common::tree_node::TreeNodeRefContainer;
 use crate::expr::logical_plan::plan::RangePartitioning;
 use crate::expr::{
-    Aggregate, Analyze, AsOfJoin, AsOfMatch, CreateMemoryTable, CreateView, DdlStatement, Distinct,
-    DistinctOn, DmlStatement, Execute, Explain, Expr, Extension, Filter, Join, Limit, LogicalPlan,
-    MaterializedCte, MaterializedCtePlan, Partitioning, Prepare, Projection, RecursiveQuery,
-    Repartition, Sort, Statement, Subquery, SubqueryAlias, TableScan, Union, Unnest,
-    UserDefinedLogicalNode, Values, Window, WriteOp, builder::unnest_with_options, dml::CopyTo,
+    Aggregate, Analyze, AsOfJoin, AsOfMatch, Distinct, DistinctOn, Execute, Explain, Expr,
+    Extension, Filter, Join, Limit, LogicalPlan, MaterializedCte, MaterializedCtePlan,
+    Partitioning, Prepare, Projection, RecursiveQuery, Repartition, Sort, Statement, Subquery,
+    SubqueryAlias, TableScan, Union, Unnest, UserDefinedLogicalNode, Values, Window,
+    builder::unnest_with_options,
 };
 
 use crate::common::Result;
@@ -193,79 +193,6 @@ impl TreeNode for LogicalPlan {
                     analyze_categories,
                 })
             }),
-            LogicalPlan::Dml(DmlStatement { table_name, target, op, input, output_schema }) => {
-                input.map_elements(f)?.update_data(|input| {
-                    LogicalPlan::Dml(DmlStatement { table_name, target, op, input, output_schema })
-                })
-            }
-            LogicalPlan::Copy(CopyTo {
-                input,
-                output_url,
-                partition_by,
-                file_type,
-                options,
-                output_schema,
-            }) => input.map_elements(f)?.update_data(|input| {
-                LogicalPlan::Copy(CopyTo {
-                    input,
-                    output_url,
-                    partition_by,
-                    file_type,
-                    options,
-                    output_schema,
-                })
-            }),
-            LogicalPlan::Ddl(ddl) => {
-                match ddl {
-                    DdlStatement::CreateMemoryTable(CreateMemoryTable {
-                        name,
-                        constraints,
-                        input,
-                        if_not_exists,
-                        or_replace,
-                        column_defaults,
-                        temporary,
-                    }) => input.map_elements(f)?.update_data(|input| {
-                        DdlStatement::CreateMemoryTable(CreateMemoryTable {
-                            name,
-                            constraints,
-                            input,
-                            if_not_exists,
-                            or_replace,
-                            column_defaults,
-                            temporary,
-                        })
-                    }),
-                    DdlStatement::CreateView(CreateView {
-                        name,
-                        input,
-                        or_replace,
-                        definition,
-                        temporary,
-                    }) => input.map_elements(f)?.update_data(|input| {
-                        DdlStatement::CreateView(CreateView {
-                            name,
-                            input,
-                            or_replace,
-                            definition,
-                            temporary,
-                        })
-                    }),
-                    // no inputs in these statements
-                    DdlStatement::CreateExternalTable(_)
-                    | DdlStatement::CreateCatalogSchema(_)
-                    | DdlStatement::CreateCatalog(_)
-                    | DdlStatement::CreateExternalCatalog(_)
-                    | DdlStatement::CreateIndex(_)
-                    | DdlStatement::DropTable(_)
-                    | DdlStatement::DropView(_)
-                    | DdlStatement::DropCatalogSchema(_)
-                    | DdlStatement::DropCatalog(_)
-                    | DdlStatement::CreateFunction(_)
-                    | DdlStatement::DropFunction(_) => Transformed::no(ddl),
-                }
-                .update_data(LogicalPlan::Ddl)
-            }
             LogicalPlan::Unnest(Unnest {
                 input,
                 exec_columns: input_columns,
@@ -425,9 +352,6 @@ impl LogicalPlan {
                 Statement::Execute(Execute { parameters, .. }) => parameters.apply_elements(f),
                 _ => Ok(TreeNodeRecursion::Continue),
             },
-            LogicalPlan::Dml(DmlStatement { op: WriteOp::MergeInto(merge_op), .. }) => {
-                merge_op.exprs().apply_ref_elements(f)
-            }
             // plans without expressions
             LogicalPlan::EmptyRelation(_)
             | LogicalPlan::RecursiveQuery(_)
@@ -438,9 +362,6 @@ impl LogicalPlan {
             | LogicalPlan::Explain(_)
             | LogicalPlan::Union(_)
             | LogicalPlan::Distinct(Distinct::All(_))
-            | LogicalPlan::Dml(_)
-            | LogicalPlan::Ddl(_)
-            | LogicalPlan::Copy(_)
             | LogicalPlan::Show(_) => Ok(TreeNodeRecursion::Continue),
         }
     }
@@ -663,24 +584,6 @@ impl LogicalPlan {
                     unnest_with_options(Rc::unwrap_or_clone(input), new_columns, options)
                 })?
             }
-            LogicalPlan::Dml(DmlStatement {
-                table_name,
-                target,
-                op: WriteOp::MergeInto(merge_op),
-                input,
-                output_schema,
-            }) => {
-                let owned_exprs: Vec<Expr> = merge_op.exprs().into_iter().cloned().collect();
-                owned_exprs.map_elements(f)?.transform_data(|new_exprs| {
-                    Ok(Transformed::no(LogicalPlan::Dml(DmlStatement {
-                        table_name,
-                        target,
-                        op: WriteOp::MergeInto(Box::new(merge_op.with_new_exprs(new_exprs)?)),
-                        input,
-                        output_schema,
-                    })))
-                })?
-            }
             // plans without expressions
             LogicalPlan::EmptyRelation(_)
             | LogicalPlan::RecursiveQuery(_)
@@ -691,9 +594,6 @@ impl LogicalPlan {
             | LogicalPlan::Explain(_)
             | LogicalPlan::Union(_)
             | LogicalPlan::Distinct(Distinct::All(_))
-            | LogicalPlan::Dml(_)
-            | LogicalPlan::Ddl(_)
-            | LogicalPlan::Copy(_)
             | LogicalPlan::Show(_) => Transformed::no(self),
         })
     }

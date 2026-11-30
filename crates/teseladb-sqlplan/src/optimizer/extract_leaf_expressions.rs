@@ -40,8 +40,9 @@
 //! [`PushDownFilter`]: crate::optimizer::push_down_filter::PushDownFilter
 //! [`OptimizeProjections`]: crate::optimizer::optimize_projections::OptimizeProjections
 
+use crate::common::HashMap;
 use crate::common::ordered::{IndexMap, IndexSet};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use crate::common::alias::AliasGenerator;
@@ -277,7 +278,7 @@ fn extract_from_plan(
         .collect();
 
     // Build per-input column sets for routing expressions to the correct input
-    let input_column_sets: Vec<std::collections::HashSet<ColumnReference>> =
+    let input_column_sets: Vec<crate::common::HashSet<ColumnReference>> =
         input_schemas.iter().map(|schema| schema_columns(schema.as_ref())).collect();
 
     // Transform expressions via map_expressions with routing
@@ -325,7 +326,7 @@ fn extract_from_plan(
 /// in both sides of a join).
 fn find_owning_input(
     expr: &Expr,
-    input_column_sets: &[std::collections::HashSet<ColumnReference>],
+    input_column_sets: &[crate::common::HashSet<ColumnReference>],
 ) -> Option<usize> {
     let mut found = None;
     for (idx, cols) in input_column_sets.iter().enumerate() {
@@ -345,7 +346,7 @@ fn find_owning_input(
 fn routing_extract(
     expr: Expr,
     extractors: &mut [LeafExpressionExtractor],
-    input_column_sets: &[std::collections::HashSet<ColumnReference>],
+    input_column_sets: &[crate::common::HashSet<ColumnReference>],
 ) -> Result<Transformed<Expr>> {
     expr.transform_down(|e| {
         // Skip expressions already aliased with extracted expression pattern
@@ -401,7 +402,8 @@ fn remap_pairs_and_columns(
     from_schema: &DFSchema,
     to_schema: &DFSchema,
 ) -> Result<ExtractionTarget> {
-    let mut replace_map = HashMap::with_capacity(from_schema.fields().len());
+    let mut replace_map =
+        <HashMap<_, _>>::with_capacity_and_hasher(from_schema.fields().len(), Default::default());
     for ((from_q, from_f), (to_q, to_f)) in from_schema.iter().zip(to_schema.iter()) {
         replace_map.insert(
             qualified_name(from_q, from_f.name()),
@@ -667,7 +669,7 @@ fn build_extraction_projection_impl(
         // every expression of `existing`, so the parent can still read each of
         // these names, and a pass-through column that carries one of them makes
         // the output schema ambiguous.
-        let output_names: std::collections::HashSet<&str> =
+        let output_names: crate::common::HashSet<&str> =
             existing.schema.fields().iter().map(|f| f.name().as_str()).collect();
 
         for col in columns_needed {
@@ -812,7 +814,7 @@ fn merge_would_duplicate_kept_expr(
     // Columns whose `KeepInPlace` definition must stay put; inlining one would
     // duplicate a compute-once expression. Plain columns, pushable exprs, and
     // literals are all cheap to duplicate, so only `KeepInPlace` counts.
-    let kept_columns: std::collections::HashSet<String> = child
+    let kept_columns: crate::common::HashSet<String> = child
         .schema
         .iter()
         .zip(child.expr.iter())
@@ -831,8 +833,8 @@ fn merge_would_duplicate_kept_expr(
     // Count every site that references a kept column. A pair that references the
     // same kept column twice still inlines one copy, so count each pair at most
     // once per column.
-    let mut usage: HashMap<String, usize> = HashMap::new();
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut usage: HashMap<String, usize> = <HashMap<_, _>>::default();
+    let mut seen: crate::common::HashSet<String> = Default::default();
     for (expr, _alias) in pairs {
         seen.clear();
         for col in expr.column_refs() {
@@ -1135,7 +1137,7 @@ fn route_to_inputs(
     pairs: &[(Expr, String)],
     columns: &IndexSet<Column>,
     node: &LogicalPlan,
-    input_column_sets: &[std::collections::HashSet<ColumnReference>],
+    input_column_sets: &[crate::common::HashSet<ColumnReference>],
     input_schemas: &[Rc<DFSchema>],
 ) -> Result<Option<Vec<ExtractionTarget>>> {
     let num_inputs = input_schemas.len();
@@ -1218,7 +1220,7 @@ fn try_push_into_inputs(
 
     // Build per-input schemas and column sets for routing
     let input_schemas: Vec<Rc<DFSchema>> = inputs.iter().map(|i| Rc::clone(i.schema())).collect();
-    let input_column_sets: Vec<std::collections::HashSet<ColumnReference>> =
+    let input_column_sets: Vec<crate::common::HashSet<ColumnReference>> =
         input_schemas.iter().map(|s| schema_columns(s)).collect();
 
     // Route pairs and columns to the appropriate inputs
@@ -2616,7 +2618,7 @@ mod tests {
     /// `None` rather than always returning 0 (the left side).
     #[test]
     fn test_find_owning_input_ambiguous_unqualified_column() {
-        use std::collections::HashSet;
+        use crate::common::HashSet;
 
         // Simulate schema_columns output for two sides of a join where both
         // have a "user" column — each set contains the qualified and

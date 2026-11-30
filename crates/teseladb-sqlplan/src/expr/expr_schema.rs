@@ -8,15 +8,12 @@ use crate::common::error::{
     _not_impl_err as not_impl_err, _plan_err as plan_err, _plan_error as plan_error,
 };
 use crate::common::{Column, ExprSchema, Result, ScalarValue, Spans, SqlError, TableReference};
-use crate::expr::ValueOrLambda;
+use crate::expr::expr::FieldMetadata;
 use crate::expr::expr::{
     AggregateFunction, AggregateFunctionParams, Alias, BinaryExpr, Cast, InList, InSubquery,
-    Lambda, Placeholder, ScalarFunction, TryCast, Unnest, WindowFunction, WindowFunctionParams,
+    Placeholder, ScalarFunction, TryCast, Unnest, WindowFunction, WindowFunctionParams,
     in_subquery_tuple_values,
 };
-use crate::expr::expr::{FieldMetadata, LambdaVariable};
-use crate::expr::higher_order_function::HigherOrderReturnFieldArgs;
-use crate::expr::type_coercion::functions::value_fields_with_higher_order_udf_and_lambdas;
 use crate::expr::type_coercion::functions::{UDFCoercionExt, fields_with_udf};
 use crate::expr::type_coercion::other::get_coerce_type_for_case_expression;
 use crate::expr::udf::ReturnFieldArgs;
@@ -253,14 +250,6 @@ impl ExprSchemable for Expr {
                 // Grouping sets do not really have a type and do not appear in projections
                 Ok(DataType::Null)
             }
-            Expr::HigherOrderFunction(_func) => Ok(self.to_field(schema)?.1.data_type().clone()),
-            Expr::Lambda(_lambda) => Ok(DataType::Null),
-            Expr::LambdaVariable(LambdaVariable { field, .. }) => match field {
-                Some(f) => Ok(f.data_type().clone()),
-                // If the lambda variable's field hasn't been specified, treat it as
-                // null (unspecified lambda variables generate an error during planning)
-                None => Ok(DataType::Null),
-            },
         }
     }
 
@@ -433,14 +422,6 @@ impl ExprSchemable for Expr {
                 // in projections
                 Ok(true)
             }
-            Expr::HigherOrderFunction(_func) => Ok(self.to_field(input_schema)?.1.is_nullable()),
-            Expr::Lambda(_lambda) => Ok(true),
-            Expr::LambdaVariable(LambdaVariable { field, .. }) => match field {
-                Some(f) => Ok(f.is_nullable()),
-                // If the lambda variable's field hasn't been specified, treat it as
-                // null (unspecified lambda variables generate an error during planning)
-                None => Ok(true),
-            },
         }
     }
 
@@ -626,9 +607,6 @@ impl ExprSchemable for Expr {
             Expr::TryCast(TryCast { expr, field }) => {
                 expr.to_field(schema).map(|(_table_ref, src)| cast_output_field(&src, field, true))
             }
-            Expr::LambdaVariable(LambdaVariable { field: Some(field), .. }) => {
-                Ok(Rc::clone(field).renamed(&schema_name))
-            }
             Expr::Unnest(Unnest { expr, .. }) => {
                 let nullable = self.nullable(schema)?;
                 match expr.get_type(schema)? {
@@ -652,51 +630,11 @@ impl ExprSchemable for Expr {
             | Expr::SetComparison(_)
             | Expr::Wildcard { .. }
             | Expr::GroupingSet(_)
-            | Expr::Placeholder(_)
-            | Expr::Lambda(_)
-            | Expr::LambdaVariable(_) => Ok(Rc::new(Field::new(
+            | Expr::Placeholder(_) => Ok(Rc::new(Field::new(
                 &schema_name,
                 self.get_type(schema)?,
                 self.nullable(schema)?,
             ))),
-            Expr::HigherOrderFunction(func) => {
-                let arg_fields = func
-                    .args
-                    .iter()
-                    .map(|arg| match arg {
-                        Expr::Lambda(Lambda { params: _, body }) => {
-                            // use the name of the lambda instead of just the body to help with debugging
-                            Ok(ValueOrLambda::Lambda(Rc::new(Field::new(
-                                arg.qualified_name().1,
-                                body.get_type(schema)?,
-                                body.nullable(schema)?,
-                            ))))
-                        }
-                        _ => Ok(ValueOrLambda::Value(arg.to_field(schema)?.1)),
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-
-                let new_fields = value_fields_with_higher_order_udf_and_lambdas(
-                    &arg_fields,
-                    func.func.as_ref(),
-                )?;
-
-                let arguments = func
-                    .args
-                    .iter()
-                    .map(|e| match e {
-                        Expr::Literal(sv, _) => Some(sv),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>();
-
-                let args = HigherOrderReturnFieldArgs {
-                    arg_fields: &new_fields,
-                    scalar_arguments: &arguments,
-                };
-
-                func.func.return_field_from_args(args)
-            }
         }?;
 
         Ok((
@@ -848,7 +786,7 @@ pub fn cast_subquery_columns(subquery: Subquery, cast_to_types: &[DataType]) -> 
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use crate::common::HashMap;
 
     use super::*;
     use crate::expr::logical_plan::builder::LogicalTableSource;
@@ -1140,7 +1078,7 @@ mod tests {
 
     #[test]
     fn test_expr_metadata() {
-        let mut meta = HashMap::new();
+        let mut meta = <HashMap<_, _>>::default();
         meta.insert("bar".to_string(), "buzz".to_string());
         let meta = FieldMetadata::from(meta);
         let expr = col("foo");
@@ -1157,7 +1095,7 @@ mod tests {
 
         let schema = DFSchema::from_unqualified_fields(
             vec![meta.add_to_field(Field::new("foo", DataType::Int32, true))].into(),
-            HashMap::new(),
+            <HashMap<_, _>>::default(),
         )
         .unwrap();
 
@@ -1173,7 +1111,7 @@ mod tests {
     #[test]
     fn test_alias_metadata_is_preserved_in_field_metadata() {
         let schema = MockExprSchema::new().with_data_type(DataType::Int32);
-        let alias_metadata = FieldMetadata::from(HashMap::from([(
+        let alias_metadata = FieldMetadata::from(<HashMap<_, _>>::from_iter([(
             "some_key".to_string(),
             "some_value".to_string(),
         )]));
@@ -1207,18 +1145,19 @@ mod tests {
             }
         }
 
-        let schema = CountingSchema {
-            field: Rc::new(Field::new("value", DataType::Int32, false).with_metadata(
-                HashMap::from([
-                    ("override".to_string(), "base".to_string()),
-                    ("keep".to_string(), "base".to_string()),
-                ]),
-            )),
-            lookups: std::cell::Cell::new(0),
-        };
+        let schema =
+            CountingSchema {
+                field: Rc::new(Field::new("value", DataType::Int32, false).with_metadata(
+                    <HashMap<_, _>>::from_iter([
+                        ("override".to_string(), "base".to_string()),
+                        ("keep".to_string(), "base".to_string()),
+                    ]),
+                )),
+                lookups: std::cell::Cell::new(0),
+            };
         let mut expr = col("value");
         for index in 0..12 {
-            let metadata = Some(FieldMetadata::from(HashMap::from([(
+            let metadata = Some(FieldMetadata::from(<HashMap<_, _>>::from_iter([(
                 "override".to_string(),
                 index.to_string(),
             )])));
@@ -1248,7 +1187,7 @@ mod tests {
     fn test_expr_placeholder() {
         let schema = MockExprSchema::new();
 
-        let mut placeholder_meta = HashMap::new();
+        let mut placeholder_meta = <HashMap<_, _>>::default();
         placeholder_meta.insert("bar".to_string(), "buzz".to_string());
         let placeholder_meta = FieldMetadata::from(placeholder_meta);
 
@@ -1427,7 +1366,7 @@ mod tests {
 
     #[test]
     fn test_scalar_variable() {
-        let mut meta = HashMap::new();
+        let mut meta = <HashMap<_, _>>::default();
         meta.insert("bar".to_string(), "buzz".to_string());
         let meta = FieldMetadata::from(meta);
 
@@ -1463,7 +1402,7 @@ mod tests {
             let cast_name = if use_try_cast { "TryCast" } else { "Cast" };
 
             // Create a schema with a field that has extension type metadata
-            let mut source_meta = HashMap::new();
+            let mut source_meta = <HashMap<_, _>>::default();
             source_meta.insert(EXTENSION_TYPE_NAME_KEY.to_string(), "arrow.uuid".to_string());
             source_meta.insert("custom_key".to_string(), "custom_value".to_string());
 
@@ -1497,7 +1436,7 @@ mod tests {
             }
 
             // Test 2: Cast to a field with explicit metadata uses target metadata exactly
-            let mut target_meta = HashMap::new();
+            let mut target_meta = <HashMap<_, _>>::default();
             target_meta.insert(EXTENSION_TYPE_NAME_KEY.to_string(), "arrow.json".to_string());
             target_meta.insert(EXTENSION_TYPE_METADATA_KEY.to_string(), "{}".to_string());
 

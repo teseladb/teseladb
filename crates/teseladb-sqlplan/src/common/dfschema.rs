@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use std::collections::{BTreeSet, HashSet};
+use crate::common::HashSet;
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fmt::{Display, Formatter};
 use std::hash::Hash;
@@ -1269,7 +1270,7 @@ pub fn qualified_name(qualifier: Option<&TableReference>, name: &str) -> String 
 #[cfg(test)]
 mod tests {
     use crate::assert_contains;
-    use std::collections::HashMap;
+    use crate::common::HashMap;
 
     use super::*;
 
@@ -1401,7 +1402,7 @@ mod tests {
                 (Some("t0".into()), Rc::new(Field::new("c0", DataType::Boolean, true))),
                 (None, Rc::new(Field::new("c1", DataType::Boolean, true))),
             ],
-            HashMap::new(),
+            <HashMap<_, _>>::default(),
         )?;
         assert_eq!("fields:[t0.c0, c1], metadata:{}", schema.to_string());
         Ok(())
@@ -1568,11 +1569,11 @@ mod tests {
     }
     #[test]
     fn test_dfschema_to_schema_conversion() {
-        let mut a_metadata = HashMap::new();
+        let mut a_metadata = <HashMap<_, _>>::default();
         a_metadata.insert("key".to_string(), "value".to_string());
         let a_field = Field::new("a", DataType::Int64, false).with_metadata(a_metadata);
 
-        let mut b_metadata = HashMap::new();
+        let mut b_metadata = <HashMap<_, _>>::default();
         b_metadata.insert("key".to_string(), "value".to_string());
         let b_field = Field::new("b", DataType::Int64, false).with_metadata(b_metadata);
 
@@ -2030,7 +2031,7 @@ mod tests {
                 Field::new("active", DataType::Boolean, false),
             ]
             .into(),
-            HashMap::new(),
+            <HashMap<_, _>>::default(),
         )
         .unwrap();
 
@@ -2090,7 +2091,7 @@ mod tests {
                 Field::new("score", DataType::Decimal128(10, 2), true),
             ]
             .into(),
-            HashMap::new(),
+            <HashMap<_, _>>::default(),
         )
         .unwrap();
 
@@ -2175,7 +2176,7 @@ mod tests {
                 ),
             ]
             .into(),
-            HashMap::new(),
+            <HashMap<_, _>>::default(),
         )
         .unwrap();
 
@@ -2209,7 +2210,7 @@ mod tests {
                 (Some("table2".into()), Rc::new(Field::new("score", DataType::Float64, true))),
                 (None, Rc::new(Field::new("active", DataType::Boolean, false))),
             ],
-            HashMap::new(),
+            <HashMap<_, _>>::default(),
         )
         .unwrap();
 
@@ -2246,9 +2247,11 @@ mod tests {
             false,
         );
 
-        let schema =
-            DFSchema::from_unqualified_fields(vec![array_of_map_field].into(), HashMap::new())
-                .unwrap();
+        let schema = DFSchema::from_unqualified_fields(
+            vec![array_of_map_field].into(),
+            <HashMap<_, _>>::default(),
+        )
+        .unwrap();
 
         let output = schema.tree_string();
 
@@ -2388,7 +2391,7 @@ mod tests {
                 deeply_nested,
             ]
             .into(),
-            HashMap::new(),
+            <HashMap<_, _>>::default(),
         )
         .unwrap();
 
@@ -2460,7 +2463,7 @@ mod tests {
                 ),
             ]
             .into(),
-            HashMap::new(),
+            <HashMap<_, _>>::default(),
         )
         .unwrap();
 

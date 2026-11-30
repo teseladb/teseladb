@@ -17,8 +17,8 @@
 
 //! Options used to control metadata parsing
 
-use std::collections::HashSet;
 use std::rc::Rc;
+use teseladb_columns::hash_table::HashSet;
 
 use crate::format::schema::types::SchemaDescPtr;
 
@@ -68,7 +68,8 @@ impl ParquetStatisticsPolicy {
         if keep.is_empty() {
             Self::SkipAll
         } else {
-            let mut keep_set = HashSet::<usize>::with_capacity(keep.len());
+            let mut keep_set =
+                HashSet::<usize>::with_capacity_and_hasher(keep.len(), Default::default());
             keep_set.extend(keep.iter());
             Self::SkipExcept(Rc::new(keep_set))
         }

@@ -33,8 +33,8 @@ use teseladb_sqlplan::plan_err;
 
 use super::compile_regex;
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::rc::Rc;
+use teseladb_sqlplan::common::HashMap;
 
 /// The SQL function `regexp_replace`.
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -374,7 +374,7 @@ where
     // and args is a sequence of 3 or 4 elements.
 
     // creating Regex is expensive so create hashmap for memoization
-    let mut patterns: HashMap<String, Regex> = HashMap::new();
+    let mut patterns: HashMap<String, Regex> = <HashMap<_, _>>::default();
 
     let datatype = string_array.data_type().to_owned();
 

@@ -4,8 +4,8 @@
 //! A query's ticket carries its text, so any node can serve it. Prepared statements are the connection's, by a
 //! handle the service gives. Writes (`CommandStatementUpdate`, `DoPut`) are refused: the SQL of the node only reads.
 
-use std::collections::HashMap;
 use std::rc::Rc;
+use teseladb_columns::hash_table::HashMap;
 
 use teseladb_columns::array::{
     ArrayRef, BinaryArray, RecordBatch, StringArray, UInt32Array, UnionArray, make_array,

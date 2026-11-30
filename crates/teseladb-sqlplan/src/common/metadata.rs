@@ -367,7 +367,7 @@ impl FieldMetadata {
     }
 
     /// Convert this `FieldMetadata` into a `HashMap<String, String>`
-    pub fn to_hashmap(&self) -> std::collections::HashMap<String, String> {
+    pub fn to_hashmap(&self) -> crate::common::HashMap<String, String> {
         (&self.inner).into()
     }
 
@@ -428,21 +428,7 @@ impl From<BTreeMap<String, String>> for FieldMetadata {
     }
 }
 
-impl From<std::collections::HashMap<String, String>> for FieldMetadata {
-    fn from(map: std::collections::HashMap<String, String>) -> Self {
-        Self { inner: Metadata::from(map) }
-    }
-}
-
-/// From reference
-impl From<&std::collections::HashMap<String, String>> for FieldMetadata {
-    fn from(map: &std::collections::HashMap<String, String>) -> Self {
-        let inner = map.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        Self::new(inner)
-    }
-}
-
-/// From hashbrown map
+/// From a map with the node's hasher.
 impl From<HashMap<String, String>> for FieldMetadata {
     fn from(map: HashMap<String, String>) -> Self {
         Self { inner: map.into_iter().collect() }
@@ -462,13 +448,15 @@ mod tests {
     #[test]
     fn coerced_fields_metadata_merges_with_earlier_precedence() {
         let a =
-            Field::new("a", DataType::Binary, true).with_metadata(std::collections::HashMap::from(
-                [("k".to_string(), "v1".to_string()), ("only_a".to_string(), "a".to_string())],
-            ));
+            Field::new("a", DataType::Binary, true).with_metadata(crate::common::HashMap::from([
+                ("k".to_string(), "v1".to_string()),
+                ("only_a".to_string(), "a".to_string()),
+            ]));
         let b =
-            Field::new("b", DataType::Binary, true).with_metadata(std::collections::HashMap::from(
-                [("k".to_string(), "v2".to_string()), ("only_b".to_string(), "b".to_string())],
-            ));
+            Field::new("b", DataType::Binary, true).with_metadata(crate::common::HashMap::from([
+                ("k".to_string(), "v2".to_string()),
+                ("only_b".to_string(), "b".to_string()),
+            ]));
         let result = coerced_fields_metadata([&a, &b]).unwrap();
         assert_eq!(result.inner().get("k").map(String::as_str), Some("v1"));
         assert_eq!(result.inner().get("only_a").map(String::as_str), Some("a"));
@@ -479,7 +467,7 @@ mod tests {
     fn coerced_fields_metadata_skips_null_typed_fields() {
         let null = Field::new("null", DataType::Null, true);
         let b = Field::new("b", DataType::Binary, true)
-            .with_metadata(std::collections::HashMap::from([("k".to_string(), "v".to_string())]));
+            .with_metadata(crate::common::HashMap::from([("k".to_string(), "v".to_string())]));
         let result = coerced_fields_metadata([&null, &b]).unwrap();
         assert_eq!(result.inner().get("k").map(String::as_str), Some("v"));
     }
@@ -494,13 +482,13 @@ mod tests {
     #[test]
     fn coerced_fields_metadata_errors_on_differing_extension_names() {
         let a =
-            Field::new("a", DataType::Binary, true).with_metadata(std::collections::HashMap::from(
-                [(EXTENSION_TYPE_NAME_KEY.to_string(), "arrow.json".to_string())],
-            ));
+            Field::new("a", DataType::Binary, true).with_metadata(crate::common::HashMap::from([
+                (EXTENSION_TYPE_NAME_KEY.to_string(), "arrow.json".to_string()),
+            ]));
         let b =
-            Field::new("b", DataType::Binary, true).with_metadata(std::collections::HashMap::from(
-                [(EXTENSION_TYPE_NAME_KEY.to_string(), "geoarrow.wkb".to_string())],
-            ));
+            Field::new("b", DataType::Binary, true).with_metadata(crate::common::HashMap::from([
+                (EXTENSION_TYPE_NAME_KEY.to_string(), "geoarrow.wkb".to_string()),
+            ]));
         let err = coerced_fields_metadata([&a, &b]).unwrap_err();
         assert!(err.to_string().contains("arrow.json"), "{err}");
         assert!(err.to_string().contains("geoarrow.wkb"), "{err}");
@@ -513,15 +501,14 @@ mod tests {
         // tolerated, and a bare extension name never picks up another
         // field's parameters.
         let a =
-            Field::new("a", DataType::Binary, true).with_metadata(std::collections::HashMap::from(
-                [(EXTENSION_TYPE_NAME_KEY.to_string(), "ext.type".to_string())],
-            ));
-        let b = Field::new("b", DataType::Binary, true).with_metadata(
-            std::collections::HashMap::from([
+            Field::new("a", DataType::Binary, true).with_metadata(crate::common::HashMap::from([
+                (EXTENSION_TYPE_NAME_KEY.to_string(), "ext.type".to_string()),
+            ]));
+        let b =
+            Field::new("b", DataType::Binary, true).with_metadata(crate::common::HashMap::from([
                 (EXTENSION_TYPE_NAME_KEY.to_string(), "ext.type".to_string()),
                 (EXTENSION_TYPE_METADATA_KEY.to_string(), "{\"param\": 1}".to_string()),
-            ]),
-        );
+            ]));
         let result = coerced_fields_metadata([&a, &b]).unwrap();
         assert_eq!(
             result.inner().get(EXTENSION_TYPE_NAME_KEY).map(String::as_str),

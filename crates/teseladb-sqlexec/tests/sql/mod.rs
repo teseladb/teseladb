@@ -26,9 +26,7 @@ use teseladb_sqlplan::common::config::ConfigOptions;
 use teseladb_sqlplan::common::{Result, ScalarValue, SqlError, TableReference};
 use teseladb_sqlplan::expr::logical_plan::builder::table_source;
 use teseladb_sqlplan::expr::planner::{ContextProvider, ExprPlanner};
-use teseladb_sqlplan::expr::{
-    AggregateUDF, HigherOrderUDF, LogicalPlan, ScalarUDF, TableSource, WindowUDF,
-};
+use teseladb_sqlplan::expr::{AggregateUDF, LogicalPlan, ScalarUDF, TableSource, WindowUDF};
 use teseladb_sqlplan::optimizer::evaluator::set_physical_expr_creator;
 use teseladb_sqlplan::optimizer::{Analyzer, Optimizer, OptimizerConfig, OptimizerContext};
 use teseladb_sqlplan::sql::planner::SqlToRel;
@@ -37,7 +35,6 @@ use teseladb_sqlplan::sql::planner::SqlToRel;
 pub struct Catalogue {
     tables: HashMap<String, (SchemaRef, Vec<Batch>, Vec<RangeInfo>)>,
     scalars: HashMap<String, Rc<ScalarUDF>>,
-    higher: HashMap<String, Rc<HigherOrderUDF>>,
     aggregates: HashMap<String, Rc<AggregateUDF>>,
     windows: HashMap<String, Rc<WindowUDF>>,
     planners: Vec<Rc<dyn ExprPlanner>>,
@@ -73,10 +70,6 @@ impl Catalogue {
                 scalars.insert(name.to_owned(), Rc::clone(&function));
             }
         }
-        let higher = teseladb_sqlfn::scalar::nested::all_default_higher_order_functions()
-            .into_iter()
-            .map(|function| (function.name().to_owned(), function))
-            .collect();
         let mut aggregates = HashMap::new();
         for function in teseladb_sqlfn::aggregate::all_default_aggregate_functions() {
             for name in std::iter::once(function.name())
@@ -96,7 +89,6 @@ impl Catalogue {
         Self {
             tables: HashMap::new(),
             scalars,
-            higher,
             aggregates,
             windows,
             planners: expr_planners(),
@@ -214,10 +206,6 @@ impl ContextProvider for Catalogue {
         self.scalars.get(name).cloned()
     }
 
-    fn get_higher_order_meta(&self, name: &str) -> Option<Rc<HigherOrderUDF>> {
-        self.higher.get(name).cloned()
-    }
-
     fn get_aggregate_meta(&self, name: &str) -> Option<Rc<AggregateUDF>> {
         self.aggregates.get(name).cloned()
     }
@@ -240,10 +228,6 @@ impl ContextProvider for Catalogue {
 
     fn udf_names(&self) -> Vec<String> {
         self.scalars.keys().cloned().collect()
-    }
-
-    fn higher_order_function_names(&self) -> Vec<String> {
-        self.higher.keys().cloned().collect()
     }
 
     fn udaf_names(&self) -> Vec<String> {

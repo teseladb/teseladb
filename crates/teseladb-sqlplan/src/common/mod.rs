@@ -25,10 +25,8 @@ pub mod datatype;
 /// What a statement is told about itself: errors, warnings and where they point.
 pub mod diagnostic;
 pub mod display;
-pub mod encryption;
 pub mod error;
 pub mod extensions;
-pub mod file_options;
 pub mod float_semantics;
 /// How values are shown and how `EXPLAIN` is asked to show a plan.
 pub mod format;
@@ -39,9 +37,6 @@ pub mod metadata;
 /// Casts between structs, field by field.
 pub mod nested_struct;
 mod null_equality;
-/// The choices a Parquet file is written with, as options.
-pub mod parquet_config;
-pub mod parsers;
 /// Statistics by which whole containers of rows are discarded before they are read.
 pub mod pruning;
 pub mod rounding;
@@ -65,10 +60,6 @@ pub use display::human_readable::{
 };
 pub use error::{
     Result, SchemaError, SharedResult, SqlError, field_not_found, unqualified_field_not_found,
-};
-pub use file_options::file_type::{
-    DEFAULT_ARROW_EXTENSION, DEFAULT_AVRO_EXTENSION, DEFAULT_CSV_EXTENSION, DEFAULT_JSON_EXTENSION,
-    DEFAULT_PARQUET_EXTENSION, GetExt,
 };
 pub use functional_dependencies::{
     Constraint, Constraints, Dependency, FunctionalDependence, FunctionalDependencies,
@@ -105,10 +96,8 @@ pub mod ordered;
 pub use hasher::DefaultHashBuilder;
 
 // The HashMap and HashSet implementations that should be used as the uniform defaults
-/// The map of the plan: the standard one with the hasher of the node.
-pub type HashMap<K, V, S = DefaultHashBuilder> = std::collections::HashMap<K, V, S>;
-/// The set of the plan: the standard one with the hasher of the node.
-pub type HashSet<T, S = DefaultHashBuilder> = std::collections::HashSet<T, S>;
+/// The map and the set of the plan: the standard ones with the hasher of the node, as the columns name them.
+pub use teseladb_columns::hash_table::{HashMap, HashSet};
 /// The entry of a map of the plan.
 pub mod hash_map {
     pub use std::collections::hash_map::Entry;

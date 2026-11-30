@@ -4,9 +4,9 @@
 
 //! Logical Expressions: [`Expr`]
 
+use crate::common::HashSet;
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::HashSet;
 use std::fmt::{self, Display, Formatter, Write};
 use std::hash::{Hash, Hasher};
 use std::mem;
@@ -14,10 +14,8 @@ use std::rc::Rc;
 
 use crate::expr::expr_fn::binary_expr;
 use crate::expr::function::WindowFunctionSimplification;
-use crate::expr::higher_order_function::{HigherOrderUDF, resolve_lambda_variables};
 use crate::expr::logical_plan::Subquery;
-use crate::expr::type_coercion::functions::value_fields_with_higher_order_udf;
-use crate::expr::{AggregateUDF, LambdaParametersProgress, ValueOrLambda, Volatility};
+use crate::expr::{AggregateUDF, Volatility};
 use crate::expr::{ExprSchemable, Operator, Signature, WindowFrame, WindowUDF};
 
 use crate::common::cse::{HashNode, NormalizeEq, Normalizeable};
@@ -27,9 +25,7 @@ use crate::common::metadata::format_type_and_metadata;
 use crate::common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeContainer, TreeNodeRecursion,
 };
-use crate::common::{
-    Column, DFSchema, ExprSchema, HashMap, Result, ScalarValue, Spans, TableReference,
-};
+use crate::common::{Column, DFSchema, HashMap, Result, ScalarValue, Spans, TableReference};
 use crate::expr_common::placement::ExpressionPlacement;
 use crate::function_args::window::field::WindowUDFFieldArgs;
 use teseladb_columns::datatypes::{DataType, Field, FieldRef, Metadata};
@@ -394,130 +390,6 @@ pub enum Expr {
     OuterReferenceColumn(FieldRef, Column),
     /// Unnest expression
     Unnest(Unnest),
-    /// Call a higher order function with a set of arguments.
-    ///
-    /// For example, `array_transform([1,2,3], v -> v+1)` would be equivalent to:
-    ///
-    /// ```text
-    /// HigherOrderFunction(array_transform)
-    /// ├── args[0]: Literal([1,2,3])
-    /// └── args[1]: Lambda
-    ///     ├── params: ["v"]
-    ///     └── body: BinaryExpr(+)
-    ///         ├── LambdaVariable("v")
-    ///         └── Literal(1)
-    /// ```
-    HigherOrderFunction(HigherOrderFunction),
-    /// A Lambda expression with a set of parameters names and a body
-    Lambda(Lambda),
-    /// A named reference to a lambda parameter
-    LambdaVariable(LambdaVariable),
-}
-
-/// Invoke a [`HigherOrderUDF`] with a set of arguments
-#[derive(Clone, Eq, PartialOrd, Debug)]
-pub struct HigherOrderFunction {
-    /// The function
-    pub func: Rc<HigherOrderUDF>,
-    /// List of expressions to feed to the functions as arguments
-    pub args: Vec<Expr>,
-}
-
-impl HigherOrderFunction {
-    /// Create a new `HigherOrderFunction` from a [`HigherOrderUDF`]
-    pub fn new(func: Rc<HigherOrderUDF>, args: Vec<Expr>) -> Self {
-        Self { func, args }
-    }
-
-    /// The name of the function.
-    pub fn name(&self) -> &str {
-        self.func.name()
-    }
-
-    /// Invokes the inner function [`crate::expr::HigherOrderUDFImpl::lambda_parameters`]
-    /// using the arguments of this invocation. This expression lambda
-    /// variables must be already resolved either by coming from the
-    /// default sql planner or by calling [Expr::resolve_lambda_variables]
-    /// or [LogicalPlan::resolve_lambda_variables]
-    ///
-    /// [LogicalPlan::resolve_lambda_variables]: crate::expr::LogicalPlan::resolve_lambda_variables
-    pub fn lambda_parameters(&self, schema: &dyn ExprSchema) -> Result<Vec<Vec<FieldRef>>> {
-        let args = self
-            .args
-            .iter()
-            .map(|e| match e {
-                Expr::Lambda(lambda) => {
-                    Ok(ValueOrLambda::Lambda(Some(lambda.body.to_field(schema)?.1)))
-                }
-                _ => Ok(ValueOrLambda::Value(e.to_field(schema)?.1)),
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        let coerced_fields = value_fields_with_higher_order_udf(&args, self.func.as_ref())?;
-
-        match self.func.lambda_parameters(0, &coerced_fields)? {
-            LambdaParametersProgress::Partial(_) => plan_err!(
-                "{} lambda_parameters returned a partial result when the return type of all it's lambdas were provided",
-                self.name()
-            ),
-            LambdaParametersProgress::Complete(items) => Ok(items),
-        }
-    }
-}
-
-impl Hash for HigherOrderFunction {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.func.hash(state);
-        self.args.hash(state);
-    }
-}
-
-impl PartialEq for HigherOrderFunction {
-    fn eq(&self, other: &Self) -> bool {
-        self.func.as_ref() == other.func.as_ref() && self.args == other.args
-    }
-}
-
-/// A named reference to a lambda parameter which includes it's own [`FieldRef`],
-/// which is used to implement [`ExprSchemable`], for example. It is an option only to make
-/// easier for `expr_api` users to construct lambda variables, but any expression
-/// tree or [`LogicalPlan`] containing unresolved variables must be resolved before
-/// usage with either [`Expr::resolve_lambda_variables`] or
-/// [`LogicalPlan::resolve_lambda_variables`]. The default SQL planner produces
-/// already resolved variables and no further resolving is required.
-///
-/// After resolving, if any argument from the lambda function which this
-/// variables originates from have it's field changed (type, nullability,
-/// metadata, etc), the resolved variable may became outdated and must be
-/// resolved again.
-///
-/// [`LogicalPlan`]: crate::expr::LogicalPlan
-/// [`LogicalPlan::resolve_lambda_variables`]: crate::expr::LogicalPlan::resolve_lambda_variables
-#[derive(Clone, PartialEq, PartialOrd, Eq, Debug, Hash)]
-pub struct LambdaVariable {
-    /// The name of the variable.
-    pub name: String,
-    /// The field of the variable, once the lambda it belongs to is resolved.
-    pub field: Option<FieldRef>,
-    /// Where the variable is written in the statement.
-    pub spans: Spans,
-}
-
-impl LambdaVariable {
-    /// Create a lambda variable from a name and an optional field.
-    /// If the field is none, the expression tree or LogicalPlan which
-    /// owns this variable must be resolved before usage with either
-    /// [`Expr::resolve_lambda_variables`] or [`LogicalPlan::resolve_lambda_variables`].
-    ///
-    /// [`LogicalPlan::resolve_lambda_variables`]: crate::expr::LogicalPlan::resolve_lambda_variables
-    pub fn new(name: String, field: Option<FieldRef>) -> Self {
-        Self { name, field, spans: Spans::new() }
-    }
-
-    /// The places of the statement the variable is written at, to change them.
-    pub fn spans_mut(&mut self) -> &mut Spans {
-        &mut self.spans
-    }
 }
 
 impl Default for Expr {
@@ -1436,22 +1308,6 @@ impl GroupingSet {
     }
 }
 
-/// A Lambda expression with a set of parameters names and a body
-#[derive(Clone, PartialEq, Eq, PartialOrd, Hash, Debug)]
-pub struct Lambda {
-    /// The parameters names
-    pub params: Vec<String>,
-    /// The body expression
-    pub body: Box<Expr>,
-}
-
-impl Lambda {
-    /// Create a new lambda expression
-    pub fn new(params: Vec<String>, body: Expr) -> Self {
-        Self { params, body: Box::new(body) }
-    }
-}
-
 /// The items of a slice shown one after another, with a comma and a space between two.
 pub fn display_comma_separated<T>(slice: &[T]) -> String
 where
@@ -1658,9 +1514,6 @@ impl Expr {
             #[expect(deprecated)]
             Expr::Wildcard { .. } => "Wildcard",
             Expr::Unnest { .. } => "Unnest",
-            Expr::HigherOrderFunction { .. } => "HigherOrderFunction",
-            Expr::Lambda { .. } => "Lambda",
-            Expr::LambdaVariable { .. } => "LambdaVariable",
         }
     }
 
@@ -1998,7 +1851,7 @@ impl Expr {
     /// assert!(refs.contains(&Column::new_unqualified("b")));
     /// ```
     pub fn column_refs(&self) -> HashSet<&Column> {
-        let mut using_columns = HashSet::new();
+        let mut using_columns = <HashSet<_>>::default();
         self.add_column_refs(&mut using_columns);
         using_columns
     }
@@ -2082,7 +1935,6 @@ impl Expr {
                 WindowFunctionDefinition::AggregateUDF(func) => func.signature().volatility,
                 WindowFunctionDefinition::WindowUDF(func) => func.signature().volatility,
             },
-            Expr::HigherOrderFunction(func) => func.func.signature().volatility,
             _ => return false,
         };
         volatility == Volatility::Volatile
@@ -2170,7 +2022,6 @@ impl Expr {
     pub fn short_circuits(&self) -> bool {
         match self {
             Expr::ScalarFunction(ScalarFunction { func, .. }) => func.short_circuits(),
-            Expr::HigherOrderFunction(HigherOrderFunction { func, .. }) => func.short_circuits(),
             Expr::BinaryExpr(BinaryExpr { op, .. }) => {
                 matches!(op, Operator::And | Operator::Or)
             }
@@ -2210,9 +2061,7 @@ impl Expr {
             | Expr::Wildcard { .. }
             | Expr::WindowFunction(..)
             | Expr::Literal(..)
-            | Expr::Placeholder(..)
-            | Expr::Lambda(..)
-            | Expr::LambdaVariable(..) => false,
+            | Expr::Placeholder(..) => false,
         }
     }
 
@@ -2230,17 +2079,6 @@ impl Expr {
     /// Check if the Expr is literal and get the literal value if it is.
     pub fn as_literal(&self) -> Option<&ScalarValue> {
         if let Expr::Literal(lit, _) = self { Some(lit) } else { None }
-    }
-
-    /// Return a `Expr` with all [`LambdaVariable`] resolved only if all of them
-    /// are contained in the subtree of the [`HigherOrderFunction`] it originates from,
-    /// otherwise returns an error
-    pub fn resolve_lambda_variables(self, schema: &DFSchema) -> Result<Transformed<Expr>> {
-        resolve_lambda_variables(
-            self,
-            schema,
-            &mut HashMap::with_hasher(crate::common::DefaultHashBuilder::default()),
-        )
     }
 }
 
@@ -2727,16 +2565,6 @@ impl HashNode for Expr {
             Expr::Unnest(Unnest { expr: _expr, outer }) => {
                 outer.hash(state);
             }
-            Expr::HigherOrderFunction(HigherOrderFunction { func, args: _args }) => {
-                func.hash(state);
-            }
-            Expr::Lambda(Lambda { params, body: _ }) => {
-                params.hash(state);
-            }
-            Expr::LambdaVariable(LambdaVariable { name, field, spans: _ }) => {
-                name.hash(state);
-                field.hash(state);
-            }
         }
     }
 }
@@ -3008,20 +2836,6 @@ impl Display for SchemaDisplay<'_> {
                     }
                 }
             }
-            Expr::HigherOrderFunction(HigherOrderFunction { func, args }) => {
-                match func.schema_name(args) {
-                    Ok(name) => {
-                        write!(f, "{name}")
-                    }
-                    Err(e) => {
-                        write!(f, "got error from schema_name {e}")
-                    }
-                }
-            }
-            Expr::Lambda(Lambda { params, body }) => {
-                write!(f, "({}) -> {}", display_comma_separated(params), SchemaDisplay(body))
-            }
-            Expr::LambdaVariable(c) => f.write_str(&c.name),
         }
     }
 }
@@ -3152,9 +2966,6 @@ impl Display for SqlDisplay<'_> {
                         write!(f, "got error from schema_name {e}")
                     }
                 }
-            }
-            Expr::Lambda(Lambda { params, body }) => {
-                write!(f, "({}) -> {}", params.join(", "), SchemaDisplay(body))
             }
             _ => write!(f, "{}", self.0),
         }
@@ -3430,11 +3241,6 @@ impl Display for Expr {
             Expr::Unnest(Unnest { expr, .. }) => {
                 write!(f, "{UNNEST_COLUMN_PREFIX}({expr})")
             }
-            Expr::HigherOrderFunction(fun) => fmt_function(f, fun.name(), false, &fun.args, true),
-            Expr::Lambda(Lambda { params, body }) => {
-                write!(f, "({}) -> {body}", params.join(", "))
-            }
-            Expr::LambdaVariable(c) => f.write_str(&c.name),
         }
     }
 }
@@ -4062,7 +3868,7 @@ mod test {
 
     #[test]
     fn test_unalias_nested_respects_user_metadata() {
-        use std::collections::HashMap;
+        use crate::common::HashMap;
 
         let base_expr = col("id");
 
@@ -4076,7 +3882,7 @@ mod test {
             Expr::Alias(empty_metadata_alias.with_metadata(Some(FieldMetadata::default())));
         assert_eq!(empty_metadata_alias.unalias_nested().data, base_expr);
 
-        let user_metadata = FieldMetadata::from(HashMap::from([(
+        let user_metadata = FieldMetadata::from(<HashMap<_, _>>::from_iter([(
             "some_key".to_string(),
             "some_value".to_string(),
         )]));

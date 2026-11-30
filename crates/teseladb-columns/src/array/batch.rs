@@ -899,8 +899,8 @@ mod tests {
     };
     use crate::buffer::{Buffer, NullBuffer, ToByteSlice};
     use crate::data::{ArrayData, ArrayDataBuilder};
+    use crate::hash_table::HashMap;
     use crate::schema::Fields;
-    use std::collections::HashMap;
 
     #[test]
     fn create_record_batch() {
@@ -1616,7 +1616,7 @@ mod tests {
         let id_array = Int32Array::from(vec![1, 2, 3, 4, 5]);
         let bool_array = BooleanArray::from(vec![true, false, false, true, true]);
 
-        let mut metadata = HashMap::new();
+        let mut metadata = <HashMap<_, _>>::default();
         metadata.insert("foo".to_string(), "bar".to_string());
         let schema = Schema::new(vec![
             Field::new("id", DataType::Int32, false),

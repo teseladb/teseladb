@@ -15,7 +15,6 @@
 
 extern crate core;
 
-mod higher_order_function;
 mod literal;
 mod operation;
 mod partition_evaluator;
@@ -37,10 +36,8 @@ pub mod expr_fn;
 pub mod expr_rewriter;
 /// The type, the nullability and the field of an expression against a schema.
 pub mod expr_schema;
-/// Extension types: logical types carried in the metadata of a field.
-pub mod extension_types;
 pub mod function;
-/// What the making of a physical expression is told about the subtree it is in: its scalar subqueries and the lambdas around it.
+/// What the making of a physical expression is told about the subtree it is in: its scalar subqueries.
 pub mod physical_planning_context;
 /// An item of a select list before its wildcards are expanded.
 pub mod select_expr;
@@ -54,10 +51,6 @@ pub mod interval_arithmetic {
 }
 /// The logical plan: its operators, its builder and how it is shown.
 pub mod logical_plan;
-pub mod dml {
-    //! DML (Data Manipulation Language) types for DELETE, UPDATE operations.
-    pub use crate::expr::logical_plan::dml::*;
-}
 pub mod planner;
 pub mod registry;
 pub mod simplify;
@@ -113,11 +106,6 @@ pub use expr_schema::ExprSchemable;
 pub use function::{
     AccumulatorFactoryFunction, PartitionEvaluatorFactory, ReturnTypeFunction,
     ScalarFunctionImplementation, StateTypeFunction,
-};
-pub use higher_order_function::{
-    HigherOrderFunctionArgs, HigherOrderReturnFieldArgs, HigherOrderSignature,
-    HigherOrderTypeSignature, HigherOrderUDF, HigherOrderUDFImpl, LambdaArgument,
-    LambdaParametersProgress, ValueOrLambda,
 };
 pub use literal::{Literal, TimestampLiteral, lit, lit_timestamp_nano, lit_with_metadata};
 pub use logical_plan::*;

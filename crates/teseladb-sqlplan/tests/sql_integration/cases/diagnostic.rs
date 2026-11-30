@@ -117,7 +117,7 @@ fn tags_of(query: &str) -> Vec<(usize, usize, &str)> {
 }
 
 fn get_spans(query: &'static str) -> HashMap<String, Span> {
-    let mut spans = HashMap::new();
+    let mut spans = <HashMap<_, _>>::default();
 
     let mut bytes_per_line = vec![];
     for line in query.lines() {

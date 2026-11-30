@@ -12,11 +12,11 @@ pub mod proxy;
 pub mod string_utils;
 
 use crate::assert_or_internal_err;
+use crate::common::HashSet;
 use crate::common::error::{_exec_err, _exec_error, _internal_error, _plan_error};
 use crate::common::{Result, ScalarValue};
 use std::borrow::{Borrow, Cow};
 use std::cmp::{Ordering, min};
-use std::collections::HashSet;
 use std::iter::repeat_n;
 use std::ops::Range;
 use std::rc::Rc;
@@ -1319,7 +1319,7 @@ pub fn apply_parent_nulls(col: &ArrayRef, parent_nulls: Option<&NullBuffer>) -> 
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use crate::common::HashMap;
     use std::rc::Rc;
 
     use super::*;
@@ -1334,7 +1334,7 @@ mod tests {
     fn test_list_scalar_cast_preserves_target_element_metadata() -> Result<()> {
         let input = ListArray::from_iter_primitive::<Int32Type, _, _>(vec![Some(vec![Some(1)])]);
         let item = Field::new("item", DataType::Int32, true)
-            .with_metadata(HashMap::from([("PARQUET:field_id".into(), "2".into())]));
+            .with_metadata(<HashMap<_, _>>::from_iter([("PARQUET:field_id".into(), "2".into())]));
         let target = DataType::List(Rc::new(item));
 
         let casted = ScalarValue::List(Rc::new(input)).cast_to(&target)?;

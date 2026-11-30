@@ -577,7 +577,8 @@ impl LexRequirement {
     /// meant (or safe) for external use.
     fn construct(reqs: impl IntoIterator<Item = PhysicalSortRequirement>) -> (bool, Self) {
         let reqs = reqs.into_iter();
-        let mut set = HashSet::with_capacity(reqs.size_hint().0);
+        let mut set =
+            <HashSet<_>>::with_capacity_and_hasher(reqs.size_hint().0, Default::default());
         let reqs = reqs.filter_map(|r| set.insert(Rc::clone(&r.expr)).then_some(r)).collect();
         (!set.is_empty(), Self { reqs })
     }

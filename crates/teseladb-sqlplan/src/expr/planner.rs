@@ -9,14 +9,12 @@ use std::rc::Rc;
 
 use crate::common::datatype::DataTypeExt;
 use crate::common::error::_not_impl_err as not_impl_err;
-use crate::common::{
-    DFSchema, Result, TableReference, config::ConfigOptions, file_options::file_type::FileType,
-};
+use crate::common::{DFSchema, Result, TableReference, config::ConfigOptions};
 use crate::expr::expr::NullTreatment;
 use crate::expr::logical_plan::LogicalPlan;
 use crate::expr::{
-    AggregateUDF, Expr, GetFieldAccess, HigherOrderUDF, ScalarUDF, SortExpr, TableSource,
-    WindowFrame, WindowFunctionDefinition, WindowUDF,
+    AggregateUDF, Expr, GetFieldAccess, ScalarUDF, SortExpr, TableSource, WindowFrame,
+    WindowFunctionDefinition, WindowUDF,
 };
 use teseladb_columns::datatypes::{DataType, Field, FieldRef, SchemaRef};
 use teseladb_sqlparse::ast::{Expr as SQLExpr, Ident, ObjectName, TableAlias, TableFactor};
@@ -26,13 +24,6 @@ use teseladb_sqlparse::ast::{Expr as SQLExpr, Ident, ObjectName, TableAlias, Tab
 pub trait ContextProvider {
     /// Returns a table by reference, if it exists
     fn get_table_source(&self, name: TableReference) -> Result<Rc<dyn TableSource>>;
-
-    /// Return the type of a file based on its extension (e.g. `.parquet`)
-    ///
-    /// This is used to plan `COPY` statements
-    fn get_file_type(&self, _ext: &str) -> Result<Rc<dyn FileType>> {
-        not_impl_err!("Registered file types are not supported")
-    }
 
     /// Getter for a table function
     fn get_table_function_source(
@@ -84,9 +75,6 @@ pub trait ContextProvider {
     /// Return the scalar function with a given name, if any
     fn get_function_meta(&self, name: &str) -> Option<Rc<ScalarUDF>>;
 
-    /// Return the higher order function with a given name, if any
-    fn get_higher_order_meta(&self, name: &str) -> Option<Rc<HigherOrderUDF>>;
-
     /// Return the aggregate function with a given name, if any
     fn get_aggregate_meta(&self, name: &str) -> Option<Rc<AggregateUDF>>;
 
@@ -113,9 +101,6 @@ pub trait ContextProvider {
 
     /// Return all scalar function names
     fn udf_names(&self) -> Vec<String>;
-
-    /// Return all higher order function names
-    fn higher_order_function_names(&self) -> Vec<String>;
 
     /// Return all aggregate function names
     fn udaf_names(&self) -> Vec<String>;

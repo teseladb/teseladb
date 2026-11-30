@@ -21,10 +21,10 @@ use crate::array::{
     Array, ArrayRef, ArrowPrimitiveType, DictionaryArray, PrimitiveArray, TypedDictionaryArray,
 };
 use crate::buffer::{ArrowNativeType, ToByteSlice};
+use crate::hash_table::HashMap;
 use crate::num::NumCast;
 use crate::schema::{ArrowError, DataType};
 use std::any::Any;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 /// Wraps a type implementing `ToByteSlice` implementing `Hash` and `Eq` for it
@@ -110,7 +110,7 @@ where
         Self {
             keys_builder: PrimitiveBuilder::new(),
             values_builder: PrimitiveBuilder::new(),
-            map: HashMap::new(),
+            map: <HashMap<_, _>>::default(),
         }
     }
 
@@ -128,7 +128,11 @@ where
             "keys and values builders must be empty"
         );
         let values_capacity = values_builder.capacity();
-        Self { keys_builder, values_builder, map: HashMap::with_capacity(values_capacity) }
+        Self {
+            keys_builder,
+            values_builder,
+            map: <HashMap<_, _>>::with_capacity_and_hasher(values_capacity, Default::default()),
+        }
     }
 
     /// Creates a new `PrimitiveDictionaryBuilder` from existing `PrimitiveBuilder`s of keys and values.
@@ -142,7 +146,7 @@ where
     ) -> Self {
         let keys = keys_builder.values_slice();
         let values = values_builder.values_slice();
-        let mut map = HashMap::with_capacity(values.len());
+        let mut map = <HashMap<_, _>>::with_capacity_and_hasher(values.len(), Default::default());
 
         keys.iter().zip(values.iter()).for_each(|(key, value)| {
             map.insert(Value(*value), K::Native::to_usize(*key).unwrap());
@@ -159,7 +163,7 @@ where
         Self {
             keys_builder: PrimitiveBuilder::with_capacity(keys_capacity),
             values_builder: PrimitiveBuilder::with_capacity(values_capacity),
-            map: HashMap::with_capacity(values_capacity),
+            map: <HashMap<_, _>>::with_capacity_and_hasher(values_capacity, Default::default()),
         }
     }
 

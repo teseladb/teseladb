@@ -20,7 +20,7 @@
 //! Dispatched from `PushDownLimit::rewrite` when the plan node is
 //! `LogicalPlan::Sort` with `fetch.is_some()`.
 
-use std::collections::HashMap;
+use crate::common::HashMap;
 use std::rc::Rc;
 
 use crate::optimizer::utils::{has_all_column_refs, schema_columns};

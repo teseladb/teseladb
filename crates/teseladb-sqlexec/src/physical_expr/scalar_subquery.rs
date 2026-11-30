@@ -220,7 +220,7 @@ mod tests {
 
     #[test]
     fn return_field_preserves_extension_metadata() -> Result<()> {
-        let metadata = FieldMetadata::from(std::collections::HashMap::from([(
+        let metadata = FieldMetadata::from(std::collections::BTreeMap::from([(
             "ARROW:extension:name".to_string(),
             "example.extension".to_string(),
         )]));

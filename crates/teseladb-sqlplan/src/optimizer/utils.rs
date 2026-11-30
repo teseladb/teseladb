@@ -4,7 +4,8 @@
 
 //! Utility functions leveraged by the query optimizer rules
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use crate::common::{HashMap, HashSet};
+use std::collections::BTreeSet;
 
 use crate::common::TableReference;
 use crate::common::cast::as_boolean_array;
@@ -14,7 +15,7 @@ use crate::expr::execution_props::ExecutionProps;
 use crate::expr::expr::{Exists, InSubquery, SetComparison};
 use crate::expr::expr_rewriter::replace_col;
 use crate::expr::physical_planning_context::PhysicalPlanningContext;
-use crate::expr::{ColumnarValue, DistinctHandling, Expr, WriteOp, logical_plan::LogicalPlan};
+use crate::expr::{ColumnarValue, DistinctHandling, Expr};
 use crate::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
 use crate::optimizer::evaluator::create_physical_expr;
 use std::rc::Rc;
@@ -64,17 +65,6 @@ pub(crate) fn is_duplicate_insensitive_aggregate(mut expr: &Expr) -> bool {
         _ => false,
     };
     ignores_duplicates && is_repeatable(expr)
-}
-
-/// Return the expression schema for a MERGE DML node.
-pub(crate) fn merge_into_schema(plan: &LogicalPlan) -> Result<Option<DFSchema>> {
-    let LogicalPlan::Dml(dml) = plan else {
-        return Ok(None);
-    };
-    let WriteOp::MergeInto(_) = &dml.op else {
-        return Ok(None);
-    };
-    dml.merge_schema().map(Some)
 }
 
 /// Invokes `f` with the index, within `schema`, of every column referenced by

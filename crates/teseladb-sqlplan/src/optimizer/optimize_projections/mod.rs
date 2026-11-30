@@ -298,10 +298,7 @@ fn optimize_projections(
                 .map(|input| indices.clone().with_plan_exprs(&plan, input.schema()))
                 .collect::<Result<_>>()?
         }
-        LogicalPlan::Copy(_)
-        | LogicalPlan::Ddl(_)
-        | LogicalPlan::Dml(_)
-        | LogicalPlan::Explain(_)
+        LogicalPlan::Explain(_)
         | LogicalPlan::Analyze(_)
         | LogicalPlan::Subquery(_)
         | LogicalPlan::Statement(_)
@@ -924,8 +921,8 @@ pub fn is_projection_unnecessary(input: &LogicalPlan, proj_exprs: &[Expr]) -> Re
 
 #[cfg(test)]
 mod tests {
+    use crate::common::HashMap;
     use std::cmp::Ordering;
-    use std::collections::HashMap;
     use std::fmt::Formatter;
     use std::ops::Add;
     use std::rc::Rc;
@@ -1355,10 +1352,11 @@ mod tests {
 
     #[test]
     fn merge_columns_and_metadata_alias() -> Result<()> {
-        let metadata = crate::common::metadata::FieldMetadata::from(HashMap::from([(
-            "key".to_string(),
-            "value".to_string(),
-        )]));
+        let metadata =
+            crate::common::metadata::FieldMetadata::from(<HashMap<_, _>>::from_iter([(
+                "key".to_string(),
+                "value".to_string(),
+            )]));
         let plan = LogicalPlanBuilder::from(test_table_scan()?)
             .project(vec![col("a")])?
             .project(vec![col("a").alias_with_metadata("a", Some(metadata))])?
