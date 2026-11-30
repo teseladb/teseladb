@@ -684,13 +684,13 @@ impl Hub {
             return;
         }
         if let SqlFrame::End {
-            fragment: Some(fragment),
-            reason: SqlEndReason::Done,
-            counters,
-            ..
+            fragment: Some(fragment), reason: SqlEndReason::Done, counters, ..
         } = &frame
+            && self.coordination.is_current_end(from, *fragment)
         {
-            // What it counted, for `EXPLAIN ANALYZE`; empty counters (an older node) are none.
+            // What it counted, for `EXPLAIN ANALYZE`; empty counters (an older node) are none. Only the end of the
+            // attempt that runs now: one replaced may end well too, and its fragment, which still reads, must keep
+            // getting its dynamic filters and count only once.
             self.ends.insert(*fragment, RemoteCounters::decode(counters));
         }
         // A retryable error runs the fragment again on its range's leader, which may have moved, or on another
