@@ -130,9 +130,27 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The schema of a file of a table with `schema` (`_id` first, `_doc` last): its columns and the key's.
+/// The columns of a table with `schema` a file keeps: all but those Parquet cannot write, a subdocument whose fields
+/// have no column at any depth. A read takes the columns a file lacks from its `_doc`.
+fn file_columns(schema: &Schema) -> Vec<usize> {
+    (0..schema.fields().len()).filter(|&i| writable(schema.field(i).data_type())).collect()
+}
+
+/// Whether Parquet can write a column of `data_type`: no subdocument without fields inside it.
+fn writable(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Struct(fields) => {
+            !fields.is_empty() && fields.iter().all(|field| writable(field.data_type()))
+        }
+        DataType::List(element) => writable(element.data_type()),
+        _ => true,
+    }
+}
+
+/// The schema of a file of a table with `schema` (`_id` first, `_doc` last): the columns it keeps and the key's.
 pub fn file_schema(schema: &Schema) -> SchemaRef {
-    let mut fields: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone()).collect();
+    let mut fields: Vec<Field> =
+        file_columns(schema).into_iter().map(|i| schema.field(i).clone()).collect();
     fields.push(Field::new(KEY_COLUMN, DataType::Binary, false));
     Rc::new(Schema::new(fields))
 }
@@ -152,7 +170,8 @@ pub fn write_file(
     let documents = decoder.finish().map_err(file_error)?;
     let keys: ArrayRef =
         Rc::new(BinaryArray::from_iter_values(rows.iter().map(|row| row.key.as_slice())));
-    let mut columns = documents.columns().to_vec();
+    let mut columns: Vec<ArrayRef> =
+        file_columns(schema).into_iter().map(|i| Rc::clone(documents.column(i))).collect();
     columns.push(keys);
     let batch = RecordBatch::try_new(file_schema(schema), columns).map_err(file_error)?;
 

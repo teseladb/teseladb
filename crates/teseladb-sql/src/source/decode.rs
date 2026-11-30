@@ -444,7 +444,10 @@ fn array_of(
             for (child, field) in children.into_iter().zip(fields.iter()) {
                 arrays.push(array_of(field.data_type(), child, mismatches)?);
             }
-            let array = StructArray::try_new(fields.clone(), arrays, Some(NullBuffer::from(valid)))
+            // The length is given: a subdocument whose fields have no column has no child to take it from.
+            let len = valid.len();
+            let nulls = Some(NullBuffer::from(valid));
+            let array = StructArray::try_new_with_length(fields.clone(), arrays, nulls, len)
                 .map_err(batch)?;
             Rc::new(array)
         }

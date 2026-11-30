@@ -119,3 +119,20 @@ fn a_field_name_with_a_dot_is_a_name_on_every_path_not_a_path_into_a_subdocument
     let b = a.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
     assert_eq!(b.value(2), 102);
 }
+
+#[test]
+fn a_subdocument_without_typed_fields_is_null_on_every_path() {
+    let schema = table(vec![
+        id_field(),
+        Field::new("e", DataType::Struct(Fields::empty()), true),
+        Field::new("n", DataType::Int64, true),
+    ]);
+    let docs: Vec<Vec<u8>> = (0..3_i64)
+        .map(|i| Document::new().with("_id", i).with("e", Document::new()).with("n", i))
+        .map(|d| d.to_bytes().unwrap())
+        .collect();
+    let rows = same_on_every_path(&schema, &docs, true);
+    assert_eq!(rows.num_rows(), 3);
+    assert_eq!(rows.column_by_name("e").unwrap().null_count(), 3);
+    assert_eq!(int64s(&rows, "n"), vec![Some(0), Some(1), Some(2)]);
+}
