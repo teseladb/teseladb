@@ -19,57 +19,8 @@ pub const FORMAT_BINARY: i16 = 1;
 /// The version byte of the binary form of `jsonb`.
 const JSONB_VERSION: u8 = 1;
 
-/// The identifiers of the types the node announces and reads.
-pub mod oid {
-    /// Unspecified: the node decides.
-    pub const UNSPECIFIED: u32 = 0;
-    /// `bool`.
-    pub const BOOL: u32 = 16;
-    /// `bytea`.
-    pub const BYTEA: u32 = 17;
-    /// `int8`.
-    pub const INT8: u32 = 20;
-    /// `int2`.
-    pub const INT2: u32 = 21;
-    /// `int4`.
-    pub const INT4: u32 = 23;
-    /// `text`.
-    pub const TEXT: u32 = 25;
-    /// `json`.
-    pub const JSON: u32 = 114;
-    /// `float4`.
-    pub const FLOAT4: u32 = 700;
-    /// `float8`.
-    pub const FLOAT8: u32 = 701;
-    /// `varchar`.
-    pub const VARCHAR: u32 = 1043;
-    /// `date`.
-    pub const DATE: u32 = 1082;
-    /// `timestamp`.
-    pub const TIMESTAMP: u32 = 1114;
-    /// `timestamptz`.
-    pub const TIMESTAMPTZ: u32 = 1184;
-    /// `numeric`.
-    pub const NUMERIC: u32 = 1700;
-    /// `jsonb`.
-    pub const JSONB: u32 = 3802;
-    /// The array of `bool`.
-    pub const BOOL_ARRAY: u32 = 1000;
-    /// The array of `bytea`.
-    pub const BYTEA_ARRAY: u32 = 1001;
-    /// The array of `text`.
-    pub const TEXT_ARRAY: u32 = 1009;
-    /// The array of `int8`.
-    pub const INT8_ARRAY: u32 = 1016;
-    /// The array of `float8`.
-    pub const FLOAT8_ARRAY: u32 = 1022;
-    /// The array of `date`.
-    pub const DATE_ARRAY: u32 = 1182;
-    /// The array of `timestamptz`.
-    pub const TIMESTAMPTZ_ARRAY: u32 = 1185;
-    /// The array of `numeric`.
-    pub const NUMERIC_ARRAY: u32 = 1231;
-}
+/// The identifiers of the types the node announces and reads, shared with the catalogue tables the tools query.
+pub use teseladb_names::sql_wire_types::oid;
 
 /// The type of a column of a result.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -182,9 +182,7 @@ fn parse_substring_in_select() {
                         select_token: AttachedToken::empty(),
                         optimizer_hints: vec![],
                         distinct: Some(Distinct::Distinct),
-                        select_modifiers: None,
                         top: None,
-                        top_before_distinct: false,
                         projection: vec![SelectItem::UnnamedExpr(Expr::Substring {
                             expr: Box::new(Expr::Identifier(Ident {
                                 value: "description".to_string(),

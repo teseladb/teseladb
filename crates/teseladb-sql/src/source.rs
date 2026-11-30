@@ -1,0 +1,279 @@
+//! The source of the rows of a table (025 FR-018, FR-021, FR-030, FR-058, data-model.md §6).
+//!
+//! A table is read by the path of the aggregations: the published view of each range and the scan that hands over
+//! a data block as its column block (010 FR-033). The node runs that scan; this module says what it asks for and
+//! turns what it gives into batches:
+//!
+//! - [`scan_request`]: the fields the statement uses (the projection and the filter's), the limit, whether column
+//!   blocks can serve them, and the part of the filter that means the same for documents, as a query filter that
+//!   the scan evaluates on the stored bytes and whose zone maps rule out blocks (010 FR-027, 004 FR-039). A view is
+//!   read by its pipeline and a time series by its measurements, both as whole documents. A subdocument is asked
+//!   for as the nested paths of its fields when the cluster writes their columns (the piece of FR-058).
+//! - [`BatchDecoder`]: a column block becomes arrays cell by cell, without reading its documents; a document is
+//!   read against the schema. A value that does not fit its column is NULL and counts in
+//!   [`BatchDecoder::mismatches`] (`teseladb_sql_schema_mismatches_total`). `_id` and `_doc` are always columns.
+//!
+//! The filter on the bytes only rules out documents SQL would rule out too: the table answers `Inexact` for it and
+//! the plan applies the filter again with SQL's comparison.
+
+mod decode;
+
+use std::rc::Rc;
+
+pub use decode::{BatchDecoder, SourceError};
+use teseladb_bson::{Document, Value};
+use teseladb_columns::datatypes::{DataType, Field, Schema, SchemaRef};
+use teseladb_keys::columns::{MAX_DEPTH, Pieces, path_key};
+use teseladb_sqlplan::common::{Result as PlanResult, ScalarValue};
+use teseladb_sqlplan::expr::{Expr, Operator, TableProviderFilterPushDown, TableSource, TableType};
+
+use crate::catalog::TableName;
+use crate::schema::DOC_COLUMN;
+
+/// What a table reads.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TableKind {
+    /// A collection: its documents.
+    Collection,
+    /// A view: the documents its pipeline gives over the collection it is on.
+    View {
+        /// The collection or view it is on.
+        on: String,
+        /// Its pipeline.
+        pipeline: Vec<Document>,
+    },
+    /// A time series collection: its measurements, unpacked from their buckets.
+    TimeSeries {
+        /// The field with each measurement's time.
+        time_field: String,
+        /// The field with the metadata of the series, if it has one.
+        meta_field: Option<String>,
+    },
+}
+
+/// The table of a collection, a view or a time series, with the schema of its catalogue record.
+#[derive(Debug)]
+pub struct CollectionSource {
+    table: TableName,
+    schema: SchemaRef,
+    kind: TableKind,
+    pieces: Pieces,
+}
+
+impl CollectionSource {
+    /// The table `table`, read with `schema` (`_id` first, `_doc` last).
+    pub fn new(table: TableName, schema: SchemaRef, kind: TableKind) -> Self {
+        Self { table, schema, kind, pieces: Pieces::NONE }
+    }
+
+    /// The same table over blocks written with `pieces` of FR-058: those the measure let in and every node reads.
+    #[must_use]
+    pub fn with_pieces(self, pieces: Pieces) -> Self {
+        Self { pieces, ..self }
+    }
+
+    /// The table's name.
+    pub fn table(&self) -> &TableName {
+        &self.table
+    }
+
+    /// What the table reads.
+    pub fn kind(&self) -> &TableKind {
+        &self.kind
+    }
+}
+
+impl TableSource for CollectionSource {
+    fn schema(&self) -> SchemaRef {
+        Rc::clone(&self.schema)
+    }
+
+    fn table_type(&self) -> TableType {
+        match self.kind {
+            TableKind::View { .. } => TableType::View,
+            TableKind::Collection | TableKind::TimeSeries { .. } => TableType::Base,
+        }
+    }
+
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&Expr],
+    ) -> PlanResult<Vec<TableProviderFilterPushDown>> {
+        Ok(filters
+            .iter()
+            .map(|filter| match prefilter_of(&self.schema, filter) {
+                Some(_) => TableProviderFilterPushDown::Inexact,
+                None => TableProviderFilterPushDown::Unsupported,
+            })
+            .collect())
+    }
+}
+
+/// What a scan of a table is asked for.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScanRequest {
+    /// The fields the statement reads, those of the projection then those of the filter: top-level names, and the
+    /// nested paths ([`path_key`]) of the fields of a subdocument the column blocks serve.
+    pub fields: Vec<String>,
+    /// Whether column blocks can give them: no whole document, no array, no subdocument without its paths, a
+    /// collection.
+    pub columns_serve: bool,
+    /// The most rows the statement needs from the scan.
+    pub limit: Option<usize>,
+    /// The part of the filter the scan evaluates on the stored bytes and whose zone maps rule out blocks.
+    pub prefilter: Option<Document>,
+    /// The pipeline of a view, which gives its documents.
+    pub pipeline: Option<Vec<Document>>,
+    /// The time field and the metadata field of a time series, whose buckets are unpacked.
+    pub unpack: Option<(String, Option<String>)>,
+}
+
+/// What a scan of `source` is asked for, from the plan's projection (indexes into its schema; none is all), the
+/// filters pushed to it and its limit.
+pub fn scan_request(
+    source: &CollectionSource,
+    projection: Option<&[usize]>,
+    filters: &[Expr],
+    limit: Option<usize>,
+) -> ScanRequest {
+    let schema = &source.schema;
+    let all: Vec<usize> = (0..schema.fields().len()).collect();
+    let projected = projection.unwrap_or(&all);
+    let mut fields: Vec<String> = Vec::new();
+    let mut served = true;
+    for &index in projected {
+        served &= push_field(&mut fields, schema.field(index), source.pieces);
+    }
+    let mut parts = Vec::new();
+    for filter in filters {
+        let mut names: Vec<&str> =
+            filter.column_refs().into_iter().map(|c| c.name.as_str()).collect();
+        names.sort_unstable();
+        for name in names {
+            if let Ok(field) = schema.field_with_name(name) {
+                served &= push_field(&mut fields, field, source.pieces);
+            }
+        }
+        parts.extend(prefilter_of(schema, filter));
+    }
+    let prefilter = match parts.len() {
+        0 => None,
+        1 => parts.pop(),
+        _ => Some(
+            Document::new().with("$and", parts.into_iter().map(Value::from).collect::<Vec<_>>()),
+        ),
+    };
+    let (pipeline, unpack) = match &source.kind {
+        TableKind::Collection => (None, None),
+        TableKind::View { pipeline, .. } => (Some(pipeline.clone()), None),
+        TableKind::TimeSeries { time_field, meta_field } => {
+            (None, Some((time_field.clone(), meta_field.clone())))
+        }
+    };
+    let columns_serve = served && source.kind == TableKind::Collection;
+    ScanRequest { fields, columns_serve, limit, prefilter, pipeline, unpack }
+}
+
+/// Adds what the scan reads for `field`; whether column blocks can give it.
+fn push_field(fields: &mut Vec<String>, field: &Field, pieces: Pieces) -> bool {
+    if field.name() == DOC_COLUMN {
+        return false;
+    }
+    let mut paths = Vec::new();
+    if pieces.nested && leaf_paths(field, &mut vec![field.name().as_str()], &mut paths) {
+        for path in paths {
+            push_unique(fields, &path);
+        }
+        return true;
+    }
+    push_unique(fields, field.name());
+    !matches!(field.data_type(), DataType::Struct(_) | DataType::List(_))
+}
+
+/// The nested paths of the leaves of `field`, reached by `steps`; whether column blocks can give them all: no array
+/// below, at most [`MAX_DEPTH`] steps. A field that is not a subdocument is its own name.
+pub(crate) fn leaf_paths<'a>(
+    field: &'a Field,
+    steps: &mut Vec<&'a str>,
+    paths: &mut Vec<String>,
+) -> bool {
+    match field.data_type() {
+        DataType::Struct(children) => {
+            if steps.len() >= MAX_DEPTH {
+                return false;
+            }
+            children.iter().all(|child| {
+                steps.push(child.name());
+                let served = leaf_paths(child, steps, paths);
+                steps.pop();
+                served
+            })
+        }
+        DataType::List(_) => false,
+        _ => {
+            paths.push(path_key(steps));
+            true
+        }
+    }
+}
+
+fn push_unique(fields: &mut Vec<String>, name: &str) {
+    if !fields.iter().any(|known| known == name) {
+        fields.push(name.to_owned());
+    }
+}
+
+/// The query filter of one conjunct of the plan's filter, when it means the same for documents or lets through
+/// more: a column compared with a literal that is not NULL. A text column compares numbers by their text in SQL,
+/// so the filter on the bytes also lets through every value that is not a string.
+fn prefilter_of(schema: &Schema, filter: &Expr) -> Option<Document> {
+    let Expr::BinaryExpr(binary) = filter else { return None };
+    let (column, op, literal) = match (binary.left.as_ref(), binary.right.as_ref()) {
+        (Expr::Column(c), Expr::Literal(v, _)) => (c, binary.op, v),
+        (Expr::Literal(v, _), Expr::Column(c)) => (c, binary.op.swap()?, v),
+        _ => return None,
+    };
+    let operator = match op {
+        Operator::Eq => "$eq",
+        Operator::NotEq => "$ne",
+        Operator::Lt => "$lt",
+        Operator::LtEq => "$lte",
+        Operator::Gt => "$gt",
+        Operator::GtEq => "$gte",
+        _ => return None,
+    };
+    // `$ne` lets through the documents without the field, which SQL leaves out: still more, never fewer.
+    let field = schema.field_with_name(&column.name).ok()?;
+    if field.name() == DOC_COLUMN {
+        return None;
+    }
+    let value = bson_of(literal)?;
+    let condition =
+        Document::new().with(column.name.as_str(), Document::new().with(operator, value));
+    if *field.data_type() != DataType::Utf8 {
+        return Some(condition);
+    }
+    let not_text = Document::new().with(
+        column.name.as_str(),
+        Document::new().with("$not", Document::new().with("$type", "string")),
+    );
+    Some(Document::new().with("$or", vec![Value::from(condition), Value::from(not_text)]))
+}
+
+/// The BSON value of a literal of the plan, when it has one with the same order.
+fn bson_of(literal: &ScalarValue) -> Option<Value> {
+    Some(match literal {
+        ScalarValue::Boolean(Some(v)) => Value::Boolean(*v),
+        ScalarValue::Int8(Some(v)) => Value::Int64(i64::from(*v)),
+        ScalarValue::Int16(Some(v)) => Value::Int64(i64::from(*v)),
+        ScalarValue::Int32(Some(v)) => Value::Int64(i64::from(*v)),
+        ScalarValue::Int64(Some(v)) => Value::Int64(*v),
+        ScalarValue::Float64(Some(v)) => Value::Double(*v),
+        ScalarValue::Utf8(Some(v))
+        | ScalarValue::Utf8View(Some(v))
+        | ScalarValue::LargeUtf8(Some(v)) => Value::String(v.clone()),
+        ScalarValue::TimestampMillisecond(Some(v), _) => Value::DateTime(*v),
+        ScalarValue::FixedSizeBinary(12, Some(v)) => Value::ObjectId(v.as_slice().try_into().ok()?),
+        _ => return None,
+    })
+}

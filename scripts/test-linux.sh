@@ -24,10 +24,12 @@
 #   --release       builds and runs the tests with the release profile
 #   --test <name>   (once or more) only those test files of the crates
 #   --lib           only the unit tests of the crates' libraries
-#   --lints         Clippy on the crates, every target, warnings as errors, instead of the tests
+#   --bins          only the unit tests of the crates' programs (a tool such as teseladb-bench)
+#   --filter <text> each test program runs only the tests whose name contains <text>
+#   --lints        Clippy on the crates, every target, warnings as errors, instead of the tests
 #   --needed        builds the release `teseladb` and checks the libraries it needs with
 #                   `scripts/check-deps.sh --needed` (023 SC-015), instead of the tests
-#   scripts/test-linux.sh [--huge-pages] [--release] [--lib] [--test <name>]... [--lints|--needed] [crate...]
+#   scripts/test-linux.sh [--huge-pages] [--release] [--lib|--bins] [--test <name>]... [--filter <text>] [--lints|--needed] [crate...]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -35,12 +37,19 @@ LINUX_CRATES=(teseladb teseladb-sys teseladb-io teseladb-server teseladb-bench)
 
 huge=0
 mode=tests
+filter=
 cargo_args=()
 while [[ ${1:-} == --* ]]; do
   case $1 in
     --huge-pages) huge=1 ;;
     --release) cargo_args+=(--release) ;;
     --lib) cargo_args+=(--lib) ;;
+    --bins) cargo_args+=(--bins) ;;
+    --filter)
+      [[ $# -ge 2 ]] || { echo "test-linux: --filter needs a text" >&2; exit 2; }
+      filter=$2
+      shift
+      ;;
     --test)
       [[ $# -ge 2 ]] || { echo "test-linux: --test needs a name" >&2; exit 2; }
       cargo_args+=(--test "$2")
@@ -49,7 +58,7 @@ while [[ ${1:-} == --* ]]; do
     --lints) mode=lints ;;
     --needed) mode=needed ;;
     *)
-      echo "usage: scripts/test-linux.sh [--huge-pages] [--release] [--lib] [--test <name>]... [--lints|--needed] [crate...]" >&2
+      echo "usage: scripts/test-linux.sh [--huge-pages] [--release] [--lib|--bins] [--test <name>]... [--filter <text>] [--lints|--needed] [crate...]" >&2
       exit 2
       ;;
   esac
@@ -112,7 +121,7 @@ fi
 # lookup (023 T033) runs a DNS server that never answers; nothing else resolves names off the host.
 docker run --rm -i --privileged --dns 127.0.0.1 ${cpuset[@]+"${cpuset[@]}"} \
   --tmpfs /full:rw,size=1m --ulimit memlock=-1 -e TESELADB_FULL_DIR=/full \
-  ${passed_env[@]+"${passed_env[@]}"} -e MODE="$mode" -e FREE_GIB="$FREE_GIB" \
+  ${passed_env[@]+"${passed_env[@]}"} -e MODE="$mode" -e FREE_GIB="$FREE_GIB" -e TEST_FILTER="$filter" \
   -e CARGO_HOME=/cargo-home -e CARGO_TARGET_DIR="$TARGET_DIR" -e TARGET="$TARGET" \
   -e CARGO_PROFILE_DEV_DEBUG="$TEST_DEBUG" \
   -v "$REGISTRY:/cargo-home/registry" -v "$VOLUME:/target" -v "$PWD:$PWD" -w "$PWD" "$IMAGE" \
@@ -171,7 +180,7 @@ for run in "${runs[@]}"; do
     metrics_tester-*)
       cmd=(python3 tests/data/prometheus_test.py --exporter "$bin" --config tests/data/conf-example.yaml) ;;
     rest_api_httpd-*) cmd=(python3 tests/data/json2code_test.py --rest-api-httpd "$bin") ;;
-    *) cmd=("$bin") ;;
+    *) cmd=("$bin" ${TEST_FILTER:+"$TEST_FILTER"}) ;;
   esac
   if out=$(cd "$dir" && "${cmd[@]}" 2>&1); then
     # A program with its own `main` may print neither kind of line: its name alone says it ran.
