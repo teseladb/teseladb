@@ -153,11 +153,13 @@ fn the_columns_have_the_types_the_protocol_announces() {
     let scales = ints(&columns, "numeric_scale");
     assert_eq!(scales[orders[2]], Some(2));
     let attributes = table(&tables, "pg_catalog", "pg_attribute");
-    // The view first (only `_id` and `_doc` without a schema), then the collection.
+    // The view first (only `_id` and `_doc` without a schema), then the collection, then its primary key's index,
+    // whose one column is `_id`.
     assert_eq!(
         ints(&attributes, "atttypid"),
-        [Some(25), Some(17), Some(25), Some(20), Some(1700), Some(25), Some(17)]
+        [Some(25), Some(17), Some(25), Some(20), Some(1700), Some(25), Some(17), Some(25)]
     );
+    assert_eq!(ints(&attributes, "attlen")[7], Some(-1), "text has no fixed length");
 }
 
 #[test]
@@ -1783,6 +1785,113 @@ const DRIVERS: &[Traced] = &[
         params: &[],
         columns: &[Some("relname"), Some("nspname"), Some("relkind")],
         expect: Expect::Includes(&[&[Some("orders"), Some("shop"), Some("r")]]),
+    },
+    // `SQLColumns` of the ODBC driver (servers from version 12: no `relhasoids`).
+    Traced {
+        tool: "ODBC driver",
+        sql: "select n.nspname, c.relname, a.attname, a.atttypid, t.typname, a.attnum, a.attlen, \
+              a.atttypmod, a.attnotnull, c.relhasrules, c.relkind, c.oid, pg_get_expr(d.adbin, d.adrelid), \
+              case t.typtype when 'd' then t.typbasetype else 0 end, t.typtypmod, 0, a.attidentity, \
+              c.relhassubclass from (((pg_catalog.pg_class c inner join pg_catalog.pg_namespace n on \
+              n.oid = c.relnamespace and c.relname like 'orders' and n.nspname like 'shop') inner join \
+              pg_catalog.pg_attribute a on (not a.attisdropped) and a.attnum > 0 and a.attrelid = c.oid) \
+              inner join pg_catalog.pg_type t on t.oid = a.atttypid) left outer join pg_catalog.pg_attrdef d \
+              on a.atthasdef and d.adrelid = a.attrelid and d.adnum = a.attnum \
+              order by n.nspname, c.relname, attnum",
+        params: &[],
+        columns: &[
+            Some("nspname"),
+            Some("relname"),
+            Some("attname"),
+            Some("atttypid"),
+            Some("typname"),
+            Some("attnum"),
+            Some("attlen"),
+            Some("atttypmod"),
+            Some("attnotnull"),
+            Some("relhasrules"),
+            Some("relkind"),
+            Some("oid"),
+            None,
+            None,
+            Some("typtypmod"),
+            None,
+            Some("attidentity"),
+            Some("relhassubclass"),
+        ],
+        expect: Expect::Includes(&[&[
+            Some("shop"),
+            Some("orders"),
+            Some("_id"),
+            Some("25"),
+            Some("text"),
+            Some("1"),
+            Some("-1"),
+            Some("-1"),
+            T,
+            F,
+            Some("r"),
+            Some("100004"),
+            N,
+            Some("0"),
+            Some("-1"),
+            Some("0"),
+            E,
+            F,
+        ]]),
+    },
+    // `SQLPrimaryKeys` of the ODBC driver: the table's columns joined to its primary key's index by
+    // `indkey[n - 1]`, whose subscripts count from 0 in the protocol.
+    Traced {
+        tool: "ODBC driver",
+        sql: "select ta.attname, ia.attnum, ic.relname, n.nspname, tc.relname from \
+              pg_catalog.pg_attribute ta, pg_catalog.pg_attribute ia, pg_catalog.pg_class tc, \
+              pg_catalog.pg_index i, pg_catalog.pg_namespace n, pg_catalog.pg_class ic where \
+              tc.relname = 'orders' AND n.nspname = 'shop' AND tc.oid = i.indrelid AND \
+              n.oid = tc.relnamespace AND i.indisprimary = 't' AND ia.attrelid = i.indexrelid AND \
+              ta.attrelid = i.indrelid AND ta.attnum = i.indkey[ia.attnum-1] AND (NOT ta.attisdropped) \
+              AND (NOT ia.attisdropped) AND ic.oid = i.indexrelid order by ia.attnum",
+        params: &[],
+        columns: &[Some("attname"), Some("attnum"), Some("relname"), Some("nspname"), None],
+        expect: Expect::Rows(&[&[
+            Some("_id"),
+            Some("1"),
+            Some("orders_pkey"),
+            Some("shop"),
+            Some("orders"),
+        ]]),
+    },
+    // `GetSchema("Columns")` of the .NET driver, with its schema and table restrictions.
+    Traced {
+        tool: ".NET driver 6",
+        sql: "SELECT table_catalog, table_schema, table_name, column_name, ordinal_position, column_default, \
+              is_nullable, udt_name AS data_type, character_maximum_length, character_octet_length, \
+              numeric_precision, numeric_precision_radix, numeric_scale, datetime_precision, \
+              character_set_catalog, character_set_schema, character_set_name, collation_catalog \
+              FROM information_schema.columns WHERE table_schema = $1 AND table_name = $2 \
+              ORDER BY table_catalog, table_schema, table_name, ordinal_position",
+        params: &[Param::Text("shop"), Param::Text("orders")],
+        columns: &[
+            Some("table_catalog"),
+            Some("table_schema"),
+            Some("table_name"),
+            Some("column_name"),
+            Some("ordinal_position"),
+            Some("column_default"),
+            Some("is_nullable"),
+            Some("data_type"),
+            Some("character_maximum_length"),
+            Some("character_octet_length"),
+            Some("numeric_precision"),
+            Some("numeric_precision_radix"),
+            Some("numeric_scale"),
+            Some("datetime_precision"),
+            Some("character_set_catalog"),
+            Some("character_set_schema"),
+            Some("character_set_name"),
+            Some("collation_catalog"),
+        ],
+        expect: Expect::Count(10),
     },
 ];
 

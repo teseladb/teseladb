@@ -226,6 +226,7 @@ pub(super) fn tables(visible: &Visible, vars: &Vars) -> Vec<CatalogTable> {
                 collation.into(),
                 "".into(),
                 "".into(),
+                i64::from(pg.len).into(),
             ]);
         }
         match &relation.kind {
@@ -264,12 +265,34 @@ pub(super) fn tables(visible: &Visible, vars: &Vars) -> Vec<CatalogTable> {
                 "i",
                 false,
             ));
+            // The index's own column, as the protocol lists one for each column of an index: the ODBC driver's
+            // primary keys join the table's columns to it by `indkey[n - 1]`.
+            if let Ok(field) = relation.schema.field_with_name(ID_COLUMN) {
+                let pg = pg_types::of(field.data_type());
+                let collation = if pg.category == "S" { DEFAULT_COLLATION_OID } else { 0 };
+                attributes.push(vec![
+                    numbered.index_oid().into(),
+                    ID_COLUMN.into(),
+                    i64::from(pg.oid).into(),
+                    1_i64.into(),
+                    false.into(),
+                    false.into(),
+                    false.into(),
+                    Cell::Int(-1),
+                    collation.into(),
+                    "".into(),
+                    "".into(),
+                    i64::from(pg.len).into(),
+                ]);
+            }
             indexes.push(vec![
                 numbered.index_oid().into(),
                 numbered.oid.into(),
                 true.into(),
                 true.into(),
-                id_number.to_string().into(),
+                // The columns of the index as a list (an `int2vector` in the protocol, whose subscripts count from
+                // 0: the syntax rewrite shifts `indkey[n]` to the list's `indkey[n + 1]`).
+                Cell::IntList(vec![id_number]),
                 false.into(),
                 true.into(),
                 false.into(),
@@ -311,6 +334,8 @@ pub(super) fn tables(visible: &Visible, vars: &Vars) -> Vec<CatalogTable> {
                 ",".into(),
                 collation.into(),
                 receive_oid(t).into(),
+                // typtypmod: no domain, no modifier.
+                Cell::Int(-1),
             ]
         })
         .collect();
@@ -426,13 +451,14 @@ fn class_row(oid: i64, name: Cell, namespace: i64, relkind: &str, has_index: boo
         "d".into(),
         0_i64.into(),
         Cell::Null,
+        false.into(),
     ]
 }
 
 const NAMESPACE: [(&str, Kind); 3] =
     [("oid", Kind::Int), ("nspname", Kind::Text), ("nspowner", Kind::Int)];
 
-const CLASS: [(&str, Kind); 20] = [
+const CLASS: [(&str, Kind); 21] = [
     ("oid", Kind::Int),
     ("relname", Kind::Text),
     ("relnamespace", Kind::Int),
@@ -453,9 +479,10 @@ const CLASS: [(&str, Kind); 20] = [
     ("relreplident", Kind::Text),
     ("reltoastrelid", Kind::Int),
     ("relpartbound", Kind::Text),
+    ("relhassubclass", Kind::Bool),
 ];
 
-const ATTRIBUTE: [(&str, Kind); 11] = [
+const ATTRIBUTE: [(&str, Kind); 12] = [
     ("attrelid", Kind::Int),
     ("attname", Kind::Text),
     ("atttypid", Kind::Int),
@@ -467,9 +494,10 @@ const ATTRIBUTE: [(&str, Kind); 11] = [
     ("attcollation", Kind::Int),
     ("attidentity", Kind::Text),
     ("attgenerated", Kind::Text),
+    ("attlen", Kind::Int),
 ];
 
-const TYPE: [(&str, Kind); 15] = [
+const TYPE: [(&str, Kind); 16] = [
     ("oid", Kind::Int),
     ("typname", Kind::Text),
     ("typnamespace", Kind::Int),
@@ -485,6 +513,7 @@ const TYPE: [(&str, Kind); 15] = [
     ("typdelim", Kind::Text),
     ("typcollation", Kind::Int),
     ("typreceive", Kind::Int),
+    ("typtypmod", Kind::Int),
 ];
 
 const DATABASE: [(&str, Kind); 12] = [
@@ -514,7 +543,7 @@ const INDEX: [(&str, Kind); 8] = [
     ("indrelid", Kind::Int),
     ("indisunique", Kind::Bool),
     ("indisprimary", Kind::Bool),
-    ("indkey", Kind::Text),
+    ("indkey", Kind::IntList),
     ("indisclustered", Kind::Bool),
     ("indisvalid", Kind::Bool),
     ("indisreplident", Kind::Bool),
