@@ -1241,10 +1241,6 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         self.call(|b| b.scan_columns(span, examine, concern, filter, want))
     }
 
-    fn archive_released(&mut self, collection: u32) -> bool {
-        self.inner.archive_released(collection)
-    }
-
     fn archive_status(&mut self) -> Option<Document> {
         self.inner.archive_status()
     }
@@ -1271,6 +1267,59 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
 
     fn set_host_voting(&mut self, host: &str, voting: bool) -> Result<(), CommandError> {
         self.call(|b| b.set_host_voting(host, voting))
+    }
+
+    /// The operation's time limit changes: its own checks and the node's waits both end then.
+    fn set_deadline(&mut self, at_ms: Option<u64>) {
+        self.deadline_ms = at_ms;
+        self.inner.set_deadline(at_ms);
+    }
+
+    fn observe_mark(&mut self, mark: teseladb_hlc::Hlc) {
+        self.inner.observe_mark(mark);
+    }
+
+    fn last_commit(&self) -> Option<teseladb_hlc::Hlc> {
+        self.inner.last_commit()
+    }
+
+    fn ldap_login(
+        &mut self,
+        user: &str,
+        password: &[u8],
+    ) -> Result<crate::commands::LdapLogin, CommandError> {
+        self.call(|b| b.ldap_login(user, password))
+    }
+
+    fn ldap_groups(&mut self, user: &str) -> Result<Option<Vec<RoleName>>, CommandError> {
+        self.call(|b| b.ldap_groups(user))
+    }
+
+    fn kerberos_keys(&self) -> Vec<teseladb_auth::kerberos::ServiceKey> {
+        self.inner.kerberos_keys()
+    }
+
+    fn oidc_providers(&self) -> teseladb_auth::oidc::Providers {
+        self.inner.oidc_providers()
+    }
+
+    fn oidc_keys(
+        &mut self,
+        issuer: &str,
+        refresh: bool,
+    ) -> Result<teseladb_auth::oidc::KeySet, CommandError> {
+        self.call(|b| b.oidc_keys(issuer, refresh))
+    }
+
+    fn aws_sts_url(&self) -> String {
+        self.inner.aws_sts_url()
+    }
+
+    fn aws_sts(
+        &mut self,
+        req: &teseladb_auth::aws::StsRequest,
+    ) -> Result<(u16, Vec<u8>), CommandError> {
+        self.call(|b| b.aws_sts(req))
     }
 
     fn new_partitions(&mut self) -> u8 {
@@ -1434,6 +1483,22 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         let found = self.call(|b| b.scatter_groups(span, program, concern))?;
         self.check()?;
         // Every document the cores examined counts, as in a scan of the collection.
+        if let Some(s) = &found {
+            self.report.docs += s.examined as u64;
+        }
+        Ok(found)
+    }
+
+    /// The node's, which starts the parts of every span before it awaits any, with the documents
+    /// its cores examined counted as [`Backend::scatter_groups`] counts them.
+    fn scatter_groups_spans(
+        &mut self,
+        spans: &[(Vec<u8>, Vec<u8>)],
+        program: &std::sync::Arc<teseladb_exec::pipeline::Program>,
+        concern: ReadConcern,
+    ) -> Result<Option<crate::commands::Scattered>, CommandError> {
+        let found = self.call(|b| b.scatter_groups_spans(spans, program, concern))?;
+        self.check()?;
         if let Some(s) = &found {
             self.report.docs += s.examined as u64;
         }

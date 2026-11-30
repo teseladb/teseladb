@@ -331,6 +331,23 @@ fn the_errors_carry_the_codes_of_the_contract() {
     assert_eq!(code(&mut m, sql("SELECT 1")), 59, "the command does not exist");
 }
 
+/// The `sql` command's own check, reached without the dispatcher's refusal of statements a
+/// transaction cannot run: `autocommit: false` answers 263 with the contract's message
+/// (`contracts/sql-command.md`), as the transaction's backend does.
+#[test]
+fn the_sql_command_refuses_autocommit_false_with_263_on_its_own() {
+    use teseladb_wire::commands::{Ctx, run};
+    let mut m = with_orders();
+    let shared = std::mem::take(&mut m.shared);
+    let cmd = sql("SELECT 1").with("autocommit", false);
+    let r = run(&mut Ctx { backend: &mut m, shared: &shared, db: "shop", cmd: &cmd });
+    m.shared = shared;
+    let e = r.expect("the sql command").expect_err("refused inside a transaction");
+    assert_eq!(e.code.code, 263, "{e:?}");
+    assert_eq!(e.errmsg, "Cannot run 'sql' in a multi-document transaction.");
+    assert!(m.sql_interrupts.is_empty(), "no statement ran");
+}
+
 /// Lane R8: through the dispatcher, a `find` read `linearizable` on a secondary answers `NotWritablePrimary` (10107)
 /// after its authorization; the `sql` command with the same arguments runs (its statement reads the leaders, FR-081).
 #[test]

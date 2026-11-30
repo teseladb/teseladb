@@ -941,12 +941,6 @@ pub trait Backend {
     fn archive_state(&mut self, _collection: u32) -> Option<teseladb_meta::archive::ArchiveState> {
         None
     }
-    /// Whether collection `collection`'s manifest has released entries (025 FR-063, T157): its
-    /// reads take the files, and its index reads the entries their documents give. A backend
-    /// asks only a flag for a collection without them; by default none has.
-    fn archive_released(&mut self, _collection: u32) -> bool {
-        false
-    }
     /// The cold tier's figures of the node for `serverStatus.archive` (025 FR-086): what its
     /// archive job did and its last error, without any credential; `None` on a node without an
     /// archive store, and by default.

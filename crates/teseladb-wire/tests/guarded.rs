@@ -182,6 +182,36 @@ fn a_kill_of_an_operation_stops_its_calls_also_after_an_inner_one_on_its_thread_
     assert_eq!(e.code.code, INTERRUPTED);
 }
 
+/// An operation's backend hands the node its clock, its last commit and its logins instead of
+/// answering them with the trait's defaults, and a time limit set while it runs stops its next
+/// call and the node's waits (008 FR-013, 013 FR-025, 006 FR-012).
+#[test]
+fn an_operation_hands_the_node_its_clock_commits_logins_and_time_limit() {
+    use teseladb_hlc::Hlc;
+    use teseladb_wire::commands::LdapLogin;
+    let mut m = Mem::new();
+    m.committed = Some(Hlc { physical: 3, logical: 0 });
+    m.ldap = vec![("alice".to_owned(), b"pw".to_vec())];
+    m.sts = Some((200, Vec::new()));
+    let shared = Shared::default();
+    let id = teseladb_wire::commands::hot::of(&shared).ops.begin(op(None));
+    let mut g = Guarded::new(&mut m, &shared, id);
+    assert_eq!(g.last_commit(), Some(Hlc { physical: 3, logical: 0 }));
+    g.observe_mark(Hlc { physical: 9, logical: 0 });
+    assert_eq!(g.ldap_login("alice", b"pw").unwrap(), LdapLogin::LoggedIn);
+    let req =
+        teseladb_auth::aws::StsRequest { headers: Vec::new(), body: teseladb_auth::aws::STS_BODY };
+    assert_eq!(g.aws_sts(&req).unwrap().0, 200);
+    // The limit ends at the node's clock now.
+    let now_ms = g.now_micros() / 1000;
+    g.set_deadline(Some(now_ms));
+    assert_eq!(g.voters(b"a", b"b").unwrap_err().code.code, MAX_TIME);
+    drop(g);
+    assert_eq!(m.observed, [Hlc { physical: 9, logical: 0 }]);
+    assert_eq!(m.sts_requests.len(), 1);
+    assert_eq!(m.last_deadline, Some(now_ms), "the node's waits end then too");
+}
+
 /// A statement of `SELECT 1`, with nothing to read.
 fn statement() -> teseladb_wire::commands::sql::SqlJob {
     use teseladb_wire::commands::sql::{SqlJob, scan::Snapshot};

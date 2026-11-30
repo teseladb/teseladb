@@ -326,6 +326,137 @@ fn a_statement_reaches_the_node_for_everything_else() {
     m.shared = shared;
 }
 
+/// A statement of `SELECT 1`, with nothing to read.
+fn select_one() -> teseladb_wire::commands::sql::SqlJob {
+    use teseladb_wire::commands::sql::{SqlJob, scan::Snapshot};
+    SqlJob {
+        statement: teseladb_sql::statement::Analysed::parse_all("SELECT 1").unwrap().remove(0),
+        database: DB.to_owned(),
+        session: None,
+        parameters: Vec::new(),
+        tables: Vec::new(),
+        now_micros: 0,
+        seed: 0,
+        params: teseladb_wire::commands::server_params::SqlParams::default(),
+        user: None,
+        concern: teseladb_range::read::ReadConcern::Local,
+        reader: Box::new(Snapshot::default()),
+        explain: None,
+        introspection: None,
+        interrupt: None,
+    }
+}
+
+/// A statement's backend hands the node the archive and SQL state of the catalog and the node's
+/// SQL parameters and queue (025 FR-019, FR-038, FR-060, FR-061), and runs no statement of the
+/// native SQL: 263 inside a transaction (`contracts/sql-command.md`).
+#[test]
+fn a_statement_reaches_the_node_for_the_archive_and_the_sql_and_runs_no_sql_statement() {
+    use teseladb_bson::extjson;
+    use teseladb_meta::catalog::Namespace;
+    use teseladb_wire::commands::server_params::SqlParams;
+    use teseladb_wire::commands::txn::run_in_txn;
+    let mut m = node();
+    m.archive_ready = true;
+    let rule = extjson::parse(r#"{"collMod":"c","archive":{"field":"at","afterSeconds":60}}"#);
+    assert!(ok(&m.run(DB, rule.unwrap())));
+    let schema = extjson::parse(
+        r#"{"sqlSetSchema":"c","schema":{"version":1,"jsonSchema":{"bsonType":"object",
+            "properties":{"x":{"bsonType":"int"}}}}}"#,
+    );
+    assert!(ok(&m.run(DB, schema.unwrap())));
+    // A node whose peers do not all speak the SQL frames: the default would say they do.
+    m.old_sql_node = true;
+    m.archive_unshared = Some("insecure".to_owned());
+    let shared = std::mem::take(&mut m.shared);
+    let cmd = stmt(find(), 9, 1, true);
+    let f = fields("find", &cmd).unwrap().unwrap();
+    let r = run_in_txn(&mut m, &shared, ("find", DB, &cmd), f, |b| {
+        let ns = Namespace { db: DB.into(), coll: "c".into() };
+        let id = b.collection(&ns).unwrap().unwrap().id;
+        assert!(b.archive_state(id).is_some_and(|s| s.rule.is_some()), "the archive rule");
+        assert!(b.sql_schema(id).is_some(), "the SQL schema");
+        assert!(b.archive_ready(), "every node has --archive-url");
+        assert_eq!(b.archive_keys_unshared().as_deref(), Some("insecure"));
+        assert_eq!(b.archive_rotate_key().unwrap(), 1, "the node's key, not the default refusal");
+        assert!(!b.sql_frames(), "the node's answer, not the default");
+        assert!(b.sql_place(&SqlParams::default()).unwrap().is_some(), "a place of the queue");
+        b.sql_shares_changed(&SqlParams::default());
+        let _ = (b.archive_bytes(0), b.sql_status(), b.archive_status());
+        assert!(b.sql_reader().is_none(), "no reader outside the transaction's mark");
+        let refused = b.sql_run(select_one()).unwrap_err();
+        assert_eq!(refused.code.code, 263, "{refused:?}");
+        assert_eq!(refused.errmsg, "Cannot run 'sql' in a multi-document transaction.");
+        let refused = b.sql_open(select_one()).err().expect("refused");
+        assert_eq!(refused.code.code, 263, "{refused:?}");
+        None
+    });
+    assert_eq!(r, None);
+    m.shared = shared;
+    assert_eq!((m.sql_places, m.sql_shares.len()), (1, 1), "both reached the node");
+    assert!(m.sql_interrupts.is_empty(), "no statement ran");
+}
+
+/// A statement's backend hands the node the checks of the running operation, the cluster's layout
+/// and version, its clock and its logins: none is answered with the trait's default inside a
+/// transaction (006 FR-012, D-153, 007 FR-027, 008 FR-013, 013 FR-025).
+#[test]
+fn a_statement_reaches_the_node_for_its_checks_layout_clock_and_logins() {
+    use teseladb_wire::commands::LdapLogin;
+    use teseladb_wire::commands::txn::run_in_txn;
+    let mut m = node();
+    m.ordered_ids = true;
+    m.fcv_limit = Some("8.0".to_owned());
+    m.committed = Some(Hlc { physical: 5, logical: 0 });
+    m.ldap = vec![("alice".to_owned(), b"pw".to_vec())];
+    m.sts = Some((200, Vec::new()));
+    let (asked, barriers) = (m.asked.get(), m.barriers);
+    let shared = std::mem::take(&mut m.shared);
+    let cmd = stmt(find(), 10, 1, true);
+    let f = fields("find", &cmd).unwrap().unwrap();
+    let r = run_in_txn(&mut m, &shared, ("find", DB, &cmd), f, |b| {
+        assert!(b.interrupted().is_ok());
+        assert!(b.ordered_ids().unwrap(), "the cluster's layout, not the hash bucket");
+        assert_eq!(b.fcv_limit().unwrap().as_deref(), Some("8.0"));
+        assert!(b.catalog_barrier().is_ok());
+        assert_eq!(b.last_commit(), Some(Hlc { physical: 5, logical: 0 }));
+        b.observe_mark(Hlc { physical: 7, logical: 0 });
+        assert_eq!(b.ldap_login("alice", b"pw").unwrap(), LdapLogin::LoggedIn);
+        let req = teseladb_auth::aws::StsRequest {
+            headers: Vec::new(),
+            body: teseladb_auth::aws::STS_BODY,
+        };
+        assert_eq!(b.aws_sts(&req).unwrap().0, 200);
+        None
+    });
+    assert_eq!(r, None);
+    m.shared = shared;
+    assert!(m.asked.get() > asked, "the node heard the operation's check");
+    assert_eq!(m.barriers, barriers + 1);
+    assert!(m.observed.contains(&Hlc { physical: 7, logical: 0 }));
+    assert_eq!(m.sts_requests.len(), 1);
+}
+
+/// A collection a transaction creates by writing takes the cluster's layout of its documents in
+/// `_id` order, as one created outside a transaction (D-153).
+#[test]
+fn a_collection_created_in_a_transaction_keeps_the_cluster_s_layout() {
+    let mut m = node();
+    m.ordered_ids = true;
+    assert!(ok(&run(&mut m, DB, stmt(insert_into("fresh", 1), 11, 1, true))));
+    assert!(ok(&run(&mut m, "admin", end("commitTransaction", 11, 1))));
+    assert_eq!(listed(&mut m, "fresh"), 1);
+    let ns = teseladb_meta::catalog::Namespace { db: DB.into(), coll: "fresh".into() };
+    let entry = m.collection(&ns).unwrap().expect("created");
+    let options = teseladb_bson::RawDoc::from_bytes(&entry.options).unwrap();
+    let options = Document::from(options);
+    assert_eq!(
+        options.get(teseladb_meta::catalog::ORDERED_IDS),
+        Some(&Value::Boolean(true)),
+        "{options:?}"
+    );
+}
+
 /// A commit whose answer is lost says so with `UnknownTransactionCommitResult`, and the driver's
 /// next commit gets the result.
 #[test]
