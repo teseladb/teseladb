@@ -553,6 +553,16 @@ impl ArchiveStore {
             ArchiveStore::Folder(store) => {
                 let action = store.action(&op)?;
                 let result = run_file(&action);
+                // A folder that is not there (a mount gone, a store moved away) is a store that
+                // does not answer, retryable; a missing object in a folder that is there is lost.
+                if matches!(result, FileResult::NotFound)
+                    && !std::path::Path::new(store.root()).is_dir()
+                {
+                    return Err(ObjError::Transient(format!(
+                        "the store's folder {} is not there",
+                        store.root()
+                    )));
+                }
                 match action {
                     FileAction::Answer(reply) => Ok(reply),
                     _ => store.reply(&op, result),

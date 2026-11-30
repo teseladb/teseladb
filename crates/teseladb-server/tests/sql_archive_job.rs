@@ -311,6 +311,16 @@ fn the_reads_of_a_released_window_take_its_files() {
         matches!(first.first(), Some(Value::Document(d)) if d.get("n") == Some(&Value::Int32(7))),
         "{r:?}"
     );
+
+    // Decision of 30-11-2026: with the store answering, an object the manifest names and the
+    // store does not have is lost, not unreachable: `DataCorruptionDetected` (347), which drivers
+    // do not retry. The store's folder moved away above was the store not answering (6).
+    for object in objects(&dir) {
+        std::fs::remove_file(&object).unwrap();
+    }
+    teseladb_server::archive_reads::forget();
+    let r = c.run("app", Document::new().with("find", "events"));
+    assert_eq!(code(&r), Some(Value::Int32(347)), "{r:?}");
     drop(node);
     let _ = std::fs::remove_dir_all(&dir);
 }

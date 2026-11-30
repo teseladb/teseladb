@@ -51,6 +51,12 @@ fn kept(m: &Mutex<Kept>) -> std::sync::MutexGuard<'_, Kept> {
     k
 }
 
+/// The error of a read whose file the store says it does not have: `DataCorruptionDetected`
+/// (347), which drivers do not retry; only a store that does not answer is `HostUnreachable` (6).
+fn missing_object(object: &str) -> CommandError {
+    damaged_file(object, "the store has no such object")
+}
+
 /// The store of the reads of released windows and the files they took.
 pub struct ArchiveFiles {
     config: ArchiveConfig,
@@ -111,32 +117,38 @@ impl ArchiveFiles {
 
     /// Whether object `object`, of `len` bytes, may hold the row of `key`, as the Bloom filters
     /// of its `_key` column say (`teseladb_sql::archive::file::may_hold_key`): only its footer and
-    /// filters are read, by ranges. A file whose rows the node keeps is searched instead, and a
-    /// sealed object (encryption at rest), whose ranges would need its chunks opened, is taken as
-    /// one that may.
+    /// filters are read, by ranges. A file whose rows the node keeps is searched instead. An
+    /// object whose footer does not read by ranges (a sealed one, encryption at rest, whose ranges
+    /// would need its chunks opened, or a damaged one) is taken as one that may: the read of its
+    /// rows then opens and checks it whole.
     ///
     /// # Errors
     ///
-    /// As [`ArchiveFiles::rows`].
+    /// [`unreachable_store`] when the store does not answer, [`damaged_file`] when it has no such
+    /// object.
     pub fn may_hold(&self, object: &str, len: u64, key: &[u8]) -> Result<bool, CommandError> {
-        if kept(&self.kept).files.contains_key(object) || self.config.encryption.is_some() {
+        if kept(&self.kept).files.contains_key(object) {
             return Ok(true);
         }
         let c = &self.config;
         let mut store = ArchiveStore::open(&c.url, c.insecure, c.fips)
             .map_err(|_| unreachable_store(object, "the store does not open"))?;
         // The store's error, kept apart from the file's so that each maps to its own code.
-        let mut failed: Option<String> = None;
+        let mut failed: Option<CommandError> = None;
         let mut fetch = |r: std::ops::Range<u64>| {
             let op = Op::Get { key: object.to_owned(), range: Some((r.start, r.end)) };
             match store.run(op) {
                 Ok(Reply::Bytes(bytes)) => Ok(bytes),
-                Ok(_) => {
-                    failed = Some("the store answered no object".to_owned());
+                Ok(Reply::Missing) => {
+                    failed = Some(missing_object(object));
                     Err(teseladb_sql::archive::ArchiveError::File("no object".into()))
                 }
+                Ok(_) => {
+                    failed = Some(unreachable_store(object, "the store answered wrong"));
+                    Err(teseladb_sql::archive::ArchiveError::File("the store".into()))
+                }
                 Err(e) => {
-                    failed = Some(e.to_string());
+                    failed = Some(unreachable_store(object, &e.to_string()));
                     Err(teseladb_sql::archive::ArchiveError::File("the store".into()))
                 }
             }
@@ -144,8 +156,8 @@ impl ArchiveFiles {
         let found = teseladb_sql::archive::file::may_hold_key(len, key, &mut fetch);
         match (found, failed) {
             (Ok(may), _) => Ok(may),
-            (Err(_), Some(why)) => Err(unreachable_store(object, &why)),
-            (Err(e), None) => Err(damaged_file(object, &e.to_string())),
+            (Err(_), Some(e)) => Err(e),
+            (Err(_), None) => Ok(true),
         }
     }
 
@@ -166,14 +178,23 @@ impl ArchiveFiles {
             .map_err(|_| unreachable_store(object, "the store does not open"))?;
         let bytes = match store.run(Op::Get { key: object.to_owned(), range: None }) {
             Ok(Reply::Bytes(bytes)) => bytes,
-            Ok(_) => return Err(unreachable_store(object, "the store answered no object")),
+            // The manifest names it and the store answers that it does not have it: lost, not
+            // a store that does not answer (decision of 30-11-2026).
+            Ok(Reply::Missing) => return Err(missing_object(object)),
+            Ok(_) => return Err(unreachable_store(object, "the store answered wrong")),
             Err(e) => return Err(unreachable_store(object, &e.to_string())),
         };
-        let plain = match &c.encryption {
-            Some(ring) => crate::at_rest::open_object(ring, object, &bytes)
-                .map_err(|e| damaged_file(object, &e))?,
-            None => bytes,
-        };
+        let plain =
+            match crate::at_rest::open_archived(&c.keys, c.encryption.as_ref(), object, &bytes) {
+                Ok(plain) => plain,
+                // A key this node has not taken yet (its job takes them each pass): retryable.
+                Err(e @ crate::at_rest::OpenError::NoKey(_)) => {
+                    return Err(unreachable_store(object, &e.to_string()));
+                }
+                Err(e @ crate::at_rest::OpenError::Damaged(_)) => {
+                    return Err(damaged_file(object, &e.to_string()));
+                }
+            };
         let expected =
             teseladb_sql::archive::file::Expected { rows: file.rows, checksum: file.checksum };
         let rows = teseladb_sql::archive::file::key_rows(&plain, expected)
