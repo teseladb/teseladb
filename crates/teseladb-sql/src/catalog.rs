@@ -324,6 +324,12 @@ impl StatementCatalog {
         &self.options
     }
 
+    /// Whether the session's database has its own table `table` (a collection the user may read), which a name
+    /// written without schema means before the catalogue's table of that name ([`ContextProvider::get_table_source`]).
+    pub fn shadows_catalogue(&self, table: &str) -> bool {
+        self.tables.contains_key(&TableName::new(self.database.as_str(), table))
+    }
+
     fn name_of(&self, reference: &TableReference) -> TableName {
         let database = reference.schema().unwrap_or(&self.database);
         TableName::new(database, reference.table())

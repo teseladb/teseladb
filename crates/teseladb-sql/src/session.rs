@@ -322,8 +322,12 @@ pub fn parameter_types(
 }
 
 /// The plan of a statement over the tables of `catalog`.
+/// A name of the catalogue written without schema is first the session database's collection of that name, as
+/// `catalog` resolves it, so the statement's rewrites take it as that collection's.
 fn plan_of(statement: &Analysed, catalog: &StatementCatalog) -> PlanResult<LogicalPlan> {
-    let plan = SqlToRel::new(catalog).sql_statement_to_plan(statement.statement().clone())?;
+    let statement =
+        statement.statement_over(&|table| catalog.shadows_catalogue(table)).into_owned();
+    let plan = SqlToRel::new(catalog).sql_statement_to_plan(statement)?;
     // A cast to text of a document or a list, which the cast kernel cannot do, is written as JSON text.
     crate::introspection::values::documents_as_text(plan)
 }

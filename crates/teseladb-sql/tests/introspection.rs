@@ -2067,6 +2067,44 @@ fn a_set_returning_function_in_from_gives_a_row_per_element_or_is_refused_by_nam
     }
 }
 
+/// The plan of `sql` over `catalog`, as text.
+fn plan_text(sql: &str, catalog: &StatementCatalog) -> String {
+    let mut session = Session::new(Vars::default());
+    let statement = session.analyse(sql).unwrap().remove(0);
+    match session.run(&statement, catalog, &[]) {
+        Ok(Answer::Plan(plan)) => plan.display_indent().to_string(),
+        other => panic!("{sql}: a plan expected, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_collection_named_pg_index_keeps_its_own_columns_unrewritten() {
+    // The session's database has a collection `pg_index`: written without schema, the name is that collection,
+    // whose `indkey` counts from 1 like any list and whose `conkey`-like texts stay texts.
+    let item = Rc::new(Field::new("item", DataType::Int64, true));
+    let collection = Schema::new(vec![
+        Field::new("indkey", DataType::List(item), true),
+        Field::new("indexrelid", DataType::Int64, true),
+    ]);
+    let own =
+        StatementCatalog::new("shop").with_table(TableName::new("shop", "pg_index"), &collection);
+    let sql = "SELECT indkey[indexrelid], i.indkey[indexrelid] FROM pg_index i";
+    let plan = plan_text(sql, &own);
+    assert!(!plan.contains("+ Int64(1)"), "{plan}");
+    // Without the collection, the name is the catalogue's, whose int2vector counts from 0.
+    let catalogue = register(StatementCatalog::new("shop"), &tables(), session_functions());
+    let plan = plan_text(sql, &catalogue);
+    assert!(plan.contains("+ Int64(1)"), "{plan}");
+    // Under `pg_catalog`, the name is the catalogue's even beside the collection.
+    let both = register(
+        StatementCatalog::new("shop").with_table(TableName::new("shop", "pg_index"), &collection),
+        &tables(),
+        session_functions(),
+    );
+    let plan = plan_text("SELECT i.indkey[indexrelid] FROM pg_catalog.pg_index i", &both);
+    assert!(plan.contains("+ Int64(1)"), "{plan}");
+}
+
 #[test]
 fn an_array_of_a_subquery_without_rows_is_the_empty_list() {
     let rows = rows_of_statement(
