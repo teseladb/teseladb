@@ -26,6 +26,7 @@ use teseladb_keys::Hlc;
 use teseladb_meta::catalog::Namespace;
 use teseladb_raftlog::Disk;
 use teseladb_range::read::ReadConcern;
+use teseladb_router::read_pref::Coordinator;
 use teseladb_sql::catalog::TableName;
 use teseladb_sqlexec::budget::Budget;
 use teseladb_sqlexec::driver::{Advance, Node, Stepper};
@@ -124,8 +125,15 @@ fn table_of(reference: &TableReference, database: &str) -> Option<TableName> {
 }
 
 /// The ranges of the keys `[start, end)` as `backend`'s routing table cuts them, each on its leader, or, with a read
-/// preference that reads replicas (T074b), on the replica the preference picks.
-fn ranges_of(backend: &ServerBackend, me: NodeId, start: &[u8], end: &[u8]) -> Vec<RangePlace> {
+/// preference that reads replicas (T074b), on the replica the preference picks. A statement that came to a non-voting
+/// node or whose preference names tags (`learners`, 025 FR-081) reads, before any of those, the learner replica of a
+/// non-voting node of the tags where the range has one.
+fn ranges_of(
+    backend: &ServerBackend,
+    (me, learners): (NodeId, Option<&replica::LearnerAsk<'_>>),
+    start: &[u8],
+    end: &[u8],
+) -> Vec<RangePlace> {
     let mut out = Vec::new();
     let mut from = start.to_vec();
     let prefer = backend.read_preference().filter(|p| replica::reads_replicas(Some(p)).is_some());
@@ -138,8 +146,12 @@ fn ranges_of(backend: &ServerBackend, me: NodeId, start: &[u8], end: &[u8]) -> V
             entry.end.clone()
         };
         let leader = entry.leader_hint.or_else(|| entry.voters.first().copied()).unwrap_or(me);
-        let node = match (prefer, &tags) {
-            (Some(pref), Some(tags)) => {
+        let learner = learners.and_then(|ask| {
+            replica::learner_node(ask, &entry, &backend.routes().learners(entry.group))
+        });
+        let node = match (learner, prefer, &tags) {
+            (Some(learner), _, _) => learner,
+            (None, Some(pref), Some(tags)) => {
                 replica::replica_node(pref, &entry, me, tags).unwrap_or(leader)
             }
             _ => leader,
@@ -162,6 +174,20 @@ fn ranges_of(backend: &ServerBackend, me: NodeId, start: &[u8], end: &[u8]) -> V
 /// Where the tables of `job` are, read with `backend` (the command's), with the mark its reads are at.
 pub fn placement(backend: &mut ServerBackend, job: &SqlJob) -> Placement {
     let me = backend.node_id();
+    // A statement that came to a non-voting node, or whose preference names tags, reads the learners of the
+    // non-voting nodes of those tags (025 FR-081).
+    let non_voting = backend.routes().non_voting();
+    let all_tags = backend.node_tags();
+    let pref = backend.read_preference().cloned();
+    let own_tags = all_tags.get(&me).cloned().unwrap_or_default();
+    let ask = replica::LearnerAsk {
+        here: Coordinator { node: me, non_voting: non_voting.contains(&me), tags: &own_tags },
+        pref: pref.as_ref(),
+        linearizable: matches!(job.concern, ReadConcern::Linearizable),
+        non_voting: non_voting.as_slice(),
+        tags: &*all_tags,
+    };
+    let learners = ask.applies().then_some(&ask);
     let mut tables = BTreeMap::new();
     for table in &job.tables {
         let ns = Namespace { db: table.name.database.clone(), coll: table.name.collection.clone() };
@@ -169,14 +195,21 @@ pub fn placement(backend: &mut ServerBackend, job: &SqlJob) -> Placement {
         let (start, end) = teseladb_wire::commands::query::documents_of(&entry);
         let spans = teseladb_wire::commands::partition_spans(backend, &start, &end)
             .unwrap_or_else(|| vec![(start, end)]);
-        let ranges =
-            spans.iter().flat_map(|(start, end)| ranges_of(backend, me, start, end)).collect();
+        let ranges = spans
+            .iter()
+            .flat_map(|(start, end)| ranges_of(backend, (me, learners), start, end))
+            .collect();
         let schema_version =
             table.schema.as_ref().map_or(0, |kept| i64::try_from(kept.version).unwrap_or(i64::MAX));
         let collection = table.name.namespace();
         tables.insert(table.name.clone(), TablePlace { collection, schema_version, ranges });
     }
-    let replica = replica::reads_replicas(backend.read_preference());
+    let nodes = tables.values().flat_map(|table| table.ranges.iter().map(|range| range.node));
+    let replica = replica::replicas_read(
+        nodes,
+        non_voting.as_slice(),
+        replica::reads_replicas(pref.as_ref()),
+    );
     let mark = match replica {
         // On replicas: the command's mark, or one the leaders closed (T074b).
         Some(_) => backend
