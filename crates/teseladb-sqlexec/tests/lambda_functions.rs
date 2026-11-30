@@ -499,7 +499,7 @@ mod array_any_match {
 // The tests of `array_filter`, which plan their expressions with the physical planner.
 
 mod array_filter {
-    use std::{collections::BTreeMap, rc::Rc};
+    use std::rc::Rc;
 
     use teseladb_columns::{
         array::{Array, ArrayRef, AsArray, Int32Array, ListArray, OffsetSizeTrait},

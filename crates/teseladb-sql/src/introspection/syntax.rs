@@ -348,8 +348,7 @@ fn aggregates(expr: &Expr) -> bool {
                     || !function.within_group.is_empty()
                     || last_part(&function.name).is_some_and(|name| {
                         known.iter().any(|aggregate| {
-                            aggregate.name() == name
-                                || aggregate.aliases().iter().any(|alias| *alias == name)
+                            aggregate.name() == name || aggregate.aliases().contains(&name)
                         })
                     })) =>
         {
