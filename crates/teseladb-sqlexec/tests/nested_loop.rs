@@ -1,0 +1,101 @@
+//! The nested loop join (025 FR-050): a join without equality and a cross join, by batches, with a bounded step.
+
+mod common;
+
+use std::rc::Rc;
+
+use common::*;
+use teseladb_columns::array::{Array, ArrayRef, Int64Array};
+use teseladb_columns::datatypes::{DataType, Field, Schema, SchemaRef};
+use teseladb_columns::record_batch::RecordBatch;
+use teseladb_sqlexec::driver::Node;
+use teseladb_sqlexec::join::{JoinType, NestedLoopJoin};
+use teseladb_sqlexec::physical_expr::PhysicalExpr;
+use teseladb_sqlexec::physical_expr::expressions::{binary, col};
+use teseladb_sqlexec::source::BatchSource;
+use teseladb_sqlplan::expr::Operator as Op;
+
+fn side(name: &str, values: Vec<i64>, per_batch: usize) -> (SchemaRef, Node) {
+    let schema = Rc::new(Schema::new(vec![Field::new(name, DataType::Int64, false)]));
+    let batches = values
+        .chunks(per_batch)
+        .map(|chunk| {
+            let column: ArrayRef = Rc::new(Int64Array::from(chunk.to_vec()));
+            RecordBatch::try_new(schema.clone(), vec![column]).expect("a batch")
+        })
+        .collect();
+    (schema.clone(), Node::leaf(Box::new(BatchSource::new(schema, batches))))
+}
+
+/// `a < b` over the joined schema.
+fn less(schema: &Schema) -> Rc<dyn PhysicalExpr> {
+    binary(col("a", schema).expect("a"), Op::Lt, col("b", schema).expect("b"), schema)
+        .expect("a < b")
+}
+
+fn join(kind: JoinType, left: Vec<i64>, right: Vec<i64>, with_filter: bool) -> Node {
+    let (left_schema, left) = side("a", left, 37);
+    let (right_schema, right) = side("b", right, 11);
+    let joined = Schema::new(vec![
+        Field::new("a", DataType::Int64, true),
+        Field::new("b", DataType::Int64, true),
+    ]);
+    let filter = with_filter.then(|| less(&joined));
+    let op = NestedLoopJoin::try_new(kind, left_schema, right_schema, filter).expect("a join");
+    Node::new(Box::new(op), vec![left, right])
+}
+
+fn pairs(out: &[RecordBatch]) -> Vec<(Option<i64>, Option<i64>)> {
+    let mut pairs: Vec<_> = ints(out, 0).into_iter().zip(ints(out, 1)).collect();
+    pairs.sort();
+    pairs
+}
+
+#[test]
+fn a_join_without_equality_gives_the_pairs_its_condition_keeps() {
+    let (out, _) = run_with(
+        &env(),
+        &mut join(JoinType::Inner, (0..100).collect(), (0..50).collect(), true),
+        Some(97),
+    );
+    let mut expected = Vec::new();
+    for a in 0..100 {
+        for b in 0..50 {
+            if a < b {
+                expected.push((Some(a), Some(b)));
+            }
+        }
+    }
+    assert_eq!(pairs(&out), expected);
+}
+
+#[test]
+fn a_left_join_without_equality_keeps_the_left_rows_without_a_pair() {
+    let (out, _) =
+        run_with(&env(), &mut join(JoinType::Left, vec![1, 5, 9], vec![2, 6], true), None);
+    assert_eq!(
+        pairs(&out),
+        vec![(Some(1), Some(2)), (Some(1), Some(6)), (Some(5), Some(6)), (Some(9), None)]
+    );
+}
+
+#[test]
+fn a_cross_join_gives_every_pair_with_a_bounded_step() {
+    let env = env();
+    let (out, stats) = run_with(
+        &env,
+        &mut join(JoinType::Cross, (0..200).collect(), (0..30).collect(), false),
+        Some(97),
+    );
+    assert_eq!(out.iter().map(|batch| batch.num_rows()).sum::<usize>(), 6000);
+    assert_eq!(stats.over_budget, 0, "{stats:?}");
+    assert!(out.iter().all(|batch| batch.column(1).null_count() == 0));
+}
+
+#[test]
+fn the_nested_loop_gives_the_same_batches_under_any_budget() {
+    assert_contract("nested loop", || {
+        join(JoinType::Inner, (0..120).collect(), (0..40).collect(), true)
+    });
+    assert_contract("cross", || join(JoinType::Cross, (0..50).collect(), (0..20).collect(), false));
+}

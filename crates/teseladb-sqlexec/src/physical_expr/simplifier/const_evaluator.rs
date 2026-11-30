@@ -11,7 +11,7 @@ use teseladb_columns::datatypes::{DataType, Field, Schema};
 use teseladb_columns::record_batch::RecordBatch;
 use teseladb_sqlplan::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use teseladb_sqlplan::common::{Result, ScalarValue};
-use teseladb_sqlplan::expr::Operator;
+use teseladb_sqlplan::expr::{Operator, simplify::REGEX_PLANNING_SIZE_LIMIT_BYTES};
 use teseladb_sqlplan::expr_common::columnar_value::ColumnarValue;
 use teseladb_sqlplan::internal_error;
 
@@ -195,9 +195,16 @@ fn should_evaluate_const_expr(expr: &Rc<dyn PhysicalExpr>) -> bool {
     ) {
         return true;
     }
-    // The regular expressions are the node's engine, which the functions bring (FR-012): until they come, a
-    // match against a constant pattern is evaluated with the rows, never folded at planning.
-    false
+    let Some(pattern) = binary.right().downcast_ref::<Literal>() else {
+        return true;
+    };
+    let Some(pattern) = pattern.value().try_as_str().flatten() else {
+        return true;
+    };
+    // The regular expressions are the node's engine (FR-012), which does not unroll counted repetitions: only a
+    // pattern longer than the engine takes, or than the planning budget, is left for the execution, which reports
+    // it.
+    pattern.len() <= teseladb_mql::regex::MAX_PATTERN_LEN.min(REGEX_PLANNING_SIZE_LIMIT_BYTES)
 }
 
 /// Check if this expression has any column references.

@@ -1,0 +1,230 @@
+//! The hash join (025 FR-049, FR-050): the seven kinds of join, the inputs split in stretches of the hash, the
+//! stretches that do not fit spilled and joined after, and the side that builds chosen by the statistics.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use common::*;
+use teseladb_columns::array::{Array, ArrayRef, Int64Array, StringArray};
+use teseladb_columns::datatypes::{DataType, Field, Schema, SchemaRef};
+use teseladb_columns::record_batch::RecordBatch;
+use teseladb_sqlexec::driver::{Driver, Node};
+use teseladb_sqlexec::join::{BuildSide, HashJoin, JoinType, choose_build_side};
+use teseladb_sqlexec::operator::Batch;
+use teseladb_sqlexec::source::BatchSource;
+
+fn side_schema(prefix: &str) -> SchemaRef {
+    Rc::new(Schema::new(vec![
+        Field::new(format!("{prefix}k"), DataType::Int64, true),
+        Field::new(format!("{prefix}v"), DataType::Utf8, false),
+    ]))
+}
+
+/// Rows `(k, v)` with keys from `keys`, in batches of `per_batch`.
+fn side(prefix: &str, keys: &[Option<i64>], per_batch: usize) -> Node {
+    let schema = side_schema(prefix);
+    let batches = keys
+        .chunks(per_batch)
+        .enumerate()
+        .map(|(chunk, keys)| {
+            let k: ArrayRef = Rc::new(Int64Array::from(keys.to_vec()));
+            let v: ArrayRef = Rc::new(StringArray::from_iter_values(
+                (0..keys.len()).map(|i| format!("{prefix}{}", chunk * per_batch + i)),
+            ));
+            RecordBatch::try_new(schema.clone(), vec![k, v]).expect("a batch")
+        })
+        .collect();
+    Node::leaf(Box::new(BatchSource::new(schema, batches)))
+}
+
+fn join(kind: JoinType, left: Node, right: Node, build: BuildSide) -> Node {
+    let op = HashJoin::try_new(kind, side_schema("l"), side_schema("r"), vec![0], vec![0], build)
+        .expect("a join");
+    Node::new(Box::new(op), vec![left, right])
+}
+
+/// The rows of a join result as text, sorted: the left value or `-`, then the right value or `-`.
+fn pairs(batches: &[Batch], columns: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for batch in batches {
+        for row in 0..batch.num_rows() {
+            let text = |column: usize| {
+                let array =
+                    batch.column(column).as_any().downcast_ref::<StringArray>().expect("text");
+                if array.is_null(row) { "-".to_owned() } else { array.value(row).to_owned() }
+            };
+            out.push(if columns == 4 { format!("{}|{}", text(1), text(3)) } else { text(1) });
+        }
+    }
+    out.sort();
+    out
+}
+
+fn oracle(kind: JoinType, left: &[Option<i64>], right: &[Option<i64>]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut right_matched = vec![false; right.len()];
+    for (i, l) in left.iter().enumerate() {
+        let matches: Vec<usize> =
+            (0..right.len()).filter(|&j| l.is_some() && right[j] == *l).collect();
+        for &j in &matches {
+            right_matched[j] = true;
+        }
+        match kind {
+            JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full => {
+                for &j in &matches {
+                    out.push(format!("l{i}|r{j}"));
+                }
+                if matches.is_empty() && matches!(kind, JoinType::Left | JoinType::Full) {
+                    out.push(format!("l{i}|-"));
+                }
+            }
+            JoinType::Semi if !matches.is_empty() => out.push(format!("l{i}")),
+            JoinType::Anti if matches.is_empty() => out.push(format!("l{i}")),
+            _ => {}
+        }
+    }
+    if matches!(kind, JoinType::Right | JoinType::Full) {
+        for (j, matched) in right_matched.iter().enumerate() {
+            if !matched {
+                out.push(format!("-|r{j}"));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn keys(count: i64, modulo: i64, nulls: bool) -> Vec<Option<i64>> {
+    (0..count).map(|i| if nulls && i % 11 == 0 { None } else { Some((i * 7) % modulo) }).collect()
+}
+
+const KINDS: [JoinType; 6] = [
+    JoinType::Inner,
+    JoinType::Left,
+    JoinType::Right,
+    JoinType::Full,
+    JoinType::Semi,
+    JoinType::Anti,
+];
+
+#[test]
+fn each_kind_of_join_gives_what_the_oracle_gives_and_nulls_never_match() {
+    let left = keys(700, 500, true);
+    let right = keys(400, 650, true);
+    for kind in KINDS {
+        for build in [BuildSide::Right, BuildSide::Left] {
+            if build == BuildSide::Left && matches!(kind, JoinType::Semi | JoinType::Anti) {
+                continue;
+            }
+            let (out, _) = run_with(
+                &env(),
+                &mut join(kind, side("l", &left, 64), side("r", &right, 50), build),
+                Some(97),
+            );
+            let columns = if matches!(kind, JoinType::Semi | JoinType::Anti) { 2 } else { 4 };
+            assert_eq!(
+                pairs(&out, columns),
+                oracle(kind, &left, &right),
+                "{kind:?} building {build:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_cross_join_gives_every_pair() {
+    let left = keys(30, 10, false);
+    let right = keys(20, 10, false);
+    let (out, _) = run_with(
+        &env(),
+        &mut join(JoinType::Cross, side("l", &left, 7), side("r", &right, 6), BuildSide::Right),
+        Some(13),
+    );
+    assert_eq!(rows(&out), 600);
+}
+
+#[test]
+fn a_join_gives_the_same_batches_under_any_budget() {
+    let left = keys(3000, 1000, true);
+    let right = keys(2000, 1500, true);
+    for kind in [JoinType::Inner, JoinType::Full, JoinType::Anti] {
+        assert_contract("hash join", || {
+            join(kind, side("l", &left, 300), side("r", &right, 200), BuildSide::Right)
+        });
+    }
+}
+
+#[test]
+fn stretches_that_do_not_fit_are_spilled_and_joined_after() {
+    let left = keys(60_000, 40_000, true);
+    let right = keys(40_000, 50_000, true);
+    let env = env().with_operator_memory_limit(512 << 10);
+    for kind in [JoinType::Inner, JoinType::Full, JoinType::Anti] {
+        let mut driver = Driver::with_units(&env, 997);
+        let out = driver
+            .run(&mut join(kind, side("l", &left, 1024), side("r", &right, 1024), BuildSide::Right))
+            .expect("the run ends");
+        assert!(driver.store.written_bytes > 0, "{kind:?}: nothing was spilled");
+        assert_eq!(driver.store.open_files(), 0);
+        assert!(driver.store.largest_chunk <= 1 << 20);
+        let columns = if kind == JoinType::Anti { 2 } else { 4 };
+        let got = pairs(&out, columns);
+        let expected = oracle_by_hash(kind, &left, &right);
+        assert_eq!(got.len(), expected.len(), "{kind:?}");
+        assert_eq!(got, expected, "{kind:?}");
+    }
+}
+
+/// The oracle of large inputs, by a map of the right keys.
+fn oracle_by_hash(kind: JoinType, left: &[Option<i64>], right: &[Option<i64>]) -> Vec<String> {
+    let mut by_key: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
+    for (j, key) in right.iter().enumerate() {
+        if let Some(key) = key {
+            by_key.entry(*key).or_default().push(j);
+        }
+    }
+    let mut matched = vec![false; right.len()];
+    let mut out = Vec::new();
+    for (i, key) in left.iter().enumerate() {
+        let found = key.and_then(|key| by_key.get(&key)).cloned().unwrap_or_default();
+        for &j in &found {
+            matched[j] = true;
+        }
+        match kind {
+            JoinType::Anti if found.is_empty() => out.push(format!("l{i}")),
+            JoinType::Anti => {}
+            _ => {
+                for &j in &found {
+                    out.push(format!("l{i}|r{j}"));
+                }
+                if found.is_empty() && kind == JoinType::Full {
+                    out.push(format!("l{i}|-"));
+                }
+            }
+        }
+    }
+    if kind == JoinType::Full {
+        for (j, done) in matched.iter().enumerate() {
+            if !done {
+                out.push(format!("-|r{j}"));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn the_statistics_choose_the_smaller_side_to_build_where_the_kind_allows() {
+    assert_eq!(choose_build_side(JoinType::Inner, 1_000_000, 10), BuildSide::Right);
+    assert_eq!(choose_build_side(JoinType::Inner, 10, 1_000_000), BuildSide::Left);
+    assert_eq!(choose_build_side(JoinType::Left, 10, 1_000_000), BuildSide::Left);
+    assert_eq!(
+        choose_build_side(JoinType::Semi, 10, 1_000_000),
+        BuildSide::Right,
+        "a semi join builds its filter side"
+    );
+    assert_eq!(choose_build_side(JoinType::Anti, 10, 1_000_000), BuildSide::Right);
+}

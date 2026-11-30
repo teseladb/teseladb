@@ -2,28 +2,26 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+/// The accumulators by groups the functions share, and the adapter of the accumulators of one group.
+pub mod groups_accumulator {
+    /// The state of the groups that saw no value.
+    pub mod accumulate {
+        pub use teseladb_sqlfn::aggregate::common::aggregate::groups_accumulator::accumulate::NullState;
+    }
+    pub use teseladb_sqlfn::aggregate::common::aggregate::groups_accumulator::{
+        GroupsAccumulatorAdapter, accumulate::NullState,
+    };
+}
+/// Whether a statistic is of a population or of a sample.
+pub mod stats {
+    pub use teseladb_sqlfn::aggregate::common::stats::StatsType;
+}
 /// Utilities the aggregates share.
 pub mod utils {
-    use std::rc::Rc;
-
-    use teseladb_columns::datatypes::{DataType, Field, FieldRef};
-    use teseladb_sqlplan::physical_common::sort_expr::PhysicalSortExpr;
-
-    /// The fields of the ordering an aggregate keeps with its state: one per expression of the ordering it
-    /// requires, nullable because a partition may be empty.
-    pub fn ordering_fields(
-        order_bys: &[PhysicalSortExpr],
-        data_types: &[DataType],
-    ) -> Vec<FieldRef> {
-        order_bys
-            .iter()
-            .zip(data_types.iter())
-            .map(|(sort_expr, dtype)| {
-                Field::new(sort_expr.expr.to_string().as_str(), dtype.clone(), true)
-            })
-            .map(Rc::new)
-            .collect()
-    }
+    pub use teseladb_sqlfn::aggregate::common::utils::{
+        DecimalAverager, Hashable, get_accum_scalar_values_as_arrays, get_sort_options,
+        ordering_fields,
+    };
 }
 
 use std::fmt::Debug;

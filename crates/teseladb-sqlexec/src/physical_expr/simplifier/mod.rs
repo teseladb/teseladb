@@ -83,13 +83,18 @@ impl<'a> PhysicalExprSimplifier<'a> {
 mod tests {
     use super::*;
 
+    use crate::physical_expr::ScalarFunctionExpr;
     use crate::physical_expr::expressions::{
         BinaryExpr, CastExpr, Literal, NotExpr, TryCastExpr, col, in_list, lit,
     };
     use teseladb_columns::datatypes::{DataType, Field};
+    use teseladb_sqlfn::scalar::regex::regexp_like;
     use teseladb_sqlplan::common::ScalarValue;
-
-    use teseladb_sqlplan::expr::Operator;
+    use teseladb_sqlplan::common::config::ConfigOptions;
+    use teseladb_sqlplan::expr::{
+        Operator, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+    };
+    use teseladb_sqlplan::expr_common::columnar_value::ColumnarValue;
 
     fn test_schema() -> Schema {
         Schema::new(vec![
@@ -638,5 +643,93 @@ mod tests {
         let result = simplifier.simplify(expr).unwrap();
         let literal = as_literal(&result);
         assert_eq!(literal.value(), &ScalarValue::Utf8(Some("hello world".to_string())));
+    }
+
+    #[test]
+    fn test_constant_regex_respects_planning_budget() {
+        let schema = Schema::empty();
+        let simplifier = PhysicalExprSimplifier::new(&schema);
+
+        let ordinary: Rc<dyn PhysicalExpr> =
+            Rc::new(BinaryExpr::new(lit("aaaaa"), Operator::RegexMatch, lit("^a+$")));
+        let result = simplifier.simplify(ordinary).unwrap();
+        assert_eq!(as_literal(&result).value(), &ScalarValue::Boolean(Some(true)));
+
+        // The node's engine does not unroll repetitions: a counted repetition compiles small and is folded.
+        let counted: Rc<dyn PhysicalExpr> =
+            Rc::new(BinaryExpr::new(lit("aaaaa"), Operator::RegexMatch, lit("^a{5}$")));
+        let result = simplifier.simplify(counted).unwrap();
+        assert_eq!(as_literal(&result).value(), &ScalarValue::Boolean(Some(true)));
+
+        // A pattern longer than the engine takes is left for the execution.
+        let pattern = "a".repeat(teseladb_mql::regex::MAX_PATTERN_LEN + 1);
+        let pattern = pattern.as_str();
+        let binary: Rc<dyn PhysicalExpr> =
+            Rc::new(BinaryExpr::new(lit("aaaaa"), Operator::RegexMatch, lit(pattern)));
+        let result = simplifier.simplify(Rc::clone(&binary)).unwrap();
+        assert_eq!(&result, &binary);
+
+        // A regexp_like call with non-operator flags exercises the physical
+        // scalar-UDF path used after literal substitution.
+        let function = Rc::new(
+            ScalarFunctionExpr::try_new(
+                regexp_like(),
+                vec![lit("aaaaa"), lit(pattern), lit("m")],
+                &schema,
+                Rc::new(ConfigOptions::default()),
+            )
+            .unwrap(),
+        ) as Rc<dyn PhysicalExpr>;
+        let result = simplifier.simplify(Rc::clone(&function)).unwrap();
+        assert_eq!(&result, &function);
+
+        #[derive(Debug, PartialEq, Eq, Hash)]
+        struct PanickingConstHook {
+            signature: Signature,
+        }
+
+        impl ScalarUDFImpl for PanickingConstHook {
+            fn name(&self) -> &str {
+                "panicking_const_hook"
+            }
+
+            fn signature(&self) -> &Signature {
+                &self.signature
+            }
+
+            fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+                Ok(DataType::Boolean)
+            }
+
+            fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+                panic!("non-constant UDF must not be evaluated during planning")
+            }
+
+            fn should_evaluate_const(&self, _args: &[&ScalarValue]) -> bool {
+                panic!("constant-evaluation hook must only inspect literal arguments")
+            }
+        }
+
+        // Non-constant expressions must skip the UDF hook entirely. In
+        // particular, regexp_like(column, pattern) must not compile its
+        // pattern just to discover that the expression cannot be folded.
+        let input_schema = test_schema();
+        let non_constant = Rc::new(
+            ScalarFunctionExpr::try_new(
+                Rc::new(ScalarUDF::new_from_impl(PanickingConstHook {
+                    signature: Signature::exact(
+                        vec![DataType::Utf8, DataType::Utf8],
+                        Volatility::Immutable,
+                    ),
+                })),
+                vec![col("c3", &input_schema).unwrap(), lit(pattern)],
+                &input_schema,
+                Rc::new(ConfigOptions::default()),
+            )
+            .unwrap(),
+        ) as Rc<dyn PhysicalExpr>;
+        let result =
+            PhysicalExprSimplifier::new(&input_schema).simplify(Rc::clone(&non_constant)).unwrap();
+        assert_eq!(&result, &non_constant);
     }
 }
