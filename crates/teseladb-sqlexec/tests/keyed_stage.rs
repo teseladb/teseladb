@@ -361,7 +361,7 @@ fn a_top_k_aggregation_keeps_k_groups_in_each_fragment_and_the_final_half_gives_
         *max = (*max).max(event.ts);
     }
     let mut by_max: Vec<(i64, i64)> = latest.into_iter().collect();
-    by_max.sort_by(|a, b| b.1.cmp(&a.1));
+    by_max.sort_by_key(|row| std::cmp::Reverse(row.1));
     assert!(by_max[4].1 > by_max[5].1, "the fifth maximum is not tied with the sixth");
     let expected: Vec<String> =
         by_max.iter().take(5).map(|(user, time)| format!("{user}|{time}")).collect();

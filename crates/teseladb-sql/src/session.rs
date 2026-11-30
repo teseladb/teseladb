@@ -20,7 +20,7 @@ use teseladb_sqlplan::sql::scope::StatementKind;
 use crate::catalog::StatementCatalog;
 use crate::cursor::Cursor;
 use crate::statement::{Analysed, Prepared, scalars_of};
-use crate::vars::Vars;
+use crate::vars::{Vars, canonical_name};
 
 /// What a statement gives.
 #[derive(Debug)]

@@ -675,7 +675,7 @@ fn a_limit_over_a_window_sorts_only_the_rows_it_reads_as_the_original_limit_push
     assert_eq!(sort_fetches(&plan), vec![Some(12)], "{plan}");
     let mut rows: Vec<(i64, String, i64, i64)> = (0..HITS).map(hit).collect();
     rows.sort_by_key(|row| row.2);
-    let expected: Vec<String> = (0..10)
+    let expected: Vec<String> = (0..10_usize)
         .map(|i| {
             let from = i.saturating_sub(1);
             let sum: i64 = rows[from..=i + 2].iter().map(|row| row.3).sum();

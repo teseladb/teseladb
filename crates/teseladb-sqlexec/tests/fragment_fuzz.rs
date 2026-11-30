@@ -86,7 +86,9 @@ fn top_k() -> FragmentSpec {
             seed: 42,
             zone: Some("Europe/Madrid".to_owned()),
             replica: Some(false),
+            analyze: false,
         },
+        client_batch_rows: None,
         scan: ScanSpec {
             collection: "a.b".to_owned(),
             schema_version: 0,
