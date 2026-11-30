@@ -114,6 +114,8 @@ pub struct RangeView {
     counts: Option<Arc<Counts>>,
     /// Set once the core withdrew the view ([`Standing`]).
     withdrawn: Arc<AtomicBool>,
+    /// The cold tier's state when the core published the view (025 FR-065).
+    archive: Option<Arc<crate::archive::Archive>>,
     lsm: SharedLsm,
     clock: NodeClock,
 }
@@ -171,6 +173,7 @@ pub(crate) struct ViewParts {
     pub(crate) resolved: Arc<AtomicU64>,
     pub(crate) multikey: Arc<AtomicU64>,
     pub(crate) withdrawn: Arc<AtomicBool>,
+    pub(crate) archive: Option<Arc<crate::archive::Archive>>,
 }
 
 impl RangeView {
@@ -194,9 +197,19 @@ impl RangeView {
             outside: p.outside,
             counts: p.counts,
             withdrawn: p.withdrawn,
+            archive: p.archive,
             lsm,
             clock,
         }
+    }
+
+    /// The cold tier's cuts and released windows when the core published the view, when the
+    /// range has a cut (025 FR-065): a read at a mark hides the local documents
+    /// [`crate::archive::Archive::hides`] names, block by block with
+    /// [`crate::archive::Archive::block`], and reads the released files' rows instead.
+    #[must_use]
+    pub fn archive(&self) -> Option<&crate::archive::Archive> {
+        self.archive.as_deref()
     }
 
     /// The block cache a missed block goes to.

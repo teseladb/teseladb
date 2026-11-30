@@ -117,6 +117,19 @@ impl RangeHost {
             lsm.set_range_gc_threshold(&intervals(*g, &r.start, &r.end), *t);
             moved = true;
         }
+        // The windows each range released below its threshold (025 FR-065), when they changed:
+        // a range without any hands nothing and costs a lookup.
+        for g in self.ranges.keys() {
+            let drops = core.state_machine(*g).map(|s| s.released_drops()).unwrap_or_default();
+            let before = self.released_handed.get(g);
+            if before.map_or(drops.is_empty(), |b| *b == drops) {
+                continue;
+            }
+            let r = &self.ranges[g];
+            lsm.set_released((&r.start, &r.end), drops.clone());
+            self.released_handed.insert(*g, drops);
+            moved = true;
+        }
         drop(lsm);
         self.gc_handed = Some(marks);
         moved
