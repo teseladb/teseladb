@@ -408,18 +408,7 @@ pub fn run_op(a: &NodeAdmin, op: Op, caller: Option<&teseladb_auth::users::UserN
                 return Err(AdminError::unavailable("Group 0 did not answer"));
             };
             // A backup at a given mark takes the catalog of that mark; one of now, the current.
-            let catalog = match a.ask(0, |tx| NodeMsg::Catalog(CatalogReq::Dump(at), tx)) {
-                Some(CatalogAnswer::Dump(d)) => d,
-                Some(CatalogAnswer::Refused(
-                    teseladb_meta::group0::Group0Error::SecurityConflict,
-                )) => {
-                    return Err(AdminError::bad(SECURITY_BELOW_HISTORY));
-                }
-                Some(CatalogAnswer::Refused(_)) => {
-                    return Err(AdminError::bad(CATALOG_BELOW_HISTORY));
-                }
-                _ => return Err(AdminError::unavailable("the catalog did not answer")),
-            };
+            let catalog = dumped(a.ask(0, |tx| NodeMsg::Catalog(CatalogReq::Dump(at), tx)))?;
             let now = Hlc { physical: crate::clock::wall_ms(), logical: 0 };
             let at = at.unwrap_or_else(|| a.handle.clock.0.peek().max(now));
             let (time, increment) = to_timestamp(at);
@@ -543,6 +532,59 @@ pub fn run_op(a: &NodeAdmin, op: Op, caller: Option<&teseladb_auth::users::UserN
             let kept = kept.into_iter().map(Value::String).collect();
             Ok(Document::new().with("ok", 1.0).with(KEPT_PARAMETERS, Value::Array(kept)))
         }
+    }
+}
+
+/// What Group 0's copy `sm` answers to a backup's dump at mark `at` (`None`: now): its catalog,
+/// index definitions, tenants, users, roles and API keys, archive keys and cluster parameters,
+/// as `RestoreCatalog` carries them. At a mark, the catalog and the users, roles and API keys
+/// are those of that mark (007 FR-021, 025 lane R47); refused when the history of either no
+/// longer reaches it: `InvalidOptions` for the catalog's, `SecurityConflict` for the users'
+/// ([`dumped`] gives each its message). Never the users of now with the catalog of then.
+pub(crate) fn dump(sm: &teseladb_meta::group0::Group0Sm, at: Option<Hlc>) -> CatalogAnswer {
+    use teseladb_meta::group0::Group0Error;
+    let (catalog, indexes, users) = match at {
+        None => ((*sm.catalog).clone(), sm.indexes.clone(), sm.security.clone()),
+        Some(at) => {
+            let Ok((catalog, indexes)) =
+                teseladb_meta::ddl_log::catalog_at(&sm.catalog, &sm.indexes, &sm.ddl, at)
+            else {
+                return CatalogAnswer::Refused(Group0Error::InvalidOptions);
+            };
+            let Ok(users) =
+                teseladb_meta::security_log::security_at(&sm.security, &sm.security_log, at)
+            else {
+                return CatalogAnswer::Refused(Group0Error::SecurityConflict);
+            };
+            (catalog, indexes, users)
+        }
+    };
+    // The tenants and the security state go with the catalog (007 FR-037).
+    let security = teseladb_meta::command::RestoredSecurity {
+        tenants: (*sm.tenants).clone(),
+        security: users,
+        // The archive keys in their shared form (025 FR-066, FR-068).
+        archive_keys: sm.archive_keys.shared_only(),
+        // The cluster parameters (decision of 30-11-2026).
+        parameters: teseladb_meta::command::restorable_parameters(&sm.settings),
+    };
+    let mut e = teseladb_types::Encoder::new();
+    teseladb_meta::command::encode_restore(&mut e, &catalog, &indexes, Some(&security));
+    CatalogAnswer::Dump(e.finish())
+}
+
+/// The bytes of a dump's answer, or what the backup answers: [`SECURITY_BELOW_HISTORY`] or
+/// [`CATALOG_BELOW_HISTORY`] for a mark the history of the users or of the catalog no longer
+/// reaches.
+fn dumped(answer: Option<CatalogAnswer>) -> Result<Vec<u8>, AdminError> {
+    use teseladb_meta::group0::Group0Error;
+    match answer {
+        Some(CatalogAnswer::Dump(d)) => Ok(d),
+        Some(CatalogAnswer::Refused(Group0Error::SecurityConflict)) => {
+            Err(AdminError::bad(SECURITY_BELOW_HISTORY))
+        }
+        Some(CatalogAnswer::Refused(_)) => Err(AdminError::bad(CATALOG_BELOW_HISTORY)),
+        _ => Err(AdminError::unavailable("the catalog did not answer")),
     }
 }
 
@@ -1191,6 +1233,68 @@ mod tests {
         teseladb_meta::command::encode_restore(&mut e, &catalog, &indexes, Some(&forged));
         let err = restore_catalog(&e.finish()).unwrap_err();
         assert!(err.message.contains("not a cluster parameter"), "{}", err.message);
+    }
+
+    /// 025 lane R47: a backup at a mark the history of the users, roles and API keys no longer
+    /// reaches (here, a restore replaced them after it) is refused with its own message, never
+    /// given the users of now; one the catalog's history no longer reaches with the catalog's; a
+    /// mark both reach, and now, dump the catalog with the users of that mark.
+    #[test]
+    fn a_backup_at_a_mark_the_security_history_does_not_reach_is_refused() {
+        use teseladb_meta::command::{NodeAddrs, RestoredSecurity};
+        use teseladb_meta::group0::{Group0Result, Group0Sm};
+        use teseladb_meta::security::{Expect, Principal, SecurityOp};
+        use teseladb_multiraft::{ApplyCtx, StateMachine};
+        let mark = |index: u64| Hlc { physical: 1_000 + index, logical: 0 };
+        let run = |sm: &mut Group0Sm, cmd: &Group0Command| {
+            let index = sm.applied_index() + 1;
+            let ctx = ApplyCtx { group: GroupId(0), index, term: 1, ts: mark(index) };
+            sm.apply(&cmd.encode(), &ctx).unwrap()
+        };
+        let mut sm = Group0Sm::default();
+        let boot = Group0Command::Bootstrap {
+            cluster_id: [7; 16],
+            first_node: NodeAddrs { name: b"n1".to_vec(), cores: 2, ..NodeAddrs::default() },
+            cert_fingerprint: [0; 32],
+        };
+        run(&mut sm, &boot);
+        let user = Document::new()
+            .with("_id", "admin.ann")
+            .with("user", "ann")
+            .with("db", "admin")
+            .to_bytes()
+            .unwrap();
+        let add = SecurityOp::put(Principal::User, Expect::Absent, user).unwrap();
+        assert_eq!(run(&mut sm, &Group0Command::Security(vec![add])), Group0Result::Ok);
+        let with_ann = mark(sm.applied_index());
+        let restore = Group0Command::RestoreCatalog {
+            catalog: Box::new(Default::default()),
+            indexes: Box::new(Default::default()),
+            security: Some(Box::new(RestoredSecurity::default())),
+        };
+        assert_eq!(run(&mut sm, &restore), Group0Result::Ok);
+        let restored = mark(sm.applied_index());
+
+        // Before the restore: the users' history does not reach it.
+        let refused = dumped(Some(dump(&sm, Some(with_ann)))).unwrap_err();
+        assert_eq!(refused.status, 400);
+        assert_eq!(refused.message, SECURITY_BELOW_HISTORY);
+        // At the restore's mark and now: a dump with the users of then (none).
+        for at in [Some(restored), None] {
+            let bytes = dumped(Some(dump(&sm, at))).expect("a dump");
+            let Group0Command::RestoreCatalog { security: Some(s), .. } =
+                restore_catalog(&bytes).unwrap()
+            else {
+                panic!("no security");
+            };
+            assert!(s.security.users.is_empty(), "{at:?}");
+        }
+        // The catalog's history no longer reaching the mark gives the catalog's message.
+        sm.ddl.floor = mark(sm.applied_index() + 5);
+        let refused = dumped(Some(dump(&sm, Some(restored)))).unwrap_err();
+        assert_eq!(refused.message, CATALOG_BELOW_HISTORY);
+        // No answer at all.
+        assert_eq!(dumped(None).unwrap_err().status, AdminError::unavailable("").status);
     }
 
     /// 025 lane R47: the audit filter and what the HTTP port and MCP let in stay the cluster's

@@ -1431,61 +1431,7 @@ impl NodeLogic {
             }
             CatalogReq::Dump(at) => {
                 let a = match self.group0() {
-                    Some(sm) if sm.bootstrapped() => {
-                        // A backup at a mark takes the catalog of that mark (007 FR-021).
-                        let at_mark = at.map(|at| {
-                            teseladb_meta::ddl_log::catalog_at(
-                                &sm.catalog,
-                                &sm.indexes,
-                                &sm.ddl,
-                                at,
-                            )
-                        });
-                        let (catalog, indexes) = match at_mark {
-                            None => ((*sm.catalog).clone(), sm.indexes.clone()),
-                            Some(Ok(both)) => both,
-                            Some(Err(_)) => {
-                                let refused = teseladb_meta::group0::Group0Error::InvalidOptions;
-                                let _ = reply.send(CatalogAnswer::Refused(refused));
-                                return;
-                            }
-                        };
-                        // And the users, roles and API keys of that mark, never those of now
-                        // (025 lane R47): refused when their history no longer reaches it.
-                        let users = match at {
-                            None => sm.security.clone(),
-                            Some(at) => match teseladb_meta::security_log::security_at(
-                                &sm.security,
-                                &sm.security_log,
-                                at,
-                            ) {
-                                Ok(s) => s,
-                                Err(_) => {
-                                    let refused =
-                                        teseladb_meta::group0::Group0Error::SecurityConflict;
-                                    let _ = reply.send(CatalogAnswer::Refused(refused));
-                                    return;
-                                }
-                            },
-                        };
-                        let mut e = teseladb_types::Encoder::new();
-                        // The tenants and the security state go with the catalog (007 FR-037).
-                        let security = teseladb_meta::command::RestoredSecurity {
-                            tenants: (*sm.tenants).clone(),
-                            security: users,
-                            // The archive keys in their shared form (025 FR-066, FR-068).
-                            archive_keys: sm.archive_keys.shared_only(),
-                            // The cluster parameters (decision of 30-11-2026).
-                            parameters: teseladb_meta::command::restorable_parameters(&sm.settings),
-                        };
-                        teseladb_meta::command::encode_restore(
-                            &mut e,
-                            &catalog,
-                            &indexes,
-                            Some(&security),
-                        );
-                        CatalogAnswer::Dump(e.finish())
-                    }
+                    Some(sm) if sm.bootstrapped() => crate::backup::dump(sm, at),
                     Some(_) | None => CatalogAnswer::Unavailable,
                 };
                 let _ = reply.send(a);
