@@ -281,6 +281,57 @@ impl<T: ArrowNativeType> ToByteSlice for [T] {
     }
 }
 
+/// Gives the bytes of a slice of native values to be written: every byte pattern is a valid native value, so
+/// no write through the bytes can make a value invalid.
+pub trait ToByteSliceMut: private::Sealed {
+    /// The bytes of this slice, writable.
+    fn to_byte_slice_mut(&mut self) -> &mut [u8];
+}
+
+impl<T: ArrowNativeType> ToByteSliceMut for [T] {
+    #[inline]
+    fn to_byte_slice_mut(&mut self) -> &mut [u8] {
+        let len = std::mem::size_of_val(self);
+        let raw_ptr = self.as_mut_ptr().cast::<u8>();
+        // SAFETY: a slice of native values is `size_of_val` initialised bytes with no padding; the native types
+        // admit every byte pattern, and the bytes are borrowed exclusively for as long as the slice is.
+        unsafe { std::slice::from_raw_parts_mut(raw_ptr, len) }
+    }
+}
+
+/// `values` as a slice of another native type of the same size and alignment, such as `i32` as `u32`.
+///
+/// # Panics
+///
+/// If the two types differ in size or alignment.
+#[inline]
+pub fn cast_native_slice<T: ArrowNativeType, U: ArrowNativeType>(values: &[T]) -> &[U] {
+    assert!(
+        std::mem::size_of::<T>() == std::mem::size_of::<U>()
+            && std::mem::align_of::<T>() == std::mem::align_of::<U>(),
+        "native types of different layouts"
+    );
+    // SAFETY: `T` and `U` have the same size and alignment, both admit every byte pattern and have no padding,
+    // so the same memory holds `values.len()` valid values of `U`, borrowed as long as `values` is.
+    unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<U>(), values.len()) }
+}
+
+/// `values`, writable, as a slice of another native type of the same size and alignment.
+///
+/// # Panics
+///
+/// If the two types differ in size or alignment.
+#[inline]
+pub fn cast_native_slice_mut<T: ArrowNativeType, U: ArrowNativeType>(values: &mut [T]) -> &mut [U] {
+    assert!(
+        std::mem::size_of::<T>() == std::mem::size_of::<U>()
+            && std::mem::align_of::<T>() == std::mem::align_of::<U>(),
+        "native types of different layouts"
+    );
+    // SAFETY: as in `cast_native_slice`; the borrow is exclusive, and any value of `U` written is a valid `T`.
+    unsafe { std::slice::from_raw_parts_mut(values.as_mut_ptr().cast::<U>(), values.len()) }
+}
+
 impl<T: ArrowNativeType> ToByteSlice for T {
     #[inline]
     fn to_byte_slice(&self) -> &[u8] {
@@ -294,6 +345,27 @@ impl<T: ArrowNativeType> ToByteSlice for T {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writable_bytes_and_casts_see_the_same_values() {
+        let mut values = [1i32, -1, 0x0102_0304];
+        values.to_byte_slice_mut()[0] = 2;
+        let mut expected = 1i32.to_ne_bytes();
+        expected[0] = 2;
+        assert_eq!(values[0], i32::from_ne_bytes(expected));
+        let unsigned: &[u32] = cast_native_slice(&values);
+        assert_eq!(unsigned[1], u32::MAX);
+        let unsigned: &mut [u32] = cast_native_slice_mut(&mut values);
+        unsigned[1] = 7;
+        assert_eq!(values[1..], [7, 0x0102_0304]);
+    }
+
+    #[test]
+    #[should_panic(expected = "native types of different layouts")]
+    fn a_cast_between_different_sizes_panics() {
+        let values = [1i32];
+        let _: &[u64] = cast_native_slice(&values);
+    }
 
     #[test]
     fn test_i256() {

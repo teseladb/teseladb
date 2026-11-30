@@ -2,16 +2,25 @@
 //!
 //! Each frontier between stages is an exchange of one of three kinds. The exchange by the hash of a key feeds the
 //! final aggregation, the hash join and the windows with a partition, each spread over every core of the cluster, so
-//! no keyed stage runs whole on one core. The broadcast sends the small side of a join without equality, or of a
-//! cross join, to every partition of the large side. The gather brings to the coordinator what has no key any more:
-//! the result, the sorted runs of the final order, the aggregates without `GROUP BY` and the windows without
-//! partition. The coordinator only joins what reaches it, merges the sorted runs with their limit and delivers.
+//! no keyed stage runs whole on one core. The broadcast sends the right side of a join without equality to every
+//! partition of its left side. The gather brings to the coordinator what has no key any more: the result, the sorted
+//! runs of the final order, the aggregates without `GROUP BY` and the windows without partition. The coordinator only
+//! joins what reaches it, merges the sorted runs with their limit and delivers.
 //!
-//! The leaves are the fragments of the scans, one per range, which run on the node that holds the range.
+//! The leaves are the fragments of the scans, one per range, which run on the node that holds the range. The stages
+//! hold the operators of the physical plan ([`OperatorSpec`]): the aggregation split into its partial and final
+//! halves, the order into the sort of each fragment and the merge of the coordinator.
 
 use std::fmt::Write as _;
+use std::rc::Rc;
 
+use teseladb_columns::datatypes::{Field, FieldRef, Schema, SchemaRef};
 use teseladb_sqlplan::common::{Result, SqlError};
+
+use crate::aggregate::AggregateMode;
+use crate::physical_expr::PhysicalExpr;
+use crate::physical_expr::expressions::Column;
+use crate::physical_planner::{AggregateSpec, OperatorSpec, PhysicalPlan};
 
 /// The number of a stage in its plan.
 pub type StageId = usize;
@@ -25,108 +34,6 @@ pub struct RangeInfo {
     pub node: u32,
     /// The rows of the range, from its statistics.
     pub rows: u64,
-}
-
-/// The kind of a join (FR-050).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum JoinKind {
-    /// Inner.
-    Inner,
-    /// Left outer.
-    Left,
-    /// Right outer.
-    Right,
-    /// Full outer.
-    Full,
-    /// Left semi.
-    Semi,
-    /// Left anti.
-    Anti,
-    /// Cross.
-    Cross,
-}
-
-/// The shape of a physical plan the cut reads: the operators and their keys. The expressions are their text; the
-/// planner gives the physical expressions to each operator of each stage.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PlanNode {
-    /// A scan of a collection over its ranges.
-    Scan {
-        /// The collection.
-        collection: String,
-        /// The columns read.
-        columns: Vec<String>,
-        /// Its ranges.
-        ranges: Vec<RangeInfo>,
-    },
-    /// A filter.
-    Filter {
-        /// The input.
-        input: Box<PlanNode>,
-        /// The predicate.
-        predicate: String,
-    },
-    /// A projection.
-    Project {
-        /// The input.
-        input: Box<PlanNode>,
-        /// The expressions.
-        exprs: Vec<String>,
-    },
-    /// An aggregation.
-    Aggregate {
-        /// The input.
-        input: Box<PlanNode>,
-        /// The keys of the groups.
-        group_by: Vec<String>,
-        /// The aggregates.
-        aggregates: Vec<String>,
-    },
-    /// A join.
-    Join {
-        /// The left side.
-        left: Box<PlanNode>,
-        /// The right side.
-        right: Box<PlanNode>,
-        /// The kind.
-        kind: JoinKind,
-        /// The pairs of equal keys, left and right.
-        on: Vec<(String, String)>,
-        /// The condition that is not an equality.
-        filter: Option<String>,
-    },
-    /// Window functions.
-    Window {
-        /// The input.
-        input: Box<PlanNode>,
-        /// The keys of the partitions.
-        partition_by: Vec<String>,
-        /// The order within a partition.
-        order_by: Vec<String>,
-        /// The functions.
-        functions: Vec<String>,
-    },
-    /// A sort, with the rows it keeps if it has a limit.
-    Sort {
-        /// The input.
-        input: Box<PlanNode>,
-        /// The keys.
-        keys: Vec<String>,
-        /// The rows of the limit.
-        fetch: Option<usize>,
-    },
-    /// A limit without order.
-    Limit {
-        /// The input.
-        input: Box<PlanNode>,
-        /// The rows it keeps.
-        fetch: usize,
-    },
-    /// `UNION ALL` of its inputs.
-    Union {
-        /// The inputs.
-        inputs: Vec<PlanNode>,
-    },
 }
 
 /// The cores of the nodes of the cluster that run the statement.
@@ -176,23 +83,25 @@ pub enum StageKind {
 }
 
 /// A stage: where it runs and its operators, from its input to its output.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Stage {
     /// Its number.
     pub id: StageId,
     /// Where it runs.
     pub kind: StageKind,
     /// Its operators, the first reads its inputs.
-    pub operators: Vec<String>,
+    pub operators: Vec<OperatorSpec>,
 }
 
 /// The kind of an exchange.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExchangeKind {
-    /// To the partition of the hash of `keys`.
+    /// To the partition of the hash of the columns `columns`, named `keys`.
     Hash {
-        /// The keys.
+        /// The names of the key columns.
         keys: Vec<String>,
+        /// The key columns, by their place in the batches the exchange sends.
+        columns: Vec<usize>,
     },
     /// To every partition.
     Broadcast,
@@ -214,7 +123,7 @@ pub struct Exchange {
 }
 
 /// A plan cut into stages.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct StagedPlan {
     /// The stages, the coordinator last.
     pub stages: Vec<Stage>,
@@ -222,11 +131,68 @@ pub struct StagedPlan {
     pub exchanges: Vec<Exchange>,
 }
 
-/// The stage a subtree ends in, and whether it is keyed by the hash of some keys.
-#[derive(Debug, Clone, Copy)]
+/// The stage a subtree ends in and the schema of its batches.
+#[derive(Debug, Clone)]
 struct Part {
     stage: StageId,
-    rows: u64,
+    schema: SchemaRef,
+}
+
+/// The key of an exchange by hash: the names and the places of its columns.
+type Key = (Vec<String>, Vec<usize>);
+
+fn key_of(schema: &Schema, columns: &[usize]) -> Key {
+    (columns.iter().map(|&column| schema.field(column).name().clone()).collect(), columns.to_vec())
+}
+
+/// The key of the expressions `exprs` when each is a column; a key that is an expression is computed under the
+/// operator by the planner, so a column is what a frontier sees.
+fn key_of_exprs(schema: &Schema, exprs: &[Rc<dyn PhysicalExpr>]) -> Result<Key> {
+    let columns = exprs
+        .iter()
+        .map(|expr| {
+            expr.downcast_ref::<Column>().map(Column::index).ok_or_else(|| {
+                SqlError::NotImplemented(format!("a partition key that is not a column: {expr}"))
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(key_of(schema, &columns))
+}
+
+/// The two halves of an aggregation: the partial one over the rows and the final one over its states, whose keys
+/// are the first columns of the states.
+fn split_aggregate(spec: &AggregateSpec) -> Result<(AggregateSpec, AggregateSpec)> {
+    let input = &spec.input_schema;
+    let mut fields: Vec<FieldRef> = spec
+        .group_by
+        .iter()
+        .map(|(expr, name)| {
+            let field = expr.return_field(input)?;
+            Ok(Rc::new(Field::new(name, field.data_type().clone(), field.is_nullable())))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for aggregate in &spec.aggregates {
+        fields.extend(aggregate.state_fields()?);
+    }
+    let states: SchemaRef = Rc::new(Schema::new(fields));
+    let partial = AggregateSpec { mode: AggregateMode::Partial, ..spec.clone() };
+    let group_by = spec
+        .group_by
+        .iter()
+        .enumerate()
+        .map(|(index, (_, name))| {
+            let expr: Rc<dyn PhysicalExpr> = Rc::new(Column::new(name, index));
+            (expr, name.clone())
+        })
+        .collect();
+    let last = AggregateSpec {
+        mode: AggregateMode::Final,
+        group_by,
+        aggregates: spec.aggregates.clone(),
+        filters: vec![None; spec.aggregates.len()],
+        input_schema: states,
+    };
+    Ok((partial, last))
 }
 
 struct Cutter<'a> {
@@ -236,7 +202,7 @@ struct Cutter<'a> {
 }
 
 impl Cutter<'_> {
-    fn stage(&mut self, kind: StageKind, operators: Vec<String>) -> StageId {
+    fn stage(&mut self, kind: StageKind, operators: Vec<OperatorSpec>) -> StageId {
         let id = self.stages.len();
         self.stages.push(Stage { id, kind, operators });
         id
@@ -247,7 +213,7 @@ impl Cutter<'_> {
         self.exchanges.push(Exchange { id, kind, from, to });
     }
 
-    fn push(&mut self, stage: StageId, op: String) {
+    fn push(&mut self, stage: StageId, op: OperatorSpec) {
         self.stages[stage].operators.push(op);
     }
 
@@ -255,169 +221,198 @@ impl Cutter<'_> {
         self.stages[stage].kind == StageKind::Coordinator
     }
 
-    /// A keyed stage fed by the hash of `keys` from each of `from`.
-    fn keyed(&mut self, from: &[(StageId, Vec<String>)], op: String) -> StageId {
-        let to =
-            self.stage(StageKind::Partitioned { partitions: self.cluster.partitions() }, vec![op]);
-        for (stage, keys) in from {
-            self.exchange(ExchangeKind::Hash { keys: keys.clone() }, *stage, to);
+    /// A keyed stage fed by the hash of a key from each of `from`, with `ops`.
+    fn keyed(&mut self, from: &[(StageId, Key)], ops: Vec<OperatorSpec>) -> StageId {
+        let to = self.stage(StageKind::Partitioned { partitions: self.cluster.partitions() }, ops);
+        for (stage, (keys, columns)) in from {
+            let kind = ExchangeKind::Hash { keys: keys.clone(), columns: columns.clone() };
+            self.exchange(kind, *stage, to);
         }
         to
     }
 
     /// The coordinator, fed by a gather from `from`, with `op` first.
-    fn gathered(&mut self, from: StageId, op: String) -> StageId {
+    fn gathered(&mut self, from: StageId, op: OperatorSpec) -> StageId {
         if self.is_coordinator(from) {
             self.push(from, op);
             return from;
         }
-        let to = self.stage(StageKind::Coordinator, vec!["Gather".to_owned(), op]);
+        let to = self.stage(StageKind::Coordinator, vec![OperatorSpec::Gather, op]);
         self.exchange(ExchangeKind::Gather, from, to);
         to
     }
 
-    fn cut(&mut self, node: &PlanNode) -> Result<Part> {
-        Ok(match node {
-            PlanNode::Scan { collection, columns, ranges } => {
-                let stage = self.stage(
-                    StageKind::Leaf { collection: collection.clone(), fragments: ranges.clone() },
-                    vec![format!("Scan({collection}: {})", columns.join(", "))],
-                );
-                Part { stage, rows: ranges.iter().map(|range| range.rows).sum() }
-            }
-            PlanNode::Filter { input, predicate } => {
-                let part = self.cut(input)?;
-                self.push(part.stage, format!("Filter({predicate})"));
-                part
-            }
-            PlanNode::Project { input, exprs } => {
-                let part = self.cut(input)?;
-                self.push(part.stage, format!("Projection({})", exprs.join(", ")));
-                part
-            }
-            PlanNode::Aggregate { input, group_by, aggregates } => {
-                let part = self.cut(input)?;
-                let list = aggregates.join(", ");
-                if group_by.is_empty() {
-                    if !self.is_coordinator(part.stage) {
-                        self.push(part.stage, format!("PartialAggregate({list})"));
-                    }
-                    let stage = self.gathered(part.stage, format!("FinalAggregate({list})"));
-                    Part { stage, rows: 1 }
-                } else {
-                    let keys = group_by.join(", ");
-                    self.push(part.stage, format!("PartialAggregate([{keys}]: {list})"));
-                    let stage = self.keyed(
-                        &[(part.stage, group_by.clone())],
-                        format!("FinalAggregate([{keys}]: {list})"),
-                    );
-                    Part { stage, rows: part.rows }
-                }
-            }
-            PlanNode::Join { left, right, kind, on, filter } => {
-                let left_part = self.cut(left)?;
-                let right_part = self.cut(right)?;
-                let condition =
-                    filter.as_deref().map(|filter| format!(" if {filter}")).unwrap_or_default();
-                if on.is_empty() {
-                    // The small side goes to every partition of the large one, which keeps its stage.
-                    let (big, small) = if left_part.rows >= right_part.rows {
-                        (left_part, right_part)
-                    } else {
-                        (right_part, left_part)
-                    };
-                    let big_stage = if self.is_coordinator(big.stage) {
-                        self.keyed(&[(big.stage, Vec::new())], "Repartition".to_owned())
-                    } else {
-                        big.stage
-                    };
-                    self.exchange(ExchangeKind::Broadcast, small.stage, big_stage);
-                    self.push(big_stage, format!("NestedLoopJoin({kind:?}{condition})"));
-                    Part { stage: big_stage, rows: big.rows.saturating_mul(small.rows.max(1)) }
-                } else {
-                    let left_keys: Vec<String> = on.iter().map(|(left, _)| left.clone()).collect();
-                    let right_keys: Vec<String> =
-                        on.iter().map(|(_, right)| right.clone()).collect();
-                    let pairs = on
-                        .iter()
-                        .map(|(left, right)| format!("{left} = {right}"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let stage = self.keyed(
-                        &[(left_part.stage, left_keys), (right_part.stage, right_keys)],
-                        format!("HashJoin({kind:?} on {pairs}{condition})"),
-                    );
-                    Part { stage, rows: left_part.rows.max(right_part.rows) }
-                }
-            }
-            PlanNode::Window { input, partition_by, order_by, functions } => {
-                let part = self.cut(input)?;
-                let op =
-                    format!("Window({} order by {})", functions.join(", "), order_by.join(", "));
-                if partition_by.is_empty() {
-                    let stage = self.gathered(part.stage, op);
-                    Part { stage, rows: part.rows }
-                } else {
-                    let stage =
-                        self.keyed(&[(part.stage, partition_by.clone())], format!("Sort+{op}"));
-                    Part { stage, rows: part.rows }
-                }
-            }
-            PlanNode::Sort { input, keys, fetch } => {
-                let part = self.cut(input)?;
-                let keys = keys.join(", ");
-                let (local, merge) = match fetch {
-                    Some(fetch) => (
-                        format!("TopK({keys} limit {fetch})"),
-                        format!("SortedMerge({keys} limit {fetch})"),
-                    ),
-                    None => (format!("Sort({keys})"), format!("SortedMerge({keys})")),
+    /// The part of `part` moved out of the coordinator, when it is there, to a stage spread by no key.
+    fn spread(&mut self, part: &Part) -> StageId {
+        if self.is_coordinator(part.stage) {
+            self.keyed(&[(part.stage, (Vec::new(), Vec::new()))], vec![OperatorSpec::Repartition])
+        } else {
+            part.stage
+        }
+    }
+
+    fn input(&mut self, plan: &PhysicalPlan, index: usize) -> Result<Part> {
+        let input = plan.inputs.get(index).ok_or_else(|| {
+            SqlError::Internal(format!("{} lacks its input {index}", plan.op.name()))
+        })?;
+        self.cut(input)
+    }
+
+    fn cut(&mut self, plan: &PhysicalPlan) -> Result<Part> {
+        let schema = Rc::clone(&plan.schema);
+        let op = plan.op.clone();
+        Ok(match &plan.op {
+            OperatorSpec::Scan(spec) => {
+                let kind = StageKind::Leaf {
+                    collection: spec.table.table().to_owned(),
+                    fragments: spec.ranges.clone(),
                 };
-                if self.is_coordinator(part.stage) {
-                    // Rows already gathered are sorted where they are, by the external sort.
-                    let stage = self.keyed(&[(part.stage, Vec::new())], local);
-                    let stage = self.gathered(stage, merge);
-                    return Ok(Part { stage, rows: part.rows });
-                }
-                self.push(part.stage, local);
-                let stage = self.gathered(part.stage, merge);
-                Part { stage, rows: fetch.map_or(part.rows, |fetch| fetch as u64) }
+                let stage = self.stage(kind, vec![op]);
+                Part { stage, schema }
             }
-            PlanNode::Limit { input, fetch } => {
-                let part = self.cut(input)?;
+            OperatorSpec::Values { .. } => {
+                let stage = self.stage(StageKind::Coordinator, vec![op]);
+                Part { stage, schema }
+            }
+            OperatorSpec::Filter { .. }
+            | OperatorSpec::Projection { .. }
+            | OperatorSpec::Unnest(_)
+            | OperatorSpec::Expand { .. } => {
+                let part = self.input(plan, 0)?;
+                self.push(part.stage, op);
+                Part { schema, ..part }
+            }
+            OperatorSpec::Aggregate(spec) => {
+                let part = self.input(plan, 0)?;
+                let (partial, last) = split_aggregate(spec)?;
+                if spec.group_by.is_empty() {
+                    if self.is_coordinator(part.stage) {
+                        self.push(part.stage, op);
+                        return Ok(Part { stage: part.stage, schema });
+                    }
+                    self.push(part.stage, OperatorSpec::Aggregate(partial));
+                    let stage = self.gathered(part.stage, OperatorSpec::Aggregate(last));
+                    Part { stage, schema }
+                } else {
+                    let columns: Vec<usize> = (0..spec.group_by.len()).collect();
+                    let key = key_of(&last.input_schema, &columns);
+                    self.push(part.stage, OperatorSpec::Aggregate(partial));
+                    let stage =
+                        self.keyed(&[(part.stage, key)], vec![OperatorSpec::Aggregate(last)]);
+                    Part { stage, schema }
+                }
+            }
+            OperatorSpec::HashJoin(spec) => {
+                let left = self.input(plan, 0)?;
+                let right = self.input(plan, 1)?;
+                let left_key = key_of(&left.schema, &spec.left_keys);
+                let right_key = key_of(&right.schema, &spec.right_keys);
+                let stage =
+                    self.keyed(&[(left.stage, left_key), (right.stage, right_key)], vec![op]);
+                Part { stage, schema }
+            }
+            OperatorSpec::NestedLoopJoin { .. } => {
+                // The right side, kept whole by the operator, goes to every partition of the left one.
+                let left = self.input(plan, 0)?;
+                let right = self.input(plan, 1)?;
+                let stage = self.spread(&left);
+                self.exchange(ExchangeKind::Broadcast, right.stage, stage);
+                self.push(stage, op);
+                Part { stage, schema }
+            }
+            OperatorSpec::Window(spec) => {
+                // The sort the planner put under the window runs in the stage of the window.
+                let sorted = plan
+                    .inputs
+                    .first()
+                    .filter(|input| matches!(input.op, OperatorSpec::Sort { fetch: None, .. }));
+                let (part, mut ops) = match sorted {
+                    Some(sort) => (self.input(sort, 0)?, vec![sort.op.clone()]),
+                    None => (self.input(plan, 0)?, Vec::new()),
+                };
+                if spec.partition_by.is_empty() {
+                    // One partition: each fragment sorts its rows and the coordinator merges them into the window.
+                    let mut stage = part.stage;
+                    if let Some(OperatorSpec::Sort { exprs, fetch }) = ops.first() {
+                        let merge =
+                            OperatorSpec::SortedMerge { exprs: exprs.clone(), fetch: *fetch };
+                        stage = self.spread(&part);
+                        self.push(stage, ops.remove(0));
+                        stage = self.gathered(stage, merge);
+                    }
+                    let stage = self.gathered(stage, op);
+                    Part { stage, schema }
+                } else {
+                    ops.push(op);
+                    let key = key_of_exprs(&part.schema, &spec.partition_by)?;
+                    let stage = self.keyed(&[(part.stage, key)], ops);
+                    Part { stage, schema }
+                }
+            }
+            OperatorSpec::Sort { exprs, fetch } => {
+                let part = self.input(plan, 0)?;
+                let merge = OperatorSpec::SortedMerge { exprs: exprs.clone(), fetch: *fetch };
+                // Rows already gathered are sorted where they are, by the external sort, then merged.
+                let stage = self.spread(&part);
+                self.push(stage, op);
+                let stage = self.gathered(stage, merge);
+                Part { stage, schema }
+            }
+            OperatorSpec::Limit { skip, fetch } => {
+                let part = self.input(plan, 0)?;
                 if !self.is_coordinator(part.stage) {
-                    self.push(part.stage, format!("Limit({fetch})"));
+                    let local = fetch.map(|fetch| fetch + skip);
+                    self.push(part.stage, OperatorSpec::Limit { skip: 0, fetch: local });
                 }
-                let stage = self.gathered(part.stage, format!("Limit({fetch})"));
-                Part { stage, rows: *fetch as u64 }
+                let stage = self.gathered(part.stage, op);
+                Part { stage, schema }
             }
-            PlanNode::Union { inputs } => {
-                if inputs.is_empty() {
+            OperatorSpec::Union => {
+                if plan.inputs.is_empty() {
                     return Err(SqlError::Plan("a union without inputs".into()));
                 }
                 let parts =
-                    inputs.iter().map(|input| self.cut(input)).collect::<Result<Vec<_>>>()?;
-                let coordinator = self.stage(StageKind::Coordinator, vec!["Gather".to_owned()]);
+                    plan.inputs.iter().map(|input| self.cut(input)).collect::<Result<Vec<_>>>()?;
+                let coordinator = self.stage(StageKind::Coordinator, vec![OperatorSpec::Gather]);
                 for part in &parts {
                     self.exchange(ExchangeKind::Gather, part.stage, coordinator);
                 }
-                Part { stage: coordinator, rows: parts.iter().map(|part| part.rows).sum() }
+                Part { stage: coordinator, schema }
+            }
+            OperatorSpec::ScalarSubqueries { .. } => {
+                // Each subquery is gathered at a coordinator stage that ends by filling its slot; the plan that
+                // reads the slots goes on.
+                let (main, subqueries) = plan
+                    .inputs
+                    .split_last()
+                    .ok_or_else(|| SqlError::Internal("scalar subqueries without a plan".into()))?;
+                for subquery in subqueries {
+                    let part = self.cut(subquery)?;
+                    self.gathered(part.stage, op.clone());
+                }
+                self.cut(main)?
+            }
+            OperatorSpec::SortedMerge { .. }
+            | OperatorSpec::Gather
+            | OperatorSpec::Repartition
+            | OperatorSpec::Deliver => {
+                return Err(SqlError::Internal(format!(
+                    "{} is put by the cut, not by the planner",
+                    plan.op.name()
+                )));
             }
         })
     }
 }
 
 /// Cuts `plan` into stages over `cluster`.
-pub fn cut(plan: &PlanNode, cluster: &Cluster) -> Result<StagedPlan> {
+pub fn cut(plan: &PhysicalPlan, cluster: &Cluster) -> Result<StagedPlan> {
     if cluster.cores() == 0 {
         return Err(SqlError::Plan("a cluster without cores".into()));
     }
     let mut cutter = Cutter { cluster, stages: Vec::new(), exchanges: Vec::new() };
     let root = cutter.cut(plan)?;
-    let coordinator = cutter.gathered(root.stage, "Deliver".to_owned());
-    if cutter.stages[coordinator].operators.last().map(String::as_str) != Some("Deliver") {
-        cutter.push(coordinator, "Deliver".to_owned());
-    }
+    let coordinator = cutter.gathered(root.stage, OperatorSpec::Deliver);
     // The coordinator goes last, after the stages that feed it.
     let mut order: Vec<StageId> =
         (0..cutter.stages.len()).filter(|&id| id != coordinator).collect();
@@ -465,7 +460,7 @@ pub fn explain(plan: &StagedPlan) -> String {
         }
         for exchange in plan.exchanges.iter().filter(|exchange| exchange.to == stage.id) {
             let kind = match &exchange.kind {
-                ExchangeKind::Hash { keys } => format!("hash [{}]", keys.join(", ")),
+                ExchangeKind::Hash { keys, .. } => format!("hash [{}]", keys.join(", ")),
                 ExchangeKind::Broadcast => "broadcast".to_owned(),
                 ExchangeKind::Gather => "gather".to_owned(),
             };

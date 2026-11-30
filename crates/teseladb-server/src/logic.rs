@@ -1847,7 +1847,8 @@ fn forward_allowed(cmd: &Group0Command, from: NodeId) -> bool {
     match cmd {
         Group0Command::SetNodeAddrs { node, .. }
         | Group0Command::NodeBoot { node, .. }
-        | Group0Command::SetNodeTags { node, .. } => *node == from,
+        | Group0Command::SetNodeTags { node, .. }
+        | Group0Command::SetNodeVoting { node, .. } => *node == from,
         // A node records its own versions only (007 FR-027).
         Group0Command::SetSetting { key, .. } => *key == crate::node_versions::key(from),
         Group0Command::SetLeaderHint { node, term, .. } => *node == from && *term > 0,

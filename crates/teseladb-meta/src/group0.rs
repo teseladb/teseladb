@@ -26,7 +26,10 @@ use crate::security::{Principal, Security, SecurityError};
 use crate::tenants::Tenants;
 
 /// Version of the snapshot format (20: when each range was last split or moved, 018 FR-017).
-pub const SNAPSHOT_VERSION: u8 = 24;
+pub const SNAPSHOT_VERSION: u8 = 25;
+/// The snapshot before the non-voting nodes of 025 (30-11-2026, FR-080), still read and written
+/// while some node runs it: every node votes. No node records it while one is non-voting.
+pub const SNAPSHOT_VERSION_WITHOUT_NODE_VOTING: u8 = 24;
 /// The snapshot before the SQL schemas of 025 (30-11-2026, FR-019), still read and written while
 /// some node runs it: no collection has a SQL schema record.
 pub const SNAPSHOT_VERSION_WITHOUT_SQL_SCHEMAS: u8 = 23;
@@ -246,6 +249,9 @@ pub struct Group0Sm {
     pub cluster_id: [u8; 16],
     /// Nodes.
     pub nodes: BTreeMap<NodeId, NodeInfo>,
+    /// The nodes started with `--non-voting` (025 FR-080): their replicas are permanent learners.
+    /// A removed node may stay here; [`Group0Sm::permanent_learners`] leaves it out.
+    pub non_voting: BTreeSet<NodeId>,
     /// Ranges.
     pub ranges: BTreeMap<GroupId, RangeDesc>,
     /// Cluster settings.
@@ -397,6 +403,48 @@ impl Group0Sm {
         }
         self.nodes.get_mut(&node).expect("checked above").tags = tags.to_vec();
         Ok(Group0Result::Ok)
+    }
+
+    /// `SetNodeVoting` of a node that is not removed. Making one non-voting waits until every node
+    /// reads the format that brought it (007 FR-027); making it a voter again does not.
+    fn set_node_voting(&mut self, node: NodeId, voting: bool) -> Result<Group0Result, Group0Error> {
+        if !self.nodes.get(&node).is_some_and(|n| n.state != NodeState::Removed) {
+            return Err(Group0Error::NoSuchNode);
+        }
+        if voting {
+            self.non_voting.remove(&node);
+            return Ok(Group0Result::Ok);
+        }
+        if !crate::node_versions::all_run(self, SNAPSHOT_VERSION) {
+            return Err(Group0Error::NotEveryNodeRunsIt);
+        }
+        self.non_voting.insert(node);
+        Ok(Group0Result::Ok)
+    }
+
+    /// Whether `node` is a non-voting node (025 FR-080).
+    #[must_use]
+    pub fn is_non_voting(&self, node: NodeId) -> bool {
+        self.non_voting.contains(&node)
+    }
+
+    /// The permanent learners every core gives its groups: the non-voting nodes that are not
+    /// removed, in order.
+    #[must_use]
+    pub fn permanent_learners(&self) -> Vec<NodeId> {
+        self.non_voting
+            .iter()
+            .copied()
+            .filter(|n| self.nodes.get(n).is_some_and(|i| i.state != NodeState::Removed))
+            .collect()
+    }
+
+    /// Whether setting `key` to `value` records a node's format below the one that brought the
+    /// non-voting nodes while one that is not removed exists (the downgrade refused, FR-056).
+    fn lowers_below_node_voting(&self, key: &[u8], value: &[u8]) -> bool {
+        key.starts_with(crate::node_versions::PREFIX)
+            && crate::node_versions::format_of(value).is_some_and(|f| f < SNAPSHOT_VERSION)
+            && !self.permanent_learners().is_empty()
     }
 
     fn add_node(&mut self, addrs: &NodeAddrs, fingerprint: [u8; 32], index: u64) -> NodeId {
@@ -618,6 +666,20 @@ impl Group0Sm {
             },
             Group0Command::SetNodeAddrs { node, addrs } => self.set_node_addrs(*node, addrs),
             Group0Command::SetNodeTags { node, tags } => self.set_node_tags(*node, tags),
+            Group0Command::SetNodeVoting { node, voting } => self.set_node_voting(*node, *voting),
+            // No node goes back to a format without the non-voting nodes while one exists.
+            Group0Command::SetSetting { key, value }
+                if self.lowers_below_node_voting(key, value) =>
+            {
+                Err(Group0Error::NotEveryNodeRunsIt)
+            }
+            Group0Command::SetSettings(changes)
+                if changes.iter().any(|c| {
+                    c.value.as_ref().is_some_and(|v| self.lowers_below_node_voting(&c.key, v))
+                }) =>
+            {
+                Err(Group0Error::NotEveryNodeRunsIt)
+            }
             Group0Command::NodeBoot { node, boot_epoch } => match self.nodes.get_mut(node) {
                 Some(n) => {
                     n.boot_epoch = n.boot_epoch.max(*boot_epoch);
@@ -784,7 +846,7 @@ impl Group0Sm {
             return Err(Group0Error::NotEmpty);
         }
         let needs = match (catalog.has_archive(), security.is_some()) {
-            _ if !catalog.sql_schemas.is_empty() => Some(SNAPSHOT_VERSION),
+            _ if !catalog.sql_schemas.is_empty() => Some(SNAPSHOT_VERSION_WITHOUT_NODE_VOTING),
             (true, _) => Some(SNAPSHOT_VERSION_WITHOUT_SQL_SCHEMAS),
             (false, true) => Some(SNAPSHOT_VERSION_WITHOUT_ARCHIVE),
             (false, false) => None,
@@ -906,6 +968,12 @@ impl Group0Sm {
         if version > SNAPSHOT_VERSION_WITHOUT_SQL_SCHEMAS {
             self.catalog.encode_sql_schemas(&mut e);
         }
+        if version > SNAPSHOT_VERSION_WITHOUT_NODE_VOTING {
+            e.var(self.non_voting.len() as u64);
+            for n in &self.non_voting {
+                e.u64(n.0);
+            }
+        }
         e.finish()
     }
 
@@ -998,6 +1066,16 @@ impl Group0Sm {
         }
         if version > SNAPSHOT_VERSION_WITHOUT_SQL_SCHEMAS {
             Arc::make_mut(&mut sm.catalog).decode_sql_schemas(&mut d)?;
+        }
+        if version > SNAPSHOT_VERSION_WITHOUT_NODE_VOTING {
+            let at = d.position();
+            let n = usize::try_from(d.var()?)
+                .ok()
+                .filter(|&n| n <= d.remaining() / 8)
+                .ok_or(DecodeError::InvalidValue { offset: at })?;
+            for _ in 0..n {
+                sm.non_voting.insert(NodeId(d.u64()?));
+            }
         }
         d.finish()?;
         Ok(sm)

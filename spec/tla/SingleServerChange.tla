@@ -10,9 +10,15 @@
 (* loses no behaviour with two leaders in a term). Servers restart keeping their persistent     *)
 (* state (term, vote, log, commit index).                                                       *)
 (* Invariant: never two leaders in one term.                                                    *)
+(* Permanent learners (025 FR-080): the servers of NonVoting receive the log of every group but   *)
+(* never vote, never stand as candidates and are never added to a configuration's voters, so     *)
+(* they never count for a majority (NonVotingNeverVoter, NonVotingNeverLeads,                   *)
+(* NonVotingNeverVotes).                                                                          *)
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 
-CONSTANTS Server, InitVoters, MaxTerm, MaxLog, Nil
+CONSTANTS Server, InitVoters, NonVoting, MaxTerm, MaxLog, Nil
+
+ASSUME NonVoting \subseteq Server /\ InitVoters \cap NonVoting = {}
 
 VARIABLES term, votedFor, role, log, commit
 
@@ -44,6 +50,7 @@ Init ==
 \* A voter of its own configuration starts an election.
 Timeout(i) ==
     /\ i \in Conf(i)
+    /\ i \notin NonVoting
     /\ role[i] /= "Leader"
     /\ term[i] < MaxTerm
     /\ term' = [term EXCEPT ![i] = term[i] + 1]
@@ -51,8 +58,10 @@ Timeout(i) ==
     /\ role' = [role EXCEPT ![i] = "Candidate"]
     /\ UNCHANGED <<log, commit>>
 
-\* Server i may vote for candidate c (any server answers; its own configuration does not matter).
+\* Server i may vote for candidate c (any server but a permanent learner answers; its own
+\* configuration does not matter).
 MayVote(i, c) ==
+    /\ i \notin NonVoting
     /\ \/ term[i] < term[c]
        \/ term[i] = term[c] /\ votedFor[i] \in {Nil, c}
     /\ UpToDate(c, i)
@@ -75,9 +84,10 @@ OwnTermCommitted(l) == \E k \in 1..commit[l] : log[l][k].term = term[l]
 
 ChangeInFlight(l) == \E k \in (commit[l] + 1)..Len(log[l]) : log[l][k].conf
 
-\* Single-server change: one voter more or one fewer.
+\* Single-server change: one voter more or one fewer; a permanent learner is never made a voter.
 ProposeChange(l, s) ==
     /\ role[l] = "Leader"
+    /\ s \notin NonVoting
     /\ Len(log[l]) < MaxLog
     /\ OwnTermCommitted(l)
     /\ ~ChangeInFlight(l)
@@ -127,9 +137,20 @@ TypeOK ==
     /\ \A i \in Server : Len(log[i]) <= MaxLog /\ \A k \in 1..Len(log[i]) : log[i][k] \in Entry
     /\ commit \in [Server -> 0..MaxLog]
 
-\* The servers are interchangeable when every one starts as a voter (TLC's SYMMETRY).
-Symmetry == Permutations(Server)
+\* The servers that may vote are interchangeable when every one of them starts as a voter (TLC's
+\* SYMMETRY); the configurations use it only with InitVoters = Server \ NonVoting.
+Symmetry == Permutations(Server \ NonVoting)
 
 ElectionSafety ==
     \A i, j \in Server : role[i] = "Leader" /\ role[j] = "Leader" /\ term[i] = term[j] => i = j
+
+\* No configuration entry, in any log, makes a permanent learner a voter.
+NonVotingNeverVoter ==
+    \A i \in Server : \A k \in 1..Len(log[i]) : log[i][k].conf => log[i][k].voters \cap NonVoting = {}
+
+\* A permanent learner is never a candidate nor a leader.
+NonVotingNeverLeads == \A i \in NonVoting : role[i] = "Follower"
+
+\* A permanent learner never gives its vote to anyone.
+NonVotingNeverVotes == \A i \in NonVoting : votedFor[i] = Nil
 =============================================================================

@@ -1,0 +1,166 @@
+//! The statements of a session (025 FR-041, data-model.md §1): a text analysed into its statements, the tables
+//! each names, its parameters as BSON values, and a statement prepared once and run many times.
+
+use std::rc::Rc;
+
+use teseladb_bson::Value;
+use teseladb_sqlparse::ast::Statement;
+use teseladb_sqlparse::dialect::Dialect;
+use teseladb_sqlparse::parser::Parser;
+use teseladb_sqlplan::common::{Result as PlanResult, ScalarValue, SqlError};
+use teseladb_sqlplan::expr::LogicalPlan;
+use teseladb_sqlplan::sql::resolve::resolve_table_references;
+use teseladb_sqlplan::sql::scope::{StatementKind, kind_of};
+
+use crate::catalog::TableName;
+use crate::types::DATE_ZONE;
+
+/// The most digits of a decimal parameter.
+const DECIMAL_PRECISION: u8 = 38;
+
+/// A statement analysed from its text.
+#[derive(Debug, Clone)]
+pub struct Analysed {
+    statement: Statement,
+    kind: StatementKind,
+}
+
+impl Analysed {
+    /// The statements of `sql`, in their order; none for a text without one.
+    pub fn parse_all(sql: &str) -> PlanResult<Vec<Self>> {
+        let statements =
+            Parser::parse_sql(&Dialect, sql).map_err(|e| SqlError::SQL(Box::new(e), None))?;
+        Ok(statements
+            .into_iter()
+            .map(|statement| Self { kind: kind_of(&statement), statement })
+            .collect())
+    }
+
+    /// The statement.
+    pub fn statement(&self) -> &Statement {
+        &self.statement
+    }
+
+    /// What it is.
+    pub fn kind(&self) -> StatementKind {
+        self.kind
+    }
+
+    /// The tables it names, with the session's database for the names without one; common table expressions are
+    /// not tables.
+    pub fn tables(&self, database: &str) -> PlanResult<Vec<TableName>> {
+        let (tables, _) = resolve_table_references(&self.statement, false)?;
+        Ok(tables
+            .iter()
+            .map(|table| TableName::new(table.schema().unwrap_or(database), table.table()))
+            .collect())
+    }
+}
+
+/// The scalar of a parameter's BSON value: integers are Int64, a date a Timestamp in UTC, an ObjectId its twelve
+/// bytes, a decimal a Decimal128 at the scale of its text. A subdocument, an array and the other types are refused.
+pub fn scalar_of(value: &Value) -> PlanResult<ScalarValue> {
+    Ok(match value {
+        Value::Null | Value::Undefined => ScalarValue::Null,
+        Value::Int32(v) => ScalarValue::Int64(Some(i64::from(*v))),
+        Value::Int64(v) => ScalarValue::Int64(Some(*v)),
+        Value::Double(v) => ScalarValue::Float64(Some(*v)),
+        Value::String(v) => ScalarValue::Utf8(Some(v.clone())),
+        Value::Boolean(v) => ScalarValue::Boolean(Some(*v)),
+        Value::DateTime(v) => ScalarValue::TimestampMillisecond(Some(*v), Some(DATE_ZONE.into())),
+        Value::ObjectId(v) => ScalarValue::FixedSizeBinary(12, Some(v.to_vec())),
+        Value::Binary { bytes, .. } => ScalarValue::Binary(Some(bytes.clone())),
+        Value::Decimal128(v) => {
+            let text = v.to_string();
+            let (digits, scale) = decimal_digits(&text).ok_or_else(|| {
+                SqlError::Plan(format!("the parameter {text} is not a decimal of 38 digits"))
+            })?;
+            ScalarValue::Decimal128(Some(digits), DECIMAL_PRECISION, scale)
+        }
+        other => {
+            return Err(SqlError::Plan(format!("a parameter cannot be a {}", type_name(other))));
+        }
+    })
+}
+
+/// The name of a BSON type, for an error.
+fn type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Document(_) => "subdocument",
+        Value::Array(_) => "array",
+        _ => "value of this type",
+    }
+}
+
+/// The digits and the scale of a decimal text, such as `12.50` (1250, 2) or `1.2E+3` (1200, 0).
+fn decimal_digits(text: &str) -> Option<(i128, i8)> {
+    let (mantissa, exponent) = match text.find(['E', 'e']) {
+        Some(at) => (&text[..at], text[at + 1..].parse::<i32>().ok()?),
+        None => (text, 0),
+    };
+    let (negative, unsigned) = match mantissa.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, mantissa.strip_prefix('+').unwrap_or(mantissa)),
+    };
+    let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    if whole.is_empty() && fraction.is_empty() {
+        return None;
+    }
+    let mut digits: i128 = 0;
+    for c in whole.bytes().chain(fraction.bytes()) {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        digits = digits.checked_mul(10)?.checked_add(i128::from(c - b'0'))?;
+    }
+    let mut scale = i32::try_from(fraction.len()).ok()? - exponent;
+    if scale < 0 {
+        digits = digits.checked_mul(10_i128.checked_pow(u32::try_from(-scale).ok()?)?)?;
+        scale = 0;
+    }
+    if digits >= 10_i128.pow(u32::from(DECIMAL_PRECISION)) || scale > i32::from(DECIMAL_PRECISION) {
+        return None;
+    }
+    Some((if negative { -digits } else { digits }, i8::try_from(scale).ok()?))
+}
+
+/// The scalars of a statement's parameters.
+pub fn scalars_of(params: &[Value]) -> PlanResult<Vec<ScalarValue>> {
+    params.iter().map(scalar_of).collect()
+}
+
+/// A statement prepared once: analysed and, when it is planned, planned with its parameters still to bind.
+#[derive(Debug, Clone)]
+pub struct Prepared {
+    analysed: Rc<Analysed>,
+    plan: Option<LogicalPlan>,
+}
+
+impl Prepared {
+    /// The statement `analysed`, with its plan when it has one.
+    pub fn new(analysed: Analysed, plan: Option<LogicalPlan>) -> Self {
+        Self { analysed: Rc::new(analysed), plan }
+    }
+
+    /// The statement.
+    pub fn analysed(&self) -> &Analysed {
+        &self.analysed
+    }
+
+    /// Its plan with the parameters still to bind, for a statement the node runs.
+    pub fn plan(&self) -> Option<&LogicalPlan> {
+        self.plan.as_ref()
+    }
+
+    /// The type of each parameter (`$1`, `$2`...) as the plan infers it, `None` where it cannot.
+    pub fn param_types(&self) -> Vec<Option<teseladb_columns::datatypes::DataType>> {
+        let Some(plan) = &self.plan else { return Vec::new() };
+        let Ok(types) = plan.get_parameter_types() else { return Vec::new() };
+        let mut numbered: Vec<(usize, Option<_>)> = types
+            .into_iter()
+            .filter_map(|(name, ty)| Some((name.strip_prefix('$')?.parse().ok()?, ty)))
+            .collect();
+        numbered.sort_by_key(|(number, _)| *number);
+        numbered.into_iter().map(|(_, ty)| ty).collect()
+    }
+}

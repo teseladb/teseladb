@@ -501,9 +501,7 @@ fn parse_array_subquery_expr() {
                         select_token: AttachedToken::empty(),
                         optimizer_hints: vec![],
                         distinct: None,
-                        select_modifiers: None,
                         top: None,
-                        top_before_distinct: false,
                         projection: vec![SelectItem::UnnamedExpr(Expr::Value(
                             (number("1")).with_empty_span()
                         ))],
@@ -528,9 +526,7 @@ fn parse_array_subquery_expr() {
                         select_token: AttachedToken::empty(),
                         optimizer_hints: vec![],
                         distinct: None,
-                        select_modifiers: None,
                         top: None,
-                        top_before_distinct: false,
                         projection: vec![SelectItem::UnnamedExpr(Expr::Value(
                             (number("2")).with_empty_span()
                         ))],

@@ -1,0 +1,131 @@
+//! The window functions (025 FR-051): the input sorted by the keys of the partitions and the order, each partition
+//! evaluated with its frames `ROWS`, `RANGE` and `GROUPS`, a window without partition over the whole input, the same
+//! rows under any budget, and a partition that does not fit failing with 146.
+
+mod sql;
+
+use std::collections::BTreeMap;
+
+use sql::tables::{self, Event};
+use sql::{Catalogue, env, sorted, text_rows};
+
+fn by_country() -> BTreeMap<&'static str, Vec<Event>> {
+    let mut groups: BTreeMap<&str, Vec<Event>> = BTreeMap::new();
+    for e in tables::events() {
+        groups.entry(e.country).or_default().push(e);
+    }
+    groups
+}
+
+#[test]
+fn rank_by_partition_numbers_the_rows_of_each_partition_in_their_order() {
+    let catalogue = Catalogue::operators();
+    let expected: usize = by_country().values().map(|rows| rows.len() * (rows.len() + 1) / 2).sum();
+    let sql = "SELECT sum(r) FROM (SELECT rank() OVER (PARTITION BY country ORDER BY amount DESC, _id) AS r FROM events) AS w";
+    assert_eq!(catalogue.rows(sql), vec![expected.to_string()]);
+    let plan = catalogue.physical(sql).expect("a plan").to_string();
+    assert!(plan.contains("Window") && plan.contains("Sort"), "{plan}");
+}
+
+#[test]
+fn a_rows_frame_sums_the_rows_before_each_one() {
+    let catalogue = Catalogue::operators();
+    let mut expected: Vec<String> = Vec::new();
+    for (country, mut rows) in by_country() {
+        rows.sort_by_key(|e| e.id);
+        for (i, e) in rows.iter().enumerate() {
+            let sum: i64 = rows[i.saturating_sub(2)..=i].iter().map(|r| r.qty).sum();
+            expected.push(format!("{country}|{}|{sum}", e.id));
+        }
+    }
+    let sql = "SELECT country, _id, sum(qty) OVER (PARTITION BY country ORDER BY _id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM events";
+    assert_eq!(sorted(catalogue.rows(sql)), sorted(expected));
+}
+
+#[test]
+fn a_range_frame_sums_the_rows_whose_order_value_is_near() {
+    let catalogue = Catalogue::operators();
+    let mut expected: Vec<String> = Vec::new();
+    for (country, rows) in by_country() {
+        for e in &rows {
+            let sum: i64 =
+                rows.iter().filter(|r| r.ts >= e.ts - 100_000 && r.ts <= e.ts).map(|r| r.qty).sum();
+            expected.push(format!("{country}|{}|{sum}", e.id));
+        }
+    }
+    let sql = "SELECT country, _id, sum(qty) OVER (PARTITION BY country ORDER BY ts RANGE BETWEEN 100000 PRECEDING AND CURRENT ROW) FROM events";
+    assert_eq!(sorted(catalogue.rows(sql)), sorted(expected));
+}
+
+#[test]
+fn a_groups_frame_counts_the_rows_of_the_peer_groups_around_each_one() {
+    let catalogue = Catalogue::operators();
+    let mut by_device: BTreeMap<&str, Vec<Event>> = BTreeMap::new();
+    for e in tables::events() {
+        by_device.entry(e.device).or_default().push(e);
+    }
+    let mut expected: Vec<String> = Vec::new();
+    for (device, rows) in by_device {
+        for e in &rows {
+            let count = rows.iter().filter(|r| r.qty == e.qty || r.qty == e.qty - 1).count();
+            expected.push(format!("{device}|{}|{count}", e.id));
+        }
+    }
+    // Every quantity from 1 to 9 is present in each device, so the previous group is the quantity minus one.
+    let sql = "SELECT device, _id, count(*) OVER (PARTITION BY device ORDER BY qty GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM events";
+    assert_eq!(sorted(catalogue.rows(sql)), sorted(expected));
+}
+
+#[test]
+fn a_window_without_partition_runs_over_the_whole_input() {
+    let catalogue = Catalogue::operators();
+    let n = tables::events().len();
+    let sql = "SELECT sum(r), count(l) FROM (SELECT row_number() OVER (ORDER BY amount, _id) AS r, lag(_id) OVER (ORDER BY amount, _id) AS l FROM events) AS w";
+    assert_eq!(catalogue.rows(sql), vec![format!("{}|{}", n * (n + 1) / 2, n - 1)]);
+}
+
+#[test]
+fn a_window_gives_the_same_rows_under_any_budget_without_overrunning_it() {
+    let catalogue = Catalogue::operators();
+    let sql =
+        "SELECT country, _id, sum(amount) OVER (PARTITION BY country ORDER BY ts, _id) FROM events";
+    let (expected, _) = catalogue.run_with(sql, None).expect("a run");
+    for units in [1u64, 7, 97] {
+        let (out, stats) = catalogue.run_with(sql, Some(units)).expect("a run");
+        assert_eq!(sorted(text_rows(&out)), sorted(text_rows(&expected)), "{units}");
+        assert_eq!(stats.over_budget, 0, "{units}: {stats:?}");
+    }
+}
+
+#[test]
+fn a_bounded_frame_streams_a_partition_larger_than_the_memory_of_the_operator() {
+    let catalogue = Catalogue::operators();
+    let small = env().with_operator_memory_limit(16 * 1024);
+    let sql = "SELECT _id, sum(amount) OVER (ORDER BY _id ROWS BETWEEN 3 PRECEDING AND 2 FOLLOWING), row_number() OVER (ORDER BY _id), lag(_id, 2) OVER (ORDER BY _id) FROM events";
+    let (expected, _) = catalogue.run_in(sql, None, &env()).expect("a run");
+    let (out, stats) = catalogue.run_in(sql, Some(97), &small).expect("the frames are bounded");
+    assert_eq!(text_rows(&out), text_rows(&expected));
+    assert_eq!(stats.over_budget, 0, "{stats:?}");
+}
+
+#[test]
+fn a_partition_is_evaluated_over_several_steps_within_the_budget() {
+    let catalogue = Catalogue::operators();
+    let sql = "SELECT country, _id, sum(amount) OVER (PARTITION BY country ORDER BY ts, _id), rank() OVER (PARTITION BY country ORDER BY ts, _id) FROM events";
+    let (expected, _) = catalogue.run_with(sql, None).expect("a run");
+    for units in [7u64, 97] {
+        let (out, stats) = catalogue.run_with(sql, Some(units)).expect("a run");
+        assert_eq!(text_rows(&out), text_rows(&expected), "{units}");
+        assert_eq!(stats.over_budget, 0, "{units}: {stats:?}");
+        assert!(stats.most_units <= units + 1, "{units}: {stats:?}");
+    }
+}
+
+#[test]
+fn a_partition_over_the_memory_of_the_operator_fails_with_146() {
+    let catalogue = Catalogue::operators();
+    let small = env().with_operator_memory_limit(16 * 1024);
+    let sql = "SELECT sum(amount) OVER (ORDER BY _id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM events";
+    let error = catalogue.run_in(sql, Some(97), &small).expect_err("the partition does not fit");
+    assert_eq!(teseladb_sqlexec::error::code_of(&error), Some(146), "{error}");
+}

@@ -3,7 +3,8 @@
 Generado por `scripts/tlc.sh --all` el 04-11-2026 con TLA+ tools 1.7.4 (docker, todos los workers).
 Cada modelo explica en su cabecera qué comprueba; `scripts/ci.sh` vuelve a generar esta tabla en la puerta 7.
 Las filas de `ArchiveRelease`, `RangeMerge` y `RangeSplit` son del 30-11-2026 (025 T146), con `scripts/tlc.sh`
-de cada modelo en Java del host.
+de cada modelo en Java del host. Las dos filas de `SingleServerChange` son del 30-11-2026 (025 T192, learners
+permanentes), también en Java del host.
 
 | Modelo | Configuración | Estados generados | Estados distintos | Profundidad | Tiempo |
 |--------|---------------|-------------------|-------------------|-------------|--------|
@@ -31,7 +32,8 @@ de cada modelo en Java del host.
 | `RangeSplitMvcc` | `RangeSplitMvcc.cfg` | 422.892 | 199.812 | 17 | 3 s |
 | `Reshard` | `Reshard.cfg` | 120.926 | 55.665 | 20 | 2 s |
 | `SearchSegmentGc` | `SearchSegmentGc.cfg` | 21.830 | 6.097 | 9 | 1 s |
-| `SingleServerChange` | `SingleServerChange.cfg` | 5.633.534 | 1.403.162 | 30 | 27 s |
+| `SingleServerChange` | `SingleServerChange.cfg` | 5.633.534 | 1.403.162 | 30 | 40 s |
+| `SingleServerChange` | `SingleServerChange.nonvoting.cfg` | 2.475.460 | 748.599 | 25 | 11 s |
 | `Smoke` | `Smoke.cfg` | 5 | 4 | 4 | 8 s |
 | `SnapshotAwait` | `SnapshotAwait.cfg` | 38.943 | 7.088 | 19 | 5 s |
 | `SplitCompletion` | `SplitCompletion.cfg` | 1.043 | 559 | 24 | 6 s |
