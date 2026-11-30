@@ -888,13 +888,7 @@ impl Group0Sm {
             // The cluster made keys of its own: their ids would name other keys.
             return Err(Group0Error::NotEmpty);
         }
-        let needs = match (catalog.has_archive(), security.is_some()) {
-            _ if !keys.is_empty() => Some(SNAPSHOT_VERSION),
-            _ if !catalog.sql_schemas.is_empty() => Some(SNAPSHOT_VERSION_WITHOUT_NODE_VOTING),
-            (true, _) => Some(SNAPSHOT_VERSION_WITHOUT_SQL_SCHEMAS),
-            (false, true) => Some(SNAPSHOT_VERSION_WITHOUT_ARCHIVE),
-            (false, false) => None,
-        };
+        let needs = crate::node_versions::restore_format(catalog, security);
         if needs.is_some_and(|v| !crate::node_versions::all_run(self, v)) {
             return Err(Group0Error::NotEveryNodeRunsIt);
         }

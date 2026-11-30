@@ -7,13 +7,15 @@
 use teseladb_bson::{RawDoc, RawValue};
 use teseladb_types::NodeId;
 
-use crate::catalog::CatalogCommand;
-use crate::command::NodeState;
+use crate::catalog::{Catalog, CatalogCommand};
+use crate::command::{Group0Command, NodeState, RestoredSecurity};
 use crate::group0::{
     Group0Sm, SNAPSHOT_VERSION, SNAPSHOT_VERSION_WITHOUT_ARCHIVE,
-    SNAPSHOT_VERSION_WITHOUT_DB_MARKS, SNAPSHOT_VERSION_WITHOUT_NODE_VOTING,
+    SNAPSHOT_VERSION_WITHOUT_ARCHIVE_KEYS, SNAPSHOT_VERSION_WITHOUT_DB_MARKS,
+    SNAPSHOT_VERSION_WITHOUT_DROPPED_AT, SNAPSHOT_VERSION_WITHOUT_NODE_VOTING,
     SNAPSHOT_VERSION_WITHOUT_SQL_SCHEMAS,
 };
+use crate::tenants::TenantLimits;
 
 /// Prefix of the Group 0 settings with each node's versions.
 pub const PREFIX: &[u8] = b"nodeVersions.";
@@ -122,5 +124,54 @@ pub fn all_read(sm: &Group0Sm, cmd: &CatalogCommand) -> bool {
         | CatalogCommand::DropDatabase { .. }
         | CatalogCommand::CreateDatabase { .. }
         | CatalogCommand::Purged { .. } => true,
+    }
+}
+
+/// Whether every node that is not removed decodes the Group 0 entry `cmd` (025 FR-056, 007
+/// FR-027): [`all_read`] for the catalog's commands, and the same rule for the other kinds a
+/// format brought or whose bytes a format changed. Whoever proposes an entry asks this first: a
+/// node of the version before stops applying Group 0 at an entry it does not decode, so the
+/// state machine's own refusal, at apply time, is too late for that node.
+pub fn all_read_entry(sm: &Group0Sm, cmd: &Group0Command) -> bool {
+    match cmd {
+        Group0Command::Catalog(c) => all_read(sm, c),
+        Group0Command::Idempotent { cmd, .. } => all_read_entry(sm, cmd),
+        // Kind 34 came with format 25, kind 35 with format 26.
+        Group0Command::SetNodeVoting { .. } => all_run(sm, SNAPSHOT_VERSION_WITHOUT_ARCHIVE_KEYS),
+        Group0Command::ArchiveKey { .. } => all_run(sm, SNAPSHOT_VERSION_WITHOUT_DROPPED_AT),
+        // The limits' last byte was a `bool`: the archive and SQL switches give it values a node
+        // of the version before refuses.
+        Group0Command::SetTenantLimits { limits, .. } if switched(limits) => {
+            all_run(sm, SNAPSHOT_VERSION_WITHOUT_SQL_SCHEMAS)
+        }
+        Group0Command::RestoreCatalog { catalog, security, .. } => {
+            restore_format(catalog, security.as_deref()).is_none_or(|f| all_run(sm, f))
+        }
+        _ => true,
+    }
+}
+
+/// Whether tenant limits `l` set a switch the formats before 23 do not write (025 FR-079).
+fn switched(l: &TenantLimits) -> bool {
+    l.archive_enabled || !l.sql_enabled
+}
+
+/// The format every node must read before a `RestoreCatalog` of `catalog` and `security` goes in
+/// (007 FR-021, 025 FR-056): the sections its entry and the snapshot after it carry. `None` when
+/// a node of any version reads it.
+pub fn restore_format(catalog: &Catalog, security: Option<&RestoredSecurity>) -> Option<u8> {
+    let tenants_switched = security.is_some_and(|s| {
+        s.tenants
+            .list()
+            .iter()
+            .any(|(id, _)| s.tenants.state(*id).is_some_and(|t| switched(&t.limits)))
+    });
+    match (catalog.has_archive(), security) {
+        (_, Some(s)) if !s.archive_keys.is_empty() => Some(SNAPSHOT_VERSION),
+        _ if !catalog.sql_schemas.is_empty() => Some(SNAPSHOT_VERSION_WITHOUT_NODE_VOTING),
+        (true, _) => Some(SNAPSHOT_VERSION_WITHOUT_SQL_SCHEMAS),
+        _ if tenants_switched => Some(SNAPSHOT_VERSION_WITHOUT_SQL_SCHEMAS),
+        (false, Some(_)) => Some(SNAPSHOT_VERSION_WITHOUT_ARCHIVE),
+        (false, None) => None,
     }
 }
