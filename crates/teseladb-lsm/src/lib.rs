@@ -81,8 +81,8 @@ pub use concurrent::{
     SharedView, ViewCache, outside_probes, shared_cache_busy,
 };
 pub use config::{
-    Codec, Encryption, FREEZE_AT_BOUNDARY_ENV, KEEP_WRITTEN_ENV, L0_DOWN_ENV, L0_TRIGGER_ENV,
-    LsmConfig, MEMTABLE_ENV, TRACK_VALUES_ENV,
+    COLUMN_PIECES_ENV, Codec, Encryption, FREEZE_AT_BOUNDARY_ENV, KEEP_WRITTEN_ENV, L0_DOWN_ENV,
+    L0_TRIGGER_ENV, LsmConfig, MEMTABLE_ENV, TRACK_VALUES_ENV,
 };
 pub use shared::Published;
 
