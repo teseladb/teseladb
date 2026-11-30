@@ -646,7 +646,7 @@ impl HashAggregate {
                             *read = Some((states.clone(), from + rows));
                         }
                         self.consume_states(&states.slice(from, rows))?;
-                        // Weighed once a whole chunk is merged, as the input once a whole batch is in.
+                        // Weighed once a whole decoded piece is merged, as the input once a whole batch is in.
                         if whole {
                             self.relieve_merge(env)?;
                         }
@@ -656,6 +656,8 @@ impl HashAggregate {
                         .codec
                         .as_ref()
                         .ok_or_else(|| SqlError::Internal("no spill codec".into()))?;
+                    // A chunk is decoded in the rows the step pays for, not whole.
+                    reader.set_max_rows(usize::try_from(budget.remaining()).unwrap_or(usize::MAX));
                     match reader.advance(codec, input.take_io())? {
                         ReadStep::Io(request) => return Ok(Step::NeedIo(request)),
                         ReadStep::Batch(None) => {}

@@ -43,6 +43,8 @@ struct Part {
     held: usize,
     build_file: Option<SpillFile>,
     probe_file: Option<SpillFile>,
+    /// The build rows read back from the spill, gathered into whole batches.
+    gather: Option<BatchCoalescer>,
 }
 
 #[derive(Debug)]
@@ -326,15 +328,65 @@ impl HashJoin {
         keys: &Rows,
         rows: &[(usize, u64, bool)],
     ) {
-        let converter = &self.converter;
         let part = &mut self.parts[index];
         let batch = part.batches.len() as u32;
         part.held += slice.get_array_memory_size();
         part.batches.push(slice);
+        self.link(index, keys, rows, |position| (batch, position as u32));
+    }
+
+    /// Adds the rows of `piece`, read back from a spilled partition in the rows a step pays for, gathered into
+    /// batches of `target` rows: kept as they come, thousands of small batches would hold more than their rows.
+    /// Each row is linked where it will be once gathered, which the probe only reads after the last piece.
+    fn insert_gathered(
+        &mut self,
+        index: usize,
+        piece: RecordBatch,
+        keys: &Rows,
+        rows: &[(usize, u64, bool)],
+        target: usize,
+    ) -> Result<()> {
+        let base = self.parts[index].rows.len();
+        self.link(index, keys, rows, |position| {
+            (((base + position) / target) as u32, ((base + position) % target) as u32)
+        });
+        let part = &mut self.parts[index];
+        let gather = part.gather.get_or_insert_with(|| BatchCoalescer::new(piece.schema(), target));
+        gather.push_batch(piece)?;
+        while let Some(batch) = gather.next_completed_batch() {
+            part.held += batch.get_array_memory_size();
+            part.batches.push(batch);
+        }
+        Ok(())
+    }
+
+    /// The last rows gathered from a spilled partition, once all of it was read.
+    fn finish_gathered(&mut self, index: usize) -> Result<()> {
+        let part = &mut self.parts[index];
+        if let Some(mut gather) = part.gather.take() {
+            gather.finish_buffered_batch()?;
+            while let Some(batch) = gather.next_completed_batch() {
+                part.held += batch.get_array_memory_size();
+                part.batches.push(batch);
+            }
+        }
+        Ok(())
+    }
+
+    /// Links the build rows `rows` of `keys` into the table of partition `index`, each stored at `place(position)`.
+    fn link(
+        &mut self,
+        index: usize,
+        keys: &Rows,
+        rows: &[(usize, u64, bool)],
+        place: impl Fn(usize) -> (u32, u32),
+    ) {
+        let converter = &self.converter;
+        let part = &mut self.parts[index];
         let stored = part.keys.get_or_insert_with(|| converter.empty_rows(0, 0));
         for (position, &(row, hash, valid)) in rows.iter().enumerate() {
             let entry = part.rows.len() as u32;
-            part.rows.push((batch, position as u32));
+            part.rows.push(place(position));
             stored.push(keys.row(row));
             part.matched.push(false);
             if !valid {
@@ -711,7 +763,14 @@ impl HashJoin {
                 }
                 Phase::Spilled { part, reader, building } => {
                     let (index, is_build) = (*part, *building);
+                    if budget.is_exhausted() {
+                        return Ok(Step::Yield);
+                    }
                     let codec = if is_build { &self.build_codec } else { &self.probe_codec };
+                    // A chunk comes back in the rows the step pays for: all of the budget when building, half of it
+                    // when probing, the other half paying for the rows its matches give.
+                    let share = if is_build { budget.remaining() } else { budget.remaining() / 2 };
+                    reader.set_max_rows(usize::try_from(share).unwrap_or(usize::MAX));
                     match reader.advance(codec, input.take_io())? {
                         ReadStep::Io(request) => return Ok(Step::NeedIo(request)),
                         ReadStep::Batch(None) => {}
@@ -723,11 +782,16 @@ impl HashJoin {
                                 let rows: Vec<(usize, u64, bool)> = (0..batch.num_rows())
                                     .map(|row| (row, hashes[row], valid[row]))
                                     .collect();
-                                self.insert(index, batch, &keys, &rows);
+                                self.insert_gathered(index, batch, &keys, &rows, env.batch_rows)?;
                                 if self.held() > env.operator_memory_limit {
-                                    return Err(error::exceeded_memory_limit(
-                                        "a spilled stretch of a hash join does not fit when joined",
-                                    ));
+                                    return Err(error::exceeded_memory_limit(format!(
+                                        "a spilled stretch of a hash join holds {} bytes when joined, over the \
+                                         limit of {} bytes ({} rows, {} batches)",
+                                        self.held(),
+                                        env.operator_memory_limit,
+                                        self.parts[index].rows.len(),
+                                        self.parts[index].batches.len()
+                                    )));
                                 }
                             } else if let Some(at) =
                                 self.probe(&batch, Some(index), budget, None)?
@@ -737,6 +801,7 @@ impl HashJoin {
                         }
                         ReadStep::Done => {
                             if is_build {
+                                self.finish_gathered(index)?;
                                 let file =
                                     self.parts[index].probe_file.unwrap_or(SpillFile(u64::MAX));
                                 let chunks = self.writer.chunks_of(file);

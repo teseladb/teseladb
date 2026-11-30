@@ -3,20 +3,30 @@
 //!
 //! The algorithm is the original's `UnnestExec` at one level: the longest list of a row gives its number of output
 //! rows, the shorter lists of the row are padded with nulls, a null list gives one row with a null unless nulls are
-//! dropped, and an empty list gives none unless asked to give a null. The wrapper is the node's: a step takes the
-//! input rows whose output its budget pays for, and at least one.
+//! dropped, and an empty list gives none unless asked to give a null. The wrapper is the node's: a step gives the
+//! output rows its budget pays for, and at least one; a row whose list is longer than the budget goes out over
+//! several steps, each resuming at the element where the last one stopped.
+//!
+//! Lists of lists (`unnest(unnest(l))`) are taken apart one level at a time, from the deepest down, as the original
+//! does: [`plan_levels`] builds a chain of one-level unnests, each bounded like this one.
 
 use std::collections::VecDeque;
 use std::rc::Rc;
 
 use teseladb_columns::array::{Array, ArrayRef, AsArray, BooleanArray, UInt32Array};
+use teseladb_columns::compute::select::coalesce::BatchCoalescer;
 use teseladb_columns::compute::{is_null, nullif, take};
-use teseladb_columns::datatypes::{DataType, SchemaRef};
+use teseladb_columns::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use teseladb_columns::record_batch::{RecordBatch, RecordBatchOptions};
 use teseladb_sqlplan::common::{Result, SqlError};
 
 use crate::budget::Budget;
+use crate::driver::Node;
 use crate::operator::{Batch, InputId, Inputs, Operator, StatementEnv, Step};
+use crate::physical_expr::PhysicalExpr;
+use crate::physical_expr::expressions::Column;
+use crate::physical_planner::UnnestSpec;
+use crate::project::Projection;
 
 const INPUT: InputId = InputId(0);
 
@@ -78,6 +88,9 @@ pub struct Unnest {
     pending: Option<(Batch, usize)>,
     /// The output rows of each row of the pending batch and the spans of its lists.
     spans: Option<Rc<Spans>>,
+    /// The output rows of the first pending input row already given.
+    within: usize,
+    coalescer: Option<BatchCoalescer>,
     ready: VecDeque<Batch>,
 }
 
@@ -101,6 +114,8 @@ impl Unnest {
             schema,
             pending: None,
             spans: None,
+            within: 0,
+            coalescer: None,
             ready: VecDeque::new(),
         }
     }
@@ -128,19 +143,18 @@ impl Unnest {
         Ok((lengths, spans))
     }
 
-    /// The output of the rows `rows` of `batch`, whose lists give `lengths` rows each.
+    /// The output rows `pieces` of `batch`: for each, an input row and the range of the output rows of that row.
     fn unnest(
         &self,
         batch: &RecordBatch,
-        rows: std::ops::Range<usize>,
-        lengths: &[usize],
+        pieces: &[(usize, std::ops::Range<usize>)],
         spans: &[ListSpans],
     ) -> Result<Batch> {
         let mut repeat: Vec<u32> = Vec::new();
         let mut element: Vec<usize> = Vec::new();
-        for row in rows {
-            for k in 0..lengths[row] {
-                repeat.push(row as u32);
+        for (row, range) in pieces {
+            for k in range.clone() {
+                repeat.push(*row as u32);
                 element.push(k);
             }
         }
@@ -196,7 +210,17 @@ impl Unnest {
                 match input.take(INPUT) {
                     Some(batch) if batch.num_rows() == 0 => continue,
                     Some(batch) => self.pending = Some((batch, 0)),
-                    None if input.is_finished(INPUT) => return Ok(Step::Done),
+                    None if input.is_finished(INPUT) => {
+                        // The last rows the coalescer held go out before the end.
+                        if let Some(mut coalescer) = self.coalescer.take() {
+                            coalescer.finish_buffered_batch()?;
+                            while let Some(batch) = coalescer.next_completed_batch() {
+                                self.ready.push_back(batch);
+                            }
+                            continue;
+                        }
+                        return Ok(Step::Done);
+                    }
                     None => return Ok(Step::NeedInput(INPUT)),
                 }
             }
@@ -204,40 +228,184 @@ impl Unnest {
                 return Ok(Step::Yield);
             }
             let Some((batch, from)) = self.pending.take() else { continue };
-            if from == 0 || self.spans.is_none() {
+            if (from == 0 && self.within == 0) || self.spans.is_none() {
                 self.spans = Some(Rc::new(self.lengths(&batch)?));
             }
             let Some(spans) = self.spans.clone() else { continue };
             let (lengths, spans) = spans.as_ref();
-            // The input rows whose output rows the budget pays for, and at least one when the step spent nothing.
-            let mut to = from;
+            // The output rows the budget pays for, and at least one when the step spent nothing: a row whose list
+            // is longer than the budget goes out over several steps, from the element where the last one stopped.
+            let mut pieces = Vec::new();
+            let (mut row, mut within) = (from, self.within);
             let mut out = 0u64;
-            while to < batch.num_rows() {
-                let next = out + lengths[to].max(1) as u64;
-                if next > budget.remaining() && (to > from || budget.spent() > 0) {
+            let mut units = 0u64;
+            while row < batch.num_rows() {
+                let can = budget.remaining().saturating_sub(units);
+                let can = if can == 0 && units == 0 && budget.spent() == 0 { 1 } else { can };
+                if can == 0 {
                     break;
                 }
-                out = next;
-                to += 1;
+                let left = lengths[row] - within;
+                if left == 0 {
+                    // A row that gives no output still costs its unit.
+                    units += 1;
+                    row += 1;
+                    within = 0;
+                    continue;
+                }
+                let take = left.min(usize::try_from(can).unwrap_or(usize::MAX));
+                pieces.push((row, within..within + take));
+                out += take as u64;
+                units += take as u64;
+                within += take;
+                if within == lengths[row] {
+                    row += 1;
+                    within = 0;
+                }
             }
-            if to == from {
+            if units == 0 {
                 self.pending = Some((batch, from));
                 return Ok(Step::Yield);
             }
-            // The rows of one input row with a list longer than the budget go out in its step: charged as units.
-            budget.charge_units(out);
-            let unnested = self.unnest(&batch, from..to, lengths, spans)?;
-            let mut at = 0;
-            while at < unnested.num_rows() {
-                let len = env.batch_rows.min(unnested.num_rows() - at);
-                self.ready.push_back(unnested.slice(at, len));
-                at += len;
+            budget.charge(usize::try_from(out).unwrap_or(usize::MAX), 0);
+            budget.charge_units(units - out);
+            if !pieces.is_empty() {
+                let unnested = self.unnest(&batch, &pieces, spans)?;
+                // The output is coalesced into batches of `batch_rows` rows, so the batches do not depend on where
+                // the budget cut the steps.
+                let schema = unnested.schema();
+                let coalescer = self
+                    .coalescer
+                    .get_or_insert_with(|| BatchCoalescer::new(schema, env.batch_rows));
+                coalescer.push_batch(unnested)?;
+                while let Some(batch) = coalescer.next_completed_batch() {
+                    self.ready.push_back(batch);
+                }
             }
-            if to < batch.num_rows() {
-                self.pending = Some((batch, to));
+            self.within = within;
+            if row < batch.num_rows() {
+                self.pending = Some((batch, row));
             }
         }
     }
+}
+
+/// The field of the elements of a list field, nullable: a shorter list of a row is padded with nulls.
+fn element_field(field: &Field) -> Result<Field> {
+    let element = match field.data_type() {
+        DataType::List(inner) | DataType::LargeList(inner) | DataType::FixedSizeList(inner, _) => {
+            inner.as_ref().clone()
+        }
+        DataType::Null => Field::new(field.name(), DataType::Null, true),
+        other => return Err(SqlError::Internal(format!("UNNEST of a column of type {other}"))),
+    };
+    Ok(element.with_name(field.name()).with_nullable(true))
+}
+
+/// The columns of `fields` as they are, then `extra` with their names.
+fn projection_of(fields: &[FieldRef], extra: &[(usize, String)]) -> ProjectionExprs {
+    let same = fields.iter().enumerate().map(|(index, field)| {
+        (Rc::new(Column::new(field.name(), index)) as Rc<dyn PhysicalExpr>, field.name().clone())
+    });
+    let added = extra.iter().map(|(index, name)| {
+        (
+            Rc::new(Column::new(&fields[*index].name().clone(), *index)) as Rc<dyn PhysicalExpr>,
+            name.clone(),
+        )
+    });
+    same.chain(added).collect()
+}
+
+type ProjectionExprs = Vec<(Rc<dyn PhysicalExpr>, String)>;
+
+/// The operators of an `UNNEST` with lists of lists: the original's algorithm as a chain of one-level unnests.
+///
+/// The levels go from the deepest down to 1. At the level where an unnest starts, a projection appends a copy of
+/// its list column (the original column stays, repeated, for the unnests that start lower); at each level every
+/// started copy loses one level of lists, the longest list of the row giving its rows and the other columns
+/// repeated. A last projection puts each unnested copy in the place of its column, in the order of the plan, and
+/// the struct columns are then taken apart.
+pub fn plan_levels(spec: &UnnestSpec, input_schema: &SchemaRef, child: Node) -> Result<Node> {
+    let deepest = spec.lists.iter().map(|&(_, depth)| depth).max().unwrap_or(1);
+    let mut fields: Vec<FieldRef> = input_schema.fields().iter().cloned().collect();
+    let original = fields.len();
+    // Where the copy of each unnest is, once it started.
+    let mut copies: Vec<Option<usize>> = vec![None; spec.lists.len()];
+    let mut node = child;
+    for level in (1..=deepest).rev() {
+        let starting: Vec<(usize, String)> = spec
+            .lists
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, depth))| *depth == level)
+            .map(|(which, (column, _))| (*column, format!("__unnest_{which}")))
+            .collect();
+        if !starting.is_empty() {
+            let exprs = projection_of(&fields, &starting);
+            let projection = Projection::try_new(exprs, &Schema::new(fields.clone()))?;
+            for (which, (_, depth)) in spec.lists.iter().enumerate() {
+                if *depth == level {
+                    copies[which] = Some(fields.len());
+                    fields.push(Rc::clone(&fields[spec.lists[which].0]));
+                }
+            }
+            node = Node::new(Box::new(projection), vec![node]);
+        }
+        let lists: Vec<usize> = copies.iter().flatten().copied().collect();
+        for &at in &lists {
+            fields[at] = Rc::new(element_field(&fields[at])?);
+        }
+        let schema = Rc::new(Schema::new(fields.clone()));
+        let unnest = Unnest::new(lists, Vec::new(), spec.preserve_nulls, spec.expand_empty, schema);
+        node = Node::new(Box::new(unnest), vec![node]);
+    }
+    // Each column in its place: its unnested copies in the order of the plan, or itself.
+    let mut order = Vec::new();
+    for column in 0..original {
+        let unnested: Vec<usize> = spec
+            .lists
+            .iter()
+            .enumerate()
+            .filter(|(_, (list, _))| *list == column)
+            .filter_map(|(which, _)| copies[which])
+            .collect();
+        if unnested.is_empty() {
+            order.push(column);
+        } else {
+            order.extend(unnested);
+        }
+    }
+    let structs: Vec<usize> = order
+        .iter()
+        .enumerate()
+        .filter(|(_, column)| **column < original && spec.structs.contains(column))
+        .map(|(at, _)| at)
+        .collect();
+    let names: Vec<String> = if structs.is_empty() {
+        spec.schema.fields().iter().map(|field| field.name().clone()).collect()
+    } else {
+        order.iter().map(|&column| fields[column].name().clone()).collect()
+    };
+    let exprs = order
+        .iter()
+        .zip(names)
+        .map(|(&column, name)| {
+            (Rc::new(Column::new(fields[column].name(), column)) as Rc<dyn PhysicalExpr>, name)
+        })
+        .collect();
+    let projection = Projection::try_new(exprs, &Schema::new(fields))?;
+    node = Node::new(Box::new(projection), vec![node]);
+    if structs.is_empty() {
+        return Ok(node);
+    }
+    let unnest = Unnest::new(
+        Vec::new(),
+        structs,
+        spec.preserve_nulls,
+        spec.expand_empty,
+        Rc::clone(&spec.schema),
+    );
+    Ok(Node::new(Box::new(unnest), vec![node]))
 }
 
 impl Operator for Unnest {

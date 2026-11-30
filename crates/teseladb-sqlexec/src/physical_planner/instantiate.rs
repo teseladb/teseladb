@@ -19,7 +19,7 @@ use crate::source::BatchSource;
 use crate::subquery::ScalarSubqueries;
 use crate::topk::TopK;
 use crate::union::Union;
-use crate::unnest::Unnest;
+use crate::unnest::{Unnest, plan_levels};
 use crate::window::WindowOperator;
 
 /// The most rows a sort with a limit keeps in the heap of the top-k; past them it is the external sort with a limit,
@@ -132,9 +132,11 @@ impl PhysicalPlan {
             )?),
             OperatorSpec::Unnest(spec) => {
                 if spec.lists.iter().any(|&(_, depth)| depth != 1) {
-                    return Err(SqlError::NotImplemented(
-                        "UNNEST of more than one level of lists".into(),
-                    ));
+                    let child = children
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| SqlError::Internal("an UNNEST lacks its input".into()))?;
+                    return plan_levels(spec, &input(0)?.schema, child);
                 }
                 Box::new(Unnest::new(
                     spec.lists.iter().map(|&(column, _)| column).collect(),

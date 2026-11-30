@@ -41,6 +41,22 @@ fn a_partition_of_an_aggregation_is_given_by_stretches_within_the_budget() {
 }
 
 #[test]
+fn a_row_whose_list_is_longer_than_the_budget_is_unnested_over_several_steps() {
+    let catalogue = Catalogue::operators();
+    let sql = "SELECT k, unnest(l) FROM (SELECT 1 AS k, range(0, 3000) AS l) AS t";
+    let (expected, _) = catalogue.run_with(sql, None).expect("a run");
+    assert_eq!(text_rows(&expected).len(), 3000);
+    for units in [1u64, 7, 97] {
+        let (out, stats) = catalogue.run_with(sql, Some(units)).expect("a run");
+        assert_eq!(out, expected, "{units}: the batches do not depend on the budget");
+        assert_eq!(stats.over_budget, 0, "{units}: {stats:?}");
+        // The one row with the list of 3,000 values costs some 376 units where it is built (one row is always let
+        // through); its 3,000 output rows must not go out in one step.
+        assert!(stats.most_units <= units + 400, "{units}: {stats:?}");
+    }
+}
+
+#[test]
 fn an_outer_probe_row_resumed_across_steps_is_given_alone_only_without_a_match() {
     let catalogue = Catalogue::operators();
     let sql = "SELECT a._id, count(b._id) FROM events AS a LEFT JOIN events AS b ON a.country = b.country AND b.amount > a.amount * 10 WHERE a._id < 60 GROUP BY a._id";

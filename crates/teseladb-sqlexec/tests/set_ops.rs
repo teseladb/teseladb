@@ -78,6 +78,26 @@ fn grouping_sets_rollup_and_cube_give_one_row_per_group_of_each_set() {
 }
 
 #[test]
+fn unnest_of_unnest_takes_apart_lists_of_lists_level_by_level() {
+    let catalogue = Catalogue::operators();
+    assert_eq!(catalogue.rows("SELECT unnest(unnest([[1, 2], [3]]))"), vec!["1", "2", "3"]);
+    let sql = "SELECT k, unnest(unnest(l)) FROM (VALUES (1, [[1, 2], [3]]), (2, [[4], NULL, []])) AS t(k, l)";
+    assert_eq!(catalogue.rows(sql), vec!["1|1", "1|2", "1|3", "2|4"]);
+    let three = "SELECT unnest(unnest(unnest([[[1, 2], [3]], [[4]]])))";
+    assert_eq!(catalogue.rows(three), vec!["1", "2", "3", "4"]);
+    // The same column at two depths: the deeper one starts first and the shallower is repeated until its level.
+    let both =
+        "SELECT unnest(unnest(l)) AS a, unnest(l) AS b FROM (VALUES ([[1, 2], [3]])) AS t(l)";
+    assert_eq!(catalogue.rows(both), vec!["1|[1, 2]", "2|[3]", "3|[1, 2]", "NULL|[3]"]);
+    let (expected, _) = catalogue.run_with(sql, None).expect("a run");
+    for units in [1u64, 7] {
+        let (out, stats) = catalogue.run_with(sql, Some(units)).expect("a run");
+        assert_eq!(text_rows(&out), text_rows(&expected));
+        assert_eq!(stats.over_budget, 0, "{units}: {stats:?}");
+    }
+}
+
+#[test]
 fn unnest_gives_a_row_per_element_and_keeps_the_other_columns() {
     let catalogue = Catalogue::operators();
     assert_eq!(catalogue.rows("SELECT unnest([1, 2, 3])"), vec!["1", "2", "3"]);
