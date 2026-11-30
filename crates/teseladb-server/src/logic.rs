@@ -1429,9 +1429,27 @@ impl NodeLogic {
                 };
                 let _ = reply.send(a);
             }
-            CatalogReq::Dump => {
+            CatalogReq::Dump(at) => {
                 let a = match self.group0() {
                     Some(sm) if sm.bootstrapped() => {
+                        // A backup at a mark takes the catalog of that mark (007 FR-021).
+                        let at_mark = at.map(|at| {
+                            teseladb_meta::ddl_log::catalog_at(
+                                &sm.catalog,
+                                &sm.indexes,
+                                &sm.ddl,
+                                at,
+                            )
+                        });
+                        let (catalog, indexes) = match at_mark {
+                            None => ((*sm.catalog).clone(), sm.indexes.clone()),
+                            Some(Ok(both)) => both,
+                            Some(Err(_)) => {
+                                let refused = teseladb_meta::group0::Group0Error::InvalidOptions;
+                                let _ = reply.send(CatalogAnswer::Refused(refused));
+                                return;
+                            }
+                        };
                         let mut e = teseladb_types::Encoder::new();
                         // The tenants and the security state go with the catalog (007 FR-037).
                         let security = teseladb_meta::command::RestoredSecurity {
@@ -1442,11 +1460,10 @@ impl NodeLogic {
                             // The cluster parameters (decision of 30-11-2026).
                             parameters: teseladb_meta::command::restorable_parameters(&sm.settings),
                         };
-                        let (catalog, indexes) = (&sm.catalog, &sm.indexes);
                         teseladb_meta::command::encode_restore(
                             &mut e,
-                            catalog,
-                            indexes,
+                            &catalog,
+                            &indexes,
                             Some(&security),
                         );
                         CatalogAnswer::Dump(e.finish())

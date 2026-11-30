@@ -331,6 +331,118 @@ impl DdlLog {
     }
 }
 
+/// A catalog at a mark the log no longer reaches: it dropped changes up to `floor`, above the mark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BelowHistory {
+    /// The mark of the newest change the log dropped.
+    pub floor: Hlc,
+}
+
+/// The catalog and the index definitions as they were at mark `at` (007 FR-021, a backup at a
+/// mark): `catalog` and `indexes` of now with every change of `log` above `at` undone, newest
+/// first. A collection created after the mark is gone, with its indexes, schema, dictionary and
+/// archive; one dropped, renamed or modified after it is back as it was; an index that became
+/// ready after it is gone and one modified after it has its specification of before; the archive
+/// keeps the manifest entries applied at or below the mark. What the log does not record stays as
+/// it is now: an index dropped after the mark (its entries' identifier is gone, so its definition
+/// could not be given back), the views of a database dropped after it, and the SQL schemas and
+/// dictionaries of collections that exist at both marks.
+///
+/// # Errors
+///
+/// [`BelowHistory`] when the log dropped changes above `at`.
+pub fn catalog_at(
+    catalog: &Catalog,
+    indexes: &Indexes,
+    log: &DdlLog,
+    at: Hlc,
+) -> Result<(Catalog, Indexes), BelowHistory> {
+    if at < log.floor {
+        return Err(BelowHistory { floor: log.floor });
+    }
+    let mut c = catalog.clone();
+    let mut ix = indexes.clone();
+    for r in log.records.iter().rev().take_while(|r| r.mark > at) {
+        undo(&mut c, &mut ix, &r.change);
+    }
+    for s in c.archive.values_mut() {
+        s.entries.retain(|_, e| e.applied_at <= at);
+    }
+    // The databases: those added after the mark go unless a collection of the mark is in them,
+    // and every database with a collection is there (one dropped after the mark comes back).
+    let live: std::collections::BTreeSet<String> =
+        c.collections.keys().map(|n| n.db.clone()).collect();
+    let marks = c.db_marks.clone();
+    c.dbs.retain(|db, _| live.contains(db) || marks.get(db).is_none_or(|m| *m <= at));
+    for db in live {
+        c.dbs.entry(db).or_insert(0);
+    }
+    let dbs = c.dbs.clone();
+    c.db_marks.retain(|db, m| dbs.contains_key(db) && *m <= at);
+    Ok((c, ix))
+}
+
+/// The name of the index whose specification is `spec`.
+fn index_name(spec: &[u8]) -> Option<String> {
+    match teseladb_bson::RawDoc::from_bytes(spec).ok()?.get("name")? {
+        teseladb_bson::RawValue::String(s) => Some(s.to_owned()),
+        _ => None,
+    }
+}
+
+/// Undoes `change` on `c` and `ix` ([`catalog_at`]).
+fn undo(c: &mut Catalog, ix: &mut Indexes, change: &DdlChange) {
+    match change {
+        DdlChange::Create { ns, collection } => {
+            let id = collection.id;
+            if c.collections.get(ns).is_some_and(|e| e.id == id) {
+                c.collections.remove(ns);
+            }
+            c.fields.remove(&id);
+            c.sql_schemas.remove(&id);
+            c.archive.remove(&id);
+            c.archive_dropped.remove(&id);
+            ix.indexes.retain(|_, i| i.collection != id);
+            ix.search.retain(|(of, _), _| *of != id);
+        }
+        DdlChange::Drop { ns, collection } => {
+            c.collections.insert(ns.clone(), collection.clone());
+            c.dropped.remove(&collection.id);
+            if let Some(s) = c.archive_dropped.remove(&collection.id) {
+                c.archive.insert(collection.id, s);
+            }
+        }
+        DdlChange::Rename { from, to, collection, target } => {
+            c.collections.remove(to);
+            c.collections.insert(from.clone(), collection.clone());
+            if let Some(t) = target {
+                c.collections.insert(to.clone(), t.clone());
+                c.dropped.remove(&t.id);
+            }
+        }
+        DdlChange::Modify { ns, collection, .. } => {
+            c.collections.insert(ns.clone(), collection.clone());
+        }
+        DdlChange::DropDatabase { .. } | DdlChange::DropIndex { .. } => {}
+        DdlChange::CreateIndex { collection, spec, .. } => {
+            let name = index_name(spec);
+            ix.indexes.retain(|_, i| {
+                !(i.collection == collection.id && name.as_deref() == Some(i.name.as_str()))
+            });
+        }
+        DdlChange::ModifyIndex { collection, before, after, .. } => {
+            let name = index_name(after);
+            if let Some(i) = ix
+                .indexes
+                .values_mut()
+                .find(|i| i.collection == collection.id && name.as_deref() == Some(i.name.as_str()))
+            {
+                i.spec.clone_from(before);
+            }
+        }
+    }
+}
+
 /// The changes catalog command `c` makes, read before it applies (014 FR-014). A creation
 /// carries the collection it finds now (none yet): [`DdlLog::record_applied`] puts the new one.
 pub fn catalog_changes(cat: &Catalog, c: &CatalogCommand) -> Vec<DdlChange> {

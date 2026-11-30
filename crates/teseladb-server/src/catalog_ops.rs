@@ -77,7 +77,9 @@ pub enum CatalogReq {
     Config(String),
     /// The catalog and the index definitions of this node's copy, encoded as
     /// `RestoreCatalog` carries them, for a backup (007 FR-021).
-    Dump,
+    /// At a mark (`Some`), the catalog of that mark (007 FR-021), refused with `InvalidOptions`
+    /// when the history of the catalog's changes no longer reaches it.
+    Dump(Option<teseladb_hlc::Hlc>),
     /// The tenants of this node's copy (007 FR-025).
     Tenants,
     /// The catalog changes of this node's copy above a mark (014 FR-014).
