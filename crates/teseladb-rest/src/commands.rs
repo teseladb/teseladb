@@ -51,6 +51,10 @@ pub enum Shape {
         /// The route names one document by `_id`.
         missing: bool,
     },
+    /// The first batch of a statement of the SQL as `{columns, rows, cursor}` (025 FR-073).
+    Sql,
+    /// A next batch of a statement's cursor as `{rows, cursor}`.
+    SqlMore,
     /// An insert, with the `_id` of each document.
     Insert {
         /// The `_id`s, in order.
@@ -429,6 +433,10 @@ pub fn build(
             _ => return Err(CommandError::new(FAILED_TO_PARSE, "user must be a string")),
         },
         Op::RevokeApiKey => plain("admin", Document::new().with("revokeApiKey", p.id.as_str())),
+        Op::Sql => {
+            let (db, command) = crate::sql::command(body)?;
+            Built { db, command, shape: Shape::Sql, reads: true }
+        }
         Op::GetMore
         | Op::KillCursor
         | Op::OpenApi
