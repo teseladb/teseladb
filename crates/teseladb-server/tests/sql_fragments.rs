@@ -373,6 +373,45 @@ fn a_fragment_whose_range_dropped_the_statements_mark_ends_it_with_snapshot_too_
 }
 
 #[test]
+fn the_coordinator_takes_the_pieces_and_the_ends_of_a_fragment_only_from_the_node_that_runs_it() {
+    let mut coordination = Coordination::new(STATEMENT);
+    let leader = |_| None;
+    coordination.open(NodeId(2), frame(&spec(OutKind::Gather, 1), 0));
+    coordination.open_stage(NodeId(3), frame(&spec(OutKind::Gather, 1), 1));
+    // Before, any node could tell the pieces of fragment 0, which its next attempt reads, or end partition 1.
+    let forged = SqlFrame::Batch(SqlBatch {
+        statement: STATEMENT,
+        exchange: EXCHANGE,
+        sender: 0,
+        partition: 0,
+        attempt: 1,
+        piece: 0,
+        seq: 0,
+        last_of_piece: false,
+        last_of_sender: false,
+        body: SqlBatchBody::Pieces(vec![(0, teseladb_io::peer::KeySpan::default())]),
+    });
+    coordination.on_frame(NodeId(9), &forged, &leader);
+    let full = SqlEndReason::Error { code: 146, message: "forged".into() };
+    coordination.on_frame(NodeId(9), &ended(1, full), &leader);
+    coordination.on_frame(NodeId(9), &ended(1, SqlEndReason::Done), &leader);
+    assert_eq!(coordination.verdict(), Verdict::Running);
+    // The retry carries no forged piece: it cuts its range again.
+    let retry = coordination.leader_moved(0, NodeId(4));
+    let reopened = retry
+        .iter()
+        .find_map(|(_, frame)| match frame {
+            SqlFrame::Fragment(f) => Some(f.clone()),
+            _ => None,
+        })
+        .expect("a retry");
+    assert!(reopened.pieces.is_empty(), "{:?}", reopened.pieces);
+    coordination.on_frame(NodeId(4), &ended(0, SqlEndReason::Done), &leader);
+    coordination.on_frame(NodeId(3), &ended(1, SqlEndReason::Done), &leader);
+    assert_eq!(coordination.verdict(), Verdict::Done);
+}
+
+#[test]
 fn the_partitions_of_a_keyed_stage_count_until_they_end_and_an_error_of_one_ends_the_statement() {
     // T225: a partition is not retried; the statement is done once its leaves and its partitions ended.
     let mut coordination = Coordination::new(STATEMENT);

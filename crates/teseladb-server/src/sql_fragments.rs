@@ -853,7 +853,9 @@ impl Coordination {
                 body: SqlBatchBody::Pieces(pieces),
                 ..
             }) => {
+                // Only the node that runs the attempt tells its pieces: the next attempt reads them as they are.
                 if let Some(leaf) = self.leaves.get_mut(sender)
+                    && leaf.node == from
                     && leaf.frame.attempt == *attempt
                     && leaf.frame.pieces.is_empty()
                 {
@@ -862,8 +864,11 @@ impl Coordination {
                 Vec::new()
             }
             SqlFrame::End { fragment: Some(fragment), reason, .. } => {
-                if self.stages.contains_key(fragment) {
-                    self.stage_ended(*fragment, reason);
+                if let Some(&(node, _)) = self.stages.get(fragment) {
+                    // The end of a partition counts only from the node that runs it, as a leaf's does.
+                    if node == from {
+                        self.stage_ended(*fragment, reason);
+                    }
                     return Vec::new();
                 }
                 let Some(leaf) = self.leaves.get_mut(fragment) else {
