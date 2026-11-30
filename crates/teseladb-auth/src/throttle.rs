@@ -41,7 +41,19 @@ pub fn user_key(user: &str, db: &str) -> String {
 /// the port, so that every connection of a client counts together.
 #[must_use]
 pub fn address_of(peer: &str) -> String {
-    peer.parse::<std::net::SocketAddr>().map_or_else(|_| peer.to_owned(), |a| a.ip().to_string())
+    // Read as text: a logic crate does not use the network's types (scripts/check-deps.sh).
+    let is_port = |port: &str| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
+    let host = match peer.strip_prefix('[') {
+        Some(rest) => rest
+            .split_once("]:")
+            .filter(|&(ip, port)| !ip.is_empty() && is_port(port))
+            .map(|(ip, _)| ip),
+        None => peer
+            .rsplit_once(':')
+            .filter(|&(ip, port)| !ip.is_empty() && !ip.contains(':') && is_port(port))
+            .map(|(ip, _)| ip),
+    };
+    host.unwrap_or(peer).to_owned()
 }
 
 fn address_slot(address: &str) -> String {

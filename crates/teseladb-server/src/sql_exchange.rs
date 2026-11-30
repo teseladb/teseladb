@@ -583,6 +583,8 @@ pub fn forget(statement: u128) {
 /// on its endpoints, since an end that came while it was being opened reached none of them.
 pub fn has_ended(statement: u128) -> bool {
     router().has_ended(statement)
+}
+
 /// Frames one mailbox may hold before its reader takes them.
 pub const MAX_MAILBOX_FRAMES: usize = 65_536;
 

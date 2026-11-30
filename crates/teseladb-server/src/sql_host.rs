@@ -276,7 +276,12 @@ fn unstarted() -> SqlError {
 
 /// Runs the fragment `frame` that `coordinator` opened, to its end, or until this node loses its link to the
 /// coordinator, which had been lost `seen` times when the frame came.
-fn run(handle: NodeHandle, (coordinator, seen): (NodeId, u64), frame: SqlFragment, node: FragmentNode) {
+fn run(
+    handle: NodeHandle,
+    (coordinator, seen): (NodeId, u64),
+    frame: SqlFragment,
+    node: FragmentNode,
+) {
     let me = handle.node;
     let (statement, fragment) = (frame.statement, frame.fragment);
     let Ok(mut inbox) = Inbox::open() else { return };

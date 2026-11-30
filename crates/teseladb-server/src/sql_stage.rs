@@ -194,7 +194,12 @@ impl Partition<'_> {
 /// link to the coordinator, which had been lost `seen` times when the frame came. Its operators spill to the node's
 /// temporary store through this shard's disk executor (FR-035; none: to memory), with the node's parameters and
 /// limits of memory as `node` has them (FR-034, FR-038).
-pub fn run(me: NodeId, (coordinator, seen): (NodeId, u64), frame: SqlFragment, node: &FragmentNode) {
+pub fn run(
+    me: NodeId,
+    (coordinator, seen): (NodeId, u64),
+    frame: SqlFragment,
+    node: &FragmentNode,
+) {
     let (statement, fragment) = (frame.statement, frame.fragment);
     STAGES.fetch_add(1, Ordering::Relaxed);
     if let Some(core) = wait::this_shard().filter(|&core| core < 64) {
