@@ -174,9 +174,10 @@ fn refused(status: u16, message: String) -> HttpResponse {
     json(Err(AdminError { status, message }))
 }
 
-/// The answer of the port to `req` from `caller`: `/healthz` for anyone; `/metrics` for a user
-/// with the privileges of `clusterMonitor`, every other route with those of `clusterAdmin`
-/// (013 FR-017), and anything for a node of the cluster or on a node without TLS.
+/// The answer of the port to `req` from `caller`: `/healthz` for anyone; for a user, the
+/// privileges of the roles [`roles_for`] names (013 FR-017: `clusterMonitor` for `/metrics`,
+/// `clusterAdmin` for the other routes, with `backup` or `restore` for theirs), and anything for
+/// a node of the cluster or on a node without TLS.
 pub fn answer(req: &HttpRequest, caller: &Caller, b: &dyn AdminBackend) -> HttpResponse {
     if req.path == HEALTHZ {
         return route(req, b);
@@ -337,6 +338,20 @@ fn node_state(
         Some(NodeState::Removed) => "removed",
         Some(NodeState::Active) | None => "active",
     }
+}
+
+/// Node `n` as `GET /admin/nodes` lists it: `{_id, voter, learner, nonVoting, state}`, with
+/// `nonVoting` true for a node Group 0 holds as non-voting (025 FR-080), a learner that never
+/// becomes a voter, unlike one that is still joining.
+fn node_entry(v: &crate::logic::Group0View, n: NodeId) -> Value {
+    Value::Document(
+        Document::new()
+            .with("_id", node_value(n))
+            .with("voter", v.voters.contains(&n))
+            .with("learner", v.learners.contains(&n))
+            .with("nonVoting", v.non_voting.contains(&n))
+            .with("state", node_state(&v.node_states, n)),
+    )
 }
 
 /// `POST /admin/nodes/<id>/drain` and `/remove`.
@@ -1358,19 +1373,7 @@ impl AdminBackend for NodeAdmin {
         let v = self
             .ask(0, NodeMsg::View)
             .ok_or_else(|| AdminError::unavailable("Group 0 did not answer"))?;
-        let nodes: Vec<Value> = v
-            .nodes
-            .iter()
-            .map(|n| {
-                Value::Document(
-                    Document::new()
-                        .with("_id", node_value(*n))
-                        .with("voter", v.voters.contains(n))
-                        .with("learner", v.learners.contains(n))
-                        .with("state", node_state(&v.node_states, *n)),
-                )
-            })
-            .collect();
+        let nodes: Vec<Value> = v.nodes.iter().map(|n| node_entry(&v, *n)).collect();
         Ok(Document::new()
             .with("nodes", Value::Array(nodes))
             .with("group0Leader", node_value(v.leader))
@@ -1603,6 +1606,8 @@ pub fn rename_warning(before: &Document, after: &Document) -> Option<String> {
 /// What `teseladb admin` asks for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AdminAction {
+    /// `help` (or `--help`, `-h`): the usage, on standard output, with exit code 0.
+    Help,
     /// `nodes`.
     Nodes,
     /// `metrics`: the node's metrics in Prometheus' text format (the battery scans them for
@@ -1763,6 +1768,11 @@ pub fn parse(args: &[String]) -> Result<AdminOpts, String> {
             words.push(a.as_str());
             continue;
         };
+        // `--help` is `help`, which `teseladb --help` points to.
+        if name == "help" {
+            words.push("help");
+            continue;
+        }
         // `--clear` of `tenant access` takes no value.
         if name == "clear" {
             opts.push((name.to_owned(), String::new()));
@@ -1810,6 +1820,7 @@ pub fn parse(args: &[String]) -> Result<AdminOpts, String> {
     };
     let range_id = |s: &str| s.parse::<u64>().map_err(|_| format!("not a range: {s}"));
     let action = match words.as_slice() {
+        ["help" | "-h", ..] => AdminAction::Help,
         ["nodes"] => allow(&[]).map(|()| AdminAction::Nodes)?,
         ["metrics"] => allow(&[]).map(|()| AdminAction::Metrics)?,
         ["ranges"] => allow(&["collection"])
@@ -1848,7 +1859,12 @@ pub fn parse(args: &[String]) -> Result<AdminOpts, String> {
         ["backup"] => {
             allow(&["at", "out"])?;
             let out = opt("out").ok_or("backup needs --out <dir>")?;
-            AdminAction::Backup { at: opt("at"), out }
+            // A mark that does not read is a usage error, before anything is asked of the node.
+            let at = opt("at");
+            if let Some(mark) = at.as_deref().filter(|m| *m != "now") {
+                crate::backup::parse_mark(mark)?;
+            }
+            AdminAction::Backup { at, out }
         }
         ["restore"] => {
             allow(&["from", "security-parameters"])?;
@@ -1952,6 +1968,10 @@ usage: teseladb admin [--node <ip:port>] [--format text|json] [--dbpath <dir>]
 /// Runs `teseladb admin` against the node's port; the exit code: 0 correct, 1 error.
 pub fn run(o: &AdminOpts, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let (method, target, body) = match &o.action {
+        AdminAction::Help => {
+            let _ = out.write_all(text(&o.action, None, b"").as_bytes());
+            return 0;
+        }
         AdminAction::Nodes => (Method::Get, NODES.to_owned(), String::new()),
         AdminAction::Metrics => (Method::Get, METRICS.to_owned(), String::new()),
         AdminAction::Ranges { collection: None } => (Method::Get, RANGES.to_owned(), String::new()),
@@ -2067,6 +2087,9 @@ fn text(action: &AdminAction, doc: Option<&Document>, raw: &[u8]) -> String {
     let show = |v: Option<&Value>| v.map_or_else(String::new, teseladb_wire::commands::display);
     let mut out = String::new();
     match action {
+        AdminAction::Help => {
+            let _ = writeln!(out, "{}", *ADMIN_USAGE);
+        }
         AdminAction::Nodes => {
             let leader = show(doc.and_then(|d| d.get("group0Leader")));
             for n in list("nodes") {
@@ -2079,12 +2102,13 @@ fn text(action: &AdminAction, doc: Option<&Document>, raw: &[u8]) -> String {
                 } else {
                     "-"
                 };
+                let voting = if yes("nonVoting") { "\tnon-voting" } else { "" };
                 let lead = if id == leader { "\tGroup 0 leader" } else { "" };
                 let state = match n.get("state") {
                     Some(Value::String(s)) if s != "active" => format!("\t{s}"),
                     _ => String::new(),
                 };
-                let _ = writeln!(out, "{id}\t{role}{lead}{state}");
+                let _ = writeln!(out, "{id}\t{role}{voting}{lead}{state}");
             }
         }
         AdminAction::Ranges { .. } => {
@@ -2868,6 +2892,60 @@ mod tests {
         assert_eq!(text(&AdminAction::Merge { range: 3 }, None, b"{\"ok\": 1}"), "{\"ok\": 1}\n");
         let relocate = AdminAction::Relocate { range: 3, core: 1 };
         assert_eq!(text(&relocate, None, b"{\"ok\": 1}"), "{\"ok\": 1}\n");
+    }
+
+    #[test]
+    fn the_nodes_route_and_its_text_tell_a_non_voting_node_from_a_joining_learner() {
+        let v = crate::logic::Group0View {
+            voters: vec![NodeId(1)],
+            learners: vec![NodeId(2), NodeId(3)],
+            nodes: vec![NodeId(1), NodeId(2), NodeId(3)],
+            non_voting: vec![NodeId(3)],
+            ..Default::default()
+        };
+        let entries: Vec<Value> = v.nodes.iter().map(|n| node_entry(&v, *n)).collect();
+        let Value::Document(third) = &entries[2] else { panic!("{entries:?}") };
+        assert_eq!(third.get("nonVoting"), Some(&Value::Boolean(true)));
+        assert_eq!(third.get("learner"), Some(&Value::Boolean(true)));
+        assert_eq!(third.get("state"), Some(&Value::from("active")));
+        let Value::Document(second) = &entries[1] else { panic!("{entries:?}") };
+        assert_eq!(second.get("nonVoting"), Some(&Value::Boolean(false)));
+        let answer = Document::new()
+            .with("group0Leader", node_value(NodeId(1)))
+            .with("nodes", Value::Array(entries));
+        assert_eq!(
+            text(&AdminAction::Nodes, Some(&answer), b""),
+            "1\tvoter\tGroup 0 leader\n2\tlearner\n3\tlearner\tnon-voting\n"
+        );
+    }
+
+    #[test]
+    fn help_prints_the_usage_and_a_mark_that_does_not_read_is_a_usage_error() {
+        let words = |w: &[&str]| parse(&w.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+        let all: [&[&str]; 4] = [&["help"], &["--help"], &["-h"], &["--node", "h:1", "help"]];
+        for asked in all {
+            assert_eq!(words(asked).map(|o| o.action), Ok(AdminAction::Help), "{asked:?}");
+        }
+        let o = words(&["help"]).unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(run(&o, &mut out, &mut err), 0);
+        assert_eq!(String::from_utf8(out).unwrap(), format!("{}\n", *ADMIN_USAGE));
+        assert!(err.is_empty());
+        // An unknown subcommand is still the usage as an error (exit code 2 in `crate::run`).
+        assert_eq!(words(&["nothing"]).map(|o| o.action), Err((*ADMIN_USAGE).to_owned()));
+        // `backup --at`: a mark, `now`, or nothing; anything else before the node is asked.
+        let backup = |at: &str| words(&["backup", "--at", at, "--out", "d"]).map(|o| o.action);
+        assert_eq!(
+            backup("12.3"),
+            Ok(AdminAction::Backup { at: Some("12.3".into()), out: "d".into() })
+        );
+        assert_eq!(
+            backup("now"),
+            Ok(AdminAction::Backup { at: Some("now".into()), out: "d".into() })
+        );
+        let bad = backup("yesterday").unwrap_err();
+        assert!(bad.starts_with("not a mark: yesterday"), "{bad}");
+        assert!(words(&["backup", "--at", "1.2"]).unwrap_err().contains("--out"));
     }
 
     #[test]

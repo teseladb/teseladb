@@ -127,6 +127,12 @@ fn version_help_and_the_development_cluster() {
     assert_eq!(run_args(&["--version"]), (0, version_text(), String::new()));
     assert_eq!(version_text(), format!("teseladb {}\n", teseladb_server::VERSION));
     assert_eq!(run_args(&["--help"]), (0, (*USAGE).to_owned(), String::new()));
+    // The usage points to `teseladb admin help`, which prints the admin usage and ends with 0.
+    assert!(USAGE.contains("(teseladb admin help)"));
+    let admin_usage = format!("{}\n", *teseladb_server::admin::ADMIN_USAGE);
+    assert_eq!(run_args(&["admin", "help"]), (0, admin_usage, String::new()));
+    let (code, _, err) = run_args(&["admin", "nothing"]);
+    assert_eq!((code, err.trim()), (2, teseladb_server::admin::ADMIN_USAGE.trim()));
     // On ports the system chooses: a node of this machine may already hold the default ones. The
     // development cluster's nodes are processes of the binary (D4), so it runs as one: it prints
     // a ready line per node and ends with 0 on `SIGTERM`.

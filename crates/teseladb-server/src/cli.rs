@@ -1354,7 +1354,7 @@ usage:
                  [--bind_ip <addr>] [--port <n>] [--http-bind <addr>,...] [--http-port <n>]
                  [--sql-bind <addr>,...] [--sql-port <n>] [--flight-port <n>]
                  [--peer-listen <ip:port>] [--advertise <ip|host>] [--admin-listen <ip:port>]
-                 [--join <ip:port>,...]
+                 [--join <ip:port>,...] [--tags <key=value>,...] [--non-voting]
                  [--enroll-token <token>] [--bootstrap-dir <dir>]
                  [--tlsMode <mode>] [--tlsCertificateKeyFile <file>] [--tlsCAFile <file>]
                  [--tlsPublicCertificateKeyFile <file>]
