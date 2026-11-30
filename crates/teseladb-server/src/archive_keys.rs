@@ -291,7 +291,8 @@ mod tests {
             shared: Some(&pki),
         };
         let mut keys = ArchiveKeys::default();
-        apply(&mut keys, &new_key(&keys, &holder(0), &[42; 32]).unwrap());
+        let first = new_key(&keys, &holder(0), &[42; 32]).unwrap();
+        apply(&mut keys, &first);
 
         let (rings1, record) = take(&keys, &holder(0));
         assert!(record.is_empty(), "node 1 has its own wrapping");
@@ -318,7 +319,8 @@ mod tests {
         assert_eq!(open(&rings, "c/1/a.parquet", &object), b"rows");
 
         // A rotation: key 2 seals new objects; key 1's object still opens on every node.
-        apply(&mut keys, &new_key(&keys, &holder(1), &[43; 32]).unwrap());
+        let second = new_key(&keys, &holder(1), &[43; 32]).unwrap();
+        apply(&mut keys, &second);
         let (rings, _) = take(&keys, &holder(0));
         let (id, ring) = rings.current.clone().unwrap();
         assert_eq!(id, 2);

@@ -550,9 +550,9 @@ fn answer(ctx: &Ctx, request: &Request) -> Answered {
     // An address past its failed attempts is refused before its credential is verified (FR-076).
     let address = ctx.caller.peer.ip().to_string();
     let now = crate::clock::wall_ms();
-    let refused = ctx.node.auth
+    let throttled = ctx.node.auth
         && super::listener::with_failed_logins(&exec, |f| f.refuses(Some(&address), None, now));
-    if refused {
+    if throttled {
         return Answered::Failed(Status::new(
             Code::Unauthenticated,
             "too many failed attempts from this address: try again later",

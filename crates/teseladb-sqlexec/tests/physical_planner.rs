@@ -619,9 +619,9 @@ fn a_grouped_max_ordered_and_limited_keeps_only_its_first_groups_as_the_original
         *min = (*min).min(time);
     }
     let mut by_max: Vec<(i64, i64)> = latest.into_iter().collect();
-    by_max.sort_by(|a, b| b.1.cmp(&a.1));
+    by_max.sort_by_key(|row| std::cmp::Reverse(row.1));
     let mut by_min: Vec<(i64, i64)> = earliest.into_iter().collect();
-    by_min.sort_by(|a, b| a.1.cmp(&b.1));
+    by_min.sort_by_key(|row| row.1);
     let first = |rows: &[(i64, i64)], k: usize| -> Vec<String> {
         rows.iter().take(k).map(|(user, time)| format!("{user}|{time}")).collect()
     };
