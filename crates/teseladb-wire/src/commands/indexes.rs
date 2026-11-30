@@ -510,6 +510,7 @@ fn create<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Command
     // shard never creates it (measured on 9.0.4: `createdCollectionAutomatically: false`).
     let created = false;
     let coll = ensure_collection(ctx, &ns)?;
+    super::coll_mod_kinds::check_released_indexes(ctx.backend, &coll, &specs)?;
     index_build::check_quorum(ctx.backend, &coll, quorum.asked)?;
     for (spec, version) in specs.iter().zip(&versions) {
         let key = match spec.get(KEY) {

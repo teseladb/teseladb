@@ -17,6 +17,7 @@ mod keyed;
 mod md5;
 mod sha1;
 mod sha256;
+mod xxhash64;
 
 pub use adler32::{Adler32, adler32};
 pub use crc32::{Crc32, crc32, crc32_append};
@@ -25,6 +26,7 @@ pub use keyed::{Keyed, KeyedHasher};
 pub use md5::md5;
 pub use sha1::{Sha1, sha1};
 pub use sha256::{Sha256, sha256};
+pub use xxhash64::{Xxh64, xxh64, xxh64_with_seed};
 
 /// Portable implementations, exposed to compare against the accelerated ones in tests and benchmarks.
 pub mod portable {

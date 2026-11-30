@@ -144,7 +144,12 @@ fn check_downgrade<B: Backend + ?Sized>(
             continue;
         }
         let is = |k: &str, v: &str| options.get(k) == Some(&Value::from(v));
-        let found = if error_and_log && is("validationAction", "errorAndLog") {
+        // The archive's records need Group 0's newest format (025 FR-056): leaving the latest
+        // version waits until no collection has an archive rule or manifest.
+        let archived = constraint && backend.archive_state(c.id).is_some();
+        let found = if archived {
+            Some(("an archive rule", "an archive rule"))
+        } else if error_and_log && is("validationAction", "errorAndLog") {
             Some(("'errorAndLog' validation action", "'errorAndLog' enabled"))
         } else if constraint && is("validationLevel", "constraint") {
             Some(("'constraint' validation level", "'constraint' enabled"))

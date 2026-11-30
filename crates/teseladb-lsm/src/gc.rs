@@ -91,8 +91,13 @@ impl GcTable {
         &self.released
     }
 
+    /// Whether `key` is in the span of a released window.
+    pub(crate) fn covers(&self, key: &[u8]) -> bool {
+        self.released.iter().any(|d| d.start.as_slice() <= key && key < d.end.as_slice())
+    }
+
     /// Whether `value`, the stored value of a version of `key`, is a document a released window
-    /// covers. A value in a value file is not read here and stays.
+    /// covers. The compaction reads a value in a value file first when it may be one.
     pub(crate) fn drops(&self, key: &[u8], value: &[u8]) -> bool {
         if self.released.is_empty() || value.first() != Some(&crate::DOCUMENT_VALUE) {
             return false;

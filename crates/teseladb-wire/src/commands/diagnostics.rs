@@ -1131,14 +1131,19 @@ pub fn coll_stats<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document,
     for (name, p) in parts {
         per_shard.push(name, shards::shard_doc(&full(&ns), &p, &shown, nindexes, scale));
     }
-    Ok(d.with("indexSizes", index_sizes)
+    let mut d = d
+        .with("indexSizes", index_sizes)
         .with("avgObjSize", avg_value)
         .with("maxSize", Value::Int64(max_size))
         .with("nindexes", nindexes)
         .with("scaleFactor", number(scale))
         .with("nchunks", i32::try_from(nchunks).unwrap_or(i32::MAX))
-        .with("shards", per_shard)
-        .with("ok", 1.0))
+        .with("shards", per_shard);
+    // The cold tier of the collection, if it has one (025 FR-060).
+    if let Some(a) = super::coll_mod_kinds::archive_doc(ctx.backend, c.id) {
+        d.push(super::coll_mod_kinds::ARCHIVE, a);
+    }
+    Ok(d.with("ok", 1.0))
 }
 
 /// What each shard holds of collection `c` for `collStats`: a node per name. With one node, or

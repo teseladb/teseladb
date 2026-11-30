@@ -273,6 +273,10 @@ pub struct Mem {
     pub tenants: Vec<(u32, String)>,
     /// The tenants suspended (007 FR-034).
     pub suspended: Vec<u32>,
+    /// Every node of the cluster has `--archive-url` (025 FR-060).
+    pub archive_ready: bool,
+    /// The tenants whose `archiveEnabled` switch is on (025 FR-079).
+    pub archive_tenants: Vec<u32>,
     /// The access list of every tenant (007 FR-035).
     pub sources: Vec<String>,
     /// The catalog changes, at the node's clock (014 FR-014).
@@ -812,9 +816,20 @@ impl Backend for Mem {
             teseladb_meta::tenants::TenantState {
                 suspended: self.suspended.contains(&tenant),
                 allowed_sources: self.sources.clone(),
-                ..Default::default()
+                limits: teseladb_meta::tenants::TenantLimits {
+                    archive_enabled: self.archive_tenants.contains(&tenant),
+                    ..Default::default()
+                },
             }
         })
+    }
+
+    fn archive_state(&mut self, collection: u32) -> Option<teseladb_meta::archive::ArchiveState> {
+        self.catalog.archive_of(collection).cloned()
+    }
+
+    fn archive_ready(&mut self) -> bool {
+        self.archive_ready
     }
 
     fn gate_everywhere(

@@ -60,7 +60,48 @@ fn rule(field: &str, release: bool) -> ArchiveRule {
 }
 
 fn set_rule(collection: u32, rule: Option<ArchiveRule>) -> CatalogCommand {
-    CatalogCommand::SetArchiveRule { collection, rule }
+    CatalogCommand::SetArchiveRule { collection, rule, purge: false }
+}
+
+#[test]
+fn the_archive_is_ready_once_every_node_records_its_url() {
+    use teseladb_meta::node_versions::{ARCHIVE, all_archive};
+    let mut sm = cluster();
+    let node = *sm.nodes.keys().next().expect("a node");
+    assert!(!all_archive(&sm), "a node that recorded nothing has no archive");
+    let record = |sm: &mut Group0Sm, index, archive: bool| {
+        let value = Document::new()
+            .with(FORMAT, i64::from(SNAPSHOT_VERSION))
+            .with(ARCHIVE, archive)
+            .to_bytes()
+            .unwrap();
+        let cmd = Group0Command::SetSetting { key: node_key(node), value };
+        assert_eq!(sm.apply_command(index, &cmd), Group0Result::Ok);
+    };
+    record(&mut sm, 2, false);
+    assert!(!all_archive(&sm));
+    record(&mut sm, 3, true);
+    assert!(all_archive(&sm));
+    assert!(!all_archive(&Group0Sm::default()), "no node, no archive");
+}
+
+#[test]
+fn purge_sends_copies_to_deletion_and_refuses_released_entries() {
+    let mut sm = cluster();
+    let id = create(&mut sm, 2, &ns("db", "events"));
+    apply(&mut sm, 3, set_rule(id, Some(rule("t", false))));
+    apply(&mut sm, 4, add(id, entry("o1", 5)));
+    let purge = CatalogCommand::SetArchiveRule { collection: id, rule: None, purge: true };
+    assert_eq!(apply(&mut sm, 5, purge.clone()), Group0Result::Ok);
+    assert!(sm.catalog.archive_of(id).is_none());
+    assert_eq!(sm.catalog.archive_dropped.get(&id).map(|s| s.files()), Some(1));
+    // The collection lives on: a new rule starts a new manifest, with new identifiers.
+    apply(&mut sm, 6, set_rule(id, Some(rule("other", true))));
+    apply(&mut sm, 7, add(id, ManifestEntry { released: true, ..entry("o2", 5) }));
+    let refused = Group0Result::Err(Group0Error::InvalidOptions);
+    let purge = CatalogCommand::SetArchiveRule { collection: id, rule: None, purge: true };
+    assert_eq!(apply(&mut sm, 8, purge), refused);
+    assert_eq!(sm.catalog.archive_of(id).map(|s| s.files()), Some(1));
 }
 
 fn entry(object: &str, bytes: u64) -> ManifestEntry {

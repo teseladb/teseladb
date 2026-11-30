@@ -15,11 +15,10 @@ mod fse;
 mod huffman;
 mod sequences;
 mod train;
-mod xxhash;
 
 pub use encode::{compress, compress_with_dict};
 pub use frame::{decompress, decompress_with_dict};
 pub use train::train_dict;
 
 /// XXH64 with seed 0, which `$hash` of 010 also gives.
-pub use xxhash::xxh64;
+pub use teseladb_hash::xxh64;

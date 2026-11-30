@@ -55,6 +55,8 @@ pub mod field {
     pub const HTTP_ENABLED: &str = "httpEnabled";
     /// The MCP switch.
     pub const MCP_ENABLED: &str = "mcpEnabled";
+    /// The switch that lets the tenant's users set archive rules (025 FR-079).
+    pub const ARCHIVE_ENABLED: &str = "archiveEnabled";
     /// The service user, `{user, db}`; `null` takes it away.
     pub const SERVICE_USER: &str = "serviceUser";
     /// The access list.
@@ -115,6 +117,7 @@ pub fn limits_doc(l: &TenantLimits) -> Document {
         .with(field::SQL_ENABLED, l.sql_enabled)
         .with(field::HTTP_ENABLED, l.http_enabled)
         .with(field::MCP_ENABLED, l.mcp_enabled)
+        .with(field::ARCHIVE_ENABLED, l.archive_enabled)
         .with(field::SERVICE_USER, service)
 }
 
@@ -187,6 +190,7 @@ pub fn merge(current: &TenantLimits, body: &Document) -> Result<TenantLimits, Ad
             field::SQL_ENABLED => l.sql_enabled = switch(k, v)?,
             field::HTTP_ENABLED => l.http_enabled = switch(k, v)?,
             field::MCP_ENABLED => l.mcp_enabled = switch(k, v)?,
+            field::ARCHIVE_ENABLED => l.archive_enabled = switch(k, v)?,
             field::SERVICE_USER => l.service_user = service_user(v)?,
             other => return Err(AdminError::bad(format!("unknown limit {other}"))),
         }
@@ -335,6 +339,11 @@ mod tests {
             merge(&l, &Document::new().with(field::SQL_ENABLED, 0)).map_err(|e| e.status),
             Err(400)
         );
+        // The archive switch is off until support turns it on (025 FR-079).
+        assert!(!l.archive_enabled);
+        let on = merge(&l, &Document::new().with(field::ARCHIVE_ENABLED, true)).unwrap();
+        assert!(on.archive_enabled);
+        assert_eq!(merge(&TenantLimits::default(), &limits_doc(&on)).unwrap(), on);
         for bad in [
             Document::new().with(field::MAX_CONNECTIONS, -1),
             Document::new().with(field::MAX_CONNECTIONS, 1_i64 << 40),

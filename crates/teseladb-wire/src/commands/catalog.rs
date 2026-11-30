@@ -679,6 +679,7 @@ pub fn coll_mod<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, C
     let dry_run =
         super::index_mod::dry_run(changes.remove(DRY_RUN).as_ref(), index_change.is_some())?;
     let capped = super::coll_mod_kinds::capped_limits(&mut changes)?;
+    let archive = changes.remove(super::coll_mod_kinds::ARCHIVE);
     for (k, _) in changes.iter() {
         if !MODIFIABLE.contains(&k) {
             return Err(CommandError::new(
@@ -695,6 +696,14 @@ pub fn coll_mod<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, C
         let msg = format!("namespace does not exist: {}", full(&ns));
         return Err(missing_namespace(ctx.backend, &ns, msg)?);
     };
+    // The archive rule is a record of its own (025 FR-060), not one of the options.
+    if let Some(asked) = archive {
+        let others = !changes.is_empty() || index_change.is_some() || capped.is_some();
+        let cmd = super::coll_mod_kinds::archive_rule(ctx.backend, &c, &asked, others)?;
+        super::write_block::ddl(ctx.backend, &ns.db)?;
+        ctx.backend.catalog_write(cmd)?;
+        return Ok(Document::new().with("ok", 1.0));
+    }
     let special =
         super::coll_mod_kinds::definition(ctx.backend, &ns, &c, &changes, index_change.is_some())?;
     if let Some(options) = special {
@@ -1002,7 +1011,11 @@ pub fn list_collections<B: Backend + ?Sized>(
         let kind = kinds::kind_of(&c)?;
         let mut d = Document::new().with("name", ns.coll.as_str()).with("type", kind.type_name());
         if !name_only {
-            d.push("options", options_of(&c)?);
+            let mut options = options_of(&c)?;
+            if let Some(a) = super::coll_mod_kinds::archive_doc(ctx.backend, c.id) {
+                options.push(super::coll_mod_kinds::ARCHIVE, a);
+            }
+            d.push("options", options);
             let uuid = Value::Binary { subtype: 4, bytes: c.uuid.to_vec() };
             // A view has no UUID, and only normal and capped collections an `_id` index
             // (measured on the reference router 9.0.4).
