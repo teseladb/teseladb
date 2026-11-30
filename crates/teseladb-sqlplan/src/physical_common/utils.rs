@@ -258,7 +258,11 @@ fn scatter_bytes<T: ByteArrayType>(
     let nulls = scatter_null_mask(truthy.nulls(), mask, output_len, selectivity);
 
     let offsets_buffer: Buffer = dst_offsets.into();
-    // SAFETY: offsets and data buffers are constructed consistently for `output_len`
+    // SAFETY: there are `output_len + 1` offsets, from zero and never decreasing, and the last is the length of
+    // `dst_data`: each selected value adds its own length and an unselected place adds none. `dst_data` is the run
+    // of `truthy`'s bytes from its first value to the last one taken, so each value keeps its own bytes and a text
+    // stays UTF-8 between offsets that were character boundaries already. The mask has `output_len` bits, the
+    // length of `mask`, which `output_len` is.
     let data = unsafe {
         ArrayDataBuilder::new(truthy.data_type().clone())
             .len(output_len)
@@ -279,7 +283,9 @@ fn scatter_byte_view<T: ByteViewType>(
     let new_views = scatter_native(truthy.views(), mask, output_len, selectivity);
     let nulls = scatter_null_mask(truthy.nulls(), mask, output_len, selectivity);
 
-    // SAFETY: views and data buffers are copied from a valid source array
+    // SAFETY: each selected view is one of `truthy`'s, which names a run inside the same data buffers, handed on
+    // whole; an unselected place has the zero view, an empty value held inline. A view is copied as it is, so a
+    // text stays UTF-8. There are `output_len` views and the mask has as many bits.
     unsafe {
         GenericByteViewArray::new_unchecked(new_views, Rc::clone(truthy.data_buffers()), nulls)
     }
