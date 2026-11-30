@@ -86,6 +86,14 @@ pub(crate) struct Portal {
     pub(crate) state: PortalState,
 }
 
+/// The most prepared statements a connection keeps: a client that never closes them is refused more instead of
+/// growing the node's memory.
+pub const MAX_STATEMENTS: usize = 10_000;
+/// The most bytes of text its prepared statements hold together.
+pub const MAX_STATEMENT_BYTES: usize = 64 << 20;
+/// The most portals a connection keeps open; each may hold a statement's cursor.
+pub const MAX_PORTALS: usize = 1_000;
+
 /// The bytes of output past which the connection stops writing rows until the server has sent them: a result is
 /// never held whole in memory, however many rows it has.
 pub const OUTPUT_HIGH_WATER: usize = 1 << 20;

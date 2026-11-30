@@ -3,7 +3,8 @@
 //! After an error the node drops every message until `Sync`, which answers `ReadyForQuery`.
 
 use crate::connection::{
-    Connection, Paused, Portal, PortalState, Sent, Statement, Then, check_columns, check_parameters,
+    Connection, MAX_PORTALS, MAX_STATEMENT_BYTES, MAX_STATEMENTS, Paused, Portal, PortalState,
+    Sent, Statement, Then, check_columns, check_parameters,
 };
 use crate::engine::{Engine, Outcome};
 use crate::errors::{SqlError, sqlstate};
@@ -81,6 +82,21 @@ impl Connection {
                 format!("prepared statement \"{name}\" already exists"),
             ));
         }
+        // The unnamed statement takes the place of the one before; a named one adds to them.
+        let held: usize =
+            self.statements.iter().filter(|(n, _)| **n != name).map(|(_, s)| s.sql.len()).sum();
+        let adds = !self.statements.contains_key(&name);
+        if (adds && self.statements.len() >= MAX_STATEMENTS)
+            || held.saturating_add(query.len()) > MAX_STATEMENT_BYTES
+        {
+            return Err(SqlError::error(
+                sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                format!(
+                    "a connection keeps {MAX_STATEMENTS} prepared statements and {MAX_STATEMENT_BYTES} bytes of \
+                     their text at most: close some first"
+                ),
+            ));
+        }
         let (param_types, columns) = match classify(&query) {
             Kind::Run => {
                 let session = self.session.as_ref().expect("a ready connection has its session");
@@ -108,6 +124,12 @@ impl Connection {
         result_formats: Vec<i16>,
         engine: &mut dyn Engine,
     ) -> Result<(), SqlError> {
+        if !self.portals.contains_key(&portal) && self.portals.len() >= MAX_PORTALS {
+            return Err(SqlError::error(
+                sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                format!("a connection keeps {MAX_PORTALS} portals open at most: close some first"),
+            ));
+        }
         let ctx = self.context(engine);
         let stmt = self.statements.get(statement).ok_or_else(|| {
             SqlError::error(

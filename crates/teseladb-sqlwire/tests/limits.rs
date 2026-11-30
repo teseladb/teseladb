@@ -7,7 +7,9 @@ mod support;
 
 use support::{FakeEngine, Harness, USER, int_column, read_all, sqlstate_of};
 use teseladb_auth::scram::{ClientSession, Mechanism};
-use teseladb_sqlwire::connection::{OUTPUT_HIGH_WATER, check_parameters};
+use teseladb_sqlwire::connection::{
+    MAX_PORTALS, MAX_STATEMENT_BYTES, MAX_STATEMENTS, OUTPUT_HIGH_WATER, check_parameters,
+};
 use teseladb_sqlwire::engine::Column;
 use teseladb_sqlwire::messages::{Backend, Frontend, MAX_COUNT, MAX_MESSAGE, Target, TxStatus};
 use teseladb_sqlwire::types::{ColumnType, Value};
@@ -182,6 +184,64 @@ fn a_query_sent_with_the_last_proof_waits_until_the_server_admitted_the_user() {
     assert_eq!(h.engine.executed.len(), 1);
     assert_eq!(answer[answer.len() - 2], Backend::CommandComplete("SELECT 5".into()));
     assert!(!h.conn.has_pending());
+}
+
+fn parse(name: &str, query: &str) -> Frontend {
+    Frontend::Parse { name: name.into(), query: query.into(), param_types: Vec::new() }
+}
+
+fn bind(portal: &str) -> Frontend {
+    Frontend::Bind {
+        portal: portal.into(),
+        statement: "s".into(),
+        param_formats: Vec::new(),
+        params: Vec::new(),
+        result_formats: Vec::new(),
+    }
+}
+
+#[test]
+fn a_connection_that_never_closes_its_prepared_statements_is_refused_more_past_the_limit() {
+    let mut h = Harness::ready(engine());
+    let mut messages: Vec<Frontend> =
+        (1..MAX_STATEMENTS).map(|i| parse(&format!("s{i}"), "SELECT n FROM t")).collect();
+    messages.push(parse("", "SELECT n FROM t"));
+    messages.push(Frontend::Sync);
+    let answer = h.send(&messages);
+    assert_eq!(answer.iter().filter(|m| **m == Backend::ParseComplete).count(), MAX_STATEMENTS);
+    let answer = h.send(&[parse("one_more", "SELECT n FROM t"), Frontend::Sync]);
+    assert_eq!(sqlstate_of(&answer[0]), Some("54000"), "{:?}", answer.first());
+    // The unnamed statement takes the place of the one before it, so it is not one more.
+    let answer = h.send(&[parse("", "SELECT n FROM t"), Frontend::Sync]);
+    assert_eq!(answer[0], Backend::ParseComplete);
+}
+
+#[test]
+fn prepared_statements_hold_a_bounded_amount_of_text() {
+    let mut h = Harness::ready(engine());
+    let big = format!("SET x = '{}'", "a".repeat(8 << 20));
+    let fits = MAX_STATEMENT_BYTES / big.len();
+    for i in 0..fits {
+        let answer = h.send(&[parse(&format!("s{i}"), &big), Frontend::Sync]);
+        assert_eq!(answer[0], Backend::ParseComplete, "statement {i}");
+    }
+    let answer = h.send(&[parse("past", &big), Frontend::Sync]);
+    assert_eq!(sqlstate_of(&answer[0]), Some("54000"), "{:?}", answer.first());
+}
+
+#[test]
+fn a_connection_that_never_closes_its_portals_is_refused_more_past_the_limit() {
+    let mut h = Harness::ready(engine());
+    let mut messages = vec![parse("s", "SELECT n FROM t")];
+    messages.extend((0..MAX_PORTALS).map(|i| bind(&format!("p{i}"))));
+    messages.push(Frontend::Sync);
+    let answer = h.send(&messages);
+    assert_eq!(answer.iter().filter(|m| **m == Backend::BindComplete).count(), MAX_PORTALS);
+    let answer = h.send(&[bind("one_more"), Frontend::Sync]);
+    assert_eq!(sqlstate_of(&answer[0]), Some("54000"), "{:?}", answer.first());
+    // A portal bound again keeps its place.
+    let answer = h.send(&[bind("p0"), Frontend::Sync]);
+    assert_eq!(answer[0], Backend::BindComplete);
 }
 
 #[test]
