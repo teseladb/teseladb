@@ -42,7 +42,8 @@ use teseladb_http::http2::Protocol;
 use teseladb_http::server::{Conn, Incoming, Settings};
 use teseladb_rest::api::Executor;
 use teseladb_sqlwire::flight::service::{
-    Answer, Batches, FlightEngine, FlightService, FlightStream, InfoValue, TableEntry,
+    Answer, Batches, FlightEngine, FlightService, FlightStream, InfoValue, PATTERN_ESCAPE,
+    TableEntry,
 };
 
 use super::ports::{
@@ -90,6 +91,7 @@ const INFO_DDL_SCHEMA: u32 = 501;
 const INFO_DDL_TABLE: u32 = 502;
 const INFO_IDENTIFIER_QUOTE: u32 = 504;
 const INFO_ALL_TABLES_SELECTABLE: u32 = 506;
+const INFO_SEARCH_STRING_ESCAPE: u32 = 513;
 const INFO_EXTRA_NAME_CHARACTERS: u32 = 514;
 const INFO_COLUMN_ALIASING: u32 = 515;
 const INFO_NULL_PLUS_NULL_IS_NULL: u32 = 516;
@@ -742,6 +744,7 @@ fn server_info() -> Vec<(u32, InfoValue)> {
         (INFO_DDL_TABLE, InfoValue::Bool(false)),
         (INFO_IDENTIFIER_QUOTE, text("\"")),
         (INFO_ALL_TABLES_SELECTABLE, InfoValue::Bool(true)),
+        (INFO_SEARCH_STRING_ESCAPE, text(&PATTERN_ESCAPE.to_string())),
         (INFO_EXTRA_NAME_CHARACTERS, text("")),
         (INFO_COLUMN_ALIASING, InfoValue::Bool(true)),
         (INFO_NULL_PLUS_NULL_IS_NULL, InfoValue::Bool(true)),
@@ -1085,6 +1088,7 @@ mod tests {
         assert_eq!(value(INFO_TRANSACTIONS_SUPPORTED), Some(InfoValue::Bool(false)));
         assert_eq!(value(INFO_IDENTIFIER_QUOTE), Some(InfoValue::Text("\"".to_owned())));
         assert_eq!(value(INFO_DDL_TABLE), Some(InfoValue::Bool(false)));
+        assert_eq!(value(INFO_SEARCH_STRING_ESCAPE), Some(InfoValue::Text("\\".to_owned())));
     }
 
     #[test]

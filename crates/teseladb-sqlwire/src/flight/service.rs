@@ -357,24 +357,55 @@ fn schema_bytes(schema: &Schema) -> Result<Vec<u8>, Status> {
     Ok(out)
 }
 
-/// Whether `name` matches a pattern of `LIKE`: `%` any run, `_` one character.
+/// The character that makes the next one of a pattern match itself, which the port announces as its
+/// `SQL_SEARCH_STRING_ESCAPE`: the drivers of BI tools escape the `_` of a name they look up exactly with it.
+pub const PATTERN_ESCAPE: char = '\\';
+
+/// A part of a pattern of `LIKE`.
+enum Part {
+    /// `%`: any run.
+    Any,
+    /// `_`: one character.
+    One,
+    /// A character that matches itself.
+    Char(char),
+}
+
+/// Whether `name` matches a pattern of `LIKE`: `%` any run, `_` one character, and [`PATTERN_ESCAPE`] before a
+/// character makes it match itself (a last escape alone matches itself).
 pub fn like(pattern: &str, name: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
+    let mut parts = Vec::new();
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        parts.push(match c {
+            '%' => Part::Any,
+            '_' => Part::One,
+            PATTERN_ESCAPE => Part::Char(chars.next().unwrap_or(PATTERN_ESCAPE)),
+            c => Part::Char(c),
+        });
+    }
     let n: Vec<char> = name.chars().collect();
     // Dynamic programming over (pattern position, name position).
     let mut row = vec![false; n.len() + 1];
     row[0] = true;
-    for c in &p {
+    for part in &parts {
         let mut next = vec![false; n.len() + 1];
-        if *c == '%' {
-            let mut any = false;
-            for j in 0..=n.len() {
-                any = any || row[j];
-                next[j] = any;
+        match part {
+            Part::Any => {
+                let mut any = false;
+                for j in 0..=n.len() {
+                    any = any || row[j];
+                    next[j] = any;
+                }
             }
-        } else {
-            for j in 1..=n.len() {
-                next[j] = row[j - 1] && (*c == '_' || *c == n[j - 1]);
+            Part::One | Part::Char(_) => {
+                for j in 1..=n.len() {
+                    let fits = match part {
+                        Part::Char(c) => *c == n[j - 1],
+                        Part::One | Part::Any => true,
+                    };
+                    next[j] = row[j - 1] && fits;
+                }
             }
         }
         row = next;

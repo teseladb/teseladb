@@ -485,6 +485,19 @@ fn patterns_match_as_like_does() {
     assert!(!like("_", ""));
 }
 
+/// The drivers of BI tools look up `order_view` as `order\_view`, with the escape the port announces: the escaped
+/// `_` and `%` match only themselves.
+#[test]
+fn an_escaped_wildcard_of_a_pattern_matches_only_itself() {
+    assert!(like("order\\_view", "order_view"));
+    assert!(!like("order\\_view", "orderXview"));
+    assert!(like("a\\%", "a%"));
+    assert!(!like("a\\%", "ab"));
+    assert!(like("a\\\\b", "a\\b"));
+    assert!(like("a\\", "a\\"), "a last escape alone matches itself");
+    assert!(like("s\\_l%", "s_les"));
+}
+
 /// The `FlightData` of a `DoPut` of `batch` for prepared statement `handle`: the descriptor on the first, then the
 /// schema's message and the batch's, each metadata without the padding a stream has, as a client may send it.
 fn put_messages(handle: &[u8], batch: &RecordBatch) -> Vec<Vec<u8>> {
