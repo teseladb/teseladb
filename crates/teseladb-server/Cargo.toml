@@ -69,6 +69,11 @@ harness = false
 name = "procs_non_voting"
 harness = false
 
+# Its own `main`: the SQL of a non-voting node among processes (025 T198, D4).
+[[test]]
+name = "sql_non_voting"
+harness = false
+
 [[test]]
 name = "crud"
 harness = false
