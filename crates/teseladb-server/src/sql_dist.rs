@@ -26,7 +26,7 @@ use teseladb_keys::Hlc;
 use teseladb_meta::catalog::Namespace;
 use teseladb_raftlog::Disk;
 use teseladb_range::read::ReadConcern;
-use teseladb_router::read_pref::Coordinator;
+use teseladb_router::read_pref::{Coordinator, ReadPreference};
 use teseladb_sql::catalog::TableName;
 use teseladb_sqlexec::budget::Budget;
 use teseladb_sqlexec::driver::{Advance, Node, Stepper};
@@ -44,7 +44,7 @@ use teseladb_wire::commands::Backend;
 use teseladb_wire::commands::sql::SqlJob;
 
 use crate::backend::ServerBackend;
-use crate::routes::SharedRoutes;
+use crate::routes::{NodeTags, SharedRoutes};
 use crate::spill::{ShardSpillDisk, SpillDisk, TempStore};
 use crate::sql::driver::{Control, StepOptions};
 use crate::sql::peers::Watch;
@@ -94,6 +94,9 @@ pub struct Placement {
     /// The node's routing table, where a fragment whose node was lost or whose range's leader moved finds the node
     /// that runs its next attempt.
     routes: SharedRoutes,
+    /// With a read preference that reads replicas: the preference and the nodes' tags, which place a fragment's next
+    /// attempt on another replica (T074b, FR-055).
+    prefer: Option<(ReadPreference, Arc<NodeTags>)>,
 }
 
 impl Placement {
@@ -230,6 +233,7 @@ pub fn placement(backend: &mut ServerBackend, job: &SqlJob) -> Placement {
         mark,
         replica,
         routes: backend.routes().clone(),
+        prefer: pref.filter(|_| replica.is_some()).map(|p| (p, Arc::clone(&all_tags))),
     }
 }
 
@@ -294,17 +298,38 @@ struct Hub {
     routes: SharedRoutes,
     /// The first key of each leaf fragment's range, to look its leader up.
     starts: BTreeMap<u32, Vec<u8>>,
+    /// With a read preference that reads replicas: the preference and the nodes' tags.
+    prefer: Option<(ReadPreference, Arc<NodeTags>)>,
 }
 
-/// The node that runs the next attempt of the fragment of the range that starts at `start`: its leader as the routing
-/// table knows it, else another of its voters, never one of `gone`.
-fn next_node(routes: &SharedRoutes, start: &[u8], gone: &BTreeSet<NodeId>) -> Option<NodeId> {
-    let entry = routes.lookup(start)?;
-    entry
-        .leader_hint
-        .into_iter()
-        .chain(entry.voters.iter().copied())
-        .find(|node| !gone.contains(node))
+/// What places the next attempt of a fragment: the parts of the coordinator it reads.
+struct Retry<'a> {
+    me: NodeId,
+    routes: &'a SharedRoutes,
+    starts: &'a BTreeMap<u32, Vec<u8>>,
+    gone: &'a BTreeSet<NodeId>,
+    /// The node of each fragment's current attempt, the one that failed or was lost.
+    senders: &'a BTreeMap<u32, NodeId>,
+    prefer: Option<&'a (ReadPreference, Arc<NodeTags>)>,
+}
+
+impl Retry<'_> {
+    /// The node that runs the next attempt of `fragment`. Of a statement that reads replicas (T074b): another replica
+    /// its preference picks, the leader only under `secondaryPreferred` or `nearest` when no replica is left
+    /// ([`replica::retry_replica`]). Else its range's leader as the routing table knows it, or another of its
+    /// voters. Never a node lost during the statement.
+    fn node_for(&self, fragment: u32) -> Option<NodeId> {
+        let entry = self.routes.lookup(self.starts.get(&fragment)?)?;
+        if let Some((pref, tags)) = self.prefer {
+            let failed = self.senders.get(&fragment).copied().unwrap_or(NodeId(0));
+            return replica::retry_replica(pref, &entry, (self.me, tags), self.gone, failed);
+        }
+        entry
+            .leader_hint
+            .into_iter()
+            .chain(entry.voters.iter().copied())
+            .find(|node| !self.gone.contains(node))
+    }
 }
 
 impl Hub {
@@ -382,9 +407,18 @@ impl Hub {
             self.credits(exchange);
             return;
         }
-        // A retryable error runs the fragment again on its range's leader, which may have moved.
-        let (routes, starts, gone) = (&self.routes, &self.starts, &self.lost);
-        let leader_of = |fragment: u32| next_node(routes, starts.get(&fragment)?, gone);
+        // A retryable error runs the fragment again on its range's leader, which may have moved, or on another
+        // replica of a statement that reads replicas.
+        // Field by field: the coordination is borrowed apart, mutably.
+        let retry = Retry {
+            me: self.me,
+            routes: &self.routes,
+            starts: &self.starts,
+            gone: &self.lost,
+            senders: &self.senders,
+            prefer: self.prefer.as_ref(),
+        };
+        let leader_of = |fragment: u32| retry.node_for(fragment);
         let out = self.coordination.on_frame(from, &frame, &leader_of);
         self.carry(out);
         self.verdict();
@@ -407,8 +441,15 @@ impl Hub {
         }
         self.lost.extend(lost.iter().copied());
         for node in lost {
-            let (routes, starts, gone) = (&self.routes, &self.starts, &self.lost);
-            let leader_of = |fragment: u32| next_node(routes, starts.get(&fragment)?, gone);
+            let retry = Retry {
+                me: self.me,
+                routes: &self.routes,
+                starts: &self.starts,
+                gone: &self.lost,
+                senders: &self.senders,
+                prefer: self.prefer.as_ref(),
+            };
+            let leader_of = |fragment: u32| retry.node_for(fragment);
             let out = self.coordination.node_down(node, &leader_of);
             self.carry(out);
         }
@@ -850,6 +891,7 @@ pub fn open(
         lost: BTreeSet::new(),
         routes: placement.routes.clone(),
         starts: BTreeMap::new(),
+        prefer: placement.prefer.clone(),
     }));
     let replica = placement.replica;
     let mut spread = Spread {

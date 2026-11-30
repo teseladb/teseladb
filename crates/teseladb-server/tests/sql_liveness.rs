@@ -47,6 +47,10 @@ fn main() {
                 "the_fragments_of_a_coordinator_that_hangs_with_its_connections_open_end",
                 the_fragments_of_a_coordinator_that_hangs_with_its_connections_open_end,
             ),
+            (
+                "a_secondary_statement_whose_replica_was_killed_reads_another_replica_at_its_mark",
+                a_secondary_statement_whose_replica_was_killed_reads_another_replica_at_its_mark,
+            ),
         ],
         &[("node", |a| config(a.join.clone()))],
     );
@@ -113,14 +117,24 @@ fn cursor_id(r: &Document) -> i64 {
 /// sends fragments elsewhere.
 #[cfg(target_os = "linux")]
 fn spread_cursor(nodes: &[NodeProc]) -> (usize, usize, Client, i64) {
+    spread_cursor_with(nodes, None)
+}
+
+/// [`spread_cursor`] with the read preference `pref`, when given.
+#[cfg(target_os = "linux")]
+fn spread_cursor_with(nodes: &[NodeProc], pref: Option<&Document>) -> (usize, usize, Client, i64) {
     for coordinator in 0..nodes.len() {
         let mut c = Client::new(&nodes[coordinator]);
         for (name, value) in [("sqlExchangeCreditBytes", CREDIT), ("sqlBatchRows", 16)] {
             let r = c.run("admin", Document::new().with("setParameter", 1).with(name, value));
             assert!(ok(&r), "{name}: {r:?}");
         }
-        let r =
-            c.run(DB, Document::new().with("sql", "SELECT _id FROM events").with("batchSize", 1));
+        let mut command =
+            Document::new().with("sql", "SELECT _id FROM events").with("batchSize", 1);
+        if let Some(pref) = pref {
+            command.push("$readPreference", Value::Document(pref.clone()));
+        }
+        let r = c.run(DB, command);
         assert!(ok(&r), "{r:?}");
         let id = cursor_id(&r);
         assert_ne!(id, 0, "the result is larger than its first batch");
@@ -140,6 +154,62 @@ fn spread_cursor(nodes: &[NodeProc]) -> (usize, usize, Client, i64) {
         let _ = c.run(DB, kill);
     }
     panic!("no node sent fragments to another node");
+}
+
+/// The rest of cursor `id`, read with `c`: the `_id`s of its rows and how many came, or the error that ended it.
+#[cfg(target_os = "linux")]
+fn read_rest(c: &mut Client, mut id: i64) -> Result<(usize, BTreeSet<String>), Document> {
+    let started = Instant::now();
+    let (mut read, mut ids) = (0_usize, BTreeSet::new());
+    while id != 0 {
+        assert!(started.elapsed() < READY * 2, "the statement still runs after its node died");
+        let more = Document::new()
+            .with("getMore", id)
+            .with("collection", "$cmd.sql")
+            .with("batchSize", 1000);
+        let r = c.run(DB, more);
+        if !ok(&r) {
+            return Err(r);
+        }
+        for row in batch(&r, "nextBatch") {
+            if let Value::Document(row) = row {
+                ids.insert(format!("{:?}", row.get("_id")));
+            }
+            read += 1;
+        }
+        id = match r.get("cursor") {
+            Some(Value::Document(cursor)) => match cursor.get("id") {
+                Some(Value::Int64(next)) => *next,
+                _ => 0,
+            },
+            _ => 0,
+        };
+    }
+    Ok((read, ids))
+}
+
+/// T074b, FR-055: a `secondary` statement whose fragment's replica is killed runs that fragment again on the other
+/// follower of its range, at the statement's mark, never on the leader: its rows are every row once.
+#[cfg(target_os = "linux")]
+fn a_secondary_statement_whose_replica_was_killed_reads_another_replica_at_its_mark() {
+    let mut nodes = cluster();
+    // The statement's mark trails the clock by the leaders' lag: the load is under it after the lag.
+    std::thread::sleep(Duration::from_millis(teseladb_server::sql::replica::REPLICA_LAG_MS + 500));
+    let secondary = Document::new().with("mode", "secondary");
+    let (_coordinator, remote, mut c, id) = spread_cursor_with(&nodes, Some(&secondary));
+    nodes[remote].kill();
+    let (read, ids) = read_rest(&mut c, id).expect("the other replica reads the fragment");
+    let rows = usize::try_from(ROWS).expect("rows");
+    // The first batch's row and the rest, each once.
+    assert_eq!((read + 1, ids.len() + 1), (rows, rows));
+    until("the statement to let go of its cursor and its place", || {
+        (sql_status(&mut c, "cursors") == 0 && running(&mut c) == 0).then_some(())
+    });
+    for (i, node) in nodes.into_iter().enumerate() {
+        if i != remote {
+            assert!(node.stop().success());
+        }
+    }
 }
 
 /// Sends `signal` (`STOP`, `CONT`) to the process of `node`.
