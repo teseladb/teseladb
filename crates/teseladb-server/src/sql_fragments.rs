@@ -30,6 +30,7 @@ use teseladb_sqlexec::driver::{Advance, MemorySpillStore, Node, Stepper};
 use teseladb_sqlexec::error::{self as coded, CodedError, code_of};
 use teseladb_sqlexec::exchange::{ExchangeSender, Partitioning};
 use teseladb_sqlexec::fragment::{ExprSpec, FragmentSpec, OutKind};
+use teseladb_sqlexec::fragment_mark::fragment_read_mark;
 use teseladb_sqlexec::operator::StatementEnv;
 use teseladb_sqlplan::common::{Result, SqlError};
 use teseladb_types::{Bytes, NodeId};
@@ -107,6 +108,21 @@ pub fn end_frame(statement: u128, fragment: u32, error: &SqlError) -> SqlFrame {
     }
 }
 
+/// The mark one logical tick after `mark`: the first a write committed after it can have.
+pub fn next_tick(mark: Hlc) -> Hlc {
+    match mark.logical.checked_add(1) {
+        Some(logical) => Hlc { physical: mark.physical, logical },
+        None => Hlc { physical: mark.physical.saturating_add(1), logical: 0 },
+    }
+}
+
+/// The mark fragment `frame` reads its range at: the statement's (FR-023), through the seam the simulator's variant
+/// `sql_fragment_other_mark` (T083) moves, so the node runs the same variant the simulator catches. The fragment's
+/// number within its statement is its index.
+pub fn read_mark(frame: &SqlFragment) -> Hlc {
+    fragment_read_mark(frame.mark, frame.fragment as usize, next_tick)
+}
+
 fn done_frame(statement: u128, fragment: u32, reason: SqlEndReason) -> SqlFrame {
     SqlFrame::End { statement, fragment: Some(fragment), reason, counters: Bytes::default() }
 }
@@ -123,6 +139,8 @@ pub struct FragmentRun {
     frame: SqlFragment,
     coordinator: NodeId,
     spec: FragmentSpec,
+    /// The mark its pieces are cut and read at, taken once per attempt ([`read_mark`]).
+    mark: Hlc,
     pieces: Vec<KeySpan>,
     next_piece: usize,
     current: Option<Current>,
@@ -180,11 +198,9 @@ impl FragmentRun {
         let spec = FragmentSpec::decode(&frame.spec)?;
         host.admit(&frame, &spec)?;
         let schema = host.output_schema(&spec)?;
-        let pieces = if frame.pieces.is_empty() {
-            host.pieces(&spec, frame.mark)?
-        } else {
-            frame.pieces.clone()
-        };
+        let mark = read_mark(&frame);
+        let pieces =
+            if frame.pieces.is_empty() { host.pieces(&spec, mark)? } else { frame.pieces.clone() };
         let mut sender = ExchangeSender::try_new(
             frame.exchange,
             frame.fragment,
@@ -199,6 +215,7 @@ impl FragmentRun {
             frame,
             coordinator,
             spec,
+            mark,
             pieces,
             next_piece: 0,
             current: None,
@@ -335,7 +352,7 @@ impl FragmentRun {
             }
             let number = self.next_piece as u32;
             let piece = &self.pieces[self.next_piece];
-            let root = host.piece_plan(&self.spec, piece, self.frame.mark, &self.filters)?;
+            let root = host.piece_plan(&self.spec, piece, self.mark, &self.filters)?;
             self.next_piece += 1;
             self.current = Some(Current { number, root, stepper: Stepper::new() });
         }

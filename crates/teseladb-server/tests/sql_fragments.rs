@@ -8,11 +8,13 @@ mod sql_frag_host;
 
 use sql_frag_host::*;
 use teseladb_io::peer::{SqlBatch, SqlBatchBody, SqlEndReason, SqlFrame};
+use teseladb_keys::Hlc;
 use teseladb_server::sql_fragments::{
-    Coordination, FragmentRun, Outcome, Progress, Verdict, end_frame,
+    Coordination, FragmentRun, Outcome, Progress, Verdict, end_frame, next_tick, read_mark,
 };
 use teseladb_sqlexec::error::code_of;
 use teseladb_sqlexec::fragment::OutKind;
+use teseladb_sqlexec::fragment_mark::fragment_read_mark;
 use teseladb_types::{Bytes, NodeId};
 
 fn open(host: &mut Host, kind: OutKind, partitions: u32) -> FragmentRun {
@@ -43,6 +45,30 @@ fn a_fragment_gives_every_row_of_its_range_once_telling_its_pieces_first_and_its
     for receiver in &exchange.receivers {
         assert!(receiver.is_finished());
     }
+}
+
+#[test]
+fn a_fragment_cuts_and_reads_its_range_at_the_mark_the_fragment_mark_seam_gives() {
+    for fragment in [0, 1, 5] {
+        let mut host = Host::new(1_000, 100);
+        let opened = frame(&spec(OutKind::Gather, 1), fragment);
+        let want = fragment_read_mark(MARK, fragment as usize, next_tick);
+        assert_eq!(read_mark(&opened), want);
+        let mut reader = FragmentRun::open(COORDINATOR, opened, &mut host).expect("opened");
+        let mut exchange = Exchange::new(1, fragment + 1);
+        exchange.open(&mut reader);
+        let progress = run(&mut reader, &mut host, &mut exchange, 100_000);
+        assert_eq!(progress, Some(Progress::Ended(Outcome::Done)));
+        let marks = host.marks.borrow();
+        assert_eq!(marks.len(), 11, "the cut and ten pieces: {marks:?}");
+        assert!(marks.iter().all(|mark| *mark == want), "fragment {fragment}: {marks:?}");
+        if fragment != 0 {
+            assert_eq!(want, MARK, "only the first fragment can move, and only in the variant");
+        }
+    }
+    assert_eq!(next_tick(MARK), Hlc { physical: MARK.physical, logical: MARK.logical + 1 });
+    let last = Hlc { physical: 7, logical: u32::MAX };
+    assert_eq!(next_tick(last), Hlc { physical: 8, logical: 0 });
 }
 
 #[test]
