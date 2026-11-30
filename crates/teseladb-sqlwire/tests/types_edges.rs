@@ -161,12 +161,13 @@ fn a_binary_parameter_that_does_not_read_as_its_type_is_refused() {
     assert_eq!(binary_param(&[], oid::JSONB), Err("22023"));
     assert_eq!(binary_param(&[1, 0xff], oid::JSONB), Err("22021"));
     assert_eq!(binary_param(&[0xff], oid::JSON), Err("22021"));
-    assert_eq!(
-        binary_param(&[0, 0, 0, 1], oid::OID),
-        Err("22023"),
-        "a type the node does not read"
-    );
-    assert_eq!(text_param("1", oid::OID), Err("22023"));
+    // An identifier of the catalogue reads as an integer, and only from its four bytes in binary.
+    assert_eq!(binary_param(&[0, 0, 0, 1], oid::OID), Ok(Value::Int64(1)));
+    assert_eq!(binary_param(&[0, 1], oid::OID), Err("22023"));
+    assert_eq!(text_param("x", oid::OID), Err("22023"));
+    // A type the node does not read: refused in binary, the client's text in text.
+    assert_eq!(binary_param(&[0, 0, 0, 1], 4242), Err("22023"), "a type the node does not read");
+    assert_eq!(text_param("1", 4242), Ok(Value::Utf8("1".into())));
 }
 
 #[test]

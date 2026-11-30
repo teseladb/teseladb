@@ -29,6 +29,8 @@ const CASES: u64 = if cfg!(miri) { 20 } else { 5_000 };
 const PARAMS_CASES: u64 = if cfg!(miri) { 200 } else { 50_000 };
 /// The hash of the server's certificate the fake TLS gives.
 const BINDING: [u8; 32] = [0x42; 32];
+/// The bytes of a request of encryption: its length and its code, four bytes each.
+const ENCRYPTION_REQUEST_LEN: usize = 8;
 
 fn budget() -> Budget {
     Budget::parse(
@@ -160,7 +162,10 @@ fn converse(rng: &mut StdRng, creds: &Credentials, bytes: &[u8], faults: bool) -
     let mut at = 0;
     let mut authenticated = false;
     while at < bytes.len() {
-        let len = rng.random_range(1..=(bytes.len() - at).min(256));
+        // A client that asks for TLS waits for the answer before it sends more, and the node reads nothing sent
+        // in clear after the request: the pieces of the first bytes end where a request of encryption ends.
+        let most = if at < ENCRYPTION_REQUEST_LEN { ENCRYPTION_REQUEST_LEN - at } else { 256 };
+        let len = rng.random_range(1..=(bytes.len() - at).min(most));
         if faults && rng.random_bool(0.02) {
             now += rng.random_range(0..2 * START_DEADLINE_MS);
         }
