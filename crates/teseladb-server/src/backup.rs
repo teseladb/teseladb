@@ -1296,8 +1296,8 @@ mod tests {
         assert_eq!(run(&mut sm, &Group0Command::Security(vec![add])), Group0Result::Ok);
         let with_ann = mark(sm.applied_index());
         let restore = Group0Command::RestoreCatalog {
-            catalog: Box::new(Default::default()),
-            indexes: Box::new(Default::default()),
+            catalog: Box::default(),
+            indexes: Box::default(),
             security: Some(Box::new(RestoredSecurity::default())),
         };
         assert_eq!(run(&mut sm, &restore), Group0Result::Ok);

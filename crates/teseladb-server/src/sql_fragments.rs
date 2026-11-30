@@ -1011,7 +1011,7 @@ impl Coordination {
     pub fn stages_on(&self, node: NodeId) -> BTreeSet<u32> {
         self.stages
             .iter()
-            .filter(|(_, &(on, ended))| on == node && !ended)
+            .filter(|(_, (on, ended))| *on == node && !*ended)
             .map(|(&fragment, _)| fragment)
             .collect()
     }

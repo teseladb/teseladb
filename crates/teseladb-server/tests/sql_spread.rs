@@ -220,7 +220,8 @@ const TOP_CUSTOMERS: &str = "SELECT o.c AS cust, sum(e.v) AS revenue FROM custom
 #[cfg(target_os = "linux")]
 fn load_orders(node: &impl ClientPort) {
     let mut c = Client::new(node);
-    let tables: [(&str, i32, fn(i32) -> Document); 2] = [
+    type Table = (&'static str, i32, fn(i32) -> Document);
+    let tables: [Table; 2] = [
         ("orders", 600, |o| Document::new().with("_id", o).with("c", o % 50)),
         ("customers", 50, |u| Document::new().with("_id", u).with("k", u)),
     ];

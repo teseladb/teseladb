@@ -1497,7 +1497,11 @@ impl Backend for ServerBackend {
         Ok(self.catalog()?.get(ns).cloned())
     }
 
-    fn audit_event(&mut self, atype: teseladb_auth::audit::AuditType, param: Document) {
+    fn audit_event(
+        &mut self,
+        atype: teseladb_auth::audit::AuditType,
+        param: teseladb_bson::Document,
+    ) {
         if let Some(events) = self.audit_events.as_mut() {
             events.push((atype, param));
         }
