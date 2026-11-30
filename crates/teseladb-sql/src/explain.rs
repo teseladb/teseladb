@@ -103,7 +103,7 @@ pub fn explain_text_with(
     out.push_str("Physical plan:\n");
     for stage in &physical.stages {
         let _ = writeln!(out, "Stage {}: {}", stage.id, place(stage));
-        if let StageKind::Leaf { fragments, collection } = &stage.kind {
+        if let StageKind::Leaf { fragments, collection, .. } = &stage.kind {
             for range in fragments {
                 let _ = writeln!(
                     out,
