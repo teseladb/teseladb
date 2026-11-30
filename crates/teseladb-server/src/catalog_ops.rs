@@ -77,6 +77,13 @@ pub enum CatalogReq {
     Ddl(teseladb_hlc::Hlc),
     /// An empty Group 0 entry, so that this node's copy reaches a newer mark (014 FR-014).
     Tick,
+    /// Whether a node votes (`SetNodeVoting`, `replSetReconfig`, 025 FR-080).
+    SetNodeVoting {
+        /// The node.
+        node: teseladb_types::NodeId,
+        /// Whether it votes.
+        voting: bool,
+    },
 }
 
 /// The answer to a [`CatalogReq`].

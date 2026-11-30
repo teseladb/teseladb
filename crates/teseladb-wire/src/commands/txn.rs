@@ -2236,6 +2236,14 @@ impl Backend for TxnBackend<'_> {
         self.inner.set_cluster_parameter(name, value)
     }
 
+    fn non_voting_hosts(&mut self) -> Result<Vec<String>, CommandError> {
+        self.inner.non_voting_hosts()
+    }
+
+    fn set_host_voting(&mut self, host: &str, voting: bool) -> Result<(), CommandError> {
+        self.inner.set_host_voting(host, voting)
+    }
+
     fn now_ms(&self) -> u64 {
         self.inner.now_ms()
     }

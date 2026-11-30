@@ -564,6 +564,12 @@ impl<S: StateMachine> MultiRaftCore<S> {
     /// group of this core, those opened later too, their replicas are permanent learners (see
     /// [`RawNode::set_permanent_learners`]). A proposal to promote one ends with
     /// [`OpError::InvalidConfChange`].
+    pub fn permanent_learners(&self) -> &[NodeId] {
+        &self.permanent
+    }
+
+    /// Sets the permanent learners of every group of this core (see
+    /// [`MultiRaftCore::permanent_learners`]).
     pub fn set_permanent_learners(&mut self, nodes: &[NodeId]) {
         let mut v = nodes.to_vec();
         v.sort_unstable();

@@ -312,6 +312,9 @@ pub struct NodeConfig {
     pub data_dir: Option<std::path::PathBuf>,
     /// The node's tags (`--tags`), sorted by name (007 FR-013).
     pub tags: Vec<(String, String)>,
+    /// `--non-voting` (025 FR-080): the node records at start that it holds learner replicas
+    /// only.
+    pub non_voting: bool,
     /// Bytes of memory the node may use (`--memory-limit`, 012 FR-013), the engine's memory split
     /// evenly between its shards (023 FR-028); `None`: three quarters of the memory the process
     /// has.
@@ -388,6 +391,7 @@ impl Default for NodeConfig {
             ocsp_issuer: None,
             data_dir: None,
             tags: Vec::new(),
+            non_voting: false,
             memory_limit: None,
             placement: teseladb_io::engine::Placement::Unpinned,
             files: teseladb_io::engine::DirectIo::Off,
@@ -613,6 +617,8 @@ struct Group0Spec {
     boot_epoch: u32,
     /// This node's tags (`--tags`, 007 FR-013).
     tags: Vec<(String, String)>,
+    /// `--non-voting` (025 FR-080).
+    non_voting: bool,
 }
 
 /// What a core needs to build its state on its shard.
@@ -718,13 +724,14 @@ fn build_core<D: Disk>(
         // A restarted node recovers Group 0 from its log; `desc` only describes a new one.
         core.create_group(g.desc.clone(), CoreSm::Group0(Group0Sm::default()))
             .map_err(|e| NodeError::Config(format!("Group 0: {e:?}")))?;
-        node0 = Some((g.founder.clone(), (spec.node_id, g.addrs.clone()), g.boot_epoch, &g.tags));
+        node0 = Some((g.founder.clone(), (spec.node_id, g.addrs.clone()), g));
     }
     let data = open_data(spec, disk)?;
     let mut logic = match node0 {
-        Some((founder, me, boot_epoch, tags)) => NodeLogic::new(core, founder, Some(me))
-            .with_boot_epoch(boot_epoch)
-            .with_tags(tags.clone())
+        Some((founder, me, g)) => NodeLogic::new(core, founder, Some(me))
+            .with_boot_epoch(g.boot_epoch)
+            .with_tags(g.tags.clone())
+            .with_non_voting(g.non_voting)
             .with_zone(crate::local_zone::local_zone()),
         None => NodeLogic::new(core, None, None),
     };
@@ -1330,6 +1337,7 @@ impl Node {
                 addrs: addrs.clone(),
                 boot_epoch: meta.boot_epoch,
                 tags: cfg.tags.clone(),
+                non_voting: cfg.non_voting,
             });
             let spec = CoreSpec {
                 core: k,
@@ -2103,6 +2111,7 @@ mod tests {
             addrs_current: false,
             data_range: None,
             root_pending: true,
+            non_voting: Vec::new(),
         };
         assert_eq!(
             not_ready(Some(&v)),

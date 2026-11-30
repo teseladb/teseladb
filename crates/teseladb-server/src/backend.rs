@@ -2386,6 +2386,35 @@ impl Backend for ServerBackend {
         self.h.routes.archive_ready()
     }
 
+    fn non_voting_hosts(&mut self) -> Result<Vec<String>, CommandError> {
+        let nodes = self.h.routes.non_voting();
+        if nodes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let shards = self.config_documents(teseladb_wire::commands::config_db::SHARDS)?;
+        Ok(crate::node_voting::hosts_of(&shards, &nodes))
+    }
+
+    fn set_host_voting(&mut self, host: &str, voting: bool) -> Result<(), CommandError> {
+        let shards = self.config_documents(teseladb_wire::commands::config_db::SHARDS)?;
+        let Some(node) = crate::node_voting::node_of(&shards, host) else {
+            return Err(CommandError::new(
+                teseladb_wire::error::INVALID_OPTIONS,
+                format!("{host} is not a node of the cluster"),
+            ));
+        };
+        match self.group0_change(CatalogReq::SetNodeVoting { node, voting })? {
+            Ok(_) => Ok(()),
+            Err(teseladb_meta::group0::Group0Error::NotEveryNodeRunsIt) => Err(CommandError::new(
+                teseladb_wire::error::ILLEGAL_OPERATION,
+                "a non-voting node needs every node of the cluster on this version",
+            )),
+            Err(e) => {
+                Err(CommandError::new(INTERNAL_ERROR, format!("Group 0 refused the change: {e:?}")))
+            }
+        }
+    }
+
     fn tenant_state(&mut self, tenant: u32) -> Option<teseladb_meta::tenants::TenantState> {
         self.h.routes.tenants().get(&tenant).cloned()
     }

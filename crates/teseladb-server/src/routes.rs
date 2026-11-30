@@ -36,6 +36,8 @@ pub struct SharedRoutes {
     /// Its version grows after every new table: a worker keeps the table it read until it moves.
     table: Published<RouteTable>,
     tags: Published<NodeTags>,
+    /// The nodes Group 0 holds as non-voting and not removed (025 FR-080).
+    non_voting: Published<Vec<NodeId>>,
     /// Which cores of the node hold each range: a range on its way to another core is sent to
     /// the core that holds it (007 FR-011).
     hosting: Hosting,
@@ -159,6 +161,16 @@ impl SharedRoutes {
     /// Every node's tags.
     pub fn tags(&self) -> Arc<NodeTags> {
         read(&self.tags)
+    }
+
+    /// Replaces the non-voting nodes with `nodes` (025 FR-080).
+    pub fn publish_non_voting(&self, nodes: Vec<NodeId>) {
+        replace(&self.non_voting, Arc::new(nodes));
+    }
+
+    /// The nodes Group 0 holds as non-voting and not removed, in order.
+    pub fn non_voting(&self) -> Arc<Vec<NodeId>> {
+        read(&self.non_voting)
     }
 
     /// Replaces the write gates with `gate`.

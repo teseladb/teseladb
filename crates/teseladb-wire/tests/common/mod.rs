@@ -215,6 +215,10 @@ pub struct Mem {
     pub shards: Vec<String>,
     /// The shards `config.shards` lists as draining.
     pub draining: Vec<String>,
+    /// The hosts of the nodes Group 0 holds as non-voting (025 FR-080).
+    pub non_voting: Vec<String>,
+    /// Group 0 refuses every change of a node's voting state.
+    pub voting_refused: bool,
     /// What `config.databases` lists, if set.
     pub databases_docs: Option<Vec<Document>>,
     /// The transactions' records, as their range keeps them (008): session, state and commit mark.
@@ -830,6 +834,24 @@ impl Backend for Mem {
 
     fn archive_ready(&mut self) -> bool {
         self.archive_ready
+    }
+
+    fn non_voting_hosts(&mut self) -> Result<Vec<String>, CommandError> {
+        Ok(self.non_voting.clone())
+    }
+
+    fn set_host_voting(&mut self, host: &str, voting: bool) -> Result<(), CommandError> {
+        if self.voting_refused {
+            return Err(CommandError::new(
+                teseladb_wire::error::OPERATION_FAILED,
+                "Group 0 refused the change: NotEveryNodeRunsIt",
+            ));
+        }
+        self.non_voting.retain(|h| h != host);
+        if !voting {
+            self.non_voting.push(host.to_owned());
+        }
+        Ok(())
     }
 
     fn gate_everywhere(

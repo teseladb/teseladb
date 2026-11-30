@@ -1157,6 +1157,14 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         self.inner.archive_ready()
     }
 
+    fn non_voting_hosts(&mut self) -> Result<Vec<String>, CommandError> {
+        self.call(|b| b.non_voting_hosts())
+    }
+
+    fn set_host_voting(&mut self, host: &str, voting: bool) -> Result<(), CommandError> {
+        self.call(|b| b.set_host_voting(host, voting))
+    }
+
     fn new_partitions(&mut self) -> u8 {
         self.inner.new_partitions()
     }
