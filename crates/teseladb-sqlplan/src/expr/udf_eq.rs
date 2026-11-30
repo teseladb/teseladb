@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use crate::expr::{AggregateUDFImpl, HigherOrderUDFImpl, ScalarUDFImpl, WindowUDFImpl};
+use crate::expr::{AggregateUDFImpl, ScalarUDFImpl, WindowUDFImpl};
 use std::any::Any;
 use std::fmt::Debug;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -72,18 +72,6 @@ trait UdfPointer: Deref {
 impl UdfPointer for Rc<dyn ScalarUDFImpl + '_> {
     fn equals(&self, other: &(dyn ScalarUDFImpl + '_)) -> bool {
         self.as_ref().dyn_eq(other as &dyn Any)
-    }
-
-    fn hash_value(&self) -> u64 {
-        let hasher = &mut DefaultHasher::new();
-        self.as_ref().dyn_hash(hasher);
-        hasher.finish()
-    }
-}
-
-impl UdfPointer for Rc<dyn HigherOrderUDFImpl + '_> {
-    fn equals(&self, other: &Self::Target) -> bool {
-        self.as_ref().dyn_eq(other)
     }
 
     fn hash_value(&self) -> u64 {

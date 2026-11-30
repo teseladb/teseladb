@@ -10,11 +10,10 @@ use std::fmt::{self, Debug, Display, Formatter};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-use super::dml::CopyTo;
+use super::information_schema;
 use super::invariants::{
     InvariantLevel, assert_always_invariants_at_current_node, assert_executable_invariants,
 };
-use super::{DdlStatement, information_schema};
 use crate::expr::builder::{unique_field_aliases, unnest_with_options};
 use crate::expr::expr::{
     Alias, Placeholder, Sort as SortExpr, WindowFunction, WindowFunctionParams,
@@ -22,23 +21,22 @@ use crate::expr::expr::{
 use crate::expr::expr_rewriter::{
     NamePreserver, create_col_from_scalar_expr, normalize_cols, normalize_sorts,
 };
+use crate::expr::logical_plan::Statement;
 use crate::expr::logical_plan::display::{GraphvizVisitor, IndentVisitor};
 use crate::expr::logical_plan::extension::UserDefinedLogicalNode;
 use crate::expr::logical_plan::materialized_cte::{
     MaterializedCte, MaterializedCtePlan, MaterializedCteScan,
 };
-use crate::expr::logical_plan::{DmlStatement, Statement, WriteOp};
 use crate::expr::type_coercion::other::coerce_union_type;
 use crate::expr::utils::{
     check_aggregate_and_window_nesting, check_no_window_functions, enumerate_grouping_sets,
     expr_to_columns, exprlist_to_fields, find_out_reference_exprs, get_unnested_list_field,
-    grouping_set_expr_count, grouping_set_to_exprlist, merge_schema, passthrough_field_index,
-    split_conjunction,
+    grouping_set_expr_count, grouping_set_to_exprlist, passthrough_field_index, split_conjunction,
 };
 use crate::expr::{
-    BinaryExpr, CreateMemoryTable, CreateView, Execute, Expr, ExprSchemable, GroupingSet,
-    LogicalPlanBuilder, Operator, Prepare, TableProviderFilterPushDown, TableSource,
-    WindowFunctionDefinition, build_asof_join_schema, build_join_schema, requalify_sides_if_needed,
+    BinaryExpr, Execute, Expr, ExprSchemable, GroupingSet, LogicalPlanBuilder, Operator, Prepare,
+    TableProviderFilterPushDown, TableSource, WindowFunctionDefinition, build_asof_join_schema,
+    build_join_schema, requalify_sides_if_needed,
 };
 use crate::expr_vec_fmt;
 
@@ -51,10 +49,9 @@ use crate::common::iter::Itertools as _;
 use crate::common::metadata::{check_metadata_with_storage_equal, merge_metadata_for_union};
 use crate::common::tree_node::{Transformed, TreeNode, TreeNodeContainer, TreeNodeRecursion};
 use crate::common::{
-    Column, Constraints, DFSchema, DFSchemaRef, Dependency, FunctionalDependence,
-    FunctionalDependencies, NullEquality, ParamValues, Result, ScalarValue, Spans, SplitPoint,
-    SqlError, TableReference, UnnestOptions, aggregate_functional_dependencies,
-    validate_range_split_points,
+    Column, DFSchema, DFSchemaRef, Dependency, FunctionalDependence, FunctionalDependencies,
+    NullEquality, ParamValues, Result, ScalarValue, Spans, SplitPoint, SqlError, TableReference,
+    UnnestOptions, aggregate_functional_dependencies, validate_range_split_points,
 };
 use crate::expr::logical_plan::information_schema::ColumnsDetail;
 use crate::expr::statistics::StatisticsRequest;
@@ -329,12 +326,6 @@ pub enum LogicalPlan {
     /// Remove duplicate rows from the input. This is used to
     /// implement SQL `SELECT DISTINCT ...`.
     Distinct(Distinct),
-    /// Data Manipulation Language (DML): Insert / Update / Delete
-    Dml(DmlStatement),
-    /// Data Definition Language (DDL): CREATE / DROP TABLES / VIEWS / SCHEMAS
-    Ddl(DdlStatement),
-    /// `COPY TO` for writing plan results to files
-    Copy(CopyTo),
     /// A `SHOW`-class SQL statement: `SHOW TABLES`, `SHOW COLUMNS`,
     /// `SHOW FUNCTIONS`, `SHOW <variable>`, `SHOW CREATE TABLE`, and
     /// `DESCRIBE`.
@@ -408,9 +399,6 @@ impl LogicalPlan {
             LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(scan)) => &scan.schema,
             LogicalPlan::Union(Union { schema, .. }) => schema,
             LogicalPlan::Show(Show { output_schema, .. }) => output_schema,
-            LogicalPlan::Dml(DmlStatement { output_schema, .. }) => output_schema,
-            LogicalPlan::Copy(CopyTo { output_schema, .. }) => output_schema,
-            LogicalPlan::Ddl(ddl) => ddl.schema(),
             LogicalPlan::Unnest(Unnest { schema, .. }) => schema,
             LogicalPlan::RecursiveQuery(RecursiveQuery { schema, .. }) => schema,
         }
@@ -523,9 +511,6 @@ impl LogicalPlan {
             ) => vec![input],
             LogicalPlan::Explain(explain) => vec![&explain.plan],
             LogicalPlan::Analyze(analyze) => vec![&analyze.input],
-            LogicalPlan::Dml(write) => vec![&write.input],
-            LogicalPlan::Copy(copy) => vec![&copy.input],
-            LogicalPlan::Ddl(ddl) => ddl.inputs(),
             LogicalPlan::Unnest(Unnest { input, .. }) => vec![input],
             LogicalPlan::RecursiveQuery(RecursiveQuery { static_term, recursive_term, .. }) => {
                 vec![static_term, recursive_term]
@@ -645,9 +630,6 @@ impl LogicalPlan {
             | LogicalPlan::Values(_)
             | LogicalPlan::Explain(_)
             | LogicalPlan::Analyze(_)
-            | LogicalPlan::Dml(_)
-            | LogicalPlan::Copy(_)
-            | LogicalPlan::Ddl(_)
             | LogicalPlan::Show(_)
             | LogicalPlan::Unnest(_) => Ok(None),
         }
@@ -682,8 +664,6 @@ impl LogicalPlan {
             LogicalPlan::Projection(Projection { expr, input, schema: _ }) => {
                 Projection::try_new(expr, input).map(LogicalPlan::Projection)
             }
-            LogicalPlan::Dml(_) => Ok(self),
-            LogicalPlan::Copy(_) => Ok(self),
             LogicalPlan::Values(Values { schema, values }) => {
                 // todo it isn't clear why the schema is not recomputed here
                 Ok(LogicalPlan::Values(Values { schema, values }))
@@ -757,7 +737,6 @@ impl LogicalPlan {
                 SubqueryAlias::try_new(input, alias).map(LogicalPlan::SubqueryAlias)
             }
             LogicalPlan::Limit(_) => Ok(self),
-            LogicalPlan::Ddl(_) => Ok(self),
             // A `Cte` takes the schema of its continuation, and does not store
             // it. A `Scan` keeps the schema of the CTE body, which also keeps
             // its schema.
@@ -859,42 +838,6 @@ impl LogicalPlan {
             LogicalPlan::Projection(Projection { .. }) => {
                 let input = self.only_input(inputs)?;
                 Projection::try_new(expr, Rc::new(input)).map(LogicalPlan::Projection)
-            }
-            LogicalPlan::Dml(DmlStatement { table_name, target, op, .. }) => {
-                let input = self.only_input(inputs)?;
-                let op = match op {
-                    WriteOp::MergeInto(merge_op) => {
-                        WriteOp::MergeInto(Box::new(merge_op.with_new_exprs(expr)?))
-                    }
-                    other => {
-                        self.assert_no_expressions(expr)?;
-                        other.clone()
-                    }
-                };
-                Ok(LogicalPlan::Dml(DmlStatement::new(
-                    table_name.clone(),
-                    Rc::clone(target),
-                    op,
-                    Rc::new(input),
-                )))
-            }
-            LogicalPlan::Copy(CopyTo {
-                input: _,
-                output_url,
-                file_type,
-                options,
-                partition_by,
-                output_schema: _,
-            }) => {
-                self.assert_no_expressions(expr)?;
-                let input = self.only_input(inputs)?;
-                Ok(LogicalPlan::Copy(CopyTo::new(
-                    Rc::new(input),
-                    output_url.clone(),
-                    partition_by.clone(),
-                    Rc::clone(file_type),
-                    options.clone(),
-                )))
             }
             LogicalPlan::Values(Values { schema, .. }) => {
                 self.assert_no_inputs(inputs)?;
@@ -1095,43 +1038,6 @@ impl LogicalPlan {
                     input: Rc::new(input),
                 }))
             }
-            LogicalPlan::Ddl(DdlStatement::CreateMemoryTable(CreateMemoryTable {
-                name,
-                if_not_exists,
-                or_replace,
-                column_defaults,
-                temporary,
-                ..
-            })) => {
-                self.assert_no_expressions(expr)?;
-                let input = self.only_input(inputs)?;
-                Ok(LogicalPlan::Ddl(DdlStatement::CreateMemoryTable(CreateMemoryTable {
-                    input: Rc::new(input),
-                    constraints: Constraints::default(),
-                    name: name.clone(),
-                    if_not_exists: *if_not_exists,
-                    or_replace: *or_replace,
-                    column_defaults: column_defaults.clone(),
-                    temporary: *temporary,
-                })))
-            }
-            LogicalPlan::Ddl(DdlStatement::CreateView(CreateView {
-                name,
-                or_replace,
-                definition,
-                temporary,
-                ..
-            })) => {
-                self.assert_no_expressions(expr)?;
-                let input = self.only_input(inputs)?;
-                Ok(LogicalPlan::Ddl(DdlStatement::CreateView(CreateView {
-                    input: Rc::new(input),
-                    name: name.clone(),
-                    or_replace: *or_replace,
-                    temporary: *temporary,
-                    definition: definition.clone(),
-                })))
-            }
             LogicalPlan::Extension(e) => Ok(LogicalPlan::Extension(Extension {
                 node: e.node.with_exprs_and_inputs(expr, inputs)?,
             })),
@@ -1242,10 +1148,7 @@ impl LogicalPlan {
                 self.assert_no_inputs(inputs)?;
                 Ok(LogicalPlan::TableScan(TableScan { filters: expr, ..ts.clone() }))
             }
-            LogicalPlan::EmptyRelation(_)
-            | LogicalPlan::Ddl(_)
-            | LogicalPlan::Statement(_)
-            | LogicalPlan::Show(_) => {
+            LogicalPlan::EmptyRelation(_) | LogicalPlan::Statement(_) | LogicalPlan::Show(_) => {
                 // All of these plan types have no inputs / exprs so should not be called
                 self.assert_no_expressions(expr)?;
                 self.assert_no_inputs(inputs)?;
@@ -1468,11 +1371,8 @@ impl LogicalPlan {
             ) => input.max_rows(),
             LogicalPlan::Values(v) => Some(v.values.len()),
             LogicalPlan::Unnest(_) => None,
-            LogicalPlan::Ddl(_)
-            | LogicalPlan::Explain(_)
+            LogicalPlan::Explain(_)
             | LogicalPlan::Analyze(_)
-            | LogicalPlan::Dml(_)
-            | LogicalPlan::Copy(_)
             | LogicalPlan::Show(_)
             | LogicalPlan::Statement(_)
             | LogicalPlan::Extension(_)
@@ -1535,11 +1435,8 @@ impl LogicalPlan {
             LogicalPlan::TableScan(_)
             | LogicalPlan::RecursiveQuery(_)
             | LogicalPlan::Unnest(_)
-            | LogicalPlan::Ddl(_)
             | LogicalPlan::Explain(_)
             | LogicalPlan::Analyze(_)
-            | LogicalPlan::Dml(_)
-            | LogicalPlan::Copy(_)
             | LogicalPlan::Show(_)
             | LogicalPlan::Statement(_)
             | LogicalPlan::Extension(_)
@@ -1578,9 +1475,6 @@ impl LogicalPlan {
             LogicalPlan::Extension(_) => Ok(None),
             LogicalPlan::MaterializedCte(_) => Ok(None),
             LogicalPlan::Distinct(_) => Ok(None),
-            LogicalPlan::Dml(_) => Ok(None),
-            LogicalPlan::Ddl(_) => Ok(None),
-            LogicalPlan::Copy(_) => Ok(None),
             LogicalPlan::Show(_) => Ok(None),
             LogicalPlan::Unnest(_) => Ok(None),
             LogicalPlan::RecursiveQuery(_) => Ok(None),
@@ -1618,9 +1512,6 @@ impl LogicalPlan {
             LogicalPlan::Extension(_) => Ok(None),
             LogicalPlan::MaterializedCte(_) => Ok(None),
             LogicalPlan::Distinct(_) => Ok(None),
-            LogicalPlan::Dml(_) => Ok(None),
-            LogicalPlan::Ddl(_) => Ok(None),
-            LogicalPlan::Copy(_) => Ok(None),
             LogicalPlan::Show(_) => Ok(None),
             LogicalPlan::Unnest(_) => Ok(None),
             LogicalPlan::RecursiveQuery(_) => Ok(None),
@@ -2103,31 +1994,6 @@ impl LogicalPlan {
                         }
                         Ok(())
                     }
-                    LogicalPlan::Dml(DmlStatement { table_name, op, .. }) => {
-                        write!(f, "Dml: op=[{op}] table=[{table_name}]")?;
-                        if let WriteOp::MergeInto(merge_op) = op {
-                            write!(f, " {merge_op}")?;
-                        }
-                        Ok(())
-                    }
-                    LogicalPlan::Copy(CopyTo {
-                        input: _, output_url, file_type, options, ..
-                    }) => {
-                        let op_str = options
-                            .iter()
-                            .map(|(k, v)| format!("{k} {v}"))
-                            .collect::<Vec<String>>()
-                            .join(", ");
-
-                        write!(
-                            f,
-                            "CopyTo: format={} output_url={output_url} options: ({op_str})",
-                            file_type.get_ext()
-                        )
-                    }
-                    LogicalPlan::Ddl(ddl) => {
-                        write!(f, "{}", ddl.display())
-                    }
                     LogicalPlan::Filter(Filter { predicate: expr, .. }) => {
                         write!(f, "Filter: {expr}")
                     }
@@ -2341,17 +2207,6 @@ impl LogicalPlan {
             }
         }
         Wrapper(self)
-    }
-
-    /// Return a `LogicalPLan` with all [`LambdaVariable`]'s resolved
-    ///
-    /// [`LambdaVariable`]: crate::expr::expr::LambdaVariable
-    pub fn resolve_lambda_variables(self) -> Result<Transformed<LogicalPlan>> {
-        self.transform_with_subqueries(|plan| {
-            let schema = merge_schema(&plan.inputs());
-
-            plan.map_expressions(|expr| expr.resolve_lambda_variables(&schema))
-        })
     }
 }
 
@@ -5118,6 +4973,7 @@ fn get_unnested_columns(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::Constraints;
     use crate::common::error::_not_impl_err as not_impl_err;
     use crate::common::metadata::ScalarAndMetadata;
     use crate::common::tree_node::{TransformedResult, TreeNodeRewriter, TreeNodeVisitor};
@@ -5138,8 +4994,7 @@ mod tests {
     /// write, every owned `map_*` traversal). Its size is set by the largest
     /// variant, so an oversized variant balloons cost for every other variant.
     ///
-    /// Today the size-setter should be `Join` (~176 bytes); `DdlStatement` is
-    /// boxed precisely so it does not dominate. If you grow a variant, please
+    /// Today the size-setter should be `Join` (~176 bytes). If you grow a variant, please
     /// box the new large fields rather than letting this number creep up —
     /// see the analogous `test_size_of_expr` in `expr.rs`.
     #[test]
@@ -5149,27 +5004,6 @@ mod tests {
         // alignment padding); if `Join` grows or another variant overtakes
         // it, this number will move with the new size-setter.
         assert_eq!(size_of::<LogicalPlan>(), 176);
-        // `DdlStatement` is `Ddl(DdlStatement)`'s payload; keep it below the
-        // `Join` ceiling so it never re-becomes the size-setter.
-        assert!(
-            size_of::<DdlStatement>() < size_of::<Join>(),
-            "DdlStatement ({} bytes) should stay smaller than Join ({} bytes); \
-             box the new large variant rather than letting it dominate `LogicalPlan`.",
-            size_of::<DdlStatement>(),
-            size_of::<Join>(),
-        );
-        // Sanity check the two boxed variants stay boxed (so the payload
-        // sits on the heap, not in the enum).
-        assert_eq!(
-            size_of::<Box<crate::expr::CreateExternalTable>>(),
-            8,
-            "CreateExternalTable should be Box'd inside DdlStatement"
-        );
-        assert_eq!(
-            size_of::<Box<crate::expr::CreateFunction>>(),
-            8,
-            "CreateFunction should be Box'd inside DdlStatement"
-        );
     }
 
     #[test]

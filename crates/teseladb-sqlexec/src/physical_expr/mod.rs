@@ -10,7 +10,6 @@
 /// The aggregate expressions: an aggregate function over its arguments, its order and its filters.
 pub mod aggregate;
 pub mod expressions;
-pub mod higher_order_function;
 pub mod intervals;
 #[expect(
     clippy::module_inception,
@@ -47,7 +46,6 @@ pub use teseladb_sqlplan::physical_common::sort_expr::{
     LexOrdering, LexRequirement, OrderingRequirements, PhysicalSortExpr, PhysicalSortRequirement,
 };
 
-pub use higher_order_function::HigherOrderFunctionExpr;
 pub use planner::{create_physical_expr, create_physical_exprs};
 pub use scalar_function::ScalarFunctionExpr;
 pub use simplifier::PhysicalExprSimplifier;

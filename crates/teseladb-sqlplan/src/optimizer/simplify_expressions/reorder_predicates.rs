@@ -78,7 +78,6 @@ fn is_cheap_node(expr: &Expr) -> bool {
         | Expr::ScalarVariable(_, _)
         | Expr::Placeholder(_)
         | Expr::OuterReferenceColumn(_, _)
-        | Expr::LambdaVariable(_)
         // Wrappers; children are walked separately by `is_cheap_predicate`.
         | Expr::Alias(_)
         // Single-row unary predicates and arithmetic negation.

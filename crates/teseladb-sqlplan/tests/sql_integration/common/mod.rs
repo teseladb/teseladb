@@ -2,51 +2,26 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use std::any::Any;
 #[cfg(test)]
 use std::collections::HashMap;
-use std::fmt::{Debug, Display};
+use std::fmt::Debug;
 use std::{rc::Rc, vec};
 
 use teseladb_columns::datatypes::*;
 use teseladb_sqlplan::common::config::ConfigOptions;
 use teseladb_sqlplan::common::datatype::DataTypeExt;
-use teseladb_sqlplan::common::file_options::file_type::FileType;
-use teseladb_sqlplan::common::{DFSchema, GetExt, Result, TableReference};
+use teseladb_sqlplan::common::{DFSchema, Result, TableReference};
 use teseladb_sqlplan::expr::planner::{ExprPlanner, PlannerResult, TypePlanner};
-use teseladb_sqlplan::expr::{
-    AggregateUDF, Expr, HigherOrderUDF, ScalarUDF, TableSource, WindowUDF,
-};
+use teseladb_sqlplan::expr::{AggregateUDF, Expr, ScalarUDF, TableSource, WindowUDF};
 use teseladb_sqlplan::plan_err;
 use teseladb_sqlplan::sql::planner::ContextProvider;
 
 pub mod functions;
 use functions::make_array;
 
-struct MockCsvType {}
-
-impl GetExt for MockCsvType {
-    fn get_ext(&self) -> String {
-        "csv".to_string()
-    }
-}
-
-impl FileType for MockCsvType {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
-impl Display for MockCsvType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.get_ext())
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct MockSessionState {
     scalar_functions: HashMap<String, Rc<ScalarUDF>>,
-    higher_order_functions: HashMap<String, Rc<HigherOrderUDF>>,
     aggregate_functions: HashMap<String, Rc<AggregateUDF>>,
     expr_planners: Vec<Rc<dyn ExprPlanner>>,
     type_planner: Option<Rc<dyn TypePlanner>>,
@@ -260,10 +235,6 @@ impl ContextProvider for MockContextProvider {
         self.state.scalar_functions.get(name).cloned()
     }
 
-    fn get_higher_order_meta(&self, name: &str) -> Option<Rc<HigherOrderUDF>> {
-        self.state.higher_order_functions.get(name).cloned()
-    }
-
     fn get_aggregate_meta(&self, name: &str) -> Option<Rc<AggregateUDF>> {
         self.state.aggregate_functions.get(name).cloned()
     }
@@ -283,20 +254,12 @@ impl ContextProvider for MockContextProvider {
         &self.state.config_options
     }
 
-    fn get_file_type(&self, _ext: &str) -> Result<Rc<dyn FileType>> {
-        Ok(Rc::new(MockCsvType {}))
-    }
-
     fn create_cte_work_table(&self, _name: &str, schema: SchemaRef) -> Result<Rc<dyn TableSource>> {
         Ok(Rc::new(EmptyTable::new(schema)))
     }
 
     fn udf_names(&self) -> Vec<String> {
         self.state.scalar_functions.keys().cloned().collect()
-    }
-
-    fn higher_order_function_names(&self) -> Vec<String> {
-        self.state.higher_order_functions.keys().cloned().collect()
     }
 
     fn udaf_names(&self) -> Vec<String> {

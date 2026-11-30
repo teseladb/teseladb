@@ -15,12 +15,18 @@ pub trait IntoArrayRef {
 
 /// Batches drawn as a table of text.
 pub fn format_batches(results: &[RecordBatch]) -> Result<impl Display, ArrowError> {
-    let format_options = crate::common::config::FormatOptions::default();
+    let options = teseladb_columns::util::display::FormatOptions::new()
+        .with_display_error(true)
+        .with_null("")
+        .with_date_format(Some("%Y-%m-%d"))
+        .with_datetime_format(Some("%Y-%m-%dT%H:%M:%S%.f"))
+        .with_timestamp_format(Some("%Y-%m-%dT%H:%M:%S%.f"))
+        .with_timestamp_tz_format(None)
+        .with_time_format(Some("%H:%M:%S%.f"))
+        .with_duration_format(teseladb_columns::util::display::DurationFormat::Pretty)
+        .with_types_info(false);
 
-    let arrow_format_options: teseladb_columns::util::display::FormatOptions =
-        (&format_options).try_into().unwrap();
-
-    pretty_format_batches_with_options(results, &arrow_format_options)
+    pretty_format_batches_with_options(results, &options)
 }
 
 /// Compares formatted output of a record batch with an expected

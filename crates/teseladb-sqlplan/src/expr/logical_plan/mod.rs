@@ -3,10 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 pub mod builder;
-mod ddl;
 pub mod display;
-/// Plans that write: copy, insert, update, delete and merge.
-pub mod dml;
 mod extension;
 pub(crate) mod invariants;
 pub mod materialized_cte;
@@ -20,14 +17,6 @@ pub use builder::{
     LogicalPlanBuilder, LogicalPlanBuilderOptions, LogicalTableSource, UNNAMED_TABLE,
     build_asof_join_schema, build_join_schema, requalify_sides_if_needed, table_scan, union,
     wrap_projection_for_join_if_necessary,
-};
-pub use ddl::{
-    CreateCatalog, CreateCatalogSchema, CreateExternalCatalog, CreateExternalTable, CreateFunction,
-    CreateFunctionBody, CreateIndex, CreateMemoryTable, CreateView, DdlStatement, DropCatalog,
-    DropCatalogSchema, DropFunction, DropTable, DropView, OperateFunctionArg,
-};
-pub use dml::{
-    DmlStatement, MergeIntoAction, MergeIntoClause, MergeIntoClauseKind, MergeIntoOp, WriteOp,
 };
 pub use plan::{
     Aggregate, Analyze, AsOfJoin, AsOfMatch, ColumnUnnestList, Distinct, DistinctOn, EmptyRelation,

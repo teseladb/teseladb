@@ -17,23 +17,15 @@
 #[macro_use]
 pub mod macros;
 
-/// The functions and helpers of `macros_lambda`.
-#[macro_use]
-pub mod macros_lambda;
-
 pub mod array_add;
-pub mod array_any_match;
 pub mod array_avg;
 pub mod array_compact;
-pub mod array_filter;
-pub mod array_first;
 pub mod array_has;
 pub mod array_normalize;
 pub mod array_product;
 pub mod array_scale;
 pub mod array_subtract;
 pub mod array_sum;
-pub mod array_transform;
 pub mod arrays_zip;
 pub mod cardinality;
 pub mod concat;
@@ -46,7 +38,6 @@ pub mod expr_ext;
 pub mod extract;
 pub mod flatten;
 pub mod inner_product;
-pub(crate) mod lambda_utils;
 pub mod length;
 pub mod make_array;
 /// The functions and helpers of `map`.
@@ -71,17 +62,14 @@ pub mod utils;
 
 use std::rc::Rc;
 use teseladb_sqlplan::common::Result;
+use teseladb_sqlplan::expr::ScalarUDF;
 use teseladb_sqlplan::expr::registry::FunctionRegistry;
-use teseladb_sqlplan::expr::{HigherOrderUDF, ScalarUDF};
 
 /// Fluent-style API for creating `Expr`s
 pub mod expr_fn {
     pub use super::array_add::array_add;
-    pub use super::array_any_match::array_any_match;
     pub use super::array_avg::array_avg;
     pub use super::array_compact::array_compact;
-    pub use super::array_filter::array_filter;
-    pub use super::array_first::array_first;
     pub use super::array_has::array_has;
     pub use super::array_has::array_has_all;
     pub use super::array_has::array_has_any;
@@ -90,7 +78,6 @@ pub mod expr_fn {
     pub use super::array_scale::array_scale;
     pub use super::array_subtract::array_subtract;
     pub use super::array_sum::array_sum;
-    pub use super::array_transform::array_transform;
     pub use super::arrays_zip::arrays_zip;
     pub use super::cardinality::cardinality;
     pub use super::concat::array_append;
@@ -201,16 +188,6 @@ pub fn all_default_nested_functions() -> Vec<Rc<ScalarUDF>> {
     ]
 }
 
-/// All default higher order functions.
-pub fn all_default_higher_order_functions() -> Vec<Rc<HigherOrderUDF>> {
-    vec![
-        array_any_match::array_any_match_higher_order_function(),
-        array_filter::array_filter_higher_order_function(),
-        array_first::array_first_higher_order_function(),
-        array_transform::array_transform_higher_order_function(),
-    ]
-}
-
 /// Registers all enabled packages with a [`FunctionRegistry`]
 pub fn register_all(registry: &mut dyn FunctionRegistry) -> Result<()> {
     let functions: Vec<Rc<ScalarUDF>> = all_default_nested_functions();
@@ -219,18 +196,12 @@ pub fn register_all(registry: &mut dyn FunctionRegistry) -> Result<()> {
         Ok(()) as Result<()>
     })?;
 
-    let functions: Vec<Rc<HigherOrderUDF>> = all_default_higher_order_functions();
-    functions.into_iter().try_for_each(|function| {
-        registry.register_higher_order_function(function)?;
-        Ok(()) as Result<()>
-    })?;
-
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::scalar::nested::{all_default_higher_order_functions, all_default_nested_functions};
+    use crate::scalar::nested::all_default_nested_functions;
     use std::collections::HashSet;
     use teseladb_sqlplan::common::Result;
 
@@ -239,12 +210,9 @@ mod tests {
         let scalars = all_default_nested_functions();
         let scalars = scalars.iter().map(|s| (s.name(), s.aliases()));
 
-        let lambdas = all_default_higher_order_functions();
-        let lambdas = lambdas.iter().map(|l| (l.name(), l.aliases()));
-
         let mut names = HashSet::new();
 
-        for (name, aliases) in scalars.chain(lambdas) {
+        for (name, aliases) in scalars {
             assert!(
                 names.insert(name.to_string().to_lowercase()),
                 "duplicate function name: {name}",
