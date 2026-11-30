@@ -17,6 +17,7 @@ use crate::common::{
     tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRewriter},
 };
 use crate::expr::execution_props::ExecutionProps;
+use crate::expr::expr::HigherOrderFunction;
 use crate::expr::physical_planning_context::PhysicalPlanningContext;
 use crate::expr::{
     BinaryExpr, Case, ColumnarValue, Expr, ExprSchemable, Like, Operator, Volatility, and,
@@ -619,6 +620,9 @@ impl ConstEvaluator {
             Expr::ScalarFunction(ScalarFunction { func, .. }) => {
                 Self::volatility_ok(func.signature().volatility)
             }
+            Expr::HigherOrderFunction(HigherOrderFunction { func, .. }) => {
+                Self::volatility_ok(func.signature().volatility)
+            }
             Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field }) => {
                 if let (Ok(DataType::Struct(source_fields)), DataType::Struct(target_fields)) =
                     (expr.get_type(&DFSchema::empty()), field.data_type())
@@ -662,7 +666,9 @@ impl ConstEvaluator {
             | Expr::Like { .. }
             | Expr::SimilarTo { .. }
             | Expr::Case(_)
-            | Expr::InList { .. } => true,
+            | Expr::InList { .. }
+            | Expr::Lambda(_)
+            | Expr::LambdaVariable(_) => true,
         }
     }
 

@@ -546,6 +546,7 @@ impl Spanned for Expr {
                 union_spans(object_name.0.iter().map(|i| i.span()).chain(iter::once(token.0.span)))
             }
             Expr::Prior(expr) => expr.span(),
+            Expr::Lambda(_) => Span::empty(),
 
             Expr::MemberOf(member_of) => member_of.value.span().union(&member_of.array.span()),
         }

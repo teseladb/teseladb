@@ -19,6 +19,7 @@
 
 #![warn(clippy::all)]
 
+use teseladb_sqlparse::ast::*;
 use teseladb_sqlparse::dialect::Dialect;
 use test_utils::*;
 
@@ -54,6 +55,100 @@ fn test_lambda_two_params() {
 #[test]
 fn test_lambda_transform() {
     dialect().verified_stmt("SELECT transform(arr, x -> x * 2) FROM t");
+}
+
+/// The lambda argument of `f(arr, <lambda>)`.
+fn lambda_argument(sql: &str) -> LambdaFunction {
+    let call = match dialect().verified_expr(sql) {
+        Expr::Function(call) => call,
+        other => panic!("{sql} is no function call: {other:?}"),
+    };
+    let FunctionArguments::List(list) = call.args else {
+        panic!("{sql} has no list of arguments");
+    };
+    match list.args.into_iter().nth(1) {
+        Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Lambda(lambda)))) => lambda,
+        other => panic!("the second argument of {sql} is no lambda: {other:?}"),
+    }
+}
+
+#[test]
+fn a_word_and_an_arrow_in_an_argument_start_a_lambda_whose_body_is_the_whole_expression() {
+    let lambda = lambda_argument("f(arr, x -> x > 2)");
+    assert_eq!(
+        lambda.params,
+        OneOrManyWithParens::One(LambdaFunctionParameter {
+            name: Ident::new("x"),
+            data_type: None
+        })
+    );
+    assert!(matches!(*lambda.body, Expr::BinaryOp { op: BinaryOperator::Gt, .. }));
+}
+
+#[test]
+fn parenthesized_parameters_make_a_lambda_of_several_parameters() {
+    let lambda = lambda_argument("f(arr, (x, i) -> i > 0)");
+    let names: Vec<&str> = lambda.params.iter().map(|p| p.name.value.as_str()).collect();
+    assert_eq!(names, ["x", "i"]);
+    assert!(matches!(lambda.params, OneOrManyWithParens::Many(_)));
+}
+
+#[test]
+fn a_typed_parameter_keeps_its_type() {
+    let lambda = lambda_argument("f(arr, x INT -> x + 1)");
+    assert_eq!(lambda.params[0].data_type, Some(DataType::Int(None)));
+}
+
+#[test]
+fn a_parenthesized_argument_that_is_no_lambda_stays_an_expression() {
+    dialect().verified_expr("f(arr, (x))");
+    dialect().verified_expr("f(arr, (x, i))");
+    dialect().verified_expr("f(arr, (x + 1) * 2)");
+}
+
+#[test]
+fn nested_lambdas_parse_inside_the_body_of_a_lambda() {
+    let lambda = lambda_argument("f(arr, a -> g(a, b -> b * 2))");
+    let Expr::Function(inner) = *lambda.body else { panic!("the body is no call") };
+    let FunctionArguments::List(list) = inner.args else { panic!("no list of arguments") };
+    assert!(matches!(&list.args[1], FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Lambda(_)))));
+}
+
+#[test]
+fn the_body_of_a_lambda_may_start_another_lambda() {
+    let lambda = lambda_argument("f(arr, v -> w -> w + 1)");
+    let Expr::Lambda(inner) = *lambda.body else { panic!("the body is no lambda") };
+    assert_eq!(inner.params[0].name, Ident::new("w"));
+    assert!(matches!(*inner.body, Expr::BinaryOp { op: BinaryOperator::Plus, .. }));
+}
+
+#[test]
+fn a_lambda_without_parameters_is_an_error_of_the_expression_it_falls_back_to() {
+    let error = teseladb_sqlparse::parser::Parser::parse_sql(
+        &Dialect,
+        "SELECT array_transform([1], () -> 1)",
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "sql parser error: Expected: an expression, found: ) at Line: 1, Column: 30"
+    );
+}
+
+#[test]
+fn a_chain_of_lambdas_deeper_than_the_limit_is_refused_without_recursing_without_end() {
+    let chain: String = (0..5_000).map(|i| format!("p{i} -> ")).collect();
+    let sql = format!("SELECT f(arr, {chain}1)");
+    let error = teseladb_sqlparse::parser::Parser::parse_sql(&Dialect, &sql).unwrap_err();
+    assert_eq!(error, teseladb_sqlparse::parser::ParserError::RecursionLimitExceeded);
+}
+
+#[test]
+fn outside_a_function_argument_the_arrow_is_still_the_json_operator() {
+    assert!(matches!(
+        dialect().verified_expr("a -> 'k'"),
+        Expr::BinaryOp { op: BinaryOperator::Arrow, .. }
+    ));
 }
 
 // --------------------------------

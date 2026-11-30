@@ -8,6 +8,7 @@ use crate::common::HashSet;
 use crate::common::error::{_not_impl_err as not_impl_err, _plan_error as plan_error};
 use crate::common::{HashMap, Result};
 use crate::expr::expr_rewriter::FunctionRewrite;
+use crate::expr::higher_order_function::HigherOrderUDF;
 use crate::expr::planner::ExprPlanner;
 use crate::expr::{AggregateUDF, ScalarUDF, WindowUDF};
 use std::rc::Rc;
@@ -16,6 +17,9 @@ use std::rc::Rc;
 pub trait FunctionRegistry {
     /// Returns names of all available scalar user defined functions.
     fn udfs(&self) -> HashSet<String>;
+
+    /// Returns names of all available higher order user defined functions.
+    fn higher_order_function_names(&self) -> HashSet<String>;
 
     /// Returns names of all available aggregate user defined functions.
     fn udafs(&self) -> HashSet<String>;
@@ -26,6 +30,10 @@ pub trait FunctionRegistry {
     /// Returns a reference to the user defined scalar function (udf) named
     /// `name`.
     fn udf(&self, name: &str) -> Result<Rc<ScalarUDF>>;
+
+    /// Returns a reference to the user defined higher order function named
+    /// `name`.
+    fn higher_order_function(&self, name: &str) -> Result<Rc<HigherOrderUDF>>;
 
     /// Returns a reference to the user defined aggregate function (udaf) named
     /// `name`.
@@ -42,6 +50,17 @@ pub trait FunctionRegistry {
     /// for example if the registry is read only.
     fn register_udf(&mut self, _udf: Rc<ScalarUDF>) -> Result<Option<Rc<ScalarUDF>>> {
         not_impl_err!("Registering ScalarUDF")
+    }
+    /// Registers a new [`HigherOrderUDF`], returning any previously registered
+    /// implementation.
+    ///
+    /// Returns an error (the default) if the function can not be registered,
+    /// for example if the registry is read only.
+    fn register_higher_order_function(
+        &mut self,
+        _function: Rc<HigherOrderUDF>,
+    ) -> Result<Option<Rc<HigherOrderUDF>>> {
+        not_impl_err!("Registering HigherOrderUDF")
     }
     /// Registers a new [`AggregateUDF`], returning any previously registered
     /// implementation.
@@ -67,6 +86,18 @@ pub trait FunctionRegistry {
     /// for example if the registry is read only.
     fn deregister_udf(&mut self, _name: &str) -> Result<Option<Rc<ScalarUDF>>> {
         not_impl_err!("Deregistering ScalarUDF")
+    }
+
+    /// Deregisters a [`HigherOrderUDF`], returning the implementation that was
+    /// deregistered.
+    ///
+    /// Returns an error (the default) if the function can not be deregistered,
+    /// for example if the registry is read only.
+    fn deregister_higher_order_function(
+        &mut self,
+        _name: &str,
+    ) -> Result<Option<Rc<HigherOrderUDF>>> {
+        not_impl_err!("Deregistering HigherOrderUDF")
     }
 
     /// Deregisters a [`AggregateUDF`], returning the implementation that was
@@ -116,6 +147,8 @@ pub struct MemoryFunctionRegistry {
     udafs: HashMap<String, Rc<AggregateUDF>>,
     /// Window Functions
     udwfs: HashMap<String, Rc<WindowUDF>>,
+    /// Higher Order Functions
+    higher_order_functions: HashMap<String, Rc<HigherOrderUDF>>,
 }
 
 impl MemoryFunctionRegistry {
@@ -134,6 +167,13 @@ impl FunctionRegistry for MemoryFunctionRegistry {
         self.udfs.get(name).cloned().ok_or_else(|| plan_error!("Function {name} not found"))
     }
 
+    fn higher_order_function(&self, name: &str) -> Result<Rc<HigherOrderUDF>> {
+        self.higher_order_functions
+            .get(name)
+            .cloned()
+            .ok_or_else(|| plan_error!("Higher Order Function {name} not found"))
+    }
+
     fn udaf(&self, name: &str) -> Result<Rc<AggregateUDF>> {
         self.udafs
             .get(name)
@@ -148,6 +188,12 @@ impl FunctionRegistry for MemoryFunctionRegistry {
     fn register_udf(&mut self, udf: Rc<ScalarUDF>) -> Result<Option<Rc<ScalarUDF>>> {
         Ok(self.udfs.insert(udf.name().to_string(), udf))
     }
+    fn register_higher_order_function(
+        &mut self,
+        function: Rc<HigherOrderUDF>,
+    ) -> Result<Option<Rc<HigherOrderUDF>>> {
+        Ok(self.higher_order_functions.insert(function.name().into(), function))
+    }
     fn register_udaf(&mut self, udaf: Rc<AggregateUDF>) -> Result<Option<Rc<AggregateUDF>>> {
         Ok(self.udafs.insert(udaf.name().into(), udaf))
     }
@@ -157,6 +203,10 @@ impl FunctionRegistry for MemoryFunctionRegistry {
 
     fn expr_planners(&self) -> Vec<Rc<dyn ExprPlanner>> {
         vec![]
+    }
+
+    fn higher_order_function_names(&self) -> HashSet<String> {
+        self.higher_order_functions.keys().cloned().collect()
     }
 
     fn udafs(&self) -> HashSet<String> {

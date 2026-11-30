@@ -16,7 +16,7 @@ use teseladb_sqlplan::expr::planner::{
     ContextProvider, ExprPlanner, PlannerResult, RawFieldAccessExpr,
 };
 use teseladb_sqlplan::expr::{
-    AggregateUDF, Expr, GetFieldAccess, ScalarUDF, TableSource, WindowUDF, lit,
+    AggregateUDF, Expr, GetFieldAccess, HigherOrderUDF, ScalarUDF, TableSource, WindowUDF, lit,
 };
 use teseladb_sqlplan::sql::planner::SqlToRel;
 use teseladb_sqlplan::sql::scope::{StatementKind, kind_of};
@@ -97,6 +97,10 @@ impl ContextProvider for Catalogue {
         None
     }
 
+    fn get_higher_order_meta(&self, _name: &str) -> Option<Rc<HigherOrderUDF>> {
+        None
+    }
+
     fn get_aggregate_meta(&self, _name: &str) -> Option<Rc<AggregateUDF>> {
         None
     }
@@ -114,6 +118,10 @@ impl ContextProvider for Catalogue {
     }
 
     fn udf_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn higher_order_function_names(&self) -> Vec<String> {
         Vec::new()
     }
 

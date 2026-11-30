@@ -4,8 +4,8 @@
 
 use std::rc::Rc;
 
-use crate::physical_expr::ScalarFunctionExpr;
 use crate::physical_expr::scalar_subquery::ScalarSubqueryExpr;
+use crate::physical_expr::{HigherOrderFunctionExpr, ScalarFunctionExpr};
 use crate::physical_expr::{
     PhysicalExpr,
     expressions::{self, Column, Literal, binary, like, similar_to},
@@ -13,17 +13,20 @@ use crate::physical_expr::{
 
 use teseladb_columns::datatypes::Schema;
 use teseladb_sqlplan::common::config::ConfigOptions;
+use teseladb_sqlplan::common::datatype::FieldExt;
 use teseladb_sqlplan::common::metadata::FieldMetadata;
-use teseladb_sqlplan::common::{DFSchema, Result, ScalarValue, ToDFSchema};
+use teseladb_sqlplan::common::{DFSchema, Result, ScalarValue, TableReference, ToDFSchema};
 use teseladb_sqlplan::expr::execution_props::ExecutionProps;
-use teseladb_sqlplan::expr::expr::{Alias, Cast, InList, Placeholder, ScalarFunction};
+use teseladb_sqlplan::expr::expr::{
+    Alias, Cast, HigherOrderFunction, InList, Lambda, LambdaVariable, Placeholder, ScalarFunction,
+};
 use teseladb_sqlplan::expr::physical_planning_context::PhysicalPlanningContext;
 use teseladb_sqlplan::expr::var_provider::VarType;
 use teseladb_sqlplan::expr::var_provider::is_system_variables;
 use teseladb_sqlplan::expr::{
     Between, BinaryExpr, Expr, ExprSchemable, Like, Operator, TryCast, binary_expr, lit,
 };
-use teseladb_sqlplan::{exec_err, not_impl_err, plan_err};
+use teseladb_sqlplan::{exec_err, internal_error, not_impl_err, plan_err, plan_error};
 
 /// [PhysicalExpr] are the physical counterpart to [Expr] used in logical
 /// planning, and can be evaluated directly on a [RecordBatch]. They are
@@ -349,6 +352,118 @@ pub fn create_physical_expr(
         }
         Expr::Placeholder(Placeholder { id, .. }) => {
             exec_err!("Placeholder '{id}' was not provided a value for execution.")
+        }
+        Expr::HigherOrderFunction(invocation @ HigherOrderFunction { func, args }) => {
+            let num_lambdas = args.iter().filter(|arg| matches!(arg, Expr::Lambda(_))).count();
+
+            let mut lambda_parameters = invocation.lambda_parameters(input_dfschema)?.into_iter();
+
+            if num_lambdas > lambda_parameters.len() {
+                return plan_err!(
+                    "{} lambda_parameters returned only {} values for {num_lambdas} lambdas",
+                    func.name(),
+                    lambda_parameters.len()
+                );
+            }
+
+            let lambda_qualifier = 1 + input_dfschema
+                .iter()
+                .filter_map(|(qualifier, _field)| {
+                    qualifier
+                        .and_then(|tbl| tbl.table().strip_prefix("lambda_")?.parse::<usize>().ok())
+                })
+                .max()
+                .unwrap_or_default();
+
+            let qualifier = TableReference::bare(format!("lambda_{lambda_qualifier}"));
+
+            let physical_args = args
+                .iter()
+                .map(|arg| match arg {
+                    Expr::Lambda(lambda) => {
+                        let lambda_parameters = lambda_parameters
+                            .next()
+                            .ok_or_else(|| {
+                                internal_error!(
+                                    "lambda_parameters len should have been checked above"
+                                )
+                            })?
+                            .into_iter()
+                            .zip(&lambda.params)
+                            .map(|(field, name)| {
+                                (Some(qualifier.clone()), field.renamed(name.as_str()))
+                            });
+
+                        let new_fields = input_dfschema
+                            .iter()
+                            .map(|(tbl, field)| (tbl.cloned(), Rc::clone(field)))
+                            .chain(lambda_parameters)
+                            .collect();
+
+                        let lambda_schema = DFSchema::new_with_metadata(
+                            new_fields,
+                            input_dfschema.metadata().clone(),
+                        )?;
+
+                        let planning_ctx = planning_ctx
+                            .clone()
+                            .with_qualified_lambda_variables(&qualifier, &lambda.params);
+
+                        create_physical_expr(arg, &lambda_schema, execution_props, &planning_ctx)
+                    }
+                    _ => create_physical_expr(arg, input_dfschema, execution_props, planning_ctx),
+                })
+                .collect::<Result<_>>()?;
+
+            let config_options = match execution_props.config_options.as_ref() {
+                Some(config_options) => Rc::clone(config_options),
+                None => Rc::new(ConfigOptions::default()),
+            };
+
+            Ok(Rc::new(HigherOrderFunctionExpr::try_new_with_schema(
+                Rc::clone(func),
+                physical_args,
+                input_schema,
+                config_options,
+            )?))
+        }
+        Expr::Lambda(Lambda { params, body }) => expressions::lambda(
+            params,
+            create_physical_expr(body, input_dfschema, execution_props, planning_ctx)?,
+        ),
+        Expr::LambdaVariable(LambdaVariable { name, field, spans: _ }) => {
+            let field =
+                field.as_ref().ok_or_else(|| plan_error!("unresolved LambdaVariable {name}"))?;
+
+            let qualifier = planning_ctx
+                .lambda_variable_qualifier(name)
+                .ok_or_else(|| plan_error!("qualifier for lambda variable {name} not found"))?;
+
+            let index =
+                input_dfschema.index_of_column_by_name(Some(qualifier), name).ok_or_else(|| {
+                    plan_error!("lambda variable {qualifier}.{name} not found in planning schema")
+                })?;
+
+            let schema_field = input_dfschema.field(index);
+
+            // LambdaVariable.field will be made optional as in Expr::Placeholder
+            // and only LambdaVariable.name used, and field.name ignored,
+            // so they're not enforced to match for logical expressions
+            // Rename the field to match the schema one and use it's PartialEq impl instead
+            // of checking property by property and fail if new properties get's added to it.
+            // While not necessary, the sql planner does create lambda vars with matching names,
+            // so this shouldn't allocate with a lambda var from it
+            let renamed_field = Rc::clone(field).renamed(name);
+
+            if &renamed_field != schema_field {
+                return plan_err!(
+                    "LambdaVariable field and schema field mismatch {} != {}",
+                    renamed_field,
+                    schema_field
+                );
+            }
+
+            Ok(Rc::new(expressions::LambdaVariable::new(index, Rc::clone(schema_field))))
         }
         // Window and aggregate functions are evaluated by dedicated plan
         // nodes, never by a physical expression. Reaching this point means

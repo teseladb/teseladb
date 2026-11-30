@@ -13,8 +13,8 @@ use crate::common::{DFSchema, Result, TableReference, config::ConfigOptions};
 use crate::expr::expr::NullTreatment;
 use crate::expr::logical_plan::LogicalPlan;
 use crate::expr::{
-    AggregateUDF, Expr, GetFieldAccess, ScalarUDF, SortExpr, TableSource, WindowFrame,
-    WindowFunctionDefinition, WindowUDF,
+    AggregateUDF, Expr, GetFieldAccess, HigherOrderUDF, ScalarUDF, SortExpr, TableSource,
+    WindowFrame, WindowFunctionDefinition, WindowUDF,
 };
 use teseladb_columns::datatypes::{DataType, Field, FieldRef, SchemaRef};
 use teseladb_sqlparse::ast::{Expr as SQLExpr, Ident, ObjectName, TableAlias, TableFactor};
@@ -75,6 +75,9 @@ pub trait ContextProvider {
     /// Return the scalar function with a given name, if any
     fn get_function_meta(&self, name: &str) -> Option<Rc<ScalarUDF>>;
 
+    /// Return the higher order function with a given name, if any
+    fn get_higher_order_meta(&self, name: &str) -> Option<Rc<HigherOrderUDF>>;
+
     /// Return the aggregate function with a given name, if any
     fn get_aggregate_meta(&self, name: &str) -> Option<Rc<AggregateUDF>>;
 
@@ -101,6 +104,9 @@ pub trait ContextProvider {
 
     /// Return all scalar function names
     fn udf_names(&self) -> Vec<String>;
+
+    /// Return all higher order function names
+    fn higher_order_function_names(&self) -> Vec<String>;
 
     /// Return all aggregate function names
     fn udaf_names(&self) -> Vec<String>;

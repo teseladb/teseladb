@@ -1309,6 +1309,60 @@ impl<'a> Parser<'a> {
         Ok(Some(Expr::Subquery(self.parse_query()?)))
     }
 
+    /// Parses a lambda if one starts here, as an argument of a function: `a -> a * 2`, `a INT -> a * 2` or
+    /// `(a, b) -> a + b`. Only a function's argument reads a lambda, so `a -> 'k'` elsewhere stays the arrow
+    /// operator. A word followed by `->`, or by a word and `->`, is a lambda for certain and its errors are its
+    /// own; after a parenthesis the lambda is tried and the position goes back when it is not one.
+    fn maybe_parse_lambda(&mut self) -> Result<Option<Expr>, ParserError> {
+        match &self.peek_token_ref().token {
+            Token::Word(_)
+                if self.peek_nth_token_ref(1).token == Token::Arrow
+                    || (matches!(self.peek_nth_token_ref(1).token, Token::Word(_))
+                        && self.peek_nth_token_ref(2).token == Token::Arrow) =>
+            {
+                let param = self.parse_lambda_function_parameter()?;
+                self.parse_lambda_body(OneOrManyWithParens::One(param)).map(Some)
+            }
+            Token::LParen => self.maybe_parse(|p| {
+                p.expect_token(&Token::LParen)?;
+                let params = p.parse_comma_separated(|p| p.parse_lambda_function_parameter())?;
+                p.expect_token(&Token::RParen)?;
+                p.parse_lambda_body(OneOrManyWithParens::Many(params))
+            }),
+            _ => Ok(None),
+        }
+    }
+
+    /// Parses the `-> body` of a lambda of `params`. The body may itself start a lambda (`v -> w -> w`), as the
+    /// original reads it, so that the planner refuses it in its words rather than reading an arrow operator.
+    fn parse_lambda_body(
+        &mut self,
+        params: OneOrManyWithParens<LambdaFunctionParameter>,
+    ) -> Result<Expr, ParserError> {
+        // A lambda is a level of nesting: a chain of lambdas meets the depth limit like any other (FR-008).
+        let _guard = self.recursion_counter.try_decrease()?;
+        self.expect_token(&Token::Arrow)?;
+        let body = match self.maybe_parse_lambda()? {
+            Some(lambda) => lambda,
+            None => self.parse_expr()?,
+        };
+        Ok(Expr::Lambda(LambdaFunction {
+            params,
+            body: Box::new(body),
+            syntax: LambdaSyntax::Arrow,
+        }))
+    }
+
+    /// Parses a single parameter of a lambda function, with optional typing.
+    fn parse_lambda_function_parameter(&mut self) -> Result<LambdaFunctionParameter, ParserError> {
+        let name = self.parse_identifier()?;
+        let data_type = match &self.peek_token_ref().token {
+            Token::Word(_) => self.maybe_parse(|p| p.parse_data_type())?,
+            _ => None,
+        };
+        Ok(LambdaFunctionParameter { name, data_type })
+    }
+
     /// Tries to parse the body of an [ODBC escaping sequence]
     /// i.e. without the enclosing braces
     /// Currently implemented:
@@ -7202,6 +7256,9 @@ impl<'a> Parser<'a> {
         })?;
         if let Some(arg) = arg {
             return Ok(arg);
+        }
+        if let Some(lambda) = self.maybe_parse_lambda()? {
+            return Ok(FunctionArg::Unnamed(FunctionArgExpr::Expr(lambda)));
         }
         let wildcard_expr = self.parse_wildcard_expr()?;
         let arg_expr = self.function_arg_expr_from_wildcard(wildcard_expr)?;

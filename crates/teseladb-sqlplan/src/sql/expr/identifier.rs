@@ -9,6 +9,7 @@ use crate::common::error::{
     _plan_err as plan_err, _plan_error as plan_error,
 };
 use crate::common::{Column, DFSchema, Result, Span, TableReference};
+use crate::expr::expr::LambdaVariable;
 use crate::expr::planner::PlannerResult;
 use crate::expr::{Case, Expr};
 use std::rc::Rc;
@@ -45,6 +46,17 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             // compound identifiers, but this is not a compound
             // identifier. (e.g. it is "foo.bar" not foo.bar)
             let normalize_ident = self.ident_normalizer.normalize(id);
+
+            // lambdas parameters have higher precedence
+            if let Some(field) = planner_context.lambda_parameters().get(&normalize_ident) {
+                let mut lambda_var = LambdaVariable::new(normalize_ident, Some(Rc::clone(field)));
+                if self.options.collect_spans
+                    && let Some(span) = Span::try_from_sqlparser_span(id_span)
+                {
+                    lambda_var.spans_mut().add_span(span);
+                }
+                return Ok(Expr::LambdaVariable(lambda_var));
+            }
 
             // Check for qualified field with unqualified name
             if let Ok((qualifier, _)) =

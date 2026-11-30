@@ -17,7 +17,7 @@ use teseladb_sqlplan::common::{Result as PlanResult, SqlError, TableReference};
 use teseladb_sqlplan::expr::logical_plan::builder::table_source;
 use teseladb_sqlplan::expr::planner::{ContextProvider, ExprPlanner};
 use teseladb_sqlplan::expr::registry::{FunctionRegistry, MemoryFunctionRegistry};
-use teseladb_sqlplan::expr::{AggregateUDF, ScalarUDF, TableSource, WindowUDF};
+use teseladb_sqlplan::expr::{AggregateUDF, HigherOrderUDF, ScalarUDF, TableSource, WindowUDF};
 
 use crate::schema::{SchemaError, Source, SqlSchema};
 use crate::types::DATE_ZONE;
@@ -202,6 +202,8 @@ fn property_of(data_type: &DataType) -> Result<Document, SchemaError> {
 /// identity, so every statement of a thread sees the same ones.
 struct Functions {
     scalars: BTreeMap<String, Rc<ScalarUDF>>,
+    /// The functions over lambdas: `array_transform`, `array_filter`, `array_any_match`, `array_first`.
+    higher_order: BTreeMap<String, Rc<HigherOrderUDF>>,
     aggregates: BTreeMap<String, Rc<AggregateUDF>>,
     windows: BTreeMap<String, Rc<WindowUDF>>,
     planners: Vec<Rc<dyn ExprPlanner>>,
@@ -241,6 +243,9 @@ impl Functions {
         scalars.extend(crate::introspection::values::functions());
         Self {
             scalars: by_name(scalars, |f| all_names(f.name(), f.aliases())),
+            higher_order: by_name(scalar::nested::all_default_higher_order_functions(), |f| {
+                all_names(f.name(), f.aliases())
+            }),
             aggregates: by_name(aggregate::all_default_aggregate_functions(), |f| {
                 all_names(f.name(), f.aliases())
             }),
@@ -269,6 +274,9 @@ fn registry_of(functions: &Functions) -> Rc<dyn FunctionRegistry> {
     // Registering in memory cannot fail; the names are those of the planner, lower case.
     for f in functions.scalars.values() {
         let _ = registry.register_udf(Rc::clone(f));
+    }
+    for f in functions.higher_order.values() {
+        let _ = registry.register_higher_order_function(Rc::clone(f));
     }
     for f in functions.aggregates.values() {
         let _ = registry.register_udaf(Rc::clone(f));
@@ -374,6 +382,10 @@ impl ContextProvider for StatementCatalog {
         self.statement_functions.get(name).or_else(|| self.functions.scalars.get(name)).cloned()
     }
 
+    fn get_higher_order_meta(&self, name: &str) -> Option<Rc<HigherOrderUDF>> {
+        self.functions.higher_order.get(name).cloned()
+    }
+
     fn get_aggregate_meta(&self, name: &str) -> Option<Rc<AggregateUDF>> {
         self.functions.aggregates.get(name).cloned()
     }
@@ -394,6 +406,10 @@ impl ContextProvider for StatementCatalog {
         let mut names: Vec<String> = self.functions.scalars.keys().cloned().collect();
         names.extend(self.statement_functions.keys().cloned());
         names
+    }
+
+    fn higher_order_function_names(&self) -> Vec<String> {
+        self.functions.higher_order.keys().cloned().collect()
     }
 
     fn udaf_names(&self) -> Vec<String> {

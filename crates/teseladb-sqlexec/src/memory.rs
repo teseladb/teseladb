@@ -16,7 +16,9 @@ use teseladb_sqlplan::common::config::ConfigOptions;
 use teseladb_sqlplan::common::{Result, SqlError, TableReference};
 use teseladb_sqlplan::expr::logical_plan::builder::table_source;
 use teseladb_sqlplan::expr::planner::{ContextProvider, ExprPlanner};
-use teseladb_sqlplan::expr::{AggregateUDF, LogicalPlan, ScalarUDF, TableSource, WindowUDF};
+use teseladb_sqlplan::expr::{
+    AggregateUDF, HigherOrderUDF, LogicalPlan, ScalarUDF, TableSource, WindowUDF,
+};
 use teseladb_sqlplan::optimizer::evaluator::set_physical_expr_creator;
 use teseladb_sqlplan::optimizer::{Analyzer, Optimizer, OptimizerConfig, OptimizerContext};
 use teseladb_sqlplan::sql::planner::SqlToRel;
@@ -33,6 +35,7 @@ use crate::stage::RangeInfo;
 pub struct MemoryCatalogue {
     tables: HashMap<String, (SchemaRef, Vec<Batch>, Vec<RangeInfo>)>,
     scalars: HashMap<String, Rc<ScalarUDF>>,
+    higher_order: HashMap<String, Rc<HigherOrderUDF>>,
     aggregates: HashMap<String, Rc<AggregateUDF>>,
     windows: HashMap<String, Rc<WindowUDF>>,
     planners: Vec<Rc<dyn ExprPlanner>>,
@@ -95,6 +98,14 @@ impl MemoryCatalogue {
                     .collect()
             },
         );
+        let higher_order = by_name(
+            teseladb_sqlfn::scalar::nested::all_default_higher_order_functions(),
+            |function: &HigherOrderUDF| {
+                std::iter::once(function.name().to_owned())
+                    .chain(function.aliases().iter().cloned())
+                    .collect()
+            },
+        );
         let aggregates = by_name(
             teseladb_sqlfn::aggregate::all_default_aggregate_functions(),
             |function: &AggregateUDF| {
@@ -114,6 +125,7 @@ impl MemoryCatalogue {
         Self {
             tables: <HashMap<_, _>>::default(),
             scalars,
+            higher_order,
             aggregates,
             windows,
             planners: expr_planners(),
@@ -237,6 +249,10 @@ impl ContextProvider for MemoryCatalogue {
         self.scalars.get(name).cloned()
     }
 
+    fn get_higher_order_meta(&self, name: &str) -> Option<Rc<HigherOrderUDF>> {
+        self.higher_order.get(name).cloned()
+    }
+
     fn get_aggregate_meta(&self, name: &str) -> Option<Rc<AggregateUDF>> {
         self.aggregates.get(name).cloned()
     }
@@ -259,6 +275,10 @@ impl ContextProvider for MemoryCatalogue {
 
     fn udf_names(&self) -> Vec<String> {
         self.scalars.keys().cloned().collect()
+    }
+
+    fn higher_order_function_names(&self) -> Vec<String> {
+        self.higher_order.keys().cloned().collect()
     }
 
     fn udaf_names(&self) -> Vec<String> {
@@ -286,6 +306,10 @@ impl ContextProvider for StatementScope<'_> {
         self.seeded.get(name).cloned().or_else(|| self.catalogue.get_function_meta(name))
     }
 
+    fn get_higher_order_meta(&self, name: &str) -> Option<Rc<HigherOrderUDF>> {
+        self.catalogue.get_higher_order_meta(name)
+    }
+
     fn get_aggregate_meta(&self, name: &str) -> Option<Rc<AggregateUDF>> {
         self.catalogue.get_aggregate_meta(name)
     }
@@ -308,6 +332,10 @@ impl ContextProvider for StatementScope<'_> {
 
     fn udf_names(&self) -> Vec<String> {
         self.catalogue.udf_names()
+    }
+
+    fn higher_order_function_names(&self) -> Vec<String> {
+        self.catalogue.higher_order_function_names()
     }
 
     fn udaf_names(&self) -> Vec<String> {

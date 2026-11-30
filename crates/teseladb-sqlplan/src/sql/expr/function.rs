@@ -5,21 +5,26 @@
 use crate::sql::planner::{ContextProvider, PlannerContext, SqlToRel};
 
 use crate::common::error::{
-    _internal_error as internal_error, _not_impl_err as not_impl_err, _plan_err as plan_err,
-    _plan_error as plan_error,
+    _internal_err as internal_err, _internal_error as internal_error,
+    _not_impl_err as not_impl_err, _plan_err as plan_err, _plan_error as plan_error,
 };
-use crate::common::{DFSchema, Dependency, Diagnostic, Result, Span};
+use crate::common::{DFSchema, Dependency, Diagnostic, HashSet, Result, Span, datatype::FieldExt};
 use crate::expr::{
-    Expr, ExprSchemable, SortExpr, WindowFrame, WindowFunctionDefinition,
+    Expr, ExprSchemable, HigherOrderUDF, LambdaParametersProgress, SortExpr, ValueOrLambda,
+    WindowFrame, WindowFunctionDefinition,
     arguments::ArgumentName,
-    expr::{self, NullTreatment, ScalarFunction, Unnest, WildcardOptions, WindowFunction},
+    expr::{
+        self, HigherOrderFunction, Lambda, NullTreatment, ScalarFunction, Unnest, WildcardOptions,
+        WindowFunction,
+    },
     planner::{PlannerResult, RawAggregateExpr, RawScalarExpr, RawWindowExpr},
+    type_coercion::functions::value_fields_with_higher_order_udf,
 };
-use teseladb_columns::datatypes::DataType;
+use teseladb_columns::datatypes::{DataType, FieldRef};
 use teseladb_sqlparse::ast::{
     DuplicateTreatment, Expr as SQLExpr, Function as SQLFunction, FunctionArg, FunctionArgExpr,
-    FunctionArgumentClause, FunctionArgumentList, FunctionArguments, ObjectName, OrderByExpr,
-    Spanned, WindowType,
+    FunctionArgumentClause, FunctionArgumentList, FunctionArguments, LambdaFunction,
+    LambdaFunctionParameter, ObjectName, OrderByExpr, Spanned, WindowType,
 };
 
 /// Suggest a valid function based on an invalid input function name
@@ -39,6 +44,7 @@ pub fn suggest_valid_function(
     } else {
         // All scalar functions and aggregate functions
         valid_funcs.extend(ctx.udf_names());
+        valid_funcs.extend(ctx.higher_order_function_names());
         valid_funcs.extend(ctx.udaf_names());
     }
     find_closest_match(valid_funcs, input_function_name)
@@ -330,6 +336,24 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 let verbose_alias = format!("{name}({arg_names})");
 
                 return Ok(Expr::ScalarFunction(inner).alias(verbose_alias));
+            }
+        }
+
+        if let Some(fm) = self.context_provider.get_higher_order_meta(&name) {
+            let args = self.higher_order_args_to_expr(&fm, args, schema, planner_context)?;
+            let inner = HigherOrderFunction::new(fm, args);
+
+            if name.eq_ignore_ascii_case(inner.name()) {
+                return Ok(Expr::HigherOrderFunction(inner));
+            } else {
+                // If the function is called by an alias, a verbose string representation is created
+                // (e.g., "my_alias(arg1, arg2)") and the expression is wrapped in an `Alias`
+                // to ensure the output column name matches the user's query.
+                let arg_names =
+                    inner.args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>().join(",");
+                let verbose_alias = format!("{name}({arg_names})");
+
+                return Ok(Expr::HigherOrderFunction(inner).alias(verbose_alias));
             }
         }
 
@@ -714,6 +738,192 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         }
     }
 
+    /// The arguments of a call to the function over lambdas `fm`. The other arguments are planned first, so that
+    /// their types tell the function the parameters of its lambdas (`HigherOrderUDFImpl::lambda_parameters`); then
+    /// each lambda is planned with its parameters in scope. A function may need the type of one lambda's body to
+    /// know the parameters of another, so it is asked again, at most `lambda_parameters_max_iterations` times.
+    fn higher_order_args_to_expr(
+        &self,
+        fm: &HigherOrderUDF,
+        args: Vec<FunctionArg>,
+        schema: &DFSchema,
+        planner_context: &mut PlannerContext,
+    ) -> Result<Vec<Expr>> {
+        let partially_planned = args
+            .into_iter()
+            .map(|a| match a {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(SQLExpr::Lambda(lambda))) => {
+                    if !all_unique(&lambda.params) {
+                        return plan_err!(
+                            "lambda parameters names must be unique, got {}",
+                            lambda.params
+                        );
+                    }
+                    Ok(ExprOrLambda::Lambda(lambda))
+                }
+                _ => Ok(ExprOrLambda::Expr(self.sql_fn_arg_to_logical_expr(
+                    a,
+                    schema,
+                    planner_context,
+                )?)),
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let current_fields = partially_planned
+            .iter()
+            .map(|e| match e {
+                ExprOrLambda::Expr(expr) => Ok(ValueOrLambda::Value(expr.to_field(schema)?.1)),
+                ExprOrLambda::Lambda(_) => Ok(ValueOrLambda::Lambda(())),
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        // coerce fields because coercion may alter the lambda parameters
+        let mut fields = value_fields_with_higher_order_udf(&current_fields, fm)?
+            .into_iter()
+            .map(|arg| match arg {
+                ValueOrLambda::Value(value) => ValueOrLambda::Value(value),
+                ValueOrLambda::Lambda(()) => ValueOrLambda::Lambda(None),
+            })
+            .collect::<Vec<_>>();
+
+        let lambda_count =
+            partially_planned.iter().filter(|a| matches!(a, ExprOrLambda::Lambda(_))).count();
+        let limit = fm.signature().lambda_parameters_max_iterations;
+        let mut step = 0;
+
+        loop {
+            match fm.lambda_parameters(step, &fields)? {
+                LambdaParametersProgress::Partial(params) => {
+                    check_lambda_count(fm, params.len(), lambda_count)?;
+                    self.plan_known_lambda_fields(
+                        &partially_planned,
+                        &mut fields,
+                        params,
+                        schema,
+                        planner_context,
+                    )?;
+                }
+                LambdaParametersProgress::Complete(params) => {
+                    check_lambda_count(fm, params.len(), lambda_count)?;
+                    let mut params = params.into_iter();
+                    return partially_planned
+                        .into_iter()
+                        .map(|arg| match arg {
+                            ExprOrLambda::Expr(expr) => Ok(expr),
+                            ExprOrLambda::Lambda(lambda) => {
+                                let params = params.next().ok_or_else(|| {
+                                    internal_error!("params len should have been checked above")
+                                })?;
+                                Ok(Expr::Lambda(self.sql_lambda_to_logical_lambda(
+                                    planner_context,
+                                    schema,
+                                    lambda,
+                                    params,
+                                )?))
+                            }
+                        })
+                        .collect();
+                }
+            }
+
+            step += 1;
+
+            if step > limit {
+                return plan_err!(
+                    "{} lambda_parameters called {limit} times without completion",
+                    fm.name()
+                );
+            }
+        }
+    }
+
+    /// One step of a partial answer of `lambda_parameters`: each lambda whose parameters are known is planned to
+    /// learn the field of its body, which the function is told at the next step.
+    fn plan_known_lambda_fields(
+        &self,
+        partially_planned: &[ExprOrLambda],
+        fields: &mut [ValueOrLambda<FieldRef, Option<FieldRef>>],
+        params: Vec<Option<Vec<FieldRef>>>,
+        schema: &DFSchema,
+        planner_context: &mut PlannerContext,
+    ) -> Result<()> {
+        let mut params = params.into_iter();
+
+        for (arg, field) in std::iter::zip(partially_planned, fields.iter_mut()) {
+            match (arg, field) {
+                (ExprOrLambda::Lambda(lambda), ValueOrLambda::Lambda(field)) => {
+                    let params = params.next().ok_or_else(|| {
+                        internal_error!("params len should have been checked above")
+                    })?;
+                    if let Some(params) = params {
+                        let lambda = self.sql_lambda_to_logical_lambda(
+                            planner_context,
+                            schema,
+                            lambda.clone(),
+                            params,
+                        )?;
+
+                        *field = Some(lambda.body.to_field(schema)?.1);
+                    }
+                }
+                (ExprOrLambda::Expr(_), ValueOrLambda::Value(_)) => {} // nothing to do
+                (ExprOrLambda::Expr(_), ValueOrLambda::Lambda(_)) => {
+                    return internal_err!(
+                        "value_fields_with_higher_order_udf returned a value for a lambda argument"
+                    );
+                }
+                (ExprOrLambda::Lambda(_), ValueOrLambda::Value(_)) => {
+                    return internal_err!(
+                        "value_fields_with_higher_order_udf returned a lambda for a value argument"
+                    );
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// The lambda of the statement as a lambda of the plan, its body planned with `lambda_params`, the parameters
+    /// the function gives it, in scope under the names the lambda gives them.
+    fn sql_lambda_to_logical_lambda(
+        &self,
+        planner_context: &mut PlannerContext,
+        schema: &DFSchema,
+        lambda: LambdaFunction,
+        lambda_params: Vec<FieldRef>,
+    ) -> Result<Lambda> {
+        if lambda.params.len() > lambda_params.len() {
+            return plan_err!(
+                "lambda defined {} params but UDF support only {}",
+                lambda.params.len(),
+                lambda_params.len()
+            );
+        }
+
+        if lambda.params.iter().any(|p| p.data_type.is_some()) {
+            return not_impl_err!("Lambda parameters with explicit data types are not supported");
+        }
+        let params: Vec<String> = lambda
+            .params
+            .iter()
+            .map(|p| crate::sql::utils::normalize_ident(p.name.clone()))
+            .collect();
+
+        let lambda_parameters = std::iter::zip(lambda_params, &params)
+            .map(|(f, n): (FieldRef, &String)| f.renamed(n.as_str()));
+
+        let mut planner_context = planner_context.clone().with_lambda_parameters(lambda_parameters);
+
+        Ok(Lambda {
+            params,
+            body: Box::new(self.sql_expr_to_logical_expr(
+                *lambda.body,
+                schema,
+                &mut planner_context,
+            )?),
+        })
+    }
+
     fn sql_fn_arg_to_logical_expr(
         &self,
         sql: FunctionArg,
@@ -844,5 +1054,71 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 plan_err!("unnest() can only be applied to array, struct and null")
             }
         }
+    }
+}
+
+/// An argument of a call to a function over lambdas: planned, or a lambda of the statement whose parameters the
+/// function has yet to give.
+enum ExprOrLambda {
+    Expr(Expr),
+    Lambda(LambdaFunction),
+}
+
+/// An error unless `lambda_parameters` of `fm` gave the parameters of as many lambdas as the call has.
+fn check_lambda_count(fm: &HigherOrderUDF, given: usize, lambda_count: usize) -> Result<()> {
+    if given != lambda_count {
+        return plan_err!(
+            "{} lambda_parameters returned {given} lambdas but {lambda_count} expected",
+            fm.name()
+        );
+    }
+    Ok(())
+}
+
+/// After normalization with [normalize_ident], check whether all params are unique
+///
+/// [normalize_ident]: crate::sql::utils::normalize_ident
+fn all_unique(params: &[LambdaFunctionParameter]) -> bool {
+    match params.len() {
+        0 | 1 => true,
+        2 => {
+            crate::sql::utils::normalize_ident(params[0].name.clone())
+                != crate::sql::utils::normalize_ident(params[1].name.clone())
+        }
+        _ => {
+            let mut set = HashSet::with_capacity_and_hasher(params.len(), Default::default());
+
+            params
+                .iter()
+                .map(|p| crate::sql::utils::normalize_ident(p.name.clone()))
+                .all(|p| set.insert(p))
+        }
+    }
+}
+
+#[cfg(test)]
+mod lambda_tests {
+    use super::all_unique;
+    use teseladb_sqlparse::ast::{Ident, LambdaFunctionParameter};
+
+    fn params(names: &[&str]) -> Vec<LambdaFunctionParameter> {
+        names
+            .iter()
+            .map(|name| LambdaFunctionParameter { name: Ident::new(*name), data_type: None })
+            .collect()
+    }
+
+    #[test]
+    fn parameters_with_different_names_are_unique() {
+        assert!(all_unique(&params(&[])));
+        assert!(all_unique(&params(&["a"])));
+        assert!(all_unique(&params(&["a", "b"])));
+        assert!(all_unique(&params(&["a", "b", "c"])));
+    }
+
+    #[test]
+    fn a_repeated_parameter_name_is_found_in_two_or_more_parameters() {
+        assert!(!all_unique(&params(&["a", "a"])));
+        assert!(!all_unique(&params(&["a", "b", "a"])));
     }
 }
