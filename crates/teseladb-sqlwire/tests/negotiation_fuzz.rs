@@ -4,7 +4,7 @@
 //! statement changes. Whatever arrives, the connection writes whole messages; an undamaged start is answered with
 //! `NegotiateProtocolVersion` exactly when it asked for more than 3.0 or sent options, then with the SASL offer or
 //! the error its parameters give; and each reported change reaches the client once, in order, before the
-//! statement's end.
+//! statement's end, but one with a NUL, which is never announced.
 //!
 //! By default a fixed number of inputs from fixed seeds; `TESELADB_FUZZ_SECS=<n>` runs `n` seconds with seeds that
 //! change every batch (`scripts/fuzz-sql-24h.sh`), and `TESELADB_FUZZ_SEED` replays one seed.
@@ -47,7 +47,8 @@ const REPORTED: [&str; 8] = [
     "server_version",
     "search_path",
 ];
-/// The characters of drawn names and values: never a NUL, which ends a string of the protocol.
+/// The characters of drawn names and values: never a NUL, which ends a string of the protocol (the reported values
+/// get one now and then on purpose).
 const CHARS: [char; 12] = ['a', 'Z', '_', '.', '=', ' ', '-', '\\', '/', 'ñ', '字', '😀'];
 
 fn budget() -> Budget {
@@ -230,8 +231,20 @@ fn each_reported_change_reaches_the_client_once_in_order_before_the_statements_e
                     } else {
                         text(rng, 12)
                     };
-                    (name, text(rng, 16))
+                    let mut value = text(rng, 16);
+                    if rng.random_bool(0.1) {
+                        // A NUL, which the engine should never report: the connection must not announce it.
+                        let at = rng.random_range(0..=value.chars().count());
+                        let at = value.char_indices().nth(at).map_or(value.len(), |(i, _)| i);
+                        value.insert(at, '\0');
+                    }
+                    (name, value)
                 })
+                .collect();
+            let announced: Vec<(String, String)> = changes
+                .iter()
+                .filter(|(name, value)| !name.contains('\0') && !value.contains('\0'))
+                .cloned()
                 .collect();
             let answer = match rng.random_range(0..3u8) {
                 0 => {
@@ -269,7 +282,7 @@ fn each_reported_change_reaches_the_client_once_in_order_before_the_statements_e
                     _ => None,
                 })
                 .collect();
-            assert_eq!(reported, changes, "{answer:?}");
+            assert_eq!(reported, announced, "{answer:?}");
             let last_status =
                 answer.iter().rposition(|m| matches!(m, Backend::ParameterStatus { .. }));
             let end = answer.iter().position(|m| matches!(m, Backend::CommandComplete(_)));

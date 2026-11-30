@@ -70,6 +70,25 @@ fn every_message_the_client_sends_is_read_as_it_is_written() {
     frontend_round_trip(Frontend::FunctionCall(vec![0, 0, 0, 1]));
 }
 
+/// A string of the protocol ends at its NUL: one the node would write with a NUL inside is written up to it, so
+/// that the message stays whole and the client reads the rest of it as written.
+#[test]
+fn a_string_with_a_nul_character_is_written_up_to_it_and_the_message_stays_whole() {
+    let mut bytes = Vec::new();
+    Backend::ParameterStatus { name: "application_name".into(), value: "a\0b".into() }
+        .write(&mut bytes);
+    Backend::ErrorResponse(vec![(b'S', "ERROR".into()), (b'M', "x\0y\0z".into())])
+        .write(&mut bytes);
+    let (first, used) = read_backend(&bytes).expect("reads").expect("whole");
+    assert_eq!(
+        first,
+        Backend::ParameterStatus { name: "application_name".into(), value: "a".into() }
+    );
+    let (second, rest) = read_backend(&bytes[used..]).expect("reads").expect("whole");
+    assert_eq!(second, Backend::ErrorResponse(vec![(b'S', "ERROR".into()), (b'M', "x".into())]));
+    assert_eq!(used + rest, bytes.len());
+}
+
 #[test]
 fn every_message_the_node_sends_is_read_as_it_is_written() {
     backend_round_trip(Backend::AuthenticationOk);

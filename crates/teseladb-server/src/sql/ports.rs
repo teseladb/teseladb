@@ -1066,6 +1066,22 @@ mod tests {
         assert!(Failure::of(&Document::new().with("ok", 1.0)).is_none());
     }
 
+    /// A `SET` of a value with a NUL is refused by the session's variables; through the SQL command the BI port
+    /// gives it `22023`, and its message carries no NUL.
+    #[test]
+    fn a_session_variable_with_a_nul_character_is_refused_as_an_invalid_parameter_value() {
+        let refused =
+            teseladb_sql::vars::Vars::default().set("application_name", "a\0b").unwrap_err();
+        let error = teseladb_wire::commands::sql::command_error(&refused.into());
+        let reply = Document::new()
+            .with("ok", 0.0)
+            .with("errmsg", error.errmsg.clone())
+            .with("code", error.code.code);
+        let f = Failure::of(&reply).unwrap();
+        assert_eq!(f.sqlstate(), "22023", "{}", f.message);
+        assert!(!f.message.contains('\0'), "{:?}", f.message);
+    }
+
     #[test]
     fn the_command_of_a_port_carries_its_parameters_batch_and_session() {
         let c = command("SELECT $1", vec![Value::Int64(3)], Some(0), Some([7; 16]));

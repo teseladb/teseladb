@@ -113,8 +113,15 @@ const PLANNER_OPTION_PREFIX: &str = "teseladb.";
 /// sets it: by its type (`true`/`false`, a number of its width, one of the values of an enumeration) with the
 /// original's words. A name under the planner's prefix that the planner does not keep (the original's options the
 /// node does not read, D-204) is kept without an effect, as any other variable.
+///
+/// A name or a value with a NUL is refused whatever the variable: a NUL ends a string of the BI protocol, so such a
+/// value would be announced cut (`ParameterStatus`) or cut the message that carries it. The refusal writes the NUL
+/// as `\0`, so that its own message carries none.
 fn check(name: &str, value: &str) -> Result<(), VarError> {
-    let refused = || VarError::Value { name: name.to_owned(), value: value.to_owned() };
+    let refused = || VarError::Value { name: without_nul(name), value: without_nul(value) };
+    if name.contains('\0') || value.contains('\0') {
+        return Err(refused());
+    }
     match name {
         TIME_ZONE => Tz::from_str(value).map(drop).map_err(|_| refused()),
         STATEMENT_TIMEOUT => parse_duration_ms(value).map(drop).ok_or_else(refused),
@@ -124,6 +131,11 @@ fn check(name: &str, value: &str) -> Result<(), VarError> {
         }
         _ => Ok(()),
     }
+}
+
+/// `text` with each NUL written as `\0`.
+fn without_nul(text: &str) -> String {
+    text.replace('\0', "\\0")
 }
 
 impl Vars {
