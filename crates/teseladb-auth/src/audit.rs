@@ -42,6 +42,7 @@ macro_rules! audit_types {
 audit_types! {
     AddShard => "addShard",
     ApplicationMessage => "applicationMessage",
+    ArchiveRotateKey => "archiveRotateKey",
     AuditConfigure => "auditConfigure",
     AuthCheck => "authCheck",
     Authenticate => "authenticate",
