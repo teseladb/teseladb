@@ -1171,6 +1171,15 @@ impl RawNode {
                 }
             })
             .collect();
+        // Faulty variant (025 T197): the permanent learners' log counts for the majority.
+        #[cfg(teseladb_bug = "learner_counts")]
+        matched.extend(
+            self.conf
+                .learners
+                .iter()
+                .filter(|l| self.is_permanent_learner(**l))
+                .map(|l| self.prs.get(l).map_or(0, |p| p.matched)),
+        );
         matched.sort_unstable_by(|a, b| b.cmp(a));
         // A configuration always has a voter, and `quorum() <= voters`.
         let idx = matched[self.quorum() - 1];
