@@ -388,7 +388,7 @@ fn a_statement_reaches_the_node_for_the_archive_and_the_sql_and_runs_no_sql_stat
         let refused = b.sql_run(select_one()).unwrap_err();
         assert_eq!(refused.code.code, 263, "{refused:?}");
         assert_eq!(refused.errmsg, "Cannot run 'sql' in a multi-document transaction.");
-        let refused = b.sql_open(select_one()).err().expect("refused");
+        let Err(refused) = b.sql_open(select_one()) else { panic!("the cursor was not refused") };
         assert_eq!(refused.code.code, 263, "{refused:?}");
         None
     });
