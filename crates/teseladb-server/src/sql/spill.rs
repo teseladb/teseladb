@@ -125,6 +125,24 @@ pub struct SqlSpill {
     most_files: usize,
 }
 
+impl Drop for SqlSpill {
+    /// A store dropped without its [`SqlSpill::clear`] (a drive lost with a coroutine that failed): its files go now,
+    /// removed from this thread (a rare path, so the blocking removal is taken), and their bytes stop counting in the
+    /// node's temporary store. A cleared store has no file left and does nothing here.
+    fn drop(&mut self) {
+        if self.files.is_empty() {
+            return;
+        }
+        let Some(temp) = self.temp.clone() else { return };
+        let paths: Vec<PathBuf> = self.files.values().map(|f| temp.root().join(&f.path)).collect();
+        drop(self.clear());
+        for path in paths {
+            // One that cannot go stays until the node's next start removes it.
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 fn internal(message: impl Into<String>) -> IoResult {
     IoResult::Failed { code: INTERNAL_ERROR, message: message.into() }
 }
@@ -598,6 +616,27 @@ mod tests {
         assert_eq!(back, more, "another file of the statement, numbered on its own");
         assert_eq!(names(&mut disk).len(), 1, "the removed file is gone, the other stays");
         assert_eq!(spill.written_bytes(), (chunks[0].len() + chunks[1].len()) as u64);
+    }
+
+    #[test]
+    fn a_store_dropped_without_its_clear_removes_its_files_and_gives_their_bytes_back() {
+        // A drive lost with its coroutine: nobody runs the store's clear. The files on the volume (here one made by
+        // hand where the executor would have made it) go with the store, and the temporary store stops counting them.
+        let root = std::env::temp_dir().join(format!("sql-spill-drop-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let t = Arc::new(TempStore::new(root.clone(), root.clone(), None));
+        t.measured(Space { free: 600 << 20, total: 1 << 30 });
+        let mut disk = MemDisk::new();
+        let mut spill = SqlSpill::new(Some(Arc::clone(&t)));
+        let request = IoRequest::SpillWrite { file: SpillFile(3), chunk: b"rows".to_vec() };
+        assert!(matches!(execute(&mut spill, &mut disk, request), IoResult::Written { .. }));
+        let name = names(&mut disk).remove(0);
+        std::fs::write(root.join(&name), b"rows").unwrap();
+        assert_eq!(t.held(), 4);
+        drop(spill);
+        assert_eq!(t.held(), 0, "its bytes no longer count");
+        assert!(!root.join(&name).exists(), "its file is gone");
+        let _ = std::fs::remove_dir(&root);
     }
 
     #[test]
