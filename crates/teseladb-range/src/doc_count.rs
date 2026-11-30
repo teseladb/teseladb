@@ -131,6 +131,13 @@ pub struct Counts {
     /// The last entry that left the bytes estimated (or the documents: every change of the
     /// estimated documents leaves the bytes estimated too); 0 while they are exact.
     pub unsized_at: u64,
+    /// Intents of transactions on keys of documents that are not resolved yet, known while the
+    /// counts are exact: a recount finds none (it ends at the first one, [`Recount::Intent`]),
+    /// each `PutIntents` adds the keys that had no intent of its transaction and each
+    /// `ResolveIntents` takes away the keys it resolves. While it is above zero the counts lack
+    /// what those transactions may have committed at or below a reader's mark, and do not stand
+    /// for the documents a read finds (007 FR-039).
+    pub intents: u64,
 }
 
 impl Counts {
@@ -142,6 +149,25 @@ impl Counts {
     /// Whether they are exact.
     pub fn exact(&self) -> bool {
         self.dirty_at == 0
+    }
+
+    /// Whether they are exact and no intent of a transaction lies on a document of the range:
+    /// then they are the documents a read finds at any mark the range's state holds.
+    pub fn stand_for_documents(&self) -> bool {
+        self.exact() && self.intents == 0
+    }
+
+    /// Entry `index` put intents on `delta` keys of documents that had none of their transaction
+    /// (positive) or resolved `-delta` of them. Exact counts that would go below none are wrong:
+    /// they are estimated from `index` and a recount sets them again.
+    pub fn change_intents(&mut self, delta: i64, index: u64) {
+        match self.intents.checked_add_signed(delta) {
+            Some(n) => self.intents = n,
+            None => {
+                self.intents = 0;
+                self.dirty(index);
+            }
+        }
     }
 
     /// Whether the bytes are exact too.
@@ -179,8 +205,10 @@ impl Counts {
     }
 
     /// The bytes of the local key that keeps them: the documents of each collection, then the
-    /// entry that left the bytes estimated and the bytes of each collection. The counts of an
-    /// earlier binary end after the documents.
+    /// entry that left the bytes estimated and the bytes of each collection, then the intents not
+    /// resolved yet. The counts of earlier binaries end after the documents or after the bytes; a
+    /// binary before the intents reads none of these (it takes them for counts not kept yet, and
+    /// estimates them).
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(32 + self.docs.len() * 16 + self.sizes.len() * 24);
         out.extend_from_slice(&self.dirty_at.to_be_bytes());
@@ -198,11 +226,12 @@ impl Counts {
             out.extend_from_slice(&bytes.to_be_bytes());
             out.extend_from_slice(&keys.to_be_bytes());
         }
+        out.extend_from_slice(&self.intents.to_be_bytes());
         out
     }
 
     /// The counts of the bytes of their local key; `None` if they are not such bytes. Counts an
-    /// earlier binary wrote have no bytes: those are estimated.
+    /// earlier binary wrote have no bytes, or no intents: those are estimated.
     pub fn decode(v: &[u8]) -> Option<Counts> {
         let word = |at: usize| Some(u64::from_be_bytes(v.get(at..at + 8)?.try_into().ok()?));
         let half = |at: usize| Some(u32::from_be_bytes(v.get(at..at + 4)?.try_into().ok()?));
@@ -213,19 +242,38 @@ impl Counts {
             let at = 16 + i * 16;
             docs.insert((half(at)?, half(at + 4)?), word(at + 8)?);
         }
+        // Counts written before the intents were kept say nothing of them: estimated, so the
+        // leader recounts them (a recount finds no intent, or proposes nothing).
+        let no_intents = dirty_at.max(1);
         if v.len() == sized_at {
-            return Some(Counts { docs, dirty_at, sizes: BTreeMap::new(), unsized_at: 1 });
+            return Some(Counts {
+                docs,
+                dirty_at: no_intents,
+                sizes: BTreeMap::new(),
+                unsized_at: 1,
+                intents: 0,
+            });
         }
         let (unsized_at, m) = (word(sized_at)?, usize::try_from(word(sized_at + 8)?).ok()?);
-        if v.len() != sized_at.checked_add(16)?.checked_add(m.checked_mul(24)?)? {
-            return None;
-        }
+        let intents_at = sized_at.checked_add(16)?.checked_add(m.checked_mul(24)?)?;
         let mut sizes = BTreeMap::new();
         for i in 0..m {
             let at = sized_at + 16 + i * 24;
             sizes.insert((half(at)?, half(at + 4)?), (word(at + 8)?, word(at + 16)?));
         }
-        Some(Counts { docs, dirty_at, sizes, unsized_at })
+        match v.len() {
+            n if n == intents_at => Some(Counts {
+                docs,
+                dirty_at: no_intents,
+                sizes,
+                unsized_at: unsized_at.max(no_intents),
+                intents: 0,
+            }),
+            n if n == intents_at.checked_add(8)? => {
+                Some(Counts { docs, dirty_at, sizes, unsized_at, intents: word(intents_at)? })
+            }
+            _ => None,
+        }
     }
 }
 
@@ -352,6 +400,25 @@ mod tests {
         let docs_only = c.encode()[..16 + 16].to_vec();
         let old = Counts::decode(&docs_only).expect("reads");
         assert_eq!((old.docs, old.dirty_at, old.unsized_at), (c.docs.clone(), 12, 1));
+    }
+
+    #[test]
+    fn the_intents_not_resolved_yet_read_back_and_counts_written_before_them_are_estimated() {
+        let mut c = Counts::default();
+        c.apply(&[((1, 7), Change::sized(2, 20, 2))], 1);
+        c.change_intents(3, 2);
+        assert!(c.exact() && !c.stand_for_documents());
+        assert_eq!(Counts::decode(&c.encode()), Some(c.clone()));
+        c.change_intents(-3, 3);
+        assert!(c.stand_for_documents());
+        // Exact counts of an earlier binary say nothing of the intents: estimated.
+        let bytes = c.encode();
+        let before = Counts::decode(&bytes[..bytes.len() - 8]).expect("reads");
+        assert_eq!((&before.docs, &before.sizes), (&c.docs, &c.sizes));
+        assert!(!before.exact());
+        // More resolved than were put: the exact counts were wrong, a recount sets them again.
+        c.change_intents(-1, 9);
+        assert_eq!((c.intents, c.dirty_at), (0, 9));
     }
 
     #[test]

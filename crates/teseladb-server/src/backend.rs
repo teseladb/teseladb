@@ -21,8 +21,12 @@ mod replica_at;
 mod scatter;
 mod span;
 mod spans;
+mod stats;
 mod together;
 mod txn_reaper;
+
+pub(crate) use stats::{note_bounded_at_mark, note_counted_at_mark};
+pub use stats::{pieces_bounded_at_mark, ranges_counted_at_mark};
 
 pub use lookups::{
     lookup_batches_sent, lookup_keys_filtered, lookup_keys_here, lookup_keys_in_runs,
@@ -2679,7 +2683,13 @@ impl Backend for ServerBackend {
             let s = teseladb_wire::commands::lock(&self.h.sessions);
             crate::sql::statement::NodeSql::of(&s.spill, s.params.operation_memory)
         };
-        crate::sql::statement::open(job, self.max_until, placement, node)
+        // The statement's own backend asks the ranges' GC thresholds from its thread at each ask of its cursor.
+        let horizon = crate::sql::horizon::Horizon::new(
+            ServerBackend::new(self.h.clone(), self.random()),
+            placement.mark(),
+            placement.range_keys(),
+        );
+        crate::sql::statement::open(job, self.max_until, placement, (node, horizon))
     }
 
     fn sql_more(

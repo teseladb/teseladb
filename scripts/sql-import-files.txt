@@ -259,7 +259,6 @@ brought	crates/teseladb-parquet/src/format/column/chunker/cdc_generated.rs
 brought	crates/teseladb-parquet/src/format/column/chunker/mod.rs
 brought	crates/teseladb-parquet/src/format/column/mod.rs
 brought	crates/teseladb-parquet/src/format/column/page.rs
-brought	crates/teseladb-parquet/src/format/column/page_encryption.rs
 brought	crates/teseladb-parquet/src/format/column/page_store.rs
 brought	crates/teseladb-parquet/src/format/column/reader.rs
 brought	crates/teseladb-parquet/src/format/column/reader/decoder.rs
@@ -310,12 +309,6 @@ brought	crates/teseladb-parquet/src/format/geospatial/statistics.rs
 brought	crates/teseladb-parquet/src/format/mod.rs
 brought	crates/teseladb-parquet/src/format/parquet_macros.rs
 brought	crates/teseladb-parquet/src/format/parquet_thrift.rs
-brought	crates/teseladb-parquet/src/format/record/api.rs
-brought	crates/teseladb-parquet/src/format/record/mod.rs
-brought	crates/teseladb-parquet/src/format/record/reader.rs
-brought	crates/teseladb-parquet/src/format/record/record_reader.rs
-brought	crates/teseladb-parquet/src/format/record/record_writer.rs
-brought	crates/teseladb-parquet/src/format/record/triplet.rs
 brought	crates/teseladb-parquet/src/format/schema/mod.rs
 brought	crates/teseladb-parquet/src/format/schema/parser.rs
 brought	crates/teseladb-parquet/src/format/schema/printer.rs
@@ -900,6 +893,7 @@ own	crates/teseladb-sqlexec/src/aggregate/groups.rs
 own	crates/teseladb-sqlexec/src/aggregate/limited.rs
 own	crates/teseladb-sqlexec/src/aggregate/mod.rs
 own	crates/teseladb-sqlexec/src/aggregate/weigh.rs
+own	crates/teseladb-sqlexec/src/attempt_node.rs
 own	crates/teseladb-sqlexec/src/budget.rs
 own	crates/teseladb-sqlexec/src/counters.rs
 own	crates/teseladb-sqlexec/src/cut.rs
@@ -927,6 +921,7 @@ own	crates/teseladb-sqlexec/src/physical_planner/instantiate.rs
 own	crates/teseladb-sqlexec/src/physical_planner/lower.rs
 own	crates/teseladb-sqlexec/src/physical_planner/mod.rs
 own	crates/teseladb-sqlexec/src/project.rs
+own	crates/teseladb-sqlexec/src/remote_end.rs
 own	crates/teseladb-sqlexec/src/sort/keys.rs
 own	crates/teseladb-sqlexec/src/sort/merge.rs
 own	crates/teseladb-sqlexec/src/sort/mod.rs
@@ -934,6 +929,8 @@ own	crates/teseladb-sqlexec/src/source.rs
 own	crates/teseladb-sqlexec/src/spill.rs
 own	crates/teseladb-sqlexec/src/spread_stages.rs
 own	crates/teseladb-sqlexec/src/stage.rs
+own	crates/teseladb-sqlexec/src/statement_mark.rs
+own	crates/teseladb-sqlexec/src/statistics.rs
 own	crates/teseladb-sqlexec/src/subquery.rs
 own	crates/teseladb-sqlexec/src/topk.rs
 own	crates/teseladb-sqlexec/src/union.rs

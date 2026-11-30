@@ -281,6 +281,85 @@ impl Action {
     }
 }
 
+/// The status of `CancelFlightInfoResult` that says the cancellation is done.
+pub const CANCEL_STATUS_CANCELLED: u64 = 1;
+
+/// The body of the action `CancelFlightInfo`: the flight whose work to cancel, as `GetFlightInfo` gave it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CancelFlightInfoRequest {
+    /// The flight.
+    pub info: FlightInfo,
+}
+
+impl CancelFlightInfoRequest {
+    /// Its bytes.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.message(1, &self.info.encode());
+        w.out
+    }
+
+    /// Reads one.
+    pub fn decode(bytes: &[u8]) -> Result<CancelFlightInfoRequest, DecodeError> {
+        let mut r = CancelFlightInfoRequest::default();
+        fields(bytes, |f, v| {
+            if f == 1 {
+                r.info = FlightInfo::decode(v.bytes()?)?;
+            }
+            Ok(())
+        })?;
+        Ok(r)
+    }
+}
+
+/// The bytes of `CancelFlightInfoResult` with `status` (a `CancelStatus`).
+pub fn cancel_result(status: u64) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.uint(1, status);
+    w.out
+}
+
+/// The status of a `CancelFlightInfoResult`.
+pub fn decode_cancel_result(bytes: &[u8]) -> Result<u64, DecodeError> {
+    let mut status = 0;
+    fields(bytes, |f, v| {
+        if f == 1 {
+            status = v.uint()?;
+        }
+        Ok(())
+    })?;
+    Ok(status)
+}
+
+/// The `PutResult` of a `DoPut` that bound the parameters of a prepared statement: its `app_metadata` is a
+/// `DoPutPreparedStatementResult` with the statement's handle, which stays the same on the node.
+pub fn put_result(handle: &[u8]) -> Vec<u8> {
+    let mut result = Writer::default();
+    result.present_bytes(1, handle);
+    let mut w = Writer::default();
+    w.bytes(1, &result.out);
+    w.out
+}
+
+/// The handle of the `DoPutPreparedStatementResult` of a `PutResult`, if it has one.
+pub fn decode_put_result(bytes: &[u8]) -> Result<Option<Vec<u8>>, DecodeError> {
+    let mut metadata: &[u8] = &[];
+    fields(bytes, |f, v| {
+        if f == 1 {
+            metadata = v.bytes()?;
+        }
+        Ok(())
+    })?;
+    let mut handle = None;
+    fields(metadata, |f, v| {
+        if f == 1 {
+            handle = Some(v.bytes()?.to_vec());
+        }
+        Ok(())
+    })?;
+    Ok(handle)
+}
+
 /// The schema of a flight, alone (`SchemaResult`).
 pub fn schema_result(schema: &[u8]) -> Vec<u8> {
     let mut w = Writer::default();

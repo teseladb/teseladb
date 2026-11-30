@@ -17,14 +17,15 @@ pub const PASSWORD: &str = "pencil";
 pub const USER: &str = "ana";
 pub const KEY_BITS: u64 = 0x0123_4567_89ab_cdef;
 
-/// Rows of a fixed result, counting how many were taken.
+/// Rows of a fixed result, then the error it ends with, if any.
 pub struct FixedRows {
     pub rows: std::vec::IntoIter<Vec<Value>>,
+    pub error: Option<SqlError>,
 }
 
 impl Rows for FixedRows {
     fn next_row(&mut self) -> Option<Result<Vec<Value>, SqlError>> {
-        self.rows.next().map(Ok)
+        self.rows.next().map(Ok).or_else(|| self.error.take().map(Err))
     }
 }
 
@@ -33,6 +34,8 @@ impl Rows for FixedRows {
 pub struct FakeEngine {
     pub users: HashMap<(String, String), Credentials>,
     pub results: HashMap<String, (Vec<Column>, Vec<Vec<Value>>)>,
+    /// Results whose rows end with this error after their rows.
+    pub failing_rows: HashMap<String, SqlError>,
     pub executed: Vec<(String, Vec<Value>)>,
     pub sessions: Vec<SessionInfo>,
     /// The reported parameters the next `SET` changes, as the node would give them.
@@ -106,11 +109,12 @@ impl Engine for FakeEngine {
         if sql == "SELECT $1" {
             return Ok(Outcome::Rows {
                 columns: vec![int_column("x")],
-                rows: Box::new(FixedRows { rows: vec![params.to_vec()].into_iter() }),
+                rows: Box::new(FixedRows { rows: vec![params.to_vec()].into_iter(), error: None }),
             });
         }
         let (columns, rows) = self.results.get(sql).cloned().ok_or_else(|| unknown(sql))?;
-        Ok(Outcome::Rows { columns, rows: Box::new(FixedRows { rows: rows.into_iter() }) })
+        let error = self.failing_rows.get(sql).cloned();
+        Ok(Outcome::Rows { columns, rows: Box::new(FixedRows { rows: rows.into_iter(), error }) })
     }
 
     fn context(&self, _session: &SessionInfo) -> Context {

@@ -17,7 +17,11 @@ use teseladb_sqlexec::leaf::{LeafCut, LeafFactory, instantiate_spread};
 use teseladb_sqlexec::operator::Operator;
 use teseladb_sqlexec::physical_planner::{OperatorSpec, PhysicalPlan, ScanFactory, ScanSpec};
 use teseladb_sqlexec::source::BatchSource;
-use teseladb_sqlexec::stage::{Cluster, StageKind, cut};
+use teseladb_sqlexec::stage::{Cluster, StageKind, cut, explain};
+use teseladb_sqlexec::statistics::{
+    Bound, EXPLAIN_BOUNDS_LINE, EXPLAIN_LINE, bound_states, bounds_only, count_states, counts_only,
+    from_statistics, leaf_bounds_only, leaf_counts_only,
+};
 use teseladb_sqlplan::common::config::ConfigOptions;
 
 const STATEMENT: &str = "SELECT _id, amount * qty AS v, upper(country) AS c FROM events WHERE qty > 3 AND country <> 'FR'";
@@ -60,6 +64,33 @@ fn run_fragment(spec: &FragmentSpec, range: RecordBatch) -> Vec<RecordBatch> {
     let (mut root, _) =
         fragment_operators(spec, reader, &node_functions(), &config).expect("operators");
     Driver::with_units(&env(), 97).run(&mut root).expect("rows")
+}
+
+/// The least or greatest value of column `b.column` of `range`, as an array of one row.
+fn range_bound(range: &RecordBatch, b: &Bound) -> teseladb_columns::array::ArrayRef {
+    use teseladb_columns::array::{Float64Array, Int64Array, StringArray};
+    use teseladb_columns::compute::{max, max_string, min, min_string};
+    let column = range.column_by_name(&b.column).expect("the column");
+    let any = column.as_any();
+    if let Some(a) = any.downcast_ref::<Int64Array>() {
+        let v = if b.greatest { max(a) } else { min(a) };
+        return Rc::new(Int64Array::from(vec![v]));
+    }
+    if let Some(a) = any.downcast_ref::<Float64Array>() {
+        let v = if b.greatest { max(a) } else { min(a) };
+        return Rc::new(Float64Array::from(vec![v]));
+    }
+    let a = any.downcast_ref::<StringArray>().expect("a column of integers, doubles or text");
+    let v = if b.greatest { max_string(a) } else { min_string(a) };
+    Rc::new(StringArray::from(vec![v]))
+}
+
+/// The schema of what the fragment `spec` gives.
+fn fragment_schema(spec: &FragmentSpec) -> teseladb_columns::datatypes::SchemaRef {
+    let empty =
+        Node::leaf(Box::new(BatchSource::new(read_schema(spec).expect("a schema"), Vec::new())));
+    let config = Rc::new(ConfigOptions::default());
+    fragment_operators(spec, empty, &node_functions(), &config).expect("operators").1
 }
 
 fn leaf_of(plan: &PhysicalPlan, cores: Vec<u32>) -> (teseladb_sqlexec::stage::StagedPlan, usize) {
@@ -145,6 +176,11 @@ struct InProcess<'a> {
     gathered: usize,
     /// The leaves cut, as their fragments ran them.
     cuts: Vec<FragmentSpec>,
+    /// Each fragment that only counts its rows answers from the count of its range, as a node whose range gives it
+    /// exactly does (`teseladb_sqlexec::statistics`), instead of reading the rows.
+    statistics: bool,
+    /// The fragments that answered so.
+    from_statistics: usize,
 }
 
 impl ScanFactory for InProcess<'_> {
@@ -163,7 +199,23 @@ impl LeafFactory for InProcess<'_> {
         let spec = FragmentSpec::decode(&cut.spec.encode()?)?;
         let mut batches = Vec::new();
         for range in table_ranges(&spec, cut.scan.table.table(), self.parts) {
-            for batch in run_fragment(&spec, range) {
+            let bounds = bounds_only(&spec).filter(|_| self.statistics);
+            let sent = match (self.statistics && counts_only(&spec), bounds) {
+                (true, _) => {
+                    self.from_statistics += 1;
+                    let rows = u64::try_from(range.num_rows()).expect("rows");
+                    vec![count_states(&fragment_schema(&spec), rows)?]
+                }
+                (false, Some(bounds)) => {
+                    // As a node whose blocks keep the bounds of the range's columns: each least or greatest value
+                    // as the bounds give it, here from the range's column itself.
+                    self.from_statistics += 1;
+                    let values = bounds.iter().map(|b| range_bound(&range, b)).collect();
+                    vec![bound_states(&fragment_schema(&spec), values)?]
+                }
+                (false, None) => run_fragment(&spec, range),
+            };
+            for batch in sent {
                 self.gathered += batch.num_rows();
                 // What a fragment sends has the schema the coordinator receives with.
                 let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
@@ -186,8 +238,26 @@ fn spread_rows<'a>(
     sql: &str,
     parts: usize,
 ) -> (Vec<String>, InProcess<'a>) {
+    spread_rows_with(catalogue, sql, parts, false)
+}
+
+/// [`spread_rows`], with the fragments that only count their rows answering from their range's count when
+/// `statistics`.
+fn spread_rows_with<'a>(
+    catalogue: &'a Catalogue,
+    sql: &str,
+    parts: usize,
+    statistics: bool,
+) -> (Vec<String>, InProcess<'a>) {
     let plan = catalogue.physical(sql).expect("planned");
-    let mut leaves = InProcess { catalogue, parts, gathered: 0, cuts: Vec::new() };
+    let mut leaves = InProcess {
+        catalogue,
+        parts,
+        gathered: 0,
+        cuts: Vec::new(),
+        statistics,
+        from_statistics: 0,
+    };
     let mut root =
         instantiate_spread(&plan, &mut leaves, 512).unwrap_or_else(|e| panic!("{sql}: {e}"));
     let rows = Driver::with_units(&env(), 97).run(&mut root).expect("rows");
@@ -269,4 +339,165 @@ fn a_projection_and_its_filters_run_in_the_fragments_and_a_volatile_one_stays_at
         "{:?}",
         leaves.cuts
     );
+}
+
+/// Counts of rows only: each fragment may send the count of its range in place of its rows.
+const COUNTS: [&str; 2] =
+    ["SELECT count(*) FROM events", "SELECT count(*) AS n, count(1) AS m FROM events"];
+
+/// Statements that read their rows: a filter, a count of a column (its nulls are not counted), a distinct count, a
+/// `FILTER`, another aggregate beside the count, groups.
+const READ: [&str; 6] = [
+    "SELECT count(*) FROM events WHERE qty > 3",
+    "SELECT count(qty) FROM events",
+    "SELECT count(DISTINCT country) FROM events",
+    "SELECT count(*) FILTER (WHERE qty > 5) FROM events",
+    "SELECT count(*), sum(qty) FROM events",
+    "SELECT country, count(*) FROM events GROUP BY country",
+];
+
+#[test]
+fn a_count_answered_from_the_count_of_each_range_gives_what_the_scan_gives() {
+    // 025, the original's `AggregateStatistics`: the oracle is the same statement with every fragment reading its
+    // rows, and the statement run whole on one shard.
+    let catalogue = Catalogue::operators();
+    for parts in [1, 4, 7] {
+        for sql in COUNTS {
+            let (scanned, _) = spread_rows(&catalogue, sql, parts);
+            let (counted, leaves) = spread_rows_with(&catalogue, sql, parts, true);
+            assert_eq!(counted, scanned, "{sql}, {parts} ranges");
+            assert_eq!(sorted(counted), sorted(catalogue.rows(sql)), "{sql}");
+            assert_eq!(leaves.from_statistics, parts, "{sql}: every range answered from its count");
+            // One state per range crossed, not the rows.
+            assert_eq!(leaves.gathered, parts, "{sql}");
+        }
+        for sql in READ {
+            let (counted, leaves) = spread_rows_with(&catalogue, sql, parts, true);
+            assert_eq!(sorted(counted), sorted(catalogue.rows(sql)), "{sql}");
+            assert_eq!(leaves.from_statistics, 0, "{sql}: {:?}", leaves.cuts);
+        }
+    }
+}
+
+#[test]
+fn a_fragment_answers_from_statistics_only_when_its_coordinator_lets_it() {
+    let catalogue = Catalogue::operators();
+    let (_, leaves) = spread_rows(&catalogue, COUNTS[0], 2);
+    let mut spec = leaves.cuts[0].clone();
+    assert!(counts_only(&spec), "{spec:?}");
+    assert!(!from_statistics(&spec), "the planner leaves it to the coordinator of the cluster");
+    spec.statistics = true;
+    assert!(from_statistics(&spec));
+    let (_, leaves) = spread_rows(&catalogue, READ[0], 2);
+    let mut filtered = leaves.cuts[0].clone();
+    filtered.statistics = true;
+    assert!(!from_statistics(&filtered), "{filtered:?}");
+    // The state of a count is one Int64 per aggregate; a schema of anything else is refused, and the fragment reads.
+    let schema = fragment_schema(&spec);
+    let states = count_states(&schema, 12).expect("the states");
+    assert_eq!(states.num_rows(), 1);
+    let other = Rc::new(teseladb_columns::datatypes::Schema::new(vec![
+        teseladb_columns::datatypes::Field::new(
+            "c",
+            teseladb_columns::datatypes::DataType::Utf8,
+            true,
+        ),
+    ]));
+    assert!(count_states(&other, 12).is_err());
+}
+
+#[test]
+fn explain_shows_the_leaves_that_answer_from_the_statistics_of_their_ranges() {
+    let catalogue = Catalogue::operators();
+    for sql in COUNTS {
+        let plan = catalogue.physical(sql).expect("planned");
+        let (staged, leaf) = leaf_of(&plan, vec![2, 2]);
+        assert!(leaf_counts_only(&staged.stages[leaf].operators), "{sql}\n{}", explain(&staged));
+        assert!(explain(&staged).contains(EXPLAIN_LINE), "{sql}\n{}", explain(&staged));
+    }
+    for sql in READ {
+        let plan = catalogue.physical(sql).expect("planned");
+        let staged = cut(&plan, &Cluster::new(vec![2, 2])).expect("cut");
+        assert!(!explain(&staged).contains(EXPLAIN_LINE), "{sql}\n{}", explain(&staged));
+    }
+}
+
+/// `min` and `max` of columns only: each fragment may send the bounds of its range's blocks in place of its rows.
+const BOUNDS: [&str; 3] = [
+    "SELECT min(qty), max(qty) FROM events",
+    "SELECT max(amount) AS top, min(country) FROM events",
+    "SELECT min(ts), max(ts), max(qty) FROM events",
+];
+
+/// Statements with `min` or `max` that read their rows: a filter, an expression, another aggregate, groups.
+const BOUNDS_READ: [&str; 4] = [
+    "SELECT min(qty) FROM events WHERE country = 'ES'",
+    "SELECT max(qty + 1) FROM events",
+    "SELECT min(qty), count(*) FROM events",
+    "SELECT country, max(qty) FROM events GROUP BY country",
+];
+
+#[test]
+fn min_and_max_answered_from_the_bounds_of_each_range_give_what_the_scan_gives() {
+    // 025, the original's `AggregateStatistics` for `min` and `max`: the oracle is the statement with every fragment
+    // reading its rows, and the statement run whole on one shard.
+    let catalogue = Catalogue::operators();
+    for parts in [1, 4, 7] {
+        for sql in BOUNDS {
+            let (scanned, _) = spread_rows(&catalogue, sql, parts);
+            let (bounded, leaves) = spread_rows_with(&catalogue, sql, parts, true);
+            assert_eq!(bounded, scanned, "{sql}, {parts} ranges");
+            assert_eq!(sorted(bounded), sorted(catalogue.rows(sql)), "{sql}");
+            assert_eq!(
+                leaves.from_statistics, parts,
+                "{sql}: every range answered from its bounds"
+            );
+            assert_eq!(leaves.gathered, parts, "{sql}: one state per range crossed");
+            assert!(leaves.cuts.iter().all(|spec| bounds_only(spec).is_some()), "{sql}");
+        }
+        for sql in BOUNDS_READ {
+            let (bounded, leaves) = spread_rows_with(&catalogue, sql, parts, true);
+            assert_eq!(sorted(bounded), sorted(catalogue.rows(sql)), "{sql}");
+            assert_eq!(leaves.from_statistics, 0, "{sql}: {:?}", leaves.cuts);
+        }
+    }
+}
+
+#[test]
+fn the_bounds_a_fragment_sends_are_its_states_and_explain_shows_the_leaves_that_send_them() {
+    let catalogue = Catalogue::operators();
+    let (_, leaves) = spread_rows(&catalogue, BOUNDS[0], 2);
+    let mut spec = leaves.cuts[0].clone();
+    let bounds = bounds_only(&spec).expect("min and max of a column");
+    assert_eq!(
+        bounds,
+        vec![
+            Bound { column: "qty".into(), greatest: false },
+            Bound { column: "qty".into(), greatest: true }
+        ]
+    );
+    assert!(!from_statistics(&spec), "the planner leaves it to the coordinator of the cluster");
+    spec.statistics = true;
+    assert!(from_statistics(&spec));
+    // A value of another type than the state's, or one too few: refused, and the fragment reads.
+    let schema = fragment_schema(&spec);
+    let ints = || -> teseladb_columns::array::ArrayRef {
+        Rc::new(teseladb_columns::array::Int64Array::from(vec![Some(3)]))
+    };
+    assert!(bound_states(&schema, vec![ints(), ints()]).is_ok());
+    assert!(bound_states(&schema, vec![ints()]).is_err());
+    let text: teseladb_columns::array::ArrayRef =
+        Rc::new(teseladb_columns::array::StringArray::from(vec![Some("x")]));
+    assert!(bound_states(&schema, vec![ints(), text]).is_err());
+    for sql in BOUNDS {
+        let plan = catalogue.physical(sql).expect("planned");
+        let (staged, leaf) = leaf_of(&plan, vec![2, 2]);
+        assert!(leaf_bounds_only(&staged.stages[leaf].operators), "{sql}\n{}", explain(&staged));
+        assert!(explain(&staged).contains(EXPLAIN_BOUNDS_LINE), "{sql}\n{}", explain(&staged));
+    }
+    for sql in BOUNDS_READ {
+        let plan = catalogue.physical(sql).expect("planned");
+        let staged = cut(&plan, &Cluster::new(vec![2, 2])).expect("cut");
+        assert!(!explain(&staged).contains(EXPLAIN_BOUNDS_LINE), "{sql}\n{}", explain(&staged));
+    }
 }

@@ -40,8 +40,7 @@ use crate::format::data_type::*;
 use crate::format::encodings::levels::LevelEncoder;
 use crate::format::errors::{ParquetError, Result};
 use crate::format::file::metadata::{
-    ColumnChunkMetaData, ColumnChunkMetaDataBuilder, ColumnIndexBuilder, LevelHistogram,
-    OffsetIndexBuilder, PageEncodingStats,
+    ColumnChunkMetaData, ColumnIndexBuilder, LevelHistogram, OffsetIndexBuilder, PageEncodingStats,
 };
 use crate::format::file::properties::{
     EnabledStatistics, ResolvedColumnProperties, WriterProperties, WriterPropertiesPtr,
@@ -1681,8 +1680,6 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
             }
         }
 
-        builder = self.set_column_chunk_encryption_properties(builder);
-
         let metadata = builder.build()?;
         Ok(metadata)
     }
@@ -1787,14 +1784,6 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
             }
             PageType::INDEX_PAGE => {}
         }
-    }
-
-    #[inline]
-    fn set_column_chunk_encryption_properties(
-        &self,
-        builder: ColumnChunkMetaDataBuilder,
-    ) -> ColumnChunkMetaDataBuilder {
-        builder
     }
 }
 

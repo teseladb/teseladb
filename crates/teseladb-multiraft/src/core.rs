@@ -1245,11 +1245,13 @@ impl<S: StateMachine> MultiRaftCore<S> {
     /// connections open is not.
     #[must_use]
     pub fn silent_peers(&self, now: Nanos) -> Vec<NodeId> {
-        self.heard
-            .iter()
-            .filter(|(_, at)| **at + SILENT_AFTER <= now)
-            .map(|(node, _)| *node)
-            .collect()
+        self.silent_peers_iter(now).collect()
+    }
+
+    /// [`Self::silent_peers`] in order, read without allocating: what a caller that asks on every tick walks (025
+    /// FR-084).
+    pub fn silent_peers_iter(&self, now: Nanos) -> impl Iterator<Item = NodeId> + '_ {
+        self.heard.iter().filter(move |(_, at)| **at + SILENT_AFTER <= now).map(|(node, _)| *node)
     }
 
     fn retry_reads(&mut self) {
@@ -2729,6 +2731,12 @@ impl<S: StateMachine> MultiRaftCore<S> {
     /// Raft status of a group.
     pub fn status(&self, g: GroupId) -> Option<Status> {
         self.groups.get(&g).map(|grp| grp.raw.status(&GroupStore::new(&self.store, g)))
+    }
+
+    /// The last index of the log of `g`, without building its [`Status`], which allocates the
+    /// progress of every peer: what a caller that runs on every poll asks (025 FR-084).
+    pub fn last_index(&self, g: GroupId) -> Option<u64> {
+        self.groups.get(&g).map(|grp| grp.raw.last_index(&GroupStore::new(&self.store, g)))
     }
 
     /// The cluster time at which this replica won the term of `g` it leads, for a state machine

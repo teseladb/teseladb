@@ -4,7 +4,8 @@
 //! statements run as the `sql` command of the drivers' port with the call's user ([`super::ports`]).
 //!
 //! Each call carries its credential as a request of the HTTP port does (019 FR-015): an API key or an OIDC token in
-//! `authorization`, or the client's certificate; nothing else (`Handshake` answers `UNIMPLEMENTED`). A user of a
+//! `authorization`, or the client's certificate; or the bearer token `Handshake` gave on the same connection for a
+//! user and password (`authorization: Basic`), as the drivers of the BI tools sign in. A user of a
 //! tenant with `httpEnabled` off gets `UNAUTHENTICATED`. The connection counts among the clients' port's
 //! (`net.maxIncomingConnections`) and, from its first call that signs in, among its tenant's (`maxConnections`).
 //!
@@ -12,7 +13,8 @@
 //! writer sends what HTTP/2 has to send. A call's work runs in an engine thread of the shard ([`crate::engine_jobs`]);
 //! the calls of a connection take its service (its prepared statements) one at a time, and a `DoGet` then sends its
 //! messages as the statement's batches come, each read in an engine thread. `grpc-timeout` is the statement's
-//! `maxTimeMS`; a stream the client resets stops and its cursor is killed.
+//! `maxTimeMS`; a stream the client resets stops and its cursor is killed, and so does a `DoGet` of the connection
+//! whose ticket a `CancelFlightInfo` names.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,22 +34,19 @@ use teseladb::engine::core::iostream::DataSink;
 use teseladb::engine::core::reactor::internal_misc::run_in_background;
 use teseladb::engine::core::timer::{Clock, SteadyClockType, SteadyTimePoint};
 use teseladb::engine::net::api::ConnectedSocketInputStreamConfig;
-use teseladb_auth::audit_param::Transport;
-use teseladb_bson::{Document, Value};
-use teseladb_columns::array::RecordBatch;
-use teseladb_columns::schema::{Schema, SchemaRef};
 use teseladb_http::grpc::{self, Code, Status};
 use teseladb_http::http1::Request;
 use teseladb_http::http2::Protocol;
 use teseladb_http::server::{Conn, Incoming, Settings};
-use teseladb_rest::api::Executor;
-use teseladb_sqlwire::flight::service::{
-    Answer, Batches, FlightEngine, FlightService, FlightStream, InfoValue, TableEntry,
-};
+use teseladb_sqlwire::flight::service::{Answer, FlightService, FlightStream};
 
-use super::ports::{
-    self, ArrowRows, Cursor, Failure, NO_DATABASE, Started, describe_text, is_query,
+use super::flight_auth::{
+    AUTH_DB, Fetching, Signer, Tokens, basic_credentials, count_connection, counts_as_failed,
+    handshake_token, may_cancel, new_token, password_matches, presents_credential, refused,
+    token_sign_in,
 };
+use super::flight_engine::NodeFlight;
+use super::ports::NO_DATABASE;
 use crate::backend::{NodeHandle, ServerBackend};
 use crate::client_listener::NodeState;
 use crate::http_listener::Caller;
@@ -57,6 +56,7 @@ use crate::rest_executor::{
 use crate::shard_port::{Link, Port, PortConfig, packet};
 use crate::shard_tls::{Policy, ShardTls};
 use crate::tls_port::TlsPort;
+use teseladb_sqlwire::flight::messages::Handshake;
 
 /// The default `--flight-port`.
 pub const DEFAULT_FLIGHT_PORT: u16 = 27_310;
@@ -74,10 +74,6 @@ const ALPN_H2: &[u8] = b"h2";
 const HANDSHAKE: Duration = Duration::from_secs(10);
 /// Most connections open at once on the port before `--maxConns` counts them.
 const MAX_CONNECTIONS: usize = 10_000;
-/// The identifiers of Flight SQL's own information.
-const INFO_SERVER_NAME: u32 = 0;
-const INFO_SERVER_VERSION: u32 = 1;
-const INFO_READ_ONLY: u32 = 3;
 /// What the reader asks of the socket at a time.
 const INPUT: ConnectedSocketInputStreamConfig = ConnectedSocketInputStreamConfig {
     buffer_size: 16 << 10,
@@ -241,6 +237,11 @@ struct Ctx {
     free: Pin<Rc<ConditionVariable>>,
     /// The cancellation of each call running, by stream.
     cancels: RefCell<BTreeMap<u32, Arc<AtomicBool>>>,
+    /// The ticket of each `DoGet` streaming and who signed it in, by stream, which `CancelFlightInfo` of the same
+    /// user stops by its tickets ([`may_cancel`]).
+    tickets: RefCell<BTreeMap<u32, Fetching>>,
+    /// The tokens `Handshake` gave on the connection, which sign in its calls only.
+    tokens: RefCell<Tokens>,
     /// The tenants the connection counts for: each call's credential counts it in its own tenant once (FR-079).
     counted: RefCell<BTreeSet<u32>>,
     ended: Cell<bool>,
@@ -248,6 +249,15 @@ struct Ctx {
     write: Pin<Rc<ConditionVariable>>,
     /// Wakes the task that closes the connection once it stays idle past its deadline.
     deadline: Pin<Rc<ConditionVariable>>,
+    /// The most bytes of a message of a call ([`max_incoming`]).
+    max_incoming: usize,
+}
+
+/// The most bytes of a message of a call: what a body of the HTTP port takes (019 FR-003), as the contract of HTTP
+/// and Flight of 025 says, and not the 4 MiB gRPC takes by default: a long statement or the parameters of `DoPut`
+/// may pass that.
+fn max_incoming(settings: &Settings) -> usize {
+    settings.http2.max_body
 }
 
 impl Ctx {
@@ -271,12 +281,14 @@ impl Ctx {
         s.shutdown_output();
     }
 
-    /// Starts the answer of call `id`: status 200 and the media type of gRPC.
-    fn head(&self, id: u32) {
+    /// Starts the answer of call `id`: status 200, the media type of gRPC and the `extra` fields of its metadata.
+    fn head(&self, id: u32, extra: &[(String, String)]) {
         if self.ended.get() {
             return;
         }
-        self.conn.borrow_mut().start_stream(id, 200, &grpc::response_headers());
+        let mut headers = grpc::response_headers();
+        headers.extend_from_slice(extra);
+        self.conn.borrow_mut().start_stream(id, 200, &headers);
         self.kick();
     }
 
@@ -297,6 +309,7 @@ impl Ctx {
     /// Ends call `id` with `status`.
     fn finish(&self, id: u32, status: &Status) {
         self.cancels.borrow_mut().remove(&id);
+        self.tickets.borrow_mut().remove(&id);
         if self.ended.get() {
             return;
         }
@@ -342,11 +355,14 @@ fn serve(link: Link, node: Arc<FlightNode>, settings: Settings) -> Future<()> {
         busy: Cell::new(false),
         free: Rc::pin(ConditionVariable::new()),
         cancels: RefCell::new(BTreeMap::new()),
+        tickets: RefCell::new(BTreeMap::new()),
+        tokens: RefCell::new(Tokens::default()),
         counted: RefCell::new(BTreeSet::new()),
         ended: Cell::new(false),
         dirty: Cell::new(true),
         write: Rc::pin(ConditionVariable::new()),
         deadline: Rc::pin(ConditionVariable::new()),
+        max_incoming: max_incoming(&settings),
     });
     let writer = writer(ctx.clone(), output);
     let deadline = deadline(ctx.clone());
@@ -454,6 +470,13 @@ fn start(ctx: &Rc<Ctx>, incoming: Incoming) {
 enum Answered {
     /// Its messages, then `OK`.
     Messages(Vec<Vec<u8>>),
+    /// `Handshake` signed in: `authorization: Bearer <token>` in the answer's metadata, its messages, then `OK`.
+    Shaken {
+        /// The token.
+        token: String,
+        /// The `HandshakeResponse`.
+        messages: Vec<Vec<u8>>,
+    },
     /// A stream of `FlightData`, read message by message.
     Stream(Rc<RefCell<Option<Streaming>>>),
     /// Its status.
@@ -478,17 +501,23 @@ fn call(ctx: Rc<Ctx>, id: u32, request: Request, cancel: Arc<AtomicBool>) -> Fut
         }
         ctx.busy.set(true);
         let c = ctx.clone();
-        let answered = crate::engine_jobs::run(move || answer(&c, &request)).await;
+        let answered = crate::engine_jobs::run(move || answer(&c, id, &request)).await;
         ctx.busy.set(false);
         ctx.free.signal();
         let answered = match answered {
             Ok(a) => a,
             Err(_) => Answered::Failed(Status::new(Code::Internal, "the call failed")),
         };
-        ctx.head(id);
+        let extra = match &answered {
+            Answered::Shaken { token, .. } => {
+                vec![("authorization".to_owned(), format!("Bearer {token}"))]
+            }
+            _ => Vec::new(),
+        };
+        ctx.head(id, &extra);
         match answered {
             Answered::Failed(status) => ctx.finish(id, &status),
-            Answered::Messages(messages) => {
+            Answered::Messages(messages) | Answered::Shaken { messages, .. } => {
                 for m in &messages {
                     ctx.message(id, m);
                 }
@@ -520,18 +549,144 @@ fn call(ctx: Rc<Ctx>, id: u32, request: Request, cancel: Arc<AtomicBool>) -> Fut
     })
 }
 
-/// The status of a refused credential of the HTTP port.
-fn refused(status: u16) -> Status {
-    match status {
-        401 => Status::new(Code::Unauthenticated, "the call carries no credential the node takes"),
-        403 => Status::new(Code::PermissionDenied, "the credential may not use this port"),
-        _ => Status::new(Code::Unavailable, "the node cannot sign the call in now"),
+/// Stops each `DoGet` of the connection whose ticket is among `tickets` (`CancelFlightInfo`): its stream ends with
+/// `CANCELLED` at its next message and its cursor is killed.
+fn cancel_tickets(ctx: &Ctx, tickets: &[Vec<u8>], caller: &Signer) {
+    let cancels = ctx.cancels.borrow();
+    for (id, fetching) in ctx.tickets.borrow().iter() {
+        if may_cancel(fetching, tickets, caller)
+            && let Some(cancel) = cancels.get(id)
+        {
+            cancel.store(true, Ordering::Relaxed);
+        }
     }
 }
 
-/// Answers a call in an engine thread: its credential, then the service.
-fn answer(ctx: &Ctx, request: &Request) -> Answered {
-    let call = match grpc::call_of(request, grpc::DEFAULT_MAX_INCOMING) {
+/// The ticket a `DoGet` call carries, kept while it streams so that `CancelFlightInfo` finds it.
+fn ticket_of(call: &grpc::Call) -> Option<Vec<u8>> {
+    if call.method != "DoGet" {
+        return None;
+    }
+    let [message] = call.messages.as_slice() else { return None };
+    teseladb_sqlwire::flight::messages::Ticket::decode(message).ok().map(|t| t.ticket)
+}
+
+/// Signs the call in with its credential: a token `Handshake` gave on this connection, or the credentials of the HTTP
+/// port (019 FR-015); a tenant with `httpEnabled` off does not get in (FR-079).
+fn sign_in(
+    ctx: &Ctx,
+    exec: &mut NodeExecutor,
+    request: &Request,
+    who: &Credential,
+    now: u64,
+) -> Result<(), Status> {
+    if ctx.node.auth
+        && let Some(token) = handshake_token(request)
+    {
+        // A token of another connection, or expired, is refused without counting as a guess: it was given once.
+        let Some(found) = ctx.tokens.borrow().find(token, now) else {
+            return Err(Status::new(
+                Code::Unauthenticated,
+                "the token is not of this connection or expired: shake hands again",
+            ));
+        };
+        token_sign_in(exec, who, &found)?;
+        return tenant_switch(exec, Surface::Rest).map_err(|r| refused(r.status));
+    }
+    let address = ctx.caller.peer.ip().to_string();
+    let login = authenticate(exec, request, who, ctx.node.auth);
+    if let Err(r) = &login
+        && counts_as_failed(r.status, presents_credential(request, who))
+    {
+        super::listener::with_failed_logins(exec, |f| f.failed(Some(&address), None, now));
+    }
+    let login = login.and_then(|key| tenant_switch(exec, Surface::Rest).map(|()| key));
+    match login {
+        Err(r) => Err(refused(r.status)),
+        Ok(Some(key)) => {
+            touch_later(exec, key);
+            Ok(())
+        }
+        Ok(None) => Ok(()),
+    }
+}
+
+/// `Handshake`: the user and password of `authorization: Basic`, checked against the user's SCRAM credentials of
+/// `admin` with the failed-attempt limit of the other ports, sign the user in, and the answer carries a bearer token
+/// in its `authorization` metadata (and as its payload) that signs in the connection's next calls for
+/// [`TOKEN_TTL_MS`](super::flight_auth::TOKEN_TTL_MS), only on this connection. The port is TLS, or in clear only with
+/// `--insecure`, so the password never crosses in clear otherwise. On a node without credentials the token signs in
+/// nothing: every call gets in.
+fn handshake(ctx: &Ctx, request: &Request, call: &grpc::Call) -> Answered {
+    let (user, password) = match basic_credentials(request) {
+        Some(Ok(pair)) => pair,
+        Some(Err(status)) => return Answered::Failed(status),
+        None => {
+            return Answered::Failed(Status::new(
+                Code::Unauthenticated,
+                "Handshake takes a user and a password as Basic in authorization",
+            ));
+        }
+    };
+    let mut exec = ctx.node.executor();
+    let who = Credential::of(&ctx.caller);
+    let address = ctx.caller.peer.ip().to_string();
+    let key = teseladb_auth::throttle::user_key(&user, AUTH_DB);
+    let now = crate::clock::wall_ms();
+    exec.set_peer(&who.peer, ctx.node.auth);
+    if ctx.node.auth {
+        let refuses = |f: &mut teseladb_auth::throttle::FailedLogins| {
+            f.refuses(Some(&address), Some(&key), now)
+        };
+        if super::listener::with_failed_logins(&exec, refuses) {
+            return Answered::Failed(Status::new(
+                Code::Unauthenticated,
+                "too many failed attempts: try again later",
+            ));
+        }
+        let proved = exec
+            .scram_credentials(&user, AUTH_DB)
+            .is_some_and(|credentials| password_matches(&credentials, &password));
+        if exec.login_proven(&user, AUTH_DB, proved).is_err() {
+            super::listener::with_failed_logins(&exec, |f| {
+                f.failed(Some(&address), Some(&key), now)
+            });
+            return Answered::Failed(Status::new(Code::Unauthenticated, "Authentication failed."));
+        }
+        super::listener::with_failed_logins(&exec, |f| f.succeeded(&key));
+        if let Err(r) = tenant_switch(&mut exec, Surface::Rest) {
+            return Answered::Failed(refused(r.status));
+        }
+        if let Err(status) = count_connection(&ctx.counted, &ctx.node.handle, &mut exec) {
+            return Answered::Failed(status);
+        }
+    }
+    let mut random = [0u8; 32];
+    if teseladb_sys::fill_random(&mut random).is_err() {
+        // A token from bytes that are not random could be guessed: none is given.
+        return Answered::Failed(Status::new(
+            Code::Unavailable,
+            "the node has no random bytes now",
+        ));
+    }
+    let token = new_token(&random);
+    if let Some((tenant, name)) = exec.signed_in() {
+        ctx.tokens.borrow_mut().issue(token.clone(), tenant, name, now);
+    }
+    let version = call
+        .messages
+        .first()
+        .and_then(|m| Handshake::decode(m).ok())
+        .map_or(0, |h| h.protocol_version);
+    let reply =
+        Handshake { protocol_version: version, payload: token.clone().into_bytes() }.encode();
+    Answered::Shaken { token, messages: vec![reply] }
+}
+
+/// Answers call `id` in an engine thread: its credential, then the service. A `DoGet` that streams keeps its ticket
+/// on the connection until it ends, for `CancelFlightInfo`.
+fn answer(ctx: &Ctx, id: u32, request: &Request) -> Answered {
+    let call = match grpc::call_of(request, ctx.max_incoming) {
         Ok(c) => c,
         Err(status) => return Answered::Failed(status),
     };
@@ -540,10 +695,7 @@ fn answer(ctx: &Ctx, request: &Request) -> Answered {
         return Answered::Failed(Status::new(Code::Unimplemented, msg));
     }
     if call.method == "Handshake" {
-        return Answered::Failed(Status::new(
-            Code::Unimplemented,
-            "the port takes no user and password: each call carries its credential",
-        ));
+        return handshake(ctx, request, &call);
     }
     let mut exec = ctx.node.executor();
     let who = Credential::of(&ctx.caller);
@@ -558,345 +710,68 @@ fn answer(ctx: &Ctx, request: &Request) -> Answered {
             "too many failed attempts from this address: try again later",
         ));
     }
-    // The credentials of the HTTP port and nothing else; a tenant with `httpEnabled` off does not get in (FR-079).
-    let login = authenticate(&mut exec, request, &who, ctx.node.auth);
-    if let Err(r) = &login
-        && counts_as_failed(r.status, presents_credential(request, &who))
-    {
-        super::listener::with_failed_logins(&exec, |f| f.failed(Some(&address), None, now));
+    if let Err(status) = sign_in(ctx, &mut exec, request, &who, now) {
+        return Answered::Failed(status);
     }
-    let login = login.and_then(|key| tenant_switch(&mut exec, Surface::Rest).map(|()| key));
-    match login {
-        Err(r) => return Answered::Failed(refused(r.status)),
-        Ok(Some(key)) => touch_later(&mut exec, key),
-        Ok(None) => {}
-    }
-    if let Err(status) = count_connection(ctx, &mut exec) {
+    if let Err(status) = count_connection(&ctx.counted, &ctx.node.handle, &mut exec) {
         return Answered::Failed(status);
     }
     let db = teseladb_rest::api::header(request, DATABASE_HEADER).unwrap_or(NO_DATABASE).to_owned();
-    let mut engine = NodeFlight {
-        exec: Rc::new(RefCell::new(exec)),
-        db,
-        max_time_ms: call.timeout_ms,
-        kept: None,
-    };
+    let signer = exec.signed_in();
+    let mut engine = NodeFlight::new(exec, db, call.timeout_ms);
     let answered = ctx.service.borrow_mut().call(&call.method, &call.messages, &mut engine);
     match answered {
         Ok(Answer::Messages(m)) => Answered::Messages(m),
+        Ok(Answer::Cancel { tickets, reply }) => {
+            // The reply is `CANCELLED` whether a `DoGet` was stopped or not: once none of the caller's runs, nothing
+            // of the flight is left, and the answer tells nothing of other users' statements.
+            cancel_tickets(ctx, &tickets, &signer);
+            Answered::Messages(reply)
+        }
         Ok(Answer::Stream(stream)) => {
+            if let Some(ticket) = ticket_of(&call) {
+                ctx.tickets.borrow_mut().insert(id, (ticket, signer));
+            }
             Answered::Stream(Rc::new(RefCell::new(Some(Streaming { stream, _engine: engine }))))
         }
         Err(status) => Answered::Failed(status),
     }
 }
 
-/// Whether a call signed in to `tenant` must count the connection among that tenant's: the default tenant counts
-/// nothing, and a tenant the connection already counts for is not counted twice.
-fn needs_count(counted: &BTreeSet<u32>, tenant: u32) -> bool {
-    tenant != 0 && !counted.contains(&tenant)
-}
-
-/// Whether the call presents a credential: an `authorization` field or a client certificate.
-fn presents_credential(request: &Request, who: &Credential) -> bool {
-    teseladb_rest::api::header(request, "authorization").is_some() || who.x509_user.is_some()
-}
-
-/// Whether a refused sign-in counts as a failed attempt of its address: a credential that was presented and did
-/// not verify (`401`). A call with no credential at all guesses nothing and is not counted.
-fn counts_as_failed(status: u16, presented: bool) -> bool {
-    status == 401 && presented
-}
-
-/// Counts the connection among the connections of the tenant of each call's own credential, once per tenant
-/// (FR-079): a connection whose calls carry credentials of several tenants counts in each of them, so a second
-/// tenant's credential cannot ride a connection the first one paid for.
-fn count_connection(ctx: &Ctx, exec: &mut NodeExecutor) -> Result<(), Status> {
-    let Some((tenant, name)) = exec.signed_in() else { return Ok(()) };
-    if !needs_count(&ctx.counted.borrow(), tenant) {
-        return Ok(());
-    }
-    let limits = exec.tenant_state(tenant).map(|s| s.limits).unwrap_or_default();
-    if crate::tenant_limits::is_service_user(&limits, &name) {
-        return Ok(());
-    }
-    if !ctx.node.handle.routes.limiter().connect(
-        tenant,
-        limits.max_connections,
-        crate::clock::wall_ms(),
-    ) {
-        return Err(Status::new(Code::ResourceExhausted, "too many connections for the tenant"));
-    }
-    ctx.counted.borrow_mut().insert(tenant);
-    Ok(())
-}
-
-fn status_of(f: &Failure) -> Status {
-    Status::new(f.grpc(), f.message.clone())
-}
-
-fn internal(e: impl std::fmt::Display) -> Status {
-    Status::new(Code::Internal, e.to_string())
-}
-
-/// The node as the service of one call sees it.
-struct NodeFlight {
-    exec: Rc<RefCell<NodeExecutor>>,
-    /// The database of the names without one (the call's `database` metadata).
-    db: String,
-    /// The call's `grpc-timeout`, the statements' `maxTimeMS`.
-    max_time_ms: Option<u64>,
-    /// A statement that ran to be described, kept for its run in the same call.
-    kept: Option<(String, Started)>,
-}
-
-impl NodeFlight {
-    /// Runs `text` with its cursor asked for as Arrow (FR-076): the statement's batches come with its types.
-    fn start(&mut self, text: &str) -> Result<Started, Failure> {
-        let first = Some(ports::ARROW_FIRST_BATCH);
-        let mut command = ports::arrow_command(text, Vec::new(), first, None);
-        if let Some(ms) = self.max_time_ms {
-            command.push("maxTimeMS", i64::try_from(ms).unwrap_or(i64::MAX));
-        }
-        let mut exec = self.exec.borrow_mut();
-        let started = ports::start(&mut *exec, &self.db, command)?;
-        Ok(Started { cursor: started.cursor.with_batch(ports::ARROW_NEXT_BATCH), ..started })
-    }
-
-    fn run_admin(&mut self, db: &str, command: Document) -> Document {
-        self.exec.borrow_mut().run(db, command)
-    }
-
-    /// The schema of the result of `text`, from the message its cursor gives first, without reading a table when it
-    /// is a query.
-    fn schema_of(&mut self, text: &str) -> Result<SchemaRef, Failure> {
-        let unreadable = |e: teseladb_columns::error::ArrowError| Failure {
-            code: teseladb_wire::error::INTERNAL_ERROR.code,
-            message: e.to_string(),
-            sql_state: None,
-            labels: Vec::new(),
-        };
-        if is_query(text)
-            && let Ok(mut started) = self.start(&describe_text(text))
-        {
-            let schema = ports::arrow_schema_of(&started.cursor);
-            started.cursor.close(&mut *self.exec.borrow_mut());
-            return schema.map_err(unreadable);
-        }
-        let started = self.start(text)?;
-        let schema = ports::arrow_schema_of(&started.cursor);
-        self.drop_kept();
-        self.kept = Some((text.to_owned(), started));
-        schema.map_err(unreadable)
-    }
-
-    fn drop_kept(&mut self) {
-        if let Some((_, mut started)) = self.kept.take()
-            && let Ok(mut exec) = self.exec.try_borrow_mut()
-        {
-            started.cursor.close(&mut *exec);
-        }
-    }
-
-    /// The names of the first batch of a listing command's reply.
-    fn listed(reply: &Document) -> Vec<Document> {
-        let batch = match reply.get("cursor").and_then(Value::as_document) {
-            Some(c) => c.get("firstBatch"),
-            None => reply.get("databases"),
-        };
-        match batch {
-            Some(Value::Array(items)) => {
-                items.iter().filter_map(Value::as_document).cloned().collect()
-            }
-            _ => Vec::new(),
-        }
-    }
-}
-
-impl Drop for NodeFlight {
-    fn drop(&mut self) {
-        self.drop_kept();
-    }
-}
-
-fn text_of(d: &Document, key: &str) -> String {
-    match d.get(key) {
-        Some(Value::String(s)) => s.clone(),
-        _ => String::new(),
-    }
-}
-
-/// `name` quoted as an identifier.
-fn quoted(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
-}
-
-impl FlightEngine for NodeFlight {
-    fn describe(&mut self, sql: &str) -> Result<SchemaRef, Status> {
-        self.schema_of(sql).map_err(|f| status_of(&f))
-    }
-
-    fn run(&mut self, sql: &str) -> Result<Batches, Status> {
-        let ran = match self.kept.take() {
-            Some((text, started)) if text == sql => Ok(started),
-            Some((_, mut started)) => {
-                started.cursor.close(&mut *self.exec.borrow_mut());
-                self.start(sql)
-            }
-            None => self.start(sql),
-        };
-        // Each statement goes to the audit log with the port's transport (FR-078).
-        let failed = ran.as_ref().err().map(Failure::sqlstate);
-        let db = self.db.clone();
-        self.exec.borrow_mut().audit_statement(Transport::Flight, &db, sql, failed);
-        let started = ran.map_err(|f| status_of(&f))?;
-        Ok(Box::new(BatchIter {
-            exec: self.exec.clone(),
-            rows: ArrowRows::default(),
-            cursor: started.cursor,
-            ready: std::collections::VecDeque::new(),
-            done: false,
-        }))
-    }
-
-    fn catalog(&self) -> String {
-        CATALOG.to_owned()
-    }
-
-    fn schemas(&mut self) -> Vec<String> {
-        let list = Document::new()
-            .with("listDatabases", 1)
-            .with("nameOnly", true)
-            .with("authorizedDatabases", true);
-        let reply = self.run_admin(NO_DATABASE, list);
-        NodeFlight::listed(&reply)
-            .iter()
-            .map(|d| text_of(d, "name"))
-            .filter(|n| !n.is_empty() && n != "local" && n != "config")
-            .collect()
-    }
-
-    fn tables(&mut self) -> Vec<TableEntry> {
-        let mut out = Vec::new();
-        for db in self.schemas() {
-            let list =
-                Document::new().with("listCollections", 1).with("authorizedCollections", true);
-            let reply = self.run_admin(&db, list);
-            for entry in NodeFlight::listed(&reply) {
-                let name = text_of(&entry, "name");
-                if name.is_empty() || name.starts_with("system.") {
-                    continue;
-                }
-                let kind = if text_of(&entry, "type") == "view" { "VIEW" } else { "TABLE" };
-                let text = format!("SELECT * FROM {}.{}", quoted(&db), quoted(&name));
-                let columns = match self.start(&describe_text(&text)) {
-                    Ok(mut started) => {
-                        let schema = ports::arrow_schema_of(&started.cursor);
-                        started.cursor.close(&mut *self.exec.borrow_mut());
-                        schema.unwrap_or_else(|_| Rc::new(Schema::empty()))
-                    }
-                    Err(_) => Rc::new(Schema::empty()),
-                };
-                out.push(TableEntry { schema: db.clone(), name, kind: kind.to_owned(), columns });
-            }
-        }
-        out
-    }
-
-    fn info(&self) -> Vec<(u32, InfoValue)> {
-        vec![
-            (INFO_SERVER_NAME, InfoValue::Text("TeselaDB".to_owned())),
-            (INFO_SERVER_VERSION, InfoValue::Text(crate::VERSION.to_owned())),
-            (INFO_READ_ONLY, InfoValue::Bool(true)),
-        ]
-    }
-}
-
-/// The batches of a statement as it made them (FR-076): read from the Arrow messages of its cursor, the first batch
-/// of its cursor and then each `getMore`'s, which make the statement's next batches as the call reads them.
-struct BatchIter {
-    exec: Rc<RefCell<NodeExecutor>>,
-    rows: ArrowRows,
-    cursor: Cursor,
-    /// Batches read and not given yet.
-    ready: std::collections::VecDeque<RecordBatch>,
-    done: bool,
-}
-
-impl Iterator for BatchIter {
-    type Item = Result<RecordBatch, Status>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if let Some(batch) = self.ready.pop_front() {
-                return Some(Ok(batch));
-            }
-            if self.done {
-                return None;
-            }
-            let documents = {
-                let mut exec = self.exec.borrow_mut();
-                self.cursor.next_batch(&mut *exec)
-            };
-            match documents {
-                Err(f) => {
-                    self.done = true;
-                    return Some(Err(status_of(&f)));
-                }
-                Ok(documents) if documents.is_empty() => self.done = !self.cursor.is_open(),
-                Ok(documents) => match self.rows.read(&documents) {
-                    Ok(batches) => self.ready.extend(batches),
-                    Err(e) => {
-                        self.done = true;
-                        return Some(Err(internal(e)));
-                    }
-                },
-            }
-        }
-    }
-}
-
-impl Drop for BatchIter {
-    fn drop(&mut self) {
-        if let Ok(mut exec) = self.exec.try_borrow_mut() {
-            self.cursor.close(&mut *exec);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
+    /// 025 T187 (the contract of HTTP and Flight): a message of a call takes what a body of the HTTP port takes, not
+    /// only the 4 MiB of gRPC by default.
     #[test]
-    fn each_tenant_whose_credential_a_call_carries_counts_the_connection_once() {
-        let mut counted = BTreeSet::new();
-        assert!(needs_count(&counted, 7), "the first call of tenant 7 counts");
-        counted.insert(7);
-        assert!(!needs_count(&counted, 7), "its next calls do not count again");
-        assert!(
-            needs_count(&counted, 9),
-            "a call of another tenant on the same connection counts in it"
-        );
-        assert!(!needs_count(&counted, 0), "the default tenant counts nothing");
+    fn a_call_takes_a_message_as_large_as_a_body_of_the_http_port() {
+        let mut request = Request::new("POST", "/arrow.flight.protocol.FlightService/DoPut");
+        request.headers.push(("content-type".to_owned(), "application/grpc".to_owned()));
+        let five_mib = vec![7u8; 5 << 20];
+        grpc::write_message(&five_mib, &mut request.body);
+        let limit = max_incoming(&Settings::default());
+        assert_eq!(limit, teseladb_http::server1::MAX_REQUEST_BODY);
+        assert!(limit > grpc::DEFAULT_MAX_INCOMING);
+        let call = grpc::call_of(&request, limit).expect("taken");
+        assert_eq!(call.messages[0].len(), 5 << 20);
+        let refused =
+            grpc::call_of(&request, grpc::DEFAULT_MAX_INCOMING).expect_err("the old limit");
+        assert_eq!(refused.code, Code::ResourceExhausted);
     }
 
     #[test]
-    fn only_a_presented_credential_that_does_not_verify_counts_as_a_failed_attempt() {
-        assert!(counts_as_failed(401, true));
-        assert!(!counts_as_failed(401, false), "no credential guesses nothing");
-        assert!(
-            !counts_as_failed(503, true),
-            "the node could not sign it in: no guess was refused"
-        );
-        let mut r = Request::new("POST", "/arrow.flight.protocol.FlightService/DoGet");
-        let nobody = Credential::default();
-        assert!(!presents_credential(&r, &nobody));
-        r.headers.push(("Authorization".to_owned(), "Bearer tdb_x".to_owned()));
-        assert!(presents_credential(&r, &nobody));
-        let certified =
-            Credential { x509_user: Some("CN=ana".to_owned()), ..Credential::default() };
-        assert!(presents_credential(&Request::new("POST", "/"), &certified));
+    fn only_a_do_get_keeps_its_ticket_for_cancel_flight_info() {
+        use teseladb_sqlwire::flight::messages::Ticket;
+        let ticket = Ticket { ticket: b"t1".to_vec() };
+        let call = |method: &str, messages: Vec<Vec<u8>>| grpc::Call {
+            service: SERVICE.to_owned(),
+            method: method.to_owned(),
+            timeout_ms: None,
+            messages,
+        };
+        assert_eq!(ticket_of(&call("DoGet", vec![ticket.encode()])), Some(b"t1".to_vec()));
+        assert_eq!(ticket_of(&call("DoAction", vec![ticket.encode()])), None);
+        assert_eq!(ticket_of(&call("DoGet", Vec::new())), None);
     }
 
     #[test]

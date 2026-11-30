@@ -6,9 +6,9 @@ use std::rc::Rc;
 use teseladb_bson::{RawDoc, RawIter, RawValue, types};
 
 use super::{
-    ALL_NAMES, BadColumns, DICTIONARY, MAX_DEPTH, MAX_DICT_BYTES, MAX_DICT_ENTRIES, MAX_NAMES,
-    MAX_NAMES_WIDE, MAX_PATHS, NESTED, PATH_SEPARATOR, Pieces, WIDE, WITH, WITHOUT, get_varint,
-    take,
+    ALL_NAMES, BOUNDS, BadColumns, Bounds, DICTIONARY, MAX_DEPTH, MAX_DICT_BYTES, MAX_DICT_ENTRIES,
+    MAX_NAMES, MAX_NAMES_WIDE, MAX_PATHS, NESTED, PATH_SEPARATOR, Pieces, WIDE, WITH, WITHOUT,
+    get_varint, take,
 };
 
 /// What a block keeps of one field or path.
@@ -36,6 +36,8 @@ pub struct ColumnsView<'a> {
     all_names: bool,
     fields: Vec<Named<'a>>,
     paths: Vec<Named<'a>>,
+    /// The bounds of each field, in the order of `fields`, when the block keeps them.
+    bounds: Option<Vec<Option<Bounds>>>,
 }
 
 /// Where a column's values come from.
@@ -113,7 +115,7 @@ impl<'a> ColumnsView<'a> {
         let mut at = 0;
         let docs = usize::try_from(get_varint(b, &mut at)?).map_err(|_| BadColumns)?;
         let flags = *take(b, &mut at, 1)?.first().ok_or(BadColumns)?;
-        if flags & !(ALL_NAMES | NESTED | WIDE) != 0 {
+        if flags & !(ALL_NAMES | NESTED | WIDE | BOUNDS) != 0 {
             return Err(BadColumns);
         }
         let n = usize::try_from(get_varint(b, &mut at)?).map_err(|_| BadColumns)?;
@@ -143,10 +145,30 @@ impl<'a> ColumnsView<'a> {
             fields.push(Named { name: name.into(), column });
         }
         let paths = if flags & NESTED != 0 { paths(b, &mut at, docs, bitmap)? } else { Vec::new() };
+        let bounds = match flags & BOUNDS != 0 {
+            true => Some(field_bounds(b, &mut at, &fields)?),
+            false => None,
+        };
         if at != b.len() {
             return Err(BadColumns);
         }
-        Ok(ColumnsView { docs, all_names: flags & ALL_NAMES != 0, fields, paths })
+        Ok(ColumnsView { docs, all_names: flags & ALL_NAMES != 0, fields, paths, bounds })
+    }
+
+    /// The bounds of the values of top-level field `name` in the block, type by type ([`Bounds`]),
+    /// when the block keeps them: those of its column, or none at all for a field the block knows
+    /// is missing from every document. `None` when the block keeps no bounds, keeps no column for
+    /// the field, or `name` is a nested path.
+    #[must_use]
+    pub fn bounds(&self, name: &str) -> Option<Bounds> {
+        let kept = self.bounds.as_ref()?;
+        if name.contains(PATH_SEPARATOR) {
+            return None;
+        }
+        match self.fields.iter().position(|f| f.name == name) {
+            Some(i) => kept.get(i).cloned().flatten(),
+            None => self.all_names.then(Bounds::default),
+        }
     }
 
     /// Documents of the block.
@@ -162,6 +184,7 @@ impl<'a> ColumnsView<'a> {
             nested: !self.paths.is_empty(),
             wide: self.fields.len() > MAX_NAMES,
             dictionary: self.fields.iter().any(|f| matches!(f.column, Column::Dict { .. })),
+            bounds: self.bounds.is_some(),
         }
     }
 
@@ -213,6 +236,24 @@ impl<'a> ColumnsView<'a> {
     pub fn has_all<S: AsRef<str>>(&self, names: &[S]) -> bool {
         names.iter().all(|n| self.cells(n.as_ref()).is_some())
     }
+}
+
+/// The bounds section: for each of `fields`, in order, none (0) or its [`Bounds`] (1); a field
+/// without a column has none.
+fn field_bounds(
+    b: &[u8],
+    at: &mut usize,
+    fields: &[Named<'_>],
+) -> Result<Vec<Option<Bounds>>, BadColumns> {
+    let mut out = Vec::with_capacity(fields.len());
+    for f in fields {
+        match *take(b, at, 1)?.first().ok_or(BadColumns)? {
+            0 => out.push(None),
+            1 if !matches!(f.column, Column::Without) => out.push(Some(Bounds::get(b, at)?)),
+            _ => return Err(BadColumns),
+        }
+    }
+    Ok(out)
 }
 
 /// A length-prefixed UTF-8 name.

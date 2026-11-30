@@ -3,13 +3,20 @@
 //! aggregation over them (`sst-format.md` of 004).
 //!
 //! ```text
-//! columns   := docs(varint) · flags(u8) · fields(varint) · field* · [extension]
+//! columns   := docs(varint) · flags(u8) · fields(varint) · field* · [extension] · [bounds]
 //! field     := name(bytes) · 0                                  no column
 //!            | name(bytes) · 1 · present(⌈docs/8⌉ bytes) · values(BSON document)
 //!            | name(bytes) · 2 · present · entries(varint) · entry(bytes)* · width(u8) · code*
 //! extension := paths(varint) · path*                            with flag bit 1
 //! path      := steps(varint) · name(bytes)* · present · values(BSON document)
+//! bounds    := field_bounds*  (one for each field, in its order) with flag bit 4
+//! field_bounds := 0  (a field without a column) | 1 · Bounds
 //! ```
+//!
+//! Flag bit 4 (025, `min` and `max` from the blocks): the bounds of each field's values, type by
+//! type ([`Bounds`]), written only by a writer told to ([`Pieces::bounds`]); a block without it is
+//! written byte for byte as before, and a reader of an earlier binary refuses a block with it, so
+//! the writer turns it on only when every node of the cluster reads it, as the pieces below.
 //!
 //! Flag bit 0: the block counted every top-level name of its documents (at most [`MAX_NAMES`]),
 //! so a field it does not name is missing from all of them. A field has no column when one of
@@ -37,8 +44,10 @@ use std::collections::{HashMap, HashSet};
 
 use teseladb_bson::{RawDoc, RawValue};
 
+mod bounds;
 mod view;
 
+pub use bounds::Bounds;
 pub use view::{Cells, ColumnsView};
 
 /// Top-level names a block keeps columns for: those its documents bring first.
@@ -67,6 +76,8 @@ const WIDE: u8 = 4;
 /// Not a flag of a block: the bit of [`Pieces::bits`] for dictionaries, which a block marks by
 /// the tag of their fields.
 const DICT: u8 = 8;
+/// The bounds of the fields after the paths: a flag of a block and the bit of [`Pieces::bits`].
+const BOUNDS: u8 = 16;
 
 const WITHOUT: u8 = 0;
 const WITH: u8 = 1;
@@ -86,29 +97,35 @@ pub struct Pieces {
     pub dictionary: bool,
     /// More than [`MAX_NAMES`] top-level names in a block.
     pub wide: bool,
+    /// The [`Bounds`] of each field with a column, by the type of its values (025, `min` and
+    /// `max` from the blocks). Not one of FR-058's: [`Pieces::ALL`] leaves it out.
+    pub bounds: bool,
 }
 
 impl Pieces {
     /// None of the pieces: blocks as they were written before them.
-    pub const NONE: Pieces = Pieces { nested: false, dictionary: false, wide: false };
-    /// Every piece.
-    pub const ALL: Pieces = Pieces { nested: true, dictionary: true, wide: true };
+    pub const NONE: Pieces =
+        Pieces { nested: false, dictionary: false, wide: false, bounds: false };
+    /// Every piece of 025 FR-058.
+    pub const ALL: Pieces = Pieces { nested: true, dictionary: true, wide: true, bounds: false };
 
-    /// One bit for each piece on: 2 nested paths, 4 wide blocks, 8 dictionaries.
+    /// One bit for each piece on: 2 nested paths, 4 wide blocks, 8 dictionaries, 16 bounds.
     #[must_use]
     pub fn bits(self) -> u8 {
         (u8::from(self.nested) * NESTED)
             | (u8::from(self.wide) * WIDE)
             | (u8::from(self.dictionary) * DICT)
+            | (u8::from(self.bounds) * BOUNDS)
     }
 
     /// The pieces of [`Pieces::bits`] `bits`; `None` when a bit is no piece's.
     #[must_use]
     pub fn from_bits(bits: u8) -> Option<Pieces> {
-        (bits & !(NESTED | WIDE | DICT) == 0).then_some(Pieces {
+        (bits & !(NESTED | WIDE | DICT | BOUNDS) == 0).then_some(Pieces {
             nested: bits & NESTED != 0,
             dictionary: bits & DICT != 0,
             wide: bits & WIDE != 0,
+            bounds: bits & BOUNDS != 0,
         })
     }
 
@@ -125,6 +142,7 @@ impl Pieces {
             nested: self.nested || other.nested,
             dictionary: self.dictionary || other.dictionary,
             wide: self.wide || other.wide,
+            bounds: self.bounds || other.bounds,
         }
     }
 }
@@ -414,31 +432,39 @@ impl ColumnsBuilder {
             nested: !paths.is_empty(),
             wide: self.names.len() > MAX_NAMES,
             dictionary: false,
+            bounds: self.pieces.bounds,
         };
         let mut out = Vec::new();
         put_varint(&mut out, self.docs as u64);
         let flags = (u8::from(self.all_names) * ALL_NAMES)
             | (u8::from(used.nested) * NESTED)
-            | (u8::from(used.wide) * WIDE);
+            | (u8::from(used.wide) * WIDE)
+            | (u8::from(used.bounds) * BOUNDS);
         out.push(flags);
         put_varint(&mut out, self.names.len() as u64);
         let bitmap = self.docs.div_ceil(8);
+        // The bounds of each field with a column, when the block keeps them.
+        let mut bounds: Vec<Option<Bounds>> = Vec::new();
         for (name, mut f) in self.names.iter().zip(self.fields) {
             put_varint(&mut out, name.len() as u64);
             out.extend_from_slice(name.as_bytes());
+            let kept = (used.bounds && f.usable).then(|| values_bounds(&f.values)).flatten();
             if f.usable && f.long {
                 f.present.resize(bitmap, 0);
                 if put_dictionary(&mut out, &f.present, &f.values) {
                     used.dictionary = true;
+                    bounds.push(kept);
                     continue;
                 }
                 f.usable = false;
             }
             if !f.usable {
                 out.push(WITHOUT);
+                bounds.push(None);
                 continue;
             }
             out.push(WITH);
+            bounds.push(kept);
             put_column(&mut out, f, bitmap);
         }
         if used.nested {
@@ -453,8 +479,26 @@ impl ColumnsBuilder {
                 put_column(&mut out, p.column, bitmap);
             }
         }
+        if used.bounds {
+            for b in &bounds {
+                match b {
+                    None => out.push(0),
+                    Some(b) => {
+                        out.push(1);
+                        b.put(&mut out);
+                    }
+                }
+            }
+        }
         Some((out, used))
     }
+}
+
+/// The bounds of `values`, the elements of a column's values each with an empty name; `None`
+/// when they do not read as such.
+fn values_bounds(values: &[u8]) -> Option<Bounds> {
+    let framed = [&((values.len() + 5) as u32).to_le_bytes()[..], values, &[0]].concat();
+    RawDoc::from_stored(&framed).ok().map(Bounds::of)
 }
 
 /// Writes a column's present bits and values.

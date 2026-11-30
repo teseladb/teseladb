@@ -50,6 +50,10 @@ variants!(
     // reads between a file's writing and its `Release` and gets the window's documents twice
     // (`sql_equivalence`).
     ("archive_read_before_release", "sql_equivalence", Default, 1000),
+    // A rotation of the cluster's archive keys replaces them instead of adding one (025 FR-066, lane R5):
+    // `sql-archive` seals each window with the current key on a drawn node, rotates and rebuilds nodes, and a read of
+    // a window sealed before the rotation finds no key to open it (`sql_equivalence`).
+    ("archive_rotation_drops_old_keys", "sql_equivalence", Default, 1000),
     // Group 0's leader grants authorization leases, its own included, on its Raft role alone
     // (013 FR-012, D-073): cut off from the others it keeps authorizing while the rest elect a
     // leader and commit changes it never applies (`authz-fence`).
@@ -229,6 +233,12 @@ variants!(
     // A stream resumed inside a transaction takes the token's mark for the whole transaction
     // (014 T020): `changestream` sees the rest of the transaction dropped after a short batch.
     ("split_txn_events", "changestream_delivery", Default, 1000),
+    // A counted operator gives its batches without their last row (025 FR-039, EXPLAIN ANALYZE): `sql-exchange`
+    // counts the operators of some statements, which must give the rows of one core all the same.
+    ("sql_analyze_changes_rows", "sql_equivalence", Default, 1000),
+    // A broadcast build side reaches only the first partition (lane R7): the joins of `sql-exchange`'s other
+    // partitions miss its rows, other rows than one core's.
+    ("sql_broadcast_to_one_partition", "sql_equivalence", Default, 1000),
     // A receiver builds again a chunk it took from an earlier attempt (025 T115): `sql-exchange`
     // kills attempts in the middle and the retried chunks come twice, other rows than one core's.
     ("sql_chunk_applied_twice", "sql_equivalence", Default, 1000),
@@ -239,9 +249,31 @@ variants!(
     // (025 T083): `sql` runs the statement over a write the mark must hide, and `sql_equivalence`
     // finds rows other than those of the equivalent aggregation at the mark.
     ("sql_fragment_other_mark", "sql_equivalence", Default, 1000),
+    // A fragment or partition keeps running once its node lost the coordinator's (025 FR-025, lane R3):
+    // `sql-exchange` loses coordinators in the middle of exchanges, and once every live node noticed, the senders,
+    // credit and partitions the statement still holds there are a leak (`sql_resources`).
+    ("sql_fragment_outlives_coordinator", "sql_resources", Default, 1000),
+    // A `linearizable` statement reads at the coordinator's clock (025 FR-081, lane R8): `sql` confirms writes on
+    // leaders whose clocks run ahead, and the statement misses them.
+    ("sql_linearizable_at_coordinator_clock", "sql_equivalence", Default, 1000),
+    // The closed mark of the views is taken below a write they answered or a commit of the session (025 FR-023,
+    // lane H): `sql`'s statement misses a write answered before it began.
+    ("sql_mark_below_answered_write", "sql_equivalence", Default, 1000),
+    // The partial half of a top-k aggregation keeps one candidate fewer than its limit (lane R7): `sql-exchange`'s
+    // final half misses a group.
+    ("sql_partial_topk_drops_candidate", "sql_equivalence", Default, 1000),
     // A receiver never gives back the credit it owes (025 T115): the senders of `sql-exchange`
     // stall once they spent their first credit.
     ("sql_receiver_ignores_credit", "sql_equivalence", Default, 1000),
+    // A statement on replicas reads below the client's `afterClusterTime` (025 T074b, lane R8): `sql` misses a write
+    // the client saw.
+    ("sql_replica_mark_below_after", "sql_equivalence", Default, 1000),
+    // A fragment's next attempt goes to a node the statement lost (025 FR-055, lane R3): the dead nodes of
+    // `sql-exchange` hang, the attempt never answers and the exchange stalls.
+    ("sql_retry_on_lost_node", "sql_equivalence", Default, 1000),
+    // A leader's view serves a mark above its closed mark (025 FR-023, lane H): `sql`'s fragment misses a write still
+    // in the range's log at or below the statement's mark.
+    ("sql_view_serves_above_closed", "sql_equivalence", Default, 1000),
     // A deposed leader's read: `range-docs` reads again at that mark and sees another version, which
     // the `mvcc` check reports before the history is checked (seed 1), and `splits` reads a value
     // committed above its mark (`intents`, seed 1). Seed 1 of `changestream`, first by name, fails

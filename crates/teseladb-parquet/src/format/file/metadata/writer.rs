@@ -169,8 +169,7 @@ impl<'a, W: Write> ThriftMetadataWriter<'a, W> {
         // But for simplicity we always set this field.
         let column_orders = Some(column_orders);
 
-        let (row_groups, unencrypted_row_groups) =
-            self.object_writer.apply_row_group_encryption(self.row_groups)?;
+        let row_groups = self.row_groups;
 
         let file_metadata = FileMetaData::new(
             self.writer_version,
@@ -204,15 +203,7 @@ impl<'a, W: Write> ThriftMetadataWriter<'a, W> {
         // metadata, or it was passed an owned version from SerializedFileWriter which then
         // takes it back via the returned metadata.
         let builder = ParquetMetaDataBuilder::new(file_metadata).set_page_index(page_index);
-
-        // If row group metadata was encrypted, we replace the encrypted row groups with
-        // unencrypted metadata before it is returned to users. This allows the metadata
-        // to be usable for retrieving the row group statistics for example, without users
-        // needing to decrypt the metadata.
-        Ok(match unencrypted_row_groups {
-            Some(rg) => builder.set_row_groups(rg).build(),
-            None => builder.set_row_groups(row_groups).build(),
-        })
+        Ok(builder.set_row_groups(row_groups).build())
     }
 
     pub(crate) fn new(
@@ -469,14 +460,6 @@ impl MetadataObjectWriter {
     ) -> Result<bool> {
         Self::write_thrift_object(column_index, sink)?;
         Ok(true)
-    }
-
-    /// No-op implementation of row-group metadata encryption
-    fn apply_row_group_encryption(
-        &self,
-        row_groups: Vec<RowGroupMetaData>,
-    ) -> Result<(Vec<RowGroupMetaData>, Option<Vec<RowGroupMetaData>>)> {
-        Ok((row_groups, None))
     }
 
     /// Get the "magic" bytes identifying the file type

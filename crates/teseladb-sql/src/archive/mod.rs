@@ -13,6 +13,7 @@
 //! - [`ArchiveScan`]: the operator that reads a read's files, by byte ranges, pruning row groups by their
 //!   statistics and Bloom filters and pages by their index, and taking only the asked columns.
 
+pub mod bounds;
 pub mod file;
 pub mod job;
 mod prune;

@@ -93,6 +93,10 @@ pub fn explain_text(
                     range.id, range.node, range.rows
                 );
             }
+            if let Some((_, line)) = teseladb_sqlexec::statistics::leaf_statistics(&stage.operators)
+            {
+                let _ = writeln!(out, "  {line}");
+            }
         }
         if let StageKind::Partitioned { partitions } = &stage.kind {
             for (node, core) in partitions {
@@ -169,6 +173,10 @@ fn stage_document(
                 .with("runs", "leaf")
                 .with("collection", collection.as_str())
                 .with("fragments", fragments);
+            if let Some((kind, _)) = teseladb_sqlexec::statistics::leaf_statistics(&stage.operators)
+            {
+                doc = doc.with("statistics", kind);
+            }
         }
         StageKind::Partitioned { partitions } => {
             let cores: Vec<Value> = partitions

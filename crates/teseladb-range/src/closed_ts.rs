@@ -57,6 +57,14 @@ pub fn view_closed(
     closed
 }
 
+/// Whether a leader's view whose closed mark is `closed` ([`view_closed`]) serves a read at the fixed mark `at` (025
+/// FR-023): only at or below it, where no write the view lacks can be. Above it a write still in the log may be at or
+/// below `at`, and the read goes through the core. The faulty variant `sql_view_serves_above_closed` serves any mark;
+/// the simulator's `sql` workload catches it with `sql_equivalence`.
+pub fn view_serves_at(at: Hlc, closed: Hlc) -> bool {
+    at <= closed || cfg!(teseladb_bug = "sql_view_serves_above_closed")
+}
+
 /// The mark a replica that applied up to `applied` reads at, from the closed marks it knows
 /// (`(mark, index)`, from the heartbeats and from its log): the client's mark `at` if a known mark
 /// covers it, or the highest mark it can read at without one. `None`: the read goes to the leader.

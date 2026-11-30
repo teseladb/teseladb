@@ -129,6 +129,23 @@ impl ServerBackend {
         }
     }
 
+    /// The GC threshold of the range that holds `key`, from its leader, asked until `until` at the latest (the
+    /// command's deadline; `None`: the backend's own): what an open SQL cursor's mark is compared with (025 FR-023).
+    ///
+    /// # Errors
+    ///
+    /// The range's errors, as for any request to its leader.
+    pub fn range_gc_threshold(
+        &mut self,
+        key: &[u8],
+        until: Option<std::time::Instant>,
+    ) -> Result<Hlc, CommandError> {
+        let kept = std::mem::replace(&mut self.max_until, until);
+        let gc = self.range_archive(key).map(|range| range.gc);
+        self.max_until = kept;
+        gc
+    }
+
     /// Proposes `cmd` on the leader of the range that holds `key`: the mark of its entry once
     /// applied. A `Freeze` waits there for the writes of its span ([`RangeHost::archive`]).
     ///

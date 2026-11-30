@@ -698,6 +698,43 @@ impl ServerBackend {
         Some((boundary, read.rows.into_iter().map(|(k, (_, v))| (k, v)).collect()))
     }
 
+    /// The bounds, type by type, of top-level field `field` among the documents of `[start, end)`
+    /// of collection number `collection` at `at`, a SQL statement's mark, from the column blocks of
+    /// the view of the range of `start` this node leads (025, `min` and `max` from the blocks,
+    /// [`teseladb_range::view::RangeView::bounds_at`]); the blocks the cache lacks are read from
+    /// their files on this thread. `None` when the view cannot give them (the caller reads the
+    /// span) and for a collection with windows released to the cold tier.
+    pub(crate) fn range_bounds_at(
+        &mut self,
+        collection: u32,
+        (start, end): (&[u8], &[u8]),
+        field: &str,
+        at: Hlc,
+    ) -> Option<teseladb_keys::columns::Bounds> {
+        if self.released_number(collection) {
+            return None;
+        }
+        let entry = self.h.routes.lookup(start)?;
+        let core = usize::from(entry.core);
+        let view = unviewed(self.h.views.get(core).and_then(|v| v.get(entry.group)))?;
+        if self.outside.caches.len() <= core {
+            self.outside.caches.resize_with(core + 1, ViewCache::default);
+        }
+        let origin = self.h.origin;
+        let now = || {
+            let since = Instant::now().saturating_duration_since(origin);
+            Nanos(u64::try_from(since.as_nanos()).unwrap_or(u64::MAX))
+        };
+        let dir = self.h.data_dir.clone();
+        let Outside { caches, files, .. } = &mut self.outside;
+        let supply = |need: &BlockNeed| {
+            let Some(dir) = dir.as_deref() else { return false };
+            wait::yield_if_asked();
+            block(files, dir, need).is_some_and(|b| view.lsm().supply(need, &b).is_ok())
+        };
+        view.bounds_at(&mut caches[core], (start, end), field, at, now, supply)
+    }
+
     /// As [`ServerBackend::scan_outside`] in key order, over at most `examine` documents of the
     /// part of the span in the range of `start`, of which only those `keep` accepts are copied
     /// (010 FR-027), passing over the blocks `prune` rules out (004 FR-039); with where the scan

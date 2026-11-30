@@ -19,6 +19,8 @@ struct Seen {
     scalars: Vec<DataType>,
     /// Whether a value had no column type (a regular expression, a timestamp…).
     other: bool,
+    /// Whether a value was a decimal: alone it is a text that keeps its digits, with other numbers a double.
+    decimal: bool,
     /// The fields of its subdocuments, when it had any.
     document: Option<SeenFields>,
     /// The elements of its arrays, when it had any.
@@ -39,6 +41,7 @@ impl Seen {
                 let seen = self.elements.get_or_insert_with(Box::default);
                 elements.iter().for_each(|element| seen.add(element));
             }
+            Value::Decimal128(_) => self.decimal = true,
             other => match column_type(other.element_type()) {
                 Some(data_type) if !self.scalars.contains(&data_type) => {
                     self.scalars.push(data_type)
@@ -51,7 +54,7 @@ impl Seen {
 
     /// The column type of the field, or `None` when it has no column.
     fn data_type(&self) -> Option<DataType> {
-        let kinds = usize::from(!self.scalars.is_empty() || self.other)
+        let kinds = usize::from(!self.scalars.is_empty() || self.other || self.decimal)
             + usize::from(self.document.is_some())
             + usize::from(self.elements.is_some());
         if kinds != 1 || self.other {
@@ -62,6 +65,18 @@ impl Seen {
         }
         if let Some(elements) = &self.elements {
             return elements.data_type().map(|element| DataType::new_list(element, true));
+        }
+        // A decimal is a number among numbers (several types of numbers are a double) and a text on its own or
+        // among texts.
+        if self.decimal {
+            return match self.scalars.as_slice() {
+                [] => Some(DataType::Utf8),
+                numbers if numbers.iter().all(is_number) => Some(DataType::Float64),
+                several if several.iter().all(|t| is_number(t) || *t == DataType::Utf8) => {
+                    Some(DataType::Utf8)
+                }
+                _ => None,
+            };
         }
         match self.scalars.as_slice() {
             [one] => Some(one.clone()),
@@ -107,9 +122,9 @@ pub fn sample_schema(samples: &[Document]) -> SqlSchema {
     )
 }
 
-/// The column type the rule of the sample gives values of these column types, as a property of a `$jsonSchema`
-/// with several `bsonType` does.
-pub(crate) fn merged_type(types: Vec<DataType>) -> Option<DataType> {
-    let seen = Seen { scalars: types, ..Seen::default() };
+/// The column type the rule of the sample gives values of these column types, and decimals when `decimal`, as a
+/// property of a `$jsonSchema` with several `bsonType` does.
+pub(crate) fn merged_type(types: Vec<DataType>, decimal: bool) -> Option<DataType> {
+    let seen = Seen { scalars: types, decimal, ..Seen::default() };
     seen.data_type()
 }

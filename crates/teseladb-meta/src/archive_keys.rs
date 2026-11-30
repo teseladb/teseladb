@@ -79,6 +79,11 @@ impl ArchiveKeys {
             shared: shared.to_vec(),
             nodes: BTreeMap::from([(node, wrapped.to_vec())]),
         };
+        if cfg!(teseladb_bug = "archive_rotation_drops_old_keys") {
+            // Faulty variant (025 FR-066, lane R5): a rotation replaces the keys instead of adding one, so the
+            // objects sealed before it no longer open; the simulator's `sql-archive` workload catches the read.
+            self.keys.clear();
+        }
         self.keys.insert(key_id, key);
         self.current = key_id;
         Ok(())

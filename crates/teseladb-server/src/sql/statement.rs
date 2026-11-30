@@ -28,6 +28,7 @@ use teseladb_wire::error::{CommandError, INTERNAL_ERROR};
 
 use super::cursor::{self, Head, Serving};
 use super::driver::{self, Control, StepOptions};
+use super::horizon::Horizon;
 use super::{admission, memory, metrics};
 use crate::spill::TempStore;
 use crate::sql_dist::{self, Placement};
@@ -185,6 +186,8 @@ fn with_node_rows(mut job: SqlJob) -> SqlJob {
 /// answered without operators (an `EXPLAIN`, `SHOW TABLES`) comes back whole when it is the `explain` command's
 /// document; everything else comes as a stream.
 ///
+/// Each ask of the cursor first checks with `horizon` that the ranges still keep the statement's mark (FR-023).
+///
 /// # Errors
 ///
 /// The statement's error before its first row, with its code; `MaxTimeMSExpired` (50) when its time ends in the queue.
@@ -192,7 +195,7 @@ pub fn open(
     job: SqlJob,
     deadline: Option<Instant>,
     placement: Placement,
-    node: NodeSql,
+    (node, horizon): (NodeSql, Horizon),
 ) -> Result<SqlOpened, CommandError> {
     let job = with_node_rows(job);
     let limit = admission::limit_of(&job.params);
@@ -232,7 +235,7 @@ pub fn open(
     let (head_tx, head_rx) = answer::channel::<Result<Head, CommandError>>();
     let (ask_tx, ask_rx) = answer::channel::<cursor::Ask>();
     let temp = node.temp.clone();
-    let serving = Serving { permit, limit, options, temp };
+    let serving = Serving { permit, limit, options, temp, horizon };
     run_in_background(driver::in_sql_group(shares, move || {
         let mut runner =
             ReactorRunner { control, options, placement, seed, credit, node, streaming: true };

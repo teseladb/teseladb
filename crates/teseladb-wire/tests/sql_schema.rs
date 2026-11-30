@@ -159,6 +159,38 @@ fn generate_schema_samples_each_namespace_as_a_statement_of_the_queue() {
 }
 
 #[test]
+fn generate_schema_with_set_schemas_keeps_a_declared_schema_and_says_so() {
+    let mut m = with_orders();
+    ok(&mut m, "shop", declared());
+    let generate = json(
+        r#"{"sqlGenerateSchema":1,"sampleNamespaces":["shop.*"],"sampleSize":10,"setSchemas":true}"#,
+    );
+    let r = ok(&mut m, "admin", generate);
+    let Value::Array(schemas) = field(&r, "schemas") else { panic!("{r:?}") };
+    let Value::Document(shop) = &schemas[0] else { panic!("{r:?}") };
+    let Value::Array(namespaces) = field(shop, "namespaces") else { panic!("{r:?}") };
+    let kept: Vec<(Value, Option<Value>)> = namespaces
+        .iter()
+        .map(|n| match n {
+            Value::Document(d) => (field(d, "name").clone(), d.get("declaredSchemaKept").cloned()),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        kept,
+        vec![(Value::from("items"), None), (Value::from("orders"), Some(Value::Boolean(true))),]
+    );
+    // The declared schema is still the one read: its decimal with scale, not the sample's text.
+    let r = ok(&mut m, "shop", json(r#"{"sqlGetSchema":"orders"}"#));
+    assert_eq!(field(&r, "source"), &Value::from("declared"));
+    assert_eq!(field(&properties(&r), "total.scale"), &Value::Int32(2));
+    assert_eq!(column_type(&mut m, "SELECT total FROM orders", "total"), "Decimal128(38, 2)");
+    // The collection without one took the sample.
+    let r = ok(&mut m, "shop", json(r#"{"sqlGetSchema":"items"}"#));
+    assert_eq!(field(&r, "source"), &Value::from("sampled"));
+}
+
+#[test]
 fn generate_schema_runs_on_admin_and_without_set_schemas_records_nothing() {
     let mut m = with_orders();
     let generate = json(r#"{"sqlGenerateSchema":1,"sampleNamespaces":["shop.items"]}"#);

@@ -30,6 +30,15 @@ pub struct Answered {
     pub messages: Vec<Vec<u8>>,
     pub status: i32,
     pub message: String,
+    /// The fields of its metadata, initial and trailing, without the pseudo-fields.
+    pub headers: Vec<(String, String)>,
+}
+
+impl Answered {
+    /// The value of metadata field `name`.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
+    }
 }
 
 /// A client of gRPC over HTTP/2 by prior knowledge.
@@ -85,6 +94,12 @@ impl H2 {
         messages: &[Vec<u8>],
         metadata: &[(&str, &str)],
     ) -> Answered {
+        let stream = self.send(method, messages, metadata);
+        self.answers(&[stream]).remove(0)
+    }
+
+    /// Starts a call of `method` with `messages` without waiting for its answer: its stream, for [`H2::answers`].
+    pub fn send(&mut self, method: &str, messages: &[Vec<u8>], metadata: &[(&str, &str)]) -> u32 {
         let stream = self.next;
         self.next += 2;
         let path = format!("/{SERVICE}/{method}");
@@ -105,36 +120,64 @@ impl H2 {
         let mut out = frame(kind::HEADERS, flag::END_HEADERS, stream, &block);
         out.extend(frame(kind::DATA, flag::END_STREAM, stream, &body));
         self.s.write_all(&out).unwrap();
-        let (mut data, mut status, mut message) = (Vec::new(), None, String::new());
-        while status.is_none() {
+        stream
+    }
+
+    /// The answers of the calls of `streams`, in their order, once each has its status (or the connection ended).
+    /// The data of a stream is taken as it comes and its window given back, so a long stream does not stall.
+    pub fn answers(&mut self, streams: &[u32]) -> Vec<Answered> {
+        let mut data: Vec<Vec<u8>> = vec![Vec::new(); streams.len()];
+        let mut status: Vec<Option<i32>> = vec![None; streams.len()];
+        let mut message: Vec<String> = vec![String::new(); streams.len()];
+        let mut headers: Vec<Vec<(String, String)>> = vec![Vec::new(); streams.len()];
+        while status.iter().any(Option::is_none) {
             let Some((k, flags, id, payload)) = self.frame() else { break };
+            let at = streams.iter().position(|s| *s == id);
             match k {
                 kind::SETTINGS if flags & flag::ACK == 0 => {
                     self.s.write_all(&frame(kind::SETTINGS, flag::ACK, 0, &[])).unwrap();
                 }
                 kind::HEADERS => {
                     let fields = self.dec.decode(&payload).unwrap();
-                    if id != stream {
-                        continue;
-                    }
+                    let Some(at) = at else { continue };
                     for f in fields {
                         let (name, value) = (
                             String::from_utf8(f.name).unwrap(),
                             String::from_utf8(f.value).unwrap(),
                         );
+                        if !name.starts_with(':') {
+                            headers[at].push((name.clone(), value.clone()));
+                        }
                         match name.as_str() {
-                            "grpc-status" => status = value.parse().ok(),
-                            "grpc-message" => message = value,
+                            "grpc-status" => status[at] = value.parse().ok(),
+                            "grpc-message" => message[at] = value,
                             ":status" => assert_eq!(value, "200"),
                             _ => {}
                         }
                     }
                 }
-                kind::DATA if id == stream => data.extend_from_slice(&payload),
+                kind::DATA => {
+                    if !payload.is_empty() {
+                        let took = u32::try_from(payload.len()).unwrap().to_be_bytes();
+                        self.s.write_all(&frame(kind::WINDOW_UPDATE, 0, id, &took)).unwrap();
+                    }
+                    if let Some(at) = at {
+                        data[at].extend_from_slice(&payload);
+                    }
+                }
                 _ => {}
             }
         }
-        let messages = grpc::read_messages(&data, usize::MAX).unwrap_or_default();
-        Answered { messages, status: status.unwrap_or(-1), message }
+        data.iter()
+            .zip(status)
+            .zip(message)
+            .zip(headers)
+            .map(|(((data, status), message), headers)| Answered {
+                messages: grpc::read_messages(data, usize::MAX).unwrap_or_default(),
+                status: status.unwrap_or(-1),
+                message,
+                headers,
+            })
+            .collect()
     }
 }

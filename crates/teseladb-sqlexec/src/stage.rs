@@ -489,6 +489,9 @@ pub fn explain(plan: &StagedPlan) -> String {
                     range.id, range.node, range.rows
                 );
             }
+            if let Some((_, line)) = crate::statistics::leaf_statistics(&stage.operators) {
+                let _ = writeln!(out, "  {line}");
+            }
         }
         if let StageKind::Partitioned { partitions } = &stage.kind {
             for (node, core) in partitions {

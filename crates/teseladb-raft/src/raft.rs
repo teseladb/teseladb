@@ -1574,6 +1574,13 @@ impl RawNode {
         }
     }
 
+    /// Last index of the log, without building the whole [`Status`] (which copies the progress
+    /// and round trip of every peer).
+    #[must_use]
+    pub fn last_index(&self, store: &dyn LogStore) -> u64 {
+        self.log.last_index(store)
+    }
+
     /// Current role, without building the whole [`Status`].
     #[must_use]
     pub fn role(&self) -> Role {

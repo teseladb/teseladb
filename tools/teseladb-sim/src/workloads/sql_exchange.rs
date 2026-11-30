@@ -23,26 +23,55 @@
 //! It catches the variants of the exchange: a sender that loses a batch (`sql_exchange_loses_batch`: the receiver
 //! sees a frame out of order), a receiver that ignores the credit it owes (`sql_receiver_ignores_credit`: the
 //! senders stall) and a chunk applied twice after a retry (`sql_chunk_applied_twice`: rows twice).
+//!
+//! The mechanisms added since (lanes R3, R7 and EX) run here too:
+//!
+//! - liveness (025 FR-025, FR-055): a node that dies hangs with its sockets open, and every attempt on it dies with
+//!   it; the coordinator hears of the loss once and places each next attempt with the node's own choice
+//!   (`teseladb_sqlexec::attempt_node::next_attempt_node`) over a routing table that may still name the dead node as
+//!   the range's leader. An attempt sent to a node the exchange lost would never answer: the exchange stalls. A node
+//!   that runs a partition of the exchange, and the coordinator's, do not die (a partition's node lost fails the
+//!   statement retryably in the node, `Coordination::node_down`); there the attempt's own thread fails instead.
+//!   Variant `sql_retry_on_lost_node`.
+//! - joins with a small build side (lane R7): a second table, `d`, small enough to go whole to every partition
+//!   (`Partitioning::Broadcast`) while each probe fragment sends its rows to the partition on its own core
+//!   (`keyed::resolve_local`, `Partitioning::To`). Variant `sql_broadcast_to_one_partition`.
+//! - top-k aggregations whose partial halves keep only their candidates (lane R7), from the `sql` workload's family
+//!   of groups ordered by their `max` under a limit. Variant `sql_partial_topk_drops_candidate`.
+//! - `EXPLAIN ANALYZE` (FR-039): some statements count their coordinator's, fragments' and partitions' operators as
+//!   the node does under it; the rows must not change, and each counted fragment's top operator must count the rows
+//!   it gave. Variant `sql_analyze_changes_rows`.
+//! - the remote side of liveness (FR-025): now and then the coordinator's node is lost in the middle of an exchange
+//!   and hangs; each other live node notices it within `NOTICE_MICROS` and its fragments and partitions end as the
+//!   node decides (`teseladb_sqlexec::remote_end`), letting go of their senders, credit, frames and batches. Once
+//!   nothing travels any more (every notice came), whatever a live node still holds of the statement is a leak for
+//!   the checker `sql_resources`; the statement itself has no answer to check. Variant
+//!   `sql_fragment_outlives_coordinator`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use teseladb_columns::account::MemoryAccount;
-use teseladb_columns::datatypes::SchemaRef;
+use teseladb_columns::array::{ArrayRef, Int64Array, StringArray};
+use teseladb_columns::datatypes::{DataType, Field, Schema, SchemaRef};
 use teseladb_columns::record_batch::{RecordBatch, RecordBatchOptions};
 use teseladb_raftlog::Completions;
-use teseladb_sqlexec::driver::{Driver, Node};
+use teseladb_sqlexec::attempt_node::next_attempt_node;
+use teseladb_sqlexec::driver::{Driver, Node, PlanStats};
 use teseladb_sqlexec::exchange::{
     BatchFrame, CreditFrame, ExchangeReceiver, ExchangeSender, Partitioning,
 };
-use teseladb_sqlexec::fragment::{ExprSpec, FragmentSpec};
+use teseladb_sqlexec::fragment::{ExprSpec, FragmentSpec, OutKind};
 use teseladb_sqlexec::fragment_expr::node_functions;
 use teseladb_sqlexec::fragment_plan::{fragment_operators, read_schema};
-use teseladb_sqlexec::keyed::{KeyedCut, stage_operators};
-use teseladb_sqlexec::leaf::{LeafCut, LeafFactory, instantiate_spread};
+use teseladb_sqlexec::keyed::{KeyedCut, resolve_local, stage_operators};
+use teseladb_sqlexec::leaf::{
+    LeafCut, LeafFactory, instantiate_spread, instantiate_spread_counted,
+};
 use teseladb_sqlexec::memory::{MemoryCatalogue, Scans};
 use teseladb_sqlexec::operator::{Operator, StatementEnv};
 use teseladb_sqlexec::physical_planner::{ScanFactory, ScanSpec};
+use teseladb_sqlexec::remote_end::ends_without_coordinator;
 use teseladb_sqlexec::source::BatchSource;
 use teseladb_sqlexec::stage::RangeInfo;
 use teseladb_sqlplan::common::config::ConfigOptions;
@@ -51,6 +80,7 @@ use teseladb_types::Nanos;
 
 use crate::checkers::Violation;
 use crate::checkers::sql_equivalence::{CHECKER, compare, sql_rows};
+use crate::checkers::sql_resources::{self, Held};
 use crate::workloads::Workload;
 use crate::workloads::sql::{batch, documents, ranges, schema, statement};
 use crate::world::{Event, World};
@@ -70,6 +100,20 @@ const NOTICE_MICROS: u64 = 1_000;
 const SEED: u64 = 0x5157_0115;
 /// The instant of the statements, in microseconds since 1970.
 const EPOCH_MICROS: i64 = 1_700_000_000_000_000;
+/// The chance that the routing table still names the node of the attempt that failed as its range's leader.
+const STALE_ROUTE: f64 = 0.5;
+/// The share of statements that join the collection with the small table `d`.
+const JOINS: f64 = 0.35;
+/// The share of statements counted as under `EXPLAIN ANALYZE`.
+const ANALYZE: f64 = 0.3;
+/// The chance that the coordinator's node is lost during an exchange.
+const COORDINATOR_LOSS: f64 = 0.04;
+/// How long after an exchange starts its coordinator's node may be lost, in microseconds.
+const LOSS_MICROS: u64 = 3_000;
+/// Rows of the small table `d` at most.
+const MAX_SMALL_ROWS: u64 = 6;
+/// The join of the collection with the small table: `d` is the build side, small enough to be broadcast.
+const JOIN: &str = "SELECT _id, n, dw FROM c JOIN d ON g = dg ORDER BY _id, dw";
 
 /// How an exchange ended when it did not give its rows.
 #[derive(Debug, Clone)]
@@ -78,6 +122,12 @@ enum Outcome {
     Retryable,
     /// The exchange broke: a receiver refused a frame, or it stalled.
     Broken(String),
+    /// The coordinator's node was lost and every live node let go of what the statement held there: the statement
+    /// has no answer to check, which is right.
+    Orphaned,
+    /// The coordinator's node was lost and a live node still holds part of the statement once the bound passed
+    /// (`sql_resources`).
+    Leaked(String),
 }
 
 /// The `sql-exchange` workload.
@@ -89,6 +139,8 @@ pub struct SqlExchange {
     checked: u64,
     /// Statements that ended retryably.
     retried_out: u64,
+    /// Statements whose coordinator's node was lost, with nothing left of them on the live nodes.
+    orphaned: u64,
     /// What the exchanges went through, over every statement.
     seen: Seen,
     /// The first violation.
@@ -102,8 +154,12 @@ impl SqlExchange {
     }
 
     fn fail(&mut self, detail: String) {
+        self.fail_by(CHECKER, detail);
+    }
+
+    fn fail_by(&mut self, checker: &'static str, detail: String) {
         if self.failed.is_none() {
-            self.failed = Some(Violation::safety(CHECKER, detail));
+            self.failed = Some(Violation::safety(checker, detail));
         }
     }
 
@@ -117,61 +173,77 @@ impl SqlExchange {
         let nodes = self.nodes.max(1);
         let docs = documents(w);
         let cuts = ranges(w, docs.len());
-        let pair = statement(w);
+        let small = small_rows(w);
+        let small_cuts = ranges(w, small.len());
+        let sql = if w.rng.chance(JOINS) { JOIN.to_owned() } else { statement(w).sql };
+        let analyze = w.rng.chance(ANALYZE);
         let partitions = w.rng.range(2, 5) as u32;
         let chunk_rows = w.rng.range(1, 4) as usize;
         let now = EPOCH_MICROS + (w.now().as_nanos() / 1_000) as i64;
-        let mut parts = Vec::new();
-        let mut infos = Vec::new();
-        let mut from = 0;
-        for (index, &to) in cuts.iter().enumerate() {
-            let rows = &docs[from..to.max(from)];
-            match batch(rows) {
-                Ok(part) => parts.push(part),
+        let (parts, infos) = match table_ranges(&docs, &cuts, nodes, 1, batch) {
+            Ok(table) => table,
+            Err(error) => return self.fail(error),
+        };
+        let (small_parts, small_infos) =
+            match table_ranges(&small, &small_cuts, nodes, 101, small_batch) {
+                Ok(table) => table,
                 Err(error) => return self.fail(error),
-            }
-            infos.push(RangeInfo { id: index as u64 + 1, node: index as u32 % nodes, rows: 0 });
-            from = to.max(from);
-        }
-        let catalogue = MemoryCatalogue::new().with_table("c", schema(), parts.clone(), infos);
+            };
+        let catalogue = MemoryCatalogue::new()
+            .with_table("c", schema(), parts.clone(), infos)
+            .with_table("d", small_schema(), small_parts.clone(), small_infos);
         let env = StatementEnv::new(now, 7, MemoryAccount::new(1 << 30));
-        let want = match catalogue.run_in(&pair.sql, None, &env) {
+        let want = match catalogue.run_in(&sql, None, &env) {
             Ok((batches, _)) => sql_rows(&batches),
-            Err(error) => Err(format!("{}: {error}", pair.sql)),
+            Err(error) => Err(format!("{sql}: {error}")),
         };
         let want = match want {
             Ok(want) => want,
             Err(error) => return self.fail(error),
         };
-        let plan = match catalogue.physical(&pair.sql) {
+        let plan = match catalogue.physical(&sql) {
             Ok(plan) => plan,
-            Err(error) => return self.fail(format!("{}: {error}", pair.sql)),
+            Err(error) => return self.fail(format!("{sql}: {error}")),
         };
         let mut spread = Spread {
             w,
             catalogue: &catalogue,
-            ranges: parts,
+            tables: BTreeMap::from([("c".to_owned(), parts), ("d".to_owned(), small_parts)]),
             partitions: (0..partitions).map(|p| (p % nodes, p)).collect(),
             nodes,
             chunk_rows,
             now,
+            analyze,
             next_exchange: 0,
             next_sender: 0,
             outcome: None,
             seen: Seen::default(),
         };
-        let got = instantiate_spread(&plan, &mut spread, 1024)
-            .and_then(|mut root| Driver::with_units(&env, 97).run(&mut root));
+        // Under `EXPLAIN ANALYZE` the coordinator counts its operators as the node does.
+        let got = if analyze {
+            spread.seen.counted += 1;
+            instantiate_spread_counted(&plan, &mut spread, 1024).and_then(|counted| {
+                let mut root = counted.root;
+                Driver::with_units(&env, 97).run(&mut root)
+            })
+        } else {
+            instantiate_spread(&plan, &mut spread, 1024)
+                .and_then(|mut root| Driver::with_units(&env, 97).run(&mut root))
+        };
         self.seen.add(&spread.seen);
         match (spread.outcome.take(), got) {
             (Some(Outcome::Retryable), _) => self.retried_out += 1,
-            (Some(Outcome::Broken(detail)), _) => self.fail(format!("{}: {detail}", pair.sql)),
-            (None, Err(error)) => self.fail(format!("{}: {error}", pair.sql)),
+            (Some(Outcome::Orphaned), _) => self.orphaned += 1,
+            (Some(Outcome::Leaked(detail)), _) => {
+                self.fail_by(sql_resources::CHECKER, format!("{sql}: {detail}"));
+            }
+            (Some(Outcome::Broken(detail)), _) => self.fail(format!("{sql}: {detail}")),
+            (None, Err(error)) => self.fail(format!("{sql}: {error}")),
             (None, Ok(batches)) => {
                 self.checked += 1;
                 match sql_rows(&batches) {
                     Ok(got) => {
-                        if let Err(detail) = compare(&pair.sql, &got, &want) {
+                        if let Err(detail) = compare(&sql, &got, &want) {
                             self.fail(detail);
                         }
                     }
@@ -182,16 +254,72 @@ impl SqlExchange {
     }
 }
 
+/// The rows of the small table `d`: a group of the collection (or one it lacks) and a weight.
+fn small_rows(w: &mut World) -> Vec<(String, i64)> {
+    let rows = w.rng.range(1, MAX_SMALL_ROWS + 1);
+    (0..rows)
+        .map(|_| {
+            let group = ["a", "b", "c", "z"][w.rng.range(0, 4) as usize];
+            (group.to_owned(), w.rng.range(0, 50) as i64)
+        })
+        .collect()
+}
+
+/// The schema of the small table `d`; its names differ from the collection's, as a keyed join needs.
+fn small_schema() -> SchemaRef {
+    Rc::new(Schema::new(vec![
+        Field::new("dg", DataType::Utf8, true),
+        Field::new("dw", DataType::Int64, true),
+    ]))
+}
+
+/// The rows `rows` of `d` as a batch of [`small_schema`].
+fn small_batch(rows: &[(String, i64)]) -> Result<RecordBatch, String> {
+    let columns: Vec<ArrayRef> = vec![
+        Rc::new(StringArray::from_iter(rows.iter().map(|(group, _)| Some(group.clone())))),
+        Rc::new(Int64Array::from_iter_values(rows.iter().map(|(_, weight)| *weight))),
+    ];
+    RecordBatch::try_new(small_schema(), columns).map_err(|error| format!("a batch of d: {error}"))
+}
+
+/// The ranges of a table of `rows` cut at `cuts`, as batches made by `batch`, and their statistics: range `i` is
+/// numbered `first + i` and led by node `i` modulo `nodes`.
+fn table_ranges<T>(
+    rows: &[T],
+    cuts: &[usize],
+    nodes: u32,
+    first: u64,
+    batch: impl Fn(&[T]) -> Result<RecordBatch, String>,
+) -> Result<(Vec<RecordBatch>, Vec<RangeInfo>), String> {
+    let mut parts = Vec::with_capacity(cuts.len());
+    let mut infos = Vec::with_capacity(cuts.len());
+    let mut from = 0;
+    for (index, &to) in cuts.iter().enumerate() {
+        let range = &rows[from..to.max(from)];
+        parts.push(batch(range)?);
+        // The rows of each range, as the leaders count them: the planner chooses the build side with them.
+        infos.push(RangeInfo {
+            id: first + index as u64,
+            node: index as u32 % nodes,
+            rows: range.len() as u64,
+        });
+        from = to.max(from);
+    }
+    Ok((parts, infos))
+}
+
 /// The statement's leaves and keyed stages, their batches carried by the exchange over the simulated network.
 struct Spread<'a> {
     w: &'a mut World,
     catalogue: &'a MemoryCatalogue,
-    /// The documents of each range, with every column of the collection.
-    ranges: Vec<RecordBatch>,
+    /// The rows of each range of each table, with every column of the table.
+    tables: BTreeMap<String, Vec<RecordBatch>>,
     partitions: Vec<(u32, u32)>,
     /// The rows of each chunk a sender sends.
     chunk_rows: usize,
     now: i64,
+    /// The statement counts its operators, as under `EXPLAIN ANALYZE`.
+    analyze: bool,
     next_exchange: u32,
     next_sender: u32,
     outcome: Option<Outcome>,
@@ -209,6 +337,20 @@ struct Seen {
     late_frames: u64,
     /// Frames that reached their partition before a frame sent earlier on another line.
     overtaken: u64,
+    /// Nodes that died (and hung) in the middle of an exchange.
+    deaths: u64,
+    /// Next attempts placed while the routing table still named a lost node as the range's leader.
+    stale_routes: u64,
+    /// Exchanges whose senders broadcast a build side.
+    broadcasts: u64,
+    /// Exchanges whose senders sent every row to the partition on their own core.
+    locals: u64,
+    /// Statements, fragments and partitions counted as under `EXPLAIN ANALYZE`.
+    counted: u64,
+    /// Exchanges whose coordinator's node was lost.
+    coordinators_lost: u64,
+    /// Fragments and partitions that ended on a live node because it lost their coordinator's.
+    ended_remotely: u64,
 }
 
 impl Seen {
@@ -216,6 +358,13 @@ impl Seen {
         self.retries += other.retries;
         self.late_frames += other.late_frames;
         self.overtaken += other.overtaken;
+        self.deaths += other.deaths;
+        self.stale_routes += other.stale_routes;
+        self.broadcasts += other.broadcasts;
+        self.locals += other.locals;
+        self.counted += other.counted;
+        self.coordinators_lost += other.coordinators_lost;
+        self.ended_remotely += other.ended_remotely;
     }
 }
 
@@ -228,6 +377,10 @@ enum Wire {
     Credit { partition: usize, credit: CreditFrame },
     /// The coordinator noticed that the attempt of the sender at `index` died and runs it again.
     Retry { index: usize },
+    /// The coordinator's node is lost: it hangs with its connections open.
+    CoordinatorLost,
+    /// Node `node` noticed that it lost the coordinator's node (a link that broke, or a peer that fell silent).
+    Noticed { node: u32 },
 }
 
 /// How the receivers of an exchange learn that a sender runs again.
@@ -265,7 +418,16 @@ struct Running {
 struct Flow {
     exchange: u32,
     first: u32,
-    keys: Option<Vec<usize>>,
+    /// How each sender sends, by its index.
+    kinds: Vec<Partitioning>,
+    /// The nodes the exchange lost: no next attempt goes there (a lost node's attempt never answers).
+    lost: BTreeSet<u32>,
+    /// The coordinator's node was lost: it hangs, its receivers take nothing more and it runs no next attempt.
+    coordinator_lost: bool,
+    /// The partitions whose node noticed the coordinator's loss and let go of them: what reaches them is dropped.
+    released: BTreeSet<usize>,
+    /// The nodes that died and hang: an attempt sent there never runs and nothing tells the coordinator.
+    dead: BTreeSet<u32>,
     schema: SchemaRef,
     retries: Retries,
     receivers: Vec<ExchangeReceiver>,
@@ -305,6 +467,17 @@ fn with_schema(batch: &RecordBatch, schema: &SchemaRef) -> SqlResult<RecordBatch
     Ok(RecordBatch::try_new_with_options(Rc::clone(schema), batch.columns().to_vec(), &options)?)
 }
 
+/// Whether the top operator of a tree counted with `Node::counted(stats, 0)` counted the rows the tree gave: the
+/// counters of `EXPLAIN ANALYZE` (FR-039).
+fn check_counted(stats: &PlanStats, given: &[RecordBatch], what: &str) -> SqlResult<()> {
+    let rows: usize = given.iter().map(RecordBatch::num_rows).sum();
+    let counted = stats.get(0).rows;
+    if counted == rows as u64 {
+        return Ok(());
+    }
+    Err(SqlError::Execution(format!("{what} gave {rows} rows and its counters say {counted}")))
+}
+
 /// `batches` cut into chunks of at most `rows` rows each.
 fn chunks(batches: &[RecordBatch], rows: usize) -> Vec<RecordBatch> {
     let mut out = Vec::new();
@@ -324,17 +497,21 @@ impl Spread<'_> {
         StatementEnv::new(self.now, 7, MemoryAccount::new(1 << 30))
     }
 
-    /// What each fragment of `spec` gives over its range, in chunks with `schema`.
-    fn leaf_outputs(
-        &self,
-        spec: &FragmentSpec,
-        schema: &SchemaRef,
-    ) -> SqlResult<Vec<Vec<RecordBatch>>> {
-        let spec = FragmentSpec::decode(&spec.encode()?)?;
+    /// What each fragment of `leaf` gives over its range of the leaf's table, in chunks with the leaf's schema. Under
+    /// `EXPLAIN ANALYZE` each fragment counts its operators, and its top one must count the rows it gave.
+    fn leaf_outputs(&mut self, leaf: &LeafCut) -> SqlResult<Vec<Vec<RecordBatch>>> {
+        let schema = &leaf.schema;
+        let spec = FragmentSpec::decode(&leaf.spec.encode()?)?;
         let read = read_schema(&spec)?;
         let config = Rc::new(ConfigOptions::default());
-        let mut out = Vec::with_capacity(self.ranges.len());
-        for range in &self.ranges {
+        let table = leaf.scan.table.table();
+        let ranges = self
+            .tables
+            .get(table)
+            .ok_or_else(|| SqlError::Plan(format!("a fragment reads a table {table} not drawn")))?;
+        let mut out = Vec::with_capacity(ranges.len());
+        let mut counted = 0;
+        for range in ranges {
             let columns = read
                 .fields()
                 .iter()
@@ -350,14 +527,21 @@ impl Spread<'_> {
             let options = RecordBatchOptions::new().with_row_count(Some(range.num_rows()));
             let input = RecordBatch::try_new_with_options(Rc::clone(&read), columns, &options)?;
             let reader = Node::leaf(Box::new(BatchSource::new(Rc::clone(&read), vec![input])));
-            let (mut root, _) = fragment_operators(&spec, reader, &node_functions(), &config)?;
+            let (root, _) = fragment_operators(&spec, reader, &node_functions(), &config)?;
+            let stats = Rc::new(PlanStats::default());
+            let mut root = if self.analyze { root.counted(&stats, 0) } else { root };
             let given = Driver::with_units(&self.env(), 97).run(&mut root)?;
+            if self.analyze {
+                counted += 1;
+                check_counted(&stats, &given, "a fragment")?;
+            }
             let given = given
                 .iter()
                 .map(|batch| with_schema(batch, schema))
                 .collect::<SqlResult<Vec<_>>>()?;
             out.push(chunks(&given, self.chunk_rows));
         }
+        self.seen.counted += counted;
         Ok(out)
     }
 
@@ -366,13 +550,15 @@ impl Spread<'_> {
         self.partitions.get(partition).map_or(0, |&(node, _)| node)
     }
 
-    /// The batches each of `partitions` partitions receives of `outputs` (one list of chunks per sender), sent by
-    /// the hash of `keys` (or gathered without), batches of `schema`; with the number of the exchange and of its
-    /// first sender. The senders run at the same time and every frame and credit travels the simulated network.
+    /// The batches each of `partitions` partitions receives of `outputs` (one list of chunks per sender), each sender
+    /// sending as its `kinds` says, batches of `schema`, its receivers learning of retries as `retries` says; with the
+    /// number of the exchange and of its first sender. The senders run at the same time and every frame and credit
+    /// travels the simulated network.
     fn exchange(
         &mut self,
         outputs: &[Vec<RecordBatch>],
-        keys: Option<Vec<usize>>,
+        kinds: Vec<Partitioning>,
+        retries: Retries,
         partitions: usize,
         schema: &SchemaRef,
     ) -> Result<(Vec<Vec<RecordBatch>>, u32, u32), Outcome> {
@@ -389,7 +575,13 @@ impl Spread<'_> {
             })
             .collect::<SqlResult<Vec<_>>>()
             .map_err(broken)?;
-        let retries = if keys.is_some() { Retries::Partitions } else { Retries::Coordinator };
+        if kinds.len() != outputs.len() {
+            return Err(Outcome::Broken(format!(
+                "exchange {exchange} has {} senders and {} ways to send",
+                outputs.len(),
+                kinds.len()
+            )));
+        }
         let runs = (0..senders)
             .map(|index| Running {
                 sender: first + index,
@@ -406,7 +598,11 @@ impl Spread<'_> {
         let mut flow = Flow {
             exchange,
             first,
-            keys,
+            kinds,
+            lost: BTreeSet::new(),
+            dead: BTreeSet::new(),
+            coordinator_lost: false,
+            released: BTreeSet::new(),
             schema: Rc::clone(schema),
             retries,
             receivers,
@@ -418,6 +614,10 @@ impl Spread<'_> {
             last_arrival: BTreeMap::new(),
             runs,
         };
+        if self.w.rng.chance(COORDINATOR_LOSS) {
+            let at = flow.clock + Nanos::from_micros(self.w.rng.range(0, LOSS_MICROS));
+            flow.put(at, Wire::CoordinatorLost);
+        }
         for (index, chunks) in outputs.iter().enumerate() {
             self.start(&mut flow, index, chunks.len())?;
         }
@@ -432,11 +632,23 @@ impl Spread<'_> {
                     self.deliver(&mut flow, partition, frame, sent)?;
                 }
                 Wire::Credit { partition, credit } => grant(&mut flow, partition, credit),
-                Wire::Retry { index } => {
+                Wire::Retry { index } if !flow.coordinator_lost => {
                     let chunks = outputs.get(index).map_or(0, Vec::len);
                     self.start(&mut flow, index, chunks)?;
                 }
+                // A coordinator that hangs runs no next attempt.
+                Wire::Retry { .. } => {}
+                Wire::CoordinatorLost => self.lose_coordinator(&mut flow),
+                Wire::Noticed { node } => self.notice(&mut flow, node),
             }
+        }
+        // Every live node noticed the loss (within `NOTICE_MICROS` of it) and nothing travels any more: what the
+        // statement still holds on a live node is a leak (`sql_resources`).
+        if flow.coordinator_lost {
+            return Err(match sql_resources::check(&self.held_after_loss(&flow)) {
+                Ok(()) => Outcome::Orphaned,
+                Err(detail) => Outcome::Leaked(format!("exchange {exchange}: {detail}")),
+            });
         }
         // Nothing travels and nothing waits for the coordinator: a sender that did not send everything waits for
         // credit that never comes.
@@ -459,25 +671,35 @@ impl Spread<'_> {
         Ok((out, first, senders))
     }
 
-    /// The coordinator runs the sender at `index` (its next attempt, on the next node after the first), which sends
-    /// `chunks` chunks; a sender past its attempts ends the statement retryably.
+    /// The coordinator runs the sender at `index` (its next attempt after the first on the node the node's own choice
+    /// gives, `next_attempt_node`), which sends `chunks` chunks; a sender past its attempts, or with no node left,
+    /// ends the statement retryably. An attempt sent to a node that died hangs there: nothing runs it and nothing
+    /// tells the coordinator, which heard of the loss once.
     fn start(&mut self, flow: &mut Flow, index: usize, chunks: usize) -> Result<(), Outcome> {
         let broken = |error: SqlError| Outcome::Broken(error.to_string());
         let partitions = flow.receivers.len();
-        let partitioning = match &flow.keys {
-            Some(keys) => Partitioning::Hash { keys: keys.clone() },
-            None => Partitioning::Gather,
-        };
+        let partitioning = flow.kinds[index].clone();
         let nodes = self.nodes;
-        let run = &mut flow.runs[index];
-        if run.attempt >= MAX_ATTEMPTS {
+        if flow.runs[index].attempt >= MAX_ATTEMPTS {
             return Err(Outcome::Retryable);
         }
-        run.attempt += 1;
-        if run.attempt > 1 {
-            run.node = (run.node + 1) % nodes;
+        if flow.runs[index].attempt >= 1 {
+            // The routing table may still name the node of the attempt that failed as the range's leader.
+            let failed = flow.runs[index].node;
+            let stale = self.w.rng.chance(STALE_ROUTE);
+            let leader = if stale { failed } else { (failed + 1) % nodes };
+            if stale && flow.lost.contains(&failed) {
+                self.seen.stale_routes += 1;
+            }
+            let voters: Vec<u32> = (0..nodes).collect();
+            let Some(node) = next_attempt_node(Some(leader), &voters, &flow.lost) else {
+                return Err(Outcome::Retryable);
+            };
+            flow.runs[index].node = node;
             self.seen.retries += 1;
         }
+        let run = &mut flow.runs[index];
+        run.attempt += 1;
         let mut out = ExchangeSender::try_new(
             flow.exchange,
             run.sender,
@@ -494,6 +716,11 @@ impl Spread<'_> {
         run.done = false;
         run.dies_at = self.w.rng.chance(DEATH).then(|| self.w.rng.range(0, 2 * chunks as u64 + 2));
         let (sender, attempt, node) = (run.sender, run.attempt, run.node);
+        if flow.dead.contains(&node) {
+            // The node hangs with its connections open: the attempt never runs and its sender waits for good.
+            flow.runs[index].out = None;
+            return Ok(());
+        }
         if attempt == 1 || flow.retries == Retries::Partitions {
             // The first credit of every partition travels with the fragment.
             for partition in 0..partitions {
@@ -562,7 +789,8 @@ impl Spread<'_> {
             };
             if run.dies_at == Some(run.sent) {
                 // Its node dies: what it sent is on the wire, this frame and the rest never leave.
-                self.die(flow, index);
+                let node = run.node;
+                self.node_dies(flow, index, node);
                 return Ok(());
             }
             run.sent += 1;
@@ -571,7 +799,9 @@ impl Spread<'_> {
             let to = self.partition_node(partition);
             let line = (sender, attempt, partition, false);
             if !self.carry(flow, from, to, line, Wire::Batch { partition, frame, sent }) {
-                // Lost on the way: the connection breaks and the attempt with it.
+                // Lost on the way: the connection breaks and the attempt with it. A broken link of the coordinator's
+                // node counts as a loss of the peer (`sql::peers`): no next attempt goes there.
+                link_lost(flow, from, to);
                 self.die(flow, index);
                 return Ok(());
             }
@@ -605,6 +835,91 @@ impl Spread<'_> {
         true
     }
 
+    /// The coordinator's node is lost and hangs: what ran there stops with it, and each other live node notices the
+    /// loss within `NOTICE_MICROS`.
+    fn lose_coordinator(&mut self, flow: &mut Flow) {
+        flow.coordinator_lost = true;
+        self.seen.coordinators_lost += 1;
+        for run in flow.runs.iter_mut().filter(|run| run.node == 0) {
+            run.out = None;
+            run.done = true;
+        }
+        for node in 1..self.nodes {
+            if flow.dead.contains(&node) {
+                continue;
+            }
+            let at = flow.clock + Nanos::from_micros(self.w.rng.range(0, NOTICE_MICROS));
+            flow.put(at, Wire::Noticed { node });
+        }
+    }
+
+    /// Node `node` noticed the loss of the coordinator's node: its fragments and partitions of the statement end and
+    /// let go of their senders, credit, frames and batches, as the node decides (`remote_end`); a partition that let
+    /// go drops what still reaches it, as a node that forgot the statement does.
+    fn notice(&mut self, flow: &mut Flow, node: u32) {
+        if !ends_without_coordinator(false) {
+            return;
+        }
+        for run in flow.runs.iter_mut().filter(|run| run.node == node && run.out.is_some()) {
+            run.out = None;
+            run.done = true;
+            self.seen.ended_remotely += 1;
+        }
+        for partition in 0..flow.receivers.len() {
+            if self.partition_node(partition) == node && flow.released.insert(partition) {
+                let receiver = &mut flow.receivers[partition];
+                while receiver.take_batch().is_some() {}
+                self.seen.ended_remotely += 1;
+            }
+        }
+    }
+
+    /// What the statement still holds on the live nodes other than the coordinator's.
+    fn held_after_loss(&self, flow: &Flow) -> Vec<Held> {
+        let live = |node: u32| node != 0 && !flow.dead.contains(&node);
+        let mut held = Vec::new();
+        for run in &flow.runs {
+            if let Some(out) = run.out.as_ref().filter(|_| live(run.node)) {
+                held.push(Held::Sender {
+                    sender: run.sender,
+                    node: run.node,
+                    waiting: out.waiting_frames(),
+                });
+            }
+        }
+        for partition in 0..flow.receivers.len() {
+            let node = self.partition_node(partition);
+            if live(node) && !flow.released.contains(&partition) {
+                held.push(Held::Partition { partition, node });
+            }
+        }
+        held
+    }
+
+    /// The node `node` of the attempt of the sender at `index` dies at a frame. A node that runs a partition of the
+    /// exchange, or the coordinator's, lives on: only the attempt's thread fails. Any other dies and hangs: the
+    /// exchange lost it, and every attempt that runs on it dies with it.
+    fn node_dies(&mut self, flow: &mut Flow, index: usize, node: u32) {
+        let runs_partition = (0..flow.receivers.len()).any(|p| self.partition_node(p) == node);
+        if node == 0 || runs_partition {
+            self.die(flow, index);
+            return;
+        }
+        flow.lost.insert(node);
+        flow.dead.insert(node);
+        self.seen.deaths += 1;
+        let on_it: Vec<usize> = flow
+            .runs
+            .iter()
+            .enumerate()
+            .filter(|(_, run)| run.node == node && run.out.is_some())
+            .map(|(at, _)| at)
+            .collect();
+        for at in on_it {
+            self.die(flow, at);
+        }
+    }
+
     /// The attempt of the sender at `index` died: the coordinator notices it after a drawn delay and runs it again.
     fn die(&mut self, flow: &mut Flow, index: usize) {
         flow.runs[index].out = None;
@@ -621,6 +936,11 @@ impl Spread<'_> {
         frame: BatchFrame,
         sent: u64,
     ) -> Result<(), Outcome> {
+        let to = self.partition_node(partition);
+        if flow.released.contains(&partition) || (flow.coordinator_lost && to == 0) {
+            // A node that forgot the statement drops its frames, and the coordinator's node hangs: no credit back.
+            return Ok(());
+        }
         let sender = frame.sender;
         if let Some(index) = flow.index(sender)
             && frame.attempt < flow.runs[index].attempt
@@ -657,16 +977,81 @@ impl Spread<'_> {
             let line = (credit.sender, credit.attempt, partition, true);
             if !self.carry(flow, from, to, line, Wire::Credit { partition, credit }) && waits {
                 // The connection back breaks: the attempt it was for dies with it.
+                link_lost(flow, from, to);
                 self.die(flow, index);
             }
         }
         Ok(())
     }
 
+    /// How each of the `senders` fragments of `leaf`, a leaf of a keyed stage over `partitions`, sends: by the hash of
+    /// its keys, its build side to every partition, or every row to the partition on its own core
+    /// (`keyed::resolve_local`, as the coordinator resolves it when it opens the fragment). Fragment `i` runs on the
+    /// core of partition `i` modulo the partitions, as a range of a node runs on a core that also runs a partition.
+    fn senders_of(
+        &mut self,
+        leaf: &LeafCut,
+        partitions: &[(u32, u32)],
+        senders: usize,
+    ) -> SqlResult<Vec<Partitioning>> {
+        let base = match &leaf.spec.out.kind {
+            OutKind::Hash => Partitioning::Hash {
+                keys: leaf
+                    .spec
+                    .out
+                    .keys
+                    .iter()
+                    .map(|key| match key {
+                        ExprSpec::Column(name) => Ok(leaf.schema.index_of(name)?),
+                        _ => Err(SqlError::Plan("a key that is not a column".into())),
+                    })
+                    .collect::<SqlResult<Vec<_>>>()?,
+            },
+            OutKind::Broadcast => {
+                self.seen.broadcasts += 1;
+                Partitioning::Broadcast
+            }
+            // Resolved for each fragment below.
+            OutKind::Local(_) => {
+                self.seen.locals += 1;
+                Partitioning::To { partition: 0 }
+            }
+            OutKind::Gather => {
+                return Err(SqlError::Plan("a leaf of a keyed stage gathers".into()));
+            }
+        };
+        if partitions.is_empty() {
+            return Err(SqlError::Plan("a keyed stage without partitions".into()));
+        }
+        Ok((0..senders)
+            .map(|index| {
+                let here = partitions[index % partitions.len()];
+                match resolve_local(&leaf.spec, partitions, here) {
+                    OutKind::Local(partition) => {
+                        Partitioning::To { partition: usize::try_from(partition).unwrap_or(0) }
+                    }
+                    _ => base.clone(),
+                }
+            })
+            .collect())
+    }
+
     fn fail_with<T>(&mut self, outcome: Outcome) -> SqlResult<T> {
         let detail = format!("{outcome:?}");
         self.outcome.get_or_insert(outcome);
         Err(SqlError::Execution(detail))
+    }
+}
+
+/// The network lost a message between nodes `from` and `to`: a link of the coordinator's node (0) to a peer broke,
+/// which counts as a loss of that peer for the statement (025 FR-025, `sql::peers`); links between two other nodes
+/// are not the coordinator's.
+fn link_lost(flow: &mut Flow, from: u32, to: u32) {
+    match (from, to) {
+        (0, peer) | (peer, 0) if peer != 0 => {
+            flow.lost.insert(peer);
+        }
+        _ => {}
     }
 }
 
@@ -693,8 +1078,9 @@ impl LeafFactory for Spread<'_> {
     }
 
     fn gather(&mut self, cut: &LeafCut) -> SqlResult<Box<dyn Operator>> {
-        let outputs = self.leaf_outputs(&cut.spec, &cut.schema)?;
-        match self.exchange(&outputs, None, 1, &cut.schema) {
+        let outputs = self.leaf_outputs(cut)?;
+        let kinds = vec![Partitioning::Gather; outputs.len()];
+        match self.exchange(&outputs, kinds, Retries::Coordinator, 1, &cut.schema) {
             Ok((mut parts, _, _)) => {
                 Ok(Box::new(BatchSource::new(Rc::clone(&cut.schema), parts.remove(0))))
             }
@@ -711,19 +1097,11 @@ impl LeafFactory for Spread<'_> {
         let mut stage = cut.stage.clone();
         let mut received: Vec<Vec<Vec<RecordBatch>>> = Vec::new();
         for (index, leaf) in cut.inputs.iter().enumerate() {
-            let outputs = self.leaf_outputs(&leaf.spec, &leaf.schema)?;
-            let keys = leaf
-                .spec
-                .out
-                .keys
-                .iter()
-                .map(|key| match key {
-                    ExprSpec::Column(name) => Ok(leaf.schema.index_of(name)?),
-                    _ => Err(SqlError::Plan("a key that is not a column".into())),
-                })
-                .collect::<SqlResult<Vec<_>>>()?;
+            let outputs = self.leaf_outputs(leaf)?;
+            let kinds = self.senders_of(leaf, &cut.partitions, outputs.len())?;
             let (parts, first, senders) =
-                match self.exchange(&outputs, Some(keys), partitions, &leaf.schema) {
+                match self.exchange(&outputs, kinds, Retries::Partitions, partitions, &leaf.schema)
+                {
                     Ok(done) => done,
                     Err(outcome) => return self.fail_with(outcome),
                 };
@@ -747,15 +1125,23 @@ impl LeafFactory for Spread<'_> {
                     Node::leaf(Box::new(BatchSource::new(Rc::clone(&leaf.schema), batches)))
                 })
                 .collect();
-            let (mut root, _) = stage_operators(&stage, inputs, &node_functions(), &config)?;
+            let (root, _) = stage_operators(&stage, inputs, &node_functions(), &config)?;
+            // Under `EXPLAIN ANALYZE` a partition counts its operator, as `sql_stage` does.
+            let stats = Rc::new(PlanStats::default());
+            let mut root = if self.analyze { root.counted(&stats, 0) } else { root };
             let out = Driver::with_units(&self.env(), 97).run(&mut root)?;
+            if self.analyze {
+                self.seen.counted += 1;
+                check_counted(&stats, &out, "a partition")?;
+            }
             let out = out
                 .iter()
                 .map(|batch| with_schema(batch, &cut.schema))
                 .collect::<SqlResult<Vec<_>>>()?;
             given.push(chunks(&out, self.chunk_rows));
         }
-        match self.exchange(&given, None, 1, &cut.schema) {
+        let kinds = vec![Partitioning::Gather; given.len()];
+        match self.exchange(&given, kinds, Retries::Coordinator, 1, &cut.schema) {
             Ok((mut parts, _, _)) => {
                 Ok(Box::new(BatchSource::new(Rc::clone(&cut.schema), parts.remove(0))))
             }
@@ -803,7 +1189,10 @@ impl Workload for SqlExchange {
         if self.checked == 0 {
             return Err(Violation::liveness(
                 CHECKER,
-                format!("no statement was checked ({} ended retryably)", self.retried_out),
+                format!(
+                    "no statement was checked ({} ended retryably, {} lost their coordinator)",
+                    self.retried_out, self.orphaned
+                ),
             ));
         }
         Ok(())
@@ -835,7 +1224,39 @@ mod tests {
         assert!(spread.seen.retries > 10, "{:?}", spread.seen);
         assert!(spread.seen.late_frames > 0, "{:?}", spread.seen);
         assert!(spread.seen.overtaken > 0, "{:?}", spread.seen);
+        // Nodes died and hung, and next attempts were placed while the routing table still named one of them: none
+        // went there, or its exchange would have stalled.
+        assert!(spread.seen.deaths > 0, "{:?}", spread.seen);
+        assert!(spread.seen.stale_routes > 0, "{:?}", spread.seen);
+        // Joins broadcast their small side and kept their probe rows on their own core, and some statements were
+        // counted as under `EXPLAIN ANALYZE`.
+        assert!(spread.seen.broadcasts > 0, "{:?}", spread.seen);
+        assert!(spread.seen.locals > 0, "{:?}", spread.seen);
+        assert!(spread.seen.counted > 0, "{:?}", spread.seen);
+        // Coordinators were lost and the live nodes let go of what their statements held there.
+        assert!(spread.seen.coordinators_lost > 0 && spread.orphaned > 0, "{:?}", spread.seen);
+        assert!(spread.seen.ended_remotely > 0, "{:?}", spread.seen);
         assert_eq!(spread.finish(&mut w), Ok(()));
+    }
+
+    #[test]
+    fn the_next_attempt_after_a_death_never_goes_to_the_node_that_hangs() {
+        let voters = [0_u32, 1, 2];
+        let lost = BTreeSet::from([1_u32]);
+        // The routing table still names the dead node as the range's leader.
+        assert_eq!(next_attempt_node(Some(1), &voters, &lost), Some(0));
+        assert_eq!(next_attempt_node(Some(2), &voters, &lost), Some(2));
+    }
+
+    #[test]
+    fn the_small_table_goes_whole_into_its_ranges_with_their_rows_counted() {
+        let rows = vec![("a".to_owned(), 1_i64), ("b".to_owned(), 2), ("z".to_owned(), 3)];
+        let (parts, infos) = table_ranges(&rows, &[1, 3], 3, 101, small_batch).expect("ranges");
+        assert_eq!(parts.iter().map(RecordBatch::num_rows).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(
+            infos.iter().map(|info| (info.id, info.rows)).collect::<Vec<_>>(),
+            vec![(101, 1), (102, 2)]
+        );
     }
 
     #[test]
@@ -847,8 +1268,9 @@ mod tests {
             spread.turn(&mut w);
         }
         assert_eq!(spread.failed, None);
-        // Every statement is checked or ends retryably (its nodes died three times in a row); none breaks.
-        assert_eq!(spread.checked + spread.retried_out, 100);
+        // Every statement is checked, ends retryably (its nodes died three times in a row) or lost its coordinator;
+        // none breaks.
+        assert_eq!(spread.checked + spread.retried_out + spread.orphaned, 100);
         assert!(spread.checked > spread.retried_out, "{} {}", spread.checked, spread.retried_out);
     }
 

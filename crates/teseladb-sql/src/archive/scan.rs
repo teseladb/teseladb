@@ -147,7 +147,7 @@ impl ArchiveScan {
         };
         Self {
             output,
-            prefilter,
+            prefilter: prefilter.and_then(without_key_conditions),
             files: files.into(),
             current: None,
             phase: Phase::Next,
@@ -241,12 +241,18 @@ impl ArchiveScan {
         let reader = ArrowReaderMetadata::try_new(Rc::clone(&metadata), ArrowReaderOptions::new())
             .map_err(corrupt)?;
         let schema = Rc::clone(reader.schema());
-        // The output's columns the file has as the table does; the rest come from the documents.
+        // The output's columns the file has as the table does; the rest come from the documents. A field of the
+        // documents named `_key` is never the file's column of that name, which holds the keys.
         self.from_docs.clear();
         let mut roots = Vec::new();
         for (index, field) in self.output.fields().iter().enumerate() {
             match schema.index_of(field.name()) {
-                Ok(at) if schema.field(at).data_type() == field.data_type() => roots.push(at),
+                Ok(at)
+                    if field.name() != KEY_COLUMN
+                        && schema.field(at).data_type() == field.data_type() =>
+                {
+                    roots.push(at)
+                }
                 _ => self.from_docs.push(index),
             }
         }
@@ -519,6 +525,37 @@ impl Operator for ArchiveScan {
 /// A file that does not read: `DataCorruptionDetected` (347).
 fn corrupt(e: impl std::fmt::Display) -> teseladb_sqlplan::common::SqlError {
     error::data_corruption(format!("an archive file does not read: {e}"))
+}
+
+/// The filter without its conditions on a field of the documents named [`KEY_COLUMN`]: the statistics and the pages
+/// of a file's column of that name are those of the keys, not of the field, and would rule out rows the filter keeps.
+/// Dropping a conjunct lets through more rows, never fewer; the plan applies the whole filter again.
+fn without_key_conditions(filter: Document) -> Option<Document> {
+    fn names_key(filter: &Document) -> bool {
+        filter.iter().any(|(key, value)| match (key, value) {
+            ("$and" | "$or", Value::Array(parts)) => parts.iter().any(|part| match part {
+                Value::Document(part) => names_key(part),
+                _ => false,
+            }),
+            (field, _) => field == KEY_COLUMN,
+        })
+    }
+    let parts = match filter.get("$and") {
+        Some(Value::Array(parts)) if filter.iter().count() == 1 => parts.clone(),
+        _ => return (!names_key(&filter)).then_some(filter),
+    };
+    let mut kept: Vec<Value> = parts
+        .into_iter()
+        .filter(|part| !matches!(part, Value::Document(part) if names_key(part)))
+        .collect();
+    match kept.len() {
+        0 => None,
+        1 => match kept.pop() {
+            Some(Value::Document(part)) => Some(part),
+            _ => None,
+        },
+        _ => Some(Document::new().with("$and", kept)),
+    }
 }
 
 /// The top-level fields a filter names, its operators' arguments aside.

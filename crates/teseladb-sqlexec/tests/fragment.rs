@@ -61,6 +61,7 @@ fn sample(partial: Option<PartialSpec>) -> FragmentSpec {
         },
         batch_rows: 1024,
         client_batch_rows: None,
+        statistics: false,
     }
 }
 
@@ -147,6 +148,21 @@ fn a_statement_on_replicas_tells_its_fragments_and_the_specification_of_any_othe
         assert_eq!(back.statement.replica, Some(leader_ok));
         assert_eq!(back, replicas);
     }
+}
+
+#[test]
+fn a_fragment_allowed_to_answer_from_statistics_says_so_and_the_specification_of_any_other_is_unchanged()
+ {
+    // Only a fragment the coordinator lets answer from its range's statistics writes `statistics`: a node of the
+    // version before reads the same bytes as before for every other fragment.
+    let plain = sample(Some(aggregate()));
+    assert!(plain.to_document().get("statistics").is_none());
+    assert!(!FragmentSpec::decode(&plain.encode().expect("encodes")).expect("decodes").statistics);
+    let mut allowed = plain.clone();
+    allowed.statistics = true;
+    let back = FragmentSpec::decode(&allowed.encode().expect("encodes")).expect("decodes");
+    assert!(back.statistics);
+    assert_eq!(back, allowed);
 }
 
 #[test]

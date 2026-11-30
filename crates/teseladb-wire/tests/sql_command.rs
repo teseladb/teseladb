@@ -101,6 +101,62 @@ fn a_statement_answers_a_cursor_that_get_more_follows_to_its_end() {
     assert_eq!(id_of(c), 0, "the cursor ends with its last row");
 }
 
+/// The bytes of a batch, as a find cuts it (`maxBsonObjectSize`).
+const BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+#[test]
+fn each_batch_of_a_statement_holds_at_most_sixteen_mib_whatever_its_batch_size() {
+    // Forty rows of 1 MiB: a batchSize of 1,000 would put them all in one reply of 40 MiB.
+    const ROWS: i32 = 40;
+    let mut m = Mem::new();
+    for id in 1..=ROWS {
+        let row = Document::new()
+            .with("_id", i64::from(id))
+            .with("s", Value::String("x".repeat(1 << 20)));
+        let insert =
+            Document::new().with("insert", "big").with("documents", vec![Value::Document(row)]);
+        let r = m.run("shop", insert);
+        assert_eq!(field(&r, "ok"), &Value::Double(1.0), "{r:?}");
+    }
+    let weight = |rows: &[&Document]| rows.iter().map(|d| d.encoded_len()).sum::<usize>();
+    let ids = |rows: &[&Document]| -> Vec<Value> {
+        rows.iter().map(|d| field(d, "_id").clone()).collect()
+    };
+    let r = m.run("shop", sql("SELECT _id, s FROM big ORDER BY _id").with("batchSize", 1000_i32));
+    assert_eq!(field(&r, "ok"), &Value::Double(1.0));
+    let c = cursor(&r);
+    let first = batch(c, "firstBatch");
+    assert!(
+        !first.is_empty() && weight(&first) <= BATCH_BYTES,
+        "first batch of {} bytes",
+        weight(&first)
+    );
+    assert!(
+        first.len() < usize::try_from(ROWS).unwrap_or(usize::MAX),
+        "the batch was cut by its bytes, not by its rows"
+    );
+    let mut seen = ids(&first);
+    let mut id = id_of(c);
+    while id != 0 {
+        let more = Document::new()
+            .with("getMore", id)
+            .with("collection", "$cmd.sql")
+            .with("batchSize", 1000_i32);
+        let r = m.run("shop", more);
+        let c = cursor(&r);
+        let next = batch(c, "nextBatch");
+        assert!(
+            !next.is_empty() && weight(&next) <= BATCH_BYTES,
+            "a batch of {} bytes",
+            weight(&next)
+        );
+        seen.extend(ids(&next));
+        id = id_of(c);
+    }
+    let all: Vec<Value> = (1..=ROWS).map(|n| Value::Int64(i64::from(n))).collect();
+    assert_eq!(seen, all, "every row comes, once and in order");
+}
+
 #[test]
 fn kill_cursors_closes_a_statement_s_cursor() {
     let mut m = with_orders();

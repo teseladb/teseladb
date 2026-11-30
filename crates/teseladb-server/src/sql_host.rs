@@ -30,6 +30,7 @@ use teseladb_auth::actions::ActionType;
 use teseladb_auth::authz::{self, Target};
 use teseladb_auth::users::UserName;
 use teseladb_columns::account::MemoryAccount;
+use teseladb_columns::array::ArrayRef;
 use teseladb_columns::datatypes::SchemaRef;
 use teseladb_columns::time::DateTime;
 use teseladb_io::engine::wait;
@@ -47,6 +48,9 @@ use teseladb_sqlexec::fragment_plan::{fragment_operators, read_schema};
 use teseladb_sqlexec::keyed::StageSpec;
 use teseladb_sqlexec::operator::{FunctionEnv, Inputs, Operator, StatementEnv, Step};
 use teseladb_sqlexec::source::BatchSource;
+use teseladb_sqlexec::statistics::{
+    bound_states, bounds_only, count_states, counts_only, from_statistics,
+};
 use teseladb_sqlplan::common::config::ConfigOptions;
 use teseladb_sqlplan::common::{Result, SqlError};
 use teseladb_types::NodeId;
@@ -486,6 +490,11 @@ fn plan_away(
     // A range whose view applied the mark serves the piece on this thread; what it does not serve goes to the range's
     // core through the node's scan (FR-023, FR-045).
     backend.set_view_reads_at_mark(true);
+    if let Some((root, schema)) =
+        statistics_piece(&mut backend, &spec, &piece.span, piece.mark, (&functions, &config))
+    {
+        return Ok((spec, root, schema, env));
+    }
     let reader = RangeReader {
         backend,
         schema: read_schema(&spec)?,
@@ -496,6 +505,115 @@ fn plan_away(
     let (root, schema) =
         fragment_operators(&spec, Node::leaf(Box::new(reader)), &functions, &config)?;
     Ok((spec, root, schema, env))
+}
+
+/// The collection of `spec` and the keys of its documents, from this node's catalogue.
+#[expect(
+    clippy::type_complexity,
+    reason = "the collection's ids and its document span, used together once"
+)]
+fn documents_of(
+    backend: &mut ServerBackend,
+    spec: &FragmentSpec,
+) -> Option<((u32, u32), (Vec<u8>, Vec<u8>))> {
+    let (db, coll) = spec.scan.collection.split_once('.')?;
+    let ns = Namespace { db: db.to_owned(), coll: coll.to_owned() };
+    let entry = backend.collection(&ns).ok()??;
+    Some(((entry.tenant, entry.id), teseladb_wire::commands::query::documents_of(&entry)))
+}
+
+/// The count of `piece` at `mark` from its range's statistics (025, `teseladb_sqlexec::statistics`): when the
+/// coordinator lets the fragment answer so, it only counts its rows, it reads the leaders at a mark, and the view of
+/// the piece's range on this node holds the count of the piece exactly at `mark`. `None`: the piece is read.
+fn piece_count(
+    backend: &mut ServerBackend,
+    spec: &FragmentSpec,
+    piece: &KeySpan,
+    mark: Hlc,
+) -> Option<u64> {
+    if !(spec.statistics && counts_only(spec))
+        || !mark_is_set(mark)
+        || spec.statement.replica.is_some()
+    {
+        return None;
+    }
+    let (coll, (start, end)) = documents_of(backend, spec)?;
+    let span = (piece.start.as_slice(), piece.end.as_slice());
+    backend.range_count_at(coll, (span, (start.as_slice(), end.as_slice())), mark)
+}
+
+/// The operators of `piece` answered from the count of its range ([`piece_count`]): one batch of the states of the
+/// counts, of the fragment's output schema, which it gives with them. `None`: the piece is read.
+fn counted_piece(
+    backend: &mut ServerBackend,
+    spec: &FragmentSpec,
+    piece: &KeySpan,
+    mark: Hlc,
+    (functions, config): (&NodeFunctions, &Rc<ConfigOptions>),
+) -> Option<(Node, SchemaRef)> {
+    let rows = piece_count(backend, spec, piece, mark)?;
+    let empty = Node::leaf(Box::new(BatchSource::new(read_schema(spec).ok()?, Vec::new())));
+    let schema = fragment_operators(spec, empty, functions, config).ok()?.1;
+    let batch = count_states(&schema, rows).ok()?;
+    crate::backend::note_counted_at_mark();
+    let source = BatchSource::new(Rc::clone(&schema), vec![batch]);
+    Some((Node::leaf(Box::new(source)), schema))
+}
+
+/// The operators of `piece` answered from the bounds of its column blocks (025, `min` and `max` without a filter,
+/// `teseladb_sqlexec::statistics::bounds_only`): one batch of the states of the aggregates, each the least or the
+/// greatest value its column takes in the piece at `mark`, when the coordinator lets the fragment answer so, it reads
+/// the leaders at a mark, every document of the piece at `mark` is in a column block the scan takes whole with the
+/// bounds of the column's field, and the column's type can be read from them. `None`: the piece is read.
+fn bounded_piece(
+    backend: &mut ServerBackend,
+    spec: &FragmentSpec,
+    piece: &KeySpan,
+    mark: Hlc,
+    (functions, config): (&NodeFunctions, &Rc<ConfigOptions>),
+) -> Option<(Node, SchemaRef)> {
+    if !spec.statistics || !mark_is_set(mark) || spec.statement.replica.is_some() {
+        return None;
+    }
+    let bounds = bounds_only(spec)?;
+    let ((_, collection), _) = documents_of(backend, spec)?;
+    let read = read_schema(spec).ok()?;
+    let span = (piece.start.as_slice(), piece.end.as_slice());
+    // Each column's bounds are read once, whatever the aggregates over it.
+    let mut columns: Vec<(String, (ArrayRef, ArrayRef))> = Vec::new();
+    let mut values = Vec::with_capacity(bounds.len());
+    for b in &bounds {
+        if !columns.iter().any(|(c, _)| *c == b.column) {
+            let field = read.field_with_name(&b.column).ok()?;
+            let kept = backend.range_bounds_at(collection, span, &b.column, mark)?;
+            let pair = teseladb_sql::source::bounds::min_max(field.data_type(), &kept)?;
+            columns.push((b.column.clone(), pair));
+        }
+        let (_, (lo, hi)) = columns.iter().find(|(c, _)| *c == b.column)?;
+        values.push(Rc::clone(if b.greatest { hi } else { lo }));
+    }
+    let empty = Node::leaf(Box::new(BatchSource::new(Rc::clone(&read), Vec::new())));
+    let schema = fragment_operators(spec, empty, functions, config).ok()?.1;
+    let batch = bound_states(&schema, values).ok()?;
+    crate::backend::note_bounded_at_mark();
+    let source = BatchSource::new(Rc::clone(&schema), vec![batch]);
+    Some((Node::leaf(Box::new(source)), schema))
+}
+
+/// The operators of `piece` answered from statistics: its count ([`counted_piece`]) or its bounds
+/// ([`bounded_piece`]). `None`: the piece is read.
+fn statistics_piece(
+    backend: &mut ServerBackend,
+    spec: &FragmentSpec,
+    piece: &KeySpan,
+    mark: Hlc,
+    tools: (&NodeFunctions, &Rc<ConfigOptions>),
+) -> Option<(Node, SchemaRef)> {
+    if !from_statistics(spec) {
+        return None;
+    }
+    counted_piece(backend, spec, piece, mark, tools)
+        .or_else(|| bounded_piece(backend, spec, piece, mark, tools))
 }
 
 /// `out` in the memory of the fragment's shard: rows a fold thread read were reserved off the shards, and a batch is
@@ -669,10 +787,16 @@ impl FragmentHost for NodeHost {
         Ok(fragment_operators(spec, empty, &self.functions, &self.config)?.1)
     }
 
-    fn pieces(&mut self, spec: &FragmentSpec, _mark: Hlc) -> Result<Vec<KeySpan>> {
+    fn pieces(&mut self, spec: &FragmentSpec, mark: Hlc) -> Result<Vec<KeySpan>> {
         // FR-045: by the block bounds of the view of the range that holds the span, when this node's core
         // publishes one; the pieces are cut on the latest LSM version, which bounds the blocks at any mark too.
         let (start, end) = (&spec.scan.start, &spec.scan.end);
+        // A fragment whose range gives the count of its span at the mark reads it as one piece, its count (025,
+        // `teseladb_sqlexec::statistics`); if the view moves on before the piece is planned, the piece is read whole.
+        let whole = KeySpan { start: start.clone(), end: end.clone() };
+        if piece_count(&mut self.backend, spec, &whole, mark).is_some() {
+            return Ok(vec![whole]);
+        }
         let view = self.handle.routes.lookup(start).and_then(|entry| {
             self.handle.views.get(usize::from(entry.core)).and_then(|views| views.get(entry.group))
         });
@@ -687,6 +811,10 @@ impl FragmentHost for NodeHost {
         _filters: &[DynamicFilter],
     ) -> Result<Node> {
         PIECES_HERE.fetch_add(1, Ordering::Relaxed);
+        let tools = (&self.functions, &self.config);
+        if let Some((root, _)) = statistics_piece(&mut self.backend, spec, piece, mark, tools) {
+            return Ok(root);
+        }
         let mut backend = self.backend.fresh();
         // The mark the fragment reads at (`sql_fragments::read_mark`), not the frame's: the seam of T083 may move it.
         backend.set_read_mark(read_mark_at(mark));

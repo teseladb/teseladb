@@ -229,6 +229,10 @@ pub const SCRAM_SHA1_DIGEST_MIDDLE: &str = "mongo";
 /// `version()` answers.
 pub const SQL_WIRE_PROTOCOL: &str = "PostgreSQL";
 
+/// The `IntervalStyle` the BI port reports (025 contracts/bi-wire.md): the protocol's own name for the style in
+/// which the node writes intervals (`2 mons`, `-1 years`), which the connectors read with `SHOW`.
+pub const SQL_WIRE_INTERVAL_STYLE: &str = "postgres";
+
 /// The database the tools of the BI protocol (025 FR-069) connect to when the user names none: the node takes it as
 /// no default database (`contracts/bi-wire.md`).
 pub const SQL_WIRE_DEFAULT_DATABASE: &str = "postgres";
@@ -313,6 +317,7 @@ pub const ALL: &[(&str, &str)] = &[
     ("ADVICE_CORRUPT_NAMESPACE", ADVICE_CORRUPT_NAMESPACE),
     ("SCRAM_SHA1_DIGEST_MIDDLE", SCRAM_SHA1_DIGEST_MIDDLE),
     ("SQL_WIRE_PROTOCOL", SQL_WIRE_PROTOCOL),
+    ("SQL_WIRE_INTERVAL_STYLE", SQL_WIRE_INTERVAL_STYLE),
     ("SQL_WIRE_DEFAULT_DATABASE", SQL_WIRE_DEFAULT_DATABASE),
     ("SQL_WIRE_ALPN", SQL_WIRE_ALPN),
     ("SQL_FN_CAST_BY_TYPE_NAME", SQL_FN_CAST_BY_TYPE_NAME),

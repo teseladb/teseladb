@@ -16,6 +16,7 @@
 //! The filter on the bytes only rules out documents SQL would rule out too: the table answers `Inexact` for it and
 //! the plan applies the filter again with SQL's comparison.
 
+pub mod bounds;
 mod decode;
 
 use std::rc::Rc;
@@ -244,8 +245,13 @@ fn prefilter_of(schema: &Schema, filter: &Expr) -> Option<Document> {
     };
     // `$ne` lets through the documents without the field, which SQL leaves out: still more, never fewer.
     let field = schema.field_with_name(&column.name).ok()?;
-    if field.name() == DOC_COLUMN {
+    // A name with a dot is a path to a query filter, and one starting with `$` an operator: the filter would read
+    // another field or fail, never the column.
+    if field.name() == DOC_COLUMN || field.name().contains('.') || field.name().starts_with('$') {
         return None;
+    }
+    if *field.data_type() == DataType::Float64 {
+        return double_prefilter(column.name.as_str(), op, literal);
     }
     let value = bson_of(literal)?;
     let condition =
@@ -258,6 +264,38 @@ fn prefilter_of(schema: &Schema, filter: &Expr) -> Option<Document> {
         Document::new().with("$not", Document::new().with("$type", "string")),
     );
     Some(Document::new().with("$or", vec![Value::from(condition), Value::from(not_text)]))
+}
+
+/// The query filter of `name op v` on a double column, one that keeps every row SQL keeps.
+///
+/// SQL reads a value of the column as a double (an integer or a decimal as its nearest one) and compares doubles by
+/// their total order: a NaN above every number (or below, with its sign bit), -0 below 0. A query filter compares the
+/// stored value by its exact worth, NaN below every number and -0 equal to 0. Rounding to the nearest double keeps
+/// the order of values and every bound below is a double, so `round(n) > v` implies `n > v`, `round(n) >= v` implies
+/// `n > next_down(v)`, and the same downwards; a zero bound takes both zeros; and every NaN is let through a range,
+/// whichever its sign. A literal that is not finite, and `<>`, are not sent: they would rule out next to nothing.
+fn double_prefilter(name: &str, op: Operator, literal: &ScalarValue) -> Option<Document> {
+    let ScalarValue::Float64(Some(v)) = literal else { return None };
+    let v = *v;
+    if !v.is_finite() {
+        return None;
+    }
+    let on = |ops: Document| Document::new().with(name, ops);
+    let range = match op {
+        Operator::Eq => {
+            let between = Document::new().with("$gt", v.next_down()).with("$lt", v.next_up());
+            return Some(on(between));
+        }
+        Operator::Gt if v == 0.0 => Document::new().with("$gte", 0.0),
+        Operator::Gt => Document::new().with("$gt", v),
+        Operator::GtEq => Document::new().with("$gt", v.next_down()),
+        Operator::Lt if v == 0.0 => Document::new().with("$lte", 0.0),
+        Operator::Lt => Document::new().with("$lt", v),
+        Operator::LtEq => Document::new().with("$lt", v.next_up()),
+        _ => return None,
+    };
+    let nan = on(Document::new().with("$eq", f64::NAN));
+    Some(Document::new().with("$or", vec![Value::from(on(range)), Value::from(nan)]))
 }
 
 /// The BSON value of a literal of the plan, when it has one with the same order.

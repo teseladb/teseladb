@@ -219,7 +219,15 @@ impl ExchangeSender {
             Partitioning::Broadcast | Partitioning::Gather => {
                 let mut bytes = Vec::new();
                 self.codec.encode_into(batch, &mut bytes)?;
-                let last = self.outlets.len() - 1;
+                let mut last = self.outlets.len() - 1;
+                if cfg!(teseladb_bug = "sql_broadcast_to_one_partition")
+                    && matches!(self.partitioning, Partitioning::Broadcast)
+                {
+                    // Faulty variant (025 FR-052, lane R7): a broadcast build side reaches only the first partition,
+                    // whose marks and end still reach every one; the simulator's `sql-exchange` workload catches the
+                    // rows the other partitions' joins miss.
+                    last = 0;
+                }
                 for partition in 0..last {
                     out.push((partition, bytes.clone()));
                 }

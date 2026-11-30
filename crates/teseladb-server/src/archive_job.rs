@@ -333,13 +333,21 @@ impl ArchiveJob {
             Ok(c) => c,
             Err(_) => return report,
         };
+        // Only the collections with an archive (a rule, or entries of one) have steps or objects.
+        let archived: Vec<_> = collections
+            .into_iter()
+            .filter_map(|(ns, coll)| backend.archive_state(coll.id).map(|s| (ns, coll, s)))
+            .collect();
         // The keys this node's reads open objects with, taken again each pass (a key made or
-        // rotated by another node, a wrapping to record after a join or a rebuild).
-        if let Err(e) = self.refresh_keys(backend) {
+        // rotated by another node, a wrapping to record after a join or a rebuild); a pass with
+        // no collection archived seals and opens nothing, so it asks Group 0 for nothing
+        // (025 FR-083, FR-084).
+        if !archived.is_empty()
+            && let Err(e) = self.refresh_keys(backend)
+        {
             crate::archive_metrics::record_error(&e.to_string());
         }
-        for (ns, coll) in collections {
-            let Some(state) = backend.archive_state(coll.id) else { continue };
+        for (ns, coll, state) in archived {
             let r = match state.rule.clone() {
                 Some(rule) => {
                     self.collection(backend, (&ns, &coll, &rule), &cluster, now_ms, &mut report)

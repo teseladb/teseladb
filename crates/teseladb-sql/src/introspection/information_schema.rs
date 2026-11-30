@@ -93,7 +93,7 @@ fn column_row(
 ) -> Vec<Cell> {
     let pg = pg_types::of(field.data_type());
     let (precision, scale, time) = numeric_of(field.data_type());
-    let nullable = if field.is_nullable() { "YES" } else { "NO" };
+    let nullable = if crate::schema::reported_nullable(field) { "YES" } else { "NO" };
     vec![
         catalog.into(),
         schema.into(),

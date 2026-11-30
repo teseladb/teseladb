@@ -185,7 +185,7 @@ pub(super) fn tables(visible: &Visible, vars: &Vars) -> Vec<CatalogTable> {
                 field.name().as_str().into(),
                 i64::from(pg.oid).into(),
                 int(at + 1).into(),
-                (!field.is_nullable()).into(),
+                (!crate::schema::reported_nullable(field)).into(),
                 false.into(),
                 false.into(),
                 Cell::Int(-1),

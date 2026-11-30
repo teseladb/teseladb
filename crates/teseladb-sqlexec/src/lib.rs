@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod aggregate;
+pub mod attempt_node;
 pub mod budget;
 pub mod counters;
 pub mod cut;
@@ -26,11 +27,14 @@ pub mod operator;
 pub mod physical_expr;
 pub mod physical_planner;
 pub mod project;
+pub mod remote_end;
 pub mod sort;
 pub mod source;
 pub mod spill;
 pub mod spread_stages;
 pub mod stage;
+pub mod statement_mark;
+pub mod statistics;
 pub mod subquery;
 pub mod topk;
 pub mod union;

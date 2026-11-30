@@ -12,7 +12,7 @@ use teseladb_auth::actions::ActionType;
 use teseladb_auth::authz::{self, Target};
 use teseladb_bson::{Document, Value};
 use teseladb_meta::catalog::{CollectionEntry, Namespace};
-use teseladb_meta::sql_schema::SqlSchemaRecord;
+use teseladb_meta::sql_schema::{SqlSchemaRecord, SqlSchemaSource};
 use teseladb_sql::catalog::{record_of, schema_of};
 use teseladb_sql::infer::sample_schema;
 use teseladb_sql::schema::{SchemaError, Source, SqlSchema};
@@ -35,6 +35,9 @@ pub const SQL_GENERATE_SCHEMA: &str = "sqlGenerateSchema";
 const SCHEMA_FORMAT_VERSION: i32 = 1;
 /// The database `sqlGenerateSchema` runs on.
 const ADMIN: &str = "admin";
+/// The field of a namespace of `sqlGenerateSchema` with `setSchemas` whose schema declared with `sqlSetSchema` was
+/// kept: the sample is answered, not recorded.
+const DECLARED_KEPT: &str = "declaredSchemaKept";
 
 /// The node's SQL parameters, once the commands may run: 59 with `sqlEnabled` off, 115 while a node of the cluster
 /// does not read the records of the SQL (FR-056).
@@ -289,10 +292,13 @@ pub fn sql_generate_schema<B: Backend + ?Sized>(
     for (database, collections) in namespaces {
         let mut generated = Vec::with_capacity(collections.len());
         for (collection, entry) in collections {
-            let record = generate(ctx, &entry, (size, concern), set, &params)?;
-            generated.push(Value::Document(
-                Document::new().with("name", collection).with("schema", schema_document(&record)?),
-            ));
+            let (record, declared_kept) = generate(ctx, &entry, (size, concern), set, &params)?;
+            let mut namespace =
+                Document::new().with("name", collection).with("schema", schema_document(&record)?);
+            if declared_kept {
+                namespace = namespace.with(DECLARED_KEPT, true);
+            }
+            generated.push(Value::Document(namespace));
         }
         schemas.push(Value::Document(
             Document::new().with("databaseName", database).with("namespaces", generated),
@@ -301,14 +307,15 @@ pub fn sql_generate_schema<B: Backend + ?Sized>(
     Ok(Document::new().with("ok", 1.0).with("schemas", schemas))
 }
 
-/// The sampled schema of `entry`, taken in a place of the queue, and kept with `set`.
+/// The sampled schema of `entry`, taken in a place of the queue, kept with `set` unless the collection has a schema
+/// declared with `sqlSetSchema`, which a sample never replaces; and whether that declared schema was kept.
 fn generate<B: Backend + ?Sized>(
     ctx: &mut Ctx<'_, B>,
     entry: &CollectionEntry,
     (size, concern): (usize, teseladb_range::read::ReadConcern),
     set: bool,
     params: &SqlParams,
-) -> Result<SqlSchemaRecord, CommandError> {
+) -> Result<(SqlSchemaRecord, bool), CommandError> {
     let _place = ctx.backend.sql_place(params)?;
     let documents = sample_of(ctx, entry, size, concern)?
         .into_iter()
@@ -320,15 +327,19 @@ fn generate<B: Backend + ?Sized>(
     let sampled =
         SqlSchema { sampled_at: Some(ctx.backend.wall_ms()), ..sample_schema(&documents) };
     let record = record_of(&sampled).map_err(|e| bad(&e))?;
-    if set {
-        let expected_version = ctx.backend.sql_schema(entry.id).map_or(0, |e| e.version);
-        let request = schema_request(entry.id, expected_version);
-        ctx.backend.propose_sql_schema(
-            entry.id,
-            expected_version,
-            Some(record.clone()),
-            request,
-        )?;
+    if !set {
+        return Ok((record, false));
     }
-    Ok(record)
+    let found = ctx.backend.sql_schema(entry.id);
+    let declared = found
+        .as_ref()
+        .and_then(|e| e.schema.as_ref())
+        .is_some_and(|kept| kept.source == SqlSchemaSource::Declared);
+    if declared {
+        return Ok((record, true));
+    }
+    let expected_version = found.map_or(0, |e| e.version);
+    let request = schema_request(entry.id, expected_version);
+    ctx.backend.propose_sql_schema(entry.id, expected_version, Some(record.clone()), request)?;
+    Ok((record, false))
 }

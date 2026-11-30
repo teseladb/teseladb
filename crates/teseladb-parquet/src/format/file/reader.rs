@@ -28,8 +28,6 @@ use crate::format::column::{page::PageReader, reader::ColumnReader};
 use crate::format::errors::{ParquetError, Result};
 use crate::format::file::metadata::*;
 pub use crate::format::file::serialized_reader::{SerializedFileReader, SerializedPageReader};
-use crate::format::record::reader::RowIter;
-use crate::format::schema::types::Type as SchemaType;
 
 use crate::format::basic::Type;
 
@@ -164,14 +162,6 @@ pub trait FileReader {
 
     /// Get the `i`th row group reader. Note this doesn't do bound check.
     fn get_row_group(&self, i: usize) -> Result<Box<dyn RowGroupReader + '_>>;
-
-    /// Get an iterator over the row in this file, see [`RowIter`] for caveats.
-    ///
-    /// Iterator will automatically load the next row group to advance.
-    ///
-    /// Projected schema can be a subset of or equal to the file schema, when it is None,
-    /// full file schema is assumed.
-    fn get_row_iter(&self, projection: Option<SchemaType>) -> Result<RowIter<'_>>;
 }
 
 /// Parquet row group reader API. With this, user can get metadata information about the
@@ -224,12 +214,6 @@ pub trait RowGroupReader {
     /// Get bloom filter for the `i`th column chunk, if present and the reader was configured
     /// to read bloom filters.
     fn get_column_bloom_filter(&self, i: usize) -> Option<&Sbbf>;
-
-    /// Get an iterator over the row in this file, see [`RowIter`] for caveats.
-    ///
-    /// Projected schema can be a subset of or equal to the file schema, when it is None,
-    /// full file schema is assumed.
-    fn get_row_iter(&self, projection: Option<SchemaType>) -> Result<RowIter<'_>>;
 }
 
 // ----------------------------------------------------------------------

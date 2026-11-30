@@ -10,6 +10,13 @@
 //! fragment reads its range at the mark the node's fragment path picks, `teseladb_sqlexec::fragment_mark::
 //! fragment_read_mark` (the `SqlFragment` frame carries the statement's). The faulty variant
 //! `sql_fragment_other_mark` makes the first fragment read after the write, which `sql_equivalence` catches (T083).
+//!
+//! Half the turns draw writes in flight instead (`sql_marks`): the statement takes its mark as the node does, from
+//! the closed marks of the leaders' views, at a mark the followers serve, or as a `linearizable` statement over leaders
+//! whose clocks run ahead, and its fragments read the views, the followers or the leaders as the node's functions
+//! say. The aggregation runs over what the statement must see. It catches `sql_view_serves_above_closed`,
+//! `sql_mark_below_answered_write`, `sql_replica_mark_below_after` and `sql_linearizable_at_coordinator_clock`.
+//! One family of statements orders groups by their `max` under a limit, the shape of a top-k aggregation.
 
 use std::rc::Rc;
 
@@ -29,7 +36,7 @@ use teseladb_types::Nanos;
 
 use crate::checkers::Violation;
 use crate::checkers::sql_equivalence::{CHECKER, compare, mql_rows, sql_rows};
-use crate::workloads::Workload;
+use crate::workloads::{Workload, sql_marks};
 use crate::world::{Event, World};
 
 /// Clients drawing statements.
@@ -40,12 +47,16 @@ const MAX_DOCS: u64 = 60;
 const MAX_RANGES: u64 = 5;
 /// The instant of the first statement, in microseconds since 1970; the simulated time is added to it.
 const EPOCH_MICROS: i64 = 1_700_000_000_000_000;
+/// The share of turns that draw a statement under writes in flight (`sql_marks`).
+const MARKS_SHARE: f64 = 0.5;
 
 /// The `sql` workload.
 #[derive(Debug, Default)]
 pub struct Sql {
     /// Statements checked.
     checked: u64,
+    /// Of them, statements checked under writes in flight (`sql_marks`).
+    marked: u64,
     /// The first difference found.
     failed: Option<Violation>,
 }
@@ -74,8 +85,12 @@ impl Sql {
         w.schedule(at, Event::Client { client });
     }
 
-    /// One turn: a statement against its aggregation, and the reproducibility of the clock and the seed.
+    /// One turn: a statement against its aggregation at a mark drawn under writes in flight, or a statement against
+    /// its aggregation with the reproducibility of the clock and the seed.
     fn turn(&mut self, w: &mut World) {
+        if w.rng.chance(MARKS_SHARE) {
+            return self.marks_turn(w);
+        }
         let before = documents(w);
         // A write after the statement's mark: its fragments must not see it.
         let after = later(w, &before);
@@ -111,6 +126,48 @@ impl Sql {
         }
         if let Err(detail) = reproducible(&catalogue, &env, units) {
             self.fail(detail);
+        }
+    }
+
+    /// A turn under writes in flight (`sql_marks`): the statement over what its fragments read at the mark it took
+    /// must give the rows of its aggregation over what it must see.
+    fn marks_turn(&mut self, w: &mut World) {
+        let before = documents(w);
+        let cuts = ranges(w, before.len());
+        let pair = statement(w);
+        let marked = sql_marks::draw(w, &before, &cuts);
+        let units = [None, Some(1), Some(7), Some(97)][w.rng.range(0, 4) as usize];
+        let now = EPOCH_MICROS + (w.now().as_nanos() / 1_000) as i64;
+        let env = StatementEnv::new(now, 7, MemoryAccount::new(1 << 30));
+        // Every fragment reads what `sql_marks` says it reads, at the statement's mark or after it alike.
+        let catalogue = match catalogue([&marked.read, &marked.read], &cuts) {
+            Ok(catalogue) => catalogue,
+            Err(error) => return self.fail(error),
+        };
+        self.checked += 1;
+        self.marked += 1;
+        let got = catalogue
+            .run_in(&pair.sql, units, &env)
+            .map_err(|error| format!("{}: {error}", pair.sql))
+            .and_then(|(batches, _)| sql_rows(&batches));
+        let want = Reference::new(7)
+            .with_collection("c", marked.truth.clone())
+            .evaluate("c", &pair.stages)
+            .map(|docs| mql_rows(&docs, pair.fields))
+            .map_err(|error| format!("{:?}: {error:?}", pair.stages));
+        let context = format!("{:?} statement at mark {}", marked.kind, marked.mark);
+        match (got, want) {
+            (Ok(got), Ok(want)) => {
+                if let Err(detail) = compare(&pair.sql, &got, &want) {
+                    self.fail(format!("{context}: {detail}"));
+                }
+            }
+            (got, want) => {
+                self.fail(format!(
+                    "{context}: {}: statement {got:?}, aggregation {want:?}",
+                    pair.sql
+                ));
+            }
         }
     }
 }
@@ -180,7 +237,7 @@ pub(crate) fn statement(w: &mut World) -> Pair {
             Value::Document(Document::new().with("n", Document::new().with("$gte", least))),
         ));
     }
-    match w.rng.range(0, 3) {
+    match w.rng.range(0, 4) {
         0 => {
             let group = Document::new()
                 .with("_id", "$g")
@@ -213,6 +270,24 @@ pub(crate) fn statement(w: &mut World) -> Pair {
                 sql: format!("SELECT _id, n FROM c{condition} ORDER BY n DESC, _id LIMIT {limit}"),
                 stages,
                 fields: &["_id", "n"],
+            }
+        }
+        2 => {
+            // The first groups by their `max`: a top-k aggregation (lane R7), whose partial halves keep only their
+            // candidates when the statement is spread. `_id` is unique, so no two groups tie.
+            let limit = w.rng.range(1, 8) as i64;
+            let group =
+                Document::new().with("_id", "$n").with("m", Document::new().with("$max", "$_id"));
+            stages.push(stage("$group", Value::Document(group)));
+            stages.push(stage("$sort", Value::Document(Document::new().with("m", -1))));
+            stages.push(stage("$limit", Value::Int64(limit)));
+            Pair {
+                sql: format!(
+                    "SELECT n, max(_id) FROM c{condition} GROUP BY n \
+                     ORDER BY max(_id) DESC LIMIT {limit}"
+                ),
+                stages,
+                fields: &["_id", "m"],
             }
         }
         _ => {
@@ -377,6 +452,7 @@ mod tests {
             sql.turn(&mut w);
         }
         assert_eq!(sql.checked, 60);
+        assert!(sql.marked > 10 && sql.marked < 50, "{} under writes in flight", sql.marked);
         assert_eq!(sql.finish(&mut w), Ok(()));
     }
 

@@ -408,6 +408,72 @@ fn a_commit_counts_the_documents_it_replaces_adds_and_deletes() {
     assert_eq!(counts(&n), Some([(COLL, 2)].into()), "a replaced, b added, c deleted");
 }
 
+/// 007 FR-039 and 025 (the original's `AggregateStatistics`): a transaction whose record and
+/// decision are in another range, led by another node, put an intent here and committed at the
+/// intent's mark, at or below a reader's; the intent is not resolved yet. The counts lack its
+/// document, so neither `count` without a filter (the range's counts) nor a SQL count at the
+/// reader's mark (the view's) takes them: the read goes to the documents, where the scan of the
+/// view meets the intent and goes to the core, which resolves it. Once resolved, the count stands
+/// again and is the number the scan gives.
+#[test]
+fn a_commit_decided_elsewhere_whose_intent_is_not_resolved_keeps_the_count_from_answering() {
+    const COLL: (u32, u32) = (0x6100_0000, 4);
+    let doc = |pk: &[u8]| {
+        teseladb_keys::space::KeyBuilder::document_of_pk(COLL.0, COLL.1, pk).as_bytes().to_vec()
+    };
+    let docs_of = |index: u32| {
+        teseladb_keys::space::KeyBuilder::index_prefix(COLL.0, COLL.1, index).as_bytes().to_vec()
+    };
+    let (start, end) = (docs_of(0), docs_of(1));
+    let span = (start.as_slice(), end.as_slice());
+    let (a, b) = (doc(b"a"), doc(b"b"));
+    let mut n = Node::new();
+    n.host.set_counted_writes(true);
+    n.host.set_counted_resolutions(true);
+    let first = n.write(&a, b"a1");
+    let range_counts = |n: &Node| n.core.state_machine(G).unwrap().doc_counts().cloned();
+    assert_eq!(range_counts(&n), Some([(COLL, 1)].into()));
+    // The intent; its transaction commits at the intent's own mark, in its record's range.
+    let commit = intents_mark(n.txn(intents(T1, first, &[(b.as_slice(), put(b"b1"))])));
+    n.settle();
+    assert_eq!(n.core.state_machine(G).unwrap().unresolved_intents(), Some(1));
+    assert_eq!(range_counts(&n), None, "count without a filter reads the documents");
+    let view = n.host.views().get(G).expect("the view of a range this node leads");
+    let part = Part { docs: 100, backward: false, blocks: 64 };
+    let mut cache = ViewCache::default();
+    for at in [view.applied_mark(), view.closed_mark()] {
+        assert!(commit <= at, "the commit is at or below the reader's mark");
+        assert_eq!(view.count_at(COLL, (span, span), at, || n.now), None, "{at:?}");
+        let scan = view.scan_at_pausing(
+            &mut cache,
+            span,
+            part,
+            at,
+            || n.now,
+            ReadConcern::Local,
+            |_| false,
+            || {},
+        );
+        assert!(scan.is_none(), "the scan meets the intent and goes to the core: {scan:?}");
+    }
+    let from = teseladb_keys::space::KeyBuilder::document_of_pk(COLL.0, COLL.1, b"");
+    let count = view.count(COLL, from.as_bytes(), (n.wall(), || n.now), ReadConcern::Local);
+    assert_eq!(count, None);
+    // Resolved as the core resolves it: the count stands again, and equals the scan.
+    intents_mark(n.txn(committed(T1, commit, &[b.as_slice()])));
+    n.settle();
+    assert_eq!(n.core.state_machine(G).unwrap().unresolved_intents(), Some(0));
+    assert_eq!(range_counts(&n), Some([(COLL, 2)].into()));
+    let view = n.host.views().get(G).expect("the view of a range this node leads");
+    let at = view.applied_mark();
+    let read = view
+        .scan_at_pausing(&mut cache, span, part, at, || n.now, ReadConcern::Local, |_| false, || {})
+        .expect("served by the view");
+    let scanned = read.rows.iter().filter(|(_, (t, _))| *t == DOC).count();
+    assert_eq!(scanned, 2);
+    assert_eq!(view.count_at(COLL, (span, span), at, || n.now), Some(2));
+}
+
 /// A request reads all its keys in one pass: with none of their blocks in the cache it asks for
 /// every one of them at once, and waits once (H-051 of the native tests: one block at a time,
 /// a transaction of 600 keys waited more than 10 s behind the disk's other work).
