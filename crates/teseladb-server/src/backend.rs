@@ -169,6 +169,9 @@ pub struct ServerBackend {
     /// The identity providers of OIDC authentication of a backend without a client port (the HTTP
     /// port's); a backend with one reads them from [`Diag`](crate::diag::Diag).
     oidc: Option<Arc<crate::oidc_client::Oidc>>,
+    /// The port its statements of the SQL come by, as `teseladb_sql_statements_total{port}` counts them (025
+    /// FR-086): the drivers' port unless the port of the BI tools, REST, MCP or Flight SQL says otherwise.
+    sql_port: crate::sql::metrics::Port,
     /// The pins of the running operation's reads of the indexes (009 FR-006).
     pins: Vec<u64>,
     /// When the running operation took its first pin and the collections it pinned, for the log
@@ -245,6 +248,7 @@ impl ServerBackend {
             max_until: None,
             diag: None,
             oidc: None,
+            sql_port: crate::sql::metrics::Port::Wire,
             pins: Vec::new(),
             pinned_since: None,
             unsettled: None,
@@ -323,6 +327,14 @@ impl ServerBackend {
     pub fn with_oidc(self, oidc: Option<Arc<crate::oidc_client::Oidc>>) -> ServerBackend {
         let mut b = self;
         b.oidc = oidc;
+        b
+    }
+
+    /// The backend whose statements of the SQL count under `port` (025 FR-086).
+    #[must_use]
+    pub fn with_sql_port(self, port: crate::sql::metrics::Port) -> ServerBackend {
+        let mut b = self;
+        b.sql_port = port;
         b
     }
 
@@ -2618,7 +2630,7 @@ impl Backend for ServerBackend {
             let s = teseladb_wire::commands::lock(&self.h.sessions);
             crate::sql::statement::NodeSql::of(&s.spill, s.params.operation_memory)
         };
-        crate::sql::statement::run(job, self.max_until, placement, node)
+        crate::sql::statement::run(job, self.max_until, (placement, node), self.sql_port)
     }
 
     fn sql_frames(&mut self) -> bool {
