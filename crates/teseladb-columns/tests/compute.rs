@@ -630,3 +630,177 @@ mod cast {
         assert_eq!(table.lines().collect::<Vec<_>>(), expected);
     }
 }
+
+mod string {
+    use teseladb_columns::array::{Array, BinaryArray, BooleanArray, Int32Array, StringArray};
+    use teseladb_columns::compute::string::concat_elements::concat_elements_utf8;
+    use teseladb_columns::compute::string::length::{bit_length, length};
+    use teseladb_columns::compute::string::like::{
+        contains, ends_with, ilike, like, nlike, starts_with,
+    };
+    use teseladb_columns::compute::string::substring::{substring, substring_by_char};
+
+    fn flags(array: &BooleanArray) -> Vec<Option<bool>> {
+        array.iter().collect()
+    }
+
+    fn texts(array: &StringArray) -> Vec<Option<&str>> {
+        array.iter().collect()
+    }
+
+    #[test]
+    fn a_text_is_measured_in_bytes_and_in_bits() {
+        let values = StringArray::from(vec![Some("año"), None, Some("")]);
+
+        let bytes = length(&values).expect("texts have a length");
+        let bits = bit_length(&values).expect("texts have a length");
+
+        let bytes = bytes.as_any().downcast_ref::<Int32Array>().expect("lengths");
+        let bits = bits.as_any().downcast_ref::<Int32Array>().expect("lengths");
+        assert_eq!(bytes.iter().collect::<Vec<_>>(), vec![Some(4), None, Some(0)]);
+        assert_eq!(bits.iter().collect::<Vec<_>>(), vec![Some(32), None, Some(0)]);
+    }
+
+    #[test]
+    fn a_piece_of_a_text_is_taken_by_bytes_or_by_characters() {
+        let values = StringArray::from(vec![Some("teseladb"), None, Some("añil")]);
+
+        let from_one = substring(&values, 1, Some(3)).expect("the cuts fall between characters");
+        let last_three = substring_by_char(&values, -3, None).expect("texts");
+
+        let from_one = from_one.as_any().downcast_ref::<StringArray>().expect("texts");
+        assert_eq!(texts(from_one), vec![Some("ese"), None, Some("\u{f1}i")]);
+        assert_eq!(texts(&last_three), vec![Some("adb"), None, Some("ñil")]);
+        assert!(substring(&values, 2, Some(1)).is_err(), "a cut inside the two bytes of a letter");
+    }
+
+    #[test]
+    fn two_columns_of_text_are_joined_row_by_row() {
+        let left = StringArray::from(vec![Some("a"), None, Some("c")]);
+        let right = StringArray::from(vec![Some("1"), Some("2"), None]);
+
+        let joined = concat_elements_utf8(&left, &right).expect("one length");
+
+        assert_eq!(texts(&joined), vec![Some("a1"), None, None]);
+        assert!(concat_elements_utf8(&left, &StringArray::from(vec!["x"])).is_err());
+    }
+
+    #[test]
+    fn a_pattern_matches_with_any_run_and_any_one_character() {
+        let values = StringArray::from(vec![
+            Some("teseladb"),
+            Some("tesela"),
+            Some("TESELADB"),
+            None,
+            Some("te\nseladb"),
+        ]);
+        let one = |pattern: &str| StringArray::new_scalar(pattern);
+
+        assert_eq!(
+            flags(&like(&values, &one("tes%db")).expect("a pattern")),
+            vec![Some(true), Some(false), Some(false), None, Some(false)]
+        );
+        assert_eq!(
+            flags(&like(&values, &one("t_s%a__")).expect("a pattern")),
+            vec![Some(true), Some(false), Some(false), None, Some(false)]
+        );
+        // A run takes line ends too, and so does the one character.
+        assert_eq!(
+            flags(&like(&values, &one("te_s%")).expect("a pattern")),
+            vec![Some(false), Some(false), Some(false), None, Some(true)]
+        );
+        assert_eq!(
+            flags(&nlike(&values, &one("tesela")).expect("a pattern")),
+            vec![Some(true), Some(false), Some(true), None, Some(true)]
+        );
+    }
+
+    #[test]
+    fn a_pattern_without_regard_to_case_folds_letters_beyond_ascii() {
+        let values = StringArray::from(vec![Some("STRASSE"), Some("Ñandú"), Some("ΣΟΦΌΣ"), None]);
+        let one = |pattern: &str| StringArray::new_scalar(pattern);
+
+        assert_eq!(
+            flags(&ilike(&values, &one("str_sse")).expect("a pattern")),
+            vec![Some(true), Some(false), Some(false), None]
+        );
+        assert_eq!(
+            flags(&ilike(&values, &one("ñ%Ú")).expect("a pattern")),
+            vec![Some(false), Some(true), Some(false), None]
+        );
+        // The final sigma is the same letter as the other two.
+        assert_eq!(
+            flags(&ilike(&values, &one("σ_φός")).expect("a pattern")),
+            vec![Some(false), Some(false), Some(true), None]
+        );
+    }
+
+    #[test]
+    fn a_wildcard_after_a_backslash_is_itself() {
+        let values = StringArray::from(vec![
+            Some("100%"),
+            Some("100x"),
+            Some("a_b"),
+            Some("axb"),
+            Some("back\\"),
+        ]);
+        let one = |pattern: &str| StringArray::new_scalar(pattern);
+
+        assert_eq!(
+            flags(&like(&values, &one("1%\\%")).expect("a pattern")),
+            vec![Some(true), Some(false), Some(false), Some(false), Some(false)]
+        );
+        assert_eq!(
+            flags(&like(&values, &one("a\\_b")).expect("a pattern")),
+            vec![Some(false), Some(false), Some(true), Some(false), Some(false)]
+        );
+        // A backslash at the end of the pattern is a backslash.
+        assert_eq!(
+            flags(&like(&values, &one("b_ck\\")).expect("a pattern")),
+            vec![Some(false), Some(false), Some(false), Some(false), Some(true)]
+        );
+    }
+
+    #[test]
+    fn a_text_is_looked_for_inside_at_the_start_and_at_the_end() {
+        let values = StringArray::from(vec![Some("teseladb"), Some("la tesela"), None, Some("")]);
+        let one = |text: &str| StringArray::new_scalar(text);
+
+        assert_eq!(
+            flags(&contains(&values, &one("sela")).expect("texts")),
+            vec![Some(true), Some(true), None, Some(false)]
+        );
+        assert_eq!(
+            flags(&starts_with(&values, &one("tesela")).expect("texts")),
+            vec![Some(true), Some(false), None, Some(false)]
+        );
+        assert_eq!(
+            flags(&ends_with(&values, &one("tesela")).expect("texts")),
+            vec![Some(false), Some(true), None, Some(false)]
+        );
+        assert_eq!(
+            flags(&contains(&values, &one("")).expect("texts")),
+            vec![Some(true), Some(true), None, Some(true)]
+        );
+    }
+
+    #[test]
+    fn bytes_are_looked_for_as_texts_are_and_have_no_patterns() {
+        let values = BinaryArray::from(vec![Some(&b"\x00tesela\xff"[..]), Some(&b"tes"[..]), None]);
+        let one = |bytes: &'static [u8]| BinaryArray::new_scalar(bytes);
+
+        assert_eq!(
+            flags(&contains(&values, &one(b"la\xff")).expect("bytes")),
+            vec![Some(true), Some(false), None]
+        );
+        assert_eq!(
+            flags(&starts_with(&values, &one(b"\x00te")).expect("bytes")),
+            vec![Some(true), Some(false), None]
+        );
+        assert_eq!(
+            flags(&ends_with(&values, &one(b"es")).expect("bytes")),
+            vec![Some(false), Some(true), None]
+        );
+        assert!(like(&values, &one(b"%sela_")).is_err(), "a pattern is of texts");
+    }
+}

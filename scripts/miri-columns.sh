@@ -39,7 +39,8 @@ STRETCHES=(
   "arith|--lib -- compute::arith::"
   "cast-kernels|--lib -- compute::cast::kernels::"
   "cast-text|--lib -- compute::cast:: --skip compute::cast::kernels::"
-  "rest|--lib -- --skip buffer:: --skip array:: --skip compute::select:: --skip compute::ord:: --skip compute::arith:: --skip compute::cast::"
+  "string|--lib -- compute::string::"
+  "rest|--lib -- --skip buffer:: --skip array:: --skip compute::select:: --skip compute::ord:: --skip compute::arith:: --skip compute::cast:: --skip compute::string::"
   "outside|--test *"
   "examples|--doc"
 )
