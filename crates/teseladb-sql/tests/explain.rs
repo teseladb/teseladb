@@ -1,0 +1,143 @@
+//! `EXPLAIN` (025 FR-039, T063): the logical plan and the physical one with its stages, exchanges and leaf fragments
+//! by range, as text and as a document; `EXPLAIN ANALYZE` adds for each operator its rows, batches, steps, time,
+//! bytes spilled and blocks ruled out by zone map, summed over the fragments and partitions that ran it.
+
+use teseladb_bson::{Document, Value};
+use teseladb_columns::datatypes::{DataType, Field, Schema};
+use teseladb_sql::catalog::{StatementCatalog, TableName};
+use teseladb_sql::explain::{AnalyzeCounters, OperatorCounters, explain_document, explain_text};
+use teseladb_sql::session::{Answer, Session};
+use teseladb_sql::vars::Vars;
+use teseladb_sqlexec::stage::{Cluster, PlanNode, RangeInfo, StagedPlan, cut, explain};
+use teseladb_sqlplan::expr::LogicalPlan;
+
+fn logical() -> LogicalPlan {
+    let schema = Schema::new(vec![
+        Field::new("_id", DataType::FixedSizeBinary(12), false),
+        Field::new("total", DataType::Int64, true),
+        Field::new("country", DataType::Utf8, true),
+    ]);
+    let catalog =
+        StatementCatalog::new("shop").with_table(TableName::new("shop", "orders"), &schema);
+    let mut session = Session::new(Vars::default());
+    let sql = "SELECT country, count(*) FROM orders WHERE total > 5 GROUP BY country";
+    let statement = session.analyse(sql).unwrap().remove(0);
+    match session.run(&statement, &catalog, &[]).unwrap() {
+        Answer::Plan(plan) => plan,
+        other => panic!("a plan expected, got {other:?}"),
+    }
+}
+
+fn physical() -> StagedPlan {
+    let scan = PlanNode::Scan {
+        collection: "shop.orders".into(),
+        columns: vec!["country".into(), "total".into()],
+        ranges: vec![
+            RangeInfo { id: 1, node: 0, rows: 600 },
+            RangeInfo { id: 2, node: 1, rows: 400 },
+        ],
+    };
+    let filter = PlanNode::Filter { input: Box::new(scan), predicate: "total > 5".into() };
+    let aggregate = PlanNode::Aggregate {
+        input: Box::new(filter),
+        group_by: vec!["country".into()],
+        aggregates: vec!["count(*)".into()],
+    };
+    cut(&aggregate, &Cluster::new(vec![2, 2])).expect("a staged plan")
+}
+
+#[test]
+fn the_text_has_the_logical_plan_then_the_stages_with_their_exchanges_and_fragments() {
+    let (logical, physical) = (logical(), physical());
+    let text = explain_text(&logical, &physical, None);
+    let indented: String =
+        logical.display_indent().to_string().lines().map(|line| format!("  {line}\n")).collect();
+    assert_eq!(text, format!("Logical plan:\n{indented}Physical plan:\n{}", explain(&physical)));
+    assert!(text.contains("fragment: range 2 on node 1 (400 rows)"), "{text}");
+    assert!(text.contains("<- exchange hash [country]"), "{text}");
+}
+
+fn counters(rows: u64) -> OperatorCounters {
+    OperatorCounters {
+        rows,
+        batches: 2,
+        steps: 3,
+        time_micros: 10,
+        spilled_bytes: 0,
+        blocks_pruned: 4,
+    }
+}
+
+/// The stage of the leaf fragments and the number of its first operator.
+fn leaf(physical: &StagedPlan) -> usize {
+    physical.stages.iter().position(|s| s.operators.iter().any(|o| o.contains("Filter"))).unwrap()
+}
+
+#[test]
+fn explain_analyze_adds_the_counters_of_each_operator_summed_over_its_fragments() {
+    let (logical, physical) = (logical(), physical());
+    let stage = leaf(&physical);
+    let operator =
+        physical.stages[stage].operators.iter().position(|o| o.contains("Filter")).unwrap();
+    let mut analyzed = AnalyzeCounters::default();
+    analyzed.record(stage, operator, &counters(100));
+    analyzed.record(stage, operator, &counters(50));
+    let sum = analyzed.get(stage, operator).expect("recorded");
+    assert_eq!((sum.rows, sum.batches, sum.steps, sum.blocks_pruned), (150, 4, 6, 8));
+    let text = explain_text(&logical, &physical, Some(&analyzed));
+    let (_, stages) = text.split_once("Physical plan:\n").expect("the physical plan");
+    let line = stages.lines().find(|line| line.contains("Filter")).expect("the filter's line");
+    assert!(
+        line.ends_with("[rows=150 batches=4 steps=6 time=20us spilled=0B pruned blocks=8]"),
+        "{line}"
+    );
+    // An operator that did not run shows zeros rather than nothing, so a reader sees it ran no rows.
+    let deliver = stages.lines().find(|line| line.trim_start().starts_with("Deliver")).unwrap();
+    assert!(deliver.ends_with("[rows=0 batches=0 steps=0 time=0us spilled=0B pruned blocks=0]"));
+}
+
+fn array<'a>(doc: &'a Document, key: &str) -> &'a [Value] {
+    match doc.get(key) {
+        Some(Value::Array(values)) => values,
+        other => panic!("{key}: an array expected, got {other:?}"),
+    }
+}
+
+fn document(value: &Value) -> &Document {
+    match value {
+        Value::Document(doc) => doc,
+        other => panic!("a document expected, got {other:?}"),
+    }
+}
+
+#[test]
+fn the_document_has_the_same_stages_and_the_counters_only_when_analyzed() {
+    let (logical, physical) = (logical(), physical());
+    let plain = explain_document(&logical, &physical, None);
+    assert_eq!(plain.get("logical"), Some(&Value::String(logical.display_indent().to_string())));
+    let stages = array(&plain, "stages");
+    assert_eq!(stages.len(), physical.stages.len());
+    let leaf_stage = document(&stages[leaf(&physical)]);
+    assert_eq!(leaf_stage.get("runs"), Some(&Value::String("leaf".into())));
+    assert_eq!(leaf_stage.get("collection"), Some(&Value::String("shop.orders".into())));
+    let fragments = array(leaf_stage, "fragments");
+    assert_eq!(
+        document(&fragments[1]),
+        &Document::new().with("range", 2_i64).with("node", 1_i64).with("rows", 400_i64)
+    );
+    let coordinator = document(stages.last().unwrap());
+    assert_eq!(coordinator.get("runs"), Some(&Value::String("coordinator".into())));
+    let inputs = array(coordinator, "inputs");
+    assert_eq!(document(&inputs[0]).get("kind"), Some(&Value::String("gather".into())));
+    let operators = array(leaf_stage, "operators");
+    assert!(document(&operators[0]).get("rows").is_none(), "no counters without ANALYZE");
+
+    let mut analyzed = AnalyzeCounters::default();
+    analyzed.record(leaf(&physical), 0, &counters(7));
+    let with = explain_document(&logical, &physical, Some(&analyzed));
+    let operators = array(document(&array(&with, "stages")[leaf(&physical)]), "operators");
+    let first = document(&operators[0]);
+    assert_eq!(first.get("rows"), Some(&Value::Int64(7)));
+    assert_eq!(first.get("blocksPruned"), Some(&Value::Int64(4)));
+    assert_eq!(first.get("timeMicros"), Some(&Value::Int64(10)));
+}

@@ -4,6 +4,7 @@
 
 pub mod catalog;
 pub mod cursor;
+pub mod explain;
 pub mod infer;
 pub mod planning;
 pub mod schema;
