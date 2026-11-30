@@ -61,7 +61,6 @@ mod compression;
 mod encodings;
 
 pub mod file;
-pub mod record;
 pub mod schema;
 
 mod parquet_macros;

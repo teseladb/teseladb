@@ -309,12 +309,6 @@ brought	crates/teseladb-parquet/src/format/geospatial/statistics.rs
 brought	crates/teseladb-parquet/src/format/mod.rs
 brought	crates/teseladb-parquet/src/format/parquet_macros.rs
 brought	crates/teseladb-parquet/src/format/parquet_thrift.rs
-brought	crates/teseladb-parquet/src/format/record/api.rs
-brought	crates/teseladb-parquet/src/format/record/mod.rs
-brought	crates/teseladb-parquet/src/format/record/reader.rs
-brought	crates/teseladb-parquet/src/format/record/record_reader.rs
-brought	crates/teseladb-parquet/src/format/record/record_writer.rs
-brought	crates/teseladb-parquet/src/format/record/triplet.rs
 brought	crates/teseladb-parquet/src/format/schema/mod.rs
 brought	crates/teseladb-parquet/src/format/schema/parser.rs
 brought	crates/teseladb-parquet/src/format/schema/printer.rs

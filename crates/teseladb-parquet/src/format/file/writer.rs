@@ -935,7 +935,6 @@ mod tests {
         reader::{FileReader, SerializedFileReader, SerializedPageReader},
         statistics::Statistics,
     };
-    use crate::format::record::{Row, RowAccessor};
     use crate::format::schema::parser::parse_message_type;
     use crate::format::schema::types;
     use crate::format::schema::types::{ColumnDescriptor, ColumnPath};
@@ -1020,7 +1019,8 @@ mod tests {
         writer.close().unwrap();
 
         let reader = SerializedFileReader::new(file).unwrap();
-        assert_eq!(reader.get_row_iter(None).unwrap().count(), 0);
+        assert_eq!(reader.metadata().file_metadata().num_rows(), 0);
+        assert_eq!(reader.num_row_groups(), 0);
     }
 
     #[test]
@@ -1474,22 +1474,19 @@ mod tests {
         W: Write,
         R: ChunkReader + From<W> + 'static,
     {
-        test_roundtrip::<W, R, Int32Type, _>(file, data, |r| r.get_int(0).unwrap(), compression)
+        test_roundtrip::<W, R, Int32Type>(file, data, compression)
     }
 
-    /// Tests roundtrip of data of type `D` written using `W` and read using `R`
-    /// and the provided `values` function
-    fn test_roundtrip<W, R, D, F>(
+    /// Tests roundtrip of data of type `D` written using `W` and read back by its column reader using `R`
+    fn test_roundtrip<W, R, D>(
         mut file: W,
         data: Vec<Vec<D::T>>,
-        value: F,
         compression: Compression,
     ) -> ParquetMetaData
     where
         W: Write,
         R: ChunkReader + From<W> + 'static,
         D: DataType,
-        F: Fn(Row) -> D::T,
     {
         let schema = Rc::new(
             types::Type::group_type_builder("schema")
@@ -1531,8 +1528,10 @@ mod tests {
         );
         for (i, item) in data.iter().enumerate().take(reader.num_row_groups()) {
             let row_group_reader = reader.get_row_group(i).unwrap();
-            let iter = row_group_reader.get_row_iter(None).unwrap();
-            let res: Vec<_> = iter.map(|row| row.unwrap()).map(&value).collect();
+            let mut column_reader =
+                get_typed_column_reader::<D>(row_group_reader.get_column_reader(0).unwrap());
+            let mut res: Vec<D::T> = Vec::new();
+            column_reader.read_records(item.len(), None, None, &mut res).unwrap();
             let row_group_size = row_group_reader.metadata().total_byte_size();
             let uncompressed_size: i64 =
                 row_group_reader.metadata().columns().iter().map(|v| v.uncompressed_size()).sum();
@@ -1586,10 +1585,9 @@ mod tests {
     #[test]
     fn test_boolean_roundtrip() {
         let my_bool_values: Vec<_> = (0..2049).map(|idx| idx % 2 == 0).collect();
-        test_roundtrip::<Vec<u8>, Bytes, BoolType, _>(
+        test_roundtrip::<Vec<u8>, Bytes, BoolType>(
             Vec::with_capacity(1024),
             vec![my_bool_values],
-            |r| r.get_bool(0).unwrap(),
             Compression::UNCOMPRESSED,
         );
     }
@@ -1597,10 +1595,9 @@ mod tests {
     #[test]
     fn test_boolean_compressed_roundtrip() {
         let my_bool_values: Vec<_> = (0..2049).map(|idx| idx % 2 == 0).collect();
-        test_roundtrip::<Vec<u8>, Bytes, BoolType, _>(
+        test_roundtrip::<Vec<u8>, Bytes, BoolType>(
             Vec::with_capacity(1024),
             vec![my_bool_values],
-            |r| r.get_bool(0).unwrap(),
             Compression::SNAPPY,
         );
     }
@@ -2188,6 +2185,7 @@ mod tests {
 
         parquet_writer.close().expect("finalizing file");
 
+        let reread = file.try_clone().expect("cannot open file");
         let reader = SerializedFileReader::new(file).expect("Failed to create reader");
         let filemeta = reader.metadata();
 
@@ -2211,32 +2209,25 @@ mod tests {
         check_encoding(11, filemeta);
         check_encoding(13, filemeta);
 
-        // Read back tmpfile and make sure all values are correct
-        let mut iter = reader.get_row_iter(None).expect("Failed to create row iterator");
-
-        let mut start = 0;
-        let end = reader.metadata().file_metadata().num_rows();
-
-        let check_row = |row: Result<Row, ParquetError>| {
-            assert!(row.is_ok());
-            let r = row.unwrap();
-            // Half-precision floats are read as their bytes.
-            assert_eq!(r.get_bytes(0).unwrap(), r.get_bytes(1).unwrap());
-            assert_eq!(r.get_float(2).unwrap(), r.get_float(3).unwrap());
-            assert_eq!(r.get_double(4).unwrap(), r.get_double(5).unwrap());
-            assert_eq!(r.get_int(6).unwrap(), r.get_int(7).unwrap());
-            assert_eq!(r.get_long(8).unwrap(), r.get_long(9).unwrap());
-            assert_eq!(r.get_bytes(10).unwrap(), r.get_bytes(11).unwrap());
-            assert_eq!(r.get_decimal(12).unwrap(), r.get_decimal(13).unwrap());
-        };
-
-        while start < end {
-            match iter.next() {
-                Some(row) => check_row(row),
-                None => break,
+        // Read back tmpfile and make sure each column written with BYTE_STREAM_SPLIT holds the values of its
+        // plain twin (half-precision floats are read as their bytes).
+        let mut rows = 0;
+        let batches = ParquetRecordBatchReaderBuilder::try_new(reread)
+            .expect("parquet open")
+            .build()
+            .expect("parquet open");
+        for batch in batches {
+            let batch = batch.expect("reading batch");
+            for plain in (0..14).step_by(2) {
+                assert_eq!(
+                    batch.column(plain).as_ref(),
+                    batch.column(plain + 1).as_ref(),
+                    "column {plain}"
+                );
             }
-            start += 1;
+            rows += batch.num_rows() as i64;
         }
+        assert_eq!(rows, reader.metadata().file_metadata().num_rows());
     }
 
     #[test]
