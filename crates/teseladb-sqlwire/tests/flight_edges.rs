@@ -17,6 +17,9 @@ use teseladb_sqlwire::flight::service::{
     InfoValue, TableEntry,
 };
 
+/// A command of Flight SQL the node does not serve.
+const UNKNOWN_COMMAND: &str = "CommandStatementSubstraitPlan";
+
 fn schema() -> SchemaRef {
     Rc::new(Schema::new(vec![Field::new("n", DataType::Int64, true)]))
 }
@@ -25,8 +28,8 @@ fn batch() -> RecordBatch {
     RecordBatch::try_new(schema(), vec![Rc::new(Int64Array::from(vec![1, 2]))]).expect("a batch")
 }
 
-/// An engine whose statements fail as their text says: `BAD` when described, `NORUN` when run, `HALF` after
-/// their first batch.
+/// An engine whose statements fail as their text says: `BAD` when described or planned to run, `NORUN` when run,
+/// `HALF` after their first batch.
 struct Engine;
 
 impl FlightEngine for Engine {
@@ -38,14 +41,25 @@ impl FlightEngine for Engine {
         }
     }
 
-    fn run(&mut self, sql: &str) -> Result<Batches, Status> {
-        match sql {
-            "NORUN" => Err(Status::new(Code::Aborted, "cancelled")),
-            "HALF" => Ok(Box::new(
+    fn parameters(&self, _sql: &str) -> Result<usize, Status> {
+        Ok(0)
+    }
+
+    fn run(
+        &mut self,
+        sql: &str,
+        _parameters: &[teseladb_sqlwire::types::Value],
+    ) -> Result<(SchemaRef, Batches), Status> {
+        let batches: Batches = match sql {
+            // `DoGet` plans the statement as it runs it: a syntax error comes from there.
+            "BAD" => return Err(Status::new(Code::InvalidArgument, "syntax error")),
+            "NORUN" => return Err(Status::new(Code::Aborted, "cancelled")),
+            "HALF" => Box::new(
                 vec![Ok(batch()), Err(Status::new(Code::Internal, "a row failed"))].into_iter(),
-            )),
-            _ => Ok(Box::new(std::iter::once(Ok(batch())))),
-        }
+            ),
+            _ => Box::new(std::iter::once(Ok(batch()))),
+        };
+        Ok((schema(), batches))
     }
 
     fn catalog(&self) -> String {
@@ -56,13 +70,25 @@ impl FlightEngine for Engine {
         vec!["shop".into()]
     }
 
-    fn tables(&mut self) -> Vec<TableEntry> {
-        vec![TableEntry {
+    fn tables(
+        &mut self,
+        schema_wanted: &dyn Fn(&str) -> bool,
+        table_wanted: &dyn Fn(&TableEntry) -> bool,
+        columns: bool,
+    ) -> Vec<TableEntry> {
+        let mut entry = TableEntry {
             schema: "shop".into(),
             name: "t".into(),
             kind: "TABLE".into(),
-            columns: schema(),
-        }]
+            columns: Rc::new(Schema::empty()),
+        };
+        if !schema_wanted("shop") || !table_wanted(&entry) {
+            return Vec::new();
+        }
+        if columns {
+            entry.columns = schema();
+        }
+        vec![entry]
     }
 
     fn info(&self) -> Vec<(u32, InfoValue)> {
@@ -80,7 +106,7 @@ fn call(
     messages: &[Vec<u8>],
 ) -> Result<Vec<Result<Vec<u8>, Status>>, Status> {
     Ok(match service.call(method, messages, &mut Engine)? {
-        Answer::Messages(m) => m.into_iter().map(Ok).collect(),
+        Answer::Messages(m) | Answer::Cancel { reply: m, .. } => m.into_iter().map(Ok).collect(),
         Answer::Stream(mut s) => std::iter::from_fn(|| s.next_message()).collect(),
     })
 }
@@ -208,7 +234,8 @@ fn the_commands_not_listed_elsewhere_read_as_they_are_written() {
     ] {
         assert_eq!(Command::from_any(&command.to_any()), Ok(command.clone()), "{command:?}");
     }
-    let other = Command::Other("CommandGetXdbcTypeInfo".into());
+    // A command the node does not know (`CommandGetXdbcTypeInfo` is served now).
+    let other = Command::Other(UNKNOWN_COMMAND.into());
     assert!(other.encode().is_empty());
     assert_eq!(Command::from_any(&other.to_any()), Ok(other));
 }
@@ -236,7 +263,7 @@ fn a_flight_of_a_command_the_node_does_not_plan_is_refused() {
     let info = |c: &Command| vec![FlightDescriptor::of_command(c).encode()];
     let refused = [
         (Command::PreparedStatementUpdate { handle: b"p".to_vec() }, Code::Unimplemented),
-        (Command::Other("CommandGetXdbcTypeInfo".into()), Code::Unimplemented),
+        (Command::Other(UNKNOWN_COMMAND.into()), Code::Unimplemented),
         (Command::TicketStatementQuery { handle: b"x".to_vec() }, Code::Unimplemented),
         (Command::PreparedStatementQuery { handle: b"none".to_vec() }, Code::NotFound),
         (Command::StatementQuery { query: "BAD".into() }, Code::InvalidArgument),
@@ -266,7 +293,7 @@ fn a_ticket_that_is_not_a_query_or_names_a_write_is_refused() {
     for write in [
         Command::StatementUpdate { query: "DELETE FROM t".into() },
         Command::PreparedStatementUpdate { handle: b"p".to_vec() },
-        Command::Other("CommandGetXdbcTypeInfo".into()),
+        Command::Other(UNKNOWN_COMMAND.into()),
     ] {
         assert_eq!(
             code(call(&mut service, "DoGet", &[ticket_of(&write)])),
@@ -317,8 +344,9 @@ fn an_action_whose_body_does_not_match_its_kind_or_whose_statement_fails_is_refu
     let mismatched =
         action(ACTION_CREATE_PREPARED, Command::ClosePreparedStatementRequest { handle: vec![] });
     assert_eq!(code(call(&mut service, "DoAction", &mismatched)), Code::InvalidArgument);
+    // An action the node does not take is not served, whatever its body.
     let unknown = action("Nonsense", Command::GetCatalogs);
-    assert_eq!(code(call(&mut service, "DoAction", &unknown)), Code::InvalidArgument);
+    assert_eq!(code(call(&mut service, "DoAction", &unknown)), Code::Unimplemented);
     let failing = action(
         ACTION_CREATE_PREPARED,
         Command::CreatePreparedStatementRequest { query: "BAD".into() },
