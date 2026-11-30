@@ -27,6 +27,8 @@ impl RangeHost {
         now: Nanos,
     ) -> ReqId {
         self.now = now;
+        // From now on the writes of this process look at the freezes and cuts.
+        crate::archive::note_in_use();
         let id = self.new_id();
         let freeze: Option<Span> = match &cmd {
             Command::Freeze { start, end, .. } => Some((start.clone(), end.clone())),

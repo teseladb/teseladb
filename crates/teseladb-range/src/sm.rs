@@ -1547,8 +1547,10 @@ impl StateMachine for RangeSm {
             {
                 RangeOutput::Fenced
             }
+            // One check per entry for a range without cuts, not one per put (MQLR row 12).
             Command::Write { puts, .. }
-                if puts.iter().any(|p| self.frozen_put(&p.key, p.value_type, &p.value)) =>
+                if !self.archive.is_empty()
+                    && puts.iter().any(|p| self.frozen_put(&p.key, p.value_type, &p.value)) =>
             {
                 RangeOutput::Frozen
             }
@@ -1561,12 +1563,13 @@ impl StateMachine for RangeSm {
                 RangeOutput::Fenced
             }
             Command::PutIntents { intents, .. }
-                if intents.iter().any(|i| match &i.op {
-                    crate::intents::IntentOp::Put { value_type, value } => {
-                        self.frozen_put(&i.key, *value_type, value)
-                    }
-                    _ => false,
-                }) =>
+                if !self.archive.is_empty()
+                    && intents.iter().any(|i| match &i.op {
+                        crate::intents::IntentOp::Put { value_type, value } => {
+                            self.frozen_put(&i.key, *value_type, value)
+                        }
+                        _ => false,
+                    }) =>
             {
                 RangeOutput::Frozen
             }
