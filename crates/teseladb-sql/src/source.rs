@@ -16,6 +16,7 @@
 //! The filter on the bytes only rules out documents SQL would rule out too: the table answers `Inexact` for it and
 //! the plan applies the filter again with SQL's comparison.
 
+pub mod bounds;
 mod decode;
 
 use std::rc::Rc;

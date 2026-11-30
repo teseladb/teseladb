@@ -1269,6 +1269,70 @@ impl RangeView {
         }
         Some(counts.docs.get(&coll).copied().unwrap_or(0))
     }
+
+    /// Whether a window of the cold tier is released in the range: a read after its release hides
+    /// its local documents, which the blocks and the counts still hold (025 FR-065).
+    fn releases(&self) -> bool {
+        self.archive.as_deref().is_some_and(|a| a.frozen().iter().any(|f| !f.released.is_empty()))
+    }
+
+    /// The bounds, type by type, of the values of top-level field `field` in the documents of
+    /// `[start, end)` as they stood at `at`, a SQL statement's mark (025, the original's
+    /// `AggregateStatistics` for `min` and `max`), from the bounds the column blocks keep
+    /// ([`teseladb_keys::columns::Bounds`]), without reading a cell. Every document of the span at
+    /// `at` has to be in a column block the scan takes whole at `at`: a block of documents of one
+    /// version each, every version at or below `at`, inside the span, with no range tombstone and
+    /// no other source (a memtable, another file) that may hold one of its keys, so its documents
+    /// are those a read at `at` finds; and the block keeps the field's bounds. `None` otherwise (a
+    /// document outside such blocks, an intent, a block written without bounds, a block that
+    /// could not be read) and for any reason [`RangeView::scan_at_pausing`] goes to the core, or a
+    /// window of the cold tier released in the range: the caller reads the span. A block missing
+    /// from the cache goes to `supply`, which reads it, gives it to the LSM and says whether it
+    /// could.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bounds_at(
+        &self,
+        cache: &mut ViewCache,
+        (start, end): (&[u8], &[u8]),
+        field: &str,
+        at: Hlc,
+        now: impl FnOnce() -> Nanos,
+        mut supply: impl FnMut(&BlockNeed) -> bool,
+    ) -> Option<teseladb_keys::columns::Bounds> {
+        let servable = self.start.as_slice() <= start
+            && start <= end
+            && (self.end.is_empty() || end <= self.end.as_slice());
+        if !servable || at > self.closed || at < self.gc_floor || self.releases() {
+            return None;
+        }
+        if self.lacks_resolution() || self.gone(now) {
+            return None;
+        }
+        let view = self.lsm.view_cached(cache);
+        let want: Arc<[String]> = Arc::from(vec![field.to_owned()]);
+        let mut scan = view.scan(start, end, at).with_columns(want);
+        let mut out = teseladb_keys::columns::Bounds::default();
+        loop {
+            match scan.next_columns(&self.lsm, None) {
+                SharedColumnStep::Columns(c) => out.merge(&c.view().bounds(field)?),
+                SharedColumnStep::Step(SharedStep::Item(i)) => {
+                    // A version that only serves the history is no document; any other is a
+                    // document, or an intent, outside the blocks taken whole.
+                    let history = i.kind != Kind::Intent
+                        && split_value(&i.value).is_some_and(|(t, _)| t == crate::HISTORY_VALUE);
+                    if !history {
+                        return None;
+                    }
+                }
+                SharedColumnStep::Step(SharedStep::Done) => break,
+                SharedColumnStep::Step(SharedStep::Need(need)) if supply(&need) => {}
+                SharedColumnStep::Step(SharedStep::Need(_) | SharedStep::Failed(_)) => return None,
+            }
+        }
+        // A resolution begun while the blocks were read may write a version at a commit's mark
+        // at or below `at` (FR-031).
+        (!self.lacks_resolution()).then_some(out)
+    }
 }
 
 /// The keys of `docs` inside `span`, an empty end being past every key; an empty answer is `docs`'s start twice, so

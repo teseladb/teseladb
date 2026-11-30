@@ -179,8 +179,9 @@ pub const FREEZE_AT_BOUNDARY_ENV: &str = "TESELADB_FREEZE_AT_BOUNDARY";
 pub const MEMTABLE_ENV: &str = "TESELADB_MEMTABLE_MIB";
 
 /// The environment variable that turns column pieces of 025 FR-058 on for a measurement run
-/// (025 FR-059): their names, `nested`, `dictionary` and `wide`, separated by commas. Not an
-/// option of the node: in a cluster the node turns them on by its version (FR-056).
+/// (025 FR-059): their names, `nested`, `dictionary` and `wide`, and `bounds` for the bounds of
+/// each field (`min` and `max` from the blocks), separated by commas. Not an option of the node:
+/// in a cluster the node turns them on by its version (FR-056).
 pub const COLUMN_PIECES_ENV: &str = "TESELADB_COLUMN_PIECES";
 
 /// The environment variable that turns [`LsmConfig::track_values`] off, with the value `off`,
@@ -241,6 +242,7 @@ impl LsmConfig {
                 "nested" => pieces.nested = true,
                 "dictionary" => pieces.dictionary = true,
                 "wide" => pieces.wide = true,
+                "bounds" => pieces.bounds = true,
                 _ => return self,
             }
         }
@@ -297,6 +299,7 @@ mod tests {
         assert_eq!(from(None), Pieces::NONE);
         assert_eq!(from(Some("nested")), Pieces { nested: true, ..Pieces::NONE });
         assert_eq!(from(Some(" wide , dictionary ")), Pieces { nested: false, ..Pieces::ALL });
+        assert_eq!(from(Some("bounds")), Pieces { bounds: true, ..Pieces::NONE });
         assert_eq!(from(Some("nested,other")), Pieces::NONE, "a name of no piece");
         assert_eq!(from(Some("")), Pieces::NONE);
     }

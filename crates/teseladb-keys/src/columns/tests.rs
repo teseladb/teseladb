@@ -417,3 +417,89 @@ fn blocks_that_use_no_piece_are_written_as_before_the_pieces() {
     assert_eq!(path_key(&["a"]), "a");
     assert_eq!(path_key(&["a", "b"]), "a\0b");
 }
+
+fn bounds_piece() -> Pieces {
+    Pieces { bounds: true, ..Pieces::NONE }
+}
+
+/// The oracle: the bounds of the values of `name` read cell by cell.
+fn bounds_of_cells(view: &ColumnsView<'_>, name: &str) -> Bounds {
+    let mut b = Bounds::default();
+    for v in view.cells(name).unwrap().flatten() {
+        b.add(&v);
+    }
+    b
+}
+
+#[test]
+fn a_block_keeps_the_bounds_of_each_field_by_type_when_told_to() {
+    let docs: Vec<Document> = (0..20)
+        .map(|i| {
+            let mut d = Document::new().with("n", i - 7);
+            d.push(
+                "x",
+                match i % 5 {
+                    0 => Value::Int64(i64::from(i) * 1_000),
+                    1 => Value::Double(f64::from(i) / -3.0),
+                    2 => Value::DateTime(1_700_000_000_000 + i64::from(i)),
+                    3 => Value::String(format!("s{i:02}")),
+                    _ => Value::Null,
+                },
+            );
+            if i % 4 == 0 {
+                d.push("b", i % 8 == 0);
+            }
+            if i == 3 {
+                d.push("o", Value::ObjectId([3; 12]));
+                d.push("f", f64::NAN);
+            }
+            d
+        })
+        .collect();
+    let payload = built_with(bounds_piece(), &docs).unwrap();
+    let view = ColumnsView::parse(&payload).unwrap();
+    assert!(view.pieces().bounds);
+    for name in ["n", "x", "b", "o", "f"] {
+        assert_eq!(view.bounds(name), Some(bounds_of_cells(&view, name)), "{name}");
+    }
+    let n = view.bounds("n").unwrap();
+    assert_eq!(n.ints, Some((-7, 12)));
+    assert!(n.doubles.is_none() && !n.others && !n.nan);
+    let x = view.bounds("x").unwrap();
+    assert_eq!(x.ints, Some((0, 15_000)));
+    assert_eq!(x.doubles, Some((-16.0 / 3.0, -1.0 / 3.0)));
+    assert_eq!(x.dates, Some((1_700_000_000_002, 1_700_000_000_017)));
+    assert_eq!(x.strings, Some(("s03".to_owned(), "s18".to_owned())));
+    assert_eq!(view.bounds("b").unwrap().booleans, Some((false, true)));
+    assert!(view.bounds("o").unwrap().others);
+    assert!(view.bounds("f").unwrap().nan);
+    // A field the block knows is missing everywhere has no value; one without a column, none.
+    assert_eq!(view.bounds("absent"), Some(Bounds::default()));
+    // Without the piece: no bounds, and the bytes of before.
+    let plain = built(&docs).unwrap();
+    assert_eq!(ColumnsView::parse(&plain).unwrap().bounds("n"), None);
+    assert!(!view_pieces(&plain).bounds);
+    assert_eq!(Pieces::from_bits(bounds_piece().bits()), Some(bounds_piece()));
+    assert!(!Pieces::ALL.bounds, "not one of FR-058's pieces");
+}
+
+#[test]
+fn a_field_without_a_column_has_no_bounds_and_bad_bounds_refuse_the_block() {
+    let docs = [
+        Document::new().with("a", 1).with("o", Document::new().with("t", 1)),
+        Document::new().with("a", 2).with("o", 3),
+    ];
+    let payload = built_with(bounds_piece(), &docs).unwrap();
+    let view = ColumnsView::parse(&payload).unwrap();
+    assert_eq!(view.bounds("o"), None, "a document: no column");
+    assert_eq!(view.bounds("a").unwrap().ints, Some((1, 2)));
+    // The ints' least value written after their greatest: refused.
+    let mut bad = payload.clone();
+    // The block ends `1 · kinds · min · max` for `a`, then `0` for `o`.
+    let at = bad.len() - 1 - 16 - 1;
+    assert_eq!(bad[at], 1, "the kinds of `a`: ints");
+    bad[at + 1..at + 9].copy_from_slice(&5i64.to_le_bytes());
+    assert!(ColumnsView::parse(&bad).is_err());
+    // Cut short: refused.
+    assert!(ColumnsView::parse(&payload[..payload.len() - 1]).is_err());
+}

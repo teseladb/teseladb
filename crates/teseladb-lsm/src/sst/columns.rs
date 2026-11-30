@@ -269,8 +269,12 @@ mod tests {
         let mut zero = with.clone();
         *zero.last_mut().unwrap() = 0;
         assert!(decode_directory(&zero, 1, (0, 100)).is_err(), "a byte of no piece");
-        *zero.last_mut().unwrap() = 0x10;
+        *zero.last_mut().unwrap() = 0x20;
         assert!(decode_directory(&zero, 1, (0, 100)).is_err(), "a bit of no piece");
+        // The bounds of the fields (025, `min` and `max` from the blocks) are a piece.
+        let bounds = Pieces { bounds: true, ..Pieces::NONE };
+        let with = encode_directory(&[Some((100, ts))], bounds);
+        assert_eq!(decode_directory(&with, 1, (0, 100)).unwrap().1, bounds);
     }
 
     #[test]
