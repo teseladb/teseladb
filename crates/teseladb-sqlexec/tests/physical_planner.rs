@@ -286,6 +286,26 @@ fn aggregate_filters_and_joins_without_equality_of_every_kind_keep_their_rows() 
     // No pair meets the condition: the full join keeps every row of both sides alone.
     let full = "SELECT count(*) FROM users AS u FULL JOIN segments AS g ON u.score < g.lo - 2000";
     assert_eq!(catalogue.rows(full), vec![(users + segments).to_string()]);
+    // Some pairs meet it: each user with its matches or alone, then each segment no user falls in, alone.
+    let low = "SELECT count(*), count(u._id), count(g.name) FROM users AS u FULL JOIN segments AS g ON u.score >= g.lo AND u.score < g.hi AND g.lo < 3000";
+    let (all_users, all_segments) = (tables::users(), tables::segments());
+    let meets =
+        |u: &tables::User, g: &tables::Segment| u.score >= g.lo && u.score < g.hi && g.lo < 3000.0;
+    let pairs: usize =
+        all_users.iter().map(|u| all_segments.iter().filter(|g| meets(u, g)).count()).sum();
+    let lonely_users =
+        all_users.iter().filter(|u| !all_segments.iter().any(|g| meets(u, g))).count();
+    let lonely_segments =
+        all_segments.iter().filter(|g| !all_users.iter().any(|u| meets(u, g))).count();
+    assert_eq!(
+        catalogue.rows(low),
+        vec![format!(
+            "{}|{}|{}",
+            pairs + lonely_users + lonely_segments,
+            pairs + lonely_users,
+            pairs + lonely_segments
+        )]
+    );
     let semi = "SELECT count(*) FROM segments AS g WHERE EXISTS (SELECT 1 FROM users AS u WHERE u.score > g.hi)";
     let kept = tables::segments()
         .iter()

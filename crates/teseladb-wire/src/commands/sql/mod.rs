@@ -833,7 +833,20 @@ pub fn command_error(error: &SqlError) -> CommandError {
         SqlError::Plan(m) if m.contains("not found") && m.starts_with("table") => {
             NAMESPACE_NOT_FOUND
         }
+        SqlError::Plan(m) if is_type_mismatch(m) => TYPE_MISMATCH,
         _ => BAD_VALUE,
     };
     CommandError::new(code, text)
+}
+
+/// Whether a planning error says that the types of an expression do not fit together (contract: `TypeMismatch`):
+/// the analyzer's coercion finds no common type for an operator, or no signature of a function for its arguments.
+fn is_type_mismatch(message: &str) -> bool {
+    const TYPE_ERRORS: [&str; 4] = [
+        "Cannot infer common",
+        "Cannot coerce",
+        "Failed to coerce arguments",
+        "No function matches the given name and argument types",
+    ];
+    TYPE_ERRORS.iter().any(|prefix| message.contains(prefix))
 }

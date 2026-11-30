@@ -13,10 +13,12 @@ pub mod expand;
 pub mod filter;
 pub mod fragment;
 pub mod fragment_expr;
+pub mod fragment_mark;
 pub mod fragment_plan;
 pub mod join;
 pub mod leaf;
 pub mod limit;
+pub mod memory;
 pub mod operator;
 /// The physical expressions: what gives a value for each row of a batch, and the aggregates and window functions over them.
 pub mod physical_expr;

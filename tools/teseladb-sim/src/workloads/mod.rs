@@ -23,6 +23,7 @@ pub mod reshard;
 pub mod search;
 pub mod special_collections;
 pub mod splits;
+pub mod sql;
 pub mod storage;
 pub mod tenants;
 pub mod txn;

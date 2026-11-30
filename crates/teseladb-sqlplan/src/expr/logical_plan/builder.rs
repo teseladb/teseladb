@@ -10,7 +10,6 @@ use std::collections::{HashMap, HashSet};
 use std::iter::once;
 use std::rc::Rc;
 
-use crate::expr::dml::CopyTo;
 use crate::expr::expr::{Alias, PlannedReplaceSelectItem, Sort as SortExpr};
 use crate::expr::expr_rewriter::{
     ColumnNormalizer, coerce_plan_expr_for_schema, normalize_col,
@@ -30,17 +29,15 @@ use crate::expr::utils::{
     group_window_expr_by_sort_keys, passthrough_field_index, split_conjunction_owned,
 };
 use crate::expr::{
-    BinaryExpr, DmlStatement, ExplainOption, Expr, ExprSchemable, Operator, RecursiveQuery,
-    Statement, TableProviderFilterPushDown, TableScan, TableSource, WriteOp, and, binary_expr, lit,
+    BinaryExpr, ExplainOption, Expr, ExprSchemable, Operator, RecursiveQuery, Statement,
+    TableProviderFilterPushDown, TableScan, TableSource, and, binary_expr, lit,
 };
 
-use super::dml::InsertOp;
 use crate::common::display::ToStringifiedPlan;
 use crate::common::error::{
     _exec_err as exec_err, _internal_error as internal_error, _plan_err as plan_err,
     _plan_error as plan_error,
 };
-use crate::common::file_options::file_type::FileType;
 use crate::common::metadata::FieldMetadata;
 use crate::common::{
     Column, Constraints, DFSchema, DFSchemaRef, FunctionalDependencies, NullEquality, Result,
@@ -532,67 +529,6 @@ impl LogicalPlanBuilder {
         let table_scan =
             TableScanBuilder::new(table_name, table_source).with_projection(projection).build()?;
         Self::table_scan(table_scan)
-    }
-
-    /// Create a [CopyTo] for copying the contents of this builder to the specified file(s)
-    pub fn copy_to(
-        input: LogicalPlan,
-        output_url: String,
-        file_type: Rc<dyn FileType>,
-        options: HashMap<String, String>,
-        partition_by: Vec<String>,
-    ) -> Result<Self> {
-        Ok(Self::new(LogicalPlan::Copy(CopyTo::new(
-            Rc::new(input),
-            output_url,
-            partition_by,
-            file_type,
-            options,
-        ))))
-    }
-
-    /// Create a [`DmlStatement`] for inserting the contents of this builder into the named table.
-    ///
-    /// Note,  use a [`DefaultTableSource`] to insert into a [`TableProvider`]
-    ///
-    /// # Example:
-    /// ```
-    /// # use teseladb_sqlplan::expr::{lit, LogicalPlanBuilder,
-    /// #  logical_plan::builder::LogicalTableSource,
-    /// # };
-    /// # use std::rc::Rc;
-    /// # use teseladb_columns::datatypes::{Schema, DataType, Field};
-    /// # use teseladb_sqlplan::expr::dml::InsertOp;
-    /// #
-    /// # fn test() -> teseladb_sqlplan::common::Result<()> {
-    /// # let employee_schema = Rc::new(Schema::new(vec![
-    /// #     Field::new("id", DataType::Int32, false),
-    /// # ])) as _;
-    /// # let table_source = Rc::new(LogicalTableSource::new(employee_schema));
-    /// // VALUES (1), (2)
-    /// let input = LogicalPlanBuilder::values(vec![vec![lit(1)], vec![lit(2)]])?.build()?;
-    /// // INSERT INTO MyTable VALUES (1), (2)
-    /// let insert_plan = LogicalPlanBuilder::insert_into(
-    ///     input,
-    ///     "MyTable",
-    ///     table_source,
-    ///     InsertOp::Append,
-    /// )?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub fn insert_into(
-        input: LogicalPlan,
-        table_name: impl Into<TableReference>,
-        target: Rc<dyn TableSource>,
-        insert_op: InsertOp,
-    ) -> Result<Self> {
-        Ok(Self::new(LogicalPlan::Dml(DmlStatement::new(
-            table_name.into(),
-            target,
-            WriteOp::Insert(insert_op),
-            Rc::new(input),
-        ))))
     }
 
     /// Convert a table provider into a builder with a TableScan

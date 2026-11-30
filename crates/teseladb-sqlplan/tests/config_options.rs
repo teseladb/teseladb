@@ -23,7 +23,8 @@ fn every_session_option_takes_back_the_text_it_is_shown_with() {
             set += 1;
         }
     }
-    assert!(set > 50, "only {set} options were set");
+    // The node keeps only the options something reads (D-204): 18 of them have a default value.
+    assert_eq!(set, 18, "options set");
     assert_eq!(values(&options.entries()), values(&defaults.entries()));
 }
 

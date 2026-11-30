@@ -354,9 +354,6 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
             | LogicalPlan::Statement(_)
             | LogicalPlan::Explain(_)
             | LogicalPlan::Analyze(_)
-            | LogicalPlan::Dml(_)
-            | LogicalPlan::Ddl(_)
-            | LogicalPlan::Copy(_)
             | LogicalPlan::Show(_) => {
                 if holds_outer_reference(&plan) {
                     Ok(self.stop_pull_up(plan))

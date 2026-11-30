@@ -134,9 +134,26 @@ fn a_spilled_partition_that_does_not_fit_when_merged_is_split_again_with_a_new_s
 }
 
 #[test]
+fn a_spilling_aggregation_gives_the_same_batches_in_the_same_order_under_any_budget() {
+    // What spills is decided by an estimate made of the groups, not of what the accumulators' vectors reserved for
+    // the slices the budget cut, and the merge back is weighed at the same rows: the same groups come out in the
+    // same order whatever the budget.
+    let env = env().with_operator_memory_limit(64 << 10);
+    assert_contract_in("final over partial, spilled and split again", &env, || {
+        grouped(AggregateMode::Final, "n", grouped(AggregateMode::Partial, "n", source(30_000)))
+    });
+    assert_contract_in("single, spilled and split again", &env, || {
+        grouped(AggregateMode::Single, "n", source(30_000))
+    });
+    assert_contract_in("partial, given early", &env, || {
+        grouped(AggregateMode::Partial, "n", source(30_000))
+    });
+}
+
+#[test]
 fn a_final_aggregation_split_again_gives_the_same_groups_under_any_budget() {
-    // Where the memory is weighed does not depend on the budget, but what the accumulators hold does (their
-    // vectors grow by the slices they are given), so the groups may come out in another order: the same groups.
+    // Every group once with its sum and count, whatever the budget (their order is checked by
+    // `a_spilling_aggregation_gives_the_same_batches_in_the_same_order_under_any_budget`).
     let env = env().with_operator_memory_limit(64 << 10);
     let make =
         || grouped(AggregateMode::Final, "n", grouped(AggregateMode::Partial, "n", source(30_000)));

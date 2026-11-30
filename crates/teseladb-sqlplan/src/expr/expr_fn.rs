@@ -7,8 +7,8 @@
 use crate::common::error::_plan_err as plan_err;
 use crate::common::{Column, Result, ScalarValue, Spans, TableReference};
 use crate::expr::expr::{
-    AggregateFunction, BinaryExpr, Cast, Exists, GroupingSet, InList, InSubquery, Lambda,
-    LambdaVariable, NullTreatment, Placeholder, TryCast, Unnest, WildcardOptions, WindowFunction,
+    AggregateFunction, BinaryExpr, Cast, Exists, GroupingSet, InList, InSubquery, NullTreatment,
+    Placeholder, TryCast, Unnest, WildcardOptions, WindowFunction,
 };
 use crate::expr::function::{
     AccumulatorArgs, AccumulatorFactoryFunction, PartitionEvaluatorFactory, StateFieldsArgs,
@@ -619,22 +619,6 @@ pub fn interval_datetime_lit(value: &str) -> Expr {
 pub fn interval_month_day_nano_lit(value: &str) -> Expr {
     let interval = parse_interval_month_day_nano(value).ok();
     Expr::Literal(ScalarValue::IntervalMonthDayNano(interval), None)
-}
-
-/// Create a lambda expression
-pub fn lambda(params: impl IntoIterator<Item = impl Into<String>>, body: Expr) -> Expr {
-    Expr::Lambda(Lambda::new(params.into_iter().map(Into::into).collect(), body))
-}
-
-/// Create an unresolved lambda variable expression
-///
-/// The expression tree or [`LogicalPlan`] which
-/// owns this variable must be resolved before usage with either
-/// [`Expr::resolve_lambda_variables`] or [`LogicalPlan::resolve_lambda_variables`].
-///
-/// [LogicalPlan::resolve_lambda_variables]: crate::expr::LogicalPlan::resolve_lambda_variables
-pub fn lambda_var(name: impl Into<String>) -> Expr {
-    Expr::LambdaVariable(LambdaVariable::new(name.into(), None))
 }
 
 /// Extensions for configuring [`Expr::AggregateFunction`] or [`Expr::WindowFunction`]
