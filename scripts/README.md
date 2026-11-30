@@ -24,7 +24,7 @@ Sale con 0 si pasan todas las fases elegidas, 1 si falla alguna y 2 si la llamad
 | Paso | Fases | Qué lanza |
 |------|-------|-----------|
 | 0 | `build` | compila en release el simulador, el banco y el servidor |
-| 1 | `fuzz` | 24 h por objetivo (`TESELADB_FUZZ_SECS=86400`), en paralelo, un objetivo por núcleo: los federados, la configuración y OCSP de 013, `forward_fuzz`, 016 T009 y los cuatro de 019 T034. Con `FINAL_FUZZ_ALL=1` también los que ya pasaron sus 24 h (006, 007 y los primeros de 013) |
+| 1 | `fuzz` | 24 h por objetivo (`TESELADB_FUZZ_SECS=86400`), en paralelo, un objetivo por núcleo: los federados, la configuración y OCSP de 013, `forward_fuzz`, 016 T009, los cuatro de 019 T034 y los once de 025 T211 (`scripts/fuzz-sql-24h.sh --list`). Con `FINAL_FUZZ_ALL=1` también los que ya pasaron sus 24 h (006, 007 y los primeros de 013) |
 | 2 | `mutants` | `scripts/sim-mutants.sh` completo |
 | 3 | `sim-<carga>-<plan>`, `tlc` | 1 000 semillas de cada carga con los planes `none`, `light`, `default` y `heavy`; 5 000 con `default` en `search`, `vector` (011 T042) y `special-collections` (015 T018); después `scripts/tlc.sh --all` con su test |
 | 4 | `coverage-<crate>`, `coverage-clean`, `ci` | `scripts/coverage.sh` crate a crate con el umbral del 95 %, borrando los perfiles tras cada uno; después `scripts/ci.sh` sin las pasadas largas que ya han corrido (`TESELADB_CI_LONG=0`) |
@@ -58,3 +58,25 @@ una comprobación corta (5 s de fuzzing, 2 semillas, 300 registros y 2 s de banc
 Nada de lo que lanza sube cambios, crea etiquetas, abre PR ni despliega: las imágenes de Docker son locales y los nodos
 escuchan en la máquina. `scripts/tests/final_phase_test.sh` lo comprueba junto con el orden, los parámetros y la
 reanudación.
+
+## Imagen local del nodo: `release/local-image.sh`
+
+Construye desde esta copia una imagen del nodo para las pruebas de extremo a extremo de la plataforma, que necesitan
+un nodo con SQL antes de que una release lo tenga (025 T205 y T209). Sigue el camino de la release sin sus pasos de
+publicación: el binario lo compila y lo comprueba `scripts/test-linux.sh --needed` (perfil de release, glibc, en la
+imagen de pruebas de Linux y en el volumen caliente), y la imagen es `docker/release.Dockerfile` sobre la base de esa
+misma imagen de pruebas, para que el binario corra con la glibc con la que se enlazó. No sube nada: la imagen se queda
+en el Docker de la máquina.
+
+```sh
+TESELADB_LINUX_VOLUME=teseladb-linux-target-558572327 scripts/release/local-image.sh   # teseladb/teseladb:sql-local
+TESELADB_LINUX_VOLUME=… scripts/release/local-image.sh teseladb/teseladb:otra           # con otra etiqueta
+```
+
+Sin `TESELADB_LINUX_VOLUME` no compila, para no repetir la compilación en un volumen frío. El binario dice la versión
+de `TESELADB_RELEASE_VERSION`, por omisión `0.3.0-dev.0`, la primera con SQL para la plataforma (025 FR-096).
+`TESELADB_LINUX_TARGET_DIR` y `TESELADB_LINUX_IMAGE` llegan a `test-linux.sh` como siempre y `LOCAL_IMAGE_BASE` cambia
+la base. Se para antes de compilar si quedan menos de 40 GiB libres en el disco (`LOCAL_IMAGE_MIN_FREE_GIB`) o si el
+disco de Docker está al 75 % o más (`LOCAL_IMAGE_MAX_DOCKER_USE`), y vuelve a mirar ese disco después de compilar.
+Al final comprueba que la imagen dice la versión pedida. `scripts/tests/local_image_test.sh` lo prueba con dobles de
+`docker` y de `test-linux.sh`.

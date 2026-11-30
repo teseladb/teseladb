@@ -200,6 +200,22 @@ pub fn statement_env(now_micros: i64, seed: u64, params: &SqlParams) -> Statemen
         .with_operator_memory_limit(limit)
 }
 
+/// The environment of a leaf fragment or of a partition of a keyed stage that this node runs for a statement (FR-034,
+/// FR-038): the statement's functions and the batch rows its coordinator planned with, `memory` (its account in this
+/// shard's share of the SQL) and this node's `sqlStatementMemoryLimitBytes` for each operator, past which it spills.
+#[must_use]
+pub fn fragment_env(
+    functions: teseladb_sqlexec::operator::FunctionEnv,
+    rows: usize,
+    params: &SqlParams,
+    memory: MemoryAccount,
+) -> StatementEnv {
+    let limit = usize::try_from(params.statement_memory_bytes).unwrap_or(usize::MAX);
+    StatementEnv::with_functions(functions, memory)
+        .with_batch_rows(rows)
+        .with_operator_memory_limit(limit)
+}
+
 thread_local! {
     /// Whether this shard gave the plan's rules the execution's physical expressions.
     static PREPARED: Cell<bool> = const { Cell::new(false) };
@@ -505,4 +521,25 @@ pub fn drive_here_in(
     drive_with(root, env, (control, options), spill, disk).get().unwrap_or_else(|e| {
         Err(SqlError::Internal(format!("the statement's coroutine failed: {e}")))
     })
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fragment_s_environment_takes_its_node_s_operator_limit_and_account() {
+        let params = SqlParams { statement_memory_bytes: 4_096, ..SqlParams::default() };
+        let functions = teseladb_sqlexec::operator::FunctionEnv::new(
+            DateTime::from_timestamp_nanos(0),
+            7,
+            None,
+        );
+        let env = fragment_env(functions, 512, &params, MemoryAccount::new(1 << 20));
+        assert_eq!(env.operator_memory_limit, 4_096, "the node's sqlStatementMemoryLimitBytes");
+        assert_eq!(env.batch_rows, 512, "the coordinator's rows");
+        assert_eq!(env.memory.limit(), 1 << 20, "the account it was given");
+        assert_eq!(env.seed(), 7);
+    }
 }

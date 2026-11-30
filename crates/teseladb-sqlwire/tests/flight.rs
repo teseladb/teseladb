@@ -12,7 +12,7 @@ use teseladb_sqlwire::flight::messages::{
 };
 use teseladb_sqlwire::flight::service::{
     ACTION_CLOSE_PREPARED, ACTION_CREATE_PREPARED, Answer, Batches, FlightEngine, FlightService,
-    InfoValue, TableEntry, like,
+    InfoValue, MAX_PATTERN, MAX_PREPARED, MAX_PREPARED_BYTES, TableEntry, like,
 };
 
 fn rows_schema() -> SchemaRef {
@@ -388,4 +388,54 @@ fn patterns_match_as_like_does() {
     assert!(!like("a%b%c", "aXXcYb"));
     assert!(like("año", "año"));
     assert!(!like("_", ""));
+}
+
+fn create(service: &mut FlightService, engine: &mut Engine, query: String) -> Result<(), Status> {
+    let create = Action {
+        kind: ACTION_CREATE_PREPARED.into(),
+        body: Command::CreatePreparedStatementRequest { query }.to_any(),
+    };
+    service.call("DoAction", &[create.encode()], engine).map(drop)
+}
+
+#[test]
+fn a_connection_that_never_closes_its_prepared_statements_is_refused_more_past_the_limit() {
+    let (mut service, mut engine) = (FlightService::default(), Engine::default());
+    for i in 0..MAX_PREPARED {
+        create(&mut service, &mut engine, format!("SELECT {i}")).expect("under the limit");
+    }
+    let refused = create(&mut service, &mut engine, "SELECT 1".into()).expect_err("past it");
+    assert_eq!(refused.code, Code::ResourceExhausted);
+}
+
+#[test]
+fn prepared_statements_hold_a_bounded_amount_of_text() {
+    let (mut service, mut engine) = (FlightService::default(), Engine::default());
+    let big = format!("SELECT {}", "1".repeat(4 << 20));
+    let fits = MAX_PREPARED_BYTES / big.len();
+    for _ in 0..fits {
+        create(&mut service, &mut engine, big.clone()).expect("under the bytes");
+    }
+    let refused = create(&mut service, &mut engine, big).expect_err("past them");
+    assert_eq!(refused.code, Code::ResourceExhausted);
+}
+
+#[test]
+fn a_catalog_pattern_past_its_limit_is_refused_before_matching_any_name() {
+    let (mut service, mut engine) = (FlightService::default(), Engine::default());
+    let long = Some("%".repeat(MAX_PATTERN + 1));
+    let schemas = Command::GetDbSchemas { catalog: None, pattern: long.clone() };
+    let refused = info_of(&mut service, &mut engine, &schemas).expect_err("refused");
+    assert_eq!(refused.code, Code::InvalidArgument);
+    let tables = Command::GetTables {
+        catalog: None,
+        schema_pattern: None,
+        table_pattern: long,
+        table_types: vec![],
+        include_schema: false,
+    };
+    let refused = info_of(&mut service, &mut engine, &tables).expect_err("refused");
+    assert_eq!(refused.code, Code::InvalidArgument);
+    let fits = Command::GetDbSchemas { catalog: None, pattern: Some("%".repeat(MAX_PATTERN)) };
+    assert!(info_of(&mut service, &mut engine, &fits).is_ok());
 }

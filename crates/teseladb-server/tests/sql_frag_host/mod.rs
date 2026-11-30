@@ -30,7 +30,8 @@ use teseladb_sqlexec::source::BatchSource;
 use teseladb_sqlplan::common::{Result, SqlError};
 use teseladb_types::{Bytes, NodeId};
 
-pub const STATEMENT: u128 = 0x5157_0000_0000_0000_0000_0000_0000_0025;
+/// A statement of [`COORDINATOR`]: its node in the high 64 bits, as coordinators number them.
+pub const STATEMENT: u128 = (1 << 64) | 0x5157_0025;
 pub const COORDINATOR: NodeId = NodeId(1);
 pub const EXCHANGE: u32 = 1;
 pub const SCHEMA_VERSION: i64 = 3;

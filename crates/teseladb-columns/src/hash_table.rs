@@ -21,7 +21,8 @@ use std::ops::Range;
 
 use teseladb_hash::Keyed;
 
-/// The seed of a thread that was given none: the tests and the tools, which need the same tables at every run.
+/// The seed of a thread that was given none: that of every thread of the node, whose plans, errors and results must
+/// be the same at every run (025 FR-007).
 const DEFAULT_SEED: u64 = 0x7e5e_1adb_c01a_55ed;
 
 thread_local! {
@@ -30,8 +31,11 @@ thread_local! {
 }
 
 /// Gives this thread the seed of its tables that no statement owns: those a builder of a dictionary keeps while
-/// it builds. The node gives each of its shards a random one when it starts, so that whoever sends the values
-/// cannot choose them to land together.
+/// it builds, and the standard maps and sets of the SQL crates ([`DefaultHashBuilder`]). The node never calls it:
+/// every thread keeps the same fixed seed, so a map whose order reaches a plan, an error or a result walks the same
+/// on every node, shard and run (025 FR-007). A test calls it to check that nothing depends on the seed; giving the
+/// shards different seeds would first need every walk of such a map that reaches output to be made independent of
+/// its order.
 pub fn set_thread_seed(seed: u64) {
     THREAD_SEED.set(seed);
 }

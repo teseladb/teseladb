@@ -101,6 +101,62 @@ fn a_statement_answers_a_cursor_that_get_more_follows_to_its_end() {
     assert_eq!(id_of(c), 0, "the cursor ends with its last row");
 }
 
+/// The bytes of a batch, as a find cuts it (`maxBsonObjectSize`).
+const BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+#[test]
+fn each_batch_of_a_statement_holds_at_most_sixteen_mib_whatever_its_batch_size() {
+    // Forty rows of 1 MiB: a batchSize of 1,000 would put them all in one reply of 40 MiB.
+    const ROWS: i32 = 40;
+    let mut m = Mem::new();
+    for id in 1..=ROWS {
+        let row = Document::new()
+            .with("_id", i64::from(id))
+            .with("s", Value::String("x".repeat(1 << 20)));
+        let insert =
+            Document::new().with("insert", "big").with("documents", vec![Value::Document(row)]);
+        let r = m.run("shop", insert);
+        assert_eq!(field(&r, "ok"), &Value::Double(1.0), "{r:?}");
+    }
+    let weight = |rows: &[&Document]| rows.iter().map(|d| d.encoded_len()).sum::<usize>();
+    let ids = |rows: &[&Document]| -> Vec<Value> {
+        rows.iter().map(|d| field(d, "_id").clone()).collect()
+    };
+    let r = m.run("shop", sql("SELECT _id, s FROM big ORDER BY _id").with("batchSize", 1000_i32));
+    assert_eq!(field(&r, "ok"), &Value::Double(1.0));
+    let c = cursor(&r);
+    let first = batch(c, "firstBatch");
+    assert!(
+        !first.is_empty() && weight(&first) <= BATCH_BYTES,
+        "first batch of {} bytes",
+        weight(&first)
+    );
+    assert!(
+        first.len() < usize::try_from(ROWS).unwrap_or(usize::MAX),
+        "the batch was cut by its bytes, not by its rows"
+    );
+    let mut seen = ids(&first);
+    let mut id = id_of(c);
+    while id != 0 {
+        let more = Document::new()
+            .with("getMore", id)
+            .with("collection", "$cmd.sql")
+            .with("batchSize", 1000_i32);
+        let r = m.run("shop", more);
+        let c = cursor(&r);
+        let next = batch(c, "nextBatch");
+        assert!(
+            !next.is_empty() && weight(&next) <= BATCH_BYTES,
+            "a batch of {} bytes",
+            weight(&next)
+        );
+        seen.extend(ids(&next));
+        id = id_of(c);
+    }
+    let all: Vec<Value> = (1..=ROWS).map(|n| Value::Int64(i64::from(n))).collect();
+    assert_eq!(seen, all, "every row comes, once and in order");
+}
+
 #[test]
 fn kill_cursors_closes_a_statement_s_cursor() {
     let mut m = with_orders();
@@ -329,4 +385,69 @@ fn the_errors_carry_the_codes_of_the_contract() {
     let r = m.run("admin", json(r#"{"setParameter":1,"sqlEnabled":false}"#));
     assert_eq!(field(&r, "ok"), &Value::Double(1.0), "{r:?}");
     assert_eq!(code(&mut m, sql("SELECT 1")), 59, "the command does not exist");
+}
+
+/// The `sql` command's own check, reached without the dispatcher's refusal of statements a
+/// transaction cannot run: `autocommit: false` answers 263 with the contract's message
+/// (`contracts/sql-command.md`), as the transaction's backend does.
+#[test]
+fn the_sql_command_refuses_autocommit_false_with_263_on_its_own() {
+    use teseladb_wire::commands::{Ctx, run};
+    let mut m = with_orders();
+    let shared = std::mem::take(&mut m.shared);
+    let cmd = sql("SELECT 1").with("autocommit", false);
+    let r = run(&mut Ctx { backend: &mut m, shared: &shared, db: "shop", cmd: &cmd });
+    m.shared = shared;
+    let e = r.expect("the sql command").expect_err("refused inside a transaction");
+    assert_eq!(e.code.code, 263, "{e:?}");
+    assert_eq!(e.errmsg, "Cannot run 'sql' in a multi-document transaction.");
+    assert!(m.sql_interrupts.is_empty(), "no statement ran");
+}
+
+/// Lane R8: through the dispatcher, a `find` read `linearizable` on a secondary answers `NotWritablePrimary` (10107)
+/// after its authorization; the `sql` command with the same arguments runs (its statement reads the leaders, FR-081).
+#[test]
+fn a_linearizable_find_on_a_secondary_is_refused_and_the_sql_command_reads_the_leaders() {
+    let mut m = with_orders();
+    let r = m.run(
+        "shop",
+        json(
+            r#"{"find":"orders","readConcern":{"level":"linearizable"},
+                "$readPreference":{"mode":"secondary"}}"#,
+        ),
+    );
+    assert_eq!(r.get("code"), Some(&Value::Int32(10107)), "{r:?}");
+    assert_eq!(r.get("codeName"), Some(&Value::from("NotWritablePrimary")), "{r:?}");
+    assert_eq!(
+        r.get("errmsg"),
+        Some(&Value::from("cannot satisfy linearizable read concern on non-primary node")),
+        "{r:?}"
+    );
+    ok(
+        &mut m,
+        r#"{"find":"orders","readConcern":{"level":"linearizable"},"$readPreference":{"mode":"primary"}}"#,
+    );
+    ok(
+        &mut m,
+        r#"{"sql":"SELECT count(*) AS n FROM orders","readConcern":{"level":"linearizable"},
+            "$readPreference":{"mode":"secondary"}}"#,
+    );
+}
+
+/// FR-023 (lane R8): the measurements of a time series, which the command reads before the statement runs, are read
+/// at a mark fixed then, which the statement's other tables are read at too: not at the latest of each read.
+#[test]
+fn the_measurements_of_a_time_series_are_read_at_the_statements_fixed_mark() {
+    let mut m = Mem::new();
+    ok(&mut m, r#"{"create":"ts","timeseries":{"timeField":"t"}}"#);
+    ok(
+        &mut m,
+        r#"{"insert":"ts","documents":[
+            {"t":{"$date":"2026-11-30T10:00:00Z"},"v":{"$numberLong":"1"}},
+            {"t":{"$date":"2026-11-30T10:00:01Z"},"v":{"$numberLong":"2"}}]}"#,
+    );
+    m.scanned_at = None;
+    let r = ok(&mut m, r#"{"sql":"SELECT count(*) AS n FROM ts"}"#);
+    assert_eq!(batch(cursor(&r), "firstBatch")[0].get("n"), Some(&Value::Int64(2)), "{r:?}");
+    assert!(matches!(m.scanned_at, Some(Some(_))), "read at the latest: {:?}", m.scanned_at);
 }

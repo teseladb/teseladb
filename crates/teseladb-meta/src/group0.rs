@@ -26,7 +26,13 @@ use crate::security::{Principal, Security, SecurityError};
 use crate::tenants::Tenants;
 
 /// Version of the snapshot format (20: when each range was last split or moved, 018 FR-017).
-pub const SNAPSHOT_VERSION: u8 = 25;
+pub const SNAPSHOT_VERSION: u8 = 27;
+/// The snapshot before the tombstones' times of 025 (30-11-2026, FR-068), still read and written
+/// while some node runs it: a dropped manifest's `dropped_at_ms` is not known (0).
+pub const SNAPSHOT_VERSION_WITHOUT_DROPPED_AT: u8 = 26;
+/// The snapshot before the cluster's archive keys of 025 (30-11-2026, FR-066), still read and
+/// written while some node runs it: the cluster has no archive key.
+pub const SNAPSHOT_VERSION_WITHOUT_ARCHIVE_KEYS: u8 = 25;
 /// The snapshot before the non-voting nodes of 025 (30-11-2026, FR-080), still read and written
 /// while some node runs it: every node votes. No node records it while one is non-voting.
 pub const SNAPSHOT_VERSION_WITHOUT_NODE_VOTING: u8 = 24;
@@ -264,6 +270,8 @@ pub struct Group0Sm {
     pub last_group: u64,
     /// Last applied index.
     pub applied: u64,
+    /// The cluster's archive keys, wrapped (025 FR-066).
+    pub archive_keys: crate::archive_keys::ArchiveKeys,
     /// The catalog (006 FR-027), shared with the operations that read it: a change copies it
     /// only while one of them still holds it.
     pub catalog: Arc<Catalog>,
@@ -415,11 +423,37 @@ impl Group0Sm {
             self.non_voting.remove(&node);
             return Ok(Group0Result::Ok);
         }
-        if !crate::node_versions::all_run(self, SNAPSHOT_VERSION) {
+        if !crate::node_versions::all_run(self, SNAPSHOT_VERSION_WITHOUT_ARCHIVE_KEYS) {
             return Err(Group0Error::NotEveryNodeRunsIt);
         }
         self.non_voting.insert(node);
         Ok(Group0Result::Ok)
+    }
+
+    /// `ArchiveKey` of a node of the cluster (025 FR-066): a new archive key or the node's
+    /// wrapping of one ([`crate::archive_keys::ArchiveKeys::apply`]); it waits until every node
+    /// reads the format that brought the keys. A key made at the same time as another's is
+    /// refused with [`Group0Error::SettingConflict`]: its node takes the other one.
+    fn archive_key(
+        &mut self,
+        key_id: u16,
+        node: NodeId,
+        wrapped: &[u8],
+        shared: Option<&[u8]>,
+    ) -> Result<Group0Result, Group0Error> {
+        if !self.nodes.get(&node).is_some_and(|n| n.state != NodeState::Removed) {
+            return Err(Group0Error::NoSuchNode);
+        }
+        if !crate::node_versions::all_run(self, SNAPSHOT_VERSION_WITHOUT_DROPPED_AT) {
+            return Err(Group0Error::NotEveryNodeRunsIt);
+        }
+        match self.archive_keys.apply(key_id, node, wrapped, shared) {
+            Ok(()) => Ok(Group0Result::Ok),
+            Err(crate::archive_keys::ArchiveKeyRefusal::Raced) => Err(Group0Error::SettingConflict),
+            Err(crate::archive_keys::ArchiveKeyRefusal::Malformed) => {
+                Err(Group0Error::InvalidOptions)
+            }
+        }
     }
 
     /// Whether `node` is a non-voting node (025 FR-080).
@@ -443,7 +477,8 @@ impl Group0Sm {
     /// non-voting nodes while one that is not removed exists (the downgrade refused, FR-056).
     fn lowers_below_node_voting(&self, key: &[u8], value: &[u8]) -> bool {
         key.starts_with(crate::node_versions::PREFIX)
-            && crate::node_versions::format_of(value).is_some_and(|f| f < SNAPSHOT_VERSION)
+            && crate::node_versions::format_of(value)
+                .is_some_and(|f| f < SNAPSHOT_VERSION_WITHOUT_ARCHIVE_KEYS)
             && !self.permanent_learners().is_empty()
     }
 
@@ -667,6 +702,9 @@ impl Group0Sm {
             Group0Command::SetNodeAddrs { node, addrs } => self.set_node_addrs(*node, addrs),
             Group0Command::SetNodeTags { node, tags } => self.set_node_tags(*node, tags),
             Group0Command::SetNodeVoting { node, voting } => self.set_node_voting(*node, *voting),
+            Group0Command::ArchiveKey { key_id, node, wrapped, shared } => {
+                self.archive_key(*key_id, *node, wrapped, shared.as_deref())
+            }
             // No node goes back to a format without the non-voting nodes while one exists.
             Group0Command::SetSetting { key, value }
                 if self.lowers_below_node_voting(key, value) =>
@@ -845,7 +883,13 @@ impl Group0Sm {
         if !self.catalog.collections.is_empty() || !self.indexes.indexes.is_empty() {
             return Err(Group0Error::NotEmpty);
         }
+        let keys = security.map(|s| s.archive_keys.clone()).unwrap_or_default();
+        if !keys.is_empty() && !self.archive_keys.is_empty() {
+            // The cluster made keys of its own: their ids would name other keys.
+            return Err(Group0Error::NotEmpty);
+        }
         let needs = match (catalog.has_archive(), security.is_some()) {
+            _ if !keys.is_empty() => Some(SNAPSHOT_VERSION),
             _ if !catalog.sql_schemas.is_empty() => Some(SNAPSHOT_VERSION_WITHOUT_NODE_VOTING),
             (true, _) => Some(SNAPSHOT_VERSION_WITHOUT_SQL_SCHEMAS),
             (false, true) => Some(SNAPSHOT_VERSION_WITHOUT_ARCHIVE),
@@ -857,6 +901,11 @@ impl Group0Sm {
         let mut catalog = catalog.clone();
         catalog.mark_archive_foreign();
         self.catalog = Arc::new(catalog);
+        // The original's keys in their shared form: every node of a cluster with the same PKI
+        // takes them and opens the original's encrypted objects (decision of 30-11-2026).
+        if !keys.is_empty() {
+            self.archive_keys = keys;
+        }
         self.indexes = indexes.clone();
         if let Some(s) = security {
             let mut tenants = s.tenants.clone();
@@ -974,6 +1023,12 @@ impl Group0Sm {
                 e.u64(n.0);
             }
         }
+        if version > SNAPSHOT_VERSION_WITHOUT_ARCHIVE_KEYS {
+            self.archive_keys.encode(&mut e);
+        }
+        if version > SNAPSHOT_VERSION_WITHOUT_DROPPED_AT {
+            self.catalog.encode_dropped_at(&mut e);
+        }
         e.finish()
     }
 
@@ -1076,6 +1131,12 @@ impl Group0Sm {
             for _ in 0..n {
                 sm.non_voting.insert(NodeId(d.u64()?));
             }
+        }
+        if version > SNAPSHOT_VERSION_WITHOUT_ARCHIVE_KEYS {
+            sm.archive_keys = crate::archive_keys::ArchiveKeys::decode(&mut d)?;
+        }
+        if version > SNAPSHOT_VERSION_WITHOUT_DROPPED_AT {
+            Arc::make_mut(&mut sm.catalog).decode_dropped_at(&mut d)?;
         }
         d.finish()?;
         Ok(sm)

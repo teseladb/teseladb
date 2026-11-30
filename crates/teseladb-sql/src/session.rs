@@ -11,7 +11,7 @@ use std::rc::Rc;
 use teseladb_bson::Value;
 use teseladb_columns::array::{RecordBatch, StringArray};
 use teseladb_columns::datatypes::{DataType, Field, Schema};
-use teseladb_sqlparse::ast::{DiscardObject, Reset, Statement};
+use teseladb_sqlparse::ast::{DiscardObject, Reset, Set, Statement, TransactionMode};
 use teseladb_sqlplan::common::{Result as PlanResult, SqlError};
 use teseladb_sqlplan::expr::{LogicalPlan, ShowKind, Statement as PlanStatement};
 use teseladb_sqlplan::sql::planner::SqlToRel;
@@ -83,6 +83,9 @@ impl Session {
         match statement.kind() {
             StatementKind::Transaction => Ok(Answer::Accepted(StatementKind::Transaction)),
             StatementKind::Cleanup => self.clean(statement.statement()),
+            StatementKind::Set if is_set_transaction(statement.statement()) => {
+                Ok(self.set_transaction(statement.statement()))
+            }
             StatementKind::Query
             | StatementKind::Explain
             | StatementKind::Show
@@ -91,6 +94,23 @@ impl Session {
                 self.answer(plan, params)
             }
         }
+    }
+
+    /// `SET [SESSION CHARACTERISTICS AS] TRANSACTION ...`: the node has one isolation, so the level is kept as the
+    /// session's variable `transaction_isolation` (shown by `SHOW TRANSACTION ISOLATION LEVEL`) without an effect,
+    /// as for any other variable the connectors set (contracts/bi-wire.md).
+    fn set_transaction(&mut self, statement: &Statement) -> Answer {
+        if let Statement::Set(Set::SetTransaction { modes, .. }) = statement {
+            for mode in modes {
+                if let TransactionMode::IsolationLevel(level) = mode {
+                    // Any name the protocol's tools give is a valid level: keeping it cannot fail.
+                    let _ = self
+                        .vars
+                        .set(TRANSACTION_ISOLATION, &level.to_string().to_ascii_lowercase());
+                }
+            }
+        }
+        Answer::Set
     }
 
     /// Prepares `sql` under `name`: analysed and planned once, run later by [`Session::execute`].
@@ -134,6 +154,9 @@ impl Session {
                 let analysed = prepared.analysed();
                 match analysed.kind() {
                     StatementKind::Cleanup => self.clean(analysed.statement()),
+                    StatementKind::Set if is_set_transaction(analysed.statement()) => {
+                        Ok(self.set_transaction(analysed.statement()))
+                    }
                     StatementKind::Set => {
                         // A SET plans without tables: planning it is reading its name and its value.
                         let plan = plan_of(analysed, &StatementCatalog::new(""))?;
@@ -204,17 +227,24 @@ impl Session {
         }
     }
 
-    /// The rows of `SHOW name`, or of `SHOW ALL` without a name.
+    /// The rows of `SHOW name`, or of `SHOW ALL` without a name. A variable asked by name is answered under that
+    /// name, as the original answers it, whichever of its aliases names it; `SHOW ALL` gives the names the session
+    /// keeps.
     fn show(&self, name: Option<&str>) -> PlanResult<RecordBatch> {
         let rows: Vec<(String, String)> = match name {
             None => {
                 self.vars.all().into_iter().map(|(n, v)| (n.to_owned(), v.to_owned())).collect()
             }
+            // `SHOW TRANSACTION ISOLATION LEVEL` (planned as `transaction.isolation.level`).
+            Some(name) if TRANSACTION_ISOLATION_NAMES.contains(&canonical_name(name).as_str()) => {
+                let level = self.vars.get(TRANSACTION_ISOLATION).unwrap_or(DEFAULT_ISOLATION);
+                vec![(TRANSACTION_ISOLATION.to_owned(), level.to_owned())]
+            }
             Some(name) => {
                 let value = self.vars.get(name).ok_or_else(|| {
                     SqlError::Plan(format!("unrecognized configuration parameter \"{name}\""))
                 })?;
-                vec![(canonical_name(name), value.to_owned())]
+                vec![(name.to_owned(), value.to_owned())]
             }
         };
         let schema = Rc::new(Schema::new(vec![
@@ -256,9 +286,26 @@ impl Session {
     }
 }
 
+/// The variable that keeps the isolation level a tool set.
+const TRANSACTION_ISOLATION: &str = "transaction_isolation";
+
+/// The names `SHOW` gives the isolation level under.
+const TRANSACTION_ISOLATION_NAMES: [&str; 2] =
+    [TRANSACTION_ISOLATION, "transaction.isolation.level"];
+
+/// The level a session shows until a tool sets one: the protocol's default.
+const DEFAULT_ISOLATION: &str = "read committed";
+
+/// Whether `statement` is `SET [SESSION CHARACTERISTICS AS] TRANSACTION ...`.
+fn is_set_transaction(statement: &Statement) -> bool {
+    matches!(statement, Statement::Set(Set::SetTransaction { .. }))
+}
+
 /// The plan of a statement over the tables of `catalog`.
 fn plan_of(statement: &Analysed, catalog: &StatementCatalog) -> PlanResult<LogicalPlan> {
-    SqlToRel::new(catalog).sql_statement_to_plan(statement.statement().clone())
+    let plan = SqlToRel::new(catalog).sql_statement_to_plan(statement.statement().clone())?;
+    // A cast to text of a document or a list, which the cast kernel cannot do, is written as JSON text.
+    crate::introspection::values::documents_as_text(plan)
 }
 
 /// What a session hangs from.

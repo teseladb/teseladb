@@ -34,6 +34,7 @@ use teseladb_parquet::format::file::metadata::{
 use teseladb_sqlexec::budget::Budget;
 use teseladb_sqlexec::error;
 use teseladb_sqlexec::operator::{Inputs, IoRequest, IoResult, Operator, StatementEnv, Step};
+use teseladb_sqlplan::common::utils::memory::RecordBatchMemoryTracker;
 
 use super::FileRead;
 use super::file::{KEY_COLUMN, value_at};
@@ -91,6 +92,29 @@ struct Fetch {
     got: Vec<Bytes>,
 }
 
+/// What a decoded batch costs the budget in bytes: the bytes of the buffers no batch decoded before it already
+/// paid for. The decoder gives the columns of a page in several batches, and those of view columns share the page's
+/// data buffers: weighed whole, each batch would pay for the whole page again.
+#[derive(Debug, Default)]
+struct DecodedBytes {
+    /// The buffers of the last batch decoded, counted by identity.
+    buffers: RecordBatchMemoryTracker,
+    /// The last batch decoded, kept until the next one is counted: a buffer is identified by its address, which a
+    /// buffer freed meanwhile could take.
+    last: Option<RecordBatch>,
+}
+
+impl DecodedBytes {
+    /// The bytes `batch` brings that the last batch decoded did not hold.
+    fn of(&mut self, batch: &RecordBatch) -> usize {
+        let new = self.buffers.count_batch(batch);
+        if let Some(last) = self.last.replace(batch.clone()) {
+            self.buffers.uncount_batch(&last);
+        }
+        new
+    }
+}
+
 /// The operator that reads the archived files of a read.
 #[derive(Debug)]
 pub struct ArchiveScan {
@@ -103,6 +127,7 @@ pub struct ArchiveScan {
     /// Columns of the output the current file does not have as the table does: they come from `_doc`.
     from_docs: Vec<usize>,
     stats: ArchiveScanStats,
+    decoded: DecodedBytes,
 }
 
 impl ArchiveScan {
@@ -129,6 +154,7 @@ impl ArchiveScan {
             fetch: Fetch::default(),
             from_docs: Vec::new(),
             stats: ArchiveScanStats::default(),
+            decoded: DecodedBytes::default(),
         }
     }
 
@@ -270,8 +296,20 @@ impl ArchiveScan {
                 let counts = converter
                     .data_page_row_counts(page_index.as_ref(), metadata.row_groups(), [&group])
                     .map_err(corrupt)?;
-                let rows = metadata.row_group(group).num_rows() as usize;
-                let Some(counts) = counts.filter(|c| c.len() == mins.len()) else {
+                let rows = usize::try_from(metadata.row_group(group).num_rows()).map_err(|_| {
+                    error::data_corruption("a row group of a negative number of rows")
+                })?;
+                // Pages without a row count (a column index without its offset index) or counts
+                // that do not add up to the row group would make a selection shorter or longer
+                // than the group, and a shorter one drops its last rows silently: the whole group
+                // is read instead (pruning never drops a row the filter could keep).
+                let usable = |c: &teseladb_columns::array::UInt64Array| {
+                    c.len() == mins.len()
+                        && c.null_count() == 0
+                        && c.values().iter().try_fold(0_u64, |sum, n| sum.checked_add(*n))
+                            == Some(rows as u64)
+                };
+                let Some(counts) = counts.filter(usable) else {
                     selectors.push(RowSelector::select(rows));
                     continue;
                 };
@@ -438,7 +476,7 @@ impl ArchiveScan {
                         }
                         DecodeResult::Data(batch) => {
                             self.phase = Phase::Rows(decoder);
-                            budget.charge(batch.num_rows(), batch.get_array_memory_size());
+                            budget.charge(batch.num_rows(), self.decoded.of(&batch));
                             if let Some(out) = self.output_of(&batch)? {
                                 return Ok(Step::Output(out));
                             }
@@ -636,4 +674,35 @@ fn hashed_bytes(physical: PhysicalType, value: &Value) -> Option<Vec<u8>> {
         (PhysicalType::FIXED_LEN_BYTE_ARRAY, Value::ObjectId(v)) => v.to_vec(),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use teseladb_columns::array::{AsArray, StringViewArray};
+    use teseladb_columns::datatypes::{DataType, Field};
+
+    use super::*;
+
+    #[test]
+    fn decoded_batches_that_share_view_data_pay_for_it_once() {
+        let schema = Rc::new(Schema::new(vec![Field::new("v", DataType::Utf8View, false)]));
+        // Values longer than a view holds, in data buffers both halves of the page keep.
+        let views: ArrayRef =
+            Rc::new(StringViewArray::from_iter_values((0..1_000).map(|v| format!("{v:0>200}"))));
+        let data: usize =
+            views.as_string_view().data_buffers().iter().map(|buffer| buffer.capacity()).sum();
+        let page = RecordBatch::try_new(schema, vec![views]).expect("a batch");
+        let mut decoded = DecodedBytes::default();
+
+        let first = decoded.of(&page.slice(0, 500));
+        let second = decoded.of(&page.slice(500, 500));
+
+        assert!(first > data, "{first} bytes for {data} bytes of data");
+        // The second half shares the views' buffer and the data with the first: it brings nothing new.
+        assert_eq!(second, 0);
+        // A batch of its own buffers pays for them all.
+        let fresh = Rc::new(StringViewArray::from_iter_values(["x".repeat(200)])) as ArrayRef;
+        let alone = RecordBatch::try_from_iter([("v", fresh)]).expect("a batch");
+        assert!(decoded.of(&alone) > 200);
+    }
 }

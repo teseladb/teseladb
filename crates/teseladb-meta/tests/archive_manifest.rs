@@ -85,6 +85,52 @@ fn the_archive_is_ready_once_every_node_records_its_url() {
     assert!(!all_archive(&Group0Sm::default()), "no node, no archive");
 }
 
+/// Decision of 30-11-2026: each node records whether it encrypts at rest and whether it has the
+/// PKI; the cluster cannot share an archive key when some node encrypts and some node has no PKI.
+#[test]
+fn the_archive_key_is_unshared_when_a_node_encrypts_without_a_pki() {
+    use teseladb_meta::node_versions::{ARCHIVE, ENCRYPTS, PKI, archive_keys_unshared};
+    let mut sm = cluster();
+    let first = *sm.nodes.keys().next().expect("a node");
+    let add = Group0Command::AddNode {
+        node: NodeAddrs {
+            name: b"n2".to_vec(),
+            peer_addr: b"n2:7421".to_vec(),
+            cores: 2,
+            ..NodeAddrs::default()
+        },
+        cert_fingerprint: [2; 32],
+    };
+    let Group0Result::Node(second) = sm.apply_command(2, &add) else { panic!("node 2") };
+    let mut index = 3;
+    let mut record = |sm: &mut Group0Sm, node, encrypts: bool, pki: bool| {
+        let value = Document::new()
+            .with(FORMAT, i64::from(SNAPSHOT_VERSION))
+            .with(ARCHIVE, true)
+            .with(ENCRYPTS, encrypts)
+            .with(PKI, pki)
+            .to_bytes()
+            .unwrap();
+        let cmd = Group0Command::SetSetting { key: node_key(node), value };
+        assert_eq!(sm.apply_command(index, &cmd), Group0Result::Ok);
+        index += 1;
+    };
+    // Without a PKI, no node encrypting: an archive in clear is fine.
+    record(&mut sm, first, false, false);
+    record(&mut sm, second, false, false);
+    assert!(!archive_keys_unshared(&sm));
+    assert!(!teseladb_meta::node_versions::any_encrypts(&sm), "objects in clear");
+    // One node encrypts: refused on every node, the one that does not encrypt too; every node
+    // would seal (decision (a)).
+    record(&mut sm, second, true, false);
+    assert!(archive_keys_unshared(&sm));
+    assert!(teseladb_meta::node_versions::any_encrypts(&sm));
+    // With the PKI on every node, the key is shared.
+    record(&mut sm, first, false, true);
+    record(&mut sm, second, true, true);
+    assert!(!archive_keys_unshared(&sm));
+}
+
 #[test]
 fn purge_sends_copies_to_deletion_and_refuses_released_entries() {
     let mut sm = cluster();
@@ -243,6 +289,38 @@ fn a_dropped_collection_leaves_its_objects_to_delete() {
     apply(&mut sm, 15, CatalogCommand::DropDatabase { db: "x".into() });
     assert!(sm.catalog.archive.is_empty());
     assert_eq!(sm.catalog.archive_dropped.keys().copied().collect::<Vec<_>>(), vec![a]);
+}
+
+/// Decision of 30-11-2026 (FR-068): a dropped manifest is a tombstone that keeps when it got its
+/// objects (the drop's mark), through a snapshot (a restart reads it back); a purge that sends
+/// more objects later moves it on. A snapshot of the format before (26) does not have it: the
+/// manifest reads as not known (0), which the job counts from when it sees it.
+#[test]
+fn a_tombstone_keeps_its_time_through_a_snapshot() {
+    use teseladb_meta::group0::SNAPSHOT_VERSION_WITHOUT_DROPPED_AT;
+    let mut sm = cluster();
+    let id = create(&mut sm, 2, &ns("db", "events"));
+    apply(&mut sm, 3, set_rule(id, Some(rule("createdAt", false))));
+    apply(&mut sm, 4, add(id, entry("o1", 1)));
+    apply(&mut sm, 5, CatalogCommand::Drop { ns: ns("db", "events") });
+    assert_eq!(sm.catalog.archive_dropped[&id].dropped_at_ms, 50);
+    // Another entry of the catalog does not move the time.
+    create(&mut sm, 6, &ns("db", "other"));
+    assert_eq!(sm.catalog.archive_dropped[&id].dropped_at_ms, 50);
+    let mut back = Group0Sm::default();
+    back.restore(&sm.snapshot()).expect("restore");
+    assert_eq!(back.catalog.archive_dropped[&id].dropped_at_ms, 50);
+    let mut old = Group0Sm::default();
+    old.restore(&sm.encode_snapshot_as(SNAPSHOT_VERSION_WITHOUT_DROPPED_AT)).expect("restore");
+    assert_eq!(old.catalog.archive_dropped[&id].dropped_at_ms, 0);
+    // A purge of another collection's copies stamps its own tombstone.
+    let other = create(&mut sm, 7, &ns("db", "kept"));
+    apply(&mut sm, 8, set_rule(other, Some(rule("t", false))));
+    apply(&mut sm, 9, add(other, entry("o2", 1)));
+    let purge = CatalogCommand::SetArchiveRule { collection: other, rule: None, purge: true };
+    assert_eq!(apply(&mut sm, 10, purge), Group0Result::Ok);
+    assert_eq!(sm.catalog.archive_dropped[&other].dropped_at_ms, 100);
+    assert_eq!(sm.catalog.archive_dropped[&id].dropped_at_ms, 50);
 }
 
 #[test]

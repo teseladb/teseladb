@@ -17,7 +17,7 @@
 
 mod groups;
 mod limited;
-mod weigh;
+pub(crate) mod weigh;
 
 pub use limited::{DistinctLimit, TopKAggregate};
 

@@ -132,12 +132,42 @@ pub fn is_frozen(e: &teseladb_wire::error::CommandError) -> bool {
         && e.errmsg == teseladb_range::archive::FROZEN_MESSAGE
 }
 
+/// Whether `e`, a range's answer to a transaction's intents or one-phase commit, is the refusal
+/// of a write below a release cut ([`teseladb_range::archive::frozen_refusal`]), read without
+/// making the refusal's text.
+#[must_use]
+pub fn is_frozen_range(e: &teseladb_range::host::RangeError) -> bool {
+    let teseladb_range::host::RangeError::Mutation(m) = e else { return false };
+    m.0.strip_suffix(teseladb_range::archive::FROZEN_MESSAGE)
+        .and_then(|head| head.strip_suffix('\u{0}'))
+        .is_some_and(|code| code.parse::<i32>() == Ok(teseladb_range::archive::FROZEN_CODE))
+}
+
 /// Counts a write refused below a release cut, of the collection of its first key `key`.
 pub fn note_frozen_write(key: &[u8]) {
-    let Some(collection) = teseladb_keys::space::collection_id_of(key) else { return };
+    if let Some(collection) = teseladb_keys::space::collection_id_of(key) {
+        note_frozen_in(collection);
+    }
+}
+
+/// Counts a write refused below a release cut of collection number `collection`: a plain
+/// write, or a transaction's intents or one-phase commit (025 FR-086).
+pub fn note_frozen_in(collection: u32) {
     if let Ok(mut m) = FROZEN_WRITES.lock() {
         *m.entry(collection).or_insert(0) += 1;
     }
+}
+
+/// The writes refused below a release cut that this node counted for collection `collection`.
+#[must_use]
+pub fn frozen_writes_of(collection: u32) -> u64 {
+    FROZEN_WRITES.lock().map(|m| m.get(&collection).copied().unwrap_or(0)).unwrap_or(0)
+}
+
+/// The writes refused below a release cut that this node counted, of every collection.
+#[must_use]
+pub fn frozen_writes_total() -> u64 {
+    FROZEN_WRITES.lock().map(|m| m.values().sum()).unwrap_or(0)
 }
 
 /// The most collections the per-collection series name (those with the most archived bytes):
@@ -263,6 +293,25 @@ mod tests {
             teseladb_range::archive::FROZEN_MESSAGE,
         );
         assert!(!is_frozen(&other));
+    }
+
+    /// A transaction's intents or one-phase commit refused below the cut come back from the range
+    /// as its mutation refusal, which counts by collection as a plain write's does (025 FR-086).
+    #[test]
+    fn a_range_s_refusal_of_intents_below_the_cut_is_told_and_counted() {
+        use teseladb_range::host::{MutationError, RangeError};
+        assert!(is_frozen_range(&RangeError::Mutation(teseladb_range::archive::frozen_refusal())));
+        let other_code = format!("72\u{0}{}", teseladb_range::archive::FROZEN_MESSAGE);
+        assert!(!is_frozen_range(&RangeError::Mutation(MutationError(other_code))));
+        assert!(!is_frozen_range(&RangeError::Mutation(MutationError("20\u{0}other".into()))));
+        assert!(!is_frozen_range(&RangeError::Fenced));
+        // A collection number no other test of this process counts.
+        let collection = 4_000_123;
+        let before = frozen_writes_total();
+        note_frozen_in(collection);
+        note_frozen_in(collection);
+        assert_eq!(frozen_writes_of(collection), 2);
+        assert!(frozen_writes_total() >= before + 2);
     }
 
     #[test]

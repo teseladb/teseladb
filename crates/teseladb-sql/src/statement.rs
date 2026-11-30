@@ -26,13 +26,17 @@ pub struct Analysed {
 }
 
 impl Analysed {
-    /// The statements of `sql`, in their order; none for a text without one.
+    /// The statements of `sql`, in their order; none for a text without one. The protocol's own syntax the BI tools
+    /// write in their introspection is taken to the planner's terms ([`crate::introspection::syntax`]).
     pub fn parse_all(sql: &str) -> PlanResult<Vec<Self>> {
         let statements =
             Parser::parse_sql(&Dialect, sql).map_err(|e| SqlError::SQL(Box::new(e), None))?;
         Ok(statements
             .into_iter()
-            .map(|statement| Self { kind: kind_of(&statement), statement })
+            .map(|mut statement| {
+                crate::introspection::syntax::normalize(&mut statement);
+                Self { kind: kind_of(&statement), statement }
+            })
             .collect())
     }
 

@@ -4,7 +4,7 @@
 use teseladb_sqlexec::error::{COMMAND_NOT_SUPPORTED, code_of};
 use teseladb_sqlexec::fragment::{
     AggregateSpec, ExprSpec, FragmentSpec, Literal, OrderSpec, OutKind, OutSpec, PartialSpec,
-    ScanSpec,
+    PartialTop, ScanSpec,
 };
 
 fn call(name: &str, args: Vec<ExprSpec>) -> ExprSpec {
@@ -23,6 +23,7 @@ fn sample(partial: Option<PartialSpec>) -> FragmentSpec {
             seed: u64::MAX - 3,
             zone: Some("Europe/Madrid".to_owned()),
             replica: None,
+            analyze: false,
         },
         scan: ScanSpec {
             collection: "shop.orders".to_owned(),
@@ -91,6 +92,7 @@ fn aggregate() -> PartialSpec {
                 filter: None,
             },
         ],
+        top: None,
     }
 }
 
@@ -99,6 +101,14 @@ fn a_specification_is_read_as_it_was_written() {
     for partial in [
         None,
         Some(aggregate()),
+        Some(match aggregate() {
+            PartialSpec::Aggregate { group_by, aggregates, .. } => PartialSpec::Aggregate {
+                group_by,
+                aggregates,
+                top: Some(PartialTop { limit: 7, descending: true, nulls_first: false }),
+            },
+            other => other,
+        }),
         Some(PartialSpec::TopK {
             order: vec![OrderSpec { expr: column("at"), descending: true, nulls_first: false }],
             limit: 10,
@@ -156,6 +166,25 @@ fn a_fragment_allowed_to_answer_from_statistics_says_so_and_the_specification_of
 }
 
 #[test]
+fn only_an_explain_analyze_tells_its_fragments_to_count_and_without_the_key_they_do_not() {
+    // FR-039: `analyze` is written only when true; a specification without it (any other statement, or one from a
+    // node that does not know it) reads as false.
+    let plain = sample(None).to_document();
+    let statement = match plain.get("statement") {
+        Some(teseladb_bson::Value::Document(statement)) => statement.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert!(statement.get("analyze").is_none(), "{statement:?}");
+    let back = FragmentSpec::decode(&sample(None).encode().expect("encodes")).expect("decodes");
+    assert!(!back.statement.analyze);
+    let mut analyzed = sample(None);
+    analyzed.statement.analyze = true;
+    let back = FragmentSpec::decode(&analyzed.encode().expect("encodes")).expect("decodes");
+    assert!(back.statement.analyze);
+    assert_eq!(back, analyzed);
+}
+
+#[test]
 fn the_batch_rows_the_client_set_travel_as_given_and_none_stays_none() {
     // FR-029: a fold thread takes 8,192 rows only when the client set no `sqlBatchRows`; a 1,024 it set is kept.
     for rows in [None, Some(1024), Some(500), Some(8192)] {
@@ -172,6 +201,28 @@ fn the_batch_rows_the_client_set_travel_as_given_and_none_stays_none() {
             .client_batch_rows,
         None
     );
+}
+
+#[test]
+fn batch_rows_past_what_sql_batch_rows_takes_refuse_the_specification() {
+    use teseladb_sqlexec::fragment::MAX_BATCH_ROWS;
+    // Before, any u32 was taken: a fragment then read up to four billion documents of its range in one step.
+    let mut spec = sample(None);
+    spec.batch_rows = MAX_BATCH_ROWS;
+    spec.client_batch_rows = Some(MAX_BATCH_ROWS);
+    FragmentSpec::decode(&spec.encode().expect("encodes")).expect("the most is taken");
+    for (rows, client) in [
+        (MAX_BATCH_ROWS + 1, None),
+        (u32::MAX, None),
+        (0, None),
+        (1024, Some(MAX_BATCH_ROWS + 1)),
+        (1024, Some(u32::MAX)),
+    ] {
+        let mut spec = sample(None);
+        spec.batch_rows = rows;
+        spec.client_batch_rows = client;
+        FragmentSpec::decode(&spec.encode().expect("encodes")).expect_err("refused");
+    }
 }
 
 #[test]

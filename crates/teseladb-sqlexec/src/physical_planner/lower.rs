@@ -35,8 +35,7 @@ use crate::operator::Batch;
 use crate::physical_expr::aggregate::LoweredAggregateBuilder;
 use crate::physical_expr::expressions::{Column, Literal};
 use crate::physical_expr::window::{
-    PlainAggregateWindowExpr, SlidingAggregateWindowExpr, StandardWindowExpr,
-    StandardWindowFunctionExpr as _, WindowExpr,
+    PlainAggregateWindowExpr, SlidingAggregateWindowExpr, StandardWindowExpr, WindowExpr,
 };
 use crate::physical_expr::{
     PhysicalExpr, PhysicalSortExpr, create_physical_expr, create_physical_sort_exprs,
@@ -183,6 +182,10 @@ fn topk_aggregation(plan: &mut PhysicalPlan, exprs: &[PhysicalSortExpr], limit: 
                         .data_type(&spec.input_schema)
                         .is_ok_and(|data_type| &data_type == field.data_type())
             }) && aggregate.order_bys().is_empty()
+                // The partial half keeps the value as its state: one field of the same type.
+                && aggregate.state_fields().is_ok_and(|fields| {
+                    matches!(fields.as_slice(), [state] if state.data_type() == aggregate.field().data_type())
+                })
                 && !(sort.options.nulls_first
                     && argument.nullable(&spec.input_schema).unwrap_or(true));
             index == 1 && fits

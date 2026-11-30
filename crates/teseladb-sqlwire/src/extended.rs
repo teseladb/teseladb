@@ -2,7 +2,10 @@
 //! portals of the connection. `Execute` with a limit of rows suspends its portal and the next `Execute` goes on.
 //! After an error the node drops every message until `Sync`, which answers `ReadyForQuery`.
 
-use crate::connection::{Connection, Portal, PortalState, Statement};
+use crate::connection::{
+    Connection, MAX_PORTALS, MAX_STATEMENT_BYTES, MAX_STATEMENTS, Paused, Portal, PortalState,
+    Sent, Statement, Then, check_columns, check_parameters,
+};
 use crate::engine::{Engine, Outcome};
 use crate::errors::{SqlError, sqlstate};
 use crate::messages::{Backend, Frontend, Target};
@@ -79,10 +82,29 @@ impl Connection {
                 format!("prepared statement \"{name}\" already exists"),
             ));
         }
+        // The unnamed statement takes the place of the one before; a named one adds to them.
+        let held: usize =
+            self.statements.iter().filter(|(n, _)| **n != name).map(|(_, s)| s.sql.len()).sum();
+        let adds = !self.statements.contains_key(&name);
+        if (adds && self.statements.len() >= MAX_STATEMENTS)
+            || held.saturating_add(query.len()) > MAX_STATEMENT_BYTES
+        {
+            return Err(SqlError::error(
+                sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                format!(
+                    "a connection keeps {MAX_STATEMENTS} prepared statements and {MAX_STATEMENT_BYTES} bytes of \
+                     their text at most: close some first"
+                ),
+            ));
+        }
         let (param_types, columns) = match classify(&query) {
             Kind::Run => {
                 let session = self.session.as_ref().expect("a ready connection has its session");
                 let description = engine.describe(session, &query, &param_types)?;
+                check_parameters(description.param_types.len())?;
+                if let Some(columns) = &description.columns {
+                    check_columns(columns)?;
+                }
                 (description.param_types, description.columns)
             }
             Kind::Refused(what) => return Err(crate::simple::refused(&what)),
@@ -102,6 +124,12 @@ impl Connection {
         result_formats: Vec<i16>,
         engine: &mut dyn Engine,
     ) -> Result<(), SqlError> {
+        if !self.portals.contains_key(&portal) && self.portals.len() >= MAX_PORTALS {
+            return Err(SqlError::error(
+                sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                format!("a connection keeps {MAX_PORTALS} portals open at most: close some first"),
+            ));
+        }
         let ctx = self.context(engine);
         let stmt = self.statements.get(statement).ok_or_else(|| {
             SqlError::error(
@@ -193,20 +221,31 @@ impl Connection {
                 format!("portal \"{name}\" does not exist"),
             )
         })?;
-        let result = self.execute_portal(&mut portal, max_rows, engine);
-        // A portal that failed is gone; one that ran keeps its place for the next `Execute` or its `Close`.
-        if result.is_ok() {
-            self.portals.insert(name.to_owned(), portal);
+        // A portal that failed is gone; one that ran keeps its place for the next `Execute` or its `Close`, and one
+        // whose rows filled the output takes it again when they end or reach the limit.
+        match self.execute_portal(&mut portal, max_rows, engine)? {
+            None => {
+                self.portals.insert(name.to_owned(), portal);
+            }
+            Some(paused) => {
+                let then = Then::Execute {
+                    name: name.to_owned(),
+                    sql: portal.sql,
+                    max_rows: u64::try_from(max_rows.max(0)).unwrap_or(0),
+                };
+                self.paused = Some(Paused { formats: portal.formats, then, ..paused });
+            }
         }
-        result
+        Ok(())
     }
 
+    /// Runs or goes on with a portal; the result whose rows stopped at a full output, if they did.
     fn execute_portal(
         &mut self,
         portal: &mut Portal,
         max_rows: i32,
         engine: &mut dyn Engine,
-    ) -> Result<(), SqlError> {
+    ) -> Result<Option<Paused>, SqlError> {
         if matches!(portal.state, PortalState::Bound(_)) {
             let PortalState::Bound(values) =
                 std::mem::replace(&mut portal.state, PortalState::Done)
@@ -216,18 +255,19 @@ impl Connection {
             let kind = classify(&portal.sql);
             if kind == Kind::Empty {
                 self.send(&Backend::EmptyQueryResponse);
-                return Ok(());
+                return Ok(None);
             }
             if let Some(tag) = answer_itself(self, &kind, engine)? {
                 self.send(&Backend::CommandComplete(tag));
-                return Ok(());
+                return Ok(None);
             }
             match self.run(&portal.sql, &values, engine)? {
                 Outcome::Command(tag) => {
                     self.send(&Backend::CommandComplete(tag));
-                    return Ok(());
+                    return Ok(None);
                 }
                 Outcome::Rows { columns, rows } => {
+                    check_columns(&columns)?;
                     portal.columns = Some(columns);
                     portal.state = PortalState::Running(rows, 0);
                 }
@@ -238,17 +278,33 @@ impl Connection {
         else {
             // A portal that already ended completes again with no rows.
             self.send(&Backend::CommandComplete("SELECT 0".to_owned()));
-            return Ok(());
+            return Ok(None);
         };
         let columns = portal.columns.clone().unwrap_or_default();
         let ctx = self.context(engine);
         let limit = u64::try_from(max_rows.max(0)).unwrap_or(0);
-        if self.send_rows(rows.as_mut(), &columns, &portal.formats, limit, &mut sent, ctx)? {
-            self.send(&Backend::CommandComplete(format!("SELECT {sent}")));
-        } else {
-            portal.state = PortalState::Running(rows, sent);
-            self.send(&Backend::PortalSuspended);
+        let mut this_time = 0;
+        let formats = &portal.formats;
+        match self.send_rows(
+            rows.as_mut(),
+            &columns,
+            formats,
+            limit,
+            &mut sent,
+            &mut this_time,
+            ctx,
+        )? {
+            Sent::Ended => self.send(&Backend::CommandComplete(format!("SELECT {sent}"))),
+            Sent::Limit => {
+                portal.state = PortalState::Running(rows, sent);
+                self.send(&Backend::PortalSuspended);
+            }
+            Sent::Full => {
+                // `execute` puts the portal's text and formats in.
+                let (then, formats) = (Then::Simple(Vec::new()), Vec::new());
+                return Ok(Some(Paused { rows, columns, formats, sent, this_time, then }));
+            }
         }
-        Ok(())
+        Ok(None)
     }
 }

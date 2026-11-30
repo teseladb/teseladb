@@ -960,6 +960,17 @@ mod tests {
     }
 
     #[test]
+    fn a_huge_parameter_number_is_counted_as_written_and_refused_before_anything_of_its_size_is_made()
+     {
+        // The count is the client's: the describe of the BI port checks it before making its types and its NULLs.
+        let count = parameter_count("SELECT $4000000000");
+        assert_eq!(count, 4_000_000_000);
+        let refused = teseladb_sqlwire::connection::check_parameters(count).unwrap_err();
+        assert_eq!(refused.code, "54000");
+        assert!(teseladb_sqlwire::connection::check_parameters(32_767).is_ok());
+    }
+
+    #[test]
     fn a_query_is_described_by_a_limit_of_zero_rows() {
         assert!(is_query("  -- a comment\n (SELECT 1)"));
         assert!(is_query("with t as (select 1) select * from t"));

@@ -11,7 +11,8 @@ use teseladb_io::peer::{
 use teseladb_keys::Hlc;
 use teseladb_types::{Bytes, NodeId};
 
-const STATEMENT: u128 = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;
+/// A statement of node 7: its coordinator's node in the high 64 bits, as coordinators number them.
+const STATEMENT: u128 = (7 << 64) | 0xfedc_ba98_7654_3210;
 
 fn span(a: &[u8], b: &[u8]) -> KeySpan {
     KeySpan { start: a.to_vec(), end: b.to_vec() }

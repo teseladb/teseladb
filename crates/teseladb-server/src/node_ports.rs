@@ -147,6 +147,7 @@ mod on_linux {
     use std::io;
     use std::net::SocketAddr;
     use std::rc::Rc;
+    use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -307,10 +308,29 @@ mod on_linux {
     /// The pieces of a stream of the node's service, each read in an engine thread of the shard.
     /// The port asks for a piece once the one before it was sent, so no two reads of the stream
     /// run at once.
+    /// The pieces of a stream of the node's service. Dropped, whether the stream ended or the client left before its
+    /// end (the listener then stops calling it), it is called once more with its flag set, in an engine thread of the
+    /// shard, so that it lets go of what it holds: the cursor of a statement and with it the statement's operators,
+    /// memory and spill files (025 FR-025, FR-076), or a change stream's cursor. A stream that ended gives `None` at
+    /// once.
+    struct BridgedPieces(Rc<RefCell<threaded::Pieces>>);
+
+    impl Drop for BridgedPieces {
+        fn drop(&mut self) {
+            let pieces = Rc::clone(&self.0);
+            run_in_background(engine_jobs::run(move || {
+                // A call still under way (the connection ended while it waited) sees the flag the listener set.
+                if let Ok(mut p) = pieces.try_borrow_mut() {
+                    let _ = p(&AtomicBool::new(true));
+                }
+            }));
+        }
+    }
+
     fn bridged_pieces(pieces: threaded::Pieces) -> http::Pieces {
-        let pieces = Rc::new(RefCell::new(pieces));
+        let guard = BridgedPieces(Rc::new(RefCell::new(pieces)));
         Box::new(move |cancel: &Cancel| {
-            let (pieces, flag) = (pieces.clone(), cancel.flag());
+            let (pieces, flag) = (Rc::clone(&guard.0), cancel.flag());
             engine_jobs::run(move || {
                 // Taken out while it reads: nothing else holds the stream across a wait.
                 let Ok(mut p) = pieces.try_borrow_mut() else { return None };

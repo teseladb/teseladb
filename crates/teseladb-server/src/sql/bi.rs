@@ -15,6 +15,7 @@ use teseladb_auth::audit_param::Transport;
 use teseladb_auth::scram::Credentials;
 use teseladb_bson::Value;
 use teseladb_rest::api::Executor;
+use teseladb_sqlwire::connection::check_parameters;
 use teseladb_sqlwire::engine::{
     Column as BiColumn, Description, Engine, Outcome, Rows, SessionInfo,
 };
@@ -49,17 +50,27 @@ pub struct BiEngine {
     /// The user and authentication database the last start asked credentials for: what a failed authentication
     /// records.
     asked: Option<(String, String)>,
+    /// The client's address (its IP, without the port), which the limit of failed password attempts follows.
+    address: String,
 }
 
 impl BiEngine {
-    /// The engine of a connection that runs its commands with `exec`, in logical session `lsid`, cut by `cancel`.
+    /// The engine of a connection from `address` that runs its commands with `exec`, in logical session `lsid`, cut
+    /// by `cancel`.
     #[must_use]
     pub fn new(
         exec: Rc<RefCell<NodeExecutor>>,
         lsid: [u8; 16],
         cancel: Arc<AtomicBool>,
+        address: String,
     ) -> BiEngine {
-        BiEngine { exec, lsid, cancel, settings_given: false, pending: None, asked: None }
+        BiEngine { exec, lsid, cancel, settings_given: false, pending: None, asked: None, address }
+    }
+
+    /// The client's address, as the limit of failed password attempts follows it.
+    #[must_use]
+    pub fn address(&self) -> &str {
+        &self.address
     }
 
     /// The executor of the connection.
@@ -139,6 +150,16 @@ fn first_word(text: &str) -> String {
 impl Engine for BiEngine {
     fn credentials(&mut self, user: &str, auth_source: &str) -> Option<Credentials> {
         self.asked = Some((user.to_owned(), auth_source.to_owned()));
+        // An address or a user past its failed attempts gets the credentials of a user that does not exist: the
+        // exchange goes on and fails with the same 28P01, right password or not, and tells nothing of the limit.
+        let key = teseladb_auth::throttle::user_key(user, auth_source);
+        let now = crate::clock::wall_ms();
+        let refused = super::listener::with_failed_logins(&self.exec.borrow(), |f| {
+            f.refuses(Some(&self.address), Some(&key), now)
+        });
+        if refused {
+            return None;
+        }
         self.exec.borrow_mut().scram_credentials(user, auth_source)
     }
 
@@ -150,7 +171,9 @@ impl Engine for BiEngine {
     ) -> Result<Description, SqlError> {
         self.give_settings(session);
         self.drop_pending();
+        // The count is the highest `$n` of the client's text: checked before anything of its size is made.
         let count = parameter_count(sql);
+        check_parameters(count)?;
         let param_types: Vec<u32> = (0..count)
             .map(|i| {
                 param_types.get(i).copied().filter(|t| *t != oid::UNSPECIFIED).unwrap_or(oid::TEXT)

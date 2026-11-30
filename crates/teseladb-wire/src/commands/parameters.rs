@@ -49,7 +49,15 @@ struct Known {
 }
 
 /// The cluster parameters TeselaDB has, in name order.
-const KNOWN: [Known; 8] = [
+const KNOWN: [Known; 9] = [
+    Known {
+        name: ARCHIVE_BACKUP_RETENTION,
+        default: archive_retention_default,
+        parse: archive_retention_parse,
+        idl: "ClusterServerParameter",
+        prefixed: true,
+        nested: false,
+    },
     Known {
         name: audit_log::AUDIT_CONFIG,
         default: audit_log::audit_config_default,
@@ -122,6 +130,10 @@ pub const HISTORY_RETENTION: &str = "teselaHistoryRetention";
 /// `teselaLoadSplitOpsPerSecond` (007 FR-006, D-075): `{opsPerSecond}` a range has to serve for
 /// 10 seconds in a row to split by load; 2,500 without a value.
 pub const LOAD_SPLIT_OPS: &str = "teselaLoadSplitOpsPerSecond";
+/// `teselaArchiveBackupRetention` (025 FR-068, decision of 30-11-2026): `{seconds}` the objects
+/// of a dropped or purged collection are kept before they are deleted, so that a backup taken
+/// within that time restores and finds them; 0 (the default) deletes them at once.
+pub const ARCHIVE_BACKUP_RETENTION: &str = "teselaArchiveBackupRetention";
 const SECONDS: &str = "seconds";
 const OPS_PER_SECOND: &str = "opsPerSecond";
 /// History kept without a value, in seconds.
@@ -259,6 +271,26 @@ fn positive_field(v: &Document, field: &str) -> Result<Document, (Code, String)>
 
 fn history_parse(v: &Document) -> Result<Document, (Code, String)> {
     positive_field(v, SECONDS)
+}
+
+fn archive_retention_default() -> Document {
+    Document::new().with(SECONDS, 0i64)
+}
+
+/// Reads `teselaArchiveBackupRetention`: `seconds`, a whole number of at least 0 (0: objects of a
+/// dropped collection are deleted at once).
+fn archive_retention_parse(v: &Document) -> Result<Document, (Code, String)> {
+    let zero = v.get(SECONDS).and_then(number).is_some_and(|x| (0.0..1.0).contains(&x));
+    if zero && v.iter().count() == 1 {
+        return Ok(archive_retention_default());
+    }
+    positive_field(v, SECONDS)
+}
+
+/// How long the objects of a dropped or purged collection wait before they are deleted, in
+/// milliseconds, from the stored value of `teselaArchiveBackupRetention` (`None`: not set, 0).
+pub fn archive_backup_retention_ms(stored: Option<&[u8]>) -> u64 {
+    stored_number(stored, SECONDS).unwrap_or(0).saturating_mul(1_000)
 }
 
 fn load_split_parse(v: &Document) -> Result<Document, (Code, String)> {

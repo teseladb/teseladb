@@ -373,12 +373,27 @@ fn the_stages_are_cut_from_the_physical_plan() {
         .iter()
         .filter(|exchange| matches!(exchange.kind, ExchangeKind::Hash { .. }))
         .count();
-    // The large side of the join by its keys, and the partial states by the segment; `users` (300 rows) is under the
-    // original's thresholds of a collected build side and goes whole to every partition of the join.
-    assert_eq!(hashes, 2, "{}", explain(&staged));
-    let broadcasts =
-        staged.exchanges.iter().filter(|exchange| exchange.kind == ExchangeKind::Broadcast).count();
-    assert_eq!(broadcasts, 1, "{}", explain(&staged));
+    // Only the partial states by the segment: `users` (300 rows) is under the original's thresholds of a collected
+    // build side and goes whole to every partition of the join, and `events` is not repartitioned, each fragment
+    // sending to the partition on its own core.
+    assert_eq!(hashes, 1, "{}", explain(&staged));
+    let count = |kind: ExchangeKind| staged.exchanges.iter().filter(|e| e.kind == kind).count();
+    assert_eq!(count(ExchangeKind::Broadcast), 1, "{}", explain(&staged));
+    assert_eq!(count(ExchangeKind::Local), 1, "{}", explain(&staged));
+    let join = staged
+        .stages
+        .iter()
+        .find(|stage| stage.operators.iter().any(|op| op.name() == "HashJoin"))
+        .expect("a join stage");
+    assert!(
+        staged
+            .exchanges
+            .iter()
+            .filter(|e| e.to == join.id)
+            .all(|e| !matches!(e.kind, ExchangeKind::Hash { .. })),
+        "no hash exchange feeds the join:\n{}",
+        explain(&staged)
+    );
     let text = explain(&staged);
     for expected in ["HashJoin", "PartialAggregate", "FinalAggregate", "Deliver"] {
         assert!(text.contains(expected), "EXPLAIN lacks {expected}:\n{text}");
@@ -604,9 +619,9 @@ fn a_grouped_max_ordered_and_limited_keeps_only_its_first_groups_as_the_original
         *min = (*min).min(time);
     }
     let mut by_max: Vec<(i64, i64)> = latest.into_iter().collect();
-    by_max.sort_by(|a, b| b.1.cmp(&a.1));
+    by_max.sort_by_key(|row| std::cmp::Reverse(row.1));
     let mut by_min: Vec<(i64, i64)> = earliest.into_iter().collect();
-    by_min.sort_by(|a, b| a.1.cmp(&b.1));
+    by_min.sort_by_key(|row| row.1);
     let first = |rows: &[(i64, i64)], k: usize| -> Vec<String> {
         rows.iter().take(k).map(|(user, time)| format!("{user}|{time}")).collect()
     };
@@ -660,7 +675,7 @@ fn a_limit_over_a_window_sorts_only_the_rows_it_reads_as_the_original_limit_push
     assert_eq!(sort_fetches(&plan), vec![Some(12)], "{plan}");
     let mut rows: Vec<(i64, String, i64, i64)> = (0..HITS).map(hit).collect();
     rows.sort_by_key(|row| row.2);
-    let expected: Vec<String> = (0..10)
+    let expected: Vec<String> = (0..10_usize)
         .map(|i| {
             let from = i.saturating_sub(1);
             let sum: i64 = rows[from..=i + 2].iter().map(|row| row.3).sum();

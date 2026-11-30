@@ -41,6 +41,38 @@ pub fn all_archive(sm: &Group0Sm) -> bool {
         })
 }
 
+/// The field of a node's setting that says it encrypts at rest (025 FR-066, decision of
+/// 30-11-2026).
+pub const ENCRYPTS: &str = "encrypts";
+/// The field of a node's setting that says it runs with the cluster's PKI (not `--insecure`).
+pub const PKI: &str = "pki";
+
+/// Whether some node that is not removed encrypts at rest while some node has no PKI: the
+/// cluster could not share the archive key its objects would be sealed with, so an archive rule
+/// is refused on every node (decision of 30-11-2026). A node that recorded nothing encrypts
+/// nothing and has no PKI.
+pub fn archive_keys_unshared(sm: &Group0Sm) -> bool {
+    let flag = |n: &crate::group0::NodeInfo, field: &str| {
+        sm.settings
+            .get(&key(n.id))
+            .and_then(|v| RawDoc::from_bytes(v).ok()?.get(field))
+            .is_some_and(|v| matches!(v, RawValue::Boolean(true)))
+    };
+    let live: Vec<_> = sm.nodes.values().filter(|n| n.state != NodeState::Removed).collect();
+    live.iter().any(|n| flag(n, ENCRYPTS)) && live.iter().any(|n| !flag(n, PKI))
+}
+
+/// Whether some node that is not removed encrypts at rest: the cluster's archive objects are then
+/// all sealed with its archive keys, by every node (decision of 30-11-2026).
+pub fn any_encrypts(sm: &Group0Sm) -> bool {
+    sm.nodes.values().filter(|n| n.state != NodeState::Removed).any(|n| {
+        sm.settings
+            .get(&key(n.id))
+            .and_then(|v| RawDoc::from_bytes(v).ok()?.get(ENCRYPTS))
+            .is_some_and(|v| matches!(v, RawValue::Boolean(true)))
+    })
+}
+
 /// The snapshot format a node's setting `value` records.
 pub fn format_of(value: &[u8]) -> Option<u8> {
     match RawDoc::from_bytes(value).ok()?.get(FORMAT)? {

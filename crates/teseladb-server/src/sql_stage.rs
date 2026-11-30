@@ -16,34 +16,32 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use teseladb_columns::account::MemoryAccount;
 use teseladb_columns::datatypes::SchemaRef;
 use teseladb_columns::time::DateTime;
 use teseladb_io::engine::wait;
 use teseladb_io::peer::{SqlBatch, SqlBatchBody, SqlEndReason, SqlFragment, SqlFrame};
 use teseladb_sqlexec::budget::Budget;
-use teseladb_sqlexec::driver::{Advance, Node, Stepper};
+use teseladb_sqlexec::counters::RemoteCounters;
+use teseladb_sqlexec::driver::{Advance, Node, PlanStats, Stepper};
 use teseladb_sqlexec::error::max_time_expired;
 use teseladb_sqlexec::exchange::{ExchangeReceiver, ExchangeSender, Partitioning};
 use teseladb_sqlexec::fragment_expr::node_functions;
 use teseladb_sqlexec::keyed::{StageSpec, input_schema, stage_operators};
-use teseladb_sqlexec::operator::{FunctionEnv, Inputs, Operator, StatementEnv, Step};
+use teseladb_sqlexec::operator::{FunctionEnv, Inputs, IoRequest, Operator, StatementEnv, Step};
 use teseladb_sqlplan::common::config::ConfigOptions;
 use teseladb_sqlplan::common::{Result, SqlError};
 use teseladb_types::{Bytes, NodeId};
 
-use crate::spill::TempStore;
-use crate::sql::driver::StepOptions;
 use crate::sql::spill::FragmentStore;
 use crate::sql_exchange::{
     self, Endpoint, Inbox, MAX_FRAME_ROWS_BYTES, batch_from_wire, batch_to_wire, credit_to_wire,
 };
 use crate::sql_fragments::FragmentSpill;
-use crate::sql_fragments::{end_frame, statement_seed};
+use crate::sql_fragments::{counters_bytes, end_frame, micros_since, statement_seed};
+use crate::sql_host::FragmentNode;
 
 /// How long the loop of a partition parks at most while it waits for a frame.
 const WAIT: Duration = Duration::from_millis(100);
@@ -192,9 +190,16 @@ impl Partition<'_> {
     }
 }
 
-/// Runs the partition `frame` of a keyed stage that `coordinator` opened, to its end. Its operators spill to the
-/// node's temporary store `temp` through this shard's disk executor (FR-035; `None`: to memory).
-pub fn run(me: NodeId, coordinator: NodeId, frame: SqlFragment, temp: Option<Arc<TempStore>>) {
+/// Runs the partition `frame` of a keyed stage that `coordinator` opened, to its end, or until this node loses its
+/// link to the coordinator, which had been lost `seen` times when the frame came. Its operators spill to the node's
+/// temporary store through this shard's disk executor (FR-035; none: to memory), with the node's parameters and
+/// limits of memory as `node` has them (FR-034, FR-038).
+pub fn run(
+    me: NodeId,
+    (coordinator, seen): (NodeId, u64),
+    frame: SqlFragment,
+    node: &FragmentNode,
+) {
     let (statement, fragment) = (frame.statement, frame.fragment);
     STAGES.fetch_add(1, Ordering::Relaxed);
     if let Some(core) = wait::this_shard().filter(|&core| core < 64) {
@@ -217,7 +222,12 @@ pub fn run(me: NodeId, coordinator: NodeId, frame: SqlFragment, temp: Option<Arc
             partition: spec.partition,
         });
     }
-    let mut store = match FragmentStore::on_shard(temp) {
+    // A statement that ended while the partition was being opened reached none of its endpoints.
+    if sql_exchange::has_ended(statement) {
+        return;
+    }
+    let _running = crate::sql_host::Running::start();
+    let mut store = match FragmentStore::on_shard(node.temp()) {
         Ok(store) => store,
         Err(message) => {
             let error = SqlError::Internal(message);
@@ -225,16 +235,26 @@ pub fn run(me: NodeId, coordinator: NodeId, frame: SqlFragment, temp: Option<Arc
             return;
         }
     };
-    let answer = drive(me, coordinator, (&frame, &spec, &inbox), &mut store);
+    let mut peers = crate::sql::peers::Watch::default();
+    peers.watch_from(coordinator, seen);
+    // Only under `EXPLAIN ANALYZE` the partition counts its operator (FR-039).
+    let mut counters = spec.statement().analyze.then(RemoteCounters::default);
+    let answer = drive(
+        (me, coordinator, &peers),
+        (&frame, &spec, &inbox),
+        (&mut store, node),
+        &mut counters,
+    );
     // The partition's files go however it ends.
     store.clear();
     match answer {
         Ok(true) => {
+            // What its operator did and the peak of its memory; none for any other statement.
             let done = SqlFrame::End {
                 statement,
                 fragment: Some(fragment),
                 reason: SqlEndReason::Done,
-                counters: Bytes::default(),
+                counters: counters.as_ref().map_or_else(Bytes::default, counters_bytes),
             };
             sql_exchange::send(me, coordinator, done);
         }
@@ -246,8 +266,10 @@ pub fn run(me: NodeId, coordinator: NodeId, frame: SqlFragment, temp: Option<Arc
 }
 
 /// The environment of the statement the stage belongs to, its functions and their configuration.
+/// The environment has this node's account in the shard's share and its operator limit (`node`, FR-034).
 fn statement_env(
     spec: &StageSpec,
+    node: &FragmentNode,
 ) -> Result<(StatementEnv, teseladb_sqlexec::fragment_expr::NodeFunctions, Rc<ConfigOptions>)> {
     let statement = spec.statement();
     let instant = DateTime::from_timestamp_micros(statement.now_micros)
@@ -258,19 +280,20 @@ fn statement_env(
     functions.configure(&mut config)?;
     spec.check_functions(|name| known.knows(name))?;
     let rows = usize::try_from(spec.batch_rows).unwrap_or(1);
-    let env = StatementEnv::with_functions(functions, MemoryAccount::new(usize::MAX))
-        .with_batch_rows(rows);
+    let env = node.env(functions, rows);
     Ok((env, known, Rc::new(config)))
 }
 
-/// Drives the partition to its end: `true` when it gave everything, `false` when `SqlEnd` ended it.
+/// Drives the partition to its end: `true` when it gave everything, `false` when `SqlEnd` ended it or the link to its
+/// coordinator was lost. What its operator did (its receivers' steps with it) and the peak of its memory go to
+/// `counters` when it has some (`EXPLAIN ANALYZE`); with `None` nothing is counted.
 fn drive(
-    me: NodeId,
-    coordinator: NodeId,
+    (me, coordinator, peers): (NodeId, NodeId, &crate::sql::peers::Watch),
     (frame, spec, inbox): (&SqlFragment, &StageSpec, &Inbox),
-    store: &mut FragmentStore,
+    (store, node): (&mut FragmentStore, &FragmentNode),
+    counters: &mut Option<RemoteCounters>,
 ) -> Result<bool> {
-    let (env, functions, config) = statement_env(spec)?;
+    let (env, functions, config) = statement_env(spec, node)?;
     let schemas = spec
         .inputs
         .iter()
@@ -308,7 +331,13 @@ fn drive(
             }))
         })
         .collect();
-    let (mut root, schema) = stage_operators(spec, inputs, &functions, &config)?;
+    let (root, schema) = stage_operators(spec, inputs, &functions, &config)?;
+    // Under `EXPLAIN ANALYZE`, the partition's one operator, the keyed stage's, as `EXPLAIN` shows it (FR-039).
+    let stats = counters.as_ref().map(|_| Rc::new(PlanStats::default()));
+    let mut root = match &stats {
+        Some(stats) => root.counted(stats, 0),
+        None => root,
+    };
     let mut sender = ExchangeSender::try_new(
         frame.exchange,
         frame.fragment,
@@ -322,28 +351,58 @@ fn drive(
     let to = frame.outputs.first().map_or(coordinator, |destination| destination.node);
     let mut partition = Partition { me, frame, arrivals: Rc::clone(&arrivals), sender, to };
     // The budget of the steps as `setParameter` left it on this node (FR-028, FR-084).
-    let units = StepOptions::of(&crate::sql_host::live_params()).units();
+    let units = node.units();
     let mut stepper = Stepper::new();
     let mut chunk: u32 = 0;
     let mut finished = false;
+    let mut credit_waiting = false;
     loop {
         while let Some((from, heard)) = inbox.try_recv() {
             if !partition.on_frame(from, heard)? {
                 return Ok(false);
             }
         }
+        // Rows or credits for the partition were dropped: it cannot give its rows whole.
+        if inbox.overflowed() {
+            return Err(sql_exchange::mailbox_overflow());
+        }
         partition.flush();
         if finished && partition.sender.waiting_frames() == 0 {
+            if let (Some(counters), Some(stats)) = (counters.as_mut(), &stats) {
+                counters.add(&stats.all());
+                counters.held(env.memory.peak() as u64);
+            }
             return Ok(true);
         }
         if crate::clock::wall_ms() >= frame.deadline_ms {
             return Err(max_time_expired("the statement's deadline passed in a keyed stage"));
         }
-        let mut parked = finished || !partition.sender.wants_chunks();
+        // Its coordinator lost: nobody takes what it gives, and nobody ends it (025 FR-025).
+        if !peers.is_alive(coordinator) {
+            return Ok(false);
+        }
+        // A wait of the sender for credit counts once, when it starts (FR-086).
+        let no_credit = !finished && !partition.sender.wants_chunks();
+        if no_credit && !credit_waiting {
+            crate::sql::metrics::credit_wait();
+        }
+        credit_waiting = no_credit;
+        let mut parked = finished || no_credit;
         if !parked {
             let mut budget = Budget::new(units);
-            let advanced = stepper
-                .advance(&mut root, &env, &mut budget, &mut |request| store.execute(request))?;
+            // The step and what it spills count in the node's metrics as a statement's own steps do (FR-086).
+            let operator = stepper.operator(&root);
+            let start = Instant::now();
+            let advanced = stepper.advance(&mut root, &env, &mut budget, &mut |request| {
+                if let IoRequest::SpillWrite { chunk, .. } = &request {
+                    crate::sql::metrics::spilled(operator, chunk.len() as u64);
+                }
+                store.execute(request)
+            })?;
+            if stats.is_some() {
+                stepper.charge(&root, micros_since(start));
+            }
+            crate::sql::metrics::step(operator, start.elapsed(), node.budget());
             match advanced {
                 Advance::Batch(batch) => {
                     partition.sender.push(chunk, &batch)?;

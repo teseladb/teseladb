@@ -35,27 +35,14 @@ use crate::format::file::{
     reader::*,
 };
 use crate::format::parquet_thrift::{ReadThrift, ThriftReadInputProtocol};
-use crate::format::record::Row;
-use crate::format::record::reader::RowIter;
-use crate::format::schema::types::{SchemaDescPtr, Type as SchemaType};
+use crate::format::schema::types::SchemaDescPtr;
 use std::collections::VecDeque;
 use std::{io::Read, rc::Rc};
-
-/// Conversion into a [`RowIter`] using the full file schema over all row groups.
-impl IntoIterator for SerializedFileReader<Bytes> {
-    type Item = Result<Row>;
-    type IntoIter = RowIter<'static>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        RowIter::from_file_into(Box::new(self))
-    }
-}
 
 // Local files are opened by the tests only: the crate does no I/O of its own (025 FR-062).
 #[cfg(test)]
 mod file_readers {
     use super::*;
-    use crate::format::record::Row;
     use std::fs::File;
     use std::path::Path;
 
@@ -89,17 +76,6 @@ mod file_readers {
 
         fn try_from(path: &str) -> Result<Self> {
             Self::try_from(Path::new(&path))
-        }
-    }
-
-    /// Conversion into a [`RowIter`]
-    /// using the full file schema over all row groups.
-    impl IntoIterator for SerializedFileReader<File> {
-        type Item = Result<Row>;
-        type IntoIter = RowIter<'static>;
-
-        fn into_iter(self) -> Self::IntoIter {
-            RowIter::from_file_into(Box::new(self))
         }
     }
 }
@@ -323,10 +299,6 @@ impl<R: 'static + ChunkReader> FileReader for SerializedFileReader<R> {
         let page_index = self.metadata.page_index_for_row_group(i);
         Ok(Box::new(SerializedRowGroupReader::new(f, row_group_metadata, page_index, props)?))
     }
-
-    fn get_row_iter(&self, projection: Option<SchemaType>) -> Result<RowIter<'_>> {
-        RowIter::from_file(projection, self)
-    }
 }
 
 /// A serialized implementation for Parquet [`RowGroupReader`].
@@ -388,10 +360,6 @@ impl<R: 'static + ChunkReader> RowGroupReader for SerializedRowGroupReader<'_, R
     /// get bloom filter for the `i`th column
     fn get_column_bloom_filter(&self, i: usize) -> Option<&Sbbf> {
         self.bloom_filters[i].as_ref()
-    }
-
-    fn get_row_iter(&self, projection: Option<SchemaType>) -> Result<RowIter<'_>> {
-        RowIter::from_row_group(projection, self)
     }
 }
 
@@ -632,17 +600,6 @@ impl<R: ChunkReader> SerializedPageReader<R> {
             page_locations,
             props,
         )
-    }
-
-    /// Stub No-op implementation when encryption is disabled.
-    pub(crate) fn add_crypto_context(
-        self,
-        _rg_idx: usize,
-        _column_idx: usize,
-        _parquet_meta_data: &ParquetMetaData,
-        _column_chunk_metadata: &ColumnChunkMetaData,
-    ) -> Result<SerializedPageReader<R>> {
-        Ok(self)
     }
 
     /// Creates a new serialized page with custom options.
@@ -1173,7 +1130,6 @@ impl<R: ChunkReader> PageReader for SerializedPageReader<R> {
 
 #[cfg(test)]
 mod tests {
-    use crate::format::record::Row;
     use std::fs::File;
     use std::path::Path;
     use teseladb_columns::hash_table::HashSet;
@@ -1192,7 +1148,6 @@ mod tests {
     use crate::format::file::metadata::thrift::DataPageHeaderV2;
     use crate::format::file::writer::SerializedFileWriter;
     use crate::format::parquet_thrift::{ReadThrift, ThriftSliceInputProtocol};
-    use crate::format::record::RowAccessor;
     use crate::format::schema::parser::parse_message_type;
     use crate::format::util::test_common::file_util::{get_test_file, get_test_path};
 
@@ -1265,12 +1220,18 @@ mod tests {
         let test_file = get_test_file("alltypes_plain.parquet");
         let read_from_file = SerializedFileReader::new(test_file).unwrap();
 
-        let file_iter = read_from_file.get_row_iter(None).unwrap();
-        let cursor_iter = read_from_cursor.get_row_iter(None).unwrap();
-
-        for (a, b) in file_iter.zip(cursor_iter) {
-            assert_eq!(a.unwrap(), b.unwrap())
-        }
+        assert_eq!(read_from_file.metadata(), read_from_cursor.metadata());
+        let ids = |reader: &dyn FileReader| {
+            let row_group = reader.get_row_group(0).unwrap();
+            let mut column = crate::format::column::reader::get_typed_column_reader::<Int32Type>(
+                row_group.get_column_reader(0).unwrap(),
+            );
+            let (mut values, mut levels) = (Vec::new(), Vec::new());
+            column.read_records(1024, Some(&mut levels), None, &mut values).unwrap();
+            values
+        };
+        assert_eq!(ids(&read_from_file), ids(&read_from_cursor));
+        assert_eq!(ids(&read_from_file), [4, 5, 6, 7, 2, 3, 0, 1]);
     }
 
     #[test]
@@ -1305,28 +1266,6 @@ mod tests {
 
         let reader = SerializedFileReader::try_from(test_path_str.to_string());
         assert!(reader.is_err());
-    }
-
-    #[test]
-    fn test_file_reader_into_iter() {
-        let path = get_test_path("alltypes_plain.parquet");
-        let reader = SerializedFileReader::try_from(path.as_path()).unwrap();
-        let iter = reader.into_iter();
-        let values: Vec<_> = iter.flat_map(|x| x.unwrap().get_int(0)).collect();
-
-        assert_eq!(values, &[4, 5, 6, 7, 2, 3, 0, 1]);
-    }
-
-    #[test]
-    fn test_file_reader_into_iter_project() {
-        let path = get_test_path("alltypes_plain.parquet");
-        let reader = SerializedFileReader::try_from(path.as_path()).unwrap();
-        let schema = "message schema { OPTIONAL INT32 id; }";
-        let proj = parse_message_type(schema).ok();
-        let iter = reader.into_iter().project(proj).unwrap();
-        let values: Vec<_> = iter.flat_map(|x| x.unwrap().get_int(0)).collect();
-
-        assert_eq!(values, &[4, 5, 6, 7, 2, 3, 0, 1]);
     }
 
     #[test]
@@ -2582,34 +2521,29 @@ mod tests {
             crate::format::util::test_common::file_util::parquet_test_data(),
         );
         let file = File::open(path).unwrap();
-        let reader = Box::new(SerializedFileReader::new(file).expect("Failed to create reader"));
-
-        // Use full schema as projected schema
-        let mut iter = reader.get_row_iter(None).expect("Failed to create row iterator");
-
-        let mut start = 0;
+        let reader = SerializedFileReader::new(file.try_clone().unwrap()).expect("reader");
         let end = reader.metadata().file_metadata().num_rows();
 
-        let check_row = |row: Result<Row, ParquetError>| {
-            assert!(row.is_ok());
-            let r = row.unwrap();
-            // Half-precision floats are read as their bytes.
-            assert_eq!(r.get_bytes(0).unwrap(), r.get_bytes(1).unwrap());
-            assert_eq!(r.get_float(2).unwrap(), r.get_float(3).unwrap());
-            assert_eq!(r.get_double(4).unwrap(), r.get_double(5).unwrap());
-            assert_eq!(r.get_int(6).unwrap(), r.get_int(7).unwrap());
-            assert_eq!(r.get_long(8).unwrap(), r.get_long(9).unwrap());
-            assert_eq!(r.get_bytes(10).unwrap(), r.get_bytes(11).unwrap());
-            assert_eq!(r.get_decimal(12).unwrap(), r.get_decimal(13).unwrap());
-        };
-
-        while start < end {
-            match iter.next() {
-                Some(row) => check_row(row),
-                None => break,
+        // Each column written with BYTE_STREAM_SPLIT holds the values of its plain twin (half-precision
+        // floats are read as their bytes).
+        let batches =
+            crate::format::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
+                .expect("parquet open")
+                .build()
+                .expect("parquet open");
+        let mut rows = 0;
+        for batch in batches {
+            let batch = batch.expect("reading batch");
+            for plain in (0..14).step_by(2) {
+                assert_eq!(
+                    batch.column(plain).as_ref(),
+                    batch.column(plain + 1).as_ref(),
+                    "column {plain}"
+                );
             }
-            start += 1;
+            rows += batch.num_rows() as i64;
         }
+        assert_eq!(rows, end);
     }
 
     #[test]
@@ -2763,13 +2697,14 @@ mod tests {
         );
         assert_eq!(schema.column(1).physical_type(), Type::BYTE_ARRAY);
 
-        let mut iter = reader.get_row_iter(None).expect("Failed to create row iterator");
-
-        let mut num_rows = 0;
-        while iter.next().is_some() {
-            num_rows += 1;
-        }
-        assert_eq!(num_rows, reader.metadata().file_metadata().num_rows());
+        let batches = crate::format::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+            get_test_file("unknown-logical-type.parquet"),
+        )
+        .expect("parquet open")
+        .build()
+        .expect("parquet open");
+        let num_rows: usize = batches.map(|b| b.expect("reading batch").num_rows()).sum();
+        assert_eq!(num_rows as i64, reader.metadata().file_metadata().num_rows());
     }
 
     /// Builds an in-memory single-row-group file with one snappy-compressed,

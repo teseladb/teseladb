@@ -14,7 +14,10 @@ use teseladb_server::sql_exchange::{
 use teseladb_sqlexec::exchange::{BatchFrame, CreditFrame};
 use teseladb_types::{Bytes, NodeId};
 
-const STATEMENT: u128 = 0xfeed_0000_0000_0000_0000_0000_0000_0001;
+/// The coordinator of [`STATEMENT`].
+const COORDINATOR: NodeId = NodeId(1);
+/// A statement of [`COORDINATOR`]: its node in the high 64 bits, as coordinators number them.
+const STATEMENT: u128 = (1 << 64) | 0xfeed_0001;
 
 fn rows(lengths: &[usize]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -139,6 +142,68 @@ fn every_frame_goes_to_the_endpoint_of_its_statement() {
 }
 
 #[test]
+fn a_mailbox_holds_a_bounded_number_of_frames_and_bytes_and_says_it_overflowed() {
+    use teseladb_server::sql_exchange::{
+        MAX_MAILBOX_BYTES, MAX_MAILBOX_FRAMES, MailboxQueue, mailbox_overflow,
+    };
+    // Before, a mailbox grew with every frame posted to it, whatever its reader did.
+    let mut queue = MailboxQueue::default();
+    let credit =
+        credit_to_wire(STATEMENT, 0, CreditFrame { attempt: 1, exchange: 1, sender: 4, bytes: 9 });
+    for _ in 0..MAX_MAILBOX_FRAMES {
+        assert!(queue.push(NodeId(3), credit.clone()));
+    }
+    assert!(!queue.overflowed());
+    assert!(!queue.push(NodeId(3), credit.clone()), "one frame past the bound");
+    assert!(queue.overflowed());
+    assert_eq!(queue.held().0, MAX_MAILBOX_FRAMES);
+    // Once it overflowed it takes nothing, even with room again: its reader ends the statement.
+    assert!(queue.pop().is_some());
+    assert!(!queue.push(NodeId(3), credit));
+    let error = mailbox_overflow();
+    assert_eq!(
+        teseladb_sqlexec::error::code_of(&error),
+        Some(teseladb_sqlexec::error::EXCEEDED_MEMORY_LIMIT)
+    );
+    let mut queue = MailboxQueue::default();
+    let big = batch_to_wire(STATEMENT, 0, &batch_frame(vec![0; 1 << 20]));
+    let mut taken = 0;
+    while queue.push(NodeId(3), big.clone()) {
+        taken += 1;
+    }
+    assert!(queue.overflowed());
+    assert!(queue.held().1 <= MAX_MAILBOX_BYTES);
+    assert!(taken < MAX_MAILBOX_BYTES / (1 << 20), "{taken}");
+    while queue.pop().is_some() {}
+    assert_eq!(queue.held(), (0, 0));
+}
+
+#[test]
+fn the_end_of_a_whole_statement_counts_only_from_its_coordinator() {
+    use teseladb_server::sql_exchange::{coordinator_of, statement_id};
+    assert_eq!(coordinator_of(STATEMENT), COORDINATOR);
+    assert_eq!(statement_id(NodeId(42), 9), (42 << 64) | 9);
+    assert_eq!(coordinator_of(statement_id(NodeId(42), 9)), NodeId(42));
+    let mut router = Router::default();
+    router.register(Endpoint::Fragment { statement: STATEMENT, fragment: 5 }, 2, 21);
+    // Before, any node ended every fragment of any statement on this node and made it forget the statement.
+    for other in [NodeId(2), NodeId(3), NodeId(0)] {
+        assert_eq!(router.route(other, end(None)), Route::Dropped, "{other:?}");
+    }
+    let filter = SqlFrame::Filter {
+        statement: STATEMENT,
+        fragment: 5,
+        column: "c".into(),
+        filter: Bytes::default(),
+    };
+    assert_eq!(router.route(NodeId(3), filter.clone()), Route::To { shard: 2, mailbox: 21 });
+    // The end of one fragment still comes from the node that runs it.
+    assert_eq!(router.route(NodeId(3), end(Some(5))), Route::Each(vec![(2, 21)]));
+    assert_eq!(router.route(COORDINATOR, end(None)), Route::Each(vec![(2, 21)]));
+    assert_eq!(router.route(NodeId(3), filter), Route::Dropped, "the statement ended");
+}
+
+#[test]
 fn a_frame_that_comes_before_its_endpoint_waits_for_it() {
     let mut router = Router::default();
     let credit =
@@ -164,6 +229,24 @@ fn the_frames_of_an_ended_statement_are_dropped_and_none_waits_for_it() {
 }
 
 #[test]
+fn an_end_that_comes_before_a_fragment_listens_tells_it_the_statement_is_over() {
+    // The coordinator met its `LIMIT` while this node still opened the fragment: its end and its credit came first.
+    let mut router = Router::default();
+    let credit =
+        credit_to_wire(STATEMENT, 0, CreditFrame { attempt: 1, exchange: 1, sender: 4, bytes: 9 });
+    assert_eq!(router.route(NodeId(1), credit), Route::Held);
+    assert!(!router.has_ended(STATEMENT));
+    assert_eq!(router.route(NodeId(1), end(None)), Route::Each(Vec::new()));
+    assert_eq!(router.held_frames(), 0, "the credit went with the statement");
+    // The fragment that listens now would get no credit and no end: it learns the statement is over instead.
+    let released =
+        router.register(Endpoint::Sender { statement: STATEMENT, exchange: 1, sender: 4 }, 1, 7);
+    assert!(released.is_empty());
+    assert!(router.has_ended(STATEMENT));
+    assert!(!router.has_ended(STATEMENT + 1), "another statement runs on");
+}
+
+#[test]
 fn a_retry_on_the_same_node_keeps_its_route_when_the_old_attempts_inbox_goes() {
     let mut router = Router::default();
     let fragment = Endpoint::Fragment { statement: STATEMENT, fragment: 4 };
@@ -176,6 +259,57 @@ fn a_retry_on_the_same_node_keeps_its_route_when_the_old_attempts_inbox_goes() {
     // The new attempt's own inbox going takes the route away.
     router.unregister(&fragment, 1, 9);
     assert_eq!(router.route(NodeId(3), end(Some(4))), Route::Held);
+}
+
+fn early_batch(statement: u128, bytes: usize) -> SqlFrame {
+    SqlFrame::Batch(SqlBatch {
+        statement,
+        exchange: 1,
+        sender: 0,
+        partition: 0,
+        attempt: 1,
+        piece: 0,
+        seq: 0,
+        last_of_piece: false,
+        last_of_sender: false,
+        body: SqlBatchBody::Rows(Bytes::copy_from_slice(&vec![0; bytes])),
+    })
+}
+
+#[test]
+fn frames_of_statements_that_never_come_to_the_node_wait_within_the_nodes_bounds() {
+    use teseladb_server::sql_exchange::{MAX_HELD_BYTES_ON_NODE, MAX_HELD_FRAMES_ON_NODE};
+    // Before, each statement could hold 4,096 frames and nothing bounded the statements: a peer that sent frames of
+    // made-up statements filled the node's memory, and they waited for ever.
+    let mut router = Router::default();
+    for statement in 0..(2 * MAX_HELD_FRAMES_ON_NODE as u128) {
+        router.route(NodeId(3), early_batch(statement, 16));
+        assert!(router.held_frames() <= MAX_HELD_FRAMES_ON_NODE);
+    }
+    let mut router = Router::default();
+    for statement in 0..1_000_u128 {
+        router.route(NodeId(3), early_batch(statement, 1 << 20));
+        assert!(router.held_bytes() <= MAX_HELD_BYTES_ON_NODE, "{}", router.held_bytes());
+    }
+    assert!(router.dropped_frames() > 0);
+}
+
+#[test]
+fn the_frames_that_wait_longest_go_first_and_a_new_statement_still_gets_its_early_frames() {
+    use teseladb_server::sql_exchange::MAX_HELD_FRAMES_ON_NODE;
+    let mut router = Router::default();
+    for statement in 0..(MAX_HELD_FRAMES_ON_NODE as u128) {
+        assert_eq!(router.route(NodeId(3), early_batch(statement, 0)), Route::Held);
+    }
+    let fresh = u128::MAX;
+    assert_eq!(router.route(NodeId(3), early_batch(fresh, 0)), Route::Held, "room made");
+    let receiver = |statement| Endpoint::Receiver { statement, exchange: 1, partition: 0 };
+    assert!(router.register(receiver(0), 0, 1).is_empty(), "the oldest went");
+    assert_eq!(router.register(receiver(fresh), 0, 2).len(), 1);
+    assert_eq!(router.register(receiver(1), 0, 3).len(), 1, "the next oldest stays");
+    assert_eq!(router.held_frames(), MAX_HELD_FRAMES_ON_NODE - 2);
+    router.forget(2);
+    assert_eq!(router.held_frames(), MAX_HELD_FRAMES_ON_NODE - 3);
 }
 
 #[test]

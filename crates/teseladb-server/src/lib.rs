@@ -17,6 +17,7 @@ pub mod admin_tenant_state;
 pub mod admin_tenants;
 pub mod archive_cleanup;
 pub mod archive_job;
+pub mod archive_keys;
 pub mod archive_metrics;
 pub mod archive_reads;
 pub mod at_rest;
@@ -683,7 +684,7 @@ pub fn start(
     cfg.startup_log = node::StartupLog::new(move |msg, fields| steps.info(msg, fields));
     if o.insecure {
         match at_rest::from_opts(&o.at_rest, kmip_key, None) {
-            Ok(e) => encrypt(&mut cfg, e),
+            Ok(e) => encrypt(&mut cfg, e, None),
             Err(e) => {
                 let _ = writeln!(err, "teseladb: {e}");
                 return 1;
@@ -940,7 +941,8 @@ fn secure(
         ..client_config(o)
     });
     cfg.clustertime_sealer = teseladb_auth::clustertime::KeySealer::new(&pki.master_key.0);
-    encrypt(cfg, at_rest::from_opts(&o.at_rest, kmip_key, Some(&pki.master_key.0))?);
+    let encryption = at_rest::from_opts(&o.at_rest, kmip_key, Some(&pki.master_key.0))?;
+    encrypt(cfg, encryption, Some(&pki.master_key.0));
     cfg.peer_tls = Some(peer_tls);
     cfg.enroller = Some(enroll::Enroller::new(&pki));
     Ok(pki.summary())
@@ -973,9 +975,19 @@ fn keytab(name: &str) -> Result<Vec<teseladb_auth::kerberos::ServiceKey>, String
 }
 
 /// The storage of every core sealed with `encryption` (013 FR-015).
-fn encrypt(cfg: &mut NodeConfig, encryption: Option<teseladb_crypto::at_rest::Encryption>) {
-    // The cold tier's objects are sealed with the same ring (025 FR-066).
+fn encrypt(
+    cfg: &mut NodeConfig,
+    encryption: Option<teseladb_crypto::at_rest::Encryption>,
+    cluster: Option<&[u8; 32]>,
+) {
+    // The cold tier's objects are sealed with the cluster's archive keys, which this ring wraps
+    // for the node and the PKI's derived ring for every node (025 FR-066, `archive_keys`).
     if let Some(a) = cfg.client.as_mut().and_then(|c| c.archive.as_mut()) {
+        // Every node with a PKI has the shared ring, one without encryption at rest too: it takes
+        // the keys through it, reads and seals the objects with them.
+        let mode =
+            encryption.as_ref().map_or(teseladb_crypto::at_rest::CipherMode::Gcm, |e| e.0.mode());
+        a.shared = cluster.map(|c| crate::archive_keys::shared_ring(c, mode));
         a.encryption = encryption.clone();
     }
     cfg.lsm.encryption = encryption.clone();

@@ -143,6 +143,11 @@ struct AccountInner {
 
 impl Drop for AccountInner {
     fn drop(&mut self) {
+        // The buffers still charged to the statement (its answer's batches, read after its operators went) find no
+        // account when they are freed: what they hold leaves the shard's share now, or it would stay there for good.
+        if let Some(share) = &self.share {
+            share.sub(self.used.get());
+        }
         let key = self.key;
         // A thread that ends drops its registry first; nothing is left to free then.
         let _ = REGISTRY.try_with(|registry| {

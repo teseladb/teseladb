@@ -29,7 +29,8 @@ use crate::window::WindowOperator;
 pub const TOP_K_MAX_ROWS: usize = 1 << 16;
 
 /// The operator of an aggregation a limit above it bounds, giving `schema`; `None` when it has no bound or the bound
-/// does not apply to its half (the top-k runs whole on one shard).
+/// does not apply to its half (a top-k bounds the whole aggregation and its partial half; its final half merges the
+/// candidates whole).
 fn limited_aggregate(
     spec: &AggregateSpec,
     schema: &SchemaRef,
@@ -40,7 +41,7 @@ fn limited_aggregate(
             Box::new(DistinctLimit::try_new(keys, &spec.input_schema, Rc::clone(schema), limit)?)
         }
         Some(AggregateLimit::TopK { limit, options })
-            if spec.mode == AggregateMode::Single && spec.aggregates.len() <= 1 =>
+            if spec.mode != AggregateMode::Final && spec.aggregates.len() <= 1 =>
         {
             let [(key, _)] = spec.group_by.as_slice() else { return Ok(None) };
             let value = match spec.aggregates.first() {

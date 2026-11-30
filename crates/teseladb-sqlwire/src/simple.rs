@@ -5,7 +5,7 @@
 //! and the cleaning ones, which close the connection's statements and portals. Copies and writes are refused with
 //! `0A000`. The rest goes to the engine.
 
-use crate::connection::Connection;
+use crate::connection::{Connection, Paused, Sent, Then};
 use crate::engine::{Engine, Outcome};
 use crate::errors::{SqlError, sqlstate};
 use crate::messages::{Backend, FieldDescription, TxStatus};
@@ -149,25 +149,31 @@ pub fn split(text: &str) -> Vec<&str> {
     out
 }
 
-/// Whether a statement holds only blanks and comments.
+/// Whether a statement holds only blanks and comments. A statement of symbols alone is not blank: it is the
+/// engine's to refuse as an error of syntax.
 pub fn is_blank(statement: &str) -> bool {
-    words(statement).next().is_none()
+    skip_blanks(statement).is_empty()
+}
+
+/// `text` after its leading blanks and comments; a comment that does not end takes the rest.
+fn skip_blanks(mut rest: &str) -> &str {
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix("--") {
+            rest = after.split_once('\n').map_or("", |(_, r)| r);
+        } else if let Some(after) = rest.strip_prefix("/*") {
+            rest = after.split_once("*/").map_or("", |(_, r)| r);
+        } else {
+            return rest;
+        }
+    }
 }
 
 /// The words of a statement outside its comments, lowercased, up to its first quote or symbol.
 fn words(statement: &str) -> impl Iterator<Item = String> + '_ {
     let mut rest = statement;
     std::iter::from_fn(move || {
-        loop {
-            rest = rest.trim_start();
-            if let Some(after) = rest.strip_prefix("--") {
-                rest = after.split_once('\n').map_or("", |(_, r)| r);
-            } else if let Some(after) = rest.strip_prefix("/*") {
-                rest = after.split_once("*/").map_or("", |(_, r)| r);
-            } else {
-                break;
-            }
-        }
+        rest = skip_blanks(rest);
         let end = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
         if end == 0 {
             return None;
@@ -184,7 +190,9 @@ pub fn classify(statement: &str) -> Kind {
     let first = w.first().map(String::as_str);
     let second = w.get(1).map(String::as_str);
     match (first, second) {
-        (None, _) => Kind::Empty,
+        (None, _) if is_blank(statement) => Kind::Empty,
+        // Symbols without a word: the engine refuses them with their syntax error.
+        (None, _) => Kind::Run,
         (Some("begin"), _) => Kind::Begin("BEGIN"),
         (Some("start"), Some("transaction")) => Kind::Begin("START TRANSACTION"),
         (Some("commit" | "end"), _) => Kind::End("COMMIT"),
@@ -277,9 +285,27 @@ impl Connection {
         let statements = split(text);
         if statements.iter().all(|s| is_blank(s)) {
             self.send(&Backend::EmptyQueryResponse);
-        } else {
-            for statement in statements.into_iter().filter(|s| !is_blank(s)) {
-                if let Err(e) = self.simple_statement(statement, engine) {
+            let tx = self.tx;
+            self.send(&Backend::ReadyForQuery(tx));
+            return;
+        }
+        let statements =
+            statements.into_iter().filter(|s| !is_blank(s)).map(str::to_owned).collect();
+        self.simple_statements(statements, engine);
+    }
+
+    /// Runs `statements` of a simple query in order until the first error, and ends the query with
+    /// `ReadyForQuery`; a result that fills the output pauses them, and [`Connection`] goes on with the rest.
+    pub(crate) fn simple_statements(&mut self, statements: Vec<String>, engine: &mut dyn Engine) {
+        let mut rest = statements.into_iter();
+        while let Some(statement) = rest.next() {
+            match self.simple_statement(&statement, engine) {
+                Ok(None) => {}
+                Ok(Some(paused)) => {
+                    self.paused = Some(Paused { then: Then::Simple(rest.collect()), ..paused });
+                    return;
+                }
+                Err(e) => {
                     self.send(&e.response());
                     break;
                 }
@@ -289,26 +315,41 @@ impl Connection {
         self.send(&Backend::ReadyForQuery(tx));
     }
 
+    /// Runs one statement of a simple query; the result whose rows stopped at a full output, if they did.
     fn simple_statement(
         &mut self,
         statement: &str,
         engine: &mut dyn Engine,
-    ) -> Result<(), SqlError> {
+    ) -> Result<Option<Paused>, SqlError> {
         let kind = classify(statement);
         if let Some(tag) = answer_itself(self, &kind, engine)? {
             self.send(&Backend::CommandComplete(tag));
-            return Ok(());
+            return Ok(None);
         }
         match self.run(statement, &[], engine)? {
             Outcome::Command(tag) => self.send(&Backend::CommandComplete(tag)),
             Outcome::Rows { columns, mut rows } => {
+                crate::connection::check_columns(&columns)?;
                 self.send(&row_description(&columns, &[]));
                 let ctx = self.context(engine);
-                let mut sent = 0;
-                self.send_rows(rows.as_mut(), &columns, &[], 0, &mut sent, ctx)?;
+                let (mut sent, mut this_time) = (0, 0);
+                let stop = self.send_rows(
+                    rows.as_mut(),
+                    &columns,
+                    &[],
+                    0,
+                    &mut sent,
+                    &mut this_time,
+                    ctx,
+                )?;
+                if stop == Sent::Full {
+                    let then = Then::Simple(Vec::new());
+                    let formats = Vec::new();
+                    return Ok(Some(Paused { rows, columns, formats, sent, this_time, then }));
+                }
                 self.send(&Backend::CommandComplete(format!("SELECT {sent}")));
             }
         }
-        Ok(())
+        Ok(None)
     }
 }

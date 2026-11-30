@@ -9,6 +9,7 @@ use teseladb_router::read_pref::{
     Coordinator, Mode, ReadPreference, Replica, candidates, sql_leaf_placement,
 };
 use teseladb_router::table::RouteEntry;
+use teseladb_txn::causal::ReadMark;
 use teseladb_types::NodeId;
 
 use crate::routes::NodeTags;
@@ -28,11 +29,37 @@ pub fn reads_replicas(pref: Option<&ReadPreference>) -> Option<bool> {
     }
 }
 
+/// The read preference that places a statement's leaf fragments on replicas: `pref` when it reads replicas
+/// ([`reads_replicas`]) and the statement's read concern is not `linearizable`, which reads the leaders whatever its
+/// preference (025 FR-081): a replica at a mark the leaders closed seconds ago would miss writes confirmed before the
+/// statement began. `None`: every fragment on its range's leader.
+#[must_use]
+pub fn replica_preference(
+    pref: Option<&ReadPreference>,
+    linearizable: bool,
+) -> Option<&ReadPreference> {
+    pref.filter(|p| !linearizable && reads_replicas(Some(p)).is_some())
+}
+
 /// The mark of a statement on replicas whose read concern gives none: [`REPLICA_LAG_MS`] behind the clock `now`, a
 /// mark the leaders have closed; `now` while the clock is within that lag of its start.
 #[must_use]
 pub fn replica_mark(now: Hlc) -> Hlc {
     closing(now, REPLICA_LAG_MS).unwrap_or(now)
+}
+
+/// The mark a statement on replicas reads at (FR-023, T074b): the client's `atClusterTime` (a command's read mark
+/// without a window, `command`); else a mark the leaders closed ([`replica_mark`] of `now`), or the client's
+/// `afterClusterTime` (`after`) when that is later. Never the command's read mark of an `afterClusterTime` or a
+/// `snapshot` read, which is the clock now: no follower has closed it, so under `secondary` every fragment would
+/// wait for the leaders' lag, and under the other modes go to the leader.
+#[must_use]
+pub fn replica_statement_mark(command: Option<ReadMark>, after: Option<Hlc>, now: Hlc) -> Hlc {
+    let closed = replica_mark(now);
+    match command {
+        Some(given) if given.uncertain_to.is_none() => given.at,
+        _ => after.map_or(closed, |after| after.max(closed)),
+    }
 }
 
 /// The node whose replica of range `e` a fragment of a statement with `pref` reads: the first replica the preference
@@ -57,6 +84,43 @@ pub fn replica_node(
         .collect();
     let secondary = pref.mode == Mode::Secondary;
     candidates(pref, &replicas).into_iter().find(|n| !(secondary && e.leader_hint == Some(*n)))
+}
+
+/// The node that runs the next attempt of a leaf fragment of a statement with `pref` on range `e`, whose attempt on
+/// `failed` ended or whose node was lost (025 T074b, FR-055): another replica the preference picks (its tag sets,
+/// this node `me` first), never `failed` nor a node of `gone`, and not the leader while such a replica is left. When
+/// none is left, the leader under `secondaryPreferred` or `nearest` (if it is not gone), and `None` under `secondary`,
+/// which never reads the leader: the statement then fails with a retryable error. The attempt reads at the
+/// statement's mark, as the first did.
+#[must_use]
+pub fn retry_replica(
+    pref: &ReadPreference,
+    e: &RouteEntry,
+    (me, tags): (NodeId, &NodeTags),
+    gone: &std::collections::BTreeSet<NodeId>,
+    failed: NodeId,
+) -> Option<NodeId> {
+    let usable = |n: NodeId| n != failed && !gone.contains(&n);
+    let followers: Vec<Replica> = e
+        .voters
+        .iter()
+        .copied()
+        .filter(|&n| usable(n) && e.leader_hint != Some(n))
+        .map(|node| Replica {
+            node,
+            leader: false,
+            latency_ms: u64::from(node != me),
+            tags: tags.get(&node).cloned().unwrap_or_default(),
+        })
+        .collect();
+    let among_followers = ReadPreference { mode: Mode::Secondary, ..pref.clone() };
+    if let Some(&node) = candidates(&among_followers, &followers).first() {
+        return Some(node);
+    }
+    if pref.mode == Mode::Secondary {
+        return None;
+    }
+    e.leader_hint.filter(|&leader| usable(leader))
 }
 
 /// Whether the fragments of a statement read replicas at a mark the leaders closed, and then whether a range's leader
@@ -147,6 +211,7 @@ pub fn learner_node(ask: &LearnerAsk<'_>, e: &RouteEntry, learners: &[NodeId]) -
 #[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
+    use teseladb_txn::uncertainty::window_end;
 
     fn entry(leader: u64) -> RouteEntry {
         RouteEntry {
@@ -183,6 +248,45 @@ mod tests {
     }
 
     #[test]
+    fn a_retried_fragment_goes_to_another_replica_and_to_the_leader_only_where_the_preference_lets_it()
+     {
+        use std::collections::BTreeSet;
+        let tags = NodeTags::new();
+        let e = entry(1);
+        let none = BTreeSet::new();
+        // The attempt on follower 2 failed: follower 3 runs the next one, under every mode that reads replicas.
+        for mode in [Mode::Secondary, Mode::SecondaryPreferred, Mode::Nearest] {
+            let next = retry_replica(&pref(mode), &e, (NodeId(1), &tags), &none, NodeId(2));
+            assert_eq!(next, Some(NodeId(3)), "{mode:?}");
+        }
+        // Follower 3 lost too: no follower is left.
+        let gone = BTreeSet::from([NodeId(3)]);
+        let at = (NodeId(1), &tags);
+        assert_eq!(retry_replica(&pref(Mode::Secondary), &e, at, &gone, NodeId(2)), None);
+        assert_eq!(
+            retry_replica(&pref(Mode::SecondaryPreferred), &e, at, &gone, NodeId(2)),
+            Some(NodeId(1)),
+            "the leader as the last resort"
+        );
+        assert_eq!(retry_replica(&pref(Mode::Nearest), &e, at, &gone, NodeId(2)), Some(NodeId(1)));
+        // A leader that is gone is no resort either.
+        let all = BTreeSet::from([NodeId(1), NodeId(3)]);
+        assert_eq!(retry_replica(&pref(Mode::Nearest), &e, at, &all, NodeId(2)), None);
+        // The preference's tags still choose among the followers left.
+        let mut tagged_nodes = NodeTags::new();
+        tagged_nodes.insert(NodeId(3), vec![("dc".to_owned(), "b".to_owned())]);
+        let four =
+            RouteEntry { voters: vec![NodeId(1), NodeId(2), NodeId(3), NodeId(4)], ..entry(1) };
+        let tagged = ReadPreference {
+            mode: Mode::Secondary,
+            max_staleness_ms: None,
+            tag_sets: vec![Some(vec![("dc".to_owned(), "b".to_owned())])],
+        };
+        let next = retry_replica(&tagged, &four, (NodeId(1), &tagged_nodes), &none, NodeId(2));
+        assert_eq!(next, Some(NodeId(3)), "the follower of the tags, not node 4");
+    }
+
+    #[test]
     fn only_the_modes_that_read_followers_read_replicas_and_secondary_never_the_leader() {
         assert_eq!(reads_replicas(None), None);
         assert_eq!(reads_replicas(Some(&pref(Mode::Primary))), None);
@@ -190,6 +294,20 @@ mod tests {
         assert_eq!(reads_replicas(Some(&pref(Mode::Secondary))), Some(false));
         assert_eq!(reads_replicas(Some(&pref(Mode::SecondaryPreferred))), Some(true));
         assert_eq!(reads_replicas(Some(&pref(Mode::Nearest))), Some(true));
+    }
+
+    /// 025 FR-081: `linearizable` goes to the leaders, as in the router, whatever the read preference.
+    #[test]
+    fn a_linearizable_statement_reads_the_leaders_whatever_its_read_preference() {
+        for mode in [Mode::Secondary, Mode::SecondaryPreferred, Mode::Nearest] {
+            let p = pref(mode);
+            assert_eq!(replica_preference(Some(&p), false), Some(&p), "{mode:?}");
+            assert_eq!(replica_preference(Some(&p), true), None, "{mode:?} linearizable");
+        }
+        for mode in [Mode::Primary, Mode::PrimaryPreferred] {
+            assert_eq!(replica_preference(Some(&pref(mode)), false), None, "{mode:?}");
+        }
+        assert_eq!(replica_preference(None, false), None);
     }
 
     fn analytics() -> Vec<(String, String)> {
@@ -281,5 +399,28 @@ mod tests {
         const { assert!(REPLICA_LAG_MS > CLOSED_LAG_MS) };
         let young = Hlc { physical: 10, logical: 0 };
         assert_eq!(replica_mark(young), young);
+    }
+
+    /// FR-023 (lane R8): on replicas, `afterClusterTime` is the client's mark, not the clock now the command's read
+    /// mark raised it to; `atClusterTime` is the client's.
+    #[test]
+    fn a_statement_on_replicas_reads_at_the_clients_mark_or_one_the_leaders_closed() {
+        let now = Hlc { physical: 1_700_000_000_000, logical: 9 };
+        let closed = replica_mark(now);
+        let windowed =
+            |at: Hlc, learned| ReadMark { at, learned, uncertain_to: Some(window_end(at)) };
+        let old = Hlc { physical: now.physical - 60_000, logical: 2 };
+        let fresh = Hlc { physical: now.physical - 10, logical: 0 };
+        // `afterClusterTime` alone: the command's read mark is the clock now.
+        assert_eq!(replica_statement_mark(Some(windowed(now, false)), Some(old), now), closed);
+        assert_eq!(replica_statement_mark(Some(windowed(now, false)), Some(fresh), now), fresh);
+        // `snapshot` without `atClusterTime`: a mark the leaders closed, at least `afterClusterTime`.
+        assert_eq!(replica_statement_mark(Some(windowed(now, true)), None, now), closed);
+        assert_eq!(replica_statement_mark(Some(windowed(now, true)), Some(fresh), now), fresh);
+        // `atClusterTime`: the client's, whatever the clock.
+        let at = ReadMark { at: old, learned: true, uncertain_to: None };
+        assert_eq!(replica_statement_mark(Some(at), None, now), old);
+        // No mark of the command.
+        assert_eq!(replica_statement_mark(None, None, now), closed);
     }
 }

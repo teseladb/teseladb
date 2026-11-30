@@ -12,6 +12,11 @@
 //! groups, a hash join: `teseladb_sqlexec::keyed`) runs spread over the cores of the ranges it reads, each partition
 //! opened on its node with its own `SqlFragment` frame (`crate::sql_stage`), and the coordinator gathers what the
 //! partitions give (T225).
+//!
+//! `EXPLAIN` shows the stages this cut opens ([`stages`], the same walk with nothing opened), and `EXPLAIN ANALYZE`
+//! runs the statement as it runs ([`run_counted`]): the coordinator counts its own operators, and each fragment and
+//! partition counts its operators where it runs and tells them in its `SqlEnd`, which [`counters_of`] maps back to
+//! their stage (FR-039).
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,26 +31,35 @@ use teseladb_keys::Hlc;
 use teseladb_meta::catalog::Namespace;
 use teseladb_raftlog::Disk;
 use teseladb_range::read::ReadConcern;
-use teseladb_router::read_pref::Coordinator;
+use teseladb_router::read_pref::{Coordinator, ReadPreference};
 use teseladb_sql::catalog::TableName;
+use teseladb_sql::explain::AnalyzeCounters;
 use teseladb_sqlexec::budget::Budget;
-use teseladb_sqlexec::driver::{Advance, Node, Stepper};
+use teseladb_sqlexec::counters::RemoteCounters;
+use teseladb_sqlexec::driver::{Advance, Node, PlanStats, Stepper};
 use teseladb_sqlexec::exchange::{CreditFrame, ExchangeReceiver};
-use teseladb_sqlexec::fragment::StatementSpec;
+use teseladb_sqlexec::fragment::{FragmentSpec, StatementSpec};
 use teseladb_sqlexec::fragment_plan::scan_fragment;
 use teseladb_sqlexec::keyed::KeyedCut;
-use teseladb_sqlexec::leaf::{LeafCut, LeafFactory, instantiate_spread};
+use teseladb_sqlexec::leaf::{
+    LeafCut, LeafFactory, instantiate_spread, instantiate_spread_counted, scan_operators,
+};
 use teseladb_sqlexec::operator::{Batch, Inputs, IoRequest, Operator, StatementEnv, Step};
 use teseladb_sqlexec::physical_planner::{OperatorSpec, PhysicalPlan, ScanFactory, ScanSpec};
-use teseladb_sqlexec::stage::RangeInfo;
+use teseladb_sqlexec::source::BatchSource;
+use teseladb_sqlexec::spread_stages::{LeafStage, SpreadStages, hash_exchange};
+use teseladb_sqlexec::stage::{RangeInfo, StagedPlan};
 use teseladb_sqlplan::common::{Result, SqlError, TableReference};
 use teseladb_types::{Bytes, GroupId, NodeId};
 use teseladb_wire::commands::Backend;
-use teseladb_wire::commands::sql::SqlJob;
+use teseladb_wire::commands::sql::{SqlJob, TableData};
+use teseladb_wire::error::CommandError;
 
 use crate::backend::ServerBackend;
+use crate::routes::{NodeTags, SharedRoutes};
 use crate::spill::{ShardSpillDisk, SpillDisk, TempStore};
 use crate::sql::driver::{Control, StepOptions};
+use crate::sql::peers::Watch;
 use crate::sql::spill::{self as sql_spill, SqlSpill};
 use crate::sql::{mark, metrics, replica};
 use crate::sql_exchange::{self, Endpoint, Inbox, batch_from_wire, credit_to_wire};
@@ -110,6 +124,12 @@ pub struct Placement {
     /// With a read preference that reads replicas (T074b): its fragments run on the replicas it picked and read them
     /// at the mark, and whether a range's leader may serve it when the replica cannot.
     replica: Option<bool>,
+    /// The node's routing table, where a fragment whose node was lost or whose range's leader moved finds the node
+    /// that runs its next attempt.
+    routes: SharedRoutes,
+    /// With a read preference that reads replicas: the preference and the nodes' tags, which place a fragment's next
+    /// attempt on another replica (T074b, FR-055).
+    prefer: Option<(ReadPreference, Arc<NodeTags>)>,
 }
 
 impl Placement {
@@ -131,6 +151,63 @@ impl Placement {
         matches!(&plan.op, OperatorSpec::Scan(scan) if !scan.ranges.is_empty())
             || plan.inputs.iter().any(|input| self.spreads(input))
     }
+
+    /// Where `table`, as the statement names it, is, when fragments read its ranges.
+    fn place_of(&self, table: &TableReference) -> Option<&TablePlace> {
+        table_of(table, &self.database)
+            .and_then(|name| self.tables.get(&name))
+            .filter(|place| !place.ranges.is_empty())
+    }
+
+    /// The cores of the nodes that hold the ranges of `scans`: a keyed stage runs where its rows already are. One
+    /// core alone runs nothing spread: the coordinator keeps the stage.
+    fn partitions_of(&self, scans: &[&ScanSpec]) -> Vec<(u32, u32)> {
+        let mut all = BTreeSet::new();
+        for scan in scans {
+            let Some(place) = self.place_of(&scan.table) else { return Vec::new() };
+            all.extend(
+                place.ranges.iter().map(|range| (node_u32(range.node), u32::from(range.core))),
+            );
+        }
+        if all.len() < 2 {
+            return Vec::new();
+        }
+        all.into_iter().collect()
+    }
+
+    /// Where `spec`'s table is and the fragment that reads each of its ranges when the coordinator's scan seam reads
+    /// it through fragments; `None` when the coordinator reads it (no ranges, or a column whose type cannot travel).
+    fn seam_fragment(
+        &self,
+        spec: &ScanSpec,
+        batch_rows: u32,
+    ) -> Option<(&TablePlace, FragmentSpec)> {
+        let place = self.place_of(&spec.table)?;
+        let fragment =
+            scan_fragment(spec, &place.collection, place.schema_version, batch_rows).ok()?;
+        Some((place, fragment))
+    }
+}
+
+/// The leaf of `place`'s ranges as `EXPLAIN` shows it: its fragments, numbered from `first`, run `operators` and
+/// send through `exchange`.
+fn leaf_stage(
+    place: &TablePlace,
+    operators: Vec<OperatorSpec>,
+    first: u32,
+    exchange: u32,
+) -> LeafStage {
+    LeafStage {
+        collection: place.collection.clone(),
+        ranges: place
+            .ranges
+            .iter()
+            .map(|range| RangeInfo { id: range.id, node: node_u32(range.node), rows: 0 })
+            .collect(),
+        operators,
+        first_fragment: first,
+        exchange,
+    }
 }
 
 fn node_u32(node: NodeId) -> u32 {
@@ -148,16 +225,15 @@ fn table_of(reference: &TableReference, database: &str) -> Option<TableName> {
 /// The ranges of the keys `[start, end)` as `backend`'s routing table cuts them, each on its leader, or, with a read
 /// preference that reads replicas (T074b), on the replica the preference picks. A statement that came to a non-voting
 /// node or whose preference names tags (`learners`, 025 FR-081) reads, before any of those, the learner replica of a
-/// non-voting node of the tags where the range has one.
+/// non-voting node of the tags where the range has one. `prefer` is [`replica::replica_preference`]'s.
 fn ranges_of(
     backend: &ServerBackend,
-    (me, learners): (NodeId, Option<&replica::LearnerAsk<'_>>),
+    (me, learners, prefer): (NodeId, Option<&replica::LearnerAsk<'_>>, Option<&ReadPreference>),
     start: &[u8],
     end: &[u8],
 ) -> Vec<RangePlace> {
     let mut out = Vec::new();
     let mut from = start.to_vec();
-    let prefer = backend.read_preference().filter(|p| replica::reads_replicas(Some(p)).is_some());
     let tags = prefer.map(|_| backend.node_tags());
     while from.as_slice() < end {
         let Some(entry) = backend.routes().lookup(&from) else { break };
@@ -210,7 +286,12 @@ fn range_rows(backend: &mut ServerBackend, coll: (u32, u32), range: &RangePlace)
 }
 
 /// Where the tables of `job` are, read with `backend` (the command's), with the mark its reads are at.
-pub fn placement(backend: &mut ServerBackend, job: &SqlJob) -> Placement {
+///
+/// # Errors
+///
+/// What a range's leader answered when a `linearizable` statement asked it for its mark (a leadership it could not
+/// confirm within the statement's time).
+pub fn placement(backend: &mut ServerBackend, job: &SqlJob) -> Result<Placement, CommandError> {
     let me = backend.node_id();
     // A statement that came to a non-voting node, or whose preference names tags, reads the learners of the
     // non-voting nodes of those tags (025 FR-081).
@@ -218,28 +299,35 @@ pub fn placement(backend: &mut ServerBackend, job: &SqlJob) -> Placement {
     let all_tags = backend.node_tags();
     let pref = backend.read_preference().cloned();
     let own_tags = all_tags.get(&me).cloned().unwrap_or_default();
+    let linearizable = matches!(job.concern, ReadConcern::Linearizable);
     let ask = replica::LearnerAsk {
         here: Coordinator { node: me, non_voting: non_voting.contains(&me), tags: &own_tags },
         pref: pref.as_ref(),
-        linearizable: matches!(job.concern, ReadConcern::Linearizable),
+        linearizable,
         non_voting: non_voting.as_slice(),
         tags: &all_tags,
     };
     let learners = ask.applies().then_some(&ask);
+    // `linearizable` reads the leaders whatever the preference (FR-081).
+    let prefer = replica::replica_preference(pref.as_ref(), linearizable);
     let mut tables = BTreeMap::new();
     for table in &job.tables {
+        // The measurements of a time series were read and unpacked by the command: no fragment reads its buckets.
+        if matches!(table.data, TableData::Documents(_)) {
+            continue;
+        }
         let ns = Namespace { db: table.name.database.clone(), coll: table.name.collection.clone() };
         let Ok(Some(entry)) = backend.collection(&ns) else { continue };
         let (start, end) = teseladb_wire::commands::query::documents_of(&entry);
         let statistics = statistics_allowed(
-            (backend.read_mark().is_some(), job.concern, replica::reads_replicas(pref.as_ref())),
+            (backend.read_mark().is_some(), job.concern, replica::reads_replicas(prefer)),
             || backend.counts_stand_for_documents(entry.id, (start.as_slice(), end.as_slice())),
         );
         let spans = teseladb_wire::commands::partition_spans(backend, &start, &end)
             .unwrap_or_else(|| vec![(start, end)]);
         let mut ranges: Vec<RangePlace> = spans
             .iter()
-            .flat_map(|(start, end)| ranges_of(backend, (me, learners), start, end))
+            .flat_map(|(start, end)| ranges_of(backend, (me, learners, prefer), start, end))
             .collect();
         if counts_rows(job.tables.len()) {
             for range in &mut ranges {
@@ -255,11 +343,8 @@ pub fn placement(backend: &mut ServerBackend, job: &SqlJob) -> Placement {
         );
     }
     let nodes = tables.values().flat_map(|table| table.ranges.iter().map(|range| range.node));
-    let replica = replica::replicas_read(
-        nodes,
-        non_voting.as_slice(),
-        replica::reads_replicas(pref.as_ref()),
-    );
+    let replica =
+        replica::replicas_read(nodes, non_voting.as_slice(), replica::reads_replicas(prefer));
     // Fragments on replicas or learners read no view of a leader: they read their rows.
     if replica.is_some() {
         for table in tables.values_mut() {
@@ -267,20 +352,29 @@ pub fn placement(backend: &mut ServerBackend, job: &SqlJob) -> Placement {
         }
     }
     let mark = match replica {
-        // On replicas: the command's mark, or one the leaders closed (T074b).
-        Some(_) => backend
-            .read_mark()
-            .map_or_else(|| replica::replica_mark(backend.cluster_mark()), |mark| mark.at),
-        None => statement_mark(backend, job.concern, &tables),
+        // On replicas: the client's mark, or one the leaders closed (T074b, FR-081).
+        Some(_) => {
+            let command = backend.read_mark();
+            let now = backend.cluster_mark();
+            let mark = replica::replica_statement_mark(command, job.after_cluster_time, now);
+            // A `snapshot` read answers the mark it read at as its cursor's `atClusterTime`.
+            if let Some(given) = command.filter(|given| given.at != mark) {
+                backend.set_read_mark(Some(teseladb_txn::causal::ReadMark { at: mark, ..given }));
+            }
+            mark
+        }
+        None => statement_mark(backend, job.concern, &tables)?,
     };
-    Placement {
+    Ok(Placement {
         me,
         tables,
         database: job.database.clone(),
         user: job.user.as_ref().map(|user| (user.user.clone(), user.db.clone())),
         mark,
         replica,
-    }
+        routes: backend.routes().clone(),
+        prefer: pref.filter(|_| replica.is_some()).map(|p| (p, Arc::clone(&all_tags))),
+    })
 }
 
 /// The one mark every fragment of a statement reads its range at (FR-023, T075): the command's when its read concern
@@ -289,18 +383,30 @@ pub fn placement(backend: &mut ServerBackend, job: &SqlJob) -> Placement {
 /// views ([`mark::closed_statement_mark`]): every write answered in them and every commit of this session is at or
 /// below it, and the fragments read their pieces from the views on their own threads. Else the node's clock now,
 /// which has seen the cluster time the client sent and every commit of this node, as an aggregation over several
-/// ranges would read.
+/// ranges would read. Under `linearizable`, the highest mark the leaders of its ranges give once each confirmed its
+/// leadership as a `linearizable` read of the router does (ReadIndex, [`ServerBackend::linearizable_mark`]): every
+/// write confirmed before the statement began is at or below it, even from a leader whose clock is ahead of this one.
 fn statement_mark(
     backend: &mut ServerBackend,
     concern: ReadConcern,
     tables: &BTreeMap<TableName, TablePlace>,
-) -> Hlc {
+) -> Result<Hlc, CommandError> {
     if let Some(mark) = backend.read_mark() {
-        return mark.at;
+        return Ok(mark.at);
+    }
+    if concern == ReadConcern::Linearizable {
+        let mut seen = BTreeSet::new();
+        let keys: Vec<Vec<u8>> = tables
+            .values()
+            .flat_map(|table| &table.ranges)
+            .filter(|range| seen.insert(range.id))
+            .map(|range| range.start.clone())
+            .collect();
+        return backend.linearizable_mark(&keys);
     }
     let now = backend.cluster_mark();
     if !matches!(concern, ReadConcern::Local | ReadConcern::Majority | ReadConcern::Available) {
-        return now;
+        return Ok(now);
     }
     let me = backend.node_id();
     let ranges: Option<Vec<(GroupId, usize)>> = tables
@@ -314,7 +420,7 @@ fn statement_mark(
     if chosen != now {
         mark::count_closed_mark();
     }
-    chosen
+    Ok(chosen)
 }
 
 /// What the coordinator of a statement keeps of its fragments.
@@ -335,6 +441,50 @@ struct Hub {
     credit: u32,
     failed: Option<SqlError>,
     starved: bool,
+    /// The nodes it sent fragments to, as this node saw them then: a loss of the link to one since runs its fragments
+    /// again elsewhere (025 FR-055).
+    peers: Watch,
+    /// The nodes lost while the statement ran: no attempt goes there again.
+    lost: BTreeSet<NodeId>,
+    /// The routing table, where a fragment's next attempt finds the node that leads its range.
+    routes: SharedRoutes,
+    /// The first key of each leaf fragment's range, to look its leader up.
+    starts: BTreeMap<u32, Vec<u8>>,
+    /// With a read preference that reads replicas: the preference and the nodes' tags.
+    prefer: Option<(ReadPreference, Arc<NodeTags>)>,
+    /// The fragments and partitions that ended well, with the counters their `SqlEnd` carried: `None` from a node
+    /// that sends none (FR-039).
+    ends: BTreeMap<u32, Option<RemoteCounters>>,
+}
+
+/// What places the next attempt of a fragment: the parts of the coordinator it reads.
+struct Retry<'a> {
+    me: NodeId,
+    routes: &'a SharedRoutes,
+    starts: &'a BTreeMap<u32, Vec<u8>>,
+    gone: &'a BTreeSet<NodeId>,
+    /// The node of each fragment's current attempt, the one that failed or was lost.
+    senders: &'a BTreeMap<u32, NodeId>,
+    prefer: Option<&'a (ReadPreference, Arc<NodeTags>)>,
+}
+
+impl Retry<'_> {
+    /// The node that runs the next attempt of `fragment`. Of a statement that reads replicas (T074b): another replica
+    /// its preference picks, the leader only under `secondaryPreferred` or `nearest` when no replica is left
+    /// ([`replica::retry_replica`]). Else its range's leader as the routing table knows it, or another of its
+    /// voters. Never a node lost during the statement.
+    fn node_for(&self, fragment: u32) -> Option<NodeId> {
+        let entry = self.routes.lookup(self.starts.get(&fragment)?)?;
+        if let Some((pref, tags)) = self.prefer {
+            let failed = self.senders.get(&fragment).copied().unwrap_or(NodeId(0));
+            return replica::retry_replica(pref, &entry, (self.me, tags), self.gone, failed);
+        }
+        entry
+            .leader_hint
+            .into_iter()
+            .chain(entry.voters.iter().copied())
+            .find(|node| !self.gone.contains(node))
+    }
 }
 
 impl Hub {
@@ -372,6 +522,7 @@ impl Hub {
                 let (exchange, id, attempt) =
                     (fragment.exchange, fragment.fragment, fragment.attempt);
                 self.senders.insert(id, to);
+                self.peers.watch(to);
                 let next =
                     self.receivers.get_mut(&exchange).map(|receiver| receiver.next_attempt(id));
                 self.send(to, frame);
@@ -411,17 +562,74 @@ impl Hub {
             self.credits(exchange);
             return;
         }
-        let out = self.coordination.on_frame(from, &frame, &|_| None);
+        if let SqlFrame::End {
+            fragment: Some(fragment),
+            reason: SqlEndReason::Done,
+            counters,
+            ..
+        } = &frame
+        {
+            // What it counted, for `EXPLAIN ANALYZE`; empty counters (an older node) are none.
+            self.ends.insert(*fragment, RemoteCounters::decode(counters));
+        }
+        // A retryable error runs the fragment again on its range's leader, which may have moved, or on another
+        // replica of a statement that reads replicas.
+        // Field by field: the coordination is borrowed apart, mutably.
+        let retry = Retry {
+            me: self.me,
+            routes: &self.routes,
+            starts: &self.starts,
+            gone: &self.lost,
+            senders: &self.senders,
+            prefer: self.prefer.as_ref(),
+        };
+        let leader_of = |fragment: u32| retry.node_for(fragment);
+        let out = self.coordination.on_frame(from, &frame, &leader_of);
         self.carry(out);
+        self.verdict();
+    }
+
+    /// The first failure of the fragments, if they failed, as the statement's.
+    fn verdict(&mut self) {
         if let Verdict::Failed(error) = self.coordination.verdict() {
             self.fail(SqlError::External(Box::new(error)));
         }
     }
 
-    /// Takes every frame that came.
+    /// The nodes it sent fragments to whose link this node lost since: their fragments run again on another node of
+    /// their ranges, or the statement fails with a retryable error (a stage other than a leaf ran there, or no other
+    /// node can run one), which frees its place, its memory and its files (025 FR-025, FR-055).
+    fn check_peers(&mut self) {
+        let lost = self.peers.take_lost();
+        if lost.is_empty() {
+            return;
+        }
+        self.lost.extend(lost.iter().copied());
+        for node in lost {
+            let retry = Retry {
+                me: self.me,
+                routes: &self.routes,
+                starts: &self.starts,
+                gone: &self.lost,
+                senders: &self.senders,
+                prefer: self.prefer.as_ref(),
+            };
+            let leader_of = |fragment: u32| retry.node_for(fragment);
+            let out = self.coordination.node_down(node, &leader_of);
+            self.carry(out);
+        }
+        self.verdict();
+    }
+
+    /// Takes every frame that came, after the losses of the links to its fragments' nodes.
     fn pump(&mut self) {
+        self.check_peers();
         while let Some((from, frame)) = self.inbox.try_recv() {
             self.take(from, frame);
+        }
+        // Frames were dropped: the statement cannot be answered whole, and ends.
+        if self.inbox.overflowed() {
+            self.fail(sql_exchange::mailbox_overflow());
         }
     }
 
@@ -516,41 +724,45 @@ struct Spread<'a> {
     /// `sqlBatchRows` as the client set it, which every leaf fragment carries (FR-029).
     client_batch_rows: Option<u32>,
     next_fragment: u32,
+    /// With `Some`, the leaves and keyed stages it opens are recorded, for `EXPLAIN ANALYZE` (FR-039).
+    stages: Option<SpreadStages>,
 }
 
 impl Spread<'_> {
     fn place_of(&self, table: &TableReference) -> Option<&TablePlace> {
-        table_of(table, &self.placement.database)
-            .and_then(|name| self.placement.tables.get(&name))
-            .filter(|place| !place.ranges.is_empty())
+        self.placement.place_of(table)
     }
 
     fn fragments(&mut self, spec: &ScanSpec) -> Result<Option<Box<dyn Operator>>> {
-        let Some(place) = self.place_of(&spec.table).cloned() else { return Ok(None) };
-        let fragment =
-            match scan_fragment(spec, &place.collection, place.schema_version, self.batch_rows) {
-                Ok(fragment) => fragment,
-                // A column whose type cannot travel: the table is read here.
-                Err(_) => return Ok(None),
-            };
-        self.open(&place, fragment, Rc::clone(&spec.schema)).map(Some)
+        // A column whose type cannot travel, or no ranges: the table is read here.
+        let placement = self.placement;
+        let Some((place, fragment)) = placement.seam_fragment(spec, self.batch_rows) else {
+            return Ok(None);
+        };
+        let operators = scan_operators(spec, &fragment);
+        self.open(place, fragment, Rc::clone(&spec.schema), operators).map(Some)
     }
 
     /// Opens a fragment of `fragment` on each range of `place`, and the receiver at the coordinator of what they send,
-    /// batches of `schema`.
+    /// batches of `schema`; each fragment runs `operators`, as `EXPLAIN` shows them.
     fn open(
         &mut self,
         place: &TablePlace,
         fragment: teseladb_sqlexec::fragment::FragmentSpec,
         schema: teseladb_columns::datatypes::SchemaRef,
+        operators: Vec<OperatorSpec>,
     ) -> Result<Box<dyn Operator>> {
+        let first = self.next_fragment;
         let exchange = self.gather_into(
             u32::try_from(place.ranges.len()).unwrap_or(u32::MAX),
-            self.next_fragment,
+            first,
             &schema,
         )?;
         let here = vec![SqlDestination { node: self.placement.me, core: this_core() }];
         self.open_leaves(place, fragment, exchange, &here)?;
+        if let Some(stages) = &mut self.stages {
+            stages.leaf(leaf_stage(place, operators, first, exchange));
+        }
         Ok(Box::new(Gathered { hub: Rc::clone(&self.hub), exchange, schema }))
     }
 
@@ -614,15 +826,26 @@ impl Spread<'_> {
         fragment.statistics =
             place.statistics && teseladb_sqlexec::statistics::counts_only(&fragment);
         let bytes = u32::try_from(self.credit).unwrap_or(u32::MAX);
+        // A probe side of a join with a broadcast build side sends to the partition on its own core.
+        let local = fragment.clone();
+        let places: Vec<(u32, u32)> =
+            outputs.iter().map(|output| (node_u32(output.node), u32::from(output.core))).collect();
         for range in &place.ranges {
             let id = self.next_fragment;
             self.next_fragment += 1;
             fragment.scan.start.clone_from(&range.start);
             fragment.scan.end.clone_from(&range.end);
+            fragment.out.kind = teseladb_sqlexec::keyed::resolve_local(
+                &local,
+                &places,
+                (node_u32(range.node), u32::from(range.core)),
+            );
             let frame = self.frame(id, fragment.encode()?, exchange, outputs);
             let mut hub = self.hub.borrow_mut();
             let (node, wire) = hub.coordination.open(range.node, frame);
             hub.senders.insert(id, node);
+            hub.peers.watch(node);
+            hub.starts.insert(id, range.start.clone());
             hub.send(node, wire);
             for partition in 0..outputs.len() {
                 let grant = CreditFrame { exchange, sender: id, attempt: 1, bytes };
@@ -649,23 +872,12 @@ impl LeafFactory for Spread<'_> {
             .place_of(&cut.scan.table)
             .cloned()
             .ok_or_else(|| SqlError::Internal(format!("no ranges of {}", cut.scan.table)))?;
-        self.open(&place, cut.spec.clone(), Rc::clone(&cut.schema))
+        self.open(&place, cut.spec.clone(), Rc::clone(&cut.schema), cut.operators.clone())
     }
 
-    /// The cores of the nodes that hold the ranges of `scans`: a keyed stage runs where its rows already are. One
-    /// core alone runs nothing spread: the coordinator keeps the stage.
+    /// The cores of the nodes that hold the ranges of `scans` ([`Placement::partitions_of`]).
     fn partitions(&self, scans: &[&ScanSpec]) -> Vec<(u32, u32)> {
-        let mut all = BTreeSet::new();
-        for scan in scans {
-            let Some(place) = self.place_of(&scan.table) else { return Vec::new() };
-            all.extend(
-                place.ranges.iter().map(|range| (node_u32(range.node), u32::from(range.core))),
-            );
-        }
-        if all.len() < 2 {
-            return Vec::new();
-        }
-        all.into_iter().collect()
+        self.placement.partitions_of(scans)
     }
 
     /// Opens the partitions of `cut` on their nodes and cores, then the fragments of its leaves, which send to them by
@@ -708,6 +920,10 @@ impl LeafFactory for Spread<'_> {
             input.exchange = exchange;
             input.first_sender = first;
             input.senders = senders;
+            // The partitions see the statement as its leaves do (FR-040), and count when it is an `EXPLAIN ANALYZE`
+            // (FR-039): `StageSpec::statement` is its first input's.
+            input.leaf.statement = self.statement.clone();
+            input.leaf.client_batch_rows = self.client_batch_rows;
             first += senders;
         }
         let first_partition = first;
@@ -724,6 +940,7 @@ impl LeafFactory for Spread<'_> {
             let mut hub = self.hub.borrow_mut();
             let (node, wire) = hub.coordination.open_stage(destination.node, frame);
             hub.senders.insert(id, node);
+            hub.peers.watch(node);
             hub.send(node, wire);
             let bytes = u32::try_from(self.credit).unwrap_or(u32::MAX);
             let grant = CreditFrame { exchange: out, sender: id, attempt: 1, bytes };
@@ -731,6 +948,21 @@ impl LeafFactory for Spread<'_> {
         }
         for ((leaf, place), input) in cut.inputs.iter().zip(&places).zip(&stage.inputs) {
             self.open_leaves(place, leaf.spec.clone(), input.exchange, &destinations)?;
+        }
+        if let Some(stages) = &mut self.stages {
+            let inputs = cut
+                .inputs
+                .iter()
+                .zip(&places)
+                .zip(&stage.inputs)
+                .map(|((leaf, place), input)| {
+                    let operators = leaf.operators.clone();
+                    let opened = leaf_stage(place, operators, input.first_sender, input.exchange);
+                    (opened, hash_exchange(leaf))
+                })
+                .collect();
+            let cores = cut.partitions.clone();
+            stages.keyed(inputs, cores, (cut.operator.clone(), first_partition, out));
         }
         self.next_fragment = first_partition + partitions;
         KEYED_STAGES.fetch_add(1, Ordering::Relaxed);
@@ -786,16 +1018,179 @@ pub fn run(
     sizes: (u64, u64),
 ) -> Result<Vec<Batch>> {
     let mut run = open(plan, scans, env, (control, temp), placement, sizes)?;
-    let mut out = Vec::new();
-    let answer = loop {
-        match run.next_batch(control, options) {
-            Ok(Some(batch)) => out.push(batch),
-            Ok(None) => break Ok(out),
-            Err(e) => break Err(e),
-        }
-    };
+    let answer = run.all(control, options);
     run.finish(answer.as_ref().err());
     answer
+}
+
+/// How long a counted run waits at most, after its last row, for the `SqlEnd` of its fragments and partitions with
+/// their counters: they send it right after their last batch.
+const ENDS_WAIT: Duration = Duration::from_secs(2);
+
+/// [`run`] for `EXPLAIN ANALYZE` (FR-039): the same cut and the same fragments, every batch, and what each operator of
+/// [`stages`] did: the coordinator's as it counted them, each leaf's and keyed stage's as their fragments and
+/// partitions counted them where they ran and told it in their `SqlEnd`. A fragment of a node that sends no counters
+/// (an older one) adds nothing.
+///
+/// # Errors
+///
+/// The error an operator or a fragment failed with; the statement's kill or deadline.
+pub fn run_counted(
+    plan: &PhysicalPlan,
+    scans: &mut dyn ScanFactory,
+    env: &Rc<StatementEnv>,
+    (control, options, temp): (&Control, StepOptions, Option<Arc<TempStore>>),
+    placement: &Placement,
+    sizes: (u64, u64),
+) -> Result<(Vec<Batch>, AnalyzeCounters)> {
+    let opening = Opening { control, temp, placement, sizes, counted: true };
+    let mut run = open_in(plan, scans, env, opening)?;
+    let answer = run.all(control, options);
+    if answer.is_ok() {
+        run.wait_for_ends(control);
+    }
+    let counters = run.counters();
+    run.finish(answer.as_ref().err());
+    answer.map(|batches| (batches, counters))
+}
+
+/// What a counted run keeps to map what its stages did back to them.
+struct Counting {
+    /// What each operator of the coordinator did.
+    stats: Rc<PlanStats>,
+    /// The leaves and keyed stages it opened, with the numbers of their fragments.
+    stages: SpreadStages,
+}
+
+/// What `EXPLAIN ANALYZE` shows of a spread run: each operator of the coordinator's stage (`stages`' last) as
+/// `coordinator` counted it, with the coordinator's `coordinator_peak` of memory; each operator of a leaf or keyed
+/// stage summed over the counters its fragments or partitions sent (`ends`, by their number), with the highest peak
+/// of memory among them. A fragment that ended without counters (an older node) adds nothing.
+pub fn counters_of(
+    stages: &SpreadStages,
+    coordinator: &PlanStats,
+    ends: &BTreeMap<u32, Option<RemoteCounters>>,
+    coordinator_peak: u64,
+) -> AnalyzeCounters {
+    let mut counters = AnalyzeCounters::default();
+    let at = stages.coordinator();
+    for (number, done) in coordinator.all().iter().enumerate() {
+        counters.record(at, number, done);
+    }
+    counters.record_peak(at, coordinator_peak);
+    for (stage, numbers) in stages.fragments() {
+        for fragment in numbers {
+            let Some(Some(remote)) = ends.get(&fragment) else { continue };
+            for (number, done) in remote.operators.iter().enumerate() {
+                counters.record(stage, number, done);
+            }
+            counters.record_peak(stage, remote.memory_peak);
+        }
+    }
+    counters
+}
+
+/// The stages `plan` runs in when its tables are spread over the ranges of `placement`, as `EXPLAIN` shows them
+/// (FR-039): the leaves and keyed stages [`run`] would open, by the same cut ([`instantiate_spread_counted`] with the
+/// same decisions of where each table is), and the coordinator's operators. Nothing is opened nor sent.
+///
+/// # Errors
+///
+/// What building the plan's operators fails with.
+pub fn stages(plan: &PhysicalPlan, placement: &Placement, batch_rows: u32) -> Result<StagedPlan> {
+    let mut planned = Planned {
+        placement,
+        batch_rows,
+        stages: SpreadStages::default(),
+        next_fragment: 0,
+        next_exchange: 0,
+    };
+    let counted = instantiate_spread_counted(plan, &mut planned, batch_rows)?;
+    Ok(planned.stages.plan(counted.operators))
+}
+
+/// The leaves of a plan as [`Spread`] would open them, recorded instead: each opens nothing and gives no rows.
+struct Planned<'a> {
+    placement: &'a Placement,
+    batch_rows: u32,
+    stages: SpreadStages,
+    next_fragment: u32,
+    next_exchange: u32,
+}
+
+/// An operator of `schema` that gives no rows: what [`Planned`] builds where [`Spread`] would read.
+fn nothing(schema: &teseladb_columns::datatypes::SchemaRef) -> Box<dyn Operator> {
+    Box::new(BatchSource::new(Rc::clone(schema), Vec::new()))
+}
+
+impl Planned<'_> {
+    /// A new exchange, numbered as the hub numbers them.
+    fn exchange(&mut self) -> u32 {
+        let exchange = self.next_exchange;
+        self.next_exchange += 1;
+        exchange
+    }
+
+    /// Records the leaf of `place` whose fragments run `operators`, as [`Spread::open`] opens it.
+    fn leaf(&mut self, place: &TablePlace, operators: Vec<OperatorSpec>) {
+        let first = self.next_fragment;
+        let exchange = self.exchange();
+        self.next_fragment += u32::try_from(place.ranges.len()).unwrap_or(u32::MAX);
+        self.stages.leaf(leaf_stage(place, operators, first, exchange));
+    }
+}
+
+impl ScanFactory for Planned<'_> {
+    fn scan(&mut self, spec: &ScanSpec) -> Result<Box<dyn Operator>> {
+        if !spec.ranges.is_empty() {
+            let placement = self.placement;
+            if let Some((place, fragment)) = placement.seam_fragment(spec, self.batch_rows) {
+                self.leaf(place, scan_operators(spec, &fragment));
+            }
+        }
+        Ok(nothing(&spec.schema))
+    }
+}
+
+impl LeafFactory for Planned<'_> {
+    fn place(&self, scan: &ScanSpec) -> Option<(String, i64)> {
+        self.placement
+            .place_of(&scan.table)
+            .map(|place| (place.collection.clone(), place.schema_version))
+    }
+
+    fn gather(&mut self, cut: &LeafCut) -> Result<Box<dyn Operator>> {
+        let placement = self.placement;
+        let place = placement
+            .place_of(&cut.scan.table)
+            .ok_or_else(|| SqlError::Internal(format!("no ranges of {}", cut.scan.table)))?;
+        self.leaf(place, cut.operators.clone());
+        Ok(nothing(&cut.schema))
+    }
+
+    fn partitions(&self, scans: &[&ScanSpec]) -> Vec<(u32, u32)> {
+        self.placement.partitions_of(scans)
+    }
+
+    fn gather_keyed(&mut self, cut: &KeyedCut) -> Result<Box<dyn Operator>> {
+        let placement = self.placement;
+        let mut first = self.next_fragment;
+        let mut inputs = Vec::new();
+        for leaf in &cut.inputs {
+            let place = placement
+                .place_of(&leaf.scan.table)
+                .ok_or_else(|| SqlError::Internal(format!("no ranges of {}", leaf.scan.table)))?;
+            let exchange = self.exchange();
+            let opened = leaf_stage(place, leaf.operators.clone(), first, exchange);
+            inputs.push((opened, hash_exchange(leaf)));
+            first += u32::try_from(place.ranges.len()).unwrap_or(u32::MAX);
+        }
+        let out = self.exchange();
+        let partitions = u32::try_from(cut.partitions.len()).unwrap_or(u32::MAX);
+        self.stages.keyed(inputs, cut.partitions.clone(), (cut.operator.clone(), first, out));
+        self.next_fragment = first + partitions;
+        Ok(nothing(&cut.schema))
+    }
 }
 
 /// A plan spread over ranges, running at its coordinator: its operators, the exchanges that gather its fragments and
@@ -811,6 +1206,10 @@ pub struct SpreadRun {
     spill: SqlSpill,
     disk: Option<Box<dyn Disk>>,
     ended: bool,
+    /// The fragments and partitions it opened.
+    fragments: u32,
+    /// With `Some`, it counts what its operators do ([`run_counted`]).
+    counting: Option<Counting>,
 }
 
 impl std::fmt::Debug for SpreadRun {
@@ -831,9 +1230,37 @@ pub fn open(
     env: &Rc<StatementEnv>,
     (control, temp): (&Control, Option<Arc<TempStore>>),
     placement: &Placement,
-    (seed, credit): (u64, u64),
+    sizes: (u64, u64),
 ) -> Result<SpreadRun> {
-    let statement = (u128::from(placement.me.0) << 64) | u128::from(seed);
+    let opening = Opening { control, temp, placement, sizes, counted: false };
+    open_in(plan, scans, env, opening)
+}
+
+/// How a spread plan is opened ([`open_in`]).
+struct Opening<'a> {
+    /// The statement's kill and deadline.
+    control: &'a Control,
+    /// The node's temporary store; `None`, its operators spill to memory.
+    temp: Option<Arc<TempStore>>,
+    /// Where its tables are.
+    placement: &'a Placement,
+    /// The statement's seed and the bytes of credit of its exchanges.
+    sizes: (u64, u64),
+    /// Whether it is an `EXPLAIN ANALYZE` ([`run_counted`]): the coordinator counts its operators and its fragments and
+    /// partitions are told to count theirs.
+    counted: bool,
+}
+
+/// [`open`], as `opening` says.
+fn open_in(
+    plan: &PhysicalPlan,
+    scans: &mut dyn ScanFactory,
+    env: &Rc<StatementEnv>,
+    opening: Opening<'_>,
+) -> Result<SpreadRun> {
+    let Opening { control, temp, placement, sizes: (seed, credit), counted } = opening;
+    // The coordinator's node in the id: the nodes accept the end of the whole statement only from it.
+    let statement = sql_exchange::statement_id(placement.me, seed);
     let mut inbox = Inbox::open().map_err(|e| SqlError::Internal(e.to_string()))?;
     inbox.listen(Endpoint::Coordinator { statement });
     let hub = Rc::new(RefCell::new(Hub {
@@ -848,6 +1275,12 @@ pub fn open(
         credit: u32::try_from(credit).unwrap_or(u32::MAX),
         failed: None,
         starved: false,
+        peers: Watch::default(),
+        lost: BTreeSet::new(),
+        routes: placement.routes.clone(),
+        starts: BTreeMap::new(),
+        prefer: placement.prefer.clone(),
+        ends: BTreeMap::new(),
     }));
     let replica = placement.replica;
     let mut spread = Spread {
@@ -859,6 +1292,7 @@ pub fn open(
             seed: env.seed(),
             zone: env.time_zone().map(str::to_owned),
             replica,
+            analyze: counted,
         },
         deadline_ms: deadline_ms(control),
         credit,
@@ -867,9 +1301,18 @@ pub fn open(
             .client_batch_rows
             .map(|rows| u32::try_from(rows).unwrap_or(u32::MAX)),
         next_fragment: 0,
+        stages: counted.then(SpreadStages::default),
     };
     let batch_rows = spread.batch_rows;
-    let opened = instantiate_spread(plan, &mut spread, batch_rows).and_then(|root| {
+    let built = if counted {
+        instantiate_spread_counted(plan, &mut spread, batch_rows)
+            .map(|built| (built.root, Some(built.stats)))
+    } else {
+        instantiate_spread(plan, &mut spread, batch_rows).map(|root| (root, None))
+    };
+    let fragments = spread.next_fragment;
+    let recorded = spread.stages.take();
+    let opened = built.and_then(|(root, stats)| {
         // The statement's store opens here, in its engine thread, which may wait for the shard's executor.
         let disk: Option<Box<dyn Disk>> = match &temp {
             Some(t) => {
@@ -879,9 +1322,9 @@ pub fn open(
             }
             None => None,
         };
-        Ok((root, disk))
+        Ok((root, stats, disk))
     });
-    let (root, disk) = match opened {
+    let (root, stats, disk) = match opened {
         Ok(parts) => parts,
         Err(error) => {
             hub.borrow_mut().end(end_reason(Some(&error)));
@@ -898,6 +1341,8 @@ pub fn open(
         spill: SqlSpill::new(temp),
         disk,
         ended: false,
+        fragments,
+        counting: stats.zip(recorded).map(|(stats, stages)| Counting { stats, stages }),
     })
 }
 
@@ -918,6 +1363,39 @@ impl SpreadRun {
     #[must_use]
     pub fn schema(&self) -> teseladb_columns::datatypes::SchemaRef {
         self.root.op().schema()
+    }
+
+    /// Every batch it gives, to its end ([`SpreadRun::next_batch`] until `None`).
+    fn all(&mut self, control: &Control, options: StepOptions) -> Result<Vec<Batch>> {
+        let mut out = Vec::new();
+        while let Some(batch) = self.next_batch(control, options)? {
+            out.push(batch);
+        }
+        Ok(out)
+    }
+
+    /// Waits, at most [`ENDS_WAIT`] and while the statement lives, until every fragment and partition it opened told
+    /// its end: their counters come in it.
+    fn wait_for_ends(&mut self, control: &Control) {
+        let until = Instant::now() + ENDS_WAIT;
+        loop {
+            let ended = self.hub.borrow().ends.len();
+            if ended >= self.fragments as usize
+                || Instant::now() >= until
+                || control.check().is_err()
+            {
+                return;
+            }
+            self.hub.borrow_mut().wait();
+        }
+    }
+
+    /// What `EXPLAIN ANALYZE` shows of it ([`counters_of`]); nothing when it did not count.
+    fn counters(&self) -> AnalyzeCounters {
+        let Some(counting) = &self.counting else { return AnalyzeCounters::default() };
+        let hub = self.hub.borrow();
+        let peak = u64::try_from(self.env.memory.peak()).unwrap_or(u64::MAX);
+        counters_of(&counting.stages, &counting.stats, &hub.ends, peak)
     }
 
     /// Drives the plan in this engine thread until its root gives a batch (`Some`) or ends (`None`), parking on the
@@ -941,7 +1419,13 @@ impl SpreadRun {
                     }
                     sql_spill::execute_in(&mut *spill, disk.as_deref_mut(), request)
                 })?;
-            metrics::step(operator, start.elapsed(), options.budget);
+            let elapsed = start.elapsed();
+            if self.counting.is_some() {
+                // The step's time goes to the operator that took it, under `EXPLAIN ANALYZE` (FR-039).
+                let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+                self.stepper.charge(&self.root, micros);
+            }
+            metrics::step(operator, elapsed, options.budget);
             let given = match advanced {
                 Advance::Batch(batch) => Some(batch),
                 Advance::Done => return Ok(None),

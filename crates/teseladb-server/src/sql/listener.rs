@@ -22,6 +22,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use teseladb::engine::core::future::{ExceptionPtr, Future};
 use teseladb::engine::core::iostream::{DataSink, DataSource};
 use teseladb::engine::net::api::{ConnectedSocket, ConnectedSocketInputStreamConfig};
+use teseladb_auth::throttle::{FailedLogins, user_key};
 use teseladb_crypto::HashAlgorithm;
 use teseladb_io::engine::accept::{AcceptConfig, Acceptor, MakeSide, Side, Taken};
 use teseladb_io::engine::tls_stream::{self, Sniff, TlsSession};
@@ -102,6 +103,17 @@ fn fill(out: &mut [u8]) {
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Runs `f` on the node's failed password attempts, by source address and by user, which the drivers' port, the BI
+/// port and Flight SQL share on every shard (013, FR-071, FR-076).
+pub(crate) fn with_failed_logins<T>(
+    exec: &NodeExecutor,
+    f: impl FnOnce(&mut FailedLogins) -> T,
+) -> T {
+    let table = exec.failed_logins();
+    let mut guard = table.lock().unwrap_or_else(PoisonError::into_inner);
+    f(&mut guard)
 }
 
 /// The open connections of the node's port of the BI tools, by key, for the cancellations (FR-025).
@@ -332,6 +344,8 @@ impl Session {
         let exec = self.engine.executor().clone();
         let mut exec = exec.borrow_mut();
         exec.login_proven(&user, &db, true).map_err(|_| refused())?;
+        // The password was right: the user's failed attempts are forgotten.
+        with_failed_logins(&exec, |f| f.succeeded(&user_key(&user, &db)));
         let Some((tenant, name)) = exec.signed_in() else { return Ok(()) };
         if tenant == 0 {
             return Ok(());
@@ -351,11 +365,16 @@ impl Session {
         Ok(())
     }
 
-    /// The start ended without a session: a failed authentication goes to the audit log.
+    /// The start ended without a session: a failed authentication goes to the audit log and counts for the client's
+    /// address and the user in the limit of failed password attempts.
     fn failed(&mut self) {
         if let Some((user, db)) = self.engine.asked().cloned() {
+            let key = user_key(&user, &db);
+            let (address, now) = (self.engine.address().to_owned(), crate::clock::wall_ms());
             let exec = self.engine.executor().clone();
-            let _ = exec.borrow_mut().login_proven(&user, &db, false);
+            let mut exec = exec.borrow_mut();
+            with_failed_logins(&exec, |f| f.failed(Some(&address), Some(&key), now));
+            let _ = exec.login_proven(&user, &db, false);
         }
     }
 
@@ -406,11 +425,11 @@ async fn serve_connection(
     let seed = u64::from_le_bytes(key_bits).rotate_left(17);
     let mut exec = NodeExecutor::new(
         &svc.handle,
-        ServerBackend::new(svc.handle.clone(), seed),
+        ServerBackend::new(svc.handle.clone(), seed).with_sql_port(super::metrics::Port::Sql),
         svc.state.clone(),
     );
     exec.set_peer(&peer.to_string(), true);
-    let engine = BiEngine::new(Rc::new(RefCell::new(exec)), lsid, flag);
+    let engine = BiEngine::new(Rc::new(RefCell::new(exec)), lsid, flag, peer.ip().to_string());
     let session = Rc::new(RefCell::new(Some(Session {
         conn: Connection::new(config, now_ms()),
         engine,
@@ -439,16 +458,26 @@ async fn run(
     start_left: impl Fn() -> Duration,
 ) -> Result<(), ExceptionPtr> {
     loop {
-        let ready = session.borrow().as_ref().is_some_and(|s| s.conn.is_ready());
-        let read = io.input.get();
-        let read = if ready {
-            read
+        let (ready, pending, due) = session.borrow().as_ref().map_or((false, false, 0), |s| {
+            (s.conn.is_ready(), s.conn.has_pending(), s.conn.deadline_ms())
+        });
+        // A result paused at a full output goes on once its output was sent, before anything more is read: the
+        // connection never holds a whole result in memory.
+        let bytes = if pending {
+            Vec::new()
         } else {
-            bounded(socket, start_left(), "the start took longer than 10 s", read)
-        };
-        let bytes = match read.await {
-            Ok(b) if !b.empty() => b.as_slice().to_vec(),
-            _ => return Ok(()),
+            // Every read has the connection's deadline: the start's 10 s, then its idle limit once the user is in.
+            let read = io.input.get();
+            let read = if ready {
+                let left = Duration::from_millis(due.saturating_sub(now_ms()).max(1));
+                bounded(socket, left, "the connection stayed idle past its limit", read)
+            } else {
+                bounded(socket, start_left(), "the start took longer than 10 s", read)
+            };
+            match read.await {
+                Ok(b) if !b.empty() => b.as_slice().to_vec(),
+                _ => return Ok(()),
+            }
         };
         let s = session.clone();
         let (step, out) = crate::engine_jobs::run(move || {

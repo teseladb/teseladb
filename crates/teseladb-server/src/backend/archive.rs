@@ -72,6 +72,44 @@ impl ServerBackend {
         Ok(catalog.archive_dropped.iter().map(|(id, s)| (*id, s.clone())).collect())
     }
 
+    /// The cluster's archive keys, wrapped, of this node's copy of Group 0 (025 FR-066).
+    ///
+    /// # Errors
+    ///
+    /// Group 0 does not answer in time, or its answer does not read.
+    pub fn archive_keys(
+        &mut self,
+    ) -> Result<teseladb_meta::archive_keys::ArchiveKeys, CommandError> {
+        use crate::catalog_ops::{CatalogAnswer, CatalogReq};
+        use crate::logic::NodeMsg;
+        let until = self.until();
+        loop {
+            let asked = self.ask(0, |tx| NodeMsg::Catalog(CatalogReq::ArchiveKeys, tx), until);
+            if let Some(CatalogAnswer::Dump(bytes)) = asked {
+                return teseladb_meta::archive_keys::ArchiveKeys::from_bytes(&bytes).map_err(|e| {
+                    CommandError::new(INTERNAL_ERROR, format!("the archive keys: {e:?}"))
+                });
+            }
+            if std::time::Instant::now() >= until {
+                return Err(super::catalog_gave_up(self.max_until, false));
+            }
+            teseladb_io::engine::wait::sleep(super::RETRY_PAUSE);
+        }
+    }
+
+    /// Records `cmd`, a `Group0Command::ArchiveKey` of this node, through Group 0's leader.
+    ///
+    /// # Errors
+    ///
+    /// Group 0 does not answer in time; its refusal is the inner error.
+    pub fn archive_key_change(
+        &mut self,
+        cmd: teseladb_meta::command::Group0Command,
+    ) -> Result<Result<(), teseladb_meta::group0::Group0Error>, CommandError> {
+        let r = self.group0_change(crate::catalog_ops::CatalogReq::ArchiveKey(cmd))?;
+        Ok(r.map(drop))
+    }
+
     /// The archive state of the range that holds `key`, from its leader.
     ///
     /// # Errors

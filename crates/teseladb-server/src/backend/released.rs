@@ -55,7 +55,7 @@ impl ArchiveSides for Sides<'_, '_> {
 
     fn file_rows(&mut self, file: &ReleasedFile) -> Result<FileRows, CommandError> {
         match self.backend.h.routes.archive_files() {
-            Some(files) => files.rows(&file.object),
+            Some(files) => files.rows(file),
             None => Err(archive_reads::unreachable_store(
                 &file.object,
                 "this node has no --archive-url",
@@ -105,7 +105,7 @@ impl IndexSides for IndexSidesOf<'_, '_> {
 
     fn file_entries(&mut self, file: &ReleasedFile) -> Result<FileEntries, CommandError> {
         match self.sides.backend.h.routes.archive_files() {
-            Some(files) => files.entries(&file.object, &self.prefix, &self.rules),
+            Some(files) => files.entries(file, &self.prefix, &self.rules),
             None => Err(archive_reads::unreachable_store(
                 &file.object,
                 "this node has no --archive-url",

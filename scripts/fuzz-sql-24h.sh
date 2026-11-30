@@ -1,32 +1,84 @@
 #!/usr/bin/env bash
-# The 24-hour fuzzing of the analysers of the native SQL (025 FR-092, SC-014): each target for TESELADB_FUZZ_SECS
-# seconds (86400 by default) with seeds that change every round, one after another so that each has the machine to
-# itself. A target prints its seed; a finding fails its test with the input that broke it. Logs go to
-# target/fuzz-025/<target>.log. The targets are added here as their analysers enter the workspace.
+# The 24-hour fuzzing of the decoders of the native SQL (025 T211, FR-092, SC-014): the SQL analyser, the BI
+# protocol (its messages, the start of a connection with its SCRAM exchange, and a session's messages in any
+# order), Flight SQL, the format's reader and the node's reader of archived files (plain and sealed), the stream
+# of the exchange format, the receiver of an exchange, the fragment specifications and the SQL frames between
+# nodes. Each target runs TESELADB_FUZZ_SECS seconds (86400 by default) with seeds that change every batch, one
+# target after another so that each has the machine to itself (the tests of one target file run side by side,
+# a thread each). A failure prints the seed that replays it (TESELADB_FUZZ_SEED=<seed>) and fails its test with
+# the input's own message. Logs go to target/fuzz-025/<crate>-<target>.log.
+# The frames between nodes are read by teseladb-io, which builds only on Linux: elsewhere that target runs in
+# Docker through scripts/test-linux.sh, with its build under TESELADB_LINUX_TARGET_DIR (/target/fuzz-025 by
+# default).
 # FUZZ_PROFILE=dev runs the debug build (a short check of the script); by default, release.
-# Usage: scripts/fuzz-sql-24h.sh [seconds]
+# Usage: scripts/fuzz-sql-24h.sh [seconds] [crate/target ...]    (no targets: all of them)
+#        scripts/fuzz-sql-24h.sh --list
 set -euo pipefail
 
-secs="${1:-86400}"
 root="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$root"
+
+# crate target-file, in the order they run.
+targets=(
+  "teseladb-sqlparse parse_fuzz"
+  "teseladb-sqlwire messages_fuzz"
+  "teseladb-sqlwire start_fuzz"
+  "teseladb-sqlwire connection_fuzz"
+  "teseladb-sqlwire flight_fuzz"
+  "teseladb-parquet format_fuzz"
+  "teseladb-parquet reader_fuzz"
+  "teseladb-columns ipc_fuzz"
+  "teseladb-sqlexec exchange_fuzz"
+  "teseladb-sqlexec fragment_fuzz"
+  "teseladb-io sql_frames_fuzz"
+)
+# The crates that build only on Linux (023 FR-007).
+linux_only=" teseladb-io "
+
+if [[ ${1:-} == --list ]]; then
+  for t in "${targets[@]}"; do echo "${t/ //}"; done
+  exit 0
+fi
+
+secs="${1:-86400}"
+[[ $secs =~ ^[0-9]+$ ]] || { echo "fuzz: the seconds must be a number, not '$secs'" >&2; exit 2; }
+shift $(($# > 0 ? 1 : 0))
+chosen=("$@")
+for c in ${chosen[@]+"${chosen[@]}"}; do
+  known=0
+  for t in "${targets[@]}"; do [[ ${t/ //} == "$c" ]] && known=1; done
+  [[ $known == 1 ]] || { echo "fuzz: no target $c (see --list)" >&2; exit 2; }
+done
+
 out="${CARGO_TARGET_DIR:-$root/target}/fuzz-025"
 mkdir -p "$out"
 profile=(--release)
-if [ "${FUZZ_PROFILE:-release}" = "dev" ]; then
+if [[ ${FUZZ_PROFILE:-release} == dev ]]; then
   profile=()
 fi
 
-targets=(
-  "teseladb-sqlparse parse_fuzz"
-)
+wanted() { # crate/target: whether it runs
+  [[ ${#chosen[@]} -eq 0 ]] && return 0
+  local c
+  for c in "${chosen[@]}"; do [[ $c == "$1" ]] && return 0; done
+  return 1
+}
 
 failed=0
 for t in "${targets[@]}"; do
   read -r crate test <<<"$t"
+  wanted "$crate/$test" || continue
   log="$out/$crate-$test.log"
   echo "fuzz: $crate/$test for ${secs}s, log $log"
-  if ! TESELADB_FUZZ_SECS="$secs" CARGO_INCREMENTAL=0 cargo test -j 4 ${profile[@]+"${profile[@]}"} \
-    -p "$crate" --test "$test" -- --nocapture >"$log" 2>&1; then
+  if [[ $linux_only == *" $crate "* && $(uname -s) != Linux ]]; then
+    run=(env TESELADB_FUZZ_SECS="$secs"
+      TESELADB_LINUX_TARGET_DIR="${TESELADB_LINUX_TARGET_DIR:-/target/fuzz-025}"
+      scripts/test-linux.sh ${profile[@]+"${profile[@]}"} --test "$test" "$crate")
+  else
+    run=(env TESELADB_FUZZ_SECS="$secs" CARGO_INCREMENTAL=0 cargo test -j 4
+      ${profile[@]+"${profile[@]}"} -p "$crate" --test "$test" -- --nocapture)
+  fi
+  if ! "${run[@]}" >"$log" 2>&1; then
     echo "fuzz: $crate/$test FOUND A FAILURE (see $log)"
     failed=1
   fi

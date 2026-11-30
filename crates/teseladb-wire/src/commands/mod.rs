@@ -941,12 +941,6 @@ pub trait Backend {
     fn archive_state(&mut self, _collection: u32) -> Option<teseladb_meta::archive::ArchiveState> {
         None
     }
-    /// Whether collection `collection`'s manifest has released entries (025 FR-063, T157): its
-    /// reads take the files, and its index reads the entries their documents give. A backend
-    /// asks only a flag for a collection without them; by default none has.
-    fn archive_released(&mut self, _collection: u32) -> bool {
-        false
-    }
     /// The cold tier's figures of the node for `serverStatus.archive` (025 FR-086): what its
     /// archive job did and its last error, without any credential; `None` on a node without an
     /// archive store, and by default.
@@ -1068,6 +1062,20 @@ pub trait Backend {
     fn archive_ready(&mut self) -> bool {
         false
     }
+    /// Why this node cannot share the key its archived objects would be sealed with: it encrypts
+    /// at rest and the cluster has no PKI to derive the shared wrapping from (`--insecure`, 025
+    /// FR-066). `None` when it can, or when it seals nothing.
+    fn archive_keys_unshared(&mut self) -> Option<String> {
+        None
+    }
+    /// Rotates the cluster's archive key (`archiveRotateKey`, 025 FR-066): the id of the new key,
+    /// which the objects sealed from now on use. A backend without a cluster has no archive.
+    fn archive_rotate_key(&mut self) -> Result<u16, CommandError> {
+        Err(CommandError::new(
+            crate::error::ILLEGAL_OPERATION,
+            "this node has no archive (--archive-url) to rotate the key of",
+        ))
+    }
     /// The hosts (as `config.shards` gives them) of the nodes Group 0 holds as non-voting (025
     /// FR-080): their replicas never count for a majority. A backend without a cluster has none.
     fn non_voting_hosts(&mut self) -> Result<Vec<String>, CommandError> {
@@ -1091,6 +1099,12 @@ pub trait Backend {
     /// The read preference of the command about to run (`$readPreference`, 007 FR-013); `None`:
     /// the leader. A backend without followers to read on ignores it.
     fn set_read_preference(&mut self, _pref: Option<teseladb_router::read_pref::ReadPreference>) {}
+    /// Whether the command about to run reads `linearizable` with a read preference that picks a
+    /// node for each range (`secondaryPreferred`, `nearest`): a range whose picked node is not its
+    /// leader answers `NotWritablePrimary` (10107), as the reference's secondary does, and the others
+    /// are read on their leaders ([`crate::generic::linearizable_on_chosen_node`]). A backend without
+    /// followers to read on ignores it.
+    fn set_linearizable_on_chosen(&mut self, _on: bool) {}
     /// The mark the reads of the command about to run are served at (`readConcern` `snapshot`
     /// or `afterClusterTime`, 008 FR-012, FR-013), and whether its reply gives it
     /// (`atClusterTime`); `None`: each read at its range's mark.
@@ -1374,6 +1388,9 @@ pub struct NodeSessions {
     pub spill: Spill,
     /// The limiter of the node's new connections (006 FR-036).
     pub ingress: crate::ingress::Limiter,
+    /// The node's failed password attempts, by address and by user, shared by the drivers' port, the BI port and
+    /// Flight SQL (013, 025 FR-071): its own lock, so that a login never waits for this one.
+    pub failed_logins: std::sync::Arc<Mutex<teseladb_auth::throttle::FailedLogins>>,
 }
 
 /// What a node puts after the seconds of each ObjectId it makes (ObjectId specification): five
@@ -1420,6 +1437,7 @@ impl NodeSessions {
             search: search_ops::SearchIndexes::default(),
             spill: Spill::default(),
             ingress: crate::ingress::Limiter::default(),
+            failed_logins: std::sync::Arc::default(),
             status: status::StatusCounters::default(),
             hot: std::sync::Arc::default(),
             audit: None,
@@ -1534,7 +1552,8 @@ impl<B: Backend + ?Sized> Ctx<'_, B> {
 }
 
 /// The commands of this module.
-const NAMES: [&str; 128] = [
+const NAMES: [&str; 129] = [
+    maintenance::ARCHIVE_ROTATE_KEY,
     sql::SQL,
     sql_schema::SQL_SET_SCHEMA,
     sql_schema::SQL_GET_SCHEMA,
@@ -2101,6 +2120,7 @@ fn dispatch<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Comma
         maintenance::CONN_POOL_STATS => maintenance::conn_pool_stats(ctx),
         maintenance::IS_DB_GRID => maintenance::is_db_grid(ctx),
         maintenance::ROTATE_CERTIFICATES => maintenance::rotate_certificates(ctx),
+        maintenance::ARCHIVE_ROTATE_KEY => maintenance::archive_rotate_key(ctx),
         other if roles::NAMES.contains(&other) => {
             let name = other.to_owned();
             roles::run(ctx).unwrap_or_else(|| Err(not_found_error(&name)))

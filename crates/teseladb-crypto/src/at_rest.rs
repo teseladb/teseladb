@@ -48,6 +48,7 @@ const MAC_LEN: usize = 16;
 const SEED_LEN: usize = 48;
 const PERSONALIZATION: &str = "at rest";
 const WRAP_AAD: &str = "data key";
+const WRAP_KEY_AAD: &str = "wrapped key";
 const INFO_ENC: &str = "at rest enc";
 const INFO_MAC: &str = "at rest mac";
 
@@ -279,6 +280,41 @@ impl KeyRing {
         Ok((file, wrapped))
     }
 
+    /// `key` (a key of another ring, such as the cluster's archive key, 025 FR-066) wrapped with
+    /// this ring's master key, under a label of its own so that it never opens as a data key.
+    ///
+    /// # Errors
+    ///
+    /// [`AtRestError::Exhausted`] when the random generator needs a new seed.
+    pub fn wrap_key(&self, key: &[u8; KEY_LEN]) -> Result<[u8; WRAPPED_KEY_LEN], AtRestError> {
+        let mut nonce = [0u8; NONCE_LEN];
+        self.random.fill(&mut nonce)?;
+        let mut wrapped = [0u8; WRAPPED_KEY_LEN];
+        wrapped[0] = self.mode.byte();
+        wrapped[4..16].copy_from_slice(&nonce);
+        let sealed = self.master.seal(&nonce, &key_aad(self.random.domain), key);
+        wrapped[16..].copy_from_slice(&sealed);
+        Ok(wrapped)
+    }
+
+    /// The key [`KeyRing::wrap_key`] wrapped in `wrapped`.
+    ///
+    /// # Errors
+    ///
+    /// [`AtRestError::WrongKey`] when `wrapped` is damaged or was wrapped with another master key.
+    pub fn unwrap_key(&self, wrapped: &[u8]) -> Result<[u8; KEY_LEN], AtRestError> {
+        if wrapped.len() != WRAPPED_KEY_LEN || wrapped[1..4] != [0; 3] {
+            return Err(AtRestError::WrongKey);
+        }
+        let mut opened = self
+            .master
+            .open(&wrapped[4..16], &key_aad(self.random.domain), &wrapped[16..])
+            .map_err(|_| AtRestError::WrongKey)?;
+        let key: Result<[u8; KEY_LEN], _> = opened.as_slice().try_into();
+        opened.fill(0);
+        key.map_err(|_| AtRestError::WrongKey)
+    }
+
     /// The data key of `wrapped`, for reading a file (and for its tests, writing more blocks).
     ///
     /// # Errors
@@ -299,6 +335,11 @@ impl KeyRing {
         key.fill(0);
         file.map_err(|_| AtRestError::WrongKey)
     }
+}
+
+/// What a wrapped key of another ring authenticates: a label apart from the data keys'.
+fn key_aad(domain: &str) -> Vec<u8> {
+    label(domain, WRAP_KEY_AAD)
 }
 
 fn aad(domain: &str, mode: CipherMode) -> Vec<u8> {

@@ -13,6 +13,11 @@ use crate::error;
 /// The version of the specification this node writes.
 pub const SPEC_VERSION: i32 = 1;
 
+/// The most rows of a batch a specification may ask for (`batchRows`, `sqlBatchRows`): the most `sqlBatchRows` takes
+/// (`setParameter`). A fragment reads that many documents a step, so a number from another node is bounded before
+/// any read.
+pub const MAX_BATCH_ROWS: u32 = 1 << 16;
+
 /// A literal of an expression.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Literal {
@@ -113,6 +118,8 @@ pub enum PartialSpec {
         group_by: Vec<(String, ExprSpec)>,
         /// The aggregates.
         aggregates: Vec<AggregateSpec>,
+        /// The bound of a top-k above the aggregation: the fragment keeps only its first groups.
+        top: Option<PartialTop>,
     },
     /// The first `limit` rows by `order`.
     TopK {
@@ -121,6 +128,20 @@ pub enum PartialSpec {
         /// The rows.
         limit: i64,
     },
+}
+
+/// The bound of a partial aggregation by one key whose groups a sort with a limit orders by their single `min` or
+/// `max` (or by the key): the original's `TopKAggregation` in its partial half. Each fragment keeps at most `limit`
+/// groups, and the final half merges them: a group among the first `limit` of all has its best value in some
+/// fragment, where at most `limit - 1` groups come before it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartialTop {
+    /// The groups each fragment keeps.
+    pub limit: i64,
+    /// Whether the order is descending.
+    pub descending: bool,
+    /// Whether nulls come first.
+    pub nulls_first: bool,
 }
 
 /// The kind of the exchange a fragment sends to.
@@ -132,6 +153,11 @@ pub enum OutKind {
     Broadcast,
     /// To the coordinator.
     Gather,
+    /// Every row to one partition, the one on the fragment's own node and core, by its place in the destinations:
+    /// the probe side of a join whose build side is broadcast, whose rows any partition can join, so they never
+    /// cross the network before the join. The coordinator sets the place of each fragment when it opens it; a
+    /// fragment whose core runs no partition sends by the hash of `keys` instead.
+    Local(u32),
 }
 
 /// Where a fragment sends its batches.
@@ -159,6 +185,10 @@ pub struct StatementSpec {
     /// at the statement's mark, and whether the range's leader may serve the mark when that replica cannot (`false`
     /// for `secondary`). `None`: the leaders.
     pub replica: Option<bool>,
+    /// Whether the statement is an `EXPLAIN ANALYZE` (FR-039): the fragment, or the partition of a keyed stage,
+    /// counts what its operators do and sends it in its `SqlEnd`. Written only when `true`: absent, `false`, and a
+    /// node that does not know it counts nothing (its `SqlEnd` carries empty counters).
+    pub analyze: bool,
 }
 
 /// The specification of a leaf fragment.
@@ -410,8 +440,12 @@ impl OutSpec {
                 OutKind::Hash => "hash",
                 OutKind::Broadcast => "broadcast",
                 OutKind::Gather => "gather",
+                OutKind::Local(_) => "local",
             },
         );
+        if let OutKind::Local(partition) = self.kind {
+            out.push("partition", Value::Int64(i64::from(partition)));
+        }
         out.push("keys", expr_array(&self.keys));
         let destinations = self
             .destinations
@@ -434,6 +468,9 @@ impl OutSpec {
             "hash" => OutKind::Hash,
             "broadcast" => OutKind::Broadcast,
             "gather" => OutKind::Gather,
+            "local" => OutKind::Local(
+                u32::try_from(int(out_doc, "partition")?).map_err(|_| bad("partition"))?,
+            ),
             _ => return Err(bad("kind of exchange")),
         };
         let destinations = array(out_doc, "destinations")?
@@ -482,6 +519,10 @@ impl FragmentSpec {
         if let Some(leader_ok) = self.statement.replica {
             statement.push("replica", Value::Boolean(leader_ok));
         }
+        // Only for `EXPLAIN ANALYZE`: the specification of every other statement is unchanged.
+        if self.statement.analyze {
+            statement.push("analyze", Value::Boolean(true));
+        }
         doc.push("statement", Value::Document(statement));
         doc.push("scan", Value::Document(scan));
         if let Some(filter) = &self.filter {
@@ -501,7 +542,14 @@ impl FragmentSpec {
         if let Some(partial) = &self.partial {
             let mut part = Document::new();
             match partial {
-                PartialSpec::Aggregate { group_by, aggregates } => {
+                PartialSpec::Aggregate { group_by, aggregates, top } => {
+                    if let Some(top) = top {
+                        let mut bound = Document::new();
+                        bound.push("limit", Value::Int64(top.limit));
+                        bound.push("descending", top.descending);
+                        bound.push("nullsFirst", top.nulls_first);
+                        part.push("top", Value::Document(bound));
+                    }
                     let keys: Vec<ExprSpec> = group_by.iter().map(|(_, key)| key.clone()).collect();
                     part.push("groupBy", expr_array(&keys));
                     part.push(
@@ -617,9 +665,21 @@ impl FragmentSpec {
                     if names.len() != keys.len() {
                         return Err(bad("groupNames"));
                     }
+                    let top = match part.get("top") {
+                        None => None,
+                        Some(value) => {
+                            let bound = document(value, "top")?;
+                            Some(PartialTop {
+                                limit: int(bound, "limit")?,
+                                descending: boolean(bound, "descending")?,
+                                nulls_first: boolean(bound, "nullsFirst")?,
+                            })
+                        }
+                    };
                     Some(PartialSpec::Aggregate {
                         group_by: names.into_iter().zip(keys).collect(),
                         aggregates,
+                        top,
                     })
                 } else {
                     let order = orders(array(part, "order")?)?;
@@ -629,7 +689,7 @@ impl FragmentSpec {
         };
         let out = OutSpec::from_value(get(doc, "out")?)?;
         let batch_rows = u32::try_from(int(doc, "batchRows")?).map_err(|_| bad("batchRows"))?;
-        if batch_rows == 0 {
+        if batch_rows == 0 || batch_rows > MAX_BATCH_ROWS {
             return Err(bad("batchRows"));
         }
         let client_batch_rows = match doc.get("sqlBatchRows") {
@@ -639,7 +699,7 @@ impl FragmentSpec {
                 Some(
                     u32::try_from(rows)
                         .ok()
-                        .filter(|&rows| rows > 0)
+                        .filter(|&rows| rows > 0 && rows <= MAX_BATCH_ROWS)
                         .ok_or_else(|| bad("sqlBatchRows"))?,
                 )
             }
@@ -653,6 +713,11 @@ impl FragmentSpec {
                     seed: int(env, "seed")? as u64,
                     zone: env.get("zone").map(|_| string(env, "zone")).transpose()?,
                     replica: env.get("replica").map(|_| boolean(env, "replica")).transpose()?,
+                    analyze: env
+                        .get("analyze")
+                        .map(|_| boolean(env, "analyze"))
+                        .transpose()?
+                        .unwrap_or(false),
                 }
             }
         };
@@ -682,7 +747,7 @@ impl FragmentSpec {
         all.extend(self.project.iter().map(|(_, expr)| expr));
         all.extend(self.out.keys.iter());
         match &self.partial {
-            Some(PartialSpec::Aggregate { group_by, aggregates }) => {
+            Some(PartialSpec::Aggregate { group_by, aggregates, .. }) => {
                 all.extend(group_by.iter().map(|(_, key)| key));
                 for aggregate in aggregates {
                     out.push(aggregate.function.as_str());

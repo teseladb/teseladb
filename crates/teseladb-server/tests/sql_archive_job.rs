@@ -62,9 +62,151 @@ fn main() {
                 "a_restored_cluster_reads_the_original_objects_and_never_deletes_them",
                 a_restored_cluster_reads_the_original_objects_and_never_deletes_them,
             ),
+            (
+                "the_metrics_give_each_collection_s_archive_and_what_it_released",
+                the_metrics_give_each_collection_s_archive_and_what_it_released,
+            ),
+            (
+                "a_dropped_collections_objects_wait_for_the_backup_retention",
+                a_dropped_collections_objects_wait_for_the_backup_retention,
+            ),
+            (
+                "nodes_with_different_master_keys_read_each_others_encrypted_objects",
+                nodes_with_different_master_keys_read_each_others_encrypted_objects,
+            ),
         ],
-        &[],
+        &[("keys", keys_config)],
     );
+}
+
+/// The PKI master key the nodes of [`keys_config`] share, from which each derives the ring of
+/// the archive keys' shared form (`archive_keys::shared_ring`).
+#[cfg(target_os = "linux")]
+const CLUSTER_MASTER: [u8; 32] = [9; 32];
+
+/// A node process of a cluster whose archive objects are encrypted: its own master key is
+/// `[master; 32]` (`--param master=<n>`: every node a different one, as with KMIP or key files
+/// of their own), the cluster's PKI master key is [`CLUSTER_MASTER`], and the cold tier is the
+/// folder `--param store=<path>`, with a pass every 100 ms. The transport between the processes
+/// stays without TLS: what the archive needs of the PKI is its master key, which the recipe
+/// hands over as `secure` would (`lib.rs::encrypt`).
+#[cfg(target_os = "linux")]
+fn keys_config(a: &teseladb_server::procs::NodeArgs) -> NodeConfig {
+    use teseladb_crypto::at_rest::CipherMode;
+    let store = a.param("store").expect("store=");
+    // `master=none`: a node without encryption at rest, which still seals and reads with the
+    // cluster's keys (decisions (5) and (a) of 30-11-2026).
+    let master: Option<u8> = match a.param("master").expect("master=") {
+        "none" => None,
+        n => Some(n.parse().expect("master=<n>")),
+    };
+    let mut cfg = config(a.join.clone());
+    if let Some(c) = cfg.client.as_mut() {
+        c.archive = Some(ArchiveConfig {
+            url: format!("file://{store}"),
+            every: Duration::from_millis(100),
+            encryption: master.map(|m| teseladb_server::at_rest::ring(&[m; 32], CipherMode::Gcm)),
+            shared: Some(teseladb_server::archive_keys::shared_ring(
+                &CLUSTER_MASTER,
+                CipherMode::Gcm,
+            )),
+            ..ArchiveConfig::default()
+        });
+    }
+    cfg
+}
+
+/// The archive key id the header of each object of `store` names (025 FR-066); each object has
+/// to be sealed.
+#[cfg(target_os = "linux")]
+fn key_ids(store: &std::path::Path) -> Vec<u16> {
+    objects(store)
+        .iter()
+        .map(|o| {
+            let b = std::fs::read(o).unwrap();
+            assert_eq!(&b[..4], b"TSA1", "{o:?} is sealed");
+            u16::from_le_bytes([b[6], b[7]])
+        })
+        .collect()
+}
+
+/// Decision of 30-11-2026: three node processes, each with a master key of its own, share the
+/// cluster's archive key through Group 0. The objects one node seals are read by the others; a
+/// node that joins later (a rebuilt node) reads them once its job took the key; after
+/// `archiveRotateKey` new objects use the new key and the old ones still read on every node.
+#[cfg(target_os = "linux")]
+fn nodes_with_different_master_keys_read_each_others_encrypted_objects() {
+    use teseladb_server::procs::start_self;
+    let store = std::env::temp_dir().join(format!("teseladb-archive-keys-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&store);
+    std::fs::create_dir_all(&store).unwrap();
+    let at = format!("store={}", store.display());
+    let n1 = start_self("keys", &[], None, &[&at, "master=1"]);
+    assert!(n1.wait_ready(READY));
+    let seeds = vec![n1.peer_addr().to_string()];
+    let n2 = start_self("keys", &seeds, None, &[&at, "master=2"]);
+    assert!(n2.wait_ready(READY));
+    // A node without encryption at rest: whatever windows it archives are sealed all the same
+    // (every object below names a key), and it reads the others'.
+    let n0 = start_self("keys", &seeds, None, &[&at, "master=none"]);
+    assert!(n0.wait_ready(READY));
+    let mut c1 = Client::new(&n1);
+    seed(&mut c1, "events");
+    rule(&mut c1, "events", true);
+    archived(&mut c1, "events", 5);
+    released(&mut c1, "events");
+    let ids = key_ids(&store);
+    assert!(!ids.is_empty() && ids.iter().all(|id| *id == 1), "{ids:?}");
+    // Each node reads them once its job took the key (a pass every 100 ms): a key not taken yet
+    // answers 6.
+    for node in [&n1, &n2, &n0] {
+        let mut c = Client::new(node);
+        until("a node reads the other's encrypted objects", || {
+            let filter = Document::new().with("_id", 2);
+            let all = c.run("app", Document::new().with("find", "events"));
+            let one = c.run("app", Document::new().with("find", "events").with("filter", filter));
+            let read = ok(&all) && ok(&one);
+            (read && batch(&all, "firstBatch").len() == 7 && batch(&one, "firstBatch").len() == 1)
+                .then_some(())
+        });
+    }
+
+    // A node that joins afterwards with another master key (as a rebuilt node does).
+    let n3 = start_self("keys", &seeds, None, &[&at, "master=3"]);
+    assert!(n3.wait_ready(READY));
+    let mut c3 = Client::new(&n3);
+    until("the joined node reads the encrypted objects", || {
+        let r = c3.run("app", Document::new().with("find", "events"));
+        (ok(&r) && batch(&r, "firstBatch").len() == 7).then_some(())
+    });
+
+    // A rotation: the objects archived from now on name key 2; the old ones still read.
+    let r = c1.run("admin", Document::new().with("archiveRotateKey", 1_i32));
+    assert!(ok(&r), "{r:?}");
+    assert_eq!(r.get("keyId"), Some(&Value::Int32(2)), "{r:?}");
+    seed(&mut c1, "later");
+    rule(&mut c1, "later", true);
+    archived(&mut c1, "later", 5);
+    released(&mut c1, "later");
+    let ids = key_ids(&store);
+    assert!(ids.contains(&1) && ids.contains(&2), "{ids:?}");
+    until("every node reads both collections", || {
+        let all = [&n1, &n2, &n3, &n0].iter().all(|n| {
+            let mut c = Client::new(*n);
+            let a = c.run("app", Document::new().with("find", "events"));
+            let b = c.run("app", Document::new().with("find", "later"));
+            ok(&a)
+                && ok(&b)
+                && batch(&a, "firstBatch").len() == 7
+                && batch(&b, "firstBatch").len() == 7
+        });
+        all.then_some(())
+    });
+    drop(n0);
+    drop(n3);
+    drop(n2);
+    n1.stop();
+    let _ = std::fs::remove_dir_all(&store);
 }
 
 /// 2020-01-01T00:00:00Z.
@@ -236,6 +378,24 @@ fn a_release_freezes_the_writes_below_the_cut_and_releases_what_it_wrote() {
         Document::new().with("insert", "events").with("documents", vec![Value::Document(old)]),
     );
     assert_eq!(write_error_code(&r), Some(Value::Int32(20)), "{r:?}");
+    // Two parts of one unordered insert, refused alike, count in the series of refused writes as single writes do
+    // (`teseladb_archive_frozen_writes_total`, FR-086).
+    let counted = teseladb_server::archive_metrics::frozen_writes_total();
+    let olds: Vec<Value> = [53, 54]
+        .into_iter()
+        .map(|id| {
+            Value::Document(Document::new().with("_id", id).with("t", Value::DateTime(JAN_2020)))
+        })
+        .collect();
+    let r = c.run(
+        "app",
+        Document::new().with("insert", "events").with("documents", olds).with("ordered", false),
+    );
+    assert_eq!(write_error_code(&r), Some(Value::Int32(20)), "{r:?}");
+    assert!(
+        teseladb_server::archive_metrics::frozen_writes_total() >= counted + 2,
+        "the refused parts of a batch were not counted"
+    );
     // Above the cut, and without the field: written as usual.
     let now = Document::new().with("_id", 51).with("t", Value::DateTime(i64::MAX / 2));
     let none = Document::new().with("_id", 52);
@@ -311,6 +471,16 @@ fn the_reads_of_a_released_window_take_its_files() {
         matches!(first.first(), Some(Value::Document(d)) if d.get("n") == Some(&Value::Int32(7))),
         "{r:?}"
     );
+
+    // Decision of 30-11-2026: with the store answering, an object the manifest names and the
+    // store does not have is lost, not unreachable: `DataCorruptionDetected` (347), which drivers
+    // do not retry. The store's folder moved away above was the store not answering (6).
+    for object in objects(&dir) {
+        std::fs::remove_file(&object).unwrap();
+    }
+    teseladb_server::archive_reads::forget();
+    let r = c.run("app", Document::new().with("find", "events"));
+    assert_eq!(code(&r), Some(Value::Int32(347)), "{r:?}");
     drop(node);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -598,6 +768,38 @@ fn dropping_a_collection_deletes_its_objects_once_the_store_answers() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Decision of 30-11-2026 (FR-068): the objects of a dropped collection wait as a tombstone for
+/// the cluster's backup retention (`teselaArchiveBackupRetention`), so that a backup taken before
+/// the drop and restored within it still finds them; with the retention back at 0 they go.
+#[cfg(target_os = "linux")]
+fn a_dropped_collections_objects_wait_for_the_backup_retention() {
+    let (node, dir) = node("tombstone");
+    let mut c = Client::new(&node);
+    let retention = |c: &mut Client, seconds: i64| {
+        let value = Document::new().with("seconds", seconds);
+        let set = Document::new().with("teselaArchiveBackupRetention", value);
+        let r = c.run("admin", Document::new().with("setClusterParameter", set));
+        assert!(ok(&r), "{r:?}");
+    };
+    retention(&mut c, 3_600);
+    seed(&mut c, "events");
+    rule(&mut c, "events", true);
+    archived(&mut c, "events", 5);
+    released(&mut c, "events");
+    let written = objects(&dir).len();
+    assert!(written >= 1);
+    let r = c.run("app", Document::new().with("drop", "events"));
+    assert!(ok(&r), "{r:?}");
+    // Ten passes (one every 100 ms) within the hour of retention: nothing is deleted, not even
+    // as garbage.
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(objects(&dir).len(), written, "the tombstone keeps the objects");
+    retention(&mut c, 0);
+    objects_become(&dir, 0);
+    drop(node);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `teseladb admin` against `node`'s administration port.
 #[cfg(target_os = "linux")]
 fn admin(node: &Node, args: &[&str]) -> (i32, String, String) {
@@ -704,4 +906,58 @@ fn a_restored_cluster_reads_the_original_objects_and_never_deletes_them() {
     drop(fresh);
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&out);
+}
+
+/// The sample `name{collection="app.<coll>"}` of the node's `/metrics` at `at`, or `None` while it has none.
+#[cfg(target_os = "linux")]
+fn collection_sample(at: &str, name: &str, coll: &str) -> Option<f64> {
+    use teseladb_server::admin_http::{Method, request};
+    let (status, body) = request(at, Method::Get, "/metrics", b"").ok()?;
+    assert_eq!(status, 200);
+    let prefix = format!("{name}{{collection=\"app.{coll}\"}} ");
+    String::from_utf8(body).ok()?.lines().find_map(|l| l.strip_prefix(&prefix)?.trim().parse().ok())
+}
+
+/// 025 FR-086 (`contracts/options-metrics.md`): the node's `/metrics` gives the archive of each collection with a
+/// manifest, labelled by its namespace: its files and bytes as `collStats.archive` gives them, the rows archived,
+/// the bytes released from local storage once the window is released, and the writes refused below the cut. The
+/// series the measures of the cold tier wait on (025 T162).
+#[cfg(target_os = "linux")]
+fn the_metrics_give_each_collection_s_archive_and_what_it_released() {
+    let dir = std::env::temp_dir().join(format!("teseladb-archive-metrics-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let node = node_on(&dir, true);
+    let at = node.admin_addr().expect("the administration port").to_string();
+    let mut c = Client::new(&node);
+    seed(&mut c, "metered");
+    assert_eq!(
+        collection_sample(&at, "teseladb_archive_rows_total", "metered"),
+        None,
+        "no manifest yet"
+    );
+    rule(&mut c, "metered", true);
+    let stats = archived(&mut c, "metered", 5);
+    released(&mut c, "metered");
+    let old = Document::new().with("_id", 60).with("t", Value::DateTime(JAN_2020));
+    let r = c.run(
+        "app",
+        Document::new().with("insert", "metered").with("documents", vec![Value::Document(old)]),
+    );
+    assert_eq!(write_error_code(&r), Some(Value::Int32(20)), "{r:?}");
+    let released_bytes = until("the released bytes in the metrics", || {
+        collection_sample(&at, "teseladb_archive_released_bytes_total", "metered")
+            .filter(|b| *b > 0.0)
+    });
+    assert_eq!(collection_sample(&at, "teseladb_archive_rows_total", "metered"), Some(5.0));
+    let files = collection_sample(&at, "teseladb_archive_files", "metered").expect("files");
+    let bytes = collection_sample(&at, "teseladb_archive_bytes", "metered").expect("bytes");
+    assert_eq!(files as i64, count(&stats, "files"), "{stats:?}");
+    assert_eq!(bytes as i64, count(&stats, "bytes"), "{stats:?}");
+    assert!(released_bytes <= bytes, "{released_bytes} released of {bytes}");
+    let refused =
+        collection_sample(&at, "teseladb_archive_frozen_writes_total", "metered").expect("refused");
+    assert!(refused >= 1.0, "the refused write was not counted: {refused}");
+    drop(node);
+    let _ = std::fs::remove_dir_all(&dir);
 }

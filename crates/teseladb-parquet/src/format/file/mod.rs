@@ -117,4 +117,3 @@ pub const MAX_PAGE_BYTES: usize = 8 << 20;
 /// declares more is refused before anything is reserved for it.
 pub const MAX_VALUE_BYTES: usize = 16 << 20;
 const PARQUET_MAGIC: [u8; 4] = *b"PAR1";
-const PARQUET_MAGIC_ENCR_FOOTER: [u8; 4] = *b"PARE";

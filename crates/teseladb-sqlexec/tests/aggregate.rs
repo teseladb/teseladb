@@ -165,12 +165,23 @@ fn a_final_aggregation_split_again_gives_the_same_groups_under_any_budget() {
 }
 
 #[test]
-fn groups_that_do_not_fit_however_they_are_split_fail_with_exceeded_memory_limit() {
-    // One group is already over a limit of a few bytes: no split makes it fit.
+fn groups_that_do_not_fit_however_they_are_split_are_bounded_by_the_statement_limit_only() {
+    // One group is already over an operator limit of a few bytes: no split makes it fit, so a partition holding one
+    // group may pass that limit and only the statement's limit ends it (research.md, execution: indivisible group).
     let env = env().with_operator_memory_limit(16);
-    let error = Driver::with_units(&env, 997)
+    let out = Driver::with_units(&env, 997)
         .run(&mut grouped(AggregateMode::Single, "n", source(5_000)))
-        .expect_err("no partition fits");
+        .expect("bounded by the statement only");
+    assert_eq!(groups_of(&out), oracle(5_000, |n| n));
+    let tight = teseladb_sqlexec::operator::StatementEnv::new(
+        1_700_000_000_000_000,
+        42,
+        teseladb_columns::account::MemoryAccount::new(1 << 10),
+    )
+    .with_operator_memory_limit(16);
+    let error = Driver::with_units(&tight, 997)
+        .run(&mut grouped(AggregateMode::Single, "n", source(5_000)))
+        .expect_err("past the statement's limit");
     assert_eq!(teseladb_sqlexec::error::code_of(&error), Some(146), "{error}");
 }
 

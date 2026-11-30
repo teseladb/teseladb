@@ -67,18 +67,8 @@ mod inner {
             Self { metadata_options: options }
         }
 
-        pub(crate) fn decode_metadata(
-            &self,
-            buf: &[u8],
-            encrypted_footer: bool,
-        ) -> Result<ParquetMetaData> {
-            if encrypted_footer {
-                Err(general_err!(
-                    "Parquet file has an encrypted footer but the encryption feature is disabled"
-                ))
-            } else {
-                decode_metadata(buf, self.metadata_options.as_deref())
-            }
+        pub(crate) fn decode_metadata(&self, buf: &[u8]) -> Result<ParquetMetaData> {
+            decode_metadata(buf, self.metadata_options.as_deref())
         }
     }
 

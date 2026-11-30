@@ -57,6 +57,22 @@ fn read(opened: &Opened, object: &[u8], range: std::ops::Range<u64>) -> Vec<u8> 
     opened.read(range, encrypted.start, bytes).unwrap().to_vec()
 }
 
+/// 025 FR-066 (decision of 30-11-2026): an object names the archive key it was sealed with, so a
+/// reader picks that key's ring before opening it; 0 is an object of a node's own ring.
+#[test]
+fn an_objects_header_names_the_archive_key_that_sealed_it() {
+    let ring = ring(CipherMode::Gcm);
+    let mut sealer = Sealer::keyed(&ring, 7, b"o").unwrap();
+    let mut object = sealer.push(&plain(10)).unwrap();
+    object.extend(sealer.finish().unwrap());
+    assert_eq!(teseladb_parquet::crypt::key_id(&object[..HEADER_LEN]).unwrap(), 7);
+    let legacy = seal(&ring, b"o", &plain(10), 10);
+    assert_eq!(teseladb_parquet::crypt::key_id(&legacy[..HEADER_LEN]).unwrap(), 0);
+    let opened = open(&ring, b"o", &object).unwrap();
+    assert_eq!(read(&opened, &object, 0..10), plain(10));
+    assert!(teseladb_parquet::crypt::key_id(&plain(HEADER_LEN)).is_err());
+}
+
 #[test]
 fn an_object_reads_back_whole_in_both_modes() {
     for mode in [CipherMode::Gcm, CipherMode::Cbc] {

@@ -9,7 +9,7 @@ use teseladb_sql::explain::{AnalyzeCounters, OperatorCounters, explain_document,
 use teseladb_sql::session::{Answer, Session};
 use teseladb_sql::vars::Vars;
 use teseladb_sqlexec::physical_planner::{OperatorSpec, create_physical_plan};
-use teseladb_sqlexec::stage::{Cluster, RangeInfo, StagedPlan, cut, explain};
+use teseladb_sqlexec::stage::{Cluster, RangeInfo, StageKind, StagedPlan, cut, explain};
 use teseladb_sqlplan::common::TableReference;
 use teseladb_sqlplan::expr::LogicalPlan;
 
@@ -166,4 +166,46 @@ fn the_document_has_the_same_stages_and_the_counters_only_when_analyzed() {
     assert_eq!(first.get("rows"), Some(&Value::Int64(7)));
     assert_eq!(first.get("blocksPruned"), Some(&Value::Int64(4)));
     assert_eq!(first.get("timeMicros"), Some(&Value::Int64(10)));
+}
+
+#[test]
+fn a_keyed_stage_shows_where_its_partitions_run_and_analyze_shows_each_stages_peak_of_memory() {
+    let (logical, physical) = (logical(), physical());
+    let keyed = physical
+        .stages
+        .iter()
+        .find(|stage| matches!(stage.kind, StageKind::Partitioned { .. }))
+        .expect("the final aggregation by country is a keyed stage");
+    let StageKind::Partitioned { partitions } = &keyed.kind else { unreachable!() };
+    let text = explain_text(&logical, &physical, None);
+    for (node, core) in partitions {
+        assert!(text.contains(&format!("  partition: node {node} core {core}\n")), "{text}");
+    }
+    assert!(!text.contains("peak memory"), "no peak without ANALYZE: {text}");
+    let plain = explain_document(&logical, &physical, None);
+    let stage = document(&array(&plain, "stages")[keyed.id]);
+    assert_eq!(stage.get("partitions"), Some(&Value::Int64(partitions.len() as i64)));
+    let cores = array(stage, "cores");
+    assert_eq!(cores.len(), partitions.len());
+    let (node, core) = partitions[0];
+    assert_eq!(
+        document(&cores[0]),
+        &Document::new().with("node", i64::from(node)).with("core", i64::from(core))
+    );
+    assert!(stage.get("memoryPeakBytes").is_none());
+
+    // The highest of what the partitions told, not their sum.
+    let mut analyzed = AnalyzeCounters::default();
+    analyzed.record_peak(keyed.id, 4_096);
+    analyzed.record_peak(keyed.id, 1_024);
+    assert_eq!(analyzed.peak(keyed.id), Some(4_096));
+    assert_eq!(analyzed.peak(leaf(&physical)), None);
+    let text = explain_text(&logical, &physical, Some(&analyzed));
+    let header = format!("Stage {}: ", keyed.id);
+    let after: Vec<&str> =
+        text.lines().skip_while(|line| !line.starts_with(&header)).skip(1).collect();
+    assert!(after.contains(&"  peak memory: 4096B"), "{text}");
+    let with = explain_document(&logical, &physical, Some(&analyzed));
+    let stage = document(&array(&with, "stages")[keyed.id]);
+    assert_eq!(stage.get("memoryPeakBytes"), Some(&Value::Int64(4_096)));
 }

@@ -125,6 +125,33 @@ impl FlightStream {
     }
 }
 
+/// The most prepared statements a connection keeps open: a client that never closes them is refused more instead of
+/// growing the node's memory.
+pub const MAX_PREPARED: usize = 1_000;
+/// The most bytes of text the prepared statements of a connection hold together.
+pub const MAX_PREPARED_BYTES: usize = 64 << 20;
+/// The most bytes of a pattern of `LIKE` of a catalog command: matching costs the pattern's length times each
+/// name's, for every name of the catalog.
+pub const MAX_PATTERN: usize = 1_024;
+
+/// Refuses a catalog command whose patterns pass [`MAX_PATTERN`].
+fn check_patterns(command: &Command) -> Result<(), Status> {
+    let patterns = match command {
+        Command::GetDbSchemas { pattern, .. } => [pattern.as_deref(), None],
+        Command::GetTables { schema_pattern, table_pattern, .. } => {
+            [schema_pattern.as_deref(), table_pattern.as_deref()]
+        }
+        _ => [None, None],
+    };
+    if patterns.iter().flatten().any(|p| p.len() > MAX_PATTERN) {
+        return Err(Status::new(
+            Code::InvalidArgument,
+            format!("a pattern has {MAX_PATTERN} bytes at most"),
+        ));
+    }
+    Ok(())
+}
+
 /// The prepared statements of a connection.
 #[derive(Default)]
 pub struct FlightService {
@@ -361,6 +388,7 @@ impl FlightService {
         command: &Command,
         engine: &mut dyn FlightEngine,
     ) -> Result<RecordBatch, Status> {
+        check_patterns(command)?;
         let catalog = engine.catalog();
         let catalog_matches = |c: &Option<String>| c.as_deref().is_none_or(|c| c == catalog);
         match command {
@@ -501,6 +529,18 @@ impl FlightService {
         let command = Command::from_any(&action.body).map_err(decode_error)?;
         match (action.kind.as_str(), command) {
             (ACTION_CREATE_PREPARED, Command::CreatePreparedStatementRequest { query }) => {
+                let held: usize = self.prepared.values().map(String::len).sum();
+                if self.prepared.len() >= MAX_PREPARED
+                    || held.saturating_add(query.len()) > MAX_PREPARED_BYTES
+                {
+                    return Err(Status::new(
+                        Code::ResourceExhausted,
+                        format!(
+                            "a connection keeps {MAX_PREPARED} prepared statements and \
+                             {MAX_PREPARED_BYTES} bytes of their text at most: close some first"
+                        ),
+                    ));
+                }
                 let schema = engine.describe(&query)?;
                 self.next_handle += 1;
                 let handle = format!("p{}", self.next_handle).into_bytes();

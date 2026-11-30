@@ -267,6 +267,9 @@ pub struct NodeLogic {
     joins: BTreeMap<OpId, (JoinStep, JoinReply)>,
     promoting: Option<OpId>,
     outbound: Vec<(NodeId, PeerMsg)>,
+    /// The peers this core held silent at its last tick ([`MultiRaftCore::silent_peers`]): one that turns silent counts
+    /// as lost for the native SQL (025 FR-025).
+    sql_silent: BTreeSet<NodeId>,
     /// Node heartbeats and clock reports (core 0).
     liveness: LivenessDriver,
     /// The authorization lease and fence (core 0, 013).
@@ -303,8 +306,9 @@ pub struct NodeLogic {
     sent_learners: Option<Vec<NodeId>>,
     /// The record of this node's versions in Group 0 (007 FR-027), in flight.
     versions_op: Option<OpId>,
-    /// This node has `--archive-url` (025 FR-060): its versions say so.
-    archive: bool,
+    /// This node's archive (025 FR-060, FR-066): `--archive-url`, encryption at rest and the PKI;
+    /// its versions say so.
+    archive: crate::node_versions::ArchiveFlags,
     /// The nodes' tags last published for the client workers.
     sent_tags: Option<crate::routes::NodeTags>,
     /// The tenants' states last published for the client workers (007 FR-034), and the index of
@@ -389,6 +393,7 @@ impl NodeLogic {
             joins: BTreeMap::new(),
             promoting: None,
             outbound: Vec::new(),
+            sql_silent: BTreeSet::new(),
             liveness: LivenessDriver::default(),
             authz: AuthLeaseDriver::default(),
             root_user: None,
@@ -407,7 +412,7 @@ impl NodeLogic {
             voting_op: None,
             sent_learners: None,
             versions_op: None,
-            archive: false,
+            archive: crate::node_versions::ArchiveFlags::default(),
             sent_tags: None,
             sent_tenants: None,
             create_op: None,
@@ -645,7 +650,7 @@ impl NodeLogic {
 
     /// This node started with `--archive-url` (core 0): the versions it records in Group 0 say
     /// so, and a rule of the cold tier waits until every node's do (025 FR-060).
-    pub fn with_archive(self, archive: bool) -> NodeLogic {
+    pub fn with_archive(self, archive: crate::node_versions::ArchiveFlags) -> NodeLogic {
         NodeLogic { archive, ..self }
     }
 
@@ -1093,6 +1098,8 @@ impl NodeLogic {
         }
         routes.publish_ordered_ids(crate::node_versions::ordered_ids(sm));
         routes.publish_archive_ready(teseladb_meta::node_versions::all_archive(sm));
+        routes.publish_archive_unshared(teseladb_meta::node_versions::archive_keys_unshared(sm));
+        routes.publish_archive_encrypts(teseladb_meta::node_versions::any_encrypts(sm));
         routes.publish_sql_frames(crate::node_versions::sql_frames(sm));
         // `ClearedIndexes` is of the latest format of the archive's commands.
         let cleared = teseladb_range::command::Command::ClearedIndexes {
@@ -1219,6 +1226,20 @@ impl NodeLogic {
                 let _ = tx.send(CoreInput::App(NodeMsg::Group0(cmd)));
             }
         }
+    }
+
+    /// The peers this core's pings no longer hear (silent past the election timeout, a process that hangs with its
+    /// connections open): each that turns silent counts once as lost for the native SQL, as a link that fails does.
+    /// No message is added: the core already pings the peers of its groups.
+    fn sql_silences(&mut self) {
+        let silent: BTreeSet<NodeId> = self.core.silent_peers(self.now).into_iter().collect();
+        if silent.is_empty() && self.sql_silent.is_empty() {
+            return;
+        }
+        for node in silent.difference(&self.sql_silent) {
+            crate::sql::peers::lost(*node);
+        }
+        self.sql_silent = silent;
     }
 
     /// Moves the data range and sends what it produced.
@@ -1358,6 +1379,8 @@ impl NodeLogic {
                         let security = teseladb_meta::command::RestoredSecurity {
                             tenants: (*sm.tenants).clone(),
                             security: sm.security.clone(),
+                            // The archive keys in their shared form (025 FR-066, FR-068).
+                            archive_keys: sm.archive_keys.shared_only(),
                         };
                         let (catalog, indexes) = (&sm.catalog, &sm.indexes);
                         teseladb_meta::command::encode_restore(
@@ -1525,6 +1548,17 @@ impl NodeLogic {
             CatalogReq::SetNodeVoting { node, voting } => {
                 self.catalog_change(Group0Command::SetNodeVoting { node, voting }.encode(), reply);
             }
+            // The cluster's archive keys, wrapped (025 FR-066), as `ArchiveKeys::to_bytes`.
+            CatalogReq::ArchiveKeys => {
+                let a = match self.group0() {
+                    Some(sm) if sm.bootstrapped() => {
+                        CatalogAnswer::Dump(sm.archive_keys.to_bytes())
+                    }
+                    Some(_) | None => CatalogAnswer::Unavailable,
+                };
+                let _ = reply.send(a);
+            }
+            CatalogReq::ArchiveKey(cmd) => self.catalog_change(cmd.encode(), reply),
             CatalogReq::Tick => {
                 // `cluster_time_ms` 0 leaves the cluster time as it is.
                 self.catalog_change(
@@ -2008,7 +2042,8 @@ fn forward_allowed(cmd: &Group0Command, from: NodeId) -> bool {
         Group0Command::SetNodeAddrs { node, .. }
         | Group0Command::NodeBoot { node, .. }
         | Group0Command::SetNodeTags { node, .. }
-        | Group0Command::SetNodeVoting { node, .. } => *node == from,
+        | Group0Command::SetNodeVoting { node, .. }
+        | Group0Command::ArchiveKey { node, .. } => *node == from,
         // A node records its own versions only (007 FR-027).
         Group0Command::SetSetting { key, .. } => *key == crate::node_versions::key(from),
         Group0Command::SetLeaderHint { node, term, .. } => *node == from && *term > 0,
@@ -2090,6 +2125,7 @@ impl CoreLogic for NodeLogic {
         self.rollback.tick(now);
         self.data_step();
         self.sql_memory();
+        self.sql_silences();
         self.sync_desc();
         self.sync_peers();
         self.sync_learners();
@@ -2396,6 +2432,9 @@ impl CoreLogic for NodeLogic {
 
     fn peer_unreachable(&mut self, node: NodeId) {
         self.core.report_unreachable(node);
+        // The SQL frames queued on the link went with it: the statements that exchange frames with it answer the loss
+        // (025 FR-025, FR-055).
+        crate::sql::peers::lost(node);
     }
 }
 

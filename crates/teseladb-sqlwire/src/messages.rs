@@ -19,6 +19,9 @@ pub const CANCEL_REQUEST: i32 = 80_877_102;
 pub const UNAUTHENTICATED_MAX_MESSAGE: usize = 10_000;
 /// The most bytes a message may have after: those of a message of the drivers' port (48,000,000).
 pub const MAX_MESSAGE: usize = 48_000_000;
+/// The most items a count of a message holds (16 signed bits): parameters of a statement, columns of a row. The
+/// node checks a result against it before writing, since a writer past it has no count to write.
+pub const MAX_COUNT: usize = 32_767;
 
 const HEADER: usize = 5;
 

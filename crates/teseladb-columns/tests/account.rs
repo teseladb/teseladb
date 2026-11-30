@@ -63,6 +63,28 @@ fn a_buffer_that_outlives_its_statement_charges_no_later_account() {
 }
 
 #[test]
+fn a_statement_that_ends_before_its_buffers_gives_the_share_back_what_they_held() {
+    // A statement run whole: its account goes with its operators, its answer's batches are read and freed after.
+    let share = SqlShare::new(1 << 30);
+    let array = {
+        let account = MemoryAccount::in_share(1 << 30, share.clone());
+        let _entered = account.enter();
+        Int64Array::from_iter_values(0..10_000)
+    };
+    assert_eq!(share.used(), 0, "the share holds nothing once the statement ended");
+    let next = MemoryAccount::in_share(1 << 30, share.clone());
+    drop(array);
+    assert_eq!((share.used(), next.used()), (0, 0), "and freeing the batches gives nothing twice");
+    let kept = {
+        let _entered = next.enter();
+        Int64Array::from_iter_values(0..1_000)
+    };
+    assert!(share.used() >= 8_000);
+    drop(kept);
+    assert_eq!(share.used(), 0);
+}
+
+#[test]
 fn entering_an_account_inside_another_gives_the_first_back() {
     let outer = MemoryAccount::new(1 << 30);
     let inner = MemoryAccount::new(1 << 30);

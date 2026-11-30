@@ -17,6 +17,7 @@ use crate::aggregate::common::aggregate::groups_accumulator::nulls::{
     filtered_null_mask, set_nulls,
 };
 use crate::aggregate::common::utils::DecimalAverager;
+use crate::aggregate::lane_sum::LaneSum;
 use std::fmt::Debug;
 use std::marker::PhantomData;
 use std::mem::{size_of, size_of_val};
@@ -553,20 +554,29 @@ where
 }
 
 /// An accumulator to compute the average
+///
+/// The sum of its values, and that of the values a sliding window takes out, are kept in lanes that do not depend on
+/// where the input was cut into batches (025 FR-007).
 #[derive(Debug, Default)]
 pub struct AvgAccumulator {
-    sum: Option<f64>,
+    sum: LaneSum<f64>,
+    retracted: LaneSum<f64>,
     count: u64,
+}
+
+impl AvgAccumulator {
+    /// The sum of the values in the frame: those added less those taken out.
+    fn net_sum(&self) -> Option<f64> {
+        let sum = self.sum.total()?;
+        Some(self.retracted.total().map_or(sum, |retracted| sum - retracted))
+    }
 }
 
 impl Accumulator for AvgAccumulator {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
         let values = values[0].as_primitive::<Float64Type>();
         self.count += (values.len() - values.null_count()) as u64;
-        if let Some(x) = sum(values) {
-            let v = self.sum.get_or_insert(0.);
-            *v += x;
-        }
+        self.sum.add_array(values);
         Ok(())
     }
 
@@ -575,7 +585,8 @@ impl Accumulator for AvgAccumulator {
         // while `sum` remains `Some(..)` (possibly zero or a floating-point
         // residual). Guard against that so the frame with no non-NULL values
         // yields NULL rather than NaN / ±Inf.
-        let avg = if self.count == 0 { None } else { self.sum.map(|f| f / self.count as f64) };
+        let avg =
+            if self.count == 0 { None } else { self.net_sum().map(|f| f / self.count as f64) };
         Ok(ScalarValue::Float64(avg))
     }
 
@@ -587,7 +598,7 @@ impl Accumulator for AvgAccumulator {
         // With no non-NULL values both fields are NULL, matching
         // `AvgGroupsAccumulator::state`
         let (count, sum) =
-            if self.count == 0 { (None, None) } else { (Some(self.count), self.sum) };
+            if self.count == 0 { (None, None) } else { (Some(self.count), self.net_sum()) };
         Ok(vec![ScalarValue::UInt64(count), ScalarValue::Float64(sum)])
     }
 
@@ -596,18 +607,13 @@ impl Accumulator for AvgAccumulator {
         self.count += sum(states[0].as_primitive::<UInt64Type>()).unwrap_or_default();
 
         // sums are summed
-        if let Some(x) = sum(states[1].as_primitive::<Float64Type>()) {
-            let v = self.sum.get_or_insert(0.);
-            *v += x;
-        }
+        self.sum.add_array(states[1].as_primitive::<Float64Type>());
         Ok(())
     }
     fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
         let values = values[0].as_primitive::<Float64Type>();
         self.count -= (values.len() - values.null_count()) as u64;
-        if let Some(x) = sum(values) {
-            self.sum = Some(self.sum.unwrap() - x);
-        }
+        self.retracted.add_array(values);
         Ok(())
     }
 
@@ -1173,6 +1179,49 @@ mod tests {
         Float64Array,
     };
     use teseladb_columns::datatypes::{Schema, i256};
+
+    /// The average of `values` given in batches cut at `cuts`, after taking out the first `retract` values in the
+    /// same batches, as a sliding window does.
+    fn float_avg_in_batches(values: &[f64], cuts: &[usize], retract: usize) -> Result<ScalarValue> {
+        let mut avg = AvgAccumulator::default();
+        let mut from = 0;
+        for &to in cuts.iter().chain(std::iter::once(&values.len())) {
+            let batch: ArrayRef = Rc::new(Float64Array::from(values[from..to].to_vec()));
+            avg.update_batch(&[batch])?;
+            from = to;
+        }
+        let mut from = 0;
+        for &to in cuts.iter().filter(|&&cut| cut < retract).chain(std::iter::once(&retract)) {
+            let batch: ArrayRef = Rc::new(Float64Array::from(values[from..to].to_vec()));
+            avg.retract_batch(&[batch])?;
+            from = to;
+        }
+        avg.evaluate()
+    }
+
+    #[test]
+    fn an_average_of_doubles_is_the_same_whatever_batches_its_input_came_in() -> Result<()> {
+        // Values of many magnitudes, whose sum changes with the order of its terms.
+        let values: Vec<f64> = (0..10_000_i32)
+            .map(|i| (f64::from((i * 37) % 101) - 50.5) * 10_f64.powi((i % 9) * 2))
+            .collect();
+        for retract in [0, 4_321] {
+            let whole = float_avg_in_batches(&values, &[], retract)?;
+            for cuts in [
+                (97..10_000).step_by(97).collect::<Vec<_>>(),
+                (1_000..10_000).step_by(1_000).collect(),
+                vec![1, 2, 3, 8_192],
+            ] {
+                assert_eq!(
+                    float_avg_in_batches(&values, &cuts, retract)?,
+                    whole,
+                    "cut at {cuts:?}, {retract} values out"
+                );
+            }
+            assert!(matches!(whole, ScalarValue::Float64(Some(_))));
+        }
+        Ok(())
+    }
 
     struct AvgCase {
         name: &'static str,

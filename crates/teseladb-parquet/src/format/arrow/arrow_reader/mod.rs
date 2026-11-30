@@ -1432,13 +1432,7 @@ impl<T: ChunkReader + 'static> ReaderPageIterator<T> {
         let total_rows = rg.num_rows() as usize;
         let reader = self.reader.clone();
 
-        SerializedPageReader::new(reader, column_chunk_metadata, total_rows, page_locations)?
-            .add_crypto_context(
-                rg_idx,
-                self.column_idx,
-                self.metadata.as_ref(),
-                column_chunk_metadata,
-            )
+        SerializedPageReader::new(reader, column_chunk_metadata, total_rows, page_locations)
     }
 }
 

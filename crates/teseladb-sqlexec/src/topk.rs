@@ -13,6 +13,7 @@ use teseladb_columns::compute::interleave_record_batch;
 use teseladb_columns::datatypes::SchemaRef;
 use teseladb_columns::record_batch::RecordBatch;
 use teseladb_columns::row::OwnedRow;
+use teseladb_sqlplan::common::utils::memory::RecordBatchMemoryCounter;
 use teseladb_sqlplan::common::{Result, SqlError};
 use teseladb_sqlplan::physical_common::sort_expr::PhysicalSortExpr;
 
@@ -131,9 +132,7 @@ impl TopK {
         {
             self.compact()?;
         }
-        let held =
-            self.batches.values().map(|(batch, _)| batch.get_array_memory_size()).sum::<usize>()
-                + self.heap.iter().map(|entry| entry.key.row().data().len()).sum::<usize>();
+        let held = self.held();
         if held > env.operator_memory_limit {
             return Err(error::exceeded_memory_limit(format!(
                 "a top-k of {} rows holds {held} bytes, over the limit of {} bytes",
@@ -141,6 +140,18 @@ impl TopK {
             )));
         }
         Ok(true)
+    }
+
+    /// The bytes the top-k holds: the buffers of the batches the heap refers to, each buffer once, and the keys of the
+    /// heap. The batches are the slices the budget cut, several of the same input batch, and each keeps that batch's
+    /// buffers whole: weighed one by one, a batch cut in N steps would be counted N times.
+    fn held(&self) -> usize {
+        let mut buffers = RecordBatchMemoryCounter::new();
+        for (batch, _) in self.batches.values() {
+            buffers.count_batch(batch);
+        }
+        buffers.memory_usage()
+            + self.heap.iter().map(|entry| entry.key.row().data().len()).sum::<usize>()
     }
 
     /// Copies the rows of the heap into one batch and lets the others go.
@@ -237,5 +248,43 @@ impl Operator for TopK {
 
     fn name(&self) -> &'static str {
         "TopK"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use teseladb_columns::array::{ArrayRef, Int64Array, StringArray};
+    use teseladb_columns::datatypes::{DataType, Field, Schema};
+    use teseladb_columns::schema::SortOptions;
+
+    use super::*;
+    use crate::physical_expr::expressions::col;
+
+    #[test]
+    fn the_slices_of_one_batch_the_heap_refers_to_weigh_what_the_batch_weighs() {
+        let schema = Rc::new(Schema::new(vec![
+            Field::new("n", DataType::Int64, false),
+            Field::new("s", DataType::Utf8, false),
+        ]));
+        let n: ArrayRef = Rc::new(Int64Array::from_iter_values(0..1_000));
+        let s: ArrayRef = Rc::new(StringArray::from_iter_values((0..1_000).map(|v| v.to_string())));
+        let batch = RecordBatch::try_new(Rc::clone(&schema), vec![n, s]).expect("a batch");
+        let by_n = || {
+            vec![PhysicalSortExpr {
+                expr: col("n", &schema).expect("n"),
+                options: SortOptions::default(),
+            }]
+        };
+
+        let mut whole = TopK::try_new(by_n(), Rc::clone(&schema), 1_000).expect("a top-k");
+        whole.batches.insert(0, (batch.clone(), 1_000));
+        // The same rows as the budget cuts them: ten slices of the same batch.
+        let mut sliced = TopK::try_new(by_n(), Rc::clone(&schema), 1_000).expect("a top-k");
+        for (id, from) in (0..1_000).step_by(100).enumerate() {
+            sliced.batches.insert(id as u64, (batch.slice(from, 100), 100));
+        }
+
+        assert!(whole.held() > 8_000);
+        assert_eq!(sliced.held(), whole.held());
     }
 }
