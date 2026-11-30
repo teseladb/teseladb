@@ -460,6 +460,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "teseladb-sql"
+version = "0.1.0"
+dependencies = [
+ "teseladb-bson",
+ "teseladb-columns",
+ "teseladb-hash",
+ "teseladb-sqlexec",
+ "teseladb-sqlplan",
+]
+
+[[package]]
 name = "teseladb-sqlexec"
 version = "0.1.0"
 dependencies = [

@@ -221,6 +221,7 @@ fn limits() -> TenantLimits {
         http_enabled: false,
         mcp_enabled: true,
         service_user: Some(ServiceUser { user: "svc.ab12cd34".into(), db: "admin".into() }),
+        archive_enabled: false,
     }
 }
 

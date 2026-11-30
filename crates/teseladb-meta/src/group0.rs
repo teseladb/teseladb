@@ -26,7 +26,10 @@ use crate::security::{Principal, Security, SecurityError};
 use crate::tenants::Tenants;
 
 /// Version of the snapshot format (20: when each range was last split or moved, 018 FR-017).
-pub const SNAPSHOT_VERSION: u8 = 22;
+pub const SNAPSHOT_VERSION: u8 = 23;
+/// The snapshot before the archive of 025 (30-11-2026: rules, manifests and the tenants' archive
+/// switch), still read and written while some node runs it: no collection has an archive.
+pub const SNAPSHOT_VERSION_WITHOUT_ARCHIVE: u8 = 22;
 /// The snapshot before the dictionaries of field names (14-11-2026, 003 FR-022), still read and
 /// written while some node runs it: no collection has one.
 pub const SNAPSHOT_VERSION_WITHOUT_FIELD_NAMES: u8 = 21;
@@ -630,6 +633,13 @@ impl Group0Sm {
             Group0Command::SetSettings(changes) => self.set_settings(changes),
             Group0Command::CreateTenant { name } => self.create_tenant(name),
             Group0Command::DropTenant { name } => self.drop_tenant(name),
+            // The archive switch only goes into a snapshot every node reads (025 FR-079).
+            Group0Command::SetTenantLimits { limits, .. }
+                if limits.archive_enabled
+                    && !crate::node_versions::all_run(self, SNAPSHOT_VERSION) =>
+            {
+                Err(Group0Error::NotEveryNodeRunsIt)
+            }
             Group0Command::SetTenantLimits { tenant, limits } => {
                 self.change_tenant(*tenant, |s| s.limits = limits.clone())
             }
@@ -678,9 +688,8 @@ impl Group0Sm {
                 self.table().0.complete_relocate(*group, *core).map(|()| Group0Result::Ok)
             }
             // A dictionary of field names only goes into a snapshot every node reads (003 FR-022).
-            Group0Command::Catalog(CatalogCommand::AddFieldNames { .. })
-                if !crate::node_versions::all_run(self, SNAPSHOT_VERSION) =>
-            {
+            // The archive's records only go into a snapshot every node reads (025 FR-056).
+            Group0Command::Catalog(c) if !crate::node_versions::all_read(self, c) => {
                 Err(Group0Error::NotEveryNodeRunsIt)
             }
             Group0Command::Catalog(c) => {
@@ -768,10 +777,17 @@ impl Group0Sm {
         if !self.catalog.collections.is_empty() || !self.indexes.indexes.is_empty() {
             return Err(Group0Error::NotEmpty);
         }
-        if security.is_some() && !crate::node_versions::all_run(self, SNAPSHOT_VERSION) {
+        let needs = match (catalog.has_archive(), security.is_some()) {
+            (true, _) => Some(SNAPSHOT_VERSION),
+            (false, true) => Some(SNAPSHOT_VERSION_WITHOUT_ARCHIVE),
+            (false, false) => None,
+        };
+        if needs.is_some_and(|v| !crate::node_versions::all_run(self, v)) {
             return Err(Group0Error::NotEveryNodeRunsIt);
         }
-        self.catalog = Arc::new(catalog.clone());
+        let mut catalog = catalog.clone();
+        catalog.mark_archive_foreign();
+        self.catalog = Arc::new(catalog);
         self.indexes = indexes.clone();
         if let Some(s) = security {
             let mut tenants = s.tenants.clone();
@@ -865,7 +881,8 @@ impl Group0Sm {
             self.ddl.encode(&mut e);
         }
         if version > SNAPSHOT_VERSION_WITHOUT_TENANTS {
-            self.tenants.encode_with(&mut e, version > SNAPSHOT_VERSION_WITHOUT_TENANT_STATE);
+            let state = version > SNAPSHOT_VERSION_WITHOUT_TENANT_STATE;
+            self.tenants.encode_as(&mut e, state, version > SNAPSHOT_VERSION_WITHOUT_ARCHIVE);
         }
         if version > SNAPSHOT_VERSION_WITHOUT_API_KEYS {
             self.security.encode_keys(&mut e);
@@ -875,6 +892,9 @@ impl Group0Sm {
         }
         if version > SNAPSHOT_VERSION_WITHOUT_FIELD_NAMES {
             self.catalog.encode_fields(&mut e);
+        }
+        if version > SNAPSHOT_VERSION_WITHOUT_ARCHIVE {
+            self.catalog.encode_archive(&mut e);
         }
         e.finish()
     }
@@ -963,6 +983,9 @@ impl Group0Sm {
         if version > SNAPSHOT_VERSION_WITHOUT_FIELD_NAMES {
             Arc::make_mut(&mut sm.catalog).decode_fields(&mut d)?;
         }
+        if version > SNAPSHOT_VERSION_WITHOUT_ARCHIVE {
+            Arc::make_mut(&mut sm.catalog).decode_archive(&mut d)?;
+        }
         d.finish()?;
         Ok(sm)
     }
@@ -1039,6 +1062,9 @@ fn catalog_error(e: CatalogError) -> Group0Error {
         CatalogError::IndexExists => Group0Error::IndexExists,
         CatalogError::IndexNotFound => Group0Error::IndexNotFound,
         CatalogError::DatabaseDifferCase => Group0Error::DatabaseDifferCase,
+        CatalogError::ArchiveHasEntries | CatalogError::ArchiveWithoutRule => {
+            Group0Error::InvalidOptions
+        }
     }
 }
 

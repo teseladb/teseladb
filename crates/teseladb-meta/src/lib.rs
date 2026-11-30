@@ -10,6 +10,7 @@
 #![cfg_attr(coverage, feature(coverage_attribute))]
 #![forbid(unsafe_code)]
 
+pub mod archive;
 pub mod balancer;
 pub mod bootstrap;
 pub mod catalog;
