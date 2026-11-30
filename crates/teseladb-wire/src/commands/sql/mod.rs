@@ -615,7 +615,9 @@ fn prepare<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<SqlJob, CommandE
     // the database named like one of them (`pg_class`) is that collection only for a user who may read it: for any
     // other the name is the catalogue's, so whether the collection exists is never looked up for them.
     let mut names = Vec::with_capacity(named.len());
-    let mut catalogue = false;
+    // A statement without tables (`SELECT current_setting(...)`, `SELECT version()`, `SELECT current_schema()`)
+    // may call the catalogue's functions, which the tools send on their own.
+    let mut catalogue = named.is_empty();
     for name in named {
         let unqualified_catalogue = name.database == ctx.db
             && name.collection.starts_with("pg_")
@@ -1016,7 +1018,12 @@ pub fn open_job(job: SqlJob, runner: &mut dyn Runner) -> Result<Opened, CommandE
         };
         let tables = catalog_tables(visible, &vars);
         let facts = SessionFacts {
-            version: format!("TeselaDB {}", env!("CARGO_PKG_VERSION")),
+            // What the BI port announces as `server_version`: the tools read the protocol's version first.
+            version: format!(
+                "{} (TeselaDB {})",
+                teseladb_names::sql_wire_types::ANNOUNCED_SERVER_VERSION,
+                env!("CARGO_PKG_VERSION")
+            ),
             backend_pid: 0,
         };
         catalog = register(catalog, &tables, functions(visible, &vars, &facts));
@@ -1619,7 +1626,8 @@ fn compacted(batch: &RecordBatch, offset: usize, len: usize) -> Result<RecordBat
 
 /// The BSON value of row `row` of `array` (`contracts/sql-command.md`, types of the result).
 fn value_at(array: &dyn Array, row: usize) -> Result<Value, CommandError> {
-    if array.is_null(row) {
+    // A column of type Null (`SELECT NULL AS role`, as Metabase writes) has no null buffer, so `is_null` is false.
+    if array.is_null(row) || *array.data_type() == DataType::Null {
         return Ok(Value::Null);
     }
     match array.data_type() {

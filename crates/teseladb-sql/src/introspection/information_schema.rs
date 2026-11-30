@@ -18,7 +18,7 @@ const TABLES: [(&str, Kind); 4] = [
     ("table_type", Kind::Text),
 ];
 
-const COLUMNS: [(&str, Kind); 13] = [
+const COLUMNS: [(&str, Kind); 16] = [
     ("table_catalog", Kind::Text),
     ("table_schema", Kind::Text),
     ("table_name", Kind::Text),
@@ -32,6 +32,9 @@ const COLUMNS: [(&str, Kind); 13] = [
     ("numeric_scale", Kind::Int),
     ("datetime_precision", Kind::Int),
     ("udt_name", Kind::Text),
+    ("udt_schema", Kind::Text),
+    ("is_identity", Kind::Text),
+    ("is_generated", Kind::Text),
 ];
 
 const VIEWS: [(&str, Kind); 4] = [
@@ -105,6 +108,9 @@ fn column_row(
         scale,
         time,
         pg.name.into(),
+        PG_CATALOG.into(),
+        "NO".into(),
+        "NEVER".into(),
     ]
 }
 

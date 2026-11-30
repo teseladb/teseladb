@@ -3,14 +3,21 @@
 //! the list of roles and only the session's variables; the statements the tools send to connect, list and describe
 //! plan over them.
 //!
-//! The captured traces of the tools (T176) are not in the repository yet: the statements below are written after
-//! the queries those tools send, and the traces will replace them when captured.
+//! The statements of the traces (T176: the BI protocol's terminal client 18.7, Grafana 12.2.1 and Metabase
+//! v0.65.7.4, captured on 30-11-2026 against the protocol's own server with the same data) run in
+//! `the_statements_of_the_traces_give_what_the_tools_expect`, each with the answer the node owes the tool.
 
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use teseladb_bson::{Document, Value};
-use teseladb_columns::array::{Array, BooleanArray, Int64Array, RecordBatch, StringArray};
-use teseladb_columns::datatypes::{DataType, Field};
+use teseladb_columns::account::MemoryAccount;
+use teseladb_columns::array::{
+    Array, ArrayRef, BinaryArray, BooleanArray, Decimal128Array, Float64Array, Int64Array,
+    ListArray, RecordBatch, StringArray, StructArray, TimestampMillisecondArray,
+};
+use teseladb_columns::datatypes::{DataType, Field, Fields, Schema, TimeUnit};
+use teseladb_columns::util::display::{ArrayFormatter, FormatOptions};
 use teseladb_meta::catalog::{Catalog, CatalogCommand, Namespace};
 use teseladb_sql::catalog::{StatementCatalog, TableName, record_of};
 use teseladb_sql::introspection::{CatalogTable, Visible, catalog_tables, register, visible};
@@ -18,9 +25,21 @@ use teseladb_sql::introspection::{SessionFacts, functions};
 use teseladb_sql::schema::{Source, SqlSchema};
 use teseladb_sql::session::{Answer, Session};
 use teseladb_sql::vars::Vars;
+use teseladb_sqlexec::budget::Budget;
+use teseladb_sqlexec::driver::Driver;
+use teseladb_sqlexec::operator::{Operator, StatementEnv};
+use teseladb_sqlexec::physical_expr::create_physical_expr;
+use teseladb_sqlexec::physical_planner::{
+    ScanFactory, ScanSpec, create_physical_plan_without_ranges,
+};
+use teseladb_sqlexec::source::BatchSource;
 use teseladb_sqlplan::common::ScalarValue;
+use teseladb_sqlplan::common::SqlError;
 use teseladb_sqlplan::common::config::ConfigOptions;
+use teseladb_sqlplan::expr::LogicalPlan;
 use teseladb_sqlplan::expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF};
+use teseladb_sqlplan::optimizer::evaluator::set_physical_expr_creator;
+use teseladb_sqlplan::optimizer::{Analyzer, Optimizer, OptimizerConfig, OptimizerContext};
 
 fn create(catalog: &mut Catalog, index: u64, db: &str, coll: &str, options: Document) -> u32 {
     let create = CatalogCommand::Create {
@@ -152,7 +171,13 @@ fn the_id_is_the_primary_key_of_each_collection() {
     let index = table(&tables, "pg_catalog", "pg_index");
     let primary = index.column(3).as_any().downcast_ref::<BooleanArray>().unwrap();
     assert!(primary.value(0));
-    assert_eq!(texts(&table(&tables, "pg_catalog", "pg_constraint"), "conkey"), vec!["{1}"]);
+    // The key's columns are a list of numbers, as the tools read them with `= ANY(conkey)`.
+    let constraints = table(&tables, "pg_catalog", "pg_constraint");
+    let at = constraints.schema().index_of("conkey").unwrap();
+    let keys = constraints.column(at).as_any().downcast_ref::<ListArray>().expect("a list");
+    let first = keys.value(0);
+    let first = first.as_any().downcast_ref::<Int64Array>().unwrap();
+    assert_eq!(first.values().to_vec(), vec![1_i64]);
 }
 
 #[test]
@@ -299,4 +324,1365 @@ fn the_catalogue_announces_a_column_as_the_port_announces_it() {
     }
     assert_eq!(pg_types::by_oid(-1), None);
     assert_eq!(pg_types::by_oid(i64::from(oid::DATE_ARRAY)).map(|t| t.element), Some(oid::DATE));
+}
+
+// The statements of the traces (T176) over the data of their capture (`seed.sql` of the compat repository): a
+// database `shop` with the collections `customers` and `orders` and the view `big_orders` (orders over 100), seen by
+// the user `tdb`, and another tenant's database the user cannot list.
+
+/// 2026-11-01T00:00:00Z in milliseconds: the seed's orders count back from it, five hours each.
+const SEED_INSTANT_MS: i64 = 1_793_491_200_000;
+/// 2026-01-01T00:00:00Z in milliseconds: the seed's customers count from it, a day each.
+const SEED_DAY_MS: i64 = 1_767_225_600_000;
+const HOUR_MS: i64 = 3_600_000;
+const DAY_MS: i64 = 86_400_000;
+/// The countries of the seed, by `k % 4`.
+const COUNTRIES: [&str; 4] = ["ES", "PT", "FR", "DE"];
+/// The identifiers the node gives the relations of `shop`, in the order of their names (FIRST_RELATION_OID, two
+/// each): the statements of the traces carry the protocol server's own, replaced by these.
+const BIG_ORDERS_OID: &str = "100000";
+const ORDERS_OID: &str = "100004";
+
+fn date_type() -> DataType {
+    DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into()))
+}
+
+fn address_fields() -> Fields {
+    Fields::from(vec![
+        Field::new("city", DataType::Utf8, true),
+        Field::new("zip", DataType::Utf8, true),
+    ])
+}
+
+fn order_columns() -> Vec<Field> {
+    vec![
+        Field::new("_id", DataType::Utf8, false),
+        Field::new("customer", DataType::Utf8, true),
+        Field::new("country", DataType::Utf8, true),
+        Field::new("total", DataType::Decimal128(38, 2), true),
+        Field::new("items", DataType::Int64, true),
+        Field::new("weight", DataType::Float64, true),
+        Field::new("paid", DataType::Boolean, true),
+        Field::new("created", date_type(), true),
+        Field::new("address", DataType::Struct(address_fields()), true),
+    ]
+}
+
+fn customer_columns() -> Vec<Field> {
+    vec![
+        Field::new("_id", DataType::Utf8, false),
+        Field::new("name", DataType::Utf8, true),
+        Field::new("country", DataType::Utf8, true),
+        Field::new("since", date_type(), true),
+    ]
+}
+
+fn declare(catalog: &mut Catalog, index: u64, collection: u32, columns: Vec<Field>) {
+    let schema = SqlSchema::new(columns, Source::Declared);
+    let set = CatalogCommand::SetSqlSchema {
+        collection,
+        expected_version: 0,
+        schema: Some(record_of(&schema).unwrap()),
+    };
+    catalog.apply(index, &set).unwrap();
+}
+
+fn traced_cluster() -> Catalog {
+    let mut catalog = Catalog::default();
+    let customers = create(&mut catalog, 1, "shop", "customers", Document::new());
+    declare(&mut catalog, 2, customers, customer_columns());
+    let orders = create(&mut catalog, 3, "shop", "orders", Document::new());
+    declare(&mut catalog, 4, orders, order_columns());
+    let pipeline = vec![Value::Document(
+        Document::new()
+            .with("$match", Document::new().with("total", Document::new().with("$gt", 100))),
+    )];
+    let view = Document::new().with("viewOn", "orders").with("pipeline", pipeline);
+    let big_orders = create(&mut catalog, 5, "shop", "big_orders", view);
+    declare(&mut catalog, 6, big_orders, order_columns());
+    create(&mut catalog, 7, "rivals", "plans", Document::new());
+    catalog
+}
+
+fn table_schema_of(columns: Vec<Field>) -> Rc<Schema> {
+    Rc::new(SqlSchema::new(columns, Source::Declared).table_schema())
+}
+
+fn empty_docs(rows: usize) -> ArrayRef {
+    Rc::new(BinaryArray::from_iter_values((0..rows).map(|_| b"")))
+}
+
+/// The orders `k` of the seed that `keep` keeps, as the table of the node reads them.
+fn orders_batch(keep: impl Fn(i64) -> bool) -> RecordBatch {
+    let ks: Vec<i64> = (1..=200).filter(|&k| keep(k)).collect();
+    let text = |f: &dyn Fn(i64) -> String| -> ArrayRef {
+        Rc::new(StringArray::from_iter_values(ks.iter().map(|&k| f(k))))
+    };
+    let city = StringArray::from_iter_values(ks.iter().map(|k| format!("city {}", k % 6)));
+    let zip = StringArray::from_iter_values(ks.iter().map(|k| format!("{:05}", k * 13 % 100_000)));
+    let address = StructArray::try_new(
+        address_fields(),
+        vec![Rc::new(city) as ArrayRef, Rc::new(zip) as ArrayRef],
+        None,
+    )
+    .unwrap();
+    let totals = Decimal128Array::from_iter_values(ks.iter().map(|&k| order_cents(k)))
+        .with_precision_and_scale(38, 2)
+        .unwrap();
+    let columns: Vec<ArrayRef> = vec![
+        text(&|k| format!("o{k}")),
+        text(&|k| format!("c{}", 1 + k % 20)),
+        text(&|k| COUNTRIES[(k % 4) as usize].to_owned()),
+        Rc::new(totals),
+        Rc::new(Int64Array::from_iter_values(ks.iter().map(|k| 1 + k % 7))),
+        Rc::new(Float64Array::from_iter(
+            ks.iter().map(|&k| if k % 5 == 0 { None } else { Some(k as f64 * 0.5) }),
+        )),
+        Rc::new(BooleanArray::from_iter(ks.iter().map(|k| Some(k % 3 != 0)))),
+        Rc::new(
+            TimestampMillisecondArray::from_iter_values(
+                ks.iter().map(|k| SEED_INSTANT_MS - k * 5 * HOUR_MS),
+            )
+            .with_timezone("UTC"),
+        ),
+        Rc::new(address),
+        empty_docs(ks.len()),
+    ];
+    RecordBatch::try_new(table_schema_of(order_columns()), columns).unwrap()
+}
+
+/// The total of order `k` in cents: `(k * 37 % 500) + 0.25 * (k % 4)`.
+fn order_cents(k: i64) -> i128 {
+    i128::from((k * 37 % 500) * 100 + 25 * (k % 4))
+}
+
+fn customers_batch() -> RecordBatch {
+    let ks: Vec<i64> = (1..=20).collect();
+    let columns: Vec<ArrayRef> = vec![
+        Rc::new(StringArray::from_iter_values(ks.iter().map(|k| format!("c{k}")))),
+        Rc::new(StringArray::from_iter_values(ks.iter().map(|k| format!("customer {k}")))),
+        Rc::new(StringArray::from_iter_values(ks.iter().map(|&k| COUNTRIES[(k % 4) as usize]))),
+        Rc::new(
+            TimestampMillisecondArray::from_iter_values(
+                ks.iter().map(|k| SEED_DAY_MS + k * DAY_MS),
+            )
+            .with_timezone("UTC"),
+        ),
+        empty_docs(ks.len()),
+    ];
+    RecordBatch::try_new(table_schema_of(customer_columns()), columns).unwrap()
+}
+
+/// The rows of every table a traced statement may read: the collections, the view and the introspection's.
+fn traced_rows(introspection: &[CatalogTable]) -> BTreeMap<TableName, RecordBatch> {
+    let mut rows = BTreeMap::new();
+    rows.insert(TableName::new("shop", "orders"), orders_batch(|_| true));
+    rows.insert(TableName::new("shop", "big_orders"), orders_batch(|k| order_cents(k) > 10_000));
+    rows.insert(TableName::new("shop", "customers"), customers_batch());
+    for table in introspection {
+        rows.insert(table.name.clone(), table.rows.clone());
+    }
+    rows
+}
+
+/// The scans of a traced statement: each reads its table's rows, a name without schema being one of `shop` or of
+/// the protocol's catalogue.
+struct TracedScans<'a>(&'a BTreeMap<TableName, RecordBatch>);
+
+impl ScanFactory for TracedScans<'_> {
+    fn scan(&mut self, spec: &ScanSpec) -> teseladb_sqlplan::common::Result<Box<dyn Operator>> {
+        let table = spec.table.table();
+        let batch = self
+            .0
+            .get(&TableName::new(spec.table.schema().unwrap_or("shop"), table))
+            .or_else(|| self.0.get(&TableName::new("pg_catalog", table)))
+            .ok_or_else(|| SqlError::Plan(format!("no rows for {}", spec.table)))?;
+        let columns = match &spec.projection {
+            Some(columns) => columns.iter().map(|&c| Rc::clone(batch.column(c))).collect(),
+            None => batch.columns().to_vec(),
+        };
+        let batch = RecordBatch::try_new(Rc::clone(&spec.schema), columns)?;
+        Ok(Box::new(BatchSource::new(Rc::clone(&spec.schema), vec![batch])))
+    }
+}
+
+/// What a traced statement gave.
+#[derive(Debug, PartialEq)]
+enum Outcome {
+    /// Its columns and its rows, as text (`t` and `f` for booleans, `None` for NULL).
+    Rows(Vec<String>, Vec<Vec<Option<String>>>),
+    /// A `SET` done.
+    Set,
+    /// Accepted without an effect (a transaction's statement).
+    Accepted,
+    /// A text without a statement.
+    Empty,
+}
+
+fn text_of(array: &ArrayRef, row: usize) -> Option<String> {
+    // A column of type Null (`NULL AS role`) has no null buffer: every value is NULL all the same.
+    if array.is_null(row) || *array.data_type() == DataType::Null {
+        return None;
+    }
+    if let Some(booleans) = array.as_any().downcast_ref::<BooleanArray>() {
+        return Some(if booleans.value(row) { "t" } else { "f" }.to_owned());
+    }
+    let options = FormatOptions::default();
+    let formatter = ArrayFormatter::try_new(array.as_ref(), &options).expect("a formatter");
+    Some(formatter.value(row).to_string())
+}
+
+fn rows_of(batches: &[RecordBatch]) -> Vec<Vec<Option<String>>> {
+    batches
+        .iter()
+        .flat_map(|batch| {
+            (0..batch.num_rows())
+                .map(|row| batch.columns().iter().map(|c| text_of(c, row)).collect())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// The rows of `plan`, run as the node runs a statement: analysed, optimized, made physical and driven.
+fn execute(
+    plan: LogicalPlan,
+    rows: &BTreeMap<TableName, RecordBatch>,
+) -> teseladb_sqlplan::common::Result<Outcome> {
+    let names = plan.schema().fields().iter().map(|f| f.name().clone()).collect();
+    set_physical_expr_creator(Some(create_physical_expr));
+    let config = OptimizerContext::new().with_skip_failing_rules(false);
+    let plan = Analyzer::new().execute_and_check(plan, &config.options(), |_, _| {})?;
+    let plan = Optimizer::new().optimize(plan, &config, |_, _| {})?;
+    let physical = create_physical_plan_without_ranges(&plan)?;
+    let mut root = physical.instantiate(&mut TracedScans(rows))?;
+    let env = StatementEnv::new(0, 0, MemoryAccount::new(usize::MAX));
+    let batches = Driver::new(&env, Budget::unlimited).run(&mut root)?;
+    Ok(Outcome::Rows(names, rows_of(&batches)))
+}
+
+/// Runs `sql` with `params` in `session` over the traced cluster, as the node runs a statement of the BI port.
+fn run_traced(session: &mut Session, sql: &str, params: &[Value]) -> Result<Outcome, String> {
+    let mut statements = session.analyse(sql).map_err(|e| e.to_string())?;
+    if statements.is_empty() {
+        return Ok(Outcome::Empty);
+    }
+    let statement = statements.remove(0);
+    let cluster = traced_cluster();
+    let listed =
+        visible(&cluster, "tdb", "shop", |db, _| db == "shop").map_err(|e| e.to_string())?;
+    let vars = session.vars().clone();
+    let tables = catalog_tables(&listed, &vars);
+    let rows = traced_rows(&tables);
+    let facts = SessionFacts { version: "16.0 (TeselaDB 0.3.0)".into(), backend_pid: 7 };
+    let mut catalog = StatementCatalog::new("shop");
+    for collection in ["orders", "big_orders", "customers"] {
+        let name = TableName::new("shop", collection);
+        catalog = catalog.with_table(name.clone(), &rows[&name].schema());
+    }
+    let catalog = register(catalog, &tables, functions(&listed, &vars, &facts));
+    let answer = session.run(&statement, &catalog, params).map_err(|e| e.to_string())?;
+    match answer {
+        Answer::Plan(plan) => execute(plan, &rows).map_err(|e| e.to_string()),
+        Answer::Rows(batch) => {
+            let names = batch.schema().fields().iter().map(|f| f.name().clone()).collect();
+            Ok(Outcome::Rows(names, rows_of(&[batch])))
+        }
+        Answer::Set => Ok(Outcome::Set),
+        Answer::Accepted(_) | Answer::Cleaned => Ok(Outcome::Accepted),
+    }
+}
+
+/// A parameter of a traced statement, as the BI port hands it to the session.
+#[derive(Debug, Clone, Copy)]
+enum Param {
+    Int(i64),
+    Text(&'static str),
+}
+
+/// What the tool expects from a traced statement.
+#[derive(Debug, Clone, Copy)]
+enum Expect {
+    /// These rows in this order.
+    Rows(&'static [&'static [Option<&'static str>]]),
+    /// These rows in any order (the statement has no `ORDER BY`).
+    AnyOrder(&'static [&'static [Option<&'static str>]]),
+    /// So many rows (data whose text form the tool reads as it comes).
+    Count(usize),
+    /// A `SET` done.
+    Set,
+    /// Accepted without an effect.
+    Accepted,
+    /// Nothing to run.
+    Empty,
+}
+
+/// A statement of a trace and what the node owes the tool for it.
+struct Traced {
+    tool: &'static str,
+    sql: &'static str,
+    params: &'static [Param],
+    /// The names of the columns the tool reads by name; `None` where it reads by position (an expression without
+    /// an alias, whose name differs between servers).
+    columns: &'static [Option<&'static str>],
+    expect: Expect,
+}
+
+const T: Option<&str> = Some("t");
+const F: Option<&str> = Some("f");
+const N: Option<&str> = None;
+const E: Option<&str> = Some("");
+
+/// The columns of the protocol's terminal client's `\d orders` and the server's `format_type`, in order.
+const ORDERS_ATTRIBUTES: &[&[Option<&str>]] = &[
+    &[Some("_id"), Some("text"), N, T, N, E, E],
+    &[Some("customer"), Some("text"), N, F, N, E, E],
+    &[Some("country"), Some("text"), N, F, N, E, E],
+    &[Some("total"), Some("numeric"), N, F, N, E, E],
+    &[Some("items"), Some("bigint"), N, F, N, E, E],
+    &[Some("weight"), Some("double precision"), N, F, N, E, E],
+    &[Some("paid"), Some("boolean"), N, F, N, E, E],
+    &[Some("created"), Some("timestamp with time zone"), N, F, N, E, E],
+    &[Some("address"), Some("jsonb"), N, F, N, E, E],
+    &[Some("_doc"), Some("bytea"), N, T, N, E, E],
+];
+
+const ORDERS_COLUMNS: &[&[Option<&str>]] = &[
+    &[Some("_id"), Some("text")],
+    &[Some("customer"), Some("text")],
+    &[Some("country"), Some("text")],
+    &[Some("total"), Some("numeric")],
+    &[Some("items"), Some("bigint")],
+    &[Some("weight"), Some("double precision")],
+    &[Some("paid"), Some("boolean")],
+    &[Some("created"), Some("timestamp with time zone")],
+    &[Some("address"), Some("jsonb")],
+    &[Some("_doc"), Some("bytea")],
+];
+
+const BY_COUNTRY_OVER_100: &[&[Option<&str>]] = &[
+    &[Some("DE"), Some("41")],
+    &[Some("ES"), Some("41")],
+    &[Some("FR"), Some("40")],
+    &[Some("PT"), Some("41")],
+];
+
+/// Metabase's columns of a table (`sync_schema`), with its parameters for one table.
+const METABASE_COLUMNS: &str = r#"SELECT "c"."column_name" AS "name", CASE WHEN "c"."udt_schema" IN ('public', 'pg_catalog') THEN FORMAT('%s', "c"."udt_name") ELSE FORMAT('"%s"."%s"', "c"."udt_schema", "c"."udt_name") END AS "database-type", "c"."ordinal_position" - 1 AS "database-position", "c"."table_schema" AS "table-schema", "c"."table_name" AS "table-name", "pk"."column_name" IS NOT NULL AS "pk?", COL_DESCRIPTION(CAST(CAST(FORMAT('%I.%I', CAST("c"."table_schema" AS TEXT), CAST("c"."table_name" AS TEXT)) AS REGCLASS) AS OID), "c"."ordinal_position") AS "field-comment", (("column_default" IS NULL) OR (LOWER("column_default") = 'null')) AND ("is_nullable" = 'NO') AND NOT ((("column_default" IS NOT NULL) AND ("column_default" LIKE '%nextval(%')) OR ("is_identity" <> 'NO')) AS "database-required", "column_default" AS "database-default", (("column_default" IS NOT NULL) AND ("column_default" LIKE '%nextval(%')) OR ("is_identity" <> 'NO') AS "database-is-auto-increment", "is_generated" = $1 AS "database-is-generated", "is_nullable" = 'YES' AS "database-is-nullable" FROM "information_schema"."columns" AS "c" LEFT JOIN (SELECT "tc"."table_schema", "tc"."table_name", "kc"."column_name" FROM "information_schema"."table_constraints" AS "tc" INNER JOIN "information_schema"."key_column_usage" AS "kc" ON ("tc"."constraint_name" = "kc"."constraint_name") AND ("tc"."table_schema" = "kc"."table_schema") AND ("tc"."table_name" = "kc"."table_name") WHERE "tc"."constraint_type" = 'PRIMARY KEY') AS "pk" ON ("c"."table_schema" = "pk"."table_schema") AND ("c"."table_name" = "pk"."table_name") AND ("c"."column_name" = "pk"."column_name") WHERE c.table_schema !~ '^information_schema|catalog_history|pg_' AND ("c"."table_schema" IN ($2)) AND ("c"."table_name" IN ($3)) UNION ALL SELECT "pa"."attname" AS "name", CASE WHEN "ptn"."nspname" IN ('public', 'pg_catalog') THEN FORMAT('%s', "pt"."typname") ELSE FORMAT('"%s"."%s"', "ptn"."nspname", "pt"."typname") END AS "database-type", "pa"."attnum" - 1 AS "database-position", "pn"."nspname" AS "table-schema", "pc"."relname" AS "table-name", FALSE AS "pk?", NULL AS "field-comment", FALSE AS "database-required", NULL AS "database-default", FALSE AS "database-is-auto-increment", FALSE AS "database-is-generated", FALSE AS "database-is-nullable" FROM "pg_catalog"."pg_class" AS "pc" INNER JOIN "pg_catalog"."pg_namespace" AS "pn" ON "pn"."oid" = "pc"."relnamespace" INNER JOIN "pg_catalog"."pg_attribute" AS "pa" ON "pa"."attrelid" = "pc"."oid" INNER JOIN "pg_catalog"."pg_type" AS "pt" ON "pt"."oid" = "pa"."atttypid" INNER JOIN "pg_catalog"."pg_namespace" AS "ptn" ON "ptn"."oid" = "pt"."typnamespace" WHERE ("pc"."relkind" = 'm') AND ("pa"."attnum" >= 1) AND ("pn"."nspname" IN ($4)) AND ("pc"."relname" IN ($5)) ORDER BY "table-schema" ASC, "table-name" ASC, "database-position" ASC"#;
+
+const METABASE_COLUMN_NAMES: &[Option<&str>] = &[
+    Some("name"),
+    Some("database-type"),
+    Some("database-position"),
+    Some("table-schema"),
+    Some("table-name"),
+    Some("pk?"),
+    Some("field-comment"),
+    Some("database-required"),
+    Some("database-default"),
+    Some("database-is-auto-increment"),
+    Some("database-is-generated"),
+    Some("database-is-nullable"),
+];
+
+/// Metabase's primary key of a table (the driver's `getPrimaryKeys`).
+const METABASE_PRIMARY_KEY: &str = r#"SELECT        result.TABLE_CAT AS "TABLE_CAT",        result.TABLE_SCHEM AS "TABLE_SCHEM",        result.TABLE_NAME AS "TABLE_NAME",        result.COLUMN_NAME AS "COLUMN_NAME",        result.KEY_SEQ AS "KEY_SEQ",        result.PK_NAME AS "PK_NAME"FROM      (SELECT current_database() AS TABLE_CAT, n.nspname AS TABLE_SCHEM,   ct.relname AS TABLE_NAME, a.attname AS COLUMN_NAME,   (information_schema._pg_expandarray(con.conkey)).n AS KEY_SEQ, con.conname AS PK_NAME,   information_schema._pg_expandarray(con.conkey) AS KEYS, a.attnum AS A_ATTNUM FROM pg_catalog.pg_constraint con   JOIN pg_catalog.pg_class ct ON (con.conrelid = ct.oid)   JOIN pg_catalog.pg_namespace n ON (ct.relnamespace = n.oid)   JOIN pg_catalog.pg_attribute a ON (a.attrelid = ct.oid) WHERE con.contype = 'p'  AND n.nspname = $1 AND ct.relname = $2 ) result where  result.A_ATTNUM = (result.KEYS).x  ORDER BY result.table_name, result.pk_name, result.key_seq"#;
+
+const METABASE_PRIMARY_KEY_NAMES: &[Option<&str>] = &[
+    Some("TABLE_CAT"),
+    Some("TABLE_SCHEM"),
+    Some("TABLE_NAME"),
+    Some("COLUMN_NAME"),
+    Some("KEY_SEQ"),
+    Some("PK_NAME"),
+];
+
+const METABASE_NOT_NULL_NAMES: &[Option<&str>] =
+    &[Some("oid"), Some("attnum"), Some("attname"), Some("relname"), Some("nspname"), N, N];
+
+/// Every distinct statement of the three traces, in the order the tools sent them. The relation identifiers the
+/// protocol's server gave (16397 orders, 16411 big_orders, 16386 customers) are the node's here, because the tools
+/// send back the identifier the previous statement answered.
+const TRACED: &[Traced] = &[
+    // The terminal client: `\l`.
+    Traced {
+        tool: "psql",
+        sql: r#"SELECT
+  d.datname as "Name",
+  pg_catalog.pg_get_userbyid(d.datdba) as "Owner",
+  pg_catalog.pg_encoding_to_char(d.encoding) as "Encoding",
+  CASE d.datlocprovider WHEN 'b' THEN 'builtin' WHEN 'c' THEN 'libc' WHEN 'i' THEN 'icu' END AS "Locale Provider",
+  d.datcollate as "Collate",
+  d.datctype as "Ctype",
+  d.datlocale as "Locale",
+  d.daticurules as "ICU Rules",
+  CASE WHEN pg_catalog.array_length(d.datacl, 1) = 0 THEN '(none)' ELSE pg_catalog.array_to_string(d.datacl, E'\n') END AS "Access privileges"
+FROM pg_catalog.pg_database d
+ORDER BY 1;"#,
+        params: &[],
+        columns: &[
+            Some("Name"),
+            Some("Owner"),
+            Some("Encoding"),
+            Some("Locale Provider"),
+            Some("Collate"),
+            Some("Ctype"),
+            Some("Locale"),
+            Some("ICU Rules"),
+            Some("Access privileges"),
+        ],
+        // Only the databases of the user's tenant (FR-079).
+        expect: Expect::Rows(&[&[
+            Some("shop"),
+            Some("tdb"),
+            Some("UTF8"),
+            Some("libc"),
+            Some("C"),
+            Some("C"),
+            N,
+            N,
+            N,
+        ]]),
+    },
+    // `\dn`.
+    Traced {
+        tool: "psql",
+        sql: r#"SELECT n.nspname AS "Name",
+  pg_catalog.pg_get_userbyid(n.nspowner) AS "Owner"
+FROM pg_catalog.pg_namespace n
+WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+ORDER BY 1;"#,
+        params: &[],
+        columns: &[Some("Name"), Some("Owner")],
+        expect: Expect::Rows(&[&[Some("shop"), Some("tdb")]]),
+    },
+    // `\dt`.
+    Traced {
+        tool: "psql",
+        sql: r#"SELECT n.nspname as "Schema",
+  c.relname as "Name",
+  CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'i' THEN 'index' WHEN 'S' THEN 'sequence' WHEN 't' THEN 'TOAST table' WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' WHEN 'I' THEN 'partitioned index' END as "Type",
+  pg_catalog.pg_get_userbyid(c.relowner) as "Owner"
+FROM pg_catalog.pg_class c
+     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+     LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam
+WHERE c.relkind IN ('r','p','')
+      AND n.nspname <> 'pg_catalog'
+      AND n.nspname !~ '^pg_toast'
+      AND n.nspname <> 'information_schema'
+  AND pg_catalog.pg_table_is_visible(c.oid)
+ORDER BY 1,2;"#,
+        params: &[],
+        columns: &[Some("Schema"), Some("Name"), Some("Type"), Some("Owner")],
+        expect: Expect::Rows(&[
+            &[Some("shop"), Some("customers"), Some("table"), Some("tdb")],
+            &[Some("shop"), Some("orders"), Some("table"), Some("tdb")],
+        ]),
+    },
+    // `\d orders`: the relation by its name.
+    Traced {
+        tool: "psql",
+        sql: r#"SELECT c.oid,
+  n.nspname,
+  c.relname
+FROM pg_catalog.pg_class c
+     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relname OPERATOR(pg_catalog.~) '^(orders)$' COLLATE pg_catalog.default
+  AND pg_catalog.pg_table_is_visible(c.oid)
+ORDER BY 2, 3;"#,
+        params: &[],
+        columns: &[Some("oid"), Some("nspname"), Some("relname")],
+        expect: Expect::Rows(&[&[Some(ORDERS_OID), Some("shop"), Some("orders")]]),
+    },
+    // `\d orders`: what the relation is.
+    Traced {
+        tool: "psql",
+        sql: r#"SELECT c.relchecks, c.relkind, c.relhasindex, c.relhasrules, c.relhastriggers, c.relrowsecurity, c.relforcerowsecurity, false AS relhasoids, c.relispartition, '', c.reltablespace, CASE WHEN c.reloftype = 0 THEN '' ELSE c.reloftype::pg_catalog.regtype::pg_catalog.text END, c.relpersistence, c.relreplident, am.amname
+FROM pg_catalog.pg_class c
+ LEFT JOIN pg_catalog.pg_class tc ON (c.reltoastrelid = tc.oid)
+LEFT JOIN pg_catalog.pg_am am ON (c.relam = am.oid)
+WHERE c.oid = '100004';"#,
+        params: &[],
+        columns: &[
+            Some("relchecks"),
+            Some("relkind"),
+            Some("relhasindex"),
+            Some("relhasrules"),
+            Some("relhastriggers"),
+            Some("relrowsecurity"),
+            Some("relforcerowsecurity"),
+            Some("relhasoids"),
+            Some("relispartition"),
+            N,
+            Some("reltablespace"),
+            N,
+            Some("relpersistence"),
+            Some("relreplident"),
+            Some("amname"),
+        ],
+        expect: Expect::Rows(&[&[
+            Some("0"),
+            Some("r"),
+            T,
+            F,
+            F,
+            F,
+            F,
+            F,
+            F,
+            E,
+            Some("0"),
+            E,
+            Some("p"),
+            Some("d"),
+            Some("heap"),
+        ]]),
+    },
+    // `\d orders`: its columns.
+    Traced {
+        tool: "psql",
+        sql: r#"SELECT a.attname,
+  pg_catalog.format_type(a.atttypid, a.atttypmod),
+  (SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid, true)
+   FROM pg_catalog.pg_attrdef d
+   WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum AND a.atthasdef),
+  a.attnotnull,
+  (SELECT c.collname FROM pg_catalog.pg_collation c, pg_catalog.pg_type t
+   WHERE c.oid = a.attcollation AND t.oid = a.atttypid AND a.attcollation <> t.typcollation) AS attcollation,
+  a.attidentity,
+  a.attgenerated
+FROM pg_catalog.pg_attribute a
+WHERE a.attrelid = '100004' AND a.attnum > 0 AND NOT a.attisdropped
+ORDER BY a.attnum;"#,
+        params: &[],
+        columns: &[
+            Some("attname"),
+            N,
+            N,
+            Some("attnotnull"),
+            Some("attcollation"),
+            Some("attidentity"),
+            Some("attgenerated"),
+        ],
+        expect: Expect::Rows(ORDERS_ATTRIBUTES),
+    },
+    // `\d orders`: its indexes.
+    Traced {
+        tool: "psql",
+        sql: r#"SELECT c2.relname, i.indisprimary, i.indisunique, i.indisclustered, i.indisvalid, pg_catalog.pg_get_indexdef(i.indexrelid, 0, true),
+  pg_catalog.pg_get_constraintdef(con.oid, true), contype, condeferrable, condeferred, i.indisreplident, c2.reltablespace, con.conperiod
+FROM pg_catalog.pg_class c, pg_catalog.pg_class c2, pg_catalog.pg_index i
+  LEFT JOIN pg_catalog.pg_constraint con ON (conrelid = i.indrelid AND conindid = i.indexrelid AND contype IN ('p','u','x'))
+WHERE c.oid = '100004' AND c.oid = i.indrelid AND i.indexrelid = c2.oid
+ORDER BY i.indisprimary DESC, c2.relname;"#,
+        params: &[],
+        columns: &[
+            Some("relname"),
+            Some("indisprimary"),
+            Some("indisunique"),
+            Some("indisclustered"),
+            Some("indisvalid"),
+            N,
+            N,
+            Some("contype"),
+            Some("condeferrable"),
+            Some("condeferred"),
+            Some("indisreplident"),
+            Some("reltablespace"),
+            Some("conperiod"),
+        ],
+        expect: Expect::Rows(&[&[
+            Some("orders_pkey"),
+            T,
+            T,
+            F,
+            T,
+            Some("CREATE UNIQUE INDEX orders_pkey ON orders USING btree (_id)"),
+            Some("PRIMARY KEY (_id)"),
+            Some("p"),
+            F,
+            F,
+            F,
+            Some("0"),
+            F,
+        ]]),
+    },
+    // `\d orders`: foreign keys from it.
+    Traced {
+        tool: "psql",
+        sql: r#"SELECT true as sametable, conname,
+  pg_catalog.pg_get_constraintdef(r.oid, true) as condef,
+  conrelid::pg_catalog.regclass AS ontable
+FROM pg_catalog.pg_constraint r
+WHERE r.conrelid = '100004' AND r.contype = 'f'
+     AND conparentid = 0
+ORDER BY conname"#,
+        params: &[],
+        columns: &[Some("sametable"), Some("conname"), Some("condef"), Some("ontable")],
+        expect: Expect::Rows(&[]),
+    },
+    // `\d orders`: foreign keys to it.
+    Traced {
+        tool: "psql",
+        sql: r#"SELECT conname, conrelid::pg_catalog.regclass AS ontable,
+       pg_catalog.pg_get_constraintdef(oid, true) AS condef
+  FROM pg_catalog.pg_constraint c
+ WHERE confrelid IN (SELECT pg_catalog.pg_partition_ancestors('100004')
+                     UNION ALL VALUES ('100004'::pg_catalog.regclass))
+       AND contype = 'f' AND conparentid = 0
+ORDER BY conname;"#,
+        params: &[],
+        columns: &[Some("conname"), Some("ontable"), Some("condef")],
+        expect: Expect::Rows(&[]),
+    },
+    // `\d orders`: row security policies.
+    Traced {
+        tool: "psql",
+        sql: r#"SELECT pol.polname, pol.polpermissive,
+  CASE WHEN pol.polroles = '{0}' THEN NULL ELSE pg_catalog.array_to_string(array(select rolname from pg_catalog.pg_roles where oid = any (pol.polroles) order by 1),',') END,
+  pg_catalog.pg_get_expr(pol.polqual, pol.polrelid),
+  pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid),
+  CASE pol.polcmd
+    WHEN 'r' THEN 'SELECT'
+    WHEN 'a' THEN 'INSERT'
+    WHEN 'w' THEN 'UPDATE'
+    WHEN 'd' THEN 'DELETE'
+    END AS cmd
+FROM pg_catalog.pg_policy pol
+WHERE pol.polrelid = '100004' ORDER BY 1;"#,
+        params: &[],
+        columns: &[Some("polname"), Some("polpermissive"), N, N, N, Some("cmd")],
+        expect: Expect::Rows(&[]),
+    },
+    // `\d orders`: extended statistics.
+    Traced {
+        tool: "psql",
+        sql: r#"SELECT oid, stxrelid::pg_catalog.regclass, stxnamespace::pg_catalog.regnamespace::pg_catalog.text AS nsp, stxname,
+pg_catalog.pg_get_statisticsobjdef_columns(oid) AS columns,
+  'd' = any(stxkind) AS ndist_enabled,
+  'f' = any(stxkind) AS deps_enabled,
+  'm' = any(stxkind) AS mcv_enabled,
+stxstattarget
+FROM pg_catalog.pg_statistic_ext
+WHERE stxrelid = '100004'
+ORDER BY nsp, stxname;"#,
+        params: &[],
+        columns: &[
+            Some("oid"),
+            N,
+            Some("nsp"),
+            Some("stxname"),
+            Some("columns"),
+            Some("ndist_enabled"),
+            Some("deps_enabled"),
+            Some("mcv_enabled"),
+            Some("stxstattarget"),
+        ],
+        expect: Expect::Rows(&[]),
+    },
+    // `\d orders`: publications.
+    Traced {
+        tool: "psql",
+        sql: r#"SELECT pubname
+     , NULL
+     , NULL
+FROM pg_catalog.pg_publication p
+     JOIN pg_catalog.pg_publication_namespace pn ON p.oid = pn.pnpubid
+     JOIN pg_catalog.pg_class pc ON pc.relnamespace = pn.pnnspid
+WHERE pc.oid ='100004' and pg_catalog.pg_relation_is_publishable('100004')
+UNION
+SELECT pubname
+     , pg_get_expr(pr.prqual, c.oid)
+     , (CASE WHEN pr.prattrs IS NOT NULL THEN
+         (SELECT string_agg(attname, ', ')
+           FROM pg_catalog.generate_series(0, pg_catalog.array_upper(pr.prattrs::pg_catalog.int2[], 1)) s,
+                pg_catalog.pg_attribute
+          WHERE attrelid = pr.prrelid AND attnum = prattrs[s])
+        ELSE NULL END) FROM pg_catalog.pg_publication p
+     JOIN pg_catalog.pg_publication_rel pr ON p.oid = pr.prpubid
+     JOIN pg_catalog.pg_class c ON c.oid = pr.prrelid
+WHERE pr.prrelid = '100004'
+UNION
+SELECT pubname
+     , NULL
+     , NULL
+FROM pg_catalog.pg_publication p
+WHERE p.puballtables AND pg_catalog.pg_relation_is_publishable('100004')
+ORDER BY 1;"#,
+        params: &[],
+        columns: &[Some("pubname"), N, N],
+        expect: Expect::Rows(&[]),
+    },
+    // `\d orders`: the tables it inherits from.
+    Traced {
+        tool: "psql",
+        sql: r#"SELECT c.oid::pg_catalog.regclass
+FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i
+WHERE c.oid = i.inhparent AND i.inhrelid = '100004'
+  AND c.relkind != 'p' AND c.relkind != 'I'
+ORDER BY inhseqno;"#,
+        params: &[],
+        columns: &[N],
+        expect: Expect::Rows(&[]),
+    },
+    // `\d orders`: its partitions.
+    Traced {
+        tool: "psql",
+        sql: r#"SELECT c.oid::pg_catalog.regclass, c.relkind, inhdetachpending, pg_catalog.pg_get_expr(c.relpartbound, c.oid)
+FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i
+WHERE c.oid = i.inhrelid AND i.inhparent = '100004'
+ORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', c.oid::pg_catalog.regclass::pg_catalog.text;"#,
+        params: &[],
+        columns: &[N, Some("relkind"), Some("inhdetachpending"), N],
+        expect: Expect::Rows(&[]),
+    },
+    Traced {
+        tool: "psql",
+        sql: "SELECT country, count(*) AS n, sum(total) AS total FROM orders GROUP BY country ORDER BY country;",
+        params: &[],
+        columns: &[Some("country"), Some("n"), Some("total")],
+        expect: Expect::Rows(&[
+            &[Some("DE"), Some("50"), Some("12887.50")],
+            &[Some("ES"), Some("50"), Some("12700.00")],
+            &[Some("FR"), Some("50"), Some("12525.00")],
+            &[Some("PT"), Some("50"), Some("12662.50")],
+        ]),
+    },
+    // `\bind 5 \g`: the extended protocol, its parameter sent as text and announced as `text`.
+    Traced {
+        tool: "psql",
+        sql: "SELECT _id, total FROM orders WHERE items > $1 ORDER BY _id LIMIT 3 ",
+        params: &[Param::Int(5)],
+        columns: &[Some("_id"), Some("total")],
+        expect: Expect::Rows(&[
+            &[Some("o103"), Some("311.75")],
+            &[Some("o104"), Some("348.00")],
+            &[Some("o110"), Some("70.50")],
+        ]),
+    },
+    // Grafana: the health check of the data source.
+    Traced { tool: "grafana", sql: ";", params: &[], columns: &[], expect: Expect::Empty },
+    // `$__timeGroupAlias(created, '1h')` and `$__timeFilter(created)`, expanded by Grafana.
+    Traced {
+        tool: "grafana",
+        sql: r#"SELECT floor(extract(epoch from created)/3600)*3600 AS "time", count(*) AS orders FROM orders WHERE created BETWEEN '2026-09-15T00:00:00Z' AND '2026-11-02T00:00:00Z' GROUP BY 1 ORDER BY 1"#,
+        params: &[],
+        columns: &[Some("time"), Some("orders")],
+        expect: Expect::Count(200),
+    },
+    Traced {
+        tool: "grafana",
+        sql: "SELECT country, avg(total) AS avg_total FROM orders WHERE created BETWEEN '2026-09-15T00:00:00Z' AND '2026-11-02T00:00:00Z' GROUP BY country",
+        params: &[],
+        columns: &[Some("country"), Some("avg_total")],
+        expect: Expect::Count(4),
+    },
+    // A variable's query.
+    Traced {
+        tool: "grafana",
+        sql: "SELECT DISTINCT country FROM orders ORDER BY 1",
+        params: &[],
+        columns: &[Some("country")],
+        expect: Expect::Rows(&[&[Some("DE")], &[Some("ES")], &[Some("FR")], &[Some("PT")]]),
+    },
+    // The settings of the data source: the server's version, as the major number the node announces.
+    Traced {
+        tool: "grafana",
+        sql: "SELECT current_setting('server_version_num')::int/100 as version",
+        params: &[],
+        columns: &[Some("version")],
+        expect: Expect::Rows(&[&[Some("1600")]]),
+    },
+    Traced {
+        tool: "grafana",
+        sql: "SELECT extversion FROM pg_extension WHERE extname = 'timescaledb'",
+        params: &[],
+        columns: &[Some("extversion")],
+        expect: Expect::Rows(&[]),
+    },
+    // The query builder: the tables, without schema for those of the session's search path.
+    Traced {
+        tool: "grafana",
+        sql: r#"SELECT
+    CASE WHEN
+          quote_ident(table_schema) IN (
+          SELECT
+            CASE WHEN trim(s[i]) = '"$user"' THEN user ELSE trim(s[i]) END
+          FROM
+            generate_series(
+              array_lower(string_to_array(current_setting('search_path'),','),1),
+              array_upper(string_to_array(current_setting('search_path'),','),1)
+            ) as i,
+            string_to_array(current_setting('search_path'),',') s
+          )
+      THEN quote_ident(table_name)
+      ELSE quote_ident(table_schema) || '.' || quote_ident(table_name)
+    END AS "table"
+    FROM information_schema.tables
+    WHERE quote_ident(table_schema) NOT IN ('information_schema',
+                             'pg_catalog',
+                             '_timescaledb_cache',
+                             '_timescaledb_catalog',
+                             '_timescaledb_internal',
+                             '_timescaledb_config',
+                             'timescaledb_information',
+                             'timescaledb_experimental')
+    ORDER BY CASE WHEN
+          quote_ident(table_schema) IN (
+          SELECT
+            CASE WHEN trim(s[i]) = '"$user"' THEN user ELSE trim(s[i]) END
+          FROM
+            generate_series(
+              array_lower(string_to_array(current_setting('search_path'),','),1),
+              array_upper(string_to_array(current_setting('search_path'),','),1)
+            ) as i,
+            string_to_array(current_setting('search_path'),',') s
+          ) THEN 0 ELSE 1 END, 1"#,
+        params: &[],
+        columns: &[Some("table")],
+        expect: Expect::Rows(&[&[Some("big_orders")], &[Some("customers")], &[Some("orders")]]),
+    },
+    // The query builder: the columns of a table.
+    Traced {
+        tool: "grafana",
+        sql: r#"SELECT quote_ident(column_name) AS "column", data_type AS "type"
+    FROM information_schema.columns
+    WHERE
+      CASE WHEN array_length(parse_ident('orders'),1) = 2
+        THEN quote_ident(table_schema) = (parse_ident('orders'))[1]
+          AND quote_ident(table_name) = (parse_ident('orders'))[2]
+        ELSE quote_ident(table_name) = 'orders'
+          AND
+          quote_ident(table_schema) IN (
+          SELECT
+            CASE WHEN trim(s[i]) = '"$user"' THEN user ELSE trim(s[i]) END
+          FROM
+            generate_series(
+              array_lower(string_to_array(current_setting('search_path'),','),1),
+              array_upper(string_to_array(current_setting('search_path'),','),1)
+            ) as i,
+            string_to_array(current_setting('search_path'),',') s
+          )
+      END"#,
+        params: &[],
+        columns: &[Some("column"), Some("type")],
+        expect: Expect::AnyOrder(ORDERS_COLUMNS),
+    },
+    // Metabase: each connection of its pool names itself and checks it is alive.
+    Traced {
+        tool: "metabase",
+        sql: "SET application_name = 'Metabase v0.65.7.4 [adb61ea5-049d-49b8-8299-d1eed706cf93]'",
+        params: &[],
+        columns: &[],
+        expect: Expect::Set,
+    },
+    Traced {
+        tool: "metabase",
+        sql: "SELECT 1",
+        params: &[],
+        columns: &[N],
+        expect: Expect::Rows(&[&[Some("1")]]),
+    },
+    Traced {
+        tool: "metabase",
+        sql: "SHOW TRANSACTION ISOLATION LEVEL",
+        params: &[],
+        columns: &[Some("name"), Some("value")],
+        expect: Expect::Rows(&[&[Some("transaction_isolation"), Some("read committed")]]),
+    },
+    Traced {
+        tool: "metabase",
+        sql: "select current_catalog",
+        params: &[],
+        columns: &[N],
+        expect: Expect::Rows(&[&[Some("shop")]]),
+    },
+    Traced {
+        tool: "metabase",
+        sql: "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ UNCOMMITTED",
+        params: &[],
+        columns: &[],
+        expect: Expect::Set,
+    },
+    Traced {
+        tool: "metabase",
+        sql: "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED",
+        params: &[],
+        columns: &[],
+        expect: Expect::Set,
+    },
+    Traced {
+        tool: "metabase",
+        sql: "show timezone",
+        params: &[],
+        columns: &[Some("name"), Some("value")],
+        expect: Expect::Rows(&[&[Some("timezone"), Some("UTC")]]),
+    },
+    Traced {
+        tool: "metabase",
+        sql: "select current_schema()",
+        params: &[],
+        columns: &[N],
+        expect: Expect::Rows(&[&[Some("shop")]]),
+    },
+    // The driver's `getSchemas`.
+    Traced {
+        tool: "metabase",
+        sql: r#"SELECT nspname AS "TABLE_SCHEM", current_database() AS "TABLE_CATALOG" FROM pg_catalog.pg_namespace  WHERE nspname <> 'pg_toast' AND (nspname !~ '^pg_temp_'  OR nspname = (pg_catalog.current_schemas(true))[1]) AND (nspname !~ '^pg_toast_temp_'  OR nspname = replace((pg_catalog.current_schemas(true))[1], 'pg_temp_', 'pg_toast_temp_'))  ORDER BY "TABLE_SCHEM""#,
+        params: &[],
+        columns: &[Some("TABLE_SCHEM"), Some("TABLE_CATALOG")],
+        expect: Expect::Rows(&[
+            &[Some("information_schema"), Some("shop")],
+            &[Some("pg_catalog"), Some("shop")],
+            &[Some("shop"), Some("shop")],
+        ]),
+    },
+    // What the user may do with each table.
+    Traced {
+        tool: "metabase",
+        sql: r#"with table_privileges as (
+ select
+   NULL as role,
+   t.schemaname as schema,
+   t.objectname as table,
+   pg_catalog.has_any_column_privilege(current_user, '"' || replace(t.schemaname, '"', '""') || '"' || '.' || '"' || replace(t.objectname, '"', '""') || '"',  'update') as update,
+   pg_catalog.has_any_column_privilege(current_user, '"' || replace(t.schemaname, '"', '""') || '"' || '.' || '"' || replace(t.objectname, '"', '""') || '"',  'select') as select,
+   pg_catalog.has_any_column_privilege(current_user, '"' || replace(t.schemaname, '"', '""') || '"' || '.' || '"' || replace(t.objectname, '"', '""') || '"',  'insert') as insert,
+   pg_catalog.has_table_privilege(     current_user, '"' || replace(t.schemaname, '"', '""') || '"' || '.' || '"' || replace(t.objectname, '"', '""') || '"',  'delete') as delete
+ from (
+   select schemaname, tablename as objectname from pg_catalog.pg_tables
+   union
+   select schemaname, viewname as objectname from pg_catalog.pg_views
+   union
+   select schemaname, matviewname as objectname from pg_catalog.pg_matviews
+ ) t
+ where t.schemaname !~ '^pg_'
+   and t.schemaname <> 'information_schema'
+   and pg_catalog.has_schema_privilege(current_user, t.schemaname, 'usage')
+)
+select t.*
+from table_privileges t"#,
+        params: &[],
+        columns: &[
+            Some("role"),
+            Some("schema"),
+            Some("table"),
+            Some("update"),
+            Some("select"),
+            Some("insert"),
+            Some("delete"),
+        ],
+        expect: Expect::AnyOrder(&[
+            &[N, Some("shop"), Some("big_orders"), T, T, T, T],
+            &[N, Some("shop"), Some("customers"), T, T, T, T],
+            &[N, Some("shop"), Some("orders"), T, T, T, T],
+        ]),
+    },
+    // `sync_schema`: the tables.
+    Traced {
+        tool: "metabase",
+        sql: r#"SELECT "n"."nspname" AS "schema", "c"."relname" AS "name", CASE "c"."relkind" WHEN 'r' THEN 'TABLE' WHEN 'p' THEN 'PARTITIONED TABLE' WHEN 'v' THEN 'VIEW' WHEN 'f' THEN 'FOREIGN TABLE' WHEN 'm' THEN 'MATERIALIZED VIEW' ELSE NULL END AS "type", "d"."description" AS "description", NULLIF("stat"."n_live_tup", $1) AS "estimated_row_count" FROM "pg_catalog"."pg_class" AS "c" INNER JOIN "pg_catalog"."pg_namespace" AS "n" ON "c"."relnamespace" = "n"."oid" LEFT JOIN "pg_catalog"."pg_description" AS "d" ON ("c"."oid" = "d"."objoid") AND ("d"."objsubid" = $2) AND ("d"."classoid" = 'pg_class'::regclass) LEFT JOIN "pg_stat_user_tables" AS "stat" ON ("n"."nspname" = "stat"."schemaname") AND ("c"."relname" = "stat"."relname") WHERE ("c"."relnamespace" = "n"."oid") AND ("n"."nspname" !~ $3) AND ("n"."nspname" <> $4) AND c.relkind in ('r', 'p', 'v', 'f', 'm') AND ("n"."nspname" IN ($5, $6)) ORDER BY "type" ASC, "schema" ASC, "name" ASC"#,
+        params: &[
+            Param::Int(0),
+            Param::Int(0),
+            Param::Text("^pg_"),
+            Param::Text("information_schema"),
+            Param::Text("shop"),
+            Param::Text("public"),
+        ],
+        columns: &[
+            Some("schema"),
+            Some("name"),
+            Some("type"),
+            Some("description"),
+            Some("estimated_row_count"),
+        ],
+        // The catalogue does not count rows: no estimate, which the tool takes as unknown.
+        expect: Expect::Rows(&[
+            &[Some("shop"), Some("customers"), Some("TABLE"), N, N],
+            &[Some("shop"), Some("orders"), Some("TABLE"), N, N],
+            &[Some("shop"), Some("big_orders"), Some("VIEW"), N, N],
+        ]),
+    },
+    Traced {
+        tool: "metabase",
+        sql: "SELECT nspname, typname FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE t.oid IN (SELECT DISTINCT enumtypid FROM pg_enum e)",
+        params: &[],
+        columns: &[Some("nspname"), Some("typname")],
+        expect: Expect::Rows(&[]),
+    },
+    Traced {
+        tool: "metabase",
+        sql: "BEGIN READ ONLY",
+        params: &[],
+        columns: &[],
+        expect: Expect::Accepted,
+    },
+    // `sync_schema`: the columns of each table, then its primary key.
+    Traced {
+        tool: "metabase",
+        sql: METABASE_COLUMNS,
+        params: &[
+            Param::Text("ALWAYS"),
+            Param::Text("shop"),
+            Param::Text("big_orders"),
+            Param::Text("shop"),
+            Param::Text("big_orders"),
+        ],
+        columns: METABASE_COLUMN_NAMES,
+        expect: Expect::Count(10),
+    },
+    Traced {
+        tool: "metabase",
+        sql: METABASE_COLUMNS,
+        params: &[
+            Param::Text("ALWAYS"),
+            Param::Text("shop"),
+            Param::Text("customers"),
+            Param::Text("shop"),
+            Param::Text("customers"),
+        ],
+        columns: METABASE_COLUMN_NAMES,
+        expect: Expect::Count(5),
+    },
+    Traced {
+        tool: "metabase",
+        sql: METABASE_PRIMARY_KEY,
+        params: &[Param::Text("shop"), Param::Text("big_orders")],
+        columns: METABASE_PRIMARY_KEY_NAMES,
+        expect: Expect::Rows(&[]),
+    },
+    Traced {
+        tool: "metabase",
+        sql: METABASE_PRIMARY_KEY,
+        params: &[Param::Text("shop"), Param::Text("orders")],
+        columns: METABASE_PRIMARY_KEY_NAMES,
+        expect: Expect::Rows(&[&[
+            Some("shop"),
+            Some("shop"),
+            Some("orders"),
+            Some("_id"),
+            Some("1"),
+            Some("orders_pkey"),
+        ]]),
+    },
+    // The fingerprint of a JSON column: its values, cut at 50,000 characters.
+    Traced {
+        tool: "metabase",
+        sql: r#"SELECT CASE WHEN 50000 < LENGTH(CAST("shop"."big_orders"."address" AS TEXT)) THEN NULL ELSE "shop"."big_orders"."address" END AS "address" FROM "shop"."big_orders" LIMIT 500"#,
+        params: &[],
+        columns: &[Some("address")],
+        expect: Expect::Count(163),
+    },
+    Traced {
+        tool: "metabase",
+        sql: "ROLLBACK",
+        params: &[],
+        columns: &[],
+        expect: Expect::Accepted,
+    },
+    Traced {
+        tool: "metabase",
+        sql: r#"SELECT CASE WHEN 50000 < LENGTH(CAST("shop"."orders"."address" AS TEXT)) THEN NULL ELSE "shop"."orders"."address" END AS "address" FROM "shop"."orders" INNER JOIN ((SELECT "shop"."orders"."_id" FROM "shop"."orders" ORDER BY "shop"."orders"."_id" ASC LIMIT $1) UNION ALL (SELECT "shop"."orders"."_id" FROM "shop"."orders" ORDER BY "shop"."orders"."_id" DESC LIMIT $2)) AS "result" ON ("result"."_id" = "shop"."orders"."_id")"#,
+        params: &[Param::Int(250), Param::Int(250)],
+        columns: &[Some("address")],
+        expect: Expect::Count(400),
+    },
+    // `sync_schema`: foreign keys.
+    Traced {
+        tool: "metabase",
+        sql: r#"SELECT "fk_ns"."nspname" AS "fk-table-schema", "fk_table"."relname" AS "fk-table-name", "fk_column"."attname" AS "fk-column-name", "pk_ns"."nspname" AS "pk-table-schema", "pk_table"."relname" AS "pk-table-name", "pk_column"."attname" AS "pk-column-name" FROM "pg_constraint" AS "c" INNER JOIN "pg_class" AS "fk_table" ON "c"."conrelid" = "fk_table"."oid" INNER JOIN "pg_namespace" AS "fk_ns" ON "c"."connamespace" = "fk_ns"."oid" INNER JOIN "pg_attribute" AS "fk_column" ON "c"."conrelid" = "fk_column"."attrelid" INNER JOIN "pg_class" AS "pk_table" ON "c"."confrelid" = "pk_table"."oid" INNER JOIN "pg_namespace" AS "pk_ns" ON "pk_table"."relnamespace" = "pk_ns"."oid" INNER JOIN "pg_attribute" AS "pk_column" ON "c"."confrelid" = "pk_column"."attrelid" WHERE fk_ns.nspname !~ '^information_schema|catalog_history|pg_' AND ("c"."contype" = 'f'::char) AND ("fk_column"."attnum" = ANY(c.conkey)) AND ("pk_column"."attnum" = ANY(c.confkey)) AND ("fk_ns"."nspname" IN ($1)) ORDER BY "fk-table-schema" ASC, "fk-table-name" ASC"#,
+        params: &[Param::Text("shop")],
+        columns: &[
+            Some("fk-table-schema"),
+            Some("fk-table-name"),
+            Some("fk-column-name"),
+            Some("pk-table-schema"),
+            Some("pk-table-name"),
+            Some("pk-column-name"),
+        ],
+        expect: Expect::Rows(&[]),
+    },
+    // The field values scan: the fields of a JSON column unfolded by path, then the text columns cut.
+    Traced {
+        tool: "metabase",
+        sql: r##"-- Metabase
+SELECT SUBSTRING(("shop"."big_orders"."address"#>> (array[$1]::text[]))::text, 1, 1234) AS "substring1760", SUBSTRING("shop"."big_orders"."_id", 1, 1234) AS "substring1761", SUBSTRING(("shop"."big_orders"."address"#>> (array[$2]::text[]))::text, 1, 1234) AS "substring1762", SUBSTRING("shop"."big_orders"."customer", 1, 1234) AS "substring1763", SUBSTRING("shop"."big_orders"."country", 1, 1234) AS "substring1764", "shop"."big_orders"."total" AS "total", "shop"."big_orders"."items" AS "items", "shop"."big_orders"."weight" AS "weight", "shop"."big_orders"."paid" AS "paid", "shop"."big_orders"."created" AS "created" FROM "shop"."big_orders" LIMIT 10000"##,
+        params: &[Param::Text("city"), Param::Text("zip")],
+        columns: &[
+            Some("substring1760"),
+            Some("substring1761"),
+            Some("substring1762"),
+            Some("substring1763"),
+            Some("substring1764"),
+            Some("total"),
+            Some("items"),
+            Some("weight"),
+            Some("paid"),
+            Some("created"),
+        ],
+        expect: Expect::Count(163),
+    },
+    // Which of the scanned columns may be NULL (the driver's result set metadata).
+    Traced {
+        tool: "metabase",
+        sql: "SELECT c.oid, a.attnum, a.attname, c.relname, n.nspname, a.attnotnull OR (t.typtype = 'd' AND t.typnotnull), a.attidentity != '' OR pg_catalog.pg_get_expr(d.adbin, d.adrelid) LIKE '%nextval(%' FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON (c.relnamespace = n.oid) JOIN pg_catalog.pg_attribute a ON (c.oid = a.attrelid) JOIN pg_catalog.pg_type t ON (a.atttypid = t.oid) LEFT JOIN pg_catalog.pg_attrdef d ON (d.adrelid = a.attrelid AND d.adnum = a.attnum) JOIN (SELECT 100000 AS oid , 4 AS attnum UNION ALL SELECT 100000, 5 UNION ALL SELECT 100000, 6 UNION ALL SELECT 100000, 7 UNION ALL SELECT 100000, 8) vals ON (c.oid = vals.oid AND a.attnum = vals.attnum) where c.oid in (100000)",
+        params: &[],
+        columns: METABASE_NOT_NULL_NAMES,
+        expect: Expect::AnyOrder(&[
+            &[
+                Some(BIG_ORDERS_OID),
+                Some("4"),
+                Some("total"),
+                Some("big_orders"),
+                Some("shop"),
+                F,
+                N,
+            ],
+            &[
+                Some(BIG_ORDERS_OID),
+                Some("5"),
+                Some("items"),
+                Some("big_orders"),
+                Some("shop"),
+                F,
+                N,
+            ],
+            &[
+                Some(BIG_ORDERS_OID),
+                Some("6"),
+                Some("weight"),
+                Some("big_orders"),
+                Some("shop"),
+                F,
+                N,
+            ],
+            &[
+                Some(BIG_ORDERS_OID),
+                Some("7"),
+                Some("paid"),
+                Some("big_orders"),
+                Some("shop"),
+                F,
+                N,
+            ],
+            &[
+                Some(BIG_ORDERS_OID),
+                Some("8"),
+                Some("created"),
+                Some("big_orders"),
+                Some("shop"),
+                F,
+                N,
+            ],
+        ]),
+    },
+    Traced {
+        tool: "metabase",
+        sql: r#"-- Metabase
+SELECT SUBSTRING("shop"."customers"."name", 1, 1234) AS "substring1898", SUBSTRING("shop"."customers"."country", 1, 1234) AS "substring1899", "shop"."customers"."since" AS "since" FROM "shop"."customers" LIMIT 10000"#,
+        params: &[],
+        columns: &[Some("substring1898"), Some("substring1899"), Some("since")],
+        expect: Expect::Count(20),
+    },
+    Traced {
+        tool: "metabase",
+        sql: "SELECT c.oid, a.attnum, a.attname, c.relname, n.nspname, a.attnotnull OR (t.typtype = 'd' AND t.typnotnull), a.attidentity != '' OR pg_catalog.pg_get_expr(d.adbin, d.adrelid) LIKE '%nextval(%' FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON (c.relnamespace = n.oid) JOIN pg_catalog.pg_attribute a ON (c.oid = a.attrelid) JOIN pg_catalog.pg_type t ON (a.atttypid = t.oid) LEFT JOIN pg_catalog.pg_attrdef d ON (d.adrelid = a.attrelid AND d.adnum = a.attnum) JOIN (SELECT 100002 AS oid , 4 AS attnum) vals ON (c.oid = vals.oid AND a.attnum = vals.attnum) where c.oid in (100002)",
+        params: &[],
+        columns: METABASE_NOT_NULL_NAMES,
+        expect: Expect::Rows(&[&[
+            Some("100002"),
+            Some("4"),
+            Some("since"),
+            Some("customers"),
+            Some("shop"),
+            F,
+            N,
+        ]]),
+    },
+    Traced {
+        tool: "metabase",
+        sql: r##"-- Metabase
+SELECT SUBSTRING(("shop"."orders"."address"#>> (array[$1]::text[]))::text, 1, 1234) AS "substring1939", SUBSTRING(("shop"."orders"."address"#>> (array[$2]::text[]))::text, 1, 1234) AS "substring1940", SUBSTRING("shop"."orders"."customer", 1, 1234) AS "substring1941", SUBSTRING("shop"."orders"."country", 1, 1234) AS "substring1942", "shop"."orders"."total" AS "total", "shop"."orders"."items" AS "items", "shop"."orders"."weight" AS "weight", "shop"."orders"."paid" AS "paid", "shop"."orders"."created" AS "created" FROM "shop"."orders" LIMIT 10000"##,
+        params: &[Param::Text("city"), Param::Text("zip")],
+        columns: &[
+            Some("substring1939"),
+            Some("substring1940"),
+            Some("substring1941"),
+            Some("substring1942"),
+            Some("total"),
+            Some("items"),
+            Some("weight"),
+            Some("paid"),
+            Some("created"),
+        ],
+        expect: Expect::Count(200),
+    },
+    // The question: orders over 100 by country.
+    Traced {
+        tool: "metabase",
+        sql: r#"-- Metabase:: userID: 1 queryType: MBQL queryHash: 43aaf94514e1811904dcd07f86e5846d82ccae245192d4aee8e49411dce57c28
+SELECT "shop"."orders"."country" AS "country", COUNT(*) AS "count" FROM "shop"."orders" WHERE "shop"."orders"."total" > 100 GROUP BY "shop"."orders"."country" ORDER BY "shop"."orders"."country" ASC"#,
+        params: &[],
+        columns: &[Some("country"), Some("count")],
+        expect: Expect::Rows(BY_COUNTRY_OVER_100),
+    },
+    Traced {
+        tool: "metabase",
+        sql: "SELECT c.oid, a.attnum, a.attname, c.relname, n.nspname, a.attnotnull OR (t.typtype = 'd' AND t.typnotnull), a.attidentity != '' OR pg_catalog.pg_get_expr(d.adbin, d.adrelid) LIKE '%nextval(%' FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON (c.relnamespace = n.oid) JOIN pg_catalog.pg_attribute a ON (c.oid = a.attrelid) JOIN pg_catalog.pg_type t ON (a.atttypid = t.oid) LEFT JOIN pg_catalog.pg_attrdef d ON (d.adrelid = a.attrelid AND d.adnum = a.attnum) JOIN (SELECT 100004 AS oid , 3 AS attnum) vals ON (c.oid = vals.oid AND a.attnum = vals.attnum) where c.oid in (100004)",
+        params: &[],
+        columns: METABASE_NOT_NULL_NAMES,
+        expect: Expect::Rows(&[&[
+            Some(ORDERS_OID),
+            Some("3"),
+            Some("country"),
+            Some("orders"),
+            Some("shop"),
+            F,
+            N,
+        ]]),
+    },
+];
+
+fn owned(rows: &[&[Option<&str>]]) -> Vec<Vec<Option<String>>> {
+    rows.iter().map(|row| row.iter().map(|v| v.map(str::to_owned)).collect()).collect()
+}
+
+/// Why `got` is not what `traced` expects, if it is not.
+fn mismatch(traced: &Traced, got: Outcome) -> Option<String> {
+    let rows_of_answer = |got: Outcome| match got {
+        Outcome::Rows(names, rows) => Ok((names, rows)),
+        other => Err(format!("rows expected, got {other:?}")),
+    };
+    let (names, rows) = match traced.expect {
+        Expect::Set => return (got != Outcome::Set).then(|| format!("SET expected, got {got:?}")),
+        Expect::Accepted => {
+            return (got != Outcome::Accepted).then(|| format!("accepted expected, got {got:?}"));
+        }
+        Expect::Empty => {
+            return (got != Outcome::Empty).then(|| format!("nothing expected, got {got:?}"));
+        }
+        Expect::Rows(_) | Expect::AnyOrder(_) | Expect::Count(_) => match rows_of_answer(got) {
+            Ok(answer) => answer,
+            Err(why) => return Some(why),
+        },
+    };
+    if names.len() != traced.columns.len() {
+        return Some(format!("{} columns expected, got {names:?}", traced.columns.len()));
+    }
+    for (name, expected) in names.iter().zip(traced.columns) {
+        if let Some(expected) = expected
+            && name != *expected
+        {
+            return Some(format!("column {expected} expected, got {name}"));
+        }
+    }
+    match traced.expect {
+        Expect::Rows(expected) => {
+            (rows != owned(expected)).then(|| format!("rows {expected:?} expected, got {rows:?}"))
+        }
+        Expect::AnyOrder(expected) => {
+            let (mut rows, mut expected) = (rows, owned(expected));
+            rows.sort();
+            expected.sort();
+            (rows != expected).then(|| format!("rows {expected:?} expected, got {rows:?}"))
+        }
+        Expect::Count(count) => {
+            (rows.len() != count).then(|| format!("{count} rows expected, got {}", rows.len()))
+        }
+        Expect::Set | Expect::Accepted | Expect::Empty => None,
+    }
+}
+
+fn param_value(param: &Param) -> Value {
+    match param {
+        Param::Int(v) => Value::Int64(*v),
+        Param::Text(v) => Value::String((*v).to_owned()),
+    }
+}
+
+#[test]
+fn the_statements_of_the_traces_give_what_the_tools_expect() {
+    let mut failures = Vec::new();
+    for traced in TRACED {
+        let mut session = Session::new(Vars::default());
+        let params: Vec<Value> = traced.params.iter().map(param_value).collect();
+        let why = match run_traced(&mut session, traced.sql, &params) {
+            Ok(got) => mismatch(traced, got),
+            Err(error) => Some(format!("failed: {error}")),
+        };
+        if let Some(why) = why {
+            let head: String = traced.sql.chars().take(90).collect();
+            failures.push(format!("[{}] {head}…\n    {why}", traced.tool));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of {} statements:\n{}",
+        failures.len(),
+        TRACED.len(),
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn the_isolation_level_of_the_session_is_what_the_tool_set() {
+    let mut session = Session::new(Vars::default());
+    let set = "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ UNCOMMITTED";
+    assert_eq!(run_traced(&mut session, set, &[]), Ok(Outcome::Set));
+    let shown = run_traced(&mut session, "SHOW TRANSACTION ISOLATION LEVEL", &[]).unwrap();
+    let Outcome::Rows(_, rows) = shown else { panic!("rows") };
+    assert_eq!(rows, owned(&[&[Some("transaction_isolation"), Some("read uncommitted")]]));
+}
+
+#[test]
+fn the_catalogue_of_the_traces_hides_the_other_tenants_database() {
+    let mut session = Session::new(Vars::default());
+    let sql =
+        "SELECT datname FROM pg_catalog.pg_database UNION ALL SELECT nspname FROM pg_namespace";
+    let Ok(Outcome::Rows(_, rows)) = run_traced(&mut session, sql, &[]) else { panic!("rows") };
+    assert!(!rows.iter().flatten().any(|v| v.as_deref() == Some("rivals")), "{rows:?}");
+}
+
+/// The plan of `sql` over the traced cluster, as the session gives it to the node.
+fn traced_plan(sql: &str) -> LogicalPlan {
+    let mut session = Session::new(Vars::default());
+    let statement = session.analyse(sql).unwrap().remove(0);
+    let cluster = traced_cluster();
+    let listed = visible(&cluster, "tdb", "shop", |db, _| db == "shop").unwrap();
+    let rows = traced_rows(&catalog_tables(&listed, &Vars::default()));
+    let mut catalog = StatementCatalog::new("shop");
+    for collection in ["orders", "big_orders", "customers"] {
+        let name = TableName::new("shop", collection);
+        catalog = catalog.with_table(name.clone(), &rows[&name].schema());
+    }
+    match session.run(&statement, &catalog, &[]).unwrap() {
+        Answer::Plan(plan) => plan,
+        other => panic!("a plan expected, got {other:?}"),
+    }
+}
+
+fn rows_of_statement(sql: &str) -> Vec<Vec<Option<String>>> {
+    let mut session = Session::new(Vars::default());
+    match run_traced(&mut session, sql, &[]) {
+        Ok(Outcome::Rows(_, rows)) => rows,
+        other => panic!("{sql}: rows expected, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_cast_to_text_of_a_number_or_a_date_stays_a_cast() {
+    let plan = traced_plan("SELECT CAST(items AS TEXT), created::text FROM orders");
+    let shown = plan.display_indent().to_string();
+    assert!(shown.contains("CAST(") && !shown.contains("pg_text"), "{shown}");
+    let rows = rows_of_statement("SELECT CAST(items AS TEXT) FROM orders WHERE _id = 'o1'");
+    assert_eq!(rows, owned(&[&[Some("2")]]));
+}
+
+#[test]
+fn a_cast_to_text_of_a_document_gives_its_json_text() {
+    let plan = traced_plan("SELECT CAST(address AS TEXT) FROM orders");
+    let shown = plan.display_indent().to_string();
+    assert!(shown.contains("pg_text("), "{shown}");
+    let rows = rows_of_statement("SELECT address::text FROM orders WHERE _id = 'o1'");
+    assert_eq!(rows, owned(&[&[Some(r#"{"city": "city 1", "zip": "00013"}"#)]]));
 }
