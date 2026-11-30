@@ -9,7 +9,11 @@ use teseladb_types::NodeId;
 
 use crate::catalog::CatalogCommand;
 use crate::command::NodeState;
-use crate::group0::{Group0Sm, SNAPSHOT_VERSION, SNAPSHOT_VERSION_WITHOUT_DB_MARKS};
+use crate::group0::{
+    Group0Sm, SNAPSHOT_VERSION, SNAPSHOT_VERSION_WITHOUT_ARCHIVE,
+    SNAPSHOT_VERSION_WITHOUT_DB_MARKS, SNAPSHOT_VERSION_WITHOUT_NODE_VOTING,
+    SNAPSHOT_VERSION_WITHOUT_SQL_SCHEMAS,
+};
 
 /// Prefix of the Group 0 settings with each node's versions.
 pub const PREFIX: &[u8] = b"nodeVersions.";
@@ -19,6 +23,22 @@ pub const FORMAT: &str = "format";
 /// The setting of node `node`.
 pub fn key(node: NodeId) -> Vec<u8> {
     [PREFIX, node.0.to_string().as_bytes()].concat()
+}
+
+/// The field of a node's setting that says it has `--archive-url` (025 FR-060).
+pub const ARCHIVE: &str = "archive";
+
+/// Whether every node that is not removed recorded that it has `--archive-url` (025 FR-060): any
+/// replica may have to read an archived file. A node that recorded nothing has none.
+pub fn all_archive(sm: &Group0Sm) -> bool {
+    let mut nodes = sm.nodes.values().filter(|n| n.state != NodeState::Removed).peekable();
+    nodes.peek().is_some()
+        && nodes.all(|n| {
+            sm.settings
+                .get(&key(n.id))
+                .and_then(|v| RawDoc::from_bytes(v).ok()?.get(ARCHIVE))
+                .is_some_and(|v| matches!(v, RawValue::Boolean(true)))
+        })
 }
 
 /// The snapshot format a node's setting `value` records.
@@ -56,7 +76,13 @@ pub fn all_run(sm: &Group0Sm, format: u8) -> bool {
 /// format brought it.
 pub fn all_read(sm: &Group0Sm, cmd: &CatalogCommand) -> bool {
     match cmd {
-        CatalogCommand::AddFieldNames { .. } => all_run(sm, SNAPSHOT_VERSION),
+        CatalogCommand::SetSqlSchema { .. } => all_run(sm, SNAPSHOT_VERSION_WITHOUT_NODE_VOTING),
+        CatalogCommand::SetArchiveRule { .. }
+        | CatalogCommand::ArchiveManifestAdd { .. }
+        | CatalogCommand::ArchiveManifestRemove { .. } => {
+            all_run(sm, SNAPSHOT_VERSION_WITHOUT_SQL_SCHEMAS)
+        }
+        CatalogCommand::AddFieldNames { .. } => all_run(sm, SNAPSHOT_VERSION_WITHOUT_ARCHIVE),
         CatalogCommand::Create { .. }
         | CatalogCommand::Drop { .. }
         | CatalogCommand::Rename { .. }

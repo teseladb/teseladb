@@ -1,0 +1,100 @@
+//! The cold tier as a source of rows (025 FR-064, FR-067, contracts/archive.md).
+//!
+//! A read of a range at a mark unites its local documents with the files of the windows it released at or below
+//! that mark; the local documents of those windows are hidden by the range itself (`Archive::hides`). Without
+//! `release` the archive is a copy and reads never touch it. Each file is read only for the keys of its released
+//! span that the scan asks for.
+//!
+//! - [`files_to_read`]: the files of a range's read, from its released windows and the collection's manifest.
+//! - [`prune`]: the files a statement's filter rules out by the manifest's least and greatest values.
+//!
+//! Reading the row groups of a file, with their statistics, their page index and their Bloom filters, belongs to
+//! the reader of the file format (`teseladb-parquet`, T134 to T139), still to come.
+
+mod prune;
+
+use teseladb_keys::Hlc;
+use teseladb_meta::archive::{ArchiveRule, ArchiveState};
+use teseladb_range::archive::{Archive, Span};
+
+pub use prune::{Bounds, prune};
+
+/// A file a range's read takes rows from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileRead {
+    /// The manifest entry.
+    pub entry: u64,
+    /// The object's name in the store.
+    pub object: String,
+    /// The keys of the file this read takes: the released span clipped to the scan's.
+    pub keys: Span,
+    /// The window of dates of the rule's field the file holds, `[low, high)`.
+    pub window: (i64, i64),
+    /// The mark the file's rows were read at.
+    pub file_mark: Hlc,
+    /// The schema version the file was written with.
+    pub schema_version: u64,
+}
+
+/// Why the files of a read cannot be listed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArchiveError {
+    /// A released window names an entry the manifest does not have: the catalogue and the range disagree.
+    MissingEntry(u64),
+}
+
+impl std::fmt::Display for ArchiveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingEntry(id) => write!(f, "the manifest has no entry {id}"),
+        }
+    }
+}
+
+impl std::error::Error for ArchiveError {}
+
+/// The keys both `a` and `b` hold, `None` when they share none; an empty end is no end.
+fn intersect(a: &Span, b: &Span) -> Option<Span> {
+    let start = if a.0 >= b.0 { a.0.clone() } else { b.0.clone() };
+    let end = match (a.1.is_empty(), b.1.is_empty()) {
+        (true, true) => Vec::new(),
+        (true, false) => b.1.clone(),
+        (false, true) => a.1.clone(),
+        (false, false) => a.1.clone().min(b.1.clone()),
+    };
+    (end.is_empty() || start < end).then_some((start, end))
+}
+
+/// The files a read at `read` of keys `scan` of a range takes rows from: those of the windows the range released at
+/// or below the mark, clipped to the scan's keys, in the order the range released them. None without a rule with
+/// `release`.
+pub fn files_to_read(
+    rule: Option<&ArchiveRule>,
+    range: &Archive,
+    manifest: &ArchiveState,
+    read: Hlc,
+    scan: &Span,
+) -> Result<Vec<FileRead>, ArchiveError> {
+    if !rule.is_some_and(|rule| rule.release) {
+        return Ok(Vec::new());
+    }
+    let mut files = Vec::new();
+    for frozen in range.frozen() {
+        for released in frozen.released.iter().filter(|r| r.mark <= read) {
+            let Some(keys) = intersect(&released.span, scan) else { continue };
+            let entry = manifest
+                .entries
+                .get(&released.entry)
+                .ok_or(ArchiveError::MissingEntry(released.entry))?;
+            files.push(FileRead {
+                entry: entry.id,
+                object: entry.object.clone(),
+                keys,
+                window: (released.low, released.high),
+                file_mark: entry.mark,
+                schema_version: entry.schema_version,
+            });
+        }
+    }
+    Ok(files)
+}

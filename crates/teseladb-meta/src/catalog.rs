@@ -15,6 +15,9 @@ use teseladb_keys::fields::FieldNumbers;
 use teseladb_hlc::Hlc;
 use teseladb_types::{DecodeError, Decoder, Encoder};
 
+use crate::archive::{ArchiveRule, ArchiveState, ManifestEntry};
+pub use crate::sql_schema::{SqlSchemaEntry, SqlSchemaRecord, SqlSchemaSource};
+
 /// A collection's namespace.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Namespace {
@@ -108,6 +111,13 @@ pub enum CatalogError {
     /// The command adds a database whose name differs only in case from one of the catalog
     /// (13297 `DatabaseDifferCase` in the reference server).
     DatabaseDifferCase,
+    /// An archive rule with another field while the manifest has entries (025 FR-061, 72).
+    ArchiveHasEntries,
+    /// A manifest entry for a collection without archive rule: the job raced with its removal,
+    /// and the object stays as garbage (025 FR-061).
+    ArchiveWithoutRule,
+    /// `purge` of a manifest with released entries: a release cannot be undone (025, 72).
+    ArchiveReleased,
 }
 
 /// A catalog command.
@@ -177,6 +187,56 @@ pub enum CatalogCommand {
         /// The names, in the order they get their numbers.
         names: Vec<Vec<u8>>,
     },
+    /// Sets or takes away a collection's archive rule (025 FR-061); its field stays while the
+    /// manifest has entries.
+    SetArchiveRule {
+        /// Collection identifier.
+        collection: u32,
+        /// The rule; none takes it away and keeps the manifest.
+        rule: Option<ArchiveRule>,
+        /// With no rule, also delete the objects (`purge`): the manifest moves to the dropped
+        /// ones, refused while an entry was written to be released.
+        purge: bool,
+    },
+    /// Adds an object to a collection's manifest, with the next identifier and the entry's mark.
+    ArchiveManifestAdd {
+        /// Collection identifier.
+        collection: u32,
+        /// The entry.
+        entry: Box<ManifestEntry>,
+    },
+    /// Removes an entry from a collection's manifest, or from a dropped collection's once its
+    /// object is deleted.
+    ArchiveManifestRemove {
+        /// Collection identifier.
+        collection: u32,
+        /// The entry's identifier.
+        id: u64,
+    },
+    /// Sets or takes away a collection's SQL schema (025 FR-019): changes nothing unless the
+    /// collection's schema is at `expected_version`, so that two statements that compute it at
+    /// once leave one record.
+    SetSqlSchema {
+        /// Collection identifier.
+        collection: u32,
+        /// The version its proposer found (0: no record).
+        expected_version: u64,
+        /// The schema; none takes it away.
+        schema: Option<SqlSchemaRecord>,
+    },
+}
+
+impl CatalogCommand {
+    /// Whether the command is one of the archive's (025), which Group 0 takes from its snapshot
+    /// format 23.
+    pub fn is_archive(&self) -> bool {
+        matches!(
+            self,
+            CatalogCommand::SetArchiveRule { .. }
+                | CatalogCommand::ArchiveManifestAdd { .. }
+                | CatalogCommand::ArchiveManifestRemove { .. }
+        )
+    }
 }
 
 const CREATE: u8 = 0;
@@ -187,6 +247,10 @@ const DROP_DATABASE: u8 = 4;
 const PURGED: u8 = 5;
 const CREATE_DATABASE: u8 = 6;
 const ADD_FIELD_NAMES: u8 = 7;
+const SET_ARCHIVE_RULE: u8 = 8;
+const ARCHIVE_MANIFEST_ADD: u8 = 9;
+const ARCHIVE_MANIFEST_REMOVE: u8 = 10;
+const SET_SQL_SCHEMA: u8 = 11;
 
 pub(crate) fn put_ns(e: &mut Encoder, ns: &Namespace) {
     e.str(&ns.db).str(&ns.coll);
@@ -241,6 +305,22 @@ impl CatalogCommand {
                     e.bytes(n);
                 }
             }
+            CatalogCommand::SetArchiveRule { collection, rule, purge } => {
+                e.u8(SET_ARCHIVE_RULE).u32(*collection);
+                crate::archive::put_rule(e, rule.as_ref());
+                e.bool(*purge);
+            }
+            CatalogCommand::ArchiveManifestAdd { collection, entry } => {
+                e.u8(ARCHIVE_MANIFEST_ADD).u32(*collection);
+                crate::archive::put_entry(e, entry);
+            }
+            CatalogCommand::ArchiveManifestRemove { collection, id } => {
+                e.u8(ARCHIVE_MANIFEST_REMOVE).u32(*collection).u64(*id);
+            }
+            CatalogCommand::SetSqlSchema { collection, expected_version, schema } => {
+                e.u8(SET_SQL_SCHEMA).u32(*collection).u64(*expected_version);
+                crate::sql_schema::put_record(e, schema.as_ref());
+            }
         }
     }
 
@@ -281,6 +361,23 @@ impl CatalogCommand {
                 }
                 CatalogCommand::AddFieldNames { collection, dictionary, names }
             }
+            SET_ARCHIVE_RULE => CatalogCommand::SetArchiveRule {
+                collection: d.u32()?,
+                rule: crate::archive::get_rule(d)?,
+                purge: d.bool()?,
+            },
+            ARCHIVE_MANIFEST_ADD => CatalogCommand::ArchiveManifestAdd {
+                collection: d.u32()?,
+                entry: Box::new(crate::archive::get_entry(d)?),
+            },
+            ARCHIVE_MANIFEST_REMOVE => {
+                CatalogCommand::ArchiveManifestRemove { collection: d.u32()?, id: d.u64()? }
+            }
+            SET_SQL_SCHEMA => CatalogCommand::SetSqlSchema {
+                collection: d.u32()?,
+                expected_version: d.u64()?,
+                schema: crate::sql_schema::get_record(d)?,
+            },
             _ => return Err(DecodeError::InvalidValue { offset: at }),
         })
     }
@@ -307,6 +404,13 @@ pub struct Catalog {
     /// The dictionary of field names of each collection that has one, by its identifier (003
     /// FR-022).
     pub fields: BTreeMap<u32, Arc<FieldNumbers>>,
+    /// The archive rule and manifest of each collection that has one, by its identifier (025
+    /// FR-061).
+    pub archive: BTreeMap<u32, ArchiveState>,
+    /// The manifests of dropped collections whose objects are still to delete (025 FR-068).
+    pub archive_dropped: BTreeMap<u32, ArchiveState>,
+    /// The SQL schema of each collection that has a record, by its identifier (025 FR-019).
+    pub sql_schemas: BTreeMap<u32, SqlSchemaEntry>,
 }
 
 impl Catalog {
@@ -353,7 +457,156 @@ impl Catalog {
         let c = self.collections.remove(ns)?;
         self.dropped.insert(c.id);
         self.fields.remove(&c.id);
+        self.sql_schemas.remove(&c.id);
+        if let Some(gone) = self.archive.remove(&c.id).and_then(ArchiveState::into_dropped) {
+            self.archive_dropped.insert(c.id, gone);
+        }
         Some(c)
+    }
+
+    /// The SQL schema of collection `id` and its version (025 FR-019).
+    pub fn sql_schema(&self, id: u32) -> Option<&SqlSchemaEntry> {
+        self.sql_schemas.get(&id)
+    }
+
+    /// `SetSqlSchema` of a collection that exists.
+    fn set_sql_schema(
+        &mut self,
+        id: u32,
+        expected_version: u64,
+        schema: Option<&SqlSchemaRecord>,
+    ) -> CatalogResult {
+        if !self.collections.values().any(|c| c.id == id) {
+            return Err(CatalogError::NamespaceNotFound);
+        }
+        let entry =
+            self.sql_schemas.entry(id).or_insert(SqlSchemaEntry { version: 0, schema: None });
+        entry.set(expected_version, schema);
+        if entry.version == 0 {
+            self.sql_schemas.remove(&id);
+        }
+        Ok(None)
+    }
+
+    /// Writes the SQL schemas (Group 0's snapshot from its format 24, a backup's catalog).
+    pub fn encode_sql_schemas(&self, e: &mut Encoder) {
+        crate::sql_schema::encode_map(e, &self.sql_schemas);
+    }
+
+    /// Reads what [`Catalog::encode_sql_schemas`] wrote.
+    pub fn decode_sql_schemas(&mut self, d: &mut Decoder<'_>) -> Result<(), DecodeError> {
+        self.sql_schemas = crate::sql_schema::decode_map(d)?;
+        Ok(())
+    }
+
+    /// The archive rule and manifest of collection `id` (025 FR-061).
+    pub fn archive_of(&self, id: u32) -> Option<&ArchiveState> {
+        self.archive.get(&id)
+    }
+
+    /// The bytes of the archive objects of tenant `tenant`'s collections, dropped ones included
+    /// until their objects are deleted: they count in its `storageBytes` (025 FR-079).
+    pub fn archive_bytes(&self, tenant: u32) -> u64 {
+        self.archive
+            .values()
+            .chain(self.archive_dropped.values())
+            .filter(|s| s.tenant == tenant)
+            .map(ArchiveState::bytes)
+            .sum()
+    }
+
+    /// `SetArchiveRule`: the field stays while the manifest has entries; `purge` moves the
+    /// manifest to the dropped ones, whose objects are deleted, unless an entry was released.
+    fn set_archive_rule(
+        &mut self,
+        id: u32,
+        rule: Option<&ArchiveRule>,
+        purge: bool,
+    ) -> CatalogResult {
+        let tenant = self
+            .collections
+            .values()
+            .find(|c| c.id == id)
+            .ok_or(CatalogError::NamespaceNotFound)?
+            .tenant;
+        let Some(rule) = rule else {
+            if purge && self.archive.get(&id).is_some_and(ArchiveState::has_released) {
+                return Err(CatalogError::ArchiveReleased);
+            }
+            let Some(s) = self.archive.get_mut(&id) else { return Ok(None) };
+            s.rule = None;
+            if purge || s.entries.is_empty() {
+                let gone = self.archive.remove(&id).and_then(ArchiveState::into_dropped);
+                if let Some(gone) = gone {
+                    let pending = self
+                        .archive_dropped
+                        .entry(id)
+                        .or_insert(ArchiveState { tenant, ..ArchiveState::default() });
+                    pending.entries.extend(gone.entries);
+                }
+            }
+            return Ok(None);
+        };
+        let state = self.archive.entry(id).or_default();
+        if !state.entries.is_empty() && state.field != rule.field {
+            return Err(CatalogError::ArchiveHasEntries);
+        }
+        state.field.clone_from(&rule.field);
+        state.rule = Some(rule.clone());
+        state.tenant = tenant;
+        Ok(None)
+    }
+
+    /// `ArchiveManifestAdd`: the entry takes the next identifier and the mark it applies at.
+    fn add_archive_entry(&mut self, id: u32, entry: &ManifestEntry, mark: Hlc) -> CatalogResult {
+        if !self.collections.values().any(|c| c.id == id) {
+            return Err(CatalogError::NamespaceNotFound);
+        }
+        let state = self.archive.get_mut(&id).filter(|s| s.rule.is_some());
+        let state = state.ok_or(CatalogError::ArchiveWithoutRule)?;
+        state.next_entry += 1;
+        let entry = ManifestEntry { id: state.next_entry, applied_at: mark, ..entry.clone() };
+        state.entries.insert(entry.id, entry);
+        Ok(None)
+    }
+
+    /// `ArchiveManifestRemove`, of a live collection or of a dropped one; a dropped collection's
+    /// state goes with its last entry, and a live one's without rule too.
+    fn remove_archive_entry(&mut self, id: u32, entry: u64) {
+        for (map, keep_rule) in [(&mut self.archive, true), (&mut self.archive_dropped, false)] {
+            let Some(s) = map.get_mut(&id) else { continue };
+            s.entries.remove(&entry);
+            if s.entries.is_empty() && !(keep_rule && s.rule.is_some()) {
+                map.remove(&id);
+            }
+        }
+    }
+
+    /// The archive of a restored catalog: every object belongs to the original cluster.
+    pub fn mark_archive_foreign(&mut self) {
+        for s in self.archive.values_mut() {
+            for e in s.entries.values_mut() {
+                e.foreign = true;
+            }
+        }
+        // The original cluster deletes the objects of its dropped collections.
+        self.archive_dropped.clear();
+    }
+
+    /// Whether the catalog keeps any archive state (a backup with it needs format 23).
+    pub fn has_archive(&self) -> bool {
+        !self.archive.is_empty() || !self.archive_dropped.is_empty()
+    }
+
+    /// Writes the archive maps (Group 0's snapshot from its format 23, a backup's catalog).
+    pub fn encode_archive(&self, e: &mut Encoder) {
+        crate::archive::encode_maps(e, &self.archive, &self.archive_dropped);
+    }
+
+    /// Reads what [`Catalog::encode_archive`] wrote.
+    pub fn decode_archive(&mut self, d: &mut Decoder<'_>) -> Result<(), DecodeError> {
+        (self.archive, self.archive_dropped) = crate::archive::decode_maps(d)?;
+        Ok(())
     }
 
     /// Applies `cmd` at Group 0 index `index`: the collection created or found, if any.
@@ -421,7 +674,12 @@ impl Catalog {
             }
             CatalogCommand::Modify { ns, options, .. } => match self.collections.get_mut(ns) {
                 Some(c) => {
+                    let changed = crate::sql_schema::validators_differ(&c.options, options);
                     c.options = options.clone();
+                    let id = c.id;
+                    if let Some(entry) = self.sql_schemas.get_mut(&id).filter(|_| changed) {
+                        entry.validator_changed();
+                    }
                     Ok(None)
                 }
                 None => Err(CatalogError::NamespaceNotFound),
@@ -450,6 +708,19 @@ impl Catalog {
             CatalogCommand::AddFieldNames { collection, dictionary, names } => {
                 self.add_field_names(*collection, *dictionary, names);
                 Ok(None)
+            }
+            CatalogCommand::SetArchiveRule { collection, rule, purge } => {
+                self.set_archive_rule(*collection, rule.as_ref(), *purge)
+            }
+            CatalogCommand::ArchiveManifestAdd { collection, entry } => {
+                self.add_archive_entry(*collection, entry, mark.unwrap_or_default())
+            }
+            CatalogCommand::ArchiveManifestRemove { collection, id } => {
+                self.remove_archive_entry(*collection, *id);
+                Ok(None)
+            }
+            CatalogCommand::SetSqlSchema { collection, expected_version, schema } => {
+                self.set_sql_schema(*collection, *expected_version, schema.as_ref())
             }
         }
     }

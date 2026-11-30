@@ -545,7 +545,6 @@ impl Spanned for Expr {
             Expr::QualifiedWildcard(object_name, token) => {
                 union_spans(object_name.0.iter().map(|i| i.span()).chain(iter::once(token.0.span)))
             }
-            Expr::OuterJoin(expr) => expr.span(),
             Expr::Prior(expr) => expr.span(),
 
             Expr::MemberOf(member_of) => member_of.value.span().union(&member_of.array.span()),
@@ -1099,7 +1098,6 @@ impl Spanned for Select {
             select_token,
             optimizer_hints: _,
             distinct: _, // todo
-            select_modifiers: _,
             top: _,
             projection,
             exclude: _,
@@ -1117,7 +1115,6 @@ impl Spanned for Select {
             qualify,
             window_before_qualify: _, // bool
             connect_by,
-            top_before_distinct: _,
             flavor: _,
         } = self;
 

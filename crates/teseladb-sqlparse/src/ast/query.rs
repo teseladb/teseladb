@@ -230,92 +230,6 @@ pub enum SelectFlavor {
     FromFirstNoSelect,
 }
 
-/// SELECT modifiers that appear after the SELECT keyword.
-///
-/// These modifiers affect query execution and optimization. They can appear in any order after
-/// SELECT and before the column list, can be repeated, and can be interleaved with
-/// DISTINCT/DISTINCTROW/ALL:
-///
-/// ```sql
-/// SELECT
-///     [ALL | DISTINCT | DISTINCTROW]
-///     [HIGH_PRIORITY]
-///     [STRAIGHT_JOIN]
-///     [SQL_SMALL_RESULT] [SQL_BIG_RESULT] [SQL_BUFFER_RESULT]
-///     [SQL_NO_CACHE] [SQL_CALC_FOUND_ROWS]
-///     select_expr [, select_expr] ...
-/// ```
-#[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash, Default, Visit, VisitMut)]
-pub struct SelectModifiers {
-    /// `HIGH_PRIORITY` gives the SELECT higher priority than statements that update a table.
-    pub high_priority: bool,
-    /// `STRAIGHT_JOIN` forces the optimizer to join tables in the order listed in the FROM clause.
-    pub straight_join: bool,
-    /// `SQL_SMALL_RESULT` hints that the result set is small, using in-memory temp tables.
-    pub sql_small_result: bool,
-    /// `SQL_BIG_RESULT` hints that the result set is large, using disk-based temp tables.
-    pub sql_big_result: bool,
-    /// `SQL_BUFFER_RESULT` forces the result to be put into a temporary table to release locks early.
-    pub sql_buffer_result: bool,
-    /// (Deprecated in 8.4+.)
-    pub sql_no_cache: bool,
-    /// (Deprecated in 8.0.17+.)
-    ///
-    /// -
-    /// - `FOUND_ROWS()`
-    pub sql_calc_found_rows: bool,
-}
-
-impl fmt::Display for SelectModifiers {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        if self.high_priority {
-            f.write_str(" HIGH_PRIORITY")?;
-        }
-        if self.straight_join {
-            f.write_str(" STRAIGHT_JOIN")?;
-        }
-        if self.sql_small_result {
-            f.write_str(" SQL_SMALL_RESULT")?;
-        }
-        if self.sql_big_result {
-            f.write_str(" SQL_BIG_RESULT")?;
-        }
-        if self.sql_buffer_result {
-            f.write_str(" SQL_BUFFER_RESULT")?;
-        }
-        if self.sql_no_cache {
-            f.write_str(" SQL_NO_CACHE")?;
-        }
-        if self.sql_calc_found_rows {
-            f.write_str(" SQL_CALC_FOUND_ROWS")?;
-        }
-        Ok(())
-    }
-}
-
-impl SelectModifiers {
-    /// Returns true if any of the modifiers are set.
-    pub fn is_any_set(&self) -> bool {
-        // Using irrefutable destructuring to catch fields added in the future
-        let Self {
-            high_priority,
-            straight_join,
-            sql_small_result,
-            sql_big_result,
-            sql_buffer_result,
-            sql_no_cache,
-            sql_calc_found_rows,
-        } = self;
-        *high_priority
-            || *straight_join
-            || *sql_small_result
-            || *sql_big_result
-            || *sql_buffer_result
-            || *sql_no_cache
-            || *sql_calc_found_rows
-    }
-}
-
 /// A restricted variant of `SELECT` (without CTEs/`ORDER BY`), which may
 /// appear either as the only body item of a `Query`, or as an operand
 /// to a set operation like `UNION`.
@@ -330,12 +244,8 @@ pub struct Select {
     pub optimizer_hints: Vec<OptimizerHint>,
     /// `SELECT [DISTINCT] ...`
     pub distinct: Option<Distinct>,
-    /// SELECT modifiers.
-    pub select_modifiers: Option<SelectModifiers>,
     /// `TOP (<N>) [ PERCENT ] [ WITH TIES ]`
     pub top: Option<Top>,
-    /// Whether the top was located before `ALL`/`DISTINCT`
-    pub top_before_distinct: bool,
     /// projection expressions
     pub projection: Vec<SelectItem>,
     /// Excluded columns from the projection expression which are not specified
@@ -393,25 +303,14 @@ impl fmt::Display for Select {
             hint.fmt(f)?;
         }
 
-        if let Some(ref top) = self.top
-            && self.top_before_distinct
-        {
-            f.write_str(" ")?;
-            top.fmt(f)?;
-        }
         if let Some(ref distinct) = self.distinct {
             f.write_str(" ")?;
             distinct.fmt(f)?;
         }
-        if let Some(ref top) = self.top
-            && !self.top_before_distinct
-        {
+        // The dialect reads `TOP` after `ALL`/`DISTINCT` only.
+        if let Some(ref top) = self.top {
             f.write_str(" ")?;
             top.fmt(f)?;
-        }
-
-        if let Some(ref select_modifiers) = self.select_modifiers {
-            select_modifiers.fmt(f)?;
         }
 
         if !self.projection.is_empty() {

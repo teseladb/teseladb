@@ -1,0 +1,19 @@
+TeselaDB Parquet
+
+This crate contains software derived from Apache Arrow arrow-rs
+(https://github.com/apache/arrow-rs), version 60.1.0, commit
+b391e5af7dff9f6909af45c01f7dddb68ba08c0f, licensed under the Apache License, Version 2.0 (see
+LICENSE-APACHE).
+
+Apache Arrow
+Copyright 2016-2026 The Apache Software Foundation
+
+This product includes software developed at
+The Apache Software Foundation (http://www.apache.org/).
+
+The derived files have been modified: the crate of the original is a module of this one; what a
+file shares is shared within one thread, counted without an atomic counter, and cannot be sent to
+another; the byte containers are the node's buffers; the codecs are the node's (zstd, snappy,
+gzip and lz4), and Brotli and LZO are refused; the Bloom filters hash with the node's XXH64; the
+half-precision floats, the encryption of the original and the asynchronous reading were removed;
+identifiers, messages and comments that named other products were renamed or rewritten.

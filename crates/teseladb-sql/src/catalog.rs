@@ -1,0 +1,368 @@
+//! The tables a statement names over the catalogue of the cluster (025 FR-018, FR-019, contracts/schema-catalog.md).
+//!
+//! Each collection and each view of a database is the table `database.collection`; a name without a database uses
+//! the session's. A statement that names a collection with no schema record proposes one, wrapped so that two
+//! statements at once leave a single record: its identifier comes from the collection and from the version it
+//! expects to find. A sampled schema is taken again when a statement names a column it lacks, once a minute at most
+//! for each collection.
+
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use teseladb_bson::{Document, Value};
+use teseladb_columns::datatypes::{DataType, Schema};
+use teseladb_meta::catalog::{Catalog, Namespace, SqlSchemaRecord, SqlSchemaSource};
+use teseladb_sqlplan::common::config::ConfigOptions;
+use teseladb_sqlplan::common::{Result as PlanResult, SqlError, TableReference};
+use teseladb_sqlplan::expr::logical_plan::builder::table_source;
+use teseladb_sqlplan::expr::planner::{ContextProvider, ExprPlanner};
+use teseladb_sqlplan::expr::{AggregateUDF, HigherOrderUDF, ScalarUDF, TableSource, WindowUDF};
+
+use crate::schema::{SchemaError, Source, SqlSchema};
+use crate::types::DATE_ZONE;
+
+/// The least time between two samples of one collection, in milliseconds.
+pub const RESAMPLE_INTERVAL_MS: u64 = 60_000;
+
+/// The schema of the BI protocol's catalogue, whose tables are also found without it.
+const PG_CATALOG_SCHEMA: &str = "pg_catalog";
+
+/// A table: a collection or a view of a database.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TableName {
+    /// The database.
+    pub database: String,
+    /// The collection or the view.
+    pub collection: String,
+}
+
+impl TableName {
+    /// The table `database.collection`.
+    pub fn new(database: impl Into<String>, collection: impl Into<String>) -> Self {
+        Self { database: database.into(), collection: collection.into() }
+    }
+
+    /// The table a name of one or two parts stands for, with the session's database when it has one part. Names
+    /// keep their case. A name of more parts is no table.
+    pub fn resolve(parts: &[&str], session_database: &str) -> Option<Self> {
+        match parts {
+            [collection] => Some(Self::new(session_database, *collection)),
+            [database, collection] => Some(Self::new(*database, *collection)),
+            _ => None,
+        }
+    }
+
+    /// The namespace of the table, `database.collection`.
+    pub fn namespace(&self) -> String {
+        format!("{}.{}", self.database, self.collection)
+    }
+}
+
+/// The identifier of the proposal of a schema record: the same for every statement that expects to find the same
+/// version of the same collection, so that the catalogue applies it once.
+pub fn proposal_id(collection_id: &str, expected_version: u64) -> String {
+    // The same on every node: a digest of the two, never a hasher seeded at random.
+    let mut input = Vec::with_capacity(collection_id.len() + 9);
+    input.extend_from_slice(collection_id.as_bytes());
+    input.push(0);
+    input.extend_from_slice(&expected_version.to_be_bytes());
+    let digest = teseladb_hash::sha256(&input);
+    let short: String = digest[..8].iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("setSqlSchema-{short}")
+}
+
+/// Whether a statement that names a column a sampled schema lacks takes the sample again: when the schema was never
+/// sampled or its sample is a minute old. Times are in milliseconds.
+pub fn should_resample(sampled_at: Option<u64>, now: u64, missing_column: bool) -> bool {
+    missing_column && sampled_at.is_none_or(|at| now.saturating_sub(at) >= RESAMPLE_INTERVAL_MS)
+}
+
+/// What the catalogue of the cluster says of a table.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Lookup {
+    /// The collection has a schema record: the table is read with it.
+    Found {
+        /// The collection's identifier.
+        collection: u32,
+        /// The schema.
+        schema: SqlSchema,
+        /// The record's version.
+        version: u64,
+    },
+    /// The collection has no schema: the statement proposes one at `expected_version` and takes its read mark after
+    /// it applies. The validator's schema when the collection has one; otherwise the statement takes a sample.
+    Missing {
+        /// The collection's identifier.
+        collection: u32,
+        /// The version the proposal expects to find.
+        expected_version: u64,
+        /// The schema of the collection's validator, if it has a `$jsonSchema`.
+        validator: Option<SqlSchema>,
+    },
+    /// No collection or view has the name: `NamespaceNotFound` (26).
+    NotFound,
+}
+
+/// What the catalogue of the cluster says of table `name`.
+pub fn look_up(catalog: &Catalog, name: &TableName) -> Result<Lookup, SchemaError> {
+    let namespace = Namespace { db: name.database.clone(), coll: name.collection.clone() };
+    let Some(entry) = catalog.get(&namespace) else {
+        return Ok(Lookup::NotFound);
+    };
+    let record = catalog.sql_schema(entry.id);
+    if let Some((version, Some(schema))) = record.map(|r| (r.version, r.schema.as_ref())) {
+        return Ok(Lookup::Found {
+            collection: entry.id,
+            schema: schema_of(schema, version)?,
+            version,
+        });
+    }
+    Ok(Lookup::Missing {
+        collection: entry.id,
+        expected_version: record.map_or(0, |r| r.version),
+        validator: validator_schema(&entry.options)?,
+    })
+}
+
+/// The schema of the `$jsonSchema` of a collection's validator, from its options.
+pub fn validator_schema(options: &[u8]) -> Result<Option<SqlSchema>, SchemaError> {
+    let bad = |_| SchemaError::BadValue("the options of the collection are not BSON".to_owned());
+    let options = Document::from_stored(options.to_vec()).map_err(bad)?;
+    let Some(Value::Document(validator)) = options.get("validator") else {
+        return Ok(None);
+    };
+    let Some(Value::Document(json_schema)) = validator.get("$jsonSchema") else {
+        return Ok(None);
+    };
+    SqlSchema::from_json_schema(json_schema, Source::Validator).map(Some)
+}
+
+fn source_of(source: SqlSchemaSource) -> Source {
+    match source {
+        SqlSchemaSource::Declared => Source::Declared,
+        SqlSchemaSource::Validator => Source::Validator,
+        SqlSchemaSource::Sampled => Source::Sampled,
+    }
+}
+
+/// The schema a record of the catalogue keeps, at `version`.
+pub fn schema_of(record: &SqlSchemaRecord, version: u64) -> Result<SqlSchema, SchemaError> {
+    let bad = |_| SchemaError::BadValue("the schema record is not BSON".to_owned());
+    let json_schema = Document::from_stored(record.json_schema.clone()).map_err(bad)?;
+    let schema = SqlSchema::from_json_schema(&json_schema, source_of(record.source))?;
+    Ok(SqlSchema { version, sampled_at: record.sampled_at, ..schema })
+}
+
+/// The record the catalogue keeps of a schema: its columns written as a `jsonSchema` with `bsonType`.
+pub fn record_of(schema: &SqlSchema) -> Result<SqlSchemaRecord, SchemaError> {
+    let mut properties = Document::new();
+    for column in &schema.columns {
+        properties.insert(column.name(), property_of(column.data_type())?);
+    }
+    let json_schema = Document::new().with("bsonType", "object").with("properties", properties);
+    let bytes = json_schema.to_bytes().map_err(|e| SchemaError::BadValue(e.to_string()))?;
+    let source = match schema.source {
+        Source::Declared => SqlSchemaSource::Declared,
+        Source::Validator => SqlSchemaSource::Validator,
+        Source::Sampled => SqlSchemaSource::Sampled,
+    };
+    Ok(SqlSchemaRecord { source, json_schema: bytes, sampled_at: schema.sampled_at })
+}
+
+/// The property of a `jsonSchema` that gives a column of this type.
+fn property_of(data_type: &DataType) -> Result<Document, SchemaError> {
+    let named = |name: &str| Ok(Document::new().with("bsonType", name));
+    match data_type {
+        DataType::Int64 => named("long"),
+        DataType::Float64 => named("double"),
+        DataType::Utf8 => named("string"),
+        DataType::Boolean => named("bool"),
+        DataType::Timestamp(_, Some(zone)) if zone.as_ref() == DATE_ZONE => named("date"),
+        DataType::FixedSizeBinary(12) => named("objectId"),
+        DataType::Binary => named("binData"),
+        DataType::Decimal128(_, scale) => {
+            Ok(Document::new().with("bsonType", "decimal").with("scale", i32::from(*scale)))
+        }
+        DataType::Struct(fields) => {
+            let mut properties = Document::new();
+            for field in fields.iter() {
+                properties.insert(field.name(), property_of(field.data_type())?);
+            }
+            Ok(Document::new().with("bsonType", "object").with("properties", properties))
+        }
+        DataType::List(element) => Ok(Document::new()
+            .with("bsonType", "array")
+            .with("items", property_of(element.data_type())?)),
+        other => Err(SchemaError::BadValue(format!("{other} is not a type of the table of types"))),
+    }
+}
+
+/// The functions of the node, made once for each thread that plans: the rules of the plan tell a function by its
+/// identity, so every statement of a thread sees the same ones.
+struct Functions {
+    scalars: BTreeMap<String, Rc<ScalarUDF>>,
+    aggregates: BTreeMap<String, Rc<AggregateUDF>>,
+    windows: BTreeMap<String, Rc<WindowUDF>>,
+    planners: Vec<Rc<dyn ExprPlanner>>,
+}
+
+/// Each function under its name and its other names, in lower case.
+fn by_name<T>(functions: Vec<Rc<T>>, names: impl Fn(&T) -> Vec<String>) -> BTreeMap<String, Rc<T>> {
+    let mut map = BTreeMap::new();
+    for function in functions {
+        for name in names(&function) {
+            map.insert(name.to_lowercase(), Rc::clone(&function));
+        }
+    }
+    map
+}
+
+impl Functions {
+    fn new() -> Self {
+        use teseladb_sqlfn::{aggregate, scalar, window};
+        let mut scalars = scalar::all_default_functions();
+        scalars.extend(scalar::nested::all_default_nested_functions());
+        let all_names = |name: &str, aliases: &[String]| {
+            std::iter::once(name.to_owned()).chain(aliases.iter().cloned()).collect::<Vec<_>>()
+        };
+        // The planners in the order of the original's session: the first that plans an expression wins.
+        let planners: Vec<Rc<dyn ExprPlanner>> = vec![
+            Rc::new(scalar::core::planner::CoreFunctionPlanner::default()),
+            Rc::new(scalar::nested::planner::NestedFunctionPlanner),
+            Rc::new(scalar::nested::planner::FieldAccessPlanner),
+            Rc::new(scalar::datetime::planner::DatetimeFunctionPlanner),
+            Rc::new(scalar::unicode::planner::UnicodeFunctionPlanner),
+            Rc::new(aggregate::planner::AggregateFunctionPlanner),
+            Rc::new(window::planner::WindowFunctionPlanner),
+        ];
+        Self {
+            scalars: by_name(scalars, |f| all_names(f.name(), f.aliases())),
+            aggregates: by_name(aggregate::all_default_aggregate_functions(), |f| {
+                all_names(f.name(), f.aliases())
+            }),
+            windows: by_name(window::all_default_window_functions(), |f| {
+                all_names(f.name(), f.aliases())
+            }),
+            planners,
+        }
+    }
+}
+
+thread_local! {
+    static FUNCTIONS: Rc<Functions> = Rc::new(Functions::new());
+}
+
+/// What the planner of one statement sees: the tables the statement names, resolved before planning, and the
+/// functions of the node. Names keep their case; a name without a database uses the session's.
+pub struct StatementCatalog {
+    database: String,
+    tables: BTreeMap<TableName, Rc<dyn TableSource>>,
+    functions: Rc<Functions>,
+    /// Functions of this statement only, such as those of the introspection, whose values are the session's.
+    statement_functions: BTreeMap<String, Rc<ScalarUDF>>,
+    options: ConfigOptions,
+}
+
+impl StatementCatalog {
+    /// Adds a function of this statement only; it hides a function of the node with its name.
+    pub fn with_function(mut self, function: Rc<ScalarUDF>) -> Self {
+        self.statement_functions.insert(function.name().to_lowercase(), function);
+        self
+    }
+
+    /// The catalogue of a statement of a session whose default database is `database`, still without tables.
+    pub fn new(database: impl Into<String>) -> Self {
+        Self {
+            database: database.into(),
+            tables: BTreeMap::new(),
+            functions: FUNCTIONS.with(Rc::clone),
+            statement_functions: BTreeMap::new(),
+            options: ConfigOptions::default(),
+        }
+    }
+
+    /// Adds a table that only knows its schema, for plans that are not run.
+    pub fn with_table(self, name: TableName, schema: &Schema) -> Self {
+        self.with_source(name, table_source(schema))
+    }
+
+    /// Adds a table read by `source`.
+    pub fn with_source(mut self, name: TableName, source: Rc<dyn TableSource>) -> Self {
+        self.tables.insert(name, source);
+        self
+    }
+
+    /// The options the statement is planned and optimized with.
+    pub fn config(&self) -> &ConfigOptions {
+        &self.options
+    }
+
+    fn name_of(&self, reference: &TableReference) -> TableName {
+        let database = reference.schema().unwrap_or(&self.database);
+        TableName::new(database, reference.table())
+    }
+}
+
+impl ContextProvider for StatementCatalog {
+    fn get_table_source(&self, name: TableReference) -> PlanResult<Rc<dyn TableSource>> {
+        let table = self.name_of(&name);
+        // The tools of the BI protocol name the tables of its catalogue without their schema.
+        let catalogue = || match name.schema() {
+            None => self.tables.get(&TableName::new(PG_CATALOG_SCHEMA, name.table())),
+            Some(_) => None,
+        };
+        self.tables
+            .get(&table)
+            .or_else(catalogue)
+            .cloned()
+            .ok_or_else(|| SqlError::Plan(format!("table '{}' not found", table.namespace())))
+    }
+
+    fn get_expr_planners(&self) -> &[Rc<dyn ExprPlanner>] {
+        &self.functions.planners
+    }
+
+    fn get_function_meta(&self, name: &str) -> Option<Rc<ScalarUDF>> {
+        // The tools of the BI protocol qualify the functions of its catalogue with its schema.
+        let name = name.strip_prefix("pg_catalog.").unwrap_or(name);
+        self.statement_functions.get(name).or_else(|| self.functions.scalars.get(name)).cloned()
+    }
+
+    fn get_higher_order_meta(&self, _name: &str) -> Option<Rc<HigherOrderUDF>> {
+        None
+    }
+
+    fn get_aggregate_meta(&self, name: &str) -> Option<Rc<AggregateUDF>> {
+        self.functions.aggregates.get(name).cloned()
+    }
+
+    fn get_window_meta(&self, name: &str) -> Option<Rc<WindowUDF>> {
+        self.functions.windows.get(name).cloned()
+    }
+
+    fn get_variable_type(&self, _variable_names: &[String]) -> Option<DataType> {
+        None
+    }
+
+    fn options(&self) -> &ConfigOptions {
+        &self.options
+    }
+
+    fn udf_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.functions.scalars.keys().cloned().collect();
+        names.extend(self.statement_functions.keys().cloned());
+        names
+    }
+
+    fn higher_order_function_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn udaf_names(&self) -> Vec<String> {
+        self.functions.aggregates.keys().cloned().collect()
+    }
+
+    fn udwf_names(&self) -> Vec<String> {
+        self.functions.windows.keys().cloned().collect()
+    }
+}

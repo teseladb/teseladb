@@ -43,9 +43,7 @@ fn parse_map_access_expr() {
             select_token: AttachedToken::empty(),
             optimizer_hints: vec![],
             distinct: None,
-            select_modifiers: None,
             top: None,
-            top_before_distinct: false,
             projection: vec![UnnamedExpr(Expr::CompoundFieldAccess {
                 root: Box::new(Identifier(Ident {
                     value: "string_values".to_string(),

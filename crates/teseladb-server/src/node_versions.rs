@@ -27,13 +27,20 @@ const KEYS_PARTITIONS: u8 = 2;
 /// What this binary runs: the peer protocol, Group 0's snapshot format and the latest feature
 /// compatibility version.
 pub fn ours() -> Vec<u8> {
+    ours_with(false)
+}
+
+/// [`ours`], saying whether the node has `--archive-url` (025 FR-060): a rule of the cold tier
+/// waits until every node says so.
+pub fn ours_with(archive: bool) -> Vec<u8> {
     let d = Document::new()
         .with(PROTOCOL, i64::from(teseladb_io::peer::PROTOCOL_VERSION))
         .with(PROTOCOL_MIN, i64::from(teseladb_io::peer::PROTOCOL_MIN))
         .with(FORMAT, i64::from(teseladb_meta::group0::SNAPSHOT_VERSION))
         .with(FCV, VERSIONS[0])
         .with(RANGE, i64::from(teseladb_range::command::FORMAT))
-        .with(KEYS, i64::from(KEYS_PARTITIONS));
+        .with(KEYS, i64::from(KEYS_PARTITIONS))
+        .with(teseladb_meta::node_versions::ARCHIVE, archive);
     d.to_bytes().unwrap_or_default()
 }
 

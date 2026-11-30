@@ -315,6 +315,8 @@ fn own_fields(name: &str) -> Option<&'static [&'static str]> {
             "cappedSize",
             "cappedMax",
             "recordIdsReplicated",
+            // The archive rule of the cold tier (025 FR-060).
+            "archive",
         ],
         "listDatabases" => &["nameOnly", "authorizedDatabases", "filter"],
         "listCollections" => {

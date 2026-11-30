@@ -94,11 +94,9 @@ fn test_select_union_by_name() {
                 select_token: AttachedToken::empty(),
                 optimizer_hints: vec![],
                 distinct: None,
-                select_modifiers: None,
                 top: None,
                 projection: vec![SelectItem::Wildcard(WildcardAdditionalOptions::default())],
                 exclude: None,
-                top_before_distinct: false,
                 into: None,
                 from: vec![TableWithJoins {
                     relation: table_from_name(ObjectName::from(vec![Ident {
@@ -126,11 +124,9 @@ fn test_select_union_by_name() {
                 select_token: AttachedToken::empty(),
                 optimizer_hints: vec![],
                 distinct: None,
-                select_modifiers: None,
                 top: None,
                 projection: vec![SelectItem::Wildcard(WildcardAdditionalOptions::default())],
                 exclude: None,
-                top_before_distinct: false,
                 into: None,
                 from: vec![TableWithJoins {
                     relation: table_from_name(ObjectName::from(vec![Ident {

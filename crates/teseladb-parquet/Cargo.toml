@@ -1,0 +1,28 @@
+[package]
+name = "teseladb-parquet"
+version = "0.1.0"
+description = "The Parquet file format: metadata, encodings, statistics, page index, Bloom filters, and a reader and a writer that ask for byte ranges."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+# Brought code keeps the licence it came with (NOTICE, LICENSE-APACHE).
+license = "Apache-2.0"
+
+[lints]
+workspace = true
+
+[features]
+# Interim, while the adapters to the columns (`format::arrow`) are being brought: the parts of the format that
+# name them build only with it. It goes away, and those parts are always built, once the adapters are here.
+arrow = []
+
+[dependencies]
+teseladb-columns = { path = "../teseladb-columns" }
+teseladb-compress.workspace = true
+teseladb-crypto.workspace = true
+teseladb-deflate.workspace = true
+teseladb-hash.workspace = true
+teseladb-lz4.workspace = true
+
+[dev-dependencies]
+teseladb-sqltest = { path = "../teseladb-sqltest" }

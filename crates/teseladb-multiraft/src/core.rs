@@ -504,6 +504,8 @@ pub struct MultiRaftCore<S: StateMachine> {
     /// The frame being stepped came from another core of the node: what it carries for groups
     /// this core does not run is dropped, never sent on again.
     from_core: bool,
+    /// Permanent learners of the cluster (sorted), given to every group (025 FR-080).
+    permanent: Vec<NodeId>,
 }
 
 impl<S: StateMachine> MultiRaftCore<S> {
@@ -554,7 +556,22 @@ impl<S: StateMachine> MultiRaftCore<S> {
             durable: Vec::new(),
             strays: Vec::new(),
             from_core: false,
+            permanent: Vec::new(),
         }
+    }
+
+    /// The nodes started with `--non-voting`, as the catalog names them (025 FR-080): in every
+    /// group of this core, those opened later too, their replicas are permanent learners (see
+    /// [`RawNode::set_permanent_learners`]). A proposal to promote one ends with
+    /// [`OpError::InvalidConfChange`].
+    pub fn set_permanent_learners(&mut self, nodes: &[NodeId]) {
+        let mut v = nodes.to_vec();
+        v.sort_unstable();
+        v.dedup();
+        for grp in self.groups.values_mut() {
+            grp.raw.set_permanent_learners(&v);
+        }
+        self.permanent = v;
     }
 
     /// Groups of the log that have no state machine yet.
@@ -622,6 +639,7 @@ impl<S: StateMachine> MultiRaftCore<S> {
         let snap_index = log.snapshot_index;
         let view = GroupStore::new(&self.store, g);
         let mut raw = RawNode::new(self.raft_cfg(), g, conf, hs, &view, &mut self.rng);
+        raw.set_permanent_learners(&self.permanent);
         // A single replica leads without waiting for the election timeout.
         if single {
             raw.campaign_now(&view, &mut self.rng);

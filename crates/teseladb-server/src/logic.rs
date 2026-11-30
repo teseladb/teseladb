@@ -1002,6 +1002,7 @@ impl NodeLogic {
             routes.publish_fcv_limit(limit);
         }
         routes.publish_ordered_ids(crate::node_versions::ordered_ids(sm));
+        routes.publish_archive_ready(teseladb_meta::node_versions::all_archive(sm));
         routes.publish_partitions(crate::node_versions::partitions(sm));
         let tags: crate::routes::NodeTags =
             sm.nodes.iter().map(|(id, n)| (*id, n.tags.clone())).collect();
@@ -1264,7 +1265,7 @@ impl NodeLogic {
                             .collect(),
                         teseladb_meta::node_versions::all_run(
                             sm,
-                            teseladb_meta::group0::SNAPSHOT_VERSION,
+                            teseladb_meta::group0::SNAPSHOT_VERSION_WITHOUT_ARCHIVE,
                         ),
                     ),
                     Some(_) | None => CatalogAnswer::Unavailable,
@@ -1846,7 +1847,8 @@ fn forward_allowed(cmd: &Group0Command, from: NodeId) -> bool {
     match cmd {
         Group0Command::SetNodeAddrs { node, .. }
         | Group0Command::NodeBoot { node, .. }
-        | Group0Command::SetNodeTags { node, .. } => *node == from,
+        | Group0Command::SetNodeTags { node, .. }
+        | Group0Command::SetNodeVoting { node, .. } => *node == from,
         // A node records its own versions only (007 FR-027).
         Group0Command::SetSetting { key, .. } => *key == crate::node_versions::key(from),
         Group0Command::SetLeaderHint { node, term, .. } => *node == from && *term > 0,

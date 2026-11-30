@@ -1,0 +1,169 @@
+//! The variables of a session (025 FR-077, data-model.md §2, contracts/bi-wire.md).
+//!
+//! Three variables have an effect: the default database of the names without one, the time zone of the session's
+//! values and the most time a statement may take. Any other variable, such as those BI connectors set when they
+//! connect, is kept without an effect and `SHOW` gives it back. Names are not case sensitive. `RESET` takes a
+//! variable back to the value the session started with.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::str::FromStr;
+
+use teseladb_columns::array::timezone::Tz;
+
+/// The default database of the names without one.
+pub const DATABASE: &str = "database";
+
+/// The time zone of the session's values.
+pub const TIME_ZONE: &str = "timezone";
+
+/// The most time a statement may take, `0` for no limit.
+pub const STATEMENT_TIMEOUT: &str = "statement_timeout";
+
+/// The time zone of a session that set none.
+pub const DEFAULT_TIME_ZONE: &str = "UTC";
+
+/// The other names of the time zone: the protocol's, `SET TIME ZONE`'s and the planner's option.
+const TIME_ZONE_NAMES: [&str; 4] =
+    ["time zone", "time.zone", "teseladb.execution.time_zone", "timezone"];
+
+/// A value a variable does not take.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VarError {
+    /// The variable.
+    pub name: String,
+    /// The value refused.
+    pub value: String,
+}
+
+impl fmt::Display for VarError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "invalid value for parameter \"{}\": \"{}\"", self.name, self.value)
+    }
+}
+
+impl std::error::Error for VarError {}
+
+/// The variables of a session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Vars {
+    start: BTreeMap<String, String>,
+    values: BTreeMap<String, String>,
+}
+
+/// The name a variable is kept under: lower case, and one name for the time zone.
+pub fn canonical_name(name: &str) -> String {
+    let lower = name.trim().to_lowercase();
+    if TIME_ZONE_NAMES.contains(&lower.as_str()) { TIME_ZONE.to_owned() } else { lower }
+}
+
+/// The milliseconds of a time such as `0`, `1500`, `1500ms`, `30s`, `5min` or `1h` (a number alone is
+/// milliseconds).
+pub fn parse_duration_ms(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let digits = text.find(|c: char| !c.is_ascii_digit()).unwrap_or(text.len());
+    let (number, unit) = text.split_at(digits);
+    let number: u64 = number.parse().ok()?;
+    let scale = match unit.trim() {
+        "" | "ms" => 1,
+        "s" => 1_000,
+        "min" => 60_000,
+        "h" => 3_600_000,
+        _ => return None,
+    };
+    number.checked_mul(scale)
+}
+
+/// Whether `value` is a value variable `name` (canonical) takes.
+fn valid(name: &str, value: &str) -> bool {
+    match name {
+        TIME_ZONE => Tz::from_str(value).is_ok(),
+        STATEMENT_TIMEOUT => parse_duration_ms(value).is_some(),
+        DATABASE => !value.is_empty(),
+        _ => true,
+    }
+}
+
+impl Vars {
+    /// The variables of a session that starts with `start`, such as the settings of a connection.
+    pub fn new(start: impl IntoIterator<Item = (String, String)>) -> Result<Self, VarError> {
+        let mut values = BTreeMap::new();
+        for (name, value) in start {
+            let name = canonical_name(&name);
+            if !valid(&name, &value) {
+                return Err(VarError { name, value });
+            }
+            values.insert(name, value);
+        }
+        Ok(Self { start: values.clone(), values })
+    }
+
+    /// Sets `name` to `value`.
+    pub fn set(&mut self, name: &str, value: &str) -> Result<(), VarError> {
+        let name = canonical_name(name);
+        if !valid(&name, value) {
+            return Err(VarError { name, value: value.to_owned() });
+        }
+        self.values.insert(name, value.to_owned());
+        Ok(())
+    }
+
+    /// The value of `name`: the one set, else its default for the variables with an effect.
+    pub fn get(&self, name: &str) -> Option<&str> {
+        let name = canonical_name(name);
+        match self.values.get(&name) {
+            Some(value) => Some(value),
+            None => default_of(&name),
+        }
+    }
+
+    /// Every variable with its value, by name: those with an effect always, the others once set.
+    pub fn all(&self) -> Vec<(&str, &str)> {
+        let mut all: BTreeMap<&str, &str> =
+            self.values.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
+        for name in [STATEMENT_TIMEOUT, TIME_ZONE] {
+            if let Some(default) = default_of(name) {
+                all.entry(name).or_insert(default);
+            }
+        }
+        all.into_iter().collect()
+    }
+
+    /// Takes `name` back to its start value.
+    pub fn reset(&mut self, name: &str) {
+        let name = canonical_name(name);
+        match self.start.get(&name) {
+            Some(value) => self.values.insert(name, value.clone()),
+            None => self.values.remove(&name),
+        };
+    }
+
+    /// Takes every variable back to its start value.
+    pub fn reset_all(&mut self) {
+        self.values = self.start.clone();
+    }
+
+    /// The default database of the names without one, if the session has one.
+    pub fn database(&self) -> Option<&str> {
+        self.values.get(DATABASE).map(String::as_str)
+    }
+
+    /// The time zone of the session's values.
+    pub fn time_zone(&self) -> &str {
+        self.values.get(TIME_ZONE).map_or(DEFAULT_TIME_ZONE, String::as_str)
+    }
+
+    /// The most milliseconds a statement may take, `None` for no limit.
+    pub fn statement_timeout_ms(&self) -> Option<u64> {
+        self.values.get(STATEMENT_TIMEOUT).and_then(|v| parse_duration_ms(v)).filter(|ms| *ms > 0)
+    }
+}
+
+/// The value of a variable with an effect that was not set.
+fn default_of(name: &str) -> Option<&'static str> {
+    match name {
+        TIME_ZONE => Some(DEFAULT_TIME_ZONE),
+        STATEMENT_TIMEOUT => Some("0"),
+        _ => None,
+    }
+}

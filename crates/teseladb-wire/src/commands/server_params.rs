@@ -80,6 +80,37 @@ pub const QUERY_STATS_RATE_LIMIT: &str = "internalQueryStatsRateLimit";
 pub const QUERY_STATS_SAMPLE_RATE: &str = "internalQueryStatsSampleRate";
 /// [`QUERY_STATS_SAMPLE_RATE`] by default (measured on the reference router 9.0.4).
 pub const QUERY_STATS_SAMPLE_RATE_DEFAULT: f64 = 0.01;
+/// `sqlEnabled`: with `false` the command `sql` and the other entries of the SQL answer that the command does
+/// not exist (025 FR-079).
+pub const SQL_ENABLED: &str = "sqlEnabled";
+/// `sqlMaxConcurrentStatements`: statements running at once on the node; 0 is one for each core (025 FR-094).
+pub const SQL_MAX_CONCURRENT_STATEMENTS: &str = "sqlMaxConcurrentStatements";
+/// `sqlStatementMemoryLimitBytes`: the memory of one operator; past it the operator writes to disk.
+pub const SQL_STATEMENT_MEMORY_LIMIT_BYTES: &str = "sqlStatementMemoryLimitBytes";
+/// Its default: 100 MiB.
+pub const SQL_STATEMENT_MEMORY_DEFAULT: i64 = 100 << 20;
+/// `sqlBatchRows`: rows of a batch; 0 is 1,024 on a reactor and 8,192 off it.
+pub const SQL_BATCH_ROWS: &str = "sqlBatchRows";
+/// The most rows a batch may be given.
+pub const SQL_BATCH_ROWS_MOST: i64 = 1 << 16;
+/// `sqlExchangeCreditBytes`: the credit a receiver of an exchange grants each sender.
+pub const SQL_EXCHANGE_CREDIT_BYTES: &str = "sqlExchangeCreditBytes";
+/// Its default: 4 MiB.
+pub const SQL_EXCHANGE_CREDIT_DEFAULT: i64 = 4 << 20;
+/// The least credit: one frame of the exchange, 1 MiB, so that a sender can always send its next batch.
+pub const SQL_EXCHANGE_CREDIT_LEAST: i64 = 1 << 20;
+/// `sqlStepBudgetMicros`: the most work of a step of an operator before it yields its shard.
+pub const SQL_STEP_BUDGET_MICROS: &str = "sqlStepBudgetMicros";
+/// Its default, until the measurement of phase 2 sets it.
+pub const SQL_STEP_BUDGET_DEFAULT: i64 = 200;
+/// `sqlShares`: the share of the SQL's scheduling group on each shard, against the foreground's.
+pub const SQL_SHARES: &str = "sqlShares";
+/// Its default, until the measurement of phase 2 sets it.
+pub const SQL_SHARES_DEFAULT: i64 = 100;
+/// `sqlSchemaSampleSize`: documents the schema sampling reads.
+pub const SQL_SCHEMA_SAMPLE_SIZE: &str = "sqlSchemaSampleSize";
+/// Its default.
+pub const SQL_SCHEMA_SAMPLE_DEFAULT: i64 = 1_000;
 /// `getParameter: "*"`.
 const ALL: &str = "*";
 
@@ -188,6 +219,44 @@ pub struct ServerParams {
     pub tls_ocsp_stapling_timeout_secs: i64,
     /// `tlsOCSPVerifyTimeoutSecs` as the start gave it.
     pub tls_ocsp_verify_timeout_secs: i64,
+    /// The parameters of the native SQL.
+    pub sql: SqlParams,
+}
+
+/// The parameters of the native SQL (025, contracts/options-metrics.md).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SqlParams {
+    /// `sqlEnabled`.
+    pub enabled: bool,
+    /// `sqlMaxConcurrentStatements`; 0 is one for each core.
+    pub max_concurrent_statements: i64,
+    /// `sqlStatementMemoryLimitBytes`.
+    pub statement_memory_bytes: i64,
+    /// `sqlBatchRows`; 0 is 1,024 on a reactor and 8,192 off it.
+    pub batch_rows: i64,
+    /// `sqlExchangeCreditBytes`.
+    pub exchange_credit_bytes: i64,
+    /// `sqlStepBudgetMicros`.
+    pub step_budget_micros: i64,
+    /// `sqlShares`.
+    pub shares: i64,
+    /// `sqlSchemaSampleSize`.
+    pub schema_sample_size: i64,
+}
+
+impl Default for SqlParams {
+    fn default() -> SqlParams {
+        SqlParams {
+            enabled: true,
+            max_concurrent_statements: 0,
+            statement_memory_bytes: SQL_STATEMENT_MEMORY_DEFAULT,
+            batch_rows: 0,
+            exchange_credit_bytes: SQL_EXCHANGE_CREDIT_DEFAULT,
+            step_budget_micros: SQL_STEP_BUDGET_DEFAULT,
+            shares: SQL_SHARES_DEFAULT,
+            schema_sample_size: SQL_SCHEMA_SAMPLE_DEFAULT,
+        }
+    }
 }
 
 impl ServerParams {
@@ -217,13 +286,14 @@ impl Default for ServerParams {
             ocsp_validation_refresh_secs: -1,
             tls_ocsp_stapling_timeout_secs: -1,
             tls_ocsp_verify_timeout_secs: i64::from(TLS_OCSP_VERIFY_TIMEOUT_DEFAULT),
+            sql: SqlParams::default(),
         }
     }
 }
 
 /// The parameters TeselaDB has, in name order: name, settable at runtime, settable at startup
 /// with `--setParameter` (`redactClientLogData` starts with its own option, measured).
-const KNOWN: [(&str, bool, bool); 26] = [
+const KNOWN: [(&str, bool, bool); 34] = [
     (AUDIT_AUTHORIZATION_SUCCESS, true, true),
     (AUTH_SCHEMA_VERSION, false, false),
     (CLIENT_CURSOR_MONITOR_FREQUENCY_SECS, true, true),
@@ -246,6 +316,14 @@ const KNOWN: [(&str, bool, bool); 26] = [
     (OCSP_STAPLING_REFRESH_PERIOD_SECS, false, true),
     (OCSP_VALIDATION_REFRESH_PERIOD_SECS, false, true),
     (REDACT_CLIENT_LOG_DATA, true, false),
+    (SQL_BATCH_ROWS, true, true),
+    (SQL_ENABLED, true, true),
+    (SQL_EXCHANGE_CREDIT_BYTES, true, true),
+    (SQL_MAX_CONCURRENT_STATEMENTS, true, true),
+    (SQL_SCHEMA_SAMPLE_SIZE, true, true),
+    (SQL_SHARES, true, true),
+    (SQL_STATEMENT_MEMORY_LIMIT_BYTES, true, true),
+    (SQL_STEP_BUDGET_MICROS, true, true),
     (TLS_OCSP_STAPLING_TIMEOUT_SECS, false, true),
     (TLS_OCSP_VERIFY_TIMEOUT_SECS, false, true),
     (TRANSACTION_LIFETIME_LIMIT_SECONDS, true, true),
@@ -301,6 +379,16 @@ fn value_of(name: &str, s: &NodeSessions) -> Value {
         MAX_CONCURRENT_MULTI_DOCUMENT_TRANSACTIONS => {
             Value::Int32(clamp_i32(s.params.max_concurrent_transactions))
         }
+        SQL_ENABLED => Value::Boolean(s.params.sql.enabled),
+        SQL_MAX_CONCURRENT_STATEMENTS => {
+            Value::Int32(clamp_i32(s.params.sql.max_concurrent_statements))
+        }
+        SQL_STATEMENT_MEMORY_LIMIT_BYTES => Value::Int64(s.params.sql.statement_memory_bytes),
+        SQL_BATCH_ROWS => Value::Int32(clamp_i32(s.params.sql.batch_rows)),
+        SQL_EXCHANGE_CREDIT_BYTES => Value::Int64(s.params.sql.exchange_credit_bytes),
+        SQL_STEP_BUDGET_MICROS => Value::Int32(clamp_i32(s.params.sql.step_budget_micros)),
+        SQL_SHARES => Value::Int32(clamp_i32(s.params.sql.shares)),
+        SQL_SCHEMA_SAMPLE_SIZE => Value::Int32(clamp_i32(s.params.sql.schema_sample_size)),
         n if ingress::NAMES.contains(&n) => s.ingress.value(n),
         _ => Value::Int32(clamp_i32(
             i64::try_from(s.sessions.timeout_ms() / 60_000).unwrap_or(i64::MAX),
@@ -527,7 +615,7 @@ fn check(
         return Ok(Change::Ingress(ingress::parse(name, v, integral)?));
     }
     let n = match name {
-        REDACT_CLIENT_LOG_DATA | USE_INTERNAL_AUTHZ_FOR_X509 | HASH_INTERSECTION => {
+        REDACT_CLIENT_LOG_DATA | USE_INTERNAL_AUTHZ_FOR_X509 | HASH_INTERSECTION | SQL_ENABLED => {
             i64::from(crate::types::bson_true(v))
         }
         AUDIT_AUTHORIZATION_SUCCESS => match shared {
@@ -551,11 +639,24 @@ fn check(
         _ => integral(name, v)?,
     };
     let least = match name {
-        TRANSACTION_LIFETIME_LIMIT_SECONDS => 1,
+        TRANSACTION_LIFETIME_LIMIT_SECONDS
+        | SQL_STATEMENT_MEMORY_LIMIT_BYTES
+        | SQL_STEP_BUDGET_MICROS
+        | SQL_SHARES
+        | SQL_SCHEMA_SAMPLE_SIZE => 1,
+        SQL_EXCHANGE_CREDIT_BYTES => SQL_EXCHANGE_CREDIT_LEAST,
         QUERY_STATS_RATE_LIMIT => -1,
-        MAX_CONCURRENT_MULTI_DOCUMENT_TRANSACTIONS => 0,
+        MAX_CONCURRENT_MULTI_DOCUMENT_TRANSACTIONS
+        | SQL_MAX_CONCURRENT_STATEMENTS
+        | SQL_BATCH_ROWS => 0,
         _ => i64::MIN,
     };
+    if name == SQL_BATCH_ROWS && n > SQL_BATCH_ROWS_MOST {
+        let msg = format!(
+            "Invalid value for parameter {name}: {n} is not less than or equal to {SQL_BATCH_ROWS_MOST}"
+        );
+        return Err(CommandError::new(BAD_VALUE, msg));
+    }
     if (name == MAX_OPERATION_MEMORY || name == MAX_EXPRESSION_MEMORY) && n <= 0 {
         let msg = format!("Invalid value for parameter {name}: {n} is not greater than 0");
         return Err(CommandError::new(BAD_VALUE, msg));
@@ -608,6 +709,14 @@ fn apply(g: &mut NodeSessions, name: &str, change: Change) {
         },
         TRANSACTION_LIFETIME_LIMIT_SECONDS => g.params.transaction_lifetime_secs = n,
         MAX_CONCURRENT_MULTI_DOCUMENT_TRANSACTIONS => g.params.max_concurrent_transactions = n,
+        SQL_ENABLED => g.params.sql.enabled = n != 0,
+        SQL_MAX_CONCURRENT_STATEMENTS => g.params.sql.max_concurrent_statements = n,
+        SQL_STATEMENT_MEMORY_LIMIT_BYTES => g.params.sql.statement_memory_bytes = n,
+        SQL_BATCH_ROWS => g.params.sql.batch_rows = n,
+        SQL_EXCHANGE_CREDIT_BYTES => g.params.sql.exchange_credit_bytes = n,
+        SQL_STEP_BUDGET_MICROS => g.params.sql.step_budget_micros = n,
+        SQL_SHARES => g.params.sql.shares = n,
+        SQL_SCHEMA_SAMPLE_SIZE => g.params.sql.schema_sample_size = n,
         LOCAL_LOGICAL_SESSION_TIMEOUT_MINUTES => {
             let ms = u64::try_from(n).unwrap_or(0).saturating_mul(60_000);
             g.sessions = teseladb_session::session::SessionTable::with_timeout(ms);

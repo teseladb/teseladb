@@ -53,6 +53,8 @@ pub mod kind {
     pub const SET_NODE_ADDRS: u16 = 32;
     /// [`super::Group0Command::SetNodeTags`].
     pub const SET_NODE_TAGS: u16 = 33;
+    /// [`super::Group0Command::SetNodeVoting`].
+    pub const SET_NODE_VOTING: u16 = 34;
     /// [`super::Group0Command::Catalog`].
     pub const CATALOG: u16 = 40;
     /// [`super::Group0Command::Indexes`].
@@ -195,6 +197,14 @@ pub enum Group0Command {
         node: NodeId,
         /// Its tags.
         tags: Vec<(String, String)>,
+    },
+    /// Whether a node votes: `false` for one started with `--non-voting`, whose replicas are
+    /// permanent learners that never vote nor lead (025 FR-080).
+    SetNodeVoting {
+        /// Node.
+        node: NodeId,
+        /// Whether it votes.
+        voting: bool,
     },
     /// A node started with this `boot_epoch` from its `node.meta`.
     NodeBoot {
@@ -477,6 +487,7 @@ impl Group0Command {
             Group0Command::NodeBoot { .. } => kind::NODE_BOOT,
             Group0Command::SetNodeAddrs { .. } => kind::SET_NODE_ADDRS,
             Group0Command::SetNodeTags { .. } => kind::SET_NODE_TAGS,
+            Group0Command::SetNodeVoting { .. } => kind::SET_NODE_VOTING,
             Group0Command::ClusterTick { .. } => kind::CLUSTER_TICK,
             Group0Command::SetSetting { .. } => kind::SET_SETTING,
             Group0Command::CreateRange { .. } => kind::CREATE_RANGE,
@@ -537,6 +548,9 @@ impl Group0Command {
             Group0Command::SetNodeTags { node, tags } => {
                 e.u64(node.0);
                 put_tags(&mut e, tags);
+            }
+            Group0Command::SetNodeVoting { node, voting } => {
+                e.u64(node.0).bool(*voting);
             }
             Group0Command::ClusterTick { cluster_time_ms } => {
                 e.u64(*cluster_time_ms);
@@ -661,6 +675,9 @@ impl Group0Command {
             },
             kind::SET_NODE_TAGS => {
                 Group0Command::SetNodeTags { node: NodeId(d.u64()?), tags: get_tags(&mut d)? }
+            }
+            kind::SET_NODE_VOTING => {
+                Group0Command::SetNodeVoting { node: NodeId(d.u64()?), voting: d.bool()? }
             }
             kind::CLUSTER_TICK => Group0Command::ClusterTick { cluster_time_ms: d.u64()? },
             kind::SET_SETTING => {
@@ -843,6 +860,16 @@ pub fn encode_restore(
         s.tenants.encode(e);
         s.security.encode(e);
         s.security.encode_keys(e);
+        // The archive's manifests (025 FR-068) after them, only when there are some: a backup
+        // without archive is written as before it. A backup always carries its security.
+        // The SQL schemas (025 FR-019) after the archive, which is then written even empty.
+        let schemas = !catalog.sql_schemas.is_empty();
+        if catalog.has_archive() || schemas {
+            catalog.encode_archive(e);
+        }
+        if schemas {
+            catalog.encode_sql_schemas(e);
+        }
     }
 }
 
@@ -851,7 +878,7 @@ pub fn decode_restore(
     d: &mut Decoder<'_>,
 ) -> Result<(crate::catalog::Catalog, crate::indexes::Indexes, Option<RestoredSecurity>), DecodeError>
 {
-    let catalog = crate::catalog::Catalog::decode(d)?;
+    let mut catalog = crate::catalog::Catalog::decode(d)?;
     let indexes = crate::indexes::Indexes::decode(d)?;
     if d.remaining() == 0 {
         return Ok((catalog, indexes, None));
@@ -859,5 +886,11 @@ pub fn decode_restore(
     let tenants = crate::tenants::Tenants::decode(d)?;
     let mut security = crate::security::Security::decode(d)?;
     security.decode_keys(d)?;
+    if d.remaining() > 0 {
+        catalog.decode_archive(d)?;
+    }
+    if d.remaining() > 0 {
+        catalog.decode_sql_schemas(d)?;
+    }
     Ok((catalog, indexes, Some(RestoredSecurity { tenants, security })))
 }

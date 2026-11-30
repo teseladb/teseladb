@@ -83,7 +83,7 @@ pub fn route(path: &str, req: &HttpRequest, b: &dyn AdminBackend) -> Option<Http
 }
 
 /// The options of `tenant limits`, as the command line names them.
-pub const LIMIT_OPTIONS: [&str; 13] = [
+pub const LIMIT_OPTIONS: [&str; 14] = [
     "storage-bytes",
     "max-connections",
     "ops-per-second",
@@ -94,6 +94,7 @@ pub const LIMIT_OPTIONS: [&str; 13] = [
     "max-databases",
     "max-collections",
     "max-search-indexes",
+    "sql",
     "http",
     "mcp",
     "service-user",
@@ -141,8 +142,10 @@ fn limits_body(set: &[(String, String)]) -> Result<Document, String> {
             _ => Err(format!("--{k}: on or off, not {v}")),
         };
         let (field, value) = match k.as_str() {
+            "sql" => (f::SQL_ENABLED, Value::Boolean(on()?)),
             "http" => (f::HTTP_ENABLED, Value::Boolean(on()?)),
             "mcp" => (f::MCP_ENABLED, Value::Boolean(on()?)),
+            "archive" => (f::ARCHIVE_ENABLED, Value::Boolean(on()?)),
             "service-user" => {
                 (f::SERVICE_USER, Value::Document(Document::new().with("user", v.as_str())))
             }
@@ -214,9 +217,11 @@ fn state_words(t: &Document) -> String {
     let mut words = Vec::new();
     for (k, v) in t.iter() {
         match (k, v) {
-            (f::HTTP_ENABLED | f::MCP_ENABLED, Value::Boolean(false)) => {
+            (f::SQL_ENABLED | f::HTTP_ENABLED | f::MCP_ENABLED, Value::Boolean(false)) => {
                 words.push(format!("{k}=off"));
             }
+            // Off unless support turns it on (025 FR-079).
+            (f::ARCHIVE_ENABLED, Value::Boolean(true)) => words.push(format!("{k}=on")),
             (f::SERVICE_USER, Value::Document(u)) => {
                 words.push(format!("{k}={}", plain(u.get("user").unwrap_or(&Value::Null))));
             }
@@ -506,6 +511,7 @@ mod tests {
             opt("max-databases", "11"),
             opt("max-collections", "12"),
             opt("max-search-indexes", "13"),
+            opt("sql", "off"),
             opt("http", "off"),
             opt("mcp", "on"),
             opt("service-user", "svc.x"),
@@ -518,6 +524,9 @@ mod tests {
                 .unwrap();
         let l = crate::admin_tenant_state::merge(&Default::default(), &doc).unwrap();
         assert_eq!((l.storage_bytes, l.max_search_indexes, l.http_enabled), (1024, 13, false));
+        // The SQL of a tenant is on unless support turns it off (025 FR-079).
+        assert!(!l.sql_enabled);
+        assert!(state_words(&crate::admin_tenant_state::limits_doc(&l)).contains("sqlEnabled=off"));
         let show = TenantAction::Limits { name: "acme".into(), set: Vec::new() };
         assert_eq!(request(&show).unwrap().0, Method::Get);
         for bad in [opt("max-connections", "x"), opt("http", "maybe")] {

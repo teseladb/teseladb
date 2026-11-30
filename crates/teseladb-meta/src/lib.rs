@@ -10,6 +10,7 @@
 #![cfg_attr(coverage, feature(coverage_attribute))]
 #![forbid(unsafe_code)]
 
+pub mod archive;
 pub mod balancer;
 pub mod bootstrap;
 pub mod catalog;
@@ -31,6 +32,7 @@ pub mod meta2;
 pub mod node_versions;
 pub mod request;
 pub mod security;
+pub mod sql_schema;
 pub mod tenant_quota;
 pub mod tenants;
 pub mod zones;

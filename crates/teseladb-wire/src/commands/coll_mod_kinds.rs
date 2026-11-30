@@ -5,7 +5,8 @@
 //! 02-11-2026).
 
 use teseladb_bson::{Document, RawDoc, Value};
-use teseladb_meta::catalog::{CollectionEntry, Namespace};
+use teseladb_meta::archive::ArchiveRule;
+use teseladb_meta::catalog::{CatalogCommand, CollectionEntry, Namespace};
 use teseladb_meta::collection_types::{CollectionKind, Granularity};
 
 use super::Backend;
@@ -13,7 +14,7 @@ use super::kinds::{
     EXPIRE, FIXED_BUCKETING, GRANULARITY, MAX_BUCKET_SPAN, MAX_SPAN, PIPELINE, ROUNDING,
     TIMESERIES, VIEW_ON, bad, bounded, checked_expire, integral, invalid, kind_of,
 };
-use crate::error::{BAD_VALUE, CommandError, IDL_UNKNOWN_FIELD};
+use crate::error::{BAD_VALUE, CommandError, IDL_FAILED_TO_PARSE, IDL_UNKNOWN_FIELD, UNAUTHORIZED};
 use crate::types::{wrong_type, wrong_types};
 
 /// The fields of `timeseries` that `collMod` takes.
@@ -273,6 +274,206 @@ pub fn expiry(
         out.push(k, v.clone());
     }
     Ok(out)
+}
+
+/// The option of `collMod` with the archive rule (025 FR-060).
+pub const ARCHIVE: &str = "archive";
+const ARCHIVE_FIELD: &str = "field";
+const ARCHIVE_AFTER: &str = "afterSeconds";
+const ARCHIVE_RELEASE: &str = "release";
+const ARCHIVE_PURGE: &str = "purge";
+const ARCHIVE_FIELDS: [&str; 4] = [ARCHIVE_FIELD, ARCHIVE_AFTER, ARCHIVE_RELEASE, ARCHIVE_PURGE];
+/// What `listCollections` and `collStats` show of a manifest.
+const ARCHIVE_FILES: &str = "files";
+const ARCHIVE_ROWS: &str = "rows";
+const ARCHIVE_BYTES: &str = "bytes";
+/// The refusal while some node has no `--archive-url`.
+const ARCHIVE_NOT_READY: &str = "the archive needs --archive-url on every node of the cluster";
+/// The refusal of another field while the manifest has entries.
+pub const ARCHIVE_OTHER_FIELD: &str =
+    "the archive rule cannot take another field while its manifest has entries";
+/// The refusal of a TTL or unique index on a collection whose rule releases.
+const ARCHIVE_RELEASED_INDEX: &str =
+    "a TTL or unique index is not supported on a collection whose archive rule releases";
+
+/// The catalog record of `collMod`'s `archive` option `asked` on collection `c` (025 FR-060,
+/// contract `archive.md`): a rule, `null` to take it away, or `{purge: true}` to take it away and
+/// delete the objects of a manifest with no released entry. `others`: whether the command changes
+/// anything else, which is refused (the record is one write of its own).
+pub fn archive_rule<B: Backend + ?Sized>(
+    backend: &mut B,
+    c: &CollectionEntry,
+    asked: &Value,
+    others: bool,
+) -> Result<CatalogCommand, CommandError> {
+    let asked = match asked {
+        Value::Null => None,
+        Value::Document(d) => Some(d),
+        v => return Err(wrong_type("collMod.archive", v, "object")),
+    };
+    if let Some((k, _)) = asked.and_then(|d| d.iter().find(|(k, _)| !ARCHIVE_FIELDS.contains(k))) {
+        return Err(CommandError::new(
+            IDL_UNKNOWN_FIELD,
+            format!("BSON field 'collMod.archive.{k}' is an unknown field."),
+        ));
+    }
+    if others {
+        return Err(invalid(
+            "Cannot combine the archive option with other modification options in a single collMod command",
+        ));
+    }
+    let kind = kind_of(c)?;
+    match kind {
+        CollectionKind::View { .. } => {
+            return Err(invalid(format!("option not supported on a view: {ARCHIVE}")));
+        }
+        CollectionKind::Capped { .. } => {
+            return Err(invalid("the archive rule is not supported on a capped collection"));
+        }
+        _ => {}
+    }
+    let tenant = backend.tenant();
+    if tenant != teseladb_meta::tenants::DEFAULT_TENANT
+        && !backend.tenant_state(tenant).is_some_and(|s| s.limits.archive_enabled)
+    {
+        return Err(CommandError::new(UNAUTHORIZED, "the archive is not enabled for this tenant"));
+    }
+    if !backend.archive_ready() {
+        return Err(invalid(ARCHIVE_NOT_READY));
+    }
+    let state = backend.archive_state(c.id);
+    let Some(asked) = asked.filter(|d| d.iter().any(|(k, _)| k != ARCHIVE_PURGE)) else {
+        let purge = asked
+            .and_then(|d| d.get(ARCHIVE_PURGE))
+            .is_some_and(|v| crate::types::truthy(v) == Some(true));
+        if purge && state.as_ref().is_some_and(|s| s.has_released()) {
+            return Err(invalid(
+                "released archive entries cannot be taken back: drop the collection to delete them",
+            ));
+        }
+        return Ok(CatalogCommand::SetArchiveRule { collection: c.id, rule: None, purge });
+    };
+    if asked.get(ARCHIVE_PURGE).is_some() {
+        return Err(invalid(
+            "purge only applies when the archive rule is taken away: {purge: true} alone",
+        ));
+    }
+    let rule = parse_rule(asked, &kind)?;
+    if state.as_ref().is_some_and(|s| !s.entries.is_empty() && s.field != rule.field) {
+        return Err(invalid(ARCHIVE_OTHER_FIELD));
+    }
+    if rule.release {
+        check_release(backend, c)?;
+    }
+    Ok(CatalogCommand::SetArchiveRule { collection: c.id, rule: Some(rule), purge: false })
+}
+
+/// The rule `asked` names, with the `timeField` of a time series as its field.
+fn parse_rule(asked: &Document, kind: &CollectionKind) -> Result<ArchiveRule, CommandError> {
+    let missing = |f: &str| {
+        CommandError::new(
+            IDL_FAILED_TO_PARSE,
+            format!("BSON field 'collMod.archive.{f}' is missing but a required field"),
+        )
+    };
+    let named = match asked.get(ARCHIVE_FIELD) {
+        None => None,
+        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        Some(Value::String(_)) => return Err(bad("'collMod.archive.field' cannot be empty")),
+        Some(v) => return Err(wrong_type("collMod.archive.field", v, "string")),
+    };
+    let field = match (kind, named) {
+        (CollectionKind::TimeSeries(ts), Some(f)) if f != ts.time_field => {
+            return Err(invalid(format!(
+                "the archive rule of a time-series collection reads its timeField '{}'",
+                ts.time_field
+            )));
+        }
+        (CollectionKind::TimeSeries(ts), _) => ts.time_field.clone(),
+        (_, Some(f)) => f,
+        (_, None) => return Err(missing(ARCHIVE_FIELD)),
+    };
+    let after = asked.get(ARCHIVE_AFTER).ok_or_else(|| missing(ARCHIVE_AFTER))?;
+    let n = integral(after)
+        .ok_or_else(|| wrong_types("collMod.archive.afterSeconds", after, &NUMBER))?;
+    if n < 0 {
+        return Err(bad(format!(
+            "BSON field 'collMod.archive.afterSeconds' value must be >= 0, actual value '{n}'"
+        )));
+    }
+    let release = match asked.get(ARCHIVE_RELEASE) {
+        None => false,
+        Some(Value::Boolean(b)) => *b,
+        Some(v) => return Err(wrong_type("collMod.archive.release", v, "bool")),
+    };
+    let after_seconds = u64::try_from(n).unwrap_or(u64::MAX);
+    Ok(ArchiveRule { field, after_seconds, release })
+}
+
+/// What `release` asks of collection `c`: the latest feature compatibility version, no TTL index
+/// and no unique index besides `_id` (its uniqueness would cover only what stays local).
+fn check_release<B: Backend + ?Sized>(
+    backend: &mut B,
+    c: &CollectionEntry,
+) -> Result<(), CommandError> {
+    let version = super::fcv::version_of(&backend.cluster_parameters()?);
+    if version != super::fcv::VERSIONS[0] {
+        return Err(invalid(
+            "an archive rule with release needs the latest featureCompatibilityVersion",
+        ));
+    }
+    let options = Document::from(RawDoc::from_bytes(&c.options)?);
+    let specs = backend
+        .indexes(c.id)?
+        .into_iter()
+        .map(|i| RawDoc::from_bytes(&i.spec).map(Document::from))
+        .collect::<Result<Vec<_>, _>>()?;
+    if options.get(EXPIRE).is_some() || specs.iter().any(|s| s.get(EXPIRE).is_some()) {
+        return Err(invalid(
+            "an archive rule with release is not supported on a collection with a TTL index",
+        ));
+    }
+    if specs.iter().any(|s| s.get("unique").and_then(crate::types::truthy) == Some(true)) {
+        return Err(invalid(
+            "an archive rule with release needs a collection without unique indexes besides _id",
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses index specifications `specs` on collection `c` whose archive rule releases: a TTL
+/// index would delete what is archived, and a unique one would cover only what stays local.
+pub fn check_released_indexes<B: Backend + ?Sized>(
+    backend: &mut B,
+    c: &CollectionEntry,
+    specs: &[Document],
+) -> Result<(), CommandError> {
+    let releases = backend.archive_state(c.id).and_then(|s| s.rule).is_some_and(|r| r.release);
+    let refused = |s: &Document| {
+        s.get(EXPIRE).is_some() || s.get("unique").and_then(crate::types::truthy) == Some(true)
+    };
+    match releases && specs.iter().any(refused) {
+        true => Err(invalid(ARCHIVE_RELEASED_INDEX)),
+        false => Ok(()),
+    }
+}
+
+/// What `listCollections` and `collStats` show of collection `id`'s archive: its rule, if set,
+/// and the files, rows and bytes of its manifest; none without archive.
+pub fn archive_doc<B: Backend + ?Sized>(backend: &mut B, id: u32) -> Option<Document> {
+    let s = backend.archive_state(id)?;
+    let mut d = Document::new();
+    if let Some(r) = &s.rule {
+        d.push(ARCHIVE_FIELD, r.field.as_str());
+        d.push(ARCHIVE_AFTER, i64::try_from(r.after_seconds).unwrap_or(i64::MAX));
+        d.push(ARCHIVE_RELEASE, r.release);
+    }
+    let count = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+    Some(
+        d.with(ARCHIVE_FILES, count(s.files()))
+            .with(ARCHIVE_ROWS, count(s.rows()))
+            .with(ARCHIVE_BYTES, count(s.bytes())),
+    )
 }
 
 /// The field of `collMod` that resizes a capped collection.

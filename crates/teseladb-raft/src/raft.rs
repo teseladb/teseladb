@@ -5,7 +5,7 @@ use std::fmt;
 
 use teseladb_types::{Bytes, GroupId, Nanos, NodeId, Rng};
 
-use crate::conf::{ConfChange, ConfState};
+use crate::conf::{ConfChange, ConfChangeKind, ConfState};
 use crate::config::RaftConfig;
 use crate::log::{LogGap, LogStore, RaftLog};
 use crate::message::{Entry, EntryKind, HardState, Message, MessageType, Snapshot};
@@ -159,6 +159,9 @@ pub struct RawNode {
     /// The index at or below which the log does not rebuild the state machine's state (data
     /// entered without an entry): a follower whose log ends below it gets a snapshot.
     log_floor: u64,
+    /// The permanent learners the host knows of (sorted): nodes started with `--non-voting`,
+    /// whose replicas are never promoted, never stand and never give a vote (025 FR-080).
+    permanent: Vec<NodeId>,
 }
 
 impl RawNode {
@@ -206,6 +209,7 @@ impl RawNode {
             may_lead: true,
             awaiting_snapshot: false,
             log_floor: 0,
+            permanent: Vec::new(),
             reads: Vec::new(),
             read_states: Vec::new(),
             msgs: Vec::new(),
@@ -235,7 +239,28 @@ impl RawNode {
     }
 
     fn promotable(&self) -> bool {
-        self.may_lead && !self.awaiting_snapshot && self.conf.is_voter(self.id)
+        self.may_lead
+            && !self.awaiting_snapshot
+            && self.conf.is_voter(self.id)
+            && !self.is_permanent_learner(self.id)
+    }
+
+    /// The permanent learners of the cluster, as the host's catalog names them (025 FR-080). The
+    /// leader refuses to promote one ([`ProposeError::InvalidConfChange`]); a node that is one
+    /// itself never stands for election and refuses every vote, even if a configuration lists it
+    /// as a voter. A promotion already in the log is applied as any entry: the check is on the
+    /// proposal, so that every replica applies the same configurations.
+    pub fn set_permanent_learners(&mut self, nodes: &[NodeId]) {
+        let mut v = nodes.to_vec();
+        v.sort_unstable();
+        v.dedup();
+        self.permanent = v;
+    }
+
+    /// Tells whether `id` is a permanent learner for this node.
+    #[must_use]
+    pub fn is_permanent_learner(&self, id: NodeId) -> bool {
+        self.permanent.binary_search(&id).is_ok()
     }
 
     /// Whether this node may campaign and take leadership. It still votes and follows; a leader is not demoted by this.
@@ -732,7 +757,12 @@ impl RawNode {
         // A pre-vote is for the next term: for this node's own term it would let a second
         // candidate stand in a term this node already voted in, and split the vote (as other Raft implementations do).
         let fresh = pre && m.term > self.term;
-        let grant = !booting && up_to_date && !self.in_lease_guard(m.ctx) && (fresh || can_vote);
+        // A permanent learner never gives its vote (025 FR-080).
+        let grant = !booting
+            && up_to_date
+            && !self.in_lease_guard(m.ctx)
+            && (fresh || can_vote)
+            && !self.is_permanent_learner(self.id);
         let mut r = self.msg(vote_resp(m.ty), m.from);
         r.reject = !grant;
         if pre && grant {
@@ -1232,6 +1262,9 @@ impl RawNode {
         if self.pending_conf_index > self.log.applied {
             return Err(ProposeError::ConfChangePending);
         }
+        if cc.kind == ConfChangeKind::PromoteLearner && self.is_permanent_learner(cc.node) {
+            return Err(ProposeError::InvalidConfChange);
+        }
         cc.apply(&self.conf).map_err(|_| ProposeError::InvalidConfChange)?;
         let id = self.append_entry(EntryKind::ConfChange, Bytes::from_vec(cc.to_bytes()), store);
         self.pending_conf_index = id.0;
@@ -1297,7 +1330,11 @@ impl RawNode {
 
     /// Transfers leadership to `to` (a voter): once it is up to date, `TimeoutNow` is sent to it.
     pub fn transfer_leader(&mut self, to: NodeId, store: &dyn LogStore) {
-        if self.role != Role::Leader || to == self.id || !self.conf.is_voter(to) {
+        if self.role != Role::Leader
+            || to == self.id
+            || !self.conf.is_voter(to)
+            || self.is_permanent_learner(to)
+        {
             return;
         }
         self.unquiesce(store);

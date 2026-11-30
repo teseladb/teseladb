@@ -17,3 +17,4 @@ pub mod optimizer;
 pub mod physical_common;
 /// From the syntax tree of a statement to its logical plan.
 pub mod sql;
+pub mod stats;
