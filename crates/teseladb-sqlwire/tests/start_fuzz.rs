@@ -13,13 +13,15 @@ mod support;
 use std::collections::HashMap;
 use std::time::Instant;
 
-use support::{FakeEngine, PASSWORD, USER, config, credentials, int_column, read_all};
+use support::{
+    FakeEngine, PASSWORD, USER, config, credentials, int_column, read_all, whole_messages,
+};
 use teseladb_auth::scram::{ClientSession, Credentials, Mechanism};
 use teseladb_sqltest::fuzz::{self, Budget};
 use teseladb_sqltest::rand::StdRng;
 use teseladb_sqlwire::auth::{SCRAM_SHA_256, SCRAM_SHA_256_PLUS, SaslServer, SaslStep};
 use teseladb_sqlwire::connection::{Connection, START_DEADLINE_MS, Step};
-use teseladb_sqlwire::messages::{Backend, Frontend, Initial, Target, read_backend};
+use teseladb_sqlwire::messages::{Backend, Frontend, Initial, Target};
 use teseladb_sqlwire::startup::StartupParams;
 use teseladb_sqlwire::types::Value;
 
@@ -146,31 +148,6 @@ fn record(creds: &Credentials, tls: bool) -> Conversation {
     );
     send(&mut conn, &mut engine, written(&[Frontend::Terminate]));
     Conversation { pieces, sasl: (initial, last), tls }
-}
-
-/// Checks that the node wrote whole messages. The one-byte answers to the requests of encryption (`S`, `N`) come
-/// before them and are not messages.
-fn whole_messages(mut out: &[u8]) {
-    loop {
-        let mut rest = out;
-        let mut whole = true;
-        while !rest.is_empty() {
-            match read_backend(rest) {
-                Ok(Some((_, used))) => rest = &rest[used..],
-                _ => {
-                    whole = false;
-                    break;
-                }
-            }
-        }
-        if whole {
-            return;
-        }
-        match out.split_first() {
-            Some((b'S' | b'N', after)) => out = after,
-            _ => panic!("the node wrote a partial or wrong message: {out:?}"),
-        }
-    }
 }
 
 /// Gives `bytes` to a new connection in pieces cut at random; true when the connection authenticated at some

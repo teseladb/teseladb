@@ -20,3 +20,4 @@ teseladb-multiraft = { path = "../teseladb-multiraft" }
 
 [dev-dependencies]
 teseladb-raftlog = { workspace = true }
+teseladb-sqltest = { path = "../teseladb-sqltest" }

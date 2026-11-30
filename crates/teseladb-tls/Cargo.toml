@@ -28,4 +28,6 @@ teseladb-crypto.workspace = true
 teseladb-x509.workspace = true
 
 [dev-dependencies]
+teseladb-names.workspace = true
+teseladb-sqltest = { path = "../teseladb-sqltest" }
 teseladb-types.workspace = true

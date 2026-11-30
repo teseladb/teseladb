@@ -203,6 +203,9 @@ pub(super) fn count_connection(
 }
 
 #[cfg(test)]
+mod fuzz;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
