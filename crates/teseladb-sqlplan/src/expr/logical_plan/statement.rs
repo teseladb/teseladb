@@ -15,6 +15,9 @@ use crate::expr_vec_fmt;
 /// Various types of Statements.
 ///
 /// # Transactions:
+///
+/// SQL runs no transaction of its own: these statements are accepted because the tools of BI send them, and they
+/// have no effect (025 FR-022).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Hash)]
 pub enum Statement {
     // Begin a transaction

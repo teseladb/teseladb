@@ -1,0 +1,332 @@
+//! From the syntax tree to the logical plan (025 FR-009, FR-018, FR-022): the tables of a catalogue, names that
+//! keep their case, the paths into a document, the statements in scope and the height a plan may have.
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use teseladb_columns::datatypes::{DataType, Field, Fields, Schema};
+use teseladb_sqlparse::ast::Statement;
+use teseladb_sqlparse::depth::{MAX_HEIGHT, STACK_BYTES};
+use teseladb_sqlparse::dialect::Dialect;
+use teseladb_sqlparse::parser::{Parser, ParserError};
+use teseladb_sqlplan::common::config::ConfigOptions;
+use teseladb_sqlplan::common::{Result, SqlError, TableReference};
+use teseladb_sqlplan::expr::logical_plan::builder::table_source;
+use teseladb_sqlplan::expr::planner::{
+    ContextProvider, ExprPlanner, PlannerResult, RawFieldAccessExpr,
+};
+use teseladb_sqlplan::expr::{
+    AggregateUDF, Expr, GetFieldAccess, HigherOrderUDF, ScalarUDF, TableSource, WindowUDF, lit,
+};
+use teseladb_sqlplan::sql::planner::SqlToRel;
+use teseladb_sqlplan::sql::scope::{StatementKind, kind_of};
+
+/// Plans a path into a document as a text that names what was reached: the functions that do it come with the
+/// functions of the node, and what is tested here is what the planner asks of them.
+#[derive(Debug)]
+struct Paths;
+
+impl ExprPlanner for Paths {
+    fn plan_field_access(
+        &self,
+        expr: RawFieldAccessExpr,
+        _schema: &teseladb_sqlplan::common::DFSchema,
+    ) -> Result<PlannerResult<RawFieldAccessExpr>> {
+        let GetFieldAccess::NamedStructField { name } = &expr.field_access else {
+            return Ok(PlannerResult::Original(expr));
+        };
+        Ok(PlannerResult::Planned(lit(format!("field {name} of {}", expr.expr))))
+    }
+
+    fn plan_compound_identifier(
+        &self,
+        field: &Field,
+        qualifier: Option<&TableReference>,
+        nested_names: &[String],
+    ) -> Result<PlannerResult<Vec<Expr>>> {
+        let table = qualifier.map(|table| format!("{table}.")).unwrap_or_default();
+        let path = nested_names.join(".");
+        Ok(PlannerResult::Planned(lit(format!("field {path} of {table}{}", field.name()))))
+    }
+}
+
+struct Catalogue {
+    tables: HashMap<&'static str, Rc<dyn TableSource>>,
+    options: ConfigOptions,
+    planners: Vec<Rc<dyn ExprPlanner>>,
+}
+
+impl Catalogue {
+    fn new() -> Self {
+        let address = DataType::Struct(Fields::from(vec![
+            Field::new("city", DataType::Utf8, true),
+            Field::new("zip", DataType::Utf8, true),
+        ]));
+        let orders = Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("total", DataType::Float64, true),
+            Field::new("city", DataType::Utf8, true),
+            Field::new("address", address, true),
+        ]);
+        // A collection whose name and whose fields differ from others only in their case.
+        let capital = Schema::new(vec![
+            Field::new("Id", DataType::Int32, false),
+            Field::new("id", DataType::Utf8, true),
+        ]);
+        let tables =
+            HashMap::from([("orders", table_source(&orders)), ("Orders", table_source(&capital))]);
+        Self { tables, options: ConfigOptions::default(), planners: vec![Rc::new(Paths)] }
+    }
+}
+
+impl ContextProvider for Catalogue {
+    fn get_table_source(&self, name: TableReference) -> Result<Rc<dyn TableSource>> {
+        self.tables
+            .get(name.table())
+            .cloned()
+            .ok_or_else(|| SqlError::Plan(format!("table '{name}' not found")))
+    }
+
+    fn get_expr_planners(&self) -> &[Rc<dyn ExprPlanner>] {
+        &self.planners
+    }
+
+    fn get_function_meta(&self, _name: &str) -> Option<Rc<ScalarUDF>> {
+        None
+    }
+
+    fn get_higher_order_meta(&self, _name: &str) -> Option<Rc<HigherOrderUDF>> {
+        None
+    }
+
+    fn get_aggregate_meta(&self, _name: &str) -> Option<Rc<AggregateUDF>> {
+        None
+    }
+
+    fn get_window_meta(&self, _name: &str) -> Option<Rc<WindowUDF>> {
+        None
+    }
+
+    fn get_variable_type(&self, _variable_names: &[String]) -> Option<DataType> {
+        None
+    }
+
+    fn options(&self) -> &ConfigOptions {
+        &self.options
+    }
+
+    fn udf_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn higher_order_function_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn udaf_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn udwf_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+fn statement(sql: &str) -> Statement {
+    Parser::parse_sql(&Dialect, sql).unwrap_or_else(|e| panic!("{sql}: {e}")).remove(0)
+}
+
+/// What a refused statement got: the kind of the root of its error and its text. The error itself holds what is
+/// shared within a thread and does not leave the thread that planned.
+#[derive(Debug)]
+struct Refusal {
+    kind: Kind,
+    text: String,
+}
+
+#[derive(Debug, PartialEq)]
+enum Kind {
+    Depth,
+    Plan,
+    NotImplemented,
+    Other,
+}
+
+impl Refusal {
+    fn of(error: &SqlError) -> Self {
+        let kind = match error.find_root() {
+            SqlError::SQL(inner, _) if **inner == ParserError::RecursionLimitExceeded => {
+                Kind::Depth
+            }
+            SqlError::Plan(_) => Kind::Plan,
+            SqlError::NotImplemented(_) => Kind::NotImplemented,
+            _ => Kind::Other,
+        };
+        Self { kind, text: error.to_string() }
+    }
+}
+
+/// The text of the plan of a statement, or its refusal, planned where the node plans: on the stack of the
+/// analysis.
+fn planned(sql: impl Into<String>) -> std::result::Result<String, Refusal> {
+    let sql = sql.into();
+    let work = std::thread::Builder::new().stack_size(STACK_BYTES).spawn(move || {
+        let catalogue = Catalogue::new();
+        SqlToRel::new(&catalogue)
+            .sql_statement_to_plan(statement(&sql))
+            .map(|plan| plan.display_indent().to_string())
+            .map_err(|error| Refusal::of(&error))
+    });
+    work.expect("a thread").join().expect("planning overflows no stack")
+}
+
+#[test]
+fn a_select_becomes_a_plan_over_the_tables_of_the_catalogue() -> std::result::Result<(), Refusal> {
+    assert_eq!(
+        planned("SELECT id, total FROM orders WHERE total > 10 ORDER BY id LIMIT 5")?,
+        "Limit: skip=0, fetch=5\n  Sort: orders.id ASC NULLS LAST\n    Projection: orders.id, orders.total\n      Filter: orders.total > Int64(10)\n        TableScan: orders"
+    );
+    assert_eq!(
+        planned("SELECT o.city FROM orders AS o JOIN orders AS p ON o.id = p.id")?,
+        "Projection: o.city\n  Inner Join:  Filter: o.id = p.id\n    SubqueryAlias: o\n      TableScan: orders\n    SubqueryAlias: p\n      TableScan: orders"
+    );
+    let unknown = planned("SELECT id FROM nothing").expect_err("no such table");
+    assert!(unknown.text.contains("nothing"), "{unknown:?}");
+    Ok(())
+}
+
+#[test]
+fn a_name_is_the_name_as_it_is_written_with_quotes_or_without_them()
+-> std::result::Result<(), Refusal> {
+    // `Orders` and `orders` are two tables, and `Id` and `id` two columns of the first (FR-018).
+    let both = "Projection: Orders.Id, Orders.id\n  TableScan: Orders";
+    assert_eq!(planned("SELECT Id, id FROM Orders")?, both);
+    assert_eq!(planned(r#"SELECT "Id", "id" FROM "Orders""#)?, both);
+    assert_eq!(
+        planned("select Id, id from Orders")?,
+        both,
+        "the words of the language have no case"
+    );
+    assert_eq!(
+        planned("SELECT id AS Total FROM orders")?,
+        "Projection: orders.id AS Total\n  TableScan: orders"
+    );
+    assert!(planned("SELECT ID FROM Orders").is_err(), "no column is written ID");
+    assert!(planned("SELECT id FROM ORDERS").is_err(), "no table is written ORDERS");
+    assert!(planned("SELECT Total FROM orders").is_err(), "the column is written total");
+    assert_eq!(
+        planned("SELECT t.Id FROM Orders AS t WHERE t.id = 'a'")?,
+        "Projection: t.Id\n  Filter: t.id = Utf8(\"a\")\n    SubqueryAlias: t\n      TableScan: Orders"
+    );
+    assert!(planned("SELECT T.Id FROM Orders AS t").is_err(), "the alias is written t");
+    Ok(())
+}
+
+#[test]
+fn a_field_of_a_subdocument_is_reached_with_a_point_or_with_brackets()
+-> std::result::Result<(), Refusal> {
+    let by_point = planned("SELECT address.city FROM orders")?;
+    assert!(by_point.contains("field city of orders.address"), "{by_point}");
+    let qualified = planned("SELECT orders.address.zip FROM orders")?;
+    assert!(qualified.contains("field zip of orders.address"), "{qualified}");
+    let by_brackets = planned("SELECT address['city'] FROM orders")?;
+    assert!(by_brackets.contains("field city of orders.address"), "{by_brackets}");
+    // A name with a point in it is one name when it is quoted.
+    assert!(planned(r#"SELECT "address.city" FROM orders"#).is_err(), "no column has that name");
+    Ok(())
+}
+
+#[test]
+fn each_statement_in_scope_has_its_kind_and_its_plan() -> std::result::Result<(), Refusal> {
+    let kinds = [
+        ("SELECT 1", StatementKind::Query),
+        ("WITH t AS (SELECT 1) SELECT * FROM t", StatementKind::Query),
+        ("EXPLAIN SELECT 1", StatementKind::Explain),
+        ("EXPLAIN ANALYZE SELECT 1", StatementKind::Explain),
+        ("SHOW ALL", StatementKind::Show),
+        ("SHOW TABLES", StatementKind::Show),
+        ("SHOW COLUMNS FROM orders", StatementKind::Show),
+        ("SHOW FUNCTIONS", StatementKind::Show),
+        ("SET extra_float_digits = 3", StatementKind::Set),
+        ("SET TIME ZONE 'UTC'", StatementKind::Set),
+        ("BEGIN", StatementKind::Transaction),
+        ("START TRANSACTION READ ONLY", StatementKind::Transaction),
+        ("COMMIT", StatementKind::Transaction),
+        ("ROLLBACK", StatementKind::Transaction),
+        ("DISCARD ALL", StatementKind::Cleanup),
+        ("DEALLOCATE ALL", StatementKind::Cleanup),
+        ("RESET ALL", StatementKind::Cleanup),
+    ];
+    for (sql, kind) in kinds {
+        assert_eq!(kind_of(&statement(sql)), kind, "{sql}");
+    }
+    assert_eq!(
+        planned("EXPLAIN SELECT id FROM orders")?,
+        "Explain\n  Projection: orders.id\n    TableScan: orders"
+    );
+    assert_eq!(
+        planned("EXPLAIN ANALYZE SELECT id FROM orders")?,
+        "Analyze\n  Projection: orders.id\n    TableScan: orders"
+    );
+    assert_eq!(
+        planned("SET extra_float_digits = 3")?,
+        r#"SetVariable: set "extra_float_digits" to "3""#
+    );
+    assert_eq!(
+        planned("SET TIME ZONE 'UTC'")?,
+        r#"SetVariable: set "teseladb.execution.time_zone" to "UTC""#
+    );
+    // What a statement of a transaction or of cleaning does is the connection's: it has no plan.
+    for sql in ["BEGIN", "COMMIT", "ROLLBACK", "DISCARD ALL", "DEALLOCATE ALL", "RESET ALL"] {
+        let refused = planned(sql).expect_err("no plan");
+        assert_eq!(refused.kind, Kind::Plan, "{sql}: {refused:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn what_is_out_of_scope_is_refused_by_its_name() {
+    let recursive = planned(
+        "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r) SELECT * FROM r",
+    )
+    .expect_err("no recursive CTE");
+    assert_eq!(recursive.kind, Kind::NotImplemented, "{recursive:?}");
+    assert!(recursive.text.to_lowercase().contains("recursive"), "{recursive:?}");
+    let function =
+        planned("SELECT no_such_function(id) FROM orders").expect_err("no such function");
+    assert!(function.text.contains("no_such_function"), "{function:?}");
+}
+
+#[test]
+fn a_plan_taller_than_the_tree_of_a_statement_may_be_is_an_error_of_depth()
+-> std::result::Result<(), Refusal> {
+    let joins = |tables: usize| {
+        let more: String =
+            (1..tables).map(|n| format!(" JOIN orders AS t{n} ON t0.id = t{n}.id")).collect();
+        format!("SELECT t0.id FROM orders AS t0{more}")
+    };
+    let chained = |tables: usize| {
+        let more: String =
+            (1..tables).map(|n| format!(", c{n} AS (SELECT * FROM c{})", n - 1)).collect();
+        format!("WITH c0 AS (SELECT * FROM orders){more} SELECT id FROM c{}", tables - 1)
+    };
+    // The text of neither nests anything, so the analyser reads both: the plan is what grows.
+    for (what, sql) in [("joins", joins(4 * MAX_HEIGHT)), ("chained CTEs", chained(4 * MAX_HEIGHT))]
+    {
+        assert!(Parser::parse_sql(&Dialect, &sql).is_ok(), "{what}");
+        let refused = planned(sql).expect_err(what);
+        assert_eq!(refused.kind, Kind::Depth, "{what}: {refused:?}");
+    }
+    // A plan well under the limit is planned and shown on the stack of the analysis.
+    assert_eq!(planned(joins(200))?.lines().count(), 1 + 199 + 2 * 200);
+    assert_eq!(
+        planned(chained(100))?.lines().filter(|line| line.contains("SubqueryAlias")).count(),
+        100
+    );
+    // A long filter is a short tree, and so is its plan.
+    let filter = format!("SELECT id FROM orders WHERE id = 0{}", " OR id = 1".repeat(100_000));
+    assert!(
+        planned(filter)?.starts_with("Projection: orders.id\n  Filter: orders.id = Int64(0) OR")
+    );
+    Ok(())
+}

@@ -12,3 +12,5 @@ pub mod expr;
 pub mod expr_common;
 pub mod function_args;
 pub mod physical_common;
+/// From the syntax tree of a statement to its logical plan.
+pub mod sql;

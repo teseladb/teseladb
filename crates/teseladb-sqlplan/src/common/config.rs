@@ -247,8 +247,9 @@ config_namespace! {
         /// When set to true, SQL parser will parse float as decimal type
         pub parse_float_as_decimal: bool, default = false
 
-        /// When set to true, SQL parser will normalize ident (convert ident to lowercase when not quoted)
-        pub enable_ident_normalization: bool, default = true
+        /// When set to true, SQL parser will normalize ident (convert ident to lowercase when not quoted).
+        /// The node keeps the case of every name (025 FR-018), so it is false.
+        pub enable_ident_normalization: bool, default = false
 
         /// When set to true, SQL parser will normalize options value (convert value to lowercase).
         /// Note that this option is ignored and will be removed in the future. All case-insensitive values
