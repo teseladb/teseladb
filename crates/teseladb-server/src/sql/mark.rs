@@ -25,10 +25,8 @@ pub(crate) fn count_closed_mark() {
 /// clock `now`; else `now`.
 #[must_use]
 pub fn closed_statement_mark(now: Hlc, committed: Hlc, views: Option<(Hlc, Hlc)>) -> Hlc {
-    match views {
-        Some((floor, closed)) if closed >= floor.max(committed) => closed.min(now),
-        _ => now,
-    }
+    // The choice is the simulator's too (`teseladb_sqlexec::statement_mark`).
+    teseladb_sqlexec::statement_mark::closed_statement_mark(now, committed, views)
 }
 
 #[cfg(test)]

@@ -317,7 +317,15 @@ fn partial_top(
         },
         _ => None,
     };
-    let limit = usize::try_from(top.limit).ok().filter(|&limit| limit > 0);
+    let limit = usize::try_from(top.limit).ok().filter(|&limit| limit > 0).map(|limit| {
+        // Faulty variant (lane R7): the partial half keeps one candidate group fewer than the limit; the simulator's
+        // `sql-exchange` workload catches the group the final half then misses.
+        if cfg!(teseladb_bug = "sql_partial_topk_drops_candidate") && limit > 1 {
+            limit - 1
+        } else {
+            limit
+        }
+    });
     let bounded = match (parts.group_by.as_slice(), value, limit) {
         ([(key, _)], Some(value), Some(limit))
             if parts.filters.iter().all(Option::is_none)

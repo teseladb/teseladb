@@ -2,7 +2,7 @@
 
 use teseladb_hlc::Hlc;
 use teseladb_range::closed_ts::{
-    CLOSED_LAG_MS, STREAM_CLOSE_LAG_MS, closing, follower_mark, view_closed,
+    CLOSED_LAG_MS, STREAM_CLOSE_LAG_MS, closing, follower_mark, view_closed, view_serves_at,
 };
 
 fn h(physical: u64) -> Hlc {
@@ -56,4 +56,11 @@ fn a_view_closes_at_the_clock_only_when_every_entry_of_its_log_is_applied() {
         applied,
         "never below what it applied"
     );
+}
+
+#[test]
+fn a_view_serves_a_fixed_mark_at_or_below_its_closed_mark_and_no_later_one() {
+    assert!(view_serves_at(h(40), h(50)));
+    assert!(view_serves_at(h(50), h(50)));
+    assert!(!view_serves_at(h(51), h(50)));
 }
