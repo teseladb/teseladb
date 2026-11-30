@@ -186,6 +186,68 @@ fn bytes_that_are_not_a_specification_are_refused_without_a_fault() {
 }
 
 #[test]
+fn a_fragment_frame_without_a_destination_is_refused_instead_of_faulting_the_node() {
+    // Before, the fragment opened and its first batch indexed the empty list of destinations: a panic on the node.
+    let mut host = Host::new(1_000, 100);
+    for kind in [OutKind::Gather, OutKind::Hash, OutKind::Broadcast] {
+        let mut lost = frame(&spec(kind, 2), 0);
+        lost.outputs.clear();
+        let error = FragmentRun::open(COORDINATOR, lost, &mut host).expect_err("refused");
+        assert_eq!(code_of(&error), Some(teseladb_sqlexec::error::INTERNAL_ERROR), "{error}");
+    }
+}
+
+#[test]
+fn a_fragment_frame_of_an_attempt_the_coordinator_never_runs_is_refused() {
+    let mut host = Host::new(1_000, 100);
+    for attempt in [0, teseladb_server::sql_fragments::MAX_ATTEMPTS + 1, u8::MAX] {
+        let mut wrong = frame(&spec(OutKind::Gather, 1), 0);
+        wrong.attempt = attempt;
+        FragmentRun::open(COORDINATOR, wrong, &mut host).expect_err("refused");
+    }
+}
+
+#[test]
+fn a_retry_whose_pieces_leave_the_span_of_its_specification_is_refused() {
+    let mut host = Host::new(1_000, 100);
+    let mut narrow = spec(OutKind::Gather, 1);
+    narrow.scan.start = key(100);
+    narrow.scan.end = key(200);
+    let inside = teseladb_io::peer::KeySpan { start: key(100), end: key(150) };
+    let mut retry = frame(&narrow, 0);
+    retry.attempt = 2;
+    retry.pieces = vec![inside.clone()];
+    FragmentRun::open(COORDINATOR, retry, &mut host).expect("a piece inside its span");
+    for outside in [
+        teseladb_io::peer::KeySpan { start: key(50), end: key(150) },
+        teseladb_io::peer::KeySpan { start: key(150), end: key(250) },
+        teseladb_io::peer::KeySpan { start: key(150), end: Vec::new() },
+        teseladb_io::peer::KeySpan { start: key(180), end: key(120) },
+        // Keys of another collection, which the user was not authorized on.
+        teseladb_io::peer::KeySpan { start: vec![0xff; 9], end: vec![0xff; 10] },
+    ] {
+        let mut retry = frame(&narrow, 0);
+        retry.attempt = 2;
+        retry.pieces = vec![inside.clone(), outside.clone()];
+        let error = FragmentRun::open(COORDINATOR, retry, &mut host).expect_err("refused");
+        assert_eq!(code_of(&error), Some(teseladb_sqlexec::error::INTERNAL_ERROR), "{outside:?}");
+    }
+}
+
+#[test]
+fn a_span_lies_within_another_when_both_its_ends_do_and_an_empty_end_is_the_end_of_the_keys() {
+    use teseladb_server::sql_fragments::span_within;
+    assert!(span_within(b"b", b"c", b"a", b"d"));
+    assert!(span_within(b"a", b"d", b"a", b"d"));
+    assert!(span_within(b"b", b"", b"a", b""));
+    assert!(span_within(b"b", b"z", b"a", b""));
+    assert!(!span_within(b"b", b"", b"a", b"d"));
+    assert!(!span_within(b"0", b"c", b"a", b"d"));
+    assert!(!span_within(b"b", b"e", b"a", b"d"));
+    assert!(!span_within(b"c", b"b", b"a", b"d"));
+}
+
+#[test]
 fn a_fragment_ends_when_the_deadline_of_its_statement_passes() {
     let mut host = Host::new(10_000, 100);
     let mut fragment = open(&mut host, OutKind::Gather, 1);
