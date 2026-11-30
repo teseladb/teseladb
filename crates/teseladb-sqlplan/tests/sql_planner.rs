@@ -1,8 +1,8 @@
 //! From the syntax tree to the logical plan (025 FR-009, FR-018, FR-022): the tables of a catalogue, names that
 //! keep their case, the paths into a document, the statements in scope and the height a plan may have.
 
-use std::collections::HashMap;
 use std::rc::Rc;
+use teseladb_sqlplan::common::HashMap;
 
 use teseladb_columns::datatypes::{DataType, Field, Fields, Schema};
 use teseladb_sqlparse::ast::Statement;
@@ -16,7 +16,7 @@ use teseladb_sqlplan::expr::planner::{
     ContextProvider, ExprPlanner, PlannerResult, RawFieldAccessExpr,
 };
 use teseladb_sqlplan::expr::{
-    AggregateUDF, Expr, GetFieldAccess, HigherOrderUDF, ScalarUDF, TableSource, WindowUDF, lit,
+    AggregateUDF, Expr, GetFieldAccess, ScalarUDF, TableSource, WindowUDF, lit,
 };
 use teseladb_sqlplan::sql::planner::SqlToRel;
 use teseladb_sqlplan::sql::scope::{StatementKind, kind_of};
@@ -73,8 +73,10 @@ impl Catalogue {
             Field::new("Id", DataType::Int32, false),
             Field::new("id", DataType::Utf8, true),
         ]);
-        let tables =
-            HashMap::from([("orders", table_source(&orders)), ("Orders", table_source(&capital))]);
+        let tables = <HashMap<_, _>>::from_iter([
+            ("orders", table_source(&orders)),
+            ("Orders", table_source(&capital)),
+        ]);
         Self { tables, options: ConfigOptions::default(), planners: vec![Rc::new(Paths)] }
     }
 }
@@ -95,10 +97,6 @@ impl ContextProvider for Catalogue {
         None
     }
 
-    fn get_higher_order_meta(&self, _name: &str) -> Option<Rc<HigherOrderUDF>> {
-        None
-    }
-
     fn get_aggregate_meta(&self, _name: &str) -> Option<Rc<AggregateUDF>> {
         None
     }
@@ -116,10 +114,6 @@ impl ContextProvider for Catalogue {
     }
 
     fn udf_names(&self) -> Vec<String> {
-        Vec::new()
-    }
-
-    fn higher_order_function_names(&self) -> Vec<String> {
         Vec::new()
     }
 
@@ -297,6 +291,21 @@ fn what_is_out_of_scope_is_refused_by_its_name() {
     assert!(function.text.contains("no_such_function"), "{function:?}");
 }
 
+/// FR-022: `SELECT … INTO` creates a table, so it is refused as a statement that writes, with the error class of
+/// every refused statement (the server answers it with CommandNotSupported, 115, and SQLSTATE 0A000).
+#[test]
+fn a_select_into_is_refused_as_a_statement_that_writes() {
+    for sql in [
+        "SELECT id INTO copy FROM orders",
+        "SELECT * INTO TEMPORARY copy FROM orders WHERE id > 1",
+        "SELECT id INTO copy FROM orders ORDER BY id LIMIT 1",
+    ] {
+        let refusal = planned(sql).expect_err("SELECT INTO writes");
+        assert_eq!(refusal.kind, Kind::NotImplemented, "{sql}: {refusal:?}");
+        assert!(refusal.text.contains("SELECT INTO writes a table"), "{sql}: {refusal:?}");
+    }
+}
+
 #[test]
 fn a_plan_taller_than_the_tree_of_a_statement_may_be_is_an_error_of_depth()
 -> std::result::Result<(), Refusal> {
@@ -329,4 +338,68 @@ fn a_plan_taller_than_the_tree_of_a_statement_may_be_is_an_error_of_depth()
         planned(filter)?.starts_with("Projection: orders.id\n  Filter: orders.id = Int64(0) OR")
     );
     Ok(())
+}
+
+/// SHOW and SET: each form the planner takes becomes its plan, each other form is refused by its name.
+#[test]
+fn show_and_set_become_their_plans_or_are_refused_by_their_form() {
+    let plans = [
+        ("SHOW TABLES", "ShowTables"),
+        ("SHOW COLUMNS FROM orders", "ShowColumns"),
+        ("SHOW FULL COLUMNS FROM orders", "ShowColumns"),
+        ("SHOW EXTENDED COLUMNS FROM orders", "ShowColumns"),
+        ("SHOW FUNCTIONS", "ShowFunctions"),
+        ("SHOW FUNCTIONS LIKE 'ab%'", "ShowFunctions"),
+        ("SHOW ALL", "ShowVariables"),
+        ("SHOW timezone", "ShowVariables"),
+        ("SHOW teseladb.execution.time_zone VERBOSE", "ShowVariables"),
+        ("SET timezone = 'UTC'", "teseladb.execution.time_zone"),
+        ("SET time.zone TO '+01:00'", "teseladb.execution.time_zone"),
+        ("SET TIME ZONE 'Europe/Madrid'", "teseladb.execution.time_zone"),
+        // A value written as a name is taken as the original takes it, in lower case.
+        ("SET TIME ZONE LOCAL_NAME", "local_name"),
+        ("SET x = 1", "set \"x\" to \"1\""),
+        ("SET x = -1", "-1"),
+        ("SET x = +1", "+1"),
+        ("SET x = on", "on"),
+        ("SET x = 'a b'", "a b"),
+    ];
+    let mut wrong = Vec::new();
+    for (sql, part) in plans {
+        let plan = planned(sql).unwrap_or_else(|e| format!("{e:?}"));
+        if !plan.contains(part) {
+            wrong.push(format!("{sql} => {plan}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let refused = [
+        ("SHOW EXTENDED TABLES", Kind::NotImplemented),
+        ("SHOW FULL TABLES", Kind::NotImplemented),
+        ("SHOW TERSE TABLES", Kind::NotImplemented),
+        ("SHOW TABLES IN shop", Kind::NotImplemented),
+        ("SHOW TABLES LIKE 'o%'", Kind::NotImplemented),
+        ("SHOW COLUMNS FROM orders LIKE 'i%'", Kind::NotImplemented),
+        ("SHOW COLUMNS FROM orders WHERE x = 1", Kind::NotImplemented),
+        ("SHOW COLUMNS FROM nowhere", Kind::Plan),
+        ("SHOW FUNCTIONS WHERE x = 1", Kind::Plan),
+        ("SET x = 1, 2", Kind::Plan),
+        ("SET x = (1)", Kind::Plan),
+        ("SET x = NOT 1", Kind::Plan),
+        ("SET LOCAL x = 1", Kind::NotImplemented),
+        ("SET LOCAL TIME ZONE 'UTC'", Kind::NotImplemented),
+        ("SET TIME ZONE 1 + 1", Kind::Plan),
+        ("SET (a, b) = (1, 2)", Kind::NotImplemented),
+    ];
+    let mut wrong = Vec::new();
+    for (sql, kind) in refused {
+        if let Err(error) = Parser::parse_sql(&Dialect, sql) {
+            wrong.push(format!("{sql} => not read: {error}"));
+            continue;
+        }
+        match planned(sql) {
+            Err(refusal) if refusal.kind == kind => {}
+            other => wrong.push(format!("{sql} => {other:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

@@ -26,10 +26,11 @@
 //! assert_eq!(total, shared.heap_size(&mut DFHeapSizeCtx::default()));
 //! ```
 
+use crate::common::HashMap;
 use crate::common::HashSet;
 use crate::common::stats::Precision;
 use crate::common::{ColumnStatistics, ScalarValue, Statistics, TableReference};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::rc::Rc;
 use teseladb_columns::array::{
@@ -612,10 +613,10 @@ mod tests {
 
     #[test]
     fn test_hashmap() {
-        let m: HashMap<i32, i32> = HashMap::new();
+        let m: HashMap<i32, i32> = <HashMap<_, _>>::default();
         assert_eq!(size(&m), 0);
 
-        let mut m: HashMap<String, String> = HashMap::new();
+        let mut m: HashMap<String, String> = <HashMap<_, _>>::default();
         m.insert("key".into(), "value".into());
 
         assert!(size(&m) > 0);

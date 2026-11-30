@@ -3,8 +3,8 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! [`SqlToRel`]: SQL Query Planner (produces [`LogicalPlan`] from SQL AST)
+use crate::common::HashMap;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::str::FromStr;
 use std::vec;
@@ -35,8 +35,6 @@ pub struct ParserOptions {
     pub enable_ident_normalization: bool,
     /// Whether to support varchar with length.
     pub support_varchar_with_length: bool,
-    /// Whether to normalize options value.
-    pub enable_options_value_normalization: bool,
     /// Whether to collect spans
     pub collect_spans: bool,
     /// Whether string types (VARCHAR, CHAR, Text, and String) are mapped to `Utf8View` during SQL planning.
@@ -62,7 +60,6 @@ impl ParserOptions {
             enable_ident_normalization: false,
             support_varchar_with_length: true,
             map_string_types_to_utf8view: true,
-            enable_options_value_normalization: false,
             collect_spans: false,
             default_null_ordering: NullOrdering::NullsMax,
         }
@@ -108,12 +105,6 @@ impl ParserOptions {
         self
     }
 
-    /// Sets the `enable_options_value_normalization` option.
-    pub fn with_enable_options_value_normalization(mut self, value: bool) -> Self {
-        self.enable_options_value_normalization = value;
-        self
-    }
-
     /// Sets the `collect_spans` option.
     pub fn with_collect_spans(mut self, value: bool) -> Self {
         self.collect_spans = value;
@@ -140,7 +131,6 @@ impl From<&SqlParserOptions> for ParserOptions {
             enable_ident_normalization: options.enable_ident_normalization,
             support_varchar_with_length: options.support_varchar_with_length,
             map_string_types_to_utf8view: options.map_string_types_to_utf8view,
-            enable_options_value_normalization: options.enable_options_value_normalization,
             collect_spans: options.collect_spans,
             default_null_ordering: options.default_null_ordering.as_str().into(),
         }
@@ -255,8 +245,6 @@ pub struct PlannerContext {
     /// (UNION/INTERSECT/EXCEPT), holds the schema of the left-most query.
     /// Used to alias duplicate expressions to match the left side's field names.
     set_expr_left_schema: Option<DFSchemaRef>,
-    /// The parameters of all lambdas seen so far
-    lambda_parameters: HashMap<String, FieldRef>,
 }
 
 impl Default for PlannerContext {
@@ -270,12 +258,11 @@ impl PlannerContext {
     pub fn new() -> Self {
         Self {
             prepare_param_data_types: Rc::new(vec![]),
-            ctes: HashMap::new(),
+            ctes: <HashMap<_, _>>::default(),
             outer_queries_schemas_stack: vec![],
             outer_from_schema: None,
             create_table_schema: None,
             set_expr_left_schema: None,
-            lambda_parameters: HashMap::new(),
         }
     }
 
@@ -382,21 +369,6 @@ impl PlannerContext {
     /// specified name
     pub fn get_cte(&self, cte_name: &str) -> Option<&LogicalPlan> {
         self.ctes.get(cte_name).map(|cte| cte.as_ref())
-    }
-
-    /// The parameters of the lambdas the expression in course is inside of, by name.
-    pub fn lambda_parameters(&self) -> &HashMap<String, FieldRef> {
-        &self.lambda_parameters
-    }
-
-    /// The context with these parameters of a lambda in scope.
-    pub fn with_lambda_parameters(
-        mut self,
-        parameters: impl IntoIterator<Item = FieldRef>,
-    ) -> Self {
-        self.lambda_parameters.extend(parameters.into_iter().map(|f| (f.name().clone(), f)));
-
-        self
     }
 
     /// Sets the left-most set expression schema, returning the previous value

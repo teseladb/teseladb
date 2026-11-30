@@ -3,9 +3,9 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::logical_plan;
-use std::collections::HashMap;
 use teseladb_columns::datatypes::{DataType, Field, FieldRef, Metadata};
 use teseladb_sqlplan::assert_contains;
+use teseladb_sqlplan::common::HashMap;
 use teseladb_sqlplan::common::{ParamValues, ScalarValue, metadata::ScalarAndMetadata};
 use teseladb_sqltest::assert_snapshot;
 
@@ -83,7 +83,7 @@ fn test_non_prepare_statement_should_infer_types() {
     let sql = "SELECT 1 + $1";
     let plan = logical_plan(sql).unwrap();
     let actual_types = plan.get_parameter_types().unwrap();
-    let expected_types = HashMap::from([
+    let expected_types = <HashMap<_, _>>::from_iter([
         // constant 1 is inferred to be int64
         ("$1".to_string(), Some(DataType::Int64)),
     ]);
@@ -492,7 +492,7 @@ fn test_prepare_statement_unknown_list_param() {
 fn test_prepare_statement_unknown_hash_param() {
     let sql = "SELECT id from person where id = $bar";
     let plan = logical_plan(sql).unwrap();
-    let param_values = ParamValues::Map(HashMap::new());
+    let param_values = ParamValues::Map(<HashMap<_, _>>::default());
     let err = plan.replace_params_with_values(&param_values).unwrap_err();
     assert_contains!(
         err.to_string(),

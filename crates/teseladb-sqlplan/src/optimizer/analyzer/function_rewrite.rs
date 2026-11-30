@@ -12,7 +12,7 @@ use crate::common::{DFSchema, Result};
 use crate::expr::LogicalPlan;
 use crate::expr::expr_rewriter::FunctionRewrite;
 use crate::expr::utils::merge_schema;
-use crate::optimizer::utils::{NamePreserver, merge_into_schema};
+use crate::optimizer::utils::NamePreserver;
 use std::rc::Rc;
 
 /// Analyzer rule that invokes [`FunctionRewrite`]s on expressions
@@ -42,13 +42,6 @@ impl ApplyFunctionRewrites {
             let source_schema =
                 DFSchema::try_from_qualified_schema(ts.table_name.clone(), &ts.source.schema())?;
             schema.merge(&source_schema);
-        }
-
-        // MERGE expressions reference the target table, which is not one of
-        // `plan.inputs()`. Use the operation's visible qualifier when adding
-        // its target schema.
-        if let Some(merge_schema) = merge_into_schema(&plan)? {
-            schema = merge_schema;
         }
 
         let name_preserver = NamePreserver::new(&plan);

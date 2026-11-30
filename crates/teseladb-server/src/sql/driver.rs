@@ -1,0 +1,261 @@
+//! How a shard drives a statement (025 FR-028, FR-029, `contracts/operator-api.md`).
+//!
+//! The statement's analysis and planning run in an engine thread of the SQL's scheduling group
+//! ([`in_sql_group`]), which gives the core back between two rules of the analyzer or the optimizer
+//! ([`yield_point`]). Its operators are driven from a coroutine of the engine (`make_coroutine`) in the same group
+//! ([`drive`]): one operator step at a time with the budget of `sqlStepBudgetMicros`, a `maybe_yield` between two
+//! steps, and the statement's kill and deadline looked at before each step. Each step is timed; one longer than its
+//! budget counts in `teseladb_sql_steps_over_budget_total`.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use teseladb::engine::core::coroutine::make_coroutine;
+use teseladb::engine::core::future::{ExceptionPtr, Future, make_exception_future};
+use teseladb::engine::core::scheduling::current_scheduling_group;
+use teseladb::engine::core::thread::{Thread, ThreadAttributes};
+use teseladb::engine::coroutine::maybe_yield::maybe_yield;
+use teseladb_columns::account::MemoryAccount;
+use teseladb_columns::time::DateTime;
+use teseladb_io::engine::stacks;
+use teseladb_sqlexec::budget::Budget;
+use teseladb_sqlexec::driver::{Advance, MemorySpillStore, Node, Stepper};
+use teseladb_sqlexec::error::{interrupted, max_time_expired};
+use teseladb_sqlexec::operator::{Batch, REACTOR_BATCH_ROWS, StatementEnv};
+use teseladb_sqlplan::common::config::ConfigOptions;
+use teseladb_sqlplan::common::{Result, SqlError};
+use teseladb_sqlplan::expr::LogicalPlan;
+use teseladb_sqlplan::optimizer::{Analyzer, Optimizer, OptimizerContext};
+use teseladb_wire::commands::server_params::SqlParams;
+
+use super::{group, metrics};
+
+/// The units of work a step may spend for each microsecond of `sqlStepBudgetMicros`. The phase-2 measure calibrates
+/// it so that a step with its whole budget lasts its microseconds on the measuring machine (`contracts/
+/// operator-api.md`); a row costs one unit and 64 bytes another.
+pub const UNITS_PER_MICRO: u64 = 16;
+
+/// What ends a statement between two of its steps: a kill (`killOp`, `killCursors`, a closed connection) and its
+/// deadline (`maxTimeMS`).
+#[derive(Debug, Clone)]
+pub struct Control {
+    deadline: Option<Instant>,
+    killed: Arc<AtomicBool>,
+}
+
+impl Control {
+    /// A statement that ends at `deadline`, if it has one, and that nothing killed yet.
+    #[must_use]
+    pub fn new(deadline: Option<Instant>) -> Self {
+        Self { deadline, killed: Arc::default() }
+    }
+
+    /// What kills the statement from any thread: set it and the statement ends before its next step.
+    #[must_use]
+    pub fn killer(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.killed)
+    }
+
+    /// The deadline, if the statement has one.
+    #[must_use]
+    pub fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    /// Whether the statement may take another step.
+    ///
+    /// # Errors
+    ///
+    /// `Interrupted` (11601) once killed, `MaxTimeMSExpired` (50) once past its deadline.
+    pub fn check(&self) -> Result<()> {
+        if self.killed.load(Ordering::Acquire) {
+            return Err(interrupted("operation was interrupted"));
+        }
+        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(max_time_expired("operation exceeded time limit"));
+        }
+        Ok(())
+    }
+}
+
+/// How long a step may work before it gives the core back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepOptions {
+    /// `sqlStepBudgetMicros`.
+    pub budget: Duration,
+}
+
+impl StepOptions {
+    /// The options the node's parameters give.
+    #[must_use]
+    pub fn of(params: &SqlParams) -> Self {
+        Self {
+            budget: Duration::from_micros(u64::try_from(params.step_budget_micros).unwrap_or(1)),
+        }
+    }
+
+    /// The units of work of one step.
+    #[must_use]
+    pub fn units(&self) -> u64 {
+        u64::try_from(self.budget.as_micros())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(UNITS_PER_MICRO)
+            .max(1)
+    }
+}
+
+/// The environment of a statement on a reactor: its instant, its seed, its memory account, and the batch and operator
+/// limits of the node's parameters.
+#[must_use]
+pub fn statement_env(now_micros: i64, seed: u64, params: &SqlParams) -> StatementEnv {
+    let limit = usize::try_from(params.statement_memory_bytes).unwrap_or(usize::MAX);
+    let rows =
+        usize::try_from(params.batch_rows).ok().filter(|&r| r > 0).unwrap_or(REACTOR_BATCH_ROWS);
+    StatementEnv::new(now_micros, seed, MemoryAccount::new(usize::MAX))
+        .with_batch_rows(rows)
+        .with_operator_memory_limit(limit)
+}
+
+thread_local! {
+    /// Whether this shard gave the plan's rules the execution's physical expressions.
+    static PREPARED: Cell<bool> = const { Cell::new(false) };
+    /// The times the planning of this shard's statements could give the core back.
+    static YIELD_POINTS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Gives this shard's thread what the planning of a statement needs, once (`teseladb_sql::planning::prepare_thread`):
+/// the first statement of the shard does it, so a node without SQL never does.
+pub fn prepare_shard() {
+    if !PREPARED.replace(true) {
+        teseladb_sql::planning::prepare_thread();
+    }
+}
+
+/// A point between two parts of a statement's analysis or planning: the engine thread gives the core back if the
+/// engine asks for it.
+pub fn yield_point() {
+    YIELD_POINTS.set(YIELD_POINTS.get() + 1);
+    if Thread::running_in_thread() {
+        Thread::maybe_yield();
+    }
+}
+
+/// The yield points the planning on this shard passed.
+#[must_use]
+pub fn yield_points() -> u64 {
+    YIELD_POINTS.get()
+}
+
+/// Analyses and optimizes `plan` as of the statement's instant `now_micros`, with a [`yield_point`] after each rule.
+///
+/// # Errors
+///
+/// The error of the analyzer or of a rule.
+pub fn optimize(
+    plan: LogicalPlan,
+    options: &ConfigOptions,
+    now_micros: i64,
+) -> Result<LogicalPlan> {
+    let plan = Analyzer::new().execute_and_check(plan, options, |_, _| yield_point())?;
+    let mut context = OptimizerContext::new_with_config_options(Rc::new(options.clone()))
+        .with_skip_failing_rules(false)
+        .with_function_registry(teseladb_sql::catalog::function_registry());
+    if let Some(instant) = DateTime::from_timestamp_micros(now_micros) {
+        context = context.with_query_execution_start_time(instant);
+    }
+    Optimizer::new().optimize(plan, &context, |_, _| yield_point())
+}
+
+/// Runs `job` in an engine thread of the SQL's scheduling group of this shard, made with `shares` if no statement made
+/// it yet, and gives its result.
+pub fn in_sql_group<T: 'static>(shares: f32, job: impl FnOnce() -> T + 'static) -> Future<T> {
+    group::get_or_create(shares).then(move |g| in_thread_of(g, job))
+}
+
+/// Runs `job` in an engine thread of `g`, on a stack of its own with a guard below ([`stacks::deep`]): the analysis and
+/// the planning recurse over the statement's tree.
+fn in_thread_of<T: 'static>(
+    g: teseladb::engine::core::scheduling::SchedulingGroup,
+    job: impl FnOnce() -> T + 'static,
+) -> Future<T> {
+    let out: Rc<RefCell<Option<T>>> = Rc::default();
+    let filled = Rc::clone(&out);
+    let attr = ThreadAttributes { sched_group: Some(g), stack_size: stacks::ENGINE_STACK };
+    match Thread::with_attributes(attr, move || {
+        prepare_shard();
+        let value = stacks::deep(job);
+        *filled.borrow_mut() = Some(value);
+        Ok(())
+    }) {
+        Ok(mut th) => {
+            let joined = th.join();
+            make_coroutine(async move {
+                joined.await?;
+                drop(th);
+                out.borrow_mut().take().ok_or_else(|| {
+                    ExceptionPtr::new(std::io::Error::other(
+                        "the statement's thread gave no result",
+                    ))
+                })
+            })
+        }
+        Err(e) => make_exception_future(e),
+    }
+}
+
+/// Drives the tree under `root` to its end from a coroutine of the current scheduling group (the SQL's, when called
+/// from [`in_sql_group`]) and gives every batch of its root.
+pub fn drive(
+    root: Node,
+    env: Rc<StatementEnv>,
+    control: Control,
+    options: StepOptions,
+) -> Future<Result<Vec<Batch>>> {
+    debug_assert!(group::known().is_none_or(|g| g == current_scheduling_group()));
+    make_coroutine(async move {
+        let mut root = root;
+        let mut stepper = Stepper::new();
+        let mut store = MemorySpillStore::default();
+        let mut out = Vec::new();
+        loop {
+            if let Err(e) = control.check() {
+                return Ok::<_, ExceptionPtr>(Err(e));
+            }
+            let mut budget = Budget::new(options.units());
+            let operator = stepper.operator(&root);
+            let start = Instant::now();
+            let advanced = stepper
+                .advance(&mut root, &env, &mut budget, &mut |request| store.execute(request));
+            let took = start.elapsed();
+            metrics::step(operator, took, options.budget);
+            // The time of the step goes to its operator when `EXPLAIN ANALYZE` counts them.
+            stepper.charge(&root, u64::try_from(took.as_micros()).unwrap_or(u64::MAX));
+            match advanced {
+                Err(e) => return Ok(Err(e)),
+                Ok(Advance::Batch(batch)) => out.push(batch),
+                Ok(Advance::Done) => return Ok(Ok(out)),
+                Ok(Advance::Stepped(_)) => {}
+            }
+            maybe_yield().await;
+        }
+    })
+}
+
+/// [`drive`], waited for in the engine thread that calls it (that of [`in_sql_group`]).
+///
+/// # Errors
+///
+/// What the statement failed with, or an internal error when the engine failed the coroutine.
+pub fn drive_here(
+    root: Node,
+    env: Rc<StatementEnv>,
+    control: Control,
+    options: StepOptions,
+) -> Result<Vec<Batch>> {
+    drive(root, env, control, options).get().unwrap_or_else(|e| {
+        Err(SqlError::Internal(format!("the statement's coroutine failed: {e}")))
+    })
+}

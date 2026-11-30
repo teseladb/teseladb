@@ -11,10 +11,10 @@ use crate::expr::{Expr, Filter, Operator};
 use crate::optimizer::push_down_filter::replace_cols_by_name;
 use crate::optimizer::{OptimizerConfig, OptimizerRule};
 
+use crate::common::HashMap;
 use crate::common::tree_node::Transformed;
 use crate::expr::expr::{BinaryExpr, Cast, InList, Like, TryCast};
 use crate::optimizer::optimizer::ApplyOrder;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 /// Attempt to simplify outer joins when filters make their null-padded
@@ -168,7 +168,8 @@ fn try_simplify_join(join: &Join, predicate: &Expr) -> Option<LogicalPlan> {
 /// purposes). Therefore, function volatility and `MoveTowardsLeafNodes`
 /// placement can be ignored here.
 fn inline_through_projection(predicate: Expr, p: &Projection) -> Result<Expr> {
-    let mut map: HashMap<String, Expr> = HashMap::with_capacity(p.expr.len());
+    let mut map: HashMap<String, Expr> =
+        <HashMap<_, _>>::with_capacity_and_hasher(p.expr.len(), Default::default());
     for ((qualifier, field), expr) in p.schema.iter().zip(p.expr.iter()) {
         map.insert(qualified_name(qualifier, field.name()), unalias(expr).clone());
     }

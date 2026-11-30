@@ -4,8 +4,9 @@
 
 //! Expression utilities
 
+use crate::common::HashSet;
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use crate::expr::expr::{Alias, Sort, WildcardOptions, WindowFunctionParams};
@@ -283,10 +284,7 @@ pub fn expr_to_columns(expr: &Expr, accum: &mut HashSet<Column>) -> Result<()> {
             | Expr::ScalarSubquery(_)
             | Expr::Wildcard { .. }
             | Expr::Placeholder(_)
-            | Expr::OuterReferenceColumn { .. }
-            | Expr::HigherOrderFunction(_)
-            | Expr::Lambda(_)
-            | Expr::LambdaVariable(_) => {}
+            | Expr::OuterReferenceColumn { .. } => {}
         }
         Ok(TreeNodeRecursion::Continue)
     })
@@ -367,7 +365,7 @@ fn get_exprs_except_skipped(schema: &DFSchema, columns_to_skip: &HashSet<Column>
 /// This function returns the duplicate columns that should be excluded.
 fn exclude_using_columns(plan: &LogicalPlan) -> Result<HashSet<Column>> {
     let output_columns: HashSet<_> = plan.schema().columns().iter().cloned().collect();
-    let mut excluded = HashSet::new();
+    let mut excluded = <HashSet<_>>::default();
     for cols in plan.using_columns()? {
         // `using_columns()` returns join columns from both sides regardless of
         // the join type. For semi/anti joins, only one side's columns appear in
@@ -382,7 +380,7 @@ fn exclude_using_columns(plan: &LogicalPlan) -> Result<HashSet<Column>> {
 
         // Keep only one column per name from the columns set, adding any
         // duplicates to the excluded set.
-        let mut seen_names = HashSet::new();
+        let mut seen_names = <HashSet<_>>::default();
         for col in cols {
             if seen_names.contains(col.name.as_str()) {
                 excluded.insert(col); // exclude columns with already seen name
@@ -448,7 +446,7 @@ pub fn expand_qualified_wildcard(
             vec![]
         };
     // Add each excluded `Column` to columns_to_skip
-    let mut columns_to_skip = HashSet::new();
+    let mut columns_to_skip = <HashSet<_>>::default();
     columns_to_skip.extend(excluded_columns);
     Ok(get_exprs_except_skipped(&qualified_dfschema, &columns_to_skip))
 }
@@ -1915,7 +1913,7 @@ mod tests {
 
     #[test]
     fn test_collect_expr() -> Result<()> {
-        let mut accum: HashSet<Column> = HashSet::new();
+        let mut accum: HashSet<Column> = <HashSet<_>>::default();
         expr_to_columns(&Expr::Cast(Cast::new(Box::new(col("a")), DataType::Float64)), &mut accum)?;
         expr_to_columns(&Expr::Cast(Cast::new(Box::new(col("a")), DataType::Float64)), &mut accum)?;
         assert_eq!(1, accum.len());

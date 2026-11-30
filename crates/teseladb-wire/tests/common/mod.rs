@@ -279,6 +279,8 @@ pub struct Mem {
     pub suspended: Vec<u32>,
     /// Every node of the cluster has `--archive-url` (025 FR-060).
     pub archive_ready: bool,
+    /// A node of the cluster runs a version without the SQL frames (025 FR-056).
+    pub old_sql_node: bool,
     /// The tenants whose `archiveEnabled` switch is on (025 FR-079).
     pub archive_tenants: Vec<u32>,
     /// The access list of every tenant (007 FR-035).
@@ -832,6 +834,10 @@ impl Backend for Mem {
         self.catalog.archive_of(collection).cloned()
     }
 
+    fn sql_schema(&mut self, collection: u32) -> Option<teseladb_meta::catalog::SqlSchemaEntry> {
+        self.catalog.sql_schema(collection).cloned()
+    }
+
     fn archive_ready(&mut self) -> bool {
         self.archive_ready
     }
@@ -852,6 +858,10 @@ impl Backend for Mem {
             self.non_voting.push(host.to_owned());
         }
         Ok(())
+    }
+
+    fn sql_frames(&mut self) -> bool {
+        !self.old_sql_node
     }
 
     fn gate_everywhere(

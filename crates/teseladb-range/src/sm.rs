@@ -1406,7 +1406,9 @@ impl RangeState for RangeSm {
     fn released_drops(&self) -> Vec<teseladb_lsm::ReleasedDrop> {
         let mut out = Vec::new();
         for f in self.archive.frozen() {
-            for r in f.released.iter().filter(|r| r.mark <= self.gc_threshold) {
+            // Only once the leader cleared the window's index entries (contract `archive.md`).
+            for r in f.released.iter().filter(|r| r.indexes_cleared && r.mark <= self.gc_threshold)
+            {
                 // An open end is the range's own.
                 let end = if r.span.1.is_empty() { self.end.clone() } else { r.span.1.clone() };
                 out.push(teseladb_lsm::ReleasedDrop {
@@ -1487,10 +1489,20 @@ impl StateMachine for RangeSm {
                 let next = self.archive.freeze(&(start, end), &field, below);
                 self.apply_archive(next, ctx)?
             }
-            Command::Release { start, end, from, to, low, high, entry } => {
-                let part =
-                    crate::archive::Released { span: (from, to), low, high, entry, mark: ctx.ts };
+            Command::Release { start, end, from, to, low, high, entry, no_indexes } => {
+                let part = crate::archive::Released {
+                    span: (from, to),
+                    low,
+                    high,
+                    entry,
+                    mark: ctx.ts,
+                    indexes_cleared: no_indexes,
+                };
                 let next = self.archive.release(&(start, end), part);
+                self.apply_archive(next, ctx)?
+            }
+            Command::ClearedIndexes { start, end, from, to, low, high } => {
+                let next = self.archive.clear_indexes(&(start, end), &(from, to), low, high);
                 self.apply_archive(next, ctx)?
             }
             Command::Fence { start, end, on } => {
@@ -1769,7 +1781,8 @@ fn touches_records(cmd: &Command) -> bool {
         | Command::AdjustCounts { .. }
         | Command::Fence { .. }
         | Command::Freeze { .. }
-        | Command::Release { .. } => false,
+        | Command::Release { .. }
+        | Command::ClearedIndexes { .. } => false,
         Command::Write { puts, deletes, .. } => puts
             .iter()
             .map(|p| &p.key)

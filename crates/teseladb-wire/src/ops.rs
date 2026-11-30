@@ -1153,6 +1153,50 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         self.inner.archive_state(collection)
     }
 
+    fn sql_schema(&mut self, collection: u32) -> Option<teseladb_meta::catalog::SqlSchemaEntry> {
+        self.inner.sql_schema(collection)
+    }
+
+    fn sql_run(
+        &mut self,
+        job: crate::commands::sql::SqlJob,
+    ) -> Result<crate::commands::sql::SqlAnswer, CommandError> {
+        self.inner.sql_run(job)
+    }
+
+    fn sql_reader(&mut self) -> Option<Box<dyn crate::commands::sql::scan::TableRead>> {
+        self.inner.sql_reader()
+    }
+
+    fn sql_frames(&mut self) -> bool {
+        self.inner.sql_frames()
+    }
+
+    fn propose_sql_schema(
+        &mut self,
+        collection: u32,
+        expected_version: u64,
+        schema: teseladb_meta::sql_schema::SqlSchemaRecord,
+        request: u64,
+    ) -> Result<(), CommandError> {
+        self.inner.propose_sql_schema(collection, expected_version, schema, request)
+    }
+
+    fn scan_columns(
+        &mut self,
+        span: (&[u8], &[u8]),
+        examine: usize,
+        concern: ReadConcern,
+        filter: (&mut crate::commands::Keep<'_>, &dyn Fn(&dyn teseladb_keys::zone::Zones) -> bool),
+        want: &std::sync::Arc<[String]>,
+    ) -> Result<Option<crate::commands::sql::scan::Part>, CommandError> {
+        self.call(|b| b.scan_columns(span, examine, concern, filter, want))
+    }
+
+    fn archive_bytes(&mut self, tenant: u32) -> u64 {
+        self.inner.archive_bytes(tenant)
+    }
+
     fn archive_ready(&mut self) -> bool {
         self.inner.archive_ready()
     }

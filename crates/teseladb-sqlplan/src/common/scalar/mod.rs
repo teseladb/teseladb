@@ -8,9 +8,10 @@ mod cache;
 mod consts;
 mod struct_builder;
 
+use crate::common::{HashMap, HashSet};
 use std::borrow::Borrow;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::fmt;
 use std::fmt::Write;
@@ -7325,7 +7326,7 @@ mod tests {
 
         #[allow(clippy::allow_attributes, clippy::mutable_key_type)]
         // ScalarValue has interior mutability but is intentionally used as hash key
-        let mut s = HashSet::new();
+        let mut s = <HashSet<_>>::default();
         // do NOT clone `sv` here because this may shrink the vector capacity
         s.insert(v.pop().unwrap());
         // hashsets may easily grow during insert, so capacity is dynamic

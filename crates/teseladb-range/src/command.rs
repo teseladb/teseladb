@@ -52,8 +52,10 @@ pub const KIND_FENCE: u16 = 16;
 /// command of a format only once every node that is not removed records it.
 pub const FORMAT: u8 = 6;
 /// The format of the cold tier's commands (025 FR-056, FR-065): [`KIND_FREEZE`],
-/// [`KIND_RELEASE`] and [`KIND_MERGE_ARCHIVE`].
+/// [`KIND_RELEASE`], [`KIND_MERGE_ARCHIVE`] and [`KIND_CLEARED_INDEXES`].
 pub const FORMAT_ARCHIVE: u8 = 6;
+/// `kind` of [`Command::ClearedIndexes`] (025 FR-065).
+pub const KIND_CLEARED_INDEXES: u16 = 29;
 /// `kind` of [`Command::Freeze`] (025 FR-065).
 pub const KIND_FREEZE: u16 = 26;
 /// `kind` of [`Command::Release`] (025 FR-065).
@@ -363,6 +365,28 @@ pub enum Command {
         high: i64,
         /// The manifest entry whose file holds the window's rows.
         entry: u64,
+        /// The collection has no secondary or search index: the window needs no cleaning of
+        /// index entries before the compaction drops its documents.
+        no_indexes: bool,
+    },
+    /// Notes that the leader deleted the index entries of the documents of the released window
+    /// `[low, high)` of the keys `[from, to)` of the collection whose documents are `[start, end)`
+    /// (025 FR-065, `contracts/archive.md`): from this entry the window reaches the compaction
+    /// once the GC threshold passes its `Release`. A window that was not released changes nothing
+    /// ([`crate::sm::RangeOutput::ArchiveRefused`]).
+    ClearedIndexes {
+        /// First key of the collection's documents in the range.
+        start: Vec<u8>,
+        /// End of them (excluded).
+        end: Vec<u8>,
+        /// First key of the released span.
+        from: Vec<u8>,
+        /// End of the released span (excluded).
+        to: Vec<u8>,
+        /// First date of the window.
+        low: i64,
+        /// First date past the window.
+        high: i64,
     },
     /// The live documents of each collection that the leader counted at entry `base` (007
     /// FR-039): each replica adds the changes its counted writes made after `base`, and its
@@ -530,6 +554,7 @@ impl Command {
             Command::Fence { .. } => KIND_FENCE,
             Command::Freeze { .. } => KIND_FREEZE,
             Command::Release { .. } => KIND_RELEASE,
+            Command::ClearedIndexes { .. } => KIND_CLEARED_INDEXES,
             Command::AdjustCounts { sizes: Some(_), .. } => KIND_ADJUST_SIZED,
             Command::AdjustCounts { sizes: None, .. } => KIND_ADJUST_COUNTS,
         }
@@ -545,7 +570,9 @@ impl Command {
             KIND_RESOLVE_INTENTS_COUNTED => FORMAT_RESOLVE_COUNTED,
             KIND_WRITE_REACHING | KIND_SPLIT_REACHING | KIND_MERGE_REACHING => FORMAT_REACHING,
             KIND_WRITE_SIZED | KIND_RESOLVE_INTENTS_SIZED | KIND_ADJUST_SIZED => FORMAT_SIZED,
-            KIND_FREEZE | KIND_RELEASE | KIND_MERGE_ARCHIVE => FORMAT_ARCHIVE,
+            KIND_FREEZE | KIND_RELEASE | KIND_MERGE_ARCHIVE | KIND_CLEARED_INDEXES => {
+                FORMAT_ARCHIVE
+            }
             _ => 0,
         }
     }
@@ -626,8 +653,12 @@ impl Command {
             Command::Freeze { start, end, field, below } => {
                 e.bytes(start).bytes(end).str(field).i64(*below);
             }
-            Command::Release { start, end, from, to, low, high, entry } => {
+            Command::Release { start, end, from, to, low, high, entry, no_indexes } => {
                 e.bytes(start).bytes(end).bytes(from).bytes(to).i64(*low).i64(*high).u64(*entry);
+                e.bool(*no_indexes);
+            }
+            Command::ClearedIndexes { start, end, from, to, low, high } => {
+                e.bytes(start).bytes(end).bytes(from).bytes(to).i64(*low).i64(*high);
             }
             Command::AdjustCounts { base, counts, sizes } => {
                 e.u64(*base).var(counts.len() as u64);
@@ -757,7 +788,12 @@ impl Command {
                 let (start, end) = (d.bytes()?.to_vec(), d.bytes()?.to_vec());
                 let (from, to) = (d.bytes()?.to_vec(), d.bytes()?.to_vec());
                 let (low, high, entry) = (d.i64()?, d.i64()?, d.u64()?);
-                Command::Release { start, end, from, to, low, high, entry }
+                Command::Release { start, end, from, to, low, high, entry, no_indexes: d.bool()? }
+            }
+            KIND_CLEARED_INDEXES => {
+                let (start, end) = (d.bytes()?.to_vec(), d.bytes()?.to_vec());
+                let (from, to) = (d.bytes()?.to_vec(), d.bytes()?.to_vec());
+                Command::ClearedIndexes { start, end, from, to, low: d.i64()?, high: d.i64()? }
             }
             KIND_ADJUST_COUNTS | KIND_ADJUST_SIZED => {
                 let (base, n) = (d.u64()?, d.var()?);

@@ -14,8 +14,8 @@ use crate::expr::{
     Expr,
     expr::{
         AggregateFunction, AggregateFunctionParams, Alias, Between, BinaryExpr, Case, Cast,
-        GroupingSet, HigherOrderFunction, InList, InSubquery, Lambda, Like, Placeholder,
-        ScalarFunction, SetComparison, TryCast, Unnest, WindowFunction, WindowFunctionParams,
+        GroupingSet, InList, InSubquery, Like, Placeholder, ScalarFunction, SetComparison, TryCast,
+        Unnest, WindowFunction, WindowFunctionParams,
     },
 };
 
@@ -68,8 +68,7 @@ impl TreeNode for Expr {
             | Expr::Exists { .. }
             | Expr::ScalarSubquery(_)
             | Expr::Wildcard { .. }
-            | Expr::Placeholder(_)
-            | Expr::LambdaVariable(_) => Ok(TreeNodeRecursion::Continue),
+            | Expr::Placeholder(_) => Ok(TreeNodeRecursion::Continue),
             Expr::BinaryExpr(BinaryExpr { left, right, .. }) => {
                 (left, right).apply_ref_elements(f)
             }
@@ -98,8 +97,6 @@ impl TreeNode for Expr {
             Expr::InList(InList { expr, list, .. }) => {
                 (expr, list).apply_ref_elements(f)
             }
-            Expr::HigherOrderFunction(HigherOrderFunction { func: _, args}) => args.apply_elements(f),
-            Expr::Lambda (Lambda{ params: _, body}) => body.apply_elements(f)
         }
     }
 
@@ -121,8 +118,7 @@ impl TreeNode for Expr {
             | Expr::Exists { .. }
             | Expr::ScalarSubquery(_)
             | Expr::ScalarVariable(_, _)
-            | Expr::Literal(_, _)
-            | Expr::LambdaVariable(_) => Transformed::no(self),
+            | Expr::Literal(_, _) => Transformed::no(self),
             Expr::SetComparison(SetComparison { expr, subquery, op, quantifier }) => {
                 expr.map_elements(f)?.update_data(|expr| {
                     Expr::SetComparison(SetComparison { expr, subquery, op, quantifier })
@@ -261,12 +257,6 @@ impl TreeNode for Expr {
                 (expr, list).map_elements(f)?.update_data(|(new_expr, new_list)| {
                     Expr::InList(InList::new(new_expr, new_list, negated))
                 })
-            }
-            Expr::HigherOrderFunction(HigherOrderFunction { func, args }) => args
-                .map_elements(f)?
-                .update_data(|args| Expr::HigherOrderFunction(HigherOrderFunction { func, args })),
-            Expr::Lambda(Lambda { params, body }) => {
-                body.map_elements(f)?.update_data(|body| Expr::Lambda(Lambda { params, body }))
             }
         })
     }

@@ -39,10 +39,15 @@ fn entry(id: u64, at: u64) -> ManifestEntry {
 fn released_range() -> (Archive, ArchiveState) {
     let collection = span(b"a", b"z");
     let archive = Archive::default().freeze(&collection, "createdAt", 300).expect("freeze");
-    let first =
-        Released { span: collection.clone(), low: FIRST, high: 100, entry: 1, mark: mark(10) };
-    let second =
-        Released { span: collection.clone(), low: 100, high: 200, entry: 2, mark: mark(20) };
+    let window = |low, high, entry, at| Released {
+        span: collection.clone(),
+        low,
+        high,
+        entry,
+        mark: mark(at),
+        indexes_cleared: false,
+    };
+    let (first, second) = (window(FIRST, 100, 1, 10), window(100, 200, 2, 20));
     let archive = archive.release(&collection, first).expect("first window");
     let archive = archive.release(&collection, second).expect("second window");
     let mut manifest = ArchiveState { rule: Some(rule(true)), ..ArchiveState::default() };

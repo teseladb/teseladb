@@ -171,6 +171,21 @@ harness = false
 name = "stop"
 harness = false
 
+# Its own `main`: the statements of the native SQL in the engines it starts, one after another (D4).
+[[test]]
+name = "sql_driver"
+harness = false
+
+# Its own `main`: the `sql` command on a running node (D4).
+[[test]]
+name = "sql_statement"
+harness = false
+
+# Its own `main`: the node's queue of SQL statements in one engine (D4).
+[[test]]
+name = "sql_admission"
+harness = false
+
 [dependencies]
 teseladb-names = { workspace = true }
 teseladb-stages = { path = "../teseladb-stages" }
@@ -206,6 +221,10 @@ teseladb-tls = { workspace = true }
 teseladb-http = { workspace = true }
 teseladb-txn = { path = "../teseladb-txn" }
 teseladb-tz = { workspace = true }
+teseladb-columns = { path = "../teseladb-columns" }
+teseladb-sql = { path = "../teseladb-sql" }
+teseladb-sqlexec = { path = "../teseladb-sqlexec" }
+teseladb-sqlplan = { path = "../teseladb-sqlplan" }
 
 [dev-dependencies]
 teseladb-session = { path = "../teseladb-session" }

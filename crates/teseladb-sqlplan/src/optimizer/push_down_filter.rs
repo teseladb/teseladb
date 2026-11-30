@@ -25,8 +25,8 @@
 //!
 //! [`PushDownLeafProjections`]: crate::optimizer::extract_leaf_expressions::PushDownLeafProjections
 
+use crate::common::{HashMap, HashSet};
 use crate::expr::logical_plan::MaterializedCtePlan;
-use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::common::ordered::IndexSet;
@@ -261,10 +261,7 @@ fn can_evaluate_as_join_condition(predicate: &Expr) -> Result<bool> {
         | Expr::Cast(_)
         | Expr::TryCast(_)
         | Expr::InList { .. }
-        | Expr::ScalarFunction(_)
-        | Expr::HigherOrderFunction(_)
-        | Expr::Lambda(_)
-        | Expr::LambdaVariable(_) => Ok(false),
+        | Expr::ScalarFunction(_) => Ok(false),
         // TODO: remove the next line after `Expr::Wildcard` is removed
         #[expect(deprecated)]
         Expr::AggregateFunction(_)
@@ -686,7 +683,7 @@ fn infer_join_predicates_impl<
     input_predicates: &[Expr],
     inferred_predicates: &mut InferredPredicates,
 ) -> Result<()> {
-    let mut join_cols_to_replace = HashMap::new();
+    let mut join_cols_to_replace = <HashMap<_, _>>::default();
     for predicate in input_predicates {
         join_cols_to_replace.clear();
 
@@ -864,8 +861,10 @@ impl OptimizerRule for PushDownFilter {
                 Ok(Transformed::yes(LogicalPlan::Sort(sort)))
             }
             LogicalPlan::SubqueryAlias(mut subquery_alias) => {
-                let mut replace_map =
-                    HashMap::with_capacity(subquery_alias.input.schema().fields().len());
+                let mut replace_map = <HashMap<_, _>>::with_capacity_and_hasher(
+                    subquery_alias.input.schema().fields().len(),
+                    Default::default(),
+                );
                 for (i, (qualifier, field)) in subquery_alias.input.schema().iter().enumerate() {
                     let (sub_qualifier, sub_field) = subquery_alias.schema.qualified_field(i);
                     replace_map.insert(
@@ -911,7 +910,7 @@ impl OptimizerRule for PushDownFilter {
                     }
                 }
 
-                let mut accum: HashSet<Column> = HashSet::new();
+                let mut accum: HashSet<Column> = <HashSet<_>>::default();
                 for predicate in predicates {
                     // collect all the Expr::Column in predicate recursively
                     accum.clear();
@@ -961,7 +960,10 @@ impl OptimizerRule for PushDownFilter {
             }
             LogicalPlan::Union(mut union) => {
                 let mut inputs = Vec::with_capacity(union.inputs.len());
-                let mut replace_map = HashMap::with_capacity(union.schema.fields().len());
+                let mut replace_map = <HashMap<_, _>>::with_capacity_and_hasher(
+                    union.schema.fields().len(),
+                    Default::default(),
+                );
                 for input in union.inputs {
                     replace_map.clear();
                     for (i, (qualifier, field)) in input.schema().iter().enumerate() {
@@ -997,7 +999,10 @@ impl OptimizerRule for PushDownFilter {
                 // is built from, so a predicate admitted below cannot miss its
                 // replacement. See `replace_cols_by_column` for why the flat
                 // name is not enough.
-                let mut replace_map = HashMap::with_capacity(agg.group_expr.len());
+                let mut replace_map = <HashMap<_, _>>::with_capacity_and_hasher(
+                    agg.group_expr.len(),
+                    Default::default(),
+                );
                 for expr in &agg.group_expr {
                     let (relation, name) = expr.qualified_name();
                     replace_map.insert(Column::new(relation, name), unalias(expr));

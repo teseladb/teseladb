@@ -24,6 +24,13 @@ pub enum CatalogReq {
     Read,
     /// A change.
     Write(CatalogCommand),
+    /// A change applied once for its request, which every node that proposes it makes the same (025 FR-019).
+    WriteOnce {
+        /// The request.
+        req: teseladb_meta::request::RequestId,
+        /// The change.
+        cmd: CatalogCommand,
+    },
     /// This node's copy of the cluster settings.
     Settings,
     /// The secondary indexes of a collection in this node's copy (009).

@@ -8,9 +8,15 @@
 use std::fmt;
 
 mod chunk;
+mod sql;
 
 pub use chunk::{
     FORWARD_CHUNK_VERSION, MAX_CHUNKED_LEN, MAX_PIECE_LEN, RAFT_CHUNK_KIND, RAFT_CHUNK_VERSION,
+};
+pub use sql::{
+    KeySpan, MAX_SQL_FRAME_LEN, SQL_BATCH_KIND, SQL_CREDIT_KIND, SQL_END_KIND, SQL_FILTER_KIND,
+    SQL_FRAGMENT_KIND, SQL_FRAMES_VERSION, SqlBatch, SqlBatchBody, SqlDestination, SqlEndReason,
+    SqlFragment, SqlFrame, is_sql_kind,
 };
 
 use teseladb_keys::Hlc;
@@ -25,12 +31,13 @@ pub const HEADER_LEN: usize = 8;
 pub(crate) const LEN_COVERED: usize = 4;
 /// Handshake marker.
 pub const MAGIC: &[u8; 8] = b"TSLPEER1";
-/// The highest protocol version this binary speaks: 7 since a `Forward` or `ForwardResp` carries
+/// The highest protocol version this binary speaks: 8 since the frames of the native SQL
+/// (`0x5A` to `0x5E`, 025 FR-046). 7 since a `Forward` or `ForwardResp` carries
 /// its sender's HLC (005 FR-003). 6 since a `Forward` or `ForwardResp` larger than a frame goes in
 /// pieces ([`encode_frame_for`]). 5 since a forwarded request asks a node
 /// whether it applies the cluster's write gates (007 FR-029). 4 since a heartbeat carries its
 /// range's closed mark (007 FR-012).
-pub const PROTOCOL_VERSION: u16 = 7;
+pub const PROTOCOL_VERSION: u16 = 8;
 /// The first protocol version whose nodes read a forwarded request or answer in pieces.
 pub const CHUNKED_FORWARD_VERSION: u16 = 6;
 /// The first protocol version whose nodes read a forwarded request or answer with its sender's
@@ -88,6 +95,13 @@ pub enum FrameError {
         /// Decoding error.
         err: DecodeError,
     },
+    /// The frame is not written for a node that speaks a protocol below `version`.
+    NeedsVersion {
+        /// Kind.
+        kind: u8,
+        /// The first protocol version that reads it.
+        version: u16,
+    },
 }
 
 impl fmt::Display for FrameError {
@@ -104,6 +118,9 @@ impl fmt::Display for FrameError {
             FrameError::Inflate => f.write_str("invalid or too large compressed payload"),
             FrameError::Malformed { kind, err } => {
                 write!(f, "malformed {kind:#04x} frame: {err}")
+            }
+            FrameError::NeedsVersion { kind, version } => {
+                write!(f, "a {kind:#04x} frame needs protocol {version}")
             }
         }
     }
@@ -393,6 +410,9 @@ pub enum PeerMsg {
         /// Becomes `Suspect` (or goes back to `Alive`).
         suspect: bool,
     },
+    /// `0x5A` to `0x5E`: a frame of the native SQL (025 FR-046), from protocol
+    /// [`SQL_FRAMES_VERSION`].
+    Sql(SqlFrame),
     /// `0x7F`.
     Goodbye {
         /// Reason.
@@ -427,6 +447,7 @@ impl PeerMsg {
             PeerMsg::EnrollRequest(_) => 0x48,
             PeerMsg::EnrollResponse(_) => 0x49,
             PeerMsg::RangeRetire { .. } => 0x1a,
+            PeerMsg::Sql(f) => f.kind(),
             PeerMsg::Goodbye { .. } => 0x7f,
         }
     }
@@ -543,6 +564,7 @@ impl PeerMsg {
             PeerMsg::NodeSuspect { node, suspect } => {
                 e.u64(node.0).bool(*suspect);
             }
+            PeerMsg::Sql(f) => f.encode(e),
             PeerMsg::Goodbye { reason } => {
                 e.str(reason);
             }
@@ -728,6 +750,7 @@ impl PeerMsg {
             },
             0x1a => PeerMsg::RangeRetire { group: GroupId(d.u64()?) },
             0x7f => PeerMsg::Goodbye { reason: d.str()?.to_owned() },
+            k if is_sql_kind(k) => PeerMsg::Sql(SqlFrame::decode(k, d)?),
             // `decode_frame` checks the kind first; this answer is for a direct call.
             _ => return Err(DecodeError::InvalidValue { offset: 0 }),
         })
@@ -744,6 +767,7 @@ fn known_kind(kind: u8) -> bool {
             | 0x20
             | 0x21
             | 0x30..=0x36
+            | SQL_FRAGMENT_KIND..=SQL_END_KIND
             | 0x40
             | 0x41
             | 0x42
@@ -798,7 +822,9 @@ pub fn encode_frame(msg: &PeerMsg, compress: bool, out: &mut Vec<u8>) -> Result<
         payload = teseladb_deflate::deflate(&payload, 1);
         flags = FLAG_DEFLATE;
     }
-    if payload.len() > MAX_FRAME_LEN - LEN_COVERED {
+    // `len` counts what follows itself: an SQL frame of 1 MiB has 4 bytes less of it.
+    let max = if matches!(msg, PeerMsg::Sql(_)) { MAX_SQL_FRAME_LEN - 4 } else { MAX_FRAME_LEN };
+    if payload.len() > max - LEN_COVERED {
         return Err(FrameError::TooLarge { len: (payload.len() + LEN_COVERED) as u64 });
     }
     out.reserve(HEADER_LEN + payload.len());
@@ -818,14 +844,23 @@ pub fn encode_frame(msg: &PeerMsg, compress: bool, out: &mut Vec<u8>) -> Result<
 /// [`encode_frame`], but from [`CHUNKED_FORWARD_VERSION`] on a `Forward` or `ForwardResp` too
 /// large for a frame goes as `RaftChunk` pieces of version [`FORWARD_CHUNK_VERSION`], up to
 /// [`MAX_CHUNKED_LEN`]. Before, it was refused, and its asker waited for an answer that never
-/// came.
+/// came. An SQL frame is refused for a node below [`SQL_FRAMES_VERSION`], and an SQL batch larger
+/// than [`MAX_SQL_FRAME_LEN`] (a row larger than a frame) goes in pieces as a `Forward` does.
 pub fn encode_frame_for(
     msg: &PeerMsg,
     compress: bool,
     version: u16,
     out: &mut Vec<u8>,
 ) -> Result<(), FrameError> {
-    let forward = matches!(msg, PeerMsg::Forward { .. } | PeerMsg::ForwardResp { .. });
+    if let PeerMsg::Sql(f) = msg
+        && version < SQL_FRAMES_VERSION
+    {
+        return Err(FrameError::NeedsVersion { kind: f.kind(), version: SQL_FRAMES_VERSION });
+    }
+    let forward = matches!(
+        msg,
+        PeerMsg::Forward { .. } | PeerMsg::ForwardResp { .. } | PeerMsg::Sql(SqlFrame::Batch(_))
+    );
     let bare;
     let msg = if version < CLOCKED_FORWARD_VERSION {
         bare = without_clock(msg);
@@ -878,7 +913,14 @@ pub fn decode_frame(buf: &[u8]) -> Result<Option<(PeerMsg, usize)>, FrameError> 
             return Err(FrameError::UnknownKind(kind));
         }
         let piece = kind == chunk::RAFT_BATCH_KIND || kind == RAFT_CHUNK_KIND;
-        if piece && len as usize > MAX_PIECE_LEN - 4 {
+        let cap = if piece {
+            MAX_PIECE_LEN
+        } else if is_sql_kind(kind) {
+            MAX_SQL_FRAME_LEN
+        } else {
+            usize::MAX
+        };
+        if len as usize > cap.saturating_sub(4) {
             return Err(FrameError::TooLarge { len: u64::from(len) });
         }
         if kind == RAFT_CHUNK_KIND {

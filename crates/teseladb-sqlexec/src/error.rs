@@ -15,6 +15,10 @@ pub const OUT_OF_DISK_SPACE: i32 = 14031;
 pub const COMMAND_NOT_SUPPORTED: i32 = 115;
 /// `InternalError`: a broken invariant of the exchange, as bytes over the credit or a gap in a sequence.
 pub const INTERNAL_ERROR: i32 = 1;
+/// `MaxTimeMSExpired`: the statement's `maxTimeMS` passed, in its queue or between two steps.
+pub const MAX_TIME_MS_EXPIRED: i32 = 50;
+/// `Interrupted`: the statement was killed (`killOp`, a closed cursor or connection) between two steps.
+pub const INTERRUPTED: i32 = 11601;
 /// The largest value an expression may give, as the largest document.
 pub const MAX_VALUE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -71,6 +75,16 @@ pub fn out_of_disk_space(message: impl fmt::Display) -> SqlError {
 /// `CommandNotSupported`, as for a function a fragment names and the node does not know.
 pub fn not_supported(message: impl fmt::Display) -> SqlError {
     coded(COMMAND_NOT_SUPPORTED, "CommandNotSupported", message.to_string(), false)
+}
+
+/// `MaxTimeMSExpired`: the statement ran out of its time.
+pub fn max_time_expired(message: impl fmt::Display) -> SqlError {
+    coded(MAX_TIME_MS_EXPIRED, "MaxTimeMSExpired", message.to_string(), false)
+}
+
+/// `Interrupted`: the statement was killed.
+pub fn interrupted(message: impl fmt::Display) -> SqlError {
+    coded(INTERRUPTED, "Interrupted", message.to_string(), false)
 }
 
 /// A broken invariant of the exchange, which ends the statement.

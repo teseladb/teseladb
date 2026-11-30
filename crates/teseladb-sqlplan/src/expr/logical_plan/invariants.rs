@@ -11,7 +11,7 @@ use crate::common::{
 use crate::expr::logical_plan::MaterializedCtePlan;
 
 use crate::expr::{
-    Aggregate, DmlStatement, Expr, Filter, Join, JoinType, LogicalPlan, Window, WriteOp,
+    Aggregate, Expr, Filter, Join, JoinType, LogicalPlan, Window,
     expr::{Exists, InSubquery, SetComparison, in_subquery_tuple_values},
     expr_rewriter::strip_outer_reference,
     utils::{collect_subquery_cols, split_conjunction},
@@ -186,9 +186,7 @@ pub fn check_subquery_expr(
                 }
             }?;
             match outer_plan {
-                LogicalPlan::Projection(_)
-                | LogicalPlan::Filter(_)
-                | LogicalPlan::Dml(DmlStatement { op: WriteOp::MergeInto(_), .. }) => Ok(()),
+                LogicalPlan::Projection(_) | LogicalPlan::Filter(_) => Ok(()),
                 LogicalPlan::Aggregate(Aggregate { group_expr, aggr_expr, .. }) => {
                     if group_expr.contains(expr) && !aggr_expr.contains(expr) {
                         // TODO revisit this validation logic
@@ -239,8 +237,7 @@ pub fn check_subquery_expr(
             | LogicalPlan::TableScan(_)
             | LogicalPlan::Window(_)
             | LogicalPlan::Aggregate(_)
-            | LogicalPlan::Join(_)
-            | LogicalPlan::Dml(DmlStatement { op: WriteOp::MergeInto(_), .. }) => Ok(()),
+            | LogicalPlan::Join(_) => Ok(()),
             _ => plan_err!(
                 "In/Exist/SetComparison subquery can only be used in \
                 Projection, Filter, TableScan, Window functions, Aggregate and Join plan nodes, \

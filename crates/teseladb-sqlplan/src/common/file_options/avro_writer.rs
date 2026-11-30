@@ -1,9 +1,0 @@
-// SPDX-License-Identifier: Apache-2.0
-// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
-// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
-
-//! Options related to how avro files should be written
-
-/// The options of a writer of Avro. It has none yet.
-#[derive(Clone, Debug)]
-pub struct AvroWriterOptions {}

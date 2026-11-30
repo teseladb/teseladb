@@ -6,7 +6,7 @@ use teseladb_sqlplan::common::{Result, SqlError};
 
 use super::{OperatorSpec, PhysicalPlan, ScanSpec};
 use crate::aggregate::HashAggregate;
-use crate::driver::Node;
+use crate::driver::{Node, PlanStats};
 use crate::expand::Expand;
 use crate::filter::Filter;
 use crate::join::{HashJoin, NestedLoopJoin, choose_build_side};
@@ -33,11 +33,67 @@ pub trait ScanFactory {
     fn scan(&mut self, spec: &ScanSpec) -> Result<Box<dyn Operator>>;
 }
 
+/// The numbering of the operators of a plan whose steps are counted.
+struct Counting {
+    stats: Rc<PlanStats>,
+    next: usize,
+}
+
 impl PhysicalPlan {
     /// The operators of the plan, with the readers of its tables from `scans`.
     pub fn instantiate(&self, scans: &mut dyn ScanFactory) -> Result<Node> {
-        let children =
-            self.inputs.iter().map(|input| input.instantiate(scans)).collect::<Result<Vec<_>>>()?;
+        self.build(scans, &mut None)
+    }
+
+    /// [`PhysicalPlan::instantiate`], with what each operator does counted in the [`PlanStats`] it gives
+    /// (`EXPLAIN ANALYZE`), by the number of the operator in [`PhysicalPlan::operators`].
+    pub fn instantiate_counted(
+        &self,
+        scans: &mut dyn ScanFactory,
+    ) -> Result<(Node, Rc<PlanStats>)> {
+        let stats = Rc::new(PlanStats::default());
+        let mut counting = Some(Counting { stats: Rc::clone(&stats), next: 0 });
+        let root = self.build(scans, &mut counting)?;
+        Ok((root, stats))
+    }
+
+    /// The operators of the plan, each after the operators of its inputs, in their order: the numbering of
+    /// [`PhysicalPlan::instantiate_counted`].
+    pub fn operators(&self) -> Vec<&OperatorSpec> {
+        let mut out = Vec::new();
+        self.push_operators(&mut out);
+        out
+    }
+
+    fn push_operators<'a>(&'a self, out: &mut Vec<&'a OperatorSpec>) {
+        for input in &self.inputs {
+            input.push_operators(out);
+        }
+        out.push(&self.op);
+    }
+
+    fn build(&self, scans: &mut dyn ScanFactory, counting: &mut Option<Counting>) -> Result<Node> {
+        let node = self.build_one(scans, counting)?;
+        Ok(match counting {
+            Some(counting) => {
+                let number = counting.next;
+                counting.next += 1;
+                node.counted(&counting.stats, number)
+            }
+            None => node,
+        })
+    }
+
+    fn build_one(
+        &self,
+        scans: &mut dyn ScanFactory,
+        counting: &mut Option<Counting>,
+    ) -> Result<Node> {
+        let children = self
+            .inputs
+            .iter()
+            .map(|input| input.build(scans, counting))
+            .collect::<Result<Vec<_>>>()?;
         let input = |index: usize| -> Result<&PhysicalPlan> {
             self.inputs.get(index).ok_or_else(|| {
                 SqlError::Internal(format!("{} lacks its input {index}", self.op.name()))

@@ -10,7 +10,7 @@ use std::rc::Rc;
 use teseladb_columns::compute::can_cast_types;
 
 use crate::optimizer::analyzer::AnalyzerRule;
-use crate::optimizer::utils::{NamePreserver, merge_into_schema};
+use crate::optimizer::utils::NamePreserver;
 
 use crate::common::config::ConfigOptions;
 use crate::common::error::{
@@ -21,9 +21,8 @@ use crate::common::metadata::merge_metadata_for_union;
 use crate::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion, TreeNodeRewriter};
 use crate::common::{Column, DFSchema, DFSchemaRef, Result, ScalarValue, SqlError, TableReference};
 use crate::expr::expr::{
-    self, AggregateFunctionParams, Alias, Between, BinaryExpr, Case, Exists, HigherOrderFunction,
-    InList, InSubquery, Like, ScalarFunction, SetComparison, Sort, WindowFunction,
-    in_subquery_tuple_values,
+    self, AggregateFunctionParams, Alias, Between, BinaryExpr, Case, Exists, InList, InSubquery,
+    Like, ScalarFunction, SetComparison, Sort, WindowFunction, in_subquery_tuple_values,
 };
 use crate::expr::expr_rewriter::coerce_plan_expr_for_schema;
 use crate::expr::expr_schema::{cast_subquery, cast_subquery_columns};
@@ -31,17 +30,15 @@ use crate::expr::logical_plan::Subquery;
 use crate::expr::type_coercion::binary::{
     comparison_coercion_with_session_timezone, like_coercion, regex_coercion,
 };
-use crate::expr::type_coercion::functions::{
-    UDFCoercionExt, fields_with_udf, value_fields_with_higher_order_udf_and_lambdas,
-};
+use crate::expr::type_coercion::functions::{UDFCoercionExt, fields_with_udf};
 use crate::expr::type_coercion::other::{coerce_union_type, get_coerce_type_for_case_expression};
 use crate::expr::type_coercion::{is_datetime, is_interval, is_signed_numeric, is_timestamp};
 use crate::expr::utils::merge_schema;
 use crate::expr::{
-    AsOfJoin, AsOfMatch, Cast, DmlStatement, Expr, ExprSchemable, Join, Limit, LogicalPlan,
-    MaterializedCte, MaterializedCteId, MaterializedCtePlan, MaterializedCteScan, Operator,
-    Projection, Union, ValueOrLambda, WindowFrame, WindowFrameBound, WindowFrameUnits, WriteOp,
-    is_false, is_not_false, is_not_true, is_not_unknown, is_true, is_unknown, lit, not,
+    AsOfJoin, AsOfMatch, Cast, Expr, ExprSchemable, Join, Limit, LogicalPlan, MaterializedCte,
+    MaterializedCteId, MaterializedCtePlan, MaterializedCteScan, Operator, Projection, Union,
+    WindowFrame, WindowFrameBound, WindowFrameUnits, is_false, is_not_false, is_not_true,
+    is_not_unknown, is_true, is_unknown, lit, not,
 };
 use teseladb_columns::datatypes::{DataType, Field, IntervalUnit, Schema, TimeUnit};
 use teseladb_columns::temporal_conversions::SECONDS_IN_DAY;
@@ -201,13 +198,6 @@ fn analyze_internal(
         schema.merge(&source_schema);
     }
 
-    // MERGE expressions (ON / WHEN clauses) reference the target table, which
-    // is not one of `plan.inputs()`. Use the operation's visible qualifier
-    // when adding its target schema.
-    if let Some(merge_schema) = merge_into_schema(&plan)? {
-        schema = merge_schema;
-    }
-
     // merge the outer schema for correlated subqueries
     // like case:
     // select t2.c2 from t1 where t1.c1 in (select t2.c1 from t2 where t2.c2=t1.c3)
@@ -227,15 +217,6 @@ fn analyze_internal(
     let name_preserver = NamePreserver::new(&plan);
     let mut coerce_expr = |expr: Expr| {
         let original_name = name_preserver.save(&expr);
-
-        // A lambda variable carries the field recorded when the plan was built, which
-        // need not be the one its function derives from the arguments. Resolve them
-        // before coercing, so lambda bodies are coerced against the types they receive.
-        let expr = if expr.exists(|e| Ok(matches!(e, Expr::HigherOrderFunction(_))))? {
-            expr.resolve_lambda_variables(&schema)?.data
-        } else {
-            expr
-        };
 
         expr.rewrite(&mut expr_rewrite)
             .map(|transformed| transformed.update_data(|e| original_name.restore(e)))
@@ -285,51 +266,8 @@ impl<'a> TypeCoercionRewriter<'a> {
             LogicalPlan::AsOfJoin(join) => self.coerce_asof_join(join),
             LogicalPlan::Union(union) => Self::coerce_union(union),
             LogicalPlan::Limit(limit) => Self::coerce_limit(limit),
-            LogicalPlan::Dml(dml) => self.coerce_dml(dml),
             _ => Ok(plan),
         }
-    }
-
-    fn coerce_dml(&self, mut dml: DmlStatement) -> Result<LogicalPlan> {
-        let WriteOp::MergeInto(merge_op) = &dml.op else {
-            return Ok(LogicalPlan::Dml(dml));
-        };
-
-        let target_schema =
-            DFSchema::try_from_qualified_schema(dml.table_name.clone(), &dml.target.schema())?;
-        let mut merge_op = (**merge_op).clone();
-        merge_op.on = self.coerce_predicate(merge_op.on, "MERGE ON condition")?;
-        for clause in &mut merge_op.clauses {
-            clause.predicate = clause
-                .predicate
-                .take()
-                .map(|expr| self.coerce_predicate(expr, "MERGE WHEN condition"))
-                .transpose()?;
-
-            match &mut clause.action {
-                crate::expr::dml::MergeIntoAction::Update(assignments) => {
-                    for (column, value) in assignments {
-                        let field = target_schema.field_with_unqualified_name(column)?;
-                        *value = value.clone().cast_to(field.data_type(), self.schema)?;
-                    }
-                }
-                crate::expr::dml::MergeIntoAction::Insert { columns, values } => {
-                    if columns.is_empty() {
-                        for (value, field) in values.iter_mut().zip(target_schema.fields()) {
-                            *value = value.clone().cast_to(field.data_type(), self.schema)?;
-                        }
-                    } else {
-                        for (column, value) in columns.iter().zip(values) {
-                            let field = target_schema.field_with_unqualified_name(column)?;
-                            *value = value.clone().cast_to(field.data_type(), self.schema)?;
-                        }
-                    }
-                }
-                crate::expr::dml::MergeIntoAction::Delete => {}
-            }
-        }
-        dml.op = WriteOp::MergeInto(Box::new(merge_op));
-        Ok(LogicalPlan::Dml(dml))
     }
 
     /// Coerce join equality expressions and join filter
@@ -948,33 +886,6 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                 });
                 Ok(Transformed::yes(new_expr))
             }
-            Expr::HigherOrderFunction(HigherOrderFunction { func, args }) => {
-                let current_fields = args
-                    .iter()
-                    .map(|arg| match arg {
-                        Expr::Lambda(lambda) => {
-                            Ok(ValueOrLambda::Lambda(lambda.body.to_field(self.schema)?.1))
-                        }
-                        _ => Ok(ValueOrLambda::Value(arg.to_field(self.schema)?.1)),
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-
-                let new_fields =
-                    value_fields_with_higher_order_udf_and_lambdas(&current_fields, func.as_ref())?;
-
-                let new_args = std::iter::zip(args, new_fields)
-                    .map(|(arg, new_field)| match (&arg, new_field) {
-                        (Expr::Lambda(_lambda), ValueOrLambda::Lambda(_)) => Ok(arg),
-                        (Expr::Lambda(_lambda), ValueOrLambda::Value(_)) => internal_err!("value_fields_with_higher_order_udf returned a value for a lambda argument"),
-                        (_, ValueOrLambda::Value(new_field)) => arg.cast_to(new_field.data_type(), self.schema),
-                        (_, ValueOrLambda::Lambda(_)) => internal_err!("value_fields_with_higher_order_udf returned a lambda for a value argument"),
-                    })
-                    .collect::<Result<_>>()?;
-
-                Ok(Transformed::yes(Expr::HigherOrderFunction(HigherOrderFunction::new(
-                    func, new_args,
-                ))))
-            }
             // TODO: remove the next line after `Expr::Wildcard` is removed
             #[expect(deprecated)]
             Expr::Alias(_)
@@ -988,9 +899,7 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
             | Expr::Wildcard { .. }
             | Expr::GroupingSet(_)
             | Expr::Placeholder(_)
-            | Expr::OuterReferenceColumn(_, _)
-            | Expr::Lambda(_)
-            | Expr::LambdaVariable(_) => Ok(Transformed::no(expr)),
+            | Expr::OuterReferenceColumn(_, _) => Ok(Transformed::no(expr)),
         }
     }
 }
@@ -1584,7 +1493,7 @@ mod test {
     use std::rc::Rc;
 
     use teseladb_columns::datatypes::DataType::Utf8;
-    use teseladb_columns::datatypes::{DataType, Field, Schema, SchemaBuilder, TimeUnit};
+    use teseladb_columns::datatypes::{DataType, Field, Metadata, Schema, SchemaBuilder, TimeUnit};
     use teseladb_sqltest::assert_snapshot;
 
     use crate::assert_analyzed_plan_with_config_eq_snapshot;
@@ -1619,7 +1528,7 @@ mod test {
             schema: Rc::new(
                 DFSchema::from_unqualified_fields(
                     vec![Field::new("a", data_type, true)].into(),
-                    std::collections::HashMap::new(),
+                    Metadata::default(),
                 )
                 .unwrap(),
             ),
@@ -1774,82 +1683,6 @@ mod test {
             EmptyRelation: rows=0
         "
         )
-    }
-
-    #[test]
-    fn merge_into_resolves_and_coerces_target_and_source_columns() -> Result<()> {
-        use crate::expr::dml::{
-            MergeIntoAction, MergeIntoClause, MergeIntoClauseKind, MergeIntoOp,
-        };
-        use crate::expr::logical_plan::table_scan;
-        use crate::expr::{DmlStatement, WriteOp};
-
-        // Target table `target(id: UInt32)`.
-        let target_table_name = TableReference::bare("target");
-        let target_arrow_schema = Schema::new(vec![Field::new("id", DataType::UInt32, false)]);
-        let target_plan =
-            table_scan(Some(target_table_name.clone()), &target_arrow_schema, None)?.build()?;
-        let target_source = match &target_plan {
-            LogicalPlan::TableScan(ts) => Rc::clone(&ts.source),
-            _ => unreachable!("table_scan() always builds a TableScan"),
-        };
-
-        // Source plan `source(id: Int64)` — deliberately a different numeric
-        // type than `target.id` so the `ON` comparison needs a CAST.
-        let source_arrow_schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
-        let source_plan = table_scan(Some("source"), &source_arrow_schema, None)?.build()?;
-
-        // `ON target.id = source.id`. Resolving `target.id` requires the
-        // target schema to be visible to the analyzer, which only sees
-        // `plan.inputs()` (the source plan) by default.
-        let on = col("target.id").eq(col("source.id"));
-        let merge_op = MergeIntoOp::new(
-            "target",
-            on,
-            vec![
-                MergeIntoClause {
-                    kind: MergeIntoClauseKind::Matched,
-                    predicate: None,
-                    action: MergeIntoAction::Update(vec![("id".to_string(), col("source.id"))]),
-                },
-                MergeIntoClause {
-                    kind: MergeIntoClauseKind::NotMatched,
-                    predicate: None,
-                    action: MergeIntoAction::Insert {
-                        columns: vec!["id".to_string()],
-                        values: vec![col("source.id")],
-                    },
-                },
-            ],
-        );
-        let plan = LogicalPlan::Dml(DmlStatement::new(
-            target_table_name,
-            target_source,
-            WriteOp::MergeInto(Box::new(merge_op)),
-            Rc::new(source_plan),
-        ));
-
-        let analyzed = Analyzer::with_rules(vec![Rc::new(TypeCoercion::new())]).execute_and_check(
-            plan,
-            &ConfigOptions::default(),
-            |_, _| {},
-        )?;
-        let LogicalPlan::Dml(dml) = analyzed else {
-            panic!("expected Dml");
-        };
-        let WriteOp::MergeInto(merge_op) = dml.op else {
-            panic!("expected MergeInto");
-        };
-        assert_eq!(merge_op.on.to_string(), "CAST(target.id AS Int64) = source.id");
-        let MergeIntoAction::Update(assignments) = &merge_op.clauses[0].action else {
-            panic!("expected UPDATE");
-        };
-        assert_eq!(assignments[0].1.to_string(), "CAST(source.id AS UInt32)");
-        let MergeIntoAction::Insert { values, .. } = &merge_op.clauses[1].action else {
-            panic!("expected INSERT");
-        };
-        assert_eq!(values[0].to_string(), "CAST(source.id AS UInt32)");
-        Ok(())
     }
 
     #[test]
@@ -2390,7 +2223,7 @@ mod test {
             produce_one_row: false,
             schema: Rc::new(DFSchema::from_unqualified_fields(
                 vec![Field::new("a", DataType::Decimal128(12, 4), true)].into(),
-                std::collections::HashMap::new(),
+                Metadata::default(),
             )?),
         }));
         let plan = LogicalPlan::Projection(Projection::try_new(vec![expr], empty)?);
@@ -2754,7 +2587,7 @@ mod test {
         // gt
         let schema = Rc::new(DFSchema::from_unqualified_fields(
             vec![Field::new("a", DataType::Int64, true)].into(),
-            std::collections::HashMap::new(),
+            Metadata::default(),
         )?);
         let mut rewriter = TypeCoercionRewriter::new(&schema);
         let expr = is_true(lit(12i32).gt(lit(13i64)));
@@ -2765,7 +2598,7 @@ mod test {
         // eq
         let schema = Rc::new(DFSchema::from_unqualified_fields(
             vec![Field::new("a", DataType::Int64, true)].into(),
-            std::collections::HashMap::new(),
+            Metadata::default(),
         )?);
         let mut rewriter = TypeCoercionRewriter::new(&schema);
         let expr = is_true(lit(12i32).eq(lit(13i64)));
@@ -2776,7 +2609,7 @@ mod test {
         // lt
         let schema = Rc::new(DFSchema::from_unqualified_fields(
             vec![Field::new("a", DataType::Int64, true)].into(),
-            std::collections::HashMap::new(),
+            Metadata::default(),
         )?);
         let mut rewriter = TypeCoercionRewriter::new(&schema);
         let expr = is_true(lit(12i32).lt(lit(13i64)));
@@ -2860,7 +2693,7 @@ mod test {
                 Field::new("decimal", DataType::Decimal128(10, 10), true),
             ]
             .into(),
-            std::collections::HashMap::new(),
+            Metadata::default(),
         )?);
 
         let case = Case {
@@ -2956,7 +2789,7 @@ mod test {
                 Field::new("list", DataType::List(inner_field), true),
             ]
             .into(),
-            std::collections::HashMap::new(),
+            Metadata::default(),
         )?);
 
         test_case_expression!(
@@ -3020,7 +2853,7 @@ mod test {
                 Field::new("list", DataType::List(inner_field), true),
             ]
             .into(),
-            std::collections::HashMap::new(),
+            Metadata::default(),
         )?);
 
         // large list and list
@@ -3198,7 +3031,7 @@ mod test {
                 Field::new("ts", DataType::Timestamp(TimeUnit::Nanosecond, None), true),
             ]
             .into(),
-            std::collections::HashMap::new(),
+            Metadata::default(),
         )?;
         let input = Rc::new(LogicalPlan::EmptyRelation(EmptyRelation {
             produce_one_row: false,

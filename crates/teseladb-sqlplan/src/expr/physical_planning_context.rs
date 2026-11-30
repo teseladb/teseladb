@@ -8,42 +8,33 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use crate::common::error::_internal_err as internal_err;
-use crate::common::{HashMap, Result, ScalarValue, TableReference};
+use crate::common::{HashMap, Result, ScalarValue};
 
 /// Context used while converting a logical plan subtree into a physical plan.
 ///
 /// Unlike [`ExecutionProps`](crate::expr::execution_props::ExecutionProps), which
 /// applies to the overall planning and execution of a query, this context can
-/// differ between recursively planned subtrees. It currently carries:
-///
-/// * the state needed to create physical expressions for
-///   [`Expr::ScalarSubquery`] nodes that read from a shared
-///   [`ScalarSubqueryResults`] container, and
-/// * the qualifiers assigned to the [`Expr::LambdaVariable`]s that are in scope.
+/// differ between recursively planned subtrees. It carries the state needed to
+/// create physical expressions for [`Expr::ScalarSubquery`] nodes that read from
+/// a shared [`ScalarSubqueryResults`] container.
 ///
 /// The physical planner builds this context from the set of uncorrelated scalar
 /// subqueries it has scheduled for a subtree. It is then passed explicitly
 /// through `create_physical_expr` so that function can find the slot index for
-/// each [`Subquery`]. While planning the body of a lambda,
-/// `create_physical_expr` extends the context with the lambda's parameters via
-/// [`Self::with_qualified_lambda_variables`].
+/// each [`Subquery`].
 ///
 /// An empty [`PhysicalPlanningContext`] (the [`Default`]) is what every
 /// non-physical-planner caller passes; if such a caller encounters a scalar
 /// subquery, `create_physical_expr` returns a `not_impl_err`.
 ///
 /// [`Expr::ScalarSubquery`]: crate::expr::Expr::ScalarSubquery
-/// [`Expr::LambdaVariable`]: crate::expr::Expr::LambdaVariable
 /// [`Subquery`]: crate::expr::logical_plan::Subquery
 #[derive(Clone, Debug, Default)]
 pub struct PhysicalPlanningContext {
-    /// Behind an `Rc` because the context is cloned for each lambda body that
+    /// Behind an `Rc` because the context is cloned for each subtree that
     /// is planned, and the indexes are the same for the whole subtree.
     indexes: Rc<HashMap<crate::expr::logical_plan::Subquery, SubqueryIndex>>,
     results: ScalarSubqueryResults,
-    /// Maps each lambda variable name in scope to the qualifier generated for
-    /// its lambda during physical planning.
-    lambda_variable_qualifier: HashMap<String, TableReference>,
 }
 
 impl PhysicalPlanningContext {
@@ -54,13 +45,7 @@ impl PhysicalPlanningContext {
         indexes: HashMap<crate::expr::logical_plan::Subquery, SubqueryIndex>,
         results: ScalarSubqueryResults,
     ) -> Self {
-        Self {
-            indexes: Rc::new(indexes),
-            results,
-            lambda_variable_qualifier: HashMap::with_hasher(
-                crate::common::DefaultHashBuilder::default(),
-            ),
-        }
+        Self { indexes: Rc::new(indexes), results }
     }
 
     /// Returns the slot index assigned to `subquery`, if any.
@@ -74,25 +59,6 @@ impl PhysicalPlanningContext {
     /// Returns the shared results container.
     pub fn results(&self) -> &ScalarSubqueryResults {
         &self.results
-    }
-
-    /// Adds a mapping for each variable to the given qualifier. Existing
-    /// variables with conflicting names are shadowed.
-    pub fn with_qualified_lambda_variables(
-        mut self,
-        qualifier: &TableReference,
-        variables: &[String],
-    ) -> Self {
-        for var in variables {
-            self.lambda_variable_qualifier.insert(var.clone(), qualifier.clone());
-        }
-
-        self
-    }
-
-    /// Returns the qualifier of the lambda variable `name`, if it is in scope.
-    pub fn lambda_variable_qualifier(&self, name: &str) -> Option<&TableReference> {
-        self.lambda_variable_qualifier.get(name)
     }
 }
 
@@ -204,20 +170,6 @@ mod tests {
         assert!(results.set(SubqueryIndex::new(0), ScalarValue::Int32(Some(7))).is_err());
 
         Ok(())
-    }
-
-    #[test]
-    fn lambda_variables_shadow_outer_scope() {
-        let outer = TableReference::bare("lambda_1");
-        let inner = TableReference::bare("lambda_2");
-
-        let ctx = PhysicalPlanningContext::default()
-            .with_qualified_lambda_variables(&outer, &["x".to_string(), "y".to_string()])
-            .with_qualified_lambda_variables(&inner, &["y".to_string()]);
-
-        assert_eq!(ctx.lambda_variable_qualifier("x"), Some(&outer));
-        assert_eq!(ctx.lambda_variable_qualifier("y"), Some(&inner));
-        assert_eq!(ctx.lambda_variable_qualifier("z"), None);
     }
 
     #[test]

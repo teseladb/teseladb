@@ -1,7 +1,7 @@
 //! Every option of the session can be set by its key to the text it is shown with, and reads
 //! back the same; a boolean option takes both values; an unknown key or namespace is a configuration error.
 
-use std::collections::HashMap;
+use teseladb_sqlplan::common::HashMap;
 
 use teseladb_sqlplan::common::config::{ConfigEntry, ConfigOptions};
 
@@ -23,7 +23,8 @@ fn every_session_option_takes_back_the_text_it_is_shown_with() {
             set += 1;
         }
     }
-    assert!(set > 50, "only {set} options were set");
+    // The node keeps only the options something reads (D-204): 18 of them have a default value.
+    assert_eq!(set, 18, "options set");
     assert_eq!(values(&options.entries()), values(&defaults.entries()));
 }
 

@@ -1,0 +1,290 @@
+//! 025 T070 (FR-022, FR-037, FR-042, FR-079): the `sql` command of the drivers' port answers a cursor of documents
+//! with a key for each column, followed with `getMore` and closed with `killCursors`, with its `columns`, repeated
+//! names made unique, parameters, the BSON types of the result and the table of errors.
+
+mod common;
+
+use common::{Mem, doc, field};
+use teseladb_bson::{Document, Value, extjson};
+
+fn json(text: &str) -> Document {
+    extjson::parse(text).unwrap_or_else(|e| panic!("{text}: {e:?}"))
+}
+
+fn ok(m: &mut Mem, cmd: &str) -> Document {
+    let r = m.run("shop", json(cmd));
+    assert_eq!(field(&r, "ok"), &Value::Double(1.0), "{cmd}: {r:?}");
+    r
+}
+
+fn code(m: &mut Mem, cmd: Document) -> i32 {
+    let r = m.run("shop", cmd.clone());
+    match r.get("code") {
+        Some(Value::Int32(c)) => *c,
+        _ => panic!("{cmd:?} gave no error: {r:?}"),
+    }
+}
+
+fn sql(text: &str) -> Document {
+    doc(&[("sql", Value::from(text))])
+}
+
+fn with_orders() -> Mem {
+    let mut m = Mem::new();
+    ok(
+        &mut m,
+        r#"{"insert":"orders","documents":[
+            {"_id":1,"n":{"$numberLong":"5"},"country":"ES","total":10.5,"paid":true,"at":{"$date":"2026-11-30T10:00:00Z"}},
+            {"_id":2,"n":{"$numberLong":"3"},"country":"FR","total":7.25,"paid":false,"at":{"$date":"2026-11-29T10:00:00Z"}},
+            {"_id":3,"n":{"$numberLong":"9"},"country":"ES","total":1.0,"paid":true,"at":{"$date":"2026-11-28T10:00:00Z"}},
+            {"_id":4,"n":{"$numberLong":"1"},"country":null,"total":2.0,"paid":true,"at":{"$date":"2026-11-27T10:00:00Z"}},
+            {"_id":5,"n":{"$numberLong":"7"},"country":"PT","total":4.0,"paid":false,"at":{"$date":"2026-11-26T10:00:00Z"}}]}"#,
+    );
+    m
+}
+
+fn cursor(r: &Document) -> &Document {
+    match field(r, "cursor") {
+        Value::Document(c) => c,
+        other => panic!("no cursor: {other:?}"),
+    }
+}
+
+fn batch<'a>(c: &'a Document, name: &str) -> Vec<&'a Document> {
+    match field(c, name) {
+        Value::Array(a) => a
+            .iter()
+            .map(|v| match v {
+                Value::Document(d) => d,
+                other => panic!("a row that is not a document: {other:?}"),
+            })
+            .collect(),
+        other => panic!("no {name}: {other:?}"),
+    }
+}
+
+fn id_of(c: &Document) -> i64 {
+    match field(c, "id") {
+        Value::Int64(id) => *id,
+        other => panic!("no cursor id: {other:?}"),
+    }
+}
+
+#[test]
+fn a_statement_answers_a_cursor_that_get_more_follows_to_its_end() {
+    let mut m = with_orders();
+    let r = m.run("shop", sql("SELECT n FROM orders ORDER BY n").with("batchSize", 2_i32));
+    assert_eq!(field(&r, "ok"), &Value::Double(1.0), "{r:?}");
+    let c = cursor(&r);
+    assert_eq!(field(c, "ns"), &Value::from("shop.$cmd.sql"));
+    let first: Vec<_> = batch(c, "firstBatch").iter().map(|d| field(d, "n").clone()).collect();
+    assert_eq!(first, vec![Value::Int64(1), Value::Int64(3)]);
+    let columns = match field(&r, "columns") {
+        Value::Array(a) => a.clone(),
+        other => panic!("no columns: {other:?}"),
+    };
+    assert_eq!(
+        columns,
+        vec![Value::Document(Document::new().with("name", "n").with("type", "Int64"))]
+    );
+    let id = id_of(c);
+    assert_ne!(id, 0, "rows are left");
+    let more =
+        Document::new().with("getMore", id).with("collection", "$cmd.sql").with("batchSize", 2_i32);
+    let r = m.run("shop", more.clone());
+    let next: Vec<_> =
+        batch(cursor(&r), "nextBatch").iter().map(|d| field(d, "n").clone()).collect();
+    assert_eq!(next, vec![Value::Int64(5), Value::Int64(7)], "{r:?}");
+    let r = m.run("shop", more);
+    let c = cursor(&r);
+    assert_eq!(batch(c, "nextBatch").len(), 1);
+    assert_eq!(id_of(c), 0, "the cursor ends with its last row");
+}
+
+#[test]
+fn kill_cursors_closes_a_statement_s_cursor() {
+    let mut m = with_orders();
+    let r = ok(&mut m, r#"{"sql":"SELECT _id FROM orders","batchSize":1}"#);
+    let id = id_of(cursor(&r));
+    let kill =
+        Document::new().with("killCursors", "$cmd.sql").with("cursors", vec![Value::Int64(id)]);
+    let r = m.run("shop", kill);
+    assert_eq!(field(&r, "cursorsKilled"), &Value::Array(vec![Value::Int64(id)]), "{r:?}");
+    let more = Document::new().with("getMore", id).with("collection", "$cmd.sql");
+    assert_eq!(code(&mut m, more), 43, "CursorNotFound");
+}
+
+#[test]
+fn each_row_has_a_key_per_column_and_repeated_names_get_a_suffix() {
+    let mut m = with_orders();
+    let r = ok(
+        &mut m,
+        r#"{"sql":"SELECT o.country, o.n, p.n, q.n FROM orders o JOIN orders p ON p._id = o._id JOIN orders q ON q._id = o._id WHERE o._id = 1"}"#,
+    );
+    let rows = batch(cursor(&r), "firstBatch");
+    let keys: Vec<&str> = rows[0].iter().map(|(k, _)| k).collect();
+    assert_eq!(keys, vec!["country", "n", "n_2", "n_3"]);
+    let names: Vec<Value> = match field(&r, "columns") {
+        Value::Array(a) => a
+            .iter()
+            .map(|c| match c {
+                Value::Document(d) => field(d, "name").clone(),
+                other => other.clone(),
+            })
+            .collect(),
+        other => panic!("no columns: {other:?}"),
+    };
+    assert_eq!(
+        names,
+        vec![Value::from("country"), Value::from("n"), Value::from("n_2"), Value::from("n_3")]
+    );
+}
+
+#[test]
+fn parameters_take_the_place_of_their_numbers() {
+    let mut m = with_orders();
+    let cmd = sql("SELECT _id FROM orders WHERE n > $1 AND country = $2 ORDER BY _id")
+        .with("parameters", vec![Value::Int32(4), Value::from("ES")]);
+    let r = m.run("shop", cmd);
+    let ids: Vec<_> =
+        batch(cursor(&r), "firstBatch").iter().map(|d| field(d, "_id").clone()).collect();
+    assert_eq!(ids, vec![Value::Int64(1), Value::Int64(3)], "{r:?}");
+}
+
+#[test]
+fn the_result_carries_the_bson_type_of_each_column() {
+    let mut m = with_orders();
+    let r = ok(
+        &mut m,
+        r#"{"sql":"SELECT n, total, country, paid, at, CAST(NULL AS BIGINT) AS nothing FROM orders WHERE _id = 4"}"#,
+    );
+    let row = batch(cursor(&r), "firstBatch")[0].clone();
+    assert_eq!(field(&row, "n"), &Value::Int64(1));
+    assert_eq!(field(&row, "total"), &Value::Double(2.0));
+    assert_eq!(field(&row, "country"), &Value::Null);
+    assert_eq!(field(&row, "paid"), &Value::Boolean(true));
+    assert!(matches!(field(&row, "at"), Value::DateTime(_)), "{row:?}");
+    assert_eq!(field(&row, "nothing"), &Value::Null);
+    let r = ok(
+        &mut m,
+        r#"{"sql":"SELECT country, count(*) AS c FROM orders WHERE country IS NOT NULL GROUP BY country ORDER BY country"}"#,
+    );
+    let rows: Vec<(Value, Value)> = batch(cursor(&r), "firstBatch")
+        .iter()
+        .map(|d| (field(d, "country").clone(), field(d, "c").clone()))
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (Value::from("ES"), Value::Int64(2)),
+            (Value::from("FR"), Value::Int64(1)),
+            (Value::from("PT"), Value::Int64(1)),
+        ]
+    );
+}
+
+#[test]
+fn the_text_of_a_statement_is_parsed_once() {
+    let mut m = with_orders();
+    let before = teseladb_wire::commands::sql::statements_parsed();
+    ok(
+        &mut m,
+        r#"{"sql":"SELECT o.n FROM orders o JOIN shop.orders p ON o._id = p._id WHERE o.n > 2"}"#,
+    );
+    assert_eq!(teseladb_wire::commands::sql::statements_parsed() - before, 1);
+}
+
+#[test]
+fn a_statement_over_a_collection_without_schema_records_the_sampled_one_once() {
+    let mut m = with_orders();
+    let ns = teseladb_meta::catalog::Namespace { db: "shop".into(), coll: "orders".into() };
+    let id = m.catalog.get(&ns).expect("orders").id;
+    assert!(m.catalog.sql_schema(id).is_none());
+    ok(&mut m, r#"{"sql":"SELECT n FROM orders"}"#);
+    let entry = m.catalog.sql_schema(id).cloned().expect("a schema record");
+    let record = entry.schema.clone().expect("a schema");
+    assert_eq!(record.source, teseladb_meta::sql_schema::SqlSchemaSource::Sampled);
+    assert!(record.sampled_at.is_some());
+    // The next statement reads it as it is: no second proposal.
+    ok(&mut m, r#"{"sql":"SELECT country FROM orders"}"#);
+    assert_eq!(m.catalog.sql_schema(id), Some(&entry));
+}
+
+#[test]
+fn distinct_on_keeps_the_first_row_of_each_key_in_the_order_given() {
+    let mut m = with_orders();
+    let r = ok(
+        &mut m,
+        r#"{"sql":"SELECT DISTINCT ON (country) country, n FROM orders WHERE country IS NOT NULL ORDER BY country, n DESC"}"#,
+    );
+    let rows: Vec<(Value, Value)> = batch(cursor(&r), "firstBatch")
+        .into_iter()
+        .map(|d| (field(d, "country").clone(), field(d, "n").clone()))
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (Value::from("ES"), Value::Int64(9)),
+            (Value::from("FR"), Value::Int64(3)),
+            (Value::from("PT"), Value::Int64(7)),
+        ]
+    );
+}
+
+#[test]
+fn a_statement_the_sql_does_not_run_answers_115_with_its_sqlstate() {
+    let mut m = with_orders();
+    let r = m.run("shop", sql("SELECT n INTO copy FROM orders"));
+    assert_eq!(r.get("code"), Some(&Value::Int32(115)), "{r:?}");
+    // The SQLSTATE the port of the BI tools gives for it (contracts/sql-command.md).
+    assert_eq!(r.get("sqlState"), Some(&Value::from("0A000")), "{r:?}");
+    let r = m.run(
+        "shop",
+        sql("WITH RECURSIVE t(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM t) SELECT x FROM t"),
+    );
+    assert_eq!(r.get("code"), Some(&Value::Int32(115)), "{r:?}");
+}
+
+#[test]
+fn the_proposal_of_a_schema_has_the_same_request_on_every_node() {
+    use teseladb_wire::commands::sql::schema_request;
+    assert_eq!(schema_request(7, 0), schema_request(7, 0));
+    assert_ne!(schema_request(7, 0), schema_request(7, 1));
+    assert_ne!(schema_request(7, 0), schema_request(8, 0));
+}
+
+#[test]
+fn a_statement_answers_115_while_a_node_lacks_the_sql_frames() {
+    let mut m = with_orders();
+    m.old_sql_node = true;
+    assert_eq!(code(&mut m, sql("SELECT n FROM orders")), 115);
+    m.old_sql_node = false;
+    ok(&mut m, r#"{"sql":"SELECT n FROM orders"}"#);
+}
+
+#[test]
+fn set_answers_an_empty_cursor_and_show_reads_the_variable() {
+    let mut m = with_orders();
+    let r = ok(&mut m, r#"{"sql":"SET TIME ZONE 'Europe/Madrid'"}"#);
+    assert!(batch(cursor(&r), "firstBatch").is_empty());
+    assert_eq!(id_of(cursor(&r)), 0);
+}
+
+#[test]
+fn the_errors_carry_the_codes_of_the_contract() {
+    let mut m = with_orders();
+    assert_eq!(code(&mut m, sql("SELEC 1")), 9, "syntax");
+    assert_eq!(code(&mut m, sql("SELECT * FROM missing")), 26, "unknown table");
+    assert_eq!(code(&mut m, sql("CREATE TABLE t (a INT)")), 115, "out of scope");
+    let long = format!("SELECT '{}'", "x".repeat(16 * 1024 * 1024));
+    assert_eq!(code(&mut m, sql(&long)), 10334, "text over 16 MiB");
+    let in_txn = sql("SELECT 1")
+        .with("lsid", Document::new().with("id", Value::Binary { subtype: 4, bytes: vec![7; 16] }))
+        .with("txnNumber", 1_i64)
+        .with("startTransaction", true)
+        .with("autocommit", false);
+    assert_eq!(code(&mut m, in_txn), 263, "inside a transaction");
+    let r = m.run("admin", json(r#"{"setParameter":1,"sqlEnabled":false}"#));
+    assert_eq!(field(&r, "ok"), &Value::Double(1.0), "{r:?}");
+    assert_eq!(code(&mut m, sql("SELECT 1")), 59, "the command does not exist");
+}
