@@ -52,7 +52,12 @@ impl FlightEngine for Engine {
         vec!["s".into()]
     }
 
-    fn tables(&mut self) -> Vec<TableEntry> {
+    fn tables(
+        &mut self,
+        _schema: &dyn Fn(&str) -> bool,
+        _table: &dyn Fn(&TableEntry) -> bool,
+        _columns: bool,
+    ) -> Vec<TableEntry> {
         vec![TableEntry {
             schema: "s".into(),
             name: "t".into(),

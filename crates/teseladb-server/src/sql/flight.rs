@@ -834,6 +834,20 @@ impl NodeFlight {
         }
     }
 
+    /// The columns of table `name` of database `db`, from a statement of no rows on it; none when it cannot be
+    /// described.
+    fn table_columns(&mut self, db: &str, name: &str) -> SchemaRef {
+        let text = format!("SELECT * FROM {}.{}", quoted(db), quoted(name));
+        match self.start(&describe_text(&text), Vec::new()) {
+            Ok(mut started) => {
+                let schema = ports::arrow_schema_of(&started.cursor);
+                started.cursor.close(&mut *self.exec.borrow_mut());
+                schema.unwrap_or_else(|_| Rc::new(Schema::empty()))
+            }
+            Err(_) => Rc::new(Schema::empty()),
+        }
+    }
+
     /// The names of the first batch of a listing command's reply.
     fn listed(reply: &Document) -> Vec<Document> {
         let batch = match reply.get("cursor").and_then(Value::as_document) {
@@ -935,28 +949,38 @@ impl FlightEngine for NodeFlight {
             .collect()
     }
 
-    fn tables(&mut self) -> Vec<TableEntry> {
+    fn tables(
+        &mut self,
+        schema: &dyn Fn(&str) -> bool,
+        table: &dyn Fn(&TableEntry) -> bool,
+        columns: bool,
+    ) -> Vec<TableEntry> {
         let mut out = Vec::new();
-        for db in self.schemas() {
+        // Only the databases and tables the command keeps are listed and, when it asks, described: describing a
+        // table plans a statement on it (and may sample its documents).
+        for db in self.schemas().into_iter().filter(|db| schema(db.as_str())) {
             let list =
                 Document::new().with("listCollections", 1).with("authorizedCollections", true);
             let reply = self.run_admin(&db, list);
-            for entry in NodeFlight::listed(&reply) {
-                let name = text_of(&entry, "name");
+            for listed in NodeFlight::listed(&reply) {
+                let name = text_of(&listed, "name");
                 if name.is_empty() || name.starts_with("system.") {
                     continue;
                 }
-                let kind = if text_of(&entry, "type") == "view" { "VIEW" } else { "TABLE" };
-                let text = format!("SELECT * FROM {}.{}", quoted(&db), quoted(&name));
-                let columns = match self.start(&describe_text(&text), Vec::new()) {
-                    Ok(mut started) => {
-                        let schema = ports::arrow_schema_of(&started.cursor);
-                        started.cursor.close(&mut *self.exec.borrow_mut());
-                        schema.unwrap_or_else(|_| Rc::new(Schema::empty()))
-                    }
-                    Err(_) => Rc::new(Schema::empty()),
+                let kind = if text_of(&listed, "type") == "view" { "VIEW" } else { "TABLE" };
+                let mut entry = TableEntry {
+                    schema: db.clone(),
+                    name,
+                    kind: kind.to_owned(),
+                    columns: Rc::new(Schema::empty()),
                 };
-                out.push(TableEntry { schema: db.clone(), name, kind: kind.to_owned(), columns });
+                if !table(&entry) {
+                    continue;
+                }
+                if columns {
+                    entry.columns = self.table_columns(&db, &entry.name);
+                }
+                out.push(entry);
             }
         }
         out
