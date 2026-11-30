@@ -6,6 +6,7 @@ mod sql;
 
 use sql::{Catalogue, sorted, tables, text_rows};
 use teseladb_columns::account::MemoryAccount;
+use teseladb_sqlexec::error::{EXCEEDED_MEMORY_LIMIT, code_of};
 use teseladb_sqlexec::operator::StatementEnv;
 
 #[test]
@@ -64,6 +65,40 @@ fn an_aggregation_whose_states_grow_with_long_strings_spills_before_passing_the_
             }
         }
     }
+}
+
+/// An aggregation without keys whose one list state grows with the strings it takes in: some 1.8 MB of them.
+const KEYLESS_LIST: &str =
+    "SELECT cardinality(array_agg(concat(repeat(device, 300), _id))) FROM events";
+
+#[test]
+fn an_aggregation_without_keys_past_the_operator_limit_is_bound_only_by_the_statement_limit() {
+    // Decision of the main session on C6's question: one group cannot spill, so the operator's limit does not end
+    // it with 146; it holds its state up to the statement's limit.
+    let catalogue = Catalogue::operators();
+    let (expected, _) = catalogue.run_in(KEYLESS_LIST, Some(97), &sql::env()).expect("a run");
+    assert_eq!(text_rows(&expected).len(), 1);
+    for units in [None, Some(7u64), Some(97)] {
+        let account = MemoryAccount::new(1 << 34);
+        let limited = StatementEnv::new(1_700_000_000_000_000, 42, account.clone())
+            .with_operator_memory_limit(64 << 10);
+        let (out, _) = catalogue
+            .run_in(KEYLESS_LIST, units, &limited)
+            .unwrap_or_else(|e| panic!("{units:?}: the operator limit alone ended it: {e}"));
+        assert_eq!(text_rows(&out), text_rows(&expected), "{units:?}");
+        assert!(account.peak() > 64 << 10, "{units:?}: the state was held past the operator limit");
+    }
+}
+
+#[test]
+fn an_aggregation_without_keys_past_the_statement_limit_fails_with_exceeded_memory_limit() {
+    let catalogue = Catalogue::operators();
+    let small = StatementEnv::new(1_700_000_000_000_000, 42, MemoryAccount::new(256 << 10))
+        .with_operator_memory_limit(64 << 10);
+    let error = catalogue
+        .run_in(KEYLESS_LIST, Some(97), &small)
+        .expect_err("1.8 MB of strings do not fit in a statement of 256 KiB");
+    assert_eq!(code_of(&error), Some(EXCEEDED_MEMORY_LIMIT), "{error}");
 }
 
 #[test]
