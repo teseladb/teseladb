@@ -549,6 +549,12 @@ pub fn status() -> Document {
         // coordinator: what a statement that ended must not leave behind (025 FR-025).
         .with("cursors", count(super::cursor::open_statements()))
         .with("fragments", count(crate::sql_host::fragments_running()))
+        // The pieces read away from their fragment, by where they read: this node's replicas (a statement whose read
+        // preference reads replicas, T074b) or the leaders (FR-045).
+        .with("piecesAway", {
+            let (replicas, leaders) = crate::sql_host::pieces_away_by_source();
+            Document::new().with("replicas", count(replicas)).with("leaders", count(leaders))
+        })
         .with("spillBytes", count(spilled_by_operator().values().sum()))
         .with("spillFiles", count(spill_files()))
         .with("memoryBytes", count(SHARD_MEMORY.iter().map(|m| m.load(Ordering::Relaxed)).sum()))

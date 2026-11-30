@@ -414,6 +414,21 @@ pub fn pieces_read() -> (u64, u64, u64) {
     )
 }
 
+/// Pieces read away from their fragment (FR-045) on this node's replicas, for a statement whose read preference reads
+/// replicas (T074b), and on the leaders, since the process started.
+static PIECES_AWAY_ON_REPLICAS: AtomicU64 = AtomicU64::new(0);
+static PIECES_AWAY_ON_LEADERS: AtomicU64 = AtomicU64::new(0);
+
+/// The pieces this node read away from their fragment, on a reactor or a fold thread, since it started (FR-045): from
+/// its replicas, as a statement whose read preference reads replicas asks (T074b), and from the leaders
+/// (`serverStatus.sql.piecesAway`).
+pub fn pieces_away_by_source() -> (u64, u64) {
+    (
+        PIECES_AWAY_ON_REPLICAS.load(Ordering::Relaxed),
+        PIECES_AWAY_ON_LEADERS.load(Ordering::Relaxed),
+    )
+}
+
 /// A piece of a fragment in the node's common queue (FR-045): the piece, where what it reads goes, and whether its
 /// fragment ended.
 struct AwayJob {
@@ -491,7 +506,11 @@ fn plan_away(
     let (functions, config, env) = statement_tools(&spec, rows)?;
     // As where its fragment runs: at its mark, from the view that applied it, or from this node's replica for a
     // statement whose read preference reads replicas (FR-023, FR-045, T074b).
-    PieceRead::of(piece.mark, &spec.statement).apply(&mut backend);
+    let read = PieceRead::of(piece.mark, &spec.statement);
+    read.apply(&mut backend);
+    let source =
+        if read.replica.is_some() { &PIECES_AWAY_ON_REPLICAS } else { &PIECES_AWAY_ON_LEADERS };
+    source.fetch_add(1, Ordering::Relaxed);
     if let Some((root, schema)) =
         statistics_piece(&mut backend, &spec, &piece.span, piece.mark, (&functions, &config))
     {
