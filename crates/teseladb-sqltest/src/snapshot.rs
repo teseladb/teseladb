@@ -47,6 +47,22 @@ macro_rules! assert_snapshot {
 
 pub use crate::assert_snapshot;
 
+/// Asserts that a value, shown the way a debugger shows it with each part on its line, is the text written after
+/// the `@`.
+#[macro_export]
+macro_rules! assert_debug_snapshot {
+    ($value:expr, @$literal:literal $(,)?) => {{
+        let shown = $crate::snapshot::shown(&format!("{:#?}", $value));
+        let expected = $crate::snapshot::expected($literal);
+        assert_eq!(
+            shown, expected,
+            "the value is not its snapshot:\n{shown}\n--- its snapshot:\n{expected}"
+        );
+    }};
+}
+
+pub use crate::assert_debug_snapshot;
+
 #[cfg(test)]
 mod tests {
     use super::{expected, shown};
@@ -83,5 +99,20 @@ mod tests {
     #[should_panic(expected = "the value is not its snapshot")]
     fn a_value_that_shows_another_text_fails() {
         assert_snapshot!("  indented", @"indented");
+    }
+
+    #[test]
+    fn a_value_shown_as_a_debugger_shows_it_is_compared_with_its_snapshot() {
+        crate::assert_debug_snapshot!(vec!["pre", "post"], @r#"
+        [
+            "pre",
+            "post",
+        ]
+        "#);
+        crate::assert_debug_snapshot!(Some(3), @"
+        Some(
+            3,
+        )
+        ");
     }
 }

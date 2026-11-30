@@ -28,5 +28,5 @@ mod yaml;
 pub use error::{Error, ErrorKind};
 pub use parse::{Limits, parse, parse_with};
 pub use value::{Number, Object, Value};
-pub use write::{WriteError, to_string, write_into};
+pub use write::{WriteError, to_string, to_string_pretty, write_into};
 pub use yaml::{MAX_YAML_DEPTH, MAX_YAML_SIZE, YamlError, YamlErrorKind, parse_yaml};

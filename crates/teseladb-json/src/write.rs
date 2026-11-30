@@ -37,6 +37,60 @@ pub fn to_string(v: &Value) -> Result<String, WriteError> {
     Ok(out)
 }
 
+/// JSON of a value for a person to read: each value of an object and of an array on a line of its own, two
+/// spaces deeper for each level, and a space after the colon of a key. What is empty stays on one line.
+///
+/// # Errors
+///
+/// As [`to_string`].
+pub fn to_string_pretty(v: &Value) -> Result<String, WriteError> {
+    let mut out = String::new();
+    write_pretty(v, 0, &mut out)?;
+    Ok(out)
+}
+
+/// Starts a line at a depth.
+fn line(depth: usize, out: &mut String) {
+    out.push('\n');
+    for _ in 0..depth {
+        out.push_str("  ");
+    }
+}
+
+fn write_pretty(v: &Value, depth: usize, out: &mut String) -> Result<(), WriteError> {
+    match v {
+        Value::Array(values) if !values.is_empty() => {
+            out.push('[');
+            for (place, value) in values.iter().enumerate() {
+                if place > 0 {
+                    out.push(',');
+                }
+                line(depth + 1, out);
+                write_pretty(value, depth + 1, out)?;
+            }
+            line(depth, out);
+            out.push(']');
+        }
+        Value::Object(object) if !object.is_empty() => {
+            out.push('{');
+            for (place, (key, value)) in object.iter().enumerate() {
+                if place > 0 {
+                    out.push(',');
+                }
+                line(depth + 1, out);
+                write_str(key, out);
+                out.push_str(": ");
+                write_pretty(value, depth + 1, out)?;
+            }
+            line(depth, out);
+            out.push('}');
+        }
+        // A value with nothing inside is written as the compact form writes it.
+        _ => write_into(v, out)?,
+    }
+    Ok(())
+}
+
 fn valid_integer(s: &str) -> bool {
     let digits = s.strip_prefix('-').unwrap_or(s);
     let b = digits.as_bytes();
