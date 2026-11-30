@@ -153,6 +153,9 @@ impl std::fmt::Debug for SqlJob {
     }
 }
 
+/// A place of the node's queue of statements ([`Backend::sql_place`]), let go when dropped.
+pub type SqlPlace = Box<dyn std::any::Any>;
+
 /// What a statement answers: its columns (name and type) and its rows as documents.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SqlAnswer {
@@ -529,7 +532,7 @@ fn table_of_statement<B: Backend + ?Sized>(
 /// The schema of a collection that has no record (FR-019): that of its validator's `$jsonSchema`, or a sample of its
 /// documents, proposed once as its record with a request every node makes the same; then the record the catalogue
 /// applied, which may be another statement's. A backend that keeps none gives the one computed here.
-fn record_schema<B: Backend + ?Sized>(
+pub(crate) fn record_schema<B: Backend + ?Sized>(
     ctx: &mut Ctx<'_, B>,
     entry: &teseladb_meta::catalog::CollectionEntry,
     found: Option<SqlSchemaEntry>,
@@ -553,9 +556,45 @@ fn record_schema<B: Backend + ?Sized>(
     let record = teseladb_sql::catalog::record_of(&computed).map_err(bad)?;
     let expected_version = found.as_ref().map_or(0, |e| e.version);
     let request = schema_request(entry.id, expected_version);
-    ctx.backend.propose_sql_schema(entry.id, expected_version, record.clone(), request)?;
+    ctx.backend.propose_sql_schema(entry.id, expected_version, Some(record.clone()), request)?;
     let applied = ctx.backend.sql_schema(entry.id).filter(|e| e.schema.is_some());
     Ok(applied.or(Some(SqlSchemaEntry { version: expected_version + 1, schema: Some(record) })))
+}
+
+/// At most `n` documents of collection `entry` as BSON, the measurements of a time series unpacked: what a schema is
+/// sampled from (FR-019).
+pub(crate) fn sample_of<B: Backend + ?Sized>(
+    ctx: &mut Ctx<'_, B>,
+    entry: &teseladb_meta::catalog::CollectionEntry,
+    n: usize,
+    concern: ReadConcern,
+) -> Result<Vec<Vec<u8>>, CommandError> {
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    if super::query::reads_measurements(entry, ctx.cmd)? {
+        let mut documents = Vec::new();
+        super::query::for_each_doc(
+            ctx.backend,
+            (entry, ctx.cmd),
+            &Document::new(),
+            None,
+            None,
+            concern,
+            |_, bytes| {
+                documents.push(bytes.to_vec());
+                Ok(documents.len() < n)
+            },
+        )?;
+        return Ok(documents);
+    }
+    let (start, end) = super::query::documents_of(entry);
+    Ok(ctx
+        .backend
+        .scan(&start, &end, n, concern)?
+        .into_iter()
+        .map(|(_, stored)| teseladb_keys::stored::strip(stored))
+        .collect())
 }
 
 /// The request of the proposal of a schema record for collection `collection` at `expected_version`

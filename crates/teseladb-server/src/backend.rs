@@ -2397,18 +2397,31 @@ impl Backend for ServerBackend {
         self.h.routes.sql_frames()
     }
 
+    fn sql_place(
+        &mut self,
+        params: &teseladb_wire::commands::server_params::SqlParams,
+    ) -> Result<Option<teseladb_wire::commands::sql::SqlPlace>, CommandError> {
+        // A thread that is not the engine's (a command-line tool, a unit test) has no queue to wait in.
+        if !teseladb_io::engine::wait::in_engine_thread() {
+            return Ok(None);
+        }
+        let limit = crate::sql::admission::limit_of(params);
+        let permit = crate::sql::admission::acquire(limit, self.max_until)
+            .map_err(|e| teseladb_wire::commands::sql::command_error(&e))?;
+        Ok(Some(Box::new(permit)))
+    }
+
     fn propose_sql_schema(
         &mut self,
         collection: u32,
         expected_version: u64,
-        schema: teseladb_meta::sql_schema::SqlSchemaRecord,
+        schema: Option<teseladb_meta::sql_schema::SqlSchemaRecord>,
         request: u64,
     ) -> Result<(), CommandError> {
         // The same request on every node (a fixed origin and the proposal's digest): statements of several nodes
         // that compute the record at once propose one change, which Group 0 applies once.
         let req = RequestId { origin: NodeId(0), id: request };
-        let cmd =
-            CatalogCommand::SetSqlSchema { collection, expected_version, schema: Some(schema) };
+        let cmd = CatalogCommand::SetSqlSchema { collection, expected_version, schema };
         match self.group0_change(CatalogReq::WriteOnce { req, cmd }) {
             Ok(Ok(_)) => Ok(()),
             Ok(Err(Group0Error::NotEveryNodeRunsIt)) => Err(CommandError::new(

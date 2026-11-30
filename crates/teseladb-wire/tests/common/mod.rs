@@ -277,6 +277,8 @@ pub struct Mem {
     pub archive_ready: bool,
     /// A node of the cluster runs a version without the SQL frames (025 FR-056).
     pub old_sql_node: bool,
+    /// The places of the queue of SQL statements taken (025 FR-038).
+    pub sql_places: usize,
     /// The tenants whose `archiveEnabled` switch is on (025 FR-079).
     pub archive_tenants: Vec<u32>,
     /// The access list of every tenant (007 FR-035).
@@ -840,6 +842,14 @@ impl Backend for Mem {
 
     fn sql_frames(&mut self) -> bool {
         !self.old_sql_node
+    }
+
+    fn sql_place(
+        &mut self,
+        _params: &teseladb_wire::commands::server_params::SqlParams,
+    ) -> Result<Option<teseladb_wire::commands::sql::SqlPlace>, CommandError> {
+        self.sql_places += 1;
+        Ok(Some(Box::new(())))
     }
 
     fn gate_everywhere(

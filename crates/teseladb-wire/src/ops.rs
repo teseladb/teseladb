@@ -1176,10 +1176,17 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         &mut self,
         collection: u32,
         expected_version: u64,
-        schema: teseladb_meta::sql_schema::SqlSchemaRecord,
+        schema: Option<teseladb_meta::sql_schema::SqlSchemaRecord>,
         request: u64,
     ) -> Result<(), CommandError> {
         self.inner.propose_sql_schema(collection, expected_version, schema, request)
+    }
+
+    fn sql_place(
+        &mut self,
+        params: &crate::commands::server_params::SqlParams,
+    ) -> Result<Option<crate::commands::sql::SqlPlace>, CommandError> {
+        self.inner.sql_place(params)
     }
 
     fn scan_columns(
