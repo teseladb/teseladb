@@ -83,6 +83,14 @@ pub struct AggregateSpec {
     pub args: Vec<ExprSpec>,
     /// The name of its output.
     pub name: String,
+    /// Whether it takes each distinct value of its arguments once.
+    pub distinct: bool,
+    /// Whether it leaves out nulls (`IGNORE NULLS`).
+    pub ignore_nulls: bool,
+    /// The order of the values it takes (`ORDER BY` inside the call).
+    pub order: Vec<OrderSpec>,
+    /// Its `FILTER (WHERE ...)`.
+    pub filter: Option<ExprSpec>,
 }
 
 /// A key of an order.
@@ -101,8 +109,8 @@ pub struct OrderSpec {
 pub enum PartialSpec {
     /// A partial aggregation by `group_by`.
     Aggregate {
-        /// The keys of the groups.
-        group_by: Vec<ExprSpec>,
+        /// The keys of the groups, with their names.
+        group_by: Vec<(String, ExprSpec)>,
         /// The aggregates.
         aggregates: Vec<AggregateSpec>,
     },
@@ -352,6 +360,35 @@ fn expr_array(list: &[ExprSpec]) -> Value {
     Value::Array(list.iter().map(ExprSpec::to_value).collect())
 }
 
+fn order_array(order: &[OrderSpec]) -> Value {
+    Value::Array(
+        order
+            .iter()
+            .map(|key| {
+                let mut item = Document::new();
+                item.push("expr", key.expr.to_value());
+                item.push("desc", key.descending);
+                item.push("nullsFirst", key.nulls_first);
+                Value::Document(item)
+            })
+            .collect(),
+    )
+}
+
+fn orders(values: &[Value]) -> Result<Vec<OrderSpec>> {
+    values
+        .iter()
+        .map(|value| {
+            let item = document(value, "order")?;
+            Ok(OrderSpec {
+                expr: ExprSpec::from_value(get(item, "expr")?, "expr")?,
+                descending: boolean(item, "desc")?,
+                nulls_first: boolean(item, "nullsFirst")?,
+            })
+        })
+        .collect()
+}
+
 impl FragmentSpec {
     /// The specification as a document.
     pub fn to_document(&self) -> Document {
@@ -401,7 +438,14 @@ impl FragmentSpec {
             let mut part = Document::new();
             match partial {
                 PartialSpec::Aggregate { group_by, aggregates } => {
-                    part.push("groupBy", expr_array(group_by));
+                    let keys: Vec<ExprSpec> = group_by.iter().map(|(_, key)| key.clone()).collect();
+                    part.push("groupBy", expr_array(&keys));
+                    part.push(
+                        "groupNames",
+                        Value::Array(
+                            group_by.iter().map(|(name, _)| Value::String(name.clone())).collect(),
+                        ),
+                    );
                     let list = aggregates
                         .iter()
                         .map(|aggregate| {
@@ -409,23 +453,19 @@ impl FragmentSpec {
                             item.push("fn", aggregate.function.clone());
                             item.push("args", expr_array(&aggregate.args));
                             item.push("name", aggregate.name.clone());
+                            item.push("distinct", aggregate.distinct);
+                            item.push("ignoreNulls", aggregate.ignore_nulls);
+                            item.push("order", order_array(&aggregate.order));
+                            if let Some(filter) = &aggregate.filter {
+                                item.push("filter", filter.to_value());
+                            }
                             Value::Document(item)
                         })
                         .collect();
                     part.push("aggregates", Value::Array(list));
                 }
                 PartialSpec::TopK { order, limit } => {
-                    let list = order
-                        .iter()
-                        .map(|key| {
-                            let mut item = Document::new();
-                            item.push("expr", key.expr.to_value());
-                            item.push("desc", key.descending);
-                            item.push("nullsFirst", key.nulls_first);
-                            Value::Document(item)
-                        })
-                        .collect();
-                    part.push("order", Value::Array(list));
+                    part.push("order", order_array(order));
                     part.push("limit", Value::Int64(*limit));
                 }
             }
@@ -514,25 +554,27 @@ impl FragmentSpec {
                                 function: string(item, "fn")?,
                                 args: exprs(array(item, "args")?, "argument")?,
                                 name: string(item, "name")?,
+                                distinct: boolean(item, "distinct")?,
+                                ignore_nulls: boolean(item, "ignoreNulls")?,
+                                order: orders(array(item, "order")?)?,
+                                filter: item
+                                    .get("filter")
+                                    .map(|value| ExprSpec::from_value(value, "filter"))
+                                    .transpose()?,
                             })
                         })
                         .collect::<Result<Vec<_>>>()?;
+                    let keys = exprs(array(part, "groupBy")?, "key")?;
+                    let names = strings(part, "groupNames")?;
+                    if names.len() != keys.len() {
+                        return Err(bad("groupNames"));
+                    }
                     Some(PartialSpec::Aggregate {
-                        group_by: exprs(array(part, "groupBy")?, "key")?,
+                        group_by: names.into_iter().zip(keys).collect(),
                         aggregates,
                     })
                 } else {
-                    let order = array(part, "order")?
-                        .iter()
-                        .map(|value| {
-                            let item = document(value, "order")?;
-                            Ok(OrderSpec {
-                                expr: ExprSpec::from_value(get(item, "expr")?, "expr")?,
-                                descending: boolean(item, "desc")?,
-                                nulls_first: boolean(item, "nullsFirst")?,
-                            })
-                        })
-                        .collect::<Result<Vec<_>>>()?;
+                    let order = orders(array(part, "order")?)?;
                     Some(PartialSpec::TopK { order, limit: int(part, "limit")? })
                 }
             }
@@ -590,10 +632,12 @@ impl FragmentSpec {
         all.extend(self.out.keys.iter());
         match &self.partial {
             Some(PartialSpec::Aggregate { group_by, aggregates }) => {
-                all.extend(group_by.iter());
+                all.extend(group_by.iter().map(|(_, key)| key));
                 for aggregate in aggregates {
                     out.push(aggregate.function.as_str());
                     all.extend(aggregate.args.iter());
+                    all.extend(aggregate.order.iter().map(|key| &key.expr));
+                    all.extend(aggregate.filter.iter());
                 }
             }
             Some(PartialSpec::TopK { order, .. }) => all.extend(order.iter().map(|key| &key.expr)),

@@ -28,7 +28,7 @@ use teseladb_columns::row::{RowConverter, SortField};
 use teseladb_sqlplan::common::config::ConfigOptions;
 use teseladb_sqlplan::common::format::DEFAULT_CAST_OPTIONS;
 use teseladb_sqlplan::common::{Result, ScalarValue, SqlError};
-use teseladb_sqlplan::expr::{Operator, ScalarUDF};
+use teseladb_sqlplan::expr::{AggregateUDF, Operator, ScalarUDF};
 use teseladb_sqlplan::expr_common::signature::Volatility;
 
 use crate::error;
@@ -111,10 +111,12 @@ pub fn is_structural(name: &str) -> bool {
     name.starts_with('$')
 }
 
-/// The scalar functions of the node by their names and aliases, which a fragment's calls are looked up in.
+/// The scalar and aggregate functions of the node by their names and aliases, which a fragment's calls are looked up
+/// in.
 #[derive(Debug, Clone, Default)]
 pub struct NodeFunctions {
     scalars: BTreeMap<String, Rc<ScalarUDF>>,
+    aggregates: BTreeMap<String, Rc<AggregateUDF>>,
 }
 
 impl NodeFunctions {
@@ -140,13 +142,18 @@ impl NodeFunctions {
         self.scalars.get(name)
     }
 
-    /// Whether the node knows `name`: a function, or a kind of expression.
+    /// The aggregate function `name`.
+    pub fn aggregate(&self, name: &str) -> Option<&Rc<AggregateUDF>> {
+        self.aggregates.get(name)
+    }
+
+    /// Whether the node knows `name`: a function, an aggregate function, or a kind of expression.
     pub fn knows(&self, name: &str) -> bool {
-        is_structural(name) || self.scalars.contains_key(name)
+        is_structural(name) || self.scalars.contains_key(name) || self.aggregates.contains_key(name)
     }
 }
 
-/// Every scalar function of the node.
+/// Every scalar and aggregate function of the node.
 pub fn node_functions() -> NodeFunctions {
     let mut functions = NodeFunctions::default();
     for function in teseladb_sqlfn::scalar::all_default_functions()
@@ -154,6 +161,13 @@ pub fn node_functions() -> NodeFunctions {
         .chain(teseladb_sqlfn::scalar::nested::all_default_nested_functions())
     {
         functions.insert(function);
+    }
+    for function in teseladb_sqlfn::aggregate::all_default_aggregate_functions() {
+        for name in
+            std::iter::once(function.name()).chain(function.aliases().iter().map(String::as_str))
+        {
+            functions.aggregates.insert(name.to_owned(), Rc::clone(&function));
+        }
     }
     functions
 }

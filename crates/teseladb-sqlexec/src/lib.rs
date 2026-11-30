@@ -15,6 +15,7 @@ pub mod fragment;
 pub mod fragment_expr;
 pub mod fragment_plan;
 pub mod join;
+pub mod leaf;
 pub mod limit;
 pub mod operator;
 /// The physical expressions: what gives a value for each row of a batch, and the aggregates and window functions over them.

@@ -63,17 +63,29 @@ fn sample(partial: Option<PartialSpec>) -> FragmentSpec {
 
 fn aggregate() -> PartialSpec {
     PartialSpec::Aggregate {
-        group_by: vec![column("user")],
+        group_by: vec![("user".to_owned(), column("user"))],
         aggregates: vec![
             AggregateSpec {
                 function: "sum".to_owned(),
                 args: vec![column("total")],
                 name: "total".to_owned(),
+                distinct: false,
+                ignore_nulls: false,
+                order: Vec::new(),
+                filter: Some(column("kept")),
             },
             AggregateSpec {
                 function: "count".to_owned(),
                 args: Vec::new(),
                 name: "rows".to_owned(),
+                distinct: true,
+                ignore_nulls: true,
+                order: vec![OrderSpec {
+                    expr: column("total"),
+                    descending: true,
+                    nulls_first: false,
+                }],
+                filter: None,
             },
         ],
     }

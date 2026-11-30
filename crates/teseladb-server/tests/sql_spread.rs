@@ -39,6 +39,14 @@ fn main() {
                 "a_statement_over_a_three_node_cluster_gives_the_same_rows_on_every_node",
                 a_statement_over_a_three_node_cluster_gives_the_same_rows_on_every_node,
             ),
+            (
+                "the_partial_aggregation_runs_in_the_fragments_and_only_their_states_cross",
+                the_partial_aggregation_runs_in_the_fragments_and_only_their_states_cross,
+            ),
+            (
+                "a_write_committed_after_the_statements_mark_is_seen_by_no_fragment",
+                a_write_committed_after_the_statements_mark_is_seen_by_no_fragment,
+            ),
         ],
         &[("node", |a| config(a.join.clone()))],
     );
@@ -70,7 +78,58 @@ fn statements() -> Vec<(&'static str, Vec<Document>)> {
             "SELECT a._id FROM events AS a JOIN events AS b ON a._id = b._id + 1 WHERE a._id < 4 ORDER BY a._id",
             ids(1..4),
         ),
+        (
+            "SELECT _id % 3 AS g, count(*) AS n FROM events GROUP BY _id % 3 ORDER BY g",
+            (0..3)
+                .map(|g| {
+                    Document::new()
+                        .with("g", Value::Int64(g))
+                        .with("n", Value::Int64(i64::from(ROWS) / 3))
+                })
+                .collect(),
+        ),
+        (
+            "SELECT _id FROM events ORDER BY v DESC LIMIT 3",
+            vec![2999, 2998, 2997]
+                .into_iter()
+                .map(|i| Document::new().with("_id", Value::Int64(i)))
+                .collect(),
+        ),
     ]
+}
+
+/// FR-043, FR-047, T224: the partial aggregation runs in the fragments, so what crosses into the coordinator are the
+/// states of the groups of each fragment, not the rows.
+#[cfg(target_os = "linux")]
+fn the_partial_aggregation_runs_in_the_fragments_and_only_their_states_cross() {
+    let node =
+        Node::start(NodeConfig { cores: Some(4), ..config(Vec::new()) }, DiskPlace::Memory, None)
+            .expect("a node");
+    assert!(node.wait_ready(READY));
+    load(&node);
+    let mut c = Client::new(&node);
+    let (fragments, _) = teseladb_server::sql_host::fragments_run();
+    let before = teseladb_server::sql_dist::rows_gathered();
+    let got = rows(&mut c, "SELECT count(*) AS n, sum(v) AS s FROM events");
+    let total: i64 = (0..i64::from(ROWS)).map(|i| i * 10).sum();
+    let want =
+        Document::new().with("n", Value::Int64(i64::from(ROWS))).with("s", Value::Int64(total));
+    assert_eq!(got, Ok(vec![want]));
+    let (after, _) = teseladb_server::sql_host::fragments_run();
+    let crossed = teseladb_server::sql_dist::rows_gathered() - before;
+    assert!(after > fragments, "no fragment ran");
+    // One state row per fragment.
+    assert!(
+        crossed <= after - fragments,
+        "{crossed} rows crossed for {} fragments",
+        after - fragments
+    );
+    let before = teseladb_server::sql_dist::rows_gathered();
+    let got = rows(&mut c, "SELECT _id FROM events ORDER BY v DESC LIMIT 3");
+    assert_eq!(got.map(|r| r.len()), Ok(3));
+    let crossed = teseladb_server::sql_dist::rows_gathered() - before;
+    assert!(crossed <= 3 * 4, "{crossed} rows crossed for a top 3");
+    node.stop();
 }
 
 /// The rows `sql` gives through `c`, or its error.
@@ -152,6 +211,39 @@ fn a_statement_over_a_three_node_cluster_gives_the_same_rows_on_every_node() {
         }
     }
     assert!(others.into_iter().chain([first]).map(|p| p.stop()).all(|s| s.success()));
+}
+
+/// FR-023: every fragment of a statement reads its range at the statement's one mark, chosen by its coordinator
+/// before any fragment runs: a document written after it, before the fragments read, is in no fragment's rows.
+#[cfg(target_os = "linux")]
+fn a_write_committed_after_the_statements_mark_is_seen_by_no_fragment() {
+    let node =
+        Node::start(NodeConfig { cores: Some(4), ..config(Vec::new()) }, DiskPlace::Memory, None)
+            .expect("a node");
+    assert!(node.wait_ready(READY));
+    load(&node);
+    let port = node.client_port();
+    teseladb_server::sql_host::hold_fragments();
+    let counted = std::thread::spawn(move || {
+        rows(&mut Client::new(&port), "SELECT count(*) AS n FROM events")
+    });
+    // The statement chose its mark and sent its fragments, which wait here before they read.
+    let end = Instant::now() + READY;
+    while teseladb_server::sql_host::fragments_held() == 0 {
+        assert!(Instant::now() < end, "no fragment of the statement came");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut c = Client::new(&node);
+    let insert = Document::new().with("insert", "events").with("documents", docs(ROWS..ROWS + 1));
+    let r = c.run(DB, insert);
+    assert!(ok(&r), "{r:?}");
+    teseladb_server::sql_host::release_fragments();
+    let got = counted.join().expect("the statement's thread");
+    assert_eq!(got, Ok(vec![Document::new().with("n", Value::Int64(i64::from(ROWS)))]));
+    // A statement after the write sees it.
+    let after = rows(&mut c, "SELECT count(*) AS n FROM events");
+    assert_eq!(after, Ok(vec![Document::new().with("n", Value::Int64(i64::from(ROWS) + 1))]));
+    node.stop();
 }
 
 /// The tests run on Linux only (D-177): elsewhere the program does nothing.

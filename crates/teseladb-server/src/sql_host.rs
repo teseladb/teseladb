@@ -65,6 +65,28 @@ static NODE: Mutex<Option<NodeHandle>> = Mutex::new(None);
 static FRAGMENTS: AtomicU64 = AtomicU64::new(0);
 static CORES: AtomicU64 = AtomicU64::new(0);
 
+/// The fragments that came while [`hold_fragments`] holds them, in the order they came; `None`: none is held.
+static HELD: Mutex<Option<Vec<(NodeId, SqlFrame)>>> = Mutex::new(None);
+
+/// Makes the fragments that reach this node wait, unopened, until [`release_fragments`]: a test puts a write between
+/// a statement's mark and its reads with it.
+pub fn hold_fragments() {
+    *HELD.lock().unwrap_or_else(PoisonError::into_inner) = Some(Vec::new());
+}
+
+/// The fragments [`hold_fragments`] holds.
+pub fn fragments_held() -> usize {
+    HELD.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map_or(0, Vec::len)
+}
+
+/// Opens the fragments [`hold_fragments`] held, and every later one as it comes.
+pub fn release_fragments() {
+    let held = HELD.lock().unwrap_or_else(PoisonError::into_inner).take().unwrap_or_default();
+    for (from, frame) in held {
+        open(from, frame);
+    }
+}
+
 /// Makes this node run the fragments that reach it.
 pub fn serve(handle: NodeHandle) {
     *NODE.lock().unwrap_or_else(PoisonError::into_inner) = Some(handle);
@@ -89,6 +111,10 @@ fn core_of(handle: &NodeHandle, frame: &SqlFragment) -> u32 {
 
 /// Takes an `SqlFragment` from `from`, the coordinator: runs it on its core.
 fn open(from: NodeId, frame: SqlFrame) {
+    if let Some(held) = HELD.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+        held.push((from, frame));
+        return;
+    }
     let SqlFrame::Fragment(fragment) = frame else { return };
     let Some(handle) = node() else { return };
     let core = core_of(&handle, &fragment);
@@ -340,9 +366,13 @@ impl RangeReader {
         }
         budget.charge(found.len(), bytes);
         let batch = decoder.finish().map_err(|e| SqlError::Execution(e.to_string()))?;
-        Ok(Some(teseladb_columns::record_batch::RecordBatch::try_new(
+        // A fragment of `count(*)` reads no column: its batches are their rows.
+        let options = teseladb_columns::record_batch::RecordBatchOptions::new()
+            .with_row_count(Some(found.len()));
+        Ok(Some(teseladb_columns::record_batch::RecordBatch::try_new_with_options(
             Rc::clone(&self.schema),
             batch.columns().to_vec(),
+            &options,
         )?))
     }
 }

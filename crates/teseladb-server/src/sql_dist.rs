@@ -13,6 +13,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use teseladb_io::engine::wait;
@@ -25,6 +26,7 @@ use teseladb_sqlexec::driver::{Advance, MemorySpillStore, Node, Stepper};
 use teseladb_sqlexec::exchange::{CreditFrame, ExchangeReceiver};
 use teseladb_sqlexec::fragment::StatementSpec;
 use teseladb_sqlexec::fragment_plan::scan_fragment;
+use teseladb_sqlexec::leaf::{LeafCut, LeafFactory, instantiate_spread};
 use teseladb_sqlexec::operator::{Batch, Inputs, Operator, StatementEnv, Step};
 use teseladb_sqlexec::physical_planner::{OperatorSpec, PhysicalPlan, ScanFactory, ScanSpec};
 use teseladb_sqlexec::stage::RangeInfo;
@@ -150,8 +152,15 @@ pub fn placement(backend: &mut ServerBackend, job: &SqlJob) -> Placement {
         tables,
         database: job.database.clone(),
         user: job.user.as_ref().map(|user| (user.user.clone(), user.db.clone())),
-        mark: backend.read_mark().map_or(Hlc { physical: 0, logical: 0 }, |mark| mark.at),
+        mark: statement_mark(backend),
     }
+}
+
+/// The one mark every fragment of a statement reads its range at (FR-023, T075): the command's when its read concern
+/// gives one (`afterClusterTime`, `atClusterTime`, `snapshot`), else the node's clock now, which has seen the cluster
+/// time the client sent and every commit of this node, as an aggregation over several ranges would read.
+fn statement_mark(backend: &ServerBackend) -> Hlc {
+    backend.read_mark().map_or_else(|| backend.cluster_mark(), |mark| mark.at)
 }
 
 /// What the coordinator of a statement keeps of its fragments.
@@ -257,7 +266,16 @@ impl Hub {
     }
 }
 
-/// The receiver of the exchange that gathers the fragments of one scan.
+/// The rows the coordinators of this node took from their fragments since it started.
+static ROWS_GATHERED: AtomicU64 = AtomicU64::new(0);
+
+/// The rows the statements this node coordinated took from their fragments since it started: what crossed their
+/// exchanges into the coordinator.
+pub fn rows_gathered() -> u64 {
+    ROWS_GATHERED.load(Ordering::Relaxed)
+}
+
+/// The receiver of the exchange that gathers the fragments of one leaf.
 struct Gathered {
     hub: Rc<RefCell<Hub>>,
     exchange: u32,
@@ -286,6 +304,7 @@ impl Operator for Gathered {
         };
         if let Some(batch) = receiver.take_batch() {
             budget.charge_units(1);
+            ROWS_GATHERED.fetch_add(batch.num_rows() as u64, Ordering::Relaxed);
             hub.credits(self.exchange);
             return Step::Output(batch);
         }
@@ -322,28 +341,38 @@ struct Spread<'a> {
 }
 
 impl Spread<'_> {
-    fn fragments(&mut self, spec: &ScanSpec) -> Result<Option<Box<dyn Operator>>> {
-        let Some(place) = table_of(&spec.table, &self.placement.database)
+    fn place_of(&self, table: &TableReference) -> Option<&TablePlace> {
+        table_of(table, &self.placement.database)
             .and_then(|name| self.placement.tables.get(&name))
-        else {
-            return Ok(None);
-        };
-        if place.ranges.is_empty() {
-            return Ok(None);
-        }
-        let mut fragment =
+            .filter(|place| !place.ranges.is_empty())
+    }
+
+    fn fragments(&mut self, spec: &ScanSpec) -> Result<Option<Box<dyn Operator>>> {
+        let Some(place) = self.place_of(&spec.table).cloned() else { return Ok(None) };
+        let fragment =
             match scan_fragment(spec, &place.collection, place.schema_version, self.batch_rows) {
                 Ok(fragment) => fragment,
                 // A column whose type cannot travel: the table is read here.
                 Err(_) => return Ok(None),
             };
+        self.open(&place, fragment, Rc::clone(&spec.schema)).map(Some)
+    }
+
+    /// Opens a fragment of `fragment` on each range of `place`, and the receiver at the coordinator of what they send,
+    /// batches of `schema`.
+    fn open(
+        &mut self,
+        place: &TablePlace,
+        mut fragment: teseladb_sqlexec::fragment::FragmentSpec,
+        schema: teseladb_columns::datatypes::SchemaRef,
+    ) -> Result<Box<dyn Operator>> {
         fragment.statement = self.statement.clone();
         let mut hub = self.hub.borrow_mut();
         let exchange = u32::try_from(hub.receivers.len()).unwrap_or(u32::MAX);
         let senders = u32::try_from(place.ranges.len()).unwrap_or(u32::MAX);
         // The fragments are numbered across the statement's exchanges: this exchange's are the next `senders`.
         let receiver =
-            ExchangeReceiver::try_new(exchange, senders, self.credit, Rc::clone(&spec.schema))?
+            ExchangeReceiver::try_new(exchange, senders, self.credit, Rc::clone(&schema))?
                 .with_first_sender(self.next_fragment);
         let credit = u32::try_from(receiver.initial_credit()).unwrap_or(u32::MAX);
         hub.receivers.insert(exchange, receiver);
@@ -377,11 +406,21 @@ impl Spread<'_> {
             hub.send(node, credit_to_wire(hub.statement, 0, grant));
         }
         drop(hub);
-        Ok(Some(Box::new(Gathered {
-            hub: Rc::clone(&self.hub),
-            exchange,
-            schema: Rc::clone(&spec.schema),
-        })))
+        Ok(Box::new(Gathered { hub: Rc::clone(&self.hub), exchange, schema }))
+    }
+}
+
+impl LeafFactory for Spread<'_> {
+    fn place(&self, scan: &ScanSpec) -> Option<(String, i64)> {
+        self.place_of(&scan.table).map(|place| (place.collection.clone(), place.schema_version))
+    }
+
+    fn gather(&mut self, cut: &LeafCut) -> Result<Box<dyn Operator>> {
+        let place = self
+            .place_of(&cut.scan.table)
+            .cloned()
+            .ok_or_else(|| SqlError::Internal(format!("no ranges of {}", cut.scan.table)))?;
+        self.open(&place, cut.spec.clone(), Rc::clone(&cut.schema))
     }
 }
 
@@ -447,8 +486,9 @@ pub fn run(
         batch_rows: u32::try_from(env.batch_rows).unwrap_or(u32::MAX),
         next_fragment: 0,
     };
-    let answer =
-        plan.instantiate(&mut spread).and_then(|root| drive(root, env, control, options, &hub));
+    let batch_rows = spread.batch_rows;
+    let answer = instantiate_spread(plan, &mut spread, batch_rows)
+        .and_then(|root| drive(root, env, control, options, &hub));
     let mut hub = hub.borrow_mut();
     match &answer {
         Ok(_) => hub.end(SqlEndReason::Done),

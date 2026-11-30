@@ -24,11 +24,15 @@ fn valid() -> Vec<u8> {
         filter: Some(call(">", vec![column("total"), ExprSpec::Literal(Literal::Int64(1))])),
         project: vec![("u".to_owned(), column("user"))],
         partial: Some(PartialSpec::Aggregate {
-            group_by: vec![column("user")],
+            group_by: vec![("user".to_owned(), column("user"))],
             aggregates: vec![AggregateSpec {
                 function: "sum".to_owned(),
                 args: vec![column("total")],
                 name: "t".to_owned(),
+                distinct: false,
+                ignore_nulls: false,
+                order: Vec::new(),
+                filter: None,
             }],
         }),
         archive: false,

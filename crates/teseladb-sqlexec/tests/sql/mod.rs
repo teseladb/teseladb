@@ -177,7 +177,7 @@ pub fn env() -> StatementEnv {
 }
 
 /// The scans of a catalogue: each gives the batches of its table, with the columns the scan reads.
-struct Scans<'a>(&'a Catalogue);
+pub struct Scans<'a>(pub &'a Catalogue);
 
 impl ScanFactory for Scans<'_> {
     fn scan(&mut self, spec: &ScanSpec) -> Result<Box<dyn Operator>> {

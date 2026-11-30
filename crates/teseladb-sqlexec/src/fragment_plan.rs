@@ -4,11 +4,11 @@
 //! [`FragmentSpec`] its fragments run, and [`scan_fragment`] does the same for one scan of a plan that keeps the rest
 //! of its operators at the coordinator. A leaf carries the columns it reads with their types (so the node that runs
 //! it decodes the documents of its range as the coordinator planned them), the filter over them, and the expressions
-//! it gives; an operator a fragment cannot carry (a partial aggregation or an order, for now) is refused with
-//! `CommandNotSupported`, and the caller keeps it at the coordinator.
+//! it gives; an operator a leaf stage holds that [`leaf_spec`] does not carry (a partial aggregation or an order) is
+//! refused with `CommandNotSupported`: the coordinator cuts those leaves with [`crate::leaf::leaf_cut`].
 //!
 //! On the node of the range, [`read_schema`] gives the schema of the batches its reader must give, and
-//! [`fragment_operators`] puts the filter and the projection over that reader.
+//! [`fragment_operators`] puts the filter, the projection, the partial half and the limit over that reader.
 
 use std::rc::Rc;
 use std::str::FromStr;
@@ -17,17 +17,26 @@ use teseladb_columns::datatypes::{DataType, Field, Schema, SchemaRef};
 use teseladb_sqlplan::common::config::ConfigOptions;
 use teseladb_sqlplan::common::{Result, SqlError};
 
+use teseladb_columns::schema::SortOptions;
+use teseladb_sqlplan::physical_common::sort_expr::PhysicalSortExpr;
+
+use crate::aggregate::{AggregateMode, HashAggregate};
 use crate::driver::Node;
 use crate::error;
 use crate::filter::Filter;
 use crate::fragment::{
-    ExprSpec, FragmentSpec, OutKind, OutSpec, ScanSpec as FragmentScan, StatementSpec,
+    AggregateSpec, ExprSpec, FragmentSpec, OrderSpec, OutKind, OutSpec, PartialSpec,
+    ScanSpec as FragmentScan, StatementSpec,
 };
 use crate::fragment_expr::{NodeFunctions, physical_of, spec_of};
+use crate::limit::Limit;
+use crate::operator::Operator;
+use crate::physical_expr::aggregate::AggregateExprBuilder;
 use crate::physical_expr::{PhysicalExpr, conjunction_opt};
 use crate::physical_planner::{OperatorSpec, ScanSpec};
 use crate::project::Projection;
 use crate::stage::{ExchangeKind, Stage, StageKind, StagedPlan};
+use crate::topk::TopK;
 
 /// The filter of `filters` as a specification, if a fragment can carry it: the plan applies the scan's filters again
 /// over what the reader gives, so a filter left at the coordinator changes no row.
@@ -192,37 +201,118 @@ pub fn read_schema(spec: &FragmentSpec) -> Result<SchemaRef> {
     Ok(Rc::new(Schema::new(fields)))
 }
 
-/// The operators of `spec` over `reader`, whose batches have [`read_schema`]: its filter, then its projection; the
-/// functions of its expressions from `functions`, configured by `config`. The schema of what they give comes with
-/// them.
+/// The operators of `spec` over `reader`, whose batches have [`read_schema`]: its filter, its projection, then its
+/// partial half (the partial aggregation or the top-k) and its limit; the functions of its expressions from
+/// `functions`, configured by `config`. The schema of what they give comes with them.
 ///
 /// # Errors
 ///
-/// An expression that does not lower; `CommandNotSupported` for a partial half the node does not run in a fragment.
+/// An expression that does not lower; `CommandNotSupported` for an aggregate function the node does not know.
 pub fn fragment_operators(
     spec: &FragmentSpec,
     reader: Node,
     functions: &NodeFunctions,
     config: &Rc<ConfigOptions>,
 ) -> Result<(Node, SchemaRef)> {
-    if spec.partial.is_some() {
-        return Err(error::not_supported("a fragment with a partial half"));
-    }
-    let schema = read_schema(spec)?;
+    let mut schema = read_schema(spec)?;
     let mut node = reader;
     if let Some(filter) = &spec.filter {
         let predicate = physical_of(filter, &schema, functions, config)?;
         node = Node::new(Box::new(Filter::new(predicate, Rc::clone(&schema))), vec![node]);
     }
-    if spec.project.is_empty() {
-        return Ok((node, schema));
+    if !spec.project.is_empty() {
+        let exprs = spec
+            .project
+            .iter()
+            .map(|(name, expr)| Ok((physical_of(expr, &schema, functions, config)?, name.clone())))
+            .collect::<Result<Vec<_>>>()?;
+        let projection = Projection::try_new(exprs, &schema)?;
+        schema = Operator::schema(&projection);
+        node = Node::new(Box::new(projection), vec![node]);
     }
-    let exprs = spec
-        .project
+    let reduce: Option<Box<dyn Operator>> = match &spec.partial {
+        None => None,
+        Some(PartialSpec::Aggregate { group_by, aggregates }) => {
+            Some(Box::new(partial_aggregate(group_by, aggregates, &schema, functions, config)?))
+        }
+        Some(PartialSpec::TopK { order, limit }) => {
+            let exprs = sort_exprs(order, &schema, functions, config)?;
+            let k = usize::try_from(*limit)
+                .map_err(|_| SqlError::Plan("a fragment's top-k with a negative limit".into()))?;
+            Some(Box::new(TopK::try_new(exprs, Rc::clone(&schema), k)?))
+        }
+    };
+    if let Some(reduce) = reduce {
+        schema = reduce.schema();
+        node = Node::new(reduce, vec![node]);
+    }
+    if let Some(limit) = spec.scan.limit {
+        let fetch = usize::try_from(limit)
+            .map_err(|_| SqlError::Plan("a fragment with a negative limit".into()))?;
+        node = Node::new(Box::new(Limit::new(Rc::clone(&schema), 0, Some(fetch))), vec![node]);
+    }
+    Ok((node, schema))
+}
+
+fn sort_exprs(
+    order: &[OrderSpec],
+    schema: &Schema,
+    functions: &NodeFunctions,
+    config: &Rc<ConfigOptions>,
+) -> Result<Vec<PhysicalSortExpr>> {
+    order
         .iter()
-        .map(|(name, expr)| Ok((physical_of(expr, &schema, functions, config)?, name.clone())))
+        .map(|key| {
+            Ok(PhysicalSortExpr {
+                expr: physical_of(&key.expr, schema, functions, config)?,
+                options: SortOptions { descending: key.descending, nulls_first: key.nulls_first },
+            })
+        })
+        .collect()
+}
+
+/// The partial half of an aggregation over the rows of `schema`, its aggregates rebuilt by their function's name.
+fn partial_aggregate(
+    group_by: &[(String, ExprSpec)],
+    aggregates: &[AggregateSpec],
+    schema: &SchemaRef,
+    functions: &NodeFunctions,
+    config: &Rc<ConfigOptions>,
+) -> Result<HashAggregate> {
+    let keys = group_by
+        .iter()
+        .map(|(name, key)| Ok((physical_of(key, schema, functions, config)?, name.clone())))
         .collect::<Result<Vec<_>>>()?;
-    let projection = Projection::try_new(exprs, &schema)?;
-    let out = crate::operator::Operator::schema(&projection);
-    Ok((Node::new(Box::new(projection), vec![node]), out))
+    let mut built = Vec::with_capacity(aggregates.len());
+    let mut filters = Vec::with_capacity(aggregates.len());
+    for aggregate in aggregates {
+        let function = functions.aggregate(&aggregate.function).ok_or_else(|| {
+            error::not_supported(format!(
+                "the aggregate function {} of a fragment is not known here",
+                aggregate.function
+            ))
+        })?;
+        let args = aggregate
+            .args
+            .iter()
+            .map(|arg| physical_of(arg, schema, functions, config))
+            .collect::<Result<Vec<_>>>()?;
+        let expr = AggregateExprBuilder::new(Rc::clone(function), args)
+            .schema(Rc::clone(schema))
+            .alias(aggregate.name.clone())
+            .order_by(sort_exprs(&aggregate.order, schema, functions, config)?)
+            .with_distinct(aggregate.distinct)
+            .with_ignore_nulls(aggregate.ignore_nulls)
+            .build()?;
+        built.push(Rc::new(expr));
+        filters.push(
+            aggregate
+                .filter
+                .as_ref()
+                .map(|filter| physical_of(filter, schema, functions, config))
+                .transpose()?,
+        );
+    }
+    Ok(HashAggregate::try_new(AggregateMode::Partial, keys, built, Rc::clone(schema))?
+        .with_filters(filters))
 }

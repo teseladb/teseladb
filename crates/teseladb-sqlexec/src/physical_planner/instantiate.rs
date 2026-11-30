@@ -38,6 +38,20 @@ impl PhysicalPlan {
     pub fn instantiate(&self, scans: &mut dyn ScanFactory) -> Result<Node> {
         let children =
             self.inputs.iter().map(|input| input.instantiate(scans)).collect::<Result<Vec<_>>>()?;
+        self.instantiate_over(children, scans)
+    }
+
+    /// The operator of the plan over `children`, the operators already built of its inputs (whose schemas are those
+    /// of [`PhysicalPlan::inputs`]); a scan's reader from `scans`.
+    ///
+    /// # Errors
+    ///
+    /// What building the operator fails with.
+    pub fn instantiate_over(
+        &self,
+        children: Vec<Node>,
+        scans: &mut dyn ScanFactory,
+    ) -> Result<Node> {
         let input = |index: usize| -> Result<&PhysicalPlan> {
             self.inputs.get(index).ok_or_else(|| {
                 SqlError::Internal(format!("{} lacks its input {index}", self.op.name()))
