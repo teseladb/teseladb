@@ -407,7 +407,19 @@ impl Cursor {
             let kill = Document::new()
                 .with("killCursors", CURSOR_COLLECTION)
                 .with("cursors", Value::Array(vec![Value::Int64(self.id)]));
-            let _ = exec.run(&self.db, kill);
+            // A cursor the kill did not end ends at the cursors' idle timeout; the log says why it stayed.
+            let reply = exec.run(&self.db, kill);
+            if !is_ok(&reply) {
+                let why = match reply.get("errmsg") {
+                    Some(Value::String(m)) => m.clone(),
+                    _ => "no message".to_owned(),
+                };
+                crate::log::defer_failure(
+                    crate::log::Level::Warn,
+                    "The cursor of a statement of a SQL port was not killed",
+                    &why,
+                );
+            }
             self.id = 0;
         }
     }

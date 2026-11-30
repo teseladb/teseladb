@@ -307,7 +307,16 @@ fn counts_rows(tables: usize) -> bool {
 fn range_rows(backend: &mut ServerBackend, coll: (u32, u32), range: &RangePlace) -> u64 {
     match backend.doc_tally(coll, (range.start.as_slice(), range.end.as_slice())) {
         Ok(Some((rows, _, _))) => rows,
-        Ok(None) | Err(_) => 0,
+        Ok(None) => 0,
+        // Only the plan's estimate is lost: the statement reads the range all the same.
+        Err(e) => {
+            crate::log::defer_failure(
+                crate::log::Level::Debug,
+                "The documents of a range could not be counted for a SQL plan",
+                &e.errmsg,
+            );
+            0
+        }
     }
 }
 

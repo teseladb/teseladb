@@ -169,8 +169,18 @@ impl ArchiveFiles {
         let found = teseladb_sql::archive::file::may_hold_key(len, key, &mut fetch);
         match (found, failed) {
             (Ok(may), _) => Ok(may),
+            // The store's own failure is the one the reader hears, not the file's that followed from it.
             (Err(_), Some(e)) => Err(e),
-            (Err(_), None) => Ok(true),
+            // A filter of the file that does not read cannot rule the key out: the file is read, and that read says
+            // what is wrong with it; the log keeps why its filter was passed over.
+            (Err(e), None) => {
+                crate::log::defer_failure(
+                    crate::log::Level::Debug,
+                    "The key filter of an archived file could not be read",
+                    &e,
+                );
+                Ok(true)
+            }
         }
     }
 

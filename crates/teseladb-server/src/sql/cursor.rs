@@ -256,6 +256,9 @@ pub fn serve(
     asks: &answer::Receiver<Ask>,
 ) {
     let Serving { permit, limit, options, temp, horizon, port } = serving;
+    // Each `send` whose result is dropped below answers a receiver that may be gone (the command that asked was
+    // interrupted, or its connection ended): a send fails only then, nobody waits for that answer any more, and the
+    // statement's own end is counted in the metrics either way.
     let planned = open_job(job, runner).and_then(|opened| rows_of_plan(opened, temp));
     let (shape, rows) = match planned {
         Err(e) => {

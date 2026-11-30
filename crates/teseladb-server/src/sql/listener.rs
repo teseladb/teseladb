@@ -277,7 +277,15 @@ impl Side for SqlSide {
         self.open.borrow_mut().push((key, socket.clone()));
         let peer = conn.peer.unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
         let direct = conn.tls;
-        let _ = serve_connection(&svc, &socket, peer, direct).await;
+        // A connection ends badly most often because its client went away (a reset, a broken TLS record): logged
+        // for diagnosis at debug, and the socket is shut either way.
+        if let Err(e) = serve_connection(&svc, &socket, peer, direct).await {
+            crate::log::defer_failure(
+                crate::log::Level::Debug,
+                "A connection of the SQL port ended with an error",
+                &e,
+            );
+        }
         self.open.borrow_mut().retain(|(k, _)| *k != key);
         shut(&socket);
     }
@@ -378,6 +386,8 @@ impl Session {
             let exec = self.engine.executor().clone();
             let mut exec = exec.borrow_mut();
             with_failed_logins(&exec, |f| f.failed(Some(&address), Some(&key), now));
+            // Run for the audit of the failed attempt it writes: with `proved` false it always answers
+            // `AuthenticationFailed`, which the connection already sent the client.
             let _ = exec.login_proven(&user, &db, false);
         }
     }
@@ -461,12 +471,20 @@ async fn serve_connection(
     let result = run(svc, socket, &session, &mut io, start_left).await;
     // The connection's statements end in an engine thread: their cursors are killed there.
     let ending = session.clone();
-    let _ = crate::engine_jobs::run(move || {
+    let ended = crate::engine_jobs::run(move || {
         if let Some(s) = ending.borrow_mut().take() {
             s.end();
         }
     })
     .await;
+    // Cursors that could not be killed end at the cursors' idle timeout; the log says why.
+    if let Err(e) = ended {
+        crate::log::defer_failure(
+            crate::log::Level::Warn,
+            "The statements of an ended SQL connection were not ended",
+            &e,
+        );
+    }
     result
 }
 

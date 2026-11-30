@@ -201,9 +201,14 @@ fn open(from: NodeId, frame: SqlFrame) {
                 }
             });
             run_in_background(ran.then_wrapped(move |done: Future<()>| {
-                if done.get().is_err() {
+                if let Err(e) = done.get() {
                     // Its engine thread could not be made: the coordinator hears it, as a failure another attempt
-                    // may not meet, instead of waiting for a fragment that never runs.
+                    // may not meet, instead of waiting for a fragment that never runs; this node's log says why.
+                    crate::log::defer_failure(
+                        crate::log::Level::Warn,
+                        "A fragment of a SQL statement could not start",
+                        &e,
+                    );
                     let error = unstarted();
                     sql_exchange::send(me, from, end_frame(statement, number, &error));
                 }
