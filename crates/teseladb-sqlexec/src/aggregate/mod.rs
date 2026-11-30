@@ -19,6 +19,7 @@ use std::rc::Rc;
 
 use teseladb_columns::account::{Charge, MemoryError};
 use teseladb_columns::array::{ArrayRef, AsArray, UInt32Array, new_empty_array, new_null_array};
+use teseladb_columns::compute::select::coalesce::BatchCoalescer;
 use teseladb_columns::compute::take;
 use teseladb_columns::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use teseladb_columns::record_batch::{RecordBatch, RecordBatchOptions};
@@ -72,8 +73,9 @@ enum Phase {
     /// Reads its input.
     Reading,
     /// Gives the partitions one by one: `next` is the position, in `order`, of the partition to give after `ready`;
-    /// `usize::MAX` marks the states the partial half gives early, after which it reads again.
-    Emitting { next: usize, ready: VecDeque<Batch> },
+    /// `usize::MAX` marks the states the partial half gives early, after which it reads again. `given` is how many
+    /// groups of that partition went out already: a partition goes out by stretches the budget pays for.
+    Emitting { next: usize, given: usize, ready: VecDeque<Batch> },
     /// Merges back from the temporary store the partition at `position` of the order of emission; `read` holds the
     /// states of the last chunk and the first of them not merged yet.
     Merging { position: usize, reader: SpillReader, read: Option<(Batch, usize)> },
@@ -106,6 +108,8 @@ pub struct HashAggregate {
     outside: Charge,
     input_rows: u64,
     hashes: Vec<u64>,
+    /// The batches of the final emission, coalesced from its stretches.
+    out: Option<BatchCoalescer>,
     groups: Vec<usize>,
 }
 
@@ -169,6 +173,7 @@ impl HashAggregate {
             outside: Charge::default(),
             input_rows: 0,
             hashes: Vec::new(),
+            out: None,
             groups: Vec::new(),
         })
     }
@@ -339,11 +344,6 @@ impl HashAggregate {
         self.take(part, false)
     }
 
-    /// The keys and the values of every group of partition `part`, which is left empty.
-    fn take_values(&mut self, part: usize) -> Result<RecordBatch> {
-        self.take(part, true)
-    }
-
     /// The keys of every group of partition `part` with its values or its states. Emitting everything resets the
     /// accumulators, as their contract says, so the partition is left empty.
     fn take(&mut self, part: usize, values: bool) -> Result<RecordBatch> {
@@ -370,6 +370,49 @@ impl HashAggregate {
             schema,
             columns,
             &RecordBatchOptions::new().with_row_count(Some(rows)),
+        )?)
+    }
+
+    /// The keys of the groups `from..from + count` of partition `part` with their values or states: the
+    /// accumulators give their first `count` groups and keep the rest, as the original emits in order. Once the last
+    /// group is given the partition is left empty.
+    fn take_stretch(
+        &mut self,
+        part: usize,
+        values: bool,
+        from: usize,
+        count: usize,
+    ) -> Result<RecordBatch> {
+        let keys = self
+            .keys
+            .as_ref()
+            .ok_or_else(|| SqlError::Internal("aggregation not started".into()))?;
+        let partition = &mut self.partitions[part];
+        let total = partition.groups.len();
+        let count = count.min(total - from);
+        let mut columns = if self.group_by.is_empty() {
+            // The null key of the one group is not a column of the output.
+            Vec::new()
+        } else {
+            keys.columns_of(&partition.groups, from, count)?
+        };
+        let emit =
+            if from + count == total && from == 0 { EmitTo::All } else { EmitTo::First(count) };
+        for accumulator in &mut partition.accumulators {
+            if values {
+                columns.push(accumulator.evaluate(emit)?);
+            } else {
+                columns.extend(accumulator.state(emit)?);
+            }
+        }
+        if from + count == total {
+            partition.groups = keys.table();
+        }
+        let schema = if values { self.schema.clone() } else { self.state_schema.clone() };
+        Ok(RecordBatch::try_new_with_options(
+            schema,
+            columns,
+            &RecordBatchOptions::new().with_row_count(Some(count)),
         )?)
     }
 
@@ -453,7 +496,7 @@ impl HashAggregate {
         match &mut self.phase {
             Phase::Emitting { ready: queue, .. } => queue.extend(ready),
             _ => {
-                self.phase = Phase::Emitting { next: usize::MAX, ready: ready.into() };
+                self.phase = Phase::Emitting { next: usize::MAX, given: 0, ready: ready.into() };
             }
         }
     }
@@ -478,9 +521,9 @@ impl HashAggregate {
                         self.spill(part, env)?;
                     }
                     self.order = kept.into_iter().chain(spilled).collect();
-                    self.phase = Phase::Emitting { next: 0, ready: VecDeque::new() };
+                    self.phase = Phase::Emitting { next: 0, given: 0, ready: VecDeque::new() };
                 }
-                Phase::Emitting { next, ready } => {
+                Phase::Emitting { next, given, ready } => {
                     if let Some(batch) = ready.pop_front() {
                         return Ok(Step::Output(batch));
                     }
@@ -491,7 +534,23 @@ impl HashAggregate {
                     }
                     let position = *next;
                     let Some(&part) = self.order.get(position) else {
-                        self.phase = Phase::Done;
+                        // The last rows the coalescer held go out before the end.
+                        let rest = match self.out.take() {
+                            Some(mut coalescer) => {
+                                coalescer.finish_buffered_batch()?;
+                                let mut rest = VecDeque::new();
+                                while let Some(batch) = coalescer.next_completed_batch() {
+                                    rest.push_back(batch);
+                                }
+                                rest
+                            }
+                            None => VecDeque::new(),
+                        };
+                        self.phase = if rest.is_empty() {
+                            Phase::Done
+                        } else {
+                            Phase::Emitting { next: position, given: 0, ready: rest }
+                        };
                         continue;
                     };
                     if budget.is_exhausted() {
@@ -511,14 +570,37 @@ impl HashAggregate {
                         };
                         continue;
                     }
-                    let out = match self.mode {
-                        AggregateMode::Partial => self.take_states(part)?,
-                        _ => self.take_values(part)?,
-                    };
+                    let total = self.partitions[part].groups.len();
+                    let from = *given;
+                    if from >= total {
+                        self.phase = Phase::Emitting {
+                            next: position + 1,
+                            given: 0,
+                            ready: VecDeque::new(),
+                        };
+                        continue;
+                    }
+                    // A stretch of the partition: the groups the budget pays for, at most a batch.
+                    let count = usize::try_from(budget.remaining())
+                        .unwrap_or(usize::MAX)
+                        .clamp(1, env.batch_rows);
+                    let values = self.mode != AggregateMode::Partial;
+                    let out = self.take_stretch(part, values, from, count)?;
                     budget.charge_units(out.num_rows() as u64);
-                    let ready_batches = slices(vec![out], env.batch_rows);
-                    self.phase =
-                        Phase::Emitting { next: position + 1, ready: ready_batches.into() };
+                    let given = from + out.num_rows();
+                    let (next, given) =
+                        if given >= total { (position + 1, 0) } else { (position, given) };
+                    // The stretches are coalesced into batches of `batch_rows` rows, so the batches do not depend
+                    // on the budget.
+                    let schema = out.schema();
+                    let coalescer =
+                        self.out.get_or_insert_with(|| BatchCoalescer::new(schema, env.batch_rows));
+                    coalescer.push_batch(out)?;
+                    let mut ready_batches = VecDeque::new();
+                    while let Some(batch) = coalescer.next_completed_batch() {
+                        ready_batches.push_back(batch);
+                    }
+                    self.phase = Phase::Emitting { next, given, ready: ready_batches };
                 }
                 Phase::Merging { position, reader, read } => {
                     let position = *position;
@@ -549,7 +631,11 @@ impl HashAggregate {
                         ReadStep::Batch(None) => {}
                         ReadStep::Batch(Some(states)) => *read = Some((states, 0)),
                         ReadStep::Done => {
-                            self.phase = Phase::Emitting { next: position, ready: VecDeque::new() };
+                            self.phase = Phase::Emitting {
+                                next: position,
+                                given: 0,
+                                ready: VecDeque::new(),
+                            };
                         }
                     }
                 }
@@ -661,7 +747,7 @@ impl Operator for HashAggregate {
             self.start(env)?;
             loop {
                 match &mut self.phase {
-                    Phase::Emitting { next, ready } if *next == usize::MAX => {
+                    Phase::Emitting { next, ready, .. } if *next == usize::MAX => {
                         match ready.pop_front() {
                             Some(batch) => return Ok(Step::Output(batch)),
                             None => self.phase = Phase::Reading,

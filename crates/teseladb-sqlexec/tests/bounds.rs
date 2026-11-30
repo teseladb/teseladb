@@ -27,6 +27,20 @@ fn a_probe_row_with_many_matches_gives_them_over_several_steps() {
 }
 
 #[test]
+fn a_partition_of_an_aggregation_is_given_by_stretches_within_the_budget() {
+    let catalogue = Catalogue::operators();
+    // One group per event: each of the 16 partitions holds about 190 groups to give.
+    let sql = "SELECT _id, sum(amount), count(*) FROM events GROUP BY _id";
+    let (expected, _) = catalogue.run_with(sql, None).expect("a run");
+    assert_eq!(text_rows(&expected).len(), tables::events().len());
+    for units in [7u64, 97] {
+        let (out, stats) = catalogue.run_with(sql, Some(units)).expect("a run");
+        assert_eq!(sorted(text_rows(&out)), sorted(text_rows(&expected)), "{units}");
+        assert!(stats.most_units <= units + 1, "{units}: {stats:?}");
+    }
+}
+
+#[test]
 fn an_outer_probe_row_resumed_across_steps_is_given_alone_only_without_a_match() {
     let catalogue = Catalogue::operators();
     let sql = "SELECT a._id, count(b._id) FROM events AS a LEFT JOIN events AS b ON a.country = b.country AND b.amount > a.amount * 10 WHERE a._id < 60 GROUP BY a._id";
