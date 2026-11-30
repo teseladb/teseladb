@@ -110,6 +110,76 @@ fn a_variable_the_node_does_not_use_is_kept_without_an_effect() {
 }
 
 #[test]
+fn an_option_of_the_planner_takes_only_a_value_of_its_type_in_the_words_of_the_original() {
+    let mut session = fresh();
+    let bool_option =
+        run(&mut session, "SET teseladb.sql_parser.parse_float_as_decimal = abc").unwrap_err();
+    assert!(
+        bool_option.starts_with(
+            "Error setting config teseladb.sql_parser.parse_float_as_decimal\ncaused by\nError parsing 'abc' as bool"
+        ),
+        "{bool_option}"
+    );
+    let number = run(&mut session, "SET teseladb.optimizer.max_passes = -1").unwrap_err();
+    assert!(
+        number.starts_with(
+            "Error setting config teseladb.optimizer.max_passes\ncaused by\nError parsing '-1' as usize"
+        ),
+        "{number}"
+    );
+    let choice = run(&mut session, "SET teseladb.explain.format = 'nope'").unwrap_err();
+    assert!(
+        choice.starts_with("Error setting config teseladb.explain.format\ncaused by\n"),
+        "{choice}"
+    );
+    assert!(
+        choice.contains(
+            "Invalid explain format. Expected 'indent', 'tree', 'pgjson' or 'graphviz'. Got 'nope'"
+        ),
+        "{choice}"
+    );
+    assert_eq!(
+        session.vars().get("teseladb.optimizer.max_passes"),
+        None,
+        "a refused value is not kept"
+    );
+}
+
+#[test]
+fn an_option_of_the_planner_keeps_a_value_of_its_type() {
+    let mut session = fresh();
+    for sql in [
+        "SET teseladb.sql_parser.parse_float_as_decimal = true",
+        "SET teseladb.optimizer.max_passes = 5",
+        "SET teseladb.explain.format = 'tree'",
+        "SET teseladb.sql_parser.default_null_ordering = 'nulls_max'",
+    ] {
+        assert!(matches!(run(&mut session, sql), Ok(Answer::Set)), "{sql}");
+    }
+    assert_eq!(session.vars().get("teseladb.optimizer.max_passes"), Some("5"));
+    assert_eq!(session.vars().get("TESELADB.EXPLAIN.FORMAT"), Some("tree"));
+}
+
+#[test]
+fn an_option_of_the_original_the_node_does_not_keep_is_kept_without_an_effect() {
+    let mut session = fresh();
+    run(&mut session, "SET teseladb.execution.batch_size = 1").unwrap();
+    assert_eq!(session.vars().get("teseladb.execution.batch_size"), Some("1"));
+}
+
+#[test]
+fn the_start_values_of_a_session_are_checked_as_a_set_is() {
+    let refused = Vars::new([("teseladb.optimizer.max_passes".to_owned(), "many".to_owned())])
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("Error parsing 'many' as usize"), "{refused}");
+    let refused = Vars::new([("timezone".to_owned(), "Nowhere/Atlantis".to_owned())])
+        .unwrap_err()
+        .to_string();
+    assert_eq!(refused, "invalid value for parameter \"timezone\": \"Nowhere/Atlantis\"");
+}
+
+#[test]
 fn show_gives_what_the_protocol_reports_before_any_set() {
     // What the connectors of the BI protocol read when they connect: an error there ends their connection.
     let mut session = fresh();
