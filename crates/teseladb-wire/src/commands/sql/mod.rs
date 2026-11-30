@@ -28,7 +28,7 @@ use teseladb_bson::{Decimal128, Document, Value};
 use teseladb_columns::array::{Array, AsArray, RecordBatch};
 use teseladb_columns::datatypes::{DataType, Schema, SchemaRef, TimeUnit};
 use teseladb_meta::catalog::Namespace;
-use teseladb_meta::sql_schema::SqlSchemaEntry;
+use teseladb_meta::sql_schema::{SqlSchemaEntry, SqlSchemaSource};
 use teseladb_sql::catalog::{StatementCatalog, TableName, schema_of};
 use teseladb_sql::explain::{
     AnalyzeCounters, explain_document, explain_text, local_counters, local_stages,
@@ -82,6 +82,8 @@ const DEFAULT_FIRST_BATCH: usize = 101;
 pub struct SqlTable {
     /// The table, as the statement names it with the session's database.
     pub name: TableName,
+    /// The identifier of its collection in the catalogue.
+    pub collection: u32,
     /// The schema the catalog keeps for it, if any.
     pub schema: Option<SqlSchemaEntry>,
     /// The documents the schema is sampled from when the catalog keeps none, as BSON: the first
@@ -135,6 +137,9 @@ pub struct SqlJob {
     pub explain: Option<ExplainAsk>,
     /// What the user can list, when the statement reads the tables of the introspection or is a `SHOW`.
     pub introspection: Option<Visible>,
+    /// The flag `killOp` raises for the command's operation (FR-025): the statement ends with `Interrupted` (11601)
+    /// before its next step once it is raised. `None` for a statement outside an operation of the node.
+    pub interrupt: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// What the `explain` command asks of a statement (FR-037, FR-039).
@@ -156,6 +161,9 @@ impl std::fmt::Debug for SqlJob {
             .finish_non_exhaustive()
     }
 }
+
+/// A place of the node's queue of statements ([`Backend::sql_place`]), let go when dropped.
+pub type SqlPlace = Box<dyn std::any::Any>;
 
 /// What a statement answers: its columns (name and type) and its rows as documents.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -188,6 +196,12 @@ pub trait Runner {
     ///
     /// The error an operator failed with.
     fn drive(&mut self, root: Node, env: Rc<StatementEnv>) -> Result<Vec<Batch>, SqlError>;
+
+    /// The memory account of the statement where it runs (FR-034): by default without a limit and outside any share;
+    /// a node's runner gives one in its shard's share, limited by `internalQueryMaxMemoryUsageBytesPerOperation`.
+    fn memory(&self) -> teseladb_columns::account::MemoryAccount {
+        teseladb_columns::account::MemoryAccount::new(usize::MAX)
+    }
 
     /// The ranges table `table` of the plan is spread over, which the physical planner cuts the plan's stages by
     /// (`table` as the statement names it: resolve it with [`TableName::resolve`] and the session's database). None,
@@ -298,8 +312,63 @@ fn parse_one(text: &str) -> Result<Analysed, CommandError> {
 /// The codes of `contracts/sql-command.md`.
 pub fn sql<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, CommandError> {
     let job = prepare(ctx)?;
-    let answer = ctx.backend.sql_run(job)?;
+    let sampled: Vec<(u32, u64, Option<u64>)> = job
+        .tables
+        .iter()
+        .filter_map(|t| {
+            let entry = t.schema.as_ref()?;
+            let record = entry.schema.as_ref()?;
+            matches!(record.source, SqlSchemaSource::Sampled).then_some((
+                t.collection,
+                entry.version,
+                record.sampled_at,
+            ))
+        })
+        .collect();
+    let answer = match ctx.backend.sql_run(job) {
+        // A column a sampled schema lacks may have come to the documents since the sample (FR-019): the schemas old
+        // enough are sampled again and the statement runs once more.
+        Err(e) if is_unknown_column(&e) && resample(ctx, &sampled)? => {
+            let job = prepare(ctx)?;
+            ctx.backend.sql_run(job)?
+        }
+        answer => answer?,
+    };
     reply(ctx, answer)
+}
+
+/// Samples again the schemas of `sampled` (collection, version, mark of its sample) whose sample is at least a minute
+/// old, each proposed once at its version (FR-019, contracts/schema-catalog.md); whether any was.
+fn resample<B: Backend + ?Sized>(
+    ctx: &mut Ctx<'_, B>,
+    sampled: &[(u32, u64, Option<u64>)],
+) -> Result<bool, CommandError> {
+    let now = ctx.backend.wall_ms();
+    let params = lock(ctx.shared).params.sql;
+    let n = usize::try_from(params.schema_sample_size).unwrap_or(usize::MAX);
+    let concern = args::read_concern(ctx.cmd, SQL)?;
+    let mut any = false;
+    let collections = ctx.backend.collections()?;
+    for &(id, version, at) in sampled {
+        if !teseladb_sql::catalog::should_resample(at, now, true) {
+            continue;
+        }
+        let Some((_, entry)) = collections.iter().find(|(_, e)| e.id == id) else { continue };
+        let documents = sample_of(ctx, entry, n, concern)?
+            .into_iter()
+            .map(Document::from_stored)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| {
+                CommandError::new(BAD_VALUE, format!("a stored document is not BSON: {e:?}"))
+            })?;
+        let schema =
+            teseladb_sql::schema::SqlSchema { sampled_at: Some(now), ..sample_schema(&documents) };
+        let record = teseladb_sql::catalog::record_of(&schema)
+            .map_err(|e| CommandError::new(BAD_VALUE, e.to_string()))?;
+        ctx.backend.propose_sql_schema(id, version, Some(record), schema_request(id, version))?;
+        any = true;
+    }
+    Ok(any)
 }
 
 /// `explain` of the `sql` command `inner` (FR-037): the plan of its statement as a document, and with `analyze`
@@ -430,6 +499,7 @@ fn prepare<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<SqlJob, CommandE
         reader,
         explain: None,
         introspection,
+        interrupt: None,
     })
 }
 
@@ -509,7 +579,8 @@ fn table_of_statement<B: Backend + ?Sized>(
         let sample: Vec<Vec<u8>> =
             if kept { Vec::new() } else { documents.iter().take(sample).cloned().collect() };
         let schema = if kept { schema } else { record_schema(ctx, &entry, schema, &sample)? };
-        return Ok(SqlTable { name, schema, sample, data: TableData::Documents(documents) });
+        let data = TableData::Documents(documents);
+        return Ok(SqlTable { name, collection: entry.id, schema, sample, data });
     }
     let (start, end) = super::query::documents_of(&entry);
     let sample: Vec<Vec<u8>> = match kept {
@@ -528,13 +599,14 @@ fn table_of_statement<B: Backend + ?Sized>(
         snapshot.read_from(ctx.backend, &spans, concern)?;
     }
     let fields = ctx.backend.field_numbers(entry.id);
-    Ok(SqlTable { name, schema, sample, data: TableData::Spans { spans, fields } })
+    let data = TableData::Spans { spans, fields };
+    Ok(SqlTable { name, collection: entry.id, schema, sample, data })
 }
 
 /// The schema of a collection that has no record (FR-019): that of its validator's `$jsonSchema`, or a sample of its
 /// documents, proposed once as its record with a request every node makes the same; then the record the catalogue
 /// applied, which may be another statement's. A backend that keeps none gives the one computed here.
-fn record_schema<B: Backend + ?Sized>(
+pub(crate) fn record_schema<B: Backend + ?Sized>(
     ctx: &mut Ctx<'_, B>,
     entry: &teseladb_meta::catalog::CollectionEntry,
     found: Option<SqlSchemaEntry>,
@@ -558,9 +630,45 @@ fn record_schema<B: Backend + ?Sized>(
     let record = teseladb_sql::catalog::record_of(&computed).map_err(bad)?;
     let expected_version = found.as_ref().map_or(0, |e| e.version);
     let request = schema_request(entry.id, expected_version);
-    ctx.backend.propose_sql_schema(entry.id, expected_version, record.clone(), request)?;
+    ctx.backend.propose_sql_schema(entry.id, expected_version, Some(record.clone()), request)?;
     let applied = ctx.backend.sql_schema(entry.id).filter(|e| e.schema.is_some());
     Ok(applied.or(Some(SqlSchemaEntry { version: expected_version + 1, schema: Some(record) })))
+}
+
+/// At most `n` documents of collection `entry` as BSON, the measurements of a time series unpacked: what a schema is
+/// sampled from (FR-019).
+pub(crate) fn sample_of<B: Backend + ?Sized>(
+    ctx: &mut Ctx<'_, B>,
+    entry: &teseladb_meta::catalog::CollectionEntry,
+    n: usize,
+    concern: ReadConcern,
+) -> Result<Vec<Vec<u8>>, CommandError> {
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    if super::query::reads_measurements(entry, ctx.cmd)? {
+        let mut documents = Vec::new();
+        super::query::for_each_doc(
+            ctx.backend,
+            (entry, ctx.cmd),
+            &Document::new(),
+            None,
+            None,
+            concern,
+            |_, bytes| {
+                documents.push(bytes.to_vec());
+                Ok(documents.len() < n)
+            },
+        )?;
+        return Ok(documents);
+    }
+    let (start, end) = super::query::documents_of(entry);
+    Ok(ctx
+        .backend
+        .scan(&start, &end, n, concern)?
+        .into_iter()
+        .map(|(_, stored)| teseladb_keys::stored::strip(stored))
+        .collect())
 }
 
 /// The request of the proposal of a schema record for collection `collection` at `expected_version`
@@ -621,6 +729,13 @@ fn reply<B: Backend + ?Sized>(
 ///
 /// The statement's error with its code.
 pub fn run_job(job: SqlJob, runner: &mut dyn Runner) -> Result<SqlAnswer, CommandError> {
+    if job
+        .interrupt
+        .as_ref()
+        .is_some_and(|killed| killed.load(std::sync::atomic::Ordering::Acquire))
+    {
+        return Err(CommandError::new(crate::error::INTERRUPTED, "operation was interrupted"));
+    }
     let statement = &job.statement;
     let mut catalog = StatementCatalog::new(job.database.clone());
     let mut tables = BTreeMap::new();
@@ -635,7 +750,18 @@ pub fn run_job(job: SqlJob, runner: &mut dyn Runner) -> Result<SqlAnswer, Comman
     let start = || Vars::new(Vec::new()).map_err(|e| CommandError::new(BAD_VALUE, e.to_string()));
     let mut catalogue = BTreeMap::new();
     if let Some(visible) = &job.introspection {
-        let vars = start()?;
+        // `pg_settings` and the functions show the variables of the statement's session, as `SET` left them (FR-072,
+        // FR-077); a statement without a session has the defaults.
+        let vars = match &job.session {
+            Some(lsid) => {
+                let fresh = start()?;
+                SESSIONS.with(|s| {
+                    let mut s = s.borrow_mut();
+                    s.get_or_start(SessionKey::Logical(lsid.clone()), || fresh).vars().clone()
+                })
+            }
+            None => start()?,
+        };
         let tables = catalog_tables(visible, &vars);
         let facts = SessionFacts {
             version: format!("TeselaDB {}", env!("CARGO_PKG_VERSION")),
@@ -662,6 +788,9 @@ pub fn run_job(job: SqlJob, runner: &mut dyn Runner) -> Result<SqlAnswer, Comman
             ..
         })) => {
             return shown(&kind, &catalogue, &job.database);
+        }
+        Answer::Plan(LogicalPlan::Show(Show { kind: ShowKind::Functions { filter }, .. })) => {
+            vec![functions_shown(filter.as_deref()).map_err(|e| command_error(&e))?]
         }
         Answer::Plan(plan) => {
             // `EXPLAIN` and `EXPLAIN ANALYZE` plan the statement they wrap; the `explain` command, the statement.
@@ -695,13 +824,9 @@ pub fn run_job(job: SqlJob, runner: &mut dyn Runner) -> Result<SqlAnswer, Comman
                 catalogue: &catalogue,
             };
             let limit = usize::try_from(job.params.statement_memory_bytes).unwrap_or(usize::MAX);
-            let env = StatementEnv::new(
-                job.now_micros,
-                job.seed,
-                teseladb_columns::account::MemoryAccount::new(usize::MAX),
-            )
-            .with_batch_rows(rows)
-            .with_operator_memory_limit(limit);
+            let env = StatementEnv::new(job.now_micros, job.seed, runner.memory())
+                .with_batch_rows(rows)
+                .with_operator_memory_limit(limit);
             let env = Rc::new(env);
             match explaining {
                 None => {
@@ -718,6 +843,62 @@ pub fn run_job(job: SqlJob, runner: &mut dyn Runner) -> Result<SqlAnswer, Comman
         Answer::Set | Answer::Accepted(_) | Answer::Cleaned => Vec::new(),
     };
     answer_of(&batches)
+}
+
+/// `SHOW FUNCTIONS [LIKE <pattern>]` (FR-072): a row for each function of the node, with its name and its kind
+/// (`scalar`, `aggregate`, `window`), sorted by name then kind; `pattern` takes `%` for any text and `_` for one
+/// character, as `LIKE` does.
+fn functions_shown(pattern: Option<&str>) -> Result<Batch, SqlError> {
+    use teseladb_columns::array::StringArray;
+    use teseladb_columns::datatypes::{DataType, Field, Schema};
+    let registry = teseladb_sql::catalog::function_registry();
+    let mut rows: Vec<(String, &'static str)> = [
+        (registry.udfs(), "scalar"),
+        (registry.udafs(), "aggregate"),
+        (registry.udwfs(), "window"),
+    ]
+    .into_iter()
+    .flat_map(|(names, kind)| names.into_iter().map(move |name| (name, kind)))
+    .filter(|(name, _)| pattern.is_none_or(|p| like(name, p)))
+    .collect();
+    rows.sort_unstable();
+    let schema = Rc::new(Schema::new(vec![
+        Field::new("function_name", DataType::Utf8, false),
+        Field::new("function_type", DataType::Utf8, false),
+    ]));
+    let names = StringArray::from_iter_values(rows.iter().map(|(name, _)| name.as_str()));
+    let kinds = StringArray::from_iter_values(rows.iter().map(|(_, kind)| *kind));
+    Ok(RecordBatch::try_new(schema, vec![Rc::new(names), Rc::new(kinds)])?)
+}
+
+/// Whether `text` matches the `LIKE` pattern `pattern` (`%` any text, `_` one character, no escape).
+fn like(text: &str, pattern: &str) -> bool {
+    let (text, pattern): (Vec<char>, Vec<char>) =
+        (text.chars().collect(), pattern.chars().collect());
+    // The classic two-pointer match with the last `%` to go back to.
+    let (mut t, mut p, mut star, mut mark) = (0, 0, None, 0);
+    while t < text.len() {
+        match pattern.get(p) {
+            Some('%') => {
+                star = Some(p);
+                mark = t;
+                p += 1;
+            }
+            Some(&c) if c == '_' || c == text[t] => {
+                t += 1;
+                p += 1;
+            }
+            _ => match star {
+                Some(s) => {
+                    p = s + 1;
+                    mark += 1;
+                    t = mark;
+                }
+                None => return false,
+            },
+        }
+    }
+    pattern[p..].iter().all(|&c| c == '%')
 }
 
 /// The columns `SHOW COLUMNS` gives of each column of a table, as the original gives them.
@@ -946,7 +1127,8 @@ impl ScanFactory for Scans<'_> {
                     self.concern,
                     fields.clone(),
                 )
-                .map_err(|e| SqlError::Plan(e.errmsg))?;
+                .map_err(|e| SqlError::Plan(e.errmsg))?
+                .of_table(&name.database, &name.collection);
                 Ok(Box::new(scan))
             }
             TableData::Documents(documents) => {
@@ -1134,12 +1316,28 @@ pub fn command_error(error: &SqlError) -> CommandError {
         SqlError::Plan(m) if is_type_mismatch(m) => TYPE_MISMATCH,
         _ => BAD_VALUE,
     };
+    let unknown_column = matches!(
+        error.find_root(),
+        SqlError::SchemaError(e, _)
+            if matches!(**e, teseladb_sqlplan::common::error::SchemaError::FieldNotFound { .. })
+    );
     let mut error = CommandError::new(code, text);
     if code == COMMAND_NOT_SUPPORTED {
         // A statement out of scope (FR-022): the SQLSTATE the port of the BI tools gives for it.
         error.extra.insert("sqlState", Value::from("0A000"));
+    } else if unknown_column {
+        // An unknown column (`contracts/sql-command.md`): the command may sample the schema again (FR-019).
+        error.extra.insert("sqlState", Value::from(UNKNOWN_COLUMN_SQLSTATE));
     }
     error
+}
+
+/// The SQLSTATE of a column the schema does not have.
+const UNKNOWN_COLUMN_SQLSTATE: &str = "42703";
+
+/// Whether `error` is that of a column the schema of a table does not have.
+fn is_unknown_column(error: &CommandError) -> bool {
+    error.extra.get("sqlState") == Some(&Value::from(UNKNOWN_COLUMN_SQLSTATE))
 }
 
 /// Whether a planning error says that the types of an expression do not fit together (contract: `TypeMismatch`):

@@ -236,6 +236,15 @@ pub enum Advance {
     Stepped(StepKind),
 }
 
+/// What one step of a tree did, as [`Stepper::advance_to_io`] tells it.
+#[derive(Debug)]
+pub enum Stepping {
+    /// What [`Stepper::advance`] tells.
+    Advanced(Advance),
+    /// The operator whose turn it is asked for this disk operation: its result goes to [`Stepper::complete_io`].
+    Io(IoRequest),
+}
+
 /// What the step of one operator answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepKind {
@@ -286,6 +295,28 @@ impl Stepper {
         budget: &mut Budget,
         io: &mut dyn FnMut(IoRequest) -> IoResult,
     ) -> Result<Advance> {
+        match self.advance_to_io(root, env, budget)? {
+            Stepping::Advanced(advance) => Ok(advance),
+            Stepping::Io(request) => {
+                self.complete_io(root, io(request));
+                Ok(Advance::Stepped(StepKind::NeedIo))
+            }
+        }
+    }
+
+    /// [`Stepper::advance`] for a driver that does its disk operations asynchronously (the shard's coroutine, which
+    /// waits for the engine's disk executor without blocking the core): a disk operation the operator asks for is
+    /// given back, and its result goes to [`Stepper::complete_io`] before the next call.
+    ///
+    /// # Errors
+    ///
+    /// The error an operator failed with, or an input asked for that the operator does not have.
+    pub fn advance_to_io(
+        &mut self,
+        root: &mut Node,
+        env: &StatementEnv,
+        budget: &mut Budget,
+    ) -> Result<Stepping> {
         self.stepped.clone_from(&self.path);
         let node = descend(root, &self.path);
         let step = {
@@ -309,19 +340,20 @@ impl Stepper {
                 }
             });
         }
+        let advanced = |advance: Advance| -> Result<Stepping> { Ok(Stepping::Advanced(advance)) };
         match step {
             Step::Output(batch) => match self.path.pop() {
-                None => Ok(Advance::Batch(batch)),
+                None => advanced(Advance::Batch(batch)),
                 Some(id) => {
                     descend(root, &self.path).inputs.push(InputId(id), batch);
-                    Ok(Advance::Stepped(StepKind::Output))
+                    advanced(Advance::Stepped(StepKind::Output))
                 }
             },
             Step::Done => match self.path.pop() {
-                None => Ok(Advance::Done),
+                None => advanced(Advance::Done),
                 Some(id) => {
                     descend(root, &self.path).inputs.finish(InputId(id));
-                    Ok(Advance::Stepped(StepKind::Done))
+                    advanced(Advance::Stepped(StepKind::Done))
                 }
             },
             Step::NeedInput(id) => {
@@ -333,16 +365,18 @@ impl Stepper {
                     )));
                 }
                 self.path.push(id.0);
-                Ok(Advance::Stepped(StepKind::NeedInput))
+                advanced(Advance::Stepped(StepKind::NeedInput))
             }
-            Step::NeedIo(request) => {
-                let result = io(request);
-                node.inputs.complete_io(result);
-                Ok(Advance::Stepped(StepKind::NeedIo))
-            }
-            Step::Yield => Ok(Advance::Stepped(StepKind::Yield)),
+            // The operator that asked keeps its turn: its next step takes the result.
+            Step::NeedIo(request) => Ok(Stepping::Io(request)),
+            Step::Yield => advanced(Advance::Stepped(StepKind::Yield)),
             Step::Failed(error) => Err(error),
         }
+    }
+
+    /// Hands `result`, that of the disk operation [`Stepper::advance_to_io`] gave, to the operator that asked for it.
+    pub fn complete_io(&self, root: &mut Node, result: IoResult) {
+        descend(root, &self.path).inputs.complete_io(result);
     }
 
     /// Adds `micros` to the time of the operator that stepped last, when its steps are counted

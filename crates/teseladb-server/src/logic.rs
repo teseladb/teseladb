@@ -1222,6 +1222,21 @@ impl NodeLogic {
     }
 
     /// Moves the data range and sends what it produced.
+    /// What the SQL's statements of this core hold (025 FR-034): the block cache gives it up while they hold it and
+    /// takes it back once they free it, and the metrics show it. A core whose shard ran no statement does nothing.
+    fn sql_memory(&mut self) {
+        let Some((used, _)) = crate::sql::memory::shard_memory() else {
+            return;
+        };
+        let shard = teseladb_io::engine::wait::this_shard().unwrap_or(0);
+        crate::sql::metrics::shard_memory(shard, used);
+        if let Some(bytes) = crate::sql::memory::ceded_changed()
+            && let Some(data) = &self.data
+        {
+            data.lsm().borrow_mut().cede_cache(bytes);
+        }
+    }
+
     fn data_step(&mut self) {
         let began = Instant::now();
         if let Some(data) = &mut self.data {
@@ -2074,6 +2089,7 @@ impl CoreLogic for NodeLogic {
         self.meta2_step();
         self.rollback.tick(now);
         self.data_step();
+        self.sql_memory();
         self.sync_desc();
         self.sync_peers();
         self.sync_learners();

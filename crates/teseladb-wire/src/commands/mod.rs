@@ -103,6 +103,7 @@ pub mod sharding;
 pub mod shards;
 pub mod sort;
 pub mod sql;
+pub mod sql_schema;
 pub mod status;
 pub mod tenants;
 pub mod text_search;
@@ -974,16 +975,34 @@ pub trait Backend {
         &mut self,
         collection: u32,
         expected_version: u64,
-        schema: teseladb_meta::sql_schema::SqlSchemaRecord,
+        schema: Option<teseladb_meta::sql_schema::SqlSchemaRecord>,
         request: u64,
     ) -> Result<(), CommandError> {
         let _ = request;
         let cmd = teseladb_meta::catalog::CatalogCommand::SetSqlSchema {
             collection,
             expected_version,
-            schema: Some(schema),
+            schema,
         };
         self.catalog_write(cmd).map(drop)
+    }
+    /// A place of the node's queue of SQL statements (025 FR-038), taken for work that counts as a statement without
+    /// being one (each namespace of `sqlGenerateSchema`) and let go when the place drops. `None` by default: a
+    /// backend without a queue takes none.
+    ///
+    /// # Errors
+    ///
+    /// `MaxTimeMSExpired` (50) when the command's time ends in the queue.
+    fn sql_place(
+        &mut self,
+        _params: &server_params::SqlParams,
+    ) -> Result<Option<sql::SqlPlace>, CommandError> {
+        Ok(None)
+    }
+    /// The section `sql` of `serverStatus` (025 FR-086, `contracts/options-metrics.md`): the node's counters of its
+    /// statements, steps, spills and reads. `None` by default: a backend without a node reports none.
+    fn sql_status(&mut self) -> Option<Document> {
+        None
     }
     /// What reads the tables of a statement of the native SQL from the thread the statement runs in (025 FR-030): a
     /// node gives a reader of its own, made for that thread, that reads the ranges' published views and their
@@ -1430,6 +1449,13 @@ pub struct Spill {
     /// The bytes the open cursors' computed results may hold in memory: the node's part for
     /// cursors (012 FR-013, D-105); `None`: no limit.
     pub cursor_bytes: Option<usize>,
+    /// The node's temporary store as the SQL's spill uses it (025 FR-035), which only the server
+    /// knows the type of; `None` for a node without a data directory, whose statements spill to
+    /// memory.
+    pub sql_temp: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    /// The most the SQL's statements of one core may hold, a quarter of the core's memory (025
+    /// FR-034); `None`: no part of a node's memory was set.
+    pub sql_share_bytes: Option<usize>,
 }
 
 impl Spill {
@@ -1474,8 +1500,11 @@ impl<B: Backend + ?Sized> Ctx<'_, B> {
 }
 
 /// The commands of this module.
-const NAMES: [&str; 125] = [
+const NAMES: [&str; 128] = [
     sql::SQL,
+    sql_schema::SQL_SET_SCHEMA,
+    sql_schema::SQL_GET_SCHEMA,
+    sql_schema::SQL_GENERATE_SCHEMA,
     apply_ops::APPLY_OPS,
     fle::COMPACT,
     fle::CLEANUP,
@@ -2001,6 +2030,9 @@ fn dispatch<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Comma
         query::FIND => query::find(ctx),
         aggregate::AGGREGATE => aggregate::aggregate(ctx),
         sql::SQL => sql::sql(ctx),
+        sql_schema::SQL_SET_SCHEMA => sql_schema::sql_set_schema(ctx),
+        sql_schema::SQL_GET_SCHEMA => sql_schema::sql_get_schema(ctx),
+        sql_schema::SQL_GENERATE_SCHEMA => sql_schema::sql_generate_schema(ctx),
         plan_cache::PLAN_CACHE_CLEAR => plan_cache::plan_cache_clear(ctx),
         explain::EXPLAIN => explain::explain(ctx),
         query::GET_MORE => query::get_more(ctx),
