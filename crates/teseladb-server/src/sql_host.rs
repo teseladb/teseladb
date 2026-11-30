@@ -38,6 +38,7 @@ use teseladb_sqlexec::error::{CodedError, not_supported};
 use teseladb_sqlexec::fragment::FragmentSpec;
 use teseladb_sqlexec::fragment_expr::{NodeFunctions, node_functions};
 use teseladb_sqlexec::fragment_plan::{fragment_operators, read_schema};
+use teseladb_sqlexec::keyed::StageSpec;
 use teseladb_sqlexec::operator::{FunctionEnv, Inputs, Operator, StatementEnv, Step};
 use teseladb_sqlexec::source::BatchSource;
 use teseladb_sqlplan::common::config::ConfigOptions;
@@ -104,8 +105,14 @@ fn node() -> Option<NodeHandle> {
 
 /// The core of this node that holds the start of `frame`'s range, where the fragment runs.
 fn core_of(handle: &NodeHandle, frame: &SqlFragment) -> u32 {
-    let start = FragmentSpec::decode(&frame.spec).map(|spec| spec.scan.start).unwrap_or_default();
-    let core = handle.routes.lookup(&start).map_or(0, |entry| u32::from(entry.core));
+    let core = if StageSpec::is_stage(&frame.spec) {
+        // A partition of a keyed stage runs on the core the coordinator's cut gave it.
+        StageSpec::decode(&frame.spec).map_or(0, |stage| stage.core)
+    } else {
+        let start =
+            FragmentSpec::decode(&frame.spec).map(|spec| spec.scan.start).unwrap_or_default();
+        handle.routes.lookup(&start).map_or(0, |entry| u32::from(entry.core))
+    };
     if (core as usize) < handle.senders.len() { core } else { 0 }
 }
 
@@ -118,6 +125,7 @@ fn open(from: NodeId, frame: SqlFrame) {
     let SqlFrame::Fragment(fragment) = frame else { return };
     let Some(handle) = node() else { return };
     let core = core_of(&handle, &fragment);
+    let stage = StageSpec::is_stage(&fragment.spec);
     #[expect(
         clippy::cast_precision_loss,
         reason = "a share is a small number of the parameter's range"
@@ -127,7 +135,13 @@ fn open(from: NodeId, frame: SqlFrame) {
     let _ = wait::post(
         core,
         Box::new(move || {
-            run_in_background(driver::in_sql_group(shares, move || run(handle, from, *fragment)));
+            run_in_background(driver::in_sql_group(shares, move || {
+                if stage {
+                    crate::sql_stage::run(handle.node, from, *fragment);
+                } else {
+                    run(handle, from, *fragment);
+                }
+            }));
         }),
     );
 }

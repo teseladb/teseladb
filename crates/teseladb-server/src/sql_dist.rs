@@ -8,10 +8,13 @@
 //! its node and core at the statement's mark, applies the scan's filter there when a fragment can carry it (the plan
 //! applies it again), and sends the columns the plan reads. The fragments' attempts are followed by
 //! [`Coordination`]; the operators are driven here, in the statement's engine thread, which parks on the statement's
-//! inbox while every receiver waits for rows.
+//! inbox while every receiver waits for rows. A keyed stage over such leaves (the final half of an aggregation with
+//! groups, a hash join: `teseladb_sqlexec::keyed`) runs spread over the cores of the ranges it reads, each partition
+//! opened on its node with its own `SqlFragment` frame (`crate::sql_stage`), and the coordinator gathers what the
+//! partitions give (T225).
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -26,6 +29,7 @@ use teseladb_sqlexec::driver::{Advance, MemorySpillStore, Node, Stepper};
 use teseladb_sqlexec::exchange::{CreditFrame, ExchangeReceiver};
 use teseladb_sqlexec::fragment::StatementSpec;
 use teseladb_sqlexec::fragment_plan::scan_fragment;
+use teseladb_sqlexec::keyed::KeyedCut;
 use teseladb_sqlexec::leaf::{LeafCut, LeafFactory, instantiate_spread};
 use teseladb_sqlexec::operator::{Batch, Inputs, Operator, StatementEnv, Step};
 use teseladb_sqlexec::physical_planner::{OperatorSpec, PhysicalPlan, ScanFactory, ScanSpec};
@@ -52,6 +56,8 @@ pub struct RangePlace {
     pub id: u64,
     /// The node that leads it, as the routing table knows it.
     pub node: NodeId,
+    /// The core that holds it on every replica.
+    pub core: u16,
     /// The first key of the table in it.
     pub start: Vec<u8>,
     /// The key after the table's last in it.
@@ -121,7 +127,13 @@ fn ranges_of(backend: &ServerBackend, me: NodeId, start: &[u8], end: &[u8]) -> V
             entry.end.clone()
         };
         let node = entry.leader_hint.or_else(|| entry.voters.first().copied()).unwrap_or(me);
-        out.push(RangePlace { id: entry.group.0, node, start: from.clone(), end: stop.clone() });
+        out.push(RangePlace {
+            id: entry.group.0,
+            node,
+            core: entry.core,
+            start: from.clone(),
+            end: stop.clone(),
+        });
         if stop.as_slice() <= from.as_slice() {
             break;
         }
@@ -172,11 +184,25 @@ struct Hub {
     receivers: BTreeMap<u32, ExchangeReceiver>,
     /// The node of each fragment's attempt, to send its credit to.
     senders: BTreeMap<u32, NodeId>,
+    /// The next exchange of the statement.
+    next_exchange: u32,
+    /// The exchanges that feed keyed stages, with their partitions: a new attempt of one of their fragments gets the
+    /// whole credit of each partition from here.
+    keyed: BTreeMap<u32, u32>,
+    /// The bytes of credit each sender starts with.
+    credit: u32,
     failed: Option<SqlError>,
     starved: bool,
 }
 
 impl Hub {
+    /// A new exchange of the statement.
+    fn exchange(&mut self) -> u32 {
+        let exchange = self.next_exchange;
+        self.next_exchange += 1;
+        exchange
+    }
+
     fn send(&self, to: NodeId, frame: SqlFrame) {
         sql_exchange::send(self.me, to, frame);
     }
@@ -201,14 +227,22 @@ impl Hub {
     fn carry(&mut self, out: Vec<(NodeId, SqlFrame)>) {
         for (to, frame) in out {
             if let SqlFrame::Fragment(fragment) = &frame {
-                self.senders.insert(fragment.fragment, to);
-                let next = self
-                    .receivers
-                    .get_mut(&fragment.exchange)
-                    .map(|receiver| receiver.next_attempt(fragment.fragment));
+                let (exchange, id, attempt) =
+                    (fragment.exchange, fragment.fragment, fragment.attempt);
+                self.senders.insert(id, to);
+                let next =
+                    self.receivers.get_mut(&exchange).map(|receiver| receiver.next_attempt(id));
                 self.send(to, frame);
                 if let Some(credit) = next {
                     self.send(to, credit_to_wire(self.statement, 0, credit));
+                }
+                // A fragment that feeds a keyed stage: each partition's first credit of the new attempt.
+                if let Some(&partitions) = self.keyed.get(&exchange) {
+                    for partition in 0..partitions {
+                        let grant =
+                            CreditFrame { exchange, sender: id, attempt, bytes: self.credit };
+                        self.send(to, credit_to_wire(self.statement, partition, grant));
+                    }
                 }
                 continue;
             }
@@ -363,51 +397,98 @@ impl Spread<'_> {
     fn open(
         &mut self,
         place: &TablePlace,
-        mut fragment: teseladb_sqlexec::fragment::FragmentSpec,
+        fragment: teseladb_sqlexec::fragment::FragmentSpec,
         schema: teseladb_columns::datatypes::SchemaRef,
     ) -> Result<Box<dyn Operator>> {
-        fragment.statement = self.statement.clone();
+        let exchange = self.gather_into(
+            u32::try_from(place.ranges.len()).unwrap_or(u32::MAX),
+            self.next_fragment,
+            &schema,
+        )?;
+        let here = vec![SqlDestination { node: self.placement.me, core: this_core() }];
+        self.open_leaves(place, fragment, exchange, &here)?;
+        Ok(Box::new(Gathered { hub: Rc::clone(&self.hub), exchange, schema }))
+    }
+
+    /// A new exchange that gathers at the coordinator what `senders` senders numbered from `first` send, batches of
+    /// `schema`: its receiver listens.
+    fn gather_into(
+        &mut self,
+        senders: u32,
+        first: u32,
+        schema: &teseladb_columns::datatypes::SchemaRef,
+    ) -> Result<u32> {
         let mut hub = self.hub.borrow_mut();
-        let exchange = u32::try_from(hub.receivers.len()).unwrap_or(u32::MAX);
-        let senders = u32::try_from(place.ranges.len()).unwrap_or(u32::MAX);
-        // The fragments are numbered across the statement's exchanges: this exchange's are the next `senders`.
+        let exchange = hub.exchange();
+        // The fragments are numbered across the statement's exchanges.
         let receiver =
-            ExchangeReceiver::try_new(exchange, senders, self.credit, Rc::clone(&schema))?
-                .with_first_sender(self.next_fragment);
-        let credit = u32::try_from(receiver.initial_credit()).unwrap_or(u32::MAX);
+            ExchangeReceiver::try_new(exchange, senders, self.credit, Rc::clone(schema))?
+                .with_first_sender(first);
         hub.receivers.insert(exchange, receiver);
         let statement = hub.statement;
         hub.inbox.listen(Endpoint::Receiver { statement, exchange, partition: 0 });
-        let core = u16::try_from(wait::this_shard().unwrap_or(0)).unwrap_or(0);
+        Ok(exchange)
+    }
+
+    /// The fragment frame `id` of the statement, of `spec` bytes, sending to `outputs` through `exchange`.
+    fn frame(
+        &self,
+        id: u32,
+        spec: Vec<u8>,
+        exchange: u32,
+        outputs: &[SqlDestination],
+    ) -> SqlFragment {
         let (user, auth_db) = self.placement.user.clone().unwrap_or_default();
+        SqlFragment {
+            statement: self.hub.borrow().statement,
+            fragment: id,
+            attempt: 1,
+            mark: self.placement.mark,
+            deadline_ms: self.deadline_ms,
+            user,
+            auth_db,
+            tenant: 0,
+            spec: Bytes::from_vec(spec),
+            pieces: Vec::new(),
+            exchange,
+            outputs: outputs.to_vec(),
+        }
+    }
+
+    /// Opens one fragment of `fragment` per range of `place`, numbered from the next fragment, sending through
+    /// `exchange` to `outputs`; each gets the whole credit of every partition.
+    fn open_leaves(
+        &mut self,
+        place: &TablePlace,
+        mut fragment: teseladb_sqlexec::fragment::FragmentSpec,
+        exchange: u32,
+        outputs: &[SqlDestination],
+    ) -> Result<()> {
+        fragment.statement = self.statement.clone();
+        let bytes = u32::try_from(self.credit).unwrap_or(u32::MAX);
         for range in &place.ranges {
             let id = self.next_fragment;
             self.next_fragment += 1;
             fragment.scan.start.clone_from(&range.start);
             fragment.scan.end.clone_from(&range.end);
-            let frame = SqlFragment {
-                statement: hub.statement,
-                fragment: id,
-                attempt: 1,
-                mark: self.placement.mark,
-                deadline_ms: self.deadline_ms,
-                user: user.clone(),
-                auth_db: auth_db.clone(),
-                tenant: 0,
-                spec: Bytes::from_vec(fragment.encode()?),
-                pieces: Vec::new(),
-                exchange,
-                outputs: vec![SqlDestination { node: hub.me, core }],
-            };
+            let frame = self.frame(id, fragment.encode()?, exchange, outputs);
+            let mut hub = self.hub.borrow_mut();
             let (node, wire) = hub.coordination.open(range.node, frame);
             hub.senders.insert(id, node);
             hub.send(node, wire);
-            let grant = CreditFrame { exchange, sender: id, attempt: 1, bytes: credit };
-            hub.send(node, credit_to_wire(hub.statement, 0, grant));
+            for partition in 0..outputs.len() {
+                let grant = CreditFrame { exchange, sender: id, attempt: 1, bytes };
+                let partition = u32::try_from(partition).unwrap_or(u32::MAX);
+                hub.send(node, credit_to_wire(hub.statement, partition, grant));
+            }
         }
-        drop(hub);
-        Ok(Box::new(Gathered { hub: Rc::clone(&self.hub), exchange, schema }))
+        Ok(())
     }
+}
+
+/// The core of this node the coordinator runs on.
+fn this_core() -> u16 {
+    u16::try_from(wait::this_shard().unwrap_or(0)).unwrap_or(0)
 }
 
 impl LeafFactory for Spread<'_> {
@@ -422,6 +503,104 @@ impl LeafFactory for Spread<'_> {
             .ok_or_else(|| SqlError::Internal(format!("no ranges of {}", cut.scan.table)))?;
         self.open(&place, cut.spec.clone(), Rc::clone(&cut.schema))
     }
+
+    /// The cores of the nodes that hold the ranges of `scans`: a keyed stage runs where its rows already are. One
+    /// core alone runs nothing spread: the coordinator keeps the stage.
+    fn partitions(&self, scans: &[&ScanSpec]) -> Vec<(u32, u32)> {
+        let mut all = BTreeSet::new();
+        for scan in scans {
+            let Some(place) = self.place_of(&scan.table) else { return Vec::new() };
+            all.extend(
+                place.ranges.iter().map(|range| (node_u32(range.node), u32::from(range.core))),
+            );
+        }
+        if all.len() < 2 {
+            return Vec::new();
+        }
+        all.into_iter().collect()
+    }
+
+    /// Opens the partitions of `cut` on their nodes and cores, then the fragments of its leaves, which send to them by
+    /// the hash of their keys; the partitions send to the coordinator, which gathers.
+    fn gather_keyed(&mut self, cut: &KeyedCut) -> Result<Box<dyn Operator>> {
+        let places = cut
+            .inputs
+            .iter()
+            .map(|leaf| {
+                self.place_of(&leaf.scan.table)
+                    .cloned()
+                    .ok_or_else(|| SqlError::Internal(format!("no ranges of {}", leaf.scan.table)))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let destinations: Vec<SqlDestination> = cut
+            .partitions
+            .iter()
+            .map(|&(node, core)| SqlDestination {
+                node: NodeId(u64::from(node)),
+                core: u16::try_from(core).unwrap_or(0),
+            })
+            .collect();
+        let partitions = u32::try_from(destinations.len()).unwrap_or(u32::MAX);
+        // The leaves are numbered first, the partitions after them.
+        let mut stage = cut.stage.clone();
+        stage.credit = self.credit;
+        let mut first = self.next_fragment;
+        for (index, place) in places.iter().enumerate() {
+            let senders = u32::try_from(place.ranges.len()).unwrap_or(u32::MAX);
+            let exchange = {
+                let mut hub = self.hub.borrow_mut();
+                let exchange = hub.exchange();
+                hub.keyed.insert(exchange, partitions);
+                exchange
+            };
+            let input = stage
+                .inputs
+                .get_mut(index)
+                .ok_or_else(|| SqlError::Internal("a keyed stage without its input".into()))?;
+            input.exchange = exchange;
+            input.first_sender = first;
+            input.senders = senders;
+            first += senders;
+        }
+        let first_partition = first;
+        let out = self.gather_into(partitions, first_partition, &cut.schema)?;
+        let here = vec![SqlDestination { node: self.placement.me, core: this_core() }];
+        stage.out.destinations = vec![(node_u32(self.placement.me), u32::from(this_core()))];
+        for (partition, destination) in destinations.iter().enumerate() {
+            let partition = u32::try_from(partition).unwrap_or(u32::MAX);
+            let mut spec = stage.clone();
+            spec.partition = partition;
+            spec.core = u32::from(destination.core);
+            let id = first_partition + partition;
+            let frame = self.frame(id, spec.encode()?, out, &here);
+            let mut hub = self.hub.borrow_mut();
+            let (node, wire) = hub.coordination.open_stage(destination.node, frame);
+            hub.senders.insert(id, node);
+            hub.send(node, wire);
+            let bytes = u32::try_from(self.credit).unwrap_or(u32::MAX);
+            let grant = CreditFrame { exchange: out, sender: id, attempt: 1, bytes };
+            hub.send(node, credit_to_wire(hub.statement, 0, grant));
+        }
+        for ((leaf, place), input) in cut.inputs.iter().zip(&places).zip(&stage.inputs) {
+            self.open_leaves(place, leaf.spec.clone(), input.exchange, &destinations)?;
+        }
+        self.next_fragment = first_partition + partitions;
+        KEYED_STAGES.fetch_add(1, Ordering::Relaxed);
+        Ok(Box::new(Gathered {
+            hub: Rc::clone(&self.hub),
+            exchange: out,
+            schema: Rc::clone(&cut.schema),
+        }))
+    }
+}
+
+/// The keyed stages the coordinators of this node spread since it started.
+static KEYED_STAGES: AtomicU64 = AtomicU64::new(0);
+
+/// The keyed stages (final aggregations, hash joins) the statements this node coordinated ran on the cores and nodes
+/// of their ranges instead of at the coordinator.
+pub fn keyed_stages() -> u64 {
+    KEYED_STAGES.load(Ordering::Relaxed)
 }
 
 impl ScanFactory for Spread<'_> {
@@ -469,6 +648,9 @@ pub fn run(
         coordination: Coordination::new(statement),
         receivers: BTreeMap::new(),
         senders: BTreeMap::new(),
+        next_exchange: 0,
+        keyed: BTreeMap::new(),
+        credit: u32::try_from(credit).unwrap_or(u32::MAX),
         failed: None,
         starved: false,
     }));

@@ -425,6 +425,8 @@ pub struct Coordination {
     statement: u128,
     leaves: BTreeMap<u32, Leaf>,
     inner: BTreeSet<NodeId>,
+    /// The partitions of keyed stages (T225), by their fragment number: the node each runs on and whether it ended.
+    stages: BTreeMap<u32, (NodeId, bool)>,
     failed: Option<CodedError>,
     retries: u64,
 }
@@ -450,8 +452,30 @@ impl Coordination {
             statement,
             leaves: BTreeMap::new(),
             inner: BTreeSet::new(),
+            stages: BTreeMap::new(),
             failed: None,
             retries: 0,
+        }
+    }
+
+    /// Opens a partition of a keyed stage, `frame` (its spec a `StageSpec`), on `node`: the frame to send. It is not
+    /// retried: its node falling or its error ends the statement (`RetryableError` when the error is one).
+    pub fn open_stage(&mut self, node: NodeId, frame: SqlFragment) -> (NodeId, SqlFrame) {
+        self.inner.insert(node);
+        self.stages.insert(frame.fragment, (node, false));
+        (node, SqlFrame::Fragment(Box::new(frame)))
+    }
+
+    /// The end of partition `fragment` of a keyed stage.
+    fn stage_ended(&mut self, fragment: u32, reason: &SqlEndReason) {
+        let Some(stage) = self.stages.get_mut(&fragment) else { return };
+        if stage.1 {
+            return;
+        }
+        stage.1 = true;
+        if let SqlEndReason::Error { code, message } = reason {
+            let retryable = RETRYABLE_CODES.contains(code);
+            self.fail(coded_error(*code, message.clone(), retryable));
         }
     }
 
@@ -477,7 +501,9 @@ impl Coordination {
         if let Some(error) = &self.failed {
             return Verdict::Failed(error.clone());
         }
-        if self.leaves.values().all(|leaf| leaf.done) { Verdict::Done } else { Verdict::Running }
+        let done = self.leaves.values().all(|leaf| leaf.done)
+            && self.stages.values().all(|&(_, ended)| ended);
+        if done { Verdict::Done } else { Verdict::Running }
     }
 
     fn fail(&mut self, error: CodedError) {
@@ -509,6 +535,10 @@ impl Coordination {
                 Vec::new()
             }
             SqlFrame::End { fragment: Some(fragment), reason, .. } => {
+                if self.stages.contains_key(fragment) {
+                    self.stage_ended(*fragment, reason);
+                    return Vec::new();
+                }
                 let Some(leaf) = self.leaves.get_mut(fragment) else {
                     return Vec::new();
                 };
