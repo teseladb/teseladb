@@ -8,7 +8,7 @@ use crate::zstd::sequences::{
     BLOCK_MAX, LL_BASE, LL_BITS, LL_DEFAULT, LL_DEFAULT_LOG, ML_BASE, ML_BITS, ML_DEFAULT,
     ML_DEFAULT_LOG, MODE_PREDEFINED, OF_DEFAULT, OF_DEFAULT_LOG,
 };
-use crate::zstd::xxhash::xxh64;
+use teseladb_hash::xxh64;
 
 /// Shortest match the encoder looks for.
 const MIN_MATCH: usize = 4;

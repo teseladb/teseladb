@@ -2,7 +2,7 @@
 
 use crate::Error;
 use crate::zstd::sequences::{BLOCK_MAX, Sequence, Tables, literals, sequences};
-use crate::zstd::xxhash::xxh64;
+use teseladb_hash::xxh64;
 
 /// Magic number of a frame.
 pub(crate) const MAGIC: u32 = 0xFD2F_B528;
