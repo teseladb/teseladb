@@ -15,6 +15,7 @@ use std::rc::Rc;
 use teseladb_columns::account::{Charge, MemoryError};
 use teseladb_columns::datatypes::SchemaRef;
 use teseladb_columns::row::Rows;
+use teseladb_sqlplan::common::utils::memory::RecordBatchMemoryCounter;
 use teseladb_sqlplan::common::{Result, SqlError};
 use teseladb_sqlplan::physical_common::sort_expr::PhysicalSortExpr;
 
@@ -60,7 +61,9 @@ pub struct ExternalSort {
     codec: Rc<SpillCodec>,
     fetch: Option<usize>,
     runs: VecDeque<(Batch, Rows)>,
-    held: usize,
+    /// The buffers of the sorted runs in memory, each counted once: `take` shares the data buffers of view columns
+    /// and the values of dictionaries between the runs cut from one batch.
+    buffers: RecordBatchMemoryCounter,
     keys_held: usize,
     outside: Charge,
     disk_runs: VecDeque<(SpillFile, u32)>,
@@ -81,7 +84,7 @@ impl ExternalSort {
             codec,
             fetch: None,
             runs: VecDeque::new(),
-            held: 0,
+            buffers: RecordBatchMemoryCounter::new(),
             keys_held: 0,
             outside: Charge::default(),
             disk_runs: VecDeque::new(),
@@ -102,8 +105,13 @@ impl ExternalSort {
         (env.operator_memory_limit / (4 * SPILL_CHUNK_BYTES)).clamp(2, MAX_FAN_IN)
     }
 
+    /// The bytes the runs in memory hold: their buffers, each once, and their keys.
+    fn held(&self) -> usize {
+        self.buffers.memory_usage() + self.keys_held
+    }
+
     fn memory_runs(&mut self) -> Vec<RunSource> {
-        self.held = 0;
+        self.buffers = RecordBatchMemoryCounter::new();
         self.keys_held = 0;
         self.outside.resize(0);
         self.runs.drain(..).map(|run| RunSource::Memory(VecDeque::from([run]))).collect()
@@ -141,7 +149,7 @@ impl ExternalSort {
             self.pending = Some((batch, from + rows));
         }
         let (sorted, keys) = sort_batch(&self.keys, &slice)?;
-        self.held += sorted.get_array_memory_size() + keys.size();
+        self.buffers.count_batch(&sorted);
         // The keys are not buffers: their bytes are charged to the statement here, the batches by their buffers.
         self.keys_held += keys.size();
         self.outside.hold(&env.memory, self.keys_held);
@@ -151,7 +159,7 @@ impl ExternalSort {
                 return Err(error::from_memory(&error));
             }
             Err(_) => true,
-            Ok(()) => self.held > env.operator_memory_limit,
+            Ok(()) => self.held() > env.operator_memory_limit,
         };
         if pressure && self.runs.len() > 1 {
             let sources = self.memory_runs();
@@ -358,5 +366,54 @@ impl Operator for SortedMerge {
 
     fn name(&self) -> &'static str {
         "SortedMerge"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use teseladb_columns::account::MemoryAccount;
+    use teseladb_columns::array::{ArrayRef, AsArray, Int64Array, StringViewArray};
+    use teseladb_columns::datatypes::{DataType, Field, Schema};
+    use teseladb_columns::record_batch::RecordBatch;
+    use teseladb_columns::schema::SortOptions;
+
+    use super::*;
+    use crate::physical_expr::expressions::col;
+
+    #[test]
+    fn the_runs_cut_from_one_batch_count_the_view_data_they_share_once() -> Result<()> {
+        let schema = Rc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Utf8View, false),
+        ]));
+        let keys: ArrayRef = Rc::new(Int64Array::from_iter_values((0..1_000).rev()));
+        // Values longer than a view holds: they live in the data buffers every run sorted from the batch keeps.
+        let views: ArrayRef =
+            Rc::new(StringViewArray::from_iter_values((0..1_000).map(|v| format!("{v:0>200}"))));
+        let data: usize =
+            views.as_string_view().data_buffers().iter().map(|buffer| buffer.capacity()).sum();
+        let batch = RecordBatch::try_new(Rc::clone(&schema), vec![keys, views]).expect("a batch");
+        let by_k = vec![PhysicalSortExpr {
+            expr: col("k", &schema).expect("k"),
+            options: SortOptions::default(),
+        }];
+        let mut sort = ExternalSort::try_new(by_k, Rc::clone(&schema))?;
+        let env = StatementEnv::new(1_700_000_000_000_000, 42, MemoryAccount::new(1 << 34))
+            .with_operator_memory_limit(usize::MAX);
+
+        // The batch sorted in the runs small budgets pay for.
+        sort.pending = Some((batch, 0));
+        while sort.pending.is_some() {
+            sort.sort_slice(&mut Budget::new(200), &env)?;
+        }
+
+        assert!(sort.runs.len() > 1, "{} runs", sort.runs.len());
+        assert!(
+            sort.held() < 2 * data,
+            "{} bytes held for {data} bytes of data in {} runs",
+            sort.held(),
+            sort.runs.len()
+        );
+        Ok(())
     }
 }

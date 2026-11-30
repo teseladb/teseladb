@@ -194,7 +194,9 @@ impl TrivialNthValueAccumulator {
     fn append_new_data(&mut self, values: &[ArrayRef], range: Range<usize>) -> Result<()> {
         for index in range {
             let mut row = get_row_at_idx(values, index)?;
-            self.values.push_back(row.swap_remove(0));
+            // A nested value is a slice of `values`, which keeps (and `size` would weigh) the whole array it was cut
+            // from: the accumulator keeps a copy of the value alone.
+            self.values.push_back(row.swap_remove(0).compacted());
             // At index 1, we have n index argument, which is constant.
         }
         Ok(())
@@ -234,7 +236,7 @@ impl Accumulator for TrivialNthValueAccumulator {
             let n_required = self.n.unsigned_abs() as usize;
             let array_agg_res = ScalarValue::convert_array_to_scalar_vec(&states[0])?;
             for v in array_agg_res.into_iter().flatten() {
-                self.values.extend(v);
+                self.values.extend(v.into_iter().map(ScalarValue::compacted));
                 if self.values.len() > n_required {
                     // There is enough data collected, can stop merging:
                     break;
@@ -347,10 +349,12 @@ impl NthValueAccumulator {
     fn append_new_data(&mut self, values: &[ArrayRef], range: Range<usize>) -> Result<()> {
         for index in range {
             let row = get_row_at_idx(values, index)?;
-            self.values.push_back(row[0].clone());
+            // Nested values are slices of `values`: kept as copies of themselves alone, as in the trivial version.
+            self.values.push_back(row[0].clone().compacted());
             // At index 1, we have n index argument.
             // Ordering values cover starting from 2nd index to end
-            self.ordering_values.push_back(row[2..].to_vec());
+            self.ordering_values
+                .push_back(row[2..].iter().cloned().map(ScalarValue::compacted).collect());
         }
         Ok(())
     }
@@ -405,7 +409,8 @@ impl Accumulator for NthValueAccumulator {
         // First entry in the state is the aggregation result.
         let array_agg_res = ScalarValue::convert_array_to_scalar_vec(&states[0])?;
         for v in array_agg_res.into_iter().flatten() {
-            partition_values.push(v.into());
+            // The values of a state are slices of its whole child array: kept as copies of themselves alone.
+            partition_values.push(v.into_iter().map(ScalarValue::compacted).collect());
         }
         // Stores ordering requirement expression results coming from each partition:
         let mut partition_ordering_values = vec![self.ordering_values.clone()];
@@ -424,7 +429,9 @@ impl Accumulator for NthValueAccumulator {
                     s_array
                         .columns()
                         .iter()
-                        .map(|column| ScalarValue::try_from_array(column, 0))
+                        .map(|column| {
+                            ScalarValue::try_from_array(column, 0).map(ScalarValue::compacted)
+                        })
                         .collect()
                 })
                 .collect::<Result<VecDeque<_>>>()?;
@@ -485,5 +492,34 @@ impl Accumulator for NthValueAccumulator {
         total += size_of::<PhysicalSortExpr>() * self.ordering_req.capacity();
         // TODO: Calculate size of each `PhysicalSortExpr` more accurately.
         total
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use teseladb_columns::array::{Array, ListArray};
+    use teseladb_columns::datatypes::Int64Type;
+
+    use super::*;
+
+    #[test]
+    fn an_nth_list_cut_from_a_batch_weighs_what_the_same_list_alone_weighs() -> Result<()> {
+        let long: Vec<Option<i64>> = (0..1_000).map(Some).collect();
+        let lists: ArrayRef = Rc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(vec![
+            Some(long),
+            Some(vec![Some(2), Some(3)]),
+        ]));
+        let alone: ArrayRef = Rc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(vec![
+            Some(vec![Some(2), Some(3)]),
+        ]));
+
+        let mut cut = TrivialNthValueAccumulator::try_new(1, lists.data_type())?;
+        cut.update_batch(&[lists.slice(1, 1)])?;
+        let mut whole = TrivialNthValueAccumulator::try_new(1, lists.data_type())?;
+        whole.update_batch(&[alone])?;
+
+        assert_eq!(cut.size(), whole.size());
+        assert_eq!(cut.evaluate()?, whole.evaluate()?);
+        Ok(())
     }
 }

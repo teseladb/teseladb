@@ -4,10 +4,11 @@ use teseladb_columns::array::{Array, AsArray};
 use teseladb_columns::datatypes::DataType;
 use teseladb_columns::record_batch::RecordBatch;
 
+use crate::aggregate::weigh::value_bytes;
 use crate::budget::Budget;
 
 /// The bytes of the rows `[from, to)` of `column`: exact for strings and binaries, the width of a value for fixed
-/// width types and the average of the column for the rest.
+/// width types, the values of those rows for nested types and the average of the column for the rest.
 fn column_bytes(column: &dyn Array, from: usize, to: usize) -> usize {
     let rows = to - from;
     match column.data_type() {
@@ -39,6 +40,9 @@ fn column_bytes(column: &dyn Array, from: usize, to: usize) -> usize {
         DataType::Boolean => rows.div_ceil(8),
         other => match other.primitive_width() {
             Some(width) => width * rows,
+            // A nested column of a slice keeps the buffers (and a list its whole child) of the batch it was cut
+            // from: its values are counted value by value over the rows asked for.
+            None if other.is_nested() => value_bytes(column.slice(from, rows).as_ref()),
             None if column.is_empty() => 0,
             None => column.get_array_memory_size() * rows / column.len(),
         },
@@ -82,7 +86,8 @@ pub fn rows_within(batch: &RecordBatch, from: usize, budget: &Budget) -> usize {
 mod tests {
     use std::rc::Rc;
 
-    use teseladb_columns::array::{ArrayRef, Int64Array, StringArray};
+    use teseladb_columns::array::{ArrayRef, Int64Array, ListArray, StringArray};
+    use teseladb_columns::datatypes::Int64Type;
 
     use super::*;
 
@@ -98,6 +103,27 @@ mod tests {
         let batch = batch();
         assert_eq!(rows_bytes(&batch, 0, 1), 8 + 1);
         assert_eq!(rows_bytes(&batch, 1, 2), 8 + 6400);
+    }
+
+    #[test]
+    fn a_row_of_lists_cut_from_a_batch_weighs_what_the_same_row_built_alone_weighs() {
+        let lists = |rows: Vec<Option<Vec<Option<i64>>>>| -> RecordBatch {
+            let column: ArrayRef = Rc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(rows));
+            RecordBatch::try_from_iter([("l", column)]).expect("a batch")
+        };
+        let long: Vec<Option<i64>> = (0..1_000).map(Some).collect();
+        let batch = lists(vec![
+            Some(long.clone()),
+            Some(vec![Some(1)]),
+            Some(long),
+            Some(vec![Some(2), Some(3)]),
+        ]);
+        let alone = lists(vec![Some(vec![Some(2), Some(3)])]);
+
+        let cut = batch.slice(3, 1);
+        assert_eq!(rows_bytes(&alone, 0, 1), 4 + 2 * 8);
+        assert_eq!(rows_bytes(&cut, 0, 1), rows_bytes(&alone, 0, 1));
+        assert_eq!(rows_bytes(&batch, 3, 4), rows_bytes(&alone, 0, 1));
     }
 
     #[test]

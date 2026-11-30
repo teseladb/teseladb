@@ -22,6 +22,7 @@ use teseladb_columns::datatypes::{Field, FieldRef, Schema, SchemaRef};
 use teseladb_columns::record_batch::{RecordBatch, RecordBatchOptions};
 use teseladb_columns::row::{OwnedRow, RowConverter, Rows, SortField};
 use teseladb_sqlplan::common::Result;
+use teseladb_sqlplan::common::utils::memory::RecordBatchMemoryCounter;
 
 use crate::budget::Budget;
 use crate::cut::{rows_bytes, rows_within};
@@ -56,7 +57,9 @@ pub struct WindowOperator {
     /// The rows of the open partition and its key.
     open: Vec<Batch>,
     open_key: Option<OwnedRow>,
-    held: usize,
+    /// The bytes of the buffers the open partition's rows keep, each buffer once: its rows are slices the budget
+    /// cut, several of the same input batch, and each keeps that batch's buffers whole.
+    held: RecordBatchMemoryCounter,
     pending: Option<(Batch, usize)>,
     ready: VecDeque<Batch>,
     finished: bool,
@@ -117,7 +120,7 @@ impl WindowOperator {
             converter,
             open: Vec::new(),
             open_key: None,
-            held: 0,
+            held: RecordBatchMemoryCounter::new(),
             pending: None,
             ready: VecDeque::new(),
             finished: false,
@@ -169,9 +172,9 @@ impl WindowOperator {
             self.write(file, &rows)?;
             return self.charge_picks(env);
         }
-        self.held += rows.get_array_memory_size();
+        self.held.count_batch(&rows);
         self.open.push(rows);
-        if self.held > env.operator_memory_limit {
+        if self.held.memory_usage() > env.operator_memory_limit {
             if !self.can_spill {
                 return Err(error::exceeded_memory_limit(
                     "a partition of a window function does not fit in the memory of the operator",
@@ -203,7 +206,7 @@ impl WindowOperator {
             partition.first(&batch)?;
             self.write(file, &batch)?;
         }
-        self.held = 0;
+        self.held = RecordBatchMemoryCounter::new();
         self.spill = Some(Spill { file, partition, closed: false, reader: None });
         self.charge_picks(env)
     }
@@ -289,7 +292,7 @@ impl WindowOperator {
             return Ok(());
         }
         let open = std::mem::take(&mut self.open);
-        self.held = 0;
+        self.held = RecordBatchMemoryCounter::new();
         if open.is_empty() {
             return Ok(());
         }
@@ -507,5 +510,44 @@ impl Operator for WindowOperator {
 
     fn name(&self) -> &'static str {
         "Window"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use teseladb_columns::account::MemoryAccount;
+    use teseladb_columns::array::{Int64Array, StringArray};
+    use teseladb_columns::datatypes::DataType;
+
+    use super::*;
+
+    fn batch() -> RecordBatch {
+        let schema = Rc::new(Schema::new(vec![
+            Field::new("n", DataType::Int64, false),
+            Field::new("s", DataType::Utf8, false),
+        ]));
+        let n: ArrayRef = Rc::new(Int64Array::from_iter_values(0..1_000));
+        let s: ArrayRef = Rc::new(StringArray::from_iter_values((0..1_000).map(|v| v.to_string())));
+        RecordBatch::try_new(schema, vec![n, s]).expect("a batch")
+    }
+
+    #[test]
+    fn the_slices_of_one_batch_held_weigh_what_the_batch_held_whole_weighs() {
+        let env = StatementEnv::new(1_700_000_000_000_000, 42, MemoryAccount::new(1 << 34));
+        let batch = batch();
+        let mut whole =
+            WindowOperator::try_new(Vec::new(), Vec::new(), batch.schema()).expect("an operator");
+        whole.hold(batch.clone(), &env).expect("held");
+
+        // The same rows held as the budget cuts them: ten slices of the same batch.
+        let mut sliced =
+            WindowOperator::try_new(Vec::new(), Vec::new(), batch.schema()).expect("an operator");
+        for from in (0..1_000).step_by(100) {
+            sliced.hold(batch.slice(from, 100), &env).expect("held");
+        }
+
+        assert!(whole.held.memory_usage() > 8_000);
+        assert_eq!(sliced.held.memory_usage(), whole.held.memory_usage());
+        assert!(sliced.spill.is_none());
     }
 }
