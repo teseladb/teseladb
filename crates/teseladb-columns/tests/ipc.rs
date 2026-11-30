@@ -176,6 +176,34 @@ fn a_schema_message_alone_gives_its_schema() {
 }
 
 #[test]
+fn a_schema_message_carries_list_views() {
+    let item = Rc::new(Field::new("item", DataType::Int32, true));
+    let schema = Schema::new(vec![
+        Field::new("a", DataType::ListView(item.clone()), true),
+        Field::new("b", DataType::LargeListView(item), false),
+    ]);
+    let mut bytes = Vec::new();
+    teseladb_columns::ipc::schema_message(&schema).unwrap().encapsulate(&mut bytes);
+    let read = teseladb_columns::ipc::schema_of_message(&bytes).unwrap();
+    assert_eq!(read.fields, schema.fields);
+}
+
+#[test]
+fn a_schema_message_alone_need_not_be_padded_to_eight_bytes() {
+    // Older writers stored a file's schema message with its metadata unpadded.
+    let batch = the_types();
+    let mut bytes = Vec::new();
+    teseladb_columns::ipc::schema_message(&batch.schema()).unwrap().encapsulate(&mut bytes);
+    let meta_len = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    assert_eq!(bytes.len(), 8 + meta_len);
+    assert_eq!(bytes[bytes.len() - 4..], [0; 4], "the metadata ends in padding");
+    bytes.truncate(bytes.len() - 4);
+    bytes[4..8].copy_from_slice(&((meta_len - 4) as u32).to_le_bytes());
+    let schema = teseladb_columns::ipc::schema_of_message(&bytes).unwrap();
+    assert_eq!(schema.fields, batch.schema().fields);
+}
+
+#[test]
 fn the_stream_is_read_as_its_bytes_arrive() {
     let bytes = write(&[the_types()]);
     let mut r = StreamReader::default();

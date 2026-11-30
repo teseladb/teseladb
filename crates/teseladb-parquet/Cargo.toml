@@ -21,3 +21,11 @@ teseladb-lz4.workspace = true
 
 [dev-dependencies]
 teseladb-sqltest = { path = "../teseladb-sqltest" }
+
+[[test]]
+name = "format_arrow_reader"
+path = "tests/format_arrow_reader/mod.rs"
+
+[[test]]
+name = "format_arrow_writer"
+path = "tests/format_arrow_writer/mod.rs"

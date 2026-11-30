@@ -55,7 +55,16 @@ mod file_util;
 #[allow(unused_imports, reason = "each test binary uses a part of it")]
 pub use file_util::{TempDir, get_test_file, get_test_path, parquet_test_data, tempfile};
 
-/// The bytes of the test file: `GROUPS` row groups of `ROWS_PER_GROUP` rows, keys from 0 up.
+/// The bytes of the file at `path`, read whole (outside the crate a `File` is no `ChunkReader`).
+pub fn open_file(path: impl AsRef<std::path::Path>) -> Bytes {
+    let path = path.as_ref();
+    match std::fs::read(path) {
+        Ok(bytes) => Bytes::from(bytes),
+        Err(e) => panic!("cannot read {}: {e}", path.display()),
+    }
+}
+
+/// The bytes of the test file:`GROUPS` row groups of `ROWS_PER_GROUP` rows, keys from 0 up.
 pub fn test_file() -> Bytes {
     let schema = Rc::new(parse_message_type(SCHEMA).unwrap());
     let mut out = Vec::new();

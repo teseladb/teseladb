@@ -59,6 +59,9 @@ macro_rules! make_reader {
                     if let Some(threshold) = $padding_threshold {
                         reader.set_padding_threshold(threshold);
                     }
+                    if matches!($v, ArrowType::Utf8 | ArrowType::LargeUtf8 | ArrowType::Utf8View) {
+                        reader.set_check_text();
+                    }
                     Ok(Box::new(ByteArrayDictionaryReader::<$key_type, $value_type>::try_new(
                         $pages, $data_type, reader,
                     )?))
@@ -326,6 +329,10 @@ where
                 .then(|| col.clone()),
             phantom: Default::default(),
         }
+    }
+
+    fn check_text(&mut self) {
+        self.validate_utf8 = true;
     }
 
     fn set_dict(

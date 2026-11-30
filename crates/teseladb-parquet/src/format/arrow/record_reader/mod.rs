@@ -85,6 +85,8 @@ pub struct GenericRecordReader<V, CV> {
     /// as the valid_mask for `pad_nulls` (via `as_slice()`) and as the null
     /// bitmap consumed by the leaf reader (via `consume_compact_bitmap`).
     compact_bitmap: Option<BooleanBufferBuilder>,
+    /// Whether the values decoder checks that every value is UTF-8 text.
+    check_text: bool,
 }
 
 impl<V, CV> GenericRecordReader<V, CV>
@@ -114,13 +116,23 @@ where
             values_written: 0,
             padding_threshold: None,
             compact_bitmap: None,
+            check_text: false,
         }
+    }
+
+    /// Check that every value is UTF-8 text: the reader returns text for a column that may not
+    /// be annotated as text (see [`ColumnValueDecoder::check_text`]).
+    pub fn set_check_text(&mut self) {
+        self.check_text = true;
     }
 
     /// Set the current page reader.
     pub fn set_page_reader(&mut self, page_reader: Box<dyn PageReader>) -> Result<()> {
         let descr = &self.column_desc;
-        let values_decoder = CV::new(descr);
+        let mut values_decoder = CV::new(descr);
+        if self.check_text {
+            values_decoder.check_text();
+        }
 
         let def_level_decoder = (descr.max_def_level() != 0).then(|| {
             DefinitionLevelBufferDecoder::new(descr.max_def_level(), packed_null_mask(descr))

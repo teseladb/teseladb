@@ -611,8 +611,9 @@ fn test_read_binary_as_utf8() {
     );
 }
 
+// The original panicked here, building the text array; the node's reader checks the text of a
+// binary column read as text and answers an error.
 #[test]
-#[should_panic(expected = "Invalid UTF8 sequence at")]
 fn test_read_non_utf8_binary_as_utf8() {
     let file = write_parquet_from_iter(vec![(
         "non_utf8_binary",
@@ -631,7 +632,8 @@ fn test_read_non_utf8_binary_as_utf8() {
             .expect("reader builder with schema")
             .build()
             .expect("reader with schema");
-    arrow_reader.next().unwrap().unwrap_err();
+    let err = arrow_reader.next().unwrap().unwrap_err();
+    assert!(err.to_string().contains("encountered non UTF-8 data"), "{err}");
 }
 
 #[test]

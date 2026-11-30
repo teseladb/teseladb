@@ -50,6 +50,8 @@ mod ty {
     pub(super) const UNION: u8 = 14;
     pub(super) const BINARY_VIEW: u8 = 23;
     pub(super) const UTF8_VIEW: u8 = 24;
+    pub(super) const LIST_VIEW: u8 = 25;
+    pub(super) const LARGE_LIST_VIEW: u8 = 26;
 }
 
 /// The batch's lengths: each node (rows and nulls), each buffer (offset and length in the body) and the number of
@@ -186,6 +188,8 @@ fn type_node(data_type: &DataType) -> Result<(u8, Node, Vec<FieldRef>), ArrowErr
         }
         DataType::List(child) => (ty::LIST, empty(), vec![child.clone()]),
         DataType::LargeList(child) => (ty::LARGE_LIST, empty(), vec![child.clone()]),
+        DataType::ListView(child) => (ty::LIST_VIEW, empty(), vec![child.clone()]),
+        DataType::LargeListView(child) => (ty::LARGE_LIST_VIEW, empty(), vec![child.clone()]),
         DataType::FixedSizeList(child, n) => {
             (ty::FIXED_SIZE_LIST, Node::Table(vec![(0, F::I32(*n))]), vec![child.clone()])
         }
@@ -349,7 +353,14 @@ fn read_type(kind: u8, t: &Table<'_>, children: Vec<FieldRef>) -> Result<DataTyp
     };
     if !matches!(
         kind,
-        ty::LIST | ty::LARGE_LIST | ty::FIXED_SIZE_LIST | ty::MAP | ty::STRUCT | ty::UNION
+        ty::LIST
+            | ty::LARGE_LIST
+            | ty::LIST_VIEW
+            | ty::LARGE_LIST_VIEW
+            | ty::FIXED_SIZE_LIST
+            | ty::MAP
+            | ty::STRUCT
+            | ty::UNION
     ) {
         leaf(&children)?;
     }
@@ -401,6 +412,8 @@ fn read_type(kind: u8, t: &Table<'_>, children: Vec<FieldRef>) -> Result<DataTyp
         }
         ty::LIST => DataType::List(one_child(children)?),
         ty::LARGE_LIST => DataType::LargeList(one_child(children)?),
+        ty::LIST_VIEW => DataType::ListView(one_child(children)?),
+        ty::LARGE_LIST_VIEW => DataType::LargeListView(one_child(children)?),
         ty::FIXED_SIZE_LIST => DataType::FixedSizeList(one_child(children)?, t.i32(0, 0)?),
         ty::MAP => DataType::Map(one_child(children)?, t.bool(0, false)?),
         ty::STRUCT => DataType::Struct(Fields::from(children)),

@@ -87,6 +87,11 @@ pub trait ColumnValueDecoder {
     /// Create a new [`ColumnValueDecoder`]
     fn new(col: &ColumnDescPtr) -> Self;
 
+    /// Check that every value is UTF-8 text, also when the column is not annotated as text: the
+    /// reader was asked for text (a schema given to the reader). Decoders of values that are not
+    /// byte arrays have nothing to check.
+    fn check_text(&mut self) {}
+
     /// Set the current dictionary page
     fn set_dict(
         &mut self,

@@ -51,6 +51,7 @@ pub fn make_byte_array_reader(
         None => parquet_to_arrow_field(column_desc.as_ref())?.data_type().clone(),
     };
 
+    let text = matches!(data_type, ArrowType::Utf8 | ArrowType::LargeUtf8);
     match data_type {
         ArrowType::Binary
         | ArrowType::Utf8
@@ -60,12 +61,18 @@ pub fn make_byte_array_reader(
             if let Some(threshold) = padding_threshold {
                 reader.set_padding_threshold(threshold);
             }
+            if text {
+                reader.set_check_text();
+            }
             Ok(Box::new(ByteArrayReader::<i32>::new(pages, data_type, reader)))
         }
         ArrowType::LargeUtf8 | ArrowType::LargeBinary => {
             let mut reader = GenericRecordReader::new(column_desc, batch_size);
             if let Some(threshold) = padding_threshold {
                 reader.set_padding_threshold(threshold);
+            }
+            if text {
+                reader.set_check_text();
             }
             Ok(Box::new(ByteArrayReader::<i64>::new(pages, data_type, reader)))
         }
@@ -176,6 +183,10 @@ impl<I: OffsetSizeTrait> ColumnValueDecoder for ByteArrayColumnValueDecoder<I> {
     fn new(desc: &ColumnDescPtr) -> Self {
         let validate_utf8 = desc.converted_type() == ConvertedType::UTF8;
         Self { dict: None, decoder: None, validate_utf8 }
+    }
+
+    fn check_text(&mut self) {
+        self.validate_utf8 = true;
     }
 
     fn set_dict(
