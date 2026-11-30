@@ -199,10 +199,13 @@ fn the_reader_asked_out_of_its_order_says_so() {
     assert!(reader.columns(support::GROUPS as usize, &[0]).is_err(), "a row group past the file");
     assert!(reader.columns(0, &[3]).is_err(), "a column past the row group");
     assert!(
-        reader.push(vec![0..10], vec![file.slice(0..5)]).is_err(),
+        reader.push(std::iter::once(0..10).collect(), vec![file.slice(0..5)]).is_err(),
         "a buffer shorter than its range"
     );
-    assert!(reader.push(vec![0..10], vec![]).is_err(), "a range without its buffer");
+    assert!(
+        reader.push(std::iter::once(0..10).collect(), vec![]).is_err(),
+        "a range without its buffer"
+    );
 }
 
 #[test]

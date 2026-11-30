@@ -86,7 +86,10 @@ fn call(
 }
 
 fn code(result: Result<Vec<Result<Vec<u8>, Status>>, Status>) -> Code {
-    result.err().expect("the call is refused").code
+    match result {
+        Err(status) => status.code,
+        Ok(_) => panic!("the call is refused"),
+    }
 }
 
 fn ticket_of(command: &Command) -> Vec<u8> {

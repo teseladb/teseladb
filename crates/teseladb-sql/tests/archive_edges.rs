@@ -12,7 +12,7 @@ use teseladb_keys::Hlc;
 use teseladb_meta::archive::{ArchiveRule, ArchiveState, ManifestEntry};
 use teseladb_parquet::format::arrow::ArrowWriter;
 use teseladb_range::archive::{Archive, FIRST, Released, Span};
-use teseladb_sql::archive::file::{check_file, key_rows, may_hold_key};
+use teseladb_sql::archive::file::{Expected, check_file, key_rows, may_hold_key};
 use teseladb_sql::archive::job::{
     DAY_MS, GARBAGE_AGE_MS, Next, PassInput, cut, garbage, in_window, next_step, split_files,
 };
@@ -270,7 +270,10 @@ fn foreign_file() -> Vec<u8> {
 #[test]
 fn bytes_that_are_not_a_file_of_the_format_fail_as_a_file_error() {
     assert!(matches!(check_file(b"not parquet", 0), Err(ArchiveError::File(_))));
-    assert!(matches!(key_rows(b"not parquet"), Err(ArchiveError::File(_))));
+    assert!(matches!(
+        key_rows(b"not parquet", Expected { rows: 0, checksum: 0 }),
+        Err(ArchiveError::File(_))
+    ));
     let mut fetch =
         |r: std::ops::Range<u64>| Ok::<_, ArchiveError>(vec![0; (r.end - r.start) as usize]);
     assert!(matches!(may_hold_key(64, b"k", &mut fetch), Err(ArchiveError::File(_))));
