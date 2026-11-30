@@ -453,20 +453,33 @@ fn rewrite_select(select: &mut Select) {
 /// A function in `FROM` as the derived table it gives: `generate_series` a row per number, `unnest` a row per
 /// element, any other function one row with its value; the column takes the alias's name (or the function's).
 fn derived_of(factor: &TableFactor) -> Option<TableFactor> {
+    // `WITH ORDINALITY` adds a column, and `LATERAL` reads the tables before it: neither is this derived table.
     let (name, args, alias) = match factor {
-        TableFactor::Table { name, args: Some(args), alias, .. } => (name, &args.args, alias),
-        TableFactor::Function { name, args, alias, .. } => (name, args, alias),
+        TableFactor::Table { name, args: Some(args), alias, with_ordinality: false, .. } => {
+            (name, &args.args, alias)
+        }
+        TableFactor::Function { name, args, alias, lateral: false, with_ordinality: false } => {
+            (name, args, alias)
+        }
         _ => return None,
     };
     let function = last_part(name)?;
-    let alias = alias.as_ref().map_or_else(|| function.clone(), |alias| alias.name.to_string());
+    // `AS t(c)` names the table `t` and its column `c`; more than one column is not a function of one value.
+    let (alias, column) = match alias {
+        None => (function.clone(), function.clone()),
+        Some(alias) => match alias.columns.as_slice() {
+            [] => (alias.name.to_string(), alias.name.to_string()),
+            [column] => (alias.name.to_string(), column.name.to_string()),
+            _ => return None,
+        },
+    };
     let args = args.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
     let value = match function.as_str() {
         "generate_series" => format!("unnest(generate_series({args}))"),
         "unnest" => format!("unnest({args})"),
         _ => format!("{name}({args})"),
     };
-    let sql = format!("SELECT * FROM (SELECT {value} AS {alias}) AS {alias}");
+    let sql = format!("SELECT * FROM (SELECT {value} AS {column}) AS {alias}");
     let mut statements = Parser::parse_sql(&Dialect, &sql).ok()?;
     let Statement::Query(query) = statements.pop()? else {
         return None;
@@ -828,6 +841,16 @@ mod tests {
             normalized("SELECT '{1,2}'::int[], '{a,b}'::text[]"),
             written("SELECT CAST(make_array('1', '2') AS INT[]), make_array('a', 'b')")
         );
+    }
+
+    #[test]
+    fn a_function_in_from_keeps_its_column_alias_and_ordinality() {
+        assert_eq!(
+            normalized("SELECT n FROM generate_series(1, 2) AS g(n)"),
+            written("SELECT n FROM (SELECT unnest(generate_series(1, 2)) AS n) AS g")
+        );
+        let ordinality = "SELECT * FROM generate_series(1, 2) WITH ORDINALITY AS g(n, o)";
+        assert_eq!(normalized(ordinality), written(ordinality));
     }
 
     #[test]
