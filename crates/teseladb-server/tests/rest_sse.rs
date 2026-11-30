@@ -246,6 +246,56 @@ fn a_dropped_stream_resumes_after_its_last_event_without_losing_or_repeating_a_c
 /// A stream ends when its cursor does: dropping the collection sends `invalidate` and the last
 /// chunk; a change the stream's pipeline cannot process ends it with an `error` event; and a
 /// client that goes away has its cursor closed.
+/// `serverStatus`'s count of `killCursors` of the node at `at`.
+fn cursor_kills(at: SocketAddr) -> i64 {
+    let (st, d) = call(at, "POST", "/v1/databases/admin/command", r#"{"serverStatus":1}"#);
+    assert_eq!(st, 200);
+    let path = ["metrics", "commands", "killCursors"];
+    let k = path.iter().try_fold(&d, |d, k| d.get(k).and_then(Value::as_document));
+    match k.and_then(|o| o.get("total")) {
+        Some(Value::Int32(n)) => i64::from(*n),
+        Some(Value::Int64(n)) => *n,
+        other => panic!("killCursors.total is {other:?}"),
+    }
+}
+
+#[test]
+fn a_client_that_leaves_before_the_first_batch_of_a_resumed_stream_gets_its_cursor_killed() {
+    // A stream resumed after its first event has events in its first batch. The client sends the request and leaves
+    // without reading: the stream sends that batch to nobody and kills its cursor at once.
+    let node = start();
+    let at = node.http_addrs()[0];
+    let (st, d) = call(at, "POST", "/v1/databases/app/collections", r#"{"name":"r"}"#);
+    assert_eq!(st, 200, "{d:?}");
+    let watch = "/v1/databases/app/collections/r/changeStream";
+    let mut first = Stream::open(at, "GET", watch, "", None);
+    insert(at, "app", "r", 0..3);
+    first.until_events(3);
+    let token = first.events[0].id.clone().expect("an id");
+    drop(first);
+    let end = Instant::now() + WAIT;
+    let mut before = cursor_kills(at);
+    // The first stream's own kill may still come: wait until the count rests.
+    loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let now = cursor_kills(at);
+        if now == before || Instant::now() >= end {
+            break;
+        }
+        before = now;
+    }
+    let mut s = TcpStream::connect(at).unwrap();
+    let req = Request::new("GET", watch).header("Host", "h").header("Last-Event-ID", &token);
+    s.write_all(&req.encode().unwrap()).unwrap();
+    drop(s);
+    let end = Instant::now() + WAIT;
+    while cursor_kills(at) == before {
+        assert!(Instant::now() < end, "the resumed stream's cursor was never killed");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    node.stop();
+}
+
 #[test]
 fn a_stream_ends_with_its_cursor_or_with_an_error_event() {
     let node = start();
