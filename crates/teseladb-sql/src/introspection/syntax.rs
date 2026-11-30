@@ -21,8 +21,8 @@
 //! - a function in `FROM` is a derived table: `generate_series(a, b) AS i` gives a row per number, any other
 //!   function one row with its value, under the alias;
 //! - a statement over a table of the catalogue the node never has rows in ([`super::pg_catalog::ALWAYS_EMPTY`]),
-//!   written under `pg_catalog`, has no rows: the subqueries it would compute per row become NULL (text), and so
-//!   does a scalar subquery over one,
+//!   written under `pg_catalog` or alone when the session's database has no collection of that name, has no rows:
+//!   the subqueries it would compute per row become NULL (text), and so does a scalar subquery over one,
 //!   which is how psql's correlated subqueries of `\d` and of its policies and publications plan without being
 //!   decorrelated.
 //!
@@ -65,8 +65,10 @@ pub fn normalize_over(statement: &mut Statement, shadowed: &dyn Fn(&str) -> bool
             return ControlFlow::<()>::Continue(());
         }
         match expr {
-            Expr::Subquery(query) | Expr::Exists { subquery: query, .. } => rewrite_query(query),
-            Expr::InSubquery { subquery, .. } => rewrite_query(subquery),
+            Expr::Subquery(query) | Expr::Exists { subquery: query, .. } => {
+                rewrite_query(query, &reads)
+            }
+            Expr::InSubquery { subquery, .. } => rewrite_query(subquery, &reads),
             _ => {}
         }
         if let Some(rewritten) = constant_set(expr) {
@@ -75,7 +77,7 @@ pub fn normalize_over(statement: &mut Statement, shadowed: &dyn Fn(&str) -> bool
         ControlFlow::<()>::Continue(())
     });
     if let Statement::Query(query) = statement {
-        rewrite_query(query);
+        rewrite_query(query, &reads);
     }
 }
 
@@ -103,8 +105,9 @@ fn catalogue_names(statement: &Statement) -> Vec<(String, String, bool)> {
 }
 
 /// The tables written without schema in `statement` whose columns a rewrite reads as the catalogue's (`pg_index`,
-/// the tables of [`LIST_COLUMNS`] and those with a boolean column): if the session database has a collection of one
-/// of those names, the statement is normalized again over it ([`normalize_over`]).
+/// the tables of [`LIST_COLUMNS`] and those with a boolean column) or that a rewrite takes as having no rows
+/// ([`ALWAYS_EMPTY`]): if the session database has a collection of one of those names, the statement is normalized
+/// again over it ([`normalize_over`]).
 pub fn shadowable_tables(statement: &Statement) -> Vec<String> {
     let mut tables: Vec<String> = catalogue_names(statement)
         .into_iter()
@@ -112,7 +115,8 @@ pub fn shadowable_tables(statement: &Statement) -> Vec<String> {
             *bare
                 && (table == "pg_index"
                     || LIST_COLUMNS.iter().any(|(owner, _)| *owner == table.as_str())
-                    || has_bool_column(table))
+                    || has_bool_column(table)
+                    || ALWAYS_EMPTY.contains(&table.as_str()))
         })
         .map(|(table, _, _)| table)
         .collect();
@@ -129,20 +133,32 @@ fn parsed(sql: &str) -> Option<Expr> {
 /// The tables of the catalogue a statement reads, each with the name its columns are qualified by (its alias, else
 /// the table's name), in lower case. A column of the catalogue is told from a collection's field of the same name
 /// by them: `i.indkey` is `pg_index`'s only when `i` reads `pg_index`.
-struct CatalogueReads(Vec<(String, String)>);
+struct CatalogueReads {
+    /// Each table of the catalogue read, with the name its columns are qualified by.
+    tables: Vec<(String, String)>,
+    /// The names written without schema that are the session database's own collections, not the catalogue's.
+    shadowed: Vec<String>,
+}
 
 impl CatalogueReads {
-    /// The tables of the catalogue `statement` reads, in any of its queries.
     /// The tables of the catalogue `statement` reads, in any of its queries; a name without schema for which
     /// `shadowed` holds is the session database's collection, not the catalogue's.
     fn of(statement: &Statement, shadowed: &dyn Fn(&str) -> bool) -> Self {
-        let mut reads = Vec::new();
+        let mut tables = Vec::new();
+        let mut collections = Vec::new();
         for (table, qualifier, bare) in catalogue_names(statement) {
-            if !(bare && shadowed(&table)) {
-                reads.push((table, qualifier));
+            if bare && shadowed(&table) {
+                collections.push(table);
+            } else {
+                tables.push((table, qualifier));
             }
         }
-        Self(reads)
+        Self { tables, shadowed: collections }
+    }
+
+    /// Whether `table`, written without schema, is the session database's own collection.
+    fn shadows(&self, table: &str) -> bool {
+        self.shadowed.iter().any(|shadowed| shadowed == table)
     }
 
     /// Whether the column written `qualifier.name` (or `name` alone) is the column `column` of the catalogue's
@@ -155,7 +171,7 @@ impl CatalogueReads {
         column: &str,
     ) -> bool {
         name.value.eq_ignore_ascii_case(column)
-            && self.0.iter().any(|(read, as_name)| {
+            && self.tables.iter().any(|(read, as_name)| {
                 read == table
                     && qualifier
                         .is_none_or(|qualifier| qualifier.value.eq_ignore_ascii_case(as_name))
@@ -221,7 +237,7 @@ fn rewrite(expr: &Expr, reads: &CatalogueReads) -> Option<Expr> {
                 FunctionArguments::Subquery(_) => None,
             }
         }
-        Expr::Subquery(query) if reads_an_empty_table(query) => parsed(NULL_TEXT),
+        Expr::Subquery(query) if reads_an_empty_table(query, reads) => parsed(NULL_TEXT),
         Expr::CompoundFieldAccess { root, access_chain } => index_key_at(root, access_chain, reads),
         _ => None,
     }
@@ -279,13 +295,17 @@ fn names_catalogue_table(name: &ObjectName) -> Option<String> {
     schema_ok.then_some(table)
 }
 
-/// Whether `factor` is a table of the catalogue that never has rows. Only under `pg_catalog`, as psql writes them:
-/// written alone, the name is first the session's database's own collection (a user's `pg_policy` has rows), and
-/// the catalogue's only when there is none ([`crate::catalog::StatementCatalog`]), which the text does not tell.
-fn is_empty_table(factor: &TableFactor) -> bool {
+/// Whether `factor` is a table of the catalogue that never has rows: under `pg_catalog`, as psql writes them, or
+/// written alone (as the .NET driver writes `pg_range`) when the session's database has no collection of that name,
+/// which is what the name is first ([`crate::catalog::StatementCatalog`]; a user's `pg_policy` has rows): such a
+/// statement is normalized again over the collection ([`shadowable_tables`], [`normalize_over`]).
+fn is_empty_table(factor: &TableFactor, reads: &CatalogueReads) -> bool {
     match factor {
-        TableFactor::Table { name, args: None, .. } if name.0.len() == 2 => {
-            names_catalogue_table(name).is_some_and(|table| ALWAYS_EMPTY.contains(&table.as_str()))
+        TableFactor::Table { name, args: None, .. } => {
+            names_catalogue_table(name).is_some_and(|table| {
+                ALWAYS_EMPTY.contains(&table.as_str())
+                    && (name.0.len() == 2 || !reads.shadows(&table))
+            })
         }
         _ => false,
     }
@@ -293,7 +313,7 @@ fn is_empty_table(factor: &TableFactor) -> bool {
 
 /// Whether the `FROM` of `select` has no rows: one of its tables, joined by an inner join or a comma, never has rows,
 /// and no right or full join of the same item brings rows of another table without it.
-fn from_is_empty(from: &[TableWithJoins]) -> bool {
+fn from_is_empty(from: &[TableWithJoins], reads: &CatalogueReads) -> bool {
     from.iter().any(|item| {
         let keeps_other_rows = item.joins.iter().any(|join| {
             matches!(
@@ -307,20 +327,20 @@ fn from_is_empty(from: &[TableWithJoins]) -> bool {
             )
         });
         !keeps_other_rows
-            && (is_empty_table(&item.relation)
+            && (is_empty_table(&item.relation, reads)
                 || item.joins.iter().any(|join| {
                     matches!(
                         join.join_operator,
                         JoinOperator::Join(_) | JoinOperator::Inner(_) | JoinOperator::CrossJoin(_)
-                    ) && is_empty_table(&join.relation)
+                    ) && is_empty_table(&join.relation, reads)
                 }))
     })
 }
 
 /// Whether `select` gives no rows because its `FROM` has none: without grouping, `HAVING` or an aggregate in its
 /// columns, which over no rows still give one row (`SELECT count(*) FROM empty` is `0`, not nothing).
-fn has_no_rows(select: &Select) -> bool {
-    from_is_empty(&select.from)
+fn has_no_rows(select: &Select, reads: &CatalogueReads) -> bool {
+    from_is_empty(&select.from, reads)
         && select.having.is_none()
         && matches!(&select.group_by,
             GroupByExpr::Expressions(exprs, modifiers) if exprs.is_empty() && modifiers.is_empty())
@@ -368,9 +388,9 @@ fn aggregates(expr: &Expr) -> bool {
 }
 
 /// Whether `query` is a single `SELECT` that gives no rows because its `FROM` has none.
-fn reads_an_empty_table(query: &Query) -> bool {
+fn reads_an_empty_table(query: &Query, reads: &CatalogueReads) -> bool {
     match query.body.as_ref() {
-        SetExpr::Select(select) => has_no_rows(select),
+        SetExpr::Select(select) => has_no_rows(select, reads),
         _ => false,
     }
 }
@@ -473,8 +493,8 @@ fn is_function_table(factor: &TableFactor) -> bool {
 }
 
 /// The rewrites of the `SELECT`s of `query`'s body (each branch of a set operation), then of its `ORDER BY`.
-fn rewrite_query(query: &mut Query) {
-    rewrite_body(&mut query.body);
+fn rewrite_query(query: &mut Query, reads: &CatalogueReads) {
+    rewrite_body(&mut query.body, reads);
     if let Some(sorted) = sorted_by_subquery(query) {
         *query = sorted;
     }
@@ -542,13 +562,13 @@ fn sorted_by_subquery(query: &Query) -> Option<Query> {
     }
 }
 
-fn rewrite_body(body: &mut SetExpr) {
+fn rewrite_body(body: &mut SetExpr, reads: &CatalogueReads) {
     match body {
-        SetExpr::Select(select) => rewrite_select(select),
-        SetExpr::Query(query) => rewrite_query(query),
+        SetExpr::Select(select) => rewrite_select(select, reads),
+        SetExpr::Query(query) => rewrite_query(query, reads),
         SetExpr::SetOperation { left, right, .. } => {
-            rewrite_body(left);
-            rewrite_body(right);
+            rewrite_body(left, reads);
+            rewrite_body(right, reads);
         }
         _ => {}
     }
@@ -556,8 +576,8 @@ fn rewrite_body(body: &mut SetExpr) {
 
 /// A `SELECT` with its functions in `FROM` as derived tables and, when its `FROM` has no rows, its subqueries as
 /// NULL.
-fn rewrite_select(select: &mut Select) {
-    if has_no_rows(select) {
+fn rewrite_select(select: &mut Select, reads: &CatalogueReads) {
+    if has_no_rows(select, reads) {
         for item in &mut select.projection {
             let expr = match item {
                 SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => expr,
@@ -816,7 +836,7 @@ fn is_bool_column(expr: &Expr, reads: &CatalogueReads) -> bool {
         },
         _ => return false,
     };
-    reads.0.iter().any(|(table, _)| {
+    reads.tables.iter().any(|(table, _)| {
         is_bool_catalogue_column(table, &name.value)
             && reads.is_column(qualifier, name, table, &name.value)
     })
@@ -1484,11 +1504,23 @@ mod tests {
 
     #[test]
     fn a_table_named_like_an_empty_catalogue_table_without_its_schema_keeps_its_subqueries() {
-        // Written alone, `pg_policy` is first the session database's own collection, which may have rows.
+        // Written alone, `pg_policy` is first the session database's own collection, which may have rows: over such
+        // a collection the statement keeps its subqueries.
+        let over = |sql: &str, collection: &str| {
+            let mut statement = Parser::parse_sql(&Dialect, sql).unwrap().remove(0);
+            assert_eq!(shadowable_tables(&statement), [collection.to_owned()], "{sql}");
+            normalize_over(&mut statement, &|table| table == collection);
+            statement.to_string()
+        };
         let sql = "SELECT p.a, (SELECT max(x) FROM t WHERE t.k = p.k) FROM pg_policy p";
-        assert_eq!(normalized(sql), written(sql));
+        assert_eq!(over(sql, "pg_policy"), written(sql));
         let scalar = "SELECT (SELECT d.v FROM pg_attrdef d WHERE d.k = a.k) FROM a";
-        assert_eq!(normalized(scalar), written(scalar));
+        assert_eq!(over(scalar, "pg_attrdef"), written(scalar));
+        // Without the collection, the name is the catalogue's, which has no rows (the .NET driver's types).
+        assert_eq!(
+            normalized("SELECT (SELECT rngtypid FROM pg_range WHERE rngmultitypid = t.oid) FROM t"),
+            written("SELECT CAST(NULL AS TEXT) FROM t")
+        );
     }
 
     #[test]
