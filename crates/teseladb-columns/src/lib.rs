@@ -3,6 +3,7 @@
 //! A system crate, as the engine is (D-176): its buffers and kernels need `unsafe`, each block says why it is sound
 //! and Miri runs its tests in the gates.
 #![allow(unsafe_code)]
+pub mod account;
 pub mod array;
 pub mod buffer;
 pub mod compute;

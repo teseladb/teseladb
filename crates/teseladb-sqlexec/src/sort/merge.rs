@@ -1,0 +1,318 @@
+//! The merge of sorted runs by a tree of losers, as the original's merge that keeps the order (025 FR-033, FR-053).
+//!
+//! Each run is a cursor over sorted batches with their keys: a batch in memory, a file of the temporary store read a
+//! chunk at a time, or an input of the operator, whose batches the driver hands over. The tree keeps, at each inner
+//! node, the loser of the match below it, so taking the smallest row and replaying its path costs a logarithm of the
+//! number of runs. A step takes as many rows as its budget pays for and gives a batch when it has `batch_rows` of
+//! them, so the batches do not depend on where a step stopped; it stops when a cursor needs a batch it does not have,
+//! and asks for it.
+
+use std::cmp::Ordering;
+use std::collections::VecDeque;
+use std::rc::Rc;
+
+use teseladb_columns::compute::interleave_record_batch;
+use teseladb_columns::datatypes::SchemaRef;
+use teseladb_columns::record_batch::RecordBatch;
+use teseladb_columns::row::Rows;
+use teseladb_sqlplan::common::{Result, SqlError};
+
+use super::keys::SortKeys;
+use crate::budget::Budget;
+use crate::operator::{InputId, Inputs, IoRequest, IoResult};
+use crate::spill::{ReadStep, SpillCodec, SpillReader};
+
+/// Where the sorted batches of a run come from.
+#[derive(Debug)]
+pub enum RunSource {
+    /// Sorted batches already in memory, with their keys.
+    Memory(VecDeque<(RecordBatch, Rows)>),
+    /// A file of the temporary store, read a chunk at a time.
+    Disk(SpillReader),
+    /// An input of the operator, each of whose batches is sorted.
+    Input(InputId),
+}
+
+#[derive(Debug)]
+struct Cursor {
+    source: RunSource,
+    /// The current batch, its keys, the slot of the batch in the output being built, and the next row.
+    current: Option<(RecordBatch, Rows, usize)>,
+    position: usize,
+    done: bool,
+}
+
+impl Cursor {
+    fn row(&self) -> Option<teseladb_columns::row::Row<'_>> {
+        self.current.as_ref().map(|(_, rows, _)| rows.row(self.position))
+    }
+}
+
+/// What a merge step gives.
+#[derive(Debug)]
+pub enum MergeStep {
+    /// A batch of the merged order.
+    Batch(RecordBatch),
+    /// A cursor needs this disk operation.
+    Io(IoRequest),
+    /// A cursor needs a batch of this input.
+    Input(InputId),
+    /// The budget is spent.
+    Yield,
+    /// Every run was merged, or the limit of rows was reached.
+    Done,
+}
+
+/// A merge of sorted runs.
+#[derive(Debug)]
+pub struct Merger {
+    keys: Rc<SortKeys>,
+    codec: Option<Rc<SpillCodec>>,
+    schema: SchemaRef,
+    cursors: Vec<Cursor>,
+    tree: Vec<usize>,
+    built: bool,
+    /// The cursor that waits for a disk operation or an input, if any.
+    waiting: Option<usize>,
+    slots: Vec<RecordBatch>,
+    indices: Vec<(usize, usize)>,
+    batch_rows: usize,
+    fetch: Option<usize>,
+    given: usize,
+    finished: bool,
+}
+
+impl Merger {
+    /// A merge of `sources` by `keys` into batches of `batch_rows` rows of `schema`, stopping after `fetch` rows
+    /// if given. `codec` reads the runs on disk.
+    pub fn new(
+        keys: Rc<SortKeys>,
+        codec: Option<Rc<SpillCodec>>,
+        schema: SchemaRef,
+        sources: Vec<RunSource>,
+        batch_rows: usize,
+        fetch: Option<usize>,
+    ) -> Self {
+        let cursors = sources
+            .into_iter()
+            .map(|source| Cursor { source, current: None, position: 0, done: false })
+            .collect::<Vec<_>>();
+        let tree = vec![usize::MAX; cursors.len()];
+        Self {
+            keys,
+            codec,
+            schema,
+            cursors,
+            tree,
+            built: false,
+            waiting: None,
+            slots: Vec::new(),
+            indices: Vec::new(),
+            batch_rows: batch_rows.max(1),
+            fetch,
+            given: 0,
+            finished: false,
+        }
+    }
+
+    /// The rows given so far.
+    pub fn given(&self) -> usize {
+        self.given
+    }
+
+    /// Loads the next batch of cursor `index`, or says what it needs to.
+    fn load(
+        &mut self,
+        index: usize,
+        input: &mut Inputs,
+        mut io: Option<IoResult>,
+    ) -> Result<Option<MergeStep>> {
+        loop {
+            let cursor = &mut self.cursors[index];
+            let next = match &mut cursor.source {
+                RunSource::Memory(runs) => runs.pop_front(),
+                RunSource::Input(id) => match input.take(*id) {
+                    Some(batch) => {
+                        let rows = self.keys.rows(&batch)?;
+                        Some((batch, rows))
+                    }
+                    None if input.is_finished(*id) => None,
+                    None => return Ok(Some(MergeStep::Input(*id))),
+                },
+                RunSource::Disk(reader) => {
+                    let codec = self
+                        .codec
+                        .as_ref()
+                        .ok_or_else(|| SqlError::Internal("no spill codec".into()))?;
+                    match reader.advance(codec, io.take())? {
+                        ReadStep::Io(request) => return Ok(Some(MergeStep::Io(request))),
+                        ReadStep::Batch(None) => return self.load(index, input, None),
+                        ReadStep::Batch(Some(batch)) => {
+                            let rows = self.keys.rows(&batch)?;
+                            Some((batch, rows))
+                        }
+                        ReadStep::Done => None,
+                    }
+                }
+            };
+            let cursor = &mut self.cursors[index];
+            match next {
+                Some((batch, _)) if batch.num_rows() == 0 => continue,
+                Some((batch, rows)) => {
+                    self.slots.push(batch.clone());
+                    cursor.current = Some((batch, rows, self.slots.len() - 1));
+                    cursor.position = 0;
+                }
+                None => {
+                    cursor.current = None;
+                    cursor.done = true;
+                }
+            }
+            return Ok(None);
+        }
+    }
+
+    /// Whether cursor `a` comes after cursor `b`: a cursor that ended comes after every other, and equal keys keep
+    /// the order of the runs.
+    fn is_after(&self, a: usize, b: usize) -> bool {
+        match (self.cursors[a].row(), self.cursors[b].row()) {
+            (None, None) => a > b,
+            (None, Some(_)) => true,
+            (Some(_), None) => false,
+            (Some(x), Some(y)) => match x.cmp(&y) {
+                Ordering::Less => false,
+                Ordering::Greater => true,
+                Ordering::Equal => a > b,
+            },
+        }
+    }
+
+    fn leaf(&self, index: usize) -> usize {
+        (index + self.cursors.len()) / 2
+    }
+
+    fn build(&mut self) {
+        let k = self.cursors.len();
+        self.tree = vec![usize::MAX; k];
+        for index in 0..k {
+            let mut winner = index;
+            let mut node = self.leaf(index);
+            while node != 0 && self.tree[node] != usize::MAX {
+                let challenger = self.tree[node];
+                if self.is_after(winner, challenger) {
+                    self.tree[node] = winner;
+                    winner = challenger;
+                }
+                node /= 2;
+            }
+            self.tree[node] = winner;
+        }
+        self.built = true;
+    }
+
+    fn replay(&mut self) {
+        let mut winner = self.tree[0];
+        let mut node = self.leaf(winner);
+        while node != 0 {
+            let challenger = self.tree[node];
+            if self.is_after(winner, challenger) {
+                self.tree[node] = winner;
+                winner = challenger;
+            }
+            node /= 2;
+        }
+        self.tree[0] = winner;
+    }
+
+    /// The rows taken so far as a batch, keeping the slots of the batches the cursors still read.
+    fn flush(&mut self) -> Result<RecordBatch> {
+        let batches: Vec<&RecordBatch> = self.slots.iter().collect();
+        let out = interleave_record_batch(&batches, &self.indices)?;
+        self.indices.clear();
+        // Only the current batches stay; their slots are renumbered.
+        let mut slots = Vec::new();
+        for cursor in &mut self.cursors {
+            if let Some((batch, _, slot)) = &mut cursor.current {
+                slots.push(batch.clone());
+                *slot = slots.len() - 1;
+            }
+        }
+        self.slots = slots;
+        Ok(out)
+    }
+
+    /// Advances the merge by at most `budget`.
+    pub fn step(&mut self, budget: &mut Budget, input: &mut Inputs) -> Result<MergeStep> {
+        if self.finished {
+            return Ok(MergeStep::Done);
+        }
+        if self.cursors.is_empty() {
+            self.finished = true;
+            return Ok(MergeStep::Done);
+        }
+        let mut io = input.take_io();
+        if let Some(index) = self.waiting.take() {
+            if let Some(step) = self.load(index, input, io.take())? {
+                self.waiting = Some(index);
+                return Ok(step);
+            }
+            if self.built {
+                self.replay();
+            }
+        }
+        if !self.built {
+            for index in 0..self.cursors.len() {
+                if self.cursors[index].current.is_none()
+                    && !self.cursors[index].done
+                    && let Some(step) = self.load(index, input, io.take())?
+                {
+                    self.waiting = Some(index);
+                    return Ok(step);
+                }
+            }
+            self.build();
+        }
+        loop {
+            let limit_reached =
+                self.fetch.is_some_and(|fetch| self.given + self.indices.len() >= fetch);
+            let winner = self.tree[0];
+            let exhausted = self.cursors[winner].done;
+            if (exhausted || limit_reached) && !self.indices.is_empty() {
+                let out = self.flush()?;
+                self.given += out.num_rows();
+                return Ok(MergeStep::Batch(out));
+            }
+            if exhausted || limit_reached {
+                self.finished = true;
+                return Ok(MergeStep::Done);
+            }
+            if self.indices.len() >= self.batch_rows {
+                let out = self.flush()?;
+                self.given += out.num_rows();
+                return Ok(MergeStep::Batch(out));
+            }
+            if budget.is_exhausted() {
+                return Ok(MergeStep::Yield);
+            }
+            budget.charge(1, 0);
+            let cursor = &mut self.cursors[winner];
+            let (batch, _, slot) =
+                cursor.current.as_ref().ok_or_else(|| SqlError::Internal("no batch".into()))?;
+            self.indices.push((*slot, cursor.position));
+            cursor.position += 1;
+            if cursor.position >= batch.num_rows() {
+                cursor.current = None;
+                if let Some(step) = self.load(winner, input, None)? {
+                    self.waiting = Some(winner);
+                    return Ok(step);
+                }
+            }
+            self.replay();
+        }
+    }
+
+    /// The schema of the batches.
+    pub fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+}
