@@ -2,6 +2,7 @@
 //! and how they are found, and the types documents become.
 #![forbid(unsafe_code)]
 
+pub mod archive;
 pub mod catalog;
 pub mod cursor;
 pub mod explain;

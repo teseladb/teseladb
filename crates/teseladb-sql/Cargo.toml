@@ -16,6 +16,7 @@ teseladb-columns = { path = "../teseladb-columns" }
 teseladb-hash.workspace = true
 teseladb-keys = { path = "../teseladb-keys" }
 teseladb-meta = { path = "../teseladb-meta" }
+teseladb-range = { path = "../teseladb-range" }
 teseladb-sqlexec = { path = "../teseladb-sqlexec" }
 teseladb-sqlfn = { path = "../teseladb-sqlfn" }
 teseladb-sqlparse = { path = "../teseladb-sqlparse" }
