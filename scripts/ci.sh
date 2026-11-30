@@ -61,6 +61,7 @@ gate "1. format" cargo fmt --all -- --check
 gate "1. lints" cargo clippy --workspace ${HOST_EXCLUDE[@]+"${HOST_EXCLUDE[@]}"} --all-targets --offline -- -D warnings
 gate "2. dependencies" scripts/check-deps.sh
 gate "2. the brought code of the native SQL" scripts/check-sql-import.sh
+gate "2. the engine is the pinned one (023 FR-001)" scripts/check-engine.sh
 gate "2. Unicode 8.0 data (D-043)" scripts/fetch-pinned.sh scripts/unicode-ucd.sha256
 gate "2. CLDR 29 data (D-043)" scripts/fetch-pinned.sh scripts/unicode-cldr.sha256
 gate "2. ICU 57.1 collation data (D-043)" scripts/fetch-pinned.sh scripts/icu-coll.sha256
@@ -151,6 +152,7 @@ gate "1. Miri on the hashing of columns of the SQL plan" env MIRIFLAGS=-Zmiri-di
   "${MIRI_TEST[@]}" -q -p teseladb-sqlplan --lib -- common::hash_utils:: physical_common::utils::
 gate "2. tests of check-deps" scripts/tests/check_deps_test.sh
 gate "2. tests of check-sql-import" scripts/tests/check_sql_import_test.sh
+gate "2. tests of check-engine" scripts/tests/check_engine_test.sh
 gate "2. tests of fetch-pinned" scripts/tests/fetch_pinned_test.sh
 gate "2. tests of the check of the release images" scripts/tests/check_image_test.sh
 gate "2. tests of the GitHub release" scripts/tests/github_release_test.sh
