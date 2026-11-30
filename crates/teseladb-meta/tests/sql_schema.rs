@@ -221,6 +221,7 @@ fn a_restored_catalog_keeps_its_records() {
         tenants: (*sm.tenants).clone(),
         security: sm.security.clone(),
         archive_keys: sm.archive_keys.shared_only(),
+        ..RestoredSecurity::default()
     };
     let mut e = teseladb_types::Encoder::new();
     encode_restore(&mut e, &sm.catalog, &sm.indexes, Some(&security));

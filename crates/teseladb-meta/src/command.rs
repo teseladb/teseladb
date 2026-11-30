@@ -874,6 +874,39 @@ pub struct RestoredSecurity {
     /// 30-11-2026): a restore into a cluster with the same PKI opens the original's encrypted
     /// objects. Empty in a backup without keys or made before them.
     pub archive_keys: crate::archive_keys::ArchiveKeys,
+    /// The cluster parameters (`setClusterParameter`), as Group 0's settings under
+    /// [`CLUSTER_PARAMETER_PREFIX`], but those of [`UNRESTORED_PARAMETERS`] (decision of
+    /// 30-11-2026): a restore sets them in the cluster, over its own values of the same names.
+    pub parameters: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
+}
+
+/// Prefix of the Group 0 settings that hold the cluster parameters (`setClusterParameter`).
+pub const CLUSTER_PARAMETER_PREFIX: &[u8] = b"clusterParameter.";
+
+/// The cluster parameters a backup leaves out, which describe the cluster that holds them rather
+/// than its data: the feature compatibility version its nodes run (007 FR-027) and how it
+/// presents itself to the drivers, with its members' addresses (018 FR-007).
+pub const UNRESTORED_PARAMETERS: [&str; 2] =
+    ["featureCompatibilityVersion", "topologyPresentation"];
+
+/// Whether the Group 0 setting `key` is a cluster parameter a backup carries and a restore sets.
+#[must_use]
+pub fn restorable_parameter(key: &[u8]) -> bool {
+    key.strip_prefix(CLUSTER_PARAMETER_PREFIX)
+        .is_some_and(|name| !UNRESTORED_PARAMETERS.iter().any(|u| u.as_bytes() == name))
+}
+
+/// The cluster parameters of Group 0's `settings` a backup carries ([`restorable_parameter`]).
+#[must_use]
+pub fn restorable_parameters(
+    settings: &std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
+) -> std::collections::BTreeMap<Vec<u8>, Vec<u8>> {
+    settings
+        .range(CLUSTER_PARAMETER_PREFIX.to_vec()..)
+        .take_while(|(k, _)| k.starts_with(CLUSTER_PARAMETER_PREFIX))
+        .filter(|(k, _)| restorable_parameter(k))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
 }
 
 /// Writes a backup's catalog, index definitions and, if given, its tenants and security state,
@@ -897,7 +930,9 @@ pub fn encode_restore(
         // The dictionaries of field names (003 FR-022) last, after the keys, which are then
         // written even empty: the stored tables name their dictionary, and a restore that kept
         // the documents without it would make a new one under another identifier.
-        let fields = !catalog.fields.is_empty();
+        // The cluster parameters after the dictionaries, which are then written even empty.
+        let parameters = !s.parameters.is_empty();
+        let fields = !catalog.fields.is_empty() || parameters;
         let keys = !s.archive_keys.is_empty() || fields;
         let schemas = !catalog.sql_schemas.is_empty() || keys;
         if catalog.has_archive() || schemas {
@@ -911,6 +946,12 @@ pub fn encode_restore(
         }
         if fields {
             catalog.encode_fields(e);
+        }
+        if parameters {
+            e.var(s.parameters.len() as u64);
+            for (k, v) in &s.parameters {
+                e.bytes(k).bytes(v);
+            }
         }
     }
 }
@@ -941,5 +982,13 @@ pub fn decode_restore(
     if d.remaining() > 0 {
         catalog.decode_fields(d)?;
     }
-    Ok((catalog, indexes, Some(RestoredSecurity { tenants, security, archive_keys })))
+    let mut parameters = std::collections::BTreeMap::new();
+    if d.remaining() > 0 {
+        for _ in 0..d.var()? {
+            let key = d.bytes()?.to_vec();
+            parameters.insert(key, d.bytes()?.to_vec());
+        }
+    }
+    let security = RestoredSecurity { tenants, security, archive_keys, parameters };
+    Ok((catalog, indexes, Some(security)))
 }

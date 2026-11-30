@@ -99,6 +99,7 @@ fn a_backup_carries_the_shared_keys_and_a_restore_installs_them() {
         tenants: (*sm.tenants).clone(),
         security: sm.security.clone(),
         archive_keys: sm.archive_keys.shared_only(),
+        ..RestoredSecurity::default()
     };
     let mut e = teseladb_types::Encoder::new();
     encode_restore(&mut e, &sm.catalog, &sm.indexes, Some(&security));
