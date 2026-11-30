@@ -177,7 +177,7 @@ pub fn write_file(
         .set_column_bloom_filter_enabled(ColumnPath::from(ID_COLUMN), true)
         .set_column_bloom_filter_enabled(ColumnPath::from(KEY_COLUMN), true)
         // Every key of a row group is distinct: its filter is sized for them, not for the default.
-        .set_column_bloom_filter_ndv(
+        .set_column_bloom_filter_max_ndv(
             ColumnPath::from(KEY_COLUMN),
             layout.row_group_rows.max(1) as u64,
         )
