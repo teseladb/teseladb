@@ -5,3 +5,4 @@ pub mod admission;
 pub mod driver;
 pub mod group;
 pub mod metrics;
+pub mod statement;

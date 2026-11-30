@@ -172,6 +172,11 @@ harness = false
 name = "sql_driver"
 harness = false
 
+# Its own `main`: the `sql` command on a running node (D4).
+[[test]]
+name = "sql_statement"
+harness = false
+
 # Its own `main`: the node's queue of SQL statements in one engine (D4).
 [[test]]
 name = "sql_admission"

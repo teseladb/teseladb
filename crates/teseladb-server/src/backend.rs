@@ -2386,6 +2386,13 @@ impl Backend for ServerBackend {
         self.catalog().ok()?.sql_schema(collection).cloned()
     }
 
+    fn sql_run(
+        &mut self,
+        job: teseladb_wire::commands::sql::SqlJob,
+    ) -> Result<teseladb_wire::commands::sql::SqlAnswer, CommandError> {
+        crate::sql::statement::run(job, self.max_until)
+    }
+
     fn archive_bytes(&mut self, tenant: u32) -> u64 {
         self.catalog().map_or(0, |c| c.archive_bytes(tenant))
     }
