@@ -64,6 +64,8 @@ fn written(bounds: bool) -> (Cluster, NodeId) {
     };
     let mut c = Cluster::of(1, cfg, 1024);
     let n = c.elect();
+    // A statement reads this view: the leader closes the idle range at the clock (025 FR-023).
+    c.nodes[&n].host.views().ask_closed();
     for i in 0..DOCS {
         put(&mut c, n, i);
     }

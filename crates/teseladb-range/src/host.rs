@@ -68,6 +68,12 @@ pub const READS_KEEP_AWAKE: Nanos = Nanos::from_millis(1_000);
 /// the clock rule again (005 FR-028): a core polls far more often. It stays under the 250 ms
 /// a new leader's read cache starts above the clock (`LEASE_MARGIN_MS`).
 pub const VIEW_SPAN: Nanos = Nanos::from_millis(50);
+/// How long after a reader last asked for closed marks ([`crate::view::RangeViews::ask_closed`])
+/// the core keeps closing its idle ranges at the clock when it publishes their views (025
+/// FR-023). A statement asks every time it looks at the views, so a statement in a loop keeps
+/// them closed; a node with no statement stops reading the clock and the last indexes for its
+/// views after this span (FR-084).
+pub const CLOSED_DEMAND_SPAN: Nanos = Nanos::from_millis(10_000);
 /// How far ahead of this node's clock a client's mark may be: twice the most two clocks of the
 /// cluster differ (D-004). A mark further ahead comes from a clock outside the cluster's rule,
 /// and waiting for it would hold the read for that long.
@@ -675,6 +681,11 @@ pub struct RangeHost {
     /// The latest `valid_until` each range's view was published with: a read outside the core
     /// may take its mark until then.
     views_until: BTreeMap<GroupId, Nanos>,
+    /// Until when the views close idle ranges at the clock: a reader asked for closed marks
+    /// ([`CLOSED_DEMAND_SPAN`]). `None` while none asked.
+    closed_until: Option<Nanos>,
+    /// Marks of the clock taken to close views (025 FR-023): stays at zero while no reader asks.
+    view_clock_marks: u64,
     pub(crate) ranges: BTreeMap<GroupId, Range>,
     pub(crate) reqs: BTreeMap<ReqId, Req>,
     /// When each request was first seen waiting, and whether it was reported ([`Self::long_waits`]).
@@ -794,6 +805,8 @@ impl RangeHost {
             throttle: crate::throttle::WriteThrottle::default(),
             views: crate::view::RangeViews::default(),
             views_until: BTreeMap::new(),
+            closed_until: None,
+            view_clock_marks: 0,
             ranges: BTreeMap::new(),
             reqs: BTreeMap::new(),
             seen: BTreeMap::new(),
@@ -1693,6 +1706,21 @@ impl RangeHost {
         // One mark of the clock for every view that closes at it (025 FR-023), taken only when one does: every write
         // after it takes a mark above it.
         let mut clock_mark: Option<Option<Hlc>> = None;
+        // Only while a reader asks for closed marks (a SQL statement): without one, every view
+        // closes at what its range applied (and at the leader's last closed mark it applied), so
+        // the core reads neither the last index of each range nor the clock (FR-084). A mark
+        // closed lower only sends more reads at a fixed mark to the core.
+        if self.views.take_closed_ask() {
+            self.closed_until = Some(now + CLOSED_DEMAND_SPAN);
+        }
+        let closing = match self.closed_until {
+            Some(until) if now < until => true,
+            Some(_) => {
+                self.closed_until = None;
+                false
+            }
+            None => false,
+        };
         for (g, r) in &self.ranges {
             let Some(l) = r.leader.as_ref() else { continue };
             // A range that splits keeps its view (FR-028, `spec/tla/SplitView.tla`): until its
@@ -1709,10 +1737,16 @@ impl RangeHost {
                 continue;
             }
             let handed = self.gc_handed.iter().flatten().find(|(r, _)| r == g).map(|(_, t)| *t);
-            let applied = core.state_machine(*g).map_or(ZERO, RangeState::applied_mark);
-            let applied_index = core.state_machine(*g).map_or(0, StateMachine::applied_index);
-            // Without the group's whole status, which copies its peers' progress on every poll (FR-084).
-            let last_index = core.last_index(*g).unwrap_or(u64::MAX);
+            // One lookup of the range's state machine for every field the view takes from it.
+            let sm = core.state_machine(*g);
+            let applied = sm.map_or(ZERO, RangeState::applied_mark);
+            let applied_index = sm.map_or(0, StateMachine::applied_index);
+            // Without the group's whole status, which copies its peers' progress on every poll (FR-084); and only
+            // while a reader asks for closed marks: else as if writes were in flight.
+            let last_index = match closing {
+                true => core.last_index(*g).unwrap_or(u64::MAX),
+                false => u64::MAX,
+            };
             // An idle range (every entry of its log applied) closes at the clock now; one with writes in flight at
             // what it applied or at the leader's last closed mark it applied.
             let now_mark = match last_index <= applied_index {
@@ -1736,23 +1770,32 @@ impl RangeHost {
                 spans: l.latches.spans(),
                 released: l.latches.released(),
                 outside: l.cache.outside(),
-                counts: core.state_machine(*g).and_then(RangeState::shared_counts),
-                archive: core.state_machine(*g).and_then(RangeState::shared_archive),
+                counts: sm.and_then(RangeState::shared_counts),
+                archive: sm.and_then(RangeState::shared_archive),
                 // After the LSM's version above: that version holds every entry up to them.
                 applied,
                 applied_index,
                 closed,
                 answered: Arc::clone(&l.answered),
-                resolved: core.state_machine(*g).map(RangeState::resolved).unwrap_or_default(),
-                multikey: core.state_machine(*g).map(RangeState::multikey).unwrap_or_default(),
+                resolved: sm.map(RangeState::resolved).unwrap_or_default(),
+                multikey: sm.map(RangeState::multikey).unwrap_or_default(),
                 withdrawn: l.standing.flag(),
             };
             let view = crate::view::RangeView::new(parts, shared.clone(), self.clock.clone());
             views.insert(*g, Arc::new(view));
             self.views_until.insert(*g, until);
         }
+        if clock_mark.is_some() {
+            self.view_clock_marks += 1;
+        }
         self.views.publish(views);
         self.views_until.retain(|_, u| now < *u);
+    }
+
+    /// How many publications of the views took a mark of the clock to close idle ranges (025
+    /// FR-023): none while no reader asks for closed marks ([`crate::view::RangeViews::ask_closed`]).
+    pub fn view_clock_marks(&self) -> u64 {
+        self.view_clock_marks
     }
 
     /// Whether no read outside the core can still take a mark through a view of range `g`: the
