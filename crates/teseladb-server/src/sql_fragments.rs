@@ -40,8 +40,9 @@ use teseladb_types::{Bytes, NodeId};
 use crate::sql_exchange::{MAX_FRAME_ROWS_BYTES, batch_to_wire};
 use crate::sql_filters::DynamicFilter;
 
-/// Attempts of a leaf fragment before its statement ends with a `RetryableError`.
-pub const MAX_ATTEMPTS: u8 = 3;
+/// Attempts of a leaf fragment before its statement ends with a `RetryableError`: the receivers refuse a frame of any
+/// other attempt.
+pub const MAX_ATTEMPTS: u8 = teseladb_sqlexec::exchange::MAX_ATTEMPTS;
 
 /// The codes a fragment may end with that the coordinator retries on another attempt: the range's leader changed
 /// or moved (`NotWritablePrimary`, `InterruptedDueToReplStateChange`, `StaleConfig`, `NotPrimaryNoSecondaryOk`), the

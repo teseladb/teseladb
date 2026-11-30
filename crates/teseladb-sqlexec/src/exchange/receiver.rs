@@ -7,7 +7,7 @@ use teseladb_columns::record_batch::RecordBatch;
 use teseladb_sqlplan::common::Result;
 
 use super::sender::is_one_row;
-use super::{BatchFrame, CreditFrame, END_OF_SENDER};
+use super::{BatchFrame, CreditFrame, END_OF_SENDER, MAX_ATTEMPTS};
 use crate::error;
 use crate::operator::IoResult;
 use crate::spill::{ReadStep, SpillCodec, SpillReader};
@@ -103,6 +103,12 @@ impl ExchangeReceiver {
             return Err(error::internal(format!(
                 "a frame of exchange {} from sender {} reached exchange {}",
                 frame.exchange, frame.sender, self.exchange
+            )));
+        }
+        if frame.attempt == 0 || frame.attempt > MAX_ATTEMPTS {
+            return Err(error::internal(format!(
+                "a frame of sender {} names attempt {}, outside 1 to {MAX_ATTEMPTS}",
+                frame.sender, frame.attempt
             )));
         }
         let ledger = (frame.sender, frame.attempt);

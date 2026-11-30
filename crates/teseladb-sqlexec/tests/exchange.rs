@@ -440,3 +440,44 @@ fn rows_encoded_by_another_sender_of_the_exchange_go_out_as_the_rows_of_a_pushed
         assert_eq!(drain(&mut queued), drain(&mut pushed));
     }
 }
+
+/// The first frame a sender of `attempt` sends with a credit far above the receiver's.
+fn frame_of_attempt(attempt: u8) -> BatchFrame {
+    let mut sender =
+        ExchangeSender::try_new(7, 0, attempt, Partitioning::Gather, 1, numbers_schema(), 42)
+            .expect("a sender");
+    sender.grant(0, 1 << 30);
+    sender.push(0, &numbers(1000, 1000)[0]).expect("pushed");
+    sender.next_frame().expect("a frame").1
+}
+
+#[test]
+fn a_frame_of_an_attempt_the_coordinator_never_runs_ends_the_statement() {
+    use teseladb_sqlexec::exchange::MAX_ATTEMPTS;
+    for attempt in [0, MAX_ATTEMPTS + 1, u8::MAX] {
+        let mut receiver = receiver(1);
+        let error = receiver.receive(frame_of_attempt(attempt)).expect_err("attempt out of range");
+        assert_eq!(code_of(&error), Some(INTERNAL_ERROR), "attempt {attempt}: {error}");
+    }
+    for attempt in 1..=MAX_ATTEMPTS {
+        receiver(1).receive(frame_of_attempt(attempt)).expect("an attempt the coordinator runs");
+    }
+}
+
+#[test]
+fn a_sender_cannot_pass_its_credit_by_naming_new_attempts() {
+    // Before, every attempt number a frame named opened a ledger with the whole credit: a hostile sender that
+    // ignored its credit sent 255 times the credit before the receiver said a word.
+    let one = frame_of_attempt(1).bytes.len() as u64;
+    let mut receiver = ExchangeReceiver::try_new(7, 1, one, numbers_schema()).expect("a receiver");
+    let mut refused = None;
+    for attempt in 1..=u8::MAX {
+        if let Err(error) = receiver.receive(frame_of_attempt(attempt)) {
+            refused = Some(attempt);
+            assert_eq!(code_of(&error), Some(INTERNAL_ERROR), "{error}");
+            break;
+        }
+    }
+    let used = refused.expect("the receiver refuses an attempt");
+    assert!(used <= teseladb_sqlexec::exchange::MAX_ATTEMPTS + 1, "refused only at attempt {used}");
+}
