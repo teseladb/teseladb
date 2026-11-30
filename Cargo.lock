@@ -298,6 +298,15 @@ name = "teseladb-names"
 version = "0.1.0"
 
 [[package]]
+name = "teseladb-objstore"
+version = "0.1.0"
+dependencies = [
+ "teseladb-auth",
+ "teseladb-hash",
+ "teseladb-http",
+]
+
+[[package]]
 name = "teseladb-plan"
 version = "0.1.0"
 dependencies = [
