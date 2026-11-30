@@ -181,6 +181,16 @@ harness = false
 name = "sql_statement"
 harness = false
 
+# Its own `main`: the spill of statements to the node's temporary store in one engine (D4).
+[[test]]
+name = "sql_spill"
+harness = false
+
+# Its own `main`: the frees of the statements' batches on their shards in one engine (D4).
+[[test]]
+name = "sql_foreign_frees"
+harness = false
+
 # Its own `main`: the node's queue of SQL statements in one engine (D4).
 [[test]]
 name = "sql_admission"
