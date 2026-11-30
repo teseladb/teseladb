@@ -59,6 +59,30 @@ fn each_type_of_a_document_has_its_column_type() {
 }
 
 #[test]
+fn a_decimal_s_scale_goes_from_zero_to_its_precision() {
+    let decimal = |scale: i32| {
+        let total = doc(vec![
+            ("bsonType", Value::String("decimal".into())),
+            ("scale", Value::Int32(scale)),
+        ]);
+        SqlSchema::from_json_schema(
+            &json_schema(vec![("total", Value::Document(total))]),
+            Source::Declared,
+        )
+    };
+    for scale in [0, 38] {
+        let schema = decimal(scale).unwrap();
+        let expected = DataType::Decimal128(38, i8::try_from(scale).unwrap());
+        assert_eq!(field(&schema, "total").map(Field::data_type), Some(&expected));
+    }
+    // The archive's files cannot write a negative scale nor one over the precision.
+    for scale in [-1, 39, 127] {
+        let refused = decimal(scale);
+        assert!(matches!(refused, Err(SchemaError::BadValue(_))), "scale {scale}: {refused:?}");
+    }
+}
+
+#[test]
 fn the_validator_gives_each_property_its_type() -> Result<(), SchemaError> {
     let address = json_schema(vec![("city", property("string"))]);
     let lines = doc(vec![
