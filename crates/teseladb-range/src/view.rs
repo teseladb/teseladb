@@ -1197,7 +1197,8 @@ impl RangeView {
     /// key (the counts are those of the state the view's LSM version holds), with the wall clock
     /// and the monotonic time of `clocks` (H-004 of the native tests), and the key the range ends
     /// at, where the collection's count goes on. `from` is the key of the collection's documents
-    /// the caller's routes put in this range. `None` when the counts are estimated, the read
+    /// the caller's routes put in this range. `None` when the counts are estimated or an intent
+    /// on a document of the range is not resolved yet (007 FR-039), the read
     /// goes to the core or the range does not hold `from`: the caller's routes are older than a
     /// split, and the counts of a range say nothing of the keys it no longer holds (a collection
     /// they do not name has no document in the range, not in the node).
@@ -1208,7 +1209,8 @@ impl RangeView {
         (wall_ms, now): (u64, impl FnOnce() -> Nanos),
         concern: ReadConcern,
     ) -> Option<(u64, &[u8])> {
-        let counts = self.counts.as_ref()?;
+        // An intent not resolved yet may hold a commit the read finds and the counts lack.
+        let counts = self.counts.as_ref().filter(|c| c.stand_for_documents())?;
         if !matches!(concern, ReadConcern::Local | ReadConcern::Majority) {
             return None;
         }
@@ -1224,7 +1226,10 @@ impl RangeView {
     /// original's `AggregateStatistics`), from the counts the view carries, when they are exactly the documents a scan
     /// of `span` at `at` reads ([`RangeView::scan_at_pausing`]). `docs` is the span of the collection's document keys.
     ///
-    /// - The counts are exact (007 FR-039).
+    /// - The counts are exact and no intent of a transaction on a document of the range is
+    ///   unresolved (007 FR-039): its transaction, whose record and decision may be in another
+    ///   range led by another node, may have committed at or below `at`, which a scan finds by the
+    ///   intent and the counts lack until the resolution.
     /// - The collection's documents in `span` are its documents in the range: the counts are the whole range's, and a
     ///   span that leaves some of them out, or that reaches past a range that split after the caller's routes, would
     ///   count others.
@@ -1235,9 +1240,7 @@ impl RangeView {
     ///   be at or below `at`), no window of the cold tier released in the range (its documents are hidden at a read
     ///   after the release and still counted), `at` at or above the GC threshold, and the view still stands at `now`.
     ///
-    /// `None` otherwise: the caller scans. The intents a transaction left in the range are not in the counts until
-    /// their resolution, as for `count` (007 FR-039): the caller rules out the transactions of its node that answered
-    /// and are not resolved.
+    /// `None` otherwise: the caller scans.
     pub fn count_at(
         &self,
         coll: Coll,
@@ -1245,7 +1248,7 @@ impl RangeView {
         at: Hlc,
         now: impl FnOnce() -> Nanos,
     ) -> Option<u64> {
-        let counts = self.counts.as_ref()?;
+        let counts = self.counts.as_ref().filter(|c| c.stand_for_documents())?;
         let range = (self.start.as_slice(), self.end.as_slice());
         if clip(span, docs) != clip(range, docs) {
             return None;
