@@ -30,6 +30,15 @@ pub struct Answered {
     pub messages: Vec<Vec<u8>>,
     pub status: i32,
     pub message: String,
+    /// The fields of its metadata, initial and trailing, without the pseudo-fields.
+    pub headers: Vec<(String, String)>,
+}
+
+impl Answered {
+    /// The value of metadata field `name`.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
+    }
 }
 
 /// A client of gRPC over HTTP/2 by prior knowledge.
@@ -106,6 +115,7 @@ impl H2 {
         out.extend(frame(kind::DATA, flag::END_STREAM, stream, &body));
         self.s.write_all(&out).unwrap();
         let (mut data, mut status, mut message) = (Vec::new(), None, String::new());
+        let mut headers = Vec::new();
         while status.is_none() {
             let Some((k, flags, id, payload)) = self.frame() else { break };
             match k {
@@ -122,6 +132,9 @@ impl H2 {
                             String::from_utf8(f.name).unwrap(),
                             String::from_utf8(f.value).unwrap(),
                         );
+                        if !name.starts_with(':') {
+                            headers.push((name.clone(), value.clone()));
+                        }
                         match name.as_str() {
                             "grpc-status" => status = value.parse().ok(),
                             "grpc-message" => message = value,
@@ -135,6 +148,6 @@ impl H2 {
             }
         }
         let messages = grpc::read_messages(&data, usize::MAX).unwrap_or_default();
-        Answered { messages, status: status.unwrap_or(-1), message }
+        Answered { messages, status: status.unwrap_or(-1), message, headers }
     }
 }

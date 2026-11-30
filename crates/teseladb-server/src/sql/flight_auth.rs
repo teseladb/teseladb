@@ -1,14 +1,141 @@
 //! Who a call of the port of Flight SQL is (025 FR-076, FR-079): the status of a refused credential, which refusals
-//! count as failed attempts, the connection counted once per tenant, and who may cancel a `DoGet`.
+//! count as failed attempts, the connection counted once per tenant, who may cancel a `DoGet`, and the user and
+//! password of `Handshake`, which the port checks against the user's SCRAM credentials and answers with a bearer
+//! token of the connection.
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
+use teseladb_auth::scram::{Credentials, Mechanism};
+use teseladb_auth::users::UserName;
 use teseladb_http::grpc::{Code, Status};
 use teseladb_http::http1::Request;
 
 use crate::backend::NodeHandle;
 use crate::rest_executor::{Credential, NodeExecutor};
+
+/// The database a user of `Handshake` signs in with, as the drivers' port's default.
+pub(super) const AUTH_DB: &str = "admin";
+/// How long a token of `Handshake` signs the connection's calls in; it dies with its connection before that.
+pub(super) const TOKEN_TTL_MS: u64 = 60 * 60 * 1_000;
+/// The most tokens a connection keeps: a client that shakes hands again and again replaces its oldest.
+pub(super) const MAX_TOKENS: usize = 16;
+/// The start of a token of `Handshake`, which tells it from an API key or an OIDC token in `authorization`.
+pub(super) const TOKEN_PREFIX: &str = "tdbf_";
+
+/// The user and the password of `authorization: Basic <base64 of user:password>`, as `Handshake` takes them; `None`
+/// when the field is not of that scheme.
+///
+/// # Errors
+///
+/// `UNAUTHENTICATED` for a field of the scheme that does not decode to `user:password` in UTF-8.
+pub(super) fn basic_credentials(request: &Request) -> Option<Result<(String, String), Status>> {
+    let value = teseladb_rest::api::header(request, "authorization")?;
+    let (scheme, encoded) = value.trim().split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    let damaged = || Status::new(Code::Unauthenticated, "a Basic credential that does not decode");
+    let decoded = teseladb_x509::pem::base64_decode_strict(encoded.trim().as_bytes())
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok());
+    let Some(text) = decoded else { return Some(Err(damaged())) };
+    let Some((user, password)) = text.split_once(':') else { return Some(Err(damaged())) };
+    if user.is_empty() {
+        return Some(Err(damaged()));
+    }
+    Some(Ok((user.to_owned(), password.to_owned())))
+}
+
+/// Whether `password` is the user's: the SCRAM-SHA-256 stored key derived from it with the user's salt and
+/// iterations is the one kept, compared in constant time. A password that SASLprep refuses matches nothing.
+pub(super) fn password_matches(credentials: &Credentials, password: &str) -> bool {
+    let Ok(prepared) = Mechanism::ScramSha256.prepare_password("", password, false) else {
+        return false;
+    };
+    let derived = Credentials::derive(
+        Mechanism::ScramSha256,
+        &prepared,
+        &credentials.salt,
+        credentials.iterations,
+    );
+    teseladb_crypto::ct::ct_eq(&derived.stored_key, &credentials.stored_key)
+}
+
+/// The token of `authorization: Bearer <token>` when it is one of `Handshake`'s ([`TOKEN_PREFIX`]).
+pub(super) fn handshake_token(request: &Request) -> Option<&str> {
+    let value = teseladb_rest::api::header(request, "authorization")?;
+    let (scheme, token) = value.trim().split_once(' ')?;
+    let token = token.trim();
+    (scheme.eq_ignore_ascii_case("bearer") && token.starts_with(TOKEN_PREFIX)).then_some(token)
+}
+
+/// A new token from `random` bytes: [`TOKEN_PREFIX`] and their hex.
+pub(super) fn new_token(random: &[u8; 32]) -> String {
+    let mut token = String::from(TOKEN_PREFIX);
+    for b in random {
+        token.push_str(&format!("{b:02x}"));
+    }
+    token
+}
+
+/// Who a token signs in, and until when.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Token {
+    /// The user's tenant.
+    pub(super) tenant: u32,
+    /// The user.
+    pub(super) user: UserName,
+    /// When it stops signing calls in, in milliseconds since 1970.
+    pub(super) expires_ms: u64,
+}
+
+/// The tokens `Handshake` gave on one connection: a token signs in only the calls of the connection it was given on.
+#[derive(Debug, Default)]
+pub(super) struct Tokens {
+    by_token: BTreeMap<String, Token>,
+}
+
+impl Tokens {
+    /// Keeps `token` for `user` of `tenant` until [`TOKEN_TTL_MS`] from `now_ms`, dropping the expired ones and, past
+    /// [`MAX_TOKENS`], the one that expires first.
+    pub(super) fn issue(&mut self, token: String, tenant: u32, user: UserName, now_ms: u64) {
+        self.by_token.retain(|_, t| t.expires_ms > now_ms);
+        while self.by_token.len() >= MAX_TOKENS {
+            let oldest =
+                self.by_token.iter().min_by_key(|(_, t)| t.expires_ms).map(|(k, _)| k.clone());
+            let Some(oldest) = oldest else { break };
+            self.by_token.remove(&oldest);
+        }
+        let expires_ms = now_ms.saturating_add(TOKEN_TTL_MS);
+        self.by_token.insert(token, Token { tenant, user, expires_ms });
+    }
+
+    /// Who `token` signs in at `now_ms`, if it was given on this connection and has not expired.
+    pub(super) fn find(&self, token: &str, now_ms: u64) -> Option<Token> {
+        self.by_token.get(token).filter(|t| t.expires_ms > now_ms).cloned()
+    }
+}
+
+/// Signs `exec` in as the user of `token` (its password was checked by `Handshake`): the user's restrictions and the
+/// audit apply to each call as to a sign-in, and a user moved to another tenant since does not get in.
+///
+/// # Errors
+///
+/// `UNAUTHENTICATED` when the user cannot sign in now (removed, restricted, suspended).
+pub(super) fn token_sign_in(
+    exec: &mut NodeExecutor,
+    who: &Credential,
+    token: &Token,
+) -> Result<(), Status> {
+    let refused = || Status::new(Code::Unauthenticated, "the user of the token cannot sign in");
+    exec.set_peer(&who.peer, true);
+    exec.login_proven(&token.user.user, &token.user.db, true).map_err(|_| refused())?;
+    match exec.signed_in() {
+        Some((tenant, _)) if tenant == token.tenant => Ok(()),
+        _ => Err(refused()),
+    }
+}
 
 /// The status of a refused credential of the HTTP port.
 pub(super) fn refused(status: u16) -> Status {
@@ -78,6 +205,67 @@ pub(super) fn count_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn with_authorization(value: &str) -> Request {
+        let mut r = Request::new("POST", "/arrow.flight.protocol.FlightService/Handshake");
+        r.headers.push(("authorization".to_owned(), value.to_owned()));
+        r
+    }
+
+    /// `Handshake` takes `Basic <base64 of user:password>`, the password may hold `:`, and anything else is no
+    /// Basic credential or a damaged one.
+    #[test]
+    fn handshake_reads_a_user_and_a_password_of_basic() {
+        let encoded = teseladb_x509::pem::base64_encode(b"ana:pa:ss");
+        let got = basic_credentials(&with_authorization(&format!("Basic {encoded}")));
+        assert_eq!(got.map(Result::ok), Some(Some(("ana".to_owned(), "pa:ss".to_owned()))));
+        let lower = basic_credentials(&with_authorization(&format!("basic {encoded}")));
+        assert!(matches!(lower, Some(Ok(_))), "the scheme is read in any case");
+        assert!(basic_credentials(&with_authorization("Bearer tdb_x")).is_none());
+        assert!(basic_credentials(&Request::new("POST", "/")).is_none());
+        for damaged in ["Basic !!!", "Basic bm9jb2xvbg==", "Basic OnB3"] {
+            // Not base64; "nocolon"; ":pw" with no user.
+            let got = basic_credentials(&with_authorization(damaged));
+            assert_eq!(got.map(|r| r.err().map(|s| s.code)), Some(Some(Code::Unauthenticated)));
+        }
+    }
+
+    /// The password is checked as SCRAM-SHA-256 checks it: the stored key derived again from the user's salt and
+    /// iterations.
+    #[test]
+    fn only_the_users_own_password_matches_its_scram_credentials() {
+        let prepared =
+            Mechanism::ScramSha256.prepare_password("", "pencil", true).expect("prepared");
+        let credentials =
+            Credentials::derive(Mechanism::ScramSha256, &prepared, b"salty-salt", 4_096);
+        assert!(password_matches(&credentials, "pencil"));
+        assert!(!password_matches(&credentials, "pencil2"));
+        assert!(!password_matches(&credentials, ""));
+    }
+
+    /// A token signs in only on the connection that holds it, until it expires; a connection keeps a bounded number.
+    #[test]
+    fn a_token_of_the_handshake_signs_in_until_it_expires_and_a_connection_keeps_few() {
+        let token = new_token(&[0xab; 32]);
+        assert!(token.starts_with(TOKEN_PREFIX));
+        assert_eq!(token.len(), TOKEN_PREFIX.len() + 64);
+        let request = with_authorization(&format!("Bearer {token}"));
+        assert_eq!(handshake_token(&request), Some(token.as_str()));
+        assert_eq!(handshake_token(&with_authorization("Bearer tdb_apikey")), None);
+        let mut tokens = Tokens::default();
+        let ana = UserName::new("ana", AUTH_DB);
+        tokens.issue(token.clone(), 7, ana.clone(), 1_000);
+        let found = tokens.find(&token, 1_000 + TOKEN_TTL_MS - 1).expect("valid");
+        assert_eq!((found.tenant, found.user), (7, ana.clone()));
+        assert!(tokens.find(&token, 1_000 + TOKEN_TTL_MS).is_none(), "expired");
+        assert!(Tokens::default().find(&token, 1_000).is_none(), "another connection's");
+        for i in 0..=MAX_TOKENS {
+            let at = 2_000 + u64::try_from(i).expect("small");
+            tokens.issue(format!("{TOKEN_PREFIX}{i}"), 7, ana.clone(), at);
+        }
+        assert!(tokens.find(&format!("{TOKEN_PREFIX}0"), 2_100).is_none(), "the oldest went");
+        assert!(tokens.find(&format!("{TOKEN_PREFIX}{MAX_TOKENS}"), 2_100).is_some());
+    }
 
     #[test]
     fn each_tenant_whose_credential_a_call_carries_counts_the_connection_once() {

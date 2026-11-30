@@ -4,7 +4,8 @@
 //! statements run as the `sql` command of the drivers' port with the call's user ([`super::ports`]).
 //!
 //! Each call carries its credential as a request of the HTTP port does (019 FR-015): an API key or an OIDC token in
-//! `authorization`, or the client's certificate; nothing else (`Handshake` answers `UNIMPLEMENTED`). A user of a
+//! `authorization`, or the client's certificate; or the bearer token `Handshake` gave on the same connection for a
+//! user and password (`authorization: Basic`), as the drivers of the BI tools sign in. A user of a
 //! tenant with `httpEnabled` off gets `UNAUTHENTICATED`. The connection counts among the clients' port's
 //! (`net.maxIncomingConnections`) and, from its first call that signs in, among its tenant's (`maxConnections`).
 //!
@@ -39,7 +40,9 @@ use teseladb_http::server::{Conn, Incoming, Settings};
 use teseladb_sqlwire::flight::service::{Answer, FlightService, FlightStream};
 
 use super::flight_auth::{
-    Fetching, Signer, count_connection, counts_as_failed, may_cancel, presents_credential, refused,
+    AUTH_DB, Fetching, Signer, Tokens, basic_credentials, count_connection, counts_as_failed,
+    handshake_token, may_cancel, new_token, password_matches, presents_credential, refused,
+    token_sign_in,
 };
 use super::flight_engine::NodeFlight;
 use super::ports::NO_DATABASE;
@@ -52,6 +55,7 @@ use crate::rest_executor::{
 use crate::shard_port::{Link, Port, PortConfig, packet};
 use crate::shard_tls::{Policy, ShardTls};
 use crate::tls_port::TlsPort;
+use teseladb_sqlwire::flight::messages::Handshake;
 
 /// The default `--flight-port`.
 pub const DEFAULT_FLIGHT_PORT: u16 = 27_310;
@@ -235,6 +239,8 @@ struct Ctx {
     /// The ticket of each `DoGet` streaming and who signed it in, by stream, which `CancelFlightInfo` of the same
     /// user stops by its tickets ([`may_cancel`]).
     tickets: RefCell<BTreeMap<u32, Fetching>>,
+    /// The tokens `Handshake` gave on the connection, which sign in its calls only.
+    tokens: RefCell<Tokens>,
     /// The tenants the connection counts for: each call's credential counts it in its own tenant once (FR-079).
     counted: RefCell<BTreeSet<u32>>,
     ended: Cell<bool>,
@@ -274,12 +280,14 @@ impl Ctx {
         s.shutdown_output();
     }
 
-    /// Starts the answer of call `id`: status 200 and the media type of gRPC.
-    fn head(&self, id: u32) {
+    /// Starts the answer of call `id`: status 200, the media type of gRPC and the `extra` fields of its metadata.
+    fn head(&self, id: u32, extra: &[(String, String)]) {
         if self.ended.get() {
             return;
         }
-        self.conn.borrow_mut().start_stream(id, 200, &grpc::response_headers());
+        let mut headers = grpc::response_headers();
+        headers.extend_from_slice(extra);
+        self.conn.borrow_mut().start_stream(id, 200, &headers);
         self.kick();
     }
 
@@ -347,6 +355,7 @@ fn serve(link: Link, node: Arc<FlightNode>, settings: Settings) -> Future<()> {
         free: Rc::pin(ConditionVariable::new()),
         cancels: RefCell::new(BTreeMap::new()),
         tickets: RefCell::new(BTreeMap::new()),
+        tokens: RefCell::new(Tokens::default()),
         counted: RefCell::new(BTreeSet::new()),
         ended: Cell::new(false),
         dirty: Cell::new(true),
@@ -460,6 +469,13 @@ fn start(ctx: &Rc<Ctx>, incoming: Incoming) {
 enum Answered {
     /// Its messages, then `OK`.
     Messages(Vec<Vec<u8>>),
+    /// `Handshake` signed in: `authorization: Bearer <token>` in the answer's metadata, its messages, then `OK`.
+    Shaken {
+        /// The token.
+        token: String,
+        /// The `HandshakeResponse`.
+        messages: Vec<Vec<u8>>,
+    },
     /// A stream of `FlightData`, read message by message.
     Stream(Rc<RefCell<Option<Streaming>>>),
     /// Its status.
@@ -491,10 +507,16 @@ fn call(ctx: Rc<Ctx>, id: u32, request: Request, cancel: Arc<AtomicBool>) -> Fut
             Ok(a) => a,
             Err(_) => Answered::Failed(Status::new(Code::Internal, "the call failed")),
         };
-        ctx.head(id);
+        let extra = match &answered {
+            Answered::Shaken { token, .. } => {
+                vec![("authorization".to_owned(), format!("Bearer {token}"))]
+            }
+            _ => Vec::new(),
+        };
+        ctx.head(id, &extra);
         match answered {
             Answered::Failed(status) => ctx.finish(id, &status),
-            Answered::Messages(messages) => {
+            Answered::Messages(messages) | Answered::Shaken { messages, .. } => {
                 for m in &messages {
                     ctx.message(id, m);
                 }
@@ -548,6 +570,118 @@ fn ticket_of(call: &grpc::Call) -> Option<Vec<u8>> {
     teseladb_sqlwire::flight::messages::Ticket::decode(message).ok().map(|t| t.ticket)
 }
 
+/// Signs the call in with its credential: a token `Handshake` gave on this connection, or the credentials of the HTTP
+/// port (019 FR-015); a tenant with `httpEnabled` off does not get in (FR-079).
+fn sign_in(
+    ctx: &Ctx,
+    exec: &mut NodeExecutor,
+    request: &Request,
+    who: &Credential,
+    now: u64,
+) -> Result<(), Status> {
+    if ctx.node.auth
+        && let Some(token) = handshake_token(request)
+    {
+        // A token of another connection, or expired, is refused without counting as a guess: it was given once.
+        let Some(found) = ctx.tokens.borrow().find(token, now) else {
+            return Err(Status::new(
+                Code::Unauthenticated,
+                "the token is not of this connection or expired: shake hands again",
+            ));
+        };
+        token_sign_in(exec, who, &found)?;
+        return tenant_switch(exec, Surface::Rest).map_err(|r| refused(r.status));
+    }
+    let address = ctx.caller.peer.ip().to_string();
+    let login = authenticate(exec, request, who, ctx.node.auth);
+    if let Err(r) = &login
+        && counts_as_failed(r.status, presents_credential(request, who))
+    {
+        super::listener::with_failed_logins(exec, |f| f.failed(Some(&address), None, now));
+    }
+    let login = login.and_then(|key| tenant_switch(exec, Surface::Rest).map(|()| key));
+    match login {
+        Err(r) => Err(refused(r.status)),
+        Ok(Some(key)) => {
+            touch_later(exec, key);
+            Ok(())
+        }
+        Ok(None) => Ok(()),
+    }
+}
+
+/// `Handshake`: the user and password of `authorization: Basic`, checked against the user's SCRAM credentials of
+/// `admin` with the failed-attempt limit of the other ports, sign the user in, and the answer carries a bearer token
+/// in its `authorization` metadata (and as its payload) that signs in the connection's next calls for
+/// [`TOKEN_TTL_MS`](super::flight_auth::TOKEN_TTL_MS), only on this connection. The port is TLS, or in clear only with
+/// `--insecure`, so the password never crosses in clear otherwise. On a node without credentials the token signs in
+/// nothing: every call gets in.
+fn handshake(ctx: &Ctx, request: &Request, call: &grpc::Call) -> Answered {
+    let (user, password) = match basic_credentials(request) {
+        Some(Ok(pair)) => pair,
+        Some(Err(status)) => return Answered::Failed(status),
+        None => {
+            return Answered::Failed(Status::new(
+                Code::Unauthenticated,
+                "Handshake takes a user and a password as Basic in authorization",
+            ));
+        }
+    };
+    let mut exec = ctx.node.executor();
+    let who = Credential::of(&ctx.caller);
+    let address = ctx.caller.peer.ip().to_string();
+    let key = teseladb_auth::throttle::user_key(&user, AUTH_DB);
+    let now = crate::clock::wall_ms();
+    exec.set_peer(&who.peer, ctx.node.auth);
+    if ctx.node.auth {
+        let refuses = |f: &mut teseladb_auth::throttle::FailedLogins| {
+            f.refuses(Some(&address), Some(&key), now)
+        };
+        if super::listener::with_failed_logins(&exec, refuses) {
+            return Answered::Failed(Status::new(
+                Code::Unauthenticated,
+                "too many failed attempts: try again later",
+            ));
+        }
+        let proved = exec
+            .scram_credentials(&user, AUTH_DB)
+            .is_some_and(|credentials| password_matches(&credentials, &password));
+        if exec.login_proven(&user, AUTH_DB, proved).is_err() {
+            super::listener::with_failed_logins(&exec, |f| {
+                f.failed(Some(&address), Some(&key), now)
+            });
+            return Answered::Failed(Status::new(Code::Unauthenticated, "Authentication failed."));
+        }
+        super::listener::with_failed_logins(&exec, |f| f.succeeded(&key));
+        if let Err(r) = tenant_switch(&mut exec, Surface::Rest) {
+            return Answered::Failed(refused(r.status));
+        }
+        if let Err(status) = count_connection(&ctx.counted, &ctx.node.handle, &mut exec) {
+            return Answered::Failed(status);
+        }
+    }
+    let mut random = [0u8; 32];
+    if teseladb_sys::fill_random(&mut random).is_err() {
+        // A token from bytes that are not random could be guessed: none is given.
+        return Answered::Failed(Status::new(
+            Code::Unavailable,
+            "the node has no random bytes now",
+        ));
+    }
+    let token = new_token(&random);
+    if let Some((tenant, name)) = exec.signed_in() {
+        ctx.tokens.borrow_mut().issue(token.clone(), tenant, name, now);
+    }
+    let version = call
+        .messages
+        .first()
+        .and_then(|m| Handshake::decode(m).ok())
+        .map_or(0, |h| h.protocol_version);
+    let reply =
+        Handshake { protocol_version: version, payload: token.clone().into_bytes() }.encode();
+    Answered::Shaken { token, messages: vec![reply] }
+}
+
 /// Answers call `id` in an engine thread: its credential, then the service.
 fn answer(ctx: &Ctx, id: u32, request: &Request) -> Answered {
     let call = match grpc::call_of(request, ctx.max_incoming) {
@@ -559,10 +693,7 @@ fn answer(ctx: &Ctx, id: u32, request: &Request) -> Answered {
         return Answered::Failed(Status::new(Code::Unimplemented, msg));
     }
     if call.method == "Handshake" {
-        return Answered::Failed(Status::new(
-            Code::Unimplemented,
-            "the port takes no user and password: each call carries its credential",
-        ));
+        return handshake(ctx, request, &call);
     }
     let mut exec = ctx.node.executor();
     let who = Credential::of(&ctx.caller);
@@ -577,18 +708,8 @@ fn answer(ctx: &Ctx, id: u32, request: &Request) -> Answered {
             "too many failed attempts from this address: try again later",
         ));
     }
-    // The credentials of the HTTP port and nothing else; a tenant with `httpEnabled` off does not get in (FR-079).
-    let login = authenticate(&mut exec, request, &who, ctx.node.auth);
-    if let Err(r) = &login
-        && counts_as_failed(r.status, presents_credential(request, &who))
-    {
-        super::listener::with_failed_logins(&exec, |f| f.failed(Some(&address), None, now));
-    }
-    let login = login.and_then(|key| tenant_switch(&mut exec, Surface::Rest).map(|()| key));
-    match login {
-        Err(r) => return Answered::Failed(refused(r.status)),
-        Ok(Some(key)) => touch_later(&mut exec, key),
-        Ok(None) => {}
+    if let Err(status) = sign_in(ctx, &mut exec, request, &who, now) {
+        return Answered::Failed(status);
     }
     if let Err(status) = count_connection(&ctx.counted, &ctx.node.handle, &mut exec) {
         return Answered::Failed(status);

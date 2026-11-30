@@ -1,7 +1,7 @@
 //! The port of Flight SQL of a running node (025 T187; FR-076, FR-079, FR-094): gRPC over HTTP/2 (by prior knowledge
 //! on a node without TLS), the information and schema of each command, the stream of a query's rows, prepared
-//! statements, writes refused, the states of errors, `Handshake` refused (the port takes the credentials of the HTTP
-//! port and nothing else), and the port closed without a configuration (`--flight-port 0`). Its options and
+//! statements, writes refused, the states of errors, `Handshake` with a user and a password answering a token of the
+//! connection, and the port closed without a configuration (`--flight-port 0`). Its options and
 //! `teseladb dev`'s ports are in `tests/cli.rs` and `src/dev.rs`.
 #![cfg(target_os = "linux")]
 
@@ -324,6 +324,77 @@ fn a_prepared_statement_runs_with_the_parameters_do_put_binds() {
     node.stop();
 }
 
+/// A node that asks every call for a credential, with the user `root` (password `root-pw-31`) and the port of Flight
+/// SQL in clear (as `--insecure` serves it; with TLS the port is TLS only).
+fn secured_node() -> Node {
+    let thread = format!("{:?}", std::thread::current().id())
+        .replace(|c: char| !c.is_ascii_alphanumeric(), "");
+    let dir = std::env::temp_dir()
+        .join(format!("teseladb-flight-handshake-{}-{thread}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(teseladb_server::pki::ROOT_CREDENTIALS),
+        "user=root\npassword=root-pw-31\n",
+    )
+    .unwrap();
+    let mut random = |b: &mut [u8]| {
+        b.fill(7);
+        Ok(())
+    };
+    let root = teseladb_server::pki::root_user(&dir, &mut random).unwrap();
+    let flight = FlightPortConfig {
+        addrs: vec![SocketAddr::from(([127, 0, 0, 1], 0))],
+        tls: None,
+        settings: Settings::default(),
+    };
+    let base = config(Vec::new());
+    let client = base
+        .client
+        .clone()
+        .map(|c| teseladb_server::client_listener::ClientConfig { auth: true, ..c });
+    let cfg = NodeConfig { flight: Some(flight), client, root_user: root, ..base };
+    let node = Node::start(cfg, DiskPlace::Memory, None).unwrap();
+    assert!(node.wait_ready(READY));
+    node
+}
+
+fn basic(user: &str, password: &str) -> String {
+    format!("Basic {}", teseladb_x509::pem::base64_encode(format!("{user}:{password}").as_bytes()))
+}
+
+/// The drivers of the BI tools sign in with a user and a password by `Handshake` (Basic) and then carry the bearer
+/// token it answers: the password is checked against the user's SCRAM credentials, a wrong one is refused as on the
+/// other ports, and the token signs in the calls of its own connection only.
+#[test]
+fn handshake_with_a_user_and_password_answers_a_token_of_the_connection() {
+    use teseladb_sqlwire::flight::messages::Handshake;
+    let node = secured_node();
+    let mut h2 = H2::connect(node.flight_addrs()[0]);
+    let hello = Handshake { protocol_version: 0, payload: Vec::new() }.encode();
+    let wrong =
+        h2.call("Handshake", &[hello.clone()], &[("authorization", &basic("root", "nope"))]);
+    assert_eq!(wrong.status, Code::Unauthenticated as i32, "{wrong:?}");
+    let none = h2.call("Handshake", &[hello.clone()], &[]);
+    assert_eq!(none.status, Code::Unauthenticated as i32, "{none:?}");
+    let shaken = h2.call("Handshake", &[hello], &[("authorization", &basic("root", "root-pw-31"))]);
+    assert_eq!(shaken.status, 0, "{shaken:?}");
+    let bearer = shaken.header("authorization").expect("a token in the metadata").to_owned();
+    let token = bearer.strip_prefix("Bearer ").expect("a bearer token");
+    let payload = Handshake::decode(&shaken.messages[0]).unwrap().payload;
+    assert_eq!(payload, token.as_bytes(), "the token also as the payload");
+    // Without the token a call is refused; with it, it signs in.
+    let refused = info(&mut h2, &Command::GetCatalogs, &[]);
+    assert_eq!(refused.status, Code::Unauthenticated as i32, "{refused:?}");
+    let signed = [("authorization", bearer.as_str())];
+    let (_, catalogs) = info_and_fetch(&mut h2, &Command::GetCatalogs, &signed);
+    assert_eq!(catalogs[0].num_rows(), 1);
+    // Another connection cannot use it.
+    let mut other = H2::connect(node.flight_addrs()[0]);
+    let stolen = info(&mut other, &Command::GetCatalogs, &signed);
+    assert_eq!(stolen.status, Code::Unauthenticated as i32, "{stolen:?}");
+    node.stop();
+}
+
 #[test]
 fn writes_errors_and_the_handshake_get_their_states() {
     let node = node();
@@ -337,8 +408,9 @@ fn writes_errors_and_the_handshake_get_their_states() {
     assert_eq!(h2.call("DoPut", &[put_write.encode()], SHOP).status, Code::Unimplemented as i32);
     let syntax = Command::StatementQuery { query: "SELEC 1".into() };
     assert_eq!(info(&mut h2, &syntax, SHOP).status, Code::InvalidArgument as i32);
+    // A `Handshake` without a user and a password is refused.
     let handshake = h2.call("Handshake", &[Vec::new()], &[]);
-    assert_eq!(handshake.status, Code::Unimplemented as i32, "{handshake:?}");
+    assert_eq!(handshake.status, Code::Unauthenticated as i32, "{handshake:?}");
     // With `sqlEnabled` off the statements are not served.
     let mut c = Client::new(&node);
     let off = Document::new().with("setParameter", 1).with("sqlEnabled", false);
