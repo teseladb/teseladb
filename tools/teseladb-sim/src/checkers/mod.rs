@@ -8,6 +8,7 @@ pub mod liveness;
 pub mod raft_safety;
 pub mod search_results;
 pub mod snapshot_isolation;
+pub mod sql_equivalence;
 pub mod storage;
 
 /// A property that does not hold.

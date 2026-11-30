@@ -782,6 +782,7 @@ own	crates/teseladb-sqlexec/src/join/mod.rs
 own	crates/teseladb-sqlexec/src/join/nested_loop.rs
 own	crates/teseladb-sqlexec/src/lib.rs
 own	crates/teseladb-sqlexec/src/limit.rs
+own	crates/teseladb-sqlexec/src/memory.rs
 own	crates/teseladb-sqlexec/src/operator.rs
 own	crates/teseladb-sqlexec/src/physical_planner/instantiate.rs
 own	crates/teseladb-sqlexec/src/physical_planner/lower.rs
