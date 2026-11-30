@@ -102,6 +102,7 @@ pub mod shard_key_analysis;
 pub mod sharding;
 pub mod shards;
 pub mod sort;
+pub mod sql;
 pub mod status;
 pub mod tenants;
 pub mod text_search;
@@ -944,6 +945,11 @@ pub trait Backend {
     fn sql_schema(&mut self, _collection: u32) -> Option<teseladb_meta::catalog::SqlSchemaEntry> {
         None
     }
+    /// Runs a statement of the native SQL with everything it reads (025 FR-028): a node runs it in its SQL
+    /// scheduling group after its queue (FR-038); by default it runs in the command's thread.
+    fn sql_run(&mut self, job: sql::SqlJob) -> Result<sql::SqlAnswer, CommandError> {
+        sql::run_job(job, &mut sql::PlainRunner)
+    }
     /// The bytes of the archive objects of tenant `tenant` (025 FR-079), as the node's copy of
     /// Group 0 has them: they count in its `storageBytes`. A backend without a cluster keeps none.
     fn archive_bytes(&mut self, _tenant: u32) -> u64 {
@@ -1400,7 +1406,8 @@ impl<B: Backend + ?Sized> Ctx<'_, B> {
 }
 
 /// The commands of this module.
-const NAMES: [&str; 124] = [
+const NAMES: [&str; 125] = [
+    sql::SQL,
     apply_ops::APPLY_OPS,
     fle::COMPACT,
     fle::CLEANUP,
@@ -1925,6 +1932,7 @@ fn dispatch<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Comma
         crud::BULK_WRITE => crud::bulk_write(ctx),
         query::FIND => query::find(ctx),
         aggregate::AGGREGATE => aggregate::aggregate(ctx),
+        sql::SQL => sql::sql(ctx),
         plan_cache::PLAN_CACHE_CLEAR => plan_cache::plan_cache_clear(ctx),
         explain::EXPLAIN => explain::explain(ctx),
         query::GET_MORE => query::get_more(ctx),

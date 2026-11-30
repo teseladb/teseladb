@@ -1,0 +1,77 @@
+//! A statement of the `sql` command on the node (025 FR-028, FR-038): it waits for its place in the node's queue,
+//! then runs in an engine thread of the SQL's scheduling group, which analyses and plans it giving the core back
+//! between rules and drives its operators from a coroutine, while the command's engine thread waits parked. The place
+//! is let go once the answer is ready: a cursor between two `getMore` holds none.
+
+use std::time::Instant;
+
+use teseladb::engine::core::reactor::internal_misc::run_in_background;
+use teseladb_io::engine::{answer, wait};
+use teseladb_sqlexec::driver::Node;
+use teseladb_sqlexec::operator::{Batch, StatementEnv};
+use teseladb_sqlplan::common::SqlError;
+use teseladb_sqlplan::common::config::ConfigOptions;
+use teseladb_sqlplan::expr::LogicalPlan;
+use teseladb_wire::commands::sql::{
+    PlainRunner, Runner, SqlAnswer, SqlJob, command_error, run_job,
+};
+use teseladb_wire::error::{CommandError, INTERNAL_ERROR};
+
+use super::admission;
+use super::driver::{self, Control, StepOptions};
+
+/// What runs a statement's parts on a reactor: the optimizer with a yield point after each rule, the operators from a
+/// coroutine of the SQL's group.
+struct ReactorRunner {
+    control: Control,
+    options: StepOptions,
+}
+
+impl Runner for ReactorRunner {
+    fn optimize(
+        &mut self,
+        plan: LogicalPlan,
+        options: &ConfigOptions,
+        now_micros: i64,
+    ) -> Result<LogicalPlan, SqlError> {
+        self.control.check()?;
+        driver::optimize(plan, options, now_micros)
+    }
+
+    fn drive(
+        &mut self,
+        root: Node,
+        env: std::rc::Rc<StatementEnv>,
+    ) -> Result<Vec<Batch>, SqlError> {
+        driver::drive_here(root, env, self.control.clone(), self.options)
+    }
+}
+
+/// Runs `job` once it has its place, ending at `deadline` (`maxTimeMS`, which the wait in the queue counts for).
+///
+/// # Errors
+///
+/// The statement's error with its code; `MaxTimeMSExpired` (50) when its time ends in the queue or between two steps.
+pub fn run(job: SqlJob, deadline: Option<Instant>) -> Result<SqlAnswer, CommandError> {
+    let limit = admission::limit_of(&job.params);
+    if !wait::in_engine_thread() {
+        // A thread that is not the engine's (a command-line tool, a unit test) has no group to run in.
+        return run_job(job, &mut PlainRunner);
+    }
+    let _permit = admission::acquire(limit, deadline).map_err(|e| command_error(&e))?;
+    let control = Control::new(deadline);
+    let options = StepOptions::of(&job.params);
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a share is a small number of the parameter's range"
+    )]
+    let shares = job.params.shares as f32;
+    let (tx, rx) = answer::channel::<Result<SqlAnswer, CommandError>>();
+    run_in_background(driver::in_sql_group(shares, move || {
+        let answer = run_job(job, &mut ReactorRunner { control, options });
+        let _ = tx.send(answer);
+    }));
+    rx.recv().unwrap_or_else(|_| {
+        Err(CommandError::new(INTERNAL_ERROR, "the statement's thread ended without an answer"))
+    })
+}
