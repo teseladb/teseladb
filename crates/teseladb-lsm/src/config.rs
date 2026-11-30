@@ -92,6 +92,11 @@ pub struct LsmConfig {
     /// newer version of its key (FR-052); `false` leaves every such block there until its
     /// value file goes.
     pub track_values: bool,
+    /// The pieces of the column blocks of 025 FR-058 that flushes and compactions write: none by
+    /// default, which writes the files as before the pieces. The node turns each on only once
+    /// every node of the cluster reads it (FR-056) and its measure let it in (FR-059), and turns
+    /// them off before it lowers its version ([`crate::Lsm::set_column_pieces`]).
+    pub column_pieces: teseladb_keys::columns::Pieces,
 }
 
 /// Default size of a dictionary: zstd's own default for trained dictionaries.
@@ -130,6 +135,7 @@ impl Default for LsmConfig {
             keep_written: true,
             freeze_at_boundary: false,
             track_values: true,
+            column_pieces: teseladb_keys::columns::Pieces::NONE,
         }
     }
 }

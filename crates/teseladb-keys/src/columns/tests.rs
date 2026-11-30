@@ -1,0 +1,419 @@
+use teseladb_bson::{Document, Value};
+
+use super::*;
+
+fn built_with(pieces: Pieces, docs: &[Document]) -> Option<Vec<u8>> {
+    let mut b = ColumnsBuilder::with_pieces(pieces);
+    let bytes: Vec<Vec<u8>> = docs.iter().map(|d| d.to_bytes().unwrap()).collect();
+    for d in &bytes {
+        b.add(RawDoc::from_bytes(d).unwrap());
+    }
+    b.finish()
+}
+
+fn built(docs: &[Document]) -> Option<Vec<u8>> {
+    built_with(Pieces::NONE, docs)
+}
+
+fn values(view: &ColumnsView<'_>, name: &str) -> Option<Vec<Option<Value>>> {
+    view.cells(name).map(|c| c.map(|v| v.map(Value::from)).collect())
+}
+
+fn view_pieces(payload: &[u8]) -> Pieces {
+    ColumnsView::parse(payload).unwrap().pieces()
+}
+
+#[test]
+fn a_block_gives_back_each_documents_values_in_order() {
+    let docs: Vec<Document> = (0..11)
+        .map(|i| {
+            let mut d = Document::new().with("n", i);
+            if i % 3 == 0 {
+                d.push("f", f64::from(i) / 4.0);
+            }
+            if i == 4 {
+                d.push("s", "x".repeat(MAX_CELL));
+            }
+            if i == 5 {
+                d.push("o", Document::new().with("t", 1));
+            }
+            d
+        })
+        .collect();
+    let payload = built(&docs).unwrap();
+    let view = ColumnsView::parse(&payload).unwrap();
+    assert_eq!(view.docs(), 11);
+    let n: Vec<Option<Value>> = (0..11).map(|i| Some(Value::Int32(i))).collect();
+    assert_eq!(values(&view, "n"), Some(n));
+    let f: Vec<Option<Value>> =
+        (0..11).map(|i| (i % 3 == 0).then(|| Value::Double(f64::from(i) / 4.0))).collect();
+    assert_eq!(values(&view, "f"), Some(f));
+    assert_eq!(values(&view, "s"), None, "a value too long");
+    assert_eq!(values(&view, "o"), None, "a document");
+    assert_eq!(values(&view, "absent"), Some(vec![None; 11]), "every name counted");
+    assert!(view.has_all(&["n", "f", "absent"]));
+    assert!(!view.has_all(&["n", "o"]));
+    assert_eq!(view.cells("n").unwrap().len(), 11);
+    assert_eq!(view.pieces(), Pieces::NONE);
+}
+
+#[test]
+fn a_block_with_names_past_those_it_counts_knows_nothing_of_the_others() {
+    let mut d = Document::new();
+    for i in 0..=MAX_NAMES {
+        d.push(format!("f{i:02}"), 1);
+    }
+    let payload = built(&[d]).unwrap();
+    let view = ColumnsView::parse(&payload).unwrap();
+    assert!(view.cells("f00").is_some());
+    assert!(view.cells(&format!("f{MAX_NAMES:02}")).is_none());
+    assert!(view.cells("absent").is_none());
+}
+
+#[test]
+fn repeated_names_spoiled_blocks_and_empty_blocks_have_no_columns() {
+    let mut twice = Document::new().with("a", 1);
+    twice.push("a", 2);
+    assert!(built(&[Document::new().with("a", 0), twice]).is_none());
+    assert!(built(&[]).is_none());
+    let mut b = ColumnsBuilder::default();
+    let one = Document::new().with("a", 1).to_bytes().unwrap();
+    b.add(RawDoc::from_bytes(&one).unwrap());
+    assert!(!b.is_spoiled());
+    b.spoil();
+    assert!(b.is_spoiled());
+    b.add(RawDoc::from_bytes(&one).unwrap());
+    assert!(b.finish().is_none());
+}
+
+#[test]
+fn damaged_column_blocks_do_not_read() {
+    let docs = [Document::new().with("a", 1).with("b", "x"), Document::new().with("a", 2)];
+    let good = built(&docs).unwrap();
+    assert!(ColumnsView::parse(&good).is_ok());
+    for cut in 0..good.len() {
+        assert!(ColumnsView::parse(&good[..cut]).is_err(), "cut at {cut}");
+    }
+    assert!(ColumnsView::parse(&[good.clone(), vec![0]].concat()).is_err());
+    let mut flags = good.clone();
+    flags[1] = 0x80;
+    assert!(ColumnsView::parse(&flags).is_err());
+    let mut kind = good.clone();
+    // `a`'s column tag, after docs, flags, the count, and the name's length and byte.
+    kind[5] = 7;
+    assert!(ColumnsView::parse(&kind).is_err());
+    let mut bits = good.clone();
+    // A bit past the last document of `a`'s present bits.
+    bits[6] |= 0x80;
+    assert!(ColumnsView::parse(&bits).is_err());
+    let mut fewer = good.clone();
+    // `b`'s present bits say both documents hold it, its values hold one.
+    let at = good.len() - (4 + 2 + 6 + 1) - 1;
+    assert_eq!(fewer[at], 1);
+    fewer[at] = 3;
+    assert!(ColumnsView::parse(&fewer).is_err());
+    let mut none = Vec::new();
+    put_varint(&mut none, 0);
+    none.extend([0, 0]);
+    assert!(ColumnsView::parse(&none).is_err(), "no documents");
+    let mut many = Vec::new();
+    put_varint(&mut many, 1);
+    many.push(0);
+    put_varint(&mut many, (MAX_NAMES + 1) as u64);
+    assert!(ColumnsView::parse(&many).is_err());
+    let mut twice = Vec::new();
+    put_varint(&mut twice, 1);
+    twice.push(0);
+    put_varint(&mut twice, 2);
+    twice.extend([1, b'a', WITHOUT, 1, b'a', WITHOUT]);
+    assert!(ColumnsView::parse(&twice).is_err(), "a name twice");
+    let mut separator = Vec::new();
+    put_varint(&mut separator, 1);
+    separator.push(0);
+    put_varint(&mut separator, 1);
+    separator.extend([3, b'a', 0, b'b', WITHOUT]);
+    assert!(ColumnsView::parse(&separator).is_err(), "a top-level name with the separator");
+    let mut long = vec![0xff; 10];
+    long.push(1);
+    assert!(ColumnsView::parse(&long).is_err(), "a varint past 64 bits");
+}
+
+#[test]
+fn values_with_names_or_nested_values_do_not_read() {
+    let doc = |d: Document| d.to_bytes().unwrap();
+    for values in
+        [doc(Document::new().with("x", 1)), doc(Document::new().with("", Document::new()))]
+    {
+        let mut b = Vec::new();
+        put_varint(&mut b, 1);
+        b.push(ALL_NAMES);
+        put_varint(&mut b, 1);
+        b.extend([1, b'a', WITH, 1]);
+        b.extend(&values);
+        assert!(ColumnsView::parse(&b).is_err());
+    }
+}
+
+/// Documents whose `o` is most often a subdocument with `a`, and `b.c` in most, at times a
+/// number or missing.
+fn nested_docs() -> Vec<Document> {
+    (0..12)
+        .map(|i| {
+            let d = Document::new().with("n", i);
+            match i % 6 {
+                0 => d,
+                1 if i < 6 => d.with("o", 7),
+                _ => {
+                    let mut o = Document::new().with("a", i * 10);
+                    if i % 6 != 2 {
+                        o.push("b", Document::new().with("c", "deep"));
+                    }
+                    d.with("o", o)
+                }
+            }
+        })
+        .collect()
+}
+
+fn at_path(d: &Document, path: &[&str]) -> Option<Value> {
+    let bytes = d.to_bytes().unwrap();
+    let mut doc = RawDoc::from_bytes(&bytes).unwrap();
+    let (last, steps) = path.split_last().unwrap();
+    for s in steps {
+        match doc.get(s)? {
+            RawValue::Document(inner) => doc = inner,
+            _ => return None,
+        }
+    }
+    doc.get(last).map(Value::from)
+}
+
+fn nested() -> Pieces {
+    Pieces { nested: true, ..Pieces::NONE }
+}
+
+#[test]
+fn nested_paths_most_documents_hold_give_what_each_path_names_in_each_document() {
+    let docs = nested_docs();
+    let payload = built_with(nested(), &docs).unwrap();
+    assert_eq!(view_pieces(&payload), nested());
+    let view = ColumnsView::parse(&payload).unwrap();
+    for path in [&["o", "a"][..], &["o", "b", "c"], &["q", "r"], &["n", "x"], &["o", "a", "z"]] {
+        let expected: Vec<Option<Value>> = docs.iter().map(|d| at_path(d, path)).collect();
+        assert_eq!(values(&view, &path_key(path)), Some(expected), "{path:?}");
+    }
+    assert_eq!(values(&view, "o"), None, "a field of subdocuments has no column of its own");
+    // A path few documents hold, or under a subdocument the block keeps no column for, is
+    // unknown.
+    assert_eq!(values(&view, &path_key(&["o", "zz"])), None);
+    // The top-level fields keep their places, the paths take none of them: but for the flag of
+    // the paths, the block is the one written without the piece followed by the paths.
+    let old = built(&docs).unwrap();
+    let fields = payload.len() - extension_len(&payload);
+    assert_eq!(old.len(), fields);
+    assert_eq!((old[0], old[1] | NESTED), (payload[0], payload[1]));
+    assert_eq!(old[2..], payload[2..fields]);
+}
+
+/// The bytes of the extension of a block with paths: what follows the top-level fields.
+fn extension_len(payload: &[u8]) -> usize {
+    let view = ColumnsView::parse(payload).unwrap();
+    let mut without = payload.to_vec();
+    without[1] &= !NESTED;
+    let fields_only = (1..=payload.len())
+        .find(|&cut| ColumnsView::parse(&without[..cut]).is_ok())
+        .expect("the fields alone read");
+    assert!(view.pieces().nested);
+    payload.len() - fields_only
+}
+
+#[test]
+fn a_block_without_the_piece_knows_paths_only_under_missing_fields_and_fields_of_scalars() {
+    let docs = nested_docs();
+    let view_bytes = built(&docs).unwrap();
+    let view = ColumnsView::parse(&view_bytes).unwrap();
+    assert_eq!(values(&view, &path_key(&["o", "a"])), None);
+    let missing = Some(vec![None; docs.len()]);
+    assert_eq!(values(&view, &path_key(&["n", "x"])), missing);
+    assert_eq!(values(&view, &path_key(&["q", "r"])), missing);
+}
+
+#[test]
+fn a_path_through_an_array_or_too_deep_has_no_column() {
+    let mut docs: Vec<Document> =
+        (0..4).map(|i| Document::new().with("o", Document::new().with("a", i))).collect();
+    docs.push(Document::new().with("o", Value::Array(vec![Value::from(1)])));
+    let payload = built_with(nested(), &docs).unwrap();
+    let view = ColumnsView::parse(&payload).unwrap();
+    assert_eq!(values(&view, &path_key(&["o", "a"])), None);
+    assert_eq!(view.pieces(), Pieces::NONE, "no path kept: written as before");
+    let mut deep = Document::new().with("e", 1);
+    for step in ["d", "c", "b", "a"] {
+        deep = Document::new().with(step, deep);
+    }
+    let payload = built_with(nested(), &[deep]).unwrap();
+    let view = ColumnsView::parse(&payload).unwrap();
+    assert_eq!(values(&view, &path_key(&["a", "b", "c", "d", "e"])), None);
+    // A subdocument with a name twice leaves that path without a column.
+    let mut twice = Document::new().with("x", 1);
+    twice.push("x", 2);
+    let payload = built_with(nested(), &[Document::new().with("o", twice)]).unwrap();
+    let view = ColumnsView::parse(&payload).unwrap();
+    assert_eq!(values(&view, &path_key(&["o", "x"])), None);
+}
+
+#[test]
+fn a_block_keeps_at_most_its_cap_of_paths_the_most_held_first() {
+    let docs: Vec<Document> = (0..4)
+        .map(|i| {
+            let mut o = Document::new();
+            for p in 0..MAX_PATHS + 8 {
+                // Path `pNN` is in every document, but the last eight only in three of four.
+                if p < MAX_PATHS || i != 0 {
+                    o.push(format!("p{p:02}"), p as i32);
+                }
+            }
+            Document::new().with("o", o)
+        })
+        .collect();
+    let payload = built_with(nested(), &docs).unwrap();
+    let view = ColumnsView::parse(&payload).unwrap();
+    for p in 0..MAX_PATHS {
+        assert!(view.cells(&path_key(&["o", &format!("p{p:02}")])).is_some(), "p{p:02}");
+    }
+    assert!(view.cells(&path_key(&["o", &format!("p{MAX_PATHS:02}")])).is_none());
+}
+
+#[test]
+fn damaged_paths_do_not_read() {
+    let good = built_with(nested(), &nested_docs()).unwrap();
+    for cut in 0..good.len() {
+        assert!(ColumnsView::parse(&good[..cut]).is_err(), "cut at {cut}");
+    }
+    let ext = good.len() - extension_len(&good);
+    let mut zero = good.clone();
+    zero[ext] = 0;
+    assert!(ColumnsView::parse(&zero).is_err(), "no path after the flag");
+    let mut one_step = good.clone();
+    one_step[ext + 1] = 1;
+    assert!(ColumnsView::parse(&one_step).is_err(), "a path of one step");
+}
+
+fn dictionary() -> Pieces {
+    Pieces { dictionary: true, ..Pieces::NONE }
+}
+
+#[test]
+fn long_strings_keep_their_column_with_a_dictionary() {
+    let long = |i: i32| format!("{}{}", "s".repeat(100), i % 3);
+    let docs: Vec<Document> = (0..20)
+        .map(|i| {
+            let d = Document::new().with("n", i);
+            match i % 5 {
+                0 => d,
+                1 => d.with("s", "short"),
+                _ => d.with("s", long(i)),
+            }
+        })
+        .collect();
+    let payload = built_with(dictionary(), &docs).unwrap();
+    assert_eq!(view_pieces(&payload), dictionary());
+    let view = ColumnsView::parse(&payload).unwrap();
+    let expected: Vec<Option<Value>> = docs.iter().map(|d| at_path(d, &["s"])).collect();
+    assert_eq!(values(&view, "s"), Some(expected));
+    // Four distinct strings, each once, and a byte of code for each value present.
+    assert!(payload.len() < 4 * 102 + 16 + 120, "{} bytes", payload.len());
+    let old = built(&docs).unwrap();
+    assert_eq!(values(&ColumnsView::parse(&old).unwrap(), "s"), None, "without the piece");
+}
+
+#[test]
+fn a_dictionary_keeps_only_strings_within_its_bounds() {
+    let long = "x".repeat(MAX_CELL + 10);
+    // A field with a long string and a number, too many distinct strings, too many bytes.
+    let mixed = [Document::new().with("s", long.clone()), Document::new().with("s", 1)];
+    let many: Vec<Document> =
+        (0..=MAX_DICT_ENTRIES).map(|i| Document::new().with("s", format!("{long}{i}"))).collect();
+    let huge: Vec<Document> =
+        (0..3).map(|i| Document::new().with("s", format!("{i}{}", "h".repeat(30_000)))).collect();
+    for docs in [&mixed[..], &many, &huge] {
+        let p = built_with(dictionary(), docs).unwrap();
+        assert_eq!(values(&ColumnsView::parse(&p).unwrap(), "s"), None);
+        assert_eq!(view_pieces(&p), Pieces::NONE);
+    }
+    // More than 256 entries take codes of two bytes.
+    let wider: Vec<Document> =
+        (0..300).map(|i| Document::new().with("s", format!("{long}{i}"))).collect();
+    let p = built_with(dictionary(), &wider).unwrap();
+    let expected: Vec<Option<Value>> = wider.iter().map(|d| at_path(d, &["s"])).collect();
+    assert_eq!(values(&ColumnsView::parse(&p).unwrap(), "s"), Some(expected));
+}
+
+#[test]
+fn damaged_dictionaries_do_not_read() {
+    let docs: Vec<Document> =
+        (0..3).map(|i| Document::new().with("s", format!("{}{i}", "v".repeat(80)))).collect();
+    let good = built_with(Pieces::ALL, &docs).unwrap();
+    assert!(ColumnsView::parse(&good).is_ok());
+    for cut in 0..good.len() {
+        assert!(ColumnsView::parse(&good[..cut]).is_err(), "cut at {cut}");
+    }
+    let mut past = good.clone();
+    *past.last_mut().unwrap() = 3;
+    assert!(ColumnsView::parse(&past).is_err(), "a code past the entries");
+    let mut width = good.clone();
+    let w = good.len() - 4;
+    assert_eq!(width[w], 1);
+    width[w] = 3;
+    assert!(ColumnsView::parse(&width).is_err(), "a width of three bytes");
+}
+
+#[test]
+fn a_wide_block_names_more_fields_than_a_narrow_one() {
+    let mut d = Document::new();
+    for i in 0..300 {
+        d.push(format!("f{i:03}"), i);
+    }
+    let wide = Pieces { wide: true, ..Pieces::NONE };
+    let payload = built_with(wide, &[d.clone(), d]).unwrap();
+    assert_eq!(view_pieces(&payload), wide);
+    let view = ColumnsView::parse(&payload).unwrap();
+    assert_eq!(values(&view, "f299"), Some(vec![Some(Value::Int32(299)); 2]));
+    assert_eq!(values(&view, "absent"), Some(vec![None; 2]), "every name counted");
+    let mut wider = Document::new();
+    for i in 0..=MAX_NAMES_WIDE {
+        wider.push(format!("g{i:04}"), 1);
+    }
+    let payload = built_with(wide, &[wider]).unwrap();
+    let view = ColumnsView::parse(&payload).unwrap();
+    assert!(view.cells(&format!("g{MAX_NAMES_WIDE:04}")).is_none());
+    assert!(view.cells("absent").is_none());
+    // A block with a name twice does not read, wide or not.
+    let mut twice = Vec::new();
+    put_varint(&mut twice, 1);
+    twice.push(WIDE);
+    put_varint(&mut twice, (MAX_NAMES + 1) as u64);
+    for i in 0..=MAX_NAMES {
+        let name = if i == MAX_NAMES { "n0".to_owned() } else { format!("n{i}") };
+        put_varint(&mut twice, name.len() as u64);
+        twice.extend(name.as_bytes());
+        twice.push(WITHOUT);
+    }
+    assert!(ColumnsView::parse(&twice).is_err());
+}
+
+#[test]
+fn blocks_that_use_no_piece_are_written_as_before_the_pieces() {
+    let docs = [
+        Document::new().with("a", 1).with("s", "x".repeat(80)).with("o", Document::new()),
+        Document::new().with("a", 2).with("s", 5).with("o", Value::Array(vec![])),
+    ];
+    // Every piece on, none used by these documents: the same bytes.
+    assert_eq!(built_with(Pieces::ALL, &docs).unwrap(), built(&docs).unwrap());
+    assert_eq!(Pieces::from_bits(Pieces::ALL.bits()), Some(Pieces::ALL));
+    assert_eq!(Pieces::from_bits(1), None);
+    assert!(Pieces::NONE.is_none() && !Pieces::ALL.is_none());
+    assert_eq!(Pieces::NONE.union(nested()).union(dictionary()).bits(), NESTED | DICT);
+    assert_eq!(path_key(&["a"]), "a");
+    assert_eq!(path_key(&["a", "b"]), "a\0b");
+}

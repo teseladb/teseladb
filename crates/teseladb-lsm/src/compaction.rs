@@ -513,6 +513,8 @@ pub(crate) struct CompactJob {
     codec: crate::config::Codec,
     /// Whether its outputs pack documents (003 FR-024).
     pack: bool,
+    /// The column pieces of 025 FR-058 its outputs write.
+    pieces: teseladb_keys::columns::Pieces,
     /// Whether its outputs keep the blocks they write for the block cache
     /// ([`LsmConfig::keep_written`]).
     keeps: bool,
@@ -591,6 +593,7 @@ impl CompactJob {
             block_bytes: cfg.block_bytes,
             codec: cfg.codec,
             pack: cfg.pack_documents,
+            pieces: cfg.column_pieces,
             keeps: cfg.keep_written,
             training: None,
             track: None,
@@ -739,7 +742,8 @@ impl CompactJob {
     /// A writer for a new output, with a new data key when the files are encrypted.
     fn writer(&self) -> TableWriter {
         let ring = self.encryption.as_ref().map(|e| &*e.0);
-        let w = crate::jobs::packing(TableWriter::new(self.block_bytes, self.codec), self.pack);
+        let w = TableWriter::new(self.block_bytes, self.codec);
+        let w = crate::jobs::packing(crate::jobs::with_pieces(w, self.pieces), self.pack);
         let w = match &self.training {
             Some(t) => w.with_dicts(t.current.clone()),
             None => w,

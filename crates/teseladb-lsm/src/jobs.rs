@@ -79,6 +79,11 @@ fn new_writer(
     TableWriter::new(format.0, format.1).sealed(ring)
 }
 
+/// `w`, writing the column pieces of 025 FR-058 in `pieces`.
+pub(crate) fn with_pieces(w: TableWriter, pieces: teseladb_keys::columns::Pieces) -> TableWriter {
+    w.with_column_pieces(pieces)
+}
+
 /// `w`, keeping the data blocks it writes for the block cache when `keep` (FR-048).
 pub(crate) fn keeping(w: TableWriter, keep: bool) -> TableWriter {
     match keep {
@@ -355,7 +360,8 @@ impl FlushJob {
             dir: cfg.dir.clone(),
             chunk: cfg.io_chunk_bytes,
             writer: has_data.then(|| {
-                keeping(packing(new_writer(&format), cfg.pack_documents), cfg.keep_written)
+                let w = with_pieces(new_writer(&format), cfg.column_pieces);
+                keeping(packing(w, cfg.pack_documents), cfg.keep_written)
             }),
             format,
             history: None,
