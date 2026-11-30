@@ -2502,7 +2502,11 @@ impl Backend for ServerBackend {
         job: teseladb_wire::commands::sql::SqlJob,
     ) -> Result<teseladb_wire::commands::sql::SqlAnswer, CommandError> {
         let placement = crate::sql_dist::placement(self, &job);
-        crate::sql::statement::run(job, self.max_until, placement)
+        let node = {
+            let s = teseladb_wire::commands::lock(&self.h.sessions);
+            crate::sql::statement::NodeSql::of(&s.spill, s.params.operation_memory)
+        };
+        crate::sql::statement::run(job, self.max_until, placement, node)
     }
 
     fn sql_frames(&mut self) -> bool {

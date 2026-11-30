@@ -3,9 +3,11 @@
 //! between rules and drives its operators from a coroutine, while the command's engine thread waits parked. The place
 //! is let go once the answer is ready: a cursor between two `getMore` holds none.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use teseladb::engine::core::reactor::internal_misc::run_in_background;
+use teseladb_columns::account::MemoryAccount;
 use teseladb_io::engine::{answer, wait};
 use teseladb_sqlexec::driver::Node;
 use teseladb_sqlexec::operator::{Batch, StatementEnv};
@@ -20,7 +22,8 @@ use teseladb_wire::commands::sql::{
 use teseladb_wire::error::{CommandError, INTERNAL_ERROR};
 
 use super::driver::{self, Control, StepOptions};
-use super::{admission, metrics};
+use super::{admission, memory, metrics};
+use crate::spill::TempStore;
 use crate::sql_dist::{self, Placement};
 
 /// What runs a statement's parts on a reactor: the optimizer with a yield point after each rule, the operators from a
@@ -31,6 +34,37 @@ struct ReactorRunner {
     placement: Placement,
     seed: u64,
     credit: u64,
+    node: NodeSql,
+}
+
+/// What a statement takes from its node: the temporary store its operators spill to and the limits of its memory
+/// (FR-034, FR-035).
+#[derive(Debug, Clone)]
+pub struct NodeSql {
+    /// The node's temporary store; `None` for a node without a data directory, whose statements spill to memory.
+    pub temp: Option<Arc<TempStore>>,
+    /// `internalQueryMaxMemoryUsageBytesPerOperation`: past it the statement fails with 146.
+    pub per_operation: usize,
+    /// The most the statements of a core may hold, a quarter of its memory.
+    pub share_ceiling: usize,
+}
+
+impl NodeSql {
+    /// A node without temporary store nor limits.
+    #[must_use]
+    pub fn unbounded() -> NodeSql {
+        NodeSql { temp: None, per_operation: usize::MAX, share_ceiling: usize::MAX }
+    }
+
+    /// What the node of `spill` and `operation_memory` (`internalQueryMaxMemoryUsageBytesPerOperation`) gives.
+    #[must_use]
+    pub fn of(spill: &teseladb_wire::commands::Spill, operation_memory: i64) -> NodeSql {
+        NodeSql {
+            temp: spill.sql_temp.clone().and_then(|t| t.downcast::<TempStore>().ok()),
+            per_operation: usize::try_from(operation_memory).unwrap_or(usize::MAX),
+            share_ceiling: spill.sql_share_bytes.unwrap_or(usize::MAX),
+        }
+    }
 }
 
 impl Runner for ReactorRunner {
@@ -49,7 +83,12 @@ impl Runner for ReactorRunner {
         root: Node,
         env: std::rc::Rc<StatementEnv>,
     ) -> Result<Vec<Batch>, SqlError> {
-        driver::drive_here(root, env, self.control.clone(), self.options)
+        let temp = self.node.temp.clone();
+        driver::drive_here_in(root, env, (self.control.clone(), self.options), temp)
+    }
+
+    fn memory(&self) -> MemoryAccount {
+        memory::account(self.node.per_operation, self.node.share_ceiling)
     }
 
     fn ranges(&self, table: &TableReference, _database: &str) -> Vec<RangeInfo> {
@@ -67,7 +106,8 @@ impl Runner for ReactorRunner {
             return self.drive(root, env);
         }
         let sizes = (self.seed, self.credit);
-        sql_dist::run(&plan, scans, &env, &self.control, self.options, &self.placement, sizes)
+        let control = (&self.control, self.options, self.node.temp.clone());
+        sql_dist::run(&plan, scans, &env, control, &self.placement, sizes)
     }
 }
 
@@ -80,8 +120,9 @@ pub fn run(
     job: SqlJob,
     deadline: Option<Instant>,
     placement: Placement,
+    node: NodeSql,
 ) -> Result<SqlAnswer, CommandError> {
-    let answer = run_admitted(job, deadline, placement);
+    let answer = run_admitted(job, deadline, placement, node);
     metrics::finished(metrics::Port::Wire, answer.is_ok());
     answer
 }
@@ -91,6 +132,7 @@ fn run_admitted(
     job: SqlJob,
     deadline: Option<Instant>,
     placement: Placement,
+    node: NodeSql,
 ) -> Result<SqlAnswer, CommandError> {
     let limit = admission::limit_of(&job.params);
     if !wait::in_engine_thread() {
@@ -116,7 +158,7 @@ fn run_admitted(
         (job.seed, u64::try_from(job.params.exchange_credit_bytes).unwrap_or(1 << 20));
     let (tx, rx) = answer::channel::<Result<SqlAnswer, CommandError>>();
     run_in_background(driver::in_sql_group(shares, move || {
-        let mut runner = ReactorRunner { control, options, placement, seed, credit };
+        let mut runner = ReactorRunner { control, options, placement, seed, credit, node };
         let answer = run_job(job, &mut runner);
         let _ = tx.send(answer);
     }));

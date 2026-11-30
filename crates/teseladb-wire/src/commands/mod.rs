@@ -1449,6 +1449,13 @@ pub struct Spill {
     /// The bytes the open cursors' computed results may hold in memory: the node's part for
     /// cursors (012 FR-013, D-105); `None`: no limit.
     pub cursor_bytes: Option<usize>,
+    /// The node's temporary store as the SQL's spill uses it (025 FR-035), which only the server
+    /// knows the type of; `None` for a node without a data directory, whose statements spill to
+    /// memory.
+    pub sql_temp: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    /// The most the SQL's statements of one core may hold, a quarter of the core's memory (025
+    /// FR-034); `None`: no part of a node's memory was set.
+    pub sql_share_bytes: Option<usize>,
 }
 
 impl Spill {

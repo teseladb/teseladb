@@ -13,6 +13,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -20,14 +21,15 @@ use teseladb_io::engine::wait;
 use teseladb_io::peer::{SqlBatchBody, SqlDestination, SqlEndReason, SqlFragment, SqlFrame};
 use teseladb_keys::Hlc;
 use teseladb_meta::catalog::Namespace;
+use teseladb_raftlog::Disk;
 use teseladb_sql::catalog::TableName;
 use teseladb_sqlexec::budget::Budget;
-use teseladb_sqlexec::driver::{Advance, MemorySpillStore, Node, Stepper};
+use teseladb_sqlexec::driver::{Advance, Node, Stepper};
 use teseladb_sqlexec::exchange::{CreditFrame, ExchangeReceiver};
 use teseladb_sqlexec::fragment::StatementSpec;
 use teseladb_sqlexec::fragment_plan::scan_fragment;
 use teseladb_sqlexec::leaf::{LeafCut, LeafFactory, instantiate_spread};
-use teseladb_sqlexec::operator::{Batch, Inputs, Operator, StatementEnv, Step};
+use teseladb_sqlexec::operator::{Batch, Inputs, IoRequest, Operator, StatementEnv, Step};
 use teseladb_sqlexec::physical_planner::{OperatorSpec, PhysicalPlan, ScanFactory, ScanSpec};
 use teseladb_sqlexec::stage::RangeInfo;
 use teseladb_sqlplan::common::{Result, SqlError, TableReference};
@@ -36,8 +38,10 @@ use teseladb_wire::commands::Backend;
 use teseladb_wire::commands::sql::SqlJob;
 
 use crate::backend::ServerBackend;
+use crate::spill::{ShardSpillDisk, SpillDisk, TempStore};
 use crate::sql::driver::{Control, StepOptions};
 use crate::sql::metrics;
+use crate::sql::spill::{self as sql_spill, SqlSpill};
 use crate::sql_exchange::{self, Endpoint, Inbox, batch_from_wire, credit_to_wire};
 use crate::sql_fragments::{Coordination, Verdict};
 
@@ -454,8 +458,7 @@ pub fn run(
     plan: &PhysicalPlan,
     scans: &mut dyn ScanFactory,
     env: &Rc<StatementEnv>,
-    control: &Control,
-    options: StepOptions,
+    (control, options, temp): (&Control, StepOptions, Option<Arc<TempStore>>),
     placement: &Placement,
     (seed, credit): (u64, u64),
 ) -> Result<Vec<Batch>> {
@@ -488,7 +491,7 @@ pub fn run(
     };
     let batch_rows = spread.batch_rows;
     let answer = instantiate_spread(plan, &mut spread, batch_rows)
-        .and_then(|root| drive(root, env, control, options, &hub));
+        .and_then(|root| drive(root, env, (control, options, temp), &hub));
     let mut hub = hub.borrow_mut();
     match &answer {
         Ok(_) => hub.end(SqlEndReason::Done),
@@ -502,24 +505,53 @@ pub fn run(
     answer
 }
 
-/// Drives `root` to its end in this engine thread, parking on the statement's inbox while its receivers wait.
+/// Drives `root` to its end in this engine thread, parking on the statement's inbox while its receivers wait. Its
+/// operators spill to the node's temporary store `temp` through the shard's executor, which the thread waits for
+/// parked (FR-035); the statement's files go however it ends.
 fn drive(
-    mut root: Node,
+    root: Node,
     env: &Rc<StatementEnv>,
-    control: &Control,
-    options: StepOptions,
+    (control, options, temp): (&Control, StepOptions, Option<Arc<TempStore>>),
     hub: &Rc<RefCell<Hub>>,
 ) -> Result<Vec<Batch>> {
+    let mut disk: Option<Box<dyn Disk>> = match &temp {
+        Some(t) => Some(
+            ShardSpillDisk::new(t.root().to_path_buf())
+                .disk()
+                .map_err(|e| SqlError::Internal(format!("the temporary store: {}", e.message)))?,
+        ),
+        None => None,
+    };
+    let mut spill = SqlSpill::new(temp);
+    let answer = drive_spilling(root, env, (control, options), hub, (&mut spill, &mut disk));
+    match disk.as_mut() {
+        Some(disk) => sql_spill::clear(&mut spill, disk.as_mut()),
+        None => drop(spill.clear()),
+    }
+    answer
+}
+
+/// [`drive`] with the statement's store `spill` over `disk` (`None`: in memory).
+fn drive_spilling(
+    mut root: Node,
+    env: &Rc<StatementEnv>,
+    (control, options): (&Control, StepOptions),
+    hub: &Rc<RefCell<Hub>>,
+    (spill, disk): (&mut SqlSpill, &mut Option<Box<dyn Disk>>),
+) -> Result<Vec<Batch>> {
     let mut stepper = Stepper::new();
-    let mut store = MemorySpillStore::default();
     let mut out = Vec::new();
     loop {
         control.check()?;
         let mut budget = Budget::new(options.units());
         let operator = stepper.operator(&root);
         let start = Instant::now();
-        let advanced =
-            stepper.advance(&mut root, env, &mut budget, &mut |request| store.execute(request))?;
+        let advanced = stepper.advance(&mut root, env, &mut budget, &mut |request| {
+            if let IoRequest::SpillWrite { chunk, .. } = &request {
+                metrics::spilled(operator, chunk.len() as u64);
+            }
+            sql_spill::execute_in(spill, disk.as_deref_mut(), request)
+        })?;
         metrics::step(operator, start.elapsed(), options.budget);
         match advanced {
             Advance::Batch(batch) => out.push(batch),

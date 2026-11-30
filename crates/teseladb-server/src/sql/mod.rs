@@ -4,6 +4,8 @@
 pub mod admission;
 pub mod driver;
 pub mod group;
+pub mod memory;
 pub mod metrics;
 pub mod scan;
+pub mod spill;
 pub mod statement;

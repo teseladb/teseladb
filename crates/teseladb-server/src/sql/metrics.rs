@@ -94,8 +94,13 @@ static STEP_MICROS: [Histogram; SHARD_HISTOGRAMS] = [const { Histogram::new() };
 static QUEUE_WAIT: Histogram = Histogram::new();
 /// `teseladb_sql_steps_over_budget_total{shard,operator}`: written only when a step passes its budget.
 static OVER_BUDGET: Mutex<BTreeMap<(u32, String), u64>> = Mutex::new(BTreeMap::new());
-/// `teseladb_sql_spill_bytes_total`.
-static SPILL_BYTES: AtomicU64 = AtomicU64::new(0);
+/// `teseladb_sql_spill_bytes_total{operator}`: written only when an operator spills.
+static SPILL_BYTES: Mutex<BTreeMap<&'static str, u64>> = Mutex::new(BTreeMap::new());
+/// `teseladb_sql_spill_files`: the files of the statements in the node's temporary store now.
+static SPILL_FILES: AtomicU64 = AtomicU64::new(0);
+/// `teseladb_sql_memory_bytes{shard}`: what each shard's core last read of its statements' memory.
+static SHARD_MEMORY: [AtomicU64; SHARD_HISTOGRAMS] =
+    [const { AtomicU64::new(0) }; SHARD_HISTOGRAMS];
 
 /// The port a statement came by (`teseladb_sql_statements_total{port}`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,9 +198,39 @@ pub fn finished_of(port: Port) -> (u64, u64) {
     (FINISHED[i][0].load(Ordering::Relaxed), FINISHED[i][1].load(Ordering::Relaxed))
 }
 
-/// Counts `bytes` a statement spilled to its temporary store.
-pub fn spilled(bytes: u64) {
-    SPILL_BYTES.fetch_add(bytes, Ordering::Relaxed);
+/// Counts `bytes` operator `operator` spilled to its statement's temporary store.
+pub fn spilled(operator: &'static str, bytes: u64) {
+    let mut all = SPILL_BYTES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    *all.entry(operator).or_default() += bytes;
+}
+
+/// The bytes the operators spilled, by operator.
+#[must_use]
+pub fn spilled_by_operator() -> BTreeMap<&'static str, u64> {
+    SPILL_BYTES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+}
+
+/// One more file of a statement in the temporary store.
+pub fn spill_file_opened() {
+    SPILL_FILES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// `n` files of statements went from the temporary store.
+pub fn spill_files_closed(n: u64) {
+    let _ = SPILL_FILES
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |f| Some(f.saturating_sub(n)));
+}
+
+/// The files of the statements in the temporary store now.
+#[must_use]
+pub fn spill_files() -> u64 {
+    SPILL_FILES.load(Ordering::Relaxed)
+}
+
+/// What the statements of `shard` hold now, as its core read it.
+pub fn shard_memory(shard: u32, bytes: u64) {
+    let i = usize::try_from(shard).unwrap_or(usize::MAX).min(SHARD_HISTOGRAMS - 1);
+    SHARD_MEMORY[i].store(bytes, Ordering::Relaxed);
 }
 
 /// The steps of the calling shard.
@@ -268,8 +303,32 @@ pub fn render(out: &mut String) {
         let _ = writeln!(out, "{name}{{shard=\"{shard}\",operator=\"{operator}\"}} {n}");
     }
     let name = "teseladb_sql_spill_bytes_total";
-    let _ = writeln!(out, "# HELP {name} Bytes the statements spilled to their temporary stores.");
-    let _ = writeln!(out, "# TYPE {name} counter\n{name} {}", SPILL_BYTES.load(Ordering::Relaxed));
+    let _ = writeln!(out, "# HELP {name} Bytes the operators spilled to their temporary stores.");
+    let _ = writeln!(out, "# TYPE {name} counter");
+    for (operator, n) in spilled_by_operator() {
+        let _ = writeln!(out, "{name}{{operator=\"{operator}\"}} {n}");
+    }
+    let name = "teseladb_sql_spill_files";
+    let _ = writeln!(out, "# HELP {name} Files of the statements in the temporary store.");
+    let _ = writeln!(out, "# TYPE {name} gauge\n{name} {}", spill_files());
+    let name = "teseladb_sql_memory_bytes";
+    let _ = writeln!(out, "# HELP {name} Memory the statements hold in each shard.");
+    let _ = writeln!(out, "# TYPE {name} gauge");
+    for (shard, bytes) in SHARD_MEMORY.iter().enumerate() {
+        let bytes = bytes.load(Ordering::Relaxed);
+        if bytes > 0 {
+            let _ = writeln!(out, "{name}{{shard=\"{shard}\"}} {bytes}");
+        }
+    }
+    let name = "teseladb_sql_exchange_bytes_total";
+    let _ = writeln!(out, "# HELP {name} Bytes of rows the exchange sent and received.");
+    let _ = writeln!(out, "# TYPE {name} counter");
+    let exchange = crate::sql_exchange::counters();
+    let _ = writeln!(
+        out,
+        "{name}{{scope=\"node\"}} {}",
+        exchange.bytes_in.saturating_add(exchange.bytes_out)
+    );
     let name = "teseladb_sql_blocks_total";
     let _ = writeln!(
         out,
@@ -281,8 +340,16 @@ pub fn render(out: &mut String) {
     }
     let name = "teseladb_sql_schema_mismatches_total";
     let _ = writeln!(out, "# HELP {name} Values that did not fit the type of their column.");
-    let mismatches = teseladb_wire::commands::sql::scan::schema_mismatches_total();
-    let _ = writeln!(out, "# TYPE {name} counter\n{name} {mismatches}");
+    let _ = writeln!(out, "# TYPE {name} counter");
+    for ((db, collection), n) in teseladb_wire::commands::sql::scan::schema_mismatches_by_table() {
+        let (db, collection) = (escape(&db), escape(&collection));
+        let _ = writeln!(out, "{name}{{db=\"{db}\",collection=\"{collection}\"}} {n}");
+    }
+}
+
+/// `text` as the value of a label: its backslashes, quotes and line ends escaped.
+fn escape(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
 }
 
 /// The section `sql` of `serverStatus`: the same counters as [`render`], summed over shards and ports.
@@ -318,7 +385,9 @@ pub fn status() -> Document {
                 .with("micros", count(step_micros))
                 .with("overBudget", count(over)),
         )
-        .with("spillBytes", count(SPILL_BYTES.load(Ordering::Relaxed)))
+        .with("spillBytes", count(spilled_by_operator().values().sum()))
+        .with("spillFiles", count(spill_files()))
+        .with("memoryBytes", count(SHARD_MEMORY.iter().map(|m| m.load(Ordering::Relaxed)).sum()))
         .with("blocks", blocks)
         .with(
             "schemaMismatches",
@@ -383,6 +452,9 @@ mod tests {
         finished(Port::Wire, false);
         step("Sort", Duration::from_millis(5), Duration::from_micros(200));
         queue_wait(Duration::from_micros(70));
+        spilled("HashJoin", 4_096);
+        spill_file_opened();
+        shard_memory(3, 1_000);
         let mut out = String::new();
         render(&mut out);
         for name in [
@@ -393,6 +465,9 @@ mod tests {
             "# TYPE teseladb_sql_step_micros histogram",
             "# TYPE teseladb_sql_steps_over_budget_total counter",
             "# TYPE teseladb_sql_spill_bytes_total counter",
+            "# TYPE teseladb_sql_spill_files gauge",
+            "# TYPE teseladb_sql_memory_bytes gauge",
+            "# TYPE teseladb_sql_exchange_bytes_total counter",
             "# TYPE teseladb_sql_blocks_total counter",
             "# TYPE teseladb_sql_schema_mismatches_total counter",
         ] {
@@ -403,6 +478,9 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("operator=\"Sort\""), "{out}");
+        assert!(out.contains("teseladb_sql_spill_bytes_total{operator=\"HashJoin\"} "), "{out}");
+        assert!(out.contains("teseladb_sql_memory_bytes{shard=\"3\"} 1000"), "{out}");
+        spill_files_closed(1);
         let status = status();
         assert!(status.get("statements").is_some() && status.get("steps").is_some(), "{status:?}");
     }

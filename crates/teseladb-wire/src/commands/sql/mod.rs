@@ -197,6 +197,12 @@ pub trait Runner {
     /// The error an operator failed with.
     fn drive(&mut self, root: Node, env: Rc<StatementEnv>) -> Result<Vec<Batch>, SqlError>;
 
+    /// The memory account of the statement where it runs (FR-034): by default without a limit and outside any share;
+    /// a node's runner gives one in its shard's share, limited by `internalQueryMaxMemoryUsageBytesPerOperation`.
+    fn memory(&self) -> teseladb_columns::account::MemoryAccount {
+        teseladb_columns::account::MemoryAccount::new(usize::MAX)
+    }
+
     /// The ranges table `table` of the plan is spread over, which the physical planner cuts the plan's stages by
     /// (`table` as the statement names it: resolve it with [`TableName::resolve`] and the session's database). None,
     /// by default: the plan runs whole on this shard.
@@ -804,13 +810,9 @@ pub fn run_job(job: SqlJob, runner: &mut dyn Runner) -> Result<SqlAnswer, Comman
                 catalogue: &catalogue,
             };
             let limit = usize::try_from(job.params.statement_memory_bytes).unwrap_or(usize::MAX);
-            let env = StatementEnv::new(
-                job.now_micros,
-                job.seed,
-                teseladb_columns::account::MemoryAccount::new(usize::MAX),
-            )
-            .with_batch_rows(rows)
-            .with_operator_memory_limit(limit);
+            let env = StatementEnv::new(job.now_micros, job.seed, runner.memory())
+                .with_batch_rows(rows)
+                .with_operator_memory_limit(limit);
             let env = Rc::new(env);
             match explaining {
                 None => {
@@ -1055,7 +1057,8 @@ impl ScanFactory for Scans<'_> {
                     self.concern,
                     fields.clone(),
                 )
-                .map_err(|e| SqlError::Plan(e.errmsg))?;
+                .map_err(|e| SqlError::Plan(e.errmsg))?
+                .of_table(&name.database, &name.collection);
                 Ok(Box::new(scan))
             }
             TableData::Documents(documents) => {

@@ -1234,9 +1234,21 @@ impl Node {
             let root = dir.join(crate::spill::SPILL_DIR);
             let mut disk = teseladb_io::files::BlockingDisk::open(root.clone())?;
             crate::spill::clear(&mut disk).map_err(|e| io::Error::other(e.message))?;
+            // The aggregations' runs and the SQL's files share the store: sealed with the node's
+            // ring when it encrypts at rest, and counted together against the volume (025 FR-035).
+            let temp = Arc::new(crate::spill::TempStore::new(
+                root.clone(),
+                dir.clone(),
+                cfg.storage.encryption.clone(),
+            ));
             let shards = crate::spill::ShardSpillDisk::new(root);
-            tables.spill.store = Some(Arc::new(crate::spill::DiskSpill::new(shards)));
+            tables.spill.store =
+                Some(Arc::new(crate::spill::DiskSpill::in_temp(shards, Arc::clone(&temp))));
+            tables.spill.sql_temp = Some(temp as Arc<dyn std::any::Any + Send + Sync>);
         }
+        // The SQL's statements of a core hold at most a quarter of its memory (025 FR-034).
+        tables.spill.sql_share_bytes =
+            memory.map(|m| usize::try_from(m.sql_ceiling()).unwrap_or(usize::MAX));
         // The search segments in memory stay within the cores' parts for them (D-105): past
         // them, indexes go to their files until a query needs them again.
         tables.search.set_memory_limit(
