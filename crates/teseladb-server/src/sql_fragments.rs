@@ -680,7 +680,10 @@ impl FragmentRun {
                 self.sender.grant(*partition as usize, u64::from(*bytes));
             }
             SqlFrame::Filter { column, filter, .. } => {
-                self.filters.push(DynamicFilter::decode(column, filter)?);
+                let filter = DynamicFilter::decode(column, filter)?;
+                // A top-k's threshold that tightened replaces the one it sent before.
+                self.filters.retain(|older| !filter.supersedes(older));
+                self.filters.push(filter);
             }
             SqlFrame::End { .. } => self.record_end(Outcome::Cancelled),
             _ => {}

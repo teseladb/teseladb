@@ -551,7 +551,12 @@ impl Hub {
             if self.ends.contains_key(&fragment) {
                 continue;
             }
-            self.filters.entry(fragment).or_default().push((filter.column.clone(), bytes.clone()));
+            let kept = self.filters.entry(fragment).or_default();
+            // A top-k's threshold that tightened replaces, for a later attempt, the one sent before.
+            kept.retain(|(column, older)| {
+                !DynamicFilter::decode(column, older).is_ok_and(|older| filter.supersedes(&older))
+            });
+            kept.push((filter.column.clone(), bytes.clone()));
             if let Some(&node) = self.senders.get(&fragment) {
                 self.send(node, self.filter_frame(fragment, &filter.column, bytes.clone()));
             }
@@ -829,6 +834,9 @@ struct Spread<'a> {
     stages: Option<SpreadStages>,
     /// The fragment numbers of the leaf it gathered last, which a hash join over it sends its dynamic filters to.
     last_leaves: Option<std::ops::Range<u32>>,
+    /// The fragment numbers of each input's leaf of the keyed stage it opened last, which a top-k over it sends its
+    /// threshold to (025 FR-052).
+    last_keyed: Vec<std::ops::Range<u32>>,
 }
 
 impl Spread<'_> {
@@ -963,6 +971,19 @@ impl Spread<'_> {
     }
 }
 
+/// What sends the bounds an operator of the coordinator gives (a join's build side, a top-k's threshold) to the leaf
+/// fragments `fragments` that still read, as dynamic filters on the columns the bounds name (025 FR-052).
+fn filters_to(hub: &Rc<RefCell<Hub>>, fragments: std::ops::Range<u32>) -> BoundsSink {
+    let hub = Rc::clone(hub);
+    BoundsSink(Rc::new(move |bounds: &[KeyBounds]| {
+        // The operator runs in the statement's driver, never inside a step of a receiver that holds the hub.
+        let Ok(mut hub) = hub.try_borrow_mut() else { return };
+        for filter in bounds.iter().filter_map(DynamicFilter::of_bounds) {
+            hub.send_filter(fragments.clone(), &filter);
+        }
+    }))
+}
+
 /// The core of this node the coordinator runs on.
 fn this_core() -> u16 {
     u16::try_from(wait::this_shard().unwrap_or(0)).unwrap_or(0)
@@ -990,14 +1011,14 @@ impl LeafFactory for Spread<'_> {
     /// fragments, as dynamic filters (025 FR-052).
     fn last_gather_filters(&mut self) -> Option<BoundsSink> {
         let fragments = self.last_leaves.clone()?;
-        let hub = Rc::clone(&self.hub);
-        Some(BoundsSink(Rc::new(move |bounds: &[KeyBounds]| {
-            // The join runs in the statement's driver, never inside a step of a receiver that holds the hub.
-            let Ok(mut hub) = hub.try_borrow_mut() else { return };
-            for filter in bounds.iter().filter_map(DynamicFilter::of_bounds) {
-                hub.send_filter(fragments.clone(), &filter);
-            }
-        })))
+        Some(filters_to(&self.hub, fragments))
+    }
+
+    /// Sends the threshold a top-k over the keyed stage opened last takes to the fragments of that stage's input
+    /// `input`, as dynamic filters (025 FR-052).
+    fn last_keyed_filters(&mut self, input: usize) -> Option<BoundsSink> {
+        let fragments = self.last_keyed.get(input)?.clone();
+        Some(filters_to(&self.hub, fragments))
     }
 
     /// Opens the partitions of `cut` on their nodes and cores, then the fragments of its leaves, which send to them by
@@ -1098,6 +1119,11 @@ impl LeafFactory for Spread<'_> {
             stages.keyed(inputs, cores, (cut.operator.clone(), first_partition, out));
         }
         self.next_fragment = first_partition + partitions;
+        self.last_keyed = stage
+            .inputs
+            .iter()
+            .map(|input| input.first_sender..input.first_sender + input.senders)
+            .collect();
         KEYED_STAGES.fetch_add(1, Ordering::Relaxed);
         Ok(Box::new(Gathered {
             hub: Rc::clone(&self.hub),
@@ -1447,6 +1473,7 @@ fn open_in(
         next_fragment: 0,
         stages: counted.then(SpreadStages::default),
         last_leaves: None,
+        last_keyed: Vec::new(),
     };
     let batch_rows = spread.batch_rows;
     let built = if counted {
