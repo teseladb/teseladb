@@ -15,6 +15,7 @@ use teseladb_auth::audit_param::Transport;
 use teseladb_auth::scram::Credentials;
 use teseladb_bson::Value;
 use teseladb_rest::api::Executor;
+use teseladb_sqlwire::connection::check_parameters;
 use teseladb_sqlwire::engine::{
     Column as BiColumn, Description, Engine, Outcome, Rows, SessionInfo,
 };
@@ -150,7 +151,9 @@ impl Engine for BiEngine {
     ) -> Result<Description, SqlError> {
         self.give_settings(session);
         self.drop_pending();
+        // The count is the highest `$n` of the client's text: checked before anything of its size is made.
         let count = parameter_count(sql);
+        check_parameters(count)?;
         let param_types: Vec<u32> = (0..count)
             .map(|i| {
                 param_types.get(i).copied().filter(|t| *t != oid::UNSPECIFIED).unwrap_or(oid::TEXT)

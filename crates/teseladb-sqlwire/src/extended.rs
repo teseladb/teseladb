@@ -2,7 +2,9 @@
 //! portals of the connection. `Execute` with a limit of rows suspends its portal and the next `Execute` goes on.
 //! After an error the node drops every message until `Sync`, which answers `ReadyForQuery`.
 
-use crate::connection::{Connection, Portal, PortalState, Statement};
+use crate::connection::{
+    Connection, Portal, PortalState, Statement, check_columns, check_parameters,
+};
 use crate::engine::{Engine, Outcome};
 use crate::errors::{SqlError, sqlstate};
 use crate::messages::{Backend, Frontend, Target};
@@ -83,6 +85,10 @@ impl Connection {
             Kind::Run => {
                 let session = self.session.as_ref().expect("a ready connection has its session");
                 let description = engine.describe(session, &query, &param_types)?;
+                check_parameters(description.param_types.len())?;
+                if let Some(columns) = &description.columns {
+                    check_columns(columns)?;
+                }
                 (description.param_types, description.columns)
             }
             Kind::Refused(what) => return Err(crate::simple::refused(&what)),
@@ -228,6 +234,7 @@ impl Connection {
                     return Ok(());
                 }
                 Outcome::Rows { columns, rows } => {
+                    check_columns(&columns)?;
                     portal.columns = Some(columns);
                     portal.state = PortalState::Running(rows, 0);
                 }

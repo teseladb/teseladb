@@ -12,8 +12,8 @@ use crate::cancel::CancelKey;
 use crate::engine::{Engine, Outcome, Rows, SessionInfo};
 use crate::errors::{SqlError, sqlstate};
 use crate::messages::{
-    Backend, Frontend, Initial, MAX_MESSAGE, TxStatus, UNAUTHENTICATED_MAX_MESSAGE, WireError,
-    read_frontend, read_initial,
+    Backend, Frontend, Initial, MAX_COUNT, MAX_MESSAGE, TxStatus, UNAUTHENTICATED_MAX_MESSAGE,
+    WireError, read_frontend, read_initial,
 };
 use crate::startup::{ENCRYPTION_NO, StartupParams, TLS_YES};
 use crate::types::{ColumnType, Context};
@@ -362,6 +362,7 @@ impl Connection {
                 .enumerate()
                 .map(|(i, (value, column))| encode(value, &column.ty, format_of(formats, i), ctx))
                 .collect();
+            check_row(&encoded)?;
             crate::messages::write_data_row(self.out(), encoded.iter().map(|v| v.as_deref()));
             this_time += 1;
             *sent += 1;
@@ -378,6 +379,50 @@ impl Connection {
         let session = self.session.as_ref().expect("a ready connection has its session");
         engine.execute(session, sql, params)
     }
+}
+
+/// Refuses a statement with more parameters than `ParameterDescription` and `Bind` can count: the engine checks it
+/// before it makes anything of that size, since the count comes from the client's text (`$40000`).
+///
+/// # Errors
+///
+/// `54000` past [`MAX_COUNT`].
+pub fn check_parameters(count: usize) -> Result<(), SqlError> {
+    if count > MAX_COUNT {
+        return Err(SqlError::error(
+            sqlstate::PROGRAM_LIMIT_EXCEEDED,
+            format!("a statement has {MAX_COUNT} parameters at most, not {count}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses a result with more columns than `RowDescription` and `DataRow` can count.
+///
+/// # Errors
+///
+/// `54011` past [`MAX_COUNT`].
+pub fn check_columns(columns: &[crate::engine::Column]) -> Result<(), SqlError> {
+    if columns.len() > MAX_COUNT {
+        return Err(SqlError::error(
+            sqlstate::TOO_MANY_COLUMNS,
+            format!("a result has {MAX_COUNT} columns at most, not {}", columns.len()),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses a row whose values do not fit a message of [`MAX_MESSAGE`] bytes: its length would not fit the length
+/// of its message.
+fn check_row(values: &[Option<Vec<u8>>]) -> Result<(), SqlError> {
+    let bytes = values.iter().map(|v| 4 + v.as_ref().map_or(0, Vec::len)).sum::<usize>();
+    if bytes > MAX_MESSAGE {
+        return Err(SqlError::error(
+            sqlstate::PROGRAM_LIMIT_EXCEEDED,
+            format!("a row of {bytes} bytes is over the {MAX_MESSAGE} bytes of a message"),
+        ));
+    }
+    Ok(())
 }
 
 /// The format of column `i` by the rule of `Bind`: none is all text, one is for all, else one each.

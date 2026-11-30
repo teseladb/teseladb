@@ -302,6 +302,7 @@ impl Connection {
         match self.run(statement, &[], engine)? {
             Outcome::Command(tag) => self.send(&Backend::CommandComplete(tag)),
             Outcome::Rows { columns, mut rows } => {
+                crate::connection::check_columns(&columns)?;
                 self.send(&row_description(&columns, &[]));
                 let ctx = self.context(engine);
                 let mut sent = 0;
