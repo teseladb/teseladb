@@ -16,4 +16,5 @@ pub mod project;
 pub mod sort;
 pub mod source;
 pub mod spill;
+pub mod stage;
 pub mod topk;
