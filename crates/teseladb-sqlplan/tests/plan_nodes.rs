@@ -112,14 +112,15 @@ fn a_join_key_that_is_not_a_column_gets_a_projection() -> Result<()> {
     assert_eq!(plan.schema().fields().len(), 2, "the input as it was");
 
     let sum = col("t.a") + lit(1);
-    let (plan, on, projected) = wrap_projection_for_join_if_necessary(&[sum.clone()], input()?)?;
+    let (plan, on, projected) =
+        wrap_projection_for_join_if_necessary(std::slice::from_ref(&sum), input()?)?;
     assert!(projected);
     assert_eq!(plan.schema().fields().len(), 3, "the columns and the key");
     assert_eq!(on, [Column::from_name(sum.schema_name().to_string())]);
 
     let widened = cast(col("t.a"), DataType::Int64);
     let (plan, on, projected) =
-        wrap_projection_for_join_if_necessary(&[widened.clone()], input()?)?;
+        wrap_projection_for_join_if_necessary(std::slice::from_ref(&widened), input()?)?;
     assert!(projected);
     assert_eq!(plan.schema().fields().len(), 3);
     assert_eq!(on, [Column::from_name(widened.to_string())], "a cast is named by its text");

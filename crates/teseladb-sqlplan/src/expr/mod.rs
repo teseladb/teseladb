@@ -66,6 +66,7 @@ pub mod statistics {
 /// integration tests take it too.
 #[cfg(test)]
 #[path = "../../tests/support/function_stub.rs"]
+#[expect(missing_docs, reason = "test stubs, compiled only into the unit tests")]
 pub mod function_stub;
 mod predicate_bounds;
 /// The inputs for which a function gives a value.

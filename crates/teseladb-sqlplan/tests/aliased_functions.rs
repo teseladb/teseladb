@@ -321,15 +321,15 @@ fn an_evaluator_that_overrides_nothing_refuses_to_evaluate() {
     assert_eq!(bare.get_range(2, 5).expect("one row"), 2..3);
     assert!(bare.evaluate(&[], &(0..1)).is_err());
     assert!(bare.evaluate_all(&[], 3).is_err(), "it is not bounded");
-    assert!(bare.evaluate_all_with_rank(3, &[0..3]).is_err());
-    assert!(bare.evaluate_ranges(&[], &[0..1]).is_err());
+    assert!(bare.evaluate_all_with_rank(3, std::slice::from_ref(&(0..3))).is_err());
+    assert!(bare.evaluate_ranges(&[], std::slice::from_ref(&(0..1))).is_err());
 }
 
 #[test]
 fn an_evaluator_of_one_row_at_a_time_evaluates_whole_partitions_and_ranges() -> Result<()> {
     let mut evaluator = Starts;
     assert_eq!(starts(&evaluator.evaluate_all(&[], 3)?), [0, 1, 2]);
-    assert_eq!(starts(&evaluator.evaluate_ranges(&[], &[4..6])?), [4]);
+    assert_eq!(starts(&evaluator.evaluate_ranges(&[], std::slice::from_ref(&(4..6)))?), [4]);
     assert_eq!(starts(&evaluator.evaluate_ranges(&[], &[0..1, 4..6, 7..9])?), [0, 4, 7]);
     Ok(())
 }

@@ -3277,7 +3277,7 @@ pub fn physical_name(expr: &Expr) -> Result<String> {
 #[cfg(test)]
 mod test {
     use crate::expr::expr_fn::col;
-    use crate::expr::test::function_stub::max_udaf;
+    use crate::expr::function_stub::max_udaf;
     use crate::expr::{
         ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Volatility, case, lit,
         placeholder, qualified_wildcard, wildcard, wildcard_with_options,
