@@ -1105,7 +1105,13 @@ impl RowConverter {
             })
             .collect();
 
-        // SAFETY: the rows were checked above to come from this [`RowConverter`], so they are valid for it.
+        // SAFETY: the check above says only that the rows are of this converter's fields, not that their bytes
+        // are well formed: a row from `RowParser::parse` may hold any bytes. That is enough because the decoders
+        // read the bytes of a row with checked indexing (a malformed row panics; `check_row` refuses it first
+        // where rows come from outside the process) and build their arrays from what they decoded, valid by
+        // construction, except for UTF-8. A row that the converter did not write itself comes through a parser or
+        // `from_binary`, whose rows ask for `validate_utf8`, so text is checked unless the caller of
+        // `parser_skip_utf8_validation` vouched for it.
         let result = unsafe { self.convert_raw(&mut rows, validate_utf8) }?;
 
         if cfg!(debug_assertions) {
