@@ -375,6 +375,44 @@ impl ServerBackend {
         unresolved_in(&self.h.sessions, ranges)
     }
 
+    /// The marks a SQL statement over `ranges` (each range with the core of this node that leads it) may read at so
+    /// that the views of this node serve every piece (025 FR-023): `(floor, ceiling)`, the highest of the marks below
+    /// which a view may lack an answered write and the lowest closed mark. `None` when a range has no view here that
+    /// can serve a statement now, when a transaction of this session wrote above what a view applied, or when a
+    /// transaction of this node answered its commit and its intents in one of the ranges are not resolved yet (the
+    /// range of its record answered it, not these).
+    pub(crate) fn statement_view_marks(
+        &mut self,
+        ranges: &[(GroupId, usize)],
+    ) -> Option<(Hlc, Hlc)> {
+        use teseladb_wire::commands::txn::{none_unresolved, unresolved_in};
+        if ranges.is_empty()
+            || (!none_unresolved(&self.h.sessions)
+                && unresolved_in(&self.h.sessions, ranges.iter().map(|(g, _)| *g)))
+        {
+            return None;
+        }
+        let origin = self.h.origin;
+        let now = || {
+            let since = Instant::now().saturating_duration_since(origin);
+            Nanos(u64::try_from(since.as_nanos()).unwrap_or(u64::MAX))
+        };
+        let mut marks: Option<(Hlc, Hlc)> = None;
+        for &(g, core) in ranges {
+            let view = unviewed(self.h.views.get(core).and_then(|v| v.get(g)))?;
+            if !self.across.holds(g, view.applied_mark()) {
+                Decline::Across.count();
+                return None;
+            }
+            let (floor, closed) = view.statement_marks(now)?;
+            marks = Some(match marks {
+                None => (floor, closed),
+                Some((f, c)) => (f.max(floor), c.min(closed)),
+            });
+        }
+        marks
+    }
+
     fn view_for_scan(&mut self, core: usize, g: GroupId) -> Option<(Arc<RangeView>, Begun)> {
         let views = &self.h.views;
         let look = || unviewed(views.get(core).and_then(|v| v.get(g)));

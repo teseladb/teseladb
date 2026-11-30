@@ -25,6 +25,7 @@ use teseladb_io::peer::{SqlBatchBody, SqlDestination, SqlEndReason, SqlFragment,
 use teseladb_keys::Hlc;
 use teseladb_meta::catalog::Namespace;
 use teseladb_raftlog::Disk;
+use teseladb_range::read::ReadConcern;
 use teseladb_sql::catalog::TableName;
 use teseladb_sqlexec::budget::Budget;
 use teseladb_sqlexec::driver::{Advance, Node, Stepper};
@@ -37,15 +38,15 @@ use teseladb_sqlexec::operator::{Batch, Inputs, IoRequest, Operator, StatementEn
 use teseladb_sqlexec::physical_planner::{OperatorSpec, PhysicalPlan, ScanFactory, ScanSpec};
 use teseladb_sqlexec::stage::RangeInfo;
 use teseladb_sqlplan::common::{Result, SqlError, TableReference};
-use teseladb_types::{Bytes, NodeId};
+use teseladb_types::{Bytes, GroupId, NodeId};
 use teseladb_wire::commands::Backend;
 use teseladb_wire::commands::sql::SqlJob;
 
 use crate::backend::ServerBackend;
 use crate::spill::{ShardSpillDisk, SpillDisk, TempStore};
 use crate::sql::driver::{Control, StepOptions};
-use crate::sql::metrics;
 use crate::sql::spill::{self as sql_spill, SqlSpill};
+use crate::sql::{mark, metrics};
 use crate::sql_exchange::{self, Endpoint, Inbox, batch_from_wire, credit_to_wire};
 use crate::sql_fragments::{Coordination, Verdict};
 
@@ -163,20 +164,48 @@ pub fn placement(backend: &mut ServerBackend, job: &SqlJob) -> Placement {
         let collection = table.name.namespace();
         tables.insert(table.name.clone(), TablePlace { collection, schema_version, ranges });
     }
+    let mark = statement_mark(backend, job.concern, &tables);
     Placement {
         me,
         tables,
         database: job.database.clone(),
         user: job.user.as_ref().map(|user| (user.user.clone(), user.db.clone())),
-        mark: statement_mark(backend),
+        mark,
     }
 }
 
 /// The one mark every fragment of a statement reads its range at (FR-023, T075): the command's when its read concern
-/// gives one (`afterClusterTime`, `atClusterTime`, `snapshot`), else the node's clock now, which has seen the cluster
-/// time the client sent and every commit of this node, as an aggregation over several ranges would read.
-fn statement_mark(backend: &ServerBackend) -> Hlc {
-    backend.read_mark().map_or_else(|| backend.cluster_mark(), |mark| mark.at)
+/// gives one (`afterClusterTime`, `atClusterTime`, `snapshot`). Else, under `local`, `majority` or `available`, when
+/// this node leads every range the statement reads and their views can serve it, the lowest closed mark of those
+/// views ([`mark::closed_statement_mark`]): every write answered in them and every commit of this session is at or
+/// below it, and the fragments read their pieces from the views on their own threads. Else the node's clock now,
+/// which has seen the cluster time the client sent and every commit of this node, as an aggregation over several
+/// ranges would read.
+fn statement_mark(
+    backend: &mut ServerBackend,
+    concern: ReadConcern,
+    tables: &BTreeMap<TableName, TablePlace>,
+) -> Hlc {
+    if let Some(mark) = backend.read_mark() {
+        return mark.at;
+    }
+    let now = backend.cluster_mark();
+    if !matches!(concern, ReadConcern::Local | ReadConcern::Majority | ReadConcern::Available) {
+        return now;
+    }
+    let me = backend.node_id();
+    let ranges: Option<Vec<(GroupId, usize)>> = tables
+        .values()
+        .flat_map(|table| &table.ranges)
+        .map(|range| (range.node == me).then_some((GroupId(range.id), usize::from(range.core))))
+        .collect();
+    let views = ranges.and_then(|ranges| backend.statement_view_marks(&ranges));
+    let committed = backend.last_commit().unwrap_or(Hlc { physical: 0, logical: 0 });
+    let chosen = mark::closed_statement_mark(now, committed, views);
+    if chosen != now {
+        mark::count_closed_mark();
+    }
+    chosen
 }
 
 /// What the coordinator of a statement keeps of its fragments.

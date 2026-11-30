@@ -1264,10 +1264,11 @@ fn a_view_from_before_an_answered_write_was_applied_does_not_serve_a_scan_that_b
 }
 
 #[test]
-fn a_view_serves_a_read_at_a_fixed_mark_at_or_below_what_it_applied_and_no_later_one() {
+fn a_view_serves_a_read_at_a_fixed_mark_at_or_below_its_closed_mark_and_no_later_one() {
     // 025 FR-023: a SQL statement reads every range at its one mark. A view holds every write at
     // or below the mark of the last entry it applied, so it serves a read at such a mark (with
-    // the versions of then, not the newest); a mark above it may have writes in flight: the core.
+    // the versions of then, not the newest), and up to the closed mark it was published with; a
+    // mark above that may have writes in flight: the core.
     let mut n = Node::new();
     let (a, b) = (b"\x01a".to_vec(), b"\x01b".to_vec());
     n.mutate(&a, Box::new(SetKey(a.clone(), Some(1))), MAJORITY);
@@ -1303,11 +1304,28 @@ fn a_view_serves_a_read_at_a_fixed_mark_at_or_below_what_it_applied_and_no_later
     assert_eq!(then.rows, vec![(a.clone(), (1, vec![1]))]);
     let latest = at(view, last).expect("served at the last mark");
     assert_eq!(latest.rows, vec![(a.clone(), (1, vec![2])), (b.clone(), (1, vec![3]))]);
+    // The range is idle: its view closed at the clock, above what it applied, and serves a mark up to it with the
+    // rows of the last write.
+    let closed = view.closed_mark();
+    assert!(closed > last, "an idle range closes above what it applied: {closed:?}, {last:?}");
+    assert_eq!(
+        view.statement_marks(|| now),
+        Some((last, closed)),
+        "the marks a statement may take"
+    );
+    let mut between = last;
+    between.logical += 1;
+    for mark in [between, closed] {
+        let served = at(view, mark).expect("served up to the closed mark");
+        assert_eq!(served.ts, mark);
+        assert_eq!(served.rows, latest.rows);
+    }
     let early = || teseladb_range::view::decline_counts()[Decline::Early as usize];
     let before = early();
-    let mut past = last;
+    let mut past = closed;
     past.logical += 1;
-    assert!(at(view, past).is_none(), "a mark above what the view applied");
+    assert!(at(view, past).is_none(), "a mark above the view's closed mark");
+    assert!(old.closed_mark() < last, "the view of before closed below the writes after it");
     assert!(at(old, last).is_none(), "a view of before the writes");
     assert!(early() >= before + 2);
     // The view of before still serves its own mark.

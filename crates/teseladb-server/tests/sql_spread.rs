@@ -55,6 +55,10 @@ fn main() {
                 "a_read_at_a_mark_the_views_applied_is_served_by_them_with_the_rows_of_that_mark",
                 a_read_at_a_mark_the_views_applied_is_served_by_them_with_the_rows_of_that_mark,
             ),
+            (
+                "a_statement_over_idle_ranges_reads_at_their_closed_mark_and_the_views_serve_it",
+                a_statement_over_idle_ranges_reads_at_their_closed_mark_and_the_views_serve_it,
+            ),
         ],
         &[("node", |a| config(a.join.clone()))],
     );
@@ -340,6 +344,43 @@ fn a_read_at_a_mark_the_views_applied_is_served_by_them_with_the_rows_of_that_ma
             break;
         }
         assert!(Instant::now() < end, "no view served a read at the statement's mark");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    node.stop();
+}
+
+/// FR-023, closed marks of the views (lane B10's finding): a statement without a mark of its own over ranges this
+/// node leads, once they are idle, reads at the lowest closed mark of their views, which serve its pieces; it sees
+/// the last write its client had the answer of.
+#[cfg(target_os = "linux")]
+fn a_statement_over_idle_ranges_reads_at_their_closed_mark_and_the_views_serve_it() {
+    let node =
+        Node::start(NodeConfig { cores: Some(4), ..config(Vec::new()) }, DiskPlace::Memory, None)
+            .expect("a node");
+    assert!(node.wait_ready(READY));
+    load(&node);
+    let mut c = Client::new(&node);
+    let insert = Document::new().with("insert", "events").with("documents", docs(ROWS..ROWS + 1));
+    assert!(ok(&c.run(DB, insert)));
+    let sql =
+        Document::new().with("sql", "SELECT count(*) AS n FROM events").with("batchSize", 100_000);
+    let want = vec![Value::Document(Document::new().with("n", Value::Int64(i64::from(ROWS) + 1)))];
+    let end = Instant::now() + READY;
+    loop {
+        let (marks, reads) = (
+            teseladb_server::sql::mark::closed_marks_taken(),
+            teseladb_server::backend::view_reads_at_mark(),
+        );
+        let r = c.run(DB, sql.clone());
+        assert!(ok(&r), "{r:?}");
+        assert_eq!(batch(&r, "firstBatch"), want, "the last answered write is seen");
+        // The views close above what they applied once the ranges are idle: until then the clock and the cores.
+        if teseladb_server::sql::mark::closed_marks_taken() > marks
+            && teseladb_server::backend::view_reads_at_mark() > reads
+        {
+            break;
+        }
+        assert!(Instant::now() < end, "no statement read at the closed mark through the views");
         std::thread::sleep(Duration::from_millis(50));
     }
     node.stop();

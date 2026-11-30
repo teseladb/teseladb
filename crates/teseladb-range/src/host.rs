@@ -1690,6 +1690,9 @@ impl RangeHost {
         let shared = self.lsm.borrow().shared();
         let until = now + VIEW_SPAN;
         let mut views = BTreeMap::new();
+        // One mark of the clock for every view that closes at it (025 FR-023), taken only when one does: every write
+        // after it takes a mark above it.
+        let mut clock_mark: Option<Option<Hlc>> = None;
         for (g, r) in &self.ranges {
             let Some(l) = r.leader.as_ref() else { continue };
             // A range that splits keeps its view (FR-028, `spec/tla/SplitView.tla`): until its
@@ -1706,6 +1709,21 @@ impl RangeHost {
                 continue;
             }
             let handed = self.gc_handed.iter().flatten().find(|(r, _)| r == g).map(|(_, t)| *t);
+            let applied = core.state_machine(*g).map_or(ZERO, RangeState::applied_mark);
+            let applied_index = core.state_machine(*g).map_or(0, StateMachine::applied_index);
+            let last_index = core.status(*g).map_or(u64::MAX, |s| s.last_index);
+            // An idle range (every entry of its log applied) closes at the clock now; one with writes in flight at
+            // what it applied or at the leader's last closed mark it applied.
+            let now_mark = match last_index <= applied_index {
+                true => *clock_mark.get_or_insert_with(|| core.read_mark(now)),
+                false => None,
+            };
+            let closed = crate::closed_ts::view_closed(
+                applied,
+                (last_index, applied_index),
+                l.last_closed,
+                now_mark,
+            );
             let parts = crate::view::ViewParts {
                 g: *g,
                 term: l.term,
@@ -1720,8 +1738,9 @@ impl RangeHost {
                 counts: core.state_machine(*g).and_then(RangeState::shared_counts),
                 archive: core.state_machine(*g).and_then(RangeState::shared_archive),
                 // After the LSM's version above: that version holds every entry up to them.
-                applied: core.state_machine(*g).map_or(ZERO, RangeState::applied_mark),
-                applied_index: core.state_machine(*g).map_or(0, StateMachine::applied_index),
+                applied,
+                applied_index,
+                closed,
                 answered: Arc::clone(&l.answered),
                 resolved: core.state_machine(*g).map(RangeState::resolved).unwrap_or_default(),
                 multikey: core.state_machine(*g).map(RangeState::multikey).unwrap_or_default(),

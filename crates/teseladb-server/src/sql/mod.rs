@@ -4,6 +4,7 @@
 pub mod admission;
 pub mod driver;
 pub mod group;
+pub mod mark;
 pub mod memory;
 pub mod metrics;
 pub mod pieces;
