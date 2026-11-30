@@ -411,6 +411,8 @@ pub struct FragmentRun {
     /// What its operators did over the pieces read to their end, here or away, and the peak of its memory: the
     /// counters of its `SqlEnd` (FR-039).
     counters: RemoteCounters,
+    /// Whether its sender is waiting for credit now: a wait counts once, when it starts (FR-086).
+    credit_waiting: bool,
 }
 
 impl Drop for FragmentRun {
@@ -496,6 +498,7 @@ impl FragmentRun {
             away: BTreeMap::new(),
             away_error: None,
             counters: RemoteCounters::default(),
+            credit_waiting: false,
         })
     }
 
@@ -503,6 +506,28 @@ impl FragmentRun {
     /// ends well.
     pub fn counters(&self) -> &RemoteCounters {
         &self.counters
+    }
+
+    /// Notes whether its sender waits for credit now, counting each wait once, when it starts
+    /// (`teseladb_sql_exchange_credit_waits_total`).
+    fn note_credit(&mut self, waiting: bool) {
+        if waiting && !self.credit_waiting {
+            crate::sql::metrics::credit_wait();
+        }
+        self.credit_waiting = waiting;
+    }
+
+    /// Ends it with `outcome`, counting the end once by its result (`teseladb_sql_fragments_total{result}`).
+    fn record_end(&mut self, outcome: Outcome) {
+        use crate::sql::metrics::{FragmentResult, fragment_ended};
+        if self.ended.is_none() {
+            fragment_ended(match outcome {
+                Outcome::Done => FragmentResult::Ok,
+                Outcome::Cancelled => FragmentResult::Cancelled,
+                Outcome::Failed(_) => FragmentResult::Error,
+            });
+        }
+        self.ended = Some(outcome);
     }
 
     /// The same fragment, its operators spilling to `store` (the node's temporary store on the shard it runs on).
@@ -618,7 +643,7 @@ impl FragmentRun {
             SqlFrame::Filter { column, filter, .. } => {
                 self.filters.push(DynamicFilter::decode(column, filter)?);
             }
-            SqlFrame::End { .. } => self.ended = Some(Outcome::Cancelled),
+            SqlFrame::End { .. } => self.record_end(Outcome::Cancelled),
             _ => {}
         }
         Ok(())
@@ -635,7 +660,7 @@ impl FragmentRun {
         self.current = None;
         self.store.clear();
         self.away.clear();
-        self.ended = Some(outcome.clone());
+        self.record_end(outcome.clone());
         Progress::Ended(outcome)
     }
 
@@ -669,7 +694,9 @@ impl FragmentRun {
         }
         self.flush(out);
         if self.finished {
-            if self.sender.waiting_frames() > 0 {
+            let waiting = self.sender.waiting_frames() > 0;
+            self.note_credit(waiting);
+            if waiting {
                 return Progress::Waiting;
             }
             // Counters only under `EXPLAIN ANALYZE`: any other statement's end carries none.
@@ -715,7 +742,9 @@ impl FragmentRun {
                 self.finished = true;
                 return Ok(Progress::Working);
             }
-            if !self.sender.wants_chunks() || self.away.len() >= MOST_PIECES_AWAY {
+            let no_credit = !self.sender.wants_chunks();
+            self.note_credit(no_credit);
+            if no_credit || self.away.len() >= MOST_PIECES_AWAY {
                 return Ok(Progress::Waiting);
             }
             let number = self.next_piece as u32;
@@ -1040,6 +1069,7 @@ impl Coordination {
         leaf.node = node;
         self.reached.insert(node);
         self.retries += 1;
+        crate::sql::metrics::fragment_retried();
         // The old attempt ends, and so do its chunks not whole at the receivers, which grant the next attempt.
         let mut nodes: BTreeSet<NodeId> =
             leaf.frame.outputs.iter().map(|destination| destination.node).collect();

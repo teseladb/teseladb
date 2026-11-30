@@ -102,6 +102,80 @@ static SPILL_FILES: AtomicU64 = AtomicU64::new(0);
 static SHARD_MEMORY: [AtomicU64; SHARD_HISTOGRAMS] =
     [const { AtomicU64::new(0) }; SHARD_HISTOGRAMS];
 
+/// `teseladb_sql_exchange_credit_waits_total`: times a sender of the exchange stopped for want of credit.
+static CREDIT_WAITS: AtomicU64 = AtomicU64::new(0);
+/// `teseladb_sql_fragment_retries_total`: leaf fragments a coordinator sent again to another node.
+static FRAGMENT_RETRIES: AtomicU64 = AtomicU64::new(0);
+/// `teseladb_sql_fragments_total{result}`: leaf fragments that ended on this node, by [`FragmentResult`].
+static FRAGMENTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// How a leaf fragment ended (`teseladb_sql_fragments_total{result}`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FragmentResult {
+    /// Every piece went to its partitions.
+    Ok,
+    /// Its statement ended it, or its coordinator's node died.
+    Cancelled,
+    /// It failed.
+    Error,
+}
+
+impl FragmentResult {
+    const ALL: [FragmentResult; 3] =
+        [FragmentResult::Ok, FragmentResult::Cancelled, FragmentResult::Error];
+
+    /// Its value of the label `result`.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            FragmentResult::Ok => "ok",
+            FragmentResult::Cancelled => "cancelled",
+            FragmentResult::Error => "error",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            FragmentResult::Ok => 0,
+            FragmentResult::Cancelled => 1,
+            FragmentResult::Error => 2,
+        }
+    }
+}
+
+/// Counts a sender of the exchange that stopped for want of credit: once each time it starts to wait.
+pub fn credit_wait() {
+    CREDIT_WAITS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The times the senders of this node waited for credit.
+#[must_use]
+pub fn credit_waits() -> u64 {
+    CREDIT_WAITS.load(Ordering::Relaxed)
+}
+
+/// Counts a leaf fragment that ended on this node with `result`.
+pub fn fragment_ended(result: FragmentResult) {
+    FRAGMENTS[result.index()].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The leaf fragments that ended on this node with `result`.
+#[must_use]
+pub fn fragments_ended(result: FragmentResult) -> u64 {
+    FRAGMENTS[result.index()].load(Ordering::Relaxed)
+}
+
+/// Counts a leaf fragment its coordinator sent again.
+pub fn fragment_retried() {
+    FRAGMENT_RETRIES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The leaf fragments the coordinators of this node sent again.
+#[must_use]
+pub fn fragment_retries() -> u64 {
+    FRAGMENT_RETRIES.load(Ordering::Relaxed)
+}
+
 /// The port a statement came by (`teseladb_sql_statements_total{port}`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Port {
@@ -297,6 +371,11 @@ pub fn render(out: &mut String) {
             "Statements of the SQL waiting in the node's queue.",
             queued(),
         ),
+        (
+            "teseladb_sql_cursors_open",
+            "Cursors of the SQL open, each statement waiting stopped in a thread of the engine.",
+            super::cursor::open_statements(),
+        ),
     ] {
         let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}");
     }
@@ -338,14 +417,31 @@ pub fn render(out: &mut String) {
         }
     }
     let name = "teseladb_sql_exchange_bytes_total";
-    let _ = writeln!(out, "# HELP {name} Bytes of rows the exchange sent and received.");
+    let _ = writeln!(
+        out,
+        "# HELP {name} Bytes of rows the exchange moved between the cores of the node and between nodes."
+    );
     let _ = writeln!(out, "# TYPE {name} counter");
     let exchange = crate::sql_exchange::counters();
+    let _ = writeln!(out, "{name}{{scope=\"core\"}} {}", exchange.bytes_cores);
     let _ = writeln!(
         out,
         "{name}{{scope=\"node\"}} {}",
         exchange.bytes_in.saturating_add(exchange.bytes_out)
     );
+    let name = "teseladb_sql_exchange_credit_waits_total";
+    let _ = writeln!(out, "# HELP {name} Times a sender of the exchange waited for credit.");
+    let _ = writeln!(out, "# TYPE {name} counter\n{name} {}", credit_waits());
+    let name = "teseladb_sql_fragments_total";
+    let _ = writeln!(out, "# HELP {name} Leaf fragments that ended on the node, by result.");
+    let _ = writeln!(out, "# TYPE {name} counter");
+    for result in FragmentResult::ALL {
+        let n = fragments_ended(result);
+        let _ = writeln!(out, "{name}{{result=\"{}\"}} {n}", result.label());
+    }
+    let name = "teseladb_sql_fragment_retries_total";
+    let _ = writeln!(out, "# HELP {name} Leaf fragments the node's coordinators sent again.");
+    let _ = writeln!(out, "# TYPE {name} counter\n{name} {}", fragment_retries());
     let name = "teseladb_sql_blocks_total";
     let _ = writeln!(
         out,
@@ -474,6 +570,22 @@ mod tests {
     }
 
     #[test]
+    fn each_count_of_the_exchange_and_the_fragments_moves_its_own_series() {
+        let (waits, retries) = (credit_waits(), fragment_retries());
+        let (ok, error) =
+            (fragments_ended(FragmentResult::Ok), fragments_ended(FragmentResult::Error));
+        credit_wait();
+        fragment_retried();
+        fragment_ended(FragmentResult::Ok);
+        fragment_ended(FragmentResult::Error);
+        fragment_ended(FragmentResult::Error);
+        // Other tests of this process count too: each series grew at least by what this one counted.
+        assert!(credit_waits() > waits && fragment_retries() > retries);
+        assert!(fragments_ended(FragmentResult::Ok) > ok);
+        assert!(fragments_ended(FragmentResult::Error) >= error + 2);
+    }
+
+    #[test]
     fn the_metrics_name_every_counter_of_the_contract_and_no_statement_text() {
         finished(Port::Wire, true);
         finished(Port::Wire, false);
@@ -488,6 +600,7 @@ mod tests {
             "# TYPE teseladb_sql_statements_total counter",
             "# TYPE teseladb_sql_statements_running gauge",
             "# TYPE teseladb_sql_statements_queued gauge",
+            "# TYPE teseladb_sql_cursors_open gauge",
             "# TYPE teseladb_sql_queue_wait_micros histogram",
             "# TYPE teseladb_sql_step_micros histogram",
             "# TYPE teseladb_sql_steps_over_budget_total counter",
@@ -495,6 +608,9 @@ mod tests {
             "# TYPE teseladb_sql_spill_files gauge",
             "# TYPE teseladb_sql_memory_bytes gauge",
             "# TYPE teseladb_sql_exchange_bytes_total counter",
+            "# TYPE teseladb_sql_exchange_credit_waits_total counter",
+            "# TYPE teseladb_sql_fragments_total counter",
+            "# TYPE teseladb_sql_fragment_retries_total counter",
             "# TYPE teseladb_sql_blocks_total counter",
             "# TYPE teseladb_sql_schema_mismatches_total counter",
         ] {
@@ -507,6 +623,14 @@ mod tests {
         assert!(out.contains("operator=\"Sort\""), "{out}");
         assert!(out.contains("teseladb_sql_spill_bytes_total{operator=\"HashJoin\"} "), "{out}");
         assert!(out.contains("teseladb_sql_memory_bytes{shard=\"3\"} 1000"), "{out}");
+        for scope in ["core", "node"] {
+            let line = format!("teseladb_sql_exchange_bytes_total{{scope=\"{scope}\"}} ");
+            assert!(out.contains(&line), "{line} in {out}");
+        }
+        for result in ["ok", "cancelled", "error"] {
+            let line = format!("teseladb_sql_fragments_total{{result=\"{result}\"}} ");
+            assert!(out.contains(&line), "{line} in {out}");
+        }
         spill_files_closed(1);
         let status = status();
         assert!(status.get("statements").is_some() && status.get("steps").is_some(), "{status:?}");
