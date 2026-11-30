@@ -58,6 +58,13 @@ impl Writer {
         self.uint(field, v.cast_unsigned())
     }
 
+    /// A signed integer field written even when zero: an `optional` one that is set.
+    pub fn present_int(&mut self, field: u32, v: i64) -> &mut Self {
+        self.tag(field, VARINT);
+        varint(&mut self.out, v.cast_unsigned());
+        self
+    }
+
     /// A boolean field.
     pub fn bool(&mut self, field: u32, v: bool) -> &mut Self {
         self.uint(field, u64::from(v))

@@ -445,7 +445,12 @@ impl FlightService {
             | Command::GetDbSchemas { .. }
             | Command::GetTables { .. }
             | Command::GetTableTypes
-            | Command::GetSqlInfo { .. } => {
+            | Command::GetSqlInfo { .. }
+            | Command::GetPrimaryKeys(_)
+            | Command::GetExportedKeys(_)
+            | Command::GetImportedKeys(_)
+            | Command::GetCrossReference { .. }
+            | Command::GetXdbcTypeInfo { .. } => {
                 // The schema is fixed: nothing is listed until the ticket's `DoGet`.
                 check_patterns(&command)?;
                 let schema = catalog::schema(&command).ok_or_else(|| {

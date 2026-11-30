@@ -232,8 +232,69 @@ fn a_command_of_another_type_or_unknown_is_told_apart() {
     w.str(1, "type.googleapis.com/other.Message");
     assert!(Command::from_any(&w.out).is_err());
     let mut w = teseladb_sqlwire::flight::proto::Writer::default();
-    w.str(1, "type.googleapis.com/arrow.flight.protocol.sql.CommandGetXdbcTypeInfo");
-    assert_eq!(Command::from_any(&w.out), Ok(Command::Other("CommandGetXdbcTypeInfo".into())));
+    w.str(1, "type.googleapis.com/arrow.flight.protocol.sql.CommandStatementSubstraitPlan");
+    assert_eq!(
+        Command::from_any(&w.out),
+        Ok(Command::Other("CommandStatementSubstraitPlan".into()))
+    );
+}
+
+#[test]
+fn the_commands_of_keys_and_types_are_read_as_they_are_written() {
+    use teseladb_sqlwire::flight::messages::TableRef;
+    let orders = TableRef {
+        catalog: Some("teseladb".into()),
+        db_schema: Some(String::new()),
+        table: "orders".into(),
+    };
+    let leads = TableRef { catalog: None, db_schema: None, table: "leads".into() };
+    for command in [
+        Command::GetPrimaryKeys(orders.clone()),
+        Command::GetExportedKeys(leads.clone()),
+        Command::GetImportedKeys(orders.clone()),
+        Command::GetCrossReference { pk: orders, fk: leads },
+        Command::GetXdbcTypeInfo { data_type: None },
+        Command::GetXdbcTypeInfo { data_type: Some(0) },
+        Command::GetXdbcTypeInfo { data_type: Some(-5) },
+    ] {
+        assert_eq!(Command::from_any(&command.to_any()), Ok(command.clone()), "{command:?}");
+    }
+}
+
+/// Every collection is keyed by `_id` (`_id_`), named exactly, not by pattern; a view has no key and the node
+/// declares no foreign key, so the commands of foreign keys answer no row with Flight SQL's schema.
+#[test]
+fn a_collection_is_keyed_by_its_id_and_no_foreign_key_is_declared() {
+    use teseladb_sqlwire::flight::messages::TableRef;
+    let (mut service, mut engine) = (FlightService::default(), Engine::default());
+    let keys = |table: &str, db_schema: Option<&str>| {
+        Command::GetPrimaryKeys(TableRef {
+            catalog: None,
+            db_schema: db_schema.map(str::to_owned),
+            table: table.into(),
+        })
+    };
+    let info = info_of(&mut service, &mut engine, &keys("orders", Some("shop"))).expect("keys");
+    assert_eq!(schema_of_message(&info.schema).expect("schema").fields.len(), 6);
+    let (_, got) = fetch(&mut service, &mut engine, &info);
+    assert_eq!(got[0].num_rows(), 1);
+    let column = got[0].column(3).as_any().downcast_ref::<StringArray>().expect("text");
+    assert_eq!(column.value(0), "_id");
+    for (table, schema) in [("order_view", None), ("ord%", None), ("orders", Some("sales"))] {
+        let info = info_of(&mut service, &mut engine, &keys(table, schema)).expect("keys");
+        assert_eq!(fetch(&mut service, &mut engine, &info).1[0].num_rows(), 0, "{table}");
+    }
+    let leads = TableRef { catalog: None, db_schema: None, table: "leads".into() };
+    for command in [
+        Command::GetExportedKeys(leads.clone()),
+        Command::GetImportedKeys(leads.clone()),
+        Command::GetCrossReference { pk: leads.clone(), fk: leads },
+    ] {
+        let info = info_of(&mut service, &mut engine, &command).expect("keys");
+        let (schema, got) = fetch(&mut service, &mut engine, &info);
+        assert_eq!(schema.fields.len(), 13);
+        assert_eq!(got.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+    }
 }
 
 #[test]

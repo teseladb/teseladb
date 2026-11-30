@@ -399,6 +399,17 @@ impl Handshake {
     }
 }
 
+/// A table a command of keys names: its catalog and schema when given, and its name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TableRef {
+    /// The catalog; `None` does not narrow.
+    pub catalog: Option<String>,
+    /// The schema; `None` does not narrow.
+    pub db_schema: Option<String>,
+    /// The table.
+    pub table: String,
+}
+
 /// A command of Flight SQL, or an action's body.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -441,6 +452,24 @@ pub enum Command {
     },
     /// The kinds of tables.
     GetTableTypes,
+    /// The primary key of a table.
+    GetPrimaryKeys(TableRef),
+    /// The foreign keys that reference a table's primary key.
+    GetExportedKeys(TableRef),
+    /// The foreign keys of a table.
+    GetImportedKeys(TableRef),
+    /// The foreign keys of one table that reference another's primary key.
+    GetCrossReference {
+        /// The table of the primary key.
+        pk: TableRef,
+        /// The table of the foreign key.
+        fk: TableRef,
+    },
+    /// The data types the service takes, all or one of `data_type` (an `XdbcDataType`).
+    GetXdbcTypeInfo {
+        /// The data type asked for.
+        data_type: Option<i32>,
+    },
     /// What the service says of itself.
     GetSqlInfo {
         /// The identifiers asked; none is all.
@@ -490,6 +519,11 @@ impl Command {
             Command::GetTables { .. } => "CommandGetTables",
             Command::GetTableTypes => "CommandGetTableTypes",
             Command::GetSqlInfo { .. } => "CommandGetSqlInfo",
+            Command::GetPrimaryKeys(_) => "CommandGetPrimaryKeys",
+            Command::GetExportedKeys(_) => "CommandGetExportedKeys",
+            Command::GetImportedKeys(_) => "CommandGetImportedKeys",
+            Command::GetCrossReference { .. } => "CommandGetCrossReference",
+            Command::GetXdbcTypeInfo { .. } => "CommandGetXdbcTypeInfo",
             Command::StatementUpdate { .. } => "CommandStatementUpdate",
             Command::PreparedStatementUpdate { .. } => "CommandPreparedStatementUpdate",
             Command::CreatePreparedStatementRequest { .. } => {
@@ -545,6 +579,27 @@ impl Command {
                 // Packed, as proto3 writes a repeated number: a zero element must be written too.
                 w.packed_uints(1, info.iter().map(|i| u64::from(*i)));
             }
+            Command::GetPrimaryKeys(t)
+            | Command::GetExportedKeys(t)
+            | Command::GetImportedKeys(t) => {
+                opt(&mut w, 1, &t.catalog);
+                opt(&mut w, 2, &t.db_schema);
+                w.str(3, &t.table);
+            }
+            Command::GetCrossReference { pk, fk } => {
+                opt(&mut w, 1, &pk.catalog);
+                opt(&mut w, 2, &pk.db_schema);
+                w.str(3, &pk.table);
+                opt(&mut w, 4, &fk.catalog);
+                opt(&mut w, 5, &fk.db_schema);
+                w.str(6, &fk.table);
+            }
+            Command::GetXdbcTypeInfo { data_type } => {
+                if let Some(t) = data_type {
+                    // `optional int32`: written when set, even zero.
+                    w.present_int(1, i64::from(*t));
+                }
+            }
             Command::CreatePreparedStatementResult { handle, dataset_schema, parameter_schema } => {
                 w.bytes(1, handle).bytes(2, dataset_schema).bytes(3, parameter_schema);
             }
@@ -579,7 +634,8 @@ impl Command {
     fn decode(name: &str, bytes: &[u8]) -> Result<Command, DecodeError> {
         let mut text = String::new();
         let mut handle = Vec::new();
-        let mut opts: [Option<String>; 3] = [None, None, None];
+        let mut opts: [Option<String>; 6] = Default::default();
+        let mut data_type = None;
         let mut table_types = Vec::new();
         let mut include_schema = false;
         let mut info = Vec::new();
@@ -592,8 +648,20 @@ impl Command {
                     | "ActionCreatePreparedStatementRequest",
                     1,
                 ) => text = v.str()?.to_owned(),
-                ("CommandGetDbSchemas" | "CommandGetTables", 1..=3) => {
+                (
+                    "CommandGetDbSchemas"
+                    | "CommandGetTables"
+                    | "CommandGetPrimaryKeys"
+                    | "CommandGetExportedKeys"
+                    | "CommandGetImportedKeys",
+                    1..=3,
+                )
+                | ("CommandGetCrossReference", 1..=6) => {
                     opts[f as usize - 1] = Some(v.str()?.to_owned());
+                }
+                ("CommandGetXdbcTypeInfo", 1) => {
+                    data_type =
+                        Some(i32::try_from(v.int()?).map_err(|_| DecodeError("a data type"))?);
                 }
                 ("CommandGetTables", 4) => table_types.push(v.str()?.to_owned()),
                 ("CommandGetTables", 5) => include_schema = v.uint()? != 0,
@@ -614,8 +682,20 @@ impl Command {
             }
             Ok(())
         })?;
-        let [a, b, c] = opts;
+        let [a, b, c, d, e, g] = opts;
+        let table_ref = |catalog, db_schema, table: Option<String>| TableRef {
+            catalog,
+            db_schema,
+            table: table.unwrap_or_default(),
+        };
         Ok(match name {
+            "CommandGetPrimaryKeys" => Command::GetPrimaryKeys(table_ref(a, b, c)),
+            "CommandGetExportedKeys" => Command::GetExportedKeys(table_ref(a, b, c)),
+            "CommandGetImportedKeys" => Command::GetImportedKeys(table_ref(a, b, c)),
+            "CommandGetCrossReference" => {
+                Command::GetCrossReference { pk: table_ref(a, b, c), fk: table_ref(d, e, g) }
+            }
+            "CommandGetXdbcTypeInfo" => Command::GetXdbcTypeInfo { data_type },
             "CommandStatementQuery" => Command::StatementQuery { query: text },
             "CommandStatementUpdate" => Command::StatementUpdate { query: text },
             "ActionCreatePreparedStatementRequest" => {
