@@ -1530,7 +1530,7 @@ mod tests {
 
         fn get_aggregate_meta(&self, name: &str) -> Option<Rc<AggregateUDF>> {
             match name {
-                "sum" => Some(crate::expr::test::function_stub::sum_udaf()),
+                "sum" => Some(crate::expr::function_stub::sum_udaf()),
                 _ => None,
             }
         }

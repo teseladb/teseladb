@@ -7,11 +7,10 @@
 
 use crate::physical_expr::utils::split_disjunction;
 use crate::physical_expr::{PhysicalExpr, split_conjunction};
-use std::collections::HashSet;
 use std::fmt::{self, Display, Formatter};
 use std::rc::Rc;
 use teseladb_columns::array::{Array, RecordBatch};
-use teseladb_sqlplan::common::{Column, HashMap, ScalarValue};
+use teseladb_sqlplan::common::{Column, HashMap, HashSet, ScalarValue};
 use teseladb_sqlplan::expr::{Operator, Volatility};
 
 /// Represents a guarantee that must be true for a boolean expression to

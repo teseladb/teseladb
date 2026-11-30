@@ -24,7 +24,6 @@ use teseladb_columns::record_batch::RecordBatch;
 /// Example:
 /// ```
 /// # use std::any::Any;
-/// # use std::collections::HashMap;
 /// # use std::fmt::{Display, Formatter};
 /// # use std::hash::Hasher;
 /// # use std::rc::Rc;

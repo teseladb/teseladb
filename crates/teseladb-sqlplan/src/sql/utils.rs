@@ -732,7 +732,7 @@ mod tests {
     use std::{ops::Add, rc::Rc};
 
     use crate::common::{Column, DFSchema, Result};
-    use crate::expr::test::function_stub::count;
+    use crate::expr::function_stub::count;
     use crate::expr::{
         ColumnUnnestList, EmptyRelation, LogicalPlan, cast, col, lit, try_cast, unnest,
     };

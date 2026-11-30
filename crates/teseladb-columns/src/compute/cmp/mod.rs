@@ -32,9 +32,10 @@ use crate::array::cast::AsArray;
 use crate::array::types::*;
 use crate::array::*;
 use crate::buffer::{ArrowNativeType, NullBuffer};
+use crate::hash_table::HashMap;
 use crate::schema::{ArrowError, DataType, SortOptions};
 use crate::{downcast_integer, downcast_primitive, downcast_run_end_index};
-use std::{cmp::Ordering, collections::HashMap};
+use std::cmp::Ordering;
 
 fn compare_run_end_encoded<R: RunEndIndexType>(
     left: &dyn Array,

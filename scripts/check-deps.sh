@@ -351,6 +351,50 @@ check_sql_shard_local() {
   ' "${files[@]}")
 }
 
+# The hash maps and sets of the native SQL take the node's hasher (025 FR-007, D-201): the aliases of
+# `teseladb_columns::hash_table`, re-exported by the plan's common. The standard library's hasher draws its seed from
+# the system, so plans and results would change from run to run, and a writer of statements could not be kept from
+# choosing keys that land together. A finding is, in the sources of a crate of the native SQL, its tests and the
+# examples of its documentation included (a plain `//` comment is left out):
+# - the standard map or set by its path (`std::collections::HashMap`, `HashSet`), alone or in an import group;
+# - the standard library's `RandomState` (`hash_map::RandomState`, `std::hash::RandomState`);
+# - `HashMap::new`, `with_capacity` or `from` (and the same of `HashSet`): they exist only with that hasher, so they
+#   build it even through the node's aliases. `<HashMap<_, _>>::default()`, `with_capacity_and_hasher` and `collect`
+#   take the node's.
+# The file that defines the aliases names the standard types with their hasher.
+SQL_STD_HASH_FILES=(crates/teseladb-columns/src/hash_table.rs)
+
+check_sql_std_hasher() {
+  local crate f files=()
+  for crate in "${SQL_CRATES[@]}"; do
+    while IFS= read -r f; do
+      contains "$f" "${SQL_STD_HASH_FILES[@]}" || files+=("$f")
+    done < <(rust_sources "crates/$crate/src")
+  done
+  [[ ${#files[@]} -gt 0 ]] || return 0
+  grep_findings "the standard library's random hasher in a crate of the native SQL: take teseladb_columns::hash_table's (025 FR-007)" < <(awk '
+    FNR == 1 { group = 0 }
+    {
+      code = $0
+      if (code ~ /^[[:space:]]*\/\/[\/!]/) sub(/^[[:space:]]*\/\/[\/!]/, "", code)
+      else sub(/\/\/.*/, "", code)
+      hit = 0
+    }
+    group {
+      if (code ~ /(^|[^[:alnum:]_])Hash(Map|Set)([^[:alnum:]_]|$)/) hit = 1
+      if (code ~ /[}]/) group = 0
+    }
+    code ~ /collections::[{]/ {
+      if (code ~ /collections::[{][^}]*Hash(Map|Set)/) hit = 1
+      if (code !~ /collections::[{][^}]*[}]/) group = 1
+    }
+    code ~ /collections::Hash(Map|Set)([^[:alnum:]_]|$)/ { hit = 1 }
+    code ~ /(hash_map|std::hash)::RandomState/ { hit = 1 }
+    code ~ /(^|[^[:alnum:]_:])Hash(Map|Set)(::<[^>]*>)?::(new|with_capacity|from)[(]/ { hit = 1 }
+    hit { printf "%s:%d: %s\n", FILENAME, FNR, $0 }
+  ' "${files[@]}")
+}
+
 # Crates whose code runs on the engine (023 T067): no thread of their own (`std::thread::spawn`,
 # `thread::Builder`) outside the tests and the files below.
 ENGINE_CRATES=(teseladb-io teseladb-sys teseladb-server)
@@ -460,6 +504,7 @@ check_testkv_not_linked
 check_unsafe_forbidden
 check_hot_path_locks
 check_sql_shard_local
+check_sql_std_hasher
 check_engine_threads
 check_engine_features
 

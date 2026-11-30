@@ -359,5 +359,35 @@ d=$(fixture sql-unsafe)
 sql_crate "$d" teseladb-parquet 'pub fn f() {}'
 expect "another crate of the native SQL forbids unsafe code" "$d" 1 "crates/teseladb-parquet/src/lib.rs: no #!\\[forbid\\(unsafe_code\\)\\]"
 
+# The hash maps and sets of the native SQL take the node's hasher (025 FR-007): the standard library's, by its path,
+# its RandomState or a constructor that only it has, is a finding, in a test or an example of the documentation too.
+for std_hash in "use std::collections::HashMap;" "use std::collections::{BTreeMap, HashSet};" \
+  "use std::{collections::HashSet, rc::Rc};" "use std::hash::RandomState;" \
+  "pub type S = std::collections::hash_map::RandomState;" \
+  "pub fn f() -> HashMap<u8, u8> { HashMap::new() }" "fn g() { let _s = HashSet::<u8>::with_capacity(4); }" \
+  "fn h() { let _m = HashMap::from([(1, 2)]); }" "/// # use std::collections::HashSet;"; do
+  d=$(fixture "sql-std-hash-$(tr -c 'a-zA-Z' '-' <<<"$std_hash")")
+  sql_crate "$d" teseladb-sqlexec '#![forbid(unsafe_code)]' "$std_hash"
+  expect "'$std_hash' in a crate of the native SQL" "$d" 1 \
+    "crates/teseladb-sqlexec/src/lib.rs:2: .*\\(the standard library's random hasher in a crate of the native SQL"
+done
+d=$(fixture sql-std-hash-group)
+sql_crate "$d" teseladb-sqlfn '#![forbid(unsafe_code)]' 'use std::collections::{' '    BTreeMap,' '    HashMap,' '};'
+expect "the standard map in an import group of several lines" "$d" 1 \
+  "crates/teseladb-sqlfn/src/lib.rs:4: .*\\(the standard library's random hasher in a crate of the native SQL"
+d=$(fixture sql-node-hash)
+sql_crate "$d" teseladb-sqlplan '#![deny(unsafe_code)]' 'use teseladb_columns::hash_table::{HashMap, HashSet};' \
+  'use std::collections::hash_map::Entry;' 'use std::collections::{' '    BTreeMap,' '    VecDeque,' '};' \
+  '// std::collections::HashMap draws its seed from the system.' \
+  'pub fn f() -> HashMap<u8, u8> { <HashMap<_, _>>::default() }' \
+  'pub fn g() -> HashSet<u8> { <HashSet<_>>::with_capacity_and_hasher(4, Default::default()) }' \
+  'pub fn h() -> HashMap<u8, u8> { HashMap::from_iter([(1, 2)]) }'
+mkdir -p "$d/crates/teseladb-columns/src"
+printf '[package]\nname = "teseladb-columns"\n' > "$d/crates/teseladb-columns/Cargo.toml"
+printf 'pub mod hash_table;\n' > "$d/crates/teseladb-columns/src/lib.rs"
+printf 'pub type HashMap<K, V, S = H> = std::collections::HashMap<K, V, S>;\n' \
+  > "$d/crates/teseladb-columns/src/hash_table.rs"
+expect "the node's maps, other collections, a comment and the file of the aliases" "$d" 0 "^check-deps: OK$"
+
 echo "check_deps_test: $passed passed, $failed failed"
 [[ $failed -eq 0 ]]

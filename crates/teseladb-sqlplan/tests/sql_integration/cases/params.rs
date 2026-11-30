@@ -4,9 +4,9 @@
 
 use crate::logical_plan;
 use teseladb_columns::datatypes::{DataType, Field, FieldRef, Metadata};
-use teseladb_sqlplan::assert_contains;
 use teseladb_sqlplan::common::HashMap;
 use teseladb_sqlplan::common::{ParamValues, ScalarValue, metadata::ScalarAndMetadata};
+use teseladb_sqltest::assert_contains;
 use teseladb_sqltest::assert_snapshot;
 
 pub struct ParameterTest<'a> {

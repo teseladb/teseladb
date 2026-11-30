@@ -1613,7 +1613,7 @@ mod tests {
 
     #[test]
     fn test_extract_from_aggregate_group_by() -> Result<()> {
-        use crate::expr::test::function_stub::count;
+        use crate::expr::function_stub::count;
 
         let table_scan = test_table_scan_with_struct()?;
         let plan = LogicalPlanBuilder::from(table_scan)
@@ -1644,7 +1644,7 @@ mod tests {
 
     #[test]
     fn test_extract_from_aggregate_args() -> Result<()> {
-        use crate::expr::test::function_stub::count;
+        use crate::expr::function_stub::count;
 
         let table_scan = test_table_scan_with_struct()?;
         let plan = LogicalPlanBuilder::from(table_scan)
@@ -1860,7 +1860,7 @@ mod tests {
     /// Aliased aggregate functions like count(...).alias("cnt") are handled.
     #[test]
     fn test_extract_from_aliased_aggregate() -> Result<()> {
-        use crate::expr::test::function_stub::count;
+        use crate::expr::function_stub::count;
 
         let table_scan = test_table_scan_with_struct()?;
         let plan = LogicalPlanBuilder::from(table_scan)
@@ -1888,7 +1888,7 @@ mod tests {
     /// Aggregates with no MoveTowardsLeafNodes expressions return unchanged.
     #[test]
     fn test_aggregate_no_extraction() -> Result<()> {
-        use crate::expr::test::function_stub::count;
+        use crate::expr::function_stub::count;
 
         let table_scan = test_table_scan()?;
         let plan = LogicalPlanBuilder::from(table_scan)
@@ -2105,7 +2105,7 @@ mod tests {
     /// Aggregate extractions merge into existing extracted projection created by Filter.
     #[test]
     fn test_aggregate_merge_into_extracted_projection() -> Result<()> {
-        use crate::expr::test::function_stub::count;
+        use crate::expr::function_stub::count;
 
         let table_scan = test_table_scan_with_struct()?;
         let plan = LogicalPlanBuilder::from(table_scan)
@@ -2151,7 +2151,7 @@ mod tests {
     /// and the original projection is kept unchanged.
     #[test]
     fn test_projection_with_leaf_expr_above_aggregate() -> Result<()> {
-        use crate::expr::test::function_stub::count;
+        use crate::expr::function_stub::count;
 
         let table_scan = test_table_scan_with_struct()?;
         let plan = LogicalPlanBuilder::from(table_scan)
@@ -3401,7 +3401,7 @@ mod tests {
     #[test]
     fn test_leaf_expr_on_both_sides_of_left_join_under_aggregate() -> Result<()> {
         use crate::expr::JoinType;
-        use crate::expr::test::function_stub::count;
+        use crate::expr::function_stub::count;
 
         fn view(name: &str, table: LogicalPlan) -> Result<LogicalPlan> {
             LogicalPlanBuilder::from(table)

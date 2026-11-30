@@ -1504,8 +1504,8 @@ mod tests {
     use crate::expr::{
         Cast, ExprFunctionExt, WindowFunctionDefinition, col, cube,
         expr::WindowFunction,
+        function_stub::{max_udaf, min_udaf, sum_udaf},
         grouping_set, lit, rollup,
-        test::function_stub::{max_udaf, min_udaf, sum_udaf},
     };
     use crate::expr_common::signature::Volatility;
     use crate::expr_vec_fmt;
@@ -1535,7 +1535,7 @@ mod tests {
 
     #[test]
     fn find_aggregate_exprs_dedups_in_order_of_appearance() {
-        use crate::expr::test::function_stub::{count, sum};
+        use crate::expr::function_stub::{count, sum};
 
         let exprs = [
             sum(col("a")) + count(col("b")),
@@ -2083,7 +2083,7 @@ mod tests {
 
     #[test]
     fn test_check_aggregate_and_window_nesting_ok() -> Result<()> {
-        use crate::expr::test::function_stub::{count, sum};
+        use crate::expr::function_stub::{count, sum};
 
         let exprs = [
             // a plain aggregate, and one wrapped in a scalar expression
@@ -2100,7 +2100,7 @@ mod tests {
 
     #[test]
     fn test_check_aggregate_and_window_nesting_err() {
-        use crate::expr::test::function_stub::{count, sum};
+        use crate::expr::function_stub::{count, sum};
         use teseladb_sqltest::assert_snapshot;
 
         // an aggregate directly inside an aggregate
@@ -2153,7 +2153,7 @@ mod tests {
 
     #[test]
     fn test_check_no_window_functions() -> Result<()> {
-        use crate::expr::test::function_stub::sum;
+        use crate::expr::function_stub::sum;
         use teseladb_sqltest::assert_snapshot;
 
         // columns, scalar expressions and aggregates are fine

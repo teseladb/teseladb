@@ -61,7 +61,6 @@ use teseladb_sqlplan::{exec_err, not_impl_err, plan_err};
 /// # use std::rc::Rc;
 /// # use teseladb_columns::array::{cast::AsArray, BooleanArray, Int32Array, RecordBatch};
 /// # use teseladb_columns::datatypes::{DataType, Field, Schema};
-/// # use teseladb_sqlplan::assert_batches_eq;
 /// # use teseladb_sqlplan::common::DFSchema;
 /// # use teseladb_sqlplan::expr::{Expr, col, lit, ColumnarValue};
 /// # use teseladb_sqlexec::physical_expr::create_physical_expr;
