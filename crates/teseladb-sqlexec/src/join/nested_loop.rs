@@ -12,6 +12,7 @@ use teseladb_columns::compute::select::coalesce::BatchCoalescer;
 use teseladb_columns::compute::{concat_batches, interleave_record_batch, take_record_batch};
 use teseladb_columns::datatypes::{Field, FieldRef, Schema, SchemaRef};
 use teseladb_columns::record_batch::{RecordBatch, RecordBatchOptions};
+use teseladb_sqlplan::common::utils::memory::RecordBatchMemoryCounter;
 use teseladb_sqlplan::common::{Result, SqlError};
 
 use super::JoinType;
@@ -33,6 +34,9 @@ pub struct NestedLoopJoin {
     schema: SchemaRef,
     filter: Option<Rc<dyn PhysicalExpr>>,
     right: Vec<RecordBatch>,
+    /// The bytes of the buffers the right batches keep, each buffer once: batches of one input (the slices of a
+    /// batch an operator gives in steps) share their buffers.
+    right_held: RecordBatchMemoryCounter,
     built: Option<RecordBatch>,
     pending: Option<(Batch, usize)>,
     out: Option<BatchCoalescer>,
@@ -76,6 +80,7 @@ impl NestedLoopJoin {
             schema,
             filter,
             right: Vec::new(),
+            right_held: RecordBatchMemoryCounter::new(),
             built: None,
             pending: None,
             out: None,
@@ -206,10 +211,9 @@ impl NestedLoopJoin {
                     Some(batch) => {
                         // Keeping a batch of the right side is handing it over: a unit, not its rows.
                         budget.charge_units(1);
+                        self.right_held.count_batch(&batch);
                         self.right.push(batch);
-                        let held: usize =
-                            self.right.iter().map(RecordBatch::get_array_memory_size).sum();
-                        if held > env.operator_memory_limit {
+                        if self.right_held.memory_usage() > env.operator_memory_limit {
                             return Err(error::exceeded_memory_limit(
                                 "the side a nested loop join keeps whole does not fit",
                             ));
@@ -219,6 +223,7 @@ impl NestedLoopJoin {
                     None if input.is_finished(RIGHT) => {
                         self.built = Some(concat_batches(&self.right_schema, &self.right)?);
                         self.right.clear();
+                        self.right_held = RecordBatchMemoryCounter::new();
                         continue;
                     }
                     None => return Ok(Step::NeedInput(RIGHT)),
