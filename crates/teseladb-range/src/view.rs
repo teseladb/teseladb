@@ -1157,6 +1157,17 @@ impl RangeView {
         }
     }
 
+    /// The bytes of the data blocks of `[from, stop)`, a span of the range's keys, in the LSM
+    /// version its core published last (025 FR-045); 0 for a span the range does not hold.
+    #[must_use]
+    pub fn bytes_over(&self, from: &[u8], stop: &[u8]) -> u64 {
+        let held = self.start.as_slice() <= from && from < stop && stop <= self.end.as_slice();
+        match held {
+            true => self.lsm.view().bytes_over(from, stop),
+            false => 0,
+        }
+    }
+
     /// The live documents of collection `coll` in the range, read as [`RangeView::read`] reads a
     /// key (the counts are those of the state the view's LSM version holds), with the wall clock
     /// and the monotonic time of `clocks` (H-004 of the native tests), and the key the range ends

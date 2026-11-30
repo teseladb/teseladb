@@ -213,6 +213,8 @@ fn from_command(error: CommandError) -> SqlError {
 
 /// What a fragment needs of this node.
 struct NodeHost {
+    /// The node: its routes and the views its cores publish, to cut a range into pieces.
+    handle: NodeHandle,
     backend: ServerBackend,
     functions: NodeFunctions,
     config: Rc<ConfigOptions>,
@@ -223,6 +225,7 @@ impl NodeHost {
     fn new(handle: NodeHandle) -> Self {
         let seed = handle.node.0;
         Self {
+            handle: handle.clone(),
             backend: ServerBackend::new(handle, seed),
             functions: node_functions(),
             config: Rc::new(ConfigOptions::default()),
@@ -298,7 +301,13 @@ impl FragmentHost for NodeHost {
     }
 
     fn pieces(&mut self, spec: &FragmentSpec, _mark: Hlc) -> Result<Vec<KeySpan>> {
-        Ok(vec![KeySpan { start: spec.scan.start.clone(), end: spec.scan.end.clone() }])
+        // FR-045: by the block bounds of the view of the range that holds the span, when this node's core
+        // publishes one; the pieces are cut on the latest LSM version, which bounds the blocks at any mark too.
+        let (start, end) = (&spec.scan.start, &spec.scan.end);
+        let view = self.handle.routes.lookup(start).and_then(|entry| {
+            self.handle.views.get(usize::from(entry.core)).and_then(|views| views.get(entry.group))
+        });
+        Ok(crate::sql::pieces::pieces_of(view.as_deref(), start, end))
     }
 
     fn piece_plan(

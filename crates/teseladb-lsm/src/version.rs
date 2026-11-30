@@ -63,6 +63,12 @@ impl Version {
     /// FR-039): where a scan of the interval may be shared among several readers. None when
     /// that file has fewer blocks there than pieces. A cut is the first key after the last one
     /// of a block, so every version of a key stays in one piece.
+    /// The bytes of the data blocks of every file that may hold a version of a logical key in
+    /// `[start, end)`: what a read of the interval may have to read (025 FR-045).
+    pub(crate) fn bytes_over(&self, start: &[u8], end: &[u8]) -> u64 {
+        self.tables().map(|t| t.bytes_over(start, end)).sum()
+    }
+
     pub(crate) fn cuts(&self, start: &[u8], end: &[u8], pieces: usize) -> Vec<Vec<u8>> {
         let widest = self
             .tables()

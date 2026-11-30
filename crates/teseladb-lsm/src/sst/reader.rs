@@ -326,6 +326,12 @@ impl Table {
         first..past.unwrap_or(self.blocks())
     }
 
+    /// The bytes of the data blocks that may hold a version of a logical key in `[start, end)`
+    /// ([`Table::blocks_over`]).
+    pub(crate) fn bytes_over(&self, start: &[u8], end: &[u8]) -> u64 {
+        self.blocks_over(start, end).map(|i| self.handle(i).len).sum()
+    }
+
     pub(crate) fn may_hold(&self, lo: &[u8], hi: &[u8]) -> bool {
         if self.props.hi.as_slice() < lo || hi < self.props.lo.as_slice() {
             return false;
