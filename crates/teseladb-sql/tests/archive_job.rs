@@ -154,6 +154,59 @@ fn an_entry_written_to_be_released_is_released_then_the_next_window_follows() {
     assert_eq!(next_step(&input(&rule, &written, &released, NOW)), Next::Nothing);
 }
 
+/// FR-068: the entries of a restored backup (`foreign`) belong to the original cluster. The restored range, which
+/// has no cut, freezes and archives what they do not cover, but never proposes `Release` of one nor removes one of
+/// its copies: the original released them, and a `Release` the range refused would take the entry out.
+#[test]
+fn a_restored_range_never_releases_nor_removes_the_entries_of_the_original_cluster() {
+    let rule = rule(true);
+    let foreign = |e: ManifestEntry| ManifestEntry { foreign: true, ..e };
+    let restored = manifest(vec![
+        foreign(entry(1, (FIRST, 80 * DAY_MS), false)),
+        foreign(entry(2, (FIRST, 80 * DAY_MS), true)),
+    ]);
+    let thawed = Archive::default();
+    assert_eq!(
+        next_step(&input(&rule, &restored, &thawed, NOW)),
+        Next::Freeze { below: 90 * DAY_MS }
+    );
+    let frozen = thawed.freeze(&span(), "createdAt", 90 * DAY_MS).unwrap();
+    assert_eq!(
+        next_step(&input(&rule, &restored, &frozen, NOW)),
+        Next::Archive { window: (80 * DAY_MS, 90 * DAY_MS) },
+        "the original's released entry covers its window: no Release of it, the next window follows"
+    );
+    let mut written = restored.clone();
+    written.entries.insert(3, entry(3, (80 * DAY_MS, 90 * DAY_MS), true));
+    // The range released nothing of the original's windows: its first own release starts at FIRST, which the
+    // range accepts (a release from 80 days would not follow any window of its own), and hides the local copies
+    // of the original's windows that the backup brought.
+    let Next::Release { entry: 3, window, no_indexes: true } =
+        next_step(&input(&rule, &written, &frozen, NOW))
+    else {
+        panic!("the own entry is released");
+    };
+    assert_eq!(window, (FIRST, 90 * DAY_MS));
+    let released = frozen
+        .release(
+            &span(),
+            Released {
+                span: span(),
+                low: FIRST,
+                high: 90 * DAY_MS,
+                entry: 3,
+                mark: Hlc { physical: 5, logical: 0 },
+                indexes_cleared: true,
+            },
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(
+        next_step(&input(&rule, &written, &released, NOW)),
+        Next::Nothing,
+        "the original's copy stays"
+    );
+}
+
 #[test]
 fn a_collection_that_moves_from_copy_to_release_writes_its_windows_again_and_removes_the_old_entries()
  {

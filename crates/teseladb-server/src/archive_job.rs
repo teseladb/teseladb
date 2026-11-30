@@ -418,7 +418,11 @@ impl ArchiveJob {
                     }
                 }
                 Next::Release { entry, window, no_indexes } => {
-                    let Some(e) = manifest.entries.get(&entry) else { return Ok(()) };
+                    // A restored backup's entry is never released nor taken out here (FR-068);
+                    // `next_step` never names one.
+                    let Some(e) = manifest.entries.get(&entry).filter(|e| !e.foreign) else {
+                        return Ok(());
+                    };
                     let cmd = Command::Release {
                         start: span.0.clone(),
                         end: span.1.clone(),
@@ -450,6 +454,9 @@ impl ArchiveJob {
                     }
                 }
                 Next::Remove { entry } => {
+                    if manifest.entries.get(&entry).is_some_and(|e| e.foreign) {
+                        return Ok(());
+                    }
                     let remove =
                         CatalogCommand::ArchiveManifestRemove { collection: coll.id, id: entry };
                     backend.catalog_write(remove)?;

@@ -87,8 +87,10 @@ fn intersect(a: &Span, b: &Span) -> Option<Span> {
 }
 
 /// The files a read at `read` of keys `scan` of a range takes rows from: those of the windows the range released at
-/// or below the mark, clipped to the scan's keys, in the order the range released them. None without a rule with
-/// `release`.
+/// or below the mark, clipped to the scan's keys, in the order the range released them; then the entries of a restored
+/// backup (`foreign`) written to be released that the range did not release itself, which the original cluster
+/// released before this one existed: they are read like the range's own, at any mark (FR-068). None without a rule
+/// with `release`.
 pub fn files_to_read(
     rule: Option<&ArchiveRule>,
     range: &Archive,
@@ -123,5 +125,23 @@ pub fn files_to_read(
             });
         }
     }
+    let foreign = manifest
+        .entries
+        .values()
+        .filter(|e| e.foreign && e.released && !files.iter().any(|f| f.entry == e.id));
+    let mut restored = Vec::new();
+    for entry in foreign {
+        let Some(keys) = intersect(&entry.span, scan) else { continue };
+        restored.push(FileRead {
+            entry: entry.id,
+            object: entry.object.clone(),
+            keys,
+            window: entry.window,
+            file_mark: entry.mark,
+            schema_version: entry.schema_version,
+            bytes: entry.bytes,
+        });
+    }
+    files.extend(restored);
     Ok(files)
 }

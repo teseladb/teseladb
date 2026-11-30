@@ -128,17 +128,25 @@ pub fn next_step(input: &PassInput<'_>) -> Next {
     let below = below.unwrap_or(cut);
     let released: Vec<u64> =
         frozen.map(|f| f.released.iter().map(|r| r.entry).collect()).unwrap_or_default();
-    // An entry written to be released that the range has not released yet.
+    // An entry written to be released that the range has not released yet. Never one of a restored backup
+    // (`foreign`): the original cluster released it, its documents are read from its object as they are
+    // (`files_to_read`), and a `Release` the range refused would take the entry out of the manifest.
     let pending = input
         .manifest
         .entries
         .values()
-        .filter(|e| e.span == input.span && e.released && !released.contains(&e.id))
+        .filter(|e| !e.foreign && e.span == input.span && e.released && !released.contains(&e.id))
         .min_by_key(|e| e.window);
     if let Some(entry) = pending {
+        // The range's first release starts at FIRST. Of this cluster's own entries the first one does anyway; in a
+        // range restored from a backup the original's released entries cover the windows before it, which the
+        // range never released, so its first own window is released from FIRST: the range then hides the local
+        // copies of those windows that the backup brought, whose rows the original's objects hold.
+        let first = frozen.is_none_or(|f| f.released.is_empty());
+        let low = if first { FIRST } else { entry.window.0 };
         return Next::Release {
             entry: entry.id,
-            window: entry.window,
+            window: (low, entry.window.1),
             no_indexes: !input.has_indexes,
         };
     }
@@ -146,12 +154,12 @@ pub fn next_step(input: &PassInput<'_>) -> Next {
     if low < below {
         return Next::Archive { window: (low, below) };
     }
-    // The copies whose window a released entry covers.
+    // The copies whose window a released entry covers; a restored backup's stay as the original left them.
     let old = input
         .manifest
         .entries
         .values()
-        .find(|e| e.span == input.span && !e.released && e.window.1 <= low);
+        .find(|e| !e.foreign && e.span == input.span && !e.released && e.window.1 <= low);
     match old {
         Some(entry) => Next::Remove { entry: entry.id },
         None => Next::Nothing,
