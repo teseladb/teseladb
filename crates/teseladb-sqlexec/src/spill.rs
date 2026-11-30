@@ -50,6 +50,27 @@ impl SpillCodec {
         Ok(())
     }
 
+    /// Checks that `bytes`, rows from another node as [`SpillCodec::encode_into`] writes them, are whole rows, each one
+    /// well formed for the codec's fields ([`RowConverter::check_row`]): the row decoders take their bytes as well
+    /// formed, and a malformed row would stop the node instead of failing the statement. The node's own spill files
+    /// are not checked: their rows are the codec's.
+    ///
+    /// # Errors
+    ///
+    /// A length past the bytes, or a row that is not one.
+    pub fn check_rows(&self, bytes: &[u8]) -> Result<()> {
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let malformed = || error::internal("the rows of an exchange frame are not whole rows");
+            let (head, tail) = rest.split_at_checked(4).ok_or_else(malformed)?;
+            let len = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
+            let (row, tail) = tail.split_at_checked(len).ok_or_else(malformed)?;
+            self.converter.check_row(row).map_err(error::internal)?;
+            rest = tail;
+        }
+        Ok(())
+    }
+
     /// The batch of `rows`, each the bytes of one row.
     fn decode_rows(&self, rows: &[&[u8]]) -> Result<RecordBatch> {
         let parser = self.converter.parser();

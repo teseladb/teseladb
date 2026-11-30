@@ -540,6 +540,37 @@ fn credit_granted_past_the_largest_number_saturates_and_a_grant_to_no_partition_
 }
 
 #[test]
+fn rows_of_a_frame_that_are_not_rows_of_its_schema_end_the_statement_without_a_fault() {
+    // Before, the receiver handed another node's bytes to the row decoders, which index them as well formed: a row
+    // cut short stopped the node (panics abort it) instead of failing the statement.
+    let good = frame_of_attempt(1);
+    let first_row_len =
+        u32::from_le_bytes([good.bytes[0], good.bytes[1], good.bytes[2], good.bytes[3]]) as usize;
+    let mut hostile: Vec<Vec<u8>> = vec![
+        vec![1, 2, 3],
+        vec![4, 0, 0, 0, 1, 2, 3, 4],
+        vec![0xff, 0xff, 0xff, 0x7f, 1],
+        good.bytes[..4 + first_row_len - 1].to_vec(),
+    ];
+    // The first row with its text's sentinel saying a block holds more than a block.
+    let mut long_block = good.bytes[..4 + first_row_len].to_vec();
+    let text_at = 4 + 9 + 9;
+    long_block[text_at] = 2;
+    long_block.truncate(text_at + 1);
+    long_block.extend_from_slice(&[b'1'; 8]);
+    long_block.push(200);
+    let len = u32::try_from(long_block.len() - 4).expect("small");
+    long_block[..4].copy_from_slice(&len.to_le_bytes());
+    hostile.push(long_block);
+    for bytes in hostile {
+        let frame = BatchFrame { bytes: bytes.clone(), ..good.clone() };
+        let error = receiver(1).receive(frame).expect_err("not rows");
+        assert_eq!(code_of(&error), Some(INTERNAL_ERROR), "{bytes:?}: {error}");
+    }
+    receiver(1).receive(good).expect("the rows a sender writes");
+}
+
+#[test]
 fn a_mark_of_the_end_of_chunks_that_does_not_end_its_sender_ends_the_statement() {
     let mut end = one_chunk_and_end().pop().expect("the end");
     end.last_of_sender = false;

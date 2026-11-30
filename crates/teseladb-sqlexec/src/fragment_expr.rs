@@ -232,6 +232,8 @@ pub fn scalar_of(literal: &Literal) -> Result<ScalarValue> {
         Literal::Typed { data_type, row } => {
             let data_type = parse_type(data_type)?;
             let converter = row_converter(&data_type)?;
+            // The row comes from another node: checked before the row decoders, which take it as well formed.
+            converter.check_row(row)?;
             let parser = converter.parser();
             let columns: Vec<ArrayRef> = converter.convert_rows([parser.parse(row)])?;
             let column = columns.first().ok_or_else(|| bad("a literal without its value"))?;

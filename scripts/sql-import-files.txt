@@ -872,6 +872,7 @@ own	crates/teseladb-columns/src/lib.rs
 own	crates/teseladb-columns/src/num.rs
 own	crates/teseladb-columns/src/num/cast.rs
 own	crates/teseladb-columns/src/record_batch.rs
+own	crates/teseladb-columns/src/row/check.rs
 own	crates/teseladb-columns/src/time/clock.rs
 own	crates/teseladb-columns/src/time/date.rs
 own	crates/teseladb-columns/src/time/datetime.rs

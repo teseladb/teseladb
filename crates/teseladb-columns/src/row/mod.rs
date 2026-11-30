@@ -177,6 +177,7 @@ use crate::row::fixed::{decode_bool, decode_fixed_size_binary, decode_primitive}
 use crate::row::list::{compute_lengths_fixed_size_list, encode_fixed_size_list};
 use crate::row::variable::{decode_binary, decode_string};
 
+mod check;
 mod fixed;
 mod list;
 mod run;

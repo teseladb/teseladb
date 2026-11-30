@@ -258,6 +258,22 @@ fn a_specification_with_an_unknown_function_or_column_gives_an_error() {
 }
 
 #[test]
+fn a_typed_literal_whose_row_is_not_one_of_its_type_is_refused_without_a_fault() {
+    use teseladb_sqlexec::fragment::Literal;
+    use teseladb_sqlexec::fragment_expr::scalar_of;
+    // Before, the row went to the row decoders as it came: one byte for a decimal stopped the node.
+    for (data_type, row) in [
+        ("Decimal128(5, 2)", vec![1]),
+        ("Date32", vec![]),
+        ("Utf8View", vec![2, b'a']),
+        ("Interval(MonthDayNano)", vec![1; 40]),
+    ] {
+        let literal = Literal::Typed { data_type: data_type.into(), row: row.clone() };
+        assert!(scalar_of(&literal).is_err(), "{data_type} {row:?}");
+    }
+}
+
+#[test]
 fn an_expression_from_another_node_with_operands_of_types_its_operator_does_not_take_is_refused() {
     use teseladb_columns::datatypes::{DataType, Field};
     use teseladb_sqlexec::fragment::Literal;

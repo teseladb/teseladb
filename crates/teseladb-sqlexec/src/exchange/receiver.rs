@@ -88,6 +88,8 @@ impl ExchangeReceiver {
         if bytes.is_empty() {
             return Ok(None);
         }
+        // The bytes come from another node: each row is checked before the row decoders, which take it as theirs.
+        self.codec.check_rows(bytes)?;
         let mut reader = SpillReader::new(crate::operator::SpillFile(0), 1);
         // A frame holds whole rows: the reader of one chunk gives them all.
         let _ = reader.advance(&self.codec, None)?;
