@@ -1,0 +1,289 @@
+//! The probe side of the hash join: each row looks up its key, the pairs become output batches, and the rows of the
+//! build side without a match are given at the end for the outer kinds.
+
+use super::*;
+
+impl HashJoin {
+    fn output_batch(
+        &self,
+        probe: &RecordBatch,
+        pairs: &[(u32, Option<BuildRef>)],
+    ) -> Result<Batch> {
+        let probe_rows = UInt32Array::from(pairs.iter().map(|(row, _)| *row).collect::<Vec<_>>());
+        let probe_side = take_record_batch(probe, &probe_rows)?;
+        if matches!(self.kind, JoinType::Semi | JoinType::Anti) {
+            return Ok(RecordBatch::try_new(self.schema.clone(), probe_side.columns().to_vec())?);
+        }
+        let build_schema = match self.build {
+            BuildSide::Left => &self.left_schema,
+            BuildSide::Right => &self.right_schema,
+        };
+        let build_side =
+            build_columns(build_schema, &self.parts, pairs.iter().map(|(_, build)| *build))?;
+        self.assemble(&self.schema, probe_side.columns().to_vec(), build_side, pairs.len())
+    }
+
+    fn assemble(
+        &self,
+        schema: &SchemaRef,
+        probe: Vec<ArrayRef>,
+        build: Vec<ArrayRef>,
+        rows: usize,
+    ) -> Result<Batch> {
+        let columns = match self.build {
+            BuildSide::Left => build.into_iter().chain(probe).collect(),
+            BuildSide::Right => probe.into_iter().chain(build).collect(),
+        };
+        Ok(RecordBatch::try_new_with_options(
+            schema.clone(),
+            columns,
+            &RecordBatchOptions::new().with_row_count(Some(rows)),
+        )?)
+    }
+
+    /// Which pairs of `candidates` (a probe row of `batch`, a partition and an entry of its build side) meet the
+    /// condition of the join.
+    fn admitted(
+        &self,
+        filter: &Rc<dyn PhysicalExpr>,
+        batch: &RecordBatch,
+        candidates: &[(u32, usize, u32)],
+    ) -> Result<Vec<bool>> {
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let probe_rows =
+            UInt32Array::from(candidates.iter().map(|(row, _, _)| *row).collect::<Vec<_>>());
+        let probe = take_record_batch(batch, &probe_rows)?.columns().to_vec();
+        let build_schema = match self.build {
+            BuildSide::Left => &self.left_schema,
+            BuildSide::Right => &self.right_schema,
+        };
+        let refs = candidates.iter().map(|&(_, index, entry)| {
+            let (batch, at) = self.parts[index].rows[entry as usize];
+            Some((index, batch, at))
+        });
+        let build = build_columns(build_schema, &self.parts, refs)?;
+        let pairs = self.assemble(&self.pair_schema, probe, build, candidates.len())?;
+        let mask = filter.evaluate(&pairs)?.into_array(candidates.len())?;
+        let mask = mask.as_any().downcast_ref::<BooleanArray>().ok_or_else(|| {
+            SqlError::Internal(format!("a join condition gave {}", mask.data_type()))
+        })?;
+        Ok((0..candidates.len()).map(|i| mask.is_valid(i) && mask.value(i)).collect())
+    }
+
+    /// Joins the probe rows of `batch` with partition `index` in memory, or with every partition in memory when
+    /// `index` is `None`, sending the rows of spilled partitions to their files. It walks at most as many matches as
+    /// the budget pays for: when it stops inside the chain of a row, it gives where to resume, `from` of the next
+    /// call: that row, the next entry of its chain and whether the row already found a match.
+    pub(super) fn probe(
+        &mut self,
+        batch: &RecordBatch,
+        only: Option<usize>,
+        budget: &mut Budget,
+        from: Option<Resume>,
+    ) -> Result<Option<Resume>> {
+        let probe_keys = self.probe_keys().to_vec();
+        let (keys, hashes, valid) = self.keys_of(batch, &probe_keys)?;
+        let semi_like = matches!(self.kind, JoinType::Semi | JoinType::Anti);
+        let marks_build = self.marks_build();
+        // A semi or anti join without a condition that probes with its left rows needs one match of a row, not all of
+        // them. One that builds its left side marks every build row of the key instead, and a chain whose head is
+        // already marked was marked whole by an earlier probe row, so it is not walked again.
+        let first_only = semi_like && !marks_build && self.filter.is_none();
+        let skip_marked = marks_build && self.filter.is_none();
+        let cap = budget.remaining().max(1) as usize;
+        let (first, mut resumed_entry, mut carried) = match from {
+            Some(Resume { row, entry, found }) => (row, Some(entry), found),
+            None => (0, None, false),
+        };
+        let mut probed: Vec<u32> = Vec::with_capacity(batch.num_rows() - first);
+        let mut candidates: Vec<(u32, usize, u32)> = Vec::new();
+        let mut spilled: Vec<Vec<u32>> = vec![Vec::new(); FANOUT];
+        let mut stop: Option<(usize, u32)> = None;
+        for row in first..batch.num_rows() {
+            let index = Self::partition(hashes[row]);
+            let resumed = resumed_entry.take();
+            if resumed.is_none() && only.is_none() && self.parts[index].probe_file.is_some() {
+                spilled[index].push(row as u32);
+                continue;
+            }
+            probed.push(row as u32);
+            let part = &self.parts[index];
+            let mut entry = match (resumed, &part.keys) {
+                (Some(entry), _) => entry,
+                (None, Some(stored)) if valid[row] => part
+                    .table
+                    .find(hashes[row], |&head| stored_row_eq(stored, head, &keys, row))
+                    .copied()
+                    .filter(|&head| !(skip_marked && part.matched[head as usize]))
+                    .unwrap_or(NONE),
+                _ => NONE,
+            };
+            while entry != NONE {
+                if candidates.len() >= cap {
+                    stop = Some((row, entry));
+                    break;
+                }
+                candidates.push((row as u32, index, entry));
+                if first_only {
+                    break;
+                }
+                entry = part.next[entry as usize];
+            }
+            if stop.is_some() {
+                break;
+            }
+        }
+        let admitted = match &self.filter {
+            Some(filter) => self.admitted(filter, batch, &candidates)?,
+            None => vec![true; candidates.len()],
+        };
+        // The output follows the order of the probe rows, each with its matches: it does not depend on where a step
+        // cut the probe side.
+        let mut pairs: Vec<(u32, Option<BuildRef>)> = Vec::new();
+        let mut next = 0;
+        let mut resume = None;
+        for &row in &probed {
+            // A row resumed from the last call keeps what it found there.
+            let mut found = std::mem::take(&mut carried) && row as usize == first;
+            while next < candidates.len() && candidates[next].0 == row {
+                let (_, index, entry) = candidates[next];
+                if admitted[next] {
+                    found = true;
+                    let part = &mut self.parts[index];
+                    part.matched[entry as usize] = true;
+                    if !semi_like {
+                        let (batch, at) = part.rows[entry as usize];
+                        pairs.push((row, Some((index, batch, at))));
+                    }
+                }
+                next += 1;
+            }
+            if let Some((stopped, entry)) = stop
+                && stopped == row as usize
+            {
+                // The rest of its chain comes in the next call, which decides whether it is given alone.
+                resume = Some(Resume { row: stopped, entry, found });
+                break;
+            }
+            let give_alone = match self.kind {
+                // The build rows of a join that builds its left side are given at the end.
+                JoinType::Semi | JoinType::Anti if marks_build => false,
+                JoinType::Semi => found,
+                JoinType::Anti => self.anti_keeps(found, valid[row as usize]),
+                _ => !found && self.probe_outer(),
+            };
+            if give_alone {
+                pairs.push((row, None));
+            }
+        }
+        for (index, rows) in spilled.into_iter().enumerate() {
+            if let (false, Some(file)) = (rows.is_empty(), self.parts[index].probe_file) {
+                let slice = take_record_batch(batch, &UInt32Array::from(rows))?;
+                let mut bytes = Vec::new();
+                self.probe_codec.encode_into(&slice, &mut bytes)?;
+                self.writer.queue(file, bytes);
+            }
+        }
+        // The matches walked: at most what the budget paid for, the rest of a chain waits for the next step.
+        budget.charge_units(candidates.len() as u64);
+        if !pairs.is_empty() {
+            let out = self.output_batch(batch, &pairs)?;
+            self.push_out(out)?;
+        }
+        Ok(resume)
+    }
+
+    fn push_out(&mut self, batch: Batch) -> Result<()> {
+        let coalescer =
+            self.out.as_mut().ok_or_else(|| SqlError::Internal("no coalescer".into()))?;
+        coalescer.push_batch(batch)?;
+        while let Some(batch) = coalescer.next_completed_batch() {
+            self.ready.push_back(batch);
+        }
+        Ok(())
+    }
+
+    /// The build rows of partition `index` that found no match, with nulls on the probe side; for a semi or anti join
+    /// that builds its left side, its matched build rows (semi) or the others (anti), alone.
+    pub(super) fn unmatched(&mut self, index: usize) -> Result<()> {
+        let marks_build = self.marks_build();
+        if !self.build_outer() && !marks_build {
+            return Ok(());
+        }
+        let keep_matched = marks_build && self.kind == JoinType::Semi;
+        let part = &self.parts[index];
+        let refs: Vec<Option<BuildRef>> = part
+            .matched
+            .iter()
+            .enumerate()
+            .filter(|(_, matched)| **matched == keep_matched)
+            .map(|(entry, _)| {
+                let (batch, row) = part.rows[entry];
+                Some((index, batch, row))
+            })
+            .collect();
+        if refs.is_empty() {
+            return Ok(());
+        }
+        if marks_build {
+            let build = build_columns(&self.left_schema, &self.parts, refs.iter().copied())?;
+            let out = RecordBatch::try_new_with_options(
+                self.schema.clone(),
+                build,
+                &RecordBatchOptions::new().with_row_count(Some(refs.len())),
+            )?;
+            return self.push_out(out);
+        }
+        let probe_schema = match self.build {
+            BuildSide::Left => &self.right_schema,
+            BuildSide::Right => &self.left_schema,
+        };
+        let build_schema = match self.build {
+            BuildSide::Left => &self.left_schema,
+            BuildSide::Right => &self.right_schema,
+        };
+        let probe = probe_schema
+            .fields()
+            .iter()
+            .map(|field| new_null_array(field.data_type(), refs.len()))
+            .collect();
+        let build = build_columns(build_schema, &self.parts, refs.iter().copied())?;
+        let out = self.assemble(&self.schema, probe, build, refs.len())?;
+        self.push_out(out)
+    }
+}
+
+/// The build columns of `refs` from the batches of `parts`, nulls where a reference is `None`.
+fn build_columns(
+    schema: &SchemaRef,
+    parts: &[Part],
+    refs: impl Iterator<Item = Option<BuildRef>>,
+) -> Result<Vec<ArrayRef>> {
+    // One more source, of a single null row, stands for the missing build rows; its schema admits the nulls.
+    let fields: Vec<FieldRef> = nullable(schema, true);
+    let null_schema = Rc::new(Schema::new(fields));
+    let null_row = RecordBatch::try_new(
+        null_schema.clone(),
+        null_schema.fields().iter().map(|field| new_null_array(field.data_type(), 1)).collect(),
+    )?;
+    let mut offsets = Vec::with_capacity(parts.len());
+    let mut sources: Vec<RecordBatch> = Vec::new();
+    for part in parts {
+        offsets.push(sources.len());
+        for batch in &part.batches {
+            sources.push(RecordBatch::try_new(null_schema.clone(), batch.columns().to_vec())?);
+        }
+    }
+    sources.push(null_row);
+    let null_slot = sources.len() - 1;
+    let indices: Vec<(usize, usize)> = refs
+        .map(|build| match build {
+            Some((part, batch, row)) => (offsets[part] + batch as usize, row as usize),
+            None => (null_slot, 0),
+        })
+        .collect();
+    let sources: Vec<&RecordBatch> = sources.iter().collect();
+    Ok(interleave_record_batch(&sources, &indices)?.columns().to_vec())
+}
