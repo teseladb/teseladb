@@ -2646,6 +2646,26 @@ impl Backend for ServerBackend {
         Ok(self.h.routes.fcv_limit())
     }
 
+    fn wait_column_pieces_rewritten(&mut self) -> Result<(), CommandError> {
+        let until = self.until();
+        loop {
+            let left = self.h.routes.piece_holders();
+            if left == 0 {
+                return Ok(());
+            }
+            if Instant::now() >= until {
+                let msg = format!(
+                    "{left} node(s) still hold data files with column pieces that the version before does not read; their compactions write them again without them: run setFeatureCompatibilityVersion again"
+                );
+                return Err(CommandError::new(
+                    teseladb_wire::error::CONFLICTING_OPERATION_IN_PROGRESS,
+                    msg,
+                ));
+            }
+            wait::sleep(RETRY_PAUSE);
+        }
+    }
+
     fn ordered_ids(&mut self) -> Result<bool, CommandError> {
         Ok(self.h.routes.ordered_ids())
     }

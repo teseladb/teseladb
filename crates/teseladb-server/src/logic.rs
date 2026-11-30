@@ -311,6 +311,9 @@ pub struct NodeLogic {
     versions_op: Option<OpId>,
     /// This node's versions record (its key and value), built at the first tick that knows the node.
     versions_record: Option<(Vec<u8>, Vec<u8>)>,
+    /// Whether the record says the node holds or writes column pieces (025 FR-056): it is built
+    /// again only when that changes.
+    versions_pieces: bool,
     /// This node's archive (025 FR-060, FR-066): `--archive-url`, encryption at rest and the PKI;
     /// its versions say so.
     archive: crate::node_versions::ArchiveFlags,
@@ -422,6 +425,7 @@ impl NodeLogic {
             learners_at: None,
             versions_op: None,
             versions_record: None,
+            versions_pieces: false,
             archive: crate::node_versions::ArchiveFlags::default(),
             sent_tags: None,
             flags_at: None,
@@ -544,6 +548,8 @@ impl NodeLogic {
                 if publish {
                     self.load_next = now + NODE_HEARTBEAT;
                     loads.publish(*core, mine);
+                    let pieces = self.data.as_ref().map_or(0, DataCore::column_pieces_left);
+                    loads.publish_pieces(*core, pieces);
                 }
                 if due { loads.node() } else { teseladb_meta::liveness::NodeLoad::default() }
             }
@@ -872,10 +878,13 @@ impl NodeLogic {
         let Some((id, _)) = &self.me else { return };
         // Built once: the record of this binary, its node and its archive never change while it runs, and a tick that
         // rebuilt it (a key and a BSON document) cost three allocations (025 FR-084).
-        if self.versions_record.is_none() {
-            let record =
-                (crate::node_versions::key(*id), crate::node_versions::ours_with(self.archive));
-            self.versions_record = Some(record);
+        // Whether some core holds or writes column pieces, as the cores last published it: the
+        // record says so, and leaving the latest feature version waits for it (025 FR-056).
+        let pieces = self.loads.as_ref().is_some_and(|(_, loads)| loads.holds_pieces());
+        if self.versions_record.is_none() || pieces != self.versions_pieces {
+            let value = crate::node_versions::ours_holding(self.archive, pieces);
+            self.versions_record = Some((crate::node_versions::key(*id), value));
+            self.versions_pieces = pieces;
         }
         let Some((key, value)) = &self.versions_record else { return };
         let differ = self.group0().is_some_and(|sm| sm.settings.get(key) != Some(value));
@@ -1126,6 +1135,7 @@ impl NodeLogic {
             return;
         }
         routes.publish_archive_ready(teseladb_meta::node_versions::all_archive(sm));
+        routes.publish_piece_holders(crate::node_versions::piece_holders(sm));
         routes.publish_archive_unshared(teseladb_meta::node_versions::archive_keys_unshared(sm));
         routes.publish_archive_encrypts(teseladb_meta::node_versions::any_encrypts(sm));
         let sql_frames = crate::node_versions::sql_frames(sm);

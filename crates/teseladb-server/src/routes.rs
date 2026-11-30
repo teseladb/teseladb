@@ -62,6 +62,8 @@ pub struct SharedRoutes {
     sql_frames: Arc<std::sync::atomic::AtomicBool>,
     /// Every node reads the archive's range commands (025 FR-056).
     archive_commands: Arc<std::sync::atomic::AtomicBool>,
+    /// The nodes that recorded that they hold or write column pieces (025 FR-056).
+    piece_holders: Arc<std::sync::atomic::AtomicUsize>,
     /// The cluster's identifier, once Group 0 has it: it names the cluster's objects in the
     /// cold tier's store (025 FR-061).
     cluster_id: Arc<std::sync::OnceLock<[u8; 16]>>,
@@ -349,6 +351,17 @@ impl SharedRoutes {
     /// Records whether every node reads `Freeze`, `Release` and `ClearedIndexes` (025 FR-056).
     pub fn publish_archive_commands(&self, on: bool) {
         self.archive_commands.store(on, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Records how many nodes hold or write column pieces (025 FR-056).
+    pub fn publish_piece_holders(&self, nodes: usize) {
+        self.piece_holders.store(nodes, std::sync::atomic::Ordering::Release);
+    }
+
+    /// How many nodes hold or write column pieces, which the version before does not read: the
+    /// way down from the latest feature version waits until none does.
+    pub fn piece_holders(&self) -> usize {
+        self.piece_holders.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Whether every node reads the archive's range commands, so that a leader may propose them.

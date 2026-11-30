@@ -82,3 +82,36 @@ fn before_the_version_goes_down_a_compaction_writes_again_every_file_that_holds_
     let lsm = open(&cfg(), &mut disk);
     assert_eq!(lsm.files_with_column_pieces(), 0);
 }
+
+/// The way down from the cluster's versions (FR-056): when the pieces the versions allow narrow
+/// below what some file holds, the LSM compacts everything by itself, and once that ends it
+/// neither holds nor writes a piece.
+#[test]
+fn pieces_the_versions_no_longer_allow_are_compacted_away_without_being_asked() {
+    let mut disk = MemDisk::new();
+    let mut lsm = open(&LsmConfig { column_pieces: ColumnPieces::ALL, ..cfg() }, &mut disk);
+    write(&mut lsm, &mut disk, 0);
+    let before = rows(&mut lsm, &mut disk);
+    assert!(lsm.files_with_column_pieces() > 0);
+    assert!(lsm.column_pieces_left() > lsm.files_with_column_pieces(), "it still writes them");
+    // The same pieces again change nothing.
+    assert!(!lsm.set_column_pieces_by_versions(ColumnPieces::ALL));
+    assert!(lsm.set_column_pieces_by_versions(ColumnPieces::NONE));
+    assert!(lsm.files_with_column_pieces_beyond(ColumnPieces::NONE) > 0);
+    lsm.run_io(&mut disk, Nanos::ZERO);
+    assert_eq!(lsm.column_pieces_left(), 0);
+    assert_eq!(rows(&mut lsm, &mut disk), before, "the same documents");
+}
+
+/// Pieces pinned for a measurement run stay: the way down then waits for whoever pinned them.
+#[test]
+fn pinned_pieces_are_left_to_whoever_pinned_them() {
+    let mut disk = MemDisk::new();
+    let pinned =
+        LsmConfig { column_pieces: ColumnPieces::ALL, column_pieces_pinned: true, ..cfg() };
+    let mut lsm = open(&pinned, &mut disk);
+    write(&mut lsm, &mut disk, 0);
+    assert!(!lsm.set_column_pieces_by_versions(ColumnPieces::NONE));
+    lsm.run_io(&mut disk, Nanos::ZERO);
+    assert!(lsm.column_pieces_left() > 0);
+}

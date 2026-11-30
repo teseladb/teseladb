@@ -118,6 +118,12 @@ pub fn set_fcv<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Co
     }
     let stored = Document::new().with(VERSION, target.as_str()).to_bytes()?;
     ctx.backend.set_cluster_parameter(FCV, stored)?;
+    // Below the latest the nodes write no column piece, and the version is the one a node of
+    // the version before can take only once no file holds any (025 FR-056). Running the command
+    // again at the same version waits again: the version stays set meanwhile.
+    if to != 0 {
+        ctx.backend.wait_column_pieces_rewritten()?;
+    }
     Ok(Document::new().with("ok", 1.0))
 }
 

@@ -468,7 +468,32 @@ impl Lsm {
             return false;
         }
         self.cfg.column_pieces = allowed;
+        // Fewer pieces than some file holds (a node of the version before, or the cluster on its
+        // way down to it, FR-056): one compaction of everything writes those files again with
+        // the pieces allowed, so that the version before reads every file left.
+        if self.files_with_column_pieces_beyond(allowed) > 0 {
+            self.compact_all();
+        }
         true
+    }
+
+    /// The data files of the current version whose column blocks use a piece outside `allowed`.
+    #[must_use]
+    pub fn files_with_column_pieces_beyond(
+        &self,
+        allowed: teseladb_keys::columns::Pieces,
+    ) -> usize {
+        self.version
+            .files()
+            .filter(|t| t.column_pieces.intersect(allowed) != t.column_pieces)
+            .count()
+    }
+
+    /// The data files with column pieces plus one while the flushes and compactions still write
+    /// some: zero once the version before reads everything this LSM holds and writes (FR-056).
+    #[must_use]
+    pub fn column_pieces_left(&self) -> usize {
+        self.files_with_column_pieces() + usize::from(!self.cfg.column_pieces.is_none())
     }
 
     /// Whether every node of the cluster reads the newer state of the ranges on this core (025
