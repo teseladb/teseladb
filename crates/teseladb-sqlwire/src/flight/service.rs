@@ -2,24 +2,34 @@
 //! and the messages of a gRPC call and sends what it answers; the statements run in a [`FlightEngine`].
 //!
 //! A query's ticket carries its text, so any node can serve it. Prepared statements are the connection's, by a
-//! handle the service gives. Writes (`CommandStatementUpdate`, `DoPut`) are refused: the SQL of the node only reads.
+//! handle the service gives, with the values `DoPut` binds to their parameters. Writes (`CommandStatementUpdate`,
+//! a `DoPut` of a write or of an ingestion) are refused: the SQL of the node only reads.
 
 use std::rc::Rc;
 use teseladb_columns::hash_table::HashMap;
 
 use teseladb_columns::array::{
-    ArrayRef, BinaryArray, RecordBatch, StringArray, UInt32Array, UnionArray, make_array,
-    new_empty_array,
+    Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Date64Array, Decimal128Array,
+    FixedSizeBinaryArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
+    Int64Array, LargeBinaryArray, LargeStringArray, RecordBatch, StringArray, StringViewArray,
+    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+    TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array, UnionArray,
+    make_array, new_empty_array,
 };
 use teseladb_columns::buffer::ScalarBuffer;
-use teseladb_columns::ipc::{EncodedMessage, batch_messages, schema_message};
+use teseladb_columns::ipc::{
+    CONTINUATION, END_OF_STREAM, EncodedMessage, StreamItem, StreamReader, batch_messages,
+    schema_message,
+};
 use teseladb_columns::schema::{DataType, Field, Schema, SchemaRef, UnionFields, UnionMode};
 use teseladb_http::grpc::{Code, Status};
 
 use super::messages::{
-    Action, CANCEL_STATUS_CANCELLED, CancelFlightInfoRequest, Command, FlightData,
-    FlightDescriptor, FlightEndpoint, FlightInfo, Handshake, Ticket, cancel_result, schema_result,
+    Action, CANCEL_STATUS_CANCELLED, CancelFlightInfoRequest, Command, DESCRIPTOR_CMD, FlightData,
+    FlightDescriptor, FlightEndpoint, FlightInfo, Handshake, Ticket, cancel_result, put_result,
+    schema_result,
 };
+use crate::types::Value;
 
 /// The rows of a statement, batch by batch.
 pub type Batches = Box<dyn Iterator<Item = Result<RecordBatch, Status>>>;
@@ -50,10 +60,13 @@ pub enum InfoValue {
 
 /// The node, as Flight SQL sees it.
 pub trait FlightEngine {
-    /// The columns a statement gives, without running it.
+    /// The columns a statement gives, without running it; its parameters are taken as NULL.
     fn describe(&mut self, sql: &str) -> Result<SchemaRef, Status>;
-    /// Runs a statement.
-    fn run(&mut self, sql: &str) -> Result<Batches, Status>;
+    /// How many parameters (`$1`, `$2`…) a statement takes, refused past what the node takes.
+    fn parameters(&self, sql: &str) -> Result<usize, Status>;
+    /// Runs a statement with the values of its parameters: the schema of its rows, as its cursor gives it, and its
+    /// batches.
+    fn run(&mut self, sql: &str, parameters: &[Value]) -> Result<(SchemaRef, Batches), Status>;
     /// The name of the node's one catalog.
     fn catalog(&self) -> String;
     /// The databases the user can list.
@@ -163,11 +176,161 @@ fn check_patterns(command: &Command) -> Result<(), Status> {
     Ok(())
 }
 
+/// A prepared statement: its text and the values `DoPut` bound to its parameters.
+struct Prepared {
+    sql: String,
+    parameters: Vec<Value>,
+}
+
+/// The bytes a value holds, as counted against [`MAX_PREPARED_BYTES`].
+fn weight(value: &Value) -> usize {
+    std::mem::size_of::<Value>()
+        + match value {
+            Value::Utf8(s) | Value::Json(s) => s.len(),
+            Value::Binary(b) => b.len(),
+            Value::List(items) => items.iter().map(weight).sum(),
+            _ => 0,
+        }
+}
+
+impl Prepared {
+    fn bytes(&self) -> usize {
+        self.sql.len() + self.parameters.iter().map(weight).sum::<usize>()
+    }
+}
+
 /// The prepared statements of a connection.
 #[derive(Default)]
 pub struct FlightService {
-    prepared: HashMap<Vec<u8>, String>,
+    prepared: HashMap<Vec<u8>, Prepared>,
     next_handle: u64,
+}
+
+fn too_many_prepared() -> Status {
+    Status::new(
+        Code::ResourceExhausted,
+        format!(
+            "a connection keeps {MAX_PREPARED} prepared statements and {MAX_PREPARED_BYTES} bytes of their \
+             text and parameters at most: close some first"
+        ),
+    )
+}
+
+/// The schema of the parameters of a statement that takes `count`: `$1`, `$2`… The node does not know their types
+/// before they come, so each is announced as text, as the BI port announces a parameter whose type the client did
+/// not give; `DoPut` takes each value with the type it comes with.
+fn parameter_schema(count: usize) -> Schema {
+    Schema::new(
+        (1..=count).map(|i| Field::new(format!("${i}"), DataType::Utf8, true)).collect::<Vec<_>>(),
+    )
+}
+
+fn invalid(message: impl Into<String>) -> Status {
+    Status::new(Code::InvalidArgument, message)
+}
+
+/// The batches of the parameters a `DoPut` sends: its `FlightData` read back as a stream of the exchange format.
+/// A client sends each message's metadata as the format writes it, which need not be padded to 8 bytes as a stream
+/// has it: the reader gets it padded.
+fn parameter_batches(data: &[FlightData]) -> Result<Vec<RecordBatch>, Status> {
+    let mut reader = StreamReader::default();
+    for d in data.iter().filter(|d| !d.data_header.is_empty()) {
+        let padded = d.data_header.len().next_multiple_of(8);
+        let len = i32::try_from(padded).map_err(|_| invalid("a parameter message too large"))?;
+        reader.push(&CONTINUATION.to_le_bytes());
+        reader.push(&len.to_le_bytes());
+        reader.push(&d.data_header);
+        reader.push(&vec![0; padded - d.data_header.len()]);
+        reader.push(&d.data_body);
+    }
+    reader.push(&END_OF_STREAM);
+    let mut batches = Vec::new();
+    loop {
+        match reader.next_item().map_err(|e| invalid(e.to_string()))? {
+            Some(StreamItem::Schema(_)) => {}
+            Some(StreamItem::Batch(batch)) => batches.push(batch),
+            Some(StreamItem::End) => return Ok(batches),
+            None => return Err(invalid("a parameter message cut short")),
+        }
+    }
+}
+
+/// The value of `column` at `row` as a parameter: integers as Int64, floats as Float64, text, bytes (twelve of a
+/// fixed size as an ObjectId, the node's type of them), decimals, dates and instants.
+fn parameter_value(column: &dyn Array, row: usize) -> Result<Value, Status> {
+    if column.is_null(row) {
+        return Ok(Value::Null);
+    }
+    let any = column.as_any();
+    macro_rules! int {
+        ($($kind:ty),*) => {
+            $(if let Some(a) = any.downcast_ref::<$kind>() {
+                return Ok(Value::Int64(i64::from(a.value(row))));
+            })*
+        };
+    }
+    int!(Int8Array, Int16Array, Int32Array, Int64Array, UInt8Array, UInt16Array, UInt32Array);
+    if let Some(a) = any.downcast_ref::<UInt64Array>() {
+        return i64::try_from(a.value(row))
+            .map(Value::Int64)
+            .map_err(|_| invalid("a parameter past the largest integer"));
+    }
+    if let Some(a) = any.downcast_ref::<Float32Array>() {
+        return Ok(Value::Float64(f64::from(a.value(row))));
+    }
+    if let Some(a) = any.downcast_ref::<Float64Array>() {
+        return Ok(Value::Float64(a.value(row)));
+    }
+    if let Some(a) = any.downcast_ref::<BooleanArray>() {
+        return Ok(Value::Bool(a.value(row)));
+    }
+    if let Some(a) = any.downcast_ref::<StringArray>() {
+        return Ok(Value::Utf8(a.value(row).to_owned()));
+    }
+    if let Some(a) = any.downcast_ref::<LargeStringArray>() {
+        return Ok(Value::Utf8(a.value(row).to_owned()));
+    }
+    if let Some(a) = any.downcast_ref::<StringViewArray>() {
+        return Ok(Value::Utf8(a.value(row).to_owned()));
+    }
+    if let Some(a) = any.downcast_ref::<BinaryArray>() {
+        return Ok(Value::Binary(a.value(row).to_vec()));
+    }
+    if let Some(a) = any.downcast_ref::<LargeBinaryArray>() {
+        return Ok(Value::Binary(a.value(row).to_vec()));
+    }
+    if let Some(a) = any.downcast_ref::<FixedSizeBinaryArray>() {
+        let bytes = a.value(row);
+        return Ok(<[u8; 12]>::try_from(bytes)
+            .map_or_else(|_| Value::Binary(bytes.to_vec()), Value::ObjectId));
+    }
+    if let Some(a) = any.downcast_ref::<Decimal128Array>() {
+        let DataType::Decimal128(_, scale) = column.data_type() else {
+            return Err(invalid("a decimal parameter without its scale"));
+        };
+        let scale =
+            u8::try_from(*scale).map_err(|_| invalid("a decimal parameter of negative scale"))?;
+        return Ok(Value::Decimal { unscaled: a.value(row), scale });
+    }
+    if let Some(a) = any.downcast_ref::<Date32Array>() {
+        return Ok(Value::Date(a.value(row)));
+    }
+    if let Some(a) = any.downcast_ref::<Date64Array>() {
+        return Ok(Value::Timestamp(a.value(row).saturating_mul(1_000)));
+    }
+    if let Some(a) = any.downcast_ref::<TimestampSecondArray>() {
+        return Ok(Value::Timestamp(a.value(row).saturating_mul(1_000_000)));
+    }
+    if let Some(a) = any.downcast_ref::<TimestampMillisecondArray>() {
+        return Ok(Value::Timestamp(a.value(row).saturating_mul(1_000)));
+    }
+    if let Some(a) = any.downcast_ref::<TimestampMicrosecondArray>() {
+        return Ok(Value::Timestamp(a.value(row)));
+    }
+    if let Some(a) = any.downcast_ref::<TimestampNanosecondArray>() {
+        return Ok(Value::Timestamp(a.value(row).div_euclid(1_000)));
+    }
+    Err(invalid(format!("a parameter of type {:?} is not taken", column.data_type())))
 }
 
 fn decode_error(e: super::proto::DecodeError) -> Status {
@@ -314,7 +477,8 @@ impl FlightService {
                     .collect();
                 Ok(Answer::Messages(out))
             }
-            "DoPut" | "DoExchange" => Err(read_only()),
+            "DoPut" => self.put(messages, engine),
+            "DoExchange" => Err(read_only()),
             other => {
                 Err(Status::new(Code::Unimplemented, format!("the method {other} is not served")))
             }
@@ -365,10 +529,73 @@ impl FlightService {
     }
 
     fn prepared_sql(&self, handle: &[u8]) -> Result<String, Status> {
+        self.statement(handle).map(|p| p.sql.clone())
+    }
+
+    fn statement(&self, handle: &[u8]) -> Result<&Prepared, Status> {
         self.prepared
             .get(handle)
-            .cloned()
             .ok_or_else(|| Status::new(Code::NotFound, "no prepared statement with that handle"))
+    }
+
+    /// `DoPut`: binds the values of the parameters of a prepared statement (`CommandPreparedStatementQuery` on the
+    /// first message), which its next `GetFlightInfo` and `DoGet` run with; no rows unbind them. One set of values
+    /// per execution: several rows are refused rather than run as several statements. A write is refused.
+    fn put(
+        &mut self,
+        messages: &[Vec<u8>],
+        engine: &mut dyn FlightEngine,
+    ) -> Result<Answer, Status> {
+        let data = messages
+            .iter()
+            .map(|m| FlightData::decode(m).map_err(decode_error))
+            .collect::<Result<Vec<_>, _>>()?;
+        let descriptor = data
+            .first()
+            .and_then(|d| d.descriptor.as_ref())
+            .ok_or_else(|| invalid("the first message of DoPut names its command"))?;
+        if descriptor.kind != DESCRIPTOR_CMD {
+            return Err(invalid("DoPut names its command"));
+        }
+        let handle = match Command::from_any(&descriptor.cmd).map_err(decode_error)? {
+            Command::PreparedStatementQuery { handle } => handle,
+            Command::StatementUpdate { .. }
+            | Command::PreparedStatementUpdate { .. }
+            | Command::Other(_) => return Err(read_only()),
+            _ => return Err(invalid("DoPut takes the parameters of a prepared statement")),
+        };
+        let count = engine.parameters(&self.statement(&handle)?.sql)?;
+        let batches = parameter_batches(&data)?;
+        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        let parameters = match batches.iter().find(|b| b.num_rows() > 0) {
+            None => Vec::new(),
+            Some(_) if rows > 1 => {
+                return Err(invalid("one set of parameters per execution of a query"));
+            }
+            Some(batch) if batch.num_columns() != count => {
+                return Err(invalid(format!(
+                    "the statement takes {count} parameters, not {}",
+                    batch.num_columns()
+                )));
+            }
+            Some(batch) => batch
+                .columns()
+                .iter()
+                .map(|c| parameter_value(c.as_ref(), 0))
+                .collect::<Result<Vec<_>, _>>()?,
+        };
+        let others: usize =
+            self.prepared.iter().filter(|(h, _)| **h != handle).map(|(_, p)| p.bytes()).sum();
+        let prepared = self
+            .prepared
+            .get_mut(&handle)
+            .ok_or_else(|| Status::new(Code::NotFound, "no prepared statement with that handle"))?;
+        let new_bytes = prepared.sql.len() + parameters.iter().map(weight).sum::<usize>();
+        if others.saturating_add(new_bytes) > MAX_PREPARED_BYTES {
+            return Err(too_many_prepared());
+        }
+        prepared.parameters = parameters;
+        Ok(Answer::Messages(vec![put_result(&handle)]))
     }
 
     fn stream(
@@ -381,11 +608,14 @@ impl FlightService {
                 let sql = std::str::from_utf8(handle).map_err(|_| {
                     Status::new(Code::InvalidArgument, "a ticket that is not a query")
                 })?;
-                Ok(FlightStream::new(engine.describe(sql)?, engine.run(sql)?))
+                // The stream's schema is the one its cursor gives: planned once, and the batches' own.
+                let (schema, batches) = engine.run(sql, &[])?;
+                Ok(FlightStream::new(schema, batches))
             }
             Command::PreparedStatementQuery { handle } => {
-                let sql = self.prepared_sql(handle)?;
-                Ok(FlightStream::new(engine.describe(&sql)?, engine.run(&sql)?))
+                let prepared = self.statement(handle)?;
+                let (schema, batches) = engine.run(&prepared.sql, &prepared.parameters)?;
+                Ok(FlightStream::new(schema, batches))
             }
             Command::StatementUpdate { .. } | Command::PreparedStatementUpdate { .. } => {
                 Err(read_only())
@@ -536,11 +766,7 @@ impl FlightService {
     /// An action, by its type first: a type the node does not take (`CloseSession`, the transactions, the old
     /// `CancelQuery`) is `UNIMPLEMENTED` whatever its body, as clients expect of an action not served (some send
     /// `CloseSession` when they disconnect and skip only that status); only a known type's body is read.
-    fn action(
-        &mut self,
-        action: &Action,
-        engine: &mut dyn FlightEngine,
-    ) -> Result<Answer, Status> {
+    fn action(&mut self, action: &Action, engine: &mut dyn FlightEngine) -> Result<Answer, Status> {
         if action.kind == ACTION_CANCEL {
             // Its body is the request itself, not a command in an `Any`.
             let request = CancelFlightInfoRequest::decode(&action.body).map_err(decode_error)?;
@@ -566,26 +792,25 @@ impl FlightService {
         let command = Command::from_any(&action.body).map_err(decode_error)?;
         match (action.kind.as_str(), command) {
             (ACTION_CREATE_PREPARED, Command::CreatePreparedStatementRequest { query }) => {
-                let held: usize = self.prepared.values().map(String::len).sum();
+                let held: usize = self.prepared.values().map(Prepared::bytes).sum();
                 if self.prepared.len() >= MAX_PREPARED
                     || held.saturating_add(query.len()) > MAX_PREPARED_BYTES
                 {
-                    return Err(Status::new(
-                        Code::ResourceExhausted,
-                        format!(
-                            "a connection keeps {MAX_PREPARED} prepared statements and \
-                             {MAX_PREPARED_BYTES} bytes of their text at most: close some first"
-                        ),
-                    ));
+                    return Err(too_many_prepared());
                 }
+                let count = engine.parameters(&query)?;
                 let schema = engine.describe(&query)?;
+                // No parameters, no schema of them: the field stays empty, as for a statement that takes none.
+                let parameter_schema =
+                    if count == 0 { Vec::new() } else { schema_bytes(&parameter_schema(count))? };
                 self.next_handle += 1;
                 let handle = format!("p{}", self.next_handle).into_bytes();
-                self.prepared.insert(handle.clone(), query);
+                self.prepared
+                    .insert(handle.clone(), Prepared { sql: query, parameters: Vec::new() });
                 let result = Command::CreatePreparedStatementResult {
                     handle,
                     dataset_schema: schema_bytes(&schema)?,
-                    parameter_schema: Vec::new(),
+                    parameter_schema,
                 };
                 Ok(vec![Action::result(&result.to_any())])
             }

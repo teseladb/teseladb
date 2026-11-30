@@ -331,6 +331,35 @@ pub fn decode_cancel_result(bytes: &[u8]) -> Result<u64, DecodeError> {
     Ok(status)
 }
 
+/// The `PutResult` of a `DoPut` that bound the parameters of a prepared statement: its `app_metadata` is a
+/// `DoPutPreparedStatementResult` with the statement's handle, which stays the same on the node.
+pub fn put_result(handle: &[u8]) -> Vec<u8> {
+    let mut result = Writer::default();
+    result.present_bytes(1, handle);
+    let mut w = Writer::default();
+    w.bytes(1, &result.out);
+    w.out
+}
+
+/// The handle of the `DoPutPreparedStatementResult` of a `PutResult`, if it has one.
+pub fn decode_put_result(bytes: &[u8]) -> Result<Option<Vec<u8>>, DecodeError> {
+    let mut metadata: &[u8] = &[];
+    fields(bytes, |f, v| {
+        if f == 1 {
+            metadata = v.bytes()?;
+        }
+        Ok(())
+    })?;
+    let mut handle = None;
+    fields(metadata, |f, v| {
+        if f == 1 {
+            handle = Some(v.bytes()?.to_vec());
+        }
+        Ok(())
+    })?;
+    Ok(handle)
+}
+
 /// The schema of a flight, alone (`SchemaResult`).
 pub fn schema_result(schema: &[u8]) -> Vec<u8> {
     let mut w = Writer::default();

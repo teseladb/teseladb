@@ -14,6 +14,7 @@ use teseladb_sqlwire::flight::service::{
     ACTION_CLOSE_PREPARED, ACTION_CREATE_PREPARED, Answer, Batches, FlightEngine, FlightService,
     InfoValue, MAX_PATTERN, MAX_PREPARED, MAX_PREPARED_BYTES, TableEntry, like,
 };
+use teseladb_sqlwire::types::Value;
 
 fn rows_schema() -> SchemaRef {
     Rc::new(Schema::new(vec![
@@ -36,6 +37,8 @@ fn rows() -> RecordBatch {
 #[derive(Default)]
 struct Engine {
     ran: Vec<String>,
+    /// The parameters each run had.
+    ran_with: Vec<Vec<Value>>,
 }
 
 impl FlightEngine for Engine {
@@ -47,9 +50,14 @@ impl FlightEngine for Engine {
         }
     }
 
-    fn run(&mut self, sql: &str) -> Result<Batches, Status> {
+    fn parameters(&self, sql: &str) -> Result<usize, Status> {
+        Ok(sql.matches('$').count())
+    }
+
+    fn run(&mut self, sql: &str, parameters: &[Value]) -> Result<(SchemaRef, Batches), Status> {
         self.ran.push(sql.to_owned());
-        Ok(Box::new(vec![Ok(rows()), Ok(rows().slice(1, 1))].into_iter()))
+        self.ran_with.push(parameters.to_vec());
+        Ok((rows_schema(), Box::new(vec![Ok(rows()), Ok(rows().slice(1, 1))].into_iter())))
     }
 
     fn catalog(&self) -> String {
@@ -350,7 +358,22 @@ fn writes_and_methods_not_served_are_refused() {
     )
     .expect_err("refused");
     assert_eq!(err.code, Code::Unimplemented);
-    for method in ["DoPut", "DoExchange", "ListFlights", "PollFlightInfo", "Nonsense"] {
+    for write in [
+        Command::StatementUpdate { query: "DELETE FROM t".into() },
+        Command::PreparedStatementUpdate { handle: b"p1".to_vec() },
+        Command::Other("CommandStatementIngest".into()),
+    ] {
+        let put = FlightData {
+            descriptor: Some(FlightDescriptor::of_command(&write)),
+            ..FlightData::default()
+        };
+        assert_eq!(
+            service.call("DoPut", &[put.encode()], &mut engine).err().map(|s| s.code),
+            Some(Code::Unimplemented),
+            "{write:?}"
+        );
+    }
+    for method in ["DoExchange", "ListFlights", "PollFlightInfo", "Nonsense"] {
         assert_eq!(
             service.call(method, &[], &mut engine).err().map(|s| s.code),
             Some(Code::Unimplemented),
@@ -447,6 +470,135 @@ fn patterns_match_as_like_does() {
     assert!(!like("a%b%c", "aXXcYb"));
     assert!(like("año", "año"));
     assert!(!like("_", ""));
+}
+
+/// The `FlightData` of a `DoPut` of `batch` for prepared statement `handle`: the descriptor on the first, then the
+/// schema's message and the batch's, each metadata without the padding a stream has, as a client may send it.
+fn put_messages(handle: &[u8], batch: &RecordBatch) -> Vec<Vec<u8>> {
+    use teseladb_columns::ipc::{EncodedMessage, batch_messages, schema_message};
+    let unpadded = |m: EncodedMessage| {
+        let mut header = m.metadata;
+        for _ in 0..7 {
+            if header.last() == Some(&0) {
+                header.pop();
+            }
+        }
+        FlightData {
+            descriptor: None,
+            data_header: header,
+            app_metadata: vec![],
+            data_body: m.body,
+        }
+    };
+    let mut data = vec![unpadded(schema_message(&batch.schema()).expect("schema"))];
+    data.extend(batch_messages(batch).expect("batch").into_iter().map(unpadded));
+    data[0].descriptor = Some(FlightDescriptor::of_command(&Command::PreparedStatementQuery {
+        handle: handle.to_vec(),
+    }));
+    data.iter().map(FlightData::encode).collect()
+}
+
+fn prepare(service: &mut FlightService, engine: &mut Engine, query: &str) -> (Vec<u8>, Vec<u8>) {
+    let create = Action {
+        kind: ACTION_CREATE_PREPARED.into(),
+        body: Command::CreatePreparedStatementRequest { query: query.into() }.to_any(),
+    };
+    let results = messages(service.call("DoAction", &[create.encode()], engine).expect("created"));
+    let body = Action::decode_result(&results[0]).expect("Result");
+    let Ok(Command::CreatePreparedStatementResult { handle, parameter_schema, .. }) =
+        Command::from_any(&body)
+    else {
+        panic!("not a prepared statement");
+    };
+    (handle, parameter_schema)
+}
+
+/// 025 FR-076 (the contract's `DoPut` takes the parameters of a prepared statement): the statement announces one
+/// field per `$n`, `DoPut` binds a row of values with the types they come with (its metadata need not be padded),
+/// answers the handle, and the next `DoGet` runs with them; no rows unbind them.
+#[test]
+fn do_put_binds_the_parameters_a_prepared_statement_runs_with() {
+    use teseladb_sqlwire::flight::messages::decode_put_result;
+    let (mut service, mut engine) = (FlightService::default(), Engine::default());
+    let (handle, parameter_schema) =
+        prepare(&mut service, &mut engine, "SELECT n FROM t WHERE n = $1 AND s = $2");
+    let announced = schema_of_message(&parameter_schema).expect("schema of the parameters");
+    let names: Vec<&str> = announced.fields().iter().map(|f| f.name().as_str()).collect();
+    assert_eq!(names, ["$1", "$2"]);
+    let (_, none) = prepare(&mut service, &mut engine, "SELECT n FROM t");
+    assert!(none.is_empty(), "a statement without parameters announces none");
+    let values = RecordBatch::try_new(
+        Rc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Utf8, true),
+        ])),
+        vec![
+            Rc::new(teseladb_columns::array::Int32Array::from(vec![42])),
+            Rc::new(StringArray::from(vec![None::<&str>])),
+        ],
+    )
+    .expect("a batch");
+    let put = messages(
+        service.call("DoPut", &put_messages(&handle, &values), &mut engine).expect("bound"),
+    );
+    assert_eq!(decode_put_result(&put[0]), Ok(Some(handle.clone())));
+    let run = Command::PreparedStatementQuery { handle: handle.clone() };
+    let info = info_of(&mut service, &mut engine, &run).expect("planned");
+    let (schema, got) = fetch(&mut service, &mut engine, &info);
+    assert_eq!(schema.fields, rows_schema().fields);
+    assert_eq!(got.len(), 2);
+    assert_eq!(engine.ran_with.last(), Some(&vec![Value::Int64(42), Value::Null]));
+    // A DoPut with the schema and no rows unbinds them.
+    let empty = values.slice(0, 0);
+    service.call("DoPut", &put_messages(&handle, &empty), &mut engine).expect("unbound");
+    fetch(&mut service, &mut engine, &info);
+    assert_eq!(engine.ran_with.last(), Some(&Vec::new()));
+}
+
+#[test]
+fn do_put_refuses_parameters_that_do_not_fit_their_statement() {
+    let (mut service, mut engine) = (FlightService::default(), Engine::default());
+    let (handle, _) = prepare(&mut service, &mut engine, "SELECT n FROM t WHERE n = $1");
+    let one = |values: Vec<i64>| {
+        RecordBatch::try_new(
+            Rc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)])),
+            vec![Rc::new(Int64Array::from(values))],
+        )
+        .expect("a batch")
+    };
+    let code = |service: &mut FlightService, engine: &mut Engine, m: Vec<Vec<u8>>| {
+        service.call("DoPut", &m, engine).err().map(|s| s.code)
+    };
+    let two_rows = put_messages(&handle, &one(vec![1, 2]));
+    assert_eq!(code(&mut service, &mut engine, two_rows), Some(Code::InvalidArgument));
+    let two_columns = RecordBatch::try_new(
+        Rc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Int64, true),
+        ])),
+        vec![Rc::new(Int64Array::from(vec![1])), Rc::new(Int64Array::from(vec![2]))],
+    )
+    .expect("a batch");
+    let wrong = put_messages(&handle, &two_columns);
+    assert_eq!(code(&mut service, &mut engine, wrong), Some(Code::InvalidArgument));
+    let unknown = put_messages(b"nope", &one(vec![1]));
+    assert_eq!(code(&mut service, &mut engine, unknown), Some(Code::NotFound));
+    let mut cut = put_messages(&handle, &one(vec![1]));
+    let last = cut.len() - 1;
+    let mut damaged = FlightData::decode(&cut[last]).expect("FlightData");
+    damaged.data_body.truncate(1);
+    cut[last] = damaged.encode();
+    assert_eq!(code(&mut service, &mut engine, cut), Some(Code::InvalidArgument));
+    let no_descriptor = FlightData::default().encode();
+    assert_eq!(code(&mut service, &mut engine, vec![no_descriptor]), Some(Code::InvalidArgument));
+    assert_eq!(code(&mut service, &mut engine, Vec::new()), Some(Code::InvalidArgument));
+    let unsigned = RecordBatch::try_new(
+        Rc::new(Schema::new(vec![Field::new("a", DataType::UInt64, true)])),
+        vec![Rc::new(teseladb_columns::array::UInt64Array::from(vec![u64::MAX]))],
+    )
+    .expect("a batch");
+    let past = put_messages(&handle, &unsigned);
+    assert_eq!(code(&mut service, &mut engine, past), Some(Code::InvalidArgument));
 }
 
 fn create(service: &mut FlightService, engine: &mut Engine, query: String) -> Result<(), Status> {

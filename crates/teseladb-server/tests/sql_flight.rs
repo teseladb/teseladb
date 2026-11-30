@@ -268,13 +268,73 @@ fn cancel_flight_info_answers_cancelled_and_other_actions_are_not_served() {
     node.stop();
 }
 
+/// The contract's `DoPut` takes the parameters of a prepared statement (FR-076): the statement announces its `$1`,
+/// is described with it NULL, and runs with the value `DoPut` bound, of the type it came with.
+#[test]
+fn a_prepared_statement_runs_with_the_parameters_do_put_binds() {
+    use teseladb_columns::ipc::{batch_messages, schema_message, schema_of_message};
+    use teseladb_columns::schema::{Field, Schema};
+    use teseladb_sqlwire::flight::messages::decode_put_result;
+    let node = node();
+    let mut h2 = H2::connect(node.flight_addrs()[0]);
+    let create = Action {
+        kind: ACTION_CREATE_PREPARED.into(),
+        body: Command::CreatePreparedStatementRequest {
+            query: "SELECT _id FROM orders WHERE _id >= $1 ORDER BY _id".into(),
+        }
+        .to_any(),
+    };
+    let created = h2.call("DoAction", &[create.encode()], SHOP);
+    assert_eq!(created.status, 0, "{created:?}");
+    let body = Action::decode_result(&created.messages[0]).unwrap();
+    let Ok(Command::CreatePreparedStatementResult { handle, dataset_schema, parameter_schema }) =
+        Command::from_any(&body)
+    else {
+        panic!("not a prepared statement");
+    };
+    assert_eq!(schema_of_message(&dataset_schema).unwrap().field(0).name(), "_id");
+    assert_eq!(schema_of_message(&parameter_schema).unwrap().fields().len(), 1);
+    let values = RecordBatch::try_new(
+        std::rc::Rc::new(Schema::new(vec![Field::new("from", DataType::Int64, true)])),
+        vec![std::rc::Rc::new(Int64Array::from(vec![3]))],
+    )
+    .unwrap();
+    let schema = schema_message(&values.schema()).unwrap();
+    let mut data = vec![FlightData {
+        descriptor: Some(FlightDescriptor::of_command(&Command::PreparedStatementQuery {
+            handle: handle.clone(),
+        })),
+        data_header: schema.metadata,
+        app_metadata: Vec::new(),
+        data_body: schema.body,
+    }];
+    data.extend(batch_messages(&values).unwrap().into_iter().map(|m| FlightData {
+        descriptor: None,
+        data_header: m.metadata,
+        app_metadata: Vec::new(),
+        data_body: m.body,
+    }));
+    let messages: Vec<Vec<u8>> = data.iter().map(FlightData::encode).collect();
+    let put = h2.call("DoPut", &messages, SHOP);
+    assert_eq!(put.status, 0, "{put:?}");
+    assert_eq!(decode_put_result(&put.messages[0]), Ok(Some(handle.clone())));
+    let run = Command::PreparedStatementQuery { handle };
+    let (_, got) = info_and_fetch(&mut h2, &run, SHOP);
+    assert_eq!(got.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+    node.stop();
+}
+
 #[test]
 fn writes_errors_and_the_handshake_get_their_states() {
     let node = node();
     let mut h2 = H2::connect(node.flight_addrs()[0]);
     let write = Command::StatementUpdate { query: "DELETE FROM orders".into() };
     assert_eq!(info(&mut h2, &write, SHOP).status, Code::Unimplemented as i32);
-    assert_eq!(h2.call("DoPut", &[Vec::new()], SHOP).status, Code::Unimplemented as i32);
+    let put_write = FlightData {
+        descriptor: Some(FlightDescriptor::of_command(&write)),
+        ..FlightData::default()
+    };
+    assert_eq!(h2.call("DoPut", &[put_write.encode()], SHOP).status, Code::Unimplemented as i32);
     let syntax = Command::StatementQuery { query: "SELEC 1".into() };
     assert_eq!(info(&mut h2, &syntax, SHOP).status, Code::InvalidArgument as i32);
     let handshake = h2.call("Handshake", &[Vec::new()], &[]);

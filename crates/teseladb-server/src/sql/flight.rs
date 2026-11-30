@@ -694,10 +694,11 @@ struct NodeFlight {
 }
 
 impl NodeFlight {
-    /// Runs `text` with its cursor asked for as Arrow (FR-076): the statement's batches come with its types.
-    fn start(&mut self, text: &str) -> Result<Started, Failure> {
+    /// Runs `text` with the values of its parameters and its cursor asked for as Arrow (FR-076): the statement's
+    /// batches come with its types.
+    fn start(&mut self, text: &str, parameters: Vec<Value>) -> Result<Started, Failure> {
         let first = Some(ports::ARROW_FIRST_BATCH);
-        let mut command = ports::arrow_command(text, Vec::new(), first, None);
+        let mut command = ports::arrow_command(text, parameters, first, None);
         if let Some(ms) = self.max_time_ms {
             command.push("maxTimeMS", i64::try_from(ms).unwrap_or(i64::MAX));
         }
@@ -710,9 +711,11 @@ impl NodeFlight {
         self.exec.borrow_mut().run(db, command)
     }
 
-    /// The schema of the result of `text`, from the message its cursor gives first, without reading a table when it
-    /// is a query.
-    fn schema_of(&mut self, text: &str) -> Result<SchemaRef, Failure> {
+    /// The schema of the result of `text`, which takes `parameters`, from the message its cursor gives first,
+    /// without reading a table when it is a query: its parameters are NULL there, as the BI port describes one. A
+    /// statement that is not a query and takes parameters cannot run without them: its rows are described when it
+    /// runs.
+    fn schema_of(&mut self, text: &str, parameters: usize) -> Result<SchemaRef, Failure> {
         let unreadable = |e: teseladb_columns::error::ArrowError| Failure {
             code: teseladb_wire::error::INTERNAL_ERROR.code,
             message: e.to_string(),
@@ -720,13 +723,16 @@ impl NodeFlight {
             labels: Vec::new(),
         };
         if is_query(text)
-            && let Ok(mut started) = self.start(&describe_text(text))
+            && let Ok(mut started) = self.start(&describe_text(text), vec![Value::Null; parameters])
         {
             let schema = ports::arrow_schema_of(&started.cursor);
             started.cursor.close(&mut *self.exec.borrow_mut());
             return schema.map_err(unreadable);
         }
-        let started = self.start(text)?;
+        if parameters > 0 {
+            return Ok(Rc::new(Schema::empty()));
+        }
+        let started = self.start(text, Vec::new())?;
         let schema = ports::arrow_schema_of(&started.cursor);
         self.drop_kept();
         self.kept = Some((text.to_owned(), started));
@@ -776,30 +782,53 @@ fn quoted(name: &str) -> String {
 
 impl FlightEngine for NodeFlight {
     fn describe(&mut self, sql: &str) -> Result<SchemaRef, Status> {
-        self.schema_of(sql).map_err(|f| status_of(&f))
+        let parameters = self.parameters(sql)?;
+        self.schema_of(sql, parameters).map_err(|f| status_of(&f))
     }
 
-    fn run(&mut self, sql: &str) -> Result<Batches, Status> {
+    fn parameters(&self, sql: &str) -> Result<usize, Status> {
+        // The count is the highest `$n` of the client's text: checked before anything of its size is made.
+        let count = ports::parameter_count(sql);
+        teseladb_sqlwire::connection::check_parameters(count)
+            .map_err(|e| Status::new(Code::InvalidArgument, e.message))?;
+        Ok(count)
+    }
+
+    fn run(
+        &mut self,
+        sql: &str,
+        parameters: &[teseladb_sqlwire::types::Value],
+    ) -> Result<(SchemaRef, Batches), Status> {
+        let values = || parameters.iter().map(ports::bson_param).collect::<Vec<_>>();
         let ran = match self.kept.take() {
-            Some((text, started)) if text == sql => Ok(started),
+            Some((text, started)) if text == sql && parameters.is_empty() => Ok(started),
             Some((_, mut started)) => {
                 started.cursor.close(&mut *self.exec.borrow_mut());
-                self.start(sql)
+                self.start(sql, values())
             }
-            None => self.start(sql),
+            None => self.start(sql, values()),
         };
         // Each statement goes to the audit log with the port's transport (FR-078).
         let failed = ran.as_ref().err().map(Failure::sqlstate);
         let db = self.db.clone();
         self.exec.borrow_mut().audit_statement(Transport::Flight, &db, sql, failed);
-        let started = ran.map_err(|f| status_of(&f))?;
-        Ok(Box::new(BatchIter {
+        let mut started = ran.map_err(|f| status_of(&f))?;
+        // The stream's schema is the one the statement's cursor gives first, the schema of its batches.
+        let schema = match ports::arrow_schema_of(&started.cursor) {
+            Ok(schema) => schema,
+            Err(e) => {
+                started.cursor.close(&mut *self.exec.borrow_mut());
+                return Err(internal(e));
+            }
+        };
+        let batches: Batches = Box::new(BatchIter {
             exec: self.exec.clone(),
             rows: ArrowRows::default(),
             cursor: started.cursor,
             ready: std::collections::VecDeque::new(),
             done: false,
-        }))
+        });
+        Ok((schema, batches))
     }
 
     fn catalog(&self) -> String {
@@ -832,7 +861,7 @@ impl FlightEngine for NodeFlight {
                 }
                 let kind = if text_of(&entry, "type") == "view" { "VIEW" } else { "TABLE" };
                 let text = format!("SELECT * FROM {}.{}", quoted(&db), quoted(&name));
-                let columns = match self.start(&describe_text(&text)) {
+                let columns = match self.start(&describe_text(&text), Vec::new()) {
                     Ok(mut started) => {
                         let schema = ports::arrow_schema_of(&started.cursor);
                         started.cursor.close(&mut *self.exec.borrow_mut());
@@ -955,7 +984,8 @@ mod tests {
         assert!(limit > grpc::DEFAULT_MAX_INCOMING);
         let call = grpc::call_of(&request, limit).expect("taken");
         assert_eq!(call.messages[0].len(), 5 << 20);
-        let refused = grpc::call_of(&request, grpc::DEFAULT_MAX_INCOMING).expect_err("the old limit");
+        let refused =
+            grpc::call_of(&request, grpc::DEFAULT_MAX_INCOMING).expect_err("the old limit");
         assert_eq!(refused.code, Code::ResourceExhausted);
     }
 
