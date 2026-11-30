@@ -392,7 +392,7 @@ fn debug_text(e: impl std::fmt::Debug) -> String {
 }
 
 /// Runs `op` on node `a`.
-pub fn run_op(a: &NodeAdmin, op: Op) -> Answer {
+pub fn run_op(a: &NodeAdmin, op: Op, caller: Option<&teseladb_auth::users::UserName>) -> Answer {
     match op {
         Op::Start(at) => {
             let Some(view) = a.ask(0, NodeMsg::View).filter(|v| v.bootstrapped) else {
@@ -520,17 +520,12 @@ pub fn run_op(a: &NodeAdmin, op: Op) -> Answer {
                 false => e,
             })?;
             // Written now, under the audit filter of before the restore: an `auditConfig` it set
-            // applies later (each node's refresh), so it cannot hide the restore itself.
+            // applies later (each node's refresh), so it cannot hide the restore itself. They
+            // name the port's caller, the user of its client certificate.
             let shared: &teseladb_wire::commands::Shared = &a.handle.sessions;
-            for (atype, param) in events {
-                teseladb_wire::commands::audit::record_system(
-                    shared,
-                    [0; 16],
-                    crate::clock::wall_ms(),
-                    atype,
-                    param,
-                );
-            }
+            let client = teseladb_wire::commands::audit::admin_client(caller);
+            let now = crate::clock::wall_ms();
+            teseladb_wire::commands::audit::record_for(shared, &client, now, events, 0);
             let kept = kept.into_iter().map(Value::String).collect();
             Ok(Document::new().with("ok", 1.0).with(KEPT_PARAMETERS, Value::Array(kept)))
         }
