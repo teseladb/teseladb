@@ -296,6 +296,8 @@ fn own_fields(name: &str) -> Option<&'static [&'static str]> {
             "flags",
             // The archive rule as `listCollections` shows it (025 FR-060, FR-068).
             "archive",
+            // The declared SQL schema as `listCollections` shows it (025 FR-019).
+            "sqlSchema",
         ],
         "drop" => &["collectionUUID"],
         "renameCollection" => &["to", "dropTarget", "stayTemp", "collectionUUID"],

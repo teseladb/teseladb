@@ -339,6 +339,10 @@ fn map_reduce_create_and_rename_need_their_sources_and_targets() {
     );
     let none = doc(&[("create", "p".into()), ("archive", Value::Null)]);
     assert_eq!(of(&none), of(&plain));
+    // So does a declared SQL schema, which `sqlSetSchema` sets with `collMod` (025 FR-019).
+    let schema = Value::Document(doc(&[("version", 1.into())]));
+    let declared = doc(&[("create", "p".into()), ("sqlSchema", schema)]);
+    assert_eq!(of(&declared), of(&archived));
 
     let (from, to) = (Target::collection("a", "x"), Target::collection("a", "y"));
     let mut copy = needs(&from, &[A::Find, A::DropCollection]);

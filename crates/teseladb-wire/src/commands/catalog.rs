@@ -292,6 +292,11 @@ pub fn create<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Com
         Some(given) => super::coll_mod_kinds::create_archive(ctx.backend, given)?,
         None => None,
     };
+    // So is a declared SQL schema (025 FR-019), checked as `sqlSetSchema` checks it.
+    let sql_schema = match options.remove(super::sql_schema::SQL_SCHEMA_OPTION) {
+        Some(given) => super::sql_schema::create_schema(ctx, &given)?,
+        None => None,
+    };
     super::fle::check_create(&ns.coll, &mut options)?;
     let now_secs = i64::try_from(ctx.backend.wall_ms() / 1000).unwrap_or(i64::MAX);
     let asked = kinds::check(&ns, &options, now_secs)?;
@@ -388,6 +393,9 @@ pub fn create<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Com
             if let Some(rule) = &archive {
                 let cmd = super::coll_mod_kinds::archive_rule(ctx.backend, &c, rule, false)?;
                 ctx.backend.catalog_write(cmd)?;
+            }
+            if let Some(record) = sql_schema {
+                super::sql_schema::declare_created(ctx.backend, c.id, record)?;
             }
             Ok(Document::new().with("ok", 1.0))
         }
@@ -1024,6 +1032,9 @@ pub fn list_collections<B: Backend + ?Sized>(
             let mut options = options_of(&c)?;
             if let Some(a) = super::coll_mod_kinds::archive_doc(ctx.backend, c.id) {
                 options.push(super::coll_mod_kinds::ARCHIVE, a);
+            }
+            if let Some(s) = super::sql_schema::listed_schema(ctx.backend, c.id) {
+                options.push(super::sql_schema::SQL_SCHEMA_OPTION, s);
             }
             d.push("options", options);
             let uuid = Value::Binary { subtype: 4, bytes: c.uuid.to_vec() };

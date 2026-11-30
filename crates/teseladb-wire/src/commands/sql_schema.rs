@@ -149,6 +149,58 @@ pub fn sql_set_schema<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Docum
     Ok(Document::new().with("ok", 1.0))
 }
 
+/// The option of `create`, and of a collection's options in `listCollections`, with its declared schema
+/// `{ version: 1, jsonSchema }` (decision of 30-11-2026): the reference dump tool keeps a collection's listed options
+/// and the reference restore tool gives them to `create`, so a declared schema goes through a dump.
+pub const SQL_SCHEMA_OPTION: &str = "sqlSchema";
+
+/// What `listCollections` shows of collection `id`'s SQL schema: the declared one, as `sqlSetSchema` took it; none
+/// for a schema of the validator or of a sample, which the restored collection computes again.
+pub fn listed_schema<B: Backend + ?Sized>(backend: &mut B, id: u32) -> Option<Document> {
+    let record = backend.sql_schema(id)?.schema?;
+    if record.source != SqlSchemaSource::Declared {
+        return None;
+    }
+    schema_document(&record).ok()
+}
+
+/// The declared schema `create`'s [`SQL_SCHEMA_OPTION`] `given` asks for, checked as `sqlSetSchema` checks it, before
+/// the collection is created: `None` for `null` or an empty document, which declare nothing. The privilege
+/// (`collMod`) is the command's rule's.
+///
+/// # Errors
+///
+/// What `sqlSetSchema` answers: 59 with `sqlEnabled` off, 115 while a node does not read the SQL's records, 14 for
+/// another type and 2 for a schema outside the table of types.
+pub fn create_schema<B: Backend + ?Sized>(
+    ctx: &mut Ctx<'_, B>,
+    given: &Value,
+) -> Result<Option<SqlSchemaRecord>, CommandError> {
+    let schema = match given {
+        Value::Null => return Ok(None),
+        Value::Document(d) if d.is_empty() => return Ok(None),
+        Value::Document(d) => d,
+        _ => return Err(CommandError::new(TYPE_MISMATCH, "sqlSchema must be an object")),
+    };
+    enabled(ctx, SQL_SET_SCHEMA)?;
+    declared_record(schema).map(Some)
+}
+
+/// Declares `record` as the schema of collection `id`, which `create` has just made: its first version.
+///
+/// # Errors
+///
+/// What proposing the record gives.
+pub fn declare_created<B: Backend + ?Sized>(
+    backend: &mut B,
+    id: u32,
+    record: SqlSchemaRecord,
+) -> Result<(), CommandError> {
+    let request = backend.random();
+    let expected_version = backend.sql_schema(id).map_or(0, |e| e.version);
+    backend.propose_sql_schema(id, expected_version, Some(record), request)
+}
+
 /// The record of a declared `schema`: `{ version: 1, jsonSchema }`.
 fn declared_record(schema: &Document) -> Result<SqlSchemaRecord, CommandError> {
     let version_one = match schema.get("version") {
