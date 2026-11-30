@@ -244,7 +244,9 @@ fn prefilter_of(schema: &Schema, filter: &Expr) -> Option<Document> {
     };
     // `$ne` lets through the documents without the field, which SQL leaves out: still more, never fewer.
     let field = schema.field_with_name(&column.name).ok()?;
-    if field.name() == DOC_COLUMN {
+    // A name with a dot is a path to a query filter, and one starting with `$` an operator: the filter would read
+    // another field or fail, never the column.
+    if field.name() == DOC_COLUMN || field.name().contains('.') || field.name().starts_with('$') {
         return None;
     }
     let value = bson_of(literal)?;

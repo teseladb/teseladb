@@ -385,3 +385,34 @@ fn a_time_series_is_read_by_its_measurements() {
     assert_eq!(request.unpack, Some(("at".to_owned(), Some("country".to_owned()))));
     assert!(!request.columns_serve);
 }
+
+#[test]
+fn a_filter_on_a_field_whose_name_is_a_path_or_an_operator_stays_out_of_the_bytes() {
+    let schema = SqlSchema::new(
+        vec![
+            Field::new("a.b", DataType::Int64, true),
+            Field::new("$x", DataType::Int64, true),
+            Field::new("n", DataType::Int64, true),
+        ],
+        Source::Declared,
+    );
+    let source = CollectionSource::new(
+        TableName::new("shop", "odd"),
+        Rc::new(schema.table_schema()),
+        TableKind::Collection,
+    );
+    let dotted = teseladb_sqlplan::expr::ident("a.b").eq(lit(1_i64));
+    let dollar = teseladb_sqlplan::expr::ident("$x").eq(lit(1_i64));
+    let plain = col("n").eq(lit(1_i64));
+    let answers = source.supports_filters_pushdown(&[&dotted, &dollar, &plain]).unwrap();
+    assert_eq!(
+        answers,
+        vec![
+            TableProviderFilterPushDown::Unsupported,
+            TableProviderFilterPushDown::Unsupported,
+            TableProviderFilterPushDown::Inexact,
+        ]
+    );
+    let request = scan_request(&source, None, &[dotted, dollar], None);
+    assert_eq!(request.prefilter, None);
+}
