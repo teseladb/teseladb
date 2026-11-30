@@ -3,6 +3,7 @@
 mod common;
 
 mod aead;
+mod blake;
 mod curve25519;
 mod drbg;
 mod ec;

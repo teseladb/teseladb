@@ -827,6 +827,23 @@ impl CompactJob {
         self.out.as_mut().expect("an output in hand").history = Some((number, writer));
     }
 
+    /// Drops the newest version kept at or below the threshold of `key` when it is a document a
+    /// released window covers (025 FR-065): the versions under it already go.
+    fn drop_released(&self, key: &[u8], keep: &mut [bool]) {
+        let Some(threshold) = self.gc.threshold(key) else { return };
+        let newest = self
+            .versions
+            .iter()
+            .zip(keep.iter())
+            .position(|((c, _), k)| *k && c.ts <= threshold && c.kind == Kind::Put);
+        let Some(i) = newest else { return };
+        if let (_, Val::Inline(value)) = &self.versions[i]
+            && self.gc.drops(key, value)
+        {
+            keep[i] = false;
+        }
+    }
+
     /// Decides the versions of the key in hand and writes the ones that stay.
     fn finish_key(&mut self, next_file: &mut u64) {
         let Some(key) = self.key.take() else { return };
@@ -840,7 +857,19 @@ impl CompactJob {
                 .map(|c| c.kind != Kind::Retract || (!self.links.is_empty() && !c.shadowed))
                 .collect(),
             None => {
-                gc::keep(&key, &cands, self.gc.threshold(&key), &self.hiding, self.plan.bottommost)
+                let mut keep = gc::keep(
+                    &key,
+                    &cands,
+                    self.gc.threshold(&key),
+                    &self.hiding,
+                    self.plan.bottommost,
+                );
+                // A released document goes only into the last level, where no older version is
+                // left below to show again (025 FR-065).
+                if self.plan.bottommost && !self.gc.released().is_empty() {
+                    self.drop_released(&key, &mut keep);
+                }
+                keep
             }
         };
         let versions = std::mem::take(&mut self.versions);

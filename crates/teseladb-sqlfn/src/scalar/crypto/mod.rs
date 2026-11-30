@@ -7,8 +7,6 @@ use teseladb_sqlplan::expr::ScalarUDF;
 
 /// The functions and helpers of `basic`.
 pub mod basic;
-/// The BLAKE2 and BLAKE3 digests.
-pub mod blake;
 /// The functions and helpers of `digest`.
 pub mod digest;
 /// The functions and helpers of `md5`.

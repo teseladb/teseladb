@@ -22,17 +22,89 @@ use teseladb_keys::Hlc;
 use crate::entry::{Kind, RangeTombstone};
 use crate::lsm::CLEARED;
 
-/// GC thresholds by key range (005 gives them per range).
+/// A window of dates a range released to the cold tier (025 FR-065), handed once the range's GC
+/// threshold passed the mark of its `Release`: a compaction into the last level drops the newest
+/// version at or below the threshold of each document of `[start, end)` whose rule field `field`
+/// is a date in `[low, high)`. No read at or above the threshold sees those documents in local
+/// storage any more; they are read from the archived file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleasedDrop {
+    /// First key of the released span.
+    pub start: Vec<u8>,
+    /// End of the span (excluded).
+    pub end: Vec<u8>,
+    /// The rule's date field, a dotted path.
+    pub field: String,
+    /// First date of the window, in milliseconds since the epoch.
+    pub low: i64,
+    /// First date past the window.
+    pub high: i64,
+}
+
+/// The date of path `field` in stored document `doc` (without its tag), when it is a date.
+fn date_at(doc: &[u8], field: &str) -> Option<i64> {
+    let mut d = teseladb_keys::stored::raw(doc).ok()?;
+    let mut steps = field.split('.').peekable();
+    while let Some(step) = steps.next() {
+        match (d.get(step)?, steps.peek()) {
+            (teseladb_bson::RawValue::DateTime(ms), None) => return Some(ms),
+            (teseladb_bson::RawValue::Document(inner), Some(_)) => d = inner,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// GC thresholds by key range (005 gives them per range), and the windows the ranges released.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GcTable {
     ranges: Vec<(Vec<u8>, Vec<u8>, Hlc)>,
+    released: Vec<ReleasedDrop>,
 }
 
 impl GcTable {
     /// A table from `(start, end, threshold)` entries over disjoint ranges.
     pub fn new(mut ranges: Vec<(Vec<u8>, Vec<u8>, Hlc)>) -> GcTable {
         ranges.sort_by(|a, b| a.0.cmp(&b.0));
-        GcTable { ranges }
+        GcTable { ranges, released: Vec::new() }
+    }
+
+    /// This table with `drops` as the released windows of the range whose keys are `within`,
+    /// in place of those it had there (025 FR-065).
+    #[must_use]
+    pub fn with_released(&self, within: (&[u8], &[u8]), drops: Vec<ReleasedDrop>) -> GcTable {
+        let (start, end) = within;
+        let mut released: Vec<ReleasedDrop> = self
+            .released
+            .iter()
+            .filter(|d| !(start <= d.start.as_slice() && d.start.as_slice() < end))
+            .cloned()
+            .collect();
+        released.extend(drops);
+        released.sort_by(|a, b| (&a.start, a.low).cmp(&(&b.start, b.low)));
+        GcTable { ranges: self.ranges.clone(), released }
+    }
+
+    /// The released windows handed.
+    #[must_use]
+    pub fn released(&self) -> &[ReleasedDrop] {
+        &self.released
+    }
+
+    /// Whether `value`, the stored value of a version of `key`, is a document a released window
+    /// covers. A value in a value file is not read here and stays.
+    pub(crate) fn drops(&self, key: &[u8], value: &[u8]) -> bool {
+        if self.released.is_empty() || value.first() != Some(&crate::DOCUMENT_VALUE) {
+            return false;
+        }
+        let mut dates = self
+            .released
+            .iter()
+            .filter(|d| d.start.as_slice() <= key && key < d.end.as_slice())
+            .peekable();
+        let Some(first) = dates.peek() else { return false };
+        let Some(date) = date_at(&value[1..], &first.field) else { return false };
+        dates.any(|d| d.low <= date && date < d.high)
     }
 
     /// This table with `ts` as the threshold of `intervals`: the entries they overlap keep their
@@ -46,7 +118,7 @@ impl GcTable {
         ranges.extend(
             intervals.iter().filter(|(s, e)| s < e).map(|(s, e)| (s.clone(), e.clone(), ts)),
         );
-        GcTable::new(ranges)
+        GcTable { released: self.released.clone(), ..GcTable::new(ranges) }
     }
 
     /// The lowest threshold of the table, if it has any.

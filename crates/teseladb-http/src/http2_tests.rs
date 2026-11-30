@@ -382,6 +382,46 @@ fn streamed_answers_send_headers_then_data() {
     assert_eq!(c.conn.send_headers(9, 200, &[], true), Err(SendError::Closed));
 }
 
+/// Trailers end an answer after its data, also when the data waits for window, and their block is encoded when
+/// it goes (025 FR-076, the status of a gRPC call).
+#[test]
+fn trailers_go_after_the_data_and_end_the_stream() {
+    let mut c = Client::with(Settings::default(), &[(setting::INITIAL_WINDOW_SIZE, 10)]);
+    request(&c.get(1, "/svc/M"));
+    c.conn
+        .send_headers(1, 200, &[("content-type".into(), "application/grpc".into())], false)
+        .expect("headers");
+    c.conn.send_data(1, &[5u8; 25], false).expect("data");
+    let status = [("grpc-status".to_owned(), "0".to_owned())];
+    c.conn.send_trailers(1, &status).expect("trailers");
+    let out = c.out();
+    let kinds: Vec<(u8, u8)> = out.iter().map(|f| (f.kind, f.flags)).collect();
+    assert_eq!(
+        kinds,
+        [(kind::HEADERS, flag::END_HEADERS), (kind::DATA, 0)],
+        "the trailers wait for the data"
+    );
+    // Another answer between them: the peer's table of fields must follow the order the blocks arrive in.
+    request(&c.get(3, "/"));
+    c.conn.respond(3, 200, &[("x-other".into(), "v".into())], &[]).expect("respond");
+    c.conn.feed(&raw(kind::WINDOW_UPDATE, 0, 1, &100u32.to_be_bytes()));
+    let out = c.out();
+    let kinds: Vec<(u8, u8, u32)> = out.iter().map(|f| (f.kind, f.flags, f.stream)).collect();
+    assert_eq!(
+        kinds,
+        [
+            (kind::HEADERS, flag::END_HEADERS | flag::END_STREAM, 3),
+            (kind::DATA, 0, 1),
+            (kind::HEADERS, flag::END_HEADERS | flag::END_STREAM, 1)
+        ]
+    );
+    let other = out[0].payload.clone();
+    let trailers = out[2].payload.clone();
+    assert!(c.fields(&other).contains(&("x-other".into(), "v".into())));
+    assert_eq!(c.fields(&trailers), [("grpc-status".to_owned(), "0".to_owned())]);
+    assert_eq!(c.conn.send_trailers(1, &status), Err(SendError::Closed));
+}
+
 #[test]
 fn ping_settings_goaway_and_reset() {
     let mut c = Client::new();

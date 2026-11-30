@@ -525,7 +525,9 @@ name = "teseladb-sqlwire"
 version = "0.1.0"
 dependencies = [
  "teseladb-auth",
+ "teseladb-columns",
  "teseladb-crypto",
+ "teseladb-http",
  "teseladb-names",
  "teseladb-sqltest",
 ]

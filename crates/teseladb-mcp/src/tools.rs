@@ -170,6 +170,12 @@ pub const TOOLS: &[Tool] = &[
         &["documents", "aggResultsCount", "appliedLimits"],
     ),
     read(
+        "sql",
+        "Run a read-only SQL statement on a database (SELECT, WITH, EXPLAIN, SHOW); its rows come as data.",
+        &[DB, req("query", Kind::Str), BYTES],
+        &["rows", "rowsCount", "appliedLimits"],
+    ),
+    read(
         "count",
         "Count the documents of a collection that match a query.",
         &[DB, COLL, opt("query", Kind::Obj)],

@@ -12,6 +12,7 @@ pub mod aes;
 mod arch;
 pub mod at_rest;
 mod bigint;
+pub mod blake;
 pub mod chacha20poly1305;
 pub mod ct;
 pub mod curve25519;

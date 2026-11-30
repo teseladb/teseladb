@@ -51,6 +51,14 @@ impl Lsm {
         self.refresh_gc();
     }
 
+    /// Sets the windows a range released (025 FR-065) whose `Release` is at or below its GC
+    /// threshold, in place of those handed before for its keys `within`: compactions into the
+    /// last level drop their documents from now on.
+    pub fn set_released(&mut self, within: (&[u8], &[u8]), drops: Vec<crate::gc::ReleasedDrop>) {
+        self.gc_handed = self.gc_handed.with_released(within, drops);
+        self.refresh_gc();
+    }
+
     /// Sets `threshold` as the GC threshold of one range's `intervals`, leaving the thresholds
     /// handed for other keys as they are; like [`Lsm::set_gc_thresholds`], it waits for the
     /// ingestion over the intervals of a clearing.

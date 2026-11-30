@@ -11,6 +11,7 @@ pub mod connection;
 pub mod engine;
 pub mod errors;
 mod extended;
+pub mod flight;
 pub mod messages;
 pub mod simple;
 pub mod startup;

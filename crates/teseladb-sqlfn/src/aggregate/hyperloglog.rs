@@ -119,19 +119,7 @@ where
 /// Compute `index` and `rho` (register value) for a precomputed hash, exactly as
 /// [`HyperLogLog::add_hashed`] does.
 #[inline]
-fn spread(mut hash: u64) -> u64 {
-    hash ^= hash >> 33;
-    hash = hash.wrapping_mul(0xff51_afd7_ed55_8ccd);
-    hash ^= hash >> 33;
-    hash = hash.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
-    hash ^ (hash >> 33)
-}
-
-#[inline]
 pub(crate) fn register_for_hash(hash: u64) -> (usize, u8) {
-    // The node's keyed hash of a number is not spread evenly over the low bits a register is chosen by and the
-    // trailing zeros it counts; the final mix of a 64-bit MurmurHash3 spreads every bit of it over all of them.
-    let hash = spread(hash);
     let index = (hash & HLL_P_MASK) as usize;
     let rho = (((hash >> HLL_P) | (1_u64 << HLL_Q)).trailing_zeros() + 1) as u8;
     (index, rho)

@@ -282,6 +282,17 @@ pub trait RangeState {
     /// The next local identifier the range gives a new document (009 FR-023). Without a default,
     /// so a wrapping state machine hands it on.
     fn next_local_id(&self) -> u32;
+    /// The windows the range released whose `Release` is at or below its GC threshold (025
+    /// FR-065): the compaction drops their documents.
+    fn released_drops(&self) -> Vec<teseladb_lsm::ReleasedDrop> {
+        Vec::new()
+    }
+
+    /// The cold tier's state, for the published view, when the range has a cut (025 FR-065).
+    fn shared_archive(&self) -> Option<Arc<Archive>> {
+        None
+    }
+
     /// Whether a write fence holds `key` (018, [`crate::fence`]).
     fn fenced(&self, _key: &[u8]) -> bool {
         false
@@ -374,8 +385,9 @@ pub struct RangeSm {
     recent_from: u64,
     /// The next local identifier of a new document (009 FR-023): past every one a write gave.
     next_local: u32,
-    /// The cold tier's cuts and released windows (025 FR-065).
-    archive: Archive,
+    /// The cold tier's cuts and released windows (025 FR-065), shared with the leader's
+    /// published view and replaced, never changed in place.
+    archive: Arc<Archive>,
 }
 
 /// What a `Write` carries besides its versions: its idempotence record, and its change of the
@@ -656,7 +668,7 @@ impl RangeSm {
             recent_from: applied,
             fences: s.fences,
             next_local: s.next_local,
-            archive: s.archive,
+            archive: Arc::new(s.archive),
         }
     }
 
@@ -1150,7 +1162,7 @@ impl RangeSm {
         self.last_split = ctx.index;
         self.cut = Some(new_range);
         self.fences = left_fences;
-        self.archive = left_archive;
+        self.archive = Arc::new(left_archive);
         Ok(())
     }
 
@@ -1238,7 +1250,7 @@ impl RangeSm {
         (self.gc_threshold, self.last_mark, self.live) = (gc, mark, live);
         self.merged = Some((right, merge));
         self.fences = fences;
-        self.archive = archive;
+        self.archive = Arc::new(archive);
         self.last_split = ctx.index;
         Ok(RangeOutput::Merged { right, merge })
     }
@@ -1259,7 +1271,7 @@ impl RangeSm {
         let Ok(archive) = next else { return Ok(RangeOutput::ArchiveRefused) };
         let (key, value) = (local_key(self.range, ARCHIVE), archive.encode());
         self.write(ctx.index, ctx.ts, &[EntryWrite { key: &key, kind: Kind::Put, value: &value }])?;
-        self.archive = archive;
+        self.archive = Arc::new(archive);
         Ok(RangeOutput::Applied { ts: ctx.ts })
     }
 
@@ -1385,6 +1397,28 @@ impl RangeState for RangeSm {
 
     fn closed_mark(&self) -> Option<(Hlc, u64)> {
         self.closed
+    }
+
+    fn shared_archive(&self) -> Option<Arc<Archive>> {
+        (!self.archive.is_empty()).then(|| Arc::clone(&self.archive))
+    }
+
+    fn released_drops(&self) -> Vec<teseladb_lsm::ReleasedDrop> {
+        let mut out = Vec::new();
+        for f in self.archive.frozen() {
+            for r in f.released.iter().filter(|r| r.mark <= self.gc_threshold) {
+                // An open end is the range's own.
+                let end = if r.span.1.is_empty() { self.end.clone() } else { r.span.1.clone() };
+                out.push(teseladb_lsm::ReleasedDrop {
+                    start: r.span.0.clone(),
+                    end,
+                    field: f.field.clone(),
+                    low: r.low,
+                    high: r.high,
+                });
+            }
+        }
+        out
     }
 
     fn fenced(&self, key: &[u8]) -> bool {
@@ -1643,7 +1677,7 @@ impl StateMachine for RangeSm {
         self.cut = cut;
         self.fences = fences;
         self.next_local = next_local;
-        self.archive = archive;
+        self.archive = Arc::new(archive);
         // The snapshot does not carry the counts yet (007 T073, step 4): they are estimated from
         // its index until a recount.
         self.counts = Arc::new(Counts::unknown(applied));

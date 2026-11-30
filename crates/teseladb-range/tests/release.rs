@@ -191,6 +191,12 @@ fn a_release_notes_the_next_window_below_the_cut_and_reads_hide_it_from_its_mark
     assert_eq!(a.block(b"\x01d", b"\x01e", Some((10, 400)), ts(14)), Hide::All);
     assert_eq!(a.block(b"\x01d", b"\x01e", Some((10, 400)), ts(13)), Hide::Nothing);
     assert_eq!(a.block(b"\x01d", b"\x01e", Some((400, 600)), ts(14)), Hide::Each);
+    // A reader holding the stored value asks the same of it.
+    let stored = |ms: i64| [&[DOCUMENT_VALUE][..], &dated(ms)].concat();
+    assert!(a.hides_stored(b"\x01d", &stored(100), ts(14)));
+    assert!(!a.hides_stored(b"\x01d", &stored(600), ts(14)));
+    assert!(!a.hides_stored(b"\x01d", &stored(100), ts(13)));
+    assert!(!a.hides_stored(b"\x01d", &[teseladb_lsm::HISTORY_VALUE, 1], ts(14)));
     // The next window starts where this one ends.
     assert_eq!(apply(&mut sm, G, 7, ts(16), &release(FROM, TO, 500, CUT, 2)), applied(16));
 }
@@ -289,6 +295,23 @@ fn a_split_cuts_the_released_spans_and_a_merge_joins_them() {
     let a = sm.archive();
     assert!(a.hides(b"\x01d", 100, ts(15)) && a.hides(b"\x01k", 100, ts(15)));
     assert_eq!(a.cut_of(b"\x01d"), Some(("t", 2 * CUT)), "the higher cut");
+}
+
+#[test]
+fn the_compaction_gets_a_window_once_the_gc_threshold_passes_its_release() {
+    use teseladb_range::sm::RangeState;
+    let mut core = Core::new();
+    let mut sm = core.open(G, START, END);
+    apply(&mut sm, G, 1, ts(10), &freeze(CUT));
+    apply(&mut sm, G, 2, ts(20), &release(FROM, TO, FIRST, 500, 1));
+    assert!(sm.released_drops().is_empty(), "no threshold yet");
+    apply(&mut sm, G, 3, ts(21), &Command::SetGcThreshold { ts: ts(19) });
+    assert!(sm.released_drops().is_empty(), "below the release's mark");
+    apply(&mut sm, G, 4, ts(22), &Command::SetGcThreshold { ts: ts(20) });
+    let drops = sm.released_drops();
+    assert_eq!(drops.len(), 1);
+    assert_eq!((drops[0].start.as_slice(), drops[0].end.as_slice()), (FROM, TO));
+    assert_eq!((drops[0].field.as_str(), drops[0].low, drops[0].high), ("t", FIRST, 500));
 }
 
 #[test]

@@ -10,6 +10,7 @@
     {"tool": "count", "arguments": {"connectionId": "{conn}", "database": "{db}", "collection": "c", "query": {}}},
     {"tool": "aggregate", "arguments": {"connectionId": "{conn}", "database": "{db}", "collection": "c", "pipeline": [{"$group": {"_id": null, "n": {"$sum": "$a"}}}]}},
     {"tool": "aggregate-db", "arguments": {"connectionId": "{conn}", "database": "{db}", "pipeline": [{"$documents": [{"x": 1}]}]}},
+    {"tool": "sql", "arguments": {"connectionId": "{conn}", "database": "{db}", "query": "SELECT a FROM c"}},
     {"tool": "update-many", "arguments": {"connectionId": "{conn}", "database": "{db}", "collection": "c", "filter": {"a": 1}, "update": {"$set": {"b": true}}}},
     {"tool": "create-index", "arguments": {"connectionId": "{conn}", "database": "{db}", "collection": "c", "name": "a_1", "definition": [{"type": "classic", "keys": {"a": 1}}]}},
     {"tool": "collection-indexes", "arguments": {"connectionId": "{conn}", "database": "{db}", "collection": "c"}},
