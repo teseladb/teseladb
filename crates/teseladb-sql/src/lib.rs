@@ -3,8 +3,12 @@
 #![forbid(unsafe_code)]
 
 pub mod catalog;
+pub mod cursor;
 pub mod infer;
 pub mod planning;
 pub mod schema;
+pub mod session;
 pub mod source;
+pub mod statement;
 pub mod types;
+pub mod vars;
