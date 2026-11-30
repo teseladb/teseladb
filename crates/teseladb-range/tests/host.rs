@@ -20,7 +20,7 @@ use teseladb_range::host::{
     VIEW_SPAN, WriteReq,
 };
 use teseladb_range::mutate::Outcome;
-use teseladb_range::push::Row;
+use teseladb_range::push::{Piece, Row};
 use teseladb_range::read::ReadConcern;
 use teseladb_range::sm::RangeSm;
 use teseladb_range::view::{Decline, FastRead, MATCH_BATCH, Newest, Part};
@@ -1080,7 +1080,6 @@ fn a_matching_scan_outside_the_core_stops_at_its_blocks_and_goes_on_from_there()
 /// at its number of documents. Each way reads its own node, whose cache starts empty.
 #[test]
 fn a_scan_of_pieces_outside_the_core_takes_the_rows_a_matching_scan_takes() {
-    use teseladb_range::push::Piece;
     let end: &[u8] = b"\x01l";
     let even = || each(|v| v[0].is_multiple_of(2));
     let want: std::sync::Arc<[String]> = vec!["v".to_owned()].into();
