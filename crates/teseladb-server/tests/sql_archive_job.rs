@@ -400,11 +400,19 @@ fn a_write_does_not_see_a_released_document() {
     rule(&mut c, "events", true);
     archived(&mut c, "events", 5);
     released();
+    // The job's figures are the process's, which the other cases share: this collection's window
+    // is released once the delete is no longer refused by the cut (20, while the document is
+    // still local) and still deletes nothing.
     let delete = Document::new().with("q", Document::new().with("_id", 2)).with("limit", 1_i32);
-    let r = c.run(
-        "app",
-        Document::new().with("delete", "events").with("deletes", vec![Value::Document(delete)]),
-    );
+    let r = until("the release of the window", || {
+        let r = c.run(
+            "app",
+            Document::new()
+                .with("delete", "events")
+                .with("deletes", vec![Value::Document(delete.clone())]),
+        );
+        (write_error_code(&r) != Some(Value::Int32(20))).then_some(r)
+    });
     assert!(ok(&r) && write_error_code(&r).is_none(), "{r:?}");
     assert_eq!(count(&r, "n"), 0, "{r:?}");
     let update = Document::new()
