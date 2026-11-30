@@ -317,8 +317,17 @@ fn constant_set(expr: &Expr) -> Option<Expr> {
     let from = select.from.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
     let filter =
         select.selection.as_ref().map_or_else(String::new, |cond| format!(" WHERE {cond}"));
+    let set = format!("FROM {from}{filter}");
     let not = if *negated { "NOT " } else { "" };
-    parsed(&format!("{not}array_has((SELECT array_agg({element}) FROM {from}{filter}), {needle})"))
+    // `IN`'s three values: false over no rows (where array_agg is NULL), NULL for a NULL `x` or when `x` is not
+    // found and the set holds a NULL, else whether `x` is found; `NOT IN` is its negation.
+    parsed(&format!(
+        "{not}(CASE WHEN (SELECT count(*) {set}) = 0 THEN false \
+         WHEN ({needle}) IS NULL THEN NULL \
+         WHEN array_has((SELECT array_agg({element}) {set}), {needle}) THEN true \
+         WHEN (SELECT count(*) - count({element}) {set}) > 0 THEN NULL \
+         ELSE false END)"
+    ))
 }
 
 /// Whether `factor` is a derived table that reads no table: what [`derived_of`] makes of a function in `FROM`.
@@ -753,9 +762,17 @@ mod tests {
                  string_to_array('a,b', ',') s) THEN true END"
             ),
             written(
-                "SELECT 1 FROM t WHERE CASE WHEN array_has((SELECT array_agg(trim(s[i])) FROM \
+                "SELECT 1 FROM t WHERE CASE WHEN (CASE \
+                 WHEN (SELECT count(*) FROM (SELECT unnest(generate_series(1, 2)) AS i) AS i, \
+                 (SELECT string_to_array('a,b', ',') AS s) AS s) = 0 THEN false \
+                 WHEN (x) IS NULL THEN NULL \
+                 WHEN array_has((SELECT array_agg(trim(s[i])) FROM \
                  (SELECT unnest(generate_series(1, 2)) AS i) AS i, \
-                 (SELECT string_to_array('a,b', ',') AS s) AS s), x) THEN true END"
+                 (SELECT string_to_array('a,b', ',') AS s) AS s), x) THEN true \
+                 WHEN (SELECT count(*) - count(trim(s[i])) FROM \
+                 (SELECT unnest(generate_series(1, 2)) AS i) AS i, \
+                 (SELECT string_to_array('a,b', ',') AS s) AS s) > 0 THEN NULL \
+                 ELSE false END) THEN true END"
             )
         );
         assert_eq!(
@@ -780,6 +797,25 @@ mod tests {
                 "SELECT p.polname, array(SELECT rolname FROM pg_roles WHERE oid = ANY(p.polroles)) FROM pg_catalog.pg_policy p"
             ),
             written("SELECT p.polname, CAST(NULL AS TEXT) FROM pg_catalog.pg_policy p")
+        );
+    }
+
+    #[test]
+    fn a_constant_not_in_set_keeps_the_three_values_of_not_in() {
+        // Over no rows `x NOT IN (...)` is true (array_agg would be NULL); with a NULL in the set and `x` not in it,
+        // NULL; for a NULL `x`, NULL. The CASE says each before array_has is asked.
+        let got = normalized(
+            "SELECT 1 FROM t WHERE a OR b NOT IN (SELECT s FROM \
+             (SELECT unnest(generate_series(1, 0)) AS s) AS s)",
+        );
+        let set = "FROM (SELECT unnest(generate_series(1, 0)) AS s) AS s";
+        assert_eq!(
+            got,
+            written(&format!(
+                "SELECT 1 FROM t WHERE a OR NOT (CASE WHEN (SELECT count(*) {set}) = 0 THEN false \
+                 WHEN (b) IS NULL THEN NULL WHEN array_has((SELECT array_agg(s) {set}), b) THEN true \
+                 WHEN (SELECT count(*) - count(s) {set}) > 0 THEN NULL ELSE false END)"
+            ))
         );
     }
 
