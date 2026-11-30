@@ -375,7 +375,7 @@ fn coded(code: i32, name: &'static str, message: impl Into<String>) -> SqlError 
     }))
 }
 
-fn from_command(error: CommandError) -> SqlError {
+pub(crate) fn from_command(error: CommandError) -> SqlError {
     coded(error.code.code, error.code.name, error.errmsg)
 }
 
@@ -519,7 +519,14 @@ fn piece_reader(
 ) -> Result<Box<dyn Operator>> {
     let schema = read_schema(spec)?;
     let table = table_of(spec);
+    // A range whose collection released windows: its local side, then the files the read takes (025 FR-064).
+    let archive = crate::sql_released::archive_plan(&mut backend, spec, span)?;
+    let statistics = archive_statistics_of(spec, &schema, backend.sql_read_mark().is_some());
     if schema.fields().is_empty() {
+        if let Some(plan) = archive {
+            let local = Box::new(plan.local_count(backend, Rc::clone(&schema), span, rows));
+            return Ok(plan.union(local, &schema, None, statistics));
+        }
         let (next, end) = (Some(span.start.clone()), span.end.clone());
         return Ok(Box::new(RangeReader { backend, schema, next, end, rows, table }));
     }
@@ -551,7 +558,12 @@ fn piece_reader(
         pipeline: None,
         unpack: None,
     };
-    let reader: Rc<RefCell<dyn TableRead>> = Rc::new(RefCell::new(BackendRead(backend)));
+    // The files are pruned by the same filter (025 FR-067); the rows it lets through are filtered again below.
+    let archive_prefilter = request.prefilter.clone();
+    let reader: Rc<RefCell<dyn TableRead>> = match &archive {
+        Some(plan) => Rc::new(RefCell::new(plan.local_read(backend))),
+        None => Rc::new(RefCell::new(BackendRead(backend))),
+    };
     let projection: Vec<usize> = (0..schema.fields().len()).collect();
     let spans = vec![(span.start.clone(), span.end.clone())];
     let open = |request: &ScanRequest, fields| {
@@ -575,8 +587,33 @@ fn piece_reader(
         }
         Err(error) => return Err(from_command(error)),
     };
-    let scan = scan.of_table(&table.0, &table.1);
+    let scan: Box<dyn Operator> = Box::new(scan.of_table(&table.0, &table.1));
+    let scan = match archive {
+        Some(plan) => plan.union(scan, &schema, archive_prefilter, statistics),
+        None => scan,
+    };
     Ok(Box::new(EarlyFiltered { scan, filters: early }))
+}
+
+/// What the row groups of the released files a fragment of `spec` reads may give from their statistics (025 T240):
+/// for a fragment its coordinator lets answer so ([`teseladb_sqlexec::statistics::archive_statistics`]), at a mark,
+/// on the leaders; the columns of `schema`, the columns it reads, are those of its `min` and `max`, or none for a
+/// count. `None`: every row group the read takes is read.
+fn archive_statistics_of(
+    spec: &FragmentSpec,
+    schema: &SchemaRef,
+    at_mark: bool,
+) -> Option<teseladb_sql::archive::ArchiveStatistics> {
+    if !at_mark || spec.statement.replica.is_some() {
+        return None;
+    }
+    let shape = teseladb_sqlexec::statistics::archive_statistics(spec)?;
+    let columns = shape.columns();
+    let fits = schema.fields().iter().all(|field| columns.contains(field.name()));
+    fits.then(|| teseladb_sql::archive::ArchiveStatistics {
+        columns,
+        ..teseladb_sql::archive::ArchiveStatistics::default()
+    })
 }
 
 /// Whether column blocks can give every column of `schema`, the columns a fragment reads, as a statement's scan asks
@@ -593,7 +630,8 @@ fn columns_serve(schema: &teseladb_columns::datatypes::Schema) -> bool {
 /// The scan of a piece with the dynamic filters on its columns applied to each batch it reads (025 FR-052).
 #[derive(Debug)]
 struct EarlyFiltered {
-    scan: TableScan,
+    /// The range's scan, and with released windows the scan of their files after it (`crate::sql_released`).
+    scan: Box<dyn Operator>,
     filters: Vec<DynamicFilter>,
 }
 

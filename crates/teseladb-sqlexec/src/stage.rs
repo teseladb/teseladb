@@ -469,6 +469,17 @@ pub fn cut(plan: &PhysicalPlan, cluster: &Cluster) -> Result<StagedPlan> {
 /// The text `EXPLAIN` gives of the stages: each with where it runs, its fragments by range, its operators, and the
 /// exchanges that feed it.
 pub fn explain(plan: &StagedPlan) -> String {
+    explain_with(plan, &|_| false)
+}
+
+/// The line [`explain_with`] gives a leaf stage over a table whose collection released windows to the cold tier
+/// (025 FR-064).
+pub const EXPLAIN_ARCHIVE_LINE: &str =
+    "archive: each fragment reads its range, then the released files its mark takes for its keys";
+
+/// [`explain`] where `archived` says which tables (by the name a leaf stage gives) read the files of windows their
+/// collection released to the cold tier beside their ranges: their leaf stages say so.
+pub fn explain_with(plan: &StagedPlan, archived: &dyn Fn(&str) -> bool) -> String {
     let mut out = String::new();
     for stage in &plan.stages {
         let place = match &stage.kind {
@@ -491,6 +502,11 @@ pub fn explain(plan: &StagedPlan) -> String {
             }
             if let Some((_, line)) = crate::statistics::leaf_statistics(&stage.operators) {
                 let _ = writeln!(out, "  {line}");
+            }
+            if let StageKind::Leaf { collection, .. } = &stage.kind
+                && archived(collection)
+            {
+                let _ = writeln!(out, "  {EXPLAIN_ARCHIVE_LINE}");
             }
         }
         if let StageKind::Partitioned { partitions } = &stage.kind {

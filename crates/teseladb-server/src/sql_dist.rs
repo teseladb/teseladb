@@ -99,6 +99,13 @@ struct TablePlace {
     /// Whether its fragments that only count their rows may answer from the counts of their ranges
     /// ([`statistics_allowed`]).
     statistics: bool,
+    /// Whether its collection released windows to the cold tier: its fragments read the files the statement's mark
+    /// takes beside their ranges (`FragmentSpec::archive`, 025 FR-064).
+    archive: bool,
+    /// Whether those fragments that only count their rows, or only take `min` and `max`, may answer the row groups of
+    /// the files they take whole from their statistics (025 T240): [`statistics_allowed`], with the collection's
+    /// counts aside (the files, not the counts, give the released rows).
+    archive_statistics: bool,
 }
 
 /// Whether the fragments of a statement over a table may answer a count from the counts of their ranges at the
@@ -151,6 +158,13 @@ impl Placement {
             .iter()
             .map(|range| RangeInfo { id: range.id, node: node_u32(range.node), rows: range.rows })
             .collect()
+    }
+
+    /// Whether the fragments over table `table` (by its name, as a leaf stage gives it) read the files of the windows
+    /// its collection released beside their ranges (025 FR-064), which `EXPLAIN` shows.
+    #[must_use]
+    pub fn archived(&self, table: &str) -> bool {
+        self.tables.iter().any(|(name, place)| place.archive && name.collection == table)
     }
 
     /// The one mark the statement reads every range at.
@@ -345,10 +359,15 @@ pub fn placement(backend: &mut ServerBackend, job: &SqlJob) -> Result<Placement,
         let ns = Namespace { db: table.name.database.clone(), coll: table.name.collection.clone() };
         let Ok(Some(entry)) = backend.collection(&ns) else { continue };
         let (start, end) = teseladb_wire::commands::query::documents_of(&entry);
-        let statistics = statistics_allowed(
-            (backend.read_mark().is_some(), job.concern, replica::reads_replicas(prefer)),
-            || backend.counts_stand_for_documents(entry.id, (start.as_slice(), end.as_slice())),
-        );
+        let asked = (backend.read_mark().is_some(), job.concern, replica::reads_replicas(prefer));
+        let statistics = statistics_allowed(asked, || {
+            backend.counts_stand_for_documents(entry.id, (start.as_slice(), end.as_slice()))
+        });
+        let archive = backend.has_released(entry.id);
+        let archive_statistics = archive
+            && statistics_allowed(asked, || {
+                backend.archive_statistics_stand(entry.id, (start.as_slice(), end.as_slice()))
+            });
         let spans = teseladb_wire::commands::partition_spans(backend, &start, &end)
             .unwrap_or_else(|| vec![(start, end)]);
         let mut ranges: Vec<RangePlace> = spans
@@ -365,7 +384,14 @@ pub fn placement(backend: &mut ServerBackend, job: &SqlJob) -> Result<Placement,
         let collection = table.name.namespace();
         tables.insert(
             table.name.clone(),
-            TablePlace { collection, schema_version, ranges, statistics },
+            TablePlace {
+                collection,
+                schema_version,
+                ranges,
+                statistics,
+                archive,
+                archive_statistics,
+            },
         );
     }
     let nodes = tables.values().flat_map(|table| table.ranges.iter().map(|range| range.node));
@@ -938,11 +964,23 @@ impl Hub {
     ) -> Result<()> {
         fragment.statement = opener.statement.clone();
         fragment.client_batch_rows = opener.client_batch_rows;
+        // A collection with released windows: each fragment reads the files the statement's mark takes beside its
+        // range (025 FR-064).
+        fragment.archive = place.archive;
         // A fragment that only counts its rows, or only takes `min` and `max` of columns, may send the count of its
-        // range or the bounds of its blocks where they are exact.
-        fragment.statistics = place.statistics
-            && (teseladb_sqlexec::statistics::counts_only(&fragment)
-                || teseladb_sqlexec::statistics::bounds_only(&fragment).is_some());
+        // range or the bounds of its blocks where they are exact; with the archive, the statistics of the row groups
+        // of the files it takes whole (025 T240).
+        fragment.statistics = match fragment.archive {
+            false => {
+                place.statistics
+                    && (teseladb_sqlexec::statistics::counts_only(&fragment)
+                        || teseladb_sqlexec::statistics::bounds_only(&fragment).is_some())
+            }
+            true => {
+                place.archive_statistics
+                    && teseladb_sqlexec::statistics::archive_shape(&fragment).is_some()
+            }
+        };
         // A probe side of a join with a broadcast build side sends to the partition on its own core.
         let local = fragment.clone();
         let places: Vec<(u32, u32)> =
@@ -1982,6 +2020,8 @@ mod tests {
                         rows: 1_234,
                     }],
                     statistics: false,
+                    archive: false,
+                    archive_statistics: false,
                 },
             )]),
             ..Placement::default()
