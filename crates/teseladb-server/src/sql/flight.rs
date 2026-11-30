@@ -43,8 +43,7 @@ use teseladb_http::http2::Protocol;
 use teseladb_http::server::{Conn, Incoming, Settings};
 use teseladb_rest::api::Executor;
 use teseladb_sqlwire::flight::service::{
-    Answer, Batches, FlightEngine, FlightService, FlightStream, InfoValue, PATTERN_ESCAPE,
-    TableEntry,
+    Answer, Batches, FlightEngine, FlightService, FlightStream, InfoValue, TableEntry,
 };
 
 use super::ports::{
@@ -76,49 +75,6 @@ const ALPN_H2: &[u8] = b"h2";
 const HANDSHAKE: Duration = Duration::from_secs(10);
 /// Most connections open at once on the port before `--maxConns` counts them.
 const MAX_CONNECTIONS: usize = 10_000;
-/// The identifiers of Flight SQL's own information (`SqlInfo` of its definition).
-const INFO_SERVER_NAME: u32 = 0;
-const INFO_SERVER_VERSION: u32 = 1;
-const INFO_FORMAT_VERSION: u32 = 2;
-const INFO_READ_ONLY: u32 = 3;
-const INFO_SQL: u32 = 4;
-const INFO_SUBSTRAIT: u32 = 5;
-const INFO_TRANSACTION: u32 = 8;
-const INFO_CANCEL: u32 = 9;
-const INFO_BULK_INGESTION: u32 = 10;
-const INFO_INGEST_TRANSACTIONS: u32 = 11;
-const INFO_DDL_CATALOG: u32 = 500;
-const INFO_DDL_SCHEMA: u32 = 501;
-const INFO_DDL_TABLE: u32 = 502;
-const INFO_IDENTIFIER_QUOTE: u32 = 504;
-const INFO_ALL_TABLES_SELECTABLE: u32 = 506;
-const INFO_SEARCH_STRING_ESCAPE: u32 = 513;
-const INFO_EXTRA_NAME_CHARACTERS: u32 = 514;
-const INFO_COLUMN_ALIASING: u32 = 515;
-const INFO_NULL_PLUS_NULL_IS_NULL: u32 = 516;
-const INFO_TABLE_CORRELATION_NAMES: u32 = 518;
-const INFO_DIFFERENT_TABLE_CORRELATION_NAMES: u32 = 519;
-const INFO_EXPRESSIONS_IN_ORDER_BY: u32 = 520;
-const INFO_ORDER_BY_UNRELATED: u32 = 521;
-const INFO_SCHEMA_TERM: u32 = 529;
-const INFO_CATALOG_TERM: u32 = 531;
-const INFO_CATALOG_AT_START: u32 = 532;
-const INFO_SELECT_FOR_UPDATE: u32 = 536;
-const INFO_STORED_PROCEDURES: u32 = 537;
-const INFO_CORRELATED_SUBQUERIES: u32 = 539;
-const INFO_DEFAULT_ISOLATION: u32 = 562;
-const INFO_TRANSACTIONS_SUPPORTED: u32 = 563;
-const INFO_DDL_COMMITS_TRANSACTION: u32 = 565;
-const INFO_DDL_IN_TRANSACTION_IGNORED: u32 = 566;
-const INFO_BATCH_UPDATES: u32 = 572;
-const INFO_SAVEPOINTS: u32 = 573;
-const INFO_NAMED_PARAMETERS: u32 = 574;
-const INFO_STORED_FUNCTIONS_CALL_SYNTAX: u32 = 576;
-/// `SQL_SUPPORTED_TRANSACTION_NONE` and `SQL_TRANSACTION_NONE`: the SQL of the node reads outside transactions.
-const NO_TRANSACTIONS: i32 = 0;
-/// The version of the columnar format's library the node's columns crate was brought from (FR-002), which clients
-/// show as the server's version of the format.
-const FORMAT_VERSION: &str = "60.1.0";
 /// What the reader asks of the socket at a time.
 const INPUT: ConnectedSocketInputStreamConfig = ConnectedSocketInputStreamConfig {
     buffer_size: 16 << 10,
@@ -282,8 +238,9 @@ struct Ctx {
     free: Pin<Rc<ConditionVariable>>,
     /// The cancellation of each call running, by stream.
     cancels: RefCell<BTreeMap<u32, Arc<AtomicBool>>>,
-    /// The ticket of each `DoGet` streaming, by stream, which `CancelFlightInfo` stops by its tickets.
-    tickets: RefCell<BTreeMap<u32, Vec<u8>>>,
+    /// The ticket of each `DoGet` streaming and who signed it in, by stream, which `CancelFlightInfo` of the same
+    /// user stops by its tickets ([`may_cancel`]).
+    tickets: RefCell<BTreeMap<u32, Fetching>>,
     /// The tenants the connection counts for: each call's credential counts it in its own tenant once (FR-079).
     counted: RefCell<BTreeSet<u32>>,
     ended: Cell<bool>,
@@ -586,15 +543,31 @@ fn refused(status: u16) -> Status {
 
 /// Stops each `DoGet` of the connection whose ticket is among `tickets` (`CancelFlightInfo`): its stream ends with
 /// `CANCELLED` at its next message and its cursor is killed.
-fn cancel_tickets(ctx: &Ctx, tickets: &[Vec<u8>]) {
+fn cancel_tickets(ctx: &Ctx, tickets: &[Vec<u8>], caller: &Signer) {
     let cancels = ctx.cancels.borrow();
-    for (id, ticket) in ctx.tickets.borrow().iter() {
-        if tickets.contains(ticket)
+    for (id, fetching) in ctx.tickets.borrow().iter() {
+        if may_cancel(fetching, tickets, caller)
             && let Some(cancel) = cancels.get(id)
         {
             cancel.store(true, Ordering::Relaxed);
         }
     }
+}
+
+/// Who signed a call in: its tenant and user, `None` on a node without credentials.
+type Signer = Option<(u32, teseladb_auth::users::UserName)>;
+
+/// A `DoGet` streaming: its ticket and who signed it in.
+type Fetching = (Vec<u8>, Signer);
+
+/// Whether a `CancelFlightInfo` of `caller` naming `tickets` stops the `DoGet` `streaming`. Only the connection's own
+/// `DoGet` calls are looked at (the tickets are kept per connection), and among them only those signed in by the same
+/// user of the same tenant: a ticket carries its statement's text, which anyone could guess, and the calls of one
+/// connection may carry the credentials of different users, so the ticket alone does not let one stop another's
+/// statement.
+fn may_cancel(fetching: &Fetching, tickets: &[Vec<u8>], caller: &Signer) -> bool {
+    let (ticket, owner) = fetching;
+    tickets.contains(ticket) && owner == caller
 }
 
 /// The ticket a `DoGet` call carries, kept while it streams so that `CancelFlightInfo` finds it.
@@ -653,6 +626,7 @@ fn answer(ctx: &Ctx, id: u32, request: &Request) -> Answered {
         return Answered::Failed(status);
     }
     let db = teseladb_rest::api::header(request, DATABASE_HEADER).unwrap_or(NO_DATABASE).to_owned();
+    let signer = exec.signed_in();
     let mut engine = NodeFlight {
         exec: Rc::new(RefCell::new(exec)),
         db,
@@ -663,12 +637,14 @@ fn answer(ctx: &Ctx, id: u32, request: &Request) -> Answered {
     match answered {
         Ok(Answer::Messages(m)) => Answered::Messages(m),
         Ok(Answer::Cancel { tickets, reply }) => {
-            cancel_tickets(ctx, &tickets);
+            // The reply is `CANCELLED` whether a `DoGet` was stopped or not: once none of the caller's runs, nothing
+            // of the flight is left, and the answer tells nothing of other users' statements.
+            cancel_tickets(ctx, &tickets, &signer);
             Answered::Messages(reply)
         }
         Ok(Answer::Stream(stream)) => {
             if let Some(ticket) = ticket_of(&call) {
-                ctx.tickets.borrow_mut().insert(id, ticket);
+                ctx.tickets.borrow_mut().insert(id, (ticket, signer));
             }
             Answered::Stream(Rc::new(RefCell::new(Some(Streaming { stream, _engine: engine }))))
         }
@@ -722,53 +698,6 @@ fn status_of(f: &Failure) -> Status {
 
 fn internal(e: impl std::fmt::Display) -> Status {
     Status::new(Code::Internal, e.to_string())
-}
-
-/// What the port says of itself by `CommandGetSqlInfo`: the server, and what its SQL takes. The drivers of the BI
-/// tools read these to answer their own questions of metadata (a quoting character, whether there are
-/// transactions), and some take a value that is missing as an error, so each one the node can answer truly is here:
-/// read only, no transactions and no DDL, `CancelFlightInfo` served, identifiers quoted with `"`.
-fn server_info() -> Vec<(u32, InfoValue)> {
-    let text = |s: &str| InfoValue::Text(s.to_owned());
-    vec![
-        (INFO_SERVER_NAME, text("TeselaDB")),
-        (INFO_SERVER_VERSION, text(crate::VERSION)),
-        (INFO_FORMAT_VERSION, text(FORMAT_VERSION)),
-        (INFO_READ_ONLY, InfoValue::Bool(true)),
-        (INFO_SQL, InfoValue::Bool(true)),
-        (INFO_SUBSTRAIT, InfoValue::Bool(false)),
-        (INFO_TRANSACTION, InfoValue::Int32(NO_TRANSACTIONS)),
-        (INFO_CANCEL, InfoValue::Bool(true)),
-        (INFO_BULK_INGESTION, InfoValue::Bool(false)),
-        (INFO_INGEST_TRANSACTIONS, InfoValue::Bool(false)),
-        (INFO_DDL_CATALOG, InfoValue::Bool(false)),
-        (INFO_DDL_SCHEMA, InfoValue::Bool(false)),
-        (INFO_DDL_TABLE, InfoValue::Bool(false)),
-        (INFO_IDENTIFIER_QUOTE, text("\"")),
-        (INFO_ALL_TABLES_SELECTABLE, InfoValue::Bool(true)),
-        (INFO_SEARCH_STRING_ESCAPE, text(&PATTERN_ESCAPE.to_string())),
-        (INFO_EXTRA_NAME_CHARACTERS, text("")),
-        (INFO_COLUMN_ALIASING, InfoValue::Bool(true)),
-        (INFO_NULL_PLUS_NULL_IS_NULL, InfoValue::Bool(true)),
-        (INFO_TABLE_CORRELATION_NAMES, InfoValue::Bool(true)),
-        (INFO_DIFFERENT_TABLE_CORRELATION_NAMES, InfoValue::Bool(false)),
-        (INFO_EXPRESSIONS_IN_ORDER_BY, InfoValue::Bool(true)),
-        (INFO_ORDER_BY_UNRELATED, InfoValue::Bool(true)),
-        (INFO_SCHEMA_TERM, text("database")),
-        (INFO_CATALOG_TERM, text("catalog")),
-        (INFO_CATALOG_AT_START, InfoValue::Bool(true)),
-        (INFO_SELECT_FOR_UPDATE, InfoValue::Bool(false)),
-        (INFO_STORED_PROCEDURES, InfoValue::Bool(false)),
-        (INFO_CORRELATED_SUBQUERIES, InfoValue::Bool(true)),
-        (INFO_DEFAULT_ISOLATION, InfoValue::Int32(NO_TRANSACTIONS)),
-        (INFO_TRANSACTIONS_SUPPORTED, InfoValue::Bool(false)),
-        (INFO_DDL_COMMITS_TRANSACTION, InfoValue::Bool(false)),
-        (INFO_DDL_IN_TRANSACTION_IGNORED, InfoValue::Bool(false)),
-        (INFO_BATCH_UPDATES, InfoValue::Bool(false)),
-        (INFO_SAVEPOINTS, InfoValue::Bool(false)),
-        (INFO_NAMED_PARAMETERS, InfoValue::Bool(false)),
-        (INFO_STORED_FUNCTIONS_CALL_SYNTAX, InfoValue::Bool(false)),
-    ]
 }
 
 /// The node as the service of one call sees it.
@@ -833,6 +762,20 @@ impl NodeFlight {
             && let Ok(mut exec) = self.exec.try_borrow_mut()
         {
             started.cursor.close(&mut *exec);
+        }
+    }
+
+    /// The columns of table `name` of database `db`, from a statement of no rows on it; none when it cannot be
+    /// described.
+    fn table_columns(&mut self, db: &str, name: &str) -> SchemaRef {
+        let text = format!("SELECT * FROM {}.{}", quoted(db), quoted(name));
+        match self.start(&describe_text(&text), Vec::new()) {
+            Ok(mut started) => {
+                let schema = ports::arrow_schema_of(&started.cursor);
+                started.cursor.close(&mut *self.exec.borrow_mut());
+                schema.unwrap_or_else(|_| Rc::new(Schema::empty()))
+            }
+            Err(_) => Rc::new(Schema::empty()),
         }
     }
 
@@ -937,35 +880,45 @@ impl FlightEngine for NodeFlight {
             .collect()
     }
 
-    fn tables(&mut self) -> Vec<TableEntry> {
+    fn tables(
+        &mut self,
+        schema: &dyn Fn(&str) -> bool,
+        table: &dyn Fn(&TableEntry) -> bool,
+        columns: bool,
+    ) -> Vec<TableEntry> {
         let mut out = Vec::new();
-        for db in self.schemas() {
+        // Only the databases and tables the command keeps are listed and, when it asks, described: describing a
+        // table plans a statement on it (and may sample its documents).
+        for db in self.schemas().into_iter().filter(|db| schema(db.as_str())) {
             let list =
                 Document::new().with("listCollections", 1).with("authorizedCollections", true);
             let reply = self.run_admin(&db, list);
-            for entry in NodeFlight::listed(&reply) {
-                let name = text_of(&entry, "name");
+            for listed in NodeFlight::listed(&reply) {
+                let name = text_of(&listed, "name");
                 if name.is_empty() || name.starts_with("system.") {
                     continue;
                 }
-                let kind = if text_of(&entry, "type") == "view" { "VIEW" } else { "TABLE" };
-                let text = format!("SELECT * FROM {}.{}", quoted(&db), quoted(&name));
-                let columns = match self.start(&describe_text(&text), Vec::new()) {
-                    Ok(mut started) => {
-                        let schema = ports::arrow_schema_of(&started.cursor);
-                        started.cursor.close(&mut *self.exec.borrow_mut());
-                        schema.unwrap_or_else(|_| Rc::new(Schema::empty()))
-                    }
-                    Err(_) => Rc::new(Schema::empty()),
+                let kind = if text_of(&listed, "type") == "view" { "VIEW" } else { "TABLE" };
+                let mut entry = TableEntry {
+                    schema: db.clone(),
+                    name,
+                    kind: kind.to_owned(),
+                    columns: Rc::new(Schema::empty()),
                 };
-                out.push(TableEntry { schema: db.clone(), name, kind: kind.to_owned(), columns });
+                if !table(&entry) {
+                    continue;
+                }
+                if columns {
+                    entry.columns = self.table_columns(&db, &entry.name);
+                }
+                out.push(entry);
             }
         }
         out
     }
 
     fn info(&self) -> Vec<(u32, InfoValue)> {
-        server_info()
+        super::flight_info::server_info()
     }
 }
 
@@ -1074,23 +1027,32 @@ mod tests {
         assert_eq!(refused.code, Code::ResourceExhausted);
     }
 
-    /// What drivers read of `CommandGetSqlInfo` is there, once each: the server, the format's version, read only,
-    /// no transactions (an enumeration as a 32-bit integer), cancellation served and the quoting character.
+    /// A ticket carries its statement's text, which anyone could guess: `CancelFlightInfo` stops a `DoGet` of its
+    /// connection only when the same user of the same tenant signed both in, never another user's or another
+    /// tenant's of the same name, and never a `DoGet` of another ticket.
     #[test]
-    fn the_port_says_what_its_sql_takes_once_per_identifier() {
-        let info = server_info();
-        let ids: BTreeSet<u32> = info.iter().map(|(id, _)| *id).collect();
-        assert_eq!(ids.len(), info.len(), "no identifier twice");
-        let value = |id: u32| info.iter().find(|(i, _)| *i == id).map(|(_, v)| v.clone());
-        assert_eq!(value(INFO_SERVER_NAME), Some(InfoValue::Text("TeselaDB".to_owned())));
-        assert_eq!(value(INFO_FORMAT_VERSION), Some(InfoValue::Text(FORMAT_VERSION.to_owned())));
-        assert_eq!(value(INFO_READ_ONLY), Some(InfoValue::Bool(true)));
-        assert_eq!(value(INFO_TRANSACTION), Some(InfoValue::Int32(0)));
-        assert_eq!(value(INFO_CANCEL), Some(InfoValue::Bool(true)));
-        assert_eq!(value(INFO_TRANSACTIONS_SUPPORTED), Some(InfoValue::Bool(false)));
-        assert_eq!(value(INFO_IDENTIFIER_QUOTE), Some(InfoValue::Text("\"".to_owned())));
-        assert_eq!(value(INFO_DDL_TABLE), Some(InfoValue::Bool(false)));
-        assert_eq!(value(INFO_SEARCH_STRING_ESCAPE), Some(InfoValue::Text("\\".to_owned())));
+    fn cancel_flight_info_stops_only_the_callers_own_do_get() {
+        use teseladb_auth::users::UserName;
+        let user = |tenant: u32, name: &str| Some((tenant, UserName::new(name, "admin")));
+        let ticket = b"SELECT * FROM orders".to_vec();
+        let running = (ticket.clone(), user(7, "ana"));
+        let named = [ticket.clone()];
+        assert!(may_cancel(&running, &named, &user(7, "ana")), "the same user stops it");
+        assert!(!may_cancel(&running, &named, &user(7, "eva")), "another user does not");
+        assert!(
+            !may_cancel(&running, &named, &user(9, "ana")),
+            "nor the same name in another tenant"
+        );
+        assert!(!may_cancel(&running, &named, &None), "nor a call with no credential");
+        assert!(
+            !may_cancel(&running, &[b"SELECT 1".to_vec()], &user(7, "ana")),
+            "nor another ticket"
+        );
+        let open_node = (ticket, None);
+        assert!(
+            may_cancel(&open_node, &named, &None),
+            "a node without credentials: the connection's own"
+        );
     }
 
     #[test]

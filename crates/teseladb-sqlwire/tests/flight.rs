@@ -39,6 +39,8 @@ struct Engine {
     ran: Vec<String>,
     /// The parameters each run had.
     ran_with: Vec<Vec<Value>>,
+    /// The tables whose columns were described.
+    described: Vec<String>,
 }
 
 impl FlightEngine for Engine {
@@ -68,27 +70,38 @@ impl FlightEngine for Engine {
         vec!["shop".into(), "sales".into()]
     }
 
-    fn tables(&mut self) -> Vec<TableEntry> {
-        vec![
-            TableEntry {
-                schema: "shop".into(),
-                name: "orders".into(),
-                kind: "TABLE".into(),
-                columns: rows_schema(),
-            },
-            TableEntry {
-                schema: "shop".into(),
-                name: "order_view".into(),
-                kind: "VIEW".into(),
-                columns: rows_schema(),
-            },
-            TableEntry {
-                schema: "sales".into(),
-                name: "leads".into(),
-                kind: "TABLE".into(),
-                columns: rows_schema(),
-            },
-        ]
+    fn tables(
+        &mut self,
+        schema: &dyn Fn(&str) -> bool,
+        table: &dyn Fn(&TableEntry) -> bool,
+        columns: bool,
+    ) -> Vec<TableEntry> {
+        let all = [
+            ("shop", "orders", "TABLE"),
+            ("shop", "order_view", "VIEW"),
+            ("sales", "leads", "TABLE"),
+        ];
+        let mut out = Vec::new();
+        for (db, name, kind) in all {
+            if !schema(db) {
+                continue;
+            }
+            let mut entry = TableEntry {
+                schema: db.into(),
+                name: name.into(),
+                kind: kind.into(),
+                columns: Rc::new(Schema::empty()),
+            };
+            if !table(&entry) {
+                continue;
+            }
+            if columns {
+                self.described.push(name.to_owned());
+                entry.columns = rows_schema();
+            }
+            out.push(entry);
+        }
+        out
     }
 
     fn info(&self) -> Vec<(u32, InfoValue)> {
@@ -303,6 +316,50 @@ fn the_catalog_commands_list_what_the_engine_gives() {
     assert_eq!(fetch(&mut service, &mut engine, &info).1[0].num_rows(), 0);
     let info = info_of(&mut service, &mut engine, &Command::GetTableTypes).expect("types");
     assert_eq!(fetch(&mut service, &mut engine, &info).1[0].num_rows(), 2);
+}
+
+/// `GetFlightInfo` of a catalog command gives its fixed schema without listing; `DoGet` lists in the order Flight
+/// SQL asks for (schema, then table), and describes the columns only of the tables it lists and only when the
+/// command asks for their schema.
+#[test]
+fn tables_are_listed_in_order_and_described_only_when_their_schema_is_asked_for() {
+    let (mut service, mut engine) = (FlightService::default(), Engine::default());
+    let all = |include_schema| Command::GetTables {
+        catalog: None,
+        schema_pattern: None,
+        table_pattern: None,
+        table_types: vec![],
+        include_schema,
+    };
+    let info = info_of(&mut service, &mut engine, &all(true)).expect("tables");
+    assert_eq!(schema_of_message(&info.schema).expect("schema").fields.len(), 5);
+    assert!(engine.described.is_empty(), "planning lists nothing");
+    let info = info_of(&mut service, &mut engine, &all(false)).expect("tables");
+    let (schema, got) = fetch(&mut service, &mut engine, &info);
+    assert_eq!(schema.fields.len(), 4);
+    assert!(engine.described.is_empty(), "names only: no table is described");
+    let names = |batch: &RecordBatch, column: usize| -> Vec<String> {
+        let texts = batch.column(column).as_any().downcast_ref::<StringArray>().expect("text");
+        (0..texts.len()).map(|i| texts.value(i).to_owned()).collect()
+    };
+    assert_eq!(names(&got[0], 1), ["sales", "shop", "shop"]);
+    assert_eq!(names(&got[0], 2), ["leads", "order_view", "orders"]);
+    let one = Command::GetTables {
+        catalog: None,
+        schema_pattern: Some("shop".into()),
+        table_pattern: Some("order\\_view".into()),
+        table_types: vec![],
+        include_schema: true,
+    };
+    let info = info_of(&mut service, &mut engine, &one).expect("tables");
+    let (_, got) = fetch(&mut service, &mut engine, &info);
+    assert_eq!(got[0].num_rows(), 1);
+    assert_eq!(engine.described, ["order_view"], "only the table listed is described");
+    let info =
+        info_of(&mut service, &mut engine, &Command::GetDbSchemas { catalog: None, pattern: None })
+            .expect("schemas");
+    let (_, got) = fetch(&mut service, &mut engine, &info);
+    assert_eq!(names(&got[0], 1), ["sales", "shop"]);
 }
 
 #[test]

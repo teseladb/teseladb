@@ -9,21 +9,21 @@ use std::rc::Rc;
 use teseladb_columns::hash_table::HashMap;
 
 use teseladb_columns::array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Date64Array, Decimal128Array,
+    Array, BinaryArray, BooleanArray, Date32Array, Date64Array, Decimal128Array,
     FixedSizeBinaryArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
     Int64Array, LargeBinaryArray, LargeStringArray, RecordBatch, StringArray, StringViewArray,
     TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
-    TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array, UnionArray,
-    make_array, new_empty_array,
+    TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
-use teseladb_columns::buffer::ScalarBuffer;
 use teseladb_columns::ipc::{
     CONTINUATION, END_OF_STREAM, EncodedMessage, StreamItem, StreamReader, batch_messages,
     schema_message,
 };
-use teseladb_columns::schema::{DataType, Field, Schema, SchemaRef, UnionFields, UnionMode};
+use teseladb_columns::schema::{DataType, Field, Schema, SchemaRef};
 use teseladb_http::grpc::{Code, Status};
 
+use super::catalog::{self, check_patterns};
+pub use super::catalog::{MAX_PATTERN, PATTERN_ESCAPE, like};
 use super::messages::{
     Action, CANCEL_STATUS_CANCELLED, CancelFlightInfoRequest, Command, DESCRIPTOR_CMD, FlightData,
     FlightDescriptor, FlightEndpoint, FlightInfo, Handshake, Ticket, cancel_result, put_result,
@@ -73,8 +73,15 @@ pub trait FlightEngine {
     fn catalog(&self) -> String;
     /// The databases the user can list.
     fn schemas(&mut self) -> Vec<String>;
-    /// The tables the user can list.
-    fn tables(&mut self) -> Vec<TableEntry>;
+    /// The tables the user can list in the databases `schema` keeps that `table` keeps (it is given each table
+    /// with no columns), each described with its columns only when `columns` is true: describing a table plans a
+    /// statement on it, which a listing of names does not need.
+    fn tables(
+        &mut self,
+        schema: &dyn Fn(&str) -> bool,
+        table: &dyn Fn(&TableEntry) -> bool,
+        columns: bool,
+    ) -> Vec<TableEntry>;
     /// The information the service gives of itself, by the identifiers of Flight SQL.
     fn info(&self) -> Vec<(u32, InfoValue)>;
 }
@@ -85,8 +92,6 @@ pub const ACTION_CREATE_PREPARED: &str = "CreatePreparedStatement";
 pub const ACTION_CLOSE_PREPARED: &str = "ClosePreparedStatement";
 /// See [`ACTION_CREATE_PREPARED`]: cancels the work of a flight, which on the node is the `DoGet` of its ticket.
 pub const ACTION_CANCEL: &str = "CancelFlightInfo";
-/// The kinds of tables.
-const TABLE_TYPES: [&str; 2] = ["TABLE", "VIEW"];
 
 /// What a call answers.
 pub enum Answer {
@@ -94,9 +99,11 @@ pub enum Answer {
     Messages(Vec<Vec<u8>>),
     /// A stream of `FlightData`, taken message by message so that a large result is not held whole.
     Stream(FlightStream),
-    /// `CancelFlightInfo`: the server stops each `DoGet` of the connection whose ticket is among `tickets`, then
-    /// sends `reply` with the status `OK`. A statement runs only while its `DoGet` streams, so once those stop the
-    /// flight's work is done: the reply says `CANCELLED` whether one was running or not.
+    /// `CancelFlightInfo`: the server stops each `DoGet` of the connection whose ticket is among `tickets` and that
+    /// the same user of the same tenant signed in (a ticket carries guessable text), then sends `reply` with the
+    /// status `OK`. A statement runs only while its `DoGet` streams, so once those stop the flight's work is done:
+    /// the reply says `CANCELLED` whether one was running or not, which is what Flight SQL's `CancelStatus` asks
+    /// of a cancellation that is complete, and tells nothing of other users' statements.
     Cancel {
         /// The tickets of the flight's endpoints.
         tickets: Vec<Vec<u8>>,
@@ -122,7 +129,7 @@ fn flight_data(message: EncodedMessage) -> Vec<u8> {
     .encode()
 }
 
-fn internal(e: impl std::fmt::Display) -> Status {
+pub(super) fn internal(e: impl std::fmt::Display) -> Status {
     Status::new(Code::Internal, e.to_string())
 }
 
@@ -156,27 +163,6 @@ impl FlightStream {
 pub const MAX_PREPARED: usize = 1_000;
 /// The most bytes of text the prepared statements of a connection hold together.
 pub const MAX_PREPARED_BYTES: usize = 64 << 20;
-/// The most bytes of a pattern of `LIKE` of a catalog command: matching costs the pattern's length times each
-/// name's, for every name of the catalog.
-pub const MAX_PATTERN: usize = 1_024;
-
-/// Refuses a catalog command whose patterns pass [`MAX_PATTERN`].
-fn check_patterns(command: &Command) -> Result<(), Status> {
-    let patterns = match command {
-        Command::GetDbSchemas { pattern, .. } => [pattern.as_deref(), None],
-        Command::GetTables { schema_pattern, table_pattern, .. } => {
-            [schema_pattern.as_deref(), table_pattern.as_deref()]
-        }
-        _ => [None, None],
-    };
-    if patterns.iter().flatten().any(|p| p.len() > MAX_PATTERN) {
-        return Err(Status::new(
-            Code::InvalidArgument,
-            format!("a pattern has {MAX_PATTERN} bytes at most"),
-        ));
-    }
-    Ok(())
-}
 
 /// A prepared statement: its text and the values `DoPut` bound to its parameters.
 struct Prepared {
@@ -351,104 +337,14 @@ fn read_only() -> Status {
 }
 
 /// The schema of a message as `FlightInfo` and `SchemaResult` carry it: the stream's form of its message.
-fn schema_bytes(schema: &Schema) -> Result<Vec<u8>, Status> {
+pub(super) fn schema_bytes(schema: &Schema) -> Result<Vec<u8>, Status> {
     let mut out = Vec::new();
     schema_message(schema).map_err(internal)?.encapsulate(&mut out);
     Ok(out)
 }
 
-/// The character that makes the next one of a pattern match itself, which the port announces as its
-/// `SQL_SEARCH_STRING_ESCAPE`: the drivers of BI tools escape the `_` of a name they look up exactly with it.
-pub const PATTERN_ESCAPE: char = '\\';
-
-/// A part of a pattern of `LIKE`.
-enum Part {
-    /// `%`: any run.
-    Any,
-    /// `_`: one character.
-    One,
-    /// A character that matches itself.
-    Char(char),
-}
-
-/// Whether `name` matches a pattern of `LIKE`: `%` any run, `_` one character, and [`PATTERN_ESCAPE`] before a
-/// character makes it match itself (a last escape alone matches itself).
-pub fn like(pattern: &str, name: &str) -> bool {
-    let mut parts = Vec::new();
-    let mut chars = pattern.chars();
-    while let Some(c) = chars.next() {
-        parts.push(match c {
-            '%' => Part::Any,
-            '_' => Part::One,
-            PATTERN_ESCAPE => Part::Char(chars.next().unwrap_or(PATTERN_ESCAPE)),
-            c => Part::Char(c),
-        });
-    }
-    let n: Vec<char> = name.chars().collect();
-    // Dynamic programming over (pattern position, name position).
-    let mut row = vec![false; n.len() + 1];
-    row[0] = true;
-    for part in &parts {
-        let mut next = vec![false; n.len() + 1];
-        match part {
-            Part::Any => {
-                let mut any = false;
-                for j in 0..=n.len() {
-                    any = any || row[j];
-                    next[j] = any;
-                }
-            }
-            Part::One | Part::Char(_) => {
-                for j in 1..=n.len() {
-                    let fits = match part {
-                        Part::Char(c) => *c == n[j - 1],
-                        Part::One | Part::Any => true,
-                    };
-                    next[j] = row[j - 1] && fits;
-                }
-            }
-        }
-        row = next;
-    }
-    row[n.len()]
-}
-
-fn text(values: Vec<Option<String>>) -> ArrayRef {
-    Rc::new(StringArray::from(values))
-}
-
-fn batch(fields: Vec<Field>, columns: Vec<ArrayRef>) -> Result<RecordBatch, Status> {
-    RecordBatch::try_new(Rc::new(Schema::new(fields)), columns).map_err(internal)
-}
-
 fn one_batch(batch: RecordBatch) -> FlightStream {
     FlightStream::new(batch.schema(), Box::new(std::iter::once(Ok(batch))))
-}
-
-/// The types of the union of `CommandGetSqlInfo`'s values, as Flight SQL fixes them.
-fn info_union_fields() -> UnionFields {
-    let list = DataType::List(Rc::new(Field::new("item", DataType::Utf8, true)));
-    let int_list = DataType::List(Rc::new(Field::new("item", DataType::Int32, true)));
-    let entries = Field::new(
-        "entries",
-        DataType::Struct(
-            vec![Field::new("key", DataType::Int32, false), Field::new("value", int_list, true)]
-                .into(),
-        ),
-        false,
-    );
-    UnionFields::try_new(
-        vec![0, 1, 2, 3, 4, 5],
-        vec![
-            Field::new("string_value", DataType::Utf8, false),
-            Field::new("bool_value", DataType::Boolean, false),
-            Field::new("bigint_value", DataType::Int64, false),
-            Field::new("int32_bitmask", DataType::Int32, false),
-            Field::new("string_list", list, false),
-            Field::new("int32_to_int32_list_map", DataType::Map(Rc::new(entries), false), false),
-        ],
-    )
-    .expect("the union of Flight SQL's information is valid")
 }
 
 impl FlightService {
@@ -544,7 +440,12 @@ impl FlightService {
             | Command::GetTables { .. }
             | Command::GetTableTypes
             | Command::GetSqlInfo { .. } => {
-                (self.metadata(&command, engine)?.schema(), command.clone())
+                // The schema is fixed: nothing is listed until the ticket's `DoGet`.
+                check_patterns(&command)?;
+                let schema = catalog::schema(&command).ok_or_else(|| {
+                    Status::new(Code::Unimplemented, "a command the node does not serve")
+                })?;
+                (Rc::new(schema), command.clone())
             }
             _ => return Err(Status::new(Code::Unimplemented, "a command the node does not serve")),
         };
@@ -653,152 +554,7 @@ impl FlightService {
             Command::StatementUpdate { .. } | Command::PreparedStatementUpdate { .. } => {
                 Err(read_only())
             }
-            _ => Ok(one_batch(self.metadata(command, engine)?)),
-        }
-    }
-
-    /// The batch of a command of the catalog.
-    fn metadata(
-        &mut self,
-        command: &Command,
-        engine: &mut dyn FlightEngine,
-    ) -> Result<RecordBatch, Status> {
-        check_patterns(command)?;
-        let catalog = engine.catalog();
-        let catalog_matches = |c: &Option<String>| c.as_deref().is_none_or(|c| c == catalog);
-        match command {
-            Command::GetCatalogs => batch(
-                vec![Field::new("catalog_name", DataType::Utf8, false)],
-                vec![text(vec![Some(catalog.clone())])],
-            ),
-            Command::GetTableTypes => batch(
-                vec![Field::new("table_type", DataType::Utf8, false)],
-                vec![text(TABLE_TYPES.iter().map(|t| Some((*t).to_owned())).collect())],
-            ),
-            Command::GetDbSchemas { catalog: c, pattern } => {
-                let schemas: Vec<String> = if catalog_matches(c) {
-                    engine
-                        .schemas()
-                        .into_iter()
-                        .filter(|s| pattern.as_deref().is_none_or(|p| like(p, s)))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                batch(
-                    vec![
-                        Field::new("catalog_name", DataType::Utf8, true),
-                        Field::new("db_schema_name", DataType::Utf8, false),
-                    ],
-                    vec![
-                        text(vec![Some(catalog.clone()); schemas.len()]),
-                        text(schemas.into_iter().map(Some).collect()),
-                    ],
-                )
-            }
-            Command::GetTables {
-                catalog: c,
-                schema_pattern,
-                table_pattern,
-                table_types,
-                include_schema,
-            } => {
-                let tables: Vec<TableEntry> = if catalog_matches(c) {
-                    engine
-                        .tables()
-                        .into_iter()
-                        .filter(|t| schema_pattern.as_deref().is_none_or(|p| like(p, &t.schema)))
-                        .filter(|t| table_pattern.as_deref().is_none_or(|p| like(p, &t.name)))
-                        .filter(|t| table_types.is_empty() || table_types.contains(&t.kind))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                let mut fields = vec![
-                    Field::new("catalog_name", DataType::Utf8, true),
-                    Field::new("db_schema_name", DataType::Utf8, true),
-                    Field::new("table_name", DataType::Utf8, false),
-                    Field::new("table_type", DataType::Utf8, false),
-                ];
-                let mut columns = vec![
-                    text(vec![Some(catalog.clone()); tables.len()]),
-                    text(tables.iter().map(|t| Some(t.schema.clone())).collect()),
-                    text(tables.iter().map(|t| Some(t.name.clone())).collect()),
-                    text(tables.iter().map(|t| Some(t.kind.clone())).collect()),
-                ];
-                if *include_schema {
-                    let schemas = tables
-                        .iter()
-                        .map(|t| schema_bytes(&t.columns))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    fields.push(Field::new("table_schema", DataType::Binary, false));
-                    columns.push(Rc::new(BinaryArray::from(
-                        schemas.iter().map(Vec::as_slice).collect::<Vec<_>>(),
-                    )));
-                }
-                batch(fields, columns)
-            }
-            Command::GetSqlInfo { info } => {
-                let all = engine.info();
-                let chosen: Vec<&(u32, InfoValue)> =
-                    all.iter().filter(|(id, _)| info.is_empty() || info.contains(id)).collect();
-                let mut type_ids = Vec::with_capacity(chosen.len());
-                let mut offsets = Vec::with_capacity(chosen.len());
-                let (mut texts, mut bools, mut ints) = (Vec::new(), Vec::new(), Vec::new());
-                let mut int32s = Vec::new();
-                for (_, value) in &chosen {
-                    let (id, at) = match value {
-                        InfoValue::Text(s) => {
-                            texts.push(s.clone());
-                            (0i8, texts.len() - 1)
-                        }
-                        InfoValue::Bool(b) => {
-                            bools.push(*b);
-                            (1, bools.len() - 1)
-                        }
-                        InfoValue::Int(i) => {
-                            ints.push(*i);
-                            (2, ints.len() - 1)
-                        }
-                        InfoValue::Int32(i) => {
-                            int32s.push(*i);
-                            (3, int32s.len() - 1)
-                        }
-                    };
-                    type_ids.push(id);
-                    offsets.push(i32::try_from(at).map_err(internal)?);
-                }
-                let fields = info_union_fields();
-                let mut children: Vec<ArrayRef> = vec![
-                    Rc::new(StringArray::from(texts)),
-                    Rc::new(teseladb_columns::array::BooleanArray::from(bools)),
-                    Rc::new(teseladb_columns::array::Int64Array::from(ints)),
-                    Rc::new(Int32Array::from(int32s)),
-                ];
-                for (_, f) in fields.iter().skip(4) {
-                    children.push(new_empty_array(f.data_type()));
-                }
-                let union = UnionArray::try_new(
-                    fields.clone(),
-                    ScalarBuffer::from(type_ids),
-                    Some(ScalarBuffer::from(offsets)),
-                    children,
-                )
-                .map_err(internal)?;
-                batch(
-                    vec![
-                        Field::new("info_name", DataType::UInt32, false),
-                        Field::new("value", DataType::Union(fields, UnionMode::Dense), false),
-                    ],
-                    vec![
-                        Rc::new(UInt32Array::from(
-                            chosen.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-                        )),
-                        make_array(union.into()),
-                    ],
-                )
-            }
-            _ => Err(Status::new(Code::Unimplemented, "a command the node does not serve")),
+            _ => Ok(one_batch(catalog::batch(command, engine)?)),
         }
     }
 

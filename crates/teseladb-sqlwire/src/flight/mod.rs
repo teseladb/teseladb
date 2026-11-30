@@ -2,6 +2,7 @@
 //! [`messages`]) and its service as a state machine ([`service`]). gRPC and HTTP/2 are `teseladb-http`'s; the
 //! port, TLS and the credentials of the HTTP port are the server's.
 
+pub mod catalog;
 pub mod messages;
 pub mod proto;
 pub mod service;
