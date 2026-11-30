@@ -161,7 +161,8 @@ pub fn optimize(
 ) -> Result<LogicalPlan> {
     let plan = Analyzer::new().execute_and_check(plan, options, |_, _| yield_point())?;
     let mut context = OptimizerContext::new_with_config_options(Rc::new(options.clone()))
-        .with_skip_failing_rules(false);
+        .with_skip_failing_rules(false)
+        .with_function_registry(teseladb_sql::catalog::function_registry());
     if let Some(instant) = DateTime::from_timestamp_micros(now_micros) {
         context = context.with_query_execution_start_time(instant);
     }
@@ -228,7 +229,10 @@ pub fn drive(
             let start = Instant::now();
             let advanced = stepper
                 .advance(&mut root, &env, &mut budget, &mut |request| store.execute(request));
-            metrics::step(operator, start.elapsed(), options.budget);
+            let took = start.elapsed();
+            metrics::step(operator, took, options.budget);
+            // The time of the step goes to its operator when `EXPLAIN ANALYZE` counts them.
+            stepper.charge(&root, u64::try_from(took.as_micros()).unwrap_or(u64::MAX));
             match advanced {
                 Err(e) => return Ok(Err(e)),
                 Ok(Advance::Batch(batch)) => out.push(batch),

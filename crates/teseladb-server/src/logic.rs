@@ -1003,6 +1003,7 @@ impl NodeLogic {
         }
         routes.publish_ordered_ids(crate::node_versions::ordered_ids(sm));
         routes.publish_archive_ready(teseladb_meta::node_versions::all_archive(sm));
+        routes.publish_sql_frames(crate::node_versions::sql_frames(sm));
         routes.publish_partitions(crate::node_versions::partitions(sm));
         routes.publish_spanned_counts(crate::node_versions::sql_frames(sm));
         let tags: crate::routes::NodeTags =
@@ -1364,6 +1365,21 @@ impl NodeLogic {
                 let _ = reply.send(CatalogAnswer::Refused(refused));
             }
             CatalogReq::Write(cmd) => self.catalog_change(CatalogOps::payload(cmd), reply),
+            // A change every node proposes with the same request (025 FR-019): applied once, under the same rule
+            // for the nodes of an earlier version.
+            CatalogReq::WriteOnce { cmd, .. }
+                if self
+                    .group0()
+                    .is_some_and(|sm| !teseladb_meta::node_versions::all_read(sm, &cmd)) =>
+            {
+                let refused = teseladb_meta::group0::Group0Error::NotEveryNodeRunsIt;
+                let _ = reply.send(CatalogAnswer::Refused(refused));
+            }
+            CatalogReq::WriteOnce { req, cmd } => {
+                let once =
+                    Group0Command::Idempotent { req, cmd: Box::new(Group0Command::Catalog(cmd)) };
+                self.catalog_change(once.encode(), reply);
+            }
             // Every change of the indexes waits for the barrier (009 FR-006): no node may still
             // run a write that read the indexes before it.
             CatalogReq::Index(cmd) => {

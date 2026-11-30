@@ -278,6 +278,12 @@ pub trait Operator: fmt::Debug {
 
     /// The name of the operator, as metrics and `EXPLAIN` show it.
     fn name(&self) -> &'static str;
+
+    /// The blocks a reader of a table ruled out so far by their zone maps, which `EXPLAIN ANALYZE` shows; none for
+    /// the other operators.
+    fn blocks_pruned(&self) -> u64 {
+        0
+    }
 }
 
 #[cfg(test)]

@@ -950,6 +950,55 @@ pub trait Backend {
     fn sql_run(&mut self, job: sql::SqlJob) -> Result<sql::SqlAnswer, CommandError> {
         sql::run_job(job, &mut sql::PlainRunner)
     }
+    /// Whether every node of the cluster that is not removed speaks the protocol of the SQL frames (025 FR-056,
+    /// SC-017): until then the `sql` command answers `CommandNotSupported`. A backend without a cluster does.
+    fn sql_frames(&mut self) -> bool {
+        true
+    }
+    /// Proposes `schema` as the SQL schema of collection `collection`, which a statement found at version
+    /// `expected_version` (025 FR-019), once: `request` is the same on every node for the same collection and
+    /// version, so that statements on several nodes that compute it at once leave one record. It returns once this
+    /// node applied it. By default it is a catalog write.
+    ///
+    /// # Errors
+    ///
+    /// `CommandNotSupported` (115) while a node does not read the record; `MaxTimeMSExpired` (50) when Group 0 does
+    /// not answer within the statement's time.
+    fn propose_sql_schema(
+        &mut self,
+        collection: u32,
+        expected_version: u64,
+        schema: teseladb_meta::sql_schema::SqlSchemaRecord,
+        request: u64,
+    ) -> Result<(), CommandError> {
+        let _ = request;
+        let cmd = teseladb_meta::catalog::CatalogCommand::SetSqlSchema {
+            collection,
+            expected_version,
+            schema: Some(schema),
+        };
+        self.catalog_write(cmd).map(drop)
+    }
+    /// What reads the tables of a statement of the native SQL from the thread the statement runs in (025 FR-030): a
+    /// node gives a reader of its own, made for that thread, that reads the ranges' published views and their
+    /// column blocks. `None` by default: the command reads the documents first, and the statement reads them.
+    fn sql_reader(&mut self) -> Option<Box<dyn sql::scan::TableRead>> {
+        None
+    }
+    /// At most `examine` documents of `[start, end)` read as [`Backend::scan_matching`] reads them, except that a
+    /// data block the storage keeps a column block for, with every field of `want`, comes whole as that block, its
+    /// documents not decoded and `keep` not applied to them (025 FR-030, 010 FR-033). `None` when the backend gives
+    /// no column blocks for that span: the caller reads it with [`Backend::scan_matching`]. By default it never does.
+    fn scan_columns(
+        &mut self,
+        _span: (&[u8], &[u8]),
+        _examine: usize,
+        _concern: ReadConcern,
+        _filter: (&mut Keep<'_>, &dyn Fn(&dyn teseladb_keys::zone::Zones) -> bool),
+        _want: &std::sync::Arc<[String]>,
+    ) -> Result<Option<sql::scan::Part>, CommandError> {
+        Ok(None)
+    }
     /// The bytes of the archive objects of tenant `tenant` (025 FR-079), as the node's copy of
     /// Group 0 has them: they count in its `storageBytes`. A backend without a cluster keeps none.
     fn archive_bytes(&mut self, _tenant: u32) -> u64 {

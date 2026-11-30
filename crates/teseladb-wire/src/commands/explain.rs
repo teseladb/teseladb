@@ -256,6 +256,10 @@ pub fn explain<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Co
         }
         None => {}
     }
+    if name == super::sql::SQL {
+        // A statement of the SQL (025 FR-037): `executionStats` and above run it, as `EXPLAIN ANALYZE`.
+        return super::sql::explain(ctx, &inner, verbosity >= Verbosity::ExecutionStats);
+    }
     if !EXPLAINABLE.contains(&name.as_str()) {
         let known = is_data_command(&name) || super::diagnostics::listed_names().any(|n| n == name);
         if known {

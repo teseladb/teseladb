@@ -1,0 +1,1137 @@
+//! The `sql` command of the drivers' port (025 FR-022, FR-037, FR-042, `contracts/sql-command.md`): a statement of the
+//! native SQL over the collections of the cluster, answered as a cursor of documents with a key for each column that
+//! `getMore` and `killCursors` follow under the collection `$cmd.sql`.
+//!
+//! The command reads, in the thread of the command, what the statement needs from the backend: the tables it names,
+//! each checked for `find` before it is resolved (FR-024), their schemas and their documents at the statement's read
+//! concern. It hands them to [`Backend::sql_run`] as a [`SqlJob`] that owns them, so that a node can run the job in
+//! its SQL scheduling group (`teseladb-server`'s `sql` module) while the command's thread waits. [`run_job`] analyses,
+//! plans, optimizes and drives the statement with what a [`Runner`] gives it; [`PlainRunner`] drives it in a loop.
+
+pub mod scan;
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, VecDeque};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use teseladb_keys::fields::FieldNumbers;
+use teseladb_range::read::ReadConcern;
+use teseladb_sql::source::scan_request;
+use teseladb_sqlplan::common::tree_node::TreeNodeRecursion;
+use teseladb_sqlplan::expr::{Expr, TableSource};
+
+use teseladb_auth::actions::ActionType;
+use teseladb_auth::authz::{self, Target};
+use teseladb_auth::privileges::Privilege;
+use teseladb_bson::{Decimal128, Document, Value};
+use teseladb_columns::array::{Array, AsArray, RecordBatch};
+use teseladb_columns::datatypes::{DataType, Schema, SchemaRef, TimeUnit};
+use teseladb_meta::catalog::Namespace;
+use teseladb_meta::sql_schema::SqlSchemaEntry;
+use teseladb_sql::catalog::{StatementCatalog, TableName, schema_of};
+use teseladb_sql::explain::{
+    AnalyzeCounters, explain_document, explain_text, local_counters, local_stages,
+};
+use teseladb_sql::infer::sample_schema;
+use teseladb_sql::introspection::{
+    INFORMATION_SCHEMA, PG_CATALOG, SessionFacts, Visible, catalog_tables, functions,
+    is_catalog_schema, register, visible,
+};
+use teseladb_sql::session::{Answer, Session, SessionKey, Sessions};
+use teseladb_sql::source::{BatchDecoder, CollectionSource, TableKind};
+use teseladb_sql::statement::Analysed;
+use teseladb_sql::vars::Vars;
+use teseladb_sqlexec::budget::Budget;
+use teseladb_sqlexec::driver::{Driver, Node};
+use teseladb_sqlexec::operator::{Batch, Operator, REACTOR_BATCH_ROWS, StatementEnv};
+use teseladb_sqlexec::physical_planner::{
+    PhysicalPlan, ScanFactory, ScanSpec, create_physical_plan,
+};
+use teseladb_sqlexec::source::BatchSource;
+use teseladb_sqlexec::stage::RangeInfo;
+use teseladb_sqlexec::stage::StagedPlan;
+use teseladb_sqlparse::parser::ParserError;
+use teseladb_sqlplan::common::config::ConfigOptions;
+use teseladb_sqlplan::common::format::ExplainFormat;
+use teseladb_sqlplan::common::{ScalarValue, SqlError, TableReference};
+use teseladb_sqlplan::expr::LogicalPlan;
+use teseladb_sqlplan::expr::{Show, ShowKind};
+use teseladb_sqlplan::optimizer::{Analyzer, Optimizer, OptimizerContext};
+use teseladb_sqlplan::sql::scope::StatementKind;
+
+use super::server_params::SqlParams;
+use super::{Backend, Ctx, args, lock};
+use crate::error::{
+    BAD_VALUE, BSON_OBJECT_TOO_LARGE, COMMAND_NOT_FOUND, COMMAND_NOT_SUPPORTED, Code, CommandError,
+    FAILED_TO_PARSE, NAMESPACE_NOT_FOUND,
+    OPERATION_NOT_SUPPORTED_IN_TRANSACTION as NOT_IN_TRANSACTION, TYPE_MISMATCH, UNAUTHORIZED,
+};
+
+/// The command.
+pub const SQL: &str = "sql";
+/// The collection the cursor of a statement goes under, after the database.
+pub const CURSOR_COLLECTION: &str = "$cmd.sql";
+/// The longest text of a statement, as the largest document (FR-037).
+pub const MAX_TEXT_BYTES: usize = 16 * 1024 * 1024;
+/// The rows of a first batch when the command gives no `batchSize`.
+const DEFAULT_FIRST_BATCH: usize = 101;
+
+/// A table of a statement, with what the job needs to read it.
+#[derive(Debug, Clone)]
+pub struct SqlTable {
+    /// The table, as the statement names it with the session's database.
+    pub name: TableName,
+    /// The schema the catalog keeps for it, if any.
+    pub schema: Option<SqlSchemaEntry>,
+    /// The documents the schema is sampled from when the catalog keeps none, as BSON: the first
+    /// `sqlSchemaSampleSize`.
+    pub sample: Vec<Vec<u8>>,
+    /// Where its rows come from.
+    pub data: TableData,
+}
+
+/// Where the rows of a table of a statement come from.
+#[derive(Debug, Clone)]
+pub enum TableData {
+    /// The stored documents of these spans of keys, read by the statement's [`scan::TableRead`] as it runs: column
+    /// blocks whole, the filter's common part where they are read (FR-030).
+    Spans {
+        /// `[start, end)` of each partition of the collection's documents.
+        spans: Vec<(Vec<u8>, Vec<u8>)>,
+        /// The dictionary of the collection's field names, which the filter compares by number.
+        fields: Option<Arc<FieldNumbers>>,
+    },
+    /// Documents the command read before, as BSON: the measurements of a time series.
+    Documents(Vec<Vec<u8>>),
+}
+
+/// A statement and everything it reads, owned, so that the node may run it in another thread of its shard.
+pub struct SqlJob {
+    /// The statement, as the command parsed and analysed it: its text is parsed once.
+    pub statement: Analysed,
+    /// The database of the names without one.
+    pub database: String,
+    /// The logical session whose variables `SET` and `SHOW` change and read, by its `lsid`.
+    pub session: Option<Vec<u8>>,
+    /// The values of `$1`, `$2`…
+    pub parameters: Vec<Value>,
+    /// The tables it names.
+    pub tables: Vec<SqlTable>,
+    /// The statement's instant, in microseconds since the epoch.
+    pub now_micros: i64,
+    /// The seed of `random()` and `uuid()`.
+    pub seed: u64,
+    /// The node's SQL parameters when the statement came.
+    pub params: SqlParams,
+    /// The statement's read concern.
+    pub concern: ReadConcern,
+    /// What reads its tables.
+    pub reader: Box<dyn scan::TableRead>,
+    /// With `Some`, the `explain` command asks for the plan of the statement as a document instead of its rows.
+    pub explain: Option<ExplainAsk>,
+    /// What the user can list, when the statement reads the tables of the introspection or is a `SHOW`.
+    pub introspection: Option<Visible>,
+}
+
+/// What the `explain` command asks of a statement (FR-037, FR-039).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExplainAsk {
+    /// Whether the statement runs and each operator's counters are given (`executionStats`, as `EXPLAIN ANALYZE`).
+    pub analyze: bool,
+}
+
+impl std::fmt::Debug for SqlJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SqlJob")
+            .field("statement", &self.statement.statement().to_string())
+            .field("database", &self.database)
+            .field("tables", &self.tables)
+            .field("params", &self.params)
+            .field("concern", &self.concern)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a statement answers: its columns (name and type) and its rows as documents.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SqlAnswer {
+    /// The names, made unique, and the types of the columns.
+    pub columns: Vec<(String, String)>,
+    /// A document for each row, with a key for each column in their order.
+    pub rows: Vec<Document>,
+    /// The plan as a document, when the `explain` command asked for it ([`SqlJob::explain`]).
+    pub explained: Option<Document>,
+}
+
+/// What runs the parts of a statement that may give the core back: its optimization and its operators.
+pub trait Runner {
+    /// The optimized plan of `plan` as of the statement's instant.
+    ///
+    /// # Errors
+    ///
+    /// The error of the analyzer or of a rule.
+    fn optimize(
+        &mut self,
+        plan: LogicalPlan,
+        options: &ConfigOptions,
+        now_micros: i64,
+    ) -> Result<LogicalPlan, SqlError>;
+
+    /// Every batch of the tree under `root`.
+    ///
+    /// # Errors
+    ///
+    /// The error an operator failed with.
+    fn drive(&mut self, root: Node, env: Rc<StatementEnv>) -> Result<Vec<Batch>, SqlError>;
+
+    /// The ranges table `table` of the plan is spread over, which the physical planner cuts the plan's stages by
+    /// (`table` as the statement names it: resolve it with [`TableName::resolve`] and the session's database). None,
+    /// by default: the plan runs whole on this shard.
+    fn ranges(&self, _table: &TableReference, _database: &str) -> Vec<RangeInfo> {
+        Vec::new()
+    }
+
+    /// Every batch of `plan`: by default its operators are made here with `scans` and driven with
+    /// [`Runner::drive`]. A node whose tables are spread over ranges of other nodes runs it across them instead: the
+    /// leaf fragments where their ranges are, the exchanges between them and the rest at this coordinator.
+    ///
+    /// # Errors
+    ///
+    /// The error an operator or a fragment failed with.
+    fn run_plan(
+        &mut self,
+        plan: PhysicalPlan,
+        scans: &mut dyn ScanFactory,
+        env: Rc<StatementEnv>,
+    ) -> Result<Vec<Batch>, SqlError> {
+        let root = plan.instantiate(scans)?;
+        self.drive(root, env)
+    }
+
+    /// The stages `EXPLAIN` shows of `plan`, as [`Runner::run_plan`] would run them: by default the whole plan in
+    /// one stage at this coordinator ([`local_stages`]).
+    ///
+    /// # Errors
+    ///
+    /// The error of the cut of the plan into stages.
+    fn stages(&self, plan: &PhysicalPlan) -> Result<StagedPlan, SqlError> {
+        Ok(local_stages(plan))
+    }
+
+    /// [`Runner::run_plan`] for `EXPLAIN ANALYZE`: every batch of `plan` and what each operator of
+    /// [`Runner::stages`] did. By default the plan runs here with its operators counted.
+    ///
+    /// # Errors
+    ///
+    /// The error an operator or a fragment failed with.
+    fn analyze_plan(
+        &mut self,
+        plan: PhysicalPlan,
+        scans: &mut dyn ScanFactory,
+        env: Rc<StatementEnv>,
+    ) -> Result<(Vec<Batch>, AnalyzeCounters), SqlError> {
+        let (root, stats) = plan.instantiate_counted(scans)?;
+        let batches = self.drive(root, env)?;
+        Ok((batches, local_counters(&stats)))
+    }
+}
+
+/// A [`Runner`] that optimizes and drives in the calling thread, without giving the core back.
+#[derive(Debug, Default)]
+pub struct PlainRunner;
+
+impl Runner for PlainRunner {
+    fn optimize(
+        &mut self,
+        plan: LogicalPlan,
+        options: &ConfigOptions,
+        now_micros: i64,
+    ) -> Result<LogicalPlan, SqlError> {
+        teseladb_sql::planning::prepare_thread();
+        let plan = Analyzer::new().execute_and_check(plan, options, |_, _| {})?;
+        let mut context = OptimizerContext::new_with_config_options(Rc::new(options.clone()))
+            .with_skip_failing_rules(false)
+            .with_function_registry(teseladb_sql::catalog::function_registry());
+        if let Some(instant) = teseladb_columns::time::DateTime::from_timestamp_micros(now_micros) {
+            context = context.with_query_execution_start_time(instant);
+        }
+        Optimizer::new().optimize(plan, &context, |_, _| {})
+    }
+
+    fn drive(&mut self, mut root: Node, env: Rc<StatementEnv>) -> Result<Vec<Batch>, SqlError> {
+        Driver::new(&env, Budget::unlimited).run(&mut root)
+    }
+}
+
+thread_local! {
+    /// The sessions of the SQL of this shard (one per shard, FR-007), by the `lsid` of their commands.
+    static SESSIONS: RefCell<Sessions> = RefCell::new(Sessions::default());
+    /// The texts of statements this thread parsed.
+    static PARSED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The texts of statements the command parsed in this thread: each text once, its tables, its privileges and its plan
+/// all taken from that one analysis.
+pub fn statements_parsed() -> u64 {
+    PARSED.get()
+}
+
+/// The one statement of `text`, parsed and analysed.
+fn parse_one(text: &str) -> Result<Analysed, CommandError> {
+    PARSED.set(PARSED.get() + 1);
+    let mut statements = Analysed::parse_all(text).map_err(|e| command_error(&e))?;
+    match (statements.pop(), statements.is_empty()) {
+        (Some(statement), true) => Ok(statement),
+        _ => Err(CommandError::new(BAD_VALUE, "the sql command runs one statement")),
+    }
+}
+
+/// The command.
+///
+/// # Errors
+///
+/// The codes of `contracts/sql-command.md`.
+pub fn sql<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, CommandError> {
+    let job = prepare(ctx)?;
+    let answer = ctx.backend.sql_run(job)?;
+    reply(ctx, answer)
+}
+
+/// `explain` of the `sql` command `inner` (FR-037): the plan of its statement as a document, and with `analyze`
+/// (`executionStats` and above) the counters of each operator after running it. It reads and authorizes the tables
+/// as the command does (FR-024).
+///
+/// # Errors
+///
+/// The codes of the command.
+pub fn explain<B: Backend + ?Sized>(
+    ctx: &mut Ctx<'_, B>,
+    inner: &Document,
+    analyze: bool,
+) -> Result<Document, CommandError> {
+    let mut sub = Ctx { backend: &mut *ctx.backend, shared: ctx.shared, db: ctx.db, cmd: inner };
+    let job = SqlJob { explain: Some(ExplainAsk { analyze }), ..prepare(&mut sub)? };
+    let answer = ctx.backend.sql_run(job)?;
+    let explained = answer.explained.unwrap_or_default();
+    Ok(explained.with("command", inner.clone()).with("ok", 1.0))
+}
+
+/// The job of the statement of the command: its text parsed, its tables authorized and resolved, their schemas and
+/// where their rows come from.
+fn prepare<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<SqlJob, CommandError> {
+    let params = lock(ctx.shared).params.sql;
+    if !params.enabled {
+        return Err(CommandError::new(COMMAND_NOT_FOUND, format!("no such command: '{SQL}'")));
+    }
+    // A node of the version before would get frames it does not read (FR-056, SC-017).
+    if !ctx.backend.sql_frames() {
+        return Err(CommandError::new(
+            COMMAND_NOT_SUPPORTED,
+            "the sql command runs once every node of the cluster runs a version with the SQL",
+        ));
+    }
+    let Value::String(text) = ctx.first() else {
+        return Err(CommandError::new(
+            TYPE_MISMATCH,
+            "the sql command takes the text of a statement",
+        ));
+    };
+    let text = text.clone();
+    if text.len() > MAX_TEXT_BYTES {
+        return Err(CommandError::new(
+            BSON_OBJECT_TOO_LARGE,
+            "the text of the statement is over 16 MiB",
+        ));
+    }
+    if matches!(ctx.cmd.get("autocommit"), Some(Value::Boolean(false))) {
+        return Err(CommandError::new(
+            NOT_IN_TRANSACTION,
+            "Cannot run 'sql' in a multi-document transaction.",
+        ));
+    }
+    let concern = args::read_concern(ctx.cmd, SQL)?;
+    let statement = parse_one(&text)?;
+    let named = statement.tables(ctx.db).map_err(|e| command_error(&e))?;
+    // The tables of the introspection are computed from what the user can list, not read or authorized as
+    // collections; the tools of the BI protocol name those of its catalogue without their schema.
+    let mut names = Vec::with_capacity(named.len());
+    let mut catalogue = false;
+    for name in named {
+        let unqualified_catalogue = name.database == ctx.db
+            && name.collection.starts_with("pg_")
+            && ctx
+                .backend
+                .collection(&Namespace {
+                    db: name.database.clone(),
+                    coll: name.collection.clone(),
+                })?
+                .is_none();
+        if is_catalog_schema(&name.database) || unqualified_catalogue {
+            catalogue = true;
+        } else {
+            names.push(name);
+        }
+    }
+    let privileges = ctx.backend.privileges();
+    if privileges.is_some() && ctx.backend.authenticated_user().is_none() {
+        return Err(CommandError::new(
+            UNAUTHORIZED,
+            format!("command {SQL} requires authentication"),
+        ));
+    }
+    // `find` on every table before any is resolved: one the user may not read answers 13 whether it exists or not.
+    for name in &names {
+        let target = Target::collection(&name.database, &name.collection);
+        if privileges.as_ref().is_some_and(|p| !authz::allows(p, &target, ActionType::Find)) {
+            return Err(CommandError::new(
+                UNAUTHORIZED,
+                format!("not authorized on {} to execute command {{ {SQL}: ... }}", name.database),
+            ));
+        }
+    }
+    let sample = usize::try_from(params.schema_sample_size).unwrap_or(usize::MAX);
+    let reader = ctx.backend.sql_reader();
+    let mut snapshot = reader.is_none().then(scan::Snapshot::default);
+    let mut tables = Vec::with_capacity(names.len());
+    for name in names {
+        tables.push(table_of_statement(ctx, name, sample, concern, snapshot.as_mut())?);
+    }
+    let reader: Box<dyn scan::TableRead> = match (reader, snapshot) {
+        (Some(reader), _) => reader,
+        (None, snapshot) => Box::new(snapshot.unwrap_or_default()),
+    };
+    // After the tables: the schema a table of the statement recorded just now is the one listed.
+    let introspection = match catalogue || statement.kind() == StatementKind::Show {
+        true => Some(visible_of(ctx, privileges.as_deref())?),
+        false => None,
+    };
+    let session = args::lsid(ctx.cmd)?.map(|l| l.to_be_bytes().to_vec());
+    let parameters = match ctx.cmd.get("parameters") {
+        None => Vec::new(),
+        Some(Value::Array(values)) => values.clone(),
+        Some(_) => return Err(CommandError::new(TYPE_MISMATCH, "parameters must be an array")),
+    };
+    Ok(SqlJob {
+        statement,
+        database: ctx.db.to_owned(),
+        session,
+        parameters,
+        tables,
+        now_micros: i64::try_from(ctx.backend.wall_ms()).unwrap_or(i64::MAX).saturating_mul(1_000),
+        seed: ctx.backend.random(),
+        params,
+        concern,
+        reader,
+        explain: None,
+        introspection,
+    })
+}
+
+/// Whether a user with `privileges` can list collection `collection` of `database` (FR-024, FR-072): with
+/// `listCollections` on the database or any privilege on the collection, as `listCollections` with
+/// `authorizedCollections` shows it; every collection without authorization.
+pub fn can_list(privileges: Option<&[Privilege]>, database: &str, collection: &str) -> bool {
+    privileges.is_none_or(|p| {
+        authz::allows(p, &Target::database(database), ActionType::ListCollections)
+            || p.iter().any(|x| x.resource.covers(&Target::collection(database, collection)))
+    })
+}
+
+/// What the command's user can list of the cluster's catalogue, for the tables of the introspection and `SHOW`.
+fn visible_of<B: Backend + ?Sized>(
+    ctx: &mut Ctx<'_, B>,
+    privileges: Option<&[Privilege]>,
+) -> Result<Visible, CommandError> {
+    let mut catalog = teseladb_meta::catalog::Catalog::default();
+    for (namespace, entry) in ctx.backend.collections()? {
+        if namespace.coll.starts_with("system.") {
+            continue;
+        }
+        if let Some(schema) = ctx.backend.sql_schema(entry.id) {
+            catalog.sql_schemas.insert(entry.id, schema);
+        }
+        catalog.collections.insert(namespace, entry);
+    }
+    let user = ctx.backend.authenticated_user().map(|u| u.user).unwrap_or_default();
+    visible(&catalog, &user, ctx.db, |db, coll| can_list(privileges, db, coll))
+        .map_err(|e| CommandError::new(BAD_VALUE, e.to_string()))
+}
+
+/// The table `name` of a statement: its catalogue entry, its kept schema or a sample of its documents, and where its
+/// rows come from. With `snapshot`, the backend gives no reader of its own and the documents are read now.
+fn table_of_statement<B: Backend + ?Sized>(
+    ctx: &mut Ctx<'_, B>,
+    name: TableName,
+    sample: usize,
+    concern: ReadConcern,
+    snapshot: Option<&mut scan::Snapshot>,
+) -> Result<SqlTable, CommandError> {
+    let ns = Namespace { db: name.database.clone(), coll: name.collection.clone() };
+    let Some(entry) = ctx.backend.collection(&ns)? else {
+        return Err(CommandError::new(
+            NAMESPACE_NOT_FOUND,
+            format!("table '{}' not found", name.namespace()),
+        ));
+    };
+    // The windows a range released are read from the archive's files (FR-063), which this node cannot read yet:
+    // the statement is refused instead of answering without them.
+    if ctx.backend.archive_state(entry.id).is_some_and(|s| s.entries.values().any(|e| e.released)) {
+        return Err(CommandError::new(
+            COMMAND_NOT_SUPPORTED,
+            format!(
+                "table '{}' has released windows, which the sql command does not read yet",
+                name.namespace()
+            ),
+        ));
+    }
+    let schema = ctx.backend.sql_schema(entry.id);
+    let kept = schema.as_ref().is_some_and(|e| e.schema.is_some());
+    if super::query::reads_measurements(&entry, ctx.cmd)? {
+        let mut documents = Vec::new();
+        super::query::for_each_doc(
+            ctx.backend,
+            (&entry, ctx.cmd),
+            &Document::new(),
+            None,
+            None,
+            concern,
+            |_, bytes| {
+                documents.push(bytes.to_vec());
+                Ok(true)
+            },
+        )?;
+        let sample: Vec<Vec<u8>> =
+            if kept { Vec::new() } else { documents.iter().take(sample).cloned().collect() };
+        let schema = if kept { schema } else { record_schema(ctx, &entry, schema, &sample)? };
+        return Ok(SqlTable { name, schema, sample, data: TableData::Documents(documents) });
+    }
+    let (start, end) = super::query::documents_of(&entry);
+    let sample: Vec<Vec<u8>> = match kept {
+        true => Vec::new(),
+        false => ctx
+            .backend
+            .scan(&start, &end, sample, concern)?
+            .into_iter()
+            .map(|(_, stored)| teseladb_keys::stored::strip(stored))
+            .collect(),
+    };
+    let schema = if kept { schema } else { record_schema(ctx, &entry, schema, &sample)? };
+    let spans =
+        super::partition_spans(ctx.backend, &start, &end).unwrap_or_else(|| vec![(start, end)]);
+    if let Some(snapshot) = snapshot {
+        snapshot.read_from(ctx.backend, &spans, concern)?;
+    }
+    let fields = ctx.backend.field_numbers(entry.id);
+    Ok(SqlTable { name, schema, sample, data: TableData::Spans { spans, fields } })
+}
+
+/// The schema of a collection that has no record (FR-019): that of its validator's `$jsonSchema`, or a sample of its
+/// documents, proposed once as its record with a request every node makes the same; then the record the catalogue
+/// applied, which may be another statement's. A backend that keeps none gives the one computed here.
+fn record_schema<B: Backend + ?Sized>(
+    ctx: &mut Ctx<'_, B>,
+    entry: &teseladb_meta::catalog::CollectionEntry,
+    found: Option<SqlSchemaEntry>,
+    sample: &[Vec<u8>],
+) -> Result<Option<SqlSchemaEntry>, CommandError> {
+    let bad = |e: teseladb_sql::schema::SchemaError| CommandError::new(BAD_VALUE, e.to_string());
+    let computed = match teseladb_sql::catalog::validator_schema(&entry.options).map_err(bad)? {
+        Some(schema) => schema,
+        None => {
+            let docs = sample
+                .iter()
+                .map(|bytes| Document::from_stored(bytes.clone()))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| {
+                    CommandError::new(BAD_VALUE, format!("a stored document is not BSON: {e:?}"))
+                })?;
+            let sampled_at = Some(ctx.backend.wall_ms());
+            teseladb_sql::schema::SqlSchema { sampled_at, ..sample_schema(&docs) }
+        }
+    };
+    let record = teseladb_sql::catalog::record_of(&computed).map_err(bad)?;
+    let expected_version = found.as_ref().map_or(0, |e| e.version);
+    let request = schema_request(entry.id, expected_version);
+    ctx.backend.propose_sql_schema(entry.id, expected_version, record.clone(), request)?;
+    let applied = ctx.backend.sql_schema(entry.id).filter(|e| e.schema.is_some());
+    Ok(applied.or(Some(SqlSchemaEntry { version: expected_version + 1, schema: Some(record) })))
+}
+
+/// The request of the proposal of a schema record for collection `collection` at `expected_version`
+/// ([`teseladb_sql::catalog::proposal_id`]): the first eight bytes of its digest, the same on every node.
+pub fn schema_request(collection: u32, expected_version: u64) -> u64 {
+    let id = teseladb_sql::catalog::proposal_id(&collection.to_string(), expected_version);
+    let digest = id.rsplit('-').next().unwrap_or_default();
+    u64::from_str_radix(digest, 16).unwrap_or_default()
+}
+
+/// The cursor of `answer`, with its first batch and its columns.
+fn reply<B: Backend + ?Sized>(
+    ctx: &mut Ctx<'_, B>,
+    answer: SqlAnswer,
+) -> Result<Document, CommandError> {
+    let first = match ctx.cmd.get("batchSize") {
+        None => DEFAULT_FIRST_BATCH,
+        Some(v) => match v {
+            Value::Int32(n) => usize::try_from(*n).ok(),
+            Value::Int64(n) => usize::try_from(*n).ok(),
+            Value::Double(n) if n.is_finite() && *n >= 0.0 => usize::try_from(*n as u64).ok(),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            CommandError::new(BAD_VALUE, "batchSize must be a number of zero or more")
+        })?,
+    };
+    let mut rows = VecDeque::from(answer.rows);
+    let batch: Vec<Value> = rows.drain(..first.min(rows.len())).map(Value::Document).collect();
+    let ns = format!("{}.{CURSOR_COLLECTION}", ctx.db);
+    let exhausted = rows.is_empty();
+    let state = super::query::QueryCursor {
+        source: super::query::Source::Done,
+        buffered: rows,
+        skip: 0,
+        left: None,
+        tail: None,
+        read_mark: ctx.backend.read_mark(),
+        stream: None,
+        origin: None,
+        held: 0,
+        return_key: false,
+    };
+    let id = super::query::keep(ctx, &ns, state, exhausted, false)?;
+    let columns: Vec<Value> = answer
+        .columns
+        .into_iter()
+        .map(|(name, ty)| Value::Document(Document::new().with("name", name).with("type", ty)))
+        .collect();
+    let cursor = Document::new().with("id", id).with("ns", ns).with("firstBatch", batch);
+    Ok(Document::new().with("cursor", cursor).with("columns", columns).with("ok", 1.0))
+}
+
+/// Runs `job` with `runner`: analysed, planned over its tables, optimized, made physical and driven, in the thread
+/// that calls it.
+///
+/// # Errors
+///
+/// The statement's error with its code.
+pub fn run_job(job: SqlJob, runner: &mut dyn Runner) -> Result<SqlAnswer, CommandError> {
+    let statement = &job.statement;
+    let mut catalog = StatementCatalog::new(job.database.clone());
+    let mut tables = BTreeMap::new();
+    for table in job.tables {
+        let schema = table_schema(&table).map_err(|e| command_error(&e))?;
+        let source =
+            Rc::new(CollectionSource::new(table.name.clone(), schema, TableKind::Collection));
+        catalog = catalog.with_source(table.name.clone(), Rc::clone(&source) as _);
+        tables.insert(table.name, (source, table.data));
+    }
+    let reader: Rc<RefCell<dyn scan::TableRead>> = Rc::new(RefCell::new(job.reader));
+    let start = || Vars::new(Vec::new()).map_err(|e| CommandError::new(BAD_VALUE, e.to_string()));
+    let mut catalogue = BTreeMap::new();
+    if let Some(visible) = &job.introspection {
+        let vars = start()?;
+        let tables = catalog_tables(visible, &vars);
+        let facts = SessionFacts {
+            version: format!("TeselaDB {}", env!("CARGO_PKG_VERSION")),
+            backend_pid: 0,
+        };
+        catalog = register(catalog, &tables, functions(visible, &vars, &facts));
+        catalogue.extend(tables.into_iter().map(|table| (table.name, table.rows)));
+    }
+    let answer = match job.session {
+        Some(lsid) => {
+            let vars = start()?;
+            SESSIONS.with(|s| {
+                let mut s = s.borrow_mut();
+                let session = s.get_or_start(SessionKey::Logical(lsid), || vars);
+                session.run(statement, &catalog, &job.parameters)
+            })
+        }
+        None => Session::new(start()?).run(statement, &catalog, &job.parameters),
+    }
+    .map_err(|e| command_error(&e))?;
+    let batches = match answer {
+        Answer::Plan(LogicalPlan::Show(Show {
+            kind: kind @ (ShowKind::Tables | ShowKind::Columns { .. }),
+            ..
+        })) => {
+            return shown(&kind, &catalogue, &job.database);
+        }
+        Answer::Plan(plan) => {
+            // `EXPLAIN` and `EXPLAIN ANALYZE` plan the statement they wrap; the `explain` command, the statement.
+            let (plan, explaining) = match plan {
+                LogicalPlan::Explain(e) => (
+                    Rc::unwrap_or_clone(e.plan),
+                    Some(Explaining::Rows { format: e.explain_format, analyze: false }),
+                ),
+                LogicalPlan::Analyze(a) => (
+                    Rc::unwrap_or_clone(a.input),
+                    Some(Explaining::Rows { format: ExplainFormat::Indent, analyze: true }),
+                ),
+                plan => (plan, job.explain.map(|ask| Explaining::Document(ask.analyze))),
+            };
+            let plan = runner
+                .optimize(plan, catalog.config(), job.now_micros)
+                .map_err(|e| command_error(&e))?;
+            let database = job.database.as_str();
+            let physical =
+                create_physical_plan(&plan, &|t: &TableReference| runner.ranges(t, database))
+                    .map_err(|e| command_error(&e))?;
+            let rows = usize::try_from(job.params.batch_rows).ok().filter(|&r| r > 0);
+            let rows = rows.unwrap_or(REACTOR_BATCH_ROWS);
+            let mut scans = Scans {
+                database,
+                tables: &tables,
+                rows,
+                logical: logical_scans(&plan),
+                reader,
+                concern: job.concern,
+                catalogue: &catalogue,
+            };
+            let limit = usize::try_from(job.params.statement_memory_bytes).unwrap_or(usize::MAX);
+            let env = StatementEnv::new(
+                job.now_micros,
+                job.seed,
+                teseladb_columns::account::MemoryAccount::new(usize::MAX),
+            )
+            .with_batch_rows(rows)
+            .with_operator_memory_limit(limit);
+            let env = Rc::new(env);
+            match explaining {
+                None => {
+                    runner.run_plan(physical, &mut scans, env).map_err(|e| command_error(&e))?
+                }
+                Some(explaining) => {
+                    let plans = Plans { logical: &plan, physical };
+                    return explained(explaining, plans, runner, &mut scans, env)
+                        .map_err(|e| command_error(&e));
+                }
+            }
+        }
+        Answer::Rows(batch) => vec![batch],
+        Answer::Set | Answer::Accepted(_) | Answer::Cleaned => Vec::new(),
+    };
+    answer_of(&batches)
+}
+
+/// The columns `SHOW COLUMNS` gives of each column of a table, as the original gives them.
+const SHOWN_COLUMNS: [&str; 6] =
+    ["table_catalog", "table_schema", "table_name", "column_name", "data_type", "is_nullable"];
+
+/// `SHOW TABLES` and `SHOW COLUMNS FROM <table>` (`contracts/sql-command.md`): the rows of `information_schema`'s
+/// `tables`, and those of its `columns` of the table, over what the user can list (FR-024).
+fn shown(
+    kind: &ShowKind,
+    catalogue: &BTreeMap<TableName, RecordBatch>,
+    database: &str,
+) -> Result<SqlAnswer, CommandError> {
+    let table = |name: &str| {
+        catalogue.get(&TableName::new(INFORMATION_SCHEMA, name)).ok_or_else(|| {
+            CommandError::new(BAD_VALUE, format!("no table {INFORMATION_SCHEMA}.{name}"))
+        })
+    };
+    match kind {
+        ShowKind::Columns { table_ref, .. } => {
+            let name = table_of(table_ref, database).map_err(|e| command_error(&e))?;
+            let all = answer_of(std::slice::from_ref(table("columns")?))?;
+            let of_table = |row: &Document| {
+                row.get("table_schema") == Some(&Value::from(name.database.as_str()))
+                    && row.get("table_name") == Some(&Value::from(name.collection.as_str()))
+            };
+            let columns: Vec<(String, String)> = all
+                .columns
+                .into_iter()
+                .filter(|(name, _)| SHOWN_COLUMNS.contains(&name.as_str()))
+                .collect();
+            let pick = |row: &Document| {
+                columns.iter().fold(Document::new(), |out, (key, _)| {
+                    out.with(key.as_str(), row.get(key).cloned().unwrap_or(Value::Null))
+                })
+            };
+            let rows = all.rows.iter().filter(|row| of_table(row)).map(pick).collect();
+            Ok(SqlAnswer { columns, rows, explained: None })
+        }
+        _ => answer_of(std::slice::from_ref(table("tables")?)),
+    }
+}
+
+/// What an explained statement answers.
+#[derive(Debug, Clone)]
+enum Explaining {
+    /// The rows `plan_type` and `plan` of `EXPLAIN` in `format`, or of `EXPLAIN ANALYZE`.
+    Rows { format: ExplainFormat, analyze: bool },
+    /// The document of the `explain` command, with the counters when it is `true`.
+    Document(bool),
+}
+
+/// The plans of an explained statement: the optimized logical one and the physical one.
+struct Plans<'a> {
+    logical: &'a LogicalPlan,
+    physical: PhysicalPlan,
+}
+
+/// The answer of an explained statement (FR-039): its plans, and when analyzed, the counters of each operator after
+/// running it with `runner` (its rows are not answered).
+fn explained(
+    explaining: Explaining,
+    plans: Plans<'_>,
+    runner: &mut dyn Runner,
+    scans: &mut dyn ScanFactory,
+    env: Rc<StatementEnv>,
+) -> Result<SqlAnswer, SqlError> {
+    let Plans { logical, physical } = plans;
+    let staged = runner.stages(&physical)?;
+    let analyze =
+        matches!(explaining, Explaining::Rows { analyze: true, .. } | Explaining::Document(true));
+    let counters = match analyze {
+        true => Some(runner.analyze_plan(physical.clone(), scans, env)?.1),
+        false => None,
+    };
+    let rows: Vec<(&str, String)> = match explaining {
+        Explaining::Document(_) => {
+            let document = explain_document(logical, &staged, counters.as_ref());
+            return Ok(SqlAnswer { explained: Some(document), ..SqlAnswer::default() });
+        }
+        Explaining::Rows { analyze: true, .. } => {
+            let text = explain_text(logical, &staged, counters.as_ref());
+            let stages = text.split_once("Physical plan:\n").map_or(text.as_str(), |(_, s)| s);
+            vec![
+                ("logical_plan", logical.display_indent().to_string()),
+                ("physical_plan_with_metrics", stages.to_owned()),
+            ]
+        }
+        Explaining::Rows { format: ExplainFormat::Indent, .. } => vec![
+            ("logical_plan", logical.display_indent().to_string()),
+            ("physical_plan", teseladb_sqlexec::stage::explain(&staged)),
+        ],
+        Explaining::Rows { format: ExplainFormat::Tree, .. } => {
+            vec![("physical_plan", physical.to_string())]
+        }
+        Explaining::Rows { format: ExplainFormat::Graphviz, .. } => {
+            vec![("logical_plan", logical.display_graphviz().to_string())]
+        }
+        Explaining::Rows { format: ExplainFormat::NestedJSON, .. } => {
+            vec![("logical_plan", logical.display_pg_json().to_string())]
+        }
+    };
+    let rows = rows
+        .into_iter()
+        .map(|(kind, plan)| Document::new().with("plan_type", kind).with("plan", plan))
+        .collect();
+    let columns = ["plan_type", "plan"].map(|name| (name.to_owned(), DataType::Utf8.to_string()));
+    Ok(SqlAnswer { columns: columns.to_vec(), rows, explained: None })
+}
+
+/// The schema of `table`: the one the catalog keeps, or the one a sample of its documents gives.
+fn table_schema(table: &SqlTable) -> Result<SchemaRef, SqlError> {
+    let kept = table.schema.as_ref().and_then(|e| e.schema.as_ref().map(|r| (r, e.version)));
+    let schema = match kept {
+        Some((record, version)) => {
+            schema_of(record, version).map_err(|e| SqlError::Plan(e.to_string()))?
+        }
+        None => {
+            let samples = table
+                .sample
+                .iter()
+                .map(|bytes| Document::from_stored(bytes.clone()))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| {
+                    SqlError::Execution(format!("a stored document is not BSON: {e:?}"))
+                })?;
+            sample_schema(&samples)
+        }
+    };
+    Ok(Rc::new(schema.table_schema()))
+}
+
+/// A scan of the optimized logical plan: its table, the columns it reads (those of its projection, then those its
+/// filters name, as the physical planner orders them), its filters and its limit.
+#[derive(Debug)]
+struct LogicalScan {
+    table: TableReference,
+    read: Vec<usize>,
+    filters: Vec<Expr>,
+    fetch: Option<usize>,
+}
+
+/// The scans of `plan` and of its subqueries.
+fn logical_scans(plan: &LogicalPlan) -> Vec<LogicalScan> {
+    let mut scans = Vec::new();
+    let _ = plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::TableScan(scan) = node {
+            let table = scan.source.schema();
+            let mut read =
+                scan.projection.clone().unwrap_or_else(|| (0..table.fields().len()).collect());
+            for filter in &scan.filters {
+                for column in filter.column_refs() {
+                    if let Ok(index) = table.index_of(&column.name)
+                        && !read.contains(&index)
+                    {
+                        read.push(index);
+                    }
+                }
+            }
+            scans.push(LogicalScan {
+                table: scan.table_name.clone(),
+                read,
+                filters: scan.filters.clone(),
+                fetch: scan.fetch,
+            });
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    scans
+}
+
+/// The scans of a statement: each reads its table with the statement's reader, or decodes the documents the
+/// command read before.
+struct Scans<'a> {
+    database: &'a str,
+    tables: &'a BTreeMap<TableName, (Rc<CollectionSource>, TableData)>,
+    rows: usize,
+    logical: Vec<LogicalScan>,
+    reader: Rc<RefCell<dyn scan::TableRead>>,
+    concern: ReadConcern,
+    /// The rows of the tables of the introspection the statement may read.
+    catalogue: &'a BTreeMap<TableName, RecordBatch>,
+}
+
+impl ScanFactory for Scans<'_> {
+    fn scan(&mut self, spec: &ScanSpec) -> Result<Box<dyn Operator>, SqlError> {
+        let name = table_of(&spec.table, self.database)?;
+        // A table of the protocol's catalogue may be named without its schema.
+        let in_catalogue = self.catalogue.get(&name).or_else(|| match spec.table.schema() {
+            None => self.catalogue.get(&TableName::new(PG_CATALOG, spec.table.table())),
+            Some(_) => None,
+        });
+        if let Some(rows) = in_catalogue {
+            let read = match &spec.projection {
+                Some(columns) => rows.project(columns)?,
+                None => rows.clone(),
+            };
+            let batch = RecordBatch::try_new(Rc::clone(&spec.schema), read.columns().to_vec())?;
+            return Ok(Box::new(BatchSource::new(Rc::clone(&spec.schema), vec![batch])));
+        }
+        let (source, data) = self
+            .tables
+            .get(&name)
+            .ok_or_else(|| SqlError::Plan(format!("table '{}' not found", name.namespace())))?;
+        let schema = source.schema();
+        let all: Vec<usize> = (0..schema.fields().len()).collect();
+        let projection = spec.projection.clone().unwrap_or(all);
+        match data {
+            TableData::Spans { spans, fields } => {
+                // The filters and the limit of the logical scan this one lowers: what the read evaluates where the
+                // documents are, and where it may stop.
+                let found = self
+                    .logical
+                    .iter()
+                    .position(|l| l.table == spec.table && l.read == projection)
+                    .map(|i| self.logical.remove(i));
+                let (filters, fetch) = found.map_or((Vec::new(), None), |l| (l.filters, l.fetch));
+                let limit = if filters.is_empty() { fetch } else { None };
+                let request = scan_request(source, Some(&projection), &filters, limit);
+                let scan = scan::TableScan::new(
+                    Rc::clone(&self.reader),
+                    schema,
+                    &projection,
+                    &request,
+                    spans.clone(),
+                    self.concern,
+                    fields.clone(),
+                )
+                .map_err(|e| SqlError::Plan(e.errmsg))?;
+                Ok(Box::new(scan))
+            }
+            TableData::Documents(documents) => {
+                let mut decoder = BatchDecoder::new(schema, Some(&projection));
+                let mut batches = Vec::new();
+                for chunk in documents.chunks(self.rows.max(1)) {
+                    for document in chunk {
+                        decoder
+                            .push_row(document)
+                            .map_err(|e| SqlError::Execution(e.to_string()))?;
+                    }
+                    let batch = decoder.finish().map_err(|e| SqlError::Execution(e.to_string()))?;
+                    batches.push(RecordBatch::try_new(
+                        Rc::clone(&spec.schema),
+                        batch.columns().to_vec(),
+                    )?);
+                }
+                Ok(Box::new(BatchSource::new(Rc::clone(&spec.schema), batches)))
+            }
+        }
+    }
+}
+
+/// The table a reference of the plan names: the planner keeps it as the statement wrote it, so a name without a
+/// database is of the session's.
+fn table_of(reference: &TableReference, database: &str) -> Result<TableName, SqlError> {
+    let parts: Vec<&str> = match reference.schema() {
+        Some(schema) => vec![schema, reference.table()],
+        None => vec![reference.table()],
+    };
+    TableName::resolve(&parts, database)
+        .ok_or_else(|| SqlError::Plan(format!("no table is named {reference}")))
+}
+
+/// The columns and the rows of `batches`; a name that repeats gets `_2`, `_3`… (`contracts/sql-command.md`).
+fn answer_of(batches: &[Batch]) -> Result<SqlAnswer, CommandError> {
+    let Some(first) = batches.first() else { return Ok(SqlAnswer::default()) };
+    let schema: &Schema = &first.schema();
+    let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut columns = Vec::with_capacity(schema.fields().len());
+    for field in schema.fields() {
+        let n = seen.entry(field.name().as_str()).or_insert(0);
+        *n += 1;
+        let name = if *n == 1 { field.name().clone() } else { format!("{}_{n}", field.name()) };
+        columns.push((name, field.data_type().to_string()));
+    }
+    let mut rows = Vec::new();
+    for batch in batches {
+        for row in 0..batch.num_rows() {
+            let mut document = Document::new();
+            for (i, (name, _)) in columns.iter().enumerate() {
+                document.push(name.as_str(), value_at(batch.column(i).as_ref(), row)?);
+            }
+            rows.push(document);
+        }
+    }
+    Ok(SqlAnswer { columns, rows, explained: None })
+}
+
+/// The BSON value of row `row` of `array` (`contracts/sql-command.md`, types of the result).
+fn value_at(array: &dyn Array, row: usize) -> Result<Value, CommandError> {
+    if array.is_null(row) {
+        return Ok(Value::Null);
+    }
+    match array.data_type() {
+        DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(_, _) => {
+            let scalar = ScalarValue::try_from_array(array, row).map_err(|e| command_error(&e))?;
+            let values = match scalar {
+                ScalarValue::List(list) => list.value(0),
+                ScalarValue::LargeList(list) => list.value(0),
+                ScalarValue::FixedSizeList(list) => list.value(0),
+                _ => return Ok(Value::Null),
+            };
+            (0..values.len())
+                .map(|i| value_at(values.as_ref(), i))
+                .collect::<Result<_, _>>()
+                .map(Value::Array)
+        }
+        DataType::Struct(fields) => {
+            let s = array.as_struct();
+            let mut document = Document::new();
+            for (i, field) in fields.iter().enumerate() {
+                document.push(field.name().as_str(), value_at(s.column(i).as_ref(), row)?);
+            }
+            Ok(Value::Document(document))
+        }
+        _ => scalar_value(ScalarValue::try_from_array(array, row).map_err(|e| command_error(&e))?),
+    }
+}
+
+/// The BSON value of a scalar that is not a list or a structure.
+fn scalar_value(scalar: ScalarValue) -> Result<Value, CommandError> {
+    let micros_ms = |v: i64, unit: TimeUnit| match unit {
+        TimeUnit::Second => v.saturating_mul(1_000),
+        TimeUnit::Millisecond => v,
+        TimeUnit::Microsecond => v.div_euclid(1_000),
+        TimeUnit::Nanosecond => v.div_euclid(1_000_000),
+    };
+    Ok(match scalar {
+        ScalarValue::Boolean(Some(b)) => Value::Boolean(b),
+        ScalarValue::Int8(Some(v)) => Value::Int64(v.into()),
+        ScalarValue::Int16(Some(v)) => Value::Int64(v.into()),
+        ScalarValue::Int32(Some(v)) => Value::Int64(v.into()),
+        ScalarValue::Int64(Some(v)) => Value::Int64(v),
+        ScalarValue::UInt8(Some(v)) => Value::Int64(v.into()),
+        ScalarValue::UInt16(Some(v)) => Value::Int64(v.into()),
+        ScalarValue::UInt32(Some(v)) => Value::Int64(v.into()),
+        ScalarValue::UInt64(Some(v)) => match i64::try_from(v) {
+            Ok(v) => Value::Int64(v),
+            Err(_) => Value::Double(v as f64),
+        },
+        ScalarValue::Float32(Some(v)) => Value::Double(v.into()),
+        ScalarValue::Float64(Some(v)) => Value::Double(v),
+        ScalarValue::Decimal128(Some(v), _, scale) => {
+            Decimal128::from_parts(v < 0, v.unsigned_abs(), -i32::from(scale))
+                .map(Value::Decimal128)
+                .ok_or_else(|| {
+                    CommandError::new(BAD_VALUE, "a decimal out of the range of Decimal128")
+                })?
+        }
+        ScalarValue::Utf8(Some(s))
+        | ScalarValue::LargeUtf8(Some(s))
+        | ScalarValue::Utf8View(Some(s)) => Value::String(s),
+        ScalarValue::FixedSizeBinary(12, Some(bytes)) => {
+            match <[u8; 12]>::try_from(bytes.as_slice()) {
+                Ok(id) => Value::ObjectId(id),
+                Err(_) => Value::Binary { subtype: 0, bytes },
+            }
+        }
+        ScalarValue::Binary(Some(bytes))
+        | ScalarValue::LargeBinary(Some(bytes))
+        | ScalarValue::BinaryView(Some(bytes))
+        | ScalarValue::FixedSizeBinary(_, Some(bytes)) => Value::Binary { subtype: 0, bytes },
+        ScalarValue::TimestampSecond(Some(v), _) => Value::DateTime(micros_ms(v, TimeUnit::Second)),
+        ScalarValue::TimestampMillisecond(Some(v), _) => Value::DateTime(v),
+        ScalarValue::TimestampMicrosecond(Some(v), _) => {
+            Value::DateTime(micros_ms(v, TimeUnit::Microsecond))
+        }
+        ScalarValue::TimestampNanosecond(Some(v), _) => {
+            Value::DateTime(micros_ms(v, TimeUnit::Nanosecond))
+        }
+        ScalarValue::Date32(Some(days)) => {
+            Value::DateTime(i64::from(days).saturating_mul(86_400_000))
+        }
+        ScalarValue::Date64(Some(ms)) => Value::DateTime(ms),
+        ScalarValue::IntervalMonthDayNano(Some(v)) => Value::Document(
+            Document::new()
+                .with("months", i64::from(v.months))
+                .with("days", i64::from(v.days))
+                .with("nanos", v.nanoseconds),
+        ),
+        ScalarValue::IntervalYearMonth(Some(months)) => Value::Document(
+            Document::new()
+                .with("months", i64::from(months))
+                .with("days", 0_i64)
+                .with("nanos", 0_i64),
+        ),
+        ScalarValue::IntervalDayTime(Some(v)) => Value::Document(
+            Document::new()
+                .with("months", 0_i64)
+                .with("days", i64::from(v.days))
+                .with("nanos", i64::from(v.milliseconds).saturating_mul(1_000_000)),
+        ),
+        other if other.is_null() => Value::Null,
+        other => Value::String(other.to_string()),
+    })
+}
+
+/// The error of the command for `error`, with the code of `contracts/sql-command.md`.
+pub fn command_error(error: &SqlError) -> CommandError {
+    if let Some(coded) = teseladb_sqlexec::error::coded_of(error) {
+        return CommandError::new(
+            Code { code: coded.code, name: coded.name },
+            coded.message.clone(),
+        );
+    }
+    let text = error.to_string();
+    let code = match error.find_root() {
+        SqlError::SQL(e, _) if matches!(**e, ParserError::NotSupported(_)) => COMMAND_NOT_SUPPORTED,
+        SqlError::SQL(..) => FAILED_TO_PARSE,
+        SqlError::NotImplemented(_) => COMMAND_NOT_SUPPORTED,
+        SqlError::Plan(m) if m.contains("not found") && m.starts_with("table") => {
+            NAMESPACE_NOT_FOUND
+        }
+        _ => BAD_VALUE,
+    };
+    let mut error = CommandError::new(code, text);
+    if code == COMMAND_NOT_SUPPORTED {
+        // A statement out of scope (FR-022): the SQLSTATE the port of the BI tools gives for it.
+        error.extra.insert("sqlState", Value::from("0A000"));
+    }
+    error
+}

@@ -484,32 +484,7 @@ fn read_matching<B: Backend + ?Sized>(
 ) -> Result<super::Matching, CommandError> {
     let ctx = plan.ctx();
     let mut fault: Option<CommandError> = None;
-    let mut keep = |batch: &[&[u8]]| {
-        if fault.is_some() {
-            return 0;
-        }
-        let mut docs = Vec::with_capacity(batch.len());
-        let mut frame = None;
-        for bytes in batch {
-            match teseladb_keys::stored::split(bytes) {
-                Ok(doc) => docs.push(doc),
-                Err(e) => {
-                    frame = Some(CommandError::from(e));
-                    break;
-                }
-            }
-        }
-        match plan.filter.matches_batch(&docs, &ctx) {
-            Ok(kept) => {
-                fault = frame;
-                kept
-            }
-            Err(e) => {
-                fault = Some(from_mql(e));
-                0
-            }
-        }
-    };
+    let mut keep = |batch: &[&[u8]]| keep_stored(plan, &ctx, &mut fault, batch);
     // The storage passes over the blocks whose zone maps the filter rules out, unread and
     // unexamined (004 FR-039). A collation orders strings otherwise than the zones.
     let collated = ctx.collation.is_some();
@@ -521,6 +496,93 @@ fn read_matching<B: Backend + ?Sized>(
         Some(e) => Err(e),
         None => Ok(found),
     }
+}
+
+/// The bits of the stored documents of `batch` that `plan`'s filter accepts, for a scan's `keep`. The first fault
+/// stops the scan: a frame that does not hold, or the filter's error; it goes to `fault` and every later batch keeps
+/// nothing.
+fn keep_stored(
+    plan: &Plan,
+    ctx: &MatchContext<'_>,
+    fault: &mut Option<CommandError>,
+    batch: &[&[u8]],
+) -> u64 {
+    if fault.is_some() {
+        return 0;
+    }
+    let mut docs = Vec::with_capacity(batch.len());
+    let mut frame = None;
+    for bytes in batch {
+        match teseladb_keys::stored::split(bytes) {
+            Ok(doc) => docs.push(doc),
+            Err(e) => {
+                frame = Some(CommandError::from(e));
+                break;
+            }
+        }
+    }
+    match plan.filter.matches_batch(&docs, ctx) {
+        Ok(kept) => {
+            *fault = frame;
+            kept
+        }
+        Err(e) => {
+            *fault = Some(from_mql(e));
+            0
+        }
+    }
+}
+
+/// A query filter a scan evaluates on the stored documents where it reads them, as a `find` does (010 FR-027,
+/// FR-028), and whose zone maps rule out blocks (004 FR-039): the part of an SQL statement's filter that means the
+/// same for documents (025 FR-030).
+pub(crate) struct StoredFilter {
+    plan: Plan,
+    sent: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for StoredFilter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredFilter").field("sent", &self.sent.is_some()).finish()
+    }
+}
+
+impl StoredFilter {
+    /// `filter` over the documents of the collection key `start` is in, whose dictionary of field names is
+    /// `fields`.
+    pub(crate) fn new(
+        filter: &Document,
+        start: &[u8],
+        fields: Option<std::sync::Arc<teseladb_keys::fields::FieldNumbers>>,
+    ) -> Result<StoredFilter, CommandError> {
+        let mut plan = Plan::new(filter, None, None)?;
+        let sent = super::pushed_filter::sendable(filter, &plan.filter, None, fields.as_deref())?;
+        plan.filter = by_statistics_of_key(plan.filter, start).with_fields(fields);
+        Ok(StoredFilter { plan, sent })
+    }
+
+    /// The filter as the leaders of the ranges on other nodes evaluate it.
+    pub(crate) fn sent(&self) -> Option<&[u8]> {
+        self.sent.as_deref()
+    }
+
+    /// The bits of the documents of `batch` it accepts; a fault goes to `fault`.
+    pub(crate) fn keep(&self, batch: &[&[u8]], fault: &mut Option<CommandError>) -> u64 {
+        keep_stored(&self.plan, &self.plan.ctx(), fault, batch)
+    }
+
+    /// Whether a data block whose zone maps are `zones` may hold a document it accepts.
+    pub(crate) fn block_may_match(&self, zones: &dyn teseladb_keys::zone::Zones) -> bool {
+        teseladb_exec::zone::block_may_match(self.plan.filter.expr(), false, zones)
+    }
+}
+
+/// Whether `coll` is read through the measurements of its buckets for `cmd` (a time series without `rawData`).
+pub(crate) fn reads_measurements(
+    coll: &CollectionEntry,
+    cmd: &Document,
+) -> Result<bool, CommandError> {
+    Ok(measurements_of(coll, cmd)?.is_some())
 }
 
 /// Whether a command asks for a time series' buckets as they are stored (`rawData`).
