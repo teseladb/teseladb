@@ -48,7 +48,15 @@ const NULL_TEXT: &str = "CAST(NULL AS TEXT)";
 
 /// `statement` with the protocol's own syntax of the introspection in the planner's terms.
 pub fn normalize(statement: &mut Statement) {
-    let reads = CatalogueReads::of(statement);
+    normalize_over(statement, &|_| false);
+}
+
+/// `statement` normalized as [`normalize`] does, where a table of the catalogue written without schema for which
+/// `shadowed` holds is the session database's own collection of that name, as the statement's catalogue resolves it
+/// ([`crate::catalog::StatementCatalog::shadows_catalogue`]): its columns are the collection's, never rewritten as
+/// the catalogue's.
+pub fn normalize_over(statement: &mut Statement, shadowed: &dyn Fn(&str) -> bool) {
+    let reads = CatalogueReads::of(statement, shadowed);
     let _ = visit_expressions_mut(statement, |expr| {
         if let Some(rewritten) = rewrite(expr, &reads) {
             *expr = rewritten;
@@ -69,6 +77,47 @@ pub fn normalize(statement: &mut Statement) {
     }
 }
 
+/// The tables `statement` reads that may be the catalogue's (written alone or under `pg_catalog`), each with the
+/// name its columns are qualified by (its alias, else the table), in lower case, and whether it is written alone.
+fn catalogue_names(statement: &Statement) -> Vec<(String, String, bool)> {
+    struct Tables(Vec<(String, String, bool)>);
+    impl Visitor for Tables {
+        type Break = ();
+        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+            if let TableFactor::Table { name, alias, args: None, .. } = factor
+                && let Some(table) = names_catalogue_table(name)
+            {
+                let qualifier = alias
+                    .as_ref()
+                    .map_or_else(|| table.clone(), |alias| alias.name.value.to_ascii_lowercase());
+                self.0.push((table, qualifier, name.0.len() == 1));
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut tables = Tables(Vec::new());
+    let _ = statement.visit(&mut tables);
+    tables.0
+}
+
+/// The tables written without schema in `statement` whose columns a rewrite reads as the catalogue's (`pg_index`
+/// and the tables of [`LIST_COLUMNS`]): if the session database has a collection of one of those names, the
+/// statement is normalized again over it ([`normalize_over`]).
+pub fn shadowable_tables(statement: &Statement) -> Vec<String> {
+    let mut tables: Vec<String> = catalogue_names(statement)
+        .into_iter()
+        .filter(|(table, _, bare)| {
+            *bare
+                && (table == "pg_index"
+                    || LIST_COLUMNS.iter().any(|(owner, _)| *owner == table.as_str()))
+        })
+        .map(|(table, _, _)| table)
+        .collect();
+    tables.sort();
+    tables.dedup();
+    tables
+}
+
 /// The expression `sql`, if it parses.
 fn parsed(sql: &str) -> Option<Expr> {
     Parser::new(&Dialect).try_with_sql(sql).ok()?.parse_expr().ok()
@@ -81,26 +130,16 @@ struct CatalogueReads(Vec<(String, String)>);
 
 impl CatalogueReads {
     /// The tables of the catalogue `statement` reads, in any of its queries.
-    fn of(statement: &Statement) -> Self {
-        struct Tables(Vec<(String, String)>);
-        impl Visitor for Tables {
-            type Break = ();
-            fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
-                if let TableFactor::Table { name, alias, args: None, .. } = factor
-                    && let Some(table) = names_catalogue_table(name)
-                {
-                    let qualifier = alias.as_ref().map_or_else(
-                        || table.clone(),
-                        |alias| alias.name.value.to_ascii_lowercase(),
-                    );
-                    self.0.push((table, qualifier));
-                }
-                ControlFlow::Continue(())
+    /// The tables of the catalogue `statement` reads, in any of its queries; a name without schema for which
+    /// `shadowed` holds is the session database's collection, not the catalogue's.
+    fn of(statement: &Statement, shadowed: &dyn Fn(&str) -> bool) -> Self {
+        let mut reads = Vec::new();
+        for (table, qualifier, bare) in catalogue_names(statement) {
+            if !(bare && shadowed(&table)) {
+                reads.push((table, qualifier));
             }
         }
-        let mut tables = Tables(Vec::new());
-        let _ = statement.visit(&mut tables);
-        Self(tables.0)
+        Self(reads)
     }
 
     /// Whether the column written `qualifier.name` (or `name` alone) is the column `column` of the catalogue's
@@ -963,6 +1002,43 @@ mod tests {
         let sql = "SELECT o.user[1], o.current_catalog[1] FROM orders o";
         assert_eq!(normalized(sql), written(sql));
         assert_eq!(normalized("SELECT user"), written("SELECT current_user"));
+    }
+
+    #[test]
+    fn a_bare_catalogue_name_shadowed_by_a_collection_is_not_rewritten_as_the_catalogue() {
+        let over = |sql: &str, shadowed: &[&str]| {
+            let mut statement = Parser::parse_sql(&Dialect, sql).unwrap().remove(0);
+            normalize_over(&mut statement, &|table| shadowed.contains(&table));
+            statement.to_string()
+        };
+        // A collection `pg_index` / `pg_constraint` of the session's database: its own columns.
+        for sql in [
+            "SELECT i.indkey[0], indkey[1] FROM pg_index i",
+            "SELECT 1 FROM pg_constraint c WHERE c.conkey = '{0}'",
+        ] {
+            assert_eq!(over(sql, &["pg_index", "pg_constraint"]), written(sql), "{sql}");
+        }
+        // Under `pg_catalog`, the catalogue's even beside such a collection.
+        assert_eq!(
+            over("SELECT i.indkey[0] FROM pg_catalog.pg_index i", &["pg_index"]),
+            written("SELECT i.indkey[(0) + 1] FROM pg_catalog.pg_index i")
+        );
+        // Another shadowed name does not change the catalogue's.
+        assert_eq!(
+            over("SELECT i.indkey[0] FROM pg_index i", &["pg_constraint"]),
+            written("SELECT i.indkey[(0) + 1] FROM pg_index i")
+        );
+    }
+
+    #[test]
+    fn the_shadowable_tables_are_the_bare_names_a_rewrite_reads_as_the_catalogues() {
+        let tables =
+            |sql: &str| shadowable_tables(&Parser::parse_sql(&Dialect, sql).unwrap().remove(0));
+        assert_eq!(
+            tables("SELECT 1 FROM pg_index i, pg_constraint c, pg_catalog.pg_policy p, pg_class r"),
+            vec!["pg_constraint".to_owned(), "pg_index".to_owned()]
+        );
+        assert!(tables("SELECT 1 FROM orders").is_empty());
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! The statements of a session (025 FR-041, data-model.md §1): a text analysed into its statements, the tables
 //! each names, its parameters as BSON values, and a statement prepared once and run many times.
 
+use std::borrow::Cow;
 use std::rc::Rc;
 
 use teseladb_bson::Value;
@@ -23,6 +24,10 @@ const DECIMAL_PRECISION: u8 = 38;
 pub struct Analysed {
     statement: Statement,
     kind: StatementKind,
+    /// The statement as parsed and the catalogue's tables it names without schema whose columns a rewrite reads,
+    /// when there are any: a collection of the session's database with one of those names is what the name means,
+    /// so the statement is normalized again over it ([`Analysed::statement_over`]).
+    shadowable: Option<Rc<(Statement, Vec<String>)>>,
 }
 
 impl Analysed {
@@ -34,8 +39,10 @@ impl Analysed {
         Ok(statements
             .into_iter()
             .map(|mut statement| {
+                let bare = crate::introspection::syntax::shadowable_tables(&statement);
+                let shadowable = (!bare.is_empty()).then(|| Rc::new((statement.clone(), bare)));
                 crate::introspection::syntax::normalize(&mut statement);
-                Self { kind: kind_of(&statement), statement }
+                Self { kind: kind_of(&statement), statement, shadowable }
             })
             .collect())
     }
@@ -43,6 +50,20 @@ impl Analysed {
     /// The statement.
     pub fn statement(&self) -> &Statement {
         &self.statement
+    }
+
+    /// The statement as it reads where `shadowed(table)` says the session's database has its own collection named
+    /// like a catalogue table the statement writes without schema: normalized again with that collection's columns
+    /// taken as its own; the statement itself when no such name is shadowed.
+    pub fn statement_over(&self, shadowed: &dyn Fn(&str) -> bool) -> Cow<'_, Statement> {
+        match &self.shadowable {
+            Some(parsed) if parsed.1.iter().any(|table| shadowed(table)) => {
+                let mut statement = parsed.0.clone();
+                crate::introspection::syntax::normalize_over(&mut statement, shadowed);
+                Cow::Owned(statement)
+            }
+            _ => Cow::Borrowed(&self.statement),
+        }
     }
 
     /// What it is.
