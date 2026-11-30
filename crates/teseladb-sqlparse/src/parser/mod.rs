@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use helpers::attached_token::AttachedToken;
 
-use crate::depth::{MAX_DEPTH, RecursionCounter};
+use crate::depth::{MAX_DEPTH, RecursionCounter, balanced};
 use IsLateral::*;
 use IsOptional::*;
 
@@ -684,9 +684,61 @@ impl<'a> Parser<'a> {
                 break;
             }
 
-            expr = self.parse_infix(expr, next_precedence)?;
+            expr = match self.next_run_operator() {
+                Some(op) => self.parse_run(expr, op, next_precedence)?,
+                None => {
+                    let over = self.parse_infix(expr, next_precedence)?;
+                    // What was read so far is now under one more node.
+                    self.recursion_counter.link(1)?;
+                    over
+                }
+            };
         }
         Ok(expr)
+    }
+
+    /// The operator a run starts with, when what comes next is an `AND` or an `OR` that joins two conditions.
+    /// One followed by a quantifier is left to [`Parser::parse_infix`], which says why it is not valid.
+    fn next_run_operator(&self) -> Option<BinaryOperator> {
+        let Token::Word(word) = &self.peek_token_ref().token else { return None };
+        let op = match word.keyword {
+            Keyword::AND => BinaryOperator::And,
+            Keyword::OR => BinaryOperator::Or,
+            _ => return None,
+        };
+        let quantified = matches!(
+            &self.peek_nth_token_ref(1).token,
+            Token::Word(next) if matches!(next.keyword, Keyword::ANY | Keyword::ALL | Keyword::SOME)
+        );
+        (!quantified).then_some(op)
+    }
+
+    /// Parses the run of conditions joined by the same `AND` or by the same `OR` that `first` starts.
+    ///
+    /// Both are associative, so the run has no shape of its own. Up to [`BALANCED_FROM`] operands it is the
+    /// chain to the left that one operator after another gives. A longer one is kept as a balanced tree: a
+    /// filter with a hundred thousand conditions is some twenty levels tall, and walking it takes no more stack
+    /// than walking a short one.
+    ///
+    /// [`BALANCED_FROM`]: crate::depth::BALANCED_FROM
+    fn parse_run(
+        &mut self,
+        first: Expr,
+        op: BinaryOperator,
+        precedence: u8,
+    ) -> Result<Expr, ParserError> {
+        let mut operands = vec![first];
+        while self.next_run_operator().as_ref() == Some(&op) {
+            self.advance_token();
+            operands.push(self.parse_subexpr(precedence)?);
+        }
+        self.recursion_counter.link(RecursionCounter::levels_of_a_run(operands.len()))?;
+        let joined = balanced(operands, |left, right| Expr::BinaryOp {
+            left: Box::new(left),
+            op: op.clone(),
+            right: Box::new(right),
+        });
+        joined.ok_or_else(|| ParserError::ParserError("Internal parser error: an empty run".into()))
     }
 
     /// Tries to parse an expression by matching the specified word to known keywords that have a special meaning in the dialect.
@@ -4261,7 +4313,8 @@ impl<'a> Parser<'a> {
                 // Parse optional array data type size
                 let size = self.maybe_parse(|p| p.parse_literal_uint())?;
                 self.expect_token(&Token::RBracket)?;
-                data = DataType::Array(ArrayElemTypeDef::SquareBracket(Box::new(data), size))
+                data = DataType::Array(ArrayElemTypeDef::SquareBracket(Box::new(data), size));
+                self.recursion_counter.link(1)?;
             }
         }
 
@@ -5548,6 +5601,8 @@ impl<'a> Parser<'a> {
                 set_quantifier,
                 right: self.parse_query_body(next_precedence)?,
             };
+            // What was read so far is now under one more node.
+            self.recursion_counter.link(1)?;
         }
 
         Ok(expr.into())
@@ -6394,6 +6449,7 @@ impl<'a> Parser<'a> {
             if let Some(mut table) = derived {
                 while let Some(kw) = self.parse_one_of_keywords(&[Keyword::PIVOT, Keyword::UNPIVOT])
                 {
+                    self.recursion_counter.link(1)?;
                     table = match kw {
                         Keyword::PIVOT => self.parse_pivot_table_factor(table)?,
                         Keyword::UNPIVOT => self.parse_unpivot_table_factor(table)?,
@@ -6590,6 +6646,7 @@ impl<'a> Parser<'a> {
             };
 
             while let Some(kw) = self.parse_one_of_keywords(&[Keyword::PIVOT, Keyword::UNPIVOT]) {
+                self.recursion_counter.link(1)?;
                 table = match kw {
                     Keyword::PIVOT => self.parse_pivot_table_factor(table)?,
                     Keyword::UNPIVOT => self.parse_unpivot_table_factor(table)?,
