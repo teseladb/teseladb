@@ -59,11 +59,6 @@ impl ServerBackend {
         self.h.clock.0.peek()
     }
 
-    /// This node.
-    pub fn node_id(&self) -> teseladb_types::NodeId {
-        self.h.node
-    }
-
     /// The archive state of the range that holds `key`, from its leader.
     ///
     /// # Errors
