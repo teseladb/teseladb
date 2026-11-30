@@ -99,6 +99,13 @@ struct TablePlace {
     /// Whether its fragments that only count their rows may answer from the counts of their ranges
     /// ([`statistics_allowed`]).
     statistics: bool,
+    /// Whether its collection released windows to the cold tier: its fragments read the files the statement's mark
+    /// takes beside their ranges (`FragmentSpec::archive`, 025 FR-064).
+    archive: bool,
+    /// Whether those fragments that only count their rows, or only take `min` and `max`, may answer the row groups of
+    /// the files they take whole from their statistics (025 T240): [`statistics_allowed`], with the collection's
+    /// counts aside (the files, not the counts, give the released rows).
+    archive_statistics: bool,
 }
 
 /// Whether the fragments of a statement over a table may answer a count from the counts of their ranges at the
@@ -151,6 +158,13 @@ impl Placement {
             .iter()
             .map(|range| RangeInfo { id: range.id, node: node_u32(range.node), rows: range.rows })
             .collect()
+    }
+
+    /// Whether the fragments over table `table` (by its name, as a leaf stage gives it) read the files of the windows
+    /// its collection released beside their ranges (025 FR-064), which `EXPLAIN` shows.
+    #[must_use]
+    pub fn archived(&self, table: &str) -> bool {
+        self.tables.iter().any(|(name, place)| place.archive && name.collection == table)
     }
 
     /// The one mark the statement reads every range at.
@@ -347,10 +361,15 @@ pub fn placement(backend: &mut ServerBackend, job: &SqlJob) -> Result<Placement,
         let ns = Namespace { db: table.name.database.clone(), coll: table.name.collection.clone() };
         let Ok(Some(entry)) = backend.collection(&ns) else { continue };
         let (start, end) = teseladb_wire::commands::query::documents_of(&entry);
-        let statistics = statistics_allowed(
-            (backend.read_mark().is_some(), job.concern, replica::reads_replicas(prefer)),
-            || backend.counts_stand_for_documents(entry.id, (start.as_slice(), end.as_slice())),
-        );
+        let asked = (backend.read_mark().is_some(), job.concern, replica::reads_replicas(prefer));
+        let statistics = statistics_allowed(asked, || {
+            backend.counts_stand_for_documents(entry.id, (start.as_slice(), end.as_slice()))
+        });
+        let archive = backend.has_released(entry.id);
+        let archive_statistics = archive
+            && statistics_allowed(asked, || {
+                backend.archive_statistics_stand(entry.id, (start.as_slice(), end.as_slice()))
+            });
         let spans = teseladb_wire::commands::partition_spans(backend, &start, &end)
             .unwrap_or_else(|| vec![(start, end)]);
         let mut ranges: Vec<RangePlace> = spans
@@ -367,7 +386,14 @@ pub fn placement(backend: &mut ServerBackend, job: &SqlJob) -> Result<Placement,
         let collection = table.name.namespace();
         tables.insert(
             table.name.clone(),
-            TablePlace { collection, schema_version, ranges, statistics },
+            TablePlace {
+                collection,
+                schema_version,
+                ranges,
+                statistics,
+                archive,
+                archive_statistics,
+            },
         );
     }
     let nodes = tables.values().flat_map(|table| table.ranges.iter().map(|range| range.node));
@@ -687,13 +713,13 @@ impl Hub {
             return;
         }
         if let SqlFrame::End {
-            fragment: Some(fragment),
-            reason: SqlEndReason::Done,
-            counters,
-            ..
+            fragment: Some(fragment), reason: SqlEndReason::Done, counters, ..
         } = &frame
+            && self.coordination.is_current_end(from, *fragment)
         {
-            // What it counted, for `EXPLAIN ANALYZE`; empty counters (an older node) are none.
+            // What it counted, for `EXPLAIN ANALYZE`; empty counters (an older node) are none. Only the end of the
+            // attempt that runs now: one replaced may end well too, and its fragment, which still reads, must keep
+            // getting its dynamic filters and count only once.
             self.ends.insert(*fragment, RemoteCounters::decode(counters));
         }
         // A retryable error runs the fragment again on its range's leader, which may have moved, or on another
@@ -838,6 +864,19 @@ struct StageTree {
     /// The fragments and partitions of its first opening, in the order they were opened: those `EXPLAIN ANALYZE`
     /// recorded under its stages.
     first: Vec<u32>,
+    /// The fragment numbers of the leaf of each input of its last stage, of its current opening: where a top-k over
+    /// it sends its threshold (025 FR-052), looked up each time it sends, so a cut opened again gets it too.
+    inputs: Vec<std::ops::Range<u32>>,
+}
+
+/// The fragments of the leaves of a keyed cut's last stage opened again, as pairs (old, new): fragment `k` of input
+/// `i` of `old` with fragment `k` of input `i` of `new`, which replaces it. A leaf reads the same ranges in every opening, so
+/// the dynamic filters the old one had hold for the new one.
+fn replaced_fragments(
+    old: &[std::ops::Range<u32>],
+    new: &[std::ops::Range<u32>],
+) -> Vec<(u32, u32)> {
+    old.iter().zip(new).flat_map(|(old, new)| old.clone().zip(new.clone())).collect()
 }
 
 /// What an opening of a keyed cut opened.
@@ -963,11 +1002,23 @@ impl Hub {
     ) -> Result<()> {
         fragment.statement = opener.statement.clone();
         fragment.client_batch_rows = opener.client_batch_rows;
+        // A collection with released windows: each fragment reads the files the statement's mark takes beside its
+        // range (025 FR-064).
+        fragment.archive = place.archive;
         // A fragment that only counts its rows, or only takes `min` and `max` of columns, may send the count of its
-        // range or the bounds of its blocks where they are exact.
-        fragment.statistics = place.statistics
-            && (teseladb_sqlexec::statistics::counts_only(&fragment)
-                || teseladb_sqlexec::statistics::bounds_only(&fragment).is_some());
+        // range or the bounds of its blocks where they are exact; with the archive, the statistics of the row groups
+        // of the files it takes whole (025 T240).
+        fragment.statistics = match fragment.archive {
+            false => {
+                place.statistics
+                    && (teseladb_sqlexec::statistics::counts_only(&fragment)
+                        || teseladb_sqlexec::statistics::bounds_only(&fragment).is_some())
+            }
+            true => {
+                place.archive_statistics
+                    && teseladb_sqlexec::statistics::archive_shape(&fragment).is_some()
+            }
+        };
         // A probe side of a join with a broadcast build side sends to the partition on its own core.
         let local = fragment.clone();
         let places: Vec<(u32, u32)> =
@@ -1171,6 +1222,7 @@ impl Hub {
             }
             let Some(partitions) = moved_partitions(&tree.partitions, &self.lost) else { continue };
             let (members, old_out) = (tree.members.clone(), tree.out);
+            let old_inputs = tree.inputs.clone();
             let cut = tree.cut.on_partitions(&partitions);
             for &fragment in &members {
                 if let Some(&node) = self.senders.get(&fragment)
@@ -1191,6 +1243,8 @@ impl Hub {
             self.ends.retain(|fragment, _| !members.contains(fragment));
             match self.open_cut(&opener, &cut, &mut None) {
                 Ok((out, opened)) => {
+                    // The dynamic filters the old leaves had go to those that replace them (025 FR-052).
+                    self.carry_filters(&replaced_fragments(&old_inputs, &opened.inputs));
                     if let Some(tree) = self.trees.get_mut(index) {
                         // Each new fragment counts as the one of the first opening it stands for.
                         for (&new, &first) in opened.order.iter().zip(&tree.first) {
@@ -1200,12 +1254,28 @@ impl Hub {
                         tree.partitions = partitions;
                         tree.openings = tree.openings.saturating_add(1);
                         tree.members = opened.members;
+                        // A top-k over the cut sends its threshold to the new leaves from now on.
+                        tree.inputs = opened.inputs;
                     }
                     CUTS_REOPENED.fetch_add(1, Ordering::Relaxed);
                     metrics::fragment_retried();
                 }
                 Err(error) => self.fail(error),
             }
+        }
+    }
+
+    /// Gives the new fragment of each pair of `replaced` (old, new) the dynamic filters kept for the old one, and
+    /// sends them to it: they hold for it, which reads the same range at the same mark.
+    fn carry_filters(&mut self, replaced: &[(u32, u32)]) {
+        for &(old, new) in replaced {
+            let Some(kept) = self.filters.get(&old).cloned() else { continue };
+            if let Some(&node) = self.senders.get(&new) {
+                for (column, filter) in &kept {
+                    self.send(node, self.filter_frame(new, column, filter.clone()));
+                }
+            }
+            self.filters.entry(new).or_default().extend(kept);
         }
     }
 }
@@ -1292,9 +1362,9 @@ struct Spread<'a> {
     stages: Option<SpreadStages>,
     /// The fragment numbers of the leaf it gathered last, which a hash join over it sends its dynamic filters to.
     last_leaves: Option<std::ops::Range<u32>>,
-    /// The fragment numbers of each input's leaf of the keyed stage it opened last, which a top-k over it sends its
-    /// threshold to (025 FR-052).
-    last_keyed: Vec<std::ops::Range<u32>>,
+    /// The keyed cut it opened last, by its place among the hub's: a top-k over it sends its threshold to the leaf
+    /// fragments of its last stage's inputs, as they are when it sends (025 FR-052).
+    last_tree: Option<usize>,
 }
 
 impl Spread<'_> {
@@ -1351,6 +1421,21 @@ fn filters_to(hub: &Rc<RefCell<Hub>>, fragments: std::ops::Range<u32>) -> Bounds
     }))
 }
 
+/// [`filters_to`] the leaf fragments of input `input` of the last stage of the hub's keyed cut `tree`, those of its
+/// opening when the bounds come: a cut opened again after a node fell (FR-055) gets them in its new leaves.
+fn tree_filters_to(hub: &Rc<RefCell<Hub>>, (tree, input): (usize, usize)) -> BoundsSink {
+    let hub = Rc::clone(hub);
+    BoundsSink(Rc::new(move |bounds: &[KeyBounds]| {
+        let Ok(mut hub) = hub.try_borrow_mut() else { return };
+        let Some(fragments) = hub.trees.get(tree).and_then(|t| t.inputs.get(input)).cloned() else {
+            return;
+        };
+        for filter in bounds.iter().filter_map(DynamicFilter::of_bounds) {
+            hub.send_filter(fragments.clone(), &filter);
+        }
+    }))
+}
+
 /// The core of this node the coordinator runs on.
 fn this_core() -> u16 {
     u16::try_from(wait::this_shard().unwrap_or(0)).unwrap_or(0)
@@ -1384,8 +1469,9 @@ impl LeafFactory for Spread<'_> {
     /// Sends the threshold a top-k over the keyed stage opened last takes to the fragments of that stage's input
     /// `input`, as dynamic filters (025 FR-052).
     fn last_keyed_filters(&mut self, input: usize) -> Option<BoundsSink> {
-        let fragments = self.last_keyed.get(input)?.clone();
-        Some(filters_to(&self.hub, fragments))
+        let tree = self.last_tree?;
+        let known = self.hub.borrow().trees.get(tree).is_some_and(|t| input < t.inputs.len());
+        known.then(|| tree_filters_to(&self.hub, (tree, input)))
     }
 
     /// Whether every node reads chained keyed stages (025 FR-043, protocol 9).
@@ -1402,8 +1488,6 @@ impl LeafFactory for Spread<'_> {
         let tree = {
             let mut hub = self.hub.borrow_mut();
             let (out, opened) = hub.open_cut(&opener, cut, &mut self.stages)?;
-            // A top-k over the cut sends its threshold to the leaf fragments of the cut's last stage (025 FR-052).
-            self.last_keyed = opened.inputs;
             hub.trees.push(StageTree {
                 cut: cut.clone(),
                 partitions: cut.partitions.clone(),
@@ -1412,9 +1496,12 @@ impl LeafFactory for Spread<'_> {
                 delivered: false,
                 members: opened.members,
                 first: opened.order,
+                // A top-k over the cut sends its threshold to the leaf fragments of the cut's last stage (025 FR-052).
+                inputs: opened.inputs,
             });
             hub.trees.len() - 1
         };
+        self.last_tree = Some(tree);
         KEYED_STAGES.fetch_add(u64::try_from(cut.stages().len()).unwrap_or(1), Ordering::Relaxed);
         Ok(Box::new(Gathered {
             hub: Rc::clone(&self.hub),
@@ -1789,7 +1876,7 @@ fn open_in(
         batch_rows: u32::try_from(env.batch_rows).unwrap_or(u32::MAX),
         stages: counted.then(SpreadStages::default),
         last_leaves: None,
-        last_keyed: Vec::new(),
+        last_tree: None,
     };
     let batch_rows = spread.batch_rows;
     let built = if counted {
@@ -1990,6 +2077,19 @@ mod tests {
     }
 
     #[test]
+    fn the_leaves_of_a_cut_opened_again_replace_those_of_the_same_input_and_range_in_order() {
+        // Input 0 a leaf of three ranges, input 1 fed by another stage (no leaf), input 2 a leaf of two ranges.
+        let old = [10..13, 0..0, 20..22];
+        let new = [40..43, 0..0, 50..52];
+        assert_eq!(
+            replaced_fragments(&old, &new),
+            vec![(10, 40), (11, 41), (12, 42), (20, 50), (21, 51)],
+            "fragment k of each input by fragment k of the same input"
+        );
+        assert!(replaced_fragments(&old, &[]).is_empty(), "nothing opened again");
+    }
+
+    #[test]
     fn only_a_statement_over_several_tables_asks_its_ranges_for_their_rows() {
         assert!(!counts_rows(0));
         assert!(!counts_rows(1));
@@ -2029,6 +2129,8 @@ mod tests {
                         rows: 1_234,
                     }],
                     statistics: false,
+                    archive: false,
+                    archive_statistics: false,
                 },
             )]),
             ..Placement::default()

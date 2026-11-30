@@ -229,6 +229,11 @@ harness = false
 name = "sql_archive_job"
 harness = false
 
+# Its own `main`: SQL over released windows against the MQL reads, on one node and on three node processes (D4).
+[[test]]
+name = "sql_archive_reads"
+harness = false
+
 [[test]]
 name = "sql_secrets"
 harness = false

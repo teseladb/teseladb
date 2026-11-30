@@ -65,9 +65,11 @@ pub struct ArchiveScanStats {
 
 /// What a scan of a fragment that gives only `count(*)`, or only `min` and `max` of columns, takes from the
 /// statistics of the row groups it would read whole (025 T240), and what it found: those row groups are answered
-/// ([`group_answer`]) and not read, the others are read as before. The fragment sends the states of the answered row
-/// groups next to those of the rows read and the local part's; the coordinator's final half merges them, so the
-/// result is the scan's.
+/// ([`group_answer`]) and not read, the others are read as before. In place of an answered row group's rows the scan
+/// gives rows that stand for them under the fragment's aggregate: with no column (a count), a batch of as many rows
+/// as the row group has and no column; with columns, a batch of two rows, the least and the greatest value of each
+/// column. A row group is answered only when every column of the scan's output is one of [`Self::columns`]. The
+/// coordinator's final half merges what the fragment's partial aggregate made of them, so the result is the scan's.
 #[derive(Debug, Clone, Default)]
 pub struct ArchiveStatistics {
     /// The columns whose least and greatest value an answered row group gives, by name; none for a count.
@@ -150,9 +152,55 @@ pub struct ArchiveScan {
     decoded: DecodedBytes,
     /// Row groups answered from their statistics, when the scan's fragment allows it.
     statistics: Option<ArchiveStatistics>,
+    /// The batches that stand for the answered row groups, given before the rows read.
+    answers: VecDeque<RecordBatch>,
+    /// The keys, in order, the local part of the read holds ([`ArchiveScan::set_local_keys`]): their rows in the
+    /// files are left out, since the read takes those keys from the local part.
+    local_keys: Vec<Vec<u8>>,
 }
 
 impl ArchiveScan {
+    /// Leaves out the rows of `keys`, which the local part of the read holds (a document written again over a
+    /// released one): the read takes them from there (contracts/archive.md, «Lecturas»: a key in both is taken
+    /// once, the local one). A row group that may hold one of them is never answered from its statistics. Set
+    /// before the scan opens its first file.
+    pub fn set_local_keys(&mut self, mut keys: Vec<Vec<u8>>) {
+        keys.sort_unstable();
+        keys.dedup();
+        if let Some(statistics) = self.statistics.as_mut() {
+            statistics.rewritten.extend(keys.iter().cloned());
+            statistics.rewritten.sort_unstable();
+            statistics.rewritten.dedup();
+        }
+        self.local_keys = keys;
+    }
+
+    /// The batch that stands for the answered row group `answer` under the fragment's aggregate, of the scan's
+    /// output: see [`ArchiveStatistics`]. `None` when a column of the output is not answered, or not of its type.
+    fn answer_batch(&self, answer: &GroupAnswer) -> Option<RecordBatch> {
+        let statistics = self.statistics.as_ref()?;
+        if self.output.fields().is_empty() {
+            let rows = usize::try_from(answer.rows).ok()?;
+            let options =
+                teseladb_columns::array::RecordBatchOptions::new().with_row_count(Some(rows));
+            return RecordBatch::try_new_with_options(
+                Rc::clone(&self.output),
+                Vec::new(),
+                &options,
+            )
+            .ok();
+        }
+        let mut columns: Vec<ArrayRef> = Vec::with_capacity(self.output.fields().len());
+        for field in self.output.fields() {
+            let at = statistics.columns.iter().position(|c| c == field.name())?;
+            let (lo, hi) = answer.bounds.get(at)?;
+            if lo.data_type() != field.data_type() || hi.data_type() != field.data_type() {
+                return None;
+            }
+            columns.push(teseladb_columns::compute::concat(&[&**lo, &**hi]).ok()?);
+        }
+        RecordBatch::try_new(Rc::clone(&self.output), columns).ok()
+    }
     /// The scan answering the row groups it would read whole from their statistics, as `statistics` asks, and
     /// reading the rest. Only a scan without a filter answers any: a filter decides row by row.
     #[must_use]
@@ -209,6 +257,8 @@ impl ArchiveScan {
             stats: ArchiveScanStats::default(),
             decoded: DecodedBytes::default(),
             statistics: None,
+            answers: VecDeque::new(),
+            local_keys: Vec::new(),
         }
     }
 
@@ -274,8 +324,12 @@ impl ArchiveScan {
             let filter_meets = self.prefilter.as_ref().is_none_or(|f| prune(f, &bounds));
             if !(keys_meet && filter_meets) {
                 self.stats.row_groups_pruned += 1;
-            } else if let Some(answer) = self.answered(&metadata, &schema, group) {
+            } else if let Some((answer, batch)) = self
+                .answered(&metadata, &schema, group)
+                .and_then(|answer| self.answer_batch(&answer).map(|batch| (answer, batch)))
+            {
                 self.stats.row_groups_answered += 1;
+                self.answers.push_back(batch);
                 if let Some(statistics) = &self.statistics {
                     statistics.answered.borrow_mut().push(answer);
                 }
@@ -418,7 +472,9 @@ impl ArchiveScan {
             .iter()
             .map(|key| {
                 key.map(|key| {
-                    key >= keys.0.as_slice() && (keys.1.is_empty() || key < keys.1.as_slice())
+                    key >= keys.0.as_slice()
+                        && (keys.1.is_empty() || key < keys.1.as_slice())
+                        && self.local_keys.binary_search_by(|k| k.as_slice().cmp(key)).is_err()
                 })
             })
             .collect();
@@ -463,6 +519,10 @@ impl ArchiveScan {
         input: &mut Inputs,
     ) -> Result<Step, teseladb_sqlplan::common::SqlError> {
         loop {
+            // What stands for the row groups answered from their statistics goes first.
+            if let Some(batch) = self.answers.pop_front() {
+                return Ok(Step::Output(batch));
+            }
             match std::mem::replace(&mut self.phase, Phase::Done) {
                 Phase::Done => return Ok(Step::Done),
                 Phase::Next => {

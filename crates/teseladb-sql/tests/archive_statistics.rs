@@ -186,33 +186,36 @@ fn from_statistics(
     let (score_lo, score_hi) = min_max(&DataType::Float64, &view.bounds("score").unwrap())
         .expect("the local NaN is known");
 
-    let mut rewritten: Vec<Vec<u8>> = local.iter().map(|(i, _)| key(*i)).collect();
-    rewritten.sort();
-    let statistics = ArchiveStatistics {
-        columns: vec!["total".into(), "score".into()],
-        rewritten,
-        ..ArchiveStatistics::default()
-    };
-    let answered = Rc::clone(&statistics.answered);
-    let scan = ArchiveScan::new(vec![read.clone()], table(), Some(&PROJECTION), None)
-        .with_statistics(statistics);
+    // The keys the local part gives, which the scan leaves out of the files and never answers from statistics.
+    let local_keys: Vec<Vec<u8>> = local.iter().map(|(i, _)| key(*i)).collect();
+    let statistics =
+        |columns: Vec<String>| ArchiveStatistics { columns, ..ArchiveStatistics::default() };
+
+    // `min` and `max`: an answered row group stands as two rows, its least and greatest values.
+    let bounds = statistics(vec!["total".into(), "score".into()]);
+    let answered = Rc::clone(&bounds.answered);
+    let mut scan =
+        ArchiveScan::new(vec![read.clone()], table(), Some(&[2, 3]), None).with_statistics(bounds);
+    scan.set_local_keys(local_keys.clone());
     let out = run(scan, store);
     assert!(out.error.is_none(), "{:?}", out.error);
-    let ids: Vec<i64> = local.iter().map(|(i, _)| *i).collect();
-    let read_rows = without(&out.batches, &ids);
     let answered = answered.borrow().clone();
     assert_eq!(out.stats.row_groups_answered, answered.len());
-
-    let mut count = local.len() as u64 + answered.iter().map(|a| a.rows).sum::<u64>();
-    count += read_rows.iter().map(|b| b.num_rows() as u64).sum::<u64>();
     let mut totals = vec![total_lo, total_hi];
     let mut scores = vec![score_lo, score_hi];
-    for a in &answered {
-        totals.extend([Rc::clone(&a.bounds[0].0), Rc::clone(&a.bounds[0].1)]);
-        scores.extend([Rc::clone(&a.bounds[1].0), Rc::clone(&a.bounds[1].1)]);
-    }
-    totals.extend(read_rows.iter().map(|b| column(b, "total")));
-    scores.extend(read_rows.iter().map(|b| column(b, "score")));
+    totals.extend(out.batches.iter().map(|b| column(b, "total")));
+    scores.extend(out.batches.iter().map(|b| column(b, "score")));
+
+    // `count(*)`: no column, an answered row group stands as its rows.
+    let mut counting = ArchiveScan::new(vec![read.clone()], table(), Some(&[]), None)
+        .with_statistics(statistics(Vec::new()));
+    counting.set_local_keys(local_keys);
+    let counted = run(counting, store);
+    assert!(counted.error.is_none(), "{:?}", counted.error);
+    assert_eq!(counted.stats.row_groups_answered, answered.len(), "the same row groups answered");
+    let count =
+        local.len() as u64 + counted.batches.iter().map(|b| b.num_rows() as u64).sum::<u64>();
+
     (answer_of(count, &totals, &scores), answered, out.stats.row_groups_read)
 }
 
@@ -363,4 +366,75 @@ fn an_answered_row_group_gives_the_states_of_the_fragment_s_aggregates() {
         Field::new("min(total)", DataType::Int64, true),
     ]));
     assert!(group_states(&wrong, &shape, &reordered).is_err());
+}
+
+/// Every batch of `op`, its archive reads answered from `store`.
+fn drain(
+    mut op: impl teseladb_sqlexec::operator::Operator,
+    store: &HashMap<String, Vec<u8>>,
+) -> Vec<RecordBatch> {
+    use teseladb_sqlexec::operator::{Inputs, IoRequest, IoResult, StatementEnv, Step};
+    let env = StatementEnv::new(0, 0, teseladb_columns::account::MemoryAccount::new(usize::MAX));
+    let mut inputs = Inputs::new(0);
+    let mut out = Vec::new();
+    for _ in 0..1_000_000 {
+        let mut budget = teseladb_sqlexec::budget::Budget::new(1 << 20);
+        match op.step(&mut budget, &mut inputs, &env) {
+            Step::Output(batch) => out.push(batch),
+            Step::NeedIo(IoRequest::ArchiveRead { file, offset, len }) => {
+                let bytes = &store[file.as_ref()];
+                let end = (offset as usize + len as usize).min(bytes.len());
+                inputs.complete_io(IoResult::Bytes(bytes[offset as usize..end].to_vec()));
+            }
+            Step::Done => return out,
+            Step::Yield => {}
+            Step::Failed(e) => panic!("{e}"),
+            _ => panic!("an operator without inputs asked for one"),
+        }
+    }
+    panic!("no end")
+}
+
+#[test]
+fn a_union_reads_the_local_side_then_the_files_without_the_keys_it_gave() {
+    let (_, bytes, rows) = archived();
+    let read = whole_read(&bytes, rows);
+    let store = store_of(bytes);
+    let local = local(&[37, 55]);
+    let projection = [0_usize, 2, 3];
+    // The local side: its documents, noting the keys it gives.
+    let mut decoder = BatchDecoder::new(table(), Some(&projection));
+    for (_, doc) in &local {
+        decoder.push_row(doc).unwrap();
+    }
+    let side = decoder.finish().unwrap();
+    let schema = side.schema();
+    let keys: teseladb_sql::archive::union::LocalKeys =
+        Rc::new(std::cell::RefCell::new(local.iter().map(|(i, _)| key(*i)).collect()));
+    let source = teseladb_sqlexec::source::BatchSource::new(schema, vec![side]);
+    let archive = ArchiveScan::new(vec![read.clone()], table(), Some(&projection), None);
+    let union = teseladb_sql::archive::union::ReleasedUnion::new(
+        Box::new(source),
+        Rc::clone(&keys),
+        archive,
+    );
+
+    let batches = drain(union, &store);
+
+    let mut ids: Vec<i64> = batches
+        .iter()
+        .flat_map(|b| {
+            let ids = column(b, "_id");
+            ids.as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec()
+        })
+        .collect();
+    ids.sort_unstable();
+    let mut want: Vec<i64> = (0..120).chain(200..210).collect();
+    want.sort_unstable();
+    assert_eq!(ids, want, "each key once: 37 and 55 from the local side");
+    let totals: Vec<ArrayRef> = batches.iter().map(|b| column(b, "total")).collect();
+    let scores: Vec<ArrayRef> = batches.iter().map(|b| column(b, "score")).collect();
+    let count = ids.len() as u64;
+    assert_eq!(answer_of(count, &totals, &scores), scanned(&store, &read, &local));
+    assert!(keys.borrow().is_empty(), "the keys went to the scan of the files");
 }

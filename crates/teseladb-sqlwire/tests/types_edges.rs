@@ -161,12 +161,13 @@ fn a_binary_parameter_that_does_not_read_as_its_type_is_refused() {
     assert_eq!(binary_param(&[], oid::JSONB), Err("22023"));
     assert_eq!(binary_param(&[1, 0xff], oid::JSONB), Err("22021"));
     assert_eq!(binary_param(&[0xff], oid::JSON), Err("22021"));
-    assert_eq!(
-        binary_param(&[0, 0, 0, 1], oid::OID),
-        Err("22023"),
-        "a type the node does not read"
-    );
-    assert_eq!(text_param("1", oid::OID), Err("22023"));
+    // An identifier of the catalogue reads as an integer, and only from its four bytes in binary.
+    assert_eq!(binary_param(&[0, 0, 0, 1], oid::OID), Ok(Value::Int64(1)));
+    assert_eq!(binary_param(&[0, 1], oid::OID), Err("22023"));
+    assert_eq!(text_param("x", oid::OID), Err("22023"));
+    // A type the node does not read: refused in binary, the client's text in text.
+    assert_eq!(binary_param(&[0, 0, 0, 1], 4242), Err("22023"), "a type the node does not read");
+    assert_eq!(text_param("1", 4242), Ok(Value::Utf8("1".into())));
 }
 
 #[test]
@@ -222,6 +223,25 @@ fn instants_are_read_with_or_without_their_time_fraction_and_offset() {
     }
     assert_eq!(text_param("2026-01-01", oid::TIMESTAMP), Ok(Value::Timestamp(NEW_YEAR_2026)));
     assert_eq!(text_param("x", oid::TIMESTAMPTZ), Err("22023"));
+}
+
+#[test]
+fn an_instant_past_what_its_microseconds_hold_is_refused_and_never_wrapped() {
+    let at = |text| parse_timestamp(text, UTC);
+    // The last year the protocol's instants reach is read; one past it, or a year of many digits, is refused.
+    assert!(at("294246-12-31 23:59:59").is_some());
+    for bad in [
+        "294247-01-01",
+        "99999999999999999-01-01",
+        "9223372036854775807-01-01 00:00:00",
+        "2026-01-01 00:00:00+99999999999999999:00",
+        "2026-01-01 00:00:00+16",
+        "2026-01-01 00:00:00+05:60",
+    ] {
+        assert_eq!(at(bad), None, "{bad}");
+    }
+    assert_eq!(text_param("99999999999999999-01-01", oid::TIMESTAMPTZ), Err("22023"));
+    assert_eq!(text_param("99999999999999999-01-01", oid::DATE), Err("22023"));
 }
 
 #[test]
