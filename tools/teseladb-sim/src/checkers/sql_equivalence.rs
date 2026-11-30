@@ -1,6 +1,8 @@
 //! The checker `sql_equivalence` (025 FR-088, T082): the rows of a statement must be those of its equivalent
 //! aggregation at the same mark, value by value, where the two semantics agree. Integers compare as integers
-//! whatever their width, floats to the sixth decimal, a null and a missing field are both null.
+//! whatever their width, a null and a missing field are both null, and floats are equal within a relative tolerance
+//! of [`FLOAT_TOLERANCE`]: a sum of doubles over another cut into fragments and pieces, or with its partial states
+//! arriving in another order, may differ in its rounding (025 FR-007, FR-088). Everything else compares exactly.
 
 use teseladb_bson::{Document, Value};
 use teseladb_columns::record_batch::RecordBatch;
@@ -9,6 +11,9 @@ use teseladb_sqlplan::common::ScalarValue;
 /// The checker's name.
 pub const CHECKER: &str = "sql_equivalence";
 
+/// How far apart, relative to the larger of the two, two floats may be and still be the same value (025 FR-088).
+pub const FLOAT_TOLERANCE: f64 = 1e-12;
+
 /// A value of a row, as both sides compare it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Cell {
@@ -16,17 +21,40 @@ pub enum Cell {
     Null,
     /// An integer of any width.
     Int(i64),
-    /// A float, rounded to the sixth decimal.
-    Float(i64),
+    /// A float, compared with [`same_float`].
+    Float(f64),
     /// A text.
     Text(String),
     /// A value of another type, as its text.
     Other(String),
 }
 
-/// A float as its millionths, so equal sums computed in another order compare equal.
 fn float(value: f64) -> Cell {
-    Cell::Float((value * 1e6).round() as i64)
+    Cell::Float(value)
+}
+
+/// Whether two floats are the same value: equal (infinities of one sign included), both not a number, or within
+/// [`FLOAT_TOLERANCE`] of the larger magnitude.
+pub fn same_float(a: f64, b: f64) -> bool {
+    if a == b || (a.is_nan() && b.is_nan()) {
+        return true;
+    }
+    if !a.is_finite() || !b.is_finite() {
+        return false;
+    }
+    (a - b).abs() <= FLOAT_TOLERANCE * a.abs().max(b.abs())
+}
+
+/// Whether two cells are the same value: floats with [`same_float`], the rest exactly.
+pub fn same_cell(a: &Cell, b: &Cell) -> bool {
+    match (a, b) {
+        (Cell::Float(a), Cell::Float(b)) => same_float(*a, *b),
+        _ => a == b,
+    }
+}
+
+fn same_row(a: &[Cell], b: &[Cell]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_cell(a, b))
 }
 
 /// A value of the rows of a statement.
@@ -96,7 +124,7 @@ pub fn compare(statement: &str, sql: &[Vec<Cell>], mql: &[Vec<Cell>]) -> Result<
             mql.len()
         ));
     }
-    match sql.iter().zip(mql).position(|(a, b)| a != b) {
+    match sql.iter().zip(mql).position(|(a, b)| !same_row(a, b)) {
         None => Ok(()),
         Some(at) => Err(format!(
             "{statement}: row {at} is {:?}, the aggregation gives {:?}",
@@ -111,12 +139,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn integers_of_any_width_floats_by_their_millionths_and_null_or_missing_compare_equal() {
+    fn integers_of_any_width_floats_within_the_tolerance_and_null_or_missing_compare_equal() {
         assert_eq!(from_scalar(&ScalarValue::Int32(Some(3))), from_value(Some(&Value::Int64(3))));
-        assert_eq!(
-            from_scalar(&ScalarValue::Float64(Some(0.1 + 0.2))),
-            from_value(Some(&Value::Double(0.3)))
-        );
+        assert!(same_cell(
+            &from_scalar(&ScalarValue::Float64(Some(0.1 + 0.2))),
+            &from_value(Some(&Value::Double(0.3)))
+        ));
         assert_eq!(from_scalar(&ScalarValue::Int64(None)), from_value(None));
         assert_eq!(from_value(Some(&Value::Null)), Cell::Null);
         let doc = Document::new().with("_id", "a").with("s", 4i64);
@@ -124,6 +152,35 @@ mod tests {
             mql_rows(&[doc], &["_id", "s", "x"]),
             vec![vec![Cell::Text("a".into()), Cell::Int(4), Cell::Null]]
         );
+    }
+
+    #[test]
+    fn floats_are_the_same_within_a_relative_tolerance_of_one_in_a_trillion_and_nothing_else_is_loose()
+     {
+        // A sum of doubles added in another order differs in its last bits: it is still the same value.
+        let terms: Vec<f64> = (1..=1_000).map(|i| 1.0 / f64::from(i)).collect();
+        let forward = terms.iter().fold(0.0, |sum, term| sum + term);
+        let backward = terms.iter().rev().fold(0.0, |sum, term| sum + term);
+        assert!(same_float(forward, backward));
+        let a = 123_456.789_f64;
+        let near = a * (1.0 + 0.5e-12);
+        let far = a * (1.0 + 2e-12);
+        assert!(same_float(a, near) && same_float(near, a));
+        assert!(!same_float(a, far) && !same_float(far, a));
+        assert!(same_float(1e300 * (1.0 + 1e-13), 1e300), "the tolerance is relative");
+        assert!(!same_float(1e-300, 2e-300), "and does not hide small values");
+        assert!(same_float(0.0, -0.0) && same_float(f64::NAN, f64::NAN));
+        assert!(same_float(f64::INFINITY, f64::INFINITY));
+        assert!(!same_float(f64::INFINITY, f64::NEG_INFINITY) && !same_float(f64::INFINITY, 1e308));
+        assert!(!same_float(f64::NAN, 1.0));
+        let rows = |value: f64| vec![vec![Cell::Int(1), Cell::Float(value)]];
+        assert!(compare("q", &rows(a), &rows(near)).is_ok());
+        assert!(compare("q", &rows(a), &rows(far)).unwrap_err().contains("row 0"));
+        assert!(compare("q", &rows(forward), &rows(backward)).is_ok());
+        // Integers and texts stay exact.
+        assert!(!same_cell(&Cell::Int(1_000_000_000_000), &Cell::Int(1_000_000_000_001)));
+        assert!(!same_cell(&Cell::Text("a".into()), &Cell::Text("b".into())));
+        assert!(!same_cell(&Cell::Float(1.0), &Cell::Int(1)));
     }
 
     #[test]
