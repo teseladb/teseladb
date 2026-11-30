@@ -303,6 +303,9 @@ pub struct Lsm {
     /// their snapshots and their local key of counts gained after 0.2.2 (025 FR-056). The LSM
     /// only holds the flag for the ranges, which share it ([`Lsm::set_newer_range_state`]).
     newer_range_state: bool,
+    /// A compaction of everything was asked to write again the files with pieces the versions
+    /// no longer allow ([`Lsm::set_column_pieces_by_versions`]).
+    pieces_cleanup_asked: bool,
 }
 
 impl Lsm {
@@ -407,6 +410,7 @@ impl Lsm {
             // A core alone, or a test, runs one binary: the node sets it from the cluster's
             // versions before it opens any range.
             newer_range_state: true,
+            pieces_cleanup_asked: false,
         };
         lsm.refresh_gc();
         Ok((lsm, flushed))
@@ -464,17 +468,21 @@ impl Lsm {
         &mut self,
         allowed: teseladb_keys::columns::Pieces,
     ) -> bool {
-        if self.cfg.column_pieces_pinned || self.cfg.column_pieces == allowed {
+        if self.cfg.column_pieces_pinned {
             return false;
         }
+        let changed = self.cfg.column_pieces != allowed;
         self.cfg.column_pieces = allowed;
-        // Fewer pieces than some file holds (a node of the version before, or the cluster on its
-        // way down to it, FR-056): one compaction of everything writes those files again with
-        // the pieces allowed, so that the version before reads every file left.
-        if self.files_with_column_pieces_beyond(allowed) > 0 {
+        // Fewer pieces than some file holds (a node of the version before, the cluster on its way
+        // down to it, or a node restarted without the pieces it pinned, FR-056): one compaction
+        // of everything writes those files again with the pieces allowed, so that the version
+        // before reads every file left. Asked once since the LSM opened and at every change.
+        let ask = changed || !self.pieces_cleanup_asked;
+        if ask && self.files_with_column_pieces_beyond(allowed) > 0 {
             self.compact_all();
+            self.pieces_cleanup_asked = true;
         }
-        true
+        changed
     }
 
     /// The data files of the current version whose column blocks use a piece outside `allowed`.

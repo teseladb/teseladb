@@ -181,16 +181,10 @@ pub fn sized_counts(sm: &Group0Sm) -> bool {
 /// set; a measurement run pins its own pieces with [`teseladb_lsm::COLUMN_PIECES_ENV`].
 pub const MEASURED_PIECES: Pieces = Pieces::NONE;
 
-/// The pieces of the column blocks every node that is not removed reads (025 FR-056): those a
-/// node's flushes and compactions may write. A node that recorded nothing yet runs this binary; a
-/// node that recorded its versions without the pieces reads none, and a piece a node records that
-/// this binary does not know is left out.
+/// The pieces of the column blocks every node that is not removed reads (025 FR-056). A node
+/// that recorded nothing yet runs this binary; a node that recorded its versions without the
+/// pieces reads none, and a piece a node records that this binary does not know is left out.
 pub fn column_pieces_read(sm: &Group0Sm) -> Pieces {
-    // On the way to the version before (025 FR-056): no node writes a piece any more, and each
-    // core's compactions write again, without them, the files that hold some.
-    if fcv_lowered(sm) {
-        return Pieces::NONE;
-    }
     sm.nodes
         .values()
         .filter(|n| n.state != NodeState::Removed)
@@ -201,7 +195,12 @@ pub fn column_pieces_read(sm: &Group0Sm) -> Pieces {
 
 /// The pieces a node's flushes and compactions write: those every node reads (FR-056,
 /// [`column_pieces_read`]) whose measure let them in (FR-059, `measured`).
+/// On the way to the version before (FR-056) none: no node writes a piece any more, and each
+/// core's compactions write again, without them, the files that hold some.
 pub fn column_pieces_with(sm: &Group0Sm, measured: Pieces) -> Pieces {
+    if fcv_lowered(sm) {
+        return Pieces::NONE;
+    }
     column_pieces_read(sm).intersect(measured)
 }
 
@@ -370,17 +369,17 @@ mod tests {
         sm.settings.insert(key(NodeId(1)), ours_holding(ArchiveFlags::default(), true));
         sm.settings.insert(key(NodeId(2)), ours());
         sm.settings.insert(key(NodeId(3)), ours_holding(ArchiveFlags::default(), true));
-        // What every node reads, before the measured pieces narrow it (FR-059).
-        assert_eq!(column_pieces_read(&sm), Pieces::READ);
+        // Every piece measured in, as a campaign would let them.
+        let pieces = |sm: &Group0Sm| column_pieces_with(sm, Pieces::READ);
+        assert_eq!(pieces(&sm), Pieces::READ);
         assert_eq!(piece_holders(&sm), 1, "a removed node does not count");
         let fcv = [crate::backend::PARAMETER_PREFIX, teseladb_wire::commands::fcv::FCV.as_bytes()]
             .concat();
         let at = |v: &str| Document::new().with("version", v).to_bytes().unwrap();
         sm.settings.insert(fcv.clone(), at("8.3"));
-        assert_eq!(column_pieces_read(&sm), Pieces::NONE);
-        assert_eq!(column_pieces_with(&sm, Pieces::READ), Pieces::NONE, "whatever was measured");
+        assert_eq!(pieces(&sm), Pieces::NONE);
         sm.settings.insert(fcv, at("9.0"));
-        assert_eq!(column_pieces_read(&sm), Pieces::READ, "back at the latest version");
+        assert_eq!(pieces(&sm), Pieces::READ, "back at the latest version");
         // A node without pieces records what it recorded before the field existed.
         assert_eq!(ours_holding(ArchiveFlags::default(), false), ours());
         sm.settings.insert(key(NodeId(1)), ours());

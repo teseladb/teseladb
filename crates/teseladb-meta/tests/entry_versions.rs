@@ -115,6 +115,11 @@ fn the_switches_put_a_value_in_the_limits_that_a_released_node_refuses() {
     let bytes =
         |limits: TenantLimits| Group0Command::SetTenantLimits { tenant: 2, limits }.encode();
     let plain = bytes(TenantLimits::default());
+    // Limits 0.2.2 wrote (no switch) read here as the switches' defaults: archive off, SQL on.
+    let Ok(Group0Command::SetTenantLimits { limits, .. }) = Group0Command::decode(&plain) else {
+        panic!("0.2.2's limits read back");
+    };
+    assert!(!limits.archive_enabled && limits.sql_enabled);
     for switched in [
         TenantLimits { archive_enabled: true, ..TenantLimits::default() },
         TenantLimits { sql_enabled: false, ..TenantLimits::default() },
