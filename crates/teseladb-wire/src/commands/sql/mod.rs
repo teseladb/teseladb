@@ -190,8 +190,9 @@ pub struct SqlWant {
 /// The limits of one ask of a statement: those of the command that asks (the `sql` command or a `getMore`).
 #[derive(Debug, Clone, Default)]
 pub struct SqlLimits {
-    /// Its deadline, `maxTimeMS`: the wait for a place in the queue counts for it (FR-038).
-    pub deadline: Option<std::time::Instant>,
+    /// The time left of its `maxTimeMS` when it asks: the wait for a place in the queue counts for it (FR-038). A
+    /// length of time, not an instant: this crate reads no clock (the node turns it into its deadline).
+    pub time_left: Option<std::time::Duration>,
     /// The flag `killOp` raises for its operation: the statement ends with `Interrupted` (11601) before its next
     /// step once it is raised (FR-025).
     pub interrupt: Option<Arc<std::sync::atomic::AtomicBool>>,

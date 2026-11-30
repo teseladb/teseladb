@@ -54,6 +54,8 @@ pub fn open_statements() -> u64 {
 pub struct Ask {
     want: SqlWant,
     limits: SqlLimits,
+    /// The deadline of the asking command, taken from its time left when it asked.
+    deadline: Option<std::time::Instant>,
     reply: answer::Sender<Result<SqlPart, CommandError>>,
 }
 
@@ -104,9 +106,11 @@ impl SqlStream for Live {
     fn more(&self, want: SqlWant, limits: SqlLimits) -> Result<SqlPart, CommandError> {
         // The answer comes back to this thread's shard, where this engine thread waits parked.
         let (reply, answered) = answer::channel::<Result<SqlPart, CommandError>>();
+        let deadline = limits.time_left.map(|left| std::time::Instant::now() + left);
         let sent = self.asks.lock().unwrap_or_else(PoisonError::into_inner).send(Ask {
             want,
             limits,
+            deadline,
             reply,
         });
         if sent.is_err() {
@@ -272,14 +276,14 @@ impl Statement {
         // Without a sender left the cursor let the statement go: it ends here.
         while let Ok(ask) = asks.recv() {
             let control = Control::with_killer(
-                ask.limits.deadline,
+                ask.deadline,
                 ask.limits.interrupt.clone().unwrap_or_default(),
             );
             let placed = match (permit.take(), ask.want.empty) {
                 (Some(p), _) => Ok(Some(p)),
                 // An ask that takes nothing needs no place.
                 (None, true) => Ok(None),
-                (None, false) => admission::acquire(limit, ask.limits.deadline).map(Some),
+                (None, false) => admission::acquire(limit, ask.deadline).map(Some),
             };
             let part = placed.and_then(|p| {
                 let part = self.part(ask.want, &control);

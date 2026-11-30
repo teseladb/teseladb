@@ -2632,8 +2632,10 @@ impl Backend for ServerBackend {
         limits: teseladb_wire::commands::sql::SqlLimits,
     ) -> Result<teseladb_wire::commands::sql::SqlPart, CommandError> {
         // The deadline of the command that asks: a `getMore`'s, or the tenant's `maxTimeMS` (007 FR-036).
-        let deadline = limits.deadline.or(self.max_until);
-        rows.more(want, teseladb_wire::commands::sql::SqlLimits { deadline, ..limits })
+        let time_left = limits
+            .time_left
+            .or_else(|| self.max_until.map(|m| m.saturating_duration_since(Instant::now())));
+        rows.more(want, teseladb_wire::commands::sql::SqlLimits { time_left, ..limits })
     }
 
     fn sql_frames(&mut self) -> bool {
