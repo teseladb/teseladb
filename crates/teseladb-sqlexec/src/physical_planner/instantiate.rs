@@ -18,6 +18,7 @@ use crate::source::BatchSource;
 use crate::subquery::ScalarSubqueries;
 use crate::topk::TopK;
 use crate::union::Union;
+use crate::window::WindowOperator;
 
 /// The most rows a sort with a limit keeps in the heap of the top-k; past them it is the external sort with a limit,
 /// which can spill.
@@ -122,11 +123,11 @@ impl PhysicalPlan {
                 results.clone(),
                 types.clone(),
             )),
-            OperatorSpec::Window(_) => {
-                return Err(SqlError::NotImplemented(
-                    "window functions have no operator yet".into(),
-                ));
-            }
+            OperatorSpec::Window(spec) => Box::new(WindowOperator::try_new(
+                spec.exprs.clone(),
+                spec.partition_by.clone(),
+                Rc::clone(&input(0)?.schema),
+            )?),
             OperatorSpec::Unnest(_) => {
                 return Err(SqlError::NotImplemented("UNNEST has no operator yet".into()));
             }

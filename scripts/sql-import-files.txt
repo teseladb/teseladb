@@ -796,6 +796,7 @@ own	crates/teseladb-sqlexec/src/subquery.rs
 own	crates/teseladb-sqlexec/src/topk.rs
 own	crates/teseladb-sqlexec/src/union.rs
 own	crates/teseladb-sqlexec/src/window/mod.rs
+own	crates/teseladb-sqlexec/src/window/operator.rs
 own	crates/teseladb-sqlfn/src/aggregate/common/mod.rs
 own	crates/teseladb-sqlfn/src/bytes.rs
 own	crates/teseladb-sqlfn/src/doc.rs

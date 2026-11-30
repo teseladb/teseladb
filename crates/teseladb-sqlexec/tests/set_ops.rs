@@ -1,0 +1,90 @@
+//! Set operations, DISTINCT, subqueries, CTE without recursion, GROUPING SETS, ROLLUP, CUBE and UNNEST (025 FR-054),
+//! each against an oracle that computes its rows one by one, with nulls compared as SQL compares them.
+
+mod sql;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use sql::{Catalogue, sorted, tables, text_rows};
+
+#[test]
+fn union_intersect_and_except_with_and_without_all() {
+    let catalogue = Catalogue::operators();
+    let a = "SELECT x FROM (VALUES (1), (1), (2), (NULL), (NULL)) AS a(x)";
+    let b = "SELECT y FROM (VALUES (1), (3), (NULL)) AS b(y)";
+    assert_eq!(sorted(catalogue.rows(&format!("{a} UNION {b}"))), vec!["1", "2", "3", "NULL"]);
+    assert_eq!(catalogue.rows(&format!("SELECT count(*) FROM ({a} UNION ALL {b}) AS u")), vec!["8"]);
+    assert_eq!(sorted(catalogue.rows(&format!("{a} INTERSECT {b}"))), vec!["1", "NULL"]);
+    assert_eq!(catalogue.rows(&format!("{a} EXCEPT {b}")), vec!["2"]);
+}
+
+#[test]
+fn distinct_ctes_and_subqueries_in_from_give_the_rows_of_the_oracle() {
+    let catalogue = Catalogue::operators();
+    let countries: BTreeSet<&str> = tables::users().iter().map(|u| u.country).collect();
+    let mut expected: Vec<String> = countries.iter().map(|c| (*c).to_owned()).collect();
+    expected.sort();
+    assert_eq!(sorted(catalogue.rows("SELECT DISTINCT country FROM users")), expected);
+    let sql = "WITH big AS (SELECT _id, score FROM users WHERE score > 500) SELECT count(*) FROM big AS a JOIN big AS b ON a._id = b._id";
+    let big = tables::users().iter().filter(|u| u.score > 500.0).count();
+    assert_eq!(catalogue.rows(sql), vec![big.to_string()]);
+}
+
+fn amounts_by(key: impl Fn(&tables::Event) -> (Option<&'static str>, Option<&'static str>)) -> BTreeMap<(Option<&'static str>, Option<&'static str>), i64> {
+    let mut groups = BTreeMap::new();
+    for e in tables::events() {
+        *groups.entry(key(&e)).or_insert(0) += e.qty;
+    }
+    groups
+}
+
+fn render(groups: &BTreeMap<(Option<&str>, Option<&str>), i64>) -> Vec<String> {
+    let text = |v: &Option<&str>| v.map_or("NULL".to_owned(), str::to_owned);
+    sorted(groups.iter().map(|((a, b), sum)| format!("{}|{}|{sum}", text(a), text(b))).collect())
+}
+
+#[test]
+fn grouping_sets_rollup_and_cube_give_one_row_per_group_of_each_set() {
+    let catalogue = Catalogue::operators();
+    let both = amounts_by(|e| (Some(e.country), Some(e.device)));
+    let by_country = amounts_by(|e| (Some(e.country), None));
+    let by_device = amounts_by(|e| (None, Some(e.device)));
+    let all = amounts_by(|_| (None, None));
+    let union = |parts: &[&BTreeMap<(Option<&'static str>, Option<&'static str>), i64>]| {
+        let mut out = Vec::new();
+        for part in parts {
+            out.extend(render(part));
+        }
+        sorted(out)
+    };
+    let sets = "SELECT country, device, sum(qty) FROM events GROUP BY GROUPING SETS ((country), (device))";
+    assert_eq!(sorted(catalogue.rows(sets)), union(&[&by_country, &by_device]));
+    let rollup = "SELECT country, device, sum(qty) FROM events GROUP BY ROLLUP (country, device)";
+    assert_eq!(sorted(catalogue.rows(rollup)), union(&[&both, &by_country, &all]));
+    let cube = "SELECT country, device, sum(qty) FROM events GROUP BY CUBE (country, device)";
+    assert_eq!(sorted(catalogue.rows(cube)), union(&[&both, &by_country, &by_device, &all]));
+    let (expected, _) = catalogue.run_with(cube, None).expect("a run");
+    for units in [1u64, 7] {
+        let (out, stats) = catalogue.run_with(cube, Some(units)).expect("a run");
+        assert_eq!(sorted(text_rows(&out)), sorted(text_rows(&expected)));
+        assert_eq!(stats.over_budget, 0, "{units}: {stats:?}");
+    }
+}
+
+#[test]
+fn unnest_gives_a_row_per_element_and_keeps_the_other_columns() {
+    let catalogue = Catalogue::operators();
+    assert_eq!(catalogue.rows("SELECT unnest([1, 2, 3])"), vec!["1", "2", "3"]);
+    let sql = "SELECT k, unnest(l) FROM (VALUES (1, [10, 20]), (2, []), (3, [30])) AS t(k, l)";
+    assert_eq!(catalogue.rows(sql), vec!["1|10", "1|20", "3|30"]);
+    let lists = "SELECT count(*), sum(v) FROM (SELECT unnest(make_array(_id, _id + 1)) AS v FROM users) AS u";
+    let users = tables::users();
+    let sum: i64 = users.iter().map(|u| 2 * u.id + 1).sum();
+    assert_eq!(catalogue.rows(lists), vec![format!("{}|{sum}", 2 * users.len())]);
+    let (expected, _) = catalogue.run_with(lists, None).expect("a run");
+    for units in [1u64, 7] {
+        let (out, stats) = catalogue.run_with(lists, Some(units)).expect("a run");
+        assert_eq!(text_rows(&out), text_rows(&expected));
+        assert_eq!(stats.over_budget, 0, "{units}: {stats:?}");
+    }
+}

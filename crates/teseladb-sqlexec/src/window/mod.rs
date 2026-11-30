@@ -2,5 +2,7 @@
 //! a sorted input.
 
 pub mod expr;
+mod operator;
 
 pub use expr::{create_udwf_window_expr, create_window_expr};
+pub use operator::WindowOperator;
