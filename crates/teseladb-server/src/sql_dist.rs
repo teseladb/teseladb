@@ -550,7 +550,11 @@ fn drive_spilling(
             if let IoRequest::SpillWrite { chunk, .. } = &request {
                 metrics::spilled(operator, chunk.len() as u64);
             }
-            sql_spill::execute_in(&mut *spill, disk.as_deref_mut(), request)
+            // The boxed disk is reborrowed for this request only (`&mut dyn Disk` is invariant).
+            match disk.as_mut() {
+                Some(d) => sql_spill::execute_in(&mut *spill, Some(&mut **d), request),
+                None => sql_spill::execute_in(&mut *spill, None, request),
+            }
         })?;
         metrics::step(operator, start.elapsed(), options.budget);
         match advanced {
