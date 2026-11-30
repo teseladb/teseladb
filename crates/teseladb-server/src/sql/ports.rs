@@ -648,7 +648,10 @@ fn unscaled(d: Decimal128, scale: u8) -> Option<i128> {
 }
 
 /// The BSON value of a column of type `ty` as a value of the BI protocol, made to fit the type the column is announced
-/// as, so that its text and binary forms are those of that type.
+/// as, so that its text and binary forms are those of that type. A value that does not fit it (a text in a column of
+/// integers of a collection without a declared schema, a decimal past the precision of its column) is NULL (DV-111):
+/// written as text under a type of fixed size it would break the client's reader in binary, and in text its parser.
+/// Text, documents and lists of documents take any value, as their text.
 #[must_use]
 pub fn bi_value(value: &Value, ty: &ColumnType) -> BiValue {
     if matches!(value, Value::Null | Value::Undefined) {
@@ -657,19 +660,19 @@ pub fn bi_value(value: &Value, ty: &ColumnType) -> BiValue {
     match ty {
         ColumnType::Boolean => match value {
             Value::Boolean(b) => BiValue::Bool(*b),
-            other => BiValue::Utf8(json(other)),
+            _ => BiValue::Null,
         },
         ColumnType::Int64 => match value {
             Value::Int32(n) => BiValue::Int64(i64::from(*n)),
             Value::Int64(n) => BiValue::Int64(*n),
             Value::Double(x) => BiValue::Int64(*x as i64),
-            other => BiValue::Utf8(json(other)),
+            _ => BiValue::Null,
         },
         ColumnType::Float64 => match value {
             Value::Int32(n) => BiValue::Float64(f64::from(*n)),
             Value::Int64(n) => BiValue::Float64(*n as f64),
             Value::Double(x) => BiValue::Float64(*x),
-            other => BiValue::Utf8(json(other)),
+            _ => BiValue::Null,
         },
         ColumnType::Decimal { scale } => {
             let digits = match value {
@@ -678,39 +681,35 @@ pub fn bi_value(value: &Value, ty: &ColumnType) -> BiValue {
                 Value::Int64(n) => i128::from(*n).checked_mul(10i128.pow(u32::from(*scale))),
                 _ => None,
             };
-            match (digits, value) {
-                (Some(unscaled), _) => BiValue::Decimal { unscaled, scale: *scale },
-                (None, Value::Decimal128(d)) => BiValue::Utf8(d.to_string()),
-                (None, other) => BiValue::Utf8(json(other)),
-            }
+            digits.map_or(BiValue::Null, |unscaled| BiValue::Decimal { unscaled, scale: *scale })
         }
         ColumnType::Timestamp => match value {
             Value::DateTime(ms) => BiValue::Timestamp(ms.saturating_mul(1_000)),
-            other => BiValue::Utf8(json(other)),
+            _ => BiValue::Null,
         },
         ColumnType::Date => match value {
             Value::DateTime(ms) => {
                 BiValue::Date(i32::try_from(ms.div_euclid(MS_PER_DAY)).unwrap_or(i32::MAX))
             }
-            other => BiValue::Utf8(json(other)),
+            _ => BiValue::Null,
         },
         ColumnType::ObjectId => match value {
             Value::ObjectId(id) => BiValue::ObjectId(*id),
-            other => BiValue::Utf8(json(other)),
+            _ => BiValue::Null,
         },
         ColumnType::Binary => match value {
             Value::Binary { bytes, .. } => BiValue::Binary(bytes.clone()),
-            other => BiValue::Utf8(json(other)),
+            _ => BiValue::Null,
         },
         ColumnType::List(item) if !matches!(**item, ColumnType::Struct | ColumnType::List(_)) => {
             match value {
                 Value::Array(items) => {
                     BiValue::List(items.iter().map(|v| bi_value(v, item)).collect())
                 }
-                other => BiValue::Json(json(other)),
+                _ => BiValue::Null,
             }
         }
-        ColumnType::Interval => interval_of(value).unwrap_or_else(|| BiValue::Json(json(value))),
+        ColumnType::Interval => interval_of(value).unwrap_or(BiValue::Null),
         ColumnType::Struct | ColumnType::List(_) => BiValue::Json(json(value)),
         ColumnType::Utf8 => match value {
             Value::String(s) => BiValue::Utf8(s.clone()),
@@ -1077,6 +1076,30 @@ mod tests {
             BiValue::Timestamp(5_000)
         );
         assert_eq!(bi_value(&Value::Null, &ColumnType::Utf8), BiValue::Null);
+        // A value that does not fit its column is NULL (DV-111), never its text under a type of fixed size.
+        let text = Value::String("abc".into());
+        for ty in [
+            ColumnType::Boolean,
+            ColumnType::Int64,
+            ColumnType::Float64,
+            ColumnType::Decimal { scale: 2 },
+            ColumnType::Timestamp,
+            ColumnType::Date,
+            ColumnType::ObjectId,
+            ColumnType::Binary,
+            ColumnType::Interval,
+            ColumnType::List(Box::new(ColumnType::Int64)),
+        ] {
+            assert_eq!(bi_value(&text, &ty), BiValue::Null, "{ty:?}");
+        }
+        let mixed = Value::Array(vec![Value::Int64(1), Value::String("two".into())]);
+        assert_eq!(
+            bi_value(&mixed, &ColumnType::List(Box::new(ColumnType::Int64))),
+            BiValue::List(vec![BiValue::Int64(1), BiValue::Null])
+        );
+        // Text and documents take any value as their text.
+        assert_eq!(bi_value(&Value::Int64(7), &ColumnType::Utf8), BiValue::Utf8("7".into()));
+        assert_eq!(bi_value(&Value::Int64(7), &ColumnType::Struct), BiValue::Json("7".into()));
         let doc = Value::Document(Document::new().with("a", 1));
         assert_eq!(bi_value(&doc, &ColumnType::Struct), BiValue::Json("{\"a\":1}".to_owned()));
         let list = Value::Array(vec![Value::Int64(1), Value::Null]);

@@ -100,7 +100,9 @@ impl Connection {
         let (param_types, columns) = match classify(&query) {
             Kind::Run => {
                 let session = self.session.as_ref().expect("a ready connection has its session");
-                let description = engine.describe(session, &query, &param_types)?;
+                let description = engine.describe(session, &query, &param_types);
+                self.report_changes(engine);
+                let description = description?;
                 check_parameters(description.param_types.len())?;
                 if let Some(columns) = &description.columns {
                     check_columns(columns)?;

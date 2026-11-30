@@ -537,6 +537,29 @@ fn key_of(answer: &[Backend]) -> (i32, i32) {
         .expect("the key of the connection")
 }
 
+/// A `SET` of a parameter the protocol reports is announced with `ParameterStatus`, as the protocol does.
+#[test]
+fn a_set_of_a_reported_parameter_sends_its_new_value() {
+    let pki = pki();
+    let node = node(&pki, TlsMode::RequireTls, 1_000);
+    let mut bi = Bi::connect(node.sql_addrs()[0], &pki, true).unwrap();
+    assert!(signed_in(&bi.login(USER, PASSWORD)));
+    let status = |answer: &[Backend], wanted: &str| {
+        answer.iter().find_map(|m| match m {
+            Backend::ParameterStatus { name, value } if name == wanted => Some(value.clone()),
+            _ => None,
+        })
+    };
+    let answer = bi.query("SET application_name = 'a dashboard'");
+    assert_eq!(status(&answer, "application_name").as_deref(), Some("a dashboard"), "{answer:?}");
+    let answer = bi.query("SET TIME ZONE 'Europe/Madrid'");
+    assert_eq!(status(&answer, "TimeZone").as_deref(), Some("Europe/Madrid"), "{answer:?}");
+    // Nothing reported changed: nothing announced.
+    let answer = bi.query("SET extra_float_digits = 3");
+    assert!(!answer.iter().any(|m| matches!(m, Backend::ParameterStatus { .. })), "{answer:?}");
+    node.stop();
+}
+
 /// An error of syntax carries its place in the statement, in characters from 1 (`P`), as the contract says.
 #[test]
 fn an_error_of_syntax_carries_its_place_in_the_statement() {

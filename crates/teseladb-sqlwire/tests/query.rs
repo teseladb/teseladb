@@ -83,6 +83,24 @@ fn the_transaction_statements_are_taken_without_effect_and_announce_the_block() 
     assert!(h.engine.executed.iter().all(|(s, _)| !s.contains("BEGIN") && !s.contains("COMMIT")));
 }
 
+#[test]
+fn a_set_of_a_reported_parameter_is_announced_before_its_completion() {
+    let mut h = ready();
+    h.engine.on_set = vec![("application_name".into(), "a tool".into())];
+    let answer = h.send(&[Frontend::Query("SET application_name = 'a tool'".into())]);
+    assert_eq!(
+        answer,
+        [
+            Backend::ParameterStatus { name: "application_name".into(), value: "a tool".into() },
+            Backend::CommandComplete("SET".into()),
+            Backend::ReadyForQuery(TxStatus::Idle),
+        ]
+    );
+    // A statement that changes nothing reported announces nothing.
+    let answer = h.send(&[Frontend::Query("SET extra_float_digits = 3".into())]);
+    assert_eq!(answer[0], Backend::CommandComplete("SET".into()));
+}
+
 fn warning_code(message: &Backend) -> Option<&str> {
     match message {
         Backend::NoticeResponse(f) => f.iter().find(|(k, _)| *k == b'C').map(|(_, v)| v.as_str()),

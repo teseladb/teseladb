@@ -97,6 +97,42 @@ pub struct BiEngine {
     /// The session's `statement_timeout`, sent as the `maxTimeMS` of each statement; `None` without one. Read again
     /// after each statement that may change it (`SET`, `RESET`, `DISCARD`) and after the start's settings.
     timeout_ms: Option<u64>,
+    /// The value the client was last told of each parameter the protocol reports, by its protocol name.
+    reported: Vec<(String, String)>,
+    /// The reported parameters that changed since, for the connection's next `ParameterStatus`.
+    changed: Vec<(String, String)>,
+}
+
+/// The parameters the protocol reports to the client when they change, by their protocol names, with the session's
+/// variable of each; `server_version` and the encodings do not change.
+const REPORTED: [(&str, &str); 6] = [
+    ("application_name", "application_name"),
+    ("TimeZone", "timezone"),
+    ("DateStyle", "datestyle"),
+    ("IntervalStyle", "intervalstyle"),
+    ("standard_conforming_strings", "standard_conforming_strings"),
+    ("integer_datetimes", "integer_datetimes"),
+];
+
+/// What the start of `session` announced of the reported parameters (`StartupParams::parameter_status`), or their
+/// defaults for those it does not announce.
+fn announced_values(session: &SessionInfo) -> Vec<(String, String)> {
+    let application_name = session
+        .settings
+        .iter()
+        .find(|(n, _)| n == "application_name")
+        .map_or_else(String::new, |(_, v)| v.clone());
+    [
+        ("application_name", application_name.as_str()),
+        ("TimeZone", teseladb_sql::vars::DEFAULT_TIME_ZONE),
+        ("DateStyle", "ISO, YMD"),
+        ("IntervalStyle", "postgres"),
+        ("standard_conforming_strings", "on"),
+        ("integer_datetimes", "on"),
+    ]
+    .into_iter()
+    .map(|(n, v)| (n.to_owned(), v.to_owned()))
+    .collect()
 }
 
 impl BiEngine {
@@ -118,6 +154,8 @@ impl BiEngine {
             asked: None,
             address,
             timeout_ms: None,
+            reported: Vec::new(),
+            changed: Vec::new(),
         }
     }
 
@@ -174,22 +212,46 @@ impl BiEngine {
         })
     }
 
-    /// Reads the session's `statement_timeout` again, as `SET`, `RESET` or `DISCARD` may have changed it.
-    fn read_timeout(&mut self, session: &SessionInfo) {
-        let Ok(mut started) = self.run(session, "SHOW statement_timeout", Vec::new()) else {
-            return;
-        };
+    /// The value of the session's variable `name` (`SHOW`), or `None` when it has none.
+    fn show_value(&mut self, session: &SessionInfo, name: &str) -> Option<String> {
+        let mut started = self.run(session, &format!("SHOW {name}"), Vec::new()).ok()?;
         let mut exec = self.exec.borrow_mut();
         let executor: &mut dyn Executor = &mut *exec;
         let value = match started.cursor.next_row(executor) {
             Some(Ok(row)) => match row.get("value") {
-                Some(Value::String(text)) => teseladb_sql::vars::parse_duration_ms(text),
+                Some(Value::String(text)) => Some(text.clone()),
                 _ => None,
             },
             _ => None,
         };
         started.cursor.close(executor);
-        self.timeout_ms = value.filter(|ms| *ms > 0);
+        value
+    }
+
+    /// Reads again what `SET`, `RESET` or `DISCARD` may have changed: the session's `statement_timeout`, and the
+    /// parameters the protocol reports, whose changes go to the client as `ParameterStatus`.
+    fn read_variables(&mut self, session: &SessionInfo) {
+        let timeout = self.show_value(session, "statement_timeout");
+        self.timeout_ms =
+            timeout.and_then(|t| teseladb_sql::vars::parse_duration_ms(&t)).filter(|ms| *ms > 0);
+        if self.reported.is_empty() {
+            self.reported = announced_values(session);
+        }
+        for (name, variable) in REPORTED {
+            let Some(value) = self.show_value(session, variable) else { continue };
+            let known = self.reported.iter_mut().find(|(n, _)| n.as_str() == name);
+            match known {
+                Some((_, old)) if *old == value => {}
+                Some((_, old)) => {
+                    old.clone_from(&value);
+                    self.changed.push((name.to_owned(), value));
+                }
+                None => {
+                    self.reported.push((name.to_owned(), value.clone()));
+                    self.changed.push((name.to_owned(), value));
+                }
+            }
+        }
     }
 
     /// Gives the session the settings of the start once (`application_name`, `DateStyle`, `statement_timeout`…): a
@@ -200,7 +262,7 @@ impl BiEngine {
         }
         self.settings_given = true;
         self.give_start_settings(session);
-        self.read_timeout(session);
+        self.read_variables(session);
     }
 
     /// `SET`s each setting of the start.
@@ -418,9 +480,9 @@ impl Engine for BiEngine {
             // Back to the values of the start (contracts/bi-wire.md, "Limpieza"): those the start gave as `SET`.
             VariablesChange::All => {
                 self.give_start_settings(session);
-                self.read_timeout(session);
+                self.read_variables(session);
             }
-            VariablesChange::Some => self.read_timeout(session),
+            VariablesChange::Some => self.read_variables(session),
         }
         if started.columns.is_empty() && !started.cursor.is_open() {
             return Ok(Outcome::Command(first_word(sql)));
@@ -442,9 +504,13 @@ impl Engine for BiEngine {
     }
 
     fn context(&self, _session: &SessionInfo) -> Context {
-        // The text of an instant is written in UTC: the session's time zone changes what the statement computes, and
-        // the `TimeZone` announced at the start is UTC.
+        // The text of an instant is written in UTC with its offset: the session's time zone (reported to the client
+        // when it changes) changes what the statement computes, and any client reads the same instant.
         Context::default()
+    }
+
+    fn reported_changes(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.changed)
     }
 }
 

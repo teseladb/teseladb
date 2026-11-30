@@ -38,6 +38,10 @@ pub struct FakeEngine {
     pub failing_rows: HashMap<String, SqlError>,
     pub executed: Vec<(String, Vec<Value>)>,
     pub sessions: Vec<SessionInfo>,
+    /// The reported parameters the next `SET` changes, as the node would give them.
+    pub on_set: Vec<(String, String)>,
+    /// The changes not yet taken by the connection.
+    pub changed: Vec<(String, String)>,
 }
 
 pub fn credentials(password: &str) -> Credentials {
@@ -96,6 +100,7 @@ impl Engine for FakeEngine {
         self.executed.push((sql.to_owned(), params.to_vec()));
         self.sessions.push(session.clone());
         if sql.starts_with("SET") {
+            self.changed.append(&mut self.on_set);
             return Ok(Outcome::Command("SET".into()));
         }
         if sql.starts_with("RESET") {
@@ -114,6 +119,10 @@ impl Engine for FakeEngine {
 
     fn context(&self, _session: &SessionInfo) -> Context {
         Context::default()
+    }
+
+    fn reported_changes(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.changed)
     }
 }
 
