@@ -30,6 +30,13 @@
 //! `archive_rotation_drops_old_keys`, a rotation that replaces the keys, leaves the files sealed before it unread.
 //! The wrapping and the sealing are modelled (pads drawn from the keys), not the node's ciphers: what is checked is
 //! which key each node holds.
+//!
+//! The leader's write evaluation looks at the cut only once its process noted one (`archive::in_use`, MQLR row 12,
+//! never cleared). The simulated nodes share one process, so each node's flag is modelled where the node sets it: the
+//! `Freeze` (proposed and applied everywhere), and opening the range again after a rebuild, which reads its archive
+//! state with the node's own decoding. An update that would move a frozen document above the cut is refused only
+//! by the leader's look at the old version: a leader whose flag is down then fails the run. The real flag is checked
+//! to be up after every `Freeze` and every reopening that read a cut.
 
 use std::collections::BTreeMap;
 
@@ -106,6 +113,11 @@ pub struct SqlArchive {
     rotations: u64,
     rebuilds: u64,
     old_key_reads: u64,
+    /// Whether each node's process noted a cut (`teseladb_range::archive::in_use`, MQLR row 12): its leader's write
+    /// evaluation looks at the cut only then. Modelled per node, since the simulator's nodes share one process.
+    in_use: [bool; NODES],
+    /// Updates that would move a frozen document above the cut, refused by the leader's look at the old version.
+    moves_refused: u64,
     failed: Option<Violation>,
 }
 
@@ -132,6 +144,8 @@ impl Default for SqlArchive {
             rotations: 0,
             rebuilds: 0,
             old_key_reads: 0,
+            in_use: [false; NODES],
+            moves_refused: 0,
             failed: None,
         }
     }
@@ -360,6 +374,30 @@ impl SqlArchive {
         let node = w.rng.below(NODES);
         self.masters[node] = w.rng.next_u64() | 1;
         self.rebuilds += 1;
+        self.reopen(node);
+    }
+
+    /// Node `node`'s process starts again (MQLR row 12): it has noted no cut until it opens the range, whose archive
+    /// state it reads with the node's own `Archive::decode` (a range with a cut notes it there, as a snapshot does).
+    fn reopen(&mut self, node: usize) {
+        self.in_use[node] = false;
+        match Archive::decode(&self.archive.encode()) {
+            Ok(reopened) if reopened != self.archive => {
+                self.fail(format!(
+                    "node {node} reopened the range with another archive state: {reopened:?}"
+                ));
+            }
+            Ok(reopened) => {
+                self.in_use[node] = !reopened.is_empty();
+                if self.in_use[node] && !teseladb_range::archive::in_use() {
+                    self.fail(format!(
+                        "node {node} read a cut as it opened the range and did not note it"
+                    ));
+                }
+            }
+            Err(error) => self
+                .fail(format!("node {node} could not read the range's archive state: {error:?}")),
+        }
     }
 
     /// A write of a document, refused below the cut.
@@ -369,7 +407,20 @@ impl SqlArchive {
             Some(version) => version.date,
             None => w.rng.range(0, DATES) as i64,
         };
-        if self.cut.is_some_and(|cut| date < cut) {
+        if let Some(cut) = self.cut.filter(|&cut| date < cut) {
+            // Half the updates of a frozen document would move it above the cut: the replicas' check of the new
+            // document lets them through, only the leader's look at the old version refuses them, and the leader's
+            // write evaluation looks at the cut only once its process noted one (MQLR row 12).
+            let leader = w.rng.below(NODES);
+            if w.rng.chance(0.5) {
+                if !self.in_use[leader] {
+                    return self.fail(format!(
+                        "node {leader} led a write moving a document dated {date} above the cut {cut} without \
+                         looking at the cut: its process noted none"
+                    ));
+                }
+                self.moves_refused += 1;
+            }
             return;
         }
         self.tick += 1;
@@ -388,6 +439,12 @@ impl SqlArchive {
                 self.tick += 1;
                 self.archive = archive;
                 self.cut = Some(below);
+                // The leader proposing it (`RangeHost::archive`) and every replica applying it (`Archive::freeze`)
+                // note a cut in their process; the real flag is shared by the simulated nodes and only rises.
+                self.in_use = [true; NODES];
+                if !teseladb_range::archive::in_use() {
+                    self.fail("a Freeze applied and the process noted no cut".into());
+                }
             }
             Err(refusal) => self.fail(format!("a Freeze to {below} refused: {refusal:?}")),
         }
@@ -639,7 +696,20 @@ mod tests {
             archive.rebuilds
         );
         assert!(archive.old_key_reads > 0, "{}", archive.old_key_reads);
+        assert!(archive.moves_refused > 0, "{}", archive.moves_refused);
         assert_eq!(archive.finish(&mut w), Ok(()));
+    }
+
+    #[test]
+    fn a_node_started_again_looks_at_the_cut_once_it_opens_a_range_that_has_one() {
+        let mut archive = SqlArchive::default();
+        archive.reopen(0);
+        assert_eq!(archive.in_use, [false; NODES], "no cut: no node looks at one");
+        archive.freeze();
+        assert_eq!(archive.in_use, [true; NODES], "every replica applied the Freeze");
+        archive.reopen(1);
+        assert!(archive.in_use[1], "the range it opened has a cut");
+        assert_eq!(archive.failed, None);
     }
 
     #[test]
