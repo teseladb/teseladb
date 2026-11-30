@@ -1826,6 +1826,36 @@ mod tests {
         assert_eq!(col_chunk_res, col_metadata);
     }
 
+    /// 025 FR-062, contracts/archive.md: a damaged footer is an error of the file, never a panic.
+    /// `byte_range` asserts that a chunk's start and length are not negative, so the decoder
+    /// refuses a chunk that says they are.
+    #[test]
+    fn a_column_chunk_with_a_negative_offset_or_size_is_refused_when_decoded() {
+        let column_descr = get_test_schema_descr().column(0);
+        let chunk = |offset: i64, size: i64, dictionary: Option<i64>| {
+            ColumnChunkMetaData::builder(column_descr.clone())
+                .set_total_compressed_size(size)
+                .set_data_page_offset(offset)
+                .set_dictionary_page_offset(dictionary)
+                .build()
+                .unwrap()
+        };
+        for (offset, size, dictionary) in
+            [(-4, 10, None), (4, -10, None), (4, 10, Some(-1)), (i64::MIN, 10, None)]
+        {
+            let mut buf = Vec::new();
+            let mut writer = ThriftCompactOutputProtocol::new(&mut buf);
+            chunk(offset, size, dictionary).write_thrift(&mut writer).unwrap();
+            let err = read_column_chunk(&buf, column_descr.clone()).unwrap_err();
+            assert!(err.to_string().contains("negative"), "{err}");
+        }
+        let mut buf = Vec::new();
+        let mut writer = ThriftCompactOutputProtocol::new(&mut buf);
+        chunk(4, 10, Some(0)).write_thrift(&mut writer).unwrap();
+        let read = read_column_chunk(&buf, column_descr).unwrap();
+        assert_eq!(read.byte_range(), (0, 10));
+    }
+
     #[test]
     fn test_compressed_size() {
         let schema_descr = get_test_schema_descr();

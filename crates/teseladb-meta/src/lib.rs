@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 pub mod archive;
+pub mod archive_keys;
 pub mod balancer;
 pub mod bootstrap;
 pub mod catalog;

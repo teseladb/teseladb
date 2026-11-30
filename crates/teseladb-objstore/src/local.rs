@@ -111,6 +111,13 @@ impl LocalStore {
         LocalStore { root: root.trim_end_matches('/').to_owned(), next: 0 }
     }
 
+    /// Its folder: a store whose folder is not there does not answer (an object missing from a
+    /// folder that is there is lost).
+    #[must_use]
+    pub fn root(&self) -> &str {
+        &self.root
+    }
+
     /// The file of `key`, when the key stays inside the folder: segments that are not empty,
     /// `.` or `..`, and not under [`WORK`].
     fn path(&self, key: &str) -> Result<String, ObjError> {

@@ -55,6 +55,8 @@ pub mod kind {
     pub const SET_NODE_TAGS: u16 = 33;
     /// [`super::Group0Command::SetNodeVoting`].
     pub const SET_NODE_VOTING: u16 = 34;
+    /// [`super::Group0Command::ArchiveKey`].
+    pub const ARCHIVE_KEY: u16 = 35;
     /// [`super::Group0Command::Catalog`].
     pub const CATALOG: u16 = 40;
     /// [`super::Group0Command::Indexes`].
@@ -205,6 +207,19 @@ pub enum Group0Command {
         node: NodeId,
         /// Whether it votes.
         voting: bool,
+    },
+    /// A cluster archive key, wrapped (025 FR-066, [`crate::archive_keys`]): with `shared`, a
+    /// new key the node made (the next id); without it, the node's wrapping of key `key_id`.
+    ArchiveKey {
+        /// The key's id.
+        key_id: u16,
+        /// The node whose master key wrapped it.
+        node: NodeId,
+        /// The key wrapped with the node's master key.
+        wrapped: Vec<u8>,
+        /// For a new key, the key wrapped with the key derived from the cluster's PKI (empty
+        /// without one).
+        shared: Option<Vec<u8>>,
     },
     /// A node started with this `boot_epoch` from its `node.meta`.
     NodeBoot {
@@ -488,6 +503,7 @@ impl Group0Command {
             Group0Command::SetNodeAddrs { .. } => kind::SET_NODE_ADDRS,
             Group0Command::SetNodeTags { .. } => kind::SET_NODE_TAGS,
             Group0Command::SetNodeVoting { .. } => kind::SET_NODE_VOTING,
+            Group0Command::ArchiveKey { .. } => kind::ARCHIVE_KEY,
             Group0Command::ClusterTick { .. } => kind::CLUSTER_TICK,
             Group0Command::SetSetting { .. } => kind::SET_SETTING,
             Group0Command::CreateRange { .. } => kind::CREATE_RANGE,
@@ -551,6 +567,10 @@ impl Group0Command {
             }
             Group0Command::SetNodeVoting { node, voting } => {
                 e.u64(node.0).bool(*voting);
+            }
+            Group0Command::ArchiveKey { key_id, node, wrapped, shared } => {
+                e.u16(*key_id).u64(node.0).bytes(wrapped).bool(shared.is_some());
+                e.bytes(shared.as_deref().unwrap_or(&[]));
             }
             Group0Command::ClusterTick { cluster_time_ms } => {
                 e.u64(*cluster_time_ms);
@@ -678,6 +698,12 @@ impl Group0Command {
             }
             kind::SET_NODE_VOTING => {
                 Group0Command::SetNodeVoting { node: NodeId(d.u64()?), voting: d.bool()? }
+            }
+            kind::ARCHIVE_KEY => {
+                let (key_id, node, wrapped) = (d.u16()?, NodeId(d.u64()?), d.bytes()?.to_vec());
+                let new = d.bool()?;
+                let shared = d.bytes()?.to_vec();
+                Group0Command::ArchiveKey { key_id, node, wrapped, shared: new.then_some(shared) }
             }
             kind::CLUSTER_TICK => Group0Command::ClusterTick { cluster_time_ms: d.u64()? },
             kind::SET_SETTING => {

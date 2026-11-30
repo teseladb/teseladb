@@ -24,7 +24,7 @@ use std::io::Write;
 use crate::format::errors::{ParquetError, Result};
 use crate::format::parquet_thrift::{
     ElementType, FieldType, ReadThrift, ThriftCompactInputProtocol, ThriftCompactOutputProtocol,
-    WriteThrift, WriteThriftField, read_thrift_vec, validate_list_type,
+    WriteThrift, WriteThriftField, check_list_size, read_thrift_vec, validate_list_type,
 };
 use crate::thrift_struct;
 
@@ -89,7 +89,11 @@ impl OffsetIndexMetaData {
         // we have to do this manually because we want to use the fast PageLocation decoder
         let list_ident = prot.read_list_begin()?;
         validate_list_type(ElementType::Struct, &list_ident)?;
-        let mut page_locations = Vec::with_capacity(list_ident.size as usize);
+        // The page index is not covered by any checksum: a damaged size is checked against the
+        // bytes left before anything is reserved for it (each location takes at least 3 bytes).
+        let size = list_ident.size as usize;
+        check_list_size(prot.remaining_bytes(), size)?;
+        let mut page_locations = Vec::with_capacity(size);
         for _ in 0..list_ident.size {
             page_locations.push(read_page_location(prot)?);
         }
@@ -172,5 +176,17 @@ mod tests {
             page_locations,
             unencoded_byte_array_data_bytes: None,
         });
+    }
+
+    /// 025 FR-062, contracts/archive.md: a damaged offset index that declares more page
+    /// locations than its bytes can hold is refused before anything is reserved for them (here
+    /// `i32::MAX` locations, some 50 GiB, in six bytes).
+    #[test]
+    fn an_offset_index_declaring_more_pages_than_its_bytes_is_refused_without_reserving_them() {
+        // Field 1 (delta 1) of type list; a list of structs of size i32::MAX (ULEB128).
+        let bytes = [0x19, 0xFC, 0xFF, 0xFF, 0xFF, 0xFF, 0x07];
+        let mut prot = crate::format::parquet_thrift::ThriftSliceInputProtocol::new(&bytes);
+        let err = OffsetIndexMetaData::try_from_fast(&mut prot).unwrap_err();
+        assert!(err.to_string().contains("exceeds remaining input"), "{err}");
     }
 }

@@ -46,6 +46,10 @@ pub struct ReleasedFile {
     pub mark: Hlc,
     /// The object's bytes, as the manifest has them.
     pub bytes: u64,
+    /// Its rows, as the manifest has them: a read checks the file holds them.
+    pub rows: u64,
+    /// The checksum of its documents, as the manifest has it: a read checks it before it trusts the rows.
+    pub checksum: u64,
 }
 
 /// What a read of a collection needs of its manifest's released entries.
@@ -81,6 +85,8 @@ impl Released {
                 window: e.window,
                 mark: e.mark,
                 bytes: e.bytes,
+                rows: e.rows,
+                checksum: e.checksum,
             })
             .collect();
         (!files.is_empty()).then(|| Released { field: state.field.clone(), bucketed, files })

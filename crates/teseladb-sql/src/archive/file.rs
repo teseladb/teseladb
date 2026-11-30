@@ -259,15 +259,29 @@ fn bounds_of(batch: &RecordBatch) -> (Document, Document) {
     (min, max)
 }
 
+/// What the manifest entry of a file says of its content, which a read checks before it trusts the file's rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Expected {
+    /// The rows of the file.
+    pub rows: u64,
+    /// The checksum of its documents ([`checksum`]).
+    pub checksum: u64,
+}
+
 /// The keys and stored documents of a file (columns `_key` and `_doc` only), in key order: what an MQL read of a
-/// released window takes (025 T157). Every page read is checked by its CRC.
+/// released window takes (025 T157). Every page read is checked by its CRC, and the whole file by the checksum of
+/// its documents and its rows against its own metadata and its manifest entry (`expected`) before any row is
+/// given: a file whose pages read but whose documents are not the ones written (a page header that lost its CRC, a
+/// footer that dropped a row group) fails instead of giving fewer or other rows.
 ///
 /// # Errors
 ///
-/// [`ArchiveError::File`] when the file or a page does not read, or a row has no key or no document.
-pub fn key_rows(bytes: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, ArchiveError> {
+/// [`ArchiveError::File`] when the file or a page does not read, a row has no key or no document, or the file's
+/// rows are not the entry's; [`ArchiveError::Checksum`] when its documents are not the ones written.
+pub fn key_rows(bytes: &[u8], expected: Expected) -> Result<Vec<(Vec<u8>, Vec<u8>)>, ArchiveError> {
     let builder = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(bytes.to_vec()))
         .map_err(file_error)?;
+    let stored = stored_checksum(builder.metadata().file_metadata().key_value_metadata())?;
     let names = [KEY_COLUMN, DOC_COLUMN];
     let schema = builder.parquet_schema();
     let roots: Vec<usize> = (0..schema.root_schema().get_fields().len())
@@ -275,6 +289,7 @@ pub fn key_rows(bytes: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, ArchiveError> {
         .collect();
     let mask = teseladb_parquet::format::arrow::ProjectionMask::roots(schema, roots);
     let mut rows = Vec::new();
+    let mut hasher = teseladb_hash::Xxh64::new(0);
     for batch in builder.with_projection(mask).build().map_err(file_error)? {
         let batch = batch.map_err(file_error)?;
         let column = |name: &str| {
@@ -288,11 +303,33 @@ pub fn key_rows(bytes: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, ArchiveError> {
             let (Some(key), Some(doc)) = (key, doc) else {
                 return Err(file_error("a row without its key or its document"));
             };
+            hasher.update(&(doc.len() as u32).to_le_bytes());
+            hasher.update(doc);
             rows.push((key.to_vec(), doc.to_vec()));
         }
     }
+    if rows.len() as u64 != expected.rows {
+        return Err(file_error(format!(
+            "the file holds {} rows, its manifest entry {}",
+            rows.len(),
+            expected.rows
+        )));
+    }
+    let found = hasher.finish();
+    if found != stored || found != expected.checksum {
+        return Err(ArchiveError::Checksum { expected: expected.checksum, found });
+    }
     rows.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(rows)
+}
+
+/// The checksum a file's metadata holds ([`META_CHECKSUM`]).
+fn stored_checksum(metadata: Option<&Vec<KeyValue>>) -> Result<u64, ArchiveError> {
+    metadata
+        .and_then(|kv| kv.iter().find(|kv| kv.key == META_CHECKSUM))
+        .and_then(|kv| kv.value.as_deref())
+        .and_then(|v| v.parse::<u64>().ok())
+        .ok_or_else(|| file_error("the file has no checksum"))
 }
 
 /// Whether the file of `len` bytes may hold the row of key `key`, as the Bloom filters of its `_key` column say
@@ -354,14 +391,7 @@ fn feed(
 pub fn check_file(bytes: &[u8], expected: u64) -> Result<u64, ArchiveError> {
     let builder = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(bytes.to_vec()))
         .map_err(file_error)?;
-    let stored = builder
-        .metadata()
-        .file_metadata()
-        .key_value_metadata()
-        .and_then(|kv| kv.iter().find(|kv| kv.key == META_CHECKSUM))
-        .and_then(|kv| kv.value.as_deref())
-        .and_then(|v| v.parse::<u64>().ok())
-        .ok_or_else(|| file_error("the file has no checksum"))?;
+    let stored = stored_checksum(builder.metadata().file_metadata().key_value_metadata())?;
     let mut hasher = teseladb_hash::Xxh64::new(0);
     let mut rows = 0_u64;
     for batch in builder.build().map_err(file_error)? {

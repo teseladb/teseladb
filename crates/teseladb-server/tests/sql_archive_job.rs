@@ -66,6 +66,10 @@ fn main() {
                 "the_metrics_give_each_collection_s_archive_and_what_it_released",
                 the_metrics_give_each_collection_s_archive_and_what_it_released,
             ),
+            (
+                "a_dropped_collections_objects_wait_for_the_backup_retention",
+                a_dropped_collections_objects_wait_for_the_backup_retention,
+            ),
         ],
         &[],
     );
@@ -333,6 +337,16 @@ fn the_reads_of_a_released_window_take_its_files() {
         matches!(first.first(), Some(Value::Document(d)) if d.get("n") == Some(&Value::Int32(7))),
         "{r:?}"
     );
+
+    // Decision of 30-11-2026: with the store answering, an object the manifest names and the
+    // store does not have is lost, not unreachable: `DataCorruptionDetected` (347), which drivers
+    // do not retry. The store's folder moved away above was the store not answering (6).
+    for object in objects(&dir) {
+        std::fs::remove_file(&object).unwrap();
+    }
+    teseladb_server::archive_reads::forget();
+    let r = c.run("app", Document::new().with("find", "events"));
+    assert_eq!(code(&r), Some(Value::Int32(347)), "{r:?}");
     drop(node);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -615,6 +629,38 @@ fn dropping_a_collection_deletes_its_objects_once_the_store_answers() {
     assert_eq!(objects(&away).len(), written, "nothing was deleted while the store failed");
     std::fs::remove_file(&dir).unwrap();
     std::fs::rename(&away, &dir).unwrap();
+    objects_become(&dir, 0);
+    drop(node);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Decision of 30-11-2026 (FR-068): the objects of a dropped collection wait as a tombstone for
+/// the cluster's backup retention (`teselaArchiveBackupRetention`), so that a backup taken before
+/// the drop and restored within it still finds them; with the retention back at 0 they go.
+#[cfg(target_os = "linux")]
+fn a_dropped_collections_objects_wait_for_the_backup_retention() {
+    let (node, dir) = node("tombstone");
+    let mut c = Client::new(&node);
+    let retention = |c: &mut Client, seconds: i64| {
+        let value = Document::new().with("seconds", seconds);
+        let set = Document::new().with("teselaArchiveBackupRetention", value);
+        let r = c.run("admin", Document::new().with("setClusterParameter", set));
+        assert!(ok(&r), "{r:?}");
+    };
+    retention(&mut c, 3_600);
+    seed(&mut c, "events");
+    rule(&mut c, "events", true);
+    archived(&mut c, "events", 5);
+    released(&mut c, "events");
+    let written = objects(&dir).len();
+    assert!(written >= 1);
+    let r = c.run("app", Document::new().with("drop", "events"));
+    assert!(ok(&r), "{r:?}");
+    // Ten passes (one every 100 ms) within the hour of retention: nothing is deleted, not even
+    // as garbage.
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(objects(&dir).len(), written, "the tombstone keeps the objects");
+    retention(&mut c, 0);
     objects_become(&dir, 0);
     drop(node);
     let _ = std::fs::remove_dir_all(&dir);

@@ -597,6 +597,20 @@ fn read_column_chunk(
 
     // not encrypted, so make sure all required fields were read
     validate_column_metadata(col_meta_mask)?;
+    // `byte_range` asserts the chunk's start and length are not negative: a damaged footer that
+    // says they are is refused here, as an error of the file, not a panic of a reader (025 FR-062).
+    let negative = col.data_page_offset < 0
+        || col.total_compressed_size < 0
+        || col.dictionary_page_offset.is_some_and(|o| o < 0);
+    if negative {
+        return Err(general_err!(
+            "a column chunk with a negative offset or size (data page {}, dictionary page {:?}, \
+             {} bytes)",
+            col.data_page_offset,
+            col.dictionary_page_offset,
+            col.total_compressed_size
+        ));
+    }
 
     Ok(col)
 }

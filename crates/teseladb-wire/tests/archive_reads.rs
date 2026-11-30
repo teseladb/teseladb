@@ -339,6 +339,8 @@ fn fake() -> (Fake, Released) {
             window: WINDOW,
             mark: Hlc { physical: 10, logical: 0 },
             bytes: 1,
+            rows: 0,
+            checksum: 0,
         }],
     };
     (Fake { local, files, file_reads: Rc::default(), admits: None }, released)

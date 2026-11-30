@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! object := header · chunk(0) · … · chunk(n-1) · tail
-//! header := magic "TSA1" · version(1) · mode(u8: 1 CBC, 2 GCM) · zeros(2) · chunk bytes(u32 LE) · wrapped key(64)
+//! header := magic "TSA1" · version(1) · mode(u8: 1 CBC, 2 GCM) · key id(u16 LE) · chunk bytes(u32 LE) · wrapped key(64)
 //! chunk  := ciphertext · trailer(32)          sealed with aad := id · index(u64 LE) · last(u8) [· plain length(u64 LE) when last]
 //! tail   := plain length(u64 LE) · magic "TSA1"
 //! ```
@@ -140,11 +140,23 @@ impl Sealer {
     ///
     /// When the ring cannot make a key.
     pub fn new(ring: &KeyRing, id: &[u8]) -> Result<Self> {
+        Self::keyed(ring, 0, id)
+    }
+
+    /// A sealer of the object named `id` with a new data key of `ring`, whose header names
+    /// `key_id`: the key of the cluster's archive keys `ring` was made from (0: a node's own ring),
+    /// which a reader takes with [`key_id`] before it opens the object.
+    ///
+    /// # Errors
+    ///
+    /// When the ring cannot make a key.
+    pub fn keyed(ring: &KeyRing, key_id: u16, id: &[u8]) -> Result<Self> {
         let (key, wrapped) = ring.new_file_key().map_err(crypt_err)?;
         let mut header = [0u8; HEADER_LEN];
         header[..4].copy_from_slice(&MAGIC);
         header[4] = VERSION;
         header[5] = mode_byte(key.mode());
+        header[6..8].copy_from_slice(&key_id.to_le_bytes());
         header[8..12].copy_from_slice(&(CHUNK_BYTES as u32).to_le_bytes());
         header[12..].copy_from_slice(&wrapped);
         Ok(Self {
@@ -214,6 +226,18 @@ impl Sealer {
         out.extend_from_slice(&MAGIC);
         Ok(out)
     }
+}
+
+/// The key id the `header` of an object names ([`Sealer::keyed`]): the archive key whose ring opens it.
+///
+/// # Errors
+///
+/// When `header` is not an archived object's.
+pub fn key_id(header: &[u8]) -> Result<u16> {
+    if header.len() < HEADER_LEN || header[..4] != MAGIC || header[4] != VERSION {
+        return Err(crypt_err("not an encrypted archive object"));
+    }
+    Ok(u16::from_le_bytes([header[6], header[7]]))
 }
 
 /// The ranges of an object of `object_len` bytes to read before opening it: its header and its tail.

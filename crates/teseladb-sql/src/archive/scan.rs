@@ -296,8 +296,20 @@ impl ArchiveScan {
                 let counts = converter
                     .data_page_row_counts(page_index.as_ref(), metadata.row_groups(), [&group])
                     .map_err(corrupt)?;
-                let rows = metadata.row_group(group).num_rows() as usize;
-                let Some(counts) = counts.filter(|c| c.len() == mins.len()) else {
+                let rows = usize::try_from(metadata.row_group(group).num_rows()).map_err(|_| {
+                    error::data_corruption("a row group of a negative number of rows")
+                })?;
+                // Pages without a row count (a column index without its offset index) or counts
+                // that do not add up to the row group would make a selection shorter or longer
+                // than the group, and a shorter one drops its last rows silently: the whole group
+                // is read instead (pruning never drops a row the filter could keep).
+                let usable = |c: &teseladb_columns::array::UInt64Array| {
+                    c.len() == mins.len()
+                        && c.null_count() == 0
+                        && c.values().iter().try_fold(0_u64, |sum, n| sum.checked_add(*n))
+                            == Some(rows as u64)
+                };
+                let Some(counts) = counts.filter(usable) else {
                     selectors.push(RowSelector::select(rows));
                     continue;
                 };

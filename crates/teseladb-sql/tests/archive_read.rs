@@ -19,7 +19,7 @@ use teseladb_columns::datatypes::SchemaRef;
 use teseladb_keys::Hlc;
 use teseladb_meta::archive::{ArchiveRule, ArchiveState, ManifestEntry};
 use teseladb_range::archive::{Archive, FIRST, Released, Span};
-use teseladb_sql::archive::file::check_file;
+use teseladb_sql::archive::file::{Expected, check_file};
 use teseladb_sql::archive::{ArchiveError, ArchiveScan, FileRead, files_to_read};
 use teseladb_sql::source::BatchDecoder;
 
@@ -289,13 +289,36 @@ fn a_released_window_without_its_manifest_entry_is_an_error_not_a_silent_gap() {
 fn a_files_keys_and_documents_come_back_whole_in_key_order() {
     let schema = support::table(true);
     let file = support::written(&schema, (0..300).rev(), 64, 16);
-    let rows = teseladb_sql::archive::file::key_rows(&file.bytes).unwrap();
+    let expected = Expected { rows: file.rows, checksum: file.checksum };
+    let rows = teseladb_sql::archive::file::key_rows(&file.bytes, expected).unwrap();
     let want: Vec<(Vec<u8>, Vec<u8>)> =
         (0..300).map(|i| (support::key(i), support::document(i))).collect();
     assert_eq!(rows, want);
     let mut damaged = file.bytes.clone();
     damaged.truncate(damaged.len() / 2);
-    assert!(teseladb_sql::archive::file::key_rows(&damaged).is_err());
+    assert!(teseladb_sql::archive::file::key_rows(&damaged, expected).is_err());
+}
+
+/// contracts/archive.md, «Objetos»: the checksum of a file's documents (XXH64) is checked before
+/// a read trusts its rows. A file whose pages all read but that is not the one its manifest entry
+/// names (fewer rows, other documents) fails with a checksum error, never giving fewer rows.
+#[test]
+fn a_file_whose_rows_or_documents_are_not_its_manifest_entrys_fails_the_read() {
+    let schema = support::table(true);
+    let file = support::written(&schema, 0..300, 64, 16);
+    let other = support::written(&schema, 0..299, 64, 16);
+    let read = teseladb_sql::archive::file::key_rows;
+    let entry = Expected { rows: file.rows, checksum: file.checksum };
+    // The manifest names 300 rows; the object holds 299 (a row group lost, an older object).
+    assert!(
+        matches!(read(&other.bytes, entry), Err(ArchiveError::File(why)) if why.contains("rows"))
+    );
+    // Same rows, other checksum in the manifest: the documents are not the ones written.
+    let wrong = Expected { rows: file.rows, checksum: file.checksum ^ 1 };
+    assert_eq!(
+        read(&file.bytes, wrong),
+        Err(ArchiveError::Checksum { expected: file.checksum ^ 1, found: file.checksum })
+    );
 }
 
 /// contracts/archive.md, «Lecturas»: a read by `_id` without a local document takes only the

@@ -68,11 +68,70 @@ pub fn ring(key: &[u8; KEY_LEN], mode: CipherMode) -> Encryption {
 ///
 /// The ring cannot make a data key.
 pub fn seal_object(ring: &Encryption, name: &str, plain: &[u8]) -> Result<Vec<u8>, String> {
+    seal_object_keyed(ring, 0, name, plain)
+}
+
+/// [`seal_object`] with the ring of the cluster's archive key `key_id`, which the object's
+/// header names (`crate::archive_keys`).
+///
+/// # Errors
+///
+/// The ring cannot make a data key.
+pub fn seal_object_keyed(
+    ring: &Encryption,
+    key_id: u16,
+    name: &str,
+    plain: &[u8],
+) -> Result<Vec<u8>, String> {
     let err = |e: teseladb_parquet::format::errors::ParquetError| e.to_string();
-    let mut sealer = teseladb_parquet::crypt::Sealer::new(&ring.0, name.as_bytes()).map_err(err)?;
+    let mut sealer =
+        teseladb_parquet::crypt::Sealer::keyed(&ring.0, key_id, name.as_bytes()).map_err(err)?;
     let mut out = sealer.push(plain).map_err(err)?;
     out.extend(sealer.finish().map_err(err)?);
     Ok(out)
+}
+
+/// Why an archived object did not open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpenError {
+    /// It names an archive key this node has not taken (yet): a later read may open it.
+    NoKey(u16),
+    /// It does not open with its key, or it was changed.
+    Damaged(String),
+}
+
+impl std::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OpenError::NoKey(id) => write!(f, "this node has not taken archive key {id}"),
+            OpenError::Damaged(why) => f.write_str(why),
+        }
+    }
+}
+
+/// The plain bytes of the archived object `stored` under `name`: itself when it is not sealed
+/// (a Parquet file), else opened with the ring of the archive key its header names, or with the
+/// node's own ring `own` for an object sealed before the cluster had keys (id 0).
+///
+/// # Errors
+///
+/// [`OpenError`].
+pub fn open_archived(
+    keys: &crate::archive_keys::KeyCell,
+    own: Option<&Encryption>,
+    name: &str,
+    stored: &[u8],
+) -> Result<Vec<u8>, OpenError> {
+    let header = stored.get(..teseladb_parquet::crypt::HEADER_LEN).unwrap_or(&[]);
+    let Ok(id) = teseladb_parquet::crypt::key_id(header) else {
+        return Ok(stored.to_vec());
+    };
+    let ring = match id {
+        0 => own.cloned(),
+        id => keys.ring(id),
+    };
+    let ring = ring.ok_or(OpenError::NoKey(id))?;
+    open_object(&ring, name, stored).map_err(OpenError::Damaged)
 }
 
 /// The plain bytes of the sealed object `sealed` stored under `name`, whole.
