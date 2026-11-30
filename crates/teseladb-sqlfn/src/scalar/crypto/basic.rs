@@ -13,7 +13,7 @@ use teseladb_sqlplan::common::{Result, ScalarValue, SqlError};
 use teseladb_sqlplan::expr::ColumnarValue;
 use teseladb_sqlplan::{exec_err, plan_err};
 
-use crate::scalar::crypto::blake::{blake2b512, blake2s256, blake3};
+use teseladb_crypto::blake::{blake2b512, blake2s256, blake3};
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum DigestAlgorithm {
