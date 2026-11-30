@@ -374,6 +374,12 @@ pub fn create<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Com
         stored.push(PARTITIONS, i64::from(partitions));
     }
     let bytes = stored.to_bytes()?;
+    // The rule is checked against what is about to be created, before it is (025 lane R47).
+    if let Some(rule) = &archive {
+        let kind = teseladb_meta::collection_types::CollectionKind::of(&bytes)
+            .map_err(|e| CommandError::new(crate::error::INTERNAL_ERROR, e.0.to_owned()))?;
+        super::coll_mod_kinds::check_create_rule(&kind, rule)?;
+    }
     let uuid = super::new_uuid(ctx.backend);
     let cmd = CatalogCommand::Create { ns: ns.clone(), uuid, options: bytes, if_absent: true };
     let created = write_adding_database(ctx.backend, &ns.db, cmd)?;

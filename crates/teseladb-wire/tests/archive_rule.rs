@@ -419,3 +419,27 @@ fn create_takes_the_archive_rule_a_dump_listed() {
     assert_eq!(field(&r, "errmsg"), &Value::from(NOT_READY), "{r:?}");
     assert!(bare.catalog.collections.is_empty(), "nothing created");
 }
+
+/// 025 lane R47: `create` with an archive rule that `collMod` would refuse on what it creates (a
+/// view, a capped collection, a negative age, a time series' other field) refuses it before it
+/// creates anything, rather than leaving a collection without the rule it failed to set.
+#[test]
+fn create_with_a_rule_collmod_would_refuse_creates_nothing() {
+    let mut m = node();
+    ok(&mut m, r#"{"create":"base"}"#);
+    let before = m.catalog.collections.len();
+    let cases = [
+        r#"{"create":"v","viewOn":"base","pipeline":[],"archive":{"field":"t","afterSeconds":60}}"#,
+        r#"{"create":"cap","capped":true,"size":4096,"archive":{"field":"t","afterSeconds":60}}"#,
+        r#"{"create":"neg","archive":{"field":"t","afterSeconds":-1}}"#,
+        r#"{"create":"nofield","archive":{"afterSeconds":60}}"#,
+        r#"{"create":"ts","timeseries":{"timeField":"at"},"archive":{"field":"t","afterSeconds":60}}"#,
+    ];
+    for cmd in cases {
+        let r = run(&mut m, cmd);
+        assert_ne!(field(&r, "ok"), &Value::Double(1.0), "{cmd}: {r:?}");
+        assert_eq!(m.catalog.collections.len(), before, "{cmd} created nothing");
+    }
+    // A time series with its own timeField takes the rule.
+    ok(&mut m, r#"{"create":"ts","timeseries":{"timeField":"at"},"archive":{"afterSeconds":60}}"#);
+}
