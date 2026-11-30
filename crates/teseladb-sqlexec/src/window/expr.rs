@@ -129,6 +129,16 @@ impl WindowUDFExpr {
     pub fn args(&self) -> &[Rc<dyn PhysicalExpr>] {
         &self.args
     }
+
+    /// Whether the function skips the nulls of its argument (`IGNORE NULLS`).
+    pub fn ignore_nulls(&self) -> bool {
+        self.ignore_nulls
+    }
+
+    /// Whether the function was reversed to read its partition in the opposite order.
+    pub fn is_reversed(&self) -> bool {
+        self.is_reversed
+    }
 }
 
 impl StandardWindowFunctionExpr for WindowUDFExpr {
