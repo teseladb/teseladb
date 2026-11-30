@@ -332,6 +332,9 @@ fn float64_of(value: RawValue<'_>) -> Option<f64> {
         RawValue::Double(v) => Some(v),
         RawValue::Int32(v) => Some(f64::from(v)),
         RawValue::Int64(v) => Some(v as f64),
+        // A column of numbers of several types is a double (contracts/schema-catalog.md), a decimal among them:
+        // the nearest double to its value.
+        RawValue::Decimal128(v) => v.to_string().parse::<f64>().ok(),
         _ => None,
     }
 }

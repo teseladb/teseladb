@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use teseladb_bson::{Document, RawDoc, Value};
 use teseladb_columns::array::{
-    Array, BinaryArray, FixedSizeBinaryArray, Int64Array, RecordBatch, StructArray,
+    Array, BinaryArray, FixedSizeBinaryArray, Float64Array, Int64Array, RecordBatch, StructArray,
 };
 use teseladb_columns::compute::concat_batches;
 use teseladb_columns::datatypes::{DataType, Field, Fields, SchemaRef};
@@ -214,4 +214,26 @@ fn a_field_named_key_does_not_take_the_place_of_the_keys_of_an_archive_file() {
     let out = run(ArchiveScan::new(vec![read], Rc::clone(&schema), None, Some(filter)), &store);
     assert_eq!(out.error, None);
     assert_eq!(out.batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
+}
+
+#[test]
+fn numbers_of_several_types_with_a_decimal_widen_to_a_double_on_every_path() {
+    let decimal = |text: &str| Value::Decimal128(text.parse().expect("a decimal"));
+    let samples = vec![
+        Document::new().with("_id", 0_i64).with("x", decimal("1.5")),
+        Document::new().with("_id", 1_i64).with("x", 2_i32),
+        Document::new().with("_id", 2_i64).with("x", 2.25_f64),
+    ];
+    let sampled = teseladb_sql::infer::sample_schema(&samples);
+    let x = sampled.columns.iter().find(|f| f.name() == "x").expect("a column x");
+    assert_eq!(x.data_type(), &DataType::Float64);
+    let only = teseladb_sql::infer::sample_schema(&[Document::new().with("y", decimal("1.5"))]);
+    assert_eq!(only.columns[0].data_type(), &DataType::Utf8, "decimals alone keep their digits");
+    let schema = Rc::new(sampled.table_schema());
+    let docs: Vec<Vec<u8>> = samples.iter().map(|d| d.to_bytes().unwrap()).collect();
+    let (rows, mismatches) = from_rows(&schema, &docs);
+    assert_eq!(mismatches, 0);
+    let xs = rows.column_by_name("x").unwrap().as_any().downcast_ref::<Float64Array>().unwrap();
+    assert_eq!(xs.iter().collect::<Vec<_>>(), vec![Some(1.5), Some(2.0), Some(2.25)]);
+    same_on_every_path(&schema, &docs, true);
 }
