@@ -52,6 +52,7 @@ fn samples() -> Vec<Command> {
                     reach: Some(b"q".to_vec()),
                 }],
                 fences: vec![(b"a".to_vec(), b"c".to_vec())],
+                archive: teseladb_range::archive::Archive::default(),
             }),
         },
         Command::Merge { right: GroupId(7), merge: 41, absorb: None },

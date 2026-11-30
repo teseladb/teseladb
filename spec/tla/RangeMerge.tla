@@ -13,6 +13,10 @@
 (* Invariants: no acknowledged value is lost, no request is applied twice, L never merges a state *)
 (* that one of its replicas does not hold, and a key's timestamps grow in the range that serves  *)
 (* it.                                                                                            *)
+(* The cold tier (025 FR-065): each range keeps a cut (Freeze, which only rises) and the keys it  *)
+(* released to archived files. MergeFreeze keeps R's cut and released keys with its state; Merge *)
+(* gives L the higher of the two cuts and both lists. Invariants: a released key stays released *)
+(* in the range that owns it, and after Merge L's cut is at least R's at MergeFreeze.             *)
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS KeyL, KeyR, Req, Val, Node, MaxTs
@@ -30,10 +34,19 @@ VARIABLES
     lKeys, lDedup, lLast, lRep,
     rKeys, rDedup, rLast, rRep,
     reqs, issued, acked, applied,
-    order       \* ghost: FALSE once a key got a stamp not above its previous one
+    order,      \* ghost: FALSE once a key got a stamp not above its previous one
+    arch        \* the cold tier: each range's cut and released keys, R's at MergeFreeze, and
+                \* (ghost) every key ever released
 
-vars == <<phase, frozen, frozenSt, merged, mergeRep, fresh, lKeys, lDedup, lLast, lRep, rKeys,
-          rDedup, rLast, rRep, reqs, issued, acked, applied, order>>
+oldvars == <<phase, frozen, frozenSt, merged, mergeRep, fresh, lKeys, lDedup, lLast, lRep, rKeys,
+             rDedup, rLast, rRep, reqs, issued, acked, applied, order>>
+vars == <<oldvars, arch>>
+
+\* The highest cut the model takes.
+MaxCut == 2
+
+NoArch == [lCut |-> 0, lReleased |-> {}, rCut |-> 0, rReleased |-> {}, frozenCut |-> 0,
+           frozenReleased |-> {}, ever |-> {}]
 
 NoFrozen == [keys |-> [k \in Key |-> <<None, 0>>], dedup |-> {}, last |-> 0, rep |-> {}]
 
@@ -46,6 +59,7 @@ Init ==
     /\ acked = [k \in Key |-> None]
     /\ applied = [id \in Req |-> 0]
     /\ order = TRUE
+    /\ arch = NoArch
 
 Issue(id, k, v) ==
     /\ DOMAIN reqs = {}
@@ -153,11 +167,39 @@ Refresh ==
     /\ UNCHANGED <<mergeRep, phase, frozen, frozenSt, merged, lKeys, lDedup, lLast, lRep, rKeys,
                    rDedup, rLast, rRep, reqs, issued, acked, applied, order>>
 
+\* The cold tier's own steps. L freezes and releases its keys, and R's once merged; R only while
+\* it is neither frozen for the merge nor merged.
+CutL ==
+    /\ arch.lCut < MaxCut
+    /\ arch' = [arch EXCEPT !.lCut = @ + 1]
+CutR ==
+    /\ ~frozen /\ ~merged /\ arch.rCut < MaxCut
+    /\ arch' = [arch EXCEPT !.rCut = @ + 1]
+ReleaseL(k) ==
+    /\ k \in KeyL \/ merged
+    /\ k \notin arch.lReleased
+    /\ arch' = [arch EXCEPT !.lReleased = @ \cup {k}, !.ever = @ \cup {k}]
+ReleaseR(k) ==
+    /\ k \in KeyR /\ ~frozen /\ ~merged /\ k \notin arch.rReleased
+    /\ arch' = [arch EXCEPT !.rReleased = @ \cup {k}, !.ever = @ \cup {k}]
+
+\* MergeFreeze keeps R's cut and released keys with its state; Merge gives L the higher cut and
+\* both lists, without mixing them (each key keeps the windows its range released).
+ArchFreeze == arch' = [arch EXCEPT !.frozenCut = arch.rCut, !.frozenReleased = arch.rReleased]
+ArchMerge ==
+    arch' = [arch EXCEPT !.lCut = Max(arch.lCut, arch.frozenCut),
+                         !.lReleased = arch.lReleased \cup arch.frozenReleased]
+
 Next ==
-    \/ \E id \in Req, k \in Key, v \in Val : Issue(id, k, v)
-    \/ \E id \in DOMAIN reqs, lost \in BOOLEAN : ToL(id, lost) \/ ToR(id, lost)
-    \/ \E n \in Node : ChangeL(n) \/ ChangeR(n)
-    \/ Intent \/ Freeze \/ Merge \/ Abort \/ Complete \/ Refresh
+    \/ /\ \/ \E id \in Req, k \in Key, v \in Val : Issue(id, k, v)
+          \/ \E id \in DOMAIN reqs, lost \in BOOLEAN : ToL(id, lost) \/ ToR(id, lost)
+          \/ \E n \in Node : ChangeL(n) \/ ChangeR(n)
+          \/ Intent \/ Abort \/ Complete \/ Refresh
+       /\ UNCHANGED arch
+    \/ Freeze /\ ArchFreeze
+    \/ Merge /\ ArchMerge
+    \/ /\ \/ CutL \/ CutR \/ \E k \in Key : ReleaseL(k) \/ ReleaseR(k)
+       /\ UNCHANGED oldvars
 
 Spec == Init /\ [][Next]_vars
 
@@ -177,4 +219,15 @@ NoAckedLost ==
 AtMostOnce == \A id \in Req : applied[id] <= 1
 MergeOnlyHeld == merged => mergeRep = frozenSt.rep
 StampsGrow == order
+
+\* Every key ever released is released by the range that serves it: R's keys in R (in its frozen
+\* state from MergeFreeze on) until Merge, in L after it.
+ReleasedKept ==
+    /\ arch.ever = arch.lReleased \cup (IF merged THEN {} ELSE arch.rReleased)
+    /\ arch.lReleased \subseteq KeyL \cup (IF merged THEN KeyR ELSE {})
+    /\ arch.rReleased \subseteq KeyR
+    /\ frozen /\ ~merged => arch.frozenReleased = arch.rReleased
+
+\* After Merge, R's keys keep at least the cut R had at MergeFreeze.
+CutKept == merged => arch.lCut >= arch.frozenCut
 =============================================================================

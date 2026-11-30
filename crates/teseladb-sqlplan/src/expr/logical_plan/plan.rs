@@ -88,7 +88,7 @@ use crate::expr::display::PgJsonVisitor;
 ///
 /// ## Creating a LogicalPlan from SQL:
 ///
-/// ## Creating a LogicalPlan from the DataFrame API:
+/// See [`SqlToRel`](crate::sql::planner::SqlToRel).
 ///
 /// ## Creating a LogicalPlan programmatically:
 ///

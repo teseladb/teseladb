@@ -1,0 +1,25 @@
+[package]
+name = "teseladb-sqlfn"
+version = "0.1.0"
+description = "The functions of SQL: scalar, aggregate and window functions, with the clock, the seed and the zone of the statement given by the caller."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+# Brought code keeps the licence it came with (NOTICE, LICENSE-APACHE).
+license = "Apache-2.0"
+
+[lints]
+workspace = true
+
+[dependencies]
+teseladb-columns = { path = "../teseladb-columns" }
+teseladb-crypto.workspace = true
+teseladb-hash.workspace = true
+teseladb-mql = { path = "../teseladb-mql" }
+teseladb-names.workspace = true
+teseladb-sqlparse = { path = "../teseladb-sqlparse" }
+teseladb-sqlplan = { path = "../teseladb-sqlplan" }
+teseladb-tz.workspace = true
+
+[dev-dependencies]
+teseladb-sqltest = { path = "../teseladb-sqltest" }

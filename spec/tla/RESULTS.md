@@ -2,10 +2,13 @@
 
 Generado por `scripts/tlc.sh --all` el 04-11-2026 con TLA+ tools 1.7.4 (docker, todos los workers).
 Cada modelo explica en su cabecera qué comprueba; `scripts/ci.sh` vuelve a generar esta tabla en la puerta 7.
+Las filas de `ArchiveRelease`, `RangeMerge` y `RangeSplit` son del 30-11-2026 (025 T146), con `scripts/tlc.sh`
+de cada modelo en Java del host.
 
 | Modelo | Configuración | Estados generados | Estados distintos | Profundidad | Tiempo |
 |--------|---------------|-------------------|-------------------|-------------|--------|
 | `ApiKeyRevoke` | `ApiKeyRevoke.cfg` | 5.050.685 | 1.098.568 | 23 | 45 s |
+| `ArchiveRelease` | `ArchiveRelease.cfg` | 74.074.723 | 33.875.344 | 15 | 278 s |
 | `AuthzFence` | `AuthzFence.cfg` | 273.009.289 | 48.955.400 | 26 | 301 s |
 | `AuthzFence` | `AuthzFence.liveness.cfg` | 59.020.633 | 11.502.600 | 24 | 1203 s |
 | `ClosedTimestamp` | `ClosedTimestamp.cfg` | 158.317.457 | 17.315.656 | 25 | 254 s |
@@ -23,8 +26,8 @@ Cada modelo explica en su cabecera qué comprueba; `scripts/ci.sh` vuelve a gene
 | `NodeJoin` | `NodeJoin.cfg` | 11.813 | 2.191 | 13 | 1 s |
 | `OnlineIndexBuild` | `OnlineIndexBuild.cfg` | 669.176 | 239.462 | 20 | 4 s |
 | `PrimaryReassign` | `PrimaryReassign.cfg` | 6.453.558 | 1.399.536 | 27 | 55 s |
-| `RangeMerge` | `RangeMerge.cfg` | 199.924 | 45.414 | 16 | 2 s |
-| `RangeSplit` | `RangeSplit.cfg` | 158.877 | 45.305 | 15 | 2 s |
+| `RangeMerge` | `RangeMerge.cfg` | 16.157.125 | 2.387.880 | 20 | 26 s |
+| `RangeSplit` | `RangeSplit.cfg` | 11.399.641 | 2.108.316 | 21 | 9 s |
 | `RangeSplitMvcc` | `RangeSplitMvcc.cfg` | 422.892 | 199.812 | 17 | 3 s |
 | `Reshard` | `Reshard.cfg` | 120.926 | 55.665 | 20 | 2 s |
 | `SearchSegmentGc` | `SearchSegmentGc.cfg` | 21.830 | 6.097 | 9 | 1 s |

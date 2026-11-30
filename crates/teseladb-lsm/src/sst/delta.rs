@@ -278,25 +278,19 @@ mod tests {
         round_trip(&[&[0u8; 100][..], &long[..]].concat(), &long);
     }
 
-    /// What a delta of a document of the one-node load costs: 1,700 bytes with two counters
-    /// that changed near its start. Not a check: `cargo test --release -p teseladb-lsm --lib
-    /// what_a_delta_costs -- --ignored --nocapture` prints it.
+    /// A document of the one-node load, 1,700 bytes with two counters that changed near its
+    /// start, keeps as its delta only the two bytes that changed with their places: eight bytes
+    /// in all, that give the newer version back. What the delta costs in time is measured by the
+    /// sustained load with its profile, not by a test.
     #[test]
-    #[ignore = "a measure, run by hand"]
-    fn what_a_delta_costs() {
+    fn two_changed_counters_of_a_document_take_eight_bytes_of_delta() {
         let base: Vec<u8> = (0..1700u32).map(|i| (i * 31 % 251) as u8).collect();
         let mut target = base.clone();
         target[120] ^= 3;
         target[150] ^= 5;
-        let rounds = 200_000u32;
-        let began = std::time::Instant::now();
-        let mut bytes = 0;
-        for _ in 0..rounds {
-            bytes += encode(std::hint::black_box(&base), std::hint::black_box(&target))
-                .map_or(0, |d| d.len());
-        }
-        let each = began.elapsed().as_nanos() / u128::from(rounds);
-        println!("delta of a document of 1,700 bytes: {each} ns ({} bytes)", bytes / 200_000);
+        let delta = encode(&base, &target).expect("two small changes make a delta");
+        assert_eq!(delta.len(), 8);
+        assert_eq!(apply(&base, &delta), Ok(target));
     }
 
     #[test]

@@ -843,6 +843,7 @@ impl MultiRangeWorkload {
                 mark: r.last_mark(),
                 live: r.live_bytes(),
                 fences: r.fences().to_vec(),
+                archive: r.archive().clone(),
             });
             if let Some(source) = source {
                 self.hosts.get_mut(&l).expect("hosted").absorb(m.left, source);

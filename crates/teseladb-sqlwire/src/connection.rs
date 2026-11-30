@@ -1,0 +1,415 @@
+//! One connection of the BI protocol as a state machine (025 FR-069 to FR-071, research.md R3): the server gives it
+//! the bytes it receives with the time, and sends what it leaves in its output. The TLS, the socket and the clock
+//! stay in the server; the statements run in the [`Engine`].
+//!
+//! The start and the authentication have [`START_DEADLINE_MS`] to end, and their messages
+//! [`UNAUTHENTICATED_MAX_MESSAGE`] bytes each. After them a message may have [`MAX_MESSAGE`] bytes.
+
+use std::collections::HashMap;
+
+use crate::auth::{SaslServer, SaslStep};
+use crate::cancel::CancelKey;
+use crate::engine::{Engine, Outcome, Rows, SessionInfo};
+use crate::errors::{SqlError, sqlstate};
+use crate::messages::{
+    Backend, Frontend, Initial, MAX_MESSAGE, TxStatus, UNAUTHENTICATED_MAX_MESSAGE, WireError,
+    read_frontend, read_initial,
+};
+use crate::startup::{ENCRYPTION_NO, StartupParams, TLS_YES};
+use crate::types::{ColumnType, Context};
+
+/// The time the start and the authentication have, in milliseconds.
+pub const START_DEADLINE_MS: u64 = 10_000;
+
+/// What the server does after giving the connection its bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Send the output and go on reading.
+    Continue,
+    /// Send the output (the `S` answer) and then the TLS handshake; call [`Connection::tls_established`] after it.
+    StartTls,
+    /// A cancellation for another connection: find the one with this key and cancel it. Then close this one.
+    Cancel(CancelKey),
+    /// Send the output and close the connection.
+    Close,
+}
+
+/// How the connection is set up by the server.
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// Whether the server takes a request of TLS.
+    pub tls_available: bool,
+    /// Whether a start without TLS is refused (013 FR-034 relaxes it).
+    pub tls_required: bool,
+    /// The node's version, announced after `server_version`.
+    pub node_version: String,
+    /// The name of the session's time zone, announced in `TimeZone`.
+    pub time_zone: String,
+    /// The node's random part of the SCRAM nonce of this connection.
+    pub server_nonce: String,
+    /// The node's key for the users that do not exist.
+    pub decoy_key: [u8; 32],
+    /// The key of this connection, from 64 random bits.
+    pub cancel_key: CancelKey,
+}
+
+enum Phase {
+    /// Before the start message: TLS may be asked for.
+    Initial,
+    /// Authenticating.
+    Authenticating { params: Box<StartupParams>, sasl: Box<SaslServer> },
+    /// Ready for queries.
+    Ready,
+    /// Ended: nothing more is read.
+    Closed,
+}
+
+pub(crate) struct Statement {
+    pub(crate) sql: String,
+    pub(crate) param_types: Vec<u32>,
+    pub(crate) columns: Option<Vec<crate::engine::Column>>,
+}
+
+pub(crate) enum PortalState {
+    /// Not run yet: its parameters are bound.
+    Bound(Vec<crate::types::Value>),
+    /// Running: rows left to send, and how many were sent.
+    Running(Box<dyn Rows>, u64),
+    /// Done: its completion was sent.
+    Done,
+}
+
+pub(crate) struct Portal {
+    pub(crate) sql: String,
+    pub(crate) columns: Option<Vec<crate::engine::Column>>,
+    pub(crate) formats: Vec<i16>,
+    pub(crate) state: PortalState,
+}
+
+/// One connection.
+pub struct Connection {
+    config: Config,
+    phase: Phase,
+    tls: bool,
+    binding: Option<Vec<u8>>,
+    started_ms: u64,
+    input: Vec<u8>,
+    output: Vec<u8>,
+    pub(crate) session: Option<SessionInfo>,
+    pub(crate) tx: TxStatus,
+    pub(crate) statements: HashMap<String, Statement>,
+    pub(crate) portals: HashMap<String, Portal>,
+    /// After an error of an extended query: messages are dropped until `Sync`.
+    pub(crate) skipping: bool,
+    /// The client asked to cancel the running statement.
+    pub(crate) cancelled: bool,
+}
+
+impl Connection {
+    /// A connection accepted at `now_ms`.
+    pub fn new(config: Config, now_ms: u64) -> Connection {
+        Connection {
+            config,
+            phase: Phase::Initial,
+            tls: false,
+            binding: None,
+            started_ms: now_ms,
+            input: Vec::new(),
+            output: Vec::new(),
+            session: None,
+            tx: TxStatus::Idle,
+            statements: HashMap::new(),
+            portals: HashMap::new(),
+            skipping: false,
+            cancelled: false,
+        }
+    }
+
+    /// The key of this connection.
+    pub fn cancel_key(&self) -> CancelKey {
+        self.config.cancel_key
+    }
+
+    /// Whether the session is authenticated and taking queries.
+    pub fn is_ready(&self) -> bool {
+        matches!(self.phase, Phase::Ready)
+    }
+
+    /// The bytes to send, taken.
+    pub fn take_output(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.output)
+    }
+
+    /// The TLS handshake ended; `binding` is the hash of the server's certificate for `tls-server-end-point`.
+    pub fn tls_established(&mut self, binding: Vec<u8>) {
+        self.tls = true;
+        self.binding = Some(binding);
+    }
+
+    /// Cuts the running statement, as a `killOp` does: the portal ends with `57014` at its next row.
+    pub fn cancel(&mut self) {
+        self.cancelled = true;
+    }
+
+    /// Ends the connection when the start or the authentication took longer than they may.
+    pub fn check_deadline(&mut self, now_ms: u64) -> Step {
+        if matches!(self.phase, Phase::Initial | Phase::Authenticating { .. })
+            && now_ms.saturating_sub(self.started_ms) > START_DEADLINE_MS
+        {
+            return self.fatal(&SqlError::fatal(
+                sqlstate::CONNECTION_TIMEOUT,
+                "the start and the authentication took longer than 10 s",
+            ));
+        }
+        Step::Continue
+    }
+
+    pub(crate) fn send(&mut self, message: &Backend) {
+        message.write(&mut self.output);
+    }
+
+    pub(crate) fn out(&mut self) -> &mut Vec<u8> {
+        &mut self.output
+    }
+
+    fn fatal(&mut self, error: &SqlError) -> Step {
+        self.send(&error.response());
+        self.phase = Phase::Closed;
+        Step::Close
+    }
+
+    pub(crate) fn context(&self, engine: &dyn Engine) -> Context {
+        self.session.as_ref().map(|s| engine.context(s)).unwrap_or_default()
+    }
+
+    /// Takes bytes received at `now_ms` and runs every message they complete.
+    pub fn receive(&mut self, bytes: &[u8], now_ms: u64, engine: &mut dyn Engine) -> Step {
+        if matches!(self.phase, Phase::Closed) {
+            return Step::Close;
+        }
+        if let Step::Close = self.check_deadline(now_ms) {
+            return Step::Close;
+        }
+        self.input.extend_from_slice(bytes);
+        let mut used = 0;
+        let step = loop {
+            let rest = &self.input[used..];
+            if rest.is_empty() {
+                break Step::Continue;
+            }
+            let step = if matches!(self.phase, Phase::Initial) {
+                match read_initial(rest) {
+                    Ok(Some((message, n))) => {
+                        used += n;
+                        self.initial(message)
+                    }
+                    Ok(None) => break Step::Continue,
+                    Err(e) => self.fatal(&wire_error(e)),
+                }
+            } else {
+                let limit = if self.is_ready() { MAX_MESSAGE } else { UNAUTHENTICATED_MAX_MESSAGE };
+                match read_frontend(rest, limit) {
+                    Ok(Some((message, n))) => {
+                        used += n;
+                        self.message(message, engine)
+                    }
+                    Ok(None) => break Step::Continue,
+                    Err(e) => self.fatal(&wire_error(e)),
+                }
+            };
+            if step != Step::Continue {
+                break step;
+            }
+        };
+        if step == Step::StartTls {
+            // The handshake starts after the `S`: nothing the client sent after its request is read in clear.
+            self.input.clear();
+        } else {
+            self.input.drain(..used);
+        }
+        step
+    }
+
+    fn initial(&mut self, message: Initial) -> Step {
+        match message {
+            Initial::SslRequest if self.config.tls_available && !self.tls => {
+                self.output.push(TLS_YES);
+                Step::StartTls
+            }
+            Initial::SslRequest | Initial::GssEncRequest => {
+                self.output.push(ENCRYPTION_NO);
+                Step::Continue
+            }
+            Initial::Cancel { process_id, secret_key } => {
+                self.phase = Phase::Closed;
+                Step::Cancel(CancelKey { process_id, secret_key })
+            }
+            Initial::Startup { params } => {
+                if self.config.tls_required && !self.tls {
+                    return self.fatal(&SqlError::fatal(
+                        sqlstate::INVALID_AUTHORIZATION,
+                        "the connection must use TLS",
+                    ));
+                }
+                let params = match StartupParams::from_params(&params) {
+                    Ok(p) => p,
+                    Err(e) => return self.fatal(&e),
+                };
+                let sasl = SaslServer::new(
+                    self.binding.clone(),
+                    self.config.server_nonce.clone(),
+                    self.config.decoy_key,
+                );
+                self.send(&sasl.offer());
+                self.phase =
+                    Phase::Authenticating { params: Box::new(params), sasl: Box::new(sasl) };
+                Step::Continue
+            }
+        }
+    }
+
+    fn message(&mut self, message: Frontend, engine: &mut dyn Engine) -> Step {
+        if let Phase::Authenticating { .. } = self.phase {
+            return self.authenticate(message, engine);
+        }
+        match message {
+            Frontend::Terminate => {
+                self.phase = Phase::Closed;
+                Step::Close
+            }
+            Frontend::Password(_) => {
+                self.fatal(&SqlError::fatal(sqlstate::PROTOCOL_VIOLATION, "already authenticated"))
+            }
+            Frontend::Query(text) => {
+                self.simple_query(&text, engine);
+                Step::Continue
+            }
+            other => {
+                self.extended(other, engine);
+                Step::Continue
+            }
+        }
+    }
+
+    fn authenticate(&mut self, message: Frontend, engine: &mut dyn Engine) -> Step {
+        let Frontend::Password(payload) = message else {
+            return self
+                .fatal(&SqlError::fatal(sqlstate::PROTOCOL_VIOLATION, "expected a SASL response"));
+        };
+        let Phase::Authenticating { params, sasl } = &mut self.phase else {
+            return Step::Close;
+        };
+        let credentials = engine.credentials(&params.user, &params.auth_source);
+        match sasl.step(&payload, &params.user, credentials) {
+            Err(e) => self.fatal(&e),
+            Ok(SaslStep::Continue(data)) => {
+                self.send(&Backend::AuthenticationSaslContinue(data));
+                Step::Continue
+            }
+            Ok(SaslStep::Done(data)) => {
+                let params = params.clone();
+                self.send(&Backend::AuthenticationSaslFinal(data));
+                self.send(&Backend::AuthenticationOk);
+                for status in
+                    params.parameter_status(&self.config.node_version, &self.config.time_zone)
+                {
+                    self.send(&status);
+                }
+                self.send(&self.config.cancel_key.backend_key_data());
+                self.send(&Backend::ReadyForQuery(TxStatus::Idle));
+                self.session = Some(SessionInfo {
+                    user: params.user,
+                    auth_source: params.auth_source,
+                    database: params.database,
+                    settings: params.settings,
+                });
+                self.phase = Phase::Ready;
+                Step::Continue
+            }
+        }
+    }
+
+    /// Sends rows of a running result, `max_rows` at most (0 is all); says whether the result ended. An error of a
+    /// row or a cancellation ends it with its error.
+    pub(crate) fn send_rows(
+        &mut self,
+        rows: &mut dyn Rows,
+        columns: &[crate::engine::Column],
+        formats: &[i16],
+        max_rows: u64,
+        sent: &mut u64,
+        ctx: Context,
+    ) -> Result<bool, SqlError> {
+        let mut this_time = 0u64;
+        loop {
+            if self.cancelled {
+                self.cancelled = false;
+                return Err(SqlError::error(
+                    sqlstate::QUERY_CANCELED,
+                    "canceling statement due to user request",
+                ));
+            }
+            if max_rows != 0 && this_time == max_rows {
+                return Ok(false);
+            }
+            let Some(row) = rows.next_row() else {
+                return Ok(true);
+            };
+            let row = row?;
+            let encoded: Vec<Option<Vec<u8>>> = row
+                .iter()
+                .zip(columns)
+                .enumerate()
+                .map(|(i, (value, column))| encode(value, &column.ty, format_of(formats, i), ctx))
+                .collect();
+            crate::messages::write_data_row(self.out(), encoded.iter().map(|v| v.as_deref()));
+            this_time += 1;
+            *sent += 1;
+        }
+    }
+
+    pub(crate) fn run(
+        &mut self,
+        sql: &str,
+        params: &[crate::types::Value],
+        engine: &mut dyn Engine,
+    ) -> Result<Outcome, SqlError> {
+        self.cancelled = false;
+        let session = self.session.as_ref().expect("a ready connection has its session");
+        engine.execute(session, sql, params)
+    }
+}
+
+/// The format of column `i` by the rule of `Bind`: none is all text, one is for all, else one each.
+pub(crate) fn format_of(formats: &[i16], i: usize) -> i16 {
+    match formats {
+        [] => crate::types::FORMAT_TEXT,
+        [one] => *one,
+        many => many.get(i).copied().unwrap_or(crate::types::FORMAT_TEXT),
+    }
+}
+
+fn encode(
+    value: &crate::types::Value,
+    ty: &ColumnType,
+    format: i16,
+    ctx: Context,
+) -> Option<Vec<u8>> {
+    if format == crate::types::FORMAT_BINARY {
+        crate::types::to_binary(value, ty, ctx)
+    } else {
+        crate::types::to_text(value, ty, ctx).map(String::into_bytes)
+    }
+}
+
+fn wire_error(e: WireError) -> SqlError {
+    match e {
+        WireError::Unsupported("client_encoding") => SqlError::fatal(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "the node speaks only the client encoding UTF8",
+        ),
+        WireError::Unsupported(_) | WireError::Malformed(_) | WireError::TooLarge { .. } => {
+            SqlError::fatal(sqlstate::PROTOCOL_VIOLATION, e.to_string())
+        }
+    }
+}

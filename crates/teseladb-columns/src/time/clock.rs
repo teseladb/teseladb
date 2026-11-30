@@ -28,6 +28,23 @@ pub trait Timelike {
     /// The seconds from midnight.
     fn num_seconds_from_midnight(&self) -> u32;
 
+    /// The same time with another hour, when there is that time.
+    fn with_hour(&self, hour: u32) -> Option<Self>
+    where
+        Self: Sized;
+    /// The same time with another minute, when there is that time.
+    fn with_minute(&self, minute: u32) -> Option<Self>
+    where
+        Self: Sized;
+    /// The same time with another second, when there is that time.
+    fn with_second(&self, second: u32) -> Option<Self>
+    where
+        Self: Sized;
+    /// The same time with other nanoseconds past the second, when there is that time.
+    fn with_nanosecond(&self, nanosecond: u32) -> Option<Self>
+    where
+        Self: Sized;
+
     /// Whether the hour is of the afternoon, and the hour as a clock of twelve shows it, from 1 to 12.
     fn hour12(&self) -> (bool, u32) {
         let hour = self.hour();
@@ -54,6 +71,8 @@ pub struct NaiveTime {
 impl NaiveTime {
     /// Midnight, the first time of a day.
     pub const MIN: Self = Self { secs: 0, frac: 0 };
+    /// The last nanosecond of a day that is not a leap second.
+    pub const MAX: Self = Self { secs: 86_399, frac: 999_999_999 };
 
     /// The time of an hour, a minute and a second, when the day has it.
     #[must_use]
@@ -179,6 +198,22 @@ impl Timelike for NaiveTime {
 
     fn nanosecond(&self) -> u32 {
         self.frac
+    }
+
+    fn with_hour(&self, hour: u32) -> Option<Self> {
+        Self::from_hms_nano_opt(hour, self.minute(), self.second(), self.nanosecond())
+    }
+
+    fn with_minute(&self, minute: u32) -> Option<Self> {
+        Self::from_hms_nano_opt(self.hour(), minute, self.second(), self.nanosecond())
+    }
+
+    fn with_second(&self, second: u32) -> Option<Self> {
+        Self::from_hms_nano_opt(self.hour(), self.minute(), second, self.nanosecond())
+    }
+
+    fn with_nanosecond(&self, nanosecond: u32) -> Option<Self> {
+        Self::from_hms_nano_opt(self.hour(), self.minute(), self.second(), nanosecond)
     }
 
     fn num_seconds_from_midnight(&self) -> u32 {
