@@ -15,8 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::collections::HashMap;
 use std::rc::Rc;
+use teseladb_columns::hash_table::HashMap;
 
 use crate::format::arrow::schema::extension::try_add_extension_type;
 use crate::format::arrow::schema::primitive::convert_primitive;
@@ -740,7 +740,7 @@ fn convert_field(
             let mut ret = Field::new(name, data_type, nullable);
             let basic_info = parquet_type.get_basic_info();
             if add_field_id && basic_info.has_id() {
-                let mut meta = HashMap::with_capacity(1);
+                let mut meta = <HashMap<_, _>>::with_capacity_and_hasher(1, Default::default());
                 meta.insert(PARQUET_FIELD_ID_META_KEY.to_string(), basic_info.id().to_string());
                 ret.set_metadata(meta);
             }
