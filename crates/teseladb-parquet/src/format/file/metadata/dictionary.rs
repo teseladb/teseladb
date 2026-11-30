@@ -111,6 +111,14 @@ pub(crate) fn decode_dictionary_page(
             "Dictionary page encoding must be PLAIN, got {encoding:?}"
         )));
     }
+    // The page header is outside the page's CRC: every PLAIN byte array takes at least its 4-byte
+    // length, so a count its bytes cannot hold is refused before anything is reserved for it.
+    if num_values > buf.len() / 4 {
+        return Err(ParquetError::General(format!(
+            "a dictionary page of {} bytes declares {num_values} values, more than it can hold",
+            buf.len()
+        )));
+    }
     let mut decoder = ByteArrayDecoderPlain::new(buf, num_values, Some(num_values), false);
     let mut offsets = OffsetBuffer::<i32>::with_capacity(num_values);
     decoder.read(&mut offsets, usize::MAX)?;
@@ -220,6 +228,18 @@ mod tests {
         header.write_thrift(&mut ThriftCompactOutputProtocol::new(&mut changed)).unwrap();
         changed.extend_from_slice(&buffer[header_len..]);
         (Bytes::from(changed), metadata)
+    }
+
+    /// 025 FR-062: a count of values its bytes cannot hold is refused before the offsets are
+    /// reserved (two billion values would be 8 GiB of offsets).
+    #[test]
+    fn decode_dictionary_page_refuses_a_count_its_bytes_cannot_hold_before_reserving() {
+        let data = write_dictionary_encoded_strings(&["alpha", "beta", "alpha"]);
+        let (buffer, metadata) = dictionary_page_with_header_change(&data, |header| {
+            header.dictionary_page_header.as_mut().unwrap().num_values = i32::MAX;
+        });
+        let err = decode_dictionary_page(buffer, &metadata, 0, 0).unwrap_err();
+        assert!(err.to_string().contains("more than it can hold"), "{err}");
     }
 
     #[test]
