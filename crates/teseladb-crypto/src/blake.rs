@@ -1,7 +1,16 @@
-//! The BLAKE2b-512, BLAKE2s-256 and BLAKE3 digests of `digest()` (RFC 7693; the BLAKE3 specification, unkeyed
-//! hashing with a 32-byte output), written for the node: the original took them from libraries.
+//! BLAKE2b-512 and BLAKE2s-256 (RFC 7693, unkeyed) and BLAKE3 (its specification, unkeyed hashing with a 32-byte
+//! output): the digests the SQL function `digest()` names besides MD5 and SHA-2.
 
-/// The BLAKE2b digest of 64 bytes of `data`.
+/// The `BLAKE2b` digest of 64 bytes of `data`.
+#[must_use]
+#[expect(
+    clippy::many_single_char_names,
+    reason = "the names of the state, the message and the hash in RFC 7693"
+)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the counter of 128 bits is taken apart into its two words"
+)]
 pub fn blake2b512(data: &[u8]) -> [u8; 64] {
     const IV: [u64; 8] = [
         0x6a09_e667_f3bc_c908,
@@ -67,7 +76,12 @@ pub fn blake2b512(data: &[u8]) -> [u8; 64] {
     out
 }
 
-/// The BLAKE2s digest of 32 bytes of `data`.
+/// The `BLAKE2s` digest of 32 bytes of `data`.
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the counter of 64 bits is taken apart into its two words"
+)]
 pub fn blake2s256(data: &[u8]) -> [u8; 32] {
     const IV: [u32; 8] = [
         0x6a09_e667,
@@ -165,6 +179,10 @@ const BLOCK_LEN: usize = 64;
 const PERMUTATION: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
 
 /// The BLAKE3 compression function: the 16 words of its state after the seven rounds.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the counter of 64 bits is taken apart into its two words"
+)]
 fn b3_compress(cv: &[u32; 8], block: &[u32; 16], counter: u64, len: u32, flags: u32) -> [u32; 16] {
     let mut v = [
         cv[0],
@@ -242,6 +260,7 @@ impl B3Output {
 }
 
 /// The output of a chunk of at most 1,024 bytes, with its counter.
+#[expect(clippy::cast_possible_truncation, reason = "a block is at most 64 bytes")]
 fn b3_chunk(chunk: &[u8], counter: u64) -> B3Output {
     let mut cv = B3_IV;
     let blocks: Vec<&[u8]> =
@@ -268,6 +287,7 @@ fn b3_chunk(chunk: &[u8], counter: u64) -> B3Output {
 }
 
 /// The output of a parent node from the chaining values of its two children.
+#[expect(clippy::cast_possible_truncation, reason = "a block is 64 bytes")]
 fn b3_parent(left: [u32; 8], right: [u32; 8]) -> B3Output {
     let mut block = [0u32; 16];
     block[..8].copy_from_slice(&left);
@@ -290,6 +310,7 @@ fn b3_subtree(data: &[u8], first: u64) -> B3Output {
 }
 
 /// The BLAKE3 digest of 32 bytes of `data`.
+#[must_use]
 pub fn blake3(data: &[u8]) -> [u8; 32] {
     let root = b3_subtree(data, 0);
     let words = b3_compress(&root.cv, &root.block, root.counter, root.len, root.flags | ROOT);

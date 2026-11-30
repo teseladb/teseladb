@@ -640,7 +640,6 @@ own	crates/teseladb-sqlfn/src/iter.rs
 own	crates/teseladb-sqlfn/src/lib.rs
 own	crates/teseladb-sqlfn/src/num.rs
 own	crates/teseladb-sqlfn/src/physical/mod.rs
-own	crates/teseladb-sqlfn/src/scalar/crypto/blake.rs
 own	crates/teseladb-sqlfn/src/scalar/encoding/codec.rs
 own	crates/teseladb-sqlfn/src/scalar/kernels/engine.rs
 own	crates/teseladb-sqlfn/src/scalar/kernels/mod.rs
