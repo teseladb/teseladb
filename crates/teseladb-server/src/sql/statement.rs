@@ -310,6 +310,7 @@ fn run_admitted(
         let mut runner =
             ReactorRunner { control, options, placement, seed, credit, node, streaming: false };
         let answer = run_job(job, &mut runner);
+        // A send fails only when the command that waits is gone: nobody reads the answer any more.
         let _ = tx.send(answer);
     }));
     rx.recv().unwrap_or_else(|_| {

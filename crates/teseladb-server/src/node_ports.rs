@@ -43,13 +43,34 @@ impl SqlListener {
     /// Stops it and waits for its connections.
     pub fn stop(self) {
         let port = self.0;
-        let _ = crate::shard_client::block_on(move || port.stop());
-        let _ = crate::shard_client::block_on(|| crate::engine_jobs::drain(STOP_DRAIN));
+        stopped(SQL, crate::shard_client::block_on(move || port.stop()));
     }
 }
 
 /// How long a stop of a port of the SQL waits for the statements still running.
 const STOP_DRAIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Ends the stop of port `name`, whose closing gave `closed`: waits up to [`STOP_DRAIN`] for the statements still
+/// running. The node stops either way; a port that did not close cleanly, or statements still running past the wait,
+/// are logged instead of passing unseen.
+fn stopped(name: &str, closed: io::Result<()>) {
+    if let Err(e) = closed {
+        let what = format!("The {name} did not stop cleanly");
+        crate::log::defer_failure(crate::log::Level::Warn, &what, &e);
+    }
+    match crate::shard_client::block_on(|| crate::engine_jobs::drain(STOP_DRAIN)) {
+        Ok(true) => {}
+        Ok(false) => {
+            let what = format!("Statements of the {name} still ran when it stopped");
+            let waited = format!("{} s", STOP_DRAIN.as_secs());
+            crate::log::defer_failure(crate::log::Level::Warn, &what, &waited);
+        }
+        Err(e) => {
+            let what = format!("The {name} could not wait for its statements");
+            crate::log::defer_failure(crate::log::Level::Warn, &what, &e);
+        }
+    }
+}
 
 /// Starts the port of the BI tools of `cfg` with `service` (025 FR-070).
 ///
@@ -79,8 +100,7 @@ impl FlightListener {
     /// Stops it and waits for its calls.
     pub fn stop(self) {
         let port = self.0;
-        let _ = crate::shard_client::block_on(move || port.stop());
-        let _ = crate::shard_client::block_on(|| crate::engine_jobs::drain(STOP_DRAIN));
+        stopped(crate::sql::flight::PORT_NAME, crate::shard_client::block_on(move || port.stop()));
     }
 }
 

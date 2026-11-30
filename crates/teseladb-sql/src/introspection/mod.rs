@@ -122,6 +122,8 @@ fn kind_of(options: &[u8]) -> RelationKind {
     };
     let pipeline = options.get("pipeline").cloned().unwrap_or(Value::Array(Vec::new()));
     let doc = Document::new().with("viewOn", on.as_str()).with("pipeline", pipeline);
+    // A view's options were stored as a document, so they write again: the empty definition is for a document over
+    // the size of one, which the catalogue could not hold in the first place.
     let definition = doc
         .to_bytes()
         .ok()

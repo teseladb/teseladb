@@ -163,8 +163,14 @@ impl ArrowStream {
                     }
                     Ok(documents) if documents.is_empty() => {}
                     Ok(documents) => return Some(arrow_bytes(&documents)),
-                    // Cut without the marker: the client sees a stream that ended short.
-                    Err(_) => {
+                    // Cut without the marker: the client sees a stream that ended short, and the node's log why.
+                    Err(failure) => {
+                        let why = format!("{} ({})", failure.message, failure.code);
+                        crate::log::defer_failure(
+                            crate::log::Level::Warn,
+                            "An Arrow stream of the HTTP port was cut",
+                            &why,
+                        );
                         done = true;
                         return None;
                     }

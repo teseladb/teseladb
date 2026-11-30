@@ -89,6 +89,16 @@ pub fn defer_at(level: Level, line: Pending) {
     PENDING.lock().unwrap_or_else(PoisonError::into_inner).push((level, line));
 }
 
+/// Keeps a line of severity `level` saying that `what` failed with `error`, for [`drain`]: the failure of a step
+/// whose caller has nowhere to send it (a background task, an answer nobody waits for, a clean-up after another
+/// error) is written to the node's log, never dropped. `error` stays in the log: it never reaches a client.
+pub fn defer_failure(level: Level, what: &str, error: &dyn Display) {
+    let mut attr = String::from("{\"error\":");
+    json_string(&mut attr, &error.to_string());
+    attr.push('}');
+    defer_at(level, Pending { id: 0, msg: what.to_owned(), attr });
+}
+
 /// Writes the deferred lines with `log`, as `id` and `attr` fields.
 pub fn drain(log: &Logger) {
     let lines = std::mem::take(&mut *PENDING.lock().unwrap_or_else(PoisonError::into_inner));

@@ -655,6 +655,7 @@ struct Mailbox {
 impl Mailbox {
     fn wake(&mut self) {
         if let Some(waiter) = self.waiter.take() {
+            // A send fails only when the waiter is gone (its statement ended): nobody is left to wake.
             let _ = waiter.send(());
         }
     }

@@ -106,14 +106,24 @@ impl NodeFlight {
     /// described.
     fn table_columns(&mut self, db: &str, name: &str) -> SchemaRef {
         let text = format!("SELECT * FROM {}.{}", quoted(db), quoted(name));
-        match self.start(&describe_text(&text), Vec::new()) {
+        // A listing goes on past a table it cannot describe (one whose documents give no columns, one the user may
+        // list but not read): that table is listed with no columns, and the log at debug says why.
+        let described = match self.start(&describe_text(&text), Vec::new()) {
             Ok(mut started) => {
                 let schema = ports::arrow_schema_of(&started.cursor);
                 started.cursor.close(&mut *self.exec.borrow_mut());
-                schema.unwrap_or_else(|_| Rc::new(Schema::empty()))
+                schema.map_err(|e| e.to_string())
             }
-            Err(_) => Rc::new(Schema::empty()),
-        }
+            Err(failure) => Err(format!("{} ({})", failure.message, failure.code)),
+        };
+        described.unwrap_or_else(|why| {
+            crate::log::defer_failure(
+                crate::log::Level::Debug,
+                "A table of a Flight SQL listing could not be described",
+                &why,
+            );
+            Rc::new(Schema::empty())
+        })
     }
 
     /// The names of the first batch of a listing command's reply.
