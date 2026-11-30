@@ -170,7 +170,8 @@ fn mark_text(h: Hlc) -> String {
     format!("{t}.{i}")
 }
 
-fn parse_mark(text: &str) -> Result<Hlc, String> {
+/// The mark of `--at` (`seconds.increment` of a timestamp; `now` is the caller's).
+pub(crate) fn parse_mark(text: &str) -> Result<Hlc, String> {
     let bad = || format!("not a mark: {text} (seconds.increment of a timestamp, or now)");
     let (t, i) = text.split_once(['.', ',']).ok_or_else(bad)?;
     Ok(from_timestamp((t.parse().map_err(|_| bad())?, i.parse().map_err(|_| bad())?)))
@@ -226,7 +227,7 @@ fn prepare_columns(req: &HttpRequest) -> Result<u8, AdminError> {
 /// `GET /admin/backup/<range>/<file>?at=&offset=`, `POST /admin/restore/prepare`,
 /// `POST /admin/restore/<range>/<node>/<file>?offset=` with `{data}`,
 /// `POST /admin/restore/<range>/<node>/ingest` with `{files, at}` and
-/// `POST /admin/restore/finish` with `{catalog}`. `None`: no such route.
+/// `POST /admin/restore/finish` with `{catalog, securityParameters}`. `None`: no such route.
 pub fn parse(req: &HttpRequest) -> Option<Result<Op, AdminError>> {
     let post = req.method == Method::Post;
     let range = |s: &str| {
@@ -943,6 +944,49 @@ impl Cli<'_> {
     }
 }
 
+/// What `backup` says when it ends: the line of the text form and the document of
+/// `--format json`, `{at, out}`.
+fn backed_up(at: Option<&Value>, dir: &Path) -> (String, Document) {
+    let text = format!(
+        "backup at {} in {}",
+        at.map_or_else(String::new, teseladb_wire::commands::display),
+        dir.display()
+    );
+    let doc = Document::new()
+        .with("at", at.cloned().unwrap_or(Value::Null))
+        .with("out", dir.display().to_string());
+    (text, doc)
+}
+
+/// What `restore` says when it ends, keeping the cluster's own `kept` parameters: the lines of
+/// the text form and the document of `--format json`, `{from, keptParameters}`.
+fn restored(dir: &Path, kept: &[String]) -> (String, Document) {
+    let mut text = format!("restored from {}", dir.display());
+    if !kept.is_empty() {
+        let _ = write!(
+            text,
+            "\nkept this cluster's {} (--security-parameters restore sets the backup's)",
+            kept.join(", ")
+        );
+    }
+    let names = kept.iter().map(|n| Value::String(n.clone())).collect();
+    let doc = Document::new()
+        .with("from", dir.display().to_string())
+        .with(KEPT_PARAMETERS, Value::Array(names));
+    (text, doc)
+}
+
+/// The text form, or with `json` the document as relaxed Extended JSON, as `--format json`
+/// prints every other answer (contract `admin-cli.md`).
+fn shown(json: bool, text: String, doc: &Document) -> Result<String, String> {
+    if !json {
+        return Ok(text);
+    }
+    let bytes = teseladb_rest::media::encode(doc, teseladb_rest::media::Format::Relaxed)
+        .map_err(debug_text)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 /// Runs `backup` (`Ok(out)`) or `restore` (`Err(from)`) of `teseladb admin` against the node's
 /// port, with the mark of `--at`; the exit code: 0 correct, 1 error.
 pub fn run(
@@ -976,26 +1020,10 @@ pub fn run(
         Ok(dir) => std::fs::create_dir_all(dir)
             .map_err(|e| format!("{}: {e}", dir.display()))
             .and_then(|()| cli.backup(at, dir))
-            .map(|m| {
-                format!(
-                    "backup at {} in {}",
-                    m.get("at").map_or_else(String::new, teseladb_wire::commands::display),
-                    dir.display()
-                )
-            }),
-        Err(dir) => cli.restore_with(dir, security_parameters).map(|kept| {
-            let mut text = format!("restored from {}", dir.display());
-            if !kept.is_empty() {
-                let _ = write!(
-                    text,
-                    "\nkept this cluster's {} (--security-parameters restore sets the backup's)",
-                    kept.join(", ")
-                );
-            }
-            text
-        }),
+            .map(|m| backed_up(m.get("at"), dir)),
+        Err(dir) => cli.restore_with(dir, security_parameters).map(|kept| restored(dir, &kept)),
     };
-    match done {
+    match done.and_then(|(text, doc)| shown(o.json, text, &doc)) {
         Ok(text) => {
             let _ = writeln!(out, "{text}");
             0
@@ -1472,6 +1500,39 @@ mod tests {
         let blocked = dir.0.join("blocked");
         std::fs::create_dir_all(blocked.join("ranges/5/000000.sst")).unwrap();
         assert!(cli(&call).backup(None, &blocked).unwrap_err().contains("000000.sst"));
+    }
+
+    #[test]
+    fn backup_and_restore_answer_in_json_with_format_json() {
+        let at = Value::Timestamp { time: 12, increment: 3 };
+        let (text, doc) = backed_up(Some(&at), Path::new("/b"));
+        let line = shown(false, text, &doc).unwrap();
+        assert!(line.starts_with("backup at ") && line.ends_with(" in /b"), "{line}");
+        let json = shown(true, String::new(), &doc).unwrap();
+        let back =
+            teseladb_rest::media::decode(json.as_bytes(), teseladb_rest::media::Format::Relaxed)
+                .unwrap();
+        assert_eq!(back.get("at"), Some(&at));
+        assert_eq!(back.get("out"), Some(&Value::from("/b")));
+        let kept = vec!["auditConfig".to_owned()];
+        let (text, doc) = restored(Path::new("/b"), &kept);
+        assert!(
+            text.ends_with(
+                "kept this cluster's auditConfig (--security-parameters restore sets the backup's)"
+            ),
+            "{text}"
+        );
+        let json = shown(true, text, &doc).unwrap();
+        let back =
+            teseladb_rest::media::decode(json.as_bytes(), teseladb_rest::media::Format::Relaxed)
+                .unwrap();
+        assert_eq!(back.get("from"), Some(&Value::from("/b")));
+        assert_eq!(
+            back.get(KEPT_PARAMETERS),
+            Some(&Value::Array(vec![Value::from("auditConfig")]))
+        );
+        let (text, _) = restored(Path::new("/b"), &[]);
+        assert_eq!(text, "restored from /b");
     }
 
     #[test]

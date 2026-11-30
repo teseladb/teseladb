@@ -79,6 +79,8 @@ fn every_start_option_in_both_forms() {
     let gone = bad("start --insecure --io-uring-sqpoll");
     assert!(gone.contains("unknown option --io-uring-sqpoll"), "{gone}");
     assert!(!USAGE.contains("--io-executor") && !USAGE.contains("--io-uring-sqpoll"));
+    // The options of the dedicated nodes are in the usage (025 FR-080).
+    assert!(USAGE.contains("[--tags <key=value>,...] [--non-voting]"), "{}", *USAGE);
     assert!(bad("start --insecure --cpu-list 3-1").starts_with("--cpu-list: "));
     let few = bad("start --insecure --cores 4 --cpu-list 0-1");
     assert!(few.contains("--cpu-list names 2 CPUs for 4 cores"), "{few}");
