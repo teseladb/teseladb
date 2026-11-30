@@ -26,7 +26,10 @@ use crate::security::{Principal, Security, SecurityError};
 use crate::tenants::Tenants;
 
 /// Version of the snapshot format (20: when each range was last split or moved, 018 FR-017).
-pub const SNAPSHOT_VERSION: u8 = 26;
+pub const SNAPSHOT_VERSION: u8 = 27;
+/// The snapshot before the tombstones' times of 025 (30-11-2026, FR-068), still read and written
+/// while some node runs it: a dropped manifest's `dropped_at_ms` is not known (0).
+pub const SNAPSHOT_VERSION_WITHOUT_DROPPED_AT: u8 = 26;
 /// The snapshot before the cluster's archive keys of 025 (30-11-2026, FR-066), still read and
 /// written while some node runs it: the cluster has no archive key.
 pub const SNAPSHOT_VERSION_WITHOUT_ARCHIVE_KEYS: u8 = 25;
@@ -441,7 +444,7 @@ impl Group0Sm {
         if !self.nodes.get(&node).is_some_and(|n| n.state != NodeState::Removed) {
             return Err(Group0Error::NoSuchNode);
         }
-        if !crate::node_versions::all_run(self, SNAPSHOT_VERSION) {
+        if !crate::node_versions::all_run(self, SNAPSHOT_VERSION_WITHOUT_DROPPED_AT) {
             return Err(Group0Error::NotEveryNodeRunsIt);
         }
         match self.archive_keys.apply(key_id, node, wrapped, shared) {
@@ -880,7 +883,13 @@ impl Group0Sm {
         if !self.catalog.collections.is_empty() || !self.indexes.indexes.is_empty() {
             return Err(Group0Error::NotEmpty);
         }
+        let keys = security.map(|s| s.archive_keys.clone()).unwrap_or_default();
+        if !keys.is_empty() && !self.archive_keys.is_empty() {
+            // The cluster made keys of its own: their ids would name other keys.
+            return Err(Group0Error::NotEmpty);
+        }
         let needs = match (catalog.has_archive(), security.is_some()) {
+            _ if !keys.is_empty() => Some(SNAPSHOT_VERSION),
             _ if !catalog.sql_schemas.is_empty() => Some(SNAPSHOT_VERSION_WITHOUT_NODE_VOTING),
             (true, _) => Some(SNAPSHOT_VERSION_WITHOUT_SQL_SCHEMAS),
             (false, true) => Some(SNAPSHOT_VERSION_WITHOUT_ARCHIVE),
@@ -892,6 +901,11 @@ impl Group0Sm {
         let mut catalog = catalog.clone();
         catalog.mark_archive_foreign();
         self.catalog = Arc::new(catalog);
+        // The original's keys in their shared form: every node of a cluster with the same PKI
+        // takes them and opens the original's encrypted objects (decision of 30-11-2026).
+        if !keys.is_empty() {
+            self.archive_keys = keys;
+        }
         self.indexes = indexes.clone();
         if let Some(s) = security {
             let mut tenants = s.tenants.clone();
@@ -1012,6 +1026,9 @@ impl Group0Sm {
         if version > SNAPSHOT_VERSION_WITHOUT_ARCHIVE_KEYS {
             self.archive_keys.encode(&mut e);
         }
+        if version > SNAPSHOT_VERSION_WITHOUT_DROPPED_AT {
+            self.catalog.encode_dropped_at(&mut e);
+        }
         e.finish()
     }
 
@@ -1117,6 +1134,9 @@ impl Group0Sm {
         }
         if version > SNAPSHOT_VERSION_WITHOUT_ARCHIVE_KEYS {
             sm.archive_keys = crate::archive_keys::ArchiveKeys::decode(&mut d)?;
+        }
+        if version > SNAPSHOT_VERSION_WITHOUT_DROPPED_AT {
+            Arc::make_mut(&mut sm.catalog).decode_dropped_at(&mut d)?;
         }
         d.finish()?;
         Ok(sm)

@@ -87,6 +87,41 @@ fn each_node_records_its_wrapping_and_a_rotation_keeps_the_old_keys_through_a_sn
     assert_eq!(copy.archive_keys, sm.archive_keys);
 }
 
+/// Decision of 30-11-2026: a backup carries the archive keys in their shared form only, and a
+/// restore puts them in the new cluster's Group 0, where its nodes take them through the PKI.
+#[test]
+fn a_backup_carries_the_shared_keys_and_a_restore_installs_them() {
+    use teseladb_meta::command::{RestoredSecurity, decode_restore, encode_restore};
+    let mut sm = cluster(SNAPSHOT_VERSION);
+    assert_eq!(sm.apply_command(20, &key(1, 1, 1, Some(9))), Group0Result::Ok);
+    assert_eq!(sm.apply_command(21, &key(1, 2, 2, None)), Group0Result::Ok);
+    let security = RestoredSecurity {
+        tenants: (*sm.tenants).clone(),
+        security: sm.security.clone(),
+        archive_keys: sm.archive_keys.shared_only(),
+    };
+    let mut e = teseladb_types::Encoder::new();
+    encode_restore(&mut e, &sm.catalog, &sm.indexes, Some(&security));
+    let bytes = e.finish();
+    let (catalog, indexes, restored) =
+        decode_restore(&mut teseladb_types::Decoder::new(&bytes)).expect("decode");
+    let restored = restored.expect("security");
+    assert_eq!(restored.archive_keys.current, 1);
+    assert_eq!(restored.archive_keys.keys[&1].shared, vec![9; 64]);
+    assert!(restored.archive_keys.keys[&1].nodes.is_empty(), "no node's own wrapping");
+
+    let mut fresh = cluster(SNAPSHOT_VERSION);
+    let restore = Group0Command::RestoreCatalog {
+        catalog: Box::new(catalog),
+        indexes: Box::new(indexes),
+        security: Some(Box::new(restored)),
+    };
+    assert_eq!(fresh.apply_command(30, &restore), Group0Result::Ok);
+    assert_eq!(fresh.archive_keys, sm.archive_keys.shared_only());
+    // A new key of the restored cluster goes on after the original's.
+    assert_eq!(fresh.apply_command(31, &key(2, 1, 5, Some(6))), Group0Result::Ok);
+}
+
 #[test]
 fn the_entry_waits_until_every_node_reads_format_26() {
     let mut sm = cluster(SNAPSHOT_VERSION_WITHOUT_ARCHIVE_KEYS);

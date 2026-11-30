@@ -615,13 +615,53 @@ impl Catalog {
         Ok(())
     }
 
+    /// Writes when each dropped or purged manifest got its objects (Group 0's snapshot from its
+    /// format 27): `ArchiveState::dropped_at_ms` by collection.
+    pub fn encode_dropped_at(&self, e: &mut Encoder) {
+        e.var(self.archive_dropped.len() as u64);
+        for (id, s) in &self.archive_dropped {
+            e.u32(*id).u64(s.dropped_at_ms);
+        }
+    }
+
+    /// Reads what [`Catalog::encode_dropped_at`] wrote; a manifest it does not name keeps 0.
+    pub fn decode_dropped_at(&mut self, d: &mut Decoder<'_>) -> Result<(), DecodeError> {
+        for _ in 0..d.var()? {
+            let (id, at) = (d.u32()?, d.u64()?);
+            if let Some(s) = self.archive_dropped.get_mut(&id) {
+                s.dropped_at_ms = at;
+            }
+        }
+        Ok(())
+    }
+
     /// Applies `cmd` at Group 0 index `index`: the collection created or found, if any.
     pub fn apply(&mut self, index: u64, cmd: &CatalogCommand) -> CatalogResult {
         self.apply_at(index, None, cmd)
     }
 
-    /// [`Catalog::apply`] of the entry with HLC mark `mark`, which a database it adds keeps.
+    /// [`Catalog::apply`] of the entry with HLC mark `mark`, which a database it adds keeps. A
+    /// dropped or purged manifest that gets objects from the entry (a drop, a purge) takes the
+    /// mark's physical time as its `dropped_at_ms`, the same on every replica.
     pub fn apply_at(
+        &mut self,
+        index: u64,
+        mark: Option<Hlc>,
+        cmd: &CatalogCommand,
+    ) -> CatalogResult {
+        let before: BTreeMap<u32, usize> =
+            self.archive_dropped.iter().map(|(id, s)| (*id, s.entries.len())).collect();
+        let r = self.apply_entry(index, mark, cmd);
+        let at = mark.map_or(0, |m| m.physical);
+        for (id, s) in &mut self.archive_dropped {
+            if before.get(id).is_none_or(|n| s.entries.len() > *n) {
+                s.dropped_at_ms = at;
+            }
+        }
+        r
+    }
+
+    fn apply_entry(
         &mut self,
         index: u64,
         mark: Option<Hlc>,

@@ -340,6 +340,20 @@ mod tests {
         assert_eq!(open(&rings, "c/1/a.parquet", &object), b"rows");
         assert_eq!(open(&rings, "c/1/b.parquet", &newer), b"more");
         assert!(new_key(&keys, &plain_node, &[44; 32]).is_err());
+
+        // Decision (3): a restored cluster with the same PKI gets only the shared forms from the
+        // backup; its nodes, whatever their master keys, open the original's objects.
+        let restored = keys.shared_only();
+        let other = crate::at_rest::ring(&[6; 32], mode);
+        let h = Holder { node: NodeId(1), own: Some(&other), shared: Some(&pki) };
+        let (rings, record) = take(&restored, &h);
+        assert_eq!(record.len(), 2, "its wrapping of both keys");
+        assert_eq!(open(&rings, "c/1/a.parquet", &object), b"rows");
+        assert_eq!(open(&rings, "c/1/b.parquet", &newer), b"more");
+        // With another PKI, nothing opens.
+        let elsewhere = shared_ring(&[1; 32], mode);
+        let h = Holder { node: NodeId(1), own: Some(&other), shared: Some(&elsewhere) };
+        assert!(take(&restored, &h).0.by_id.is_empty());
     }
 
     fn seal(ring: &Encryption, id: u16, name: &str, plain: &[u8]) -> Vec<u8> {

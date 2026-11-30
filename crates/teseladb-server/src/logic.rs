@@ -1376,6 +1376,8 @@ impl NodeLogic {
                         let security = teseladb_meta::command::RestoredSecurity {
                             tenants: (*sm.tenants).clone(),
                             security: sm.security.clone(),
+                            // The archive keys in their shared form (025 FR-066, FR-068).
+                            archive_keys: sm.archive_keys.shared_only(),
                         };
                         let (catalog, indexes) = (&sm.catalog, &sm.indexes);
                         teseladb_meta::command::encode_restore(

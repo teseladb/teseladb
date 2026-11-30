@@ -72,6 +72,12 @@ pub struct ArchiveState {
     pub next_entry: u64,
     /// The collection's tenant, whose storage the objects count in.
     pub tenant: u32,
+    /// Of a dropped or purged manifest (a tombstone): the physical part, in ms since the epoch,
+    /// of the mark of the entry that last sent objects to it; the objects wait for the cluster's
+    /// backup retention from then (decision of 30-11-2026). 0: not known (a manifest dropped
+    /// before Group 0's format 27, which the archive job counts from when it first sees it).
+    /// Kept apart from the state's own encoding ([`crate::catalog::Catalog::encode_dropped_at`]).
+    pub dropped_at_ms: u64,
 }
 
 impl ArchiveState {
@@ -123,6 +129,7 @@ impl ArchiveState {
             next_entry: d.u64()?,
             tenant: d.u32()?,
             entries: BTreeMap::new(),
+            dropped_at_ms: 0,
         };
         for _ in 0..d.var()? {
             let m = get_entry(d)?;
