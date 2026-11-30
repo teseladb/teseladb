@@ -83,6 +83,56 @@ fn the_transaction_statements_are_taken_without_effect_and_announce_the_block() 
     assert!(h.engine.executed.iter().all(|(s, _)| !s.contains("BEGIN") && !s.contains("COMMIT")));
 }
 
+fn warning_code(message: &Backend) -> Option<&str> {
+    match message {
+        Backend::NoticeResponse(f) => f.iter().find(|(k, _)| *k == b'C').map(|(_, v)| v.as_str()),
+        _ => None,
+    }
+}
+
+#[test]
+fn savepoints_are_taken_without_effect_inside_a_block_and_rollback_to_keeps_it() {
+    let mut h = ready();
+    let answer = h.send(&[Frontend::Query(
+        "BEGIN; SAVEPOINT s1; ROLLBACK TO SAVEPOINT s1; RELEASE SAVEPOINT s1; rollback work to s1"
+            .into(),
+    )]);
+    assert_eq!(
+        answer,
+        [
+            Backend::CommandComplete("BEGIN".into()),
+            Backend::CommandComplete("SAVEPOINT".into()),
+            Backend::CommandComplete("ROLLBACK".into()),
+            Backend::CommandComplete("RELEASE".into()),
+            Backend::CommandComplete("ROLLBACK".into()),
+            // `ROLLBACK TO` undoes to the savepoint, not the block.
+            Backend::ReadyForQuery(TxStatus::InTransaction),
+        ]
+    );
+    let answer = h.send(&[Frontend::Query("COMMIT".into())]);
+    assert_eq!(answer.last(), Some(&Backend::ReadyForQuery(TxStatus::Idle)));
+    // Outside a block the protocol refuses them.
+    for statement in ["SAVEPOINT s1", "RELEASE s1", "ROLLBACK TO s1"] {
+        let answer = h.send(&[Frontend::Query(statement.into())]);
+        assert_eq!(sqlstate_of(&answer[0]), Some("25P01"), "{statement}");
+    }
+    assert_eq!(classify("ROLLBACK TRANSACTION TO SAVEPOINT a"), Kind::Savepoint("ROLLBACK"));
+    assert_eq!(classify("ROLLBACK"), Kind::End("ROLLBACK"));
+}
+
+#[test]
+fn a_block_opened_twice_or_ended_outside_one_warns_and_goes_on() {
+    let mut h = ready();
+    let answer = h.send(&[Frontend::Query("COMMIT".into())]);
+    assert_eq!(warning_code(&answer[0]), Some("25P01"), "{answer:?}");
+    assert_eq!(answer[1], Backend::CommandComplete("COMMIT".into()));
+    let answer = h.send(&[Frontend::Query("BEGIN; BEGIN".into())]);
+    assert_eq!(answer[0], Backend::CommandComplete("BEGIN".into()));
+    assert_eq!(warning_code(&answer[1]), Some("25001"), "{answer:?}");
+    assert_eq!(answer[2], Backend::CommandComplete("BEGIN".into()));
+    assert_eq!(answer[3], Backend::ReadyForQuery(TxStatus::InTransaction));
+}
+
 #[test]
 fn copies_and_writes_are_refused_with_feature_not_supported() {
     let mut h = ready();
