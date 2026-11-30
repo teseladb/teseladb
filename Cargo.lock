@@ -308,6 +308,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "teseladb-parquet"
+version = "0.1.0"
+dependencies = [
+ "teseladb-columns",
+ "teseladb-compress",
+ "teseladb-deflate",
+ "teseladb-hash",
+ "teseladb-lz4",
+ "teseladb-sqltest",
+]
+
+[[package]]
 name = "teseladb-plan"
 version = "0.1.0"
 dependencies = [
