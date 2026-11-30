@@ -2472,6 +2472,10 @@ impl Backend for TxnBackend<'_> {
         self.inner.fcv_limit()
     }
 
+    fn wait_column_pieces_rewritten(&mut self) -> Result<(), CommandError> {
+        self.inner.wait_column_pieces_rewritten()
+    }
+
     /// A collection a transaction creates takes the layout of the cluster, as one created outside
     /// it (D-153).
     fn ordered_ids(&mut self) -> Result<bool, CommandError> {

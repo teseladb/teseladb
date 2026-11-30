@@ -55,6 +55,9 @@ const SLOT: usize = 4;
 #[derive(Debug)]
 pub struct SharedLoads {
     cores: Vec<[AtomicU64; SLOT]>,
+    /// Each core's data files with column pieces, plus one while it still writes them (025
+    /// FR-056): core 0 records in Group 0 whether the node holds any.
+    pieces: Vec<AtomicU64>,
     data_dir: Option<PathBuf>,
     space: Arc<Space>,
 }
@@ -80,8 +83,21 @@ impl Drop for Measuring {
 impl SharedLoads {
     /// Slots for `cores` cores.
     pub fn new(cores: usize, data_dir: Option<PathBuf>) -> SharedLoads {
+        let pieces = (0..cores).map(|_| AtomicU64::new(0)).collect();
         let cores = (0..cores).map(|_| std::array::from_fn(|_| AtomicU64::new(0))).collect();
-        SharedLoads { cores, data_dir, space: Arc::default() }
+        SharedLoads { cores, pieces, data_dir, space: Arc::default() }
+    }
+
+    /// Core `core` holds `left` data files with column pieces, plus one while it writes them.
+    pub fn publish_pieces(&self, core: usize, left: u64) {
+        if let Some(slot) = self.pieces.get(core) {
+            slot.store(left, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether some core of the node holds or writes column pieces (025 FR-056).
+    pub fn holds_pieces(&self) -> bool {
+        self.pieces.iter().any(|p| p.load(Ordering::Relaxed) > 0)
     }
 
     /// The space of the data directory's disk: `(used, total)`. Its `statvfs` blocks, so on a

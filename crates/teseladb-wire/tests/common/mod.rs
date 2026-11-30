@@ -248,6 +248,11 @@ pub struct Mem {
     pub no_route: bool,
     /// The highest feature compatibility version some node runs (007 FR-027).
     pub fcv_limit: Option<String>,
+    /// The nodes that still hold or write column pieces (025 FR-056); each wait for them takes one
+    /// away, as the compactions would, and fails while some are left.
+    pub piece_holders: usize,
+    /// How many times `setFeatureCompatibilityVersion` waited for the column pieces.
+    pub piece_waits: usize,
     /// Every node keeps the documents of a new collection in `_id` order (D-153).
     pub ordered_ids: bool,
     /// How many partitions a new collection is spread over (D-186); 0 or 1: none.
@@ -1999,6 +2004,18 @@ impl Backend for Mem {
 
     fn fcv_limit(&mut self) -> Result<Option<String>, CommandError> {
         Ok(self.fcv_limit.clone())
+    }
+
+    fn wait_column_pieces_rewritten(&mut self) -> Result<(), CommandError> {
+        self.piece_waits += 1;
+        if self.piece_holders == 0 {
+            return Ok(());
+        }
+        self.piece_holders -= 1;
+        Err(CommandError::new(
+            teseladb_wire::error::CONFLICTING_OPERATION_IN_PROGRESS,
+            "column pieces left",
+        ))
     }
 
     fn ordered_ids(&mut self) -> Result<bool, CommandError> {

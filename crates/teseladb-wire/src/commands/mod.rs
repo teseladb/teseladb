@@ -931,6 +931,13 @@ pub trait Backend {
     fn fcv_limit(&mut self) -> Result<Option<String>, CommandError> {
         Ok(None)
     }
+    /// Waits, once the cluster's feature compatibility version is below the latest, until no
+    /// node holds or writes data files with column pieces, which the version before does not
+    /// read (025 FR-056): the nodes stop writing them and their compactions write those files
+    /// again without them. A backend without such files has nothing to wait for.
+    fn wait_column_pieces_rewritten(&mut self) -> Result<(), CommandError> {
+        Ok(())
+    }
     /// Whether a new collection keeps its documents in `_id` order (D-153): every node of the
     /// cluster reads that layout. A backend that does not say keeps the hash bucket.
     fn ordered_ids(&mut self) -> Result<bool, CommandError> {

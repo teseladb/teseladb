@@ -49,7 +49,50 @@ pub struct ArchiveFlags {
 /// [`ours`], saying whether the node has `--archive-url` (025 FR-060): a rule of the cold tier
 /// waits until every node says so.
 pub fn ours_with(archive: ArchiveFlags) -> Vec<u8> {
-    let d = Document::new()
+    ours_holding(archive, false)
+}
+
+/// The field of a node's record set while some core of the node holds data files with column
+/// pieces or still writes them (025 FR-056): the version before the pieces does not read such a
+/// file, so leaving the latest feature compatibility version waits until no node sets it.
+const PIECE_FILES: &str = "pieceFiles";
+
+/// [`ours_with`], saying whether the node holds or writes column pieces (`piece_files`): the
+/// field goes only when it does, so a node without them records what it recorded before.
+pub fn ours_holding(archive: ArchiveFlags, piece_files: bool) -> Vec<u8> {
+    let d = versions_doc(archive);
+    let d = if piece_files { d.with(PIECE_FILES, true) } else { d };
+    d.to_bytes().unwrap_or_default()
+}
+
+/// The nodes that are not removed and recorded that they hold or write column pieces.
+pub fn piece_holders(sm: &Group0Sm) -> usize {
+    sm.nodes
+        .values()
+        .filter(|n| n.state != NodeState::Removed)
+        .filter_map(|n| sm.settings.get(&key(n.id)))
+        .filter(|v| {
+            RawDoc::from_bytes(v)
+                .ok()
+                .and_then(|d| d.get(PIECE_FILES))
+                .is_some_and(|f| matches!(f, teseladb_bson::RawValue::Boolean(true)))
+        })
+        .count()
+}
+
+/// Whether the cluster's feature compatibility version is below this binary's latest (025
+/// FR-056): set by `setFeatureCompatibilityVersion` on its way to the version before.
+fn fcv_lowered(sm: &Group0Sm) -> bool {
+    let key =
+        [crate::backend::PARAMETER_PREFIX, teseladb_wire::commands::fcv::FCV.as_bytes()].concat();
+    let Some(value) = sm.settings.get(&key) else { return false };
+    let mut all = std::collections::BTreeMap::new();
+    all.insert(teseladb_wire::commands::fcv::FCV.to_owned(), value.clone());
+    teseladb_wire::commands::fcv::version_of(&all) != VERSIONS[0]
+}
+
+fn versions_doc(archive: ArchiveFlags) -> Document {
+    Document::new()
         .with(PROTOCOL, i64::from(teseladb_io::peer::PROTOCOL_VERSION))
         .with(PROTOCOL_MIN, i64::from(teseladb_io::peer::PROTOCOL_MIN))
         .with(FORMAT, i64::from(teseladb_meta::group0::SNAPSHOT_VERSION))
@@ -59,8 +102,7 @@ pub fn ours_with(archive: ArchiveFlags) -> Vec<u8> {
         .with(COLUMNS, i64::from(Pieces::READ.bits()))
         .with(teseladb_meta::node_versions::ARCHIVE, archive.url)
         .with(teseladb_meta::node_versions::ENCRYPTS, archive.encrypts)
-        .with(teseladb_meta::node_versions::PKI, archive.pki);
-    d.to_bytes().unwrap_or_default()
+        .with(teseladb_meta::node_versions::PKI, archive.pki)
 }
 
 /// The latest feature compatibility version a node's setting `value` says it runs.
@@ -139,6 +181,11 @@ pub fn sized_counts(sm: &Group0Sm) -> bool {
 /// node that recorded its versions without the pieces reads none, and a piece a node records that
 /// this binary does not know is left out.
 pub fn column_pieces(sm: &Group0Sm) -> Pieces {
+    // On the way to the version before (025 FR-056): no node writes a piece any more, and each
+    // core's compactions write again, without them, the files that hold some.
+    if fcv_lowered(sm) {
+        return Pieces::NONE;
+    }
     sm.nodes
         .values()
         .filter(|n| n.state != NodeState::Removed)
@@ -296,6 +343,30 @@ mod tests {
         sm.settings.insert(key(NodeId(2)), ours_with(flags(true, true)));
         assert!(!teseladb_meta::node_versions::archive_keys_unshared(&sm));
         assert!(teseladb_meta::node_versions::all_archive(&sm));
+    }
+
+    /// 025 FR-056: on the way to the version before, no node writes a column piece, and the way
+    /// down waits for the nodes that record they still hold or write some.
+    #[test]
+    fn below_the_latest_feature_version_no_piece_is_written_and_the_holders_are_counted() {
+        use NodeState::{Active, Removed};
+        let mut sm = with_nodes(&[(1, Active, None), (2, Active, None), (3, Removed, None)]);
+        sm.settings.insert(key(NodeId(1)), ours_holding(ArchiveFlags::default(), true));
+        sm.settings.insert(key(NodeId(2)), ours());
+        sm.settings.insert(key(NodeId(3)), ours_holding(ArchiveFlags::default(), true));
+        assert_eq!(column_pieces(&sm), Pieces::READ);
+        assert_eq!(piece_holders(&sm), 1, "a removed node does not count");
+        let fcv = [crate::backend::PARAMETER_PREFIX, teseladb_wire::commands::fcv::FCV.as_bytes()]
+            .concat();
+        let at = |v: &str| Document::new().with("version", v).to_bytes().unwrap();
+        sm.settings.insert(fcv.clone(), at("8.3"));
+        assert_eq!(column_pieces(&sm), Pieces::NONE);
+        sm.settings.insert(fcv, at("9.0"));
+        assert_eq!(column_pieces(&sm), Pieces::READ, "back at the latest version");
+        // A node without pieces records what it recorded before the field existed.
+        assert_eq!(ours_holding(ArchiveFlags::default(), false), ours());
+        sm.settings.insert(key(NodeId(1)), ours());
+        assert_eq!(piece_holders(&sm), 0);
     }
 
     #[test]
