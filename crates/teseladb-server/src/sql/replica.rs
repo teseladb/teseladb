@@ -28,6 +28,18 @@ pub fn reads_replicas(pref: Option<&ReadPreference>) -> Option<bool> {
     }
 }
 
+/// The read preference that places a statement's leaf fragments on replicas: `pref` when it reads replicas
+/// ([`reads_replicas`]) and the statement's read concern is not `linearizable`, which reads the leaders whatever its
+/// preference (025 FR-081): a replica at a mark the leaders closed seconds ago would miss writes confirmed before the
+/// statement began. `None`: every fragment on its range's leader.
+#[must_use]
+pub fn replica_preference(
+    pref: Option<&ReadPreference>,
+    linearizable: bool,
+) -> Option<&ReadPreference> {
+    pref.filter(|p| !linearizable && reads_replicas(Some(p)).is_some())
+}
+
 /// The mark of a statement on replicas whose read concern gives none: [`REPLICA_LAG_MS`] behind the clock `now`, a
 /// mark the leaders have closed; `now` while the clock is within that lag of its start.
 #[must_use]
@@ -190,6 +202,20 @@ mod tests {
         assert_eq!(reads_replicas(Some(&pref(Mode::Secondary))), Some(false));
         assert_eq!(reads_replicas(Some(&pref(Mode::SecondaryPreferred))), Some(true));
         assert_eq!(reads_replicas(Some(&pref(Mode::Nearest))), Some(true));
+    }
+
+    /// 025 FR-081: `linearizable` goes to the leaders, as in the router, whatever the read preference.
+    #[test]
+    fn a_linearizable_statement_reads_the_leaders_whatever_its_read_preference() {
+        for mode in [Mode::Secondary, Mode::SecondaryPreferred, Mode::Nearest] {
+            let p = pref(mode);
+            assert_eq!(replica_preference(Some(&p), false), Some(&p), "{mode:?}");
+            assert_eq!(replica_preference(Some(&p), true), None, "{mode:?} linearizable");
+        }
+        for mode in [Mode::Primary, Mode::PrimaryPreferred] {
+            assert_eq!(replica_preference(Some(&pref(mode)), false), None, "{mode:?}");
+        }
+        assert_eq!(replica_preference(None, false), None);
     }
 
     fn analytics() -> Vec<(String, String)> {

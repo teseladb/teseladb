@@ -63,6 +63,10 @@ fn main() {
                 "a_statement_over_idle_ranges_reads_at_their_closed_mark_and_the_views_serve_it",
                 a_statement_over_idle_ranges_reads_at_their_closed_mark_and_the_views_serve_it,
             ),
+            (
+                "a_linearizable_statement_with_a_secondary_preference_sees_the_write_confirmed_before_it",
+                a_linearizable_statement_with_a_secondary_preference_sees_the_write_confirmed_before_it,
+            ),
         ],
         &[("node", |a| config(a.join.clone()))],
     );
@@ -433,6 +437,55 @@ fn a_statement_over_idle_ranges_reads_at_their_closed_mark_and_the_views_serve_i
         std::thread::sleep(Duration::from_millis(50));
     }
     node.stop();
+}
+
+/// A cluster of three node processes, the first one first, with the collection `events` of the load.
+#[cfg(target_os = "linux")]
+fn three_loaded_nodes() -> Vec<teseladb_server::procs::NodeProc> {
+    let first = start_self("node", &[], None, &[]);
+    assert!(first.wait_ready(READY), "the first node did not start");
+    let seed = vec![first.peer_addr().to_string()];
+    let mut nodes = vec![first];
+    for _ in 0..2 {
+        let p = start_self("node", &seed, None, &[]);
+        assert!(p.wait_ready(READY), "a node did not join");
+        nodes.push(p);
+    }
+    load(&nodes[0]);
+    nodes
+}
+
+/// The `sql` command of `text` with the read concern `concern` and the read preference of mode `mode`.
+#[cfg(target_os = "linux")]
+fn on_replicas(text: &str, concern: Document, mode: &str) -> Document {
+    Document::new()
+        .with("sql", text)
+        .with("batchSize", 100_000)
+        .with("readConcern", concern)
+        .with("$readPreference", Document::new().with("mode", mode))
+}
+
+/// FR-081 (lane R8): a `linearizable` statement reads the leaders whatever its read preference, as in the router: a
+/// write the majority confirmed just before it is in its rows, which the followers at a mark the leaders closed
+/// seconds before would lack.
+#[cfg(target_os = "linux")]
+fn a_linearizable_statement_with_a_secondary_preference_sees_the_write_confirmed_before_it() {
+    let nodes = three_loaded_nodes();
+    let mut c = Client::new(&nodes[0]);
+    let insert = Document::new()
+        .with("insert", "events")
+        .with("documents", docs(ROWS..ROWS + 1))
+        .with("writeConcern", Document::new().with("w", "majority"));
+    let r = c.run(DB, insert);
+    assert!(ok(&r), "{r:?}");
+    let want = vec![Value::Document(Document::new().with("n", Value::Int64(i64::from(ROWS) + 1)))];
+    for mode in ["secondary", "secondaryPreferred", "nearest"] {
+        let concern = Document::new().with("level", "linearizable");
+        let r = c.run(DB, on_replicas("SELECT count(*) AS n FROM events", concern, mode));
+        assert!(ok(&r), "{mode}: {r:?}");
+        assert_eq!(batch(&r, "firstBatch"), want, "{mode}: the write confirmed before it");
+    }
+    assert!(nodes.into_iter().map(|p| p.stop()).all(|s| s.success()));
 }
 
 /// The tests run on Linux only (D-177): elsewhere the program does nothing.
