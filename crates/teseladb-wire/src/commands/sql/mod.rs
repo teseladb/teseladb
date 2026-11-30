@@ -597,26 +597,6 @@ fn prepare<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<SqlJob, CommandE
     let concern = args::read_concern(ctx.cmd, SQL)?;
     let statement = parse_one(&text)?;
     let named = statement.tables(ctx.db).map_err(|e| command_error(&e))?;
-    // The tables of the introspection are computed from what the user can list, not read or authorized as
-    // collections; the tools of the BI protocol name those of its catalogue without their schema.
-    let mut names = Vec::with_capacity(named.len());
-    let mut catalogue = false;
-    for name in named {
-        let unqualified_catalogue = name.database == ctx.db
-            && name.collection.starts_with("pg_")
-            && ctx
-                .backend
-                .collection(&Namespace {
-                    db: name.database.clone(),
-                    coll: name.collection.clone(),
-                })?
-                .is_none();
-        if is_catalog_schema(&name.database) || unqualified_catalogue {
-            catalogue = true;
-        } else {
-            names.push(name);
-        }
-    }
     let privileges = ctx.backend.privileges();
     if privileges.is_some() && ctx.backend.authenticated_user().is_none() {
         return Err(CommandError::new(
@@ -624,10 +604,32 @@ fn prepare<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<SqlJob, CommandE
             format!("command {SQL} requires authentication"),
         ));
     }
+    // The tables of the introspection are computed from what the user can list, not read or authorized as
+    // collections; the tools of the BI protocol name those of its catalogue without their schema. A collection of
+    // the database named like one of them (`pg_class`) is that collection only for a user who may read it: for any
+    // other the name is the catalogue's, so whether the collection exists is never looked up for them.
+    let mut names = Vec::with_capacity(named.len());
+    let mut catalogue = false;
+    for name in named {
+        let unqualified_catalogue = name.database == ctx.db
+            && name.collection.starts_with("pg_")
+            && (!may_find(privileges.as_deref(), &name)
+                || ctx
+                    .backend
+                    .collection(&Namespace {
+                        db: name.database.clone(),
+                        coll: name.collection.clone(),
+                    })?
+                    .is_none());
+        if is_catalog_schema(&name.database) || unqualified_catalogue {
+            catalogue = true;
+        } else {
+            names.push(name);
+        }
+    }
     // `find` on every table before any is resolved: one the user may not read answers 13 whether it exists or not.
     for name in &names {
-        let target = Target::collection(&name.database, &name.collection);
-        if privileges.as_ref().is_some_and(|p| !authz::allows(p, &target, ActionType::Find)) {
+        if !may_find(privileges.as_deref(), name) {
             return Err(CommandError::new(
                 UNAUTHORIZED,
                 format!("not authorized on {} to execute command {{ {SQL}: ... }}", name.database),
@@ -672,6 +674,12 @@ fn prepare<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<SqlJob, CommandE
         introspection,
         interrupt: None,
     })
+}
+
+/// Whether a user with `privileges` may read table `name` (`find`, FR-024); every table without authorization.
+fn may_find(privileges: Option<&[Privilege]>, name: &TableName) -> bool {
+    let target = Target::collection(&name.database, &name.collection);
+    privileges.is_none_or(|p| authz::allows(p, &target, ActionType::Find))
 }
 
 /// Whether a user with `privileges` can list collection `collection` of `database` (FR-024, FR-072): with
