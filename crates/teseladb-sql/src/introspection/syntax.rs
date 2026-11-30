@@ -606,16 +606,19 @@ fn call(written: &ObjectName, name: &str, args: &[FunctionArg]) -> Option<Expr> 
             | "has_any_column_privilege"
             | "has_database_privilege",
             3,
-        ) => with(&texts[1..]),
+        ) if names_the_sessions_user(&args[0]) => with(&texts[1..]),
         ("pg_get_expr", 3) => with(&texts[..2]),
         ("pg_get_constraintdef", 2) | ("pg_get_indexdef", 3) => with(&texts[..1]),
-        // The lists of the node start at 1; an empty list has no bounds.
-        ("array_lower", 2) => {
-            parsed(&format!("CASE WHEN array_length({0}, 1) > 0 THEN 1 END", texts[0]))
-        }
+        // The lists of the node start at 1 and have one dimension: an empty list, or another dimension, has no
+        // bounds.
+        ("array_lower", 2) => parsed(&format!(
+            "CASE WHEN ({1}) = 1 AND array_length({0}, 1) > 0 THEN 1 END",
+            texts[0], texts[1]
+        )),
         ("array_upper", 2) => parsed(&format!(
-            "CASE WHEN array_length({0}, 1) > 0 THEN CAST(array_length({0}, 1) AS BIGINT) END",
-            texts[0]
+            "CASE WHEN ({1}) = 1 AND array_length({0}, 1) > 0 \
+             THEN CAST(array_length({0}, 1) AS BIGINT) END",
+            texts[0], texts[1]
         )),
         ("_pg_expandarray", 1) if names_information_schema(written) => {
             parsed(&format!("unnest(pg_expandarray({}))", texts[0]))
@@ -623,6 +626,17 @@ fn call(written: &ObjectName, name: &str, args: &[FunctionArg]) -> Option<Expr> 
         ("format", n) if n >= 1 => format_call(args),
         _ => None,
     }
+}
+
+/// Whether `arg` names the session's user (`current_user`, `session_user`, `current_role`; `user` is already
+/// `current_user`): the node answers the privilege functions for that user only, so another user is not dropped.
+fn names_the_sessions_user(arg: &FunctionArg) -> bool {
+    let FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Function(function))) = arg else {
+        return false;
+    };
+    matches!(function.args, FunctionArguments::None)
+        && last_part(&function.name)
+            .is_some_and(|name| matches!(name.as_str(), "current_user" | "session_user" | "current_role"))
 }
 
 /// Whether `name` is written alone or under `information_schema`.
@@ -722,6 +736,28 @@ mod tests {
         assert_eq!(
             normalized("SELECT pg_catalog.has_table_privilege(current_user, 't', 'delete')"),
             written("SELECT pg_catalog.has_table_privilege('t', 'delete')")
+        );
+    }
+
+    #[test]
+    fn a_privilege_function_for_another_user_is_not_answered_for_the_sessions() {
+        let sql = "SELECT has_table_privilege('someone_else', 't', 'select')";
+        assert_eq!(normalized(sql), written(sql));
+        assert_eq!(
+            normalized("SELECT has_schema_privilege(session_user, 's', 'usage')"),
+            written("SELECT has_schema_privilege('s', 'usage')")
+        );
+    }
+
+    #[test]
+    fn the_bounds_of_a_list_are_those_of_its_only_dimension() {
+        assert_eq!(
+            normalized("SELECT array_lower(a, 1), array_upper(a, 2) FROM t"),
+            written(
+                "SELECT CASE WHEN (1) = 1 AND array_length(a, 1) > 0 THEN 1 END, \
+                 CASE WHEN (2) = 1 AND array_length(a, 1) > 0 \
+                 THEN CAST(array_length(a, 1) AS BIGINT) END FROM t"
+            )
         );
     }
 
