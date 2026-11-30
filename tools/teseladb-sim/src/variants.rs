@@ -220,10 +220,19 @@ variants!(
     // A stream resumed inside a transaction takes the token's mark for the whole transaction
     // (014 T020): `changestream` sees the rest of the transaction dropped after a short batch.
     ("split_txn_events", "changestream_delivery", Default, 1000),
+    // A receiver builds again a chunk it took from an earlier attempt (025 T115): `sql-exchange`
+    // kills attempts in the middle and the retried chunks come twice, other rows than one core's.
+    ("sql_chunk_applied_twice", "sql_equivalence", Default, 1000),
+    // A sender loses the first batch of its second chunk (025 T115): the receiver of `sql-exchange`
+    // sees a frame out of order.
+    ("sql_exchange_loses_batch", "sql_equivalence", Default, 1000),
     // The first fragment of a statement reads its range one tick after the statement's mark
     // (025 T083): `sql` runs the statement over a write the mark must hide, and `sql_equivalence`
     // finds rows other than those of the equivalent aggregation at the mark.
     ("sql_fragment_other_mark", "sql_equivalence", Default, 1000),
+    // A receiver never gives back the credit it owes (025 T115): the senders of `sql-exchange`
+    // stall once they spent their first credit.
+    ("sql_receiver_ignores_credit", "sql_equivalence", Default, 1000),
     // A deposed leader's read: `range-docs` reads again at that mark and sees another version, which
     // the `mvcc` check reports before the history is checked (seed 1), and `splits` reads a value
     // committed above its mark (`intents`, seed 1). Seed 1 of `changestream`, first by name, fails

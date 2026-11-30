@@ -24,6 +24,7 @@ pub mod search;
 pub mod special_collections;
 pub mod splits;
 pub mod sql;
+pub mod sql_exchange;
 pub mod storage;
 pub mod tenants;
 pub mod txn;

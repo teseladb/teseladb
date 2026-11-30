@@ -232,6 +232,12 @@ impl ExchangeSender {
             let fits = outlet.queue.front().is_some_and(|frame| outlet.may_send(frame));
             if fits && let Some(frame) = outlet.queue.pop_front() {
                 outlet.credit -= (frame.bytes.len() as u64).min(outlet.credit);
+                let lost = frame.chunk == 1 && frame.seq == 0 && !frame.bytes.is_empty();
+                if cfg!(teseladb_bug = "sql_exchange_loses_batch") && lost {
+                    // Faulty variant (025 T115): the first batch of the second chunk never leaves; the simulator's
+                    // `sql-exchange` workload catches it.
+                    continue;
+                }
                 self.next = (partition + 1) % count;
                 return Some((partition, frame));
             }

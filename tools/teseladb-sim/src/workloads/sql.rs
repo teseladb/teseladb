@@ -51,10 +51,10 @@ pub struct Sql {
 }
 
 /// A statement and its equivalent aggregation, with the fields of its documents in the order of the columns.
-struct Pair {
-    sql: String,
-    stages: Vec<Document>,
-    fields: &'static [&'static str],
+pub(crate) struct Pair {
+    pub(crate) sql: String,
+    pub(crate) stages: Vec<Document>,
+    pub(crate) fields: &'static [&'static str],
 }
 
 impl Sql {
@@ -116,7 +116,7 @@ impl Sql {
 }
 
 /// A collection of drawn documents: `_id`, a group `g`, a number `n` and, in most, a float `x`.
-fn documents(w: &mut World) -> Vec<Document> {
+pub(crate) fn documents(w: &mut World) -> Vec<Document> {
     let n = w.rng.range(0, MAX_DOCS + 1);
     (0..n)
         .map(|i| {
@@ -159,7 +159,7 @@ fn later(w: &mut World, before: &[Document]) -> Vec<Document> {
 }
 
 /// The places where the documents are cut into ranges, in order, ending with their count.
-fn ranges(w: &mut World, docs: usize) -> Vec<usize> {
+pub(crate) fn ranges(w: &mut World, docs: usize) -> Vec<usize> {
     let n = w.rng.range(1, MAX_RANGES + 1) as usize;
     let mut marks: Vec<usize> = (1..n).map(|_| w.rng.range(0, docs as u64 + 1) as usize).collect();
     marks.sort_unstable();
@@ -168,7 +168,7 @@ fn ranges(w: &mut World, docs: usize) -> Vec<usize> {
 }
 
 /// A statement from the families where the semantics of the two languages agree, and its aggregation.
-fn statement(w: &mut World) -> Pair {
+pub(crate) fn statement(w: &mut World) -> Pair {
     let stage = |name: &str, v: Value| Document::new().with(name, v);
     let least = w.rng.range(0, 15) as i64;
     let filtered = w.rng.chance(0.5);
@@ -227,7 +227,7 @@ fn statement(w: &mut World) -> Pair {
 }
 
 /// The schema of the collection as its fragments read it.
-fn schema() -> SchemaRef {
+pub(crate) fn schema() -> SchemaRef {
     Rc::new(Schema::new(vec![
         Field::new("_id", DataType::Int64, false),
         Field::new("g", DataType::Utf8, true),
@@ -237,7 +237,7 @@ fn schema() -> SchemaRef {
 }
 
 /// The rows of `docs` as a batch of [`schema`].
-fn batch(docs: &[Document]) -> Result<RecordBatch, String> {
+pub(crate) fn batch(docs: &[Document]) -> Result<RecordBatch, String> {
     let int = |d: &Document, key: &str| match d.get(key) {
         Some(Value::Int64(v)) => Some(*v),
         _ => None,
