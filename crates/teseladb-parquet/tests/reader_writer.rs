@@ -114,6 +114,29 @@ fn a_damaged_page_is_refused_by_its_crc() {
     assert!(err.contains("CRC"), "{err}");
 }
 
+/// 025 FR-062, contracts/archive.md: the footer and the page index carry no checksum. A file
+/// whose metadata names ranges past its end (here: only the footer of a file, its offsets those
+/// of the whole one) is refused by the reader, never handed to the store as ranges to read.
+#[test]
+fn a_footer_that_names_ranges_past_the_end_of_its_file_is_refused() {
+    let file = test_file();
+    let len = file.len();
+    let metadata_len = u32::from_le_bytes(file[len - 8..len - 4].try_into().unwrap()) as usize;
+    let tail = file.slice(len - 8 - metadata_len..len);
+    let mut reader = Reader::new(tail.len() as u64);
+    let mut served = 0;
+    // The page index, or else a chunk of the last row group, lies past the tail's length.
+    let read = serve(&mut reader, &tail, &mut served, |r| r.metadata()).and_then(|metadata| {
+        let group = metadata.num_row_groups() - 1;
+        let columns = metadata.row_group(group).num_columns();
+        (0..columns).try_for_each(|c| {
+            serve(&mut reader, &tail, &mut served, |r| r.columns(group, &[c])).map(|_| ())
+        })
+    });
+    let err = read.unwrap_err().to_string();
+    assert!(err.contains("outside a file"), "{err}");
+}
+
 #[test]
 fn a_page_declared_over_eight_mebibytes_is_refused_before_it_is_read() {
     // One page of a little over 1 MiB, so its declared size takes a 4-byte varint that can say 9 MiB.
