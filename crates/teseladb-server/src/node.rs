@@ -623,8 +623,8 @@ struct Group0Spec {
     boot_epoch: u32,
     /// This node's tags (`--tags`, 007 FR-013).
     tags: Vec<(String, String)>,
-    /// This node has `--archive-url` (025 FR-060).
-    archive: bool,
+    /// This node's archive: `--archive-url` (025 FR-060), encryption at rest and the PKI (FR-066).
+    archive: crate::node_versions::ArchiveFlags,
     /// `--non-voting` (025 FR-080).
     non_voting: bool,
 }
@@ -1362,7 +1362,21 @@ impl Node {
                 addrs: addrs.clone(),
                 boot_epoch: meta.boot_epoch,
                 tags: cfg.tags.clone(),
-                archive: cfg.client.as_ref().is_some_and(|c| c.archive.is_some()),
+                archive: crate::node_versions::ArchiveFlags {
+                    url: cfg.client.as_ref().is_some_and(|c| c.archive.is_some()),
+                    encrypts: cfg.storage.encryption.is_some()
+                        || cfg
+                            .client
+                            .as_ref()
+                            .and_then(|c| c.archive.as_ref())
+                            .is_some_and(|a| a.encryption.is_some()),
+                    pki: cfg.peer_tls.is_some()
+                        || cfg
+                            .client
+                            .as_ref()
+                            .and_then(|c| c.archive.as_ref())
+                            .is_some_and(|a| a.shared.is_some()),
+                },
                 non_voting: cfg.non_voting,
             });
             let spec = CoreSpec {

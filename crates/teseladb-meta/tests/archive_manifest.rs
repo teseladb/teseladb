@@ -85,6 +85,49 @@ fn the_archive_is_ready_once_every_node_records_its_url() {
     assert!(!all_archive(&Group0Sm::default()), "no node, no archive");
 }
 
+/// Decision of 30-11-2026: each node records whether it encrypts at rest and whether it has the
+/// PKI; the cluster cannot share an archive key when some node encrypts and some node has no PKI.
+#[test]
+fn the_archive_key_is_unshared_when_a_node_encrypts_without_a_pki() {
+    use teseladb_meta::node_versions::{ARCHIVE, ENCRYPTS, PKI, archive_keys_unshared};
+    let mut sm = cluster();
+    let first = *sm.nodes.keys().next().expect("a node");
+    let add = Group0Command::AddNode {
+        node: NodeAddrs {
+            name: b"n2".to_vec(),
+            peer_addr: b"n2:7421".to_vec(),
+            cores: 2,
+            ..NodeAddrs::default()
+        },
+        cert_fingerprint: [2; 32],
+    };
+    let Group0Result::Node(second) = sm.apply_command(2, &add) else { panic!("node 2") };
+    let mut index = 3;
+    let mut record = |sm: &mut Group0Sm, node, encrypts: bool, pki: bool| {
+        let value = Document::new()
+            .with(FORMAT, i64::from(SNAPSHOT_VERSION))
+            .with(ARCHIVE, true)
+            .with(ENCRYPTS, encrypts)
+            .with(PKI, pki)
+            .to_bytes()
+            .unwrap();
+        let cmd = Group0Command::SetSetting { key: node_key(node), value };
+        assert_eq!(sm.apply_command(index, &cmd), Group0Result::Ok);
+        index += 1;
+    };
+    // Without a PKI, no node encrypting: an archive in clear is fine.
+    record(&mut sm, first, false, false);
+    record(&mut sm, second, false, false);
+    assert!(!archive_keys_unshared(&sm));
+    // One node encrypts: refused on every node, the one that does not encrypt too.
+    record(&mut sm, second, true, false);
+    assert!(archive_keys_unshared(&sm));
+    // With the PKI on every node, the key is shared.
+    record(&mut sm, first, false, true);
+    record(&mut sm, second, true, true);
+    assert!(!archive_keys_unshared(&sm));
+}
+
 #[test]
 fn purge_sends_copies_to_deletion_and_refuses_released_entries() {
     let mut sm = cluster();

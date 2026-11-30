@@ -53,6 +53,9 @@ pub struct SharedRoutes {
     ordered_ids: Arc<std::sync::atomic::AtomicBool>,
     /// Every node has `--archive-url` (025 FR-060).
     archive_ready: Arc<std::sync::atomic::AtomicBool>,
+    /// Some node encrypts at rest and some node has no PKI: the archive key cannot be shared
+    /// (025 FR-066, decision of 30-11-2026).
+    archive_unshared: Arc<std::sync::atomic::AtomicBool>,
     /// Every node speaks the protocol of the SQL frames (025 FR-056).
     sql_frames: Arc<std::sync::atomic::AtomicBool>,
     /// Every node reads the archive's range commands (025 FR-056).
@@ -354,6 +357,16 @@ impl SharedRoutes {
     /// Whether every node has `--archive-url`, so that an archive rule may be set.
     pub fn archive_ready(&self) -> bool {
         self.archive_ready.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Records whether some node encrypts at rest while some node has no PKI.
+    pub fn publish_archive_unshared(&self, on: bool) {
+        self.archive_unshared.store(on, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether the cluster could not share the archive key its objects would be sealed with.
+    pub fn archive_unshared(&self) -> bool {
+        self.archive_unshared.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Publishes whether every node speaks the protocol of the SQL frames (025 FR-056).
