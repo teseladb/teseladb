@@ -86,6 +86,48 @@ pub(crate) struct Portal {
     pub(crate) state: PortalState,
 }
 
+/// The bytes of output past which the connection stops writing rows until the server has sent them: a result is
+/// never held whole in memory, however many rows it has.
+pub const OUTPUT_HIGH_WATER: usize = 1 << 20;
+
+/// How a run of [`Connection::send_rows`] stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Sent {
+    /// The rows ended.
+    Ended,
+    /// The client's limit of rows was reached: the portal is suspended.
+    Limit,
+    /// The output reached [`OUTPUT_HIGH_WATER`]: the rows go on once it was sent.
+    Full,
+}
+
+/// A result whose rows stopped at [`OUTPUT_HIGH_WATER`], with what follows it.
+pub(crate) struct Paused {
+    pub(crate) rows: Box<dyn Rows>,
+    pub(crate) columns: Vec<crate::engine::Column>,
+    pub(crate) formats: Vec<i16>,
+    /// The rows sent of the whole result.
+    pub(crate) sent: u64,
+    /// The rows sent by this `Execute`, which its limit counts.
+    pub(crate) this_time: u64,
+    pub(crate) then: Then,
+}
+
+/// What comes after a paused result.
+pub(crate) enum Then {
+    /// The statements of the simple query after this one, then `ReadyForQuery`.
+    Simple(Vec<String>),
+    /// The `Execute` of portal `name`, whose limit of rows is `max_rows` (0 none); the portal takes its place again.
+    Execute {
+        /// The portal's name.
+        name: String,
+        /// Its text.
+        sql: String,
+        /// The `Execute`'s limit.
+        max_rows: u64,
+    },
+}
+
 /// One connection.
 pub struct Connection {
     config: Config,
@@ -103,6 +145,8 @@ pub struct Connection {
     pub(crate) skipping: bool,
     /// The client asked to cancel the running statement.
     pub(crate) cancelled: bool,
+    /// A result that waits for its output to be sent; no message is read until it ends.
+    pub(crate) paused: Option<Paused>,
 }
 
 impl Connection {
@@ -122,7 +166,14 @@ impl Connection {
             portals: <HashMap<_, _>>::default(),
             skipping: false,
             cancelled: false,
+            paused: None,
         }
+    }
+
+    /// Whether the connection has more to do without new bytes: once its output was sent, the server calls
+    /// [`Connection::receive`] again with no bytes instead of waiting for the client.
+    pub fn has_pending(&self) -> bool {
+        self.paused.is_some()
     }
 
     /// The key of this connection.
@@ -193,6 +244,14 @@ impl Connection {
         self.input.extend_from_slice(bytes);
         let mut used = 0;
         let step = loop {
+            if self.paused.is_some() {
+                self.go_on(engine);
+                if self.paused.is_some() {
+                    // The output is full again: the next call, once it was sent, goes on.
+                    break Step::Continue;
+                }
+                continue;
+            }
             let rest = &self.input[used..];
             if rest.is_empty() {
                 break Step::Continue;
@@ -329,8 +388,8 @@ impl Connection {
         }
     }
 
-    /// Sends rows of a running result, `max_rows` at most (0 is all); says whether the result ended. An error of a
-    /// row or a cancellation ends it with its error.
+    /// Sends rows of a running result until it ends, `this_time` reaches `max_rows` (0 is no limit) or the output
+    /// reaches [`OUTPUT_HIGH_WATER`]; says which. An error of a row or a cancellation ends it with its error.
     pub(crate) fn send_rows(
         &mut self,
         rows: &mut dyn Rows,
@@ -338,9 +397,9 @@ impl Connection {
         formats: &[i16],
         max_rows: u64,
         sent: &mut u64,
+        this_time: &mut u64,
         ctx: Context,
-    ) -> Result<bool, SqlError> {
-        let mut this_time = 0u64;
+    ) -> Result<Sent, SqlError> {
         loop {
             if self.cancelled {
                 self.cancelled = false;
@@ -349,11 +408,14 @@ impl Connection {
                     "canceling statement due to user request",
                 ));
             }
-            if max_rows != 0 && this_time == max_rows {
-                return Ok(false);
+            if max_rows != 0 && *this_time == max_rows {
+                return Ok(Sent::Limit);
+            }
+            if self.output.len() >= OUTPUT_HIGH_WATER {
+                return Ok(Sent::Full);
             }
             let Some(row) = rows.next_row() else {
-                return Ok(true);
+                return Ok(Sent::Ended);
             };
             let row = row?;
             let encoded: Vec<Option<Vec<u8>>> = row
@@ -364,8 +426,63 @@ impl Connection {
                 .collect();
             check_row(&encoded)?;
             crate::messages::write_data_row(self.out(), encoded.iter().map(|v| v.as_deref()));
-            this_time += 1;
+            *this_time += 1;
             *sent += 1;
+        }
+    }
+
+    /// Goes on with the paused result once its output was sent: more rows, then what follows it.
+    fn go_on(&mut self, engine: &mut dyn Engine) {
+        let Some(mut paused) = self.paused.take() else {
+            return;
+        };
+        let ctx = self.context(engine);
+        let max_rows = match &paused.then {
+            Then::Simple(_) => 0,
+            Then::Execute { max_rows, .. } => *max_rows,
+        };
+        let result = self.send_rows(
+            paused.rows.as_mut(),
+            &paused.columns,
+            &paused.formats,
+            max_rows,
+            &mut paused.sent,
+            &mut paused.this_time,
+            ctx,
+        );
+        if let Ok(Sent::Full) = result {
+            self.paused = Some(paused);
+            return;
+        }
+        let Paused { rows, columns, formats, sent, then, .. } = paused;
+        match (result, then) {
+            (Ok(Sent::Full), _) => unreachable!("a full output was kept above"),
+            (Ok(Sent::Ended | Sent::Limit), Then::Simple(rest)) => {
+                self.send(&Backend::CommandComplete(format!("SELECT {sent}")));
+                self.simple_statements(rest, engine);
+            }
+            (Err(e), Then::Simple(_)) => {
+                self.send(&e.response());
+                let tx = self.tx;
+                self.send(&Backend::ReadyForQuery(tx));
+            }
+            (Ok(Sent::Ended), Then::Execute { name, sql, .. }) => {
+                self.send(&Backend::CommandComplete(format!("SELECT {sent}")));
+                let portal =
+                    Portal { sql, columns: Some(columns), formats, state: PortalState::Done };
+                self.portals.insert(name, portal);
+            }
+            (Ok(Sent::Limit), Then::Execute { name, sql, .. }) => {
+                self.send(&Backend::PortalSuspended);
+                let state = PortalState::Running(rows, sent);
+                let portal = Portal { sql, columns: Some(columns), formats, state };
+                self.portals.insert(name, portal);
+            }
+            // A portal that failed is gone, and the extended query drops messages until `Sync`.
+            (Err(e), Then::Execute { .. }) => {
+                self.send(&e.response());
+                self.skipping = true;
+            }
         }
     }
 

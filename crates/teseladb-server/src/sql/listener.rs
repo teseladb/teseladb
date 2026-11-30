@@ -439,16 +439,25 @@ async fn run(
     start_left: impl Fn() -> Duration,
 ) -> Result<(), ExceptionPtr> {
     loop {
-        let ready = session.borrow().as_ref().is_some_and(|s| s.conn.is_ready());
-        let read = io.input.get();
-        let read = if ready {
-            read
+        let (ready, pending) = session
+            .borrow()
+            .as_ref()
+            .map_or((false, false), |s| (s.conn.is_ready(), s.conn.has_pending()));
+        // A result paused at a full output goes on once its output was sent, before anything more is read: the
+        // connection never holds a whole result in memory.
+        let bytes = if pending {
+            Vec::new()
         } else {
-            bounded(socket, start_left(), "the start took longer than 10 s", read)
-        };
-        let bytes = match read.await {
-            Ok(b) if !b.empty() => b.as_slice().to_vec(),
-            _ => return Ok(()),
+            let read = io.input.get();
+            let read = if ready {
+                read
+            } else {
+                bounded(socket, start_left(), "the start took longer than 10 s", read)
+            };
+            match read.await {
+                Ok(b) if !b.empty() => b.as_slice().to_vec(),
+                _ => return Ok(()),
+            }
         };
         let s = session.clone();
         let (step, out) = crate::engine_jobs::run(move || {

@@ -5,7 +5,7 @@
 //! and the cleaning ones, which close the connection's statements and portals. Copies and writes are refused with
 //! `0A000`. The rest goes to the engine.
 
-use crate::connection::Connection;
+use crate::connection::{Connection, Paused, Sent, Then};
 use crate::engine::{Engine, Outcome};
 use crate::errors::{SqlError, sqlstate};
 use crate::messages::{Backend, FieldDescription, TxStatus};
@@ -277,9 +277,27 @@ impl Connection {
         let statements = split(text);
         if statements.iter().all(|s| is_blank(s)) {
             self.send(&Backend::EmptyQueryResponse);
-        } else {
-            for statement in statements.into_iter().filter(|s| !is_blank(s)) {
-                if let Err(e) = self.simple_statement(statement, engine) {
+            let tx = self.tx;
+            self.send(&Backend::ReadyForQuery(tx));
+            return;
+        }
+        let statements =
+            statements.into_iter().filter(|s| !is_blank(s)).map(str::to_owned).collect();
+        self.simple_statements(statements, engine);
+    }
+
+    /// Runs `statements` of a simple query in order until the first error, and ends the query with
+    /// `ReadyForQuery`; a result that fills the output pauses them, and [`Connection`] goes on with the rest.
+    pub(crate) fn simple_statements(&mut self, statements: Vec<String>, engine: &mut dyn Engine) {
+        let mut rest = statements.into_iter();
+        while let Some(statement) = rest.next() {
+            match self.simple_statement(&statement, engine) {
+                Ok(None) => {}
+                Ok(Some(paused)) => {
+                    self.paused = Some(Paused { then: Then::Simple(rest.collect()), ..paused });
+                    return;
+                }
+                Err(e) => {
                     self.send(&e.response());
                     break;
                 }
@@ -289,15 +307,16 @@ impl Connection {
         self.send(&Backend::ReadyForQuery(tx));
     }
 
+    /// Runs one statement of a simple query; the result whose rows stopped at a full output, if they did.
     fn simple_statement(
         &mut self,
         statement: &str,
         engine: &mut dyn Engine,
-    ) -> Result<(), SqlError> {
+    ) -> Result<Option<Paused>, SqlError> {
         let kind = classify(statement);
         if let Some(tag) = answer_itself(self, &kind, engine)? {
             self.send(&Backend::CommandComplete(tag));
-            return Ok(());
+            return Ok(None);
         }
         match self.run(statement, &[], engine)? {
             Outcome::Command(tag) => self.send(&Backend::CommandComplete(tag)),
@@ -305,11 +324,24 @@ impl Connection {
                 crate::connection::check_columns(&columns)?;
                 self.send(&row_description(&columns, &[]));
                 let ctx = self.context(engine);
-                let mut sent = 0;
-                self.send_rows(rows.as_mut(), &columns, &[], 0, &mut sent, ctx)?;
+                let (mut sent, mut this_time) = (0, 0);
+                let stop = self.send_rows(
+                    rows.as_mut(),
+                    &columns,
+                    &[],
+                    0,
+                    &mut sent,
+                    &mut this_time,
+                    ctx,
+                )?;
+                if stop == Sent::Full {
+                    let then = Then::Simple(Vec::new());
+                    let formats = Vec::new();
+                    return Ok(Some(Paused { rows, columns, formats, sent, this_time, then }));
+                }
                 self.send(&Backend::CommandComplete(format!("SELECT {sent}")));
             }
         }
-        Ok(())
+        Ok(None)
     }
 }

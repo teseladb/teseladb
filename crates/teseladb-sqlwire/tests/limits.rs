@@ -5,8 +5,8 @@
 
 mod support;
 
-use support::{FakeEngine, Harness, USER, int_column, sqlstate_of};
-use teseladb_sqlwire::connection::check_parameters;
+use support::{FakeEngine, Harness, USER, int_column, read_all, sqlstate_of};
+use teseladb_sqlwire::connection::{OUTPUT_HIGH_WATER, check_parameters};
 use teseladb_sqlwire::engine::Column;
 use teseladb_sqlwire::messages::{Backend, Frontend, MAX_COUNT, MAX_MESSAGE, Target, TxStatus};
 use teseladb_sqlwire::types::{ColumnType, Value};
@@ -47,6 +47,96 @@ fn the_parameter_count_of_a_client_text_is_checked_before_anything_of_its_size_i
     assert!(check_parameters(MAX_COUNT).is_ok());
     assert_eq!(check_parameters(MAX_COUNT + 1).unwrap_err().code, "54000");
     assert_eq!(check_parameters(usize::MAX).unwrap_err().code, "54000");
+}
+
+/// An engine with `SELECT many`, of [`MANY`] rows: several times [`OUTPUT_HIGH_WATER`] once written.
+fn many() -> FakeEngine {
+    let mut engine = engine();
+    let rows = (0..MANY).map(|n| vec![Value::Int64(n)]).collect();
+    engine.results.insert("SELECT many".into(), (vec![int_column("n")], rows));
+    engine
+}
+
+const MANY: i64 = 200_000;
+
+/// Sends `messages` and then goes on while the connection has more to send, as the server does once each piece
+/// was written; every piece the connection gave.
+fn pieces(h: &mut Harness, messages: &[Frontend]) -> Vec<Vec<u8>> {
+    let mut bytes = Vec::new();
+    for m in messages {
+        m.write(&mut bytes);
+    }
+    let mut out = vec![h.raw(&bytes)];
+    while h.conn.has_pending() {
+        out.push(h.raw(&[]));
+    }
+    out
+}
+
+fn data_rows(answer: &[Backend]) -> usize {
+    answer.iter().filter(|m| matches!(m, Backend::DataRow(_))).count()
+}
+
+#[test]
+fn a_big_result_is_sent_in_pieces_of_bounded_size_and_never_held_whole() {
+    let mut h = Harness::ready(many());
+    let sent = pieces(&mut h, &[Frontend::Query("SELECT many; SELECT n FROM t".into())]);
+    assert!(sent.len() > 2, "{} pieces", sent.len());
+    let biggest = sent.iter().map(Vec::len).max().unwrap_or(0);
+    assert!(biggest < OUTPUT_HIGH_WATER + 64, "a piece of {biggest} bytes");
+    let answer: Vec<Backend> = sent.iter().flat_map(|p| read_all(p)).collect();
+    assert_eq!(data_rows(&answer), usize::try_from(MANY).unwrap() + 5);
+    assert!(answer.contains(&Backend::CommandComplete(format!("SELECT {MANY}"))));
+    assert_eq!(answer[answer.len() - 2], Backend::CommandComplete("SELECT 5".into()));
+    let ready = answer.iter().filter(|m| matches!(m, Backend::ReadyForQuery(_))).count();
+    assert_eq!(ready, 1, "the query ends once, after its last statement");
+}
+
+#[test]
+fn a_message_after_a_paused_result_waits_for_it() {
+    let mut h = Harness::ready(many());
+    let mut bytes = Vec::new();
+    Frontend::Query("SELECT many".into()).write(&mut bytes);
+    Frontend::Query("SELECT n FROM t".into()).write(&mut bytes);
+    h.raw(&bytes);
+    assert!(h.conn.has_pending());
+    let ran: Vec<&str> = h.engine.executed.iter().map(|(s, _)| s.as_str()).collect();
+    assert_eq!(ran, ["SELECT many"], "the second query is read after the first ended");
+    while h.conn.has_pending() {
+        h.raw(&[]);
+    }
+    assert_eq!(h.engine.executed.len(), 2);
+}
+
+#[test]
+fn an_execute_without_a_limit_is_sent_in_pieces_and_one_with_a_limit_stops_at_it() {
+    let mut h = Harness::ready(many());
+    let first = pieces(
+        &mut h,
+        &[
+            Frontend::Parse { name: "s".into(), query: "SELECT many".into(), param_types: vec![] },
+            Frontend::Bind {
+                portal: "p".into(),
+                statement: "s".into(),
+                param_formats: vec![],
+                params: vec![],
+                result_formats: vec![],
+            },
+            Frontend::Execute { portal: "p".into(), max_rows: 150_000 },
+            Frontend::Sync,
+        ],
+    );
+    assert!(first.len() > 2);
+    let answer: Vec<Backend> = first.iter().flat_map(|p| read_all(p)).collect();
+    assert_eq!(data_rows(&answer), 150_000);
+    assert_eq!(answer[answer.len() - 2], Backend::PortalSuspended);
+    assert_eq!(answer.last(), Some(&Backend::ReadyForQuery(TxStatus::Idle)));
+    let rest =
+        pieces(&mut h, &[Frontend::Execute { portal: "p".into(), max_rows: 0 }, Frontend::Sync]);
+    let answer: Vec<Backend> = rest.iter().flat_map(|p| read_all(p)).collect();
+    assert_eq!(data_rows(&answer), 50_000);
+    assert_eq!(answer[answer.len() - 2], Backend::CommandComplete(format!("SELECT {MANY}")));
+    assert_eq!(answer.last(), Some(&Backend::ReadyForQuery(TxStatus::Idle)));
 }
 
 #[test]
