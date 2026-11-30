@@ -227,6 +227,10 @@ pub struct ServerBackend {
     /// Whether a read that meets an intent fails instead of pushing its transaction
     /// ([`ServerBackend::waiting_intents`]).
     wait_intents: bool,
+    /// The audit events of the commands it runs outside a connection, kept for their caller
+    /// ([`ServerBackend::capturing_audit`], 025 lane R47); `None`: dropped, as a connection's
+    /// operation wrapper keeps them itself.
+    audit_events: Option<teseladb_wire::commands::audit::Pending>,
 }
 
 impl ServerBackend {
@@ -276,7 +280,22 @@ impl ServerBackend {
             ahead: pushed_scan::ReadAhead::default(),
             yield_reads: false,
             wait_intents: false,
+            audit_events: None,
         }
+    }
+
+    /// The backend that keeps the audit events of the commands it runs, for a caller without a
+    /// connection (the administration port, 025 lane R47) to write them with its own client.
+    #[must_use]
+    pub fn capturing_audit(self) -> ServerBackend {
+        let mut b = self;
+        b.audit_events = Some(Vec::new());
+        b
+    }
+
+    /// The audit events kept since it began capturing them, taken.
+    pub fn take_audit(&mut self) -> teseladb_wire::commands::audit::Pending {
+        self.audit_events.as_mut().map(std::mem::take).unwrap_or_default()
     }
 
     /// The backend reporting the facts of `diag` to the diagnostic commands.
@@ -1464,6 +1483,12 @@ fn point_documents(keys: &[Vec<u8>], found: Vec<Option<Vec<u8>>>) -> Vec<Option<
 impl Backend for ServerBackend {
     fn collection(&mut self, ns: &Namespace) -> Result<Option<CollectionEntry>, CommandError> {
         Ok(self.catalog()?.get(ns).cloned())
+    }
+
+    fn audit_event(&mut self, atype: teseladb_auth::audit::AuditType, param: Document) {
+        if let Some(events) = self.audit_events.as_mut() {
+            events.push((atype, param));
+        }
     }
 
     fn field_numbers(

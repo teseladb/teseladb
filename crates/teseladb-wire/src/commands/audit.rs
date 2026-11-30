@@ -142,7 +142,27 @@ pub fn record<B: Backend + ?Sized>(
     }
     refresh(shared, backend);
     let c = client(conn, backend, true);
-    let ts_ms = i64::try_from(backend.now_ms()).unwrap_or(i64::MAX);
+    record_for(shared, &c, backend.now_ms(), events, result);
+}
+
+/// The client of the node's administration port (025 lane R47): the user of its client
+/// certificate when the port asks for one, else the node itself, with the address of neither end
+/// (the port does not pass them down).
+#[must_use]
+pub fn admin_client(user: Option<&teseladb_auth::users::UserName>) -> Client {
+    let mut c = Client::system([0; 16]);
+    c.users = user.into_iter().cloned().collect();
+    c
+}
+
+/// Records `events` of client `c` at `ts_ms` with `result`, applying an `auditConfig` this node
+/// set right before its `auditConfigure`, as [`record`] does for a connection's events: what the
+/// administration port runs goes to the log with the port's caller.
+pub fn record_for(shared: &Shared, c: &Client, ts_ms: u64, events: Pending, result: i32) {
+    if events.is_empty() || !enabled(shared) {
+        return;
+    }
+    let ts_ms = i64::try_from(ts_ms).unwrap_or(i64::MAX);
     let mut g = lock(shared);
     g.audit.iter_mut().for_each(|a| {
         for (atype, param) in &events {
@@ -150,7 +170,7 @@ pub fn record<B: Backend + ?Sized>(
                 a.apply_pending();
             }
             let event = Event { atype: *atype, ts_ms, param: param.clone(), result };
-            a.write(&event, &c);
+            a.write(&event, c);
         }
         a.apply_pending();
     });

@@ -139,7 +139,8 @@ pub trait AdminBackend: Send + Sync {
     /// `getClusterParameter: name`.
     fn parameter(&self, name: &str) -> Answer;
     /// `setClusterParameter: {name: value}`.
-    fn set_parameter(&self, name: &str, value: Document) -> Answer;
+    /// Audited with `caller`, the port's user (`None`: a node of the cluster or without TLS).
+    fn set_parameter(&self, name: &str, value: Document, caller: Option<&UserName>) -> Answer;
     /// A node enrollment token valid for `ttl` (013 FR-005): `{token}`.
     fn create_token(&self, ttl: Duration) -> Answer;
     /// A new node key and certificate of the cluster's CA, in use at once (013 FR-006).
@@ -147,7 +148,9 @@ pub trait AdminBackend: Send + Sync {
     /// The privileges of `user`, with those of the roles it inherits; none if it does not exist.
     fn privileges(&self, user: &UserName) -> Result<Vec<Privilege>, AdminError>;
     /// A step of a backup or a restore (007 FR-021).
-    fn backup(&self, op: crate::backup::Op) -> Answer;
+    /// A restore's audit events carry `caller`, the port's user (`None`: a node of the cluster or
+    /// without TLS).
+    fn backup(&self, op: crate::backup::Op, caller: Option<&UserName>) -> Answer;
     /// `{tenants: [{_id, name}]}` (007 FR-025).
     fn tenants(&self) -> Answer;
     /// Creates tenant `name`: `{_id}`.
@@ -194,7 +197,7 @@ pub fn answer(req: &HttpRequest, caller: &Caller, b: &dyn AdminBackend) -> HttpR
         .flat_map(|role| privileges::builtin(&RoleName::new(*role, "admin")).unwrap_or_default())
         .collect();
     match b.privileges(&user) {
-        Ok(has) if authz::holds_all(&has, &needed) => route(req, b),
+        Ok(has) if authz::holds_all(&has, &needed) => route_as(req, b, Some(&user)),
         Ok(_) => refused(
             403,
             format!(
@@ -233,8 +236,19 @@ fn roles_for(path: &str) -> Vec<&'static str> {
     }
 }
 
-/// The answer of the port to `req`.
+/// The answer of the port to `req`, for a node of the cluster or a node without TLS.
 pub fn route(req: &HttpRequest, b: &dyn AdminBackend) -> HttpResponse {
+    route_as(req, b, None)
+}
+
+/// The answer of the port to `req` from `caller`, the user of its client certificate (`None`:
+/// a node of the cluster or a node without TLS), whom the audit events of a restore and of a
+/// change of a parameter name (025 lane R47).
+pub fn route_as(
+    req: &HttpRequest,
+    b: &dyn AdminBackend,
+    caller: Option<&UserName>,
+) -> HttpResponse {
     let path = req.path.as_str();
     let get = req.method == Method::Get;
     let wrong_method = || HttpResponse::text(405, "");
@@ -259,7 +273,7 @@ pub fn route(req: &HttpRequest, b: &dyn AdminBackend) -> HttpResponse {
         CERT_ROTATE if !get => json(b.rotate_certificates()),
         HEALTHZ | METRICS | HEAP | MEMORY | NODES | RANGES | TOKENS | CERT_ROTATE => wrong_method(),
         _ => {
-            if let Some(answer) = crate::backup::route(req, |op| b.backup(op)) {
+            if let Some(answer) = crate::backup::route(req, |op| b.backup(op, caller)) {
                 return answer;
             }
             if let Some(answer) = crate::admin_tenants::route(path, req, b) {
@@ -278,7 +292,7 @@ pub fn route(req: &HttpRequest, b: &dyn AdminBackend) -> HttpResponse {
                 return match req.method {
                     Method::Get => json(b.parameter(name)),
                     Method::Post => json(body_doc(req).and_then(|d| match d {
-                        Some(d) => b.set_parameter(name, d),
+                        Some(d) => b.set_parameter(name, d, caller),
                         None => Err(AdminError::bad("the parameter's value is missing")),
                     })),
                 };
@@ -523,10 +537,29 @@ impl NodeAdmin {
 
     /// Runs a command of the wire protocol on database `admin`, as a client of this node would.
     pub(crate) fn command(&self, cmd: &Document) -> Answer {
-        let mut backend = ServerBackend::new(self.handle.clone(), self.handle.node.0);
+        self.command_as(cmd, None)
+    }
+
+    /// Runs `cmd` on `admin` with the port's authority for `caller` (the user of the client
+    /// certificate; `None`: a node of the cluster or a node without TLS), and writes the audit
+    /// events it raises with that caller (025 lane R47): a `setClusterParameter` through
+    /// `/admin/config` goes to the log with its values before and after, as through a driver.
+    pub(crate) fn command_as(&self, cmd: &Document, caller: Option<&UserName>) -> Answer {
+        let mut backend =
+            ServerBackend::new(self.handle.clone(), self.handle.node.0).capturing_audit();
         let shared: &Shared = &self.handle.sessions;
         let mut ctx = Ctx { backend: &mut backend, shared, db: "admin", cmd };
-        match run_command(&mut ctx) {
+        let ran = run_command(&mut ctx);
+        let result = match &ran {
+            Some(Ok(_)) => 0,
+            Some(Err(e)) => e.code.code,
+            None => 0,
+        };
+        let events = backend.take_audit();
+        let client = teseladb_wire::commands::audit::admin_client(caller);
+        let now = crate::clock::wall_ms();
+        teseladb_wire::commands::audit::record_for(shared, &client, now, events, result);
+        match ran {
             Some(Ok(d)) => Ok(d),
             Some(Err(e))
                 if e.code.code == teseladb_wire::error::KEY_NOT_FOUND.code
@@ -1467,9 +1500,10 @@ impl AdminBackend for NodeAdmin {
         self.command(&Document::new().with(GET_CLUSTER_PARAMETER, name))
     }
 
-    fn set_parameter(&self, name: &str, value: Document) -> Answer {
-        self.command(
+    fn set_parameter(&self, name: &str, value: Document, caller: Option<&UserName>) -> Answer {
+        self.command_as(
             &Document::new().with(SET_CLUSTER_PARAMETER, Document::new().with(name, value)),
+            caller,
         )
     }
 
@@ -1501,8 +1535,8 @@ impl AdminBackend for NodeAdmin {
         Ok(Document::new().with("rotated", true))
     }
 
-    fn backup(&self, op: crate::backup::Op) -> Answer {
-        crate::backup::run_op(self, op)
+    fn backup(&self, op: crate::backup::Op, caller: Option<&UserName>) -> Answer {
+        crate::backup::run_op(self, op, caller)
     }
 
     fn privileges(&self, user: &UserName) -> Result<Vec<Privilege>, AdminError> {
@@ -2367,6 +2401,8 @@ mod tests {
     struct Fake {
         down: bool,
         calls: Mutex<Vec<String>>,
+        /// The callers that reached a backup step or a parameter change.
+        callers: Mutex<Vec<Option<String>>>,
     }
 
     impl Fake {
@@ -2410,7 +2446,8 @@ mod tests {
         fn parameter(&self, name: &str) -> Answer {
             self.called(format!("get {name}"))
         }
-        fn set_parameter(&self, name: &str, value: Document) -> Answer {
+        fn set_parameter(&self, name: &str, value: Document, caller: Option<&UserName>) -> Answer {
+            self.callers.lock().unwrap().push(caller.map(|u| u.user.clone()));
             self.called(format!("set {name} {}", value.len()))
         }
         fn create_token(&self, ttl: Duration) -> Answer {
@@ -2419,7 +2456,8 @@ mod tests {
         fn rotate_certificates(&self) -> Answer {
             self.called("rotate".into())
         }
-        fn backup(&self, op: crate::backup::Op) -> Answer {
+        fn backup(&self, op: crate::backup::Op, caller: Option<&UserName>) -> Answer {
+            self.callers.lock().unwrap().push(caller.map(|u| u.user.clone()));
             self.called(format!("backup {op:?}"))
         }
         fn api_keys(&self, cmd: &Document) -> Answer {
@@ -2686,6 +2724,27 @@ mod tests {
             ))
         );
         assert_eq!(b.calls.lock().unwrap().len(), 3, "only the allowed requests ran");
+    }
+
+    /// 025 lane R47: a restore step and a change of a parameter reach the backend with the user
+    /// of the client certificate, which their audit events name; a node of the cluster, or a
+    /// node without TLS, with none.
+    #[test]
+    fn the_caller_goes_down_to_a_restore_and_a_parameter_change() {
+        let b = Fake::default();
+        let user = Caller::User("CN=admin".to_owned());
+        let set = req(Method::Post, "/admin/config/x", r#"{"a": 1}"#);
+        let finish = req(
+            Method::Post,
+            "/admin/restore/finish",
+            r#"{"catalog": {"$binary": {"base64": "AQ==", "subType": "00"}}}"#,
+        );
+        assert_eq!(answer(&set, &user, &b).status, 200);
+        assert_eq!(answer(&finish, &user, &b).status, 200);
+        assert_eq!(answer(&set, &Caller::Open, &b).status, 200);
+        assert_eq!(answer(&finish, &Caller::Member, &b).status, 200);
+        let admin = Some("CN=admin".to_owned());
+        assert_eq!(*b.callers.lock().unwrap(), vec![admin.clone(), admin, None, None]);
     }
 
     /// 025 lane R47: a backup reads every document and a restore writes them and replaces the
