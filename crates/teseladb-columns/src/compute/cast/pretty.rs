@@ -264,7 +264,6 @@ mod tests {
     use std::rc::Rc;
 
     use crate::array;
-    use crate::array::builder::*;
     use crate::array::cast::AsArray;
     use crate::array::types::*;
     use crate::array::*;

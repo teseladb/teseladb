@@ -165,7 +165,6 @@ use std::iter::Map;
 use std::rc::Rc;
 use std::slice::Windows;
 
-use crate::array::cast::*;
 use crate::array::types::{ArrowDictionaryKeyType, ByteArrayType, ByteViewType};
 use crate::array::*;
 use crate::buffer::{ArrowNativeType, Buffer, OffsetBuffer, ScalarBuffer};
@@ -2410,7 +2409,6 @@ unsafe fn decode_column(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::array::builder::*;
     use crate::array::types::*;
     use crate::buffer::{Buffer, OffsetBuffer};
     use crate::buffer::{NullBuffer, i256};

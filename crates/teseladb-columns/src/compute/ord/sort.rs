@@ -17,7 +17,6 @@
 
 //! Defines sort kernel for `ArrayRef`
 
-use crate::array::cast::*;
 use crate::array::types::*;
 use crate::array::*;
 use crate::buffer::ArrowNativeType;

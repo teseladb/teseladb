@@ -258,6 +258,18 @@ pub mod timezone;
 mod trusted_len;
 pub mod types;
 
+// What the original adds to these paths from the crate over its column crates: the builders, the casts and the
+// iterators by name alone, the data of an array and the comparator of two arrays.
+pub use self::builder::*;
+pub use self::cast::*;
+pub use self::iterator::*;
+pub use crate::compute::cmp::{DynComparator, make_comparator};
+pub use crate::data::transform::{Capacities, MutableArrayData};
+pub use crate::data::{
+    ArrayData, ArrayDataBuilder, ArrayDataRef, BufferSpec, ByteView, DataTypeLayout,
+    MAX_INLINE_VIEW_LEN, layout,
+};
+
 #[cfg(test)]
 mod tests {
     use crate::array::builder::*;

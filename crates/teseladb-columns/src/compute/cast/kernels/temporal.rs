@@ -18,7 +18,7 @@
 //! Cast support for temporal arrays: timestamps, dates, durations,
 //! intervals, and timezones.
 
-use crate::array::{cast::*, temporal_conversions::*, timezone::Tz, types::*, *};
+use crate::array::{temporal_conversions::*, timezone::Tz, types::*, *};
 use crate::buffer::IntervalMonthDayNano;
 use crate::schema::{ArrowError, DataType, TimeUnit};
 use crate::time::{

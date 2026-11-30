@@ -1723,7 +1723,6 @@ pub fn take_record_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::array::builder::*;
     use crate::buffer::{IntervalDayTime, IntervalMonthDayNano};
     use crate::schema::{Field, Fields, Schema, TimeUnit, UnionFields};
 

@@ -22,8 +22,6 @@
 //! `RUSTFLAGS="-C target-feature=+avx2"` for example.  See the documentation
 //! [here](https://doc.rust-lang.org/stable/core/arch/) for more information.
 
-use crate::array::cast::*;
-
 use crate::array::*;
 use crate::buffer::{BooleanBuffer, MutableBuffer, NullBuffer, bit_util};
 use crate::schema::ArrowError;

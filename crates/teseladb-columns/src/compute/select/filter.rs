@@ -1249,7 +1249,6 @@ fn filter_list_view<OffsetType: OffsetSizeTrait>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::array::builder::*;
     use crate::array::cast::as_run_array;
     use crate::array::types::*;
     use crate::test_rand::{Random, StdRng, rng};

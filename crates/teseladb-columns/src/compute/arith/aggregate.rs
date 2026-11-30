@@ -17,7 +17,6 @@
 
 //! Defines aggregations over Arrow arrays.
 
-use crate::array::cast::*;
 use crate::array::iterator::ArrayIter;
 use crate::array::*;
 use crate::buffer::NullBuffer;

@@ -27,7 +27,6 @@ use std::fmt::{Debug, Display, Formatter, Write};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
-use crate::array::cast::*;
 use crate::array::temporal_conversions::*;
 use crate::array::timezone::Tz;
 use crate::array::types::*;

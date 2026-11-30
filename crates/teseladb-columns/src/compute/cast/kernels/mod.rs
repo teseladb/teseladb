@@ -70,7 +70,7 @@ use crate::time::{TimeZone, Utc};
 use std::cmp::Ordering;
 use std::rc::Rc;
 
-use crate::array::{builder::*, cast::*, temporal_conversions::*, timezone::Tz, types::*, *};
+use crate::array::{temporal_conversions::*, timezone::Tz, types::*, *};
 use crate::buffer::{ArrowNativeType, OffsetBuffer, i256};
 use crate::compute::cast::display::{ArrayFormatter, FormatOptions};
 use crate::compute::cast::parse::{

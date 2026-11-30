@@ -207,6 +207,7 @@ own	crates/teseladb-columns/src/buffer/bigint/oracle.rs
 own	crates/teseladb-columns/src/compute/cast/text_table/mod.rs
 own	crates/teseladb-columns/src/compute/cast/text_table/width.rs
 own	crates/teseladb-columns/src/compute/cast/text_table/width_tables.rs
+own	crates/teseladb-columns/src/compute/kernels.rs
 own	crates/teseladb-columns/src/compute/mod.rs
 own	crates/teseladb-columns/src/compute/numfmt/mod.rs
 own	crates/teseladb-columns/src/compute/numfmt/read.rs
@@ -214,10 +215,13 @@ own	crates/teseladb-columns/src/compute/numfmt/shortest.rs
 own	crates/teseladb-columns/src/compute/numfmt/tables.rs
 own	crates/teseladb-columns/src/compute/string/like_pattern.rs
 own	crates/teseladb-columns/src/compute/string/search.rs
+own	crates/teseladb-columns/src/datatypes.rs
+own	crates/teseladb-columns/src/error.rs
 own	crates/teseladb-columns/src/hash_table.rs
 own	crates/teseladb-columns/src/lib.rs
 own	crates/teseladb-columns/src/num.rs
 own	crates/teseladb-columns/src/num/cast.rs
+own	crates/teseladb-columns/src/record_batch.rs
 own	crates/teseladb-columns/src/test_rand.rs
 own	crates/teseladb-columns/src/test_snapshot.rs
 own	crates/teseladb-columns/src/time/clock.rs
@@ -235,5 +239,6 @@ own	crates/teseladb-columns/src/time/mod.rs
 own	crates/teseladb-columns/src/time/prelude.rs
 own	crates/teseladb-columns/src/time/text.rs
 own	crates/teseladb-columns/src/time/zone.rs
+own	crates/teseladb-columns/src/util.rs
 own	crates/teseladb-sqlparse-derive/src/lib.rs
 own	crates/teseladb-sqlparse/src/depth.rs

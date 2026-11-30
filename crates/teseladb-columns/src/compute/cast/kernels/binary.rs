@@ -17,7 +17,7 @@
 
 //! Cast support for binary, fixed-size binary and byte-view arrays.
 
-use crate::array::{builder::*, cast::*, types::*, *};
+use crate::array::{types::*, *};
 use crate::buffer::{Buffer, OffsetBuffer};
 use crate::data::{ArrayData, ByteView};
 use crate::num::{NumCast, ToPrimitive};

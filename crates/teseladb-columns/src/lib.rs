@@ -7,11 +7,18 @@ pub mod array;
 pub mod buffer;
 pub mod compute;
 pub mod data;
+pub mod datatypes;
+pub mod error;
 pub mod hash_table;
 pub mod num;
+pub mod record_batch;
 pub mod row;
 pub mod schema;
 pub mod time;
+pub mod util;
+
+pub use array::temporal_conversions;
+pub use buffer::alloc;
 
 #[cfg(test)]
 pub(crate) mod test_rand;
