@@ -52,6 +52,19 @@ fn a_declared_sql_schema_blocks_the_downgrade_of_the_feature_version() {
 }
 
 #[test]
+fn a_non_voting_node_blocks_the_downgrade_of_the_feature_version() {
+    let mut m = Mem::new();
+    m.non_voting = vec!["node3.cluster:27018".to_owned()];
+    let r = m.run("admin", json(DOWNGRADE));
+    assert_eq!(field(&r, "codeName"), &Value::from("CannotDowngrade"), "{r:?}");
+    let msg = "Cannot downgrade the cluster while it has non-voting nodes. Start them without --non-voting, or give them votes with replSetReconfig, before downgrading. Non-voting nodes: node3.cluster:27018.";
+    assert_eq!(field(&r, "errmsg"), &Value::from(msg));
+    // Nothing changed: the cluster stays on the latest version, and goes down once none is left.
+    m.non_voting.clear();
+    ok(&mut m, "admin", DOWNGRADE);
+}
+
+#[test]
 fn the_downgrade_takes_away_the_schemas_of_a_validator_or_a_sample() {
     let mut m = Mem::new();
     ok(&mut m, "db", r#"{"create":"sampled"}"#);

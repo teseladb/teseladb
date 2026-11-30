@@ -172,6 +172,18 @@ fn check_downgrade<B: Backend + ?Sized>(
     if !error_and_log && !constraint {
         return Ok(());
     }
+    // A non-voting node is recorded in Group 0's newest format, which the version before does
+    // not read (025 FR-056): leaving the latest version waits until none is left.
+    if constraint {
+        let hosts = backend.non_voting_hosts()?;
+        if !hosts.is_empty() {
+            let msg = format!(
+                "Cannot downgrade the cluster while it has non-voting nodes. Start them without --non-voting, or give them votes with replSetReconfig, before downgrading. Non-voting nodes: {}.",
+                hosts.join(", ")
+            );
+            return Err(CommandError::new(CANNOT_DOWNGRADE, msg));
+        }
+    }
     for (ns, c) in backend.collections()? {
         let options = Document::from(RawDoc::from_bytes(&c.options)?);
         if options.get("viewOn").is_some() {
