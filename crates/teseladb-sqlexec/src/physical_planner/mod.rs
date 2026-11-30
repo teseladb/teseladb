@@ -24,7 +24,7 @@ use teseladb_sqlplan::common::{Result, TableReference};
 use teseladb_sqlplan::expr::LogicalPlan;
 use teseladb_sqlplan::expr::physical_planning_context::ScalarSubqueryResults;
 
-pub use instantiate::ScanFactory;
+pub use instantiate::{ScanFactory, TOP_K_MAX_ROWS};
 pub use lower::{Ranges, create_physical_plan};
 
 use crate::aggregate::AggregateMode;

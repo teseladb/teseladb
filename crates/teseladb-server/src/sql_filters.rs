@@ -26,7 +26,7 @@ use teseladb_columns::array::{Array, BooleanArray};
 use teseladb_columns::compute::select::filter::filter_record_batch;
 use teseladb_columns::datatypes::{DataType, Schema};
 use teseladb_columns::record_batch::RecordBatch;
-use teseladb_sqlexec::fragment::{ExprSpec, FragmentSpec, Literal};
+use teseladb_sqlexec::fragment::{ExprSpec, FragmentSpec, Literal, OrderSpec, PartialSpec};
 use teseladb_sqlexec::join::{KeyBounds, MOST_IN_VALUES};
 use teseladb_sqlexec::physical_expr::PhysicalExpr;
 use teseladb_sqlexec::physical_expr::expressions::{
@@ -293,19 +293,57 @@ impl DynamicFilter {
         }
     }
 
+    /// Whether this filter takes the place of `older` in a fragment: both are one bound on the same side of the same
+    /// column, as the threshold of a top-k comes again each time it tightens (025 FR-052). Keeping only the newer one
+    /// keeps the filters of a fragment few; either alone keeps every row a top-k or a join could take.
+    #[must_use]
+    pub fn supersedes(&self, older: &DynamicFilter) -> bool {
+        let side = |f: &DynamicFilter| match (&f.low, &f.high, &f.values) {
+            (Some(_), None, None) => Some(false),
+            (None, Some(_), None) => Some(true),
+            _ => None,
+        };
+        self.column == older.column && side(self).is_some() && side(self) == side(older)
+    }
+
     /// The same filter on the column of `spec`'s scan whose values the fragment's column takes, when the fragment may
     /// drop the rows it rules out as soon as its scan reads them: it sends its rows as they are read (no partial
     /// half, no limit), and its column is a scan column, by name or through a projection that only names it. `None`
     /// otherwise: the filter applies to what the fragment sends.
     #[must_use]
+    ///
+    /// Under a partial half, a filter goes to the scan too where the rows it drops could change nothing of what the
+    /// coordinator gives: on a key of the groups of a partial aggregation (a group ruled out is ruled out whole), and
+    /// on the first key of a partial top-k that puts nulls last, which is where a top-k's threshold comes (a row past
+    /// the coordinator's worst row enters no top-k; the coordinator sends a join's bounds only to leaves without a
+    /// partial half).
+    #[must_use]
     pub fn on_scan(&self, spec: &FragmentSpec) -> Option<DynamicFilter> {
-        if spec.partial.is_some() || spec.scan.limit.is_some() {
+        if spec.scan.limit.is_some() {
             return None;
         }
+        // The column of the rows the partial half reads.
+        let read = match &spec.partial {
+            None => self.column.as_str(),
+            Some(PartialSpec::Aggregate { group_by, .. }) => {
+                match group_by.iter().find(|(name, _)| *name == self.column)? {
+                    (_, ExprSpec::Column(column)) => column.as_str(),
+                    _ => return None,
+                }
+            }
+            Some(PartialSpec::TopK { order, .. }) => match order.first()? {
+                OrderSpec { expr: ExprSpec::Column(column), nulls_first: false, .. }
+                    if *column == self.column =>
+                {
+                    column.as_str()
+                }
+                _ => return None,
+            },
+        };
         let column = if spec.project.is_empty() {
-            spec.scan.columns.iter().find(|c| **c == self.column)?
+            spec.scan.columns.iter().find(|c| **c == read)?
         } else {
-            match spec.project.iter().find(|(name, _)| *name == self.column)? {
+            match spec.project.iter().find(|(name, _)| *name == read)? {
                 (_, ExprSpec::Column(column)) => column,
                 _ => return None,
             }

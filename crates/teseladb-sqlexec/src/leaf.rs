@@ -18,6 +18,9 @@ use teseladb_sqlplan::common::Result;
 use teseladb_sqlplan::common::SqlError;
 
 use crate::driver::{Node, PlanStats};
+use crate::dynamic_targets::{
+    Target, Want, fan_out, keyed_targets, leaf_targets, top_k_column, unique_name, wants_of_inputs,
+};
 use crate::fragment::{
     AggregateSpec as FragmentAggregate, ExprSpec, FragmentSpec, OrderSpec, PartialSpec, PartialTop,
 };
@@ -28,10 +31,16 @@ use crate::keyed::{KeyedCut, keyed_cut};
 use crate::operator::Operator;
 use crate::physical_expr::aggregate::AggregateFunctionExpr;
 use crate::physical_expr::{PhysicalExpr, conjunction};
+use crate::physical_planner::TOP_K_MAX_ROWS;
 use crate::physical_planner::{
     AggregateLimit, AggregateSpec, HashJoinSpec, OperatorSpec, PhysicalPlan, ScanFactory, ScanSpec,
 };
 use crate::stage::split_aggregate;
+use crate::topk::TopK;
+
+/// The tag of a top-k's threshold among the filters [`spread_wanting`] follows: nothing above a top-k passes it, so
+/// below one its threshold is the only filter of a top-k.
+const TOP_K_TAG: usize = 0;
 
 /// A leaf of a plan as its fragments run it.
 #[derive(Debug, Clone)]
@@ -129,6 +138,13 @@ pub trait LeafFactory: ScanFactory {
     /// its build side's keys: to the fragments of that leaf, as dynamic filters on the columns the bounds name (025
     /// FR-052). `None` (the default): the fragments get none.
     fn last_gather_filters(&mut self) -> Option<BoundsSink> {
+        None
+    }
+
+    /// Where an operator above the keyed stage the last [`LeafFactory::gather_keyed`] opened sends a dynamic filter
+    /// for the fragments of the stage's input `input` (the threshold of a top-k by a column that comes from it), on
+    /// the column of what they send the bounds name (025 FR-052). `None` (the default): they get none.
+    fn last_keyed_filters(&mut self, _input: usize) -> Option<BoundsSink> {
         None
     }
 }
@@ -390,12 +406,64 @@ fn spread(
     batch_rows: u32,
     counting: &mut Option<Counting>,
 ) -> Result<Node> {
+    Ok(spread_wanting(plan, leaves, batch_rows, counting, &[])?.0)
+}
+
+/// The top-k of `op`, a sort with a limit over rows of `schema`, that sends its threshold to `sink` (025 FR-052), when
+/// its first key is a column a filter can name and puts nulls last; `None` otherwise, and the plan builds it.
+fn top_k_with_threshold(
+    op: &OperatorSpec,
+    schema: &SchemaRef,
+    sink: Option<BoundsSink>,
+) -> Result<Option<Box<dyn Operator>>> {
+    let (OperatorSpec::Sort { exprs, fetch: Some(fetch) }, Some(sink)) = (op, sink) else {
+        return Ok(None);
+    };
+    if *fetch == 0 || *fetch > TOP_K_MAX_ROWS {
+        return Ok(None);
+    }
+    let Some((column, descending)) = top_k_column(exprs) else { return Ok(None) };
+    if unique_name(schema, column).is_none() {
+        return Ok(None);
+    }
+    let top = TopK::try_new(exprs.clone(), Rc::clone(schema), *fetch)?;
+    Ok(Some(Box::new(top.with_threshold(column, descending, sink))))
+}
+
+/// [`spread`] of `plan` when the operators above it want dynamic filters on the columns `wants` of its output (025
+/// FR-052, [`crate::dynamic_targets`]): the node, and where each of those filters reaches the fragments of a leaf or
+/// a keyed stage below.
+fn spread_wanting(
+    plan: &PhysicalPlan,
+    leaves: &mut dyn LeafFactory,
+    batch_rows: u32,
+    counting: &mut Option<Counting>,
+    wants: &[Want],
+) -> Result<(Node, Vec<Target>)> {
     if let Some(cut) = keyed_cut(plan, &*leaves, batch_rows) {
-        return Ok(Node::leaf(leaves.gather_keyed(&cut)?));
+        let node = Node::leaf(leaves.gather_keyed(&cut)?);
+        let targets = keyed_targets(&cut, wants)
+            .into_iter()
+            .filter_map(|(input, tag, column)| {
+                Some(Target { tag, column, sink: leaves.last_keyed_filters(input)? })
+            })
+            .collect();
+        return Ok((node, targets));
     }
     if let Some(cut) = leaf_cut(plan, leaves, batch_rows) {
         let gathered = Node::leaf(leaves.gather(&cut)?);
-        let Some(above) = cut.above else { return Ok(gathered) };
+        let named = leaf_targets(&cut, wants);
+        // A top-k over the gathered rows sends its threshold to the same fragments.
+        let top_k = matches!(&cut.above, Some(OperatorSpec::Sort { fetch: Some(_), .. }));
+        let sink = if named.is_empty() && !top_k { None } else { leaves.last_gather_filters() };
+        let targets = match &sink {
+            Some(sink) => named
+                .into_iter()
+                .map(|(tag, column)| Target { tag, column, sink: sink.clone() })
+                .collect(),
+            None => Vec::new(),
+        };
+        let Some(above) = cut.above else { return Ok((gathered, targets)) };
         let input = PhysicalPlan {
             op: OperatorSpec::Values { schema: Rc::clone(&cut.schema), batches: Vec::new() },
             inputs: Vec::new(),
@@ -408,21 +476,47 @@ fn spread(
             schema: Rc::clone(&plan.schema),
             rows: plan.rows,
         };
-        let node = top.instantiate_over(vec![gathered], leaves)?;
-        return Ok(counted(node, &top.op, counting));
+        let node = match top_k_with_threshold(&top.op, &cut.schema, sink)? {
+            Some(op) => Node::new(op, vec![gathered]),
+            None => top.instantiate_over(vec![gathered], leaves)?,
+        };
+        return Ok((counted(node, &top.op, counting), targets));
     }
     if let OperatorSpec::HashJoin(join) = &plan.op
         && drops_unmatched_probe_rows(join.kind, join.build, join.null_equal, join.null_aware)
     {
-        return spread_join(plan, join, leaves, batch_rows, counting);
+        return spread_join(plan, join, leaves, batch_rows, counting, wants);
     }
-    let children = plan
-        .inputs
-        .iter()
-        .map(|input| spread(input, leaves, batch_rows, counting))
-        .collect::<Result<Vec<_>>>()?;
+    if let OperatorSpec::Sort { exprs, fetch: Some(_) } = &plan.op
+        && let (Some((column, _)), Some(input)) = (top_k_column(exprs), plan.inputs.first())
+    {
+        // A top-k over rows the coordinator makes (a join, an aggregation): its threshold follows its first key down
+        // to the leaves it comes from. Nothing above passes a top-k.
+        let tag = TOP_K_TAG;
+        let (child, reached) =
+            spread_wanting(input, leaves, batch_rows, counting, &[Want { tag, column }])?;
+        let mine: Vec<(usize, Target)> = reached
+            .into_iter()
+            .filter(|target| target.tag == tag)
+            .map(|target| (0, target))
+            .collect();
+        let sink = (!mine.is_empty()).then(|| fan_out(mine));
+        let node = match top_k_with_threshold(&plan.op, &input.schema, sink)? {
+            Some(op) => Node::new(op, vec![child]),
+            None => plan.instantiate_over(vec![child], leaves)?,
+        };
+        return Ok((counted(node, &plan.op, counting), Vec::new()));
+    }
+    let below = wants_of_inputs(plan, wants);
+    let mut children = Vec::with_capacity(plan.inputs.len());
+    let mut targets = Vec::new();
+    for (input, wants) in plan.inputs.iter().zip(&below) {
+        let (child, reached) = spread_wanting(input, leaves, batch_rows, counting, wants)?;
+        children.push(child);
+        targets.extend(reached);
+    }
     let node = plan.instantiate_over(children, leaves)?;
-    Ok(counted(node, &plan.op, counting))
+    Ok((counted(node, &plan.op, counting), targets))
 }
 
 /// [`spread`] of a hash join `join` (the operator of `plan`) that the coordinator runs and whose unmatched probe rows
@@ -435,27 +529,33 @@ fn spread_join(
     leaves: &mut dyn LeafFactory,
     batch_rows: u32,
     counting: &mut Option<Counting>,
-) -> Result<Node> {
+    wants: &[Want],
+) -> Result<(Node, Vec<Target>)> {
     let probe = match join.build {
         crate::join::BuildSide::Left => 1,
         crate::join::BuildSide::Right => 0,
     };
+    // The filters an operator above wants go on to the side their columns come from.
+    let below = wants_of_inputs(plan, wants);
     let mut children = Vec::with_capacity(plan.inputs.len());
+    let mut targets = Vec::new();
     let mut sink = None;
-    for (index, input) in plan.inputs.iter().enumerate() {
+    for ((index, input), wants) in plan.inputs.iter().enumerate().zip(&below) {
         // The leaf `spread` gathers for this input, if any: no keyed stage is tried first and its cut has nothing
         // above it, so the join reads the fragments' rows themselves, with the column names they send.
         let gathered = index == probe
             && keyed_cut(input, &*leaves, batch_rows).is_none()
             && leaf_cut(input, &*leaves, batch_rows).is_some_and(|cut| cut.above.is_none());
-        children.push(spread(input, leaves, batch_rows, counting)?);
+        let (child, reached) = spread_wanting(input, leaves, batch_rows, counting, wants)?;
+        children.push(child);
+        targets.extend(reached);
         if gathered {
             sink = leaves.last_gather_filters();
         }
     }
     let Some(sink) = sink else {
         let node = plan.instantiate_over(children, leaves)?;
-        return Ok(counted(node, &plan.op, counting));
+        return Ok((counted(node, &plan.op, counting), targets));
     };
     let joined = PhysicalPlan {
         op: OperatorSpec::HashJoin(HashJoinSpec { bounds: Some(sink), ..join.clone() }),
@@ -464,5 +564,5 @@ fn spread_join(
         rows: plan.rows,
     };
     let node = joined.instantiate_over(children, leaves)?;
-    Ok(counted(node, &plan.op, counting))
+    Ok((counted(node, &plan.op, counting), targets))
 }

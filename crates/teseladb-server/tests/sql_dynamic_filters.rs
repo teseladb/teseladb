@@ -358,3 +358,69 @@ fn the_pieces_that_leave_after_a_filter_carry_it_and_send_only_what_it_keeps() {
     // The pieces that left before it hold numbers under the bound: every number sent is one the filter keeps, once.
     assert_eq!(exchange.numbers(), (0..5_000).collect::<Vec<_>>());
 }
+
+/// 025 FR-052: the threshold of a top-k comes again each time it tightens; the fragment keeps the newest one on that
+/// side of that column, and keeps a join's bounds beside it.
+#[test]
+fn a_tighter_threshold_of_a_top_k_takes_the_place_of_the_one_before() {
+    let mut host = Host::new(10_000, 1_000);
+    let mut fragment =
+        FragmentRun::open(COORDINATOR, frame(&spec(OutKind::Gather, 1), 0), &mut host)
+            .expect("opened");
+    let send = |fragment: &mut FragmentRun, filter: &DynamicFilter| {
+        let frame = SqlFrame::Filter {
+            statement: STATEMENT,
+            fragment: 0,
+            column: filter.column.clone(),
+            filter: filter.encode().expect("encoded"),
+        };
+        fragment.on_frame(&frame).expect("taken");
+    };
+    let join = filter("n", Some(Literal::Int64(10)), Some(Literal::Int64(9_000)));
+    let first = filter("n", None, Some(Literal::Int64(700)));
+    let tighter = filter("n", None, Some(Literal::Int64(40)));
+    let least = filter("n", Some(Literal::Int64(3)), None);
+    send(&mut fragment, &join);
+    send(&mut fragment, &first);
+    send(&mut fragment, &tighter);
+    send(&mut fragment, &least);
+    assert_eq!(fragment.filters(), &[join, tighter, least]);
+    assert!(filter("n", None, Some(Literal::Int64(1))).supersedes(&first));
+    assert!(!filter("m", None, Some(Literal::Int64(1))).supersedes(&first));
+    assert!(!filter("n", Some(Literal::Int64(1)), None).supersedes(&first));
+}
+
+/// 025 FR-052: under a partial half, a filter reaches the scan only where what it drops changes nothing the
+/// coordinator gives: on a key of the groups of a partial aggregation, and on the first key of a partial top-k that
+/// puts nulls last (where a top-k's threshold comes); never under a limit.
+#[test]
+fn a_filter_reaches_the_scan_under_a_partial_half_only_where_it_drops_whole_groups_or_rows_past_a_top_k()
+ {
+    use teseladb_sqlexec::fragment::{ExprSpec, OrderSpec, PartialSpec};
+    let bound = filter("n", None, Some(Literal::Int64(40)));
+    let order = |nulls_first, column: &str| PartialSpec::TopK {
+        order: vec![OrderSpec {
+            expr: ExprSpec::Column(column.into()),
+            descending: false,
+            nulls_first,
+        }],
+        limit: 5,
+    };
+    let mut top = spec(OutKind::Gather, 1);
+    top.partial = Some(order(false, "n"));
+    assert_eq!(bound.on_scan(&top), Some(bound.clone()));
+    top.partial = Some(order(true, "n"));
+    assert_eq!(bound.on_scan(&top), None);
+    let mut grouped = spec(OutKind::Gather, 1);
+    grouped.partial = Some(PartialSpec::Aggregate {
+        group_by: vec![("g".into(), ExprSpec::Column("n".into()))],
+        aggregates: Vec::new(),
+        top: None,
+    });
+    let on_group = filter("g", Some(Literal::Int64(1)), None);
+    assert_eq!(on_group.on_scan(&grouped).map(|f| f.column), Some("n".to_owned()));
+    assert_eq!(bound.on_scan(&grouped), None, "n is no key of the groups it sends");
+    let mut limited = spec(OutKind::Gather, 1);
+    limited.scan.limit = Some(10);
+    assert_eq!(bound.on_scan(&limited), None);
+}

@@ -14,12 +14,13 @@ use teseladb_columns::datatypes::SchemaRef;
 use teseladb_columns::record_batch::RecordBatch;
 use teseladb_columns::row::OwnedRow;
 use teseladb_sqlplan::common::utils::memory::RecordBatchMemoryCounter;
-use teseladb_sqlplan::common::{Result, SqlError};
+use teseladb_sqlplan::common::{Result, ScalarValue, SqlError};
 use teseladb_sqlplan::physical_common::sort_expr::PhysicalSortExpr;
 
 use crate::budget::Budget;
 use crate::cut::{rows_bytes, rows_within};
 use crate::error;
+use crate::join::{BoundsSink, KeyBounds};
 use crate::operator::{Batch, InputId, Inputs, Operator, StatementEnv, Step};
 use crate::sort::keys::SortKeys;
 
@@ -36,6 +37,19 @@ struct Entry {
     row: usize,
 }
 
+/// Where a top-k sends its threshold (025 FR-052): the value of its first key in its worst row, each time a better row
+/// replaces that one once the heap is full, as the bound a row must not pass to still enter.
+#[derive(Debug)]
+struct Threshold {
+    /// The column of the first key in the input.
+    column: usize,
+    /// Whether the first key orders descending: the threshold is then a least bound, else a greatest one.
+    descending: bool,
+    sink: BoundsSink,
+    /// The row (by its order of arrival) whose value was sent last.
+    sent: Option<u64>,
+}
+
 /// The first `k` rows of its input in the order of its keys.
 #[derive(Debug)]
 pub struct TopK {
@@ -48,6 +62,7 @@ pub struct TopK {
     seq: u64,
     pending: Option<(Batch, usize)>,
     output: Option<VecDeque<Batch>>,
+    threshold: Option<Threshold>,
 }
 
 impl TopK {
@@ -64,7 +79,43 @@ impl TopK {
             seq: 0,
             pending: None,
             output: None,
+            threshold: None,
         })
+    }
+
+    /// The same top-k, which sends to `sink` the value of its first key, the column `column` of its input, in its
+    /// worst row each time that row changes once the heap is full (025 FR-052): a greatest bound when the key orders
+    /// ascending, a least one when it orders descending. The key must put nulls last
+    /// ([`crate::dynamic_targets::top_k_column`]): a null row then never enters a full heap. A null worst row sends
+    /// nothing.
+    pub fn with_threshold(mut self, column: usize, descending: bool, sink: BoundsSink) -> Self {
+        self.threshold = Some(Threshold { column, descending, sink, sent: None });
+        self
+    }
+
+    /// Sends the value of the first key of the worst row of a full heap when that row is not the one last sent.
+    fn send_threshold(&mut self) -> Result<()> {
+        let Self { threshold, heap, batches, k, schema, .. } = self;
+        let Some(threshold) = threshold else { return Ok(()) };
+        if heap.len() < *k {
+            return Ok(());
+        }
+        let Some(top) = heap.peek() else { return Ok(()) };
+        if threshold.sent == Some(top.seq) {
+            return Ok(());
+        }
+        let Some((batch, _)) = batches.get(&top.batch) else { return Ok(()) };
+        let value = ScalarValue::try_from_array(batch.column(threshold.column), top.row)?;
+        threshold.sent = Some(top.seq);
+        if value.is_null() {
+            return Ok(());
+        }
+        let column = schema.field(threshold.column).name().clone();
+        let (low, high) =
+            if threshold.descending { (Some(value), None) } else { (None, Some(value)) };
+        let bounds = KeyBounds { column, low, high, values: None };
+        (threshold.sink.0)(std::slice::from_ref(&bounds));
+        Ok(())
     }
 
     /// The worst key the heap keeps once it is full: a row whose key is not better cannot enter.
@@ -128,6 +179,8 @@ impl TopK {
             self.next_batch += 1;
             self.batches.insert(id, (slice, uses));
         }
+        // The worst row may have changed: the fragments still reading hear its value (025 FR-052).
+        self.send_threshold()?;
         if self.batches.len() > MAX_BATCHES || self.retained_rows() > 2 * self.k.max(env.batch_rows)
         {
             self.compact()?;
@@ -286,5 +339,90 @@ mod tests {
 
         assert!(whole.held() > 8_000);
         assert_eq!(sliced.held(), whole.held());
+    }
+
+    /// 025 FR-052: once the heap is full, each better row that replaces the worst sends the worst row's first key as
+    /// a bound (greatest when ascending, least when descending), tighter each time, never past the k-th value; the
+    /// rows given do not change.
+    #[test]
+    fn a_full_heap_sends_its_worst_key_as_a_bound_each_time_it_tightens() {
+        use std::cell::RefCell;
+
+        use teseladb_columns::account::MemoryAccount;
+        use teseladb_columns::array::Array;
+
+        use crate::driver::{Driver, Node};
+        use crate::source::BatchSource;
+
+        let schema = Rc::new(Schema::new(vec![Field::new("n", DataType::Int64, true)]));
+        // 0..1000 in a scattered order, with nulls, in ten batches.
+        let values: Vec<Option<i64>> = (0..1_000i64)
+            .map(|i| if i % 97 == 0 { None } else { Some((i * 389) % 1_000) })
+            .collect();
+        let batches: Vec<RecordBatch> = values
+            .chunks(100)
+            .map(|chunk| {
+                let n: ArrayRef = Rc::new(Int64Array::from(chunk.to_vec()));
+                RecordBatch::try_new(Rc::clone(&schema), vec![n]).expect("a batch")
+            })
+            .collect();
+        let env = StatementEnv::new(0, 7, MemoryAccount::new(1 << 30));
+        for descending in [false, true] {
+            let sent: Rc<RefCell<Vec<KeyBounds>>> = Rc::default();
+            let into = Rc::clone(&sent);
+            let sink = BoundsSink(Rc::new(move |bounds: &[KeyBounds]| {
+                into.borrow_mut().extend_from_slice(bounds);
+            }));
+            let order = vec![PhysicalSortExpr {
+                expr: col("n", &schema).expect("n"),
+                options: SortOptions { descending, nulls_first: false },
+            }];
+            let top = TopK::try_new(order, Rc::clone(&schema), 5)
+                .expect("a top-k")
+                .with_threshold(0, descending, sink);
+            let source =
+                Node::leaf(Box::new(BatchSource::new(Rc::clone(&schema), batches.clone())));
+            let mut root = Node::new(Box::new(top), vec![source]);
+            let out = Driver::with_units(&env, 37).run(&mut root).expect("rows");
+            let given: Vec<i64> = out
+                .iter()
+                .flat_map(|b| {
+                    b.column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .expect("ints")
+                        .values()
+                        .to_vec()
+                })
+                .collect();
+            let mut present: Vec<i64> = values.iter().flatten().copied().collect();
+            present.sort_unstable();
+            if descending {
+                present.reverse();
+            }
+            assert_eq!(given, present[..5].to_vec(), "descending {descending}");
+            let sent = sent.borrow();
+            assert!(sent.len() >= 2, "it tightened more than once: {sent:?}");
+            let bound = |bounds: &KeyBounds| {
+                assert_eq!(bounds.column, "n");
+                assert_eq!(bounds.values, None);
+                let (value, other) = if descending {
+                    (&bounds.low, &bounds.high)
+                } else {
+                    (&bounds.high, &bounds.low)
+                };
+                assert_eq!(*other, None);
+                match value {
+                    Some(ScalarValue::Int64(Some(v))) => *v,
+                    other => panic!("an integer bound: {other:?}"),
+                }
+            };
+            let each: Vec<i64> = sent.iter().map(bound).collect();
+            // Tighter each time, and never past the k-th value.
+            for pair in each.windows(2) {
+                assert!(if descending { pair[0] < pair[1] } else { pair[0] > pair[1] }, "{each:?}");
+            }
+            assert_eq!(each.last().copied(), Some(present[4]));
+        }
     }
 }
