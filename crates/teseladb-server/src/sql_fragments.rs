@@ -724,7 +724,8 @@ impl FragmentRun {
             let error = coded::max_time_expired("the statement's deadline passed in a fragment");
             return self.fail(&error, out);
         }
-        if !host.is_alive(self.coordinator) {
+        // The decision is the simulator's too (`teseladb_sqlexec::remote_end`).
+        if teseladb_sqlexec::remote_end::ends_without_coordinator(host.is_alive(self.coordinator)) {
             return self.end(Outcome::Cancelled);
         }
         if !self.announced {

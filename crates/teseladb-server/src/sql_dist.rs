@@ -498,11 +498,12 @@ impl Retry<'_> {
             let failed = self.senders.get(&fragment).copied().unwrap_or(NodeId(0));
             return replica::retry_replica(pref, &entry, (self.me, tags), self.gone, failed);
         }
-        entry
-            .leader_hint
-            .into_iter()
-            .chain(entry.voters.iter().copied())
-            .find(|node| !self.gone.contains(node))
+        // The choice is the simulator's too (`teseladb_sqlexec::attempt_node`).
+        teseladb_sqlexec::attempt_node::next_attempt_node(
+            entry.leader_hint,
+            &entry.voters,
+            self.gone,
+        )
     }
 }
 

@@ -55,11 +55,9 @@ pub fn replica_mark(now: Hlc) -> Hlc {
 /// wait for the leaders' lag, and under the other modes go to the leader.
 #[must_use]
 pub fn replica_statement_mark(command: Option<ReadMark>, after: Option<Hlc>, now: Hlc) -> Hlc {
-    let closed = replica_mark(now);
-    match command {
-        Some(given) if given.uncertain_to.is_none() => given.at,
-        _ => after.map_or(closed, |after| after.max(closed)),
-    }
+    // The choice is the simulator's too (`teseladb_sqlexec::statement_mark`).
+    let given = command.filter(|given| given.uncertain_to.is_none()).map(|given| given.at);
+    teseladb_sqlexec::statement_mark::replica_statement_mark(given, after, replica_mark(now))
 }
 
 /// The node whose replica of range `e` a fragment of a statement with `pref` reads: the first replica the preference

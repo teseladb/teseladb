@@ -664,7 +664,7 @@ impl RangeView {
             return None;
         }
         // Above what it applied, up to the closed mark, no write the view lacks can be at or below `at`.
-        if at > self.closed {
+        if !crate::closed_ts::view_serves_at(at, self.closed) {
             Decline::Early.count();
             return None;
         }

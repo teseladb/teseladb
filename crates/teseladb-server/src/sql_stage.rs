@@ -378,7 +378,7 @@ fn drive(
             return Err(max_time_expired("the statement's deadline passed in a keyed stage"));
         }
         // Its coordinator lost: nobody takes what it gives, and nobody ends it (025 FR-025).
-        if !peers.is_alive(coordinator) {
+        if teseladb_sqlexec::remote_end::ends_without_coordinator(peers.is_alive(coordinator)) {
             return Ok(false);
         }
         // A wait of the sender for credit counts once, when it starts (FR-086).

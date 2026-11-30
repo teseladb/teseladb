@@ -27,11 +27,12 @@ impl ServerBackend {
     /// What a leader answered, as any read of the range (no leader within the statement's time, a range that moved
     /// on and on).
     pub fn linearizable_mark(&mut self, keys: &[Vec<u8>]) -> Result<Hlc, CommandError> {
-        let mut mark = self.cluster_mark();
+        let clock = self.cluster_mark();
+        let mut leaders = Vec::with_capacity(keys.len());
         for key in keys {
             let build = |_: &RouteEntry, _| confirm_at_leader(key);
             match self.data(key, true, build)? {
-                (_, RemoteReply::Value { ts, .. }) => mark = mark.max(ts),
+                (_, RemoteReply::Value { ts, .. }) => leaders.push(ts),
                 _ => {
                     return Err(CommandError::new(
                         INTERNAL_ERROR,
@@ -40,6 +41,8 @@ impl ServerBackend {
                 }
             }
         }
+        // The choice is the simulator's too (`teseladb_sqlexec::statement_mark`).
+        let mark = teseladb_sqlexec::statement_mark::linearizable_statement_mark(clock, leaders);
         self.observe_mark(mark);
         Ok(mark)
     }
