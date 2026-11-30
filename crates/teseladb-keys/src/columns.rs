@@ -322,6 +322,23 @@ pub struct ColumnsBuilder {
     seen: Vec<bool>,
     /// The nested paths, when the writer keeps them.
     paths: Option<Paths>,
+    /// No piece changes how a document goes in (no nested paths, dictionaries or wide blocks):
+    /// [`ColumnsBuilder::add`] takes the path of the blocks written before the pieces, decided
+    /// once for the block instead of per field of every document.
+    plain: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Documents this thread's builders took through the path with pieces
+    /// ([`ColumnsBuilder::add`]); a writer with the pieces off never adds to it.
+    static ADDED_WITH_PIECES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many documents went into column blocks through the path with pieces on this thread.
+#[cfg(test)]
+fn added_with_pieces() -> u64 {
+    ADDED_WITH_PIECES.with(std::cell::Cell::get)
 }
 
 impl Default for ColumnsBuilder {
@@ -344,6 +361,7 @@ impl ColumnsBuilder {
             spoiled: false,
             seen: Vec::new(),
             paths: pieces.nested.then(Paths::default),
+            plain: !pieces.nested && !pieces.dictionary && !pieces.wide,
         }
     }
 
@@ -379,6 +397,51 @@ impl ColumnsBuilder {
         let row = self.docs;
         self.docs += 1;
         self.seen.iter_mut().for_each(|s| *s = false);
+        // Decided once per block (MQLR row 5): with the pieces off, nothing per field checks them.
+        if self.plain {
+            self.add_plain(doc, row);
+        } else {
+            self.add_with_pieces(doc, row);
+        }
+    }
+
+    /// [`ColumnsBuilder::add`] with no piece that changes how a document goes in: the blocks of
+    /// before the pieces, byte for byte.
+    fn add_plain(&mut self, doc: RawDoc<'_>, row: usize) {
+        for (name, value, bytes) in doc.elements() {
+            let at = match self.names.iter().position(|n| n == name) {
+                Some(at) => at,
+                None if self.names.len() < MAX_NAMES => {
+                    self.names.push(name.to_owned());
+                    self.fields.push(Building::new());
+                    self.seen.push(false);
+                    self.names.len() - 1
+                }
+                None => {
+                    self.all_names = false;
+                    continue;
+                }
+            };
+            if std::mem::replace(&mut self.seen[at], true) {
+                self.spoiled = true;
+                return;
+            }
+            let f = &mut self.fields[at];
+            if !f.usable {
+                continue;
+            }
+            if !fits(&value, bytes) {
+                f.drop_column();
+                continue;
+            }
+            f.push(row, &value, bytes);
+        }
+    }
+
+    /// [`ColumnsBuilder::add`] with nested paths, dictionaries or wide blocks.
+    fn add_with_pieces(&mut self, doc: RawDoc<'_>, row: usize) {
+        #[cfg(test)]
+        ADDED_WITH_PIECES.with(|n| n.set(n.get() + 1));
         for (name, value, bytes) in doc.elements() {
             if let Some(paths) = &mut self.paths {
                 paths.walking.clear();

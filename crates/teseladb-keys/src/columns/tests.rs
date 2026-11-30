@@ -403,6 +403,22 @@ fn a_wide_block_names_more_fields_than_a_narrow_one() {
 }
 
 #[test]
+fn a_writer_with_the_pieces_off_never_takes_the_path_of_the_pieces() {
+    // MQLR row 5: flush and compaction with the pieces off check no piece per field.
+    let docs: Vec<Document> =
+        (0..40).map(|i| Document::new().with("a", i).with("s", "x".repeat(80))).collect();
+    let before = added_with_pieces();
+    let plain = built(&docs).unwrap();
+    let with_bounds = built_with(bounds_piece(), &docs).unwrap();
+    assert_eq!(added_with_pieces(), before, "the pieces off and the bounds only: the plain path");
+    assert!(with_bounds.len() > plain.len(), "the bounds are still written");
+    // Any piece that changes how a document goes in takes the other path, with the same bytes
+    // for documents that use none of them.
+    assert_eq!(built_with(Pieces::ALL, &docs).unwrap(), plain);
+    assert_eq!(added_with_pieces(), before + 40);
+}
+
+#[test]
 fn blocks_that_use_no_piece_are_written_as_before_the_pieces() {
     let docs = [
         Document::new().with("a", 1).with("s", "x".repeat(80)).with("o", Document::new()),
