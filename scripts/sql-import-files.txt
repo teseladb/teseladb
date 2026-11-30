@@ -968,6 +968,7 @@ own	crates/teseladb-sqlplan/src/stats.rs
 own	crates/teseladb-sqlplan/tests/support/optimizer/evaluator.rs
 own	crates/teseladb-sqlplan/tests/support/optimizer/functions.rs
 own	crates/teseladb-sqltest/src/contains.rs
+own	crates/teseladb-sqltest/src/fuzz.rs
 own	crates/teseladb-sqltest/src/lib.rs
 own	crates/teseladb-sqltest/src/rand.rs
 own	crates/teseladb-sqltest/src/snapshot.rs

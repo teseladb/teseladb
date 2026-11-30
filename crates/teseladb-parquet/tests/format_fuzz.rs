@@ -1,7 +1,12 @@
 //! The reader of the format against damaged bytes (025 T134, FR-092): a damaged footer, page or file gives an
 //! error, never a panic, a hang or a reservation the file only declares.
+//!
+//! By default a fixed number of inputs from fixed seeds; `TESELADB_FUZZ_SECS=<n>` runs `n` seconds with seeds that
+//! change every batch (`scripts/fuzz-sql-24h.sh`), and `TESELADB_FUZZ_SEED` replays one seed.
 
 mod support;
+
+use std::time::Instant;
 
 use teseladb_parquet::bytes::Bytes;
 use teseladb_parquet::format::column::reader::get_typed_column_reader;
@@ -9,12 +14,20 @@ use teseladb_parquet::format::data_type::{ByteArrayType, DoubleType, Int64Type};
 use teseladb_parquet::format::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
 use teseladb_parquet::format::file::reader::FileReader;
 use teseladb_parquet::format::file::serialized_reader::{ReadOptionsBuilder, SerializedFileReader};
+use teseladb_sqltest::fuzz::{self, Budget};
 use teseladb_sqltest::rand::StdRng;
 
 use support::test_file;
 
 /// Cases per test; Miri runs a few.
-const CASES: usize = if cfg!(miri) { 8 } else { 2000 };
+const CASES: u64 = if cfg!(miri) { 8 } else { 2000 };
+
+fn budget() -> Budget {
+    Budget::parse(
+        std::env::var("TESELADB_FUZZ_SECS").ok().as_deref(),
+        std::env::var("TESELADB_FUZZ_SEED").ok().as_deref(),
+    )
+}
 
 /// The encoded metadata of a file: the bytes before its length and magic.
 fn metadata_bytes(file: &[u8]) -> &[u8] {
@@ -79,11 +92,21 @@ fn damaged_metadata_is_refused_without_a_panic() {
     let file = test_file();
     let metadata = metadata_bytes(&file).to_vec();
     assert!(ParquetMetaDataReader::decode_metadata(&metadata).is_ok());
-    let mut rng = StdRng::seed_from_u64(0x7e5e_1a00);
-    for _ in 0..CASES {
-        let damaged = damage(&metadata, &mut rng);
-        let _ = ParquetMetaDataReader::decode_metadata(&damaged);
-    }
+    let start = Instant::now();
+    fuzz::run(
+        budget(),
+        0x7e5e_1a00,
+        CASES,
+        || start.elapsed(),
+        |rng: &mut StdRng| {
+            let damaged = if rng.random_bool(0.5) {
+                damage(&metadata, rng)
+            } else {
+                fuzz::damage(rng, &metadata, 4, &metadata)
+            };
+            let _ = ParquetMetaDataReader::decode_metadata(&damaged);
+        },
+    );
 }
 
 #[test]
@@ -101,12 +124,16 @@ fn metadata_cut_anywhere_is_refused() {
 
 #[test]
 fn bytes_drawn_at_random_are_refused_as_metadata() {
-    let mut rng = StdRng::seed_from_u64(0x7e5e_1a01);
-    for _ in 0..CASES {
-        let mut bytes = vec![0u8; rng.random_range(0..512usize)];
-        rng.fill_bytes(&mut bytes);
-        let _ = ParquetMetaDataReader::decode_metadata(&bytes);
-    }
+    let start = Instant::now();
+    fuzz::run(
+        budget(),
+        0x7e5e_1a01,
+        CASES,
+        || start.elapsed(),
+        |rng: &mut StdRng| {
+            let _ = ParquetMetaDataReader::decode_metadata(&fuzz::random_bytes(rng, 512));
+        },
+    );
 }
 
 #[test]
@@ -118,29 +145,41 @@ fn a_damaged_file_reads_to_an_error_or_its_values_without_a_panic() {
     let names = (0..rows as i64).filter(|k| support::name_of(*k).is_some()).count();
     let scores = (0..rows as i64).filter(|k| support::score_of(*k).is_some()).count();
     assert_eq!(total, rows + names + scores);
-    let mut rng = StdRng::seed_from_u64(0x7e5e_1a02);
-    let mut refused = 0;
-    for _ in 0..CASES / 4 {
-        let damaged = damage(&file, &mut rng);
-        if read_all(damaged).is_err() {
-            refused += 1;
-        }
-    }
+    let mut refused = 0u64;
+    let start = Instant::now();
+    let total = fuzz::run(
+        budget(),
+        0x7e5e_1a02,
+        CASES / 4,
+        || start.elapsed(),
+        |rng: &mut StdRng| {
+            let damaged = damage(&file, rng);
+            if read_all(damaged).is_err() {
+                refused += 1;
+            }
+        },
+    );
     // The pages carry their CRC: almost every damage is found.
-    assert!(refused > CASES / 8, "{refused} damaged files refused");
+    assert!(refused * 2 > total, "{refused} of {total} damaged files refused");
 }
 
 #[test]
 fn a_damaged_footer_is_refused_when_the_file_is_opened() {
     let file = test_file();
     let footer_start = file.len() - 8 - metadata_bytes(&file).len();
-    let mut rng = StdRng::seed_from_u64(0x7e5e_1a03);
-    for _ in 0..CASES / 4 {
-        let mut damaged = file.to_vec();
-        let at = rng.random_range(footer_start..damaged.len());
-        damaged[at] = rng.random();
-        let _ = ParquetMetaDataReader::new()
-            .with_page_index_policy(PageIndexPolicy::Optional)
-            .parse_and_finish(&Bytes::from(damaged));
-    }
+    let start = Instant::now();
+    fuzz::run(
+        budget(),
+        0x7e5e_1a03,
+        CASES / 4,
+        || start.elapsed(),
+        |rng: &mut StdRng| {
+            let mut damaged = file.to_vec();
+            let at = rng.random_range(footer_start..damaged.len());
+            damaged[at] = rng.random();
+            let _ = ParquetMetaDataReader::new()
+                .with_page_index_policy(PageIndexPolicy::Optional)
+                .parse_and_finish(&Bytes::from(damaged));
+        },
+    );
 }

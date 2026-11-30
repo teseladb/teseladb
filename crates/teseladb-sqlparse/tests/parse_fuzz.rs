@@ -1,4 +1,5 @@
-//! Fuzzing of the analyser: statements of every kind, mutated (bytes flipped, cut, repeated, pieces of other
+//! Fuzzing of the analyser: statements of every kind (the ones below, the texts of the grammar's oracle and the
+//! benchmark's queries the other tests analyse), mutated (bytes flipped, cut, repeated, pieces of other
 //! statements and runs of nesting spliced in) and arbitrary bytes, which must give a tree or an error and never a
 //! panic or a stack overflow. A tree is written back, and what it writes is analysed again, which must not panic
 //! either.
@@ -54,8 +55,56 @@ const NESTERS: [(&str, &str); 6] = [
     ("[", "]"),
 ];
 
-fn mutated(rng: &mut Rng) -> Vec<u8> {
-    let mut out = SEEDS[rng.below(SEEDS.len())].as_bytes().to_vec();
+/// The texts of the grammar's oracle, both those the analyser takes and those it refuses.
+const ORACLE: &str = include_str!("data/grammar_oracle.tsv");
+
+/// The 22 queries of the decision-support benchmark the tests analyse.
+const BENCHMARK: [&str; 22] = [
+    include_str!("queries/tpch/1.sql"),
+    include_str!("queries/tpch/2.sql"),
+    include_str!("queries/tpch/3.sql"),
+    include_str!("queries/tpch/4.sql"),
+    include_str!("queries/tpch/5.sql"),
+    include_str!("queries/tpch/6.sql"),
+    include_str!("queries/tpch/7.sql"),
+    include_str!("queries/tpch/8.sql"),
+    include_str!("queries/tpch/9.sql"),
+    include_str!("queries/tpch/10.sql"),
+    include_str!("queries/tpch/11.sql"),
+    include_str!("queries/tpch/12.sql"),
+    include_str!("queries/tpch/13.sql"),
+    include_str!("queries/tpch/14.sql"),
+    include_str!("queries/tpch/15.sql"),
+    include_str!("queries/tpch/16.sql"),
+    include_str!("queries/tpch/17.sql"),
+    include_str!("queries/tpch/18.sql"),
+    include_str!("queries/tpch/19.sql"),
+    include_str!("queries/tpch/20.sql"),
+    include_str!("queries/tpch/21.sql"),
+    include_str!("queries/tpch/22.sql"),
+];
+
+/// The seed corpus: the statements above, the texts of the oracle and the benchmark's queries without the
+/// comment lines at their head.
+fn corpus() -> Vec<String> {
+    let oracle = ORACLE
+        .lines()
+        .filter_map(|line| line.split('\t').next())
+        .map(|text| text.replace("{NL}", "\n").replace("{CR}", "\r").replace("{TAB}", "\t"));
+    let benchmark = BENCHMARK.iter().map(|query| {
+        query.lines().filter(|line| !line.starts_with("--")).collect::<Vec<_>>().join("\n")
+    });
+    SEEDS
+        .iter()
+        .map(|s| (*s).to_owned())
+        .chain(oracle)
+        .chain(benchmark)
+        .filter(|text| !text.is_empty())
+        .collect()
+}
+
+fn mutated(rng: &mut Rng, seeds: &[String]) -> Vec<u8> {
+    let mut out = seeds[rng.below(seeds.len())].as_bytes().to_vec();
     for _ in 0..rng.range(1, 6) {
         let at = rng.below(out.len() + 1);
         match rng.range(0, 8) {
@@ -69,7 +118,7 @@ fn mutated(rng: &mut Rng) -> Vec<u8> {
                 out.splice(at..at, piece.iter().copied());
             }
             4 => {
-                let other = SEEDS[rng.below(SEEDS.len())].as_bytes();
+                let other = seeds[rng.below(seeds.len())].as_bytes();
                 let from = rng.below(other.len());
                 out.splice(at..at, other[from..].iter().copied());
             }
@@ -111,6 +160,7 @@ fn feed(input: &[u8]) {
 fn the_analyser_survives_mutated_statements_and_arbitrary_bytes() {
     let secs: Option<u64> = std::env::var("TESELADB_FUZZ_SECS").ok().and_then(|s| s.parse().ok());
     let replay: Option<u64> = std::env::var("TESELADB_FUZZ_SEED").ok().and_then(|s| s.parse().ok());
+    let seeds = corpus();
     let rounds = analysis_stack::on_analysis_stack(move || {
         let start = Instant::now();
         let mut seed = replay.unwrap_or(0x5eed_05a1);
@@ -118,7 +168,8 @@ fn the_analyser_survives_mutated_statements_and_arbitrary_bytes() {
         loop {
             let mut rng = Rng::new(seed);
             for _ in 0..ROUNDS_PER_SEED {
-                let input = if rng.chance(0.8) { mutated(&mut rng) } else { arbitrary(&mut rng) };
+                let input =
+                    if rng.chance(0.8) { mutated(&mut rng, &seeds) } else { arbitrary(&mut rng) };
                 if std::panic::catch_unwind(|| feed(&input)).is_err() {
                     panic!(
                         "seed {seed}: the analyser panicked on {:?}",
