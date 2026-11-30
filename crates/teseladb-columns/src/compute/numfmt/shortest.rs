@@ -200,6 +200,18 @@ pub(super) fn of_single(bits: u32) -> Decimal {
     } else {
         (biased - 127 - 23 - 2, (1 << 23) | fraction)
     };
+
+    // A whole number under 2^24 is its own shortest decimal, once the zeros at its end go to the exponent.
+    if (-25..=-2).contains(&exponent) && mantissa & ((1 << (-exponent - 2)) - 1) == 0 {
+        let mut digits = mantissa >> (-exponent - 2);
+        let mut zeros = 0;
+        while digits % 10 == 0 {
+            digits /= 10;
+            zeros += 1;
+        }
+        return Decimal { digits: u64::from(digits), exponent: zeros };
+    }
+
     let even = mantissa & 1 == 0;
     let middle = 4 * mantissa;
     let narrow = u32::from(fraction != 0 || biased <= 1);

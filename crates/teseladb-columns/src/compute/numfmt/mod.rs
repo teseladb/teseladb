@@ -11,8 +11,9 @@ mod tables;
 /// The most bytes an integer of 64 bits takes as text: twenty digits, or nineteen and a sign.
 pub const INTEGER_LEN: usize = 20;
 
-/// The most bytes a float takes as text: a sign, seventeen digits, a point and `e-324`.
-pub const FLOAT_LEN: usize = 32;
+/// The room the text of a float is written in. The longest text takes 24 bytes: a sign, seventeen digits, a point
+/// and `e-324`. The rest is for the writer, which moves and fills sixteen bytes at a time whatever the length.
+pub const FLOAT_LEN: usize = 40;
 
 /// Every pair of decimal digits, to write two digits for each division.
 const PAIRS: &[u8; 200] = b"0001020304050607080910111213141516171819\
@@ -257,15 +258,33 @@ pub fn write_float<T: Float>(value: T, out: &mut [u8; FLOAT_LEN]) -> &str {
         let end = sign + count;
         write_digits(decimal.digits, out, end);
         let zeros = decimal.exponent as usize;
-        out[end..end + zeros].fill(b'0');
-        out[end + zeros..end + zeros + 2].copy_from_slice(b".0");
+        // SAFETY: the digits and the zeros are at most `PLAIN_PLACES`, sixteen, after a sign: the zeros start
+        // at byte 17 or before. Sixteen of them are written whatever the number needs, up to byte 33, and the
+        // point and its zero go over them, at byte 18 or before. All of it is inside the forty bytes of `out`.
+        unsafe {
+            let at = out.as_mut_ptr().add(end);
+            std::ptr::write_bytes(at, b'0', 16);
+            at.add(zeros).write(b'.');
+            at.add(zeros + 1).write(b'0');
+        }
         end + zeros + 2
     } else if 0 < point && point <= T::PLAIN_PLACES {
         // 1234e-2 is 12.34: the digits are written one place on and those before the point move back
         let point = point as usize;
         write_digits(decimal.digits, out, sign + 1 + count);
-        out.copy_within(sign + 1..sign + 1 + point, sign);
-        out[sign + point] = b'.';
+        // The digits before the point move back one place. A move of sixteen bytes covers them whatever their
+        // number; it also moves the digits after the point, which are put back from a copy taken before.
+        // SAFETY: `point` is at most `PLAIN_PLACES`, sixteen, and the sign one byte: the four ranges of sixteen
+        // bytes start at byte 18 or before and end at byte 34 or before, inside the forty of `out`, which are
+        // all initialized.
+        unsafe {
+            let at = out.as_mut_ptr().add(sign);
+            let after = at.add(1 + point).cast::<[u8; 16]>().read_unaligned();
+            let before = at.add(1).cast::<[u8; 16]>().read_unaligned();
+            at.cast::<[u8; 16]>().write_unaligned(before);
+            at.add(point).write(b'.');
+            at.add(point + 1).cast::<[u8; 16]>().write_unaligned(after);
+        }
         sign + 1 + count
     } else if T::PLAIN_ZEROS < point && point <= 0 {
         // 1234e-6 is 0.001234
@@ -434,6 +453,21 @@ mod tests {
         assert_eq!(display(f32::MAX), "3.4028235e38");
         assert_eq!(display(f32::MIN_POSITIVE), "1.1754944e-38");
         assert_eq!(display(f32::from_bits(1)), "1e-45");
+    }
+
+    #[test]
+    fn a_whole_number_is_written_as_it_is() {
+        assert_eq!(display(1_f32), "1.0");
+        assert_eq!(display(120_f32), "120.0");
+        assert_eq!(display(16_777_215_f32), "16777215.0");
+        assert_eq!(display(16_777_216_f32), "16777216.0");
+        assert_eq!(display(-4_096_f32), "-4096.0");
+        assert_eq!(display(9_007_199_254_740_991_f64), "9007199254740991.0");
+        assert_eq!(display(1_000_000_f64), "1000000.0");
+        // Every whole number a float of 32 bits holds exactly, one in 1,009 when interpreted.
+        for whole in (1..=1_u32 << 24).step_by(if cfg!(miri) { 1_009 * 64 } else { 1_009 }) {
+            assert_eq!(display(whole as f32), format!("{whole}.0"));
+        }
     }
 
     #[test]
