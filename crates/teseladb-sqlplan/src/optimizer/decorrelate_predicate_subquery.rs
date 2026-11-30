@@ -941,7 +941,7 @@ fn build_join(
         let right_schema = sub_query_alias.schema();
 
         // Gather all columns needed for the join filter + predicates
-        let mut needed = std::collections::HashSet::new();
+        let mut needed = <crate::common::HashSet<_>>::default();
         expr_to_columns(&join_filter, &mut needed)?;
         if let Some(in_pred) = in_predicate_opt {
             expr_to_columns(in_pred, &mut needed)?;

@@ -13,7 +13,7 @@ use crate::expr::expr::{self, Exists, SetComparison, SetQuantifier};
 use crate::expr::logical_plan::Subquery;
 use crate::expr::logical_plan::builder::LogicalPlanBuilder;
 use crate::expr::{Expr, LogicalPlan, lit};
-use crate::optimizer::utils::{NamePreserver, merge_into_schema};
+use crate::optimizer::utils::NamePreserver;
 use crate::optimizer::{OptimizerConfig, OptimizerRule};
 use std::rc::Rc;
 
@@ -33,10 +33,7 @@ impl RewriteSetComparison {
     }
 
     fn rewrite_plan(&self, plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
-        let mut schema = merge_schema(&plan.inputs());
-        if let Some(merge_schema) = merge_into_schema(&plan)? {
-            schema = merge_schema;
-        }
+        let schema = merge_schema(&plan.inputs());
         // This rule replaces `x > ALL (…)` with a `CASE WHEN EXISTS …`, whose display
         // name is not the name of the field it produces. Rewriting an expression
         // without preserving its name therefore changes the output schema, and the

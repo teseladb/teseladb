@@ -18,4 +18,9 @@ teseladb-json.workspace = true
 teseladb-sqlparse = { path = "../teseladb-sqlparse" }
 
 [dev-dependencies]
+# The planner oracle (tests/plan_oracle.rs) plans with the node's functions and folds constants with its physical
+# expressions, as a session of the node does.
+teseladb-names.workspace = true
+teseladb-sqlexec = { path = "../teseladb-sqlexec" }
+teseladb-sqlfn = { path = "../teseladb-sqlfn" }
 teseladb-sqltest = { path = "../teseladb-sqltest" }

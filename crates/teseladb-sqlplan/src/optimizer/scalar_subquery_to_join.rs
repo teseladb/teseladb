@@ -4,7 +4,7 @@
 
 //! [`ScalarSubqueryToJoin`] rewriting scalar subquery filters to `JOIN`s
 
-use std::collections::HashMap;
+use crate::common::HashMap;
 use std::rc::Rc;
 
 use crate::optimizer::decorrelate::{
@@ -146,7 +146,7 @@ impl OptimizerRule for ScalarSubqueryToJoin {
                 }
 
                 let mut all_subqueries = vec![];
-                let mut alias_to_index: HashMap<String, usize> = HashMap::new();
+                let mut alias_to_index: HashMap<String, usize> = <HashMap<_, _>>::default();
                 let mut rewrite_exprs: Vec<Expr> = Vec::with_capacity(projection.expr.len());
                 for (idx, expr) in projection.expr.iter().enumerate() {
                     let (subqueries, rewrite_expr) = self.extract_subquery_exprs(
@@ -354,7 +354,7 @@ fn build_join(
     // when the LEFT JOIN produced synthetic right-side NULLs (no inner
     // row matched), and uses the actual right-side value (which may
     // itself be NULL) otherwise.
-    let mut compensation_exprs = HashMap::new();
+    let mut compensation_exprs = <HashMap<_, _>>::default();
     if let Some(expr_map) = collected_count_expr_map {
         // No session timezone: this builds a *searched* `CASE WHEN`, so the
         // `CASE expr WHEN` comparison rule never applies, and the only type

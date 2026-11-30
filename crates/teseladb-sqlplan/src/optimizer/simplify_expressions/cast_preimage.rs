@@ -168,7 +168,7 @@ fn cast_input_and_type_ref(cast_expr: &Expr) -> Option<(&Expr, &DataType)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
+    use crate::common::HashMap;
     use std::rc::Rc;
 
     use crate::common::{DFSchema, DFSchemaRef, ScalarValue};
@@ -225,7 +225,7 @@ mod tests {
         let schema = Rc::new(
             DFSchema::from_unqualified_fields(
                 vec![Field::new("d64", DataType::Date64, false)].into(),
-                HashMap::new(),
+                <HashMap<_, _>>::default(),
             )
             .unwrap(),
         );
@@ -411,7 +411,7 @@ mod tests {
                     Field::new("ts", DataType::Timestamp(TimeUnit::Nanosecond, None), false),
                 ]
                 .into(),
-                HashMap::new(),
+                <HashMap<_, _>>::default(),
             )
             .unwrap(),
         );
@@ -531,7 +531,7 @@ mod tests {
                     Field::new("ts_nano", timestamp_nano_type(), false),
                 ]
                 .into(),
-                HashMap::new(),
+                <HashMap<_, _>>::default(),
             )
             .unwrap(),
         )

@@ -1066,7 +1066,7 @@ mod tests {
                 Field::new("my_index", index_type.clone(), false),
             ]
             .into(),
-            HashMap::default(),
+            HashMap::<String, String>::new(),
         )
         .unwrap();
 

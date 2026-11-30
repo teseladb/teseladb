@@ -39,7 +39,6 @@ pub fn suggest_valid_function(
     } else {
         // All scalar functions and aggregate functions
         valid_funcs.extend(ctx.udf_names());
-        valid_funcs.extend(ctx.higher_order_function_names());
         valid_funcs.extend(ctx.udaf_names());
     }
     find_closest_match(valid_funcs, input_function_name)
@@ -332,13 +331,6 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
 
                 return Ok(Expr::ScalarFunction(inner).alias(verbose_alias));
             }
-        }
-
-        // A function over lambdas takes a lambda as an argument, and the grammar of the node has none.
-        if self.context_provider.get_higher_order_meta(&name).is_some() {
-            return not_impl_err!(
-                "{name}() takes a lambda, which the SQL of the node does not write"
-            );
         }
 
         // Build Unnest expression.

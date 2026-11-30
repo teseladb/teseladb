@@ -1,9 +1,9 @@
 //! The rules that rewrite a plan (025 FR-009): a statement planned, analysed and optimized end to end, and the
 //! physical expressions the node gives the rules to fold constants with.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
+use teseladb_sqlplan::common::HashMap;
 
 use teseladb_columns::array::RecordBatch;
 use teseladb_columns::datatypes::{DataType, Field, FieldRef, Schema};
@@ -16,8 +16,8 @@ use teseladb_sqlplan::expr::logical_plan::builder::table_source;
 use teseladb_sqlplan::expr::physical_planning_context::PhysicalPlanningContext;
 use teseladb_sqlplan::expr::planner::ContextProvider;
 use teseladb_sqlplan::expr::{
-    AggregateUDF, BinaryExpr, ColumnarValue, Expr, HigherOrderUDF, LogicalPlan, Operator,
-    ScalarUDF, TableSource, WindowUDF,
+    AggregateUDF, BinaryExpr, ColumnarValue, Expr, LogicalPlan, Operator, ScalarUDF, TableSource,
+    WindowUDF,
 };
 use teseladb_sqlplan::optimizer::evaluator::set_physical_expr_creator;
 use teseladb_sqlplan::optimizer::{Analyzer, Optimizer, OptimizerConfig, OptimizerContext};
@@ -40,8 +40,10 @@ impl Catalogue {
             Field::new("order_id", DataType::Int64, false),
             Field::new("qty", DataType::Int64, true),
         ]);
-        let tables =
-            HashMap::from([("orders", table_source(&orders)), ("lines", table_source(&lines))]);
+        let tables = <HashMap<_, _>>::from_iter([
+            ("orders", table_source(&orders)),
+            ("lines", table_source(&lines)),
+        ]);
         Self { tables, options: ConfigOptions::default() }
     }
 }
@@ -55,10 +57,6 @@ impl ContextProvider for Catalogue {
     }
 
     fn get_function_meta(&self, _name: &str) -> Option<Rc<ScalarUDF>> {
-        None
-    }
-
-    fn get_higher_order_meta(&self, _name: &str) -> Option<Rc<HigherOrderUDF>> {
         None
     }
 
@@ -79,10 +77,6 @@ impl ContextProvider for Catalogue {
     }
 
     fn udf_names(&self) -> Vec<String> {
-        Vec::new()
-    }
-
-    fn higher_order_function_names(&self) -> Vec<String> {
         Vec::new()
     }
 

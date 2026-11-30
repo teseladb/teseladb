@@ -3,11 +3,11 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! This module defines the interface for logical nodes
-use crate::common::{DFSchema, DFSchemaRef, Result};
+use crate::common::{DFSchema, DFSchemaRef, HashSet, Result};
 use crate::expr::{Expr, LogicalPlan};
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
-use std::{any::Any, collections::HashSet, fmt, rc::Rc};
+use std::{any::Any, fmt, rc::Rc};
 
 use super::InvariantLevel;
 

@@ -7,8 +7,8 @@
 //! [`SessionConfig`], [`ExtendedStatistics`], [`PartitionedFile`]) so that independent components
 //! can each attach their own data without conflict, each keyed by its concrete Rust type.
 
+use crate::common::HashMap;
 use std::any::{Any, TypeId};
-use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
 

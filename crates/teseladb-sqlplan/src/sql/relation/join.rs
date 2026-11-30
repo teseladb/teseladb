@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use crate::common::HashSet;
 use crate::common::error::{
     _not_impl_err as not_impl_err, _plan_err as plan_err, _plan_error as plan_error,
 };
@@ -10,7 +11,6 @@ use crate::expr::{JoinType, LogicalPlan, LogicalPlanBuilder};
 use crate::sql::expr::reject_window_functions;
 use crate::sql::height::{plan_height, stacked_height};
 use crate::sql::planner::{ContextProvider, PlannerContext, SqlToRel};
-use std::collections::HashSet;
 use teseladb_sqlparse::ast::{
     Join, JoinConstraint, JoinOperator, ObjectName, TableFactor, TableWithJoins,
 };

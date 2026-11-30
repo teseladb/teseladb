@@ -6,7 +6,7 @@ mod literal_lookup_table;
 
 use super::{Column, Literal};
 use crate::physical_expr::expressions::{
-    BinaryExpr, CastExpr, LambdaVariable, NegativeExpr, NotExpr, lit, try_cast,
+    BinaryExpr, CastExpr, NegativeExpr, NotExpr, lit, try_cast,
 };
 use crate::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 use std::borrow::Cow;
@@ -118,15 +118,13 @@ impl CaseBody {
     /// Derives a [ProjectedCaseBody] from this [CaseBody].
     fn project(&self) -> Result<ProjectedCaseBody> {
         // Determine the set of columns that are used in all the expressions of the case body.
-        // Use an ordered set so lambda variables continue to be positioned after columns
+        // An ordered set keeps the projected columns in their original order.
         let mut used_column_indices = BTreeSet::<usize>::new();
         let mut supports_projection = true;
         let mut collect_column_indices = |expr: &Rc<dyn PhysicalExpr>| {
             expr.apply(|expr| {
                 if let Some(column) = expr.downcast_ref::<Column>() {
                     used_column_indices.insert(column.index());
-                } else if let Some(lambda_variable) = expr.downcast_ref::<LambdaVariable>() {
-                    used_column_indices.insert(lambda_variable.index());
                 } else if expr.downcast_ref::<Literal>().is_none()
                     && expr.downcast_ref::<ScalarFunctionExpr>().is_none()
                     && expr.children().is_empty()
@@ -169,15 +167,6 @@ impl CaseBody {
                             return Ok(Transformed::yes(Rc::new(Column::new(
                                 column.name(),
                                 projected,
-                            ))));
-                        }
-                    } else if let Some(lambda_variable) = e.downcast_ref::<LambdaVariable>() {
-                        let original = lambda_variable.index();
-                        let projected = *column_index_map.get(&original).unwrap();
-                        if projected != original {
-                            return Ok(Transformed::yes(Rc::new(LambdaVariable::new(
-                                projected,
-                                Rc::clone(lambda_variable.field()),
                             ))));
                         }
                     }

@@ -18,7 +18,7 @@ use crate::expr::utils::{
 use super::ExprSimplifier;
 use crate::optimizer::optimizer::ApplyOrder;
 use crate::optimizer::simplify_expressions::linear_aggregates::rewrite_multiple_linear_aggregates;
-use crate::optimizer::utils::{NamePreserver, merge_into_schema};
+use crate::optimizer::utils::NamePreserver;
 use crate::optimizer::{OptimizerConfig, OptimizerRule};
 
 /// Optimizer Pass that simplifies [`LogicalPlan`]s by rewriting
@@ -60,9 +60,7 @@ impl SimplifyExpressions {
         plan: LogicalPlan,
         config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
-        let schema = if let Some(merge_schema) = merge_into_schema(&plan)? {
-            DFSchemaRef::new(merge_schema)
-        } else if !plan.inputs().is_empty() {
+        let schema = if !plan.inputs().is_empty() {
             DFSchemaRef::new(merge_schema(&plan.inputs()))
         } else if let LogicalPlan::TableScan(scan) = &plan {
             // When predicates are pushed into a table scan, there is no input

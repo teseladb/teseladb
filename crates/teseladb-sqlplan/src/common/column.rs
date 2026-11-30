@@ -4,11 +4,11 @@
 
 //! Column
 
+use crate::common::HashSet;
 use crate::common::error::{_schema_err, add_possible_columns_to_diag};
 use crate::common::utils::parse_identifiers_normalized;
 use crate::common::utils::quote_identifier;
 use crate::common::{DFSchema, Diagnostic, Result, SchemaError, Spans, TableReference};
-use std::collections::HashSet;
 use std::fmt;
 use teseladb_columns::datatypes::{Field, FieldRef};
 
@@ -367,7 +367,7 @@ mod tests {
         assert_eq!(col, Column::new(Some("t3"), "e"));
 
         // using column in first level (pick schema1)
-        let mut using_columns = HashSet::new();
+        let mut using_columns = <HashSet<_>>::default();
         using_columns.insert(Column::new(Some("t1"), "a"));
         using_columns.insert(Column::new(Some("t3"), "a"));
         let col = Column::from_name("a");

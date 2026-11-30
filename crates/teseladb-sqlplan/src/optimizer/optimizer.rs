@@ -16,13 +16,11 @@ use crate::common::config::ConfigOptions;
 use crate::common::error::_internal_err as internal_err;
 use crate::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion, TreeNodeRewriter};
 use crate::common::{DFSchema, HashSet, Result, SqlError};
-use crate::expr::dml::CopyTo;
 use crate::expr::logical_plan::LogicalPlan;
 use crate::expr::{
-    Aggregate, Analyze, CreateMemoryTable, CreateView, DdlStatement, Distinct, DistinctOn,
-    DmlStatement, Explain, Expr, Extension, Filter, Join, Limit, MaterializedCte,
-    MaterializedCtePlan, Projection, RecursiveQuery, Repartition, Sort, Statement, Subquery,
-    SubqueryAlias, Union, Unnest, Window,
+    Aggregate, Analyze, Distinct, DistinctOn, Explain, Expr, Extension, Filter, Join, Limit,
+    MaterializedCte, MaterializedCtePlan, Projection, RecursiveQuery, Repartition, Sort, Statement,
+    Subquery, SubqueryAlias, Union, Unnest, Window,
 };
 
 use crate::optimizer::common_subexpr_eliminate::CommonSubexprEliminate;
@@ -127,7 +125,6 @@ pub trait OptimizerConfig {
 }
 
 /// The [`OptimizerConfig`] of a statement.
-#[derive(Debug)]
 pub struct OptimizerContext {
     /// Query execution start time that can be used to rewrite
     /// expressions such as `now()` to use a literal value instead.
@@ -138,6 +135,20 @@ pub struct OptimizerContext {
     alias_generator: Rc<AliasGenerator>,
 
     options: Rc<ConfigOptions>,
+
+    /// The functions of the session, which rules such as the one that rewrites `DISTINCT ON` look up by name.
+    function_registry: Option<Rc<dyn FunctionRegistry>>,
+}
+
+impl Debug for OptimizerContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OptimizerContext")
+            .field("query_execution_start_time", &self.query_execution_start_time)
+            .field("alias_generator", &self.alias_generator)
+            .field("options", &self.options)
+            .field("function_registry", &self.function_registry.is_some())
+            .finish()
+    }
 }
 
 impl OptimizerContext {
@@ -157,7 +168,15 @@ impl OptimizerContext {
             query_execution_start_time: None,
             alias_generator: Rc::new(AliasGenerator::new()),
             options,
+            function_registry: None,
         }
+    }
+
+    /// Gives the rules the functions of the session, as the original's session does: without them `DISTINCT ON`
+    /// cannot be planned and a single distinct `count` is not split in two phases.
+    pub fn with_function_registry(mut self, registry: Rc<dyn FunctionRegistry>) -> Self {
+        self.function_registry = Some(registry);
+        self
     }
 
     /// Specify whether to enable the filter_null_keys rule
@@ -214,6 +233,10 @@ impl OptimizerConfig for OptimizerContext {
 
     fn options(&self) -> Rc<ConfigOptions> {
         Rc::clone(&self.options)
+    }
+
+    fn function_registry(&self) -> Option<&dyn FunctionRegistry> {
+        self.function_registry.as_deref()
     }
 }
 
@@ -366,8 +389,6 @@ fn map_children_mut<F: FnMut(&mut LogicalPlan) -> Result<bool>>(
         | LogicalPlan::Limit(Limit { input, .. })
         | LogicalPlan::SubqueryAlias(SubqueryAlias { input, .. })
         | LogicalPlan::Analyze(Analyze { input, .. })
-        | LogicalPlan::Dml(DmlStatement { input, .. })
-        | LogicalPlan::Copy(CopyTo { input, .. })
         | LogicalPlan::Unnest(Unnest { input, .. }) => f(Rc::make_mut(input))?,
         LogicalPlan::Subquery(Subquery { subquery, .. }) => f(Rc::make_mut(subquery))?,
         LogicalPlan::Join(Join { left, right, .. }) => {
@@ -390,10 +411,6 @@ fn map_children_mut<F: FnMut(&mut LogicalPlan) -> Result<bool>>(
         LogicalPlan::Distinct(Distinct::All(input)) => f(Rc::make_mut(input))?,
         LogicalPlan::Distinct(Distinct::On(DistinctOn { input, .. })) => f(Rc::make_mut(input))?,
         LogicalPlan::Explain(Explain { plan, .. }) => f(Rc::make_mut(plan))?,
-        LogicalPlan::Ddl(DdlStatement::CreateMemoryTable(CreateMemoryTable { input, .. }))
-        | LogicalPlan::Ddl(DdlStatement::CreateView(CreateView { input, .. })) => {
-            f(Rc::make_mut(input))?
-        }
         LogicalPlan::RecursiveQuery(RecursiveQuery { static_term, recursive_term, .. }) => {
             let s = f(Rc::make_mut(static_term))?;
             let r = f(Rc::make_mut(recursive_term))?;
@@ -438,17 +455,6 @@ fn map_children_mut<F: FnMut(&mut LogicalPlan) -> Result<bool>>(
         | LogicalPlan::Values { .. }
         | LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(_))
         | LogicalPlan::Show(_)
-        | LogicalPlan::Ddl(DdlStatement::CreateExternalTable(_))
-        | LogicalPlan::Ddl(DdlStatement::CreateCatalogSchema(_))
-        | LogicalPlan::Ddl(DdlStatement::CreateCatalog(_))
-        | LogicalPlan::Ddl(DdlStatement::CreateExternalCatalog(_))
-        | LogicalPlan::Ddl(DdlStatement::CreateIndex(_))
-        | LogicalPlan::Ddl(DdlStatement::DropTable(_))
-        | LogicalPlan::Ddl(DdlStatement::DropView(_))
-        | LogicalPlan::Ddl(DdlStatement::DropCatalogSchema(_))
-        | LogicalPlan::Ddl(DdlStatement::DropCatalog(_))
-        | LogicalPlan::Ddl(DdlStatement::CreateFunction(_))
-        | LogicalPlan::Ddl(DdlStatement::DropFunction(_))
         | LogicalPlan::Statement(_) => false,
     })
 }

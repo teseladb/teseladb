@@ -551,6 +551,9 @@ dependencies = [
  "teseladb-columns",
  "teseladb-hash",
  "teseladb-json",
+ "teseladb-names",
+ "teseladb-sqlexec",
+ "teseladb-sqlfn",
  "teseladb-sqlparse",
  "teseladb-sqltest",
 ]

@@ -4,6 +4,7 @@
 
 //! Expression simplification API
 
+use crate::common::HashSet;
 use crate::common::config::ConfigOptions;
 use crate::common::error::{_exec_error as exec_error, _internal_err as internal_err};
 use crate::common::float_semantics::has_float_leaf;
@@ -16,7 +17,6 @@ use crate::common::{
     tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRewriter},
 };
 use crate::expr::execution_props::ExecutionProps;
-use crate::expr::expr::HigherOrderFunction;
 use crate::expr::physical_planning_context::PhysicalPlanningContext;
 use crate::expr::{
     BinaryExpr, Case, ColumnarValue, Expr, ExprSchemable, Like, Operator, Volatility, and,
@@ -33,7 +33,6 @@ use crate::expr::{
 };
 use crate::optimizer::evaluator::create_physical_expr;
 use std::borrow::Cow;
-use std::collections::HashSet;
 use std::ops::Not;
 use std::rc::Rc;
 use teseladb_columns::{
@@ -620,9 +619,6 @@ impl ConstEvaluator {
             Expr::ScalarFunction(ScalarFunction { func, .. }) => {
                 Self::volatility_ok(func.signature().volatility)
             }
-            Expr::HigherOrderFunction(HigherOrderFunction { func, .. }) => {
-                Self::volatility_ok(func.signature().volatility)
-            }
             Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field }) => {
                 if let (Ok(DataType::Struct(source_fields)), DataType::Struct(target_fields)) =
                     (expr.get_type(&DFSchema::empty()), field.data_type())
@@ -666,9 +662,7 @@ impl ConstEvaluator {
             | Expr::Like { .. }
             | Expr::SimilarTo { .. }
             | Expr::Case(_)
-            | Expr::InList { .. }
-            | Expr::Lambda(_)
-            | Expr::LambdaVariable(_) => true,
+            | Expr::InList { .. } => true,
         }
     }
 
@@ -1631,8 +1625,10 @@ impl TreeNodeRewriter for Simplifier<'_> {
                 let rhs = to_inlist(*right).unwrap();
                 #[allow(clippy::allow_attributes, clippy::mutable_key_type)]
                 // Expr contains Rc with interior mutability but is intentionally used as hash key
-                let mut seen: HashSet<Expr> =
-                    HashSet::with_capacity(lhs.list.len() + rhs.list.len());
+                let mut seen: HashSet<Expr> = <HashSet<_>>::with_capacity_and_hasher(
+                    lhs.list.len() + rhs.list.len(),
+                    Default::default(),
+                );
                 let list = lhs
                     .list
                     .into_iter()

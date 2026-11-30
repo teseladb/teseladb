@@ -4,14 +4,14 @@
 
 //! This module provides logic for displaying LogicalPlans in various styles
 
-use std::collections::HashMap;
+use crate::common::HashMap;
 use std::fmt;
 
 use crate::expr::{
-    Aggregate, AsOfJoin, Distinct, DistinctOn, DmlStatement, Expr, Filter, Join, Limit,
-    LogicalPlan, MaterializedCte, MaterializedCtePlan, MaterializedCteScan, Partitioning,
-    Projection, RecursiveQuery, Repartition, Show, ShowKind, Sort, Subquery, SubqueryAlias,
-    TableProviderFilterPushDown, TableScan, Unnest, Values, Window, WriteOp,
+    Aggregate, AsOfJoin, Distinct, DistinctOn, Expr, Filter, Join, Limit, LogicalPlan,
+    MaterializedCte, MaterializedCtePlan, MaterializedCteScan, Partitioning, Projection,
+    RecursiveQuery, Repartition, Show, ShowKind, Sort, Subquery, SubqueryAlias,
+    TableProviderFilterPushDown, TableScan, Unnest, Values, Window,
 };
 use crate::expr_vec_fmt;
 
@@ -19,7 +19,6 @@ use crate::common::Column;
 use crate::common::display::GraphvizBuilder;
 use crate::common::error::_internal_error as internal_error;
 use crate::common::tree_node::{TreeNodeRecursion, TreeNodeVisitor};
-use crate::expr::dml::CopyTo;
 use crate::expr::logical_plan::information_schema::ColumnsDetail;
 use teseladb_columns::datatypes::Schema;
 use teseladb_json::{Object, Value};
@@ -349,7 +348,13 @@ pub struct PgJsonVisitor<'a, 'b> {
 impl<'a, 'b> PgJsonVisitor<'a, 'b> {
     /// A visitor that writes the plan as JSON to a formatter.
     pub fn new(f: &'a mut fmt::Formatter<'b>) -> Self {
-        Self { f, objects: HashMap::new(), next_id: 0, with_schema: false, parent_ids: Vec::new() }
+        Self {
+            f,
+            objects: <HashMap<_, _>>::default(),
+            next_id: 0,
+            with_schema: false,
+            parent_ids: Vec::new(),
+        }
     }
 
     /// Sets a flag which controls if the output schema is displayed
@@ -451,50 +456,6 @@ impl<'a, 'b> PgJsonVisitor<'a, 'b> {
                 pg_fields!(
                     "Node Type": "Projection",
                     "Expressions": expr.iter().map(|e| e.to_string()).collect::<Vec<_>>()
-                )
-            }
-            LogicalPlan::Dml(DmlStatement { table_name, op, .. }) => {
-                let mut object = pg_fields!(
-                    "Node Type": "Dml",
-                    "Operation": op.name(),
-                    "Table Name": table_name.table()
-                );
-                if let WriteOp::MergeInto(merge_op) = op {
-                    object.push("On", Value::String(merge_op.on.to_string()));
-                    object.push(
-                        "Clauses",
-                        Value::Array(
-                            merge_op
-                                .clauses
-                                .iter()
-                                .map(|clause| Value::String(clause.to_string()))
-                                .collect(),
-                        ),
-                    );
-                }
-                object
-            }
-            LogicalPlan::Copy(CopyTo {
-                input: _,
-                output_url,
-                file_type,
-                partition_by: _,
-                options,
-                output_schema: _,
-            }) => {
-                let op_str =
-                    options.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", ");
-                pg_fields!(
-                    "Node Type": "CopyTo",
-                    "Output URL": output_url,
-                    "File Type": file_type.get_ext(),
-                    "Options": op_str
-                )
-            }
-            LogicalPlan::Ddl(ddl) => {
-                pg_fields!(
-                    "Node Type": "Ddl",
-                    "Operation": format!("{}", ddl.display())
                 )
             }
             LogicalPlan::Filter(Filter { predicate: expr, .. }) => {

@@ -4,8 +4,8 @@
 //! the same plan. The keys live in a vector, in their order, and the node's open table finds the place of a key
 //! by its hash.
 
+use crate::common::HashMap;
 use std::borrow::Borrow;
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::fmt;
 use std::hash::{BuildHasher, BuildHasherDefault, Hash, Hasher};

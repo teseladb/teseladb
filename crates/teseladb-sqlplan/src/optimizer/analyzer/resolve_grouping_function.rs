@@ -5,8 +5,8 @@
 //! Analyzed rule to replace TableScan references
 //! such as DataFrames and Views and inlines the LogicalPlan.
 
+use crate::common::HashMap;
 use std::cmp::Ordering;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::optimizer::analyzer::AnalyzerRule;
