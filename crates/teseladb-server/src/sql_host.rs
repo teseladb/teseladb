@@ -128,11 +128,8 @@ fn open(from: NodeId, frame: SqlFrame) {
     let Some(handle) = node() else { return };
     let core = core_of(&handle, &fragment);
     let stage = StageSpec::is_stage(&fragment.spec);
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "a share is a small number of the parameter's range"
-    )]
-    let shares = SqlParams::default().shares as f32;
+    // On a node dedicated to reads the fragments meet no competition on any reactor (FR-082).
+    let shares = driver::group_shares(&SqlParams::default(), driver::dedicated());
     // A post fails only once the node's engine stopped: the coordinator then sees the node fall (007 liveness).
     let _ = wait::post(
         core,
@@ -252,6 +249,17 @@ impl NodeHost {
         }
     }
 
+    /// The rows of the batches of the fragment `spec` here (FR-029, FR-082): on a node dedicated to reads, this node's
+    /// `sqlBatchRows` or 8,192; elsewhere the coordinator's.
+    fn batch_rows(&self, spec: &FragmentSpec) -> usize {
+        let dedicated = driver::dedicated();
+        if !dedicated {
+            return driver::leaf_batch_rows(spec.batch_rows, &SqlParams::default(), false);
+        }
+        let sessions = teseladb_wire::commands::lock(&self.handle.sessions);
+        driver::leaf_batch_rows(spec.batch_rows, &sessions.params.sql, true)
+    }
+
     /// Whether `user` may `find` on `ns`, with this node's users and roles.
     fn authorize(&mut self, user: &UserName, ns: &Namespace) -> Result<()> {
         let roles =
@@ -305,7 +313,7 @@ impl FragmentHost for NodeHost {
         functions.configure(&mut config)?;
         self.config = Rc::new(config);
         spec.check_functions(|name| self.functions.knows(name))?;
-        let rows = usize::try_from(spec.batch_rows).unwrap_or(1);
+        let rows = self.batch_rows(spec);
         self.env = Some(
             StatementEnv::with_functions(functions, MemoryAccount::new(usize::MAX))
                 .with_batch_rows(rows),
@@ -348,7 +356,7 @@ impl FragmentHost for NodeHost {
             schema: read_schema(spec)?,
             next: Some(piece.start.clone()),
             end: piece.end.clone(),
-            rows: usize::try_from(spec.batch_rows).unwrap_or(1).max(1),
+            rows: self.batch_rows(spec),
         };
         Ok(fragment_operators(spec, Node::leaf(Box::new(reader)), &self.functions, &self.config)?.0)
     }

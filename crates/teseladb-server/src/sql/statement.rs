@@ -155,11 +155,8 @@ fn run_admitted(
     // A `killOp` that came while the statement waited in the queue ends it before its first step.
     control.check().map_err(|e| command_error(&e))?;
     let options = StepOptions::of(&job.params);
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "a share is a small number of the parameter's range"
-    )]
-    let shares = job.params.shares as f32;
+    // On a node dedicated to reads the group meets no competition (FR-082).
+    let shares = driver::group_shares(&job.params, driver::dedicated());
     let (seed, credit) =
         (job.seed, u64::try_from(job.params.exchange_credit_bytes).unwrap_or(1 << 20));
     let (tx, rx) = answer::channel::<Result<SqlAnswer, CommandError>>();

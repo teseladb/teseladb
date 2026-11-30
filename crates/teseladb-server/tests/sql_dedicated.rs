@@ -28,3 +28,29 @@ fn a_dedicated_node_runs_batches_of_a_fold_threads_rows_unless_the_parameter_say
     let set = SqlParams { batch_rows: 4_096, ..params };
     assert_eq!((batch_rows(&set, false), batch_rows(&set, true)), (4_096, 4_096));
 }
+
+/// 025 FR-082, T200: on a node dedicated to reads the SQL's scheduling group has the shares of the engine's main group,
+/// so its fragments meet no competition on any reactor; elsewhere `sqlShares`.
+#[test]
+fn a_dedicated_node_gives_the_sql_group_the_shares_of_the_main_group() {
+    use teseladb_server::sql::driver::{DEDICATED_SHARES, group_shares};
+    let params = SqlParams::default();
+    assert_eq!(group_shares(&params, true), DEDICATED_SHARES);
+    assert_eq!(DEDICATED_SHARES, 1000.0, "the engine's main group");
+    let set = SqlParams { shares: 250, ..params };
+    assert_eq!(group_shares(&set, false), 250.0);
+    assert_eq!(group_shares(&set, true), DEDICATED_SHARES);
+}
+
+/// 025 FR-029, FR-082, T200: a leaf fragment on a node dedicated to reads takes the batches of that node (its
+/// `sqlBatchRows`, or 8,192), whatever rows its coordinator asked for; on any other node the coordinator's.
+#[test]
+fn a_leaf_fragment_on_a_dedicated_node_takes_that_nodes_batches() {
+    use teseladb_server::sql::driver::leaf_batch_rows;
+    let own = SqlParams::default();
+    assert_eq!(leaf_batch_rows(1_024, &own, true), 8_192);
+    assert_eq!(leaf_batch_rows(1_024, &own, false), 1_024);
+    let set = SqlParams { batch_rows: 2_048, ..own };
+    assert_eq!(leaf_batch_rows(1_024, &set, true), 2_048, "the dedicated node's own parameter");
+    assert_eq!(leaf_batch_rows(0, &own, false), 1, "never an empty batch");
+}
