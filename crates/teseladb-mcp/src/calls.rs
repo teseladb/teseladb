@@ -568,11 +568,22 @@ pub fn call<E: Executor + ?Sized>(
             Ok(Output { data: Some(text), ..out(summary, st) })
         }
         "sql" => {
-            let query = arg_str(args, "query");
-            read_only_sql(query)?;
+            let statement = arg_str(args, "sql");
+            read_only_sql(statement)?;
             let batch = i64::try_from(c.limits.max_documents).unwrap_or(i64::MAX);
-            let r =
-                c.run(&db, Document::new().with("sql", query).with("batchSize", batch), true)?;
+            let mut command = Document::new().with("sql", statement);
+            if args.get("parameters").is_some() {
+                command.push("parameters", arg_array(args, "parameters")?);
+            }
+            command.push("batchSize", batch);
+            let r = c.run(&db, command, true)?;
+            // `{name, type}` of each column, which come with the first batch only.
+            let columns: Vec<Value> = match r.get("columns") {
+                Some(Bson::Array(cs)) => {
+                    cs.iter().filter_map(Bson::as_document).map(to_json).collect()
+                }
+                _ => Vec::new(),
+            };
             let rows = c.drain(&db, r, c.limits.max_documents as usize)?;
             let (kept, text, applied) = c.limit(&rows, bytes);
             let summary = format!(
@@ -581,8 +592,9 @@ pub fn call<E: Executor + ?Sized>(
                 kept.len()
             );
             let st = structured(vec![
+                ("columns", Value::Array(columns)),
                 ("rows", Value::Array(kept)),
-                ("rowsCount", int(rows.len() as i64)),
+                ("count", int(rows.len() as i64)),
                 ("appliedLimits", Value::Array(applied)),
             ]);
             Ok(Output { data: Some(text), ..out(summary, st) })
