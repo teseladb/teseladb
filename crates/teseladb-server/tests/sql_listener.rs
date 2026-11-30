@@ -521,6 +521,66 @@ fn a_cancellation_with_the_connections_key_cuts_its_statement() {
     node.stop();
 }
 
+/// A statement that computes long before its first row: a cross join of twelve copies of the five orders
+/// (244 million rows) counted.
+const SLOW: &str = "SELECT count(*) FROM orders a, orders b, orders c, orders d, orders e, orders f, \
+                    orders g, orders h, orders i, orders j, orders k, orders l";
+
+/// The key of the connection, from the answer of its start.
+fn key_of(answer: &[Backend]) -> (i32, i32) {
+    answer
+        .iter()
+        .find_map(|m| match m {
+            Backend::BackendKeyData { process_id, secret_key } => Some((*process_id, *secret_key)),
+            _ => None,
+        })
+        .expect("the key of the connection")
+}
+
+/// A cancellation reaches a statement before its first row, and its message says the client cut it (FR-025).
+#[test]
+fn a_cancellation_cuts_a_statement_before_its_first_row() {
+    let pki = pki();
+    let node = node(&pki, TlsMode::RequireTls, 1_000);
+    let at = node.sql_addrs()[0];
+    let mut bi = Bi::connect(at, &pki, true).unwrap();
+    let key = key_of(&bi.login(USER, PASSWORD));
+    bi.send(&[Frontend::Query(SLOW.to_owned())]);
+    std::thread::sleep(Duration::from_millis(300));
+    let mut s = TcpStream::connect(at).unwrap();
+    let mut cancel = Vec::new();
+    Initial::Cancel { process_id: key.0, secret_key: key.1 }.write(&mut cancel);
+    s.write_all(&cancel).unwrap();
+    let answer = bi.until_ready();
+    assert_eq!(sqlstate(&answer).as_deref(), Some("57014"), "{answer:?}");
+    assert!(
+        answer.iter().any(|m| matches!(m, Backend::ErrorResponse(f)
+            if f.iter().any(|(k, v)| *k == b'M' && v.contains("user request")))),
+        "{answer:?}"
+    );
+    // The connection goes on.
+    assert_eq!(rows(&bi.query("SELECT 1 AS a")), vec![vec![Some("1".to_owned())]]);
+    node.stop();
+}
+
+/// `statement_timeout` cuts a statement before its first row with the protocol's message (FR-077).
+#[test]
+fn statement_timeout_cuts_a_statement_before_its_first_row() {
+    let pki = pki();
+    let node = node(&pki, TlsMode::RequireTls, 1_000);
+    let mut bi = Bi::connect(node.sql_addrs()[0], &pki, true).unwrap();
+    assert!(signed_in(&bi.login(USER, PASSWORD)));
+    assert_eq!(sqlstate(&bi.query("SET statement_timeout = '200ms'")), None);
+    let answer = bi.query(SLOW);
+    assert_eq!(sqlstate(&answer).as_deref(), Some("57014"), "{answer:?}");
+    assert!(
+        answer.iter().any(|m| matches!(m, Backend::ErrorResponse(f)
+            if f.iter().any(|(k, v)| *k == b'M' && v.contains("statement timeout")))),
+        "{answer:?}"
+    );
+    node.stop();
+}
+
 /// The port's connections count among `--maxConns` with the clients' port's (FR-079).
 #[test]
 fn its_connections_count_in_max_conns_with_the_clients_port() {

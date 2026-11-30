@@ -316,6 +316,24 @@ impl PartialEq for Interrupt {
     }
 }
 
+thread_local! {
+    /// The flag of the connection whose commands this thread runs now, when the connection has one of its own: the
+    /// BI port's cancellation key raises it (025 FR-025, `contracts/bi-wire.md`).
+    static CONNECTION_INTERRUPT: std::cell::RefCell<Option<Interrupt>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` with `flag` as the flag of `killOp` of every operation it begins in this thread: raising `flag` from
+/// another thread (a cancellation of the BI port) interrupts them as `killOp` does, statements of the SQL between two
+/// of their steps included, and `killOp` of one of them raises `flag`. The flag is not lowered when an operation
+/// begins: its owner lowers it.
+pub fn with_connection_interrupt<T>(flag: &Interrupt, f: impl FnOnce() -> T) -> T {
+    let before = CONNECTION_INTERRUPT.with(|c| c.replace(Some(flag.clone())));
+    let out = f();
+    CONNECTION_INTERRUPT.with(|c| c.replace(before));
+    out
+}
+
 impl OpTable {
     /// Records `op` and gives its id: the next free one after the last given, from 1, never 0.
     pub fn begin(&mut self, op: Op) -> u32 {
@@ -333,8 +351,20 @@ impl OpTable {
 
     /// Records `op` under `id`, which no running operation has ([`Ops::begin`] chose it).
     fn insert_at(&mut self, id: u32, op: Op) {
-        let cancel = Interrupt::default();
-        cancel.0.store(op.killed, std::sync::atomic::Ordering::SeqCst);
+        // The connection's own flag when it has one ([`with_connection_interrupt`]), kept as it is.
+        let cancel = match CONNECTION_INTERRUPT.with(|c| c.borrow().clone()) {
+            Some(flag) => {
+                if op.killed {
+                    flag.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                flag
+            }
+            None => {
+                let cancel = Interrupt::default();
+                cancel.0.store(op.killed, std::sync::atomic::Ordering::SeqCst);
+                cancel
+            }
+        };
         self.cancels.insert(id, cancel);
         self.ops.insert(id, op);
     }
@@ -1967,6 +1997,27 @@ mod tests {
             progress: None,
             metrics: None,
         }
+    }
+
+    #[test]
+    fn an_operation_begun_under_a_connections_flag_is_interrupted_by_it_and_kills_it() {
+        let flag = Interrupt::default();
+        let mut t = OpTable::default();
+        let id = with_connection_interrupt(&flag, || t.begin(sample_op(1)));
+        let other = t.begin(sample_op(2));
+        // The connection's cancellation raises the operation's flag, and nothing else's.
+        flag.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(t.cancel(id).raised());
+        assert!(!t.cancel(other).raised());
+        // `killOp` of the operation raises the connection's flag.
+        flag.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(t.kill(id));
+        assert!(flag.raised());
+        // Outside the scope the thread's operations have their own flags again.
+        flag.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        let later = t.begin(sample_op(3));
+        flag.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(!t.cancel(later).raised());
     }
 
     #[test]

@@ -70,6 +70,25 @@ fn each_batch_asks_the_statement_only_for_the_rows_it_lacks() {
     assert_eq!(m.sql_streams_ended.load(Ordering::Relaxed), 1);
 }
 
+/// The `getMore` of a statement's cursor takes a `maxTimeMS`, the time its next batch may take, which the BI port
+/// gives from the session's `statement_timeout`; a cursor of a collection still refuses it.
+#[test]
+fn a_get_more_of_a_statements_cursor_takes_a_time_limit() {
+    let mut m = streaming(2);
+    let r = m.run("shop", statement(1));
+    let (id, _) = cursor_of(&r, "firstBatch");
+    let r = m.run("shop", more(id, 2).with("maxTimeMS", 60_000));
+    let (_, n) = cursor_of(&r, "nextBatch");
+    assert_eq!(n, 2, "{r:?}");
+    let r = m.run("shop", Document::new().with("find", "orders").with("batchSize", 1));
+    let (id, _) = cursor_of(&r, "firstBatch");
+    let r = m.run(
+        "shop",
+        Document::new().with("getMore", id).with("collection", "orders").with("maxTimeMS", 60_000),
+    );
+    assert_eq!(field(&r, "code"), &Value::Int32(2), "{r:?}");
+}
+
 #[test]
 fn killing_the_cursor_lets_its_statement_go_without_asking_more() {
     let mut m = streaming(2);

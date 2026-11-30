@@ -21,6 +21,7 @@ use teseladb_sqlwire::engine::{
 };
 use teseladb_sqlwire::errors::{SqlError, sqlstate};
 use teseladb_sqlwire::types::{ColumnType, Context, Value as BiValue, oid};
+use teseladb_wire::ops::{Interrupt, with_connection_interrupt};
 
 use super::ports::{
     self, Column, Cursor, Failure, NO_DATABASE, Started, bi_type, bi_value, bson_param,
@@ -34,6 +35,21 @@ const NOT_VARIABLES: [&str; 4] = ["user", "database", "options", "replication"];
 /// The error of a failed command, with the SQLSTATE of the contract.
 fn sql_error(f: &Failure) -> SqlError {
     SqlError::error(f.sqlstate(), f.message.clone())
+}
+
+/// The protocol's messages of a statement cut by its client and by its time.
+const CANCELLED_BY_USER: &str = "canceling statement due to user request";
+const CANCELLED_BY_TIMEOUT: &str = "canceling statement due to statement timeout";
+
+/// The error of a failed command of a statement that `cancel` may have cut: a cut one (`57014`) says, as the
+/// protocol does, whether its client cancelled it or its `statement_timeout` ended; the flag is lowered.
+fn statement_error(f: &Failure, cancel: &AtomicBool) -> SqlError {
+    if f.sqlstate() != sqlstate::QUERY_CANCELED {
+        return sql_error(f);
+    }
+    let by_user = cancel.swap(false, Ordering::Relaxed);
+    let message = if by_user { CANCELLED_BY_USER } else { CANCELLED_BY_TIMEOUT };
+    SqlError::error(sqlstate::QUERY_CANCELED, message)
 }
 
 /// The engine of one connection.
@@ -124,7 +140,12 @@ impl BiEngine {
             command.push("maxTimeMS", i64::try_from(ms).unwrap_or(i64::MAX));
         }
         let mut exec = self.exec.borrow_mut();
-        ports::start(&mut *exec, Self::database(session), command)
+        // The connection's cancellation reaches the statement's operation, and so the statement between two of its
+        // steps, before its first rows too (FR-025).
+        let flag = Interrupt(self.cancel.clone());
+        with_connection_interrupt(&flag, || {
+            ports::start(&mut *exec, Self::database(session), command)
+        })
     }
 
     /// Reads the session's `statement_timeout` again, as `SET`, `RESET` or `DISCARD` may have changed it.
@@ -283,6 +304,8 @@ impl Engine for BiEngine {
         sql: &str,
         param_types: &[u32],
     ) -> Result<Description, SqlError> {
+        // A cancellation that came while nothing ran cuts nothing, the statements run to describe included.
+        self.cancel.store(false, Ordering::Relaxed);
         self.give_settings(session);
         self.drop_pending();
         // The count is the highest `$n` of the client's text: checked before anything of its size is made.
@@ -363,7 +386,7 @@ impl Engine for BiEngine {
             sql,
             failed,
         );
-        let started = ran.map_err(|f| sql_error(&f))?;
+        let started = ran.map_err(|f| statement_error(&f, &self.cancel))?;
         match variables_change(sql) {
             VariablesChange::None => {}
             // Back to the values of the start (contracts/bi-wire.md, "Limpieza"): those the start gave as `SET`.
@@ -386,6 +409,8 @@ impl Engine for BiEngine {
             types,
             skip,
             cancel: self.cancel.clone(),
+            // The statement's `statement_timeout` holds its later batches too, from when it was asked to run.
+            deadline_ms: self.timeout_ms.map(|t| crate::clock::wall_ms().saturating_add(t)),
         };
         Ok(Outcome::Rows { columns, rows: Box::new(rows) })
     }
@@ -406,6 +431,8 @@ struct CursorRows {
     /// The leading columns the port leaves out ([`announced`]).
     skip: usize,
     cancel: Arc<AtomicBool>,
+    /// When the statement's `statement_timeout` ends, in wall milliseconds; `None` without one.
+    deadline_ms: Option<u64>,
 }
 
 impl Rows for CursorRows {
@@ -413,14 +440,22 @@ impl Rows for CursorRows {
         let mut exec = self.exec.borrow_mut();
         if self.cancel.swap(false, Ordering::Relaxed) {
             self.cursor.close(&mut *exec);
-            return Some(Err(SqlError::error(
-                sqlstate::QUERY_CANCELED,
-                "canceling statement due to user request",
-            )));
+            return Some(Err(SqlError::error(sqlstate::QUERY_CANCELED, CANCELLED_BY_USER)));
+        }
+        // Each `getMore` has what is left of the statement's time; none left cuts it here.
+        if let Some(deadline) = self.deadline_ms {
+            let left = deadline.saturating_sub(crate::clock::wall_ms());
+            if left == 0 {
+                self.cursor.close(&mut *exec);
+                return Some(Err(SqlError::error(sqlstate::QUERY_CANCELED, CANCELLED_BY_TIMEOUT)));
+            }
+            self.cursor.set_max_time_ms(Some(left));
         }
         let executor: &mut dyn Executor = &mut *exec;
-        match self.cursor.next_row(executor)? {
-            Err(f) => Some(Err(sql_error(&f))),
+        let flag = Interrupt(self.cancel.clone());
+        let next = with_connection_interrupt(&flag, || self.cursor.next_row(executor));
+        match next? {
+            Err(f) => Some(Err(statement_error(&f, &self.cancel))),
             Ok(row) => {
                 let values = row_values(&row, &self.columns)
                     .into_iter()
