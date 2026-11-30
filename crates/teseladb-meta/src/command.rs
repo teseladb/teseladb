@@ -53,6 +53,8 @@ pub mod kind {
     pub const SET_NODE_ADDRS: u16 = 32;
     /// [`super::Group0Command::SetNodeTags`].
     pub const SET_NODE_TAGS: u16 = 33;
+    /// [`super::Group0Command::SetNodeVoting`].
+    pub const SET_NODE_VOTING: u16 = 34;
     /// [`super::Group0Command::Catalog`].
     pub const CATALOG: u16 = 40;
     /// [`super::Group0Command::Indexes`].
@@ -195,6 +197,14 @@ pub enum Group0Command {
         node: NodeId,
         /// Its tags.
         tags: Vec<(String, String)>,
+    },
+    /// Whether a node votes: `false` for one started with `--non-voting`, whose replicas are
+    /// permanent learners that never vote nor lead (025 FR-080).
+    SetNodeVoting {
+        /// Node.
+        node: NodeId,
+        /// Whether it votes.
+        voting: bool,
     },
     /// A node started with this `boot_epoch` from its `node.meta`.
     NodeBoot {
@@ -477,6 +487,7 @@ impl Group0Command {
             Group0Command::NodeBoot { .. } => kind::NODE_BOOT,
             Group0Command::SetNodeAddrs { .. } => kind::SET_NODE_ADDRS,
             Group0Command::SetNodeTags { .. } => kind::SET_NODE_TAGS,
+            Group0Command::SetNodeVoting { .. } => kind::SET_NODE_VOTING,
             Group0Command::ClusterTick { .. } => kind::CLUSTER_TICK,
             Group0Command::SetSetting { .. } => kind::SET_SETTING,
             Group0Command::CreateRange { .. } => kind::CREATE_RANGE,
@@ -537,6 +548,9 @@ impl Group0Command {
             Group0Command::SetNodeTags { node, tags } => {
                 e.u64(node.0);
                 put_tags(&mut e, tags);
+            }
+            Group0Command::SetNodeVoting { node, voting } => {
+                e.u64(node.0).bool(*voting);
             }
             Group0Command::ClusterTick { cluster_time_ms } => {
                 e.u64(*cluster_time_ms);
@@ -661,6 +675,9 @@ impl Group0Command {
             },
             kind::SET_NODE_TAGS => {
                 Group0Command::SetNodeTags { node: NodeId(d.u64()?), tags: get_tags(&mut d)? }
+            }
+            kind::SET_NODE_VOTING => {
+                Group0Command::SetNodeVoting { node: NodeId(d.u64()?), voting: d.bool()? }
             }
             kind::CLUSTER_TICK => Group0Command::ClusterTick { cluster_time_ms: d.u64()? },
             kind::SET_SETTING => {

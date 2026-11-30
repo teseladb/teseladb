@@ -11,7 +11,8 @@ use crate::catalog::CatalogCommand;
 use crate::command::NodeState;
 use crate::group0::{
     Group0Sm, SNAPSHOT_VERSION, SNAPSHOT_VERSION_WITHOUT_ARCHIVE,
-    SNAPSHOT_VERSION_WITHOUT_DB_MARKS, SNAPSHOT_VERSION_WITHOUT_SQL_SCHEMAS,
+    SNAPSHOT_VERSION_WITHOUT_DB_MARKS, SNAPSHOT_VERSION_WITHOUT_NODE_VOTING,
+    SNAPSHOT_VERSION_WITHOUT_SQL_SCHEMAS,
 };
 
 /// Prefix of the Group 0 settings with each node's versions.
@@ -75,7 +76,7 @@ pub fn all_run(sm: &Group0Sm, format: u8) -> bool {
 /// format brought it.
 pub fn all_read(sm: &Group0Sm, cmd: &CatalogCommand) -> bool {
     match cmd {
-        CatalogCommand::SetSqlSchema { .. } => all_run(sm, SNAPSHOT_VERSION),
+        CatalogCommand::SetSqlSchema { .. } => all_run(sm, SNAPSHOT_VERSION_WITHOUT_NODE_VOTING),
         CatalogCommand::SetArchiveRule { .. }
         | CatalogCommand::ArchiveManifestAdd { .. }
         | CatalogCommand::ArchiveManifestRemove { .. } => {
