@@ -196,3 +196,36 @@ fn a_linearizable_read_with_a_preference_for_secondaries_is_refused_with_not_wri
     ]);
     assert_eq!(linearizable_on_secondary("find", &parse(&local, "find").unwrap()), None);
 }
+
+/// MQLR row 11: the dispatcher's one call gives what the two checks give, for every mode and
+/// command, and nothing for a command that does not read `linearizable`.
+#[test]
+fn the_linearizable_checks_of_a_command_are_both_checks_and_nothing_without_linearizable() {
+    use teseladb_wire::generic::{
+        linearizable_checks, linearizable_on_chosen_node, linearizable_on_secondary,
+    };
+    let modes = ["primary", "primaryPreferred", "secondary", "secondaryPreferred", "nearest"];
+    for level in ["linearizable", "local", "majority"] {
+        for name in ["find", "aggregate", "sql"] {
+            for mode in modes {
+                let cmd = d(&[
+                    (name, s("c")),
+                    ("readConcern", Value::Document(d(&[("level", s(level))]))),
+                    ("$readPreference", Value::Document(d(&[("mode", s(mode))]))),
+                ]);
+                let g = parse(&cmd, name).unwrap();
+                let (refused, chosen) = linearizable_checks(name, &g);
+                let code = |e: Option<teseladb_wire::error::CommandError>| e.map(|e| e.code.code);
+                assert_eq!(
+                    code(refused),
+                    code(linearizable_on_secondary(name, &g)),
+                    "{level} {name} {mode}"
+                );
+                assert_eq!(chosen, linearizable_on_chosen_node(name, &g), "{level} {name} {mode}");
+                if level != "linearizable" {
+                    assert!(code(linearizable_checks(name, &g).0).is_none() && !chosen);
+                }
+            }
+        }
+    }
+}
