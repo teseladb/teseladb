@@ -1442,6 +1442,7 @@ impl ScanFactory for Scans<'_> {
                             .map_err(|e| SqlError::Execution(e.to_string()))?;
                     }
                     let batch = decoder.finish().map_err(|e| SqlError::Execution(e.to_string()))?;
+                    // A scan may read no column (`count(*)`): the batch keeps its rows by their count.
                     batches.push(with_rows(
                         &spec.schema,
                         batch.columns().to_vec(),
@@ -1578,6 +1579,7 @@ pub fn arrow_documents(batch: &Batch, schema: &SchemaRef) -> Result<Vec<Document
     if batch.num_rows() == 0 {
         return Ok(Vec::new());
     }
+    // A result without columns keeps its rows by their count.
     let batch =
         with_rows(schema, batch.columns().to_vec(), batch.num_rows()).map_err(arrow_error)?;
     let mut out = Vec::new();
