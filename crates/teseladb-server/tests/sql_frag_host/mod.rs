@@ -15,7 +15,9 @@ use teseladb_io::peer::{KeySpan, SqlBatchBody, SqlDestination, SqlFragment, SqlF
 use teseladb_keys::Hlc;
 use teseladb_server::sql_exchange::{batch_from_wire, credit_to_wire};
 use teseladb_server::sql_filters::DynamicFilter;
-use teseladb_server::sql_fragments::{FragmentHost, FragmentRun, Progress};
+use teseladb_server::sql_fragments::{
+    AwayPiece, FragmentHost, FragmentRun, PieceOut, Progress, read_away,
+};
 use teseladb_sqlexec::driver::Node;
 use teseladb_sqlexec::error::CodedError;
 use teseladb_sqlexec::exchange::ExchangeReceiver;
@@ -72,6 +74,10 @@ pub struct Host {
     pub planned: Rc<RefCell<Vec<Vec<DynamicFilter>>>>,
     /// The marks the range was cut at and each piece was planned at, in order.
     pub marks: Rc<RefCell<Vec<Hlc>>>,
+    /// The node's common queue of pieces (FR-045): `None`, a node that reads every piece where its fragment runs.
+    pub queue: Option<Vec<AwayPiece>>,
+    /// The pieces the queue still takes; past them it takes none, as a node whose reactors cannot be woken.
+    pub queue_room: usize,
 }
 
 impl Host {
@@ -85,7 +91,34 @@ impl Host {
             dead: BTreeSet::new(),
             planned: Rc::default(),
             marks: Rc::default(),
+            queue: None,
+            queue_room: usize::MAX,
         }
+    }
+
+    /// A node whose fragments hand their pieces to its common queue, which takes `room` of them.
+    pub fn with_queue(mut self, room: usize) -> Self {
+        self.queue = Some(Vec::new());
+        self.queue_room = room;
+        self
+    }
+
+    /// The pieces waiting in the queue, taken from it in the order they came.
+    pub fn take_queued(&mut self) -> Vec<AwayPiece> {
+        self.queue.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// Reads `piece` as a fold thread or a free reactor would: its plan built away from its fragment, its batches
+    /// encoded for the partitions of the exchange. What it gives, in order.
+    pub fn read_away(&mut self, piece: &AwayPiece) -> Vec<PieceOut> {
+        let spec = FragmentSpec::decode(&piece.spec).expect("its specification");
+        let root = self.piece_plan(&spec, &piece.span, piece.mark, &piece.filters).expect("a plan");
+        let mut outs = Vec::new();
+        read_away(piece, &spec, root, schema(), &env(), 1_000, &|| false, &mut || {}, &mut |out| {
+            outs.push(out);
+            true
+        });
+        outs
     }
 }
 
@@ -136,6 +169,17 @@ impl FragmentHost for Host {
             })
             .collect();
         Ok(Node::leaf(Box::new(BatchSource::new(schema(), batches))))
+    }
+
+    fn send_away(&mut self, piece: AwayPiece) -> std::result::Result<(), AwayPiece> {
+        match self.queue.as_mut() {
+            Some(queue) if self.queue_room > 0 => {
+                self.queue_room -= 1;
+                queue.push(piece);
+                Ok(())
+            }
+            _ => Err(piece),
+        }
     }
 
     fn is_alive(&self, node: NodeId) -> bool {

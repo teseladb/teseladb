@@ -29,6 +29,7 @@ pub use lookups::{
 pub use new_partitions::{NEW_PARTITIONS_ENV, partitions_of_new};
 pub use outside::{blocks_read_outside, declined_outside, served_outside, unchanged_outside};
 pub use pushed_scan::{filtered_parts_sent, parts_taken_ahead};
+pub(crate) use scatter::queue_piece;
 
 /// Spans of collections whose documents and bytes the counts of their ranges gave
 /// (`collStats`, 007 FR-039).
