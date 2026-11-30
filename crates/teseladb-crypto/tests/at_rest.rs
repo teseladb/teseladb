@@ -41,7 +41,7 @@ fn a_key_wrapped_with_a_master_key_opens_with_it_only_and_never_as_a_data_key() 
     let other = KeyRing::new(&[8; 32], CipherMode::Gcm, seed, DOMAIN);
     assert_eq!(other.unwrap_key(&wrapped), Err(AtRestError::WrongKey));
     assert_eq!(ring.open_file_key(&wrapped).err(), Some(AtRestError::WrongKey));
-    let (_, data) = ring.new_file_key().unwrap();
+    let (_, data) = ring.new_file_key().expect("a file key");
     assert_eq!(ring.unwrap_key(&data), Err(AtRestError::WrongKey));
     let mut bad = wrapped;
     bad[40] ^= 1;

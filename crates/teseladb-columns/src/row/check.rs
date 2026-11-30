@@ -349,10 +349,11 @@ mod tests {
         let converter =
             RowConverter::new(vec![SortField::new(runs.data_type().clone())]).expect("a converter");
         whole_rows_pass_and_cut_ones_do_not(&converter, &rows_of(&converter, &[runs]));
-        let fields = UnionFields::new(
+        let fields = UnionFields::try_new(
             vec![0, 5],
             vec![Field::new("i", DataType::Int64, true), Field::new("s", DataType::Utf8, true)],
-        );
+        )
+        .expect("union fields");
         let union: ArrayRef = Rc::new(
             UnionArray::try_new(
                 fields,
