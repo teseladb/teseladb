@@ -17,8 +17,8 @@ use teseladb_columns::schema::{DataType, Field, Schema, SchemaRef, UnionFields, 
 use teseladb_http::grpc::{Code, Status};
 
 use super::messages::{
-    Action, Command, FlightData, FlightDescriptor, FlightEndpoint, FlightInfo, Handshake, Ticket,
-    schema_result,
+    Action, CANCEL_STATUS_CANCELLED, CancelFlightInfoRequest, Command, FlightData,
+    FlightDescriptor, FlightEndpoint, FlightInfo, Handshake, Ticket, cancel_result, schema_result,
 };
 
 /// The rows of a statement, batch by batch.
@@ -68,6 +68,8 @@ pub trait FlightEngine {
 pub const ACTION_CREATE_PREPARED: &str = "CreatePreparedStatement";
 /// See [`ACTION_CREATE_PREPARED`].
 pub const ACTION_CLOSE_PREPARED: &str = "ClosePreparedStatement";
+/// See [`ACTION_CREATE_PREPARED`]: cancels the work of a flight, which on the node is the `DoGet` of its ticket.
+pub const ACTION_CANCEL: &str = "CancelFlightInfo";
 /// The kinds of tables.
 const TABLE_TYPES: [&str; 2] = ["TABLE", "VIEW"];
 
@@ -77,6 +79,15 @@ pub enum Answer {
     Messages(Vec<Vec<u8>>),
     /// A stream of `FlightData`, taken message by message so that a large result is not held whole.
     Stream(FlightStream),
+    /// `CancelFlightInfo`: the server stops each `DoGet` of the connection whose ticket is among `tickets`, then
+    /// sends `reply` with the status `OK`. A statement runs only while its `DoGet` streams, so once those stop the
+    /// flight's work is done: the reply says `CANCELLED` whether one was running or not.
+    Cancel {
+        /// The tickets of the flight's endpoints.
+        tickets: Vec<Vec<u8>>,
+        /// The `Result` with the `CancelFlightInfoResult`.
+        reply: Vec<Vec<u8>>,
+    },
 }
 
 /// The `FlightData` messages of a result: its schema, then the messages of each batch.
@@ -282,7 +293,7 @@ impl FlightService {
             }
             "DoAction" => {
                 let action = Action::decode(only_one(messages)?).map_err(decode_error)?;
-                self.action(&action, engine).map(Answer::Messages)
+                self.action(&action, engine)
             }
             "ListActions" => {
                 let types = [
@@ -291,6 +302,7 @@ impl FlightService {
                         "Prepares a statement: its handle and the schema of its rows.",
                     ),
                     (ACTION_CLOSE_PREPARED, "Closes a prepared statement."),
+                    (ACTION_CANCEL, "Stops the streams of a flight's tickets on this connection."),
                 ];
                 let out = types
                     .iter()
@@ -528,13 +540,29 @@ impl FlightService {
         &mut self,
         action: &Action,
         engine: &mut dyn FlightEngine,
-    ) -> Result<Vec<Vec<u8>>, Status> {
+    ) -> Result<Answer, Status> {
+        if action.kind == ACTION_CANCEL {
+            // Its body is the request itself, not a command in an `Any`.
+            let request = CancelFlightInfoRequest::decode(&action.body).map_err(decode_error)?;
+            let tickets = request.info.endpoints.into_iter().map(|e| e.ticket.ticket).collect();
+            let reply = vec![Action::result(&cancel_result(CANCEL_STATUS_CANCELLED))];
+            return Ok(Answer::Cancel { tickets, reply });
+        }
         if ![ACTION_CREATE_PREPARED, ACTION_CLOSE_PREPARED].contains(&action.kind.as_str()) {
             return Err(Status::new(
                 Code::Unimplemented,
                 format!("the action {} is not served", action.kind),
             ));
         }
+        self.prepared_action(action, engine).map(Answer::Messages)
+    }
+
+    /// The actions of prepared statements, whose body is a command in its `Any`.
+    fn prepared_action(
+        &mut self,
+        action: &Action,
+        engine: &mut dyn FlightEngine,
+    ) -> Result<Vec<Vec<u8>>, Status> {
         let command = Command::from_any(&action.body).map_err(decode_error)?;
         match (action.kind.as_str(), command) {
             (ACTION_CREATE_PREPARED, Command::CreatePreparedStatementRequest { query }) => {

@@ -94,7 +94,7 @@ impl FlightEngine for Engine {
 
 fn messages(answer: Answer) -> Vec<Vec<u8>> {
     match answer {
-        Answer::Messages(m) => m,
+        Answer::Messages(m) | Answer::Cancel { reply: m, .. } => m,
         Answer::Stream(mut s) => {
             let mut out = Vec::new();
             while let Some(m) = s.next_message() {
@@ -376,7 +376,38 @@ fn the_handshake_answers_with_its_payload_and_the_actions_are_listed() {
         messages(service.call("Handshake", &[h.encode()], &mut engine).expect("handshake")),
         [h.encode()]
     );
-    assert_eq!(messages(service.call("ListActions", &[], &mut engine).expect("actions")).len(), 2);
+    assert_eq!(messages(service.call("ListActions", &[], &mut engine).expect("actions")).len(), 3);
+}
+
+/// 025 FR-076 (the contract's `DoAction` takes `CancelFlightInfo`): the action's body is the request itself, not a
+/// command in an `Any`; the service gives the server the tickets of the flight to stop and the reply `CANCELLED`.
+#[test]
+fn cancel_flight_info_names_the_tickets_to_stop_and_answers_cancelled() {
+    use teseladb_sqlwire::flight::messages::{
+        CANCEL_STATUS_CANCELLED, CancelFlightInfoRequest, decode_cancel_result,
+    };
+    use teseladb_sqlwire::flight::service::ACTION_CANCEL;
+    let (mut service, mut engine) = (FlightService::default(), Engine::default());
+    let info = info_of(
+        &mut service,
+        &mut engine,
+        &Command::StatementQuery { query: "SELECT n, s FROM t".into() },
+    )
+    .expect("planned");
+    let request = CancelFlightInfoRequest { info: info.clone() };
+    assert_eq!(CancelFlightInfoRequest::decode(&request.encode()), Ok(request.clone()));
+    let action = Action { kind: ACTION_CANCEL.into(), body: request.encode() };
+    let Answer::Cancel { tickets, reply } =
+        service.call("DoAction", &[action.encode()], &mut engine).expect("cancelled")
+    else {
+        panic!("not a cancellation");
+    };
+    assert_eq!(tickets, [info.endpoints[0].ticket.ticket.clone()]);
+    let body = Action::decode_result(&reply[0]).expect("Result");
+    assert_eq!(decode_cancel_result(&body), Ok(CANCEL_STATUS_CANCELLED));
+    let damaged = Action { kind: ACTION_CANCEL.into(), body: vec![0x0a, 0x05, 0x01] };
+    let refused = service.call("DoAction", &[damaged.encode()], &mut engine).err();
+    assert_eq!(refused.map(|s| s.code), Some(Code::InvalidArgument));
 }
 
 /// Clients send actions the node does not take: a closing session on disconnect (`CloseSession`, whose body is not a

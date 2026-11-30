@@ -241,6 +241,8 @@ struct Ctx {
     free: Pin<Rc<ConditionVariable>>,
     /// The cancellation of each call running, by stream.
     cancels: RefCell<BTreeMap<u32, Arc<AtomicBool>>>,
+    /// The ticket of each `DoGet` streaming, by stream, which `CancelFlightInfo` stops by its tickets.
+    tickets: RefCell<BTreeMap<u32, Vec<u8>>>,
     /// The tenants the connection counts for: each call's credential counts it in its own tenant once (FR-079).
     counted: RefCell<BTreeSet<u32>>,
     ended: Cell<bool>,
@@ -297,6 +299,7 @@ impl Ctx {
     /// Ends call `id` with `status`.
     fn finish(&self, id: u32, status: &Status) {
         self.cancels.borrow_mut().remove(&id);
+        self.tickets.borrow_mut().remove(&id);
         if self.ended.get() {
             return;
         }
@@ -342,6 +345,7 @@ fn serve(link: Link, node: Arc<FlightNode>, settings: Settings) -> Future<()> {
         busy: Cell::new(false),
         free: Rc::pin(ConditionVariable::new()),
         cancels: RefCell::new(BTreeMap::new()),
+        tickets: RefCell::new(BTreeMap::new()),
         counted: RefCell::new(BTreeSet::new()),
         ended: Cell::new(false),
         dirty: Cell::new(true),
@@ -478,7 +482,7 @@ fn call(ctx: Rc<Ctx>, id: u32, request: Request, cancel: Arc<AtomicBool>) -> Fut
         }
         ctx.busy.set(true);
         let c = ctx.clone();
-        let answered = crate::engine_jobs::run(move || answer(&c, &request)).await;
+        let answered = crate::engine_jobs::run(move || answer(&c, id, &request)).await;
         ctx.busy.set(false);
         ctx.free.signal();
         let answered = match answered {
@@ -529,8 +533,30 @@ fn refused(status: u16) -> Status {
     }
 }
 
-/// Answers a call in an engine thread: its credential, then the service.
-fn answer(ctx: &Ctx, request: &Request) -> Answered {
+/// Stops each `DoGet` of the connection whose ticket is among `tickets` (`CancelFlightInfo`): its stream ends with
+/// `CANCELLED` at its next message and its cursor is killed.
+fn cancel_tickets(ctx: &Ctx, tickets: &[Vec<u8>]) {
+    let cancels = ctx.cancels.borrow();
+    for (id, ticket) in ctx.tickets.borrow().iter() {
+        if tickets.contains(ticket)
+            && let Some(cancel) = cancels.get(id)
+        {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The ticket a `DoGet` call carries, kept while it streams so that `CancelFlightInfo` finds it.
+fn ticket_of(call: &grpc::Call) -> Option<Vec<u8>> {
+    if call.method != "DoGet" {
+        return None;
+    }
+    let [message] = call.messages.as_slice() else { return None };
+    teseladb_sqlwire::flight::messages::Ticket::decode(message).ok().map(|t| t.ticket)
+}
+
+/// Answers call `id` in an engine thread: its credential, then the service.
+fn answer(ctx: &Ctx, id: u32, request: &Request) -> Answered {
     let call = match grpc::call_of(request, grpc::DEFAULT_MAX_INCOMING) {
         Ok(c) => c,
         Err(status) => return Answered::Failed(status),
@@ -584,7 +610,14 @@ fn answer(ctx: &Ctx, request: &Request) -> Answered {
     let answered = ctx.service.borrow_mut().call(&call.method, &call.messages, &mut engine);
     match answered {
         Ok(Answer::Messages(m)) => Answered::Messages(m),
+        Ok(Answer::Cancel { tickets, reply }) => {
+            cancel_tickets(ctx, &tickets);
+            Answered::Messages(reply)
+        }
         Ok(Answer::Stream(stream)) => {
+            if let Some(ticket) = ticket_of(&call) {
+                ctx.tickets.borrow_mut().insert(id, ticket);
+            }
             Answered::Stream(Rc::new(RefCell::new(Some(Streaming { stream, _engine: engine }))))
         }
         Err(status) => Answered::Failed(status),
@@ -897,6 +930,21 @@ mod tests {
         let certified =
             Credential { x509_user: Some("CN=ana".to_owned()), ..Credential::default() };
         assert!(presents_credential(&Request::new("POST", "/"), &certified));
+    }
+
+    #[test]
+    fn only_a_do_get_keeps_its_ticket_for_cancel_flight_info() {
+        use teseladb_sqlwire::flight::messages::Ticket;
+        let ticket = Ticket { ticket: b"t1".to_vec() };
+        let call = |method: &str, messages: Vec<Vec<u8>>| grpc::Call {
+            service: SERVICE.to_owned(),
+            method: method.to_owned(),
+            timeout_ms: None,
+            messages,
+        };
+        assert_eq!(ticket_of(&call("DoGet", vec![ticket.encode()])), Some(b"t1".to_vec()));
+        assert_eq!(ticket_of(&call("DoAction", vec![ticket.encode()])), None);
+        assert_eq!(ticket_of(&call("DoGet", Vec::new())), None);
     }
 
     #[test]

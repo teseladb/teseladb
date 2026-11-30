@@ -237,6 +237,37 @@ fn a_prepared_statement_runs_until_it_is_closed() {
     node.stop();
 }
 
+/// The contract's `DoAction` takes `CancelFlightInfo` (FR-076): with the `FlightInfo` of a query it answers one
+/// `Result` whose status is `CANCELLED`, and the connection serves its next call; an action the node does not take
+/// (a client's `CloseSession` on disconnect) is `UNIMPLEMENTED`.
+#[test]
+fn cancel_flight_info_answers_cancelled_and_other_actions_are_not_served() {
+    use teseladb_sqlwire::flight::messages::{
+        CANCEL_STATUS_CANCELLED, CancelFlightInfoRequest, decode_cancel_result,
+    };
+    use teseladb_sqlwire::flight::service::ACTION_CANCEL;
+    let node = node();
+    let mut h2 = H2::connect(node.flight_addrs()[0]);
+    let query = Command::StatementQuery { query: "SELECT _id FROM orders".into() };
+    let planned = info(&mut h2, &query, SHOP);
+    assert_eq!(planned.status, 0, "{planned:?}");
+    let flight = FlightInfo::decode(&planned.messages[0]).unwrap();
+    let cancel = Action {
+        kind: ACTION_CANCEL.into(),
+        body: CancelFlightInfoRequest { info: flight }.encode(),
+    };
+    let cancelled = h2.call("DoAction", &[cancel.encode()], SHOP);
+    assert_eq!(cancelled.status, 0, "{cancelled:?}");
+    let body = Action::decode_result(&cancelled.messages[0]).unwrap();
+    assert_eq!(decode_cancel_result(&body), Ok(CANCEL_STATUS_CANCELLED));
+    let close_session = Action { kind: "CloseSession".into(), body: Vec::new() };
+    let refused = h2.call("DoAction", &[close_session.encode()], SHOP);
+    assert_eq!(refused.status, Code::Unimplemented as i32, "{refused:?}");
+    let (_, got) = info_and_fetch(&mut h2, &query, SHOP);
+    assert_eq!(got.iter().map(RecordBatch::num_rows).sum::<usize>(), 5);
+    node.stop();
+}
+
 #[test]
 fn writes_errors_and_the_handshake_get_their_states() {
     let node = node();
