@@ -408,24 +408,40 @@ const READ_PREFERENCE: &str = "$readPreference";
 pub const LINEARIZABLE_ON_NON_PRIMARY: &str =
     "cannot satisfy linearizable read concern on non-primary node";
 
-/// The error of command `name` read with `linearizable` and a read preference that sends it to a
-/// secondary (`secondary`, `secondaryPreferred`, `nearest`): the reference reads `linearizable`
-/// on the primary only, and the secondary the router targets answers `NotWritablePrimary` (10107).
-/// `primary` and `primaryPreferred` read the primary. The `sql` command is not refused: its
-/// `linearizable` statements read the leaders whatever the preference (025 FR-081).
+/// Whether command `name` reads `linearizable` with a read preference whose mode is one of `modes`.
+/// The `sql` command never does here: its `linearizable` statements read the leaders whatever the
+/// preference (025 FR-081).
+fn linearizable_with(
+    name: &str,
+    generic: &Generic,
+    modes: &[teseladb_router::read_pref::Mode],
+) -> bool {
+    let linearizable = generic
+        .read
+        .as_ref()
+        .is_some_and(|rc| rc.level == Some(crate::concerns::Level::Linearizable));
+    name != crate::commands::sql::SQL
+        && linearizable
+        && generic.read_pref.as_ref().is_some_and(|p| modes.contains(&p.mode))
+}
+
+/// The error of command `name` read with `linearizable` and the read preference `secondary`,
+/// which always picks a secondary: the reference reads `linearizable` on the primary only, and the
+/// secondary the router targets answers `NotWritablePrimary` (10107). `secondaryPreferred` and
+/// `nearest` are refused only for a range whose picked node is not its leader
+/// ([`linearizable_on_chosen_node`]); `primary` and `primaryPreferred` read the primary.
 pub fn linearizable_on_secondary(name: &str, generic: &Generic) -> Option<CommandError> {
-    use crate::concerns::Level;
     use teseladb_router::read_pref::Mode;
-    if name == crate::commands::sql::SQL {
-        return None;
-    }
-    let linearizable =
-        generic.read.as_ref().is_some_and(|rc| rc.level == Some(Level::Linearizable));
-    let on_secondary = generic.read_pref.as_ref().is_some_and(|p| {
-        matches!(p.mode, Mode::Secondary | Mode::SecondaryPreferred | Mode::Nearest)
-    });
-    (linearizable && on_secondary)
+    linearizable_with(name, generic, &[Mode::Secondary])
         .then(|| CommandError::new(crate::error::NOT_WRITABLE_PRIMARY, LINEARIZABLE_ON_NON_PRIMARY))
+}
+
+/// Whether command `name` reads `linearizable` with `secondaryPreferred` or `nearest`, whose
+/// picked node may or may not be a range's leader: the backend refuses a range whose picked node
+/// is not its leader, as the reference's secondary does, and reads the others on their leaders.
+pub fn linearizable_on_chosen_node(name: &str, generic: &Generic) -> bool {
+    use teseladb_router::read_pref::Mode;
+    linearizable_with(name, generic, &[Mode::SecondaryPreferred, Mode::Nearest])
 }
 
 /// The numeric types of `maxStalenessSeconds`, in the order the reference router 9.0.4 names them.

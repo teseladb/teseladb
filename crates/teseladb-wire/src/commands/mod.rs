@@ -1091,6 +1091,12 @@ pub trait Backend {
     /// The read preference of the command about to run (`$readPreference`, 007 FR-013); `None`:
     /// the leader. A backend without followers to read on ignores it.
     fn set_read_preference(&mut self, _pref: Option<teseladb_router::read_pref::ReadPreference>) {}
+    /// Whether the command about to run reads `linearizable` with a read preference that picks a
+    /// node for each range (`secondaryPreferred`, `nearest`): a range whose picked node is not its
+    /// leader answers `NotWritablePrimary` (10107), as the reference's secondary does, and the others
+    /// are read on their leaders ([`crate::generic::linearizable_on_chosen_node`]). A backend without
+    /// followers to read on ignores it.
+    fn set_linearizable_on_chosen(&mut self, _on: bool) {}
     /// The mark the reads of the command about to run are served at (`readConcern` `snapshot`
     /// or `afterClusterTime`, 008 FR-012, FR-013), and whether its reply gives it
     /// (`atClusterTime`); `None`: each read at its range's mark.

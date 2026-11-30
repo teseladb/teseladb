@@ -1331,6 +1331,53 @@ fn a_linearizable_statement_reads_at_the_mark_of_a_leader_whose_clock_is_ahead_o
     assert!(b.linearizable_mark(&[vec![1]]).is_err());
 }
 
+/// A backend over one range `[1, 4)` with voters 1 and 3 (this node) led by `leader`, whose core answers `data`.
+fn two_replicas(leader: u64, data: Vec<Result<DataReply, RangeError>>) -> ServerBackend {
+    let h = cores(
+        Arc::new(Mutex::new(data.into())),
+        Arc::default(),
+        Arc::new(Mutex::new(VecDeque::new())),
+    );
+    let voters = vec![(NodeId(1), ReplicaRole::Voter), (NodeId(3), ReplicaRole::Voter)];
+    h.routes.publish(&[RangeDesc {
+        replicas: voters,
+        leader_hint: Some(NodeId(leader)),
+        ..range(1, &[1], &[4])
+    }]);
+    ServerBackend::new(h, 7).with_deadline(Duration::from_millis(300))
+}
+
+/// Lane R8: `linearizable` with `nearest` or `secondaryPreferred` is refused with `NotWritablePrimary` (10107) only
+/// when the node the preference picks for the range is not its leader, as the reference refuses it only when it picks
+/// a secondary; when it picks the leader, the read runs there.
+#[test]
+fn a_linearizable_read_is_refused_only_when_the_preference_picks_a_node_that_does_not_lead() {
+    use teseladb_router::read_pref::{Mode, ReadPreference};
+    let pref = |mode| Some(ReadPreference { mode, max_staleness_ms: None, tag_sets: Vec::new() });
+    let row = (vec![2], vec![9]);
+    for mode in [Mode::Nearest, Mode::SecondaryPreferred] {
+        // This node (3), the nearest replica and a follower, is picked: refused.
+        let mut b = two_replicas(1, vec![]);
+        b.set_read_preference(pref(mode));
+        b.set_linearizable_on_chosen(true);
+        let e = b.scan(&[1], &[4], 10, ReadConcern::Linearizable).unwrap_err();
+        assert_eq!(e.code.code, 10107, "{mode:?}: {e:?}");
+        assert_eq!(e.errmsg, "cannot satisfy linearizable read concern on non-primary node");
+        // Without the rule (another read concern), the same preference reads as before: no refusal of its own.
+        let mut b = two_replicas(1, vec![]);
+        b.set_read_preference(pref(mode));
+        b.set_linearizable_on_chosen(false);
+        assert!(b.scan(&[1], &[4], 10, ReadConcern::Local).is_err_and(|e| e.code.code != 10107));
+    }
+    // `nearest` picks this node, which leads the range: read on the leader.
+    let rows = Ok(DataReply::Remote(RemoteReply::Rows(vec![row.clone()])));
+    let mut b = two_replicas(3, vec![rows]);
+    b.set_read_preference(pref(Mode::Nearest));
+    b.set_linearizable_on_chosen(true);
+    let got = b.scan(&[1], &[4], 10, ReadConcern::Linearizable).unwrap();
+    assert_eq!(got.len(), 1, "{got:?}");
+}
+
 /// The informative commands that read the routing table (`route_entries`: shards, chunks,
 /// `getShardVersion`) see the whole cluster: on a node that is starting, whose table does not hold
 /// every range yet, the read waits for it as a write waits for its key's range, and only at the
