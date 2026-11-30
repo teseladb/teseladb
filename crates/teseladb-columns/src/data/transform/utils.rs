@@ -63,6 +63,12 @@ pub(super) fn try_extend_offsets<T: ArrowNativeType + Integer + CheckedAdd>(
     Ok(())
 }
 
+/// The last offset of a buffer of offsets that is being extended.
+///
+/// # Safety
+///
+/// `offset_buffer` holds at least one offset (it starts with the zero offset), and has only ever been extended by
+/// whole values of `T`, from an allocation aligned for `T`.
 #[inline]
 pub(super) unsafe fn get_last_offset<T: ArrowNativeType>(offset_buffer: &MutableBuffer) -> T {
     // Reading the last offset unchecked made extending arrays of variable size 20% faster in the original's

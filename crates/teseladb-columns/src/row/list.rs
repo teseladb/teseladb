@@ -31,6 +31,13 @@ pub(crate) trait GenericListArrayOrMap: Array {
 
     fn offsets(&self) -> &[Self::Offset];
 
+    /// The array of these parts, without the check of its offsets.
+    ///
+    /// # Safety
+    ///
+    /// `offsets` has one more item than there are lists, starts at zero, never decreases and ends at most at the
+    /// length of the children; `null_buffer`, when given, has an item for each list; `data_type` is the kind of
+    /// this array with the children's types.
     unsafe fn from_parts_unchecked(
         data_type: DataType,
         offsets: Vec<Self::Offset>,

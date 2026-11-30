@@ -1105,7 +1105,13 @@ impl RowConverter {
             })
             .collect();
 
-        // SAFETY: the rows were checked above to come from this [`RowConverter`], so they are valid for it.
+        // SAFETY: the check above says only that the rows are of this converter's fields, not that their bytes
+        // are well formed: a row from `RowParser::parse` may hold any bytes. That is enough because the decoders
+        // read the bytes of a row with checked indexing (a malformed row panics; `check_row` refuses it first
+        // where rows come from outside the process) and build their arrays from what they decoded, valid by
+        // construction, except for UTF-8. A row that the converter did not write itself comes through a parser or
+        // `from_binary`, whose rows ask for `validate_utf8`, so text is checked unless the caller of
+        // `parser_skip_utf8_validation` vouched for it.
         let result = unsafe { self.convert_raw(&mut rows, validate_utf8) }?;
 
         if cfg!(debug_assertions) {
@@ -3212,6 +3218,49 @@ mod tests {
         let parsed = converter.from_binary(binary_rows);
 
         converter.convert_rows(parsed.iter()).unwrap();
+    }
+
+    /// Rows of a view of bytes, read back through a parser as a view of text.
+    fn binary_views_read_as_text(values: &[&[u8]]) {
+        let converter = RowConverter::new(vec![SortField::new(DataType::BinaryView)]).unwrap();
+        let array = Rc::new(BinaryViewArray::from_iter_values(values.iter().copied())) as _;
+        let rows = converter.convert_columns(&[array]).unwrap();
+        let binary_rows = rows.try_into_binary().expect("known-small rows");
+
+        let converter = RowConverter::new(vec![SortField::new(DataType::Utf8View)]).unwrap();
+        let parsed = converter.from_binary(binary_rows);
+        let columns = converter.convert_rows(parsed.iter()).unwrap();
+        // Reaching here with values that are not UTF-8 would hand them out as text.
+        let text = columns[0].as_string_view();
+        for i in 0..text.len() {
+            assert!(std::str::from_utf8(text.value(i).as_bytes()).is_ok());
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "Encountered non UTF-8 data")]
+    fn two_short_text_views_that_each_hold_half_of_a_character_are_refused() {
+        // Together the two halves are "é", which is UTF-8; neither is on its own.
+        binary_views_read_as_text(&[&[0xC3][..], &[0xA9][..]]);
+    }
+
+    #[test]
+    #[should_panic(expected = "Encountered non UTF-8 data")]
+    fn two_long_text_views_that_each_hold_half_of_a_character_are_refused() {
+        let mut first = vec![b'a'; 12];
+        first.push(0xC3);
+        let mut second = vec![0xA9];
+        second.extend_from_slice(&[b'a'; 12]);
+        binary_views_read_as_text(&[&first[..], &second[..]]);
+    }
+
+    #[test]
+    fn text_views_of_whole_characters_are_read_back() {
+        binary_views_read_as_text(&[
+            "é".as_bytes(),
+            "a text longer than twelve bytes, ñ".as_bytes(),
+            &b""[..],
+        ]);
     }
 
     #[test]

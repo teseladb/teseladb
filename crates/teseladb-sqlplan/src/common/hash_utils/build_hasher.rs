@@ -320,8 +320,9 @@ fn hash_string_view_array_inner_with_hasher<
     let view_bytes = |view_len: u32, view: u128| {
         let view = ByteView::from(view);
         let offset = view.offset as usize;
-        // SAFETY: the view came from the array, whose views name one of its buffers and a run of
-        // bytes inside it.
+        // SAFETY: the closure is called only with a view of the array at a place that is not null and that holds
+        // more than twelve bytes; such a view of a valid array names one of its data buffers and a run of bytes
+        // inside it, as the array checks when it is built (or its maker vouches for, when built unchecked).
         unsafe {
             let data = buffers.get_unchecked(view.buffer_index as usize);
             data.get_unchecked(offset..offset + view_len as usize)
