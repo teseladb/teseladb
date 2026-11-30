@@ -108,7 +108,8 @@ fn an_aliased_scalar_function_answers_as_its_function() -> Result<()> {
         aliased.propagate_constraints(&interval, &[&interval])?,
         abs.propagate_constraints(&interval, &[&interval])?
     );
-    let unknown = [ExprProperties::new_unknown()];
+    // A column of the function's type whose order and values are unknown: abs compares its range with zero.
+    let unknown = [ExprProperties::new_unknown().with_range(interval.clone())];
     assert_eq!(aliased.output_ordering(&unknown)?, abs.output_ordering(&unknown)?);
     assert_eq!(aliased.preserves_lex_ordering(&unknown)?, abs.preserves_lex_ordering(&unknown)?);
     assert_eq!(
