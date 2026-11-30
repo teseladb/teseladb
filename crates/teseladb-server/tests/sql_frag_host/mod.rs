@@ -70,6 +70,8 @@ pub struct Host {
     pub dead: BTreeSet<NodeId>,
     /// The filters each piece was planned with.
     pub planned: Rc<RefCell<Vec<Vec<DynamicFilter>>>>,
+    /// The marks the range was cut at and each piece was planned at, in order.
+    pub marks: Rc<RefCell<Vec<Hlc>>>,
 }
 
 impl Host {
@@ -82,6 +84,7 @@ impl Host {
             now_ms: 1_000,
             dead: BTreeSet::new(),
             planned: Rc::default(),
+            marks: Rc::default(),
         }
     }
 }
@@ -104,7 +107,8 @@ impl FragmentHost for Host {
         Ok(schema())
     }
 
-    fn pieces(&mut self, spec: &FragmentSpec, _mark: Hlc) -> Result<Vec<KeySpan>> {
+    fn pieces(&mut self, spec: &FragmentSpec, mark: Hlc) -> Result<Vec<KeySpan>> {
+        self.marks.borrow_mut().push(mark);
         let start = number(&spec.scan.start);
         let end = if spec.scan.end.is_empty() { self.rows } else { number(&spec.scan.end) };
         Ok((start..end)
@@ -117,9 +121,10 @@ impl FragmentHost for Host {
         &mut self,
         _spec: &FragmentSpec,
         piece: &KeySpan,
-        _mark: Hlc,
+        mark: Hlc,
         filters: &[DynamicFilter],
     ) -> Result<Node> {
+        self.marks.borrow_mut().push(mark);
         self.planned.borrow_mut().push(filters.to_vec());
         let (start, end) = (number(&piece.start), number(&piece.end).min(self.rows));
         let batches = (start..end)

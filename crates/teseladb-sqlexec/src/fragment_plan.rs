@@ -279,6 +279,29 @@ fn partial_aggregate(
     functions: &NodeFunctions,
     config: &Rc<ConfigOptions>,
 ) -> Result<HashAggregate> {
+    let parts = aggregation_of(group_by, aggregates, schema, functions, config)?;
+    Ok(HashAggregate::try_new(
+        AggregateMode::Partial,
+        parts.group_by,
+        parts.aggregates,
+        parts.input_schema,
+    )?
+    .with_filters(parts.filters))
+}
+
+/// The aggregation of `group_by` and `aggregates` over the rows of `schema`, as the physical plan holds it, in its
+/// partial mode: what the partial half of a fragment and the final half of a keyed stage are both built from.
+///
+/// # Errors
+///
+/// An expression that does not lower; `CommandNotSupported` for an aggregate function the node does not know.
+pub(crate) fn aggregation_of(
+    group_by: &[(String, ExprSpec)],
+    aggregates: &[AggregateSpec],
+    schema: &SchemaRef,
+    functions: &NodeFunctions,
+    config: &Rc<ConfigOptions>,
+) -> Result<crate::physical_planner::AggregateSpec> {
     let keys = group_by
         .iter()
         .map(|(name, key)| Ok((physical_of(key, schema, functions, config)?, name.clone())))
@@ -313,6 +336,11 @@ fn partial_aggregate(
                 .transpose()?,
         );
     }
-    Ok(HashAggregate::try_new(AggregateMode::Partial, keys, built, Rc::clone(schema))?
-        .with_filters(filters))
+    Ok(crate::physical_planner::AggregateSpec {
+        mode: AggregateMode::Partial,
+        group_by: keys,
+        aggregates: built,
+        filters,
+        input_schema: Rc::clone(schema),
+    })
 }

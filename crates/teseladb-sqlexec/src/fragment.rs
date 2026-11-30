@@ -178,22 +178,22 @@ pub struct FragmentSpec {
     pub batch_rows: u32,
 }
 
-fn bad(what: &str) -> SqlError {
+pub(crate) fn bad(what: &str) -> SqlError {
     SqlError::Plan(format!("a fragment specification without a valid {what}"))
 }
 
-fn get<'a>(doc: &'a Document, key: &str) -> Result<&'a Value> {
+pub(crate) fn get<'a>(doc: &'a Document, key: &str) -> Result<&'a Value> {
     doc.get(key).ok_or_else(|| bad(key))
 }
 
-fn string(doc: &Document, key: &str) -> Result<String> {
+pub(crate) fn string(doc: &Document, key: &str) -> Result<String> {
     match get(doc, key)? {
         Value::String(value) => Ok(value.clone()),
         _ => Err(bad(key)),
     }
 }
 
-fn int(doc: &Document, key: &str) -> Result<i64> {
+pub(crate) fn int(doc: &Document, key: &str) -> Result<i64> {
     match get(doc, key)? {
         Value::Int64(value) => Ok(*value),
         Value::Int32(value) => Ok(i64::from(*value)),
@@ -201,7 +201,7 @@ fn int(doc: &Document, key: &str) -> Result<i64> {
     }
 }
 
-fn boolean(doc: &Document, key: &str) -> Result<bool> {
+pub(crate) fn boolean(doc: &Document, key: &str) -> Result<bool> {
     match get(doc, key)? {
         Value::Boolean(value) => Ok(*value),
         _ => Err(bad(key)),
@@ -215,14 +215,14 @@ fn bytes(doc: &Document, key: &str) -> Result<Vec<u8>> {
     }
 }
 
-fn array<'a>(doc: &'a Document, key: &str) -> Result<&'a [Value]> {
+pub(crate) fn array<'a>(doc: &'a Document, key: &str) -> Result<&'a [Value]> {
     match get(doc, key)? {
         Value::Array(values) => Ok(values),
         _ => Err(bad(key)),
     }
 }
 
-fn document<'a>(value: &'a Value, what: &str) -> Result<&'a Document> {
+pub(crate) fn document<'a>(value: &'a Value, what: &str) -> Result<&'a Document> {
     value.as_document().ok_or_else(|| bad(what))
 }
 
@@ -273,7 +273,7 @@ pub const MAX_EXPR_HEIGHT: usize = 1024;
 impl ExprSpec {
     /// The expression as its nodes in postfix order, each a flat document: `{c: name}`, `{l: value}` or
     /// `{f: name, n: arguments}`. A tree as tall as the planner allows stays within the nesting BSON admits.
-    fn to_value(&self) -> Value {
+    pub(crate) fn to_value(&self) -> Value {
         let mut nodes = Vec::new();
         self.postfix(&mut nodes);
         Value::Array(nodes)
@@ -300,7 +300,7 @@ impl ExprSpec {
         nodes.push(Value::Document(doc));
     }
 
-    fn from_value(value: &Value, what: &str) -> Result<Self> {
+    pub(crate) fn from_value(value: &Value, what: &str) -> Result<Self> {
         let Value::Array(nodes) = value else { return Err(bad(what)) };
         // The height of each expression on the stack goes with it.
         let mut stack: Vec<(ExprSpec, usize)> = Vec::new();
@@ -389,6 +389,55 @@ fn orders(values: &[Value]) -> Result<Vec<OrderSpec>> {
         .collect()
 }
 
+impl OutSpec {
+    /// Where the batches go, as a document.
+    pub(crate) fn to_value(&self) -> Value {
+        let mut out = Document::new();
+        out.push(
+            "kind",
+            match self.kind {
+                OutKind::Hash => "hash",
+                OutKind::Broadcast => "broadcast",
+                OutKind::Gather => "gather",
+            },
+        );
+        out.push("keys", expr_array(&self.keys));
+        let destinations = self
+            .destinations
+            .iter()
+            .map(|(node, core)| {
+                let mut item = Document::new();
+                item.push("node", Value::Int64(i64::from(*node)));
+                item.push("core", Value::Int64(i64::from(*core)));
+                Value::Document(item)
+            })
+            .collect();
+        out.push("destinations", Value::Array(destinations));
+        Value::Document(out)
+    }
+
+    /// Where the batches go, from its document.
+    pub(crate) fn from_value(value: &Value) -> Result<Self> {
+        let out_doc = document(value, "out")?;
+        let kind = match string(out_doc, "kind")?.as_str() {
+            "hash" => OutKind::Hash,
+            "broadcast" => OutKind::Broadcast,
+            "gather" => OutKind::Gather,
+            _ => return Err(bad("kind of exchange")),
+        };
+        let destinations = array(out_doc, "destinations")?
+            .iter()
+            .map(|value| {
+                let item = document(value, "destination")?;
+                let node = u32::try_from(int(item, "node")?).map_err(|_| bad("node"))?;
+                let core = u32::try_from(int(item, "core")?).map_err(|_| bad("core"))?;
+                Ok((node, core))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(OutSpec { kind, keys: exprs(array(out_doc, "keys")?, "key")?, destinations })
+    }
+}
+
 impl FragmentSpec {
     /// The specification as a document.
     pub fn to_document(&self) -> Document {
@@ -472,29 +521,7 @@ impl FragmentSpec {
             doc.push("partial", Value::Document(part));
         }
         doc.push("archive", self.archive);
-        let mut out = Document::new();
-        out.push(
-            "kind",
-            match self.out.kind {
-                OutKind::Hash => "hash",
-                OutKind::Broadcast => "broadcast",
-                OutKind::Gather => "gather",
-            },
-        );
-        out.push("keys", expr_array(&self.out.keys));
-        let destinations = self
-            .out
-            .destinations
-            .iter()
-            .map(|(node, core)| {
-                let mut item = Document::new();
-                item.push("node", Value::Int64(i64::from(*node)));
-                item.push("core", Value::Int64(i64::from(*core)));
-                Value::Document(item)
-            })
-            .collect();
-        out.push("destinations", Value::Array(destinations));
-        doc.push("out", Value::Document(out));
+        doc.push("out", self.out.to_value());
         doc.push("batchRows", Value::Int64(i64::from(self.batch_rows)));
         doc
     }
@@ -579,23 +606,7 @@ impl FragmentSpec {
                 }
             }
         };
-        let out_doc = document(get(doc, "out")?, "out")?;
-        let kind = match string(out_doc, "kind")?.as_str() {
-            "hash" => OutKind::Hash,
-            "broadcast" => OutKind::Broadcast,
-            "gather" => OutKind::Gather,
-            _ => return Err(bad("kind of exchange")),
-        };
-        let destinations = array(out_doc, "destinations")?
-            .iter()
-            .map(|value| {
-                let item = document(value, "destination")?;
-                let node = u32::try_from(int(item, "node")?).map_err(|_| bad("node"))?;
-                let core = u32::try_from(int(item, "core")?).map_err(|_| bad("core"))?;
-                Ok((node, core))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let out = OutSpec { kind, keys: exprs(array(out_doc, "keys")?, "key")?, destinations };
+        let out = OutSpec::from_value(get(doc, "out")?)?;
         let batch_rows = u32::try_from(int(doc, "batchRows")?).map_err(|_| bad("batchRows"))?;
         if batch_rows == 0 {
             return Err(bad("batchRows"));

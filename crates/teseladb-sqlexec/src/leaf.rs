@@ -7,7 +7,8 @@
 //! [`instantiate_spread`] builds the operators of a plan with each such leaf given by a [`LeafFactory`] (the
 //! coordinator's receiver of what the fragments send) and the rest as [`PhysicalPlan::instantiate`] builds it. An
 //! operator a fragment cannot carry (a volatile expression, a function the spec cannot name) leaves the cut at a node
-//! below, down to the scan, where the coordinator's scan seam reads it.
+//! below, down to the scan, where the coordinator's scan seam reads it. A keyed operator over such leaves (an
+//! aggregation with groups, a hash join) runs spread over the partitions the factory gives ([`crate::keyed`]).
 
 use std::rc::Rc;
 
@@ -20,6 +21,7 @@ use crate::fragment::{
 };
 use crate::fragment_expr::spec_of;
 use crate::fragment_plan::scan_fragment;
+use crate::keyed::{KeyedCut, keyed_cut};
 use crate::operator::Operator;
 use crate::physical_expr::PhysicalExpr;
 use crate::physical_expr::aggregate::AggregateFunctionExpr;
@@ -52,6 +54,22 @@ pub trait LeafFactory: ScanFactory {
     ///
     /// What opening the fragments fails with.
     fn gather(&mut self, cut: &LeafCut) -> Result<Box<dyn Operator>>;
+
+    /// The partitions, as (node, core), a keyed stage fed by the leaves of `scans` runs on (T225); empty when the
+    /// coordinator runs the keyed operators itself, over what the leaves gather.
+    fn partitions(&self, _scans: &[&ScanSpec]) -> Vec<(u32, u32)> {
+        Vec::new()
+    }
+
+    /// Opens the keyed stage `cut` on its partitions and the fragments of the leaves that feed it: the operator that
+    /// receives what the partitions send. Called only when [`LeafFactory::partitions`] gave partitions.
+    ///
+    /// # Errors
+    ///
+    /// What opening the stage or its fragments fails with.
+    fn gather_keyed(&mut self, _cut: &KeyedCut) -> Result<Box<dyn Operator>> {
+        Err(crate::error::not_supported("keyed stages are not opened here"))
+    }
 }
 
 /// A chain of a filter and a projection over a scan, as a fragment reads it.
@@ -237,6 +255,9 @@ pub fn instantiate_spread(
     leaves: &mut dyn LeafFactory,
     batch_rows: u32,
 ) -> Result<Node> {
+    if let Some(cut) = keyed_cut(plan, &*leaves, batch_rows) {
+        return Ok(Node::leaf(leaves.gather_keyed(&cut)?));
+    }
     if let Some(cut) = leaf_cut(plan, leaves, batch_rows) {
         let gathered = Node::leaf(leaves.gather(&cut)?);
         let Some(above) = cut.above else { return Ok(gathered) };

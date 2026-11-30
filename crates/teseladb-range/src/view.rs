@@ -608,6 +608,66 @@ impl RangeView {
         mut pause: impl FnMut(),
     ) -> Option<Scanned> {
         let ts = self.applied_for((start, end), (part.docs, begun), now, concern)?;
+        self.scan_versions(cache, (start, end), part, ts, (&mut supply, &mut pause))
+    }
+
+    /// The documents of `[start, end)` as they stood at `at`, a mark the caller fixed (a SQL statement's, 025
+    /// FR-023), read as [`RangeView::scan_begun_pausing`] reads them, when the view can serve it: `at` at or below
+    /// the mark of the last entry it applied (every write at or below `at` is then in its LSM version, since a write
+    /// takes a mark above the entries before it and they are applied in the log's order) and at or above the GC
+    /// threshold. Versions above `at` are passed over. `None` when the read goes to the core: `at` above what the
+    /// view applied, or any reason [`RangeView::scan_begun`] declines for but a write answered after the view was
+    /// published (one at or below `at` is in the view already).
+    #[allow(clippy::too_many_arguments)]
+    pub fn scan_at_pausing(
+        &self,
+        cache: &mut ViewCache,
+        (start, end): (&[u8], &[u8]),
+        part: Part,
+        at: Hlc,
+        now: impl FnOnce() -> Nanos,
+        concern: ReadConcern,
+        mut supply: impl FnMut(&BlockNeed) -> bool,
+        mut pause: impl FnMut(),
+    ) -> Option<Scanned> {
+        let servable = matches!(concern, ReadConcern::Local | ReadConcern::Majority)
+            && part.docs > 0
+            && self.start.as_slice() <= start
+            && start <= end
+            && end <= self.end.as_slice();
+        if !servable {
+            Decline::Other.count();
+            return None;
+        }
+        if at > self.applied {
+            Decline::Early.count();
+            return None;
+        }
+        if self.lacks_resolution() {
+            Decline::Resolved.count();
+            return None;
+        }
+        if at < self.gc_floor {
+            Decline::Other.count();
+            return None;
+        }
+        if self.gone(now) {
+            Decline::Expired.count();
+            return None;
+        }
+        self.scan_versions(cache, (start, end), part, at, (&mut supply, &mut pause))
+    }
+
+    /// The documents of `[start, end)` at `ts`, at most `part.docs`, the scan of
+    /// [`RangeView::scan_begun_pausing`] and [`RangeView::scan_at_pausing`] once they fixed the mark.
+    fn scan_versions(
+        &self,
+        cache: &mut ViewCache,
+        (start, end): (&[u8], &[u8]),
+        part: Part,
+        ts: Hlc,
+        (supply, pause): (&mut impl FnMut(&BlockNeed) -> bool, &mut impl FnMut()),
+    ) -> Option<Scanned> {
         let view = self.lsm.view_cached(cache);
         let mut scan = match part.backward {
             false => Either::Forward(Box::new(view.scan(start, end, ts))),
@@ -1094,6 +1154,17 @@ impl RangeView {
         match held {
             true => self.lsm.view().cuts(from, stop, pieces),
             false => Vec::new(),
+        }
+    }
+
+    /// The bytes of the data blocks of `[from, stop)`, a span of the range's keys, in the LSM
+    /// version its core published last (025 FR-045); 0 for a span the range does not hold.
+    #[must_use]
+    pub fn bytes_over(&self, from: &[u8], stop: &[u8]) -> u64 {
+        let held = self.start.as_slice() <= from && from < stop && stop <= self.end.as_slice();
+        match held {
+            true => self.lsm.view().bytes_over(from, stop),
+            false => 0,
         }
     }
 

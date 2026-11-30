@@ -914,6 +914,7 @@ own	crates/teseladb-sqlexec/src/fragment_plan.rs
 own	crates/teseladb-sqlexec/src/join/hash.rs
 own	crates/teseladb-sqlexec/src/join/mod.rs
 own	crates/teseladb-sqlexec/src/join/nested_loop.rs
+own	crates/teseladb-sqlexec/src/keyed.rs
 own	crates/teseladb-sqlexec/src/leaf.rs
 own	crates/teseladb-sqlexec/src/lib.rs
 own	crates/teseladb-sqlexec/src/limit.rs

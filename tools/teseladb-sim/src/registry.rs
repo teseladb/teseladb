@@ -61,6 +61,8 @@ impl Registry {
         r.register_workload("special-collections", SpecialCollections::boxed).expect("a new name");
         r.register_workload("queries", Queries::boxed).expect("a new name");
         r.register_workload("sql", Sql::boxed).expect("a new name");
+        r.register_workload("sql-exchange", crate::workloads::sql_exchange::SqlExchange::boxed)
+            .expect("a new name");
         r.register_workload("changestream", SplitsWorkload::streams).expect("a new name");
         r.register_workload("reshard", Reshard::boxed).expect("a new name");
         r.register_workload("search", SplitsWorkload::searching).expect("a new name");
