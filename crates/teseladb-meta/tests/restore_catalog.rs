@@ -212,3 +212,49 @@ fn the_security_state_waits_until_every_node_reads_it() {
     // A backup without them still restores.
     assert_eq!(run(&mut dst, restore_of(&src)), Group0Result::Ok);
 }
+
+/// The switches 025 gave a tenant (FR-079: `sqlEnabled` off, `archiveEnabled` on) go through the
+/// backup's bytes and the restore with the other limits, so the restored tenant's users get the
+/// same answers; and a node that reads no switch holds the restore back (FR-056).
+#[test]
+fn a_tenants_sql_and_archive_switches_go_through_a_backup() {
+    use teseladb_meta::command::{decode_restore, encode_restore};
+    let mut src = secured_source();
+    let limits = TenantLimits {
+        max_connections: 7,
+        http_enabled: false,
+        sql_enabled: false,
+        archive_enabled: true,
+        ..TenantLimits::default()
+    };
+    assert_eq!(
+        run(&mut src, Group0Command::SetTenantLimits { tenant: 2, limits }),
+        Group0Result::Ok
+    );
+    let security = RestoredSecurity {
+        tenants: (*src.tenants).clone(),
+        security: src.security.clone(),
+        archive_keys: src.archive_keys.shared_only(),
+    };
+    let mut e = teseladb_types::Encoder::new();
+    encode_restore(&mut e, &src.catalog, &src.indexes, Some(&security));
+    let bytes = e.finish();
+    let (catalog, indexes, read) =
+        decode_restore(&mut teseladb_types::Decoder::new(&bytes)).expect("decode");
+    let restore = Group0Command::RestoreCatalog {
+        catalog: Box::new(catalog),
+        indexes: Box::new(indexes),
+        security: read.map(Box::new),
+    };
+    // A node of format 22 reads no switch.
+    let mut old = cluster();
+    let format_22 = Document::new().with(FORMAT, 22_i64).to_bytes().unwrap();
+    run(&mut old, Group0Command::SetSetting { key: node_key(NodeId(1)), value: format_22 });
+    assert_eq!(run(&mut old, restore.clone()), Group0Result::Err(Group0Error::NotEveryNodeRunsIt));
+    let mut dst = cluster();
+    assert_eq!(run(&mut dst, restore), Group0Result::Ok);
+    assert_eq!(dst.tenants.state(2), src.tenants.state(2));
+    let restored = &dst.tenants.state(2).expect("tenant").limits;
+    assert!(!restored.sql_enabled && restored.archive_enabled && !restored.http_enabled);
+    assert_eq!(dst.tenants.state(1), src.tenants.state(1));
+}
