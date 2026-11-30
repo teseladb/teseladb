@@ -506,7 +506,7 @@ fn parse_null_in_select() {
 
 #[test]
 fn parse_exponent_in_select() -> Result<(), ParserError> {
-    // all except Hive, as it allows numbers to start an identifier
+    // every dialect that does not let a number start an identifier
     let dialects = TestedDialects::new(vec![
         Dialect, Dialect, Dialect, Dialect, Dialect, // Dialect,
         Dialect, Dialect, Dialect, Dialect, Dialect, Dialect,

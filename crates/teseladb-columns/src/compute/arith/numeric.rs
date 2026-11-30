@@ -984,8 +984,8 @@ where
         _ => unreachable!(),
     };
 
-    // Follow the Hive decimal arithmetic rules
-    // https://cwiki.apache.org/confluence/download/attachments/27362075/Hive_Decimal_Precision_Scale_Support.pdf
+    // The precision and scale of the result follow the usual decimal arithmetic rules: for a + b,
+    // scale max(s1, s2) and precision max(p1 - s1, p2 - s2) + scale + 1, capped at the type's maximum
     let array: PrimitiveArray<T> = match op {
         Op::Add | Op::AddWrapping | Op::Sub | Op::SubWrapping => {
             let (p1, s1, p2, s2) = (*p1 as i16, *s1 as i16, *p2 as i16, *s2 as i16);

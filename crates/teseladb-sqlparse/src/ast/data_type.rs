@@ -56,16 +56,14 @@ pub enum DataType {
     /// [Oracle]: https://docs.oracle.com/javadb/10.10.1.2/ref/rrefclob.html
     Clob(Option<u64>),
     /// Fixed-length binary type with optional length,
-    /// see [SQL Standard], [MS SQL Server].
+    /// see [SQL Standard].
     ///
     /// [SQL Standard]: https://jakewheat.github.io/sql-overview/sql-2016-foundation-grammar.html#binary-string-type
-    /// [MS SQL Server]: https://learn.microsoft.com/pt-br/sql/t-sql/data-types/binary-and-varbinary-transact-sql?view=sql-server-ver16
     Binary(Option<u64>),
     /// Variable-length binary with optional length type,
-    /// see [SQL Standard], [MS SQL Server].
+    /// see [SQL Standard].
     ///
     /// [SQL Standard]: https://jakewheat.github.io/sql-overview/sql-2016-foundation-grammar.html#binary-string-type
-    /// [MS SQL Server]: https://learn.microsoft.com/pt-br/sql/t-sql/data-types/binary-and-varbinary-transact-sql?view=sql-server-ver16
     Varbinary(Option<BinaryLength>),
     /// Large binary object with optional length,
     /// see [SQL Standard], [Oracle].
@@ -274,15 +272,11 @@ pub enum DataType {
     Custom(ObjectName, Vec<String>),
     /// Arrays.
     Array(ArrayElemTypeDef),
-    /// Map.
-    ///
-    /// [Hive]: https://hive.apache.org/docs/latest/language/languagemanual-types/
+    /// Map, `MAP(key, value)`.
     Map(Box<DataType>, Box<DataType>, MapBracketKind),
     /// Set type.
     Set(Vec<String>),
-    /// Struct type.
-    ///
-    /// [Hive]: https://docs.cloudera.com/cdw-runtime/cloud/impala-sql-reference/topics/impala-struct.html
+    /// Struct type, `STRUCT<name type, ...>`.
     Struct(Vec<StructField>, StructBracketKind),
     /// Trigger data type, returned by functions associated with triggers.
     Trigger,
@@ -770,7 +764,7 @@ pub enum CharacterLength {
         /// Optional unit. If not informed, the ANSI handles it as CHARACTERS implicitly
         unit: Option<CharLengthUnits>,
     },
-    /// VARCHAR(MAX) or NVARCHAR(MAX), used in T-SQL (Microsoft SQL Server).
+    /// `VARCHAR(MAX)` or `NVARCHAR(MAX)`: the longest length the type allows.
     Max,
 }
 
@@ -826,7 +820,7 @@ pub enum BinaryLength {
         /// Default (if VARYING)
         length: u64,
     },
-    /// VARBINARY(MAX) used in T-SQL (Microsoft SQL Server).
+    /// `VARBINARY(MAX)`: the longest length the type allows.
     Max,
 }
 

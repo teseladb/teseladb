@@ -38,7 +38,7 @@ pub(super) fn execute_conditional<Op: GreatestLeastOperator>(
         Op::NAME
     );
 
-    // Some engines (e.g. SQL Server) allow greatest/least with single arg, it's a noop
+    // Some engines allow greatest/least with a single argument; it returns that argument
     if args.len() == 1 {
         return Ok(args[0].clone());
     }

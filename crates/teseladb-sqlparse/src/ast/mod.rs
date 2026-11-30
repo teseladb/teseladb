@@ -580,8 +580,6 @@ pub enum CastKind {
     /// The standard SQL cast syntax, e.g. `CAST(<expr> as <datatype>)`
     Cast,
     /// A cast that returns `NULL` on failure, e.g. `TRY_CAST(<expr> as <datatype>)`.
-    ///
-    /// See <https://learn.microsoft.com/en-us/sql/t-sql/functions/try-cast-transact-sql>.
     TryCast,
     /// `SAFE_CAST(<expr> as <datatype>)`.
     SafeCast,
@@ -856,8 +854,7 @@ pub enum Expr {
     },
     /// CONVERT a value to a different data type or character encoding. e.g. `CONVERT(foo USING utf8mb4)`
     Convert {
-        /// CONVERT (false) or TRY_CONVERT (true)
-        /// <https://learn.microsoft.com/en-us/sql/t-sql/functions/try-convert-transact-sql?view=sql-server-ver16>
+        /// CONVERT (false) or TRY_CONVERT (true), which returns `NULL` when the conversion fails
         is_try: bool,
         /// The expression to convert.
         expr: Box<Expr>,
@@ -2003,7 +2000,7 @@ pub enum Set {
     SingleAssignment {
         /// Optional scope modifier (`SESSION` / `LOCAL`).
         scope: Option<ContextModifier>,
-        /// Whether this is a Hive-style `HIVEVAR:` assignment.
+        /// Whether the variable is written after `HIVEVAR:`.
         hivevar: bool,
         /// Variable name to assign.
         variable: ObjectName,
@@ -2553,8 +2550,7 @@ pub enum BeginTransactionKind {
     Transaction,
     /// Alternate `WORK` keyword.
     Work,
-    /// Shorthand `TRAN` keyword. See
-    /// <https://learn.microsoft.com/en-us/sql/t-sql/language-elements/begin-transaction-transact-sql>
+    /// Shorthand `TRAN` keyword, e.g. `BEGIN TRAN`.
     Tran,
 }
 
@@ -3195,13 +3191,9 @@ pub enum PartitionRangeDirection {
 /// SQL option syntax used in table and server definitions.
 #[derive(Visit, VisitMut)]
 pub enum SqlOption {
-    /// Clustered represents the clustered version of table storage.
-    ///
-    /// <https://learn.microsoft.com/en-us/sql/t-sql/statements/create-table-azure-sql-data-warehouse?view=aps-pdw-2016-au7#TableOptions>
+    /// Clustered represents the clustered version of table storage, e.g. `CLUSTERED COLUMNSTORE INDEX`.
     Clustered(TableOptionsClustered),
     /// Single identifier options, e.g. `HEAP`.
-    ///
-    /// <https://learn.microsoft.com/en-us/sql/t-sql/statements/create-table-azure-sql-data-warehouse?view=aps-pdw-2016-au7#TableOptions>
     Ident(Ident),
     /// Any option that consists of a key value pair where the value is an expression. e.g.
     ///
@@ -3216,8 +3208,6 @@ pub enum SqlOption {
     /// e.g.
     ///
     ///   PARTITION (id RANGE LEFT FOR VALUES (10, 20, 30, 40))
-    ///
-    /// <https://learn.microsoft.com/en-us/sql/t-sql/statements/create-table-azure-sql-data-warehouse?view=aps-pdw-2016-au7#TablePartitionOptions>
     Partition {
         /// The partition column name.
         column_name: Ident,
@@ -3326,9 +3316,7 @@ impl fmt::Display for TransactionIsolationLevel {
     }
 }
 
-/// Modifier for the transaction in the `BEGIN` syntax
-///
-/// MS-SQL: <https://learn.microsoft.com/en-us/sql/t-sql/language-elements/try-catch-transact-sql>
+/// Modifier for the transaction in the `BEGIN` syntax, including the `BEGIN TRY` and `BEGIN CATCH` blocks
 #[derive(Debug, Copy, Clone, PartialEq, PartialOrd, Eq, Ord, Hash, Visit, VisitMut)]
 pub enum TransactionModifier {
     /// DEFERRED transaction modifier.
@@ -3337,9 +3325,9 @@ pub enum TransactionModifier {
     Immediate,
     /// EXCLUSIVE transaction modifier.
     Exclusive,
-    /// TRY block modifier (MS-SQL style TRY/CATCH).
+    /// TRY block modifier (`BEGIN TRY`).
     Try,
-    /// CATCH block modifier (MS-SQL style TRY/CATCH).
+    /// CATCH block modifier (`BEGIN CATCH`).
     Catch,
 }
 
@@ -3675,8 +3663,6 @@ impl fmt::Display for ShowStatementIn {
 ///       NULL ON NULL
 ///     | ABSENT ON NULL
 /// ```
-///
-/// <https://learn.microsoft.com/en-us/sql/t-sql/functions/json-object-transact-sql?view=sql-server-ver16#json_null_clause>
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash, Visit, VisitMut)]
 pub enum JsonNullClause {
     /// `NULL ON NULL` behavior for JSON functions.
