@@ -250,6 +250,15 @@ struct Ctx {
     write: Pin<Rc<ConditionVariable>>,
     /// Wakes the task that closes the connection once it stays idle past its deadline.
     deadline: Pin<Rc<ConditionVariable>>,
+    /// The most bytes of a message of a call ([`max_incoming`]).
+    max_incoming: usize,
+}
+
+/// The most bytes of a message of a call: what a body of the HTTP port takes (019 FR-003), as the contract of HTTP
+/// and Flight of 025 says, and not the 4 MiB gRPC takes by default: a long statement or the parameters of `DoPut`
+/// may pass that.
+fn max_incoming(settings: &Settings) -> usize {
+    settings.http2.max_body
 }
 
 impl Ctx {
@@ -351,6 +360,7 @@ fn serve(link: Link, node: Arc<FlightNode>, settings: Settings) -> Future<()> {
         dirty: Cell::new(true),
         write: Rc::pin(ConditionVariable::new()),
         deadline: Rc::pin(ConditionVariable::new()),
+        max_incoming: max_incoming(&settings),
     });
     let writer = writer(ctx.clone(), output);
     let deadline = deadline(ctx.clone());
@@ -557,7 +567,7 @@ fn ticket_of(call: &grpc::Call) -> Option<Vec<u8>> {
 
 /// Answers call `id` in an engine thread: its credential, then the service.
 fn answer(ctx: &Ctx, id: u32, request: &Request) -> Answered {
-    let call = match grpc::call_of(request, grpc::DEFAULT_MAX_INCOMING) {
+    let call = match grpc::call_of(request, ctx.max_incoming) {
         Ok(c) => c,
         Err(status) => return Answered::Failed(status),
     };
@@ -930,6 +940,23 @@ mod tests {
         let certified =
             Credential { x509_user: Some("CN=ana".to_owned()), ..Credential::default() };
         assert!(presents_credential(&Request::new("POST", "/"), &certified));
+    }
+
+    /// 025 T187 (the contract of HTTP and Flight): a message of a call takes what a body of the HTTP port takes, not
+    /// only the 4 MiB of gRPC by default.
+    #[test]
+    fn a_call_takes_a_message_as_large_as_a_body_of_the_http_port() {
+        let mut request = Request::new("POST", "/arrow.flight.protocol.FlightService/DoPut");
+        request.headers.push(("content-type".to_owned(), "application/grpc".to_owned()));
+        let five_mib = vec![7u8; 5 << 20];
+        grpc::write_message(&five_mib, &mut request.body);
+        let limit = max_incoming(&Settings::default());
+        assert_eq!(limit, teseladb_http::server1::MAX_REQUEST_BODY);
+        assert!(limit > grpc::DEFAULT_MAX_INCOMING);
+        let call = grpc::call_of(&request, limit).expect("taken");
+        assert_eq!(call.messages[0].len(), 5 << 20);
+        let refused = grpc::call_of(&request, grpc::DEFAULT_MAX_INCOMING).expect_err("the old limit");
+        assert_eq!(refused.code, Code::ResourceExhausted);
     }
 
     #[test]
