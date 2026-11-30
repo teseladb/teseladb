@@ -19,8 +19,9 @@
 //!   `json_path_text(document, path)`;
 //! - a function in `FROM` is a derived table: `generate_series(a, b) AS i` gives a row per number, any other
 //!   function one row with its value, under the alias;
-//! - a statement over a table of the catalogue the node never has rows in ([`super::pg_catalog::ALWAYS_EMPTY`]) has
-//!   no rows: the subqueries it would compute per row become NULL (text), and so does a scalar subquery over one,
+//! - a statement over a table of the catalogue the node never has rows in ([`super::pg_catalog::ALWAYS_EMPTY`]),
+//!   written under `pg_catalog`, has no rows: the subqueries it would compute per row become NULL (text), and so
+//!   does a scalar subquery over one,
 //!   which is how psql's correlated subqueries of `\d` and of its policies and publications plan without being
 //!   decorrelated.
 //!
@@ -145,10 +146,12 @@ fn names_catalogue_table(name: &ObjectName) -> Option<String> {
     schema_ok.then_some(table)
 }
 
-/// Whether `factor` is a table of the catalogue that never has rows.
+/// Whether `factor` is a table of the catalogue that never has rows. Only under `pg_catalog`, as psql writes them:
+/// written alone, the name is first the session's database's own collection (a user's `pg_policy` has rows), and
+/// the catalogue's only when there is none ([`crate::catalog::StatementCatalog`]), which the text does not tell.
 fn is_empty_table(factor: &TableFactor) -> bool {
     match factor {
-        TableFactor::Table { name, args: None, .. } => {
+        TableFactor::Table { name, args: None, .. } if name.0.len() == 2 => {
             names_catalogue_table(name).is_some_and(|table| ALWAYS_EMPTY.contains(&table.as_str()))
         }
         _ => false,
@@ -669,10 +672,19 @@ mod tests {
         );
         assert_eq!(
             normalized(
-                "SELECT p.polname, array(SELECT rolname FROM pg_roles WHERE oid = ANY(p.polroles)) FROM pg_policy p"
+                "SELECT p.polname, array(SELECT rolname FROM pg_roles WHERE oid = ANY(p.polroles)) FROM pg_catalog.pg_policy p"
             ),
-            written("SELECT p.polname, CAST(NULL AS TEXT) FROM pg_policy p")
+            written("SELECT p.polname, CAST(NULL AS TEXT) FROM pg_catalog.pg_policy p")
         );
+    }
+
+    #[test]
+    fn a_table_named_like_an_empty_catalogue_table_without_its_schema_keeps_its_subqueries() {
+        // Written alone, `pg_policy` is first the session database's own collection, which may have rows.
+        let sql = "SELECT p.a, (SELECT max(x) FROM t WHERE t.k = p.k) FROM pg_policy p";
+        assert_eq!(normalized(sql), written(sql));
+        let scalar = "SELECT (SELECT d.v FROM pg_attrdef d WHERE d.k = a.k) FROM a";
+        assert_eq!(normalized(scalar), written(scalar));
     }
 
     #[test]
