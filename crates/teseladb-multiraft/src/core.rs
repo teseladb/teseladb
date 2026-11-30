@@ -1245,11 +1245,13 @@ impl<S: StateMachine> MultiRaftCore<S> {
     /// connections open is not.
     #[must_use]
     pub fn silent_peers(&self, now: Nanos) -> Vec<NodeId> {
-        self.heard
-            .iter()
-            .filter(|(_, at)| **at + SILENT_AFTER <= now)
-            .map(|(node, _)| *node)
-            .collect()
+        self.silent_peers_iter(now).collect()
+    }
+
+    /// [`Self::silent_peers`] in order, read without allocating: what a caller that asks on every tick walks (025
+    /// FR-084).
+    pub fn silent_peers_iter(&self, now: Nanos) -> impl Iterator<Item = NodeId> + '_ {
+        self.heard.iter().filter(move |(_, at)| **at + SILENT_AFTER <= now).map(|(node, _)| *node)
     }
 
     fn retry_reads(&mut self) {

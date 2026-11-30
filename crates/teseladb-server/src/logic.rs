@@ -1231,11 +1231,13 @@ impl NodeLogic {
     /// The peers this core's pings no longer hear (silent past the election timeout, a process that hangs with its
     /// connections open): each that turns silent counts once as lost for the native SQL, as a link that fails does.
     /// No message is added: the core already pings the peers of its groups.
+    /// Runs on every tick: while the silent peers stay the same (none, or a peer that stays down) it walks them without
+    /// allocating (025 FR-084).
     fn sql_silences(&mut self) {
-        let silent: BTreeSet<NodeId> = self.core.silent_peers(self.now).into_iter().collect();
-        if silent.is_empty() && self.sql_silent.is_empty() {
+        if !silences_changed(self.core.silent_peers_iter(self.now), &self.sql_silent) {
             return;
         }
+        let silent: BTreeSet<NodeId> = self.core.silent_peers_iter(self.now).collect();
         for node in silent.difference(&self.sql_silent) {
             crate::sql::peers::lost(*node);
         }
@@ -2030,6 +2032,19 @@ fn takes_away(cmd: &Group0Command) -> bool {
     }
 }
 
+/// Whether the peers silent now (`now`, each once) are not exactly `known`, the ones silent at the last tick; read
+/// without allocating, as every tick asks (025 FR-084).
+fn silences_changed(now: impl Iterator<Item = NodeId>, known: &BTreeSet<NodeId>) -> bool {
+    let mut count = 0_usize;
+    for node in now {
+        if !known.contains(&node) {
+            return true;
+        }
+        count += 1;
+    }
+    count != known.len()
+}
+
 /// Whether Group 0's leader takes `cmd` forwarded by node `from`: a node's own `SetNodeAddrs`,
 /// `NodeBoot` and `SetNodeTags`, what a range's leader asks for its range (`ReplicasSettled`,
 /// the split, the core change and the merge with their completions: Group 0 checks the epoch,
@@ -2723,6 +2738,20 @@ mod tests {
             other_rx.drain_into(&mut got);
             got.iter().any(|m| matches!(m, CoreInput::App(NodeMsg::Peers(_))))
         });
+    }
+
+    /// 025 FR-084: a tick whose silent peers are those of the tick before (none, or a node that stays down) changes
+    /// nothing and allocates nothing; one that gains or loses a silent peer does.
+    #[test]
+    fn the_silent_peers_change_only_when_one_turns_silent_or_is_heard_again() {
+        let known: BTreeSet<NodeId> = [NodeId(2), NodeId(4)].into_iter().collect();
+        let none = BTreeSet::new();
+        assert!(!silences_changed(std::iter::empty(), &none), "nobody silent, as before");
+        assert!(!silences_changed([NodeId(2), NodeId(4)].into_iter(), &known), "the same peers stay down");
+        assert!(silences_changed([NodeId(2), NodeId(3), NodeId(4)].into_iter(), &known), "one more");
+        assert!(silences_changed([NodeId(2)].into_iter(), &known), "one heard again");
+        assert!(silences_changed([NodeId(2), NodeId(5)].into_iter(), &known), "one for another");
+        assert!(silences_changed([NodeId(9)].into_iter(), &none), "the first one");
     }
 
     #[test]
