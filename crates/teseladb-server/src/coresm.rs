@@ -141,6 +141,14 @@ impl RangeState for CoreSm {
     fn closed_mark(&self) -> Option<(Hlc, u64)> {
         self.range().and_then(RangeState::closed_mark)
     }
+
+    fn released_drops(&self) -> Vec<teseladb_lsm::ReleasedDrop> {
+        self.range().map(RangeState::released_drops).unwrap_or_default()
+    }
+
+    fn shared_archive(&self) -> Option<std::sync::Arc<teseladb_range::archive::Archive>> {
+        self.range().and_then(RangeState::shared_archive)
+    }
 }
 
 impl teseladb_range::host::FenceOutcome for CoreOutput {
@@ -330,6 +338,44 @@ mod tests {
         // An entry it cannot decode stops the group.
         let ctx = ApplyCtx { group: DATA_RANGE, index: 4, term: 1, ts: ZERO };
         assert!(r.apply(&[0xff, 0xff], &ctx).is_err());
+    }
+
+    /// 025 FR-065: the leader evaluates a write against the cut and the released windows the
+    /// range's machine hands on, and the compaction drops what it says; the node's machine wraps
+    /// the range's, so it has to hand both on (before, it gave none: a delete of a released
+    /// document still found it and an old document was changed under the cut).
+    #[test]
+    fn a_range_hands_on_its_cut_and_released_windows() {
+        let mut r = range();
+        let g = CoreSm::Group0(Group0Sm::default());
+        assert!(r.shared_archive().is_none() && r.released_drops().is_empty());
+        assert!(g.shared_archive().is_none() && g.released_drops().is_empty());
+        let (start, end) = (vec![DATA_START[0], b'c'], vec![DATA_START[0], b'p']);
+        let freeze = teseladb_range::command::Command::Freeze {
+            start: start.clone(),
+            end: end.clone(),
+            field: "t".into(),
+            below: 1_000,
+        };
+        let release = teseladb_range::command::Command::Release {
+            start: start.clone(),
+            end: end.clone(),
+            from: start.clone(),
+            to: end.clone(),
+            low: teseladb_range::archive::FIRST,
+            high: 500,
+            entry: 1,
+            no_indexes: true,
+        };
+        for (index, cmd) in [(1, freeze), (2, release)] {
+            let ctx = ApplyCtx { group: DATA_RANGE, index, term: 1, ts: ZERO };
+            assert!(r.apply(&cmd.encode(), &ctx).is_ok());
+        }
+        let archive = r.shared_archive().expect("the range's cut");
+        let released: Vec<_> = archive.frozen().iter().flat_map(|f| f.released.iter()).collect();
+        assert!(matches!(released.as_slice(), [p] if p.indexes_cleared && p.entry == 1));
+        // Released at a mark at or below the GC threshold, with its index entries cleared.
+        assert_eq!(r.released_drops().len(), 1);
     }
 
     #[test]

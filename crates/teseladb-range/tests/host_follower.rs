@@ -186,6 +186,14 @@ fn a_state_without_closed_marks_has_none() {
         fn next_local_id(&self) -> u32 {
             0
         }
+
+        fn released_drops(&self) -> Vec<teseladb_lsm::ReleasedDrop> {
+            Vec::new()
+        }
+
+        fn shared_archive(&self) -> Option<std::sync::Arc<teseladb_range::archive::Archive>> {
+            None
+        }
     }
     assert_eq!(NoRange.closed_mark(), None);
     assert!(NoRange.shared_counts().is_none());

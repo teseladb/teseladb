@@ -283,15 +283,16 @@ pub trait RangeState {
     /// so a wrapping state machine hands it on.
     fn next_local_id(&self) -> u32;
     /// The windows the range released whose `Release` is at or below its GC threshold (025
-    /// FR-065): the compaction drops their documents.
-    fn released_drops(&self) -> Vec<teseladb_lsm::ReleasedDrop> {
-        Vec::new()
-    }
+    /// FR-065): the compaction drops their documents. Without a default, so a wrapping state
+    /// machine hands it on: with a default the node's machine kept none, and its compactions never
+    /// freed a released window.
+    fn released_drops(&self) -> Vec<teseladb_lsm::ReleasedDrop>;
 
-    /// The cold tier's state, for the published view, when the range has a cut (025 FR-065).
-    fn shared_archive(&self) -> Option<Arc<Archive>> {
-        None
-    }
+    /// The cold tier's state, for the published view and the leader's evaluation of a write, when
+    /// the range has a cut (025 FR-065). Without a default, so a wrapping state machine hands it
+    /// on: with a default the node's machine gave none, and its writes neither saw the cut over
+    /// the documents they changed nor hid the released ones.
+    fn shared_archive(&self) -> Option<Arc<Archive>>;
 
     /// Whether a write fence holds `key` (018, [`crate::fence`]).
     fn fenced(&self, _key: &[u8]) -> bool {
