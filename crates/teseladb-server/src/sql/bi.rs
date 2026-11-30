@@ -50,17 +50,33 @@ pub struct BiEngine {
     /// The user and authentication database the last start asked credentials for: what a failed authentication
     /// records.
     asked: Option<(String, String)>,
+    /// The client's address (its IP, without the port), which the limit of failed password attempts follows.
+    address: String,
+}
+
+/// The key of a user in the limit of failed password attempts: its name and its authentication database.
+#[must_use]
+pub fn login_key(user: &str, auth_source: &str) -> String {
+    format!("{user}@{auth_source}")
 }
 
 impl BiEngine {
-    /// The engine of a connection that runs its commands with `exec`, in logical session `lsid`, cut by `cancel`.
+    /// The engine of a connection from `address` that runs its commands with `exec`, in logical session `lsid`, cut
+    /// by `cancel`.
     #[must_use]
     pub fn new(
         exec: Rc<RefCell<NodeExecutor>>,
         lsid: [u8; 16],
         cancel: Arc<AtomicBool>,
+        address: String,
     ) -> BiEngine {
-        BiEngine { exec, lsid, cancel, settings_given: false, pending: None, asked: None }
+        BiEngine { exec, lsid, cancel, settings_given: false, pending: None, asked: None, address }
+    }
+
+    /// The client's address, as the limit of failed password attempts follows it.
+    #[must_use]
+    pub fn address(&self) -> &str {
+        &self.address
     }
 
     /// The executor of the connection.
@@ -140,6 +156,13 @@ fn first_word(text: &str) -> String {
 impl Engine for BiEngine {
     fn credentials(&mut self, user: &str, auth_source: &str) -> Option<Credentials> {
         self.asked = Some((user.to_owned(), auth_source.to_owned()));
+        // An address or a user past its failed attempts gets the credentials of a user that does not exist: the
+        // exchange goes on and fails with the same 28P01, right password or not, and tells nothing of the limit.
+        let key = login_key(user, auth_source);
+        let now = crate::clock::wall_ms();
+        if super::listener::failed_logins().refuses(&self.address, Some(&key), now) {
+            return None;
+        }
         self.exec.borrow_mut().scram_credentials(user, auth_source)
     }
 

@@ -545,9 +545,23 @@ fn answer(ctx: &Ctx, request: &Request) -> Answered {
     }
     let mut exec = ctx.node.executor();
     let who = Credential::of(&ctx.caller);
+    // An address past its failed attempts is refused before its credential is verified (FR-076).
+    let address = ctx.caller.peer.ip().to_string();
+    let now = crate::clock::wall_ms();
+    if ctx.node.auth && super::listener::failed_logins().refuses(&address, None, now) {
+        return Answered::Failed(Status::new(
+            Code::Unauthenticated,
+            "too many failed attempts from this address: try again later",
+        ));
+    }
     // The credentials of the HTTP port and nothing else; a tenant with `httpEnabled` off does not get in (FR-079).
-    let login = authenticate(&mut exec, request, &who, ctx.node.auth)
-        .and_then(|key| tenant_switch(&mut exec, Surface::Rest).map(|()| key));
+    let login = authenticate(&mut exec, request, &who, ctx.node.auth);
+    if let Err(r) = &login
+        && counts_as_failed(r.status, presents_credential(request, &who))
+    {
+        super::listener::failed_logins().failed(&address, None, now);
+    }
+    let login = login.and_then(|key| tenant_switch(&mut exec, Surface::Rest).map(|()| key));
     match login {
         Err(r) => return Answered::Failed(refused(r.status)),
         Ok(Some(key)) => touch_later(&mut exec, key),
@@ -577,6 +591,17 @@ fn answer(ctx: &Ctx, request: &Request) -> Answered {
 /// nothing, and a tenant the connection already counts for is not counted twice.
 fn needs_count(counted: &BTreeSet<u32>, tenant: u32) -> bool {
     tenant != 0 && !counted.contains(&tenant)
+}
+
+/// Whether the call presents a credential: an `authorization` field or a client certificate.
+fn presents_credential(request: &Request, who: &Credential) -> bool {
+    teseladb_rest::api::header(request, "authorization").is_some() || who.x509_user.is_some()
+}
+
+/// Whether a refused sign-in counts as a failed attempt of its address: a credential that was presented and did
+/// not verify (`401`). A call with no credential at all guesses nothing and is not counted.
+fn counts_as_failed(status: u16, presented: bool) -> bool {
+    status == 401 && presented
 }
 
 /// Counts the connection among the connections of the tenant of each call's own credential, once per tenant
@@ -850,6 +875,24 @@ mod tests {
             "a call of another tenant on the same connection counts in it"
         );
         assert!(!needs_count(&counted, 0), "the default tenant counts nothing");
+    }
+
+    #[test]
+    fn only_a_presented_credential_that_does_not_verify_counts_as_a_failed_attempt() {
+        assert!(counts_as_failed(401, true));
+        assert!(!counts_as_failed(401, false), "no credential guesses nothing");
+        assert!(
+            !counts_as_failed(503, true),
+            "the node could not sign it in: no guess was refused"
+        );
+        let mut r = Request::new("POST", "/arrow.flight.protocol.FlightService/DoGet");
+        let nobody = Credential::default();
+        assert!(!presents_credential(&r, &nobody));
+        r.headers.push(("Authorization".to_owned(), "Bearer tdb_x".to_owned()));
+        assert!(presents_credential(&r, &nobody));
+        let certified =
+            Credential { x509_user: Some("CN=ana".to_owned()), ..Credential::default() };
+        assert!(presents_credential(&Request::new("POST", "/"), &certified));
     }
 
     #[test]

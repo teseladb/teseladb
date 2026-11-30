@@ -28,6 +28,7 @@ use teseladb_io::engine::tls_stream::{self, Sniff, TlsSession};
 use teseladb_sqlwire::cancel::CancelKey;
 use teseladb_sqlwire::connection::{Config, Connection, START_DEADLINE_MS, Step};
 use teseladb_sqlwire::errors::{SqlError, sqlstate};
+use teseladb_sqlwire::throttle::FailedLogins;
 use teseladb_tls::ServerConfig;
 use teseladb_x509::SignatureAlgorithm;
 
@@ -102,6 +103,15 @@ fn fill(out: &mut [u8]) {
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// The failed password attempts of the node's ports of the SQL, by source address and by user, shared by the BI
+/// port and Flight SQL on every shard (FR-071, FR-076).
+static FAILED_LOGINS: Mutex<FailedLogins> = Mutex::new(FailedLogins::new());
+
+/// The node's failed password attempts.
+pub(crate) fn failed_logins() -> std::sync::MutexGuard<'static, FailedLogins> {
+    FAILED_LOGINS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The open connections of the node's port of the BI tools, by key, for the cancellations (FR-025).
@@ -332,6 +342,8 @@ impl Session {
         let exec = self.engine.executor().clone();
         let mut exec = exec.borrow_mut();
         exec.login_proven(&user, &db, true).map_err(|_| refused())?;
+        // The password was right: the user's failed attempts are forgotten.
+        failed_logins().succeeded(&super::bi::login_key(&user, &db));
         let Some((tenant, name)) = exec.signed_in() else { return Ok(()) };
         if tenant == 0 {
             return Ok(());
@@ -351,9 +363,12 @@ impl Session {
         Ok(())
     }
 
-    /// The start ended without a session: a failed authentication goes to the audit log.
+    /// The start ended without a session: a failed authentication goes to the audit log and counts for the client's
+    /// address and the user in the limit of failed password attempts.
     fn failed(&mut self) {
         if let Some((user, db)) = self.engine.asked().cloned() {
+            let key = super::bi::login_key(&user, &db);
+            failed_logins().failed(self.engine.address(), Some(&key), crate::clock::wall_ms());
             let exec = self.engine.executor().clone();
             let _ = exec.borrow_mut().login_proven(&user, &db, false);
         }
@@ -410,7 +425,7 @@ async fn serve_connection(
         svc.state.clone(),
     );
     exec.set_peer(&peer.to_string(), true);
-    let engine = BiEngine::new(Rc::new(RefCell::new(exec)), lsid, flag);
+    let engine = BiEngine::new(Rc::new(RefCell::new(exec)), lsid, flag, peer.ip().to_string());
     let session = Rc::new(RefCell::new(Some(Session {
         conn: Connection::new(config, now_ms()),
         engine,
