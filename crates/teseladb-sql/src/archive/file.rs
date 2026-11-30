@@ -41,6 +41,10 @@ pub const META_COLLECTION: &str = "teseladb.collection";
 pub const META_SCHEMA_VERSION: &str = "teseladb.schema_version";
 /// The key of the file's metadata with the checksum of its documents.
 pub const META_CHECKSUM: &str = "teseladb.checksum";
+/// The writer a file names in its footer (`created_by`), in the form the format asks for
+/// (`<application> version <version>`): readers of other products decide by it which known defects of a writer
+/// to work around, so a file must not name a writer that did not write it.
+pub const CREATED_BY: &str = concat!("teseladb version ", env!("CARGO_PKG_VERSION"));
 /// The most bytes of a row group (contract: 64 MiB).
 pub const MAX_ROW_GROUP_BYTES: usize = 64 * 1024 * 1024;
 /// The most bytes of a file (contract: 256 MiB); the archive job cuts a window's documents into files below it.
@@ -168,6 +172,7 @@ pub fn write_file(
         KeyValue::new(META_CHECKSUM.into(), sum.to_string()),
     ];
     let props = WriterProperties::builder()
+        .set_created_by(CREATED_BY.to_owned())
         .set_compression(Compression::ZSTD(ZstdLevel::default()))
         .set_statistics_enabled(EnabledStatistics::Page)
         .set_max_row_group_row_count(Some(layout.row_group_rows.max(1)))
