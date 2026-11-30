@@ -67,6 +67,18 @@ fn main() {
                 "a_statement_over_idle_ranges_reads_at_their_closed_mark_and_the_views_serve_it",
                 a_statement_over_idle_ranges_reads_at_their_closed_mark_and_the_views_serve_it,
             ),
+            (
+                "explain_of_a_spread_statement_shows_its_leaf_fragments_by_range_and_node_and_its_keyed_stages",
+                explain_of_a_spread_statement_shows_its_leaf_fragments_by_range_and_node_and_its_keyed_stages,
+            ),
+            (
+                "explain_analyze_of_a_spread_statement_counts_its_stages_where_they_run_and_its_rows_add_up",
+                explain_analyze_of_a_spread_statement_counts_its_stages_where_they_run_and_its_rows_add_up,
+            ),
+            (
+                "the_counters_of_a_fragment_that_ends_without_them_are_left_out",
+                the_counters_of_a_fragment_that_ends_without_them_are_left_out,
+            ),
         ],
         &[("node", |a| config(a.join.clone()))],
     );
@@ -462,6 +474,193 @@ fn a_statement_over_idle_ranges_reads_at_their_closed_mark_and_the_views_serve_i
         std::thread::sleep(Duration::from_millis(50));
     }
     node.stop();
+}
+
+/// The answer of the `explain` command over `sql` with `verbosity`.
+#[cfg(target_os = "linux")]
+fn explain(c: &mut Client, sql: &str, verbosity: &str) -> Document {
+    let cmd = Document::new()
+        .with("explain", Value::Document(Document::new().with("sql", sql)))
+        .with("verbosity", verbosity);
+    let r = c.run(DB, cmd);
+    assert!(ok(&r), "{sql}: {r:?}");
+    r
+}
+
+#[cfg(target_os = "linux")]
+fn values<'a>(d: &'a Document, key: &str) -> &'a [Value] {
+    match d.get(key) {
+        Some(Value::Array(values)) => values,
+        other => panic!("{key}: an array expected, got {other:?} in {d:?}"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn as_doc(v: &Value) -> &Document {
+    match v {
+        Value::Document(d) => d,
+        other => panic!("a document expected, got {other:?}"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn int(d: &Document, key: &str) -> i64 {
+    match d.get(key) {
+        Some(Value::Int64(n)) => *n,
+        other => panic!("{key}: an int64 expected, got {other:?} in {d:?}"),
+    }
+}
+
+/// The stages of an `explain` answer that run as `runs`.
+#[cfg(target_os = "linux")]
+fn stages_running<'a>(r: &'a Document, runs: &str) -> Vec<&'a Document> {
+    values(r, "stages")
+        .iter()
+        .map(as_doc)
+        .filter(|stage| stage.get("runs") == Some(&Value::String(runs.to_owned())))
+        .collect()
+}
+
+/// `key` of operator `index` of `stage` (`None`: its last).
+#[cfg(target_os = "linux")]
+fn operator_count(stage: &Document, index: Option<usize>, key: &str) -> i64 {
+    let operators = values(stage, "operators");
+    let operator = match index {
+        Some(index) => &operators[index],
+        None => operators.last().expect("an operator"),
+    };
+    int(as_doc(operator), key)
+}
+
+/// FR-039: `EXPLAIN` of a statement over a collection spread over four cores shows the stages it runs in: its leaf
+/// fragments, each with its range and node, its keyed stage with the cores of its partitions, and the coordinator.
+/// Before, a node showed the whole plan as one stage at the coordinator.
+#[cfg(target_os = "linux")]
+fn explain_of_a_spread_statement_shows_its_leaf_fragments_by_range_and_node_and_its_keyed_stages() {
+    let node =
+        Node::start(NodeConfig { cores: Some(4), ..config(Vec::new()) }, DiskPlace::Memory, None)
+            .expect("a node");
+    assert!(node.wait_ready(READY));
+    load(&node);
+    let mut c = Client::new(&node);
+    let r = explain(&mut c, MANY_GROUPS, "queryPlanner");
+    let stages = values(&r, "stages");
+    let last = as_doc(stages.last().expect("a stage"));
+    assert_eq!(last.get("runs"), Some(&Value::from("coordinator")), "{r:?}");
+    let leaves = stages_running(&r, "leaf");
+    assert_eq!(leaves.len(), 1, "{r:?}");
+    let fragments = values(leaves[0], "fragments");
+    assert!(fragments.len() >= 2, "a fragment per range: {r:?}");
+    for fragment in fragments {
+        let fragment = as_doc(fragment);
+        assert!(fragment.get("range").is_some() && fragment.get("node").is_some(), "{r:?}");
+    }
+    let keyed = stages_running(&r, "partitioned");
+    assert_eq!(keyed.len(), 1, "the final aggregation by key: {r:?}");
+    let cores = values(keyed[0], "cores");
+    assert!(cores.len() >= 2, "{r:?}");
+    assert_eq!(int(keyed[0], "partitions"), cores.len() as i64);
+    assert!(values(keyed[0], "operators").len() == 1, "{r:?}");
+    assert!(values(keyed[0], "operators").iter().all(|op| as_doc(op).get("rows").is_none()));
+    // The same stages as the rows of `EXPLAIN`.
+    let explained = rows(&mut c, &format!("EXPLAIN {MANY_GROUPS}")).expect("explained");
+    let physical = explained
+        .iter()
+        .find(|row| row.get("plan_type") == Some(&Value::from("physical_plan")))
+        .and_then(|row| match row.get("plan") {
+            Some(Value::String(text)) => Some(text.clone()),
+            _ => None,
+        })
+        .expect("the physical plan");
+    assert!(physical.contains("fragment: range"), "{physical}");
+    assert!(physical.contains("partition: node"), "{physical}");
+    assert!(physical.contains("<- exchange hash"), "{physical}");
+    // A statement that runs whole in its leaf: one leaf stage over the ranges, the coordinator gathers.
+    let r = explain(&mut c, "SELECT _id FROM events WHERE v >= 29000", "queryPlanner");
+    let leaves = stages_running(&r, "leaf");
+    assert_eq!(leaves.len(), 1, "{r:?}");
+    assert!(values(leaves[0], "fragments").len() >= 2, "{r:?}");
+    assert!(stages_running(&r, "partitioned").is_empty(), "{r:?}");
+    node.stop();
+}
+
+/// FR-039: `EXPLAIN ANALYZE` (`executionStats`) of a spread statement runs it as it runs, and each stage's operators
+/// show what their fragments and partitions counted where they ran: the readers read every row of the collection,
+/// and what the last stage gives adds up to the result.
+#[cfg(target_os = "linux")]
+fn explain_analyze_of_a_spread_statement_counts_its_stages_where_they_run_and_its_rows_add_up() {
+    let node =
+        Node::start(NodeConfig { cores: Some(4), ..config(Vec::new()) }, DiskPlace::Memory, None)
+            .expect("a node");
+    assert!(node.wait_ready(READY));
+    load(&node);
+    let mut c = Client::new(&node);
+    let fragments_before = teseladb_server::sql_host::fragments_run().0;
+    let sql = "SELECT _id FROM events WHERE v >= 29000";
+    let r = explain(&mut c, sql, "executionStats");
+    assert!(
+        teseladb_server::sql_host::fragments_run().0 > fragments_before,
+        "it ran in fragments, not whole at the coordinator"
+    );
+    let leaves = stages_running(&r, "leaf");
+    assert_eq!(leaves.len(), 1, "{r:?}");
+    assert_eq!(operator_count(leaves[0], Some(0), "rows"), i64::from(ROWS), "{r:?}");
+    assert!(operator_count(leaves[0], Some(0), "steps") > 0, "{r:?}");
+    // 2900..3000: its filter runs in the fragments, so their last operator gives the result.
+    assert_eq!(operator_count(leaves[0], None, "rows"), 100, "{r:?}");
+    assert!(leaves[0].get("memoryPeakBytes").is_some(), "{r:?}");
+
+    let r = explain(&mut c, MANY_GROUPS, "executionStats");
+    let leaves = stages_running(&r, "leaf");
+    assert_eq!(operator_count(leaves[0], Some(0), "rows"), i64::from(ROWS), "{r:?}");
+    let keyed = stages_running(&r, "partitioned");
+    assert_eq!(keyed.len(), 1, "{r:?}");
+    // One row per group out of the partitions together: the 100 groups of the result.
+    assert_eq!(operator_count(keyed[0], Some(0), "rows"), 100, "{r:?}");
+    assert!(operator_count(keyed[0], Some(0), "steps") > 0, "{r:?}");
+    let coordinator = values(&r, "stages").last().map(as_doc).expect("the coordinator");
+    assert_eq!(operator_count(coordinator, None, "rows"), 100, "{r:?}");
+    assert_eq!(teseladb_server::sql::metrics::running(), 0);
+    node.stop();
+}
+
+/// FR-039, `exchange-frames.md`: a fragment of a node that ends without counters (one older than them) adds nothing;
+/// the others add up, and each stage keeps the highest peak of memory told.
+#[cfg(target_os = "linux")]
+fn the_counters_of_a_fragment_that_ends_without_them_are_left_out() {
+    use std::collections::BTreeMap;
+
+    use teseladb_server::sql_dist::counters_of;
+    use teseladb_sqlexec::counters::RemoteCounters;
+    use teseladb_sqlexec::driver::{OperatorStats, PlanStats};
+    use teseladb_sqlexec::spread_stages::{LeafStage, SpreadStages};
+    use teseladb_sqlexec::stage::RangeInfo;
+
+    let mut stages = SpreadStages::default();
+    let range = |id| RangeInfo { id, node: 1, rows: 0 };
+    stages.leaf(LeafStage {
+        collection: "spread.events".into(),
+        ranges: vec![range(1), range(2), range(3)],
+        operators: Vec::new(),
+        first_fragment: 0,
+        exchange: 0,
+    });
+    let told = |rows, peak| RemoteCounters {
+        operators: vec![OperatorStats { rows, steps: 2, ..OperatorStats::default() }],
+        memory_peak: peak,
+    };
+    let ends: BTreeMap<u32, Option<RemoteCounters>> = [
+        (0, Some(told(7, 512))),
+        // An older node: its SqlEnd carries empty counters.
+        (1, RemoteCounters::decode(&[])),
+        (2, Some(told(5, 128))),
+    ]
+    .into();
+    let counters = counters_of(&stages, &PlanStats::default(), &ends, 64);
+    let leaf = counters.get(0, 0).expect("the leaf's reader");
+    assert_eq!((leaf.rows, leaf.steps), (12, 4));
+    assert_eq!(counters.peak(0), Some(512));
+    assert_eq!(counters.peak(stages.coordinator()), Some(64));
 }
 
 /// The tests run on Linux only (D-177): elsewhere the program does nothing.

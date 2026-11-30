@@ -13,10 +13,11 @@ use std::time::Instant;
 use teseladb::engine::core::reactor::internal_misc::run_in_background;
 use teseladb_columns::account::MemoryAccount;
 use teseladb_io::engine::{answer, wait};
+use teseladb_sql::explain::{AnalyzeCounters, local_counters, local_stages};
 use teseladb_sqlexec::driver::Node;
-use teseladb_sqlexec::operator::{Batch, StatementEnv};
+use teseladb_sqlexec::operator::{Batch, REACTOR_BATCH_ROWS, StatementEnv};
 use teseladb_sqlexec::physical_planner::{PhysicalPlan, ScanFactory};
-use teseladb_sqlexec::stage::RangeInfo;
+use teseladb_sqlexec::stage::{RangeInfo, StagedPlan};
 use teseladb_sqlplan::common::config::ConfigOptions;
 use teseladb_sqlplan::common::{SqlError, TableReference};
 use teseladb_sqlplan::expr::LogicalPlan;
@@ -116,6 +117,35 @@ impl Runner for ReactorRunner {
         let sizes = (self.seed, self.credit);
         let control = (&self.control, self.options, self.node.temp.clone());
         sql_dist::run(&plan, scans, &env, control, &self.placement, sizes)
+    }
+
+    /// The stages the statement runs in (FR-039): over tables spread over ranges, the leaves and keyed stages
+    /// [`Runner::run_plan`] opens, by the same cut ([`sql_dist::stages`]); else the whole plan at this coordinator.
+    fn stages(&self, plan: &PhysicalPlan) -> Result<StagedPlan, SqlError> {
+        if !self.placement.spreads(plan) {
+            return Ok(local_stages(plan));
+        }
+        let batch_rows = u32::try_from(REACTOR_BATCH_ROWS).unwrap_or(u32::MAX);
+        sql_dist::stages(plan, &self.placement, batch_rows)
+    }
+
+    /// [`Runner::run_plan`] with what each operator of [`Runner::stages`] did (FR-039): a spread plan runs as it always
+    /// runs, its fragments and partitions counting where they run ([`sql_dist::run_counted`]); a plan of this shard
+    /// runs here counted.
+    fn analyze_plan(
+        &mut self,
+        plan: PhysicalPlan,
+        scans: &mut dyn ScanFactory,
+        env: Rc<StatementEnv>,
+    ) -> Result<(Vec<Batch>, AnalyzeCounters), SqlError> {
+        if !self.placement.spreads(&plan) {
+            let (root, stats) = plan.instantiate_counted(scans)?;
+            let batches = self.drive(root, env)?;
+            return Ok((batches, local_counters(&stats)));
+        }
+        let sizes = (self.seed, self.credit);
+        let control = (&self.control, self.options, self.node.temp.clone());
+        sql_dist::run_counted(&plan, scans, &env, control, &self.placement, sizes)
     }
 
     fn open_plan(
