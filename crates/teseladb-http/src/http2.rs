@@ -156,6 +156,17 @@ struct Stream {
     /// Data waiting for window, and whether the stream ends after it.
     pending: VecDeque<u8>,
     end_after: bool,
+    /// The trailers that end the stream after its data, encoded when they are sent.
+    trailers: Option<Vec<Field>>,
+}
+
+/// The fields of an answer as HTTP/2 carries them: names in lower case and without the fields of HTTP/1.1
+/// connections.
+fn answer_fields(headers: &[(String, String)]) -> impl Iterator<Item = Field> + '_ {
+    headers.iter().filter_map(|(n, v)| {
+        let name = n.to_ascii_lowercase();
+        (!CONNECTION_FIELDS.contains(&name.as_str())).then(|| Field::new(name, v.as_bytes()))
+    })
 }
 
 /// A connection error: the code of its GOAWAY.
@@ -684,14 +695,19 @@ impl Connection {
             return Err(SendError::Closed);
         }
         let mut fields = vec![Field::new(":status", status.to_string())];
-        for (n, v) in headers {
-            let name = n.to_ascii_lowercase();
-            if CONNECTION_FIELDS.contains(&name.as_str()) {
-                continue;
-            }
-            fields.push(Field::new(name, v.as_bytes()));
+        fields.extend(answer_fields(headers));
+        self.write_block(stream, &fields, end);
+        if end {
+            self.finish(stream);
         }
-        let block = self.encoder.encode(&fields);
+        Ok(())
+    }
+
+    /// Writes a header block on `stream` in a HEADERS frame and the CONTINUATION frames it needs; with
+    /// `end`, the stream ends with it. The block is encoded here, as it is sent, so that the peer's table of
+    /// fields changes in the order the blocks reach it.
+    fn write_block(&mut self, stream: u32, fields: &[Field], end: bool) {
+        let block = self.encoder.encode(fields);
         let max = self.peer_frame_size as usize;
         let mut chunks = block.chunks(max).peekable();
         let mut first = true;
@@ -710,9 +726,27 @@ impl Connection {
                 break;
             }
         }
-        if end {
-            self.finish(stream);
-        }
+    }
+
+    /// Ends the answer of `stream` with trailers, sent once the data before them has gone (the status of a gRPC
+    /// call, 025 FR-076).
+    ///
+    /// # Errors
+    ///
+    /// [`SendError::Closed`] when the stream is not open for sending or its end is already queued.
+    pub fn send_trailers(
+        &mut self,
+        stream: u32,
+        trailers: &[(String, String)],
+    ) -> Result<(), SendError> {
+        let fields: Vec<Field> = answer_fields(trailers).collect();
+        let Some(s) = self.streams.get_mut(&stream).filter(|s| !s.local_done && !s.end_after)
+        else {
+            return Err(SendError::Closed);
+        };
+        s.trailers = Some(fields);
+        s.end_after = true;
+        self.flush();
         Ok(())
     }
 
@@ -795,13 +829,19 @@ impl Connection {
                         s.pending.drain(..usize::try_from(n).unwrap_or(0)).collect();
                     s.send_window -= n;
                     self.send_window -= n;
-                    let last = s.pending.is_empty() && s.end_after;
+                    // With trailers to come, the last DATA frame does not end the stream: they do.
+                    let last = s.pending.is_empty() && s.end_after && s.trailers.is_none();
                     let f = if last { flag::END_STREAM } else { 0 };
                     frame(&mut self.out, kind::DATA, f, id, &chunk);
                     done = last;
                 }
                 if s.pending.is_empty() && s.end_after && !done && !s.local_done {
-                    frame(&mut self.out, kind::DATA, flag::END_STREAM, id, &[]);
+                    match s.trailers.take() {
+                        Some(trailers) => {
+                            self.write_block(id, &trailers, true);
+                        }
+                        None => frame(&mut self.out, kind::DATA, flag::END_STREAM, id, &[]),
+                    }
                     done = true;
                 }
             }
