@@ -709,8 +709,8 @@ mod tests {
         };
         let eight = Bytes::from(vec![0_u8; 8]);
         let mut ints = ColumnValueDecoderImpl::<Int64Type>::new(&descr(Type::INT64));
-        let err =
-            ints.set_dict(eight.clone(), i32::MAX as u32, Encoding::PLAIN, false).unwrap_err();
+        let most = u32::MAX >> 1;
+        let err = ints.set_dict(eight.clone(), most, Encoding::PLAIN, false).unwrap_err();
         assert!(err.to_string().contains("more than it can hold"), "{err}");
         let mut ints = ColumnValueDecoderImpl::<Int64Type>::new(&descr(Type::INT64));
         ints.set_dict(eight.clone(), 1, Encoding::PLAIN, false).unwrap();
