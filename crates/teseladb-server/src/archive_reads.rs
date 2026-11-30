@@ -57,13 +57,85 @@ fn missing_object(object: &str) -> CommandError {
     damaged_file(object, "the store has no such object")
 }
 
+/// The most bytes of the footers and page indexes of files the node keeps for the SQL scans of the archive (025
+/// FR-067): each piece of a fragment opens the files of its read, and without them would read their footers again.
+pub const FOOTER_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+/// The most objects whose seal the node keeps opened ([`ArchiveFiles::range`]); past it they are opened again.
+const MOST_OPENED: usize = 4096;
+
+/// The byte ranges of files' footers and page indexes the node read, by object, offset and length, least recently
+/// used first out.
+#[derive(Default)]
+struct Footers {
+    ranges: HashMap<(String, u64, u32), (Arc<Vec<u8>>, u64)>,
+    bytes: usize,
+    tick: u64,
+    hits: u64,
+    misses: u64,
+}
+
+impl Footers {
+    fn get(&mut self, key: &(String, u64, u32)) -> Option<Arc<Vec<u8>>> {
+        self.tick += 1;
+        let tick = self.tick;
+        match self.ranges.get_mut(key) {
+            Some((bytes, used)) => {
+                *used = tick;
+                self.hits += 1;
+                Some(Arc::clone(bytes))
+            }
+            None => {
+                self.misses += 1;
+                None
+            }
+        }
+    }
+
+    fn put(&mut self, key: (String, u64, u32), bytes: Arc<Vec<u8>>) {
+        if bytes.len() > FOOTER_CACHE_BYTES {
+            return;
+        }
+        self.tick += 1;
+        self.bytes += bytes.len();
+        if let Some((old, _)) = self.ranges.insert(key, (bytes, self.tick)) {
+            self.bytes -= old.len();
+        }
+        while self.bytes > FOOTER_CACHE_BYTES {
+            let Some(oldest) =
+                self.ranges.iter().min_by_key(|(_, (_, used))| *used).map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some((gone, _)) = self.ranges.remove(&oldest) {
+                self.bytes -= gone.len();
+            }
+        }
+    }
+}
+
+/// The seal of an object as the node opened it: `None` for an object in clear.
+type Seal = Option<Arc<teseladb_parquet::crypt::Opened>>;
+
 /// The store of the reads of released windows and the files they took.
 pub struct ArchiveFiles {
     config: ArchiveConfig,
     kept: Mutex<Kept>,
+    footers: Mutex<Footers>,
+    seals: Mutex<HashMap<String, Seal>>,
 }
 
 fn lock(m: &Mutex<Kept>) -> std::sync::MutexGuard<'_, Kept> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn lock_footers(m: &Mutex<Footers>) -> std::sync::MutexGuard<'_, Footers> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn lock_seals(
+    m: &Mutex<HashMap<String, Seal>>,
+) -> std::sync::MutexGuard<'_, HashMap<String, Seal>> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
@@ -78,7 +150,12 @@ impl ArchiveFiles {
     /// The files of the store of `config`.
     #[must_use]
     pub fn new(config: ArchiveConfig) -> ArchiveFiles {
-        ArchiveFiles { config, kept: Mutex::new(Kept::default()) }
+        ArchiveFiles {
+            config,
+            kept: Mutex::new(Kept::default()),
+            footers: Mutex::new(Footers::default()),
+            seals: Mutex::new(HashMap::new()),
+        }
     }
 
     /// Whether this node encrypts at rest without a PKI to share the archive keys with the other
@@ -184,31 +261,125 @@ impl ArchiveFiles {
         }
     }
 
-    /// Whether the objects of this node's store may be sealed (encryption at rest, or the cluster's archive keys):
-    /// a sealed object's byte ranges are not the file's, so a SQL fragment reads its rows through
-    /// [`ArchiveFiles::rows`] instead of by ranges (025 FR-064).
-    #[must_use]
-    pub fn seals(&self) -> bool {
-        self.config.encryption.is_some() || self.config.shared.is_some()
-    }
-
-    /// `len` bytes of object `object` from byte `offset`: what a SQL fragment's scan of the file asks for, its footer,
-    /// page index, Bloom filters and column chunks (025 FR-067). Not kept: each read asks the store.
-    ///
-    /// # Errors
-    ///
-    /// [`unreachable_store`] when the store does not open or answer, [`damaged_file`] when it has no such object.
-    pub fn range(&self, object: &str, offset: u64, len: u32) -> Result<Vec<u8>, CommandError> {
+    /// The bytes `[start, end)` of object `object` as the store has them.
+    fn stored_range(&self, object: &str, start: u64, end: u64) -> Result<Vec<u8>, CommandError> {
         let c = &self.config;
         let mut store = ArchiveStore::open(&c.url, c.insecure, c.fips)
             .map_err(|_| unreachable_store(object, "the store does not open"))?;
-        let range = Some((offset, offset.saturating_add(u64::from(len))));
-        match store.run(Op::Get { key: object.to_owned(), range }) {
+        match store.run(Op::Get { key: object.to_owned(), range: Some((start, end)) }) {
             Ok(Reply::Bytes(bytes)) => Ok(bytes),
             Ok(Reply::Missing) => Err(missing_object(object)),
             Ok(_) => Err(unreachable_store(object, "the store answered wrong")),
             Err(e) => Err(unreachable_store(object, &e.to_string())),
         }
+    }
+
+    /// The seal of object `object` of `stored` bytes in the store, opened with the node's ring or the cluster's
+    /// archive key its header names: `None` for an object in clear. The seal (header · chunks of
+    /// [`teseladb_parquet::crypt::CHUNK_BYTES`] each sealed apart · tail) opens chunk by chunk, so a range of the plain
+    /// file is read and authenticated from the chunks it touches alone.
+    ///
+    /// # Errors
+    ///
+    /// As [`ArchiveFiles::rows`]: a key this node has not taken yet is [`unreachable_store`] (retryable), a seal
+    /// that does not open [`damaged_file`].
+    fn seal(&self, object: &str, stored: u64) -> Result<Seal, CommandError> {
+        use teseladb_parquet::crypt::{HEADER_LEN, Opened, edges, key_id};
+        if let Some(seal) = lock_seals(&self.seals).get(object) {
+            return Ok(seal.clone());
+        }
+        let seal = match edges(stored) {
+            // Shorter than a header and a tail: not sealed.
+            Err(_) => None,
+            Ok((head, tail)) => {
+                let header = self.stored_range(object, head.start, head.end)?;
+                match key_id(&header) {
+                    Err(_) => None,
+                    Ok(id) => {
+                        let c = &self.config;
+                        let ring = match id {
+                            0 => c.encryption.clone(),
+                            id => c.keys.ring(id),
+                        };
+                        let ring = ring.ok_or_else(|| {
+                            unreachable_store(object, &format!("archive key {id} not taken yet"))
+                        })?;
+                        let tail = self.stored_range(object, tail.start, tail.end)?;
+                        let header = header.get(..HEADER_LEN).unwrap_or(&header);
+                        let opened = Opened::new(&ring.0, object.as_bytes(), stored, header, &tail)
+                            .map_err(|e| damaged_file(object, &e.to_string()))?;
+                        Some(Arc::new(opened))
+                    }
+                }
+            }
+        };
+        let mut seals = lock_seals(&self.seals);
+        if seals.len() >= MOST_OPENED {
+            seals.clear();
+        }
+        seals.insert(object.to_owned(), seal.clone());
+        Ok(seal)
+    }
+
+    /// The bytes of the plain file of object `object`, `stored` bytes in the store: the file a SQL scan reads by
+    /// ranges ([`ArchiveFiles::range`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`ArchiveFiles::range`].
+    pub fn plain_len(&self, object: &str, stored: u64) -> Result<u64, CommandError> {
+        Ok(self.seal(object, stored)?.map_or(stored, |s| s.plain_len()))
+    }
+
+    /// `len` bytes of the plain file of object `object` (`stored` bytes in the store) from byte `offset`: what a SQL
+    /// fragment's scan of the file asks for, its footer, page index, Bloom filters and column chunks (025 FR-067).
+    /// A sealed object's range is read from the chunks it touches and authenticated. The ranges of a footer and a
+    /// page index (`metadata`) are kept node-wide, least recently used out past [`FOOTER_CACHE_BYTES`]: the
+    /// objects never change.
+    ///
+    /// # Errors
+    ///
+    /// [`unreachable_store`] when the store does not open or answer, [`damaged_file`] when it has no such object or
+    /// a chunk does not authenticate.
+    pub fn range(
+        &self,
+        object: &str,
+        (offset, len, stored): (u64, u32, u64),
+        metadata: bool,
+    ) -> Result<Vec<u8>, CommandError> {
+        let key = (object.to_owned(), offset, len);
+        if metadata && let Some(bytes) = lock_footers(&self.footers).get(&key) {
+            return Ok(bytes.as_ref().clone());
+        }
+        let end = offset.saturating_add(u64::from(len));
+        let bytes = match self.seal(object, stored)? {
+            None => self.stored_range(object, offset, end)?,
+            Some(seal) => {
+                let sealed = seal.encrypted_range(offset..end);
+                let chunks = self.stored_range(object, sealed.start, sealed.end)?;
+                seal.read(offset..end, sealed.start, &chunks)
+                    .map_err(|e| damaged_file(object, &e.to_string()))?
+                    .to_vec()
+            }
+        };
+        if metadata {
+            lock_footers(&self.footers).put(key, Arc::new(bytes.clone()));
+        }
+        Ok(bytes)
+    }
+
+    /// The node's cache of footers and page indexes, for `serverStatus.archive.footerCache`: its ranges, bytes, and
+    /// the reads it answered and missed.
+    #[must_use]
+    pub fn footer_cache_document(&self) -> teseladb_bson::Document {
+        let f = lock_footers(&self.footers);
+        let n = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+        teseladb_bson::Document::new()
+            .with("entries", n(f.ranges.len() as u64))
+            .with("bytes", n(f.bytes as u64))
+            .with("limitBytes", n(FOOTER_CACHE_BYTES as u64))
+            .with("hits", n(f.hits))
+            .with("misses", n(f.misses))
     }
 
     /// The rows of the object of `file`, in key order, once the object is checked against the
@@ -341,5 +512,73 @@ mod tests {
         let e = files.rows(&other).unwrap_err();
         assert_eq!(e.code.code, 347, "{e:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 025 FR-067 (T240): a SQL scan reads a sealed object by ranges of its plain file, each from the chunks it
+    /// touches, authenticated: the same bytes as the plain file's, across a chunk's end too; a changed chunk fails
+    /// with 347. The footers' ranges are kept: a second read of one is a hit.
+    #[test]
+    fn a_sealed_object_is_read_by_ranges_of_its_file_and_its_footers_are_kept() {
+        use teseladb_crypto::at_rest::CipherMode;
+        let dir = std::env::temp_dir()
+            .join(format!("teseladb-archive-reads-ranges-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let url = format!("file://{}", dir.display());
+        let mut store = ArchiveStore::open(&url, false, false).unwrap();
+        let ring = crate::at_rest::ring(&[7; 32], CipherMode::Gcm);
+        let chunk = teseladb_parquet::crypt::CHUNK_BYTES;
+        let plain: Vec<u8> = (0..chunk * 2 + chunk / 2).map(|i| (i % 251) as u8).collect();
+        let name = "c/1/s.parquet.sealed";
+        let sealed = crate::at_rest::seal_object(&ring, name, &plain).unwrap();
+        store.run(Op::Put { key: name.into(), body: sealed.clone() }).unwrap();
+        let config =
+            ArchiveConfig { url: url.clone(), encryption: Some(ring), ..ArchiveConfig::default() };
+        let files = ArchiveFiles::new(config);
+        let stored = sealed.len() as u64;
+
+        assert_eq!(files.plain_len(name, stored).unwrap(), plain.len() as u64);
+        let edge = chunk as u64 - 10;
+        for (offset, len) in [(0_u64, 100_u32), (edge, 20), (plain.len() as u64 - 8, 8)] {
+            let got = files.range(name, (offset, len, stored), false).unwrap();
+            let from = usize::try_from(offset).unwrap();
+            assert_eq!(got, plain[from..from + len as usize], "{offset}+{len}");
+        }
+        // A footer's range: read once from the store, then kept.
+        let tail = (plain.len() as u64 - 64, 64_u32, stored);
+        let first = files.range(name, tail, true).unwrap();
+        let again = files.range(name, tail, true).unwrap();
+        assert_eq!(first, again);
+        let cache = files.footer_cache_document();
+        assert_eq!(cache.get("hits"), Some(&teseladb_bson::Value::Int64(1)), "{cache:?}");
+        assert_eq!(cache.get("entries"), Some(&teseladb_bson::Value::Int64(1)), "{cache:?}");
+
+        // A chunk changed in the store: its ranges do not authenticate.
+        let mut changed = sealed;
+        let at = changed.len() / 2;
+        changed[at] ^= 1;
+        let other = "c/1/t.parquet.sealed";
+        store.run(Op::Put { key: other.into(), body: changed }).unwrap();
+        let e = files.range(other, (chunk as u64, 100, stored), false);
+        assert!(e.is_err_and(|e| e.code.code == 347));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_footers_kept_go_least_recently_used_first_past_their_bytes() {
+        let mut footers = Footers::default();
+        let third = FOOTER_CACHE_BYTES / 3 + 1;
+        let key = |n: u64| (format!("o{n}"), n, 1_u32);
+        footers.put(key(1), Arc::new(vec![1; third]));
+        footers.put(key(2), Arc::new(vec![2; third]));
+        // The first is used again: the second is the least recently used.
+        assert!(footers.get(&key(1)).is_some());
+        footers.put(key(3), Arc::new(vec![3; third]));
+        assert!(footers.bytes <= FOOTER_CACHE_BYTES);
+        assert!(footers.get(&key(2)).is_none(), "the least recently used went out");
+        assert!(footers.get(&key(1)).is_some() && footers.get(&key(3)).is_some());
+        assert_eq!((footers.hits, footers.misses), (3, 1));
+        // A range larger than the whole cache is not kept.
+        footers.put(key(4), Arc::new(vec![4; FOOTER_CACHE_BYTES + 1]));
+        assert!(footers.get(&key(4)).is_none());
     }
 }

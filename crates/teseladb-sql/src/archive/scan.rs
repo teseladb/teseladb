@@ -157,6 +157,10 @@ pub struct ArchiveScan {
     /// The keys, in order, the local part of the read holds ([`ArchiveScan::set_local_keys`]): their rows in the
     /// files are left out, since the read takes those keys from the local part.
     local_keys: Vec<Vec<u8>>,
+    /// The spans `[from, to]` the keys of the local part lie between, when only they are known.
+    local_spans: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Set by a scan that only checks its files against `local_spans`.
+    blocked: Option<Rc<std::cell::Cell<bool>>>,
 }
 
 impl ArchiveScan {
@@ -259,6 +263,8 @@ impl ArchiveScan {
             statistics: None,
             answers: VecDeque::new(),
             local_keys: Vec::new(),
+            local_spans: Vec::new(),
+            blocked: None,
         }
     }
 
@@ -271,8 +277,9 @@ impl ArchiveScan {
         self.current.as_ref().ok_or_else(|| error::internal("an archive scan without its file"))
     }
 
-    /// The next request of the ranges of `wanted`, or `None` once every range came.
-    fn next_request(&mut self, wanted: Vec<Range<u64>>) -> Option<IoRequest> {
+    /// The next request of the ranges of `wanted`, or `None` once every range came; `metadata` when they are of the
+    /// file's footer or page index.
+    fn next_request(&mut self, wanted: Vec<Range<u64>>, metadata: bool) -> Option<IoRequest> {
         if self.fetch.wanted.is_empty() {
             self.fetch = Fetch { wanted, got: Vec::new() };
         }
@@ -283,6 +290,7 @@ impl ArchiveScan {
             file,
             offset: range.start,
             len: u32::try_from(range.end - range.start).unwrap_or(u32::MAX),
+            metadata,
         })
     }
 
@@ -324,6 +332,13 @@ impl ArchiveScan {
             let filter_meets = self.prefilter.as_ref().is_none_or(|f| prune(f, &bounds));
             if !(keys_meet && filter_meets) {
                 self.stats.row_groups_pruned += 1;
+            } else if let Some(blocked) = &self.blocked {
+                // Only a check: whether a row group the read takes may hold a key of the local part.
+                if self.crosses_local(&keys) {
+                    blocked.set(true);
+                }
+            } else if self.crosses_local(&keys) {
+                groups.push(group);
             } else if let Some((answer, batch)) = self
                 .answered(&metadata, &schema, group)
                 .and_then(|answer| self.answer_batch(&answer).map(|batch| (answer, batch)))
@@ -337,8 +352,45 @@ impl ArchiveScan {
                 groups.push(group);
             }
         }
+        if self.blocked.is_some() {
+            return Ok(Phase::Next);
+        }
         let checks = bloom_checks(&metadata, &schema, &groups, self.prefilter.as_ref());
         Ok(Phase::Bloom { metadata, groups, checks: checks.into() })
+    }
+
+    /// Whether a row group whose keys lie between the bounds `keys` of [`KEY_COLUMN`] may hold a key between two of
+    /// [`ArchiveScan::with_local_spans`]'s; a row group without such bounds may, when there are any.
+    fn crosses_local(&self, keys: &Bounds) -> bool {
+        if self.local_spans.is_empty() {
+            return false;
+        }
+        match (keys.min.get(KEY_COLUMN), keys.max.get(KEY_COLUMN)) {
+            (Some(Value::Binary { bytes: lo, .. }), Some(Value::Binary { bytes: hi, .. })) => {
+                self.local_spans.iter().any(|(from, to)| {
+                    from.as_slice() <= hi.as_slice() && lo.as_slice() <= to.as_slice()
+                })
+            }
+            _ => true,
+        }
+    }
+
+    /// The scan with the keys of the local part of its read given as the spans `[from, to]` they lie between, in
+    /// place of the keys themselves (the local part answered from its statistics, 025 T240): a row group that may
+    /// hold one of them is never answered from its statistics.
+    #[must_use]
+    pub fn with_local_spans(mut self, spans: Vec<(Vec<u8>, Vec<u8>)>) -> Self {
+        self.local_spans = spans;
+        self
+    }
+
+    /// The scan as a check only: it reads the footers of its files and sets `blocked` when a row group its read takes
+    /// may hold a key between two of [`ArchiveScan::with_local_spans`]'s, and gives no row. With the footers kept by
+    /// its reader, the scan that follows does not read them again.
+    #[must_use]
+    pub fn check_only(mut self, blocked: Rc<std::cell::Cell<bool>>) -> Self {
+        self.blocked = Some(blocked);
+        self
     }
 
     /// The decoder of the rows of the row groups left after the Bloom filters.
@@ -539,7 +591,7 @@ impl ArchiveScan {
                         decoder.push_ranges(ranges, bytes).map_err(corrupt)?;
                     }
                     if !self.fetch.wanted.is_empty() {
-                        let request = self.next_request(Vec::new());
+                        let request = self.next_request(Vec::new(), true);
                         self.phase = Phase::Footer(decoder);
                         return Ok(Step::NeedIo(
                             request.ok_or_else(|| error::internal("no range"))?,
@@ -547,7 +599,7 @@ impl ArchiveScan {
                     }
                     match decoder.try_decode().map_err(corrupt)? {
                         DecodeResult::NeedsData(ranges) => {
-                            let request = self.next_request(ranges);
+                            let request = self.next_request(ranges, true);
                             self.phase = Phase::Footer(decoder);
                             return Ok(Step::NeedIo(
                                 request.ok_or_else(|| error::internal("an empty request"))?,
@@ -571,7 +623,8 @@ impl ArchiveScan {
                     checks.retain(|c| groups.contains(&c.group));
                     match checks.front() {
                         Some(check) => {
-                            let request = self.next_request(vec![check.range.clone()]);
+                            // A row group's Bloom filter is kept with the footer: it never changes either.
+                            let request = self.next_request(vec![check.range.clone()], true);
                             self.phase = Phase::Bloom { metadata, groups, checks };
                             return Ok(Step::NeedIo(
                                 request.ok_or_else(|| error::internal("no range"))?,
@@ -585,7 +638,7 @@ impl ArchiveScan {
                         decoder.push_ranges(ranges, bytes).map_err(corrupt)?;
                     }
                     if !self.fetch.wanted.is_empty() {
-                        let request = self.next_request(Vec::new());
+                        let request = self.next_request(Vec::new(), false);
                         self.phase = Phase::Rows(decoder);
                         return Ok(Step::NeedIo(
                             request.ok_or_else(|| error::internal("no range"))?,
@@ -593,7 +646,7 @@ impl ArchiveScan {
                     }
                     match decoder.try_decode().map_err(corrupt)? {
                         DecodeResult::NeedsData(ranges) => {
-                            let request = self.next_request(ranges);
+                            let request = self.next_request(ranges, false);
                             self.phase = Phase::Rows(decoder);
                             return Ok(Step::NeedIo(
                                 request.ok_or_else(|| error::internal("an empty request"))?,

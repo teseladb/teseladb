@@ -381,7 +381,7 @@ fn drain(
         let mut budget = teseladb_sqlexec::budget::Budget::new(1 << 20);
         match op.step(&mut budget, &mut inputs, &env) {
             Step::Output(batch) => out.push(batch),
-            Step::NeedIo(IoRequest::ArchiveRead { file, offset, len }) => {
+            Step::NeedIo(IoRequest::ArchiveRead { file, offset, len, .. }) => {
                 let bytes = &store[file.as_ref()];
                 let end = (offset as usize + len as usize).min(bytes.len());
                 inputs.complete_io(IoResult::Bytes(bytes[offset as usize..end].to_vec()));
