@@ -892,6 +892,13 @@ impl Group0Sm {
         if needs.is_some_and(|v| !crate::node_versions::all_run(self, v)) {
             return Err(Group0Error::NotEveryNodeRunsIt);
         }
+        // A rule or a manifest of the cold tier is restored only where every node has
+        // `--archive-url` (025 FR-060, FR-068): restoring them sets the rule at once, and the
+        // restored cluster reads the original's released entries from the store; without it those
+        // rows would fail to read and the job would have nowhere to write.
+        if restores_archive(catalog) && !crate::node_versions::all_archive(self) {
+            return Err(Group0Error::InvalidOptions);
+        }
         let mut catalog = catalog.clone();
         catalog.mark_archive_foreign();
         self.catalog = Arc::new(catalog);
@@ -1199,6 +1206,12 @@ pub(crate) fn get_range(d: &mut Decoder<'_>, marks: bool) -> Result<RangeDesc, D
         settling: d.bool()?,
         moved_ms: if marks { d.u64()? } else { 0 },
     })
+}
+
+/// Whether a restore of `catalog` brings a rule or a manifest entry of the cold tier (025
+/// FR-068): the dropped manifests do not count, since the restore leaves them out.
+pub fn restores_archive(catalog: &Catalog) -> bool {
+    catalog.archive.values().any(|s| s.rule.is_some() || !s.entries.is_empty())
 }
 
 fn catalog_error(e: CatalogError) -> Group0Error {

@@ -400,6 +400,68 @@ fn archive_records_wait_until_every_node_reads_format_23() {
     assert_eq!(apply(&mut sm, 6, set_rule(id, Some(rule("t", false)))), Group0Result::Ok);
 }
 
+/// Records, at `index`, that every node of `sm` runs this binary with `--archive-url`.
+fn with_archive_url(sm: &mut Group0Sm, index: u64) {
+    use teseladb_meta::node_versions::ARCHIVE;
+    let value = Document::new()
+        .with(FORMAT, i64::from(SNAPSHOT_VERSION))
+        .with(ARCHIVE, true)
+        .to_bytes()
+        .unwrap();
+    let nodes: Vec<_> = sm.nodes.keys().copied().collect();
+    for node in nodes {
+        let cmd = Group0Command::SetSetting { key: node_key(node), value: value.clone() };
+        assert_eq!(sm.apply_command(index, &cmd), Group0Result::Ok);
+    }
+}
+
+/// The restore of a catalog with an archive rule or manifest of `src`, as the backup writes it.
+fn archive_restore(src: &Group0Sm) -> Group0Command {
+    let security = RestoredSecurity::default();
+    let mut e = Encoder::new();
+    teseladb_meta::command::encode_restore(&mut e, &src.catalog, &src.indexes, Some(&security));
+    let bytes = e.finish();
+    let (catalog, indexes, sec) =
+        teseladb_meta::command::decode_restore(&mut Decoder::new(&bytes)).expect("decode");
+    Group0Command::RestoreCatalog {
+        catalog: Box::new(catalog),
+        indexes: Box::new(indexes),
+        security: sec.map(Box::new),
+    }
+}
+
+/// A restore brings the rule at once and reads the original's released entries from the store
+/// (025 FR-060, FR-068): like the rule itself, it waits until every node has `--archive-url`,
+/// and a cluster without it stays empty, ready to take the restore once it has it.
+#[test]
+fn a_restore_with_an_archive_waits_until_every_node_has_the_archive_url() {
+    let mut src = cluster();
+    let id = create(&mut src, 2, &ns("app", "events"));
+    apply(&mut src, 3, set_rule(id, Some(rule("createdAt", false))));
+    let only_rule = archive_restore(&src);
+    apply(&mut src, 4, add(id, entry("orig/1.parquet", 5)));
+    let with_entry = archive_restore(&src);
+
+    let mut dst = cluster();
+    for restore in [&only_rule, &with_entry] {
+        assert_eq!(
+            dst.apply_command(2, restore),
+            Group0Result::Err(Group0Error::InvalidOptions),
+            "no node recorded its archive url"
+        );
+    }
+    assert!(dst.catalog.collections.is_empty(), "the refused restore changed nothing");
+    with_archive_url(&mut dst, 3);
+    assert_eq!(dst.apply_command(4, &with_entry), Group0Result::Ok);
+    assert!(dst.catalog.archive_of(id).is_some_and(|s| s.entries.values().all(|e| e.foreign)));
+
+    // A catalog without archive restores as before, with or without the url.
+    let mut plain = cluster();
+    create(&mut plain, 2, &ns("app", "plain"));
+    let mut fresh = cluster();
+    assert_eq!(fresh.apply_command(2, &archive_restore(&plain)), Group0Result::Ok);
+}
+
 #[test]
 fn a_restore_keeps_the_manifest_and_never_deletes_the_original_objects() {
     let mut src = cluster();
@@ -420,6 +482,7 @@ fn a_restore_keeps_the_manifest_and_never_deletes_the_original_objects() {
         security: sec.map(Box::new),
     };
     assert_eq!(Group0Command::decode(&restore.encode()), Ok(restore.clone()));
+    with_archive_url(&mut dst, 2);
     assert_eq!(dst.apply_command(2, &restore), Group0Result::Ok);
     let state = dst.catalog.archive_of(id).expect("restored manifest");
     assert!(state.entries.values().all(|e| e.foreign), "objects of the original cluster");
