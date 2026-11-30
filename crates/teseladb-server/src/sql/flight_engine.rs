@@ -8,7 +8,7 @@ use std::rc::Rc;
 use teseladb_auth::audit_param::Transport;
 use teseladb_bson::{Document, Value};
 use teseladb_columns::array::RecordBatch;
-use teseladb_columns::schema::{Schema, SchemaRef};
+use teseladb_columns::schema::{DataType, Field, Schema, SchemaRef};
 use teseladb_http::grpc::{Code, Status};
 use teseladb_rest::api::Executor;
 use teseladb_sqlwire::flight::service::{Batches, FlightEngine, InfoValue, TableEntry};
@@ -49,7 +49,11 @@ impl NodeFlight {
     /// batches come with its types.
     fn start(&mut self, text: &str, parameters: Vec<Value>) -> Result<Started, Failure> {
         let first = Some(ports::ARROW_FIRST_BATCH);
-        let mut command = ports::arrow_command(text, parameters, first, None);
+        self.start_command(ports::arrow_command(text, parameters, first, None))
+    }
+
+    /// Runs the `sql` command `command` with the call's `maxTimeMS`, its cursor read a batch at a time.
+    fn start_command(&mut self, mut command: Document) -> Result<Started, Failure> {
         if let Some(ms) = self.max_time_ms {
             command.push("maxTimeMS", i64::try_from(ms).unwrap_or(i64::MAX));
         }
@@ -133,6 +137,22 @@ impl Drop for NodeFlight {
     }
 }
 
+/// The schema announced for the `count` parameters of a statement whose plan gave `planned`: each `$n` of its type,
+/// text where the plan gave Null or nothing (the BI port's default), so that a driver binds by the type.
+fn announced_parameters(planned: Option<&Schema>, count: usize) -> Schema {
+    let fields: Vec<Field> = (0..count)
+        .map(|i| {
+            let ty = planned
+                .and_then(|s| s.fields().get(i))
+                .map(|f| f.data_type().clone())
+                .filter(|ty| *ty != DataType::Null)
+                .unwrap_or(DataType::Utf8);
+            Field::new(format!("${}", i + 1), ty, true)
+        })
+        .collect();
+    Schema::new(fields)
+}
+
 fn text_of(d: &Document, key: &str) -> String {
     match d.get(key) {
         Some(Value::String(s)) => s.clone(),
@@ -157,6 +177,19 @@ impl FlightEngine for NodeFlight {
         teseladb_sqlwire::connection::check_parameters(count)
             .map_err(|e| Status::new(Code::InvalidArgument, e.message))?;
         Ok(count)
+    }
+
+    fn parameter_schema(&mut self, sql: &str, count: usize) -> Result<SchemaRef, Status> {
+        // The plan's types (`parameterTypes`): no row, a column per parameter. A statement the command cannot plan
+        // so, or a type the plan cannot infer (Null), is announced as text, as the BI port does.
+        let ask = ports::arrow_command(sql, Vec::new(), Some(ports::ARROW_FIRST_BATCH), None)
+            .with(teseladb_wire::commands::sql::PARAMETER_TYPES_FIELD, true);
+        let planned = self.start_command(ask).ok().and_then(|mut started| {
+            let schema = ports::arrow_schema_of(&started.cursor).ok();
+            started.cursor.close(&mut *self.exec.borrow_mut());
+            schema
+        });
+        Ok(Rc::new(announced_parameters(planned.as_deref(), count)))
     }
 
     fn run(
@@ -304,5 +337,27 @@ impl Drop for BatchIter {
         if let Ok(mut exec) = self.exec.try_borrow_mut() {
             self.cursor.close(&mut *exec);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A parameter is announced of the type the plan inferred, so that a driver binds it so (`setInt`); text where
+    /// the plan gave Null or could not plan, and for a parameter it did not list.
+    #[test]
+    fn parameters_are_announced_of_their_planned_type_and_text_where_unknown() {
+        let planned = Schema::new(vec![
+            Field::new("$1", DataType::Int64, true),
+            Field::new("$2", DataType::Null, true),
+        ]);
+        let announced = announced_parameters(Some(&planned), 3);
+        let types: Vec<&DataType> = announced.fields().iter().map(|f| f.data_type()).collect();
+        assert_eq!(types, [&DataType::Int64, &DataType::Utf8, &DataType::Utf8]);
+        let names: Vec<&str> = announced.fields().iter().map(|f| f.name().as_str()).collect();
+        assert_eq!(names, ["$1", "$2", "$3"]);
+        let unplanned = announced_parameters(None, 2);
+        assert!(unplanned.fields().iter().all(|f| f.data_type() == &DataType::Utf8));
     }
 }

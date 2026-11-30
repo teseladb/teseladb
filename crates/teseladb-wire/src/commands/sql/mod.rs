@@ -141,6 +141,9 @@ pub struct SqlJob {
     pub reader: Box<dyn scan::TableRead>,
     /// With `Some`, the `explain` command asks for the plan of the statement as a document instead of its rows.
     pub explain: Option<ExplainAsk>,
+    /// The command asks for the types of the statement's parameters instead of its rows
+    /// ([`PARAMETER_TYPES_FIELD`]).
+    pub parameter_types: bool,
     /// What the user can list, when the statement reads the tables of the introspection or is a `SHOW`.
     pub introspection: Option<Visible>,
     /// The flag `killOp` raises for the command's operation (FR-025): the statement ends with `Interrupted` (11601)
@@ -501,6 +504,11 @@ pub fn sql<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Comman
 /// The field of the `sql` command that asks for its rows as the messages of the Arrow stream (025 FR-074, FR-076).
 pub const ARROW_FIELD: &str = "arrow";
 
+/// The field of the `sql` command that asks, instead of the statement's rows, for no row and one column per parameter
+/// (`$1`, `$2`…) of the type its plan infers, Null where it cannot (025 FR-076): what Flight SQL announces of a
+/// prepared statement's parameters. The statement is planned, not run.
+pub const PARAMETER_TYPES_FIELD: &str = "parameterTypes";
+
 /// Whether the command asks for its rows as Arrow ([`ARROW_FIELD`]).
 fn arrow_asked(cmd: &Document) -> Result<bool, CommandError> {
     match cmd.get(ARROW_FIELD) {
@@ -681,6 +689,7 @@ fn prepare<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<SqlJob, CommandE
         after_cluster_time,
         reader,
         explain: None,
+        parameter_types: matches!(ctx.cmd.get(PARAMETER_TYPES_FIELD), Some(Value::Boolean(true))),
         introspection,
         interrupt: None,
     })
@@ -1031,6 +1040,19 @@ pub fn open_job(job: SqlJob, runner: &mut dyn Runner) -> Result<Opened, CommandE
         };
         catalog = register(catalog, &tables, functions(visible, &vars, &facts));
         catalogue.extend(tables.into_iter().map(|table| (table.name, table.rows)));
+    }
+    if job.parameter_types {
+        let types = teseladb_sql::session::parameter_types(statement, &catalog)
+            .map_err(|e| command_error(&e))?;
+        let fields: Vec<teseladb_columns::datatypes::Field> = types
+            .into_iter()
+            .enumerate()
+            .map(|(i, ty)| {
+                let ty = ty.unwrap_or(DataType::Null);
+                teseladb_columns::datatypes::Field::new(format!("${}", i + 1), ty, true)
+            })
+            .collect();
+        return Ok(Opened::Batches { schema: Rc::new(Schema::new(fields)), batches: Vec::new() });
     }
     let answer = match job.session {
         Some(lsid) => {

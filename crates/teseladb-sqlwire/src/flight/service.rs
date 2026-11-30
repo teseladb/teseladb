@@ -66,6 +66,12 @@ pub trait FlightEngine {
     fn describe(&mut self, sql: &str) -> Result<SchemaRef, Status>;
     /// How many parameters (`$1`, `$2`…) a statement takes, refused past what the node takes.
     fn parameters(&self, sql: &str) -> Result<usize, Status>;
+    /// The schema of the `count` parameters of a statement: `$1`, `$2`… of the types its plan infers, text where it
+    /// cannot. By default all text.
+    fn parameter_schema(&mut self, sql: &str, count: usize) -> Result<SchemaRef, Status> {
+        let _ = sql;
+        Ok(Rc::new(text_parameters(count)))
+    }
     /// Runs a statement with the values of its parameters: the schema of its rows, as its cursor gives it, and its
     /// batches.
     fn run(&mut self, sql: &str, parameters: &[Value]) -> Result<(SchemaRef, Batches), Status>;
@@ -204,10 +210,10 @@ fn too_many_prepared() -> Status {
     )
 }
 
-/// The schema of the parameters of a statement that takes `count`: `$1`, `$2`… The node does not know their types
-/// before they come, so each is announced as text, as the BI port announces a parameter whose type the client did
-/// not give; `DoPut` takes each value with the type it comes with.
-fn parameter_schema(count: usize) -> Schema {
+/// The schema of `count` parameters of unknown type: `$1`, `$2`… as text, as the BI port announces a parameter whose
+/// type the client did not give; `DoPut` takes each value with the type it comes with.
+#[must_use]
+pub fn text_parameters(count: usize) -> Schema {
     Schema::new(
         (1..=count).map(|i| Field::new(format!("${i}"), DataType::Utf8, true)).collect::<Vec<_>>(),
     )
@@ -598,8 +604,11 @@ impl FlightService {
                 let count = engine.parameters(&query)?;
                 let schema = engine.describe(&query)?;
                 // No parameters, no schema of them: the field stays empty, as for a statement that takes none.
-                let parameter_schema =
-                    if count == 0 { Vec::new() } else { schema_bytes(&parameter_schema(count))? };
+                let parameter_schema = if count == 0 {
+                    Vec::new()
+                } else {
+                    schema_bytes(&engine.parameter_schema(&query, count)?)?
+                };
                 self.next_handle += 1;
                 let handle = format!("p{}", self.next_handle).into_bytes();
                 self.prepared
