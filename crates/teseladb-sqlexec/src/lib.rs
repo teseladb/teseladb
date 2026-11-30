@@ -13,6 +13,7 @@ pub mod expand;
 pub mod filter;
 pub mod fragment;
 pub mod fragment_expr;
+pub mod fragment_plan;
 pub mod join;
 pub mod limit;
 pub mod operator;

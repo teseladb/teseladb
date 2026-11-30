@@ -29,6 +29,8 @@ enum Chunk {
 #[derive(Debug)]
 pub struct ExchangeReceiver {
     exchange: u32,
+    /// The first sender's number: the senders are `first_sender..first_sender + senders`.
+    first_sender: u32,
     senders: u32,
     credit: u64,
     codec: SpillCodec,
@@ -50,6 +52,7 @@ impl ExchangeReceiver {
     pub fn try_new(exchange: u32, senders: u32, credit: u64, schema: SchemaRef) -> Result<Self> {
         Ok(Self {
             exchange,
+            first_sender: 0,
             senders,
             credit,
             codec: SpillCodec::try_new(schema)?,
@@ -61,6 +64,13 @@ impl ExchangeReceiver {
             ready: VecDeque::new(),
             paused: false,
         })
+    }
+
+    /// The same receiver whose senders are numbered from `first`: the leaf fragments of a statement are numbered
+    /// across its exchanges, and a sender's number is its fragment's.
+    pub fn with_first_sender(mut self, first: u32) -> Self {
+        self.first_sender = first;
+        self
     }
 
     /// The credit the receiver opens the exchange with, for each sender.
@@ -88,7 +98,8 @@ impl ExchangeReceiver {
 
     /// Takes a frame.
     pub fn receive(&mut self, frame: BatchFrame) -> Result<()> {
-        if frame.exchange != self.exchange || frame.sender >= self.senders {
+        let known = frame.sender.checked_sub(self.first_sender).is_some_and(|i| i < self.senders);
+        if frame.exchange != self.exchange || !known {
             return Err(error::internal(format!(
                 "a frame of exchange {} from sender {} reached exchange {}",
                 frame.exchange, frame.sender, self.exchange

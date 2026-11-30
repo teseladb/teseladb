@@ -383,3 +383,27 @@ fn a_batch_crosses_the_frontier_as_a_copy_in_the_memory_of_the_receiver() {
     let copy = out[0].column(0).to_data().buffers()[0].as_ptr();
     assert_ne!(original, copy, "the receiver holds its own buffers");
 }
+
+#[test]
+fn a_receiver_takes_the_senders_numbered_from_its_first_and_refuses_the_others() {
+    let mut receiver = ExchangeReceiver::try_new(7, 2, CREDIT, numbers_schema())
+        .expect("a receiver")
+        .with_first_sender(5);
+    let end = |sender| BatchFrame {
+        exchange: 7,
+        sender,
+        attempt: 1,
+        chunk: teseladb_sqlexec::exchange::END_OF_SENDER,
+        seq: 0,
+        last_of_chunk: true,
+        last_of_sender: true,
+        bytes: Vec::new(),
+    };
+    let refused = receiver.receive(end(0)).expect_err("sender 0 is not one of its senders");
+    assert_eq!(code_of(&refused), Some(INTERNAL_ERROR));
+    assert!(receiver.receive(end(7)).is_err());
+    receiver.receive(end(5)).expect("sender 5");
+    assert!(!receiver.is_finished());
+    receiver.receive(end(6)).expect("sender 6");
+    assert!(receiver.is_finished());
+}

@@ -1157,6 +1157,13 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         self.inner.sql_schema(collection)
     }
 
+    fn sql_run(
+        &mut self,
+        job: crate::commands::sql::SqlJob,
+    ) -> Result<crate::commands::sql::SqlAnswer, CommandError> {
+        self.inner.sql_run(job)
+    }
+
     fn archive_bytes(&mut self, tenant: u32) -> u64 {
         self.inner.archive_bytes(tenant)
     }

@@ -88,6 +88,9 @@ pub struct SqlJob {
     pub seed: u64,
     /// The node's SQL parameters when the statement came.
     pub params: SqlParams,
+    /// The user that runs it when authorization is on, whom the nodes that read its ranges authorize with their own
+    /// state (013 FR-012); `None` without authorization.
+    pub user: Option<teseladb_auth::users::UserName>,
 }
 
 /// What a statement answers: its columns (name and type) and its rows as documents.
@@ -269,6 +272,7 @@ pub fn sql<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Comman
         now_micros: i64::try_from(ctx.backend.wall_ms()).unwrap_or(i64::MAX).saturating_mul(1_000),
         seed: ctx.backend.random(),
         params,
+        user: privileges.as_ref().and_then(|_| ctx.backend.authenticated_user()),
     };
     let answer = ctx.backend.sql_run(job)?;
     reply(ctx, answer)

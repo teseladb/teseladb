@@ -18,12 +18,18 @@ fn column(name: &str) -> ExprSpec {
 /// A specification with a filter, a projection of every kind of literal, `partial` and an exchange by hash.
 fn sample(partial: Option<PartialSpec>) -> FragmentSpec {
     FragmentSpec {
+        statement: teseladb_sqlexec::fragment::StatementSpec {
+            now_micros: 1_700_000_000_000_000,
+            seed: u64::MAX - 3,
+            zone: Some("Europe/Madrid".to_owned()),
+        },
         scan: ScanSpec {
             collection: "shop.orders".to_owned(),
             schema_version: 7,
             start: vec![0, 1, 2],
             end: vec![9, 9],
             columns: vec!["user".to_owned(), "total".to_owned(), "at".to_owned()],
+            types: vec!["Utf8".to_owned(), "Decimal128(12, 2)".to_owned(), "Date32".to_owned()],
             limit: Some(1000),
         },
         filter: Some(call(

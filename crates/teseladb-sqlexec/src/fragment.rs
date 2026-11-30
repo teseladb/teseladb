@@ -67,6 +67,9 @@ pub struct ScanSpec {
     pub end: Vec<u8>,
     /// The columns read.
     pub columns: Vec<String>,
+    /// The type of each column read, by the name the types print, as the coordinator planned the statement; empty
+    /// when the node that runs the fragment takes them from its catalogue.
+    pub types: Vec<String>,
     /// The rows the scan stops at.
     pub limit: Option<i64>,
 }
@@ -134,9 +137,23 @@ pub struct OutSpec {
     pub destinations: Vec<(u32, u32)>,
 }
 
+/// What the functions of a fragment see of its statement (FR-040): the statement's instant, the seed of its
+/// `random()` and `uuid()`, and the session's time zone.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StatementSpec {
+    /// The instant, in microseconds since 1970.
+    pub now_micros: i64,
+    /// The seed.
+    pub seed: u64,
+    /// The time zone, `None` for UTC.
+    pub zone: Option<String>,
+}
+
 /// The specification of a leaf fragment.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FragmentSpec {
+    /// What its functions see of the statement.
+    pub statement: StatementSpec,
     /// The scan.
     pub scan: ScanSpec,
     /// The filter over the columns of the scan.
@@ -347,11 +364,24 @@ impl FragmentSpec {
             "columns",
             Value::Array(self.scan.columns.iter().cloned().map(Value::String).collect()),
         );
+        if !self.scan.types.is_empty() {
+            scan.push(
+                "types",
+                Value::Array(self.scan.types.iter().cloned().map(Value::String).collect()),
+            );
+        }
         if let Some(limit) = self.scan.limit {
             scan.push("limit", Value::Int64(limit));
         }
         let mut doc = Document::new();
         doc.push("v", Value::Int32(SPEC_VERSION));
+        let mut statement = Document::new();
+        statement.push("now", Value::Int64(self.statement.now_micros));
+        statement.push("seed", Value::Int64(self.statement.seed as i64));
+        if let Some(zone) = &self.statement.zone {
+            statement.push("zone", zone.clone());
+        }
+        doc.push("statement", Value::Document(statement));
         doc.push("scan", Value::Document(scan));
         if let Some(filter) = &self.filter {
             doc.push("filter", filter.to_value());
@@ -456,6 +486,10 @@ impl FragmentSpec {
             start: bytes(scan_doc, "start")?,
             end: bytes(scan_doc, "end")?,
             columns: strings(scan_doc, "columns")?,
+            types: match scan_doc.get("types") {
+                None => Vec::new(),
+                Some(_) => strings(scan_doc, "types")?,
+            },
             limit: scan_doc.get("limit").map(|_| int(scan_doc, "limit")).transpose()?,
         };
         let filter =
@@ -524,7 +558,19 @@ impl FragmentSpec {
         if batch_rows == 0 {
             return Err(bad("batchRows"));
         }
+        let statement = match doc.get("statement") {
+            None => StatementSpec::default(),
+            Some(value) => {
+                let env = document(value, "statement")?;
+                StatementSpec {
+                    now_micros: int(env, "now")?,
+                    seed: int(env, "seed")? as u64,
+                    zone: env.get("zone").map(|_| string(env, "zone")).transpose()?,
+                }
+            }
+        };
         Ok(Self {
+            statement,
             scan,
             filter,
             project,

@@ -144,12 +144,14 @@ impl FragmentHost for Host {
 
 pub fn spec(kind: OutKind, partitions: u32) -> FragmentSpec {
     FragmentSpec {
+        statement: teseladb_sqlexec::fragment::StatementSpec::default(),
         scan: ScanSpec {
             collection: "orders".into(),
             schema_version: SCHEMA_VERSION,
             start: key(0),
             end: Vec::new(),
             columns: vec!["n".into()],
+            types: vec!["Int64".into()],
             limit: None,
         },
         filter: None,

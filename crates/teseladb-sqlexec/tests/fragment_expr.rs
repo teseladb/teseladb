@@ -57,12 +57,14 @@ fn expressions(plan: &PhysicalPlan, out: &mut Vec<(Rc<dyn PhysicalExpr>, SchemaR
 /// `spec` after a trip through the bytes of a fragment, as the node that runs it reads it.
 fn through_bytes(spec: ExprSpec) -> ExprSpec {
     let fragment = FragmentSpec {
+        statement: Default::default(),
         scan: ScanSpec {
             collection: "db.events".into(),
             schema_version: 1,
             start: Vec::new(),
             end: Vec::new(),
             columns: Vec::new(),
+            types: Vec::new(),
             limit: None,
         },
         filter: Some(spec),
