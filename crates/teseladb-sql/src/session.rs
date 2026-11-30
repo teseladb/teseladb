@@ -11,7 +11,9 @@ use std::rc::Rc;
 use teseladb_bson::Value;
 use teseladb_columns::array::{RecordBatch, StringArray};
 use teseladb_columns::datatypes::{DataType, Field, Schema};
-use teseladb_sqlparse::ast::{DiscardObject, Reset, Set, Statement, TransactionMode};
+use teseladb_sqlparse::ast::{
+    DiscardObject, Ident, Reset, SelectItem, Set, SetExpr, Statement, TransactionMode,
+};
 use teseladb_sqlplan::common::{Result as PlanResult, SqlError};
 use teseladb_sqlplan::expr::{LogicalPlan, ShowKind, Statement as PlanStatement};
 use teseladb_sqlplan::sql::planner::SqlToRel;
@@ -325,9 +327,33 @@ pub fn parameter_types(
 fn plan_of(statement: &Analysed, catalog: &StatementCatalog) -> PlanResult<LogicalPlan> {
     let statement =
         statement.statement_over(&|table| catalog.shadows_catalogue(table)).into_owned();
-    let plan = SqlToRel::new(catalog).sql_statement_to_plan(statement)?;
+    let plan = SqlToRel::new(catalog).sql_statement_to_plan(unique_aliases(statement))?;
     // A cast to text of a document or a list, which the cast kernel cannot do, is written as JSON text.
     crate::introspection::values::documents_as_text(plan)
+}
+
+/// `statement` with the names its outermost `SELECT` repeats in its aliases made unique as a result's columns are
+/// (`contracts/sql-command.md`): the second `n` is `n_2`, the third `n_3`. The result is the statement's own, so two
+/// columns may share a name there as the contract says; the original refuses `SELECT 1 AS n, 2 AS n`, because its
+/// projection and the schemas above it require unique names, and a subquery or a view still does. A name compares as
+/// the planner normalizes it: lower case unless it is quoted.
+fn unique_aliases(mut statement: Statement) -> Statement {
+    let Statement::Query(query) = &mut statement else { return statement };
+    let SetExpr::Select(select) = query.body.as_mut() else { return statement };
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    for item in &mut select.projection {
+        let SelectItem::ExprWithAlias { alias, .. } = item else { continue };
+        let name = match alias.quote_style {
+            Some(_) => alias.value.clone(),
+            None => alias.value.to_lowercase(),
+        };
+        let n = seen.entry(name.clone()).or_insert(0);
+        *n += 1;
+        if *n > 1 {
+            *alias = Ident::with_quote('"', format!("{name}_{n}"));
+        }
+    }
+    statement
 }
 
 /// What a session hangs from.
