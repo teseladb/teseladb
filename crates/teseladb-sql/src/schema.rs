@@ -10,7 +10,7 @@ use teseladb_bson::{Document, Value};
 use teseladb_columns::datatypes::{DataType, Field, Fields, Schema};
 
 use crate::infer::merged_type;
-use crate::types::{has_no_column, json_schema_type};
+use crate::types::{DECIMAL_PRECISION, has_no_column, json_schema_type};
 
 /// The column of the identifier of a document.
 pub const ID_COLUMN: &str = "_id";
@@ -142,6 +142,9 @@ fn bson_types(property: &Document) -> Result<Vec<String>, SchemaError> {
     }
 }
 
+/// The scale of a decimal property: from 0 to its precision, as the format of the archive's files writes a
+/// decimal (a negative scale or one over the precision cannot be written, and the archive job would fail on
+/// every file of the collection).
 fn scale(property: &Document) -> Result<Option<i8>, SchemaError> {
     let scale = match property.get("scale") {
         None => return Ok(None),
@@ -151,9 +154,15 @@ fn scale(property: &Document) -> Result<Option<i8>, SchemaError> {
             return Err(SchemaError::BadValue(format!("scale is not an integer: {other:?}")));
         }
     };
-    i8::try_from(scale)
+    Some(scale)
+        .filter(|s| (0..=i64::from(DECIMAL_PRECISION)).contains(s))
+        .and_then(|s| i8::try_from(s).ok())
         .map(Some)
-        .map_err(|_| SchemaError::BadValue(format!("scale {scale} is out of range")))
+        .ok_or_else(|| {
+            SchemaError::BadValue(format!(
+                "scale {scale} is out of range: a decimal's scale goes from 0 to {DECIMAL_PRECISION}"
+            ))
+        })
 }
 
 fn object_type(object: &Document) -> Result<DataType, SchemaError> {

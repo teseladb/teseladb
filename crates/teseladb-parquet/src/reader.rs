@@ -3,7 +3,8 @@
 //! The caller asks for the metadata and then for the columns of a row group; each step either is ready or
 //! names the ranges of the file it needs, which the caller reads (from the object store, with the archive's
 //! decryption) and pushes. Only the footer, the page index and the column chunks asked for are read; every
-//! page's CRC is checked and a page that declares more than 8 MiB is refused before it is read.
+//! page's CRC is checked and a page that declares more than
+//! [`MAX_PAGE_BYTES`](crate::format::file::MAX_PAGE_BYTES) is refused before it is read.
 
 use std::collections::BTreeMap;
 use std::ops::Range;

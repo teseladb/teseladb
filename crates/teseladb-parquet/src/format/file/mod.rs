@@ -109,11 +109,20 @@ pub mod writer;
 /// The length of the parquet footer in bytes
 pub const FOOTER_SIZE: usize = 8;
 
-/// The most bytes a page may declare, compressed or not (025 FR-062): a file that declares more is refused
-/// before anything is reserved for the page.
-pub const MAX_PAGE_BYTES: usize = 8 << 20;
-
 /// The most bytes one value may declare (025 FR-062): a byte array or a binary field of the metadata that
 /// declares more is refused before anything is reserved for it.
 pub const MAX_VALUE_BYTES: usize = 16 << 20;
+
+/// The bytes of a page of small values (025 FR-062, contracts/archive.md): 8 MiB.
+pub const SMALL_VALUES_PAGE_BYTES: usize = 8 << 20;
+
+/// The most bytes a page may declare, compressed or not (025 FR-062): a file that declares more is refused
+/// before anything is reserved for the page, and the writer refuses to write such a page.
+///
+/// A page of small values stays under [`SMALL_VALUES_PAGE_BYTES`]. A value cannot be cut across pages, so a page
+/// also holds whole the values that pass the writer's page budget: a document of the archive may take up to
+/// [`MAX_VALUE_BYTES`], and the writer cuts the values of a column with nulls by levels, which may put two such
+/// values in one page (`SubBatchStrategy::Levels`). Each value takes its 4-byte length besides. Below this bound
+/// every document the node stores can be archived and read back.
+pub const MAX_PAGE_BYTES: usize = SMALL_VALUES_PAGE_BYTES + 2 * (MAX_VALUE_BYTES + 4);
 const PARQUET_MAGIC: [u8; 4] = *b"PAR1";
