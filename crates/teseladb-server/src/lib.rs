@@ -94,6 +94,8 @@ pub mod shard_tls;
 pub mod spill;
 pub mod sql;
 pub mod sql_exchange;
+pub mod sql_filters;
+pub mod sql_fragments;
 pub mod sts_client;
 pub mod tenant_limits;
 pub mod tls_port;
