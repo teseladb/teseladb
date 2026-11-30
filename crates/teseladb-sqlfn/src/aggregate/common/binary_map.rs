@@ -686,8 +686,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
     use teseladb_columns::array::{BinaryArray, LargeBinaryArray, StringArray};
+    use teseladb_sqlplan::common::HashMap;
 
     /// A lower bound on the bytes a hashbrown table holding `entries` entries
     /// of type `T` must allocate: one entry slot and one control byte each.
@@ -1204,7 +1204,7 @@ mod tests {
             Self {
                 map: ArrowBytesMap::new(OutputType::Utf8),
                 strings: vec![],
-                indexes: HashMap::new(),
+                indexes: <HashMap<_, _>>::default(),
             }
         }
 
