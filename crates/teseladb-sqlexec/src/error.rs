@@ -19,6 +19,9 @@ pub const INTERNAL_ERROR: i32 = 1;
 pub const MAX_TIME_MS_EXPIRED: i32 = 50;
 /// `Interrupted`: the statement was killed (`killOp`, a closed cursor or connection) between two steps.
 pub const INTERRUPTED: i32 = 11601;
+/// `DataCorruptionDetected`: a file of the archive whose page does not match its CRC, or that declares more than
+/// the reader admits (contracts/archive.md).
+pub const DATA_CORRUPTION_DETECTED: i32 = 347;
 /// The largest value an expression may give, as the largest document.
 pub const MAX_VALUE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -85,6 +88,11 @@ pub fn max_time_expired(message: impl fmt::Display) -> SqlError {
 /// `Interrupted`: the statement was killed.
 pub fn interrupted(message: impl fmt::Display) -> SqlError {
     coded(INTERRUPTED, "Interrupted", message.to_string(), false)
+}
+
+/// `DataCorruptionDetected`, as for a file of the archive that does not read.
+pub fn data_corruption(message: impl fmt::Display) -> SqlError {
+    coded(DATA_CORRUPTION_DETECTED, "DataCorruptionDetected", message.to_string(), false)
 }
 
 /// A broken invariant of the exchange, which ends the statement.

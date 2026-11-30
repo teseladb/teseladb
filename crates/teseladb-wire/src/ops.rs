@@ -1207,12 +1207,24 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         self.call(|b| b.scan_columns(span, examine, concern, filter, want))
     }
 
+    fn archive_released(&mut self, collection: u32) -> bool {
+        self.inner.archive_released(collection)
+    }
+
     fn archive_bytes(&mut self, tenant: u32) -> u64 {
         self.inner.archive_bytes(tenant)
     }
 
     fn archive_ready(&mut self) -> bool {
         self.inner.archive_ready()
+    }
+
+    fn non_voting_hosts(&mut self) -> Result<Vec<String>, CommandError> {
+        self.call(|b| b.non_voting_hosts())
+    }
+
+    fn set_host_voting(&mut self, host: &str, voting: bool) -> Result<(), CommandError> {
+        self.call(|b| b.set_host_voting(host, voting))
     }
 
     fn new_partitions(&mut self) -> u8 {

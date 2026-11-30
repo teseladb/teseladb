@@ -431,7 +431,6 @@ impl ContentDefinedChunker {
 
     /// Compute CDC chunk boundaries by dispatching on the Arrow array's data type
     /// to feed value bytes into the rolling hash.
-    #[cfg(feature = "arrow")]
     pub(crate) fn get_arrow_chunks(
         &mut self,
         def_levels: LevelDataRef<'_>,
@@ -565,7 +564,6 @@ impl ContentDefinedChunker {
 mod tests {
     use super::*;
     use crate::format::basic::Type as PhysicalType;
-    #[cfg(feature = "arrow")]
     use crate::format::column::writer::LevelDataRef;
     use crate::format::schema::types::{ColumnPath, Type};
     use std::rc::Rc;
@@ -698,18 +696,18 @@ mod tests {
 
 /// Integration tests that exercise CDC through the Arrow writer/reader roundtrip.
 /// Ported from the C++ test suite in `chunker_internal_test.cc`.
-#[cfg(all(test, feature = "arrow"))]
+#[cfg(test)]
 mod arrow_tests {
     use std::borrow::Borrow;
     use std::cmp::Ordering;
     use std::rc::Rc;
 
+    use crate::format::util::test_common::random_array::create_random_batch;
     use teseladb_columns::array::cast::AsArray;
     use teseladb_columns::array::{Array, ArrayRef, BooleanArray, Int32Array, RecordBatch};
     use teseladb_columns::buffer::Buffer;
     use teseladb_columns::data::ArrayData;
     use teseladb_columns::schema::{DataType, Field, Fields, Schema};
-    use teseladb_columns::util::data_gen::create_random_batch;
 
     use crate::format::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use crate::format::arrow::arrow_writer::ArrowWriter;
@@ -1093,7 +1091,7 @@ mod arrow_tests {
         let batches: Vec<_> = batches.into_iter().collect();
         let schema = batches[0].borrow().schema();
         let batches = batches.iter().map(|b| b.borrow());
-        teseladb_columns::compute::concat::concat_batches(&schema, batches).unwrap()
+        teseladb_columns::compute::concat_batches(&schema, batches).unwrap()
     }
 
     /// LCS-based diff between two sequences of page lengths (ported from C++).
@@ -2244,17 +2242,15 @@ mod arrow_tests {
         let null_bitmap = Buffer::from([0b00010101]); // rows 0, 2, 4 valid
 
         let list_type = DataType::List(Rc::new(Field::new_list_field(DataType::Int32, false)));
-        let list_data = unsafe {
-            ArrayData::new_unchecked(
-                list_type.clone(),
-                5,
-                None,
-                Some(null_bitmap),
-                0,
-                vec![offsets],
-                vec![values.to_data()],
-            )
-        };
+        let list_data = ArrayData::try_new(
+            list_type.clone(),
+            5,
+            Some(null_bitmap),
+            0,
+            vec![offsets],
+            vec![values.to_data()],
+        )
+        .unwrap();
         let list_array = teseladb_columns::array::make_array(list_data);
 
         let schema = Rc::new(Schema::new(vec![Field::new("col", list_type, true)]));

@@ -196,12 +196,13 @@ pub fn run_with_checkers(
     mut wl: Box<dyn workloads::Workload>,
     checkers: &[Checker],
 ) -> SeedResult {
-    let mut w =
-        World::with_clocks(seed, cfg.nodes, cfg.cores, cfg.trace, wl.cluster(), wl.clocks());
+    let (nodes, non_voting) = wl.layout(cfg.nodes);
+    let mode = (wl.cluster(), wl.clocks());
+    let mut w = World::with_layout(seed, (nodes, cfg.cores), cfg.trace, mode, non_voting);
     (w.net.params.reorder, w.net.params.duplicate) = cfg.faults.net_disorder();
     let window = cfg.sim_time.saturating_since(HEAL_PERIOD);
     let rate = f64::from(cfg.fault_rate_pct) / 100.0;
-    let plan = faults::schedule(cfg.faults, cfg.nodes, cfg.cores, window, rate, &mut w.rng);
+    let plan = faults::schedule(cfg.faults, nodes, cfg.cores, window, rate, &mut w.rng);
     let faulty = !plan.is_empty();
     for (at, a) in plan {
         w.schedule(at, Event::Fault(a));
@@ -212,7 +213,7 @@ pub fn run_with_checkers(
     }
     wl.start(&mut w);
     let mut events = 0u64;
-    let mut restarting = vec![false; cfg.nodes as usize];
+    let mut restarting = vec![false; nodes as usize];
     let (mut instant, mut same) = (Nanos::ZERO, 0u64);
     let same_instant_limit = SAME_INSTANT_LIMIT.min(cfg.steps / 2);
     let verdict = loop {

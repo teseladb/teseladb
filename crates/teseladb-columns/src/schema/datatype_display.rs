@@ -208,7 +208,7 @@ impl fmt::Display for FormatMetadata<'_> {
 #[cfg(test)]
 mod tests {
 
-    use std::collections::HashMap;
+    use crate::hash_table::HashMap;
     use std::rc::Rc;
 
     use crate::schema::Field;
@@ -274,7 +274,7 @@ mod tests {
     #[test]
     fn test_display_list_with_metadata() {
         let mut field = Field::new_list_field(DataType::Int32, true);
-        let metadata = HashMap::from([("foo1".to_string(), "value1".to_string())]);
+        let metadata = <HashMap<_, _>>::from_iter([("foo1".to_string(), "value1".to_string())]);
         field.set_metadata(metadata);
         let list_data_type = DataType::List(Rc::new(field));
         let list_data_type_string = list_data_type.to_string();
@@ -286,7 +286,7 @@ mod tests {
     #[test]
     fn test_display_list_view_with_metadata() {
         let mut field = Field::new_list_field(DataType::Int32, true);
-        let metadata = HashMap::from([("foo2".to_string(), "value2".to_string())]);
+        let metadata = <HashMap<_, _>>::from_iter([("foo2".to_string(), "value2".to_string())]);
         field.set_metadata(metadata);
         let list_view_data_type = DataType::ListView(Rc::new(field));
         let list_view_data_type_string = list_view_data_type.to_string();
@@ -311,7 +311,7 @@ mod tests {
 
         // Test with metadata
         let mut field = Field::new_list_field(DataType::Int32, true);
-        let metadata = HashMap::from([("key1".to_string(), "value1".to_string())]);
+        let metadata = <HashMap<_, _>>::from_iter([("key1".to_string(), "value1".to_string())]);
         field.set_metadata(metadata);
         let large_list_metadata = DataType::LargeList(Rc::new(field));
         let large_list_metadata_string = large_list_metadata.to_string();
@@ -336,7 +336,7 @@ mod tests {
 
         // Test with metadata
         let mut field = Field::new_list_field(DataType::Int32, true);
-        let metadata = HashMap::from([("key1".to_string(), "value1".to_string())]);
+        let metadata = <HashMap<_, _>>::from_iter([("key1".to_string(), "value1".to_string())]);
         field.set_metadata(metadata);
         let large_list_view_metadata = DataType::LargeListView(Rc::new(field));
         let large_list_view_metadata_string = large_list_view_metadata.to_string();
@@ -361,7 +361,7 @@ mod tests {
 
         // Test with metadata
         let mut field = Field::new_list_field(DataType::Int32, true);
-        let metadata = HashMap::from([("key2".to_string(), "value2".to_string())]);
+        let metadata = <HashMap<_, _>>::from_iter([("key2".to_string(), "value2".to_string())]);
         field.set_metadata(metadata);
         let fixed_size_metadata = DataType::FixedSizeList(Rc::new(field), 4);
         let fixed_size_metadata_string = fixed_size_metadata.to_string();
@@ -380,7 +380,7 @@ mod tests {
 
         // Test with metadata
         let mut field_with_metadata = Field::new("b", DataType::Utf8, true);
-        let metadata = HashMap::from([
+        let metadata = <HashMap<_, _>>::from_iter([
             ("key".to_string(), "value".to_string()),
             ("key2".to_string(), "value2".to_string()),
         ]);
@@ -407,7 +407,7 @@ mod tests {
 
         // Test with metadata
         let mut field_with_metadata = Field::new("b", DataType::Utf8, true);
-        let metadata = HashMap::from([("key".to_string(), "value".to_string())]);
+        let metadata = <HashMap<_, _>>::from_iter([("key".to_string(), "value".to_string())]);
         field_with_metadata.set_metadata(metadata);
         let union_fields_with_metadata = vec![
             (0, Rc::new(Field::new("a", DataType::Int32, false))),
@@ -453,7 +453,7 @@ mod tests {
             ),
             false,
         );
-        let metadata = HashMap::from([("key".to_string(), "value".to_string())]);
+        let metadata = <HashMap<_, _>>::from_iter([("key".to_string(), "value".to_string())]);
         entry_field_with_metadata.set_metadata(metadata);
         let map_data_type_with_metadata = DataType::Map(Rc::new(entry_field_with_metadata), true);
         let map_data_type_with_metadata_string = map_data_type_with_metadata.to_string();
@@ -484,7 +484,8 @@ mod tests {
             Rc::new(Field::new(Field::REE_RUN_ENDS_FIELD_DEFAULT_NAME, DataType::Int32, false));
         let mut values_with_meta =
             Field::new(Field::REE_VALUES_FIELD_DEFAULT_NAME, DataType::Utf8, true);
-        values_with_meta.set_metadata(HashMap::from([("k".to_string(), "v".to_string())]));
+        values_with_meta
+            .set_metadata(<HashMap<_, _>>::from_iter([("k".to_string(), "v".to_string())]));
         let ree_meta = DataType::RunEndEncoded(run_ends_field, Rc::new(values_with_meta));
         assert_eq!(
             ree_meta.to_string(),
@@ -511,11 +512,14 @@ mod tests {
         // Verbose form: metadata on both fields
         let mut run_ends_with_meta =
             Field::new(Field::REE_RUN_ENDS_FIELD_DEFAULT_NAME, DataType::Int32, false);
-        run_ends_with_meta
-            .set_metadata(HashMap::from([("source".to_string(), "encoder".to_string())]));
+        run_ends_with_meta.set_metadata(<HashMap<_, _>>::from_iter([(
+            "source".to_string(),
+            "encoder".to_string(),
+        )]));
         let mut values_with_meta2 =
             Field::new(Field::REE_VALUES_FIELD_DEFAULT_NAME, DataType::Utf8, true);
-        values_with_meta2.set_metadata(HashMap::from([("locale".to_string(), "en".to_string())]));
+        values_with_meta2
+            .set_metadata(<HashMap<_, _>>::from_iter([("locale".to_string(), "en".to_string())]));
         let ree5 = DataType::RunEndEncoded(Rc::new(run_ends_with_meta), Rc::new(values_with_meta2));
         assert_eq!(
             ree5.to_string(),

@@ -126,6 +126,9 @@ pub struct SqlJob {
     pub seed: u64,
     /// The node's SQL parameters when the statement came.
     pub params: SqlParams,
+    /// The user that runs it when authorization is on, whom the nodes that read its ranges authorize with their own
+    /// state (013 FR-012); `None` without authorization.
+    pub user: Option<teseladb_auth::users::UserName>,
     /// The statement's read concern.
     pub concern: ReadConcern,
     /// What reads its tables.
@@ -153,6 +156,7 @@ impl std::fmt::Debug for SqlJob {
             .field("database", &self.database)
             .field("tables", &self.tables)
             .field("params", &self.params)
+            .field("user", &self.user)
             .field("concern", &self.concern)
             .finish_non_exhaustive()
     }
@@ -484,6 +488,7 @@ fn prepare<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<SqlJob, CommandE
         now_micros: i64::try_from(ctx.backend.wall_ms()).unwrap_or(i64::MAX).saturating_mul(1_000),
         seed: ctx.backend.random(),
         params,
+        user: privileges.as_ref().and_then(|_| ctx.backend.authenticated_user()),
         concern,
         reader,
         explain: None,
@@ -1235,6 +1240,7 @@ pub fn command_error(error: &SqlError) -> CommandError {
         SqlError::Plan(m) if m.contains("not found") && m.starts_with("table") => {
             NAMESPACE_NOT_FOUND
         }
+        SqlError::Plan(m) if is_type_mismatch(m) => TYPE_MISMATCH,
         _ => BAD_VALUE,
     };
     let unknown_column = matches!(
@@ -1259,4 +1265,16 @@ const UNKNOWN_COLUMN_SQLSTATE: &str = "42703";
 /// Whether `error` is that of a column the schema of a table does not have.
 fn is_unknown_column(error: &CommandError) -> bool {
     error.extra.get("sqlState") == Some(&Value::from(UNKNOWN_COLUMN_SQLSTATE))
+}
+
+/// Whether a planning error says that the types of an expression do not fit together (contract: `TypeMismatch`):
+/// the analyzer's coercion finds no common type for an operator, or no signature of a function for its arguments.
+fn is_type_mismatch(message: &str) -> bool {
+    const TYPE_ERRORS: [&str; 4] = [
+        "Cannot infer common",
+        "Cannot coerce",
+        "Failed to coerce arguments",
+        "No function matches the given name and argument types",
+    ];
+    TYPE_ERRORS.iter().any(|prefix| message.contains(prefix))
 }

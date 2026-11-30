@@ -6,6 +6,7 @@ use teseladb_columns::datatypes::SchemaRef;
 use teseladb_columns::record_batch::RecordBatch;
 use teseladb_sqlplan::common::Result;
 
+use super::sender::is_one_row;
 use super::{BatchFrame, CreditFrame, END_OF_SENDER};
 use crate::error;
 use crate::operator::IoResult;
@@ -28,12 +29,17 @@ enum Chunk {
 #[derive(Debug)]
 pub struct ExchangeReceiver {
     exchange: u32,
+    /// The first sender's number: the senders are `first_sender..first_sender + senders`.
+    first_sender: u32,
     senders: u32,
     credit: u64,
     codec: SpillCodec,
-    /// The credit each sender has left, and the bytes it used that the receiver has not given back yet.
-    granted: Vec<u64>,
-    owed: Vec<u64>,
+    /// The credit each attempt of each sender has left, and the bytes it used that the receiver has not given back
+    /// yet. Every attempt starts with the whole credit.
+    granted: BTreeMap<(u32, u8), u64>,
+    owed: BTreeMap<(u32, u8), u64>,
+    /// Attempts that ended: their credit does not come back.
+    ended_attempts: BTreeSet<(u32, u8)>,
     chunks: BTreeMap<(u32, u32), Chunk>,
     ended: BTreeSet<u32>,
     ready: VecDeque<RecordBatch>,
@@ -46,16 +52,25 @@ impl ExchangeReceiver {
     pub fn try_new(exchange: u32, senders: u32, credit: u64, schema: SchemaRef) -> Result<Self> {
         Ok(Self {
             exchange,
+            first_sender: 0,
             senders,
             credit,
             codec: SpillCodec::try_new(schema)?,
-            granted: vec![credit; senders as usize],
-            owed: vec![0; senders as usize],
+            granted: BTreeMap::new(),
+            owed: BTreeMap::new(),
+            ended_attempts: BTreeSet::new(),
             chunks: BTreeMap::new(),
             ended: BTreeSet::new(),
             ready: VecDeque::new(),
             paused: false,
         })
+    }
+
+    /// The same receiver whose senders are numbered from `first`: the leaf fragments of a statement are numbered
+    /// across its exchanges, and a sender's number is its fragment's.
+    pub fn with_first_sender(mut self, first: u32) -> Self {
+        self.first_sender = first;
+        self
     }
 
     /// The credit the receiver opens the exchange with, for each sender.
@@ -83,23 +98,32 @@ impl ExchangeReceiver {
 
     /// Takes a frame.
     pub fn receive(&mut self, frame: BatchFrame) -> Result<()> {
-        let sender = frame.sender as usize;
-        if frame.exchange != self.exchange || sender >= self.granted.len() {
+        let known = frame.sender.checked_sub(self.first_sender).is_some_and(|i| i < self.senders);
+        if frame.exchange != self.exchange || !known {
             return Err(error::internal(format!(
                 "a frame of exchange {} from sender {} reached exchange {}",
                 frame.exchange, frame.sender, self.exchange
             )));
         }
+        let ledger = (frame.sender, frame.attempt);
+        if self.ended_attempts.contains(&ledger) {
+            // A late frame of an attempt that was replaced: the next attempt sends its rows again.
+            return Ok(());
+        }
         let len = frame.bytes.len() as u64;
-        if len > self.granted[sender] {
+        let granted = self.granted.entry(ledger).or_insert(self.credit);
+        // One row larger than the whole credit comes when the sender holds all of it, and takes all of it.
+        let whole_row = len > self.credit && *granted == self.credit && is_one_row(&frame.bytes);
+        if len > *granted && !whole_row {
             return Err(error::internal(format!(
-                "sender {} sent {len} bytes over the {} bytes of its credit",
-                frame.sender, self.granted[sender]
+                "sender {} (attempt {}) sent {len} bytes over the {} bytes of its credit",
+                frame.sender, frame.attempt, granted
             )));
         }
-        self.granted[sender] -= len;
+        let used = len.min(*granted);
+        *granted -= used;
         // The batch is kept below, in memory, or dropped: either way its credit can go back.
-        self.owed[sender] += len;
+        *self.owed.entry(ledger).or_insert(0) += used;
         if frame.chunk == END_OF_SENDER {
             if frame.last_of_sender {
                 self.ended.insert(frame.sender);
@@ -139,14 +163,15 @@ impl ExchangeReceiver {
             return Vec::new();
         }
         let mut out = Vec::new();
-        for (sender, owed) in self.owed.iter_mut().enumerate() {
-            if *owed > 0 {
+        for (&(sender, attempt), owed) in self.owed.iter_mut() {
+            if *owed > 0 && !self.ended_attempts.contains(&(sender, attempt)) {
                 let bytes = (*owed).min(u64::from(u32::MAX));
                 *owed -= bytes;
-                self.granted[sender] += bytes;
+                *self.granted.entry((sender, attempt)).or_insert(0) += bytes;
                 out.push(CreditFrame {
                     exchange: self.exchange,
-                    sender: sender as u32,
+                    sender,
+                    attempt,
                     bytes: bytes as u32,
                 });
             }
@@ -154,8 +179,36 @@ impl ExchangeReceiver {
         out
     }
 
-    /// Attempt `attempt` of `sender` ended (`SqlEnd`): its chunks not whole are dropped.
+    /// The coordinator ended the attempts of `sender` this receiver saw (`SqlEnd` of a fragment that runs again):
+    /// their chunks not whole are dropped, their credit does not come back, and the next attempt gets the whole
+    /// credit, with the frame that grants it.
+    pub fn next_attempt(&mut self, sender: u32) -> CreditFrame {
+        let seen: Vec<u8> = self
+            .granted
+            .keys()
+            .chain(self.ended_attempts.iter())
+            .filter(|(from, _)| *from == sender)
+            .map(|&(_, attempt)| attempt)
+            .collect();
+        let last = seen.into_iter().max().unwrap_or(1);
+        for attempt in 1..=last {
+            self.end_attempt(sender, attempt);
+        }
+        let next = last.saturating_add(1);
+        self.granted.insert((sender, next), self.credit);
+        CreditFrame {
+            exchange: self.exchange,
+            sender,
+            attempt: next,
+            bytes: self.credit.min(u64::from(u32::MAX)) as u32,
+        }
+    }
+
+    /// Attempt `attempt` of `sender` ended (`SqlEnd`): its chunks not whole are dropped and its credit does not come
+    /// back.
     pub fn end_attempt(&mut self, sender: u32, attempt: u8) {
+        self.ended_attempts.insert((sender, attempt));
+        self.owed.remove(&(sender, attempt));
         for ((from, _), chunk) in self.chunks.iter_mut() {
             if *from == sender
                 && let Chunk::Building(attempts) = chunk

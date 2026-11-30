@@ -1788,6 +1788,10 @@ impl Backend for TxnBackend<'_> {
         self.inner.new_partitions()
     }
 
+    fn archive_released(&mut self, collection: u32) -> bool {
+        self.inner.archive_released(collection)
+    }
+
     fn partitions_at(
         &mut self,
         tenant: u32,
@@ -2234,6 +2238,14 @@ impl Backend for TxnBackend<'_> {
 
     fn set_cluster_parameter(&mut self, name: &str, value: Vec<u8>) -> Result<(), CommandError> {
         self.inner.set_cluster_parameter(name, value)
+    }
+
+    fn non_voting_hosts(&mut self) -> Result<Vec<String>, CommandError> {
+        self.inner.non_voting_hosts()
+    }
+
+    fn set_host_voting(&mut self, host: &str, voting: bool) -> Result<(), CommandError> {
+        self.inner.set_host_voting(host, voting)
     }
 
     fn now_ms(&self) -> u64 {

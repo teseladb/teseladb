@@ -486,6 +486,8 @@ pub struct World {
     /// Groups of the cluster and what runs them: every node holds each one on core
     /// `group % cores` (Group 0 on core 0).
     pub groups: Vec<(GroupDesc, SmKind)>,
+    /// The non-voting nodes (025 FR-080): every core holds them as permanent learners.
+    pub non_voting: Vec<NodeId>,
     /// State machines that later specifications register (research R1b).
     pub registry: Registry,
     /// Configuration of the LSM a core opens for its ranges (005).
@@ -587,6 +589,18 @@ impl World {
         cluster_mode: bool,
         clocks: ClockLimits,
     ) -> World {
+        World::with_layout(seed, (nodes, cores), trace, (cluster_mode, clocks), Vec::new())
+    }
+
+    /// [`World::with_clocks`] where the nodes `non_voting` are non-voting (025 FR-080): learners
+    /// of Group 0 and permanent learners of every group of every core, those added later too.
+    pub fn with_layout(
+        seed: u64,
+        (nodes, cores): (u32, u16),
+        trace: bool,
+        (cluster_mode, clocks): (bool, ClockLimits),
+        non_voting: Vec<NodeId>,
+    ) -> World {
         let mut rng = Rng::new(seed);
         let storage = sim_storage_config();
         let mut list = Vec::new();
@@ -624,6 +638,7 @@ impl World {
             storage,
             cluster_mode,
             groups: Vec::new(),
+            non_voting,
             registry: Registry::default(),
             range_lsm: None,
             healed: false,
@@ -638,9 +653,11 @@ impl World {
             violation: None,
         };
         if cluster_mode {
-            // Group 0 on core 0 of every node, all of them voters (research R1b).
-            let voters = (1..=u64::from(nodes)).map(NodeId).collect();
-            let desc = GroupDesc { group: GROUP0, voters, learners: Vec::new() };
+            // Group 0 on core 0 of every node, all of them voters (research R1b) but the
+            // non-voting ones, its learners.
+            let (learners, voters) =
+                (1..=u64::from(nodes)).map(NodeId).partition(|n| w.non_voting.contains(n));
+            let desc = GroupDesc { group: GROUP0, voters, learners };
             w.groups.push((desc, SmKind::Group0));
         }
         for n in 0..nodes {
@@ -884,6 +901,8 @@ impl World {
                     ..CoreConfig::new(id, i as u16)
                 };
                 let mut core = MultiRaftCore::new(cfg, s, seed ^ i as u64);
+                // The non-voting nodes, before any group opens (025 FR-080).
+                core.set_permanent_learners(&self.non_voting);
                 // Each group of this core: recovered from its log, or created if the node crashed
                 // before its creation was durable.
                 for (desc, kind) in self

@@ -7,11 +7,11 @@
 //!
 //! [`Int64Array`]: teseladb_columns::array::Int64Array
 //! [`Float64Array`]: teseladb_columns::array::Float64Array
-use std::collections::HashSet;
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::mem::size_of_val;
 use std::rc::Rc;
+use teseladb_sqlplan::common::HashSet;
 
 use teseladb_columns::array::Array;
 use teseladb_columns::array::ArrayRef;

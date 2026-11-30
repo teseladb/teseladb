@@ -30,6 +30,21 @@ pub fn next_step(
     commit: u64,
     me: NodeId,
 ) -> Option<Step> {
+    next_step_with(desc, conf, progress, commit, me, &[])
+}
+
+/// [`next_step`] with the permanent learners `permanent` (the non-voting nodes, 025 FR-080): a
+/// replica on one stays a learner, never promoted, and the range settles with it; a voter on one
+/// leaves the configuration (never the leader itself, which hands the range over first,
+/// [`successor_with`]) and comes back as a learner.
+pub fn next_step_with(
+    desc: &RangeDesc,
+    conf: &ConfState,
+    progress: &[(NodeId, u64)],
+    commit: u64,
+    me: NodeId,
+    permanent: &[NodeId],
+) -> Option<Step> {
     let wanted = desc.nodes();
     let member = |n: &NodeId| conf.voters.contains(n) || conf.learners.contains(n);
     let change = |kind, node| Some(Step::Conf(ConfChange { kind, node }));
@@ -37,15 +52,19 @@ pub fn next_step(
         return change(ConfChangeKind::AddLearner, n);
     }
     let caught_up = |n: &NodeId| progress.iter().any(|(p, matched)| p == n && *matched >= commit);
-    if let Some(&n) = conf.learners.iter().find(|n| wanted.contains(n) && caught_up(n)) {
+    let promotable = |n: &&NodeId| wanted.contains(n) && caught_up(n) && !permanent.contains(n);
+    if let Some(&n) = conf.learners.iter().find(promotable) {
         return change(ConfChangeKind::PromoteLearner, n);
     }
     let leaving =
         conf.voters.iter().chain(&conf.learners).find(|n| !wanted.contains(n) && **n != me);
-    if let Some(&n) = leaving {
+    let demoted = || conf.voters.iter().find(|n| permanent.contains(n) && **n != me);
+    if let Some(&n) = leaving.or_else(demoted) {
         return change(ConfChangeKind::Remove, n);
     }
-    let settled = conf.learners.is_empty() && conf.voters.len() == wanted.len();
+    let settled = conf.learners.iter().all(|n| permanent.contains(n))
+        && conf.voters.iter().all(|n| !permanent.contains(n))
+        && conf.voters.len() + conf.learners.len() == wanted.len();
     (desc.settling && settled).then_some(Step::Settle { epoch: desc.replica_epoch })
 }
 
@@ -60,12 +79,29 @@ pub fn successor(
     commit: u64,
     me: NodeId,
 ) -> Option<NodeId> {
+    successor_with(desc, conf, progress, commit, me, &[])
+}
+
+/// [`successor`] with the permanent learners `permanent` (025 FR-080): a leader that is one hands
+/// the range over too, and only to a voter that is not one.
+pub fn successor_with(
+    desc: &RangeDesc,
+    conf: &ConfState,
+    progress: &[(NodeId, u64)],
+    commit: u64,
+    me: NodeId,
+    permanent: &[NodeId],
+) -> Option<NodeId> {
     let wanted = desc.nodes();
-    if wanted.contains(&me) || next_step(desc, conf, progress, commit, me).is_some() {
+    let stays = wanted.contains(&me) && !permanent.contains(&me);
+    if stays || next_step_with(desc, conf, progress, commit, me, permanent).is_some() {
         return None;
     }
     let caught_up = |n: &NodeId| progress.iter().any(|(p, matched)| p == n && *matched >= commit);
-    conf.voters.iter().copied().find(|n| *n != me && wanted.contains(n) && caught_up(n))
+    conf.voters
+        .iter()
+        .copied()
+        .find(|n| *n != me && wanted.contains(n) && caught_up(n) && !permanent.contains(n))
 }
 
 #[cfg(test)]
@@ -159,6 +195,43 @@ mod tests {
         // A leader the descriptor still names hands nothing over.
         let stays = desc(&[(1, V), (2, V)], false);
         assert_eq!(successor(&stays, &both, &caught_up, 9, me), None);
+    }
+
+    #[test]
+    fn a_learner_on_a_non_voting_node_is_never_promoted_and_the_range_settles_with_it() {
+        let d = desc(&[(1, V), (2, V), (4, L)], true);
+        let nv = [NodeId(4)];
+        let me = NodeId(1);
+        let progress = [(NodeId(2), 9), (NodeId(4), 9)];
+        assert_eq!(
+            next_step_with(&d, &conf(&[1, 2], &[]), &progress, 9, me, &nv),
+            cc(ConfChangeKind::AddLearner, 4)
+        );
+        let with = conf(&[1, 2], &[4]);
+        assert_eq!(
+            next_step_with(&d, &with, &progress, 9, me, &nv),
+            Some(Step::Settle { epoch: 4 })
+        );
+        // Without the set the learner would be promoted.
+        assert_eq!(next_step(&d, &with, &progress, 9, me), cc(ConfChangeKind::PromoteLearner, 4));
+    }
+
+    #[test]
+    fn a_voter_on_a_node_that_became_non_voting_leaves_and_comes_back_a_learner() {
+        let d = desc(&[(1, V), (2, V), (3, V)], false);
+        let nv = [NodeId(3)];
+        let me = NodeId(1);
+        let all = conf(&[1, 2, 3], &[]);
+        assert_eq!(next_step_with(&d, &all, &[], 9, me, &nv), cc(ConfChangeKind::Remove, 3));
+        assert_eq!(
+            next_step_with(&d, &conf(&[1, 2], &[]), &[], 9, me, &nv),
+            cc(ConfChangeKind::AddLearner, 3)
+        );
+        assert_eq!(next_step_with(&d, &conf(&[1, 2], &[3]), &[], 9, me, &nv), None);
+        // A leader that became non-voting hands the range to a voting voter with the log.
+        let caught_up = [(NodeId(1), 9), (NodeId(2), 9)];
+        assert_eq!(next_step_with(&d, &all, &caught_up, 9, NodeId(3), &nv), None);
+        assert_eq!(successor_with(&d, &all, &caught_up, 9, NodeId(3), &nv), Some(NodeId(1)));
     }
 
     #[test]

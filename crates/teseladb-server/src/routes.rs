@@ -36,6 +36,8 @@ pub struct SharedRoutes {
     /// Its version grows after every new table: a worker keeps the table it read until it moves.
     table: Published<RouteTable>,
     tags: Published<NodeTags>,
+    /// The nodes Group 0 holds as non-voting and not removed (025 FR-080).
+    non_voting: Published<Vec<NodeId>>,
     /// Which cores of the node hold each range: a range on its way to another core is sent to
     /// the core that holds it (007 FR-011).
     hosting: Hosting,
@@ -50,8 +52,15 @@ pub struct SharedRoutes {
     archive_ready: Arc<std::sync::atomic::AtomicBool>,
     /// Every node speaks the protocol of the SQL frames (025 FR-056).
     sql_frames: Arc<std::sync::atomic::AtomicBool>,
+    /// Every node reads the archive's range commands (025 FR-056).
+    archive_commands: Arc<std::sync::atomic::AtomicBool>,
+    /// The cluster's identifier, once Group 0 has it: it names the cluster's objects in the
+    /// cold tier's store (025 FR-061).
+    cluster_id: Arc<std::sync::OnceLock<[u8; 16]>>,
     /// Every node reads collections spread over partitions (D-186).
     partitions: Arc<std::sync::atomic::AtomicBool>,
+    /// Every node reads a count with the span its asker routed it to (007 FR-039, protocol 8).
+    spanned_counts: Arc<std::sync::atomic::AtomicBool>,
     /// The state of each tenant but the default one: its limits, its access list and whether it
     /// is suspended (FR-030, FR-034, FR-035).
     tenants: Published<TenantStates>,
@@ -70,6 +79,12 @@ pub struct SharedRoutes {
     catalog: Published<Option<Arc<teseladb_meta::catalog::Catalog>>>,
     /// This node's copy of the cluster settings, published the same way (H-017).
     settings: Published<Option<Arc<Settings>>>,
+    /// Some collection's manifest has released entries in the published catalog (025 T157): the
+    /// reads of every other collection ask only this flag.
+    released: Arc<std::sync::atomic::AtomicBool>,
+    /// The store the reads of released windows take files from, and the files they took
+    /// (`--archive-url`, 025 FR-063).
+    archive_files: Arc<std::sync::OnceLock<Arc<crate::archive_reads::ArchiveFiles>>>,
 }
 
 /// The cluster settings by key, as Group 0 has them.
@@ -163,6 +178,16 @@ impl SharedRoutes {
         read(&self.tags)
     }
 
+    /// Replaces the non-voting nodes with `nodes` (025 FR-080).
+    pub fn publish_non_voting(&self, nodes: Vec<NodeId>) {
+        replace(&self.non_voting, Arc::new(nodes));
+    }
+
+    /// The nodes Group 0 holds as non-voting and not removed, in order.
+    pub fn non_voting(&self) -> Arc<Vec<NodeId>> {
+        read(&self.non_voting)
+    }
+
     /// Replaces the write gates with `gate`.
     pub fn publish_gate(&self, gate: WriteGate) {
         replace(&self.gate, Arc::new(gate));
@@ -170,7 +195,25 @@ impl SharedRoutes {
 
     /// Replaces the published catalog with `catalog`.
     pub fn publish_catalog(&self, catalog: Arc<teseladb_meta::catalog::Catalog>) {
+        let released =
+            catalog.archive.values().any(teseladb_meta::archive::ArchiveState::has_released);
+        self.released.store(released, std::sync::atomic::Ordering::Release);
         replace(&self.catalog, Arc::new(Some(catalog)));
+    }
+
+    /// Whether some collection of the published catalog has released entries (025 T157).
+    pub fn any_released(&self) -> bool {
+        self.released.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Sets the store the reads of released windows take files from; the first one stays.
+    pub fn set_archive_files(&self, files: Arc<crate::archive_reads::ArchiveFiles>) {
+        let _ = self.archive_files.set(files);
+    }
+
+    /// The store of the reads of released windows, when the node has `--archive-url`.
+    pub fn archive_files(&self) -> Option<Arc<crate::archive_reads::ArchiveFiles>> {
+        self.archive_files.get().cloned()
     }
 
     /// The catalog core 0 published last; `None` before the cluster exists.
@@ -263,9 +306,39 @@ impl SharedRoutes {
         self.partitions.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Records whether every node reads a count with the span its asker routed it to.
+    pub fn publish_spanned_counts(&self, on: bool) {
+        self.spanned_counts.store(on, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether a count carries the span its asker routed it to: once every node reads it.
+    pub fn spanned_counts(&self) -> bool {
+        self.spanned_counts.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Records whether every node has `--archive-url` (025 FR-060).
     pub fn publish_archive_ready(&self, on: bool) {
         self.archive_ready.store(on, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Records the cluster's identifier; it never changes once set.
+    pub fn publish_cluster_id(&self, id: [u8; 16]) {
+        let _ = self.cluster_id.set(id);
+    }
+
+    /// The cluster's identifier in hexadecimal, once Group 0 has it.
+    pub fn cluster_hex(&self) -> Option<String> {
+        self.cluster_id.get().map(|id| id.iter().map(|b| format!("{b:02x}")).collect())
+    }
+
+    /// Records whether every node reads `Freeze`, `Release` and `ClearedIndexes` (025 FR-056).
+    pub fn publish_archive_commands(&self, on: bool) {
+        self.archive_commands.store(on, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether every node reads the archive's range commands, so that a leader may propose them.
+    pub fn archive_commands(&self) -> bool {
+        self.archive_commands.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Whether every node has `--archive-url`, so that an archive rule may be set.
@@ -311,6 +384,13 @@ impl SharedRoutes {
     pub fn entries(&self) -> Vec<RouteEntry> {
         self.table().entries().cloned().map(|e| self.local(e)).collect()
     }
+}
+
+/// The span a count routed by `entry` carries when `spanned` ([`SharedRoutes::spanned_counts`]):
+/// the range's keys as the routes have them; before, none (the range cannot tell routes older
+/// than a split, as in the version before).
+pub fn count_span(spanned: bool, entry: &RouteEntry) -> Option<(Vec<u8>, Vec<u8>)> {
+    spanned.then(|| (entry.start.clone(), entry.end.clone()))
 }
 
 #[cfg(test)]

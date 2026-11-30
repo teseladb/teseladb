@@ -152,6 +152,35 @@ fn a_semi_or_anti_join_without_equality_is_spread_by_its_left_side_and_broadcast
 }
 
 #[test]
+fn a_full_join_without_equality_is_spread_as_a_left_join_and_the_right_rows_without_a_match() {
+    let sql = "SELECT count(*) FROM users AS u FULL JOIN segments AS g ON u.score >= g.lo AND u.score < g.hi";
+    let spread_plan = staged(&catalogue(6, 1_000_000), sql, &cluster());
+    let explained = explain(&spread_plan);
+    assert!(
+        spread_plan.stages.iter().all(|stage| !names(stage).contains(&"HashJoin")),
+        "no keyless hash join on one partition: {explained}"
+    );
+    for collection in ["users", "segments"] {
+        let spread = spread_plan.stages.iter().any(|stage| {
+            matches!(&stage.kind, StageKind::Leaf { collection: c, .. } if c == collection)
+                && names(stage).contains(&"NestedLoopJoin")
+        });
+        assert!(spread, "a nested loop spread over {collection}: {explained}");
+    }
+    let broadcasts =
+        spread_plan.exchanges.iter().filter(|e| e.kind == ExchangeKind::Broadcast).count();
+    assert_eq!(broadcasts, 2, "each side broadcast to the other: {explained}");
+    // A side read twice must give the same rows twice: one with a volatile expression is read once.
+    let volatile = "SELECT count(*) FROM (SELECT _id, random() AS r FROM users) AS u FULL JOIN segments AS g ON u.r < g.lo";
+    let once = staged(&catalogue(6, 1_000_000), volatile, &cluster());
+    assert!(
+        once.stages.iter().any(|stage| names(stage).contains(&"HashJoin")),
+        "{}",
+        explain(&once)
+    );
+}
+
+#[test]
 fn a_join_without_equality_broadcasts_its_right_side() {
     let staged = staged(
         &catalogue(6, 1_000_000),

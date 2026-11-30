@@ -1,0 +1,6 @@
+# The shared test files of the Parquet format (apache/parquet-testing at the commit the brought format code pins,
+# 3acde70509f990c4ddfe34bf3ab05890657e766c), which the tests of teseladb-parquet read through PARQUET_TEST_DATA
+# (025 T134-T140). Apache License 2.0 (LICENSE.txt in the archive). scripts/ci.sh unpacks the archive next to it.
+# source https://github.com/apache/parquet-testing/archive
+# dest .tools/parquet-testing
+2d3c740c1a665ac47e70775d21742d16790d61170e5c54df45fe9ee16df12a6d  3acde70509f990c4ddfe34bf3ab05890657e766c.tar.gz

@@ -4467,7 +4467,7 @@ mod tests {
             "len {len} is larger than the number of possible values {possible_number_of_values}"
         );
 
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = crate::hash_table::HashSet::new();
         (0..len)
             .map(|_| {
                 let mut value;

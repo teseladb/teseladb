@@ -941,6 +941,12 @@ pub trait Backend {
     fn archive_state(&mut self, _collection: u32) -> Option<teseladb_meta::archive::ArchiveState> {
         None
     }
+    /// Whether collection `collection`'s manifest has released entries (025 FR-063, T157): its
+    /// reads take the files, so no index plans it (the files' documents have no index entries).
+    /// A backend asks only a flag for a collection without them; by default none has.
+    fn archive_released(&mut self, _collection: u32) -> bool {
+        false
+    }
     /// The SQL schema of collection `collection` and its version (025 FR-019), as the node's copy
     /// of Group 0 has it; a backend without a cluster keeps none.
     fn sql_schema(&mut self, _collection: u32) -> Option<teseladb_meta::catalog::SqlSchemaEntry> {
@@ -1027,6 +1033,19 @@ pub trait Backend {
     /// any replica may have to read an archived file. A backend that does not say has none.
     fn archive_ready(&mut self) -> bool {
         false
+    }
+    /// The hosts (as `config.shards` gives them) of the nodes Group 0 holds as non-voting (025
+    /// FR-080): their replicas never count for a majority. A backend without a cluster has none.
+    fn non_voting_hosts(&mut self) -> Result<Vec<String>, CommandError> {
+        Ok(Vec::new())
+    }
+    /// Records in Group 0 whether the node at `host` votes (`SetNodeVoting`, 025 FR-080) and waits
+    /// until this node's copy applied it. A backend without a cluster has no votes to change.
+    fn set_host_voting(&mut self, _host: &str, _voting: bool) -> Result<(), CommandError> {
+        Err(CommandError::new(
+            crate::error::ILLEGAL_OPERATION,
+            "this node has no cluster whose votes could change",
+        ))
     }
     /// Sets a cluster parameter in Group 0 and waits until this node's copy applied it.
     fn set_cluster_parameter(&mut self, name: &str, value: Vec<u8>) -> Result<(), CommandError>;

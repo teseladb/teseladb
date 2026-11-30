@@ -23,6 +23,7 @@ pub mod reshard;
 pub mod search;
 pub mod special_collections;
 pub mod splits;
+pub mod sql;
 pub mod storage;
 pub mod tenants;
 pub mod txn;
@@ -44,6 +45,11 @@ pub trait Workload {
     /// Limits of the nodes' clocks (research R3).
     fn clocks(&self) -> crate::clock::ClockLimits {
         crate::clock::ClockLimits::default()
+    }
+    /// The nodes of the run when `asked` were asked for, and which of them are non-voting (025
+    /// FR-080): by default `asked`, all voting.
+    fn layout(&self, asked: u32) -> (u32, Vec<teseladb_types::NodeId>) {
+        (asked, Vec::new())
     }
     /// Schedules the clients' first turns.
     fn start(&mut self, w: &mut World);

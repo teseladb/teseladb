@@ -1027,7 +1027,6 @@ mod tests {
         array_element_udf, general_array_any_value, general_array_element,
         general_list_view_array_slice,
     };
-    use std::collections::HashMap;
     use std::rc::Rc;
     use teseladb_columns::array::{
         Array, ArrayRef, GenericListViewArray, Int32Array, Int64Array, ListViewArray, cast::AsArray,
@@ -1036,6 +1035,7 @@ mod tests {
     use teseladb_columns::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
     use teseladb_columns::datatypes::{DataType, Field, Int32Type};
     use teseladb_sqlplan::assert_batches_eq;
+    use teseladb_sqlplan::common::HashMap;
     use teseladb_sqlplan::common::{Column, DFSchema, Result};
     use teseladb_sqlplan::expr::expr::ScalarFunction;
     use teseladb_sqlplan::expr::{Expr, ExprSchemable};
@@ -1066,7 +1066,7 @@ mod tests {
                 Field::new("my_index", index_type.clone(), false),
             ]
             .into(),
-            HashMap::<String, String>::new(),
+            HashMap::<String, String>::default(),
         )
         .unwrap();
 

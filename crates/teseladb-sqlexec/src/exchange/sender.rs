@@ -16,8 +16,52 @@ use crate::spill::SpillCodec;
 #[derive(Debug, Default)]
 struct Outlet {
     credit: u64,
+    /// The most credit the outlet held: the whole grant of its receiver, when nothing is in flight.
+    whole: u64,
     queue: VecDeque<BatchFrame>,
     seq: BTreeMap<u32, u32>,
+}
+
+impl Outlet {
+    /// Whether `frame` may go now: it fits the credit, or it is one row larger than the whole credit and the
+    /// outlet holds all of it (nothing in flight), as the receiver accepts it.
+    fn may_send(&self, frame: &BatchFrame) -> bool {
+        let len = frame.bytes.len() as u64;
+        len <= self.credit
+            || (len > self.whole && self.credit >= self.whole && is_one_row(&frame.bytes))
+    }
+}
+
+/// Whether `bytes` (rows in the row format, each after its length in four bytes) hold exactly one row.
+pub(super) fn is_one_row(bytes: &[u8]) -> bool {
+    row_len(bytes, 0).is_some_and(|len| 4 + len == bytes.len())
+}
+
+/// The length of the row whose length starts at `at`.
+fn row_len(bytes: &[u8], at: usize) -> Option<usize> {
+    let head = bytes.get(at..at + 4)?;
+    Some(u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize)
+}
+
+/// Cuts `bytes` at row bounds into runs of at most `max` bytes; a row larger than `max` is a run of its own.
+fn cut_rows(bytes: Vec<u8>, max: usize) -> Vec<Vec<u8>> {
+    if bytes.len() <= max {
+        return vec![bytes];
+    }
+    let mut runs = Vec::new();
+    let (mut start, mut at) = (0, 0);
+    while let Some(len) = row_len(&bytes, at) {
+        let end = at + 4 + len;
+        if end - start > max && at > start {
+            runs.push(bytes[start..at].to_vec());
+            start = at;
+        }
+        at = end;
+    }
+    if start < bytes.len() {
+        runs.push(bytes[start..].to_vec());
+    }
+    runs
 }
 
 /// Sends the batches of a fragment or a stage to the partitions of the next stage.
@@ -32,6 +76,7 @@ pub struct ExchangeSender {
     keyed: Keyed,
     outlets: Vec<Outlet>,
     next: usize,
+    max_frame_bytes: usize,
 }
 
 impl ExchangeSender {
@@ -68,13 +113,21 @@ impl ExchangeSender {
             keyed: Keyed::new(seed),
             outlets: (0..partitions).map(|_| Outlet::default()).collect(),
             next: 0,
+            max_frame_bytes: usize::MAX,
         })
+    }
+
+    /// Frames carry at most `bytes` of rows: a batch is cut at row bounds until each part fits, and a row larger
+    /// than `bytes` goes alone (the port carries it in pieces).
+    pub fn set_max_frame_bytes(&mut self, bytes: usize) {
+        self.max_frame_bytes = bytes.max(1);
     }
 
     /// The receiver of `partition` grants `bytes`.
     pub fn grant(&mut self, partition: usize, bytes: u64) {
         if let Some(outlet) = self.outlets.get_mut(partition) {
             outlet.credit += bytes;
+            outlet.whole = outlet.whole.max(outlet.credit);
         }
     }
 
@@ -100,6 +153,13 @@ impl ExchangeSender {
         };
         *seq += 1;
         outlet.queue.push_back(frame);
+    }
+
+    /// The frames of the rows `bytes` of `chunk` to `partition`, cut so each fits a frame.
+    fn rows(&mut self, partition: usize, chunk: u32, bytes: Vec<u8>) {
+        for run in cut_rows(bytes, self.max_frame_bytes) {
+            self.frame(partition, chunk, run, false, false);
+        }
     }
 
     /// The partition of each row of `batch`.
@@ -135,14 +195,14 @@ impl ExchangeSender {
                     let part = take_record_batch(batch, &UInt32Array::from(indices))?;
                     let mut bytes = Vec::new();
                     self.codec.encode_into(&part, &mut bytes)?;
-                    self.frame(partition, chunk, bytes, false, false);
+                    self.rows(partition, chunk, bytes);
                 }
             }
             Partitioning::Broadcast | Partitioning::Gather => {
                 let mut bytes = Vec::new();
                 self.codec.encode_into(batch, &mut bytes)?;
                 for partition in 0..self.outlets.len() {
-                    self.frame(partition, chunk, bytes.clone(), false, false);
+                    self.rows(partition, chunk, bytes.clone());
                 }
             }
         }
@@ -169,10 +229,9 @@ impl ExchangeSender {
         for turn in 0..count {
             let partition = (self.next + turn) % count;
             let outlet = &mut self.outlets[partition];
-            let fits =
-                outlet.queue.front().is_some_and(|frame| frame.bytes.len() as u64 <= outlet.credit);
+            let fits = outlet.queue.front().is_some_and(|frame| outlet.may_send(frame));
             if fits && let Some(frame) = outlet.queue.pop_front() {
-                outlet.credit -= frame.bytes.len() as u64;
+                outlet.credit -= (frame.bytes.len() as u64).min(outlet.credit);
                 self.next = (partition + 1) % count;
                 return Some((partition, frame));
             }

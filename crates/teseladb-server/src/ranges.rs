@@ -28,7 +28,7 @@ use teseladb_wire::commands::parameters;
 
 use crate::coresm::CoreSm;
 use crate::hosting::Hosting;
-use crate::replicas::{Step, next_step, successor};
+use crate::replicas::{Step, next_step_with, successor_with};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -456,7 +456,7 @@ impl Replicas {
             if others && core.store().group(d.group).is_none() {
                 continue;
             }
-            if self.parent_uncut(core, &d.start) {
+            if self.parent_uncut(core, &opened, &d.start) {
                 break;
             }
             let sm = RangeSm::try_open(d.group, d.start.clone(), d.end.clone(), lsm.clone());
@@ -508,12 +508,19 @@ impl Replicas {
         self.open.extend(opened);
     }
 
-    /// Whether an open range of this core still holds `start` strictly inside: the range that
-    /// starts there was split off it and its local keys arrive with the cut.
-    fn parent_uncut(&self, core: &MultiRaftCore<CoreSm>, start: &[u8]) -> bool {
-        self.open.iter().filter_map(|g| core.state_machine(*g).and_then(CoreSm::range)).any(|sm| {
+    /// Whether a range of this core, open before or in this pass (`opened`), still holds `start`:
+    /// the range that starts there was split off it and its local keys, and the documents it
+    /// left the new range, arrive with the cut (007 FR-007, FR-039). It holds it strictly inside
+    /// its bounds, or at its end while that end is still Group 0's and not its own: after a
+    /// restart Group 0's descriptor may already end at a cut the range applies again from its
+    /// log. A range opened before that cut took a split range for a new, empty one, with counts
+    /// of no documents that no recount corrected.
+    fn parent_uncut(&self, core: &MultiRaftCore<CoreSm>, opened: &[GroupId], start: &[u8]) -> bool {
+        self.open.iter().chain(opened).any(|g| {
+            let Some(sm) = core.state_machine(*g).and_then(CoreSm::range) else { return false };
             let (s, e) = sm.bounds();
-            s < start && start < e
+            let moved = self.descs.get(g).is_some_and(|d| d.generation > 1);
+            s < start && (start < e || (start == e && moved && !sm.end_applied()))
         })
     }
 
@@ -571,9 +578,12 @@ impl Replicas {
                 continue;
             }
             self.replicas(core, &l, now, &mut out);
-            if l.desc.nodes().contains(&me) {
+            let named = l.desc.nodes().contains(&me);
+            if named {
                 self.split(host, lsm, &l, (measure, now), &mut out);
-            } else {
+            }
+            // A leader on a node that became non-voting hands the range over too (025 FR-080).
+            if !named || core.permanent_learners().contains(&me) {
                 self.hand_over(core, &l, now);
             }
         }
@@ -623,7 +633,9 @@ impl Replicas {
             return;
         }
         let conf = core.conf(g).cloned().unwrap_or_default();
-        let to = successor(&l.desc, &conf, &st.progress, st.hard_state.commit, self.me);
+        let permanent = core.permanent_learners();
+        let commit = st.hard_state.commit;
+        let to = successor_with(&l.desc, &conf, &st.progress, commit, self.me, permanent);
         if let Some(to) = to.filter(|_| self.may_send(g, now)) {
             core.transfer_leader(g, to);
         }
@@ -642,7 +654,8 @@ impl Replicas {
             return;
         }
         let conf = core.conf(g).cloned().unwrap_or_default();
-        match next_step(&l.desc, &conf, &st.progress, st.hard_state.commit, self.me) {
+        let (commit, permanent) = (st.hard_state.commit, core.permanent_learners());
+        match next_step_with(&l.desc, &conf, &st.progress, commit, self.me, permanent) {
             Some(Step::Conf(cc)) => {
                 if let Ok(op) = core.propose_conf_change(g, cc, now) {
                     self.conf_ops.insert(g, op);
@@ -1625,6 +1638,80 @@ mod tests {
         }
         assert!(o.core.state_machine(right).is_none() && o.core.store().group(right).is_none());
         assert!(!o.r.is_open(right));
+    }
+
+    /// After a restart, a range born from a split opens only once its parent has applied the cut
+    /// again (007 FR-007, FR-039). A cut that was not flushed is only in the parent's log, and
+    /// with it the new range's local keys and the documents the parent left it. Group 0's
+    /// descriptor of the parent already ends at the cut, and the new range opened in the same
+    /// pass as its parent: with nothing of its own in the LSM it was taken for a new, empty
+    /// range, whose counts said exactly no documents, for good (`tests/log_on_thread.rs`: a
+    /// `count` of 199 of 400 documents, and 600 of 800).
+    #[test]
+    fn a_range_cut_from_another_opens_after_a_restart_only_once_its_parent_cut_it_again() {
+        let mut o = One::new();
+        o.set(vec![desc(1, &[1], &[4])], &[]);
+        let lsm = o.lsm.clone();
+        o.r.open(&mut o.core, &mut o.host, &lsm);
+        o.run(20);
+        // A snapshot below the cut, as the core takes them: the restart restores it.
+        for _ in 0..200 {
+            o.lead();
+            if o.core.store().group(G).is_some_and(|l| l.snapshot_index > 0) {
+                break;
+            }
+            o.lsm.borrow_mut().flush();
+            o.run(20);
+        }
+        assert!(o.core.store().group(G).is_some_and(|l| l.snapshot_index > 0));
+        let mut pending = desc(1, &[1], &[4]);
+        pending.pending_split = Some(vec![2]);
+        o.set(vec![pending], &[(1, 7)]);
+        let mut cut = None;
+        for _ in 0..50 {
+            cut = o.lead().into_iter().find_map(|c| match c {
+                Group0Command::CompleteSplit { at_index, .. } => Some(at_index),
+                _ => None,
+            });
+            if cut.is_some() {
+                break;
+            }
+            o.run(20);
+        }
+        let cut = cut.expect("the cut is applied");
+        // The cut is in the log on disk, not in the LSM's files: the node stops.
+        o.run(5);
+        let One { mut disk, .. } = o;
+        let (store, _) = CoreStore::recover(&StorageConfig::default(), 0, &mut disk).unwrap();
+        let core = MultiRaftCore::new(CoreConfig::new(ME, 0), store, 2);
+        let lcfg = LsmConfig { dir: "core-00/lsm".into(), ..LsmConfig::default() };
+        let lsm = Rc::new(RefCell::new(Lsm::recover(&lcfg, &mut disk).unwrap().0));
+        let host = RangeHost::new(lsm.clone(), NodeClock::for_node(ME));
+        let mut o =
+            One { core, host, lsm, disk, r: Replicas::new(ME, 0, 4 << 10), now: Nanos::ZERO };
+        // Group 0 completed the split before the node stopped.
+        let mut parent = desc(1, &[1], &[2]);
+        parent.generation = 2;
+        let born = GroupId(7);
+        o.set(vec![parent, desc(born.0, &[2], &[4])], &[]);
+        let lsm = o.lsm.clone();
+        o.r.open(&mut o.core, &mut o.host, &lsm);
+        assert!(o.r.is_open(G));
+        assert!(!o.r.is_open(born), "the new range waits for its parent's cut");
+        for _ in 0..200 {
+            if o.r.is_open(born) {
+                break;
+            }
+            o.run(1);
+            let lsm = o.lsm.clone();
+            o.r.open(&mut o.core, &mut o.host, &lsm);
+        }
+        assert!(o.r.is_open(born));
+        let applied = o.core.state_machine(G).map_or(0, StateMachine::applied_index);
+        assert!(applied >= cut, "opened at the parent's entry {applied}, before its cut {cut}");
+        let new = o.core.state_machine(born).and_then(CoreSm::range).expect("opened");
+        assert!(new.from_split(), "with the local keys its parent's cut wrote");
+        assert_eq!(new.doc_counts(), None, "its documents are counted again, not taken for none");
     }
 
     /// A version of `key` with `size` bytes of value.

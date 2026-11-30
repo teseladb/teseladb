@@ -90,6 +90,11 @@ variants!(
     // A search index that keeps a document's old version when a newer one comes (011 T018): the
     // `search` workload finds a search whose documents are not those of the collection.
     ("indexer_skips_version", "search_results", Default, 1000),
+    // A permanent learner whose log counts for the majority (025 FR-080, T197): in the
+    // `non-voting` family a leader commits with the learner and one voter of three, and the two
+    // others elect a leader that never had the entry: two replicas apply different entries at
+    // one index (`raft_safety`, seed 2 of `non-voting`; measured 30-11-2026 on 025-lane-wire).
+    ("learner_counts", "raft_safety", Default, 1000),
     ("lease_without_check_quorum", "raft_safety", Default, 1000),
     // Search segments that score with the statistics of their own range only (011 T018): once the
     // ranges split, the `search` workload's scores differ from one segment's over every document.
@@ -220,6 +225,10 @@ variants!(
     // A stream resumed inside a transaction takes the token's mark for the whole transaction
     // (014 T020): `changestream` sees the rest of the transaction dropped after a short batch.
     ("split_txn_events", "changestream_delivery", Default, 1000),
+    // The first fragment of a statement reads its range one tick after the statement's mark
+    // (025 T083): `sql` runs the statement over a write the mark must hide, and `sql_equivalence`
+    // finds rows other than those of the equivalent aggregation at the mark.
+    ("sql_fragment_other_mark", "sql_equivalence", Default, 1000),
     // A deposed leader's read: `range-docs` reads again at that mark and sees another version, which
     // the `mvcc` check reports before the history is checked (seed 1), and `splits` reads a value
     // committed above its mark (`intents`, seed 1). Seed 1 of `changestream`, first by name, fails

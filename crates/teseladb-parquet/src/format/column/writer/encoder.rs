@@ -39,7 +39,6 @@ pub trait ColumnValues {
     fn len(&self) -> usize;
 }
 
-#[cfg(feature = "arrow")]
 impl ColumnValues for dyn teseladb_columns::array::Array {
     fn len(&self) -> usize {
         teseladb_columns::array::Array::len(self)

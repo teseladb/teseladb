@@ -62,6 +62,10 @@ name = "concurrent_joins"
 harness = false
 
 [[test]]
+name = "node_voting"
+harness = false
+
+[[test]]
 name = "crud"
 harness = false
 
@@ -182,6 +186,16 @@ harness = false
 name = "sql_admission"
 harness = false
 
+# Its own `main`: statements over collections spread over cores and nodes, a node per process (D4).
+[[test]]
+name = "sql_spread"
+harness = false
+
+# Its own `main`: nodes with a cold tier on a folder, in this process, one after another (D4).
+[[test]]
+name = "sql_archive_job"
+harness = false
+
 [dependencies]
 teseladb-names = { workspace = true }
 teseladb-stages = { path = "../teseladb-stages" }
@@ -218,6 +232,8 @@ teseladb-http = { workspace = true }
 teseladb-txn = { path = "../teseladb-txn" }
 teseladb-tz = { workspace = true }
 teseladb-columns = { path = "../teseladb-columns" }
+teseladb-objstore = { path = "../teseladb-objstore" }
+teseladb-parquet = { path = "../teseladb-parquet" }
 teseladb-sql = { path = "../teseladb-sql" }
 teseladb-sqlexec = { path = "../teseladb-sqlexec" }
 teseladb-sqlplan = { path = "../teseladb-sqlplan" }

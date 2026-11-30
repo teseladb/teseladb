@@ -4,10 +4,10 @@
 
 //! Defines `BitAnd`, `BitOr`, `BitXor` and `BitXor DISTINCT` aggregate accumulators
 
-use std::collections::HashSet;
 use std::fmt::{Display, Formatter};
 use std::hash::Hash;
 use std::mem::{size_of, size_of_val};
+use teseladb_sqlplan::common::HashSet;
 
 use teseladb_columns::array::{Array, ArrayRef, AsArray, downcast_integer};
 use teseladb_columns::datatypes::{

@@ -161,7 +161,7 @@ fn key_of_exprs(schema: &Schema, exprs: &[Rc<dyn PhysicalExpr>]) -> Result<Key> 
 
 /// The two halves of an aggregation: the partial one over the rows and the final one over its states, whose keys
 /// are the first columns of the states.
-fn split_aggregate(spec: &AggregateSpec) -> Result<(AggregateSpec, AggregateSpec)> {
+pub(crate) fn split_aggregate(spec: &AggregateSpec) -> Result<(AggregateSpec, AggregateSpec)> {
     let input = &spec.input_schema;
     let mut fields: Vec<FieldRef> = spec
         .group_by

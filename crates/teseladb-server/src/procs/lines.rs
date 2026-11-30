@@ -146,7 +146,7 @@ pub(super) fn view_text(v: &Group0View) -> String {
         .collect();
     format!(
         "ok bootstrapped={} cluster={} role={} leader={} voters={} learners={} nodes={} \
-         states={} addrs_current={} root_pending={} range={}",
+         states={} addrs_current={} root_pending={} range={} non_voting={}",
         u8::from(v.bootstrapped),
         hex(&v.cluster_id),
         role_text(v.role),
@@ -157,7 +157,8 @@ pub(super) fn view_text(v: &Group0View) -> String {
         if states.is_empty() { NONE.to_owned() } else { states.join(",") },
         u8::from(v.addrs_current),
         u8::from(v.root_pending),
-        v.data_range.as_ref().map_or_else(|| NONE.to_owned(), range_text)
+        v.data_range.as_ref().map_or_else(|| NONE.to_owned(), range_text),
+        ids_text(&v.non_voting)
     )
 }
 
@@ -188,6 +189,7 @@ pub(super) fn parse_view(line: &str) -> Option<Group0View> {
             NONE => None,
             r => Some(parse_range(r)?),
         },
+        non_voting: parse_ids(f.get("non_voting")?)?,
     })
 }
 
@@ -362,6 +364,7 @@ mod tests {
             addrs_current: true,
             data_range: Some(range),
             root_pending: false,
+            non_voting: vec![NodeId(3)],
         };
         assert_eq!(parse_view(&view_text(&v)), Some(v.clone()));
         let empty = Group0View::default();

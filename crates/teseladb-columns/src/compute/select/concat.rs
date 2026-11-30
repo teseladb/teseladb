@@ -535,7 +535,8 @@ pub fn concat(arrays: &[&dyn Array]) -> Result<ArrayRef, ArrowError> {
         // Create error message with up to 10 unique data types in the order they appear
         let error_message = {
             // 10 max unique data types to print and another 1 to know if there are more
-            let mut unique_data_types = HashSet::with_capacity(11);
+            let mut unique_data_types =
+                <HashSet<_>>::with_capacity_and_hasher(11, Default::default());
 
             let mut error_message =
                 format!("It is not possible to concatenate arrays of different data types ({d}");

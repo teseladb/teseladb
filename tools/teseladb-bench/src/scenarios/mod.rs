@@ -182,6 +182,7 @@ pub fn run(args: &Args) -> Result<Report, String> {
         "crud" => crud::run(args),
         "rest" => rest::run(args),
         "sql" => sql::run(args),
+        "sql-first" => sql::run_first(args),
         "sql-kernels" => sql_kernels::run(args),
         "index-write" => index::run_write(args),
         "index-read" => index::run_read(args),

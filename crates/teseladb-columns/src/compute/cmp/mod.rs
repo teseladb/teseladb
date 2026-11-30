@@ -470,7 +470,8 @@ fn compare_union(
 
     let c_opts = child_opts(opts);
 
-    let mut field_comparators = HashMap::with_capacity(left_fields.len());
+    let mut field_comparators =
+        <HashMap<_, _>>::with_capacity_and_hasher(left_fields.len(), Default::default());
 
     for (type_id, _field) in left_fields.iter() {
         let left_child = left.child(type_id);

@@ -488,7 +488,7 @@ mod tests {
 
     #[test]
     fn scalar_subquery_preserves_output_field_metadata() -> Result<()> {
-        let metadata = FieldMetadata::from(HashMap::from([(
+        let metadata = FieldMetadata::from(std::collections::BTreeMap::from([(
             EXTENSION_TYPE_NAME_KEY.to_string(),
             "example.extension".to_string(),
         )]));

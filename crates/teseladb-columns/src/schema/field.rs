@@ -934,7 +934,7 @@ impl std::fmt::Display for Field {
 #[cfg(test)]
 mod test {
     use super::*;
-    use std::collections::HashMap;
+    use crate::hash_table::HashMap;
     use std::collections::hash_map::DefaultHasher;
 
     #[derive(Debug, Clone, Copy)]
@@ -1220,18 +1220,21 @@ mod test {
 
     #[test]
     fn test_field_comparison_metadata() {
-        let f1 = Field::new("x", DataType::Binary, false).with_metadata(HashMap::from([
-            (String::from("k1"), String::from("v1")),
-            (String::from("k2"), String::from("v2")),
-        ]));
-        let f2 = Field::new("x", DataType::Binary, false).with_metadata(HashMap::from([
-            (String::from("k1"), String::from("v1")),
-            (String::from("k3"), String::from("v3")),
-        ]));
-        let f3 = Field::new("x", DataType::Binary, false).with_metadata(HashMap::from([
-            (String::from("k1"), String::from("v1")),
-            (String::from("k3"), String::from("v4")),
-        ]));
+        let f1 =
+            Field::new("x", DataType::Binary, false).with_metadata(<HashMap<_, _>>::from_iter([
+                (String::from("k1"), String::from("v1")),
+                (String::from("k2"), String::from("v2")),
+            ]));
+        let f2 =
+            Field::new("x", DataType::Binary, false).with_metadata(<HashMap<_, _>>::from_iter([
+                (String::from("k1"), String::from("v1")),
+                (String::from("k3"), String::from("v3")),
+            ]));
+        let f3 =
+            Field::new("x", DataType::Binary, false).with_metadata(<HashMap<_, _>>::from_iter([
+                (String::from("k1"), String::from("v1")),
+                (String::from("k3"), String::from("v4")),
+            ]));
 
         assert!(f1.cmp(&f2).is_lt());
         assert!(f2.cmp(&f3).is_lt());
@@ -1271,7 +1274,7 @@ mod test {
     #[test]
     fn test_contains_reflexivity() {
         let mut field = Field::new("field1", DataType::Float32, false);
-        field.set_metadata(HashMap::from([
+        field.set_metadata(<HashMap<_, _>>::from_iter([
             (String::from("k0"), String::from("v0")),
             (String::from("k1"), String::from("v1")),
         ]));
@@ -1284,14 +1287,14 @@ mod test {
 
         let mut field1 =
             Field::new("field1", DataType::Struct(Fields::from(vec![child_field])), false);
-        field1.set_metadata(HashMap::from([(String::from("k1"), String::from("v1"))]));
+        field1.set_metadata(<HashMap<_, _>>::from_iter([(String::from("k1"), String::from("v1"))]));
 
         let mut field2 = Field::new("field1", DataType::Struct(Fields::default()), true);
-        field2.set_metadata(HashMap::from([(String::from("k2"), String::from("v2"))]));
+        field2.set_metadata(<HashMap<_, _>>::from_iter([(String::from("k2"), String::from("v2"))]));
         field2.try_merge(&field1).unwrap();
 
         let mut field3 = Field::new("field1", DataType::Struct(Fields::default()), false);
-        field3.set_metadata(HashMap::from([(String::from("k3"), String::from("v3"))]));
+        field3.set_metadata(<HashMap<_, _>>::from_iter([(String::from("k3"), String::from("v3"))]));
         field3.try_merge(&field2).unwrap();
 
         assert!(field2.contains(&field1));

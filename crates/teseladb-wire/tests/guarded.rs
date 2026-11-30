@@ -194,6 +194,7 @@ fn statement() -> teseladb_wire::commands::sql::SqlJob {
         now_micros: 0,
         seed: 0,
         params: teseladb_wire::commands::server_params::SqlParams::default(),
+        user: None,
         concern: teseladb_range::read::ReadConcern::Local,
         reader: Box::new(Snapshot::default()),
         explain: None,

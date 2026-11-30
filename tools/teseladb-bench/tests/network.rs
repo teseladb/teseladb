@@ -275,6 +275,17 @@ fn changestream_lag_runs_against_a_local_cluster() {
     }
 }
 
+/// `sql-first` (025 FR-087) against a node of its own that never ran a statement: the first
+/// statement's cost over the next ones, with its target of 5 ms.
+#[test]
+fn sql_first_reports_the_first_statement_against_its_target() {
+    let short = ["--duration", "0s", "--warmup", "0s"];
+    let out = metrics(&bench(&[&["--scenario", "sql-first"][..], &short[..]].concat()));
+    for name in ["sql.first_statement_extra", "sql.next_statement.p50", "target"] {
+        assert!(out.contains(name), "{name}: {out}");
+    }
+}
+
 /// `rest` (019 SC-002) against the local cluster of three nodes it starts with HTTP/2 over TLS,
 /// and the scenarios of a range in this process, `follower-read` (007 SC-004) and
 /// `group0-limits` (D-012): each reports its metrics with their targets.

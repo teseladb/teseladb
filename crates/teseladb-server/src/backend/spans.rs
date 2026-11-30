@@ -137,7 +137,8 @@ impl ServerBackend {
         loop {
             let entry = self.h.routes.lookup(&from)?;
             let (tx, rx) = mpsc::channel();
-            let req = RemoteReq::DocCount { tenant, collection };
+            let span = crate::routes::count_span(self.h.routes.spanned_counts(), &entry);
+            let req = RemoteReq::DocCount { tenant, collection, span };
             let msg = NodeMsg::Data(DataReq::Remote(entry.group, req), tx);
             self.cores.get(usize::from(entry.core))?.send(CoreInput::App(msg)).ok()?;
             waiting.push(rx);
