@@ -17,8 +17,10 @@ use teseladb_columns::array::{
 use teseladb_columns::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use teseladb_keys::{Direction, Hlc, encode};
 use teseladb_parquet::bytes::Bytes;
-use teseladb_parquet::format::arrow::ArrowWriter;
 use teseladb_parquet::format::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use teseladb_parquet::format::arrow::{
+    ArrowWriter, BSON_LOGICAL_TYPE, PARQUET_LOGICAL_TYPE_META_KEY,
+};
 use teseladb_parquet::format::basic::{Compression, ZstdLevel};
 use teseladb_parquet::format::file::metadata::KeyValue;
 use teseladb_parquet::format::file::properties::{EnabledStatistics, WriterProperties};
@@ -134,9 +136,23 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The schema of a file of a table with `schema` (`_id` first, `_doc` last): its columns and the key's.
+/// The schema of a file of a table with `schema` (`_id` first, `_doc` last): its columns and the key's. `_doc` is
+/// written with the format's `BSON` logical type, so other readers know what its bytes are; they read it as binary.
 pub fn file_schema(schema: &Schema) -> SchemaRef {
-    let mut fields: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone()).collect();
+    let bson = || {
+        std::collections::BTreeMap::from([(
+            PARQUET_LOGICAL_TYPE_META_KEY.to_owned(),
+            BSON_LOGICAL_TYPE.to_owned(),
+        )])
+    };
+    let mut fields: Vec<Field> = schema
+        .fields()
+        .iter()
+        .map(|f| {
+            let field = f.as_ref().clone();
+            if field.name() == DOC_COLUMN { field.with_metadata(bson()) } else { field }
+        })
+        .collect();
     fields.push(Field::new(KEY_COLUMN, DataType::Binary, false));
     Rc::new(Schema::new(fields))
 }
