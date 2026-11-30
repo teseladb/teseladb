@@ -833,12 +833,14 @@ impl ServerBackend {
     /// As [`ServerBackend::scan_matching_outside`] for an aggregation's part that takes the
     /// columns `want` (010 FR-033): the data blocks the storage gives as their column blocks come
     /// whole, the other documents only when `keep` accepts them, all in key order, with the
-    /// documents examined and where the scan goes on. `None` when the read goes to the core.
+    /// documents examined and where the scan goes on. At the fixed mark `at` when one is given (a
+    /// SQL fragment's, 025 FR-023, FR-052), as [`ServerBackend::scan_matching_outside`] reads at
+    /// it. `None` when the read goes to the core.
     pub(super) fn scan_pieces_outside(
         &mut self,
         (start, end): (&[u8], &[u8]),
         examine: usize,
-        concern: ReadConcern,
+        (concern, at): (ReadConcern, Option<Hlc>),
         (keep, prune): (&mut teseladb_wire::commands::Keep<'_>, Prune<'_>),
         want: Arc<[String]>,
     ) -> Option<teseladb_range::view::Pieces> {
@@ -849,7 +851,7 @@ impl ServerBackend {
             false => range_end.to_vec(),
         };
         let core = usize::from(core);
-        let (view, begun) = self.view_for_scan(core, g)?;
+        let (view, begun) = self.view_at(core, g, at)?;
         if self.outside.caches.len() <= core {
             self.outside.caches.resize_with(core + 1, ViewCache::default);
         }
@@ -870,11 +872,29 @@ impl ServerBackend {
         };
         let keep = |batch: &[&[u8]]| pace.run(batch, keep);
         let span = (start, hi.as_slice());
-        let most = (examine, MAX_SCAN_BLOCKS, &begun);
         let cache = &mut caches[core];
-        let Some(mut read) =
-            view.scan_pieces_begun(cache, span, most, now, concern, supply, (keep, prune), want)
-        else {
+        let read = match at {
+            None => {
+                let most = (examine, MAX_SCAN_BLOCKS, &begun);
+                view.scan_pieces_begun(cache, span, most, now, concern, supply, (keep, prune), want)
+            }
+            // A SQL fragment's part at its statement's mark (025 FR-023, FR-052).
+            Some(at) => {
+                let most = (examine, MAX_SCAN_BLOCKS);
+                view.scan_pieces_at(
+                    cache,
+                    span,
+                    most,
+                    at,
+                    now,
+                    concern,
+                    supply,
+                    (keep, prune),
+                    want,
+                )
+            }
+        };
+        let Some(mut read) = read else {
             DECLINED.fetch_add(1, Ordering::Relaxed);
             return None;
         };

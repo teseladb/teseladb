@@ -543,7 +543,9 @@ fn piece_reader(
     };
     let mut request = ScanRequest {
         fields: schema.fields().iter().map(|field| field.name().clone()).collect(),
-        columns_serve: false,
+        // The column blocks of the piece come whole, under its dynamic filters too: their zone maps rule out the
+        // blocks outside them, and `EarlyFiltered` drops the rows of the others they rule out (025 FR-052).
+        columns_serve: columns_serve(&schema),
         limit: None,
         prefilter,
         pipeline: None,
@@ -575,6 +577,17 @@ fn piece_reader(
     };
     let scan = scan.of_table(&table.0, &table.1);
     Ok(Box::new(EarlyFiltered { scan, filters: early }))
+}
+
+/// Whether column blocks can give every column of `schema`, the columns a fragment reads, as a statement's scan asks
+/// for them (`teseladb_sql::source::scan_request`): no whole document, no array and no subdocument (a fragment reads
+/// top-level fields by name). A block that still lacks one is read again as its documents.
+fn columns_serve(schema: &teseladb_columns::datatypes::Schema) -> bool {
+    use teseladb_columns::datatypes::DataType;
+    schema.fields().iter().all(|field| {
+        field.name() != teseladb_sql::schema::DOC_COLUMN
+            && !matches!(field.data_type(), DataType::Struct(_) | DataType::List(_))
+    })
 }
 
 /// The scan of a piece with the dynamic filters on its columns applied to each batch it reads (025 FR-052).

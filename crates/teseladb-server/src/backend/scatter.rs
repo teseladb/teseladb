@@ -562,7 +562,13 @@ impl ServerBackend {
         let prune = |z: &dyn teseladb_keys::zone::Zones| filter.block_may_match(z);
         let read = match want {
             Some(want) => self
-                .scan_pieces_outside(span, examine, concern, (&mut keep, &prune), want.clone())
+                .scan_pieces_outside(
+                    span,
+                    examine,
+                    (concern, None),
+                    (&mut keep, &prune),
+                    want.clone(),
+                )
                 .map(|r| {
                     let (inputs, _, _) = crate::data::inputs_of(&r.pieces, usize::MAX);
                     (program.run_inputs(&inputs), r.examined, r.next)
