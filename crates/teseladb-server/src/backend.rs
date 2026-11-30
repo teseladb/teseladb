@@ -1158,6 +1158,18 @@ pub fn view_reads_at_mark() -> u64 {
     VIEW_READS_AT_MARK.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The filtered parts of scans at a fixed mark the views declined and the ranges' leaders read
+/// on their cores with the filter and its zone maps (025 FR-052).
+static CORE_READS_AT_MARK_PRUNED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// The filtered parts of scans at a SQL statement's mark that the views of their ranges did not
+/// serve and their leaders read on their cores, passing over the blocks the filter's zone maps
+/// rule out, since the node started.
+pub fn core_reads_at_mark_pruned() -> u64 {
+    CORE_READS_AT_MARK_PRUNED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 impl ServerBackend {
     /// Lets this backend's scans at its read mark (one without a window of uncertainty) be
     /// served by the views of their ranges when those applied the mark (025 FR-023): what a
@@ -1754,6 +1766,15 @@ impl Backend for ServerBackend {
                 VIEW_READS_AT_MARK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return Ok(found);
             }
+            // The view declined: the range's leader reads the part at the mark on its core, with
+            // the filter, and passes over the blocks its zone maps rule out (025 FR-052).
+            if let Some(filter) = sent
+                && let Some(found) =
+                    self.scan_matching_sent((start, end), examine, (concern, Some(at)), filter)
+            {
+                CORE_READS_AT_MARK_PRUNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Ok(found);
+            }
         }
         let outside = self.read_mark.is_none() && primary;
         if outside && start < end {
@@ -1766,7 +1787,8 @@ impl Backend for ServerBackend {
             }
             // A range led elsewhere evaluates the filter on its leader (010 FR-027).
             if let Some(filter) = sent
-                && let Some(found) = self.scan_matching_sent((start, end), examine, concern, filter)
+                && let Some(found) =
+                    self.scan_matching_sent((start, end), examine, (concern, None), filter)
             {
                 return Ok(found);
             }
