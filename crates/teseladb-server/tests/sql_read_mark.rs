@@ -12,7 +12,7 @@ mod procs;
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
-use common::{Client, READY, batch, config, docs, ok};
+use common::{Client, ClientPort, READY, batch, config, docs, ok};
 #[cfg(target_os = "linux")]
 use teseladb_bson::{Document, Value};
 #[cfg(target_os = "linux")]
