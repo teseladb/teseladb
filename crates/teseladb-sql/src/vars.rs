@@ -1,8 +1,9 @@
 //! The variables of a session (025 FR-077, data-model.md §2, contracts/bi-wire.md).
 //!
 //! Three variables have an effect: the default database of the names without one, the time zone of the session's
-//! values and the most time a statement may take. Any other variable, such as those BI connectors set when they
-//! connect, is kept without an effect and `SHOW` gives it back. Names are not case sensitive. `RESET` takes a
+//! values and the most time a statement may take. An option of the planner (`teseladb.<section>.<option>`) takes
+//! only a value of its type, refused in the original's words otherwise. Any other variable, such as those BI
+//! connectors set when they connect, is kept without an effect and `SHOW` gives it back. Names are not case sensitive. `RESET` takes a
 //! variable back to the value the session started with.
 
 use std::collections::BTreeMap;
@@ -10,6 +11,8 @@ use std::fmt;
 use std::str::FromStr;
 
 use teseladb_columns::array::timezone::Tz;
+use teseladb_sqlplan::common::SqlError;
+use teseladb_sqlplan::common::config::ConfigOptions;
 
 /// The default database of the names without one.
 pub const DATABASE: &str = "database";
@@ -28,21 +31,44 @@ const TIME_ZONE_NAMES: [&str; 4] =
     ["time zone", "time.zone", "teseladb.execution.time_zone", "timezone"];
 
 /// A value a variable does not take.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VarError {
-    /// The variable.
-    pub name: String,
-    /// The value refused.
-    pub value: String,
+#[derive(Debug)]
+pub enum VarError {
+    /// A value a variable of the session does not take.
+    Value {
+        /// The variable.
+        name: String,
+        /// The value refused.
+        value: String,
+    },
+    /// A value an option of the planner (`teseladb.<section>.<option>`) does not take, refused in the planner's
+    /// words, as the original refuses it: `Error setting config <name>` caused by the parse error of the option's
+    /// type or the values it allows.
+    Option(SqlError),
 }
 
 impl fmt::Display for VarError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "invalid value for parameter \"{}\": \"{}\"", self.name, self.value)
+        match self {
+            VarError::Value { name, value } => {
+                write!(f, "invalid value for parameter \"{name}\": \"{value}\"")
+            }
+            VarError::Option(error) => write!(f, "{error}"),
+        }
     }
 }
 
 impl std::error::Error for VarError {}
+
+impl From<VarError> for SqlError {
+    /// The error of the statement: a planner option's own error as it is, a session variable's as a configuration
+    /// error.
+    fn from(error: VarError) -> Self {
+        match error {
+            VarError::Value { .. } => SqlError::Configuration(error.to_string()),
+            VarError::Option(error) => error,
+        }
+    }
+}
 
 /// The variables of a session.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -74,13 +100,29 @@ pub fn parse_duration_ms(text: &str) -> Option<u64> {
     number.checked_mul(scale)
 }
 
-/// Whether `value` is a value variable `name` (canonical) takes.
-fn valid(name: &str, value: &str) -> bool {
+/// Whether `name` (canonical) is an option the planner keeps, `teseladb.<section>.<option>`.
+fn is_planner_option(name: &str) -> bool {
+    name.starts_with(PLANNER_OPTION_PREFIX)
+        && ConfigOptions::default().entries().iter().any(|entry| entry.key == name)
+}
+
+/// The prefix of the planner's options.
+const PLANNER_OPTION_PREFIX: &str = "teseladb.";
+
+/// Whether `value` is a value variable `name` (canonical) takes. An option of the planner is checked as the planner
+/// sets it: by its type (`true`/`false`, a number of its width, one of the values of an enumeration) with the
+/// original's words. A name under the planner's prefix that the planner does not keep (the original's options the
+/// node does not read, D-204) is kept without an effect, as any other variable.
+fn check(name: &str, value: &str) -> Result<(), VarError> {
+    let refused = || VarError::Value { name: name.to_owned(), value: value.to_owned() };
     match name {
-        TIME_ZONE => Tz::from_str(value).is_ok(),
-        STATEMENT_TIMEOUT => parse_duration_ms(value).is_some(),
-        DATABASE => !value.is_empty(),
-        _ => true,
+        TIME_ZONE => Tz::from_str(value).map(drop).map_err(|_| refused()),
+        STATEMENT_TIMEOUT => parse_duration_ms(value).map(drop).ok_or_else(refused),
+        DATABASE if value.is_empty() => Err(refused()),
+        _ if is_planner_option(name) => {
+            ConfigOptions::default().set(name, value).map_err(VarError::Option)
+        }
+        _ => Ok(()),
     }
 }
 
@@ -90,9 +132,7 @@ impl Vars {
         let mut values = BTreeMap::new();
         for (name, value) in start {
             let name = canonical_name(&name);
-            if !valid(&name, &value) {
-                return Err(VarError { name, value });
-            }
+            check(&name, &value)?;
             values.insert(name, value);
         }
         Ok(Self { start: values.clone(), values })
@@ -101,9 +141,7 @@ impl Vars {
     /// Sets `name` to `value`.
     pub fn set(&mut self, name: &str, value: &str) -> Result<(), VarError> {
         let name = canonical_name(name);
-        if !valid(&name, value) {
-            return Err(VarError { name, value: value.to_owned() });
-        }
+        check(&name, value)?;
         self.values.insert(name, value.to_owned());
         Ok(())
     }

@@ -210,9 +210,7 @@ impl Session {
     fn answer(&mut self, plan: LogicalPlan, params: &[Value]) -> PlanResult<Answer> {
         match plan {
             LogicalPlan::Statement(PlanStatement::SetVariable(set)) => {
-                self.vars
-                    .set(&set.variable, &set.value)
-                    .map_err(|e| SqlError::Configuration(e.to_string()))?;
+                self.vars.set(&set.variable, &set.value).map_err(SqlError::from)?;
                 Ok(Answer::Set)
             }
             LogicalPlan::Show(show) => match show.kind {
