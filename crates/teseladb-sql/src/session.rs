@@ -20,7 +20,7 @@ use teseladb_sqlplan::sql::scope::StatementKind;
 use crate::catalog::StatementCatalog;
 use crate::cursor::Cursor;
 use crate::statement::{Analysed, Prepared, scalars_of};
-use crate::vars::{Vars, canonical_name};
+use crate::vars::Vars;
 
 /// What a statement gives.
 #[derive(Debug)]
@@ -204,7 +204,9 @@ impl Session {
         }
     }
 
-    /// The rows of `SHOW name`, or of `SHOW ALL` without a name.
+    /// The rows of `SHOW name`, or of `SHOW ALL` without a name. A variable asked by name is answered under that
+    /// name, as the original answers it, whichever of its aliases names it; `SHOW ALL` gives the names the session
+    /// keeps.
     fn show(&self, name: Option<&str>) -> PlanResult<RecordBatch> {
         let rows: Vec<(String, String)> = match name {
             None => {
@@ -214,7 +216,7 @@ impl Session {
                 let value = self.vars.get(name).ok_or_else(|| {
                     SqlError::Plan(format!("unrecognized configuration parameter \"{name}\""))
                 })?;
-                vec![(canonical_name(name), value.to_owned())]
+                vec![(name.to_owned(), value.to_owned())]
             }
         };
         let schema = Rc::new(Schema::new(vec![
