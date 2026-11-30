@@ -139,13 +139,13 @@ fixtures "$WORK/close-ok"
 out=$(scripts/sql-phase-close.sh all "${close_args[@]}" 2>&1) && rc=0 || rc=$?
 check "every closure passes with every result there (exit $rc)" "$rc" "$out"
 check "the table has a row for each clause, all passed" \
-  "$(yes_if test "$(grep -cE '^T[0-9]{3} +pass ' <<<"$out")" = 35)" "$out"
+  "$(yes_if test "$(grep -cE '^T[0-9]{3} +pass ' <<<"$out")" = 38)" "$out"
 check "the table names no failure" "$(yes_if test -z "$(grep -E '^T[0-9]{3} +FAIL ' <<<"$out" || true)")" "$out"
 for closure in T013 T044 T092 T124 T164 T211 T212 T213 T214 T215 T216 T217; do
   check "the table has the clauses of $closure" "$(yes_if grep -qE "^$closure +pass " <<<"$out")"
 done
 out=$(scripts/sql-phase-close.sh phase2 "${close_args[@]}" 2>&1) && rc=0 || rc=$?
-check "a phase names its closure (exit $rc)" "$(yes_if test "$rc" = 0 -a "$(grep -cE '^T092 ' <<<"$out")" = 4)" "$out"
+check "a phase names its closure (exit $rc)" "$(yes_if test "$rc" = 0 -a "$(grep -cE '^T092 ' <<<"$out")" = 6)" "$out"
 check "a phase lists only its closure" "$(yes_if test -z "$(grep -E '^T(013|044|124|164|21[1-7]) ' <<<"$out" || true)")"
 out=$(scripts/sql-phase-close.sh final "${close_args[@]}" 2>&1) && rc=0 || rc=$?
 check "final takes T211 to T217 (exit $rc)" "$(yes_if test "$rc" = 0 -a "$(grep -cE '^T21[1-7] ' <<<"$out")" = 15)" "$out"
@@ -159,7 +159,7 @@ out=$(scripts/sql-phase-close.sh all --runs "$WORK/none" --compat "$WORK/none" -
   --final-run "$WORK/none" --evidence "$WORK/none" --sim "$WORK/none" --fuzz "$WORK/none" \
   --coverage "$WORK/none/report.txt" --log "$WORK/none/x.log" --code "$WORK/none" 2>&1) && rc=0 || rc=$?
 check "without results every closure fails (exit $rc)" "$(yes_if test "$rc" = 1)" "$out"
-check "without results no clause passes" "$(yes_if test "$(grep -cE '^T[0-9]{3} +FAIL ' <<<"$out")" = 35)" "$out"
+check "without results no clause passes" "$(yes_if test "$(grep -cE '^T[0-9]{3} +FAIL ' <<<"$out")" = 38)" "$out"
 check "a missing result is named as missing" "$(yes_if grep -q 'missing: ' <<<"$out")" "$out"
 
 # One piece broken: <break> <closure> <text its row names>.
@@ -188,7 +188,17 @@ battery-new-difference|T214|expected 1, got 2
 no-nonvoting|T215|non-voting node
 parser-defect|T216|1 defect
 traceability|T217|check-traceability.sh
+budget-steps|T092|sqlStepBudgetMicros = 400: its steps break SC-006
+options-starting|T092|does not give sqlShares = 100 as its value
+credit-missing|T124|credit16777216
 CASES
+# The values R12 fixes are read from the sweeps: the largest budget that keeps find_id within the noise, the most
+# shares with no indicator worse, and the credit of the fastest join.
+fixtures "$WORK/close-r12"
+out=$(scripts/sql-phase-close.sh T092 T124 "${close_args[@]}" 2>&1) && rc=0 || rc=$?
+check "the sweeps fix the budget at 400 (exit $rc)" "$(yes_if grep -qE '^T092 +pass .*sqlStepBudgetMicros = 400 ' <<<"$out")" "$out"
+check "the sweeps fix the shares at 100" "$(yes_if grep -qE '^T092 +pass .*sqlShares = 100 ' <<<"$out")" "$out"
+check "the sweep fixes the credit at 4 MiB" "$(yes_if grep -qE '^T124 +pass .*sqlExchangeCreditBytes = 4194304 ' <<<"$out")" "$out"
 # A piece that comes out worse closes phase 4 once it is declared left out (FR-059).
 fixtures "$WORK/close-left-out" --break piece-worse
 out=$(scripts/sql-phase-close.sh T164 --left-out dictionary "${close_args[@]}" 2>&1) && rc=0 || rc=$?

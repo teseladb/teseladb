@@ -12,8 +12,9 @@ T217) or `all`. Where the results are, each overridable (repeatable options repl
                       sql/load, as sql_record.py of teseladb-runs publishes the runners' series
   --compat DIR        teseladb-compat (TESELADB_COMPAT_DIR, or beside): the corpus's list of queries
   --specs DIR         teseladb-specs (TESELADB_SPECS, or beside): files.tsv, slt-scope.tsv, import-scope.md,
-                      docs/origen.md and research.md of spec 025
-  --measures DIR      what the runners leave outside teseladb-runs (<compat>/out/sql/measures): t090, t119
+                      options-metrics.md, docs/origen.md and research.md of spec 025
+  --measures DIR      what the runners leave outside teseladb-runs (<compat>/out/sql/measures): t088's steps,
+                      t090, t119
   --slt FILE          sqllogictest's report of sql/slt/slt.py --out (<compat>/out/sql/slt/report.json)
   --differential DIR  the differential's reports (<compat>/out/sql/differential/differential-<group>-c<n>.json)
   --plans DIR         the plans of sql/plans/plans.sh (<compat>/sql/plans/out)
@@ -34,15 +35,16 @@ Exit 0 when every clause passes, 1 when one fails, 2 for a wrong invocation.
 """
 
 import argparse
-import csv
-import json
-import os
 import re
 import subprocess
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I leaves the script's folder out
+
+from sql_close_evidence import (ROOT, Evidence, missing, read_json, read_text,  # noqa: E402
+                                read_tsv, spanish)
+
 PHASE1_CRATES = ("teseladb-sqlparse", "teseladb-sqlplan", "teseladb-columns", "teseladb-sqlfn")
 NINE_CRATES = PHASE1_CRATES + ("teseladb-sqlexec", "teseladb-parquet", "teseladb-objstore", "teseladb-sql",
                                "teseladb-sqlwire")
@@ -61,150 +63,9 @@ REFERENCE_SETS = (("operators", "s1"), ("tpch", "sf1"), ("tpch", "sf10"), ("clic
 PIECES = (("T127", "nested"), ("T129", "dictionary"), ("T131", "wide"))
 GATES = ("check-deps: OK", "check-product-names: OK", "check-sql-import: OK", "check-engine: OK")
 STAMP = r"\d{8}-\d{4}"
-SEED_LINE = re.compile(r"^(ok|FAIL) seed=(\d+) workload=(\S+)")
 FUZZ_DONE = re.compile(r"^fuzz: \d+ inputs in ([0-9.]+)(s|ms|µs|us|ns)\s*$", re.MULTILINE)
 UNITS = {"s": 1.0, "ms": 1e-3, "µs": 1e-6, "us": 1e-6, "ns": 1e-9}
 COVERAGE_LINE = re.compile(r"^(\S+)\s+lines\s+([\d.]+) %\s+functions\s+([\d.]+) %\s+branches\s+([\d.]+) %")
-
-
-def sibling(name, variable):
-    """A repository beside this one (or beside the parent of a worktree), or the one the variable names."""
-    if os.environ.get(variable):
-        return Path(os.environ[variable])
-    for candidate in (ROOT.parent / name, ROOT.parent.parent / name):
-        if candidate.is_dir():
-            return candidate
-    return ROOT.parent / name
-
-
-def target_dir():
-    target = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
-    return target if target.is_absolute() else ROOT / target
-
-
-def latest_final_run():
-    reports = Path(os.environ.get("FINAL_REPORTS", target_dir() / "final-phase"))
-    runs = sorted(p for p in reports.glob("*") if (p / "state.tsv").is_file()) if reports.is_dir() else []
-    return runs[-1] if runs else None
-
-
-def read_text(path):
-    try:
-        return Path(path).read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
-
-
-def read_json(path):
-    text = read_text(path)
-    if text is None:
-        return None
-    try:
-        return json.loads(text)
-    except ValueError:
-        return None
-
-
-def read_tsv(path):
-    text = read_text(path)
-    if text is None:
-        return None
-    return list(csv.DictReader(text.splitlines(), delimiter="\t", quoting=csv.QUOTE_NONE))
-
-
-def spanish(n):
-    """A whole number as the specification may write it: 3176 or 3.176."""
-    plain = str(n)
-    grouped = f"{n:,}".replace(",", ".")
-    return f"(?:{plain}|{re.escape(grouped)})"
-
-
-class Evidence:
-    """Where each kind of result is, and the results read once."""
-
-    def __init__(self, args):
-        self.code = Path(args.code) if args.code else ROOT
-        self.runs = Path(args.runs) if args.runs else sibling("teseladb-runs", "TESELADB_RUNS")
-        self.compat = Path(args.compat) if args.compat else sibling("teseladb-compat", "TESELADB_COMPAT_DIR")
-        specs = Path(args.specs) if args.specs else sibling("teseladb-specs", "TESELADB_SPECS")
-        self.specs, self.spec = specs, specs / "specs" / "025-sql-nativo"
-        self.measures = Path(args.measures) if args.measures else self.compat / "out/sql/measures"
-        self.slt = Path(args.slt) if args.slt else self.compat / "out/sql/slt/report.json"
-        self.differential = Path(args.differential) if args.differential else self.compat / "out/sql/differential"
-        self.plans = Path(args.plans) if args.plans else self.compat / "sql/plans/out"
-        self.parser_diff = (Path(args.parser_diff) if args.parser_diff else
-                            self.compat / "sql/reference/differential/parser/out/parser-differential.tsv")
-        self.final_run = Path(args.final_run) if args.final_run else latest_final_run()
-        self.evidence = Path(args.evidence) if args.evidence else target_dir() / "sql-close"
-        run = [self.final_run] if self.final_run else []
-        self.sim_dirs = [Path(p) for p in args.sim] or run + [self.evidence / "sim"]
-        self.fuzz_dirs = [Path(p) for p in args.fuzz] or [d / "fuzz" for d in run] + [target_dir() / "fuzz-025"]
-        self.coverage = [Path(p) for p in args.coverage] or (
-            [r for d in run for r in sorted(d.glob("coverage-*/report.txt"))]
-            + [target_dir() / "coverage/report.txt", target_dir() / "coverage-linux/report.txt"]
-            + sorted(self.evidence.glob("coverage/*.txt")))
-        self.logs = [Path(p) for p in args.log] or (
-            sorted(self.evidence.glob("*.log")) + [f for d in run for f in (d / "ci.log", d / "mutants.log")])
-        self.cycle = Path(args.cycle) if args.cycle else self.evidence / "cycle.txt"
-        self.battery_before = Path(args.battery_before) if args.battery_before else self.evidence / "battery-before.txt"
-        self.battery_after = Path(args.battery_after) if args.battery_after else self.evidence / "battery-after.txt"
-        self.left_out = set(args.left_out)
-        self._logs_text = None
-        self._sim = None
-
-    def logs_text(self):
-        if self._logs_text is None:
-            self._logs_text = "\n".join(t for t in (read_text(p) for p in self.logs) if t is not None)
-        return self._logs_text
-
-    def sim(self):
-        """For each workload, the largest run of seeds that passed in one log, and every failed seed."""
-        if self._sim is None:
-            best, fails = {}, {}
-            for folder in self.sim_dirs:
-                for log in sorted(folder.glob("*.log")) if folder.is_dir() else []:
-                    counts = {}
-                    for line in (read_text(log) or "").splitlines():
-                        match = SEED_LINE.match(line)
-                        if not match:
-                            continue
-                        kind, seed, workload = match.groups()
-                        if kind == "ok":
-                            counts[workload] = counts.get(workload, 0) + 1
-                        else:
-                            fails.setdefault(workload, []).append(f"{log.name} seed {seed}")
-                    for workload, n in counts.items():
-                        if n > best.get(workload, (0, None))[0]:
-                            best[workload] = (n, log)
-            self._sim = (best, fails)
-        return self._sim
-
-    def series(self, pattern):
-        """The latest series of the SQL section whose id matches, as (id, record), or (None, None)."""
-        folder = self.runs / "sql" / "series"
-        ids = sorted(p.stem for p in folder.glob("*.json") if re.fullmatch(pattern, p.stem)) if folder.is_dir() else []
-        for sid in reversed(ids):
-            record = read_json(folder / f"{sid}.json")
-            if record is not None:
-                return sid, record
-        return None, None
-
-    def load(self, task, wanted=None):
-        """The latest link of a series of the document load measured for `task` (and with a label `wanted`)."""
-        folder = self.runs / "sql" / "load"
-        links = [read_json(p) for p in sorted(folder.glob("*.json"))] if folder.is_dir() else []
-        links = [link for link in links if isinstance(link, dict) and (task is None or link.get("task") == task)]
-        if wanted:
-            links = [link for link in links if any(re.search(wanted, label) for label in link.get("labels", []))]
-        return links[-1] if links else None
-
-    def measure(self, pattern):
-        files = sorted(self.measures.glob(pattern)) if self.measures.is_dir() else []
-        return files[-1] if files else None
-
-
-def missing(what, how):
-    return False, f"missing: {what} ({how})"
 
 
 # --- clauses shared by several closures ---
@@ -511,6 +372,108 @@ def check_archive_rows(ev):
     return True, f"{sid}: the archive gives the cluster's rows at {len(comparisons)} core counts"
 
 
+# --- research.md R12: the values the measures of phases 2 and 3 fix ---
+
+BUDGET, SHARES, CREDIT = "sqlStepBudgetMicros", "sqlShares", "sqlExchangeCreditBytes"
+# The credits R12 sweeps: 1, 4 and 16 MiB.
+R12_CREDITS = (1 << 20, 4 << 20, 16 << 20)
+MIB = 1 << 20
+
+
+def recorded(ev, parameter, value):
+    """Where the value a measure fixed is not yet written: the parameter's row of contracts/options-metrics.md,
+    which must give it and no longer its starting value, and a line of research.md R12 that names it."""
+    forms = spanish(value) if value % MIB else f"(?:{spanish(value)}|{value // MIB}\\s*MiB)"
+    number = rf"(?<![\d.]){forms}(?!\d|\.\d)"
+    problems = []
+    options = read_text(ev.spec / "contracts/options-metrics.md") or ""
+    row = next((line for line in options.splitlines() if line.startswith("|") and f"`{parameter}`" in line), None)
+    if row is None:
+        problems.append(f"contracts/options-metrics.md has no row of {parameter}")
+    elif "de partida" in row or not re.search(number, row):
+        problems.append(f"contracts/options-metrics.md does not give {parameter} = {value} as its value")
+    research = read_text(ev.spec / "research.md") or ""
+    section = re.search(r"^## R12\..*?(?=^## |\Z)", research, re.MULTILINE | re.DOTALL)
+    lines = section.group(0).splitlines() if section else []
+    if not any(parameter in line and re.search(number, line) for line in lines):
+        problems.append(f"research.md R12 does not record {parameter} = {value}")
+    return problems
+
+
+def swept(link, letter):
+    """The value of each configuration of a sweep (b400, s50...) with its comparison against the control."""
+    return {int(c["new"][1:]): c for c in link.get("comparisons", [])
+            if c.get("base") == "control" and re.fullmatch(rf"{letter}\d+", str(c.get("new", "")))}
+
+
+def check_budget(ev):
+    link = ev.load("T088", prefix="t088b-")
+    if link is None:
+        return missing(f"no t088b load series in {ev.runs}/sql/load", "run sql/bench/runners/t088.sh")
+    sweep = swept(link, "b")
+    quiet = [v for v, c in sweep.items()
+             if not any(w["kind"] == "find_id" and w["field"] == "p99_ms" for w in c.get("worse", []))]
+    if not quiet:
+        return False, f"{link['id']}: " + ("no budget swept" if not sweep else
+                                           "every budget moves the p99 of find_id out of the noise")
+    chosen = max(quiet)
+    path = ev.measure(f"t088-*/{link['id']}.steps.json")
+    steps = read_json(path) if path else None
+    if steps is None:
+        return missing(f"t088-*/{link['id']}.steps.json under {ev.measures}", "step_budget.py of t088.sh")
+    row = steps.get(f"b{chosen}") or {}
+    if not (row.get("p99_within_budget") and row.get("p999_within_twice")):
+        return False, (f"{BUDGET} = {chosen}: its steps break SC-006 (p99 within the budget "
+                       f"{row.get('p99_within_budget')}, p99.9 within twice {row.get('p999_within_twice')})")
+    problems = recorded(ev, BUDGET, chosen)
+    if problems:
+        return False, f"{BUDGET} = {chosen} by {link['id']}: " + "; ".join(problems)
+    return True, f"{BUDGET} = {chosen} ({link['id']}): find_id within the noise, steps within SC-006, recorded"
+
+
+def check_shares(ev):
+    link = ev.load("T088", prefix="t088s-")
+    if link is None:
+        return missing(f"no t088s load series in {ev.runs}/sql/load", "run sql/bench/runners/t088.sh")
+    sweep = swept(link, "s")
+    quiet = [v for v, c in sweep.items() if not c.get("worse")]
+    if not quiet:
+        return False, f"{link['id']}: " + ("no shares swept" if not sweep else
+                                           "every share makes an indicator worse than the control")
+    chosen = max(quiet)
+    problems = recorded(ev, SHARES, chosen)
+    if problems:
+        return False, f"{SHARES} = {chosen} by {link['id']}: " + "; ".join(problems)
+    return True, f"{SHARES} = {chosen} ({link['id']}): the most shares with no indicator worse, recorded"
+
+
+def check_credit(ev):
+    sid, _ = ev.series(rf"t121-{STAMP}-credit\d+")
+    if sid is None:
+        return missing(f"no t121 series in {ev.runs}/sql/series", "run sql/bench/runners/t121.sh")
+    stamp = sid.rsplit("-credit", 1)[0]
+    sums, problems = {}, []
+    for credit in R12_CREDITS:
+        series = read_json(ev.runs / "sql" / "series" / f"{stamp}-credit{credit}.json")
+        if series is None:
+            problems.append(f"no {stamp}-credit{credit}")
+            continue
+        if series.get("clean") is False:
+            problems.append(f"{stamp}-credit{credit} is noisy")
+        records = series.get("records", {}).get(node_label(series), {})
+        if records:
+            sums[credit] = sum(r["sum_median_ms"] for r in records.values())
+        else:
+            problems.append(f"{stamp}-credit{credit} has no records")
+    if problems:
+        return False, "; ".join(problems) + " (sql/bench/runners/t121.sh)"
+    chosen = min(sums, key=lambda c: (sums[c], c))
+    problems = recorded(ev, CREDIT, chosen)
+    if problems:
+        return False, f"{CREDIT} = {chosen} by {stamp}: " + "; ".join(problems)
+    return True, f"{CREDIT} = {chosen} ({stamp}): the fastest join of the sweep, recorded"
+
+
 # --- T211 to T217 ---
 
 def fuzz_targets():
@@ -728,6 +691,8 @@ def clauses(ev):
         ("T092", f"{PHASE_SEEDS} seeds of the SQL family (FR-088)", lambda: check_sim(ev, ("sql",), PHASE_SEEDS)),
         ("T092", "the load with SQL not worse (SC-005)",
          lambda: check_load(ev, "T089", "sql/bench/runners/t089.sh")),
+        ("T092", "R12: sqlStepBudgetMicros fixed by its sweep (SC-006)", lambda: check_budget(ev)),
+        ("T092", "R12: sqlShares fixed by its sweep", lambda: check_shares(ev)),
         ("T124", "the whole sqllogictest in scope (SC-003)", lambda: check_slt(ev)),
         ("T124", "scale with cores and nodes (SC-007)", lambda: check_scale(ev)),
         ("T124", "volume: four times the memory (SC-008)", lambda: check_volume(ev)),
@@ -735,6 +700,7 @@ def clauses(ev):
          lambda: check_sim(ev, ("sql", "sql-exchange"), PHASE_SEEDS)),
         ("T124", "the load with the join not worse (FR-100)",
          lambda: check_load(ev, "T123", "sql/bench/runners/t123.sh")),
+        ("T124", "R12: sqlExchangeCreditBytes fixed by its sweep", lambda: check_credit(ev)),
         ("T164", "dump and compaction not worse (SC-009)", lambda: check_pieces(ev)),
         ("T164", "the archive equals the cluster, real node (SC-010)", lambda: check_archive_rows(ev)),
         ("T164", f"{PHASE_SEEDS} seeds of the archive (SC-010)", lambda: check_sim(ev, ("sql-archive",), PHASE_SEEDS)),
