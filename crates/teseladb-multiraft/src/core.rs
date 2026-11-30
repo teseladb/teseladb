@@ -1239,6 +1239,15 @@ impl<S: StateMachine> MultiRaftCore<S> {
         }
     }
 
+    /// The peers of this core's groups not heard from in [`SILENT_AFTER`] at `now`, which is longer than a group's
+    /// election timeout: suspect, as [`Self::ping_and_suspect`] holds them. Every core pings the peers of its groups
+    /// every [`PING_EVERY`], quiescent or not, so a peer that is alive is heard from; one whose process hangs with its
+    /// connections open is not.
+    #[must_use]
+    pub fn silent_peers(&self, now: Nanos) -> Vec<NodeId> {
+        self.heard.iter().filter(|(_, at)| **at + SILENT_AFTER <= now).map(|(node, _)| *node).collect()
+    }
+
     fn retry_reads(&mut self) {
         // A leader cut off from its quorum confirms no read until it hears from it again: its
         // reads end now, as on a node that does not lead, rather than at their deadline.

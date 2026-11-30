@@ -43,6 +43,10 @@ fn main() {
                 "a_statement_whose_fragments_node_was_killed_ends_and_lets_go_of_its_cursor_and_place",
                 a_statement_whose_fragments_node_was_killed_ends_and_lets_go_of_its_cursor_and_place,
             ),
+            (
+                "the_fragments_of_a_coordinator_that_hangs_with_its_connections_open_end",
+                the_fragments_of_a_coordinator_that_hangs_with_its_connections_open_end,
+            ),
         ],
         &[("node", |a| config(a.join.clone()))],
     );
@@ -136,6 +140,34 @@ fn spread_cursor(nodes: &[NodeProc]) -> (usize, usize, Client, i64) {
         let _ = c.run(DB, kill);
     }
     panic!("no node sent fragments to another node");
+}
+
+/// Sends `signal` (`STOP`, `CONT`) to the process of `node`.
+#[cfg(target_os = "linux")]
+fn signal(node: &NodeProc, signal: &str) {
+    let sent = std::process::Command::new("kill")
+        .args([format!("-{signal}"), node.pid().to_string()])
+        .status()
+        .expect("kill runs");
+    assert!(sent.success(), "kill -{signal}");
+}
+
+/// A coordinator whose process stops answering with its connections open (paused): no link fails, but the node's
+/// pings no longer hear it past the election timeout, and its fragments on the other nodes end.
+#[cfg(target_os = "linux")]
+fn the_fragments_of_a_coordinator_that_hangs_with_its_connections_open_end() {
+    let nodes = cluster();
+    let (coordinator, remote, _c, _id) = spread_cursor(&nodes);
+    signal(&nodes[coordinator], "STOP");
+    let mut r = Client::new(&nodes[remote]);
+    until("the fragments of the silent coordinator to end", || {
+        (sql_status(&mut r, "fragments") == 0).then_some(())
+    });
+    assert_eq!(sql_status(&mut r, "spillFiles"), 0);
+    signal(&nodes[coordinator], "CONT");
+    for node in nodes {
+        assert!(node.stop().success());
+    }
 }
 
 #[cfg(target_os = "linux")]

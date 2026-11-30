@@ -267,6 +267,9 @@ pub struct NodeLogic {
     joins: BTreeMap<OpId, (JoinStep, JoinReply)>,
     promoting: Option<OpId>,
     outbound: Vec<(NodeId, PeerMsg)>,
+    /// The peers this core held silent at its last tick ([`MultiRaftCore::silent_peers`]): one that turns silent counts
+    /// as lost for the native SQL (025 FR-025).
+    sql_silent: BTreeSet<NodeId>,
     /// Node heartbeats and clock reports (core 0).
     liveness: LivenessDriver,
     /// The authorization lease and fence (core 0, 013).
@@ -389,6 +392,7 @@ impl NodeLogic {
             joins: BTreeMap::new(),
             promoting: None,
             outbound: Vec::new(),
+            sql_silent: BTreeSet::new(),
             liveness: LivenessDriver::default(),
             authz: AuthLeaseDriver::default(),
             root_user: None,
@@ -1219,6 +1223,20 @@ impl NodeLogic {
                 let _ = tx.send(CoreInput::App(NodeMsg::Group0(cmd)));
             }
         }
+    }
+
+    /// The peers this core's pings no longer hear (silent past the election timeout, a process that hangs with its
+    /// connections open): each that turns silent counts once as lost for the native SQL, as a link that fails does.
+    /// No message is added: the core already pings the peers of its groups.
+    fn sql_silences(&mut self) {
+        let silent: BTreeSet<NodeId> = self.core.silent_peers(self.now).into_iter().collect();
+        if silent.is_empty() && self.sql_silent.is_empty() {
+            return;
+        }
+        for node in silent.difference(&self.sql_silent) {
+            crate::sql::peers::lost(*node);
+        }
+        self.sql_silent = silent;
     }
 
     /// Moves the data range and sends what it produced.
@@ -2090,6 +2108,7 @@ impl CoreLogic for NodeLogic {
         self.rollback.tick(now);
         self.data_step();
         self.sql_memory();
+        self.sql_silences();
         self.sync_desc();
         self.sync_peers();
         self.sync_learners();
