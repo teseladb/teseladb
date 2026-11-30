@@ -368,6 +368,11 @@ own	crates/teseladb-columns/src/compute/string/search.rs
 own	crates/teseladb-columns/src/datatypes.rs
 own	crates/teseladb-columns/src/error.rs
 own	crates/teseladb-columns/src/hash_table.rs
+own	crates/teseladb-columns/src/ipc/flatbuf.rs
+own	crates/teseladb-columns/src/ipc/format.rs
+own	crates/teseladb-columns/src/ipc/mod.rs
+own	crates/teseladb-columns/src/ipc/reader.rs
+own	crates/teseladb-columns/src/ipc/writer.rs
 own	crates/teseladb-columns/src/lib.rs
 own	crates/teseladb-columns/src/num.rs
 own	crates/teseladb-columns/src/num/cast.rs

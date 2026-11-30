@@ -10,6 +10,7 @@ pub mod data;
 pub mod datatypes;
 pub mod error;
 pub mod hash_table;
+pub mod ipc;
 pub mod num;
 pub mod record_batch;
 pub mod row;
