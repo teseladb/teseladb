@@ -296,28 +296,12 @@ impl AwayJob {
     }
 
     /// Reads the piece at its mark with `backend`, a batch of `rows` rows a step, into its fragment's mailbox.
-    fn read(self, mut backend: ServerBackend, rows: usize) {
+    fn read(self, backend: ServerBackend, rows: usize) {
         let AwayJob { piece, post, stop } = self;
         if stop.load(Ordering::Relaxed) {
             return;
         }
-        let plan = (|| {
-            let spec = FragmentSpec::decode(&piece.spec)?;
-            let (functions, config, env) = statement_tools(&spec, rows)?;
-            backend.set_read_mark(read_mark_at(piece.mark));
-            backend.set_view_reads_at_mark(true);
-            let reader = RangeReader {
-                backend,
-                schema: read_schema(&spec)?,
-                next: Some(piece.span.start.clone()),
-                end: piece.span.end.clone(),
-                rows,
-            };
-            let (root, schema) =
-                fragment_operators(&spec, Node::leaf(Box::new(reader)), &functions, &config)?;
-            Ok::<_, SqlError>((spec, root, schema, env))
-        })();
-        let (spec, root, schema, env) = match plan {
+        let (spec, root, schema, env) = match plan_away(&piece, backend, rows) {
             Ok(plan) => plan,
             Err(error) => {
                 post.post(piece_failed(piece.number, &error));
@@ -337,6 +321,31 @@ impl AwayJob {
             &mut |out| post.post(out),
         );
     }
+}
+
+/// The specification of `piece`'s fragment, the operators that read the piece at its mark with `backend` in batches
+/// of `rows` rows, their output schema and the statement's environment.
+fn plan_away(
+    piece: &AwayPiece,
+    mut backend: ServerBackend,
+    rows: usize,
+) -> Result<(FragmentSpec, Node, SchemaRef, StatementEnv)> {
+    let spec = FragmentSpec::decode(&piece.spec)?;
+    let (functions, config, env) = statement_tools(&spec, rows)?;
+    backend.set_read_mark(read_mark_at(piece.mark));
+    // A range whose view applied the mark serves the piece on this thread; what it does not serve goes to the range's
+    // core through the node's scan (FR-023, FR-045).
+    backend.set_view_reads_at_mark(true);
+    let reader = RangeReader {
+        backend,
+        schema: read_schema(&spec)?,
+        next: Some(piece.span.start.clone()),
+        end: piece.span.end.clone(),
+        rows,
+    };
+    let (root, schema) =
+        fragment_operators(&spec, Node::leaf(Box::new(reader)), &functions, &config)?;
+    Ok((spec, root, schema, env))
 }
 
 /// `out` in the memory of the fragment's shard: rows a fold thread read were reserved off the shards, and a batch is
