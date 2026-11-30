@@ -483,6 +483,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "teseladb-sqlwire"
+version = "0.1.0"
+dependencies = [
+ "teseladb-auth",
+ "teseladb-crypto",
+ "teseladb-names",
+ "teseladb-sqltest",
+]
+
+[[package]]
 name = "teseladb-stages"
 version = "0.1.0"
 

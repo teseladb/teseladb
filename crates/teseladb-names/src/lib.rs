@@ -223,6 +223,10 @@ pub const ADVICE_CORRUPT_NAMESPACE: &str = "A corrupt namespace has been detecte
 /// The middle part of the text whose hex MD5 digest SCRAM-SHA-1 derives from: `user:<this>:password`.
 pub const SCRAM_SHA1_DIGEST_MIDDLE: &str = "mongo";
 
+/// The database the tools of the BI protocol (025 FR-069) connect to when the user names none: the node takes it as
+/// no default database (`contracts/bi-wire.md`).
+pub const BI_TOOLS_DEFAULT_DATABASE: &str = "postgres";
+
 /// Every constant with its name, for [`expand`].
 pub const ALL: &[(&str, &str)] = &[
     ("ROUTER", ROUTER),
@@ -294,6 +298,7 @@ pub const ALL: &[(&str, &str)] = &[
     ("DOC_FCV_RELEASE_NOTES", DOC_FCV_RELEASE_NOTES),
     ("ADVICE_CORRUPT_NAMESPACE", ADVICE_CORRUPT_NAMESPACE),
     ("SCRAM_SHA1_DIGEST_MIDDLE", SCRAM_SHA1_DIGEST_MIDDLE),
+    ("BI_TOOLS_DEFAULT_DATABASE", BI_TOOLS_DEFAULT_DATABASE),
 ];
 
 /// A mark `${name:X}` whose `X` is not a constant of this crate.
