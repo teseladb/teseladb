@@ -17,7 +17,7 @@ mod groups;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use teseladb_columns::account::MemoryError;
+use teseladb_columns::account::{Charge, MemoryError};
 use teseladb_columns::array::{ArrayRef, UInt32Array, new_empty_array, new_null_array};
 use teseladb_columns::compute::take;
 use teseladb_columns::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
@@ -100,6 +100,7 @@ pub struct HashAggregate {
     pending: Option<(Batch, usize)>,
     phase: Phase,
     order: Vec<usize>,
+    outside: Charge,
     input_rows: u64,
     hashes: Vec<u64>,
     groups: Vec<usize>,
@@ -160,6 +161,7 @@ impl HashAggregate {
             pending: None,
             phase: Phase::Reading,
             order: Vec::new(),
+            outside: Charge::default(),
             input_rows: 0,
             hashes: Vec::new(),
             groups: Vec::new(),
@@ -397,6 +399,8 @@ impl HashAggregate {
             self.pending = Some((batch, from + rows));
         }
         self.consume(&slice, false)?;
+        // The groups and the accumulators are not buffers: their bytes are charged to the statement here.
+        self.outside.hold(&env.memory, self.held());
         if let Some(early) = self.relieve(env)? {
             self.emit_ready(early, env);
         }
@@ -522,7 +526,8 @@ impl HashAggregate {
     }
 
     /// A partition merged back must fit in the operator's limit: it was one of `fanout` and is not split again.
-    fn check_merge(&self, env: &StatementEnv) -> Result<()> {
+    fn check_merge(&mut self, env: &StatementEnv) -> Result<()> {
+        self.outside.hold(&env.memory, self.held());
         if self.held() > env.operator_memory_limit {
             return Err(error::exceeded_memory_limit(format!(
                 "a spilled partition of the aggregation holds {} bytes merged, over the limit of {} bytes, and \

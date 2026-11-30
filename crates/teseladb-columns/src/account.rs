@@ -12,7 +12,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::fmt;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 /// The code of `ExceededMemoryLimit`.
 pub const EXCEEDED_MEMORY_LIMIT: i32 = 146;
@@ -138,6 +138,63 @@ struct AccountInner {
     peak: Cell<usize>,
     limit: usize,
     share: Option<SqlShare>,
+    key: AccountKey,
+}
+
+impl Drop for AccountInner {
+    fn drop(&mut self) {
+        let key = self.key;
+        // A thread that ends drops its registry first; nothing is left to free then.
+        let _ = REGISTRY.try_with(|registry| {
+            if let Ok(mut registry) = registry.try_borrow_mut() {
+                registry.release(key);
+            }
+        });
+    }
+}
+
+/// Where an account is in the thread's registry: a buffer keeps this, not the account, so a buffer holds no shared
+/// mutable state and an account that ended is never charged by a buffer that outlived it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AccountKey {
+    slot: u32,
+    generation: u32,
+}
+
+/// The accounts of the thread, by slot.
+#[derive(Debug, Default)]
+struct Registry {
+    slots: Vec<(Weak<AccountInner>, u32)>,
+    free: Vec<u32>,
+}
+
+impl Registry {
+    fn reserve(&mut self) -> AccountKey {
+        match self.free.pop() {
+            Some(slot) => AccountKey { slot, generation: self.slots[slot as usize].1 },
+            None => {
+                self.slots.push((Weak::new(), 0));
+                AccountKey { slot: (self.slots.len() - 1) as u32, generation: 0 }
+            }
+        }
+    }
+
+    fn release(&mut self, key: AccountKey) {
+        if let Some(entry) = self.slots.get_mut(key.slot as usize)
+            && entry.1 == key.generation
+        {
+            entry.0 = Weak::new();
+            entry.1 = entry.1.wrapping_add(1);
+            self.free.push(key.slot);
+        }
+    }
+
+    fn get(&self, key: AccountKey) -> Option<Rc<AccountInner>> {
+        self.slots
+            .get(key.slot as usize)
+            .filter(|entry| entry.1 == key.generation)
+            .and_then(|entry| entry.0.upgrade())
+    }
 }
 
 /// What one statement holds in one shard.
@@ -146,22 +203,38 @@ pub struct MemoryAccount(Rc<AccountInner>);
 
 thread_local! {
     static CURRENT: RefCell<Option<MemoryAccount>> = const { RefCell::new(None) };
+    static REGISTRY: RefCell<Registry> = RefCell::new(Registry::default());
+}
+
+/// Runs `f` on the account of `key`, if it still exists. The registry is not borrowed while `f` runs.
+fn with_account(key: AccountKey, f: impl FnOnce(&MemoryAccount)) {
+    let account = REGISTRY
+        .try_with(|registry| registry.try_borrow().ok().and_then(|registry| registry.get(key)));
+    if let Ok(Some(inner)) = account {
+        f(&MemoryAccount(inner));
+    }
 }
 
 impl MemoryAccount {
     /// An account whose statement fails past `limit` bytes, outside any share.
     pub fn new(limit: usize) -> Self {
-        Self(Rc::new(AccountInner { used: Cell::new(0), peak: Cell::new(0), limit, share: None }))
+        Self::register(limit, None)
     }
 
     /// An account whose statement fails past `limit` bytes, in the shard's `share`.
     pub fn in_share(limit: usize, share: SqlShare) -> Self {
-        Self(Rc::new(AccountInner {
-            used: Cell::new(0),
-            peak: Cell::new(0),
-            limit,
-            share: Some(share),
-        }))
+        Self::register(limit, Some(share))
+    }
+
+    fn register(limit: usize, share: Option<SqlShare>) -> Self {
+        REGISTRY.with(|registry| {
+            let mut registry = registry.borrow_mut();
+            let key = registry.reserve();
+            let inner =
+                Rc::new(AccountInner { used: Cell::new(0), peak: Cell::new(0), limit, share, key });
+            registry.slots[key.slot as usize].0 = Rc::downgrade(&inner);
+            Self(inner)
+        })
     }
 
     /// The bytes the statement holds.
@@ -247,7 +320,7 @@ impl Drop for Entered {
 /// drops, so a buffer freed later or by another operator of the statement still returns its bytes to its account.
 #[derive(Debug, Default)]
 pub struct Charge {
-    account: Option<MemoryAccount>,
+    account: Option<AccountKey>,
     bytes: usize,
 }
 
@@ -258,12 +331,14 @@ impl Charge {
         if bytes == 0 {
             return Self::default();
         }
-        match CURRENT.with(|current| current.borrow().clone()) {
-            Some(account) => {
+        let account = CURRENT
+            .try_with(|current| current.try_borrow().ok().and_then(|current| current.clone()));
+        match account {
+            Ok(Some(account)) => {
                 account.add(bytes);
-                Self { account: Some(account), bytes }
+                Self { account: Some(account.0.key), bytes }
             }
-            None => Self::default(),
+            _ => Self::default(),
         }
     }
 
@@ -271,13 +346,16 @@ impl Charge {
     /// account current takes the current one when it grows.
     #[inline]
     pub fn resize(&mut self, bytes: usize) {
-        match &self.account {
-            Some(account) => {
-                if bytes > self.bytes {
-                    account.add(bytes - self.bytes);
-                } else {
-                    account.sub(self.bytes - bytes);
-                }
+        match self.account {
+            Some(key) => {
+                let before = self.bytes;
+                with_account(key, |account| {
+                    if bytes > before {
+                        account.add(bytes - before);
+                    } else {
+                        account.sub(before - bytes);
+                    }
+                });
                 self.bytes = bytes;
             }
             None => *self = Self::current(bytes),
@@ -288,12 +366,25 @@ impl Charge {
     pub fn bytes(&self) -> usize {
         self.bytes
     }
+
+    /// The memory of an operator outside the buffers, as its hash tables and heaps, now `bytes`, charged to
+    /// `account`: the first call charges it, the next ones charge or give back the difference.
+    pub fn hold(&mut self, account: &MemoryAccount, bytes: usize) {
+        if self.account.is_none() {
+            account.add(bytes);
+            self.account = Some(account.0.key);
+            self.bytes = bytes;
+        } else {
+            self.resize(bytes);
+        }
+    }
 }
 
 impl Drop for Charge {
     fn drop(&mut self) {
-        if let Some(account) = &self.account {
-            account.sub(self.bytes);
+        if let Some(key) = self.account {
+            let bytes = self.bytes;
+            with_account(key, |account| account.sub(bytes));
         }
     }
 }

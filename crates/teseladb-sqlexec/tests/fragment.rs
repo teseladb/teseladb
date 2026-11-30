@@ -1,0 +1,140 @@
+//! The specification of a leaf fragment (025 FR-044): it is read as it was written, an unknown function refuses it
+//! with `CommandNotSupported`, and bytes that are not a specification give an error.
+
+use teseladb_sqlexec::error::{COMMAND_NOT_SUPPORTED, code_of};
+use teseladb_sqlexec::fragment::{
+    AggregateSpec, ExprSpec, FragmentSpec, Literal, OrderSpec, OutKind, OutSpec, PartialSpec,
+    ScanSpec,
+};
+
+fn call(name: &str, args: Vec<ExprSpec>) -> ExprSpec {
+    ExprSpec::Call { name: name.to_owned(), args }
+}
+
+fn column(name: &str) -> ExprSpec {
+    ExprSpec::Column(name.to_owned())
+}
+
+/// A specification with a filter, a projection of every kind of literal, `partial` and an exchange by hash.
+fn sample(partial: Option<PartialSpec>) -> FragmentSpec {
+    FragmentSpec {
+        scan: ScanSpec {
+            collection: "shop.orders".to_owned(),
+            schema_version: 7,
+            start: vec![0, 1, 2],
+            end: vec![9, 9],
+            columns: vec!["user".to_owned(), "total".to_owned(), "at".to_owned()],
+            limit: Some(1000),
+        },
+        filter: Some(call(
+            "and",
+            vec![
+                call(">", vec![column("total"), ExprSpec::Literal(Literal::Float64(10.5))]),
+                call("not", vec![call("is_null", vec![column("user")])]),
+            ],
+        )),
+        project: vec![
+            ("user".to_owned(), column("user")),
+            (
+                "half".to_owned(),
+                call("/", vec![column("total"), ExprSpec::Literal(Literal::Int64(2))]),
+            ),
+            ("tag".to_owned(), ExprSpec::Literal(Literal::Utf8("x".to_owned()))),
+            ("none".to_owned(), ExprSpec::Literal(Literal::Null)),
+            ("raw".to_owned(), ExprSpec::Literal(Literal::Binary(vec![1, 2]))),
+            ("flag".to_owned(), ExprSpec::Literal(Literal::Boolean(true))),
+        ],
+        partial,
+        archive: true,
+        out: OutSpec {
+            kind: OutKind::Hash,
+            keys: vec![column("user")],
+            destinations: vec![(0, 0), (0, 1), (2, 3)],
+        },
+        batch_rows: 1024,
+    }
+}
+
+fn aggregate() -> PartialSpec {
+    PartialSpec::Aggregate {
+        group_by: vec![column("user")],
+        aggregates: vec![
+            AggregateSpec {
+                function: "sum".to_owned(),
+                args: vec![column("total")],
+                name: "total".to_owned(),
+            },
+            AggregateSpec {
+                function: "count".to_owned(),
+                args: Vec::new(),
+                name: "rows".to_owned(),
+            },
+        ],
+    }
+}
+
+#[test]
+fn a_specification_is_read_as_it_was_written() {
+    for partial in [
+        None,
+        Some(aggregate()),
+        Some(PartialSpec::TopK {
+            order: vec![OrderSpec { expr: column("at"), descending: true, nulls_first: false }],
+            limit: 10,
+        }),
+    ] {
+        let spec = sample(partial);
+        let bytes = spec.encode().expect("encodes");
+        assert_eq!(FragmentSpec::decode(&bytes).expect("decodes"), spec);
+    }
+    let mut gather = sample(None);
+    gather.out = OutSpec { kind: OutKind::Gather, keys: Vec::new(), destinations: vec![(1, 0)] };
+    gather.scan.limit = None;
+    gather.filter = None;
+    assert_eq!(FragmentSpec::decode(&gather.encode().expect("encodes")).expect("decodes"), gather);
+    let mut broadcast = gather.clone();
+    broadcast.out.kind = OutKind::Broadcast;
+    assert_eq!(
+        FragmentSpec::decode(&broadcast.encode().expect("encodes")).expect("decodes"),
+        broadcast
+    );
+}
+
+#[test]
+fn a_function_the_node_does_not_know_refuses_the_fragment_with_command_not_supported() {
+    let spec = sample(Some(aggregate()));
+    let known = ["and", ">", "not", "is_null", "/", "sum", "count"];
+    spec.check_functions(|name| known.contains(&name)).expect("all known");
+    let error = spec.check_functions(|name| name != "sum").expect_err("sum is unknown");
+    assert_eq!(code_of(&error), Some(COMMAND_NOT_SUPPORTED), "{error}");
+    let mut names = spec.functions();
+    names.sort_unstable();
+    assert_eq!(names, vec!["/", ">", "and", "count", "is_null", "not", "sum"]);
+}
+
+#[test]
+fn bytes_that_are_not_a_specification_give_an_error() {
+    assert!(FragmentSpec::decode(&[]).is_err());
+    assert!(FragmentSpec::decode(&[5, 0, 0, 0, 0]).is_err(), "an empty document has no scan");
+    let bytes = sample(None).encode().expect("encodes");
+    assert!(FragmentSpec::decode(&bytes[..bytes.len() - 1]).is_err());
+}
+
+fn tower(height: usize) -> ExprSpec {
+    let mut expr = column("x");
+    for _ in 1..height {
+        expr = call("not", vec![expr]);
+    }
+    expr
+}
+
+#[test]
+fn an_expression_as_tall_as_the_planner_allows_travels_and_a_taller_one_is_refused() {
+    let mut spec = sample(None);
+    spec.filter = Some(tower(1024));
+    let bytes = spec.encode().expect("a tall expression stays within the nesting BSON admits");
+    assert_eq!(FragmentSpec::decode(&bytes).expect("decodes"), spec);
+    spec.filter = Some(tower(1025));
+    let bytes = spec.encode().expect("encodes");
+    assert!(FragmentSpec::decode(&bytes).is_err());
+}
