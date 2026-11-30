@@ -173,7 +173,7 @@ pub struct StartOpts {
     pub oidc_providers: Option<String>,
     /// `--setParameter authenticationMechanisms`; empty, the reference server's default.
     pub mechanisms: Vec<teseladb_auth::sasl::SaslMechanism>,
-    /// `--archive-url` (`teseladb.archiveUrl`, 025 FR-063): the cold tier's store, checked.
+    /// `--archive-url` (`teseladb.archive.url`, 025 FR-063): the cold tier's store, checked.
     pub archive_url: Option<String>,
 }
 

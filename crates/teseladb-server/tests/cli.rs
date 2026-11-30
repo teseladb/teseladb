@@ -436,6 +436,32 @@ fn the_ports_of_the_sql_and_their_addresses() {
     }
 }
 
+/// 025 FR-063, FR-080 (`contracts/options-metrics.md`): `--archive-url` is empty and `--non-voting` off by default;
+/// both are given on the command line and in the configuration file as `teseladb.archive.url` and
+/// `teseladb.nonVoting`, and the file's old spelling `teseladb.archiveUrl` is an unknown key.
+#[test]
+fn the_archive_store_and_the_non_voting_node_on_the_line_and_in_the_file() {
+    let o = start("start --insecure");
+    assert_eq!((o.archive_url.as_deref(), o.non_voting), (None, false));
+    let o = start("start --insecure --archive-url file:///cold --non-voting");
+    assert_eq!((o.archive_url.as_deref(), o.non_voting), (Some("file:///cold"), true));
+    assert!(bad("start --insecure --archive-url ftp://x").contains("file:///"));
+    let file = |_: &std::path::Path| {
+        Ok(b"teseladb:\n  insecure: true\n  nonVoting: true\n  archive:\n    url: file:///var/cold\n".to_vec())
+    };
+    match parse_with(&args("start --config c.yaml"), &file) {
+        Ok(Command::Start(o)) => {
+            assert_eq!((o.archive_url.as_deref(), o.non_voting), (Some("file:///var/cold"), true));
+        }
+        other => panic!("{other:?}"),
+    }
+    let old = teseladb_server::config::yaml_args(b"teseladb:\n  archiveUrl: file:///var/cold\n");
+    assert!(
+        old.is_err_and(|e| e.contains("teseladb.archiveUrl")),
+        "the contract's key is teseladb.archive.url"
+    );
+}
+
 /// 013 FR-031 and FR-025: `ocspEnabled` takes `1`/`0` as well as `true`/`false`, the last one
 /// given counts, another parameter leaves it on, and in FIPS mode the mechanisms named are kept as
 /// given.
