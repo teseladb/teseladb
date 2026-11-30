@@ -365,7 +365,7 @@ fn batch_size(command: &Document) -> Option<i64> {
     }
 }
 
-/// The answer of a statement (025 FR-073, `contracts/http-arrow-flight.md`): with `columns`, the command's columns;
+/// The answer of a statement (025 FR-073, the HTTP and Flight contract of 025): with `columns`, the command's columns;
 /// `rows`, each row of batch `field` as an array of its values in the order of the columns (the command writes a key
 /// for each column, in their order); `cursor`, the cursor's public id, or `null` once the rows ended.
 fn sql_rows(reply: &Document, field: &str, columns: bool) -> Document {

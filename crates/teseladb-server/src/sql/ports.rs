@@ -5,7 +5,7 @@
 //! connection), its cursors, the tenant's limits and its errors (FR-079), and none of them runs a statement its own way.
 //!
 //! This module turns the command's reply into what each port speaks: the columns and the BSON rows into the values of
-//! the BI protocol ([`bi_value`]) and into Arrow batches ([`arrow_batch`]), and a failed reply into a SQLSTATE
+//! the BI protocol ([`bi_value`]) and into Arrow batches ([`columnar_batch`]), and a failed reply into a SQLSTATE
 //! ([`Failure::sqlstate`]) or a status of gRPC ([`Failure::grpc`]).
 
 use std::collections::VecDeque;
@@ -164,7 +164,7 @@ impl Failure {
         }
     }
 
-    /// The status of gRPC Flight SQL gives it (`contracts/http-arrow-flight.md`).
+    /// The status of gRPC Flight SQL gives it (the HTTP and Flight contract of 025).
     #[must_use]
     pub fn grpc(&self) -> Code {
         if self.labels.iter().any(|l| l == RETRYABLE) {
@@ -645,7 +645,7 @@ fn decimal_text(unscaled: i128, scale: u8) -> String {
 /// `schema-catalog.md`, and relaxed Extended JSON as text for the nested ones and intervals, which reach the ports as
 /// BSON documents.
 #[must_use]
-pub fn arrow_type(ty: &DataType) -> DataType {
+pub fn columnar_type(ty: &DataType) -> DataType {
     match ty {
         DataType::Boolean => DataType::Boolean,
         DataType::Int8
@@ -674,29 +674,29 @@ pub fn arrow_type(ty: &DataType) -> DataType {
     }
 }
 
-/// The Arrow schema a port sends the rows of `columns` with ([`arrow_type`]).
+/// The Arrow schema a port sends the rows of `columns` with ([`columnar_type`]).
 #[must_use]
-pub fn arrow_schema(columns: &[Column]) -> SchemaRef {
+pub fn columnar_schema(columns: &[Column]) -> SchemaRef {
     let fields: Vec<Field> =
-        columns.iter().map(|c| Field::new(&c.name, arrow_type(&c.data_type()), true)).collect();
+        columns.iter().map(|c| Field::new(&c.name, columnar_type(&c.data_type()), true)).collect();
     Rc::new(Schema::new(fields))
 }
 
-/// The rows of `columns` as one Arrow batch of [`arrow_schema`].
+/// The rows of `columns` as one Arrow batch of [`columnar_schema`].
 ///
 /// # Errors
 ///
 /// The error of the batch when a column does not make an array of its type.
-pub fn arrow_batch(
+pub fn columnar_batch(
     columns: &[Column],
     rows: &[Document],
 ) -> Result<RecordBatch, teseladb_columns::error::ArrowError> {
-    let schema = arrow_schema(columns);
+    let schema = columnar_schema(columns);
     let mut arrays: Vec<ArrayRef> = Vec::with_capacity(columns.len());
     for (field, column) in schema.fields().iter().zip(columns) {
         let values: Vec<&Value> =
             rows.iter().map(|r| r.get(&column.name).unwrap_or(&Value::Null)).collect();
-        arrays.push(arrow_array(field.data_type(), &values)?);
+        arrays.push(columnar_array(field.data_type(), &values)?);
     }
     RecordBatch::try_new(schema, arrays)
 }
@@ -705,8 +705,8 @@ fn present(v: &Value) -> bool {
     !matches!(v, Value::Null | Value::Undefined)
 }
 
-/// The values of a column as an array of `ty` (one of [`arrow_type`]'s).
-fn arrow_array(
+/// The values of a column as an array of `ty` (one of [`columnar_type`]'s).
+fn columnar_array(
     ty: &DataType,
     values: &[&Value],
 ) -> Result<ArrayRef, teseladb_columns::error::ArrowError> {
@@ -934,7 +934,7 @@ mod tests {
     }
 
     #[test]
-    fn rows_become_one_arrow_batch_of_the_ports_schema() {
+    fn rows_become_one_columnar_batch_of_the_ports_schema() {
         let columns = vec![
             col("n", "Int64"),
             col("t", "Decimal128(10, 2)"),
@@ -954,7 +954,7 @@ mod tests {
                 .with("at", Value::Null)
                 .with("doc", Value::Null),
         ];
-        let batch = arrow_batch(&columns, &rows).unwrap();
+        let batch = columnar_batch(&columns, &rows).unwrap();
         assert_eq!(batch.num_rows(), 2);
         assert_eq!(batch.schema().field(0).data_type(), &DataType::Int64);
         assert_eq!(batch.schema().field(1).data_type(), &DataType::Decimal128(10, 2));

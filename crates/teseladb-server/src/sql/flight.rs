@@ -45,8 +45,8 @@ use teseladb_sqlwire::flight::service::{
 };
 
 use super::ports::{
-    self, Column, Cursor, Failure, NO_DATABASE, Started, arrow_batch, arrow_schema, describe_text,
-    is_query,
+    self, Column, Cursor, Failure, NO_DATABASE, Started, columnar_batch, columnar_schema,
+    describe_text, is_query,
 };
 use crate::backend::{NodeHandle, ServerBackend};
 use crate::client_listener::NodeState;
@@ -652,7 +652,7 @@ fn quoted(name: &str) -> String {
 
 impl FlightEngine for NodeFlight {
     fn describe(&mut self, sql: &str) -> Result<SchemaRef, Status> {
-        self.columns(sql).map(|c| arrow_schema(&c)).map_err(|f| status_of(&f))
+        self.columns(sql).map(|c| columnar_schema(&c)).map_err(|f| status_of(&f))
     }
 
     fn run(&mut self, sql: &str) -> Result<Batches, Status> {
@@ -710,7 +710,7 @@ impl FlightEngine for NodeFlight {
                 let columns = match self.start(&describe_text(&text)) {
                     Ok(mut started) => {
                         started.cursor.close(&mut *self.exec.borrow_mut());
-                        arrow_schema(&started.columns)
+                        columnar_schema(&started.columns)
                     }
                     Err(_) => Rc::new(Schema::empty()),
                 };
@@ -752,7 +752,7 @@ impl Iterator for BatchIter {
                     return Some(Err(status_of(&f)));
                 }
                 Ok(rows) if rows.is_empty() => self.done = !self.cursor.is_open(),
-                Ok(rows) => return Some(arrow_batch(&self.columns, &rows).map_err(internal)),
+                Ok(rows) => return Some(columnar_batch(&self.columns, &rows).map_err(internal)),
             }
         }
         None

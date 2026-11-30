@@ -453,7 +453,7 @@ pub const SQL_NO_DATABASE: &str = "admin";
 /// The rows of the first batch of `POST /v1/sql` without `batchSize`.
 pub const SQL_FIRST_BATCH: i64 = 101;
 
-/// The `sql` command of `POST /v1/sql` (025 FR-073, `contracts/http-arrow-flight.md`): `sql`, `parameters` (Extended
+/// The `sql` command of `POST /v1/sql` (025 FR-073, the HTTP and Flight contract of 025): `sql`, `parameters` (Extended
 /// JSON v2 values for `$1`, `$2`…), `database`, `batchSize`, `maxTimeMS`, `readConcern` and `readPreference`.
 ///
 /// # Errors

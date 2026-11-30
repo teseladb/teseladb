@@ -17,12 +17,12 @@ use teseladb_rest::commands::Shape;
 use teseladb_rest::media::{ARROW_STREAM, Format, decode, request_format, wants_arrow};
 use teseladb_rest::routes::BASE;
 
-use super::ports::{Column, Cursor, Started, arrow_batch, arrow_schema, started};
+use super::ports::{Column, Cursor, Started, columnar_batch, columnar_schema, started};
 use crate::rest_executor::NodeExecutor;
 
 /// Whether `request` asks `POST /v1/sql` for the Arrow stream.
 #[must_use]
-pub fn wants_arrow_stream(request: &Request) -> bool {
+pub fn wants_columnar_stream(request: &Request) -> bool {
     let path = request.target.split('?').next().unwrap_or_default();
     request.method == "POST"
         && path.strip_prefix(BASE) == Some("/sql")
@@ -33,11 +33,11 @@ pub fn wants_arrow_stream(request: &Request) -> bool {
 fn encoded(columns: &[Column], rows: &[Document], with_schema: bool) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     if with_schema {
-        let schema = arrow_schema(columns);
+        let schema = columnar_schema(columns);
         schema_message(&schema).map_err(|e| e.to_string())?.encapsulate(&mut out);
     }
     if !rows.is_empty() {
-        let batch = arrow_batch(columns, rows).map_err(|e| e.to_string())?;
+        let batch = columnar_batch(columns, rows).map_err(|e| e.to_string())?;
         for m in batch_messages(&batch).map_err(|e| e.to_string())? {
             m.encapsulate(&mut out);
         }
