@@ -16,14 +16,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use teseladb_bson::Document;
-use teseladb_columns::datatypes::SchemaRef;
 use teseladb_io::engine::answer;
 use teseladb_sqlexec::operator::Batch;
 use teseladb_sqlplan::common::SqlError;
 use teseladb_wire::commands::sql::{
-    Opened, Runner, SqlAnswer, SqlJob, SqlLimits, SqlPart, SqlRows, SqlStream, SqlWant,
-    arrow_documents, arrow_schema, arrow_schema_document, columns_of, command_error, open_job,
-    rows_of,
+    Opened, Runner, SqlAnswer, SqlJob, SqlLimits, SqlPart, SqlRows, SqlShape, SqlStream, SqlWant,
+    command_error, open_job,
 };
 use teseladb_wire::error::{CommandError, INTERNAL_ERROR};
 
@@ -193,35 +191,27 @@ fn port_columns(columns: &[(String, String)]) -> Vec<Column> {
 fn rows_of_plan(
     opened: Opened,
     temp: Option<Arc<TempStore>>,
-) -> Result<Result<(Vec<(String, String)>, SchemaRef, Rows), SqlAnswer>, CommandError> {
-    let shaped = |schema: &SchemaRef| {
-        let columns = columns_of(schema);
-        let arrow = arrow_schema(schema, &columns);
-        (columns, arrow)
-    };
+) -> Result<Result<(SqlShape, Rows), SqlAnswer>, CommandError> {
     Ok(Ok(match opened {
         Opened::Answer(answer) if answer.explained.is_some() => return Ok(Err(answer)),
         Opened::Answer(answer) => {
             // Rows made as documents while the plan was made: in Arrow they take the types the ports announce.
             let columns = port_columns(&answer.columns);
-            let arrow = ports::arrow_schema(&columns);
-            (answer.columns, arrow, Rows::Documents(answer.rows.into(), columns))
+            let shape = SqlShape::with(answer.columns, ports::arrow_schema(&columns));
+            (shape, Rows::Documents(answer.rows.into(), columns))
         }
         Opened::Batches { schema, batches } => {
-            let (columns, arrow) = shaped(&schema);
-            (columns, arrow, Rows::Batches(batches.into()))
+            (SqlShape::of(&schema), Rows::Batches(batches.into()))
         }
         Opened::Tree { root, env } => {
             let drive = Drive::in_temp(root, env, temp).map_err(|e| command_error(&e))?;
-            let (columns, arrow) = shaped(&drive.schema());
-            (columns, arrow, Rows::Tree(Some(drive)))
+            (SqlShape::of(&drive.schema()), Rows::Tree(Some(drive)))
         }
         Opened::Running { schema, rows } => {
             let run = rows.downcast::<SpreadRun>().map_err(|_| {
                 CommandError::new(INTERNAL_ERROR, "a statement opened by another runner")
             })?;
-            let (columns, arrow) = shaped(&schema);
-            (columns, arrow, Rows::Spread(run))
+            (SqlShape::of(&schema), Rows::Spread(run))
         }
     }))
 }
@@ -237,7 +227,7 @@ pub fn serve(
 ) {
     let Serving { permit, limit, options, temp } = serving;
     let planned = open_job(job, runner).and_then(|opened| rows_of_plan(opened, temp));
-    let (columns, arrow, rows) = match planned {
+    let (shape, rows) = match planned {
         Err(e) => {
             metrics::finished(metrics::Port::Wire, false);
             let _ = head.send(Err(e));
@@ -251,8 +241,9 @@ pub fn serve(
         Ok(Ok(planned)) => planned,
     };
     OPEN.fetch_add(1, Ordering::Relaxed);
-    let mut statement = Statement { rows, columns, arrow, schema_given: false, options };
-    let failed = if head.send(Ok(Head::Stream { columns: statement.columns.clone() })).is_err() {
+    let mut statement = Statement { rows, shape, options };
+    let columns = statement.shape.columns.clone();
+    let failed = if head.send(Ok(Head::Stream { columns })).is_err() {
         None
     } else {
         statement.answer_asks(asks, permit, limit)
@@ -265,10 +256,7 @@ pub fn serve(
 /// A statement whose thread answers its cursor's asks.
 struct Statement {
     rows: Rows,
-    columns: Vec<(String, String)>,
-    arrow: SchemaRef,
-    /// Whether the schema's message went with an ask for Arrow.
-    schema_given: bool,
+    shape: SqlShape,
     options: StepOptions,
 }
 
@@ -324,34 +312,24 @@ impl Statement {
         }
         control.check()?;
         let (given, done) = self.rows.next(control, self.options)?;
-        let mut documents = Vec::new();
-        if want.arrow && !self.schema_given {
-            documents.push(arrow_schema_document(&self.arrow).map_err(sql_error)?);
-            self.schema_given = true;
-        }
         match given {
-            None => {}
+            None => self.shape.part(want, None, done).map_err(sql_error),
             Some(Given::Batch(batch)) => {
                 ROWS_PRODUCED.fetch_add(batch.num_rows() as u64, Ordering::Relaxed);
-                let made = if want.arrow {
-                    arrow_documents(&batch, &self.arrow)
-                } else {
-                    rows_of(&batch, &self.columns)
-                };
-                documents.extend(made.map_err(sql_error)?);
+                self.shape.part(want, Some(&batch), done).map_err(sql_error)
             }
             Some(Given::Documents(rows, columns)) => {
                 ROWS_PRODUCED.fetch_add(rows.len() as u64, Ordering::Relaxed);
                 if want.arrow {
                     let batch = ports::arrow_batch(&columns, &rows)
                         .map_err(|e| SqlError::Internal(e.to_string()))?;
-                    documents.extend(arrow_documents(&batch, &self.arrow).map_err(sql_error)?);
-                } else {
-                    documents.extend(rows);
+                    return self.shape.part(want, Some(&batch), done).map_err(sql_error);
                 }
+                let mut part = self.shape.part(want, None, done).map_err(sql_error)?;
+                part.documents.extend(rows);
+                Ok(part)
             }
         }
-        Ok(SqlPart { documents, done })
     }
 }
 

@@ -1497,6 +1497,63 @@ pub fn arrow_documents(batch: &Batch, schema: &SchemaRef) -> Result<Vec<Document
     Ok(out)
 }
 
+/// How a statement's batches go to its cursor: its columns for the rows, its Arrow schema for the messages, and
+/// whether the schema's message went already (FR-073, FR-074, FR-076).
+#[derive(Debug, Clone)]
+pub struct SqlShape {
+    /// The names, made unique, and the types of its columns.
+    pub columns: Vec<(String, String)>,
+    /// The schema of its Arrow messages.
+    pub arrow: SchemaRef,
+    schema_given: bool,
+}
+
+impl SqlShape {
+    /// The shape of a result of `schema` ([`columns_of`], [`arrow_schema`]).
+    #[must_use]
+    pub fn of(schema: &Schema) -> SqlShape {
+        let columns = columns_of(schema);
+        let arrow = arrow_schema(schema, &columns);
+        SqlShape { columns, arrow, schema_given: false }
+    }
+
+    /// The shape of a result with `columns`, whose Arrow messages have schema `arrow`.
+    #[must_use]
+    pub fn with(columns: Vec<(String, String)>, arrow: SchemaRef) -> SqlShape {
+        SqlShape { columns, arrow, schema_given: false }
+    }
+
+    /// The answer to an ask `want` with `batch` (none: no rows), `done` once nothing follows: its rows as documents,
+    /// or its Arrow messages, after the schema's at the first ask for Arrow. An ask that takes nothing gives nothing.
+    ///
+    /// # Errors
+    ///
+    /// `BadValue` for a value without a BSON form; `InternalError` for a type the Arrow format does not write.
+    pub fn part(
+        &mut self,
+        want: SqlWant,
+        batch: Option<&Batch>,
+        done: bool,
+    ) -> Result<SqlPart, CommandError> {
+        if want.empty {
+            return Ok(SqlPart::default());
+        }
+        let mut documents = Vec::new();
+        if want.arrow && !self.schema_given {
+            documents.push(arrow_schema_document(&self.arrow)?);
+            self.schema_given = true;
+        }
+        if let Some(batch) = batch {
+            if want.arrow {
+                documents.extend(arrow_documents(batch, &self.arrow)?);
+            } else {
+                documents.extend(rows_of(batch, &self.columns)?);
+            }
+        }
+        Ok(SqlPart { documents, done })
+    }
+}
+
 fn arrow_halves(batch: &RecordBatch, out: &mut Vec<Document>) -> Result<(), CommandError> {
     let mut bytes = Vec::new();
     for message in teseladb_columns::ipc::batch_messages(batch).map_err(arrow_error)? {
@@ -1508,8 +1565,22 @@ fn arrow_halves(batch: &RecordBatch, out: &mut Vec<Document>) -> Result<(), Comm
         return Ok(());
     }
     let half = rows / 2;
-    arrow_halves(&batch.slice(0, half), out)?;
-    arrow_halves(&batch.slice(half, rows - half), out)
+    arrow_halves(&compacted(batch, 0, half)?, out)?;
+    arrow_halves(&compacted(batch, half, rows - half)?, out)
+}
+
+/// Rows `offset..offset + len` of `batch` in buffers of their own: a slice would keep, and the writer write, the
+/// buffers of the whole batch.
+fn compacted(batch: &RecordBatch, offset: usize, len: usize) -> Result<RecordBatch, CommandError> {
+    use teseladb_columns::data::transform::MutableArrayData;
+    let mut columns = Vec::with_capacity(batch.num_columns());
+    for column in batch.columns() {
+        let data = column.to_data();
+        let mut copy = MutableArrayData::new(vec![&data], false, len);
+        copy.try_extend(0, offset, offset + len).map_err(arrow_error)?;
+        columns.push(teseladb_columns::array::make_array(copy.freeze()));
+    }
+    RecordBatch::try_new(batch.schema(), columns).map_err(arrow_error)
 }
 
 /// The BSON value of row `row` of `array` (`contracts/sql-command.md`, types of the result).
