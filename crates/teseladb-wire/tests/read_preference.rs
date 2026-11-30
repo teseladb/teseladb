@@ -148,3 +148,36 @@ fn it_is_checked_in_the_order_of_the_fields() {
         "Enumeration value 'zz' for field 'readConcern.level' is not a valid value."
     );
 }
+
+/// Lane R8: `linearizable` reads the primary only (the reference's documentation); a read
+/// preference that sends it to a secondary answers `NotWritablePrimary` (10107), as the secondary
+/// does. `primary` and `primaryPreferred` read the primary; the `sql` command reads the leaders.
+#[test]
+fn a_linearizable_read_with_a_preference_for_secondaries_is_refused_with_not_writable_primary() {
+    use teseladb_wire::generic::{LINEARIZABLE_ON_NON_PRIMARY, linearizable_on_secondary};
+    let with = |name: &str, mode: &str| {
+        let cmd = d(&[
+            (name, s("c")),
+            ("readConcern", Value::Document(d(&[("level", s("linearizable"))]))),
+            ("$readPreference", Value::Document(d(&[("mode", s(mode))]))),
+        ]);
+        linearizable_on_secondary(name, &parse(&cmd, name).unwrap())
+            .map(|e| (e.code.code, e.errmsg))
+    };
+    for mode in ["secondary", "secondaryPreferred", "nearest"] {
+        let refused = Some((10107, LINEARIZABLE_ON_NON_PRIMARY.to_owned()));
+        assert_eq!(with("find", mode), refused, "{mode}");
+        assert_eq!(with("aggregate", mode), refused, "{mode}");
+        assert_eq!(with("sql", mode), None, "{mode}: the sql command reads the leaders");
+    }
+    for mode in ["primary", "primaryPreferred"] {
+        assert_eq!(with("find", mode), None, "{mode}");
+    }
+    // Another level on a secondary is not refused.
+    let local = d(&[
+        ("find", s("c")),
+        ("readConcern", Value::Document(d(&[("level", s("local"))]))),
+        ("$readPreference", Value::Document(d(&[("mode", s("secondary"))]))),
+    ]);
+    assert_eq!(linearizable_on_secondary("find", &parse(&local, "find").unwrap()), None);
+}

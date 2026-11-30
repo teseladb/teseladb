@@ -403,6 +403,31 @@ pub struct Generic {
 /// The read preference argument.
 const READ_PREFERENCE: &str = "$readPreference";
 
+/// `errmsg` of a `linearizable` read sent to a node that is not the primary (the reference server's
+/// `NotWritablePrimary`).
+pub const LINEARIZABLE_ON_NON_PRIMARY: &str =
+    "cannot satisfy linearizable read concern on non-primary node";
+
+/// The error of command `name` read with `linearizable` and a read preference that sends it to a
+/// secondary (`secondary`, `secondaryPreferred`, `nearest`): the reference reads `linearizable`
+/// on the primary only, and the secondary the router targets answers `NotWritablePrimary` (10107).
+/// `primary` and `primaryPreferred` read the primary. The `sql` command is not refused: its
+/// `linearizable` statements read the leaders whatever the preference (025 FR-081).
+pub fn linearizable_on_secondary(name: &str, generic: &Generic) -> Option<CommandError> {
+    use crate::concerns::Level;
+    use teseladb_router::read_pref::Mode;
+    if name == crate::commands::sql::SQL {
+        return None;
+    }
+    let linearizable =
+        generic.read.as_ref().is_some_and(|rc| rc.level == Some(Level::Linearizable));
+    let on_secondary = generic.read_pref.as_ref().is_some_and(|p| {
+        matches!(p.mode, Mode::Secondary | Mode::SecondaryPreferred | Mode::Nearest)
+    });
+    (linearizable && on_secondary)
+        .then(|| CommandError::new(crate::error::NOT_WRITABLE_PRIMARY, LINEARIZABLE_ON_NON_PRIMARY))
+}
+
 /// The numeric types of `maxStalenessSeconds`, in the order the reference router 9.0.4 names them.
 const STALENESS_TYPES: [&str; 4] = ["int", "long", "double", "decimal"];
 

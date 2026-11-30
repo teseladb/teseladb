@@ -11,6 +11,7 @@ use teseladb_wire::error::{CommandError, INTERNAL_ERROR};
 
 use super::{CORE_SCAN_PART, ServerBackend, next_from};
 use crate::data_wire::{RemoteReply, RemoteReq};
+use crate::routes::NodeTags;
 
 impl ServerBackend {
     /// Lets this backend's scans at its read mark read this node's replica of each range (025 T074b): `Some(leader_ok)`
@@ -39,6 +40,7 @@ impl ServerBackend {
         leader_ok: bool,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CommandError> {
         let me = self.h.node;
+        let tags = self.h.routes.tags();
         let mut rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         let mut from = start.to_vec();
         while from.as_slice() < end && rows.len() < limit {
@@ -50,7 +52,7 @@ impl ServerBackend {
                 false => e.end.clone(),
             };
             let build = |e: &RouteEntry, _| {
-                replica_scan(me, e, (from.clone(), stop(e), left), at, leader_ok)
+                replica_scan((me, tags.as_ref()), e, (from.clone(), stop(e), left), at, leader_ok)
             };
             match self.data(&from, true, build)? {
                 (e, RemoteReply::Rows(more)) => {
@@ -66,16 +68,29 @@ impl ServerBackend {
     }
 }
 
-/// The scan of `[start, end)` of range `e` at `at` on the replica of node `me`, then on the range's leader when
-/// `leader_ok` (the candidates of 007's follower scan, with the statement's mark).
+/// The scan of `[start, end)` of range `e` at `at` on the replica of node `me`; when that replica has not closed the
+/// mark yet, on another follower of the range with the same tags as `me` (lane R8: the coordinator placed the
+/// fragment on `me` for the preference's tags, which a node with the same tags matches too), the first of them that
+/// closed it serving it; then on the range's leader when `leader_ok` (the candidates of 007's follower scan, with the
+/// statement's mark). When none serves, the caller asks again until one has closed it or the statement's time ends.
 pub(crate) fn replica_scan(
-    me: NodeId,
+    (me, tags): (NodeId, &NodeTags),
     e: &RouteEntry,
     (start, end, limit): (Vec<u8>, Vec<u8>, u32),
     at: Hlc,
     leader_ok: bool,
 ) -> RemoteReq {
+    let tags_of = |n: &NodeId| tags.get(n).map_or(&[][..], Vec::as_slice);
     let mut nodes = vec![(me, leader_ok)];
+    // A learner of a non-voting node waits for its own closed mark (025 FR-081): only a voting follower passes on.
+    if e.voters.contains(&me) {
+        nodes.extend(
+            e.voters
+                .iter()
+                .filter(|n| **n != me && e.leader_hint != Some(**n) && tags_of(n) == tags_of(&me))
+                .map(|n| (*n, leader_ok)),
+        );
+    }
     if leader_ok && let Some(leader) = e.leader_hint.filter(|leader| *leader != me) {
         nodes.push((leader, true));
     }
@@ -119,20 +134,53 @@ mod tests {
         }
     }
 
+    fn span() -> (Vec<u8>, Vec<u8>, u32) {
+        (vec![1], vec![2], 10)
+    }
+
+    /// Lane R8: under `secondary`, a fragment whose own replica has not closed the mark is served by another follower
+    /// of the range, never by the leader.
     #[test]
-    fn a_secondary_fragment_reads_only_its_own_replica() {
+    fn a_secondary_fragment_reads_its_own_replica_then_the_other_followers_never_the_leader() {
         let at = Hlc { physical: 9, logical: 1 };
-        let r = replica_scan(NodeId(2), &entry(Some(1)), (vec![1], vec![2], 10), at, false);
+        let none = NodeTags::new();
+        let r = replica_scan((NodeId(2), &none), &entry(Some(1)), span(), at, false);
+        assert_eq!(nodes(&r), vec![(NodeId(2), false), (NodeId(3), false)]);
+    }
+
+    /// A follower whose tags differ from the fragment's node's may not match the preference's tags: not asked.
+    #[test]
+    fn a_secondary_fragment_passes_only_to_followers_with_the_tags_of_its_node() {
+        let at = Hlc { physical: 9, logical: 1 };
+        let dc = |name: &str| vec![("dc".to_owned(), name.to_owned())];
+        let mut tags = NodeTags::new();
+        tags.insert(NodeId(2), dc("east"));
+        tags.insert(NodeId(3), dc("west"));
+        let r = replica_scan((NodeId(2), &tags), &entry(Some(1)), span(), at, false);
         assert_eq!(nodes(&r), vec![(NodeId(2), false)]);
+        tags.insert(NodeId(3), dc("east"));
+        let r = replica_scan((NodeId(2), &tags), &entry(Some(1)), span(), at, false);
+        assert_eq!(nodes(&r), vec![(NodeId(2), false), (NodeId(3), false)]);
+    }
+
+    /// FR-081: a learner of a non-voting node (not a voter of the range) waits for its own closed mark.
+    #[test]
+    fn a_learner_fragment_reads_only_its_own_replica() {
+        let at = Hlc { physical: 9, logical: 1 };
+        let none = NodeTags::new();
+        let r = replica_scan((NodeId(4), &none), &entry(Some(1)), span(), at, false);
+        assert_eq!(nodes(&r), vec![(NodeId(4), false)]);
     }
 
     #[test]
-    fn a_secondary_preferred_fragment_falls_back_on_the_leader_at_the_same_mark() {
+    fn a_secondary_preferred_fragment_falls_back_on_the_followers_then_the_leader_at_the_same_mark()
+    {
         let at = Hlc { physical: 9, logical: 1 };
-        let r = replica_scan(NodeId(2), &entry(Some(1)), (vec![1], vec![2], 10), at, true);
-        assert_eq!(nodes(&r), vec![(NodeId(2), true), (NodeId(1), true)]);
-        // A node that leads the range is its own last resort.
-        let r = replica_scan(NodeId(1), &entry(Some(1)), (vec![1], vec![2], 10), at, true);
-        assert_eq!(nodes(&r), vec![(NodeId(1), true)]);
+        let none = NodeTags::new();
+        let r = replica_scan((NodeId(2), &none), &entry(Some(1)), span(), at, true);
+        assert_eq!(nodes(&r), vec![(NodeId(2), true), (NodeId(3), true), (NodeId(1), true)]);
+        // A node that leads the range serves it first.
+        let r = replica_scan((NodeId(1), &none), &entry(Some(1)), span(), at, true);
+        assert_eq!(nodes(&r), vec![(NodeId(1), true), (NodeId(2), true), (NodeId(3), true)]);
     }
 }

@@ -79,6 +79,18 @@ fn main() {
                 "the_counters_of_a_fragment_that_ends_without_them_are_left_out",
                 the_counters_of_a_fragment_that_ends_without_them_are_left_out,
             ),
+            (
+                "a_linearizable_statement_with_a_secondary_preference_sees_the_write_confirmed_before_it",
+                a_linearizable_statement_with_a_secondary_preference_sees_the_write_confirmed_before_it,
+            ),
+            (
+                "a_causal_statement_on_followers_reads_at_its_after_cluster_time_without_waiting_for_the_clock",
+                a_causal_statement_on_followers_reads_at_its_after_cluster_time_without_waiting_for_the_clock,
+            ),
+            (
+                "a_time_series_gives_its_measurements_not_its_buckets",
+                a_time_series_gives_its_measurements_not_its_buckets,
+            ),
         ],
         &[("node", |a| config(a.join.clone()))],
     );
@@ -661,6 +673,131 @@ fn the_counters_of_a_fragment_that_ends_without_them_are_left_out() {
     assert_eq!((leaf.rows, leaf.steps), (12, 4));
     assert_eq!(counters.peak(0), Some(512));
     assert_eq!(counters.peak(stages.coordinator()), Some(64));
+}
+
+/// A cluster of three node processes, the first one first, with the collection `events` of the load.
+#[cfg(target_os = "linux")]
+fn three_loaded_nodes() -> Vec<teseladb_server::procs::NodeProc> {
+    let first = start_self("node", &[], None, &[]);
+    assert!(first.wait_ready(READY), "the first node did not start");
+    let seed = vec![first.peer_addr().to_string()];
+    let mut nodes = vec![first];
+    for _ in 0..2 {
+        let p = start_self("node", &seed, None, &[]);
+        assert!(p.wait_ready(READY), "a node did not join");
+        nodes.push(p);
+    }
+    load(&nodes[0]);
+    nodes
+}
+
+/// The `sql` command of `text` with the read concern `concern` and the read preference of mode `mode`.
+#[cfg(target_os = "linux")]
+fn on_replicas(text: &str, concern: Document, mode: &str) -> Document {
+    Document::new()
+        .with("sql", text)
+        .with("batchSize", 100_000)
+        .with("readConcern", concern)
+        .with("$readPreference", Document::new().with("mode", mode))
+}
+
+/// FR-081 (lane R8): a `linearizable` statement reads the leaders whatever its read preference, as in the router: a
+/// write the majority confirmed just before it is in its rows, which the followers at a mark the leaders closed
+/// seconds before would lack.
+#[cfg(target_os = "linux")]
+fn a_linearizable_statement_with_a_secondary_preference_sees_the_write_confirmed_before_it() {
+    let nodes = three_loaded_nodes();
+    let mut c = Client::new(&nodes[0]);
+    let insert = Document::new()
+        .with("insert", "events")
+        .with("documents", docs(ROWS..ROWS + 1))
+        .with("writeConcern", Document::new().with("w", "majority"));
+    let r = c.run(DB, insert);
+    assert!(ok(&r), "{r:?}");
+    let want = vec![Value::Document(Document::new().with("n", Value::Int64(i64::from(ROWS) + 1)))];
+    for mode in ["secondary", "secondaryPreferred", "nearest"] {
+        let concern = Document::new().with("level", "linearizable");
+        let r = c.run(DB, on_replicas("SELECT count(*) AS n FROM events", concern, mode));
+        assert!(ok(&r), "{mode}: {r:?}");
+        assert_eq!(batch(&r, "firstBatch"), want, "{mode}: the write confirmed before it");
+    }
+    assert!(nodes.into_iter().map(|p| p.stop()).all(|s| s.success()));
+}
+
+/// FR-023 (lane R8): a statement of a causal session on followers reads at its `afterClusterTime`, or at a later mark
+/// the leaders closed, not at the clock now: once the followers closed past the session's last write, it is served
+/// at once, with that write, instead of waiting for the leaders' lag on every statement.
+#[cfg(target_os = "linux")]
+fn a_causal_statement_on_followers_reads_at_its_after_cluster_time_without_waiting_for_the_clock() {
+    let nodes = three_loaded_nodes();
+    let mut c = Client::new(&nodes[0]);
+    let insert = Document::new()
+        .with("insert", "events")
+        .with("documents", docs(ROWS..ROWS + 1))
+        .with("writeConcern", Document::new().with("w", "majority"));
+    let r = c.run(DB, insert);
+    assert!(ok(&r), "{r:?}");
+    let then = r.get("operationTime").cloned().expect("the insert's operation time");
+    let lag = Duration::from_millis(teseladb_server::sql::replica::REPLICA_LAG_MS);
+    std::thread::sleep(lag + Duration::from_millis(500));
+    let concern = Document::new().with("level", "local").with("afterClusterTime", then);
+    let sql = on_replicas("SELECT count(*) AS n FROM events", concern, "secondary");
+    let want = vec![Value::Document(Document::new().with("n", Value::Int64(i64::from(ROWS) + 1)))];
+    // The ranges get their followers and the followers their closed marks a moment after the cluster forms.
+    let end = Instant::now() + READY + lag;
+    loop {
+        let r = c.run(DB, sql.clone());
+        if ok(&r) && batch(&r, "firstBatch") == want {
+            break;
+        }
+        assert!(Instant::now() < end, "the followers never served the session's write: {r:?}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    // Followers that closed past the write serve the next statement well within the leaders' lag.
+    let began = Instant::now();
+    let r = c.run(DB, sql);
+    let took = began.elapsed();
+    assert!(ok(&r), "{r:?}");
+    assert_eq!(batch(&r, "firstBatch"), want, "the session's write");
+    assert!(took < lag, "the statement waited {took:?}, as long as the leaders' lag {lag:?}");
+    assert!(nodes.into_iter().map(|p| p.stop()).all(|s| s.success()));
+}
+
+/// Lane R8: a time series is read through its measurements, which the command unpacks from its
+/// buckets, also on a node whose collections have ranges: no leaf fragment reads its buckets as rows.
+#[cfg(target_os = "linux")]
+fn a_time_series_gives_its_measurements_not_its_buckets() {
+    let node =
+        Node::start(NodeConfig { cores: Some(4), ..config(Vec::new()) }, DiskPlace::Memory, None)
+            .expect("a node");
+    assert!(node.wait_ready(READY));
+    let mut c = Client::new(&node);
+    let create = Document::new()
+        .with("create", "readings")
+        .with("timeseries", Document::new().with("timeField", "t"));
+    let r = c.run(DB, create);
+    assert!(ok(&r), "{r:?}");
+    const DAY_MS: i64 = 86_400_000;
+    let measurements: Vec<Value> = (0..5_i64)
+        .map(|i| {
+            Value::Document(
+                Document::new()
+                    .with("t", Value::DateTime(1_700_000_000_000 + i * 60_000))
+                    .with("m", Value::Int64(i)),
+            )
+        })
+        .chain(std::iter::once(Value::Document(
+            Document::new()
+                .with("t", Value::DateTime(1_700_000_000_000 + 30 * DAY_MS))
+                .with("m", Value::Int64(5)),
+        )))
+        .collect();
+    let r = c.run(DB, Document::new().with("insert", "readings").with("documents", measurements));
+    assert!(ok(&r), "{r:?}");
+    let got = rows(&mut c, "SELECT count(*) AS n, sum(m) AS s FROM readings");
+    let want = Document::new().with("n", Value::Int64(6)).with("s", Value::Int64(15));
+    assert_eq!(got, Ok(vec![want]), "the six measurements, not their buckets");
+    node.stop();
 }
 
 /// The tests run on Linux only (D-177): elsewhere the program does nothing.

@@ -52,7 +52,8 @@ use teseladb_sqlexec::stage::{RangeInfo, StagedPlan};
 use teseladb_sqlplan::common::{Result, SqlError, TableReference};
 use teseladb_types::{Bytes, GroupId, NodeId};
 use teseladb_wire::commands::Backend;
-use teseladb_wire::commands::sql::SqlJob;
+use teseladb_wire::commands::sql::{SqlJob, TableData};
+use teseladb_wire::error::CommandError;
 
 use crate::backend::ServerBackend;
 use crate::routes::{NodeTags, SharedRoutes};
@@ -205,16 +206,15 @@ fn table_of(reference: &TableReference, database: &str) -> Option<TableName> {
 /// The ranges of the keys `[start, end)` as `backend`'s routing table cuts them, each on its leader, or, with a read
 /// preference that reads replicas (T074b), on the replica the preference picks. A statement that came to a non-voting
 /// node or whose preference names tags (`learners`, 025 FR-081) reads, before any of those, the learner replica of a
-/// non-voting node of the tags where the range has one.
+/// non-voting node of the tags where the range has one. `prefer` is [`replica::replica_preference`]'s.
 fn ranges_of(
     backend: &ServerBackend,
-    (me, learners): (NodeId, Option<&replica::LearnerAsk<'_>>),
+    (me, learners, prefer): (NodeId, Option<&replica::LearnerAsk<'_>>, Option<&ReadPreference>),
     start: &[u8],
     end: &[u8],
 ) -> Vec<RangePlace> {
     let mut out = Vec::new();
     let mut from = start.to_vec();
-    let prefer = backend.read_preference().filter(|p| replica::reads_replicas(Some(p)).is_some());
     let tags = prefer.map(|_| backend.node_tags());
     while from.as_slice() < end {
         let Some(entry) = backend.routes().lookup(&from) else { break };
@@ -267,7 +267,12 @@ fn range_rows(backend: &mut ServerBackend, coll: (u32, u32), range: &RangePlace)
 }
 
 /// Where the tables of `job` are, read with `backend` (the command's), with the mark its reads are at.
-pub fn placement(backend: &mut ServerBackend, job: &SqlJob) -> Placement {
+///
+/// # Errors
+///
+/// What a range's leader answered when a `linearizable` statement asked it for its mark (a leadership it could not
+/// confirm within the statement's time).
+pub fn placement(backend: &mut ServerBackend, job: &SqlJob) -> Result<Placement, CommandError> {
     let me = backend.node_id();
     // A statement that came to a non-voting node, or whose preference names tags, reads the learners of the
     // non-voting nodes of those tags (025 FR-081).
@@ -275,16 +280,23 @@ pub fn placement(backend: &mut ServerBackend, job: &SqlJob) -> Placement {
     let all_tags = backend.node_tags();
     let pref = backend.read_preference().cloned();
     let own_tags = all_tags.get(&me).cloned().unwrap_or_default();
+    let linearizable = matches!(job.concern, ReadConcern::Linearizable);
     let ask = replica::LearnerAsk {
         here: Coordinator { node: me, non_voting: non_voting.contains(&me), tags: &own_tags },
         pref: pref.as_ref(),
-        linearizable: matches!(job.concern, ReadConcern::Linearizable),
+        linearizable,
         non_voting: non_voting.as_slice(),
         tags: &all_tags,
     };
     let learners = ask.applies().then_some(&ask);
+    // `linearizable` reads the leaders whatever the preference (FR-081).
+    let prefer = replica::replica_preference(pref.as_ref(), linearizable);
     let mut tables = BTreeMap::new();
     for table in &job.tables {
+        // The measurements of a time series were read and unpacked by the command: no fragment reads its buckets.
+        if matches!(table.data, TableData::Documents(_)) {
+            continue;
+        }
         let ns = Namespace { db: table.name.database.clone(), coll: table.name.collection.clone() };
         let Ok(Some(entry)) = backend.collection(&ns) else { continue };
         let (start, end) = teseladb_wire::commands::query::documents_of(&entry);
@@ -292,7 +304,7 @@ pub fn placement(backend: &mut ServerBackend, job: &SqlJob) -> Placement {
             .unwrap_or_else(|| vec![(start, end)]);
         let mut ranges: Vec<RangePlace> = spans
             .iter()
-            .flat_map(|(start, end)| ranges_of(backend, (me, learners), start, end))
+            .flat_map(|(start, end)| ranges_of(backend, (me, learners, prefer), start, end))
             .collect();
         if counts_rows(job.tables.len()) {
             for range in &mut ranges {
@@ -305,19 +317,23 @@ pub fn placement(backend: &mut ServerBackend, job: &SqlJob) -> Placement {
         tables.insert(table.name.clone(), TablePlace { collection, schema_version, ranges });
     }
     let nodes = tables.values().flat_map(|table| table.ranges.iter().map(|range| range.node));
-    let replica = replica::replicas_read(
-        nodes,
-        non_voting.as_slice(),
-        replica::reads_replicas(pref.as_ref()),
-    );
+    let replica =
+        replica::replicas_read(nodes, non_voting.as_slice(), replica::reads_replicas(prefer));
     let mark = match replica {
-        // On replicas: the command's mark, or one the leaders closed (T074b).
-        Some(_) => backend
-            .read_mark()
-            .map_or_else(|| replica::replica_mark(backend.cluster_mark()), |mark| mark.at),
-        None => statement_mark(backend, job.concern, &tables),
+        // On replicas: the client's mark, or one the leaders closed (T074b, FR-081).
+        Some(_) => {
+            let command = backend.read_mark();
+            let now = backend.cluster_mark();
+            let mark = replica::replica_statement_mark(command, job.after_cluster_time, now);
+            // A `snapshot` read answers the mark it read at as its cursor's `atClusterTime`.
+            if let Some(given) = command.filter(|given| given.at != mark) {
+                backend.set_read_mark(Some(teseladb_txn::causal::ReadMark { at: mark, ..given }));
+            }
+            mark
+        }
+        None => statement_mark(backend, job.concern, &tables)?,
     };
-    Placement {
+    Ok(Placement {
         me,
         tables,
         database: job.database.clone(),
@@ -326,7 +342,7 @@ pub fn placement(backend: &mut ServerBackend, job: &SqlJob) -> Placement {
         replica,
         routes: backend.routes().clone(),
         prefer: pref.filter(|_| replica.is_some()).map(|p| (p, Arc::clone(&all_tags))),
-    }
+    })
 }
 
 /// The one mark every fragment of a statement reads its range at (FR-023, T075): the command's when its read concern
@@ -335,18 +351,30 @@ pub fn placement(backend: &mut ServerBackend, job: &SqlJob) -> Placement {
 /// views ([`mark::closed_statement_mark`]): every write answered in them and every commit of this session is at or
 /// below it, and the fragments read their pieces from the views on their own threads. Else the node's clock now,
 /// which has seen the cluster time the client sent and every commit of this node, as an aggregation over several
-/// ranges would read.
+/// ranges would read. Under `linearizable`, the highest mark the leaders of its ranges give once each confirmed its
+/// leadership as a `linearizable` read of the router does (ReadIndex, [`ServerBackend::linearizable_mark`]): every
+/// write confirmed before the statement began is at or below it, even from a leader whose clock is ahead of this one.
 fn statement_mark(
     backend: &mut ServerBackend,
     concern: ReadConcern,
     tables: &BTreeMap<TableName, TablePlace>,
-) -> Hlc {
+) -> Result<Hlc, CommandError> {
     if let Some(mark) = backend.read_mark() {
-        return mark.at;
+        return Ok(mark.at);
+    }
+    if concern == ReadConcern::Linearizable {
+        let mut seen = BTreeSet::new();
+        let keys: Vec<Vec<u8>> = tables
+            .values()
+            .flat_map(|table| &table.ranges)
+            .filter(|range| seen.insert(range.id))
+            .map(|range| range.start.clone())
+            .collect();
+        return backend.linearizable_mark(&keys);
     }
     let now = backend.cluster_mark();
     if !matches!(concern, ReadConcern::Local | ReadConcern::Majority | ReadConcern::Available) {
-        return now;
+        return Ok(now);
     }
     let me = backend.node_id();
     let ranges: Option<Vec<(GroupId, usize)>> = tables
@@ -360,7 +388,7 @@ fn statement_mark(
     if chosen != now {
         mark::count_closed_mark();
     }
-    chosen
+    Ok(chosen)
 }
 
 /// What the coordinator of a statement keeps of its fragments.

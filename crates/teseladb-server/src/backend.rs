@@ -9,6 +9,7 @@ mod across;
 pub mod archive;
 mod barrier;
 mod intent_wait;
+mod linearizable;
 mod lookups;
 mod new_partitions;
 mod outside;
@@ -2626,7 +2627,7 @@ impl Backend for ServerBackend {
         &mut self,
         job: teseladb_wire::commands::sql::SqlJob,
     ) -> Result<teseladb_wire::commands::sql::SqlAnswer, CommandError> {
-        let placement = crate::sql_dist::placement(self, &job);
+        let placement = crate::sql_dist::placement(self, &job)?;
         let node = {
             let s = teseladb_wire::commands::lock(&self.h.sessions);
             crate::sql::statement::NodeSql::of(&s.spill, s.params.operation_memory)
@@ -2638,7 +2639,7 @@ impl Backend for ServerBackend {
         &mut self,
         job: teseladb_wire::commands::sql::SqlJob,
     ) -> Result<teseladb_wire::commands::sql::SqlOpened, CommandError> {
-        let placement = crate::sql_dist::placement(self, &job);
+        let placement = crate::sql_dist::placement(self, &job)?;
         let node = {
             let s = teseladb_wire::commands::lock(&self.h.sessions);
             crate::sql::statement::NodeSql::of(&s.spill, s.params.operation_memory)

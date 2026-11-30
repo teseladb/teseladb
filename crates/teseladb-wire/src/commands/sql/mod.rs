@@ -131,6 +131,9 @@ pub struct SqlJob {
     pub user: Option<teseladb_auth::users::UserName>,
     /// The statement's read concern.
     pub concern: ReadConcern,
+    /// The `afterClusterTime` of its read concern, as the client gave it: a statement on replicas reads at it or at a
+    /// later mark the leaders closed, not at the clock now that the command's read mark raises it to (FR-023, T074b).
+    pub after_cluster_time: Option<teseladb_hlc::Hlc>,
     /// What reads its tables.
     pub reader: Box<dyn scan::TableRead>,
     /// With `Some`, the `explain` command asks for the plan of the statement as a document instead of its rows.
@@ -595,6 +598,9 @@ fn prepare<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<SqlJob, CommandE
         ));
     }
     let concern = args::read_concern(ctx.cmd, SQL)?;
+    let after_cluster_time = crate::concerns::ReadConcernArgs::parse(ctx.cmd, SQL)?
+        .and_then(|rc| rc.after_cluster_time)
+        .map(teseladb_hlc::from_timestamp);
     let statement = parse_one(&text)?;
     let named = statement.tables(ctx.db).map_err(|e| command_error(&e))?;
     let privileges = ctx.backend.privileges();
@@ -669,6 +675,7 @@ fn prepare<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<SqlJob, CommandE
         params,
         user: privileges.as_ref().and_then(|_| ctx.backend.authenticated_user()),
         concern,
+        after_cluster_time,
         reader,
         explain: None,
         introspection,
@@ -742,6 +749,7 @@ fn table_of_statement<B: Backend + ?Sized>(
     let schema = ctx.backend.sql_schema(entry.id);
     let kept = schema.as_ref().is_some_and(|e| e.schema.is_some());
     if super::query::reads_measurements(&entry, ctx.cmd)? {
+        pin_statement_mark(ctx.backend);
         let mut documents = Vec::new();
         super::query::for_each_doc(
             ctx.backend,
@@ -780,6 +788,22 @@ fn table_of_statement<B: Backend + ?Sized>(
     let fields = ctx.backend.field_numbers(entry.id);
     let data = TableData::Spans { spans, fields };
     Ok(SqlTable { name, collection: entry.id, schema, sample, data })
+}
+
+/// Fixes the statement's mark before the command reads the measurements of a time series (FR-023): the clock now,
+/// exactly there, when the read concern gives none. The measurements are read here, before the statement runs; with
+/// the mark fixed, they and the ranges of its other tables, which its fragments read later, are at the same mark (the
+/// node takes the command's read mark as the statement's).
+fn pin_statement_mark<B: Backend + ?Sized>(backend: &mut B) {
+    if backend.read_mark().is_some() {
+        return;
+    }
+    let at = backend.cluster_mark();
+    backend.set_read_mark(Some(teseladb_txn::causal::ReadMark {
+        at,
+        learned: false,
+        uncertain_to: None,
+    }));
 }
 
 /// The schema of a collection that has no record (FR-019): that of its validator's `$jsonSchema`, or a sample of its
