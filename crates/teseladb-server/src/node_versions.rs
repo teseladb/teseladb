@@ -128,6 +128,17 @@ pub fn sized_counts(sm: &Group0Sm) -> bool {
         .all(|v| version_of(v, RANGE) >= teseladb_range::command::FORMAT_SIZED)
 }
 
+/// Whether every node that is not removed reads the range snapshots that carry their exact counts
+/// with the intents not resolved yet (007 FR-039): a node of an earlier binary refuses a snapshot
+/// with bytes past what it knows. A node that recorded nothing yet runs this binary.
+pub fn snapshot_counts(sm: &Group0Sm) -> bool {
+    sm.nodes
+        .values()
+        .filter(|n| n.state != NodeState::Removed)
+        .filter_map(|n| sm.settings.get(&key(n.id)))
+        .all(|v| version_of(v, RANGE) >= teseladb_range::command::FORMAT_SNAPSHOT_COUNTS)
+}
+
 /// Whether every node that is not removed keeps the documents of a new collection in `_id`
 /// order (D-153): a node of the version before would key them by the hash bucket of their `_id`.
 /// A node that recorded nothing yet runs this binary.
@@ -269,6 +280,29 @@ mod tests {
         sm.settings.insert(key(NodeId(2)), ours_with(flags(true, true)));
         assert!(!teseladb_meta::node_versions::archive_keys_unshared(&sm));
         assert!(teseladb_meta::node_versions::all_archive(&sm));
+    }
+
+    #[test]
+    fn snapshots_carry_the_counts_only_once_every_node_reads_them() {
+        use NodeState::{Active, Removed};
+        let mut sm = with_nodes(&[(1, Active, None), (2, Active, None)]);
+        assert!(snapshot_counts(&sm), "nodes that recorded nothing run this binary");
+        sm.settings.insert(key(NodeId(1)), ours());
+        sm.settings.insert(key(NodeId(2)), ours());
+        assert!(snapshot_counts(&sm));
+        // A node of the format before (the cold tier's): it refuses a snapshot with the section.
+        let format_6 = Document::new()
+            .with(FCV, "9.0")
+            .with(RANGE, i64::from(teseladb_range::command::FORMAT_ARCHIVE))
+            .to_bytes()
+            .unwrap();
+        sm.settings.insert(key(NodeId(2)), format_6.clone());
+        assert!(!snapshot_counts(&sm));
+        assert!(sized_counts(&sm), "it reads everything else");
+        let mut sm = with_nodes(&[(1, Active, None), (2, Removed, None)]);
+        sm.settings.insert(key(NodeId(1)), ours());
+        sm.settings.insert(key(NodeId(2)), format_6);
+        assert!(snapshot_counts(&sm), "a removed node does not count");
     }
 
     #[test]

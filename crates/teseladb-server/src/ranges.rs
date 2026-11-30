@@ -108,6 +108,8 @@ pub struct Ranges {
     pub local_ids: bool,
     /// Every node reads the changes of documents that carry their bytes (`collStats`).
     pub sized_counts: bool,
+    /// Every node reads the range snapshots that carry their exact counts (007 FR-039).
+    pub snapshot_counts: bool,
 }
 
 /// The stored value of cluster parameter `name` in a copy of Group 0.
@@ -183,6 +185,7 @@ impl Ranges {
             counted_resolutions: crate::node_versions::counted_resolutions(sm),
             local_ids: crate::node_versions::local_ids(sm),
             sized_counts: crate::node_versions::sized_counts(sm),
+            snapshot_counts: crate::node_versions::snapshot_counts(sm),
         }
     }
 }

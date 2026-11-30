@@ -446,6 +446,25 @@ struct SnapState {
 /// estimated, or by an earlier binary, ends before it.
 const SNAPSHOT_COUNTS_V1: u8 = 1;
 
+/// Whether the snapshots of this process's ranges carry their exact counts: once every node that
+/// is not removed reads them ([`crate::command::FORMAT_SNAPSHOT_COUNTS`]). Off until the node
+/// learns it from Group 0, so a snapshot sent to a node of an earlier binary during a rolling
+/// upgrade is one it restores; the replica that restores one without the section estimates its
+/// counts and its leader recounts them.
+static SNAPSHOT_COUNTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Lets the snapshots of this process's ranges carry their exact counts (on) or not (off): what
+/// the node sets as Group 0 tells it every node reads them (007 FR-039, 025 FR-056).
+pub fn set_snapshot_counts(on: bool) {
+    SNAPSHOT_COUNTS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the snapshots of this process's ranges carry their exact counts ([`set_snapshot_counts`]).
+#[must_use]
+pub fn snapshot_counts() -> bool {
+    SNAPSHOT_COUNTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// What a range keeps of merges: the merge it is frozen for, the last range it absorbed and the
 /// last merge it gave up (0: none).
 #[derive(Clone, Copy, Debug, Default)]
@@ -1704,8 +1723,9 @@ impl StateMachine for RangeSm {
         crate::fence::put(&mut e, &self.fences);
         e.u32(self.next_local);
         // Only a range with cuts writes them, or with exact counts after them: its snapshot is the
-        // same as before otherwise.
-        let counts = self.counts.exact();
+        // same as before otherwise. The counts go only once every node reads them: a node of an
+        // earlier binary refuses bytes past what it knows.
+        let counts = snapshot_counts() && self.counts.exact();
         if !self.archive.is_empty() || counts {
             self.archive.put(&mut e);
         }

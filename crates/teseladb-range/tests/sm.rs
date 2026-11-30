@@ -727,6 +727,8 @@ fn intents_not_resolved_yet_keep_the_counts_from_standing_for_the_documents() {
 /// estimated counts leaves them estimated, as before.
 #[test]
 fn a_snapshot_carries_the_counts_with_the_intents_not_resolved_yet() {
+    // Every node of the cluster reads them (the node sets this from Group 0).
+    teseladb_range::sm::set_snapshot_counts(true);
     let (a, b) = (doc_key(4, b"a"), doc_key(4, b"b"));
     let mut r = Replica::new();
     r.apply(1, ts(10), &counted(&a, 1)).unwrap();
@@ -756,6 +758,17 @@ fn a_snapshot_carries_the_counts_with_the_intents_not_resolved_yet() {
     r.sm.restore(&snap).unwrap();
     unknown[tag] = 2;
     assert!(r.sm.restore(&unknown).is_err());
+    // The same snapshot as an earlier binary wrote it, with exact counts: it ends before the
+    // cold tier's state (none here) and the section. It restores, with the counts estimated.
+    assert_eq!(
+        snap[tag - 1],
+        0,
+        "an empty cold tier's state, written only to come before the section"
+    );
+    let old = &snap[..tag - 1];
+    r.sm.restore(old).unwrap();
+    assert_eq!(r.sm.unresolved_intents(), None, "estimated: the leader recounts");
+    assert_eq!(r.sm.doc_counts(), None);
 }
 
 /// The bytes of the length of a `bytes` field as the codec writes it.

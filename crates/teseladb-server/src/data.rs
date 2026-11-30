@@ -916,6 +916,8 @@ impl DataCore {
         self.host.set_local_ids(ranges.local_ids);
         self.host.set_counted_resolutions(ranges.counted_resolutions);
         self.host.set_sized_counts(ranges.sized_counts);
+        // The snapshots of the ranges carry their exact counts once every node reads them.
+        teseladb_range::sm::set_snapshot_counts(ranges.snapshot_counts);
         self.collections.clone_from(&ranges.collections);
         if let Some(ms) = ranges.history_ms {
             self.host.set_gc_ttl_ms(ms);
