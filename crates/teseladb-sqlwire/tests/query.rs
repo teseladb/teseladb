@@ -235,6 +235,27 @@ fn an_extended_query_prepares_binds_describes_and_runs() {
 }
 
 #[test]
+fn a_simple_query_after_an_extended_error_is_dropped_until_sync() {
+    let mut h = ready();
+    let answer = h.send(&[
+        Frontend::Parse {
+            name: String::new(),
+            query: "SELECT nonsense".into(),
+            param_types: vec![],
+        },
+        Frontend::Query("SELECT n FROM t".into()),
+        Frontend::Sync,
+    ]);
+    assert!(sqlstate_of(&answer[0]).is_some(), "{answer:?}");
+    // Neither the query's rows nor its `ReadyForQuery`: only the one of `Sync`.
+    assert_eq!(answer[1..], [Backend::ReadyForQuery(TxStatus::Idle)], "{answer:?}");
+    assert!(h.engine.executed.iter().all(|(s, _)| s != "SELECT n FROM t"));
+    // After `Sync` a simple query runs.
+    let answer = h.send(&[Frontend::Query("SELECT n FROM t".into())]);
+    assert_eq!(rows(&answer).len(), 5);
+}
+
+#[test]
 fn a_bind_with_formats_that_do_not_fit_the_columns_is_refused_until_sync() {
     let mut h = ready();
     let parse =

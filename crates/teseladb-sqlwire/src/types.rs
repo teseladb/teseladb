@@ -48,8 +48,10 @@ pub enum ColumnType {
     Binary,
     /// Struct, sent as relaxed Extended JSON.
     Struct,
-    /// Interval: months, days and a time.
+    /// Interval: months, days and a time; also a duration.
     Interval,
+    /// Time of day, without a zone.
+    Time,
     /// List of a type.
     List(Box<ColumnType>),
 }
@@ -68,6 +70,7 @@ impl ColumnType {
             ColumnType::Binary => oid::BYTEA,
             ColumnType::Struct => oid::JSONB,
             ColumnType::Interval => oid::INTERVAL,
+            ColumnType::Time => oid::TIME,
             ColumnType::List(item) => match **item {
                 ColumnType::Boolean => oid::BOOL_ARRAY,
                 ColumnType::Int64 => oid::INT8_ARRAY,
@@ -78,6 +81,7 @@ impl ColumnType {
                 ColumnType::Date => oid::DATE_ARRAY,
                 ColumnType::Binary => oid::BYTEA_ARRAY,
                 ColumnType::Interval => oid::INTERVAL_ARRAY,
+                ColumnType::Time => oid::TIME_ARRAY,
                 // A list of structs, or of lists, is a document: one jsonb.
                 ColumnType::Struct | ColumnType::List(_) => oid::JSONB,
             },
@@ -89,7 +93,7 @@ impl ColumnType {
         match self {
             ColumnType::Boolean => 1,
             ColumnType::Date => 4,
-            ColumnType::Int64 | ColumnType::Float64 | ColumnType::Timestamp => 8,
+            ColumnType::Int64 | ColumnType::Float64 | ColumnType::Timestamp | ColumnType::Time => 8,
             ColumnType::Interval => 16,
             _ => -1,
         }
@@ -142,6 +146,8 @@ pub enum Value {
         /// The time, in microseconds.
         micros: i64,
     },
+    /// A time of day, in microseconds since midnight.
+    Time(i64),
 }
 
 /// What the form of a value depends on besides its type: the session's time zone, as its offset from UTC.
@@ -276,6 +282,21 @@ fn interval_part(
     *is_zero = false;
 }
 
+/// The text of a time of day as the protocol writes it: `HH:MM:SS`, and its fraction without trailing zeros.
+fn time_text(micros: i64) -> String {
+    use std::fmt::Write;
+    let micros = micros.rem_euclid(MICROS_PER_DAY);
+    let (seconds, fraction) = (micros / 1_000_000, micros % 1_000_000);
+    let mut out = String::with_capacity(15);
+    let _ = write!(out, "{:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if fraction != 0 {
+        let digits = format!("{fraction:06}");
+        out.push('.');
+        out.push_str(digits.trim_end_matches('0'));
+    }
+    out
+}
+
 /// The text of an interval as the protocol writes it: `1 year 2 mons 3 days 04:05:06.5`, `-00:00:01`, `00:00:00`.
 fn interval_text(months: i32, days: i32, micros: i64) -> String {
     use std::fmt::Write;
@@ -351,6 +372,7 @@ pub fn to_text(value: &Value, ty: &ColumnType, ctx: Context) -> Option<String> {
             out
         }
         Value::Interval { months, days, micros } => interval_text(*months, *days, *micros),
+        Value::Time(micros) => time_text(*micros),
         Value::ObjectId(bytes) => {
             let mut out = String::with_capacity(24);
             hex(bytes, &mut out);
@@ -450,6 +472,8 @@ pub fn to_binary(value: &Value, ty: &ColumnType, ctx: Context) -> Option<Vec<u8>
             out
         }
         Value::Date(days) => (days - EPOCH_2000_DAYS).to_be_bytes().to_vec(),
+        // Microseconds since midnight.
+        Value::Time(micros) => micros.to_be_bytes().to_vec(),
         Value::ObjectId(_) => to_text(value, ty, ctx)?.into_bytes(),
         Value::Binary(bytes) => bytes.clone(),
         Value::List(items) => {
@@ -633,6 +657,7 @@ pub fn parse_param(
                 i64::from_be_bytes(fixed(bytes, "timestamptz")?).saturating_add(EPOCH_2000_MICROS),
             ),
             oid::BYTEA => Value::Binary(bytes.to_vec()),
+            oid::TIME => Value::Time(i64::from_be_bytes(fixed(bytes, "time")?)),
             oid::INTERVAL => {
                 let raw: [u8; 16] = fixed(bytes, "interval")?;
                 let (time, rest) = raw.split_at(8);
