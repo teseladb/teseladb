@@ -339,3 +339,67 @@ fn a_plan_taller_than_the_tree_of_a_statement_may_be_is_an_error_of_depth()
     );
     Ok(())
 }
+
+/// SHOW and SET: each form the planner takes becomes its plan, each other form is refused by its name.
+#[test]
+fn show_and_set_become_their_plans_or_are_refused_by_their_form() {
+    let plans = [
+        ("SHOW TABLES", "ShowTables"),
+        ("SHOW COLUMNS FROM orders", "ShowColumns"),
+        ("SHOW FULL COLUMNS FROM orders", "ShowColumns"),
+        ("SHOW EXTENDED COLUMNS FROM orders", "ShowColumns"),
+        ("SHOW FUNCTIONS", "ShowFunctions"),
+        ("SHOW FUNCTIONS LIKE 'ab%'", "ShowFunctions"),
+        ("SHOW ALL", "ShowVariables"),
+        ("SHOW timezone", "ShowVariables"),
+        ("SHOW teseladb.execution.time_zone VERBOSE", "ShowVariables"),
+        ("SET timezone = 'UTC'", "teseladb.execution.time_zone"),
+        ("SET time.zone TO '+01:00'", "teseladb.execution.time_zone"),
+        ("SET TIME ZONE 'Europe/Madrid'", "teseladb.execution.time_zone"),
+        // A value written as a name is taken as the original takes it, in lower case.
+        ("SET TIME ZONE LOCAL_NAME", "local_name"),
+        ("SET x = 1", "set \"x\" to \"1\""),
+        ("SET x = -1", "-1"),
+        ("SET x = +1", "+1"),
+        ("SET x = on", "on"),
+        ("SET x = 'a b'", "a b"),
+    ];
+    let mut wrong = Vec::new();
+    for (sql, part) in plans {
+        let plan = planned(sql).unwrap_or_else(|e| format!("{e:?}"));
+        if !plan.contains(part) {
+            wrong.push(format!("{sql} => {plan}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let refused = [
+        ("SHOW EXTENDED TABLES", Kind::NotImplemented),
+        ("SHOW FULL TABLES", Kind::NotImplemented),
+        ("SHOW TERSE TABLES", Kind::NotImplemented),
+        ("SHOW TABLES IN shop", Kind::NotImplemented),
+        ("SHOW TABLES LIKE 'o%'", Kind::NotImplemented),
+        ("SHOW COLUMNS FROM orders LIKE 'i%'", Kind::NotImplemented),
+        ("SHOW COLUMNS FROM orders WHERE x = 1", Kind::NotImplemented),
+        ("SHOW COLUMNS FROM nowhere", Kind::Plan),
+        ("SHOW FUNCTIONS WHERE x = 1", Kind::Plan),
+        ("SET x = 1, 2", Kind::Plan),
+        ("SET x = (1)", Kind::Plan),
+        ("SET x = NOT 1", Kind::Plan),
+        ("SET LOCAL x = 1", Kind::NotImplemented),
+        ("SET LOCAL TIME ZONE 'UTC'", Kind::NotImplemented),
+        ("SET TIME ZONE 1 + 1", Kind::Plan),
+        ("SET (a, b) = (1, 2)", Kind::NotImplemented),
+    ];
+    let mut wrong = Vec::new();
+    for (sql, kind) in refused {
+        if let Err(error) = Parser::parse_sql(&Dialect, sql) {
+            wrong.push(format!("{sql} => not read: {error}"));
+            continue;
+        }
+        match planned(sql) {
+            Err(refusal) if refusal.kind == kind => {}
+            other => wrong.push(format!("{sql} => {other:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
