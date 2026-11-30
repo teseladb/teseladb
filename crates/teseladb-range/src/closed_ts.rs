@@ -30,6 +30,33 @@ pub fn closing(mark: Hlc, lag_ms: u64) -> Option<Hlc> {
     Some(Hlc { physical, logical: 0 })
 }
 
+/// The closed mark a leader publishes with the view of a range (025 FR-023): the highest mark at or below which the
+/// range will take no write it has not applied, so a read at a mark up to it is served by the view's LSM version.
+///
+/// - `applied`: the mark of the last entry the range applied (every write at or below it is applied);
+/// - `(last_index, applied_index)`: the last index of the range's log and the last it applied;
+/// - `last_closed`: the highest mark the leader closed with the last index of its log then: every write at or below it
+///   is at or below that index;
+/// - `now`: a mark the clock gave now, if the caller took one. Every write takes its mark from the clock as it enters
+///   the log, so with no entry proposed and not applied none can go at or below it.
+pub fn view_closed(
+    applied: Hlc,
+    (last_index, applied_index): (u64, u64),
+    last_closed: (Hlc, u64),
+    now: Option<Hlc>,
+) -> Hlc {
+    let mut closed = applied;
+    if last_closed.1 <= applied_index {
+        closed = closed.max(last_closed.0);
+    }
+    if last_index <= applied_index
+        && let Some(now) = now
+    {
+        closed = closed.max(now);
+    }
+    closed
+}
+
 /// The mark a replica that applied up to `applied` reads at, from the closed marks it knows
 /// (`(mark, index)`, from the heartbeats and from its log): the client's mark `at` if a known mark
 /// covers it, or the highest mark it can read at without one. `None`: the read goes to the leader.

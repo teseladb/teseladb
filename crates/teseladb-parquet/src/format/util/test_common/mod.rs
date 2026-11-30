@@ -22,3 +22,6 @@ pub mod file_util;
 
 #[cfg(test)]
 pub mod rand_gen;
+
+#[cfg(test)]
+pub mod random_array;

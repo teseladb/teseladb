@@ -96,10 +96,8 @@ pub mod ordered;
 pub use hasher::DefaultHashBuilder;
 
 // The HashMap and HashSet implementations that should be used as the uniform defaults
-/// The map of the plan: the standard one with the hasher of the node.
-pub type HashMap<K, V, S = DefaultHashBuilder> = std::collections::HashMap<K, V, S>;
-/// The set of the plan: the standard one with the hasher of the node.
-pub type HashSet<T, S = DefaultHashBuilder> = std::collections::HashSet<T, S>;
+/// The map and the set of the plan: the standard ones with the hasher of the node, as the columns name them.
+pub use teseladb_columns::hash_table::{HashMap, HashSet};
 /// The entry of a map of the plan.
 pub mod hash_map {
     pub use std::collections::hash_map::Entry;

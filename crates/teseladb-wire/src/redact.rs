@@ -26,62 +26,66 @@ pub fn value(v: &Value) -> Value {
     }
 }
 
-/// What a literal of a statement's text is written as.
+/// What a literal of a SQL text is written as (025 FR-078).
 pub const SQL_LITERAL: &str = "?";
 
-/// The text of a SQL statement with each literal (numbers and strings of any quoting) written as [`SQL_LITERAL`]
-/// (025 FR-078): its names, keywords, operators, parameters (`$1`) and spacing stay, so the statement can still be
-/// recognised. A text that does not tokenize is written as a whole literal: none of it is known to be safe to show.
-#[must_use]
+/// The SQL text `text` with each literal (a number, a string of any quoting) written as [`SQL_LITERAL`]; names,
+/// keywords and placeholders stay. A text the tokenizer does not read is written as [`REDACTED`] whole: nothing of it
+/// could be told apart from a value.
 pub fn sql_text(text: &str) -> String {
-    use teseladb_sqlparse::dialect::Dialect;
     use teseladb_sqlparse::tokenizer::{Token, Tokenizer};
-    let Ok(tokens) = Tokenizer::new(&Dialect, text).tokenize() else {
-        return SQL_LITERAL.to_owned();
+    let dialect = teseladb_sqlparse::dialect::Dialect;
+    let Ok(tokens) = Tokenizer::new(&dialect, text).tokenize() else {
+        return REDACTED.to_owned();
     };
     let mut out = String::with_capacity(text.len());
     for token in tokens {
-        match token {
+        let literal = matches!(
+            token,
             Token::Number(..)
-            | Token::SingleQuotedString(_)
-            | Token::DollarQuotedString(_)
-            | Token::SingleQuotedByteStringLiteral(_)
-            | Token::DoubleQuotedByteStringLiteral(_)
-            | Token::SingleQuotedRawStringLiteral(_)
-            | Token::DoubleQuotedRawStringLiteral(_)
-            | Token::TripleSingleQuotedRawStringLiteral(_)
-            | Token::TripleDoubleQuotedRawStringLiteral(_)
-            | Token::NationalStringLiteral(_)
-            | Token::QuoteDelimitedStringLiteral(_)
-            | Token::NationalQuoteDelimitedStringLiteral(_)
-            | Token::EscapedStringLiteral(_)
-            | Token::UnicodeStringLiteral(_)
-            | Token::HexStringLiteral(_) => out.push_str(SQL_LITERAL),
-            other => {
-                use std::fmt::Write;
-                let _ = write!(out, "{other}");
-            }
+                | Token::SingleQuotedString(_)
+                | Token::DollarQuotedString(_)
+                | Token::SingleQuotedByteStringLiteral(_)
+                | Token::DoubleQuotedByteStringLiteral(_)
+                | Token::SingleQuotedRawStringLiteral(_)
+                | Token::DoubleQuotedRawStringLiteral(_)
+                | Token::TripleSingleQuotedRawStringLiteral(_)
+                | Token::TripleDoubleQuotedRawStringLiteral(_)
+                | Token::NationalStringLiteral(_)
+                | Token::QuoteDelimitedStringLiteral(_)
+                | Token::NationalQuoteDelimitedStringLiteral(_)
+                | Token::EscapedStringLiteral(_)
+                | Token::UnicodeStringLiteral(_)
+                | Token::HexStringLiteral(_)
+        );
+        if literal {
+            out.push_str(SQL_LITERAL);
+        } else {
+            out.push_str(&token.to_string());
         }
     }
     out
 }
 
-/// The `sql` command `cmd` as the logs, `currentOp`, the profiler and the audit write it with
-/// `redactClientLogData` (025 FR-078): its text with [`sql_text`] and without the values of its `parameters`, which
-/// keep their count; every other field as [`document`] writes it.
-#[must_use]
-pub fn sql_command(cmd: &Document) -> Document {
+/// The command `cmd` as the log, `currentOp` and the profiler show it: a `sql` command with `redact` on has the
+/// literals of its text as [`SQL_LITERAL`] and none of its parameters' values (025 FR-078); any other command, and
+/// a `sql` command without `redact`, as it came.
+pub fn sql_command(cmd: &Document, redact: bool) -> Document {
+    if !redact || cmd.iter().next().is_none_or(|(name, _)| name != "sql") {
+        return cmd.clone();
+    }
     let mut out = Document::new();
     for (k, v) in cmd.iter() {
-        let kept = match (k, v) {
-            ("sql", Value::String(text)) => Value::String(sql_text(text)),
+        let shown = match (k, v) {
+            ("sql", Value::String(text)) => Value::from(sql_text(text)),
+            ("sql", _) => Value::from(REDACTED),
             ("parameters", Value::Array(values)) => {
-                Value::Array(values.iter().map(|_| Value::from(REDACTED)).collect())
+                Value::Array(values.iter().map(|_| Value::from(SQL_LITERAL)).collect())
             }
-            ("$db", other) => other.clone(),
-            (_, other) => value(other),
+            ("parameters", _) => Value::from(SQL_LITERAL),
+            _ => v.clone(),
         };
-        out.push(k, kept);
+        out.push(k, shown);
     }
     out
 }
@@ -103,7 +107,8 @@ mod tests {
             sql_text("SELECT \"Name\" FROM t WHERE x = E'a\\nb'"),
             "SELECT \"Name\" FROM t WHERE x = ?"
         );
-        assert_eq!(sql_text("SELECT 'unterminated"), SQL_LITERAL);
+        // A text that does not tokenize is hidden whole.
+        assert_eq!(sql_text("SELECT 'unterminated"), REDACTED);
         let cmd = Document::new()
             .with("sql", "SELECT 1 FROM t WHERE s = 'secret'")
             .with("parameters", Value::Array(vec![Value::from("card"), Value::Int32(4)]))
@@ -111,10 +116,42 @@ mod tests {
             .with("$db", "shop");
         let want = Document::new()
             .with("sql", "SELECT ? FROM t WHERE s = ?")
-            .with("parameters", Value::Array(vec![Value::from(REDACTED), Value::from(REDACTED)]))
-            .with("batchSize", REDACTED)
+            .with(
+                "parameters",
+                Value::Array(vec![Value::from(SQL_LITERAL), Value::from(SQL_LITERAL)]),
+            )
+            .with("batchSize", 10)
             .with("$db", "shop");
-        assert_eq!(sql_command(&cmd), want);
+        assert_eq!(sql_command(&cmd, true), want);
+    }
+
+    #[test]
+    fn the_literals_of_a_sql_text_become_question_marks_and_names_stay() {
+        let text = "SELECT name, 'secret' AS s FROM people WHERE age > 42 AND tag = $1 LIMIT 10";
+        let shown = sql_text(text);
+        assert_eq!(
+            shown, "SELECT name, ? AS s FROM people WHERE age > ? AND tag = $1 LIMIT ?",
+            "{shown}"
+        );
+        assert!(!sql_text("SELECT E'a\\'b', X'ff', 1.5e3").contains(['a', 'f', '5']));
+    }
+
+    #[test]
+    fn a_sql_command_hides_its_literals_and_parameters_only_when_asked() {
+        let cmd = Document::new()
+            .with("sql", "SELECT * FROM t WHERE ssn = '123-45-6789'")
+            .with("parameters", Value::Array(vec![Value::from("card"), Value::Int32(7)]))
+            .with("$db", "db");
+        let shown = sql_command(&cmd, true);
+        assert_eq!(shown.get("sql"), Some(&Value::from("SELECT * FROM t WHERE ssn = ?")));
+        assert_eq!(
+            shown.get("parameters"),
+            Some(&Value::Array(vec![Value::from("?"), Value::from("?")]))
+        );
+        assert_eq!(shown.get("$db"), Some(&Value::from("db")));
+        assert_eq!(sql_command(&cmd, false), cmd);
+        let find = Document::new().with("find", "t").with("filter", Document::new().with("a", 1));
+        assert_eq!(sql_command(&find, true), find, "other commands keep their own rules");
     }
 
     #[test]

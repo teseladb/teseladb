@@ -173,7 +173,12 @@ pub struct StartOpts {
     pub oidc_providers: Option<String>,
     /// `--setParameter authenticationMechanisms`; empty, the reference server's default.
     pub mechanisms: Vec<teseladb_auth::sasl::SaslMechanism>,
+    /// `--archive-url` (`teseladb.archiveUrl`, 025 FR-063): the cold tier's store, checked.
+    pub archive_url: Option<String>,
 }
+
+/// `--archive-url <s3://bucket/prefix?region=r | file:///path>`: the cold tier's store.
+pub const ARCHIVE_URL: &str = "archive-url";
 
 /// `--tlsMode`.
 pub const TLS_MODE: &str = "tlsMode";
@@ -429,6 +434,7 @@ const START: &[Spec] = &[
     (BOOTSTRAP_DIR, VALUE),
     ("insecure", FLAG),
     ("insecure-allow-remote", FLAG),
+    (ARCHIVE_URL, VALUE),
     ("log-format", VALUE),
     ("config", VALUE),
     ("logpath", VALUE),
@@ -1248,7 +1254,16 @@ fn start(o: &Opts) -> Result<StartOpts, CliError> {
         aws_sts_url: aws_sts_url(o)?,
         oidc_providers: oidc_providers(o)?,
         mechanisms: mechanisms(o, fips)?,
+        archive_url: archive_url(o, insecure)?,
     })
+}
+
+/// `--archive-url`, checked as the store reads it: an endpoint in clear only with `--insecure`.
+fn archive_url(o: &Opts, insecure: bool) -> Result<Option<String>, CliError> {
+    let Some(url) = o.get(ARCHIVE_URL) else { return Ok(None) };
+    teseladb_objstore::url::parse_archive_url(url, insecure)
+        .map_err(|e| CliError(e.to_string()))?;
+    Ok(Some(url.to_owned()))
 }
 
 fn dev(o: &Opts) -> Result<DevOpts, CliError> {
@@ -1343,7 +1358,8 @@ usage:
                  [--enroll-token <token>] [--bootstrap-dir <dir>]
                  [--tlsMode <mode>] [--tlsCertificateKeyFile <file>] [--tlsCAFile <file>]
                  [--tlsPublicCertificateKeyFile <file>]
-                 [--insecure [--insecure-allow-remote]] [--log-format text|json] [--config <file.yaml>]
+                 [--insecure [--insecure-allow-remote]] [--archive-url <s3://bucket/prefix?region=r|file:///path>]
+                 [--log-format text|json] [--config <file.yaml>]
                  [--logpath <file>] [--logappend] [--quiet | --verbose] [--maxConns <n>]
                  [--networkMessageCompressors <zstd,snappy,zlib|disabled>]
                  [--setParameter enableTestCommands=1]

@@ -17,8 +17,8 @@ teseladb-columns = { path = "../teseladb-columns" }
 teseladb-hash.workspace = true
 teseladb-mql = { path = "../teseladb-mql" }
 teseladb-sqlfn = { path = "../teseladb-sqlfn" }
+teseladb-sqlparse = { path = "../teseladb-sqlparse" }
 teseladb-sqlplan = { path = "../teseladb-sqlplan" }
 
 [dev-dependencies]
-teseladb-sqlparse = { path = "../teseladb-sqlparse" }
 teseladb-sqltest = { path = "../teseladb-sqltest" }

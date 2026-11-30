@@ -54,6 +54,7 @@ pub(crate) mod util;
 
 pub use util::utf8;
 
+pub mod arrow;
 pub mod bloom_filter;
 pub mod column;
 mod compression;

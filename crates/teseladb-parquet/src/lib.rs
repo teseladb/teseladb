@@ -5,6 +5,7 @@
 //! What a file shares is shared within one thread: a file is read or written by the thread that holds it.
 #![forbid(unsafe_code)]
 
+pub mod base64;
 pub mod bytes;
 pub mod crypt;
 pub mod format;

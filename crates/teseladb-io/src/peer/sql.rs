@@ -69,6 +69,8 @@ pub struct SqlFragment {
     pub spec: Bytes,
     /// The key spans of the pieces of the first attempt, when this one is a retry.
     pub pieces: Vec<KeySpan>,
+    /// The exchange its output feeds.
+    pub exchange: u32,
     /// Where each partition of its output goes.
     pub outputs: Vec<SqlDestination>,
 }
@@ -91,6 +93,8 @@ pub struct SqlBatch {
     pub exchange: u32,
     /// Sender within the exchange.
     pub sender: u32,
+    /// The partition of the next stage it goes to: two partitions of an exchange may run on one node.
+    pub partition: u32,
     /// The sender's attempt.
     pub attempt: u8,
     /// Piece of the sender.
@@ -136,6 +140,10 @@ pub enum SqlFrame {
         exchange: u32,
         /// Sender.
         sender: u32,
+        /// The partition whose receiver grants them.
+        partition: u32,
+        /// The attempt of the sender they are for.
+        attempt: u8,
         /// Bytes granted.
         bytes: u32,
     },
@@ -199,13 +207,13 @@ impl SqlFrame {
                 for s in &f.pieces {
                     span(e, s);
                 }
-                e.var(f.outputs.len() as u64);
+                e.u32(f.exchange).var(f.outputs.len() as u64);
                 for o in &f.outputs {
                     e.u64(o.node.0).u16(o.core);
                 }
             }
             SqlFrame::Batch(b) => {
-                e.u128(b.statement).u32(b.exchange).u32(b.sender).u8(b.attempt);
+                e.u128(b.statement).u32(b.exchange).u32(b.sender).u32(b.partition).u8(b.attempt);
                 e.u32(b.piece).u32(b.seq).bool(b.last_of_piece).bool(b.last_of_sender);
                 match &b.body {
                     SqlBatchBody::Rows(rows) => {
@@ -220,8 +228,9 @@ impl SqlFrame {
                     }
                 }
             }
-            SqlFrame::Credit { statement, exchange, sender, bytes } => {
-                e.u128(*statement).u32(*exchange).u32(*sender).u32(*bytes);
+            SqlFrame::Credit { statement, exchange, sender, partition, attempt, bytes } => {
+                e.u128(*statement).u32(*exchange).u32(*sender).u32(*partition);
+                e.u8(*attempt).u32(*bytes);
             }
             SqlFrame::Filter { statement, fragment, column, filter } => {
                 e.u128(*statement).u32(*fragment).str(column).bytes(filter);
@@ -257,6 +266,7 @@ impl SqlFrame {
                 for _ in 0..n {
                     pieces.push(read_span(d)?);
                 }
+                let exchange = d.u32()?;
                 let n = super::count(d, MIN_DESTINATION)?;
                 let mut outputs = Vec::with_capacity(n);
                 for _ in 0..n {
@@ -273,12 +283,13 @@ impl SqlFrame {
                     tenant,
                     spec,
                     pieces,
+                    exchange,
                     outputs,
                 }))
             }
             SQL_BATCH_KIND => {
-                let (statement, exchange, sender, attempt) =
-                    (d.u128()?, d.u32()?, d.u32()?, d.u8()?);
+                let (statement, exchange, sender, partition, attempt) =
+                    (d.u128()?, d.u32()?, d.u32()?, d.u32()?, d.u8()?);
                 let (piece, seq) = (d.u32()?, d.u32()?);
                 let (last_of_piece, last_of_sender) = (d.bool()?, d.bool()?);
                 let at = d.position();
@@ -298,6 +309,7 @@ impl SqlFrame {
                     statement,
                     exchange,
                     sender,
+                    partition,
                     attempt,
                     piece,
                     seq,
@@ -310,6 +322,8 @@ impl SqlFrame {
                 statement: d.u128()?,
                 exchange: d.u32()?,
                 sender: d.u32()?,
+                partition: d.u32()?,
+                attempt: d.u8()?,
                 bytes: d.u32()?,
             },
             SQL_FILTER_KIND => SqlFrame::Filter {

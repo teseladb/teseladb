@@ -19,8 +19,6 @@ use crate::format::data_type::AsBytes;
 use teseladb_columns::hash_table::{Entry, HashTable, thread_keyed};
 use teseladb_hash::Keyed;
 
-const DEFAULT_DEDUP_CAPACITY: usize = 4096;
-
 /// Storage trait for [`Interner`]
 pub trait Storage {
     type Key: Copy;
@@ -49,12 +47,21 @@ pub struct Interner<S: Storage> {
     storage: S,
 }
 
+impl<S: Storage + Default> Default for Interner<S> {
+    fn default() -> Self {
+        Self::new(S::default())
+    }
+}
+
 impl<S: Storage> Interner<S> {
     /// Create a new `Interner` with the provided storage
     pub fn new(storage: S) -> Self {
         Self {
             state: thread_keyed(),
-            dedup: HashTable::with_capacity(DEFAULT_DEDUP_CAPACITY),
+            // The table grows with the distinct values (moving its entries a few blocks at a
+            // time), so a column with few of them holds a few blocks, not a table of 4,096
+            // entries (16 bytes each: the node's table keeps every entry's hash).
+            dedup: HashTable::new(),
             storage,
         }
     }
@@ -87,7 +94,6 @@ impl<S: Storage> Interner<S> {
     }
 
     /// Unwraps the inner storage
-    #[cfg(feature = "arrow")]
     pub fn into_inner(self) -> S {
         self.storage
     }

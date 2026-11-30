@@ -183,6 +183,28 @@ fn the_cut_survives_a_restart() {
 }
 
 #[test]
+fn a_range_tells_whether_its_end_is_its_own_or_the_one_it_was_given() {
+    // Opened without its end's key, a range has the end it was given: after a restart that may
+    // be Group 0's, already at a cut the range applies again from its log (007 FR-007).
+    let mut core = Core::new();
+    let given = core.open(G, START, AT);
+    assert_eq!(given.bounds(), (START, AT));
+    assert!(!given.end_applied(), "the end it was given");
+    drop(given);
+    // A cut it applies makes the end its own, and the range born from it has its own from the
+    // cut's local keys.
+    let g = split_range(&mut core);
+    assert!(g.end_applied(), "the end of its cut");
+    assert!(core.open(NEW, AT, END).end_applied(), "the new range's end, from its parent's cut");
+    drop(g);
+    // Read back from its local key after a restart, whatever end it is given.
+    let mut core = core.restart();
+    let g = core.open(G, START, END);
+    assert_eq!(g.bounds(), (START, AT));
+    assert!(g.end_applied(), "the end of its local key");
+}
+
+#[test]
 fn a_restart_replays_the_entries_below_the_flushed_index_without_applying_them() {
     // The LSM flushed the split, but the log's snapshot after it was not saved before the crash:
     // the log replays from its first entry, with writes of keys the cut gave away.

@@ -37,6 +37,7 @@ use crate::read::{ReadConcern, admit_own_read, admit_read};
 use crate::sm::{RangeState, dedup_key};
 use crate::tscache::TsCache;
 
+mod archive;
 mod barrier;
 mod closed;
 mod feed;
@@ -324,6 +325,9 @@ pub(crate) struct Leader {
     pub(crate) last_closed: (Hlc, u64),
     /// The spans of the fences it proposed and the range has not applied yet (018).
     pub(crate) fencing: Vec<crate::fence::Span>,
+    /// The spans of the `Freeze`s it proposed and the range has not applied yet: their writes
+    /// wait (025 FR-065).
+    pub(crate) freezing: Vec<crate::fence::Span>,
     /// Its recount of the live documents of each collection (007 FR-039).
     recount: recount::RecountJob,
     /// When the reads served outside the core last reported a tally of this range (005 FR-028).
@@ -1446,7 +1450,10 @@ impl RangeHost {
                 self.reply(id, r.map(|_| *answer).map_err(op_error));
             }
             Req::Mut(m) => {
-                let r = r.map(|d| matches!(&d, Done::Applied(o) if fence::refused(o)));
+                let r = r.map(|d| match &d {
+                    Done::Applied(o) => fence::refusal(o),
+                    _ => None,
+                });
                 self.mutation_done(core, id, m, r)
             }
             Req::Purge(p) => self.purge_done(p, r.map(|_| ())),
@@ -1683,6 +1690,9 @@ impl RangeHost {
         let shared = self.lsm.borrow().shared();
         let until = now + VIEW_SPAN;
         let mut views = BTreeMap::new();
+        // One mark of the clock for every view that closes at it (025 FR-023), taken only when one does: every write
+        // after it takes a mark above it.
+        let mut clock_mark: Option<Option<Hlc>> = None;
         for (g, r) in &self.ranges {
             let Some(l) = r.leader.as_ref() else { continue };
             // A range that splits keeps its view (FR-028, `spec/tla/SplitView.tla`): until its
@@ -1699,6 +1709,21 @@ impl RangeHost {
                 continue;
             }
             let handed = self.gc_handed.iter().flatten().find(|(r, _)| r == g).map(|(_, t)| *t);
+            let applied = core.state_machine(*g).map_or(ZERO, RangeState::applied_mark);
+            let applied_index = core.state_machine(*g).map_or(0, StateMachine::applied_index);
+            let last_index = core.status(*g).map_or(u64::MAX, |s| s.last_index);
+            // An idle range (every entry of its log applied) closes at the clock now; one with writes in flight at
+            // what it applied or at the leader's last closed mark it applied.
+            let now_mark = match last_index <= applied_index {
+                true => *clock_mark.get_or_insert_with(|| core.read_mark(now)),
+                false => None,
+            };
+            let closed = crate::closed_ts::view_closed(
+                applied,
+                (last_index, applied_index),
+                l.last_closed,
+                now_mark,
+            );
             let parts = crate::view::ViewParts {
                 g: *g,
                 term: l.term,
@@ -1713,8 +1738,9 @@ impl RangeHost {
                 counts: core.state_machine(*g).and_then(RangeState::shared_counts),
                 archive: core.state_machine(*g).and_then(RangeState::shared_archive),
                 // After the LSM's version above: that version holds every entry up to them.
-                applied: core.state_machine(*g).map_or(ZERO, RangeState::applied_mark),
-                applied_index: core.state_machine(*g).map_or(0, StateMachine::applied_index),
+                applied,
+                applied_index,
+                closed,
                 answered: Arc::clone(&l.answered),
                 resolved: core.state_machine(*g).map(RangeState::resolved).unwrap_or_default(),
                 multikey: core.state_machine(*g).map(RangeState::multikey).unwrap_or_default(),
@@ -1786,6 +1812,7 @@ impl RangeHost {
             streams_until: Nanos::ZERO,
             last_closed: (ZERO, 0),
             fencing: Vec::new(),
+            freezing: Vec::new(),
             recount: recount::RecountJob::default(),
             read_outside_at: None,
             answered: Arc::default(),

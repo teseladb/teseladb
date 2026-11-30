@@ -47,6 +47,18 @@ impl Component {
     }
 }
 
+/// The SQL's statements of a core hold at most this fraction of its memory: a quarter (025
+/// FR-034). It is not a part of [`SHARES`]: nothing is reserved for them at rest, and what they
+/// hold the block cache gives up while they hold it ([`cache_with_sql`]).
+pub const SQL_CEILING_DIVISOR: u64 = 4;
+
+/// The block cache's budget of `cache` bytes while the SQL's statements of the core hold
+/// `sql_held` bytes, at most `ceiling`: it gives them up, and takes them back once freed.
+#[must_use]
+pub fn cache_with_sql(cache: u64, sql_held: u64, ceiling: u64) -> u64 {
+    cache.saturating_sub(sql_held.min(ceiling))
+}
+
 /// The memory of a node of `cores` cores, `total` bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemoryBudget {
@@ -72,6 +84,11 @@ impl MemoryBudget {
         let pct = SHARES.iter().find(|(k, _)| *k == c).map_or(0, |(_, p)| *p);
         let core = self.per_core();
         core / 100 * pct + core % 100 * pct / 100
+    }
+
+    /// The most the SQL's statements of each core may hold (025 FR-034).
+    pub fn sql_ceiling(&self) -> u64 {
+        self.per_core() / SQL_CEILING_DIVISOR
     }
 
     /// `base` with the memtables and the block cache in their parts, never larger than `base`
@@ -170,6 +187,22 @@ mod tests {
         assert!(out.contains("teseladb_memory_limit_bytes 1073741824\n"), "{out}");
         assert!(out.contains("teseladb_memory_part_bytes{core=\"1\",part=\"cursors\"} 53687091\n"));
         assert_eq!(out.matches("teseladb_memory_part_bytes{").count(), 10);
+    }
+
+    #[test]
+    fn the_sql_reserves_nothing_at_rest_and_takes_from_the_block_cache_up_to_a_quarter() {
+        let b = MemoryBudget::new(8 << 30, 4);
+        assert_eq!(b.sql_ceiling(), (2 << 30) / 4, "a quarter of the core");
+        let sum: u64 = SHARES.iter().map(|(c, _)| b.part(*c)).sum();
+        assert!(b.per_core() - sum < 5, "the parts of the core are whole without the SQL");
+        let cache = b.part(Component::BlockCache);
+        assert_eq!(cache_with_sql(cache, 0, b.sql_ceiling()), cache, "at rest, all of it");
+        assert_eq!(cache_with_sql(cache, 100 << 20, b.sql_ceiling()), cache - (100 << 20));
+        assert_eq!(
+            cache_with_sql(cache, u64::MAX, b.sql_ceiling()),
+            cache - b.sql_ceiling(),
+            "never more than the SQL's ceiling"
+        );
     }
 
     #[test]

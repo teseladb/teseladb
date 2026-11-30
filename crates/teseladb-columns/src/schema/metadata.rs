@@ -15,7 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::collections::{BTreeMap, HashMap, btree_map};
+use crate::hash_table::HashMap;
+use std::collections::{BTreeMap, btree_map};
 use std::fmt;
 use std::ops::Index;
 use std::rc::Rc;
@@ -303,7 +304,7 @@ mod tests {
         assert_eq!(metadata, Metadata::default());
 
         // Empty maps don't allocate:
-        assert!(Metadata::from(HashMap::new()).0.is_none());
+        assert!(Metadata::from(<HashMap<_, _>>::default()).0.is_none());
         assert!(Metadata::from(BTreeMap::new()).0.is_none());
         assert!(std::iter::empty::<(String, String)>().collect::<Metadata>().0.is_none());
     }

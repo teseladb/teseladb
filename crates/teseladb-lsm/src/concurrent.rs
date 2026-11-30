@@ -164,6 +164,15 @@ impl SharedLsm {
         }
     }
 
+    /// Gives the shared cache a budget of `cache_bytes`, split evenly among its shards as at its
+    /// start; a shard busy at that moment is waited for.
+    pub(crate) fn set_cache_budget(&self, cache_bytes: u64) {
+        let per_shard = (cache_bytes / SHARDS as u64).max(1);
+        for shard in &self.inner.cache {
+            shard.with_waiting(|c| c.set_budget(per_shard));
+        }
+    }
+
     /// The version the core published last.
     pub fn view(&self) -> SharedView {
         SharedView { version: self.inner.current.load() }
@@ -437,6 +446,13 @@ impl SharedView {
     #[must_use]
     pub fn cuts(&self, start: &[u8], end: &[u8], pieces: usize) -> Vec<Vec<u8>> {
         self.version.cuts(start, end, pieces)
+    }
+
+    /// The bytes of the data blocks of the files that may hold a key of `[start, end)` (025
+    /// FR-045): what cuts a SQL fragment's range into pieces of at most so many bytes.
+    #[must_use]
+    pub fn bytes_over(&self, start: &[u8], end: &[u8]) -> u64 {
+        self.version.bytes_over(start, end)
     }
 
     /// A scan of `[start, end)` at `ts`: one visible version per key, in key order.

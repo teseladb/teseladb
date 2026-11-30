@@ -5,16 +5,20 @@
 //! decryption) and pushes. Only the footer, the page index and the column chunks asked for are read; every
 //! page's CRC is checked and a page that declares more than 8 MiB is refused before it is read.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::rc::Rc;
 
 use crate::bytes::Bytes;
 use crate::format::DecodeResult;
+use crate::format::bloom_filter::{BITSET_MAX_LENGTH, Sbbf};
 use crate::format::column::reader::get_typed_column_reader;
+use crate::format::data_type::AsBytes;
 use crate::format::data_type::DataType;
 use crate::format::errors::{ParquetError, Result};
 use crate::format::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataPushDecoder};
 use crate::format::file::properties::ReaderProperties;
+use crate::format::file::reader::ChunkReader;
 use crate::format::file::reader::RowGroupReader;
 use crate::format::file::serialized_reader::SerializedRowGroupReader;
 use crate::format::util::push_buffers::PushBuffers;
@@ -44,8 +48,10 @@ pub struct Reader {
     decoder: Option<ParquetMetaDataPushDecoder>,
     /// The metadata, once decoded.
     metadata: Option<Rc<ParquetMetaData>>,
-    /// The bytes of the column chunks pushed so far.
+    /// The bytes of the column chunks and Bloom filters pushed so far.
     chunks: PushBuffers,
+    /// The Bloom filters read, by row group and column; `None` for a chunk without one.
+    filters: BTreeMap<(usize, usize), Option<Rc<Sbbf>>>,
 }
 
 impl Reader {
@@ -54,7 +60,13 @@ impl Reader {
         let decoder = ParquetMetaDataPushDecoder::try_new(len)
             .map(|d| d.with_page_index_policy(PageIndexPolicy::Optional))
             .ok();
-        Self { len, decoder, metadata: None, chunks: PushBuffers::new(len) }
+        Self {
+            len,
+            decoder,
+            metadata: None,
+            chunks: PushBuffers::new(len),
+            filters: BTreeMap::new(),
+        }
     }
 
     /// The metadata of the file: its schema, row groups, statistics and page index.
@@ -140,7 +152,92 @@ impl Reader {
     pub fn release_chunks(&mut self) {
         self.chunks = PushBuffers::new(self.len);
     }
+
+    /// Whether `value` may be in column `column` of row group `row_group`, by the chunk's Bloom filter
+    /// (025 FR-067). The first call for a chunk asks for the byte range of its filter and nothing else; the
+    /// filter is kept, so the next values of that chunk ask for nothing. `false` means the value is not in the
+    /// row group; `true` that it may be (a chunk without a filter, or one written without the filter's length,
+    /// may hold any value).
+    ///
+    /// # Errors
+    ///
+    /// When the metadata is not decoded yet, the row group or the column is not in the file, or the filter's
+    /// bytes are damaged or declare more than the format's largest filter.
+    pub fn may_contain<T: AsBytes + ?Sized>(
+        &mut self,
+        row_group: usize,
+        column: usize,
+        value: &T,
+    ) -> Result<Step<bool>> {
+        Ok(match self.bloom_filter(row_group, column)? {
+            Step::Need(ranges) => Step::Need(ranges),
+            Step::Ready(None) => Step::Ready(true),
+            Step::Ready(Some(filter)) => Step::Ready(filter.check(value)),
+        })
+    }
+
+    /// The Bloom filter of column `column` of row group `row_group`, once its bytes are pushed; `None` for a
+    /// chunk without one. See [`Self::may_contain`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::may_contain`].
+    pub fn bloom_filter(
+        &mut self,
+        row_group: usize,
+        column: usize,
+    ) -> Result<Step<Option<Rc<Sbbf>>>> {
+        if let Some(filter) = self.filters.get(&(row_group, column)) {
+            return Ok(Step::Ready(filter.clone()));
+        }
+        let metadata = self.metadata.clone().ok_or_else(|| {
+            general_err!("the Bloom filters of a file are read after its metadata")
+        })?;
+        let chunk = metadata
+            .row_groups()
+            .get(row_group)
+            .ok_or_else(|| {
+                general_err!("row group {row_group} of a file of {}", metadata.num_row_groups())
+            })?
+            .columns()
+            .get(column)
+            .ok_or_else(|| general_err!("column {column} not in row group {row_group}"))?;
+        let (Some(offset), Some(length)) =
+            (chunk.bloom_filter_offset(), chunk.bloom_filter_length())
+        else {
+            // A filter written without its length (older writers) would need a step for its header first;
+            // the node reads only what it writes, so it is taken as no filter.
+            self.filters.insert((row_group, column), None);
+            return Ok(Step::Ready(None));
+        };
+        let start =
+            u64::try_from(offset).map_err(|_| general_err!("Bloom filter offset {offset}"))?;
+        let length =
+            usize::try_from(length).map_err(|_| general_err!("Bloom filter length {length}"))?;
+        if length > MAX_FILTER_BYTES {
+            return Err(general_err!(
+                "a Bloom filter of {length} bytes, over the format's {MAX_FILTER_BYTES}"
+            ));
+        }
+        let range = start..start.saturating_add(length as u64);
+        if range.end > self.len {
+            return Err(general_err!(
+                "a Bloom filter at {range:?} past the end of a file of {}",
+                self.len
+            ));
+        }
+        if !self.chunks.has_range(&range) {
+            return Ok(Step::Need(vec![range]));
+        }
+        let bytes = self.chunks.get_bytes(start, length)?;
+        let filter = Some(Rc::new(Sbbf::from_bytes(&bytes)?));
+        self.filters.insert((row_group, column), filter.clone());
+        Ok(Step::Ready(filter))
+    }
 }
+
+/// The largest Bloom filter read: its header (at most 20 bytes) and the format's largest bitset.
+const MAX_FILTER_BYTES: usize = BITSET_MAX_LENGTH + 64;
 
 /// The columns of a row group whose chunks are in memory.
 #[derive(Debug)]

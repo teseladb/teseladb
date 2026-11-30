@@ -1,0 +1,257 @@
+//! The expressions of a leaf fragment (025 FR-044, `contracts/exchange-frames.md`): every physical expression the
+//! planner emits travels as its specification in postfix order and comes back, on the node that runs the fragment,
+//! as the same physical expression, giving the same values; an expression a fragment cannot carry is refused with
+//! `CommandNotSupported`, so its operator stays at the coordinator.
+
+mod sql;
+
+use std::collections::BTreeSet;
+use std::rc::Rc;
+
+use sql::{Catalogue, tables};
+use teseladb_columns::array::{Array, RecordBatch};
+use teseladb_columns::datatypes::{Schema, SchemaRef};
+use teseladb_sqlexec::fragment::{ExprSpec, FragmentSpec, OutKind, OutSpec, ScanSpec};
+use teseladb_sqlexec::fragment_expr::{is_structural, node_functions, physical_of, spec_of};
+use teseladb_sqlexec::physical_expr::PhysicalExpr;
+use teseladb_sqlexec::physical_planner::{OperatorSpec, PhysicalPlan};
+use teseladb_sqlplan::common::ScalarValue;
+use teseladb_sqlplan::common::config::ConfigOptions;
+
+/// Statements whose plans hold, among them, every kind of expression the planner emits over a table.
+const STATEMENTS: &[&str] = &[
+    "SELECT amount * qty + 1, amount / 3, qty % 7, qty - 2, -amount FROM events WHERE qty > 2 AND (amount < 500 OR country = 'ES')",
+    "SELECT country || '-' || device, upper(device), abs(qty - 5), length(country) FROM events WHERE country <> 'FR' AND qty <= 9",
+    "SELECT CAST(qty AS DOUBLE), TRY_CAST(country AS BIGINT), CAST(amount AS DECIMAL(12, 2)) FROM events WHERE NOT (qty >= 3)",
+    "SELECT country IS NULL, device IS NOT NULL, (qty > 3) IS TRUE, qty IS DISTINCT FROM 4 FROM events",
+    "SELECT _id FROM events WHERE country LIKE 'E%' OR device ILIKE '%PHONE%' OR device NOT LIKE 'tab%' OR country NOT ILIKE 'f_'",
+    "SELECT _id FROM events WHERE country SIMILAR TO '(ES|FR)' OR device NOT SIMILAR TO 'p%'",
+    "SELECT CASE WHEN qty > 5 THEN 'big' WHEN qty > 2 THEN 'mid' ELSE 'small' END, CASE country WHEN 'ES' THEN 1 WHEN 'FR' THEN 2 END FROM events",
+    "SELECT _id FROM events WHERE qty IN (1, 3, 5) OR country NOT IN ('ES', 'DE') OR amount BETWEEN 10 AND 20",
+    "SELECT _id FROM events WHERE ts > 0 AND qty NOT BETWEEN 4 AND 6",
+    "SELECT NOT CAST(qty AS BOOLEAN), TRY_CAST(device AS BIGINT) IS NULL, TRY_CAST(country AS INT) IS NOT NULL FROM events",
+    "SELECT _id FROM events WHERE qty NOT IN (1, 3, 5, 7, 9, 11, 13) AND country IN ('ES', 'DE', 'FR', 'IT', 'PT', 'NL')",
+    "SELECT DATE '2024-03-01', TIMESTAMP '2024-03-01 10:00:00', INTERVAL '3 days', 1.25::DECIMAL(5, 2), CAST(NULL AS BIGINT), qty & 3, qty | 8, qty << 1 FROM events",
+];
+
+/// Every expression of `plan` with the schema of the batches it is evaluated over.
+fn expressions(plan: &PhysicalPlan, out: &mut Vec<(Rc<dyn PhysicalExpr>, SchemaRef)>) {
+    let input = plan.inputs.first().map(|input| Rc::clone(&input.schema));
+    match (&plan.op, input) {
+        (OperatorSpec::Filter { predicate }, Some(schema)) => {
+            out.push((Rc::clone(predicate), schema));
+        }
+        (OperatorSpec::Projection { exprs }, Some(schema)) => {
+            out.extend(exprs.iter().map(|(expr, _)| (Rc::clone(expr), Rc::clone(&schema))));
+        }
+        (OperatorSpec::Scan(scan), _) => {
+            out.extend(scan.filters.iter().map(|expr| (Rc::clone(expr), Rc::clone(&scan.schema))));
+        }
+        _ => {}
+    }
+    for input in &plan.inputs {
+        expressions(input, out);
+    }
+}
+
+/// `spec` after a trip through the bytes of a fragment, as the node that runs it reads it.
+fn through_bytes(spec: ExprSpec) -> ExprSpec {
+    let fragment = FragmentSpec {
+        statement: Default::default(),
+        scan: ScanSpec {
+            collection: "db.events".into(),
+            schema_version: 1,
+            start: Vec::new(),
+            end: Vec::new(),
+            columns: Vec::new(),
+            types: Vec::new(),
+            limit: None,
+        },
+        filter: Some(spec),
+        project: Vec::new(),
+        partial: None,
+        archive: false,
+        out: OutSpec { kind: OutKind::Gather, keys: Vec::new(), destinations: vec![(0, 0)] },
+        batch_rows: 1024,
+    };
+    let bytes = fragment.encode().expect("encoded");
+    FragmentSpec::decode(&bytes).expect("decoded").filter.expect("a filter")
+}
+
+/// The rows of the events table with the columns of `schema`, when the table has them all.
+fn events_batch(schema: &SchemaRef) -> Option<RecordBatch> {
+    let (_, batches) = tables::all().into_iter().find(|(name, _)| *name == "events")?;
+    let batch = batches.first()?;
+    let columns = schema
+        .fields()
+        .iter()
+        .map(|field| batch.column_by_name(field.name()).cloned())
+        .collect::<Option<Vec<_>>>()?;
+    RecordBatch::try_new(Rc::clone(schema), columns).ok()
+}
+
+fn values(expr: &Rc<dyn PhysicalExpr>, batch: &RecordBatch) -> Vec<ScalarValue> {
+    let array =
+        expr.evaluate(batch).expect("evaluated").into_array(batch.num_rows()).expect("rows");
+    (0..array.len()).map(|row| ScalarValue::try_from_array(&array, row).expect("a value")).collect()
+}
+
+fn names(spec: &ExprSpec, out: &mut BTreeSet<String>) {
+    if let ExprSpec::Call { name, args } = spec {
+        out.insert(name.clone());
+        args.iter().for_each(|arg| names(arg, out));
+    }
+}
+
+#[test]
+fn every_expression_the_planner_emits_comes_back_from_its_specification_the_same() {
+    let catalogue = Catalogue::operators();
+    let functions = node_functions();
+    let config = Rc::new(ConfigOptions::default());
+    let mut seen = BTreeSet::new();
+    let mut evaluated = 0;
+    let mut checked = 0;
+    for sql in STATEMENTS {
+        let plan = catalogue.physical(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let mut exprs = Vec::new();
+        expressions(&plan, &mut exprs);
+        assert!(!exprs.is_empty(), "{sql}: no expression in\n{plan}");
+        for (expr, schema) in exprs {
+            let spec = spec_of(&expr, &schema).unwrap_or_else(|e| panic!("{sql}: {expr}: {e}"));
+            names(&spec, &mut seen);
+            let spec = through_bytes(spec);
+            let back = physical_of(&spec, &schema, &functions, &config)
+                .unwrap_or_else(|e| panic!("{sql}: {expr}: {e}"));
+            assert_eq!(back.to_string(), expr.to_string(), "{sql}");
+            assert_eq!(
+                back.data_type(&schema).expect("a type"),
+                expr.data_type(&schema).expect("a type"),
+                "{sql}: {expr}"
+            );
+            assert!(back.as_ref() == expr.as_ref(), "{sql}: {expr} came back as {back:?}");
+            checked += 1;
+            if let Some(batch) = events_batch(&schema) {
+                assert_eq!(values(&back, &batch), values(&expr, &batch), "{sql}: {expr}");
+                evaluated += 1;
+            }
+        }
+    }
+    assert!(checked >= 40 && evaluated >= 30, "{checked} expressions, {evaluated} evaluated");
+    let structural = [
+        "$not",
+        "$negative",
+        "$is_null",
+        "$is_not_null",
+        "$cast",
+        "$try_cast",
+        "$in",
+        "$not_in",
+        "$like",
+        "$ilike",
+        "$not_like",
+        "$not_ilike",
+        "$case",
+        "$+",
+        "$-",
+        "$*",
+        "$/",
+        "$%",
+        "$AND",
+        "$OR",
+        "$=",
+        "$!=",
+        "$<",
+        "$<=",
+        "$>",
+        "$>=",
+        "$||",
+        "$IS DISTINCT FROM",
+        "$~",
+        "$!~",
+        "$&",
+        "$|",
+        "$<<",
+    ];
+    for name in structural {
+        assert!(seen.contains(name), "no statement made {name}: {seen:?}");
+        assert!(is_structural(name), "{name}");
+    }
+    assert!(seen.iter().any(|name| !is_structural(name)), "no function in {seen:?}");
+}
+
+#[test]
+fn a_literal_of_every_type_keeps_its_type_and_value() {
+    let catalogue = Catalogue::operators();
+    let plan = catalogue
+        .physical(
+            "SELECT DATE '2024-03-01', TIMESTAMP '2024-03-01 10:00:00.123456', INTERVAL '1 month 3 days', \
+             1.25::DECIMAL(5, 2), CAST(NULL AS BIGINT), CAST(7 AS SMALLINT), X'00FF', true, 2.5, 'text', \
+             _id FROM events",
+        )
+        .expect("planned");
+    let mut exprs = Vec::new();
+    expressions(&plan, &mut exprs);
+    let functions = node_functions();
+    let config = Rc::new(ConfigOptions::default());
+    let mut literals = 0;
+    for (expr, schema) in exprs {
+        let spec = through_bytes(spec_of(&expr, &schema).expect("a specification"));
+        let back = physical_of(&spec, &schema, &functions, &config).expect("lowered");
+        assert!(back.as_ref() == expr.as_ref(), "{expr} came back as {back}");
+        if matches!(spec, ExprSpec::Literal(_)) {
+            literals += 1;
+        }
+    }
+    assert!(literals >= 10, "{literals} literals");
+}
+
+#[test]
+fn an_expression_a_fragment_cannot_carry_is_refused_as_not_supported() {
+    let catalogue = Catalogue::operators();
+    // `random()` is volatile: a fragment on each range would draw other values than the statement.
+    let plan = catalogue.physical("SELECT _id FROM events WHERE random() < 2").expect("planned");
+    let mut exprs = Vec::new();
+    expressions(&plan, &mut exprs);
+    let refused = exprs
+        .iter()
+        .filter(|(expr, schema)| {
+            spec_of(expr, schema).is_err_and(|e| {
+                teseladb_sqlexec::error::code_of(&e)
+                    == Some(teseladb_sqlexec::error::COMMAND_NOT_SUPPORTED)
+            })
+        })
+        .count();
+    assert!(refused >= 1, "{plan}");
+}
+
+#[test]
+fn a_specification_with_an_unknown_function_or_column_gives_an_error() {
+    let schema: SchemaRef = Rc::new(Schema::new(vec![teseladb_columns::datatypes::Field::new(
+        "n",
+        teseladb_columns::datatypes::DataType::Int64,
+        false,
+    )]));
+    let functions = node_functions();
+    let config = Rc::new(ConfigOptions::default());
+    let unknown = ExprSpec::Call {
+        name: "no_such_function".into(),
+        args: vec![ExprSpec::Column("n".into())],
+    };
+    let e = physical_of(&unknown, &schema, &functions, &config).expect_err("unknown");
+    assert_eq!(
+        teseladb_sqlexec::error::code_of(&e),
+        Some(teseladb_sqlexec::error::COMMAND_NOT_SUPPORTED),
+        "{e}"
+    );
+    assert!(physical_of(&ExprSpec::Column("m".into()), &schema, &functions, &config).is_err());
+    let wrong = ExprSpec::Call { name: "$not".into(), args: Vec::new() };
+    assert!(physical_of(&wrong, &schema, &functions, &config).is_err());
+    let cast = ExprSpec::Call {
+        name: "$cast".into(),
+        args: vec![
+            ExprSpec::Column("n".into()),
+            ExprSpec::Literal(teseladb_sqlexec::fragment::Literal::Utf8("NoSuchType".into())),
+        ],
+    };
+    assert!(physical_of(&cast, &schema, &functions, &config).is_err());
+}

@@ -185,9 +185,33 @@ harness = false
 name = "sql_statement"
 harness = false
 
+# Its own `main`: the spill of statements to the node's temporary store in one engine (D4).
+[[test]]
+name = "sql_spill"
+harness = false
+
+# Its own `main`: the frees of the statements' batches on their shards in one engine (D4).
+[[test]]
+name = "sql_foreign_frees"
+harness = false
+
 # Its own `main`: the node's queue of SQL statements in one engine (D4).
 [[test]]
 name = "sql_admission"
+harness = false
+
+# Its own `main`: statements over collections spread over cores and nodes, a node per process (D4).
+[[test]]
+name = "sql_spread"
+harness = false
+
+[[test]]
+name = "sql_read_mark"
+harness = false
+
+# Its own `main`: nodes with a cold tier on a folder, in this process, one after another (D4).
+[[test]]
+name = "sql_archive_job"
 harness = false
 
 [dependencies]
@@ -226,6 +250,8 @@ teseladb-http = { workspace = true }
 teseladb-txn = { path = "../teseladb-txn" }
 teseladb-tz = { workspace = true }
 teseladb-columns = { path = "../teseladb-columns" }
+teseladb-objstore = { path = "../teseladb-objstore" }
+teseladb-parquet = { path = "../teseladb-parquet" }
 teseladb-sql = { path = "../teseladb-sql" }
 teseladb-sqlexec = { path = "../teseladb-sqlexec" }
 teseladb-sqlwire = { path = "../teseladb-sqlwire" }

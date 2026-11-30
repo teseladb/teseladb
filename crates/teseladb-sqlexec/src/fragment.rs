@@ -28,6 +28,14 @@ pub enum Literal {
     Utf8(String),
     /// Bytes.
     Binary(Vec<u8>),
+    /// A value of any other type: the name of its type, as the types print, and the value as one row in the
+    /// node's row format (the format of the exchange's rows), so it comes back exact.
+    Typed {
+        /// The type.
+        data_type: String,
+        /// The row.
+        row: Vec<u8>,
+    },
 }
 
 /// An expression over the columns of the scan.
@@ -59,6 +67,9 @@ pub struct ScanSpec {
     pub end: Vec<u8>,
     /// The columns read.
     pub columns: Vec<String>,
+    /// The type of each column read, by the name the types print, as the coordinator planned the statement; empty
+    /// when the node that runs the fragment takes them from its catalogue.
+    pub types: Vec<String>,
     /// The rows the scan stops at.
     pub limit: Option<i64>,
 }
@@ -72,6 +83,14 @@ pub struct AggregateSpec {
     pub args: Vec<ExprSpec>,
     /// The name of its output.
     pub name: String,
+    /// Whether it takes each distinct value of its arguments once.
+    pub distinct: bool,
+    /// Whether it leaves out nulls (`IGNORE NULLS`).
+    pub ignore_nulls: bool,
+    /// The order of the values it takes (`ORDER BY` inside the call).
+    pub order: Vec<OrderSpec>,
+    /// Its `FILTER (WHERE ...)`.
+    pub filter: Option<ExprSpec>,
 }
 
 /// A key of an order.
@@ -90,8 +109,8 @@ pub struct OrderSpec {
 pub enum PartialSpec {
     /// A partial aggregation by `group_by`.
     Aggregate {
-        /// The keys of the groups.
-        group_by: Vec<ExprSpec>,
+        /// The keys of the groups, with their names.
+        group_by: Vec<(String, ExprSpec)>,
         /// The aggregates.
         aggregates: Vec<AggregateSpec>,
     },
@@ -126,9 +145,27 @@ pub struct OutSpec {
     pub destinations: Vec<(u32, u32)>,
 }
 
+/// What the functions of a fragment see of its statement (FR-040): the statement's instant, the seed of its
+/// `random()` and `uuid()`, and the session's time zone.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StatementSpec {
+    /// The instant, in microseconds since 1970.
+    pub now_micros: i64,
+    /// The seed.
+    pub seed: u64,
+    /// The time zone, `None` for UTC.
+    pub zone: Option<String>,
+    /// With a read preference that reads replicas (025 T074b): the fragment reads the replica of the node it runs on
+    /// at the statement's mark, and whether the range's leader may serve the mark when that replica cannot (`false`
+    /// for `secondary`). `None`: the leaders.
+    pub replica: Option<bool>,
+}
+
 /// The specification of a leaf fragment.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FragmentSpec {
+    /// What its functions see of the statement.
+    pub statement: StatementSpec,
     /// The scan.
     pub scan: ScanSpec,
     /// The filter over the columns of the scan.
@@ -145,22 +182,22 @@ pub struct FragmentSpec {
     pub batch_rows: u32,
 }
 
-fn bad(what: &str) -> SqlError {
+pub(crate) fn bad(what: &str) -> SqlError {
     SqlError::Plan(format!("a fragment specification without a valid {what}"))
 }
 
-fn get<'a>(doc: &'a Document, key: &str) -> Result<&'a Value> {
+pub(crate) fn get<'a>(doc: &'a Document, key: &str) -> Result<&'a Value> {
     doc.get(key).ok_or_else(|| bad(key))
 }
 
-fn string(doc: &Document, key: &str) -> Result<String> {
+pub(crate) fn string(doc: &Document, key: &str) -> Result<String> {
     match get(doc, key)? {
         Value::String(value) => Ok(value.clone()),
         _ => Err(bad(key)),
     }
 }
 
-fn int(doc: &Document, key: &str) -> Result<i64> {
+pub(crate) fn int(doc: &Document, key: &str) -> Result<i64> {
     match get(doc, key)? {
         Value::Int64(value) => Ok(*value),
         Value::Int32(value) => Ok(i64::from(*value)),
@@ -168,7 +205,7 @@ fn int(doc: &Document, key: &str) -> Result<i64> {
     }
 }
 
-fn boolean(doc: &Document, key: &str) -> Result<bool> {
+pub(crate) fn boolean(doc: &Document, key: &str) -> Result<bool> {
     match get(doc, key)? {
         Value::Boolean(value) => Ok(*value),
         _ => Err(bad(key)),
@@ -182,14 +219,14 @@ fn bytes(doc: &Document, key: &str) -> Result<Vec<u8>> {
     }
 }
 
-fn array<'a>(doc: &'a Document, key: &str) -> Result<&'a [Value]> {
+pub(crate) fn array<'a>(doc: &'a Document, key: &str) -> Result<&'a [Value]> {
     match get(doc, key)? {
         Value::Array(values) => Ok(values),
         _ => Err(bad(key)),
     }
 }
 
-fn document<'a>(value: &'a Value, what: &str) -> Result<&'a Document> {
+pub(crate) fn document<'a>(value: &'a Value, what: &str) -> Result<&'a Document> {
     value.as_document().ok_or_else(|| bad(what))
 }
 
@@ -216,6 +253,7 @@ impl Literal {
             Literal::Float64(value) => Value::Double(*value),
             Literal::Utf8(value) => Value::String(value.clone()),
             Literal::Binary(value) => binary(value),
+            Literal::Typed { row, .. } => binary(row),
         }
     }
 
@@ -239,7 +277,7 @@ pub const MAX_EXPR_HEIGHT: usize = 1024;
 impl ExprSpec {
     /// The expression as its nodes in postfix order, each a flat document: `{c: name}`, `{l: value}` or
     /// `{f: name, n: arguments}`. A tree as tall as the planner allows stays within the nesting BSON admits.
-    fn to_value(&self) -> Value {
+    pub(crate) fn to_value(&self) -> Value {
         let mut nodes = Vec::new();
         self.postfix(&mut nodes);
         Value::Array(nodes)
@@ -249,7 +287,12 @@ impl ExprSpec {
         let mut doc = Document::new();
         match self {
             ExprSpec::Column(name) => doc.push("c", name.clone()),
-            ExprSpec::Literal(literal) => doc.push("l", literal.to_value()),
+            ExprSpec::Literal(literal) => {
+                doc.push("l", literal.to_value());
+                if let Literal::Typed { data_type, .. } = literal {
+                    doc.push("t", data_type.clone());
+                }
+            }
             ExprSpec::Call { name, args } => {
                 for arg in args {
                     arg.postfix(nodes);
@@ -261,7 +304,7 @@ impl ExprSpec {
         nodes.push(Value::Document(doc));
     }
 
-    fn from_value(value: &Value, what: &str) -> Result<Self> {
+    pub(crate) fn from_value(value: &Value, what: &str) -> Result<Self> {
         let Value::Array(nodes) = value else { return Err(bad(what)) };
         // The height of each expression on the stack goes with it.
         let mut stack: Vec<(ExprSpec, usize)> = Vec::new();
@@ -270,7 +313,14 @@ impl ExprSpec {
             let expr = if let Some(Value::String(name)) = doc.get("c") {
                 (ExprSpec::Column(name.clone()), 1)
             } else if let Some(value) = doc.get("l") {
-                (ExprSpec::Literal(Literal::from_value(value)?), 1)
+                let literal = match (doc.get("t"), value) {
+                    (None, _) => Literal::from_value(value)?,
+                    (Some(Value::String(data_type)), Value::Binary { bytes, .. }) => {
+                        Literal::Typed { data_type: data_type.clone(), row: bytes.clone() }
+                    }
+                    _ => return Err(bad("literal")),
+                };
+                (ExprSpec::Literal(literal), 1)
             } else {
                 let name = string(doc, "f")?;
                 let count = usize::try_from(int(doc, "n")?).map_err(|_| bad(what))?;
@@ -314,6 +364,84 @@ fn expr_array(list: &[ExprSpec]) -> Value {
     Value::Array(list.iter().map(ExprSpec::to_value).collect())
 }
 
+fn order_array(order: &[OrderSpec]) -> Value {
+    Value::Array(
+        order
+            .iter()
+            .map(|key| {
+                let mut item = Document::new();
+                item.push("expr", key.expr.to_value());
+                item.push("desc", key.descending);
+                item.push("nullsFirst", key.nulls_first);
+                Value::Document(item)
+            })
+            .collect(),
+    )
+}
+
+fn orders(values: &[Value]) -> Result<Vec<OrderSpec>> {
+    values
+        .iter()
+        .map(|value| {
+            let item = document(value, "order")?;
+            Ok(OrderSpec {
+                expr: ExprSpec::from_value(get(item, "expr")?, "expr")?,
+                descending: boolean(item, "desc")?,
+                nulls_first: boolean(item, "nullsFirst")?,
+            })
+        })
+        .collect()
+}
+
+impl OutSpec {
+    /// Where the batches go, as a document.
+    pub(crate) fn to_value(&self) -> Value {
+        let mut out = Document::new();
+        out.push(
+            "kind",
+            match self.kind {
+                OutKind::Hash => "hash",
+                OutKind::Broadcast => "broadcast",
+                OutKind::Gather => "gather",
+            },
+        );
+        out.push("keys", expr_array(&self.keys));
+        let destinations = self
+            .destinations
+            .iter()
+            .map(|(node, core)| {
+                let mut item = Document::new();
+                item.push("node", Value::Int64(i64::from(*node)));
+                item.push("core", Value::Int64(i64::from(*core)));
+                Value::Document(item)
+            })
+            .collect();
+        out.push("destinations", Value::Array(destinations));
+        Value::Document(out)
+    }
+
+    /// Where the batches go, from its document.
+    pub(crate) fn from_value(value: &Value) -> Result<Self> {
+        let out_doc = document(value, "out")?;
+        let kind = match string(out_doc, "kind")?.as_str() {
+            "hash" => OutKind::Hash,
+            "broadcast" => OutKind::Broadcast,
+            "gather" => OutKind::Gather,
+            _ => return Err(bad("kind of exchange")),
+        };
+        let destinations = array(out_doc, "destinations")?
+            .iter()
+            .map(|value| {
+                let item = document(value, "destination")?;
+                let node = u32::try_from(int(item, "node")?).map_err(|_| bad("node"))?;
+                let core = u32::try_from(int(item, "core")?).map_err(|_| bad("core"))?;
+                Ok((node, core))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(OutSpec { kind, keys: exprs(array(out_doc, "keys")?, "key")?, destinations })
+    }
+}
+
 impl FragmentSpec {
     /// The specification as a document.
     pub fn to_document(&self) -> Document {
@@ -326,11 +454,28 @@ impl FragmentSpec {
             "columns",
             Value::Array(self.scan.columns.iter().cloned().map(Value::String).collect()),
         );
+        if !self.scan.types.is_empty() {
+            scan.push(
+                "types",
+                Value::Array(self.scan.types.iter().cloned().map(Value::String).collect()),
+            );
+        }
         if let Some(limit) = self.scan.limit {
             scan.push("limit", Value::Int64(limit));
         }
         let mut doc = Document::new();
         doc.push("v", Value::Int32(SPEC_VERSION));
+        let mut statement = Document::new();
+        statement.push("now", Value::Int64(self.statement.now_micros));
+        statement.push("seed", Value::Int64(self.statement.seed as i64));
+        if let Some(zone) = &self.statement.zone {
+            statement.push("zone", zone.clone());
+        }
+        // Only with a read preference that reads replicas: the specification of every other statement is unchanged.
+        if let Some(leader_ok) = self.statement.replica {
+            statement.push("replica", Value::Boolean(leader_ok));
+        }
+        doc.push("statement", Value::Document(statement));
         doc.push("scan", Value::Document(scan));
         if let Some(filter) = &self.filter {
             doc.push("filter", filter.to_value());
@@ -350,7 +495,14 @@ impl FragmentSpec {
             let mut part = Document::new();
             match partial {
                 PartialSpec::Aggregate { group_by, aggregates } => {
-                    part.push("groupBy", expr_array(group_by));
+                    let keys: Vec<ExprSpec> = group_by.iter().map(|(_, key)| key.clone()).collect();
+                    part.push("groupBy", expr_array(&keys));
+                    part.push(
+                        "groupNames",
+                        Value::Array(
+                            group_by.iter().map(|(name, _)| Value::String(name.clone())).collect(),
+                        ),
+                    );
                     let list = aggregates
                         .iter()
                         .map(|aggregate| {
@@ -358,52 +510,26 @@ impl FragmentSpec {
                             item.push("fn", aggregate.function.clone());
                             item.push("args", expr_array(&aggregate.args));
                             item.push("name", aggregate.name.clone());
+                            item.push("distinct", aggregate.distinct);
+                            item.push("ignoreNulls", aggregate.ignore_nulls);
+                            item.push("order", order_array(&aggregate.order));
+                            if let Some(filter) = &aggregate.filter {
+                                item.push("filter", filter.to_value());
+                            }
                             Value::Document(item)
                         })
                         .collect();
                     part.push("aggregates", Value::Array(list));
                 }
                 PartialSpec::TopK { order, limit } => {
-                    let list = order
-                        .iter()
-                        .map(|key| {
-                            let mut item = Document::new();
-                            item.push("expr", key.expr.to_value());
-                            item.push("desc", key.descending);
-                            item.push("nullsFirst", key.nulls_first);
-                            Value::Document(item)
-                        })
-                        .collect();
-                    part.push("order", Value::Array(list));
+                    part.push("order", order_array(order));
                     part.push("limit", Value::Int64(*limit));
                 }
             }
             doc.push("partial", Value::Document(part));
         }
         doc.push("archive", self.archive);
-        let mut out = Document::new();
-        out.push(
-            "kind",
-            match self.out.kind {
-                OutKind::Hash => "hash",
-                OutKind::Broadcast => "broadcast",
-                OutKind::Gather => "gather",
-            },
-        );
-        out.push("keys", expr_array(&self.out.keys));
-        let destinations = self
-            .out
-            .destinations
-            .iter()
-            .map(|(node, core)| {
-                let mut item = Document::new();
-                item.push("node", Value::Int64(i64::from(*node)));
-                item.push("core", Value::Int64(i64::from(*core)));
-                Value::Document(item)
-            })
-            .collect();
-        out.push("destinations", Value::Array(destinations));
-        doc.push("out", Value::Document(out));
+        doc.push("out", self.out.to_value());
         doc.push("batchRows", Value::Int64(i64::from(self.batch_rows)));
         doc
     }
@@ -435,6 +561,10 @@ impl FragmentSpec {
             start: bytes(scan_doc, "start")?,
             end: bytes(scan_doc, "end")?,
             columns: strings(scan_doc, "columns")?,
+            types: match scan_doc.get("types") {
+                None => Vec::new(),
+                Some(_) => strings(scan_doc, "types")?,
+            },
             limit: scan_doc.get("limit").map(|_| int(scan_doc, "limit")).transpose()?,
         };
         let filter =
@@ -459,51 +589,50 @@ impl FragmentSpec {
                                 function: string(item, "fn")?,
                                 args: exprs(array(item, "args")?, "argument")?,
                                 name: string(item, "name")?,
+                                distinct: boolean(item, "distinct")?,
+                                ignore_nulls: boolean(item, "ignoreNulls")?,
+                                order: orders(array(item, "order")?)?,
+                                filter: item
+                                    .get("filter")
+                                    .map(|value| ExprSpec::from_value(value, "filter"))
+                                    .transpose()?,
                             })
                         })
                         .collect::<Result<Vec<_>>>()?;
+                    let keys = exprs(array(part, "groupBy")?, "key")?;
+                    let names = strings(part, "groupNames")?;
+                    if names.len() != keys.len() {
+                        return Err(bad("groupNames"));
+                    }
                     Some(PartialSpec::Aggregate {
-                        group_by: exprs(array(part, "groupBy")?, "key")?,
+                        group_by: names.into_iter().zip(keys).collect(),
                         aggregates,
                     })
                 } else {
-                    let order = array(part, "order")?
-                        .iter()
-                        .map(|value| {
-                            let item = document(value, "order")?;
-                            Ok(OrderSpec {
-                                expr: ExprSpec::from_value(get(item, "expr")?, "expr")?,
-                                descending: boolean(item, "desc")?,
-                                nulls_first: boolean(item, "nullsFirst")?,
-                            })
-                        })
-                        .collect::<Result<Vec<_>>>()?;
+                    let order = orders(array(part, "order")?)?;
                     Some(PartialSpec::TopK { order, limit: int(part, "limit")? })
                 }
             }
         };
-        let out_doc = document(get(doc, "out")?, "out")?;
-        let kind = match string(out_doc, "kind")?.as_str() {
-            "hash" => OutKind::Hash,
-            "broadcast" => OutKind::Broadcast,
-            "gather" => OutKind::Gather,
-            _ => return Err(bad("kind of exchange")),
-        };
-        let destinations = array(out_doc, "destinations")?
-            .iter()
-            .map(|value| {
-                let item = document(value, "destination")?;
-                let node = u32::try_from(int(item, "node")?).map_err(|_| bad("node"))?;
-                let core = u32::try_from(int(item, "core")?).map_err(|_| bad("core"))?;
-                Ok((node, core))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let out = OutSpec { kind, keys: exprs(array(out_doc, "keys")?, "key")?, destinations };
+        let out = OutSpec::from_value(get(doc, "out")?)?;
         let batch_rows = u32::try_from(int(doc, "batchRows")?).map_err(|_| bad("batchRows"))?;
         if batch_rows == 0 {
             return Err(bad("batchRows"));
         }
+        let statement = match doc.get("statement") {
+            None => StatementSpec::default(),
+            Some(value) => {
+                let env = document(value, "statement")?;
+                StatementSpec {
+                    now_micros: int(env, "now")?,
+                    seed: int(env, "seed")? as u64,
+                    zone: env.get("zone").map(|_| string(env, "zone")).transpose()?,
+                    replica: env.get("replica").map(|_| boolean(env, "replica")).transpose()?,
+                }
+            }
+        };
         Ok(Self {
+            statement,
             scan,
             filter,
             project,
@@ -523,10 +652,12 @@ impl FragmentSpec {
         all.extend(self.out.keys.iter());
         match &self.partial {
             Some(PartialSpec::Aggregate { group_by, aggregates }) => {
-                all.extend(group_by.iter());
+                all.extend(group_by.iter().map(|(_, key)| key));
                 for aggregate in aggregates {
                     out.push(aggregate.function.as_str());
                     all.extend(aggregate.args.iter());
+                    all.extend(aggregate.order.iter().map(|key| &key.expr));
+                    all.extend(aggregate.filter.iter());
                 }
             }
             Some(PartialSpec::TopK { order, .. }) => all.extend(order.iter().map(|key| &key.expr)),

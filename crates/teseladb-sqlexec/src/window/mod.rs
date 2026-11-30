@@ -2,7 +2,9 @@
 //! a sorted input.
 
 pub mod expr;
+mod frame;
 mod operator;
+mod spilled;
 mod stream;
 
 pub use expr::{create_udwf_window_expr, create_window_expr};

@@ -193,7 +193,7 @@ pub fn kill_op<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Co
 
 /// One operation as `currentOp` shows it, on node `shard` at `host` (as the reference router shows
 /// a shard's, DV-031, D-102).
-fn describe(id: u32, op: &Op, now_ms: u64, (shard, host): (&str, &str)) -> Document {
+fn describe(id: u32, op: &Op, now_ms: u64, (shard, host): (&str, &str), redact: bool) -> Document {
     let mut d = Document::new().with("shard", shard).with("type", "op").with("host", host);
     match &op.desc {
         // An operation of the node itself (an index build) has no connection.
@@ -226,7 +226,8 @@ fn describe(id: u32, op: &Op, now_ms: u64, (shard, host): (&str, &str)) -> Docum
     d.insert("microsecs_running", i64::try_from(micros).unwrap_or(i64::MAX));
     d.insert("op", op.op);
     d.insert("ns", op.ns.clone());
-    d.insert("command", op.command.clone());
+    // A `sql` command under `redactClientLogData` shows no literal nor parameter (025 FR-078).
+    d.insert("command", crate::redact::sql_command(&op.command, redact));
     if let Some(p) = op.progress {
         d.insert("msg", p.message());
         let progress = Document::new()
@@ -256,7 +257,9 @@ pub fn node_operations(
 ) -> Vec<Document> {
     let shard = super::shard_name(node);
     let ops = super::hot::of(shared).ops.snapshot();
-    ops.iter().map(|(id, op)| describe(*id, op, now_ms, (&shard, host))).collect()
+    let redact =
+        super::hot::of(shared).redact_client_log_data.load(std::sync::atomic::Ordering::Relaxed);
+    ops.iter().map(|(id, op)| describe(*id, op, now_ms, (&shard, host), redact)).collect()
 }
 
 /// The operations of every node of the cluster, this one's first, as `currentOp` describes

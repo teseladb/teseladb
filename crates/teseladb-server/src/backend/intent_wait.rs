@@ -81,6 +81,8 @@ pub(super) fn pin(req: RemoteReq, pinned: Option<&(Hlc, TxnView)>) -> RemoteReq 
         | RemoteReq::Changes { .. }
         | RemoteReq::Fence { .. }
         | RemoteReq::Live
+        | RemoteReq::Archive { .. }
+        | RemoteReq::ArchiveState
         | RemoteReq::DocCount { .. }
         | RemoteReq::DocTally { .. }
         | RemoteReq::Pushed { .. }
@@ -220,6 +222,7 @@ mod tests {
             max_stale_ms: Some(90_000),
             nodes: vec![(teseladb_types::NodeId(2), true)],
             backward: false,
+            at: None,
         };
         assert_eq!(
             pin(follower, Some(&learned)),

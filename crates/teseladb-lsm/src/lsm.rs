@@ -491,6 +491,21 @@ impl Lsm {
         }
     }
 
+    /// Gives `bytes` of the block caches' budget (`cache_bytes` of its configuration) to another
+    /// part of the core's memory for as long as it holds them (025 FR-034: the SQL's statements):
+    /// the caches shrink to the rest, split as at the start, and grow back with a smaller `bytes`.
+    pub fn cede_cache(&mut self, bytes: u64) {
+        let total = self.cfg.cache_bytes.saturating_sub(bytes);
+        let (core, shared) = cache_split(total);
+        self.reader.cache.set_budget(core);
+        self.shared.set_cache_budget(shared);
+    }
+
+    /// The budget of the core's own block cache, which [`Lsm::cede_cache`] changes.
+    pub fn core_cache_budget(&self) -> u64 {
+        self.reader.cache.budget()
+    }
+
     /// Keeps the blocks its caches take from now on in `memory` (012 FR-032): the core's cache
     /// and the one readers on other threads share.
     pub fn place_blocks(&mut self, memory: std::sync::Arc<dyn crate::BlockMemory>) {

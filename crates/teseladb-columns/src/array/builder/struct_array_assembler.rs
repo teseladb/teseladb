@@ -99,14 +99,14 @@ impl StructArrayAssembler {
 mod tests {
     use super::*;
     use crate::array::{Array, Int32Array, StringArray};
+    use crate::hash_table::HashMap;
     use crate::schema::DataType;
-    use std::collections::HashMap;
 
     #[test]
     fn build_from_completed_arrays() {
         let names = Rc::new(StringArray::from(vec!["one", "two"])) as ArrayRef;
         let values = Rc::new(Int32Array::from(vec![1, 2])) as ArrayRef;
-        let metadata = HashMap::from([("key".to_string(), "value".to_string())]);
+        let metadata = <HashMap<_, _>>::from_iter([("key".to_string(), "value".to_string())]);
         let value_field =
             Rc::new(Field::new("value", DataType::Int32, false).with_metadata(metadata.clone()));
         let nulls = NullBuffer::from(vec![true, false]);

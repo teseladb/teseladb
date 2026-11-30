@@ -11,11 +11,6 @@ license = "Apache-2.0"
 [lints]
 workspace = true
 
-[features]
-# Interim, while the adapters to the columns (`format::arrow`) are being brought: the parts of the format that
-# name them build only with it. It goes away, and those parts are always built, once the adapters are here.
-arrow = []
-
 [dependencies]
 teseladb-columns = { path = "../teseladb-columns" }
 teseladb-compress.workspace = true
@@ -26,3 +21,11 @@ teseladb-lz4.workspace = true
 
 [dev-dependencies]
 teseladb-sqltest = { path = "../teseladb-sqltest" }
+
+[[test]]
+name = "format_arrow_reader"
+path = "tests/format_arrow_reader/mod.rs"
+
+[[test]]
+name = "format_arrow_writer"
+path = "tests/format_arrow_writer/mod.rs"

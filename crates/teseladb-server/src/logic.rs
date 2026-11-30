@@ -202,6 +202,8 @@ pub enum NodeMsg {
     Stray(NodeId, PeerFrame),
     /// A client worker served reads of this range of this core on its own thread (005 FR-028).
     OutsideReads(GroupId),
+    /// A frame of the native SQL for node `.0` (025 FR-046): the core writes it on its connection.
+    SqlOut(NodeId, PeerMsg),
 }
 
 /// What answers an HTTP request another node forwards to this node's port: the node that sent
@@ -301,6 +303,8 @@ pub struct NodeLogic {
     sent_learners: Option<Vec<NodeId>>,
     /// The record of this node's versions in Group 0 (007 FR-027), in flight.
     versions_op: Option<OpId>,
+    /// This node has `--archive-url` (025 FR-060): its versions say so.
+    archive: bool,
     /// The nodes' tags last published for the client workers.
     sent_tags: Option<crate::routes::NodeTags>,
     /// The tenants' states last published for the client workers (007 FR-034), and the index of
@@ -403,6 +407,7 @@ impl NodeLogic {
             voting_op: None,
             sent_learners: None,
             versions_op: None,
+            archive: false,
             sent_tags: None,
             sent_tenants: None,
             create_op: None,
@@ -638,6 +643,12 @@ impl NodeLogic {
         NodeLogic { tags, ..self }
     }
 
+    /// This node started with `--archive-url` (core 0): the versions it records in Group 0 say
+    /// so, and a rule of the cold tier waits until every node's do (025 FR-060).
+    pub fn with_archive(self, archive: bool) -> NodeLogic {
+        NodeLogic { archive, ..self }
+    }
+
     /// This node started with `--non-voting` (core 0): it records `SetNodeVoting { voting:
     /// false }` in Group 0 before its start (025 FR-080).
     pub fn with_non_voting(self, non_voting: bool) -> NodeLogic {
@@ -843,7 +854,8 @@ impl NodeLogic {
     /// at a time.
     fn announce_versions(&mut self) {
         let Some((id, _)) = &self.me else { return };
-        let (key, value) = (crate::node_versions::key(*id), crate::node_versions::ours());
+        let (key, value) =
+            (crate::node_versions::key(*id), crate::node_versions::ours_with(self.archive));
         let differ = self.group0().is_some_and(|sm| sm.settings.get(&key) != Some(&value));
         if differ && self.versions_op.is_none() {
             self.versions_op = self.send_group0(Group0Command::SetSetting { key, value });
@@ -1082,7 +1094,21 @@ impl NodeLogic {
         routes.publish_ordered_ids(crate::node_versions::ordered_ids(sm));
         routes.publish_archive_ready(teseladb_meta::node_versions::all_archive(sm));
         routes.publish_sql_frames(crate::node_versions::sql_frames(sm));
+        // `ClearedIndexes` is of the latest format of the archive's commands.
+        let cleared = teseladb_range::command::Command::ClearedIndexes {
+            start: Vec::new(),
+            end: Vec::new(),
+            from: Vec::new(),
+            to: Vec::new(),
+            low: 0,
+            high: 0,
+        };
+        routes.publish_archive_commands(crate::node_versions::reads_range_command(sm, &cleared));
+        if sm.bootstrapped() {
+            routes.publish_cluster_id(sm.cluster_id);
+        }
         routes.publish_partitions(crate::node_versions::partitions(sm));
+        routes.publish_spanned_counts(crate::node_versions::sql_frames(sm));
         let tags: crate::routes::NodeTags =
             sm.nodes.iter().map(|(id, n)| (*id, n.tags.clone())).collect();
         let applied = sm.applied;
@@ -1196,6 +1222,21 @@ impl NodeLogic {
     }
 
     /// Moves the data range and sends what it produced.
+    /// What the SQL's statements of this core hold (025 FR-034): the block cache gives it up while they hold it and
+    /// takes it back once they free it, and the metrics show it. A core whose shard ran no statement does nothing.
+    fn sql_memory(&mut self) {
+        let Some((used, _)) = crate::sql::memory::shard_memory() else {
+            return;
+        };
+        let shard = teseladb_io::engine::wait::this_shard().unwrap_or(0);
+        crate::sql::metrics::shard_memory(shard, used);
+        if let Some(bytes) = crate::sql::memory::ceded_changed()
+            && let Some(data) = &self.data
+        {
+            data.lsm().borrow_mut().cede_cache(bytes);
+        }
+    }
+
     fn data_step(&mut self) {
         let began = Instant::now();
         if let Some(data) = &mut self.data {
@@ -2048,6 +2089,7 @@ impl CoreLogic for NodeLogic {
         self.meta2_step();
         self.rollback.tick(now);
         self.data_step();
+        self.sql_memory();
         self.sync_desc();
         self.sync_peers();
         self.sync_learners();
@@ -2154,6 +2196,11 @@ impl CoreLogic for NodeLogic {
 
     fn on_peer(&mut self, from: NodeId, msg: PeerMsg, now: Nanos) {
         self.now = now;
+        // The native SQL's frames go to their statement's endpoints, on whichever shard they run (025 FR-046).
+        let msg = match msg {
+            PeerMsg::Sql(frame) => return crate::sql_exchange::deliver(from, frame),
+            other => other,
+        };
         let msg = match &self.me {
             Some((me, _)) => {
                 let me = *me;
@@ -2257,12 +2304,14 @@ impl CoreLogic for NodeLogic {
                 None => DataCore::refuse_remote(&mut self.core, from),
             },
             NodeMsg::Cores(cores) => {
+                crate::sql_exchange::set_cores(&cores);
                 self.cores = cores;
                 self.sent_ranges = None;
                 self.sync_desc();
                 self.sync_peers();
             }
             NodeMsg::Peers(peers) => self.peers = peers,
+            NodeMsg::SqlOut(to, msg) => self.outbound.push((to, msg)),
             NodeMsg::PermanentLearners(nodes) => self.core.set_permanent_learners(&nodes),
             NodeMsg::Catalog(req, reply) => self.catalog_request(req, reply),
             NodeMsg::KillSessions(scope, reply) => self.kill_sessions(scope, reply),
@@ -3233,6 +3282,7 @@ mod tests {
             max_stale_ms: None,
             nodes: Vec::new(),
             backward: false,
+            at: None,
         };
         assert_eq!(remote_class(&scan(LONG_SCAN_DOCS)), ServiceClass::Foreground);
         assert_eq!(remote_class(&scan(LONG_SCAN_DOCS + 1)), ServiceClass::Background);
@@ -3583,6 +3633,7 @@ mod tests {
                 max_stale_ms,
                 nodes,
                 backward: false,
+                at: None,
             };
             DataReq::Remote(DATA_RANGE, r)
         };

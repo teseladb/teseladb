@@ -11,6 +11,10 @@
 //!   array, the filter keeps the rows that pass and the aggregates read the filtered array, as a plan does.
 //! - The conversion of a batch from the first layout to the second, which the table source pays once per block
 //!   when the two layouts stay (FR-015).
+//! - The hash of a key column (025 T049): the node's keyed hasher word by word over 010's layout; the original's
+//!   column hashing (`create_hashes`), which the hash join and the exchange use; and the aggregation's path, the
+//!   keys converted to the row format and each row hashed as bytes (`aggregate::groups::KeyRows`), for integers and
+//!   for strings.
 //!
 //! Each metric is the time per row of one batch (ns/row, the p50 and p99 of the batches); none has a target: the
 //! comparison between the two layouts is what R5 reads.
@@ -18,11 +22,18 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use teseladb_columns::array::{Array, BooleanArray, Float64Array, Int64Array};
+use std::rc::Rc;
+
+use teseladb_columns::array::{
+    Array, ArrayRef, BooleanArray, Float64Array, Int64Array, StringArray,
+};
 use teseladb_columns::buffer::{BooleanBuffer, Buffer, NullBuffer, ScalarBuffer};
 use teseladb_columns::compute::kernels::cmp::gt;
 use teseladb_columns::compute::{filter, max, min, sum};
+use teseladb_columns::row::{RowConverter, SortField};
+use teseladb_hash::Keyed;
 use teseladb_mql::simd::{self, Cmp, Column, LANES};
+use teseladb_sqlplan::common::hash_utils::{RandomState, create_hashes};
 use teseladb_types::Histogram;
 
 use super::{keep_going, warm_up};
@@ -181,6 +192,51 @@ pub(crate) fn double_on_array(values: &Float64Array, k: f64) -> Result<Answer<f6
     })
 }
 
+/// The seed of the hashes measured.
+const HASH_SEED: u64 = 42;
+
+/// The hash of each value of 010's layout with the node's keyed hasher, word by word; an absent value hashes as
+/// zero, the hash of an absent key.
+pub(crate) fn hash_lanes(lanes: &Lanes<i64>, keyed: &Keyed, rows: usize, out: &mut Vec<u64>) {
+    out.clear();
+    for (column, present) in lanes.columns.iter().zip(&lanes.present) {
+        for (i, value) in column.iter().enumerate() {
+            out.push(if present >> i & 1 == 1 { keyed.word(*value as u64) } else { 0 });
+        }
+    }
+    out.truncate(rows);
+}
+
+/// The hashes of the original's column hashing (`create_hashes`): what the hash join and the exchange compute.
+pub(crate) fn hash_columns(
+    array: &ArrayRef,
+    state: &RandomState,
+    out: &mut Vec<u64>,
+) -> Result<(), String> {
+    out.clear();
+    out.resize(array.len(), 0);
+    create_hashes([array], state, out).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// The hashes of the aggregation's path: the keys converted to the row format and each row hashed as bytes.
+pub(crate) fn hash_rows(
+    array: &ArrayRef,
+    converter: &RowConverter,
+    keyed: &Keyed,
+    out: &mut Vec<u64>,
+) -> Result<(), String> {
+    let rows = converter.convert_columns(std::slice::from_ref(array)).map_err(|e| e.to_string())?;
+    out.clear();
+    out.extend(rows.iter().map(|row| keyed.bytes(row.data())));
+    Ok(())
+}
+
+/// The integers of a batch as strings of a dozen bytes, absent where they are: keys of variable length.
+pub(crate) fn string_keys(values: &Int64Array) -> StringArray {
+    StringArray::from_iter(values.iter().map(|v| v.map(|v| format!("key-{v:08}"))))
+}
+
 /// Times `op` once per batch over `batches` until the duration is reached; each sample is ns per row.
 fn per_row(
     args: &Args,
@@ -200,6 +256,64 @@ fn per_row(
         done += 1;
     }
     Ok(h)
+}
+
+/// The hashes of the key columns of batches of `rows` rows: integers on both layouts and strings, by the three
+/// paths (`hash_lanes`, `hash_columns`, `hash_rows`).
+fn hash_metrics(
+    args: &Args,
+    report: &mut Report,
+    rows: usize,
+    ints: &[Lanes<i64>],
+    int_arrays: &[Int64Array],
+) -> Result<(), String> {
+    use teseladb_columns::datatypes::DataType;
+
+    let batches = ints.len();
+    let name = |what: &str| format!("sql_kernels.hash.{what}.b{rows}");
+    let keyed = Keyed::new(HASH_SEED);
+    let state = RandomState::with_seed(HASH_SEED);
+    let int_refs: Vec<ArrayRef> =
+        int_arrays.iter().map(|a| Rc::new(a.clone()) as ArrayRef).collect();
+    let str_refs: Vec<ArrayRef> =
+        int_arrays.iter().map(|a| Rc::new(string_keys(a)) as ArrayRef).collect();
+    let int_rows =
+        RowConverter::new(vec![SortField::new(DataType::Int64)]).map_err(|e| e.to_string())?;
+    let str_rows =
+        RowConverter::new(vec![SortField::new(DataType::Utf8)]).map_err(|e| e.to_string())?;
+    let mut out = Vec::with_capacity(rows);
+
+    let h = per_row(args, batches, rows, |b| {
+        hash_lanes(&ints[b], &keyed, rows, &mut out);
+        black_box(&out);
+        Ok(())
+    })?;
+    report.latency(&name("lanes.int"), &h, None, None);
+    let h = per_row(args, batches, rows, |b| {
+        hash_columns(&int_refs[b], &state, &mut out)?;
+        black_box(&out);
+        Ok(())
+    })?;
+    report.latency(&name("columns.int"), &h, None, None);
+    let h = per_row(args, batches, rows, |b| {
+        hash_rows(&int_refs[b], &int_rows, &keyed, &mut out)?;
+        black_box(&out);
+        Ok(())
+    })?;
+    report.latency(&name("rows.int"), &h, None, None);
+    let h = per_row(args, batches, rows, |b| {
+        hash_columns(&str_refs[b], &state, &mut out)?;
+        black_box(&out);
+        Ok(())
+    })?;
+    report.latency(&name("columns.str"), &h, None, None);
+    let h = per_row(args, batches, rows, |b| {
+        hash_rows(&str_refs[b], &str_rows, &keyed, &mut out)?;
+        black_box(&out);
+        Ok(())
+    })?;
+    report.latency(&name("rows.str"), &h, None, None);
+    Ok(())
 }
 
 /// Runs the scenario.
@@ -245,10 +359,16 @@ pub fn run(args: &Args) -> Result<Report, String> {
             Ok(())
         })?;
         report.latency(&name("convert.double"), &h, None, None);
+        hash_metrics(args, &mut report, rows, &ints, &int_arrays)?;
     }
     report.notes.push(format!(
         "{ROWS} rows per pass, one value in {ABSENT_EVERY} absent, `x > k` keeps about half; ns per row per batch"
     ));
+    report.notes.push(
+        "hash: keys between 0 and 999 (and as strings of 12 bytes); lanes = keyed word hash over 010's layout, \
+         columns = create_hashes (hash join, exchange), rows = row format + keyed bytes (aggregation)"
+            .to_owned(),
+    );
     Ok(report)
 }
 
@@ -320,10 +440,57 @@ mod tests {
                 "columns.double",
                 "convert.int",
                 "convert.double",
+                "hash.lanes.int",
+                "hash.columns.int",
+                "hash.rows.int",
+                "hash.columns.str",
+                "hash.rows.str",
             ] {
                 let name = format!("sql_kernels.{what}.b{rows}.p50");
                 assert!(r.metrics.iter().any(|m| m.name == name), "{name}");
             }
         }
+    }
+
+    #[test]
+    fn the_three_hash_paths_give_one_hash_per_row_equal_for_equal_keys() {
+        use teseladb_columns::datatypes::DataType;
+
+        let rows = 1024;
+        let lanes = int_lanes(rows, 9);
+        let ints = int_array(&lanes, rows);
+        let keyed = Keyed::new(HASH_SEED);
+        let state = RandomState::with_seed(HASH_SEED);
+        let int_ref: ArrayRef = Rc::new(ints.clone());
+        let str_ref: ArrayRef = Rc::new(string_keys(&ints));
+        let int_rows = RowConverter::new(vec![SortField::new(DataType::Int64)]).unwrap();
+        let str_rows = RowConverter::new(vec![SortField::new(DataType::Utf8)]).unwrap();
+
+        let mut on_lanes = Vec::new();
+        hash_lanes(&lanes, &keyed, rows, &mut on_lanes);
+        let mut on_columns = Vec::new();
+        hash_columns(&int_ref, &state, &mut on_columns).unwrap();
+        let mut on_rows = Vec::new();
+        hash_rows(&int_ref, &int_rows, &keyed, &mut on_rows).unwrap();
+        let mut str_columns = Vec::new();
+        hash_columns(&str_ref, &state, &mut str_columns).unwrap();
+        let mut str_on_rows = Vec::new();
+        hash_rows(&str_ref, &str_rows, &keyed, &mut str_on_rows).unwrap();
+        for hashes in [&on_lanes, &on_columns, &on_rows, &str_columns, &str_on_rows] {
+            assert_eq!(hashes.len(), rows);
+        }
+        // Two rows with the same present key hash alike on every path, and two different keys apart.
+        let present: Vec<usize> = (0..rows).filter(|&i| ints.is_valid(i)).collect();
+        let (a, b) = present
+            .iter()
+            .flat_map(|&i| present.iter().map(move |&j| (i, j)))
+            .find(|&(i, j)| i < j && ints.value(i) == ints.value(j))
+            .expect("1,024 keys under 1,000 repeat");
+        let c = present.iter().copied().find(|&k| ints.value(k) != ints.value(a)).expect("another");
+        for hashes in [&on_lanes, &on_columns, &on_rows, &str_columns, &str_on_rows] {
+            assert_eq!(hashes[a], hashes[b]);
+            assert_ne!(hashes[a], hashes[c]);
+        }
+        assert_eq!(on_lanes[a], keyed.word(ints.value(a) as u64));
     }
 }

@@ -623,6 +623,8 @@ struct Group0Spec {
     boot_epoch: u32,
     /// This node's tags (`--tags`, 007 FR-013).
     tags: Vec<(String, String)>,
+    /// This node has `--archive-url` (025 FR-060).
+    archive: bool,
     /// `--non-voting` (025 FR-080).
     non_voting: bool,
 }
@@ -737,6 +739,7 @@ fn build_core<D: Disk>(
         Some((founder, me, g)) => NodeLogic::new(core, founder, Some(me))
             .with_boot_epoch(g.boot_epoch)
             .with_tags(g.tags.clone())
+            .with_archive(g.archive)
             .with_non_voting(g.non_voting)
             .with_zone(crate::local_zone::local_zone()),
         None => NodeLogic::new(core, None, None),
@@ -1241,9 +1244,21 @@ impl Node {
             let root = dir.join(crate::spill::SPILL_DIR);
             let mut disk = teseladb_io::files::BlockingDisk::open(root.clone())?;
             crate::spill::clear(&mut disk).map_err(|e| io::Error::other(e.message))?;
+            // The aggregations' runs and the SQL's files share the store: sealed with the node's
+            // ring when it encrypts at rest, and counted together against the volume (025 FR-035).
+            let temp = Arc::new(crate::spill::TempStore::new(
+                root.clone(),
+                dir.clone(),
+                cfg.storage.encryption.clone(),
+            ));
             let shards = crate::spill::ShardSpillDisk::new(root);
-            tables.spill.store = Some(Arc::new(crate::spill::DiskSpill::new(shards)));
+            tables.spill.store =
+                Some(Arc::new(crate::spill::DiskSpill::in_temp(shards, Arc::clone(&temp))));
+            tables.spill.sql_temp = Some(temp as Arc<dyn std::any::Any + Send + Sync>);
         }
+        // The SQL's statements of a core hold at most a quarter of its memory (025 FR-034).
+        tables.spill.sql_share_bytes =
+            memory.map(|m| usize::try_from(m.sql_ceiling()).unwrap_or(usize::MAX));
         // The search segments in memory stay within the cores' parts for them (D-105): past
         // them, indexes go to their files until a query needs them again.
         tables.search.set_memory_limit(
@@ -1347,6 +1362,7 @@ impl Node {
                 addrs: addrs.clone(),
                 boot_epoch: meta.boot_epoch,
                 tags: cfg.tags.clone(),
+                archive: cfg.client.as_ref().is_some_and(|c| c.archive.is_some()),
                 non_voting: cfg.non_voting,
             });
             let spec = CoreSpec {
@@ -1483,6 +1499,22 @@ impl Node {
             crate::fold_pool::fold_spans(
                 std::env::var(crate::fold_pool::FOLD_SPANS_ENV).ok().as_deref(),
             )
+        });
+        // The leaf fragments of SQL statements that reach the node run with a handle of their own (025 FR-044).
+        crate::sql_host::serve(NodeHandle {
+            node: node_id,
+            senders: senders.iter().map(CoreSender::senders).collect(),
+            clock: clock.clone(),
+            sessions: sessions.clone(),
+            routes: routes.clone(),
+            auth: auth.clone(),
+            shutdown: shutdown.clone(),
+            views: views.clone(),
+            origin,
+            data_dir: cfg.data_dir.clone(),
+            folds: folds.clone(),
+            fold_pieces,
+            fold_spans,
         });
         let client = match &cfg.client {
             None => None,

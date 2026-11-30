@@ -16,6 +16,7 @@
 //!   give all their groups once, and each step gives the stretch of them its budget pays for.
 
 mod groups;
+mod weigh;
 
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -30,6 +31,7 @@ use teseladb_sqlplan::common::{Result, SqlError};
 use teseladb_sqlplan::expr::{EmitTo, GroupsAccumulator};
 
 use self::groups::{GroupTable, KeyRows};
+use self::weigh::{StateWeight, TakenBytes, is_variable, state_weight};
 use crate::budget::Budget;
 use crate::cut::{rows_bytes, rows_within};
 use crate::error;
@@ -59,6 +61,8 @@ struct Partition {
     groups: GroupTable,
     accumulators: Vec<Box<dyn GroupsAccumulator>>,
     spilled: Option<SpillFile>,
+    /// The bytes of variable length its states took in since it was last emptied (`weigh`).
+    taken: TakenBytes,
 }
 
 impl std::fmt::Debug for Partition {
@@ -121,6 +125,39 @@ pub struct HashAggregate {
     level: u32,
     /// The values or states of every group of the partition being given, which its stretches slice.
     emitted: Vec<ArrayRef>,
+    /// The bytes the states of one group are weighed at, from the types of the states.
+    state_bytes: usize,
+    /// How the states of each aggregate are weighed, and how many string or binary state fields keep one value per
+    /// group: the states of variable length are weighed by the values they take in (`weigh`).
+    weighs: Vec<StateWeight>,
+    scalar_fields: usize,
+    /// The rows of states merged back at the current level, weighed every `batch_rows` of them.
+    merged: usize,
+}
+
+/// The bytes a state of variable length is weighed at: a string or binary value of a few words.
+const VARIABLE_STATE_BYTES: usize = 32;
+/// The bytes a nested state (a list, a struct) is weighed at.
+const NESTED_STATE_BYTES: usize = 64;
+
+/// The bytes one group's value of `data_type` is weighed at when the aggregation decides what to spill. The weight is
+/// made of the types, so it does not depend on what the accumulators' vectors reserved for the slices the budget
+/// cut, and the same input spills at the same rows under any budget.
+fn state_width(data_type: &DataType) -> usize {
+    if let Some(width) = data_type.primitive_width() {
+        return width;
+    }
+    match data_type {
+        DataType::Null => 0,
+        DataType::Boolean => 1,
+        DataType::Utf8
+        | DataType::LargeUtf8
+        | DataType::Utf8View
+        | DataType::Binary
+        | DataType::LargeBinary
+        | DataType::BinaryView => VARIABLE_STATE_BYTES,
+        _ => NESTED_STATE_BYTES,
+    }
 }
 
 /// The most times a written partition is split again before the aggregation gives up: 16⁸ times the limit.
@@ -154,9 +191,19 @@ impl HashAggregate {
         };
         let mut state_fields: Vec<FieldRef> = key_fields.iter().cloned().map(Rc::new).collect();
         let mut state_columns = Vec::with_capacity(aggregates.len());
+        let mut state_bytes = 0;
+        let mut weighs = Vec::with_capacity(aggregates.len());
+        let mut scalar_fields = 0;
         for aggregate in &aggregates {
             let fields = aggregate.state_fields()?;
             state_columns.push((state_fields.len(), fields.len()));
+            state_bytes += fields.iter().map(|field| state_width(field.data_type())).sum::<usize>();
+            let weigh = state_weight(&fields);
+            if weigh == StateWeight::Scalar {
+                scalar_fields +=
+                    fields.iter().filter(|field| is_variable(field.data_type())).count();
+            }
+            weighs.push(weigh);
             state_fields.extend(fields);
         }
         let state_schema = Rc::new(Schema::new(state_fields));
@@ -196,6 +243,10 @@ impl HashAggregate {
             queue: VecDeque::new(),
             level: 0,
             emitted: Vec::new(),
+            state_bytes,
+            weighs,
+            scalar_fields,
+            merged: 0,
         })
     }
 
@@ -241,6 +292,7 @@ impl HashAggregate {
                 .map(|aggregate| groups_accumulator(aggregate))
                 .collect::<Result<Vec<_>>>()?,
             spilled: None,
+            taken: TakenBytes::default(),
         })
     }
 
@@ -265,6 +317,25 @@ impl HashAggregate {
                 .map(|part| {
                     part.groups.size()
                         + part.accumulators.iter().map(|acc| acc.size()).sum::<usize>()
+                })
+                .sum::<usize>()
+    }
+
+    /// The memory the aggregation is weighed at when it decides what to spill or give early: the key rows and the
+    /// tables of the groups, which grow one group at a time whatever the slices, and the states of each group by the
+    /// width of their types (`state_width`). What the accumulators really hold is charged to the statement apart
+    /// (`held`). The states of variable length add the bytes of the values they took in (`weigh`), so a string or a
+    /// list state does not hold more than the operator's limit before the aggregation spills.
+    fn weight(&self) -> usize {
+        self.keys.as_ref().map_or(0, KeyRows::size)
+            + self
+                .partitions
+                .iter()
+                .map(|part| {
+                    let groups = part.groups.len();
+                    part.groups.size()
+                        + groups * self.state_bytes
+                        + part.taken.weight(groups, self.scalar_fields)
                 })
                 .sum::<usize>()
     }
@@ -327,8 +398,8 @@ impl HashAggregate {
             let total = partition.groups.len();
             let indices = (rows_of.len() != rows)
                 .then(|| UInt32Array::from_iter_values(rows_of.iter().map(|&r| r as u32)));
-            for ((accumulator, values), mask) in
-                partition.accumulators.iter_mut().zip(&arguments).zip(&masks)
+            for (((accumulator, values), mask), weigh) in
+                partition.accumulators.iter_mut().zip(&arguments).zip(&masks).zip(&self.weighs)
             {
                 let (values, mask) = match &indices {
                     Some(indices) => (
@@ -340,6 +411,7 @@ impl HashAggregate {
                     ),
                     None => (values.clone(), mask.clone()),
                 };
+                partition.taken.take_in(*weigh, &values);
                 if merging {
                     accumulator.merge_batch(&values, &groups, total)?;
                 } else {
@@ -373,6 +445,7 @@ impl HashAggregate {
             .ok_or_else(|| SqlError::Internal("aggregation not started".into()))?;
         let partition = &mut self.partitions[part];
         let rows = partition.groups.len();
+        partition.taken = TakenBytes::default();
         let mut columns = keys.take_columns(&mut partition.groups)?;
         if self.group_by.is_empty() {
             // The null key of the one group is not a column of the output.
@@ -431,6 +504,7 @@ impl HashAggregate {
         columns.extend(self.emitted.iter().map(|column| column.slice(from, count)));
         if from + count == total {
             partition.groups = keys.table();
+            partition.taken = TakenBytes::default();
             self.emitted.clear();
         }
         let schema = if values { self.schema.clone() } else { self.state_schema.clone() };
@@ -443,13 +517,13 @@ impl HashAggregate {
 
     /// Gives the partitions in pressure to the temporary store or downstream; true when it wrote something.
     fn relieve(&mut self, env: &StatementEnv) -> Result<Option<Vec<Batch>>> {
-        let held = self.held();
+        let weight = self.weight();
         let pressure = match env.memory.check() {
             Err(error @ MemoryError::StatementLimit { .. }) => {
                 return Err(error::from_memory(&error));
             }
             Err(_) => true,
-            Ok(()) => held > env.operator_memory_limit,
+            Ok(()) => weight > env.operator_memory_limit,
         };
         if !pressure {
             return Ok(None);
@@ -464,9 +538,9 @@ impl HashAggregate {
             return Ok(Some(early));
         }
         if self.group_by.is_empty() {
-            return Err(error::exceeded_memory_limit(
-                "an aggregation without keys holds one group and cannot spill",
-            ));
+            // One group cannot spill: neither the operator's limit nor the shard's share ends it. Only the
+            // statement's limit, checked above, does (decision on lane C6's question, 30-11-2026).
+            return Ok(None);
         }
         let largest =
             (0..self.fanout).max_by_key(|&part| self.partitions[part].groups.len()).unwrap_or(0);
@@ -633,20 +707,22 @@ impl HashAggregate {
                         return Ok(Step::Yield);
                     }
                     if let Some((states, from)) = read.take() {
-                        // The states of a chunk merge in slices the budget pays for.
-                        let rows = rows_within(&states, from, budget);
+                        // The states of a chunk merge in slices the budget pays for, cut at every `batch_rows` rows
+                        // merged: the merge is weighed there, at the same rows whatever the budget and however the
+                        // reader decoded the chunks.
+                        let to_mark = env.batch_rows.max(1) - self.merged % env.batch_rows.max(1);
+                        let rows = rows_within(&states, from, budget).min(to_mark);
                         if rows == 0 {
                             *read = Some((states, from));
                             return Ok(Step::Yield);
                         }
                         budget.charge(rows, rows_bytes(&states, from, from + rows));
-                        let whole = from + rows == states.num_rows();
-                        if !whole {
+                        if from + rows < states.num_rows() {
                             *read = Some((states.clone(), from + rows));
                         }
                         self.consume_states(&states.slice(from, rows))?;
-                        // Weighed once a whole decoded piece is merged, as the input once a whole batch is in.
-                        if whole {
+                        self.merged += rows;
+                        if rows == to_mark {
                             self.relieve_merge(env)?;
                         }
                         continue;
@@ -661,7 +737,13 @@ impl HashAggregate {
                         ReadStep::Io(request) => return Ok(Step::NeedIo(request)),
                         ReadStep::Batch(None) => {}
                         ReadStep::Batch(Some(states)) => *read = Some((states, 0)),
-                        ReadStep::Done => self.close_level(env)?,
+                        ReadStep::Done => {
+                            // The rows after the last mark are weighed at the end of the file.
+                            if !self.merged.is_multiple_of(env.batch_rows.max(1)) {
+                                self.relieve_merge(env)?;
+                            }
+                            self.close_level(env)?;
+                        }
                     }
                 }
                 Phase::Done => return Ok(Step::Done),
@@ -694,6 +776,7 @@ impl HashAggregate {
         self.keys = Some(KeyRows::try_new(&self.key_types, level_seed(env.seed(), level))?);
         self.partitions = (0..self.fanout).map(|_| self.new_partition()).collect::<Result<_>>()?;
         self.order.clear();
+        self.merged = 0;
         self.phase = Phase::Merging { reader: SpillReader::new(file, chunks), read: None };
         Ok(())
     }
@@ -711,7 +794,7 @@ impl HashAggregate {
         if let Err(error @ MemoryError::StatementLimit { .. }) = env.memory.check() {
             return Err(error::from_memory(&error));
         }
-        let held = self.held();
+        let held = self.weight();
         if held <= env.operator_memory_limit {
             return Ok(());
         }

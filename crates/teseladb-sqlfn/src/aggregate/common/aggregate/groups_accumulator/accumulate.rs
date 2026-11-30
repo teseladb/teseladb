@@ -669,11 +669,11 @@ pub fn accumulate_indices<F>(
 mod test {
     use super::*;
 
-    use std::collections::HashSet;
     use teseladb_columns::{
         array::{Int32Array, UInt32Array},
         buffer::BooleanBuffer,
     };
+    use teseladb_sqlplan::common::HashSet;
     use teseladb_sqltest::rand::StdRng;
 
     #[test]

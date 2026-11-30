@@ -11,22 +11,28 @@ fn valid() -> Vec<u8> {
     let column = |name: &str| ExprSpec::Column(name.to_owned());
     let call = |name: &str, args| ExprSpec::Call { name: name.to_owned(), args };
     FragmentSpec {
+        statement: teseladb_sqlexec::fragment::StatementSpec::default(),
         scan: ScanSpec {
             collection: "shop.orders".to_owned(),
             schema_version: 3,
             start: vec![1],
             end: vec![2],
             columns: vec!["user".to_owned(), "total".to_owned()],
+            types: Vec::new(),
             limit: Some(5),
         },
         filter: Some(call(">", vec![column("total"), ExprSpec::Literal(Literal::Int64(1))])),
         project: vec![("u".to_owned(), column("user"))],
         partial: Some(PartialSpec::Aggregate {
-            group_by: vec![column("user")],
+            group_by: vec![("user".to_owned(), column("user"))],
             aggregates: vec![AggregateSpec {
                 function: "sum".to_owned(),
                 args: vec![column("total")],
                 name: "t".to_owned(),
+                distinct: false,
+                ignore_nulls: false,
+                order: Vec::new(),
+                filter: None,
             }],
         }),
         archive: false,

@@ -23,6 +23,28 @@ impl BlockMemory for Counting {
     }
 }
 
+/// The block caches give part of their budget to the SQL's statements while they hold it, and
+/// take it back after (025 FR-034); reads still answer meanwhile.
+#[test]
+fn the_caches_give_up_what_another_part_holds_and_take_it_back() {
+    let cfg = small();
+    let mut disk = MemDisk::new();
+    let mut lsm = open(&cfg, &mut disk);
+    let whole = lsm.core_cache_budget();
+    assert_eq!(whole, teseladb_lsm::cache_split(cfg.cache_bytes).0);
+    lsm.cede_cache(cfg.cache_bytes / 2);
+    let ceded = lsm.core_cache_budget();
+    assert_eq!(ceded, teseladb_lsm::cache_split(cfg.cache_bytes - cfg.cache_bytes / 2).0);
+    assert!(ceded <= whole);
+    lsm.put(GroupId(1), 1, b"a", ts(1, 0), &[7; 1000]).unwrap();
+    lsm.flush();
+    lsm.run_io(&mut disk, Nanos::ZERO);
+    let v = lsm.view();
+    assert_eq!(get(&mut lsm, &mut disk, &v, b"a", ts(9, 0)).unwrap().3, vec![7; 1000]);
+    lsm.cede_cache(0);
+    assert_eq!(lsm.core_cache_budget(), whole, "all of it back");
+}
+
 #[test]
 fn blocks_read_into_the_cache_go_through_the_memory_it_was_given() {
     let cfg = small();

@@ -322,6 +322,11 @@ pub struct RangeSm {
     born: Option<(GroupId, u64)>,
     /// Born from a split (its parent wrote its local keys).
     from_split: bool,
+    /// Its end is the one its own state gives (007 FR-007): read from its local key, or moved
+    /// by a split, a merge or a genesis it applied, or restored from a snapshot. False while it
+    /// has the end its embedder gave it at the opening, which Group 0 may have moved already by
+    /// a cut that the range re-applies from its log after a restart.
+    end_applied: bool,
     /// Bytes of the range's live versions: keys, types and values (D-068).
     live: u64,
     /// Index of the last `Split` or `SplitGenesis` applied (of the snapshot restored, which may
@@ -625,6 +630,7 @@ impl RangeSm {
         s: LocalState,
     ) -> RangeSm {
         let applied = lsm.borrow().flushed_index(range);
+        let end_applied = s.end.is_some();
         RangeSm {
             range,
             start,
@@ -642,6 +648,7 @@ impl RangeSm {
             checksum: None,
             born: s.born,
             from_split: s.from_split,
+            end_applied,
             live: s.live,
             // No split below what the LSM flushed is known: no snapshot below it leaves.
             last_split: applied,
@@ -703,6 +710,16 @@ impl RangeSm {
     /// left in the LSM is not in its own log.
     pub fn from_split(&self) -> bool {
         self.from_split
+    }
+
+    /// Whether the range's end is the one its own state gives (007 FR-007): it was opened with
+    /// the end of its local key, or it has since applied a split, a merge or a genesis, or
+    /// restored a snapshot. A range opened without its end's key has the end it was given,
+    /// Group 0's: after a restart that end may already be at a cut the range applies again
+    /// from its log, and the range born from that cut has nothing of its own in the LSM until
+    /// then.
+    pub fn end_applied(&self) -> bool {
+        self.end_applied
     }
 
     /// The replica was opened for a node Group 0 gave the range to: with nothing of the range
@@ -1158,6 +1175,7 @@ impl RangeSm {
             .collect();
         self.write(ctx.index, ctx.ts, &writes)?;
         self.end = at.to_vec();
+        self.end_applied = true;
         self.live = left_live;
         self.last_split = ctx.index;
         self.cut = Some(new_range);
@@ -1247,6 +1265,7 @@ impl RangeSm {
             writes.iter().map(|(k, v)| EntryWrite { key: k, kind: Kind::Put, value: v }).collect();
         self.write(ctx.index, ctx.ts, &entries)?;
         self.end.clone_from(&a.end);
+        self.end_applied = true;
         (self.gc_threshold, self.last_mark, self.live) = (gc, mark, live);
         self.merged = Some((right, merge));
         self.fences = fences;
@@ -1560,6 +1579,7 @@ impl StateMachine for RangeSm {
                     ],
                 )?;
                 self.end = end;
+                self.end_applied = true;
                 self.born = None;
                 self.last_split = ctx.index;
                 RangeOutput::Applied { ts: ctx.ts }
@@ -1679,6 +1699,7 @@ impl StateMachine for RangeSm {
         self.gc_threshold = gc;
         self.last_mark = mark;
         self.end = end;
+        self.end_applied = true;
         self.live = live;
         (self.frozen, self.merged, self.abandoned) =
             (merges.frozen, merges.merged, merges.abandoned);

@@ -6,6 +6,7 @@
 //! [`REQUEST_DEADLINE`], and a write that may have been proposed only if it is retryable.
 
 mod across;
+pub mod archive;
 mod barrier;
 mod intent_wait;
 mod lookups;
@@ -14,6 +15,8 @@ mod outside;
 mod pace;
 mod piece_queue;
 mod pushed_scan;
+mod released;
+mod replica_at;
 mod scatter;
 mod span;
 mod spans;
@@ -181,6 +184,14 @@ pub struct ServerBackend {
     selection: Option<(Instant, String)>,
     /// The mark the running command's reads are served at (008 FR-012, FR-013).
     read_mark: Option<teseladb_txn::causal::ReadMark>,
+    /// Whether a scan at `read_mark` without a window of uncertainty may be served by the views of
+    /// its ranges ([`ServerBackend::set_view_reads_at_mark`]): only the fragments of SQL
+    /// statements set it (025 FR-023).
+    view_at_mark: bool,
+    /// Whether a scan at `read_mark` reads the replica of this node ([`ServerBackend::set_replica_reads_at_mark`]),
+    /// and whether the leader may serve it when that replica cannot: only the fragments of a SQL statement with a read
+    /// preference other than `primary` set it (025 T074b).
+    replica_at_mark: Option<bool>,
     /// The highest commit mark this backend's transactions got: the clock takes a received mark
     /// with its own node number, which in the same millisecond and sequence sorts below another
     /// node's, so the cluster time this backend reads at is never below it (017 SC-002).
@@ -200,6 +211,9 @@ pub struct ServerBackend {
     ahead: pushed_scan::ReadAhead,
     /// Whether it yields before each part of a scan ([`ServerBackend::yielding_reads`]).
     yield_reads: bool,
+    /// Whether a read that meets an intent fails instead of pushing its transaction
+    /// ([`ServerBackend::waiting_intents`]).
+    wait_intents: bool,
 }
 
 impl ServerBackend {
@@ -213,6 +227,11 @@ impl ServerBackend {
     /// The node's routing table and what it publishes for the workers.
     pub fn routes(&self) -> &SharedRoutes {
         &self.h.routes
+    }
+
+    /// The node this backend runs on.
+    pub fn node_id(&self) -> NodeId {
+        self.h.node
     }
 
     /// A backend over `h`, with `seed` for its random numbers.
@@ -232,6 +251,8 @@ impl ServerBackend {
             read_pref: None,
             selection: None,
             read_mark: None,
+            view_at_mark: false,
+            replica_at_mark: None,
             committed: Hlc { physical: 0, logical: 0 },
             cancel: None,
             across: outside::AcrossMarks::default(),
@@ -239,6 +260,7 @@ impl ServerBackend {
             statements: None,
             ahead: pushed_scan::ReadAhead::default(),
             yield_reads: false,
+            wait_intents: false,
         }
     }
 
@@ -422,6 +444,7 @@ impl ServerBackend {
                     | RemoteReply::Changes { .. }
                     | RemoteReply::Fenced { .. }
                     | RemoteReply::Live { .. }
+                    | RemoteReply::ArchiveState { .. }
                     | RemoteReply::DocCount { .. }
                     | RemoteReply::DocTally { .. }
                     | RemoteReply::Pushed(_)
@@ -822,6 +845,11 @@ impl ServerBackend {
                     paused = true;
                     true
                 }
+                // The archive job's read of a window never pushes an intent (025 FR-065): it
+                // stops, waits for the transaction and reads again at a later mark.
+                RangeError::ReadIntent { .. } if self.wait_intents => {
+                    return Err(archive::intent_pending());
+                }
                 // A read pushes the owner above its mark and reads again knowing it (008 FR-003).
                 RangeError::ReadIntent { owner, at } => {
                     let (owner, at) = (owner.clone(), *at);
@@ -1098,6 +1126,54 @@ impl Drop for ServerBackend {
     }
 }
 
+/// The parts of scans at a fixed mark the views of their ranges served (025 FR-023).
+static VIEW_READS_AT_MARK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The parts of scans at a SQL statement's mark the views of their ranges served on the
+/// reading thread since the node started, instead of the ranges' cores.
+pub fn view_reads_at_mark() -> u64 {
+    VIEW_READS_AT_MARK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+impl ServerBackend {
+    /// Lets this backend's scans at its read mark (one without a window of uncertainty) be
+    /// served by the views of their ranges when those applied the mark (025 FR-023): what a
+    /// fragment of a SQL statement sets; every other command reads at its mark through the cores.
+    pub fn set_view_reads_at_mark(&mut self, on: bool) {
+        self.view_at_mark = on;
+    }
+
+    /// The documents of `[start, end)` at `mark`, at most `limit`, range by range: from the
+    /// range's view on this thread when it applied the mark, else, for the rest, through the
+    /// cores as [`ServerBackend::scan_at`] reads them.
+    fn scan_at_from_views(
+        &mut self,
+        (start, end, limit): (&[u8], &[u8], usize),
+        mark: teseladb_txn::causal::ReadMark,
+        concern: ReadConcern,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CommandError> {
+        let mut rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut from = start.to_vec();
+        while from.as_slice() < end && rows.len() < limit {
+            self.yield_between_reads();
+            let began = Instant::now();
+            let want = limit - rows.len();
+            let Some((boundary, more)) =
+                self.scan_outside_at((&from, end), (want, false), concern, Some(mark.at))
+            else {
+                let rest = self.scan_at((&from, end, want), mark, false)?;
+                rows.extend(rest);
+                return Ok(rows);
+            };
+            stage_since(Stage::ScanOutside, began);
+            VIEW_READS_AT_MARK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            from = next_from(boundary, &more, want);
+            rows.extend(more);
+        }
+        Ok(rows)
+    }
+}
+
 /// The reads of documents as the node stores them: the trait's methods hand the commands their
 /// BSON (003 FR-021), cut from the table of offsets each stored document carries.
 impl ServerBackend {
@@ -1110,6 +1186,14 @@ impl ServerBackend {
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CommandError> {
         // At the command's mark: on the leaders, which serve it once their clock gets there.
         if let Some(mark) = self.read_mark {
+            // A SQL fragment placed on a replica reads it at the statement's mark (025 T074b).
+            if let Some(leader_ok) = self.replica_at_mark {
+                return self.scan_replica_at((start, end, limit), mark.at, leader_ok);
+            }
+            let primary = self.read_pref.as_ref().is_none_or(|p| p.mode == Mode::Primary);
+            if self.view_at_mark && primary && mark.uncertain_to.is_none() {
+                return self.scan_at_from_views((start, end, limit), mark, concern);
+            }
             return self.scan_at((start, end, limit), mark, false);
         }
         // A scan of one key on its leader, on this thread when its range's view serves it (005
@@ -1524,6 +1608,7 @@ impl Backend for ServerBackend {
             | RemoteReply::Changes { .. }
             | RemoteReply::Fenced { .. }
             | RemoteReply::Live { .. }
+            | RemoteReply::ArchiveState { .. }
             | RemoteReply::DocCount { .. }
             | RemoteReply::DocTally { .. }
             | RemoteReply::Pushed(_)
@@ -1541,6 +1626,12 @@ impl Backend for ServerBackend {
         limit: usize,
         concern: ReadConcern,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CommandError> {
+        if let Some(r) = self.released_for(start)? {
+            let local = released::Local::Plain(concern);
+            return self
+                .released_scan(&r, (start, end, limit), false, local)
+                .map(stored::document_rows);
+        }
         self.scan_stored(start, end, limit, concern).map(stored::document_rows)
     }
 
@@ -1554,6 +1645,12 @@ impl Backend for ServerBackend {
         block: &dyn Fn(&dyn teseladb_keys::zone::Zones) -> bool,
         sent: Option<&[u8]>,
     ) -> Result<teseladb_wire::commands::Matching, CommandError> {
+        // A collection with released windows: the union of its local documents and its files,
+        // filtered here (025 T157).
+        if self.released_for(start)?.is_some() {
+            let range = (start, end);
+            return teseladb_wire::commands::matching_by_scan(self, range, examine, concern, keep);
+        }
         // On this thread when the range's view serves it, for a read at the latest mark on the
         // leaders (005 FR-028, FR-031): the filter runs on the stored bytes (010 FR-027).
         let outside = self.read_mark.is_none()
@@ -1595,6 +1692,9 @@ impl Backend for ServerBackend {
         program: &Arc<teseladb_exec::pipeline::Program>,
         concern: ReadConcern,
     ) -> Result<Option<teseladb_wire::commands::Scattered>, CommandError> {
+        if self.any_released([span.0])? {
+            return Ok(None);
+        }
         Ok(self.scatter_together(span, program, concern))
     }
 
@@ -1604,6 +1704,9 @@ impl Backend for ServerBackend {
         program: &Arc<teseladb_exec::pipeline::Program>,
         concern: ReadConcern,
     ) -> Result<Option<teseladb_wire::commands::Scattered>, CommandError> {
+        if self.any_released(spans.iter().map(|(s, _)| s.as_slice()))? {
+            return Ok(None);
+        }
         Ok(self.scatter_spans(spans, program, concern))
     }
 
@@ -1645,6 +1748,10 @@ impl Backend for ServerBackend {
         filter: Option<&[u8]>,
         concern: ReadConcern,
     ) -> Result<Option<Vec<teseladb_wire::commands::Fetched>>, CommandError> {
+        // Key by key through `scan`, which takes the files (025 T157).
+        if self.any_released(keys.iter().map(Vec::as_slice))? {
+            return Ok(None);
+        }
         let began = Instant::now();
         let fetched = self.fetch_together(keys, filter, concern);
         stage_since(Stage::DocumentsFetch, began);
@@ -1656,6 +1763,14 @@ impl Backend for ServerBackend {
         keys: &[Vec<u8>],
         concern: ReadConcern,
     ) -> Result<Vec<Option<Vec<u8>>>, CommandError> {
+        if self.any_released(keys.iter().map(Vec::as_slice))? {
+            let mut out = Vec::with_capacity(keys.len());
+            for k in keys {
+                let end = teseladb_wire::commands::point_end(k);
+                out.push(self.scan(k, &end, 1, concern)?.pop().map(|(_, v)| v));
+            }
+            return Ok(out);
+        }
         self.points_stored(keys, concern).map(|found| point_documents(keys, found))
     }
 
@@ -1666,6 +1781,12 @@ impl Backend for ServerBackend {
         limit: usize,
         concern: ReadConcern,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CommandError> {
+        if let Some(r) = self.released_for(start)? {
+            let local = released::Local::Plain(concern);
+            return self
+                .released_scan(&r, (start, end, limit), true, local)
+                .map(stored::document_rows);
+        }
         self.scan_back_stored(start, end, limit, concern).map(stored::document_rows)
     }
 
@@ -1674,6 +1795,15 @@ impl Backend for ServerBackend {
         spans: &[teseladb_wire::commands::Span],
         concern: ReadConcern,
     ) -> Result<Vec<teseladb_wire::commands::Rows>, CommandError> {
+        if self.any_released(spans.iter().map(|s| s.start.as_slice()))? {
+            return spans
+                .iter()
+                .map(|s| match s.backward {
+                    true => self.scan_back(&s.start, &s.end, s.limit, concern),
+                    false => self.scan(&s.start, &s.end, s.limit, concern),
+                })
+                .collect();
+        }
         let began = Instant::now();
         let rows = self
             .scan_spans_stored(spans, concern)
@@ -1937,6 +2067,12 @@ impl Backend for ServerBackend {
         view: &TxnView,
         uncertain_to: Option<teseladb_hlc::Hlc>,
     ) -> Result<Option<(u8, Vec<u8>)>, CommandError> {
+        if let Some(r) = self.released_for(key)? {
+            let local = released::Local::Txn(at, view, uncertain_to);
+            let found = self.released_point(&r, key, local)?;
+            let doc = teseladb_wire::commands::mutation::DOCUMENT;
+            return Ok(found.map(|v| (doc, stored::document_value(key, v))));
+        }
         self.txn_get_stored(key, at, view, uncertain_to)
             .map(|found| found.map(|(t, v)| (t, document_value(t, key, v))))
     }
@@ -1950,6 +2086,11 @@ impl Backend for ServerBackend {
         view: &TxnView,
         uncertain_to: Option<teseladb_hlc::Hlc>,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CommandError> {
+        if let Some(r) = self.released_for(start)? {
+            let local = released::Local::Txn(at, view, uncertain_to);
+            let span = (start, end, limit);
+            return self.released_scan(&r, span, false, local).map(stored::document_rows);
+        }
         self.txn_scan_stored(start, end, limit, at, view, uncertain_to).map(stored::document_rows)
     }
 
@@ -1962,6 +2103,11 @@ impl Backend for ServerBackend {
         view: &TxnView,
         uncertain_to: Option<teseladb_hlc::Hlc>,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CommandError> {
+        if let Some(r) = self.released_for(start)? {
+            let local = released::Local::Txn(at, view, uncertain_to);
+            let span = (start, end, limit);
+            return self.released_scan(&r, span, true, local).map(stored::document_rows);
+        }
         self.txn_scan_back_stored(start, end, limit, at, view, uncertain_to)
             .map(stored::document_rows)
     }
@@ -1973,6 +2119,9 @@ impl Backend for ServerBackend {
         view: &TxnView,
         uncertain_to: Option<Hlc>,
     ) -> Result<Vec<Option<(u8, Vec<u8>)>>, CommandError> {
+        if self.any_released(keys.iter().map(Vec::as_slice))? {
+            return keys.iter().map(|k| self.txn_get(k, at, view, uncertain_to)).collect();
+        }
         self.txn_gets_stored(keys, at, view, uncertain_to).map(|found| {
             keys.iter()
                 .zip(found)
@@ -1988,6 +2137,14 @@ impl Backend for ServerBackend {
         view: &TxnView,
         uncertain_to: Option<Hlc>,
     ) -> Result<Vec<Option<Vec<u8>>>, CommandError> {
+        if self.any_released(keys.iter().map(Vec::as_slice))? {
+            let mut out = Vec::with_capacity(keys.len());
+            for k in keys {
+                let end = teseladb_wire::commands::point_end(k);
+                out.push(self.txn_scan(k, &end, 1, at, view, uncertain_to)?.pop().map(|(_, v)| v));
+            }
+            return Ok(out);
+        }
         self.txn_points_stored(keys, at, view, uncertain_to)
             .map(|found| point_documents(keys, found))
     }
@@ -2186,7 +2343,7 @@ impl Backend for ServerBackend {
         // are read as before; otherwise each range of the collection answers from its leader's
         // counts (007 FR-039), and one that is estimated sends the count back to the read.
         let primary = self.read_pref.as_ref().is_none_or(|p| p.mode == Mode::Primary);
-        if self.read_mark.is_some() || !primary {
+        if self.read_mark.is_some() || !primary || self.released_number(collection) {
             return Ok(None);
         }
         let docs = teseladb_keys::space::KeyBuilder::index_prefix(tenant, collection, 0);
@@ -2207,8 +2364,13 @@ impl Backend for ServerBackend {
         }
         let mut total = 0u64;
         let mut from = start;
+        let spanned = self.h.routes.spanned_counts();
         while from < end {
-            let req = |_: &RouteEntry, _| RemoteReq::DocCount { tenant, collection };
+            let req = |e: &RouteEntry, _| RemoteReq::DocCount {
+                tenant,
+                collection,
+                span: crate::routes::count_span(spanned, e),
+            };
             match self.data(&from, true, req)? {
                 (e, RemoteReply::DocCount { n: Some(n) }) => {
                     total = total.saturating_add(n);
@@ -2238,13 +2400,22 @@ impl Backend for ServerBackend {
         // leader's counts and their bytes (007 FR-039). A range that cannot say, or a node of the
         // version before that does not read the request, sends `collStats` to the documents.
         let primary = self.read_pref.as_ref().is_none_or(|p| p.mode == Mode::Primary);
-        if self.read_mark.is_some() || !primary || self.unresolved_over(start, end) {
+        if self.read_mark.is_some()
+            || !primary
+            || self.unresolved_over(start, end)
+            || self.released_number(collection)
+        {
             return Ok(None);
         }
         let mut total = (0u64, 0u64, 0u64);
         let mut from = start.to_vec();
+        let spanned = self.h.routes.spanned_counts();
         while from.as_slice() < end {
-            let req = |_: &RouteEntry, _| RemoteReq::DocTally { tenant, collection };
+            let req = |e: &RouteEntry, _| RemoteReq::DocTally {
+                tenant,
+                collection,
+                span: crate::routes::count_span(spanned, e),
+            };
             let Ok((e, RemoteReply::DocTally { t: Some((n, bytes, keys)) })) =
                 self.data(&from, true, req)
             else {
@@ -2382,6 +2553,13 @@ impl Backend for ServerBackend {
         self.catalog().ok()?.archive_of(collection).cloned()
     }
 
+    fn archive_released(&mut self, collection: u32) -> bool {
+        self.h.routes.any_released()
+            && self
+                .catalog()
+                .is_ok_and(|c| c.archive_of(collection).is_some_and(|s| s.has_released()))
+    }
+
     fn sql_schema(&mut self, collection: u32) -> Option<teseladb_meta::catalog::SqlSchemaEntry> {
         self.catalog().ok()?.sql_schema(collection).cloned()
     }
@@ -2390,25 +2568,47 @@ impl Backend for ServerBackend {
         &mut self,
         job: teseladb_wire::commands::sql::SqlJob,
     ) -> Result<teseladb_wire::commands::sql::SqlAnswer, CommandError> {
-        crate::sql::statement::run(job, self.max_until)
+        let placement = crate::sql_dist::placement(self, &job);
+        let node = {
+            let s = teseladb_wire::commands::lock(&self.h.sessions);
+            crate::sql::statement::NodeSql::of(&s.spill, s.params.operation_memory)
+        };
+        crate::sql::statement::run(job, self.max_until, placement, node)
     }
 
     fn sql_frames(&mut self) -> bool {
         self.h.routes.sql_frames()
     }
 
+    fn sql_status(&mut self) -> Option<teseladb_bson::Document> {
+        Some(crate::sql::metrics::status())
+    }
+
+    fn sql_place(
+        &mut self,
+        params: &teseladb_wire::commands::server_params::SqlParams,
+    ) -> Result<Option<teseladb_wire::commands::sql::SqlPlace>, CommandError> {
+        // A thread that is not the engine's (a command-line tool, a unit test) has no queue to wait in.
+        if !teseladb_io::engine::wait::in_engine_thread() {
+            return Ok(None);
+        }
+        let limit = crate::sql::admission::limit_of(params);
+        let permit = crate::sql::admission::acquire(limit, self.max_until)
+            .map_err(|e| teseladb_wire::commands::sql::command_error(&e))?;
+        Ok(Some(Box::new(permit)))
+    }
+
     fn propose_sql_schema(
         &mut self,
         collection: u32,
         expected_version: u64,
-        schema: teseladb_meta::sql_schema::SqlSchemaRecord,
+        schema: Option<teseladb_meta::sql_schema::SqlSchemaRecord>,
         request: u64,
     ) -> Result<(), CommandError> {
         // The same request on every node (a fixed origin and the proposal's digest): statements of several nodes
         // that compute the record at once propose one change, which Group 0 applies once.
         let req = RequestId { origin: NodeId(0), id: request };
-        let cmd =
-            CatalogCommand::SetSqlSchema { collection, expected_version, schema: Some(schema) };
+        let cmd = CatalogCommand::SetSqlSchema { collection, expected_version, schema };
         match self.group0_change(CatalogReq::WriteOnce { req, cmd }) {
             Ok(Ok(_)) => Ok(()),
             Ok(Err(Group0Error::NotEveryNodeRunsIt)) => Err(CommandError::new(
@@ -2829,7 +3029,7 @@ pub(crate) fn scan_req(
     let leader_ok = pref.mode != Mode::Secondary;
     let nodes = candidates(pref, &replicas).into_iter().map(|n| (n, leader_ok)).collect();
     let max_stale_ms = pref.max_staleness_ms;
-    RemoteReq::FollowerScan { start, end, limit, max_stale_ms, nodes, backward }
+    RemoteReq::FollowerScan { start, end, limit, max_stale_ms, nodes, backward, at: None }
 }
 
 /// Counts in `stage` the time since `began` (012 FR-015).

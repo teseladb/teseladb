@@ -330,7 +330,7 @@ mod tests {
         Int32Builder, StringBuilder, make_builder, tests::PreserveValuesMock,
     };
     use crate::array::{Int32Array, StringArray};
-    use std::collections::HashMap;
+    use crate::hash_table::HashMap;
 
     #[test]
     #[should_panic(expected = "Keys array must have no null values, found 1 null value(s)")]
@@ -453,7 +453,7 @@ mod tests {
 
     #[test]
     fn test_with_keys_field() {
-        let mut key_metadata = HashMap::new();
+        let mut key_metadata = <HashMap<_, _>>::default();
         key_metadata.insert("foo".to_string(), "bar".to_string());
         let key_field = Rc::new(
             Field::new("other_key", DataType::Int32, false).with_metadata(key_metadata.clone()),

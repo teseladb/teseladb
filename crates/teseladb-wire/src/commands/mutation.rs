@@ -964,6 +964,24 @@ pub(crate) fn collator_of(
     })
 }
 
+/// The keys of the index entries a delete of document `doc` at `key` deletes, for the indexes of
+/// `r` (025 FR-065, contracts/archive.md): the delete path's own computation, so multikey arrays,
+/// partial filters, sparse indexes, collations, hashed keys, capped and sharded collections give
+/// the keys a delete of the document would. The archive's cleanup of a released window deletes
+/// them before the compaction drops the documents.
+///
+/// # Errors
+///
+/// The rules or the document do not read, or an index cannot make the document's keys.
+pub fn delete_entry_keys(r: &Rules, key: &[u8], doc: &[u8]) -> Result<Vec<Vec<u8>>, CommandError> {
+    let checker = Checker::new(r, false)?;
+    let old = RawDoc::from_bytes(doc)?;
+    let none = |_: &[u8]| None;
+    let local = teseladb_keys::local_id::NO_LOCAL_ID;
+    let (_, deletes) = checker.entries_at(Some(key), (Some(old), local), None, &none)?;
+    Ok(deletes)
+}
+
 impl Checker {
     /// The checker of a write with rules `r`; `enforce` is false in an index build's backfill,
     /// which takes the duplicates of an index with `prepareUnique`.

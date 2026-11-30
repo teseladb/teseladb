@@ -8,11 +8,32 @@
 use super::*;
 use crate::fence::Span;
 
-/// A `Fence` proposed and not yet applied.
+/// A `Fence`, or one of the archive's range commands, proposed and not yet applied.
 pub(crate) struct FenceReq {
     pub(crate) g: GroupId,
     span: Span,
     ts: Hlc,
+    /// What the leader holds while it is proposed.
+    holds: Holds,
+}
+
+/// What the leader holds while a [`FenceReq`] is proposed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Holds {
+    /// The fence of its span ([`Leader::fencing`]).
+    Fence,
+    /// The write latch of a `Freeze`'s span ([`Leader::freezing`]).
+    Freeze,
+    /// Nothing: a `Release` or a `ClearedIndexes`.
+    Nothing,
+}
+
+impl FenceReq {
+    /// An archive command of range `g` proposed at `ts`; `freeze` holds the writes of `span`.
+    pub(crate) fn archive(g: GroupId, span: Span, ts: Hlc, freeze: bool) -> FenceReq {
+        let holds = if freeze { Holds::Freeze } else { Holds::Nothing };
+        FenceReq { g, span, ts, holds }
+    }
 }
 
 /// Whether an applied entry's output says a fence refused it.
@@ -27,9 +48,16 @@ impl FenceOutcome for crate::sm::RangeOutput {
     }
 }
 
-/// Whether `out` is a refusal by a fence.
-pub(crate) fn refused<O: FenceOutcome>(out: &O) -> bool {
-    matches!(out.range_output(), Some(crate::sm::RangeOutput::Fenced))
+/// The refusal of a write that `out` says: by a fence (018), or by a collection's release cut
+/// (025 FR-065), which every replica checks on the new documents.
+pub(crate) fn refusal<O: FenceOutcome>(out: &O) -> Option<RangeError> {
+    match out.range_output() {
+        Some(crate::sm::RangeOutput::Fenced) => Some(RangeError::Fenced),
+        Some(crate::sm::RangeOutput::Frozen) => {
+            Some(RangeError::Mutation(crate::archive::frozen_refusal()))
+        }
+        _ => None,
+    }
 }
 
 impl RangeHost {
@@ -64,7 +92,7 @@ impl RangeHost {
                     l.fencing.push(span.clone());
                 }
                 self.ops.insert(op, id);
-                self.reqs.insert(id, Req::Fence(FenceReq { g, span, ts }));
+                self.reqs.insert(id, Req::Fence(FenceReq { g, span, ts, holds: Holds::Fence }));
             }
             Err(ProposeAt::Op(e)) => self.reply(id, Err(op_error(e))),
             Err(ProposeAt::Build(never)) => match never {},
@@ -74,10 +102,15 @@ impl RangeHost {
 
     /// The core's answer to a `Fence`.
     pub(super) fn fence_done<O>(&mut self, id: ReqId, f: FenceReq, r: Result<Done<O>, OpError>) {
-        if let Some(l) = self.ranges.get_mut(&f.g).and_then(|r| r.leader.as_mut())
-            && let Some(at) = l.fencing.iter().position(|s| *s == f.span)
-        {
-            l.fencing.remove(at);
+        if let Some(l) = self.ranges.get_mut(&f.g).and_then(|r| r.leader.as_mut()) {
+            let held = match f.holds {
+                Holds::Fence => &mut l.fencing,
+                Holds::Freeze => &mut l.freezing,
+                Holds::Nothing => &mut Vec::new(),
+            };
+            if let Some(at) = held.iter().position(|s| *s == f.span) {
+                held.remove(at);
+            }
         }
         match r {
             Ok(_) => self.reply(id, Ok(Reply::Fenced { ts: f.ts })),

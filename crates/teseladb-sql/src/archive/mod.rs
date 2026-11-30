@@ -7,17 +7,23 @@
 //!
 //! - [`files_to_read`]: the files of a range's read, from its released windows and the collection's manifest.
 //! - [`prune`]: the files a statement's filter rules out by the manifest's least and greatest values.
-//!
-//! Reading the row groups of a file, with their statistics, their page index and their Bloom filters, belongs to
-//! the reader of the file format (`teseladb-parquet`, T134 to T139), still to come.
+//! - [`file`]: the files themselves: what the archive job writes ([`file::write_file`]) and checks again
+//!   ([`file::check_file`]).
+//! - [`job`]: what the archive job of a range's leader does next, from the replicated state alone.
+//! - [`ArchiveScan`]: the operator that reads a read's files, by byte ranges, pruning row groups by their
+//!   statistics and Bloom filters and pages by their index, and taking only the asked columns.
 
+pub mod file;
+pub mod job;
 mod prune;
+mod scan;
 
 use teseladb_keys::Hlc;
 use teseladb_meta::archive::{ArchiveRule, ArchiveState};
 use teseladb_range::archive::{Archive, Span};
 
 pub use prune::{Bounds, prune};
+pub use scan::{ArchiveScan, ArchiveScanStats};
 
 /// A file a range's read takes rows from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +40,8 @@ pub struct FileRead {
     pub file_mark: Hlc,
     /// The schema version the file was written with.
     pub schema_version: u64,
+    /// The object's length in bytes.
+    pub bytes: u64,
 }
 
 /// Why the files of a read cannot be listed.
@@ -41,12 +49,25 @@ pub struct FileRead {
 pub enum ArchiveError {
     /// A released window names an entry the manifest does not have: the catalogue and the range disagree.
     MissingEntry(u64),
+    /// A file could not be written or read.
+    File(String),
+    /// A file read again does not hold the documents written: the checksum of its documents differs.
+    Checksum {
+        /// The checksum the writer computed.
+        expected: u64,
+        /// The checksum of what the file holds.
+        found: u64,
+    },
 }
 
 impl std::fmt::Display for ArchiveError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::MissingEntry(id) => write!(f, "the manifest has no entry {id}"),
+            Self::File(what) => write!(f, "an archive file: {what}"),
+            Self::Checksum { expected, found } => {
+                write!(f, "an archive file holds documents of checksum {found}, not {expected}")
+            }
         }
     }
 }
@@ -79,8 +100,13 @@ pub fn files_to_read(
         return Ok(Vec::new());
     }
     let mut files = Vec::new();
+    // The faulty variant `archive_read_before_release` (025 FR-088, T159) also reads the files of windows released
+    // above the mark, whose local documents the read still sees: the simulator's `sql-archive` workload gets those
+    // rows twice.
+    let released_by =
+        |mark: Hlc| mark <= read || cfg!(teseladb_bug = "archive_read_before_release");
     for frozen in range.frozen() {
-        for released in frozen.released.iter().filter(|r| r.mark <= read) {
+        for released in frozen.released.iter().filter(|r| released_by(r.mark)) {
             let Some(keys) = intersect(&released.span, scan) else { continue };
             let entry = manifest
                 .entries
@@ -93,6 +119,7 @@ pub fn files_to_read(
                 window: (released.low, released.high),
                 file_mark: entry.mark,
                 schema_version: entry.schema_version,
+                bytes: entry.bytes,
             });
         }
     }
