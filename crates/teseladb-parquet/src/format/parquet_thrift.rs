@@ -1174,6 +1174,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_value_declared_over_sixteen_mebibytes_is_refused_before_it_is_reserved() {
+        // A length of 17 MiB as a varint, and only three bytes after it.
+        let mut bytes = Vec::new();
+        let mut length = 17u64 << 20;
+        while length >= 0x80 {
+            bytes.push((length as u8 & 0x7F) | 0x80);
+            length >>= 7;
+        }
+        bytes.push(length as u8);
+        bytes.extend_from_slice(b"abc");
+        let mut protocol = ThriftReadInputProtocol::new(bytes.as_slice());
+        let Err(ThriftProtocolError::IO(err)) = protocol.read_bytes_owned() else {
+            panic!("a value over the bound was read");
+        };
+        assert!(err.to_string().contains("more than the 16777216"), "{err}");
+
+        // A value under the bound that ends early is refused too.
+        let mut protocol = ThriftReadInputProtocol::new([5u8, b'a', b'b'].as_slice());
+        assert!(protocol.read_bytes_owned().is_err());
+    }
+
+    #[test]
     fn test_enum_roundtrip() {
         test_roundtrip(Type::BOOLEAN);
         test_roundtrip(Type::INT32);

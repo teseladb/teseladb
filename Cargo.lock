@@ -313,6 +313,7 @@ version = "0.1.0"
 dependencies = [
  "teseladb-columns",
  "teseladb-compress",
+ "teseladb-crypto",
  "teseladb-deflate",
  "teseladb-hash",
  "teseladb-lz4",

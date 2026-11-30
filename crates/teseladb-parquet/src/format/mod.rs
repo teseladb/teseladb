@@ -50,7 +50,7 @@ use std::ops::Range;
 // Keep these module declarations explicit: rustfmt does not discover modules declared by macros.
 // See https://github.com/rust-lang/rustfmt/issues/3253
 #[macro_use]
-mod util;
+pub(crate) mod util;
 
 pub use util::utf8;
 

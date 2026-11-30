@@ -845,7 +845,10 @@ own	crates/teseladb-columns/src/time/text.rs
 own	crates/teseladb-columns/src/time/zone.rs
 own	crates/teseladb-columns/src/util.rs
 own	crates/teseladb-parquet/src/bytes.rs
+own	crates/teseladb-parquet/src/crypt.rs
 own	crates/teseladb-parquet/src/lib.rs
+own	crates/teseladb-parquet/src/reader.rs
+own	crates/teseladb-parquet/src/writer.rs
 own	crates/teseladb-sqlexec/src/aggregate/groups.rs
 own	crates/teseladb-sqlexec/src/aggregate/mod.rs
 own	crates/teseladb-sqlexec/src/budget.rs

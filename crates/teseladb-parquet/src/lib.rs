@@ -6,4 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bytes;
+pub mod crypt;
 pub mod format;
+pub mod reader;
+pub mod writer;

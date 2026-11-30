@@ -402,6 +402,9 @@ pub(crate) fn decode_page(
     physical_type: Type,
     decompressor: Option<&mut Box<dyn Codec>>,
 ) -> Result<Page> {
+    // Every path to a page passes here: a page declared over the bound is refused before its bytes are
+    // decompressed or reserved.
+    check_page_bound(page_header.compressed_page_size, page_header.uncompressed_page_size)?;
     // Verify the 32-bit CRC checksum of the page
     if let Some(expected_crc) = page_header.crc {
         let crc = teseladb_hash::crc32(&buffer);
@@ -447,7 +450,6 @@ pub(crate) fn decode_page(
 
     let buffer = match decompressor {
         Some(decompressor) if can_decompress => {
-            check_page_bound(page_header.compressed_page_size, page_header.uncompressed_page_size)?;
             let uncompressed_page_size = usize::try_from(page_header.uncompressed_page_size)?;
             if offset > buffer.len() || offset > uncompressed_page_size {
                 return Err(general_err!("Invalid page header"));
@@ -943,6 +945,7 @@ impl<R: ChunkReader> PageReader for SerializedPageReader<R> {
                         },
                     };
 
+                    check_page_bound(front.compressed_page_size, 0)?;
                     let page_len = usize::try_from(front.compressed_page_size)?;
                     let buffer = self.reader.get_bytes(front.offset as u64, page_len)?;
 

@@ -19,6 +19,7 @@ arrow = []
 [dependencies]
 teseladb-columns = { path = "../teseladb-columns" }
 teseladb-compress.workspace = true
+teseladb-crypto.workspace = true
 teseladb-deflate.workspace = true
 teseladb-hash.workspace = true
 teseladb-lz4.workspace = true
