@@ -97,6 +97,12 @@ where
     T::Native::ZERO.to_byte_slice().len()
 }
 
+macro_rules! width_of_an_integer {
+    ($t:ty) => {
+        std::mem::size_of::<<$t as ArrowPrimitiveType>::Native>()
+    };
+}
+
 #[test]
 fn the_arrays_come_with_their_builders_their_casts_and_their_data() {
     let mut builder = Int32Builder::new();
@@ -107,6 +113,14 @@ fn the_arrays_come_with_their_builders_their_casts_and_their_data() {
     assert_eq!(numbers.as_primitive::<Int32Type>().iter().collect::<Vec<_>>(), [Some(7), None]);
     assert_eq!(numbers.to_data().len(), 2);
     assert_eq!(layout(&DataType::Int32).buffers.len(), 1);
+    let wide = teseladb_columns::array::downcast_integer! {
+        numbers.data_type() => (width_of_an_integer),
+        _ => 0,
+    };
+    assert_eq!(wide, 4, "the macros over arrays are reached by the path of the arrays");
+    let batch =
+        teseladb_columns::array::record_batch!(("n", Int32, [1, 2, 3])).expect("one column");
+    assert_eq!((batch.num_rows(), batch.num_columns()), (3, 1));
     assert_eq!(width::<Int32Type>(), 4);
     let compare = make_comparator(&numbers, &numbers, SortOptions::default()).expect("one type");
     assert!(compare(1, 0).is_lt(), "a null goes first by default");

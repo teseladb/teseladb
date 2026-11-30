@@ -12,49 +12,49 @@ use teseladb_types::Rng;
 const SEED: u64 = 0x9e37_79b9_7f4a_7c15;
 
 /// A generator of the values a test draws.
-pub(crate) struct StdRng(Rng);
+pub struct StdRng(Rng);
 
 /// A generator from the fixed seed.
-pub(crate) fn rng() -> StdRng {
+pub fn rng() -> StdRng {
     StdRng::seed_from_u64(SEED)
 }
 
 impl StdRng {
     /// A generator that gives the same values for the same seed.
-    pub(crate) fn seed_from_u64(seed: u64) -> Self {
+    pub fn seed_from_u64(seed: u64) -> Self {
         Self(Rng::new(seed))
     }
 
     /// Any value of a type.
-    pub(crate) fn random<T: Random>(&mut self) -> T {
+    pub fn random<T: Random>(&mut self) -> T {
         T::random(&mut self.0)
     }
 
     /// `true` with the probability given, from 0 to 1.
-    pub(crate) fn random_bool(&mut self, probability: f64) -> bool {
+    pub fn random_bool(&mut self, probability: f64) -> bool {
         assert!((0.0..=1.0).contains(&probability), "{probability} is not a probability");
         unit(&mut self.0) < probability
     }
 
     /// A letter or a digit of ASCII, each as likely as another.
-    pub(crate) fn alphanumeric(&mut self) -> u8 {
+    pub fn alphanumeric(&mut self) -> u8 {
         const SYMBOLS: &[u8; 62] =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
         SYMBOLS[self.random_range(0..SYMBOLS.len())]
     }
 
     /// A value of a range, each as likely as another.
-    pub(crate) fn random_range<T, R: Bounds<T>>(&mut self, range: R) -> T {
+    pub fn random_range<T, R: Bounds<T>>(&mut self, range: R) -> T {
         range.draw(&mut self.0)
     }
 
     /// The next 32 bits.
-    pub(crate) fn next_u32(&mut self) -> u32 {
+    pub fn next_u32(&mut self) -> u32 {
         self.0.next_u32()
     }
 
     /// Fills a slice with random bytes.
-    pub(crate) fn fill_bytes(&mut self, bytes: &mut [u8]) {
+    pub fn fill_bytes(&mut self, bytes: &mut [u8]) {
         for chunk in bytes.chunks_mut(8) {
             let value = self.0.next_u64().to_le_bytes();
             chunk.copy_from_slice(&value[..chunk.len()]);
@@ -63,7 +63,7 @@ impl StdRng {
 }
 
 /// A list a test puts in a random order.
-pub(crate) trait SliceRandom {
+pub trait SliceRandom {
     /// Leaves the items in an order drawn from the generator, each order as likely as another.
     fn shuffle(&mut self, rng: &mut StdRng);
 }
@@ -83,7 +83,8 @@ fn unit(rng: &mut Rng) -> f64 {
 }
 
 /// A type a test draws any value of.
-pub(crate) trait Random {
+pub trait Random {
+    /// Any value of the type, each as likely as another.
     fn random(rng: &mut Rng) -> Self;
 }
 
@@ -132,7 +133,8 @@ impl<T: Random, const N: usize> Random for [T; N] {
 }
 
 /// A range a test draws a value of.
-pub(crate) trait Bounds<T> {
+pub trait Bounds<T> {
+    /// A value of the range, each as likely as another.
     fn draw(self, rng: &mut Rng) -> T;
 }
 
@@ -150,7 +152,7 @@ impl<T: Uniform> Bounds<T> for RangeInclusive<T> {
 }
 
 /// A type whose values between two bounds a test draws, each as likely as another.
-pub(crate) trait Uniform: Sized {
+pub trait Uniform: Sized {
     /// A value from `start` to `end`, which is one of them only when `inclusive`.
     fn between(start: Self, end: Self, inclusive: bool, rng: &mut Rng) -> Self;
 }

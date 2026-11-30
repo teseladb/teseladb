@@ -234,8 +234,10 @@ pub use kinds::*;
 mod array_reader;
 pub use array_reader::{ArrayIterator, ArrayReader};
 
-mod record_batch;
-pub use record_batch::{
+// The file of the batch has another name than the batch: the macro `record_batch!` and the module of the
+// batch's own paths are reached from here by that one.
+mod batch;
+pub use batch::{
     RecordBatch, RecordBatchIterator, RecordBatchOptions, RecordBatchReader, RecordBatchWriter,
 };
 
@@ -263,11 +265,17 @@ pub mod types;
 pub use self::builder::*;
 pub use self::cast::*;
 pub use self::iterator::*;
+// The macros over arrays, which are at the root of the crate, are reached from here too.
 pub use crate::compute::cmp::{DynComparator, make_comparator};
 pub use crate::data::transform::{Capacities, MutableArrayData};
 pub use crate::data::{
     ArrayData, ArrayDataBuilder, ArrayDataRef, BufferSpec, ByteView, DataTypeLayout,
     MAX_INLINE_VIEW_LEN, layout,
+};
+pub use crate::{
+    create_array, downcast_dictionary_array, downcast_integer, downcast_integer_array,
+    downcast_primitive, downcast_primitive_array, downcast_run_array, downcast_run_end_index,
+    downcast_temporal, downcast_temporal_array, record_batch,
 };
 
 #[cfg(test)]

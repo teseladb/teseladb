@@ -343,7 +343,7 @@ for shared in "use std::sync::Arc;" "use std::sync::atomic::AtomicU64;" "use std
     "crates/teseladb-sqlexec/src/lib.rs:2: .*\\(shared between threads in a crate of the native SQL\\)"
 done
 d=$(fixture sql-local)
-sql_crate "$d" teseladb-sqlplan '#![forbid(unsafe_code)]' 'use std::rc::Rc;' '// An Arc would cross shards.' \
+sql_crate "$d" teseladb-sqlplan '#![deny(unsafe_code)]' 'use std::rc::Rc;' '// An Arc would cross shards.' \
   'pub struct Plan(pub Rc<u8>);' '#[cfg(test)]' 'mod tests { use std::sync::Arc; }'
 expect "Rc, a comment and a test in a crate of the native SQL" "$d" 0 "^check-deps: OK$"
 d=$(fixture sql-lock)

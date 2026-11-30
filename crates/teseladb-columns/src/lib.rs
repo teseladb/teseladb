@@ -20,7 +20,8 @@ pub mod util;
 pub use array::temporal_conversions;
 pub use buffer::alloc;
 
+// The helpers of the tests, under the names the tests of this crate know them by.
 #[cfg(test)]
-pub(crate) mod test_rand;
+pub(crate) use teseladb_sqltest::rand as test_rand;
 #[cfg(test)]
-pub(crate) mod test_snapshot;
+pub(crate) use teseladb_sqltest::snapshot as test_snapshot;

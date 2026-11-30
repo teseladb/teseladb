@@ -150,3 +150,34 @@ fn a_native_value_converts_to_an_index_only_when_it_fits() {
     assert_eq!(ArrowNativeType::to_usize(7_i32), Some(7));
     assert_eq!(<i16 as ArrowNativeType>::from_usize(70_000), None);
 }
+
+#[test]
+fn a_buffer_reads_the_first_values_of_a_vector_another_owner_keeps() {
+    use std::rc::Rc;
+    use teseladb_columns::buffer::{Buffer, ScalarBuffer};
+
+    let owner: Rc<Vec<i32>> = Rc::new((0..8).collect());
+    let short = Buffer::from_shared_values(&owner, 3);
+    let whole = Buffer::from_shared_values(&owner, 8);
+    assert_eq!((short.len(), whole.len()), (12, 32));
+    assert_eq!(ScalarBuffer::<i32>::new(short.clone(), 0, 3).as_ref(), &[0, 1, 2]);
+    assert_eq!(
+        short.as_ptr(),
+        whole.as_ptr(),
+        "both read the memory of the vector, without a copy"
+    );
+    assert_eq!(Rc::strong_count(&owner), 3, "each buffer keeps the vector alive");
+    drop(owner);
+    assert_eq!(ScalarBuffer::<i32>::new(whole, 0, 8).as_ref(), &[0, 1, 2, 3, 4, 5, 6, 7]);
+    drop(short);
+    let empty = Buffer::from_shared_values(&Rc::new(Vec::<i64>::new()), 0);
+    assert!(empty.is_empty());
+}
+
+#[test]
+#[should_panic(expected = "the vector holds 2 values and 3 were asked for")]
+fn a_buffer_does_not_read_past_the_vector_it_shares() {
+    use std::rc::Rc;
+    let owner: Rc<Vec<i32>> = Rc::new(vec![1, 2]);
+    let _ = teseladb_columns::buffer::Buffer::from_shared_values(&owner, 3);
+}

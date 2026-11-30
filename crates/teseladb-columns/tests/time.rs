@@ -1193,6 +1193,35 @@ mod durations_as_text {
         assert_eq!((noon - TimeDelta::hours(36)).to_string(), "2024-02-29 00:00:00");
         assert_eq!((noon - east).to_string(), "2024-03-01 06:30:00");
     }
+
+    #[test]
+    fn an_offset_is_added_to_and_taken_from_a_date_with_a_time_unless_the_date_leaves_its_bounds() {
+        let noon = NaiveDate::from_ymd_opt(2024, 3, 1)
+            .and_then(|date| date.and_hms_opt(12, 0, 0))
+            .expect("a time");
+        let east = FixedOffset::east_opt(5 * 3_600 + 1_800).expect("an offset under a day");
+        let west = FixedOffset::west_opt(13 * 3_600).expect("an offset under a day");
+
+        assert_eq!(noon.checked_sub_offset(east), Some(noon - east));
+        assert_eq!(
+            noon.checked_add_offset(east).map(|shifted| shifted.to_string()),
+            Some("2024-03-01 17:30:00".into())
+        );
+        assert_eq!(
+            noon.checked_add_offset(west).map(|shifted| shifted.to_string()),
+            Some("2024-02-29 23:00:00".into())
+        );
+        assert_eq!(
+            noon.checked_sub_offset(west).map(|shifted| shifted.to_string()),
+            Some("2024-03-02 01:00:00".into())
+        );
+        let first = NaiveDate::MIN.and_hms_opt(1, 0, 0).expect("a time");
+        let last = NaiveDate::MAX.and_hms_opt(23, 0, 0).expect("a time");
+        assert_eq!((first.checked_sub_offset(east), last.checked_add_offset(east)), (None, None));
+        assert!(
+            first.checked_add_offset(east).is_some() && last.checked_sub_offset(east).is_some()
+        );
+    }
 }
 
 mod local_times {

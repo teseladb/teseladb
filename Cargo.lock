@@ -83,6 +83,7 @@ name = "teseladb-columns"
 version = "0.1.0"
 dependencies = [
  "teseladb-hash",
+ "teseladb-sqltest",
  "teseladb-types",
  "teseladb-tz",
 ]
@@ -461,6 +462,23 @@ name = "teseladb-sqlparse-derive"
 version = "0.1.0"
 dependencies = [
  "teseladb-sqlparse",
+]
+
+[[package]]
+name = "teseladb-sqlplan"
+version = "0.1.0"
+dependencies = [
+ "teseladb-columns",
+ "teseladb-hash",
+ "teseladb-sqlparse",
+ "teseladb-sqltest",
+]
+
+[[package]]
+name = "teseladb-sqltest"
+version = "0.1.0"
+dependencies = [
+ "teseladb-types",
 ]
 
 [[package]]

@@ -6,12 +6,12 @@
 //! lines share, and both sides lose the line ends before them and the white space after them.
 
 /// A value as it is compared: without line ends before it or white space after it.
-pub(crate) fn shown(value: &str) -> String {
+pub fn shown(value: &str) -> String {
     value.replace("\r\n", "\n").trim_start_matches('\n').trim_end().to_string()
 }
 
 /// The text of a snapshot as it is compared.
-pub(crate) fn expected(literal: &str) -> String {
+pub fn expected(literal: &str) -> String {
     let literal = literal.replace("\r\n", "\n");
     let mut lines: Vec<&str> = literal.trim_end().split('\n').collect();
     if lines.len() > 1 && lines[0].is_empty() {
@@ -33,10 +33,11 @@ pub(crate) fn expected(literal: &str) -> String {
 }
 
 /// Asserts that a value shows the text written after the `@`.
+#[macro_export]
 macro_rules! assert_snapshot {
     ($value:expr, @$literal:literal $(,)?) => {{
-        let shown = $crate::test_snapshot::shown(&$value.to_string());
-        let expected = $crate::test_snapshot::expected($literal);
+        let shown = $crate::snapshot::shown(&$value.to_string());
+        let expected = $crate::snapshot::expected($literal);
         assert_eq!(
             shown, expected,
             "the value is not its snapshot:\n{shown}\n--- its snapshot:\n{expected}"
@@ -44,7 +45,7 @@ macro_rules! assert_snapshot {
     }};
 }
 
-pub(crate) use assert_snapshot;
+pub use crate::assert_snapshot;
 
 #[cfg(test)]
 mod tests {

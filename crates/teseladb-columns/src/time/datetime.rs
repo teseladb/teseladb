@@ -49,6 +49,18 @@ impl NaiveDateTime {
         Some(Self { date: self.date.moved(days)?, time })
     }
 
+    /// The date and time an offset later, when the date is within its bounds: the local time of a time of UTC.
+    #[must_use]
+    pub fn checked_add_offset(&self, offset: super::FixedOffset) -> Option<Self> {
+        self.shifted(offset.local_minus_utc())
+    }
+
+    /// The date and time an offset earlier, when the date is within its bounds: the time of UTC of a local time.
+    #[must_use]
+    pub fn checked_sub_offset(&self, offset: super::FixedOffset) -> Option<Self> {
+        self.shifted(-offset.local_minus_utc())
+    }
+
     /// The date and time a duration after this one, when the date is within its bounds.
     #[must_use]
     pub fn checked_add_signed(&self, duration: TimeDelta) -> Option<Self> {

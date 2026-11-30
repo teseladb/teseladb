@@ -16,4 +16,5 @@ teseladb-hash.workspace = true
 teseladb-tz.workspace = true
 
 [dev-dependencies]
+teseladb-sqltest = { path = "../teseladb-sqltest" }
 teseladb-types.workspace = true

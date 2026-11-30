@@ -143,6 +143,32 @@ impl Buffer {
         unsafe { Buffer::build_with_arguments(ptr, len, Deallocation::Custom(owner, len)) }
     }
 
+    /// A buffer over the first `values` of a vector that another owner keeps, without a copy. The buffer keeps
+    /// the vector alive, and several buffers may read the same vector, each as far as it was asked to.
+    ///
+    /// # Panics
+    ///
+    /// When the vector holds fewer values than were asked for.
+    pub fn from_shared_values<T: ArrowNativeType + std::panic::RefUnwindSafe>(
+        owner: &Rc<Vec<T>>,
+        values: usize,
+    ) -> Self {
+        assert!(
+            values <= owner.len(),
+            "the vector holds {} values and {values} were asked for",
+            owner.len()
+        );
+        // A vector is never without a pointer, and one that holds nothing has one that reads no byte.
+        let ptr =
+            NonNull::new(owner.as_ptr().cast::<u8>().cast_mut()).expect("the pointer of a vector");
+        let len = values * size_of::<T>();
+        // SAFETY: the vector holds `values` values at `ptr`, checked above, and a native value has no byte
+        // that cannot be read. The buffer keeps a counted reference to the vector, so its memory lives as long
+        // as the buffer does, and nothing writes to it meanwhile: a vector inside a counted pointer that is
+        // shared cannot be borrowed to change it.
+        unsafe { Buffer::from_custom_allocation(ptr, len, Rc::clone(owner) as Rc<dyn Allocation>) }
+    }
+
     /// Auxiliary method to create a new Buffer
     unsafe fn build_with_arguments(
         ptr: NonNull<u8>,

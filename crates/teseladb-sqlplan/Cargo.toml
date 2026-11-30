@@ -1,0 +1,20 @@
+[package]
+name = "teseladb-sqlplan"
+version = "0.1.0"
+description = "The plan of a SQL statement: common types, expressions, the logical plan, the planner and its rules."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+# Brought code keeps the licence it came with (NOTICE, LICENSE-APACHE).
+license = "Apache-2.0"
+
+[lints]
+workspace = true
+
+[dependencies]
+teseladb-columns = { path = "../teseladb-columns" }
+teseladb-hash.workspace = true
+teseladb-sqlparse = { path = "../teseladb-sqlparse" }
+
+[dev-dependencies]
+teseladb-sqltest = { path = "../teseladb-sqltest" }

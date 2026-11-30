@@ -57,6 +57,9 @@ UNSAFE_MODULES=(crates/teseladb-lsm/src/skiplist.rs crates/teseladb-lsm/src/shar
   crates/teseladb-search/src/byte_simd.rs
   crates/teseladb-hash/src/arch/mod.rs crates/teseladb-crypto/src/arch/mod.rs crates/teseladb-bson/src/arch/mod.rs
   crates/teseladb-keys/src/prefetch.rs
+  # 025 FR-010: the hashing of the values of a column, which reads them without the check of their place the
+  # loop over the column already made. The module holds the file that hashes with any hasher too.
+  crates/teseladb-sqlplan/src/common/hash_utils.rs
   # The translation of liblz4 (004 FR-037): its copies through raw pointers.
   crates/teseladb-lz4/src/block.rs
   # 023 FR-016, FR-029: plaintext handed to the engine's streams in the vectors TLS made (no copy),
