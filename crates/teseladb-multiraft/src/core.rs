@@ -2731,6 +2731,12 @@ impl<S: StateMachine> MultiRaftCore<S> {
         self.groups.get(&g).map(|grp| grp.raw.status(&GroupStore::new(&self.store, g)))
     }
 
+    /// The last index of the log of `g`, without building its [`Status`], which allocates the
+    /// progress of every peer: what a caller that runs on every poll asks (025 FR-084).
+    pub fn last_index(&self, g: GroupId) -> Option<u64> {
+        self.groups.get(&g).map(|grp| grp.raw.last_index(&GroupStore::new(&self.store, g)))
+    }
+
     /// The cluster time at which this replica won the term of `g` it leads, for a state machine
     /// with a read cache: the node's clock went then to it plus
     /// [`StateMachine::read_cache_margin_ms`] (005 FR-005). `None` if it does not lead `g`.

@@ -1711,7 +1711,8 @@ impl RangeHost {
             let handed = self.gc_handed.iter().flatten().find(|(r, _)| r == g).map(|(_, t)| *t);
             let applied = core.state_machine(*g).map_or(ZERO, RangeState::applied_mark);
             let applied_index = core.state_machine(*g).map_or(0, StateMachine::applied_index);
-            let last_index = core.status(*g).map_or(u64::MAX, |s| s.last_index);
+            // Without the group's whole status, which copies its peers' progress on every poll (FR-084).
+            let last_index = core.last_index(*g).unwrap_or(u64::MAX);
             // An idle range (every entry of its log applied) closes at the clock now; one with writes in flight at
             // what it applied or at the leader's last closed mark it applied.
             let now_mark = match last_index <= applied_index {
