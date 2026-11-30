@@ -1,8 +1,12 @@
 //! The joins (025 FR-049, FR-050): the hash join and the nested loop join.
 
+mod bounds;
 mod hash;
 mod nested_loop;
 
+pub use bounds::{
+    BoundsSink, BoundsTracker, KeyBounds, MOST_IN_VALUES, drops_unmatched_probe_rows,
+};
 pub use hash::HashJoin;
 pub use nested_loop::NestedLoopJoin;
 

@@ -5,7 +5,7 @@
 //! engine thread of the SQL's scheduling group, without a place in the node's queue (FR-038, as a leaf fragment).
 //! Its inbox listens to its partition of each input exchange (the rows the leaf fragments send it by the hash of
 //! their key), to the credits of its output and to its end. It gives back the credit of every batch it takes to the
-//! node that sent it, runs its operator over what it received ([`stage_operators`]) and sends what that gives to the
+//! node that sent it, runs its operator over what it received ([`stage_operators_with`]) and sends what that gives to the
 //! coordinator, one chunk per batch, as credit allows; at the end it tells the coordinator it is done.
 //!
 //! A leaf fragment that runs again (another attempt) sends its rows again: when the first frame of a newer attempt of
@@ -29,7 +29,8 @@ use teseladb_sqlexec::driver::{Advance, Node, PlanStats, Stepper};
 use teseladb_sqlexec::error::max_time_expired;
 use teseladb_sqlexec::exchange::{ExchangeReceiver, ExchangeSender, Partitioning};
 use teseladb_sqlexec::fragment_expr::node_functions;
-use teseladb_sqlexec::keyed::{StageSpec, input_schema, stage_operators};
+use teseladb_sqlexec::join::{BoundsSink, KeyBounds};
+use teseladb_sqlexec::keyed::{StageSpec, input_schema, stage_operators_with};
 use teseladb_sqlexec::operator::{FunctionEnv, Inputs, IoRequest, Operator, StatementEnv, Step};
 use teseladb_sqlplan::common::config::ConfigOptions;
 use teseladb_sqlplan::common::{Result, SqlError};
@@ -284,6 +285,35 @@ fn statement_env(
     Ok((env, known, Rc::new(config)))
 }
 
+/// Where the hash join of the partition `frame` sends the bounds of its part of the build side once it is whole (025
+/// FR-052): to `coordinator`, as `SqlFilter` frames for [`crate::sql_filters::TO_COORDINATOR`] that name the
+/// partition, which the coordinator joins with those of the other partitions before the probe side's fragments get
+/// them. A bound no literal can carry is not sent; the coordinator then sends nothing on that column.
+fn bounds_to_coordinator(me: NodeId, coordinator: NodeId, frame: &SqlFragment) -> BoundsSink {
+    let (statement, part) = (frame.statement, frame.fragment);
+    BoundsSink(Rc::new(move |bounds: &[KeyBounds]| {
+        for key in bounds {
+            // Nothing travels for this column: the widest filter, which keeps every row.
+            let filter = crate::sql_filters::DynamicFilter::of_bounds(key).unwrap_or_else(|| {
+                crate::sql_filters::DynamicFilter {
+                    column: key.column.clone(),
+                    low: None,
+                    high: None,
+                    values: None,
+                }
+            });
+            let Ok(bytes) = filter.encode_from(part) else { continue };
+            let frame = SqlFrame::Filter {
+                statement,
+                fragment: crate::sql_filters::TO_COORDINATOR,
+                column: key.column.clone(),
+                filter: bytes,
+            };
+            sql_exchange::send(me, coordinator, frame);
+        }
+    }))
+}
+
 /// Drives the partition to its end: `true` when it gave everything, `false` when `SqlEnd` ended it or the link to its
 /// coordinator was lost. What its operator did (its receivers' steps with it) and the peak of its memory go to
 /// `counters` when it has some (`EXPLAIN ANALYZE`); with `None` nothing is counted.
@@ -331,7 +361,8 @@ fn drive(
             }))
         })
         .collect();
-    let (root, schema) = stage_operators(spec, inputs, &functions, &config)?;
+    let sink = bounds_to_coordinator(me, coordinator, frame);
+    let (root, schema) = stage_operators_with(spec, inputs, &functions, &config, Some(sink))?;
     // Under `EXPLAIN ANALYZE`, the partition's one operator, the keyed stage's, as `EXPLAIN` shows it (FR-039).
     let stats = counters.as_ref().map(|_| Rc::new(PlanStats::default()));
     let mut root = match &stats {

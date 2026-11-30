@@ -36,7 +36,7 @@ use crate::fragment::{
 };
 use crate::fragment_expr::{NodeFunctions, physical_of, spec_of};
 use crate::fragment_plan::{aggregation_of, fragment_operators, read_schema};
-use crate::join::{BuildSide, HashJoin, JoinType};
+use crate::join::{BoundsSink, BuildSide, HashJoin, JoinType};
 use crate::leaf::{LeafCut, LeafFactory, leaf_cut};
 use crate::operator::Operator;
 use crate::physical_planner::{OperatorSpec, PhysicalPlan, ScanSpec};
@@ -543,6 +543,22 @@ pub fn stage_operators(
     functions: &NodeFunctions,
     config: &Rc<ConfigOptions>,
 ) -> Result<(Node, SchemaRef)> {
+    stage_operators_with(spec, inputs, functions, config, None)
+}
+
+/// [`stage_operators`], whose hash join sends the bounds of the keys of its partition's build side to `sink` once
+/// that side is whole (025 FR-052), when the join never gives a probe row without a match.
+///
+/// # Errors
+///
+/// As [`stage_operators`].
+pub fn stage_operators_with(
+    spec: &StageSpec,
+    inputs: Vec<Node>,
+    functions: &NodeFunctions,
+    config: &Rc<ConfigOptions>,
+    sink: Option<BoundsSink>,
+) -> Result<(Node, SchemaRef)> {
     if inputs.len() != spec.inputs.len() {
         return Err(error::internal(format!(
             "a keyed stage of {} inputs got {}",
@@ -589,7 +605,8 @@ pub fn stage_operators(
                     *build,
                 )?
                 .with_filter(filter)
-                .with_null_equal(*null_equal),
+                .with_null_equal(*null_equal)
+                .with_build_bounds(sink)?,
             )
         }
     };

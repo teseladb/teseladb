@@ -4,17 +4,30 @@
 //!
 //! The filter's bytes are a document of the node's BSON: `lo` and `hi` (inclusive bounds, either may be absent) and
 //! `in` (the list of values), each a literal of the fragment specification (null, boolean, 64-bit integer, double,
-//! string, bytes). A value is cast to the type of its column; a filter on a column the batch does not have keeps
-//! every row.
+//! string, bytes, or a typed value). A value is cast to the type of its column when both are numbers, both text or
+//! both bytes, or of one type; a bound of another type, a NULL bound, a NaN and a bound the cast loses are left out,
+//! so a filter keeps every row a join could match. A filter on a column the batch does not have keeps every row; an
+//! empty `in` keeps none (the build side has no key).
+//!
+//! The bounds of a hash join's build side become filters at the coordinator ([`DynamicFilter::of_bounds`]). A
+//! partition of a keyed stage sends the bounds of its part of the build side to the coordinator (fragment
+//! [`TO_COORDINATOR`], its number in the document's `part`), which joins those of every partition
+//! ([`DynamicFilter::union`]) before it sends them to the probe side's fragments.
+//!
+//! A fragment applies the filters it has to every batch it sends, and, where the filter's column is a column of its
+//! scan ([`DynamicFilter::on_scan`]), to the rows its scan reads, whose zone maps rule out the blocks outside the
+//! bounds ([`DynamicFilter::prefilter`]).
 
+use std::cmp::Ordering;
 use std::rc::Rc;
 
 use teseladb_bson::{Document, Limits, RawDoc, Value};
 use teseladb_columns::array::{Array, BooleanArray};
 use teseladb_columns::compute::select::filter::filter_record_batch;
-use teseladb_columns::datatypes::Schema;
+use teseladb_columns::datatypes::{DataType, Schema};
 use teseladb_columns::record_batch::RecordBatch;
-use teseladb_sqlexec::fragment::Literal;
+use teseladb_sqlexec::fragment::{ExprSpec, FragmentSpec, Literal};
+use teseladb_sqlexec::join::{KeyBounds, MOST_IN_VALUES};
 use teseladb_sqlexec::physical_expr::PhysicalExpr;
 use teseladb_sqlexec::physical_expr::expressions::{
     Column, Literal as LiteralExpr, binary, in_list,
@@ -22,6 +35,13 @@ use teseladb_sqlexec::physical_expr::expressions::{
 use teseladb_sqlplan::common::{Result, ScalarValue, SqlError};
 use teseladb_sqlplan::expr::Operator;
 use teseladb_types::Bytes;
+
+/// The fragment number of the `SqlFilter` frames a partition of a keyed stage sends its coordinator: no fragment of a
+/// statement has it, and the node's router gives them to the statement's coordinator.
+pub const TO_COORDINATOR: u32 = u32::MAX;
+
+/// The key of a filter's document that names the partition that sends it to its coordinator.
+const PART: &str = "part";
 
 /// A dynamic filter on one column.
 #[derive(Debug, Clone, PartialEq)]
@@ -79,6 +99,33 @@ fn scalar(literal: &Literal) -> Result<ScalarValue> {
     teseladb_sqlexec::fragment_expr::scalar_of(literal)
 }
 
+/// Whether a value of type `value` compares with a column of type `column` as the join compared the keys: one type,
+/// or both numbers, both text or both bytes. Between others (a number and a text) SQL would cast the key, and a bound
+/// cast to the column could leave out a row that matches.
+fn comparable(column: &DataType, value: &DataType) -> bool {
+    let text =
+        |t: &DataType| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View);
+    let bytes =
+        |t: &DataType| matches!(t, DataType::Binary | DataType::LargeBinary | DataType::BinaryView);
+    column == value
+        || (column.is_numeric() && value.is_numeric())
+        || (text(column) && text(value))
+        || (bytes(column) && bytes(value))
+}
+
+/// `literal` as a value of a column of type `kind`, when it compares with it ([`comparable`]) and the cast keeps a
+/// value: a NULL, a NaN, a value of another kind and a cast that fails or gives NULL are no bound. A number cast to
+/// an integer column loses its fraction toward zero, which keeps every integer the bound keeps.
+fn cast(literal: &Literal, kind: &DataType) -> Option<ScalarValue> {
+    let value = scalar(literal).ok()?;
+    let nan = matches!(value, ScalarValue::Float64(Some(v)) if v.is_nan());
+    if value.is_null() || nan || !comparable(kind, &value.data_type()) {
+        return None;
+    }
+    let cast = value.cast_to(kind).ok()?;
+    (!cast.is_null()).then_some(cast)
+}
+
 impl DynamicFilter {
     /// The filter's bytes, for `SqlFilter`.
     ///
@@ -86,17 +133,8 @@ impl DynamicFilter {
     ///
     /// When the document does not encode.
     pub fn encode(&self) -> Result<Bytes> {
-        let mut doc = Document::new();
-        if let Some(low) = &self.low {
-            doc.push("lo", to_value(low));
-        }
-        if let Some(high) = &self.high {
-            doc.push("hi", to_value(high));
-        }
-        if let Some(values) = &self.values {
-            doc.push("in", Value::Array(values.iter().map(to_value).collect()));
-        }
-        let bytes = doc
+        let bytes = self
+            .document()
             .to_bytes()
             .map_err(|e| SqlError::Internal(format!("a dynamic filter does not encode: {e}")))?;
         Ok(Bytes::from_vec(bytes))
@@ -134,25 +172,185 @@ impl DynamicFilter {
         };
         let kind = schema.field(index).data_type();
         let column: Rc<dyn PhysicalExpr> = Rc::new(Column::new(&self.column, index));
-        let value = |literal: &Literal| -> Result<Rc<dyn PhysicalExpr>> {
-            Ok(Rc::new(LiteralExpr::new(scalar(literal)?.cast_to(kind)?)))
+        let value = |literal: &Literal| -> Option<Rc<dyn PhysicalExpr>> {
+            Some(Rc::new(LiteralExpr::new(cast(literal, kind)?)))
         };
         let mut parts: Vec<Rc<dyn PhysicalExpr>> = Vec::new();
-        if let Some(low) = &self.low {
-            parts.push(binary(column.clone(), Operator::GtEq, value(low)?, schema)?);
+        if let Some(low) = self.low.as_ref().and_then(value) {
+            parts.push(binary(column.clone(), Operator::GtEq, low, schema)?);
         }
-        if let Some(high) = &self.high {
-            parts.push(binary(column.clone(), Operator::LtEq, value(high)?, schema)?);
+        if let Some(high) = self.high.as_ref().and_then(value) {
+            parts.push(binary(column.clone(), Operator::LtEq, high, schema)?);
         }
-        if let Some(values) = &self.values {
-            let list = values.iter().map(value).collect::<Result<Vec<_>>>()?;
-            parts.push(in_list(column.clone(), list, &false, schema)?);
+        match self.values.as_deref() {
+            // The build side has no key: no row has a match.
+            Some([]) => {
+                let none: Rc<dyn PhysicalExpr> =
+                    Rc::new(LiteralExpr::new(ScalarValue::Boolean(Some(false))));
+                return Ok(Some(none));
+            }
+            // Every value, or none: a value left out would drop the rows that match it.
+            Some(values) => {
+                if let Some(list) = values.iter().map(value).collect::<Option<Vec<_>>>() {
+                    parts.push(in_list(column.clone(), list, &false, schema)?);
+                }
+            }
+            None => {}
         }
         let mut parts = parts.into_iter();
         let Some(first) = parts.next() else {
             return Ok(None);
         };
         parts.try_fold(first, |all, part| binary(all, Operator::And, part, schema)).map(Some)
+    }
+
+    /// The filter of the bounds of a hash join's build side, on the probe side's column they name; `None` when no
+    /// bound can travel (no literal names its type, or it is a NaN).
+    #[must_use]
+    pub fn of_bounds(bounds: &KeyBounds) -> Option<DynamicFilter> {
+        let travels = |value: &ScalarValue| -> Option<Literal> {
+            let nan = matches!(value, ScalarValue::Float64(Some(v)) if v.is_nan())
+                || matches!(value, ScalarValue::Float32(Some(v)) if v.is_nan());
+            if nan || value.is_null() {
+                return None;
+            }
+            teseladb_sqlexec::fragment_expr::literal_of_value(value).ok()
+        };
+        let low = bounds.low.as_ref().and_then(travels);
+        let high = bounds.high.as_ref().and_then(travels);
+        // The values travel all or none.
+        let values = bounds
+            .values
+            .as_ref()
+            .and_then(|values| values.iter().map(travels).collect::<Option<Vec<_>>>());
+        // A build side without a key that is not null has no bounds and an empty list (no probe row matches): it still
+        // travels. Nothing travels when no bound and no list can.
+        if low.is_none() && high.is_none() && values.is_none() {
+            return None;
+        }
+        Some(DynamicFilter { column: bounds.column.clone(), low, high, values })
+    }
+
+    /// Whether it keeps no row: the build side it comes from has no key.
+    fn keeps_none(&self) -> bool {
+        self.low.is_none() && self.high.is_none() && matches!(&self.values, Some(v) if v.is_empty())
+    }
+
+    /// The filter that keeps every row this one or `other` keeps, on the same column: the partitions of a keyed stage
+    /// each give the bounds of their part of the build side, and the probe side's fragments send to all of them.
+    #[must_use]
+    pub fn union(&self, other: &DynamicFilter) -> DynamicFilter {
+        if self.keeps_none() {
+            return other.clone();
+        }
+        if other.keeps_none() {
+            return self.clone();
+        }
+        let pick = |a: &Option<Literal>, b: &Option<Literal>, least: bool| -> Option<Literal> {
+            let (a, b) = (a.as_ref()?, b.as_ref()?);
+            let order = scalar(a).ok()?.partial_cmp(&scalar(b).ok()?)?;
+            let a_first = order != Ordering::Greater;
+            Some(if a_first == least { a.clone() } else { b.clone() })
+        };
+        let values = match (&self.values, &other.values) {
+            (Some(a), Some(b)) => {
+                let mut all = a.clone();
+                all.extend(b.iter().filter(|v| !a.contains(v)).cloned());
+                (all.len() <= MOST_IN_VALUES).then_some(all)
+            }
+            _ => None,
+        };
+        DynamicFilter {
+            column: self.column.clone(),
+            low: pick(&self.low, &other.low, true),
+            high: pick(&self.high, &other.high, false),
+            values,
+        }
+    }
+
+    /// Its bytes as partition `part` of a keyed stage sends them to its coordinator.
+    ///
+    /// # Errors
+    ///
+    /// When the document does not encode.
+    pub fn encode_from(&self, part: u32) -> Result<Bytes> {
+        let mut doc = self.document();
+        doc.push(PART, Value::Int64(i64::from(part)));
+        let bytes = doc
+            .to_bytes()
+            .map_err(|e| SqlError::Internal(format!("a dynamic filter does not encode: {e}")))?;
+        Ok(Bytes::from_vec(bytes))
+    }
+
+    /// The partition that sent the filter `bytes` to its coordinator; `None` for a filter of the coordinator.
+    #[must_use]
+    pub fn part_of(bytes: &[u8]) -> Option<u32> {
+        let raw = RawDoc::from_bytes_with(bytes, Limits::default()).ok()?;
+        match Document::from(raw).get(PART) {
+            Some(Value::Int64(part)) => u32::try_from(*part).ok(),
+            Some(Value::Int32(part)) => u32::try_from(*part).ok(),
+            _ => None,
+        }
+    }
+
+    /// The same filter on the column of `spec`'s scan whose values the fragment's column takes, when the fragment may
+    /// drop the rows it rules out as soon as its scan reads them: it sends its rows as they are read (no partial
+    /// half, no limit), and its column is a scan column, by name or through a projection that only names it. `None`
+    /// otherwise: the filter applies to what the fragment sends.
+    #[must_use]
+    pub fn on_scan(&self, spec: &FragmentSpec) -> Option<DynamicFilter> {
+        if spec.partial.is_some() || spec.scan.limit.is_some() {
+            return None;
+        }
+        let column = if spec.project.is_empty() {
+            spec.scan.columns.iter().find(|c| **c == self.column)?
+        } else {
+            match spec.project.iter().find(|(name, _)| *name == self.column)? {
+                (_, ExprSpec::Column(column)) => column,
+                _ => return None,
+            }
+        };
+        Some(DynamicFilter { column: column.clone(), ..self.clone() })
+    }
+
+    /// The query filter its bounds give the documents of a scan whose columns are `schema` (025 FR-030): the same
+    /// conditions a filter of the statement with those bounds pushes to the scan, which evaluates them on the stored
+    /// bytes and rules out the blocks whose zone maps fall outside them. It keeps every document whose row the filter
+    /// keeps. `None` when no bound can be a query filter.
+    #[must_use]
+    pub fn prefilter(&self, schema: &Schema) -> Option<Document> {
+        let kind = schema.field_with_name(&self.column).ok()?.data_type();
+        let bound = |literal: &Option<Literal>, op: Operator| -> Option<Value> {
+            let value = cast(literal.as_ref()?, kind)?;
+            teseladb_sql::source::bound_prefilter(schema, &self.column, op, &value).map(Value::from)
+        };
+        let parts: Vec<Value> =
+            [bound(&self.low, Operator::GtEq), bound(&self.high, Operator::LtEq)]
+                .into_iter()
+                .flatten()
+                .collect();
+        match parts.len() {
+            0 => None,
+            1 => parts.into_iter().next().and_then(|part| match part {
+                Value::Document(doc) => Some(doc),
+                _ => None,
+            }),
+            _ => Some(Document::new().with("$and", parts)),
+        }
+    }
+
+    fn document(&self) -> Document {
+        let mut doc = Document::new();
+        if let Some(low) = &self.low {
+            doc.push("lo", to_value(low));
+        }
+        if let Some(high) = &self.high {
+            doc.push("hi", to_value(high));
+        }
+        if let Some(values) = &self.values {
+            doc.push("in", Value::Array(values.iter().map(to_value).collect()));
+        }
+        doc
     }
 
     /// The rows of `batch` the filter keeps.

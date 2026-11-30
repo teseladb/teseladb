@@ -1166,6 +1166,20 @@ impl ServerBackend {
         self.view_at_mark = on;
     }
 
+    /// The mark this backend's scans read at through the views of their ranges, when they may
+    /// (a SQL fragment's, [`ServerBackend::set_view_reads_at_mark`]): one without a window of
+    /// uncertainty, on the leaders, not on this node's replica. `None`: the scans read as
+    /// [`ServerBackend::scan_stored`] says.
+    fn view_mark(&self) -> Option<Hlc> {
+        let mark = self.read_mark?;
+        let primary = self.read_pref.as_ref().is_none_or(|p| p.mode == Mode::Primary);
+        let served = self.view_at_mark
+            && primary
+            && mark.uncertain_to.is_none()
+            && self.replica_at_mark.is_none();
+        served.then_some(mark.at)
+    }
+
     /// The documents of `[start, end)` at `mark`, at most `limit`, range by range: from the
     /// range's view on this thread when it applied the mark, else, for the rest, through the
     /// cores as [`ServerBackend::scan_at`] reads them.
@@ -1724,12 +1738,28 @@ impl Backend for ServerBackend {
         }
         // On this thread when the range's view serves it, for a read at the latest mark on the
         // leaders (005 FR-028, FR-031): the filter runs on the stored bytes (010 FR-027).
-        let outside = self.read_mark.is_none()
-            && self.read_pref.as_ref().is_none_or(|p| p.mode == Mode::Primary);
+        let primary = self.read_pref.as_ref().is_none_or(|p| p.mode == Mode::Primary);
+        // A SQL fragment's read at its statement's mark, on this thread when the range's view
+        // applied it: its dynamic filters run on the stored bytes and their zone maps pass over
+        // blocks (025 FR-023, FR-052). What the view does not serve goes through the cores.
+        if let Some(at) = self.view_mark()
+            && start < end
+        {
+            let began = Instant::now();
+            let ask = (concern, Some(at));
+            if let Some(found) =
+                self.scan_matching_outside((start, end), examine, ask, (keep, block))
+            {
+                stage_since(Stage::ScanOutside, began);
+                VIEW_READS_AT_MARK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Ok(found);
+            }
+        }
+        let outside = self.read_mark.is_none() && primary;
         if outside && start < end {
             let began = Instant::now();
             if let Some(found) =
-                self.scan_matching_outside((start, end), examine, concern, (keep, block))
+                self.scan_matching_outside((start, end), examine, (concern, None), (keep, block))
             {
                 stage_since(Stage::ScanOutside, began);
                 return Ok(found);

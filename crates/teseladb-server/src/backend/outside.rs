@@ -447,6 +447,34 @@ impl ServerBackend {
         Some((view, begun))
     }
 
+    /// The view of range `g` on `core` a scan reads: for a scan begun now, as
+    /// [`ServerBackend::view_for_scan`] finds it; at the fixed mark `at` (a SQL statement's, 025
+    /// FR-023), the one published now, without waiting for the writes answered before the read
+    /// began (every write at or below `at` is in a view that serves `at`), after asking the core to
+    /// close its views above what they applied. `None` when the read goes to the core.
+    fn view_at(
+        &mut self,
+        core: usize,
+        g: GroupId,
+        at: Option<Hlc>,
+    ) -> Option<(Arc<RangeView>, Begun)> {
+        if at.is_none() {
+            return self.view_for_scan(core, g);
+        }
+        let views = self.h.views.get(core);
+        // A read at a fixed mark (a statement's) wants the views closed above what they applied.
+        if let Some(v) = views {
+            v.ask_closed();
+        }
+        let view = unviewed(views.and_then(|v| v.get(g)))?;
+        if !self.across.holds(g, view.applied_mark()) {
+            Decline::Across.count();
+            return None;
+        }
+        let begun = view.begin();
+        Some((view, begun))
+    }
+
     /// The document under `key` read on this thread (`Some(None)`: none), or `None` when the read
     /// goes to the key's core.
     pub(super) fn read_outside(
@@ -655,23 +683,7 @@ impl ServerBackend {
             }
         };
         let core = usize::from(core);
-        let (view, begun) = match at {
-            None => self.view_for_scan(core, g)?,
-            Some(_) => {
-                let views = self.h.views.get(core);
-                // A read at a fixed mark (a statement's) wants the views closed above what they applied.
-                if let Some(v) = views {
-                    v.ask_closed();
-                }
-                let view = unviewed(views.and_then(|v| v.get(g)))?;
-                if !self.across.holds(g, view.applied_mark()) {
-                    Decline::Across.count();
-                    return None;
-                }
-                let begun = view.begin();
-                (view, begun)
-            }
-        };
+        let (view, begun) = self.view_at(core, g, at)?;
         if self.outside.caches.len() <= core {
             self.outside.caches.resize_with(core + 1, ViewCache::default);
         }
@@ -751,12 +763,14 @@ impl ServerBackend {
     /// As [`ServerBackend::scan_outside`] in key order, over at most `examine` documents of the
     /// part of the span in the range of `start`, of which only those `keep` accepts are copied
     /// (010 FR-027), passing over the blocks `prune` rules out (004 FR-039); with where the scan
-    /// goes on. `None` when the read goes to the core.
+    /// goes on. At the fixed mark `at` when one is given (a SQL fragment's, 025 FR-023, FR-052):
+    /// the view serves it as [`ServerBackend::scan_outside_at`] says, and `prune` passes over the
+    /// blocks the fragment's dynamic filters rule out. `None` when the read goes to the core.
     pub(super) fn scan_matching_outside(
         &mut self,
         (start, end): (&[u8], &[u8]),
         examine: usize,
-        concern: ReadConcern,
+        (concern, at): (ReadConcern, Option<Hlc>),
         (keep, prune): (&mut teseladb_wire::commands::Keep<'_>, Prune<'_>),
     ) -> Option<teseladb_wire::commands::Matching> {
         let (g, core, range_end) =
@@ -766,7 +780,7 @@ impl ServerBackend {
             false => range_end.to_vec(),
         };
         let core = usize::from(core);
-        let (view, begun) = self.view_for_scan(core, g)?;
+        let (view, begun) = self.view_at(core, g, at)?;
         if self.outside.caches.len() <= core {
             self.outside.caches.resize_with(core + 1, ViewCache::default);
         }
@@ -791,9 +805,16 @@ impl ServerBackend {
         let span = (start, hi.as_slice());
         let most = (examine, MAX_SCAN_BLOCKS, &begun);
         let cache = &mut caches[core];
-        let Some(m) =
-            view.scan_matching_begun(cache, span, most, now, concern, supply, (keep, prune))
-        else {
+        let read = match at {
+            None => {
+                view.scan_matching_begun(cache, span, most, now, concern, supply, (keep, prune))
+            }
+            Some(at) => {
+                let most = (examine, MAX_SCAN_BLOCKS);
+                view.scan_matching_at(cache, span, most, at, now, concern, supply, (keep, prune))
+            }
+        };
+        let Some(m) = read else {
             DECLINED.fetch_add(1, Ordering::Relaxed);
             return None;
         };

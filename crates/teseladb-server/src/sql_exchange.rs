@@ -383,6 +383,8 @@ impl Router {
             SqlFrame::Credit { exchange, sender, .. } => {
                 Endpoint::Sender { statement, exchange: *exchange, sender: *sender }
             }
+            // The bounds of a keyed stage's partition, for its coordinator to join (025 FR-052).
+            SqlFrame::Filter { fragment: crate::sql_filters::TO_COORDINATOR, .. } => coordinator,
             SqlFrame::Filter { fragment, .. } => {
                 Endpoint::Fragment { statement, fragment: *fragment }
             }

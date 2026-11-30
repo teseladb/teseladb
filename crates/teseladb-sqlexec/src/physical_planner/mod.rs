@@ -110,6 +110,10 @@ pub struct HashJoinSpec {
     /// repartitioned by its keys, as the original collects a small build side
     /// ([`crate::join::broadcasts_build`]).
     pub broadcast: bool,
+    /// Where the join sends the bounds of its build side's keys once it is whole (025 FR-052): the coordinator's
+    /// sender of dynamic filters to the leaf fragments of its probe side, set where the plan is cut; `None` from the
+    /// planner.
+    pub bounds: Option<crate::join::BoundsSink>,
 }
 
 /// The window functions of a plan over its input, sorted by the keys of their partitions and their order.

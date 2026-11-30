@@ -19,6 +19,7 @@
 //! its end) and parks the engine thread while it waits for credit. Its inbox listens to the endpoints of its attempt:
 //! a retry of the fragment on the same node does not lose its route when the old attempt's inbox goes (task 3).
 
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -29,6 +30,7 @@ use teseladb::engine::core::reactor::internal_misc::run_in_background;
 use teseladb_auth::actions::ActionType;
 use teseladb_auth::authz::{self, Target};
 use teseladb_auth::users::UserName;
+use teseladb_bson::{Document, Value};
 use teseladb_columns::account::MemoryAccount;
 use teseladb_columns::array::ArrayRef;
 use teseladb_columns::datatypes::SchemaRef;
@@ -38,7 +40,7 @@ use teseladb_io::peer::{KeySpan, SqlFragment, SqlFrame};
 use teseladb_keys::Hlc;
 use teseladb_meta::catalog::Namespace;
 use teseladb_range::read::ReadConcern;
-use teseladb_sql::source::BatchDecoder;
+use teseladb_sql::source::{BatchDecoder, ScanRequest};
 use teseladb_sqlexec::budget::Budget;
 use teseladb_sqlexec::driver::Node;
 use teseladb_sqlexec::error::{CodedError, not_supported};
@@ -57,6 +59,7 @@ use teseladb_types::NodeId;
 use teseladb_wire::commands::Backend;
 use teseladb_wire::commands::roles::Graph;
 use teseladb_wire::commands::server_params::SqlParams;
+use teseladb_wire::commands::sql::scan::{BackendRead, TableRead, TableScan};
 use teseladb_wire::error::CommandError;
 
 use crate::backend::{NodeHandle, ServerBackend};
@@ -495,17 +498,122 @@ fn plan_away(
     {
         return Ok((spec, root, schema, env));
     }
-    let reader = RangeReader {
-        backend,
-        schema: read_schema(&spec)?,
-        next: Some(piece.span.start.clone()),
-        end: piece.span.end.clone(),
-        rows,
-        table: table_of(&spec),
-    };
-    let (root, schema) =
-        fragment_operators(&spec, Node::leaf(Box::new(reader)), &functions, &config)?;
+    // The dynamic filters known when the piece left its fragment (025 FR-052).
+    let reader = piece_reader(backend, &spec, &piece.span, &piece.filters, rows)?;
+    let (root, schema) = fragment_operators(&spec, Node::leaf(reader), &functions, &config)?;
     Ok((spec, root, schema, env))
+}
+
+/// The reader of `span` of the collection of `spec` with `backend`, at the mark `backend` reads at, a batch of `rows`
+/// rows a step (025 FR-052). Its scan evaluates the dynamic filters `filters` that are on its columns
+/// ([`DynamicFilter::on_scan`]) where it reads the documents, on their stored bytes, and passes over the blocks whose
+/// zone maps fall outside them, which count in `teseladb_sql_blocks_total{kind="pruned"}`; it drops the rows they
+/// rule out before the fragment's operators see them. A fragment that reads no column (a `count(*)`) reads the
+/// documents alone, as they come.
+fn piece_reader(
+    mut backend: ServerBackend,
+    spec: &FragmentSpec,
+    span: &KeySpan,
+    filters: &[DynamicFilter],
+    rows: usize,
+) -> Result<Box<dyn Operator>> {
+    let schema = read_schema(spec)?;
+    let table = table_of(spec);
+    if schema.fields().is_empty() {
+        let (next, end) = (Some(span.start.clone()), span.end.clone());
+        return Ok(Box::new(RangeReader { backend, schema, next, end, rows, table }));
+    }
+    let early: Vec<DynamicFilter> = filters.iter().filter_map(|f| f.on_scan(spec)).collect();
+    let mut parts: Vec<Value> =
+        early.iter().filter_map(|f| f.prefilter(&schema)).map(Value::from).collect();
+    let prefilter = match parts.len() {
+        0 => None,
+        1 => match parts.pop() {
+            Some(Value::Document(doc)) => Some(doc),
+            _ => None,
+        },
+        _ => Some(Document::new().with("$and", parts)),
+    };
+    // The filter compares the stored fields by their numbers in the collection's dictionary (003 FR-022).
+    let fields = match &prefilter {
+        Some(_) => {
+            documents_of(&mut backend, spec).and_then(|((_, id), _)| backend.field_numbers(id))
+        }
+        None => None,
+    };
+    let mut request = ScanRequest {
+        fields: schema.fields().iter().map(|field| field.name().clone()).collect(),
+        columns_serve: false,
+        limit: None,
+        prefilter,
+        pipeline: None,
+        unpack: None,
+    };
+    let reader: Rc<RefCell<dyn TableRead>> = Rc::new(RefCell::new(BackendRead(backend)));
+    let projection: Vec<usize> = (0..schema.fields().len()).collect();
+    let spans = vec![(span.start.clone(), span.end.clone())];
+    let open = |request: &ScanRequest, fields| {
+        let reader = Rc::clone(&reader);
+        TableScan::new(
+            reader,
+            Rc::clone(&schema),
+            &projection,
+            request,
+            spans.clone(),
+            ReadConcern::Local,
+            fields,
+        )
+    };
+    let scan = match open(&request, fields.clone()) {
+        Ok(scan) => scan,
+        // A query filter the stored documents cannot take: the scan reads without it, and the filters drop the rows.
+        Err(_) if request.prefilter.is_some() => {
+            request.prefilter = None;
+            open(&request, fields).map_err(from_command)?
+        }
+        Err(error) => return Err(from_command(error)),
+    };
+    let scan = scan.of_table(&table.0, &table.1);
+    Ok(Box::new(EarlyFiltered { scan, filters: early }))
+}
+
+/// The scan of a piece with the dynamic filters on its columns applied to each batch it reads (025 FR-052).
+#[derive(Debug)]
+struct EarlyFiltered {
+    scan: TableScan,
+    filters: Vec<DynamicFilter>,
+}
+
+impl Operator for EarlyFiltered {
+    fn step(&mut self, budget: &mut Budget, input: &mut Inputs, env: &StatementEnv) -> Step {
+        match self.scan.step(budget, input, env) {
+            Step::Output(batch) => {
+                match self.filters.iter().try_fold(batch, |batch, filter| filter.apply(&batch)) {
+                    // Every row of the batch ruled out: the scan goes on at the next step.
+                    Ok(batch) if batch.num_rows() == 0 => Step::Yield,
+                    Ok(batch) => Step::Output(batch),
+                    Err(error) => Step::Failed(error),
+                }
+            }
+            other => other,
+        }
+    }
+
+    fn schema(&self) -> SchemaRef {
+        self.scan.schema()
+    }
+
+    fn inputs(&self) -> usize {
+        0
+    }
+
+    fn name(&self) -> &'static str {
+        "RangeScan"
+    }
+
+    fn blocks_pruned(&self) -> u64 {
+        self.scan.blocks_pruned()
+    }
 }
 
 /// The collection of `spec` and the keys of its documents, from this node's catalogue.
@@ -810,7 +918,7 @@ impl FragmentHost for NodeHost {
         spec: &FragmentSpec,
         piece: &KeySpan,
         mark: Hlc,
-        _filters: &[DynamicFilter],
+        filters: &[DynamicFilter],
     ) -> Result<Node> {
         PIECES_HERE.fetch_add(1, Ordering::Relaxed);
         let tools = (&self.functions, &self.config);
@@ -824,15 +932,10 @@ impl FragmentHost for NodeHost {
         backend.set_view_reads_at_mark(true);
         // A statement with a read preference that reads replicas reads this node's replica (T074b).
         backend.set_replica_reads_at_mark(spec.statement.replica);
-        let reader = RangeReader {
-            backend,
-            schema: read_schema(spec)?,
-            next: Some(piece.start.clone()),
-            end: piece.end.clone(),
-            rows: self.batch_rows(spec),
-            table: table_of(spec),
-        };
-        Ok(fragment_operators(spec, Node::leaf(Box::new(reader)), &self.functions, &self.config)?.0)
+        // The dynamic filters the fragment has now: one that came while an earlier piece was read tightens this one
+        // (025 FR-052).
+        let reader = piece_reader(backend, spec, piece, filters, self.batch_rows(spec))?;
+        Ok(fragment_operators(spec, Node::leaf(reader), &self.functions, &self.config)?.0)
     }
 
     fn is_alive(&self, node: NodeId) -> bool {

@@ -133,3 +133,228 @@ fn the_rows_a_fragment_counts_are_those_its_dynamic_filters_let_through() {
     let top = fragment.counters().operators.last().copied().expect("a top operator");
     assert_eq!(top.rows, sent, "{:?}", fragment.counters());
 }
+
+/// The rows of a batch whose one column `c` is `data` that `filter` keeps.
+fn kept(filter: &DynamicFilter, data: ArrayRef) -> usize {
+    let schema = Rc::new(Schema::new(vec![Field::new("c", data.data_type().clone(), true)]));
+    let batch = RecordBatch::try_new(schema, vec![data]).expect("a batch");
+    filter.apply(&batch).expect("applied").num_rows()
+}
+
+/// 025 FR-052: a filter never drops a row a join could match. Its NULL bounds, NaNs and bounds of a type the column's
+/// values are not compared with as the join compared them are left out; a bound of another numeric type is cast
+/// without losing a row; an empty list (a build side without keys) keeps none; NULL keys never match.
+#[test]
+fn a_filter_never_drops_a_row_its_join_could_match() {
+    let ints: ArrayRef = Rc::new(Int64Array::from(vec![Some(1), Some(2), Some(3), None, Some(7)]));
+    let on = |low: Option<Literal>, high: Option<Literal>, values: Option<Vec<Literal>>| {
+        DynamicFilter { column: "c".into(), low, high, values }
+    };
+    // NULL bounds: nothing is known.
+    assert_eq!(kept(&on(Some(Literal::Null), Some(Literal::Null), None), Rc::clone(&ints)), 5);
+    // A NaN bound is no bound.
+    assert_eq!(kept(&on(Some(Literal::Float64(f64::NAN)), None, None), Rc::clone(&ints)), 5);
+    // Doubles over integers: the cast loses the fraction toward zero, so 1.5 ..= 3.5 keeps 1, 2 and 3 (more than the
+    // bounds, never less), and the NULL key goes.
+    let between = on(Some(Literal::Float64(1.5)), Some(Literal::Float64(3.5)), None);
+    assert_eq!(kept(&between, Rc::clone(&ints)), 3);
+    let negative = on(Some(Literal::Float64(-0.5)), Some(Literal::Float64(1.0)), None);
+    assert_eq!(kept(&negative, Rc::clone(&ints)), 1);
+    // Text bounds over numbers, numbers over text: the join compared them after a cast the filter does not know.
+    assert_eq!(kept(&on(Some(Literal::Utf8("5".into())), None, None), Rc::clone(&ints)), 5);
+    let texts: ArrayRef = Rc::new(StringArray::from(vec![Some("07"), Some("10"), None]));
+    assert_eq!(kept(&on(None, Some(Literal::Int64(8)), None), Rc::clone(&texts)), 3);
+    // A list with one value of another kind travels whole or not at all.
+    let mixed = on(None, None, Some(vec![Literal::Int64(2), Literal::Utf8("x".into())]));
+    assert_eq!(kept(&mixed, Rc::clone(&ints)), 5);
+    assert_eq!(
+        kept(&on(None, None, Some(vec![Literal::Int64(2), Literal::Int64(7)])), Rc::clone(&ints)),
+        2
+    );
+    // A build side without keys: no probe row matches.
+    assert_eq!(kept(&on(None, None, Some(Vec::new())), ints), 0);
+}
+
+/// The bounds of a build side travel as a filter on the probe side's column; a NaN or NULL bound does not travel,
+/// and the bounds of an empty build side keep no row.
+#[test]
+fn the_bounds_of_a_build_side_become_the_filter_of_its_probe_column() {
+    use teseladb_sqlexec::join::KeyBounds;
+    use teseladb_sqlplan::common::ScalarValue;
+    let bounds = KeyBounds {
+        column: "o_custkey".into(),
+        low: Some(ScalarValue::Int64(Some(4))),
+        high: Some(ScalarValue::Int64(Some(9))),
+        values: Some(vec![ScalarValue::Int64(Some(4)), ScalarValue::Int64(Some(9))]),
+    };
+    let filter = DynamicFilter::of_bounds(&bounds).expect("a filter");
+    assert_eq!(filter.column, "o_custkey");
+    assert_eq!((filter.low, filter.high), (Some(Literal::Int64(4)), Some(Literal::Int64(9))));
+    assert_eq!(filter.values, Some(vec![Literal::Int64(4), Literal::Int64(9)]));
+    let nan = KeyBounds {
+        column: "x".into(),
+        low: Some(ScalarValue::Float64(Some(f64::NAN))),
+        high: Some(ScalarValue::Float64(Some(f64::NAN))),
+        values: None,
+    };
+    assert_eq!(DynamicFilter::of_bounds(&nan), None);
+    let empty = KeyBounds { column: "x".into(), low: None, high: None, values: Some(Vec::new()) };
+    let none = DynamicFilter::of_bounds(&empty).expect("a filter that keeps none");
+    assert_eq!(none.apply(&batch_of("x", 10)).expect("applied").num_rows(), 0);
+}
+
+fn batch_of(column: &str, rows: i64) -> RecordBatch {
+    let schema = Rc::new(Schema::new(vec![Field::new(column, DataType::Int64, false)]));
+    let values: ArrayRef = Rc::new(Int64Array::from_iter_values(0..rows));
+    RecordBatch::try_new(schema, vec![values]).expect("a batch")
+}
+
+/// The partitions of a keyed stage each send the bounds of their part of the build side; the coordinator's union
+/// keeps every row any of them keeps, and a partition without keys adds nothing.
+#[test]
+fn the_union_of_the_partitions_bounds_keeps_what_each_keeps() {
+    let part = |low: i64, high: i64| DynamicFilter {
+        column: "k".into(),
+        low: Some(Literal::Int64(low)),
+        high: Some(Literal::Int64(high)),
+        values: Some(vec![Literal::Int64(low), Literal::Int64(high)]),
+    };
+    let empty =
+        DynamicFilter { column: "k".into(), low: None, high: None, values: Some(Vec::new()) };
+    let joined = part(10, 20).union(&part(3, 12)).union(&empty);
+    assert_eq!(
+        (joined.low.clone(), joined.high.clone()),
+        (Some(Literal::Int64(3)), Some(Literal::Int64(20)))
+    );
+    assert_eq!(
+        joined.values,
+        Some(vec![Literal::Int64(10), Literal::Int64(20), Literal::Int64(3), Literal::Int64(12)])
+    );
+    assert_eq!(empty.union(&part(1, 2)), part(1, 2));
+    // A partition whose bounds could not travel widens the union to every row.
+    let wide = DynamicFilter { column: "k".into(), low: None, high: None, values: None };
+    let all = part(1, 2).union(&wide);
+    assert_eq!((all.low, all.high, all.values), (None, None, None));
+    // What a partition sends names it; a filter of the coordinator names none.
+    let bytes = part(1, 2).encode_from(7).expect("encoded");
+    assert_eq!(DynamicFilter::part_of(&bytes), Some(7));
+    assert_eq!(DynamicFilter::decode("k", &bytes).expect("decoded"), part(1, 2));
+    assert_eq!(DynamicFilter::part_of(&part(1, 2).encode().expect("encoded")), None);
+}
+
+/// A fragment drops the rows a filter rules out where its scan reads them when the filter's column is a column of
+/// its scan, by its name or through a projection that only names it; never under a partial half or a limit, whose
+/// rows are not the scan's.
+#[test]
+fn a_filter_goes_down_to_the_scan_only_on_a_column_the_scan_reads() {
+    use teseladb_sqlexec::fragment::{ExprSpec, PartialSpec};
+    let bound = filter("n", Some(Literal::Int64(3)), None);
+    let plain = spec(OutKind::Gather, 1);
+    assert_eq!(bound.on_scan(&plain), Some(bound.clone()));
+    let mut renamed = plain.clone();
+    renamed.project = vec![("m".into(), ExprSpec::Column("n".into()))];
+    let on_m = DynamicFilter { column: "m".into(), ..bound.clone() };
+    assert_eq!(on_m.on_scan(&renamed), Some(bound.clone()));
+    let mut computed = plain.clone();
+    computed.project = vec![(
+        "m".into(),
+        ExprSpec::Call {
+            name: "+".into(),
+            args: vec![ExprSpec::Column("n".into()), ExprSpec::Literal(Literal::Int64(1))],
+        },
+    )];
+    assert_eq!(on_m.on_scan(&computed), None);
+    let mut limited = plain.clone();
+    limited.scan.limit = Some(10);
+    assert_eq!(bound.on_scan(&limited), None);
+    let mut partial = plain.clone();
+    partial.partial = Some(PartialSpec::TopK { order: Vec::new(), limit: 3 });
+    assert_eq!(bound.on_scan(&partial), None);
+    assert_eq!(filter("other", Some(Literal::Int64(3)), None).on_scan(&plain), None);
+}
+
+/// The bounds of a filter become the query filter of the scan, whose zone maps rule out blocks; a bound of a type
+/// the column is not compared with gives none.
+#[test]
+fn the_bounds_of_a_filter_become_the_query_filter_of_its_scan() {
+    use teseladb_bson::{Document, Value};
+    let schema = Schema::new(vec![
+        Field::new("n", DataType::Int64, true),
+        Field::new("s", DataType::Utf8, true),
+    ]);
+    let bounded = filter("n", Some(Literal::Int64(3)), Some(Literal::Int64(9)));
+    let want = Document::new().with(
+        "$and",
+        vec![
+            Value::from(Document::new().with("n", Document::new().with("$gte", 3_i64))),
+            Value::from(Document::new().with("n", Document::new().with("$lte", 9_i64))),
+        ],
+    );
+    assert_eq!(bounded.prefilter(&schema), Some(want));
+    let low = filter("n", Some(Literal::Int64(3)), None);
+    assert_eq!(
+        low.prefilter(&schema),
+        Some(Document::new().with("n", Document::new().with("$gte", 3_i64)))
+    );
+    assert_eq!(filter("s", Some(Literal::Int64(3)), None).prefilter(&schema), None);
+    assert_eq!(filter("missing", Some(Literal::Int64(3)), None).prefilter(&schema), None);
+}
+
+/// FR-052: a filter that comes while the first pieces of a fragment are away (FR-045) goes with every piece that
+/// leaves after it, and those pieces send no row outside it; the pieces that left before it are read without it, and
+/// the fragment loses no row the filter keeps.
+#[test]
+fn the_pieces_that_leave_after_a_filter_carry_it_and_send_only_what_it_keeps() {
+    let mut host = Host::new(10_000, 1_000).with_queue(usize::MAX);
+    let mut fragment =
+        FragmentRun::open(COORDINATOR, frame(&spec(OutKind::Gather, 1), 0), &mut host)
+            .expect("opened");
+    let mut exchange = Exchange::new(1, 1);
+    exchange.open(&mut fragment);
+    let env = sql_frag_host::env();
+    let step = |fragment: &mut FragmentRun, host: &mut Host, exchange: &mut Exchange| {
+        let mut out = Vec::new();
+        let progress = fragment.step(host, &env, 1_000, &mut out);
+        exchange.carry(fragment, out).expect("carried");
+        progress
+    };
+    // The first pieces leave before the filter.
+    let mut early = Vec::new();
+    while early.is_empty() {
+        step(&mut fragment, &mut host, &mut exchange);
+        early = host.take_queued();
+    }
+    assert!(early.iter().all(|piece| piece.filters.is_empty()));
+    let bound = filter("n", None, Some(Literal::Int64(4_999)));
+    let frame = SqlFrame::Filter {
+        statement: STATEMENT,
+        fragment: 0,
+        column: "n".into(),
+        filter: bound.encode().expect("encoded"),
+    };
+    fragment.on_frame(&frame).expect("taken");
+    let mut ended = None;
+    let mut after = 0;
+    for piece in early {
+        for out in host.read_away(&piece) {
+            fragment.on_piece(out);
+        }
+    }
+    for _ in 0..100_000 {
+        if let Progress::Ended(outcome) = step(&mut fragment, &mut host, &mut exchange) {
+            ended = Some(outcome);
+            break;
+        }
+        for piece in host.take_queued() {
+            assert_eq!(piece.filters, vec![bound.clone()], "a piece that left after the filter");
+            after += 1;
+            for out in host.read_away(&piece) {
+                fragment.on_piece(out);
+            }
+        }
+    }
+    assert_eq!(ended, Some(Outcome::Done));
+    assert!(after >= 8, "{after} pieces left after the filter");
+    // The pieces that left before it hold numbers under the bound: every number sent is one the filter keeps, once.
+    assert_eq!(exchange.numbers(), (0..5_000).collect::<Vec<_>>());
+}

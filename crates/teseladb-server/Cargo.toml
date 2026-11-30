@@ -239,6 +239,12 @@ harness = false
 name = "sql_pieces"
 harness = false
 
+# Its own `main`: nodes whose joins send the bounds of their build sides to the fragments of their probe sides, each
+# in a process of its own (the size of a piece is set for the process).
+[[test]]
+name = "sql_join_filters"
+harness = false
+
 [dependencies]
 teseladb-names = { workspace = true }
 teseladb-stages = { path = "../teseladb-stages" }
