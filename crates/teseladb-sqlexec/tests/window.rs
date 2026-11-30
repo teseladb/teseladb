@@ -98,6 +98,30 @@ fn a_window_gives_the_same_rows_under_any_budget_without_overrunning_it() {
 }
 
 #[test]
+fn a_bounded_frame_streams_a_partition_larger_than_the_memory_of_the_operator() {
+    let catalogue = Catalogue::operators();
+    let small = env().with_operator_memory_limit(16 * 1024);
+    let sql = "SELECT _id, sum(amount) OVER (ORDER BY _id ROWS BETWEEN 3 PRECEDING AND 2 FOLLOWING), row_number() OVER (ORDER BY _id), lag(_id, 2) OVER (ORDER BY _id) FROM events";
+    let (expected, _) = catalogue.run_in(sql, None, &env()).expect("a run");
+    let (out, stats) = catalogue.run_in(sql, Some(97), &small).expect("the frames are bounded");
+    assert_eq!(text_rows(&out), text_rows(&expected));
+    assert_eq!(stats.over_budget, 0, "{stats:?}");
+}
+
+#[test]
+fn a_partition_is_evaluated_over_several_steps_within_the_budget() {
+    let catalogue = Catalogue::operators();
+    let sql = "SELECT country, _id, sum(amount) OVER (PARTITION BY country ORDER BY ts, _id), rank() OVER (PARTITION BY country ORDER BY ts, _id) FROM events";
+    let (expected, _) = catalogue.run_with(sql, None).expect("a run");
+    for units in [7u64, 97] {
+        let (out, stats) = catalogue.run_with(sql, Some(units)).expect("a run");
+        assert_eq!(text_rows(&out), text_rows(&expected), "{units}");
+        assert_eq!(stats.over_budget, 0, "{units}: {stats:?}");
+        assert!(stats.most_units <= units + 1, "{units}: {stats:?}");
+    }
+}
+
+#[test]
 fn a_partition_over_the_memory_of_the_operator_fails_with_146() {
     let catalogue = Catalogue::operators();
     let small = env().with_operator_memory_limit(16 * 1024);
