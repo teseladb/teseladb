@@ -326,6 +326,74 @@ fn a_statement_reaches_the_node_for_everything_else() {
     m.shared = shared;
 }
 
+/// A statement of `SELECT 1`, with nothing to read.
+fn select_one() -> teseladb_wire::commands::sql::SqlJob {
+    use teseladb_wire::commands::sql::{SqlJob, scan::Snapshot};
+    SqlJob {
+        statement: teseladb_sql::statement::Analysed::parse_all("SELECT 1").unwrap().remove(0),
+        database: DB.to_owned(),
+        session: None,
+        parameters: Vec::new(),
+        tables: Vec::new(),
+        now_micros: 0,
+        seed: 0,
+        params: teseladb_wire::commands::server_params::SqlParams::default(),
+        user: None,
+        concern: teseladb_range::read::ReadConcern::Local,
+        reader: Box::new(Snapshot::default()),
+        explain: None,
+        introspection: None,
+        interrupt: None,
+    }
+}
+
+/// A statement's backend hands the node the archive and SQL state of the catalog and the node's
+/// SQL parameters and queue (025 FR-019, FR-038, FR-060, FR-061), and runs no statement of the
+/// native SQL: 263 inside a transaction (`contracts/sql-command.md`).
+#[test]
+fn a_statement_reaches_the_node_for_the_archive_and_the_sql_and_runs_no_sql_statement() {
+    use teseladb_bson::extjson;
+    use teseladb_meta::catalog::Namespace;
+    use teseladb_wire::commands::server_params::SqlParams;
+    use teseladb_wire::commands::txn::run_in_txn;
+    let mut m = node();
+    m.archive_ready = true;
+    let rule = extjson::parse(r#"{"collMod":"c","archive":{"field":"at","afterSeconds":60}}"#);
+    assert!(ok(&m.run(DB, rule.unwrap())));
+    let schema = extjson::parse(
+        r#"{"sqlSetSchema":"c","schema":{"version":1,"jsonSchema":{"bsonType":"object",
+            "properties":{"x":{"bsonType":"int"}}}}}"#,
+    );
+    assert!(ok(&m.run(DB, schema.unwrap())));
+    // A node whose peers do not all speak the SQL frames: the default would say they do.
+    m.old_sql_node = true;
+    let shared = std::mem::take(&mut m.shared);
+    let cmd = stmt(find(), 9, 1, true);
+    let f = fields("find", &cmd).unwrap().unwrap();
+    let r = run_in_txn(&mut m, &shared, ("find", DB, &cmd), f, |b| {
+        let ns = Namespace { db: DB.into(), coll: "c".into() };
+        let id = b.collection(&ns).unwrap().unwrap().id;
+        assert!(b.archive_state(id).is_some_and(|s| s.rule.is_some()), "the archive rule");
+        assert!(b.sql_schema(id).is_some(), "the SQL schema");
+        assert!(b.archive_ready(), "every node has --archive-url");
+        assert!(!b.sql_frames(), "the node's answer, not the default");
+        assert!(b.sql_place(&SqlParams::default()).unwrap().is_some(), "a place of the queue");
+        b.sql_shares_changed(&SqlParams::default());
+        let _ = (b.archive_bytes(0), b.sql_status(), b.archive_status());
+        assert!(b.sql_reader().is_none(), "no reader outside the transaction's mark");
+        let refused = b.sql_run(select_one()).unwrap_err();
+        assert_eq!(refused.code.code, 263, "{refused:?}");
+        assert_eq!(refused.errmsg, "Cannot run 'sql' in a multi-document transaction.");
+        let refused = b.sql_open(select_one()).err().expect("refused");
+        assert_eq!(refused.code.code, 263, "{refused:?}");
+        None
+    });
+    assert_eq!(r, None);
+    m.shared = shared;
+    assert_eq!((m.sql_places, m.sql_shares.len()), (1, 1), "both reached the node");
+    assert!(m.sql_interrupts.is_empty(), "no statement ran");
+}
+
 /// A commit whose answer is lost says so with `UnknownTransactionCommitResult`, and the driver's
 /// next commit gets the result.
 #[test]

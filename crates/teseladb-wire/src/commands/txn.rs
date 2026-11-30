@@ -339,6 +339,15 @@ pub fn refused(name: &str, cmd: &Document) -> Option<CommandError> {
     refuse(format!("Cannot run '{name}' in a multi-document transaction."))
 }
 
+/// The refusal of a statement of the native SQL inside a transaction (025
+/// `contracts/sql-command.md`), as [`refused`] answers the `sql` command sent as one.
+fn sql_in_transaction() -> CommandError {
+    CommandError::new(
+        OPERATION_NOT_SUPPORTED_IN_TRANSACTION,
+        "Cannot run 'sql' in a multi-document transaction.",
+    )
+}
+
 /// How a session's transaction is named in the reference server's messages.
 pub(super) fn session_name(lsid: u128) -> String {
     format!("{} - {ANONYMOUS_UID} -  - ", uuid_text(&lsid.to_be_bytes()))
@@ -1794,6 +1803,98 @@ impl Backend for TxnBackend<'_> {
 
     fn archive_status(&mut self) -> Option<Document> {
         self.inner.archive_status()
+    }
+
+    fn archive_state(&mut self, collection: u32) -> Option<teseladb_meta::archive::ArchiveState> {
+        self.inner.archive_state(collection)
+    }
+
+    fn archive_bytes(&mut self, tenant: u32) -> u64 {
+        self.inner.archive_bytes(tenant)
+    }
+
+    fn archive_ready(&mut self) -> bool {
+        self.inner.archive_ready()
+    }
+
+    fn sql_schema(&mut self, collection: u32) -> Option<teseladb_meta::catalog::SqlSchemaEntry> {
+        self.inner.sql_schema(collection)
+    }
+
+    /// A transaction runs no statement of the native SQL (025 `contracts/sql-command.md`: 263
+    /// inside a transaction): the statement would read at its own mark, not the transaction's,
+    /// and without its intents.
+    fn sql_run(&mut self, _job: super::sql::SqlJob) -> Result<super::sql::SqlAnswer, CommandError> {
+        Err(sql_in_transaction())
+    }
+
+    /// As [`Backend::sql_run`] inside a transaction: refused.
+    fn sql_open(
+        &mut self,
+        _job: super::sql::SqlJob,
+    ) -> Result<super::sql::SqlOpened, CommandError> {
+        Err(sql_in_transaction())
+    }
+
+    /// A statement of the native SQL opened outside the transaction gives no rows inside it.
+    fn sql_more(
+        &mut self,
+        _rows: &super::sql::SqlRows,
+        _want: super::sql::SqlWant,
+        _limits: super::sql::SqlLimits,
+    ) -> Result<super::sql::SqlPart, CommandError> {
+        Err(sql_in_transaction())
+    }
+
+    /// The node's reader reads the ranges' published views, outside the transaction's mark and
+    /// intents: none inside it.
+    fn sql_reader(&mut self) -> Option<Box<dyn super::sql::scan::TableRead>> {
+        None
+    }
+
+    fn sql_frames(&mut self) -> bool {
+        self.inner.sql_frames()
+    }
+
+    /// The SQL schema of a collection is no change of the transaction, as the names of a
+    /// dictionary of field names are not (025 FR-019): it goes to Group 0 as outside one.
+    fn propose_sql_schema(
+        &mut self,
+        collection: u32,
+        expected_version: u64,
+        schema: Option<teseladb_meta::sql_schema::SqlSchemaRecord>,
+        request: u64,
+    ) -> Result<(), CommandError> {
+        self.inner.propose_sql_schema(collection, expected_version, schema, request)
+    }
+
+    fn sql_place(
+        &mut self,
+        params: &super::server_params::SqlParams,
+    ) -> Result<Option<super::sql::SqlPlace>, CommandError> {
+        self.inner.sql_place(params)
+    }
+
+    fn sql_status(&mut self) -> Option<Document> {
+        self.inner.sql_status()
+    }
+
+    fn sql_shares_changed(&mut self, params: &super::server_params::SqlParams) {
+        self.inner.sql_shares_changed(params);
+    }
+
+    /// A column block holds what the range committed, read at the range's mark: a transaction
+    /// reads at its own mark with its intents and held writes, so it declines and the caller
+    /// reads the span with [`Backend::scan_matching`], which reads through [`Backend::scan`].
+    fn scan_columns(
+        &mut self,
+        _span: (&[u8], &[u8]),
+        _examine: usize,
+        _concern: ReadConcern,
+        _filter: (&mut super::Keep<'_>, &dyn Fn(&dyn teseladb_keys::zone::Zones) -> bool),
+        _want: &std::sync::Arc<[String]>,
+    ) -> Result<Option<super::sql::scan::Part>, CommandError> {
+        Ok(None)
     }
 
     fn partitions_at(
