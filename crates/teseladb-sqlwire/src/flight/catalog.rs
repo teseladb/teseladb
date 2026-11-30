@@ -183,6 +183,7 @@ pub fn schema(command: &Command) -> Option<Schema> {
             Field::new("update_rule", DataType::UInt8, false),
             Field::new("delete_rule", DataType::UInt8, false),
         ],
+        Command::GetXdbcTypeInfo { .. } => super::xdbc::fields(),
         _ => return None,
     };
     Some(Schema::new(fields))
@@ -287,6 +288,7 @@ pub fn batch(command: &Command, engine: &mut dyn FlightEngine) -> Result<RecordB
                 ],
             )
         }
+        Command::GetXdbcTypeInfo { data_type } => super::xdbc::batch(*data_type),
         // The node declares no foreign keys: none references a table, and a table references none.
         Command::GetExportedKeys(_)
         | Command::GetImportedKeys(_)
