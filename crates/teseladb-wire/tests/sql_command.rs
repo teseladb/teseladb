@@ -331,6 +331,36 @@ fn the_errors_carry_the_codes_of_the_contract() {
     assert_eq!(code(&mut m, sql("SELECT 1")), 59, "the command does not exist");
 }
 
+/// Lane R8: through the dispatcher, a `find` read `linearizable` on a secondary answers `NotWritablePrimary` (10107)
+/// after its authorization; the `sql` command with the same arguments runs (its statement reads the leaders, FR-081).
+#[test]
+fn a_linearizable_find_on_a_secondary_is_refused_and_the_sql_command_reads_the_leaders() {
+    let mut m = with_orders();
+    let r = m.run(
+        "shop",
+        json(
+            r#"{"find":"orders","readConcern":{"level":"linearizable"},
+                "$readPreference":{"mode":"secondary"}}"#,
+        ),
+    );
+    assert_eq!(r.get("code"), Some(&Value::Int32(10107)), "{r:?}");
+    assert_eq!(r.get("codeName"), Some(&Value::from("NotWritablePrimary")), "{r:?}");
+    assert_eq!(
+        r.get("errmsg"),
+        Some(&Value::from("cannot satisfy linearizable read concern on non-primary node")),
+        "{r:?}"
+    );
+    ok(
+        &mut m,
+        r#"{"find":"orders","readConcern":{"level":"linearizable"},"$readPreference":{"mode":"primary"}}"#,
+    );
+    ok(
+        &mut m,
+        r#"{"sql":"SELECT count(*) AS n FROM orders","readConcern":{"level":"linearizable"},
+            "$readPreference":{"mode":"secondary"}}"#,
+    );
+}
+
 /// FR-023 (lane R8): the measurements of a time series, which the command reads before the statement runs, are read
 /// at a mark fixed then, which the statement's other tables are read at too: not at the latest of each read.
 #[test]

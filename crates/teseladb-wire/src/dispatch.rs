@@ -395,6 +395,8 @@ fn command<B: Backend + ?Sized>(
     api_version::check_strict(&req.command, name, &api)?;
     crate::internal_fields::check_privileged(req, canonical(name))?;
     let own_limit = generic.max_time_ms;
+    // Answered after the authorization, as the secondary the reference router targets answers it.
+    let linearizable_refused = crate::generic::linearizable_on_secondary(name, &generic);
     if let Some((backend, _)) = cmds.as_mut() {
         backend.set_read_preference(generic.read_pref);
     }
@@ -423,6 +425,10 @@ fn command<B: Backend + ?Sized>(
         }
         _ => None,
     };
+    // A `linearizable` read sent to a secondary, after the authorization (lane R8).
+    if let (Some(_), Some(e)) = (cmds.as_ref(), linearizable_refused) {
+        return Err(e);
+    }
     // A command a transaction cannot run, after its arguments and its authorization (008 T019,
     // measured on the reference router 9.0.4).
     if let (Some(_), Some(e)) = (cmds.as_ref(), txn::refused(name, &req.command)) {
