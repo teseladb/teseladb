@@ -123,10 +123,11 @@ impl ExchangeSender {
         self.max_frame_bytes = bytes.max(1);
     }
 
-    /// The receiver of `partition` grants `bytes`.
+    /// The receiver of `partition` grants `bytes`; a partition the sender does not have grants nothing. The credit
+    /// comes from another node: it saturates rather than overflowing.
     pub fn grant(&mut self, partition: usize, bytes: u64) {
         if let Some(outlet) = self.outlets.get_mut(partition) {
-            outlet.credit += bytes;
+            outlet.credit = outlet.credit.saturating_add(bytes);
             outlet.whole = outlet.whole.max(outlet.credit);
         }
     }

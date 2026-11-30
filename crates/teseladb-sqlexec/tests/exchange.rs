@@ -529,6 +529,17 @@ fn a_frame_after_its_senders_end_ends_the_statement() {
 }
 
 #[test]
+fn credit_granted_past_the_largest_number_saturates_and_a_grant_to_no_partition_is_ignored() {
+    let mut sender = sender(0, Partitioning::Gather, 1);
+    sender.grant(0, u64::MAX);
+    sender.grant(0, u64::MAX);
+    sender.grant(1, u64::MAX);
+    sender.grant(usize::MAX, 1);
+    sender.push(0, &numbers(1000, 1000)[0]).expect("pushed");
+    assert!(sender.next_frame().is_some(), "the saturated credit lets the frame go");
+}
+
+#[test]
 fn a_mark_of_the_end_of_chunks_that_does_not_end_its_sender_ends_the_statement() {
     let mut end = one_chunk_and_end().pop().expect("the end");
     end.last_of_sender = false;
