@@ -99,9 +99,11 @@ pub enum Answer {
     Messages(Vec<Vec<u8>>),
     /// A stream of `FlightData`, taken message by message so that a large result is not held whole.
     Stream(FlightStream),
-    /// `CancelFlightInfo`: the server stops each `DoGet` of the connection whose ticket is among `tickets`, then
-    /// sends `reply` with the status `OK`. A statement runs only while its `DoGet` streams, so once those stop the
-    /// flight's work is done: the reply says `CANCELLED` whether one was running or not.
+    /// `CancelFlightInfo`: the server stops each `DoGet` of the connection whose ticket is among `tickets` and that
+    /// the same user of the same tenant signed in (a ticket carries guessable text), then sends `reply` with the
+    /// status `OK`. A statement runs only while its `DoGet` streams, so once those stop the flight's work is done:
+    /// the reply says `CANCELLED` whether one was running or not, which is what Flight SQL's `CancelStatus` asks
+    /// of a cancellation that is complete, and tells nothing of other users' statements.
     Cancel {
         /// The tickets of the flight's endpoints.
         tickets: Vec<Vec<u8>>,

@@ -237,8 +237,9 @@ struct Ctx {
     free: Pin<Rc<ConditionVariable>>,
     /// The cancellation of each call running, by stream.
     cancels: RefCell<BTreeMap<u32, Arc<AtomicBool>>>,
-    /// The ticket of each `DoGet` streaming, by stream, which `CancelFlightInfo` stops by its tickets.
-    tickets: RefCell<BTreeMap<u32, Vec<u8>>>,
+    /// The ticket of each `DoGet` streaming and who signed it in, by stream, which `CancelFlightInfo` of the same
+    /// user stops by its tickets ([`may_cancel`]).
+    tickets: RefCell<BTreeMap<u32, Fetching>>,
     /// The tenants the connection counts for: each call's credential counts it in its own tenant once (FR-079).
     counted: RefCell<BTreeSet<u32>>,
     ended: Cell<bool>,
@@ -541,15 +542,31 @@ fn refused(status: u16) -> Status {
 
 /// Stops each `DoGet` of the connection whose ticket is among `tickets` (`CancelFlightInfo`): its stream ends with
 /// `CANCELLED` at its next message and its cursor is killed.
-fn cancel_tickets(ctx: &Ctx, tickets: &[Vec<u8>]) {
+fn cancel_tickets(ctx: &Ctx, tickets: &[Vec<u8>], caller: &Signer) {
     let cancels = ctx.cancels.borrow();
-    for (id, ticket) in ctx.tickets.borrow().iter() {
-        if tickets.contains(ticket)
+    for (id, fetching) in ctx.tickets.borrow().iter() {
+        if may_cancel(fetching, tickets, caller)
             && let Some(cancel) = cancels.get(id)
         {
             cancel.store(true, Ordering::Relaxed);
         }
     }
+}
+
+/// Who signed a call in: its tenant and user, `None` on a node without credentials.
+type Signer = Option<(u32, teseladb_auth::users::UserName)>;
+
+/// A `DoGet` streaming: its ticket and who signed it in.
+type Fetching = (Vec<u8>, Signer);
+
+/// Whether a `CancelFlightInfo` of `caller` naming `tickets` stops the `DoGet` `streaming`. Only the connection's own
+/// `DoGet` calls are looked at (the tickets are kept per connection), and among them only those signed in by the same
+/// user of the same tenant: a ticket carries its statement's text, which anyone could guess, and the calls of one
+/// connection may carry the credentials of different users, so the ticket alone does not let one stop another's
+/// statement.
+fn may_cancel(fetching: &Fetching, tickets: &[Vec<u8>], caller: &Signer) -> bool {
+    let (ticket, owner) = fetching;
+    tickets.contains(ticket) && owner == caller
 }
 
 /// The ticket a `DoGet` call carries, kept while it streams so that `CancelFlightInfo` finds it.
@@ -607,6 +624,7 @@ fn answer(ctx: &Ctx, id: u32, request: &Request) -> Answered {
         return Answered::Failed(status);
     }
     let db = teseladb_rest::api::header(request, DATABASE_HEADER).unwrap_or(NO_DATABASE).to_owned();
+    let signer = exec.signed_in();
     let mut engine = NodeFlight {
         exec: Rc::new(RefCell::new(exec)),
         db,
@@ -617,12 +635,14 @@ fn answer(ctx: &Ctx, id: u32, request: &Request) -> Answered {
     match answered {
         Ok(Answer::Messages(m)) => Answered::Messages(m),
         Ok(Answer::Cancel { tickets, reply }) => {
-            cancel_tickets(ctx, &tickets);
+            // The reply is `CANCELLED` whether a `DoGet` was stopped or not: once none of the caller's runs, nothing
+            // of the flight is left, and the answer tells nothing of other users' statements.
+            cancel_tickets(ctx, &tickets, &signer);
             Answered::Messages(reply)
         }
         Ok(Answer::Stream(stream)) => {
             if let Some(ticket) = ticket_of(&call) {
-                ctx.tickets.borrow_mut().insert(id, ticket);
+                ctx.tickets.borrow_mut().insert(id, (ticket, signer));
             }
             Answered::Stream(Rc::new(RefCell::new(Some(Streaming { stream, _engine: engine }))))
         }
@@ -1003,6 +1023,34 @@ mod tests {
         let refused =
             grpc::call_of(&request, grpc::DEFAULT_MAX_INCOMING).expect_err("the old limit");
         assert_eq!(refused.code, Code::ResourceExhausted);
+    }
+
+    /// A ticket carries its statement's text, which anyone could guess: `CancelFlightInfo` stops a `DoGet` of its
+    /// connection only when the same user of the same tenant signed both in, never another user's or another
+    /// tenant's of the same name, and never a `DoGet` of another ticket.
+    #[test]
+    fn cancel_flight_info_stops_only_the_callers_own_do_get() {
+        use teseladb_auth::users::UserName;
+        let user = |tenant: u32, name: &str| Some((tenant, UserName::new(name, "admin")));
+        let ticket = b"SELECT * FROM orders".to_vec();
+        let running = (ticket.clone(), user(7, "ana"));
+        let named = [ticket.clone()];
+        assert!(may_cancel(&running, &named, &user(7, "ana")), "the same user stops it");
+        assert!(!may_cancel(&running, &named, &user(7, "eva")), "another user does not");
+        assert!(
+            !may_cancel(&running, &named, &user(9, "ana")),
+            "nor the same name in another tenant"
+        );
+        assert!(!may_cancel(&running, &named, &None), "nor a call with no credential");
+        assert!(
+            !may_cancel(&running, &[b"SELECT 1".to_vec()], &user(7, "ana")),
+            "nor another ticket"
+        );
+        let open_node = (ticket, None);
+        assert!(
+            may_cancel(&open_node, &named, &None),
+            "a node without credentials: the connection's own"
+        );
     }
 
     #[test]
