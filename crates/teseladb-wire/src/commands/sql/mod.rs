@@ -1431,7 +1431,7 @@ pub fn rows_of(batch: &Batch, columns: &[(String, String)]) -> Result<Vec<Docume
 }
 
 /// The field of a document of a statement's cursor asked for as Arrow ([`SqlWant::arrow`]): the bytes of messages of
-/// the Arrow stream, each with its marker and its length, as the stream writes them (`contracts/http-arrow-flight.md`).
+/// the Arrow stream, each with its marker and its length, as the stream writes them (the contract of the HTTP and Flight SQL ports).
 pub const ARROW_BYTES: &str = "ipc";
 /// The most bytes of messages a document carries: a batch whose messages pass it goes in two halves, so that a
 /// document stays under the largest document of 16 MiB.
@@ -1457,7 +1457,7 @@ pub fn arrow_bytes(doc: &Document) -> Option<&[u8]> {
 /// The schema of the Arrow messages of a result of `schema`: its fields, with their types, nullability and metadata,
 /// named with the unique names of `columns` ([`columns_of`]), as the rows' keys are (FR-074, FR-076).
 #[must_use]
-pub fn arrow_schema(schema: &Schema, columns: &[(String, String)]) -> SchemaRef {
+pub fn stream_schema(schema: &Schema, columns: &[(String, String)]) -> SchemaRef {
     let fields: Vec<teseladb_columns::datatypes::Field> = schema
         .fields()
         .iter()
@@ -1467,7 +1467,7 @@ pub fn arrow_schema(schema: &Schema, columns: &[(String, String)]) -> SchemaRef 
     Rc::new(Schema::new(fields))
 }
 
-/// The document of the schema message of a result of Arrow schema `schema` ([`arrow_schema`]): the first a cursor
+/// The document of the schema message of a result of Arrow schema `schema` ([`stream_schema`]): the first a cursor
 /// asked for as Arrow gives.
 ///
 /// # Errors
@@ -1509,11 +1509,11 @@ pub struct SqlShape {
 }
 
 impl SqlShape {
-    /// The shape of a result of `schema` ([`columns_of`], [`arrow_schema`]).
+    /// The shape of a result of `schema` ([`columns_of`], [`stream_schema`]).
     #[must_use]
     pub fn of(schema: &Schema) -> SqlShape {
         let columns = columns_of(schema);
-        let arrow = arrow_schema(schema, &columns);
+        let arrow = stream_schema(schema, &columns);
         SqlShape { columns, arrow, schema_given: false }
     }
 

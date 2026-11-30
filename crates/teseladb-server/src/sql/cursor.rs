@@ -197,7 +197,7 @@ fn rows_of_plan(
         Opened::Answer(answer) => {
             // Rows made as documents while the plan was made: in Arrow they take the types the ports announce.
             let columns = port_columns(&answer.columns);
-            let shape = SqlShape::with(answer.columns, ports::arrow_schema(&columns));
+            let shape = SqlShape::with(answer.columns, ports::columns_schema(&columns));
             (shape, Rows::Documents(answer.rows.into(), columns))
         }
         Opened::Batches { schema, batches } => {
