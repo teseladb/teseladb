@@ -124,3 +124,92 @@ fn the_steps_of_the_statements_show_as_a_histogram_of_each_shard_in_the_metrics(
     assert!(text.lines().any(|l| l.starts_with("teseladb_sql_cursors_open ")), "{text}");
     node.stop();
 }
+
+/// The sample `name` (with its labels, if any) of `text`.
+fn sample(text: &str, name: &str) -> f64 {
+    text.lines()
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.trim().parse().ok())
+        .unwrap_or_else(|| panic!("{name} in {text}"))
+}
+
+/// Documents of about 8 KiB each, so that what a statement gives passes the least credit many times over.
+fn wide(range: std::ops::Range<i32>) -> teseladb_bson::Value {
+    let pad = "x".repeat(8 << 10);
+    teseladb_bson::Value::Array(
+        range
+            .map(|i| {
+                teseladb_bson::Value::Document(
+                    Document::new().with("_id", i).with("v", i).with("pad", pad.as_str()),
+                )
+            })
+            .collect(),
+    )
+}
+
+/// 025 FR-047, FR-086: a statement whose leaf fragments run on the cores of a node and send more rows than the least
+/// credit moves, in `/metrics`, the bytes of the exchange between cores, the waits of its senders for credit and the
+/// leaf fragments that ended well; the series of the exchange between nodes is there beside them.
+#[test]
+fn the_exchange_between_cores_its_credit_waits_and_the_fragments_ended_show_in_the_metrics() {
+    use teseladb_server::sql::metrics::{FragmentResult, credit_waits, fragments_ended};
+    let cfg = NodeConfig {
+        cores: Some(4),
+        admin_listen: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+        ..config(Vec::new())
+    };
+    let node = Node::start(cfg, DiskPlace::Memory, None).expect("a node");
+    assert!(node.wait_ready(READY));
+    let mut c = Client::new(&node);
+    for from in (0..4000).step_by(250) {
+        let insert =
+            Document::new().with("insert", "wide").with("documents", wide(from..from + 250));
+        assert!(ok(&c.run(DB, insert)));
+    }
+    // The least credit the parameter takes: 1 MiB, while the statement gives about 32 MiB.
+    let least = teseladb_wire::commands::server_params::SQL_EXCHANGE_CREDIT_LEAST;
+    let set = Document::new().with("setParameter", 1_i32).with("sqlExchangeCreditBytes", least);
+    assert!(ok(&c.run("admin", set)));
+    let admin = node.admin_addr().expect("the admin port").to_string();
+    let before = metrics(&admin);
+    let (fragments, waits) = (fragments_ended(FragmentResult::Ok), credit_waits());
+    let r =
+        c.run(DB, Document::new().with("sql", "SELECT _id, pad FROM wide").with("batchSize", 100));
+    assert!(ok(&r), "{r:?}");
+    let Some(teseladb_bson::Value::Document(cursor)) = r.get("cursor") else { panic!("{r:?}") };
+    let mut id = cursor.get("id").cloned().expect("a cursor id");
+    let mut rows = common::batch(&r, "firstBatch").len();
+    while id != teseladb_bson::Value::Int64(0) {
+        let more = Document::new()
+            .with("getMore", id.clone())
+            .with("collection", "$cmd.sql")
+            .with("batchSize", 100);
+        let r = c.run(DB, more);
+        assert!(ok(&r), "{r:?}");
+        rows += common::batch(&r, "nextBatch").len();
+        let Some(teseladb_bson::Value::Document(cursor)) = r.get("cursor") else { panic!("{r:?}") };
+        id = cursor.get("id").cloned().expect("a cursor id");
+    }
+    assert_eq!(rows, 4000);
+    assert!(fragments_ended(FragmentResult::Ok) > fragments, "no leaf fragment ended well");
+    assert!(
+        credit_waits() > waits,
+        "no sender waited for credit with 1 MiB of it and 32 MiB to send"
+    );
+    let after = metrics(&admin);
+    for name in [
+        "teseladb_sql_exchange_bytes_total{scope=\"core\"}",
+        "teseladb_sql_exchange_credit_waits_total",
+        "teseladb_sql_fragments_total{result=\"ok\"}",
+    ] {
+        assert!(sample(&after, name) > sample(&before, name), "{name} did not grow: {after}");
+    }
+    for name in [
+        "teseladb_sql_exchange_bytes_total{scope=\"node\"}",
+        "teseladb_sql_fragments_total{result=\"cancelled\"}",
+        "teseladb_sql_fragments_total{result=\"error\"}",
+        "teseladb_sql_fragment_retries_total",
+    ] {
+        assert!(sample(&after, name) >= 0.0, "{name} in {after}");
+    }
+    node.stop();
+}

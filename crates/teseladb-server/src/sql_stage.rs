@@ -325,6 +325,7 @@ fn drive(
     let mut stepper = Stepper::new();
     let mut chunk: u32 = 0;
     let mut finished = false;
+    let mut credit_waiting = false;
     loop {
         while let Some((from, heard)) = inbox.try_recv() {
             if !partition.on_frame(from, heard)? {
@@ -338,7 +339,13 @@ fn drive(
         if crate::clock::wall_ms() >= frame.deadline_ms {
             return Err(max_time_expired("the statement's deadline passed in a keyed stage"));
         }
-        let mut parked = finished || !partition.sender.wants_chunks();
+        // A wait of the sender for credit counts once, when it starts (FR-086).
+        let no_credit = !finished && !partition.sender.wants_chunks();
+        if no_credit && !credit_waiting {
+            crate::sql::metrics::credit_wait();
+        }
+        credit_waiting = no_credit;
+        let mut parked = finished || no_credit;
         if !parked {
             let mut budget = Budget::new(units);
             // The step and what it spills count in the node's metrics as a statement's own steps do (FR-086).

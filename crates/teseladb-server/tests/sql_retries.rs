@@ -84,6 +84,37 @@ fn a_leader_change_in_the_middle_repeats_no_row_and_loses_none() {
     assert_eq!(numbers.len() + taken_before, 10_000, "no row lost");
 }
 
+/// 025 FR-086: the coordinator counts each retry where it sends the fragment again, and the attempt that ends counts
+/// by its result, in the text the node's `/metrics` writes (`teseladb_sql_fragment_retries_total`,
+/// `teseladb_sql_fragments_total{result}`), after the same simulated leader change as the test above.
+#[test]
+fn a_retry_and_the_end_of_its_attempt_count_in_the_node_s_metrics() {
+    use teseladb_server::sql::metrics::{
+        FragmentResult, fragment_retries, fragments_ended, render,
+    };
+    let sample = |text: &str, name: &str| -> f64 {
+        text.lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.trim().parse().ok())
+            .unwrap_or_else(|| panic!("{name} in {text}"))
+    };
+    let mut before = String::new();
+    render(&mut before);
+    let (retries, done) = (fragment_retries(), fragments_ended(FragmentResult::Ok));
+    let mut coordination = Coordination::new(STATEMENT);
+    let mut exchange = Exchange::new(2, 1);
+    let _old = first_attempt(&mut coordination, &mut exchange, 35);
+    let retry = coordination.leader_moved(0, NEW_LEADER);
+    second_attempt(opened(&retry, NEW_LEADER), &mut Host::new(10_000, 1_000), &mut exchange);
+    assert!(fragment_retries() > retries, "the retry was not counted");
+    assert!(fragments_ended(FragmentResult::Ok) > done, "the second attempt's end was not counted");
+    let mut after = String::new();
+    render(&mut after);
+    let name = "teseladb_sql_fragment_retries_total";
+    assert!(sample(&after, name) > sample(&before, name), "{after}");
+    let ok = "teseladb_sql_fragments_total{result=\"ok\"}";
+    assert!(sample(&after, ok) > sample(&before, ok), "{after}");
+}
+
 #[test]
 fn the_fall_of_a_node_runs_its_fragments_again_on_their_new_leaders() {
     let mut coordination = Coordination::new(STATEMENT);

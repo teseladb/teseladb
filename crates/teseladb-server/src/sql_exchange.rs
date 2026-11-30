@@ -334,6 +334,8 @@ pub struct ExchangeCounters {
     pub bytes_out: u64,
     /// Frames dropped: of an ended statement, or over the bound of those waiting.
     pub dropped: u64,
+    /// Bytes of rows handed from one core of the node to another.
+    pub bytes_cores: u64,
 }
 
 static FRAMES_IN: AtomicU64 = AtomicU64::new(0);
@@ -341,6 +343,7 @@ static BYTES_IN: AtomicU64 = AtomicU64::new(0);
 static FRAMES_OUT: AtomicU64 = AtomicU64::new(0);
 static BYTES_OUT: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
+static BYTES_CORES: AtomicU64 = AtomicU64::new(0);
 
 /// The node's counters of the exchange.
 pub fn counters() -> ExchangeCounters {
@@ -350,6 +353,7 @@ pub fn counters() -> ExchangeCounters {
         frames_out: FRAMES_OUT.load(Ordering::Relaxed),
         bytes_out: BYTES_OUT.load(Ordering::Relaxed),
         dropped: DROPPED.load(Ordering::Relaxed),
+        bytes_cores: BYTES_CORES.load(Ordering::Relaxed),
     }
 }
 
@@ -379,10 +383,16 @@ pub fn set_opener(opener: Opener) {
     *OPENER.lock().unwrap_or_else(PoisonError::into_inner) = Some(opener);
 }
 
-/// Takes `frame` from `from`: called by the core that read it.
+/// Takes `frame` from node `from`: called by the core that read it from its connection, so its bytes crossed
+/// between nodes.
 pub fn deliver(from: NodeId, frame: SqlFrame) {
     FRAMES_IN.fetch_add(1, Ordering::Relaxed);
     BYTES_IN.fetch_add(rows_len(&frame), Ordering::Relaxed);
+    route_here(from, frame);
+}
+
+/// Hands `frame` to the endpoints of this node it is for.
+fn route_here(from: NodeId, frame: SqlFrame) {
     let route = router().route(from, frame.clone());
     match route {
         Route::To { shard, mailbox } => post(shard, mailbox, from, frame),
@@ -407,11 +417,11 @@ pub fn deliver(from: NodeId, frame: SqlFrame) {
     }
 }
 
-/// Sends `frame` from node `me` to node `to`. A frame for `me` is delivered here; one for another node goes to the
-/// core of the caller's shard (or core 0), which writes it on its connection.
+/// Sends `frame` from node `me` to node `to`. A frame for `me` is handed here, without crossing between nodes; one
+/// for another node goes to the core of the caller's shard (or core 0), which writes it on its connection.
 pub fn send(me: NodeId, to: NodeId, frame: SqlFrame) -> bool {
     if to == me {
-        deliver(me, frame);
+        route_here(me, frame);
         return true;
     }
     let bytes = rows_len(&frame);
@@ -486,6 +496,8 @@ thread_local! {
 }
 
 fn post(shard: u32, mailbox: u64, from: NodeId, frame: SqlFrame) {
+    // The rows cross between cores when the mailbox is on another shard than the thread that hands them.
+    let crossing = if wait::this_shard() == Some(shard) { 0 } else { rows_len(&frame) };
     let posted = wait::post(
         shard,
         Box::new(move || {
@@ -497,7 +509,9 @@ fn post(shard: u32, mailbox: u64, from: NodeId, frame: SqlFrame) {
             });
         }),
     );
-    if !posted {
+    if posted {
+        BYTES_CORES.fetch_add(crossing, Ordering::Relaxed);
+    } else {
         DROPPED.fetch_add(1, Ordering::Relaxed);
     }
 }

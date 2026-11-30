@@ -342,6 +342,8 @@ pub struct FragmentRun {
     away: BTreeMap<u32, Away>,
     /// The error a piece read away failed with: the fragment ends with it at its next step.
     away_error: Option<CodedError>,
+    /// Whether its sender is waiting for credit now: a wait counts once, when it starts (FR-086).
+    credit_waiting: bool,
 }
 
 impl Drop for FragmentRun {
@@ -426,7 +428,30 @@ impl FragmentRun {
             ended: None,
             away: BTreeMap::new(),
             away_error: None,
+            credit_waiting: false,
         })
+    }
+
+    /// Notes whether its sender waits for credit now, counting each wait once, when it starts
+    /// (`teseladb_sql_exchange_credit_waits_total`).
+    fn note_credit(&mut self, waiting: bool) {
+        if waiting && !self.credit_waiting {
+            crate::sql::metrics::credit_wait();
+        }
+        self.credit_waiting = waiting;
+    }
+
+    /// Ends it with `outcome`, counting the end once by its result (`teseladb_sql_fragments_total{result}`).
+    fn record_end(&mut self, outcome: Outcome) {
+        use crate::sql::metrics::{FragmentResult, fragment_ended};
+        if self.ended.is_none() {
+            fragment_ended(match outcome {
+                Outcome::Done => FragmentResult::Ok,
+                Outcome::Cancelled => FragmentResult::Cancelled,
+                Outcome::Failed(_) => FragmentResult::Error,
+            });
+        }
+        self.ended = Some(outcome);
     }
 
     /// The same fragment, its operators spilling to `store` (the node's temporary store on the shard it runs on).
@@ -541,7 +566,7 @@ impl FragmentRun {
             SqlFrame::Filter { column, filter, .. } => {
                 self.filters.push(DynamicFilter::decode(column, filter)?);
             }
-            SqlFrame::End { .. } => self.ended = Some(Outcome::Cancelled),
+            SqlFrame::End { .. } => self.record_end(Outcome::Cancelled),
             _ => {}
         }
         Ok(())
@@ -558,7 +583,7 @@ impl FragmentRun {
         self.current = None;
         self.store.clear();
         self.away.clear();
-        self.ended = Some(outcome.clone());
+        self.record_end(outcome.clone());
         Progress::Ended(outcome)
     }
 
@@ -592,7 +617,9 @@ impl FragmentRun {
         }
         self.flush(out);
         if self.finished {
-            if self.sender.waiting_frames() > 0 {
+            let waiting = self.sender.waiting_frames() > 0;
+            self.note_credit(waiting);
+            if waiting {
                 return Progress::Waiting;
             }
             let done = done_frame(self.frame.statement, self.frame.fragment, SqlEndReason::Done);
@@ -626,7 +653,9 @@ impl FragmentRun {
                 self.finished = true;
                 return Ok(Progress::Working);
             }
-            if !self.sender.wants_chunks() || self.away.len() >= MOST_PIECES_AWAY {
+            let no_credit = !self.sender.wants_chunks();
+            self.note_credit(no_credit);
+            if no_credit || self.away.len() >= MOST_PIECES_AWAY {
                 return Ok(Progress::Waiting);
             }
             let number = self.next_piece as u32;
@@ -923,6 +952,7 @@ impl Coordination {
         leaf.frame.attempt += 1;
         leaf.node = node;
         self.retries += 1;
+        crate::sql::metrics::fragment_retried();
         // The old attempt ends, and so do its chunks not whole at the receivers, which grant the next attempt.
         let mut nodes: BTreeSet<NodeId> =
             leaf.frame.outputs.iter().map(|destination| destination.node).collect();
