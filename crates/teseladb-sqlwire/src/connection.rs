@@ -543,7 +543,17 @@ impl Connection {
     ) -> Result<Outcome, SqlError> {
         self.cancelled = false;
         let session = self.session.as_ref().expect("a ready connection has its session");
-        engine.execute(session, sql, params)
+        let outcome = engine.execute(session, sql, params);
+        self.report_changes(engine);
+        outcome
+    }
+
+    /// Sends a `ParameterStatus` for each reported parameter the engine changed (a `SET application_name`, the
+    /// start's `TimeZone` given to the session), before the statement's own answer, as the protocol does.
+    pub(crate) fn report_changes(&mut self, engine: &mut dyn Engine) {
+        for (name, value) in engine.reported_changes() {
+            self.send(&Backend::ParameterStatus { name, value });
+        }
     }
 }
 

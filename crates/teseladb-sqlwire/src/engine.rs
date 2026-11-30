@@ -79,4 +79,11 @@ pub trait Engine {
 
     /// The form of the session's values: its time zone.
     fn context(&self, session: &SessionInfo) -> Context;
+
+    /// The parameters the protocol reports (`application_name`, `TimeZone`, `DateStyle`...) whose value changed since
+    /// they were last announced, by their protocol names, taken: the connection sends a `ParameterStatus` for each, as
+    /// the protocol does after a `SET`. None by default.
+    fn reported_changes(&mut self) -> Vec<(String, String)> {
+        Vec::new()
+    }
 }
