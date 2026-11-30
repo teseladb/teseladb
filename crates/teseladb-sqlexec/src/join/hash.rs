@@ -92,6 +92,9 @@ pub struct HashJoin {
     /// The rows of the build side, and whether one of them has a null key.
     build_rows: u64,
     build_has_null: bool,
+    /// A probe batch whose walk stopped inside the chain of a row, the partition it probes (all, when `None`) and
+    /// where it resumes.
+    resume: Option<(RecordBatch, Option<usize>, Resume)>,
 }
 
 fn nullable(schema: &Schema, nullable: bool) -> Vec<FieldRef> {
@@ -161,6 +164,7 @@ impl HashJoin {
             null_aware: false,
             build_rows: 0,
             build_has_null: false,
+            resume: None,
             kind,
             build,
             left_keys,
@@ -451,44 +455,61 @@ impl HashJoin {
     }
 
     /// Joins the probe rows of `batch` with partition `index` in memory, or with every partition in memory when
-    /// `index` is `None`, sending the rows of spilled partitions to their files.
+    /// `index` is `None`, sending the rows of spilled partitions to their files. It walks at most as many matches as
+    /// the budget pays for: when it stops inside the chain of a row, it gives where to resume, `from` of the next
+    /// call: that row, the next entry of its chain and whether the row already found a match.
     fn probe(
         &mut self,
         batch: &RecordBatch,
         only: Option<usize>,
         budget: &mut Budget,
-    ) -> Result<()> {
+        from: Option<Resume>,
+    ) -> Result<Option<Resume>> {
         let probe_keys = self.probe_keys().to_vec();
         let (keys, hashes, valid) = self.keys_of(batch, &probe_keys)?;
         let semi_like = matches!(self.kind, JoinType::Semi | JoinType::Anti);
         // A semi or anti join without a condition needs one match of a row, not all of them.
         let first_only = semi_like && self.filter.is_none();
-        let mut probed: Vec<u32> = Vec::with_capacity(batch.num_rows());
+        let cap = budget.remaining().max(1) as usize;
+        let (first, mut resumed_entry, mut carried) = match from {
+            Some(Resume { row, entry, found }) => (row, Some(entry), found),
+            None => (0, None, false),
+        };
+        let mut probed: Vec<u32> = Vec::with_capacity(batch.num_rows() - first);
         let mut candidates: Vec<(u32, usize, u32)> = Vec::new();
         let mut spilled: Vec<Vec<u32>> = vec![Vec::new(); FANOUT];
-        for row in 0..batch.num_rows() {
+        let mut stop: Option<(usize, u32)> = None;
+        for row in first..batch.num_rows() {
             let index = Self::partition(hashes[row]);
-            if only.is_none() && self.parts[index].probe_file.is_some() {
+            let resumed = resumed_entry.take();
+            if resumed.is_none() && only.is_none() && self.parts[index].probe_file.is_some() {
                 spilled[index].push(row as u32);
                 continue;
             }
             probed.push(row as u32);
             let part = &self.parts[index];
-            if valid[row]
-                && let Some(stored) = &part.keys
-            {
-                let head = part
+            let mut entry = match (resumed, &part.keys) {
+                (Some(entry), _) => entry,
+                (None, Some(stored)) if valid[row] => part
                     .table
                     .find(hashes[row], |&head| stored_row_eq(stored, head, &keys, row))
-                    .copied();
-                let mut entry = head.unwrap_or(NONE);
-                while entry != NONE {
-                    candidates.push((row as u32, index, entry));
-                    if first_only {
-                        break;
-                    }
-                    entry = part.next[entry as usize];
+                    .copied()
+                    .unwrap_or(NONE),
+                _ => NONE,
+            };
+            while entry != NONE {
+                if candidates.len() >= cap {
+                    stop = Some((row, entry));
+                    break;
                 }
+                candidates.push((row as u32, index, entry));
+                if first_only {
+                    break;
+                }
+                entry = part.next[entry as usize];
+            }
+            if stop.is_some() {
+                break;
             }
         }
         let admitted = match &self.filter {
@@ -499,8 +520,10 @@ impl HashJoin {
         // cut the probe side.
         let mut pairs: Vec<(u32, Option<BuildRef>)> = Vec::new();
         let mut next = 0;
+        let mut resume = None;
         for &row in &probed {
-            let mut found = false;
+            // A row resumed from the last call keeps what it found there.
+            let mut found = std::mem::take(&mut carried) && row as usize == first;
             while next < candidates.len() && candidates[next].0 == row {
                 let (_, index, entry) = candidates[next];
                 if admitted[next] {
@@ -513,6 +536,13 @@ impl HashJoin {
                     }
                 }
                 next += 1;
+            }
+            if let Some((stopped, entry)) = stop
+                && stopped == row as usize
+            {
+                // The rest of its chain comes in the next call, which decides whether it is given alone.
+                resume = Some(Resume { row: stopped, entry, found });
+                break;
             }
             let give_alone = match self.kind {
                 JoinType::Semi => found,
@@ -531,14 +561,13 @@ impl HashJoin {
                 self.writer.queue(file, bytes);
             }
         }
+        // The matches walked: at most what the budget paid for, the rest of a chain waits for the next step.
+        budget.charge_units(candidates.len() as u64);
         if !pairs.is_empty() {
-            // The rows the matches give: a probe row with more matches than the budget pays for still gives them all
-            // in its step, as the walk of its chain does not resume yet.
-            budget.charge_units((pairs.len() as u64).min(budget.remaining()));
             let out = self.output_batch(batch, &pairs)?;
             self.push_out(out)?;
         }
-        Ok(())
+        Ok(resume)
     }
 
     fn push_out(&mut self, batch: Batch) -> Result<()> {
@@ -608,6 +637,17 @@ impl HashJoin {
                 }
                 continue;
             }
+            if let Some((slice, only, at)) = self.resume.take() {
+                // The chain of a probe row goes on where the last step stopped.
+                if budget.is_exhausted() {
+                    self.resume = Some((slice, only, at));
+                    return Ok(Step::Yield);
+                }
+                if let Some(next) = self.probe(&slice, only, budget, Some(at))? {
+                    self.resume = Some((slice, only, next));
+                }
+                continue;
+            }
             match &mut self.phase {
                 Phase::Build | Phase::Probe => {
                     let building = matches!(self.phase, Phase::Build);
@@ -653,8 +693,8 @@ impl HashJoin {
                                 ));
                             }
                         }
-                    } else {
-                        self.probe(&slice, None, budget)?;
+                    } else if let Some(at) = self.probe(&slice, None, budget, None)? {
+                        self.resume = Some((slice, None, at));
                     }
                 }
                 Phase::Unmatched(index) => {
@@ -689,8 +729,10 @@ impl HashJoin {
                                         "a spilled stretch of a hash join does not fit when joined",
                                     ));
                                 }
-                            } else {
-                                self.probe(&batch, Some(index), budget)?;
+                            } else if let Some(at) =
+                                self.probe(&batch, Some(index), budget, None)?
+                            {
+                                self.resume = Some((batch, Some(index), at));
                             }
                         }
                         ReadStep::Done => {
@@ -756,6 +798,15 @@ fn stored_row_eq(stored: &Rows, entry: u32, keys: &Rows, row: usize) -> bool {
 
 /// A row of the build side: its partition, its batch in the partition and its place in the batch.
 type BuildRef = (usize, u32, u32);
+
+/// Where the probe of a batch resumes: the row whose chain it was walking, the next entry of the chain and whether
+/// the row already found a match.
+#[derive(Debug, Clone, Copy)]
+struct Resume {
+    row: usize,
+    entry: u32,
+    found: bool,
+}
 
 /// The build columns of `refs` from the batches of `parts`, nulls where a reference is `None`.
 fn build_columns(
