@@ -213,6 +213,10 @@ pub struct FragmentSpec {
     /// `sqlBatchRows` as the client set it on the coordinator; `None` when it set none (025 FR-029): a fold thread
     /// that reads a piece then takes its own 8,192 rows, and the client's number otherwise.
     pub client_batch_rows: Option<u32>,
+    /// Whether the coordinator lets the fragment answer from its range's statistics where the range can give them
+    /// exactly at the statement's mark (`crate::statistics`); written only when set, so the specification of every
+    /// other fragment is unchanged and a node of the version before, which does not read it, scans.
+    pub statistics: bool,
 }
 
 pub(crate) fn bad(what: &str) -> SqlError {
@@ -585,6 +589,9 @@ impl FragmentSpec {
         if let Some(rows) = self.client_batch_rows {
             doc.push("sqlBatchRows", Value::Int64(i64::from(rows)));
         }
+        if self.statistics {
+            doc.push("statistics", true);
+        }
         doc
     }
 
@@ -724,6 +731,11 @@ impl FragmentSpec {
             out,
             batch_rows,
             client_batch_rows,
+            statistics: doc
+                .get("statistics")
+                .map(|_| boolean(doc, "statistics"))
+                .transpose()?
+                .unwrap_or(false),
         })
     }
 

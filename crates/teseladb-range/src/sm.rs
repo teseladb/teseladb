@@ -389,6 +389,9 @@ pub struct RangeSm {
     recent: std::collections::VecDeque<(u64, Vec<(Coll, Change)>)>,
     /// Every counted write after this entry is in `recent`.
     recent_from: u64,
+    /// The last entry applied since the range opened that put or resolved intents on keys of
+    /// documents (0: none): a recount at an earlier entry says nothing of the intents now.
+    intents_at: u64,
     /// The next local identifier of a new document (009 FR-023): past every one a write gave.
     next_local: u32,
     /// The cold tier's cuts and released windows (025 FR-065), shared with the leader's
@@ -434,7 +437,14 @@ struct SnapState {
     fences: Vec<Span>,
     next_local: u32,
     archive: Archive,
+    /// The counts with the intents not resolved yet, when they were exact (007 FR-039).
+    counts: Option<Counts>,
 }
+
+/// The tag of the section of a snapshot that carries exact counts and the intents not resolved
+/// yet (007 FR-039): the first version of that section. A snapshot taken while the counts were
+/// estimated, or by an earlier binary, ends before it.
+const SNAPSHOT_COUNTS_V1: u8 = 1;
 
 /// What a range keeps of merges: the merge it is frozen for, the last range it absorbed and the
 /// last merge it gave up (0: none).
@@ -674,6 +684,7 @@ impl RangeSm {
             })),
             recent: std::collections::VecDeque::new(),
             recent_from: applied,
+            intents_at: 0,
             fences: s.fences,
             next_local: s.next_local,
             archive: Arc::new(s.archive),
@@ -1009,6 +1020,12 @@ impl RangeSm {
         if !wanted || self.counts.dirty_at > base || base < self.recent_from {
             return Ok(());
         }
+        // The recount found no intent on a document at `base` (it proposes nothing when it meets
+        // one); intents put or resolved after it are not in its count, and the counts stay
+        // estimated until the next one.
+        if self.intents_at > base {
+            return Ok(());
+        }
         if sizes.is_some() && self.counts.unsized_at > base {
             return Ok(());
         }
@@ -1023,6 +1040,7 @@ impl RangeSm {
                 .collect(),
             // Without the bytes, they stay estimated from the leader's count on.
             unsized_at: if sizes.is_some() { 0 } else { base.max(1) },
+            intents: 0,
         };
         for (i, delta) in self.recent.iter().filter(|(i, _)| *i > base) {
             now.apply(delta, *i);
@@ -1073,17 +1091,25 @@ impl RangeSm {
         })
     }
 
-    /// The live documents of each collection when they are exact (007 FR-039); `None` while they
-    /// are estimated.
+    /// The live documents of each collection when they are exact and no intent of a transaction
+    /// lies on a document of the range (007 FR-039); `None` otherwise: an intent not resolved
+    /// yet may hold a commit a read at its mark finds and the counts lack.
     pub fn doc_counts(&self) -> Option<&std::collections::BTreeMap<Coll, u64>> {
-        self.counts.exact().then_some(&self.counts.docs)
+        self.counts.stand_for_documents().then_some(&self.counts.docs)
+    }
+
+    /// The intents of transactions on documents of the range not resolved yet, while the counts
+    /// are exact (007 FR-039); `None` while they are estimated.
+    pub fn unresolved_intents(&self) -> Option<u64> {
+        self.counts.exact().then_some(self.counts.intents)
     }
 
     /// The live documents of collection `coll` with their bytes of BSON and of keys, when the
-    /// counts and their bytes are exact (007 FR-039, `collStats`).
+    /// counts and their bytes are exact and no intent lies on a document of the range (007
+    /// FR-039, `collStats`).
     pub fn doc_tally(&self, coll: Coll) -> Option<(u64, u64, u64)> {
         let c = &self.counts;
-        c.sized().then(|| {
+        (c.sized() && c.intents == 0).then(|| {
             let (bytes, keys) = c.sizes.get(&coll).copied().unwrap_or_default();
             (c.docs.get(&coll).copied().unwrap_or(0), bytes, keys)
         })
@@ -1352,6 +1378,20 @@ impl RangeSm {
             0 => Archive::default(),
             _ => Archive::get(&mut d)?,
         };
+        // And those taken while the counts were estimated, or before they travelled (007 FR-039).
+        let counts = match d.remaining() {
+            0 => None,
+            _ => {
+                let at = d.position();
+                if d.u8()? != SNAPSHOT_COUNTS_V1 {
+                    return Err(DecodeError::InvalidValue { offset: at });
+                }
+                let at = d.position();
+                let counts =
+                    Counts::decode(d.bytes()?).ok_or(DecodeError::InvalidValue { offset: at })?;
+                counts.exact().then_some(counts)
+            }
+        };
         d.finish()?;
         Ok(SnapState {
             applied,
@@ -1366,6 +1406,7 @@ impl RangeSm {
             fences,
             next_local,
             archive,
+            counts,
         })
     }
 }
@@ -1662,9 +1703,16 @@ impl StateMachine for RangeSm {
         e.u64(self.cut.map_or(0, |g| g.0));
         crate::fence::put(&mut e, &self.fences);
         e.u32(self.next_local);
-        // Only a range with cuts writes them: its snapshot is the same as before otherwise.
-        if !self.archive.is_empty() {
+        // Only a range with cuts writes them, or with exact counts after them: its snapshot is the
+        // same as before otherwise.
+        let counts = self.counts.exact();
+        if !self.archive.is_empty() || counts {
             self.archive.put(&mut e);
+        }
+        // Exact counts, with the intents not resolved yet, travel (007 FR-039): the replica that
+        // restores the snapshot takes them for the state at its index instead of recounting.
+        if counts {
+            e.u8(SNAPSHOT_COUNTS_V1).bytes(&self.counts.encode());
         }
         e.finish()
     }
@@ -1683,6 +1731,7 @@ impl StateMachine for RangeSm {
             fences,
             next_local,
             archive,
+            counts,
         } = self
             .decode_snapshot(snap)
             .map_err(|e| RestoreError(format!("range {}: {e}", self.range.0)))?;
@@ -1712,9 +1761,10 @@ impl StateMachine for RangeSm {
         self.fences = fences;
         self.next_local = next_local;
         self.archive = Arc::new(archive);
-        // The snapshot does not carry the counts yet (007 T073, step 4): they are estimated from
-        // its index until a recount.
-        self.counts = Arc::new(Counts::unknown(applied));
+        // The counts of the snapshot's index with its intents not resolved yet when they were
+        // exact (007 FR-039); estimated from its index until a recount otherwise.
+        self.counts = Arc::new(counts.unwrap_or_else(|| Counts::unknown(applied)));
+        self.intents_at = 0;
         // The data of a snapshot may hold multikey marks no entry this replica applied wrote
         // (010 FR-037).
         self.multikey.fetch_max(applied, std::sync::atomic::Ordering::SeqCst);

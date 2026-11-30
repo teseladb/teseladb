@@ -33,13 +33,22 @@ impl RangeSm {
     }
 
     /// Writes `versions` and the range's last mark as entry `ctx.index`, with the change of each
-    /// collection's live documents the leader computed, if it did.
+    /// collection's live documents the leader computed, if it did, and `intents`, the change of
+    /// the intents not resolved yet on keys of documents (007 FR-039), which goes in the same
+    /// local key as the counts.
     fn write_txn_entry(
         &mut self,
         versions: Vec<VersionWrite<'_>>,
         (live, docs): (Option<u64>, Option<&[(crate::doc_count::Coll, crate::doc_count::Change)]>),
+        intents: i64,
         ctx: &ApplyCtx,
     ) -> Result<(), ApplyError> {
+        if intents != 0 {
+            self.intents_at = ctx.index;
+            let mut counts = crate::doc_count::Counts::clone(&self.counts);
+            counts.change_intents(intents, ctx.index);
+            self.counts = std::sync::Arc::new(counts);
+        }
         let (mark_key, mark) = (last_mark_key(self.range), encode_hlc(ctx.ts));
         let (live_key, live_value) =
             (live_key(self.range), live.unwrap_or(self.live).to_be_bytes());
@@ -54,6 +63,11 @@ impl RangeSm {
             Some(delta) => self.counts_change_write(ctx.index, delta),
             None => documents.then(|| self.counts_dirty_write(ctx.index)).flatten(),
         };
+        // The change of the intents alone moves no document: its local key goes all the same.
+        let counts = counts.or_else(|| {
+            (intents != 0)
+                .then(|| (super::local_key(self.range, super::COUNTS), self.counts.encode()))
+        });
         if let Some((key, value)) = &counts {
             versions.push(VersionWrite { key, ts: ctx.ts, kind: Kind::Put, value });
         }
@@ -109,7 +123,9 @@ impl RangeSm {
                 value: payload,
             });
         }
-        self.write_txn_entry(versions, (None, None), ctx)
+        // An intent that replaces its transaction's own earlier one on the key adds none.
+        let added = documents(intents.iter().filter(|i| i.replaces.is_none()).map(|i| &i.key));
+        self.write_txn_entry(versions, (None, None), added, ctx)
     }
 
     pub(super) fn apply_record(
@@ -121,7 +137,7 @@ impl RangeSm {
         self.check_txn_keys([key.as_slice()], ctx)?;
         let value = record.encode();
         let versions = vec![VersionWrite { key: &key, ts: ctx.ts, kind: Kind::Put, value: &value }];
-        self.write_txn_entry(versions, (None, None), ctx)
+        self.write_txn_entry(versions, (None, None), 0, ctx)
     }
 
     /// Deletes the record of `txn` at the entry's mark (008 record GC).
@@ -129,7 +145,7 @@ impl RangeSm {
         let key = record_key(txn);
         self.check_txn_keys([key.as_slice()], ctx)?;
         let versions = vec![VersionWrite { key: &key, ts: ctx.ts, kind: Kind::Delete, value: &[] }];
-        self.write_txn_entry(versions, (None, None), ctx)
+        self.write_txn_entry(versions, (None, None), 0, ctx)
     }
 
     pub(super) fn apply_resolve(
@@ -181,6 +197,14 @@ impl RangeSm {
         // Before the versions: a scan outside the core that reads any of them, or misses an
         // intent they retract, finds the note when it ends (005 FR-031).
         self.resolved.fetch_max(ctx.index, std::sync::atomic::Ordering::SeqCst);
-        self.write_txn_entry(versions, (Some(live), docs), ctx)
+        // Each resolution takes the intent of its key away, committed or aborted.
+        let resolved = -documents(resolutions.iter().map(|r| &r.key));
+        self.write_txn_entry(versions, (Some(live), docs), resolved, ctx)
     }
+}
+
+/// How many of `keys` are keys of documents: the intents a recount meets (007 FR-039).
+fn documents<'k>(keys: impl Iterator<Item = &'k Vec<u8>>) -> i64 {
+    let n = keys.filter(|k| crate::doc_count::document_of(k).is_some()).count();
+    i64::try_from(n).unwrap_or(i64::MAX)
 }

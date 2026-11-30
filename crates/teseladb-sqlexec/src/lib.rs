@@ -31,6 +31,7 @@ pub mod source;
 pub mod spill;
 pub mod spread_stages;
 pub mod stage;
+pub mod statistics;
 pub mod subquery;
 pub mod topk;
 pub mod union;

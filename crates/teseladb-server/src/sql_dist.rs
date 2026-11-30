@@ -92,6 +92,25 @@ struct TablePlace {
     collection: String,
     schema_version: i64,
     ranges: Vec<RangePlace>,
+    /// Whether its fragments that only count their rows may answer from the counts of their ranges
+    /// ([`statistics_allowed`]).
+    statistics: bool,
+}
+
+/// Whether the fragments of a statement over a table may answer a count from the counts of their ranges at the
+/// statement's mark (025, `teseladb_sqlexec::statistics`), where each range can give it exactly: the statement reads
+/// the leaders under `local` or `majority` at a mark the node took, not one its client gave (a client's mark may be
+/// above a commit whose intents are not resolved yet, which the counts leave out and a scan sees), and the counts of
+/// the table stand for its documents ([`ServerBackend::counts_stand_for_documents`]), as for `count` without a
+/// filter (007 FR-039).
+fn statistics_allowed(
+    (client_mark, concern, replica): (bool, ReadConcern, Option<bool>),
+    counts_stand: impl FnOnce() -> bool,
+) -> bool {
+    !client_mark
+        && replica.is_none()
+        && matches!(concern, ReadConcern::Local | ReadConcern::Majority)
+        && counts_stand()
 }
 
 /// Where the tables of a statement are, who runs it and at which mark its fragments read.
@@ -300,6 +319,10 @@ pub fn placement(backend: &mut ServerBackend, job: &SqlJob) -> Result<Placement,
         let ns = Namespace { db: table.name.database.clone(), coll: table.name.collection.clone() };
         let Ok(Some(entry)) = backend.collection(&ns) else { continue };
         let (start, end) = teseladb_wire::commands::query::documents_of(&entry);
+        let statistics = statistics_allowed(
+            (backend.read_mark().is_some(), job.concern, replica::reads_replicas(prefer)),
+            || backend.counts_stand_for_documents(entry.id, (start.as_slice(), end.as_slice())),
+        );
         let spans = teseladb_wire::commands::partition_spans(backend, &start, &end)
             .unwrap_or_else(|| vec![(start, end)]);
         let mut ranges: Vec<RangePlace> = spans
@@ -314,11 +337,20 @@ pub fn placement(backend: &mut ServerBackend, job: &SqlJob) -> Result<Placement,
         let schema_version =
             table.schema.as_ref().map_or(0, |kept| i64::try_from(kept.version).unwrap_or(i64::MAX));
         let collection = table.name.namespace();
-        tables.insert(table.name.clone(), TablePlace { collection, schema_version, ranges });
+        tables.insert(
+            table.name.clone(),
+            TablePlace { collection, schema_version, ranges, statistics },
+        );
     }
     let nodes = tables.values().flat_map(|table| table.ranges.iter().map(|range| range.node));
     let replica =
         replica::replicas_read(nodes, non_voting.as_slice(), replica::reads_replicas(prefer));
+    // Fragments on replicas or learners read no view of a leader: they read their rows.
+    if replica.is_some() {
+        for table in tables.values_mut() {
+            table.statistics = false;
+        }
+    }
     let mark = match replica {
         // On replicas: the client's mark, or one the leaders closed (T074b, FR-081).
         Some(_) => {
@@ -790,6 +822,9 @@ impl Spread<'_> {
     ) -> Result<()> {
         fragment.statement = self.statement.clone();
         fragment.client_batch_rows = self.client_batch_rows;
+        // A fragment that only counts its rows may send the count of its range where the range gives it exactly.
+        fragment.statistics =
+            place.statistics && teseladb_sqlexec::statistics::counts_only(&fragment);
         let bytes = u32::try_from(self.credit).unwrap_or(u32::MAX);
         // A probe side of a join with a broadcast build side sends to the partition on its own core.
         let local = fragment.clone();
@@ -1446,6 +1481,21 @@ mod tests {
     }
 
     #[test]
+    fn a_count_answers_from_the_counts_of_the_ranges_only_at_a_mark_the_node_took_on_the_leaders() {
+        let stand = || true;
+        assert!(statistics_allowed((false, ReadConcern::Local, None), stand));
+        assert!(statistics_allowed((false, ReadConcern::Majority, None), stand));
+        // The client's mark (`afterClusterTime`, `atClusterTime`, `snapshot`) may be above a commit whose intents
+        // are not resolved: the fragments read.
+        assert!(!statistics_allowed((true, ReadConcern::Local, None), stand));
+        assert!(!statistics_allowed((false, ReadConcern::Linearizable, None), stand));
+        assert!(!statistics_allowed((false, ReadConcern::Available, None), stand));
+        assert!(!statistics_allowed((false, ReadConcern::Local, Some(true)), stand));
+        // A released window or a transaction of this node not resolved yet.
+        assert!(!statistics_allowed((false, ReadConcern::Local, None), || false));
+    }
+
+    #[test]
     fn the_planner_reads_the_rows_a_range_counted() {
         let place = Placement {
             database: "db".into(),
@@ -1462,6 +1512,7 @@ mod tests {
                         end: Vec::new(),
                         rows: 1_234,
                     }],
+                    statistics: false,
                 },
             )]),
             ..Placement::default()

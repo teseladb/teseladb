@@ -927,6 +927,7 @@ own	crates/teseladb-sqlexec/src/source.rs
 own	crates/teseladb-sqlexec/src/spill.rs
 own	crates/teseladb-sqlexec/src/spread_stages.rs
 own	crates/teseladb-sqlexec/src/stage.rs
+own	crates/teseladb-sqlexec/src/statistics.rs
 own	crates/teseladb-sqlexec/src/subquery.rs
 own	crates/teseladb-sqlexec/src/topk.rs
 own	crates/teseladb-sqlexec/src/union.rs

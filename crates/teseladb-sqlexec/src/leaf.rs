@@ -210,7 +210,7 @@ fn order_specs(
 }
 
 /// An aggregate as a fragment carries it, with its `FILTER (WHERE ...)`.
-fn aggregate_spec(
+pub(crate) fn aggregate_spec(
     aggregate: &AggregateFunctionExpr,
     filter: Option<&Rc<dyn PhysicalExpr>>,
     schema: &Schema,

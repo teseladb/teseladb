@@ -199,3 +199,149 @@ fn the_leaders_view_gives_the_exact_count_of_a_collection() {
     write(&mut c, l, &doc(b"e"), 1);
     assert_eq!(count(&c, COLL), None);
 }
+
+/// The keys of the documents of [`COLL`].
+fn docs_span() -> (Vec<u8>, Vec<u8>) {
+    use teseladb_keys::space::{DOCUMENTS, KeyBuilder};
+    (
+        KeyBuilder::index_prefix(COLL.0, COLL.1, DOCUMENTS).as_bytes().to_vec(),
+        KeyBuilder::index_prefix(COLL.0, COLL.1, DOCUMENTS + 1).as_bytes().to_vec(),
+    )
+}
+
+/// The oracle: the documents of `span` a SQL statement's scan at `at` reads through `view`.
+fn scanned_at(
+    view: &teseladb_range::view::RangeView,
+    span: (&[u8], &[u8]),
+    at: Hlc,
+    now: Nanos,
+) -> Option<u64> {
+    let mut cache = teseladb_lsm::ViewCache::default();
+    let part = teseladb_range::view::Part { docs: 10_000, backward: false, blocks: 64 };
+    let read = view.scan_at_pausing(
+        &mut cache,
+        span,
+        part,
+        at,
+        || now,
+        ReadConcern::Local,
+        |_| false,
+        || {},
+    )?;
+    let docs = read.rows.iter().filter(|(_, (t, _))| *t == teseladb_lsm::DOCUMENT_VALUE).count();
+    Some(u64::try_from(docs).unwrap())
+}
+
+/// A leader whose writes carry their counts, with `pks` written.
+fn counted(pks: &[&[u8]]) -> (Cluster, NodeId) {
+    let mut c = Cluster::standard();
+    let l = c.elect();
+    c.settle();
+    for node in c.nodes.values_mut() {
+        node.host.set_counted_writes(true);
+    }
+    for pk in pks {
+        write(&mut c, l, &doc(pk), 1);
+    }
+    // The leader publishes its view once its lease can serve reads.
+    c.ticks(20);
+    (c, l)
+}
+
+/// The count of a range at a SQL statement's mark is the number of documents a scan of the range at that mark reads
+/// (025, the original's `AggregateStatistics`): from the mark of the last entry the view applied up to its closed mark.
+#[test]
+fn the_count_of_a_range_at_a_statement_mark_is_what_a_scan_at_that_mark_reads() {
+    let (c, l) = counted(&[b"a", b"b", b"c"]);
+    let view = c.nodes[&l].host.views().get(G).expect("the view");
+    let (start, end) = docs_span();
+    let span = (start.as_slice(), end.as_slice());
+    let (applied, closed) = (view.applied_mark(), view.closed_mark());
+    let mut between = applied;
+    between.logical += 1;
+    for at in [applied, between, closed] {
+        let counted = view.count_at(COLL, (span, span), at, || c.now);
+        assert_eq!(counted, Some(3), "{at:?}");
+        assert_eq!(counted, scanned_at(&view, span, at, c.now), "the scan at {at:?}");
+    }
+    // A span wider than the collection's documents counts the same ones.
+    let wide: (&[u8], &[u8]) = (START, END);
+    assert_eq!(view.count_at(COLL, (wide, span), applied, || c.now), Some(3));
+    // A collection without documents in the range counts none, as a scan of its keys reads none.
+    let other = (COLL.0, COLL.1 + 1);
+    let (o_start, o_end) = (
+        teseladb_keys::space::KeyBuilder::index_prefix(other.0, other.1, 0).as_bytes().to_vec(),
+        teseladb_keys::space::KeyBuilder::index_prefix(other.0, other.1, 1).as_bytes().to_vec(),
+    );
+    let o_span = (o_start.as_slice(), o_end.as_slice());
+    assert_eq!(view.count_at(other, (o_span, o_span), applied, || c.now), Some(0));
+    assert_eq!(scanned_at(&view, o_span, applied, c.now), Some(0));
+}
+
+/// A mark the view cannot give the counts of goes to the scan: above its closed mark (writes may be in flight at or
+/// below it), below what it applied (the counts hold writes above the mark), from a view of before later writes, a
+/// span that holds only part of the collection's documents in the range, or estimated counts.
+#[test]
+fn a_range_gives_no_count_at_a_mark_its_view_does_not_hold_exactly() {
+    let (mut c, l) = counted(&[b"a", b"b"]);
+    let old = c.nodes[&l].host.views().get(G).expect("the view");
+    let first = old.applied_mark();
+    let (start, end) = docs_span();
+    let span = (start.as_slice(), end.as_slice());
+    write(&mut c, l, &doc(b"c"), 1);
+    c.ticks(20);
+    let view = c.nodes[&l].host.views().get(G).expect("the view");
+    let applied = view.applied_mark();
+    assert!(first < applied);
+    let mut past = view.closed_mark();
+    past.logical += 1;
+    assert_eq!(view.count_at(COLL, (span, span), past, || c.now), None, "above the closed mark");
+    assert_eq!(view.count_at(COLL, (span, span), first, || c.now), None, "below what it applied");
+    // The scan serves the earlier mark with the documents of then: the counts are not those.
+    assert_eq!(scanned_at(&view, span, first, c.now), Some(2));
+    assert_eq!(old.count_at(COLL, (span, span), applied, || c.now), None, "a view of before");
+    // Half of the collection's documents in the range.
+    let half = doc(b"m");
+    let part = (start.as_slice(), half.as_slice());
+    assert_eq!(view.count_at(COLL, (part, span), applied, || c.now), None, "a part of them");
+    // A view past the time it holds until.
+    let late = c.now + Nanos::from_secs(60);
+    assert_eq!(view.count_at(COLL, (span, span), applied, || late), None, "an expired view");
+    // Estimated counts.
+    for node in c.nodes.values_mut() {
+        node.host.set_counted_writes(false);
+    }
+    write(&mut c, l, &doc(b"d"), 1);
+    c.ticks(20);
+    let view = c.nodes[&l].host.views().get(G).expect("the view");
+    let at = view.applied_mark();
+    assert_eq!(view.count_at(COLL, (span, span), at, || c.now), None, "estimated counts");
+    assert_eq!(scanned_at(&view, span, at, c.now), Some(4));
+}
+
+/// A write in flight is not in the view, and its mark is above what the view applied: the count at a mark up to the
+/// view's closed mark is the scan's, and a mark above it goes to the scan, which waits for the write (025: a range
+/// with writes in flight falls back).
+#[test]
+fn a_range_with_a_write_in_flight_counts_only_up_to_its_closed_mark() {
+    let (mut c, l) = counted(&[b"a", b"b"]);
+    c.mutate_with(l, &[&doc(b"c")], Box::new(SetKey(doc(b"c"), 1)), None);
+    let view = c.nodes[&l].host.views().get(G).expect("the view");
+    let (start, end) = docs_span();
+    let span = (start.as_slice(), end.as_slice());
+    let (applied, closed) = (view.applied_mark(), view.closed_mark());
+    for at in [applied, closed] {
+        let counted = view.count_at(COLL, (span, span), at, || c.now);
+        assert_eq!(counted, Some(2), "{at:?}");
+        assert_eq!(counted, scanned_at(&view, span, at, c.now));
+    }
+    let mut past = closed;
+    past.logical += 1;
+    assert_eq!(view.count_at(COLL, (span, span), past, || c.now), None);
+    c.settle();
+    c.ticks(20);
+    let view = c.nodes[&l].host.views().get(G).expect("the view");
+    let at = view.applied_mark();
+    assert_eq!(view.count_at(COLL, (span, span), at, || c.now), Some(3));
+    assert_eq!(scanned_at(&view, span, at, c.now), Some(3));
+}

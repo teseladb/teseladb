@@ -650,3 +650,135 @@ fn data_ingested_without_an_entry_leaves_the_counts_estimated_across_a_restart()
     let r = r.restart();
     assert_eq!(r.sm.doc_counts(), None, "still estimated after a restart");
 }
+
+const T: teseladb_range::intents::TxnId = teseladb_range::intents::TxnId(41);
+
+/// Intents of transaction [`T`] on `keys`, each replacing its own earlier one when `replaces`.
+fn put_intents(keys: &[&[u8]], replaces: Option<Hlc>) -> Command {
+    use teseladb_range::command::IntentPut;
+    use teseladb_range::intents::{IntentOp, record_key};
+    let intents = keys
+        .iter()
+        .map(|k| IntentPut {
+            key: k.to_vec(),
+            op: IntentOp::Put {
+                value_type: teseladb_range::doc_count::DOCUMENT_VALUE,
+                value: vec![7],
+            },
+            replaces,
+        })
+        .collect();
+    Command::PutIntents { txn: T, record_key: record_key(T), intents }
+}
+
+/// The committed resolution of [`T`]'s intents on `keys`, written at `at`, adding `added`
+/// documents of collection 4.
+fn resolve(keys: &[&[u8]], at: Hlc, added: i64) -> Command {
+    use teseladb_range::command::Resolution;
+    use teseladb_range::intents::{IntentOp, TxnStatus};
+    let op =
+        IntentOp::Put { value_type: teseladb_range::doc_count::DOCUMENT_VALUE, value: vec![7] };
+    Command::ResolveIntents {
+        txn: T,
+        status: TxnStatus::Committed,
+        commit_ts: at,
+        resolutions: keys
+            .iter()
+            .map(|k| Resolution { key: k.to_vec(), intent_ts: at, commit: Some(op.clone()) })
+            .collect(),
+        live_delta: 0,
+        docs: Some(vec![((0x6100_0000, 4), Change::docs(added))]),
+    }
+}
+
+/// 007 FR-039: the counts keep the intents not resolved yet on keys of documents. While one is
+/// there, the counts lack what its transaction may have committed at or below a reader's mark
+/// (its record and its decision may be in another range, led by another node): `count` without a
+/// filter and the SQL count read the documents instead. Each resolution takes its key away.
+#[test]
+fn intents_not_resolved_yet_keep_the_counts_from_standing_for_the_documents() {
+    let coll = (0x6100_0000, 4);
+    let (a, b, c) = (doc_key(4, b"a"), doc_key(4, b"b"), doc_key(4, b"c"));
+    let mut r = Replica::new();
+    r.apply(1, ts(10), &counted(&a, 1)).unwrap();
+    assert_eq!(r.sm.unresolved_intents(), Some(0));
+    // Two intents on documents and one on a key that is no document's.
+    r.apply(2, ts(20), &put_intents(&[&b, &c, b"\x01other"], None)).unwrap();
+    assert_eq!(r.sm.unresolved_intents(), Some(2));
+    assert_eq!(r.sm.doc_counts(), None, "count without a filter reads the documents");
+    assert_eq!(r.sm.doc_tally(coll), None);
+    assert!(r.sm.counts().exact(), "exact, with intents: no recount (it would stop at them)");
+    // The transaction writes `b` again: its intent replaces its own, none is added.
+    r.apply(3, ts(30), &put_intents(&[&b], Some(ts(20)))).unwrap();
+    assert_eq!(r.sm.unresolved_intents(), Some(2));
+    // Kept on disk with the counts.
+    let mut r = r.restart();
+    assert_eq!(r.sm.unresolved_intents(), Some(2));
+    r.apply(4, ts(40), &resolve(&[&b], ts(30), 1)).unwrap();
+    assert_eq!(r.sm.unresolved_intents(), Some(1));
+    assert_eq!(r.sm.doc_counts(), None);
+    r.apply(5, ts(50), &resolve(&[&c], ts(20), 1)).unwrap();
+    assert_eq!(r.sm.unresolved_intents(), Some(0));
+    assert_eq!(r.sm.doc_counts().and_then(|d| d.get(&coll)).copied(), Some(3));
+}
+
+/// 007 FR-039: a snapshot carries exact counts with the intents not resolved yet (a section of
+/// its own, after the cold tier's state), and the replica that restores it takes them; one of
+/// estimated counts leaves them estimated, as before.
+#[test]
+fn a_snapshot_carries_the_counts_with_the_intents_not_resolved_yet() {
+    let (a, b) = (doc_key(4, b"a"), doc_key(4, b"b"));
+    let mut r = Replica::new();
+    r.apply(1, ts(10), &counted(&a, 1)).unwrap();
+    r.apply(2, ts(20), &put_intents(&[&b], None)).unwrap();
+    let snap = r.sm.snapshot();
+    let counts = r.sm.counts().clone();
+    let mut r = r.restart();
+    r.sm.data_ingested();
+    assert_eq!(r.sm.unresolved_intents(), None, "estimated before the snapshot");
+    r.sm.restore(&snap).unwrap();
+    assert_eq!(r.sm.counts(), &counts);
+    assert_eq!(r.sm.unresolved_intents(), Some(1));
+    assert_eq!(r.sm.doc_counts(), None);
+    r.apply(3, ts(30), &resolve(&[&b], ts(20), 1)).unwrap();
+    assert_eq!(r.sm.doc_counts().and_then(|d| d.get(&(0x6100_0000, 4))).copied(), Some(2));
+    // Estimated counts do not travel: the snapshot ends as before them.
+    r.apply(4, ts(40), &uncounted(&doc_key(4, b"z"))).unwrap();
+    let estimated = r.sm.snapshot();
+    let mut r = r.restart();
+    r.sm.restore(&estimated).unwrap();
+    assert_eq!(r.sm.unresolved_intents(), None);
+    // A section of a version this binary does not know refuses the snapshot (this replica holds
+    // the snapshot's data, so the refusal is the section's).
+    let mut unknown = snap.clone();
+    let tag = snap.len() - counts.encode().len() - 1 - varint_len(counts.encode().len());
+    assert_eq!(unknown[tag], 1, "the first version of the section");
+    r.sm.restore(&snap).unwrap();
+    unknown[tag] = 2;
+    assert!(r.sm.restore(&unknown).is_err());
+}
+
+/// The bytes of the length of a `bytes` field as the codec writes it.
+fn varint_len(n: usize) -> usize {
+    let mut probe = teseladb_types::Encoder::new();
+    probe.bytes(&vec![0; n]);
+    probe.finish().len() - n
+}
+
+/// 007 FR-039: a recount at an entry before intents were put or resolved does not make the counts
+/// exact: it says nothing of them.
+#[test]
+fn a_recount_before_an_entry_of_intents_leaves_the_counts_estimated() {
+    let coll = (0x6100_0000, 4);
+    let adjust = |base, n| Command::AdjustCounts { base, counts: vec![(coll, n)], sizes: None };
+    let (a, b) = (doc_key(4, b"a"), doc_key(4, b"b"));
+    let mut r = Replica::new();
+    r.apply(1, ts(10), &uncounted(&a)).unwrap();
+    r.apply(2, ts(20), &put_intents(&[&b], None)).unwrap();
+    r.apply(3, ts(30), &resolve(&[&b], ts(20), 1)).unwrap();
+    r.apply(4, ts(40), &adjust(1, 1)).unwrap();
+    assert_eq!(r.sm.doc_counts(), None, "the intents of 2 and 3 are not in a count at 1");
+    r.apply(5, ts(50), &adjust(4, 2)).unwrap();
+    assert_eq!(r.sm.unresolved_intents(), Some(0));
+    assert_eq!(r.sm.doc_counts().and_then(|d| d.get(&coll)).copied(), Some(2));
+}

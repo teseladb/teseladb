@@ -14,6 +14,10 @@ use teseladb_sqlplan::common::TableReference;
 use teseladb_sqlplan::expr::LogicalPlan;
 
 fn logical() -> LogicalPlan {
+    logical_of("SELECT country, count(*) FROM orders WHERE total > 5 GROUP BY country")
+}
+
+fn logical_of(sql: &str) -> LogicalPlan {
     let schema = Schema::new(vec![
         Field::new("_id", DataType::FixedSizeBinary(12), false),
         Field::new("total", DataType::Int64, true),
@@ -22,7 +26,6 @@ fn logical() -> LogicalPlan {
     let catalog =
         StatementCatalog::new("shop").with_table(TableName::new("shop", "orders"), &schema);
     let mut session = Session::new(Vars::default());
-    let sql = "SELECT country, count(*) FROM orders WHERE total > 5 GROUP BY country";
     let statement = session.analyse(sql).unwrap().remove(0);
     match session.run(&statement, &catalog, &[]).unwrap() {
         Answer::Plan(plan) => plan,
@@ -32,11 +35,37 @@ fn logical() -> LogicalPlan {
 
 /// The staged physical plan the execution's planner makes of the statement, `shop.orders` over two ranges.
 fn physical() -> StagedPlan {
+    physical_of(&logical())
+}
+
+fn physical_of(logical: &LogicalPlan) -> StagedPlan {
     let ranges = |_: &TableReference| {
         vec![RangeInfo { id: 1, node: 0, rows: 600 }, RangeInfo { id: 2, node: 1, rows: 400 }]
     };
-    let plan = create_physical_plan(&logical(), &ranges).expect("a physical plan");
+    let plan = create_physical_plan(logical, &ranges).expect("a physical plan");
     cut(&plan, &Cluster::new(vec![2, 2])).expect("a staged plan")
+}
+
+#[test]
+fn a_count_without_a_filter_shows_that_its_fragments_answer_from_the_counts_of_their_ranges() {
+    // 025, the original's `AggregateStatistics`: the leaf's fragments send each range's count at the statement's mark.
+    let line = teseladb_sqlexec::statistics::EXPLAIN_LINE;
+    let logical = logical_of("SELECT count(*) FROM orders");
+    let physical = physical_of(&logical);
+    let text = explain_text(&logical, &physical, None);
+    assert!(text.contains(line), "{text}");
+    let doc = explain_document(&logical, &physical, None);
+    let leaf = array(&doc, "stages")
+        .iter()
+        .map(document)
+        .find(|stage| stage.get("runs") == Some(&Value::String("leaf".into())))
+        .expect("a leaf stage");
+    assert_eq!(leaf.get("statistics"), Some(&Value::String("count".into())));
+    // A filter: the fragments read their rows.
+    let (logical, physical) = (logical(), physical());
+    assert!(!explain_text(&logical, &physical, None).contains(line));
+    let doc = explain_document(&logical, &physical, None);
+    assert!(array(&doc, "stages").iter().all(|stage| document(stage).get("statistics").is_none()));
 }
 
 fn is_filter(operator: &OperatorSpec) -> bool {
