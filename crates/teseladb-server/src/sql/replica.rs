@@ -110,7 +110,7 @@ mod tests {
     fn the_mark_of_a_statement_on_replicas_is_one_the_leaders_closed() {
         let now = Hlc { physical: 1_700_000_000_000, logical: 9 };
         assert_eq!(replica_mark(now), Hlc { physical: now.physical - REPLICA_LAG_MS, logical: 0 });
-        assert!(REPLICA_LAG_MS > CLOSED_LAG_MS);
+        const { assert!(REPLICA_LAG_MS > CLOSED_LAG_MS) };
         let young = Hlc { physical: 10, logical: 0 };
         assert_eq!(replica_mark(young), young);
     }

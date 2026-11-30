@@ -106,10 +106,8 @@ impl Operator for SpilledPiece {
             Some(IoResult::Bytes(bytes)) => {
                 self.batches.pop_front();
                 self.file += 1;
-                let values: Vec<i64> = bytes
-                    .chunks_exact(8)
-                    .map(|b| i64::from_le_bytes(b.try_into().unwrap_or([0; 8])))
-                    .collect();
+                let values: Vec<i64> =
+                    bytes.as_chunks::<8>().0.iter().map(|b| i64::from_le_bytes(*b)).collect();
                 let column: ArrayRef = Rc::new(Int64Array::from(values));
                 match RecordBatch::try_new(schema(), vec![column]) {
                     Ok(batch) => Step::Output(batch),
