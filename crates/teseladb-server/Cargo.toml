@@ -187,6 +187,10 @@ harness = false
 name = "sql_spread"
 harness = false
 
+[[test]]
+name = "sql_read_mark"
+harness = false
+
 [dependencies]
 teseladb-names = { workspace = true }
 teseladb-stages = { path = "../teseladb-stages" }

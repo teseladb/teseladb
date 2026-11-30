@@ -228,3 +228,51 @@ fn the_coordinator_is_done_once_every_leaf_fragment_ended() {
     coordination.on_frame(NodeId(3), &done(1), &leader);
     assert_eq!(coordination.verdict(), Verdict::Done);
 }
+
+fn ended(fragment: u32, reason: SqlEndReason) -> SqlFrame {
+    SqlFrame::End {
+        statement: STATEMENT,
+        fragment: Some(fragment),
+        reason,
+        counters: Bytes::default(),
+    }
+}
+
+#[test]
+fn a_fragment_whose_range_dropped_the_statements_mark_ends_it_with_snapshot_too_old() {
+    // FR-023: the GC threshold passed the mark on the range; another attempt would not find it either.
+    let mut coordination = Coordination::new(STATEMENT);
+    coordination.open(NodeId(2), frame(&spec(OutKind::Gather, 1), 0));
+    let gone = SqlEndReason::Error { code: 239, message: "older than the history".into() };
+    let out = coordination.on_frame(NodeId(2), &ended(0, gone), &|_| Some(NodeId(3)));
+    assert!(out.is_empty(), "no retry: {out:?}");
+    let Verdict::Failed(error) = coordination.verdict() else { panic!("failed") };
+    assert_eq!((error.code, error.name), (239, "SnapshotTooOld"));
+}
+
+#[test]
+fn the_partitions_of_a_keyed_stage_count_until_they_end_and_an_error_of_one_ends_the_statement() {
+    // T225: a partition is not retried; the statement is done once its leaves and its partitions ended.
+    let mut coordination = Coordination::new(STATEMENT);
+    let leader = |_| None;
+    coordination.open(NodeId(2), frame(&spec(OutKind::Hash, 2), 0));
+    coordination.open_stage(NodeId(2), frame(&spec(OutKind::Gather, 1), 1));
+    coordination.open_stage(NodeId(3), frame(&spec(OutKind::Gather, 1), 2));
+    coordination.on_frame(NodeId(2), &ended(0, SqlEndReason::Done), &leader);
+    coordination.on_frame(NodeId(2), &ended(1, SqlEndReason::Done), &leader);
+    assert_eq!(coordination.verdict(), Verdict::Running);
+    coordination.on_frame(NodeId(3), &ended(2, SqlEndReason::Done), &leader);
+    assert_eq!(coordination.verdict(), Verdict::Done);
+    // A partition's error fails the statement; its node's fall too.
+    let mut coordination = Coordination::new(STATEMENT);
+    coordination.open_stage(NodeId(3), frame(&spec(OutKind::Gather, 1), 0));
+    let full = SqlEndReason::Error { code: 146, message: "over the memory limit".into() };
+    coordination.on_frame(NodeId(3), &ended(0, full), &leader);
+    let Verdict::Failed(error) = coordination.verdict() else { panic!("failed") };
+    assert_eq!(error.code, 146);
+    let mut coordination = Coordination::new(STATEMENT);
+    coordination.open_stage(NodeId(3), frame(&spec(OutKind::Gather, 1), 0));
+    assert!(coordination.node_down(NodeId(3), &leader).is_empty());
+    let Verdict::Failed(error) = coordination.verdict() else { panic!("failed") };
+    assert!(error.retryable);
+}

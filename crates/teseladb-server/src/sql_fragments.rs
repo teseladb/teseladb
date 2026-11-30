@@ -439,6 +439,8 @@ fn coded_error(code: i32, message: String, retryable: bool) -> CodedError {
         coded::COMMAND_NOT_SUPPORTED => "CommandNotSupported",
         coded::OUT_OF_DISK_SPACE => "OutOfDiskSpace",
         13 => "Unauthorized",
+        // The GC threshold passed the statement's mark on the range a fragment read (FR-023).
+        239 => "SnapshotTooOld",
         _ if retryable => "RetryableError",
         _ => "InternalError",
     };
