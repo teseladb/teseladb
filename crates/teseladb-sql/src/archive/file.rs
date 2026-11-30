@@ -43,6 +43,12 @@ pub const META_COLLECTION: &str = "teseladb.collection";
 pub const META_SCHEMA_VERSION: &str = "teseladb.schema_version";
 /// The key of the file's metadata with the checksum of its documents.
 pub const META_CHECKSUM: &str = "teseladb.checksum";
+/// The key of the file's metadata with the least and the greatest NaN of each double column in each row group that
+/// holds one (025 T240): entries `group:column:least:greatest` joined by `;`, the column's name in hexadecimal and
+/// each NaN by its 64 bits in hexadecimal. A row group's statistics leave NaNs out (and count them), so `min` and
+/// `max` of a double column, which place a NaN by its sign and bits, need them to be answered from the statistics.
+/// No entry is written for a file without a NaN.
+pub const META_NANS: &str = "teseladb.nans";
 /// The writer a file names in its footer (`created_by`), in the form the format asks for
 /// (`<application> version <version>`): readers of other products decide by it which known defects of a writer
 /// to work around, so a file must not name a writer that did not write it.
@@ -233,6 +239,17 @@ pub fn write_file(
     let mut writer =
         ArrowWriter::try_new(&mut bytes, batch.schema(), Some(props)).map_err(file_error)?;
     writer.write(&batch).map_err(file_error)?;
+    // Every row group closed, so that the NaNs of each are known before the footer is written.
+    writer.flush().map_err(file_error)?;
+    let groups = writer
+        .flushed_row_groups()
+        .iter()
+        .map(|g| usize::try_from(g.num_rows()).map_err(file_error))
+        .collect::<Result<Vec<_>, _>>()?;
+    let nans = nans_of(&batch, &groups);
+    if !nans.is_empty() {
+        writer.append_key_value_metadata(KeyValue::new(META_NANS.into(), nans));
+    }
     writer.close().map_err(file_error)?;
 
     let (min, max) = bounds_of(&batch);
@@ -243,6 +260,65 @@ pub fn write_file(
         min: min.to_bytes().map_err(file_error)?,
         max: max.to_bytes().map_err(file_error)?,
     })
+}
+
+/// The least and the greatest NaN of each double column of `batch` in each row group that holds one, as
+/// [`META_NANS`] writes them; `groups` are the rows of each row group, in the file's order.
+fn nans_of(batch: &RecordBatch, groups: &[usize]) -> String {
+    let schema = batch.schema();
+    let mut entries = Vec::new();
+    for (field, column) in schema.fields().iter().zip(batch.columns()) {
+        let Some(values) = column.as_any().downcast_ref::<Float64Array>() else { continue };
+        let mut start = 0;
+        for (group, &rows) in groups.iter().enumerate() {
+            let end = (start + rows).min(values.len());
+            let mut nans: Option<(u64, u64)> = None;
+            for row in start..end {
+                let v = values.value(row);
+                if values.is_null(row) || !v.is_nan() {
+                    continue;
+                }
+                let bits = v.to_bits();
+                nans = Some(match nans {
+                    None => (bits, bits),
+                    Some((lo, hi)) => (
+                        if v.total_cmp(&f64::from_bits(lo)).is_lt() { bits } else { lo },
+                        if v.total_cmp(&f64::from_bits(hi)).is_gt() { bits } else { hi },
+                    ),
+                });
+            }
+            if let Some((lo, hi)) = nans {
+                entries
+                    .push(format!("{group}:{}:{lo:016x}:{hi:016x}", hex(field.name().as_bytes())));
+            }
+            start = end;
+        }
+    }
+    entries.join(";")
+}
+
+/// The least and the greatest NaN of column `field` in row group `group`, as the file's [`META_NANS`] says them:
+/// `Some(None)` when it names none for them, `None` when the file has no such record (a file without a NaN, or one
+/// written before the record) or it does not read.
+pub(crate) fn nans_in(
+    metadata: Option<&Vec<KeyValue>>,
+    group: usize,
+    field: &str,
+) -> Option<Option<(f64, f64)>> {
+    let record = metadata?.iter().find(|kv| kv.key == META_NANS)?.value.as_deref()?;
+    let name = hex(field.as_bytes());
+    for entry in record.split(';') {
+        let parts: Vec<&str> = entry.split(':').collect();
+        let [g, column, lo, hi] = parts.as_slice() else { return None };
+        if g.parse::<usize>().ok()? != group || *column != name {
+            continue;
+        }
+        let lo = f64::from_bits(u64::from_str_radix(lo, 16).ok()?);
+        let hi = f64::from_bits(u64::from_str_radix(hi, 16).ok()?);
+        let ordered = lo.is_nan() && hi.is_nan() && lo.total_cmp(&hi).is_le();
+        return ordered.then_some(Some((lo, hi)));
+    }
+    Some(None)
 }
 
 /// The value of row `row` of `array` as BSON, for the types whose order the manifest's bounds and the pruning

@@ -15,6 +15,11 @@
 //! field's bounds, and the type of the column can be read from them (`teseladb_sql::source::bounds`). The zone maps
 //! are not used: they hold every version of a block and compare the stored values across types, where a column of
 //! the statement takes only the values of its types.
+//!
+//! A fragment that adds the archive of its collection to its range ([`archive_statistics`], 025 T240) answers the
+//! row groups of the archived files it takes whole from their exact statistics (rows, least and greatest value of
+//! each column, a double's NaNs and zeros included) and reads the others; its local part answers as a fragment
+//! without the archive would, or is read; every part sends its own states.
 
 use std::rc::Rc;
 
@@ -52,6 +57,12 @@ fn counts_rows(aggregate: &AggregateSpec) -> bool {
 /// collection without an archive the fragment adds.
 #[must_use]
 pub fn counts_only(spec: &FragmentSpec) -> bool {
+    counts_straight(spec) && !spec.archive
+}
+
+/// Whether `spec` is the partial half of an aggregation without groups whose every aggregate counts its rows,
+/// straight over the scan, whether or not it adds an archive.
+fn counts_straight(spec: &FragmentSpec) -> bool {
     let Some(PartialSpec::Aggregate { group_by, aggregates, .. }) = &spec.partial else {
         return false;
     };
@@ -61,7 +72,47 @@ pub fn counts_only(spec: &FragmentSpec) -> bool {
         && spec.filter.is_none()
         && spec.project.is_empty()
         && spec.scan.limit.is_none()
-        && !spec.archive
+}
+
+/// What a fragment that adds the archive to its range gives from statistics (025 T240).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArchiveShape {
+    /// Only counts of its rows: a row group taken whole gives its rows.
+    Count,
+    /// Only `min` and `max` of columns: a row group taken whole gives the least and greatest value of each.
+    Bounds(Vec<Bound>),
+}
+
+impl ArchiveShape {
+    /// The columns whose bounds the row groups must give, each once, in the order the aggregates first name them.
+    #[must_use]
+    pub fn columns(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        if let Self::Bounds(bounds) = self {
+            for bound in bounds {
+                if !out.contains(&bound.column) {
+                    out.push(bound.column.clone());
+                }
+            }
+        }
+        out
+    }
+}
+
+/// What the fragment `spec`, which adds the archive of its range's collection (`archive`), may answer from
+/// statistics, when its coordinator lets it: the row groups of the archived files it takes whole are answered from
+/// their statistics and the rest read (`teseladb_sql::archive::ArchiveStatistics`), and the local part answers
+/// from its own statistics ([`counts_only`], [`bounds_only`] of the same fragment without the archive) or is read.
+/// Each part sends its states; the coordinator's final half merges them, so the result is the scan's.
+#[must_use]
+pub fn archive_statistics(spec: &FragmentSpec) -> Option<ArchiveShape> {
+    if !(spec.statistics && spec.archive) {
+        return None;
+    }
+    if counts_straight(spec) {
+        return Some(ArchiveShape::Count);
+    }
+    bounds_straight(spec).map(ArchiveShape::Bounds)
 }
 
 /// Whether the fragment `spec` may answer from its range's statistics: its coordinator lets it, and it
@@ -98,6 +149,15 @@ fn bound_of(aggregate: &AggregateSpec) -> Option<Bound> {
 /// limit between) of a collection without an archive the fragment adds.
 #[must_use]
 pub fn bounds_only(spec: &FragmentSpec) -> Option<Vec<Bound>> {
+    if spec.archive {
+        return None;
+    }
+    bounds_straight(spec)
+}
+
+/// The bounds `spec` gives when it gives only `min` and `max` of columns straight over the scan, whether or not it
+/// adds an archive.
+fn bounds_straight(spec: &FragmentSpec) -> Option<Vec<Bound>> {
     let Some(PartialSpec::Aggregate { group_by, aggregates, .. }) = &spec.partial else {
         return None;
     };
@@ -105,8 +165,7 @@ pub fn bounds_only(spec: &FragmentSpec) -> Option<Vec<Bound>> {
         && !aggregates.is_empty()
         && spec.filter.is_none()
         && spec.project.is_empty()
-        && spec.scan.limit.is_none()
-        && !spec.archive;
+        && spec.scan.limit.is_none();
     if !straight {
         return None;
     }
