@@ -43,5 +43,7 @@ teseladb-columns = { path = "../../crates/teseladb-columns" }
 teseladb-sql = { path = "../../crates/teseladb-sql" }
 # 025 FR-015: the `sql-kernels` scenario measures 010's vector kernels against those of teseladb-columns.
 teseladb-mql = { path = "../../crates/teseladb-mql" }
+# 025 T049: and the node's keyed hasher against the original's column hashing.
+teseladb-hash = { workspace = true }
 teseladb-sqlparse = { path = "../../crates/teseladb-sqlparse" }
 teseladb-sqlplan = { path = "../../crates/teseladb-sqlplan" }

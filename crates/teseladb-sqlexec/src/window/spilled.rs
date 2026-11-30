@@ -1,174 +1,48 @@
 //! The evaluation of a window partition larger than the memory of the operator whose frames reach the end of the
 //! partition, in two passes over its rows written to the temporary store (025 FR-027, FR-035, FR-051).
 //!
-//! The first pass sees the rows as they come and writes them: it counts them and feeds the aggregates whose frames
-//! end at the end of the partition. The second pass reads the rows back in their order and gives each its values:
+//! The first pass sees the rows as they come and writes them: it counts them, feeds the aggregates whose frames end
+//! at the end of the partition, keeps the last value of `last_value` and notes where the large peer groups end. The
+//! second pass reads the rows back in their order and gives each its values:
 //!
 //! - an aggregate over the whole partition has one value, the first pass's;
 //! - an aggregate from a start to the end of the partition is the whole partition less the rows before its start:
-//!   the second pass takes those rows out of the first pass's accumulator (`retract_batch`) as the start moves, a
-//!   number of rows before or after the current one (`ROWS`) or the start of its peers (`RANGE`, `GROUPS` from the
-//!   current row), whose value it computes once;
-//! - `ntile` and `percent_rank` need only the number of rows of the partition, known after the first pass, and the
-//!   peers of each row;
+//!   the second pass takes those rows out of the first pass's accumulator (`retract_batch`) as the start moves, and
+//!   computes the value of each start once;
+//! - `first_value` and `nth_value` take the value of the row at the start (or `n − 1` rows after it), held from the
+//!   start on; `last_value` is the last row of the partition, or NULL when the frame is empty;
+//! - `ntile` and `percent_rank` need only the number of rows of the partition and the peers of each row; `cume_dist`
+//!   needs the end of each peer group: the next group's first row read back, the end of the partition, or, for a
+//!   group of more than [`LARGE_PEER_GROUP_ROWS`] rows, the end the first pass noted;
+//! - the frame starts: a number of rows before or after the current one (`ROWS`), the first row of its peers, of the
+//!   peer group `n` groups before or after its own (`GROUPS`), or the first row whose order value is within an offset
+//!   before or after its own (`RANGE`), found by a pointer that only moves forward as the original's search does;
 //! - the functions of bounded frames go through the stream of the bounded window operator (`stream`).
 //!
-//! So no partition is held whole: the second pass holds the rows a frame start has not passed yet, at most the offset
-//! of a `ROWS` frame, and the rows of a stretch. The other frames that reach the end (`cume_dist`, `first_value`,
-//! `last_value` and `nth_value` over them, `RANGE` and `GROUPS` from an offset) keep their partition in memory.
+//! So no partition is held whole: the second pass holds the rows a frame start has not passed yet, the rows up to the
+//! row a frame start ahead of the current one needs (at most `n` peer groups of up to [`LARGE_PEER_GROUP_ROWS`] rows,
+//! or the rows within a `RANGE` offset, as the bounded stream holds them) and the rows of a stretch. Still held in
+//! memory (146 past the limit): `first_value`, `last_value` and `nth_value` with `IGNORE NULLS`, and `nth_value` from
+//! the end of the frame (a negative `n`, or a reversed `nth_value`).
 
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use teseladb_columns::array::{Array, ArrayRef, BooleanArray, Float64Array, UInt64Array};
-use teseladb_columns::compute::{concat, concat_batches, filter};
+use teseladb_columns::array::{Array, ArrayRef, BooleanArray, UInt64Array};
+use teseladb_columns::compute::{SortOptions, concat, concat_batches, filter};
 use teseladb_columns::datatypes::SchemaRef;
 use teseladb_columns::record_batch::{RecordBatch, RecordBatchOptions};
-use teseladb_columns::row::{OwnedRow, RowConverter, SortField};
 use teseladb_sqlplan::common::cast::as_boolean_array;
+use teseladb_sqlplan::common::utils::compare_rows;
 use teseladb_sqlplan::common::{Result, ScalarValue, SqlError};
-use teseladb_sqlplan::expr::{Accumulator, WindowFrameBound, WindowFrameUnits};
+use teseladb_sqlplan::expr::Accumulator;
 
 use crate::physical_expr::PhysicalExpr;
 use crate::physical_expr::window::{
-    AggregateWindowExpr, PlainAggregateWindowExpr, SlidingAggregateWindowExpr, StandardWindowExpr,
-    WindowExpr,
+    AggregateWindowExpr, PlainAggregateWindowExpr, SlidingAggregateWindowExpr, WindowExpr,
 };
-use crate::window::expr::WindowUDFExpr;
+use crate::window::frame::{Kind, LARGE_PEER_GROUP_ROWS, Peers, Pick, Start, Tail, kind_of};
 use crate::window::stream::PartitionStream;
-
-/// How an expression gets its values when its partition is spilled.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    /// A bounded frame: the stream of the second pass.
-    Streamed,
-    /// An aggregate over the whole partition.
-    Whole,
-    /// An aggregate from `back` rows before the current one to the end.
-    RowsBack(u64),
-    /// An aggregate from `ahead` rows after the current one to the end.
-    RowsAhead(u64),
-    /// An aggregate from the first of the current row's peers to the end.
-    PeersOn,
-    /// `ntile` with its number of buckets.
-    Ntile(u64),
-    /// `percent_rank`.
-    PercentRank,
-}
-
-/// The kind of `expr` when its partition is spilled; `None` when it must keep its partition in memory.
-fn kind_of(expr: &Rc<dyn WindowExpr>) -> Option<Kind> {
-    if expr.uses_bounded_memory() {
-        return Some(Kind::Streamed);
-    }
-    let any = expr.as_any();
-    let frame = expr.get_window_frame();
-    if any.downcast_ref::<PlainAggregateWindowExpr>().is_some() {
-        // A plain aggregate starts at the first row: ending at the last, its frame is the whole partition.
-        return Some(Kind::Whole);
-    }
-    if any.downcast_ref::<SlidingAggregateWindowExpr>().is_some() {
-        return match (&frame.units, &frame.start_bound) {
-            (WindowFrameUnits::Rows, WindowFrameBound::Preceding(rows)) => {
-                rows_of(rows).map(Kind::RowsBack)
-            }
-            (WindowFrameUnits::Rows, WindowFrameBound::CurrentRow) => Some(Kind::RowsBack(0)),
-            (WindowFrameUnits::Rows, WindowFrameBound::Following(rows)) => {
-                rows_of(rows).map(Kind::RowsAhead)
-            }
-            (WindowFrameUnits::Range | WindowFrameUnits::Groups, WindowFrameBound::CurrentRow) => {
-                Some(Kind::PeersOn)
-            }
-            _ => None,
-        };
-    }
-    let standard = any.downcast_ref::<StandardWindowExpr>()?;
-    let function = standard.get_standard_func_expr();
-    let udf = function.as_any().downcast_ref::<WindowUDFExpr>()?;
-    match udf.fun().name() {
-        "percent_rank" => Some(Kind::PercentRank),
-        "ntile" => {
-            let literal = udf.args().first()?;
-            let batch = RecordBatch::try_new_with_options(
-                Rc::new(teseladb_columns::datatypes::Schema::empty()),
-                vec![],
-                &RecordBatchOptions::new().with_row_count(Some(1)),
-            )
-            .ok()?;
-            match literal.evaluate(&batch).ok()? {
-                teseladb_sqlplan::expr::ColumnarValue::Scalar(value) => {
-                    rows_of(&value).filter(|&n| n > 0).map(Kind::Ntile)
-                }
-                teseladb_sqlplan::expr::ColumnarValue::Array(_) => None,
-            }
-        }
-        _ => None,
-    }
-}
-
-/// A count of rows written as a constant of the frame.
-fn rows_of(value: &ScalarValue) -> Option<u64> {
-    match value {
-        ScalarValue::UInt64(Some(n)) => Some(*n),
-        ScalarValue::Int64(Some(n)) => u64::try_from(*n).ok(),
-        ScalarValue::UInt32(Some(n)) => Some(u64::from(*n)),
-        ScalarValue::Int32(Some(n)) => u64::try_from(*n).ok(),
-        _ => None,
-    }
-}
-
-/// Whether every expression can be evaluated in two passes, so their partitions can be spilled.
-pub(crate) fn can_spill(exprs: &[Rc<dyn WindowExpr>]) -> bool {
-    exprs.iter().all(|expr| kind_of(expr).is_some())
-}
-
-/// The start of the peer group of each row, by the order of one expression.
-#[derive(Debug)]
-struct Peers {
-    converter: Option<RowConverter>,
-    last: Option<OwnedRow>,
-    start: u64,
-}
-
-impl Peers {
-    fn try_new(expr: &Rc<dyn WindowExpr>, schema: &SchemaRef) -> Result<Self> {
-        let converter = if expr.order_by().is_empty() {
-            None
-        } else {
-            let fields = expr
-                .order_by()
-                .iter()
-                .map(|sort| {
-                    Ok(SortField::new_with_options(sort.expr.data_type(schema)?, sort.options))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            Some(RowConverter::new(fields)?)
-        };
-        Ok(Self { converter, last: None, start: 0 })
-    }
-
-    /// The start of the peer group of each row of `batch`, whose first row is the `at`-th of the partition.
-    fn starts(
-        &mut self,
-        expr: &Rc<dyn WindowExpr>,
-        batch: &RecordBatch,
-        at: u64,
-    ) -> Result<Vec<u64>> {
-        let Some(converter) = &self.converter else { return Ok(vec![0; batch.num_rows()]) };
-        let columns: Vec<ArrayRef> =
-            expr.order_by_columns(batch)?.into_iter().map(|column| column.values).collect();
-        let rows = converter.convert_columns(&columns)?;
-        let mut out = Vec::with_capacity(batch.num_rows());
-        for (i, row) in rows.iter().enumerate() {
-            if self.last.as_ref().is_none_or(|last| last.row() != row) {
-                self.start = at + i as u64;
-                self.last = Some(row.owned());
-            }
-            out.push(self.start);
-        }
-        Ok(out)
-    }
-}
 
 /// The arguments of an aggregate and its `FILTER`, evaluated over a batch.
 fn arguments(
@@ -238,12 +112,38 @@ struct Plan {
     kind: Kind,
     accumulator: Option<Box<dyn Accumulator>>,
     filter: Option<Rc<dyn PhysicalExpr>>,
+    /// The value of an aggregate over an empty frame (a start past the last row).
+    empty: ScalarValue,
+    /// The order of the expression's first sort key (`RANGE` offsets).
+    options: SortOptions,
+    /// The NULL of the expression's type (`first_value`, `last_value`, `nth_value` over an empty frame).
+    null: ScalarValue,
+    /// First pass: the peers of the rows, the rows seen, the start of the open peer group, and the peer groups of
+    /// at least `LARGE_PEER_GROUP_ROWS` rows (start, end), in their order.
+    first_peers: Option<Peers>,
+    first_rows: u64,
+    first_group: u64,
+    large: VecDeque<(u64, u64)>,
+    /// First pass: the value of the last row of the partition (`last_value`).
+    last_row: Option<ScalarValue>,
+    /// Second pass: the peers of the rows read back.
     peers: Option<Peers>,
     /// Second pass: the rows not taken out of the accumulator, from the `retracted`-th.
     held: Held,
     retracted: u64,
     /// Second pass: the starts of the peer groups of the rows not answered yet.
     starts: VecDeque<u64>,
+    /// Second pass: the starts of the peer groups known from the current row's on (read back, or noted by the first
+    /// pass as the end of a large group).
+    known: VecDeque<u64>,
+    /// Second pass: the starts of the current row's peer group and of the groups before it a `GROUPS n PRECEDING`
+    /// start can reach.
+    behind: VecDeque<u64>,
+    /// Second pass: the order values a `RANGE` start is searched in, and where the search stands.
+    order: Option<Tail>,
+    lo: u64,
+    /// Second pass: the values a `first_value` or `nth_value` gives, from the current frame start on.
+    picked: Option<Tail>,
     /// The rows answered, and the value of the last start, which the rows of the same start share.
     answered: u64,
     last: Option<(u64, ScalarValue)>,
@@ -261,25 +161,51 @@ impl Plan {
                     .downcast_ref::<SlidingAggregateWindowExpr>()
                     .map(|sliding| sliding as &dyn AggregateWindowExpr),
             };
-        let (accumulator, filter) = match (kind, aggregate) {
-            (Kind::Streamed, _) | (_, None) => (None, None),
-            (_, Some(aggregate)) => {
-                (Some(aggregate.get_accumulator()?), aggregate.filter_expr().cloned())
+        let (accumulator, filter, empty) = match (&kind, aggregate) {
+            (Kind::Whole | Kind::Sliding(_), Some(aggregate)) => {
+                // The value of an empty frame, given without reading the partition to its end.
+                let empty = aggregate.get_accumulator()?.evaluate()?;
+                (Some(aggregate.get_accumulator()?), aggregate.filter_expr().cloned(), empty)
             }
+            _ => (None, None, ScalarValue::Null),
         };
-        let peers = match kind {
-            Kind::PeersOn | Kind::PercentRank => Some(Peers::try_new(expr, schema)?),
+        let peers = if kind.needs_peers() { Some(Peers::try_new(expr, schema)?) } else { None };
+        let first_peers =
+            if kind.waits_for_group_ends() { Some(Peers::try_new(expr, schema)?) } else { None };
+        let order = match kind.start() {
+            Some(Start::RangeBack(_) | Start::RangeAhead(_)) => Some(Tail::default()),
             _ => None,
         };
+        let (picked, null) = match &kind {
+            Kind::Pick(_, pick) => (
+                matches!(pick, Pick::At(_)).then(Tail::default),
+                ScalarValue::try_from(expr.field()?.data_type())?,
+            ),
+            _ => (None, ScalarValue::Null),
+        };
+        let options = expr.order_by().first().map(|sort| sort.options).unwrap_or_default();
         Ok(Self {
             expr: Rc::clone(expr),
             kind,
             accumulator,
             filter,
+            empty,
+            options,
+            null,
+            first_peers,
+            first_rows: 0,
+            first_group: 0,
+            large: VecDeque::new(),
+            last_row: None,
             peers,
             held: Held::default(),
             retracted: 0,
             starts: VecDeque::new(),
+            known: VecDeque::new(),
+            behind: VecDeque::new(),
+            order,
+            lo: 0,
+            picked,
             answered: 0,
             last: None,
         })
@@ -291,29 +217,102 @@ impl Plan {
             .ok_or_else(|| SqlError::Internal("a window aggregate without its accumulator".into()))
     }
 
-    /// First pass: the aggregates take every row of the partition.
+    /// First pass: the aggregates take every row of the partition, `last_value` its last row, and the ends of the
+    /// large peer groups are noted.
     fn first(&mut self, batch: &RecordBatch) -> Result<()> {
-        if matches!(self.kind, Kind::Streamed | Kind::Ntile(_) | Kind::PercentRank) {
-            return Ok(());
+        match self.kind {
+            Kind::Whole | Kind::Sliding(_) => {
+                let (args, mask) = arguments(&self.expr, self.filter.as_ref(), batch)?;
+                let args = filtered(&args, mask.as_ref())?;
+                self.accumulator()?.update_batch(&args)?;
+            }
+            Kind::Pick(_, Pick::Last) => {
+                let args = self.expr.evaluate_args(batch)?;
+                if let Some(arg) = args.first()
+                    && !arg.is_empty()
+                {
+                    self.last_row = Some(ScalarValue::try_from_array(arg.as_ref(), arg.len() - 1)?);
+                }
+            }
+            _ => {}
         }
-        let (args, mask) = arguments(&self.expr, self.filter.as_ref(), batch)?;
-        let args = filtered(&args, mask.as_ref())?;
-        self.accumulator()?.update_batch(&args)
+        let starts = match &mut self.first_peers {
+            Some(peers) => Some(peers.starts(&self.expr, batch, self.first_rows)?),
+            None => None,
+        };
+        for start in starts.into_iter().flatten() {
+            if start != self.first_group {
+                if start - self.first_group >= LARGE_PEER_GROUP_ROWS {
+                    self.large.push_back((self.first_group, start));
+                }
+                self.first_group = start;
+            }
+        }
+        self.first_rows += batch.num_rows() as u64;
+        Ok(())
     }
 
     /// Second pass: takes `batch`, whose first row is the `at`-th of the partition.
     fn second(&mut self, batch: &RecordBatch, at: u64) -> Result<()> {
-        match self.kind {
-            Kind::RowsBack(_) | Kind::RowsAhead(_) | Kind::PeersOn => {
-                let (args, mask) = arguments(&self.expr, self.filter.as_ref(), batch)?;
-                self.held.append(args, mask)?;
-            }
-            _ => {}
+        if matches!(self.kind, Kind::Sliding(_)) {
+            let (args, mask) = arguments(&self.expr, self.filter.as_ref(), batch)?;
+            self.held.append(args, mask)?;
         }
-        if let Some(peers) = &mut self.peers {
-            self.starts.extend(peers.starts(&self.expr, batch, at)?);
+        if let Some(order) = &mut self.order {
+            let column = self
+                .expr
+                .order_by_columns(batch)?
+                .into_iter()
+                .next()
+                .ok_or_else(|| SqlError::Internal("a RANGE frame without its order".into()))?;
+            order.push(column.values);
+        }
+        if let Some(picked) = &mut self.picked {
+            let arg =
+                self.expr.evaluate_args(batch)?.into_iter().next().ok_or_else(|| {
+                    SqlError::Internal("a window function without its value".into())
+                })?;
+            picked.push(arg);
+        }
+        let starts = match &mut self.peers {
+            Some(peers) => Some(peers.starts(&self.expr, batch, at)?),
+            None => None,
+        };
+        if let Some(starts) = starts {
+            for &start in &starts {
+                if self.known.back().is_none_or(|&known| known < start) {
+                    self.known.push_back(start);
+                    self.chain_large_ends(start);
+                }
+            }
+            self.starts.extend(starts);
         }
         Ok(())
+    }
+
+    /// A peer group starting at `start` was read: if the first pass noted it large, its end (and the ends of the
+    /// large groups right after it) are known starts; if it is the last group of the partition, the end of the
+    /// partition is, so a last group of any size is not read to its end first.
+    fn chain_large_ends(&mut self, start: u64) {
+        let mut start = start;
+        loop {
+            if self.first_peers.is_some() && start == self.first_group {
+                // After the first pass `first_group` is the start of the last group and `first_rows` the rows.
+                self.known.push_back(self.first_rows);
+                return;
+            }
+            while self.large.front().is_some_and(|&(large, _)| large < start) {
+                self.large.pop_front();
+            }
+            match self.large.front() {
+                Some(&(large, end)) if large == start => {
+                    self.large.pop_front();
+                    self.known.push_back(end);
+                    start = end;
+                }
+                _ => return,
+            }
+        }
     }
 
     /// Takes out of the accumulator the rows before the `to`-th.
@@ -343,83 +342,217 @@ impl Plan {
         Ok(value)
     }
 
+    /// The start of the frame of the `row`-th row, whose peer group starts at `group`; `None` while it depends on
+    /// rows not read back yet.
+    fn frame_start(
+        &mut self,
+        start: &Start,
+        row: u64,
+        group: Option<u64>,
+        arrived: u64,
+        rows: u64,
+    ) -> Result<Option<u64>> {
+        let group = || group.ok_or_else(|| SqlError::Internal("a window row without peers".into()));
+        Ok(match start {
+            Start::First => Some(0),
+            Start::Back(back) => Some(row.saturating_sub(*back)),
+            Start::Ahead(ahead) => Some(row.saturating_add(*ahead).min(rows)),
+            Start::Peers => Some(group()?),
+            Start::GroupsBack(back) => {
+                let group = group()?;
+                if self.behind.back() != Some(&group) {
+                    self.behind.push_back(group);
+                    let keep = usize::try_from(*back).unwrap_or(usize::MAX).saturating_add(1);
+                    while self.behind.len() > keep {
+                        self.behind.pop_front();
+                    }
+                }
+                self.behind.front().copied()
+            }
+            Start::GroupsAhead(ahead) => {
+                // `known` starts with the current row's group; it ends with `rows` once the last group is read.
+                match self.known.get(usize::try_from(*ahead).unwrap_or(usize::MAX)) {
+                    Some(&start) => Some(start),
+                    None if arrived >= rows || self.known.back() == Some(&rows) => Some(rows),
+                    None => None,
+                }
+            }
+            Start::RangeBack(offset) => self.range_start(offset, true, row, arrived, rows)?,
+            Start::RangeAhead(offset) => self.range_start(offset, false, row, arrived, rows)?,
+        })
+    }
+
+    /// The first row whose order value is not before the `row`-th's moved by `offset` (back when `preceding`), as the
+    /// original's search: the pointer only moves forward. `None` while the rows read back are all before it.
+    fn range_start(
+        &mut self,
+        offset: &ScalarValue,
+        preceding: bool,
+        row: u64,
+        arrived: u64,
+        rows: u64,
+    ) -> Result<Option<u64>> {
+        let options = self.options;
+        let order = self
+            .order
+            .as_ref()
+            .ok_or_else(|| SqlError::Internal("a RANGE frame without its order".into()))?;
+        let value = order.value(row)?;
+        let target = if value.is_null() {
+            Some(value)
+        } else if preceding == options.descending {
+            value.add_checked(offset).ok()
+        } else if value.is_unsigned() && value < *offset {
+            Some(value.sub(&value)?)
+        } else {
+            value.sub_checked(offset).ok()
+        };
+        // Past the range of the type the bound is beyond the edge of the partition.
+        let Some(target) = target else {
+            return Ok(Some(if preceding { self.lo } else { rows }));
+        };
+        let target = [target];
+        while self.lo < arrived
+            && compare_rows(&[order.value(self.lo)?], &target, &[options])?.is_lt()
+        {
+            self.lo += 1;
+        }
+        Ok((self.lo < arrived || arrived >= rows).then_some(self.lo))
+    }
+
+    /// Where the current row's peer group (the first of `known`) ends; `None` while it is not known.
+    fn group_end(&self, arrived: u64, rows: u64) -> Option<u64> {
+        // `known` starts with the current row's group.
+        match self.known.get(1) {
+            Some(&end) => Some(end),
+            None if arrived >= rows => Some(rows),
+            None => None,
+        }
+    }
+
+    /// The value of the `row`-th row, the next not answered; `None` while it depends on rows not read back yet.
+    fn value_of(&mut self, row: u64, arrived: u64, rows: u64) -> Result<Option<ScalarValue>> {
+        let group =
+            match &self.peers {
+                Some(_) => Some(*self.starts.front().ok_or_else(|| {
+                    SqlError::Internal("a window row without its peer group".into())
+                })?),
+                None => None,
+            };
+        if let Some(group) = group {
+            while self.known.front().is_some_and(|&known| known < group) {
+                self.known.pop_front();
+            }
+        }
+        let kind = self.kind.clone();
+        let start = match kind.start() {
+            Some(start) => self.frame_start(start, row, group, arrived, rows)?,
+            None => None,
+        };
+        let value = match &kind {
+            Kind::PercentRank => {
+                let group = group.unwrap_or(0);
+                Some(ScalarValue::Float64(Some(if rows > 1 {
+                    group as f64 / (rows - 1) as f64
+                } else {
+                    0.0
+                })))
+            }
+            Kind::CumeDist => self
+                .group_end(arrived, rows)
+                .map(|end| ScalarValue::Float64(Some(end as f64 / rows as f64))),
+            Kind::Sliding(how) => match start {
+                Some(start) if start >= rows => Some(self.empty.clone()),
+                Some(start) if start <= arrived => {
+                    let value = self.value_from(start)?;
+                    if *how == Start::Peers {
+                        // The rows of the group share the value computed at its start: each can leave once answered.
+                        self.retract_to(row + 1)?;
+                    }
+                    Some(value)
+                }
+                _ => None,
+            },
+            Kind::Pick(_, pick) => match start {
+                None => None,
+                Some(start) if start >= rows => Some(self.null.clone()),
+                Some(start) => match pick {
+                    Pick::Last => Some(self.last_row.clone().unwrap_or_else(|| self.null.clone())),
+                    Pick::At(after) => {
+                        let at = start.saturating_add(*after);
+                        if at >= rows {
+                            Some(self.null.clone())
+                        } else if at >= arrived {
+                            None
+                        } else {
+                            let picked = self.picked.as_ref().ok_or_else(|| {
+                                SqlError::Internal("a window function without its values".into())
+                            })?;
+                            Some(picked.value(at)?)
+                        }
+                    }
+                },
+            },
+            Kind::Streamed | Kind::Whole | Kind::Ntile(_) => {
+                return Err(SqlError::Internal("a window value answered row by row".into()));
+            }
+        };
+        if value.is_some() {
+            if group.is_some() {
+                self.starts.pop_front();
+            }
+            if let Some(order) = &mut self.order {
+                order.drop_to(self.lo.min(row + 1));
+            }
+            if let (Some(picked), Some(start)) = (&mut self.picked, start) {
+                picked.drop_to(start);
+            }
+        }
+        Ok(value)
+    }
+
     /// Second pass: the values of the rows it can answer, after `arrived` rows of the `rows` of the partition.
     fn answer(&mut self, arrived: u64, rows: u64) -> Result<Option<ArrayRef>> {
         let from = self.answered;
-        let to = match self.kind {
-            Kind::Streamed => return Ok(None),
-            // A frame from `ahead` rows on needs those rows read, or the end of the partition.
-            Kind::RowsAhead(ahead) => {
-                if arrived >= rows {
-                    arrived
+        match self.kind {
+            Kind::Streamed => Ok(None),
+            Kind::Whole | Kind::Ntile(_) => {
+                if arrived <= from {
+                    return Ok(None);
+                }
+                let count = usize::try_from(arrived - from)
+                    .map_err(|_| SqlError::Internal("too many window rows in a stretch".into()))?;
+                let values: ArrayRef = if let Kind::Ntile(buckets) = self.kind {
+                    Rc::new(UInt64Array::from_iter_values(
+                        (from..arrived).map(|row| ntile_of(row, rows, buckets)),
+                    ))
                 } else {
-                    arrived.saturating_sub(ahead)
-                }
-            }
-            _ => arrived,
-        };
-        if to <= from {
-            return Ok(None);
-        }
-        let count = usize::try_from(to - from)
-            .map_err(|_| SqlError::Internal("too many window rows in a stretch".into()))?;
-        let values: ArrayRef = match self.kind {
-            Kind::Whole => {
-                let value = match &self.last {
-                    Some((_, value)) => value.clone(),
-                    None => {
-                        let value = self.accumulator()?.evaluate()?;
-                        self.last = Some((0, value.clone()));
-                        value
-                    }
+                    let value = match &self.last {
+                        Some((_, value)) => value.clone(),
+                        None => {
+                            let value = self.accumulator()?.evaluate()?;
+                            self.last = Some((0, value.clone()));
+                            value
+                        }
+                    };
+                    value.to_array_of_size(count)?
                 };
-                value.to_array_of_size(count)?
+                self.answered = arrived;
+                Ok(Some(values))
             }
-            Kind::RowsBack(back) => {
-                let mut values = Vec::with_capacity(count);
-                for row in from..to {
-                    values.push(self.value_from(row.saturating_sub(back))?);
+            _ => {
+                let mut values = Vec::new();
+                while self.answered < arrived {
+                    let Some(value) = self.value_of(self.answered, arrived, rows)? else { break };
+                    values.push(value);
+                    self.answered += 1;
                 }
-                ScalarValue::iter_to_array(values)?
-            }
-            Kind::RowsAhead(ahead) => {
-                let mut values = Vec::with_capacity(count);
-                for row in from..to {
-                    values.push(self.value_from(row.saturating_add(ahead).min(rows))?);
+                if values.is_empty() {
+                    return Ok(None);
                 }
-                ScalarValue::iter_to_array(values)?
+                Ok(Some(ScalarValue::iter_to_array(values)?))
             }
-            Kind::PeersOn => {
-                let mut values = Vec::with_capacity(count);
-                for row in from..to {
-                    let start = self.next_start()?;
-                    values.push(self.value_from(start)?);
-                    // The rows of the group share the value computed at its start: each can leave once answered.
-                    self.retract_to(row + 1)?;
-                }
-                ScalarValue::iter_to_array(values)?
-            }
-            Kind::Ntile(buckets) => Rc::new(UInt64Array::from_iter_values(
-                (from..to).map(|row| ntile_of(row, rows, buckets)),
-            )),
-            Kind::PercentRank => {
-                let mut values = Vec::with_capacity(count);
-                for _ in from..to {
-                    let start = self.next_start()?;
-                    values.push(if rows > 1 { start as f64 / (rows - 1) as f64 } else { 0.0 });
-                }
-                Rc::new(Float64Array::from(values))
-            }
-            Kind::Streamed => unreachable!("answered by the stream"),
-        };
-        self.answered = to;
-        Ok(Some(values))
-    }
-
-    fn next_start(&mut self) -> Result<u64> {
-        self.starts
-            .pop_front()
-            .ok_or_else(|| SqlError::Internal("a window row without its peer group".into()))
+        }
     }
 }
 

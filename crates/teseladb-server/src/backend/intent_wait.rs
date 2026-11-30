@@ -222,6 +222,7 @@ mod tests {
             max_stale_ms: Some(90_000),
             nodes: vec![(teseladb_types::NodeId(2), true)],
             backward: false,
+            at: None,
         };
         assert_eq!(
             pin(follower, Some(&learned)),

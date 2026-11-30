@@ -898,6 +898,7 @@ own	crates/teseladb-parquet/src/reader.rs
 own	crates/teseladb-parquet/src/writer.rs
 own	crates/teseladb-sqlexec/src/aggregate/groups.rs
 own	crates/teseladb-sqlexec/src/aggregate/mod.rs
+own	crates/teseladb-sqlexec/src/aggregate/weigh.rs
 own	crates/teseladb-sqlexec/src/budget.rs
 own	crates/teseladb-sqlexec/src/cut.rs
 own	crates/teseladb-sqlexec/src/driver.rs
@@ -914,6 +915,7 @@ own	crates/teseladb-sqlexec/src/fragment_plan.rs
 own	crates/teseladb-sqlexec/src/join/hash.rs
 own	crates/teseladb-sqlexec/src/join/mod.rs
 own	crates/teseladb-sqlexec/src/join/nested_loop.rs
+own	crates/teseladb-sqlexec/src/keyed.rs
 own	crates/teseladb-sqlexec/src/leaf.rs
 own	crates/teseladb-sqlexec/src/lib.rs
 own	crates/teseladb-sqlexec/src/limit.rs
@@ -933,6 +935,7 @@ own	crates/teseladb-sqlexec/src/subquery.rs
 own	crates/teseladb-sqlexec/src/topk.rs
 own	crates/teseladb-sqlexec/src/union.rs
 own	crates/teseladb-sqlexec/src/unnest.rs
+own	crates/teseladb-sqlexec/src/window/frame.rs
 own	crates/teseladb-sqlexec/src/window/mod.rs
 own	crates/teseladb-sqlexec/src/window/operator.rs
 own	crates/teseladb-sqlexec/src/window/spilled.rs

@@ -22,6 +22,7 @@ fn sample(partial: Option<PartialSpec>) -> FragmentSpec {
             now_micros: 1_700_000_000_000_000,
             seed: u64::MAX - 3,
             zone: Some("Europe/Madrid".to_owned()),
+            replica: None,
         },
         scan: ScanSpec {
             collection: "shop.orders".to_owned(),
@@ -116,6 +117,25 @@ fn a_specification_is_read_as_it_was_written() {
         FragmentSpec::decode(&broadcast.encode().expect("encodes")).expect("decodes"),
         broadcast
     );
+}
+
+#[test]
+fn a_statement_on_replicas_tells_its_fragments_and_the_specification_of_any_other_is_unchanged() {
+    // 025 T074b: only a statement whose read preference reads replicas writes `replica`.
+    let leaders = sample(None);
+    let plain = leaders.to_document();
+    let statement = match plain.get("statement") {
+        Some(teseladb_bson::Value::Document(statement)) => statement.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert!(statement.get("replica").is_none(), "{statement:?}");
+    for leader_ok in [false, true] {
+        let mut replicas = sample(None);
+        replicas.statement.replica = Some(leader_ok);
+        let back = FragmentSpec::decode(&replicas.encode().expect("encodes")).expect("decodes");
+        assert_eq!(back.statement.replica, Some(leader_ok));
+        assert_eq!(back, replicas);
+    }
 }
 
 #[test]

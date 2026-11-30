@@ -1,0 +1,371 @@
+//! The partitions of keyed stages a node runs for the statements of the cluster (025 FR-039, FR-043, FR-046, T225).
+//!
+//! A coordinator opens each partition of a keyed stage (the final half of an aggregation with groups, a hash join)
+//! with an `SqlFragment` frame whose spec is a [`StageSpec`]; the node runs it on the core the spec names, in an
+//! engine thread of the SQL's scheduling group, without a place in the node's queue (FR-038, as a leaf fragment).
+//! Its inbox listens to its partition of each input exchange (the rows the leaf fragments send it by the hash of
+//! their key), to the credits of its output and to its end. It gives back the credit of every batch it takes to the
+//! node that sent it, runs its operator over what it received ([`stage_operators`]) and sends what that gives to the
+//! coordinator, one chunk per batch, as credit allows; at the end it tells the coordinator it is done.
+//!
+//! A leaf fragment that runs again (another attempt) sends its rows again: when the first frame of a newer attempt of
+//! a sender comes, the partition ends that sender's older attempts in its receiver, which drops their chunks not yet
+//! whole and keeps the ones it took (the receiver takes each chunk once). A partition is not retried: an error ends
+//! the statement.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use teseladb_columns::account::MemoryAccount;
+use teseladb_columns::datatypes::SchemaRef;
+use teseladb_columns::time::DateTime;
+use teseladb_io::engine::wait;
+use teseladb_io::peer::{SqlBatch, SqlBatchBody, SqlEndReason, SqlFragment, SqlFrame};
+use teseladb_sqlexec::budget::Budget;
+use teseladb_sqlexec::driver::{Advance, Node, Stepper};
+use teseladb_sqlexec::error::max_time_expired;
+use teseladb_sqlexec::exchange::{ExchangeReceiver, ExchangeSender, Partitioning};
+use teseladb_sqlexec::fragment_expr::node_functions;
+use teseladb_sqlexec::keyed::{StageSpec, input_schema, stage_operators};
+use teseladb_sqlexec::operator::{FunctionEnv, Inputs, Operator, StatementEnv, Step};
+use teseladb_sqlplan::common::config::ConfigOptions;
+use teseladb_sqlplan::common::{Result, SqlError};
+use teseladb_types::{Bytes, NodeId};
+use teseladb_wire::commands::server_params::SqlParams;
+
+use crate::spill::TempStore;
+use crate::sql::driver::StepOptions;
+use crate::sql::spill::FragmentStore;
+use crate::sql_exchange::{
+    self, Endpoint, Inbox, MAX_FRAME_ROWS_BYTES, batch_from_wire, batch_to_wire, credit_to_wire,
+};
+use crate::sql_fragments::FragmentSpill;
+use crate::sql_fragments::{end_frame, statement_seed};
+
+/// How long the loop of a partition parks at most while it waits for a frame.
+const WAIT: Duration = Duration::from_millis(100);
+
+/// Partitions of keyed stages this node ran, and the cores (as bits) they ran on.
+static STAGES: AtomicU64 = AtomicU64::new(0);
+static STAGE_CORES: AtomicU64 = AtomicU64::new(0);
+
+/// The partitions of keyed stages this node ran since it started, and the cores they ran on, as bits.
+pub fn stages_run() -> (u64, u64) {
+    (STAGES.load(Ordering::Relaxed), STAGE_CORES.load(Ordering::Relaxed))
+}
+
+/// What the inputs of a partition received, shared by its input operators and its loop.
+struct Arrivals {
+    /// The exchange of each input, in the order of the inputs.
+    exchanges: Vec<u32>,
+    receivers: Vec<ExchangeReceiver>,
+    /// The node of each sender's latest frame: where its credit goes.
+    nodes: BTreeMap<u32, NodeId>,
+    /// The newest attempt seen of each sender.
+    attempts: BTreeMap<u32, u8>,
+    /// An input operator found nothing to give.
+    starved: bool,
+}
+
+impl Arrivals {
+    /// Takes the batch frame `batch` of `from`: the credits to give back.
+    fn take(
+        &mut self,
+        statement: u128,
+        from: NodeId,
+        batch: SqlBatch,
+    ) -> Result<Vec<(NodeId, SqlFrame)>> {
+        let Some((_, partition, frame)) = batch_from_wire(batch) else { return Ok(Vec::new()) };
+        let Some(index) = self.exchanges.iter().position(|&exchange| exchange == frame.exchange)
+        else {
+            return Ok(Vec::new());
+        };
+        let sender = frame.sender;
+        self.nodes.insert(sender, from);
+        let seen = *self.attempts.entry(sender).or_insert(frame.attempt);
+        if frame.attempt > seen {
+            // The sender runs again: what its older attempts left half done goes.
+            for old in seen..frame.attempt {
+                self.receivers[index].end_attempt(sender, old);
+            }
+            self.attempts.insert(sender, frame.attempt);
+        }
+        self.receivers[index].receive(frame)?;
+        let credits = self.receivers[index].credits();
+        Ok(credits
+            .into_iter()
+            .filter_map(|credit| {
+                let node = *self.nodes.get(&credit.sender)?;
+                Some((node, credit_to_wire(statement, partition, credit)))
+            })
+            .collect())
+    }
+}
+
+/// The batches one input of a partition received.
+struct Received {
+    arrivals: Rc<RefCell<Arrivals>>,
+    index: usize,
+    schema: SchemaRef,
+}
+
+impl std::fmt::Debug for Received {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Received").field("index", &self.index).finish_non_exhaustive()
+    }
+}
+
+impl Operator for Received {
+    fn step(&mut self, budget: &mut Budget, _input: &mut Inputs, _env: &StatementEnv) -> Step {
+        let mut arrivals = self.arrivals.borrow_mut();
+        let Some(receiver) = arrivals.receivers.get_mut(self.index) else {
+            return Step::Failed(teseladb_sqlexec::error::internal("an input of no receiver"));
+        };
+        if let Some(batch) = receiver.take_batch() {
+            budget.charge_units(1);
+            return Step::Output(batch);
+        }
+        if receiver.is_finished() {
+            return Step::Done;
+        }
+        arrivals.starved = true;
+        Step::Yield
+    }
+
+    fn schema(&self) -> SchemaRef {
+        Rc::clone(&self.schema)
+    }
+
+    fn inputs(&self) -> usize {
+        0
+    }
+
+    fn name(&self) -> &'static str {
+        "Receive"
+    }
+}
+
+/// A partition of a keyed stage while it runs.
+struct Partition<'a> {
+    me: NodeId,
+    frame: &'a SqlFragment,
+    arrivals: Rc<RefCell<Arrivals>>,
+    sender: ExchangeSender,
+    /// Where its output goes: the coordinator's node.
+    to: NodeId,
+}
+
+impl Partition<'_> {
+    /// Takes `frame` from `from`: `false` when it ends the partition.
+    fn on_frame(&mut self, from: NodeId, frame: SqlFrame) -> Result<bool> {
+        let (statement, fragment) = (self.frame.statement, self.frame.fragment);
+        match frame {
+            SqlFrame::Batch(batch) if matches!(batch.body, SqlBatchBody::Rows(_)) => {
+                let credits = self.arrivals.borrow_mut().take(statement, from, batch)?;
+                for (node, credit) in credits {
+                    sql_exchange::send(self.me, node, credit);
+                }
+            }
+            SqlFrame::Credit { exchange, sender, partition, attempt, bytes, .. }
+                if exchange == self.frame.exchange
+                    && sender == fragment
+                    && attempt == self.frame.attempt =>
+            {
+                self.sender.grant(partition as usize, u64::from(bytes));
+            }
+            SqlFrame::End { fragment: None, .. } => return Ok(false),
+            SqlFrame::End { fragment: Some(ended), .. } if ended == fragment => return Ok(false),
+            _ => {}
+        }
+        Ok(true)
+    }
+
+    /// Sends every frame its credit allows.
+    fn flush(&mut self) {
+        while let Some((partition, out)) = self.sender.next_frame() {
+            let wire = batch_to_wire(self.frame.statement, partition as u32, &out);
+            sql_exchange::send(self.me, self.to, wire);
+        }
+    }
+}
+
+/// Runs the partition `frame` of a keyed stage that `coordinator` opened, to its end. Its operators spill to the
+/// node's temporary store `temp` through this shard's disk executor (FR-035; `None`: to memory).
+pub fn run(me: NodeId, coordinator: NodeId, frame: SqlFragment, temp: Option<Arc<TempStore>>) {
+    let (statement, fragment) = (frame.statement, frame.fragment);
+    STAGES.fetch_add(1, Ordering::Relaxed);
+    if let Some(core) = wait::this_shard().filter(|&core| core < 64) {
+        STAGE_CORES.fetch_or(1 << core, Ordering::Relaxed);
+    }
+    let Ok(mut inbox) = Inbox::open() else { return };
+    let spec = match StageSpec::decode(&frame.spec) {
+        Ok(spec) => spec,
+        Err(error) => {
+            sql_exchange::send(me, coordinator, end_frame(statement, fragment, &error));
+            return;
+        }
+    };
+    inbox.listen(Endpoint::Fragment { statement, fragment });
+    inbox.listen(Endpoint::Sender { statement, exchange: frame.exchange, sender: fragment });
+    for input in &spec.inputs {
+        inbox.listen(Endpoint::Receiver {
+            statement,
+            exchange: input.exchange,
+            partition: spec.partition,
+        });
+    }
+    let mut store = match FragmentStore::on_shard(temp) {
+        Ok(store) => store,
+        Err(message) => {
+            let error = SqlError::Internal(message);
+            sql_exchange::send(me, coordinator, end_frame(statement, fragment, &error));
+            return;
+        }
+    };
+    let answer = drive(me, coordinator, (&frame, &spec, &inbox), &mut store);
+    // The partition's files go however it ends.
+    store.clear();
+    match answer {
+        Ok(true) => {
+            let done = SqlFrame::End {
+                statement,
+                fragment: Some(fragment),
+                reason: SqlEndReason::Done,
+                counters: Bytes::default(),
+            };
+            sql_exchange::send(me, coordinator, done);
+        }
+        Ok(false) => {}
+        Err(error) => {
+            sql_exchange::send(me, coordinator, end_frame(statement, fragment, &error));
+        }
+    }
+}
+
+/// The environment of the statement the stage belongs to, its functions and their configuration.
+fn statement_env(
+    spec: &StageSpec,
+) -> Result<(StatementEnv, teseladb_sqlexec::fragment_expr::NodeFunctions, Rc<ConfigOptions>)> {
+    let statement = spec.statement();
+    let instant = DateTime::from_timestamp_micros(statement.now_micros)
+        .unwrap_or_else(|| DateTime::from_timestamp_nanos(0));
+    let functions = FunctionEnv::new(instant, statement.seed, statement.zone.clone());
+    let known = node_functions().with_functions(functions.seeded_functions());
+    let mut config = ConfigOptions::default();
+    functions.configure(&mut config)?;
+    spec.check_functions(|name| known.knows(name))?;
+    let rows = usize::try_from(spec.batch_rows).unwrap_or(1);
+    let env = StatementEnv::with_functions(functions, MemoryAccount::new(usize::MAX))
+        .with_batch_rows(rows);
+    Ok((env, known, Rc::new(config)))
+}
+
+/// Drives the partition to its end: `true` when it gave everything, `false` when `SqlEnd` ended it.
+fn drive(
+    me: NodeId,
+    coordinator: NodeId,
+    (frame, spec, inbox): (&SqlFragment, &StageSpec, &Inbox),
+    store: &mut FragmentStore,
+) -> Result<bool> {
+    let (env, functions, config) = statement_env(spec)?;
+    let schemas = spec
+        .inputs
+        .iter()
+        .map(|input| input_schema(input, &functions, &config))
+        .collect::<Result<Vec<_>>>()?;
+    let receivers = spec
+        .inputs
+        .iter()
+        .zip(&schemas)
+        .map(|(input, schema)| {
+            Ok(ExchangeReceiver::try_new(
+                input.exchange,
+                input.senders,
+                spec.credit,
+                Rc::clone(schema),
+            )?
+            .with_first_sender(input.first_sender))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let arrivals = Rc::new(RefCell::new(Arrivals {
+        exchanges: spec.inputs.iter().map(|input| input.exchange).collect(),
+        receivers,
+        nodes: BTreeMap::new(),
+        attempts: BTreeMap::new(),
+        starved: false,
+    }));
+    let inputs: Vec<Node> = schemas
+        .iter()
+        .enumerate()
+        .map(|(index, schema)| {
+            Node::leaf(Box::new(Received {
+                arrivals: Rc::clone(&arrivals),
+                index,
+                schema: Rc::clone(schema),
+            }))
+        })
+        .collect();
+    let (mut root, schema) = stage_operators(spec, inputs, &functions, &config)?;
+    let mut sender = ExchangeSender::try_new(
+        frame.exchange,
+        frame.fragment,
+        frame.attempt,
+        Partitioning::Gather,
+        1,
+        schema,
+        statement_seed(frame.statement),
+    )?;
+    sender.set_max_frame_bytes(MAX_FRAME_ROWS_BYTES);
+    let to = frame.outputs.first().map_or(coordinator, |destination| destination.node);
+    let mut partition = Partition { me, frame, arrivals: Rc::clone(&arrivals), sender, to };
+    let units = StepOptions::of(&SqlParams::default()).units();
+    let mut stepper = Stepper::new();
+    let mut chunk: u32 = 0;
+    let mut finished = false;
+    loop {
+        while let Some((from, heard)) = inbox.try_recv() {
+            if !partition.on_frame(from, heard)? {
+                return Ok(false);
+            }
+        }
+        partition.flush();
+        if finished && partition.sender.waiting_frames() == 0 {
+            return Ok(true);
+        }
+        if crate::clock::wall_ms() >= frame.deadline_ms {
+            return Err(max_time_expired("the statement's deadline passed in a keyed stage"));
+        }
+        let mut parked = finished || !partition.sender.wants_chunks();
+        if !parked {
+            let mut budget = Budget::new(units);
+            let advanced = stepper
+                .advance(&mut root, &env, &mut budget, &mut |request| store.execute(request))?;
+            match advanced {
+                Advance::Batch(batch) => {
+                    partition.sender.push(chunk, &batch)?;
+                    partition.sender.end_chunk(chunk);
+                    chunk = chunk.wrapping_add(1);
+                }
+                Advance::Done => {
+                    partition.sender.finish();
+                    finished = true;
+                }
+                Advance::Stepped(_) => {}
+            }
+            parked = std::mem::replace(&mut arrivals.borrow_mut().starved, false);
+        }
+        if parked {
+            if let Some((from, heard)) = inbox.recv_until(Instant::now() + WAIT)
+                && !partition.on_frame(from, heard)?
+            {
+                return Ok(false);
+            }
+        } else {
+            wait::yield_if_asked();
+        }
+    }
+}

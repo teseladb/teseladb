@@ -95,6 +95,9 @@ pub struct RangeView {
     applied: Hlc,
     /// The last entry the range had applied when the core published the view (FR-031).
     applied_index: u64,
+    /// The highest mark at or below which the range takes no write the view lacks, as the leader closed it when it
+    /// published the view (025 FR-023, [`crate::closed_ts::view_closed`]): at least `applied`.
+    closed: Hlc,
     /// The highest entry of the range's log whose write was answered to its client, as its
     /// leader notes it before the answer leaves (FR-031).
     answered: Arc<AtomicU64>,
@@ -169,6 +172,7 @@ pub(crate) struct ViewParts {
     pub(crate) counts: Option<Arc<Counts>>,
     pub(crate) applied: Hlc,
     pub(crate) applied_index: u64,
+    pub(crate) closed: Hlc,
     pub(crate) answered: Arc<AtomicU64>,
     pub(crate) resolved: Arc<AtomicU64>,
     pub(crate) multikey: Arc<AtomicU64>,
@@ -187,6 +191,7 @@ impl RangeView {
             gc_floor: p.gc_floor,
             applied: p.applied,
             applied_index: p.applied_index,
+            closed: p.closed.max(p.applied),
             answered: p.answered,
             resolved: p.resolved,
             multikey: p.multikey,
@@ -534,6 +539,24 @@ impl RangeView {
         self.applied
     }
 
+    /// The closed mark the view was published with (025 FR-023): a read at a mark up to it finds every write at or
+    /// below the mark in the view, so [`RangeView::scan_at_pausing`] serves it.
+    pub fn closed_mark(&self) -> Hlc {
+        self.closed
+    }
+
+    /// The marks a SQL statement that reads this range may take to be served by this view (025 FR-023), when the view
+    /// still stands at `now` and has applied every write answered so far and every resolution begun: `(floor, closed)`.
+    /// A mark below `floor` (what the view applied) may miss an answered write; one above `closed` may miss a write
+    /// to come. `None` when the view cannot serve a statement now.
+    pub fn statement_marks(&self, now: impl FnOnce() -> Nanos) -> Option<(Hlc, Hlc)> {
+        let answered = self.answered.load(Ordering::SeqCst);
+        if answered > self.applied_index || self.lacks_resolution() || self.gone(now) {
+            return None;
+        }
+        Some((self.applied.max(self.gc_floor), self.closed))
+    }
+
     /// A scan begins: what it has to see. It reads this view if the view
     /// [`holds`](RangeView::holds) that, or a later view of the range that does (FR-034).
     pub fn begin(&self) -> Begun {
@@ -608,6 +631,68 @@ impl RangeView {
         mut pause: impl FnMut(),
     ) -> Option<Scanned> {
         let ts = self.applied_for((start, end), (part.docs, begun), now, concern)?;
+        self.scan_versions(cache, (start, end), part, ts, (&mut supply, &mut pause))
+    }
+
+    /// The documents of `[start, end)` as they stood at `at`, a mark the caller fixed (a SQL statement's, 025
+    /// FR-023), read as [`RangeView::scan_begun_pausing`] reads them, when the view can serve it: `at` at or below
+    /// the view's closed mark (every write at or below `at` is then in its LSM version: those up to what it applied,
+    /// since a write takes a mark above the entries before it and they are applied in the log's order, and none
+    /// after, since the closed mark covers every write the range had not applied) and at or above the GC threshold.
+    /// Versions above `at` are passed over. `None` when the read goes to the core: `at` above the closed mark, or any
+    /// reason [`RangeView::scan_begun`] declines for but a write answered after the view was published (one at or
+    /// below `at` is in the view already).
+    #[allow(clippy::too_many_arguments)]
+    pub fn scan_at_pausing(
+        &self,
+        cache: &mut ViewCache,
+        (start, end): (&[u8], &[u8]),
+        part: Part,
+        at: Hlc,
+        now: impl FnOnce() -> Nanos,
+        concern: ReadConcern,
+        mut supply: impl FnMut(&BlockNeed) -> bool,
+        mut pause: impl FnMut(),
+    ) -> Option<Scanned> {
+        let servable = matches!(concern, ReadConcern::Local | ReadConcern::Majority)
+            && part.docs > 0
+            && self.start.as_slice() <= start
+            && start <= end
+            && end <= self.end.as_slice();
+        if !servable {
+            Decline::Other.count();
+            return None;
+        }
+        // Above what it applied, up to the closed mark, no write the view lacks can be at or below `at`.
+        if at > self.closed {
+            Decline::Early.count();
+            return None;
+        }
+        if self.lacks_resolution() {
+            Decline::Resolved.count();
+            return None;
+        }
+        if at < self.gc_floor {
+            Decline::Other.count();
+            return None;
+        }
+        if self.gone(now) {
+            Decline::Expired.count();
+            return None;
+        }
+        self.scan_versions(cache, (start, end), part, at, (&mut supply, &mut pause))
+    }
+
+    /// The documents of `[start, end)` at `ts`, at most `part.docs`, the scan of
+    /// [`RangeView::scan_begun_pausing`] and [`RangeView::scan_at_pausing`] once they fixed the mark.
+    fn scan_versions(
+        &self,
+        cache: &mut ViewCache,
+        (start, end): (&[u8], &[u8]),
+        part: Part,
+        ts: Hlc,
+        (supply, pause): (&mut impl FnMut(&BlockNeed) -> bool, &mut impl FnMut()),
+    ) -> Option<Scanned> {
         let view = self.lsm.view_cached(cache);
         let mut scan = match part.backward {
             false => Either::Forward(Box::new(view.scan(start, end, ts))),
@@ -1094,6 +1179,17 @@ impl RangeView {
         match held {
             true => self.lsm.view().cuts(from, stop, pieces),
             false => Vec::new(),
+        }
+    }
+
+    /// The bytes of the data blocks of `[from, stop)`, a span of the range's keys, in the LSM
+    /// version its core published last (025 FR-045); 0 for a span the range does not hold.
+    #[must_use]
+    pub fn bytes_over(&self, from: &[u8], stop: &[u8]) -> u64 {
+        let held = self.start.as_slice() <= from && from < stop && stop <= self.end.as_slice();
+        match held {
+            true => self.lsm.view().bytes_over(from, stop),
+            false => 0,
         }
     }
 

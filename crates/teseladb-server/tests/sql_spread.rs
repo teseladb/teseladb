@@ -47,6 +47,22 @@ fn main() {
                 "a_write_committed_after_the_statements_mark_is_seen_by_no_fragment",
                 a_write_committed_after_the_statements_mark_is_seen_by_no_fragment,
             ),
+            (
+                "keyed_stages_run_on_the_cores_of_the_ranges_and_give_the_rows_of_one_core",
+                keyed_stages_run_on_the_cores_of_the_ranges_and_give_the_rows_of_one_core,
+            ),
+            (
+                "a_read_at_a_mark_the_views_applied_is_served_by_them_with_the_rows_of_that_mark",
+                a_read_at_a_mark_the_views_applied_is_served_by_them_with_the_rows_of_that_mark,
+            ),
+            (
+                "a_secondary_statement_reads_the_followers_at_a_mark_the_leaders_closed",
+                a_secondary_statement_reads_the_followers_at_a_mark_the_leaders_closed,
+            ),
+            (
+                "a_statement_over_idle_ranges_reads_at_their_closed_mark_and_the_views_serve_it",
+                a_statement_over_idle_ranges_reads_at_their_closed_mark_and_the_views_serve_it,
+            ),
         ],
         &[("node", |a| config(a.join.clone()))],
     );
@@ -95,7 +111,58 @@ fn statements() -> Vec<(&'static str, Vec<Document>)> {
                 .map(|i| Document::new().with("_id", Value::Int64(i)))
                 .collect(),
         ),
+        (MANY_GROUPS, many_groups()),
+        (
+            "SELECT count(*) AS n FROM events AS a JOIN events AS b ON a._id = b._id",
+            vec![Document::new().with("n", Value::Int64(i64::from(ROWS)))],
+        ),
     ]
+}
+
+/// An aggregation with many groups: its final half is a keyed stage (T225).
+#[cfg(target_os = "linux")]
+const MANY_GROUPS: &str =
+    "SELECT _id % 100 AS g, count(*) AS n, sum(v) AS s FROM events GROUP BY _id % 100 ORDER BY g";
+
+/// The rows of [`MANY_GROUPS`] for `docs(0..ROWS)`: group g holds g, g + 100, ... (30 numbers), `v` = 10 i.
+#[cfg(target_os = "linux")]
+fn many_groups() -> Vec<Document> {
+    (0..100_i64)
+        .map(|g| {
+            let members: Vec<i64> = (0..i64::from(ROWS)).filter(|i| i % 100 == g).collect();
+            Document::new()
+                .with("g", Value::Int64(g))
+                .with("n", Value::Int64(members.len() as i64))
+                .with("s", Value::Int64(members.iter().map(|i| i * 10).sum()))
+        })
+        .collect()
+}
+
+/// T225: the final half of an aggregation with groups and a hash join run on the cores of the collection's ranges,
+/// each partition over the keys that hash to it, and the statement gives the rows of one core.
+#[cfg(target_os = "linux")]
+fn keyed_stages_run_on_the_cores_of_the_ranges_and_give_the_rows_of_one_core() {
+    let node =
+        Node::start(NodeConfig { cores: Some(4), ..config(Vec::new()) }, DiskPlace::Memory, None)
+            .expect("a node");
+    assert!(node.wait_ready(READY));
+    load(&node);
+    let mut c = Client::new(&node);
+    let keyed = teseladb_server::sql_dist::keyed_stages();
+    let (stages, _) = teseladb_server::sql_stage::stages_run();
+    assert_eq!(rows(&mut c, MANY_GROUPS), Ok(many_groups()));
+    let sql = "SELECT count(*) AS n FROM events AS a JOIN events AS b ON a._id = b._id";
+    let want = vec![Document::new().with("n", Value::Int64(i64::from(ROWS)))];
+    assert_eq!(rows(&mut c, sql), Ok(want));
+    assert!(
+        teseladb_server::sql_dist::keyed_stages() >= keyed + 2,
+        "the aggregation and the join were not spread by key"
+    );
+    let (after, cores) = teseladb_server::sql_stage::stages_run();
+    assert!(after >= stages + 4, "{} partitions ran", after - stages);
+    assert!(cores.count_ones() >= 2, "the partitions ran on the cores {cores:#b} only");
+    assert_eq!(teseladb_server::sql::metrics::running(), 0);
+    node.stop();
 }
 
 /// FR-043, FR-047, T224: the partial aggregation runs in the fragments, so what crosses into the coordinator are the
@@ -213,6 +280,51 @@ fn a_statement_over_a_three_node_cluster_gives_the_same_rows_on_every_node() {
     assert!(others.into_iter().chain([first]).map(|p| p.stop()).all(|s| s.success()));
 }
 
+/// T074b (FR-023, 007 FR-012): a statement with `readPreference` `secondary` places its fragments on followers, which
+/// read their replicas at one mark the leaders closed: once that mark is past the load, the rows are those of one
+/// core.
+#[cfg(target_os = "linux")]
+fn a_secondary_statement_reads_the_followers_at_a_mark_the_leaders_closed() {
+    let first = start_self("node", &[], None, &[]);
+    assert!(first.wait_ready(READY), "the first node did not start");
+    let seed = vec![first.peer_addr().to_string()];
+    let others: Vec<_> = (0..2)
+        .map(|_| {
+            let p = start_self("node", &seed, None, &[]);
+            assert!(p.wait_ready(READY), "a node did not join");
+            p
+        })
+        .collect();
+    load(&first);
+    // The statement's mark trails the clock by the leaders' lag: the load is under it after the lag.
+    let lag = Duration::from_millis(teseladb_server::sql::replica::REPLICA_LAG_MS + 500);
+    std::thread::sleep(lag);
+    let mut c = Client::new(&first);
+    let secondary = Document::new().with("mode", "secondary");
+    for (sql, want) in statements() {
+        // The ranges get their followers and the followers their closed marks a moment after the cluster forms.
+        let end = Instant::now() + READY + lag;
+        let got = loop {
+            let r = c.run(
+                DB,
+                Document::new()
+                    .with("sql", sql)
+                    .with("batchSize", 100_000)
+                    .with("$readPreference", secondary.clone()),
+            );
+            let got: Result<Vec<Value>, Document> =
+                if ok(&r) { Ok(batch(&r, "firstBatch")) } else { Err(r) };
+            let want: Vec<Value> = want.iter().cloned().map(Value::Document).collect();
+            if got.as_ref() == Ok(&want) || Instant::now() >= end {
+                break got.map(|rows| rows == want);
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        };
+        assert_eq!(got, Ok(true), "{sql}: the rows of the load");
+    }
+    assert!(others.into_iter().chain([first]).map(|p| p.stop()).all(|s| s.success()));
+}
+
 /// FR-023: every fragment of a statement reads its range at the statement's one mark, chosen by its coordinator
 /// before any fragment runs: a document written after it, before the fragments read, is in no fragment's rows.
 #[cfg(target_os = "linux")]
@@ -243,6 +355,83 @@ fn a_write_committed_after_the_statements_mark_is_seen_by_no_fragment() {
     // A statement after the write sees it.
     let after = rows(&mut c, "SELECT count(*) AS n FROM events");
     assert_eq!(after, Ok(vec![Document::new().with("n", Value::Int64(i64::from(ROWS) + 1))]));
+    node.stop();
+}
+
+/// FR-023, lane B10 task 3: a fragment reads its range at the statement's mark from the range's
+/// view, on its own thread, when the view applied that mark; the rows are those of the mark.
+#[cfg(target_os = "linux")]
+fn a_read_at_a_mark_the_views_applied_is_served_by_them_with_the_rows_of_that_mark() {
+    let node =
+        Node::start(NodeConfig { cores: Some(4), ..config(Vec::new()) }, DiskPlace::Memory, None)
+            .expect("a node");
+    assert!(node.wait_ready(READY));
+    load(&node);
+    let mut c = Client::new(&node);
+    let insert = Document::new().with("insert", "events").with("documents", docs(ROWS..ROWS + 1));
+    let r = c.run(DB, insert);
+    assert!(ok(&r), "{r:?}");
+    let then = r.get("operationTime").cloned().expect("the insert's operation time");
+    // A write after the mark: the statement does not see it.
+    let later =
+        Document::new().with("insert", "events").with("documents", docs(ROWS + 1..ROWS + 2));
+    assert!(ok(&c.run(DB, later)));
+    let concern = Document::new().with("level", "snapshot").with("atClusterTime", then);
+    let sql = Document::new()
+        .with("sql", "SELECT count(*) AS n FROM events")
+        .with("readConcern", concern)
+        .with("batchSize", 100_000);
+    let want = vec![Value::Document(Document::new().with("n", Value::Int64(i64::from(ROWS) + 1)))];
+    let end = Instant::now() + READY;
+    loop {
+        let before = teseladb_server::backend::view_reads_at_mark();
+        let r = c.run(DB, sql.clone());
+        assert!(ok(&r), "{r:?}");
+        assert_eq!(batch(&r, "firstBatch"), want, "the rows of the mark");
+        // The views publish what they applied a moment after the write: until then the cores.
+        if teseladb_server::backend::view_reads_at_mark() > before {
+            break;
+        }
+        assert!(Instant::now() < end, "no view served a read at the statement's mark");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    node.stop();
+}
+
+/// FR-023, closed marks of the views (lane B10's finding): a statement without a mark of its own over ranges this
+/// node leads, once they are idle, reads at the lowest closed mark of their views, which serve its pieces; it sees
+/// the last write its client had the answer of.
+#[cfg(target_os = "linux")]
+fn a_statement_over_idle_ranges_reads_at_their_closed_mark_and_the_views_serve_it() {
+    let node =
+        Node::start(NodeConfig { cores: Some(4), ..config(Vec::new()) }, DiskPlace::Memory, None)
+            .expect("a node");
+    assert!(node.wait_ready(READY));
+    load(&node);
+    let mut c = Client::new(&node);
+    let insert = Document::new().with("insert", "events").with("documents", docs(ROWS..ROWS + 1));
+    assert!(ok(&c.run(DB, insert)));
+    let sql =
+        Document::new().with("sql", "SELECT count(*) AS n FROM events").with("batchSize", 100_000);
+    let want = vec![Value::Document(Document::new().with("n", Value::Int64(i64::from(ROWS) + 1)))];
+    let end = Instant::now() + READY;
+    loop {
+        let (marks, reads) = (
+            teseladb_server::sql::mark::closed_marks_taken(),
+            teseladb_server::backend::view_reads_at_mark(),
+        );
+        let r = c.run(DB, sql.clone());
+        assert!(ok(&r), "{r:?}");
+        assert_eq!(batch(&r, "firstBatch"), want, "the last answered write is seen");
+        // The views close above what they applied once the ranges are idle: until then the clock and the cores.
+        if teseladb_server::sql::mark::closed_marks_taken() > marks
+            && teseladb_server::backend::view_reads_at_mark() > reads
+        {
+            break;
+        }
+        assert!(Instant::now() < end, "no statement read at the closed mark through the views");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     node.stop();
 }
 

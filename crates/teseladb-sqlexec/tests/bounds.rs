@@ -1,9 +1,13 @@
 //! No step works on all the accumulated input (025 FR-027): a probe row of a hash join with more matches than its
-//! budget gives them over several steps, and the result is the same under any budget.
+//! budget gives them over several steps, and the result is the same under any budget; an aggregation whose states
+//! grow with the strings it takes in spills before it holds more than the operator's limit.
 
 mod sql;
 
 use sql::{Catalogue, sorted, tables, text_rows};
+use teseladb_columns::account::MemoryAccount;
+use teseladb_sqlexec::error::{EXCEEDED_MEMORY_LIMIT, code_of};
+use teseladb_sqlexec::operator::StatementEnv;
 
 #[test]
 fn a_probe_row_with_many_matches_gives_them_over_several_steps() {
@@ -24,6 +28,77 @@ fn a_probe_row_with_many_matches_gives_them_over_several_steps() {
         assert_eq!(stats.over_budget, 0, "{units}: {stats:?}");
         assert!(stats.most_units <= units + 1, "{units}: {stats:?}");
     }
+}
+
+/// Aggregations whose states grow with the strings they take in: a list per group (`array_agg`) and one long string
+/// per group (`max`).
+const VARIABLE_STATES: [&str; 2] = [
+    "SELECT user_id, cardinality(array_agg(concat(repeat(device, 300), _id))) FROM events GROUP BY user_id",
+    "SELECT user_id, max(concat(repeat(country, 300), _id)) FROM events GROUP BY user_id",
+];
+
+#[test]
+fn an_aggregation_whose_states_grow_with_long_strings_spills_before_passing_the_operator_limit() {
+    // Some 1.8 MB of strings go into 300 groups; their states were weighed at a few dozen bytes per group, so the
+    // aggregation held them all under a limit of 64 KiB. Weighed by the strings taken in, it spills.
+    let catalogue = Catalogue::operators();
+    for sql in VARIABLE_STATES {
+        let unlimited_account = MemoryAccount::new(1 << 34);
+        let unlimited = StatementEnv::new(1_700_000_000_000_000, 42, unlimited_account.clone());
+        let (expected, _) = catalogue.run_in(sql, Some(97), &unlimited).expect("a run");
+        for units in [None, Some(7u64), Some(97)] {
+            let account = MemoryAccount::new(1 << 34);
+            let limited = StatementEnv::new(1_700_000_000_000_000, 42, account.clone())
+                .with_operator_memory_limit(64 << 10);
+            let (out, stats) = catalogue
+                .run_in(sql, units, &limited)
+                .unwrap_or_else(|e| panic!("{sql} at {units:?}: {e}"));
+            assert_eq!(sorted(text_rows(&out)), sorted(text_rows(&expected)), "{sql} {units:?}");
+            assert!(stats.io_requests > 0, "{sql} {units:?}: the states spill");
+            if units == Some(97) {
+                assert!(
+                    account.peak() < unlimited_account.peak(),
+                    "{sql}: {} vs {}",
+                    account.peak(),
+                    unlimited_account.peak()
+                );
+            }
+        }
+    }
+}
+
+/// An aggregation without keys whose one list state grows with the strings it takes in: some 1.8 MB of them.
+const KEYLESS_LIST: &str =
+    "SELECT cardinality(array_agg(concat(repeat(device, 300), _id))) FROM events";
+
+#[test]
+fn an_aggregation_without_keys_past_the_operator_limit_is_bound_only_by_the_statement_limit() {
+    // Decision of the main session on C6's question: one group cannot spill, so the operator's limit does not end
+    // it with 146; it holds its state up to the statement's limit.
+    let catalogue = Catalogue::operators();
+    let (expected, _) = catalogue.run_in(KEYLESS_LIST, Some(97), &sql::env()).expect("a run");
+    assert_eq!(text_rows(&expected).len(), 1);
+    for units in [None, Some(7u64), Some(97)] {
+        let account = MemoryAccount::new(1 << 34);
+        let limited = StatementEnv::new(1_700_000_000_000_000, 42, account.clone())
+            .with_operator_memory_limit(64 << 10);
+        let (out, _) = catalogue
+            .run_in(KEYLESS_LIST, units, &limited)
+            .unwrap_or_else(|e| panic!("{units:?}: the operator limit alone ended it: {e}"));
+        assert_eq!(text_rows(&out), text_rows(&expected), "{units:?}");
+        assert!(account.peak() > 64 << 10, "{units:?}: the state was held past the operator limit");
+    }
+}
+
+#[test]
+fn an_aggregation_without_keys_past_the_statement_limit_fails_with_exceeded_memory_limit() {
+    let catalogue = Catalogue::operators();
+    let small = StatementEnv::new(1_700_000_000_000_000, 42, MemoryAccount::new(256 << 10))
+        .with_operator_memory_limit(64 << 10);
+    let error = catalogue
+        .run_in(KEYLESS_LIST, Some(97), &small)
+        .expect_err("1.8 MB of strings do not fit in a statement of 256 KiB");
+    assert_eq!(code_of(&error), Some(EXCEEDED_MEMORY_LIMIT), "{error}");
 }
 
 #[test]

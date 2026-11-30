@@ -16,7 +16,7 @@
 
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use teseladb::engine::core::reactor::internal_misc::run_in_background;
@@ -38,6 +38,7 @@ use teseladb_sqlexec::error::{CodedError, not_supported};
 use teseladb_sqlexec::fragment::FragmentSpec;
 use teseladb_sqlexec::fragment_expr::{NodeFunctions, node_functions};
 use teseladb_sqlexec::fragment_plan::{fragment_operators, read_schema};
+use teseladb_sqlexec::keyed::StageSpec;
 use teseladb_sqlexec::operator::{FunctionEnv, Inputs, Operator, StatementEnv, Step};
 use teseladb_sqlexec::source::BatchSource;
 use teseladb_sqlplan::common::config::ConfigOptions;
@@ -49,7 +50,9 @@ use teseladb_wire::commands::server_params::SqlParams;
 use teseladb_wire::error::CommandError;
 
 use crate::backend::{NodeHandle, ServerBackend};
+use crate::spill::TempStore;
 use crate::sql::driver::{self, StepOptions};
+use crate::sql::spill::FragmentStore;
 use crate::sql_exchange::{self, Endpoint, Inbox};
 use crate::sql_filters::DynamicFilter;
 use crate::sql_fragments::{FragmentHost, FragmentRun, Progress, end_frame};
@@ -104,8 +107,14 @@ fn node() -> Option<NodeHandle> {
 
 /// The core of this node that holds the start of `frame`'s range, where the fragment runs.
 fn core_of(handle: &NodeHandle, frame: &SqlFragment) -> u32 {
-    let start = FragmentSpec::decode(&frame.spec).map(|spec| spec.scan.start).unwrap_or_default();
-    let core = handle.routes.lookup(&start).map_or(0, |entry| u32::from(entry.core));
+    let core = if StageSpec::is_stage(&frame.spec) {
+        // A partition of a keyed stage runs on the core the coordinator's cut gave it.
+        StageSpec::decode(&frame.spec).map_or(0, |stage| stage.core)
+    } else {
+        let start =
+            FragmentSpec::decode(&frame.spec).map(|spec| spec.scan.start).unwrap_or_default();
+        handle.routes.lookup(&start).map_or(0, |entry| u32::from(entry.core))
+    };
     if (core as usize) < handle.senders.len() { core } else { 0 }
 }
 
@@ -118,6 +127,7 @@ fn open(from: NodeId, frame: SqlFrame) {
     let SqlFrame::Fragment(fragment) = frame else { return };
     let Some(handle) = node() else { return };
     let core = core_of(&handle, &fragment);
+    let stage = StageSpec::is_stage(&fragment.spec);
     #[expect(
         clippy::cast_precision_loss,
         reason = "a share is a small number of the parameter's range"
@@ -127,9 +137,22 @@ fn open(from: NodeId, frame: SqlFrame) {
     let _ = wait::post(
         core,
         Box::new(move || {
-            run_in_background(driver::in_sql_group(shares, move || run(handle, from, *fragment)));
+            run_in_background(driver::in_sql_group(shares, move || {
+                if stage {
+                    crate::sql_stage::run(handle.node, from, *fragment, node_temp(&handle));
+                } else {
+                    run(handle, from, *fragment);
+                }
+            }));
         }),
     );
+}
+
+/// The node's temporary store, which the operators of its fragments and keyed stages spill to (FR-035); `None` for a
+/// node without a data directory.
+fn node_temp(handle: &NodeHandle) -> Option<Arc<TempStore>> {
+    let sessions = teseladb_wire::commands::lock(&handle.sessions);
+    crate::sql::statement::NodeSql::of(&sessions.spill, sessions.params.operation_memory).temp
 }
 
 /// Runs the fragment `frame` that `coordinator` opened, to its end.
@@ -143,9 +166,19 @@ fn run(handle: NodeHandle, coordinator: NodeId, frame: SqlFragment) {
     if let Some(core) = wait::this_shard().filter(|&core| core < 64) {
         CORES.fetch_or(1 << core, Ordering::Relaxed);
     }
+    // The operators of the fragment spill to the node's temporary store through this shard's disk executor (FR-035);
+    // a node without a data directory has none and spills to memory.
+    let store = match FragmentStore::on_shard(node_temp(&handle)) {
+        Ok(store) => store,
+        Err(message) => {
+            let error = SqlError::Internal(message);
+            sql_exchange::send(me, coordinator, end_frame(statement, fragment, &error));
+            return;
+        }
+    };
     let mut host = NodeHost::new(handle);
     let mut run = match FragmentRun::open(coordinator, frame, &mut host) {
-        Ok(run) => run,
+        Ok(run) => run.with_spill(Box::new(store)),
         Err(error) => {
             sql_exchange::send(me, coordinator, end_frame(statement, fragment, &error));
             return;
@@ -199,6 +232,8 @@ fn from_command(error: CommandError) -> SqlError {
 
 /// What a fragment needs of this node.
 struct NodeHost {
+    /// The node: its routes and the views its cores publish, to cut a range into pieces.
+    handle: NodeHandle,
     backend: ServerBackend,
     functions: NodeFunctions,
     config: Rc<ConfigOptions>,
@@ -209,6 +244,7 @@ impl NodeHost {
     fn new(handle: NodeHandle) -> Self {
         let seed = handle.node.0;
         Self {
+            handle: handle.clone(),
             backend: ServerBackend::new(handle, seed),
             functions: node_functions(),
             config: Rc::new(ConfigOptions::default()),
@@ -274,13 +310,7 @@ impl FragmentHost for NodeHost {
             StatementEnv::with_functions(functions, MemoryAccount::new(usize::MAX))
                 .with_batch_rows(rows),
         );
-        if mark_is_set(frame.mark) {
-            self.backend.set_read_mark(Some(teseladb_txn::causal::ReadMark {
-                at: frame.mark,
-                learned: false,
-                uncertain_to: None,
-            }));
-        }
+        self.backend.set_read_mark(read_mark_at(frame.mark));
         Ok(())
     }
 
@@ -290,18 +320,29 @@ impl FragmentHost for NodeHost {
     }
 
     fn pieces(&mut self, spec: &FragmentSpec, _mark: Hlc) -> Result<Vec<KeySpan>> {
-        Ok(vec![KeySpan { start: spec.scan.start.clone(), end: spec.scan.end.clone() }])
+        // FR-045: by the block bounds of the view of the range that holds the span, when this node's core
+        // publishes one; the pieces are cut on the latest LSM version, which bounds the blocks at any mark too.
+        let (start, end) = (&spec.scan.start, &spec.scan.end);
+        let view = self.handle.routes.lookup(start).and_then(|entry| {
+            self.handle.views.get(usize::from(entry.core)).and_then(|views| views.get(entry.group))
+        });
+        Ok(crate::sql::pieces::pieces_of(view.as_deref(), start, end))
     }
 
     fn piece_plan(
         &mut self,
         spec: &FragmentSpec,
         piece: &KeySpan,
-        _mark: Hlc,
+        mark: Hlc,
         _filters: &[DynamicFilter],
     ) -> Result<Node> {
         let mut backend = self.backend.fresh();
-        backend.set_read_mark(self.backend.read_mark());
+        // The mark the fragment reads at (`sql_fragments::read_mark`), not the frame's: the seam of T083 may move it.
+        backend.set_read_mark(read_mark_at(mark));
+        // A range whose view applied the mark serves the piece on this thread (025 FR-023).
+        backend.set_view_reads_at_mark(true);
+        // A statement with a read preference that reads replicas reads this node's replica (T074b).
+        backend.set_replica_reads_at_mark(spec.statement.replica);
         let reader = RangeReader {
             backend,
             schema: read_schema(spec)?,
@@ -324,6 +365,16 @@ impl FragmentHost for NodeHost {
 /// Whether the coordinator gave a mark to read at; without one each range is read as of its latest write.
 fn mark_is_set(mark: Hlc) -> bool {
     mark.physical != 0 || mark.logical != 0
+}
+
+/// The read mark of a fragment that reads at `mark`: exactly there, without a window of uncertainty (FR-023); none
+/// when the coordinator gave no mark.
+fn read_mark_at(mark: Hlc) -> Option<teseladb_txn::causal::ReadMark> {
+    mark_is_set(mark).then_some(teseladb_txn::causal::ReadMark {
+        at: mark,
+        learned: false,
+        uncertain_to: None,
+    })
 }
 
 /// Reads the documents of one piece of a range through the node's scan, a batch of the statement's rows a step.

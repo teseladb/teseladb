@@ -448,6 +448,13 @@ impl SharedView {
         self.version.cuts(start, end, pieces)
     }
 
+    /// The bytes of the data blocks of the files that may hold a key of `[start, end)` (025
+    /// FR-045): what cuts a SQL fragment's range into pieces of at most so many bytes.
+    #[must_use]
+    pub fn bytes_over(&self, start: &[u8], end: &[u8]) -> u64 {
+        self.version.bytes_over(start, end)
+    }
+
     /// A scan of `[start, end)` at `ts`: one visible version per key, in key order.
     pub fn scan(&self, start: &[u8], end: &[u8], ts: Hlc) -> SharedScan {
         SharedScan { scan: View { version: self.version.clone() }.scan(start, end, ts) }

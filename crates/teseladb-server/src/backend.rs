@@ -16,6 +16,7 @@ mod pace;
 mod piece_queue;
 mod pushed_scan;
 mod released;
+mod replica_at;
 mod scatter;
 mod span;
 mod spans;
@@ -183,6 +184,14 @@ pub struct ServerBackend {
     selection: Option<(Instant, String)>,
     /// The mark the running command's reads are served at (008 FR-012, FR-013).
     read_mark: Option<teseladb_txn::causal::ReadMark>,
+    /// Whether a scan at `read_mark` without a window of uncertainty may be served by the views of
+    /// its ranges ([`ServerBackend::set_view_reads_at_mark`]): only the fragments of SQL
+    /// statements set it (025 FR-023).
+    view_at_mark: bool,
+    /// Whether a scan at `read_mark` reads the replica of this node ([`ServerBackend::set_replica_reads_at_mark`]),
+    /// and whether the leader may serve it when that replica cannot: only the fragments of a SQL statement with a read
+    /// preference other than `primary` set it (025 T074b).
+    replica_at_mark: Option<bool>,
     /// The highest commit mark this backend's transactions got: the clock takes a received mark
     /// with its own node number, which in the same millisecond and sequence sorts below another
     /// node's, so the cluster time this backend reads at is never below it (017 SC-002).
@@ -242,6 +251,8 @@ impl ServerBackend {
             read_pref: None,
             selection: None,
             read_mark: None,
+            view_at_mark: false,
+            replica_at_mark: None,
             committed: Hlc { physical: 0, logical: 0 },
             cancel: None,
             across: outside::AcrossMarks::default(),
@@ -1115,6 +1126,54 @@ impl Drop for ServerBackend {
     }
 }
 
+/// The parts of scans at a fixed mark the views of their ranges served (025 FR-023).
+static VIEW_READS_AT_MARK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The parts of scans at a SQL statement's mark the views of their ranges served on the
+/// reading thread since the node started, instead of the ranges' cores.
+pub fn view_reads_at_mark() -> u64 {
+    VIEW_READS_AT_MARK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+impl ServerBackend {
+    /// Lets this backend's scans at its read mark (one without a window of uncertainty) be
+    /// served by the views of their ranges when those applied the mark (025 FR-023): what a
+    /// fragment of a SQL statement sets; every other command reads at its mark through the cores.
+    pub fn set_view_reads_at_mark(&mut self, on: bool) {
+        self.view_at_mark = on;
+    }
+
+    /// The documents of `[start, end)` at `mark`, at most `limit`, range by range: from the
+    /// range's view on this thread when it applied the mark, else, for the rest, through the
+    /// cores as [`ServerBackend::scan_at`] reads them.
+    fn scan_at_from_views(
+        &mut self,
+        (start, end, limit): (&[u8], &[u8], usize),
+        mark: teseladb_txn::causal::ReadMark,
+        concern: ReadConcern,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CommandError> {
+        let mut rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut from = start.to_vec();
+        while from.as_slice() < end && rows.len() < limit {
+            self.yield_between_reads();
+            let began = Instant::now();
+            let want = limit - rows.len();
+            let Some((boundary, more)) =
+                self.scan_outside_at((&from, end), (want, false), concern, Some(mark.at))
+            else {
+                let rest = self.scan_at((&from, end, want), mark, false)?;
+                rows.extend(rest);
+                return Ok(rows);
+            };
+            stage_since(Stage::ScanOutside, began);
+            VIEW_READS_AT_MARK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            from = next_from(boundary, &more, want);
+            rows.extend(more);
+        }
+        Ok(rows)
+    }
+}
+
 /// The reads of documents as the node stores them: the trait's methods hand the commands their
 /// BSON (003 FR-021), cut from the table of offsets each stored document carries.
 impl ServerBackend {
@@ -1127,6 +1186,14 @@ impl ServerBackend {
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CommandError> {
         // At the command's mark: on the leaders, which serve it once their clock gets there.
         if let Some(mark) = self.read_mark {
+            // A SQL fragment placed on a replica reads it at the statement's mark (025 T074b).
+            if let Some(leader_ok) = self.replica_at_mark {
+                return self.scan_replica_at((start, end, limit), mark.at, leader_ok);
+            }
+            let primary = self.read_pref.as_ref().is_none_or(|p| p.mode == Mode::Primary);
+            if self.view_at_mark && primary && mark.uncertain_to.is_none() {
+                return self.scan_at_from_views((start, end, limit), mark, concern);
+            }
             return self.scan_at((start, end, limit), mark, false);
         }
         // A scan of one key on its leader, on this thread when its range's view serves it (005
@@ -2998,7 +3065,7 @@ pub(crate) fn scan_req(
     let leader_ok = pref.mode != Mode::Secondary;
     let nodes = candidates(pref, &replicas).into_iter().map(|n| (n, leader_ok)).collect();
     let max_stale_ms = pref.max_staleness_ms;
-    RemoteReq::FollowerScan { start, end, limit, max_stale_ms, nodes, backward }
+    RemoteReq::FollowerScan { start, end, limit, max_stale_ms, nodes, backward, at: None }
 }
 
 /// Counts in `stage` the time since `began` (012 FR-015).

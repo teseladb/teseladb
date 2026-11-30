@@ -1,7 +1,9 @@
 //! Closed marks (007 FR-012): the mark a leader closes and the mark a follower reads at.
 
 use teseladb_hlc::Hlc;
-use teseladb_range::closed_ts::{CLOSED_LAG_MS, STREAM_CLOSE_LAG_MS, closing, follower_mark};
+use teseladb_range::closed_ts::{
+    CLOSED_LAG_MS, STREAM_CLOSE_LAG_MS, closing, follower_mark, view_closed,
+};
 
 fn h(physical: u64) -> Hlc {
     Hlc { physical, logical: 0 }
@@ -25,4 +27,33 @@ fn a_follower_reads_at_the_highest_mark_whose_index_it_applied() {
     assert_eq!(follower_mark(&known, 4, Some(h(15))), Some(h(15)));
     assert_eq!(follower_mark(&known, 4, Some(h(25))), None, "above what it can read at");
     assert_eq!(follower_mark(&[None, None], 100, None), None);
+}
+
+#[test]
+fn a_view_closes_at_the_clock_only_when_every_entry_of_its_log_is_applied() {
+    // 025 FR-023: the view of an idle range closes at the clock now; one with an entry proposed and not applied
+    // closes at what it applied, or at a closed mark of the leader whose index it applied.
+    let applied = h(100);
+    assert_eq!(view_closed(applied, (7, 7), (h(40), 3), Some(h(500))), h(500), "nothing in flight");
+    assert_eq!(
+        view_closed(applied, (8, 7), (h(40), 3), Some(h(500))),
+        applied,
+        "an entry in flight"
+    );
+    assert_eq!(
+        view_closed(h(30), (8, 7), (h(40), 3), Some(h(500))),
+        h(40),
+        "the leader's closed mark"
+    );
+    assert_eq!(
+        view_closed(h(30), (8, 7), (h(40), 8), Some(h(500))),
+        h(30),
+        "its index not applied"
+    );
+    assert_eq!(view_closed(applied, (7, 7), (h(40), 3), None), applied, "no mark of the clock");
+    assert_eq!(
+        view_closed(applied, (7, 7), (h(40), 3), Some(h(50))),
+        applied,
+        "never below what it applied"
+    );
 }

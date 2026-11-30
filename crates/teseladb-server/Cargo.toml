@@ -201,6 +201,10 @@ harness = false
 name = "sql_spread"
 harness = false
 
+[[test]]
+name = "sql_read_mark"
+harness = false
+
 # Its own `main`: nodes with a cold tier on a folder, in this process, one after another (D4).
 [[test]]
 name = "sql_archive_job"

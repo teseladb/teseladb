@@ -1141,11 +1141,19 @@ impl DataCore {
     /// The scan `r` without its first candidate, which refused it.
     fn next_candidate(r: RemoteReq) -> RemoteReq {
         match r {
-            RemoteReq::FollowerScan { start, end, limit, max_stale_ms, mut nodes, backward } => {
+            RemoteReq::FollowerScan {
+                start,
+                end,
+                limit,
+                max_stale_ms,
+                mut nodes,
+                backward,
+                at,
+            } => {
                 if !nodes.is_empty() {
                     nodes.remove(0);
                 }
-                RemoteReq::FollowerScan { start, end, limit, max_stale_ms, nodes, backward }
+                RemoteReq::FollowerScan { start, end, limit, max_stale_ms, nodes, backward, at }
             }
             other => other,
         }
@@ -1220,11 +1228,24 @@ impl DataCore {
             // leads serves it as the leader even when the router did not know it led yet, if the
             // request lets the leader serve it (each candidate's flag); `follower_scan` skipped it
             // otherwise.
-            RemoteReq::FollowerScan { start, end, limit, max_stale_ms, backward, .. } => {
+            RemoteReq::FollowerScan { start, end, limit, max_stale_ms, backward, at, .. } => {
                 let limit = usize::try_from(limit).unwrap_or(usize::MAX);
                 note_core_read(CoreRead::FollowerScan, limit);
                 let leads = core.status(g).is_some_and(|st| st.role == Role::Leader);
-                if leads {
+                if leads && at.is_some() {
+                    // A SQL statement's scan at its mark (025 T074b), on the leader: exactly at the mark.
+                    let spec = ReadSpec {
+                        g,
+                        key: start,
+                        scan: Some((end, limit)),
+                        backward,
+                        at,
+                        concern: ReadConcern::Majority,
+                        view: teseladb_range::push::TxnView::default(),
+                        uncertain_to: None,
+                    };
+                    self.host.read_with(core, spec, now, wall_ms)
+                } else if leads {
                     let concern = ReadConcern::Majority;
                     let req = ScanReq { g, start, end, concern, limit, backward };
                     self.host.scan(core, req, now, wall_ms)
@@ -1237,7 +1258,9 @@ impl DataCore {
                         key: start,
                         scan,
                         backward,
-                        at: None,
+                        // A follower reads at the statement's mark once a closed mark it applied covers it; at
+                        // its highest closed mark without one (007 FR-012).
+                        at,
                         concern,
                         view,
                         uncertain_to: None,
@@ -2913,6 +2936,7 @@ mod tests {
             max_stale_ms: None,
             nodes: nodes.iter().map(|(n, l)| (NodeId(*n), *l)).collect(),
             backward: false,
+            at: None,
         }
     }
 

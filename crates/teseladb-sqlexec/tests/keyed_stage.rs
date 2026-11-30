@@ -1,0 +1,332 @@
+//! Keyed stages spread over partitions (025 FR-039, FR-043, FR-046, T225): the final half of an aggregation with
+//! groups and the hash join run on the partitions the cut gives them, each over the rows whose key hashes to it, sent
+//! through the exchange by the fragments of the leaves; together they give the rows one core gives.
+
+mod sql;
+
+use std::rc::Rc;
+
+use sql::{Catalogue, env, sorted, tables, text_rows};
+use teseladb_columns::array::{RecordBatch, RecordBatchOptions};
+use teseladb_columns::datatypes::SchemaRef;
+use teseladb_sqlexec::driver::{Driver, Node};
+use teseladb_sqlexec::error::{COMMAND_NOT_SUPPORTED, code_of};
+use teseladb_sqlexec::exchange::{ExchangeReceiver, ExchangeSender, Partitioning};
+use teseladb_sqlexec::fragment::{ExprSpec, FragmentSpec, OutKind, PartialSpec};
+use teseladb_sqlexec::fragment_expr::node_functions;
+use teseladb_sqlexec::fragment_plan::{fragment_operators, read_schema};
+use teseladb_sqlexec::keyed::{KeyedCut, StageOp, StageSpec, stage_operators};
+use teseladb_sqlexec::leaf::{LeafCut, LeafFactory, instantiate_spread};
+use teseladb_sqlexec::operator::Operator;
+use teseladb_sqlexec::physical_planner::{ScanFactory, ScanSpec};
+use teseladb_sqlexec::source::BatchSource;
+use teseladb_sqlplan::common::Result;
+use teseladb_sqlplan::common::config::ConfigOptions;
+
+/// The credit of every receiver: the test moves every frame at once.
+const CREDIT: u64 = 1 << 40;
+/// The seed of the statement's hash.
+const SEED: u64 = 0x5157_0025;
+
+/// The rows of table `table` cut in `parts` ranges, each with the columns `spec` reads.
+fn table_ranges(spec: &FragmentSpec, table: &str, parts: usize) -> Vec<RecordBatch> {
+    let schema = read_schema(spec).expect("a schema");
+    let (_, batches) =
+        tables::all().into_iter().find(|(name, _)| *name == table).expect("the table");
+    let all = teseladb_columns::compute::concat_batches(&batches[0].schema(), &batches)
+        .expect("one batch");
+    let rows = all.num_rows();
+    (0..parts)
+        .map(|part| {
+            let (from, to) = (rows * part / parts, rows * (part + 1) / parts);
+            let columns = schema
+                .fields()
+                .iter()
+                .map(|field| {
+                    all.column_by_name(field.name()).expect("a column").slice(from, to - from)
+                })
+                .collect();
+            let options = RecordBatchOptions::new().with_row_count(Some(to - from));
+            RecordBatch::try_new_with_options(Rc::clone(&schema), columns, &options)
+                .expect("a range")
+        })
+        .collect()
+}
+
+/// `batch` with `schema`, as the receiver decodes it.
+fn with_schema(batch: &RecordBatch, schema: &SchemaRef) -> RecordBatch {
+    let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+    RecordBatch::try_new_with_options(Rc::clone(schema), batch.columns().to_vec(), &options)
+        .expect("same columns")
+}
+
+/// What the fragment `spec` gives over the rows of one range.
+fn run_fragment(spec: &FragmentSpec, range: RecordBatch) -> Vec<RecordBatch> {
+    let reader = Node::leaf(Box::new(BatchSource::new(range.schema(), vec![range])));
+    let config = Rc::new(ConfigOptions::default());
+    let (mut root, _) =
+        fragment_operators(spec, reader, &node_functions(), &config).expect("operators");
+    Driver::with_units(&env(), 97).run(&mut root).expect("rows")
+}
+
+/// The statement's leaves and keyed stages run here: each leaf's fragments over `parts` ranges of their table, each
+/// keyed stage over `partitions` partitions fed through the exchange.
+struct Spread<'a> {
+    catalogue: &'a Catalogue,
+    parts: usize,
+    partitions: Vec<(u32, u32)>,
+    /// The keyed stages opened, as each partition received them.
+    stages: Vec<StageSpec>,
+    /// The partitions that received at least one row, per stage.
+    busy: Vec<usize>,
+    /// The rows that crossed into the coordinator.
+    gathered: usize,
+}
+
+impl ScanFactory for Spread<'_> {
+    fn scan(&mut self, spec: &ScanSpec) -> Result<Box<dyn Operator>> {
+        sql::Scans(self.catalogue).scan(spec)
+    }
+}
+
+impl Spread<'_> {
+    /// What the fragments of `leaf` send, by partition, through real senders and receivers of the exchange.
+    fn send(&self, leaf: &LeafCut, exchange: u32, first: u32) -> Result<Vec<Vec<RecordBatch>>> {
+        let spec = FragmentSpec::decode(&leaf.spec.encode()?)?;
+        assert_eq!(spec.out.kind, OutKind::Hash, "{spec:?}");
+        let keys: Vec<usize> = spec
+            .out
+            .keys
+            .iter()
+            .map(|key| match key {
+                ExprSpec::Column(name) => leaf.schema.index_of(name).expect("a key column"),
+                other => panic!("a key that is not a column: {other:?}"),
+            })
+            .collect();
+        let ranges = table_ranges(&spec, leaf.scan.table.table(), self.parts);
+        let senders = u32::try_from(ranges.len()).expect("few ranges");
+        let mut receivers = (0..self.partitions.len())
+            .map(|_| {
+                ExchangeReceiver::try_new(exchange, senders, CREDIT, Rc::clone(&leaf.schema))
+                    .map(|receiver| receiver.with_first_sender(first))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for (index, range) in ranges.into_iter().enumerate() {
+            let mut sender = ExchangeSender::try_new(
+                exchange,
+                first + index as u32,
+                1,
+                Partitioning::Hash { keys: keys.clone() },
+                self.partitions.len(),
+                Rc::clone(&leaf.schema),
+                SEED,
+            )?;
+            for partition in 0..self.partitions.len() {
+                sender.grant(partition, CREDIT);
+            }
+            for batch in run_fragment(&spec, range) {
+                sender.push(0, &with_schema(&batch, &leaf.schema))?;
+            }
+            sender.end_chunk(0);
+            sender.finish();
+            while let Some((partition, frame)) = sender.next_frame() {
+                receivers[partition].receive(frame)?;
+            }
+        }
+        Ok(receivers
+            .iter_mut()
+            .map(|receiver| {
+                let batches: Vec<RecordBatch> =
+                    std::iter::from_fn(|| receiver.take_batch()).collect();
+                assert!(receiver.is_finished(), "every sender ended");
+                batches
+            })
+            .collect())
+    }
+}
+
+impl LeafFactory for Spread<'_> {
+    fn place(&self, scan: &ScanSpec) -> Option<(String, i64)> {
+        Some((format!("db.{}", scan.table.table()), 1))
+    }
+
+    fn gather(&mut self, cut: &LeafCut) -> Result<Box<dyn Operator>> {
+        let spec = FragmentSpec::decode(&cut.spec.encode()?)?;
+        let mut batches = Vec::new();
+        for range in table_ranges(&spec, cut.scan.table.table(), self.parts) {
+            for batch in run_fragment(&spec, range) {
+                self.gathered += batch.num_rows();
+                batches.push(with_schema(&batch, &cut.schema));
+            }
+        }
+        Ok(Box::new(BatchSource::new(Rc::clone(&cut.schema), batches)))
+    }
+
+    fn partitions(&self, _scans: &[&ScanSpec]) -> Vec<(u32, u32)> {
+        self.partitions.clone()
+    }
+
+    fn gather_keyed(&mut self, cut: &KeyedCut) -> Result<Box<dyn Operator>> {
+        assert_eq!(cut.partitions, self.partitions);
+        let mut stage = cut.stage.clone();
+        let mut sent = Vec::new();
+        let mut first = 0;
+        for (index, leaf) in cut.inputs.iter().enumerate() {
+            let exchange = index as u32;
+            let by_partition = self.send(leaf, exchange, first)?;
+            let senders = u32::try_from(self.parts).expect("few ranges");
+            stage.inputs[index].exchange = exchange;
+            stage.inputs[index].first_sender = first;
+            stage.inputs[index].senders = senders;
+            first += senders;
+            sent.push(by_partition);
+        }
+        let functions = node_functions();
+        let config = Rc::new(ConfigOptions::default());
+        let mut out = Vec::new();
+        let mut busy = 0;
+        for (partition, &(_, core)) in self.partitions.iter().enumerate() {
+            stage.partition = partition as u32;
+            stage.core = core;
+            // As it travels.
+            let travelled = StageSpec::decode(&stage.encode()?)?;
+            assert_eq!(travelled, stage);
+            let mut received = 0;
+            let inputs: Vec<Node> = cut
+                .inputs
+                .iter()
+                .zip(&mut sent)
+                .map(|(leaf, by_partition)| {
+                    let batches = std::mem::take(&mut by_partition[partition]);
+                    received += batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+                    Node::leaf(Box::new(BatchSource::new(Rc::clone(&leaf.schema), batches)))
+                })
+                .collect();
+            if received > 0 {
+                busy += 1;
+            }
+            let (mut root, _) = stage_operators(&travelled, inputs, &functions, &config)?;
+            for batch in Driver::with_units(&env(), 97).run(&mut root)? {
+                self.gathered += batch.num_rows();
+                out.push(with_schema(&batch, &cut.schema));
+            }
+            self.stages.push(travelled);
+        }
+        self.busy.push(busy);
+        Ok(Box::new(BatchSource::new(Rc::clone(&cut.schema), out)))
+    }
+}
+
+/// Four partitions: four cores of one node, or cores of three nodes.
+fn layouts() -> [Vec<(u32, u32)>; 2] {
+    [vec![(0, 0), (0, 1), (0, 2), (0, 3)], vec![(0, 1), (1, 1), (2, 1)]]
+}
+
+fn spread_rows<'a>(
+    catalogue: &'a Catalogue,
+    sql: &str,
+    partitions: Vec<(u32, u32)>,
+) -> (Vec<String>, Spread<'a>) {
+    let plan = catalogue.physical(sql).expect("planned");
+    let mut spread = Spread {
+        catalogue,
+        parts: 4,
+        partitions,
+        stages: Vec::new(),
+        busy: Vec::new(),
+        gathered: 0,
+    };
+    let mut root =
+        instantiate_spread(&plan, &mut spread, 512).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let rows = Driver::with_units(&env(), 97).run(&mut root).expect("rows");
+    (text_rows(&rows), spread)
+}
+
+#[test]
+fn the_final_half_of_an_aggregation_with_groups_runs_on_every_partition_and_gives_the_rows_of_one_core()
+ {
+    let catalogue = Catalogue::operators();
+    let statements = [
+        "SELECT user_id, count(*) AS n, sum(amount) AS s, max(qty) FROM events GROUP BY user_id",
+        "SELECT country, device, count(*) AS n, avg(amount) AS a, min(ts) FROM events WHERE qty > 1 GROUP BY country, device",
+        "SELECT qty % 3 AS k, sum(amount * qty), count(DISTINCT country) FROM events GROUP BY qty % 3",
+        "SELECT session_id, count(*) FILTER (WHERE qty > 5) AS big FROM events GROUP BY session_id",
+    ];
+    for partitions in layouts() {
+        let count = partitions.len();
+        for sql in statements {
+            let (rows, spread) = spread_rows(&catalogue, sql, partitions.clone());
+            assert_eq!(sorted(rows), sorted(catalogue.rows(sql)), "{sql}");
+            assert_eq!(spread.stages.len(), count, "{sql}: one stage per partition");
+            assert!(
+                spread.stages.iter().all(|stage| stage.op == StageOp::FinalAggregate
+                    && matches!(stage.inputs[0].leaf.partial, Some(PartialSpec::Aggregate { .. }))),
+                "{sql}: {:?}",
+                spread.stages
+            );
+            // Many groups (one per user) land on more than one partition.
+            if sql.contains("GROUP BY user_id") {
+                assert!(spread.busy.iter().all(|&busy| busy >= 2), "{sql}: {:?}", spread.busy);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_hash_join_runs_on_every_partition_over_both_sides_sent_by_their_keys() {
+    let catalogue = Catalogue::operators();
+    let statements = [
+        "SELECT e._id, u.segment FROM events AS e JOIN users AS u ON e.user_id = u._id WHERE e.qty > 3",
+        "SELECT count(*), sum(e.amount) FROM events AS e JOIN users AS u ON e.user_id = u._id",
+        "SELECT u._id, e._id FROM users AS u LEFT JOIN events AS e ON e.user_id = u._id",
+        "SELECT s._id, s.pages, e.qty FROM sessions AS s FULL JOIN events AS e ON s._id = e.session_id",
+    ];
+    for partitions in layouts() {
+        for sql in statements {
+            let (rows, spread) = spread_rows(&catalogue, sql, partitions.clone());
+            assert_eq!(sorted(rows), sorted(catalogue.rows(sql)), "{sql}");
+            assert!(
+                spread.stages.iter().any(|stage| matches!(stage.op, StageOp::HashJoin { .. })),
+                "{sql}: no join was spread"
+            );
+            assert!(spread.busy.iter().all(|&busy| busy >= 2), "{sql}: {:?}", spread.busy);
+        }
+    }
+}
+
+#[test]
+fn what_cannot_be_spread_by_key_stays_at_the_coordinator_with_the_same_rows() {
+    let catalogue = Catalogue::operators();
+    let statements = [
+        // No group: one group, nothing to spread.
+        "SELECT count(*), sum(amount) FROM events",
+        // `random()` does not travel.
+        "SELECT user_id, count(*) FROM events WHERE random() < 2 GROUP BY user_id",
+    ];
+    for sql in statements {
+        let (rows, spread) = spread_rows(&catalogue, sql, layouts()[0].clone());
+        assert_eq!(sorted(rows), sorted(catalogue.rows(sql)), "{sql}");
+        assert!(spread.stages.is_empty(), "{sql}: {:?}", spread.stages);
+    }
+    // A condition beside the keys: spread when its columns name themselves alone, else at the coordinator; the same
+    // rows either way.
+    let sql = "SELECT count(*) FROM events AS e JOIN users AS u ON e.user_id = u._id AND e.country <> u.country";
+    let (rows, _) = spread_rows(&catalogue, sql, layouts()[1].clone());
+    assert_eq!(sorted(rows), sorted(catalogue.rows(sql)), "{sql}");
+}
+
+#[test]
+fn a_keyed_stage_that_is_not_one_or_names_an_unknown_function_is_refused() {
+    StageSpec::decode(&[9, 0, 0, 0, 1, 2, 3, 4, 5]).expect_err("not BSON");
+    let catalogue = Catalogue::operators();
+    let sql = "SELECT user_id, count(*) FROM events GROUP BY user_id";
+    let (_, spread) = spread_rows(&catalogue, sql, layouts()[0].clone());
+    let stage = spread.stages.first().expect("a stage").clone();
+    let bytes = stage.encode().expect("encoded");
+    assert!(StageSpec::is_stage(&bytes));
+    assert!(!StageSpec::is_stage(&stage.inputs[0].leaf.encode().expect("a leaf")));
+    let functions = node_functions();
+    stage.check_functions(|name| functions.knows(name)).expect("known");
+    let error = stage.check_functions(|name| name != "count").expect_err("refused");
+    assert_eq!(code_of(&error), Some(COMMAND_NOT_SUPPORTED));
+}

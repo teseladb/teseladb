@@ -77,6 +77,9 @@ pub enum RemoteReq {
         nodes: Vec<(NodeId, bool)>,
         /// From the last key down (H-003).
         backward: bool,
+        /// The mark it reads at, a SQL statement's (025 FR-023, T074b): a follower serves it once a closed mark it
+        /// applied covers it, the leader as a read at a fixed mark; `None`: a follower's highest closed mark (007).
+        at: Option<Hlc>,
     },
     /// A read of `key` at mark `at`, or at a mark the leader takes under the clock rule, with its
     /// value type (009 FR-003).
@@ -379,6 +382,10 @@ const DOC_COUNT_IN: u8 = 20;
 const DOC_TALLY_IN: u8 = 21;
 const ARCHIVE: u8 = 22;
 const ARCHIVE_STATE: u8 = 23;
+/// A scan with a read preference at a SQL statement's mark (025 T074b); a node of an earlier version does not know it,
+/// and only a SQL statement with a read preference other than `primary` sends it.
+const FOLLOWER_SCAN_AT: u8 = 24;
+const FOLLOWER_SCAN_AT_BACK: u8 = 25;
 
 fn put_hlc(e: &mut Encoder, ts: Hlc) {
     e.u64(ts.physical).u32(ts.logical);
@@ -500,13 +507,22 @@ impl RemoteReq {
                 let tag = if *backward { SCAN_BACK } else { SCAN };
                 e.u8(tag).bytes(start).bytes(end).u32(*limit).u8(concern_code(*concern));
             }
-            RemoteReq::FollowerScan { start, end, limit, max_stale_ms, nodes, backward } => {
-                let tag = if *backward { FOLLOWER_SCAN_BACK } else { FOLLOWER_SCAN };
+            RemoteReq::FollowerScan { start, end, limit, max_stale_ms, nodes, backward, at } => {
+                // Without a mark, the bytes of 007's scan, which every node reads; with one, tags of their own.
+                let tag = match (at.is_some(), *backward) {
+                    (false, false) => FOLLOWER_SCAN,
+                    (false, true) => FOLLOWER_SCAN_BACK,
+                    (true, false) => FOLLOWER_SCAN_AT,
+                    (true, true) => FOLLOWER_SCAN_AT_BACK,
+                };
                 e.u8(tag).bytes(start).bytes(end).u32(*limit);
                 e.bool(max_stale_ms.is_some()).u64(max_stale_ms.unwrap_or(0));
                 e.var(nodes.len() as u64);
                 for (node, leads) in nodes {
                     e.u64(node.0).bool(*leads);
+                }
+                if let Some(mark) = at {
+                    e.u64(mark.physical).u32(mark.logical);
                 }
             }
             RemoteReq::Read { key, at } => {
@@ -629,7 +645,7 @@ impl RemoteReq {
                 concern: get_concern(&mut d)?,
                 backward: tag == SCAN_BACK,
             },
-            FOLLOWER_SCAN | FOLLOWER_SCAN_BACK => {
+            FOLLOWER_SCAN | FOLLOWER_SCAN_BACK | FOLLOWER_SCAN_AT | FOLLOWER_SCAN_AT_BACK => {
                 let (start, end, limit) = (d.bytes()?.to_vec(), d.bytes()?.to_vec(), d.u32()?);
                 let (some, stale) = (d.bool()?, d.u64()?);
                 let n = d.var()?;
@@ -640,13 +656,20 @@ impl RemoteReq {
                 if nodes.len() as u64 != n {
                     return Err(DecodeError::InvalidValue { offset: d.position() });
                 }
+                let at = match tag {
+                    FOLLOWER_SCAN_AT | FOLLOWER_SCAN_AT_BACK => {
+                        Some(Hlc { physical: d.u64()?, logical: d.u32()? })
+                    }
+                    _ => None,
+                };
                 RemoteReq::FollowerScan {
                     start,
                     end,
                     limit,
                     max_stale_ms: some.then_some(stale),
                     nodes,
-                    backward: tag == FOLLOWER_SCAN_BACK,
+                    backward: tag == FOLLOWER_SCAN_BACK || tag == FOLLOWER_SCAN_AT_BACK,
+                    at,
                 }
             }
             READ => {
@@ -1078,6 +1101,25 @@ mod tests {
                 max_stale_ms: Some(5),
                 nodes: vec![(NodeId(1), false)],
                 backward: true,
+                at: None,
+            },
+            RemoteReq::FollowerScan {
+                start: vec![1],
+                end: vec![9],
+                limit: 4,
+                max_stale_ms: None,
+                nodes: vec![(NodeId(2), false), (NodeId(1), true)],
+                backward: false,
+                at: Some(Hlc { physical: 1_700_000_000_000, logical: 3 }),
+            },
+            RemoteReq::FollowerScan {
+                start: vec![],
+                end: vec![9],
+                limit: 1,
+                max_stale_ms: None,
+                nodes: vec![(NodeId(3), true)],
+                backward: true,
+                at: Some(Hlc { physical: 7, logical: 0 }),
             },
             RemoteReq::ReadWith {
                 key: vec![1],
@@ -1337,6 +1379,32 @@ mod tests {
         for r in replies {
             assert_eq!(decode_reply(&encode_reply(&r)), Ok(r));
         }
+    }
+
+    #[test]
+    fn a_follower_scan_without_a_mark_keeps_its_bytes_and_one_at_a_mark_takes_tags_of_its_own() {
+        // 025 T074b: the scan of 007 goes as before; only a SQL statement's scan at its mark uses the new tags.
+        let scan = |backward, at| RemoteReq::FollowerScan {
+            start: vec![1],
+            end: vec![2],
+            limit: 3,
+            max_stale_ms: None,
+            nodes: vec![(NodeId(4), true)],
+            backward,
+            at,
+        };
+        let plain = scan(false, None).encode();
+        let mut old = Encoder::new();
+        old.u8(FOLLOWER_SCAN).bytes(&[1]).bytes(&[2]).u32(3).bool(false).u64(0).var(1);
+        old.u64(4).bool(true);
+        assert_eq!(plain, old.finish(), "the bytes of 007's scan");
+        assert_eq!(scan(true, None).encode()[0], FOLLOWER_SCAN_BACK);
+        let mark = Some(Hlc { physical: 11, logical: 2 });
+        let at = scan(false, mark).encode();
+        assert_eq!(at[0], FOLLOWER_SCAN_AT);
+        assert_eq!(at.len(), plain.len() + 12, "the mark at the end");
+        assert_eq!(scan(true, mark).encode()[0], FOLLOWER_SCAN_AT_BACK);
+        assert_eq!(RemoteReq::decode(&at), Ok(scan(false, mark)));
     }
 
     #[test]

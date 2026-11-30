@@ -30,7 +30,8 @@ use teseladb_sqlexec::driver::{Advance, MemorySpillStore, Node, Stepper};
 use teseladb_sqlexec::error::{self as coded, CodedError, code_of};
 use teseladb_sqlexec::exchange::{ExchangeSender, Partitioning};
 use teseladb_sqlexec::fragment::{ExprSpec, FragmentSpec, OutKind};
-use teseladb_sqlexec::operator::StatementEnv;
+use teseladb_sqlexec::fragment_mark::fragment_read_mark;
+use teseladb_sqlexec::operator::{IoRequest, IoResult, StatementEnv};
 use teseladb_sqlplan::common::{Result, SqlError};
 use teseladb_types::{Bytes, NodeId};
 
@@ -67,6 +68,26 @@ pub trait FragmentHost {
     fn is_alive(&self, node: NodeId) -> bool;
     /// The node's wall clock, Unix milliseconds.
     fn now_ms(&self) -> u64;
+}
+
+/// Where the operators of a fragment spill (025 FR-035): the node gives the shard's disk store of its temporary
+/// files ([`crate::sql::spill::FragmentStore`]); a fragment opened without one spills to memory.
+pub trait FragmentSpill {
+    /// Runs `request` to its end: the fragment's engine thread waits for the disk parked.
+    fn execute(&mut self, request: IoRequest) -> IoResult;
+    /// Removes the fragment's files still there. Called when the fragment ends, however it ends; a second call finds
+    /// nothing left.
+    fn clear(&mut self);
+}
+
+impl FragmentSpill for MemorySpillStore {
+    fn execute(&mut self, request: IoRequest) -> IoResult {
+        MemorySpillStore::execute(self, request)
+    }
+
+    fn clear(&mut self) {
+        *self = MemorySpillStore::default();
+    }
 }
 
 /// How a fragment ended.
@@ -107,6 +128,21 @@ pub fn end_frame(statement: u128, fragment: u32, error: &SqlError) -> SqlFrame {
     }
 }
 
+/// The mark one logical tick after `mark`: the first a write committed after it can have.
+pub fn next_tick(mark: Hlc) -> Hlc {
+    match mark.logical.checked_add(1) {
+        Some(logical) => Hlc { physical: mark.physical, logical },
+        None => Hlc { physical: mark.physical.saturating_add(1), logical: 0 },
+    }
+}
+
+/// The mark fragment `frame` reads its range at: the statement's (FR-023), through the seam the simulator's variant
+/// `sql_fragment_other_mark` (T083) moves, so the node runs the same variant the simulator catches. The fragment's
+/// number within its statement is its index.
+pub fn read_mark(frame: &SqlFragment) -> Hlc {
+    fragment_read_mark(frame.mark, frame.fragment as usize, next_tick)
+}
+
 fn done_frame(statement: u128, fragment: u32, reason: SqlEndReason) -> SqlFrame {
     SqlFrame::End { statement, fragment: Some(fragment), reason, counters: Bytes::default() }
 }
@@ -123,6 +159,8 @@ pub struct FragmentRun {
     frame: SqlFragment,
     coordinator: NodeId,
     spec: FragmentSpec,
+    /// The mark its pieces are cut and read at, taken once per attempt ([`read_mark`]).
+    mark: Hlc,
     pieces: Vec<KeySpan>,
     next_piece: usize,
     current: Option<Current>,
@@ -130,8 +168,15 @@ pub struct FragmentRun {
     announced: bool,
     finished: bool,
     filters: Vec<DynamicFilter>,
-    store: MemorySpillStore,
+    store: Box<dyn FragmentSpill>,
     ended: Option<Outcome>,
+}
+
+impl Drop for FragmentRun {
+    /// A fragment its loop lets go of without an end (a frame that is not one, the node stopping) leaves no file.
+    fn drop(&mut self) {
+        self.store.clear();
+    }
 }
 
 impl std::fmt::Debug for FragmentRun {
@@ -180,11 +225,9 @@ impl FragmentRun {
         let spec = FragmentSpec::decode(&frame.spec)?;
         host.admit(&frame, &spec)?;
         let schema = host.output_schema(&spec)?;
-        let pieces = if frame.pieces.is_empty() {
-            host.pieces(&spec, frame.mark)?
-        } else {
-            frame.pieces.clone()
-        };
+        let mark = read_mark(&frame);
+        let pieces =
+            if frame.pieces.is_empty() { host.pieces(&spec, mark)? } else { frame.pieces.clone() };
         let mut sender = ExchangeSender::try_new(
             frame.exchange,
             frame.fragment,
@@ -199,6 +242,7 @@ impl FragmentRun {
             frame,
             coordinator,
             spec,
+            mark,
             pieces,
             next_piece: 0,
             current: None,
@@ -206,9 +250,17 @@ impl FragmentRun {
             announced: false,
             finished: false,
             filters: Vec::new(),
-            store: MemorySpillStore::default(),
+            store: Box::new(MemorySpillStore::default()),
             ended: None,
         })
+    }
+
+    /// The same fragment, its operators spilling to `store` (the node's temporary store on the shard it runs on).
+    #[must_use]
+    pub fn with_spill(mut self, store: Box<dyn FragmentSpill>) -> Self {
+        self.store.clear();
+        self.store = store;
+        self
     }
 
     /// The statement.
@@ -268,6 +320,7 @@ impl FragmentRun {
 
     fn end(&mut self, outcome: Outcome) -> Progress {
         self.current = None;
+        self.store.clear();
         self.ended = Some(outcome.clone());
         Progress::Ended(outcome)
     }
@@ -335,7 +388,7 @@ impl FragmentRun {
             }
             let number = self.next_piece as u32;
             let piece = &self.pieces[self.next_piece];
-            let root = host.piece_plan(&self.spec, piece, self.frame.mark, &self.filters)?;
+            let root = host.piece_plan(&self.spec, piece, self.mark, &self.filters)?;
             self.next_piece += 1;
             self.current = Some(Current { number, root, stepper: Stepper::new() });
         }
@@ -408,6 +461,8 @@ pub struct Coordination {
     statement: u128,
     leaves: BTreeMap<u32, Leaf>,
     inner: BTreeSet<NodeId>,
+    /// The partitions of keyed stages (T225), by their fragment number: the node each runs on and whether it ended.
+    stages: BTreeMap<u32, (NodeId, bool)>,
     failed: Option<CodedError>,
     retries: u64,
 }
@@ -420,6 +475,8 @@ fn coded_error(code: i32, message: String, retryable: bool) -> CodedError {
         coded::COMMAND_NOT_SUPPORTED => "CommandNotSupported",
         coded::OUT_OF_DISK_SPACE => "OutOfDiskSpace",
         13 => "Unauthorized",
+        // The GC threshold passed the statement's mark on the range a fragment read (FR-023).
+        239 => "SnapshotTooOld",
         _ if retryable => "RetryableError",
         _ => "InternalError",
     };
@@ -433,8 +490,30 @@ impl Coordination {
             statement,
             leaves: BTreeMap::new(),
             inner: BTreeSet::new(),
+            stages: BTreeMap::new(),
             failed: None,
             retries: 0,
+        }
+    }
+
+    /// Opens a partition of a keyed stage, `frame` (its spec a `StageSpec`), on `node`: the frame to send. It is not
+    /// retried: its node falling or its error ends the statement (`RetryableError` when the error is one).
+    pub fn open_stage(&mut self, node: NodeId, frame: SqlFragment) -> (NodeId, SqlFrame) {
+        self.inner.insert(node);
+        self.stages.insert(frame.fragment, (node, false));
+        (node, SqlFrame::Fragment(Box::new(frame)))
+    }
+
+    /// The end of partition `fragment` of a keyed stage.
+    fn stage_ended(&mut self, fragment: u32, reason: &SqlEndReason) {
+        let Some(stage) = self.stages.get_mut(&fragment) else { return };
+        if stage.1 {
+            return;
+        }
+        stage.1 = true;
+        if let SqlEndReason::Error { code, message } = reason {
+            let retryable = RETRYABLE_CODES.contains(code);
+            self.fail(coded_error(*code, message.clone(), retryable));
         }
     }
 
@@ -460,7 +539,9 @@ impl Coordination {
         if let Some(error) = &self.failed {
             return Verdict::Failed(error.clone());
         }
-        if self.leaves.values().all(|leaf| leaf.done) { Verdict::Done } else { Verdict::Running }
+        let done = self.leaves.values().all(|leaf| leaf.done)
+            && self.stages.values().all(|&(_, ended)| ended);
+        if done { Verdict::Done } else { Verdict::Running }
     }
 
     fn fail(&mut self, error: CodedError) {
@@ -492,6 +573,10 @@ impl Coordination {
                 Vec::new()
             }
             SqlFrame::End { fragment: Some(fragment), reason, .. } => {
+                if self.stages.contains_key(fragment) {
+                    self.stage_ended(*fragment, reason);
+                    return Vec::new();
+                }
                 let Some(leaf) = self.leaves.get_mut(fragment) else {
                     return Vec::new();
                 };
