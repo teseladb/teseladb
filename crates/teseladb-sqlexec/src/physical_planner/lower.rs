@@ -27,7 +27,7 @@ use super::{
     AggregateSpec, HashJoinSpec, OperatorSpec, PhysicalPlan, ScanSpec, UnnestSpec, WindowSpec,
 };
 use crate::aggregate::AggregateMode;
-use crate::join::JoinType;
+use crate::join::{JoinType, choose_build_side};
 use crate::operator::Batch;
 use crate::physical_expr::aggregate::LoweredAggregateBuilder;
 use crate::physical_expr::expressions::{Column, Literal};
@@ -81,6 +81,15 @@ fn is_window_frame_bound_valid(window_frame: &WindowFrame) -> bool {
         }
         _ => true,
     }
+}
+
+/// The percentage of its input rows a filter is expected to keep when nothing more is known of its columns: the
+/// original's default selectivity (`FILTER_EXEC_DEFAULT_SELECTIVITY` of its filter, `default_filter_selectivity`).
+const DEFAULT_FILTER_SELECTIVITY: u64 = 20;
+
+/// The rows a filter over `rows` rows is expected to give.
+fn selected(rows: u64) -> u64 {
+    rows.saturating_mul(DEFAULT_FILTER_SELECTIVITY) / 100
 }
 
 fn arrow(schema: &DFSchema) -> SchemaRef {
@@ -341,7 +350,9 @@ impl Lowering<'_> {
             .map(|filter| self.expr(filter, &df, ctx))
             .collect::<Result<Vec<_>>>()?;
         let ranges = (self.ranges)(&scan.table_name);
-        let rows = ranges.iter().map(|range| range.rows).sum();
+        let rows: u64 = ranges.iter().map(|range| range.rows).sum();
+        // The filters pushed to the scan select as the original's filter above its scan does.
+        let rows = if filters.is_empty() { rows } else { selected(rows) };
         let spec = ScanSpec {
             table: scan.table_name.clone(),
             projection: Some(read),
@@ -455,7 +466,7 @@ impl Lowering<'_> {
     fn filter(&self, filter: &Filter, ctx: &PhysicalPlanningContext) -> Result<PhysicalPlan> {
         let input = self.lower(&filter.input, ctx)?;
         let predicate = self.expr(&filter.predicate, filter.input.schema(), ctx)?;
-        let (schema, rows) = (Rc::clone(&input.schema), input.rows);
+        let (schema, rows) = (Rc::clone(&input.schema), selected(input.rows));
         Ok(node(OperatorSpec::Filter { predicate }, vec![input], schema, rows))
     }
 
@@ -737,7 +748,11 @@ impl Lowering<'_> {
             join.schema.fields().iter().map(|field| field.name().clone()).collect();
         let (left_width, right_width) = (left.width, right.width);
         let left_all = left.plan.schema.fields().len();
-        let rows = if left.keys.is_empty() {
+        // A semi or anti join gives at most its left rows, which the original estimates it gives when it knows no
+        // more of its keys.
+        let rows = if matches!(kind, JoinType::Semi | JoinType::Anti) {
+            left.plan.rows
+        } else if left.keys.is_empty() {
             left.plan.rows.saturating_mul(right.plan.rows.max(1))
         } else {
             left.plan.rows.max(right.plan.rows)
@@ -811,6 +826,7 @@ impl Lowering<'_> {
             }
         } else {
             let schema = join_schema(kind, &left.plan.schema, &right.plan.schema);
+            let build = choose_build_side(kind, left.plan.rows, right.plan.rows, join.null_aware);
             let spec = HashJoinSpec {
                 kind,
                 left_keys: left.keys,
@@ -818,6 +834,7 @@ impl Lowering<'_> {
                 filter,
                 null_equal: join.null_equality == NullEquality::NullEqualsNull,
                 null_aware: join.null_aware,
+                build,
             };
             node(OperatorSpec::HashJoin(spec), vec![left.plan, right.plan], schema, rows)
         };

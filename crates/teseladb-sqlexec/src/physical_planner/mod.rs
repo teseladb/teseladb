@@ -27,7 +27,7 @@ pub use instantiate::ScanFactory;
 pub use lower::{Ranges, create_physical_plan};
 
 use crate::aggregate::AggregateMode;
-use crate::join::JoinType;
+use crate::join::{BuildSide, JoinType};
 use crate::operator::Batch;
 use crate::physical_expr::aggregate::AggregateFunctionExpr;
 use crate::physical_expr::window::WindowExpr;
@@ -83,6 +83,9 @@ pub struct HashJoinSpec {
     /// Whether an anti join keeps the semantics of `NOT IN`: no row when the right side has a null key, and no left
     /// row with a null key unless the right side is empty.
     pub null_aware: bool,
+    /// The side that builds, chosen with the rows the plan expects of each side, as the original's join selection
+    /// chooses it ([`crate::join::choose_build_side`]).
+    pub build: BuildSide,
 }
 
 /// The window functions of a plan over its input, sorted by the keys of their partitions and their order.
@@ -299,6 +302,9 @@ impl fmt::Display for OperatorSpec {
                 }
                 if let Some(filter) = &spec.filter {
                     write!(f, " if {filter}")?;
+                }
+                if spec.build == BuildSide::Left {
+                    write!(f, " build left")?;
                 }
                 write!(f, ")")
             }

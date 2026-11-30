@@ -115,9 +115,6 @@ fn each_kind_of_join_gives_what_the_oracle_gives_and_nulls_never_match() {
     let right = keys(400, 650, true);
     for kind in KINDS {
         for build in [BuildSide::Right, BuildSide::Left] {
-            if build == BuildSide::Left && matches!(kind, JoinType::Semi | JoinType::Anti) {
-                continue;
-            }
             let (out, _) = run_with(
                 &env(),
                 &mut join(kind, side("l", &left, 64), side("r", &right, 50), build),
@@ -212,6 +209,8 @@ fn oracle_by_hash(kind: JoinType, left: &[Option<i64>], right: &[Option<i64>]) -
         match kind {
             JoinType::Anti if found.is_empty() => out.push(format!("l{i}")),
             JoinType::Anti => {}
+            JoinType::Semi if !found.is_empty() => out.push(format!("l{i}")),
+            JoinType::Semi => {}
             _ => {
                 for &j in &found {
                     out.push(format!("l{i}|r{j}"));
@@ -235,13 +234,64 @@ fn oracle_by_hash(kind: JoinType, left: &[Option<i64>], right: &[Option<i64>]) -
 
 #[test]
 fn the_statistics_choose_the_smaller_side_to_build_where_the_kind_allows() {
-    assert_eq!(choose_build_side(JoinType::Inner, 1_000_000, 10), BuildSide::Right);
-    assert_eq!(choose_build_side(JoinType::Inner, 10, 1_000_000), BuildSide::Left);
-    assert_eq!(choose_build_side(JoinType::Left, 10, 1_000_000), BuildSide::Left);
+    assert_eq!(choose_build_side(JoinType::Inner, 1_000_000, 10, false), BuildSide::Right);
+    assert_eq!(choose_build_side(JoinType::Inner, 10, 1_000_000, false), BuildSide::Left);
+    assert_eq!(choose_build_side(JoinType::Left, 10, 1_000_000, false), BuildSide::Left);
     assert_eq!(
-        choose_build_side(JoinType::Semi, 10, 1_000_000),
-        BuildSide::Right,
-        "a semi join builds its filter side"
+        choose_build_side(JoinType::Semi, 10, 1_000_000, false),
+        BuildSide::Left,
+        "a semi join whose outer side is smaller builds it and gives its matched rows at the end"
     );
-    assert_eq!(choose_build_side(JoinType::Anti, 10, 1_000_000), BuildSide::Right);
+    assert_eq!(choose_build_side(JoinType::Anti, 10, 1_000_000, false), BuildSide::Left);
+    assert_eq!(choose_build_side(JoinType::Semi, 1_000_000, 10, false), BuildSide::Right);
+    assert_eq!(
+        choose_build_side(JoinType::Anti, 10, 1_000_000, true),
+        BuildSide::Right,
+        "a null-aware anti join (NOT IN) keeps building its right side"
+    );
+    assert_eq!(choose_build_side(JoinType::Inner, 0, 0, false), BuildSide::Right);
+}
+
+#[test]
+fn a_semi_or_anti_join_that_builds_its_left_side_gives_the_same_rows_under_any_budget_and_spill() {
+    let left = keys(3000, 1000, true);
+    let right = keys(2000, 1500, true);
+    for kind in [JoinType::Semi, JoinType::Anti] {
+        assert_contract("hash join building left", || {
+            join(kind, side("l", &left, 300), side("r", &right, 200), BuildSide::Left)
+        });
+    }
+    let left = keys(60_000, 40_000, true);
+    let right = keys(40_000, 50_000, true);
+    let env = env().with_operator_memory_limit(512 << 10);
+    for kind in [JoinType::Semi, JoinType::Anti] {
+        let mut driver = Driver::with_units(&env, 997);
+        let out = driver
+            .run(&mut join(kind, side("l", &left, 1024), side("r", &right, 1024), BuildSide::Left))
+            .expect("the run ends");
+        assert!(driver.store.written_bytes > 0, "{kind:?}: nothing was spilled");
+        assert_eq!(driver.store.open_files(), 0);
+        assert_eq!(pairs(&out, 2), oracle_by_hash(kind, &left, &right), "{kind:?}");
+    }
+}
+
+#[test]
+fn a_null_aware_anti_join_refuses_to_build_its_left_side() {
+    let op = HashJoin::try_new(
+        JoinType::Anti,
+        side_schema("l"),
+        side_schema("r"),
+        vec![0],
+        vec![0],
+        BuildSide::Left,
+    )
+    .expect("a join")
+    .with_null_aware(true);
+    let mut node = Node::new(
+        Box::new(op),
+        vec![side("l", &keys(10, 5, false), 4), side("r", &keys(10, 5, false), 4)],
+    );
+    let env = env();
+    let mut driver = Driver::with_units(&env, 97);
+    assert!(driver.run(&mut node).is_err());
 }

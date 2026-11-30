@@ -387,6 +387,116 @@ fn the_stages_are_cut_from_the_physical_plan() {
     }
 }
 
+/// TPC-H query 4 over text dates of the same width, which compare as the dates do.
+const TPCH_Q4: &str = "SELECT o_orderpriority, count(*) AS order_count FROM orders \
+    WHERE o_orderdate >= '1993-07-01' AND o_orderdate < '1993-10-01' \
+    AND EXISTS (SELECT * FROM lineitem WHERE l_orderkey = o_orderkey AND l_commitdate < l_receiptdate) \
+    GROUP BY o_orderpriority ORDER BY o_orderpriority";
+
+const Q4_ORDERS: i64 = 1_500;
+const Q4_LINEITEMS: i64 = 6_000;
+
+fn q4_order(i: i64) -> (String, String) {
+    (format!("1993-{:02}-15", i % 9 + 1), format!("{}-P", i % 5))
+}
+
+fn q4_lineitem(j: i64) -> (i64, String, String) {
+    (
+        (j * 7) % (2 * Q4_ORDERS),
+        format!("1993-01-{:02}", j % 20 + 1),
+        format!("1993-01-{:02}", j % 13 + 1),
+    )
+}
+
+/// The orders and line items of query 4, each table on one range whose statistics give `rows` rows.
+fn q4_catalogue(order_rows: u64, lineitem_rows: u64) -> Catalogue {
+    use std::rc::Rc;
+    use teseladb_columns::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+    use teseladb_columns::datatypes::{DataType, Field, Schema};
+    use teseladb_sqlexec::stage::RangeInfo;
+    let text = |values: Vec<String>| -> ArrayRef { Rc::new(StringArray::from(values)) };
+    let orders = RecordBatch::try_new(
+        Rc::new(Schema::new(vec![
+            Field::new("o_orderkey", DataType::Int64, false),
+            Field::new("o_orderdate", DataType::Utf8, false),
+            Field::new("o_orderpriority", DataType::Utf8, false),
+        ])),
+        vec![
+            Rc::new(Int64Array::from_iter_values(0..Q4_ORDERS)),
+            text((0..Q4_ORDERS).map(|i| q4_order(i).0).collect()),
+            text((0..Q4_ORDERS).map(|i| q4_order(i).1).collect()),
+        ],
+    )
+    .expect("the orders");
+    let lineitem = RecordBatch::try_new(
+        Rc::new(Schema::new(vec![
+            Field::new("l_orderkey", DataType::Int64, false),
+            Field::new("l_commitdate", DataType::Utf8, false),
+            Field::new("l_receiptdate", DataType::Utf8, false),
+        ])),
+        vec![
+            Rc::new(Int64Array::from_iter_values((0..Q4_LINEITEMS).map(|j| q4_lineitem(j).0))),
+            text((0..Q4_LINEITEMS).map(|j| q4_lineitem(j).1).collect()),
+            text((0..Q4_LINEITEMS).map(|j| q4_lineitem(j).2).collect()),
+        ],
+    )
+    .expect("the line items");
+    let range = |rows: u64| vec![RangeInfo { id: 1, node: 0, rows }];
+    Catalogue::new().with_table("orders", vec![orders], range(order_rows)).with_table(
+        "lineitem",
+        vec![lineitem],
+        range(lineitem_rows),
+    )
+}
+
+/// The hash joins of a plan, from its root down.
+fn hash_joins(plan: &PhysicalPlan) -> Vec<&teseladb_sqlexec::physical_planner::HashJoinSpec> {
+    let mut out = Vec::new();
+    if let OperatorSpec::HashJoin(spec) = &plan.op {
+        out.push(spec);
+    }
+    for input in &plan.inputs {
+        out.extend(hash_joins(input));
+    }
+    out
+}
+
+#[test]
+fn a_semi_join_builds_the_side_the_statistics_say_is_smaller_as_the_original_join_selection_does() {
+    use teseladb_sqlexec::join::{BuildSide, JoinType};
+    // The original swaps the semi join of query 4 so that the filtered orders build and the line items probe; the
+    // planner did not, and built the hash table of the line items, four times the rows.
+    let catalogue = q4_catalogue(Q4_ORDERS as u64, Q4_LINEITEMS as u64);
+    let plan = catalogue.physical(TPCH_Q4).unwrap_or_else(|e| panic!("{TPCH_Q4}: {e}"));
+    let joins = hash_joins(&plan);
+    assert_eq!(joins.len(), 1, "{plan}");
+    assert_eq!(joins[0].kind, JoinType::Semi, "{plan}");
+    assert_eq!(joins[0].build, BuildSide::Left, "{plan}");
+    assert!(plan.to_string().contains("build left"), "{plan}");
+    // With few line items, they build.
+    let small = q4_catalogue(Q4_ORDERS as u64, 10);
+    let plan = small.physical(TPCH_Q4).expect("a plan");
+    assert_eq!(hash_joins(&plan)[0].build, BuildSide::Right, "{plan}");
+    // Both give the rows of the oracle.
+    let late: BTreeSet<i64> = (0..Q4_LINEITEMS)
+        .map(q4_lineitem)
+        .filter(|(_, commit, receipt)| commit < receipt)
+        .map(|(key, _, _)| key)
+        .collect();
+    let mut counts: BTreeMap<String, i64> = BTreeMap::new();
+    for i in 0..Q4_ORDERS {
+        let (date, priority) = q4_order(i);
+        if date.as_str() >= "1993-07-01" && date.as_str() < "1993-10-01" && late.contains(&i) {
+            *counts.entry(priority).or_default() += 1;
+        }
+    }
+    let expected: Vec<String> =
+        counts.iter().map(|(priority, count)| format!("{priority}|{count}")).collect();
+    assert!(!expected.is_empty());
+    assert_eq!(catalogue.rows(TPCH_Q4), expected);
+    assert_eq!(small.rows(TPCH_Q4), expected);
+}
+
 #[test]
 fn a_node_without_an_operator_gives_its_error() {
     let catalogue = Catalogue::operators();

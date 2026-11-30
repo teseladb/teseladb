@@ -34,11 +34,18 @@ pub enum BuildSide {
     Right,
 }
 
-/// The side that builds, by the rows the statistics of the ranges give (010 FR-029): the smaller, but for a semi or
-/// an anti join, whose right side is the set the left rows are looked up in.
-pub fn choose_build_side(kind: JoinType, left_rows: u64, right_rows: u64) -> BuildSide {
+/// The side that builds, by the rows the statistics of the ranges give (010 FR-029): the smaller, as the original's
+/// join selection swaps the sides of every kind it can swap, semi and anti joins included (a semi or anti join that
+/// builds its left side gives its matched or unmatched build rows at the end). A null-aware anti join (`NOT IN`)
+/// always builds its right side, as the original never swaps it. Equal or unknown statistics keep the right side.
+pub fn choose_build_side(
+    kind: JoinType,
+    left_rows: u64,
+    right_rows: u64,
+    null_aware: bool,
+) -> BuildSide {
     match kind {
-        JoinType::Semi | JoinType::Anti => BuildSide::Right,
+        JoinType::Semi | JoinType::Anti if null_aware => BuildSide::Right,
         _ if left_rows < right_rows => BuildSide::Left,
         _ => BuildSide::Right,
     }

@@ -9,7 +9,7 @@ use crate::aggregate::HashAggregate;
 use crate::driver::{Node, PlanStats};
 use crate::expand::Expand;
 use crate::filter::Filter;
-use crate::join::{HashJoin, NestedLoopJoin, choose_build_side};
+use crate::join::{HashJoin, NestedLoopJoin};
 use crate::limit::Limit;
 use crate::operator::Operator;
 use crate::physical_expr::conjunction;
@@ -168,7 +168,6 @@ impl PhysicalPlan {
             }
             OperatorSpec::HashJoin(spec) => {
                 let (left, right) = (input(0)?, input(1)?);
-                let build = choose_build_side(spec.kind, left.rows, right.rows);
                 Box::new(
                     HashJoin::try_new(
                         spec.kind,
@@ -176,7 +175,7 @@ impl PhysicalPlan {
                         Rc::clone(&right.schema),
                         spec.left_keys.clone(),
                         spec.right_keys.clone(),
-                        build,
+                        spec.build,
                     )?
                     .with_filter(spec.filter.clone())
                     .with_null_equal(spec.null_equal)
