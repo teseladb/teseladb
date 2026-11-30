@@ -126,7 +126,8 @@ impl BatchDecoder {
                 docs.append_value(document);
                 continue;
             }
-            self.mismatches += push(values, field.data_type(), doc.get(field.name())).mismatches;
+            self.mismatches +=
+                push(values, field.data_type(), field_of(&doc, field.name())).mismatches;
         }
         self.rows += 1;
         Ok(())
@@ -249,7 +250,8 @@ fn push(values: &mut Values, data_type: &DataType, value: Option<RawValue<'_>>) 
             let mut pushed =
                 Pushed { mismatches: u64::from(present && doc.is_none()), some: false };
             for (child, field) in children.iter_mut().zip(fields.iter()) {
-                let one = push(child, field.data_type(), doc.and_then(|d| d.get(field.name())));
+                let one =
+                    push(child, field.data_type(), doc.and_then(|d| field_of(&d, field.name())));
                 pushed.mismatches += one.mismatches;
                 pushed.some |= one.some;
             }
@@ -286,6 +288,12 @@ fn push(values: &mut Values, data_type: &DataType, value: Option<RawValue<'_>>) 
             record(v, value.and_then(|x| decimal_of(&x, *scale)), present)
         }
     }
+}
+
+/// The first field of `doc` named `name`. A name with a dot is a name, as the column block keeps it, never a path into
+/// a subdocument: `{"a.b": 1, a: {b: 2}}` gives 1 for the column `a.b` whichever way its rows come.
+fn field_of<'a>(doc: &RawDoc<'a>, name: &str) -> Option<RawValue<'a>> {
+    doc.field_at(name).map(|(_, value)| value)
 }
 
 /// Records a converted value.

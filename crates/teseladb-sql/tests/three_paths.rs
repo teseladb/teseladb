@@ -1,0 +1,121 @@
+//! The three paths the rows of a table take (025 FR-020, FR-021): a document read against the schema, the column
+//! block of a compacted data block and an archived Parquet file. The same documents give the same values on all
+//! three, and a value that does not fit its column is NULL on each, never a failed batch.
+
+mod archive_support;
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use teseladb_bson::{Document, RawDoc};
+use teseladb_columns::array::{Array, Int64Array, RecordBatch, StructArray};
+use teseladb_columns::compute::concat_batches;
+use teseladb_columns::datatypes::{DataType, Field, Fields, SchemaRef};
+use teseladb_keys::columns::{ColumnsBuilder, ColumnsView, Pieces};
+use teseladb_sql::archive::ArchiveScan;
+use teseladb_sql::archive::file::{ArchiveRow, FileLayout, write_file};
+use teseladb_sql::schema::{DOC_COLUMN, Source, SqlSchema};
+use teseladb_sql::source::BatchDecoder;
+
+use archive_support::{header, key, read_of, run};
+
+/// The table of `columns`, `_id` first and `_doc` last.
+fn table(columns: Vec<Field>) -> SchemaRef {
+    Rc::new(SqlSchema::new(columns, Source::Declared).table_schema())
+}
+
+/// The indexes of every column of `table` but `_doc`, which a column block never gives.
+fn without_doc(table: &SchemaRef) -> Vec<usize> {
+    (0..table.fields().len()).filter(|&i| table.field(i).name() != DOC_COLUMN).collect()
+}
+
+/// The documents read one by one against the schema, and the values that did not fit.
+fn from_rows(table: &SchemaRef, docs: &[Vec<u8>]) -> (RecordBatch, u64) {
+    let mut decoder = BatchDecoder::new(Rc::clone(table), None);
+    for doc in docs {
+        decoder.push_row(doc).expect("a document");
+    }
+    let batch = decoder.finish().expect("a batch of documents");
+    (batch, decoder.mismatches())
+}
+
+/// The documents as the column block of one compacted data block, written with every piece of FR-058, without
+/// `_doc`; `None` when the block keeps no column for a field of the table (the scan reads the documents then).
+fn from_columns(table: &SchemaRef, docs: &[Vec<u8>]) -> Option<RecordBatch> {
+    let mut builder = ColumnsBuilder::with_pieces(Pieces::ALL);
+    for doc in docs {
+        builder.add(RawDoc::from_bytes(doc).expect("BSON"));
+    }
+    let payload = builder.finish()?;
+    let view = ColumnsView::parse(&payload).expect("a column block");
+    let mut decoder = BatchDecoder::new(Rc::clone(table), Some(&without_doc(table)));
+    decoder.push_columns(&view).ok()?;
+    Some(decoder.finish().expect("a batch of columns"))
+}
+
+/// The documents written to an archive file and read back by the scan of the cold tier, in the file's order (the
+/// documents have no `createdAt`, so the order of their `_id`).
+fn from_archive(table: &SchemaRef, docs: &[Vec<u8>]) -> RecordBatch {
+    let rows: Vec<ArchiveRow> = docs
+        .iter()
+        .enumerate()
+        .map(|(i, doc)| ArchiveRow { key: key(i as i64), doc: doc.clone() })
+        .collect();
+    let layout = FileLayout { row_group_rows: 64, page_rows: 16 };
+    let file = write_file(table, &header(), rows, layout).expect("an archive file");
+    let store = HashMap::from([("file".to_owned(), file.bytes.clone())]);
+    let read = read_of("file", file.bytes.len(), (b"k", b"l"));
+    let out = run(ArchiveScan::new(vec![read], Rc::clone(table), None, None), &store);
+    assert_eq!(out.error, None, "the archive scan failed");
+    concat_batches(table, &out.batches).expect("the archive's batches")
+}
+
+/// Asserts that the three paths give the same batch: the documents', the column block's (when it serves the table)
+/// and the archive's. Gives the documents' batch.
+fn same_on_every_path(table: &SchemaRef, docs: &[Vec<u8>], columns_serve: bool) -> RecordBatch {
+    let (rows, _) = from_rows(table, docs);
+    let columns = from_columns(table, docs);
+    assert_eq!(columns.is_some(), columns_serve, "whether the column block serves the table");
+    if let Some(columns) = columns {
+        assert_eq!(columns, rows.project(&without_doc(table)).unwrap(), "documents and columns");
+    }
+    assert_eq!(from_archive(table, docs), rows, "documents and archive");
+    rows
+}
+
+fn int64s(batch: &RecordBatch, name: &str) -> Vec<Option<i64>> {
+    let column = batch.column_by_name(name).expect("a column");
+    column.as_any().downcast_ref::<Int64Array>().expect("Int64").iter().collect()
+}
+
+fn id_field() -> Field {
+    Field::new("_id", DataType::Int64, true)
+}
+
+#[test]
+fn a_field_name_with_a_dot_is_a_name_on_every_path_not_a_path_into_a_subdocument() {
+    let schema = table(vec![
+        id_field(),
+        Field::new("a.b", DataType::Int64, true),
+        Field::new(
+            "a",
+            DataType::Struct(Fields::from(vec![Field::new("b", DataType::Int64, true)])),
+            true,
+        ),
+    ]);
+    let docs: Vec<Vec<u8>> = (0..4_i64)
+        .map(|i| {
+            Document::new()
+                .with("_id", i)
+                .with("a.b", i)
+                .with("a", Document::new().with("b", 100 + i))
+                .to_bytes()
+                .unwrap()
+        })
+        .collect();
+    let rows = same_on_every_path(&schema, &docs, true);
+    assert_eq!(int64s(&rows, "a.b"), vec![Some(0), Some(1), Some(2), Some(3)]);
+    let a = rows.column_by_name("a").unwrap().as_any().downcast_ref::<StructArray>().unwrap();
+    let b = a.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+    assert_eq!(b.value(2), 102);
+}
