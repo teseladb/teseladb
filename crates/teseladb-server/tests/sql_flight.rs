@@ -90,6 +90,65 @@ fn fetch(
     batches(&got.messages)
 }
 
+/// 025 T228 (FR-076): the stream of a query carries the types the planner gave its columns, as its batches came, and
+/// the unique names of its columns: integers of each width, decimals, timestamps with their zone, dates, Struct,
+/// List, Map and Interval; nothing goes as text in Extended JSON.
+#[test]
+fn every_type_of_a_statement_goes_as_its_arrow_type() {
+    use teseladb_columns::schema::{IntervalUnit, TimeUnit};
+    let node = node();
+    let mut h2 = H2::connect(node.flight_addrs()[0]);
+    let query = Command::StatementQuery {
+        query: "SELECT CAST(1 AS INT) AS n, 2 AS n, CAST(3 AS SMALLINT) AS small, \
+            CAST(1.5 AS DECIMAL(10, 2)) AS d, DATE '2026-11-30' AS dt, now() AS t, \
+            named_struct('a', 1, 'b', 'x') AS s, make_array(1, 2, 3) AS l, map(['k'], [1]) AS m, \
+            INTERVAL '1 day' AS i"
+            .into(),
+    };
+    let answered = info(&mut h2, &query, SHOP);
+    let (schema, got) = fetch(&mut h2, &answered, SHOP);
+    let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+    assert_eq!(names, ["n", "n_2", "small", "d", "dt", "t", "s", "l", "m", "i"]);
+    let ty = |name: &str| schema.field_with_name(name).expect(name).data_type().clone();
+    assert_eq!(ty("n"), DataType::Int32);
+    assert_eq!(ty("n_2"), DataType::Int64);
+    assert_eq!(ty("small"), DataType::Int16);
+    assert_eq!(ty("d"), DataType::Decimal128(10, 2));
+    assert_eq!(ty("dt"), DataType::Date32);
+    assert!(matches!(ty("t"), DataType::Timestamp(TimeUnit::Nanosecond, Some(_))), "{:?}", ty("t"));
+    assert!(matches!(ty("s"), DataType::Struct(_)), "{:?}", ty("s"));
+    assert!(matches!(ty("l"), DataType::List(_) | DataType::LargeList(_)), "{:?}", ty("l"));
+    assert!(matches!(ty("m"), DataType::Map(..)), "{:?}", ty("m"));
+    assert_eq!(ty("i"), DataType::Interval(IntervalUnit::MonthDayNano));
+    assert_eq!(got.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+    // Each batch has the stream's types.
+    for batch in &got {
+        let types: Vec<&DataType> =
+            batch.schema_ref().fields().iter().map(|f| f.data_type()).collect();
+        let want: Vec<&DataType> = schema.fields().iter().map(|f| f.data_type()).collect();
+        assert_eq!(types, want);
+    }
+    node.stop();
+}
+
+/// 025 T228, T229 (FR-076): the stream of a `DoGet` is made from the statement's batches as they come: a query of
+/// many batches gives them one by one, each with the column's own type.
+#[test]
+fn a_long_query_streams_its_batches_with_their_types() {
+    let node = node();
+    let mut c = Client::new(&node);
+    let r = c.run("admin", Document::new().with("setParameter", 1).with("sqlBatchRows", 2_i64));
+    assert!(ok(&r), "{r:?}");
+    let mut h2 = H2::connect(node.flight_addrs()[0]);
+    let query = Command::StatementQuery { query: "SELECT _id FROM orders ORDER BY _id".into() };
+    let answered = info(&mut h2, &query, SHOP);
+    let (schema, got) = fetch(&mut h2, &answered, SHOP);
+    assert_eq!(schema.field(0).name(), "_id");
+    assert_eq!(schema.field(0).data_type(), &DataType::Int32, "the column's type, not Int64");
+    assert_eq!(got.iter().map(RecordBatch::num_rows).collect::<Vec<_>>(), [2, 2, 1]);
+    node.stop();
+}
+
 #[test]
 fn a_query_gives_its_schema_and_then_its_rows_as_a_stream() {
     let node = node();

@@ -731,7 +731,10 @@ impl Mem {
 /// after the last batch finds the end (025 T229).
 #[derive(Debug)]
 pub struct ScriptedRows {
-    batches: std::sync::Mutex<std::collections::VecDeque<Vec<Document>>>,
+    /// Each batch as rows and as Arrow messages.
+    batches: std::sync::Mutex<std::collections::VecDeque<(Vec<Document>, Vec<Document>)>>,
+    /// The schema's message, until the first ask for Arrow takes it.
+    schema_message: std::sync::Mutex<Option<Document>>,
     asks: std::sync::Arc<std::sync::Mutex<Vec<teseladb_wire::commands::sql::SqlWant>>>,
     ended: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -747,9 +750,18 @@ impl teseladb_wire::commands::sql::SqlStream for ScriptedRows {
         if want.empty {
             return Ok(SqlPart::default());
         }
+        let mut documents = Vec::new();
+        if want.arrow
+            && let Some(schema) = self.schema_message.lock().unwrap().take()
+        {
+            documents.push(schema);
+        }
         Ok(match self.batches.lock().unwrap().pop_front() {
-            Some(documents) => SqlPart { documents, done: false },
-            None => SqlPart { documents: Vec::new(), done: true },
+            Some((rows, arrow)) => {
+                documents.extend(if want.arrow { arrow } else { rows });
+                SqlPart { documents, done: false }
+            }
+            None => SqlPart { documents, done: true },
         })
     }
 }
@@ -1034,19 +1046,42 @@ impl Backend for Mem {
         &mut self,
         job: teseladb_wire::commands::sql::SqlJob,
     ) -> Result<teseladb_wire::commands::sql::SqlOpened, CommandError> {
-        use teseladb_wire::commands::sql::{SqlOpened, SqlRows};
+        use teseladb_wire::commands::sql::{
+            Opened, PlainRunner, SqlOpened, SqlRows, SqlShape, SqlWant, arrow_schema_document,
+            open_job,
+        };
         let Some(rows) = self.sql_stream_rows else {
             return self.sql_run(job).map(SqlOpened::Whole);
         };
-        let answer = self.sql_run(job)?;
-        let batches = answer.rows.chunks(rows.max(1)).map(<[Document]>::to_vec).collect();
+        self.sql_interrupts.push(job.interrupt.clone());
+        let Opened::Batches { schema, batches } = open_job(job, &mut PlainRunner)? else {
+            return Err(CommandError::new(INTERNAL_ERROR, "a statement answered whole"));
+        };
+        // Each batch cut in pieces of `rows` rows, as rows and as Arrow, made here: a batch does not cross threads.
+        let mut shape = SqlShape::of(&schema);
+        let schema_message = arrow_schema_document(&shape.arrow)?;
+        let as_rows = SqlWant { arrow: false, empty: false };
+        let as_arrow = SqlWant { arrow: true, empty: false };
+        let _ = shape.part(as_arrow, None, false)?;
+        let mut pieces = std::collections::VecDeque::new();
+        for batch in &batches {
+            let mut at = 0;
+            while at < batch.num_rows() {
+                let piece = batch.slice(at, rows.max(1).min(batch.num_rows() - at));
+                at += piece.num_rows();
+                let documents = shape.part(as_rows, Some(&piece), false)?.documents;
+                let arrow = shape.part(as_arrow, Some(&piece), false)?.documents;
+                pieces.push_back((documents, arrow));
+            }
+        }
         let stream = ScriptedRows {
-            batches: std::sync::Mutex::new(batches),
+            batches: std::sync::Mutex::new(pieces),
+            schema_message: std::sync::Mutex::new(Some(schema_message)),
             asks: std::sync::Arc::clone(&self.sql_asks),
             ended: std::sync::Arc::clone(&self.sql_streams_ended),
         };
         let rows = SqlRows(std::sync::Arc::new(stream));
-        Ok(SqlOpened::Stream { columns: answer.columns, rows })
+        Ok(SqlOpened::Stream { columns: shape.columns, rows })
     }
 
     fn gate_everywhere(
