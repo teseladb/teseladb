@@ -300,6 +300,18 @@ pub fn reads_range_command(sm: &Group0Sm, cmd: &teseladb_range::command::Command
 /// SC-017): until then the `sql` command answers `CommandNotSupported` and no node is sent a
 /// fragment. A draining node still counts: it may still own ranges a fragment reads.
 pub fn sql_frames(sm: &Group0Sm) -> bool {
+    protocols_at_least(sm, teseladb_io::peer::SQL_FRAMES_VERSION)
+}
+
+/// Whether every node that is not removed reads keyed stages fed by other stages, with chains, or sending to another
+/// stage (025 FR-043, protocol 9): until then a coordinator cuts only stages over leaves that send to it, which a node
+/// of the build before reads.
+pub fn stage_chains(sm: &Group0Sm) -> bool {
+    protocols_at_least(sm, teseladb_io::peer::STAGE_CHAINS_VERSION)
+}
+
+/// Whether every node that is not removed recorded a protocol of at least `least`.
+fn protocols_at_least(sm: &Group0Sm, least: u16) -> bool {
     sm.nodes
         .values()
         .filter(|n| n.state != NodeState::Removed)
@@ -310,7 +322,7 @@ pub fn sql_frames(sm: &Group0Sm) -> bool {
                 Some(teseladb_bson::RawValue::Int32(p)) => u16::try_from(p).unwrap_or(0),
                 _ => 0,
             };
-            version >= teseladb_io::peer::SQL_FRAMES_VERSION
+            version >= least
         })
 }
 
@@ -366,6 +378,26 @@ mod tests {
         assert_eq!(fcv_limit(&sm), Some("8.0".to_owned()));
         let sm = with_nodes(&[(1, Active, Some("9.0")), (2, Removed, Some("8.0"))]);
         assert_eq!(fcv_limit(&sm), None, "a removed node does not count");
+    }
+
+    /// 025 FR-043: a coordinator chains keyed stages only once every node that is not removed
+    /// speaks the protocol whose nodes read them.
+    #[test]
+    fn keyed_stages_chain_only_once_every_node_speaks_the_protocol_that_reads_them() {
+        use NodeState::{Active, Removed};
+        let protocol =
+            |p: u16| Document::new().with(PROTOCOL, Value::Int64(i64::from(p))).to_bytes().unwrap();
+        let chains = teseladb_io::peer::STAGE_CHAINS_VERSION;
+        let before = teseladb_io::peer::SQL_FRAMES_VERSION;
+        assert!(chains > before);
+        let mut sm = with_nodes(&[(1, Active, None), (2, Active, None), (3, Removed, None)]);
+        sm.settings.insert(key(NodeId(1)), protocol(chains));
+        sm.settings.insert(key(NodeId(2)), protocol(before));
+        sm.settings.insert(key(NodeId(3)), protocol(before));
+        assert!(sql_frames(&sm));
+        assert!(!stage_chains(&sm), "node 2 runs the build before");
+        sm.settings.insert(key(NodeId(2)), ours());
+        assert!(stage_chains(&sm), "a removed node does not count");
     }
 
     #[test]

@@ -4,9 +4,12 @@
 //! with an `SqlFragment` frame whose spec is a [`StageSpec`]; the node runs it on the core the spec names, in an
 //! engine thread of the SQL's scheduling group, without a place in the node's queue (FR-038, as a leaf fragment).
 //! Its inbox listens to its partition of each input exchange (the rows the leaf fragments send it by the hash of
-//! their key), to the credits of its output and to its end. It gives back the credit of every batch it takes to the
-//! node that sent it, runs its operator over what it received ([`stage_operators`]) and sends what that gives to the
-//! coordinator, one chunk per batch, as credit allows; at the end it tells the coordinator it is done.
+//! their key, or the partitions of the stage below it), to the credits of its output and to its end. It gives back the
+//! credit of every batch it takes to the node that sent it, runs its operator and its chain over what it received
+//! ([`stage_operators`]) and sends what that gives, one chunk per batch, as credit allows: to the coordinator, or to
+//! the partitions of the next stage as its spec's `out` says (by the hash of their keys, to the partition of its own
+//! place, which runs on its core, or to every partition), whose first credit the coordinator grants it; at the end it
+//! tells the coordinator it is done.
 //!
 //! A leaf fragment that runs again (another attempt) sends its rows again: when the first frame of a newer attempt of
 //! a sender comes, the partition ends that sender's older attempts in its receiver, which drops their chunks not yet
@@ -28,6 +31,7 @@ use teseladb_sqlexec::counters::RemoteCounters;
 use teseladb_sqlexec::driver::{Advance, Node, PlanStats, Stepper};
 use teseladb_sqlexec::error::max_time_expired;
 use teseladb_sqlexec::exchange::{ExchangeReceiver, ExchangeSender, Partitioning};
+use teseladb_sqlexec::fragment::OutKind;
 use teseladb_sqlexec::fragment_expr::node_functions;
 use teseladb_sqlexec::keyed::{StageSpec, input_schema, stage_operators};
 use teseladb_sqlexec::operator::{FunctionEnv, Inputs, IoRequest, Operator, StatementEnv, Step};
@@ -40,7 +44,9 @@ use crate::sql_exchange::{
     self, Endpoint, Inbox, MAX_FRAME_ROWS_BYTES, batch_from_wire, batch_to_wire, credit_to_wire,
 };
 use crate::sql_fragments::FragmentSpill;
-use crate::sql_fragments::{counters_bytes, end_frame, micros_since, statement_seed};
+use crate::sql_fragments::{
+    counters_bytes, end_frame, micros_since, partitioning_of, statement_seed,
+};
 use crate::sql_host::FragmentNode;
 
 /// How long the loop of a partition parks at most while it waits for a frame.
@@ -152,8 +158,8 @@ struct Partition<'a> {
     frame: &'a SqlFragment,
     arrivals: Rc<RefCell<Arrivals>>,
     sender: ExchangeSender,
-    /// Where its output goes: the coordinator's node.
-    to: NodeId,
+    /// Where its output goes, by partition: the coordinator's node, or the node of each partition of the next stage.
+    to: Vec<NodeId>,
 }
 
 impl Partition<'_> {
@@ -184,8 +190,9 @@ impl Partition<'_> {
     /// Sends every frame its credit allows.
     fn flush(&mut self) {
         while let Some((partition, out)) = self.sender.next_frame() {
+            let Some(&to) = self.to.get(partition) else { continue };
             let wire = batch_to_wire(self.frame.statement, partition as u32, &out);
-            sql_exchange::send(self.me, self.to, wire);
+            sql_exchange::send(self.me, to, wire);
         }
     }
 }
@@ -338,17 +345,27 @@ fn drive(
         Some(stats) => root.counted(stats, 0),
         None => root,
     };
+    // To the coordinator (one output), or to the partitions of the next stage as its spec says: by the hash of the keys
+    // that stage needs, to the partition of its own place, or to every partition (FR-043, FR-046).
+    let to: Vec<NodeId> = if frame.outputs.is_empty() {
+        vec![coordinator]
+    } else {
+        frame.outputs.iter().map(|destination| destination.node).collect()
+    };
+    let partitioning = match spec.out.kind {
+        OutKind::Gather => Partitioning::Gather,
+        _ => partitioning_of(&spec.out, &schema)?,
+    };
     let mut sender = ExchangeSender::try_new(
         frame.exchange,
         frame.fragment,
         frame.attempt,
-        Partitioning::Gather,
-        1,
+        partitioning,
+        to.len(),
         schema,
         statement_seed(frame.statement),
     )?;
     sender.set_max_frame_bytes(MAX_FRAME_ROWS_BYTES);
-    let to = frame.outputs.first().map_or(coordinator, |destination| destination.node);
     let mut partition = Partition { me, frame, arrivals: Rc::clone(&arrivals), sender, to };
     // The budget of the steps as `setParameter` left it on this node (FR-028, FR-084).
     let units = node.units();

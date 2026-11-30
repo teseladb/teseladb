@@ -56,6 +56,10 @@ fn main() {
                 keyed_stages_hold_their_memory_within_the_limits_of_their_node,
             ),
             (
+                "keyed_stages_fed_by_keyed_stages_run_on_the_cores_and_only_the_top_rows_reach_the_coordinator",
+                keyed_stages_fed_by_keyed_stages_run_on_the_cores_and_only_the_top_rows_reach_the_coordinator,
+            ),
+            (
                 "a_read_at_a_mark_the_views_applied_is_served_by_them_with_the_rows_of_that_mark",
                 a_read_at_a_mark_the_views_applied_is_served_by_them_with_the_rows_of_that_mark,
             ),
@@ -189,6 +193,95 @@ fn keyed_stages_run_on_the_cores_of_the_ranges_and_give_the_rows_of_one_core() {
     let (after, cores) = teseladb_server::sql_stage::stages_run();
     assert!(after >= stages + 4, "{} partitions ran", after - stages);
     assert!(cores.count_ones() >= 2, "the partitions ran on the cores {cores:#b} only");
+    assert_eq!(teseladb_server::sql::metrics::running(), 0);
+    node.stop();
+}
+
+/// The shape of TPC-H Q3 over `events` (line items: `_id % 600` names its order), `orders` (600, `c = _id % 50` its
+/// customer) and `customers` (50, `k = _id`): the five customers with `k < 25` of most revenue.
+#[cfg(target_os = "linux")]
+const TOP_CUSTOMERS: &str = "SELECT o.c AS cust, sum(e.v) AS revenue FROM customers AS u \
+     JOIN orders AS o ON o.c = u._id JOIN events AS e ON e._id % 600 = o._id \
+     WHERE u.k < 25 GROUP BY o.c ORDER BY revenue DESC, cust LIMIT 5";
+
+/// Loads `orders` and `customers` for [`TOP_CUSTOMERS`].
+#[cfg(target_os = "linux")]
+fn load_orders(node: &impl ClientPort) {
+    let mut c = Client::new(node);
+    let tables: [(&str, i32, fn(i32) -> Document); 2] = [
+        ("orders", 600, |o| Document::new().with("_id", o).with("c", o % 50)),
+        ("customers", 50, |u| Document::new().with("_id", u).with("k", u)),
+    ];
+    for (name, count, row) in tables {
+        let r = c.run(DB, Document::new().with("create", name));
+        assert!(ok(&r), "{r:?}");
+        let documents = Value::Array((0..count).map(|i| Value::Document(row(i))).collect());
+        let r = c.run(DB, Document::new().with("insert", name).with("documents", documents));
+        assert!(ok(&r), "{r:?}");
+    }
+}
+
+/// The rows of [`TOP_CUSTOMERS`]: customer c (< 25) has the orders o with o % 50 = c, each the line items e with
+/// e % 600 = o, worth 10 e.
+#[cfg(target_os = "linux")]
+fn top_customers() -> Vec<Document> {
+    let mut revenue: Vec<(i64, i64)> = (0..25_i64)
+        .map(|c| {
+            let sum = (0..i64::from(ROWS)).filter(|e| (e % 600) % 50 == c).map(|e| e * 10).sum();
+            (c, sum)
+        })
+        .collect();
+    revenue.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    revenue
+        .into_iter()
+        .take(5)
+        .map(|(c, sum)| {
+            Document::new().with("cust", Value::Int64(c)).with("revenue", Value::Int64(sum))
+        })
+        .collect()
+}
+
+/// 025 FR-043, FR-048, FR-049, SC-007: a join over a join and the aggregation over it run as keyed stages fed by
+/// keyed stages on the cores of the ranges, with the rows of one core, and only each partition's top rows reach the
+/// coordinator. Before, only the first join ran on the cores and the coordinator joined, aggregated and sorted every
+/// row of the line items on its one core.
+#[cfg(target_os = "linux")]
+fn keyed_stages_fed_by_keyed_stages_run_on_the_cores_and_only_the_top_rows_reach_the_coordinator() {
+    let node =
+        Node::start(NodeConfig { cores: Some(4), ..config(Vec::new()) }, DiskPlace::Memory, None)
+            .expect("a node");
+    assert!(node.wait_ready(READY));
+    load(&node);
+    load_orders(&node);
+    let mut c = Client::new(&node);
+    // The node publishes that every node reads chained stages once it applied its own versions.
+    let (keyed, crossed) = common::until("stages fed by stages", || {
+        let keyed = teseladb_server::sql_dist::keyed_stages();
+        let gathered = teseladb_server::sql_dist::rows_gathered();
+        assert_eq!(rows(&mut c, TOP_CUSTOMERS), Ok(top_customers()));
+        let opened = teseladb_server::sql_dist::keyed_stages() - keyed;
+        let crossed = teseladb_server::sql_dist::rows_gathered() - gathered;
+        (opened >= 3).then_some((opened, crossed))
+    });
+    assert!(keyed >= 3, "two joins and the aggregation by customer: {keyed} keyed stages");
+    // At most five rows of each of at most four partitions: their top-k.
+    assert!(crossed <= 5 * 4, "{crossed} rows reached the coordinator");
+    // `EXPLAIN` shows the same cut: partitioned stages fed by partitioned stages, the coordinator gathering one.
+    let r = explain(&mut c, TOP_CUSTOMERS, "queryPlanner");
+    let partitioned = stages_running(&r, "partitioned");
+    assert!(partitioned.len() >= 3, "{r:?}");
+    let last = as_doc(values(&r, "stages").last().expect("a stage"));
+    assert_eq!(last.get("runs"), Some(&Value::from("coordinator")), "{r:?}");
+    let explained = rows(&mut c, &format!("EXPLAIN {TOP_CUSTOMERS}")).expect("explained");
+    let physical = explained
+        .iter()
+        .find(|row| row.get("plan_type") == Some(&Value::from("physical_plan")))
+        .and_then(|row| match row.get("plan") {
+            Some(Value::String(text)) => Some(text.clone()),
+            _ => None,
+        })
+        .expect("the physical plan");
+    assert!(physical.contains("partition: node"), "{physical}");
     assert_eq!(teseladb_server::sql::metrics::running(), 0);
     node.stop();
 }

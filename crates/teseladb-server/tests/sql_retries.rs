@@ -220,6 +220,36 @@ fn three_attempts_end_the_statement_with_a_retryable_error() {
 }
 
 #[test]
+fn a_keyed_cut_opened_again_elsewhere_is_followed_no_more_and_the_fall_of_its_old_node_ends_nothing()
+ {
+    // The coordinator opens a keyed cut again on the partitions left (FR-055): the old partition and its leaf are
+    // abandoned; the fall of their node then retries nothing and fails nothing, and the statement waits only for the
+    // new opening.
+    let mut coordination = Coordination::new(STATEMENT);
+    coordination.open(NodeId(2), frame(&spec(OutKind::Hash, 2), 0));
+    let mut partition = frame(&spec(OutKind::Gather, 1), 0);
+    partition.fragment = 1;
+    coordination.open_stage(NodeId(5), partition);
+    assert_eq!(coordination.stages_on(NodeId(5)), std::collections::BTreeSet::from([1]));
+    coordination.abandon(&std::collections::BTreeSet::from([0, 1]));
+    assert!(coordination.stages_on(NodeId(5)).is_empty());
+    assert!(coordination.node_down(NodeId(5), &|_| Some(NodeId(2))).is_empty());
+    assert!(coordination.node_down(NodeId(2), &|_| Some(NodeId(3))).is_empty());
+    assert_eq!(coordination.verdict(), Verdict::Done, "nothing left to wait for");
+    // The new opening on node 6.
+    let mut moved = frame(&spec(OutKind::Gather, 1), 0);
+    moved.fragment = 7;
+    coordination.open_stage(NodeId(6), moved);
+    assert_eq!(coordination.verdict(), Verdict::Running);
+    // A node named as running a stage other than a leaf stays so.
+    coordination.inner_stage_on(NodeId(8));
+    coordination.abandon(&std::collections::BTreeSet::from([7]));
+    coordination.node_down(NodeId(8), &|_| None);
+    let Verdict::Failed(error) = coordination.verdict() else { panic!("failed") };
+    assert!(error.retryable);
+}
+
+#[test]
 fn the_fall_of_a_node_that_runs_a_stage_other_than_a_leaf_ends_the_statement() {
     let mut coordination = Coordination::new(STATEMENT);
     coordination.open(NodeId(2), frame(&spec(OutKind::Gather, 1), 0));

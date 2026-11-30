@@ -10,6 +10,11 @@ use teseladb_types::{Bytes, DecodeError, Decoder, Encoder, NodeId};
 
 /// The first protocol version whose nodes read the SQL frames.
 pub const SQL_FRAMES_VERSION: u16 = 8;
+/// The first protocol version whose nodes read keyed stages fed by other stages, with a chain, or
+/// sending to another stage (025 FR-043): the frames are the same, the specification in an
+/// `SqlFragment` is of its second version, which a node of 8 refuses. A coordinator opens such
+/// stages only once every node of the cluster recorded this protocol.
+pub const STAGE_CHAINS_VERSION: u16 = 9;
 /// Largest SQL frame, header included.
 pub const MAX_SQL_FRAME_LEN: usize = 1 << 20;
 /// `kind` of [`SqlFrame::Fragment`].
