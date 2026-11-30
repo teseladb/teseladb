@@ -378,12 +378,10 @@ pub fn read_float<T: Float>(text: &[u8]) -> Option<T> {
     if let Some(value) = read::scan(text).and_then(read::float) {
         return Some(value);
     }
-    // What is left is a name, a text that is no number, or one of the few numbers the method above leaves.
-    if !text.is_ascii() {
-        return None;
-    }
-    // SAFETY: the check above found every byte to be ASCII, which is UTF-8.
-    unsafe { std::str::from_utf8_unchecked(text) }.parse().ok()
+    // What is left is a name, a text that is no number, or one of the few numbers the method above leaves. The
+    // check of UTF-8 is one pass over the text, as the check of ASCII it replaces was; the standard reader refuses
+    // any byte past ASCII by itself.
+    std::str::from_utf8(text).ok()?.parse().ok()
 }
 
 #[cfg(test)]
@@ -587,6 +585,15 @@ mod tests {
             let back: f32 = read_float(text.as_bytes()).expect("a float");
             assert!(back.to_bits() == single.to_bits() || single.is_nan(), "{text}");
         }
+    }
+
+    #[test]
+    fn a_text_with_bytes_past_ascii_is_no_float() {
+        assert_eq!(read_float::<f64>("１".as_bytes()), None);
+        assert_eq!(read_float::<f64>("inf\u{e9}".as_bytes()), None);
+        assert_eq!(read_float::<f64>(b"in\xfff"), None);
+        assert_eq!(read_float::<f32>(b"\xc3"), None);
+        assert_eq!(read_float::<f64>(b"INFINITY"), Some(f64::INFINITY));
     }
 
     #[test]
