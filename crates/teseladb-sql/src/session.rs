@@ -301,7 +301,9 @@ fn is_set_transaction(statement: &Statement) -> bool {
 
 /// The plan of a statement over the tables of `catalog`.
 fn plan_of(statement: &Analysed, catalog: &StatementCatalog) -> PlanResult<LogicalPlan> {
-    SqlToRel::new(catalog).sql_statement_to_plan(statement.statement().clone())
+    let plan = SqlToRel::new(catalog).sql_statement_to_plan(statement.statement().clone())?;
+    // A cast to text of a document or a list, which the cast kernel cannot do, is written as JSON text.
+    crate::introspection::values::documents_as_text(plan)
 }
 
 /// What a session hangs from.

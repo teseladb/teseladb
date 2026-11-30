@@ -1593,7 +1593,8 @@ fn compacted(batch: &RecordBatch, offset: usize, len: usize) -> Result<RecordBat
 
 /// The BSON value of row `row` of `array` (`contracts/sql-command.md`, types of the result).
 fn value_at(array: &dyn Array, row: usize) -> Result<Value, CommandError> {
-    if array.is_null(row) {
+    // A column of type Null (`SELECT NULL AS role`, as Metabase writes) has no null buffer, so `is_null` is false.
+    if array.is_null(row) || *array.data_type() == DataType::Null {
         return Ok(Value::Null);
     }
     match array.data_type() {

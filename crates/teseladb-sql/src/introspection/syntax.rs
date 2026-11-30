@@ -6,8 +6,8 @@
 //! - casts to the catalogue's types: `x::regclass` is the relation's name when `x` is a column or a number, and its
 //!   identifier when `x` is a text (`to_regclass`); `x::regtype` is `format_type(x, -1)`; `x::regnamespace` is the
 //!   schema's name; `oid` is `BIGINT`; `name`, `char` and the qualified scalar types are the planner's; a cast to an
-//!   array type is dropped, as its value already is a list; `column::text` is `pg_text(column)`, which also writes
-//!   a document as JSON text ([`super::values`]);
+//!   array type is dropped, as its value already is a list; a cast to text stays a cast (one of a document becomes
+//!   `pg_text` on the plan, [`super::values::documents_as_text`]);
 //! - `user` is `current_user` and `current_catalog` is `current_database()`;
 //! - the privilege functions with the user as their first argument (`has_table_privilege(current_user, t, p)`) ask
 //!   for the session's user: the argument is dropped; the pretty-print flag of `pg_get_expr`, `pg_get_indexdef` and
@@ -445,16 +445,11 @@ fn by_number(inner: &Expr) -> bool {
     }
 }
 
-/// Whether `inner` is a column.
-fn is_column(inner: &Expr) -> bool {
-    matches!(inner, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
-}
-
-/// The cast of `inner` to `data_type`, when the type is one of the catalogue's or the cast is a column's to text.
+/// The cast of `inner` to `data_type`, when the type is one of the catalogue's. A cast to text stays a cast here:
+/// one of a document is decided on the plan, where its type is known ([`super::values::documents_as_text`]).
 fn cast(inner: &Expr, data_type: &SqlType) -> Option<Expr> {
     let (name, qualified) = match data_type {
         SqlType::Array(_) => return Some(inner.clone()),
-        SqlType::Text if is_column(inner) => return parsed(&format!("pg_text({inner})")),
         SqlType::Regclass => ("regclass".to_owned(), false),
         SqlType::Char(_) => ("char".to_owned(), false),
         SqlType::Custom(name, _) => (last_part(name)?, name.0.len() > 1),
@@ -467,7 +462,6 @@ fn cast(inner: &Expr, data_type: &SqlType) -> Option<Expr> {
         "regnamespace" => parsed(&format!("regnamespace_name({inner})")),
         "oid" | "regproc" | "xid" => parsed(&format!("CAST({inner} AS BIGINT)")),
         "name" | "char" | "bpchar" => parsed(&format!("CAST({inner} AS TEXT)")),
-        "text" if qualified && is_column(inner) => parsed(&format!("pg_text({inner})")),
         "text" | "int2" | "int4" | "int8" | "bool" | "float8" | "numeric" if qualified => {
             let unqualified = match name.as_str() {
                 "text" => "TEXT",
@@ -685,7 +679,9 @@ mod tests {
     fn the_other_forms_become_the_nodes_functions() {
         assert_eq!(
             normalized("SELECT address #>> ARRAY['city'], CAST(address AS TEXT) FROM orders"),
-            written("SELECT json_path_text(address, ARRAY['city']), pg_text(address) FROM orders")
+            written(
+                "SELECT json_path_text(address, ARRAY['city']), CAST(address AS TEXT) FROM orders"
+            )
         );
         assert_eq!(
             normalized("SELECT 1 FROM pg_policy p WHERE p.polroles = '{0}'"),

@@ -1,7 +1,8 @@
 //! The functions the BI protocol's own syntax becomes ([`super::syntax`]), for any statement:
 //!
-//! - `pg_text(x)`: `x::text` of a column. A document (Struct) or a list is written as JSON text, as the protocol
-//!   writes a `jsonb` value; any other value is cast to text as `CAST` does, which cannot cast a Struct;
+//! - `pg_text(x)`: `x::text` of a document (Struct), a map or a list, written as JSON text as the protocol writes a
+//!   `jsonb` value, since the cast kernel cannot cast them to text. [`documents_as_text`] puts it in a planned
+//!   statement where a cast to text meets such a type; every other cast to text stays a cast;
 //! - `json_path_text(document, path)`: `document #>> path`, the field at `path` (a list of names) as text, NULL when
 //!   a name is missing;
 //! - `pg_expandarray(list)`: the list of `{x, n}` (each element and its place from 1) that `_pg_expandarray` sets out
@@ -17,10 +18,88 @@ use teseladb_columns::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use teseladb_columns::compute::cast::cast;
 use teseladb_columns::datatypes::{DataType, Field, Fields};
 use teseladb_columns::util::display::{ArrayFormatter, FormatOptions};
-use teseladb_sqlplan::common::{Result as PlanResult, ScalarValue, SqlError};
+use teseladb_sqlplan::common::tree_node::{Transformed, TreeNode};
+use teseladb_sqlplan::common::{DFSchema, Result as PlanResult, ScalarValue, SqlError};
+use teseladb_sqlplan::expr::expr::{Cast, ScalarFunction};
+use teseladb_sqlplan::expr::expr_rewriter::NamePreserver;
+use teseladb_sqlplan::expr::utils::merge_schema;
 use teseladb_sqlplan::expr::{
-    ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+    ColumnarValue, Expr, ExprSchemable, LogicalPlan, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
+    Signature, Volatility,
 };
+
+/// Whether a value of `data_type` is written as JSON text: a document, a map or a list.
+fn is_nested(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Struct(_)
+            | DataType::Map(_, _)
+            | DataType::List(_)
+            | DataType::LargeList(_)
+            | DataType::FixedSizeList(_, _)
+            | DataType::ListView(_)
+            | DataType::LargeListView(_)
+    )
+}
+
+/// Whether `data_type` is text.
+fn is_text(data_type: &DataType) -> bool {
+    matches!(data_type, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)
+}
+
+/// `expr` with a cast to text of a nested value (by `schema`) as `pg_text`, cast again when the text type is not
+/// `Utf8`.
+fn document_cast(
+    expr: Expr,
+    schema: &DFSchema,
+    pg_text: &Rc<ScalarUDF>,
+) -> PlanResult<Transformed<Expr>> {
+    match expr {
+        Expr::Cast(Cast { expr: inner, field })
+            if is_text(field.data_type())
+                && inner.get_type(schema).is_ok_and(|t| is_nested(&t)) =>
+        {
+            let call =
+                Expr::ScalarFunction(ScalarFunction::new_udf(Rc::clone(pg_text), vec![*inner]));
+            let out = if *field.data_type() == DataType::Utf8 {
+                call
+            } else {
+                Expr::Cast(Cast { expr: Box::new(call), field })
+            };
+            Ok(Transformed::yes(out))
+        }
+        other => Ok(Transformed::no(other)),
+    }
+}
+
+/// `plan` with each cast to text of a document, a map or a list as `pg_text`, decided by the type of what is cast
+/// as the plan gives it; every other cast stays a cast, so the optimizer folds and pushes it as before. The names of
+/// the expressions are kept, so the plan's columns do not change.
+pub fn documents_as_text(plan: LogicalPlan) -> PlanResult<LogicalPlan> {
+    let pg_text = Rc::new(ScalarUDF::new_from_impl(PgText::new()));
+    plan.transform_up_with_subqueries(|node| {
+        let mut schema = merge_schema(&node.inputs());
+        if let LogicalPlan::TableScan(scan) = &node {
+            let source = DFSchema::try_from_qualified_schema(
+                scan.table_name.clone(),
+                &scan.source.schema(),
+            )?;
+            schema.merge(&source);
+        }
+        let names = NamePreserver::new(&node);
+        let rewritten = node.map_expressions(|expr| {
+            let name = names.save(&expr);
+            expr.transform_up(|e| document_cast(e, &schema, &pg_text))
+                .map(|t| t.update_data(|e| name.restore(e)))
+        })?;
+        if rewritten.transformed {
+            rewritten.map_data(LogicalPlan::recompute_schema)
+        } else {
+            Ok(rewritten)
+        }
+    })
+    .map(|t| t.data)
+}
 
 /// The functions of this module.
 pub fn functions() -> Vec<Rc<ScalarUDF>> {

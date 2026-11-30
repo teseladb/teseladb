@@ -520,7 +520,8 @@ enum Outcome {
 }
 
 fn text_of(array: &ArrayRef, row: usize) -> Option<String> {
-    if array.is_null(row) {
+    // A column of type Null (`NULL AS role`) has no null buffer: every value is NULL all the same.
+    if array.is_null(row) || *array.data_type() == DataType::Null {
         return None;
     }
     if let Some(booleans) = array.as_any().downcast_ref::<BooleanArray>() {
@@ -1640,4 +1641,48 @@ fn the_catalogue_of_the_traces_hides_the_other_tenants_database() {
         "SELECT datname FROM pg_catalog.pg_database UNION ALL SELECT nspname FROM pg_namespace";
     let Ok(Outcome::Rows(_, rows)) = run_traced(&mut session, sql, &[]) else { panic!("rows") };
     assert!(!rows.iter().flatten().any(|v| v.as_deref() == Some("rivals")), "{rows:?}");
+}
+
+/// The plan of `sql` over the traced cluster, as the session gives it to the node.
+fn traced_plan(sql: &str) -> LogicalPlan {
+    let mut session = Session::new(Vars::default());
+    let statement = session.analyse(sql).unwrap().remove(0);
+    let cluster = traced_cluster();
+    let listed = visible(&cluster, "tdb", "shop", |db, _| db == "shop").unwrap();
+    let rows = traced_rows(&catalog_tables(&listed, &Vars::default()));
+    let mut catalog = StatementCatalog::new("shop");
+    for collection in ["orders", "big_orders", "customers"] {
+        let name = TableName::new("shop", collection);
+        catalog = catalog.with_table(name.clone(), &rows[&name].schema());
+    }
+    match session.run(&statement, &catalog, &[]).unwrap() {
+        Answer::Plan(plan) => plan,
+        other => panic!("a plan expected, got {other:?}"),
+    }
+}
+
+fn rows_of_statement(sql: &str) -> Vec<Vec<Option<String>>> {
+    let mut session = Session::new(Vars::default());
+    match run_traced(&mut session, sql, &[]) {
+        Ok(Outcome::Rows(_, rows)) => rows,
+        other => panic!("{sql}: rows expected, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_cast_to_text_of_a_number_or_a_date_stays_a_cast() {
+    let plan = traced_plan("SELECT CAST(items AS TEXT), created::text FROM orders");
+    let shown = plan.display_indent().to_string();
+    assert!(shown.contains("CAST(") && !shown.contains("pg_text"), "{shown}");
+    let rows = rows_of_statement("SELECT CAST(items AS TEXT) FROM orders WHERE _id = 'o1'");
+    assert_eq!(rows, owned(&[&[Some("2")]]));
+}
+
+#[test]
+fn a_cast_to_text_of_a_document_gives_its_json_text() {
+    let plan = traced_plan("SELECT CAST(address AS TEXT) FROM orders");
+    let shown = plan.display_indent().to_string();
+    assert!(shown.contains("pg_text("), "{shown}");
+    let rows = rows_of_statement("SELECT address::text FROM orders WHERE _id = 'o1'");
+    assert_eq!(rows, owned(&[&[Some(r#"{"city": "city 1", "zip": "00013"}"#)]]));
 }
