@@ -1157,6 +1157,28 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         self.inner.sql_schema(collection)
     }
 
+    fn sql_run(
+        &mut self,
+        job: crate::commands::sql::SqlJob,
+    ) -> Result<crate::commands::sql::SqlAnswer, CommandError> {
+        self.inner.sql_run(job)
+    }
+
+    fn sql_reader(&mut self) -> Option<Box<dyn crate::commands::sql::scan::TableRead>> {
+        self.inner.sql_reader()
+    }
+
+    fn scan_columns(
+        &mut self,
+        span: (&[u8], &[u8]),
+        examine: usize,
+        concern: ReadConcern,
+        filter: (&mut crate::commands::Keep<'_>, &dyn Fn(&dyn teseladb_keys::zone::Zones) -> bool),
+        want: &std::sync::Arc<[String]>,
+    ) -> Result<Option<crate::commands::sql::scan::Part>, CommandError> {
+        self.call(|b| b.scan_columns(span, examine, concern, filter, want))
+    }
+
     fn archive_bytes(&mut self, tenant: u32) -> u64 {
         self.inner.archive_bytes(tenant)
     }

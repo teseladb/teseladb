@@ -8,9 +8,18 @@
 //! its SQL scheduling group (`teseladb-server`'s `sql` module) while the command's thread waits. [`run_job`] analyses,
 //! plans, optimizes and drives the statement with what a [`Runner`] gives it; [`PlainRunner`] drives it in a loop.
 
+pub mod scan;
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
+use std::sync::Arc;
+
+use teseladb_keys::fields::FieldNumbers;
+use teseladb_range::read::ReadConcern;
+use teseladb_sql::source::scan_request;
+use teseladb_sqlplan::common::tree_node::TreeNodeRecursion;
+use teseladb_sqlplan::expr::{Expr, TableSource};
 
 use teseladb_auth::actions::ActionType;
 use teseladb_auth::authz::{self, Target};
@@ -63,14 +72,29 @@ pub struct SqlTable {
     pub name: TableName,
     /// The schema the catalog keeps for it, if any.
     pub schema: Option<SqlSchemaEntry>,
-    /// The documents the schema is sampled from when the catalog keeps none: the first `sqlSchemaSampleSize`.
-    pub sample: usize,
-    /// Its documents at the statement's read concern, as BSON.
-    pub documents: Vec<Vec<u8>>,
+    /// The documents the schema is sampled from when the catalog keeps none, as BSON: the first
+    /// `sqlSchemaSampleSize`.
+    pub sample: Vec<Vec<u8>>,
+    /// Where its rows come from.
+    pub data: TableData,
+}
+
+/// Where the rows of a table of a statement come from.
+#[derive(Debug, Clone)]
+pub enum TableData {
+    /// The stored documents of these spans of keys, read by the statement's [`scan::TableRead`] as it runs: column
+    /// blocks whole, the filter's common part where they are read (FR-030).
+    Spans {
+        /// `[start, end)` of each partition of the collection's documents.
+        spans: Vec<(Vec<u8>, Vec<u8>)>,
+        /// The dictionary of the collection's field names, which the filter compares by number.
+        fields: Option<Arc<FieldNumbers>>,
+    },
+    /// Documents the command read before, as BSON: the measurements of a time series.
+    Documents(Vec<Vec<u8>>),
 }
 
 /// A statement and everything it reads, owned, so that the node may run it in another thread of its shard.
-#[derive(Debug, Clone)]
 pub struct SqlJob {
     /// The text.
     pub text: String,
@@ -88,6 +112,22 @@ pub struct SqlJob {
     pub seed: u64,
     /// The node's SQL parameters when the statement came.
     pub params: SqlParams,
+    /// The statement's read concern.
+    pub concern: ReadConcern,
+    /// What reads its tables.
+    pub reader: Box<dyn scan::TableRead>,
+}
+
+impl std::fmt::Debug for SqlJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SqlJob")
+            .field("text", &self.text)
+            .field("database", &self.database)
+            .field("tables", &self.tables)
+            .field("params", &self.params)
+            .field("concern", &self.concern)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What a statement answers: its columns (name and type) and its rows as documents.
@@ -229,31 +269,16 @@ pub fn sql<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Comman
         }
     }
     let sample = usize::try_from(params.schema_sample_size).unwrap_or(usize::MAX);
+    let reader = ctx.backend.sql_reader();
+    let mut snapshot = reader.is_none().then(scan::Snapshot::default);
     let mut tables = Vec::with_capacity(names.len());
     for name in names {
-        let ns = Namespace { db: name.database.clone(), coll: name.collection.clone() };
-        let Some(entry) = ctx.backend.collection(&ns)? else {
-            return Err(CommandError::new(
-                NAMESPACE_NOT_FOUND,
-                format!("table '{}' not found", name.namespace()),
-            ));
-        };
-        let schema = ctx.backend.sql_schema(entry.id);
-        let mut documents = Vec::new();
-        super::query::for_each_doc(
-            ctx.backend,
-            (&entry, ctx.cmd),
-            &Document::new(),
-            None,
-            None,
-            concern,
-            |_, bytes| {
-                documents.push(bytes.to_vec());
-                Ok(true)
-            },
-        )?;
-        tables.push(SqlTable { name, schema, sample, documents });
+        tables.push(table_of_statement(ctx, name, sample, concern, snapshot.as_mut())?);
     }
+    let reader: Box<dyn scan::TableRead> = match (reader, snapshot) {
+        (Some(reader), _) => reader,
+        (None, snapshot) => Box::new(snapshot.unwrap_or_default()),
+    };
     let session = args::lsid(ctx.cmd)?.map(|l| l.to_be_bytes().to_vec());
     let parameters = match ctx.cmd.get("parameters") {
         None => Vec::new(),
@@ -269,9 +294,77 @@ pub fn sql<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Comman
         now_micros: i64::try_from(ctx.backend.wall_ms()).unwrap_or(i64::MAX).saturating_mul(1_000),
         seed: ctx.backend.random(),
         params,
+        concern,
+        reader,
     };
     let answer = ctx.backend.sql_run(job)?;
     reply(ctx, answer)
+}
+
+/// The table `name` of a statement: its catalogue entry, its kept schema or a sample of its documents, and where its
+/// rows come from. With `snapshot`, the backend gives no reader of its own and the documents are read now.
+fn table_of_statement<B: Backend + ?Sized>(
+    ctx: &mut Ctx<'_, B>,
+    name: TableName,
+    sample: usize,
+    concern: ReadConcern,
+    snapshot: Option<&mut scan::Snapshot>,
+) -> Result<SqlTable, CommandError> {
+    let ns = Namespace { db: name.database.clone(), coll: name.collection.clone() };
+    let Some(entry) = ctx.backend.collection(&ns)? else {
+        return Err(CommandError::new(
+            NAMESPACE_NOT_FOUND,
+            format!("table '{}' not found", name.namespace()),
+        ));
+    };
+    // The windows a range released are read from the archive's files (FR-063), which this node cannot read yet:
+    // the statement is refused instead of answering without them.
+    if ctx.backend.archive_state(entry.id).is_some_and(|s| s.entries.values().any(|e| e.released)) {
+        return Err(CommandError::new(
+            COMMAND_NOT_SUPPORTED,
+            format!(
+                "table '{}' has released windows, which the sql command does not read yet",
+                name.namespace()
+            ),
+        ));
+    }
+    let schema = ctx.backend.sql_schema(entry.id);
+    let kept = schema.as_ref().is_some_and(|e| e.schema.is_some());
+    if super::query::reads_measurements(&entry, ctx.cmd)? {
+        let mut documents = Vec::new();
+        super::query::for_each_doc(
+            ctx.backend,
+            (&entry, ctx.cmd),
+            &Document::new(),
+            None,
+            None,
+            concern,
+            |_, bytes| {
+                documents.push(bytes.to_vec());
+                Ok(true)
+            },
+        )?;
+        let sample =
+            if kept { Vec::new() } else { documents.iter().take(sample).cloned().collect() };
+        return Ok(SqlTable { name, schema, sample, data: TableData::Documents(documents) });
+    }
+    let (start, end) = super::query::documents_of(&entry);
+    let sample = match kept {
+        true => Vec::new(),
+        false => ctx
+            .backend
+            .scan(&start, &end, sample, concern)?
+            .into_iter()
+            .map(|(_, stored)| teseladb_keys::stored::strip(stored))
+            .collect(),
+    };
+    let spans =
+        super::partition_spans(ctx.backend, &start, &end).unwrap_or_else(|| vec![(start, end)]);
+    if let Some(snapshot) = snapshot {
+        snapshot.read_from(ctx.backend, &spans, concern)?;
+    }
+    let fields = ctx.backend.field_numbers(entry.id);
+    Ok(SqlTable { name, schema, sample, data: TableData::Spans { spans, fields } })
 }
 
 /// The cursor of `answer`, with its first batch and its columns.
@@ -333,10 +426,11 @@ pub fn run_job(job: SqlJob, runner: &mut dyn Runner) -> Result<SqlAnswer, Comman
     for table in job.tables {
         let schema = table_schema(&table).map_err(|e| command_error(&e))?;
         let source =
-            CollectionSource::new(table.name.clone(), Rc::clone(&schema), TableKind::Collection);
-        catalog = catalog.with_source(table.name.clone(), Rc::new(source));
-        tables.insert(table.name, (schema, table.documents));
+            Rc::new(CollectionSource::new(table.name.clone(), schema, TableKind::Collection));
+        catalog = catalog.with_source(table.name.clone(), Rc::clone(&source) as _);
+        tables.insert(table.name, (source, table.data));
     }
+    let reader: Rc<RefCell<dyn scan::TableRead>> = Rc::new(RefCell::new(job.reader));
     let start = || Vars::new(Vec::new()).map_err(|e| CommandError::new(BAD_VALUE, e.to_string()));
     let answer = match job.session {
         Some(lsid) => {
@@ -361,7 +455,14 @@ pub fn run_job(job: SqlJob, runner: &mut dyn Runner) -> Result<SqlAnswer, Comman
                     .map_err(|e| command_error(&e))?;
             let rows = usize::try_from(job.params.batch_rows).ok().filter(|&r| r > 0);
             let rows = rows.unwrap_or(REACTOR_BATCH_ROWS);
-            let mut scans = Scans { database, tables: &tables, rows };
+            let mut scans = Scans {
+                database,
+                tables: &tables,
+                rows,
+                logical: logical_scans(&plan),
+                reader,
+                concern: job.concern,
+            };
             let limit = usize::try_from(job.params.statement_memory_bytes).unwrap_or(usize::MAX);
             let env = StatementEnv::new(
                 job.now_micros,
@@ -387,9 +488,8 @@ fn table_schema(table: &SqlTable) -> Result<SchemaRef, SqlError> {
         }
         None => {
             let samples = table
-                .documents
+                .sample
                 .iter()
-                .take(table.sample)
                 .map(|bytes| Document::from_stored(bytes.clone()))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| {
@@ -401,30 +501,108 @@ fn table_schema(table: &SqlTable) -> Result<SchemaRef, SqlError> {
     Ok(Rc::new(schema.table_schema()))
 }
 
-/// The scans of a statement: each decodes the documents of its table into batches of the columns it reads.
+/// A scan of the optimized logical plan: its table, the columns it reads (those of its projection, then those its
+/// filters name, as the physical planner orders them), its filters and its limit.
+#[derive(Debug)]
+struct LogicalScan {
+    table: TableReference,
+    read: Vec<usize>,
+    filters: Vec<Expr>,
+    fetch: Option<usize>,
+}
+
+/// The scans of `plan` and of its subqueries.
+fn logical_scans(plan: &LogicalPlan) -> Vec<LogicalScan> {
+    let mut scans = Vec::new();
+    let _ = plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::TableScan(scan) = node {
+            let table = scan.source.schema();
+            let mut read =
+                scan.projection.clone().unwrap_or_else(|| (0..table.fields().len()).collect());
+            for filter in &scan.filters {
+                for column in filter.column_refs() {
+                    if let Ok(index) = table.index_of(&column.name)
+                        && !read.contains(&index)
+                    {
+                        read.push(index);
+                    }
+                }
+            }
+            scans.push(LogicalScan {
+                table: scan.table_name.clone(),
+                read,
+                filters: scan.filters.clone(),
+                fetch: scan.fetch,
+            });
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    scans
+}
+
+/// The scans of a statement: each reads its table with the statement's reader, or decodes the documents the
+/// command read before.
 struct Scans<'a> {
     database: &'a str,
-    tables: &'a BTreeMap<TableName, (SchemaRef, Vec<Vec<u8>>)>,
+    tables: &'a BTreeMap<TableName, (Rc<CollectionSource>, TableData)>,
     rows: usize,
+    logical: Vec<LogicalScan>,
+    reader: Rc<RefCell<dyn scan::TableRead>>,
+    concern: ReadConcern,
 }
 
 impl ScanFactory for Scans<'_> {
     fn scan(&mut self, spec: &ScanSpec) -> Result<Box<dyn Operator>, SqlError> {
         let name = table_of(&spec.table, self.database)?;
-        let (schema, documents) = self
+        let (source, data) = self
             .tables
             .get(&name)
             .ok_or_else(|| SqlError::Plan(format!("table '{}' not found", name.namespace())))?;
-        let mut decoder = BatchDecoder::new(Rc::clone(schema), spec.projection.as_deref());
-        let mut batches = Vec::new();
-        for chunk in documents.chunks(self.rows.max(1)) {
-            for document in chunk {
-                decoder.push_row(document).map_err(|e| SqlError::Execution(e.to_string()))?;
+        let schema = source.schema();
+        let all: Vec<usize> = (0..schema.fields().len()).collect();
+        let projection = spec.projection.clone().unwrap_or(all);
+        match data {
+            TableData::Spans { spans, fields } => {
+                // The filters and the limit of the logical scan this one lowers: what the read evaluates where the
+                // documents are, and where it may stop.
+                let found = self
+                    .logical
+                    .iter()
+                    .position(|l| l.table == spec.table && l.read == projection)
+                    .map(|i| self.logical.remove(i));
+                let (filters, fetch) = found.map_or((Vec::new(), None), |l| (l.filters, l.fetch));
+                let limit = if filters.is_empty() { fetch } else { None };
+                let request = scan_request(source, Some(&projection), &filters, limit);
+                let scan = scan::TableScan::new(
+                    Rc::clone(&self.reader),
+                    schema,
+                    &projection,
+                    &request,
+                    spans.clone(),
+                    self.concern,
+                    fields.clone(),
+                )
+                .map_err(|e| SqlError::Plan(e.errmsg))?;
+                Ok(Box::new(scan))
             }
-            let batch = decoder.finish().map_err(|e| SqlError::Execution(e.to_string()))?;
-            batches.push(RecordBatch::try_new(Rc::clone(&spec.schema), batch.columns().to_vec())?);
+            TableData::Documents(documents) => {
+                let mut decoder = BatchDecoder::new(schema, Some(&projection));
+                let mut batches = Vec::new();
+                for chunk in documents.chunks(self.rows.max(1)) {
+                    for document in chunk {
+                        decoder
+                            .push_row(document)
+                            .map_err(|e| SqlError::Execution(e.to_string()))?;
+                    }
+                    let batch = decoder.finish().map_err(|e| SqlError::Execution(e.to_string()))?;
+                    batches.push(RecordBatch::try_new(
+                        Rc::clone(&spec.schema),
+                        batch.columns().to_vec(),
+                    )?);
+                }
+                Ok(Box::new(BatchSource::new(Rc::clone(&spec.schema), batches)))
+            }
         }
-        Ok(Box::new(BatchSource::new(Rc::clone(&spec.schema), batches)))
     }
 }
 

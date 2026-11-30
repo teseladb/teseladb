@@ -950,6 +950,26 @@ pub trait Backend {
     fn sql_run(&mut self, job: sql::SqlJob) -> Result<sql::SqlAnswer, CommandError> {
         sql::run_job(job, &mut sql::PlainRunner)
     }
+    /// What reads the tables of a statement of the native SQL from the thread the statement runs in (025 FR-030): a
+    /// node gives a reader of its own, made for that thread, that reads the ranges' published views and their
+    /// column blocks. `None` by default: the command reads the documents first, and the statement reads them.
+    fn sql_reader(&mut self) -> Option<Box<dyn sql::scan::TableRead>> {
+        None
+    }
+    /// At most `examine` documents of `[start, end)` read as [`Backend::scan_matching`] reads them, except that a
+    /// data block the storage keeps a column block for, with every field of `want`, comes whole as that block, its
+    /// documents not decoded and `keep` not applied to them (025 FR-030, 010 FR-033). `None` when the backend gives
+    /// no column blocks for that span: the caller reads it with [`Backend::scan_matching`]. By default it never does.
+    fn scan_columns(
+        &mut self,
+        _span: (&[u8], &[u8]),
+        _examine: usize,
+        _concern: ReadConcern,
+        _filter: (&mut Keep<'_>, &dyn Fn(&dyn teseladb_keys::zone::Zones) -> bool),
+        _want: &std::sync::Arc<[String]>,
+    ) -> Result<Option<sql::scan::Part>, CommandError> {
+        Ok(None)
+    }
     /// The bytes of the archive objects of tenant `tenant` (025 FR-079), as the node's copy of
     /// Group 0 has them: they count in its `storageBytes`. A backend without a cluster keeps none.
     fn archive_bytes(&mut self, _tenant: u32) -> u64 {
