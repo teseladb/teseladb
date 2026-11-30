@@ -1172,6 +1172,20 @@ impl RangeSm {
         (self.counts.exact() && self.intents == 0).then_some(&self.counts.docs)
     }
 
+    /// The counts' local key as the range last wrote it (007 FR-039, MQLR row 13): the mark of
+    /// the entry that wrote it and what it reads back as (`None`: bytes it does not read). What
+    /// a node opening the range, or one without the intents' own key, takes the counts for. `None`
+    /// without the key, or while a block of it is being read.
+    pub fn stored_counts(&self) -> Option<(Hlc, Option<Counts>)> {
+        let key = local_key(self.range, COUNTS);
+        let view = self.lsm.borrow().view();
+        let found = view.get(&mut self.lsm.borrow_mut(), &key, NEWEST);
+        match found {
+            Lookup::Hit(f) => Some((f.ts, Counts::decode(&f.value))),
+            Lookup::NotFound | Lookup::Miss(_) | Lookup::Failed(_) => None,
+        }
+    }
+
     /// The intents of transactions on documents of the range not resolved yet, while the counts
     /// are exact (007 FR-039); `None` while they are estimated.
     pub fn unresolved_intents(&self) -> Option<u64> {
