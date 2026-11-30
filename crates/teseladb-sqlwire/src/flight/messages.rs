@@ -547,6 +547,16 @@ pub enum Command {
         /// Its handle.
         handle: Vec<u8>,
     },
+    /// The body of the deprecated action `CancelQuery`: the bytes of the `FlightInfo` whose work to cancel.
+    CancelQueryRequest {
+        /// The `FlightInfo`, encoded.
+        info: Vec<u8>,
+    },
+    /// What `CancelQuery` gives: a `CancelResult` (1 is cancelled).
+    CancelQueryResult {
+        /// The result.
+        result: u64,
+    },
     /// A command the node does not know, by its type.
     Other(String),
 }
@@ -574,6 +584,8 @@ impl Command {
             }
             Command::CreatePreparedStatementResult { .. } => "ActionCreatePreparedStatementResult",
             Command::ClosePreparedStatementRequest { .. } => "ActionClosePreparedStatementRequest",
+            Command::CancelQueryRequest { .. } => "ActionCancelQueryRequest",
+            Command::CancelQueryResult { .. } => "ActionCancelQueryResult",
             Command::Other(name) => name,
         }
     }
@@ -646,6 +658,12 @@ impl Command {
             Command::CreatePreparedStatementResult { handle, dataset_schema, parameter_schema } => {
                 w.bytes(1, handle).bytes(2, dataset_schema).bytes(3, parameter_schema);
             }
+            Command::CancelQueryRequest { info } => {
+                w.bytes(1, info);
+            }
+            Command::CancelQueryResult { result } => {
+                w.uint(1, *result);
+            }
         }
         w.out
     }
@@ -679,6 +697,7 @@ impl Command {
         let mut handle = Vec::new();
         let mut opts: [Option<String>; 6] = Default::default();
         let mut data_type = None;
+        let mut cancel_result = 0;
         let mut table_types = Vec::new();
         let mut include_schema = false;
         let mut info = Vec::new();
@@ -702,6 +721,7 @@ impl Command {
                 | ("CommandGetCrossReference", 1..=6) => {
                     opts[f as usize - 1] = Some(v.str()?.to_owned());
                 }
+                ("ActionCancelQueryResult", 1) => cancel_result = v.uint()?,
                 ("CommandGetXdbcTypeInfo", 1) => {
                     data_type =
                         Some(i32::try_from(v.int()?).map_err(|_| DecodeError("a data type"))?);
@@ -739,6 +759,8 @@ impl Command {
                 Command::GetCrossReference { pk: table_ref(a, b, c), fk: table_ref(d, e, g) }
             }
             "CommandGetXdbcTypeInfo" => Command::GetXdbcTypeInfo { data_type },
+            "ActionCancelQueryRequest" => Command::CancelQueryRequest { info: handle },
+            "ActionCancelQueryResult" => Command::CancelQueryResult { result: cancel_result },
             "CommandStatementQuery" => Command::StatementQuery { query: text },
             "CommandStatementUpdate" => Command::StatementUpdate { query: text },
             "ActionCreatePreparedStatementRequest" => {
