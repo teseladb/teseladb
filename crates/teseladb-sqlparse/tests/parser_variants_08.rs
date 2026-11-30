@@ -314,9 +314,7 @@ fn parse_escaped_quote_identifiers_with_escape() {
                 select_token: AttachedToken::empty(),
                 optimizer_hints: vec![],
                 distinct: None,
-                select_modifiers: None,
                 top: None,
-                top_before_distinct: false,
                 projection: vec![SelectItem::UnnamedExpr(Expr::Identifier(Ident {
                     value: "quoted ` identifier".into(),
                     quote_style: Some('`'),
@@ -370,9 +368,7 @@ fn parse_escaped_quote_identifiers_with_no_escape() {
                 select_token: AttachedToken::empty(),
                 optimizer_hints: vec![],
                 distinct: None,
-                select_modifiers: None,
                 top: None,
-                top_before_distinct: false,
                 projection: vec![SelectItem::UnnamedExpr(Expr::Identifier(Ident {
                     value: "quoted `` identifier".into(),
                     quote_style: Some('`'),
@@ -418,9 +414,7 @@ fn parse_escaped_backticks_with_escape() {
                 select_token: AttachedToken::empty(),
                 optimizer_hints: vec![],
                 distinct: None,
-                select_modifiers: None,
                 top: None,
-                top_before_distinct: false,
                 projection: vec![SelectItem::UnnamedExpr(Expr::Identifier(Ident {
                     value: "`quoted identifier`".into(),
                     quote_style: Some('`'),
@@ -467,9 +461,7 @@ fn parse_escaped_backticks_with_no_escape() {
                 select_token: AttachedToken::empty(),
                 optimizer_hints: vec![],
                 distinct: None,
-                select_modifiers: None,
                 top: None,
-                top_before_distinct: false,
                 projection: vec![SelectItem::UnnamedExpr(Expr::Identifier(Ident {
                     value: "``quoted identifier``".into(),
                     quote_style: Some('`'),
@@ -531,9 +523,7 @@ fn parse_substring_in_select() {
                         select_token: AttachedToken::empty(),
                         optimizer_hints: vec![],
                         distinct: Some(Distinct::Distinct),
-                        select_modifiers: None,
                         top: None,
-                        top_before_distinct: false,
                         projection: vec![SelectItem::UnnamedExpr(Expr::Substring {
                             expr: Box::new(Expr::Identifier(Ident {
                                 value: "description".to_string(),
@@ -690,9 +680,7 @@ fn parse_hex_string_introducer() {
                 select_token: AttachedToken::empty(),
                 optimizer_hints: vec![],
                 distinct: None,
-                select_modifiers: None,
                 top: None,
-                top_before_distinct: false,
                 projection: vec![SelectItem::UnnamedExpr(Expr::Prefixed {
                     prefix: Ident::from("_latin1"),
                     value: Expr::Value(

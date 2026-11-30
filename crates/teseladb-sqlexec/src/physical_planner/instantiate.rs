@@ -1,0 +1,158 @@
+//! A physical plan built into its operators, one tree each time the plan runs on a shard.
+
+use std::rc::Rc;
+
+use teseladb_sqlplan::common::{Result, SqlError};
+
+use super::{OperatorSpec, PhysicalPlan, ScanSpec};
+use crate::aggregate::HashAggregate;
+use crate::driver::Node;
+use crate::expand::Expand;
+use crate::filter::Filter;
+use crate::join::{HashJoin, NestedLoopJoin, choose_build_side};
+use crate::limit::Limit;
+use crate::operator::Operator;
+use crate::physical_expr::conjunction;
+use crate::project::Projection;
+use crate::sort::{ExternalSort, SortedMerge};
+use crate::source::BatchSource;
+use crate::subquery::ScalarSubqueries;
+use crate::topk::TopK;
+use crate::union::Union;
+use crate::unnest::{Unnest, plan_levels};
+use crate::window::WindowOperator;
+
+/// The most rows a sort with a limit keeps in the heap of the top-k; past them it is the external sort with a limit,
+/// which can spill.
+pub const TOP_K_MAX_ROWS: usize = 1 << 16;
+
+/// Gives the operators that read the tables: the seam between the execution and the store of the node.
+pub trait ScanFactory {
+    /// The operator that gives the rows of `spec.table` with the columns `spec.projection`, in batches with
+    /// `spec.schema`. It may skip rows that cannot satisfy `spec.filters`; the plan applies them anyway.
+    fn scan(&mut self, spec: &ScanSpec) -> Result<Box<dyn Operator>>;
+}
+
+impl PhysicalPlan {
+    /// The operators of the plan, with the readers of its tables from `scans`.
+    pub fn instantiate(&self, scans: &mut dyn ScanFactory) -> Result<Node> {
+        let children =
+            self.inputs.iter().map(|input| input.instantiate(scans)).collect::<Result<Vec<_>>>()?;
+        let input = |index: usize| -> Result<&PhysicalPlan> {
+            self.inputs.get(index).ok_or_else(|| {
+                SqlError::Internal(format!("{} lacks its input {index}", self.op.name()))
+            })
+        };
+        let op: Box<dyn Operator> = match &self.op {
+            OperatorSpec::Scan(spec) => {
+                let reader = Node::leaf(scans.scan(spec)?);
+                if spec.filters.is_empty() {
+                    return Ok(reader);
+                }
+                let predicate = conjunction(spec.filters.iter().cloned());
+                let filter = Filter::new(predicate, Rc::clone(&spec.schema));
+                return Ok(Node::new(Box::new(filter), vec![reader]));
+            }
+            OperatorSpec::Values { schema, batches } => {
+                Box::new(BatchSource::new(Rc::clone(schema), batches.clone()))
+            }
+            OperatorSpec::Filter { predicate } => {
+                Box::new(Filter::new(Rc::clone(predicate), Rc::clone(&input(0)?.schema)))
+            }
+            OperatorSpec::Projection { exprs } => {
+                Box::new(Projection::try_new(exprs.clone(), &input(0)?.schema)?)
+            }
+            OperatorSpec::Expand { keys, sets, id_type, id_name } => Box::new(Expand::try_new(
+                keys.clone(),
+                sets.clone(),
+                id_type.clone(),
+                id_name,
+                &input(0)?.schema,
+            )?),
+            OperatorSpec::Aggregate(spec) => Box::new(
+                HashAggregate::try_new(
+                    spec.mode,
+                    spec.group_by.clone(),
+                    spec.aggregates.clone(),
+                    Rc::clone(&spec.input_schema),
+                )?
+                .with_filters(spec.filters.clone()),
+            ),
+            OperatorSpec::Sort { exprs, fetch } => {
+                let schema = Rc::clone(&input(0)?.schema);
+                match fetch {
+                    Some(fetch) if *fetch <= TOP_K_MAX_ROWS => {
+                        Box::new(TopK::try_new(exprs.clone(), schema, *fetch)?)
+                    }
+                    _ => Box::new(ExternalSort::try_new(exprs.clone(), schema)?.with_fetch(*fetch)),
+                }
+            }
+            OperatorSpec::SortedMerge { exprs, fetch } => Box::new(SortedMerge::try_new(
+                exprs.clone(),
+                Rc::clone(&self.schema),
+                self.inputs.len(),
+                *fetch,
+            )?),
+            OperatorSpec::Limit { skip, fetch } => {
+                Box::new(Limit::new(Rc::clone(&self.schema), *skip, *fetch))
+            }
+            OperatorSpec::HashJoin(spec) => {
+                let (left, right) = (input(0)?, input(1)?);
+                let build = choose_build_side(spec.kind, left.rows, right.rows);
+                Box::new(
+                    HashJoin::try_new(
+                        spec.kind,
+                        Rc::clone(&left.schema),
+                        Rc::clone(&right.schema),
+                        spec.left_keys.clone(),
+                        spec.right_keys.clone(),
+                        build,
+                    )?
+                    .with_filter(spec.filter.clone())
+                    .with_null_equal(spec.null_equal)
+                    .with_null_aware(spec.null_aware),
+                )
+            }
+            OperatorSpec::NestedLoopJoin { kind, filter } => Box::new(NestedLoopJoin::try_new(
+                *kind,
+                Rc::clone(&input(0)?.schema),
+                Rc::clone(&input(1)?.schema),
+                filter.clone(),
+            )?),
+            OperatorSpec::Union => Box::new(Union::new(Rc::clone(&self.schema), self.inputs.len())),
+            OperatorSpec::ScalarSubqueries { results, types } => Box::new(ScalarSubqueries::new(
+                Rc::clone(&self.schema),
+                results.clone(),
+                types.clone(),
+            )),
+            OperatorSpec::Window(spec) => Box::new(WindowOperator::try_new(
+                spec.exprs.clone(),
+                spec.partition_by.clone(),
+                Rc::clone(&input(0)?.schema),
+            )?),
+            OperatorSpec::Unnest(spec) => {
+                if spec.lists.iter().any(|&(_, depth)| depth != 1) {
+                    let child = children
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| SqlError::Internal("an UNNEST lacks its input".into()))?;
+                    return plan_levels(spec, &input(0)?.schema, child);
+                }
+                Box::new(Unnest::new(
+                    spec.lists.iter().map(|&(column, _)| column).collect(),
+                    spec.structs.clone(),
+                    spec.preserve_nulls,
+                    spec.expand_empty,
+                    Rc::clone(&spec.schema),
+                ))
+            }
+            OperatorSpec::Gather | OperatorSpec::Repartition | OperatorSpec::Deliver => {
+                return Err(SqlError::Internal(format!(
+                    "{} runs only in a stage of a cluster",
+                    self.op.name()
+                )));
+            }
+        };
+        Ok(Node::new(op, children))
+    }
+}

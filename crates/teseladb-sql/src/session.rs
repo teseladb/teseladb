@@ -1,0 +1,306 @@
+//! The sessions of the native SQL (025 FR-041, FR-077, data-model.md §2).
+//!
+//! A session holds its variables, its prepared statements and its open cursors. Every entry shares the same kind of
+//! session: on the drivers' port it hangs from the logical session (`lsid`), on the BI protocol and Flight SQL from the
+//! connection, on HTTP from the cursor ([`SessionKey`]). The session answers what needs no execution (`SET`, `SHOW`
+//! of a variable, the statements of a transaction and those that clean it) and gives the node the plan of the rest.
+
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use teseladb_bson::Value;
+use teseladb_columns::array::{RecordBatch, StringArray};
+use teseladb_columns::datatypes::{DataType, Field, Schema};
+use teseladb_sqlparse::ast::{DiscardObject, Reset, Statement};
+use teseladb_sqlplan::common::{Result as PlanResult, SqlError};
+use teseladb_sqlplan::expr::{LogicalPlan, ShowKind, Statement as PlanStatement};
+use teseladb_sqlplan::sql::planner::SqlToRel;
+use teseladb_sqlplan::sql::scope::StatementKind;
+
+use crate::catalog::StatementCatalog;
+use crate::cursor::Cursor;
+use crate::statement::{Analysed, Prepared, scalars_of};
+use crate::vars::{Vars, canonical_name};
+
+/// What a statement gives.
+#[derive(Debug)]
+pub enum Answer {
+    /// The plan the node runs: a query, its `EXPLAIN`, `SHOW TABLES`, `SHOW COLUMNS` or `SHOW FUNCTIONS`.
+    Plan(LogicalPlan),
+    /// Rows the session answers itself: `SHOW` of variables, with a `name` and a `value` column.
+    Rows(RecordBatch),
+    /// A `SET` done.
+    Set,
+    /// A statement accepted without an effect: those of a transaction.
+    Accepted(StatementKind),
+    /// `DISCARD`, `DEALLOCATE` or `RESET` done.
+    Cleaned,
+}
+
+/// A session of the native SQL.
+#[derive(Debug)]
+pub struct Session {
+    vars: Vars,
+    prepared: BTreeMap<String, Rc<Prepared>>,
+    cursors: BTreeMap<i64, Cursor>,
+    analyses: u64,
+}
+
+impl Session {
+    /// A session with its variables at their start values.
+    pub fn new(vars: Vars) -> Self {
+        Self { vars, prepared: BTreeMap::new(), cursors: BTreeMap::new(), analyses: 0 }
+    }
+
+    /// Its variables.
+    pub fn vars(&self) -> &Vars {
+        &self.vars
+    }
+
+    /// Its variables, to change.
+    pub fn vars_mut(&mut self) -> &mut Vars {
+        &mut self.vars
+    }
+
+    /// The statements of `sql`, analysed in their order.
+    pub fn analyse(&mut self, sql: &str) -> PlanResult<Vec<Analysed>> {
+        self.analyses += 1;
+        Analysed::parse_all(sql)
+    }
+
+    /// How many texts the session has analysed.
+    pub fn analyses(&self) -> u64 {
+        self.analyses
+    }
+
+    /// Runs `statement` with its parameters over the tables of `catalog`.
+    pub fn run(
+        &mut self,
+        statement: &Analysed,
+        catalog: &StatementCatalog,
+        params: &[Value],
+    ) -> PlanResult<Answer> {
+        match statement.kind() {
+            StatementKind::Transaction => Ok(Answer::Accepted(StatementKind::Transaction)),
+            StatementKind::Cleanup => self.clean(statement.statement()),
+            StatementKind::Query
+            | StatementKind::Explain
+            | StatementKind::Show
+            | StatementKind::Set => {
+                let plan = plan_of(statement, catalog)?;
+                self.answer(plan, params)
+            }
+        }
+    }
+
+    /// Prepares `sql` under `name`: analysed and planned once, run later by [`Session::execute`].
+    pub fn prepare(
+        &mut self,
+        name: &str,
+        sql: &str,
+        catalog: &StatementCatalog,
+    ) -> PlanResult<&Prepared> {
+        let mut statements = self.analyse(sql)?;
+        if statements.len() != 1 {
+            return Err(SqlError::Plan(format!(
+                "a prepared statement has one statement, not {}",
+                statements.len()
+            )));
+        }
+        let analysed = statements.remove(0);
+        let plan = match analysed.kind() {
+            StatementKind::Query | StatementKind::Explain | StatementKind::Show => {
+                Some(plan_of(&analysed, catalog)?)
+            }
+            StatementKind::Set | StatementKind::Transaction | StatementKind::Cleanup => None,
+        };
+        self.prepared.insert(name.to_owned(), Rc::new(Prepared::new(analysed, plan)));
+        Ok(self.prepared[name].as_ref())
+    }
+
+    /// The prepared statement `name`.
+    pub fn prepared(&self, name: &str) -> Option<&Prepared> {
+        self.prepared.get(name).map(Rc::as_ref)
+    }
+
+    /// Runs the prepared statement `name` with `params`, without analysing or planning it again.
+    pub fn execute(&mut self, name: &str, params: &[Value]) -> PlanResult<Answer> {
+        let prepared = self.prepared.get(name).cloned().ok_or_else(|| {
+            SqlError::Plan(format!("prepared statement \"{name}\" does not exist"))
+        })?;
+        match prepared.plan() {
+            Some(plan) => self.answer(plan.clone(), params),
+            None => {
+                let analysed = prepared.analysed();
+                match analysed.kind() {
+                    StatementKind::Cleanup => self.clean(analysed.statement()),
+                    StatementKind::Set => {
+                        // A SET plans without tables: planning it is reading its name and its value.
+                        let plan = plan_of(analysed, &StatementCatalog::new(""))?;
+                        self.answer(plan, params)
+                    }
+                    kind => Ok(Answer::Accepted(kind)),
+                }
+            }
+        }
+    }
+
+    /// Closes the prepared statement `name`; whether it was there.
+    pub fn close_prepared(&mut self, name: &str) -> bool {
+        self.prepared.remove(name).is_some()
+    }
+
+    /// Keeps an open cursor.
+    pub fn open_cursor(&mut self, cursor: Cursor) {
+        self.cursors.insert(cursor.id(), cursor);
+    }
+
+    /// The open cursor `id`.
+    pub fn cursor_mut(&mut self, id: i64) -> Option<&mut Cursor> {
+        self.cursors.get_mut(&id)
+    }
+
+    /// The next `rows` rows of cursor `id` and whether it is done; a done cursor is closed. `None` when it is not
+    /// open.
+    pub fn get_more(&mut self, id: i64, rows: usize) -> Option<(Vec<RecordBatch>, bool)> {
+        let cursor = self.cursors.get_mut(&id)?;
+        let batches = cursor.next_rows(rows);
+        let done = cursor.is_exhausted();
+        if done {
+            self.cursors.remove(&id);
+        }
+        Some((batches, done))
+    }
+
+    /// Closes cursor `id`; whether it was open.
+    pub fn kill_cursor(&mut self, id: i64) -> bool {
+        self.cursors.remove(&id).is_some()
+    }
+
+    /// Closes every prepared statement and cursor and takes the variables back to their start values.
+    pub fn discard_all(&mut self) {
+        self.prepared.clear();
+        self.cursors.clear();
+        self.vars.reset_all();
+    }
+
+    fn answer(&mut self, plan: LogicalPlan, params: &[Value]) -> PlanResult<Answer> {
+        match plan {
+            LogicalPlan::Statement(PlanStatement::SetVariable(set)) => {
+                self.vars
+                    .set(&set.variable, &set.value)
+                    .map_err(|e| SqlError::Configuration(e.to_string()))?;
+                Ok(Answer::Set)
+            }
+            LogicalPlan::Show(show) => match show.kind {
+                ShowKind::Variables { name, .. } => self.show(name.as_deref()).map(Answer::Rows),
+                kind => Ok(Answer::Plan(LogicalPlan::Show(teseladb_sqlplan::expr::Show {
+                    kind,
+                    output_schema: show.output_schema,
+                }))),
+            },
+            plan if params.is_empty() => Ok(Answer::Plan(plan)),
+            plan => Ok(Answer::Plan(plan.with_param_values(scalars_of(params)?)?)),
+        }
+    }
+
+    /// The rows of `SHOW name`, or of `SHOW ALL` without a name.
+    fn show(&self, name: Option<&str>) -> PlanResult<RecordBatch> {
+        let rows: Vec<(String, String)> = match name {
+            None => {
+                self.vars.all().into_iter().map(|(n, v)| (n.to_owned(), v.to_owned())).collect()
+            }
+            Some(name) => {
+                let value = self.vars.get(name).ok_or_else(|| {
+                    SqlError::Plan(format!("unrecognized configuration parameter \"{name}\""))
+                })?;
+                vec![(canonical_name(name), value.to_owned())]
+            }
+        };
+        let schema = Rc::new(Schema::new(vec![
+            Field::new("name", DataType::Utf8, false),
+            Field::new("value", DataType::Utf8, true),
+        ]));
+        let names = StringArray::from_iter_values(rows.iter().map(|(n, _)| n.as_str()));
+        let values = StringArray::from_iter_values(rows.iter().map(|(_, v)| v.as_str()));
+        RecordBatch::try_new(schema, vec![Rc::new(names), Rc::new(values)])
+            .map_err(|e| SqlError::Internal(e.to_string()))
+    }
+
+    /// `DISCARD`, `DEALLOCATE` or `RESET`.
+    fn clean(&mut self, statement: &Statement) -> PlanResult<Answer> {
+        match statement {
+            Statement::Discard { object_type: DiscardObject::ALL } => self.discard_all(),
+            Statement::Discard { object_type: DiscardObject::PLANS } => self.prepared.clear(),
+            Statement::Deallocate { name, .. }
+                if name.quote_style.is_none() && name.value.eq_ignore_ascii_case("all") =>
+            {
+                self.prepared.clear();
+            }
+            Statement::Deallocate { name, .. } => {
+                if !self.close_prepared(&name.value) {
+                    return Err(SqlError::Plan(format!(
+                        "prepared statement \"{}\" does not exist",
+                        name.value
+                    )));
+                }
+            }
+            Statement::Reset(reset) => match &reset.reset {
+                Reset::ALL => self.vars.reset_all(),
+                Reset::ConfigurationParameter(name) => self.vars.reset(&name.to_string()),
+                Reset::SessionAuthorization => {}
+            },
+            _ => {}
+        }
+        Ok(Answer::Cleaned)
+    }
+}
+
+/// The plan of a statement over the tables of `catalog`.
+fn plan_of(statement: &Analysed, catalog: &StatementCatalog) -> PlanResult<LogicalPlan> {
+    SqlToRel::new(catalog).sql_statement_to_plan(statement.statement().clone())
+}
+
+/// What a session hangs from.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SessionKey {
+    /// A logical session of the drivers' port, by its `lsid`.
+    Logical(Vec<u8>),
+    /// A connection of the BI protocol or of Flight SQL.
+    Connection(u64),
+    /// A cursor of HTTP.
+    Cursor(i64),
+}
+
+/// The sessions of a shard, whatever entry they come from.
+#[derive(Debug, Default)]
+pub struct Sessions {
+    sessions: BTreeMap<SessionKey, Session>,
+}
+
+impl Sessions {
+    /// The session of `key`, started with `start` when it has none yet.
+    pub fn get_or_start(&mut self, key: SessionKey, start: impl FnOnce() -> Vars) -> &mut Session {
+        self.sessions.entry(key).or_insert_with(|| Session::new(start()))
+    }
+
+    /// The session of `key`, if it has one.
+    pub fn get_mut(&mut self, key: &SessionKey) -> Option<&mut Session> {
+        self.sessions.get_mut(key)
+    }
+
+    /// Ends the session of `key`, with its cursors and prepared statements; whether it had one.
+    pub fn end(&mut self, key: &SessionKey) -> bool {
+        self.sessions.remove(key).is_some()
+    }
+
+    /// How many sessions are open.
+    pub fn len(&self) -> usize {
+        self.sessions.len()
+    }
+
+    /// Whether no session is open.
+    pub fn is_empty(&self) -> bool {
+        self.sessions.is_empty()
+    }
+}

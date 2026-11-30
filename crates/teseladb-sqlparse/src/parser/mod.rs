@@ -22,7 +22,6 @@ use helpers::attached_token::AttachedToken;
 
 use crate::depth::{MAX_DEPTH, RecursionCounter, balanced};
 use IsLateral::*;
-use IsOptional::*;
 
 use crate::ast::comments;
 use crate::ast::*;
@@ -49,15 +48,6 @@ macro_rules! parser_err {
     ($MSG:expr, $loc:expr) => {
         Err(ParserError::ParserError(format!("{}{}", $MSG, $loc)))
     };
-}
-
-#[derive(PartialEq, Eq)]
-/// Indicates whether a parser element is optional or mandatory.
-pub enum IsOptional {
-    /// The element is optional.
-    Optional,
-    /// The element is mandatory.
-    Mandatory,
 }
 
 /// Indicates if a table expression is lateral.
@@ -845,19 +835,7 @@ impl<'a> Parser<'a> {
                 let id_parts = vec![w.to_ident(w_span)];
                 self.parse_function(ObjectName::from(id_parts))
             }
-            Token::SingleQuotedString(_)
-            | Token::DoubleQuotedString(_)
-            | Token::HexStringLiteral(_)
-                if w.value.starts_with('_') =>
-            {
-                Ok(Expr::Prefixed {
-                    prefix: w.to_ident(w_span),
-                    value: self.parse_introduced_string_expr()?.into(),
-                })
-            }
-            Token::SingleQuotedString(_)
-            | Token::DoubleQuotedString(_)
-            | Token::HexStringLiteral(_)
+            Token::SingleQuotedString(_) | Token::HexStringLiteral(_)
                 if w.value.starts_with('_') =>
             {
                 Ok(Expr::Prefixed {
@@ -1034,9 +1012,6 @@ impl<'a> Parser<'a> {
             }
             Token::Number(_, _)
             | Token::SingleQuotedString(_)
-            | Token::DoubleQuotedString(_)
-            | Token::TripleSingleQuotedString(_)
-            | Token::TripleDoubleQuotedString(_)
             | Token::DollarQuotedString(_)
             | Token::SingleQuotedByteStringLiteral(_)
             | Token::DoubleQuotedByteStringLiteral(_)
@@ -1217,8 +1192,7 @@ impl<'a> Parser<'a> {
 
     /// Combines a root expression and access chain to form
     /// a compound expression. Which may be a [Expr::CompoundFieldAccess]
-    /// or other special cased expressions like [Expr::CompoundIdentifier],
-    /// [Expr::OuterJoin].
+    /// or other special cased expressions like [Expr::CompoundIdentifier].
     fn build_compound_expr(
         root: Expr,
         mut access_chain: Vec<AccessExpr>,
@@ -1263,34 +1237,6 @@ impl<'a> Parser<'a> {
             func.name = ObjectName(compound_func_name);
 
             return Ok(Expr::Function(func));
-        }
-
-        // Flatten qualified outer join expressions.
-        // For example, the expression `T.foo(+)` should
-        // represent an outer join on the column name `T.foo`
-        // rather than a composite expression.
-        if access_chain.len() == 1
-            && matches!(access_chain.last(), Some(AccessExpr::Dot(Expr::OuterJoin(_))))
-        {
-            let Some(AccessExpr::Dot(Expr::OuterJoin(inner_expr))) = access_chain.pop() else {
-                return parser_err!("expected (+) expression", root.span().start);
-            };
-
-            if !Self::is_all_ident(&root, &[]) {
-                return parser_err!("column identifier before (+)", root.span().start);
-            };
-
-            let token_start = root.span().start;
-            let mut idents = Self::exprs_to_idents(root, vec![])?;
-            match *inner_expr {
-                Expr::CompoundIdentifier(suffix) => idents.extend(suffix),
-                Expr::Identifier(suffix) => idents.push(suffix),
-                _ => {
-                    return parser_err!("column identifier before (+)", token_start);
-                }
-            }
-
-            return Ok(Expr::OuterJoin(Expr::CompoundIdentifier(idents).into()));
         }
 
         Ok(Expr::CompoundFieldAccess { root: Box::new(root), access_chain })
@@ -1605,17 +1551,17 @@ impl<'a> Parser<'a> {
         {
             if self.parse_keywords(&[Keyword::GROUPING, Keyword::SETS]) {
                 self.expect_token(&Token::LParen)?;
-                let result = self.parse_comma_separated(|p| p.parse_tuple(true, true))?;
+                let result = self.parse_comma_separated(|p| p.parse_tuple())?;
                 self.expect_token(&Token::RParen)?;
                 Ok(Expr::GroupingSets(result))
             } else if self.parse_keyword(Keyword::CUBE) {
                 self.expect_token(&Token::LParen)?;
-                let result = self.parse_comma_separated(|p| p.parse_tuple(true, true))?;
+                let result = self.parse_comma_separated(|p| p.parse_tuple())?;
                 self.expect_token(&Token::RParen)?;
                 Ok(Expr::Cube(result))
             } else if self.parse_keyword(Keyword::ROLLUP) {
                 self.expect_token(&Token::LParen)?;
-                let result = self.parse_comma_separated(|p| p.parse_tuple(true, true))?;
+                let result = self.parse_comma_separated(|p| p.parse_tuple())?;
                 self.expect_token(&Token::RParen)?;
                 Ok(Expr::Rollup(result))
             } else if self.consume_tokens(&[Token::LParen, Token::RParen]) {
@@ -1628,38 +1574,18 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parse a tuple with `(` and `)`.
-    /// If `lift_singleton` is true, then a singleton tuple is lifted to a tuple of length 1, otherwise it will fail.
-    /// If `allow_empty` is true, then an empty tuple is allowed.
-    fn parse_tuple(
-        &mut self,
-        lift_singleton: bool,
-        allow_empty: bool,
-    ) -> Result<Vec<Expr>, ParserError> {
-        if lift_singleton {
-            if self.consume_token(&Token::LParen) {
-                let result = if allow_empty && self.consume_token(&Token::RParen) {
-                    vec![]
-                } else {
-                    let result = self.parse_comma_separated(Parser::parse_expr)?;
-                    self.expect_token(&Token::RParen)?;
-                    result
-                };
-                Ok(result)
-            } else {
-                Ok(vec![self.parse_expr()?])
-            }
-        } else {
-            self.expect_token(&Token::LParen)?;
-            let result = if allow_empty && self.consume_token(&Token::RParen) {
-                vec![]
-            } else {
-                let result = self.parse_comma_separated(Parser::parse_expr)?;
-                self.expect_token(&Token::RParen)?;
-                result
-            };
-            Ok(result)
+    /// Parse a tuple with `(` and `)`, empty or not, or a single expression without them as a tuple of one (the
+    /// grouping sets read it so).
+    fn parse_tuple(&mut self) -> Result<Vec<Expr>, ParserError> {
+        if !self.consume_token(&Token::LParen) {
+            return Ok(vec![self.parse_expr()?]);
         }
+        if self.consume_token(&Token::RParen) {
+            return Ok(vec![]);
+        }
+        let result = self.parse_comma_separated(Parser::parse_expr)?;
+        self.expect_token(&Token::RParen)?;
+        Ok(result)
     }
 
     /// Parse a `CASE` expression and return an [`Expr::Case`].
@@ -2123,7 +2049,7 @@ impl<'a> Parser<'a> {
     /// This method will raise an error if the column list is empty or with invalid identifiers,
     /// the match expression is not a literal string, or if the search modifier is not valid.
     pub fn parse_match_against(&mut self) -> Result<Expr, ParserError> {
-        let columns = self.parse_parenthesized_qualified_column_list(Mandatory)?;
+        let columns = self.parse_parenthesized_qualified_column_list()?;
 
         self.expect_keyword_is(Keyword::AGAINST)?;
 
@@ -2859,10 +2785,6 @@ impl<'a> Parser<'a> {
                 quote_style: quote_style @ (Some('"') | Some('`') | None),
                 keyword: _,
             }) => Ok(JsonPathElem::Dot { key: value, quoted: quote_style.is_some() }),
-
-            // This token should never be generated or generic dialects, but we handle it just in
-            // case this is used on future dialects.
-            Token::DoubleQuotedString(key) => Ok(JsonPathElem::Dot { key, quoted: true }),
 
             _ => self.expected("variant object key name", token),
         }
@@ -3698,7 +3620,7 @@ impl<'a> Parser<'a> {
             Keyword::ORDER,
         ]) {
             Ok(SqlOption::Clustered(TableOptionsClustered::ColumnstoreIndexOrder(
-                self.parse_parenthesized_column_list(IsOptional::Mandatory, false)?,
+                self.parse_parenthesized_column_list()?,
             )))
         } else if self.parse_keywords(&[Keyword::CLUSTERED, Keyword::COLUMNSTORE, Keyword::INDEX]) {
             Ok(SqlOption::Clustered(TableOptionsClustered::ColumnstoreIndex))
@@ -3773,15 +3695,6 @@ impl<'a> Parser<'a> {
             Token::Number(n, l) => ok_value(Value::Number(Self::parse(n, span.start)?, l)),
             Token::SingleQuotedString(ref s) => {
                 ok_value(Value::SingleQuotedString(self.maybe_concat_string_literal(s.to_string())))
-            }
-            Token::DoubleQuotedString(ref s) => {
-                ok_value(Value::DoubleQuotedString(self.maybe_concat_string_literal(s.to_string())))
-            }
-            Token::TripleSingleQuotedString(ref s) => {
-                ok_value(Value::TripleSingleQuotedString(s.to_string()))
-            }
-            Token::TripleDoubleQuotedString(ref s) => {
-                ok_value(Value::TripleDoubleQuotedString(s.to_string()))
             }
             Token::DollarQuotedString(ref s) => ok_value(Value::DollarQuotedString(s.clone())),
             Token::SingleQuotedByteStringLiteral(ref s) => {
@@ -3858,9 +3771,6 @@ impl<'a> Parser<'a> {
             Token::SingleQuotedString(ref s) => {
                 Ok(Expr::Value(Value::SingleQuotedString(s.to_string()).with_span(span)))
             }
-            Token::DoubleQuotedString(ref s) => {
-                Ok(Expr::Value(Value::DoubleQuotedString(s.to_string()).with_span(span)))
-            }
             Token::HexStringLiteral(ref s) => {
                 Ok(Expr::Value(Value::HexStringLiteral(s.to_string()).with_span(span)))
             }
@@ -3885,7 +3795,6 @@ impl<'a> Parser<'a> {
         match next_token.token {
             Token::Word(Word { value, keyword: Keyword::NoKeyword, .. }) => Ok(value),
             Token::SingleQuotedString(s) => Ok(s),
-            Token::DoubleQuotedString(s) => Ok(s),
             Token::EscapedStringLiteral(s) => Ok(s),
             Token::UnicodeStringLiteral(s) => Ok(s),
             _ => self.expected("literal string", next_token),
@@ -4477,7 +4386,6 @@ impl<'a> Parser<'a> {
             }
             // For backwards-compatibility, we accept quoted strings as aliases regardless of the context.
             Token::SingleQuotedString(s) => Ok(Some(Ident::with_quote('\'', s))),
-            Token::DoubleQuotedString(s) => Ok(Some(Ident::with_quote('\"', s))),
             _ => {
                 if after_as {
                     return self.expected("an identifier after AS", next_token);
@@ -4525,7 +4433,7 @@ impl<'a> Parser<'a> {
                 self.expect_token(&Token::LParen)?;
                 let result = self.parse_comma_separated(|p| {
                     if p.peek_token_ref().token == Token::LParen {
-                        p.parse_tuple(true, true)
+                        p.parse_tuple()
                     } else {
                         Ok(vec![p.parse_expr()?])
                     }
@@ -4608,42 +4516,10 @@ impl<'a> Parser<'a> {
     /// Parse a possibly qualified, possibly quoted identifier, e.g.
     /// `foo` or `myschema."table"
     pub fn parse_object_name(&mut self) -> Result<ObjectName, ParserError> {
-        self.parse_object_name_inner(false)
-    }
-
-    /// Parse a possibly qualified, possibly quoted identifier, e.g.
-    /// `foo` or `myschema."table"
-    ///
-    /// The `allow_wildcards` parameter indicates whether to allow for wildcards in the object name
-    /// e.g. *, *.*, `foo`.*, or "foo"."bar"
-    fn parse_object_name_inner(
-        &mut self,
-        allow_wildcards: bool,
-    ) -> Result<ObjectName, ParserError> {
-        let mut parts = vec![];
-        {
-            loop {
-                if allow_wildcards && self.peek_token_ref().token == Token::Mul {
-                    let span = self.next_token().span;
-                    parts.push(ObjectNamePart::Identifier(Ident {
-                        value: Token::Mul.to_string(),
-                        quote_style: None,
-                        span,
-                    }));
-                } else {
-                    let ident = self.parse_identifier()?;
-                    let part = { ObjectNamePart::Identifier(ident) };
-                    parts.push(part);
-                }
-
-                if !self.consume_token(&Token::Period) {
-                    break;
-                }
-            }
+        let mut parts = vec![ObjectNamePart::Identifier(self.parse_identifier()?)];
+        while self.consume_token(&Token::Period) {
+            parts.push(ObjectNamePart::Identifier(self.parse_identifier()?));
         }
-
-        // Accepts any number of quoted identifiers of a table name.
-
         Ok(ObjectName(parts))
     }
 
@@ -4762,55 +4638,39 @@ impl<'a> Parser<'a> {
         match next_token.token {
             Token::Word(w) => Ok(w.into_ident(next_token.span)),
             Token::SingleQuotedString(s) => Ok(Ident::with_quote('\'', s)),
-            Token::DoubleQuotedString(s) => Ok(Ident::with_quote('\"', s)),
             _ => self.expected("identifier", next_token),
         }
     }
 
     /// Parses a parenthesized comma-separated list of unqualified, possibly quoted identifiers.
     /// For example: `(col1, "col 2", ...)`
-    pub fn parse_parenthesized_column_list(
-        &mut self,
-        optional: IsOptional,
-        allow_empty: bool,
-    ) -> Result<Vec<Ident>, ParserError> {
-        self.parse_parenthesized_column_list_inner(optional, allow_empty, |p| p.parse_identifier())
+    pub fn parse_parenthesized_column_list(&mut self) -> Result<Vec<Ident>, ParserError> {
+        self.parse_parenthesized_column_list_inner(|p| p.parse_identifier())
     }
 
     /// Parses a parenthesized comma-separated list of qualified, possibly quoted identifiers.
     /// For example: `(db1.sc1.tbl1.col1, db1.sc1.tbl1."col 2", ...)`
     pub fn parse_parenthesized_qualified_column_list(
         &mut self,
-        optional: IsOptional,
     ) -> Result<Vec<ObjectName>, ParserError> {
-        self.parse_parenthesized_column_list_inner(optional, false, |p| p.parse_object_name())
+        self.parse_parenthesized_column_list_inner(|p| p.parse_object_name())
     }
 
     /// Parses a parenthesized comma-separated list of columns using
     /// the provided function to parse each element.
     fn parse_parenthesized_column_list_inner<F, T>(
         &mut self,
-        optional: IsOptional,
-        allow_empty: bool,
         mut f: F,
     ) -> Result<Vec<T>, ParserError>
     where
         F: FnMut(&mut Parser) -> Result<T, ParserError>,
     {
-        if self.consume_token(&Token::LParen) {
-            if allow_empty && self.peek_token_ref().token == Token::RParen {
-                self.next_token();
-                Ok(vec![])
-            } else {
-                let cols = self.parse_comma_separated(|p| f(p))?;
-                self.expect_token(&Token::RParen)?;
-                Ok(cols)
-            }
-        } else if optional == Optional {
-            Ok(vec![])
-        } else {
-            self.expected_ref("a list of columns in parentheses", self.peek_token_ref())
+        if !self.consume_token(&Token::LParen) {
+            return self.expected_ref("a list of columns in parentheses", self.peek_token_ref());
         }
+        let cols = self.parse_comma_separated(|p| f(p))?;
+        self.expect_token(&Token::RParen)?;
+        Ok(cols)
     }
 
     /// Parses a parenthesized comma-separated list of table alias column definitions.
@@ -5660,9 +5520,7 @@ impl<'a> Parser<'a> {
                     select_token: AttachedToken(from_token),
                     optimizer_hints: vec![],
                     distinct: None,
-                    select_modifiers: None,
                     top: None,
-                    top_before_distinct: false,
                     projection: vec![],
                     exclude: None,
                     into: None,
@@ -5688,15 +5546,9 @@ impl<'a> Parser<'a> {
         let select_token = self.expect_keyword(Keyword::SELECT)?;
         let optimizer_hints = self.maybe_parse_optimizer_hints()?;
 
-        let (select_modifiers, distinct_select_modifier) = (None, None);
-
         let mut top = None;
 
-        let distinct = if distinct_select_modifier.is_some() {
-            distinct_select_modifier
-        } else {
-            self.parse_all_or_distinct()?
-        };
+        let distinct = self.parse_all_or_distinct()?;
 
         if self.parse_keyword(Keyword::TOP) {
             top = Some(self.parse_top()?);
@@ -5811,9 +5663,7 @@ impl<'a> Parser<'a> {
             select_token: AttachedToken(select_token),
             optimizer_hints,
             distinct,
-            select_modifiers,
             top,
-            top_before_distinct: false,
             projection,
             exclude,
             into,
@@ -7199,7 +7049,7 @@ impl<'a> Parser<'a> {
             self.parse_comma_separated(Self::parse_pivot_aggregate_function)?;
         self.expect_keyword_is(Keyword::FOR)?;
         let value_column = if self.peek_token_ref().token == Token::LParen {
-            self.parse_parenthesized_column_list_inner(Mandatory, false, |p| {
+            self.parse_parenthesized_column_list_inner(|p| {
                 p.parse_subexpr(self.dialect.prec_value(Precedence::Between))
             })?
         } else {
@@ -7265,9 +7115,7 @@ impl<'a> Parser<'a> {
         self.expect_keyword_is(Keyword::FOR)?;
         let name = self.parse_identifier()?;
         self.expect_keyword_is(Keyword::IN)?;
-        let columns = self.parse_parenthesized_column_list_inner(Mandatory, false, |p| {
-            p.parse_expr_with_alias()
-        })?;
+        let columns = self.parse_parenthesized_column_list_inner(|p| p.parse_expr_with_alias())?;
         self.expect_token(&Token::RParen)?;
         let alias = self.maybe_parse_table_alias()?;
         Ok(TableFactor::Unpivot {
@@ -7288,7 +7136,7 @@ impl<'a> Parser<'a> {
             let constraint = self.parse_expr()?;
             Ok(JoinConstraint::On(constraint))
         } else if self.parse_keyword(Keyword::USING) {
-            let columns = self.parse_parenthesized_qualified_column_list(Mandatory)?;
+            let columns = self.parse_parenthesized_qualified_column_list()?;
             Ok(JoinConstraint::Using(columns))
         } else {
             Ok(JoinConstraint::None)
@@ -7639,7 +7487,7 @@ impl<'a> Parser<'a> {
     ) -> Result<Option<ExceptSelectItem>, ParserError> {
         let opt_except = if self.parse_keyword(Keyword::EXCEPT) {
             if self.peek_token_ref().token == Token::LParen {
-                let idents = self.parse_parenthesized_column_list(Mandatory, false)?;
+                let idents = self.parse_parenthesized_column_list()?;
                 match &idents[..] {
                     [] => {
                         return self.expected_ref(
@@ -7737,39 +7585,14 @@ impl<'a> Parser<'a> {
 
     /// Parse an [OrderByExpr] expression.
     pub fn parse_order_by_expr(&mut self) -> Result<OrderByExpr, ParserError> {
-        self.parse_order_by_expr_inner(false).map(|(order_by, _)| order_by)
-    }
-
-    fn parse_order_by_expr_inner(
-        &mut self,
-        with_operator_class: bool,
-    ) -> Result<(OrderByExpr, Option<ObjectName>), ParserError> {
         let expr = self.parse_expr()?;
-
-        let operator_class: Option<ObjectName> = if with_operator_class {
-            // We check that if non of the following keywords are present, then we parse an
-            // identifier as operator class.
-            if self
-                .peek_one_of_keywords(&[Keyword::ASC, Keyword::DESC, Keyword::NULLS, Keyword::WITH])
-                .is_some()
-            {
-                None
-            } else {
-                self.maybe_parse(|parser| parser.parse_object_name())?
-            }
-        } else {
-            None
-        };
-
         let options = self.parse_order_by_options()?;
-
         let with_fill = if self.parse_keywords(&[Keyword::WITH, Keyword::FILL]) {
             Some(self.parse_with_fill()?)
         } else {
             None
         };
-
-        Ok((OrderByExpr { expr, options, with_fill }, operator_class))
+        Ok(OrderByExpr { expr, options, with_fill })
     }
 
     fn parse_null_ordering_modifier(&mut self) -> Option<bool> {

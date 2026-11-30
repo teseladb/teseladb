@@ -126,10 +126,6 @@ pub enum Value {
     SingleQuotedString(String),
     /// Dollar-quoted string literal, e.g. `$$...$$` or `$tag$...$tag$`.
     DollarQuotedString(DollarQuotedString),
-    /// Triple single quoted strings: Example '''abc'''
-    TripleSingleQuotedString(String),
-    /// Triple double quoted strings: Example """abc"""
-    TripleDoubleQuotedString(String),
     /// e'string value'
     /// for more details.
     EscapedStringLiteral(String),
@@ -182,8 +178,6 @@ impl Value {
         match self {
             Value::SingleQuotedString(s)
             | Value::DoubleQuotedString(s)
-            | Value::TripleSingleQuotedString(s)
-            | Value::TripleDoubleQuotedString(s)
             | Value::SingleQuotedByteStringLiteral(s)
             | Value::DoubleQuotedByteStringLiteral(s)
             | Value::SingleQuotedRawStringLiteral(s)
@@ -224,12 +218,6 @@ impl fmt::Display for Value {
             Value::Number(v, l) => write!(f, "{}{long}", v, long = if *l { "L" } else { "" }),
             Value::DoubleQuotedString(v) => write!(f, "\"{}\"", escape_double_quote_string(v)),
             Value::SingleQuotedString(v) => write!(f, "'{}'", escape_single_quote_string(v)),
-            Value::TripleSingleQuotedString(v) => {
-                write!(f, "'''{v}'''")
-            }
-            Value::TripleDoubleQuotedString(v) => {
-                write!(f, r#""""{v}""""#)
-            }
             Value::DollarQuotedString(v) => write!(f, "{v}"),
             Value::EscapedStringLiteral(v) => write!(f, "E'{}'", escape_escaped_string(v)),
             Value::UnicodeStringLiteral(v) => write!(f, "U&'{}'", escape_unicode_string(v)),

@@ -1,0 +1,361 @@
+//! The operator of the window functions (025 FR-051).
+//!
+//! The algorithm is the original's `WindowAggExec`: the input comes sorted by the keys of the partitions and the
+//! order within them, each partition is cut where its key changes, and each window expression is evaluated over the
+//! rows of the partition, its frames (`ROWS`, `RANGE`, `GROUPS`) computed by the brought window expressions. The
+//! wrapper is the node's: a step reads the rows its budget pays for and holds only the open partition.
+//!
+//! When every expression uses bounded memory (its frame ends a bounded number of rows ahead: running and sliding
+//! aggregates, ranks, `lag`, `lead`), the partition is evaluated by stretches as its rows come (`stream`), each step
+//! paying for its own rows, and the partition is never held whole whatever its size. Otherwise a partition is held
+//! and evaluated in the step that closes it, and one over the operator's limit ends with 146.
+
+use std::collections::VecDeque;
+use std::rc::Rc;
+
+use teseladb_columns::array::ArrayRef;
+use teseladb_columns::compute::concat_batches;
+use teseladb_columns::compute::select::coalesce::BatchCoalescer;
+use teseladb_columns::datatypes::{Field, FieldRef, Schema, SchemaRef};
+use teseladb_columns::record_batch::{RecordBatch, RecordBatchOptions};
+use teseladb_columns::row::{OwnedRow, RowConverter, Rows, SortField};
+use teseladb_sqlplan::common::Result;
+
+use crate::budget::Budget;
+use crate::cut::{rows_bytes, rows_within};
+use crate::error;
+use crate::operator::{Batch, InputId, Inputs, Operator, StatementEnv, Step};
+use crate::physical_expr::PhysicalExpr;
+use crate::physical_expr::window::WindowExpr;
+use crate::window::stream::PartitionStream;
+
+const INPUT: InputId = InputId(0);
+
+/// Evaluates window functions over an input sorted by the keys of their partitions and their order.
+#[derive(Debug)]
+pub struct WindowOperator {
+    exprs: Vec<Rc<dyn WindowExpr>>,
+    partition_by: Vec<Rc<dyn PhysicalExpr>>,
+    input_schema: SchemaRef,
+    schema: SchemaRef,
+    converter: Option<RowConverter>,
+    /// The rows of the open partition and its key.
+    open: Vec<Batch>,
+    open_key: Option<OwnedRow>,
+    held: usize,
+    pending: Option<(Batch, usize)>,
+    ready: VecDeque<Batch>,
+    finished: bool,
+    /// The open partition ended: the next step evaluates it.
+    close_next: bool,
+    /// Whether every expression uses bounded memory, so partitions are evaluated by stretches.
+    streaming: bool,
+    stream: Option<PartitionStream>,
+    coalescer: Option<BatchCoalescer>,
+}
+
+impl WindowOperator {
+    /// The window functions `exprs`, all partitioned by `partition_by`, over an input with `input_schema` sorted by
+    /// the keys of the partitions and then the order of the functions.
+    pub fn try_new(
+        exprs: Vec<Rc<dyn WindowExpr>>,
+        partition_by: Vec<Rc<dyn PhysicalExpr>>,
+        input_schema: SchemaRef,
+    ) -> Result<Self> {
+        let mut fields: Vec<FieldRef> = input_schema.fields().iter().cloned().collect();
+        for expr in &exprs {
+            let field = expr.field()?;
+            fields.push(Rc::new(Field::new(
+                expr.name(),
+                field.data_type().clone(),
+                field.is_nullable(),
+            )));
+        }
+        let converter = if partition_by.is_empty() {
+            None
+        } else {
+            let sort_fields = partition_by
+                .iter()
+                .map(|expr| Ok(SortField::new(expr.data_type(&input_schema)?)))
+                .collect::<Result<Vec<_>>>()?;
+            Some(RowConverter::new(sort_fields)?)
+        };
+        let streaming = exprs.iter().all(|expr| expr.uses_bounded_memory());
+        Ok(Self {
+            streaming,
+            stream: None,
+            coalescer: None,
+            exprs,
+            partition_by,
+            input_schema,
+            schema: Rc::new(Schema::new(fields)),
+            converter,
+            open: Vec::new(),
+            open_key: None,
+            held: 0,
+            pending: None,
+            ready: VecDeque::new(),
+            finished: false,
+            close_next: false,
+        })
+    }
+
+    /// The key of the partition of each row of `batch`; `None` without partitions.
+    fn keys(&self, batch: &RecordBatch) -> Result<Option<Rows>> {
+        let Some(converter) = &self.converter else { return Ok(None) };
+        let columns = self
+            .partition_by
+            .iter()
+            .map(|expr| expr.evaluate(batch)?.into_array(batch.num_rows()))
+            .collect::<Result<Vec<ArrayRef>>>()?;
+        Ok(Some(converter.convert_columns(&columns)?))
+    }
+
+    /// Adds the rows of `slice` to the open partition up to the first row of another partition, and gives how many
+    /// it added: the open partition is then closed by the next step, which starts with its whole budget.
+    fn consume(&mut self, slice: &Batch, env: &StatementEnv) -> Result<usize> {
+        let Some(keys) = self.keys(slice)? else {
+            self.hold(slice.clone(), env)?;
+            return Ok(slice.num_rows());
+        };
+        for row in 0..slice.num_rows() {
+            let key = keys.row(row);
+            match &self.open_key {
+                Some(open) if open.row() == key => {}
+                Some(_) => {
+                    self.hold(slice.slice(0, row), env)?;
+                    return Ok(row);
+                }
+                None => self.open_key = Some(key.owned()),
+            }
+        }
+        self.hold(slice.clone(), env)?;
+        Ok(slice.num_rows())
+    }
+
+    fn hold(&mut self, rows: Batch, env: &StatementEnv) -> Result<()> {
+        if rows.num_rows() == 0 {
+            return Ok(());
+        }
+        self.held += rows.get_array_memory_size();
+        self.open.push(rows);
+        if self.held > env.operator_memory_limit {
+            return Err(error::exceeded_memory_limit(
+                "a partition of a window function does not fit in the memory of the operator",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Evaluates the functions over the open partition and queues its rows with their values.
+    fn close(&mut self, budget: &mut Budget, env: &StatementEnv) -> Result<()> {
+        let open = std::mem::take(&mut self.open);
+        self.held = 0;
+        self.open_key = None;
+        if open.is_empty() {
+            return Ok(());
+        }
+        let partition = concat_batches(&self.input_schema, &open)?;
+        drop(open);
+        let rows = partition.num_rows();
+        // The evaluation of a partition is one call of the brought expressions: charged as units, not cut.
+        budget.charge_units(rows as u64);
+        let mut columns = partition.columns().to_vec();
+        for expr in &self.exprs {
+            columns.push(expr.evaluate(&partition)?);
+        }
+        let options = RecordBatchOptions::new().with_row_count(Some(rows));
+        let out = RecordBatch::try_new_with_options(Rc::clone(&self.schema), columns, &options)?;
+        let mut from = 0;
+        while from < rows {
+            let len = env.batch_rows.min(rows - from);
+            self.ready.push_back(out.slice(from, len));
+            from += len;
+        }
+        Ok(())
+    }
+
+    /// How many of the first rows of `slice` belong to the open partition, which the first row opens if none is.
+    fn open_prefix(&mut self, slice: &Batch) -> Result<usize> {
+        let Some(keys) = self.keys(slice)? else { return Ok(slice.num_rows()) };
+        for row in 0..slice.num_rows() {
+            let key = keys.row(row);
+            match &self.open_key {
+                Some(open) if open.row() == key => {}
+                Some(_) => return Ok(row),
+                None => self.open_key = Some(key.owned()),
+            }
+        }
+        Ok(slice.num_rows())
+    }
+
+    /// Gives the rows the stream answered, coalesced into batches of `batch_rows` rows so they do not depend on the
+    /// budget.
+    fn emit(&mut self, out: Option<Batch>, env: &StatementEnv) -> Result<()> {
+        let Some(out) = out else { return Ok(()) };
+        let coalescer = self
+            .coalescer
+            .get_or_insert_with(|| BatchCoalescer::new(Rc::clone(&self.schema), env.batch_rows));
+        coalescer.push_batch(out)?;
+        while let Some(batch) = coalescer.next_completed_batch() {
+            self.ready.push_back(batch);
+        }
+        Ok(())
+    }
+
+    /// Ends the open partition of the stream: the rows whose frames waited for its end get their values.
+    fn end_stream(&mut self, env: &StatementEnv) -> Result<()> {
+        if let Some(mut stream) = self.stream.take() {
+            let empty = RecordBatch::new_empty(Rc::clone(&self.input_schema));
+            let out = stream.push(&self.exprs, &empty, true)?;
+            self.emit(out, env)?;
+        }
+        self.open_key = None;
+        Ok(())
+    }
+
+    /// The step of an operator whose expressions use bounded memory.
+    fn step_streaming(
+        &mut self,
+        budget: &mut Budget,
+        input: &mut Inputs,
+        env: &StatementEnv,
+    ) -> Result<Step> {
+        loop {
+            if let Some(batch) = self.ready.pop_front() {
+                return Ok(Step::Output(batch));
+            }
+            if self.finished {
+                return Ok(Step::Done);
+            }
+            if self.pending.is_none() {
+                match input.take(INPUT) {
+                    Some(batch) if batch.num_rows() == 0 => continue,
+                    Some(batch) => self.pending = Some((batch, 0)),
+                    None if input.is_finished(INPUT) => {
+                        self.end_stream(env)?;
+                        if let Some(mut coalescer) = self.coalescer.take() {
+                            coalescer.finish_buffered_batch()?;
+                            while let Some(batch) = coalescer.next_completed_batch() {
+                                self.ready.push_back(batch);
+                            }
+                        }
+                        self.finished = true;
+                        continue;
+                    }
+                    None => return Ok(Step::NeedInput(INPUT)),
+                }
+            }
+            if budget.is_exhausted() {
+                return Ok(Step::Yield);
+            }
+            let Some((batch, from)) = self.pending.take() else { continue };
+            let rows = rows_within(&batch, from, budget);
+            if rows == 0 {
+                self.pending = Some((batch, from));
+                return Ok(Step::Yield);
+            }
+            let slice = batch.slice(from, rows);
+            let taken = self.open_prefix(&slice)?;
+            if taken == 0 {
+                // The first row opens another partition: the open one ends first.
+                self.pending = Some((batch, from));
+                self.end_stream(env)?;
+                continue;
+            }
+            budget.charge(taken, rows_bytes(&batch, from, from + taken));
+            let mut stream = match self.stream.take() {
+                Some(stream) => stream,
+                None => PartitionStream::new(
+                    self.exprs.len(),
+                    &self.input_schema,
+                    Rc::clone(&self.schema),
+                ),
+            };
+            let out = stream.push(&self.exprs, &slice.slice(0, taken), false)?;
+            self.stream = Some(stream);
+            self.emit(out, env)?;
+            if from + taken < batch.num_rows() {
+                self.pending = Some((batch, from + taken));
+            }
+        }
+    }
+
+    fn step_inner(
+        &mut self,
+        budget: &mut Budget,
+        input: &mut Inputs,
+        env: &StatementEnv,
+    ) -> Result<Step> {
+        if self.streaming {
+            return self.step_streaming(budget, input, env);
+        }
+        loop {
+            if let Some(batch) = self.ready.pop_front() {
+                return Ok(Step::Output(batch));
+            }
+            if self.finished {
+                return Ok(Step::Done);
+            }
+            if self.close_next {
+                // A partition is closed at the start of a step: its evaluation is the step's work.
+                if budget.spent() > 0 {
+                    return Ok(Step::Yield);
+                }
+                self.close_next = false;
+                self.close(budget, env)?;
+                continue;
+            }
+            if self.pending.is_none() {
+                match input.take(INPUT) {
+                    Some(batch) if batch.num_rows() == 0 => continue,
+                    Some(batch) => self.pending = Some((batch, 0)),
+                    None if input.is_finished(INPUT) => {
+                        if budget.spent() > 0 {
+                            return Ok(Step::Yield);
+                        }
+                        self.finished = true;
+                        self.close(budget, env)?;
+                        continue;
+                    }
+                    None => return Ok(Step::NeedInput(INPUT)),
+                }
+            }
+            if budget.is_exhausted() {
+                return Ok(Step::Yield);
+            }
+            let Some((batch, from)) = self.pending.take() else { continue };
+            let rows = rows_within(&batch, from, budget);
+            if rows == 0 {
+                self.pending = Some((batch, from));
+                return Ok(Step::Yield);
+            }
+            budget.charge(rows, rows_bytes(&batch, from, from + rows));
+            let taken = self.consume(&batch.slice(from, rows), env)?;
+            if taken < rows {
+                self.close_next = true;
+            }
+            if from + taken < batch.num_rows() {
+                self.pending = Some((batch, from + taken));
+            }
+        }
+    }
+}
+
+impl Operator for WindowOperator {
+    fn step(&mut self, budget: &mut Budget, input: &mut Inputs, env: &StatementEnv) -> Step {
+        self.step_inner(budget, input, env).unwrap_or_else(Step::Failed)
+    }
+
+    fn schema(&self) -> SchemaRef {
+        Rc::clone(&self.schema)
+    }
+
+    fn inputs(&self) -> usize {
+        1
+    }
+
+    fn name(&self) -> &'static str {
+        "Window"
+    }
+}

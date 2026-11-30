@@ -80,6 +80,27 @@ fn a_left_join_without_equality_keeps_the_left_rows_without_a_pair() {
 }
 
 #[test]
+fn a_semi_join_without_equality_gives_each_left_row_with_a_pair_once_and_an_anti_join_the_others() {
+    let left: Vec<i64> = (0..100).collect();
+    let right: Vec<i64> = vec![10, 40, 60];
+    for (kind, expected) in [
+        (JoinType::Semi, (0..60).collect::<Vec<i64>>()),
+        (JoinType::Anti, (60..100).collect::<Vec<i64>>()),
+    ] {
+        let (out, stats) =
+            run_with(&env(), &mut join(kind, left.clone(), right.clone(), true), Some(7));
+        assert_eq!(out.first().map(|batch| batch.num_columns()), Some(1), "{kind:?}: left only");
+        let mut got: Vec<i64> = ints(&out, 0).into_iter().flatten().collect();
+        got.sort_unstable();
+        assert_eq!(got, expected, "{kind:?}");
+        assert_eq!(stats.over_budget, 0, "{kind:?}: {stats:?}");
+        assert_contract("semi or anti nested loop", || {
+            join(kind, (0..120).collect(), (0..40).collect(), true)
+        });
+    }
+}
+
+#[test]
 fn a_cross_join_gives_every_pair_with_a_bounded_step() {
     let env = env();
     let (out, stats) = run_with(
