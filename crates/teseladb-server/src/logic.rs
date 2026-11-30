@@ -311,6 +311,9 @@ pub struct NodeLogic {
     archive: crate::node_versions::ArchiveFlags,
     /// The nodes' tags last published for the client workers.
     sent_tags: Option<crate::routes::NodeTags>,
+    /// The Group 0 index at which the cluster's flags of the archive and the SQL (025) were last published: they
+    /// depend on Group 0's state alone, so a tick at the same index computes none of them (FR-084).
+    flags_at: Option<u64>,
     /// The tenants' states last published for the client workers (007 FR-034), and the index of
     /// Group 0 they were read at: they are read again only after Group 0 applies something.
     sent_tenants: Option<(u64, crate::routes::TenantStates)>,
@@ -414,6 +417,7 @@ impl NodeLogic {
             versions_op: None,
             archive: crate::node_versions::ArchiveFlags::default(),
             sent_tags: None,
+            flags_at: None,
             sent_tenants: None,
             create_op: None,
             balance_op: None,
@@ -1083,6 +1087,37 @@ impl NodeLogic {
         }
     }
 
+    /// Publishes the cluster's flags of the cold tier and of the SQL frames for the client workers (core 0, 025 FR-056,
+    /// FR-060, FR-066), once per index Group 0 applied: each reads every node's versions record, so a tick at the same
+    /// index, on a node that receives no SQL, computes none of them (FR-083, FR-084).
+    fn sync_cluster_flags(&mut self) {
+        let (Some(routes), Some(sm)) = (&self.routes, self.group0()) else { return };
+        let applied = sm.applied;
+        if self.flags_at == Some(applied) {
+            return;
+        }
+        routes.publish_archive_ready(teseladb_meta::node_versions::all_archive(sm));
+        routes.publish_archive_unshared(teseladb_meta::node_versions::archive_keys_unshared(sm));
+        routes.publish_archive_encrypts(teseladb_meta::node_versions::any_encrypts(sm));
+        let sql_frames = crate::node_versions::sql_frames(sm);
+        routes.publish_sql_frames(sql_frames);
+        routes.publish_spanned_counts(sql_frames);
+        // `ClearedIndexes` is of the latest format of the archive's commands.
+        let cleared = teseladb_range::command::Command::ClearedIndexes {
+            start: Vec::new(),
+            end: Vec::new(),
+            from: Vec::new(),
+            to: Vec::new(),
+            low: 0,
+            high: 0,
+        };
+        routes.publish_archive_commands(crate::node_versions::reads_range_command(sm, &cleared));
+        if sm.bootstrapped() {
+            routes.publish_cluster_id(sm.cluster_id);
+        }
+        self.flags_at = Some(applied);
+    }
+
     /// Publishes the nodes' tags for the client workers when Group 0's change (core 0, FR-013),
     /// and the cluster's write gates (FR-029).
     fn sync_tags(&mut self) {
@@ -1097,25 +1132,7 @@ impl NodeLogic {
             routes.publish_fcv_limit(limit);
         }
         routes.publish_ordered_ids(crate::node_versions::ordered_ids(sm));
-        routes.publish_archive_ready(teseladb_meta::node_versions::all_archive(sm));
-        routes.publish_archive_unshared(teseladb_meta::node_versions::archive_keys_unshared(sm));
-        routes.publish_archive_encrypts(teseladb_meta::node_versions::any_encrypts(sm));
-        routes.publish_sql_frames(crate::node_versions::sql_frames(sm));
-        // `ClearedIndexes` is of the latest format of the archive's commands.
-        let cleared = teseladb_range::command::Command::ClearedIndexes {
-            start: Vec::new(),
-            end: Vec::new(),
-            from: Vec::new(),
-            to: Vec::new(),
-            low: 0,
-            high: 0,
-        };
-        routes.publish_archive_commands(crate::node_versions::reads_range_command(sm, &cleared));
-        if sm.bootstrapped() {
-            routes.publish_cluster_id(sm.cluster_id);
-        }
         routes.publish_partitions(crate::node_versions::partitions(sm));
-        routes.publish_spanned_counts(crate::node_versions::sql_frames(sm));
         let tags: crate::routes::NodeTags =
             sm.nodes.iter().map(|(id, n)| (*id, n.tags.clone())).collect();
         let applied = sm.applied;
@@ -2132,6 +2149,7 @@ impl CoreLogic for NodeLogic {
         self.announce_tags();
         self.announce_versions();
         self.sync_tags();
+        self.sync_cluster_flags();
         self.create_range();
         self.balance();
         self.reassign_primary();
@@ -2913,6 +2931,41 @@ mod tests {
             answered.is_some()
         });
         assert!(matches!(answered, Some(CatalogAnswer::Done(_))), "{answered:?}");
+    }
+
+    /// 025 FR-083, FR-084: the cluster's flags of the archive and of the SQL frames read every node's versions record,
+    /// so core 0 computes them once per index Group 0 applies, not on every tick: a tick at the same index leaves what
+    /// the workers read as it is, and the next change of Group 0 publishes them again.
+    #[test]
+    fn the_cluster_flags_are_published_once_per_change_of_group0_not_on_every_tick() {
+        use crate::catalog_ops::CatalogAnswer;
+        let mut c = Cluster::new();
+        c.found();
+        c.run_until(|c| c.logic(1).view().bootstrapped);
+        let routes = SharedRoutes::default();
+        c.logic(1).routes = Some(routes.clone());
+        c.run_until(|_| routes.sql_frames());
+        let applied = |c: &mut Cluster| c.logic(1).group0().map(|sm| sm.applied);
+        // A tick in which Group 0 applied nothing: the flag a worker reads stays as it was put.
+        c.run_until(|c| {
+            let before = applied(c);
+            routes.publish_sql_frames(false);
+            c.step();
+            let idle = applied(c) == before;
+            idle && !routes.sql_frames()
+        });
+        assert_eq!(c.logic(1).flags_at, applied(&mut c));
+        let (tx, rx) = channel();
+        let set = CatalogReq::SetSetting { key: b"probe".to_vec(), value: b"1".to_vec() };
+        let now = c.now;
+        c.logic(1).on_message(NodeMsg::Catalog(set, tx), now);
+        let mut answered = None;
+        c.run_until(|_| {
+            answered = rx.try_recv().ok();
+            answered.is_some()
+        });
+        assert!(matches!(answered, Some(CatalogAnswer::Done(_))), "{answered:?}");
+        c.run_until(|_| routes.sql_frames());
     }
 
     #[test]
