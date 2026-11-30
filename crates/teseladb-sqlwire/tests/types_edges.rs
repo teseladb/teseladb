@@ -225,6 +225,25 @@ fn instants_are_read_with_or_without_their_time_fraction_and_offset() {
 }
 
 #[test]
+fn an_instant_past_what_its_microseconds_hold_is_refused_and_never_wrapped() {
+    let at = |text| parse_timestamp(text, UTC);
+    // The last year the protocol's instants reach is read; one past it, or a year of many digits, is refused.
+    assert!(at("294246-12-31 23:59:59").is_some());
+    for bad in [
+        "294247-01-01",
+        "99999999999999999-01-01",
+        "9223372036854775807-01-01 00:00:00",
+        "2026-01-01 00:00:00+99999999999999999:00",
+        "2026-01-01 00:00:00+16",
+        "2026-01-01 00:00:00+05:60",
+    ] {
+        assert_eq!(at(bad), None, "{bad}");
+    }
+    assert_eq!(text_param("99999999999999999-01-01", oid::TIMESTAMPTZ), Err("22023"));
+    assert_eq!(text_param("99999999999999999-01-01", oid::DATE), Err("22023"));
+}
+
+#[test]
 fn decimals_are_read_with_a_sign_a_point_or_neither() {
     assert_eq!(parse_decimal("+1.5"), Some((15, 1)));
     assert_eq!(parse_decimal(".5"), Some((5, 1)));

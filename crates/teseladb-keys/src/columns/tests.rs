@@ -405,8 +405,10 @@ fn a_wide_block_names_more_fields_than_a_narrow_one() {
 #[test]
 fn a_writer_with_the_pieces_off_never_takes_the_path_of_the_pieces() {
     // MQLR row 5: flush and compaction with the pieces off check no piece per field.
+    // Strings within MAX_CELL: a longer one would take a dictionary with the pieces on, and the
+    // bytes of the two paths would differ by design.
     let docs: Vec<Document> =
-        (0..40).map(|i| Document::new().with("a", i).with("s", "x".repeat(80))).collect();
+        (0..40).map(|i| Document::new().with("a", i).with("s", "x".repeat(20))).collect();
     let before = added_with_pieces();
     let plain = built(&docs).unwrap();
     let with_bounds = built_with(bounds_piece(), &docs).unwrap();
@@ -518,6 +520,62 @@ fn a_field_without_a_column_has_no_bounds_and_bad_bounds_refuse_the_block() {
     assert!(ColumnsView::parse(&bad).is_err());
     // Cut short: refused.
     assert!(ColumnsView::parse(&payload[..payload.len() - 1]).is_err());
+}
+
+#[test]
+fn a_block_keeps_its_least_and_greatest_nan_and_the_sign_of_its_zeros() {
+    let negative_nan = f64::from_bits(0xfff8_0000_0000_0001);
+    let positive_nan = f64::from_bits(0x7ff8_0000_0000_0002);
+    let low_positive_nan = f64::from_bits(0x7ff8_0000_0000_0000);
+    let values = [1.5, -0.0, positive_nan, negative_nan, 0.0, low_positive_nan, -2.0];
+    let docs: Vec<Document> = values
+        .iter()
+        .enumerate()
+        .map(|(i, v)| Document::new().with("f", *v).with("z", if i % 2 == 0 { -0.0 } else { 3.0 }))
+        .collect();
+    let payload = built_with(bounds_piece(), &docs).unwrap();
+    let view = ColumnsView::parse(&payload).unwrap();
+    let f = view.bounds("f").unwrap();
+    assert_eq!(f, bounds_of_cells(&view, "f"));
+    assert!(f.nan && f.nans_known());
+    assert_eq!(f.nans, Some((negative_nan.to_bits(), positive_nan.to_bits())));
+    assert_eq!(f.doubles, Some((-2.0, 1.5)));
+    // The zeros keep their sign in the order of the bounds: -0.0 is the least of `z`.
+    let z = view.bounds("z").unwrap();
+    let (lo, hi) = z.doubles.unwrap();
+    assert_eq!((lo.to_bits(), hi.to_bits()), ((-0.0_f64).to_bits(), 3.0_f64.to_bits()));
+    assert!(!z.nan && z.nans.is_none());
+
+    // Bounds that mark a NaN without its bits (an earlier writer) say there is one, not which;
+    // merged with known ones they stay unknown.
+    let mut earlier = Bounds { nan: true, ..Bounds::default() };
+    assert!(!earlier.nans_known());
+    earlier.merge(&f);
+    assert!(earlier.nan && !earlier.nans_known());
+    let mut known = Bounds::default();
+    known.merge(&f);
+    assert_eq!(known.nans, f.nans);
+    known.merge(&Bounds { nan: true, ..Bounds::default() });
+    assert!(!known.nans_known());
+
+    // NaNs written that are not NaNs, or out of order: refused.
+    let mut bad = payload.clone();
+    // The section ends `2 · kinds · doubles · nans` for `f`, then `1 · kinds · doubles` for `z`.
+    let z_at = payload.len() - 18;
+    let tag = z_at - 34;
+    assert_eq!((payload[tag], payload[tag + 1], payload[z_at]), (2, 2 | 4, 1));
+    let nans_at = {
+        let mut at = tag + 1;
+        let read = Bounds::get(&payload, &mut at, true).unwrap();
+        assert_eq!(read, f);
+        at - 16
+    };
+    bad[nans_at..nans_at + 8].copy_from_slice(&1.0_f64.to_bits().to_le_bytes());
+    assert!(ColumnsView::parse(&bad).is_err());
+    let mut swapped = payload.clone();
+    swapped[nans_at..nans_at + 8].copy_from_slice(&positive_nan.to_bits().to_le_bytes());
+    swapped[nans_at + 8..nans_at + 16].copy_from_slice(&negative_nan.to_bits().to_le_bytes());
+    assert!(ColumnsView::parse(&swapped).is_err());
 }
 
 /// The cells of a block, whichever way the column keeps its values (MQL review, row 3: which way

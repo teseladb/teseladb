@@ -254,8 +254,8 @@ impl<'a> ColumnsView<'a> {
     }
 }
 
-/// The bounds section: for each of `fields`, in order, none (0) or its [`Bounds`] (1); a field
-/// without a column has none.
+/// The bounds section: for each of `fields`, in order, none (0) or its [`Bounds`] (1), or its
+/// bounds with their least and greatest NaN (2); a field without a column has none.
 fn field_bounds(
     b: &[u8],
     at: &mut usize,
@@ -265,7 +265,9 @@ fn field_bounds(
     for f in fields {
         match *take(b, at, 1)?.first().ok_or(BadColumns)? {
             0 => out.push(None),
-            1 if !matches!(f.column, Column::Without) => out.push(Some(Bounds::get(b, at)?)),
+            tag @ (1 | 2) if !matches!(f.column, Column::Without) => {
+                out.push(Some(Bounds::get(b, at, tag == 2)?));
+            }
             _ => return Err(BadColumns),
         }
     }

@@ -555,6 +555,10 @@ pub fn status() -> Document {
             let (replicas, leaders) = crate::sql_host::pieces_away_by_source();
             Document::new().with("replicas", count(replicas)).with("leaders", count(leaders))
         })
+        // The keyed cuts this node's statements opened again after a node fell (FR-055), and the partitions a test
+        // held before their end (`sql_stage::hold_feeding_partitions`).
+        .with("cutsReopened", count(crate::sql_dist::keyed_cuts_reopened()))
+        .with("partitionsHeld", count(crate::sql_stage::feeding_partitions_held()))
         .with("spillBytes", count(spilled_by_operator().values().sum()))
         .with("spillFiles", count(spill_files()))
         .with("memoryBytes", count(SHARD_MEMORY.iter().map(|m| m.load(Ordering::Relaxed)).sum()))

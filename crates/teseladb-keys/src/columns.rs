@@ -10,7 +10,7 @@
 //! extension := paths(varint) · path*                            with flag bit 1
 //! path      := steps(varint) · name(bytes)* · present · values(BSON document)
 //! bounds    := field_bounds*  (one for each field, in its order) with flag bit 4
-//! field_bounds := 0  (a field without a column) | 1 · Bounds
+//! field_bounds := 0  (a field without a column) | 1 · Bounds | 2 · Bounds · nans  (with a NaN)
 //! ```
 //!
 //! Flag bit 4 (025, `min` and `max` from the blocks): the bounds of each field's values, type by
@@ -561,7 +561,7 @@ impl ColumnsBuilder {
                 match b {
                     None => out.push(0),
                     Some(b) => {
-                        out.push(1);
+                        out.push(if b.with_nans() { 2 } else { 1 });
                         b.put(&mut out);
                     }
                 }

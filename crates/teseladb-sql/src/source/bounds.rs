@@ -6,16 +6,19 @@
 //! | column      | takes                                  | from the bounds                        |
 //! |-------------|----------------------------------------|----------------------------------------|
 //! | `Int64`     | 32- and 64-bit integers                | the integers'                          |
-//! | `Float64`   | doubles and integers (as doubles)      | both, unless a NaN or a zero decides   |
+//! | `Float64`   | doubles and integers (as doubles)      | both, and the NaNs, without decimals   |
 //! | `Timestamp` (milliseconds) | dates                   | the dates'                             |
 //! | `Boolean`   | booleans                               | the booleans'                          |
 //! | `Utf8`      | strings, and numbers as their text     | the strings', when no number is there  |
 //!
 //! Every conversion it uses keeps the order (an integer as a double never goes past a greater
-//! one), so the least value of a column is the least of the converted least values. Any other
-//! type of column, a NaN among the doubles (its place in the order is the kernel's), a least or
-//! greatest double that is a zero (two zeros differ only by sign, which the order of the kernel may
-//! not see) and a text column over numbers give no answer: the caller reads the rows.
+//! one), so the least value of a column is the least of the converted least values. `min` and
+//! `max` order doubles as [`f64::total_cmp`] does (`-0.0` before `0.0`, a NaN with its sign bit
+//! below every number and one without it above them), and so do the bounds, which keep the sign
+//! of a zero and the least and greatest NaN: a `Float64` column is answered with its zeros and
+//! NaNs. Any other type of column, a NaN marked without its bits (bounds of an earlier writer), a
+//! decimal under a `Float64` column and a text column over numbers give no answer: the caller
+//! reads the rows.
 
 use std::rc::Rc;
 
@@ -36,7 +39,9 @@ pub fn min_max(data_type: &DataType, bounds: &Bounds) -> Option<(ArrayRef, Array
             Some((Rc::new(Int64Array::from(vec![lo])), Rc::new(Int64Array::from(vec![hi]))))
         }
         DataType::Float64 => {
-            if bounds.nan {
+            // A NaN the bounds mark without its bits, or a decimal (the decoder takes its nearest
+            // double, which the bounds do not keep): the bounds cannot say.
+            if !bounds.nans_known() || bounds.decimals {
                 return None;
             }
             // Integers as the decoder converts them.
@@ -45,17 +50,15 @@ pub fn min_max(data_type: &DataType, bounds: &Bounds) -> Option<(ArrayRef, Array
                 reason = "the decoder converts a 64-bit integer to a double the same way"
             )]
             let ints = bounds.ints.map(|(lo, hi)| (lo as f64, hi as f64));
-            let both = match (bounds.doubles, ints) {
-                (Some((a, b)), Some((c, d))) => Some((
-                    if c.total_cmp(&a).is_lt() { c } else { a },
-                    if b.total_cmp(&d).is_lt() { d } else { b },
-                )),
-                (one, other) => one.or(other),
-            };
-            if both.is_some_and(|(lo, hi)| lo == 0.0 || hi == 0.0) {
-                return None;
-            }
-            let (lo, hi) = split(both);
+            let nans = bounds.nans.map(|(lo, hi)| (f64::from_bits(lo), f64::from_bits(hi)));
+            let all =
+                [bounds.doubles, ints, nans].into_iter().flatten().reduce(|(a, b), (c, d)| {
+                    (
+                        if c.total_cmp(&a).is_lt() { c } else { a },
+                        if b.total_cmp(&d).is_lt() { d } else { b },
+                    )
+                });
+            let (lo, hi) = split(all);
             Some((Rc::new(Float64Array::from(vec![lo])), Rc::new(Float64Array::from(vec![hi]))))
         }
         DataType::Timestamp(TimeUnit::Millisecond, zone) => {
@@ -177,6 +180,42 @@ mod tests {
         assert_eq!(one::<StringArray>(&hi).value(0), max_string(col).unwrap());
     }
 
+    /// The bits of the one value of a `Float64` array of one row.
+    fn bits(a: &ArrayRef) -> u64 {
+        one::<Float64Array>(a).value(0).to_bits()
+    }
+
+    #[test]
+    fn a_double_column_s_bounds_follow_the_total_order_through_nans_and_both_zeros() {
+        let negative_nan = f64::from_bits(0xfff8_0000_0000_0003);
+        let positive_nan = f64::from_bits(0x7ff8_0000_0000_0001);
+        let cases: Vec<Vec<Value>> = vec![
+            // Both zeros, a zero at each end, integers among them.
+            vec![Value::Double(-0.0), Value::Double(0.0), Value::Int32(0)],
+            vec![Value::Double(0.0), Value::Double(2.5)],
+            vec![Value::Double(-3.0), Value::Double(-0.0)],
+            vec![Value::Int64(0), Value::Double(-0.0)],
+            // NaNs of both signs, alone and among numbers and zeros.
+            vec![Value::Double(f64::NAN), Value::Double(1.0)],
+            vec![Value::Double(negative_nan), Value::Double(-0.0), Value::Int32(7)],
+            vec![Value::Double(negative_nan), Value::Double(positive_nan), Value::Double(f64::NAN)],
+            vec![Value::Double(positive_nan), Value::Null],
+            vec![Value::Double(f64::INFINITY), Value::Double(f64::NAN), Value::Double(-0.0)],
+        ];
+        for values in cases {
+            let (batch, b) = decoded(&values, &DataType::Float64);
+            let (lo, hi) = min_max(&DataType::Float64, &b).expect("the bounds can say");
+            // The oracle: the kernels over the decoded column, which order doubles totally.
+            let col = one::<Float64Array>(batch.column(0));
+            let (want_lo, want_hi) = (min(col).unwrap(), max(col).unwrap());
+            assert_eq!(
+                (bits(&lo), bits(&hi)),
+                (want_lo.to_bits(), want_hi.to_bits()),
+                "{values:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_column_without_values_has_null_bounds_and_what_the_bounds_cannot_say_gives_none() {
         let (_, b) = decoded(&[Value::String("x".into()), Value::Null], &DataType::Int64);
@@ -185,11 +224,11 @@ mod tests {
         // Numbers in a text column become their text: their order is not the text's.
         let (_, b) = decoded(&[Value::Int32(10), Value::Int32(9)], &DataType::Utf8);
         assert!(min_max(&DataType::Utf8, &b).is_none());
-        // A NaN, or a zero at a bound, among the doubles.
-        let (_, b) = decoded(&[Value::Double(f64::NAN), Value::Double(1.0)], &DataType::Float64);
-        assert!(min_max(&DataType::Float64, &b).is_none());
-        let (_, b) = decoded(&[Value::Double(-0.0), Value::Double(1.0)], &DataType::Float64);
-        assert!(min_max(&DataType::Float64, &b).is_none());
+        // A NaN marked without its bits (bounds of an earlier writer), a decimal under doubles.
+        let earlier = Bounds { nan: true, doubles: Some((1.0, 2.0)), ..Bounds::default() };
+        assert!(min_max(&DataType::Float64, &earlier).is_none());
+        let decimal = Bounds { decimals: true, doubles: Some((1.0, 2.0)), ..Bounds::default() };
+        assert!(min_max(&DataType::Float64, &decimal).is_none());
         // A type of column the bounds keep nothing for.
         assert!(min_max(&DataType::Binary, &Bounds::default()).is_none());
         let micros = DataType::Timestamp(TimeUnit::Microsecond, None);
