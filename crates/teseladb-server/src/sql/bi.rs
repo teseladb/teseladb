@@ -108,7 +108,18 @@ impl BiEngine {
         text: &str,
         params: Vec<Value>,
     ) -> Result<Started, Failure> {
-        let mut command = ports::command(text, params, None, Some(self.lsid));
+        self.run_with_batch(session, text, params, None)
+    }
+
+    /// Runs `text` with `params` as the `sql` command, its first batch of `first_batch` rows when given.
+    fn run_with_batch(
+        &mut self,
+        session: &SessionInfo,
+        text: &str,
+        params: Vec<Value>,
+        first_batch: Option<i64>,
+    ) -> Result<Started, Failure> {
+        let mut command = ports::command(text, params, first_batch, Some(self.lsid));
         if let Some(ms) = self.timeout_ms {
             command.push("maxTimeMS", i64::try_from(ms).unwrap_or(i64::MAX));
         }
@@ -295,7 +306,20 @@ impl Engine for BiEngine {
                     columns: Some(bi_columns(&started.columns)),
                 });
             }
-            // A query the wrapping does not take (two columns of one name): run as it is below.
+            // A query the wrapping does not take (two columns of one name, as a join of two tables with an `id`
+            // each gives): with parameters, it is planned as it is with NULL for each and a first batch of no rows,
+            // and closed. A `NoData` here would leave the client without the description of the rows its
+            // `Execute` sends, which the drivers refuse.
+            if count > 0 {
+                let nulls = vec![Value::Null; count];
+                if let Ok(mut started) = self.run_with_batch(session, sql, nulls, Some(0)) {
+                    started.cursor.close(&mut *self.exec.borrow_mut());
+                    let columns =
+                        (!started.columns.is_empty()).then(|| bi_columns(&started.columns));
+                    return Ok(Description { param_types, columns });
+                }
+            }
+            // Without parameters it runs as it is below.
         }
         if count > 0 {
             // Without its parameters it cannot run: its rows are described when it runs.

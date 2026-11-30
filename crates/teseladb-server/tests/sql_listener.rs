@@ -418,6 +418,39 @@ fn discard_all_takes_the_variables_back_to_the_start_and_the_timeout_holds() {
     node.stop();
 }
 
+/// A query with parameters whose columns share a name (a join of two tables with an `id` each) is described with
+/// its columns, not `NoData`: the drivers refuse rows that come without their description.
+#[test]
+fn a_query_with_parameters_and_columns_of_one_name_is_described_with_its_columns() {
+    let pki = pki();
+    let node = node(&pki, TlsMode::RequireTls, 1_000);
+    let mut bi = Bi::connect(node.sql_addrs()[0], &pki, true).unwrap();
+    assert!(signed_in(&bi.login(USER, PASSWORD)));
+    let query = "SELECT a.x, b.x FROM (VALUES (1)) AS a(x), (VALUES (2)) AS b(x) WHERE a.x = $1";
+    bi.send(&[
+        Frontend::Parse { name: "s".to_owned(), query: query.to_owned(), param_types: vec![20] },
+        Frontend::Describe {
+            target: teseladb_sqlwire::messages::Target::Statement,
+            name: "s".to_owned(),
+        },
+        Frontend::Bind {
+            portal: String::new(),
+            statement: "s".to_owned(),
+            param_formats: Vec::new(),
+            params: vec![Some(b"1".to_vec())],
+            result_formats: Vec::new(),
+        },
+        Frontend::Execute { portal: String::new(), max_rows: 0 },
+        Frontend::Sync,
+    ]);
+    let answer = bi.until_ready();
+    assert_eq!(sqlstate(&answer), None, "{answer:?}");
+    assert!(!answer.contains(&Backend::NoData), "{answer:?}");
+    assert_eq!(column_names(&answer).len(), 2, "{answer:?}");
+    assert_eq!(rows(&answer), vec![vec![Some("1".to_owned()), Some("2".to_owned())]], "{answer:?}");
+    node.stop();
+}
+
 #[test]
 fn with_sql_off_a_statement_answers_feature_not_supported() {
     let pki = pki();
