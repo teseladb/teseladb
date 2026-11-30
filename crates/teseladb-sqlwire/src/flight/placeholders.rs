@@ -119,7 +119,10 @@ fn code_of(text: &str) -> Code {
 }
 
 /// `text` with each `?` outside quotes and comments as `$1`, `$2`… in order and each `??` as an operator `?`; the
-/// same text when it numbers its parameters already or has no `?`.
+/// same text when it numbers its parameters already or has no `?` that stands as a placeholder.
+///
+/// A `?` right after a name's character or a `$` (`a?`, `x$?`, `10?`) is not a token of its own, as the node's SQL
+/// reads it: it belongs to that token or to an operator there, and it stays, with the `?` that follow it.
 #[must_use]
 pub fn numbered(text: &str) -> Cow<'_, str> {
     let Code { ranges, numbered: numbers_already } = code_of(text);
@@ -130,12 +133,21 @@ pub fn numbered(text: &str) -> Cow<'_, str> {
     }
     let mut out = String::with_capacity(text.len() + 8);
     let mut number = 0usize;
+    let mut changed = false;
     let mut copied = 0;
     for &(start, end) in &ranges {
         out.push_str(&text[copied..start]);
         let mut i = start;
         while i < end {
+            if b[i] == b'?' && i > 0 && is_word_byte(b[i - 1]) {
+                // Glued to the token before it: this `?` and those right after it stay.
+                let run = b[i..end].iter().take_while(|c| **c == b'?').count();
+                out.push_str(&text[i..i + run]);
+                i += run;
+                continue;
+            }
             if b[i] == b'?' {
+                changed = true;
                 if b.get(i + 1) == Some(&b'?') && i + 1 < end {
                     out.push('?');
                     i += 2;
@@ -153,6 +165,9 @@ pub fn numbered(text: &str) -> Cow<'_, str> {
             i = next;
         }
         copied = end;
+    }
+    if !changed {
+        return Cow::Borrowed(text);
     }
     out.push_str(&text[copied..]);
     Cow::Owned(out)
@@ -207,6 +222,16 @@ mod tests {
         // A doubled quote inside a quote, and a name ending in E before a quote, are not escape strings.
         assert_eq!(numbered("SELECT 'it''s ?', ?"), "SELECT 'it''s ?', $1");
         assert_eq!(numbered("SELECT name'\\', ?"), "SELECT name'\\', $1");
+    }
+
+    #[test]
+    fn a_question_mark_glued_to_a_name_or_a_dollar_is_part_of_that_token() {
+        // After a name's character or a `$`, the `?` is the token's or an operator's, never a placeholder.
+        assert_eq!(numbered("SELECT a? FROM t WHERE b = ?"), "SELECT a? FROM t WHERE b = $1");
+        assert_eq!(numbered("SELECT x$?, c??, 10?, ñ?, ?"), "SELECT x$?, c??, 10?, ñ?, $1");
+        assert!(matches!(numbered("SELECT a?, b??"), Cow::Borrowed(_)));
+        // After a quote, a bracket or a space it stands alone.
+        assert_eq!(numbered("SELECT f(?), '?'?, (?)"), "SELECT f($1), '?'$2, ($3)");
     }
 
     #[test]

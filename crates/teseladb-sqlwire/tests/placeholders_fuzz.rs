@@ -2,7 +2,8 @@
 //! text (025 FR-092): statements put together from pieces whose answer is known (placeholders, escaped
 //! operators, quotes, escape strings, dollar quotes, quoted names, comments that nest or end at the line), and
 //! any text at all. The mapper never panics; a statement of pieces comes out as its pieces say; a statement that
-//! numbers its parameters already, or has no `?` outside quotes and comments, comes out as it went in.
+//! numbers its parameters already, or has no `?` outside quotes and comments, comes out as it went in; and a `?`
+//! glued to a name's character or a `$` (`a?`, `x$?`, `c??`) is that token's, never a placeholder.
 //!
 //! By default a fixed number of inputs from fixed seeds; `TESELADB_FUZZ_SECS=<n>` runs `n` seconds with seeds that
 //! change every batch (`scripts/fuzz-sql-24h.sh`), and `TESELADB_FUZZ_SEED` replays one seed.
@@ -16,8 +17,14 @@ use teseladb_sqlwire::flight::placeholders::numbered;
 
 const CASES: u64 = if cfg!(miri) { 200 } else { 100_000 };
 
-/// Pieces that the mapper leaves as they are wherever they stand.
-const KEPT: [&str; 22] = [
+/// Pieces that the mapper leaves as they are wherever they stand: a `?` glued to a name's character or a `$` is
+/// that token's, not a placeholder.
+const KEPT: [&str; 27] = [
+    "a?",
+    "x$?",
+    "c??",
+    "10?",
+    "ñ?",
     "SELECT",
     "FROM t",
     "WHERE",
@@ -122,8 +129,20 @@ fn any_text_is_numbered_without_a_panic_and_left_as_it_is_without_a_question_mar
         |rng: &mut StdRng| {
             let text = random_text(rng);
             let out = numbered(&text);
-            if !text.contains('?') {
-                assert!(matches!(out, Cow::Borrowed(_)), "{text:?}");
+            // When every run of `?` starts right after a name's character or a `$`, none is a placeholder.
+            let word = |p: char| {
+                p.is_ascii_alphanumeric() || matches!(p, '_' | '$' | '#' | '@') || !p.is_ascii()
+            };
+            let mut previous: Option<char> = None;
+            let mut glued = true;
+            for c in text.chars() {
+                if c == '?' && previous != Some('?') && !previous.is_some_and(word) {
+                    glued = false;
+                }
+                previous = Some(c);
+            }
+            if glued {
+                assert!(matches!(out, Cow::Borrowed(_)), "{text:?} gave {out:?}");
             }
             match &out {
                 Cow::Borrowed(same) => assert_eq!(*same, text),
