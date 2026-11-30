@@ -251,6 +251,15 @@ impl NaiveDateTime {
     }
 }
 
+/// A date and time written as `2020-01-02T03:04:05`, with a fraction of a second or without.
+impl std::str::FromStr for NaiveDateTime {
+    type Err = ParseError;
+
+    fn from_str(text: &str) -> Result<Self, ParseError> {
+        Self::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%.f")
+    }
+}
+
 impl DateTime<FixedOffset> {
     /// The instant a text is by a pattern that reads its offset, or its count of seconds from 1970.
     ///

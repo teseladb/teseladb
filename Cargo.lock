@@ -450,6 +450,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "teseladb-sqlfn"
+version = "0.1.0"
+dependencies = [
+ "teseladb-columns",
+ "teseladb-crypto",
+ "teseladb-hash",
+ "teseladb-mql",
+ "teseladb-names",
+ "teseladb-sqlparse",
+ "teseladb-sqlplan",
+ "teseladb-sqltest",
+ "teseladb-tz",
+]
+
+[[package]]
 name = "teseladb-sqlparse"
 version = "0.1.0"
 dependencies = [
