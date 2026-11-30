@@ -950,6 +950,23 @@ fn a_restored_cluster_reads_the_original_objects_and_never_deletes_them() {
     let _ = std::fs::remove_dir_all(&out);
 }
 
+/// The node's `/metrics` at `at` as text.
+#[cfg(target_os = "linux")]
+fn metrics_text(at: &str) -> String {
+    use teseladb_server::admin_http::{Method, request};
+    let (status, body) = request(at, Method::Get, "/metrics", b"").expect("the metrics");
+    assert_eq!(status, 200);
+    String::from_utf8(body).expect("text")
+}
+
+/// The value of the sample `name` (with its labels) of `text`.
+#[cfg(target_os = "linux")]
+fn sample_of(text: &str, name: &str) -> f64 {
+    text.lines()
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.trim().parse().ok())
+        .unwrap_or_else(|| panic!("{name} in {text}"))
+}
+
 /// The sample `name{collection="app.<coll>"}` of the node's `/metrics` at `at`, or `None` while it has none.
 #[cfg(target_os = "linux")]
 fn collection_sample(at: &str, name: &str, coll: &str) -> Option<f64> {
@@ -1000,6 +1017,41 @@ fn the_metrics_give_each_collection_s_archive_and_what_it_released() {
     let refused =
         collection_sample(&at, "teseladb_archive_frozen_writes_total", "metered").expect("refused");
     assert!(refused >= 1.0, "the refused write was not counted: {refused}");
+    // The job's figures and the store's requests (a `file://` store counts its requests too), with their labels.
+    let text = metrics_text(&at);
+    let job = |figure: &str| {
+        sample_of(&text, &format!("teseladb_archive_job_total{{figure=\"{figure}\"}}"))
+    };
+    assert!(job("filesWritten") >= files, "{text}");
+    assert!(job("rowsWritten") >= 5.0, "{text}");
+    assert!(job("releases") >= 1.0, "{text}");
+    assert_eq!(job("storeErrors"), 0.0, "{text}");
+    let puts = sample_of(&text, "teseladb_objstore_requests_total{op=\"put\",result=\"ok\"}")
+        + sample_of(
+            &text,
+            "teseladb_objstore_requests_total{op=\"complete_upload\",result=\"ok\"}",
+        );
+    assert!(puts >= files, "each file went to the store: {text}");
+    let timed = sample_of(&text, "teseladb_objstore_request_micros_count{op=\"put\"}")
+        + sample_of(&text, "teseladb_objstore_request_micros_count{op=\"complete_upload\"}");
+    assert!(timed >= files, "each request is timed: {text}");
+    assert!(
+        text.lines()
+            .any(|l| l
+                .starts_with("teseladb_objstore_request_micros_bucket{op=\"put\",le=\"+Inf\"} ")),
+        "{text}"
+    );
+    let r = c.run("admin", Document::new().with("serverStatus", 1_i32));
+    let Some(Value::Document(archive)) = r.get("archive") else { panic!("no archive in {r:?}") };
+    let rows = match archive.get("rowsWritten") {
+        Some(Value::Int64(n)) => *n,
+        other => panic!("rowsWritten is {other:?} in {archive:?}"),
+    };
+    assert!(rows >= 5, "{archive:?}");
+    assert!(
+        archive.get("filesWritten").is_some() && archive.get("storeErrors").is_some(),
+        "{archive:?}"
+    );
     drop(node);
     let _ = std::fs::remove_dir_all(&dir);
 }

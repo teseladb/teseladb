@@ -205,12 +205,12 @@ impl FlightPort {
 static OPEN: AtomicUsize = AtomicUsize::new(0);
 static TAKEN: AtomicUsize = AtomicUsize::new(0);
 
-/// The lines of `/metrics` of the port's connections (FR-086).
-pub fn metrics(out: &mut String) {
-    use std::fmt::Write;
-    let (open, taken) = (OPEN.load(Ordering::Relaxed), TAKEN.load(Ordering::Relaxed));
-    let _ = writeln!(out, "teseladb_sql_connections{{port=\"flight\"}} {open}");
-    let _ = writeln!(out, "teseladb_sql_connections_total{{port=\"flight\"}} {taken}");
+/// The port's connections open now and those it took since the node started (FR-086:
+/// `teseladb_sql_connections{port="flight"}`, `teseladb_sql_connections_total{port="flight"}`, written by
+/// [`super::metrics::render`]).
+#[must_use]
+pub fn connections() -> (usize, usize) {
+    (OPEN.load(Ordering::Relaxed), TAKEN.load(Ordering::Relaxed))
 }
 
 /// A connection counted among the open ones while it lives.

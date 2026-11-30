@@ -213,3 +213,148 @@ fn the_exchange_between_cores_its_credit_waits_and_the_fragments_ended_show_in_t
     }
     node.stop();
 }
+
+/// `serverStatus.sql.<field>` of the node `c` talks to.
+fn sql_status(c: &mut Client, field: &str) -> i64 {
+    let r = c.run("admin", Document::new().with("serverStatus", 1_i32));
+    let Some(teseladb_bson::Value::Document(sql)) = r.get("sql") else { panic!("no sql in {r:?}") };
+    match sql.get(field) {
+        Some(teseladb_bson::Value::Int64(n)) => *n,
+        Some(teseladb_bson::Value::Int32(n)) => i64::from(*n),
+        other => panic!("sql.{field} is {other:?}"),
+    }
+}
+
+/// 025 FR-086 (`contracts/options-metrics.md`): a value that does not fit the type its schema gives its column counts
+/// once in `teseladb_sql_schema_mismatches_total{db,collection}` of its table and in `serverStatus.sql`, on a node of
+/// one core (the command's scan) and on one of four (the leaf fragments of its cores); the kinds of
+/// `teseladb_sql_blocks_total` are there beside them, and `serverStatus.sql` gives its memory and spill files.
+#[test]
+fn the_values_that_do_not_fit_their_column_count_under_their_table_in_the_metrics() {
+    for cores in [1, 4] {
+        let cfg = NodeConfig {
+            cores: Some(cores),
+            admin_listen: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+            ..config(Vec::new())
+        };
+        let node = Node::start(cfg, DiskPlace::Memory, None).expect("a node");
+        assert!(node.wait_ready(READY));
+        let mut c = Client::new(&node);
+        // One document in ten holds a string where the schema says a 32-bit integer.
+        let documents = teseladb_bson::Value::Array(
+            (0..2_000)
+                .map(|i| {
+                    let doc = Document::new().with("_id", i);
+                    teseladb_bson::Value::Document(match i % 10 {
+                        0 => doc.with("v", "not a number"),
+                        _ => doc.with("v", i),
+                    })
+                })
+                .collect(),
+        );
+        assert!(ok(&c.run(DB, Document::new().with("insert", "odd").with("documents", documents))));
+        let schema = Document::new().with("version", 1_i32).with(
+            "jsonSchema",
+            Document::new().with("bsonType", "object").with(
+                "properties",
+                Document::new().with("v", Document::new().with("bsonType", "int")),
+            ),
+        );
+        let r = c.run(DB, Document::new().with("sqlSetSchema", "odd").with("schema", schema));
+        assert!(ok(&r), "{r:?}");
+        let admin = node.admin_addr().expect("the admin port").to_string();
+        let series =
+            format!("teseladb_sql_schema_mismatches_total{{db=\"{DB}\",collection=\"odd\"}}");
+        let before = metrics(&admin);
+        let had = before
+            .lines()
+            .find_map(|l| l.strip_prefix(&series)?.strip_prefix(' ')?.parse::<f64>().ok());
+        let status_before = sql_status(&mut c, "schemaMismatches");
+        let r = c.run(DB, Document::new().with("sql", "SELECT count(v) AS n FROM odd"));
+        assert!(ok(&r), "{r:?}");
+        let first = common::batch(&r, "firstBatch");
+        let Some(teseladb_bson::Value::Document(row)) = first.first() else { panic!("{r:?}") };
+        let n = match row.get("n") {
+            Some(teseladb_bson::Value::Int64(n)) => *n,
+            Some(teseladb_bson::Value::Int32(n)) => i64::from(*n),
+            other => panic!("n is {other:?}"),
+        };
+        assert_eq!(n, 1_800, "{cores} cores: a value that does not fit reads as NULL");
+        let after = metrics(&admin);
+        let grew = sample(&after, &series) - had.unwrap_or(0.0);
+        assert!(grew >= 200.0, "{cores} cores: {grew} values counted of 200: {after}");
+        assert!(sql_status(&mut c, "schemaMismatches") - status_before >= 200, "{cores} cores");
+        for kind in ["columns", "rows", "pruned"] {
+            let line = format!("teseladb_sql_blocks_total{{kind=\"{kind}\"}}");
+            assert!(sample(&after, &line) >= 0.0, "{line} in {after}");
+        }
+        assert!(sql_status(&mut c, "memoryBytes") >= 0);
+        assert!(sql_status(&mut c, "spillFiles") >= 0);
+        node.stop();
+    }
+}
+
+/// 025 FR-034, FR-086: with a step budget of one microsecond and a memory limit of 4 KiB, a sort of 2,000 documents
+/// takes steps over its budget and spills; `/metrics` names them by shard and operator and by operator, beside the
+/// gauges of the statements running and queued, of the spill files and of the shards' memory.
+#[test]
+fn the_steps_over_budget_and_what_a_statement_spills_show_in_the_metrics_by_operator() {
+    let cfg = NodeConfig {
+        cores: Some(1),
+        admin_listen: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+        ..config(Vec::new())
+    };
+    let node = Node::start(cfg, DiskPlace::Memory, None).expect("a node");
+    assert!(node.wait_ready(READY));
+    let mut c = Client::new(&node);
+    let insert = Document::new().with("insert", "heavy").with("documents", docs(0..2000));
+    assert!(ok(&c.run(DB, insert)));
+    for (name, value) in [("sqlStepBudgetMicros", 1_i64), ("sqlStatementMemoryLimitBytes", 4 << 10)]
+    {
+        assert!(
+            ok(&c.run("admin", Document::new().with("setParameter", 1_i32).with(name, value))),
+            "{name}"
+        );
+    }
+    let admin = node.admin_addr().expect("the admin port").to_string();
+    let over = |text: &str| -> f64 {
+        text.lines()
+            .filter(|l| l.starts_with("teseladb_sql_steps_over_budget_total{shard=\""))
+            .map(value)
+            .sum()
+    };
+    let spilled = |text: &str| -> f64 {
+        text.lines()
+            .filter(|l| l.starts_with("teseladb_sql_spill_bytes_total{operator=\""))
+            .map(value)
+            .sum()
+    };
+    let before = metrics(&admin);
+    let r = c.run(
+        DB,
+        Document::new()
+            .with("sql", "SELECT _id, v FROM heavy ORDER BY v DESC")
+            .with("batchSize", 2000),
+    );
+    assert!(ok(&r), "{r:?}");
+    assert_eq!(common::batch(&r, "firstBatch").len(), 2000);
+    let after = metrics(&admin);
+    assert!(over(&after) > over(&before), "no step passed a budget of 1 µs: {after}");
+    let line = after
+        .lines()
+        .find(|l| l.starts_with("teseladb_sql_steps_over_budget_total{shard=\""))
+        .expect("a step over its budget");
+    assert!(!label(line, "shard").is_empty() && !label(line, "operator").is_empty(), "{line}");
+    assert!(spilled(&after) > spilled(&before), "the sort over 4 KiB did not spill: {after}");
+    // The process's other tests may run statements now: the gauges are read for their form, not their rest.
+    for gauge in [
+        "teseladb_sql_statements_running",
+        "teseladb_sql_statements_queued",
+        "teseladb_sql_spill_files",
+    ] {
+        assert!(after.lines().any(|l| l == format!("# TYPE {gauge} gauge")), "{gauge} in {after}");
+        assert!(sample(&after, gauge) >= 0.0, "{gauge} in {after}");
+    }
+    assert!(after.lines().any(|l| l == "# TYPE teseladb_sql_memory_bytes gauge"), "{after}");
+    node.stop();
+}

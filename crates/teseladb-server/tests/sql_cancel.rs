@@ -217,6 +217,8 @@ fn a_client_that_leaves_the_arrow_stream_ends_its_statement(at: SocketAddr) {
          Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
         body.len()
     );
+    let (rest_killed, wire_killed) =
+        (metrics::killed_of(metrics::Port::Rest), metrics::killed_of(metrics::Port::Wire));
     let mut s = TcpStream::connect(at).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
     s.write_all(head.as_bytes()).unwrap();
@@ -232,6 +234,10 @@ fn a_client_that_leaves_the_arrow_stream_ends_its_statement(at: SocketAddr) {
     let made = cursor::rows_produced();
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(cursor::rows_produced(), made, "nothing more is computed for it");
+    // `teseladb_sql_statements_total{port="rest",result="killed"}` (FR-086): the statement came by REST, whose
+    // cursor is the `sql` command's, and counts under its port, not under the drivers' one.
+    assert_eq!(metrics::killed_of(metrics::Port::Rest), rest_killed + 1);
+    assert_eq!(metrics::killed_of(metrics::Port::Wire), wire_killed);
 }
 
 #[cfg(target_os = "linux")]

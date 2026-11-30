@@ -1437,6 +1437,7 @@ impl ScanFactory for Scans<'_> {
                         batch.columns().to_vec(),
                     )?);
                 }
+                scan::count_mismatches(&name.database, &name.collection, decoder.mismatches());
                 Ok(Box::new(BatchSource::new(Rc::clone(&spec.schema), batches)))
             }
         }

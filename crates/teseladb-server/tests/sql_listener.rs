@@ -72,7 +72,9 @@ fn node(pki: &Pki, mode: TlsMode, max: usize) -> Node {
     let base = config(Vec::new());
     let client = base.client.clone().map(|c| ClientConfig { max_connections: max, ..c });
     let sql = SqlPortConfig { addrs: vec![SocketAddr::from(([127, 0, 0, 1], 0))], tls: Some(tls) };
-    let cfg = NodeConfig { sql: Some(sql), client, ..base };
+    // The admin port gives `/metrics`, which some cases read as a monitoring client does.
+    let admin_listen = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
+    let cfg = NodeConfig { sql: Some(sql), client, admin_listen, ..base };
     let node = Node::start(cfg, DiskPlace::Memory, None).unwrap();
     assert!(node.wait_ready(READY));
     let mut c = Client::new(&node);
@@ -343,7 +345,38 @@ fn a_statement_of_the_port_counts_under_its_port() {
     assert_eq!(rows(&r), vec![vec![Some("1".to_owned())]], "{r:?}");
     let (ok_after, _) = finished_of(Port::Sql);
     assert!(ok_after > ok_before, "the statement was not counted under port=\"sql\"");
+    // The same counts in `/metrics`, beside the port's connections: this one is open and was taken.
+    let text = metrics(&node);
+    assert!(
+        sample(&text, "teseladb_sql_statements_total{port=\"sql\",result=\"ok\"}") >= 1.0,
+        "{text}"
+    );
+    for family in
+        ["# TYPE teseladb_sql_connections gauge", "# TYPE teseladb_sql_connections_total counter"]
+    {
+        assert!(text.lines().any(|l| l == family), "{family} in {text}");
+    }
+    assert!(sample(&text, "teseladb_sql_connections{port=\"sql\"}") >= 1.0, "{text}");
+    assert!(sample(&text, "teseladb_sql_connections_total{port=\"sql\"}") >= 1.0, "{text}");
+    assert!(sample(&text, "teseladb_sql_connections{port=\"flight\"}") >= 0.0, "{text}");
+    assert!(sample(&text, "teseladb_sql_connections_total{port=\"flight\"}") >= 0.0, "{text}");
     node.stop();
+}
+
+/// The node's `/metrics` as text.
+fn metrics(node: &Node) -> String {
+    use teseladb_server::admin_http::{Method, request};
+    let admin = node.admin_addr().expect("the admin port").to_string();
+    let (status, body) = request(&admin, Method::Get, "/metrics", b"").expect("the metrics");
+    assert_eq!(status, 200);
+    String::from_utf8(body).expect("text")
+}
+
+/// The value of the sample `name` (with its labels) of `text`.
+fn sample(text: &str, name: &str) -> f64 {
+    text.lines()
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.trim().parse().ok())
+        .unwrap_or_else(|| panic!("{name} in {text}"))
 }
 
 #[test]

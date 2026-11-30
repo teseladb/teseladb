@@ -501,6 +501,7 @@ fn plan_away(
         next: Some(piece.span.start.clone()),
         end: piece.span.end.clone(),
         rows,
+        table: table_of(&spec),
     };
     let (root, schema) =
         fragment_operators(&spec, Node::leaf(Box::new(reader)), &functions, &config)?;
@@ -828,6 +829,7 @@ impl FragmentHost for NodeHost {
             next: Some(piece.start.clone()),
             end: piece.end.clone(),
             rows: self.batch_rows(spec),
+            table: table_of(spec),
         };
         Ok(fragment_operators(spec, Node::leaf(Box::new(reader)), &self.functions, &self.config)?.0)
     }
@@ -863,6 +865,15 @@ struct RangeReader {
     next: Option<Vec<u8>>,
     end: Vec<u8>,
     rows: usize,
+    /// The database and the collection it reads, which the values that do not fit their column count under
+    /// (`teseladb_sql_schema_mismatches_total{db,collection}`).
+    table: (String, String),
+}
+
+/// The database and the collection of `spec`'s scan, which names it `db.collection`.
+fn table_of(spec: &FragmentSpec) -> (String, String) {
+    let (database, collection) = spec.scan.collection.split_once('.').unwrap_or(("", ""));
+    (database.to_owned(), collection.to_owned())
 }
 
 impl std::fmt::Debug for RangeReader {
@@ -896,6 +907,12 @@ impl RangeReader {
         }
         budget.charge(found.len(), bytes);
         let batch = decoder.finish().map_err(|e| SqlError::Execution(e.to_string()))?;
+        let (database, collection) = &self.table;
+        teseladb_wire::commands::sql::scan::count_mismatches(
+            database,
+            collection,
+            decoder.mismatches(),
+        );
         // A fragment of `count(*)` reads no column: its batches are their rows.
         let options = teseladb_columns::record_batch::RecordBatchOptions::new()
             .with_row_count(Some(found.len()));
