@@ -35,7 +35,7 @@ use teseladb_sqlexec::driver::{
 };
 use teseladb_sqlexec::error::{self as coded, CodedError, code_of};
 use teseladb_sqlexec::exchange::{ExchangeSender, Partitioning};
-use teseladb_sqlexec::fragment::{ExprSpec, FragmentSpec, OutKind};
+use teseladb_sqlexec::fragment::{ExprSpec, FragmentSpec, OutKind, OutSpec};
 use teseladb_sqlexec::fragment_mark::fragment_read_mark;
 use teseladb_sqlexec::operator::{IoRequest, IoResult, StatementEnv};
 use teseladb_sqlplan::common::{Result, SqlError};
@@ -436,15 +436,24 @@ impl std::fmt::Debug for FragmentRun {
 }
 
 fn partitioning(spec: &FragmentSpec, schema: &SchemaRef) -> Result<Partitioning> {
-    Ok(match spec.out.kind {
+    partitioning_of(&spec.out, schema)
+}
+
+/// How a sender that sends with `out` batches of `schema` spreads them: a leaf fragment, or a partition of a keyed
+/// stage that sends to the next stage.
+///
+/// # Errors
+///
+/// A hash key that is not a column of `schema`.
+pub(crate) fn partitioning_of(out: &OutSpec, schema: &SchemaRef) -> Result<Partitioning> {
+    Ok(match out.kind {
         OutKind::Gather => Partitioning::Gather,
         OutKind::Broadcast => Partitioning::Broadcast,
         OutKind::Local(partition) => {
             Partitioning::To { partition: usize::try_from(partition).unwrap_or(0) }
         }
-        OutKind::Hash => {
-            let keys = spec
-                .out
+        OutKind::Hash | OutKind::HashNullAware => {
+            let keys = out
                 .keys
                 .iter()
                 .map(|key| match key {
@@ -452,7 +461,11 @@ fn partitioning(spec: &FragmentSpec, schema: &SchemaRef) -> Result<Partitioning>
                     _ => Err(coded::not_supported("a hash key of a fragment that is not a column")),
                 })
                 .collect::<Result<Vec<_>>>()?;
-            Partitioning::Hash { keys }
+            // The build side of a `NOT IN` spread by key also sends its null keys and a row of each batch everywhere.
+            match out.kind {
+                OutKind::HashNullAware => Partitioning::HashNullAware { keys },
+                _ => Partitioning::Hash { keys },
+            }
         }
     })
 }
@@ -897,6 +910,8 @@ pub struct Coordination {
     statement: u128,
     leaves: BTreeMap<u32, Leaf>,
     inner: BTreeSet<NodeId>,
+    /// The nodes [`Coordination::inner_stage_on`] named: they stay in `inner` when a keyed cut is abandoned.
+    marked: BTreeSet<NodeId>,
     /// The partitions of keyed stages (T225), by their fragment number: the node each runs on and whether it ended.
     stages: BTreeMap<u32, (NodeId, bool)>,
     /// Every node a fragment of the statement was sent to, attempts replaced and fragments ended included: each must
@@ -930,6 +945,7 @@ impl Coordination {
             statement,
             leaves: BTreeMap::new(),
             inner: BTreeSet::new(),
+            marked: BTreeSet::new(),
             stages: BTreeMap::new(),
             reached: BTreeSet::new(),
             failed: None,
@@ -938,7 +954,8 @@ impl Coordination {
     }
 
     /// Opens a partition of a keyed stage, `frame` (its spec a `StageSpec`), on `node`: the frame to send. It is not
-    /// retried: its node falling or its error ends the statement (`RetryableError` when the error is one).
+    /// retried alone: its error ends the statement (`RetryableError` when the error is one), and so does its node
+    /// falling, unless the coordinator opened its whole keyed cut again elsewhere first ([`Coordination::abandon`]).
     pub fn open_stage(&mut self, node: NodeId, frame: SqlFragment) -> (NodeId, SqlFrame) {
         self.inner.insert(node);
         self.reached.insert(node);
@@ -970,7 +987,31 @@ impl Coordination {
     /// A stage other than a leaf runs on `node`: its fall ends the statement.
     pub fn inner_stage_on(&mut self, node: NodeId) {
         self.inner.insert(node);
+        self.marked.insert(node);
         self.reached.insert(node);
+    }
+
+    /// The coordinator opened again elsewhere the keyed cut whose leaf fragments and partitions are `fragments`
+    /// (FR-055): it follows them no more, and a node that runs none of what is left falls without ending the
+    /// statement. Their nodes still hear the statement's end.
+    pub fn abandon(&mut self, fragments: &BTreeSet<u32>) {
+        self.leaves.retain(|fragment, _| !fragments.contains(fragment));
+        self.stages.retain(|fragment, _| !fragments.contains(fragment));
+        self.inner = self
+            .marked
+            .iter()
+            .copied()
+            .chain(self.stages.values().map(|&(node, _)| node))
+            .collect();
+    }
+
+    /// The partitions of keyed stages that run on `node` and did not end.
+    pub fn stages_on(&self, node: NodeId) -> BTreeSet<u32> {
+        self.stages
+            .iter()
+            .filter(|(_, &(on, ended))| on == node && !ended)
+            .map(|(&fragment, _)| fragment)
+            .collect()
     }
 
     /// Retries made.

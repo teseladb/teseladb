@@ -149,6 +149,10 @@ pub struct PartialTop {
 pub enum OutKind {
     /// By the hash of keys.
     Hash,
+    /// By the hash of keys, a row with a null key and the first row of each batch to every partition: the build side
+    /// of a null-aware anti join (`NOT IN`) spread by key (`exchange::Partitioning::HashNullAware`). A node of the
+    /// build before refuses it (an unknown kind); the coordinator sends it only once every node reads it.
+    HashNullAware,
     /// To every partition.
     Broadcast,
     /// To the coordinator.
@@ -438,6 +442,7 @@ impl OutSpec {
             "kind",
             match self.kind {
                 OutKind::Hash => "hash",
+                OutKind::HashNullAware => "hashNullAware",
                 OutKind::Broadcast => "broadcast",
                 OutKind::Gather => "gather",
                 OutKind::Local(_) => "local",
@@ -466,6 +471,7 @@ impl OutSpec {
         let out_doc = document(value, "out")?;
         let kind = match string(out_doc, "kind")?.as_str() {
             "hash" => OutKind::Hash,
+            "hashNullAware" => OutKind::HashNullAware,
             "broadcast" => OutKind::Broadcast,
             "gather" => OutKind::Gather,
             "local" => OutKind::Local(

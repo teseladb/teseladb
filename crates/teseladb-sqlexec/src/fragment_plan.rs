@@ -86,7 +86,7 @@ pub fn scan_fragment(
     })
 }
 
-fn type_name(data_type: &DataType) -> Result<String> {
+pub(crate) fn type_name(data_type: &DataType) -> Result<String> {
     let name = data_type.to_string();
     match DataType::from_str(&name) {
         Ok(back) if &back == data_type => Ok(name),
@@ -218,8 +218,20 @@ pub fn fragment_operators(
     functions: &NodeFunctions,
     config: &Rc<ConfigOptions>,
 ) -> Result<(Node, SchemaRef)> {
-    let mut schema = read_schema(spec)?;
-    let mut node = reader;
+    chain_operators(spec, reader, read_schema(spec)?, functions, config)
+}
+
+/// The operators of `spec` (its filter, its projection, its partial half and its limit) over `input`, whose batches
+/// have `schema`: a fragment's over its reader, or a step of a keyed stage's chain over what its operator gives.
+pub(crate) fn chain_operators(
+    spec: &FragmentSpec,
+    input: Node,
+    schema: SchemaRef,
+    functions: &NodeFunctions,
+    config: &Rc<ConfigOptions>,
+) -> Result<(Node, SchemaRef)> {
+    let mut schema = schema;
+    let mut node = input;
     if let Some(filter) = &spec.filter {
         let predicate = physical_of(filter, &schema, functions, config)?;
         node = Node::new(Box::new(Filter::new(predicate, Rc::clone(&schema))), vec![node]);

@@ -35,6 +35,15 @@ pub enum Partitioning {
         /// The columns of the key.
         keys: Vec<usize>,
     },
+    /// The build side of a null-aware anti join (`NOT IN`) spread by key: each row to the partition of the hash of
+    /// these columns, except a row with a null key and the first row of every batch, which go to every partition.
+    /// So every partition sees a null key when any sender has one and some row when any sender has one, and agrees
+    /// with the others on the two facts `NOT IN` needs of the whole build side; a copy of a build row in another
+    /// partition than its key's meets no probe row of its key there, so an anti join gives the same rows.
+    HashNullAware {
+        /// The columns of the key.
+        keys: Vec<usize>,
+    },
     /// To every partition.
     Broadcast,
     /// To the one partition, the coordinator.

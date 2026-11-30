@@ -124,8 +124,17 @@ pub trait LeafFactory: ScanFactory {
         Vec::new()
     }
 
-    /// Opens the keyed stage `cut` on its partitions and the fragments of the leaves that feed it: the operator that
-    /// receives what the partitions send. Called only when [`LeafFactory::partitions`] gave partitions.
+    /// Whether keyed stages may chain ([`crate::keyed::CHAINED_SPEC_VERSION`]): a stage fed by another stage, a stage
+    /// with a chain of filters, projections and a partial reduction over its operator, a stage that sends to another
+    /// stage. Only once every node that may run a stage reads them; by default not, and the cut opens only stages over
+    /// leaves that send to the coordinator.
+    fn stage_chains(&self) -> bool {
+        false
+    }
+
+    /// Opens the keyed stage `cut` on its partitions, the stages that feed it ([`crate::keyed::KeyedInput::Stage`]),
+    /// each on the same partitions and sending to it, and the fragments of every leaf under them: the operator that
+    /// receives what the partitions of `cut` send. Called only when [`LeafFactory::partitions`] gave partitions.
     ///
     /// # Errors
     ///
@@ -258,7 +267,7 @@ pub(crate) fn aggregate_spec(
 }
 
 /// The partial half of `aggregate` over the rows of `schema`, as a fragment carries it.
-fn partial_spec(aggregate: &AggregateSpec, schema: &Schema) -> Result<PartialSpec> {
+pub(crate) fn partial_spec(aggregate: &AggregateSpec, schema: &Schema) -> Result<PartialSpec> {
     let group_by = aggregate
         .group_by
         .iter()
@@ -400,6 +409,31 @@ fn counted(node: Node, op: &OperatorSpec, counting: &mut Option<Counting>) -> No
     }
 }
 
+/// The operator `above` of the coordinator, in the place of `plan`, over `gathered`, the rows of `schema` a leaf's
+/// fragments or a keyed stage's partitions send.
+fn over_gathered(
+    plan: &PhysicalPlan,
+    (above, schema): (OperatorSpec, &SchemaRef),
+    gathered: Node,
+    leaves: &mut dyn LeafFactory,
+    counting: &mut Option<Counting>,
+) -> Result<Node> {
+    let input = PhysicalPlan {
+        op: OperatorSpec::Values { schema: Rc::clone(schema), batches: Vec::new() },
+        inputs: Vec::new(),
+        schema: Rc::clone(schema),
+        rows: plan.rows,
+    };
+    let top = PhysicalPlan {
+        op: above,
+        inputs: vec![input],
+        schema: Rc::clone(&plan.schema),
+        rows: plan.rows,
+    };
+    let node = top.instantiate_over(vec![gathered], leaves)?;
+    Ok(counted(node, &top.op, counting))
+}
+
 fn spread(
     plan: &PhysicalPlan,
     leaves: &mut dyn LeafFactory,
@@ -441,13 +475,18 @@ fn spread_wanting(
     wants: &[Want],
 ) -> Result<(Node, Vec<Target>)> {
     if let Some(cut) = keyed_cut(plan, &*leaves, batch_rows) {
-        let node = Node::leaf(leaves.gather_keyed(&cut)?);
-        let targets = keyed_targets(&cut, wants)
+        let gathered = Node::leaf(leaves.gather_keyed(&cut)?);
+        // The filters wanted name the columns of the stage's own output; with operators above it they name those of
+        // the operators' output, and none goes down.
+        let named = if cut.above.is_none() { keyed_targets(&cut, wants) } else { Vec::new() };
+        let targets = named
             .into_iter()
             .filter_map(|(input, tag, column)| {
                 Some(Target { tag, column, sink: leaves.last_keyed_filters(input)? })
             })
             .collect();
+        let Some(above) = cut.above else { return Ok((gathered, targets)) };
+        let node = over_gathered(plan, (above, &cut.schema), gathered, leaves, counting)?;
         return Ok((node, targets));
     }
     if let Some(cut) = leaf_cut(plan, leaves, batch_rows) {

@@ -663,3 +663,81 @@ fn a_mark_of_the_end_of_chunks_that_does_not_end_its_sender_ends_the_statement()
     let error = receiver(1).receive(end).expect_err("an end that is not one");
     assert_eq!(code_of(&error), Some(INTERNAL_ERROR), "{error}");
 }
+
+/// What `batches`, one chunk each, give each of `partitions` receivers through a sender of `partitioning`.
+fn spread_values(
+    partitioning: Partitioning,
+    partitions: usize,
+    batches: &[RecordBatch],
+) -> Vec<Vec<Option<i64>>> {
+    let schema = batches[0].schema();
+    let mut sender =
+        ExchangeSender::try_new(7, 0, 1, partitioning, partitions, std::rc::Rc::clone(&schema), 42)
+            .expect("a sender");
+    let mut receivers: Vec<_> = (0..partitions)
+        .map(|_| {
+            ExchangeReceiver::try_new(7, 1, CREDIT, std::rc::Rc::clone(&schema)).expect("receiver")
+        })
+        .collect();
+    for partition in 0..partitions {
+        sender.grant(partition, CREDIT);
+    }
+    for (chunk, batch) in batches.iter().enumerate() {
+        sender.push(chunk as u32, batch).expect("pushed");
+        sender.end_chunk(chunk as u32);
+    }
+    sender.finish();
+    for (partition, frame) in drain(&mut sender) {
+        receivers[partition].receive(frame).expect("received");
+    }
+    receivers
+        .iter_mut()
+        .map(|receiver| {
+            let values = ints(&delivered(receiver), 0);
+            assert!(receiver.is_finished());
+            values
+        })
+        .collect()
+}
+
+#[test]
+fn a_null_aware_hash_exchange_sends_null_keys_and_each_batchs_first_row_to_every_partition() {
+    // The build side of `NOT IN` spread by key: every partition must see a null key when the side has one, and some
+    // row when the side has one; every other row goes where a hash exchange sends it, once.
+    use std::rc::Rc;
+    use teseladb_columns::array::{ArrayRef, Int64Array};
+    use teseladb_columns::datatypes::{DataType, Field, Schema};
+    let schema = Rc::new(Schema::new(vec![Field::new("v", DataType::Int64, true)]));
+    let values: Vec<Option<i64>> =
+        (0..100).map(|v| if v % 10 == 3 { None } else { Some(v) }).collect();
+    let batch = |part: &[Option<i64>]| {
+        let column: ArrayRef = Rc::new(Int64Array::from(part.to_vec()));
+        RecordBatch::try_new(Rc::clone(&schema), vec![column]).expect("a batch")
+    };
+    let batches = [batch(&values[..50]), batch(&values[50..])];
+    let partitions = 4;
+    let aware = spread_values(Partitioning::HashNullAware { keys: vec![0] }, partitions, &batches);
+    let plain = spread_values(Partitioning::Hash { keys: vec![0] }, partitions, &batches);
+    let firsts = [values[0], values[50]];
+    for (partition, got) in aware.iter().enumerate() {
+        assert_eq!(got.iter().filter(|v| v.is_none()).count(), 10, "partition {partition}");
+        for first in firsts {
+            assert!(got.contains(&first), "partition {partition} lacks the first row {first:?}");
+        }
+        // Past the null keys and the first rows, a partition gets what the hash gives it, each row once.
+        let mut rest: Vec<Option<i64>> =
+            got.iter().copied().filter(|v| v.is_some() && !firsts.contains(v)).collect();
+        let mut want: Vec<Option<i64>> = plain[partition]
+            .iter()
+            .copied()
+            .filter(|v| v.is_some() && !firsts.contains(v))
+            .collect();
+        rest.sort();
+        want.sort();
+        assert_eq!(rest, want, "partition {partition}");
+    }
+    // An empty side sends no row anywhere.
+    let none =
+        spread_values(Partitioning::HashNullAware { keys: vec![0] }, partitions, &[batch(&[])]);
+    assert!(none.iter().all(Vec::is_empty));
+}

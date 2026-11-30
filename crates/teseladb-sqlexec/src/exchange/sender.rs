@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use teseladb_columns::array::{ArrayRef, UInt32Array};
+use teseladb_columns::array::{Array, ArrayRef, UInt32Array};
 use teseladb_columns::compute::take_record_batch;
 use teseladb_columns::datatypes::SchemaRef;
 use teseladb_columns::record_batch::RecordBatch;
@@ -92,11 +92,13 @@ impl ExchangeSender {
         seed: u64,
     ) -> Result<Self> {
         let keys = match &partitioning {
-            Partitioning::Hash { keys } => Some(RowConverter::new(
-                keys.iter()
-                    .map(|&column| SortField::new(schema.field(column).data_type().clone()))
-                    .collect(),
-            )?),
+            Partitioning::Hash { keys } | Partitioning::HashNullAware { keys } => {
+                Some(RowConverter::new(
+                    keys.iter()
+                        .map(|&column| SortField::new(schema.field(column).data_type().clone()))
+                        .collect(),
+                )?)
+            }
             _ => None,
         };
         let partitions = match partitioning {
@@ -165,7 +167,8 @@ impl ExchangeSender {
 
     /// The partition of each row of `batch`.
     fn partitions_of(&self, batch: &RecordBatch) -> Result<Vec<usize>> {
-        let (Partitioning::Hash { keys }, Some(converter)) = (&self.partitioning, &self.keys)
+        let (Partitioning::Hash { keys } | Partitioning::HashNullAware { keys }, Some(converter)) =
+            (&self.partitioning, &self.keys)
         else {
             return Ok(vec![0; batch.num_rows()]);
         };
@@ -201,15 +204,25 @@ impl ExchangeSender {
                 for (row, &partition) in partitions.iter().enumerate() {
                     rows[partition].push(row as u32);
                 }
-                for (partition, indices) in rows.into_iter().enumerate() {
-                    if indices.is_empty() {
-                        continue;
+                out.extend(self.encode_rows(batch, rows)?);
+            }
+            Partitioning::HashNullAware { ref keys } => {
+                let partitions = self.partitions_of(batch)?;
+                let mut rows: Vec<Vec<u32>> = vec![Vec::new(); self.outlets.len()];
+                for (row, &partition) in partitions.iter().enumerate() {
+                    // A null key, and the batch's first row, go to every partition: each then knows whether the
+                    // build side has a null key and whether it has a row at all.
+                    let everywhere =
+                        row == 0 || keys.iter().any(|&column| batch.column(column).is_null(row));
+                    if everywhere {
+                        for each in &mut rows {
+                            each.push(row as u32);
+                        }
+                    } else {
+                        rows[partition].push(row as u32);
                     }
-                    let part = take_record_batch(batch, &UInt32Array::from(indices))?;
-                    let mut bytes = Vec::new();
-                    self.codec.encode_into(&part, &mut bytes)?;
-                    out.push((partition, bytes));
                 }
+                out.extend(self.encode_rows(batch, rows)?);
             }
             Partitioning::To { partition } => {
                 let mut bytes = Vec::new();
@@ -233,6 +246,25 @@ impl ExchangeSender {
                 }
                 out.push((last, bytes));
             }
+        }
+        Ok(out)
+    }
+
+    /// The rows `rows[p]` of `batch` encoded for each partition `p` that gets any.
+    fn encode_rows(
+        &self,
+        batch: &RecordBatch,
+        rows: Vec<Vec<u32>>,
+    ) -> Result<Vec<(usize, Vec<u8>)>> {
+        let mut out = Vec::new();
+        for (partition, indices) in rows.into_iter().enumerate() {
+            if indices.is_empty() {
+                continue;
+            }
+            let part = take_record_batch(batch, &UInt32Array::from(indices))?;
+            let mut bytes = Vec::new();
+            self.codec.encode_into(&part, &mut bytes)?;
+            out.push((partition, bytes));
         }
         Ok(out)
     }
