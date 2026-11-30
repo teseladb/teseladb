@@ -38,3 +38,8 @@ teseladb-collation = { path = "../../crates/teseladb-collation" }
 teseladb-multiraft = { path = "../../crates/teseladb-multiraft" }
 teseladb-raft = { workspace = true }
 teseladb-range = { path = "../../crates/teseladb-range" }
+# The native SQL (025): the `sql` scenario plans statements as a shard does.
+teseladb-columns = { path = "../../crates/teseladb-columns" }
+teseladb-sql = { path = "../../crates/teseladb-sql" }
+teseladb-sqlparse = { path = "../../crates/teseladb-sqlparse" }
+teseladb-sqlplan = { path = "../../crates/teseladb-sqlplan" }
