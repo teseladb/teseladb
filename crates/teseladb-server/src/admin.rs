@@ -1848,7 +1848,7 @@ usage: teseladb admin [--node <ip:port>] [--format text|json] [--dbpath <dir>]
     [--max-api-keys <n>] [--max-time-ms <n>] [--max-concurrent-ops <n>]
     [--max-write-bytes-per-second <n>] [--max-databases <n>] [--max-collections <n>]
     [--max-search-indexes <n>] [--sql on|off] [--http on|off] [--mcp on|off]
-    [--service-user <user>]
+    [--archive on|off] [--service-user <user>]
   tenant access <name> [--allow <cidr>]... [--clear]
   tenant suspend <name>
   tenant resume <name>

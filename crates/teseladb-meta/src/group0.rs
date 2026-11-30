@@ -1062,9 +1062,9 @@ fn catalog_error(e: CatalogError) -> Group0Error {
         CatalogError::IndexExists => Group0Error::IndexExists,
         CatalogError::IndexNotFound => Group0Error::IndexNotFound,
         CatalogError::DatabaseDifferCase => Group0Error::DatabaseDifferCase,
-        CatalogError::ArchiveHasEntries | CatalogError::ArchiveWithoutRule => {
-            Group0Error::InvalidOptions
-        }
+        CatalogError::ArchiveHasEntries
+        | CatalogError::ArchiveWithoutRule
+        | CatalogError::ArchiveReleased => Group0Error::InvalidOptions,
     }
 }
 
