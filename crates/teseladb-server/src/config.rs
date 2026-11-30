@@ -122,6 +122,14 @@ const KEYS: &[(&str, Kind)] = &[
         "setParameter.maxConcurrentMultiDocumentTransactions",
         Kind::Parameter("maxConcurrentMultiDocumentTransactions"),
     ),
+    ("setParameter.sqlEnabled", Kind::Parameter("sqlEnabled")),
+    ("setParameter.sqlMaxConcurrentStatements", Kind::Parameter("sqlMaxConcurrentStatements")),
+    ("setParameter.sqlStatementMemoryLimitBytes", Kind::Parameter("sqlStatementMemoryLimitBytes")),
+    ("setParameter.sqlBatchRows", Kind::Parameter("sqlBatchRows")),
+    ("setParameter.sqlExchangeCreditBytes", Kind::Parameter("sqlExchangeCreditBytes")),
+    ("setParameter.sqlStepBudgetMicros", Kind::Parameter("sqlStepBudgetMicros")),
+    ("setParameter.sqlShares", Kind::Parameter("sqlShares")),
+    ("setParameter.sqlSchemaSampleSize", Kind::Parameter("sqlSchemaSampleSize")),
 ];
 
 /// Most verbose level of `systemLog.verbosity`, as in the reference server.
