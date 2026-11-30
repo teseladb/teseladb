@@ -16,7 +16,10 @@
 //!   give all their groups once, and each step gives the stretch of them its budget pays for.
 
 mod groups;
+mod limited;
 mod weigh;
+
+pub use limited::{DistinctLimit, TopKAggregate};
 
 use std::collections::VecDeque;
 use std::rc::Rc;

@@ -34,6 +34,39 @@ pub enum BuildSide {
     Right,
 }
 
+/// The most bytes a build side goes whole to every partition with: the original's
+/// `hash_join_single_partition_threshold`.
+pub const BROADCAST_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+/// The most rows a build side goes whole to every partition with: the original's
+/// `hash_join_single_partition_threshold_rows`.
+pub const BROADCAST_MAX_ROWS: u64 = 128 * 1024;
+
+/// Whether the build side of a join of `kind`, expected to hold `rows` rows of `bytes` bytes, goes whole to every
+/// partition of the other side instead of both being repartitioned by their keys, as the original collects a build
+/// side under its thresholds. Only where each partition can decide its rows alone: the kinds that never give the
+/// build rows themselves (an outer join's unmatched build rows, or the rows of a semi or anti join that builds its
+/// left side, would come once per partition), never a null-aware anti join, and never without statistics.
+pub fn broadcasts_build(
+    kind: JoinType,
+    build: BuildSide,
+    (rows, bytes): (u64, u64),
+    null_aware: bool,
+) -> bool {
+    let gives_build_rows = match build {
+        BuildSide::Left => {
+            matches!(kind, JoinType::Left | JoinType::Full | JoinType::Semi | JoinType::Anti)
+        }
+        BuildSide::Right => matches!(kind, JoinType::Right | JoinType::Full),
+    };
+    !null_aware
+        && !gives_build_rows
+        && kind != JoinType::Cross
+        && rows > 0
+        && rows < BROADCAST_MAX_ROWS
+        && bytes < BROADCAST_MAX_BYTES
+}
+
 /// The side that builds, by the rows the statistics of the ranges give (010 FR-029): the smaller, as the original's
 /// join selection swaps the sides of every kind it can swap, semi and anti joins included (a semi or anti join that
 /// builds its left side gives its matched or unmatched build rows at the end). A null-aware anti join (`NOT IN`)

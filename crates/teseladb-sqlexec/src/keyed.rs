@@ -355,6 +355,12 @@ fn keyed_out(leaf: &mut LeafCut, names: &[String]) {
     leaf.spec.out.keys = names.iter().map(|name| ExprSpec::Column(name.clone())).collect();
 }
 
+/// `leaf` sends all its rows to every partition instead of by a hash.
+fn broadcast_out(leaf: &mut LeafCut) {
+    leaf.spec.out.kind = OutKind::Broadcast;
+    leaf.spec.out.keys = Vec::new();
+}
+
 /// A leaf that carries a chain over its scan and nothing above it.
 fn plain_leaf(plan: &PhysicalPlan, leaves: &dyn LeafFactory, batch_rows: u32) -> Option<LeafCut> {
     let leaf = leaf_cut(plan, leaves, batch_rows)?;
@@ -420,6 +426,14 @@ pub fn keyed_cut(
             };
             keyed_out(&mut left, &left_names);
             keyed_out(&mut right, &right_names);
+            // A small build side goes whole to every partition (the original's collected build side); the other
+            // keeps its hash.
+            if join.broadcast {
+                match join.build {
+                    BuildSide::Left => broadcast_out(&mut left),
+                    BuildSide::Right => broadcast_out(&mut right),
+                }
+            }
             let op = StageOp::HashJoin {
                 kind: join.kind,
                 left_keys: join.left_keys.clone(),

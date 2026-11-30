@@ -896,6 +896,7 @@ own	crates/teseladb-parquet/src/lib.rs
 own	crates/teseladb-parquet/src/reader.rs
 own	crates/teseladb-parquet/src/writer.rs
 own	crates/teseladb-sqlexec/src/aggregate/groups.rs
+own	crates/teseladb-sqlexec/src/aggregate/limited.rs
 own	crates/teseladb-sqlexec/src/aggregate/mod.rs
 own	crates/teseladb-sqlexec/src/aggregate/weigh.rs
 own	crates/teseladb-sqlexec/src/budget.rs

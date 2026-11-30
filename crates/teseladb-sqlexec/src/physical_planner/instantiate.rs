@@ -4,8 +4,10 @@ use std::rc::Rc;
 
 use teseladb_sqlplan::common::{Result, SqlError};
 
-use super::{OperatorSpec, PhysicalPlan, ScanSpec};
-use crate::aggregate::HashAggregate;
+use teseladb_columns::datatypes::SchemaRef;
+
+use super::{AggregateLimit, AggregateSpec, OperatorSpec, PhysicalPlan, ScanSpec};
+use crate::aggregate::{AggregateMode, DistinctLimit, HashAggregate, TopKAggregate};
 use crate::driver::{Node, PlanStats};
 use crate::expand::Expand;
 use crate::filter::Filter;
@@ -25,6 +27,44 @@ use crate::window::WindowOperator;
 /// The most rows a sort with a limit keeps in the heap of the top-k; past them it is the external sort with a limit,
 /// which can spill.
 pub const TOP_K_MAX_ROWS: usize = 1 << 16;
+
+/// The operator of an aggregation a limit above it bounds, giving `schema`; `None` when it has no bound or the bound
+/// does not apply to its half (the top-k runs whole on one shard).
+fn limited_aggregate(
+    spec: &AggregateSpec,
+    schema: &SchemaRef,
+) -> Result<Option<Box<dyn Operator>>> {
+    let op: Box<dyn Operator> = match spec.limit {
+        Some(AggregateLimit::Distinct(limit)) if spec.aggregates.is_empty() => {
+            let keys = spec.group_by.iter().map(|(expr, _)| Rc::clone(expr)).collect();
+            Box::new(DistinctLimit::try_new(keys, &spec.input_schema, Rc::clone(schema), limit)?)
+        }
+        Some(AggregateLimit::TopK { limit, options })
+            if spec.mode == AggregateMode::Single && spec.aggregates.len() <= 1 =>
+        {
+            let [(key, _)] = spec.group_by.as_slice() else { return Ok(None) };
+            let value = match spec.aggregates.first() {
+                Some(aggregate) => {
+                    let Some(argument) = aggregate.expressions().into_iter().next() else {
+                        return Ok(None);
+                    };
+                    Some(argument)
+                }
+                None => None,
+            };
+            Box::new(TopKAggregate::try_new(
+                Rc::clone(key),
+                value,
+                options,
+                &spec.input_schema,
+                Rc::clone(schema),
+                limit,
+            )?)
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(op))
+}
 
 /// Gives the operators that read the tables: the seam between the execution and the store of the node.
 pub trait ScanFactory {
@@ -139,15 +179,18 @@ impl PhysicalPlan {
                 id_name,
                 &input(0)?.schema,
             )?),
-            OperatorSpec::Aggregate(spec) => Box::new(
-                HashAggregate::try_new(
-                    spec.mode,
-                    spec.group_by.clone(),
-                    spec.aggregates.clone(),
-                    Rc::clone(&spec.input_schema),
-                )?
-                .with_filters(spec.filters.clone()),
-            ),
+            OperatorSpec::Aggregate(spec) => match limited_aggregate(spec, &self.schema)? {
+                Some(op) => op,
+                None => Box::new(
+                    HashAggregate::try_new(
+                        spec.mode,
+                        spec.group_by.clone(),
+                        spec.aggregates.clone(),
+                        Rc::clone(&spec.input_schema),
+                    )?
+                    .with_filters(spec.filters.clone()),
+                ),
+            },
             OperatorSpec::Sort { exprs, fetch } => {
                 let schema = Rc::clone(&input(0)?.schema);
                 match fetch {

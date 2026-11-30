@@ -373,8 +373,12 @@ fn the_stages_are_cut_from_the_physical_plan() {
         .iter()
         .filter(|exchange| matches!(exchange.kind, ExchangeKind::Hash { .. }))
         .count();
-    // Both sides of the join by their keys, and the partial states by the segment.
-    assert_eq!(hashes, 3, "{}", explain(&staged));
+    // The large side of the join by its keys, and the partial states by the segment; `users` (300 rows) is under the
+    // original's thresholds of a collected build side and goes whole to every partition of the join.
+    assert_eq!(hashes, 2, "{}", explain(&staged));
+    let broadcasts =
+        staged.exchanges.iter().filter(|exchange| exchange.kind == ExchangeKind::Broadcast).count();
+    assert_eq!(broadcasts, 1, "{}", explain(&staged));
     let text = explain(&staged);
     for expected in ["HashJoin", "PartialAggregate", "FinalAggregate", "Deliver"] {
         assert!(text.contains(expected), "EXPLAIN lacks {expected}:\n{text}");
@@ -495,6 +499,179 @@ fn a_semi_join_builds_the_side_the_statistics_say_is_smaller_as_the_original_joi
     assert!(!expected.is_empty());
     assert_eq!(catalogue.rows(TPCH_Q4), expected);
     assert_eq!(small.rows(TPCH_Q4), expected);
+}
+
+/// The rows of the `hits` table of the ClickBench shape these tests use.
+const HITS: i64 = 5_000;
+
+/// A row of `hits`: `UserID`, `SearchPhrase`, `EventTime` (a different one per row) and `ResolutionWidth`.
+fn hit(i: i64) -> (i64, String, i64, i64) {
+    ((i * 37) % 700, format!("p{}", (i * 13) % 400), (i * 7_919) % 100_003, i % 1_000)
+}
+
+/// A catalogue with the table `hits` of `HITS` rows on one range.
+fn hits_catalogue() -> Catalogue {
+    use std::rc::Rc;
+    use teseladb_columns::array::{Int64Array, RecordBatch, StringArray};
+    use teseladb_columns::datatypes::{DataType, Field, Schema};
+    use teseladb_sqlexec::stage::RangeInfo;
+    let rows: Vec<(i64, String, i64, i64)> = (0..HITS).map(hit).collect();
+    let batch = RecordBatch::try_new(
+        Rc::new(Schema::new(vec![
+            Field::new("UserID", DataType::Int64, false),
+            Field::new("SearchPhrase", DataType::Utf8, false),
+            Field::new("EventTime", DataType::Int64, false),
+            Field::new("ResolutionWidth", DataType::Int64, false),
+        ])),
+        vec![
+            Rc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0))),
+            Rc::new(StringArray::from(rows.iter().map(|r| r.1.clone()).collect::<Vec<_>>())),
+            Rc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.2))),
+            Rc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.3))),
+        ],
+    )
+    .expect("hits");
+    Catalogue::new().with_table(
+        "hits",
+        vec![batch],
+        vec![RangeInfo { id: 1, node: 0, rows: 5_000 }],
+    )
+}
+
+/// The aggregations of a plan, from its root down.
+fn aggregates(plan: &PhysicalPlan) -> Vec<&teseladb_sqlexec::physical_planner::AggregateSpec> {
+    let mut out = Vec::new();
+    if let OperatorSpec::Aggregate(spec) = &plan.op {
+        out.push(spec);
+    }
+    for input in &plan.inputs {
+        out.extend(aggregates(input));
+    }
+    out
+}
+
+/// The rows each sort of a plan keeps, from its root down.
+fn sort_fetches(plan: &PhysicalPlan) -> Vec<Option<usize>> {
+    let mut out = Vec::new();
+    if let OperatorSpec::Sort { fetch, .. } = &plan.op {
+        out.push(*fetch);
+    }
+    for input in &plan.inputs {
+        out.extend(sort_fetches(input));
+    }
+    out
+}
+
+#[test]
+fn groups_without_aggregates_under_a_limit_stop_at_the_limit_as_the_original_limited_distinct_aggregation()
+ {
+    use teseladb_sqlexec::physical_planner::AggregateLimit;
+    let catalogue = hits_catalogue();
+    let phrases: BTreeSet<String> = (0..HITS).map(|i| hit(i).1).collect();
+    for (sql, wanted, given) in [
+        ("SELECT DISTINCT SearchPhrase FROM hits LIMIT 10", 10, 10),
+        ("SELECT SearchPhrase FROM hits GROUP BY SearchPhrase LIMIT 5 OFFSET 3", 8, 5),
+    ] {
+        let plan = catalogue.physical(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let limits: Vec<_> = aggregates(&plan).iter().map(|spec| spec.limit).collect();
+        assert_eq!(limits, vec![Some(AggregateLimit::Distinct(wanted))], "{sql}:\n{plan}");
+        assert!(plan.to_string().contains(&format!("distinct limit {wanted}")), "{plan}");
+        let rows = catalogue.rows(sql);
+        assert_eq!(rows.len(), given, "{sql}");
+        let unique: BTreeSet<&String> = rows.iter().collect();
+        assert_eq!(unique.len(), given, "{sql}: a group came twice");
+        assert!(rows.iter().all(|row| phrases.contains(row)), "{sql}: {rows:?}");
+    }
+    // With an aggregate the limit does not bound the groups.
+    let plan = catalogue
+        .physical("SELECT SearchPhrase, count(*) FROM hits GROUP BY SearchPhrase LIMIT 10")
+        .expect("a plan");
+    assert!(aggregates(&plan).iter().all(|spec| spec.limit.is_none()), "{plan}");
+}
+
+#[test]
+fn a_grouped_max_ordered_and_limited_keeps_only_its_first_groups_as_the_original_topk_aggregation()
+{
+    use teseladb_sqlexec::physical_planner::AggregateLimit;
+    let catalogue = hits_catalogue();
+    let mut latest: BTreeMap<i64, i64> = BTreeMap::new();
+    let mut earliest: BTreeMap<i64, i64> = BTreeMap::new();
+    for i in 0..HITS {
+        let (user, _, time, _) = hit(i);
+        let max = latest.entry(user).or_insert(time);
+        *max = (*max).max(time);
+        let min = earliest.entry(user).or_insert(time);
+        *min = (*min).min(time);
+    }
+    let mut by_max: Vec<(i64, i64)> = latest.into_iter().collect();
+    by_max.sort_by(|a, b| b.1.cmp(&a.1));
+    let mut by_min: Vec<(i64, i64)> = earliest.into_iter().collect();
+    by_min.sort_by(|a, b| a.1.cmp(&b.1));
+    let first = |rows: &[(i64, i64)], k: usize| -> Vec<String> {
+        rows.iter().take(k).map(|(user, time)| format!("{user}|{time}")).collect()
+    };
+    let cases = [
+        (
+            "SELECT UserID, max(EventTime) AS t FROM hits GROUP BY UserID ORDER BY t DESC LIMIT 10",
+            first(&by_max, 10),
+            true,
+        ),
+        (
+            "SELECT UserID, min(EventTime) FROM hits GROUP BY UserID ORDER BY min(EventTime) LIMIT 7",
+            first(&by_min, 7),
+            false,
+        ),
+    ];
+    for (sql, expected, descending) in cases {
+        let plan = catalogue.physical(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let limits: Vec<_> = aggregates(&plan).iter().map(|spec| spec.limit).collect();
+        assert!(
+            matches!(
+                limits.as_slice(),
+                [Some(AggregateLimit::TopK { options, .. })] if options.descending == descending
+            ),
+            "{sql}:\n{plan}"
+        );
+        assert!(plan.to_string().contains(" top "), "{plan}");
+        assert_eq!(catalogue.rows(sql), expected, "{sql}");
+    }
+    // The order of the key alone, with no aggregate, keeps its first keys too.
+    let sql = "SELECT SearchPhrase FROM hits GROUP BY SearchPhrase ORDER BY SearchPhrase LIMIT 5";
+    let plan = catalogue.physical(sql).expect("a plan");
+    assert!(plan.to_string().contains("top 5"), "{plan}");
+    let phrases: BTreeSet<String> = (0..HITS).map(|i| hit(i).1).collect();
+    assert_eq!(catalogue.rows(sql), phrases.into_iter().take(5).collect::<Vec<_>>());
+    // A sum, or a max in ascending order, is not bounded.
+    for sql in [
+        "SELECT UserID, sum(EventTime) AS t FROM hits GROUP BY UserID ORDER BY t DESC LIMIT 10",
+        "SELECT UserID, max(EventTime) AS t FROM hits GROUP BY UserID ORDER BY t LIMIT 10",
+    ] {
+        let plan = catalogue.physical(sql).expect("a plan");
+        assert!(aggregates(&plan).iter().all(|spec| spec.limit.is_none()), "{sql}:\n{plan}");
+    }
+}
+
+#[test]
+fn a_limit_over_a_window_sorts_only_the_rows_it_reads_as_the_original_limit_push_past_windows() {
+    let catalogue = hits_catalogue();
+    let sql = "SELECT UserID, EventTime, sum(ResolutionWidth) OVER (ORDER BY EventTime ROWS BETWEEN 1 PRECEDING AND 2 FOLLOWING) AS s FROM hits LIMIT 10";
+    let plan = catalogue.physical(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    // Ten rows, and the two each reads past them.
+    assert_eq!(sort_fetches(&plan), vec![Some(12)], "{plan}");
+    let mut rows: Vec<(i64, String, i64, i64)> = (0..HITS).map(hit).collect();
+    rows.sort_by_key(|row| row.2);
+    let expected: Vec<String> = (0..10)
+        .map(|i| {
+            let from = i.saturating_sub(1);
+            let sum: i64 = rows[from..=i + 2].iter().map(|row| row.3).sum();
+            format!("{}|{}|{sum}", rows[i].0, rows[i].2)
+        })
+        .collect();
+    assert_eq!(sorted(catalogue.rows(sql)), sorted(expected));
+    // A `RANGE` frame does not bound what a row reads ahead before running: the sort keeps every row.
+    let range = "SELECT sum(ResolutionWidth) OVER (ORDER BY EventTime) FROM hits LIMIT 10";
+    let plan = catalogue.physical(range).expect("a plan");
+    assert_eq!(sort_fetches(&plan), vec![None], "{plan}");
 }
 
 #[test]
