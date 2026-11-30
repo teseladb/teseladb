@@ -128,35 +128,78 @@ fn open(from: NodeId, frame: SqlFrame) {
     let Some(handle) = node() else { return };
     let core = core_of(&handle, &fragment);
     let stage = StageSpec::is_stage(&fragment.spec);
+    // The node's `sqlShares` as it is now, as a statement of this node runs with.
     #[expect(
         clippy::cast_precision_loss,
         reason = "a share is a small number of the parameter's range"
     )]
-    let shares = SqlParams::default().shares as f32;
+    let shares = teseladb_wire::commands::lock(&handle.sessions).params.sql.shares as f32;
     // A post fails only once the node's engine stopped: the coordinator then sees the node fall (007 liveness).
     let _ = wait::post(
         core,
         Box::new(move || {
             run_in_background(driver::in_sql_group(shares, move || {
+                // Made on the shard: the temporary store's handle is let go there.
+                let node = FragmentNode::of(&handle);
                 if stage {
-                    crate::sql_stage::run(handle.node, from, *fragment, node_temp(&handle));
+                    crate::sql_stage::run(handle.node, from, *fragment, &node);
                 } else {
-                    run(handle, from, *fragment);
+                    run(handle, from, *fragment, node);
                 }
             }));
         }),
     );
 }
 
-/// The node's temporary store, which the operators of its fragments and keyed stages spill to (FR-035); `None` for a
-/// node without a data directory.
-fn node_temp(handle: &NodeHandle) -> Option<Arc<TempStore>> {
-    let sessions = teseladb_wire::commands::lock(&handle.sessions);
-    crate::sql::statement::NodeSql::of(&sessions.spill, sessions.params.operation_memory).temp
+/// What a leaf fragment or a partition of a keyed stage takes of the node that runs it, as the node has it when the
+/// fragment opens: its parameters of the SQL (`sqlStepBudgetMicros`, `sqlStatementMemoryLimitBytes`), its temporary
+/// store and the limits of its statements' memory (FR-034, FR-035, FR-038). Before, the fragments ran with the
+/// parameters' defaults and an account without limit outside the shard's share.
+#[derive(Debug, Clone)]
+pub struct FragmentNode {
+    /// The node's parameters of the SQL.
+    pub params: SqlParams,
+    /// The node's temporary store and limits of memory.
+    pub node: crate::sql::statement::NodeSql,
+}
+
+impl FragmentNode {
+    /// What the node of `handle` gives now.
+    #[must_use]
+    pub fn of(handle: &NodeHandle) -> FragmentNode {
+        let sessions = teseladb_wire::commands::lock(&handle.sessions);
+        FragmentNode {
+            params: sessions.params.sql,
+            node: crate::sql::statement::NodeSql::of(
+                &sessions.spill,
+                sessions.params.operation_memory,
+            ),
+        }
+    }
+
+    /// The units of work of one step of the fragment's operators.
+    #[must_use]
+    pub fn units(&self) -> u64 {
+        StepOptions::of(&self.params).units()
+    }
+
+    /// The node's temporary store, which the fragment's operators spill to; `None` for a node without a data
+    /// directory.
+    #[must_use]
+    pub fn temp(&self) -> Option<Arc<TempStore>> {
+        self.node.temp.clone()
+    }
+
+    /// The environment of the fragment, on the shard that runs it: its account in this shard's share.
+    #[must_use]
+    pub fn env(&self, functions: FunctionEnv, rows: usize) -> StatementEnv {
+        let memory = crate::sql::memory::account(self.node.per_operation, self.node.share_ceiling);
+        driver::fragment_env(functions, rows, &self.params, memory)
+    }
 }
 
 /// Runs the fragment `frame` that `coordinator` opened, to its end.
-fn run(handle: NodeHandle, coordinator: NodeId, frame: SqlFragment) {
+fn run(handle: NodeHandle, coordinator: NodeId, frame: SqlFragment, node: FragmentNode) {
     let me = handle.node;
     let (statement, fragment) = (frame.statement, frame.fragment);
     let Ok(mut inbox) = Inbox::open() else { return };
@@ -168,7 +211,8 @@ fn run(handle: NodeHandle, coordinator: NodeId, frame: SqlFragment) {
     }
     // The operators of the fragment spill to the node's temporary store through this shard's disk executor (FR-035);
     // a node without a data directory has none and spills to memory.
-    let store = match FragmentStore::on_shard(node_temp(&handle)) {
+    let units = node.units();
+    let store = match FragmentStore::on_shard(node.temp()) {
         Ok(store) => store,
         Err(message) => {
             let error = SqlError::Internal(message);
@@ -176,7 +220,7 @@ fn run(handle: NodeHandle, coordinator: NodeId, frame: SqlFragment) {
             return;
         }
     };
-    let mut host = NodeHost::new(handle);
+    let mut host = NodeHost::new(handle, node);
     let mut run = match FragmentRun::open(coordinator, frame, &mut host) {
         Ok(run) => run.with_spill(Box::new(store)),
         Err(error) => {
@@ -186,7 +230,6 @@ fn run(handle: NodeHandle, coordinator: NodeId, frame: SqlFragment) {
     };
     let env =
         host.env.take().unwrap_or_else(|| StatementEnv::new(0, 0, MemoryAccount::new(usize::MAX)));
-    let units = StepOptions::of(&SqlParams::default()).units();
     loop {
         let mut out = Vec::new();
         let progress = run.step(&mut host, &env, units, &mut out);
@@ -238,10 +281,12 @@ struct NodeHost {
     functions: NodeFunctions,
     config: Rc<ConfigOptions>,
     env: Option<StatementEnv>,
+    /// What the fragment takes of the node: its parameters and limits of memory.
+    node: FragmentNode,
 }
 
 impl NodeHost {
-    fn new(handle: NodeHandle) -> Self {
+    fn new(handle: NodeHandle, node: FragmentNode) -> Self {
         let seed = handle.node.0;
         Self {
             handle: handle.clone(),
@@ -249,6 +294,7 @@ impl NodeHost {
             functions: node_functions(),
             config: Rc::new(ConfigOptions::default()),
             env: None,
+            node,
         }
     }
 
@@ -306,10 +352,7 @@ impl FragmentHost for NodeHost {
         self.config = Rc::new(config);
         spec.check_functions(|name| self.functions.knows(name))?;
         let rows = usize::try_from(spec.batch_rows).unwrap_or(1);
-        self.env = Some(
-            StatementEnv::with_functions(functions, MemoryAccount::new(usize::MAX))
-                .with_batch_rows(rows),
-        );
+        self.env = Some(self.node.env(functions, rows));
         self.backend.set_read_mark(read_mark_at(frame.mark));
         Ok(())
     }
