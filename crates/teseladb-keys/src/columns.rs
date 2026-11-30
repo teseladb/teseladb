@@ -108,6 +108,20 @@ impl Pieces {
         Pieces { nested: false, dictionary: false, wide: false, bounds: false };
     /// Every piece of 025 FR-058.
     pub const ALL: Pieces = Pieces { nested: true, dictionary: true, wide: true, bounds: false };
+    /// Every piece this binary reads: what a node records in Group 0 as the pieces it reads
+    /// (FR-056), and the most a writer of the cluster may use once every node records them.
+    pub const READ: Pieces = Pieces { nested: true, dictionary: true, wide: true, bounds: true };
+
+    /// The pieces on in both `self` and `other`.
+    #[must_use]
+    pub fn intersect(self, other: Pieces) -> Pieces {
+        Pieces {
+            nested: self.nested && other.nested,
+            dictionary: self.dictionary && other.dictionary,
+            wide: self.wide && other.wide,
+            bounds: self.bounds && other.bounds,
+        }
+    }
 
     /// One bit for each piece on: 2 nested paths, 4 wide blocks, 8 dictionaries, 16 bounds.
     #[must_use]

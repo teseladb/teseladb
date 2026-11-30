@@ -23,6 +23,11 @@ const KEYS: &str = "keys";
 const KEYS_ORDERED: u8 = 1;
 /// The layout version that brings new collections spread over partitions (D-186).
 const KEYS_PARTITIONS: u8 = 2;
+/// The pieces of the column blocks a node reads (025 FR-056, FR-058), as [`Pieces::bits`]; a node
+/// that recorded its versions before it recorded them reads none.
+const COLUMNS: &str = "columns";
+
+use teseladb_keys::columns::Pieces;
 
 /// What this binary runs: the peer protocol, Group 0's snapshot format and the latest feature
 /// compatibility version.
@@ -51,6 +56,7 @@ pub fn ours_with(archive: ArchiveFlags) -> Vec<u8> {
         .with(FCV, VERSIONS[0])
         .with(RANGE, i64::from(teseladb_range::command::FORMAT))
         .with(KEYS, i64::from(KEYS_PARTITIONS))
+        .with(COLUMNS, i64::from(Pieces::READ.bits()))
         .with(teseladb_meta::node_versions::ARCHIVE, archive.url)
         .with(teseladb_meta::node_versions::ENCRYPTS, archive.encrypts)
         .with(teseladb_meta::node_versions::PKI, archive.pki);
@@ -126,6 +132,34 @@ pub fn sized_counts(sm: &Group0Sm) -> bool {
         .filter(|n| n.state != NodeState::Removed)
         .filter_map(|n| sm.settings.get(&key(n.id)))
         .all(|v| version_of(v, RANGE) >= teseladb_range::command::FORMAT_SIZED)
+}
+
+/// The pieces of the column blocks whose measure let them in (025 FR-059): a node writes no other,
+/// whatever its cluster reads. None until the measurement campaign lets one in, which changes this
+/// set; a measurement run pins its own pieces with [`teseladb_lsm::COLUMN_PIECES_ENV`].
+pub const MEASURED_PIECES: Pieces = Pieces::NONE;
+
+/// The pieces of the column blocks every node that is not removed reads (025 FR-056). A node
+/// that recorded nothing yet runs this binary; a node that recorded its versions without the
+/// pieces reads none, and a piece a node records that this binary does not know is left out.
+pub fn column_pieces_read(sm: &Group0Sm) -> Pieces {
+    sm.nodes
+        .values()
+        .filter(|n| n.state != NodeState::Removed)
+        .filter_map(|n| sm.settings.get(&key(n.id)))
+        .map(|v| Pieces::from_bits(version_of(v, COLUMNS) & Pieces::READ.bits()))
+        .fold(Pieces::READ, |all, one| all.intersect(one.unwrap_or(Pieces::NONE)))
+}
+
+/// The pieces a node's flushes and compactions write: those every node reads (FR-056,
+/// [`column_pieces_read`]) whose measure let them in (FR-059, `measured`).
+pub fn column_pieces_with(sm: &Group0Sm, measured: Pieces) -> Pieces {
+    column_pieces_read(sm).intersect(measured)
+}
+
+/// [`column_pieces_with`] the pieces measured so far, [`MEASURED_PIECES`].
+pub fn column_pieces(sm: &Group0Sm) -> Pieces {
+    column_pieces_with(sm, MEASURED_PIECES)
 }
 
 /// Whether every node that is not removed keeps the documents of a new collection in `_id`
@@ -269,6 +303,57 @@ mod tests {
         sm.settings.insert(key(NodeId(2)), ours_with(flags(true, true)));
         assert!(!teseladb_meta::node_versions::archive_keys_unshared(&sm));
         assert!(teseladb_meta::node_versions::all_archive(&sm));
+    }
+
+    #[test]
+    fn column_pieces_are_written_only_once_every_node_that_is_not_removed_reads_them() {
+        use NodeState::{Active, Removed};
+        let mut sm = with_nodes(&[(1, Active, None), (2, Active, None)]);
+        let read = column_pieces_read;
+        assert_eq!(read(&sm), Pieces::READ, "nodes that recorded nothing run this binary");
+        sm.settings.insert(key(NodeId(1)), ours());
+        sm.settings.insert(key(NodeId(2)), ours());
+        assert_eq!(read(&sm), Pieces::READ);
+        assert!(read(&sm).bounds);
+        // A node of the version before the pieces: none is written.
+        let before = Document::new().with(FCV, "9.0").to_bytes().unwrap();
+        sm.settings.insert(key(NodeId(2)), before.clone());
+        assert_eq!(read(&sm), Pieces::NONE);
+        // A node that reads FR-058's pieces and not the bounds: those, without the bounds.
+        let no_bounds =
+            Document::new().with(FCV, "9.0").with(COLUMNS, i64::from(Pieces::ALL.bits()));
+        sm.settings.insert(key(NodeId(2)), no_bounds.to_bytes().unwrap());
+        assert_eq!(read(&sm), Pieces::ALL);
+        assert!(!read(&sm).bounds);
+        // A piece this binary does not know is left out.
+        let later = Document::new().with(FCV, "9.0").with(COLUMNS, 0xFF_i64);
+        sm.settings.insert(key(NodeId(2)), later.to_bytes().unwrap());
+        assert_eq!(read(&sm), Pieces::READ);
+        // A removed node does not count.
+        let mut sm = with_nodes(&[(1, Active, None), (2, Removed, None)]);
+        sm.settings.insert(key(NodeId(1)), ours());
+        sm.settings.insert(key(NodeId(2)), before);
+        assert_eq!(read(&sm), Pieces::READ);
+    }
+
+    #[test]
+    fn a_piece_every_node_reads_is_written_only_once_its_measure_let_it_in() {
+        use NodeState::Active;
+        // FR-059: none has been let in yet, so a cluster that reads them all writes none.
+        assert_eq!(MEASURED_PIECES, Pieces::NONE);
+        let mut sm = with_nodes(&[(1, Active, None), (2, Active, None)]);
+        sm.settings.insert(key(NodeId(1)), ours());
+        sm.settings.insert(key(NodeId(2)), ours());
+        assert_eq!(column_pieces(&sm), Pieces::NONE);
+        // A piece the campaign let in is written once every node reads it, and not before.
+        let bounds = Pieces { bounds: true, ..Pieces::NONE };
+        assert_eq!(column_pieces_with(&sm, bounds), bounds);
+        assert_eq!(column_pieces_with(&sm, Pieces::READ), Pieces::READ);
+        let no_bounds =
+            Document::new().with(FCV, "9.0").with(COLUMNS, i64::from(Pieces::ALL.bits()));
+        sm.settings.insert(key(NodeId(2)), no_bounds.to_bytes().unwrap());
+        assert_eq!(column_pieces_with(&sm, bounds), Pieces::NONE);
+        assert_eq!(column_pieces_with(&sm, Pieces::READ), Pieces::ALL);
     }
 
     #[test]

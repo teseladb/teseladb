@@ -449,6 +449,21 @@ impl Lsm {
         self.cfg.column_pieces = pieces;
     }
 
+    /// The column pieces the cluster's versions allow (025 FR-056): those every node that is not
+    /// removed reads. The flushes and compactions started from now on write them, unless the
+    /// pieces were pinned for a measurement run or a test ([`crate::COLUMN_PIECES_ENV`]); whether
+    /// they changed.
+    pub fn set_column_pieces_by_versions(
+        &mut self,
+        allowed: teseladb_keys::columns::Pieces,
+    ) -> bool {
+        if self.cfg.column_pieces_pinned || self.cfg.column_pieces == allowed {
+            return false;
+        }
+        self.cfg.column_pieces = allowed;
+        true
+    }
+
     /// The column pieces the flushes and compactions write now.
     #[must_use]
     pub fn column_pieces(&self) -> teseladb_keys::columns::Pieces {

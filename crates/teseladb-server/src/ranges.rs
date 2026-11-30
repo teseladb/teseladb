@@ -108,6 +108,9 @@ pub struct Ranges {
     pub local_ids: bool,
     /// Every node reads the changes of documents that carry their bytes (`collStats`).
     pub sized_counts: bool,
+    /// The pieces of the column blocks every node reads (025 FR-056) whose measure let them in
+    /// (FR-059): those the cores' flushes and compactions write.
+    pub column_pieces: teseladb_keys::columns::Pieces,
 }
 
 /// The stored value of cluster parameter `name` in a copy of Group 0.
@@ -183,6 +186,7 @@ impl Ranges {
             counted_resolutions: crate::node_versions::counted_resolutions(sm),
             local_ids: crate::node_versions::local_ids(sm),
             sized_counts: crate::node_versions::sized_counts(sm),
+            column_pieces: crate::node_versions::column_pieces(sm),
         }
     }
 }
