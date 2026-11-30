@@ -8,7 +8,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use teseladb_bson::{Document, RawDoc, Value};
-use teseladb_columns::array::{Array, FixedSizeBinaryArray, Int64Array, RecordBatch, StructArray};
+use teseladb_columns::array::{
+    Array, BinaryArray, FixedSizeBinaryArray, Int64Array, RecordBatch, StructArray,
+};
 use teseladb_columns::compute::concat_batches;
 use teseladb_columns::datatypes::{DataType, Field, Fields, SchemaRef};
 use teseladb_keys::columns::{ColumnsBuilder, ColumnsView, Pieces};
@@ -159,4 +161,21 @@ fn an_id_that_does_not_fit_its_type_is_null_rather_than_failing_the_batch() {
     let archived = from_archive(&schema, &docs);
     assert_eq!(archived.num_rows(), 2);
     assert_eq!(archived.column(0).null_count(), 1);
+}
+
+#[test]
+fn a_field_named_doc_is_read_only_through_the_whole_document() {
+    let samples = vec![Document::new().with("_id", 1_i64).with("_doc", "mine").with("n", 1_i64)];
+    let sampled = teseladb_sql::infer::sample_schema(&samples);
+    let schema = Rc::new(sampled.table_schema());
+    let docs: Vec<Vec<u8>> = samples.iter().map(|d| d.to_bytes().unwrap()).collect();
+    let named_doc: Vec<&Field> =
+        schema.fields().iter().map(|f| &**f).filter(|f| f.name() == DOC_COLUMN).collect();
+    assert_eq!(named_doc.len(), 1, "one `_doc`: {schema:?}");
+    assert_eq!(named_doc[0].data_type(), &DataType::Binary);
+    assert_eq!(schema.fields().last().map(|f| f.name().as_str()), Some(DOC_COLUMN));
+    let rows = same_on_every_path(&schema, &docs, true);
+    let whole = rows.column_by_name(DOC_COLUMN).unwrap();
+    let whole = whole.as_any().downcast_ref::<BinaryArray>().unwrap();
+    assert_eq!(whole.value(0), docs[0].as_slice());
 }

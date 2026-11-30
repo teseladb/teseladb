@@ -100,7 +100,13 @@ impl SqlSchema {
             .map(|column| column.clone().with_nullable(true))
             .unwrap_or_else(|| Field::new(ID_COLUMN, DEFAULT_ID_TYPE, true));
         let mut fields = vec![id];
-        fields.extend(self.columns.iter().filter(|column| column.name() != ID_COLUMN).cloned());
+        // A field of the documents named `_doc` is read only through the whole document, which takes its name.
+        fields.extend(
+            self.columns
+                .iter()
+                .filter(|column| column.name() != ID_COLUMN && column.name() != DOC_COLUMN)
+                .cloned(),
+        );
         fields.push(Field::new(DOC_COLUMN, DataType::Binary, false));
         Schema::new(fields)
     }
