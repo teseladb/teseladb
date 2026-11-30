@@ -3,6 +3,7 @@
 
 pub mod admission;
 pub mod bi;
+pub mod cursor;
 pub mod driver;
 pub mod flight;
 pub mod group;

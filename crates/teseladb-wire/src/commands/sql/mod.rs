@@ -176,6 +176,132 @@ pub struct SqlAnswer {
     pub explained: Option<Document>,
 }
 
+/// What a cursor of a statement asks of it at each refill: its next batch, as rows or as Arrow (025 FR-074, FR-076).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SqlWant {
+    /// With `true`, the batch comes as the messages of the Arrow stream ([`arrow_documents`]): the schema's at the
+    /// first ask, then each batch's; otherwise as a document for each row.
+    pub arrow: bool,
+    /// With `true`, the ask takes nothing: the statement only lets go of its place in the queue, as a first batch of
+    /// zero rows asks (FR-038).
+    pub empty: bool,
+}
+
+/// The limits of one ask of a statement: those of the command that asks (the `sql` command or a `getMore`).
+#[derive(Debug, Clone, Default)]
+pub struct SqlLimits {
+    /// Its deadline, `maxTimeMS`: the wait for a place in the queue counts for it (FR-038).
+    pub deadline: Option<std::time::Instant>,
+    /// The flag `killOp` raises for its operation: the statement ends with `Interrupted` (11601) before its next
+    /// step once it is raised (FR-025).
+    pub interrupt: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+/// What a statement gives for one ask.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SqlPart {
+    /// The rows of its next batch, or its Arrow messages.
+    pub documents: Vec<Document>,
+    /// Whether its rows ended: no ask follows, and the statement let go of everything it held.
+    pub done: bool,
+}
+
+/// A statement whose operators wait in their shard for the cursor that reads it (FR-025, FR-038). Dropping the last
+/// handle ends it there: its operators, its memory and its spill files go.
+pub trait SqlStream: Send + Sync + std::fmt::Debug {
+    /// Its next batch, stepping its operators until the batch is made or its rows end.
+    ///
+    /// # Errors
+    ///
+    /// What it failed with, a kill or its deadline; it has then ended.
+    fn more(&self, want: SqlWant, limits: SqlLimits) -> Result<SqlPart, CommandError>;
+}
+
+/// A statement that a cursor reads, shared by the clones of the cursor's state.
+#[derive(Clone)]
+pub struct SqlRows(pub Arc<dyn SqlStream>);
+
+impl SqlRows {
+    /// The statement's next batch ([`SqlStream::more`]).
+    ///
+    /// # Errors
+    ///
+    /// What the statement failed with.
+    pub fn more(&self, want: SqlWant, limits: SqlLimits) -> Result<SqlPart, CommandError> {
+        self.0.more(want, limits)
+    }
+}
+
+impl PartialEq for SqlRows {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::fmt::Debug for SqlRows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("SqlRows").field(&self.0).finish()
+    }
+}
+
+/// What [`Backend::sql_open`] gives.
+#[derive(Debug)]
+pub enum SqlOpened {
+    /// The whole answer, computed.
+    Whole(SqlAnswer),
+    /// A statement whose rows are made as the cursor asks, with its columns (names made unique, types).
+    Stream {
+        /// The names and the types of its columns.
+        columns: Vec<(String, String)>,
+        /// The statement.
+        rows: SqlRows,
+    },
+}
+
+/// A statement planned and ready to give its rows ([`open_job`]).
+pub enum Opened {
+    /// An answer made whole while it was planned: `SHOW TABLES`, `SHOW COLUMNS`, `EXPLAIN` and the `explain`
+    /// command's document.
+    Answer(SqlAnswer),
+    /// Batches already computed: a `SET` (none), a `SHOW` of a variable, `SHOW FUNCTIONS`, a plan run across ranges.
+    Batches {
+        /// The schema of the result.
+        schema: SchemaRef,
+        /// The batches.
+        batches: Vec<Batch>,
+    },
+    /// The tree of operators under `root`, to drive as the rows are asked for.
+    Tree {
+        /// The root of the tree, whose batches are the result's.
+        root: Node,
+        /// The statement's environment.
+        env: Rc<StatementEnv>,
+    },
+    /// Rows its runner makes its own way as they are asked for (a node's plan spread over ranges, with its
+    /// exchanges), which only that runner's node drives.
+    Running {
+        /// The schema of the result.
+        schema: SchemaRef,
+        /// What the runner made.
+        rows: Box<dyn std::any::Any>,
+    },
+}
+
+impl std::fmt::Debug for Opened {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Opened::Answer(a) => f.debug_tuple("Answer").field(a).finish(),
+            Opened::Batches { batches, .. } => {
+                f.debug_struct("Batches").field("batches", &batches.len()).finish()
+            }
+            Opened::Tree { root, .. } => {
+                f.debug_struct("Tree").field("root", &root.op().name()).finish()
+            }
+            Opened::Running { .. } => f.write_str("Running"),
+        }
+    }
+}
+
 /// What runs the parts of a statement that may give the core back: its optimization and its operators.
 pub trait Runner {
     /// The optimized plan of `plan` as of the statement's instant.
@@ -225,6 +351,23 @@ pub trait Runner {
     ) -> Result<Vec<Batch>, SqlError> {
         let root = plan.instantiate(scans)?;
         self.drive(root, env)
+    }
+
+    /// The rows of `plan` for a cursor ([`open_job`]): by default every batch, computed with [`Runner::run_plan`]. A
+    /// runner that drives the operators as the cursor asks gives the tree of a plan that runs whole on its shard.
+    ///
+    /// # Errors
+    ///
+    /// The error of the plan's operators, or of an operator or a fragment when the plan runs whole.
+    fn open_plan(
+        &mut self,
+        plan: PhysicalPlan,
+        scans: &mut dyn ScanFactory,
+        env: Rc<StatementEnv>,
+    ) -> Result<Opened, SqlError> {
+        let schema = Rc::clone(&plan.schema);
+        let batches = self.run_plan(plan, scans, env)?;
+        Ok(Opened::Batches { schema, batches })
     }
 
     /// The stages `EXPLAIN` shows of `plan`, as [`Runner::run_plan`] would run them: by default the whole plan in
@@ -311,6 +454,7 @@ fn parse_one(text: &str) -> Result<Analysed, CommandError> {
 ///
 /// The codes of `contracts/sql-command.md`.
 pub fn sql<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, CommandError> {
+    let want = SqlWant { arrow: arrow_asked(ctx.cmd)?, empty: false };
     let job = prepare(ctx)?;
     let sampled: Vec<(u32, u64, Option<u64>)> = job
         .tables
@@ -325,16 +469,38 @@ pub fn sql<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Comman
             ))
         })
         .collect();
-    let answer = match ctx.backend.sql_run(job) {
+    let opened = match ctx.backend.sql_open(job) {
         // A column a sampled schema lacks may have come to the documents since the sample (FR-019): the schemas old
         // enough are sampled again and the statement runs once more.
         Err(e) if is_unknown_column(&e) && resample(ctx, &sampled)? => {
             let job = prepare(ctx)?;
-            ctx.backend.sql_run(job)?
+            ctx.backend.sql_open(job)?
         }
-        answer => answer?,
+        opened => opened?,
     };
-    reply(ctx, answer)
+    match opened {
+        SqlOpened::Whole(answer) if !want.arrow => reply(ctx, answer),
+        SqlOpened::Whole(_) => Err(CommandError::new(
+            COMMAND_NOT_SUPPORTED,
+            "this node gives the rows of a statement as Arrow only from its SQL group",
+        )),
+        SqlOpened::Stream { columns, rows } => {
+            let source = super::query::Source::Sql { rows, want };
+            cursor_reply(ctx, columns, source, VecDeque::new())
+        }
+    }
+}
+
+/// The field of the `sql` command that asks for its rows as the messages of the Arrow stream (025 FR-074, FR-076).
+pub const ARROW_FIELD: &str = "arrow";
+
+/// Whether the command asks for its rows as Arrow ([`ARROW_FIELD`]).
+fn arrow_asked(cmd: &Document) -> Result<bool, CommandError> {
+    match cmd.get(ARROW_FIELD) {
+        None => Ok(false),
+        Some(Value::Boolean(b)) => Ok(*b),
+        Some(_) => Err(CommandError::new(TYPE_MISMATCH, "arrow must be a boolean")),
+    }
 }
 
 /// Samples again the schemas of `sampled` (collection, version, mark of its sample) whose sample is at least a minute
@@ -688,7 +854,13 @@ fn reply<B: Backend + ?Sized>(
     ctx: &mut Ctx<'_, B>,
     answer: SqlAnswer,
 ) -> Result<Document, CommandError> {
-    let first = match ctx.cmd.get("batchSize") {
+    let rows = VecDeque::from(answer.rows);
+    cursor_reply(ctx, answer.columns, super::query::Source::Done, rows)
+}
+
+/// The rows of the first batch the command asks for (`batchSize`), 101 without one.
+fn first_batch(cmd: &Document) -> Result<usize, CommandError> {
+    Ok(match cmd.get("batchSize") {
         None => DEFAULT_FIRST_BATCH,
         Some(v) => match v {
             Value::Int32(n) => usize::try_from(*n).ok(),
@@ -699,14 +871,22 @@ fn reply<B: Backend + ?Sized>(
         .ok_or_else(|| {
             CommandError::new(BAD_VALUE, "batchSize must be a number of zero or more")
         })?,
-    };
-    let mut rows = VecDeque::from(answer.rows);
-    let batch: Vec<Value> = rows.drain(..first.min(rows.len())).map(Value::Document).collect();
-    let ns = format!("{}.{CURSOR_COLLECTION}", ctx.db);
-    let exhausted = rows.is_empty();
-    let state = super::query::QueryCursor {
-        source: super::query::Source::Done,
-        buffered: rows,
+    })
+}
+
+/// The cursor of a statement with `columns`, whose rows are `buffered` and then those of `source`: its first batch
+/// (`batchSize`), which a statement that makes its rows as they are asked makes now, and the cursor that keeps the
+/// rest. A result that ended in the first batch leaves no cursor.
+fn cursor_reply<B: Backend + ?Sized>(
+    ctx: &mut Ctx<'_, B>,
+    columns: Vec<(String, String)>,
+    source: super::query::Source,
+    buffered: VecDeque<Document>,
+) -> Result<Document, CommandError> {
+    let first = first_batch(ctx.cmd)?;
+    let mut state = super::query::QueryCursor {
+        source,
+        buffered,
         skip: 0,
         left: None,
         tail: None,
@@ -716,9 +896,21 @@ fn reply<B: Backend + ?Sized>(
         held: 0,
         return_key: false,
     };
+    // A failure here drops the state, and with it the statement.
+    let (batch, short) = state.batch(&mut *ctx.backend, Some(first))?;
+    if let super::query::Source::Sql { rows, want } = &state.source
+        && first == 0
+    {
+        // A first batch of no rows computes none: the statement lets go of its place until the first `getMore`.
+        let release = SqlWant { empty: true, ..*want };
+        ctx.backend.sql_more(rows, release, SqlLimits::default())?;
+    }
+    let batch: Vec<Value> = batch.into_iter().map(Value::Document).collect();
+    let ns = format!("{}.{CURSOR_COLLECTION}", ctx.db);
+    let exhausted =
+        short || (state.source == super::query::Source::Done && state.buffered.is_empty());
     let id = super::query::keep(ctx, &ns, state, exhausted, false)?;
-    let columns: Vec<Value> = answer
-        .columns
+    let columns: Vec<Value> = columns
         .into_iter()
         .map(|(name, ty)| Value::Document(Document::new().with("name", name).with("type", ty)))
         .collect();
@@ -733,6 +925,29 @@ fn reply<B: Backend + ?Sized>(
 ///
 /// The statement's error with its code.
 pub fn run_job(job: SqlJob, runner: &mut dyn Runner) -> Result<SqlAnswer, CommandError> {
+    match open_job(job, runner)? {
+        Opened::Answer(answer) => Ok(answer),
+        Opened::Batches { schema, batches } => answer_of(&schema, &batches),
+        Opened::Tree { root, env } => {
+            let schema = root.op().schema();
+            let batches = runner.drive(root, env).map_err(|e| command_error(&e))?;
+            answer_of(&schema, &batches)
+        }
+        Opened::Running { .. } => Err(CommandError::new(
+            crate::error::INTERNAL_ERROR,
+            "a statement opened for a cursor runs whole only through its node",
+        )),
+    }
+}
+
+/// Plans `job` with `runner` up to where its rows begin, in the thread that calls it: analysed, planned over its
+/// tables, optimized and made physical; then its tree of operators to drive ([`Runner::open_plan`]), or what it
+/// answered without operators.
+///
+/// # Errors
+///
+/// The statement's error with its code.
+pub fn open_job(job: SqlJob, runner: &mut dyn Runner) -> Result<Opened, CommandError> {
     if job
         .interrupt
         .as_ref()
@@ -786,15 +1001,14 @@ pub fn run_job(job: SqlJob, runner: &mut dyn Runner) -> Result<SqlAnswer, Comman
         None => Session::new(start()?).run(statement, &catalog, &job.parameters),
     }
     .map_err(|e| command_error(&e))?;
-    let batches = match answer {
+    let computed = |batch: Batch| Opened::Batches { schema: batch.schema(), batches: vec![batch] };
+    let opened = match answer {
         Answer::Plan(LogicalPlan::Show(Show {
             kind: kind @ (ShowKind::Tables | ShowKind::Columns { .. }),
             ..
-        })) => {
-            return shown(&kind, &catalogue, &job.database);
-        }
+        })) => Opened::Answer(shown(&kind, &catalogue, &job.database)?),
         Answer::Plan(LogicalPlan::Show(Show { kind: ShowKind::Functions { filter }, .. })) => {
-            vec![functions_shown(filter.as_deref()).map_err(|e| command_error(&e))?]
+            computed(functions_shown(filter.as_deref()).map_err(|e| command_error(&e))?)
         }
         Answer::Plan(plan) => {
             // `EXPLAIN` and `EXPLAIN ANALYZE` plan the statement they wrap; the `explain` command, the statement.
@@ -834,19 +1048,22 @@ pub fn run_job(job: SqlJob, runner: &mut dyn Runner) -> Result<SqlAnswer, Comman
             let env = Rc::new(env);
             match explaining {
                 None => {
-                    runner.run_plan(physical, &mut scans, env).map_err(|e| command_error(&e))?
+                    runner.open_plan(physical, &mut scans, env).map_err(|e| command_error(&e))?
                 }
                 Some(explaining) => {
                     let plans = Plans { logical: &plan, physical };
-                    return explained(explaining, plans, runner, &mut scans, env)
-                        .map_err(|e| command_error(&e));
+                    let answer = explained(explaining, plans, runner, &mut scans, env)
+                        .map_err(|e| command_error(&e))?;
+                    Opened::Answer(answer)
                 }
             }
         }
-        Answer::Rows(batch) => vec![batch],
-        Answer::Set | Answer::Accepted(_) | Answer::Cleaned => Vec::new(),
+        Answer::Rows(batch) => computed(batch),
+        Answer::Set | Answer::Accepted(_) | Answer::Cleaned => {
+            Opened::Batches { schema: Rc::new(Schema::empty()), batches: Vec::new() }
+        }
     };
-    answer_of(&batches)
+    Ok(opened)
 }
 
 /// `SHOW FUNCTIONS [LIKE <pattern>]` (FR-072): a row for each function of the node, with its name and its kind
@@ -924,7 +1141,8 @@ fn shown(
     match kind {
         ShowKind::Columns { table_ref, .. } => {
             let name = table_of(table_ref, database).map_err(|e| command_error(&e))?;
-            let all = answer_of(std::slice::from_ref(table("columns")?))?;
+            let columns_table = table("columns")?;
+            let all = answer_of(&columns_table.schema(), std::slice::from_ref(columns_table))?;
             let of_table = |row: &Document| {
                 row.get("table_schema") == Some(&Value::from(name.database.as_str()))
                     && row.get("table_name") == Some(&Value::from(name.collection.as_str()))
@@ -942,7 +1160,10 @@ fn shown(
             let rows = all.rows.iter().filter(|row| of_table(row)).map(pick).collect();
             Ok(SqlAnswer { columns, rows, explained: None })
         }
-        _ => answer_of(std::slice::from_ref(table("tables")?)),
+        _ => {
+            let tables = table("tables")?;
+            answer_of(&tables.schema(), std::slice::from_ref(tables))
+        }
     }
 }
 
@@ -1167,10 +1388,20 @@ fn table_of(reference: &TableReference, database: &str) -> Result<TableName, Sql
         .ok_or_else(|| SqlError::Plan(format!("no table is named {reference}")))
 }
 
-/// The columns and the rows of `batches`; a name that repeats gets `_2`, `_3`… (`contracts/sql-command.md`).
-fn answer_of(batches: &[Batch]) -> Result<SqlAnswer, CommandError> {
-    let Some(first) = batches.first() else { return Ok(SqlAnswer::default()) };
-    let schema: &Schema = &first.schema();
+/// The columns of `schema` and the rows of `batches`.
+fn answer_of(schema: &Schema, batches: &[Batch]) -> Result<SqlAnswer, CommandError> {
+    let columns = columns_of(schema);
+    let mut rows = Vec::with_capacity(batches.iter().map(RecordBatch::num_rows).sum());
+    for batch in batches {
+        rows.extend(rows_of(batch, &columns)?);
+    }
+    Ok(SqlAnswer { columns, rows, explained: None })
+}
+
+/// The names and the types of the columns of a result of `schema`; a name that repeats gets `_2`, `_3`…
+/// (`contracts/sql-command.md`).
+#[must_use]
+pub fn columns_of(schema: &Schema) -> Vec<(String, String)> {
     let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
     let mut columns = Vec::with_capacity(schema.fields().len());
     for field in schema.fields() {
@@ -1179,17 +1410,106 @@ fn answer_of(batches: &[Batch]) -> Result<SqlAnswer, CommandError> {
         let name = if *n == 1 { field.name().clone() } else { format!("{}_{n}", field.name()) };
         columns.push((name, field.data_type().to_string()));
     }
-    let mut rows = Vec::new();
-    for batch in batches {
-        for row in 0..batch.num_rows() {
-            let mut document = Document::new();
-            for (i, (name, _)) in columns.iter().enumerate() {
-                document.push(name.as_str(), value_at(batch.column(i).as_ref(), row)?);
-            }
-            rows.push(document);
+    columns
+}
+
+/// A document for each row of `batch`, with a key for each of `columns` ([`columns_of`] of its schema) in order.
+///
+/// # Errors
+///
+/// `BadValue` for a value without a BSON form (a decimal out of the range of Decimal128).
+pub fn rows_of(batch: &Batch, columns: &[(String, String)]) -> Result<Vec<Document>, CommandError> {
+    let mut rows = Vec::with_capacity(batch.num_rows());
+    for row in 0..batch.num_rows() {
+        let mut document = Document::new();
+        for (i, (name, _)) in columns.iter().enumerate() {
+            document.push(name.as_str(), value_at(batch.column(i).as_ref(), row)?);
         }
+        rows.push(document);
     }
-    Ok(SqlAnswer { columns, rows, explained: None })
+    Ok(rows)
+}
+
+/// The field of a document of a statement's cursor asked for as Arrow ([`SqlWant::arrow`]): the bytes of messages of
+/// the Arrow stream, each with its marker and its length, as the stream writes them (`contracts/http-arrow-flight.md`).
+pub const ARROW_BYTES: &str = "ipc";
+/// The most bytes of messages a document carries: a batch whose messages pass it goes in two halves, so that a
+/// document stays under the largest document of 16 MiB.
+pub const ARROW_DOCUMENT_BYTES: usize = 8 * 1024 * 1024;
+
+fn arrow_error(e: impl std::fmt::Display) -> CommandError {
+    CommandError::new(crate::error::INTERNAL_ERROR, format!("the rows do not write as Arrow: {e}"))
+}
+
+fn arrow_document(bytes: Vec<u8>) -> Document {
+    Document::new().with(ARROW_BYTES, Value::Binary { subtype: 0, bytes })
+}
+
+/// The bytes of the messages that document `doc` of a cursor asked for as Arrow carries.
+#[must_use]
+pub fn arrow_bytes(doc: &Document) -> Option<&[u8]> {
+    match doc.get(ARROW_BYTES) {
+        Some(Value::Binary { bytes, .. }) => Some(bytes.as_slice()),
+        _ => None,
+    }
+}
+
+/// The schema of the Arrow messages of a result of `schema`: its fields, with their types, nullability and metadata,
+/// named with the unique names of `columns` ([`columns_of`]), as the rows' keys are (FR-074, FR-076).
+#[must_use]
+pub fn arrow_schema(schema: &Schema, columns: &[(String, String)]) -> SchemaRef {
+    let fields: Vec<teseladb_columns::datatypes::Field> = schema
+        .fields()
+        .iter()
+        .zip(columns)
+        .map(|(field, (name, _))| (**field).clone().with_name(name.as_str()))
+        .collect();
+    Rc::new(Schema::new(fields))
+}
+
+/// The document of the schema message of a result of Arrow schema `schema` ([`arrow_schema`]): the first a cursor
+/// asked for as Arrow gives.
+///
+/// # Errors
+///
+/// `InternalError` for a type the format does not write.
+pub fn arrow_schema_document(schema: &Schema) -> Result<Document, CommandError> {
+    let mut bytes = Vec::new();
+    teseladb_columns::ipc::schema_message(schema).map_err(arrow_error)?.encapsulate(&mut bytes);
+    Ok(arrow_document(bytes))
+}
+
+/// The documents of the messages of `batch` (its dictionaries, then the batch) under Arrow schema `schema`: one, or
+/// more when they pass [`ARROW_DOCUMENT_BYTES`]; none for a batch without rows. The batch's columns go as they are,
+/// with the types the statement gave them.
+///
+/// # Errors
+///
+/// `InternalError` for a batch that does not fit `schema` or a type the format does not write.
+pub fn arrow_documents(batch: &Batch, schema: &SchemaRef) -> Result<Vec<Document>, CommandError> {
+    if batch.num_rows() == 0 {
+        return Ok(Vec::new());
+    }
+    let batch =
+        RecordBatch::try_new(Rc::clone(schema), batch.columns().to_vec()).map_err(arrow_error)?;
+    let mut out = Vec::new();
+    arrow_halves(&batch, &mut out)?;
+    Ok(out)
+}
+
+fn arrow_halves(batch: &RecordBatch, out: &mut Vec<Document>) -> Result<(), CommandError> {
+    let mut bytes = Vec::new();
+    for message in teseladb_columns::ipc::batch_messages(batch).map_err(arrow_error)? {
+        message.encapsulate(&mut bytes);
+    }
+    let rows = batch.num_rows();
+    if bytes.len() <= ARROW_DOCUMENT_BYTES || rows < 2 {
+        out.push(arrow_document(bytes));
+        return Ok(());
+    }
+    let half = rows / 2;
+    arrow_halves(&batch.slice(0, half), out)?;
+    arrow_halves(&batch.slice(half, rows - half), out)
 }
 
 /// The BSON value of row `row` of `array` (`contracts/sql-command.md`, types of the result).

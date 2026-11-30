@@ -119,6 +119,15 @@ pub enum Source {
         /// Where the next document starts.
         offset: u64,
     },
+    /// The rows of a statement of the SQL, which its operators make in its shard as the cursor asks for them (025
+    /// FR-025, FR-038): each refill is the statement's next batch, as rows or as Arrow. The statement ends once the
+    /// cursor drops it (exhausted, killed, timed out or failed).
+    Sql {
+        /// The statement.
+        rows: super::sql::SqlRows,
+        /// What each refill asks of it.
+        want: super::sql::SqlWant,
+    },
     /// Everything is in the buffer.
     Done,
 }
@@ -802,6 +811,16 @@ impl QueryCursor {
         if let Source::Index { .. } = &self.source {
             return self.refill_index(backend);
         }
+        if let Source::Sql { rows, want } = &self.source {
+            let (rows, want) = (rows.clone(), *want);
+            let part = backend.sql_more(&rows, want, super::sql::SqlLimits::default())?;
+            self.buffered.extend(part.documents);
+            if part.done {
+                // Dropping the statement ends it in its shard.
+                self.source = Source::Done;
+            }
+            return Ok(());
+        }
         if let Source::Spilled { run, offset } = &mut self.source {
             let (next, read) = super::cursor_spill::refill(run, *offset, &mut self.buffered)?;
             self.held += read;
@@ -818,7 +837,11 @@ impl QueryCursor {
                 *chunk = chunk.saturating_mul(2).min(SCAN_CHUNK);
                 (next, end, filter, projection, collation, concern, vars, size)
             }
-            Source::Done | Source::Spilled { .. } | Source::Oplog { .. } | Source::Index { .. } => {
+            Source::Done
+            | Source::Spilled { .. }
+            | Source::Oplog { .. }
+            | Source::Index { .. }
+            | Source::Sql { .. } => {
                 return Ok(());
             }
         };

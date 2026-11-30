@@ -285,6 +285,13 @@ pub struct Mem {
     pub sql_places: usize,
     /// The flag of `killOp` each SQL statement the node ran came with (025 FR-025).
     pub sql_interrupts: Vec<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>,
+    /// With `Some(n)`, a statement opened for a cursor gives its rows `n` at a time as the cursor asks, as a node's
+    /// statement does ([`ScriptedRows`]); without, it runs whole (025 T229).
+    pub sql_stream_rows: Option<usize>,
+    /// What the cursors asked of their statements, in order.
+    pub sql_asks: std::sync::Arc<std::sync::Mutex<Vec<teseladb_wire::commands::sql::SqlWant>>>,
+    /// The statements opened for a cursor that ended (their handle dropped).
+    pub sql_streams_ended: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// The tenants whose `archiveEnabled` switch is on (025 FR-079).
     pub archive_tenants: Vec<u32>,
     /// The access list of every tenant (007 FR-035).
@@ -720,6 +727,39 @@ impl Mem {
     }
 }
 
+/// A statement whose rows, computed whole, a cursor takes a batch per ask, as a node's statement gives them: an ask
+/// after the last batch finds the end (025 T229).
+#[derive(Debug)]
+pub struct ScriptedRows {
+    batches: std::sync::Mutex<std::collections::VecDeque<Vec<Document>>>,
+    asks: std::sync::Arc<std::sync::Mutex<Vec<teseladb_wire::commands::sql::SqlWant>>>,
+    ended: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl teseladb_wire::commands::sql::SqlStream for ScriptedRows {
+    fn more(
+        &self,
+        want: teseladb_wire::commands::sql::SqlWant,
+        _limits: teseladb_wire::commands::sql::SqlLimits,
+    ) -> Result<teseladb_wire::commands::sql::SqlPart, CommandError> {
+        use teseladb_wire::commands::sql::SqlPart;
+        self.asks.lock().unwrap().push(want);
+        if want.empty {
+            return Ok(SqlPart::default());
+        }
+        Ok(match self.batches.lock().unwrap().pop_front() {
+            Some(documents) => SqlPart { documents, done: false },
+            None => SqlPart { documents: Vec::new(), done: true },
+        })
+    }
+}
+
+impl Drop for ScriptedRows {
+    fn drop(&mut self) {
+        self.ended.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 impl Backend for Mem {
     fn collection(&mut self, ns: &Namespace) -> Result<Option<CollectionEntry>, CommandError> {
         self.catalog_reads += 1;
@@ -988,6 +1028,25 @@ impl Backend for Mem {
     ) -> Result<teseladb_wire::commands::sql::SqlAnswer, CommandError> {
         self.sql_interrupts.push(job.interrupt.clone());
         teseladb_wire::commands::sql::run_job(job, &mut teseladb_wire::commands::sql::PlainRunner)
+    }
+
+    fn sql_open(
+        &mut self,
+        job: teseladb_wire::commands::sql::SqlJob,
+    ) -> Result<teseladb_wire::commands::sql::SqlOpened, CommandError> {
+        use teseladb_wire::commands::sql::{SqlOpened, SqlRows};
+        let Some(rows) = self.sql_stream_rows else {
+            return self.sql_run(job).map(SqlOpened::Whole);
+        };
+        let answer = self.sql_run(job)?;
+        let batches = answer.rows.chunks(rows.max(1)).map(<[Document]>::to_vec).collect();
+        let stream = ScriptedRows {
+            batches: std::sync::Mutex::new(batches),
+            asks: std::sync::Arc::clone(&self.sql_asks),
+            ended: std::sync::Arc::clone(&self.sql_streams_ended),
+        };
+        let rows = SqlRows(std::sync::Arc::new(stream));
+        Ok(SqlOpened::Stream { columns: answer.columns, rows })
     }
 
     fn gate_everywhere(

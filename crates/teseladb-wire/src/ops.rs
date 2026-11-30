@@ -1167,6 +1167,27 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         self.inner.sql_run(crate::commands::sql::SqlJob { interrupt, ..job })
     }
 
+    fn sql_open(
+        &mut self,
+        job: crate::commands::sql::SqlJob,
+    ) -> Result<crate::commands::sql::SqlOpened, CommandError> {
+        self.check()?;
+        let interrupt = Some(std::sync::Arc::clone(&self.cancel.0));
+        self.inner.sql_open(crate::commands::sql::SqlJob { interrupt, ..job })
+    }
+
+    fn sql_more(
+        &mut self,
+        rows: &crate::commands::sql::SqlRows,
+        want: crate::commands::sql::SqlWant,
+        limits: crate::commands::sql::SqlLimits,
+    ) -> Result<crate::commands::sql::SqlPart, CommandError> {
+        self.check()?;
+        // `killOp` of the `getMore` that asks reaches the statement between two of its steps (025 FR-025).
+        let interrupt = Some(std::sync::Arc::clone(&self.cancel.0));
+        self.inner.sql_more(rows, want, crate::commands::sql::SqlLimits { interrupt, ..limits })
+    }
+
     fn sql_reader(&mut self) -> Option<Box<dyn crate::commands::sql::scan::TableRead>> {
         self.inner.sql_reader()
     }

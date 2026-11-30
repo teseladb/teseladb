@@ -460,8 +460,56 @@ pub fn run(
     env: &Rc<StatementEnv>,
     (control, options, temp): (&Control, StepOptions, Option<Arc<TempStore>>),
     placement: &Placement,
-    (seed, credit): (u64, u64),
+    sizes: (u64, u64),
 ) -> Result<Vec<Batch>> {
+    let mut run = open(plan, scans, env, (control, temp), placement, sizes)?;
+    let mut out = Vec::new();
+    let answer = loop {
+        match run.next_batch(control, options) {
+            Ok(Some(batch)) => out.push(batch),
+            Ok(None) => break Ok(out),
+            Err(e) => break Err(e),
+        }
+    };
+    run.finish(answer.as_ref().err());
+    answer
+}
+
+/// A plan spread over ranges, running at its coordinator: its operators, the exchanges that gather its fragments and
+/// the statement's spill store, driven a batch at a time in the statement's engine thread. A cursor keeps it between
+/// two of its asks (FR-025, FR-038): the fragments wait meanwhile for the credit its receivers give as they read.
+/// Dropped before its end, it ends its fragments as cancelled and removes its spill files.
+pub struct SpreadRun {
+    root: Node,
+    env: Rc<StatementEnv>,
+    hub: Rc<RefCell<Hub>>,
+    statement: u128,
+    stepper: Stepper,
+    spill: SqlSpill,
+    disk: Option<Box<dyn Disk>>,
+    ended: bool,
+}
+
+impl std::fmt::Debug for SpreadRun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpreadRun").field("statement", &self.statement).finish_non_exhaustive()
+    }
+}
+
+/// Opens `plan` at this coordinator ([`run`]'s first half): its leaf fragments started on the nodes and cores of
+/// their ranges, the rest of its operators made with `scans`, nothing driven yet.
+///
+/// # Errors
+///
+/// The error of the plan's operators or of the temporary store; the fragments started are then ended.
+pub fn open(
+    plan: &PhysicalPlan,
+    scans: &mut dyn ScanFactory,
+    env: &Rc<StatementEnv>,
+    (control, temp): (&Control, Option<Arc<TempStore>>),
+    placement: &Placement,
+    (seed, credit): (u64, u64),
+) -> Result<SpreadRun> {
     let statement = (u128::from(placement.me.0) << 64) | u128::from(seed);
     let mut inbox = Inbox::open().map_err(|e| SqlError::Internal(e.to_string()))?;
     inbox.listen(Endpoint::Coordinator { statement });
@@ -490,79 +538,117 @@ pub fn run(
         next_fragment: 0,
     };
     let batch_rows = spread.batch_rows;
-    let answer = instantiate_spread(plan, &mut spread, batch_rows)
-        .and_then(|root| drive(root, env, (control, options, temp), &hub));
-    let mut hub = hub.borrow_mut();
-    match &answer {
-        Ok(_) => hub.end(SqlEndReason::Done),
-        Err(error) => hub.end(SqlEndReason::Error {
+    let opened = instantiate_spread(plan, &mut spread, batch_rows).and_then(|root| {
+        // The statement's store opens here, in its engine thread, which may wait for the shard's executor.
+        let disk: Option<Box<dyn Disk>> = match &temp {
+            Some(t) => {
+                Some(ShardSpillDisk::new(t.root().to_path_buf()).disk().map_err(|e| {
+                    SqlError::Internal(format!("the temporary store: {}", e.message))
+                })?)
+            }
+            None => None,
+        };
+        Ok((root, disk))
+    });
+    let (root, disk) = match opened {
+        Ok(parts) => parts,
+        Err(error) => {
+            hub.borrow_mut().end(end_reason(Some(&error)));
+            sql_exchange::forget(statement);
+            return Err(error);
+        }
+    };
+    Ok(SpreadRun {
+        root,
+        env: Rc::clone(env),
+        hub,
+        statement,
+        stepper: Stepper::new(),
+        spill: SqlSpill::new(temp),
+        disk,
+        ended: false,
+    })
+}
+
+/// How the fragments of a statement learn its end: done, or failed with `error`.
+fn end_reason(error: Option<&SqlError>) -> SqlEndReason {
+    match error {
+        None => SqlEndReason::Done,
+        Some(error) => SqlEndReason::Error {
             code: teseladb_sqlexec::error::code_of(error)
                 .unwrap_or(teseladb_sqlexec::error::INTERNAL_ERROR),
             message: error.to_string(),
-        }),
+        },
     }
-    sql_exchange::forget(statement);
-    answer
 }
 
-/// Drives `root` to its end in this engine thread, parking on the statement's inbox while its receivers wait. Its
-/// operators spill to the node's temporary store `temp` through the shard's executor, which the thread waits for
-/// parked (FR-035); the statement's files go however it ends.
-fn drive(
-    root: Node,
-    env: &Rc<StatementEnv>,
-    (control, options, temp): (&Control, StepOptions, Option<Arc<TempStore>>),
-    hub: &Rc<RefCell<Hub>>,
-) -> Result<Vec<Batch>> {
-    let mut disk: Option<Box<dyn Disk>> = match &temp {
-        Some(t) => Some(
-            ShardSpillDisk::new(t.root().to_path_buf())
-                .disk()
-                .map_err(|e| SqlError::Internal(format!("the temporary store: {}", e.message)))?,
-        ),
-        None => None,
-    };
-    let mut spill = SqlSpill::new(temp);
-    let answer = drive_spilling(root, env, (control, options), hub, (&mut spill, &mut disk));
-    match disk.as_mut() {
-        Some(disk) => sql_spill::clear(&mut spill, &mut **disk),
-        None => drop(spill.clear()),
+impl SpreadRun {
+    /// The schema of its result.
+    #[must_use]
+    pub fn schema(&self) -> teseladb_columns::datatypes::SchemaRef {
+        self.root.op().schema()
     }
-    answer
-}
 
-/// [`drive`] with the statement's store `spill` over `disk` (`None`: in memory).
-fn drive_spilling(
-    mut root: Node,
-    env: &Rc<StatementEnv>,
-    (control, options): (&Control, StepOptions),
-    hub: &Rc<RefCell<Hub>>,
-    (spill, disk): (&mut SqlSpill, &mut Option<Box<dyn Disk>>),
-) -> Result<Vec<Batch>> {
-    let mut stepper = Stepper::new();
-    let mut out = Vec::new();
-    loop {
-        control.check()?;
-        let mut budget = Budget::new(options.units());
-        let operator = stepper.operator(&root);
-        let start = Instant::now();
-        let advanced = stepper.advance(&mut root, env, &mut budget, &mut |request| {
-            if let IoRequest::SpillWrite { chunk, .. } = &request {
-                metrics::spilled(operator, chunk.len() as u64);
+    /// Drives the plan in this engine thread until its root gives a batch (`Some`) or ends (`None`), parking on the
+    /// statement's inbox while its receivers wait. Its operators spill to the node's temporary store through the
+    /// shard's executor, which the thread waits for parked (FR-035).
+    ///
+    /// # Errors
+    ///
+    /// The error an operator or a fragment failed with; the statement's kill or deadline.
+    pub fn next_batch(&mut self, control: &Control, options: StepOptions) -> Result<Option<Batch>> {
+        loop {
+            control.check()?;
+            let mut budget = Budget::new(options.units());
+            let operator = self.stepper.operator(&self.root);
+            let start = Instant::now();
+            let (spill, disk) = (&mut self.spill, &mut self.disk);
+            let advanced =
+                self.stepper.advance(&mut self.root, &self.env, &mut budget, &mut |request| {
+                    if let IoRequest::SpillWrite { chunk, .. } = &request {
+                        metrics::spilled(operator, chunk.len() as u64);
+                    }
+                    sql_spill::execute_in(&mut *spill, disk.as_deref_mut(), request)
+                })?;
+            metrics::step(operator, start.elapsed(), options.budget);
+            let given = match advanced {
+                Advance::Batch(batch) => Some(batch),
+                Advance::Done => return Ok(None),
+                Advance::Stepped(_) => None,
+            };
+            let starved = std::mem::replace(&mut self.hub.borrow_mut().starved, false);
+            if starved {
+                self.hub.borrow_mut().wait();
+            } else {
+                wait::yield_if_asked();
             }
-            sql_spill::execute_in(&mut *spill, disk.as_deref_mut(), request)
-        })?;
-        metrics::step(operator, start.elapsed(), options.budget);
-        match advanced {
-            Advance::Batch(batch) => out.push(batch),
-            Advance::Done => return Ok(out),
-            Advance::Stepped(_) => {}
+            if let Some(batch) = given {
+                return Ok(Some(batch));
+            }
         }
-        let starved = std::mem::replace(&mut hub.borrow_mut().starved, false);
-        if starved {
-            hub.borrow_mut().wait();
-        } else {
-            wait::yield_if_asked();
+    }
+
+    /// Ends the statement: its fragments learn it ended well, or failed with `error`, and its spill files go.
+    pub fn finish(mut self, error: Option<&SqlError>) {
+        self.end(end_reason(error));
+    }
+
+    fn end(&mut self, reason: SqlEndReason) {
+        if std::mem::replace(&mut self.ended, true) {
+            return;
         }
+        self.hub.borrow_mut().end(reason);
+        sql_exchange::forget(self.statement);
+        match self.disk.as_mut() {
+            Some(disk) => sql_spill::clear(&mut self.spill, &mut **disk),
+            None => drop(self.spill.clear()),
+        }
+    }
+}
+
+impl Drop for SpreadRun {
+    fn drop(&mut self) {
+        // A cursor that let it go before its end: killed, timed out or failed.
+        self.end(SqlEndReason::Cancelled);
     }
 }

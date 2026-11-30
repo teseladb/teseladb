@@ -272,47 +272,161 @@ pub fn drive_with(
 ) -> Future<Result<Vec<Batch>>> {
     debug_assert!(group::known().is_none_or(|g| g == current_scheduling_group()));
     make_coroutine(async move {
-        let mut root = root;
-        let mut stepper = Stepper::new();
-        let mut spill = spill;
+        let mut drive = Drive::new(root, env, spill, disk);
         let mut out = Vec::new();
         let ended = loop {
-            if let Err(e) = control.check() {
-                break Err(e);
+            match drive.until_batch(&control, options).await {
+                Ok(Some(batch)) => out.push(batch),
+                Ok(None) => break Ok(()),
+                Err(e) => break Err(e),
             }
+        };
+        drive.clear().await;
+        Ok::<_, ExceptionPtr>(ended.map(|()| out))
+    })
+}
+
+/// A statement's operators on its shard, driven a batch at a time: the tree, the stepper where it stopped and the
+/// spill store with its files (FR-028, FR-035). A cursor keeps one between two of its asks (FR-025, FR-038).
+pub struct Drive {
+    root: Node,
+    stepper: Stepper,
+    env: Rc<StatementEnv>,
+    spill: SqlSpill,
+    disk: Option<ShardDisk>,
+}
+
+impl std::fmt::Debug for Drive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Drive").field("root", &self.root.op().name()).finish_non_exhaustive()
+    }
+}
+
+impl Drive {
+    /// The tree under `root`, whose operators spill to `spill`, with the files that `disk` (the shard's executor)
+    /// writes, or in memory without one.
+    #[must_use]
+    pub fn new(
+        root: Node,
+        env: Rc<StatementEnv>,
+        spill: SqlSpill,
+        disk: Option<ShardDisk>,
+    ) -> Drive {
+        Drive { root, stepper: Stepper::new(), env, spill, disk }
+    }
+
+    /// The tree under `root`, spilling to the node's temporary store `temp` (in memory without one); the shard's
+    /// executor of the store opens here, in the statement's engine thread, which may wait for it.
+    ///
+    /// # Errors
+    ///
+    /// An internal error when the shard's executor of the temporary store could not be opened.
+    pub fn in_temp(
+        root: Node,
+        env: Rc<StatementEnv>,
+        temp: Option<Arc<TempStore>>,
+    ) -> Result<Drive> {
+        let disk = match &temp {
+            Some(t) => {
+                Some(ShardSpillDisk::new(t.root().to_path_buf()).shard_disk().map_err(|e| {
+                    SqlError::Internal(format!("the temporary store: {}", e.message))
+                })?)
+            }
+            None => None,
+        };
+        Ok(Drive::new(root, env, SqlSpill::new(temp), disk))
+    }
+
+    /// The schema of the batches of its root.
+    #[must_use]
+    pub fn schema(&self) -> teseladb_columns::datatypes::SchemaRef {
+        self.root.op().schema()
+    }
+
+    /// Steps the tree until its root gives a batch (`Some`) or ends (`None`), one step at a time with the budget of
+    /// `options`, a `maybe_yield` after each, `control` looked at before each and the disk requests of the spill
+    /// waited for between two steps.
+    ///
+    /// # Errors
+    ///
+    /// What an operator failed with; `Interrupted` (11601) or `MaxTimeMSExpired` (50) from `control`.
+    pub async fn until_batch(
+        &mut self,
+        control: &Control,
+        options: StepOptions,
+    ) -> Result<Option<Batch>> {
+        loop {
+            control.check()?;
             let mut budget = Budget::new(options.units());
-            let operator = stepper.operator(&root);
+            let operator = self.stepper.operator(&self.root);
             let start = Instant::now();
-            let stepped = stepper.advance_to_io(&mut root, &env, &mut budget);
+            let stepped = self.stepper.advance_to_io(&mut self.root, &self.env, &mut budget);
             let took = start.elapsed();
             metrics::step(operator, took, options.budget);
             // The time of the step goes to its operator when `EXPLAIN ANALYZE` counts them.
-            stepper.charge(&root, u64::try_from(took.as_micros()).unwrap_or(u64::MAX));
-            match stepped {
-                Err(e) => break Err(e),
-                Ok(Stepping::Io(request)) => {
+            self.stepper.charge(&self.root, u64::try_from(took.as_micros()).unwrap_or(u64::MAX));
+            let given = match stepped? {
+                Stepping::Io(request) => {
                     if let IoRequest::SpillWrite { chunk, .. } = &request {
                         metrics::spilled(operator, chunk.len() as u64);
                     }
                     // The disk operation is waited for here, between two steps: the core serves others meanwhile.
-                    let result = match &disk {
-                        Some(disk) => spill::execute_on_shard(&mut spill, disk, request).await,
-                        None => spill::execute_in(&mut spill, None, request),
+                    let result = match &self.disk {
+                        Some(disk) => spill::execute_on_shard(&mut self.spill, disk, request).await,
+                        None => spill::execute_in(&mut self.spill, None, request),
                     };
-                    stepper.complete_io(&mut root, result);
+                    self.stepper.complete_io(&mut self.root, result);
+                    None
                 }
-                Ok(Stepping::Advanced(Advance::Batch(batch))) => out.push(batch),
-                Ok(Stepping::Advanced(Advance::Done)) => break Ok(()),
-                Ok(Stepping::Advanced(Advance::Stepped(_))) => {}
-            }
+                Stepping::Advanced(Advance::Batch(batch)) => Some(Some(batch)),
+                Stepping::Advanced(Advance::Done) => return Ok(None),
+                Stepping::Advanced(Advance::Stepped(_)) => None,
+            };
             maybe_yield().await;
-        };
-        match &disk {
-            Some(disk) => spill::clear_on_shard(&mut spill, disk).await,
-            None => drop(spill.clear()),
+            if let Some(batch) = given {
+                return Ok(batch);
+            }
         }
-        Ok::<_, ExceptionPtr>(ended.map(|()| out))
-    })
+    }
+
+    /// [`Drive::until_batch`] from a coroutine of the current scheduling group, waited for in the engine thread that
+    /// calls it (the statement's): the drive comes back with what the step gave.
+    pub fn next_here(
+        self,
+        control: Control,
+        options: StepOptions,
+    ) -> (Option<Drive>, Result<Option<Batch>>) {
+        let future = make_coroutine(async move {
+            let mut drive = self;
+            let given = drive.until_batch(&control, options).await;
+            Ok::<_, ExceptionPtr>((drive, given))
+        });
+        match future.get() {
+            Ok((drive, given)) => (Some(drive), given),
+            Err(e) => {
+                (None, Err(SqlError::Internal(format!("the statement's coroutine failed: {e}"))))
+            }
+        }
+    }
+
+    /// Removes the spill files of its operators: whatever ended the statement, before its answer or once its cursor
+    /// let it go.
+    pub async fn clear(&mut self) {
+        match &self.disk {
+            Some(disk) => spill::clear_on_shard(&mut self.spill, disk).await,
+            None => drop(self.spill.clear()),
+        }
+    }
+
+    /// [`Drive::clear`], waited for in the engine thread that calls it.
+    pub fn clear_here(self) {
+        let future = make_coroutine(async move {
+            let mut drive = self;
+            drive.clear().await;
+            Ok::<_, ExceptionPtr>(())
+        });
+        let _ = future.get();
+    }
 }
 
 /// [`drive`], waited for in the engine thread that calls it (that of [`in_sql_group`]).
