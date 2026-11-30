@@ -252,6 +252,38 @@ fn has_subquery(expr: &Expr) -> bool {
     .is_break()
 }
 
+/// Whether `select` has nothing but its columns, its `FROM`, its `WHERE` and, when `distinct` allows it, `DISTINCT`:
+/// the rewrites that build a statement again from those parts would otherwise drop a clause and change its rows.
+fn only_columns_from_and_filter(select: &Select, distinct: bool) -> bool {
+    (distinct || select.distinct.is_none())
+        && select.optimizer_hints.is_empty()
+        && select.top.is_none()
+        && select.exclude.is_none()
+        && select.into.is_none()
+        && select.lateral_views.is_empty()
+        && select.prewhere.is_none()
+        && select.connect_by.is_empty()
+        && matches!(&select.group_by,
+            GroupByExpr::Expressions(exprs, modifiers) if exprs.is_empty() && modifiers.is_empty())
+        && select.cluster_by.is_empty()
+        && select.distribute_by.is_empty()
+        && select.sort_by.is_empty()
+        && select.having.is_none()
+        && select.named_window.is_empty()
+        && select.qualify.is_none()
+}
+
+/// Whether `query` has no clause around its body but `ORDER BY`, `LIMIT` and `OFFSET`.
+fn only_order_and_limit(query: &Query) -> bool {
+    query.with.is_none()
+        && query.fetch.is_none()
+        && query.locks.is_empty()
+        && query.for_clause.is_none()
+        && query.settings.is_none()
+        && query.format_clause.is_none()
+        && query.pipe_operators.is_empty()
+}
+
 /// `x [NOT] IN (SELECT e FROM <functions only>)` as `[NOT] array_has((SELECT array_agg(e) FROM ...), x)`: a set
 /// that reads no table is computed once as a scalar subquery, which the node runs anywhere in an expression (inside
 /// a `CASE`, as Grafana's query builder writes it), where an `IN` subquery is only planned as a top-level filter.
@@ -267,7 +299,12 @@ fn constant_set(expr: &Expr) -> Option<Expr> {
             is_function_table(&item.relation)
                 && item.joins.iter().all(|join| is_function_table(&join.relation))
         });
-    if !reads_no_table || subquery.order_by.is_some() || subquery.limit_clause.is_some() {
+    if !reads_no_table
+        || subquery.order_by.is_some()
+        || subquery.limit_clause.is_some()
+        || !only_order_and_limit(subquery)
+        || !only_columns_from_and_filter(select, true)
+    {
         return None;
     }
     let [item] = select.projection.as_slice() else {
@@ -315,10 +352,7 @@ fn sorted_by_subquery(query: &Query) -> Option<Query> {
     let SetExpr::Select(select) = query.body.as_ref() else {
         return None;
     };
-    if query.with.is_some() || select.having.is_some() || select.distinct.is_some() {
-        return None;
-    }
-    if !matches!(&select.group_by, GroupByExpr::Expressions(exprs, _) if exprs.is_empty()) {
+    if !only_order_and_limit(query) || !only_columns_from_and_filter(select, false) {
         return None;
     }
     let names: Vec<String> = select
@@ -435,10 +469,17 @@ fn derived_of(factor: &TableFactor) -> Option<TableFactor> {
 }
 
 /// `array(SELECT e FROM ... WHERE ... ORDER BY ...)` as `(SELECT array_agg(e ORDER BY ...) FROM ... WHERE ...)`.
+/// Only that form: a `DISTINCT`, grouping or `LIMIT` would be lost in the aggregate.
 fn array_of(query: &Query) -> Option<Expr> {
     let SetExpr::Select(select) = query.body.as_ref() else {
         return None;
     };
+    if query.limit_clause.is_some()
+        || !only_order_and_limit(query)
+        || !only_columns_from_and_filter(select, false)
+    {
+        return None;
+    }
     let [item] = select.projection.as_slice() else {
         return None;
     };
@@ -740,6 +781,32 @@ mod tests {
             ),
             written("SELECT p.polname, CAST(NULL AS TEXT) FROM pg_catalog.pg_policy p")
         );
+    }
+
+    #[test]
+    fn a_rewrite_that_would_drop_a_clause_leaves_the_statement_as_it_is() {
+        // `array(...)` with DISTINCT, grouping or LIMIT: array_agg would take every row.
+        for sql in [
+            "SELECT array(SELECT DISTINCT a FROM t)",
+            "SELECT array(SELECT a FROM t GROUP BY a)",
+            "SELECT array(SELECT a FROM t ORDER BY a LIMIT 3)",
+            "SELECT array(SELECT a FROM t ORDER BY a FETCH FIRST 3 ROWS ONLY)",
+            "SELECT array(WITH w AS (SELECT 1 AS a) SELECT a FROM w)",
+        ] {
+            assert_eq!(normalized(sql), written(sql), "{sql}");
+        }
+        // A sort by a subquery: FETCH FIRST and QUALIFY would be lost in the wrapping select.
+        for sql in [
+            "SELECT a AS x FROM t ORDER BY (SELECT 1) FETCH FIRST 1 ROWS ONLY",
+            "SELECT a AS x FROM t QUALIFY row_number() OVER (ORDER BY a) = 1 ORDER BY (SELECT 1)",
+        ] {
+            assert_eq!(normalized(sql), written(sql), "{sql}");
+        }
+        // A set that reads no table, grouped: the grouping would be lost in array_agg.
+        let grouped = "SELECT 1 FROM t WHERE CASE WHEN x IN (SELECT s FROM \
+                       (SELECT unnest(generate_series(1, 2)) AS s) AS s GROUP BY s HAVING count(*) > 1) \
+                       THEN true END";
+        assert_eq!(normalized(grouped), written(grouped));
     }
 
     #[test]
