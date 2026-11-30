@@ -1264,6 +1264,58 @@ fn a_view_from_before_an_answered_write_was_applied_does_not_serve_a_scan_that_b
 }
 
 #[test]
+fn a_view_serves_a_read_at_a_fixed_mark_at_or_below_what_it_applied_and_no_later_one() {
+    // 025 FR-023: a SQL statement reads every range at its one mark. A view holds every write at
+    // or below the mark of the last entry it applied, so it serves a read at such a mark (with
+    // the versions of then, not the newest); a mark above it may have writes in flight: the core.
+    let mut n = Node::new();
+    let (a, b) = (b"\x01a".to_vec(), b"\x01b".to_vec());
+    n.mutate(&a, Box::new(SetKey(a.clone(), Some(1))), MAJORITY);
+    n.settle();
+    let old = n.host.views().get(G).expect("the view");
+    let first = old.applied_mark();
+    n.mutate(&a, Box::new(SetKey(a.clone(), Some(2))), MAJORITY);
+    n.mutate(&b, Box::new(SetKey(b.clone(), Some(3))), MAJORITY);
+    n.settle();
+    let newer = n.host.views().get(G).expect("the view");
+    let (view, old): (&teseladb_range::view::RangeView, &teseladb_range::view::RangeView) =
+        (&newer, &old);
+    let last = view.applied_mark();
+    assert!(first < last, "{first:?} then {last:?}");
+    let span: (&[u8], &[u8]) = (b"\x01a", b"\x01y");
+    let part = Part { docs: 10, backward: false, blocks: 64 };
+    let now = n.now;
+    let mut cache = ViewCache::default();
+    let mut at = |view: &teseladb_range::view::RangeView, mark| {
+        view.scan_at_pausing(
+            &mut cache,
+            span,
+            part,
+            mark,
+            || now,
+            ReadConcern::Local,
+            |_| false,
+            || {},
+        )
+    };
+    let then = at(view, first).expect("served at the first mark");
+    assert_eq!(then.ts, first);
+    assert_eq!(then.rows, vec![(a.clone(), (1, vec![1]))]);
+    let latest = at(view, last).expect("served at the last mark");
+    assert_eq!(latest.rows, vec![(a.clone(), (1, vec![2])), (b.clone(), (1, vec![3]))]);
+    let early = || teseladb_range::view::decline_counts()[Decline::Early as usize];
+    let before = early();
+    let mut past = last;
+    past.logical += 1;
+    assert!(at(view, past).is_none(), "a mark above what the view applied");
+    assert!(at(old, last).is_none(), "a view of before the writes");
+    assert!(early() >= before + 2);
+    // The view of before still serves its own mark.
+    let served = at(old, first).expect("served at its mark");
+    assert_eq!(served.rows, vec![(a, (1, vec![1]))]);
+}
+
+#[test]
 fn a_long_scan_in_the_core_stops_after_its_entries_and_goes_on_in_the_next_turns() {
     // A scan the core serves ran to its limit in one turn: parts of aggregations and range scans
     // held their shard 2-11 ms (stall reports of the one-node load p25, 66 % of the quota

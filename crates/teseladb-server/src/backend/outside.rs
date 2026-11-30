@@ -571,9 +571,24 @@ impl ServerBackend {
     /// blocks it lacks it reads from their files, at most [`MAX_SCAN_BLOCKS`].
     pub(super) fn scan_outside(
         &mut self,
+        span: (&[u8], &[u8]),
+        part: (usize, bool),
+        concern: ReadConcern,
+    ) -> Option<(Vec<u8>, Rows)> {
+        self.scan_outside_at(span, part, concern, None)
+    }
+
+    /// As [`ServerBackend::scan_outside`], at the fixed mark `at` when one is given (a SQL
+    /// statement's, 025 FR-023): the range's view serves it when it applied every entry up to
+    /// `at` ([`RangeView::scan_at_pausing`]); it does not wait for the view to hold the writes
+    /// answered before the read began, since every write at or below `at` is in a view that
+    /// applied `at`.
+    pub(super) fn scan_outside_at(
+        &mut self,
         (start, end): (&[u8], &[u8]),
         (limit, backward): (usize, bool),
         concern: ReadConcern,
+        at: Option<Hlc>,
     ) -> Option<(Vec<u8>, Rows)> {
         // Forward, the part of the range of `start`; backward, of the range of the keys just
         // below `end` (H-003). The boundary returned is where the next part starts or ends.
@@ -594,7 +609,18 @@ impl ServerBackend {
             }
         };
         let core = usize::from(core);
-        let (view, begun) = self.view_for_scan(core, g)?;
+        let (view, begun) = match at {
+            None => self.view_for_scan(core, g)?,
+            Some(_) => {
+                let view = unviewed(self.h.views.get(core).and_then(|v| v.get(g)))?;
+                if !self.across.holds(g, view.applied_mark()) {
+                    Decline::Across.count();
+                    return None;
+                }
+                let begun = view.begin();
+                (view, begun)
+            }
+        };
         if self.outside.caches.len() <= core {
             self.outside.caches.resize_with(core + 1, ViewCache::default);
         }
@@ -619,8 +645,11 @@ impl ServerBackend {
         // long part held the reactor 25-33 ms (stall reports of the one-node load p23).
         let pause = wait::yield_if_asked;
         let cache = &mut caches[core];
-        let Some(read) = view.scan_begun_pausing(cache, span, part, now, concern, supply, pause)
-        else {
+        let read = match at {
+            None => view.scan_begun_pausing(cache, span, part, now, concern, supply, pause),
+            Some(at) => view.scan_at_pausing(cache, span, part.0, at, now, concern, supply, pause),
+        };
+        let Some(read) = read else {
             DECLINED.fetch_add(1, Ordering::Relaxed);
             return None;
         };

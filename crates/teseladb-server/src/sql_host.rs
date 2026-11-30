@@ -311,6 +311,8 @@ impl FragmentHost for NodeHost {
         let mut backend = self.backend.fresh();
         // The mark the fragment reads at (`sql_fragments::read_mark`), not the frame's: the seam of T083 may move it.
         backend.set_read_mark(read_mark_at(mark));
+        // A range whose view applied the mark serves the piece on this thread (025 FR-023).
+        backend.set_view_reads_at_mark(true);
         let reader = RangeReader {
             backend,
             schema: read_schema(spec)?,

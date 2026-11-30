@@ -51,6 +51,10 @@ fn main() {
                 "keyed_stages_run_on_the_cores_of_the_ranges_and_give_the_rows_of_one_core",
                 keyed_stages_run_on_the_cores_of_the_ranges_and_give_the_rows_of_one_core,
             ),
+            (
+                "a_read_at_a_mark_the_views_applied_is_served_by_them_with_the_rows_of_that_mark",
+                a_read_at_a_mark_the_views_applied_is_served_by_them_with_the_rows_of_that_mark,
+            ),
         ],
         &[("node", |a| config(a.join.clone()))],
     );
@@ -298,6 +302,46 @@ fn a_write_committed_after_the_statements_mark_is_seen_by_no_fragment() {
     // A statement after the write sees it.
     let after = rows(&mut c, "SELECT count(*) AS n FROM events");
     assert_eq!(after, Ok(vec![Document::new().with("n", Value::Int64(i64::from(ROWS) + 1))]));
+    node.stop();
+}
+
+/// FR-023, lane B10 task 3: a fragment reads its range at the statement's mark from the range's
+/// view, on its own thread, when the view applied that mark; the rows are those of the mark.
+#[cfg(target_os = "linux")]
+fn a_read_at_a_mark_the_views_applied_is_served_by_them_with_the_rows_of_that_mark() {
+    let node =
+        Node::start(NodeConfig { cores: Some(4), ..config(Vec::new()) }, DiskPlace::Memory, None)
+            .expect("a node");
+    assert!(node.wait_ready(READY));
+    load(&node);
+    let mut c = Client::new(&node);
+    let insert = Document::new().with("insert", "events").with("documents", docs(ROWS..ROWS + 1));
+    let r = c.run(DB, insert);
+    assert!(ok(&r), "{r:?}");
+    let then = r.get("operationTime").cloned().expect("the insert's operation time");
+    // A write after the mark: the statement does not see it.
+    let later =
+        Document::new().with("insert", "events").with("documents", docs(ROWS + 1..ROWS + 2));
+    assert!(ok(&c.run(DB, later)));
+    let concern = Document::new().with("level", "snapshot").with("atClusterTime", then);
+    let sql = Document::new()
+        .with("sql", "SELECT count(*) AS n FROM events")
+        .with("readConcern", concern)
+        .with("batchSize", 100_000);
+    let want = vec![Value::Document(Document::new().with("n", Value::Int64(i64::from(ROWS) + 1)))];
+    let end = Instant::now() + READY;
+    loop {
+        let before = teseladb_server::backend::view_reads_at_mark();
+        let r = c.run(DB, sql.clone());
+        assert!(ok(&r), "{r:?}");
+        assert_eq!(batch(&r, "firstBatch"), want, "the rows of the mark");
+        // The views publish what they applied a moment after the write: until then the cores.
+        if teseladb_server::backend::view_reads_at_mark() > before {
+            break;
+        }
+        assert!(Instant::now() < end, "no view served a read at the statement's mark");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     node.stop();
 }
 
