@@ -21,7 +21,7 @@ mod sha256;
 pub use adler32::{Adler32, adler32};
 pub use crc32::{Crc32, crc32, crc32_append};
 pub use crc32c::{Crc32c, crc32c, crc32c_append, crc32c_portable};
-pub use keyed::Keyed;
+pub use keyed::{Keyed, KeyedHasher};
 pub use md5::md5;
 pub use sha1::{Sha1, sha1};
 pub use sha256::{Sha256, sha256};

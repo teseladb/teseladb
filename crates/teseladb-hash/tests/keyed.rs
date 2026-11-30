@@ -1,6 +1,9 @@
 //! The keyed hash of the hash tables (025 FR-011, D-201): it depends on its seed, every bit of the input reaches
 //! every bit of the output, and keys that differ little or follow one another spread over a table as random ones do.
 
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hash, Hasher};
+
 use teseladb_hash::Keyed;
 use teseladb_types::Rng;
 
@@ -196,4 +199,241 @@ fn keys_that_share_a_bucket_under_one_seed_do_not_under_another() {
         .count();
     // One key in 1,024 lands in the same bucket under both by chance: 64 of them, give or take.
     assert!((20..120).contains(&together), "{together}");
+}
+
+#[test]
+fn the_standard_collections_hash_their_keys_with_it() {
+    let (keyed, other) = (Keyed::new(21), Keyed::new(22));
+    assert_eq!(keyed.hash_one(7_u64), keyed.hash_one(7_u64));
+    assert_ne!(keyed.hash_one(7_u64), other.hash_one(7_u64), "the seed is in the hash");
+    assert_ne!(keyed.hash_one(7_u64), keyed.hash_one(8_u64));
+    assert_ne!(
+        keyed.hash_one((1_u64, 2_u64)),
+        keyed.hash_one((2_u64, 1_u64)),
+        "the order of the parts is in the hash"
+    );
+    assert_ne!(
+        keyed.hash_one(("ab", "c")),
+        keyed.hash_one(("a", "bc")),
+        "where a text ends is in the hash"
+    );
+    assert_ne!(
+        keyed.hash_one(0_u8),
+        keyed.hash_one((0_u8, 0_u8)),
+        "how many parts there are is in the hash"
+    );
+    assert_ne!(
+        keyed.hash_one(1_u128 << 64),
+        keyed.hash_one(1_u128),
+        "both halves of a wide number are in the hash"
+    );
+
+    let mut squares = HashMap::with_hasher(keyed);
+    for key in 0..10_000_u64 {
+        squares.insert(key.to_string(), key * key);
+    }
+    assert_eq!(squares.len(), 10_000);
+    assert!((0..10_000_u64).all(|key| squares.get(&key.to_string()) == Some(&(key * key))));
+    assert_eq!(squares.get("10000"), None);
+    let mut seen = HashSet::with_hasher(keyed);
+    seen.extend((0..1_000_u64).chain(0..1_000));
+    assert_eq!(seen.len(), 1_000);
+}
+
+#[test]
+fn a_value_fed_in_pieces_hashes_as_the_pieces_in_their_order() {
+    let keyed = Keyed::new(5);
+    let mut pieces = keyed.build_hasher();
+    pieces.write_u32(1);
+    pieces.write_u64(2);
+    pieces.write(b"three");
+    let mut same = keyed.build_hasher();
+    (1_u32, 2_u64).hash(&mut same);
+    same.write(b"three");
+    assert_eq!(pieces.finish(), same.finish());
+    let mut turned = keyed.build_hasher();
+    turned.write_u64(2);
+    turned.write_u32(1);
+    turned.write(b"three");
+    assert_ne!(pieces.finish(), turned.finish());
+    assert_eq!(pieces.finish(), pieces.finish(), "asking for the hash does not change it");
+    assert_ne!(keyed.build_hasher().finish(), pieces.finish());
+}
+
+#[test]
+fn keys_of_the_standard_collections_spread_as_random_ones_do() {
+    let keyed = Keyed::new(0x00c0_ffee);
+    let keys = 0..(BUCKETS as u64 * 128);
+    assert_spread("consecutive numbers", keys.clone().map(|key| keyed.hash_one(key)));
+    assert_spread(
+        "consecutive small numbers",
+        keys.clone().map(|key| keyed.hash_one(u32::try_from(key).expect("a count of the tests"))),
+    );
+    assert_spread("multiples of 1024", keys.clone().map(|key| keyed.hash_one(key * 1_024)));
+    assert_spread("numbers as text", keys.clone().map(|key| keyed.hash_one(key.to_string())));
+    assert_spread(
+        "a pair of a small and a large part",
+        keys.clone().map(|key| keyed.hash_one((key % 7, key))),
+    );
+    assert_spread("a text and a number", keys.clone().map(|key| keyed.hash_one(("field", key))));
+    // The seven high bits a table of the standard library keeps of each hash, by its own shift.
+    let mut slots = [0_usize; 128];
+    for key in keys {
+        slots[index(keyed.hash_one(key) >> 57)] += 1;
+    }
+    assert!(chi_square(&slots) < 127.0 + 6.0 * 16.0, "{}", chi_square(&slots));
+}
+
+#[test]
+fn a_value_hashed_after_the_columns_before_it_depends_on_both_and_on_their_order() {
+    let keyed = Keyed::new(5);
+    let after = |before: u64, value: u64| {
+        let mut hasher = keyed.hasher_from(before);
+        hasher.write_u64(value);
+        hasher.finish()
+    };
+    let (first, second) = (keyed.hash_one(41_u64), keyed.hash_one(42_u64));
+    assert_eq!(after(first, 7), after(first, 7));
+    assert_ne!(after(first, 7), after(second, 7), "the columns before are in the hash");
+    assert_ne!(after(first, 7), after(first, 8), "the value is in the hash");
+    assert_ne!(
+        after(first, 7),
+        after(keyed.hash_one(7_u64), 41),
+        "the order of the columns is in the hash"
+    );
+    assert_eq!(keyed.hasher_from(0).finish(), keyed.build_hasher().finish());
+    assert_ne!(keyed.hasher_from(1).finish(), keyed.hasher_from(2).finish());
+}
+
+/// The hash of a run of bytes fed to a hasher at once.
+fn fed(keyed: &Keyed, bytes: &[u8]) -> u64 {
+    let mut hasher = keyed.build_hasher();
+    hasher.write(bytes);
+    hasher.finish()
+}
+
+#[test]
+fn every_byte_of_a_run_fed_at_once_and_its_length_are_in_the_hash() {
+    let keyed = Keyed::new(31);
+    let mut seen = HashSet::new();
+    for length in 0..=130_usize {
+        let run: Vec<u8> = (0..length).map(|place| (place * 7 + 3).to_le_bytes()[0]).collect();
+        assert!(seen.insert(fed(&keyed, &run)), "{length} bytes repeat the hash of another length");
+        assert!(
+            seen.insert(fed(&keyed, &vec![0; length])) || length == 0,
+            "{length} zeros repeat a hash"
+        );
+        for place in 0..length {
+            let mut other = run.clone();
+            other[place] ^= 0x40;
+            assert_ne!(
+                fed(&keyed, &run),
+                fed(&keyed, &other),
+                "byte {place} of {length} is not in the hash"
+            );
+        }
+    }
+    assert_ne!(fed(&keyed, b"same"), fed(&Keyed::new(32), b"same"), "the seed is in the hash");
+}
+
+#[test]
+fn what_was_fed_before_a_run_of_bytes_is_in_the_hash() {
+    let keyed = Keyed::new(31);
+    let with = |feed: &dyn Fn(&mut teseladb_hash::KeyedHasher)| {
+        let mut hasher = keyed.build_hasher();
+        feed(&mut hasher);
+        hasher.write(b"a run of bytes of some length");
+        hasher.finish()
+    };
+    let alone = with(&|_| ());
+    let hashes = [
+        alone,
+        with(&|hasher| hasher.write_u8(0)),
+        with(&|hasher| hasher.write_u8(1)),
+        with(&|hasher| hasher.write_u16(0)),
+        with(&|hasher| hasher.write_u64(0)),
+        with(&|hasher| hasher.write_u128(0)),
+        with(&|hasher| {
+            hasher.write_u64(0);
+            hasher.write_u8(0);
+        }),
+        with(&|hasher| hasher.write(b"")),
+        with(&|hasher| hasher.write(b"another run")),
+    ];
+    let distinct: HashSet<u64> = hashes.iter().copied().collect();
+    assert_eq!(distinct.len(), hashes.len(), "{hashes:x?}");
+}
+
+#[test]
+fn rows_of_several_columns_and_texts_that_share_a_long_start_spread_as_random_ones_do() {
+    let keyed = Keyed::new(0x00c0_ffee);
+    let keys = 0..(BUCKETS as u64 * 128);
+    let chained = |first: u64, second: u64| {
+        let mut hasher = keyed.hasher_from(keyed.hash_one(first));
+        hasher.write_u64(second);
+        hasher.finish()
+    };
+    assert_spread("a small column and a count", keys.clone().map(|key| chained(key % 7, key)));
+    assert_spread("a count and a small column", keys.clone().map(|key| chained(key, key % 7)));
+    assert_spread(
+        "texts of one long start and a count",
+        keys.clone().map(|key| {
+            keyed.hash_one(format!("database/collection/field/subfield/another/{key:08}"))
+        }),
+    );
+    assert_spread(
+        "texts of a count and one long end",
+        keys.clone().map(|key| {
+            keyed.hash_one(format!("{key:08}/database/collection/field/subfield/another"))
+        }),
+    );
+    assert_spread(
+        "runs of bytes with their length before",
+        keys.clone().map(|key| keyed.hash_one(key.to_le_bytes().as_slice())),
+    );
+    assert_spread(
+        "small numbers of one byte each",
+        keys.clone().map(|key| {
+            let [low, middle, high, ..] = key.to_le_bytes();
+            keyed.hash_one((middle, low, high))
+        }),
+    );
+    assert_spread(
+        "numbers that differ in their high bits",
+        keys.clone().map(|key| keyed.hash_one(key << 47)),
+    );
+    // Texts of nine to sixteen bytes are two words: one that varies little next to one that counts, both ways.
+    assert_spread(
+        "a count and a short end",
+        keys.clone().map(|key| keyed.hash_one(format!("{key:08}-{}", key % 7))),
+    );
+    assert_spread(
+        "a short start and a count",
+        keys.clone().map(|key| keyed.hash_one(format!("{}-{key:010}", key % 7))),
+    );
+    assert_spread(
+        "a word and a count",
+        keys.clone().map(|key| keyed.hash_one(format!("columna-{key}"))),
+    );
+    assert_spread(
+        "texts of every length up to sixteen",
+        keys.clone().map(|key| {
+            keyed.hash_one("0123456789abcdef"[..(key % 17) as usize].to_string() + &key.to_string())
+        }),
+    );
+    // A wide number whose halves vary as those of a short text kept in place do: its length and start, and the rest.
+    assert_spread(
+        "wide numbers of two parts",
+        keys.clone().map(|key| keyed.hash_one((u128::from(key) << 64) | u128::from(key % 5 + 8))),
+    );
+    assert_spread("wide numbers", keys.map(|key| keyed.hash_one(u128::from(key) << 60)));
+}
+
+/// A table whose seed is fixed has its keys when the program is built.
+const FIXED: Keyed = Keyed::new(9);
+
+#[test]
+fn a_hash_of_a_fixed_seed_is_a_constant() {
+    assert_eq!(FIXED, Keyed::new(9));
+    assert_eq!(FIXED.word(1), Keyed::new(9).word(1));
 }

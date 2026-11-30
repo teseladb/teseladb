@@ -48,17 +48,28 @@ fn length(data: &[u8]) -> u64 {
 impl Keyed {
     /// The hash of a seed.
     #[must_use]
-    pub fn new(seed: u64) -> Keyed {
+    pub const fn new(seed: u64) -> Keyed {
         let mut state = seed;
-        let keys = std::array::from_fn(|_| {
+        let mut keys = [0; 4];
+        let mut place = 0;
+        // A loop a constant can run: a table whose seed is fixed has its keys when the program is built.
+        while place < keys.len() {
             state = state.wrapping_add(GOLDEN);
             let mut key = state;
             key = (key ^ (key >> 30)).wrapping_mul(FINISH[0]);
             key = (key ^ (key >> 27)).wrapping_mul(FINISH[1]);
             // A multiplier must be odd, or the low bit of what it multiplies would be lost.
-            (key ^ (key >> 31)) | 1
-        });
+            keys[place] = (key ^ (key >> 31)) | 1;
+            place += 1;
+        }
         Keyed { keys }
+    }
+
+    /// A hasher that starts from the hash of what came before: the columns of a key before the one it is fed.
+    #[inline]
+    #[must_use]
+    pub const fn hasher_from(&self, before: u64) -> KeyedHasher {
+        KeyedHasher { keyed: *self, state: before, waiting: 0, waiting_bits: 0 }
     }
 
     /// The hash of a word.
@@ -118,5 +129,252 @@ impl Keyed {
             }
             [only] => (u64::from(*only), u64::from(*only) << 8 | u64::from(*only)),
         }
+    }
+}
+
+/// The hash of a value fed piece by piece, as the standard collections and the hashing of a column feed theirs.
+///
+/// It is the hash of a table, and it does one step where the functions of [`Keyed`] do two: a table asks of a hash
+/// that its keys spread over its buckets, which one step under secret keys gives, and it asks it for every row.
+/// The numbers a value feeds wait together, up to 128 bits of them, and go through one step when the hash is
+/// asked for or when the next would not fit. A run of bytes goes through one step for each sixteen bytes, on two
+/// lanes when it is longer than that. How many bits waited and how long a run was are in the hash.
+#[derive(Debug, Clone, Copy)]
+pub struct KeyedHasher {
+    keyed: Keyed,
+    state: u64,
+    /// The numbers that wait for their step, the first in the low bits.
+    waiting: u128,
+    /// How many bits of `waiting` are numbers.
+    waiting_bits: u32,
+}
+
+/// A run of up to sixteen bytes as two words, with reads of a fixed size and no shift that depends on the
+/// length: a copy of as many bytes as the run has would cost a call for each run. A run of up to eight bytes is
+/// one word, and the second is zero. The reads of a run share bytes when its length is not that of the reads, so
+/// the same bytes may be in the words twice; with the length of the run, which goes into the step, the words
+/// still say which run it is.
+#[inline]
+fn short_words(data: &[u8]) -> (u64, u64) {
+    if let (Some(first), Some(last)) = (data.first_chunk::<8>(), data.last_chunk::<8>()) {
+        // Eight bytes are one word: read twice they would be multiplied by themselves.
+        let high = if data.len() > 8 { u64::from_le_bytes(*last) } else { 0 };
+        return (u64::from_le_bytes(*first), high);
+    }
+    if let (Some(first), Some(last)) = (data.first_chunk::<4>(), data.last_chunk::<4>()) {
+        return (
+            u64::from(u32::from_le_bytes(*first)) | (u64::from(u32::from_le_bytes(*last)) << 32),
+            0,
+        );
+    }
+    match data {
+        [] => (0, 0),
+        [first, .., last] => (
+            u64::from(*first) | (u64::from(data[data.len() / 2]) << 8) | (u64::from(*last) << 16),
+            0,
+        ),
+        [only] => (u64::from(*only), 0),
+    }
+}
+
+/// The state after a run of over sixteen bytes. Apart from the hasher: a function this long inside it would keep
+/// the step of a short run, which is what most rows are, from being laid into the loop that hashes a column.
+///
+/// The keys come one by one, in registers: a reference to the hasher or an array of them would keep them in
+/// memory, and with it every step of a short run would store its keys and read them back.
+#[inline(never)]
+fn long_run(k0: u64, k1: u64, k2: u64, k3: u64, state: u64, bytes: &[u8]) -> u64 {
+    // Two lanes, thirty-two bytes a round: one multiplication does not wait for the other.
+    let (mut first, mut second) = (state ^ k2, state.rotate_left(32) ^ k3 ^ length(bytes));
+    let mut rest = bytes;
+    while rest.len() > 32 {
+        let (chunk, after) = rest.split_at(32);
+        let (head, tail) = chunk.split_at(16);
+        let (a, b) = halves(*head.first_chunk::<16>().unwrap_or(&[0; 16]));
+        let (c, d) = halves(*tail.first_chunk::<16>().unwrap_or(&[0; 16]));
+        first = fold(a ^ k0, b ^ first);
+        second = fold(c ^ k1, d ^ second);
+        rest = after;
+    }
+    // The end of the whole run: sixteen bytes that reach where the rounds stopped and its last sixteen. They
+    // share bytes when under thirty-two were left, and repeat some the rounds took when under sixteen were.
+    let end = &bytes[bytes.len().saturating_sub(32)..];
+    let (a, b) = halves(*end.first_chunk::<16>().unwrap_or(&[0; 16]));
+    let (c, d) = halves(*end.last_chunk::<16>().unwrap_or(&[0; 16]));
+    first = fold(a ^ k0, b ^ first);
+    second = fold(c ^ k1, d ^ second);
+    first ^ second.rotate_left(29)
+}
+
+/// A count of bits or of bytes in the high byte of a word, where it meets no value of a short input.
+#[inline]
+const fn marked(count: u64) -> u64 {
+    count << 56
+}
+
+/// The state after numbers that waited, under two keys. Each word of them goes through a step of its own,
+/// multiplied by a key and never by the other word: two words that vary little would spread badly as the two
+/// sides of one multiplication.
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the low and the high half of what waits are taken apart on purpose"
+)]
+fn stepped(state: u64, waiting: u128, bits: u32, low_key: u64, high_key: u64) -> u64 {
+    let (low, high) = (waiting as u64, (waiting >> u64::BITS) as u64);
+    let first = fold(low ^ state ^ low_key, high_key ^ marked(u64::from(bits)));
+    if bits <= u64::BITS {
+        return first;
+    }
+    fold(high ^ first ^ high_key, low_key | 1)
+}
+
+/// The state with the numbers that waited in it, before a run of bytes. Up to 64 bits of them go in as they are,
+/// with their count, and the step of the run mixes them; more go through a step of their own.
+///
+/// Apart from the hasher, and given its parts and not the hasher: a run seldom comes after numbers, so the code
+/// of this would only make the hasher longer to lay into its callers, and a function that took the hasher would
+/// keep it in memory.
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "at most 64 bits wait in that branch, so the high half is empty"
+)]
+fn settled(low_key: u64, high_key: u64, state: u64, waiting: u128, bits: u32) -> u64 {
+    if bits > u64::BITS {
+        return stepped(state, waiting, bits, low_key, high_key);
+    }
+    state ^ (waiting as u64) ^ GOLDEN.wrapping_mul(u64::from(bits))
+}
+
+/// The state after the numbers that waited, to make room for the next. Apart from the hasher as `settled` is: a
+/// value seldom feeds more than 128 bits of numbers.
+#[cold]
+#[inline(never)]
+fn made_room(low_key: u64, high_key: u64, state: u64, waiting: u128, bits: u32) -> u64 {
+    stepped(state, waiting, bits, low_key, high_key)
+}
+
+impl KeyedHasher {
+    /// Takes a number of so many bits. Always laid into its caller, as is everything else a value goes through
+    /// here: a hasher made and fed at once lives in registers, where what waits is known when the code is built.
+    #[expect(
+        clippy::inline_always,
+        reason = "measured: left to the compiler it stays apart where a column is hashed, and each row pays a call"
+    )]
+    #[inline(always)]
+    fn number(&mut self, value: u128, bits: u32) {
+        if self.waiting_bits + bits > u128::BITS {
+            let [k0, k1, _, _] = self.keyed.keys;
+            self.state = made_room(k0, k1, self.state, self.waiting, self.waiting_bits);
+            self.waiting = value;
+            self.waiting_bits = bits;
+        } else {
+            self.waiting |= value << self.waiting_bits;
+            self.waiting_bits += bits;
+        }
+    }
+
+    /// Puts the numbers that wait into the state before a run of bytes.
+    #[expect(
+        clippy::inline_always,
+        reason = "measured: left to the compiler it stays apart where a column is hashed, and each row pays a call"
+    )]
+    #[inline(always)]
+    fn settle(&mut self) {
+        if self.waiting_bits != 0 {
+            let [k0, k1, _, _] = self.keyed.keys;
+            self.state = settled(k0, k1, self.state, self.waiting, self.waiting_bits);
+            self.waiting = 0;
+            self.waiting_bits = 0;
+        }
+    }
+}
+
+impl std::hash::BuildHasher for Keyed {
+    type Hasher = KeyedHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> KeyedHasher {
+        self.hasher_from(0)
+    }
+}
+
+impl std::hash::Hasher for KeyedHasher {
+    #[expect(
+        clippy::inline_always,
+        reason = "measured: left to the compiler it stays apart where a column is hashed, and each row pays a call"
+    )]
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        if self.waiting_bits == 0 {
+            return self.state;
+        }
+        let [_, _, k2, k3] = self.keyed.keys;
+        stepped(self.state, self.waiting, self.waiting_bits, k2, k3)
+    }
+
+    #[expect(
+        clippy::inline_always,
+        reason = "measured: left to the compiler it stays apart where a column is hashed, and each row pays a call"
+    )]
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        self.settle();
+        let [k0, k1, _, _] = self.keyed.keys;
+        let count = length(bytes);
+        if bytes.len() <= 16 {
+            // A run of up to eight bytes is one word, and a longer one is two that meet in one multiplication,
+            // each against a key.
+            let (low, high) = short_words(bytes);
+            self.state = fold(low ^ self.state ^ k0, high ^ k1 ^ marked(count));
+            return;
+        }
+        let [_, _, k2, k3] = self.keyed.keys;
+        self.state = long_run(k0, k1, k2, k3, self.state, bytes);
+    }
+
+    #[expect(
+        clippy::inline_always,
+        reason = "measured: left to the compiler it stays apart where a column is hashed, and each row pays a call"
+    )]
+    #[inline(always)]
+    fn write_u8(&mut self, value: u8) {
+        self.number(u128::from(value), u8::BITS);
+    }
+
+    #[inline]
+    fn write_u16(&mut self, value: u16) {
+        self.number(u128::from(value), u16::BITS);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, value: u32) {
+        self.number(u128::from(value), u32::BITS);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.number(u128::from(value), u64::BITS);
+    }
+
+    /// A wide number is one value: its two halves meet in one multiplication, each against a key.
+    #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the low and the high half of the wide number are taken apart on purpose"
+    )]
+    fn write_u128(&mut self, value: u128) {
+        self.settle();
+        let [k0, k1, _, _] = self.keyed.keys;
+        let (low, high) = (value as u64, (value >> u64::BITS) as u64);
+        self.state = fold(low ^ self.state ^ k0, high ^ k1 ^ marked(u64::from(u128::BITS)));
+    }
+
+    #[inline]
+    fn write_usize(&mut self, value: usize) {
+        // A size is never wider than the 64 bits of a word on the node's platforms.
+        self.number(value as u128, u64::BITS);
     }
 }
