@@ -211,6 +211,11 @@ impl ExchangeSender {
                     out.push((partition, bytes));
                 }
             }
+            Partitioning::To { partition } => {
+                let mut bytes = Vec::new();
+                self.codec.encode_into(batch, &mut bytes)?;
+                out.push((partition.min(self.outlets.len() - 1), bytes));
+            }
             Partitioning::Broadcast | Partitioning::Gather => {
                 let mut bytes = Vec::new();
                 self.codec.encode_into(batch, &mut bytes)?;

@@ -57,6 +57,7 @@ fn aggregate() -> FragmentSpec {
                 order: Vec::new(),
                 filter: None,
             }],
+            top: None,
         }),
         archive: false,
         out: OutSpec {

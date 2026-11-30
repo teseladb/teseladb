@@ -373,12 +373,27 @@ fn the_stages_are_cut_from_the_physical_plan() {
         .iter()
         .filter(|exchange| matches!(exchange.kind, ExchangeKind::Hash { .. }))
         .count();
-    // The large side of the join by its keys, and the partial states by the segment; `users` (300 rows) is under the
-    // original's thresholds of a collected build side and goes whole to every partition of the join.
-    assert_eq!(hashes, 2, "{}", explain(&staged));
-    let broadcasts =
-        staged.exchanges.iter().filter(|exchange| exchange.kind == ExchangeKind::Broadcast).count();
-    assert_eq!(broadcasts, 1, "{}", explain(&staged));
+    // Only the partial states by the segment: `users` (300 rows) is under the original's thresholds of a collected
+    // build side and goes whole to every partition of the join, and `events` is not repartitioned, each fragment
+    // sending to the partition on its own core.
+    assert_eq!(hashes, 1, "{}", explain(&staged));
+    let count = |kind: ExchangeKind| staged.exchanges.iter().filter(|e| e.kind == kind).count();
+    assert_eq!(count(ExchangeKind::Broadcast), 1, "{}", explain(&staged));
+    assert_eq!(count(ExchangeKind::Local), 1, "{}", explain(&staged));
+    let join = staged
+        .stages
+        .iter()
+        .find(|stage| stage.operators.iter().any(|op| op.name() == "HashJoin"))
+        .expect("a join stage");
+    assert!(
+        staged
+            .exchanges
+            .iter()
+            .filter(|e| e.to == join.id)
+            .all(|e| !matches!(e.kind, ExchangeKind::Hash { .. })),
+        "no hash exchange feeds the join:\n{}",
+        explain(&staged)
+    );
     let text = explain(&staged);
     for expected in ["HashJoin", "PartialAggregate", "FinalAggregate", "Deliver"] {
         assert!(text.contains(expected), "EXPLAIN lacks {expected}:\n{text}");

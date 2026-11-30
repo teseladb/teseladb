@@ -39,6 +39,12 @@ pub enum Partitioning {
     Broadcast,
     /// To the one partition, the coordinator.
     Gather,
+    /// Every row to the partition `partition` of all of them, which still get the marks of its chunks and its end:
+    /// the probe side of a join with a broadcast build side, to the partition on its own core.
+    To {
+        /// The partition, by its place.
+        partition: usize,
+    },
 }
 
 /// A batch of an exchange: the frame `SqlBatch` without its header of the port.

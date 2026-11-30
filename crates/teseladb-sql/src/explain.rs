@@ -195,6 +195,7 @@ fn stage_document(
                 ExchangeKind::Hash { keys, .. } => ("hash", keys.clone()),
                 ExchangeKind::Broadcast => ("broadcast", Vec::new()),
                 ExchangeKind::Gather => ("gather", Vec::new()),
+                ExchangeKind::Local => ("local", Vec::new()),
             };
             let keys: Vec<Value> = keys.into_iter().map(Value::String).collect();
             Value::Document(
@@ -256,5 +257,6 @@ fn exchange_text(kind: &ExchangeKind) -> String {
         ExchangeKind::Hash { keys, .. } => format!("hash [{}]", keys.join(", ")),
         ExchangeKind::Broadcast => "broadcast".to_owned(),
         ExchangeKind::Gather => "gather".to_owned(),
+        ExchangeKind::Local => "local".to_owned(),
     }
 }

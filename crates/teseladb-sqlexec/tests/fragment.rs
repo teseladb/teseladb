@@ -4,7 +4,7 @@
 use teseladb_sqlexec::error::{COMMAND_NOT_SUPPORTED, code_of};
 use teseladb_sqlexec::fragment::{
     AggregateSpec, ExprSpec, FragmentSpec, Literal, OrderSpec, OutKind, OutSpec, PartialSpec,
-    ScanSpec,
+    PartialTop, ScanSpec,
 };
 
 fn call(name: &str, args: Vec<ExprSpec>) -> ExprSpec {
@@ -91,6 +91,7 @@ fn aggregate() -> PartialSpec {
                 filter: None,
             },
         ],
+        top: None,
     }
 }
 
@@ -99,6 +100,14 @@ fn a_specification_is_read_as_it_was_written() {
     for partial in [
         None,
         Some(aggregate()),
+        Some(match aggregate() {
+            PartialSpec::Aggregate { group_by, aggregates, .. } => PartialSpec::Aggregate {
+                group_by,
+                aggregates,
+                top: Some(PartialTop { limit: 7, descending: true, nulls_first: false }),
+            },
+            other => other,
+        }),
         Some(PartialSpec::TopK {
             order: vec![OrderSpec { expr: column("at"), descending: true, nulls_first: false }],
             limit: 10,
