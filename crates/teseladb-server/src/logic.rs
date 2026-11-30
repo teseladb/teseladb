@@ -309,6 +309,8 @@ pub struct NodeLogic {
     learners_at: Option<u64>,
     /// The record of this node's versions in Group 0 (007 FR-027), in flight.
     versions_op: Option<OpId>,
+    /// This node's versions record (its key and value), built at the first tick that knows the node.
+    versions_record: Option<(Vec<u8>, Vec<u8>)>,
     /// This node's archive (025 FR-060, FR-066): `--archive-url`, encryption at rest and the PKI;
     /// its versions say so.
     archive: crate::node_versions::ArchiveFlags,
@@ -419,6 +421,7 @@ impl NodeLogic {
             sent_learners: None,
             learners_at: None,
             versions_op: None,
+            versions_record: None,
             archive: crate::node_versions::ArchiveFlags::default(),
             sent_tags: None,
             flags_at: None,
@@ -867,11 +870,17 @@ impl NodeLogic {
     /// at a time.
     fn announce_versions(&mut self) {
         let Some((id, _)) = &self.me else { return };
-        let (key, value) =
-            (crate::node_versions::key(*id), crate::node_versions::ours_with(self.archive));
-        let differ = self.group0().is_some_and(|sm| sm.settings.get(&key) != Some(&value));
+        // Built once: the record of this binary, its node and its archive never change while it runs, and a tick that
+        // rebuilt it (a key and a BSON document) cost three allocations (025 FR-084).
+        if self.versions_record.is_none() {
+            let record = (crate::node_versions::key(*id), crate::node_versions::ours_with(self.archive));
+            self.versions_record = Some(record);
+        }
+        let Some((key, value)) = &self.versions_record else { return };
+        let differ = self.group0().is_some_and(|sm| sm.settings.get(key) != Some(value));
         if differ && self.versions_op.is_none() {
-            self.versions_op = self.send_group0(Group0Command::SetSetting { key, value });
+            let cmd = Group0Command::SetSetting { key: key.clone(), value: value.clone() };
+            self.versions_op = self.send_group0(cmd);
         }
     }
 
@@ -2845,6 +2854,15 @@ mod tests {
         // Started as a node does, knowing who it is: it records them through Group 0's leader.
         c.restart(2, &addr(2));
         c.run_until(|c| recorded(c, 2));
+        // 025 FR-084: the record is built once and kept, not rebuilt on every tick.
+        assert_eq!(c.logic(2).versions_record, Some((key(NodeId(2)), ours())));
+        let built = c.logic(2).versions_record.as_ref().map(|(_, v)| v.as_ptr());
+        c.step();
+        assert_eq!(
+            c.logic(2).versions_record.as_ref().map(|(_, v)| v.as_ptr()),
+            built,
+            "the same bytes, not a new copy"
+        );
         assert!(forward_allowed(
             &Group0Command::SetSetting { key: key(NodeId(2)), value: ours() },
             NodeId(2)
