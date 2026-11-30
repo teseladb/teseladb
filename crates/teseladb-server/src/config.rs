@@ -53,6 +53,7 @@ const KEYS: &[(&str, Kind)] = &[
     ("teseladb.bootstrapDir", Kind::Option(crate::cli::BOOTSTRAP_DIR)),
     ("teseladb.insecure", Kind::Option("insecure")),
     ("teseladb.insecureAllowRemote", Kind::Option("insecure-allow-remote")),
+    ("teseladb.archiveUrl", Kind::Option(crate::cli::ARCHIVE_URL)),
     ("teseladb.logFormat", Kind::Option("log-format")),
     ("setParameter.enableTestCommands", Kind::Parameter("enableTestCommands")),
     ("net.tls.mode", Kind::Option(crate::cli::TLS_MODE)),

@@ -327,9 +327,10 @@ fn examined(e: &Ended<'_>) -> (Value, Value) {
 /// a reference replica set member 9.0.4 that TeselaDB has (measured 01-11-2026). `locks`,
 /// `flowControl`, `queues`, `planRanker` and `isFromPriorityPortConnection` are the reference
 /// storage engine's and the classic engine's and have no counterpart here (DV-038).
-fn describe(e: &Ended<'_>, now_ms: i64) -> Document {
-    let mut d =
-        Document::new().with("op", e.op).with("ns", e.ns).with("command", e.command.clone());
+fn describe(e: &Ended<'_>, now_ms: i64, redact: bool) -> Document {
+    // A `sql` command under `redactClientLogData` shows no literal nor parameter (025 FR-078).
+    let command = crate::redact::sql_command(e.command, redact);
+    let mut d = Document::new().with("op", e.op).with("ns", e.ns).with("command", command);
     if let Some(Value::Document(origin)) = origin(e) {
         d.push(super::query::ORIGINATING_COMMAND, origin.clone());
     }
@@ -554,21 +555,12 @@ pub fn after_command<B: Backend + ?Sized>(backend: &mut B, shared: &super::Share
     let millis = i64::try_from(e.micros / 1000).unwrap_or(i64::MAX);
     let sampled = rate >= 1.0 || (backend.random() as f64 / u64::MAX as f64) < rate;
     let now = i64::try_from(backend.wall_ms()).unwrap_or(i64::MAX);
-    // A statement of the SQL is written without its literals and its parameters' values with
-    // `redactClientLogData` (025 FR-078); other commands as before.
-    let redacted_sql = (name == super::sql::SQL
-        && super::hot::of(shared)
-            .redact_client_log_data
-            .load(std::sync::atomic::Ordering::Relaxed))
-    .then(|| crate::redact::sql_command(e.command));
-    // The description is built only when a filter or the profiler reads it.
-    let doc = (filter.is_some() || level > 0).then(|| {
-        let mut d = describe(e, now);
-        if let Some(r) = &redacted_sql {
-            d.insert("command", r.clone());
-        }
-        d
-    });
+    // The description is built only when a filter or the profiler reads it. A statement of the SQL is written
+    // without its literals and its parameters' values with `redactClientLogData` (025 FR-078); other commands as
+    // before.
+    let redact =
+        super::hot::of(shared).redact_client_log_data.load(std::sync::atomic::Ordering::Relaxed);
+    let doc = (filter.is_some() || level > 0).then(|| describe(e, now, redact));
     let wanted = match (&filter, &doc) {
         (Some(f), Some(doc)) => matches(f, doc),
         _ => millis > slowms && sampled,
@@ -577,7 +569,7 @@ pub fn after_command<B: Backend + ?Sized>(backend: &mut B, shared: &super::Share
         let attr = Document::new()
             .with("type", "command")
             .with("ns", e.ns)
-            .with("command", redacted_sql.clone().unwrap_or_else(|| logged_command(e.command)))
+            .with("command", logged_command(&crate::redact::sql_command(e.command, redact)))
             .with("durationMillis", millis);
         backend.log_slow_query(&attr);
     }

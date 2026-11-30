@@ -1031,7 +1031,7 @@ impl WriteThrift for String {
 /// Trait implemented by objects that are fields of Thrift structs.
 ///
 /// For example, given the Thrift struct definition
-/// ```ignore
+/// ```text
 /// struct MyStruct {
 ///   1: required i32 field1
 ///   2: optional bool field2
@@ -1040,7 +1040,7 @@ impl WriteThrift for String {
 /// ```
 ///
 /// which becomes in Rust
-/// ```ignore
+/// ```
 /// # struct OtherStruct {}
 /// struct MyStruct {
 ///   field1: i32,
@@ -1051,7 +1051,7 @@ impl WriteThrift for String {
 /// the impl of `WriteThrift` for `MyStruct` will use the `WriteThriftField` impls for `i32`,
 /// `bool`, and `OtherStruct`.
 ///
-/// ```ignore
+/// ```text
 /// impl WriteThrift for MyStruct {
 ///   fn write_thrift<W: Write>(&self, writer: &mut ThriftCompactOutputProtocol<W>) -> Result<()> {
 ///     let mut last_field_id = 0i16;

@@ -658,7 +658,7 @@ impl Default for WriterPropertiesBuilder {
             offset_index_disabled: DEFAULT_OFFSET_INDEX_DISABLED,
             key_value_metadata: None,
             default_column_properties: Default::default(),
-            column_properties: HashMap::new(),
+            column_properties: <HashMap<_, _>>::default(),
             sorting_columns: None,
             column_index_truncate_length: DEFAULT_COLUMN_INDEX_TRUNCATE_LENGTH,
             statistics_truncate_length: DEFAULT_STATISTICS_TRUNCATE_LENGTH,

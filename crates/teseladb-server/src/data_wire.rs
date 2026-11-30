@@ -160,6 +160,14 @@ pub enum RemoteReq {
     /// The range's live bytes (007 FR-005, D-068), which its state machine keeps: what the
     /// commands that weigh the data read without scanning it (018 FR-017).
     Live,
+    /// One of the archive's range commands (`Freeze`, `Release`, `ClearedIndexes`, encoded), on
+    /// the leader (025 FR-065).
+    Archive {
+        /// The encoded command.
+        cmd: Vec<u8>,
+    },
+    /// The range's archive state, from its leader's state machine (025 FR-065).
+    ArchiveState,
     /// The live documents of a collection the range holds, from its leader's counts (007
     /// FR-039).
     DocCount {
@@ -167,6 +175,11 @@ pub enum RemoteReq {
         tenant: u32,
         /// Collection.
         collection: u32,
+        /// The range's keys `[start, end)` as the asker's routes have them: a range whose bounds
+        /// differ refuses with `OutOfRange` (the routes are older than a split or a merge, and the
+        /// asker would skip or count twice the keys it does not hold). `None`: asked by a node of
+        /// the version before, which does not send it.
+        span: Option<(Vec<u8>, Vec<u8>)>,
     },
     /// The live documents of a collection the range holds and their bytes of BSON and of keys,
     /// from its leader's counts (007 FR-039, `collStats`). A node of the version before does not
@@ -176,6 +189,8 @@ pub enum RemoteReq {
         tenant: u32,
         /// Collection.
         collection: u32,
+        /// As in [`RemoteReq::DocCount`].
+        span: Option<(Vec<u8>, Vec<u8>)>,
     },
     /// A scan of `[start, end)` of at most `limit` documents whose rows the leader runs `work`
     /// over, answering what the work gives instead of the rows (010 FR-034).
@@ -306,6 +321,21 @@ pub enum RemoteReply {
         /// The bytes.
         bytes: u64,
     },
+    /// The range's archive state (`teseladb_range::archive::Archive::encode`) and its bounds.
+    ArchiveState {
+        /// The encoded state.
+        archive: Vec<u8>,
+        /// The range's first key.
+        start: Vec<u8>,
+        /// The range's end (empty: none).
+        end: Vec<u8>,
+        /// The mark of the last entry the range applied that wrote anything: a read above it
+        /// sees every command of the state given, a `Freeze` among them.
+        applied: Hlc,
+        /// The range's GC threshold: the archive's cleanup of a released window waits for it to
+        /// pass the window's `Release`.
+        gc: Hlc,
+    },
     /// The live documents of a collection in the range; `None` while its counts are estimated.
     DocCount {
         /// Documents.
@@ -344,6 +374,11 @@ const PUSHED: u8 = 16;
 const LOOKUP: u8 = 17;
 const BARRIER: u8 = 18;
 const DOC_TALLY: u8 = 19;
+// A count with the span its asker routed it to: only sent once every node reads it (protocol 8).
+const DOC_COUNT_IN: u8 = 20;
+const DOC_TALLY_IN: u8 = 21;
+const ARCHIVE: u8 = 22;
+const ARCHIVE_STATE: u8 = 23;
 
 fn put_hlc(e: &mut Encoder, ts: Hlc) {
     e.u64(ts.physical).u32(ts.logical);
@@ -519,11 +554,27 @@ impl RemoteReq {
             RemoteReq::Live => {
                 e.u8(LIVE);
             }
-            RemoteReq::DocCount { tenant, collection } => {
-                e.u8(DOC_COUNT).u32(*tenant).u32(*collection);
+            RemoteReq::DocCount { tenant, collection, span } => match span {
+                None => {
+                    e.u8(DOC_COUNT).u32(*tenant).u32(*collection);
+                }
+                Some((start, end)) => {
+                    e.u8(DOC_COUNT_IN).u32(*tenant).u32(*collection).bytes(start).bytes(end);
+                }
+            },
+            RemoteReq::DocTally { tenant, collection, span } => match span {
+                None => {
+                    e.u8(DOC_TALLY).u32(*tenant).u32(*collection);
+                }
+                Some((start, end)) => {
+                    e.u8(DOC_TALLY_IN).u32(*tenant).u32(*collection).bytes(start).bytes(end);
+                }
+            },
+            RemoteReq::Archive { cmd } => {
+                e.u8(ARCHIVE).bytes(cmd);
             }
-            RemoteReq::DocTally { tenant, collection } => {
-                e.u8(DOC_TALLY).u32(*tenant).u32(*collection);
+            RemoteReq::ArchiveState => {
+                e.u8(ARCHIVE_STATE);
             }
             RemoteReq::Pushed { start, end, limit, concern, work } => {
                 e.u8(PUSHED).bytes(start).bytes(end).u32(*limit).u8(concern_code(*concern));
@@ -646,8 +697,20 @@ impl RemoteReq {
                 on: d.bool()?,
             },
             LIVE => RemoteReq::Live,
-            DOC_COUNT => RemoteReq::DocCount { tenant: d.u32()?, collection: d.u32()? },
-            DOC_TALLY => RemoteReq::DocTally { tenant: d.u32()?, collection: d.u32()? },
+            DOC_COUNT => RemoteReq::DocCount { tenant: d.u32()?, collection: d.u32()?, span: None },
+            DOC_TALLY => RemoteReq::DocTally { tenant: d.u32()?, collection: d.u32()?, span: None },
+            DOC_COUNT_IN => RemoteReq::DocCount {
+                tenant: d.u32()?,
+                collection: d.u32()?,
+                span: Some((d.bytes()?.to_vec(), d.bytes()?.to_vec())),
+            },
+            DOC_TALLY_IN => RemoteReq::DocTally {
+                tenant: d.u32()?,
+                collection: d.u32()?,
+                span: Some((d.bytes()?.to_vec(), d.bytes()?.to_vec())),
+            },
+            ARCHIVE => RemoteReq::Archive { cmd: d.bytes()?.to_vec() },
+            ARCHIVE_STATE => RemoteReq::ArchiveState,
             PUSHED => RemoteReq::Pushed {
                 start: d.bytes()?.to_vec(),
                 end: d.bytes()?.to_vec(),
@@ -702,6 +765,7 @@ const OK_LOOKED: u8 = 13;
 const OK_WRITTEN_AT: u8 = 14;
 const OK_SETTLED: u8 = 15;
 const OK_DOC_TALLY: u8 = 16;
+const OK_ARCHIVE_STATE: u8 = 17;
 
 fn put_error(e: &mut Encoder, err: &RangeError) {
     let (tag, hint, text): (u8, u64, &str) = match err {
@@ -845,6 +909,11 @@ pub fn encode_reply(r: &Result<RemoteReply, RangeError>) -> Vec<u8> {
         Ok(RemoteReply::Live { bytes }) => {
             e.u8(OK_LIVE).u64(*bytes);
         }
+        Ok(RemoteReply::ArchiveState { archive, start, end, applied, gc }) => {
+            e.u8(OK_ARCHIVE_STATE).bytes(archive).bytes(start).bytes(end);
+            put_mark(&mut e, *applied);
+            put_mark(&mut e, *gc);
+        }
         Ok(RemoteReply::DocCount { n }) => {
             e.u8(OK_DOC_COUNT).bool(n.is_some()).u64(n.unwrap_or(0));
         }
@@ -939,6 +1008,13 @@ pub fn decode_reply(b: &[u8]) -> Result<Result<RemoteReply, RangeError>, DecodeE
         }
         OK_FENCED => Ok(RemoteReply::Fenced { ts: get_mark(&mut d)? }),
         OK_LIVE => Ok(RemoteReply::Live { bytes: d.u64()? }),
+        OK_ARCHIVE_STATE => Ok(RemoteReply::ArchiveState {
+            archive: d.bytes()?.to_vec(),
+            start: d.bytes()?.to_vec(),
+            end: d.bytes()?.to_vec(),
+            applied: get_mark(&mut d)?,
+            gc: get_mark(&mut d)?,
+        }),
         OK_DOC_COUNT => {
             let (some, n) = (d.bool()?, d.u64()?);
             Ok(RemoteReply::DocCount { n: some.then_some(n) })
@@ -1106,6 +1182,8 @@ mod tests {
             RemoteReq::Fence { start: vec![1], end: vec![2], on: true },
             RemoteReq::Fence { start: vec![], end: vec![9], on: false },
             RemoteReq::Live,
+            RemoteReq::Archive { cmd: vec![4, 5, 6] },
+            RemoteReq::ArchiveState,
             RemoteReq::Pushed {
                 start: vec![1],
                 end: vec![2],
@@ -1124,10 +1202,23 @@ mod tests {
                 filter: Some(vec![5, 0, 0, 0, 0]),
             },
             RemoteReq::Lookup { keys: Vec::new(), concern: ReadConcern::Local, filter: None },
+            RemoteReq::DocCount { tenant: 1, collection: 2, span: None },
+            RemoteReq::DocCount { tenant: 1, collection: 2, span: Some((vec![3], vec![])) },
+            RemoteReq::DocTally { tenant: 4, collection: 5, span: None },
+            RemoteReq::DocTally { tenant: 4, collection: 5, span: Some((vec![], vec![9, 9])) },
         ];
         for r in reqs {
             assert_eq!(RemoteReq::decode(&r.encode()), Ok(r));
         }
+        // A count without its span goes as a node of the version before writes it, which that
+        // node decodes; one with its span under tags of their own.
+        let mut old = Encoder::new();
+        old.u8(DOC_COUNT).u32(1).u32(2);
+        let plain = RemoteReq::DocCount { tenant: 1, collection: 2, span: None };
+        assert_eq!(plain.encode(), old.finish());
+        let spanned =
+            RemoteReq::DocCount { tenant: 1, collection: 2, span: Some((vec![3], vec![])) };
+        assert_eq!(spanned.encode()[0], DOC_COUNT_IN);
         // A barrier that counts more entries than it carries.
         let mut long = Encoder::new();
         long.u8(BARRIER).var(1_000).u64(1).u64(2);
@@ -1164,6 +1255,13 @@ mod tests {
             Ok(RemoteReply::Intents { ts: Hlc { physical: 6, logical: 0 } }),
             Ok(RemoteReply::Fenced { ts: Hlc { physical: 6, logical: 4 } }),
             Ok(RemoteReply::Live { bytes: 1 << 40 }),
+            Ok(RemoteReply::ArchiveState {
+                archive: vec![1],
+                start: vec![2],
+                end: Vec::new(),
+                applied: Hlc { physical: 8, logical: 2 },
+                gc: Hlc { physical: 3, logical: 1 },
+            }),
             Ok(RemoteReply::Pushed(crate::pushed::Worked::Declined)),
             Ok(RemoteReply::Looked(vec![
                 None,

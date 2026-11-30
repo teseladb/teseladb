@@ -66,11 +66,10 @@ pub fn sql_text(text: &str) -> String {
     out
 }
 
-/// The `sql` command `cmd` as the logs, `currentOp`, the profiler and the audit write it with
-/// `redactClientLogData` (025 FR-078): its text with [`sql_text`] and without the values of its `parameters`, which
-/// keep their count; every other field as [`document`] writes it.
+/// The `sql` command `cmd` as the audit writes it (025 FR-078): its text with [`sql_text`] and without the values of
+/// its `parameters`, which keep their count; every other field as [`document`] writes it.
 #[must_use]
-pub fn sql_command(cmd: &Document) -> Document {
+pub fn sql_audit_command(cmd: &Document) -> Document {
     let mut out = Document::new();
     for (k, v) in cmd.iter() {
         let kept = match (k, v) {
@@ -82,6 +81,29 @@ pub fn sql_command(cmd: &Document) -> Document {
             (_, other) => value(other),
         };
         out.push(k, kept);
+    }
+    out
+}
+
+/// The command `cmd` as the log, `currentOp` and the profiler show it: a `sql` command with `redact` on has the
+/// literals of its text as [`SQL_LITERAL`] and none of its parameters' values (025 FR-078); any other command, and
+/// a `sql` command without `redact`, as it came.
+pub fn sql_command(cmd: &Document, redact: bool) -> Document {
+    if !redact || cmd.iter().next().is_none_or(|(name, _)| name != "sql") {
+        return cmd.clone();
+    }
+    let mut out = Document::new();
+    for (k, v) in cmd.iter() {
+        let shown = match (k, v) {
+            ("sql", Value::String(text)) => Value::from(sql_text(text)),
+            ("sql", _) => Value::from(REDACTED),
+            ("parameters", Value::Array(values)) => {
+                Value::Array(values.iter().map(|_| Value::from(SQL_LITERAL)).collect())
+            }
+            ("parameters", _) => Value::from(SQL_LITERAL),
+            _ => v.clone(),
+        };
+        out.push(k, shown);
     }
     out
 }
@@ -114,7 +136,36 @@ mod tests {
             .with("parameters", Value::Array(vec![Value::from(REDACTED), Value::from(REDACTED)]))
             .with("batchSize", REDACTED)
             .with("$db", "shop");
-        assert_eq!(sql_command(&cmd), want);
+        assert_eq!(sql_audit_command(&cmd), want);
+    }
+
+    #[test]
+    fn the_literals_of_a_sql_text_become_question_marks_and_names_stay() {
+        let text = "SELECT name, 'secret' AS s FROM people WHERE age > 42 AND tag = $1 LIMIT 10";
+        let shown = sql_text(text);
+        assert_eq!(
+            shown, "SELECT name, ? AS s FROM people WHERE age > ? AND tag = $1 LIMIT ?",
+            "{shown}"
+        );
+        assert!(!sql_text("SELECT E'a\\'b', X'ff', 1.5e3").contains(['a', 'f', '5']));
+    }
+
+    #[test]
+    fn a_sql_command_hides_its_literals_and_parameters_only_when_asked() {
+        let cmd = Document::new()
+            .with("sql", "SELECT * FROM t WHERE ssn = '123-45-6789'")
+            .with("parameters", Value::Array(vec![Value::from("card"), Value::Int32(7)]))
+            .with("$db", "db");
+        let shown = sql_command(&cmd, true);
+        assert_eq!(shown.get("sql"), Some(&Value::from("SELECT * FROM t WHERE ssn = ?")));
+        assert_eq!(
+            shown.get("parameters"),
+            Some(&Value::Array(vec![Value::from("?"), Value::from("?")]))
+        );
+        assert_eq!(shown.get("$db"), Some(&Value::from("db")));
+        assert_eq!(sql_command(&cmd, false), cmd);
+        let find = Document::new().with("find", "t").with("filter", Document::new().with("a", 1));
+        assert_eq!(sql_command(&find, true), find, "other commands keep their own rules");
     }
 
     #[test]

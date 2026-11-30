@@ -5,7 +5,7 @@
 //! The start and the authentication have [`START_DEADLINE_MS`] to end, and their messages
 //! [`UNAUTHENTICATED_MAX_MESSAGE`] bytes each. After them a message may have [`MAX_MESSAGE`] bytes.
 
-use std::collections::HashMap;
+use teseladb_columns::hash_table::HashMap;
 
 use crate::auth::{SaslServer, SaslStep};
 use crate::cancel::CancelKey;
@@ -118,8 +118,8 @@ impl Connection {
             output: Vec::new(),
             session: None,
             tx: TxStatus::Idle,
-            statements: HashMap::new(),
-            portals: HashMap::new(),
+            statements: <HashMap<_, _>>::default(),
+            portals: <HashMap<_, _>>::default(),
             skipping: false,
             cancelled: false,
         }

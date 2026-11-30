@@ -30,7 +30,7 @@ use crate::aggregate::AggregateMode;
 use crate::join::JoinType;
 use crate::operator::Batch;
 use crate::physical_expr::aggregate::LoweredAggregateBuilder;
-use crate::physical_expr::expressions::Column;
+use crate::physical_expr::expressions::{Column, Literal};
 use crate::physical_expr::{PhysicalExpr, create_physical_expr, create_physical_sort_exprs};
 use crate::stage::RangeInfo;
 use crate::window::create_window_expr;
@@ -182,6 +182,49 @@ fn join_schema(kind: JoinType, left: &Schema, right: &Schema) -> SchemaRef {
 /// The schema of a nested loop join of `left` and `right`: its right columns admit nulls in every kind.
 fn nested_schema(left: &Schema, right: &Schema) -> SchemaRef {
     join_schema(JoinType::Left, left, right)
+}
+
+/// Whether an expression of `plan` or of its inputs gives other values each time it is read.
+fn has_volatile(plan: &LogicalPlan) -> Result<bool> {
+    plan.exists(|node| Ok(node.expressions().iter().any(Expr::is_volatile)))
+}
+
+/// The full join without equality of `left` and `right` on `filter` (over left ++ right; `swapped` is the same
+/// condition over right ++ left): the left join of the two, and the right rows no left row matches with nulls for the
+/// left columns, one after the other.
+fn full_without_equality(
+    left: PhysicalPlan,
+    right: PhysicalPlan,
+    filter: Option<Rc<dyn PhysicalExpr>>,
+    swapped: Option<Rc<dyn PhysicalExpr>>,
+    rows: u64,
+) -> Result<PhysicalPlan> {
+    let schema = join_schema(JoinType::Full, &left.schema, &right.schema);
+    let (left_schema, right_rows) = (Rc::clone(&left.schema), right.rows);
+    let matched = node(
+        OperatorSpec::NestedLoopJoin { kind: JoinType::Left, filter },
+        vec![left.clone(), right.clone()],
+        Rc::clone(&schema),
+        rows,
+    );
+    let right_schema = Rc::clone(&right.schema);
+    let unmatched = node(
+        OperatorSpec::NestedLoopJoin { kind: JoinType::Anti, filter: swapped },
+        vec![right, left],
+        Rc::clone(&right_schema),
+        right_rows,
+    );
+    let mut exprs: Vec<(Rc<dyn PhysicalExpr>, String)> = Vec::with_capacity(schema.fields().len());
+    for field in left_schema.fields() {
+        let null = ScalarValue::try_from(field.data_type())?;
+        exprs.push((Rc::new(Literal::new(null)), field.name().clone()));
+    }
+    for (index, field) in right_schema.fields().iter().enumerate() {
+        exprs.push((Rc::new(Column::new(field.name(), index)), field.name().clone()));
+    }
+    let padded =
+        node(OperatorSpec::Projection { exprs }, vec![unmatched], Rc::clone(&schema), right_rows);
+    Ok(node(OperatorSpec::Union, vec![matched, padded], schema, rows.saturating_add(right_rows)))
 }
 
 impl Lowering<'_> {
@@ -699,9 +742,24 @@ impl Lowering<'_> {
         } else {
             left.plan.rows.max(right.plan.rows)
         };
+        // A full join without equality is the left join of its sides and the right rows that match no left row,
+        // each a nested loop spread over the partitions of its first side with the other broadcast, so it is not
+        // held on one partition. Each side is read twice, so a side with a volatile expression keeps the hash join
+        // with no key on one partition, where it is read once.
+        if kind == JoinType::Full
+            && left.keys.is_empty()
+            && !has_volatile(&join.left)?
+            && !has_volatile(&join.right)?
+        {
+            let swapped = join
+                .filter
+                .as_ref()
+                .map(|filter| self.expr(filter, &right.schema.join(&left.schema)?, ctx))
+                .transpose()?;
+            return full_without_equality(left.plan, right.plan, filter, swapped, rows);
+        }
         // A semi or anti join without equality decides each left row with the whole right side: the nested loop,
-        // spread over the left side's partitions with the right side broadcast. A full join keeps the hash join
-        // with no key on one partition: its right rows without a match need every left row.
+        // spread over the left side's partitions with the right side broadcast.
         let nested = left.keys.is_empty()
             && matches!(
                 kind,

@@ -639,7 +639,6 @@ mod tests {
 
     use crate::physical::expressions::column::col;
 
-    use std::collections::HashMap;
     use teseladb_columns::{
         array::{
             Array, ArrayRef, Decimal128Array, Float32Array, Float64Array, Int8Array, Int16Array,
@@ -648,6 +647,7 @@ mod tests {
         },
         datatypes::*,
     };
+    use teseladb_sqlplan::common::HashMap;
     use teseladb_sqlplan::common::ScalarValue;
     use teseladb_sqlplan::common::cast::{
         as_boolean_array, as_int64_array, as_string_array, as_struct_array, as_uint8_array,
@@ -1219,7 +1219,7 @@ mod tests {
     #[test]
     fn field_aware_cast_preserves_target_field_semantics() -> Result<()> {
         // Target field metadata should be preserved exactly (no merging with source).
-        let metadata = HashMap::from([("target_meta".to_string(), "1".to_string())]);
+        let metadata = <HashMap<_, _>>::from_iter([("target_meta".to_string(), "1".to_string())]);
 
         for (child_nullable, target_nullable) in [(true, false), (false, true)] {
             let schema = Schema::new(vec![Field::new("a", Int32, child_nullable)]);
@@ -1250,7 +1250,7 @@ mod tests {
     #[test]
     fn target_field_accessor_returns_the_constructed_field() -> Result<()> {
         let schema = Schema::new(vec![Field::new("a", Int32, true)]);
-        let metadata = HashMap::from([("target_meta".to_string(), "1".to_string())]);
+        let metadata = <HashMap<_, _>>::from_iter([("target_meta".to_string(), "1".to_string())]);
         let target_field = Rc::new(Field::new("cast_target", Int64, false).with_metadata(metadata));
 
         let expr =
@@ -1479,7 +1479,7 @@ mod tests {
     #[test]
     fn type_only_cast_strips_extension_metadata() -> Result<()> {
         // When using type-only cast (new()), extension metadata from source should NOT propagate
-        let source_meta = HashMap::from([
+        let source_meta = <HashMap<_, _>>::from_iter([
             (EXTENSION_TYPE_NAME_KEY.to_string(), "arrow.uuid".to_string()),
             ("custom_key".to_string(), "custom_value".to_string()),
         ]);
@@ -1506,11 +1506,11 @@ mod tests {
     #[test]
     fn field_aware_cast_uses_exact_target_metadata() -> Result<()> {
         // When using field-aware cast, target's metadata should be used exactly
-        let source_meta = HashMap::from([
+        let source_meta = <HashMap<_, _>>::from_iter([
             (EXTENSION_TYPE_NAME_KEY.to_string(), "source.type".to_string()),
             ("source_key".to_string(), "source_value".to_string()),
         ]);
-        let target_meta = HashMap::from([
+        let target_meta = <HashMap<_, _>>::from_iter([
             (EXTENSION_TYPE_NAME_KEY.to_string(), "target.type".to_string()),
             (EXTENSION_TYPE_METADATA_KEY.to_string(), "target_ext_meta".to_string()),
             ("target_key".to_string(), "target_value".to_string()),

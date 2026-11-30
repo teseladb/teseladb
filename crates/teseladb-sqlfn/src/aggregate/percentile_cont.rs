@@ -2,11 +2,11 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use std::collections::HashMap;
 use std::fmt::Debug;
 use std::marker::PhantomData;
 use std::mem::{size_of, size_of_val};
 use std::rc::Rc;
+use teseladb_sqlplan::common::HashMap;
 
 use teseladb_columns::array::{
     ArrowNumericType, ArrowPrimitiveType, BooleanArray, ListArray, PrimitiveArray, PrimitiveBuilder,

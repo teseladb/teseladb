@@ -15,6 +15,10 @@ pub mod admin_apikeys;
 pub mod admin_http;
 pub mod admin_tenant_state;
 pub mod admin_tenants;
+pub mod archive_cleanup;
+pub mod archive_job;
+pub mod archive_metrics;
+pub mod archive_reads;
 pub mod at_rest;
 pub mod audit_log;
 pub mod authz_lease;
@@ -70,6 +74,7 @@ pub mod node;
 pub mod node_ports;
 pub mod node_versions;
 pub mod node_voting;
+pub mod objstore_io;
 pub mod ocsp_staple;
 pub mod oidc_client;
 pub mod outbound;
@@ -94,6 +99,11 @@ pub mod shard_port;
 pub mod shard_tls;
 pub mod spill;
 pub mod sql;
+pub mod sql_dist;
+pub mod sql_exchange;
+pub mod sql_filters;
+pub mod sql_fragments;
+pub mod sql_host;
 pub mod sts_client;
 pub mod tenant_limits;
 pub mod tls_port;
@@ -400,6 +410,12 @@ pub fn client_config(o: &StartOpts) -> ClientConfig {
         startup: o.startup_parameters.clone(),
         process,
         mechanisms: o.mechanisms.clone(),
+        archive: o.archive_url.as_ref().map(|url| crate::archive_job::ArchiveConfig {
+            url: url.clone(),
+            insecure: o.insecure,
+            fips: o.tls.fips_mode,
+            ..crate::archive_job::ArchiveConfig::default()
+        }),
         ..ClientConfig::new(addrs)
     }
 }
@@ -957,6 +973,10 @@ fn keytab(name: &str) -> Result<Vec<teseladb_auth::kerberos::ServiceKey>, String
 
 /// The storage of every core sealed with `encryption` (013 FR-015).
 fn encrypt(cfg: &mut NodeConfig, encryption: Option<teseladb_crypto::at_rest::Encryption>) {
+    // The cold tier's objects are sealed with the same ring (025 FR-066).
+    if let Some(a) = cfg.client.as_mut().and_then(|c| c.archive.as_mut()) {
+        a.encryption = encryption.clone();
+    }
     cfg.lsm.encryption = encryption.clone();
     cfg.storage.encryption = encryption;
 }

@@ -1115,8 +1115,6 @@ fn replace_fn_name_clause(aggr_name: &mut String, fn_name_old: &str, fn_name_new
 mod tests {
     use super::*;
 
-    use std::collections::HashMap;
-
     use teseladb_columns::datatypes::Field;
     use teseladb_sqlplan::common::metadata::FieldMetadata;
     use teseladb_sqlplan::expr::{
@@ -1130,7 +1128,10 @@ mod tests {
     }
 
     fn test_metadata() -> FieldMetadata {
-        FieldMetadata::from(HashMap::from([("some_key".to_string(), "some_value".to_string())]))
+        FieldMetadata::from(std::collections::BTreeMap::from([(
+            "some_key".to_string(),
+            "some_value".to_string(),
+        )]))
     }
 
     fn aggregate_alias_with_metadata() -> Expr {

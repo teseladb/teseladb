@@ -37,9 +37,43 @@ fn main() {
                 "collections_databases_and_search_indexes_stop_at_their_limits",
                 collections_databases_and_search_indexes_stop_at_their_limits,
             ),
+            (
+                "the_objects_of_the_archive_count_in_the_storage_quota",
+                the_objects_of_the_archive_count_in_the_storage_quota,
+            ),
         ],
-        &[("secured", |a| secured::config(a.join.clone()))],
+        &[("secured", |a| secured::config(a.join.clone())), ("archived", archived_config)],
     );
+}
+
+/// The cold tier of the nodes of the test process `test`: one folder for its three node processes.
+#[cfg(target_os = "linux")]
+fn archive_dir(test: u32) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("teseladb-quota-archive-{test}"))
+}
+
+/// The recipe `archived`: `secured` with a cold tier on the folder of the test that started the node, a pass every
+/// 100 ms (025 FR-060).
+#[cfg(target_os = "linux")]
+fn archived_config(a: &teseladb_server::procs::NodeArgs) -> teseladb_server::node::NodeConfig {
+    let mut cfg = secured::config(a.join.clone());
+    if let Some(c) = cfg.client.as_mut() {
+        let dir = archive_dir(std::os::unix::process::parent_id());
+        c.archive = Some(teseladb_server::archive_job::ArchiveConfig {
+            url: format!("file://{}", dir.display()),
+            every: Duration::from_millis(100),
+            ..teseladb_server::archive_job::ArchiveConfig::default()
+        });
+    }
+    cfg
+}
+
+/// A node process of the recipe `archived`, ready.
+#[cfg(target_os = "linux")]
+fn start_archived(join: Vec<String>) -> NodeProc {
+    let node = teseladb_server::procs::start_self("archived", &join, None, &[]);
+    assert!(node.wait_ready(common::READY));
+    node
 }
 
 #[cfg(target_os = "linux")]
@@ -63,6 +97,12 @@ fn errmsg(r: &Document) -> String {
 
 #[cfg(target_os = "linux")]
 fn cluster() -> (Vec<NodeProc>, Client) {
+    cluster_of(start)
+}
+
+/// Three nodes started with `start`, the tenant `acme` and its user Ann.
+#[cfg(target_os = "linux")]
+fn cluster_of(start: fn(Vec<String>) -> NodeProc) -> (Vec<NodeProc>, Client) {
     let first = start(Vec::new());
     let seed = vec![first.peer_addr().to_string()];
     let mut nodes = vec![first];
@@ -173,6 +213,88 @@ fn writes_stop_at_the_storage_quota_and_deleting_frees_it() {
         });
     }
     stop(nodes);
+}
+
+/// The value of `field` in the output of `tenant usage`.
+#[cfg(target_os = "linux")]
+fn usage(node: &NodeProc, field: &str) -> u64 {
+    let out = admin(node, &["tenant", "usage", "acme"]);
+    out.lines()
+        .find_map(|l| l.strip_prefix(&format!("{field}\t")))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// 025 T148 (FR-068, FR-079): the objects the archive job writes for a tenant's collection count in its
+/// `storageBytes` with its local data, so a quota above the local data but below both holds its writes.
+#[cfg(target_os = "linux")]
+fn the_objects_of_the_archive_count_in_the_storage_quota() {
+    const JAN_2020_MS: i64 = 1_577_836_800_000;
+    let dir = archive_dir(std::process::id());
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).expect("the cold tier's folder");
+    let (nodes, _root) = cluster_of(start_archived);
+    let mut c = ann(&nodes[1]);
+    let dated: Vec<Value> = (0..5)
+        .map(|i| {
+            Value::Document(
+                Document::new()
+                    .with("_id", i)
+                    .with("t", Value::DateTime(JAN_2020_MS + i64::from(i) * 86_400_000))
+                    .with("f", "x".repeat(4_000)),
+            )
+        })
+        .collect();
+    assert!(ok(
+        &c.run("app", Document::new().with("insert", "ev").with("documents", Value::Array(dated)))
+    ));
+    let local = until("the local data in the usage", || {
+        let n = usage(&nodes[0], "storageBytes");
+        (n > 0).then_some(n)
+    });
+    // A copy without release: the documents stay local and their objects are written too.
+    let rule =
+        Document::new().with("field", "t").with("afterSeconds", 0_i64).with("release", false);
+    until("the rule", || {
+        let r = c.run("app", Document::new().with("collMod", "ev").with("archive", rule.clone()));
+        ok(&r).then_some(())
+    });
+    let archived = until("the archive of the five documents", || {
+        let r = c.run("app", Document::new().with("collStats", "ev"));
+        let Some(Value::Document(a)) = r.get("archive") else { return None };
+        let n = |name: &str| match a.get(name) {
+            Some(Value::Int64(n)) => *n,
+            Some(Value::Int32(n)) => i64::from(*n),
+            _ => 0,
+        };
+        (n("rows") == 5).then(|| u64::try_from(n("bytes")).unwrap_or(0))
+    });
+    assert!(archived > 0, "the objects have bytes");
+    let total = until("the objects in the usage", || {
+        let n = usage(&nodes[0], "storageBytes");
+        (n >= local + archived).then_some(n)
+    });
+    // Above the local data, below the local data and the objects: the writes stop.
+    let quota = (total - archived / 2).to_string();
+    admin(&nodes[0], &["tenant", "limits", "acme", "--storage-bytes", &quota]);
+    let refused = until("the quota with the objects", || {
+        let r = c.run("app", big(100, 1));
+        let first = match r.get("writeErrors") {
+            Some(Value::Array(e)) => match &e[0] {
+                Value::Document(d) => Some(d.clone()),
+                _ => None,
+            },
+            _ if !ok(&r) => Some(r),
+            _ => None,
+        };
+        first.or_else(|| {
+            std::thread::sleep(Duration::from_millis(200));
+            None
+        })
+    });
+    assert_eq!(code(&refused), Some(OUT_OF_DISK_SPACE), "{refused:?}");
+    stop(nodes);
+    drop(std::fs::remove_dir_all(&dir));
 }
 
 #[cfg(target_os = "linux")]

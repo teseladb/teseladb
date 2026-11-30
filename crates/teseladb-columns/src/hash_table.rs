@@ -42,6 +42,32 @@ pub fn thread_keyed() -> Keyed {
     Keyed::new(THREAD_SEED.get())
 }
 
+/// The hasher a standard map or set of the SQL crates has when it names no other (025 FR-007, FR-011, D-201): the
+/// node's hash with the seed of its thread, never the standard library's randomly seeded one, so that nothing
+/// depends on a seed drawn at random and whoever writes a statement cannot choose keys that land together.
+#[derive(Debug, Clone, Copy)]
+pub struct DefaultHashBuilder(Keyed);
+
+impl Default for DefaultHashBuilder {
+    fn default() -> Self {
+        Self(thread_keyed())
+    }
+}
+
+impl std::hash::BuildHasher for DefaultHashBuilder {
+    type Hasher = teseladb_hash::KeyedHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> teseladb_hash::KeyedHasher {
+        std::hash::BuildHasher::build_hasher(&self.0)
+    }
+}
+
+/// The standard map with the hasher of the node.
+pub type HashMap<K, V, S = DefaultHashBuilder> = std::collections::HashMap<K, V, S>;
+/// The standard set with the hasher of the node.
+pub type HashSet<T, S = DefaultHashBuilder> = std::collections::HashSet<T, S>;
+
 /// The blocks an insertion moves from a table that is being left to the one that replaces it.
 pub const GROWTH_STRETCH: usize = 8;
 

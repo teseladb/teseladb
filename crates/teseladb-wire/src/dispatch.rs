@@ -963,7 +963,7 @@ fn audit_auth_check<B: Backend + ?Sized, T>(
     // A statement's text keeps no literal and its parameters no value (025 FR-078).
     let redacted;
     let args = if name == audit_param::SQL_COMMAND {
-        redacted = crate::redact::sql_command(&req.command);
+        redacted = crate::redact::sql_audit_command(&req.command);
         &redacted
     } else {
         &req.command

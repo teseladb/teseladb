@@ -64,6 +64,16 @@ impl<K> ContentCache<K> {
         self.budget
     }
 
+    /// Changes the budget to `budget` bytes and returns the owners of the slots evicted to fit in
+    /// it, so the caller forgets them; a larger budget evicts nothing.
+    pub fn set_budget(&mut self, budget: u64) -> Vec<K> {
+        self.budget = budget;
+        if self.len == 0 {
+            return Vec::new();
+        }
+        self.make_room(0)
+    }
+
     /// Inserts contents and returns its slot and the owners of the slots evicted to make room, so
     /// the caller forgets them. A pinned slot is never evicted, so the cache may exceed
     /// the budget if everything in it is pinned.
@@ -158,6 +168,22 @@ mod tests {
 
     fn owner(i: u8) -> (u64, u8) {
         (1, i)
+    }
+
+    #[test]
+    fn a_smaller_budget_evicts_down_to_it_and_a_larger_one_evicts_nothing() {
+        let mut c = ContentCache::new(300);
+        assert!(c.set_budget(100).is_empty(), "an empty cache has nothing to evict");
+        let _ = c.set_budget(300);
+        for i in 0..3 {
+            let _ = c.insert(owner(i), Bytes::from(vec![i; 100]), i == 0);
+        }
+        let evicted = c.set_budget(150);
+        assert_eq!(evicted.len(), 2, "{evicted:?}");
+        assert!(!evicted.contains(&owner(0)), "a pinned slot stays");
+        assert_eq!((c.used(), c.budget()), (100, 150));
+        assert!(c.set_budget(1_000).is_empty());
+        assert_eq!(c.budget(), 1_000);
     }
 
     #[test]

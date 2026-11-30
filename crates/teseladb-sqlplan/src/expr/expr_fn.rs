@@ -66,7 +66,7 @@ pub fn out_ref_col(dt: DataType, ident: impl Into<Column>) -> Expr {
 /// Create an out reference column from an existing field (preserving metadata)
 pub fn out_ref_col_with_metadata(
     dt: DataType,
-    metadata: std::collections::HashMap<String, String>,
+    metadata: crate::common::HashMap<String, String>,
     ident: impl Into<Column>,
 ) -> Expr {
     let column = ident.into();

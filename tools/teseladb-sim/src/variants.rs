@@ -225,6 +225,10 @@ variants!(
     // A stream resumed inside a transaction takes the token's mark for the whole transaction
     // (014 T020): `changestream` sees the rest of the transaction dropped after a short batch.
     ("split_txn_events", "changestream_delivery", Default, 1000),
+    // The first fragment of a statement reads its range one tick after the statement's mark
+    // (025 T083): `sql` runs the statement over a write the mark must hide, and `sql_equivalence`
+    // finds rows other than those of the equivalent aggregation at the mark.
+    ("sql_fragment_other_mark", "sql_equivalence", Default, 1000),
     // A deposed leader's read: `range-docs` reads again at that mark and sees another version, which
     // the `mvcc` check reports before the history is checked (seed 1), and `splits` reads a value
     // committed above its mark (`intents`, seed 1). Seed 1 of `changestream`, first by name, fails

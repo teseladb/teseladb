@@ -157,12 +157,12 @@ pub fn register_all(registry: &mut dyn FunctionRegistry) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use crate::scalar::all_default_functions;
-    use std::collections::HashSet;
+    use teseladb_sqlplan::common::HashSet;
     use teseladb_sqlplan::common::Result;
 
     #[test]
     fn test_no_duplicate_name() -> Result<()> {
-        let mut names = HashSet::new();
+        let mut names = <HashSet<_>>::default();
         for func in all_default_functions() {
             assert!(
                 names.insert(func.name().to_string().to_lowercase()),

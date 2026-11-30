@@ -64,6 +64,9 @@ pub struct CreditFrame {
     pub exchange: u32,
     /// The sender.
     pub sender: u32,
+    /// The attempt of the sender it is for: each attempt has its own credit, so the bytes of an attempt that was
+    /// replaced never count for the next.
+    pub attempt: u8,
     /// The bytes granted.
     pub bytes: u32,
 }

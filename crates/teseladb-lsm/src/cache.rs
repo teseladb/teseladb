@@ -105,6 +105,13 @@ impl BlockCache {
         self.cache.budget()
     }
 
+    /// Changes the budget to `budget` bytes, evicting the blocks that do not fit in it.
+    pub(crate) fn set_budget(&mut self, budget: u64) {
+        for gone in self.cache.set_budget(budget) {
+            self.unlist(gone);
+        }
+    }
+
     /// The payload of block `block` of file `file`, if cached (a hit). A miss is counted by the
     /// reader when it asks the disk for the block ([`BlockCache::note_miss`], FR-013).
     pub(crate) fn get(&mut self, file: u64, block: u32) -> Option<Bytes> {
