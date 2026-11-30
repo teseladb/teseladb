@@ -296,7 +296,13 @@ fn cursor_route<E: Executor + ?Sized>(
         _ => cursors::kill(id, coll),
     };
     let reply = exec.run(db, command);
-    let shape = if op == Op::GetMore { Shape::Cursor } else { Shape::Plain };
+    // The cursor of a statement goes on as rows (025 FR-073).
+    let statement = coll == teseladb_wire::commands::sql::CURSOR_COLLECTION;
+    let shape = match (op, statement) {
+        (Op::GetMore, true) => Shape::SqlMore,
+        (Op::GetMore, false) => Shape::Cursor,
+        _ => Shape::Plain,
+    };
     let batch = cursors::get_more_batch(query);
     answer(reply, &shape, format, batch)
 }
@@ -359,6 +365,35 @@ fn batch_size(command: &Document) -> Option<i64> {
     }
 }
 
+/// The answer of a statement (025 FR-073, `contracts/http-arrow-flight.md`): with `columns`, the command's columns;
+/// `rows`, each row of batch `field` as an array of its values in the order of the columns (the command writes a key
+/// for each column, in their order); `cursor`, the cursor's public id, or `null` once the rows ended.
+fn sql_rows(reply: &Document, field: &str, columns: bool) -> Document {
+    let cursor = reply.get("cursor").and_then(Value::as_document);
+    let rows: Vec<Value> = match cursor.and_then(|c| c.get(field)) {
+        Some(Value::Array(rows)) => rows
+            .iter()
+            .map(|r| match r {
+                Value::Document(d) => Value::Array(d.iter().map(|(_, v)| v.clone()).collect()),
+                other => other.clone(),
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let id = match cursor.and_then(|c| c.get("id")) {
+        Some(Value::Int64(id)) => *id,
+        Some(Value::Int32(id)) => i64::from(*id),
+        _ => 0,
+    };
+    let mut d = Document::new();
+    if columns {
+        d.push("columns", reply.get("columns").cloned().unwrap_or(Value::Array(Vec::new())));
+    }
+    d.push("rows", Value::Array(rows));
+    d.push("cursor", if id == 0 { Value::Null } else { Value::from(cursors::public_id(id)) });
+    d
+}
+
 /// The HTTP answer of `reply` shaped as `shape`; the link to a cursor's next batch asks for
 /// `batch` documents.
 pub fn answer(reply: Document, shape: &Shape, format: Format, batch: Option<i64>) -> Response {
@@ -381,6 +416,8 @@ fn ok_answer(reply: &Document, shape: &Shape, format: Format, batch: Option<i64>
         Shape::Plain => body,
         Shape::Cursor => cursors::shape(body, batch),
         Shape::Count => Document::new().with("count", count_of(reply.get("n"))),
+        Shape::Sql => sql_rows(reply, "firstBatch", true),
+        Shape::SqlMore => sql_rows(reply, "nextBatch", false),
         Shape::CountDocuments => {
             let n = first_batch(reply)
                 .and_then(|b| b.first())

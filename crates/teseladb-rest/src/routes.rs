@@ -94,6 +94,8 @@ pub enum Op {
     RevokeApiKey,
     /// The OpenAPI document.
     OpenApi,
+    /// A statement of the native SQL as the `sql` command (025 FR-073).
+    Sql,
 }
 
 /// A route of the table.
@@ -172,6 +174,7 @@ pub const ROUTES: &[Route] = &[
     r("POST", "/apiKeys", Op::CreateApiKey, "createApiKey"),
     r("DELETE", "/apiKeys/{id}", Op::RevokeApiKey, "revokeApiKey"),
     r("GET", "/openapi.json", Op::OpenApi, ""),
+    r("POST", "/sql", Op::Sql, "sql"),
 ];
 
 /// The path parameters of a matched route, percent-decoded.

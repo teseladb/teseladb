@@ -59,6 +59,13 @@ fn operation(route: &Route) -> String {
     }
     let ok = if matches!(route.op, Op::WatchCollection | Op::WatchDatabase | Op::WatchCluster) {
         format!("\"{EVENT_STREAM}\":{{\"schema\":{{\"type\":\"string\"}}}}")
+    } else if route.op == Op::Sql {
+        // A statement answers its rows in JSON or BSON, or as the Arrow stream (025 FR-073, FR-074).
+        format!(
+            "{},\"{}\":{{\"schema\":{{\"type\":\"string\",\"format\":\"binary\"}}}}",
+            content("{\"type\":\"object\",\"required\":[\"columns\",\"rows\",\"cursor\"]}"),
+            crate::media::ARROW_STREAM
+        )
     } else {
         content("{\"type\":\"object\"}")
     };
