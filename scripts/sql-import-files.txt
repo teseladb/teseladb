@@ -591,14 +591,8 @@ brought	crates/teseladb-sqlplan/src/common/diagnostic.rs
 brought	crates/teseladb-sqlplan/src/common/display/graphviz.rs
 brought	crates/teseladb-sqlplan/src/common/display/human_readable.rs
 brought	crates/teseladb-sqlplan/src/common/display/mod.rs
-brought	crates/teseladb-sqlplan/src/common/encryption.rs
 brought	crates/teseladb-sqlplan/src/common/error.rs
 brought	crates/teseladb-sqlplan/src/common/extensions.rs
-brought	crates/teseladb-sqlplan/src/common/file_options/arrow_writer.rs
-brought	crates/teseladb-sqlplan/src/common/file_options/avro_writer.rs
-brought	crates/teseladb-sqlplan/src/common/file_options/file_type.rs
-brought	crates/teseladb-sqlplan/src/common/file_options/json_writer.rs
-brought	crates/teseladb-sqlplan/src/common/file_options/mod.rs
 brought	crates/teseladb-sqlplan/src/common/float_semantics.rs
 brought	crates/teseladb-sqlplan/src/common/format.rs
 brought	crates/teseladb-sqlplan/src/common/functional_dependencies.rs
@@ -611,8 +605,6 @@ brought	crates/teseladb-sqlplan/src/common/mod.rs
 brought	crates/teseladb-sqlplan/src/common/nested_struct.rs
 brought	crates/teseladb-sqlplan/src/common/null_equality.rs
 brought	crates/teseladb-sqlplan/src/common/param_value.rs
-brought	crates/teseladb-sqlplan/src/common/parquet_config.rs
-brought	crates/teseladb-sqlplan/src/common/parsers.rs
 brought	crates/teseladb-sqlplan/src/common/partitioning.rs
 brought	crates/teseladb-sqlplan/src/common/pruning.rs
 brought	crates/teseladb-sqlplan/src/common/rounding.rs
@@ -659,9 +651,7 @@ brought	crates/teseladb-sqlplan/src/expr/function.rs
 brought	crates/teseladb-sqlplan/src/expr/higher_order_function.rs
 brought	crates/teseladb-sqlplan/src/expr/literal.rs
 brought	crates/teseladb-sqlplan/src/expr/logical_plan/builder.rs
-brought	crates/teseladb-sqlplan/src/expr/logical_plan/ddl.rs
 brought	crates/teseladb-sqlplan/src/expr/logical_plan/display.rs
-brought	crates/teseladb-sqlplan/src/expr/logical_plan/dml.rs
 brought	crates/teseladb-sqlplan/src/expr/logical_plan/extension.rs
 brought	crates/teseladb-sqlplan/src/expr/logical_plan/information_schema.rs
 brought	crates/teseladb-sqlplan/src/expr/logical_plan/invariants.rs

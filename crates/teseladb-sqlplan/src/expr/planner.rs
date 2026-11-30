@@ -9,9 +9,7 @@ use std::rc::Rc;
 
 use crate::common::datatype::DataTypeExt;
 use crate::common::error::_not_impl_err as not_impl_err;
-use crate::common::{
-    DFSchema, Result, TableReference, config::ConfigOptions, file_options::file_type::FileType,
-};
+use crate::common::{DFSchema, Result, TableReference, config::ConfigOptions};
 use crate::expr::expr::NullTreatment;
 use crate::expr::logical_plan::LogicalPlan;
 use crate::expr::{
@@ -26,13 +24,6 @@ use teseladb_sqlparse::ast::{Expr as SQLExpr, Ident, ObjectName, TableAlias, Tab
 pub trait ContextProvider {
     /// Returns a table by reference, if it exists
     fn get_table_source(&self, name: TableReference) -> Result<Rc<dyn TableSource>>;
-
-    /// Return the type of a file based on its extension (e.g. `.parquet`)
-    ///
-    /// This is used to plan `COPY` statements
-    fn get_file_type(&self, _ext: &str) -> Result<Rc<dyn FileType>> {
-        not_impl_err!("Registered file types are not supported")
-    }
 
     /// Getter for a table function
     fn get_table_function_source(

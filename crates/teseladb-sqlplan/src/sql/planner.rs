@@ -35,8 +35,6 @@ pub struct ParserOptions {
     pub enable_ident_normalization: bool,
     /// Whether to support varchar with length.
     pub support_varchar_with_length: bool,
-    /// Whether to normalize options value.
-    pub enable_options_value_normalization: bool,
     /// Whether to collect spans
     pub collect_spans: bool,
     /// Whether string types (VARCHAR, CHAR, Text, and String) are mapped to `Utf8View` during SQL planning.
@@ -62,7 +60,6 @@ impl ParserOptions {
             enable_ident_normalization: false,
             support_varchar_with_length: true,
             map_string_types_to_utf8view: true,
-            enable_options_value_normalization: false,
             collect_spans: false,
             default_null_ordering: NullOrdering::NullsMax,
         }
@@ -108,12 +105,6 @@ impl ParserOptions {
         self
     }
 
-    /// Sets the `enable_options_value_normalization` option.
-    pub fn with_enable_options_value_normalization(mut self, value: bool) -> Self {
-        self.enable_options_value_normalization = value;
-        self
-    }
-
     /// Sets the `collect_spans` option.
     pub fn with_collect_spans(mut self, value: bool) -> Self {
         self.collect_spans = value;
@@ -140,7 +131,6 @@ impl From<&SqlParserOptions> for ParserOptions {
             enable_ident_normalization: options.enable_ident_normalization,
             support_varchar_with_length: options.support_varchar_with_length,
             map_string_types_to_utf8view: options.map_string_types_to_utf8view,
-            enable_options_value_normalization: options.enable_options_value_normalization,
             collect_spans: options.collect_spans,
             default_null_ordering: options.default_null_ordering.as_str().into(),
         }

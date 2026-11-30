@@ -16,13 +16,11 @@ use crate::common::config::ConfigOptions;
 use crate::common::error::_internal_err as internal_err;
 use crate::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion, TreeNodeRewriter};
 use crate::common::{DFSchema, HashSet, Result, SqlError};
-use crate::expr::dml::CopyTo;
 use crate::expr::logical_plan::LogicalPlan;
 use crate::expr::{
-    Aggregate, Analyze, CreateMemoryTable, CreateView, DdlStatement, Distinct, DistinctOn,
-    DmlStatement, Explain, Expr, Extension, Filter, Join, Limit, MaterializedCte,
-    MaterializedCtePlan, Projection, RecursiveQuery, Repartition, Sort, Statement, Subquery,
-    SubqueryAlias, Union, Unnest, Window,
+    Aggregate, Analyze, Distinct, DistinctOn, Explain, Expr, Extension, Filter, Join, Limit,
+    MaterializedCte, MaterializedCtePlan, Projection, RecursiveQuery, Repartition, Sort, Statement,
+    Subquery, SubqueryAlias, Union, Unnest, Window,
 };
 
 use crate::optimizer::common_subexpr_eliminate::CommonSubexprEliminate;
@@ -366,8 +364,6 @@ fn map_children_mut<F: FnMut(&mut LogicalPlan) -> Result<bool>>(
         | LogicalPlan::Limit(Limit { input, .. })
         | LogicalPlan::SubqueryAlias(SubqueryAlias { input, .. })
         | LogicalPlan::Analyze(Analyze { input, .. })
-        | LogicalPlan::Dml(DmlStatement { input, .. })
-        | LogicalPlan::Copy(CopyTo { input, .. })
         | LogicalPlan::Unnest(Unnest { input, .. }) => f(Rc::make_mut(input))?,
         LogicalPlan::Subquery(Subquery { subquery, .. }) => f(Rc::make_mut(subquery))?,
         LogicalPlan::Join(Join { left, right, .. }) => {
@@ -390,10 +386,6 @@ fn map_children_mut<F: FnMut(&mut LogicalPlan) -> Result<bool>>(
         LogicalPlan::Distinct(Distinct::All(input)) => f(Rc::make_mut(input))?,
         LogicalPlan::Distinct(Distinct::On(DistinctOn { input, .. })) => f(Rc::make_mut(input))?,
         LogicalPlan::Explain(Explain { plan, .. }) => f(Rc::make_mut(plan))?,
-        LogicalPlan::Ddl(DdlStatement::CreateMemoryTable(CreateMemoryTable { input, .. }))
-        | LogicalPlan::Ddl(DdlStatement::CreateView(CreateView { input, .. })) => {
-            f(Rc::make_mut(input))?
-        }
         LogicalPlan::RecursiveQuery(RecursiveQuery { static_term, recursive_term, .. }) => {
             let s = f(Rc::make_mut(static_term))?;
             let r = f(Rc::make_mut(recursive_term))?;
@@ -438,17 +430,6 @@ fn map_children_mut<F: FnMut(&mut LogicalPlan) -> Result<bool>>(
         | LogicalPlan::Values { .. }
         | LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(_))
         | LogicalPlan::Show(_)
-        | LogicalPlan::Ddl(DdlStatement::CreateExternalTable(_))
-        | LogicalPlan::Ddl(DdlStatement::CreateCatalogSchema(_))
-        | LogicalPlan::Ddl(DdlStatement::CreateCatalog(_))
-        | LogicalPlan::Ddl(DdlStatement::CreateExternalCatalog(_))
-        | LogicalPlan::Ddl(DdlStatement::CreateIndex(_))
-        | LogicalPlan::Ddl(DdlStatement::DropTable(_))
-        | LogicalPlan::Ddl(DdlStatement::DropView(_))
-        | LogicalPlan::Ddl(DdlStatement::DropCatalogSchema(_))
-        | LogicalPlan::Ddl(DdlStatement::DropCatalog(_))
-        | LogicalPlan::Ddl(DdlStatement::CreateFunction(_))
-        | LogicalPlan::Ddl(DdlStatement::DropFunction(_))
         | LogicalPlan::Statement(_) => false,
     })
 }

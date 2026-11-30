@@ -54,10 +54,6 @@ pub mod interval_arithmetic {
 }
 /// The logical plan: its operators, its builder and how it is shown.
 pub mod logical_plan;
-pub mod dml {
-    //! DML (Data Manipulation Language) types for DELETE, UPDATE operations.
-    pub use crate::expr::logical_plan::dml::*;
-}
 pub mod planner;
 pub mod registry;
 pub mod simplify;

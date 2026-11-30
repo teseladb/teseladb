@@ -10,7 +10,7 @@ use std::rc::Rc;
 use teseladb_columns::compute::can_cast_types;
 
 use crate::optimizer::analyzer::AnalyzerRule;
-use crate::optimizer::utils::{NamePreserver, merge_into_schema};
+use crate::optimizer::utils::NamePreserver;
 
 use crate::common::config::ConfigOptions;
 use crate::common::error::{
@@ -38,10 +38,10 @@ use crate::expr::type_coercion::other::{coerce_union_type, get_coerce_type_for_c
 use crate::expr::type_coercion::{is_datetime, is_interval, is_signed_numeric, is_timestamp};
 use crate::expr::utils::merge_schema;
 use crate::expr::{
-    AsOfJoin, AsOfMatch, Cast, DmlStatement, Expr, ExprSchemable, Join, Limit, LogicalPlan,
-    MaterializedCte, MaterializedCteId, MaterializedCtePlan, MaterializedCteScan, Operator,
-    Projection, Union, ValueOrLambda, WindowFrame, WindowFrameBound, WindowFrameUnits, WriteOp,
-    is_false, is_not_false, is_not_true, is_not_unknown, is_true, is_unknown, lit, not,
+    AsOfJoin, AsOfMatch, Cast, Expr, ExprSchemable, Join, Limit, LogicalPlan, MaterializedCte,
+    MaterializedCteId, MaterializedCtePlan, MaterializedCteScan, Operator, Projection, Union,
+    ValueOrLambda, WindowFrame, WindowFrameBound, WindowFrameUnits, is_false, is_not_false,
+    is_not_true, is_not_unknown, is_true, is_unknown, lit, not,
 };
 use teseladb_columns::datatypes::{DataType, Field, IntervalUnit, Schema, TimeUnit};
 use teseladb_columns::temporal_conversions::SECONDS_IN_DAY;
@@ -201,13 +201,6 @@ fn analyze_internal(
         schema.merge(&source_schema);
     }
 
-    // MERGE expressions (ON / WHEN clauses) reference the target table, which
-    // is not one of `plan.inputs()`. Use the operation's visible qualifier
-    // when adding its target schema.
-    if let Some(merge_schema) = merge_into_schema(&plan)? {
-        schema = merge_schema;
-    }
-
     // merge the outer schema for correlated subqueries
     // like case:
     // select t2.c2 from t1 where t1.c1 in (select t2.c1 from t2 where t2.c2=t1.c3)
@@ -285,51 +278,8 @@ impl<'a> TypeCoercionRewriter<'a> {
             LogicalPlan::AsOfJoin(join) => self.coerce_asof_join(join),
             LogicalPlan::Union(union) => Self::coerce_union(union),
             LogicalPlan::Limit(limit) => Self::coerce_limit(limit),
-            LogicalPlan::Dml(dml) => self.coerce_dml(dml),
             _ => Ok(plan),
         }
-    }
-
-    fn coerce_dml(&self, mut dml: DmlStatement) -> Result<LogicalPlan> {
-        let WriteOp::MergeInto(merge_op) = &dml.op else {
-            return Ok(LogicalPlan::Dml(dml));
-        };
-
-        let target_schema =
-            DFSchema::try_from_qualified_schema(dml.table_name.clone(), &dml.target.schema())?;
-        let mut merge_op = (**merge_op).clone();
-        merge_op.on = self.coerce_predicate(merge_op.on, "MERGE ON condition")?;
-        for clause in &mut merge_op.clauses {
-            clause.predicate = clause
-                .predicate
-                .take()
-                .map(|expr| self.coerce_predicate(expr, "MERGE WHEN condition"))
-                .transpose()?;
-
-            match &mut clause.action {
-                crate::expr::dml::MergeIntoAction::Update(assignments) => {
-                    for (column, value) in assignments {
-                        let field = target_schema.field_with_unqualified_name(column)?;
-                        *value = value.clone().cast_to(field.data_type(), self.schema)?;
-                    }
-                }
-                crate::expr::dml::MergeIntoAction::Insert { columns, values } => {
-                    if columns.is_empty() {
-                        for (value, field) in values.iter_mut().zip(target_schema.fields()) {
-                            *value = value.clone().cast_to(field.data_type(), self.schema)?;
-                        }
-                    } else {
-                        for (column, value) in columns.iter().zip(values) {
-                            let field = target_schema.field_with_unqualified_name(column)?;
-                            *value = value.clone().cast_to(field.data_type(), self.schema)?;
-                        }
-                    }
-                }
-                crate::expr::dml::MergeIntoAction::Delete => {}
-            }
-        }
-        dml.op = WriteOp::MergeInto(Box::new(merge_op));
-        Ok(LogicalPlan::Dml(dml))
     }
 
     /// Coerce join equality expressions and join filter
@@ -1774,82 +1724,6 @@ mod test {
             EmptyRelation: rows=0
         "
         )
-    }
-
-    #[test]
-    fn merge_into_resolves_and_coerces_target_and_source_columns() -> Result<()> {
-        use crate::expr::dml::{
-            MergeIntoAction, MergeIntoClause, MergeIntoClauseKind, MergeIntoOp,
-        };
-        use crate::expr::logical_plan::table_scan;
-        use crate::expr::{DmlStatement, WriteOp};
-
-        // Target table `target(id: UInt32)`.
-        let target_table_name = TableReference::bare("target");
-        let target_arrow_schema = Schema::new(vec![Field::new("id", DataType::UInt32, false)]);
-        let target_plan =
-            table_scan(Some(target_table_name.clone()), &target_arrow_schema, None)?.build()?;
-        let target_source = match &target_plan {
-            LogicalPlan::TableScan(ts) => Rc::clone(&ts.source),
-            _ => unreachable!("table_scan() always builds a TableScan"),
-        };
-
-        // Source plan `source(id: Int64)` — deliberately a different numeric
-        // type than `target.id` so the `ON` comparison needs a CAST.
-        let source_arrow_schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
-        let source_plan = table_scan(Some("source"), &source_arrow_schema, None)?.build()?;
-
-        // `ON target.id = source.id`. Resolving `target.id` requires the
-        // target schema to be visible to the analyzer, which only sees
-        // `plan.inputs()` (the source plan) by default.
-        let on = col("target.id").eq(col("source.id"));
-        let merge_op = MergeIntoOp::new(
-            "target",
-            on,
-            vec![
-                MergeIntoClause {
-                    kind: MergeIntoClauseKind::Matched,
-                    predicate: None,
-                    action: MergeIntoAction::Update(vec![("id".to_string(), col("source.id"))]),
-                },
-                MergeIntoClause {
-                    kind: MergeIntoClauseKind::NotMatched,
-                    predicate: None,
-                    action: MergeIntoAction::Insert {
-                        columns: vec!["id".to_string()],
-                        values: vec![col("source.id")],
-                    },
-                },
-            ],
-        );
-        let plan = LogicalPlan::Dml(DmlStatement::new(
-            target_table_name,
-            target_source,
-            WriteOp::MergeInto(Box::new(merge_op)),
-            Rc::new(source_plan),
-        ));
-
-        let analyzed = Analyzer::with_rules(vec![Rc::new(TypeCoercion::new())]).execute_and_check(
-            plan,
-            &ConfigOptions::default(),
-            |_, _| {},
-        )?;
-        let LogicalPlan::Dml(dml) = analyzed else {
-            panic!("expected Dml");
-        };
-        let WriteOp::MergeInto(merge_op) = dml.op else {
-            panic!("expected MergeInto");
-        };
-        assert_eq!(merge_op.on.to_string(), "CAST(target.id AS Int64) = source.id");
-        let MergeIntoAction::Update(assignments) = &merge_op.clauses[0].action else {
-            panic!("expected UPDATE");
-        };
-        assert_eq!(assignments[0].1.to_string(), "CAST(source.id AS UInt32)");
-        let MergeIntoAction::Insert { values, .. } = &merge_op.clauses[1].action else {
-            panic!("expected INSERT");
-        };
-        assert_eq!(values[0].to_string(), "CAST(source.id AS UInt32)");
-        Ok(())
     }
 
     #[test]

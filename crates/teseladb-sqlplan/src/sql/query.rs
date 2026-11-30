@@ -2,22 +2,17 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use std::rc::Rc;
-
 use crate::sql::planner::{ContextProvider, PlannerContext, SqlToRel};
 
 use crate::common::error::_not_impl_err as not_impl_err;
-use crate::common::{Constraints, DFSchema, Result};
+use crate::common::{DFSchema, Result};
 use crate::expr::expr::{Sort, WildcardOptions};
 
 use crate::expr::select_expr::SelectExpr;
-use crate::expr::{
-    CreateMemoryTable, DdlStatement, Distinct, Expr, LogicalPlan, LogicalPlanBuilder,
-};
+use crate::expr::{Distinct, Expr, LogicalPlan, LogicalPlanBuilder};
 use teseladb_sqlparse::ast::{
-    Expr as SQLExpr, ExprWithAliasAndOrderBy, LimitClause, ObjectName, Offset, OffsetRows, OrderBy,
-    OrderByExpr, OrderByKind, PipeOperator, Query, SelectInto, SetExpr, SetOperator, SetQuantifier,
-    TableAlias,
+    ExprWithAliasAndOrderBy, LimitClause, Offset, OffsetRows, OrderBy, OrderByExpr, OrderByKind,
+    PipeOperator, Query, SelectInto, SetExpr, SetOperator, SetQuantifier, TableAlias,
 };
 
 impl<S: ContextProvider> SqlToRel<'_, S> {
@@ -295,27 +290,9 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         select_into: Option<SelectInto>,
     ) -> Result<LogicalPlan> {
         match select_into {
-            Some(into) => {
-                let name = match into.targets.as_slice() {
-                    [SQLExpr::Identifier(ident)] => ObjectName::from(vec![ident.clone()]),
-                    [SQLExpr::CompoundIdentifier(idents)] => ObjectName::from(idents.clone()),
-                    _ => {
-                        return not_impl_err!(
-                            "SELECT INTO only supports a single table name target"
-                        );
-                    }
-                };
-                Ok(LogicalPlan::Ddl(DdlStatement::CreateMemoryTable(CreateMemoryTable {
-                    name: self.object_name_to_table_reference(name)?,
-                    constraints: Constraints::default(),
-                    input: Rc::new(plan),
-                    if_not_exists: false,
-                    or_replace: false,
-                    temporary: false,
-                    column_defaults: vec![],
-                })))
-            }
-            _ => Ok(plan),
+            // SELECT INTO creates a table: the node's SQL only reads (025 FR-022).
+            Some(_) => not_impl_err!("SELECT INTO writes a table and SQL here only reads"),
+            None => Ok(plan),
         }
     }
 }
