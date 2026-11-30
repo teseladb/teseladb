@@ -643,6 +643,72 @@ mod test {
     }
 
     /// Write a parquet filed into an in memory buffer
+    /// 025 FR-062, contracts/archive.md: the page index carries no checksum. Page row counts of an
+    /// offset index whose first rows do not rise, or pass the row group's rows, are an error of
+    /// the file (not a wrapped count, which would make a selection longer than the row group, nor
+    /// a panic), and an offset index without pages gives no counts instead of panicking.
+    #[test]
+    fn page_row_counts_of_a_damaged_offset_index_are_an_error_not_a_panic() {
+        use crate::format::arrow::arrow_reader::statistics::StatisticsConverter;
+        use crate::format::file::metadata::page_index::PageIndexProvider;
+        use crate::format::file::page_index::{
+            column_index::ColumnIndexMetaData,
+            offset_index::{OffsetIndexMetaData, PageLocation},
+        };
+
+        #[derive(Debug)]
+        struct Damaged(OffsetIndexMetaData);
+        impl PageIndexProvider for Damaged {
+            fn has_offset_indexes(&self) -> bool {
+                true
+            }
+            fn has_column_indexes(&self) -> bool {
+                false
+            }
+            fn column_index(&self, _: usize, _: usize) -> Option<&ColumnIndexMetaData> {
+                None
+            }
+            fn offset_index(&self, _: usize, _: usize) -> Option<&OffsetIndexMetaData> {
+                Some(&self.0)
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+        let locations = |firsts: &[i64]| OffsetIndexMetaData {
+            page_locations: firsts
+                .iter()
+                .map(|&first_row_index| PageLocation {
+                    offset: 4,
+                    compressed_page_size: 10,
+                    first_row_index,
+                })
+                .collect(),
+            unencoded_byte_array_data_bytes: None,
+        };
+        let metadata =
+            ParquetMetaDataReader::new().parse_and_finish(&create_parquet_file()).unwrap();
+        let arrow = crate::format::arrow::parquet_to_arrow_schema(
+            metadata.file_metadata().schema_descr(),
+            None,
+        )
+        .unwrap();
+        let converter =
+            StatisticsConverter::try_new("id", &arrow, metadata.file_metadata().schema_descr())
+                .unwrap();
+        let groups = metadata.row_groups();
+        // The row group has 6 rows.
+        let counts = |firsts: &[i64]| {
+            converter.data_page_row_counts(&Damaged(locations(firsts)), groups, [&0])
+        };
+        let good = counts(&[0, 4]).unwrap().unwrap();
+        assert_eq!(good.values().to_vec(), vec![4, 2]);
+        for damaged in [&[0, 4, 2][..], &[0, 7], &[-1, 3], &[0, i64::MIN]] {
+            assert!(counts(damaged).is_err(), "{damaged:?}");
+        }
+        assert_eq!(counts(&[]).unwrap().unwrap().len(), 0);
+    }
+
     fn create_parquet_file() -> Bytes {
         let mut buf = vec![];
         let data = vec![100, 200, 201, 300, 102, 33];
