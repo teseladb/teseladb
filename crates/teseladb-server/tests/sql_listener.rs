@@ -403,9 +403,16 @@ fn show_of_a_variable_answers_its_value_in_one_column_named_by_it() {
         assert_eq!(column_names(&r), vec![name.to_owned()], "{sql}: {r:?}");
         assert_eq!(rows(&r), vec![vec![Some(value.to_owned())]], "{sql}: {r:?}");
     }
-    // `SHOW ALL` keeps its list of names and values.
+    // `SHOW ALL` answers with the protocol's columns: name, setting and an empty description.
     let all = bi.query("SHOW ALL");
-    assert_eq!(column_names(&all), vec!["name".to_owned(), "value".to_owned()], "{all:?}");
+    let names = ["name", "setting", "description"].map(str::to_owned).to_vec();
+    assert_eq!(column_names(&all), names, "{all:?}");
+    let timezone = rows(&all).into_iter().find(|r| r[0].as_deref() == Some("timezone"));
+    assert_eq!(
+        timezone,
+        Some(vec![Some("timezone".to_owned()), Some("UTC".to_owned()), Some(String::new())]),
+        "{all:?}"
+    );
     node.stop();
 }
 
