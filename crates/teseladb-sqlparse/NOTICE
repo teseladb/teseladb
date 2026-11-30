@@ -2,8 +2,19 @@ TeselaDB SQL analyser
 
 This crate contains software derived from Apache DataFusion sqlparser-rs
 (https://github.com/apache/datafusion-sqlparser-rs), version 0.63.0, commit
-85b1a6f2223bf95d98cf1bc504971abd191dc869, licensed under the Apache License, Version 2.0 (see
+85b1a6f2223bf95d98cf1bc504971abd191dc869, and three fixes of version 0.64.0, commit
+23f188212cf837e380d7b765e80435fe0e79f181 (the quoted word of a token and the hexadecimal, byte
+and raw string literals written back with their inner quote doubled, and `._` after a word read
+as a field access across whitespace), both licensed under the Apache License, Version 2.0 (see
 LICENSE-APACHE).
+
+Version 0.63.0 has no NOTICE file. The NOTICE file of version 0.64.0 reads:
+
+Apache DataFusion sqlparser-rs
+Copyright 2024-2026 The Apache Software Foundation
+
+This product includes software developed at
+The Apache Software Foundation (http://www.apache.org/).
 
 The derived files have been modified: the analyser reads one dialect, whose answers are those of
 the generic dialect of the original; the dialects of other products, the code only they reached

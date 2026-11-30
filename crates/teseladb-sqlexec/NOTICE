@@ -5,6 +5,8 @@ This crate contains software derived from Apache DataFusion
 7e7ae72a820e2bf87da1205b96639fba334ed2f7, licensed under the Apache License, Version 2.0 (see
 LICENSE-APACHE).
 
+The NOTICE file of DataFusion 56.0.0 reads:
+
 Apache DataFusion
 Copyright 2019-2026 The Apache Software Foundation
 

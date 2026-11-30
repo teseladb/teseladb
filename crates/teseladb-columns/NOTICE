@@ -5,6 +5,25 @@ This crate contains software derived from Apache Arrow arrow-rs
 b391e5af7dff9f6909af45c01f7dddb68ba08c0f, licensed under the Apache License, Version 2.0 (see
 LICENSE-APACHE).
 
+The NOTICE file of arrow-rs 60.1.0 reads:
+
+Apache Arrow
+Copyright 2016-2026 The Apache Software Foundation
+
+This product includes software developed at
+The Apache Software Foundation (http://www.apache.org/).
+
+This product includes software from the chronoutil crate (MIT)
+ * Copyright (c) 2020-2022 Oliver Margetts
+ * https://github.com/olliemath/chronoutil
+
+This product includes software from the compact-thrift project (Apache 2.0)
+ * Copyright Jörn Horstmann
+ * https://github.com/jhorstmann/compact-thrift
+
+src/array/delta.rs is derived from the chronoutil crate; the MIT License of that crate, with its
+copyright notice, is at the head of the file.
+
 The derived files have been modified: the crates of the original are modules of this one; a
 buffer is shared within one thread, counted without an atomic counter, and cannot be sent to
 another; the conversions to and from the byte containers, the half-precision floats and the
