@@ -235,8 +235,13 @@ pub fn plan(v: &View<'_>) -> Vec<Decision> {
     let quiet = balancing
         && !out.iter().any(|d| matches!(d, Decision::Command(_)))
         && v.ranges.values().all(|r| !r.settling && r.pending_split.is_none());
-    if let Some((group, add, remove)) =
-        quiet.then(|| space_move(v, &zones).or_else(|| count_move(v, &zones))).flatten()
+    if let Some((group, add, remove)) = quiet
+        .then(|| {
+            space_move(v, &zones)
+                .or_else(|| count_move(v, &zones))
+                .or_else(|| learner_move(v, &zones))
+        })
+        .flatten()
     {
         let epoch = v.ranges.get(&group).map_or(0, |r| r.replica_epoch);
         let cmd = Group0Command::SetReplicas { group, epoch, add: vec![add], remove: vec![remove] };
@@ -418,6 +423,47 @@ fn count_move(v: &View<'_>, zones: &Zones) -> Option<(GroupId, NodeId, NodeId)> 
         return None;
     }
     range_to_move(v, zones, most, fewest).map(|g| (g, fewest, most))
+}
+
+/// The learners of the non-voting nodes evened out within each tag set (025 FR-080), as steps 2
+/// and 3 do for the voting replicas: a full node of a set gives a learner to the roomiest node of
+/// the same set, and otherwise the node of a set with the most replicas gives one to the one with
+/// the fewest when they differ by two or more. A learner never goes to another set: each set
+/// holds its own learner of every range.
+fn learner_move(v: &View<'_>, zones: &Zones) -> Option<(GroupId, NodeId, NodeId)> {
+    let tags = |n: NodeId| v.group0.nodes.get(&n).map(|i| i.tags.clone()).unwrap_or_default();
+    let nodes: Vec<NodeId> =
+        v.group0.non_voting.iter().copied().filter(|n| v.eligible(*n)).collect();
+    let mut sets: Vec<Vec<(String, String)>> = nodes.iter().map(|n| tags(*n)).collect();
+    sets.sort();
+    sets.dedup();
+    sets.iter().find_map(|set| {
+        let members: Vec<NodeId> = nodes.iter().copied().filter(|n| tags(*n) == *set).collect();
+        let full = members
+            .iter()
+            .copied()
+            .filter(|n| load::full(&v.load(*n)))
+            .max_by_key(|n| (load::used_permille(&v.load(*n)), core::cmp::Reverse(*n)));
+        let roomiest = |from: NodeId| {
+            members
+                .iter()
+                .copied()
+                .filter(|n| *n != from && load::roomy(&v.load(*n)))
+                .min_by_key(|n| (load::used_permille(&v.load(*n)), *n))
+        };
+        let by_space = full.and_then(|from| roomiest(from).map(|to| (from, to)));
+        let by_count = || {
+            let most =
+                *members.iter().max_by_key(|n| (v.replicas(**n), core::cmp::Reverse(**n)))?;
+            let fewest = *members
+                .iter()
+                .filter(|n| v.can_receive(**n))
+                .min_by_key(|n| (v.replicas(**n), **n))?;
+            (v.replicas(most) >= v.replicas(fewest) + 2).then_some((most, fewest))
+        };
+        let (from, to) = by_space.or_else(by_count)?;
+        range_to_move(v, zones, from, to).map(|g| (g, to, from))
+    })
 }
 
 /// Nodes that may lead now (eligible, clock in margin) and the ranges each leads.

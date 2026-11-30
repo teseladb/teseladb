@@ -194,6 +194,38 @@ fn group0_never_promotes_a_non_voting_learner_nor_counts_it() {
 }
 
 #[test]
+fn the_learners_of_a_set_even_out_between_its_nodes() {
+    // Node 5 joined the set later: node 4 holds the learner of every range.
+    let mut sm = cluster(3, &[(4, "analytics"), (5, "analytics")]);
+    for g in 10..16 {
+        add_range(&mut sm, g, &[1, 2, 3, 4]);
+    }
+    let w = World::new(sm, &[1, 2, 3], &[4, 5]);
+    assert_eq!(w.replica_changes(), vec![(GroupId(10), vec![n(5)], vec![n(4)])]);
+}
+
+#[test]
+fn a_full_non_voting_node_gives_a_learner_to_the_roomiest_of_its_set() {
+    let mut sm = cluster(3, &[(4, "analytics"), (5, "analytics")]);
+    add_range(&mut sm, 10, &[1, 2, 3, 4]);
+    add_range(&mut sm, 11, &[1, 2, 3, 5]);
+    let mut w = World::new(sm, &[1, 2, 3], &[4, 5]);
+    w.loads.insert(n(4), NodeLoad { free_bytes: 5, total_bytes: 100, ..NodeLoad::default() });
+    w.loads.insert(n(5), NodeLoad { free_bytes: 90, total_bytes: 100, ..NodeLoad::default() });
+    assert_eq!(w.replica_changes(), vec![(GroupId(10), vec![n(5)], vec![n(4)])]);
+}
+
+#[test]
+fn a_learner_never_moves_to_a_node_of_another_set() {
+    let mut sm = cluster(3, &[(4, "analytics"), (5, "reports")]);
+    for g in 10..16 {
+        add_range(&mut sm, g, &[1, 2, 3, 4, 5]);
+    }
+    let w = World::new(sm, &[1, 2, 3], &[4, 5]);
+    assert!(w.replica_changes().is_empty(), "{:?}", w.replica_changes());
+}
+
+#[test]
 fn a_non_voting_node_is_never_asked_to_lead() {
     let mut sm = cluster(1, &[(2, "analytics")]);
     for g in 10..20 {
