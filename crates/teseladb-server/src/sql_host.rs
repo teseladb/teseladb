@@ -564,8 +564,9 @@ fn counted_piece(
 /// The operators of `piece` answered from the bounds of its column blocks (025, `min` and `max` without a filter,
 /// `teseladb_sqlexec::statistics::bounds_only`): one batch of the states of the aggregates, each the least or the
 /// greatest value its column takes in the piece at `mark`, when the coordinator lets the fragment answer so, it reads
-/// the leaders at a mark, every document of the piece at `mark` is in a column block the scan takes whole with the
-/// bounds of the column's field, and the column's type can be read from them. `None`: the piece is read.
+/// the leaders at a mark, every column block of the piece the scan takes whole at `mark` keeps the bounds of the
+/// column's field (the documents outside them count by their values), and the column's type can be read from them.
+/// `None`: the piece is read.
 fn bounded_piece(
     backend: &mut ServerBackend,
     spec: &FragmentSpec,

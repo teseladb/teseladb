@@ -1,7 +1,8 @@
 //! The bounds of a field in a range at a SQL statement's mark from the bounds its column blocks
 //! keep (025, the original's `AggregateStatistics` for `min` and `max`): the same as those of the
-//! documents a scan at that mark reads, and none (the caller scans) as soon as a document of the
-//! span is outside the blocks the scan takes whole, or a block keeps no bounds.
+//! documents a scan at that mark reads, with the documents outside the blocks the scan takes whole
+//! counted by their values; and none (the caller scans) when a block taken whole keeps no bounds or
+//! the mark is past what the view closed.
 
 mod common;
 
@@ -144,14 +145,15 @@ fn a_document_outside_the_blocks_or_blocks_without_bounds_send_the_bounds_to_the
     let (mut c, n) = written(false);
     let at = c.nodes[&n].host.views().get(G).expect("the view").closed_mark();
     assert_eq!(from_blocks(&mut c, n, "n", at), None);
-    // A document written after the flush is in the memtable: the blocks it may change are not
-    // taken whole.
+    // A document written after the flush is in the memtable: outside the blocks, it counts by its
+    // value, as the scan reads it.
     let (mut c, n) = written(true);
     put(&mut c, n, DOCS + 5);
     c.ticks(20);
     let at = c.nodes[&n].host.views().get(G).expect("the view").closed_mark();
-    assert_eq!(from_blocks(&mut c, n, "n", at), None);
-    assert_eq!(from_scan(&mut c, n, "n", at).ints, Some((-100, DOCS - 95)));
+    let scanned = from_scan(&mut c, n, "n", at);
+    assert_eq!(scanned.ints, Some((-100, DOCS - 95)));
+    assert_eq!(from_blocks(&mut c, n, "n", at), Some(scanned));
     // A mark above the view's closed mark: writes may be in flight.
     let (mut c, n) = written(true);
     let at = c.nodes[&n].host.views().get(G).expect("the view").closed_mark();
