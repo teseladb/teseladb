@@ -458,6 +458,11 @@ pub fn explain(plan: &StagedPlan) -> String {
                 );
             }
         }
+        if let StageKind::Partitioned { partitions } = &stage.kind {
+            for (node, core) in partitions {
+                let _ = writeln!(out, "  partition: node {node} core {core}");
+            }
+        }
         for exchange in plan.exchanges.iter().filter(|exchange| exchange.to == stage.id) {
             let kind = match &exchange.kind {
                 ExchangeKind::Hash { keys, .. } => format!("hash [{}]", keys.join(", ")),

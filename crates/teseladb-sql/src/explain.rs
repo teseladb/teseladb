@@ -38,9 +38,23 @@ pub fn local_counters(stats: &PlanStats) -> AnalyzeCounters {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AnalyzeCounters {
     by_operator: BTreeMap<(StageId, usize), OperatorCounters>,
+    /// The most memory one fragment, partition or the coordinator of each stage held at once.
+    peaks: BTreeMap<StageId, u64>,
 }
 
 impl AnalyzeCounters {
+    /// Keeps `bytes`, the most memory one fragment or partition of stage `stage` held at once, when it is above the
+    /// peak kept for the stage.
+    pub fn record_peak(&mut self, stage: StageId, bytes: u64) {
+        let peak = self.peaks.entry(stage).or_default();
+        *peak = (*peak).max(bytes);
+    }
+
+    /// The most memory one fragment or partition of stage `stage` held at once, when one told it.
+    pub fn peak(&self, stage: StageId) -> Option<u64> {
+        self.peaks.get(&stage).copied()
+    }
+
     /// Adds what operator `operator` of stage `stage` did in one fragment or partition.
     pub fn record(&mut self, stage: StageId, operator: usize, counters: &OperatorCounters) {
         let sum = self.by_operator.entry((stage, operator)).or_default();
@@ -79,6 +93,14 @@ pub fn explain_text(
                     range.id, range.node, range.rows
                 );
             }
+        }
+        if let StageKind::Partitioned { partitions } = &stage.kind {
+            for (node, core) in partitions {
+                let _ = writeln!(out, "  partition: node {node} core {core}");
+            }
+        }
+        if let Some(peak) = counters.and_then(|counters| counters.peak(stage.id)) {
+            let _ = writeln!(out, "  peak memory: {peak}B");
         }
         for exchange in inputs(physical, stage) {
             let _ = writeln!(
@@ -149,9 +171,23 @@ fn stage_document(
                 .with("fragments", fragments);
         }
         StageKind::Partitioned { partitions } => {
-            doc = doc.with("runs", "partitioned").with("partitions", count(partitions.len()));
+            let cores: Vec<Value> = partitions
+                .iter()
+                .map(|&(node, core)| {
+                    Value::Document(
+                        Document::new().with("node", i64::from(node)).with("core", i64::from(core)),
+                    )
+                })
+                .collect();
+            doc = doc
+                .with("runs", "partitioned")
+                .with("partitions", count(partitions.len()))
+                .with("cores", cores);
         }
         StageKind::Coordinator => doc = doc.with("runs", "coordinator"),
+    }
+    if let Some(peak) = counters.and_then(|counters| counters.peak(stage.id)) {
+        doc = doc.with("memoryPeakBytes", count(peak));
     }
     let inputs: Vec<Value> = inputs(physical, stage)
         .map(|exchange| {
