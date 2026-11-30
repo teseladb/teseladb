@@ -2382,6 +2382,10 @@ impl Backend for ServerBackend {
         self.catalog().ok()?.archive_of(collection).cloned()
     }
 
+    fn sql_schema(&mut self, collection: u32) -> Option<teseladb_meta::catalog::SqlSchemaEntry> {
+        self.catalog().ok()?.sql_schema(collection).cloned()
+    }
+
     fn archive_ready(&mut self) -> bool {
         self.h.routes.archive_ready()
     }

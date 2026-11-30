@@ -828,6 +828,10 @@ impl Backend for Mem {
         self.catalog.archive_of(collection).cloned()
     }
 
+    fn sql_schema(&mut self, collection: u32) -> Option<teseladb_meta::catalog::SqlSchemaEntry> {
+        self.catalog.sql_schema(collection).cloned()
+    }
+
     fn archive_ready(&mut self) -> bool {
         self.archive_ready
     }

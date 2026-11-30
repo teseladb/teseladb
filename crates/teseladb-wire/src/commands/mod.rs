@@ -939,6 +939,11 @@ pub trait Backend {
     fn archive_state(&mut self, _collection: u32) -> Option<teseladb_meta::archive::ArchiveState> {
         None
     }
+    /// The SQL schema of collection `collection` and its version (025 FR-019), as the node's copy
+    /// of Group 0 has it; a backend without a cluster keeps none.
+    fn sql_schema(&mut self, _collection: u32) -> Option<teseladb_meta::catalog::SqlSchemaEntry> {
+        None
+    }
     /// Whether every node of the cluster that is not removed has `--archive-url` (025 FR-060):
     /// any replica may have to read an archived file. A backend that does not say has none.
     fn archive_ready(&mut self) -> bool {
