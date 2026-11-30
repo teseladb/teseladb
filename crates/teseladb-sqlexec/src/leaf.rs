@@ -15,7 +15,7 @@ use std::rc::Rc;
 use teseladb_columns::datatypes::{Schema, SchemaRef};
 use teseladb_sqlplan::common::Result;
 
-use crate::driver::Node;
+use crate::driver::{Node, PlanStats};
 use crate::fragment::{
     AggregateSpec as FragmentAggregate, ExprSpec, FragmentSpec, OrderSpec, PartialSpec,
 };
@@ -23,8 +23,8 @@ use crate::fragment_expr::spec_of;
 use crate::fragment_plan::scan_fragment;
 use crate::keyed::{KeyedCut, keyed_cut};
 use crate::operator::Operator;
-use crate::physical_expr::PhysicalExpr;
 use crate::physical_expr::aggregate::AggregateFunctionExpr;
+use crate::physical_expr::{PhysicalExpr, conjunction};
 use crate::physical_planner::{AggregateSpec, OperatorSpec, PhysicalPlan, ScanFactory, ScanSpec};
 use crate::stage::split_aggregate;
 
@@ -39,6 +39,51 @@ pub struct LeafCut {
     pub schema: SchemaRef,
     /// What the coordinator runs over the gathered rows, if anything.
     pub above: Option<OperatorSpec>,
+    /// What each fragment runs, as the plan's operators in the order a fragment builds them
+    /// ([`crate::fragment_plan::fragment_operators`]): the scan, its filter, its projection, its partial half and its
+    /// limit, each when it has one. `EXPLAIN` shows them as the leaf's stage, and the counters a fragment sends for
+    /// `EXPLAIN ANALYZE` go by these numbers (FR-039).
+    pub operators: Vec<OperatorSpec>,
+}
+
+/// The operators a fragment of `spec` runs over the scan `scan` (the reader, then what `spec` carries), as the plan's
+/// operators in the order [`crate::fragment_plan::fragment_operators`] builds them: the reader of `scan`, the filter
+/// of its own filters and `filters` when `spec` has one, the projection `project` when `spec` has one, `partial` and
+/// the limit of `spec`.
+fn fragment_operator_specs(
+    scan: &ScanSpec,
+    spec: &FragmentSpec,
+    (filters, project, partial): (
+        &[&Rc<dyn PhysicalExpr>],
+        Option<&[(Rc<dyn PhysicalExpr>, String)]>,
+        Option<OperatorSpec>,
+    ),
+) -> Vec<OperatorSpec> {
+    let mut reader = scan.clone();
+    // The reader of a fragment does not filter: its filter is the next operator.
+    reader.filters.clear();
+    let mut out = vec![OperatorSpec::Scan(reader)];
+    if spec.filter.is_some() {
+        let all = scan.filters.iter().cloned().chain(filters.iter().map(|f| Rc::clone(*f)));
+        out.push(OperatorSpec::Filter { predicate: conjunction(all) });
+    }
+    if let Some(exprs) = project.filter(|_| !spec.project.is_empty()) {
+        out.push(OperatorSpec::Projection { exprs: exprs.to_vec() });
+    }
+    if let Some(partial) = partial.filter(|_| spec.partial.is_some()) {
+        out.push(partial);
+    }
+    if let Some(limit) = spec.scan.limit {
+        out.push(OperatorSpec::Limit { skip: 0, fetch: usize::try_from(limit).ok() });
+    }
+    out
+}
+
+/// The operators the fragments of `scan` run when the coordinator's scan reads them through the scan seam with
+/// `spec` ([`crate::fragment_plan::scan_fragment`]): the reader, and the filter of the scan's filters when the
+/// fragment carries it. The coordinator applies the scan's filters again over what they send.
+pub fn scan_operators(scan: &ScanSpec, spec: &FragmentSpec) -> Vec<OperatorSpec> {
+    fragment_operator_specs(scan, spec, (&[], None, None))
 }
 
 /// Where the tables of a plan are, and what reads what the fragments of a leaf send; as a [`ScanFactory`], what reads
@@ -218,18 +263,22 @@ pub fn leaf_cut(plan: &PhysicalPlan, leaves: &dyn LeafFactory, batch_rows: u32) 
     let (collection, version) = leaves.place(chained.scan)?;
     let mut spec = chain_spec(&chained, (&collection, version), batch_rows)?;
     let mut schema = Rc::clone(&chained.schema);
+    // The partial half a fragment runs, as the plan's operator.
+    let mut partial = None;
     let above = match (&plan.op, reduce) {
         (_, false) => None,
         (OperatorSpec::Aggregate(aggregate), true) => {
-            let (_, last) = split_aggregate(aggregate).ok()?;
+            let (first, last) = split_aggregate(aggregate).ok()?;
             spec.partial = Some(partial_spec(aggregate, &chained.schema).ok()?);
             schema = Rc::clone(&last.input_schema);
+            partial = Some(OperatorSpec::Aggregate(first));
             Some(OperatorSpec::Aggregate(last))
         }
         (OperatorSpec::Sort { exprs, fetch: Some(fetch) }, true) => {
             let order = order_specs(exprs, &chained.schema).ok()?;
             let limit = i64::try_from(*fetch).ok()?;
             spec.partial = Some(PartialSpec::TopK { order, limit });
+            partial = Some(plan.op.clone());
             Some(plan.op.clone())
         }
         (OperatorSpec::Limit { skip, fetch }, true) => {
@@ -241,7 +290,9 @@ pub fn leaf_cut(plan: &PhysicalPlan, leaves: &dyn LeafFactory, batch_rows: u32) 
         }
         _ => return None,
     };
-    Some(LeafCut { scan: chained.scan.clone(), spec, schema, above })
+    let operators =
+        fragment_operator_specs(chained.scan, &spec, (&chained.filters, chained.project, partial));
+    Some(LeafCut { scan: chained.scan.clone(), spec, schema, above, operators })
 }
 
 /// The operators of `plan`, as [`PhysicalPlan::instantiate`] builds them with `leaves` as its scans, except each leaf
@@ -254,6 +305,64 @@ pub fn instantiate_spread(
     plan: &PhysicalPlan,
     leaves: &mut dyn LeafFactory,
     batch_rows: u32,
+) -> Result<Node> {
+    spread(plan, leaves, batch_rows, &mut None)
+}
+
+/// What [`instantiate_spread_counted`] builds.
+#[derive(Debug)]
+pub struct CountedSpread {
+    /// The root of the coordinator's operators.
+    pub root: Node,
+    /// What each operator the coordinator runs does, by its number in [`CountedSpread::operators`].
+    pub stats: Rc<PlanStats>,
+    /// The operators the coordinator runs, each after those of its inputs: the coordinator's stage. The receivers of
+    /// what leaves and keyed stages send are not among them; an operator over one counts its steps.
+    pub operators: Vec<OperatorSpec>,
+}
+
+/// [`instantiate_spread`] with what each operator the coordinator runs does counted (`EXPLAIN ANALYZE`, FR-039): the
+/// same cut, so the stages `EXPLAIN` shows are those the statement runs. What the leaves and the keyed stages do,
+/// their fragments count where they run.
+///
+/// # Errors
+///
+/// What building an operator fails with.
+pub fn instantiate_spread_counted(
+    plan: &PhysicalPlan,
+    leaves: &mut dyn LeafFactory,
+    batch_rows: u32,
+) -> Result<CountedSpread> {
+    let stats = Rc::new(PlanStats::default());
+    let mut counting = Some(Counting { stats: Rc::clone(&stats), operators: Vec::new() });
+    let root = spread(plan, leaves, batch_rows, &mut counting)?;
+    let operators = counting.map(|counting| counting.operators).unwrap_or_default();
+    Ok(CountedSpread { root, stats, operators })
+}
+
+/// The coordinator's operators as [`instantiate_spread_counted`] numbers them.
+struct Counting {
+    stats: Rc<PlanStats>,
+    operators: Vec<OperatorSpec>,
+}
+
+/// `node`, the operator `op` of the coordinator, counted as its next operator when counting.
+fn counted(node: Node, op: &OperatorSpec, counting: &mut Option<Counting>) -> Node {
+    match counting {
+        Some(counting) => {
+            let number = counting.operators.len();
+            counting.operators.push(op.clone());
+            node.counted(&counting.stats, number)
+        }
+        None => node,
+    }
+}
+
+fn spread(
+    plan: &PhysicalPlan,
+    leaves: &mut dyn LeafFactory,
+    batch_rows: u32,
+    counting: &mut Option<Counting>,
 ) -> Result<Node> {
     if let Some(cut) = keyed_cut(plan, &*leaves, batch_rows) {
         return Ok(Node::leaf(leaves.gather_keyed(&cut)?));
@@ -273,12 +382,14 @@ pub fn instantiate_spread(
             schema: Rc::clone(&plan.schema),
             rows: plan.rows,
         };
-        return top.instantiate_over(vec![gathered], leaves);
+        let node = top.instantiate_over(vec![gathered], leaves)?;
+        return Ok(counted(node, &top.op, counting));
     }
     let children = plan
         .inputs
         .iter()
-        .map(|input| instantiate_spread(input, leaves, batch_rows))
+        .map(|input| spread(input, leaves, batch_rows, counting))
         .collect::<Result<Vec<_>>>()?;
-    plan.instantiate_over(children, leaves)
+    let node = plan.instantiate_over(children, leaves)?;
+    Ok(counted(node, &plan.op, counting))
 }
