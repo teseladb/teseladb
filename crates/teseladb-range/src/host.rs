@@ -1275,6 +1275,53 @@ impl RangeHost {
         self.read(core, req, (ends_inside, alone), now)
     }
 
+    /// A scan in key order of `spec`, at the mark it gives (a SQL fragment's, 025 FR-023), that
+    /// passes over the data blocks `prune` rules out by their zone maps (004 FR-039, 025 FR-052):
+    /// what [`RangeHost::read_with`] reads, for a reader with a filter whose range's view did not
+    /// serve it. Without `keep` its answer is the rows, as a scan's.
+    pub fn scan_pruned_at<S: StateMachine + RangeState>(
+        &mut self,
+        core: &mut MultiRaftCore<S>,
+        (spec, (prune, keep)): (ReadSpec, ReaderFilter),
+        now: Nanos,
+        wall_ms: u64,
+    ) -> ReqId {
+        self.wall_ms = wall_ms;
+        self.now = now;
+        let ReadSpec { g, key, scan, backward, at, concern, view, uncertain_to } = spec;
+        let ends_inside = scan.as_ref().is_some_and(|(end, _)| {
+            self.ranges.get(&g).is_some_and(|r| *end <= r.end) && key < *end
+        });
+        let gc_floor = match at {
+            Some(_) => core.state_machine(g).map_or(ZERO, RangeState::gc_threshold),
+            None => ZERO,
+        };
+        let concern = if at.is_some() { ReadConcern::Linearizable } else { concern };
+        // Backward scans read every block, as `scan_pruned`'s.
+        let (prune, keep) = match backward {
+            true => (None, None),
+            false => (Some(prune), keep),
+        };
+        let req = GetReq {
+            g,
+            key,
+            scan,
+            backward,
+            at,
+            gc_floor,
+            concern,
+            state: GetState::Core,
+            waited: false,
+            since: now,
+            view,
+            uncertain_to,
+            columns: None,
+            prune,
+            keep,
+        };
+        self.read(core, req, (ends_inside, true), now)
+    }
+
     /// The point reads of one request (the documents of an index scan's entries, 010 FR-027),
     /// each with its own answer. For the range's load (007 FR-006) they are the one operation
     /// their request is, on the keys from the first to the last of each range: counted one by

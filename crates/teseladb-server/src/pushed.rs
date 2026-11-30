@@ -23,6 +23,11 @@ pub enum Work {
     /// A filter in BSON that decides from the document alone: the answer is the documents it
     /// accepts.
     Filter(Vec<u8>),
+    /// [`Work::Filter`] over the documents at a mark the reader fixed (a SQL fragment's, 025
+    /// FR-023, FR-052): the leader reads at that mark and passes over the data blocks whose zone
+    /// maps hold no document the filter accepts. A node that does not know it declines it, and
+    /// the reader reads the part itself.
+    FilterAt(teseladb_hlc::Hlc, Vec<u8>),
 }
 
 /// What the leader answers for a [`Work`] over a part of its range.
@@ -57,6 +62,7 @@ pub enum Worked {
 
 const FOLD: u8 = 0;
 const FILTER: u8 = 1;
+const FILTER_AT: u8 = 2;
 const FOLDED: u8 = 0;
 const DECLINED: u8 = 1;
 const MATCHED: u8 = 2;
@@ -253,6 +259,9 @@ impl Work {
             Work::Filter(filter) => {
                 e.u8(FILTER).bytes(filter);
             }
+            Work::FilterAt(mark, filter) => {
+                e.u8(FILTER_AT).u64(mark.physical).u32(mark.logical).bytes(filter);
+            }
         }
     }
 
@@ -262,8 +271,25 @@ impl Work {
         match d.u8()? {
             FOLD => Ok(Work::Fold(d.bytes()?.to_vec())),
             FILTER => Ok(Work::Filter(d.bytes()?.to_vec())),
+            FILTER_AT => {
+                let mark = teseladb_hlc::Hlc { physical: d.u64()?, logical: d.u32()? };
+                Ok(Work::FilterAt(mark, d.bytes()?.to_vec()))
+            }
             _ => Err(DecodeError::InvalidValue { offset: at }),
         }
+    }
+
+    /// What the core's scan of a [`Work::FilterAt`] passes over: the data blocks whose zone maps
+    /// hold no document its filter accepts (025 FR-052). `None` for any other work, or a filter
+    /// that does not parse (the work then declines when it runs).
+    pub(crate) fn block_filter(&self, key: &[u8]) -> Option<teseladb_range::host::ReaderFilter> {
+        let Work::FilterAt(_, filter) = self else { return None };
+        let sent = std::rc::Rc::new(SentFilter::parse(filter, key)?);
+        let prune: teseladb_range::push::BlockFilter =
+            std::rc::Rc::new(move |zones: &dyn teseladb_keys::zone::Zones| {
+                sent.block_may_match(zones)
+            });
+        Some((prune, None))
     }
 
     /// The answer for `rows`, the leader's part of at most `limit` documents.
@@ -281,7 +307,7 @@ impl Work {
                     None => Worked::Declined,
                 }
             }
-            Work::Filter(filter) => {
+            Work::Filter(filter) | Work::FilterAt(_, filter) => {
                 let key = rows.first().map_or(&[][..], |(k, _)| k.as_slice());
                 let Some(kept) = SentFilter::parse(filter, key).and_then(|f| f.keep(rows)) else {
                     return Worked::Declined;
@@ -371,6 +397,27 @@ impl Worked {
 mod tests {
     use super::*;
 
+    /// 025 FR-052: a filtered part at a mark gives its leader's scan what passes over blocks, and
+    /// keeps the documents a plain filtered part keeps; a filter that does not parse gives none.
+    #[test]
+    fn a_filtered_part_at_a_mark_prunes_by_its_filter_and_keeps_what_the_filter_keeps() {
+        let mark = teseladb_hlc::Hlc { physical: 5, logical: 0 };
+        let filter = teseladb_bson::Document::new()
+            .with("v", teseladb_bson::Document::new().with("$gte", 10))
+            .to_bytes()
+            .expect("a filter");
+        let at = Work::FilterAt(mark, filter.clone());
+        assert!(at.block_filter(&[]).is_some_and(|(_, keep)| keep.is_none()));
+        assert!(Work::Filter(filter.clone()).block_filter(&[]).is_none());
+        assert!(Work::FilterAt(mark, b"junk".to_vec()).block_filter(&[]).is_none());
+        let doc = |i: i32| {
+            let d = teseladb_bson::Document::new().with("_id", i).with("v", i);
+            (vec![u8::try_from(i).expect("a key")], d.to_bytes().expect("a document"))
+        };
+        let rows: Rows = (0..20).map(doc).collect();
+        assert_eq!(at.apply(rows.clone(), 100), Work::Filter(filter).apply(rows, 100));
+    }
+
     #[test]
     fn a_program_that_does_not_decode_is_declined() {
         let rows: Rows = vec![(vec![1], vec![5, 0, 0, 0, 0])];
@@ -380,7 +427,13 @@ mod tests {
 
     #[test]
     fn work_and_answers_read_back_and_nothing_else_does() {
-        let works = [Work::Fold(vec![1, 2, 3]), Work::Fold(Vec::new()), Work::Filter(vec![5, 0])];
+        let mark = teseladb_hlc::Hlc { physical: 1_700_000_000_000, logical: 7 };
+        let works = [
+            Work::Fold(vec![1, 2, 3]),
+            Work::Fold(Vec::new()),
+            Work::Filter(vec![5, 0]),
+            Work::FilterAt(mark, vec![5, 0]),
+        ];
         for w in works {
             let mut e = Encoder::new();
             w.put(&mut e);

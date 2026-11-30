@@ -51,6 +51,8 @@ struct ScanOf {
     examine: usize,
     concern: ReadConcern,
     filter: Vec<u8>,
+    /// The mark the reader fixed, if any.
+    at: Option<teseladb_hlc::Hlc>,
 }
 
 /// A part asked for: where it starts and stops, and its answer to come.
@@ -80,15 +82,18 @@ impl ServerBackend {
     /// Examines at most `examine` documents of the part of `[start, end)` in the range of
     /// `start`, on its leader with `filter`, and gives those the filter accepts and where the
     /// scan goes on; `None` when the leader declined or did not answer, a range has no route or
-    /// the answer does not read, and the caller reads the part itself.
+    /// the answer does not read, and the caller reads the part itself. With `at`, a mark the
+    /// reader fixed (a SQL fragment's, 025 FR-023, FR-052), the leader reads at it and passes
+    /// over the data blocks whose zone maps hold no document the filter accepts
+    /// ([`Work::FilterAt`]).
     pub(super) fn scan_matching_sent(
         &mut self,
         (start, end): (&[u8], &[u8]),
         examine: usize,
-        concern: ReadConcern,
+        (concern, at): (ReadConcern, Option<teseladb_hlc::Hlc>),
         filter: &[u8],
     ) -> Option<Matching> {
-        let scan = ScanOf { end: end.to_vec(), examine, concern, filter: filter.to_vec() };
+        let scan = ScanOf { end: end.to_vec(), examine, concern, filter: filter.to_vec(), at };
         let goes_on = self
             .ahead
             .scan
@@ -171,7 +176,10 @@ impl ServerBackend {
             end: stop.clone(),
             limit,
             concern: scan.concern,
-            work: Work::Filter(scan.filter.clone()),
+            work: match scan.at {
+                Some(at) => Work::FilterAt(at, scan.filter.clone()),
+                None => Work::Filter(scan.filter.clone()),
+            },
         };
         let (tx, answer) = teseladb_io::engine::answer::channel();
         let msg = NodeMsg::Data(DataReq::Remote(e.group, req), tx);

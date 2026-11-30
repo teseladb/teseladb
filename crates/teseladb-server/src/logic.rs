@@ -2161,9 +2161,11 @@ fn remote_class(req: &RemoteReq) -> ServiceClass {
         }
         // A filtered part is a scan; an aggregation's part reads a whole range's part, behind
         // the document operations.
-        RemoteReq::Pushed { work: crate::pushed::Work::Filter(_), limit, .. } if !long(*limit) => {
-            ServiceClass::Foreground
-        }
+        RemoteReq::Pushed {
+            work: crate::pushed::Work::Filter(_) | crate::pushed::Work::FilterAt(..),
+            limit,
+            ..
+        } if !long(*limit) => ServiceClass::Foreground,
         RemoteReq::BackupFetch { .. } | RemoteReq::Pushed { .. } => ServiceClass::Background,
         _ => ServiceClass::Foreground,
     }

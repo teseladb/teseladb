@@ -80,6 +80,12 @@ impl SentFilter {
         Some(SentFilter { filter, ext: CollatedExtensions::new(None) })
     }
 
+    /// Whether a data block whose zone maps are `zones` may hold a document the filter accepts
+    /// (004 FR-039): the leader's scan passes over the others (025 FR-052).
+    pub fn block_may_match(&self, zones: &dyn teseladb_keys::zone::Zones) -> bool {
+        teseladb_exec::zone::block_may_match(self.filter.expr(), false, zones)
+    }
+
     /// The rows of `rows` the filter accepts; `None` when a document does not read or the filter
     /// fails on one, and the node that asked reads them itself, which gives the error in the
     /// order of the documents.

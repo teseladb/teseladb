@@ -1211,6 +1211,39 @@ impl DataCore {
                 self.scan_for(core, req, (want, prune), (now, wall_ms))
             }
             // The scan as any other on the leader; its rows go through the work (010 FR-034).
+            // A SQL fragment's filtered part at its statement's mark, which the range's view did not
+            // serve: read at that mark, past the blocks the filter's zone maps rule out (025 FR-052).
+            RemoteReq::Pushed {
+                start,
+                end,
+                limit,
+                work: work @ crate::pushed::Work::FilterAt(..),
+                ..
+            } => {
+                let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+                note_core_read(CoreRead::Filter, limit);
+                let crate::pushed::Work::FilterAt(at, _) = &work else { return };
+                let Some(filter) = work.block_filter(&start) else {
+                    // A filter that does not parse: the reader reads the part itself.
+                    let worked = crate::pushed::Worked::Declined;
+                    self.send_answer(core, client, Ok(RemoteReply::Pushed(worked)), now);
+                    return;
+                };
+                let spec = ReadSpec {
+                    g,
+                    key: start,
+                    scan: Some((end, limit)),
+                    backward: false,
+                    at: Some(*at),
+                    concern: ReadConcern::Majority,
+                    view: teseladb_range::push::TxnView::default(),
+                    uncertain_to: None,
+                };
+                let id = self.host.scan_pruned_at(core, (spec, filter), now, wall_ms);
+                self.clients.insert(id, Client::Worked(Box::new(client), work, limit));
+                self.answer(core, now);
+                return;
+            }
             RemoteReq::Pushed { start, end, limit, concern, work } => {
                 let limit = usize::try_from(limit).unwrap_or(usize::MAX);
                 let req = ScanReq { g, start, end, concern, limit, backward: false };
@@ -1222,7 +1255,7 @@ impl DataCore {
                             None => (None, None),
                         }
                     }
-                    crate::pushed::Work::Filter(_) => {
+                    crate::pushed::Work::Filter(_) | crate::pushed::Work::FilterAt(..) => {
                         note_core_read(CoreRead::Filter, limit);
                         (None, None)
                     }
