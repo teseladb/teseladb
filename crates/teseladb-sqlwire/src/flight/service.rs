@@ -26,8 +26,8 @@ use super::catalog::{self, check_patterns};
 pub use super::catalog::{MAX_PATTERN, PATTERN_ESCAPE, like};
 use super::messages::{
     Action, CANCEL_STATUS_CANCELLED, CancelFlightInfoRequest, Command, DESCRIPTOR_CMD, FlightData,
-    FlightDescriptor, FlightEndpoint, FlightInfo, Handshake, Ticket, cancel_result, put_result,
-    schema_result,
+    FlightDescriptor, FlightEndpoint, FlightInfo, Handshake, PollInfo, Ticket, cancel_result,
+    put_result, schema_result,
 };
 use crate::types::Value;
 
@@ -98,6 +98,9 @@ pub const ACTION_CREATE_PREPARED: &str = "CreatePreparedStatement";
 pub const ACTION_CLOSE_PREPARED: &str = "ClosePreparedStatement";
 /// See [`ACTION_CREATE_PREPARED`]: cancels the work of a flight, which on the node is the `DoGet` of its ticket.
 pub const ACTION_CANCEL: &str = "CancelFlightInfo";
+/// The deprecated alias of [`ACTION_CANCEL`], which clients before Flight SQL 13 send: same effect, its body and
+/// result each a command in its `Any` (`CANCEL_RESULT_CANCELLED`).
+pub const ACTION_CANCEL_QUERY: &str = "CancelQuery";
 
 /// What a call answers.
 pub enum Answer {
@@ -378,6 +381,15 @@ impl FlightService {
                     FlightDescriptor::decode(only_one(messages)?).map_err(decode_error)?;
                 Ok(Answer::Messages(vec![self.flight_info(descriptor, engine)?.encode()]))
             }
+            "PollFlightInfo" => {
+                // A statement plans at once and runs in its `DoGet`: the first poll gives the whole flight, complete
+                // (no descriptor to poll again), with its progress done.
+                let descriptor =
+                    FlightDescriptor::decode(only_one(messages)?).map_err(decode_error)?;
+                let info = self.flight_info(descriptor, engine)?;
+                let poll = PollInfo { info, flight_descriptor: None, progress: Some(1.0) };
+                Ok(Answer::Messages(vec![poll.encode()]))
+            }
             "GetSchema" => {
                 let descriptor =
                     FlightDescriptor::decode(only_one(messages)?).map_err(decode_error)?;
@@ -578,6 +590,19 @@ impl FlightService {
             let request = CancelFlightInfoRequest::decode(&action.body).map_err(decode_error)?;
             let tickets = request.info.endpoints.into_iter().map(|e| e.ticket.ticket).collect();
             let reply = vec![Action::result(&cancel_result(CANCEL_STATUS_CANCELLED))];
+            return Ok(Answer::Cancel { tickets, reply });
+        }
+        if action.kind == ACTION_CANCEL_QUERY {
+            // The deprecated alias: the `FlightInfo` as bytes inside a command in its `Any`, the result in one too.
+            let Command::CancelQueryRequest { info } =
+                Command::from_any(&action.body).map_err(decode_error)?
+            else {
+                return Err(invalid("CancelQuery takes an ActionCancelQueryRequest"));
+            };
+            let info = FlightInfo::decode(&info).map_err(decode_error)?;
+            let tickets = info.endpoints.into_iter().map(|e| e.ticket.ticket).collect();
+            let result = Command::CancelQueryResult { result: CANCEL_STATUS_CANCELLED };
+            let reply = vec![Action::result(&result.to_any())];
             return Ok(Answer::Cancel { tickets, reply });
         }
         if ![ACTION_CREATE_PREPARED, ACTION_CLOSE_PREPARED].contains(&action.kind.as_str()) {

@@ -359,6 +359,27 @@ fn a_query_gives_its_schema_then_its_rows_through_its_ticket() {
     assert_eq!(schema_of_message(&schema).expect("schema").fields, rows_schema().fields);
 }
 
+/// `PollFlightInfo` answers at the first poll with the whole flight, complete (no descriptor to poll again) and its
+/// progress done, whose ticket `DoGet` fetches as `GetFlightInfo`'s; an error is the same status.
+#[test]
+fn poll_flight_info_answers_the_complete_flight_at_once() {
+    use teseladb_sqlwire::flight::messages::PollInfo;
+    let (mut service, mut engine) = (FlightService::default(), Engine::default());
+    let query = Command::StatementQuery { query: "SELECT n, s FROM t".into() };
+    let descriptor = FlightDescriptor::of_command(&query).encode();
+    let answer = service.call("PollFlightInfo", &[descriptor], &mut engine).expect("polled");
+    let poll = PollInfo::decode(&messages(answer)[0]).expect("PollInfo");
+    assert_eq!(PollInfo::decode(&poll.encode()), Ok(poll.clone()));
+    assert_eq!(poll.flight_descriptor, None, "complete");
+    assert_eq!(poll.progress, Some(1.0));
+    let (schema, got) = fetch(&mut service, &mut engine, &poll.info);
+    assert_eq!(schema.fields, rows_schema().fields);
+    assert_eq!(got.len(), 2);
+    let bad = FlightDescriptor::of_command(&Command::StatementQuery { query: "nonsense".into() });
+    let refused = service.call("PollFlightInfo", &[bad.encode()], &mut engine).err();
+    assert_eq!(refused.map(|s| s.code), Some(Code::InvalidArgument));
+}
+
 #[test]
 fn a_query_with_an_error_gives_its_status() {
     let (mut service, mut engine) = (FlightService::default(), Engine::default());
@@ -537,7 +558,7 @@ fn writes_and_methods_not_served_are_refused() {
             "{write:?}"
         );
     }
-    for method in ["DoExchange", "ListFlights", "PollFlightInfo", "Nonsense"] {
+    for method in ["DoExchange", "ListFlights", "Nonsense"] {
         assert_eq!(
             service.call(method, &[], &mut engine).err().map(|s| s.code),
             Some(Code::Unimplemented),
@@ -568,6 +589,34 @@ fn the_handshake_answers_with_its_payload_and_the_actions_are_listed() {
 
 /// 025 FR-076 (the contract's `DoAction` takes `CancelFlightInfo`): the action's body is the request itself, not a
 /// command in an `Any`; the service gives the server the tickets of the flight to stop and the reply `CANCELLED`.
+/// The deprecated `CancelQuery` is an alias of `CancelFlightInfo`: its body is the `FlightInfo` as bytes in a command
+/// in its `Any`, and its result `CANCEL_RESULT_CANCELLED` in one too; the tickets to stop are the same.
+#[test]
+fn cancel_query_is_the_alias_of_cancel_flight_info() {
+    use teseladb_sqlwire::flight::service::ACTION_CANCEL_QUERY;
+    let (mut service, mut engine) = (FlightService::default(), Engine::default());
+    let info = info_of(
+        &mut service,
+        &mut engine,
+        &Command::StatementQuery { query: "SELECT n, s FROM t".into() },
+    )
+    .expect("planned");
+    let request = Command::CancelQueryRequest { info: info.encode() };
+    assert_eq!(Command::from_any(&request.to_any()), Ok(request.clone()));
+    let action = Action { kind: ACTION_CANCEL_QUERY.into(), body: request.to_any() };
+    let Answer::Cancel { tickets, reply } =
+        service.call("DoAction", &[action.encode()], &mut engine).expect("cancelled")
+    else {
+        panic!("not a cancellation");
+    };
+    assert_eq!(tickets, [info.endpoints[0].ticket.ticket.clone()]);
+    let body = Action::decode_result(&reply[0]).expect("Result");
+    assert_eq!(Command::from_any(&body), Ok(Command::CancelQueryResult { result: 1 }));
+    let wrong = Action { kind: ACTION_CANCEL_QUERY.into(), body: Command::GetCatalogs.to_any() };
+    let refused = service.call("DoAction", &[wrong.encode()], &mut engine).err();
+    assert_eq!(refused.map(|s| s.code), Some(Code::InvalidArgument));
+}
+
 #[test]
 fn cancel_flight_info_names_the_tickets_to_stop_and_answers_cancelled() {
     use teseladb_sqlwire::flight::messages::{
@@ -612,7 +661,7 @@ fn actions_the_node_does_not_take_answer_unimplemented_whatever_their_body() {
         Action { kind: "SetSessionOptions".into(), body: vec![0x0a, 0x00] },
         begin,
         Action { kind: "EndTransaction".into(), body: vec![0x0a, 0x01, 0x01] },
-        Action { kind: "CancelQuery".into(), body: vec![0xff] },
+        Action { kind: "CreatePreparedSubstraitPlan".into(), body: vec![0xff] },
     ] {
         let refused = service.call("DoAction", &[action.encode()], &mut engine).err();
         assert_eq!(refused.map(|s| s.code), Some(Code::Unimplemented), "{}", action.kind);

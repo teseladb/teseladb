@@ -65,6 +65,13 @@ impl Writer {
         self
     }
 
+    /// A `double` field written even when zero: an `optional` one that is set.
+    pub fn present_double(&mut self, field: u32, v: f64) -> &mut Self {
+        self.tag(field, FIXED64);
+        self.out.extend_from_slice(&v.to_bits().to_le_bytes());
+        self
+    }
+
     /// A boolean field.
     pub fn bool(&mut self, field: u32, v: bool) -> &mut Self {
         self.uint(field, u64::from(v))
