@@ -64,8 +64,7 @@ use super::server_params::SqlParams;
 use super::{Backend, Ctx, args, lock};
 use crate::error::{
     BAD_VALUE, BSON_OBJECT_TOO_LARGE, COMMAND_NOT_FOUND, COMMAND_NOT_SUPPORTED, Code, CommandError,
-    FAILED_TO_PARSE, NAMESPACE_NOT_FOUND,
-    OPERATION_NOT_SUPPORTED_IN_TRANSACTION as NOT_IN_TRANSACTION, TYPE_MISMATCH, UNAUTHORIZED,
+    FAILED_TO_PARSE, NAMESPACE_NOT_FOUND, TYPE_MISMATCH, UNAUTHORIZED,
 };
 
 /// The command.
@@ -588,11 +587,9 @@ fn prepare<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<SqlJob, CommandE
             "the text of the statement is over 16 MiB",
         ));
     }
+    // Inside a transaction: 263 (`contracts/sql-command.md`), as the transaction's backend refuses it.
     if matches!(ctx.cmd.get("autocommit"), Some(Value::Boolean(false))) {
-        return Err(CommandError::new(
-            NOT_IN_TRANSACTION,
-            "Cannot run 'sql' in a multi-document transaction.",
-        ));
+        return Err(super::txn::sql_in_transaction());
     }
     let concern = args::read_concern(ctx.cmd, SQL)?;
     let statement = parse_one(&text)?;

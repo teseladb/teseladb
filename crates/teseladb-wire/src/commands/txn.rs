@@ -340,8 +340,9 @@ pub fn refused(name: &str, cmd: &Document) -> Option<CommandError> {
 }
 
 /// The refusal of a statement of the native SQL inside a transaction (025
-/// `contracts/sql-command.md`), as [`refused`] answers the `sql` command sent as one.
-fn sql_in_transaction() -> CommandError {
+/// `contracts/sql-command.md`), as [`refused`] answers the `sql` command sent as one: the
+/// transaction's backend and the `sql` command's own check answer it.
+pub(crate) fn sql_in_transaction() -> CommandError {
     CommandError::new(
         OPERATION_NOT_SUPPORTED_IN_TRANSACTION,
         "Cannot run 'sql' in a multi-document transaction.",
