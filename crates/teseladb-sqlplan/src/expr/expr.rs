@@ -1606,9 +1606,9 @@ impl Expr {
     /// # Example
     /// ```
     /// # use teseladb_sqlplan::expr::col;
-    /// # use std::collections::HashMap;
+    /// # use std::collections::BTreeMap;
     /// # use teseladb_sqlplan::common::metadata::FieldMetadata;
-    /// let metadata = HashMap::from([("key".to_string(), "value".to_string())]);
+    /// let metadata = BTreeMap::from([("key".to_string(), "value".to_string())]);
     /// let metadata = FieldMetadata::from(metadata);
     /// let expr = col("foo").alias_with_metadata("bar", Some(metadata));
     /// ```
@@ -1637,9 +1637,9 @@ impl Expr {
     /// # Example
     /// ```
     /// # use teseladb_sqlplan::expr::col;
-    /// # use std::collections::HashMap;
+    /// # use std::collections::BTreeMap;
     /// # use teseladb_sqlplan::common::metadata::FieldMetadata;
-    /// let metadata = HashMap::from([("key".to_string(), "value".to_string())]);
+    /// let metadata = BTreeMap::from([("key".to_string(), "value".to_string())]);
     /// let metadata = FieldMetadata::from(metadata);
     /// let expr =
     ///     col("foo").alias_qualified_with_metadata(Some("tbl"), "bar", Some(metadata));
