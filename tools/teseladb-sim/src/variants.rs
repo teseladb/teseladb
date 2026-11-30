@@ -46,6 +46,10 @@ macro_rules! variants {
 variants!(
     ("ack_before_fsync", "durability", Default, 1000),
     ("apply_uncommitted", "raft_safety", Default, 1000),
+    // A read takes the archived files of windows released above its mark (025 T159): `sql-archive`
+    // reads between a file's writing and its `Release` and gets the window's documents twice
+    // (`sql_equivalence`).
+    ("archive_read_before_release", "sql_equivalence", Default, 1000),
     // Group 0's leader grants authorization leases, its own included, on its Raft role alone
     // (013 FR-012, D-073): cut off from the others it keeps authorizing while the rest elect a
     // leader and commit changes it never applies (`authz-fence`).
