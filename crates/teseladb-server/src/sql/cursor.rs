@@ -8,7 +8,8 @@
 //! place of the node's queue: it takes one again for each ask (FR-038).
 //!
 //! The statement ends, and lets go of its operators, its memory and its files, when its rows end, when a step fails,
-//! and when its cursor lets it go: `killCursors`, the cursor timeout of an idle cursor, a session that ends, an error
+//! when the GC threshold of a range it reads passed its mark (`SnapshotTooOld`, 239, at the next ask: an open cursor
+//! does not hold the history back, [`super::horizon`]), and when its cursor lets it go: `killCursors`, the cursor timeout of an idle cursor, a session that ends, an error
 //! of a `getMore` — the last handle of the statement ([`Live`]) drops and its thread sees that no ask can come.
 
 use std::collections::VecDeque;
@@ -27,6 +28,7 @@ use teseladb_wire::error::{CommandError, INTERNAL_ERROR};
 
 use super::admission::{self, Permit};
 use super::driver::{Control, Drive, StepOptions};
+use super::horizon::Horizon;
 use super::metrics;
 use super::ports::{self, Column};
 use crate::spill::TempStore;
@@ -81,6 +83,8 @@ pub struct Serving {
     pub options: StepOptions,
     /// The node's temporary store its operators spill to; in memory without one.
     pub temp: Option<Arc<TempStore>>,
+    /// The statement's mark and its ranges, which each ask checks the ranges still keep (FR-023).
+    pub horizon: Horizon,
 }
 
 /// The handle of a statement that a cursor holds: its asks go to the statement's thread, on its shard, from any
@@ -249,7 +253,7 @@ pub fn serve(
     head: &answer::Sender<Result<Head, CommandError>>,
     asks: &answer::Receiver<Ask>,
 ) {
-    let Serving { permit, limit, options, temp } = serving;
+    let Serving { permit, limit, options, temp, horizon } = serving;
     let planned = open_job(job, runner).and_then(|opened| rows_of_plan(opened, temp));
     let (shape, rows) = match planned {
         Err(e) => {
@@ -265,7 +269,7 @@ pub fn serve(
         Ok(Ok(planned)) => planned,
     };
     OPEN.fetch_add(1, Ordering::Relaxed);
-    let mut statement = Statement { rows, shape, options };
+    let mut statement = Statement { rows, shape, options, horizon };
     let columns = statement.shape.columns.clone();
     let ended = if head.send(Ok(Head::Stream { columns })).is_err() {
         // Nobody took the cursor.
@@ -288,6 +292,7 @@ struct Statement {
     rows: Rows,
     shape: SqlShape,
     options: StepOptions,
+    horizon: Horizon,
 }
 
 impl Statement {
@@ -300,6 +305,14 @@ impl Statement {
                 ask.deadline,
                 ask.limits.interrupt.clone().unwrap_or_default(),
             );
+            // A mark the GC threshold of a range passed ends the statement, whatever its next rows read (FR-023):
+            // an open cursor does not hold the history back.
+            if !ask.want.empty
+                && let Err(e) = self.horizon.check(ask.deadline)
+            {
+                let _ = ask.reply.send(Err(e.clone()));
+                return Ended::Failed(sql_error(e));
+            }
             let placed = match (permit.take(), ask.want.empty) {
                 (Some(p), _) => Ok(Some(p)),
                 // An ask that takes nothing needs no place.
