@@ -31,7 +31,7 @@
 use std::ops::ControlFlow;
 
 use teseladb_sqlparse::ast::{
-    BinaryOperator, CastKind, DataType as SqlType, Expr, FunctionArg, FunctionArgExpr,
+    ArrayElemTypeDef, BinaryOperator, CastKind, DataType as SqlType, Expr, FunctionArg, FunctionArgExpr,
     FunctionArguments, GroupByExpr, JoinOperator, ObjectName, ObjectNamePart, OrderByKind, Query,
     Select, SelectItem, SetExpr, Statement, TableFactor, TableWithJoins, Value as SqlValue,
     visit_expressions, visit_expressions_mut,
@@ -566,7 +566,7 @@ fn by_number(inner: &Expr) -> bool {
 /// one of a document is decided on the plan, where its type is known ([`super::values::documents_as_text`]).
 fn cast(inner: &Expr, data_type: &SqlType) -> Option<Expr> {
     let (name, qualified) = match data_type {
-        SqlType::Array(_) => return Some(inner.clone()),
+        SqlType::Array(element) => return array_cast(inner, element, data_type),
         SqlType::Regclass => ("regclass".to_owned(), false),
         SqlType::Char(_) => ("char".to_owned(), false),
         SqlType::Custom(name, _) => (last_part(name)?, name.0.len() > 1),
@@ -593,6 +593,48 @@ fn cast(inner: &Expr, data_type: &SqlType) -> Option<Expr> {
         }
         _ => None,
     }
+}
+
+/// A cast to a list type. A text that writes a list (`'{1,2}'::int[]`) is that list, its elements cast as the type
+/// says; any other value keeps a cast whose elements are numbers, dates or booleans (the cast converts them), and
+/// drops one to a list of texts or of the catalogue's types, as its value already is that list.
+fn array_cast(inner: &Expr, element: &ArrayElemTypeDef, data_type: &SqlType) -> Option<Expr> {
+    let (ArrayElemTypeDef::AngleBracket(element)
+    | ArrayElemTypeDef::SquareBracket(element, _)
+    | ArrayElemTypeDef::Qualified(element, _)) = element;
+    let texts = matches!(
+            element.as_ref(),
+            SqlType::Text
+                | SqlType::TinyText
+                | SqlType::MediumText
+                | SqlType::LongText
+                | SqlType::String(_)
+                | SqlType::Char(_)
+                | SqlType::Character(_)
+                | SqlType::CharVarying(_)
+                | SqlType::CharacterVarying(_)
+                | SqlType::Varchar(_)
+                | SqlType::Nvarchar(_)
+                | SqlType::Custom(..)
+                | SqlType::Regclass
+    );
+    if let Some(list) = list_literal_of_texts(inner) {
+        return if texts { parsed(&list) } else { parsed(&format!("CAST({list} AS {data_type})")) };
+    }
+    texts.then(|| inner.clone())
+}
+
+/// A text that writes a list in the protocol's form (`'{1,2}'`) as the list of its elements as texts.
+fn list_literal_of_texts(expr: &Expr) -> Option<String> {
+    let Expr::Value(value) = expr else { return None };
+    let SqlValue::SingleQuotedString(text) = &value.value else { return None };
+    let inner = text.strip_prefix('{')?.strip_suffix('}')?;
+    let elements: Vec<String> = if inner.trim().is_empty() {
+        Vec::new()
+    } else {
+        inner.split(',').map(|element| quoted(element.trim())).collect()
+    };
+    Some(format!("make_array({})", elements.join(", ")))
 }
 
 /// A call of `name` (written `written`) with `args`, when it is one the introspection writes differently.
@@ -775,6 +817,17 @@ mod tests {
     fn an_array_cast_is_dropped_and_user_is_the_sessions_user() {
         assert_eq!(normalized("SELECT array[$1]::text[]"), written("SELECT ARRAY[$1]"));
         assert_eq!(normalized("SELECT user"), written("SELECT current_user"));
+    }
+
+    #[test]
+    fn a_cast_to_a_list_of_numbers_converts_and_a_written_list_is_a_list() {
+        // The cast converts the elements: dropping it would leave texts, or the text itself.
+        let numbers = "SELECT CAST(a AS INT[]) FROM t";
+        assert_eq!(normalized(numbers), written(numbers));
+        assert_eq!(
+            normalized("SELECT '{1,2}'::int[], '{a,b}'::text[]"),
+            written("SELECT CAST(make_array('1', '2') AS INT[]), make_array('a', 'b')")
+        );
     }
 
     #[test]
