@@ -681,9 +681,9 @@ pub struct RangeHost {
     /// The latest `valid_until` each range's view was published with: a read outside the core
     /// may take its mark until then.
     views_until: BTreeMap<GroupId, Nanos>,
-    /// Until when the views close idle ranges at the clock: a reader asked for closed marks
-    /// ([`CLOSED_DEMAND_SPAN`]). `None` while none asked.
-    closed_until: Option<Nanos>,
+    /// Whether the views close idle ranges at the clock: a reader asked for closed marks within
+    /// [`CLOSED_DEMAND_SPAN`].
+    closed_demand: crate::closed_ts::ClosedDemand,
     /// Marks of the clock taken to close views (025 FR-023): stays at zero while no reader asks.
     view_clock_marks: u64,
     pub(crate) ranges: BTreeMap<GroupId, Range>,
@@ -805,7 +805,7 @@ impl RangeHost {
             throttle: crate::throttle::WriteThrottle::default(),
             views: crate::view::RangeViews::default(),
             views_until: BTreeMap::new(),
-            closed_until: None,
+            closed_demand: crate::closed_ts::ClosedDemand::default(),
             view_clock_marks: 0,
             ranges: BTreeMap::new(),
             reqs: BTreeMap::new(),
@@ -1710,17 +1710,7 @@ impl RangeHost {
         // closes at what its range applied (and at the leader's last closed mark it applied), so
         // the core reads neither the last index of each range nor the clock (FR-084). A mark
         // closed lower only sends more reads at a fixed mark to the core.
-        if self.views.take_closed_ask() {
-            self.closed_until = Some(now + CLOSED_DEMAND_SPAN);
-        }
-        let closing = match self.closed_until {
-            Some(until) if now < until => true,
-            Some(_) => {
-                self.closed_until = None;
-                false
-            }
-            None => false,
-        };
+        let closing = self.closed_demand.closing(self.views.take_closed_ask(), now);
         for (g, r) in &self.ranges {
             let Some(l) = r.leader.as_ref() else { continue };
             // A range that splits keeps its view (FR-028, `spec/tla/SplitView.tla`): until its
@@ -1734,6 +1724,14 @@ impl RangeHost {
                 || !core.lease_readable(*g, now)
                 || !core.lease_readable(*g, until)
             {
+                continue;
+            }
+            // Every view is built at the poll that publishes it (only the faulty variant
+            // `sql_closed_mark_stale_after_idle` keeps the last one while no statement asks).
+            if crate::closed_ts::view_kept(closing)
+                && let Some(kept) = self.views.get(*g)
+            {
+                views.insert(*g, kept);
                 continue;
             }
             let handed = self.gc_handed.iter().flatten().find(|(r, _)| r == g).map(|(_, t)| *t);

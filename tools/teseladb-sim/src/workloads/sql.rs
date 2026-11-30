@@ -13,9 +13,11 @@
 //!
 //! Half the turns draw writes in flight instead (`sql_marks`): the statement takes its mark as the node does, from
 //! the closed marks of the leaders' views, at a mark the followers serve, or as a `linearizable` statement over leaders
-//! whose clocks run ahead, and its fragments read the views, the followers or the leaders as the node's functions
-//! say. The aggregation runs over what the statement must see. It catches `sql_view_serves_above_closed`,
-//! `sql_mark_below_answered_write`, `sql_replica_mark_below_after` and `sql_linearizable_at_coordinator_clock`.
+//! whose clocks run ahead, or after a quiet spell longer than the span the views close idle ranges at the clock for
+//! after a statement asked (with writes answered and in flight and leaders changed during the spell), and its
+//! fragments read the views, the followers or the leaders as the node's functions say. The aggregation runs over
+//! what the statement must see. It catches `sql_view_serves_above_closed`, `sql_mark_below_answered_write`,
+//! `sql_replica_mark_below_after`, `sql_linearizable_at_coordinator_clock` and `sql_closed_mark_stale_after_idle`.
 //! One family of statements orders groups by their `max` under a limit, the shape of a top-k aggregation.
 
 use std::rc::Rc;
