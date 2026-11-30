@@ -65,6 +65,7 @@ pub(crate) fn has_no_column(name: &str) -> bool {
             | "javascript"
             | "minKey"
             | "maxKey"
+            | "javascriptWithScope"
             | "symbol"
             | "dbPointer"
             | "null"

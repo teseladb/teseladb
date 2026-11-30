@@ -88,20 +88,34 @@ impl SqlSchema {
         Ok(Self::new(fields.iter().map(|field| field.as_ref().clone()).collect(), source))
     }
 
-    /// The schema of the table: `_id` first, the columns of the fields, then `_doc`. `_id` is never NULL, whatever
-    /// the declared schema says, as every document has one (the introspection reports it as `NOT NULL`).
+    /// The schema of the table: `_id` first, the columns of the fields, then `_doc`. Every document has an `_id`, and
+    /// the introspection reports it as `NOT NULL` ([`reported_nullable`]), but the column may hold NULL: an `_id`
+    /// that does not fit its type (a text in a collection sampled as ObjectIds) is NULL like any other value
+    /// (FR-021), and a batch refuses a NULL in a column that may not hold one.
     pub fn table_schema(&self) -> Schema {
         let id = self
             .columns
             .iter()
             .find(|column| column.name() == ID_COLUMN)
-            .map(|column| column.clone().with_nullable(false))
-            .unwrap_or_else(|| Field::new(ID_COLUMN, DEFAULT_ID_TYPE, false));
+            .map(|column| column.clone().with_nullable(true))
+            .unwrap_or_else(|| Field::new(ID_COLUMN, DEFAULT_ID_TYPE, true));
         let mut fields = vec![id];
-        fields.extend(self.columns.iter().filter(|column| column.name() != ID_COLUMN).cloned());
+        // A field of the documents named `_doc` is read only through the whole document, which takes its name.
+        fields.extend(
+            self.columns
+                .iter()
+                .filter(|column| column.name() != ID_COLUMN && column.name() != DOC_COLUMN)
+                .cloned(),
+        );
         fields.push(Field::new(DOC_COLUMN, DataType::Binary, false));
         Schema::new(fields)
     }
+}
+
+/// Whether the introspection reports a column of a table as one that may be NULL: `_id` never, as every document
+/// has one, though a value that does not fit its type reads as NULL.
+pub fn reported_nullable(field: &Field) -> bool {
+    field.name() != ID_COLUMN && field.is_nullable()
 }
 
 /// The schema a statement uses: the declared one, else the validator's, else the sampled one.
@@ -167,8 +181,16 @@ fn property_type(property: &Document) -> Result<Option<DataType>, SchemaError> {
     let names = bson_types(property)?;
     let scale = scale(property)?;
     let mut types = Vec::with_capacity(names.len());
+    let mut decimal = false;
     for name in &names {
         let data_type = match name.as_str() {
+            // A null is no type: the property takes those of its other values, as a sample does.
+            "null" | "undefined" => continue,
+            // A decimal without scale follows the rule of the sample: a text alone, a double among numbers.
+            "decimal" if scale.is_none() => {
+                decimal = true;
+                continue;
+            }
             "object" => object_type(property)?,
             "array" => match property.get("items") {
                 Some(Value::Document(items)) => match property_type(items)? {
@@ -184,9 +206,9 @@ fn property_type(property: &Document) -> Result<Option<DataType>, SchemaError> {
         };
         types.push(data_type);
     }
-    Ok(match types.len() {
-        0 => None,
-        1 => types.pop(),
-        _ => merged_type(types),
+    Ok(match (types.len(), decimal) {
+        (0, false) => None,
+        (1, false) => types.pop(),
+        _ => merged_type(types, decimal),
     })
 }

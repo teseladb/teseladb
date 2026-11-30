@@ -385,3 +385,77 @@ fn a_time_series_is_read_by_its_measurements() {
     assert_eq!(request.unpack, Some(("at".to_owned(), Some("country".to_owned()))));
     assert!(!request.columns_serve);
 }
+
+#[test]
+fn a_filter_on_a_field_whose_name_is_a_path_or_an_operator_stays_out_of_the_bytes() {
+    let schema = SqlSchema::new(
+        vec![
+            Field::new("a.b", DataType::Int64, true),
+            Field::new("$x", DataType::Int64, true),
+            Field::new("n", DataType::Int64, true),
+        ],
+        Source::Declared,
+    );
+    let source = CollectionSource::new(
+        TableName::new("shop", "odd"),
+        Rc::new(schema.table_schema()),
+        TableKind::Collection,
+    );
+    let dotted = teseladb_sqlplan::expr::ident("a.b").eq(lit(1_i64));
+    let dollar = teseladb_sqlplan::expr::ident("$x").eq(lit(1_i64));
+    let plain = col("n").eq(lit(1_i64));
+    let answers = source.supports_filters_pushdown(&[&dotted, &dollar, &plain]).unwrap();
+    assert_eq!(
+        answers,
+        vec![
+            TableProviderFilterPushDown::Unsupported,
+            TableProviderFilterPushDown::Unsupported,
+            TableProviderFilterPushDown::Inexact,
+        ]
+    );
+    let request = scan_request(&source, None, &[dotted, dollar], None);
+    assert_eq!(request.prefilter, None);
+}
+
+#[test]
+fn a_filter_on_a_double_column_goes_to_the_bytes_widened_to_what_sql_keeps() {
+    // `price > 5` keeps a NaN in SQL, `price < 0` keeps -0 and `price = 2^53` keeps the integer 2^53 + 1: the
+    // filter on the bytes lets each through (the differential test is in the wire crate, against the stored filter).
+    let source = source(TableKind::Collection);
+    let two_53 = 9_007_199_254_740_992.0_f64;
+    let price = |ops: Document| Value::Document(Document::new().with("price", ops));
+    let nan = price(Document::new().with("$eq", f64::NAN));
+    for (filter, expected) in [
+        (
+            col("price").gt(lit(5.0_f64)),
+            Document::new()
+                .with("$or", vec![price(Document::new().with("$gt", 5.0_f64)), nan.clone()]),
+        ),
+        (
+            col("price").lt(lit(0.0_f64)),
+            Document::new()
+                .with("$or", vec![price(Document::new().with("$lte", 0.0_f64)), nan.clone()]),
+        ),
+        (
+            col("price").eq(lit(two_53)),
+            Document::new().with(
+                "price",
+                Document::new().with("$gt", two_53.next_down()).with("$lt", two_53.next_up()),
+            ),
+        ),
+    ] {
+        let answers = source.supports_filters_pushdown(&[&filter]).unwrap();
+        assert_eq!(answers, vec![TableProviderFilterPushDown::Inexact]);
+        let prefilter = scan_request(&source, None, std::slice::from_ref(&filter), None).prefilter;
+        // NaN is not equal to itself as a value of Rust: compare the bytes.
+        assert_eq!(
+            prefilter.map(|p| p.to_bytes().unwrap()),
+            Some(expected.to_bytes().unwrap()),
+            "{filter}"
+        );
+    }
+    // Not finite, or `<>`: not sent.
+    for filter in [col("price").gt(lit(f64::INFINITY)), col("price").not_eq(lit(1.0_f64))] {
+        assert_eq!(scan_request(&source, None, &[filter], None).prefilter, None);
+    }
+}

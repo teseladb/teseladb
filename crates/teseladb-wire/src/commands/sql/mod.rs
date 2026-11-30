@@ -10,6 +10,10 @@
 
 pub mod scan;
 
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod double_filter_tests;
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
