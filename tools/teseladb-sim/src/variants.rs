@@ -244,6 +244,9 @@ variants!(
     // A broadcast build side reaches only the first partition (lane R7): the joins of `sql-exchange`'s other
     // partitions miss its rows, other rows than one core's.
     ("sql_broadcast_to_one_partition", "sql_equivalence", Default, 1000),
+    // Partition 0 of a keyed stage fed by another stage drops what that stage sent it (lane STG): the
+    // chained statements of `sql-exchange` lose those rows, other rows than one core's.
+    ("sql_chained_stage_loses_partition", "sql_equivalence", Default, 1000),
     // A receiver builds again a chunk it took from an earlier attempt (025 T115): `sql-exchange`
     // kills attempts in the middle and the retried chunks come twice, other rows than one core's.
     ("sql_chunk_applied_twice", "sql_equivalence", Default, 1000),

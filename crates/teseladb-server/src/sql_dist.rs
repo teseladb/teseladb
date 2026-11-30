@@ -1039,8 +1039,8 @@ impl Hub {
         let first_partition = self.reserve(partitions);
         // A hash join that drops unmatched probe rows over a probe side a leaf reads: its partitions send the bounds
         // of their build sides here, which go to that leaf's fragments once every partition sent them (025 FR-052).
-        if let StageOp::HashJoin { kind, build, null_equal, .. } = &stage.op
-            && drops_unmatched_probe_rows(*kind, *build, *null_equal, false)
+        if let StageOp::HashJoin { kind, build, null_equal, null_aware, .. } = &stage.op
+            && drops_unmatched_probe_rows(*kind, *build, *null_equal, *null_aware)
         {
             let probe = usize::from(*build == BuildSide::Left);
             if let (Some(KeyedInput::Leaf(_)), Some(input)) =

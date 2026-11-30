@@ -175,7 +175,8 @@ pub fn hash_exchange(leaf: &LeafCut) -> ExchangeKind {
 /// are named `names`, send to the next stage.
 fn exchange_of(out: &OutSpec, names: &[String]) -> ExchangeKind {
     match out.kind {
-        OutKind::Hash => {
+        // `EXPLAIN` shows the build side of a `NOT IN` spread by key as a hash exchange too.
+        OutKind::Hash | OutKind::HashNullAware => {
             let (keys, columns) = out
                 .keys
                 .iter()

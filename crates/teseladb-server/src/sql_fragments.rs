@@ -452,7 +452,7 @@ pub(crate) fn partitioning_of(out: &OutSpec, schema: &SchemaRef) -> Result<Parti
         OutKind::Local(partition) => {
             Partitioning::To { partition: usize::try_from(partition).unwrap_or(0) }
         }
-        OutKind::Hash => {
+        OutKind::Hash | OutKind::HashNullAware => {
             let keys = out
                 .keys
                 .iter()
@@ -461,7 +461,11 @@ pub(crate) fn partitioning_of(out: &OutSpec, schema: &SchemaRef) -> Result<Parti
                     _ => Err(coded::not_supported("a hash key of a fragment that is not a column")),
                 })
                 .collect::<Result<Vec<_>>>()?;
-            Partitioning::Hash { keys }
+            // The build side of a `NOT IN` spread by key also sends its null keys and a row of each batch everywhere.
+            match out.kind {
+                OutKind::HashNullAware => Partitioning::HashNullAware { keys },
+                _ => Partitioning::Hash { keys },
+            }
         }
     })
 }

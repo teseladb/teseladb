@@ -93,17 +93,18 @@ struct Spread<'a> {
 
 /// How a sender sending with `out` sends batches of `schema`.
 fn partitioning_of(out: &OutSpec, schema: &SchemaRef) -> Partitioning {
+    let keys = || -> Vec<usize> {
+        out.keys
+            .iter()
+            .map(|key| match key {
+                ExprSpec::Column(name) => schema.index_of(name).expect("a key column"),
+                other => panic!("a key that is not a column: {other:?}"),
+            })
+            .collect()
+    };
     match out.kind {
-        OutKind::Hash => Partitioning::Hash {
-            keys: out
-                .keys
-                .iter()
-                .map(|key| match key {
-                    ExprSpec::Column(name) => schema.index_of(name).expect("a key column"),
-                    other => panic!("a key that is not a column: {other:?}"),
-                })
-                .collect(),
-        },
+        OutKind::Hash => Partitioning::Hash { keys: keys() },
+        OutKind::HashNullAware => Partitioning::HashNullAware { keys: keys() },
         // A small build side goes whole to every partition.
         OutKind::Broadcast => Partitioning::Broadcast,
         OutKind::Local(partition) => {
@@ -924,4 +925,69 @@ fn a_cut_opened_again_on_the_partitions_left_after_a_node_falls_gives_the_rows_o
             assert_eq!(runs % after.len(), 0, "{name}: {runs} partitions run");
         }
     }
+}
+
+#[test]
+fn not_in_runs_on_the_partitions_and_gives_the_rows_of_one_core_with_nulls_on_either_side() {
+    // `NOT IN` is the null-aware anti join: no row when the subquery gives a null, no probe row with a null key
+    // unless the subquery gives nothing. Before, it ran on the coordinator over every row of both sides. Now it is a
+    // keyed stage whose partitions agree on both facts of the whole subquery: its null keys and a row of each batch
+    // reach every partition.
+    let catalogue = Catalogue::operators();
+    // Users with a null key one in seven times.
+    let left =
+        "SELECT k FROM (SELECT CASE WHEN _id % 7 = 0 THEN NULL ELSE _id END AS k FROM users) AS u";
+    let statements = [
+        // Nulls on the probe side only: they never come.
+        format!("{left} WHERE k NOT IN (SELECT user_id FROM events WHERE qty > 5)"),
+        // A null on the build side: no row at all.
+        format!(
+            "{left} WHERE k NOT IN (SELECT CASE WHEN qty = 9 THEN NULL ELSE user_id END FROM events)"
+        ),
+        // Nulls on both sides, the build side's only in some ranges.
+        format!(
+            "{left} WHERE k NOT IN (SELECT CASE WHEN _id % 400 = 7 THEN NULL ELSE user_id END FROM events \
+             WHERE qty > 7)"
+        ),
+        // An empty build side: every probe row, those with a null key included.
+        format!("{left} WHERE k NOT IN (SELECT user_id FROM events WHERE qty > 100)"),
+        // A build side of nulls only.
+        format!(
+            "{left} WHERE k NOT IN (SELECT CASE WHEN qty > 0 THEN NULL ELSE 1 END FROM events)"
+        ),
+    ];
+    for partitions in layouts() {
+        for sql in &statements {
+            let one_core = sorted(catalogue.rows(sql));
+            let (rows, spread) = spread_rows(&catalogue, sql, partitions.clone());
+            assert_eq!(sorted(rows), one_core, "{sql}");
+            let not_in = spread
+                .stages
+                .iter()
+                .find(|stage| matches!(stage.op, StageOp::HashJoin { null_aware: true, .. }))
+                .unwrap_or_else(|| panic!("{sql}: NOT IN was not spread: {:?}", spread.stages));
+            assert!(not_in.chained(), "a null-aware stage is of the chained version");
+            assert_eq!(
+                not_in.inputs[1].source.spec().out.kind,
+                OutKind::HashNullAware,
+                "{sql}: the build side"
+            );
+        }
+        // The cases do differ: nulls on the build side give nothing, an empty one gives every user.
+        assert!(sorted(catalogue.rows(&statements[1])).is_empty());
+        assert_eq!(catalogue.rows(&statements[3]).len(), tables::USERS as usize);
+        assert!(!catalogue.rows(&statements[0]).is_empty());
+    }
+    // Without chained stages `NOT IN` stays at the coordinator, with the same rows.
+    let (rows, plain) =
+        spread_rows_with(&catalogue, &statements[2], layouts()[1].clone(), (false, None));
+    assert_eq!(sorted(rows), sorted(catalogue.rows(&statements[2])));
+    assert!(
+        plain
+            .stages
+            .iter()
+            .all(|stage| !matches!(stage.op, StageOp::HashJoin { null_aware: true, .. })),
+        "{:?}",
+        plain.stages
+    );
 }

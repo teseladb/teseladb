@@ -31,9 +31,17 @@
 //! each name met again takes `#` and its place ([`unique_names`]), on the node that cuts and on the node that runs
 //! alike.
 //!
+//! The anti join of `NOT IN` (null aware) is spread too in a chained cut: its build side goes by the hash of its keys,
+//! and its rows with a null key and the first row of every batch also to every partition
+//! ([`OutKind::HashNullAware`]). Every partition then agrees with the others on whether the whole build side holds a
+//! null key (then no row) and whether it holds a row at all (else every probe row, a null key included), without a
+//! round trip through the coordinator; a build row copied to a partition other than its key's meets no probe row of
+//! that key there, so the copies change no row.
+//!
 //! What stays at the coordinator (the cut does not match): an aggregation without groups over a leaf (one group:
-//! nothing to spread), a null-aware anti join (`NOT IN` needs every right row), a cross join, a join whose keys differ
-//! in type on its two sides (their hashes would differ), and any input a fragment or a partition cannot carry whole.
+//! nothing to spread), a null-aware anti join with a condition beside its keys or without chained stages, a cross
+//! join, a join whose keys differ in type on its two sides (their hashes would differ), and any input a fragment or a
+//! partition cannot carry whole.
 
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -92,6 +100,10 @@ pub enum StageOp {
         null_equal: bool,
         /// The side that builds, as the coordinator chose it by the rows of the ranges.
         build: BuildSide,
+        /// Whether it is the anti join of `NOT IN`: no row when the build side has a null key, no probe row with a
+        /// null key unless the build side is empty. Its build side (the right) comes by
+        /// [`OutKind::HashNullAware`], so every partition knows both facts of the whole build side.
+        null_aware: bool,
     },
 }
 
@@ -326,6 +338,7 @@ impl StageSpec {
         !self.post.is_empty()
             || self.out.kind != OutKind::Gather
             || self.inputs.iter().any(|input| matches!(input.source, StageSource::Stage(_)))
+            || matches!(self.op, StageOp::HashJoin { null_aware: true, .. })
     }
 
     /// The specification as a document.
@@ -356,7 +369,15 @@ impl StageSpec {
         let mut op = Document::new();
         match &self.op {
             StageOp::FinalAggregate => op.push("kind", "finalAggregate"),
-            StageOp::HashJoin { kind, left_keys, right_keys, filter, null_equal, build } => {
+            StageOp::HashJoin {
+                kind,
+                left_keys,
+                right_keys,
+                filter,
+                null_equal,
+                build,
+                null_aware,
+            } => {
                 op.push("kind", "hashJoin");
                 op.push("join", join_name(*kind).unwrap_or("inner"));
                 op.push("leftKeys", columns_value(left_keys));
@@ -372,6 +393,10 @@ impl StageSpec {
                         BuildSide::Right => "right",
                     },
                 );
+                // Only for `NOT IN`: every other join's specification is unchanged.
+                if *null_aware {
+                    op.push("nullAware", true);
+                }
             }
         }
         stage.push("op", Value::Document(op));
@@ -460,8 +485,24 @@ impl StageSpec {
                 if left_keys.is_empty() || left_keys.len() != right_keys.len() {
                     return Err(bad("keys of a join"));
                 }
+                let kind = join_of(&string(op_doc, "join")?)?;
+                let build = match string(op_doc, "build")?.as_str() {
+                    "left" => BuildSide::Left,
+                    "right" => BuildSide::Right,
+                    _ => return Err(bad("build side")),
+                };
+                let null_aware = match op_doc.get("nullAware") {
+                    None => false,
+                    Some(_) => boolean(op_doc, "nullAware")?,
+                };
+                // `NOT IN` is an anti join that builds its right side, as the coordinator plans it.
+                if null_aware
+                    && !(matches!(kind, JoinType::Anti) && matches!(build, BuildSide::Right))
+                {
+                    return Err(bad("a null-aware join that is not an anti join building right"));
+                }
                 StageOp::HashJoin {
-                    kind: join_of(&string(op_doc, "join")?)?,
+                    kind,
                     left_keys,
                     right_keys,
                     filter: op_doc
@@ -469,11 +510,8 @@ impl StageSpec {
                         .map(|value| ExprSpec::from_value(value, "filter"))
                         .transpose()?,
                     null_equal: boolean(op_doc, "nullEqual")?,
-                    build: match string(op_doc, "build")?.as_str() {
-                        "left" => BuildSide::Left,
-                        "right" => BuildSide::Right,
-                        _ => return Err(bad("build side")),
-                    },
+                    build,
+                    null_aware,
                 }
             }
             _ => return Err(bad("kind of keyed stage")),
@@ -735,6 +773,8 @@ fn plain_keyed_cut(
                 filter,
                 null_equal: join.null_equal,
                 build: join.build,
+                // The cut of the build before never spreads `NOT IN`.
+                null_aware: false,
             };
             (vec![left, right], op, plan.op.clone())
         }
@@ -986,7 +1026,7 @@ impl Building {
     /// Its partitions send with `kind`, by the hash of `columns` when it is a hash.
     fn send(&mut self, kind: OutKind, columns: &[usize]) -> Option<()> {
         let keys = match kind {
-            OutKind::Hash => columns
+            OutKind::Hash | OutKind::HashNullAware => columns
                 .iter()
                 .map(|&column| Some(ExprSpec::Column(self.names.get(column)?.clone())))
                 .collect::<Option<Vec<_>>>()?,
@@ -1030,6 +1070,20 @@ impl Part {
                 Some(())
             }
             Self::Stage(stage) => stage.send(OutKind::Hash, columns),
+        }
+    }
+
+    /// It sends by the hash of `columns`, its rows with a null key and the first row of each batch to every
+    /// partition: the build side of `NOT IN` spread by key.
+    fn hash_null_aware(&mut self, columns: &[usize]) -> Option<()> {
+        match self {
+            Self::Leaf(leaf) => {
+                let names = key_names(&leaf.schema, columns)?;
+                keyed_out(leaf, &names);
+                leaf.spec.out.kind = OutKind::HashNullAware;
+                Some(())
+            }
+            Self::Stage(stage) => stage.send(OutKind::HashNullAware, columns),
         }
     }
 
@@ -1111,11 +1165,22 @@ fn stage_of(plan: &PhysicalPlan, leaves: &dyn LeafFactory, batch_rows: u32) -> O
         {
             aggregate_stage(plan, aggregate, leaves, batch_rows)
         }
-        OperatorSpec::HashJoin(join) if !join.null_aware && !join.left_keys.is_empty() => {
+        OperatorSpec::HashJoin(join) if spreads_join(join) => {
             join_stage(plan, join, leaves, batch_rows)
         }
         _ => None,
     }
+}
+
+/// Whether a chained cut spreads the hash join `join` by key: one with keys, and, for `NOT IN` (a null-aware anti
+/// join), one that builds its right side without a condition beside the keys and without a broadcast build side.
+fn spreads_join(join: &HashJoinSpec) -> bool {
+    !join.left_keys.is_empty()
+        && (!join.null_aware
+            || (matches!(join.kind, JoinType::Anti)
+                && matches!(join.build, BuildSide::Right)
+                && join.filter.is_none()
+                && !join.broadcast))
 }
 
 /// The final half of the aggregation with groups `plan`: over a leaf whose fragments run the partial half, or over a
@@ -1215,6 +1280,19 @@ fn join_stage(
             places.iter().map(|&place| keys[place]).collect()
         };
         let spread = match (left_reuse, right_reuse) {
+            // `NOT IN`: the build side goes by the keys, its null keys and a row of each batch to every partition,
+            // so each partition knows whether the whole build side has a null key and whether it has a row; the
+            // probe side keeps a spreading by its keys, or goes by them.
+            (Some(l), _) if join.null_aware => {
+                left.local(&[])?;
+                right.hash_null_aware(&pick(&l, &join.right_keys))?;
+                l
+            }
+            _ if join.null_aware => {
+                left.hash(&join.left_keys)?;
+                right.hash_null_aware(&join.right_keys)?;
+                (0..join.left_keys.len()).collect()
+            }
             (Some(l), Some(r)) if l == r => {
                 left.local(&[])?;
                 right.local(&[])?;
@@ -1276,6 +1354,7 @@ fn join_stage(
         filter,
         null_equal: join.null_equal,
         build: join.build,
+        null_aware: join.null_aware,
     };
     let mut stage = Building::new(
         (vec![left_input, right_input], vec![left_source, right_source]),
@@ -1454,12 +1533,37 @@ pub fn stage_operators_with(
             inputs.len()
         )));
     }
+    let inputs = if cfg!(teseladb_bug = "sql_chained_stage_loses_partition") && spec.partition == 0
+    {
+        // Faulty variant (lane STG): partition 0 of a stage fed by another stage drops what that stage sent it; the
+        // simulator's `sql-exchange` workload catches the rows its chained statements miss.
+        inputs
+            .into_iter()
+            .zip(&spec.inputs)
+            .map(|(node, input)| match input.source {
+                StageSource::Stage(_) => {
+                    Node::leaf(Box::new(BatchSource::new(node.op().schema(), Vec::new())))
+                }
+                StageSource::Leaf(_) => node,
+            })
+            .collect()
+    } else {
+        inputs
+    };
     let op: Box<dyn Operator> = match &spec.op {
         StageOp::FinalAggregate => {
             let source = spec.inputs.first().ok_or_else(|| bad("input"))?.source.spec();
             Box::new(final_aggregate(source, functions, config)?)
         }
-        StageOp::HashJoin { kind, left_keys, right_keys, filter, null_equal, build } => {
+        StageOp::HashJoin {
+            kind,
+            left_keys,
+            right_keys,
+            filter,
+            null_equal,
+            build,
+            null_aware,
+        } => {
             let (Some(left), Some(right)) = (spec.inputs.first(), spec.inputs.get(1)) else {
                 return Err(bad("inputs of a join"));
             };
@@ -1493,6 +1597,7 @@ pub fn stage_operators_with(
                 )?
                 .with_filter(filter)
                 .with_null_equal(*null_equal)
+                .with_null_aware(*null_aware)
                 .with_build_bounds(sink)?,
             )
         }
