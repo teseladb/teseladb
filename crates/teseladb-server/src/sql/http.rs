@@ -187,13 +187,21 @@ impl NodeExecutor {
                 e.to_string(),
             )
         };
-        let mut batches = rows.read(&cursor.take_buffered()).map_err(unreadable)?;
-        let schema = rows.schema().cloned().ok_or_else(|| {
-            teseladb_wire::error::CommandError::new(
+        // A first batch that does not read ends here: its cursor, and the statement it holds, go with it.
+        let mut batches = match rows.read(&cursor.take_buffered()) {
+            Ok(batches) => batches,
+            Err(e) => {
+                cursor.close(&mut *self);
+                return Err(unreadable(e));
+            }
+        };
+        let Some(schema) = rows.schema().cloned() else {
+            cursor.close(&mut *self);
+            return Err(teseladb_wire::error::CommandError::new(
                 teseladb_wire::error::INTERNAL_ERROR,
                 "the statement gave no schema",
-            )
-        })?;
+            ));
+        };
         let mut failure = None;
         while cursor.is_open() {
             match cursor.next_batch(&mut *self) {
