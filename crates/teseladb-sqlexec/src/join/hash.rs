@@ -101,6 +101,8 @@ pub struct HashJoin {
     /// The rows of the build side, and whether one of them has a null key.
     build_rows: u64,
     build_has_null: bool,
+    /// The build rows so far whose key matches nothing, dealt in turn among the partitions.
+    unmatchable: usize,
     /// A probe batch whose walk stopped inside the chain of a row, the partition it probes (all, when `None`) and
     /// where it resumes.
     resume: Option<(RecordBatch, Option<usize>, Resume)>,
@@ -172,6 +174,7 @@ impl HashJoin {
             null_aware: false,
             build_rows: 0,
             build_has_null: false,
+            unmatchable: 0,
             resume: None,
             bounds: None,
             kind,
@@ -358,7 +361,18 @@ impl HashJoin {
         self.build_has_null |= valid.iter().any(|valid| !valid);
         let mut by_part: Vec<Vec<u32>> = vec![Vec::new(); FANOUT];
         for (row, hash) in hashes.iter().enumerate() {
-            by_part[Self::partition(*hash)].push(row as u32);
+            // A row whose key matches nothing is never looked up, so any partition holds it: the rows are dealt in
+            // turn instead of by their hash, which is the same for every null key and would put them all in one
+            // partition, too large to join when it comes back from the spill (FR-034). The turn follows the rows'
+            // order, so the spill points do not depend on the budget.
+            let index = if valid[row] {
+                Self::partition(*hash)
+            } else {
+                let index = self.unmatchable % FANOUT;
+                self.unmatchable += 1;
+                index
+            };
+            by_part[index].push(row as u32);
         }
         for (index, rows) in by_part.into_iter().enumerate() {
             if rows.is_empty() {
@@ -523,7 +537,6 @@ impl HashJoin {
         let probe_rows = UInt32Array::from(pairs.iter().map(|(row, _)| *row).collect::<Vec<_>>());
         let probe_side = take_record_batch(probe, &probe_rows)?;
         if matches!(self.kind, JoinType::Semi | JoinType::Anti) {
-            // A probe side without columns is given by its row count.
             return Ok(RecordBatch::try_new_with_options(
                 self.schema.clone(),
                 probe_side.columns().to_vec(),
@@ -989,23 +1002,25 @@ fn build_columns(
     parts: &[Part],
     refs: impl Iterator<Item = Option<BuildRef>>,
 ) -> Result<Vec<ArrayRef>> {
-    // A build side without columns gives none (the batch takes its row count from the pairs).
-    if schema.fields().is_empty() {
-        return Ok(Vec::new());
-    }
     // One more source, of a single null row, stands for the missing build rows; its schema admits the nulls.
     let fields: Vec<FieldRef> = nullable(schema, true);
     let null_schema = Rc::new(Schema::new(fields));
-    let null_row = RecordBatch::try_new(
+    // A build side without columns keeps its rows by their count.
+    let null_row = RecordBatch::try_new_with_options(
         null_schema.clone(),
         null_schema.fields().iter().map(|field| new_null_array(field.data_type(), 1)).collect(),
+        &RecordBatchOptions::new().with_row_count(Some(1)),
     )?;
     let mut offsets = Vec::with_capacity(parts.len());
     let mut sources: Vec<RecordBatch> = Vec::new();
     for part in parts {
         offsets.push(sources.len());
         for batch in &part.batches {
-            sources.push(RecordBatch::try_new(null_schema.clone(), batch.columns().to_vec())?);
+            sources.push(RecordBatch::try_new_with_options(
+                null_schema.clone(),
+                batch.columns().to_vec(),
+                &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+            )?);
         }
     }
     sources.push(null_row);

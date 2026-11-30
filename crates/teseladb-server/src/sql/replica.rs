@@ -205,6 +205,20 @@ pub fn learner_node(ask: &LearnerAsk<'_>, e: &RouteEntry, learners: &[NodeId]) -
         .filter(|n| placed.at_closed_mark && learners.contains(n) && ask.non_voting.contains(n))
 }
 
+/// [`learner_node`] among the learners of range `e` (`learners`) that `usable` lets run a fragment: where a leaf
+/// fragment of a statement that reads learners runs again when the node of its learner was lost (025 FR-055,
+/// FR-081), another learner of the tags before the range's leader. `None` when none is left.
+#[must_use]
+pub fn learner_left(
+    ask: &LearnerAsk<'_>,
+    e: &RouteEntry,
+    learners: &[NodeId],
+    usable: impl Fn(NodeId) -> bool,
+) -> Option<NodeId> {
+    let left: Vec<NodeId> = learners.iter().copied().filter(|&n| usable(n)).collect();
+    learner_node(ask, e, &left)
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod tests {
@@ -343,6 +357,26 @@ mod tests {
         assert_eq!(learner_node(&ask(4, true), &entry(1), &[NodeId(3)]), None);
         // A statement at a voting node without tags in its preference reads as before.
         assert_eq!(learner_node(&ask(1, false), &entry(1), &learners), None);
+    }
+
+    /// 025 FR-055, FR-081.
+    #[test]
+    fn a_leaf_whose_learner_was_lost_runs_again_on_another_learner_before_the_leader() {
+        let tags = cluster_tags();
+        let mine = analytics();
+        let ask = LearnerAsk {
+            here: Coordinator { node: NodeId(5), non_voting: true, tags: &mine },
+            pref: None,
+            linearizable: false,
+            non_voting: &NON_VOTING,
+            tags: &tags,
+        };
+        let learners = [NodeId(4), NodeId(5)];
+        // Its own learner first while it stands; once node 5 was lost, the other learner of the tags.
+        assert_eq!(learner_left(&ask, &entry(1), &learners, |_| true), Some(NodeId(5)));
+        assert_eq!(learner_left(&ask, &entry(1), &learners, |n| n != NodeId(5)), Some(NodeId(4)));
+        // No learner left: none, and the fragment goes to the range's leader.
+        assert_eq!(learner_left(&ask, &entry(1), &learners, |n| n.0 < 4), None);
     }
 
     /// 025 FR-081, T199.

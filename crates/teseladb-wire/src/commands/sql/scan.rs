@@ -573,7 +573,8 @@ impl TableScan {
         let (database, collection) =
             self.table.as_ref().map_or(("", ""), |(d, c)| (d.as_str(), c.as_str()));
         count_mismatches(database, collection, mismatched);
-        let batch = RecordBatch::try_new(Rc::clone(&self.schema), batch.columns().to_vec())?;
+        // A scan that reads no field (`count(*)`) still gives its rows, by their count.
+        let batch = super::with_rows(&self.schema, batch.columns().to_vec(), batch.num_rows())?;
         let batch = match self.left {
             Some(left) if batch.num_rows() > left => batch.slice(0, left),
             _ => batch,

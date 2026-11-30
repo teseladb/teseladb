@@ -224,15 +224,17 @@ impl ScanFactory for Scans<'_> {
         let batches = batches
             .iter()
             .map(|batch| match &spec.projection {
-                // A scan read only for its rows projects no column: the batch keeps its row count.
+                // A scan may read no column (`count(*)`): the batch keeps its rows by their count.
                 Some(columns) => Ok(RecordBatch::try_new_with_options(
                     Rc::clone(&spec.schema),
                     columns.iter().map(|&c| Rc::clone(batch.column(c))).collect(),
                     &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
                 )?),
-                None => {
-                    Ok(RecordBatch::try_new(Rc::clone(&spec.schema), batch.columns().to_vec())?)
-                }
+                None => Ok(RecordBatch::try_new_with_options(
+                    Rc::clone(&spec.schema),
+                    batch.columns().to_vec(),
+                    &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+                )?),
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(Box::new(BatchSource::new(Rc::clone(&spec.schema), batches)))

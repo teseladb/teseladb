@@ -69,6 +69,37 @@ fn a_count_without_a_filter_shows_that_its_fragments_answer_from_the_counts_of_t
 }
 
 #[test]
+fn the_leaves_over_a_collection_with_released_windows_show_what_they_read_of_its_files() {
+    use teseladb_sql::explain::{
+        EXPLAIN_ARCHIVE_LINE, EXPLAIN_ARCHIVE_STATISTICS_LINE, explain_document_with,
+        explain_text_with,
+    };
+    let archived = |table: &str| table == "orders";
+    let logical = logical_of("SELECT count(*) FROM orders");
+    let physical = physical_of(&logical);
+    let text = explain_text_with(&logical, &physical, None, &archived);
+    assert!(text.contains(EXPLAIN_ARCHIVE_LINE), "{text}");
+    // The files' row groups answer, not the counts of the ranges, which leave the released documents out.
+    assert!(text.contains(EXPLAIN_ARCHIVE_STATISTICS_LINE), "{text}");
+    assert!(!text.contains(teseladb_sqlexec::statistics::EXPLAIN_LINE), "{text}");
+    let doc = explain_document_with(&logical, &physical, None, &archived);
+    let leaf = array(&doc, "stages")
+        .iter()
+        .map(document)
+        .find(|stage| stage.get("runs") == Some(&Value::String("leaf".into())))
+        .expect("a leaf stage");
+    assert_eq!(leaf.get("archive"), Some(&Value::Boolean(true)));
+    assert_eq!(leaf.get("statistics"), Some(&Value::String("archive".into())));
+    let indented = teseladb_sqlexec::stage::explain_with(&physical, &archived);
+    assert!(indented.contains(teseladb_sqlexec::stage::EXPLAIN_ARCHIVE_LINE), "{indented}");
+    // Another collection's leaves read their ranges only; the plain functions show no archive.
+    let other = |table: &str| table == "customers";
+    assert!(!explain_text_with(&logical, &physical, None, &other).contains(EXPLAIN_ARCHIVE_LINE));
+    assert!(!explain_text(&logical, &physical, None).contains(EXPLAIN_ARCHIVE_LINE));
+    assert!(!explain(&physical).contains(teseladb_sqlexec::stage::EXPLAIN_ARCHIVE_LINE));
+}
+
+#[test]
 fn a_count_whose_coordinator_lets_no_range_answer_from_its_counts_shows_no_statistics() {
     // A statement that reads replicas, at a client's mark or under `linearizable`: its coordinator sends the leaf's
     // fragments without `statistics`, and every range is scanned.

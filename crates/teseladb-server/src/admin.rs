@@ -1970,8 +1970,8 @@ usage: teseladb admin [--node <ip:port>] [--format text|json] [--dbpath <dir>]
 pub fn run(o: &AdminOpts, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let (method, target, body) = match &o.action {
         AdminAction::Help => {
-            let _ = out.write_all(text(&o.action, None, b"").as_bytes());
-            return 0;
+            // Help that could not be written (a closed output) is an error of the command, as any other output's.
+            return i32::from(out.write_all(text(&o.action, None, b"").as_bytes()).is_err());
         }
         AdminAction::Nodes => (Method::Get, NODES.to_owned(), String::new()),
         AdminAction::Metrics => (Method::Get, METRICS.to_owned(), String::new()),

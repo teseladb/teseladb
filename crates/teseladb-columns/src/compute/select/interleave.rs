@@ -956,7 +956,9 @@ pub fn interleave_record_batch(
             interleave(&column_values, indices)
         })
         .collect::<Result<Vec<_>, _>>()?;
-    RecordBatch::try_new(schema, columns)
+    // A batch without columns keeps its rows by their count, as `take_record_batch` does.
+    let options = RecordBatchOptions::new().with_row_count(Some(indices.len()));
+    RecordBatch::try_new_with_options(schema, columns, &options)
 }
 
 #[cfg(test)]
@@ -968,7 +970,20 @@ mod tests {
     };
     use crate::array::types::{Decimal128Type, Int8Type, TimestampMicrosecondType};
     use crate::buffer::ScalarBuffer;
-    use crate::schema::{Field, TimeUnit};
+    use crate::schema::{Field, Schema, TimeUnit};
+
+    #[test]
+    fn interleaving_batches_without_columns_gives_as_many_rows_as_indices() {
+        let schema = Rc::new(Schema::empty());
+        let options = RecordBatchOptions::new().with_row_count(Some(3));
+        let a = RecordBatch::try_new_with_options(Rc::clone(&schema), Vec::new(), &options)
+            .expect("a batch");
+        let b = RecordBatch::try_new_with_options(schema, Vec::new(), &options).expect("a batch");
+        let out = interleave_record_batch(&[&a, &b], &[(0, 1), (1, 2), (0, 0), (1, 1)])
+            .expect("interleaved");
+        assert_eq!(out.num_columns(), 0);
+        assert_eq!(out.num_rows(), 4);
+    }
 
     #[test]
     fn test_primitive() {

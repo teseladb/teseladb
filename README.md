@@ -420,6 +420,7 @@ crates/   the libraries of the workspace: sans-I/O logic, input and output, and 
 tools/    development tools that do not ship in the binary: the simulator, the benchmark and table generators
 scripts/  quality gates and release scripts
 spec/tla/ TLA+ models
+docs/     architecture notes for maintainers, such as the native SQL (docs/native-sql.md)
 docker/   the release image
 ```
 

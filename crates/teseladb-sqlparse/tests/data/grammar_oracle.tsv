@@ -1032,13 +1032,13 @@ SELECT 'a''b'	OK	SELECT 'a''b'
 SELECT 'a\'b'	ERR	sql parser error: Unterminated string literal at Line: 1, Column: 13
 SELECT N'a''b'	OK	SELECT N'a''b'
 SELECT E'a''b'	OK	SELECT E'a\'b'
-SELECT X'a''b'	OK	SELECT X'a'b'
-SELECT B'a''b'	OK	SELECT B'a'b'
-SELECT R'a''b'	OK	SELECT R'a'b'
+SELECT X'a''b'	OWN-OK	SELECT X'a''b'
+SELECT B'a''b'	OWN-OK	SELECT B'a''b'
+SELECT R'a''b'	OWN-OK	SELECT R'a''b'
 SELECT R'''a'''	OK	SELECT R'''a'''
 SELECT R"""a"""	OK	SELECT R"""a"""
 SELECT R'''a	ERR	sql parser error: Unterminated string literal at Line: 1, Column: 12
-SELECT B'''a'''	OK	SELECT B''a''
+SELECT B'''a'''	OWN-OK	SELECT B'''a'''
 SELECT '''	ERR	sql parser error: Unterminated string literal at Line: 1, Column: 8
 SELECT ''''''	OK	SELECT ''''
 SELECT $1a	OK	SELECT $1a

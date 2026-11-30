@@ -29,14 +29,13 @@ use teseladb_auth::actions::ActionType;
 use teseladb_auth::authz::{self, Target};
 use teseladb_auth::privileges::Privilege;
 use teseladb_bson::{Decimal128, Document, Value};
-use teseladb_columns::array::{Array, AsArray, RecordBatch};
+use teseladb_columns::array::{Array, ArrayRef, AsArray, RecordBatch, RecordBatchOptions};
 use teseladb_columns::datatypes::{DataType, Schema, SchemaRef, TimeUnit};
-use teseladb_columns::record_batch::RecordBatchOptions;
 use teseladb_meta::catalog::Namespace;
 use teseladb_meta::sql_schema::{SqlSchemaEntry, SqlSchemaSource};
 use teseladb_sql::catalog::{StatementCatalog, TableName, schema_of};
 use teseladb_sql::explain::{
-    AnalyzeCounters, explain_document, explain_text, local_counters, local_stages,
+    AnalyzeCounters, explain_document_with, explain_text_with, local_counters, local_stages,
 };
 use teseladb_sql::infer::sample_schema;
 use teseladb_sql::introspection::{
@@ -345,6 +344,13 @@ pub trait Runner {
     /// by default: the plan runs whole on this shard.
     fn ranges(&self, _table: &TableReference, _database: &str) -> Vec<RangeInfo> {
         Vec::new()
+    }
+
+    /// Whether the fragments over table `table` (its name, as a leaf stage names it) read the files of windows its
+    /// collection released to the cold tier beside their ranges, which `EXPLAIN` shows (025 FR-064). None, by
+    /// default.
+    fn archived(&self, _table: &str) -> bool {
+        false
     }
 
     /// Every batch of `plan`: by default its operators are made here with `scans` and driven with
@@ -1266,13 +1272,14 @@ fn explained(
         true => Some(runner.analyze_plan(physical.clone(), scans, env)?.1),
         false => None,
     };
+    let archived = |table: &str| runner.archived(table);
     let rows: Vec<(&str, String)> = match explaining {
         Explaining::Document(_) => {
-            let document = explain_document(logical, &staged, counters.as_ref());
+            let document = explain_document_with(logical, &staged, counters.as_ref(), &archived);
             return Ok(SqlAnswer { explained: Some(document), ..SqlAnswer::default() });
         }
         Explaining::Rows { analyze: true, .. } => {
-            let text = explain_text(logical, &staged, counters.as_ref());
+            let text = explain_text_with(logical, &staged, counters.as_ref(), &archived);
             let stages = text.split_once("Physical plan:\n").map_or(text.as_str(), |(_, s)| s);
             vec![
                 ("logical_plan", logical.display_indent().to_string()),
@@ -1281,7 +1288,7 @@ fn explained(
         }
         Explaining::Rows { format: ExplainFormat::Indent, .. } => vec![
             ("logical_plan", logical.display_indent().to_string()),
-            ("physical_plan", teseladb_sqlexec::stage::explain(&staged)),
+            ("physical_plan", teseladb_sqlexec::stage::explain_with(&staged, &archived)),
         ],
         Explaining::Rows { format: ExplainFormat::Tree, .. } => {
             vec![("physical_plan", physical.to_string())]
@@ -1336,6 +1343,7 @@ struct LogicalScan {
 /// The scans of `plan` and of its subqueries.
 fn logical_scans(plan: &LogicalPlan) -> Vec<LogicalScan> {
     let mut scans = Vec::new();
+    // The visit fails only when its closure does, and this one always goes on.
     let _ = plan.apply_with_subqueries(|node| {
         if let LogicalPlan::TableScan(scan) = node {
             let table = scan.source.schema();
@@ -1388,12 +1396,9 @@ impl ScanFactory for Scans<'_> {
                 Some(columns) => rows.project(columns)?,
                 None => rows.clone(),
             };
-            // A table read only for its rows projects no column: the batch keeps its row count.
-            let batch = RecordBatch::try_new_with_options(
-                Rc::clone(&spec.schema),
-                read.columns().to_vec(),
-                &RecordBatchOptions::new().with_row_count(Some(read.num_rows())),
-            )?;
+            // A scan may read no column of the table (`x IN (SELECT ... FROM information_schema...)` that only
+            // counts its rows): the batch keeps its rows by their count.
+            let batch = with_rows(&spec.schema, read.columns().to_vec(), read.num_rows())?;
             return Ok(Box::new(BatchSource::new(Rc::clone(&spec.schema), vec![batch])));
         }
         let (source, data) = self
@@ -1438,9 +1443,11 @@ impl ScanFactory for Scans<'_> {
                             .map_err(|e| SqlError::Execution(e.to_string()))?;
                     }
                     let batch = decoder.finish().map_err(|e| SqlError::Execution(e.to_string()))?;
-                    batches.push(RecordBatch::try_new(
-                        Rc::clone(&spec.schema),
+                    // A scan may read no column (`count(*)`): the batch keeps its rows by their count.
+                    batches.push(with_rows(
+                        &spec.schema,
                         batch.columns().to_vec(),
+                        batch.num_rows(),
                     )?);
                 }
                 scan::count_mismatches(&name.database, &name.collection, decoder.mismatches());
@@ -1448,6 +1455,16 @@ impl ScanFactory for Scans<'_> {
             }
         }
     }
+}
+
+/// The batch of `columns` under `schema` with `rows` rows: a batch without columns keeps its rows by their count.
+pub(crate) fn with_rows(
+    schema: &SchemaRef,
+    columns: Vec<ArrayRef>,
+    rows: usize,
+) -> Result<RecordBatch, teseladb_columns::error::ArrowError> {
+    let options = RecordBatchOptions::new().with_row_count(Some(rows));
+    RecordBatch::try_new_with_options(Rc::clone(schema), columns, &options)
 }
 
 /// The table a reference of the plan names: the planner keeps it as the statement wrote it, so a name without a
@@ -1563,8 +1580,9 @@ pub fn arrow_documents(batch: &Batch, schema: &SchemaRef) -> Result<Vec<Document
     if batch.num_rows() == 0 {
         return Ok(Vec::new());
     }
+    // A result without columns keeps its rows by their count.
     let batch =
-        RecordBatch::try_new(Rc::clone(schema), batch.columns().to_vec()).map_err(arrow_error)?;
+        with_rows(schema, batch.columns().to_vec(), batch.num_rows()).map_err(arrow_error)?;
     let mut out = Vec::new();
     arrow_halves(&batch, &mut out)?;
     Ok(out)
@@ -1653,7 +1671,7 @@ fn compacted(batch: &RecordBatch, offset: usize, len: usize) -> Result<RecordBat
         copy.try_extend(0, offset, offset + len).map_err(arrow_error)?;
         columns.push(teseladb_columns::array::make_array(copy.freeze()));
     }
-    RecordBatch::try_new(batch.schema(), columns).map_err(arrow_error)
+    with_rows(&batch.schema(), columns, len).map_err(arrow_error)
 }
 
 /// The BSON value of row `row` of `array` (`contracts/sql-command.md`, types of the result).

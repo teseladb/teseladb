@@ -478,7 +478,14 @@ impl Drive {
             drive.clear().await;
             Ok::<_, ExceptionPtr>(())
         });
-        let _ = future.get();
+        // Files that stay are removed at the node's next start; the log says why they stayed.
+        if let Err(e) = future.get() {
+            crate::log::defer_failure(
+                crate::log::Level::Warn,
+                "The spill files of a statement were not removed",
+                &e,
+            );
+        }
     }
 }
 

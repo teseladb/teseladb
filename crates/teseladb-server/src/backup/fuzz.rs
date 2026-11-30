@@ -100,7 +100,10 @@ fn well_formed(rng: &mut StdRng) -> (HttpRequest, Op) {
             let catalog = fuzz::random_bytes(rng, 256);
             let body = json(&Document::new().with("catalog", binary(catalog.clone())));
             let path = format!("{RESTORE}/finish");
-            (request(Method::Post, path, Vec::new(), body), Op::Finish { catalog })
+            (
+                request(Method::Post, path, Vec::new(), body),
+                Op::Finish { catalog, security_parameters: false },
+            )
         }
     }
 }
@@ -110,7 +113,7 @@ fn route(req: &HttpRequest) {
     let routes = req.path.starts_with(BACKUP) || req.path.starts_with(RESTORE);
     let parsed = parse(req);
     assert!(routes || parsed.is_none(), "{:?} is not the routes'", req.path);
-    if let Some(Ok(Op::Finish { catalog })) = parsed {
+    if let Some(Ok(Op::Finish { catalog, .. })) = parsed {
         let _ = restore_catalog(&catalog);
     }
 }

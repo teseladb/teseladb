@@ -647,6 +647,9 @@ enum ReadSupport {
 fn read_support(name: &str) -> ReadSupport {
     match name {
         "find" | "aggregate" | "distinct" | "getMore" | "killCursors" => ReadSupport::All,
+        // The native SQL's statements read at every level: `majority`, `snapshot`, `afterClusterTime`,
+        // `atClusterTime` and `linearizable` (025 FR-023, FR-081, `contracts/sql-command.md`).
+        crate::commands::sql::SQL => ReadSupport::All,
         "count" => ReadSupport::NoSnapshot,
         _ => ReadSupport::LocalOnly,
     }

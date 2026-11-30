@@ -84,3 +84,20 @@ fn levels_and_formats_parse() {
     assert!(l.format_line(0, Level::Debug, "m", &[]).contains(" debug m"));
     assert!(l.format_line(0, Level::Trace, "m", &[]).contains(" trace m"));
 }
+
+#[test]
+fn a_failure_with_nowhere_to_go_is_written_to_the_log_with_its_error_escaped() {
+    let sink = Sink::default();
+    let l = Logger::new(Level::Info, Format::Text, Box::new(sink.clone()));
+    teseladb_server::log::defer_failure(Level::Warn, "a step failed", &"disk \"full\"\n");
+    teseladb_server::log::defer_failure(Level::Debug, "a quiet step failed", &"reset");
+    teseladb_server::log::drain(&l);
+    let text = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+    let line = text.lines().find(|l| l.contains("a step failed")).expect("the warning is written");
+    assert!(line.contains(" warn "), "{line}");
+    // The error's quote and newline are escaped inside the line: it neither splits the line nor forges a field.
+    assert!(line.contains("full"), "{line}");
+    assert_eq!(text.lines().filter(|l| l.contains("full")).count(), 1, "{text}");
+    // Below the logger's level the line is kept out, as any other.
+    assert!(!text.contains("a quiet step failed"), "{text}");
+}

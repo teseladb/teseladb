@@ -112,8 +112,8 @@ fn a_restore_replaces_the_history_and_a_mark_before_it_is_refused() {
     assert_eq!(run(&mut sm, &first), Group0Result::Ok);
     let before = mark(sm.applied_index());
     let restore = Group0Command::RestoreCatalog {
-        catalog: Box::new(Default::default()),
-        indexes: Box::new(Default::default()),
+        catalog: Box::default(),
+        indexes: Box::default(),
         security: Some(Box::new(RestoredSecurity::default())),
     };
     assert_eq!(run(&mut sm, &restore), Group0Result::Ok);

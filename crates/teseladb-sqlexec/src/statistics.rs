@@ -107,7 +107,17 @@ impl ArchiveShape {
 /// Each part sends its states; the coordinator's final half merges them, so the result is the scan's.
 #[must_use]
 pub fn archive_statistics(spec: &FragmentSpec) -> Option<ArchiveShape> {
-    if !(spec.statistics && spec.archive) {
+    if !spec.statistics {
+        return None;
+    }
+    archive_shape(spec)
+}
+
+/// The shape a fragment that adds the archive gives ([`archive_statistics`]) whether or not its coordinator lets it
+/// answer from statistics: what the coordinator asks before it lets it.
+#[must_use]
+pub fn archive_shape(spec: &FragmentSpec) -> Option<ArchiveShape> {
+    if !spec.archive {
         return None;
     }
     if counts_straight(spec) {

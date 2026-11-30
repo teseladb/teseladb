@@ -570,8 +570,7 @@ fn a_range_keeps_the_time_of_its_last_split_or_move() {
     let mut old = sm.clone();
     old.ranges.values_mut().for_each(|r| r.moved_ms = 0);
     // Nor the history of the users and roles (025 lane R47): complete from its last mark on.
-    old.security_log =
-        Box::new(teseladb_meta::security_log::SecurityLog::starting_at(sm.ddl.applied_mark));
+    *old.security_log = teseladb_meta::security_log::SecurityLog::starting_at(sm.ddl.applied_mark);
     assert_eq!(copy, old);
 }
 

@@ -5,7 +5,9 @@
 //! line says `OWN-OK` or `OWN-ERR` and holds the node's own answer: the statements it does not run (D-200, refused
 //! as not supported), `EXPLAIN` of a table and `DESCRIBE` (not in the grammar), the types of other dialects that the
 //! syntax tree no longer has (read as a type of the user's, written with its name as typed), and the column list
-//! of `OPENJSON(..) WITH (..)`, which the node reads as table hints.
+//! of `OPENJSON(..) WITH (..)`, which the node reads as table hints, and the hex, byte and raw string literals
+//! with their quote inside, which the node writes back with the quote doubled so the text reads as the same
+//! literal again (025 T216; the original writes the quote single and the text no longer parses as it was).
 //!
 //! In a text and in an answer, `{NL}`, `{CR}` and `{TAB}` stand for those characters.
 
