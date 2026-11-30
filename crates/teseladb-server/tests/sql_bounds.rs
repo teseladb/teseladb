@@ -1,5 +1,5 @@
-//! 025, the original's `AggregateStatistics` for `min` and `max`: on a node whose cluster reads the bounds of the
-//! column blocks (FR-056, every node records the pieces it reads), a compaction writes them, and `SELECT min(v),
+//! 025, the original's `AggregateStatistics` for `min` and `max`: on a node whose compactions write the bounds of the
+//! column blocks (pinned, as a measurement run pins them until FR-059 lets the piece in), and `SELECT min(v),
 //! max(v)` answers the pieces whose documents are all in such blocks from those bounds, without reading them. The
 //! answer is the one a scan gives.
 #![cfg(target_os = "linux")]
@@ -48,10 +48,11 @@ fn row(c: &mut Client, sql: &str) -> Document {
 fn min_and_max_of_a_compacted_collection_come_from_the_bounds_of_its_blocks_and_equal_the_scan() {
     let dir = Dir(std::env::temp_dir().join(format!("teseladb-sql-bounds-{}", std::process::id())));
     let _ = fs::remove_dir_all(&dir.0);
-    // No pieces pinned for the node: its cluster's versions turn them on.
-    let config =
+    // The bounds pinned, as a measurement run pins them (FR-059): no piece has been let in by default.
+    let mut config =
         NodeConfig { cores: Some(1), data_dir: Some(dir.0.clone()), ..common::config(Vec::new()) };
-    assert!(!config.lsm.column_pieces_pinned, "the gate decides the pieces");
+    config.lsm = config.lsm.with_column_pieces_from(Some("bounds"));
+    assert!(config.lsm.column_pieces_pinned && config.lsm.column_pieces.bounds);
     let lock = lock_dir(&dir.0).expect("locks the directory");
     let node = Node::start(config, DiskPlace::Files(dir.0.clone()), Some(lock)).unwrap();
     assert!(node.wait_ready(READY));

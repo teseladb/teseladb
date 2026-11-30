@@ -108,8 +108,8 @@ pub struct Ranges {
     pub local_ids: bool,
     /// Every node reads the changes of documents that carry their bytes (`collStats`).
     pub sized_counts: bool,
-    /// The pieces of the column blocks every node reads (025 FR-056): those the cores' flushes and
-    /// compactions write.
+    /// The pieces of the column blocks every node reads (025 FR-056) whose measure let them in
+    /// (FR-059): those the cores' flushes and compactions write.
     pub column_pieces: teseladb_keys::columns::Pieces,
     /// Some node that is not removed does not read the ranges' newer state (025 FR-056): the
     /// sections of their snapshots and the intents in their local key of counts, which 0.2.2
