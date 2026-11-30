@@ -16,7 +16,7 @@
 mod receiver;
 mod sender;
 
-pub use receiver::ExchangeReceiver;
+pub use receiver::{ExchangeReceiver, MAX_EMPTY_OPENINGS};
 pub use sender::ExchangeSender;
 
 /// The number of the chunk of the frame that says a sender ended.

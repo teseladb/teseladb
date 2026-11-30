@@ -570,6 +570,71 @@ fn rows_of_a_frame_that_are_not_rows_of_its_schema_end_the_statement_without_a_f
     receiver(1).receive(good).expect("the rows a sender writes");
 }
 
+/// A frame without rows of `chunk`, first of its chunk, that closes it or not.
+fn empty_frame(chunk: u32, last_of_chunk: bool) -> BatchFrame {
+    BatchFrame {
+        exchange: 7,
+        sender: 0,
+        attempt: 1,
+        chunk,
+        seq: 0,
+        last_of_chunk,
+        last_of_sender: false,
+        bytes: Vec::new(),
+    }
+}
+
+#[test]
+fn frames_without_rows_do_not_grow_the_table_of_chunks() {
+    use teseladb_sqlexec::exchange::MAX_EMPTY_OPENINGS;
+    // Before, each frame without rows of a new chunk kept an entry: they cost no credit, so a sender grew the table
+    // without bound.
+    let mut marks = receiver(1);
+    for chunk in 0..200_000 {
+        marks.receive(empty_frame(chunk, true)).expect("a chunk with no row here");
+    }
+    assert_eq!(marks.chunks_held(), 0, "a chunk with no row keeps nothing");
+    let mut openings = receiver(1);
+    let mut refused = None;
+    for chunk in 0..(MAX_EMPTY_OPENINGS + 10) {
+        if let Err(error) = openings.receive(empty_frame(chunk, false)) {
+            assert_eq!(code_of(&error), Some(INTERNAL_ERROR), "{error}");
+            refused = Some(chunk);
+            break;
+        }
+    }
+    assert_eq!(refused, Some(MAX_EMPTY_OPENINGS));
+    assert!(openings.chunks_held() <= MAX_EMPTY_OPENINGS as usize);
+}
+
+#[test]
+fn a_hash_exchange_whose_partitions_get_no_row_of_most_chunks_keeps_only_the_chunks_with_rows() {
+    let mut sender = sender(0, Partitioning::Hash { keys: vec![1] }, 8);
+    let mut receivers: Vec<_> = (0..8).map(|_| receiver(1)).collect();
+    for partition in 0..8 {
+        sender.grant(partition, 1 << 30);
+    }
+    // One row per chunk: seven partitions of eight get only its mark.
+    for (chunk, batch) in numbers(300, 1).into_iter().enumerate() {
+        sender.push(chunk as u32, &batch).expect("pushed");
+        sender.end_chunk(chunk as u32);
+    }
+    sender.finish();
+    for (partition, frame) in drain(&mut sender) {
+        receivers[partition].receive(frame).expect("received");
+    }
+    let mut all = Vec::new();
+    let mut held = 0;
+    for receiver in &mut receivers {
+        held += receiver.chunks_held();
+        all.extend(ints(&delivered(receiver), 0));
+        assert!(receiver.is_finished());
+    }
+    all.sort();
+    assert_eq!(all, (0..300).map(Some).collect::<Vec<_>>());
+    assert_eq!(held, 300, "one chunk kept per row, not one per partition");
+}
+
 #[test]
 fn a_mark_of_the_end_of_chunks_that_does_not_end_its_sender_ends_the_statement() {
     let mut end = one_chunk_and_end().pop().expect("the end");

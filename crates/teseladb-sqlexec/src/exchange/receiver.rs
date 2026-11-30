@@ -12,6 +12,11 @@ use crate::error;
 use crate::operator::IoResult;
 use crate::spill::{ReadStep, SpillCodec, SpillReader};
 
+/// The chunks one sender may open with a frame without rows that does not also close it (a frame of a chunk whose
+/// first rows come next, which no sender of this exchange writes: its marks close the chunks they open). Such frames
+/// cost no credit, so without this bound a sender could grow the table of chunks frame by frame.
+pub const MAX_EMPTY_OPENINGS: u32 = 1 << 16;
+
 /// The frames of one chunk from one attempt, while the chunk is not whole.
 #[derive(Debug, Default)]
 struct Partial {
@@ -41,6 +46,8 @@ pub struct ExchangeReceiver {
     /// Attempts that ended: their credit does not come back.
     ended_attempts: BTreeSet<(u32, u8)>,
     chunks: BTreeMap<(u32, u32), Chunk>,
+    /// The chunks each sender opened with a frame without rows ([`MAX_EMPTY_OPENINGS`]).
+    empty_opened: BTreeMap<u32, u32>,
     /// The senders that ended, with the attempt that ended them.
     ended: BTreeMap<u32, u8>,
     ready: VecDeque<RecordBatch>,
@@ -61,6 +68,7 @@ impl ExchangeReceiver {
             owed: BTreeMap::new(),
             ended_attempts: BTreeSet::new(),
             chunks: BTreeMap::new(),
+            empty_opened: BTreeMap::new(),
             ended: BTreeMap::new(),
             ready: VecDeque::new(),
             paused: false,
@@ -168,10 +176,24 @@ impl ExchangeReceiver {
             return Ok(());
         }
         let decoded = self.decode(&frame.bytes)?;
-        let state = self
-            .chunks
-            .entry((frame.sender, frame.chunk))
-            .or_insert_with(|| Chunk::Building(BTreeMap::new()));
+        let key = (frame.sender, frame.chunk);
+        if decoded.is_none() && !self.chunks.contains_key(&key) {
+            if frame.seq == 0 && frame.last_of_chunk {
+                // A chunk with no row for this partition: there is nothing to keep, and every attempt reads the same
+                // rows, so no attempt has rows of it for this partition either.
+                return Ok(());
+            }
+            // A frame without rows opens a chunk: such frames cost no credit, so they count against a bound.
+            let opened = self.empty_opened.entry(frame.sender).or_insert(0);
+            if *opened >= MAX_EMPTY_OPENINGS {
+                return Err(error::internal(format!(
+                    "sender {} opened {MAX_EMPTY_OPENINGS} chunks with frames without rows",
+                    frame.sender
+                )));
+            }
+            *opened += 1;
+        }
+        let state = self.chunks.entry(key).or_insert_with(|| Chunk::Building(BTreeMap::new()));
         if cfg!(teseladb_bug = "sql_chunk_applied_twice") && matches!(state, Chunk::Taken) {
             // Faulty variant (025 T115): a chunk already taken from one attempt is built again from the next one,
             // so its rows come twice after a retry; the simulator's `sql-exchange` workload catches it.
@@ -260,6 +282,11 @@ impl ExchangeReceiver {
                 attempts.remove(&attempt);
             }
         }
+    }
+
+    /// The chunks the receiver keeps (being built, or taken from one attempt).
+    pub fn chunks_held(&self) -> usize {
+        self.chunks.len()
     }
 
     /// The next batch of a whole chunk, for the stage.
