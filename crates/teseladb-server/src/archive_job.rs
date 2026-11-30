@@ -273,35 +273,46 @@ impl ArchiveJob {
         Ok(r?)
     }
 
-    /// The key new objects are sealed with: the cluster's current archive key; the node makes
-    /// the first one when the cluster has none. `None` on a node without encryption at rest,
-    /// which writes its objects in clear.
+    /// The key new objects are sealed with: the cluster's current archive key, whether this node
+    /// encrypts at rest or not (decision of 30-11-2026); a node that encrypts makes the first one
+    /// when the cluster has none. `None` (in clear) only while the cluster has no key and no node
+    /// encrypts at rest ([`crate::archive_keys::sealing`]).
     ///
     /// # Errors
     ///
-    /// Group 0 does not answer or refuses the key; the node cannot open the current key; the
-    /// cluster has no PKI to share it ([`crate::archive_keys::UNSHARED`]).
+    /// Group 0 does not answer or refuses the key; the cluster has keys this node has not taken
+    /// yet, or a node that encrypts has not made the first one yet (the window waits for a later
+    /// pass); the cluster has no PKI to share it ([`crate::archive_keys::UNSHARED`]).
     fn sealing_key(
         &mut self,
         backend: &mut ServerBackend,
     ) -> Result<Option<(u16, teseladb_crypto::at_rest::Encryption)>, StepError> {
-        let Some(own) = self.encryption.clone() else { return Ok(None) };
-        if self.shared.is_none() {
+        use crate::archive_keys::{Sealing, sealing};
+        let own = self.encryption.clone();
+        if own.is_some() && self.shared.is_none() {
             return Err(internal(crate::archive_keys::UNSHARED));
         }
-        if let Some(current) = self.keys.current() {
-            return Ok(Some(current));
+        let rings = (own.as_ref(), self.shared.as_ref());
+        if self.keys.current().is_none() {
+            crate::archive_keys::refresh(backend, rings, &self.keys)?;
         }
         let keys = backend.archive_keys()?;
-        let rings = (Some(&own), self.shared.as_ref());
-        if keys.is_empty() {
-            crate::archive_keys::add_key(backend, rings, &keys)?;
+        let any_encrypts = backend.routes().archive_encrypts();
+        match sealing(self.keys.current(), !keys.is_empty(), own.is_some(), any_encrypts) {
+            Sealing::Seal(id, ring) => Ok(Some((id, ring))),
+            Sealing::Clear => Ok(None),
+            Sealing::Make => {
+                crate::archive_keys::add_key(backend, rings, &keys)?;
+                crate::archive_keys::refresh(backend, rings, &self.keys)?;
+                self.keys.current().map(Some).ok_or_else(|| {
+                    internal("this node has not taken the cluster's current archive key")
+                })
+            }
+            Sealing::Wait => Err(internal(
+                "the window waits for the cluster's archive key: objects are never written in \
+                 clear once a node encrypts at rest",
+            )),
         }
-        crate::archive_keys::refresh(backend, rings, &self.keys)?;
-        self.keys
-            .current()
-            .map(Some)
-            .ok_or_else(|| internal("this node has not taken the cluster's current archive key"))
     }
 
     /// Its store.

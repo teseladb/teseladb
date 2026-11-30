@@ -2795,8 +2795,10 @@ impl Backend for ServerBackend {
     }
 
     fn archive_keys_unshared(&mut self) -> Option<String> {
-        let files = self.h.routes.archive_files()?;
-        files.keys_unshared().then(|| crate::archive_keys::UNSHARED.to_owned())
+        // The cluster's view (every node's versions record: some node encrypts at rest and some
+        // node has no PKI), and this node's own, which holds before its record is published.
+        let here = self.h.routes.archive_files().is_some_and(|f| f.keys_unshared());
+        (here || self.h.routes.archive_unshared()).then(|| crate::archive_keys::UNSHARED.to_owned())
     }
 
     fn archive_rotate_key(&mut self) -> Result<u16, CommandError> {

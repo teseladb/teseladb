@@ -306,8 +306,9 @@ pub struct NodeLogic {
     sent_learners: Option<Vec<NodeId>>,
     /// The record of this node's versions in Group 0 (007 FR-027), in flight.
     versions_op: Option<OpId>,
-    /// This node has `--archive-url` (025 FR-060): its versions say so.
-    archive: bool,
+    /// This node's archive (025 FR-060, FR-066): `--archive-url`, encryption at rest and the PKI;
+    /// its versions say so.
+    archive: crate::node_versions::ArchiveFlags,
     /// The nodes' tags last published for the client workers.
     sent_tags: Option<crate::routes::NodeTags>,
     /// The tenants' states last published for the client workers (007 FR-034), and the index of
@@ -411,7 +412,7 @@ impl NodeLogic {
             voting_op: None,
             sent_learners: None,
             versions_op: None,
-            archive: false,
+            archive: crate::node_versions::ArchiveFlags::default(),
             sent_tags: None,
             sent_tenants: None,
             create_op: None,
@@ -649,7 +650,7 @@ impl NodeLogic {
 
     /// This node started with `--archive-url` (core 0): the versions it records in Group 0 say
     /// so, and a rule of the cold tier waits until every node's do (025 FR-060).
-    pub fn with_archive(self, archive: bool) -> NodeLogic {
+    pub fn with_archive(self, archive: crate::node_versions::ArchiveFlags) -> NodeLogic {
         NodeLogic { archive, ..self }
     }
 
@@ -1097,6 +1098,8 @@ impl NodeLogic {
         }
         routes.publish_ordered_ids(crate::node_versions::ordered_ids(sm));
         routes.publish_archive_ready(teseladb_meta::node_versions::all_archive(sm));
+        routes.publish_archive_unshared(teseladb_meta::node_versions::archive_keys_unshared(sm));
+        routes.publish_archive_encrypts(teseladb_meta::node_versions::any_encrypts(sm));
         routes.publish_sql_frames(crate::node_versions::sql_frames(sm));
         // `ClearedIndexes` is of the latest format of the archive's commands.
         let cleared = teseladb_range::command::Command::ClearedIndexes {

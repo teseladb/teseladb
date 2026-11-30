@@ -27,12 +27,23 @@ const KEYS_PARTITIONS: u8 = 2;
 /// What this binary runs: the peer protocol, Group 0's snapshot format and the latest feature
 /// compatibility version.
 pub fn ours() -> Vec<u8> {
-    ours_with(false)
+    ours_with(ArchiveFlags::default())
+}
+
+/// What a node's versions record says of its archive (025 FR-060, FR-066).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ArchiveFlags {
+    /// It has `--archive-url`.
+    pub url: bool,
+    /// It encrypts at rest.
+    pub encrypts: bool,
+    /// It runs with the cluster's PKI (not `--insecure`).
+    pub pki: bool,
 }
 
 /// [`ours`], saying whether the node has `--archive-url` (025 FR-060): a rule of the cold tier
 /// waits until every node says so.
-pub fn ours_with(archive: bool) -> Vec<u8> {
+pub fn ours_with(archive: ArchiveFlags) -> Vec<u8> {
     let d = Document::new()
         .with(PROTOCOL, i64::from(teseladb_io::peer::PROTOCOL_VERSION))
         .with(PROTOCOL_MIN, i64::from(teseladb_io::peer::PROTOCOL_MIN))
@@ -40,7 +51,9 @@ pub fn ours_with(archive: bool) -> Vec<u8> {
         .with(FCV, VERSIONS[0])
         .with(RANGE, i64::from(teseladb_range::command::FORMAT))
         .with(KEYS, i64::from(KEYS_PARTITIONS))
-        .with(teseladb_meta::node_versions::ARCHIVE, archive);
+        .with(teseladb_meta::node_versions::ARCHIVE, archive.url)
+        .with(teseladb_meta::node_versions::ENCRYPTS, archive.encrypts)
+        .with(teseladb_meta::node_versions::PKI, archive.pki);
     d.to_bytes().unwrap_or_default()
 }
 
@@ -238,6 +251,24 @@ mod tests {
         assert_eq!(range, (Some(Value::Int64(i64::from(min))), Some(Value::Int64(i64::from(max)))));
         assert_eq!(fcv_of(b"x"), None);
         assert_eq!(key(NodeId(12)), b"nodeVersions.12".to_vec());
+    }
+
+    /// Decision of 30-11-2026: each node records whether it encrypts at rest and has the PKI, and
+    /// the cluster refuses an archive rule when some node encrypts and some node has no PKI.
+    #[test]
+    fn a_node_records_its_encryption_and_pki_for_the_archive_check() {
+        use NodeState::Active;
+        let flags = |encrypts, pki| ArchiveFlags { url: true, encrypts, pki };
+        let mut sm = with_nodes(&[(1, Active, None), (2, Active, None)]);
+        sm.settings.insert(key(NodeId(1)), ours_with(flags(false, false)));
+        sm.settings.insert(key(NodeId(2)), ours_with(flags(false, false)));
+        assert!(!teseladb_meta::node_versions::archive_keys_unshared(&sm));
+        sm.settings.insert(key(NodeId(2)), ours_with(flags(true, false)));
+        assert!(teseladb_meta::node_versions::archive_keys_unshared(&sm));
+        sm.settings.insert(key(NodeId(1)), ours_with(flags(false, true)));
+        sm.settings.insert(key(NodeId(2)), ours_with(flags(true, true)));
+        assert!(!teseladb_meta::node_versions::archive_keys_unshared(&sm));
+        assert!(teseladb_meta::node_versions::all_archive(&sm));
     }
 
     #[test]

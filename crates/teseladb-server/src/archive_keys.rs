@@ -139,6 +139,40 @@ pub fn new_key(
     })
 }
 
+/// How a node writes its next archive object (decision of 30-11-2026: once the cluster has keys,
+/// every object is sealed, by every node, with or without encryption at rest of its own).
+#[derive(Clone, Debug)]
+pub enum Sealing {
+    /// Sealed with this key.
+    Seal(u16, Encryption),
+    /// In clear: the cluster has no key and no node encrypts at rest.
+    Clear,
+    /// This node makes the cluster's first key (it encrypts at rest), then seals with it.
+    Make,
+    /// The cluster has keys this node has not taken yet, or a node that encrypts has not made the
+    /// first one yet: the window waits for a later pass, never written in clear.
+    Wait,
+}
+
+/// [`Sealing`] for a node that took `current` (the cluster's current key, if it opened it),
+/// in a cluster with keys (`keys_exist`) or without, the node encrypting at rest (`own`) or not,
+/// some node of the cluster encrypting (`any_encrypts`, from the nodes' versions records).
+#[must_use]
+pub fn sealing(
+    current: Option<(u16, Encryption)>,
+    keys_exist: bool,
+    own: bool,
+    any_encrypts: bool,
+) -> Sealing {
+    match (current, keys_exist, own, any_encrypts) {
+        (Some((id, ring)), ..) => Sealing::Seal(id, ring),
+        (None, true, ..) => Sealing::Wait,
+        (None, false, true, _) => Sealing::Make,
+        (None, false, false, true) => Sealing::Wait,
+        (None, false, false, false) => Sealing::Clear,
+    }
+}
+
 /// A node's own ring and the ring of the shared form.
 pub type NodeRings<'a> = (Option<&'a Encryption>, Option<&'a Encryption>);
 
@@ -356,6 +390,24 @@ mod tests {
         let elsewhere = shared_ring(&[1; 32], mode);
         let h = Holder { node: NodeId(1), own: Some(&other), shared: Some(&elsewhere) };
         assert!(take(&restored, &h).0.by_id.is_empty());
+    }
+
+    /// Decision (a) of 30-11-2026: once the cluster has keys, every node seals, the ones without
+    /// encryption at rest too; in clear only while the cluster has no key and no node encrypts;
+    /// never in clear while a node that encrypts has not made the first key yet.
+    #[test]
+    fn every_node_seals_once_the_cluster_has_keys_and_none_writes_in_clear_meanwhile() {
+        let ring = crate::at_rest::ring(&[4; 32], CipherMode::Gcm);
+        let taken = || Some((3, ring.clone()));
+        for own in [false, true] {
+            for any in [false, true] {
+                assert!(matches!(sealing(taken(), true, own, any), Sealing::Seal(3, _)));
+                assert!(matches!(sealing(None, true, own, any), Sealing::Wait));
+            }
+        }
+        assert!(matches!(sealing(None, false, true, true), Sealing::Make));
+        assert!(matches!(sealing(None, false, false, true), Sealing::Wait));
+        assert!(matches!(sealing(None, false, false, false), Sealing::Clear));
     }
 
     fn seal(ring: &Encryption, id: u16, name: &str, plain: &[u8]) -> Vec<u8> {
