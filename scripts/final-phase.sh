@@ -54,11 +54,15 @@ IDLE_MAX=${FINAL_IDLE_MAX:-0.25}
 DATA=${FINAL_DATA_DIR:-$CARGO_TARGET_DIR/final-phase-data}
 
 # Fuzzing targets: `crate:test file[:test name]` (`lib` is the crate's own tests). The pending ones
-# are those of plan step 1 (013 federated, OCSP and configuration, 016 T009, 019 T034); the others
-# already ran their 24 h and come back with FINAL_FUZZ_ALL=1.
+# are those of plan step 1 (013 federated, OCSP and configuration, 016 T009, 019 T034, 025 T211); the
+# others already ran their 24 h and come back with FINAL_FUZZ_ALL=1.
 FUZZ_PENDING="teseladb-auth:fuzz_federated teseladb-auth:fuzz_config teseladb-x509:fuzz_ocsp
 teseladb-server:forward_fuzz teseladb-js:fuzz teseladb-http:fuzz teseladb-http:fuzz_server
-teseladb-mcp:fuzz teseladb-rest:fuzz"
+teseladb-mcp:fuzz teseladb-rest:fuzz
+teseladb-sqlparse:parse_fuzz teseladb-sqlwire:messages_fuzz teseladb-sqlwire:start_fuzz
+teseladb-sqlwire:connection_fuzz teseladb-sqlwire:flight_fuzz teseladb-parquet:format_fuzz
+teseladb-parquet:reader_fuzz teseladb-columns:ipc_fuzz teseladb-sqlexec:exchange_fuzz
+teseladb-sqlexec:fragment_fuzz teseladb-io:sql_frames_fuzz"
 FUZZ_DONE="teseladb-wire:fuzz teseladb-io:peer:frames_survive_mutated_bytes teseladb-x509:fuzz
 teseladb-tls:fuzz teseladb-auth:fuzz teseladb-server:lib:tokens_and_sealed_answers_survive_mutations"
 

@@ -1,14 +1,20 @@
 //! Messages in any order and with any contents, after the authentication, give answers or errors and never a
 //! panic of the connection (025 FR-092): portals that do not exist, binds with wrong counts and formats, executes
 //! after cancellations, statements of every kind.
+//!
+//! By default a fixed number of sessions from fixed seeds; `TESELADB_FUZZ_SECS=<n>` runs `n` seconds with seeds
+//! that change every batch (`scripts/fuzz-sql-24h.sh`), and `TESELADB_FUZZ_SEED` replays one seed.
 
 mod support;
 
+use std::time::Instant;
+
 use support::{FakeEngine, Harness, USER};
+use teseladb_sqltest::fuzz::{self, Budget};
 use teseladb_sqltest::rand::StdRng;
 use teseladb_sqlwire::messages::{Frontend, Target};
 
-const CASES: usize = if cfg!(miri) { 20 } else { 2_000 };
+const CASES: u64 = if cfg!(miri) { 20 } else { 2_000 };
 const STEPS: usize = 40;
 
 const QUERIES: [&str; 9] = [
@@ -79,17 +85,27 @@ fn message(rng: &mut StdRng) -> Frontend {
 
 #[test]
 fn messages_in_any_order_give_answers_or_errors() {
-    let mut rng = StdRng::seed_from_u64(0x434f_4e4e);
-    for _ in 0..CASES {
-        let mut h = Harness::ready(FakeEngine::with_user(USER, "admin"));
-        for _ in 0..STEPS {
-            if rng.random_bool(0.05) {
-                h.conn.cancel();
+    let budget = Budget::parse(
+        std::env::var("TESELADB_FUZZ_SECS").ok().as_deref(),
+        std::env::var("TESELADB_FUZZ_SEED").ok().as_deref(),
+    );
+    let start = Instant::now();
+    fuzz::run(
+        budget,
+        0x434f_4e4e,
+        CASES,
+        || start.elapsed(),
+        |rng: &mut StdRng| {
+            let mut h = Harness::ready(FakeEngine::with_user(USER, "admin"));
+            for _ in 0..STEPS {
+                if rng.random_bool(0.05) {
+                    h.conn.cancel();
+                }
+                let m = message(rng);
+                h.send(&[m]);
             }
-            let m = message(&mut rng);
-            h.send(&[m]);
-        }
-        h.send(&[Frontend::Sync]);
-        assert!(h.conn.is_ready());
-    }
+            h.send(&[Frontend::Sync]);
+            assert!(h.conn.is_ready());
+        },
+    );
 }
