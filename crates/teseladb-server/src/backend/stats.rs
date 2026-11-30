@@ -24,6 +24,20 @@ pub fn ranges_counted_at_mark() -> u64 {
     COUNTED_AT_MARK.load(Ordering::Relaxed)
 }
 
+/// Pieces whose `min` and `max` a fragment sent from the bounds of their column blocks instead of reading them.
+static BOUNDED_AT_MARK: AtomicU64 = AtomicU64::new(0);
+
+/// The pieces whose `min` and `max` the fragments of this node's statements sent from the bounds of their column
+/// blocks at the statement's mark, since the node started.
+pub fn pieces_bounded_at_mark() -> u64 {
+    BOUNDED_AT_MARK.load(Ordering::Relaxed)
+}
+
+/// Counts a piece whose `min` and `max` a fragment sent from the bounds of its blocks.
+pub(crate) fn note_bounded_at_mark() {
+    BOUNDED_AT_MARK.fetch_add(1, Ordering::Relaxed);
+}
+
 impl ServerBackend {
     /// Whether the counts of the ranges of `span`, the keys of collection number `collection`, may stand for its
     /// documents: no window of the collection is released to the cold tier, and no transaction of this node that

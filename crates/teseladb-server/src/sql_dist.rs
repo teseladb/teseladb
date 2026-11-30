@@ -842,9 +842,11 @@ impl Spread<'_> {
     ) -> Result<()> {
         fragment.statement = self.statement.clone();
         fragment.client_batch_rows = self.client_batch_rows;
-        // A fragment that only counts its rows may send the count of its range where the range gives it exactly.
-        fragment.statistics =
-            place.statistics && teseladb_sqlexec::statistics::counts_only(&fragment);
+        // A fragment that only counts its rows, or only takes `min` and `max` of columns, may send the count of its
+        // range or the bounds of its blocks where they are exact.
+        fragment.statistics = place.statistics
+            && (teseladb_sqlexec::statistics::counts_only(&fragment)
+                || teseladb_sqlexec::statistics::bounds_only(&fragment).is_some());
         let bytes = u32::try_from(self.credit).unwrap_or(u32::MAX);
         // A probe side of a join with a broadcast build side sends to the partition on its own core.
         let local = fragment.clone();
