@@ -111,7 +111,7 @@ fn shares_a_prefix(alternatives: &[Hir]) -> bool {
 
 /// Reads a pattern, or says why it is not well formed.
 pub(crate) fn parse(pattern: &str) -> Result<Hir, String> {
-    let mut reader = Reader { chars: pattern.chars().collect(), at: 0 };
+    let mut reader = Reader { chars: pattern.chars().collect(), at: 0, depth: 0 };
     let read = reader.alternation().and_then(|hir| match reader.peek() {
         None => Ok(hir),
         Some(c) => Err(format!("unopened group: unexpected '{c}' at {}", reader.at)),
@@ -139,9 +139,16 @@ pub(crate) fn estimated_size(pattern: &str, bytes_per_character: usize) -> usize
     size
 }
 
+/// The deepest groups a pattern may nest, as the patterns' own engines refuse deeper ones: each group is a few frames
+/// of the reader's recursion, and a pattern of the client's with thousands of `(` would otherwise run the engine
+/// thread out of stack.
+const MAX_GROUP_DEPTH: usize = 250;
+
 struct Reader {
     chars: Vec<char>,
     at: usize,
+    /// The groups open where the reader is.
+    depth: usize,
 }
 
 impl Reader {
@@ -225,6 +232,16 @@ impl Reader {
     }
 
     fn group(&mut self) -> Result<Hir, String> {
+        if self.depth >= MAX_GROUP_DEPTH {
+            return Err(format!("groups nested deeper than {MAX_GROUP_DEPTH} at {}", self.at));
+        }
+        self.depth += 1;
+        let read = self.group_body();
+        self.depth -= 1;
+        read
+    }
+
+    fn group_body(&mut self) -> Result<Hir, String> {
         let capturing = if self.peek() == Some('?') {
             self.at += 1;
             match self.next() {
@@ -382,5 +399,18 @@ mod tests {
         for bad in ["(", "(a", "a)", "[a", "*a", r"\", r"\q"] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn groups_nested_past_the_limit_are_refused_without_running_out_of_stack() {
+        let nested = |n: usize| format!("{}a{}", "(".repeat(n), ")".repeat(n));
+        assert!(parse(&nested(MAX_GROUP_DEPTH)).is_ok());
+        let deeper = parse(&nested(MAX_GROUP_DEPTH + 1)).unwrap_err();
+        assert!(deeper.contains("nested deeper"), "{deeper}");
+        // A client's pattern of a million groups is refused as soon as it passes the limit.
+        assert!(parse(&"(".repeat(1_000_000)).is_err());
+        assert!(parse(&"(?:".repeat(1_000_000)).is_err());
+        // Groups one after another are not nested: any number of them reads.
+        assert!(parse(&"(a)".repeat(10_000)).is_ok());
     }
 }
