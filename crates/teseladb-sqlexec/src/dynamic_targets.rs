@@ -25,7 +25,7 @@ use teseladb_columns::datatypes::Schema;
 use teseladb_columns::schema::SortOptions;
 
 use crate::join::{BoundsSink, JoinType, KeyBounds};
-use crate::keyed::KeyedCut;
+use crate::keyed::{KeyedCut, KeyedInput};
 use crate::leaf::LeafCut;
 use crate::physical_expr::PhysicalExpr;
 use crate::physical_expr::expressions::Column;
@@ -153,13 +153,17 @@ pub fn keyed_targets(cut: &KeyedCut, wants: &[Want]) -> Vec<(usize, usize, Strin
                     (0, column_index(&spec.group_by.get(want.column)?.0)?)
                 }
                 OperatorSpec::HashJoin(spec) => {
-                    let left = cut.inputs.first()?.schema.fields().len();
+                    let left = match cut.inputs.first()? {
+                        KeyedInput::Leaf(leaf) => leaf.schema.fields().len(),
+                        KeyedInput::Stage(stage) => stage.schema.fields().len(),
+                    };
                     join_side(spec.kind, left, want.column)
                 }
                 _ => return None,
             };
-            let schema = &cut.inputs.get(input)?.schema;
-            Some((input, want.tag, unique_name(schema, column)?))
+            // Only a leaf's fragments take filters: an input another keyed stage feeds gets none.
+            let KeyedInput::Leaf(leaf) = cut.inputs.get(input)? else { return None };
+            Some((input, want.tag, unique_name(&leaf.schema, column)?))
         })
         .collect()
 }

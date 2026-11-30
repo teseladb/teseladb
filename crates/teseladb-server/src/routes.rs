@@ -71,6 +71,8 @@ pub struct SharedRoutes {
     partitions: Arc<std::sync::atomic::AtomicBool>,
     /// Every node reads a count with the span its asker routed it to (007 FR-039, protocol 8).
     spanned_counts: Arc<std::sync::atomic::AtomicBool>,
+    /// Every node reads keyed stages fed by other stages, with chains (025 FR-043, protocol 9).
+    stage_chains: Arc<std::sync::atomic::AtomicBool>,
     /// The state of each tenant but the default one: its limits, its access list and whether it
     /// is suspended (FR-030, FR-034, FR-035).
     tenants: Published<TenantStates>,
@@ -337,6 +339,17 @@ impl SharedRoutes {
     /// Whether a count carries the span its asker routed it to: once every node reads it.
     pub fn spanned_counts(&self) -> bool {
         self.spanned_counts.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Records whether every node reads keyed stages fed by other stages (025 FR-043).
+    pub fn publish_stage_chains(&self, on: bool) {
+        self.stage_chains.store(on, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether a coordinator may open keyed stages fed by other stages, with chains, or sending to another stage:
+    /// once every node reads them (`teseladb_sqlexec::keyed::CHAINED_SPEC_VERSION`).
+    pub fn stage_chains(&self) -> bool {
+        self.stage_chains.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Records whether every node has `--archive-url` (025 FR-060).

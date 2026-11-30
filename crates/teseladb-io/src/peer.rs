@@ -15,8 +15,8 @@ pub use chunk::{
 };
 pub use sql::{
     KeySpan, MAX_SQL_FRAME_LEN, SQL_BATCH_KIND, SQL_CREDIT_KIND, SQL_END_KIND, SQL_FILTER_KIND,
-    SQL_FRAGMENT_KIND, SQL_FRAMES_VERSION, SqlBatch, SqlBatchBody, SqlDestination, SqlEndReason,
-    SqlFragment, SqlFrame, is_sql_kind,
+    SQL_FRAGMENT_KIND, SQL_FRAMES_VERSION, STAGE_CHAINS_VERSION, SqlBatch, SqlBatchBody,
+    SqlDestination, SqlEndReason, SqlFragment, SqlFrame, is_sql_kind,
 };
 
 use teseladb_keys::Hlc;
@@ -31,13 +31,14 @@ pub const HEADER_LEN: usize = 8;
 pub(crate) const LEN_COVERED: usize = 4;
 /// Handshake marker.
 pub const MAGIC: &[u8; 8] = b"TSLPEER1";
-/// The highest protocol version this binary speaks: 8 since the frames of the native SQL
-/// (`0x5A` to `0x5E`, 025 FR-046). 7 since a `Forward` or `ForwardResp` carries
+/// The highest protocol version this binary speaks: 9 since its nodes read keyed stages fed by
+/// other stages (025 FR-043, [`STAGE_CHAINS_VERSION`]), with the same frames. 8 since the frames
+/// of the native SQL (`0x5A` to `0x5E`, 025 FR-046). 7 since a `Forward` or `ForwardResp` carries
 /// its sender's HLC (005 FR-003). 6 since a `Forward` or `ForwardResp` larger than a frame goes in
 /// pieces ([`encode_frame_for`]). 5 since a forwarded request asks a node
 /// whether it applies the cluster's write gates (007 FR-029). 4 since a heartbeat carries its
 /// range's closed mark (007 FR-012).
-pub const PROTOCOL_VERSION: u16 = 8;
+pub const PROTOCOL_VERSION: u16 = 9;
 /// The first protocol version whose nodes read a forwarded request or answer in pieces.
 pub const CHUNKED_FORWARD_VERSION: u16 = 6;
 /// The first protocol version whose nodes read a forwarded request or answer with its sender's

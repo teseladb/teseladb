@@ -1141,6 +1141,7 @@ impl NodeLogic {
         let sql_frames = crate::node_versions::sql_frames(sm);
         routes.publish_sql_frames(sql_frames);
         routes.publish_spanned_counts(sql_frames);
+        routes.publish_stage_chains(crate::node_versions::stage_chains(sm));
         // `ClearedIndexes` is of the latest format of the archive's commands.
         let cleared = teseladb_range::command::Command::ClearedIndexes {
             start: Vec::new(),
