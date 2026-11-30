@@ -53,6 +53,9 @@ done
 check "the fuzzing lasts 24 h per target" "$(yes_if grep -q "fuzz_run 86400 " <<<"$out")"
 check "special-collections takes 5000 seeds (015 T018)" \
   "$(yes_if grep -q -- "--workload special-collections --plan default --seeds 5000" <<<"$out")"
+for w in sql sql-exchange sql-archive non-voting; do
+  check "$w takes 5000 seeds (025 T213)" "$(yes_if grep -q -- "--workload $w --plan default --seeds 5000" <<<"$out")"
+done
 check "the dry run gives a total estimate" "$(yes_if grep -q "^total: " <<<"$out")"
 
 # Every fuzzing target of the tree is in the table with FINAL_FUZZ_ALL=1.
@@ -118,6 +121,82 @@ out=$(run --only nope) && rc=0 || rc=$?
 check "an unknown phase is a usage error (exit $rc)" "$(yes_if test "$rc" = 2)"
 out=$(run --bogus) && rc=0 || rc=$?
 check "an unknown option is a usage error (exit $rc)" "$(yes_if test "$rc" = 2)"
+
+# The closures of 025 (scripts/sql-phase-close.sh) read the results the long jobs leave and run none of them:
+# with a complete set of result files every clause passes; with one piece missing or wrong, its closure fails and
+# names what is missing. The sets come from scripts/tests/sql_phase_close_fixtures.py.
+fixtures() { # dir [--break name]...: a set of result files, and the options that point at it in close_args
+  local dir=$1
+  shift
+  python3 -I scripts/tests/sql_phase_close_fixtures.py "$dir" "$@"
+  close_args=()
+  while IFS= read -r a; do close_args+=("$a"); done <"$dir/args"
+}
+row_says() { # closure text: a failed row of that closure in $out holds the text
+  grep -E "^$1 +FAIL " <<<"$out" | grep -F -- "$2" >/dev/null
+}
+fixtures "$WORK/close-ok"
+out=$(scripts/sql-phase-close.sh all "${close_args[@]}" 2>&1) && rc=0 || rc=$?
+check "every closure passes with every result there (exit $rc)" "$rc" "$out"
+check "the table has a row for each clause, all passed" \
+  "$(yes_if test "$(grep -cE '^T[0-9]{3} +pass ' <<<"$out")" = 35)" "$out"
+check "the table names no failure" "$(yes_if test -z "$(grep -E '^T[0-9]{3} +FAIL ' <<<"$out" || true)")" "$out"
+for closure in T013 T044 T092 T124 T164 T211 T212 T213 T214 T215 T216 T217; do
+  check "the table has the clauses of $closure" "$(yes_if grep -qE "^$closure +pass " <<<"$out")"
+done
+out=$(scripts/sql-phase-close.sh phase2 "${close_args[@]}" 2>&1) && rc=0 || rc=$?
+check "a phase names its closure (exit $rc)" "$(yes_if test "$rc" = 0 -a "$(grep -cE '^T092 ' <<<"$out")" = 4)" "$out"
+check "a phase lists only its closure" "$(yes_if test -z "$(grep -E '^T(013|044|124|164|21[1-7]) ' <<<"$out" || true)")"
+out=$(scripts/sql-phase-close.sh final "${close_args[@]}" 2>&1) && rc=0 || rc=$?
+check "final takes T211 to T217 (exit $rc)" "$(yes_if test "$rc" = 0 -a "$(grep -cE '^T21[1-7] ' <<<"$out")" = 15)" "$out"
+out=$(scripts/sql-phase-close.sh T999 "${close_args[@]}" 2>&1) && rc=0 || rc=$?
+check "an unknown closure is a usage error (exit $rc)" "$(yes_if test "$rc" = 2)" "$out"
+out=$(scripts/sql-phase-close.sh T164 --left-out cheese "${close_args[@]}" 2>&1) && rc=0 || rc=$?
+check "an unknown piece is a usage error (exit $rc)" "$(yes_if test "$rc" = 2)" "$out"
+
+# Nothing at all: each clause fails and says what is missing, and the script still ends with its table.
+out=$(scripts/sql-phase-close.sh all --runs "$WORK/none" --compat "$WORK/none" --specs "$WORK/none" \
+  --final-run "$WORK/none" --evidence "$WORK/none" --sim "$WORK/none" --fuzz "$WORK/none" \
+  --coverage "$WORK/none/report.txt" --log "$WORK/none/x.log" --code "$WORK/none" 2>&1) && rc=0 || rc=$?
+check "without results every closure fails (exit $rc)" "$(yes_if test "$rc" = 1)" "$out"
+check "without results no clause passes" "$(yes_if test "$(grep -cE '^T[0-9]{3} +FAIL ' <<<"$out")" = 35)" "$out"
+check "a missing result is named as missing" "$(yes_if grep -q 'missing: ' <<<"$out")" "$out"
+
+# One piece broken: <break> <closure> <text its row names>.
+while IFS='|' read -r broken closure says; do
+  fixtures "$WORK/close-$broken" --break "$broken"
+  out=$(scripts/sql-phase-close.sh "$closure" "${close_args[@]}" 2>&1) && rc=0 || rc=$?
+  check "$broken fails $closure (exit $rc)" "$(yes_if test "$rc" = 1)" "$out"
+  check "$broken: the failed row of $closure names $says" "$(yes_if row_says "$closure" "$says")" "$out"
+done <<'CASES'
+reference-c8|T013|operators-s1-c8 not published
+plan-differs|T044|plans differ for op_scan_filter
+coverage-low|T044|teseladb-sqlfn
+cycle-slow|T044|700.1 s
+lock-third-party|T044|itoa
+slow-operator|T092|slower than the reference in op_scan_filter
+sim-fail|T092|sim-sql-default.log seed 7
+sim-short|T124|sql-exchange has 150 seeds
+slt-failure|T124|b.slt
+scale|T124|more than a fifth
+piece-worse|T164|--left-out dictionary
+fuzz-short|T211|teseladb-sqlparse/parse_fuzz: ran 3600 s
+fuzz-missing|T211|teseladb-io/sql_frames_fuzz: no log
+miri-failed|T212|failed: bigint
+mutant-undetected|T213|NOT DETECTED learner_counts
+battery-new-difference|T214|expected 1, got 2
+no-nonvoting|T215|non-voting node
+parser-defect|T216|1 defect
+traceability|T217|check-traceability.sh
+CASES
+# A piece that comes out worse closes phase 4 once it is declared left out (FR-059).
+fixtures "$WORK/close-left-out" --break piece-worse
+out=$(scripts/sql-phase-close.sh T164 --left-out dictionary "${close_args[@]}" 2>&1) && rc=0 || rc=$?
+check "a worse piece left out closes phase 4 (exit $rc)" "$rc" "$out"
+check "the piece left out is named" "$(yes_if grep -q 'dictionary left out' <<<"$out")" "$out"
+# The only command the closures start is git, to read the history of the ported fixes.
+check "the closures run no long job" \
+  "$(yes_if test -z "$(grep -E 'subprocess\.|os\.system|os\.exec' scripts/sql_phase_close.py | grep -vE '^import|"git"' || true)")"
 
 echo "final-phase tests: $passed passed, $failed failed"
 [[ $failed -eq 0 ]]

@@ -89,8 +89,12 @@ phase_table() {
   while IFS= read -r w; do
     for p in none light default heavy; do
       s=$SEEDS
-      # 011 T042 and 015 T018: 5,000 seeds of search, vector and special-collections.
-      case "$w/$p" in search/default | vector/default | special-collections/default) s=$TASK_SEEDS ;; esac
+      # 011 T042 and 015 T018: 5,000 seeds of search, vector and special-collections; 025 T213: of the SQL
+      # family (scripts/sql-phase-close.sh T213 reads their logs).
+      case "$w/$p" in
+        search/default | vector/default | special-collections/default) s=$TASK_SEEDS ;;
+        sql/default | sql-exchange/default | sql-archive/default | non-voting/default) s=$TASK_SEEDS ;;
+      esac
       row 3 "sim-$w-$p" "$(est_sim "$s" "$p")" "\"$SIM\" --workload $w --plan $p --seeds $s --jobs $JOBS"
     done
   done < <(grep -o 'register_workload("[a-z0-9-]*"' tools/teseladb-sim/src/registry.rs | cut -d'"' -f2)
