@@ -488,6 +488,9 @@ pub(crate) struct CompactJob {
     plan: Plan,
     lanes: Vec<Lane>,
     gc: GcTable,
+    /// The job goes into the last level and was handed released windows (025 FR-065): decided
+    /// once, so a key of a compaction without any window pays one branch (MQLR row 15).
+    drops_released: bool,
     hiding: Vec<RangeTombstone>,
     surviving: Vec<RangeTombstone>,
     key: Option<Vec<u8>>,
@@ -570,10 +573,12 @@ impl CompactJob {
                 cur: None,
             })
             .collect();
+        let drops_released = plan.bottommost && !gc.released().is_empty();
         CompactJob {
             plan,
             lanes,
             gc,
+            drops_released,
             hiding,
             surviving,
             key: None,
@@ -880,7 +885,7 @@ impl CompactJob {
                 );
                 // A released document goes only into the last level, where no older version is
                 // left below to show again (025 FR-065).
-                if self.plan.bottommost && !self.gc.released().is_empty() {
+                if self.drops_released {
                     self.drop_released(&key, &mut keep);
                 }
                 keep
@@ -1092,7 +1097,7 @@ impl CompactJob {
     /// span, and the newest `Put` at or below the key's threshold (025 FR-065). Only such
     /// documents cost a read; the MQL path, with no window handed, one `is_empty` check.
     fn may_be_released(&self, at: usize) -> bool {
-        if !self.plan.bottommost || self.export.is_some() || self.gc.released().is_empty() {
+        if !self.drops_released || self.export.is_some() {
             return false;
         }
         let Some(key) = self.key.as_deref() else { return false };
@@ -1358,5 +1363,41 @@ impl CompactJob {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod released_tests {
+    use super::*;
+    use crate::gc::ReleasedDrop;
+
+    fn plan(bottommost: bool) -> Plan {
+        Plan {
+            inputs: Vec::new(),
+            output_level: 6,
+            bottommost,
+            cuts: Vec::new(),
+            reserved: None,
+            collect: Vec::new(),
+            below: None,
+        }
+    }
+
+    #[test]
+    fn a_compaction_without_released_windows_decides_once_to_look_at_none() {
+        // MQLR row 15: the per-key checks of the cold tier are one branch decided for the job.
+        let cfg = LsmConfig::default();
+        let drop = ReleasedDrop {
+            start: b"a".to_vec(),
+            end: b"z".to_vec(),
+            field: "t".into(),
+            low: 0,
+            high: 10,
+        };
+        let windows = GcTable::default().with_released((&b"a"[..], &b"z"[..]), vec![drop]);
+        assert!(!CompactJob::new(&cfg, plan(true), GcTable::default()).drops_released);
+        assert!(!CompactJob::new(&cfg, plan(false), windows.clone()).drops_released);
+        let job = CompactJob::new(&cfg, plan(true), windows);
+        assert!(job.drops_released, "a last-level job with windows drops released documents");
     }
 }
