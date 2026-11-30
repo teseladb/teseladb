@@ -249,6 +249,10 @@ variants!(
     // (025 T083): `sql` runs the statement over a write the mark must hide, and `sql_equivalence`
     // finds rows other than those of the equivalent aggregation at the mark.
     ("sql_fragment_other_mark", "sql_equivalence", Default, 1000),
+    // A fragment or partition keeps running once its node lost the coordinator's (025 FR-025, lane R3):
+    // `sql-exchange` loses coordinators in the middle of exchanges, and once every live node noticed, the senders,
+    // credit and partitions the statement still holds there are a leak (`sql_resources`).
+    ("sql_fragment_outlives_coordinator", "sql_resources", Default, 1000),
     // A `linearizable` statement reads at the coordinator's clock (025 FR-081, lane R8): `sql` confirms writes on
     // leaders whose clocks run ahead, and the statement misses them.
     ("sql_linearizable_at_coordinator_clock", "sql_equivalence", Default, 1000),

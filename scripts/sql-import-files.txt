@@ -928,6 +928,7 @@ own	crates/teseladb-sqlexec/src/physical_planner/instantiate.rs
 own	crates/teseladb-sqlexec/src/physical_planner/lower.rs
 own	crates/teseladb-sqlexec/src/physical_planner/mod.rs
 own	crates/teseladb-sqlexec/src/project.rs
+own	crates/teseladb-sqlexec/src/remote_end.rs
 own	crates/teseladb-sqlexec/src/sort/keys.rs
 own	crates/teseladb-sqlexec/src/sort/merge.rs
 own	crates/teseladb-sqlexec/src/sort/mod.rs

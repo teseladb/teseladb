@@ -27,6 +27,7 @@ pub mod operator;
 pub mod physical_expr;
 pub mod physical_planner;
 pub mod project;
+pub mod remote_end;
 pub mod sort;
 pub mod source;
 pub mod spill;

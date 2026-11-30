@@ -41,6 +41,12 @@
 //! - `EXPLAIN ANALYZE` (FR-039): some statements count their coordinator's, fragments' and partitions' operators as
 //!   the node does under it; the rows must not change, and each counted fragment's top operator must count the rows
 //!   it gave. Variant `sql_analyze_changes_rows`.
+//! - the remote side of liveness (FR-025): now and then the coordinator's node is lost in the middle of an exchange
+//!   and hangs; each other live node notices it within `NOTICE_MICROS` and its fragments and partitions end as the
+//!   node decides (`teseladb_sqlexec::remote_end`), letting go of their senders, credit, frames and batches. Once
+//!   nothing travels any more (every notice came), whatever a live node still holds of the statement is a leak for
+//!   the checker `sql_resources`; the statement itself has no answer to check. Variant
+//!   `sql_fragment_outlives_coordinator`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -65,6 +71,7 @@ use teseladb_sqlexec::leaf::{
 use teseladb_sqlexec::memory::{MemoryCatalogue, Scans};
 use teseladb_sqlexec::operator::{Operator, StatementEnv};
 use teseladb_sqlexec::physical_planner::{ScanFactory, ScanSpec};
+use teseladb_sqlexec::remote_end::ends_without_coordinator;
 use teseladb_sqlexec::source::BatchSource;
 use teseladb_sqlexec::stage::RangeInfo;
 use teseladb_sqlplan::common::config::ConfigOptions;
@@ -73,6 +80,7 @@ use teseladb_types::Nanos;
 
 use crate::checkers::Violation;
 use crate::checkers::sql_equivalence::{CHECKER, compare, sql_rows};
+use crate::checkers::sql_resources::{self, Held};
 use crate::workloads::Workload;
 use crate::workloads::sql::{batch, documents, ranges, schema, statement};
 use crate::world::{Event, World};
@@ -98,6 +106,10 @@ const STALE_ROUTE: f64 = 0.5;
 const JOINS: f64 = 0.35;
 /// The share of statements counted as under `EXPLAIN ANALYZE`.
 const ANALYZE: f64 = 0.3;
+/// The chance that the coordinator's node is lost during an exchange.
+const COORDINATOR_LOSS: f64 = 0.04;
+/// How long after an exchange starts its coordinator's node may be lost, in microseconds.
+const LOSS_MICROS: u64 = 3_000;
 /// Rows of the small table `d` at most.
 const MAX_SMALL_ROWS: u64 = 6;
 /// The join of the collection with the small table: `d` is the build side, small enough to be broadcast.
@@ -110,6 +122,12 @@ enum Outcome {
     Retryable,
     /// The exchange broke: a receiver refused a frame, or it stalled.
     Broken(String),
+    /// The coordinator's node was lost and every live node let go of what the statement held there: the statement
+    /// has no answer to check, which is right.
+    Orphaned,
+    /// The coordinator's node was lost and a live node still holds part of the statement once the bound passed
+    /// (`sql_resources`).
+    Leaked(String),
 }
 
 /// The `sql-exchange` workload.
@@ -121,6 +139,8 @@ pub struct SqlExchange {
     checked: u64,
     /// Statements that ended retryably.
     retried_out: u64,
+    /// Statements whose coordinator's node was lost, with nothing left of them on the live nodes.
+    orphaned: u64,
     /// What the exchanges went through, over every statement.
     seen: Seen,
     /// The first violation.
@@ -134,8 +154,12 @@ impl SqlExchange {
     }
 
     fn fail(&mut self, detail: String) {
+        self.fail_by(CHECKER, detail);
+    }
+
+    fn fail_by(&mut self, checker: &'static str, detail: String) {
         if self.failed.is_none() {
-            self.failed = Some(Violation::safety(CHECKER, detail));
+            self.failed = Some(Violation::safety(checker, detail));
         }
     }
 
@@ -209,6 +233,10 @@ impl SqlExchange {
         self.seen.add(&spread.seen);
         match (spread.outcome.take(), got) {
             (Some(Outcome::Retryable), _) => self.retried_out += 1,
+            (Some(Outcome::Orphaned), _) => self.orphaned += 1,
+            (Some(Outcome::Leaked(detail)), _) => {
+                self.fail_by(sql_resources::CHECKER, format!("{sql}: {detail}"));
+            }
             (Some(Outcome::Broken(detail)), _) => self.fail(format!("{sql}: {detail}")),
             (None, Err(error)) => self.fail(format!("{sql}: {error}")),
             (None, Ok(batches)) => {
@@ -319,6 +347,10 @@ struct Seen {
     locals: u64,
     /// Statements, fragments and partitions counted as under `EXPLAIN ANALYZE`.
     counted: u64,
+    /// Exchanges whose coordinator's node was lost.
+    coordinators_lost: u64,
+    /// Fragments and partitions that ended on a live node because it lost their coordinator's.
+    ended_remotely: u64,
 }
 
 impl Seen {
@@ -331,6 +363,8 @@ impl Seen {
         self.broadcasts += other.broadcasts;
         self.locals += other.locals;
         self.counted += other.counted;
+        self.coordinators_lost += other.coordinators_lost;
+        self.ended_remotely += other.ended_remotely;
     }
 }
 
@@ -343,6 +377,10 @@ enum Wire {
     Credit { partition: usize, credit: CreditFrame },
     /// The coordinator noticed that the attempt of the sender at `index` died and runs it again.
     Retry { index: usize },
+    /// The coordinator's node is lost: it hangs with its connections open.
+    CoordinatorLost,
+    /// Node `node` noticed that it lost the coordinator's node (a link that broke, or a peer that fell silent).
+    Noticed { node: u32 },
 }
 
 /// How the receivers of an exchange learn that a sender runs again.
@@ -384,6 +422,10 @@ struct Flow {
     kinds: Vec<Partitioning>,
     /// The nodes the exchange lost: no next attempt goes there (a lost node's attempt never answers).
     lost: BTreeSet<u32>,
+    /// The coordinator's node was lost: it hangs, its receivers take nothing more and it runs no next attempt.
+    coordinator_lost: bool,
+    /// The partitions whose node noticed the coordinator's loss and let go of them: what reaches them is dropped.
+    released: BTreeSet<usize>,
     /// The nodes that died and hang: an attempt sent there never runs and nothing tells the coordinator.
     dead: BTreeSet<u32>,
     schema: SchemaRef,
@@ -559,6 +601,8 @@ impl Spread<'_> {
             kinds,
             lost: BTreeSet::new(),
             dead: BTreeSet::new(),
+            coordinator_lost: false,
+            released: BTreeSet::new(),
             schema: Rc::clone(schema),
             retries,
             receivers,
@@ -570,6 +614,10 @@ impl Spread<'_> {
             last_arrival: BTreeMap::new(),
             runs,
         };
+        if self.w.rng.chance(COORDINATOR_LOSS) {
+            let at = flow.clock + Nanos::from_micros(self.w.rng.range(0, LOSS_MICROS));
+            flow.put(at, Wire::CoordinatorLost);
+        }
         for (index, chunks) in outputs.iter().enumerate() {
             self.start(&mut flow, index, chunks.len())?;
         }
@@ -584,11 +632,23 @@ impl Spread<'_> {
                     self.deliver(&mut flow, partition, frame, sent)?;
                 }
                 Wire::Credit { partition, credit } => grant(&mut flow, partition, credit),
-                Wire::Retry { index } => {
+                Wire::Retry { index } if !flow.coordinator_lost => {
                     let chunks = outputs.get(index).map_or(0, Vec::len);
                     self.start(&mut flow, index, chunks)?;
                 }
+                // A coordinator that hangs runs no next attempt.
+                Wire::Retry { .. } => {}
+                Wire::CoordinatorLost => self.lose_coordinator(&mut flow),
+                Wire::Noticed { node } => self.notice(&mut flow, node),
             }
+        }
+        // Every live node noticed the loss (within `NOTICE_MICROS` of it) and nothing travels any more: what the
+        // statement still holds on a live node is a leak (`sql_resources`).
+        if flow.coordinator_lost {
+            return Err(match sql_resources::check(&self.held_after_loss(&flow)) {
+                Ok(()) => Outcome::Orphaned,
+                Err(detail) => Outcome::Leaked(format!("exchange {exchange}: {detail}")),
+            });
         }
         // Nothing travels and nothing waits for the coordinator: a sender that did not send everything waits for
         // credit that never comes.
@@ -775,6 +835,67 @@ impl Spread<'_> {
         true
     }
 
+    /// The coordinator's node is lost and hangs: what ran there stops with it, and each other live node notices the
+    /// loss within `NOTICE_MICROS`.
+    fn lose_coordinator(&mut self, flow: &mut Flow) {
+        flow.coordinator_lost = true;
+        self.seen.coordinators_lost += 1;
+        for run in flow.runs.iter_mut().filter(|run| run.node == 0) {
+            run.out = None;
+            run.done = true;
+        }
+        for node in 1..self.nodes {
+            if flow.dead.contains(&node) {
+                continue;
+            }
+            let at = flow.clock + Nanos::from_micros(self.w.rng.range(0, NOTICE_MICROS));
+            flow.put(at, Wire::Noticed { node });
+        }
+    }
+
+    /// Node `node` noticed the loss of the coordinator's node: its fragments and partitions of the statement end and
+    /// let go of their senders, credit, frames and batches, as the node decides (`remote_end`); a partition that let
+    /// go drops what still reaches it, as a node that forgot the statement does.
+    fn notice(&mut self, flow: &mut Flow, node: u32) {
+        if !ends_without_coordinator(false) {
+            return;
+        }
+        for run in flow.runs.iter_mut().filter(|run| run.node == node && run.out.is_some()) {
+            run.out = None;
+            run.done = true;
+            self.seen.ended_remotely += 1;
+        }
+        for partition in 0..flow.receivers.len() {
+            if self.partition_node(partition) == node && flow.released.insert(partition) {
+                let receiver = &mut flow.receivers[partition];
+                while receiver.take_batch().is_some() {}
+                self.seen.ended_remotely += 1;
+            }
+        }
+    }
+
+    /// What the statement still holds on the live nodes other than the coordinator's.
+    fn held_after_loss(&self, flow: &Flow) -> Vec<Held> {
+        let live = |node: u32| node != 0 && !flow.dead.contains(&node);
+        let mut held = Vec::new();
+        for run in &flow.runs {
+            if let Some(out) = run.out.as_ref().filter(|_| live(run.node)) {
+                held.push(Held::Sender {
+                    sender: run.sender,
+                    node: run.node,
+                    waiting: out.waiting_frames(),
+                });
+            }
+        }
+        for partition in 0..flow.receivers.len() {
+            let node = self.partition_node(partition);
+            if live(node) && !flow.released.contains(&partition) {
+                held.push(Held::Partition { partition, node });
+            }
+        }
+        held
+    }
+
     /// The node `node` of the attempt of the sender at `index` dies at a frame. A node that runs a partition of the
     /// exchange, or the coordinator's, lives on: only the attempt's thread fails. Any other dies and hangs: the
     /// exchange lost it, and every attempt that runs on it dies with it.
@@ -815,6 +936,11 @@ impl Spread<'_> {
         frame: BatchFrame,
         sent: u64,
     ) -> Result<(), Outcome> {
+        let to = self.partition_node(partition);
+        if flow.released.contains(&partition) || (flow.coordinator_lost && to == 0) {
+            // A node that forgot the statement drops its frames, and the coordinator's node hangs: no credit back.
+            return Ok(());
+        }
         let sender = frame.sender;
         if let Some(index) = flow.index(sender)
             && frame.attempt < flow.runs[index].attempt
@@ -1063,7 +1189,10 @@ impl Workload for SqlExchange {
         if self.checked == 0 {
             return Err(Violation::liveness(
                 CHECKER,
-                format!("no statement was checked ({} ended retryably)", self.retried_out),
+                format!(
+                    "no statement was checked ({} ended retryably, {} lost their coordinator)",
+                    self.retried_out, self.orphaned
+                ),
             ));
         }
         Ok(())
@@ -1104,6 +1233,9 @@ mod tests {
         assert!(spread.seen.broadcasts > 0, "{:?}", spread.seen);
         assert!(spread.seen.locals > 0, "{:?}", spread.seen);
         assert!(spread.seen.counted > 0, "{:?}", spread.seen);
+        // Coordinators were lost and the live nodes let go of what their statements held there.
+        assert!(spread.seen.coordinators_lost > 0 && spread.orphaned > 0, "{:?}", spread.seen);
+        assert!(spread.seen.ended_remotely > 0, "{:?}", spread.seen);
         assert_eq!(spread.finish(&mut w), Ok(()));
     }
 
@@ -1136,8 +1268,9 @@ mod tests {
             spread.turn(&mut w);
         }
         assert_eq!(spread.failed, None);
-        // Every statement is checked or ends retryably (its nodes died three times in a row); none breaks.
-        assert_eq!(spread.checked + spread.retried_out, 100);
+        // Every statement is checked, ends retryably (its nodes died three times in a row) or lost its coordinator;
+        // none breaks.
+        assert_eq!(spread.checked + spread.retried_out + spread.orphaned, 100);
         assert!(spread.checked > spread.retried_out, "{} {}", spread.checked, spread.retried_out);
     }
 
