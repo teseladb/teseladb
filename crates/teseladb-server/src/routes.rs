@@ -214,13 +214,19 @@ impl SharedRoutes {
     pub fn publish_catalog(&self, catalog: Arc<teseladb_meta::catalog::Catalog>) {
         let released =
             catalog.archive.values().any(teseladb_meta::archive::ArchiveState::has_released);
-        self.released.store(released, std::sync::atomic::Ordering::Release);
+        self.released.store(released, std::sync::atomic::Ordering::Relaxed);
         replace(&self.catalog, Arc::new(Some(catalog)));
     }
 
     /// Whether some collection of the published catalog has released entries (025 T157).
+    ///
+    /// A relaxed load (MQLR row 14): every MQL read asks it, and while no collection has
+    /// released entries nothing else of the cold tier runs. The flag orders nothing:
+    /// [`SharedRoutes::publish_catalog`] stores it before it publishes the catalog, and a read
+    /// that sees it set takes the catalog through the catalog's own publication.
+    #[inline]
     pub fn any_released(&self) -> bool {
-        self.released.load(std::sync::atomic::Ordering::Acquire)
+        self.released.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Sets the store the reads of released windows take files from; the first one stays.
@@ -479,6 +485,33 @@ mod tests {
             settling: false,
             moved_ms: 0,
         }
+    }
+
+    #[test]
+    fn reads_see_released_entries_only_once_a_published_catalog_has_some() {
+        // MQLR row 14: the one flag every MQL read asks stays off without released entries.
+        use teseladb_meta::archive::{ArchiveState, ManifestEntry};
+        use teseladb_meta::catalog::Catalog;
+        let routes = SharedRoutes::default();
+        assert!(!routes.any_released());
+        let mut catalog = Catalog::default();
+        let mut state = ArchiveState::default();
+        state
+            .entries
+            .insert(1, ManifestEntry { id: 1, released: false, ..ManifestEntry::default() });
+        catalog.archive.insert(7, state.clone());
+        routes.publish_catalog(Arc::new(catalog.clone()));
+        assert!(!routes.any_released(), "entries not released yet");
+        state
+            .entries
+            .insert(2, ManifestEntry { id: 2, released: true, ..ManifestEntry::default() });
+        catalog.archive.insert(7, state);
+        routes.publish_catalog(Arc::new(catalog.clone()));
+        assert!(routes.any_released());
+        assert!(routes.catalog().is_some_and(|c| c.archive[&7].has_released()));
+        catalog.archive.clear();
+        routes.publish_catalog(Arc::new(catalog));
+        assert!(!routes.any_released(), "a catalog without them turns the flag off again");
     }
 
     #[test]
