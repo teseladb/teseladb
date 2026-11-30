@@ -183,6 +183,12 @@ impl FragmentNode {
         StepOptions::of(&self.params).units()
     }
 
+    /// How long one step may last before it counts over budget (`sqlStepBudgetMicros`).
+    #[must_use]
+    pub fn budget(&self) -> Duration {
+        StepOptions::of(&self.params).budget
+    }
+
     /// The node's temporary store, which the fragment's operators spill to; `None` for a node without a data
     /// directory.
     #[must_use]

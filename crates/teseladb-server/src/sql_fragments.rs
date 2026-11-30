@@ -397,10 +397,18 @@ impl FragmentRun {
         };
         let mut budget = Budget::new(units);
         let store = &mut self.store;
+        // The step and what it spills count in the node's metrics as a statement's own steps do (FR-086).
+        let operator = current.stepper.operator(&current.root);
+        let start = std::time::Instant::now();
         let advanced =
             current.stepper.advance(&mut current.root, env, &mut budget, &mut |request| {
+                if let IoRequest::SpillWrite { chunk, .. } = &request {
+                    crate::sql::metrics::spilled(operator, chunk.len() as u64);
+                }
                 store.execute(request)
             })?;
+        let allowed = std::time::Duration::from_micros(units / crate::sql::driver::UNITS_PER_MICRO);
+        crate::sql::metrics::step(operator, start.elapsed(), allowed);
         match advanced {
             Advance::Batch(batch) => {
                 let mut batch = batch;

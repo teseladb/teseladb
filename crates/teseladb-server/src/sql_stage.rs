@@ -29,7 +29,7 @@ use teseladb_sqlexec::error::max_time_expired;
 use teseladb_sqlexec::exchange::{ExchangeReceiver, ExchangeSender, Partitioning};
 use teseladb_sqlexec::fragment_expr::node_functions;
 use teseladb_sqlexec::keyed::{StageSpec, input_schema, stage_operators};
-use teseladb_sqlexec::operator::{FunctionEnv, Inputs, Operator, StatementEnv, Step};
+use teseladb_sqlexec::operator::{FunctionEnv, Inputs, IoRequest, Operator, StatementEnv, Step};
 use teseladb_sqlplan::common::config::ConfigOptions;
 use teseladb_sqlplan::common::{Result, SqlError};
 use teseladb_types::{Bytes, NodeId};
@@ -340,8 +340,16 @@ fn drive(
         let mut parked = finished || !partition.sender.wants_chunks();
         if !parked {
             let mut budget = Budget::new(units);
-            let advanced = stepper
-                .advance(&mut root, &env, &mut budget, &mut |request| store.execute(request))?;
+            // The step and what it spills count in the node's metrics as a statement's own steps do (FR-086).
+            let operator = stepper.operator(&root);
+            let start = Instant::now();
+            let advanced = stepper.advance(&mut root, &env, &mut budget, &mut |request| {
+                if let IoRequest::SpillWrite { chunk, .. } = &request {
+                    crate::sql::metrics::spilled(operator, chunk.len() as u64);
+                }
+                store.execute(request)
+            })?;
+            crate::sql::metrics::step(operator, start.elapsed(), node.budget());
             match advanced {
                 Advance::Batch(batch) => {
                     partition.sender.push(chunk, &batch)?;
