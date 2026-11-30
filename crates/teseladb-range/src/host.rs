@@ -705,6 +705,9 @@ pub struct RangeHost {
     now: Nanos,
     /// The GC thresholds last handed to the LSM (FR-013).
     pub(crate) gc_handed: Option<Vec<(GroupId, Hlc)>>,
+    /// The released windows last handed to the LSM, by range (025 FR-065).
+    pub(crate) released_handed:
+        std::collections::BTreeMap<GroupId, Vec<teseladb_lsm::ReleasedDrop>>,
     /// This replica's sums for the leaders (FR-014).
     pub(crate) reports: Vec<Report>,
     /// The replicas this leader marked for rebuild.
@@ -805,6 +808,7 @@ impl RangeHost {
             wall_ms: 0,
             now: Nanos::ZERO,
             gc_handed: None,
+            released_handed: std::collections::BTreeMap::new(),
             reports: Vec::new(),
             rebuilds: Vec::new(),
             load_split_ops: crate::load::LOAD_SPLIT_OPS,
@@ -1707,6 +1711,7 @@ impl RangeHost {
                 released: l.latches.released(),
                 outside: l.cache.outside(),
                 counts: core.state_machine(*g).and_then(RangeState::shared_counts),
+                archive: core.state_machine(*g).and_then(RangeState::shared_archive),
                 // After the LSM's version above: that version holds every entry up to them.
                 applied: core.state_machine(*g).map_or(ZERO, RangeState::applied_mark),
                 applied_index: core.state_machine(*g).map_or(0, StateMachine::applied_index),
