@@ -8,9 +8,12 @@ use teseladb_columns::compute::kernels::bitwise::{
     bitwise_shift_left_scalar, bitwise_shift_right, bitwise_shift_right_scalar, bitwise_xor,
     bitwise_xor_scalar,
 };
+use teseladb_columns::compute::kernels::boolean::not;
 use teseladb_columns::datatypes::DataType;
+use teseladb_sqlfn::scalar::kernels::regex::explain_regexp_kernel_error;
+use teseladb_sqlfn::scalar::kernels::regexp::{regexp_is_match, regexp_is_match_scalar};
 use teseladb_sqlplan::common::{Result, ScalarValue};
-use teseladb_sqlplan::{not_impl_err, plan_err};
+use teseladb_sqlplan::{exec_err, internal_err, plan_err};
 
 use std::rc::Rc;
 
@@ -134,29 +137,165 @@ create_left_integral_dyn_scalar_kernel!(bitwise_shift_right_dyn_scalar, bitwise_
 create_left_integral_dyn_scalar_kernel!(bitwise_shift_left_dyn_scalar, bitwise_shift_left_scalar);
 
 /// Invoke a compute kernel on a pair of binary data arrays with flags
-/// The match of a regular expression between two columns. The node's engine of regular expressions comes with the
-/// functions (025 FR-012); until it does, the operators `~`, `~*`, `!~` and `!~*` fail with what is missing.
-pub(crate) fn regex_match_dyn(
-    left: &ArrayRef,
-    _right: &ArrayRef,
-    _not_match: bool,
-    _flag: bool,
-) -> Result<ArrayRef> {
-    not_impl_err!(
-        "regular expression match on {}: the engine of regular expressions is not linked",
-        left.data_type()
-    )
+/// Invoke a compute kernel on a pair of binary data arrays with flags
+macro_rules! regexp_is_match_flag {
+    ($LEFT:expr, $RIGHT:expr, $ARRAYTYPE:ident, $NOT:expr, $FLAG:expr) => {{
+        // The analyzer coerces both operands to a common string type, but
+        // expressions that bypass it may still reach here with mismatched
+        // types, which must surface as an error rather than a panic.
+        let Some(ll) = $LEFT.as_any().downcast_ref::<$ARRAYTYPE>() else {
+            return exec_err!(
+                "failed to downcast array to {} for operation 'regex_match_dyn'",
+                stringify!($ARRAYTYPE)
+            );
+        };
+        let Some(rr) = $RIGHT.as_any().downcast_ref::<$ARRAYTYPE>() else {
+            return exec_err!(
+                "failed to downcast array to {} for operation 'regex_match_dyn'",
+                stringify!($ARRAYTYPE)
+            );
+        };
+
+        let flag = if $FLAG { Some($ARRAYTYPE::from(vec!["i"; ll.len()])) } else { None };
+        // The kernel compiles the pattern of each row. A pattern that does
+        // not compile is explained only after the kernel has failed.
+        let mut array = regexp_is_match(ll, rr, flag.as_ref()).map_err(|error| {
+            explain_regexp_kernel_error(
+                operator_name($NOT, $FLAG),
+                error,
+                // The kernel compiles the pattern of a row only if that row
+                // has a value.
+                Some(ll as &dyn Array),
+                rr,
+                flag.as_ref().map(|flag| flag as &dyn Array),
+            )
+        })?;
+        if $NOT {
+            array = not(&array).unwrap();
+        }
+        Ok(Rc::new(array))
+    }};
 }
 
-/// The match of a regular expression against one pattern; see [`regex_match_dyn`].
+pub(crate) fn regex_match_dyn(
+    left: &ArrayRef,
+    right: &ArrayRef,
+    not_match: bool,
+    flag: bool,
+) -> Result<ArrayRef> {
+    match left.data_type() {
+        DataType::Utf8 => {
+            regexp_is_match_flag!(left, right, StringArray, not_match, flag)
+        }
+        DataType::Utf8View => {
+            regexp_is_match_flag!(left, right, StringViewArray, not_match, flag)
+        }
+        DataType::LargeUtf8 => {
+            regexp_is_match_flag!(left, right, LargeStringArray, not_match, flag)
+        }
+        other => {
+            internal_err!("Data type {} not supported for regex_match_dyn on string array", other)
+        }
+    }
+}
+
+/// Invoke a compute kernel on a data array and a scalar value with flag
+macro_rules! regexp_is_match_flag_scalar {
+    ($LEFT:expr, $RIGHT:expr, $ARRAYTYPE:ident, $NOT:expr, $FLAG:expr) => {{
+        let Some(ll) = $LEFT.as_any().downcast_ref::<$ARRAYTYPE>() else {
+            return Some(exec_err!(
+                "failed to downcast array to {} for operation 'regex_match_dyn_scalar'",
+                stringify!($ARRAYTYPE)
+            ));
+        };
+
+        if let Some(Some(string_value)) = $RIGHT.try_as_str() {
+            let flag = $FLAG.then_some("i");
+            match regexp_is_match_scalar(ll, &string_value, flag) {
+                Ok(mut array) => {
+                    if $NOT {
+                        array = not(&array).unwrap();
+                    }
+                    Ok(Rc::new(array))
+                }
+                Err(error) => {
+                    // Describe the scalar pattern and flags as arrays of one
+                    // value, so that the failure is explained the same way as
+                    // on the paths that pass arrays.
+                    let patterns = StringArray::from(vec![string_value]);
+                    let flags = flag.map(|flag| StringArray::from(vec![flag]));
+                    Err(explain_regexp_kernel_error(
+                        operator_name($NOT, $FLAG),
+                        error,
+                        // The kernel compiles the one pattern up front,
+                        // whatever the values are.
+                        None,
+                        &patterns,
+                        flags.as_ref().map(|flags| flags as &dyn Array),
+                    ))
+                }
+            }
+        } else {
+            internal_err!(
+                "failed to cast literal value {} for operation 'regex_match_dyn_scalar'",
+                $RIGHT
+            )
+        }
+    }};
+}
+
 pub(crate) fn regex_match_dyn_scalar(
     left: &dyn Array,
-    _right: &ScalarValue,
-    _not_match: bool,
-    _flag: bool,
+    right: &ScalarValue,
+    not_match: bool,
+    flag: bool,
 ) -> Option<Result<ArrayRef>> {
-    Some(not_impl_err!(
-        "regular expression match on {}: the engine of regular expressions is not linked",
-        left.data_type()
-    ))
+    let result: Result<ArrayRef> = match left.data_type() {
+        DataType::Utf8 => {
+            regexp_is_match_flag_scalar!(left, right, StringArray, not_match, flag)
+        }
+        DataType::Utf8View => {
+            regexp_is_match_flag_scalar!(left, right, StringViewArray, not_match, flag)
+        }
+        DataType::LargeUtf8 => {
+            regexp_is_match_flag_scalar!(left, right, LargeStringArray, not_match, flag)
+        }
+        DataType::Dictionary(_, _) => {
+            let dictionary = left.as_any_dictionary();
+            let values = dictionary.values();
+
+            match values.data_type() {
+                DataType::Utf8 => regexp_is_match_flag_scalar!(values, right, StringArray, not_match, flag),
+                DataType::Utf8View => regexp_is_match_flag_scalar!(values, right, StringViewArray, not_match, flag),
+                DataType::LargeUtf8 => regexp_is_match_flag_scalar!(values, right, LargeStringArray, not_match, flag),
+                other => internal_err!(
+                    "Data type {} not supported as a dictionary value type for operation 'regex_match_dyn_scalar' on string array",
+                    other
+                ),
+            }
+            .and_then(|evaluated_values| {
+                // Expand back to rows while preserving nulls from both keys and values.
+                Ok(teseladb_columns::compute::take(
+                    evaluated_values.as_ref(),
+                    dictionary.keys(),
+                    None,
+                )?)
+            })
+        }
+        other => internal_err!(
+            "Data type {} not supported for operation 'regex_match_dyn_scalar' on string array",
+            other
+        ),
+    };
+    Some(result)
+}
+
+/// The SQL spelling of the operator, for error messages.
+fn operator_name(not_match: bool, case_insensitive: bool) -> &'static str {
+    match (not_match, case_insensitive) {
+        (false, false) => "~",
+        (false, true) => "~*",
+        (true, false) => "!~",
+        (true, true) => "!~*",
+    }
 }

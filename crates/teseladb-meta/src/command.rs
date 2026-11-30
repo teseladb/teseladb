@@ -845,8 +845,13 @@ pub fn encode_restore(
         s.security.encode_keys(e);
         // The archive's manifests (025 FR-068) after them, only when there are some: a backup
         // without archive is written as before it. A backup always carries its security.
-        if catalog.has_archive() {
+        // The SQL schemas (025 FR-019) after the archive, which is then written even empty.
+        let schemas = !catalog.sql_schemas.is_empty();
+        if catalog.has_archive() || schemas {
             catalog.encode_archive(e);
+        }
+        if schemas {
+            catalog.encode_sql_schemas(e);
         }
     }
 }
@@ -866,6 +871,9 @@ pub fn decode_restore(
     security.decode_keys(d)?;
     if d.remaining() > 0 {
         catalog.decode_archive(d)?;
+    }
+    if d.remaining() > 0 {
+        catalog.decode_sql_schemas(d)?;
     }
     Ok((catalog, indexes, Some(RestoredSecurity { tenants, security })))
 }

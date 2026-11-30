@@ -149,7 +149,8 @@ pub fn qualified_command(tenant: u32, cmd: &CatalogCommand) -> CatalogCommand {
         c @ (CatalogCommand::AddFieldNames { .. }
         | CatalogCommand::SetArchiveRule { .. }
         | CatalogCommand::ArchiveManifestAdd { .. }
-        | CatalogCommand::ArchiveManifestRemove { .. }) => c.clone(),
+        | CatalogCommand::ArchiveManifestRemove { .. }
+        | CatalogCommand::SetSqlSchema { .. }) => c.clone(),
     }
 }
 

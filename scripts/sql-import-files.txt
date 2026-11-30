@@ -193,8 +193,6 @@ brought	crates/teseladb-sqlexec/src/physical_expr/expressions/case/literal_looku
 brought	crates/teseladb-sqlexec/src/physical_expr/expressions/case/literal_lookup_table/bytes_like_lookup_table.rs
 brought	crates/teseladb-sqlexec/src/physical_expr/expressions/case/literal_lookup_table/mod.rs
 brought	crates/teseladb-sqlexec/src/physical_expr/expressions/case/literal_lookup_table/primitive_lookup_table.rs
-brought	crates/teseladb-sqlexec/src/physical_expr/expressions/cast.rs
-brought	crates/teseladb-sqlexec/src/physical_expr/expressions/column.rs
 brought	crates/teseladb-sqlexec/src/physical_expr/expressions/in_list.rs
 brought	crates/teseladb-sqlexec/src/physical_expr/expressions/in_list/array_static_filter.rs
 brought	crates/teseladb-sqlexec/src/physical_expr/expressions/in_list/branchless_filter.rs
@@ -210,7 +208,6 @@ brought	crates/teseladb-sqlexec/src/physical_expr/expressions/is_null.rs
 brought	crates/teseladb-sqlexec/src/physical_expr/expressions/lambda.rs
 brought	crates/teseladb-sqlexec/src/physical_expr/expressions/lambda_variable.rs
 brought	crates/teseladb-sqlexec/src/physical_expr/expressions/like.rs
-brought	crates/teseladb-sqlexec/src/physical_expr/expressions/literal.rs
 brought	crates/teseladb-sqlexec/src/physical_expr/expressions/mod.rs
 brought	crates/teseladb-sqlexec/src/physical_expr/expressions/negative.rs
 brought	crates/teseladb-sqlexec/src/physical_expr/expressions/no_op.rs
@@ -778,6 +775,9 @@ own	crates/teseladb-sqlexec/src/exchange/receiver.rs
 own	crates/teseladb-sqlexec/src/exchange/sender.rs
 own	crates/teseladb-sqlexec/src/filter.rs
 own	crates/teseladb-sqlexec/src/fragment.rs
+own	crates/teseladb-sqlexec/src/join/hash.rs
+own	crates/teseladb-sqlexec/src/join/mod.rs
+own	crates/teseladb-sqlexec/src/join/nested_loop.rs
 own	crates/teseladb-sqlexec/src/lib.rs
 own	crates/teseladb-sqlexec/src/operator.rs
 own	crates/teseladb-sqlexec/src/project.rs

@@ -126,6 +126,35 @@ impl ScalarFunctionExpr {
         &self.config_options
     }
 
+    /// Returns whether this function expression's argument types and literal
+    /// values have been audited as candidates for range-key locality analysis.
+    ///
+    /// See [`ScalarUDFImpl::supports_range_key_locality_analysis`] for the safety
+    /// requirements.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the range-key locality analysis of the optimizer reads it; its tests do here"
+        )
+    )]
+    pub(crate) fn supports_range_key_locality_analysis(
+        &self,
+        input_schema: &Schema,
+    ) -> Result<bool> {
+        let argument_types = self
+            .args
+            .iter()
+            .map(|argument| argument.data_type(input_schema))
+            .collect::<Result<Vec<_>>>()?;
+        let literal_arguments = self
+            .args
+            .iter()
+            .map(|argument| argument.downcast_ref::<Literal>().map(Literal::value))
+            .collect::<Vec<_>>();
+        Ok(self.fun.supports_range_key_locality_analysis(&argument_types, &literal_arguments))
+    }
+
     /// Given an arbitrary PhysicalExpr attempt to downcast it to a ScalarFunctionExpr
     /// and verify that its inner function is of type T.
     /// If the downcast fails, or the function is not of type T, returns `None`.
@@ -316,7 +345,7 @@ impl PhysicalExpr for ScalarFunctionExpr {
 mod tests {
     use super::*;
     use crate::physical_expr::expressions::Column;
-    use teseladb_columns::datatypes::{Field, TimeUnit};
+    use teseladb_columns::datatypes::{Field, IntervalUnit, TimeUnit};
     use teseladb_sqlplan::expr::sort_properties::SortProperties;
     use teseladb_sqlplan::expr::{ScalarUDFImpl, Signature};
     use teseladb_sqlplan::physical_common::physical_expr::is_volatile;
@@ -530,5 +559,180 @@ mod tests {
         assert!(!stable_expr.is_volatile_node());
         let stable_arc: Rc<dyn PhysicalExpr> = Rc::new(stable_expr);
         assert!(!is_volatile(&stable_arc));
+    }
+
+    /// Builds `date_bin(stride, ts)` and checks whether locality analysis is allowed.
+    fn date_bin_supports_locality_with_stride(
+        function: Rc<ScalarUDF>,
+        stride: Rc<dyn PhysicalExpr>,
+    ) -> Result<bool> {
+        let schema = Schema::new(vec![
+            Field::new("stride", DataType::Interval(IntervalUnit::MonthDayNano), true),
+            Field::new("ts", DataType::Timestamp(TimeUnit::Nanosecond, None), true),
+        ]);
+        let expr = ScalarFunctionExpr::try_new(
+            function,
+            vec![stride, Rc::new(Column::new("ts", 1))],
+            &schema,
+            Rc::new(ConfigOptions::default()),
+        )?;
+        expr.supports_range_key_locality_analysis(&schema)
+    }
+
+    #[test]
+    fn range_key_locality_analysis_receives_literal_values() -> Result<()> {
+        let function = teseladb_sqlfn::scalar::datetime::date_bin();
+        let hour = Rc::new(Literal::new(ScalarValue::new_interval_mdn(0, 0, 3_600_000_000_000)));
+        let month = Rc::new(Literal::new(ScalarValue::new_interval_mdn(1, 0, 0)));
+
+        assert!(date_bin_supports_locality_with_stride(Rc::clone(&function), hour)?);
+        assert!(!date_bin_supports_locality_with_stride(function, month)?);
+        Ok(())
+    }
+
+    #[test]
+    fn range_key_locality_analysis_preserves_aliases() -> Result<()> {
+        let date_bin = teseladb_sqlfn::scalar::datetime::date_bin();
+        let function = Rc::new(date_bin.as_ref().clone().with_aliases(["date_bin_alias"]));
+        let hour = Rc::new(Literal::new(ScalarValue::new_interval_mdn(0, 0, 3_600_000_000_000)));
+        let month = Rc::new(Literal::new(ScalarValue::new_interval_mdn(1, 0, 0)));
+
+        assert!(date_bin_supports_locality_with_stride(Rc::clone(&function), hour)?);
+        assert!(!date_bin_supports_locality_with_stride(function, month)?);
+        Ok(())
+    }
+
+    #[test]
+    fn range_key_locality_analysis_rejects_non_literal_parameters() -> Result<()> {
+        use crate::physical_expr::expressions::CastExpr;
+
+        let function = teseladb_sqlfn::scalar::datetime::date_bin();
+        let column = Rc::new(Column::new("stride", 0));
+        let hour = Rc::new(Literal::new(ScalarValue::new_interval_mdn(0, 0, 3_600_000_000_000)));
+        let cast =
+            Rc::new(CastExpr::new(hour, DataType::Interval(IntervalUnit::MonthDayNano), None));
+
+        assert!(!date_bin_supports_locality_with_stride(Rc::clone(&function), column)?);
+        assert!(!date_bin_supports_locality_with_stride(function, cast)?);
+        Ok(())
+    }
+
+    #[test]
+    fn range_key_locality_analysis_accepts_date_trunc() -> Result<()> {
+        let schema = Schema::new(vec![Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Nanosecond, None),
+            true,
+        )]);
+        let expr = ScalarFunctionExpr::try_new(
+            teseladb_sqlfn::scalar::datetime::date_trunc(),
+            vec![Rc::new(Literal::new(ScalarValue::from("hour"))), Rc::new(Column::new("ts", 0))],
+            &schema,
+            Rc::new(ConfigOptions::default()),
+        )?;
+        assert!(expr.supports_range_key_locality_analysis(&schema)?);
+        Ok(())
+    }
+
+    #[test]
+    fn datetime_properties_use_resolved_return_types() {
+        use teseladb_sqlfn::scalar::datetime::date_bin::DateBinFunc;
+        use teseladb_sqlfn::scalar::datetime::from_unixtime::FromUnixtimeFunc;
+
+        for source_type in [
+            DataType::Timestamp(TimeUnit::Second, None),
+            DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+            DataType::Time32(TimeUnit::Millisecond),
+            DataType::Time64(TimeUnit::Microsecond),
+        ] {
+            let expr = ScalarFunctionExpr::try_new(
+                Rc::new(ScalarUDF::from(DateBinFunc::new())),
+                vec![
+                    Rc::new(Literal::new(ScalarValue::new_interval_mdn(0, 0, 60_000_000_000))),
+                    Rc::new(Column::new("ts", 0)),
+                ],
+                &Schema::new(vec![Field::new("ts", source_type.clone(), true)]),
+                Rc::new(ConfigOptions::default()),
+            )
+            .unwrap();
+            let properties = expr
+                .get_properties(&[
+                    ExprProperties::new_unknown().with_order(SortProperties::Singleton),
+                    ExprProperties::new_unknown()
+                        .with_range(Interval::make_unbounded(&source_type).unwrap()),
+                ])
+                .unwrap();
+            assert_eq!(properties.range, Interval::make_unbounded(&source_type).unwrap());
+        }
+
+        for (session_tz, explicit_tz, expected_tz) in [
+            (None, None, None),
+            (Some("America/Denver"), None, Some("America/Denver")),
+            (Some("America/Denver"), Some("America/Goose_Bay"), Some("America/Goose_Bay")),
+        ] {
+            let mut config = ConfigOptions::default();
+            config.execution.time_zone = session_tz.map(|tz| tz.parse().unwrap());
+            let udf = FromUnixtimeFunc::new_with_config(&config);
+            let mut args: Vec<Rc<dyn PhysicalExpr>> = vec![Rc::new(Column::new("c", 0))];
+            if let Some(tz) = explicit_tz {
+                args.push(Rc::new(Literal::new(ScalarValue::from(tz))));
+            }
+            let children = vec![ExprProperties::new_unknown(); args.len()];
+            let expr = ScalarFunctionExpr::try_new(
+                Rc::new(ScalarUDF::from(udf)),
+                args,
+                &Schema::new(vec![Field::new("c", DataType::Int64, true)]),
+                Rc::new(config),
+            )
+            .unwrap();
+            // The literal's timezone was resolved during construction, even
+            // though the child intervals here contain no value information.
+            let expected = DataType::Timestamp(TimeUnit::Second, expected_tz.map(Into::into));
+            assert_eq!(
+                expr.get_properties(&children).unwrap().range,
+                Interval::make_unbounded(&expected).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn checked_time_arithmetic_uses_recovered_function_type() -> Result<()> {
+        use crate::physical_expr::expressions::BinaryExpr;
+        use teseladb_columns::compute::SortOptions;
+        use teseladb_sqlfn::scalar::datetime::date_trunc::DateTruncFunc;
+        use teseladb_sqlplan::expr::Operator;
+
+        let time_type = DataType::Time64(TimeUnit::Nanosecond);
+        let precision = Rc::new(Literal::new(ScalarValue::from("hour")));
+        let precision_properties = precision.get_properties(&[])?;
+        let date_trunc = ScalarFunctionExpr::try_new(
+            Rc::new(ScalarUDF::from(DateTruncFunc::new())),
+            vec![precision, Rc::new(Column::new("t", 0))],
+            &Schema::new(vec![Field::new("t", time_type.clone(), true)]),
+            Rc::new(ConfigOptions::default()),
+        )?;
+        let time_properties = ExprProperties::new_unknown()
+            .with_order(SortProperties::Ordered(SortOptions::default()))
+            .with_range(Interval::make_unbounded(&time_type)?);
+        let truncated_properties =
+            date_trunc.get_properties(&[precision_properties, time_properties])?;
+        assert_eq!(truncated_properties.range, Interval::make_unbounded(&time_type)?);
+        assert_eq!(
+            truncated_properties.sort_properties,
+            SortProperties::Ordered(SortOptions::default())
+        );
+        let interval =
+            Rc::new(Literal::new(ScalarValue::new_interval_mdn(0, 0, 7_200_000_000_000)));
+        let interval_properties = interval.get_properties(&[])?;
+        let shifted = BinaryExpr::new(Rc::new(date_trunc), Operator::Plus, interval)
+            .with_fail_on_overflow(true);
+
+        // Checked arithmetic still wraps time-of-day across midnight. Recovering
+        // the function's type is necessary to recognize this non-monotonic case.
+        assert_eq!(
+            shifted.get_properties(&[truncated_properties, interval_properties])?.sort_properties,
+            SortProperties::Unordered
+        );
+        Ok(())
     }
 }

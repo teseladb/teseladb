@@ -11,6 +11,7 @@ pub mod error;
 pub mod exchange;
 pub mod filter;
 pub mod fragment;
+pub mod join;
 pub mod operator;
 /// The physical expressions: what gives a value for each row of a batch, and the aggregates and window functions over them.
 pub mod physical_expr;

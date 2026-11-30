@@ -92,6 +92,7 @@ dependencies = [
 name = "teseladb-compress"
 version = "0.1.0"
 dependencies = [
+ "teseladb-hash",
  "teseladb-types",
 ]
 
@@ -354,6 +355,7 @@ name = "teseladb-rest"
 version = "0.1.0"
 dependencies = [
  "teseladb-bson",
+ "teseladb-columns",
  "teseladb-hash",
  "teseladb-http",
  "teseladb-json",
@@ -466,7 +468,10 @@ dependencies = [
  "teseladb-bson",
  "teseladb-columns",
  "teseladb-hash",
+ "teseladb-meta",
  "teseladb-sqlexec",
+ "teseladb-sqlfn",
+ "teseladb-sqlparse",
  "teseladb-sqlplan",
 ]
 
@@ -477,6 +482,8 @@ dependencies = [
  "teseladb-bson",
  "teseladb-columns",
  "teseladb-hash",
+ "teseladb-mql",
+ "teseladb-sqlfn",
  "teseladb-sqlplan",
  "teseladb-sqltest",
 ]

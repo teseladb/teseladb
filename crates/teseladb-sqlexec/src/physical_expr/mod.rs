@@ -34,6 +34,7 @@ pub mod execution_props {
     pub use teseladb_sqlplan::expr::var_provider::{VarProvider, VarType};
 }
 
+pub use aggregate::groups_accumulator::{GroupsAccumulatorAdapter, NullState};
 pub use physical_expr::{
     add_offset_to_expr, add_offset_to_physical_sort_exprs, create_lex_ordering, create_ordering,
     create_physical_sort_expr, create_physical_sort_exprs, physical_exprs_bag_equal,

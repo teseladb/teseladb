@@ -26,7 +26,10 @@ use crate::security::{Principal, Security, SecurityError};
 use crate::tenants::Tenants;
 
 /// Version of the snapshot format (20: when each range was last split or moved, 018 FR-017).
-pub const SNAPSHOT_VERSION: u8 = 23;
+pub const SNAPSHOT_VERSION: u8 = 24;
+/// The snapshot before the SQL schemas of 025 (30-11-2026, FR-019), still read and written while
+/// some node runs it: no collection has a SQL schema record.
+pub const SNAPSHOT_VERSION_WITHOUT_SQL_SCHEMAS: u8 = 23;
 /// The snapshot before the archive of 025 (30-11-2026: rules, manifests and the tenants' archive
 /// switch), still read and written while some node runs it: no collection has an archive.
 pub const SNAPSHOT_VERSION_WITHOUT_ARCHIVE: u8 = 22;
@@ -636,7 +639,10 @@ impl Group0Sm {
             // The archive and SQL switches only go into a snapshot every node reads (025 FR-079).
             Group0Command::SetTenantLimits { limits, .. }
                 if (limits.archive_enabled || !limits.sql_enabled)
-                    && !crate::node_versions::all_run(self, SNAPSHOT_VERSION) =>
+                    && !crate::node_versions::all_run(
+                        self,
+                        SNAPSHOT_VERSION_WITHOUT_SQL_SCHEMAS,
+                    ) =>
             {
                 Err(Group0Error::NotEveryNodeRunsIt)
             }
@@ -778,7 +784,8 @@ impl Group0Sm {
             return Err(Group0Error::NotEmpty);
         }
         let needs = match (catalog.has_archive(), security.is_some()) {
-            (true, _) => Some(SNAPSHOT_VERSION),
+            _ if !catalog.sql_schemas.is_empty() => Some(SNAPSHOT_VERSION),
+            (true, _) => Some(SNAPSHOT_VERSION_WITHOUT_SQL_SCHEMAS),
             (false, true) => Some(SNAPSHOT_VERSION_WITHOUT_ARCHIVE),
             (false, false) => None,
         };
@@ -896,6 +903,9 @@ impl Group0Sm {
         if version > SNAPSHOT_VERSION_WITHOUT_ARCHIVE {
             self.catalog.encode_archive(&mut e);
         }
+        if version > SNAPSHOT_VERSION_WITHOUT_SQL_SCHEMAS {
+            self.catalog.encode_sql_schemas(&mut e);
+        }
         e.finish()
     }
 
@@ -985,6 +995,9 @@ impl Group0Sm {
         }
         if version > SNAPSHOT_VERSION_WITHOUT_ARCHIVE {
             Arc::make_mut(&mut sm.catalog).decode_archive(&mut d)?;
+        }
+        if version > SNAPSHOT_VERSION_WITHOUT_SQL_SCHEMAS {
+            Arc::make_mut(&mut sm.catalog).decode_sql_schemas(&mut d)?;
         }
         d.finish()?;
         Ok(sm)
