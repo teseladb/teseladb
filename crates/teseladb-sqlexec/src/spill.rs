@@ -132,7 +132,9 @@ pub fn io_failure(result: IoResult) -> SqlError {
     }
 }
 
-/// Reads a file of the temporary store back as batches, one chunk per request.
+/// Reads a file of the temporary store back as batches, one chunk per request, and at most
+/// [`SpillReader::set_max_rows`] rows per batch: the rows of a chunk not given yet come out at the next calls, before
+/// the next chunk is read, so a step decodes no more rows than its budget pays for.
 #[derive(Debug)]
 pub struct SpillReader {
     file: SpillFile,
@@ -140,6 +142,9 @@ pub struct SpillReader {
     next: u32,
     waiting: bool,
     carry: Vec<u8>,
+    /// The bytes of `carry` already given as rows.
+    consumed: usize,
+    max_rows: usize,
     deleted: bool,
 }
 
@@ -157,7 +162,21 @@ pub enum ReadStep {
 impl SpillReader {
     /// A reader of the `chunks` chunks of `file`.
     pub fn new(file: SpillFile, chunks: u32) -> Self {
-        Self { file, chunks, next: 0, waiting: false, carry: Vec::new(), deleted: false }
+        Self {
+            file,
+            chunks,
+            next: 0,
+            waiting: false,
+            carry: Vec::new(),
+            consumed: 0,
+            max_rows: usize::MAX,
+            deleted: false,
+        }
+    }
+
+    /// The most rows the next batches give, at least one.
+    pub fn set_max_rows(&mut self, rows: usize) {
+        self.max_rows = rows.max(1);
     }
 
     /// Takes the result of the last request and gives what comes next.
@@ -167,7 +186,11 @@ impl SpillReader {
             match result {
                 Some(IoResult::Bytes(bytes)) => {
                     self.next += 1;
-                    return Ok(ReadStep::Batch(self.decode(codec, &bytes)?));
+                    // Only the bytes of a row cut by the end of the last chunk are left: moving them is cheap.
+                    self.carry.drain(..self.consumed);
+                    self.consumed = 0;
+                    self.carry.extend_from_slice(&bytes);
+                    return Ok(ReadStep::Batch(self.decode(codec)?));
                 }
                 Some(IoResult::Deleted) => {
                     self.deleted = true;
@@ -180,21 +203,25 @@ impl SpillReader {
         if self.deleted {
             return Ok(ReadStep::Done);
         }
+        // The rows of the last chunk not given yet come before the next chunk.
+        if let Some(batch) = self.decode(codec)? {
+            return Ok(ReadStep::Batch(Some(batch)));
+        }
         self.waiting = true;
         if self.next < self.chunks {
             return Ok(ReadStep::Io(IoRequest::SpillRead { file: self.file, chunk: self.next }));
         }
-        if !self.carry.is_empty() {
+        if self.consumed < self.carry.len() {
             return Err(error::internal("a spill file ends in the middle of a row"));
         }
         Ok(ReadStep::Io(IoRequest::SpillDelete { file: self.file }))
     }
 
-    fn decode(&mut self, codec: &SpillCodec, bytes: &[u8]) -> Result<Option<RecordBatch>> {
-        self.carry.extend_from_slice(bytes);
+    /// The next rows of `carry`, at most `max_rows`, if a whole one is there.
+    fn decode(&mut self, codec: &SpillCodec) -> Result<Option<RecordBatch>> {
         let mut rows = Vec::new();
-        let mut at = 0;
-        while self.carry.len() - at >= 4 {
+        let mut at = self.consumed;
+        while self.carry.len() - at >= 4 && rows.len() < self.max_rows {
             let len = u32::from_le_bytes([
                 self.carry[at],
                 self.carry[at + 1],
@@ -212,7 +239,7 @@ impl SpillReader {
         }
         let slices: Vec<&[u8]> = rows.iter().map(|range| &self.carry[range.clone()]).collect();
         let batch = codec.decode_rows(&slices)?;
-        self.carry.drain(..at);
+        self.consumed = at;
         Ok(Some(batch))
     }
 }
@@ -243,6 +270,13 @@ mod tests {
     }
 
     fn round_trip(original: &RecordBatch) -> (Vec<RecordBatch>, MemorySpillStore) {
+        round_trip_by(original, usize::MAX)
+    }
+
+    fn round_trip_by(
+        original: &RecordBatch,
+        max_rows: usize,
+    ) -> (Vec<RecordBatch>, MemorySpillStore) {
         let codec = SpillCodec::try_new(original.schema()).expect("a codec");
         let mut bytes = Vec::new();
         codec.encode_into(original, &mut bytes).expect("encodes");
@@ -254,6 +288,7 @@ mod tests {
             result = Some(store.execute(request));
         }
         let mut reader = SpillReader::new(SpillFile(3), writer.chunks_of(SpillFile(3)));
+        reader.set_max_rows(max_rows);
         let mut out = Vec::new();
         let mut result = None;
         loop {
@@ -274,6 +309,17 @@ mod tests {
         let back = teseladb_columns::compute::concat_batches(&schema, &out).expect("concat");
         assert_eq!(back, original);
         assert_eq!(store.open_files(), 0, "the file is removed once read");
+    }
+
+    #[test]
+    fn a_chunk_is_read_back_in_batches_of_at_most_the_rows_asked_for() {
+        let original = batch(100_000, "row ");
+        let (out, store) = round_trip_by(&original, 7);
+        assert!(out.iter().all(|batch| batch.num_rows() <= 7));
+        let back =
+            teseladb_columns::compute::concat_batches(&original.schema(), &out).expect("concat");
+        assert_eq!(back, original);
+        assert_eq!(store.open_files(), 0);
     }
 
     #[test]

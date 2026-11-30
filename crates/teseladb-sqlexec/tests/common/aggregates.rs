@@ -13,6 +13,16 @@ use teseladb_sqlplan::expr::{
     Accumulator, AggregateUDF, AggregateUDFImpl, EmitTo, GroupsAccumulator, Signature, Volatility,
 };
 
+thread_local! {
+    static MOVED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The group states the test accumulators of this thread moved when giving groups, since the last call; what giving
+/// the first groups of an accumulator costs is moving every group it still holds.
+pub fn take_moved() -> u64 {
+    MOVED.with(|moved| moved.replace(0))
+}
+
 /// Whether `test_sum` adds the values or `test_count` counts them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -107,6 +117,8 @@ impl TestGroups {
     }
 
     fn emit(&mut self, emit_to: EmitTo) -> ArrayRef {
+        // Giving the first groups moves the rest to the front; giving all of them moves each once.
+        MOVED.with(|moved| moved.set(moved.get() + self.values.len() as u64));
         let taken = emit_to.take_needed(&mut self.values);
         Rc::new(Int64Array::from(taken))
     }

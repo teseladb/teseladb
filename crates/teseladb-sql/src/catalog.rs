@@ -24,6 +24,9 @@ use crate::types::DATE_ZONE;
 /// The least time between two samples of one collection, in milliseconds.
 pub const RESAMPLE_INTERVAL_MS: u64 = 60_000;
 
+/// The schema of the BI protocol's catalogue, whose tables are also found without it.
+const PG_CATALOG_SCHEMA: &str = "pg_catalog";
+
 /// A table: a collection or a view of a database.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TableName {
@@ -255,16 +258,25 @@ pub struct StatementCatalog {
     database: String,
     tables: BTreeMap<TableName, Rc<dyn TableSource>>,
     functions: Rc<Functions>,
+    /// Functions of this statement only, such as those of the introspection, whose values are the session's.
+    statement_functions: BTreeMap<String, Rc<ScalarUDF>>,
     options: ConfigOptions,
 }
 
 impl StatementCatalog {
+    /// Adds a function of this statement only; it hides a function of the node with its name.
+    pub fn with_function(mut self, function: Rc<ScalarUDF>) -> Self {
+        self.statement_functions.insert(function.name().to_lowercase(), function);
+        self
+    }
+
     /// The catalogue of a statement of a session whose default database is `database`, still without tables.
     pub fn new(database: impl Into<String>) -> Self {
         Self {
             database: database.into(),
             tables: BTreeMap::new(),
             functions: FUNCTIONS.with(Rc::clone),
+            statement_functions: BTreeMap::new(),
             options: ConfigOptions::default(),
         }
     }
@@ -294,8 +306,14 @@ impl StatementCatalog {
 impl ContextProvider for StatementCatalog {
     fn get_table_source(&self, name: TableReference) -> PlanResult<Rc<dyn TableSource>> {
         let table = self.name_of(&name);
+        // The tools of the BI protocol name the tables of its catalogue without their schema.
+        let catalogue = || match name.schema() {
+            None => self.tables.get(&TableName::new(PG_CATALOG_SCHEMA, name.table())),
+            Some(_) => None,
+        };
         self.tables
             .get(&table)
+            .or_else(catalogue)
             .cloned()
             .ok_or_else(|| SqlError::Plan(format!("table '{}' not found", table.namespace())))
     }
@@ -305,7 +323,9 @@ impl ContextProvider for StatementCatalog {
     }
 
     fn get_function_meta(&self, name: &str) -> Option<Rc<ScalarUDF>> {
-        self.functions.scalars.get(name).cloned()
+        // The tools of the BI protocol qualify the functions of its catalogue with its schema.
+        let name = name.strip_prefix("pg_catalog.").unwrap_or(name);
+        self.statement_functions.get(name).or_else(|| self.functions.scalars.get(name)).cloned()
     }
 
     fn get_higher_order_meta(&self, _name: &str) -> Option<Rc<HigherOrderUDF>> {
@@ -329,7 +349,9 @@ impl ContextProvider for StatementCatalog {
     }
 
     fn udf_names(&self) -> Vec<String> {
-        self.functions.scalars.keys().cloned().collect()
+        let mut names: Vec<String> = self.functions.scalars.keys().cloned().collect();
+        names.extend(self.statement_functions.keys().cloned());
+        names
     }
 
     fn higher_order_function_names(&self) -> Vec<String> {

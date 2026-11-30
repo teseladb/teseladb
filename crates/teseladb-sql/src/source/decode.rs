@@ -1,0 +1,474 @@
+//! The batches of a scan: a column block cell by cell, a document against the schema.
+//!
+//! A subdocument is a `Struct` built field by field, from the document or from the columns of its nested paths. In
+//! both it is NULL when none of the schema's fields below it holds a value, so a batch is the same whichever way its
+//! rows came: a column block does not say whether a document held a subdocument with none of those fields.
+
+use std::fmt;
+use std::rc::Rc;
+
+use teseladb_bson::{RawDoc, RawValue};
+use teseladb_columns::array::{
+    ArrayRef, BinaryBuilder, BooleanArray, Decimal128Array, FixedSizeBinaryArray, Float64Array,
+    Int64Array, ListArray, RecordBatch, RecordBatchOptions, StringBuilder, StructArray,
+    TimestampMillisecondArray, new_null_array,
+};
+use teseladb_columns::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
+use teseladb_columns::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
+use teseladb_keys::columns::{ColumnsView, path_key};
+
+use super::leaf_paths;
+use crate::schema::DOC_COLUMN;
+
+/// Why a piece of a scan cannot become a batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SourceError {
+    /// A column block was given for a projection with `_doc`: the scan should have read documents.
+    WholeDocument,
+    /// A column block keeps no column for this field or nested path: the scan should have read documents.
+    NoColumn(String),
+    /// A document's bytes are not BSON.
+    BadDocument,
+    /// The arrays do not make a batch of the schema.
+    Batch(String),
+}
+
+impl fmt::Display for SourceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WholeDocument => write!(f, "a column block has no whole document"),
+            Self::NoColumn(name) => write!(f, "a column block has no column for {name:?}"),
+            Self::BadDocument => write!(f, "a stored document is not BSON"),
+            Self::Batch(why) => write!(f, "the rows do not make a batch: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for SourceError {}
+
+/// The values of one column gathered for a batch.
+#[derive(Debug)]
+enum Values {
+    Int64(Vec<Option<i64>>),
+    Float64(Vec<Option<f64>>),
+    /// Texts, appended to one buffer.
+    Utf8(StringBuilder),
+    Boolean(Vec<Option<bool>>),
+    Timestamp(Vec<Option<i64>>),
+    ObjectId(Vec<Option<[u8; 12]>>),
+    /// Binaries, appended to one buffer.
+    Binary(BinaryBuilder),
+    Decimal(Vec<Option<i128>>),
+    /// A subdocument: the values of each of its fields and whether each row holds one.
+    Struct {
+        children: Vec<Values>,
+        valid: Vec<bool>,
+    },
+    /// An array, kept as the bytes BSON stores it in until the batch is made.
+    List(Vec<Option<Vec<u8>>>),
+    /// The whole document, its bytes appended to one buffer.
+    Doc(BinaryBuilder),
+}
+
+/// What adding one value did: the values that did not fit, and whether it gave a value that is not NULL.
+#[derive(Debug, Clone, Copy, Default)]
+struct Pushed {
+    mismatches: u64,
+    some: bool,
+}
+
+impl Pushed {
+    const NULL: Pushed = Pushed { mismatches: 0, some: false };
+
+    /// A value converted, or one present that did not convert.
+    fn of(converted: bool, present: bool) -> Self {
+        Pushed { mismatches: u64::from(present && !converted), some: converted }
+    }
+}
+
+/// Turns the pieces of a scan into a batch of the projected columns.
+#[derive(Debug)]
+pub struct BatchDecoder {
+    schema: SchemaRef,
+    columns: Vec<Values>,
+    rows: usize,
+    mismatches: u64,
+}
+
+impl BatchDecoder {
+    /// A decoder of the columns `projection` (indexes into `schema`; none is all of them).
+    pub fn new(schema: SchemaRef, projection: Option<&[usize]>) -> Self {
+        let schema = match projection {
+            Some(indexes) => Rc::new(Schema::new(
+                indexes.iter().map(|&i| schema.field(i).clone()).collect::<Vec<_>>(),
+            )),
+            None => schema,
+        };
+        let columns = schema.fields().iter().map(column_values).collect();
+        Self { schema, columns, rows: 0, mismatches: 0 }
+    }
+
+    /// The values that did not fit their column so far.
+    pub fn mismatches(&self) -> u64 {
+        self.mismatches
+    }
+
+    /// The rows gathered so far.
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Adds a stored document, read against the schema.
+    pub fn push_row(&mut self, document: &[u8]) -> Result<(), SourceError> {
+        let doc = RawDoc::from_bytes(document).map_err(|_| SourceError::BadDocument)?;
+        for (field, values) in self.schema.fields().iter().zip(self.columns.iter_mut()) {
+            if let Values::Doc(docs) = values {
+                docs.append_value(document);
+                continue;
+            }
+            self.mismatches += push(values, field.data_type(), doc.get(field.name())).mismatches;
+        }
+        self.rows += 1;
+        Ok(())
+    }
+
+    /// Adds the documents of a column block, cell by cell, without reading the documents. A subdocument comes from
+    /// the columns of its nested paths.
+    pub fn push_columns(&mut self, view: &ColumnsView<'_>) -> Result<(), SourceError> {
+        // Every column is checked before any is added, so a refused block leaves the decoder as it was.
+        for field in self.schema.fields().iter() {
+            let mut paths = Vec::new();
+            if field.name() == DOC_COLUMN
+                || !leaf_paths(field, &mut vec![field.name().as_str()], &mut paths)
+            {
+                return Err(match field.name() == DOC_COLUMN {
+                    true => SourceError::WholeDocument,
+                    false => SourceError::NoColumn(field.name().clone()),
+                });
+            }
+            if let Some(path) = paths.into_iter().find(|path| view.cells(path).is_none()) {
+                return Err(SourceError::NoColumn(path.replace('\0', ".")));
+            }
+        }
+        for (field, values) in self.schema.fields().iter().zip(self.columns.iter_mut()) {
+            let mut steps = vec![field.name().as_str()];
+            push_cells(values, field, &mut steps, view, &mut self.mismatches);
+        }
+        self.rows += view.docs();
+        Ok(())
+    }
+
+    /// The batch of the rows gathered; the decoder starts again empty.
+    pub fn finish(&mut self) -> Result<RecordBatch, SourceError> {
+        let fields: Vec<FieldRef> = self.schema.fields().iter().cloned().collect();
+        let mut arrays = Vec::with_capacity(fields.len());
+        for (field, values) in fields.iter().zip(self.columns.iter_mut()) {
+            let taken = std::mem::replace(values, column_values(field));
+            arrays.push(array_of(field.data_type(), taken, &mut self.mismatches)?);
+        }
+        let options = RecordBatchOptions::new().with_row_count(Some(self.rows));
+        self.rows = 0;
+        RecordBatch::try_new_with_options(Rc::clone(&self.schema), arrays, &options)
+            .map_err(|e| SourceError::Batch(e.to_string()))
+    }
+}
+
+/// Adds the cells of `field`, reached by `steps`, for each document of `view`; for each document, whether it gave a
+/// value that is not NULL. The columns were checked to be there.
+fn push_cells<'a>(
+    values: &mut Values,
+    field: &'a Field,
+    steps: &mut Vec<&'a str>,
+    view: &ColumnsView<'_>,
+    mismatches: &mut u64,
+) -> Vec<bool> {
+    if let (Values::Struct { children, valid }, DataType::Struct(fields)) =
+        (&mut *values, field.data_type())
+    {
+        let mut some = vec![false; view.docs()];
+        for (child, child_field) in children.iter_mut().zip(fields.iter()) {
+            steps.push(child_field.name());
+            let child_some = push_cells(child, child_field, steps, view, mismatches);
+            steps.pop();
+            some.iter_mut().zip(child_some).for_each(|(any, one)| *any |= one);
+        }
+        valid.extend_from_slice(&some);
+        return some;
+    }
+    let cells = view.cells(&path_key(steps)).into_iter().flatten();
+    cells
+        .map(|cell| {
+            let pushed = push(values, field.data_type(), cell);
+            *mismatches += pushed.mismatches;
+            pushed.some
+        })
+        .collect()
+}
+
+/// The values of a top-level column.
+fn column_values(field: &FieldRef) -> Values {
+    if field.name() == DOC_COLUMN {
+        return Values::Doc(BinaryBuilder::new());
+    }
+    values_for(field.data_type())
+}
+
+fn values_for(data_type: &DataType) -> Values {
+    match data_type {
+        DataType::Int64 => Values::Int64(Vec::new()),
+        DataType::Float64 => Values::Float64(Vec::new()),
+        DataType::Boolean => Values::Boolean(Vec::new()),
+        DataType::Timestamp(_, _) => Values::Timestamp(Vec::new()),
+        DataType::FixedSizeBinary(_) => Values::ObjectId(Vec::new()),
+        DataType::Binary => Values::Binary(BinaryBuilder::new()),
+        DataType::Decimal128(_, _) => Values::Decimal(Vec::new()),
+        DataType::Struct(fields) => Values::Struct {
+            children: fields.iter().map(|f| values_for(f.data_type())).collect(),
+            valid: Vec::new(),
+        },
+        DataType::List(_) => Values::List(Vec::new()),
+        _ => Values::Utf8(StringBuilder::new()),
+    }
+}
+
+/// Adds a value to its column. A missing field and a null are NULL and fit.
+fn push(values: &mut Values, data_type: &DataType, value: Option<RawValue<'_>>) -> Pushed {
+    let value = match value {
+        None | Some(RawValue::Null | RawValue::Undefined) => None,
+        Some(value) => Some(value),
+    };
+    let present = value.is_some();
+    match (values, value) {
+        (Values::Doc(_), _) => Pushed::NULL,
+        (Values::Struct { children, valid }, value) => {
+            let DataType::Struct(fields) = data_type else { return Pushed::NULL };
+            let doc = match value {
+                Some(RawValue::Document(doc)) => Some(doc),
+                _ => None,
+            };
+            let mut pushed =
+                Pushed { mismatches: u64::from(present && doc.is_none()), some: false };
+            for (child, field) in children.iter_mut().zip(fields.iter()) {
+                let one = push(child, field.data_type(), doc.and_then(|d| d.get(field.name())));
+                pushed.mismatches += one.mismatches;
+                pushed.some |= one.some;
+            }
+            valid.push(pushed.some);
+            pushed
+        }
+        (Values::List(v), value) => {
+            let array = match value {
+                Some(RawValue::Array(array)) => Some(array.as_doc().as_bytes().to_vec()),
+                _ => None,
+            };
+            let pushed = Pushed::of(array.is_some(), present);
+            v.push(array);
+            pushed
+        }
+        (Values::Int64(v), value) => record(v, value.and_then(int64_of), present),
+        (Values::Float64(v), value) => record(v, value.and_then(float64_of), present),
+        (Values::Utf8(v), value) => push_text(v, value),
+        (Values::Boolean(v), value) => record(v, value.and_then(|x| bool_of(&x)), present),
+        (Values::Timestamp(v), value) => record(v, value.and_then(|x| date_of(&x)), present),
+        (Values::ObjectId(v), value) => record(v, value.and_then(|x| object_id_of(&x)), present),
+        (Values::Binary(v), value) => match value {
+            Some(RawValue::Binary { bytes, .. }) => {
+                v.append_value(bytes);
+                Pushed::of(true, true)
+            }
+            _ => {
+                v.append_null();
+                Pushed::of(false, present)
+            }
+        },
+        (Values::Decimal(v), value) => {
+            let DataType::Decimal128(_, scale) = data_type else { return Pushed::NULL };
+            record(v, value.and_then(|x| decimal_of(&x, *scale)), present)
+        }
+    }
+}
+
+/// Records a converted value.
+fn record<T>(values: &mut Vec<Option<T>>, converted: Option<T>, present: bool) -> Pushed {
+    let pushed = Pushed::of(converted.is_some(), present);
+    values.push(converted);
+    pushed
+}
+
+/// Appends a text, or the text of a number, to a text column.
+fn push_text(texts: &mut StringBuilder, value: Option<RawValue<'_>>) -> Pushed {
+    match value {
+        Some(RawValue::String(v)) => texts.append_value(v),
+        Some(RawValue::Int32(v)) => texts.append_value(v.to_string()),
+        Some(RawValue::Int64(v)) => texts.append_value(v.to_string()),
+        Some(RawValue::Double(v)) => texts.append_value(v.to_string()),
+        Some(RawValue::Decimal128(v)) => texts.append_value(v.to_string()),
+        other => {
+            texts.append_null();
+            return Pushed::of(false, other.is_some());
+        }
+    }
+    Pushed::of(true, true)
+}
+
+fn int64_of(value: RawValue<'_>) -> Option<i64> {
+    match value {
+        RawValue::Int32(v) => Some(i64::from(v)),
+        RawValue::Int64(v) => Some(v),
+        _ => None,
+    }
+}
+
+fn float64_of(value: RawValue<'_>) -> Option<f64> {
+    match value {
+        RawValue::Double(v) => Some(v),
+        RawValue::Int32(v) => Some(f64::from(v)),
+        RawValue::Int64(v) => Some(v as f64),
+        _ => None,
+    }
+}
+
+fn bool_of(value: &RawValue<'_>) -> Option<bool> {
+    match value {
+        RawValue::Boolean(v) => Some(*v),
+        _ => None,
+    }
+}
+
+fn date_of(value: &RawValue<'_>) -> Option<i64> {
+    match value {
+        RawValue::DateTime(v) => Some(*v),
+        _ => None,
+    }
+}
+
+fn object_id_of(value: &RawValue<'_>) -> Option<[u8; 12]> {
+    match value {
+        RawValue::ObjectId(v) => Some(*v),
+        _ => None,
+    }
+}
+
+fn decimal_of(value: &RawValue<'_>, scale: i8) -> Option<i128> {
+    match value {
+        RawValue::Decimal128(v) => scaled(&v.to_string(), scale),
+        RawValue::Int32(v) => scaled(&v.to_string(), scale),
+        RawValue::Int64(v) => scaled(&v.to_string(), scale),
+        _ => None,
+    }
+}
+
+/// The digits of a decimal text at `scale`: `None` when it has more decimal places than the scale (a value that
+/// does not fit), is not finite or is too large.
+fn scaled(text: &str, scale: i8) -> Option<i128> {
+    let (mantissa, exponent) = match text.find(['E', 'e']) {
+        Some(at) => (&text[..at], text[at + 1..].parse::<i32>().ok()?),
+        None => (text, 0),
+    };
+    let (negative, digits) = match mantissa.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, mantissa.strip_prefix('+').unwrap_or(mantissa)),
+    };
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    if whole.is_empty() && fraction.is_empty()
+        || !(whole.chars().chain(fraction.chars()).all(|c| c.is_ascii_digit()))
+    {
+        return None;
+    }
+    let mut value: i128 = 0;
+    for c in whole.chars().chain(fraction.chars()) {
+        value = value.checked_mul(10)?.checked_add(i128::from(c as u8 - b'0'))?;
+    }
+    // The value is `value · 10^(exponent − fraction digits)`; at the scale, `· 10^shift`.
+    let shift = i32::from(scale) + exponent - i32::try_from(fraction.len()).ok()?;
+    let value = if shift >= 0 {
+        value.checked_mul(10_i128.checked_pow(u32::try_from(shift).ok()?)?)?
+    } else {
+        let divisor = 10_i128.checked_pow(u32::try_from(-shift).ok()?)?;
+        (value % divisor == 0).then_some(value / divisor)?
+    };
+    Some(if negative { -value } else { value })
+}
+
+/// The array of a column's values.
+fn array_of(
+    data_type: &DataType,
+    values: Values,
+    mismatches: &mut u64,
+) -> Result<ArrayRef, SourceError> {
+    let batch = |e: teseladb_columns::error::ArrowError| SourceError::Batch(e.to_string());
+    Ok(match values {
+        Values::Int64(v) => Rc::new(Int64Array::from(v)),
+        Values::Float64(v) => Rc::new(Float64Array::from(v)),
+        Values::Utf8(mut v) => Rc::new(v.finish()),
+        Values::Boolean(v) => Rc::new(BooleanArray::from(v)),
+        Values::Timestamp(v) => {
+            let array = TimestampMillisecondArray::from(v);
+            Rc::new(match data_type {
+                DataType::Timestamp(_, Some(zone)) => array.with_timezone(zone.clone()),
+                _ => array,
+            })
+        }
+        Values::ObjectId(v) => {
+            let size = match data_type {
+                DataType::FixedSizeBinary(size) => *size,
+                _ => 12,
+            };
+            let array = FixedSizeBinaryArray::try_from_sparse_iter_with_size(v.into_iter(), size);
+            Rc::new(array.map_err(batch)?)
+        }
+        Values::Binary(mut v) | Values::Doc(mut v) => Rc::new(v.finish()),
+        Values::Decimal(v) => {
+            let DataType::Decimal128(precision, scale) = data_type else {
+                return Err(SourceError::Batch(format!("{data_type} is not a decimal")));
+            };
+            Rc::new(
+                Decimal128Array::from(v)
+                    .with_precision_and_scale(*precision, *scale)
+                    .map_err(batch)?,
+            )
+        }
+        Values::Struct { children, valid } => {
+            let DataType::Struct(fields) = data_type else {
+                return Err(SourceError::Batch(format!("{data_type} is not a subdocument")));
+            };
+            let mut arrays = Vec::with_capacity(fields.len());
+            for (child, field) in children.into_iter().zip(fields.iter()) {
+                arrays.push(array_of(field.data_type(), child, mismatches)?);
+            }
+            let array = StructArray::try_new(fields.clone(), arrays, Some(NullBuffer::from(valid)))
+                .map_err(batch)?;
+            Rc::new(array)
+        }
+        Values::List(v) => list_array(data_type, &v, mismatches)?,
+    })
+}
+
+/// The array of arrays (a `List`), each given as the document BSON stores it in.
+fn list_array(
+    data_type: &DataType,
+    arrays: &[Option<Vec<u8>>],
+    mismatches: &mut u64,
+) -> Result<ArrayRef, SourceError> {
+    let DataType::List(element) = data_type else {
+        return Ok(new_null_array(data_type, arrays.len()));
+    };
+    let mut values = values_for(element.data_type());
+    let mut offsets = Vec::with_capacity(arrays.len() + 1);
+    offsets.push(0_i32);
+    let mut count = 0_i32;
+    for bytes in arrays {
+        let doc = bytes.as_deref().and_then(|b| RawDoc::from_bytes(b).ok());
+        for (_, value) in doc.iter().flat_map(|d| d.iter()) {
+            *mismatches += push(&mut values, element.data_type(), Some(value)).mismatches;
+            count += 1;
+        }
+        offsets.push(count);
+    }
+    let child = array_of(element.data_type(), values, mismatches)?;
+    let nulls = NullBuffer::from(arrays.iter().map(Option::is_some).collect::<Vec<_>>());
+    let offsets = OffsetBuffer::new(ScalarBuffer::from(offsets));
+    let array = ListArray::try_new(Rc::clone(element), offsets, child, Some(nulls))
+        .map_err(|e| SourceError::Batch(e.to_string()))?;
+    Ok(Rc::new(array))
+}

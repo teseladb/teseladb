@@ -177,6 +177,23 @@ fn stretches_that_do_not_fit_are_spilled_and_joined_after() {
     }
 }
 
+#[test]
+fn a_spilled_chunk_is_read_back_in_the_rows_each_step_pays_for() {
+    let left = keys(60_000, 40_000, true);
+    let right = keys(40_000, 50_000, true);
+    let env = env().with_operator_memory_limit(512 << 10);
+    for kind in [JoinType::Inner, JoinType::Full] {
+        let mut driver = Driver::with_units(&env, 97);
+        let out = driver
+            .run(&mut join(kind, side("l", &left, 1024), side("r", &right, 1024), BuildSide::Right))
+            .expect("the run ends");
+        assert!(driver.store.written_bytes > 0, "{kind:?}: nothing was spilled");
+        assert_eq!(driver.stats.over_budget, 0, "{kind:?}: {:?}", driver.stats);
+        assert!(driver.stats.most_rows <= 97, "{kind:?}: {:?}", driver.stats);
+        assert_eq!(pairs(&out, 4), oracle_by_hash(kind, &left, &right), "{kind:?}");
+    }
+}
+
 /// The oracle of large inputs, by a map of the right keys.
 fn oracle_by_hash(kind: JoinType, left: &[Option<i64>], right: &[Option<i64>]) -> Vec<String> {
     let mut by_key: BTreeMap<i64, Vec<usize>> = BTreeMap::new();

@@ -2625,9 +2625,7 @@ fn test_parse_named_window() {
         select_token: AttachedToken::empty(),
         optimizer_hints: vec![],
         distinct: None,
-        select_modifiers: None,
         top: None,
-        top_before_distinct: false,
         projection: vec![
             SelectItem::ExprWithAlias {
                 expr: Expr::Function(Function {
@@ -3293,9 +3291,7 @@ fn parse_interval_and_or_xor() {
             select_token: AttachedToken::empty(),
             optimizer_hints: vec![],
             distinct: None,
-            select_modifiers: None,
             top: None,
-            top_before_distinct: false,
             projection: vec![UnnamedExpr(Expr::Identifier(Ident {
                 value: "col".to_string(),
                 quote_style: None,
@@ -4756,11 +4752,9 @@ fn lateral_function() {
         select_token: AttachedToken::empty(),
         optimizer_hints: vec![],
         distinct: None,
-        select_modifiers: None,
         top: None,
         projection: vec![SelectItem::Wildcard(WildcardAdditionalOptions::default())],
         exclude: None,
-        top_before_distinct: false,
         into: None,
         from: vec![TableWithJoins {
             relation: table_from_name(ObjectName::from(vec![Ident {
@@ -6226,9 +6220,7 @@ fn parse_connect_by() {
             select_token: AttachedToken::empty(),
             optimizer_hints: vec![],
             distinct: None,
-            select_modifiers: None,
             top: None,
-            top_before_distinct: false,
             projection: vec![
                 SelectItem::UnnamedExpr(Expr::Identifier(Ident::new("employee_id"))),
                 SelectItem::UnnamedExpr(Expr::Identifier(Ident::new("manager_id"))),
@@ -6292,9 +6284,7 @@ fn parse_connect_by() {
             select_token: AttachedToken::empty(),
             optimizer_hints: vec![],
             distinct: None,
-            select_modifiers: None,
             top: None,
-            top_before_distinct: false,
             projection: vec![
                 SelectItem::UnnamedExpr(Expr::Identifier(Ident::new("employee_id"))),
                 SelectItem::UnnamedExpr(Expr::Identifier(Ident::new("manager_id"))),
@@ -6359,9 +6349,7 @@ fn parse_connect_by() {
             select_token: AttachedToken::empty(),
             optimizer_hints: vec![],
             distinct: None,
-            select_modifiers: None,
             top: None,
-            top_before_distinct: false,
             projection: vec![
                 SelectItem::UnnamedExpr(Expr::Identifier(Ident::new("employee_id"))),
                 SelectItem::UnnamedExpr(Expr::Identifier(Ident::new("manager_id"))),
@@ -6440,9 +6428,7 @@ fn parse_connect_by() {
             select_token: AttachedToken::empty(),
             optimizer_hints: vec![],
             distinct: None,
-            select_modifiers: None,
             top: None,
-            top_before_distinct: false,
             projection: vec![
                 SelectItem::UnnamedExpr(Expr::Identifier(Ident::new("child"))),
                 SelectItem::UnnamedExpr(Expr::Identifier(Ident::new("parent"))),
@@ -7206,9 +7192,7 @@ fn test_extract_seconds_ok() {
             select_token: AttachedToken::empty(),
             optimizer_hints: vec![],
             distinct: None,
-            select_modifiers: None,
             top: None,
-            top_before_distinct: false,
             projection: vec![UnnamedExpr(Expr::Extract {
                 field: Seconds,
                 syntax: ExtractSyntax::From,
@@ -7681,11 +7665,9 @@ fn test_select_from_first() {
                 select_token: AttachedToken::empty(),
                 optimizer_hints: vec![],
                 distinct: None,
-                select_modifiers: None,
                 top: None,
                 projection,
                 exclude: None,
-                top_before_distinct: false,
                 into: None,
                 from: vec![TableWithJoins {
                     relation: table_from_name(ObjectName::from(vec![Ident {

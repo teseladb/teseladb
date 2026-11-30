@@ -1,0 +1,227 @@
+//! The sessions of the native SQL (025 FR-041, T061): a statement becomes what the node runs or is answered by the
+//! session; its parameters are BSON values; a prepared statement runs many times with other parameters without being
+//! analysed again; cursors give their rows in pieces and close; variables change with `SET`, show with `SHOW` and go
+//! back to their start values when the session is cleaned.
+
+use std::rc::Rc;
+
+use teseladb_bson::Value;
+use teseladb_columns::array::{Array, Int64Array, RecordBatch, StringArray};
+use teseladb_columns::datatypes::{DataType, Field, Schema};
+use teseladb_sql::catalog::{StatementCatalog, TableName};
+use teseladb_sql::cursor::Cursor;
+use teseladb_sql::session::{Answer, Session};
+use teseladb_sql::statement::{Analysed, scalar_of};
+use teseladb_sql::vars::Vars;
+use teseladb_sqlplan::common::ScalarValue;
+use teseladb_sqlplan::expr::LogicalPlan;
+use teseladb_sqlplan::sql::scope::StatementKind;
+
+fn orders() -> Schema {
+    Schema::new(vec![
+        Field::new("_id", DataType::FixedSizeBinary(12), false),
+        Field::new("total", DataType::Int64, true),
+        Field::new("country", DataType::Utf8, true),
+    ])
+}
+
+fn catalog() -> StatementCatalog {
+    StatementCatalog::new("shop").with_table(TableName::new("shop", "orders"), &orders())
+}
+
+fn session() -> Session {
+    Session::new(Vars::new(Vec::new()).expect("no start values"))
+}
+
+fn plan_of(answer: Answer) -> LogicalPlan {
+    match answer {
+        Answer::Plan(plan) => plan,
+        other => panic!("a plan expected, got {other:?}"),
+    }
+}
+
+fn one(session: &mut Session, sql: &str) -> Analysed {
+    let mut statements = session.analyse(sql).expect("analysed");
+    assert_eq!(statements.len(), 1, "{sql}");
+    statements.remove(0)
+}
+
+#[test]
+fn a_query_becomes_the_plan_the_node_runs_with_the_tables_it_names() {
+    let mut session = session();
+    let statement = one(&mut session, "SELECT country, total FROM orders WHERE total > 5");
+    assert_eq!(statement.kind(), StatementKind::Query);
+    assert_eq!(statement.tables("shop").unwrap(), vec![TableName::new("shop", "orders")]);
+    let plan = plan_of(session.run(&statement, &catalog(), &[]).unwrap());
+    let text = plan.display_indent().to_string();
+    assert!(text.contains("TableScan: orders"), "{text}");
+    assert!(text.contains("orders.total > Int64(5)"), "{text}");
+}
+
+#[test]
+fn several_statements_are_analysed_in_their_order_and_an_empty_text_has_none() {
+    let mut session = session();
+    let statements = session.analyse("SET a = 1; SELECT 1; SHOW a").unwrap();
+    let kinds: Vec<_> = statements.iter().map(Analysed::kind).collect();
+    assert_eq!(kinds, vec![StatementKind::Set, StatementKind::Query, StatementKind::Show]);
+    assert!(session.analyse("  ").unwrap().is_empty());
+}
+
+#[test]
+fn the_parameters_of_a_statement_are_bson_values() {
+    let mut session = session();
+    let statement = one(&mut session, "SELECT total FROM orders WHERE total > $1 AND country = $2");
+    let params = [Value::Int32(100), Value::String("ES".into())];
+    let plan = plan_of(session.run(&statement, &catalog(), &params).unwrap());
+    let text = plan.display_indent().to_string();
+    assert!(text.contains("orders.total > Int64(100)"), "{text}");
+    assert!(text.contains("orders.country = Utf8(\"ES\")"), "{text}");
+}
+
+#[test]
+fn each_bson_value_is_the_scalar_of_its_column_type() {
+    assert_eq!(scalar_of(&Value::Int32(7)).unwrap(), ScalarValue::Int64(Some(7)));
+    assert_eq!(scalar_of(&Value::Int64(7)).unwrap(), ScalarValue::Int64(Some(7)));
+    assert_eq!(scalar_of(&Value::Double(0.5)).unwrap(), ScalarValue::Float64(Some(0.5)));
+    assert_eq!(scalar_of(&Value::Boolean(true)).unwrap(), ScalarValue::Boolean(Some(true)));
+    assert_eq!(scalar_of(&Value::Null).unwrap(), ScalarValue::Null);
+    assert_eq!(
+        scalar_of(&Value::DateTime(1_000)).unwrap(),
+        ScalarValue::TimestampMillisecond(Some(1_000), Some("UTC".into()))
+    );
+    assert_eq!(
+        scalar_of(&Value::ObjectId([3; 12])).unwrap(),
+        ScalarValue::FixedSizeBinary(12, Some(vec![3; 12]))
+    );
+    assert_eq!(
+        scalar_of(&Value::Binary { subtype: 0, bytes: vec![1, 2] }).unwrap(),
+        ScalarValue::Binary(Some(vec![1, 2]))
+    );
+    let decimal = Value::Decimal128("12.50".parse().expect("a decimal"));
+    assert_eq!(scalar_of(&decimal).unwrap(), ScalarValue::Decimal128(Some(1250), 38, 2));
+    assert!(scalar_of(&Value::Document(teseladb_bson::Document::new())).is_err());
+}
+
+#[test]
+fn a_prepared_statement_runs_with_other_parameters_without_being_analysed_again() {
+    let mut session = session();
+    session.prepare("by_total", "SELECT total FROM orders WHERE total > $1", &catalog()).unwrap();
+    let analysed = session.analyses();
+    let first = plan_of(session.execute("by_total", &[Value::Int64(1)]).unwrap());
+    let second = plan_of(session.execute("by_total", &[Value::Int64(2)]).unwrap());
+    assert_eq!(session.analyses(), analysed, "executing does not analyse again");
+    assert!(first.display_indent().to_string().contains("Int64(1)"));
+    assert!(second.display_indent().to_string().contains("Int64(2)"));
+    let prepared = session.prepared("by_total").expect("kept");
+    assert_eq!(prepared.param_types(), vec![Some(DataType::Int64)]);
+    assert!(session.execute("missing", &[]).is_err());
+}
+
+#[test]
+fn a_prepared_statement_is_closed_by_deallocate_and_every_one_by_discard_all() {
+    let mut session = session();
+    session.prepare("a", "SELECT 1", &catalog()).unwrap();
+    session.prepare("b", "SELECT 2", &catalog()).unwrap();
+    let deallocate = one(&mut session, "DEALLOCATE a");
+    assert!(matches!(session.run(&deallocate, &catalog(), &[]), Ok(Answer::Cleaned)));
+    assert!(session.prepared("a").is_none());
+    assert!(session.prepared("b").is_some());
+    let discard = one(&mut session, "DISCARD ALL");
+    session.run(&discard, &catalog(), &[]).unwrap();
+    assert!(session.prepared("b").is_none());
+}
+
+fn numbers(from: i64, to: i64) -> RecordBatch {
+    let schema = Rc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+    let column = Rc::new(Int64Array::from((from..to).collect::<Vec<_>>()));
+    RecordBatch::try_new(schema, vec![column]).unwrap()
+}
+
+fn values(batches: &[RecordBatch]) -> Vec<i64> {
+    batches
+        .iter()
+        .flat_map(|batch| {
+            let column = batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+            column.values().to_vec()
+        })
+        .collect()
+}
+
+#[test]
+fn a_cursor_gives_its_rows_in_pieces_and_closes_when_it_has_no_more() {
+    let mut session = session();
+    let schema = numbers(0, 0).schema();
+    session.open_cursor(Cursor::new(42, schema, vec![numbers(0, 3), numbers(3, 5)]));
+    let (first, done) = session.get_more(42, 2).expect("open");
+    assert_eq!(values(&first), vec![0, 1]);
+    assert!(!done);
+    let (second, done) = session.get_more(42, 2).expect("open");
+    assert_eq!(values(&second), vec![2, 3]);
+    assert!(!done);
+    let (last, done) = session.get_more(42, 10).expect("open");
+    assert_eq!(values(&last), vec![4]);
+    assert!(done, "the last piece closes the cursor");
+    assert!(session.get_more(42, 1).is_none());
+}
+
+#[test]
+fn a_cursor_is_killed_and_discard_all_closes_every_one() {
+    let mut session = session();
+    let schema = numbers(0, 0).schema();
+    session.open_cursor(Cursor::new(1, Rc::clone(&schema), vec![numbers(0, 3)]));
+    session.open_cursor(Cursor::new(2, Rc::clone(&schema), vec![numbers(0, 3)]));
+    assert!(session.kill_cursor(1));
+    assert!(!session.kill_cursor(1));
+    session.discard_all();
+    assert!(session.get_more(2, 1).is_none());
+}
+
+fn shown(answer: Answer) -> Vec<(String, String)> {
+    let Answer::Rows(batch) = answer else { panic!("rows expected, got {answer:?}") };
+    let names = batch.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+    let values = batch.column(1).as_any().downcast_ref::<StringArray>().unwrap();
+    (0..batch.num_rows())
+        .map(|row| (names.value(row).to_owned(), values.value(row).to_owned()))
+        .collect()
+}
+
+fn run(session: &mut Session, sql: &str) -> Answer {
+    let statement = one(session, sql);
+    session.run(&statement, &catalog(), &[]).expect(sql)
+}
+
+#[test]
+fn set_changes_a_variable_show_gives_it_and_reset_takes_back_its_start_value() {
+    let start = vec![("application_name".to_owned(), "psql".to_owned())];
+    let mut session = Session::new(Vars::new(start).unwrap());
+    assert!(matches!(run(&mut session, "SET TIME ZONE 'Europe/Madrid'"), Answer::Set));
+    assert_eq!(
+        shown(run(&mut session, "SHOW timezone")),
+        vec![("timezone".to_owned(), "Europe/Madrid".to_owned())]
+    );
+    run(&mut session, "SET application_name = 'grafana'");
+    let all = shown(run(&mut session, "SHOW ALL"));
+    assert!(all.contains(&("application_name".to_owned(), "grafana".to_owned())), "{all:?}");
+    assert!(all.contains(&("timezone".to_owned(), "Europe/Madrid".to_owned())), "{all:?}");
+    run(&mut session, "RESET ALL");
+    assert_eq!(session.vars().get("application_name"), Some("psql"));
+    assert_eq!(session.vars().time_zone(), "UTC");
+}
+
+#[test]
+fn the_statements_of_a_transaction_are_accepted_without_an_effect() {
+    let mut session = session();
+    for sql in ["BEGIN", "START TRANSACTION READ ONLY", "COMMIT", "ROLLBACK"] {
+        assert!(
+            matches!(run(&mut session, sql), Answer::Accepted(StatementKind::Transaction)),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn show_tables_and_explain_are_plans_the_node_runs() {
+    let mut session = session();
+    assert!(matches!(run(&mut session, "SHOW TABLES"), Answer::Plan(_)));
+    assert!(matches!(run(&mut session, "EXPLAIN SELECT total FROM orders"), Answer::Plan(_)));
+}

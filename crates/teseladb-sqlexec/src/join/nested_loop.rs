@@ -28,6 +28,8 @@ const RIGHT: InputId = InputId(1);
 pub struct NestedLoopJoin {
     kind: JoinType,
     right_schema: SchemaRef,
+    /// The left columns and the right ones, which the condition reads.
+    pair_schema: SchemaRef,
     schema: SchemaRef,
     filter: Option<Rc<dyn PhysicalExpr>>,
     right: Vec<RecordBatch>,
@@ -38,14 +40,19 @@ pub struct NestedLoopJoin {
 }
 
 impl NestedLoopJoin {
-    /// The join `kind` (inner, left or cross) of `left` and `right` by `filter` over their joined columns.
+    /// The join `kind` (inner, left, cross, semi or anti) of `left` and `right` by `filter` over their joined
+    /// columns. A semi or an anti join decides each left row with the whole right side, so it spreads over the
+    /// partitions of its left side as an inner join does.
     pub fn try_new(
         kind: JoinType,
         left: SchemaRef,
         right: SchemaRef,
         filter: Option<Rc<dyn PhysicalExpr>>,
     ) -> Result<Self> {
-        if !matches!(kind, JoinType::Inner | JoinType::Left | JoinType::Cross) {
+        if !matches!(
+            kind,
+            JoinType::Inner | JoinType::Left | JoinType::Cross | JoinType::Semi | JoinType::Anti
+        ) {
             return Err(SqlError::NotImplemented(format!("a nested loop join of kind {kind:?}")));
         }
         let mut fields: Vec<FieldRef> = left.fields().iter().cloned().collect();
@@ -55,10 +62,18 @@ impl NestedLoopJoin {
                 .iter()
                 .map(|field| Rc::new(Field::new(field.name(), field.data_type().clone(), true))),
         );
+        let pair_schema = Rc::new(Schema::new(fields));
+        // A semi or an anti join gives the left rows alone.
+        let schema = if matches!(kind, JoinType::Semi | JoinType::Anti) {
+            Rc::clone(&left)
+        } else {
+            Rc::clone(&pair_schema)
+        };
         Ok(Self {
             kind,
             right_schema: right,
-            schema: Rc::new(Schema::new(fields)),
+            pair_schema,
+            schema,
             filter,
             right: Vec::new(),
             built: None,
@@ -86,7 +101,7 @@ impl NestedLoopJoin {
                     columns
                         .extend(take_record_batch(built, &right_index)?.columns().iter().cloned());
                     let candidates = RecordBatch::try_new_with_options(
-                        self.schema.clone(),
+                        self.pair_schema.clone(),
                         columns,
                         &RecordBatchOptions::new().with_row_count(Some(left_index.len())),
                     )?;
@@ -102,24 +117,44 @@ impl NestedLoopJoin {
                 }
                 None => None,
             };
+            let semi = matches!(self.kind, JoinType::Semi | JoinType::Anti);
             for offset in 0..rows {
                 let mut found = false;
                 for right_row in 0..right_rows {
                     let at = offset * right_rows + right_row;
                     if mask.as_ref().is_none_or(|mask| mask.is_valid(at) && mask.value(at)) {
                         found = true;
+                        if semi {
+                            break;
+                        }
                         pairs.push(((from + offset) as u32, Some(right_row as u32)));
                     }
                 }
-                if !found && self.kind == JoinType::Left {
+                let kept = match self.kind {
+                    JoinType::Left | JoinType::Anti => !found,
+                    JoinType::Semi => found,
+                    _ => false,
+                };
+                if kept {
                     pairs.push(((from + offset) as u32, None));
                 }
             }
-        } else if self.kind == JoinType::Left {
+        } else if matches!(self.kind, JoinType::Left | JoinType::Anti) {
             pairs.extend((from..from + rows).map(|row| (row as u32, None)));
         }
         if pairs.is_empty() {
             return Ok(());
+        }
+        if matches!(self.kind, JoinType::Semi | JoinType::Anti) {
+            let kept = take_record_batch(
+                left,
+                &UInt32Array::from_iter_values(pairs.iter().map(|(row, _)| *row)),
+            )?;
+            return Ok(self
+                .out
+                .as_mut()
+                .ok_or_else(|| SqlError::Internal("no coalescer".into()))?
+                .push_batch(kept)?);
         }
         let left_side = take_record_batch(
             left,

@@ -44,6 +44,16 @@ impl KeyRows {
         Ok(columns)
     }
 
+    /// The key columns of the groups numbered `from..from + count` of `groups`, which keeps them.
+    pub(crate) fn columns_of(
+        &self,
+        groups: &GroupTable,
+        from: usize,
+        count: usize,
+    ) -> Result<Vec<ArrayRef>> {
+        Ok(self.converter.convert_rows(groups.values.iter().skip(from).take(count))?)
+    }
+
     /// The bytes the converter holds.
     pub(crate) fn size(&self) -> usize {
         self.converter.size()

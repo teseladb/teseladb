@@ -1,0 +1,114 @@
+//! The variables of the sessions (025 FR-077, T189): every entry keeps its sessions in the same place, with their
+//! cursors and their variables; `SET` and `SHOW` of the database, the time zone and the most time of a statement; a
+//! variable the node does not use is kept without an effect.
+
+use std::rc::Rc;
+
+use teseladb_columns::array::{Array, Int64Array, RecordBatch, StringArray};
+use teseladb_columns::datatypes::{DataType, Field, Schema};
+use teseladb_sql::catalog::StatementCatalog;
+use teseladb_sql::cursor::Cursor;
+use teseladb_sql::session::{Answer, Session, SessionKey, Sessions};
+use teseladb_sql::vars::{Vars, parse_duration_ms};
+
+fn run(session: &mut Session, sql: &str) -> Result<Answer, String> {
+    let statement = session.analyse(sql).map_err(|e| e.to_string())?.remove(0);
+    session.run(&statement, &StatementCatalog::new("shop"), &[]).map_err(|e| e.to_string())
+}
+
+fn show(session: &mut Session, name: &str) -> String {
+    let Ok(Answer::Rows(batch)) = run(session, &format!("SHOW {name}")) else {
+        panic!("rows expected for {name}");
+    };
+    let values = batch.column(1).as_any().downcast_ref::<StringArray>().unwrap();
+    values.value(0).to_owned()
+}
+
+fn fresh() -> Session {
+    Session::new(Vars::default())
+}
+
+#[test]
+fn set_and_show_the_default_database() {
+    let mut session = fresh();
+    assert_eq!(session.vars().database(), None);
+    run(&mut session, "SET database = 'sales'").unwrap();
+    assert_eq!(session.vars().database(), Some("sales"));
+    assert_eq!(show(&mut session, "database"), "sales");
+}
+
+#[test]
+fn set_and_show_the_time_zone_in_each_of_its_forms() {
+    let mut session = fresh();
+    assert_eq!(show(&mut session, "timezone"), "UTC");
+    run(&mut session, "SET TIME ZONE 'Europe/Madrid'").unwrap();
+    assert_eq!(session.vars().time_zone(), "Europe/Madrid");
+    run(&mut session, "SET timezone = '+02:00'").unwrap();
+    assert_eq!(show(&mut session, "TimeZone"), "+02:00");
+    let refused = run(&mut session, "SET TIME ZONE 'Nowhere/Atlantis'").unwrap_err();
+    assert!(refused.contains("invalid value for parameter \"timezone\""), "{refused}");
+    assert_eq!(session.vars().time_zone(), "+02:00", "a refused value changes nothing");
+}
+
+#[test]
+fn set_and_show_the_most_time_of_a_statement() {
+    let mut session = fresh();
+    assert_eq!(session.vars().statement_timeout_ms(), None);
+    assert_eq!(show(&mut session, "statement_timeout"), "0");
+    run(&mut session, "SET statement_timeout = '30s'").unwrap();
+    assert_eq!(session.vars().statement_timeout_ms(), Some(30_000));
+    run(&mut session, "SET statement_timeout = 1500").unwrap();
+    assert_eq!(session.vars().statement_timeout_ms(), Some(1_500));
+    assert!(run(&mut session, "SET statement_timeout = 'soon'").is_err());
+    assert_eq!(parse_duration_ms("5min"), Some(300_000));
+    assert_eq!(parse_duration_ms("1h"), Some(3_600_000));
+    assert_eq!(parse_duration_ms("3days"), None);
+}
+
+#[test]
+fn a_variable_the_node_does_not_use_is_kept_without_an_effect() {
+    let mut session = fresh();
+    for sql in [
+        "SET extra_float_digits = 3",
+        "SET application_name = 'Metabase'",
+        "SET client_min_messages = warning",
+    ] {
+        assert!(matches!(run(&mut session, sql), Ok(Answer::Set)), "{sql}");
+    }
+    assert_eq!(show(&mut session, "extra_float_digits"), "3");
+    assert_eq!(show(&mut session, "application_name"), "Metabase");
+    assert_eq!(show(&mut session, "client_min_messages"), "warning");
+    assert_eq!(session.vars().time_zone(), "UTC");
+    let unknown = run(&mut session, "SHOW never_set").unwrap_err();
+    assert!(unknown.contains("unrecognized configuration parameter"), "{unknown}");
+}
+
+fn rows(from: i64, to: i64) -> RecordBatch {
+    let schema = Rc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+    RecordBatch::try_new(schema, vec![Rc::new(Int64Array::from((from..to).collect::<Vec<_>>()))])
+        .unwrap()
+}
+
+#[test]
+fn every_entry_keeps_its_sessions_with_their_cursors_and_variables() {
+    let mut sessions = Sessions::default();
+    let keys = [SessionKey::Logical(vec![7; 16]), SessionKey::Connection(3), SessionKey::Cursor(9)];
+    for (n, key) in keys.iter().enumerate() {
+        let session = sessions.get_or_start(key.clone(), Vars::default);
+        session.vars_mut().set("application_name", &format!("tool {n}")).unwrap();
+        session.open_cursor(Cursor::new(100 + n as i64, rows(0, 0).schema(), vec![rows(0, 4)]));
+    }
+    assert_eq!(sessions.len(), 3);
+    for (n, key) in keys.iter().enumerate() {
+        // The next statement of the same entry finds its session as it left it.
+        let session = sessions.get_or_start(key.clone(), || panic!("already started"));
+        assert_eq!(session.vars().get("application_name"), Some(format!("tool {n}").as_str()));
+        let (batches, done) = session.get_more(100 + n as i64, 2).expect("its cursor");
+        assert_eq!(batches[0].num_rows(), 2);
+        assert!(!done);
+    }
+    assert!(sessions.end(&keys[1]));
+    assert!(!sessions.end(&keys[1]));
+    assert!(sessions.get_mut(&keys[1]).is_none());
+    assert_eq!(sessions.len(), 2);
+}

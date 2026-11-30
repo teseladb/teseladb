@@ -2,8 +2,16 @@
 //! and how they are found, and the types documents become.
 #![forbid(unsafe_code)]
 
+pub mod archive;
 pub mod catalog;
+pub mod cursor;
+pub mod explain;
 pub mod infer;
+pub mod introspection;
 pub mod planning;
 pub mod schema;
+pub mod session;
+pub mod source;
+pub mod statement;
 pub mod types;
+pub mod vars;
