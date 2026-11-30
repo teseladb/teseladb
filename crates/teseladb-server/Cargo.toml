@@ -66,6 +66,10 @@ name = "node_voting"
 harness = false
 
 [[test]]
+name = "procs_non_voting"
+harness = false
+
+[[test]]
 name = "crud"
 harness = false
 
