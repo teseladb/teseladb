@@ -388,6 +388,9 @@ impl Connection {
             Frontend::Password(_) => {
                 self.fatal(&SqlError::fatal(sqlstate::PROTOCOL_VIOLATION, "already authenticated"))
             }
+            // After an error of an extended query the protocol drops every message until `Sync`, a simple query
+            // too: it neither runs nor answers.
+            Frontend::Query(_) if self.skipping => Step::Continue,
             Frontend::Query(text) => {
                 self.simple_query(&text, engine);
                 Step::Continue
