@@ -13,7 +13,7 @@ use teseladb_columns::array::{
     Int64Array, ListArray, StringArray, StructArray, TimestampMillisecondArray,
 };
 use teseladb_columns::datatypes::{DataType, Field, Fields, TimeUnit};
-use teseladb_keys::columns::{ColumnsBuilder, ColumnsView};
+use teseladb_keys::columns::{ColumnsBuilder, ColumnsView, Pieces, path_key};
 use teseladb_sql::catalog::TableName;
 use teseladb_sql::schema::{Source, SqlSchema};
 use teseladb_sql::source::{BatchDecoder, CollectionSource, SourceError, TableKind, scan_request};
@@ -272,6 +272,107 @@ fn a_view_is_read_by_its_pipeline_and_whole_documents() {
     assert!(!request.columns_serve);
     assert!(request.prefilter.is_some());
     assert_eq!(view.table_type(), teseladb_sqlplan::expr::TableType::View);
+}
+
+fn people() -> CollectionSource {
+    let address = Fields::from(vec![
+        Field::new("city", DataType::Utf8, true),
+        Field::new("zip", DataType::Int64, true),
+    ]);
+    let schema = SqlSchema::new(
+        vec![
+            Field::new("name", DataType::Utf8, true),
+            Field::new("address", DataType::Struct(address), true),
+        ],
+        Source::Declared,
+    );
+    CollectionSource::new(
+        TableName::new("crm", "people"),
+        Rc::new(schema.table_schema()),
+        TableKind::Collection,
+    )
+}
+
+fn person(n: i64) -> Vec<u8> {
+    let long_name = format!("{}-{}", "a long name ".repeat(8), n % 2);
+    let mut doc =
+        Document::new().with("_id", Value::ObjectId([n as u8; 12])).with("name", long_name);
+    if n != 3 {
+        doc = doc.with(
+            "address",
+            Document::new().with("city", if n % 2 == 0 { "Madrid" } else { "Lyon" }).with("zip", n),
+        );
+    }
+    doc.to_bytes().unwrap()
+}
+
+fn people_block(pieces: Pieces) -> Vec<u8> {
+    let mut builder = ColumnsBuilder::with_pieces(pieces);
+    for n in 0..5 {
+        builder.add(RawDoc::from_bytes(&person(n)).unwrap());
+    }
+    builder.finish().expect("a column block")
+}
+
+#[test]
+fn a_subdocument_comes_from_the_columns_of_its_nested_paths_when_the_piece_is_in() {
+    let people = people();
+    let projection = index_of(&people, &["_id", "address"]);
+    // Without the piece the subdocument needs the documents.
+    let without = scan_request(&people, Some(&projection), &[], None);
+    assert!(!without.columns_serve);
+    let people = people.with_pieces(Pieces { nested: true, ..Pieces::NONE });
+    let request = scan_request(&people, Some(&projection), &[], None);
+    assert!(request.columns_serve, "{request:?}");
+    assert_eq!(
+        request.fields,
+        vec!["_id".to_owned(), path_key(&["address", "city"]), path_key(&["address", "zip"])]
+    );
+    let payload = people_block(Pieces { nested: true, ..Pieces::NONE });
+    let view = ColumnsView::parse(&payload).unwrap();
+    assert!(view.has_all(&request.fields));
+    let mut decoder = BatchDecoder::new(people.schema(), Some(&projection));
+    decoder.push_columns(&view).unwrap();
+    let from_columns = decoder.finish().unwrap();
+    // The same batch as reading the documents.
+    let mut rows = BatchDecoder::new(people.schema(), Some(&projection));
+    for n in 0..5 {
+        rows.push_row(&person(n)).unwrap();
+    }
+    let from_rows = rows.finish().unwrap();
+    assert_eq!(from_columns, from_rows);
+    let address = from_columns.column(1).as_any().downcast_ref::<StructArray>().unwrap();
+    assert!(address.is_null(3), "a document without the subdocument gives NULL");
+    let cities = address.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+    assert_eq!(cities.value(4), "Madrid");
+}
+
+#[test]
+fn a_string_with_a_dictionary_comes_from_its_block_without_reading_documents() {
+    let people = people();
+    let projection = index_of(&people, &["name"]);
+    let request = scan_request(&people, Some(&projection), &[], None);
+    assert!(request.columns_serve);
+    let payload = people_block(Pieces { dictionary: true, ..Pieces::NONE });
+    let view = ColumnsView::parse(&payload).unwrap();
+    assert!(view.pieces().dictionary, "the long strings have a dictionary");
+    let mut decoder = BatchDecoder::new(people.schema(), Some(&projection));
+    decoder.push_columns(&view).unwrap();
+    let batch = decoder.finish().unwrap();
+    let names = batch.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+    assert!(names.value(0).ends_with("-0") && names.value(1).ends_with("-1"));
+    assert_eq!(names.len(), 5);
+}
+
+#[test]
+fn a_block_without_the_column_of_a_field_is_refused_rather_than_read_as_null() {
+    let people = people();
+    let projection = index_of(&people, &["address"]);
+    // A block written without nested paths keeps no column for the subdocument.
+    let payload = people_block(Pieces::NONE);
+    let view = ColumnsView::parse(&payload).unwrap();
+    let mut decoder = BatchDecoder::new(people.schema(), Some(&projection));
+    assert!(matches!(decoder.push_columns(&view), Err(SourceError::NoColumn(_))));
 }
 
 #[test]
