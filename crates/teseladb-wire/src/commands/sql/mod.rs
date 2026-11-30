@@ -1432,9 +1432,13 @@ impl ScanFactory for Scans<'_> {
                             .map_err(|e| SqlError::Execution(e.to_string()))?;
                     }
                     let batch = decoder.finish().map_err(|e| SqlError::Execution(e.to_string()))?;
-                    batches.push(RecordBatch::try_new(
+                    // A scan may read no column (`count(*)`): the batch keeps its rows by their count.
+                    let rows = teseladb_columns::array::RecordBatchOptions::new()
+                        .with_row_count(Some(batch.num_rows()));
+                    batches.push(RecordBatch::try_new_with_options(
                         Rc::clone(&spec.schema),
                         batch.columns().to_vec(),
+                        &rows,
                     )?);
                 }
                 scan::count_mismatches(&name.database, &name.collection, decoder.mismatches());
@@ -1557,8 +1561,12 @@ pub fn arrow_documents(batch: &Batch, schema: &SchemaRef) -> Result<Vec<Document
     if batch.num_rows() == 0 {
         return Ok(Vec::new());
     }
+    // A result without columns keeps its rows by their count.
+    let rows =
+        teseladb_columns::array::RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
     let batch =
-        RecordBatch::try_new(Rc::clone(schema), batch.columns().to_vec()).map_err(arrow_error)?;
+        RecordBatch::try_new_with_options(Rc::clone(schema), batch.columns().to_vec(), &rows)
+            .map_err(arrow_error)?;
     let mut out = Vec::new();
     arrow_halves(&batch, &mut out)?;
     Ok(out)
