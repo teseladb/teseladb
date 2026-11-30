@@ -41,5 +41,7 @@ teseladb-range = { path = "../../crates/teseladb-range" }
 # The native SQL (025): the `sql` scenario plans statements as a shard does.
 teseladb-columns = { path = "../../crates/teseladb-columns" }
 teseladb-sql = { path = "../../crates/teseladb-sql" }
+# 025 FR-015: the `sql-kernels` scenario measures 010's vector kernels against those of teseladb-columns.
+teseladb-mql = { path = "../../crates/teseladb-mql" }
 teseladb-sqlparse = { path = "../../crates/teseladb-sqlparse" }
 teseladb-sqlplan = { path = "../../crates/teseladb-sqlplan" }

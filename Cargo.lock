@@ -42,6 +42,7 @@ dependencies = [
  "teseladb-keys",
  "teseladb-lsm",
  "teseladb-meta",
+ "teseladb-mql",
  "teseladb-multiraft",
  "teseladb-raft",
  "teseladb-raftlog",

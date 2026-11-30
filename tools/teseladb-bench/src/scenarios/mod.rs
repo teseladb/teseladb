@@ -3,7 +3,7 @@
 //! `failover`; 006 adds `wire` and `crud`; 007 adds `follower-read`, `group0-limits`, `split`, `add-node`, `rebalance` and `noisy-tenant`; 008 adds `txn`, `txn-readers` and `contention`; 013 adds
 //! `tls-handshake` and `scram`; 010 adds `aggregate`, `sort` and `group-large`; 015 adds
 //! `timeseries`; 014 adds `changestream-lag`; 016 adds `js`; 017 adds `fle-query`; 012 adds
-//! `cores-curve` and `disk-usage`; 019 adds `rest`; 009 adds `prefetch`; 025 adds `sql`; every specification
+//! `cores-curve` and `disk-usage`; 019 adds `rest`; 009 adds `prefetch`; 025 adds `sql` and `sql-kernels`; every specification
 //! adds its own.
 
 pub mod bson;
@@ -37,6 +37,7 @@ pub mod rest;
 pub mod search;
 pub mod security;
 pub mod sql;
+pub mod sql_kernels;
 pub mod timeseries;
 pub mod txn;
 pub mod vector;
@@ -181,6 +182,7 @@ pub fn run(args: &Args) -> Result<Report, String> {
         "crud" => crud::run(args),
         "rest" => rest::run(args),
         "sql" => sql::run(args),
+        "sql-kernels" => sql_kernels::run(args),
         "index-write" => index::run_write(args),
         "index-read" => index::run_read(args),
         "index-build-load" => index::run_build_load(args),
