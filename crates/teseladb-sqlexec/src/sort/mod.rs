@@ -64,6 +64,9 @@ pub struct ExternalSort {
     keys_held: usize,
     outside: Charge,
     disk_runs: VecDeque<(SpillFile, u32)>,
+    /// The runs at the front of `disk_runs` that the round of merges under way has not merged yet; zero between
+    /// rounds.
+    round_left: usize,
     files: Vec<SpillFile>,
     writer: SpillWriter,
     pending: Option<(Batch, usize)>,
@@ -85,6 +88,7 @@ impl ExternalSort {
             keys_held: 0,
             outside: Charge::default(),
             disk_runs: VecDeque::new(),
+            round_left: 0,
             files: Vec::new(),
             writer: SpillWriter::default(),
             pending: None,
@@ -175,13 +179,37 @@ impl ExternalSort {
         } else if !self.runs.is_empty() {
             let sources = self.memory_runs();
             self.spill_to(sources, env, After::Finishing);
-        } else if self.disk_runs.len() > Self::fan_in(env) {
-            let pass = self.disk_runs.drain(..Self::fan_in(env)).map(disk_source).collect();
-            self.spill_to(pass, env, After::Finishing);
         } else {
+            self.next_pass(env);
+        }
+    }
+
+    /// Merges the runs on disk: all of them when they are no more than the fan-in, and otherwise in rounds. A round
+    /// merges the runs it found from the first, `fan-in` at a time, and each merged run goes after the others, so
+    /// that once the round ends the runs are again in the order of the input. The merge gives rows with the same keys
+    /// in the order of their runs, so the sort keeps the order its input gave them whatever the passes its memory
+    /// asked for (025 FR-007, FR-034).
+    fn next_pass(&mut self, env: &StatementEnv) {
+        let fan_in = Self::fan_in(env);
+        if self.round_left == 1 {
+            // The last run of a round has none to merge with: it goes after the runs the round made.
+            if let Some(last) = self.disk_runs.pop_front() {
+                self.disk_runs.push_back(last);
+            }
+            self.round_left = 0;
+        }
+        if self.round_left == 0 && self.disk_runs.len() <= fan_in {
             let sources = self.disk_runs.drain(..).map(disk_source).collect();
             self.phase = Phase::Output(self.merger(sources, env, self.fetch));
+            return;
         }
+        if self.round_left == 0 {
+            self.round_left = self.disk_runs.len();
+        }
+        let take = fan_in.min(self.round_left);
+        self.round_left -= take;
+        let pass = self.disk_runs.drain(..take).map(disk_source).collect();
+        self.spill_to(pass, env, After::Finishing);
     }
 
     fn step_inner(
