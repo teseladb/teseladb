@@ -58,6 +58,10 @@ fn main() {
                 "dropping_a_collection_deletes_its_objects_once_the_store_answers",
                 dropping_a_collection_deletes_its_objects_once_the_store_answers,
             ),
+            (
+                "a_restored_cluster_reads_the_original_objects_and_never_deletes_them",
+                a_restored_cluster_reads_the_original_objects_and_never_deletes_them,
+            ),
         ],
         &[],
     );
@@ -75,7 +79,18 @@ fn node(name: &str) -> (Node, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("teseladb-archive-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    let node = node_on(&dir, false);
+    (node, dir)
+}
+
+/// A node whose cold tier is the folder `dir`, with a pass every 100 ms and, with `admin`, its
+/// administration port.
+#[cfg(target_os = "linux")]
+fn node_on(dir: &std::path::Path, admin: bool) -> Node {
     let mut cfg: NodeConfig = config(Vec::new());
+    if admin {
+        cfg.admin_listen = Some(std::net::SocketAddr::from(([127, 0, 0, 1], 0)));
+    }
     if let Some(c) = cfg.client.as_mut() {
         c.archive = Some(ArchiveConfig {
             url: format!("file://{}", dir.display()),
@@ -85,7 +100,7 @@ fn node(name: &str) -> (Node, std::path::PathBuf) {
     }
     let node = Node::start(cfg, DiskPlace::Memory, None).unwrap();
     assert!(node.wait_ready(READY));
-    (node, dir)
+    node
 }
 
 /// Five documents dated in January 2020, one without the field and one whose field is text.
@@ -254,10 +269,8 @@ fn the_reads_of_a_released_window_take_its_files() {
     seed(&mut c, "events");
     rule(&mut c, "events", true);
     archived(&mut c, "events", 5);
-    until("the release", || {
-        let job = teseladb_server::archive_metrics::document();
-        (count(&job, "releases") >= 1).then_some(())
-    });
+    let r = released(&mut c, "events");
+    assert_eq!(count(&r, "n"), 0, "{r:?}");
     let away = dir.with_extension("away");
     std::fs::rename(&dir, &away).unwrap();
     // `collStats` above already read the files: the node kept their rows.
@@ -302,12 +315,39 @@ fn the_reads_of_a_released_window_take_its_files() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Waits until the node's job released a window.
+/// Waits until the range released the window of `coll` (seeded by [`seed`], archived and so
+/// frozen already) and gives the last answer: a delete of the archived document `_id` 2 is no
+/// longer refused by the cut (20, while the document is local, with its index entries) and finds
+/// nothing. The job's figures (`archive_metrics`) are the process's, which the other cases running
+/// in threads of this process share, so they say nothing of this collection.
 #[cfg(target_os = "linux")]
-fn released() {
-    until("the release", || {
-        let job = teseladb_server::archive_metrics::document();
-        (count(&job, "releases") >= 1).then_some(())
+fn released(c: &mut Client, coll: &str) -> Document {
+    let delete = Document::new().with("q", Document::new().with("_id", 2)).with("limit", 1_i32);
+    until("the release of the collection's window", || {
+        let r = c.run(
+            "app",
+            Document::new()
+                .with("delete", coll)
+                .with("deletes", vec![Value::Document(delete.clone())]),
+        );
+        (write_error_code(&r) != Some(Value::Int32(20))).then_some(r)
+    })
+}
+
+/// Waits until the archive of the time series `coll` holds rows and no pass adds more: its
+/// `Freeze` applied (the job archives only after it) and its window's files are all in the
+/// manifest, which the reads hide its local buckets by.
+#[cfg(target_os = "linux")]
+fn archived_buckets(c: &mut Client, coll: &str) {
+    let mut last = 0;
+    until("the archive of the buckets", || {
+        let rows = count(&archive_stats(c, coll), "rows");
+        let settled = rows > 0 && rows == last;
+        last = rows;
+        if !settled {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        settled.then_some(())
     });
 }
 
@@ -356,7 +396,7 @@ fn a_released_time_series_freezes_and_hides_its_buckets_by_their_last_measuremen
             c.run("app", Document::new().with("collMod", "ts").with("archive", archive.clone()));
         ok(&r).then_some(())
     });
-    released();
+    archived_buckets(&mut c, "ts");
     // A measurement below the cut lands in a bucket whose last measurement is below it: refused.
     let old = Document::new().with("t", Value::DateTime(JAN_2020 + 3_600_000)).with("m", 9);
     let r = c.run(
@@ -399,12 +439,8 @@ fn a_write_does_not_see_a_released_document() {
     seed(&mut c, "events");
     rule(&mut c, "events", true);
     archived(&mut c, "events", 5);
-    released();
-    let delete = Document::new().with("q", Document::new().with("_id", 2)).with("limit", 1_i32);
-    let r = c.run(
-        "app",
-        Document::new().with("delete", "events").with("deletes", vec![Value::Document(delete)]),
-    );
+    // The delete of `_id` 2 is the wait's own: no longer refused by the cut, it deletes nothing.
+    let r = released(&mut c, "events");
     assert!(ok(&r) && write_error_code(&r).is_none(), "{r:?}");
     assert_eq!(count(&r, "n"), 0, "{r:?}");
     let update = Document::new()
@@ -464,7 +500,8 @@ fn an_index_plan_over_a_released_window_takes_the_entries_of_its_files() {
     assert!(ok(&r), "{r:?}");
     rule(&mut c, "events", true);
     archived(&mut c, "events", 5);
-    released();
+    // With an index the window is released once its index entries are cleared.
+    released(&mut c, "events");
     let dated = || {
         Document::new()
             .with("find", "events")
@@ -523,7 +560,7 @@ fn a_purge_deletes_the_objects_of_a_copy_and_is_refused_once_entries_were_releas
     seed(&mut c, "released");
     rule(&mut c, "released", true);
     archived(&mut c, "released", 5);
-    released();
+    released(&mut c, "released");
     let r = c.run("app", Document::new().with("collMod", "released").with("archive", purge));
     assert_eq!(code(&r), Some(Value::Int32(72)), "{r:?}");
     drop(node);
@@ -539,7 +576,7 @@ fn dropping_a_collection_deletes_its_objects_once_the_store_answers() {
     seed(&mut c, "events");
     rule(&mut c, "events", true);
     archived(&mut c, "events", 5);
-    released();
+    released(&mut c, "events");
     let written = objects(&dir).len();
     assert!(written >= 1);
     // A store that fails: its folder is a plain file, under which no object can be deleted.
@@ -548,14 +585,123 @@ fn dropping_a_collection_deletes_its_objects_once_the_store_answers() {
     std::fs::write(&dir, b"not a folder").unwrap();
     let r = c.run("app", Document::new().with("drop", "events"));
     assert!(ok(&r), "{r:?}");
-    until("a failed deletion", || {
-        let job = teseladb_server::archive_metrics::document();
-        (count(&job, "storeErrors") >= 1).then_some(())
-    });
+    // Ten passes of the job (one every 100 ms) try the deletion and fail. The job's `storeErrors`
+    // are the process's: another case's failing store would end a wait on them early.
+    std::thread::sleep(Duration::from_secs(1));
+    let job = teseladb_server::archive_metrics::document();
+    assert!(count(&job, "storeErrors") >= 1, "{job:?}");
     assert_eq!(objects(&away).len(), written, "nothing was deleted while the store failed");
     std::fs::remove_file(&dir).unwrap();
     std::fs::rename(&away, &dir).unwrap();
     objects_become(&dir, 0);
     drop(node);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `teseladb admin` against `node`'s administration port.
+#[cfg(target_os = "linux")]
+fn admin(node: &Node, args: &[&str]) -> (i32, String, String) {
+    let at = node.admin_addr().expect("the administration port").to_string();
+    let argv: Vec<String> =
+        ["admin", "--node", at.as_str()].iter().chain(args).map(|s| (*s).to_owned()).collect();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = teseladb_server::run(&argv, &mut out, &mut err, &|| true);
+    (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+}
+
+/// The documents of `coll`, or `None` while the node cannot answer.
+#[cfg(target_os = "linux")]
+fn try_found(c: &mut Client, coll: &str) -> Option<usize> {
+    let r = c.run("app", Document::new().with("find", coll));
+    ok(&r).then(|| batch(&r, "firstBatch").len())
+}
+
+/// The objects of the store's folder, sorted.
+#[cfg(target_os = "linux")]
+fn sorted_objects(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut found = objects(dir);
+    found.sort();
+    found
+}
+
+/// 025 T158 (FR-068, contracts/archive.md: «Un clúster restaurado de una copia de seguridad lee
+/// los objetos del clúster original y nunca los borra»): a backup of a collection whose window was
+/// released carries its manifest and its declared SQL schema, and notes that the objects stay in
+/// the store; the cluster restored from it reads the released documents from the original's
+/// objects, and neither its job nor the drop of the collection deletes any of them.
+#[cfg(target_os = "linux")]
+fn a_restored_cluster_reads_the_original_objects_and_never_deletes_them() {
+    let dir = std::env::temp_dir().join(format!("teseladb-archive-restore-{}", std::process::id()));
+    let out = dir.with_extension("backup");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&dir).unwrap();
+    let node = node_on(&dir, true);
+    let mut c = Client::new(&node);
+    seed(&mut c, "events");
+    let schema = Document::new().with("version", 1_i32).with(
+        "jsonSchema",
+        Document::new().with("bsonType", "object").with(
+            "properties",
+            Document::new().with("name", Document::new().with("bsonType", "string")),
+        ),
+    );
+    let r = c.run("app", Document::new().with("sqlSetSchema", "events").with("schema", schema));
+    assert!(ok(&r), "{r:?}");
+    rule(&mut c, "events", true);
+    archived(&mut c, "events", 5);
+    released(&mut c, "events");
+    let written = sorted_objects(&dir);
+    assert!(!written.is_empty());
+
+    let (status, text, err) =
+        admin(&node, &["backup", "--at", "now", "--out", out.to_str().unwrap()]);
+    assert_eq!(status, 0, "{text}{err}");
+    let manifest = std::fs::read(out.join("manifest.bson")).expect("manifest.bson");
+    let m = Document::from(teseladb_bson::RawDoc::from_bytes(&manifest).unwrap());
+    let Some(Value::Document(note)) = m.get("archive") else { panic!("no note: {m:?}") };
+    assert_eq!(count(note, "collections"), 1, "{note:?}");
+    assert_eq!(count(note, "objects") as usize, written.len(), "{note:?}");
+    assert!(matches!(note.get("note"), Some(Value::String(_))), "{note:?}");
+    drop(node);
+
+    // A new cluster on the same store takes the backup.
+    let fresh = node_on(&dir, true);
+    let (status, text, err) = admin(&fresh, &["restore", "--from", out.to_str().unwrap()]);
+    assert_eq!(status, 0, "{text}{err}");
+    let mut c = Client::new(&fresh);
+    until("the restored documents", || (try_found(&mut c, "events") == Some(7)).then_some(()));
+    assert_eq!(count(&archive_stats(&mut c, "events"), "rows"), 5, "the restored manifest");
+    // The released documents are read from the original's objects: without the store they fail.
+    let away = dir.with_extension("away");
+    std::fs::rename(&dir, &away).unwrap();
+    teseladb_server::archive_reads::forget();
+    let by_id =
+        Document::new().with("find", "events").with("filter", Document::new().with("_id", 2));
+    let r = c.run("app", by_id.clone());
+    assert_eq!(code(&r), Some(Value::Int32(6)), "{r:?}");
+    std::fs::rename(&away, &dir).unwrap();
+    assert_eq!(found(&mut c, by_id), 1);
+    let r = c.run("app", Document::new().with("sqlGetSchema", "events"));
+    assert!(ok(&r), "{r:?}");
+    assert_eq!(r.get("source"), Some(&Value::from("declared")), "{r:?}");
+    assert!(format!("{r:?}").contains("name"), "the declared property: {r:?}");
+
+    // Several passes of the restored cluster's job, and the drop of the collection: the
+    // original's objects stay.
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(sorted_objects(&dir), written, "the job deleted an object of the original");
+    // Nor did it release or take out an entry of the original: the restored range has no window
+    // of its own, and a refused `Release` would have removed the entry.
+    let stats = archive_stats(&mut c, "events");
+    assert_eq!(count(&stats, "rows"), 5, "{stats:?}");
+    assert_eq!(count(&stats, "files") as usize, written.len(), "{stats:?}");
+    assert_eq!(found(&mut c, Document::new().with("find", "events")), 7);
+    let r = c.run("app", Document::new().with("drop", "events"));
+    assert!(ok(&r), "{r:?}");
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(sorted_objects(&dir), written, "the drop deleted an object of the original");
+    drop(fresh);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&out);
 }

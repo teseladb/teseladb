@@ -37,13 +37,20 @@ mod cases {
     /// The rounds of work each measure posts to each shard.
     const ROUNDS: usize = 4;
 
+    /// The data directory of the case, made where it is asked for: a path made on the test's thread and moved into a
+    /// statement would be memory of no shard freed on the shard when the statement's temporary store goes, a free of
+    /// the test's own and not of the statement's.
+    fn data_dir() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("teseladb-sql-frees-{}", std::process::id()))
+    }
+
     pub fn run() {
         let engine = NodeEngine::start(&EngineConfig { shards: 2, ..EngineConfig::default() })
             .expect("an engine");
-        let dir = std::env::temp_dir().join(format!("teseladb-sql-frees-{}", std::process::id()));
+        let dir = data_dir();
         std::fs::create_dir_all(dir.join("tmp")).expect("a data directory");
         let at = Instant::now();
-        statements_free_their_batches_where_they_reserved_them(&engine.probe(), &dir);
+        statements_free_their_batches_where_they_reserved_them(&engine.probe());
         println!(
             "test statements_free_their_batches_where_they_reserved_them ... ok ({:?})",
             at.elapsed()
@@ -140,11 +147,12 @@ mod cases {
         }
     }
 
-    /// Runs one [`Churn`] statement on `shard`, spilling to `dir`'s temporary store; only its count of rows leaves the
-    /// shard.
-    fn statement(shard: u32, dir: &std::path::Path) -> usize {
-        let dir = dir.to_path_buf();
+    /// Runs one [`Churn`] statement on `shard`, spilling to the temporary store of [`data_dir`]; only its count of rows
+    /// leaves the shard, and nothing made off the shard goes in: the closure captures nothing, as the closures that
+    /// measure the posting alone.
+    fn statement(shard: u32) -> usize {
         on_shard(shard, move || {
+            let dir = data_dir();
             let temp = Arc::new(TempStore::new(dir.join("tmp"), dir, None));
             // Measured already: a measure of the volume runs off the shard, which is not the statements' work.
             temp.measured(Space { free: 1 << 40, total: 1 << 41 });
@@ -165,13 +173,10 @@ mod cases {
         })
     }
 
-    fn statements_free_their_batches_where_they_reserved_them(
-        probe: &EngineProbe,
-        dir: &std::path::Path,
-    ) {
+    fn statements_free_their_batches_where_they_reserved_them(probe: &EngineProbe) {
         // Warm both shards up: their SQL group, their executor of the temporary store, their share.
         for shard in 0..2 {
-            assert_eq!(statement(shard, dir), (BATCHES as usize) * ROWS as usize);
+            assert_eq!(statement(shard), (BATCHES as usize) * ROWS as usize);
         }
         let start = foreign(probe);
         for _ in 0..ROUNDS {
@@ -182,7 +187,7 @@ mod cases {
         let idle = foreign(probe);
         for _ in 0..ROUNDS {
             for shard in 0..2 {
-                assert_eq!(statement(shard, dir), (BATCHES as usize) * ROWS as usize);
+                assert_eq!(statement(shard), (BATCHES as usize) * ROWS as usize);
             }
         }
         let busy = foreign(probe);

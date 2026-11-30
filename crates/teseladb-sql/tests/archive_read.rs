@@ -116,6 +116,45 @@ fn a_read_takes_the_files_of_the_windows_released_at_or_below_its_mark() {
     );
 }
 
+/// FR-068: a cluster restored from a backup reads the original's objects. Its range has no cut and released nothing,
+/// so the entries of the backup (`foreign`, written to be released) are read like its own, at any mark; a copy of the
+/// original and an entry of its own the range has not released yet are not.
+#[test]
+fn a_restored_range_reads_the_released_entries_of_the_original_cluster() {
+    let (_, mut manifest) = released_range();
+    for e in manifest.entries.values_mut() {
+        e.foreign = true;
+        e.span = span(b"a", b"z");
+        e.window = if e.id == 1 { (FIRST, 100) } else { (100, 200) };
+    }
+    let copy =
+        ManifestEntry { released: false, foreign: true, span: span(b"a", b"z"), ..entry(3, 29) };
+    manifest.entries.insert(3, copy);
+    let own = ManifestEntry { span: span(b"a", b"z"), ..entry(4, 39) };
+    manifest.entries.insert(4, own);
+    let restored = Archive::default();
+    let files =
+        files_to_read(Some(&rule(true)), &restored, &manifest, mark(1), &span(b"m", b"")).unwrap();
+    let taken: Vec<(u64, (i64, i64))> = files.iter().map(|f| (f.entry, f.window)).collect();
+    assert_eq!(taken, vec![(1, (FIRST, 100)), (2, (100, 200))]);
+    assert!(files.iter().all(|f| f.keys == span(b"m", b"z")), "{files:?}");
+    // A range that released one of them itself takes it once.
+    let collection = span(b"a", b"z");
+    let frozen = Archive::default().freeze(&collection, "createdAt", 300).expect("freeze");
+    let part = Released {
+        span: collection.clone(),
+        low: FIRST,
+        high: 100,
+        entry: 1,
+        mark: mark(10),
+        indexes_cleared: false,
+    };
+    let range = frozen.release(&collection, part).expect("release");
+    let files = files_to_read(Some(&rule(true)), &range, &manifest, mark(25), &collection).unwrap();
+    let taken: Vec<u64> = files.iter().map(|f| f.entry).collect();
+    assert_eq!(taken, vec![1, 2]);
+}
+
 #[test]
 fn each_file_is_taken_only_for_the_keys_the_scan_asks_for() {
     let (archive, manifest) = released_range();

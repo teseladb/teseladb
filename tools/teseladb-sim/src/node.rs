@@ -348,6 +348,20 @@ impl RangeState for NodeSm {
             NodeSm::Group0(_) | NodeSm::Kv(_) | NodeSm::Registered(_) => None,
         }
     }
+
+    fn released_drops(&self) -> Vec<teseladb_lsm::ReleasedDrop> {
+        match self {
+            NodeSm::Range(sm) => sm.released_drops(),
+            NodeSm::Group0(_) | NodeSm::Kv(_) | NodeSm::Registered(_) => Vec::new(),
+        }
+    }
+
+    fn shared_archive(&self) -> Option<std::sync::Arc<teseladb_range::archive::Archive>> {
+        match self {
+            NodeSm::Range(sm) => sm.shared_archive(),
+            NodeSm::Group0(_) | NodeSm::Kv(_) | NodeSm::Registered(_) => None,
+        }
+    }
 }
 
 impl teseladb_range::host::FenceOutcome for NodeOutput {
