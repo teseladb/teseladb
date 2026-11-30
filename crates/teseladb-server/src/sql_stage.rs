@@ -217,6 +217,10 @@ pub fn run(me: NodeId, coordinator: NodeId, frame: SqlFragment, temp: Option<Arc
             partition: spec.partition,
         });
     }
+    // A statement that ended while the partition was being opened reached none of its endpoints.
+    if sql_exchange::has_ended(statement) {
+        return;
+    }
     let mut store = match FragmentStore::on_shard(temp) {
         Ok(store) => store,
         Err(message) => {

@@ -177,6 +177,11 @@ fn run(handle: NodeHandle, coordinator: NodeId, frame: SqlFragment) {
     let Ok(mut inbox) = Inbox::open() else { return };
     inbox.listen(Endpoint::Fragment { statement, fragment });
     inbox.listen(Endpoint::Sender { statement, exchange: frame.exchange, sender: fragment });
+    // A statement that ended while this fragment was being opened (a `LIMIT` met, a kill, an error) sent its end
+    // before the fragment listened, and dropped its credit: run, it would wait for credit for good.
+    if sql_exchange::has_ended(statement) {
+        return;
+    }
     FRAGMENTS.fetch_add(1, Ordering::Relaxed);
     if let Some(core) = wait::this_shard().filter(|&core| core < 64) {
         CORES.fetch_or(1 << core, Ordering::Relaxed);
