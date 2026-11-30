@@ -122,9 +122,9 @@ pub fn sample_schema(samples: &[Document]) -> SqlSchema {
     )
 }
 
-/// The column type the rule of the sample gives values of these column types, as a property of a `$jsonSchema`
-/// with several `bsonType` does.
-pub(crate) fn merged_type(types: Vec<DataType>) -> Option<DataType> {
-    let seen = Seen { scalars: types, ..Seen::default() };
+/// The column type the rule of the sample gives values of these column types, and decimals when `decimal`, as a
+/// property of a `$jsonSchema` with several `bsonType` does.
+pub(crate) fn merged_type(types: Vec<DataType>, decimal: bool) -> Option<DataType> {
+    let seen = Seen { scalars: types, decimal, ..Seen::default() };
     seen.data_type()
 }

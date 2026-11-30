@@ -231,3 +231,35 @@ fn a_table_is_a_collection_of_a_database_or_of_the_session_s() {
     assert_eq!(TableName::resolve(&["a", "b", "c"], "shop"), None);
     assert_eq!(TableName::new("shop", "orders").namespace(), "shop.orders");
 }
+
+fn several(names: &[&str]) -> Value {
+    let names = names.iter().map(|name| Value::String((*name).into())).collect();
+    Value::Document(doc(vec![("bsonType", Value::Array(names))]))
+}
+
+#[test]
+fn a_validator_property_that_may_be_null_takes_the_type_of_its_other_values()
+-> Result<(), SchemaError> {
+    let schema = SqlSchema::from_json_schema(
+        &json_schema(vec![
+            ("name", several(&["string", "null"])),
+            ("n", several(&["int", "long", "null"])),
+            ("x", several(&["decimal", "int"])),
+            ("d", several(&["decimal", "string"])),
+            ("only_null", property("null")),
+            ("code", property("javascriptWithScope")),
+        ]),
+        Source::Validator,
+    )?;
+    assert_eq!(field(&schema, "name").map(Field::data_type), Some(&DataType::Utf8));
+    assert_eq!(field(&schema, "n").map(Field::data_type), Some(&DataType::Int64));
+    assert_eq!(
+        field(&schema, "x").map(Field::data_type),
+        Some(&DataType::Float64),
+        "a decimal among numbers, as a sample takes it"
+    );
+    assert_eq!(field(&schema, "d").map(Field::data_type), Some(&DataType::Utf8));
+    assert_eq!(field(&schema, "only_null"), None, "no type to take");
+    assert_eq!(field(&schema, "code"), None, "code with scope is read through _doc");
+    Ok(())
+}

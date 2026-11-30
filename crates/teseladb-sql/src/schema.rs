@@ -181,8 +181,16 @@ fn property_type(property: &Document) -> Result<Option<DataType>, SchemaError> {
     let names = bson_types(property)?;
     let scale = scale(property)?;
     let mut types = Vec::with_capacity(names.len());
+    let mut decimal = false;
     for name in &names {
         let data_type = match name.as_str() {
+            // A null is no type: the property takes those of its other values, as a sample does.
+            "null" | "undefined" => continue,
+            // A decimal without scale follows the rule of the sample: a text alone, a double among numbers.
+            "decimal" if scale.is_none() => {
+                decimal = true;
+                continue;
+            }
             "object" => object_type(property)?,
             "array" => match property.get("items") {
                 Some(Value::Document(items)) => match property_type(items)? {
@@ -198,9 +206,9 @@ fn property_type(property: &Document) -> Result<Option<DataType>, SchemaError> {
         };
         types.push(data_type);
     }
-    Ok(match types.len() {
-        0 => None,
-        1 => types.pop(),
-        _ => merged_type(types),
+    Ok(match (types.len(), decimal) {
+        (0, false) => None,
+        (1, false) => types.pop(),
+        _ => merged_type(types, decimal),
     })
 }
