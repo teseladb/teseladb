@@ -2709,7 +2709,7 @@ impl Backend for ServerBackend {
             placement.mark(),
             placement.range_keys(),
         );
-        crate::sql::statement::open(job, self.max_until, placement, (node, horizon))
+        crate::sql::statement::open(job, self.max_until, placement, (node, horizon), self.sql_port)
     }
 
     fn sql_more(

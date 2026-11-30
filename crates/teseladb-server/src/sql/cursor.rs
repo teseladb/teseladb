@@ -85,6 +85,8 @@ pub struct Serving {
     pub temp: Option<Arc<TempStore>>,
     /// The statement's mark and its ranges, which each ask checks the ranges still keep (FR-023).
     pub horizon: Horizon,
+    /// The port the statement came by, which counts how it ended (`teseladb_sql_statements_total{port}`).
+    pub port: metrics::Port,
 }
 
 /// The handle of a statement that a cursor holds: its asks go to the statement's thread, on its shard, from any
@@ -253,16 +255,16 @@ pub fn serve(
     head: &answer::Sender<Result<Head, CommandError>>,
     asks: &answer::Receiver<Ask>,
 ) {
-    let Serving { permit, limit, options, temp, horizon } = serving;
+    let Serving { permit, limit, options, temp, horizon, port } = serving;
     let planned = open_job(job, runner).and_then(|opened| rows_of_plan(opened, temp));
     let (shape, rows) = match planned {
         Err(e) => {
-            metrics::finished(metrics::Port::Wire, false);
+            metrics::finished(port, false);
             let _ = head.send(Err(e));
             return;
         }
         Ok(Err(answer)) => {
-            metrics::finished(metrics::Port::Wire, true);
+            metrics::finished(port, true);
             let _ = head.send(Ok(Head::Whole(answer)));
             return;
         }
@@ -281,9 +283,9 @@ pub fn serve(
     rows.end(&ended);
     OPEN.fetch_sub(1, Ordering::Relaxed);
     match ended {
-        Ended::Done => metrics::finished(metrics::Port::Wire, true),
-        Ended::Failed(_) => metrics::finished(metrics::Port::Wire, false),
-        Ended::Released => metrics::killed(metrics::Port::Wire),
+        Ended::Done => metrics::finished(port, true),
+        Ended::Failed(_) => metrics::finished(port, false),
+        Ended::Released => metrics::killed(port),
     }
 }
 

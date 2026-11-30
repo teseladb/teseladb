@@ -191,25 +191,29 @@ fn with_node_rows(mut job: SqlJob) -> SqlJob {
 /// # Errors
 ///
 /// The statement's error before its first row, with its code; `MaxTimeMSExpired` (50) when its time ends in the queue.
+///
+/// How it ends counts under `port`, the port it came by (`teseladb_sql_statements_total{port}`): the BI tools' port,
+/// REST, MCP and Flight SQL open their statements through the `sql` command too.
 pub fn open(
     job: SqlJob,
     deadline: Option<Instant>,
     placement: Placement,
     (node, horizon): (NodeSql, Horizon),
+    port: metrics::Port,
 ) -> Result<SqlOpened, CommandError> {
     let job = with_node_rows(job);
     let limit = admission::limit_of(&job.params);
     if !wait::in_engine_thread() {
         // A thread that is not the engine's (a command-line tool, a unit test) has no group to run in.
         let answer = run_job(job, &mut PlainRunner);
-        metrics::finished(metrics::Port::Wire, answer.is_ok());
+        metrics::finished(port, answer.is_ok());
         return answer.map(SqlOpened::Whole);
     }
     let queued = Instant::now();
     let permit = match admission::acquire(limit, deadline) {
         Ok(permit) => permit,
         Err(e) => {
-            metrics::finished(metrics::Port::Wire, false);
+            metrics::finished(port, false);
             return Err(command_error(&e));
         }
     };
@@ -220,7 +224,7 @@ pub fn open(
     };
     // A `killOp` that came while the statement waited in the queue ends it before its first step.
     if let Err(e) = control.check() {
-        metrics::finished(metrics::Port::Wire, false);
+        metrics::finished(port, false);
         return Err(command_error(&e));
     }
     let options = StepOptions::of(&job.params);
@@ -235,7 +239,7 @@ pub fn open(
     let (head_tx, head_rx) = answer::channel::<Result<Head, CommandError>>();
     let (ask_tx, ask_rx) = answer::channel::<cursor::Ask>();
     let temp = node.temp.clone();
-    let serving = Serving { permit, limit, options, temp, horizon };
+    let serving = Serving { permit, limit, options, temp, horizon, port };
     run_in_background(driver::in_sql_group(shares, move || {
         let mut runner =
             ReactorRunner { control, options, placement, seed, credit, node, streaming: true };
