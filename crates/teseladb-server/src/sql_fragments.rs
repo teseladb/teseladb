@@ -854,7 +854,8 @@ impl Coordination {
                     SqlEndReason::Error { code, message } => {
                         if RETRYABLE_CODES.contains(code) {
                             let node = leader_of(*fragment).unwrap_or(from);
-                            self.retry(*fragment, node)
+                            // The attempt that failed ended there: it hears no end of its own.
+                            self.retry(*fragment, node, false)
                         } else {
                             self.fail(coded_error(*code, message.clone(), false));
                             Vec::new()
@@ -869,7 +870,7 @@ impl Coordination {
     /// The leader of fragment `fragment`'s range is now `node`: the next attempt runs there.
     pub fn leader_moved(&mut self, fragment: u32, node: NodeId) -> Vec<(NodeId, SqlFrame)> {
         match self.leaves.get(&fragment) {
-            Some(leaf) if !leaf.done && leaf.node != node => self.retry(fragment, node),
+            Some(leaf) if !leaf.done && leaf.node != node => self.retry(fragment, node, true),
             _ => Vec::new(),
         }
     }
@@ -898,7 +899,7 @@ impl Coordination {
         let mut out = Vec::new();
         for fragment in on_it {
             match leader_of(fragment) {
-                Some(leader) if leader != node => out.extend(self.retry(fragment, leader)),
+                Some(leader) if leader != node => out.extend(self.retry(fragment, leader, true)),
                 _ => self.fail(coded_error(
                     coded::INTERNAL_ERROR,
                     format!("the range of fragment {fragment} has no leader"),
@@ -909,7 +910,11 @@ impl Coordination {
         out
     }
 
-    fn retry(&mut self, fragment: u32, node: NodeId) -> Vec<(NodeId, SqlFrame)> {
+    /// Runs `fragment` again on `node`. `old_running`: whether its current attempt may still run, and must be told
+    /// to end. One that ended on its own (it answered a retryable error) is not: its node holds a frame for an
+    /// endpoint nobody listens to until the next one registers it, so an end sent there would end the next attempt
+    /// when it runs on the same node, without a word to the coordinator, which would then wait for it forever.
+    fn retry(&mut self, fragment: u32, node: NodeId, old_running: bool) -> Vec<(NodeId, SqlFrame)> {
         let Some(leaf) = self.leaves.get_mut(&fragment) else {
             return Vec::new();
         };
@@ -918,7 +923,7 @@ impl Coordination {
         if leaf.frame.attempt >= MAX_ATTEMPTS {
             let message = format!("fragment {fragment} failed {MAX_ATTEMPTS} attempts");
             self.fail(coded_error(coded::INTERNAL_ERROR, message, true));
-            return vec![(old, ended)];
+            return if old_running { vec![(old, ended)] } else { Vec::new() };
         }
         leaf.frame.attempt += 1;
         leaf.node = node;
@@ -927,7 +932,9 @@ impl Coordination {
         // The old attempt ends, and so do its chunks not whole at the receivers, which grant the next attempt.
         let mut nodes: BTreeSet<NodeId> =
             leaf.frame.outputs.iter().map(|destination| destination.node).collect();
-        nodes.insert(old);
+        if old_running {
+            nodes.insert(old);
+        }
         let mut out: Vec<(NodeId, SqlFrame)> =
             nodes.into_iter().map(|to| (to, ended.clone())).collect();
         out.push((node, SqlFrame::Fragment(Box::new(leaf.frame.clone()))));
