@@ -77,6 +77,13 @@ pub struct SqlService {
 }
 
 impl SqlService {
+    /// The server side of TLS of the port, offering the protocol's ALPN, or `None` without TLS: the same for a TLS
+    /// started after `SSLRequest` and for one started at once (direct TLS), which must agree on that ALPN.
+    fn tls_config(&self) -> Option<Arc<ServerConfig>> {
+        let port = self.tls.as_ref().filter(|t| t.mode != TlsMode::Disabled)?;
+        port.with_alpn(&[teseladb_names::SQL_WIRE_ALPN.as_bytes().to_vec()]).config()
+    }
+
     /// The service of the node of `handle`, counting its connections in `open` up to `max` with the clients' port.
     #[must_use]
     pub fn new(
@@ -254,8 +261,12 @@ impl Drop for Counted {
 
 impl Side for SqlSide {
     fn sniff(&self) -> Sniff {
-        // The protocol asks for TLS in clear: the connection starts plain.
-        Sniff::Plain
+        // The protocol asks for TLS in clear (`SSLRequest`), or starts it at once (direct TLS, the clients of the
+        // protocol's version 17 with `sslnegotiation=direct`): a first byte that opens a TLS handshake is that.
+        match self.service.tls_config() {
+            Some(config) => Sniff::Either(config),
+            None => Sniff::Plain,
+        }
     }
 
     async fn serve(self: Rc<Self>, conn: Taken) {
@@ -273,7 +284,8 @@ impl Side for SqlSide {
         self.next.set(key + 1);
         self.open.borrow_mut().push((key, socket.clone()));
         let peer = conn.peer.unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
-        let _ = serve_connection(&svc, &socket, peer).await;
+        let direct = conn.tls;
+        let _ = serve_connection(&svc, &socket, peer, direct).await;
         self.open.borrow_mut().retain(|(k, _)| *k != key);
         shut(&socket);
     }
@@ -394,7 +406,19 @@ async fn serve_connection(
     svc: &Arc<SqlService>,
     socket: &Rc<RefCell<ConnectedSocket>>,
     peer: SocketAddr,
+    direct: Option<TlsSession>,
 ) -> Result<(), ExceptionPtr> {
+    // Direct TLS is taken only with the protocol's ALPN agreed, as the protocol's servers require: a client of
+    // another protocol that reached this port over TLS gets nothing.
+    let direct_binding = match (&direct, svc.tls_config()) {
+        (None, _) => None,
+        (Some(session), Some(config))
+            if session.alpn().as_deref() == Some(teseladb_names::SQL_WIRE_ALPN.as_bytes()) =>
+        {
+            Some(end_point(&config, session))
+        }
+        (Some(_), _) => return Ok(()),
+    };
     let started = Instant::now();
     let start_left = || {
         Duration::from_millis(START_DEADLINE_MS)
@@ -430,8 +454,13 @@ async fn serve_connection(
     );
     exec.set_peer(&peer.to_string(), true);
     let engine = BiEngine::new(Rc::new(RefCell::new(exec)), lsid, flag, peer.ip().to_string());
+    let mut conn = Connection::new(config, now_ms());
+    if let Some(binding) = direct_binding {
+        // The start comes inside the TLS the client opened: it is that of an `SSLRequest` answered `S`.
+        conn.tls_established(binding);
+    }
     let session = Rc::new(RefCell::new(Some(Session {
-        conn: Connection::new(config, now_ms()),
+        conn,
         engine,
         counted: None,
         handle: svc.handle.clone(),
@@ -499,7 +528,7 @@ async fn run(
                 return Ok(());
             }
             Step::StartTls => {
-                let Some(config) = svc.tls.as_ref().and_then(TlsPort::config) else {
+                let Some(config) = svc.tls_config() else {
                     return Ok(());
                 };
                 *io = upgrade(socket, config, start_left(), session).await?;
