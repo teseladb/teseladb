@@ -1,79 +1,204 @@
-//! 025 FR-036, SC-015, T116: a batch is freed on the shard that reserved it, also when SQL statements send batches
-//! between the cores of a node (leaf fragments on the cores of their ranges, keyed stages on the cores of the cut,
-//! the gather at the coordinator): the engine's counter of frees of memory no shard owns does not grow.
-#![cfg(target_os = "linux")]
+//! A batch is freed on the shard that reserved it (025 T069, FR-036): with statements running, spilling and reading
+//! back through the shard's disk executor, the engine's count of frees of memory no shard owns and of frees of another
+//! shard's memory does not grow past what the test's own posting of work costs.
+//!
+//! One engine per process (D4): a program with its own `main`. The posting of a closure from the test's thread and the
+//! probe of the counters free some memory across threads themselves, so the case measures that cost with closures that
+//! run nothing first, then the same number of closures that run statements, and compares.
 
-mod common;
+#[cfg(target_os = "linux")]
+mod cases {
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
 
-use std::net::SocketAddr;
-
-use common::{Client, READY, batch, config, docs, ok};
-use teseladb_bson::Document;
-use teseladb_io::engine::disk::DiskPlace;
-use teseladb_server::admin_http::{Method, request};
-use teseladb_server::node::{Node, NodeConfig};
-
-const DB: &str = "frees";
-
-/// The sum over the shards of `teseladb_engine_memory_foreign_frees` in the node's `/metrics`.
-fn foreign_frees(admin: &str) -> f64 {
-    let (status, body) = request(admin, Method::Get, "/metrics", b"").expect("the metrics");
-    assert_eq!(status, 200);
-    let text = String::from_utf8(body).expect("text");
-    let series: Vec<f64> = text
-        .lines()
-        .filter(|line| line.starts_with("teseladb_engine_memory_foreign_frees{"))
-        .filter_map(|line| line.rsplit(' ').next()?.parse().ok())
-        .collect();
-    assert!(!series.is_empty(), "no shard counts its foreign frees: {text}");
-    series.iter().sum()
-}
-
-#[test]
-fn statements_spread_over_the_cores_of_a_node_free_no_memory_another_shard_owns() {
-    let cfg = NodeConfig {
-        cores: Some(4),
-        admin_listen: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
-        ..config(Vec::new())
+    use teseladb::engine::core::reactor::internal_misc::run_in_background;
+    use teseladb::engine::core::thread::async_ as in_thread;
+    use teseladb_columns::array::{Int64Array, RecordBatch};
+    use teseladb_columns::datatypes::{DataType, Field, Schema, SchemaRef};
+    use teseladb_io::engine::stats::{EngineProbe, ShardMemory};
+    use teseladb_io::engine::{EngineConfig, NodeEngine, wait};
+    use teseladb_server::spill::{Space, TempStore};
+    use teseladb_server::sql::driver::{self, Control, StepOptions};
+    use teseladb_sqlexec::budget::Budget;
+    use teseladb_sqlexec::driver::Node;
+    use teseladb_sqlexec::operator::{
+        Batch, Inputs, IoRequest, IoResult, Operator, SpillFile, StatementEnv, Step,
     };
-    let node = Node::start(cfg, DiskPlace::Memory, None).expect("a node");
-    assert!(node.wait_ready(READY));
-    let mut c = Client::new(&node);
-    assert!(ok(&c.run(DB, Document::new().with("create", "events"))));
-    for from in (0..4000).step_by(500) {
-        let insert =
-            Document::new().with("insert", "events").with("documents", docs(from..from + 500));
-        assert!(ok(&c.run(DB, insert)));
+    use teseladb_sqlexec::spill::io_failure;
+    use teseladb_wire::commands::server_params::SqlParams;
+
+    const LIMIT: Duration = Duration::from_secs(60);
+    /// The batches each statement makes, spills and reads back.
+    const BATCHES: u64 = 64;
+    /// The rows of each batch.
+    const ROWS: i64 = 1024;
+    /// The rounds of work each measure posts to each shard.
+    const ROUNDS: usize = 4;
+
+    pub fn run() {
+        let engine = NodeEngine::start(&EngineConfig { shards: 2, ..EngineConfig::default() })
+            .expect("an engine");
+        let dir = std::env::temp_dir().join(format!("teseladb-sql-frees-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("tmp")).expect("a data directory");
+        let at = Instant::now();
+        statements_free_their_batches_where_they_reserved_them(&engine.probe(), &dir);
+        println!(
+            "test statements_free_their_batches_where_they_reserved_them ... ok ({:?})",
+            at.elapsed()
+        );
+        engine.stop();
+        drop(std::fs::remove_dir_all(&dir));
+        println!("test result: ok. 1 passed");
     }
-    let admin = node.admin_addr().expect("the admin port").to_string();
-    let statements = [
-        "SELECT count(*) AS n, sum(v) AS s FROM events",
-        "SELECT _id % 97 AS g, count(*) AS n FROM events GROUP BY _id % 97",
-        "SELECT count(*) AS n FROM events AS a JOIN events AS b ON a._id = b._id",
-        "SELECT _id FROM events WHERE v > 100 ORDER BY v DESC LIMIT 10",
-    ];
-    // A first round warms the node's pools; the count is taken around the next ones.
-    for sql in statements {
-        let r = c.run(DB, Document::new().with("sql", sql).with("batchSize", 100_000));
-        assert!(ok(&r), "{sql}: {r:?}");
-    }
-    let (fragments, _) = teseladb_server::sql_host::fragments_run();
-    let before = foreign_frees(&admin);
-    for _ in 0..5 {
-        for sql in statements {
-            let r = c.run(DB, Document::new().with("sql", sql).with("batchSize", 100_000));
-            assert!(ok(&r), "{sql}: {r:?}");
-            assert!(!batch(&r, "firstBatch").is_empty(), "{sql}");
+
+    fn on_shard<T: Send + 'static>(shard: u32, f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = mpsc::sync_channel(1);
+        assert!(
+            wait::post(
+                shard,
+                Box::new(move || {
+                    run_in_background(in_thread(move || {
+                        drop(tx.send(f()));
+                    }));
+                })
+            ),
+            "the engine runs"
+        );
+        match rx.recv_timeout(LIMIT) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("FAILED: shard {shard} did not answer within {LIMIT:?} ({e})");
+                std::process::exit(1);
+            }
         }
     }
-    let after = foreign_frees(&admin);
-    let (ran, cores) = teseladb_server::sql_host::fragments_run();
-    assert!(ran > fragments, "no fragment ran");
-    assert!(cores.count_ones() >= 2, "the fragments ran on the cores {cores:#b} only");
-    assert!(
-        (after - before).abs() < f64::EPSILON,
-        "{} frees of memory another shard owns while SQL ran",
-        after - before
-    );
-    node.stop();
+
+    /// The frees of memory no shard owns and of other shards' memory, over the engine's shards.
+    fn foreign(probe: &EngineProbe) -> (u64, u64) {
+        probe.memory().iter().fold((0, 0), |(foreign, cross), m: &ShardMemory| {
+            (foreign + m.foreign_frees, cross + m.cross_cpu_frees)
+        })
+    }
+
+    fn schema() -> SchemaRef {
+        Rc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]))
+    }
+
+    /// An operator that makes [`BATCHES`] batches; each is spilled as its values' bytes, read back into a new batch
+    /// and given.
+    #[derive(Debug, Default)]
+    struct Churn {
+        made: u64,
+        file: u64,
+    }
+
+    impl Operator for Churn {
+        fn step(&mut self, budget: &mut Budget, input: &mut Inputs, _: &StatementEnv) -> Step {
+            budget.charge(1, 0);
+            match input.take_io() {
+                None if self.made == BATCHES => Step::Done,
+                None => {
+                    self.made += 1;
+                    let values: Vec<u8> = (0..ROWS).flat_map(|n| n.to_le_bytes()).collect();
+                    Step::NeedIo(IoRequest::SpillWrite {
+                        file: SpillFile(self.file),
+                        chunk: values,
+                    })
+                }
+                Some(IoResult::Written { chunk, .. }) => {
+                    Step::NeedIo(IoRequest::SpillRead { file: SpillFile(self.file), chunk })
+                }
+                Some(IoResult::Bytes(bytes)) => {
+                    let values: Vec<i64> = bytes
+                        .chunks_exact(8)
+                        .map(|b| i64::from_le_bytes(b.try_into().unwrap_or([0; 8])))
+                        .collect();
+                    let batch: Batch = match RecordBatch::try_new(
+                        schema(),
+                        vec![Rc::new(Int64Array::from(values))],
+                    ) {
+                        Ok(batch) => batch,
+                        Err(e) => return Step::Failed(e.into()),
+                    };
+                    self.file += 1;
+                    Step::Output(batch)
+                }
+                Some(other) => Step::Failed(io_failure(other)),
+            }
+        }
+
+        fn schema(&self) -> SchemaRef {
+            schema()
+        }
+
+        fn inputs(&self) -> usize {
+            0
+        }
+
+        fn name(&self) -> &'static str {
+            "churn"
+        }
+    }
+
+    /// Runs one [`Churn`] statement on `shard`, spilling to `dir`'s temporary store; only its count of rows leaves the
+    /// shard.
+    fn statement(shard: u32, dir: &std::path::Path) -> usize {
+        let dir = dir.to_path_buf();
+        on_shard(shard, move || {
+            let temp = Arc::new(TempStore::new(dir.join("tmp"), dir, None));
+            // Measured already: a measure of the volume runs off the shard, which is not the statements' work.
+            temp.measured(Space { free: 1 << 40, total: 1 << 41 });
+            driver::in_sql_group(100.0, move || {
+                let account = teseladb_server::sql::memory::account(usize::MAX, usize::MAX);
+                let env = Rc::new(StatementEnv::new(0, 1, account));
+                let options = StepOptions::of(&SqlParams::default());
+                driver::drive_here_in(
+                    Node::leaf(Box::new(Churn::default())),
+                    env,
+                    (Control::new(None), options),
+                    Some(temp),
+                )
+                .map_or(0, |batches| batches.iter().map(RecordBatch::num_rows).sum())
+            })
+            .get()
+            .unwrap_or(0)
+        })
+    }
+
+    fn statements_free_their_batches_where_they_reserved_them(
+        probe: &EngineProbe,
+        dir: &std::path::Path,
+    ) {
+        // Warm both shards up: their SQL group, their executor of the temporary store, their share.
+        for shard in 0..2 {
+            assert_eq!(statement(shard, dir), (BATCHES as usize) * ROWS as usize);
+        }
+        let start = foreign(probe);
+        for _ in 0..ROUNDS {
+            for shard in 0..2 {
+                assert_eq!(on_shard(shard, || 0_usize), 0);
+            }
+        }
+        let idle = foreign(probe);
+        for _ in 0..ROUNDS {
+            for shard in 0..2 {
+                assert_eq!(statement(shard, dir), (BATCHES as usize) * ROWS as usize);
+            }
+        }
+        let busy = foreign(probe);
+        let cost = (idle.0 - start.0, idle.1 - start.1);
+        let with_sql = (busy.0 - idle.0, busy.1 - idle.1);
+        assert!(
+            with_sql.0 <= cost.0 && with_sql.1 <= cost.1,
+            "the statements freed memory of no shard or of another shard: {with_sql:?} against {cost:?} for the \
+             posting alone"
+        );
+    }
+}
+
+fn main() {
+    #[cfg(target_os = "linux")]
+    cases::run();
 }

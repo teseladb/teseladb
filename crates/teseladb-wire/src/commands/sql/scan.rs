@@ -11,11 +11,11 @@
 //! and reads no more than its budget.
 
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use teseladb_columns::datatypes::SchemaRef;
 use teseladb_columns::record_batch::RecordBatch;
@@ -248,6 +248,13 @@ static COLUMN_BLOCKS: AtomicU64 = AtomicU64::new(0);
 static DOCUMENTS_DECODED: AtomicU64 = AtomicU64::new(0);
 /// Values of the node's statements that did not fit their column (`teseladb_sql_schema_mismatches_total`).
 static MISMATCHES: AtomicU64 = AtomicU64::new(0);
+/// Blocks the node's statements ruled out by their zone maps (`teseladb_sql_blocks_pruned_total`).
+static BLOCKS_PRUNED: AtomicU64 = AtomicU64::new(0);
+
+/// Blocks the node's statements ruled out by their zone maps, since it started.
+pub fn blocks_pruned_total() -> u64 {
+    BLOCKS_PRUNED.load(Ordering::Relaxed)
+}
 
 /// Column blocks the node's statements took whole as arrays, since it started.
 pub fn column_blocks_total() -> u64 {
@@ -265,6 +272,16 @@ pub fn schema_mismatches_total() -> u64 {
     MISMATCHES.load(Ordering::Relaxed)
 }
 
+/// [`schema_mismatches_total`] by database and collection; a scan that was not told its table counts under empty
+/// names. Written only when a value does not fit.
+static MISMATCHES_BY_TABLE: Mutex<BTreeMap<(String, String), u64>> = Mutex::new(BTreeMap::new());
+
+/// The values that did not fit their column, by database and collection (`teseladb_sql_schema_mismatches_total{db,
+/// collection}`).
+pub fn schema_mismatches_by_table() -> BTreeMap<(String, String), u64> {
+    MISMATCHES_BY_TABLE.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
 /// Counts `n` more in `cell` and in the node's `total`.
 fn count(cell: &Cell<u64>, total: &AtomicU64, n: u64) {
     cell.set(cell.get() + n);
@@ -280,9 +297,24 @@ pub struct ScanStats {
     again: Cell<u64>,
     examined: Cell<u64>,
     mismatches: Cell<u64>,
+    pruned: Cell<u64>,
+}
+
+/// Whether a block with zone maps `zones` may hold a row of `filter`; one that may not is counted as ruled out.
+fn may_match(filter: Option<&StoredFilter>, zones: &dyn Zones, stats: &ScanStats) -> bool {
+    let may = filter.is_none_or(|f| f.block_may_match(zones));
+    if !may {
+        count(&stats.pruned, &BLOCKS_PRUNED, 1);
+    }
+    may
 }
 
 impl ScanStats {
+    /// Blocks ruled out by their zone maps (`EXPLAIN ANALYZE`, `teseladb_sql_blocks_pruned_total`).
+    pub fn blocks_pruned(&self) -> u64 {
+        self.pruned.get()
+    }
+
     /// Documents decoded against the schema.
     pub fn documents_decoded(&self) -> u64 {
         self.decoded.get()
@@ -321,6 +353,8 @@ pub struct TableScan {
     left: Option<usize>,
     concern: ReadConcern,
     stats: Rc<ScanStats>,
+    /// The database and the collection it reads, which its mismatches are counted by.
+    table: Option<(String, String)>,
 }
 
 impl fmt::Debug for TableScan {
@@ -372,7 +406,15 @@ impl TableScan {
             left: request.limit,
             concern,
             stats: Rc::default(),
+            table: None,
         })
+    }
+
+    /// The same scan, reading collection `collection` of `database`: its mismatches count under that name
+    /// (`teseladb_sql_schema_mismatches_total{db,collection}`).
+    #[must_use]
+    pub fn of_table(self, database: &str, collection: &str) -> TableScan {
+        TableScan { table: Some((database.to_owned(), collection.to_owned())), ..self }
     }
 
     /// What it did so far.
@@ -390,7 +432,7 @@ impl TableScan {
                 Some(f) => f.keep(batch, &mut fault),
                 None => all_of(batch.len()),
             };
-            let block = |z: &dyn Zones| filter.is_none_or(|f| f.block_may_match(z));
+            let block = |z: &dyn Zones| may_match(filter, z, &self.stats);
             let ask = ReadAsk {
                 span: (&start, &end),
                 examine,
@@ -461,7 +503,7 @@ impl TableScan {
                     Some(f) => f.keep(batch, &mut fault),
                     None => all_of(batch.len()),
                 };
-                let block = |z: &dyn Zones| filter.is_none_or(|f| f.block_may_match(z));
+                let block = |z: &dyn Zones| may_match(filter, z, &self.stats);
                 let ask = ReadAsk {
                     span: (&start, upto),
                     examine: docs.max(1),
@@ -500,7 +542,13 @@ impl TableScan {
         }
         let before = self.decoder.mismatches();
         let batch = self.decoder.finish().map_err(|e| SqlError::Execution(e.to_string()))?;
-        count(&self.stats.mismatches, &MISMATCHES, self.decoder.mismatches() - before);
+        let mismatched = self.decoder.mismatches() - before;
+        count(&self.stats.mismatches, &MISMATCHES, mismatched);
+        if mismatched > 0 {
+            let mut by_table = MISMATCHES_BY_TABLE.lock().unwrap_or_else(PoisonError::into_inner);
+            let table = self.table.clone().unwrap_or_default();
+            *by_table.entry(table).or_default() += mismatched;
+        }
         let batch = RecordBatch::try_new(Rc::clone(&self.schema), batch.columns().to_vec())?;
         let batch = match self.left {
             Some(left) if batch.num_rows() > left => batch.slice(0, left),
@@ -545,6 +593,10 @@ impl Operator for TableScan {
 
     fn name(&self) -> &'static str {
         "TableScan"
+    }
+
+    fn blocks_pruned(&self) -> u64 {
+        self.stats.blocks_pruned()
     }
 }
 

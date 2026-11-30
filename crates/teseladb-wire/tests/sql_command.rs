@@ -211,6 +211,41 @@ fn a_statement_over_a_collection_without_schema_records_the_sampled_one_once() {
 }
 
 #[test]
+fn distinct_on_keeps_the_first_row_of_each_key_in_the_order_given() {
+    let mut m = with_orders();
+    let r = ok(
+        &mut m,
+        r#"{"sql":"SELECT DISTINCT ON (country) country, n FROM orders WHERE country IS NOT NULL ORDER BY country, n DESC"}"#,
+    );
+    let rows: Vec<(Value, Value)> = batch(cursor(&r), "firstBatch")
+        .into_iter()
+        .map(|d| (field(d, "country").clone(), field(d, "n").clone()))
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (Value::from("ES"), Value::Int64(9)),
+            (Value::from("FR"), Value::Int64(3)),
+            (Value::from("PT"), Value::Int64(7)),
+        ]
+    );
+}
+
+#[test]
+fn a_statement_the_sql_does_not_run_answers_115_with_its_sqlstate() {
+    let mut m = with_orders();
+    let r = m.run("shop", sql("SELECT n INTO copy FROM orders"));
+    assert_eq!(r.get("code"), Some(&Value::Int32(115)), "{r:?}");
+    // The SQLSTATE the port of the BI tools gives for it (contracts/sql-command.md).
+    assert_eq!(r.get("sqlState"), Some(&Value::from("0A000")), "{r:?}");
+    let r = m.run(
+        "shop",
+        sql("WITH RECURSIVE t(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM t) SELECT x FROM t"),
+    );
+    assert_eq!(r.get("code"), Some(&Value::Int32(115)), "{r:?}");
+}
+
+#[test]
 fn the_proposal_of_a_schema_has_the_same_request_on_every_node() {
     use teseladb_wire::commands::sql::schema_request;
     assert_eq!(schema_request(7, 0), schema_request(7, 0));
@@ -225,6 +260,48 @@ fn a_statement_answers_115_while_a_node_lacks_the_sql_frames() {
     assert_eq!(code(&mut m, sql("SELECT n FROM orders")), 115);
     m.old_sql_node = false;
     ok(&mut m, r#"{"sql":"SELECT n FROM orders"}"#);
+}
+
+#[test]
+fn show_functions_lists_the_functions_of_the_node_with_their_kind() {
+    let mut m = with_orders();
+    let r = ok(&mut m, r#"{"sql":"SHOW FUNCTIONS","batchSize":100000}"#);
+    let rows: Vec<(Value, Value)> = batch(cursor(&r), "firstBatch")
+        .into_iter()
+        .map(|d| (field(d, "function_name").clone(), field(d, "function_type").clone()))
+        .collect();
+    for (name, kind) in [("upper", "scalar"), ("count", "aggregate"), ("row_number", "window")] {
+        assert!(rows.contains(&(Value::from(name), Value::from(kind))), "{name}: {rows:?}");
+    }
+    let r = ok(&mut m, r#"{"sql":"SHOW FUNCTIONS LIKE 'uppe_'"}"#);
+    let names: Vec<&Value> =
+        batch(cursor(&r), "firstBatch").into_iter().map(|d| field(d, "function_name")).collect();
+    assert_eq!(names, vec![&Value::from("upper")]);
+}
+
+#[test]
+fn pg_settings_shows_the_variables_the_session_set() {
+    let mut m = with_orders();
+    let lsid = Document::new().with("id", Value::Binary { subtype: 4, bytes: vec![9; 16] });
+    let set = sql("SET TIME ZONE 'Europe/Madrid'").with("lsid", lsid.clone());
+    let r = m.run("shop", set);
+    assert_eq!(field(&r, "ok"), &Value::Double(1.0), "{r:?}");
+    let read = "SELECT setting FROM pg_catalog.pg_settings WHERE name = 'timezone'";
+    let setting = |m: &mut Mem, cmd: Document| {
+        let r = m.run("shop", cmd);
+        assert_eq!(field(&r, "ok"), &Value::Double(1.0), "{r:?}");
+        batch(cursor(&r), "firstBatch").first().map(|d| field(d, "setting").clone())
+    };
+    assert_eq!(
+        setting(&mut m, sql(read).with("lsid", lsid)),
+        Some(Value::from("Europe/Madrid")),
+        "the session's own value"
+    );
+    assert_ne!(
+        setting(&mut m, sql(read)),
+        Some(Value::from("Europe/Madrid")),
+        "another statement has the defaults"
+    );
 }
 
 #[test]

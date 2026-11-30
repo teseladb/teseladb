@@ -16,11 +16,9 @@
 // under the License.
 
 use crate::bytes::Bytes;
-#[cfg(feature = "arrow")]
 use crate::format::arrow::ProjectionMask;
 use crate::format::errors::{ParquetError, Result};
 use crate::format::file::FOOTER_SIZE;
-#[cfg(feature = "arrow")]
 use crate::format::file::metadata::dictionary::decode_dictionary_page;
 use crate::format::file::metadata::page_index::{PageIndex, PageIndexProvider};
 use crate::format::file::metadata::parser::decode_metadata;
@@ -35,7 +33,6 @@ use std::iter::FusedIterator;
 use std::rc::Rc;
 use std::slice::Iter;
 use std::{io::Read, ops::Range};
-#[cfg(feature = "arrow")]
 use teseladb_columns::array::ArrayRef;
 
 use crate::format::DecodeResult;
@@ -227,7 +224,6 @@ impl ColumnChunkMask {
     }
 
     /// Creates a mask selecting the leaf columns in an Arrow projection.
-    #[cfg(feature = "arrow")]
     pub fn from_projection(projection: &ProjectionMask, schema: &SchemaDescriptor) -> Self {
         Self::columns((0..schema.num_columns()).filter(|&i| projection.leaf_included(i)))
     }
@@ -670,46 +666,6 @@ impl ParquetMetaDataReader {
         Ok(())
     }
 
-    /// Given a [`MetadataFetch`], parse and return the [`ParquetMetaData`] in a single pass.
-    ///
-    /// This call will consume `self`.
-    ///
-    /// See [`Self::with_prefetch_hint`] for a discussion of how to reduce the number of fetches
-    /// performed by this function.
-
-    /// Given a [`MetadataSuffixFetch`], parse and return the [`ParquetMetaData`] in a single pass.
-    ///
-    /// This call will consume `self`.
-    ///
-    /// See [`Self::with_prefetch_hint`] for a discussion of how to reduce the number of fetches
-    /// performed by this function.
-    /// Attempts to (asynchronously) parse the footer metadata (and optionally page indexes)
-    /// given a [`MetadataFetch`].
-    ///
-    /// See [`Self::with_prefetch_hint`] for a discussion of how to reduce the number of fetches
-    /// performed by this function.
-
-    /// Attempts to (asynchronously) parse the footer metadata (and optionally page indexes)
-    /// given a [`MetadataSuffixFetch`].
-    ///
-    /// See [`Self::with_prefetch_hint`] for a discussion of how to reduce the number of fetches
-    /// performed by this function.
-
-    /// Asynchronously fetch the page index structures when a [`ParquetMetaData`] has already
-    /// been obtained. See [`Self::new_with_metadata()`].
-    ///
-    /// See [`Self::read_page_indexes()`] for a description of the replacement behavior on
-    /// multiple calls.
-
-    /// Asynchronously loads the page index structures described by the stored [`ParquetMetaData`],
-    /// returning the metadata together with the decoded page index.
-    ///
-    /// Unlike [`Self::load_page_index`], this returns the newly decoded [`PageIndex`] separately;
-    /// any page index already attached to the returned metadata is unchanged. This is useful for
-    /// populating an external page index cache. The page index is `None` when no indexes were
-    /// requested or found. This operation consumes `self`, but returns the stored metadata as the
-    /// first tuple element.
-
     /// Reads and decodes the dictionary page of a column chunk into an Arrow array.
     ///
     /// Returns `Ok(None)` if the column chunk has no dictionary page, or if
@@ -727,7 +683,6 @@ impl ParquetMetaDataReader {
     /// dictionary-encoded (i.e. that the dictionary contains every value in
     /// the chunk) -- callers that need that guarantee should check
     /// [`crate::format::file::metadata::ColumnChunkMetaData::page_encoding_stats_mask`].
-    #[cfg(feature = "arrow")]
     pub fn read_column_dictionary<R: ChunkReader>(
         reader: &R,
         metadata: &ParquetMetaData,
@@ -911,7 +866,6 @@ fn parse_page_index_data(
 /// page, or `None` if the column chunk has no dictionary page or is not a
 /// `BYTE_ARRAY` column (the only physical type [`decode_dictionary_page`]
 /// currently supports).
-#[cfg(feature = "arrow")]
 fn dictionary_page_byte_range(
     metadata: &ParquetMetaData,
     row_group_idx: usize,
@@ -974,7 +928,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_try_parse() {
         let file = get_test_file("alltypes_tiny_pages.parquet");
         let len = file.len();
@@ -1085,7 +1038,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_read_page_index_and_finish() {
         use crate::format::file::metadata::page_index::PageIndexProvider;
 

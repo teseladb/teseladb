@@ -2,14 +2,26 @@
 //! range unites its local documents with the files of the windows it released at or below the read's mark, each
 //! taken only for the keys of its released span the scan asks for.
 //!
-//! That the rows of a file are those the cluster gave for its window at the file's mark is the archive job's to
-//! keep (T149, T150) and is checked there; the local documents those windows hide are the range's (`Archive::hides`,
-//! tested in `teseladb-range`).
+//! A file read back gives the rows a local read gave for its documents (SC-010), only for the read's keys, with the
+//! columns the table gained since from the documents; a damaged file fails with 347. Which documents a window holds
+//! at the file's mark is the archive job's to keep (T149, T150); the local documents those windows hide are the
+//! range's (`Archive::hides`, tested in `teseladb-range`).
 
+mod archive_support;
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use archive_support as support;
+use teseladb_columns::array::RecordBatch;
+use teseladb_columns::compute::{concat_batches, sort_to_indices, take_record_batch};
+use teseladb_columns::datatypes::SchemaRef;
 use teseladb_keys::Hlc;
 use teseladb_meta::archive::{ArchiveRule, ArchiveState, ManifestEntry};
 use teseladb_range::archive::{Archive, FIRST, Released, Span};
-use teseladb_sql::archive::{ArchiveError, FileRead, files_to_read};
+use teseladb_sql::archive::file::check_file;
+use teseladb_sql::archive::{ArchiveError, ArchiveScan, FileRead, files_to_read};
+use teseladb_sql::source::BatchDecoder;
 
 fn mark(physical: u64) -> Hlc {
     Hlc { physical, logical: 0 }
@@ -30,6 +42,7 @@ fn entry(id: u64, at: u64) -> ManifestEntry {
         range: 1,
         mark: mark(at),
         schema_version: 3,
+        bytes: 1000 + id,
         released: true,
         ..ManifestEntry::default()
     }
@@ -39,7 +52,7 @@ fn entry(id: u64, at: u64) -> ManifestEntry {
 fn released_range() -> (Archive, ArchiveState) {
     let collection = span(b"a", b"z");
     let archive = Archive::default().freeze(&collection, "createdAt", 300).expect("freeze");
-    let window = |low, high, entry, at| Released {
+    let released = |low, high, entry, at| Released {
         span: collection.clone(),
         low,
         high,
@@ -47,8 +60,8 @@ fn released_range() -> (Archive, ArchiveState) {
         mark: mark(at),
         indexes_cleared: false,
     };
-    let first = window(FIRST, 100, 1, 10);
-    let second = window(100, 200, 2, 20);
+    let first = released(FIRST, 100, 1, 10);
+    let second = released(100, 200, 2, 20);
     let archive = archive.release(&collection, first).expect("first window");
     let archive = archive.release(&collection, second).expect("second window");
     let mut manifest = ArchiveState { rule: Some(rule(true)), ..ArchiveState::default() };
@@ -88,6 +101,7 @@ fn a_read_takes_the_files_of_the_windows_released_at_or_below_its_mark() {
                 window: (FIRST, 100),
                 file_mark: mark(9),
                 schema_version: 3,
+                bytes: 1001,
             },
             FileRead {
                 entry: 2,
@@ -96,6 +110,7 @@ fn a_read_takes_the_files_of_the_windows_released_at_or_below_its_mark() {
                 window: (100, 200),
                 file_mark: mark(19),
                 schema_version: 3,
+                bytes: 1002,
             },
         ]
     );
@@ -112,10 +127,134 @@ fn each_file_is_taken_only_for_the_keys_the_scan_asks_for() {
     assert!(outside.is_empty(), "keys past the collection's");
 }
 
+/// The rows of the documents `ids` as a local read of the table gives them (SC-010's reference).
+fn local_rows(schema: &SchemaRef, ids: impl IntoIterator<Item = i64>) -> RecordBatch {
+    let mut decoder = BatchDecoder::new(Rc::clone(schema), None);
+    for i in ids {
+        decoder.push_row(&support::document(i)).unwrap();
+    }
+    decoder.finish().unwrap()
+}
+
+/// `batches` with their rows in the order of `_id`.
+fn by_id(schema: &SchemaRef, batches: &[RecordBatch]) -> RecordBatch {
+    let all = concat_batches(schema, batches).unwrap();
+    let order = sort_to_indices(all.column(0).as_ref(), None, None).unwrap();
+    take_record_batch(&all, &order).unwrap()
+}
+
+#[test]
+fn the_rows_read_from_a_file_are_those_the_cluster_gave_for_its_window_at_the_files_mark() {
+    let schema = support::table(true);
+    let file = support::written(&schema, (0..300).rev(), 64, 16);
+    let store = HashMap::from([("f1".to_owned(), file.bytes.clone())]);
+    let scan = ArchiveScan::new(
+        vec![support::read_of("f1", file.bytes.len(), (b"k", b"l"))],
+        Rc::clone(&schema),
+        None,
+        None,
+    );
+    let run = support::run(scan, &store);
+    assert_eq!(run.error, None);
+    assert_eq!(
+        by_id(&schema, &run.batches),
+        local_rows(&schema, 0..300),
+        "every row, every column"
+    );
+    assert_eq!(file.rows, 300);
+    assert_eq!(check_file(&file.bytes, file.checksum), Ok(300));
+}
+
+#[test]
+fn a_read_takes_from_a_file_only_the_rows_of_its_span_of_keys() {
+    let schema = support::table(true);
+    let file = support::written(&schema, 0..300, 50, 10);
+    let store = HashMap::from([("f1".to_owned(), file.bytes.clone())]);
+    let keys = (support::key(100), support::key(130));
+    let scan = ArchiveScan::new(
+        vec![support::read_of("f1", file.bytes.len(), (&keys.0, &keys.1))],
+        Rc::clone(&schema),
+        Some(&[0, 2]),
+        None,
+    );
+    let run = support::run(scan, &store);
+    assert_eq!(run.error, None);
+    assert_eq!(support::ids(&run.batches), (100..130).collect::<Vec<_>>());
+    assert!(run.batches.iter().all(|b| b.num_columns() == 2), "the asked columns alone");
+}
+
+#[test]
+fn a_column_the_table_gained_after_the_file_was_written_comes_from_its_documents() {
+    let old = support::table(false);
+    let file = support::written(&old, 0..40, 1024, 1024);
+    let store = HashMap::from([("f1".to_owned(), file.bytes.clone())]);
+    let now = support::table(true);
+    let scan = ArchiveScan::new(
+        vec![support::read_of("f1", file.bytes.len(), (b"k", b"l"))],
+        Rc::clone(&now),
+        None,
+        None,
+    );
+    let run = support::run(scan, &store);
+    assert_eq!(run.error, None);
+    assert_eq!(by_id(&now, &run.batches), local_rows(&now, 0..40));
+}
+
+#[test]
+fn a_damaged_file_fails_the_read_with_347_and_the_check_of_the_job() {
+    let schema = support::table(true);
+    let file = support::written(&schema, 0..200, 1024, 1024);
+    let mut damaged = file.bytes.clone();
+    let middle = damaged.len() / 3;
+    damaged[middle] ^= 0x55;
+    let store = HashMap::from([("f1".to_owned(), damaged.clone())]);
+    let scan = ArchiveScan::new(
+        vec![support::read_of("f1", damaged.len(), (b"k", b"l"))],
+        Rc::clone(&schema),
+        None,
+        None,
+    );
+    let run = support::run(scan, &store);
+    let error = run.error.expect("a damaged page fails the read");
+    assert!(error.contains("DataCorruptionDetected (347)"), "{error}");
+    assert!(check_file(&damaged, file.checksum).is_err());
+    assert!(matches!(
+        check_file(&file.bytes, file.checksum ^ 1),
+        Err(ArchiveError::Checksum { .. })
+    ));
+}
+
+#[test]
+fn a_store_that_does_not_answer_fails_the_read_as_retryable() {
+    let schema = support::table(true);
+    let scan = ArchiveScan::new(
+        vec![support::read_of("gone", 4096, (b"k", b"l"))],
+        Rc::clone(&schema),
+        None,
+        None,
+    );
+    let run = support::run(scan, &HashMap::new());
+    let error = run.error.expect("no object");
+    assert!(error.contains("RetryableError"), "{error}");
+}
+
 #[test]
 fn a_released_window_without_its_manifest_entry_is_an_error_not_a_silent_gap() {
     let (archive, mut manifest) = released_range();
     manifest.entries.remove(&2);
     let read = files_to_read(Some(&rule(true)), &archive, &manifest, mark(25), &span(b"a", b"z"));
     assert_eq!(read, Err(ArchiveError::MissingEntry(2)));
+}
+
+#[test]
+fn a_files_keys_and_documents_come_back_whole_in_key_order() {
+    let schema = support::table(true);
+    let file = support::written(&schema, (0..300).rev(), 64, 16);
+    let rows = teseladb_sql::archive::file::key_rows(&file.bytes).unwrap();
+    let want: Vec<(Vec<u8>, Vec<u8>)> =
+        (0..300).map(|i| (support::key(i), support::document(i))).collect();
+    assert_eq!(rows, want);
+    let mut damaged = file.bytes.clone();
+    damaged.truncate(damaged.len() / 2);
+    assert!(teseladb_sql::archive::file::key_rows(&damaged).is_err());
 }

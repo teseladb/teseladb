@@ -4,8 +4,8 @@
 
 //! [`TreeNode`] for visiting and rewriting expression and plan trees
 
+use crate::common::HashMap;
 use crate::common::Result;
-use std::collections::HashMap;
 use std::hash::Hash;
 use std::rc::Rc;
 
@@ -1231,7 +1231,7 @@ impl<T: ConcreteTreeNode> TreeNode for T {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::collections::HashMap;
+    use crate::common::HashMap;
     use std::fmt::Display;
     use std::rc::Rc;
 
@@ -2188,13 +2188,13 @@ pub(crate) mod tests {
         let node_d_ref = &node_c_ref.children[1];
         let node_a_ref = &node_d_ref.children[0];
 
-        let mut m: HashMap<&TestTreeNode<String>, usize> = HashMap::new();
+        let mut m: HashMap<&TestTreeNode<String>, usize> = <HashMap<_, _>>::default();
         tree.apply(|e| {
             *m.entry(e).or_insert(0) += 1;
             Ok(TreeNodeRecursion::Continue)
         })?;
 
-        let expected = HashMap::from([
+        let expected = <HashMap<_, _>>::from_iter([
             (node_f_ref, 1),
             (node_e_ref, 1),
             (node_c_ref, 2),
@@ -2224,10 +2224,10 @@ pub(crate) mod tests {
             }
         }
 
-        let mut visitor = TestVisitor { m: HashMap::new() };
+        let mut visitor = TestVisitor { m: <HashMap<_, _>>::default() };
         tree.visit(&mut visitor)?;
 
-        let expected = HashMap::from([
+        let expected = <HashMap<_, _>>::from_iter([
             (node_f_ref, (1, 1)),
             (node_e_ref, (1, 1)),
             (node_c_ref, (2, 2)),

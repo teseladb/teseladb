@@ -30,8 +30,8 @@ use teseladb_columns::buffer::{BooleanBuffer, NullBuffer};
 use teseladb_columns::data::ArrayDataBuilder;
 use teseladb_columns::schema::{ArrowError, DataType, Field};
 
-use std::collections::HashMap;
 use std::rc::Rc;
+use teseladb_sqlplan::common::HashMap;
 
 /// Return BooleanArray indicating which strings in an array match an array of
 /// regular expressions.
@@ -84,7 +84,7 @@ where
 
     let nulls = NullBuffer::union(array.nulls(), regex_array.nulls());
 
-    let mut patterns: HashMap<String, Regex> = HashMap::new();
+    let mut patterns: HashMap<String, Regex> = <HashMap<_, _>>::default();
     let mut result = BooleanBufferBuilder::new(array.len());
 
     let complete_pattern = match flags_array {
@@ -202,7 +202,7 @@ where
 
 macro_rules! process_regexp_array_match {
     ($array:expr, $regex_array:expr, $flags_array:expr, $list_builder:expr) => {
-        let mut patterns: HashMap<String, Regex> = HashMap::new();
+        let mut patterns: HashMap<String, Regex> = <HashMap<_, _>>::default();
 
         let complete_pattern = match $flags_array {
             Some(flags) => {

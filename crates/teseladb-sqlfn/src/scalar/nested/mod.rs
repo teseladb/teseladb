@@ -202,7 +202,7 @@ pub fn register_all(registry: &mut dyn FunctionRegistry) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use crate::scalar::nested::all_default_nested_functions;
-    use std::collections::HashSet;
+    use teseladb_sqlplan::common::HashSet;
     use teseladb_sqlplan::common::Result;
 
     #[test]
@@ -210,7 +210,7 @@ mod tests {
         let scalars = all_default_nested_functions();
         let scalars = scalars.iter().map(|s| (s.name(), s.aliases()));
 
-        let mut names = HashSet::new();
+        let mut names = <HashSet<_>>::default();
 
         for (name, aliases) in scalars {
             assert!(

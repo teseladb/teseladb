@@ -4,8 +4,9 @@
 
 //! Logical plan types
 
+use crate::common::{HashMap, HashSet};
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
 use std::fmt::{self, Debug, Display, Formatter};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
@@ -541,7 +542,7 @@ impl LogicalPlan {
             if let Some(on) = on {
                 // The join keys in using-join must be columns.
                 let columns = on.iter().try_fold(
-                    HashSet::with_capacity(on.len() * 2),
+                    <HashSet<_>>::with_capacity_and_hasher(on.len() * 2, Default::default()),
                     |mut accumu, (l, r)| {
                         let Some(l) = l.get_as_join_column() else {
                             return internal_err!("Invalid join key. Expected column, found {l:?}");
@@ -1624,7 +1625,7 @@ impl LogicalPlan {
 
     /// Walk the logical plan, find any `Placeholder` tokens, and return a set of their names.
     pub fn get_parameter_names(&self) -> Result<HashSet<String>> {
-        let mut param_names = HashSet::new();
+        let mut param_names = <HashSet<_>>::default();
         self.apply_with_subqueries(|plan| {
             plan.apply_expressions(|expr| {
                 expr.apply(|expr| {
@@ -1653,8 +1654,8 @@ impl LogicalPlan {
     /// Walk the logical plan, find any `Placeholder` tokens, and return a map of their IDs and FieldRefs.
     /// Bare `LIMIT`/`OFFSET` parameters default to `Int64` if no occurrence provides a type.
     pub fn get_parameter_fields(&self) -> Result<HashMap<String, Option<FieldRef>>, SqlError> {
-        let mut param_types: HashMap<String, Option<FieldRef>> = HashMap::new();
-        let mut row_count_parameters: HashSet<String> = HashSet::new();
+        let mut param_types: HashMap<String, Option<FieldRef>> = <HashMap<_, _>>::default();
+        let mut row_count_parameters: HashSet<String> = <HashSet<_>>::default();
 
         self.apply_with_subqueries(|plan| {
             plan.apply_expressions(|expr| {
@@ -3248,7 +3249,8 @@ impl Union {
             }
         }
 
-        let mut name_counts: HashMap<String, usize> = HashMap::with_capacity(fields_count);
+        let mut name_counts: HashMap<String, usize> =
+            <HashMap<_, _>>::with_capacity_and_hasher(fields_count, Default::default());
         let mut fields: Vec<&FieldRef> = Vec::with_capacity(inputs.len());
         let union_fields = (0..fields_count)
             .map(|i| {
@@ -4010,7 +4012,8 @@ impl PartialOrd for Aggregate {
 #[allow(clippy::allow_attributes, clippy::mutable_key_type)] // Expr contains Rc with interior mutability but is intentionally used as hash key
 fn max_grouping_set_duplicate_ordinal(group_expr: &[Expr]) -> usize {
     if let Some(Expr::GroupingSet(GroupingSet::GroupingSets(sets))) = group_expr.first() {
-        let mut counts: HashMap<&[Expr], usize> = HashMap::with_capacity(sets.len());
+        let mut counts: HashMap<&[Expr], usize> =
+            <HashMap<_, _>>::with_capacity_and_hasher(sets.len(), Default::default());
         for set in sets {
             *counts.entry(set).or_insert(0) += 1;
         }
@@ -4303,7 +4306,7 @@ impl AsOfJoin {
     }
 
     fn validate_side(expr: &Expr, schema: &DFSchema, name: &str) -> Result<()> {
-        let mut columns = HashSet::new();
+        let mut columns = <HashSet<_>>::default();
         expr_to_columns(expr, &mut columns)?;
         if columns.is_empty() {
             return plan_err!("ASOF {name} expression must reference its input");
@@ -5884,7 +5887,7 @@ mod tests {
         let schema_without_metadata = || {
             DFSchema::from_unqualified_fields(
                 vec![Field::new("count", DataType::Int64, false)].into(),
-                HashMap::new(),
+                <HashMap<_, _>>::default(),
             )
             .unwrap()
         };
@@ -6096,7 +6099,7 @@ mod tests {
             .unwrap();
 
         // Attempt to bind a parameter with metadata
-        let mut scalar_meta = HashMap::new();
+        let mut scalar_meta = <HashMap<_, _>>::default();
         scalar_meta.insert("some_key".to_string(), "some_value".to_string());
         let param_values = ParamValues::List(vec![ScalarAndMetadata::new(
             ScalarValue::Int32(Some(42)),

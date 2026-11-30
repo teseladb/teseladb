@@ -123,6 +123,17 @@ impl View<'_> {
         self.group0.nodes.get(&n).is_some_and(|i| i.state == NodeState::Active)
     }
 
+    /// The node votes: not one Group 0 holds as non-voting (025 FR-080), whose replicas are
+    /// learners that no target counts.
+    fn votes(&self, n: NodeId) -> bool {
+        !self.group0.is_non_voting(n)
+    }
+
+    /// Usable and voting: a node the replication factor and Group 0's voters count.
+    fn usable_voting(&self, n: NodeId) -> bool {
+        self.usable(n) && self.votes(n)
+    }
+
     /// Usable, booted and alive: a node that can take a replica or a vote now.
     fn eligible(&self, n: NodeId) -> bool {
         self.usable(n)
@@ -144,12 +155,14 @@ impl View<'_> {
         self.loads.get(&n).copied().unwrap_or_default()
     }
 
+    /// Eligible voting nodes: those that may take a voting replica, a vote or a leadership.
     fn eligible_nodes(&self) -> Vec<NodeId> {
-        self.group0.nodes.keys().copied().filter(|n| self.eligible(*n)).collect()
+        self.group0.nodes.keys().copied().filter(|n| self.eligible(*n) && self.votes(*n)).collect()
     }
 
+    /// Usable voting nodes.
     fn usable_count(&self) -> usize {
-        self.group0.nodes.keys().filter(|n| self.usable(**n)).count()
+        self.group0.nodes.keys().filter(|n| self.usable_voting(**n)).count()
     }
 
     /// Replicas Group 0's table gives `n`.
@@ -206,9 +219,13 @@ pub fn plan(v: &View<'_>) -> Vec<Decision> {
             Placement::On(nodes) => nodes.contains(n),
             Placement::Anywhere | Placement::CutAt(_) => true,
         };
-        let usable_here = v.group0.nodes.keys().filter(|n| v.usable(**n) && allowed(n)).count();
+        let usable_here =
+            v.group0.nodes.keys().filter(|n| v.usable_voting(**n) && allowed(n)).count();
         let here: Vec<NodeId> = eligible.iter().copied().filter(|n| allowed(n)).collect();
-        let change = replica_change(v, (&r.nodes(), &allowed), &here, wanted.min(usable_here));
+        // The learners of the non-voting nodes are no voting replicas (025 FR-080).
+        let voting: Vec<NodeId> = r.nodes().into_iter().filter(|n| v.votes(*n)).collect();
+        let change = replica_change(v, (&voting, &allowed), &here, wanted.min(usable_here))
+            .or_else(|| learner_change(v, &r.nodes(), &allowed));
         if let Some((add, remove)) = change {
             let cmd =
                 Group0Command::SetReplicas { group: r.group, epoch: r.replica_epoch, add, remove };
@@ -218,8 +235,13 @@ pub fn plan(v: &View<'_>) -> Vec<Decision> {
     let quiet = balancing
         && !out.iter().any(|d| matches!(d, Decision::Command(_)))
         && v.ranges.values().all(|r| !r.settling && r.pending_split.is_none());
-    if let Some((group, add, remove)) =
-        quiet.then(|| space_move(v, &zones).or_else(|| count_move(v, &zones))).flatten()
+    if let Some((group, add, remove)) = quiet
+        .then(|| {
+            space_move(v, &zones)
+                .or_else(|| count_move(v, &zones))
+                .or_else(|| learner_move(v, &zones))
+        })
+        .flatten()
     {
         let epoch = v.ranges.get(&group).map_or(0, |r| r.replica_epoch);
         let cmd = Group0Command::SetReplicas { group, epoch, add: vec![add], remove: vec![remove] };
@@ -259,14 +281,16 @@ fn group0_change(v: &View<'_>) -> Option<ConfChange> {
     if let Some(&n) = gone {
         return change(ConfChangeKind::Remove, n);
     }
+    // A non-voting node is never promoted nor counted (025 FR-080); a voter that became one is a
+    // bad voter.
     let wanted = group0_voters(v.usable_count());
-    let good = v.voters.iter().filter(|n| v.eligible(**n)).count();
-    let promotable = v.learners.iter().find(|n| v.eligible(**n));
+    let good = v.voters.iter().filter(|n| v.eligible(**n) && v.votes(**n)).count();
+    let promotable = v.learners.iter().find(|n| v.eligible(**n) && v.votes(**n));
     if let Some(&n) = promotable.filter(|_| good < wanted) {
         return change(ConfChangeKind::PromoteLearner, n);
     }
     // A bad voter goes once another took its place: the voters never drop below the target.
-    let bad = v.voters.iter().find(|n| v.bad(**n) && **n != v.leader);
+    let bad = v.voters.iter().find(|n| (v.bad(**n) || !v.votes(**n)) && **n != v.leader);
     match bad {
         Some(&n) if v.voters.len() > wanted => change(ConfChangeKind::Remove, n),
         _ => None,
@@ -307,6 +331,49 @@ fn replica_change(
     // A removed node goes even without a replacement.
     let gone = replicas.iter().copied().find(|n| v.removed(*n));
     gone.filter(|_| replicas.len() > 1).map(|n| (Vec::new(), vec![n]))
+}
+
+/// The learner change of a range with replicas `replicas` (025 FR-080), if any: `(add, remove)`.
+/// For each tag set of the active non-voting nodes the range has one learner on a node of the set
+/// that is not bad and that its zone `allow`s: the eligible one with the fewest bytes
+/// ([`View::receiver_rank`]) when it has none, and only the one with the fewest bytes when it
+/// has several. A learner on a bad non-voting node (dead, draining, removed, outside the zone)
+/// goes, replaced in the same change when its set has another eligible node.
+fn learner_change(
+    v: &View<'_>,
+    replicas: &[NodeId],
+    allowed: &dyn Fn(&NodeId) -> bool,
+) -> Option<(Vec<NodeId>, Vec<NodeId>)> {
+    let tags = |n: NodeId| v.group0.nodes.get(&n).map(|i| i.tags.clone()).unwrap_or_default();
+    let non_voting: Vec<NodeId> =
+        v.group0.non_voting.iter().copied().filter(|n| v.usable(*n) && allowed(n)).collect();
+    let mut sets: Vec<Vec<(String, String)>> = non_voting.iter().map(|n| tags(*n)).collect();
+    sets.sort();
+    sets.dedup();
+    let held: Vec<NodeId> = replicas.iter().copied().filter(|n| !v.votes(*n)).collect();
+    let (mut add, mut remove) = (Vec::new(), Vec::new());
+    // Bad ones first: a dead, draining or removed node, or one outside the zone.
+    remove.extend(held.iter().copied().filter(|n| v.bad(*n) || !allowed(n)));
+    for set in &sets {
+        let mut good: Vec<NodeId> =
+            held.iter().copied().filter(|n| !remove.contains(n) && tags(*n) == *set).collect();
+        good.sort_by_key(|n| v.receiver_rank(*n));
+        if good.is_empty() {
+            let best = non_voting
+                .iter()
+                .copied()
+                .filter(|n| tags(*n) == *set && v.eligible(*n) && !replicas.contains(n))
+                .min_by_key(|n| v.receiver_rank(*n));
+            add.extend(best);
+        } else {
+            remove.extend(good.into_iter().skip(1));
+        }
+    }
+    // Never the last replica of the range.
+    if replicas.len() + add.len() <= remove.len() {
+        return None;
+    }
+    (!add.is_empty() || !remove.is_empty()).then_some((add, remove))
 }
 
 /// The best eligible node that is not a replica ([`View::receiver_rank`]): a full one only if no
@@ -356,6 +423,47 @@ fn count_move(v: &View<'_>, zones: &Zones) -> Option<(GroupId, NodeId, NodeId)> 
         return None;
     }
     range_to_move(v, zones, most, fewest).map(|g| (g, fewest, most))
+}
+
+/// The learners of the non-voting nodes evened out within each tag set (025 FR-080), as steps 2
+/// and 3 do for the voting replicas: a full node of a set gives a learner to the roomiest node of
+/// the same set, and otherwise the node of a set with the most replicas gives one to the one with
+/// the fewest when they differ by two or more. A learner never goes to another set: each set
+/// holds its own learner of every range.
+fn learner_move(v: &View<'_>, zones: &Zones) -> Option<(GroupId, NodeId, NodeId)> {
+    let tags = |n: NodeId| v.group0.nodes.get(&n).map(|i| i.tags.clone()).unwrap_or_default();
+    let nodes: Vec<NodeId> =
+        v.group0.non_voting.iter().copied().filter(|n| v.eligible(*n)).collect();
+    let mut sets: Vec<Vec<(String, String)>> = nodes.iter().map(|n| tags(*n)).collect();
+    sets.sort();
+    sets.dedup();
+    sets.iter().find_map(|set| {
+        let members: Vec<NodeId> = nodes.iter().copied().filter(|n| tags(*n) == *set).collect();
+        let full = members
+            .iter()
+            .copied()
+            .filter(|n| load::full(&v.load(*n)))
+            .max_by_key(|n| (load::used_permille(&v.load(*n)), core::cmp::Reverse(*n)));
+        let roomiest = |from: NodeId| {
+            members
+                .iter()
+                .copied()
+                .filter(|n| *n != from && load::roomy(&v.load(*n)))
+                .min_by_key(|n| (load::used_permille(&v.load(*n)), *n))
+        };
+        let by_space = full.and_then(|from| roomiest(from).map(|to| (from, to)));
+        let by_count = || {
+            let most =
+                *members.iter().max_by_key(|n| (v.replicas(**n), core::cmp::Reverse(**n)))?;
+            let fewest = *members
+                .iter()
+                .filter(|n| v.can_receive(**n))
+                .min_by_key(|n| (v.replicas(**n), **n))?;
+            (v.replicas(most) >= v.replicas(fewest) + 2).then_some((most, fewest))
+        };
+        let (from, to) = by_space.or_else(by_count)?;
+        range_to_move(v, zones, from, to).map(|g| (g, to, from))
+    })
 }
 
 /// Nodes that may lead now (eligible, clock in margin) and the ranges each leads.

@@ -9,11 +9,11 @@
 //! pattern came from.
 
 use crate::scalar::kernels::engine::Regex;
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use teseladb_columns::array::{Array, AsArray, LargeStringArray, StringArray, StringViewArray};
 use teseladb_columns::datatypes::DataType;
 use teseladb_columns::error::ArrowError;
+use teseladb_sqlplan::common::HashMap;
 use teseladb_sqlplan::common::{Result, SqlError};
 use teseladb_sqlplan::{arrow_error, exec_error, plan_err};
 

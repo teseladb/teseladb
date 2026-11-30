@@ -20,18 +20,21 @@ use teseladb::engine::core::thread::{Thread, ThreadAttributes};
 use teseladb::engine::coroutine::maybe_yield::maybe_yield;
 use teseladb_columns::account::MemoryAccount;
 use teseladb_columns::time::DateTime;
+use teseladb_io::engine::disk::ShardDisk;
 use teseladb_io::engine::stacks;
 use teseladb_sqlexec::budget::Budget;
-use teseladb_sqlexec::driver::{Advance, MemorySpillStore, Node, Stepper};
+use teseladb_sqlexec::driver::{Advance, Node, Stepper, Stepping};
 use teseladb_sqlexec::error::{interrupted, max_time_expired};
-use teseladb_sqlexec::operator::{Batch, REACTOR_BATCH_ROWS, StatementEnv};
+use teseladb_sqlexec::operator::{Batch, IoRequest, REACTOR_BATCH_ROWS, StatementEnv};
 use teseladb_sqlplan::common::config::ConfigOptions;
 use teseladb_sqlplan::common::{Result, SqlError};
 use teseladb_sqlplan::expr::LogicalPlan;
 use teseladb_sqlplan::optimizer::{Analyzer, Optimizer, OptimizerContext};
 use teseladb_wire::commands::server_params::SqlParams;
 
+use super::spill::{self, SqlSpill};
 use super::{group, metrics};
+use crate::spill::{ShardSpillDisk, TempStore};
 
 /// The units of work a step may spend for each microsecond of `sqlStepBudgetMicros`. The phase-2 measure calibrates
 /// it so that a step with its whole budget lasts its microseconds on the measuring machine (`contracts/
@@ -51,6 +54,13 @@ impl Control {
     #[must_use]
     pub fn new(deadline: Option<Instant>) -> Self {
         Self { deadline, killed: Arc::default() }
+    }
+
+    /// A statement that ends at `deadline`, if it has one, or once `killed` is raised: the flag `killOp` raises for
+    /// the command's operation (FR-025).
+    #[must_use]
+    pub fn with_killer(deadline: Option<Instant>, killed: Arc<AtomicBool>) -> Self {
+        Self { deadline, killed }
     }
 
     /// What kills the statement from any thread: set it and the statement ends before its next step.
@@ -161,7 +171,8 @@ pub fn optimize(
 ) -> Result<LogicalPlan> {
     let plan = Analyzer::new().execute_and_check(plan, options, |_, _| yield_point())?;
     let mut context = OptimizerContext::new_with_config_options(Rc::new(options.clone()))
-        .with_skip_failing_rules(false);
+        .with_skip_failing_rules(false)
+        .with_function_registry(teseladb_sql::catalog::function_registry());
     if let Some(instant) = DateTime::from_timestamp_micros(now_micros) {
         context = context.with_query_execution_start_time(instant);
     }
@@ -206,37 +217,67 @@ fn in_thread_of<T: 'static>(
 }
 
 /// Drives the tree under `root` to its end from a coroutine of the current scheduling group (the SQL's, when called
-/// from [`in_sql_group`]) and gives every batch of its root.
+/// from [`in_sql_group`]) and gives every batch of its root; its operators spill to memory.
 pub fn drive(
     root: Node,
     env: Rc<StatementEnv>,
     control: Control,
     options: StepOptions,
 ) -> Future<Result<Vec<Batch>>> {
+    drive_with(root, env, (control, options), SqlSpill::new(None), None)
+}
+
+/// [`drive`] with the operators' spill in `spill`, whose files `disk` (the shard's executor) writes, reads and removes
+/// without blocking the shard (FR-035). Whatever ends the statement, its files go before the answer.
+pub fn drive_with(
+    root: Node,
+    env: Rc<StatementEnv>,
+    (control, options): (Control, StepOptions),
+    spill: SqlSpill,
+    disk: Option<ShardDisk>,
+) -> Future<Result<Vec<Batch>>> {
     debug_assert!(group::known().is_none_or(|g| g == current_scheduling_group()));
     make_coroutine(async move {
         let mut root = root;
         let mut stepper = Stepper::new();
-        let mut store = MemorySpillStore::default();
+        let mut spill = spill;
         let mut out = Vec::new();
-        loop {
+        let ended = loop {
             if let Err(e) = control.check() {
-                return Ok::<_, ExceptionPtr>(Err(e));
+                break Err(e);
             }
             let mut budget = Budget::new(options.units());
             let operator = stepper.operator(&root);
             let start = Instant::now();
-            let advanced = stepper
-                .advance(&mut root, &env, &mut budget, &mut |request| store.execute(request));
-            metrics::step(operator, start.elapsed(), options.budget);
-            match advanced {
-                Err(e) => return Ok(Err(e)),
-                Ok(Advance::Batch(batch)) => out.push(batch),
-                Ok(Advance::Done) => return Ok(Ok(out)),
-                Ok(Advance::Stepped(_)) => {}
+            let stepped = stepper.advance_to_io(&mut root, &env, &mut budget);
+            let took = start.elapsed();
+            metrics::step(operator, took, options.budget);
+            // The time of the step goes to its operator when `EXPLAIN ANALYZE` counts them.
+            stepper.charge(&root, u64::try_from(took.as_micros()).unwrap_or(u64::MAX));
+            match stepped {
+                Err(e) => break Err(e),
+                Ok(Stepping::Io(request)) => {
+                    if let IoRequest::SpillWrite { chunk, .. } = &request {
+                        metrics::spilled(operator, chunk.len() as u64);
+                    }
+                    // The disk operation is waited for here, between two steps: the core serves others meanwhile.
+                    let result = match &disk {
+                        Some(disk) => spill::execute_on_shard(&mut spill, disk, request).await,
+                        None => spill::execute_in(&mut spill, None, request),
+                    };
+                    stepper.complete_io(&mut root, result);
+                }
+                Ok(Stepping::Advanced(Advance::Batch(batch))) => out.push(batch),
+                Ok(Stepping::Advanced(Advance::Done)) => break Ok(()),
+                Ok(Stepping::Advanced(Advance::Stepped(_))) => {}
             }
             maybe_yield().await;
+        };
+        match &disk {
+            Some(disk) => spill::clear_on_shard(&mut spill, disk).await,
+            None => drop(spill.clear()),
         }
+        Ok::<_, ExceptionPtr>(ended.map(|()| out))
     })
 }
 
@@ -251,7 +292,32 @@ pub fn drive_here(
     control: Control,
     options: StepOptions,
 ) -> Result<Vec<Batch>> {
-    drive(root, env, control, options).get().unwrap_or_else(|e| {
+    drive_here_in(root, env, (control, options), None)
+}
+
+/// [`drive_here`] with the operators' spill in the node's temporary store `temp` (in memory without one).
+///
+/// # Errors
+///
+/// What the statement failed with, or an internal error when the engine failed the coroutine or the shard's executor
+/// of the temporary store could not be opened.
+pub fn drive_here_in(
+    root: Node,
+    env: Rc<StatementEnv>,
+    (control, options): (Control, StepOptions),
+    temp: Option<Arc<TempStore>>,
+) -> Result<Vec<Batch>> {
+    // The shard's executor opens here, in the statement's engine thread, which may wait for it.
+    let disk = match &temp {
+        Some(t) => Some(
+            ShardSpillDisk::new(t.root().to_path_buf())
+                .shard_disk()
+                .map_err(|e| SqlError::Internal(format!("the temporary store: {}", e.message)))?,
+        ),
+        None => None,
+    };
+    let spill = SqlSpill::new(temp);
+    drive_with(root, env, (control, options), spill, disk).get().unwrap_or_else(|e| {
         Err(SqlError::Internal(format!("the statement's coroutine failed: {e}")))
     })
 }

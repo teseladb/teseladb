@@ -5,7 +5,9 @@
 //! memory. The tests, the simulator and a fold thread use it. It enters the statement's memory account around each
 //! step, so the buffers an operator reserves are charged to its statement.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use teseladb_sqlplan::common::{Result, SqlError};
 
@@ -21,6 +23,7 @@ pub struct Node {
     op: Box<dyn Operator>,
     inputs: Inputs,
     children: Vec<Node>,
+    probe: Option<Probe>,
 }
 
 impl Node {
@@ -28,7 +31,7 @@ impl Node {
     pub fn new(op: Box<dyn Operator>, children: Vec<Node>) -> Self {
         let inputs = Inputs::new(op.inputs());
         assert_eq!(inputs.count(), children.len(), "{} reads {} inputs", op.name(), inputs.count());
-        Self { op, inputs, children }
+        Self { op, inputs, children, probe: None }
     }
 
     /// An operator with no input.
@@ -40,6 +43,93 @@ impl Node {
     pub fn op(&self) -> &dyn Operator {
         self.op.as_ref()
     }
+
+    /// This tree with its steps counted in `stats` as those of operator `operator` of a plan (`EXPLAIN ANALYZE`):
+    /// the root gives the operator's rows and batches, every node of the tree not counted yet adds its steps, its
+    /// time and its spilled bytes.
+    #[must_use]
+    pub fn counted(mut self, stats: &Rc<PlanStats>, operator: usize) -> Self {
+        self.probe_all(stats, operator, true);
+        self
+    }
+
+    fn probe_all(&mut self, stats: &Rc<PlanStats>, operator: usize, top: bool) {
+        if self.probe.is_some() {
+            return;
+        }
+        self.probe = Some(Probe { stats: Rc::clone(stats), operator, top });
+        for child in &mut self.children {
+            child.probe_all(stats, operator, false);
+        }
+    }
+}
+
+/// What one operator of a plan did (`EXPLAIN ANALYZE`, FR-039): over all the nodes it was built into.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OperatorStats {
+    /// Rows it gave.
+    pub rows: u64,
+    /// Batches it gave.
+    pub batches: u64,
+    /// Times it was stepped.
+    pub steps: u64,
+    /// Microseconds it ran, as the driver's clock measured them; 0 for a driver without a clock.
+    pub time_micros: u64,
+    /// Bytes it spilled to disk.
+    pub spilled_bytes: u64,
+    /// Blocks its scan ruled out by their zone maps.
+    pub blocks_pruned: u64,
+}
+
+impl OperatorStats {
+    /// The sum of `self` and `other`.
+    #[must_use]
+    pub fn plus(&self, other: &Self) -> Self {
+        Self {
+            rows: self.rows + other.rows,
+            batches: self.batches + other.batches,
+            steps: self.steps + other.steps,
+            time_micros: self.time_micros + other.time_micros,
+            spilled_bytes: self.spilled_bytes + other.spilled_bytes,
+            blocks_pruned: self.blocks_pruned + other.blocks_pruned,
+        }
+    }
+}
+
+/// What the operators of a plan did, by their number in the plan; filled by the steps of the trees built with
+/// [`Node::counted`].
+#[derive(Debug, Default)]
+pub struct PlanStats {
+    by_operator: RefCell<Vec<OperatorStats>>,
+}
+
+impl PlanStats {
+    /// What operator `operator` did.
+    pub fn get(&self, operator: usize) -> OperatorStats {
+        self.by_operator.borrow().get(operator).copied().unwrap_or_default()
+    }
+
+    /// What every operator did, by its number.
+    pub fn all(&self) -> Vec<OperatorStats> {
+        self.by_operator.borrow().clone()
+    }
+
+    fn update(&self, operator: usize, change: impl FnOnce(&mut OperatorStats)) {
+        let mut all = self.by_operator.borrow_mut();
+        if all.len() <= operator {
+            all.resize(operator + 1, OperatorStats::default());
+        }
+        change(&mut all[operator]);
+    }
+}
+
+/// Where the steps of a node are counted.
+#[derive(Debug)]
+struct Probe {
+    stats: Rc<PlanStats>,
+    operator: usize,
+    /// Whether the node is the root of its operator's tree, whose batches are the operator's.
+    top: bool,
 }
 
 /// The files of a statement's temporary store, in memory.
@@ -146,6 +236,15 @@ pub enum Advance {
     Stepped(StepKind),
 }
 
+/// What one step of a tree did, as [`Stepper::advance_to_io`] tells it.
+#[derive(Debug)]
+pub enum Stepping {
+    /// What [`Stepper::advance`] tells.
+    Advanced(Advance),
+    /// The operator whose turn it is asked for this disk operation: its result goes to [`Stepper::complete_io`].
+    Io(IoRequest),
+}
+
 /// What the step of one operator answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepKind {
@@ -168,6 +267,8 @@ pub enum StepKind {
 pub struct Stepper {
     /// The inputs taken from the root down to the operator that steps next.
     path: Vec<usize>,
+    /// The path of the operator that stepped last, whose time [`Stepper::charge`] adds.
+    stepped: Vec<usize>,
 }
 
 impl Stepper {
@@ -194,24 +295,65 @@ impl Stepper {
         budget: &mut Budget,
         io: &mut dyn FnMut(IoRequest) -> IoResult,
     ) -> Result<Advance> {
+        match self.advance_to_io(root, env, budget)? {
+            Stepping::Advanced(advance) => Ok(advance),
+            Stepping::Io(request) => {
+                self.complete_io(root, io(request));
+                Ok(Advance::Stepped(StepKind::NeedIo))
+            }
+        }
+    }
+
+    /// [`Stepper::advance`] for a driver that does its disk operations asynchronously (the shard's coroutine, which
+    /// waits for the engine's disk executor without blocking the core): a disk operation the operator asks for is
+    /// given back, and its result goes to [`Stepper::complete_io`] before the next call.
+    ///
+    /// # Errors
+    ///
+    /// The error an operator failed with, or an input asked for that the operator does not have.
+    pub fn advance_to_io(
+        &mut self,
+        root: &mut Node,
+        env: &StatementEnv,
+        budget: &mut Budget,
+    ) -> Result<Stepping> {
+        self.stepped.clone_from(&self.path);
         let node = descend(root, &self.path);
         let step = {
             let _entered = env.memory.enter();
             node.op.step(budget, &mut node.inputs, env)
         };
+        if let Some(probe) = &node.probe {
+            let pruned = node.op.blocks_pruned();
+            probe.stats.update(probe.operator, |stats| {
+                stats.steps += 1;
+                stats.blocks_pruned = stats.blocks_pruned.max(pruned);
+                match &step {
+                    Step::Output(batch) if probe.top => {
+                        stats.batches += 1;
+                        stats.rows += batch.num_rows() as u64;
+                    }
+                    Step::NeedIo(IoRequest::SpillWrite { chunk, .. }) => {
+                        stats.spilled_bytes += chunk.len() as u64;
+                    }
+                    _ => {}
+                }
+            });
+        }
+        let advanced = |advance: Advance| -> Result<Stepping> { Ok(Stepping::Advanced(advance)) };
         match step {
             Step::Output(batch) => match self.path.pop() {
-                None => Ok(Advance::Batch(batch)),
+                None => advanced(Advance::Batch(batch)),
                 Some(id) => {
                     descend(root, &self.path).inputs.push(InputId(id), batch);
-                    Ok(Advance::Stepped(StepKind::Output))
+                    advanced(Advance::Stepped(StepKind::Output))
                 }
             },
             Step::Done => match self.path.pop() {
-                None => Ok(Advance::Done),
+                None => advanced(Advance::Done),
                 Some(id) => {
                     descend(root, &self.path).inputs.finish(InputId(id));
-                    Ok(Advance::Stepped(StepKind::Done))
+                    advanced(Advance::Stepped(StepKind::Done))
                 }
             },
             Step::NeedInput(id) => {
@@ -223,15 +365,26 @@ impl Stepper {
                     )));
                 }
                 self.path.push(id.0);
-                Ok(Advance::Stepped(StepKind::NeedInput))
+                advanced(Advance::Stepped(StepKind::NeedInput))
             }
-            Step::NeedIo(request) => {
-                let result = io(request);
-                node.inputs.complete_io(result);
-                Ok(Advance::Stepped(StepKind::NeedIo))
-            }
-            Step::Yield => Ok(Advance::Stepped(StepKind::Yield)),
+            // The operator that asked keeps its turn: its next step takes the result.
+            Step::NeedIo(request) => Ok(Stepping::Io(request)),
+            Step::Yield => advanced(Advance::Stepped(StepKind::Yield)),
             Step::Failed(error) => Err(error),
+        }
+    }
+
+    /// Hands `result`, that of the disk operation [`Stepper::advance_to_io`] gave, to the operator that asked for it.
+    pub fn complete_io(&self, root: &mut Node, result: IoResult) {
+        descend(root, &self.path).inputs.complete_io(result);
+    }
+
+    /// Adds `micros` to the time of the operator that stepped last, when its steps are counted
+    /// ([`Node::counted`]): the driver that has a clock measures each step and charges it here.
+    pub fn charge(&self, root: &Node, micros: u64) {
+        let node = self.stepped.iter().try_fold(root, |node, &i| node.children.get(i));
+        if let Some(probe) = node.and_then(|node| node.probe.as_ref()) {
+            probe.stats.update(probe.operator, |stats| stats.time_micros += micros);
         }
     }
 }

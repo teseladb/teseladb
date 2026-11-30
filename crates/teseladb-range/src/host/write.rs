@@ -41,7 +41,7 @@ impl RangeHost {
         core: &MultiRaftCore<S>,
         id: ReqId,
         mut m: MutReq,
-        r: Result<bool, OpError>,
+        r: Result<Option<RangeError>, OpError>,
     ) {
         let p = m.state.proposal();
         let (latch, index, was_replied) = (p.latch, p.index, p.replied);
@@ -66,12 +66,13 @@ impl RangeHost {
                 self.reply(id, Err(op_error(e)));
                 return;
             }
-            // A fence the range applied first refused it (018): nothing was written.
-            Ok(true) => {
-                self.reply(id, Err(RangeError::Fenced));
+            // A fence the range applied first (018), or a release cut (025 FR-065), refused it:
+            // nothing was written.
+            Ok(Some(refused)) => {
+                self.reply(id, Err(refused));
                 return;
             }
-            Ok(false) => {}
+            Ok(None) => {}
         }
         // Applied: `w: "majority"` answers now; `w: 1` and `w: <n>` once their copies are on disk.
         let reached = m.ack == AckWhen::Applied
@@ -123,6 +124,12 @@ impl RangeHost {
             if fenced_work && self.fence_holds(core, m.g, &m.keys) {
                 self.reply(id, Err(RangeError::Fenced));
                 return true;
+            }
+            // A proposed `Freeze` holds the write latch of its span (025 FR-065): the write is
+            // evaluated once the cut is applied.
+            if fenced_work && self.freeze_holds(m.g, &m.keys) {
+                self.reqs.insert(id, Req::Mut(m));
+                return false;
             }
             let Some(l) = self.ranges.get_mut(&m.g).and_then(|r| r.leader.as_mut()) else {
                 unreachable!("led above")
@@ -441,6 +448,11 @@ impl RangeHost {
         let inside = |k: &[u8]| {
             interval.as_ref().is_some_and(|(s, e)| s.as_slice() <= k && k < e.as_slice())
         };
+        // A collection's release cut (025 FR-065): the replicas check the new documents, the
+        // leader the old ones of the keys the write changes or deletes. A range without cuts
+        // looks at nothing more.
+        let archive =
+            core.state_machine(m.g).and_then(RangeState::shared_archive).filter(|a| !a.is_empty());
         // The numbers the range gave its documents so far (009 FR-023).
         let applied_next = core.state_machine(m.g).map_or(0, RangeState::next_local_id);
         let local_ids = self.local_ids;
@@ -484,6 +496,11 @@ impl RangeHost {
                     match local_ids {
                         true => next_local.set(crate::local_ids::fill(&mut o.puts, first_local)),
                         false => crate::local_ids::settle(&mut o.puts),
+                    }
+                    if let Some(a) = &archive
+                        && frozen_before(a, &m.keys, c, &o)
+                    {
+                        return Err(Eval::Failed(crate::archive::frozen_refusal()));
                     }
                     let keys = o.puts.iter().map(|p| p.key.as_slice());
                     if let Some(k) =
@@ -651,4 +668,22 @@ impl RangeHost {
         }
         true
     }
+}
+
+/// Whether outcome `o` changes or deletes a document that the release cuts of `archive` freeze:
+/// one of `keys`, whose current versions are `current`, that `o` writes or deletes and whose
+/// current document has its rule's field as a date below its collection's cut (025 FR-065).
+fn frozen_before(
+    archive: &crate::archive::Archive,
+    keys: &[Vec<u8>],
+    current: &[Option<(u8, &[u8])>],
+    o: &crate::mutate::Outcome,
+) -> bool {
+    let touched = |k: &[u8]| o.puts.iter().any(|p| p.key == k) || o.deletes.iter().any(|d| d == k);
+    keys.iter().zip(current).any(|(k, c)| match c {
+        Some((t, v)) if *t == teseladb_lsm::DOCUMENT_VALUE && touched(k) => {
+            teseladb_keys::stored::raw(v).is_ok_and(|doc| archive.refuses(k, doc))
+        }
+        _ => false,
+    })
 }

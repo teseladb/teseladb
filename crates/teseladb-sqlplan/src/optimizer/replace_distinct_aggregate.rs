@@ -8,6 +8,7 @@ use crate::optimizer::optimizer::{ApplyOrder, ApplyOrder::BottomUp};
 use crate::optimizer::{OptimizerConfig, OptimizerRule};
 use std::rc::Rc;
 
+use crate::common::error::_internal_err as internal_err;
 use crate::common::tree_node::Transformed;
 use crate::common::{Column, Dependency, Result};
 use crate::expr::expr_rewriter::normalize_cols;
@@ -119,8 +120,13 @@ impl OptimizerRule for ReplaceDistinctWithAggregate {
                 let expr_cnt = on_expr.len();
 
                 // Construct the aggregation expression to be used to fetch the selected expressions.
+                // Without the session's functions the rule cannot build the plan: an error of the node, never a
+                // panic of the thread that plans.
+                let Some(registry) = config.function_registry() else {
+                    return internal_err!("DISTINCT ON needs the functions of the session");
+                };
                 let first_value_udaf: Rc<crate::expr::AggregateUDF> =
-                    config.function_registry().unwrap().udaf("first_value")?;
+                    registry.udaf("first_value")?;
                 let aggr_expr = select_expr.into_iter().map(|e| {
                     if let Some(order_by) = &sort_expr {
                         first_value_udaf
@@ -213,6 +219,20 @@ mod tests {
                 @ $expected,
             )
         }};
+    }
+
+    #[test]
+    fn distinct_on_without_the_functions_of_the_session_is_an_error_and_not_a_panic() -> Result<()>
+    {
+        use crate::optimizer::OptimizerRule;
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .distinct_on(vec![col("a")], vec![col("b")], None)?
+            .build()?;
+        let error = ReplaceDistinctWithAggregate::new()
+            .rewrite(plan, &OptimizerContext::new())
+            .expect_err("no functions to plan DISTINCT ON with");
+        assert!(error.to_string().contains("DISTINCT ON needs the functions"), "{error}");
+        Ok(())
     }
 
     #[test]

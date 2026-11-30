@@ -1161,7 +1161,10 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         &mut self,
         job: crate::commands::sql::SqlJob,
     ) -> Result<crate::commands::sql::SqlAnswer, CommandError> {
-        self.inner.sql_run(job)
+        self.check()?;
+        // `killOp` of the operation reaches the statement between two of its steps (025 FR-025).
+        let interrupt = Some(std::sync::Arc::clone(&self.cancel.0));
+        self.inner.sql_run(crate::commands::sql::SqlJob { interrupt, ..job })
     }
 
     fn sql_reader(&mut self) -> Option<Box<dyn crate::commands::sql::scan::TableRead>> {
@@ -1176,10 +1179,21 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         &mut self,
         collection: u32,
         expected_version: u64,
-        schema: teseladb_meta::sql_schema::SqlSchemaRecord,
+        schema: Option<teseladb_meta::sql_schema::SqlSchemaRecord>,
         request: u64,
     ) -> Result<(), CommandError> {
         self.inner.propose_sql_schema(collection, expected_version, schema, request)
+    }
+
+    fn sql_place(
+        &mut self,
+        params: &crate::commands::server_params::SqlParams,
+    ) -> Result<Option<crate::commands::sql::SqlPlace>, CommandError> {
+        self.inner.sql_place(params)
+    }
+
+    fn sql_status(&mut self) -> Option<Document> {
+        self.inner.sql_status()
     }
 
     fn scan_columns(
@@ -1193,12 +1207,24 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         self.call(|b| b.scan_columns(span, examine, concern, filter, want))
     }
 
+    fn archive_released(&mut self, collection: u32) -> bool {
+        self.inner.archive_released(collection)
+    }
+
     fn archive_bytes(&mut self, tenant: u32) -> u64 {
         self.inner.archive_bytes(tenant)
     }
 
     fn archive_ready(&mut self) -> bool {
         self.inner.archive_ready()
+    }
+
+    fn non_voting_hosts(&mut self) -> Result<Vec<String>, CommandError> {
+        self.call(|b| b.non_voting_hosts())
+    }
+
+    fn set_host_voting(&mut self, host: &str, voting: bool) -> Result<(), CommandError> {
+        self.call(|b| b.set_host_voting(host, voting))
     }
 
     fn new_partitions(&mut self) -> u8 {

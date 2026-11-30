@@ -13,7 +13,7 @@ use crate::common::ordered::IndexMap;
 use crate::common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion, TreeNodeRewriter, TreeNodeVisitor,
 };
-use std::collections::{HashMap, HashSet};
+use crate::common::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::marker::PhantomData;
 use std::rc::Rc;
@@ -631,7 +631,7 @@ where
     /// Returns [`FoundCommonNodes`] recording the result of the extraction.
     pub fn extract_common_nodes(&mut self, nodes_list: Vec<Vec<N>>) -> Result<FoundCommonNodes<N>> {
         let mut found_common = false;
-        let mut node_stats = NodeStats::new();
+        let mut node_stats = NodeStats::default();
 
         let id_arrays_list = nodes_list
             .iter()
@@ -668,13 +668,13 @@ where
 
 #[cfg(test)]
 mod test {
+    use crate::common::HashSet;
     use crate::common::Result;
     use crate::common::alias::AliasGenerator;
     use crate::common::cse::{
         CSE, CSEController, HashNode, IdArray, Identifier, NodeStats, NormalizeEq, Normalizeable,
     };
     use crate::common::tree_node::tests::TestTreeNode;
-    use std::collections::HashSet;
     use std::hash::{Hash, Hasher};
 
     const CSE_PREFIX: &str = "__common_node";
@@ -776,7 +776,7 @@ mod test {
 
         // skip aggregates
         let mut id_array = vec![];
-        eliminator.node_to_id_array(&root, &mut NodeStats::new(), &mut id_array)?;
+        eliminator.node_to_id_array(&root, &mut NodeStats::default(), &mut id_array)?;
 
         // Collect distinct hashes and set them to 0 in `id_array`
         fn collect_hashes(id_array: &mut IdArray<'_, TestTreeNode<String>>) -> HashSet<u64> {
@@ -815,7 +815,7 @@ mod test {
         ));
 
         let mut id_array = vec![];
-        eliminator.node_to_id_array(&root, &mut NodeStats::new(), &mut id_array)?;
+        eliminator.node_to_id_array(&root, &mut NodeStats::default(), &mut id_array)?;
 
         let hashes = collect_hashes(&mut id_array);
         assert_eq!(hashes.len(), 5);

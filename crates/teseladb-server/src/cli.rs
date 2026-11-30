@@ -88,6 +88,9 @@ pub struct StartOpts {
     /// The node's tags (`--tags dc=east,rack=r1`), sorted by name, which reads with a
     /// `readPreference` match (007 FR-013).
     pub tags: Vec<(String, String)>,
+    /// `--non-voting` (`teseladb.nonVoting`, 025 FR-080): the node records at start that it holds
+    /// learner replicas only, which never count for a majority nor lead.
+    pub non_voting: bool,
     /// Memory the node may use (`--memory-limit`, `teseladb.memoryLimit`; 012 FR-013); `None`:
     /// three quarters of the memory the process has.
     pub memory_limit: Option<u64>,
@@ -163,7 +166,12 @@ pub struct StartOpts {
     pub oidc_providers: Option<String>,
     /// `--setParameter authenticationMechanisms`; empty, the reference server's default.
     pub mechanisms: Vec<teseladb_auth::sasl::SaslMechanism>,
+    /// `--archive-url` (`teseladb.archiveUrl`, 025 FR-063): the cold tier's store, checked.
+    pub archive_url: Option<String>,
 }
+
+/// `--archive-url <s3://bucket/prefix?region=r | file:///path>`: the cold tier's store.
+pub const ARCHIVE_URL: &str = "archive-url";
 
 /// `--tlsMode`.
 pub const TLS_MODE: &str = "tlsMode";
@@ -174,6 +182,8 @@ pub const HTTP_PORT: &str = "http-port";
 pub const BLOCK_COMPRESSOR: &str = teseladb_names::OPTION_BLOCK_COMPRESSOR;
 /// `--http-bind`.
 pub const HTTP_BIND: &str = "http-bind";
+/// `--non-voting` (025 FR-080).
+pub const NON_VOTING: &str = "non-voting";
 /// `--tlsCertificateKeyFile`.
 pub const TLS_CERTIFICATE_KEY_FILE: &str = "tlsCertificateKeyFile";
 /// `--tlsPublicCertificateKeyFile`: the chain served by SNI to the names of its certificate (013
@@ -403,10 +413,12 @@ const START: &[Spec] = &[
     (HTTP_BIND, VALUE),
     ("join", VALUE),
     ("tags", VALUE),
+    (NON_VOTING, FLAG),
     (ENROLL_TOKEN, VALUE),
     (BOOTSTRAP_DIR, VALUE),
     ("insecure", FLAG),
     ("insecure-allow-remote", FLAG),
+    (ARCHIVE_URL, VALUE),
     ("log-format", VALUE),
     ("config", VALUE),
     ("logpath", VALUE),
@@ -1153,6 +1165,7 @@ fn start(o: &Opts) -> Result<StartOpts, CliError> {
         http_bind,
         join: o.list("join"),
         tags: tags(&o.list("tags"))?,
+        non_voting: o.flag(NON_VOTING)?,
         memory_limit: o
             .get("memory-limit")
             .map(|v| {
@@ -1218,7 +1231,16 @@ fn start(o: &Opts) -> Result<StartOpts, CliError> {
         aws_sts_url: aws_sts_url(o)?,
         oidc_providers: oidc_providers(o)?,
         mechanisms: mechanisms(o, fips)?,
+        archive_url: archive_url(o, insecure)?,
     })
+}
+
+/// `--archive-url`, checked as the store reads it: an endpoint in clear only with `--insecure`.
+fn archive_url(o: &Opts, insecure: bool) -> Result<Option<String>, CliError> {
+    let Some(url) = o.get(ARCHIVE_URL) else { return Ok(None) };
+    teseladb_objstore::url::parse_archive_url(url, insecure)
+        .map_err(|e| CliError(e.to_string()))?;
+    Ok(Some(url.to_owned()))
 }
 
 fn dev(o: &Opts) -> Result<DevOpts, CliError> {
@@ -1312,7 +1334,8 @@ usage:
                  [--enroll-token <token>] [--bootstrap-dir <dir>]
                  [--tlsMode <mode>] [--tlsCertificateKeyFile <file>] [--tlsCAFile <file>]
                  [--tlsPublicCertificateKeyFile <file>]
-                 [--insecure [--insecure-allow-remote]] [--log-format text|json] [--config <file.yaml>]
+                 [--insecure [--insecure-allow-remote]] [--archive-url <s3://bucket/prefix?region=r|file:///path>]
+                 [--log-format text|json] [--config <file.yaml>]
                  [--logpath <file>] [--logappend] [--quiet | --verbose] [--maxConns <n>]
                  [--networkMessageCompressors <zstd,snappy,zlib|disabled>]
                  [--setParameter enableTestCommands=1]

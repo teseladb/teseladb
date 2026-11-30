@@ -7,7 +7,7 @@
 use crate::optimizer::optimizer::ApplyOrder;
 use crate::optimizer::{OptimizerConfig, OptimizerRule};
 
-use std::collections::HashSet;
+use crate::common::HashSet;
 use std::rc::Rc;
 
 use crate::common::Result;

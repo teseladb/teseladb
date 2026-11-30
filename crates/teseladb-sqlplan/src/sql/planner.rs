@@ -3,8 +3,8 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! [`SqlToRel`]: SQL Query Planner (produces [`LogicalPlan`] from SQL AST)
+use crate::common::HashMap;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::str::FromStr;
 use std::vec;
@@ -258,7 +258,7 @@ impl PlannerContext {
     pub fn new() -> Self {
         Self {
             prepare_param_data_types: Rc::new(vec![]),
-            ctes: HashMap::new(),
+            ctes: <HashMap<_, _>>::default(),
             outer_queries_schemas_stack: vec![],
             outer_from_schema: None,
             create_table_schema: None,

@@ -4,10 +4,10 @@
 
 //! Runtime configuration, via [`ConfigOptions`]
 
+use crate::common::HashMap;
 use crate::common::error::_config_err;
 use crate::common::format::{ExplainAnalyzeCategories, ExplainFormat, MetricType};
 use crate::common::{Result, SqlError};
-use std::collections::HashMap;
 use std::error::Error;
 use std::fmt::{self, Display};
 use std::str::FromStr;

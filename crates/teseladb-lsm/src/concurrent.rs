@@ -164,6 +164,15 @@ impl SharedLsm {
         }
     }
 
+    /// Gives the shared cache a budget of `cache_bytes`, split evenly among its shards as at its
+    /// start; a shard busy at that moment is waited for.
+    pub(crate) fn set_cache_budget(&self, cache_bytes: u64) {
+        let per_shard = (cache_bytes / SHARDS as u64).max(1);
+        for shard in &self.inner.cache {
+            shard.with_waiting(|c| c.set_budget(per_shard));
+        }
+    }
+
     /// The version the core published last.
     pub fn view(&self) -> SharedView {
         SharedView { version: self.inner.current.load() }

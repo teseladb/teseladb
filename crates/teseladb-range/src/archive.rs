@@ -28,6 +28,18 @@ pub type Span = (Vec<u8>, Vec<u8>);
 /// The lowest date: the start of a collection's first window.
 pub const FIRST: i64 = i64::MIN;
 
+/// The code of a write refused by a release cut: the reference server's `IllegalOperation`.
+pub const FROZEN_CODE: i32 = 20;
+/// The message of a write refused by a release cut.
+pub const FROZEN_MESSAGE: &str =
+    "the document's archive date is below the release cut of its collection";
+
+/// The refusal of a write that creates, changes or deletes a document below a release cut, in the
+/// form `code\0message` the command layer reads back as `IllegalOperation` (20).
+pub fn frozen_refusal() -> crate::host::MutationError {
+    crate::host::MutationError(format!("{FROZEN_CODE}\u{0}{FROZEN_MESSAGE}"))
+}
+
 /// A window of dates released for a span of keys.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Released {

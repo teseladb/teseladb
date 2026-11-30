@@ -37,6 +37,7 @@ use crate::read::{ReadConcern, admit_own_read, admit_read};
 use crate::sm::{RangeState, dedup_key};
 use crate::tscache::TsCache;
 
+mod archive;
 mod barrier;
 mod closed;
 mod feed;
@@ -324,6 +325,9 @@ pub(crate) struct Leader {
     pub(crate) last_closed: (Hlc, u64),
     /// The spans of the fences it proposed and the range has not applied yet (018).
     pub(crate) fencing: Vec<crate::fence::Span>,
+    /// The spans of the `Freeze`s it proposed and the range has not applied yet: their writes
+    /// wait (025 FR-065).
+    pub(crate) freezing: Vec<crate::fence::Span>,
     /// Its recount of the live documents of each collection (007 FR-039).
     recount: recount::RecountJob,
     /// When the reads served outside the core last reported a tally of this range (005 FR-028).
@@ -1446,7 +1450,10 @@ impl RangeHost {
                 self.reply(id, r.map(|_| *answer).map_err(op_error));
             }
             Req::Mut(m) => {
-                let r = r.map(|d| matches!(&d, Done::Applied(o) if fence::refused(o)));
+                let r = r.map(|d| match &d {
+                    Done::Applied(o) => fence::refusal(o),
+                    _ => None,
+                });
                 self.mutation_done(core, id, m, r)
             }
             Req::Purge(p) => self.purge_done(p, r.map(|_| ())),
@@ -1786,6 +1793,7 @@ impl RangeHost {
             streams_until: Nanos::ZERO,
             last_closed: (ZERO, 0),
             fencing: Vec::new(),
+            freezing: Vec::new(),
             recount: recount::RecountJob::default(),
             read_outside_at: None,
             answered: Arc::default(),

@@ -1,6 +1,6 @@
 //! The reader of a stream of the exchange format: bytes in as they arrive, the schema and each batch out.
 
-use std::collections::HashMap;
+use crate::hash_table::HashMap;
 use std::rc::Rc;
 
 use super::format::{BatchMeta, Header, read_message};
@@ -225,11 +225,23 @@ fn dictionary_type(schema: &Schema, ids: &[i64], id: i64) -> Option<DataType> {
 
 /// The schema of a schema message as a stream has it (marker, length, metadata), as Flight carries a flight's
 /// schema.
+///
+/// The metadata is read as its length says, padded to eight bytes or not: older writers stored a file's schema
+/// message unpadded. A schema message carries no body.
 pub fn schema_of_message(bytes: &[u8]) -> Result<SchemaRef, ArrowError> {
-    let mut reader = StreamReader::new(bytes.len().max(8));
-    reader.push(bytes);
-    match reader.next_item()? {
-        Some(StreamItem::Schema(schema)) => Ok(schema),
+    let word = |at: usize| {
+        bytes.get(at..at + 4).map(|w| u32::from_le_bytes(w.try_into().expect("four bytes")))
+    };
+    if word(0) != Some(CONTINUATION) {
+        return Err(damaged("a message without its marker"));
+    }
+    let meta_len = word(4)
+        .and_then(|len| usize::try_from(len).ok())
+        .ok_or_else(|| damaged("not a whole schema message"))?;
+    let metadata =
+        bytes.get(8..8 + meta_len).ok_or_else(|| damaged("not a whole schema message"))?;
+    match read_message(metadata)? {
+        (Header::Schema(schema, _), 0) => Ok(Rc::new(schema)),
         _ => Err(damaged("not a whole schema message")),
     }
 }
@@ -248,7 +260,7 @@ impl StreamReader {
             max_message,
             schema: None,
             dict_ids: Vec::new(),
-            dictionaries: HashMap::new(),
+            dictionaries: <HashMap<_, _>>::default(),
             ended: false,
         }
     }

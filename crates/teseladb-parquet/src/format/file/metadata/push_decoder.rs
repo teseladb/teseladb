@@ -47,9 +47,7 @@ use std::rc::Rc;
 /// as requested as shown below. This minimizes the number of bytes read, but
 /// requires the most IO operations - one to read the footer and then one
 /// to read the metadata, and possibly more if page indexes are requested.
-#[cfg_attr(
-    feature = "arrow",
-    doc = r#"
+#[doc = r#"
 ```rust
 # use std::ops::Range;
 # use teseladb_parquet::bytes::Bytes;
@@ -97,8 +95,7 @@ loop {
 }
 # }
 ```
-"#
-)]
+"#]
 /// # Example with "prefetching"
 ///
 /// By default, the [`ParquetMetaDataPushDecoder`] will request only the exact byte
@@ -118,9 +115,7 @@ loop {
 ///
 /// This approach can also be used when you have the entire file already in memory
 /// for other reasons.
-#[cfg_attr(
-    feature = "arrow",
-    doc = r#"
+#[doc = r#"
 ```rust
 # use std::ops::Range;
 # use teseladb_parquet::bytes::Bytes;
@@ -158,8 +153,7 @@ decoder.push_ranges(vec![0..file_len], vec![prefetched_bytes]).unwrap();
     }
 # }
 ```
-"#
-)]
+"#]
 #[derive(Debug)]
 pub struct ParquetMetaDataPushDecoder {
     /// Decoding state
@@ -593,7 +587,7 @@ pub(crate) fn range_for_page_index(
 
 // These tests use the arrow writer to create a parquet file in memory
 // so they need the arrow feature and the test feature
-#[cfg(all(test, feature = "arrow"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::bytes::Bytes;
@@ -603,7 +597,6 @@ mod tests {
     use std::fmt::Debug;
     use std::ops::Range;
     use std::rc::Rc;
-    use std::sync::LazyLock;
     use teseladb_columns::array::{ArrayRef, Int64Array, RecordBatch, StringViewArray};
 
     /// It is possible to decode the metadata from the entire file at once before being asked
@@ -848,7 +841,7 @@ mod tests {
         let file_len = test_file_len();
         let mut metadata_decoder = ParquetMetaDataPushDecoder::try_new(file_len).unwrap();
 
-        metadata_decoder.push_range(test_file_range(), TEST_FILE_DATA.clone()).unwrap();
+        metadata_decoder.push_range(test_file_range(), test_file_data().clone()).unwrap();
         assert_eq!(metadata_decoder.buffers.buffered_bytes(), test_file_len());
 
         metadata_decoder.clear_all_ranges();
@@ -862,7 +855,7 @@ mod tests {
     /// is read in each step
     #[test]
     fn test_metadata_decoder_incremental() {
-        let file_len = TEST_FILE_DATA.len() as u64;
+        let file_len = test_file_data().len() as u64;
         let mut metadata_decoder = ParquetMetaDataPushDecoder::try_new(file_len).unwrap();
         let ranges = expect_needs_data(metadata_decoder.try_decode());
         assert_eq!(ranges.len(), 1);
@@ -893,7 +886,7 @@ mod tests {
     /// (so only two requests)
     #[test]
     fn test_metadata_decoder_incremental_no_page_index() {
-        let file_len = TEST_FILE_DATA.len() as u64;
+        let file_len = test_file_data().len() as u64;
         let mut metadata_decoder = ParquetMetaDataPushDecoder::try_new(file_len)
             .unwrap()
             .with_page_index_policy(PageIndexPolicy::Skip);
@@ -916,7 +909,7 @@ mod tests {
         assert!(metadata.page_index().is_none()); // of course, we did not read the page index
     }
 
-    static TEST_BATCH: LazyLock<RecordBatch> = LazyLock::new(|| {
+    fn test_batch() -> RecordBatch {
         // Input batch has 400 rows, with 3 columns: "a", "b", "c"
         // Note c is a different types (so the data page sizes will be different)
         let a: ArrayRef = Rc::new(Int64Array::from_iter_values(0..400));
@@ -930,11 +923,11 @@ mod tests {
         })));
 
         RecordBatch::try_from_iter(vec![("a", a), ("b", b), ("c", c)]).unwrap()
-    });
+    }
 
     /// Create a parquet file in memory for testing. See [`test_file_range`] for details.
-    static TEST_FILE_DATA: LazyLock<Bytes> = LazyLock::new(|| {
-        let input_batch = &TEST_BATCH;
+    fn test_file_data() -> Bytes {
+        let input_batch = &test_batch();
         let mut output = Vec::new();
 
         let writer_options = WriterProperties::builder()
@@ -955,11 +948,11 @@ mod tests {
         }
         writer.close().unwrap();
         Bytes::from(output)
-    });
+    }
 
     /// Return the length of the test file in bytes
     fn test_file_len() -> u64 {
-        TEST_FILE_DATA.len() as u64
+        test_file_data().len() as u64
     }
 
     /// Return the range of the entire test file
@@ -971,7 +964,7 @@ mod tests {
     pub fn test_file_slice(range: Range<u64>) -> Bytes {
         let start: usize = range.start.try_into().unwrap();
         let end: usize = range.end.try_into().unwrap();
-        TEST_FILE_DATA.slice(start..end)
+        test_file_data().slice(start..end)
     }
 
     /// Push the given ranges to the metadata decoder, simulating reading from a file

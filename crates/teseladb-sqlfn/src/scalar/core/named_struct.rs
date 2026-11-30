@@ -3,10 +3,10 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use super::getfield::GetFieldFunc;
-use std::collections::HashSet;
 use std::rc::Rc;
 use teseladb_columns::array::StructArray;
 use teseladb_columns::datatypes::{DataType, Field, FieldRef, Fields};
+use teseladb_sqlplan::common::HashSet;
 use teseladb_sqlplan::common::{Result, ScalarValue};
 use teseladb_sqlplan::expr::{
     ColumnarValue, Documentation, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
@@ -156,7 +156,7 @@ impl ScalarUDFImpl for NamedStructFunc {
         }
 
         let mut fields = Vec::with_capacity(literal_args.len() / 2);
-        let mut names = HashSet::new();
+        let mut names = <HashSet<_>>::default();
         for (i, chunk) in literal_args.chunks(2).enumerate() {
             match chunk {
                 [Some(ScalarValue::Utf8(Some(name))), _] => {

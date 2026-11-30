@@ -786,7 +786,7 @@ pub fn cast_subquery_columns(subquery: Subquery, cast_to_types: &[DataType]) -> 
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use crate::common::HashMap;
 
     use super::*;
     use crate::expr::logical_plan::builder::LogicalTableSource;
@@ -1078,7 +1078,7 @@ mod tests {
 
     #[test]
     fn test_expr_metadata() {
-        let mut meta = HashMap::new();
+        let mut meta = <HashMap<_, _>>::default();
         meta.insert("bar".to_string(), "buzz".to_string());
         let meta = FieldMetadata::from(meta);
         let expr = col("foo");
@@ -1095,7 +1095,7 @@ mod tests {
 
         let schema = DFSchema::from_unqualified_fields(
             vec![meta.add_to_field(Field::new("foo", DataType::Int32, true))].into(),
-            HashMap::new(),
+            <HashMap<_, _>>::default(),
         )
         .unwrap();
 
@@ -1111,7 +1111,7 @@ mod tests {
     #[test]
     fn test_alias_metadata_is_preserved_in_field_metadata() {
         let schema = MockExprSchema::new().with_data_type(DataType::Int32);
-        let alias_metadata = FieldMetadata::from(HashMap::from([(
+        let alias_metadata = FieldMetadata::from(<HashMap<_, _>>::from_iter([(
             "some_key".to_string(),
             "some_value".to_string(),
         )]));
@@ -1145,18 +1145,19 @@ mod tests {
             }
         }
 
-        let schema = CountingSchema {
-            field: Rc::new(Field::new("value", DataType::Int32, false).with_metadata(
-                HashMap::from([
-                    ("override".to_string(), "base".to_string()),
-                    ("keep".to_string(), "base".to_string()),
-                ]),
-            )),
-            lookups: std::cell::Cell::new(0),
-        };
+        let schema =
+            CountingSchema {
+                field: Rc::new(Field::new("value", DataType::Int32, false).with_metadata(
+                    <HashMap<_, _>>::from_iter([
+                        ("override".to_string(), "base".to_string()),
+                        ("keep".to_string(), "base".to_string()),
+                    ]),
+                )),
+                lookups: std::cell::Cell::new(0),
+            };
         let mut expr = col("value");
         for index in 0..12 {
-            let metadata = Some(FieldMetadata::from(HashMap::from([(
+            let metadata = Some(FieldMetadata::from(<HashMap<_, _>>::from_iter([(
                 "override".to_string(),
                 index.to_string(),
             )])));
@@ -1186,7 +1187,7 @@ mod tests {
     fn test_expr_placeholder() {
         let schema = MockExprSchema::new();
 
-        let mut placeholder_meta = HashMap::new();
+        let mut placeholder_meta = <HashMap<_, _>>::default();
         placeholder_meta.insert("bar".to_string(), "buzz".to_string());
         let placeholder_meta = FieldMetadata::from(placeholder_meta);
 
@@ -1365,7 +1366,7 @@ mod tests {
 
     #[test]
     fn test_scalar_variable() {
-        let mut meta = HashMap::new();
+        let mut meta = <HashMap<_, _>>::default();
         meta.insert("bar".to_string(), "buzz".to_string());
         let meta = FieldMetadata::from(meta);
 
@@ -1401,7 +1402,7 @@ mod tests {
             let cast_name = if use_try_cast { "TryCast" } else { "Cast" };
 
             // Create a schema with a field that has extension type metadata
-            let mut source_meta = HashMap::new();
+            let mut source_meta = <HashMap<_, _>>::default();
             source_meta.insert(EXTENSION_TYPE_NAME_KEY.to_string(), "arrow.uuid".to_string());
             source_meta.insert("custom_key".to_string(), "custom_value".to_string());
 
@@ -1435,7 +1436,7 @@ mod tests {
             }
 
             // Test 2: Cast to a field with explicit metadata uses target metadata exactly
-            let mut target_meta = HashMap::new();
+            let mut target_meta = <HashMap<_, _>>::default();
             target_meta.insert(EXTENSION_TYPE_NAME_KEY.to_string(), "arrow.json".to_string());
             target_meta.insert(EXTENSION_TYPE_METADATA_KEY.to_string(), "{}".to_string());
 

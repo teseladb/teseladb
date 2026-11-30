@@ -1077,7 +1077,7 @@ fn handle_mutable_buffer_remainder_unary<F>(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use crate::hash_table::HashSet;
 
     use super::*;
     use crate::buffer::bit_iterator::BitIterator;
@@ -1382,7 +1382,7 @@ mod tests {
         const NUM_SETS: usize = 10;
 
         let mut buffer: [u8; NUM_BYTES * 8] = [0; NUM_BYTES * 8];
-        let mut v = HashSet::new();
+        let mut v = <HashSet<_>>::default();
         let mut rng = seedable_rng();
         for _ in 0..NUM_SETS {
             let offset = rng.random_range(0..8 * NUM_BYTES);

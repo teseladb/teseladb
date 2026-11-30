@@ -320,8 +320,7 @@ impl HashAggregate {
         match self.mode {
             // The input of the final half is the output of the partial half: the keys, then the states.
             AggregateMode::Final => self.state_arguments(index, batch),
-            _ => self.aggregates[index]
-                .expressions()
+            _ => inputs_of(&self.aggregates[index])
                 .iter()
                 .map(|expr| expr.evaluate(batch)?.into_array(batch.num_rows()))
                 .collect(),
@@ -791,8 +790,7 @@ impl HashAggregate {
         // The one group of an aggregation without keys, whose key is a null. Its accumulators see no value.
         let empty_args =
             |aggregate: &Rc<AggregateFunctionExpr>, input: &SchemaRef| -> Result<Vec<ArrayRef>> {
-                aggregate
-                    .expressions()
+                inputs_of(aggregate)
                     .iter()
                     .map(|expr| Ok(new_empty_array(&expr.data_type(input)?)))
                     .collect()
@@ -845,6 +843,14 @@ pub(crate) fn partition_of(hash: u64, fanout: usize) -> usize {
 }
 
 /// `batches` cut into batches of at most `rows` rows; cutting is free, the columns are shared.
+/// What an aggregate's accumulator takes for each row: its arguments, then the expressions of its `ORDER BY`, as the
+/// original's aggregation hands them (`first_value` and `last_value` order by them; `DISTINCT ON` plans to them).
+fn inputs_of(aggregate: &AggregateFunctionExpr) -> Vec<Rc<dyn PhysicalExpr>> {
+    let mut inputs = aggregate.expressions();
+    inputs.extend(aggregate.order_bys().iter().map(|sort| Rc::clone(&sort.expr)));
+    inputs
+}
+
 fn slices(batches: Vec<Batch>, rows: usize) -> Vec<Batch> {
     let mut out = Vec::new();
     for batch in batches {

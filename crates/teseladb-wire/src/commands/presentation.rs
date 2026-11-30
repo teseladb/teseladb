@@ -288,6 +288,28 @@ impl Presentation {
         Presentation { election, previous, ..self }
     }
 
+    /// The presentation with the members' votes as Group 0 holds them (025 FR-080): the node at
+    /// each host of `non_voting` is a member with `votes: 0` and `priority: 0`, and any other
+    /// member stored without votes votes again (its priority stays). Group 0, not the stored
+    /// attributes, says who votes.
+    pub fn with_voting(self, non_voting: &[String]) -> Presentation {
+        let mut members: Vec<Member> = self
+            .members
+            .into_iter()
+            .map(|m| match non_voting.iter().any(|h| h == m.host()) {
+                true => m.with_votes(0).with_priority(0.0),
+                false if m.votes() == 0 => m.with_votes(1),
+                false => m,
+            })
+            .collect();
+        for h in non_voting {
+            if !members.iter().any(|m| m.host() == h) {
+                members.push(Member::new(h.as_str()).with_votes(0).with_priority(0.0));
+            }
+        }
+        Presentation { members, ..self }
+    }
+
     /// The replica set over the cluster's nodes `hosts`, each with its stored attributes.
     pub fn replica_set(&self, hosts: &[String]) -> Result<ReplicaSet, ConfigError> {
         let members = hosts
@@ -451,6 +473,7 @@ pub fn replica_set<B: Backend + ?Sized>(
     if p.mode != PresentationMode::ReplicaSet {
         return Ok(None);
     }
+    let p = p.with_voting(&backend.non_voting_hosts()?);
     let hosts = hosts(backend)?;
     let rs = p.replica_set(&hosts).map_err(|e| bad(format!("{e:?}")))?;
     let holds = holds(backend)?;

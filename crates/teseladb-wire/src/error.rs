@@ -148,6 +148,8 @@ codes! {
     /// What the reference router 9.0.4 turns a shard's not-primary and shutdown errors of a
     /// `getMore` into (measured with `failGetMoreAfterCursorCheckout` on 05-11-2026).
     HOST_UNREACHABLE = 6, "HostUnreachable";
+    /// A stored file whose content does not read (an archived file of the cold tier, 025).
+    DATA_CORRUPTION_DETECTED = 347, "DataCorruptionDetected";
     /// See [`HOST_NOT_FOUND`].
     SOCKET_EXCEPTION = 9001, "SocketException";
     /// See [`HOST_NOT_FOUND`].

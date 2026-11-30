@@ -22,7 +22,6 @@ use std::error::Error;
 use std::string::FromUtf8Error;
 use std::{cell, io, result, str};
 
-#[cfg(feature = "arrow")]
 use teseladb_columns::schema::ArrowError;
 
 /// Parquet error enumeration
@@ -41,7 +40,6 @@ pub enum ParquetError {
     /// Returned when IO related failures occur, e.g. when there are not enough bytes to
     /// decode.
     EOF(String),
-    #[cfg(feature = "arrow")]
     /// Arrow error.
     /// Returned when reading into arrow or writing from arrow.
     ArrowError(String),
@@ -66,7 +64,6 @@ impl std::fmt::Display for ParquetError {
             }
             ParquetError::NYI(message) => write!(fmt, "NYI: {message}"),
             ParquetError::EOF(message) => write!(fmt, "EOF: {message}"),
-            #[cfg(feature = "arrow")]
             ParquetError::ArrowError(message) => write!(fmt, "Arrow: {message}"),
             ParquetError::IndexOutOfBound(index, bound) => {
                 write!(fmt, "Index {index} out of bound: {bound}")
@@ -119,7 +116,6 @@ impl From<FromUtf8Error> for ParquetError {
     }
 }
 
-#[cfg(feature = "arrow")]
 impl From<ArrowError> for ParquetError {
     fn from(e: ArrowError) -> ParquetError {
         ParquetError::External(Box::new(e))
@@ -163,7 +159,6 @@ macro_rules! eof_err {
     ($fmt:expr, $($args:expr),*) => (ParquetError::EOF(format!($fmt, $($args),*)));
 }
 
-#[cfg(feature = "arrow")]
 macro_rules! arrow_err {
     ($fmt:literal) => (ParquetError::ArrowError(format!($fmt)));
     ($fmt:expr) => (ParquetError::ArrowError($fmt.to_owned()));
@@ -176,7 +171,6 @@ macro_rules! arrow_err {
 // ----------------------------------------------------------------------
 // Convert parquet error into other errors
 
-#[cfg(feature = "arrow")]
 impl From<ParquetError> for ArrowError {
     fn from(p: ParquetError) -> Self {
         Self::ParquetError(format!("{p}"))

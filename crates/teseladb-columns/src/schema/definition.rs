@@ -215,7 +215,7 @@ impl SchemaBuilder {
     /// ```
     pub fn project(self, indices: &[usize]) -> Result<Schema, ArrowError> {
         let num_fields = self.fields.len();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = crate::hash_table::HashSet::new();
         for &idx in indices {
             if idx >= num_fields {
                 return Err(ArrowError::SchemaError(format!(
@@ -613,9 +613,9 @@ impl AsRef<Schema> for Schema {
 
 #[cfg(test)]
 mod tests {
+    use crate::hash_table::HashMap;
     use crate::schema::datatype::DataType;
     use crate::schema::{TimeUnit, UnionMode};
-    use std::collections::HashMap;
 
     use super::*;
 
@@ -640,7 +640,7 @@ mod tests {
 
     #[test]
     fn test_projection() {
-        let mut metadata = HashMap::new();
+        let mut metadata = <HashMap<_, _>>::default();
         metadata.insert("meta".to_string(), "data".to_string());
 
         let schema = Schema::new(vec![
@@ -660,7 +660,7 @@ mod tests {
 
     #[test]
     fn test_oob_projection() {
-        let mut metadata = HashMap::new();
+        let mut metadata = <HashMap<_, _>>::default();
         metadata.insert("meta".to_string(), "data".to_string());
 
         let schema = Schema::new(vec![
@@ -683,7 +683,7 @@ mod tests {
 
     #[test]
     fn test_schema_contains() {
-        let mut metadata1 = HashMap::new();
+        let mut metadata1 = <HashMap<_, _>>::default();
         metadata1.insert("meta".to_string(), "data".to_string());
 
         let schema1 = Schema::new(vec![
@@ -693,7 +693,7 @@ mod tests {
         ])
         .with_metadata(metadata1.clone());
 
-        let mut metadata2 = HashMap::new();
+        let mut metadata2 = <HashMap<_, _>>::default();
         metadata2.insert("meta".to_string(), "data".to_string());
         metadata2.insert("meta2".to_string(), "data".to_string());
         let schema2 = Schema::new(vec![
@@ -1258,17 +1258,17 @@ mod tests {
     #[test]
     fn test_try_merge_field_with_metadata() {
         // 1. Different values for the same key should cause error.
-        let metadata1 = HashMap::from([("foo".to_string(), "bar".to_string())]);
+        let metadata1 = <HashMap<_, _>>::from_iter([("foo".to_string(), "bar".to_string())]);
         let f1 = Field::new("first_name", DataType::Utf8, false).with_metadata(metadata1);
 
-        let metadata2 = HashMap::from([("foo".to_string(), "baz".to_string())]);
+        let metadata2 = <HashMap<_, _>>::from_iter([("foo".to_string(), "baz".to_string())]);
         let f2 = Field::new("first_name", DataType::Utf8, false).with_metadata(metadata2);
 
         assert!(Schema::try_merge(vec![Schema::new(vec![f1]), Schema::new(vec![f2])]).is_err());
 
         // 2. None + Some
         let mut f1 = Field::new("first_name", DataType::Utf8, false);
-        let metadata2 = HashMap::from([("missing".to_string(), "value".to_string())]);
+        let metadata2 = <HashMap<_, _>>::from_iter([("missing".to_string(), "value".to_string())]);
         let f2 = Field::new("first_name", DataType::Utf8, false).with_metadata(metadata2);
 
         assert!(f1.try_merge(&f2).is_ok());
@@ -1328,7 +1328,7 @@ mod tests {
                     // new field
                     Field::new("number", DataType::Utf8, true),
                 ],
-                HashMap::from([("foo".to_string(), "bar".to_string())]),
+                <HashMap<_, _>>::from_iter([("foo".to_string(), "bar".to_string())]),
             ),
         ])
         .unwrap();
@@ -1349,7 +1349,7 @@ mod tests {
                     ),
                     Field::new("number", DataType::Utf8, true),
                 ],
-                HashMap::from([("foo".to_string(), "bar".to_string())])
+                <HashMap<_, _>>::from_iter([("foo".to_string(), "bar".to_string())])
             )
         );
 
@@ -1404,11 +1404,11 @@ mod tests {
         let res = Schema::try_merge(vec![
             Schema::new_with_metadata(
                 vec![Field::new("first_name", DataType::Utf8, false)],
-                HashMap::from([("foo".to_string(), "bar".to_string())]),
+                <HashMap<_, _>>::from_iter([("foo".to_string(), "bar".to_string())]),
             ),
             Schema::new_with_metadata(
                 vec![Field::new("last_name", DataType::Utf8, false)],
-                HashMap::from([("foo".to_string(), "baz".to_string())]),
+                <HashMap<_, _>>::from_iter([("foo".to_string(), "baz".to_string())]),
             ),
         ])
         .unwrap_err();
@@ -1452,7 +1452,8 @@ mod tests {
 
     #[test]
     fn test_schema_builder_metadata() {
-        let mut metadata: HashMap<String, String> = HashMap::with_capacity(1);
+        let mut metadata: HashMap<String, String> =
+            <HashMap<_, _>>::with_capacity_and_hasher(1, Default::default());
         metadata.insert("key".to_string(), "value".to_string());
 
         let fields = vec![Field::new("test", DataType::Int8, true)];

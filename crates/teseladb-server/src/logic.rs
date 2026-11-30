@@ -135,6 +135,8 @@ pub struct Group0View {
     /// The `root` user this node creates on a secure cluster's first start is not in Group 0
     /// yet: a client that logs in with its credentials would fail (013).
     pub root_pending: bool,
+    /// The nodes Group 0 holds as non-voting and not removed (025 FR-080).
+    pub non_voting: Vec<NodeId>,
 }
 
 impl Group0View {
@@ -165,6 +167,9 @@ pub enum NodeMsg {
     Cores(Vec<CoreSender<NodeMsg>>),
     /// Group 0's ranges, from core 0 to the other cores.
     Ranges(Ranges),
+    /// The nodes Group 0 holds as non-voting, from core 0 to the other cores, which give them to
+    /// every group as permanent learners (025 FR-080).
+    PermanentLearners(Vec<NodeId>),
     /// A Group 0 command of a range's core for core 0 (`ReplicasSettled`, `SplitRange`,
     /// `CompleteSplit`).
     Group0(Group0Command),
@@ -290,8 +295,16 @@ pub struct NodeLogic {
     /// FR-013).
     tags: Vec<(String, String)>,
     tags_op: Option<OpId>,
+    /// `--non-voting` and Group 0 has not applied this node's `SetNodeVoting` yet (core 0, 025
+    /// FR-080): its `NodeBoot` waits for it.
+    non_voting_pending: bool,
+    voting_op: Option<OpId>,
+    /// The permanent learners last given to this node's cores (core 0).
+    sent_learners: Option<Vec<NodeId>>,
     /// The record of this node's versions in Group 0 (007 FR-027), in flight.
     versions_op: Option<OpId>,
+    /// This node has `--archive-url` (025 FR-060): its versions say so.
+    archive: bool,
     /// The nodes' tags last published for the client workers.
     sent_tags: Option<crate::routes::NodeTags>,
     /// The tenants' states last published for the client workers (007 FR-034), and the index of
@@ -390,7 +403,11 @@ impl NodeLogic {
             boot_op: None,
             tags: Vec::new(),
             tags_op: None,
+            non_voting_pending: false,
+            voting_op: None,
+            sent_learners: None,
             versions_op: None,
+            archive: false,
             sent_tags: None,
             sent_tenants: None,
             create_op: None,
@@ -626,6 +643,18 @@ impl NodeLogic {
         NodeLogic { tags, ..self }
     }
 
+    /// This node started with `--archive-url` (core 0): the versions it records in Group 0 say
+    /// so, and a rule of the cold tier waits until every node's do (025 FR-060).
+    pub fn with_archive(self, archive: bool) -> NodeLogic {
+        NodeLogic { archive, ..self }
+    }
+
+    /// This node started with `--non-voting` (core 0): it records `SetNodeVoting { voting:
+    /// false }` in Group 0 before its start (025 FR-080).
+    pub fn with_non_voting(self, non_voting: bool) -> NodeLogic {
+        NodeLogic { non_voting_pending: non_voting, ..self }
+    }
+
     /// The node's time zone (core 0), where the balancer reads the window of `config.settings`
     /// (007 FR-017).
     pub fn with_zone(self, zone: Option<teseladb_tz::Zone>) -> NodeLogic {
@@ -725,6 +754,7 @@ impl NodeLogic {
             addrs_current: self.addrs_current(),
             data_range: data_range(sm).cloned(),
             root_pending: self.root_user.is_some(),
+            non_voting: sm.permanent_learners(),
         }
     }
 
@@ -805,6 +835,11 @@ impl NodeLogic {
 
     /// Records this start in Group 0 (`NodeBoot`) once Group 0 knows the node; one at a time.
     fn announce_boot(&mut self) {
+        // A non-voting node records its start only once Group 0 holds it as non-voting, so the
+        // leader never promotes it in between (`node_voting`).
+        if self.non_voting_pending {
+            return;
+        }
         let (Some(epoch), Some((id, _))) = (self.boot_epoch, &self.me) else { return };
         let id = *id;
         let behind =
@@ -819,10 +854,63 @@ impl NodeLogic {
     /// at a time.
     fn announce_versions(&mut self) {
         let Some((id, _)) = &self.me else { return };
-        let (key, value) = (crate::node_versions::key(*id), crate::node_versions::ours());
+        let (key, value) =
+            (crate::node_versions::key(*id), crate::node_versions::ours_with(self.archive));
         let differ = self.group0().is_some_and(|sm| sm.settings.get(&key) != Some(&value));
         if differ && self.versions_op.is_none() {
             self.versions_op = self.send_group0(Group0Command::SetSetting { key, value });
+        }
+    }
+
+    /// A node started with `--non-voting` records it in Group 0 (`SetNodeVoting`) once Group 0
+    /// knows the node, one at a time, until Group 0 applied it (025 FR-080); a refusal (a node of
+    /// an earlier format runs) is tried again on the next tick, and the node does not record its
+    /// start meanwhile. Once applied, the node leaves the state to `replSetReconfig`.
+    fn announce_voting(&mut self) {
+        if !self.non_voting_pending {
+            return;
+        }
+        let Some((id, _)) = &self.me else { return };
+        let id = *id;
+        let Some(sm) = self.group0() else { return };
+        if sm.is_non_voting(id) {
+            self.non_voting_pending = false;
+            return;
+        }
+        let want = crate::node_voting::to_record(sm, id, true);
+        if let Some(voting) = want
+            && self.voting_op.is_none()
+        {
+            self.voting_op = self.send_group0(Group0Command::SetNodeVoting { node: id, voting });
+        }
+    }
+
+    /// Gives the permanent learners (the non-voting nodes, 025 FR-080) to this core and the
+    /// node's other cores when Group 0's change, and publishes them for the client workers (core
+    /// 0). A core whose mailbox is full gets them again on the next turn.
+    fn sync_learners(&mut self) {
+        let Some(sm) = self.group0() else { return };
+        let set = sm.permanent_learners();
+        if self.sent_learners.as_ref() == Some(&set) {
+            return;
+        }
+        self.core.set_permanent_learners(&set);
+        if let Some(routes) = &self.routes {
+            routes.publish_non_voting(set.clone());
+        }
+        let full = self
+            .cores
+            .iter()
+            .skip(1)
+            .filter(|tx| {
+                matches!(
+                    tx.send(CoreInput::App(NodeMsg::PermanentLearners(set.clone()))),
+                    Err(SendError::Full(_))
+                )
+            })
+            .count();
+        if full == 0 && !self.cores.is_empty() {
+            self.sent_learners = Some(set);
         }
     }
 
@@ -1006,7 +1094,21 @@ impl NodeLogic {
         routes.publish_ordered_ids(crate::node_versions::ordered_ids(sm));
         routes.publish_archive_ready(teseladb_meta::node_versions::all_archive(sm));
         routes.publish_sql_frames(crate::node_versions::sql_frames(sm));
+        // `ClearedIndexes` is of the latest format of the archive's commands.
+        let cleared = teseladb_range::command::Command::ClearedIndexes {
+            start: Vec::new(),
+            end: Vec::new(),
+            from: Vec::new(),
+            to: Vec::new(),
+            low: 0,
+            high: 0,
+        };
+        routes.publish_archive_commands(crate::node_versions::reads_range_command(sm, &cleared));
+        if sm.bootstrapped() {
+            routes.publish_cluster_id(sm.cluster_id);
+        }
         routes.publish_partitions(crate::node_versions::partitions(sm));
+        routes.publish_spanned_counts(crate::node_versions::sql_frames(sm));
         let tags: crate::routes::NodeTags =
             sm.nodes.iter().map(|(id, n)| (*id, n.tags.clone())).collect();
         let applied = sm.applied;
@@ -1120,6 +1222,21 @@ impl NodeLogic {
     }
 
     /// Moves the data range and sends what it produced.
+    /// What the SQL's statements of this core hold (025 FR-034): the block cache gives it up while they hold it and
+    /// takes it back once they free it, and the metrics show it. A core whose shard ran no statement does nothing.
+    fn sql_memory(&mut self) {
+        let Some((used, _)) = crate::sql::memory::shard_memory() else {
+            return;
+        };
+        let shard = teseladb_io::engine::wait::this_shard().unwrap_or(0);
+        crate::sql::metrics::shard_memory(shard, used);
+        if let Some(bytes) = crate::sql::memory::ceded_changed()
+            && let Some(data) = &self.data
+        {
+            data.lsm().borrow_mut().cede_cache(bytes);
+        }
+    }
+
     fn data_step(&mut self) {
         let began = Instant::now();
         if let Some(data) = &mut self.data {
@@ -1405,6 +1522,9 @@ impl NodeLogic {
                 };
                 let _ = reply.send(a);
             }
+            CatalogReq::SetNodeVoting { node, voting } => {
+                self.catalog_change(Group0Command::SetNodeVoting { node, voting }.encode(), reply);
+            }
             CatalogReq::Tick => {
                 // `cluster_time_ms` 0 leaves the cluster time as it is.
                 self.catalog_change(
@@ -1487,27 +1607,48 @@ impl NodeLogic {
         };
         let conf =
             self.core.conf(GROUP0).expect("a group with a status has a configuration").clone();
-        if self.drain_vote(&conf.voters) {
+        if self.drain_vote(&conf.voters) || self.non_voting_change(&conf) {
             return;
         }
         if conf.voters.len() >= GROUP0_MAX_VOTERS {
             return;
         }
         let commit = status.hard_state.commit;
-        let active = |n: &NodeId| {
-            self.group0()
-                .is_some_and(|sm| sm.nodes.get(n).is_some_and(|i| i.state == NodeState::Active))
+        // A non-voting learner is never promoted (025 FR-080); a real node's learner only once
+        // its start is recorded, which a non-voting node does after its voting state.
+        let needs_boot = self.me.is_some();
+        let promotable = |n: &NodeId| {
+            self.group0().is_some_and(|sm| crate::node_voting::promotable(sm, *n, needs_boot))
         };
         let ready = conf
             .learners
             .iter()
             .copied()
-            .filter(|l| active(l))
+            .filter(|l| promotable(l))
             .find(|l| status.progress.iter().any(|(n, matched)| n == l && *matched >= commit));
         if let Some(node) = ready {
             let cc = ConfChange { kind: ConfChangeKind::PromoteLearner, node };
             self.promoting = self.core.propose_conf_change(GROUP0, cc, self.now).ok();
         }
+    }
+
+    /// A voter Group 0 now holds as non-voting leaves the voters (the leader hands its own
+    /// leadership to a voting voter first), and a non-voting node outside the configuration comes
+    /// back as a learner (025 FR-080). `true` if it did something.
+    fn non_voting_change(&mut self, conf: &teseladb_raft::ConfState) -> bool {
+        use crate::node_voting::Step;
+        let me = self.me.as_ref().map_or(NodeId(0), |(id, _)| *id);
+        let Some(step) = self.group0().and_then(|sm| crate::node_voting::next_step(sm, conf))
+        else {
+            return false;
+        };
+        let cc = match step {
+            Step::Demote(v, other) if v == me => return self.core.transfer_leader(GROUP0, other),
+            Step::Demote(v, _) => ConfChange { kind: ConfChangeKind::Remove, node: v },
+            Step::Readd(n) => ConfChange { kind: ConfChangeKind::AddLearner, node: n },
+        };
+        self.promoting = self.core.propose_conf_change(GROUP0, cc, self.now).ok();
+        self.promoting.is_some()
     }
 
     /// A draining or removed node leaves Group 0's voters once it holds no range replica (007
@@ -1800,6 +1941,7 @@ impl NodeLogic {
             || mine(&mut self.addr_update)
             || mine(&mut self.boot_op)
             || mine(&mut self.tags_op)
+            || mine(&mut self.voting_op)
             || mine(&mut self.versions_op)
             || mine(&mut self.create_op)
             || mine(&mut self.balance_op)
@@ -1935,6 +2077,7 @@ impl CoreLogic for NodeLogic {
         self.create_root();
         self.clustertime_keys();
         self.update_addrs();
+        self.announce_voting();
         self.announce_boot();
         self.announce_tags();
         self.announce_versions();
@@ -1946,8 +2089,10 @@ impl CoreLogic for NodeLogic {
         self.meta2_step();
         self.rollback.tick(now);
         self.data_step();
+        self.sql_memory();
         self.sync_desc();
         self.sync_peers();
+        self.sync_learners();
         took(Stage::CoreTick, began);
     }
 
@@ -2167,6 +2312,7 @@ impl CoreLogic for NodeLogic {
             }
             NodeMsg::Peers(peers) => self.peers = peers,
             NodeMsg::SqlOut(to, msg) => self.outbound.push((to, msg)),
+            NodeMsg::PermanentLearners(nodes) => self.core.set_permanent_learners(&nodes),
             NodeMsg::Catalog(req, reply) => self.catalog_request(req, reply),
             NodeMsg::KillSessions(scope, reply) => self.kill_sessions(scope, reply),
             NodeMsg::Compact(reply) => match &mut self.data {

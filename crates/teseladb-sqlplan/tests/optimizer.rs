@@ -1,9 +1,9 @@
 //! The rules that rewrite a plan (025 FR-009): a statement planned, analysed and optimized end to end, and the
 //! physical expressions the node gives the rules to fold constants with.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
+use teseladb_sqlplan::common::HashMap;
 
 use teseladb_columns::array::RecordBatch;
 use teseladb_columns::datatypes::{DataType, Field, FieldRef, Schema};
@@ -40,8 +40,10 @@ impl Catalogue {
             Field::new("order_id", DataType::Int64, false),
             Field::new("qty", DataType::Int64, true),
         ]);
-        let tables =
-            HashMap::from([("orders", table_source(&orders)), ("lines", table_source(&lines))]);
+        let tables = <HashMap<_, _>>::from_iter([
+            ("orders", table_source(&orders)),
+            ("lines", table_source(&lines)),
+        ]);
         Self { tables, options: ConfigOptions::default() }
     }
 }

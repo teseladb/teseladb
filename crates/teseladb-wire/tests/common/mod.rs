@@ -215,6 +215,10 @@ pub struct Mem {
     pub shards: Vec<String>,
     /// The shards `config.shards` lists as draining.
     pub draining: Vec<String>,
+    /// The hosts of the nodes Group 0 holds as non-voting (025 FR-080).
+    pub non_voting: Vec<String>,
+    /// Group 0 refuses every change of a node's voting state.
+    pub voting_refused: bool,
     /// What `config.databases` lists, if set.
     pub databases_docs: Option<Vec<Document>>,
     /// The transactions' records, as their range keeps them (008): session, state and commit mark.
@@ -277,6 +281,10 @@ pub struct Mem {
     pub archive_ready: bool,
     /// A node of the cluster runs a version without the SQL frames (025 FR-056).
     pub old_sql_node: bool,
+    /// The places of the queue of SQL statements taken (025 FR-038).
+    pub sql_places: usize,
+    /// The flag of `killOp` each SQL statement the node ran came with (025 FR-025).
+    pub sql_interrupts: Vec<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>,
     /// The tenants whose `archiveEnabled` switch is on (025 FR-079).
     pub archive_tenants: Vec<u32>,
     /// The access list of every tenant (007 FR-035).
@@ -327,6 +335,68 @@ pub struct Mem {
     pub on_changes: Option<NodeHook>,
     /// Runs after each catalog write with its command (another client's DDL right after it).
     pub after_catalog_write: Option<CatalogHook>,
+    /// The objects of the archive store: each file's `(key, stored document)` rows (025 T157).
+    pub archive_files: BTreeMap<String, Vec<(Vec<u8>, Vec<u8>)>>,
+    /// The archive store does not answer.
+    pub archive_store_down: bool,
+    /// Files the reads took from the store.
+    pub archive_file_reads: usize,
+    /// Reads that went through [`teseladb_wire::archive_reads`].
+    pub archive_reads: usize,
+}
+
+/// The two sides of a read of a collection with released windows, over the node's map and its
+/// store.
+struct MemSides<'a> {
+    mem: &'a mut Mem,
+    /// The transaction's read, when the read is one: its mark, view and window.
+    txn: Option<(Hlc, &'a teseladb_range::push::TxnView, Option<Hlc>)>,
+}
+
+impl teseladb_wire::archive_reads::ArchiveSides for MemSides<'_> {
+    fn local(
+        &mut self,
+        (start, end): (&[u8], &[u8]),
+        limit: usize,
+        backward: bool,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CommandError> {
+        match self.txn {
+            Some((at, view, window)) => {
+                let mut rows = self.mem.txn_scan_local(start, end, usize::MAX, at, view, window)?;
+                if backward {
+                    rows.reverse();
+                }
+                rows.truncate(limit);
+                Ok(rows)
+            }
+            None => self.mem.scan_dir(start, end, limit, backward),
+        }
+    }
+
+    fn file_rows(
+        &mut self,
+        file: &teseladb_wire::archive_reads::ReleasedFile,
+    ) -> Result<teseladb_wire::archive_reads::FileRows, CommandError> {
+        if self.mem.archive_store_down {
+            return Err(teseladb_wire::archive_reads::unreachable_store(&file.object, "down"));
+        }
+        self.mem.archive_file_reads += 1;
+        match self.mem.archive_files.get(&file.object) {
+            Some(rows) => Ok(std::sync::Arc::new(rows.clone())),
+            None => Err(teseladb_wire::archive_reads::damaged_file(&file.object, "missing")),
+        }
+    }
+}
+
+impl Mem {
+    /// The released windows of the collection of `key`, when it has some (025 T157).
+    fn released_for(&mut self, key: &[u8]) -> Option<teseladb_wire::archive_reads::Released> {
+        let found = teseladb_wire::archive_reads::Released::of_key(&self.catalog, key).ok()?;
+        if found.is_some() {
+            self.archive_reads += 1;
+        }
+        found
+    }
 }
 
 /// A change of the node by another client.
@@ -482,7 +552,15 @@ impl Mem {
         limit: usize,
         _: ReadConcern,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CommandError> {
-        let rows = self.scan_dir(start, end, limit, false)?;
+        let rows = match self.released_for(start) {
+            Some(released) => {
+                let read = self.read_mark.map(|m| m.at);
+                let mut sides = MemSides { mem: self, txn: None };
+                let span = (start, end, limit);
+                teseladb_wire::archive_reads::scan(&mut sides, &released, read, span, false)?
+            }
+            None => self.scan_dir(start, end, limit, false)?,
+        };
         self.rows_scanned += rows.len();
         Ok(rows)
     }
@@ -494,7 +572,15 @@ impl Mem {
         limit: usize,
         _: ReadConcern,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CommandError> {
-        self.scan_dir(start, end, limit, true)
+        match self.released_for(start) {
+            Some(released) => {
+                let read = self.read_mark.map(|m| m.at);
+                let mut sides = MemSides { mem: self, txn: None };
+                let span = (start, end, limit);
+                teseladb_wire::archive_reads::scan(&mut sides, &released, read, span, true)
+            }
+            None => self.scan_dir(start, end, limit, true),
+        }
     }
 
     fn scan_spans_stored(
@@ -521,6 +607,11 @@ impl Mem {
         uncertain_to: Option<teseladb_hlc::Hlc>,
     ) -> Result<Option<(u8, Vec<u8>)>, CommandError> {
         use teseladb_range::intents::IntentOp;
+        if let Some(released) = self.released_for(key) {
+            let mut sides = MemSides { mem: self, txn: Some((at, view, uncertain_to)) };
+            let found = teseladb_wire::archive_reads::point(&mut sides, &released, Some(at), key)?;
+            return Ok(found.map(|doc| (teseladb_wire::commands::mutation::DOCUMENT, doc)));
+        }
         self.txn_rounds += 1;
         self.txn_read(at, uncertain_to)?;
         let own = view.own.and_then(|t| self.intents.get(&t.0));
@@ -546,6 +637,25 @@ impl Mem {
     }
 
     fn txn_scan_stored(
+        &mut self,
+        start: &[u8],
+        end: &[u8],
+        limit: usize,
+        at: Hlc,
+        view: &teseladb_range::push::TxnView,
+        uncertain_to: Option<teseladb_hlc::Hlc>,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CommandError> {
+        match self.released_for(start) {
+            Some(released) => {
+                let mut sides = MemSides { mem: self, txn: Some((at, view, uncertain_to)) };
+                let span = (start, end, limit);
+                teseladb_wire::archive_reads::scan(&mut sides, &released, Some(at), span, false)
+            }
+            None => self.txn_scan_local(start, end, limit, at, view, uncertain_to),
+        }
+    }
+
+    fn txn_scan_local(
         &mut self,
         start: &[u8],
         end: &[u8],
@@ -834,12 +944,50 @@ impl Backend for Mem {
         self.catalog.sql_schema(collection).cloned()
     }
 
+    fn archive_released(&mut self, collection: u32) -> bool {
+        self.catalog.archive_of(collection).is_some_and(|s| s.has_released())
+    }
+
     fn archive_ready(&mut self) -> bool {
         self.archive_ready
     }
 
+    fn non_voting_hosts(&mut self) -> Result<Vec<String>, CommandError> {
+        Ok(self.non_voting.clone())
+    }
+
+    fn set_host_voting(&mut self, host: &str, voting: bool) -> Result<(), CommandError> {
+        if self.voting_refused {
+            return Err(CommandError::new(
+                teseladb_wire::error::OPERATION_FAILED,
+                "Group 0 refused the change: NotEveryNodeRunsIt",
+            ));
+        }
+        self.non_voting.retain(|h| h != host);
+        if !voting {
+            self.non_voting.push(host.to_owned());
+        }
+        Ok(())
+    }
+
     fn sql_frames(&mut self) -> bool {
         !self.old_sql_node
+    }
+
+    fn sql_place(
+        &mut self,
+        _params: &teseladb_wire::commands::server_params::SqlParams,
+    ) -> Result<Option<teseladb_wire::commands::sql::SqlPlace>, CommandError> {
+        self.sql_places += 1;
+        Ok(Some(Box::new(())))
+    }
+
+    fn sql_run(
+        &mut self,
+        job: teseladb_wire::commands::sql::SqlJob,
+    ) -> Result<teseladb_wire::commands::sql::SqlAnswer, CommandError> {
+        self.sql_interrupts.push(job.interrupt.clone());
+        teseladb_wire::commands::sql::run_job(job, &mut teseladb_wire::commands::sql::PlainRunner)
     }
 
     fn gate_everywhere(

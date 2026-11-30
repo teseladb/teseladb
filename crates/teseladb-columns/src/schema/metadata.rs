@@ -15,7 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::collections::{BTreeMap, HashMap, btree_map};
+use crate::hash_table::HashMap;
+use std::collections::{BTreeMap, btree_map};
 use std::fmt;
 use std::ops::Index;
 use std::rc::Rc;
@@ -201,8 +202,9 @@ impl From<BTreeMap<String, String>> for Metadata {
     }
 }
 
-impl From<HashMap<String, String>> for Metadata {
-    fn from(map: HashMap<String, String>) -> Self {
+/// A map with any hasher: the metadata keeps its entries in order, so the hasher of the map does not matter.
+impl<S> From<HashMap<String, String, S>> for Metadata {
+    fn from(map: HashMap<String, String, S>) -> Self {
         map.into_iter().collect::<BTreeMap<_, _>>().into()
     }
 }
@@ -274,8 +276,8 @@ impl IntoIterator for Metadata {
     }
 }
 
-impl PartialEq<HashMap<String, String>> for Metadata {
-    fn eq(&self, other: &HashMap<String, String>) -> bool {
+impl<S: std::hash::BuildHasher> PartialEq<HashMap<String, String, S>> for Metadata {
+    fn eq(&self, other: &HashMap<String, String, S>) -> bool {
         self.len() == other.len()
             && self.iter().all(|(k, v)| other.get(k).is_some_and(|other_v| v == other_v))
     }
@@ -302,7 +304,7 @@ mod tests {
         assert_eq!(metadata, Metadata::default());
 
         // Empty maps don't allocate:
-        assert!(Metadata::from(HashMap::new()).0.is_none());
+        assert!(Metadata::from(<HashMap<_, _>>::default()).0.is_none());
         assert!(Metadata::from(BTreeMap::new()).0.is_none());
         assert!(std::iter::empty::<(String, String)>().collect::<Metadata>().0.is_none());
     }

@@ -312,6 +312,9 @@ pub struct NodeConfig {
     pub data_dir: Option<std::path::PathBuf>,
     /// The node's tags (`--tags`), sorted by name (007 FR-013).
     pub tags: Vec<(String, String)>,
+    /// `--non-voting` (025 FR-080): the node records at start that it holds learner replicas
+    /// only.
+    pub non_voting: bool,
     /// Bytes of memory the node may use (`--memory-limit`, 012 FR-013), the engine's memory split
     /// evenly between its shards (023 FR-028); `None`: three quarters of the memory the process
     /// has.
@@ -388,6 +391,7 @@ impl Default for NodeConfig {
             ocsp_issuer: None,
             data_dir: None,
             tags: Vec::new(),
+            non_voting: false,
             memory_limit: None,
             placement: teseladb_io::engine::Placement::Unpinned,
             files: teseladb_io::engine::DirectIo::Off,
@@ -613,6 +617,10 @@ struct Group0Spec {
     boot_epoch: u32,
     /// This node's tags (`--tags`, 007 FR-013).
     tags: Vec<(String, String)>,
+    /// This node has `--archive-url` (025 FR-060).
+    archive: bool,
+    /// `--non-voting` (025 FR-080).
+    non_voting: bool,
 }
 
 /// What a core needs to build its state on its shard.
@@ -718,13 +726,15 @@ fn build_core<D: Disk>(
         // A restarted node recovers Group 0 from its log; `desc` only describes a new one.
         core.create_group(g.desc.clone(), CoreSm::Group0(Group0Sm::default()))
             .map_err(|e| NodeError::Config(format!("Group 0: {e:?}")))?;
-        node0 = Some((g.founder.clone(), (spec.node_id, g.addrs.clone()), g.boot_epoch, &g.tags));
+        node0 = Some((g.founder.clone(), (spec.node_id, g.addrs.clone()), g));
     }
     let data = open_data(spec, disk)?;
     let mut logic = match node0 {
-        Some((founder, me, boot_epoch, tags)) => NodeLogic::new(core, founder, Some(me))
-            .with_boot_epoch(boot_epoch)
-            .with_tags(tags.clone())
+        Some((founder, me, g)) => NodeLogic::new(core, founder, Some(me))
+            .with_boot_epoch(g.boot_epoch)
+            .with_tags(g.tags.clone())
+            .with_archive(g.archive)
+            .with_non_voting(g.non_voting)
             .with_zone(crate::local_zone::local_zone()),
         None => NodeLogic::new(core, None, None),
     };
@@ -1224,9 +1234,21 @@ impl Node {
             let root = dir.join(crate::spill::SPILL_DIR);
             let mut disk = teseladb_io::files::BlockingDisk::open(root.clone())?;
             crate::spill::clear(&mut disk).map_err(|e| io::Error::other(e.message))?;
+            // The aggregations' runs and the SQL's files share the store: sealed with the node's
+            // ring when it encrypts at rest, and counted together against the volume (025 FR-035).
+            let temp = Arc::new(crate::spill::TempStore::new(
+                root.clone(),
+                dir.clone(),
+                cfg.storage.encryption.clone(),
+            ));
             let shards = crate::spill::ShardSpillDisk::new(root);
-            tables.spill.store = Some(Arc::new(crate::spill::DiskSpill::new(shards)));
+            tables.spill.store =
+                Some(Arc::new(crate::spill::DiskSpill::in_temp(shards, Arc::clone(&temp))));
+            tables.spill.sql_temp = Some(temp as Arc<dyn std::any::Any + Send + Sync>);
         }
+        // The SQL's statements of a core hold at most a quarter of its memory (025 FR-034).
+        tables.spill.sql_share_bytes =
+            memory.map(|m| usize::try_from(m.sql_ceiling()).unwrap_or(usize::MAX));
         // The search segments in memory stay within the cores' parts for them (D-105): past
         // them, indexes go to their files until a query needs them again.
         tables.search.set_memory_limit(
@@ -1330,6 +1352,8 @@ impl Node {
                 addrs: addrs.clone(),
                 boot_epoch: meta.boot_epoch,
                 tags: cfg.tags.clone(),
+                archive: cfg.client.as_ref().is_some_and(|c| c.archive.is_some()),
+                non_voting: cfg.non_voting,
             });
             let spec = CoreSpec {
                 core: k,
@@ -2119,6 +2143,7 @@ mod tests {
             addrs_current: false,
             data_range: None,
             root_pending: true,
+            non_voting: Vec::new(),
         };
         assert_eq!(
             not_ready(Some(&v)),

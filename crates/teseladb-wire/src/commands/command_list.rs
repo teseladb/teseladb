@@ -51,7 +51,7 @@ pub(crate) fn in_api_v1(name: &str) -> bool {
 const T: bool = true;
 const F: bool = false;
 
-pub(super) const COMMANDS: [CommandInfo; 164] = [
+pub(super) const COMMANDS: [CommandInfo; 167] = [
     c("_mergeAuthzCollections", "no help defined", [T, T, F, T, F, F]),
     c(
         "abortMoveCollection",
@@ -394,6 +394,18 @@ pub(super) const COMMANDS: [CommandInfo; 164] = [
         super::sql::SQL,
         "run a statement of SQL and answer its rows as a cursor",
         [T, T, T, F, F, F],
+    ),
+    // TeselaDB's own (025 FR-019): the SQL schema of collections.
+    c(
+        super::sql_schema::SQL_GENERATE_SCHEMA,
+        "sample the SQL schema of namespaces, and keep it with setSchemas",
+        [T, T, F, T, F, F],
+    ),
+    c(super::sql_schema::SQL_GET_SCHEMA, "read the SQL schema of a collection", [T, T, T, F, F, F]),
+    c(
+        super::sql_schema::SQL_SET_SCHEMA,
+        "declare the SQL schema of a collection, or take it away",
+        [T, T, F, F, F, F],
     ),
     c("startSession", "start a logical session", [T, F, T, F, F, F]),
     c("startShardDraining", "start draining a shard from the system.", [T, T, F, T, F, F]),

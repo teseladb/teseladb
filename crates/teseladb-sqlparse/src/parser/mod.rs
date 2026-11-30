@@ -4916,6 +4916,26 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Whether a token can start a query (or a statement under `EXPLAIN`): then a `(` before it opens a query
+    /// and not a list of options.
+    fn starts_query(token: &Token) -> bool {
+        match token {
+            Token::LParen => true,
+            Token::Word(word) => matches!(
+                word.keyword,
+                Keyword::SELECT
+                    | Keyword::WITH
+                    | Keyword::VALUES
+                    | Keyword::TABLE
+                    | Keyword::INSERT
+                    | Keyword::UPDATE
+                    | Keyword::DELETE
+                    | Keyword::MERGE
+            ),
+            _ => false,
+        }
+    }
+
     /// Parse an `EXPLAIN` statement, handling dialect-specific options and modifiers.
     pub fn parse_explain(
         &mut self,
@@ -4928,7 +4948,11 @@ impl<'a> Parser<'a> {
         let mut format = None;
         let mut options = None;
 
-        if describe_alias == DescribeAlias::Explain && self.peek_token_ref().token == Token::LParen
+        // `EXPLAIN (` opens a list of options unless what follows starts a query, as in
+        // `EXPLAIN (SELECT ...)` or `EXPLAIN (q1 EXCEPT q2) UNION ALL ...`.
+        if describe_alias == DescribeAlias::Explain
+            && self.peek_token_ref().token == Token::LParen
+            && !Self::starts_query(&self.peek_nth_token_ref(1).token)
         {
             options = Some(self.parse_utility_options()?)
         } else if self.parse_keywords(&[Keyword::QUERY, Keyword::PLAN]) {

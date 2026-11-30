@@ -1,0 +1,111 @@
+//! The files the MQL reads of released windows take from the archive store (025 FR-063, FR-064, T157).
+//!
+//! A read of a collection with released entries ([`teseladb_wire::archive_reads`]) asks this node's
+//! [`ArchiveFiles`] for the rows of a file: its `_key` and `_doc` columns in key order. The objects never change
+//! (each name holds its range, mark and sequence), so the node keeps the rows it read, up to [`CACHE_BYTES`]; a
+//! store that does not answer fails the read that needed the file with `HostUnreachable`, which drivers retry,
+//! and names the object and the store's error, never a credential.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use teseladb_objstore::client::{Op, Reply};
+use teseladb_wire::archive_reads::{FileRows, damaged_file, unreachable_store};
+use teseladb_wire::error::CommandError;
+
+use crate::archive_job::ArchiveConfig;
+use crate::objstore_io::ArchiveStore;
+
+/// The most bytes of rows the node keeps; past it the kept files are dropped and read again when asked.
+pub const CACHE_BYTES: usize = 256 * 1024 * 1024;
+
+/// The rows a node kept, by object, and their bytes.
+#[derive(Default)]
+struct Kept {
+    files: HashMap<String, FileRows>,
+    bytes: usize,
+    /// The [`GENERATION`] they were kept in.
+    generation: u64,
+}
+
+/// Bumped by [`forget`]: rows kept in an older generation are read again.
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Drops the rows every node of the process kept: the next read of a file goes to the store again (after
+/// objects were deleted, and in the tests that take the store away).
+pub fn forget() {
+    GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+/// The kept rows of `m`, emptied when [`forget`] was called since they were kept.
+fn kept(m: &Mutex<Kept>) -> std::sync::MutexGuard<'_, Kept> {
+    let mut k = lock(m);
+    let now = GENERATION.load(std::sync::atomic::Ordering::Acquire);
+    if k.generation != now {
+        *k = Kept { generation: now, ..Kept::default() };
+    }
+    k
+}
+
+/// The store of the reads of released windows and the files they took.
+pub struct ArchiveFiles {
+    config: ArchiveConfig,
+    kept: Mutex<Kept>,
+}
+
+fn lock(m: &Mutex<Kept>) -> std::sync::MutexGuard<'_, Kept> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl std::fmt::Debug for ArchiveFiles {
+    /// The store's place is a URL without credentials; the rows are not shown.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ArchiveFiles").field("kept_bytes", &lock(&self.kept).bytes).finish()
+    }
+}
+
+impl ArchiveFiles {
+    /// The files of the store of `config`.
+    #[must_use]
+    pub fn new(config: ArchiveConfig) -> ArchiveFiles {
+        ArchiveFiles { config, kept: Mutex::new(Kept::default()) }
+    }
+
+    /// The rows of object `object`, in key order.
+    ///
+    /// # Errors
+    ///
+    /// [`unreachable_store`] when the store does not open or answer, [`damaged_file`] when the object does not
+    /// open with the node's ring or does not read.
+    pub fn rows(&self, object: &str) -> Result<FileRows, CommandError> {
+        if let Some(rows) = kept(&self.kept).files.get(object) {
+            return Ok(Arc::clone(rows));
+        }
+        let c = &self.config;
+        let mut store = ArchiveStore::open(&c.url, c.insecure, c.fips)
+            .map_err(|_| unreachable_store(object, "the store does not open"))?;
+        let bytes = match store.run(Op::Get { key: object.to_owned(), range: None }) {
+            Ok(Reply::Bytes(bytes)) => bytes,
+            Ok(_) => return Err(unreachable_store(object, "the store answered no object")),
+            Err(e) => return Err(unreachable_store(object, &e.to_string())),
+        };
+        let plain = match &c.encryption {
+            Some(ring) => crate::at_rest::open_object(ring, object, &bytes)
+                .map_err(|e| damaged_file(object, &e))?,
+            None => bytes,
+        };
+        let rows = teseladb_sql::archive::file::key_rows(&plain)
+            .map_err(|e| damaged_file(object, &e.to_string()))?;
+        let size: usize = rows.iter().map(|(k, d)| k.len() + d.len()).sum();
+        let rows: FileRows = Arc::new(rows);
+        let mut held = kept(&self.kept);
+        if held.bytes + size > CACHE_BYTES {
+            *held = Kept { generation: held.generation, ..Kept::default() };
+        }
+        if size <= CACHE_BYTES {
+            held.bytes += size;
+            held.files.insert(object.to_owned(), Arc::clone(&rows));
+        }
+        Ok(rows)
+    }
+}

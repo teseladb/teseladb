@@ -29,8 +29,8 @@ use crate::format::file::page_index::column_index::{
 };
 use crate::format::file::page_index::offset_index::{OffsetIndexMetaData, PageLocation};
 use crate::format::file::statistics::{Statistics, ValueStatistics};
-use std::collections::HashMap;
 use std::rc::Rc;
+use teseladb_columns::hash_table::HashMap;
 
 /// Trait for calculating the size of various containers
 pub trait HeapSize {

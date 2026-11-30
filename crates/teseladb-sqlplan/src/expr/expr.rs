@@ -4,9 +4,9 @@
 
 //! Logical Expressions: [`Expr`]
 
+use crate::common::HashSet;
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::HashSet;
 use std::fmt::{self, Display, Formatter, Write};
 use std::hash::{Hash, Hasher};
 use std::mem;
@@ -1851,7 +1851,7 @@ impl Expr {
     /// assert!(refs.contains(&Column::new_unqualified("b")));
     /// ```
     pub fn column_refs(&self) -> HashSet<&Column> {
-        let mut using_columns = HashSet::new();
+        let mut using_columns = <HashSet<_>>::default();
         self.add_column_refs(&mut using_columns);
         using_columns
     }
@@ -3868,7 +3868,7 @@ mod test {
 
     #[test]
     fn test_unalias_nested_respects_user_metadata() {
-        use std::collections::HashMap;
+        use crate::common::HashMap;
 
         let base_expr = col("id");
 
@@ -3882,7 +3882,7 @@ mod test {
             Expr::Alias(empty_metadata_alias.with_metadata(Some(FieldMetadata::default())));
         assert_eq!(empty_metadata_alias.unalias_nested().data, base_expr);
 
-        let user_metadata = FieldMetadata::from(HashMap::from([(
+        let user_metadata = FieldMetadata::from(<HashMap<_, _>>::from_iter([(
             "some_key".to_string(),
             "some_value".to_string(),
         )]));

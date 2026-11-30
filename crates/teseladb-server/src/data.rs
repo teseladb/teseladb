@@ -587,6 +587,20 @@ pub(crate) fn inputs_of(
 /// as applied: only then do its counts speak of the collection (007 FR-039). A range that a
 /// split left without the collection's keys names it in no count, and a reader whose routes are
 /// older than the split would take that for a collection without documents.
+/// Whether a range with `bounds` answers a count routed to the keys `span` (007 FR-039): only
+/// when its asker's routes give it exactly its keys. A route older than a split gives it more,
+/// and the asker, going on from the route's end, would skip the keys the range gave away; one
+/// older than a merge gives it less, and the asker would count the range's documents twice.
+/// `None`: a node of the version before asked, without a span.
+fn counts_for(bounds: (&[u8], &[u8]), span: Option<(&[u8], &[u8])>) -> bool {
+    span.is_none_or(|span| span == bounds)
+}
+
+/// The span of a count's request, borrowed.
+fn span_of(span: &Option<(Vec<u8>, Vec<u8>)>) -> Option<(&[u8], &[u8])> {
+    span.as_ref().map(|(start, end)| (start.as_slice(), end.as_slice()))
+}
+
 fn holds_documents(sm: &teseladb_range::sm::RangeSm, (tenant, collection): (u32, u32)) -> bool {
     use teseladb_keys::space::KeyBuilder;
     let (start, end) = sm.bounds();
@@ -1272,6 +1286,37 @@ impl DataCore {
             }
             // A resharding's write fence, on the leader (018 FR-002).
             RemoteReq::Fence { start, end, on } => self.host.fence(core, (g, start, end), on, now),
+            // The archive's range commands, on the leader (025 FR-065).
+            RemoteReq::Archive { cmd } => match teseladb_range::command::Command::decode(&cmd) {
+                Ok(cmd) => self.host.archive(core, g, cmd, now),
+                Err(_) => {
+                    let e = RangeError::Mutation(teseladb_range::host::MutationError(
+                        "an archive command that does not decode".to_owned(),
+                    ));
+                    self.send_answer(core, client, Err(e), now);
+                    return;
+                }
+            },
+            // The range's archive state, from its leader's state machine at once (025 FR-065).
+            RemoteReq::ArchiveState => {
+                let st = core.status(g);
+                let leads =
+                    st.as_ref().is_some_and(|s| s.role == Role::Leader) && core.leader_ready(g);
+                let hint = st.map_or(NodeId(0), |s| s.leader);
+                let sm = core.state_machine(g).and_then(CoreSm::range).filter(|_| leads);
+                let r = sm.map(|sm| {
+                    let (start, end) = sm.bounds();
+                    RemoteReply::ArchiveState {
+                        archive: sm.archive().encode(),
+                        start: start.to_vec(),
+                        end: end.to_vec(),
+                        applied: teseladb_range::sm::RangeState::applied_mark(sm),
+                        gc: teseladb_range::sm::RangeState::gc_threshold(sm),
+                    }
+                });
+                self.send_answer(core, client, r.ok_or(RangeError::NotLeader { hint }), now);
+                return;
+            }
             // A command's statement barrier, on the leader (005 FR-036).
             RemoteReq::Barrier { entries, wc } => {
                 let req = teseladb_range::host::BarrierReq { g, entries, wc };
@@ -1287,7 +1332,7 @@ impl DataCore {
             }
             // A collection's live documents, from the leader's counts (007 FR-039): only the
             // leader has applied every write it acknowledged.
-            RemoteReq::DocCount { tenant, collection } => {
+            RemoteReq::DocCount { tenant, collection, span } => {
                 // The next counts read the view, which a quiescent group does not publish.
                 self.host.note_reads(core, g, now);
                 let st = core.status(g);
@@ -1297,8 +1342,12 @@ impl DataCore {
                 let hint = st.map_or(NodeId(0), |s| s.leader);
                 let r = match sm {
                     // Asked by routes older than a split: the range's counts say nothing of a
-                    // collection whose documents it does not hold.
-                    Some(sm) if !holds_documents(sm, (tenant, collection)) => {
+                    // collection whose documents it does not hold, nor of the keys the routes
+                    // still give it.
+                    Some(sm)
+                        if !holds_documents(sm, (tenant, collection))
+                            || !counts_for(sm.bounds(), span_of(&span)) =>
+                    {
                         Err(RangeError::OutOfRange)
                     }
                     Some(sm) => Ok(RemoteReply::DocCount {
@@ -1312,7 +1361,7 @@ impl DataCore {
                 return;
             }
             // The same with the bytes of the documents, when those are exact too (`collStats`).
-            RemoteReq::DocTally { tenant, collection } => {
+            RemoteReq::DocTally { tenant, collection, span } => {
                 self.host.note_reads(core, g, now);
                 let st = core.status(g);
                 let leads =
@@ -1320,7 +1369,10 @@ impl DataCore {
                 let sm = core.state_machine(g).and_then(CoreSm::range).filter(|_| leads);
                 let hint = st.map_or(NodeId(0), |s| s.leader);
                 let r = match sm {
-                    Some(sm) if !holds_documents(sm, (tenant, collection)) => {
+                    Some(sm)
+                        if !holds_documents(sm, (tenant, collection))
+                            || !counts_for(sm.bounds(), span_of(&span)) =>
+                    {
                         Err(RangeError::OutOfRange)
                     }
                     Some(sm) => Ok(RemoteReply::DocTally { t: sm.doc_tally((tenant, collection)) }),
@@ -2364,6 +2416,20 @@ fn remote_reply(reply: Reply) -> Result<RemoteReply, RangeError> {
 #[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_range_answers_a_count_only_for_the_span_its_asker_routed_it() {
+        let bounds = (&[1_u8][..], &[4_u8][..]);
+        // Without a span (a node of the version before asked): as before.
+        assert!(counts_for(bounds, None));
+        assert!(counts_for(bounds, Some((&[1][..], &[4][..]))));
+        // Routes older than a split: the range holds only part of what its asker thinks, and
+        // the asker would skip the rest of the span.
+        assert!(!counts_for(bounds, Some((&[1][..], &[7][..]))));
+        assert!(!counts_for(bounds, Some((&[0][..], &[4][..]))));
+        // A range without an end and a route with one: older than a merge.
+        assert!(!counts_for((&[1][..], &[][..]), Some((&[1][..], &[4][..]))));
+    }
 
     #[test]
     fn a_part_of_a_capped_span_ends_one_document_past_what_is_left_of_its_cap() {

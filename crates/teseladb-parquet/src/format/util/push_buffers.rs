@@ -232,7 +232,6 @@ impl PushBuffers {
     /// allocated memory. [`Self::release_ranges`] keeps the remaining parts of
     /// a buffer as slices of the pushed [`Bytes`], and the allocation of a
     /// pushed [`Bytes`] is freed only after all of its parts are released.
-    #[cfg(feature = "arrow")]
     pub(crate) fn buffered_bytes(&self) -> u64 {
         self.buffered_bytes
     }
@@ -241,7 +240,6 @@ impl PushBuffers {
     ///
     /// The cost is `O(log N)` in the number of buffers for each range to
     /// clear.
-    #[cfg(feature = "arrow")]
     pub(crate) fn clear_ranges(&mut self, ranges_to_clear: &[Range<u64>]) {
         // The indexes of the buffers to remove. The buffers are sorted by
         // start, so all buffers with the same start are adjacent.
@@ -299,7 +297,6 @@ impl PushBuffers {
     ///
     /// The cost is `O(log N)` in the number of buffers for each range in
     /// `ranges`, plus the number of buffers that overlap `ranges`.
-    #[cfg(feature = "arrow")]
     pub(crate) fn release_ranges(&mut self, ranges: &[Range<u64>]) {
         let release = merge_ranges(ranges);
         if release.is_empty() {
@@ -425,7 +422,6 @@ impl PushBuffers {
     ///
     /// This calls [`Self::release_ranges`] with the complement of `keep`, so
     /// the same rules apply to the kept parts.
-    #[cfg(feature = "arrow")]
     pub(crate) fn retain_ranges(&mut self, keep: &[Range<u64>]) {
         let mut release = vec![];
         let mut start = 0;
@@ -466,7 +462,6 @@ impl PushBuffers {
 
 /// Sort `ranges` by start, remove empty ranges, and merge ranges that
 /// overlap or are adjacent.
-#[cfg(feature = "arrow")]
 fn merge_ranges(ranges: &[Range<u64>]) -> Vec<Range<u64>> {
     let mut sorted: Vec<Range<u64>> = ranges.iter().filter(|r| !r.is_empty()).cloned().collect();
     sorted.sort_unstable_by_key(|r| r.start);
@@ -569,7 +564,6 @@ impl MaxLen {
 
     /// Record that a range of length `len` was removed. Call
     /// [`Self::rescan_if_stale`] after the removals.
-    #[cfg(feature = "arrow")]
     #[inline]
     fn remove(&mut self, len: u64) {
         if len == self.len {
@@ -583,7 +577,6 @@ impl MaxLen {
     /// This update is for performance: a large buffer that was removed must
     /// not slow down later lookups. The pass over `lens` occurs only when the
     /// last range of the longest length is removed.
-    #[cfg(feature = "arrow")]
     #[inline]
     fn rescan_if_stale(&mut self, lens: impl IntoIterator<Item = u64>) {
         if self.count == 0 {
@@ -598,21 +591,18 @@ mod tests {
     use super::*;
 
     /// Release one range.
-    #[cfg(feature = "arrow")]
     fn release(buffers: &mut PushBuffers, range: Range<u64>) {
         buffers.release_ranges(std::slice::from_ref(&range));
         buffers.assert_invariants();
     }
 
     /// The buffered ranges and their data.
-    #[cfg(feature = "arrow")]
     fn buffered_parts(buffers: &PushBuffers) -> Vec<(Range<u64>, Bytes)> {
         let ranges = buffers.ranges.iter().cloned();
         ranges.zip(buffers.buffers.iter().cloned()).collect()
     }
 
     #[test]
-    #[cfg(feature = "arrow")]
     fn release_ranges_without_overlap_keeps_buffers() {
         let mut buffers = PushBuffers::new(100);
         buffers.push_range(20..24, Bytes::from_static(b"abcd")).unwrap();
@@ -632,7 +622,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "arrow")]
     fn release_ranges_trims_and_splits_buffers() {
         let mut buffers = PushBuffers::new(100);
         buffers.push_range(0..10, Bytes::from_static(b"0123456789")).unwrap();
@@ -664,7 +653,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "arrow")]
     fn release_ranges_removes_exact_and_overlapping_buffers() {
         let mut buffers = PushBuffers::new(100);
         for range in [10..20, 0..30, 10..15, 40..50] {
@@ -681,7 +669,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "arrow")]
     fn retain_ranges_keeps_only_the_given_bytes() {
         let mut buffers = PushBuffers::new(100);
         buffers.push_range(0..10, Bytes::from_static(b"0123456789")).unwrap();
@@ -702,7 +689,6 @@ mod tests {
     /// Lookups stay correct when the kept parts of overlapping buffers
     /// interleave.
     #[test]
-    #[cfg(feature = "arrow")]
     fn retain_ranges_with_overlapping_buffers() {
         let mut buffers = PushBuffers::new(100);
         for range in [0..100, 3..70] {
@@ -782,7 +768,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "arrow")]
     fn clear_ranges_drops_exact_matches_only() {
         let mut buffers = PushBuffers::new(1000);
         for range in [10..20, 0..30, 10..15, 40..50] {
@@ -794,7 +779,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "arrow")]
     fn clear_ranges_with_buffers_of_the_same_start() {
         let mut buffers = PushBuffers::new(1000);
         for range in [0..5, 10..20, 10..15, 10..20, 10..30, 10..12, 40..50] {
@@ -816,7 +800,6 @@ mod tests {
     /// Random pushes, clears and lookups, compared with a list that is
     /// scanned in full for each lookup.
     #[test]
-    #[cfg(feature = "arrow")]
     fn fuzz_matches_a_linear_scan() {
         use teseladb_sqltest::rand::StdRng;
 
@@ -885,7 +868,6 @@ mod tests {
     }
 
     /// The result of `release_ranges`, computed by rebuilding all buffers.
-    #[cfg(feature = "arrow")]
     fn release_by_rebuild(
         buffers: &PushBuffers,
         release: &[Range<u64>],
@@ -942,7 +924,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "arrow")]
     #[expect(clippy::reversed_empty_ranges)]
     fn release_ranges_splits_and_removes_empty_buffers() {
         let mut buffers = PushBuffers::new(100);
@@ -964,7 +945,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "arrow")]
     fn fuzz_release_ranges_matches_rebuild() {
         use teseladb_sqltest::rand::StdRng;
         let data: Vec<u8> = (0..=255).collect();

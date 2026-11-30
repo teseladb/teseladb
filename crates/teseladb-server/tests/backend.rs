@@ -335,6 +335,29 @@ fn a_command_deadline_cuts_the_waits_short() {
     b.set_deadline(None);
 }
 
+/// A statement that proposes the SQL schema of a collection while Group 0 has no leader to answer fails with the
+/// error of its time, `MaxTimeMSExpired` (50), once its time ends (025 FR-019, T058).
+#[test]
+fn a_schema_proposal_without_an_answer_from_group_0_ends_with_the_error_of_its_time() {
+    let mut b = ServerBackend::new(cores(Arc::default(), Arc::default(), Arc::default()), 7)
+        .with_deadline(Duration::from_secs(20));
+    let now = b.now_ms();
+    b.set_deadline(Some(now + 30));
+    let record = teseladb_meta::sql_schema::SqlSchemaRecord {
+        source: teseladb_meta::sql_schema::SqlSchemaSource::Sampled,
+        json_schema: teseladb_bson::Document::new()
+            .with("bsonType", "object")
+            .to_bytes()
+            .expect("BSON"),
+        sampled_at: Some(now),
+    };
+    let start = std::time::Instant::now();
+    let e = b.propose_sql_schema(1, 0, Some(record), 7).unwrap_err();
+    assert_eq!(e.code.code, 50, "{e:?}");
+    assert!(start.elapsed() < Duration::from_secs(10));
+    b.set_deadline(None);
+}
+
 /// A backend of a periodic task ends its waits once the task's port stops (023 FR-019): a
 /// request that starts then gives up at its first look, instead of waiting its whole deadline
 /// for ranges that have no leader. The statistics' pass did, with the node stopping, and the

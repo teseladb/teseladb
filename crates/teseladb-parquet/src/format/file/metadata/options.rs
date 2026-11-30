@@ -17,8 +17,8 @@
 
 //! Options used to control metadata parsing
 
-use std::collections::HashSet;
 use std::rc::Rc;
+use teseladb_columns::hash_table::HashSet;
 
 use crate::format::schema::types::SchemaDescPtr;
 
@@ -34,8 +34,6 @@ use crate::format::schema::types::SchemaDescPtr;
 ///     ReadOptionsBuilder::new().with_encoding_stats_policy(ParquetStatisticsPolicy::KeepAll)
 ///     .build();
 ///
-/// # #[cfg(feature = "arrow")]
-/// # {
 /// use teseladb_parquet::format::arrow::arrow_reader::ArrowReaderOptions;
 ///
 /// // Set arrow options to skip encoding statistics for all columns.
@@ -46,7 +44,6 @@ use crate::format::schema::types::SchemaDescPtr;
 /// // for columns 0 and 1.
 /// let options = ArrowReaderOptions::new()
 ///     .with_encoding_stats_policy(ParquetStatisticsPolicy::skip_except(&[0, 1]));
-/// # }
 /// ```
 #[derive(Default, Debug, Clone)]
 pub enum ParquetStatisticsPolicy {
@@ -68,7 +65,8 @@ impl ParquetStatisticsPolicy {
         if keep.is_empty() {
             Self::SkipAll
         } else {
-            let mut keep_set = HashSet::<usize>::with_capacity(keep.len());
+            let mut keep_set =
+                HashSet::<usize>::with_capacity_and_hasher(keep.len(), Default::default());
             keep_set.extend(keep.iter());
             Self::SkipExcept(Rc::new(keep_set))
         }
@@ -268,7 +266,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the shared test files of the format in tests/parquet-testing/data (not in the repository)"]
     fn test_provide_schema() {
         let mut buf: Vec<u8> = Vec::new();
         get_test_file("alltypes_plain.parquet").read_to_end(&mut buf).unwrap();

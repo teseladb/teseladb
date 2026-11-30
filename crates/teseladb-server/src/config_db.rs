@@ -192,7 +192,16 @@ const PRESENTATION_KEY: &[u8] = b"clusterParameter.topologyPresentation";
 pub fn presentation(sm: &Group0Sm) -> Option<teseladb_wire::commands::presentation::Presentation> {
     use teseladb_wire::commands::presentation::Presentation;
     let bytes = sm.settings.get(PRESENTATION_KEY)?;
-    Presentation::from_document(&Document::from(RawDoc::from_bytes(bytes).ok()?)).ok()
+    let p = Presentation::from_document(&Document::from(RawDoc::from_bytes(bytes).ok()?)).ok()?;
+    // Group 0 says who votes (025 FR-080): a non-voting node is a member without votes or
+    // priority, so it is never designated primary.
+    let non_voting: Vec<String> = sm
+        .permanent_learners()
+        .iter()
+        .filter_map(|n| sm.nodes.get(n))
+        .map(|n| text(&n.addrs.native_addr))
+        .collect();
+    Some(p.with_voting(&non_voting))
 }
 
 /// `config.chunks`: the chunks of every collection with a shard key over ranges `descs`, with

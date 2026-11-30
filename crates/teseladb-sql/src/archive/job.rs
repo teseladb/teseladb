@@ -1,0 +1,237 @@
+//! What the archive job of a range's leader does next (025 FR-061, FR-065, contracts/archive.md, «Orden de las
+//! operaciones»).
+//!
+//! [`next_step`] decides from the replicated state alone (the rule and the manifest of Group 0, the range's
+//! [`Archive`]), so a pass is idempotent and a new leader resumes where the old one stopped:
+//!
+//! - a copy archives, one after the other, the windows `[low, high)` below the rule's [`cut`] that no entry covers
+//!   for the range's span;
+//! - a release proposes `Freeze` with the cut first (again whenever the cut rose), archives the windows below the
+//!   frozen cut that no entry written to be released covers, proposes `Release` of each entry the manifest holds and
+//!   the range has not released, and then removes the old copies of the windows it released;
+//! - `Freeze` and `Release` wait until every node reads the range's archive commands (FR-056).
+//!
+//! The server runs the steps: it reads a window's documents ([`in_window`], [`bucket_in_window`]) at a committed mark
+//! above the `Freeze` once no intent of the span is pending (never pushing one), cuts them into files
+//! ([`split_files`]), writes and checks each (`file::write_file`, `file::check_file`) under [`object_name`], and
+//! proposes `ArchiveManifestAdd`; a later pass deletes the objects no entry names ([`garbage`]).
+
+use std::ops::Range;
+
+use teseladb_bson::{RawDoc, RawValue};
+use teseladb_keys::Hlc;
+use teseladb_meta::archive::{ArchiveRule, ArchiveState};
+use teseladb_range::archive::{Archive, FIRST, Span};
+
+/// Milliseconds of a day.
+pub const DAY_MS: i64 = 86_400_000;
+/// How long an object without entry waits before a pass deletes it: the job that wrote it may still propose it.
+pub const GARBAGE_AGE_MS: i64 = 3_600_000;
+
+/// What a pass of a range's archive job has to know.
+#[derive(Debug, Clone)]
+pub struct PassInput<'a> {
+    /// The collection's rule.
+    pub rule: &'a ArchiveRule,
+    /// The collection's manifest.
+    pub manifest: &'a ArchiveState,
+    /// The range's archive state.
+    pub range: &'a Archive,
+    /// The keys of the collection's documents in the range.
+    pub span: Span,
+    /// The leader's clock, in milliseconds since the epoch.
+    pub now_ms: i64,
+    /// Whether every node that is not removed reads `Freeze`, `Release` and `ClearedIndexes`
+    /// (`node_versions::reads_range_command`).
+    pub range_reads_archive_commands: bool,
+    /// Whether the collection has a secondary or a search index (a `Release` without them needs no cleaning).
+    pub has_indexes: bool,
+}
+
+/// The next step of a pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Next {
+    /// Nothing to do until the cut rises.
+    Nothing,
+    /// A range command is needed and some node does not read it yet.
+    NotEveryNodeReadsIt,
+    /// Propose `Freeze` with this cut.
+    Freeze {
+        /// The cut.
+        below: i64,
+    },
+    /// Read, write and check the files of this window and propose their entries.
+    Archive {
+        /// The window `[low, high)`.
+        window: (i64, i64),
+    },
+    /// Propose `Release` of this entry.
+    Release {
+        /// The entry.
+        entry: u64,
+        /// Its window.
+        window: (i64, i64),
+        /// The collection has no index to clean.
+        no_indexes: bool,
+    },
+    /// Propose `ArchiveManifestRemove` of a copy a released entry replaced.
+    Remove {
+        /// The entry.
+        entry: u64,
+    },
+}
+
+/// The cut of a rule of `after_seconds` at `now_ms`: the start of the UTC day of the instant `after_seconds` earlier.
+pub fn cut(now_ms: i64, after_seconds: u64) -> i64 {
+    let at = now_ms
+        .saturating_sub(i64::try_from(after_seconds).unwrap_or(i64::MAX).saturating_mul(1000));
+    at - at.rem_euclid(DAY_MS)
+}
+
+/// The end of the windows from [`FIRST`] that the entries `released` (or any, for a copy) cover without a gap for
+/// `span`.
+fn covered(manifest: &ArchiveState, span: &Span, released_only: bool) -> i64 {
+    let mut windows: Vec<(i64, i64)> = manifest
+        .entries
+        .values()
+        .filter(|e| &e.span == span && (!released_only || e.released))
+        .map(|e| e.window)
+        .collect();
+    windows.sort_unstable();
+    let mut end = FIRST;
+    for (low, high) in windows {
+        if low <= end && high > end {
+            end = high;
+        }
+    }
+    end
+}
+
+/// The next step of a pass of the job over `input`.
+pub fn next_step(input: &PassInput<'_>) -> Next {
+    let cut = cut(input.now_ms, input.rule.after_seconds);
+    if !input.rule.release {
+        let low = covered(input.manifest, &input.span, false);
+        return match low < cut {
+            true => Next::Archive { window: (low, cut) },
+            false => Next::Nothing,
+        };
+    }
+    if !input.range_reads_archive_commands {
+        return Next::NotEveryNodeReadsIt;
+    }
+    let frozen = input.range.frozen().iter().find(|f| f.span == input.span);
+    let below = frozen.map(|f| f.below);
+    if below.is_none_or(|b| b < cut) {
+        return Next::Freeze { below: cut };
+    }
+    let below = below.unwrap_or(cut);
+    let released: Vec<u64> =
+        frozen.map(|f| f.released.iter().map(|r| r.entry).collect()).unwrap_or_default();
+    // An entry written to be released that the range has not released yet.
+    let pending = input
+        .manifest
+        .entries
+        .values()
+        .filter(|e| e.span == input.span && e.released && !released.contains(&e.id))
+        .min_by_key(|e| e.window);
+    if let Some(entry) = pending {
+        return Next::Release {
+            entry: entry.id,
+            window: entry.window,
+            no_indexes: !input.has_indexes,
+        };
+    }
+    let low = covered(input.manifest, &input.span, true);
+    if low < below {
+        return Next::Archive { window: (low, below) };
+    }
+    // The copies whose window a released entry covers.
+    let old = input
+        .manifest
+        .entries
+        .values()
+        .find(|e| e.span == input.span && !e.released && e.window.1 <= low);
+    match old {
+        Some(entry) => Next::Remove { entry: entry.id },
+        None => Next::Nothing,
+    }
+}
+
+/// Whether the document `doc` goes into the files of `window`: its `field` (a dotted path) is a date in it. A
+/// document without the field, or whose field is not a date, stays local.
+pub fn in_window(doc: &[u8], field: &str, window: (i64, i64)) -> bool {
+    matches!(date_at(doc, field), Some(at) if window.0 <= at && at < window.1)
+}
+
+/// The date at the dotted path `field` of `doc`.
+fn date_at(doc: &[u8], field: &str) -> Option<i64> {
+    let mut doc = RawDoc::from_bytes(doc).ok()?;
+    let mut steps = field.split('.').peekable();
+    while let Some(step) = steps.next() {
+        match (doc.get(step)?, steps.peek()) {
+            (RawValue::DateTime(at), None) => return Some(at),
+            (RawValue::Document(inner), Some(_)) => doc = inner,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Whether a bucket of a time series goes into the files of `window`: every measurement's `time_field` in it, as
+/// the bucket's `control.min` and `control.max` say.
+pub fn bucket_in_window(bucket: &[u8], time_field: &str, window: (i64, i64)) -> bool {
+    let min = date_at(bucket, &format!("control.min.{time_field}"));
+    let max = date_at(bucket, &format!("control.max.{time_field}"));
+    matches!((min, max), (Some(min), Some(max)) if window.0 <= min && max < window.1)
+}
+
+/// The documents of sizes `sizes` (in the file's order) cut into consecutive files of at most `max_bytes` each; a
+/// document larger than that is a file alone.
+pub fn split_files(sizes: &[u64], max_bytes: u64) -> Vec<Range<usize>> {
+    let mut files = Vec::new();
+    let (mut start, mut bytes) = (0, 0_u64);
+    for (i, &size) in sizes.iter().enumerate() {
+        if i > start && bytes + size > max_bytes {
+            files.push(start..i);
+            (start, bytes) = (i, 0);
+        }
+        bytes += size;
+    }
+    if start < sizes.len() {
+        files.push(start..sizes.len());
+    }
+    files
+}
+
+/// The name of an object: `<prefix>/<cluster>/<collection>/<range>-<mark>-<sequence>.parquet`.
+pub fn object_name(
+    prefix: &str,
+    cluster: &str,
+    collection: u32,
+    range: u64,
+    mark: Hlc,
+    sequence: u32,
+) -> String {
+    let path = format!(
+        "{cluster}/{collection}/{range}-{}.{}-{sequence}.parquet",
+        mark.physical, mark.logical
+    );
+    match prefix.trim_end_matches('/') {
+        "" => path,
+        prefix => format!("{prefix}/{path}"),
+    }
+}
+
+/// The objects of `listed` (name, time written in milliseconds) that no entry of `manifest` names and that were
+/// written at least [`GARBAGE_AGE_MS`] before `now_ms`.
+pub fn garbage(listed: &[(String, i64)], manifest: &ArchiveState, now_ms: i64) -> Vec<String> {
+    listed
+        .iter()
+        .filter(|(name, written)| {
+            now_ms - written >= GARBAGE_AGE_MS
+                && !manifest.entries.values().any(|e| &e.object == name)
+        })
+        .map(|(name, _)| name.clone())
+        .collect()
+}

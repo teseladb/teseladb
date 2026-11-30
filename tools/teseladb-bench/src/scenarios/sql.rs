@@ -29,6 +29,58 @@ const PLAN_P99_NS: f64 = 1_000_000.0;
 /// At least this many timed plans, however short the duration.
 const MIN_PLANS: u64 = 200;
 
+/// plan.md: the first statement of a node (its group, queues and buffers) costs at most this
+/// over the next ones.
+const FIRST_EXTRA_NS: f64 = 5_000_000.0;
+/// Statements timed after the first one, against which it is measured.
+const NEXT_STATEMENTS: usize = 50;
+const DB: &str = "bench";
+const TABLE: &str = "sqlfirst";
+
+/// `sql-first`: on a node of its own that never ran a statement, the first `sql` statement's time
+/// over the median of the next ones (plan.md: 5 ms at most), with those next ones' latency.
+pub fn run_first(_args: &Args) -> Result<Report, String> {
+    use teseladb_bson::Value;
+
+    use crate::client::{Client, Target, check, doc};
+
+    let target = Target::local(1, 2)?;
+    let mut c = Client::connect(target.addr()?)?;
+    let rows: Vec<Value> = (0..1_000_i64)
+        .map(|i| {
+            Value::Document(doc(vec![
+                ("_id", Value::Int64(i)),
+                ("region", Value::String(format!("r{}", i % 7))),
+                ("amount", Value::Int64(i % 101)),
+            ]))
+        })
+        .collect();
+    let insert =
+        doc(vec![("insert", Value::String(TABLE.into())), ("documents", Value::Array(rows))]);
+    check(&c.command(DB, insert)?)?;
+    let statement = format!("SELECT region, count(*), sum(amount) FROM {TABLE} GROUP BY region");
+    let mut once = || -> Result<u64, String> {
+        let t0 = Instant::now();
+        check(&c.command(DB, doc(vec![("sql", Value::String(statement.clone()))]))?)?;
+        Ok(t0.elapsed().as_nanos() as u64)
+    };
+    let first = once()?;
+    let mut next = Histogram::new();
+    for _ in 0..NEXT_STATEMENTS {
+        next.record(once()?);
+    }
+    let extra = first.saturating_sub(next.percentile(50.0));
+    let mut report = Report::new("sql-first");
+    report.push(
+        "sql.first_statement_extra",
+        "ns",
+        extra as f64,
+        Some(crate::report::Target::AtMost(FIRST_EXTRA_NS)),
+    );
+    report.latency("sql.next_statement", &next, None, None);
+    Ok(report)
+}
+
 /// The catalogue the statement is planned against: `shop.orders` with the columns it names.
 fn catalog() -> StatementCatalog {
     let schema = Schema::new(vec![

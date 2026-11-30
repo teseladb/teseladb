@@ -47,7 +47,24 @@ pub fn properties() -> Rc<WriterProperties> {
     )
 }
 
-/// The bytes of the test file: `GROUPS` row groups of `ROWS_PER_GROUP` rows, keys from 0 up.
+// The files of the tests, the same helpers the crate's own tests use: the format's shared test files (from
+// `PARQUET_TEST_DATA`) and scratch files.
+#[path = "../../src/format/util/test_common/file_util.rs"]
+mod file_util;
+
+#[allow(unused_imports, reason = "each test binary uses a part of it")]
+pub use file_util::{TempDir, get_test_file, get_test_path, parquet_test_data, tempfile};
+
+/// The bytes of the file at `path`, read whole (outside the crate a `File` is no `ChunkReader`).
+pub fn open_file(path: impl AsRef<std::path::Path>) -> Bytes {
+    let path = path.as_ref();
+    match std::fs::read(path) {
+        Ok(bytes) => Bytes::from(bytes),
+        Err(e) => panic!("cannot read {}: {e}", path.display()),
+    }
+}
+
+/// The bytes of the test file:`GROUPS` row groups of `ROWS_PER_GROUP` rows, keys from 0 up.
 pub fn test_file() -> Bytes {
     let schema = Rc::new(parse_message_type(SCHEMA).unwrap());
     let mut out = Vec::new();

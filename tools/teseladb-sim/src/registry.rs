@@ -70,6 +70,7 @@ impl Registry {
         r.register_workload("zones", ZonesWorkload::boxed).expect("a new name");
         r.register_workload("authz-fence", AuthzFence::boxed).expect("a new name");
         r.register_workload("tenants", Tenants::boxed).expect("a new name");
+        r.register_workload("non-voting", KvWorkload::non_voting).expect("a new name");
         r
     }
 

@@ -259,7 +259,7 @@ fn create_column(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use crate::hash_table::HashMap;
     use std::fmt::Write;
     use std::rc::Rc;
 
@@ -1220,8 +1220,10 @@ mod tests {
         let options = FormatOptions::new()
             .with_null("<NULL>")
             .with_formatter_factory(Some(&TestFormatters {}));
-        let money_metadata =
-            HashMap::from([(extension::EXTENSION_TYPE_NAME_KEY.to_owned(), "my_money".to_owned())]);
+        let money_metadata = <HashMap<_, _>>::from_iter([(
+            extension::EXTENSION_TYPE_NAME_KEY.to_owned(),
+            "my_money".to_owned(),
+        )]);
         let schema = Rc::new(Schema::new(vec![
             Field::new("income", DataType::Int32, true).with_metadata(money_metadata.clone()),
         ]));
@@ -1253,8 +1255,10 @@ mod tests {
         let options = FormatOptions::new()
             .with_null("<NULL>")
             .with_formatter_factory(Some(&TestFormatters {}));
-        let money_metadata =
-            HashMap::from([(extension::EXTENSION_TYPE_NAME_KEY.to_owned(), "my_money".to_owned())]);
+        let money_metadata = <HashMap<_, _>>::from_iter([(
+            extension::EXTENSION_TYPE_NAME_KEY.to_owned(),
+            "my_money".to_owned(),
+        )]);
         let nested_field = Rc::new(
             Field::new_list_field(DataType::Int32, true).with_metadata(money_metadata.clone()),
         );
@@ -1294,8 +1298,10 @@ mod tests {
         let options = FormatOptions::new()
             .with_null("<NULL>")
             .with_formatter_factory(Some(&TestFormatters {}));
-        let money_metadata =
-            HashMap::from([(extension::EXTENSION_TYPE_NAME_KEY.to_owned(), "my_money".to_owned())]);
+        let money_metadata = <HashMap<_, _>>::from_iter([(
+            extension::EXTENSION_TYPE_NAME_KEY.to_owned(),
+            "my_money".to_owned(),
+        )]);
         let fields = Fields::from(vec![
             Field::new("name", DataType::Utf8, true),
             Field::new("income", DataType::Int32, true).with_metadata(money_metadata.clone()),
@@ -1344,8 +1350,10 @@ mod tests {
         let options = FormatOptions::new()
             .with_null("<NULL>")
             .with_formatter_factory(Some(&TestFormatters {}));
-        let money_metadata =
-            HashMap::from([(extension::EXTENSION_TYPE_NAME_KEY.to_owned(), "my_money".to_owned())]);
+        let money_metadata = <HashMap<_, _>>::from_iter([(
+            extension::EXTENSION_TYPE_NAME_KEY.to_owned(),
+            "my_money".to_owned(),
+        )]);
 
         let mut array = MapBuilder::<StringBuilder, Int32Builder>::new(
             None,
@@ -1382,8 +1390,10 @@ mod tests {
         let options = FormatOptions::new()
             .with_null("<NULL>")
             .with_formatter_factory(Some(&TestFormatters {}));
-        let money_metadata =
-            HashMap::from([(extension::EXTENSION_TYPE_NAME_KEY.to_owned(), "my_money".to_owned())]);
+        let money_metadata = <HashMap<_, _>>::from_iter([(
+            extension::EXTENSION_TYPE_NAME_KEY.to_owned(),
+            "my_money".to_owned(),
+        )]);
         let fields = UnionFields::try_new(
             vec![0],
             vec![Field::new("income", DataType::Int32, true).with_metadata(money_metadata.clone())],
@@ -1417,8 +1427,10 @@ mod tests {
     fn test_format_batches_with_custom_formatters_custom_schema_overrules_batch_schema() {
         // define a schema.
         let options = FormatOptions::new().with_formatter_factory(Some(&TestFormatters {}));
-        let money_metadata =
-            HashMap::from([(extension::EXTENSION_TYPE_NAME_KEY.to_owned(), "my_money".to_owned())]);
+        let money_metadata = <HashMap<_, _>>::from_iter([(
+            extension::EXTENSION_TYPE_NAME_KEY.to_owned(),
+            "my_money".to_owned(),
+        )]);
         let schema = Rc::new(Schema::new(vec![
             Field::new("income", DataType::Int32, true).with_metadata(money_metadata.clone()),
         ]));

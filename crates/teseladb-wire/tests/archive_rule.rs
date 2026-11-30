@@ -80,6 +80,8 @@ fn add_entry(m: &mut Mem, collection: u32, bytes: u64, released: bool) {
         released,
         ..ManifestEntry::default()
     };
+    // The store holds the object: a read of a released window takes its rows (025 T157).
+    m.archive_files.insert(entry.object.clone(), Vec::new());
     let cmd = CatalogCommand::ArchiveManifestAdd { collection, entry: Box::new(entry) };
     m.catalog_write(cmd).expect("entry added");
 }

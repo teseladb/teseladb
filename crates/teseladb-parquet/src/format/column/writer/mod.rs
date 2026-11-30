@@ -95,13 +95,11 @@ pub enum ColumnWriter<'a> {
 
 impl ColumnWriter<'_> {
     /// Returns the estimated total memory usage
-    #[cfg(feature = "arrow")]
     pub(crate) fn memory_size(&self) -> usize {
         downcast_writer!(self, typed, typed.memory_size())
     }
 
     /// Returns the estimated total encoded bytes for this column writer
-    #[cfg(feature = "arrow")]
     pub(crate) fn get_estimated_total_bytes(&self) -> u64 {
         downcast_writer!(self, typed, typed.get_estimated_total_bytes())
     }
@@ -110,7 +108,6 @@ impl ColumnWriter<'_> {
     ///
     /// This is used by content-defined chunking to force a page boundary at
     /// content-determined positions.
-    #[cfg(feature = "arrow")]
     pub(crate) fn add_data_page(&mut self) -> Result<()> {
         downcast_writer!(self, typed, typed.add_data_page())
     }
@@ -118,7 +115,6 @@ impl ColumnWriter<'_> {
     /// Sets a pre-computed distinct count on this column writer.
     ///
     /// See [`GenericColumnWriter::set_distinct_count_override`] for details.
-    #[cfg(feature = "arrow")]
     pub(crate) fn set_distinct_count_override(&mut self, count: u64) {
         downcast_writer!(self, typed, typed.set_distinct_count_override(count))
     }
@@ -410,7 +406,6 @@ impl LevelDataRef<'_> {
         }
     }
 
-    #[cfg(feature = "arrow")]
     pub(crate) fn value_at(self, idx: usize) -> Option<i16> {
         match self {
             Self::Absent => None,
@@ -565,7 +560,6 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
     /// When set, this value is written as `distinct_count` in the row group statistics
     /// footer. It takes precedence over any `distinct_count` passed through
     /// [`Self::write_batch_with_statistics`].
-    #[cfg(feature = "arrow")]
     pub(crate) fn set_distinct_count_override(&mut self, count: u64) {
         self.distinct_count_override = Some(count);
     }
@@ -755,7 +749,6 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
     ///
     /// Unlike [`Self::get_estimated_total_bytes`] this is an estimate
     /// of the current memory usage and not the final anticipated encoded size.
-    #[cfg(feature = "arrow")]
     pub(crate) fn memory_size(&self) -> usize {
         // In-flight encoder buffers, plus any completed pages still held on the
         // heap: the dictionary-column data pages buffered here (column-at-a-time
@@ -781,7 +774,6 @@ impl<'a, E: ColumnValueEncoder> GenericColumnWriter<'a, E> {
     /// Unlike [`Self::get_total_bytes_written`] this includes an estimate
     /// of any data that has not yet been flushed to a page, based on it's
     /// anticipated encoded size.
-    #[cfg(feature = "arrow")]
     pub(crate) fn get_estimated_total_bytes(&self) -> u64 {
         self.data_pages.iter().map(|page| page.data().len() as u64).sum::<u64>()
             + self.column_metrics.total_bytes_written
@@ -4867,7 +4859,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "arrow")]
     fn test_column_writer_get_estimated_total_bytes() {
         let page_writer = get_test_page_writer();
         let props = Default::default();
