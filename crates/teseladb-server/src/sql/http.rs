@@ -118,19 +118,23 @@ impl ArrowStream {
         let mut pending = first;
         let mut done = false;
         Box::new(move |cancelled: &AtomicBool| {
-            if !pending.is_empty() {
-                return Some(std::mem::take(&mut pending));
-            }
             loop {
                 if done {
                     return None;
                 }
+                // Looked at before anything else: the listener calls a stream that the client left once more with
+                // the flag set, and only then may the statement go (`node_ports::bridged_pieces`).
                 if cancelled.load(Ordering::Relaxed) {
                     cursor.close(&mut exec);
                     done = true;
                     return None;
                 }
+                if !pending.is_empty() {
+                    return Some(std::mem::take(&mut pending));
+                }
                 match cursor.next_batch(&mut exec) {
+                    // The client left while the batch was made: nobody reads it.
+                    Ok(_) if cancelled.load(Ordering::Relaxed) => {}
                     Ok(documents) if documents.is_empty() && !cursor.is_open() => {
                         done = true;
                         return Some(END_OF_STREAM.to_vec());
