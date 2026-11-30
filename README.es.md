@@ -426,6 +426,7 @@ crates/   las bibliotecas del workspace: lógica sin E/S, entrada y salida, y el
 tools/    herramientas de desarrollo que no van en el binario: el simulador, el benchmark y los generadores de tablas
 scripts/  puertas de calidad y scripts de publicación
 spec/tla/ modelos TLA+
+docs/     notas de arquitectura para quien mantiene el código, como la del SQL nativo (docs/native-sql.md, en inglés)
 docker/   la imagen de publicación
 ```
 
