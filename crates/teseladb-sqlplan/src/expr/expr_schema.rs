@@ -137,7 +137,7 @@ impl ExprSchemable for Expr {
     /// # use teseladb_columns::datatypes::{DataType, Field};
     /// # use teseladb_sqlplan::common::DFSchema;
     /// # use teseladb_sqlplan::expr::{col, ExprSchemable};
-    /// # use std::collections::HashMap;
+    /// # use teseladb_sqlplan::common::HashMap;
     ///
     /// fn main() {
     ///     let expr = col("c1") + col("c2");
@@ -147,7 +147,7 @@ impl ExprSchemable for Expr {
     ///             Field::new("c2", DataType::Float32, true),
     ///         ]
     ///         .into(),
-    ///         HashMap::new(),
+    ///         <HashMap<String, String>>::default(),
     ///     )
     ///     .unwrap();
     ///     assert_eq!("Float32", format!("{}", expr.get_type(&schema).unwrap()));

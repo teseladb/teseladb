@@ -298,7 +298,6 @@ pub(crate) fn format_timestamp_type_for_error(target_type: &DataType) -> String 
 ///
 /// ```
 /// # fn main() -> teseladb_sqlplan::common::Result<()> {
-/// # use std::collections::hash_set::Difference;
 /// # use teseladb_sqlplan::common::ScalarValue;
 /// # use teseladb_columns::datatypes::DataType;
 /// // You can create a 'null' Int32 value directly:

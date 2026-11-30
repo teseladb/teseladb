@@ -17,7 +17,6 @@ use crate::aggregate::common::aggregate::{
 use crate::aggregate::common::binary_map::OutputType;
 use crate::physical::expressions;
 use std::{
-    collections::HashSet,
     fmt::Debug,
     mem::{size_of, size_of_val},
     ops::BitAnd,
@@ -39,7 +38,7 @@ use teseladb_columns::{
 use teseladb_sqlplan::common::hash_utils::RandomState;
 use teseladb_sqlplan::common::heap_size::{DFHeapSize, DFHeapSizeCtx};
 use teseladb_sqlplan::common::{
-    HashMap, Result, ScalarValue, stats::Precision, utils::expr::COUNT_STAR_EXPANSION,
+    HashMap, HashSet, Result, ScalarValue, stats::Precision, utils::expr::COUNT_STAR_EXPANSION,
 };
 use teseladb_sqlplan::expr::{
     Accumulator, AggregateUDFImpl, Documentation, EmitTo, Expr, GroupSelection, GroupsAccumulator,

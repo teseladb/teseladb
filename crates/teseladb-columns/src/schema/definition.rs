@@ -215,7 +215,7 @@ impl SchemaBuilder {
     /// ```
     pub fn project(self, indices: &[usize]) -> Result<Schema, ArrowError> {
         let num_fields = self.fields.len();
-        let mut seen = crate::hash_table::HashSet::new();
+        let mut seen: crate::hash_table::HashSet<usize> = Default::default();
         for &idx in indices {
             if idx >= num_fields {
                 return Err(ArrowError::SchemaError(format!(

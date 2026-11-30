@@ -99,7 +99,7 @@ use crate::expr::display::PgJsonVisitor;
 /// example, to find table names and expressions in a plan:
 ///
 /// ```
-/// # use std::collections::HashSet;
+/// # use teseladb_sqlplan::common::HashSet;
 /// # use teseladb_columns::datatypes::{DataType, Field, Schema};
 /// # use teseladb_sqlplan::expr::{Expr, col, lit, LogicalPlan, LogicalPlanBuilder, table_scan};
 /// # use teseladb_sqlplan::common::tree_node::{TreeNodeRecursion, TreeNode};
@@ -120,8 +120,8 @@ use crate::expr::display::PgJsonVisitor;
 ///  .build()?;
 ///
 /// // use apply to walk the plan and collect table names and expressions
-/// let mut table_names = HashSet::new();
-/// let mut expressions = HashSet::new();
+/// let mut table_names: HashSet<String> = HashSet::default();
+/// let mut expressions: HashSet<Expr> = HashSet::default();
 /// plan.apply(|node| {
 ///   if let LogicalPlan::TableScan(scan) = node {
 ///     table_names.insert(scan.table_name.to_string());
@@ -134,7 +134,7 @@ use crate::expr::display::PgJsonVisitor;
 ///   Ok(TreeNodeRecursion::Continue) // control walk of plan nodes
 /// })?;
 ///
-/// assert_eq!(table_names, HashSet::from(["employee".to_string()]));
+/// assert_eq!(table_names, HashSet::from_iter(["employee".to_string()]));
 /// // we found the expression in projection and filter
 /// assert_eq!(expressions.len(), 3);
 /// println!("Found expressions: {:?}", expressions);
@@ -159,7 +159,6 @@ use crate::expr::display::PgJsonVisitor;
 /// replace the filter predicate in a plan:
 ///
 /// ```
-/// # use std::collections::HashSet;
 /// # use teseladb_columns::datatypes::{DataType, Field, Schema};
 /// # use teseladb_sqlplan::expr::{Expr, col, lit, LogicalPlan, LogicalPlanBuilder, table_scan};
 /// # use teseladb_sqlplan::common::tree_node::{TreeNodeRecursion, TreeNode};

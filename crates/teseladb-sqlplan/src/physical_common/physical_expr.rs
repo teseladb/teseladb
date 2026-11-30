@@ -547,7 +547,6 @@ where
 /// # Example
 /// ```
 /// # // The boilerplate needed to create a `PhysicalExpr` for the example
-/// use std::collections::HashMap;
 /// # use std::fmt::Formatter;
 /// # use std::rc::Rc;
 /// # use teseladb_columns::array::RecordBatch;
