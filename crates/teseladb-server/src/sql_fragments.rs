@@ -1014,6 +1014,18 @@ impl Coordination {
             .collect()
     }
 
+    /// Whether an end of `fragment` from `from` is the end of what the coordinator follows of it now: of a leaf, from
+    /// the node that runs its current attempt while it has not ended; of a partition, from its node while it has not
+    /// ended. The end of an attempt that was replaced (a leader change, a node's fall), or of a fragment of a keyed cut
+    /// opened again elsewhere, is not: `SqlEnd` names no attempt, and only its node tells them apart. A retry after a
+    /// retryable error may run on the same node, but that attempt ended with its error and sends no other end.
+    pub fn is_current_end(&self, from: NodeId, fragment: u32) -> bool {
+        if let Some(&(node, ended)) = self.stages.get(&fragment) {
+            return node == from && !ended;
+        }
+        self.leaves.get(&fragment).is_some_and(|leaf| leaf.node == from && !leaf.done)
+    }
+
     /// Retries made.
     pub fn retries(&self) -> u64 {
         self.retries

@@ -250,6 +250,37 @@ fn a_keyed_cut_opened_again_elsewhere_is_followed_no_more_and_the_fall_of_its_ol
 }
 
 #[test]
+fn only_the_end_of_the_attempt_that_runs_now_counts_as_its_fragments_end() {
+    // A replaced attempt may still end well (it finished before its end reached it): the coordinator must not take
+    // that for the end of the fragment, whose next attempt still reads and still takes dynamic filters, and whose
+    // counters are those of the attempt that runs now.
+    let mut coordination = Coordination::new(STATEMENT);
+    coordination.open(OLD_LEADER, frame(&spec(OutKind::Hash, 2), 0));
+    assert!(coordination.is_current_end(OLD_LEADER, 0));
+    assert!(!coordination.is_current_end(NEW_LEADER, 0), "no attempt runs there");
+    coordination.leader_moved(0, NEW_LEADER);
+    assert!(!coordination.is_current_end(OLD_LEADER, 0), "the attempt replaced");
+    assert!(coordination.is_current_end(NEW_LEADER, 0));
+    let done = SqlFrame::End {
+        statement: STATEMENT,
+        fragment: Some(0),
+        reason: SqlEndReason::Done,
+        counters: Bytes::default(),
+    };
+    coordination.on_frame(NEW_LEADER, &done, &|_| None);
+    assert!(!coordination.is_current_end(NEW_LEADER, 0), "it ended already");
+    // A partition: from its node until it ends, and never once its cut was opened again elsewhere.
+    let mut partition = frame(&spec(OutKind::Gather, 1), 0);
+    partition.fragment = 1;
+    coordination.open_stage(NodeId(5), partition);
+    assert!(coordination.is_current_end(NodeId(5), 1));
+    assert!(!coordination.is_current_end(NodeId(6), 1));
+    coordination.abandon(&std::collections::BTreeSet::from([1]));
+    assert!(!coordination.is_current_end(NodeId(5), 1));
+    assert!(!coordination.is_current_end(OLD_LEADER, 9), "a fragment it never opened");
+}
+
+#[test]
 fn the_fall_of_a_node_that_runs_a_stage_other_than_a_leaf_ends_the_statement() {
     let mut coordination = Coordination::new(STATEMENT);
     coordination.open(NodeId(2), frame(&spec(OutKind::Gather, 1), 0));
