@@ -1281,16 +1281,16 @@ impl RangeView {
     /// The bounds, type by type, of the values of top-level field `field` in the documents of
     /// `[start, end)` as they stood at `at`, a SQL statement's mark (025, the original's
     /// `AggregateStatistics` for `min` and `max`), from the bounds the column blocks keep
-    /// ([`teseladb_keys::columns::Bounds`]), without reading a cell. Every document of the span at
-    /// `at` has to be in a column block the scan takes whole at `at`: a block of documents of one
-    /// version each, every version at or below `at`, inside the span, with no range tombstone and
-    /// no other source (a memtable, another file) that may hold one of its keys, so its documents
-    /// are those a read at `at` finds; and the block keeps the field's bounds. `None` otherwise (a
-    /// document outside such blocks, an intent, a block written without bounds, a block that
-    /// could not be read) and for any reason [`RangeView::scan_at_pausing`] goes to the core, or a
-    /// window of the cold tier released in the range: the caller reads the span. A block missing
-    /// from the cache goes to `supply`, which reads it, gives it to the LSM and says whether it
-    /// could.
+    /// ([`teseladb_keys::columns::Bounds`]), without reading their cells. A block counts by its
+    /// bounds when the scan takes it whole at `at`: a block of documents of one version each,
+    /// every version at or below `at`, inside the span, with no range tombstone and no other source
+    /// (a memtable, another file) that may hold one of its keys, so its documents are those a read
+    /// at `at` finds; such a block has to keep the field's bounds. A document outside such blocks
+    /// counts by its value, as the scan at `at` reads it. `None` for a block taken whole without
+    /// bounds (written before them), an intent, a block that could not be read, any reason
+    /// [`RangeView::scan_at_pausing`] goes to the core, or a window of the cold tier released in
+    /// the range: the caller reads the span. A block missing from the cache goes to `supply`,
+    /// which reads it, gives it to the LSM and says whether it could.
     #[allow(clippy::too_many_arguments)]
     pub fn bounds_at(
         &self,
@@ -1317,13 +1317,21 @@ impl RangeView {
         loop {
             match scan.next_columns(&self.lsm, None) {
                 SharedColumnStep::Columns(c) => out.merge(&c.view().bounds(field)?),
+                // A document outside the blocks taken whole (a block the scan cannot take whole:
+                // its last key in the index cut short, a key a memtable may hold...): its value
+                // goes in as the scan at `at` reads it. An intent goes to the core.
+                SharedColumnStep::Step(SharedStep::Item(i)) if i.kind == Kind::Intent => {
+                    return None;
+                }
                 SharedColumnStep::Step(SharedStep::Item(i)) => {
-                    // A version that only serves the history is no document; any other is a
-                    // document, or an intent, outside the blocks taken whole.
-                    let history = i.kind != Kind::Intent
-                        && split_value(&i.value).is_some_and(|(t, _)| t == crate::HISTORY_VALUE);
-                    if !history {
-                        return None;
+                    let Some((t, v)) = split_value(&i.value) else { continue };
+                    // A version that only serves the history, or another value, is no document.
+                    if t != teseladb_lsm::DOCUMENT_VALUE {
+                        continue;
+                    }
+                    let doc = teseladb_keys::stored::raw(v).ok()?;
+                    if let Some(value) = doc.get(field) {
+                        out.add(&value);
                     }
                 }
                 SharedColumnStep::Step(SharedStep::Done) => break,

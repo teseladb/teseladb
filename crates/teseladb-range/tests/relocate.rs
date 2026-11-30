@@ -241,7 +241,14 @@ fn a_snapshot_written_before_core_changes_existed_restores_with_none() {
     let mut core = Core::new();
     let mut sm = core.open(OLD);
     apply(&mut sm, 1, ts(10), &write(b"\x01b")).unwrap();
+    // Written as a node of 0.2.2 writes it: without the newer sections a node writes only once
+    // every node reads them (the cold tier's state, the exact counts; 025 FR-056), which end the
+    // snapshot after `next_local` and which the cuts below would otherwise cut into.
+    core.lsm.borrow_mut().set_newer_range_state(false);
+    core.lsm.borrow_mut().set_snapshot_counts(false);
     let mut snap = sm.snapshot();
+    core.lsm.borrow_mut().set_newer_range_state(true);
+    core.lsm.borrow_mut().set_snapshot_counts(true);
     // The next local identifier (009 FR-023, u32), the write fences (018: an empty list, one
     // byte), the field the last cut added (u64, A007-3-1), then the two a core change added: the
     // target (u16) and the intent (u64). A snapshot from before each of them restores with none.
@@ -264,6 +271,34 @@ fn a_snapshot_written_before_core_changes_existed_restores_with_none() {
     other.restore(&snap).unwrap();
     assert_eq!(other.relocated(), None);
     assert_eq!(other.applied_index(), 1);
+}
+
+/// A snapshot without the newer sections, as a node of an earlier binary writes it (025 FR-056),
+/// restores with what they would have said by default: no cut of the cold tier and counts
+/// estimated (no intents), which the leader recounts; one with them restores them.
+#[test]
+fn a_snapshot_without_the_newer_sections_restores_with_their_defaults() {
+    let mut core = Core::new();
+    let mut sm = core.open(OLD);
+    apply(&mut sm, 1, ts(10), &write(b"\x01b")).unwrap();
+    assert!(sm.doc_counts().is_some(), "a new range's counts are exact");
+    core.lsm.borrow_mut().set_newer_range_state(false);
+    core.lsm.borrow_mut().set_snapshot_counts(false);
+    let old = sm.snapshot();
+    core.lsm.borrow_mut().set_newer_range_state(true);
+    core.lsm.borrow_mut().set_snapshot_counts(true);
+    let new = sm.snapshot();
+    assert!(new.len() > old.len() && new.starts_with(&old), "the sections come after");
+    core.flush();
+    let mut other = core.open(OLD);
+    other.restore(&old).unwrap();
+    assert_eq!(other.doc_counts(), None, "estimated: the leader recounts");
+    assert_eq!(other.unresolved_intents(), None);
+    assert!(other.archive().is_empty());
+    let mut other = core.open(OLD);
+    other.restore(&new).unwrap();
+    assert!(other.doc_counts().is_some(), "exact counts travelled");
+    assert_eq!(other.unresolved_intents(), Some(0));
 }
 
 #[test]
