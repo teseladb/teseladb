@@ -170,6 +170,11 @@ impl Buffer {
     }
 
     /// Auxiliary method to create a new Buffer
+    ///
+    /// # Safety
+    ///
+    /// `ptr` is valid for reads of `len` initialised bytes for as long as the memory is not freed, and
+    /// `deallocation` is what frees that memory (or owns it), once, when the last buffer over it is dropped.
     unsafe fn build_with_arguments(
         ptr: NonNull<u8>,
         len: usize,

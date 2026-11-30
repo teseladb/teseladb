@@ -1104,6 +1104,11 @@ impl MutableBuffer {
         }
         // try_from_trusted_len_iter is instantiated a lot, so we extract part of it into a less
         // generic method to reduce compile time
+        //
+        // # Safety
+        //
+        // `dst` is derived from `buffer.data` and lies inside its allocation or one past its end, and the first
+        // `len` bytes of the buffer, within its capacity, are initialised when the assertion holds.
         unsafe fn finalize_buffer(dst: *mut u8, buffer: &mut MutableBuffer, len: usize) {
             // SAFETY: the caller gives a `dst` derived from `buffer.data` and inside its
             // allocation, as this function asks.
