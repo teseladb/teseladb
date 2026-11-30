@@ -121,3 +121,53 @@ fn each_thread_counts_its_own_materialized_ctes_and_keeps_its_own_results_of_sub
     assert_eq!(shared.get(SubqueryIndex::new(1)), None);
     Ok(())
 }
+
+#[test]
+fn an_expression_as_tall_as_the_analyser_lets_a_tree_be_is_walked_on_the_stack_of_the_analysis() {
+    use std::hash::{Hash, Hasher};
+    use teseladb_sqlparse::depth::{MAX_HEIGHT, STACK_BYTES};
+    use teseladb_sqlplan::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+
+    // The plan grows no stack (025 FR-009): what bounds its walks is the height of the tree, and this is the
+    // tallest expression a statement gives. Each walk runs where the node runs the analysis.
+    let walk = std::thread::Builder::new().stack_size(STACK_BYTES).spawn(|| {
+        let tall = (1..MAX_HEIGHT).fold(col("a"), |chain, n| chain + lit(n as i64));
+        let mut nodes = 0usize;
+        tall.apply(|_| {
+            nodes += 1;
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .expect("a walk");
+        assert_eq!(nodes, 2 * MAX_HEIGHT - 1);
+        let shown = tall.to_string();
+        assert!(
+            shown.starts_with("a + Int64(1) + Int64(2)") && shown.ends_with("Int64(1023)"),
+            "{shown}"
+        );
+        assert!(tall.schema_name().to_string().len() > MAX_HEIGHT);
+        assert!(format!("{tall:?}").len() > shown.len());
+        let copy = tall.clone();
+        assert!(copy == tall);
+        let hashed = |expr: &teseladb_sqlplan::expr::Expr| {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            expr.hash(&mut hasher);
+            hasher.finish()
+        };
+        assert_eq!(hashed(&copy), hashed(&tall));
+        let columns = tall.column_refs();
+        assert_eq!(columns.len(), 1);
+        let rewritten = copy
+            .transform_up(|expr| {
+                Ok(match expr {
+                    teseladb_sqlplan::expr::Expr::Column(_) => Transformed::yes(col("b")),
+                    other => Transformed::no(other),
+                })
+            })
+            .expect("a rewrite");
+        assert!(rewritten.transformed);
+        assert!(rewritten.data.to_string().starts_with("b + Int64(1)"));
+        drop(rewritten);
+        drop(tall);
+    });
+    walk.expect("a thread").join().expect("no walk overflows");
+}
