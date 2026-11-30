@@ -302,12 +302,6 @@ impl RowGroups for InMemoryRowGroup<'_> {
                     self.row_count,
                     page_locations,
                 )?;
-                let page_reader = page_reader.add_crypto_context(
-                    self.row_group_idx,
-                    i,
-                    self.metadata,
-                    column_chunk_metadata,
-                )?;
 
                 let page_reader: Box<dyn PageReader> = Box::new(page_reader);
 

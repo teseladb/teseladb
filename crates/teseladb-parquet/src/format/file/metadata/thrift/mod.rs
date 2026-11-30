@@ -593,9 +593,7 @@ fn read_column_chunk(
         return Err(general_err!("Required field file_offset is missing"));
     }
 
-    // if encrypted just return. we'll decrypt after finishing the footer and populate the rest.
-
-    // not encrypted, so make sure all required fields were read
+    // Make sure all required fields were read (fields 8 and 9, the format's encryption, are skipped).
     validate_column_metadata(col_meta_mask)?;
     // `byte_range` asserts the chunk's start and length are not negative: a damaged footer that
     // says they are is refused here, as an error of the file, not a panic of a reader (025 FR-062).
@@ -1509,18 +1507,10 @@ impl WriteThrift for ColumnChunkMetaData {
         }
         last_field_id = self.file_offset().write_thrift_field(writer, 2, last_field_id)?;
 
-        let write_meta_data = true;
-
-        // When the footer is encrypted and encrypted_column_metadata is present,
-        // skip writing the plaintext meta_data field to reduce footer size.
-        // When the footer is plaintext (plaintext_footer_mode=true), we still write
-        // meta_data for backward compatibility with readers that expect it, but with
-        // sensitive fields (statistics, bloom filter info, etc.) stripped out.
-        if write_meta_data {
-            writer.write_field_begin(FieldType::Struct, 3, last_field_id)?;
-            serialize_column_meta_data(self, writer)?;
-            last_field_id = 3;
-        }
+        // The format's modular encryption is never on (D-204): the metadata is always written in clear.
+        writer.write_field_begin(FieldType::Struct, 3, last_field_id)?;
+        serialize_column_meta_data(self, writer)?;
+        last_field_id = 3;
 
         if let Some(offset_idx_off) = self.offset_index_offset() {
             last_field_id = offset_idx_off.write_thrift_field(writer, 4, last_field_id)?;

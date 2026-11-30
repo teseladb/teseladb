@@ -259,7 +259,6 @@ brought	crates/teseladb-parquet/src/format/column/chunker/cdc_generated.rs
 brought	crates/teseladb-parquet/src/format/column/chunker/mod.rs
 brought	crates/teseladb-parquet/src/format/column/mod.rs
 brought	crates/teseladb-parquet/src/format/column/page.rs
-brought	crates/teseladb-parquet/src/format/column/page_encryption.rs
 brought	crates/teseladb-parquet/src/format/column/page_store.rs
 brought	crates/teseladb-parquet/src/format/column/reader.rs
 brought	crates/teseladb-parquet/src/format/column/reader/decoder.rs
@@ -310,12 +309,6 @@ brought	crates/teseladb-parquet/src/format/geospatial/statistics.rs
 brought	crates/teseladb-parquet/src/format/mod.rs
 brought	crates/teseladb-parquet/src/format/parquet_macros.rs
 brought	crates/teseladb-parquet/src/format/parquet_thrift.rs
-brought	crates/teseladb-parquet/src/format/record/api.rs
-brought	crates/teseladb-parquet/src/format/record/mod.rs
-brought	crates/teseladb-parquet/src/format/record/reader.rs
-brought	crates/teseladb-parquet/src/format/record/record_reader.rs
-brought	crates/teseladb-parquet/src/format/record/record_writer.rs
-brought	crates/teseladb-parquet/src/format/record/triplet.rs
 brought	crates/teseladb-parquet/src/format/schema/mod.rs
 brought	crates/teseladb-parquet/src/format/schema/parser.rs
 brought	crates/teseladb-parquet/src/format/schema/printer.rs

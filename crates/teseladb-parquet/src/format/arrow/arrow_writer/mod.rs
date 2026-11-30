@@ -39,7 +39,6 @@ use crate::format::arrow::ArrowSchemaConverter;
 use crate::format::arrow::arrow_writer::byte_array::ByteArrayEncoder;
 use crate::format::basic::PageType;
 use crate::format::column::page::{CompressedPage, PageWriteSpec, PageWriter};
-use crate::format::column::page_encryption::PageEncryptor;
 use crate::format::column::writer::encoder::ColumnValueEncoder;
 use crate::format::column::writer::{
     ColumnCloseResult, ColumnWriter, GenericColumnWriter, get_column_writer,
@@ -801,39 +800,17 @@ impl ArrowPageWriter {
     fn new(store: Box<dyn PageStore>) -> Self {
         Self { buffer: Rc::new(RefCell::new(ArrowColumnChunkData::new(store))) }
     }
-
-    // Mirrors the signature of the encryption-enabled version above, so that the
-    // callers do not need a `cfg` of their own.
-    #[expect(clippy::needless_pass_by_ref_mut, reason = "mirrors the encryption-enabled signature")]
-    fn page_encryptor_mut(&mut self) -> Option<&mut PageEncryptor> {
-        None
-    }
 }
 
 impl PageWriter for ArrowPageWriter {
     fn write_page(&mut self, page: CompressedPage) -> Result<PageWriteSpec> {
-        let page = match self.page_encryptor_mut() {
-            Some(page_encryptor) => page_encryptor.encrypt_compressed_page(page)?,
-            None => page,
-        };
-
         let page_header = page.to_thrift_header()?;
         let header = {
             let mut header = Vec::with_capacity(1024);
-
-            match self.page_encryptor_mut() {
-                Some(page_encryptor) => {
-                    page_encryptor.encrypt_page_header(&page_header, &mut header)?;
-                    if page.compressed_page().is_data_page() {
-                        page_encryptor.increment_page();
-                    }
-                }
-                None => {
-                    let mut protocol = ThriftCompactOutputProtocol::new(&mut header);
-                    page_header.write_thrift(&mut protocol)?;
-                }
+            {
+                let mut protocol = ThriftCompactOutputProtocol::new(&mut header);
+                page_header.write_thrift(&mut protocol)?;
             }
-
             Bytes::from(header)
         };
 
