@@ -153,6 +153,29 @@ impl Connection {
                 "the formats of the parameters do not match them",
             ));
         }
+        // None, one for all or one per column: any other count would leave columns in a format the client did not
+        // ask for, so the protocol refuses it.
+        if let Some(columns) = &stmt.columns
+            && result_formats.len() > 1
+            && result_formats.len() != columns.len()
+        {
+            return Err(SqlError::error(
+                sqlstate::PROTOCOL_VIOLATION,
+                format!(
+                    "bind message has {} result formats but query has {} columns",
+                    result_formats.len(),
+                    columns.len()
+                ),
+            ));
+        }
+        if let Some(bad) =
+            result_formats.iter().chain(param_formats).find(|f| !matches!(**f, 0 | 1))
+        {
+            return Err(SqlError::error(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                format!("unsupported format code: {bad}"),
+            ));
+        }
         let values = params
             .iter()
             .enumerate()

@@ -217,6 +217,31 @@ fn an_extended_query_prepares_binds_describes_and_runs() {
 }
 
 #[test]
+fn a_bind_with_formats_that_do_not_fit_the_columns_is_refused_until_sync() {
+    let mut h = ready();
+    let parse =
+        Frontend::Parse { name: "s".into(), query: "SELECT n FROM t".into(), param_types: vec![] };
+    let bind = |result_formats: Vec<i16>| Frontend::Bind {
+        portal: String::new(),
+        statement: "s".into(),
+        param_formats: vec![],
+        params: vec![],
+        result_formats,
+    };
+    // One column, two formats.
+    let answer = h.send(&[parse, bind(vec![1, 1]), Frontend::Sync]);
+    assert_eq!(answer[0], Backend::ParseComplete);
+    assert_eq!(sqlstate_of(&answer[1]), Some("08P01"), "{answer:?}");
+    assert_eq!(answer[2], Backend::ReadyForQuery(TxStatus::Idle));
+    // A format that is neither text nor binary.
+    let answer = h.send(&[bind(vec![2]), Frontend::Sync]);
+    assert_eq!(sqlstate_of(&answer[0]), Some("22023"), "{answer:?}");
+    // One for all, or one per column, binds.
+    let answer = h.send(&[bind(vec![1]), Frontend::Sync]);
+    assert_eq!(answer[0], Backend::BindComplete);
+}
+
+#[test]
 fn a_portal_with_a_limit_of_rows_is_suspended_and_goes_on() {
     let mut h = ready();
     let answer = h.send(&[
