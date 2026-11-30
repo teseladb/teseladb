@@ -179,3 +179,39 @@ fn a_field_named_doc_is_read_only_through_the_whole_document() {
     let whole = whole.as_any().downcast_ref::<BinaryArray>().unwrap();
     assert_eq!(whole.value(0), docs[0].as_slice());
 }
+
+#[test]
+fn a_field_named_key_does_not_take_the_place_of_the_keys_of_an_archive_file() {
+    for user_type in [DataType::Binary, DataType::Utf8] {
+        let schema = table(vec![id_field(), Field::new("_key", user_type.clone(), true)]);
+        let docs: Vec<Vec<u8>> = (0..3_i64)
+            .map(|i| {
+                let mine = match user_type {
+                    DataType::Binary => Value::Binary { subtype: 0, bytes: b"zz".to_vec() },
+                    _ => Value::String("zz".into()),
+                };
+                Document::new().with("_id", i).with("_key", mine).to_bytes().unwrap()
+            })
+            .collect();
+        let rows = same_on_every_path(&schema, &docs, true);
+        assert_eq!(rows.num_rows(), 3, "{user_type}");
+    }
+    // A filter on that field does not prune by the statistics of the keys.
+    let schema = table(vec![id_field(), Field::new("_key", DataType::Utf8, true)]);
+    let docs: Vec<Vec<u8>> = (0..3_i64)
+        .map(|i| Document::new().with("_id", i).with("_key", "zz").to_bytes().unwrap())
+        .collect();
+    let rows: Vec<ArchiveRow> = docs
+        .iter()
+        .enumerate()
+        .map(|(i, doc)| ArchiveRow { key: key(i as i64), doc: doc.clone() })
+        .collect();
+    let layout = FileLayout { row_group_rows: 64, page_rows: 16 };
+    let file = write_file(&schema, &header(), rows, layout).expect("an archive file");
+    let store = HashMap::from([("file".to_owned(), file.bytes.clone())]);
+    let read = read_of("file", file.bytes.len(), (b"k", b"l"));
+    let filter = Document::new().with("_key", Document::new().with("$eq", "zz"));
+    let out = run(ArchiveScan::new(vec![read], Rc::clone(&schema), None, Some(filter)), &store);
+    assert_eq!(out.error, None);
+    assert_eq!(out.batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
+}

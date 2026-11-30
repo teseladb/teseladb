@@ -131,9 +131,15 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// The columns of a table with `schema` a file keeps: all but those Parquet cannot write, a subdocument whose fields
-/// have no column at any depth. A read takes the columns a file lacks from its `_doc`.
+/// have no column at any depth, and a field of the documents named [`KEY_COLUMN`], whose name the keys take. A read
+/// takes the columns a file lacks from its `_doc`.
 fn file_columns(schema: &Schema) -> Vec<usize> {
-    (0..schema.fields().len()).filter(|&i| writable(schema.field(i).data_type())).collect()
+    (0..schema.fields().len())
+        .filter(|&i| {
+            let field = schema.field(i);
+            field.name() != KEY_COLUMN && writable(field.data_type())
+        })
+        .collect()
 }
 
 /// Whether Parquet can write a column of `data_type`: no subdocument without fields inside it.
