@@ -231,7 +231,8 @@ pub const SCRAM_SHA1_DIGEST_MIDDLE: &str = "mongo";
 /// `version()` answers.
 pub const SQL_WIRE_PROTOCOL: &str = "PostgreSQL";
 
-/// The database the BI tools connect to when they name none, which the port accepts as the session's default.
+/// The database the tools of the BI protocol (025 FR-069) connect to when the user names none: the node takes it as
+/// no default database (`contracts/bi-wire.md`).
 pub const SQL_WIRE_DEFAULT_DATABASE: &str = "postgres";
 
 /// The SQL function that casts a value to a type written as text, called with the value and the name of the type

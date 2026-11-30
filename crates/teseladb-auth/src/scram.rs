@@ -203,26 +203,67 @@ fn printable_nonce(n: &str) -> bool {
     !n.is_empty() && n.bytes().all(|b| (0x21..=0x7e).contains(&b) && b != b',')
 }
 
+/// The name of the channel binding of TLS that the BI protocol offers with `SCRAM-SHA-256-PLUS` (RFC 5929): the hash
+/// of the server's certificate.
+pub const TLS_SERVER_END_POINT: &str = "tls-server-end-point";
+
 /// What the client sent first.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClientFirst {
     /// The user name, decoded.
     pub user: String,
-    /// The GS2 header, `n,,`, `y,,` or `n,a=<authzid>,`.
+    /// The GS2 header, `n,,`, `y,,`, `p=<name>,,` or with `a=<authzid>`.
     gs2: String,
+    /// The channel binding the client asked for with `p=`, if it did.
+    binding: Option<String>,
     bare: String,
     nonce: String,
 }
 
 impl ClientFirst {
-    /// Parses `client-first-message`.
+    /// Parses `client-first-message` of the drivers' port, which offers no channel binding: `p=` fails.
     pub fn parse(msg: &[u8]) -> Result<ClientFirst, ScramError> {
+        ClientFirst::parse_gs2(msg, false)
+    }
+
+    /// Parses `client-first-message` of the BI protocol over TLS (025 FR-071), which offers channel binding:
+    /// `p=<name>` is taken and its name kept, and an empty user name is taken too, because that protocol names
+    /// the user in its start message and its clients leave `n=` empty.
+    pub fn parse_with_channel_binding(msg: &[u8]) -> Result<ClientFirst, ScramError> {
+        ClientFirst::parse_gs2(msg, true)
+    }
+
+    /// The channel binding the client asked for (`p=<name>`), if it did.
+    pub fn channel_binding(&self) -> Option<&str> {
+        self.binding.as_deref()
+    }
+
+    /// Whether the client said it supports channel binding but thinks the server does not (`y`).
+    pub fn thinks_server_lacks_binding(&self) -> bool {
+        self.gs2.starts_with("y,")
+    }
+
+    fn parse_gs2(msg: &[u8], binding_offered: bool) -> Result<ClientFirst, ScramError> {
         let msg = std::str::from_utf8(msg).map_err(|_| ScramError::Malformed("not UTF-8"))?;
-        // `gs2-cbind-flag "," [authzid] ","`: channel binding is never offered, so `p=` fails.
-        let rest = msg
-            .strip_prefix("n,")
-            .or_else(|| msg.strip_prefix("y,"))
-            .ok_or(ScramError::Malformed("GS2 header"))?;
+        // `gs2-cbind-flag "," [authzid] ","`: `p=<name>` only where channel binding is offered.
+        let (binding, rest) = match msg.strip_prefix("p=") {
+            Some(after) if binding_offered => {
+                let (name, rest) =
+                    after.split_once(',').ok_or(ScramError::Malformed("GS2 header"))?;
+                if name.is_empty()
+                    || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+                {
+                    return Err(ScramError::Malformed("channel binding name"));
+                }
+                (Some(name.to_owned()), rest)
+            }
+            _ => (
+                None,
+                msg.strip_prefix("n,")
+                    .or_else(|| msg.strip_prefix("y,"))
+                    .ok_or(ScramError::Malformed("GS2 header"))?,
+            ),
+        };
         let (authzid, bare) = rest.split_once(',').ok_or(ScramError::Malformed("GS2 header"))?;
         let authzid = match authzid {
             "" => None,
@@ -235,7 +276,8 @@ impl ClientFirst {
             [('m', _), ..] => return Err(ScramError::Malformed("mandatory extension")),
             _ => return Err(ScramError::Malformed("client-first-message")),
         };
-        if user.is_empty() || !printable_nonce(nonce) {
+        // The BI protocol names its user in its start message, and its clients send `n=` empty.
+        if (user.is_empty() && !binding_offered) || !printable_nonce(nonce) {
             return Err(ScramError::Malformed("client-first-message"));
         }
         // The reference server takes an authorization identity only when it names the same user
@@ -246,6 +288,7 @@ impl ClientFirst {
         Ok(ClientFirst {
             user,
             gs2: gs2.to_owned(),
+            binding,
             bare: bare.to_owned(),
             nonce: nonce.to_owned(),
         })
@@ -258,6 +301,9 @@ pub struct ServerSession {
     mech: Mechanism,
     creds: Credentials,
     gs2: String,
+    /// The channel binding's data when the client asked for it with `p=`: `c=` must then be the GS2 header and
+    /// these bytes.
+    binding_data: Option<Vec<u8>>,
     auth_prefix: String,
     nonce: String,
     done: bool,
@@ -277,8 +323,24 @@ impl ServerSession {
             format!("r={nonce},s={},i={}", base64_encode(&creds.salt), creds.iterations);
         let auth_prefix = format!("{},{server_first}", first.bare);
         let gs2 = first.gs2.clone();
-        let s = ServerSession { mech, creds, gs2, auth_prefix, nonce, done: false };
+        let s =
+            ServerSession { mech, creds, gs2, binding_data: None, auth_prefix, nonce, done: false };
         (s, server_first.into_bytes())
+    }
+
+    /// As [`ServerSession::start`], for a client that asked for channel binding with `p=`: `data` is the binding's
+    /// data on this connection (for [`TLS_SERVER_END_POINT`], the hash of the server's certificate). The proof
+    /// verifies only when the client's `c=` holds its GS2 header followed by exactly these bytes.
+    pub fn start_with_channel_binding(
+        mech: Mechanism,
+        first: &ClientFirst,
+        creds: Credentials,
+        server_nonce: &str,
+        data: Vec<u8>,
+    ) -> (ServerSession, Vec<u8>) {
+        let (mut session, server_first) = ServerSession::start(mech, first, creds, server_nonce);
+        session.binding_data = Some(data);
+        (session, server_first)
     }
 
     /// Checks `client-final-message` and returns `server-final-message`.
@@ -299,9 +361,16 @@ impl ServerSession {
         };
         let cbind = base64_decode(cbind.as_bytes())
             .map_err(|_| ScramError::Malformed("channel binding"))?;
-        // The header the client sent first, or `n,,` or `y,,`: the reference server takes any of
-        // them as "no channel binding" (measured), whatever the first header was.
-        if cbind != b"n,," && cbind != b"y,," && cbind != self.gs2.as_bytes() {
+        if let Some(data) = &self.binding_data {
+            // Channel binding asked for: the GS2 header and the binding's data, nothing else.
+            let mut expected = self.gs2.as_bytes().to_vec();
+            expected.extend_from_slice(data);
+            if !ct::ct_eq(&cbind, &expected) {
+                return Err(ScramError::AuthenticationFailed);
+            }
+        } else if cbind != b"n,," && cbind != b"y,," && cbind != self.gs2.as_bytes() {
+            // The header the client sent first, or `n,,` or `y,,`: the reference server takes any
+            // of them as "no channel binding" (measured), whatever the first header was.
             return Err(ScramError::Malformed("channel binding"));
         }
         if nonce != self.nonce {
@@ -327,6 +396,8 @@ impl ServerSession {
 pub struct ClientSession {
     mech: Mechanism,
     prepared: Vec<u8>,
+    gs2: String,
+    binding_data: Vec<u8>,
     bare: String,
     nonce: String,
     expected_signature: Option<Vec<u8>>,
@@ -341,11 +412,51 @@ impl ClientSession {
         prepared: &[u8],
         nonce: &str,
     ) -> (ClientSession, Vec<u8>) {
+        ClientSession::start_with_gs2(
+            mech,
+            user,
+            prepared,
+            nonce,
+            GS2_HEADER.to_owned(),
+            Vec::new(),
+        )
+    }
+
+    /// Starts an exchange that binds it to the channel: `p=<binding>` with the binding's `data` on this
+    /// connection.
+    pub fn start_with_channel_binding(
+        mech: Mechanism,
+        user: &str,
+        prepared: &[u8],
+        nonce: &str,
+        binding: &str,
+        data: &[u8],
+    ) -> (ClientSession, Vec<u8>) {
+        ClientSession::start_with_gs2(
+            mech,
+            user,
+            prepared,
+            nonce,
+            format!("p={binding},,"),
+            data.to_vec(),
+        )
+    }
+
+    fn start_with_gs2(
+        mech: Mechanism,
+        user: &str,
+        prepared: &[u8],
+        nonce: &str,
+        gs2: String,
+        binding_data: Vec<u8>,
+    ) -> (ClientSession, Vec<u8>) {
         let bare = format!("n={},r={nonce}", encode_name(user));
-        let first = format!("{GS2_HEADER}{bare}");
+        let first = format!("{gs2}{bare}");
         let s = ClientSession {
             mech,
             prepared: prepared.to_vec(),
+            gs2,
+            binding_data,
             bare,
             nonce: nonce.to_owned(),
             expected_signature: None,
@@ -380,7 +491,9 @@ impl ClientSession {
         let salted = self.mech.hi(&self.prepared, &salt, iterations);
         let client_key = self.mech.hmac(&salted, b"Client Key");
         let stored_key = self.mech.hash().hash(&client_key);
-        let without_proof = format!("c={},r={nonce}", base64_encode(GS2_HEADER.as_bytes()));
+        let mut cbind = self.gs2.as_bytes().to_vec();
+        cbind.extend_from_slice(&self.binding_data);
+        let without_proof = format!("c={},r={nonce}", base64_encode(&cbind));
         let auth_message = format!("{},{sf},{without_proof}", self.bare);
         let signature = self.mech.hmac(stored_key.as_ref(), auth_message.as_bytes());
         let proof: Vec<u8> = client_key.iter().zip(&signature).map(|(a, b)| a ^ b).collect();
