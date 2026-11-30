@@ -379,6 +379,34 @@ fn the_handshake_answers_with_its_payload_and_the_actions_are_listed() {
     assert_eq!(messages(service.call("ListActions", &[], &mut engine).expect("actions")).len(), 2);
 }
 
+/// Clients send actions the node does not take: a closing session on disconnect (`CloseSession`, whose body is not a
+/// command in its `Any`), transactions, the old `CancelQuery`. Each is refused as not served, which clients skip,
+/// never as a malformed request; a known action with another body is the malformed one.
+#[test]
+fn actions_the_node_does_not_take_answer_unimplemented_whatever_their_body() {
+    let (mut service, mut engine) = (FlightService::default(), Engine::default());
+    let begin = Action {
+        kind: "BeginTransaction".into(),
+        body: Command::Other("ActionBeginTransactionRequest".into()).to_any(),
+    };
+    for action in [
+        Action { kind: "CloseSession".into(), body: Vec::new() },
+        Action { kind: "SetSessionOptions".into(), body: vec![0x0a, 0x00] },
+        begin,
+        Action { kind: "EndTransaction".into(), body: vec![0x0a, 0x01, 0x01] },
+        Action { kind: "CancelQuery".into(), body: vec![0xff] },
+    ] {
+        let refused = service.call("DoAction", &[action.encode()], &mut engine).err();
+        assert_eq!(refused.map(|s| s.code), Some(Code::Unimplemented), "{}", action.kind);
+    }
+    let wrong_body = Action {
+        kind: ACTION_CREATE_PREPARED.into(),
+        body: Command::ClosePreparedStatementRequest { handle: b"p1".to_vec() }.to_any(),
+    };
+    let refused = service.call("DoAction", &[wrong_body.encode()], &mut engine).err();
+    assert_eq!(refused.map(|s| s.code), Some(Code::InvalidArgument));
+}
+
 #[test]
 fn patterns_match_as_like_does() {
     assert!(like("%", ""));

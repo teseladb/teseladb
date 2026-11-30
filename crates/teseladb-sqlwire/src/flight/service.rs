@@ -521,11 +521,20 @@ impl FlightService {
         }
     }
 
+    /// An action, by its type first: a type the node does not take (`CloseSession`, the transactions, the old
+    /// `CancelQuery`) is `UNIMPLEMENTED` whatever its body, as clients expect of an action not served (some send
+    /// `CloseSession` when they disconnect and skip only that status); only a known type's body is read.
     fn action(
         &mut self,
         action: &Action,
         engine: &mut dyn FlightEngine,
     ) -> Result<Vec<Vec<u8>>, Status> {
+        if ![ACTION_CREATE_PREPARED, ACTION_CLOSE_PREPARED].contains(&action.kind.as_str()) {
+            return Err(Status::new(
+                Code::Unimplemented,
+                format!("the action {} is not served", action.kind),
+            ));
+        }
         let command = Command::from_any(&action.body).map_err(decode_error)?;
         match (action.kind.as_str(), command) {
             (ACTION_CREATE_PREPARED, Command::CreatePreparedStatementRequest { query }) => {
