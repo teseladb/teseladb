@@ -1015,9 +1015,11 @@ pub fn open_job(job: SqlJob, runner: &mut dyn Runner) -> Result<Opened, CommandE
         };
         let tables = catalog_tables(visible, &vars);
         let facts = SessionFacts {
-            // What the BI port announces as `server_version`: the tools read the protocol's version first.
+            // The protocol's name, then what the BI port announces as `server_version`: the connectors of the
+            // protocol (the SQL toolkit behind several BI tools) read the major number after that name.
             version: format!(
-                "{} (TeselaDB {})",
+                "{} {} (TeselaDB {})",
+                teseladb_names::SQL_WIRE_PROTOCOL,
                 teseladb_names::sql_wire_types::ANNOUNCED_SERVER_VERSION,
                 env!("CARGO_PKG_VERSION")
             ),
