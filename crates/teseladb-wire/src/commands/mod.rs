@@ -1068,6 +1068,20 @@ pub trait Backend {
     fn archive_ready(&mut self) -> bool {
         false
     }
+    /// Why this node cannot share the key its archived objects would be sealed with: it encrypts
+    /// at rest and the cluster has no PKI to derive the shared wrapping from (`--insecure`, 025
+    /// FR-066). `None` when it can, or when it seals nothing.
+    fn archive_keys_unshared(&mut self) -> Option<String> {
+        None
+    }
+    /// Rotates the cluster's archive key (`archiveRotateKey`, 025 FR-066): the id of the new key,
+    /// which the objects sealed from now on use. A backend without a cluster has no archive.
+    fn archive_rotate_key(&mut self) -> Result<u16, CommandError> {
+        Err(CommandError::new(
+            crate::error::ILLEGAL_OPERATION,
+            "this node has no archive (--archive-url) to rotate the key of",
+        ))
+    }
     /// The hosts (as `config.shards` gives them) of the nodes Group 0 holds as non-voting (025
     /// FR-080): their replicas never count for a majority. A backend without a cluster has none.
     fn non_voting_hosts(&mut self) -> Result<Vec<String>, CommandError> {
@@ -1534,7 +1548,8 @@ impl<B: Backend + ?Sized> Ctx<'_, B> {
 }
 
 /// The commands of this module.
-const NAMES: [&str; 128] = [
+const NAMES: [&str; 129] = [
+    maintenance::ARCHIVE_ROTATE_KEY,
     sql::SQL,
     sql_schema::SQL_SET_SCHEMA,
     sql_schema::SQL_GET_SCHEMA,
@@ -2101,6 +2116,7 @@ fn dispatch<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Comma
         maintenance::CONN_POOL_STATS => maintenance::conn_pool_stats(ctx),
         maintenance::IS_DB_GRID => maintenance::is_db_grid(ctx),
         maintenance::ROTATE_CERTIFICATES => maintenance::rotate_certificates(ctx),
+        maintenance::ARCHIVE_ROTATE_KEY => maintenance::archive_rotate_key(ctx),
         other if roles::NAMES.contains(&other) => {
             let name = other.to_owned();
             roles::run(ctx).unwrap_or_else(|| Err(not_found_error(&name)))

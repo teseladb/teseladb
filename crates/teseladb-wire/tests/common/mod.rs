@@ -281,6 +281,12 @@ pub struct Mem {
     pub suspended: Vec<u32>,
     /// Every node of the cluster has `--archive-url` (025 FR-060).
     pub archive_ready: bool,
+    /// Why the node cannot share its archive key (encryption at rest without a PKI, 025 FR-066).
+    pub archive_unshared: Option<String>,
+    /// The id of the cluster's current archive key (`archiveRotateKey`).
+    pub archive_key: u16,
+    /// The audit events the node wrote, by type and parameter.
+    pub audited: Vec<(teseladb_auth::audit::AuditType, Document)>,
     /// A node of the cluster runs a version without the SQL frames (025 FR-056).
     pub old_sql_node: bool,
     /// The places of the queue of SQL statements taken (025 FR-038).
@@ -1093,6 +1099,22 @@ impl Backend for Mem {
 
     fn archive_ready(&mut self) -> bool {
         self.archive_ready
+    }
+
+    fn archive_keys_unshared(&mut self) -> Option<String> {
+        self.archive_unshared.clone()
+    }
+
+    fn archive_rotate_key(&mut self) -> Result<u16, CommandError> {
+        if !self.archive_ready {
+            return Err(CommandError::new(teseladb_wire::error::ILLEGAL_OPERATION, "no archive"));
+        }
+        self.archive_key += 1;
+        Ok(self.archive_key)
+    }
+
+    fn audit_event(&mut self, atype: teseladb_auth::audit::AuditType, param: Document) {
+        self.audited.push((atype, param));
     }
 
     fn non_voting_hosts(&mut self) -> Result<Vec<String>, CommandError> {

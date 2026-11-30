@@ -258,94 +258,50 @@ impl ArchiveJob {
 
     /// Takes the cluster's archive keys for this node (`crate::archive_keys::take`): the rings it
     /// opens go to the cell its reads share, and its wrapping of each key it opened only through
-    /// the shared form is recorded in Group 0. A node without encryption at rest takes none.
+    /// the shared form is recorded in Group 0. A node without encryption at rest takes them
+    /// through the shared form only.
     ///
     /// # Errors
     ///
     /// Group 0 does not answer.
     pub fn refresh_keys(&mut self, backend: &mut ServerBackend) -> Result<(), StepError> {
-        let Some(own) = self.encryption.clone() else { return Ok(()) };
-        let h = crate::archive_keys::Holder {
-            node: backend.node_id(),
-            own: &own,
-            shared: self.shared.as_ref(),
-        };
-        let keys = backend.archive_keys()?;
-        let (rings, record) = crate::archive_keys::take(&keys, &h);
-        self.keys.set(rings);
-        for cmd in record {
-            // A refusal (a node removed meanwhile) leaves the shared form to the next pass.
-            let _ = backend.archive_key_change(cmd)?;
-        }
-        Ok(())
+        let r = crate::archive_keys::refresh(
+            backend,
+            (self.encryption.as_ref(), self.shared.as_ref()),
+            &self.keys,
+        );
+        Ok(r?)
     }
 
     /// The key new objects are sealed with: the cluster's current archive key; the node makes
-    /// the first one when the cluster has none. `None` on a node without encryption at rest.
+    /// the first one when the cluster has none. `None` on a node without encryption at rest,
+    /// which writes its objects in clear.
     ///
     /// # Errors
     ///
-    /// Group 0 does not answer or refuses the key; the node cannot open the current key (a
-    /// cluster without a PKI that it joined after the key was made).
+    /// Group 0 does not answer or refuses the key; the node cannot open the current key; the
+    /// cluster has no PKI to share it ([`crate::archive_keys::UNSHARED`]).
     fn sealing_key(
         &mut self,
         backend: &mut ServerBackend,
     ) -> Result<Option<(u16, teseladb_crypto::at_rest::Encryption)>, StepError> {
         let Some(own) = self.encryption.clone() else { return Ok(None) };
+        if self.shared.is_none() {
+            return Err(internal(crate::archive_keys::UNSHARED));
+        }
         if let Some(current) = self.keys.current() {
             return Ok(Some(current));
         }
         let keys = backend.archive_keys()?;
+        let rings = (Some(&own), self.shared.as_ref());
         if keys.is_empty() {
-            self.add_key(backend, &own, &keys)?;
+            crate::archive_keys::add_key(backend, rings, &keys)?;
         }
-        self.refresh_keys(backend)?;
+        crate::archive_keys::refresh(backend, rings, &self.keys)?;
         self.keys
             .current()
             .map(Some)
             .ok_or_else(|| internal("this node has not taken the cluster's current archive key"))
-    }
-
-    /// Makes the cluster's next archive key (the first, or a rotation: new objects use it and the
-    /// old keys stay to open the old ones). Another node's key made at the same time wins.
-    fn add_key(
-        &mut self,
-        backend: &mut ServerBackend,
-        own: &teseladb_crypto::at_rest::Encryption,
-        keys: &teseladb_meta::archive_keys::ArchiveKeys,
-    ) -> Result<(), StepError> {
-        let h = crate::archive_keys::Holder {
-            node: backend.node_id(),
-            own,
-            shared: self.shared.as_ref(),
-        };
-        let mut key = [0u8; 32];
-        teseladb_sys::fill_random(&mut key).map_err(internal)?;
-        let cmd = crate::archive_keys::new_key(keys, &h, &key).map_err(internal);
-        key.fill(0);
-        match backend.archive_key_change(cmd?)? {
-            Ok(()) | Err(teseladb_meta::group0::Group0Error::SettingConflict) => Ok(()),
-            Err(e) => Err(internal(format!("Group 0 refused the archive key: {e:?}"))),
-        }
-    }
-
-    /// Rotates the cluster's archive key: new objects are sealed with a new key, the old ones
-    /// still open with theirs. Gives the new key's id.
-    ///
-    /// # Errors
-    ///
-    /// As [`ArchiveJob::refresh_keys`]; a node without encryption at rest has no key to rotate.
-    pub fn rotate_key(&mut self, backend: &mut ServerBackend) -> Result<u16, StepError> {
-        let Some(own) = self.encryption.clone() else {
-            return Err(internal("a node without encryption at rest seals no archive object"));
-        };
-        let keys = backend.archive_keys()?;
-        self.add_key(backend, &own, &keys)?;
-        self.refresh_keys(backend)?;
-        self.keys
-            .current()
-            .map(|(id, _)| id)
-            .ok_or_else(|| internal("this node has not taken the new archive key"))
     }
 
     /// Its store.

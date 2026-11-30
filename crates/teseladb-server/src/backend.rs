@@ -2737,6 +2737,22 @@ impl Backend for ServerBackend {
         self.h.routes.archive_ready()
     }
 
+    fn archive_keys_unshared(&mut self) -> Option<String> {
+        let files = self.h.routes.archive_files()?;
+        files.keys_unshared().then(|| crate::archive_keys::UNSHARED.to_owned())
+    }
+
+    fn archive_rotate_key(&mut self) -> Result<u16, CommandError> {
+        let Some(files) = self.h.routes.archive_files() else {
+            return Err(CommandError::new(
+                teseladb_wire::error::ILLEGAL_OPERATION,
+                "this node has no archive (--archive-url) to rotate the key of",
+            ));
+        };
+        let c = files.config();
+        crate::archive_keys::rotate(self, (c.encryption.as_ref(), c.shared.as_ref()), &c.keys)
+    }
+
     fn non_voting_hosts(&mut self) -> Result<Vec<String>, CommandError> {
         let nodes = self.h.routes.non_voting();
         if nodes.is_empty() {

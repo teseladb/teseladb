@@ -30,6 +30,8 @@ pub const CONN_POOL_STATS: &str = "connPoolStats";
 pub const IS_DB_GRID: &str = "isdbgrid";
 /// `rotateCertificates`.
 pub const ROTATE_CERTIFICATES: &str = "rotateCertificates";
+/// `archiveRotateKey` (025 FR-066): TeselaDB's own.
+pub const ARCHIVE_ROTATE_KEY: &str = "archiveRotateKey";
 /// The one field of `rotateCertificates`: a note for the log.
 const MESSAGE: &str = "message";
 /// The log `logRotate` rotates by default (`logRotate: 1` is the same).
@@ -182,6 +184,27 @@ pub fn rotate_certificates<B: Backend + ?Sized>(
     admin_only(ROTATE_CERTIFICATES, ctx.db)?;
     ctx.backend.rotate_certificates(message)?;
     Ok(ok())
+}
+
+/// `archiveRotateKey: 1` (025 FR-066, decision of 30-11-2026): the cluster gets a new archive
+/// key, which seals the objects archived from now on; the objects sealed before keep opening with
+/// their own key, nothing is encrypted again. On `admin` only; the privilege is the cluster's
+/// `setClusterParameter` (clusterAdmin), and the rotation is audited with the new key's id. It
+/// answers `{keyId, ok: 1}`.
+pub fn archive_rotate_key<B: Backend + ?Sized>(
+    ctx: &mut Ctx<'_, B>,
+) -> Result<Document, CommandError> {
+    for (k, _) in ctx.cmd.iter().skip(1) {
+        if !is_generic(k) {
+            let msg = format!("BSON field '{ARCHIVE_ROTATE_KEY}.{k}' is an unknown field.");
+            return Err(CommandError::new(IDL_UNKNOWN_FIELD, msg));
+        }
+    }
+    admin_only(ARCHIVE_ROTATE_KEY, ctx.db)?;
+    let key_id = ctx.backend.archive_rotate_key()?;
+    let param = Document::new().with("keyId", i32::from(key_id));
+    ctx.backend.audit_event(teseladb_auth::audit::AuditType::ArchiveRotateKey, param);
+    Ok(Document::new().with("keyId", i32::from(key_id)).with("ok", 1.0))
 }
 
 /// `dropConnections`: the node keeps no pool of connections to other servers.

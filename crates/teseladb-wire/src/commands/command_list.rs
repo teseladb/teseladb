@@ -51,7 +51,7 @@ pub(crate) fn in_api_v1(name: &str) -> bool {
 const T: bool = true;
 const F: bool = false;
 
-pub(super) const COMMANDS: [CommandInfo; 167] = [
+pub(super) const COMMANDS: [CommandInfo; 168] = [
     c("_mergeAuthzCollections", "no help defined", [T, T, F, T, F, F]),
     c(
         "abortMoveCollection",
@@ -87,6 +87,12 @@ pub(super) const COMMANDS: [CommandInfo; 167] = [
         "applyOps",
         "internal command to apply oplog entries\n{ applyOps : [ ] }",
         [T, T, F, F, F, F],
+    ),
+    // TeselaDB's own (025 FR-066): a new archive key of the cluster for the objects from now on.
+    c(
+        super::maintenance::ARCHIVE_ROTATE_KEY,
+        "rotate the cluster's archive key: new archived objects are sealed with a new key",
+        [T, T, F, T, F, F],
     ),
     c("authenticate", "no help defined", [F, F, T, F, F, T]),
     c(

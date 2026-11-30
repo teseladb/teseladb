@@ -1253,6 +1253,14 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         self.inner.archive_ready()
     }
 
+    fn archive_keys_unshared(&mut self) -> Option<String> {
+        self.inner.archive_keys_unshared()
+    }
+
+    fn archive_rotate_key(&mut self) -> Result<u16, CommandError> {
+        self.inner.archive_rotate_key()
+    }
+
     fn non_voting_hosts(&mut self) -> Result<Vec<String>, CommandError> {
         self.call(|b| b.non_voting_hosts())
     }

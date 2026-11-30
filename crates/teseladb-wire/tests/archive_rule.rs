@@ -97,6 +97,26 @@ fn a_rule_waits_for_an_archive_url_on_every_node() {
     assert_eq!(listed(&mut m, "events"), shown(Some(("createdAt", 86_400, false)), 0, 0, 0));
 }
 
+/// Decision of 30-11-2026 (025 FR-066): on a node that encrypts at rest in a cluster without a
+/// PKI (`--insecure`), no other node could take the key its objects would be sealed with, so a
+/// rule is refused naming why; taking a rule away still works, and a node that does not encrypt
+/// archives in clear.
+#[test]
+fn a_rule_is_refused_where_the_archive_key_could_not_be_shared() {
+    let mut m = node();
+    ok(&mut m, r#"{"create":"events"}"#);
+    let why = "the archive's objects would be encrypted at rest, and without a PKI (--insecure) \
+               the cluster has no way to share their key with its other nodes";
+    m.archive_unshared = Some(why.to_owned());
+    let set = r#"{"collMod":"events","archive":{"field":"createdAt","afterSeconds":86400}}"#;
+    refused(&mut m, set, INVALID_OPTIONS, why);
+    let release = r#"{"collMod":"events","archive":{"field":"createdAt","afterSeconds":86400,"release":true}}"#;
+    refused(&mut m, release, INVALID_OPTIONS, why);
+    ok(&mut m, r#"{"collMod":"events","archive":null}"#);
+    m.archive_unshared = None;
+    ok(&mut m, set);
+}
+
 #[test]
 fn listings_and_stats_show_the_files_rows_and_bytes_of_the_archive() {
     let mut m = node();

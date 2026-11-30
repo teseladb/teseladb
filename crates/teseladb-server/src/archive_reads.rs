@@ -81,6 +81,19 @@ impl ArchiveFiles {
         ArchiveFiles { config, kept: Mutex::new(Kept::default()) }
     }
 
+    /// Whether this node encrypts at rest without a PKI to share the archive keys with the other
+    /// nodes (`crate::archive_keys::UNSHARED`).
+    #[must_use]
+    pub fn keys_unshared(&self) -> bool {
+        self.config.encryption.is_some() && self.config.shared.is_none()
+    }
+
+    /// The node's archive configuration: its rings and the keys it took, shared with its job.
+    #[must_use]
+    pub fn config(&self) -> &ArchiveConfig {
+        &self.config
+    }
+
     /// The entries of the index whose keys start with `prefix` that the documents of object
     /// `object` give, as inserts of them would write them with the collection's rules `rules`
     /// ([`teseladb_wire::archive_reads::file_entries`]), in key order. They are kept with the

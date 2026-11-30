@@ -18,6 +18,12 @@ use teseladb_meta::archive_keys::ArchiveKeys;
 use teseladb_meta::command::Group0Command;
 use teseladb_types::NodeId;
 
+/// Why a node that encrypts at rest in a cluster without a PKI refuses an archive rule, and its
+/// job seals nothing (decision of 30-11-2026).
+pub const UNSHARED: &str = "the archive's objects would be encrypted at rest, and without a PKI \
+                            (--insecure) the cluster has no way to share their key with its other \
+                            nodes";
+
 /// What the shared form of the keys is wrapped with, derived from the cluster's PKI master key.
 const SHARED_INFO: &[u8] = b"teseladb archive keys v1";
 
@@ -59,8 +65,9 @@ impl std::fmt::Debug for Rings {
 pub struct Holder<'a> {
     /// The node.
     pub node: NodeId,
-    /// Its own ring.
-    pub own: &'a Encryption,
+    /// Its own ring; none on a node without encryption at rest, which takes the keys through
+    /// the shared form only and records no wrapping.
+    pub own: Option<&'a Encryption>,
     /// The ring of the shared form.
     pub shared: Option<&'a Encryption>,
 }
@@ -73,12 +80,13 @@ pub struct Holder<'a> {
 pub fn take(keys: &ArchiveKeys, h: &Holder<'_>) -> (Rings, Vec<Group0Command>) {
     let mut rings = Rings::default();
     let mut record = Vec::new();
-    let mode = h.own.0.mode();
+    let mode = h.own.or(h.shared).map_or(teseladb_crypto::at_rest::CipherMode::Gcm, |r| r.0.mode());
     for (id, key) in &keys.keys {
-        let mut plain = match key.nodes.get(&h.node).map(|w| h.own.0.unwrap_key(w)) {
+        let own_wrap = h.own.zip(key.nodes.get(&h.node)).map(|(own, w)| own.0.unwrap_key(w));
+        let mut plain = match own_wrap {
             Some(Ok(k)) => k,
             // No wrapping of its own, or one its master key no longer opens (a node rebuilt with
-            // another key): the shared form, then its own wrapping.
+            // another key), or no master key at all: the shared form, then its own wrapping.
             Some(Err(_)) | None => {
                 let Some(k) = h
                     .shared
@@ -87,7 +95,7 @@ pub fn take(keys: &ArchiveKeys, h: &Holder<'_>) -> (Rings, Vec<Group0Command>) {
                 else {
                     continue;
                 };
-                if let Ok(wrapped) = h.own.0.wrap_key(&k) {
+                if let Some(Ok(wrapped)) = h.own.map(|own| own.0.wrap_key(&k)) {
                     record.push(Group0Command::ArchiveKey {
                         key_id: *id,
                         node: h.node,
@@ -117,7 +125,8 @@ pub fn new_key(
     key: &[u8; 32],
 ) -> Result<Group0Command, String> {
     let key_id = keys.current.checked_add(1).ok_or("the cluster used every archive key id")?;
-    let wrapped = h.own.0.wrap_key(key).map_err(|e| format!("{e:?}"))?;
+    let own = h.own.ok_or("a node without encryption at rest makes no archive key")?;
+    let wrapped = own.0.wrap_key(key).map_err(|e| format!("{e:?}"))?;
     let shared = match h.shared {
         Some(s) => s.0.wrap_key(key).map_err(|e| format!("{e:?}"))?.to_vec(),
         None => Vec::new(),
@@ -128,6 +137,88 @@ pub fn new_key(
         wrapped: wrapped.to_vec(),
         shared: Some(shared),
     })
+}
+
+/// A node's own ring and the ring of the shared form.
+pub type NodeRings<'a> = (Option<&'a Encryption>, Option<&'a Encryption>);
+
+fn failed(what: impl std::fmt::Display) -> teseladb_wire::error::CommandError {
+    teseladb_wire::error::CommandError::new(teseladb_wire::error::INTERNAL_ERROR, what.to_string())
+}
+
+/// Takes the cluster's archive keys for this node ([`take`]) into `cell`, and records in Group 0
+/// its wrapping of each key it opened only through the shared form.
+///
+/// # Errors
+///
+/// Group 0 does not answer.
+pub fn refresh(
+    backend: &mut crate::backend::ServerBackend,
+    (own, shared): NodeRings<'_>,
+    cell: &KeyCell,
+) -> Result<(), teseladb_wire::error::CommandError> {
+    if own.is_none() && shared.is_none() {
+        return Ok(());
+    }
+    let h = Holder { node: backend.node_id(), own, shared };
+    let keys = backend.archive_keys()?;
+    let (rings, record) = take(&keys, &h);
+    cell.set(rings);
+    for cmd in record {
+        // A refusal (a node removed meanwhile) leaves the shared form to the next pass.
+        let _ = backend.archive_key_change(cmd)?;
+    }
+    Ok(())
+}
+
+/// Makes the cluster's next archive key after `keys` (the first, or a rotation: new objects use
+/// it, the old keys stay to open the old ones). Another node's key made at the same time wins.
+///
+/// # Errors
+///
+/// Group 0 does not answer or refuses it; the node has no master key.
+pub fn add_key(
+    backend: &mut crate::backend::ServerBackend,
+    (own, shared): NodeRings<'_>,
+    keys: &ArchiveKeys,
+) -> Result<(), teseladb_wire::error::CommandError> {
+    let h = Holder { node: backend.node_id(), own, shared };
+    let mut key = [0u8; 32];
+    teseladb_sys::fill_random(&mut key).map_err(failed)?;
+    let cmd = new_key(keys, &h, &key).map_err(failed);
+    key.fill(0);
+    match backend.archive_key_change(cmd?)? {
+        Ok(()) | Err(teseladb_meta::group0::Group0Error::SettingConflict) => Ok(()),
+        Err(e) => Err(failed(format!("Group 0 refused the archive key: {e:?}"))),
+    }
+}
+
+/// Rotates the cluster's archive key (`archiveRotateKey`): a new key with the next id, which the
+/// objects sealed from now on use; the old ones keep opening with theirs. Gives the new id.
+///
+/// # Errors
+///
+/// [`UNSHARED`] and the node without encryption at rest (it makes no key) as `IllegalOperation`;
+/// Group 0's errors.
+pub fn rotate(
+    backend: &mut crate::backend::ServerBackend,
+    rings: NodeRings<'_>,
+    cell: &KeyCell,
+) -> Result<u16, teseladb_wire::error::CommandError> {
+    use teseladb_wire::error::{CommandError, ILLEGAL_OPERATION};
+    if rings.0.is_none() {
+        return Err(CommandError::new(
+            ILLEGAL_OPERATION,
+            "archiveRotateKey runs on a node with encryption at rest, which makes the keys",
+        ));
+    }
+    if rings.1.is_none() {
+        return Err(CommandError::new(ILLEGAL_OPERATION, UNSHARED));
+    }
+    let keys = backend.archive_keys()?;
+    add_key(backend, rings, &keys)?;
+    refresh(backend, rings, cell)?;
+    cell.current().map(|(id, _)| id).ok_or_else(|| failed("this node has not taken the new key"))
 }
 
 /// The rings a node's job and reads share, refreshed by the job.
@@ -194,8 +285,11 @@ mod tests {
         let mode = CipherMode::Gcm;
         let own: Vec<Encryption> = (1..=3).map(|i| crate::at_rest::ring(&[i; 32], mode)).collect();
         let pki = shared_ring(&[9; 32], mode);
-        let holder =
-            |i: usize| Holder { node: NodeId(i as u64 + 1), own: &own[i], shared: Some(&pki) };
+        let holder = |i: usize| Holder {
+            node: NodeId(i as u64 + 1),
+            own: Some(&own[i]),
+            shared: Some(&pki),
+        };
         let mut keys = ArchiveKeys::default();
         apply(&mut keys, &new_key(&keys, &holder(0), &[42; 32]).unwrap());
 
@@ -218,7 +312,7 @@ mod tests {
 
         // Node 3 rebuilt with another master key: its old wrapping no longer opens.
         let rebuilt = crate::at_rest::ring(&[7; 32], mode);
-        let h = Holder { node: NodeId(3), own: &rebuilt, shared: Some(&pki) };
+        let h = Holder { node: NodeId(3), own: Some(&rebuilt), shared: Some(&pki) };
         let (rings, record) = take(&keys, &h);
         assert_eq!(record.len(), 1);
         assert_eq!(open(&rings, "c/1/a.parquet", &object), b"rows");
@@ -234,9 +328,18 @@ mod tests {
 
         // Without a PKI and without a wrapping of its own, a node cannot open the key.
         let stranger = crate::at_rest::ring(&[5; 32], mode);
-        let h = Holder { node: NodeId(4), own: &stranger, shared: None };
+        let h = Holder { node: NodeId(4), own: Some(&stranger), shared: None };
         let (rings, record) = take(&keys, &h);
         assert!(rings.by_id.is_empty() && record.is_empty());
+
+        // Decision (5): a node without encryption at rest takes every key through the shared
+        // form, records nothing, and reads the objects of both keys; it makes no key.
+        let plain_node = Holder { node: NodeId(5), own: None, shared: Some(&pki) };
+        let (rings, record) = take(&keys, &plain_node);
+        assert!(record.is_empty());
+        assert_eq!(open(&rings, "c/1/a.parquet", &object), b"rows");
+        assert_eq!(open(&rings, "c/1/b.parquet", &newer), b"more");
+        assert!(new_key(&keys, &plain_node, &[44; 32]).is_err());
     }
 
     fn seal(ring: &Encryption, id: u16, name: &str, plain: &[u8]) -> Vec<u8> {

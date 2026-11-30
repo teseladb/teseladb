@@ -341,6 +341,10 @@ pub fn archive_rule<B: Backend + ?Sized>(
     if !backend.archive_ready() {
         return Err(invalid(ARCHIVE_NOT_READY));
     }
+    let setting = asked.is_some_and(|d| d.iter().any(|(k, _)| k != ARCHIVE_PURGE));
+    if setting && let Some(why) = backend.archive_keys_unshared() {
+        return Err(invalid(why));
+    }
     let state = backend.archive_state(c.id);
     let Some(asked) = asked.filter(|d| d.iter().any(|(k, _)| k != ARCHIVE_PURGE)) else {
         let purge = asked
