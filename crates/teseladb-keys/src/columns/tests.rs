@@ -503,3 +503,38 @@ fn a_field_without_a_column_has_no_bounds_and_bad_bounds_refuse_the_block() {
     // Cut short: refused.
     assert!(ColumnsView::parse(&payload[..payload.len() - 1]).is_err());
 }
+
+/// The cells of a block, whichever way the column keeps its values (MQL review, row 3: which way
+/// is fixed when the column is asked for, not at each cell): a plain column, a dictionary, a field
+/// missing from every document, a nested path and a path under a missing field, all with every
+/// piece on, give each document's value as the documents hold it.
+#[test]
+fn the_cells_of_each_kind_of_column_are_each_documents_values() {
+    let docs: Vec<Document> = (0..13)
+        .map(|i| {
+            let mut d = Document::new().with("n", i).with("s", format!("{}{i:02}", "y".repeat(80)));
+            if i % 2 == 0 {
+                d.push("o", Document::new().with("a", i * 3));
+            }
+            d
+        })
+        .collect();
+    let payload = built_with(Pieces::ALL, &docs).unwrap();
+    let view = ColumnsView::parse(&payload).unwrap();
+    assert!(view.pieces().dictionary && view.pieces().nested, "{:?}", view.pieces());
+    let held = |name: &str| -> Vec<Option<Value>> {
+        let steps: Vec<&str> = name.split('.').collect();
+        docs.iter().map(|d| at_path(d, &steps)).collect()
+    };
+    assert_eq!(values(&view, "n"), Some(held("n")), "a plain column");
+    assert_eq!(values(&view, "s"), Some(held("s")), "a dictionary");
+    assert_eq!(values(&view, "absent"), Some(vec![None; docs.len()]), "missing everywhere");
+    assert_eq!(values(&view, &path_key(&["o", "a"])), Some(held("o.a")), "a nested path");
+    assert_eq!(
+        values(&view, &path_key(&["absent", "a"])),
+        Some(vec![None; docs.len()]),
+        "a path under a missing field"
+    );
+    // Each kind read twice gives the same cells: the iterators hold their own place.
+    assert_eq!(values(&view, "s"), values(&view, "s"));
+}

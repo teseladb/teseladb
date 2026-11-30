@@ -40,26 +40,27 @@ pub struct ColumnsView<'a> {
     bounds: Option<Vec<Option<Bounds>>>,
 }
 
-/// Where a column's values come from.
+/// The codes of a dictionary column, read in order.
 #[derive(Clone, Debug)]
-enum Source<'a> {
-    /// The field is missing from every document.
-    Missing,
-    Plain(RawIter<'a>),
-    Dict {
-        entries: Rc<[&'a str]>,
-        width: usize,
-        codes: &'a [u8],
-        at: usize,
-    },
+struct Codes<'a> {
+    entries: Rc<[&'a str]>,
+    width: usize,
+    codes: &'a [u8],
+    at: usize,
 }
 
 /// The values of one field in the documents of a block, in their order: `None` where a document
 /// does not hold it.
+///
+/// Which values a cell takes is fixed when the column is asked for: a field missing from every
+/// document has no present bit, so no cell reaches a value; a plain column's cells take its next
+/// value as the reader before the pieces did (a bit, then the values); only a dictionary's go past
+/// that test to their code (MQL review, row 3).
 #[derive(Clone, Debug)]
 pub struct Cells<'a> {
     present: Option<&'a [u8]>,
-    source: Source<'a>,
+    values: Option<RawIter<'a>>,
+    codes: Option<Codes<'a>>,
     row: usize,
     docs: usize,
 }
@@ -77,17 +78,16 @@ impl<'a> Iterator for Cells<'a> {
         if !holds {
             return Some(None);
         }
-        let value = match &mut self.source {
-            Source::Missing => None,
-            Source::Plain(values) => values.next().map(|(_, v)| v),
-            Source::Dict { entries, width, codes, at } => {
-                let code = read_code(&codes[*at..*at + *width]);
-                *at += *width;
-                // The codes were checked when the block was read.
-                entries.get(code).map(|s| RawValue::String(s))
-            }
+        if let Some(values) = &mut self.values {
+            return Some(values.next().map(|(_, v)| v));
+        }
+        let Some(Codes { entries, width, codes, at }) = &mut self.codes else {
+            return Some(None);
         };
-        Some(value)
+        let code = read_code(&codes[*at..*at + *width]);
+        *at += *width;
+        // The codes were checked when the block was read.
+        Some(entries.get(code).map(|s| RawValue::String(s)))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -133,7 +133,11 @@ impl<'a> ColumnsView<'a> {
                 Some(set) => !set.insert(name),
                 None => fields.iter().any(|f: &Named<'_>| f.name == name),
             };
-            if twice || name.contains(PATH_SEPARATOR) {
+            // A name of a document never holds the separator: a block whose name does is refused
+            // here, once per block, so that `cells` may take the top-level names first and look
+            // at the asked name only when none has it (the bytes of each name are walked once
+            // already, to check they are UTF-8).
+            if twice || name.as_bytes().contains(&0) {
                 return Err(BadColumns);
             }
             let column = match *take(b, &mut at, 1)?.first().ok_or(BadColumns)? {
@@ -197,21 +201,33 @@ impl<'a> ColumnsView<'a> {
     /// know it is missing from every document.
     #[must_use]
     pub fn cells(&self, name: &str) -> Option<Cells<'a>> {
-        let missing = Cells { present: None, source: Source::Missing, row: 0, docs: self.docs };
-        let nested = name.contains(PATH_SEPARATOR);
-        let list = if nested { &self.paths } else { &self.fields };
-        match Self::find(list, name) {
-            Some(Column::Plain { present, values }) => {
-                let source = Source::Plain(values.iter());
-                Some(Cells { present: Some(present), source, ..missing })
+        let missing = Cells { present: None, values: None, codes: None, row: 0, docs: self.docs };
+        // A top-level field first, as the reader before the pieces looked it up: no name of a
+        // document holds the separator, so a nested path never matches one, and the asked name is
+        // looked at for it only when no field has it.
+        if let Some(column) = Self::find(&self.fields, name) {
+            return Self::cells_of(column, missing);
+        }
+        if !name.contains(PATH_SEPARATOR) {
+            return self.all_names.then_some(missing);
+        }
+        match Self::find(&self.paths, name) {
+            Some(column) => Self::cells_of(column, missing),
+            None => self.path_missing(name).then_some(missing),
+        }
+    }
+
+    /// The cells of `column`, from `missing`'s.
+    fn cells_of(column: &Column<'a>, missing: Cells<'a>) -> Option<Cells<'a>> {
+        match column {
+            Column::Plain { present, values } => {
+                Some(Cells { present: Some(present), values: Some(values.iter()), ..missing })
             }
-            Some(Column::Dict { present, entries, width, codes }) => {
-                let source = Source::Dict { entries: entries.clone(), width: *width, codes, at: 0 };
-                Some(Cells { present: Some(present), source, ..missing })
+            Column::Dict { present, entries, width, codes } => {
+                let codes = Codes { entries: entries.clone(), width: *width, codes, at: 0 };
+                Some(Cells { present: Some(present), codes: Some(codes), ..missing })
             }
-            Some(Column::Without) => None,
-            None if nested => self.path_missing(name).then_some(missing),
-            None => self.all_names.then_some(missing),
+            Column::Without => None,
         }
     }
 
