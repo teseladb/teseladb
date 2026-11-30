@@ -982,6 +982,9 @@ pub fn delete_entry_keys(r: &Rules, key: &[u8], doc: &[u8]) -> Result<Vec<Vec<u8
     Ok(deletes)
 }
 
+/// An index entry an insert would write: `(entry key, entry value, document key)`.
+pub type IndexEntry = (Vec<u8>, Vec<u8>, Vec<u8>);
+
 /// The index entries, `(entry key, entry value, document key)`, that inserts of the documents
 /// `docs` (`(key, BSON)`) would write for the indexes of `r` (025 FR-064, T157,
 /// contracts/archive.md: «un plan por índice se completa con … los ficheros liberados»): the
@@ -996,7 +999,7 @@ pub fn delete_entry_keys(r: &Rules, key: &[u8], doc: &[u8]) -> Result<Vec<Vec<u8
 pub fn insert_entries(
     r: &Rules,
     docs: &[(Vec<u8>, Vec<u8>)],
-) -> Result<Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>, CommandError> {
+) -> Result<Vec<IndexEntry>, CommandError> {
     let checker = Checker::new(r, false)?;
     let none = |_: &[u8]| None;
     let local = teseladb_keys::local_id::NO_LOCAL_ID;
