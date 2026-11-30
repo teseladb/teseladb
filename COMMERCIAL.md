@@ -58,6 +58,5 @@ Version 0.1.13 changes on 13 November 2030. The versions 0.1.0 to 0.1.12, first 
 - the versions published during the license term, with their updates;
 - support terms, if agreed.
 
-The price goes by the total RAM and vCPUs of your instances and the rights agreed. To ask for a license, contact
-VIUZI ESP S.L. through https://teseladb.com/pricing, saying who your organization is, how much RAM and how many vCPUs
+The price goes by the total RAM and vCPUs of your instances and the rights agreed. To ask for a license, browse https://teseladb.com/pricing, saying who your organization is, how much RAM and how many vCPUs
 your deployment uses and how you plan to use TeselaDB.
