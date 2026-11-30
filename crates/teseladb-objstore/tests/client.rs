@@ -204,6 +204,21 @@ fn the_replies_of_each_operation_are_read() {
     );
 }
 
+/// contracts/archive.md, «Almacén de objetos»: a ranged read gives the range's bytes or an error
+/// worth a retry; a short answer (a connection cut inside the body that the store still closed
+/// cleanly, a range past the object's end) is never handed on as the range. A store that ignores
+/// `Range` and answers the whole object is cut to the range.
+#[test]
+fn a_ranged_read_gives_exactly_its_bytes_or_an_error_worth_a_retry() {
+    let get = Op::Get { key: "k".into(), range: Some((2, 5)) };
+    assert_eq!(reply(&get, &response(206, &[], "cde")), Ok(Reply::Bytes(b"cde".to_vec())));
+    assert_eq!(reply(&get, &response(200, &[], "abcdefg")), Ok(Reply::Bytes(b"cde".to_vec())));
+    for (status, body) in [(206, "cd"), (206, "cdef"), (200, "abc"), (206, "")] {
+        let got = reply(&get, &response(status, &[], body));
+        assert!(matches!(got, Err(ObjError::Transient(_))), "{status} {body:?}: {got:?}");
+    }
+}
+
 #[test]
 fn errors_of_configuration_are_told_from_those_worth_a_retry() {
     let get = Op::Get { key: "k".into(), range: None };

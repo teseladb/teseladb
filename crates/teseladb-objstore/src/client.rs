@@ -378,6 +378,26 @@ fn etag(r: &Response) -> String {
     r.header("ETag").unwrap_or_default().to_owned()
 }
 
+/// The bytes `[start, end)` of an object from the answer to a ranged read: a `206` with exactly
+/// those bytes, or a `200` with the whole object (a store that ignores `Range`), cut to them. Any
+/// other length (a short answer, a range past the end) is an error a retry may get past, never
+/// bytes of another length handed on as the range's.
+fn ranged(status: u16, body: &[u8], start: u64, end: u64) -> Result<Reply, ObjError> {
+    let want = end.saturating_sub(start);
+    let len = body.len() as u64;
+    if status != 200 && len == want {
+        return Ok(Reply::Bytes(body.to_vec()));
+    }
+    if status == 200 && len >= end {
+        // `end` fits in `body`'s length, so both ends fit in usize.
+        let (s, e) = (start as usize, end as usize);
+        return Ok(Reply::Bytes(body[s.min(e)..e].to_vec()));
+    }
+    Err(ObjError::Transient(format!(
+        "{status} reply of {len} bytes to a read of {want} bytes at {start}"
+    )))
+}
+
 /// What `response` says of `op`.
 ///
 /// # Errors
@@ -408,7 +428,8 @@ pub fn reply(op: &Op, response: &Response) -> Result<Reply, ObjError> {
     let malformed = |what: &str| ObjError::Transient(format!("{status} reply without {what}"));
     match op {
         Op::Put { .. } => Ok(Reply::Stored { etag: etag(response) }),
-        Op::Get { .. } => Ok(Reply::Bytes(response.body.clone())),
+        Op::Get { range: None, .. } => Ok(Reply::Bytes(response.body.clone())),
+        Op::Get { range: Some((start, end)), .. } => ranged(status, &response.body, *start, *end),
         Op::Head { .. } => {
             let size = response.header("Content-Length").and_then(|v| v.trim().parse().ok());
             let size = size.ok_or_else(|| malformed("Content-Length"))?;
