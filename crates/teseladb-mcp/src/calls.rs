@@ -207,20 +207,48 @@ impl<E: Executor + ?Sized> Ctx<'_, E> {
 /// the others too; the tool refuses them before sending anything.
 const SQL_READS: &[&str] = &["select", "with", "explain", "show", "values", "describe"];
 
-/// Refuses a statement of the `sql` tool that does not read, by its first word outside comments.
-fn read_only_sql(query: &str) -> Result<(), Failure> {
-    let mut rest = query;
+/// The first word of a statement past its blanks and comments, read as the node's tokenizer reads them: `--` to the
+/// end of the line, and `/* */` nested (`/* a /* b */ c */` is one comment). A comment that does not end leaves no
+/// word, and so does anything else first (a non-ASCII blank, a `(`): the tool then refuses rather than guess.
+fn first_sql_word(query: &str) -> String {
+    let b = query.as_bytes();
+    let mut i = 0;
     loop {
-        rest = rest.trim_start();
-        if let Some(after) = rest.strip_prefix("--") {
-            rest = after.split_once('\n').map_or("", |(_, r)| r);
-        } else if let Some(after) = rest.strip_prefix("/*") {
-            rest = after.split_once("*/").map_or("", |(_, r)| r);
+        while b.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        if b[i..].starts_with(b"--") {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+        } else if b[i..].starts_with(b"/*") {
+            let mut depth = 1usize;
+            i += 2;
+            while i < b.len() && depth > 0 {
+                if b[i..].starts_with(b"/*") {
+                    depth += 1;
+                    i += 2;
+                } else if b[i..].starts_with(b"*/") {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if depth > 0 {
+                return String::new();
+            }
         } else {
             break;
         }
     }
-    let word: String = rest.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+    // `i` is past ASCII bytes only, or just after a comment's ASCII end: a boundary of a character.
+    query.get(i..).unwrap_or_default().chars().take_while(char::is_ascii_alphabetic).collect()
+}
+
+/// Refuses a statement of the `sql` tool that does not read, by its first word outside comments.
+fn read_only_sql(query: &str) -> Result<(), Failure> {
+    let word = first_sql_word(query);
     if SQL_READS.contains(&word.to_ascii_lowercase().as_str()) {
         Ok(())
     } else {
