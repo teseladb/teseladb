@@ -83,6 +83,22 @@ impl Picker {
         })
     }
 
+    /// The bytes it keeps outside the buffers of the columns, which their account already counts while the picker
+    /// holds them: the values kept one by one and the rows of the values that are not NULL. The window operator
+    /// charges them to the statement (FR-034).
+    pub(super) fn scalar_bytes(&self) -> usize {
+        let kept: usize = self.valid_end.iter().map(|(_, value)| 8 + value.size()).sum();
+        let noted: usize = self
+            .runs
+            .iter()
+            .map(|run| {
+                std::mem::size_of::<NullRun>()
+                    + run.next.iter().map(ScalarValue::size).sum::<usize>()
+            })
+            .sum();
+        kept + noted + self.valid_rows.len() * std::mem::size_of::<u64>()
+    }
+
     /// First pass: `arg`, the values of the next rows of the partition.
     pub(super) fn first(&mut self, arg: &ArrayRef) -> Result<()> {
         let at = self.seen;
@@ -350,6 +366,15 @@ mod tests {
                 .collect();
             assert_eq!(out, want, "valid back {back}");
         }
+        // What a picker keeps one by one grows with the values it must keep, and is charged by its operator.
+        let bytes = |back: u64| {
+            let mut picker = Picker::new(Pick::ValidFromEnd(back), NULL).expect("a picker");
+            for chunk in values.chunks(100) {
+                picker.first(&piece(chunk)).expect("first pass");
+            }
+            picker.scalar_bytes()
+        };
+        assert!(bytes(500) > 100 * bytes(2), "{} vs {}", bytes(500), bytes(2));
         let (out, _) = answers(Pick::Never, &values, 100);
         assert!(out.iter().all(|value| *value == NULL));
         assert!(

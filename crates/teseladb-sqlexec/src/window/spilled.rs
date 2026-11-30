@@ -704,6 +704,12 @@ impl SpilledPartition {
         Ok(())
     }
 
+    /// The bytes its pickers keep outside the buffers of the columns (`Picker::scalar_bytes`), which the operator
+    /// charges to the statement.
+    pub(crate) fn picked_bytes(&self) -> usize {
+        self.plans.iter().filter_map(|plan| plan.picker.as_ref()).map(Picker::scalar_bytes).sum()
+    }
+
     /// The units of the budget one row costs, on average over the first pass.
     pub(crate) fn units_per_row(&self) -> u64 {
         if self.rows == 0 {

@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 
 use sql::tables::{self, Event};
 use sql::{Catalogue, env, sorted, text_rows};
+use teseladb_columns::account::MemoryAccount;
+use teseladb_sqlexec::operator::StatementEnv;
 
 fn by_country() -> BTreeMap<&'static str, Vec<Event>> {
     let mut groups: BTreeMap<&str, Vec<Event>> = BTreeMap::new();
@@ -281,4 +283,38 @@ fn no_window_function_of_the_node_holds_its_partition_past_the_memory_of_the_ope
     let (out, stats) = catalogue.run_in(sql, Some(97), &small).expect("no 146");
     assert!(stats.io_requests > 0, "the partition is spilled");
     assert_eq!(sorted(text_rows(&out)), sorted(text_rows(&expected)));
+}
+
+#[test]
+fn nth_value_counted_far_from_the_end_ends_with_146_at_the_statement_limit_instead_of_growing() {
+    // `nth_value(x, -n)` keeps the last `n` values of a spilled partition: with `n` past its rows, every value, some
+    // 1.8 MB of long strings here. What a picker keeps counts in the statement's account, which ends it with 146.
+    let catalogue = Catalogue::operators();
+    let frame = "OVER (ORDER BY _id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)";
+    let value = "concat(repeat(device, 300), _id)";
+    let near = format!("SELECT _id, nth_value({value}, -2) {frame} FROM events");
+    let far = format!("SELECT _id, nth_value({value}, -1000000) {frame} FROM events");
+    let with_limit = |limit: usize| {
+        let account = MemoryAccount::new(limit);
+        let env = StatementEnv::new(1_700_000_000_000_000, 42, account.clone())
+            .with_operator_memory_limit(8 * 1024);
+        (account, env)
+    };
+    let peak = |sql: &str| {
+        let (account, env) = with_limit(1 << 34);
+        let (_, stats) = catalogue.run_in(sql, Some(97), &env).expect("a run without a limit");
+        assert!(stats.io_requests > 0, "{sql}: the partition is spilled");
+        account.peak()
+    };
+    let (near_peak, far_peak) = (peak(&near), peak(&far));
+    assert!(
+        far_peak > near_peak + (1 << 20),
+        "the values kept are counted: {far_peak} vs {near_peak}"
+    );
+    let limit = near_peak + (far_peak - near_peak) / 2;
+    let (_, env) = with_limit(limit);
+    catalogue.run_in(&near, Some(97), &env).expect("two values fit");
+    let (_, env) = with_limit(limit);
+    let error = catalogue.run_in(&far, Some(97), &env).expect_err("past the statement's limit");
+    assert_eq!(teseladb_sqlexec::error::code_of(&error), Some(146), "{error}");
 }
