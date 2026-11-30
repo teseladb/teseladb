@@ -1639,6 +1639,11 @@ impl Node {
                 }
             }
         };
+        // A non-voting node tagged `workload=analytics` is dedicated to reads (025 FR-082).
+        crate::sql::driver::set_dedicated(crate::sql::driver::is_dedicated(
+            cfg.non_voting,
+            &cfg.tags,
+        ));
         // The port of the BI tools (025 FR-070): its connections count among the clients' port's.
         let sql = match cfg.sql.clone() {
             None => None,
