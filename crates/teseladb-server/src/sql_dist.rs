@@ -210,10 +210,17 @@ pub fn placement(backend: &mut ServerBackend, job: &SqlJob) -> Placement {
     let replica =
         replica::replicas_read(nodes, non_voting.as_slice(), replica::reads_replicas(prefer));
     let mark = match replica {
-        // On replicas: the command's mark, or one the leaders closed (T074b).
-        Some(_) => backend
-            .read_mark()
-            .map_or_else(|| replica::replica_mark(backend.cluster_mark()), |mark| mark.at),
+        // On replicas: the client's mark, or one the leaders closed (T074b, FR-081).
+        Some(_) => {
+            let command = backend.read_mark();
+            let now = backend.cluster_mark();
+            let mark = replica::replica_statement_mark(command, job.after_cluster_time, now);
+            // A `snapshot` read answers the mark it read at as its cursor's `atClusterTime`.
+            if let Some(given) = command.filter(|given| given.at != mark) {
+                backend.set_read_mark(Some(teseladb_txn::causal::ReadMark { at: mark, ..given }));
+            }
+            mark
+        }
         None => statement_mark(backend, job.concern, &tables),
     };
     Placement {

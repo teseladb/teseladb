@@ -9,6 +9,7 @@ use teseladb_router::read_pref::{
     Coordinator, Mode, ReadPreference, Replica, candidates, sql_leaf_placement,
 };
 use teseladb_router::table::RouteEntry;
+use teseladb_txn::causal::ReadMark;
 use teseladb_types::NodeId;
 
 use crate::routes::NodeTags;
@@ -45,6 +46,20 @@ pub fn replica_preference(
 #[must_use]
 pub fn replica_mark(now: Hlc) -> Hlc {
     closing(now, REPLICA_LAG_MS).unwrap_or(now)
+}
+
+/// The mark a statement on replicas reads at (FR-023, T074b): the client's `atClusterTime` (a command's read mark
+/// without a window, `command`); else a mark the leaders closed ([`replica_mark`] of `now`), or the client's
+/// `afterClusterTime` (`after`) when that is later. Never the command's read mark of an `afterClusterTime` or a
+/// `snapshot` read, which is the clock now: no follower has closed it, so under `secondary` every fragment would
+/// wait for the leaders' lag, and under the other modes go to the leader.
+#[must_use]
+pub fn replica_statement_mark(command: Option<ReadMark>, after: Option<Hlc>, now: Hlc) -> Hlc {
+    let closed = replica_mark(now);
+    match command {
+        Some(given) if given.uncertain_to.is_none() => given.at,
+        _ => after.map_or(closed, |after| after.max(closed)),
+    }
 }
 
 /// The node whose replica of range `e` a fragment of a statement with `pref` reads: the first replica the preference
@@ -159,6 +174,7 @@ pub fn learner_node(ask: &LearnerAsk<'_>, e: &RouteEntry, learners: &[NodeId]) -
 #[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
+    use teseladb_txn::uncertainty::window_end;
 
     fn entry(leader: u64) -> RouteEntry {
         RouteEntry {
@@ -307,5 +323,28 @@ mod tests {
         const { assert!(REPLICA_LAG_MS > CLOSED_LAG_MS) };
         let young = Hlc { physical: 10, logical: 0 };
         assert_eq!(replica_mark(young), young);
+    }
+
+    /// FR-023 (lane R8): on replicas, `afterClusterTime` is the client's mark, not the clock now the command's read
+    /// mark raised it to; `atClusterTime` is the client's.
+    #[test]
+    fn a_statement_on_replicas_reads_at_the_clients_mark_or_one_the_leaders_closed() {
+        let now = Hlc { physical: 1_700_000_000_000, logical: 9 };
+        let closed = replica_mark(now);
+        let windowed =
+            |at: Hlc, learned| ReadMark { at, learned, uncertain_to: Some(window_end(at)) };
+        let old = Hlc { physical: now.physical - 60_000, logical: 2 };
+        let fresh = Hlc { physical: now.physical - 10, logical: 0 };
+        // `afterClusterTime` alone: the command's read mark is the clock now.
+        assert_eq!(replica_statement_mark(Some(windowed(now, false)), Some(old), now), closed);
+        assert_eq!(replica_statement_mark(Some(windowed(now, false)), Some(fresh), now), fresh);
+        // `snapshot` without `atClusterTime`: a mark the leaders closed, at least `afterClusterTime`.
+        assert_eq!(replica_statement_mark(Some(windowed(now, true)), None, now), closed);
+        assert_eq!(replica_statement_mark(Some(windowed(now, true)), Some(fresh), now), fresh);
+        // `atClusterTime`: the client's, whatever the clock.
+        let at = ReadMark { at: old, learned: true, uncertain_to: None };
+        assert_eq!(replica_statement_mark(Some(at), None, now), old);
+        // No mark of the command.
+        assert_eq!(replica_statement_mark(None, None, now), closed);
     }
 }

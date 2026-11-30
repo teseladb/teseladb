@@ -131,6 +131,9 @@ pub struct SqlJob {
     pub user: Option<teseladb_auth::users::UserName>,
     /// The statement's read concern.
     pub concern: ReadConcern,
+    /// The `afterClusterTime` of its read concern, as the client gave it: a statement on replicas reads at it or at a
+    /// later mark the leaders closed, not at the clock now that the command's read mark raises it to (FR-023, T074b).
+    pub after_cluster_time: Option<teseladb_hlc::Hlc>,
     /// What reads its tables.
     pub reader: Box<dyn scan::TableRead>,
     /// With `Some`, the `explain` command asks for the plan of the statement as a document instead of its rows.
@@ -595,6 +598,9 @@ fn prepare<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<SqlJob, CommandE
         ));
     }
     let concern = args::read_concern(ctx.cmd, SQL)?;
+    let after_cluster_time = crate::concerns::ReadConcernArgs::parse(ctx.cmd, SQL)?
+        .and_then(|rc| rc.after_cluster_time)
+        .map(teseladb_hlc::from_timestamp);
     let statement = parse_one(&text)?;
     let named = statement.tables(ctx.db).map_err(|e| command_error(&e))?;
     // The tables of the introspection are computed from what the user can list, not read or authorized as
@@ -667,6 +673,7 @@ fn prepare<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<SqlJob, CommandE
         params,
         user: privileges.as_ref().and_then(|_| ctx.backend.authenticated_user()),
         concern,
+        after_cluster_time,
         reader,
         explain: None,
         introspection,
