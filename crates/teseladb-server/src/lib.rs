@@ -92,6 +92,7 @@ pub mod shard_client;
 pub mod shard_port;
 pub mod shard_tls;
 pub mod spill;
+pub mod sql;
 pub mod sts_client;
 pub mod tenant_limits;
 pub mod tls_port;
