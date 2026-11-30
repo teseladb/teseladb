@@ -163,11 +163,12 @@ fn state_width(data_type: &DataType) -> usize {
     }
 }
 
-/// The most times a written partition is split again before the aggregation gives up: 16⁸ times the limit.
-const MAX_LEVEL: u32 = 8;
+/// The most times a written partition is split again before the aggregation gives up: 16⁸ times the limit. The hash
+/// join splits a written partition as many times.
+pub(crate) const MAX_LEVEL: u32 = 8;
 
 /// The seed of the hash of the partitions of `level`: the statement's at level 0, another at each level after.
-fn level_seed(seed: u64, level: u32) -> u64 {
+pub(crate) fn level_seed(seed: u64, level: u32) -> u64 {
     seed ^ u64::from(level).wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
