@@ -405,8 +405,10 @@ fn a_wide_block_names_more_fields_than_a_narrow_one() {
 #[test]
 fn a_writer_with_the_pieces_off_never_takes_the_path_of_the_pieces() {
     // MQLR row 5: flush and compaction with the pieces off check no piece per field.
+    // Strings within MAX_CELL: a longer one would take a dictionary with the pieces on, and the
+    // bytes of the two paths would differ by design.
     let docs: Vec<Document> =
-        (0..40).map(|i| Document::new().with("a", i).with("s", "x".repeat(80))).collect();
+        (0..40).map(|i| Document::new().with("a", i).with("s", "x".repeat(20))).collect();
     let before = added_with_pieces();
     let plain = built(&docs).unwrap();
     let with_bounds = built_with(bounds_piece(), &docs).unwrap();
