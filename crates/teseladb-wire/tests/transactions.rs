@@ -367,6 +367,7 @@ fn a_statement_reaches_the_node_for_the_archive_and_the_sql_and_runs_no_sql_stat
     assert!(ok(&m.run(DB, schema.unwrap())));
     // A node whose peers do not all speak the SQL frames: the default would say they do.
     m.old_sql_node = true;
+    m.archive_unshared = Some("insecure".to_owned());
     let shared = std::mem::take(&mut m.shared);
     let cmd = stmt(find(), 9, 1, true);
     let f = fields("find", &cmd).unwrap().unwrap();
@@ -376,6 +377,8 @@ fn a_statement_reaches_the_node_for_the_archive_and_the_sql_and_runs_no_sql_stat
         assert!(b.archive_state(id).is_some_and(|s| s.rule.is_some()), "the archive rule");
         assert!(b.sql_schema(id).is_some(), "the SQL schema");
         assert!(b.archive_ready(), "every node has --archive-url");
+        assert_eq!(b.archive_keys_unshared().as_deref(), Some("insecure"));
+        assert_eq!(b.archive_rotate_key().unwrap(), 1, "the node's key, not the default refusal");
         assert!(!b.sql_frames(), "the node's answer, not the default");
         assert!(b.sql_place(&SqlParams::default()).unwrap().is_some(), "a place of the queue");
         b.sql_shares_changed(&SqlParams::default());

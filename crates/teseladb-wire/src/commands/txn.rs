@@ -1814,6 +1814,14 @@ impl Backend for TxnBackend<'_> {
         self.inner.archive_ready()
     }
 
+    fn archive_keys_unshared(&mut self) -> Option<String> {
+        self.inner.archive_keys_unshared()
+    }
+
+    fn archive_rotate_key(&mut self) -> Result<u16, CommandError> {
+        self.inner.archive_rotate_key()
+    }
+
     fn sql_schema(&mut self, collection: u32) -> Option<teseladb_meta::catalog::SqlSchemaEntry> {
         self.inner.sql_schema(collection)
     }
