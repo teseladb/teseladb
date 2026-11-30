@@ -795,3 +795,42 @@ fn a_recount_before_an_entry_of_intents_leaves_the_counts_estimated() {
     assert_eq!(r.sm.unresolved_intents(), Some(0));
     assert_eq!(r.sm.doc_counts().and_then(|d| d.get(&coll)).copied(), Some(2));
 }
+
+/// The local key `sub` of the test range.
+fn local(sub: u8) -> Vec<u8> {
+    let mut k = vec![teseladb_lsm::RAW_KEYS];
+    k.extend_from_slice(&G.0.to_be_bytes());
+    k.push(sub);
+    k
+}
+
+/// 007 FR-039 at the cost of a write (the MQL review's row 1): an entry of intents changes the
+/// range's number of them in place and writes their own eight-byte key once, whatever its number of
+/// keys; the counts are neither copied nor written again. The number comes back from that key
+/// after a restart, and a resolution writes it again.
+#[test]
+fn an_entry_of_intents_writes_their_number_once_and_not_the_counts() {
+    let (counts_key, intents_key) = (local(0x0E), local(0x11));
+    let (a, b, c) = (doc_key(4, b"a"), doc_key(4, b"b"), doc_key(4, b"c"));
+    let mut r = Replica::new();
+    r.apply(1, ts(10), &counted(&a, 1)).unwrap();
+    let counts_then = r.get(&counts_key, ts(10));
+    assert!(counts_then.is_some(), "a counted write writes the counts");
+    assert_eq!(r.get(&intents_key, ts(10)), None, "no intent yet: no key");
+    r.apply(2, ts(20), &put_intents(&[&b, &c], None)).unwrap();
+    assert_eq!(r.get(&counts_key, ts(20)), counts_then, "no new version of the counts");
+    assert_eq!(
+        r.get(&intents_key, ts(20)),
+        Some(2u64.to_be_bytes().to_vec()),
+        "one key, two intents"
+    );
+    assert_eq!(r.sm.unresolved_intents(), Some(2));
+    assert_eq!(r.sm.doc_counts(), None);
+    let mut r = r.restart();
+    assert_eq!(r.sm.unresolved_intents(), Some(2), "read back from its key");
+    r.apply(3, ts(30), &resolve(&[&b, &c], ts(20), 2)).unwrap();
+    assert_eq!(r.get(&intents_key, ts(30)), Some(0u64.to_be_bytes().to_vec()));
+    assert_eq!(r.sm.doc_counts().and_then(|d| d.get(&(0x6100_0000, 4))).copied(), Some(3));
+    let r = r.restart();
+    assert_eq!(r.sm.unresolved_intents(), Some(0));
+}

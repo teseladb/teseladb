@@ -1209,8 +1209,9 @@ impl RangeView {
         (wall_ms, now): (u64, impl FnOnce() -> Nanos),
         concern: ReadConcern,
     ) -> Option<(u64, &[u8])> {
-        // An intent not resolved yet may hold a commit the read finds and the counts lack.
-        let counts = self.counts.as_ref().filter(|c| c.stand_for_documents())?;
+        // An intent not resolved yet may hold a commit the read finds and the counts lack: a
+        // range with one publishes no counts (`RangeState::shared_counts`).
+        let counts = self.counts.as_ref()?;
         if !matches!(concern, ReadConcern::Local | ReadConcern::Majority) {
             return None;
         }
@@ -1252,7 +1253,8 @@ impl RangeView {
         at: Hlc,
         now: impl FnOnce() -> Nanos,
     ) -> Option<u64> {
-        let counts = self.counts.as_ref().filter(|c| c.stand_for_documents())?;
+        // Published only exact and with no intent not resolved yet (`RangeState::shared_counts`).
+        let counts = self.counts.as_ref()?;
         let range = (self.start.as_slice(), self.end.as_slice());
         if clip(span, docs) != clip(range, docs) {
             return None;

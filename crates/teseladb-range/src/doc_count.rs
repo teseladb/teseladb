@@ -131,12 +131,14 @@ pub struct Counts {
     /// The last entry that left the bytes estimated (or the documents: every change of the
     /// estimated documents leaves the bytes estimated too); 0 while they are exact.
     pub unsized_at: u64,
-    /// Intents of transactions on keys of documents that are not resolved yet, known while the
-    /// counts are exact: a recount finds none (it ends at the first one, [`Recount::Intent`]),
-    /// each `PutIntents` adds the keys that had no intent of its transaction and each
-    /// `ResolveIntents` takes away the keys it resolves. While it is above zero the counts lack
-    /// what those transactions may have committed at or below a reader's mark, and do not stand
-    /// for the documents a read finds (007 FR-039).
+    /// Intents of transactions on keys of documents that are not resolved yet, as the counts' local
+    /// key and a snapshot carry them, known while the counts are exact: a recount finds none (it
+    /// ends at the first one, [`Recount::Intent`]), each `PutIntents` adds the keys that had no
+    /// intent of its transaction and each `ResolveIntents` takes away the keys it resolves. While
+    /// it is above zero the counts lack what those transactions may have committed at or below a
+    /// reader's mark, and do not stand for the documents a read finds (007 FR-039). A range keeps
+    /// its own count of them apart (`RangeSm`), which changes with no copy of the counts; this
+    /// field is what was read back.
     pub intents: u64,
 }
 
@@ -217,6 +219,13 @@ impl Counts {
     /// which ends after the bytes and which [`Counts::decode`] reads back as estimated counts
     /// (025 FR-056).
     pub fn encode_as(&self, intents: bool) -> Vec<u8> {
+        self.encode_with(intents.then_some(self.intents))
+    }
+
+    /// [`Counts::encode`] with `intents` in place of [`Counts::intents`], or without the intents
+    /// (`None`, the layout of 0.2.2): what a range writes, whose own count of the intents changes
+    /// without its counts being written again.
+    pub fn encode_with(&self, intents: Option<u64>) -> Vec<u8> {
         let mut out = Vec::with_capacity(32 + self.docs.len() * 16 + self.sizes.len() * 24);
         out.extend_from_slice(&self.dirty_at.to_be_bytes());
         out.extend_from_slice(&(self.docs.len() as u64).to_be_bytes());
@@ -233,8 +242,8 @@ impl Counts {
             out.extend_from_slice(&bytes.to_be_bytes());
             out.extend_from_slice(&keys.to_be_bytes());
         }
-        if intents {
-            out.extend_from_slice(&self.intents.to_be_bytes());
+        if let Some(intents) = intents {
+            out.extend_from_slice(&intents.to_be_bytes());
         }
         out
     }

@@ -68,6 +68,10 @@ const NEXT_LOCAL: u8 = 0x0F;
 /// Local key of the cold tier's cuts and released windows (025 FR-065, [`crate::archive`]),
 /// written only by a range that has one.
 const ARCHIVE: u8 = 0x10;
+/// Local key of the intents of transactions on keys of documents not resolved yet (007 FR-039): a
+/// big-endian `u64`, written by each entry that changes them. A range without it takes the number
+/// its counts' local key carries; an earlier binary does not read it.
+const INTENTS: u8 = 0x11;
 /// The mark of a range nothing was written to.
 const ZERO: Hlc = Hlc { physical: 0, logical: 0 };
 /// The newest mark: reads of local keys see their last version.
@@ -392,6 +396,11 @@ pub struct RangeSm {
     /// The last entry applied since the range opened that put or resolved intents on keys of
     /// documents (0: none): a recount at an earlier entry says nothing of the intents now.
     intents_at: u64,
+    /// The intents of transactions on keys of documents not resolved yet, known while the counts
+    /// are exact (007 FR-039). Kept apart from the counts, so that an entry of intents changes a
+    /// number and writes the eight bytes of local key [`INTENTS`] instead of copying and writing
+    /// the counts; the counts' local key and a snapshot carry it whenever they are written.
+    intents: u64,
     /// The next local identifier of a new document (009 FR-023): past every one a write gave.
     next_local: u32,
     /// The cold tier's cuts and released windows (025 FR-065), shared with the leader's
@@ -482,6 +491,8 @@ struct LocalState {
     next_local: u32,
     /// The cold tier's state of local key `10`; empty for a range that has none.
     archive: Archive,
+    /// The intents not resolved yet of local key `11`; `None` for a range that never wrote it.
+    intents: Option<u64>,
 }
 
 /// The value of local key `0B`: the target core (u16) and the intent (u64).
@@ -521,6 +532,7 @@ fn read_state(
         COUNTS,
         NEXT_LOCAL,
         ARCHIVE,
+        INTENTS,
     ];
     for sub in subs {
         match read(&local_key(range, sub))? {
@@ -577,6 +589,10 @@ fn read_state(
         archive: match &values[14] {
             Some(v) => Archive::decode(v).map_err(|_| corrupt())?,
             None => Archive::default(),
+        },
+        intents: match &values[15] {
+            Some(v) => Some(decode_u64(v).ok_or_else(corrupt)?),
+            None => None,
         },
     }))
 }
@@ -642,6 +658,9 @@ impl RangeSm {
     ) -> RangeSm {
         let applied = lsm.borrow().flushed_index(range);
         let end_applied = s.end.is_some();
+        // The last entry that changed the intents wrote their own key; a range that never wrote it
+        // has the number its counts' key carries.
+        let intents = s.intents.or(s.counts.as_ref().map(|c| c.intents)).unwrap_or(0);
         RangeSm {
             range,
             start,
@@ -678,13 +697,18 @@ impl RangeSm {
             cut: s.cut,
             // A range without counts that has applied nothing and was not cut from another is
             // new and empty: its counts are exact. Any other one has data that was not counted.
-            counts: Arc::new(s.counts.unwrap_or_else(|| match applied == 0 && !s.from_split {
-                true => Counts::default(),
-                false => Counts::unknown(applied),
-            })),
+            // The range keeps the intents apart: its counts in memory carry none.
+            counts: Arc::new(s.counts.map_or_else(
+                || match applied == 0 && !s.from_split {
+                    true => Counts::default(),
+                    false => Counts::unknown(applied),
+                },
+                |c| Counts { intents: 0, ..c },
+            )),
             recent: std::collections::VecDeque::new(),
             recent_from: applied,
             intents_at: 0,
+            intents,
             fences: s.fences,
             next_local: s.next_local,
             archive: Arc::new(s.archive),
@@ -1045,16 +1069,20 @@ impl RangeSm {
         for (i, delta) in self.recent.iter().filter(|(i, _)| *i > base) {
             now.apply(delta, *i);
         }
+        // The recount found no intent: a number left from before the counts were estimated goes,
+        // and so does its own key, which would otherwise be read back at the next opening.
+        let stale = std::mem::replace(&mut self.intents, 0) != 0;
         let (key, value) = (local_key(self.range, COUNTS), self.counts_bytes(&now));
         let (mark_key, mark) = (last_mark_key(self.range), encode_hlc(ctx.ts));
-        self.write(
-            ctx.index,
-            ctx.ts,
-            &[
-                EntryWrite { key: &key, kind: Kind::Put, value: &value },
-                EntryWrite { key: &mark_key, kind: Kind::Put, value: &mark },
-            ],
-        )?;
+        let (intents_key, zero) = (local_key(self.range, INTENTS), 0u64.to_be_bytes());
+        let mut writes = vec![
+            EntryWrite { key: &key, kind: Kind::Put, value: &value },
+            EntryWrite { key: &mark_key, kind: Kind::Put, value: &mark },
+        ];
+        if stale {
+            writes.push(EntryWrite { key: &intents_key, kind: Kind::Put, value: &zero });
+        }
+        self.write(ctx.index, ctx.ts, &writes)?;
         self.counts = Arc::new(now);
         self.last_mark = ctx.ts;
         Ok(())
@@ -1097,7 +1125,28 @@ impl RangeSm {
     /// during an upgrade finds the layout it wrote; read again here, such counts are estimated
     /// and the leader recounts them.
     fn counts_bytes(&self, c: &Counts) -> Vec<u8> {
-        c.encode_as(self.newer_state())
+        // The range's own count of the intents, which an entry of intents changes without
+        // writing the counts again.
+        c.encode_with(self.newer_state().then_some(self.intents))
+    }
+
+    /// Entry `index` put intents on `delta` keys of documents that had none of their transaction
+    /// (positive) or resolved `-delta` of them (007 FR-039): the number changes in place, and its
+    /// own local key, eight bytes, goes with the entry's writes. More resolved than were counted
+    /// means the exact counts were wrong: they are estimated from `index`, and the counts' local
+    /// key goes too, once.
+    fn change_intents(&mut self, delta: i64, index: u64) -> Vec<(Vec<u8>, Vec<u8>)> {
+        self.intents_at = index;
+        let mut writes = Vec::with_capacity(2);
+        match self.intents.checked_add_signed(delta) {
+            Some(n) => self.intents = n,
+            None => {
+                self.intents = 0;
+                writes.extend(self.counts_dirty_write(index));
+            }
+        }
+        writes.push((local_key(self.range, INTENTS), self.intents.to_be_bytes().to_vec()));
+        writes
     }
 
     /// Whether every node reads the range's newer state ([`Lsm::set_newer_range_state`]); while
@@ -1119,13 +1168,13 @@ impl RangeSm {
     /// lies on a document of the range (007 FR-039); `None` otherwise: an intent not resolved
     /// yet may hold a commit a read at its mark finds and the counts lack.
     pub fn doc_counts(&self) -> Option<&std::collections::BTreeMap<Coll, u64>> {
-        self.counts.stand_for_documents().then_some(&self.counts.docs)
+        (self.counts.exact() && self.intents == 0).then_some(&self.counts.docs)
     }
 
     /// The intents of transactions on documents of the range not resolved yet, while the counts
     /// are exact (007 FR-039); `None` while they are estimated.
     pub fn unresolved_intents(&self) -> Option<u64> {
-        self.counts.exact().then_some(self.counts.intents)
+        self.counts.exact().then_some(self.intents)
     }
 
     /// The live documents of collection `coll` with their bytes of BSON and of keys, when the
@@ -1133,7 +1182,7 @@ impl RangeSm {
     /// FR-039, `collStats`).
     pub fn doc_tally(&self, coll: Coll) -> Option<(u64, u64, u64)> {
         let c = &self.counts;
-        (c.sized() && c.intents == 0).then(|| {
+        (c.sized() && self.intents == 0).then(|| {
             let (bytes, keys) = c.sizes.get(&coll).copied().unwrap_or_default();
             (c.docs.get(&coll).copied().unwrap_or(0), bytes, keys)
         })
@@ -1457,7 +1506,9 @@ impl RangeState for RangeSm {
     }
 
     fn shared_counts(&self) -> Option<Arc<Counts>> {
-        self.counts.exact().then(|| Arc::clone(&self.counts))
+        // Counts with intents not resolved yet do not stand for the documents (007 FR-039): the
+        // published view carries none, and its readers go to the documents.
+        (self.counts.exact() && self.intents == 0).then(|| Arc::clone(&self.counts))
     }
 
     fn txn_mark(&self) -> u64 {
@@ -1740,7 +1791,7 @@ impl StateMachine for RangeSm {
         // Exact counts, with the intents not resolved yet, travel (007 FR-039): the replica that
         // restores the snapshot takes them for the state at its index instead of recounting.
         if counts {
-            e.u8(SNAPSHOT_COUNTS_V1).bytes(&self.counts.encode());
+            e.u8(SNAPSHOT_COUNTS_V1).bytes(&self.counts.encode_with(Some(self.intents)));
         }
         e.finish()
     }
@@ -1791,6 +1842,9 @@ impl StateMachine for RangeSm {
         self.archive = Arc::new(archive);
         // The counts of the snapshot's index with its intents not resolved yet when they were
         // exact (007 FR-039); estimated from its index until a recount otherwise.
+        self.intents = counts.as_ref().map_or(0, |c| c.intents);
+        // The range keeps the number apart; its counts in memory carry none.
+        let counts = counts.map(|c| Counts { intents: 0, ..c });
         self.counts = Arc::new(counts.unwrap_or_else(|| Counts::unknown(applied)));
         self.intents_at = 0;
         // The data of a snapshot may hold multikey marks no entry this replica applied wrote
