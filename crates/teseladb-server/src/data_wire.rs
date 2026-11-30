@@ -167,6 +167,11 @@ pub enum RemoteReq {
         tenant: u32,
         /// Collection.
         collection: u32,
+        /// The range's keys `[start, end)` as the asker's routes have them: a range whose bounds
+        /// differ refuses with `OutOfRange` (the routes are older than a split or a merge, and the
+        /// asker would skip or count twice the keys it does not hold). `None`: asked by a node of
+        /// the version before, which does not send it.
+        span: Option<(Vec<u8>, Vec<u8>)>,
     },
     /// The live documents of a collection the range holds and their bytes of BSON and of keys,
     /// from its leader's counts (007 FR-039, `collStats`). A node of the version before does not
@@ -176,6 +181,8 @@ pub enum RemoteReq {
         tenant: u32,
         /// Collection.
         collection: u32,
+        /// As in [`RemoteReq::DocCount`].
+        span: Option<(Vec<u8>, Vec<u8>)>,
     },
     /// A scan of `[start, end)` of at most `limit` documents whose rows the leader runs `work`
     /// over, answering what the work gives instead of the rows (010 FR-034).
@@ -344,6 +351,9 @@ const PUSHED: u8 = 16;
 const LOOKUP: u8 = 17;
 const BARRIER: u8 = 18;
 const DOC_TALLY: u8 = 19;
+// A count with the span its asker routed it to: only sent once every node reads it (protocol 8).
+const DOC_COUNT_IN: u8 = 20;
+const DOC_TALLY_IN: u8 = 21;
 
 fn put_hlc(e: &mut Encoder, ts: Hlc) {
     e.u64(ts.physical).u32(ts.logical);
@@ -519,12 +529,22 @@ impl RemoteReq {
             RemoteReq::Live => {
                 e.u8(LIVE);
             }
-            RemoteReq::DocCount { tenant, collection } => {
-                e.u8(DOC_COUNT).u32(*tenant).u32(*collection);
-            }
-            RemoteReq::DocTally { tenant, collection } => {
-                e.u8(DOC_TALLY).u32(*tenant).u32(*collection);
-            }
+            RemoteReq::DocCount { tenant, collection, span } => match span {
+                None => {
+                    e.u8(DOC_COUNT).u32(*tenant).u32(*collection);
+                }
+                Some((start, end)) => {
+                    e.u8(DOC_COUNT_IN).u32(*tenant).u32(*collection).bytes(start).bytes(end);
+                }
+            },
+            RemoteReq::DocTally { tenant, collection, span } => match span {
+                None => {
+                    e.u8(DOC_TALLY).u32(*tenant).u32(*collection);
+                }
+                Some((start, end)) => {
+                    e.u8(DOC_TALLY_IN).u32(*tenant).u32(*collection).bytes(start).bytes(end);
+                }
+            },
             RemoteReq::Pushed { start, end, limit, concern, work } => {
                 e.u8(PUSHED).bytes(start).bytes(end).u32(*limit).u8(concern_code(*concern));
                 work.put(&mut e);
@@ -646,8 +666,18 @@ impl RemoteReq {
                 on: d.bool()?,
             },
             LIVE => RemoteReq::Live,
-            DOC_COUNT => RemoteReq::DocCount { tenant: d.u32()?, collection: d.u32()? },
-            DOC_TALLY => RemoteReq::DocTally { tenant: d.u32()?, collection: d.u32()? },
+            DOC_COUNT => RemoteReq::DocCount { tenant: d.u32()?, collection: d.u32()?, span: None },
+            DOC_TALLY => RemoteReq::DocTally { tenant: d.u32()?, collection: d.u32()?, span: None },
+            DOC_COUNT_IN => RemoteReq::DocCount {
+                tenant: d.u32()?,
+                collection: d.u32()?,
+                span: Some((d.bytes()?.to_vec(), d.bytes()?.to_vec())),
+            },
+            DOC_TALLY_IN => RemoteReq::DocTally {
+                tenant: d.u32()?,
+                collection: d.u32()?,
+                span: Some((d.bytes()?.to_vec(), d.bytes()?.to_vec())),
+            },
             PUSHED => RemoteReq::Pushed {
                 start: d.bytes()?.to_vec(),
                 end: d.bytes()?.to_vec(),
@@ -1124,10 +1154,23 @@ mod tests {
                 filter: Some(vec![5, 0, 0, 0, 0]),
             },
             RemoteReq::Lookup { keys: Vec::new(), concern: ReadConcern::Local, filter: None },
+            RemoteReq::DocCount { tenant: 1, collection: 2, span: None },
+            RemoteReq::DocCount { tenant: 1, collection: 2, span: Some((vec![3], vec![])) },
+            RemoteReq::DocTally { tenant: 4, collection: 5, span: None },
+            RemoteReq::DocTally { tenant: 4, collection: 5, span: Some((vec![], vec![9, 9])) },
         ];
         for r in reqs {
             assert_eq!(RemoteReq::decode(&r.encode()), Ok(r));
         }
+        // A count without its span goes as a node of the version before writes it, which that
+        // node decodes; one with its span under tags of their own.
+        let mut old = Encoder::new();
+        old.u8(DOC_COUNT).u32(1).u32(2);
+        let plain = RemoteReq::DocCount { tenant: 1, collection: 2, span: None };
+        assert_eq!(plain.encode(), old.finish());
+        let spanned =
+            RemoteReq::DocCount { tenant: 1, collection: 2, span: Some((vec![3], vec![])) };
+        assert_eq!(spanned.encode()[0], DOC_COUNT_IN);
         // A barrier that counts more entries than it carries.
         let mut long = Encoder::new();
         long.u8(BARRIER).var(1_000).u64(1).u64(2);

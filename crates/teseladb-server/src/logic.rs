@@ -1004,6 +1004,7 @@ impl NodeLogic {
         routes.publish_ordered_ids(crate::node_versions::ordered_ids(sm));
         routes.publish_archive_ready(teseladb_meta::node_versions::all_archive(sm));
         routes.publish_partitions(crate::node_versions::partitions(sm));
+        routes.publish_spanned_counts(crate::node_versions::sql_frames(sm));
         let tags: crate::routes::NodeTags =
             sm.nodes.iter().map(|(id, n)| (*id, n.tags.clone())).collect();
         let applied = sm.applied;

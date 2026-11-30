@@ -2207,8 +2207,13 @@ impl Backend for ServerBackend {
         }
         let mut total = 0u64;
         let mut from = start;
+        let spanned = self.h.routes.spanned_counts();
         while from < end {
-            let req = |_: &RouteEntry, _| RemoteReq::DocCount { tenant, collection };
+            let req = |e: &RouteEntry, _| RemoteReq::DocCount {
+                tenant,
+                collection,
+                span: crate::routes::count_span(spanned, e),
+            };
             match self.data(&from, true, req)? {
                 (e, RemoteReply::DocCount { n: Some(n) }) => {
                     total = total.saturating_add(n);
@@ -2243,8 +2248,13 @@ impl Backend for ServerBackend {
         }
         let mut total = (0u64, 0u64, 0u64);
         let mut from = start.to_vec();
+        let spanned = self.h.routes.spanned_counts();
         while from.as_slice() < end {
-            let req = |_: &RouteEntry, _| RemoteReq::DocTally { tenant, collection };
+            let req = |e: &RouteEntry, _| RemoteReq::DocTally {
+                tenant,
+                collection,
+                span: crate::routes::count_span(spanned, e),
+            };
             let Ok((e, RemoteReply::DocTally { t: Some((n, bytes, keys)) })) =
                 self.data(&from, true, req)
             else {

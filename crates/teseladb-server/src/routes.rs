@@ -50,6 +50,8 @@ pub struct SharedRoutes {
     archive_ready: Arc<std::sync::atomic::AtomicBool>,
     /// Every node reads collections spread over partitions (D-186).
     partitions: Arc<std::sync::atomic::AtomicBool>,
+    /// Every node reads a count with the span its asker routed it to (007 FR-039, protocol 8).
+    spanned_counts: Arc<std::sync::atomic::AtomicBool>,
     /// The state of each tenant but the default one: its limits, its access list and whether it
     /// is suspended (FR-030, FR-034, FR-035).
     tenants: Published<TenantStates>,
@@ -261,6 +263,16 @@ impl SharedRoutes {
         self.partitions.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Records whether every node reads a count with the span its asker routed it to.
+    pub fn publish_spanned_counts(&self, on: bool) {
+        self.spanned_counts.store(on, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether a count carries the span its asker routed it to: once every node reads it.
+    pub fn spanned_counts(&self) -> bool {
+        self.spanned_counts.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Records whether every node has `--archive-url` (025 FR-060).
     pub fn publish_archive_ready(&self, on: bool) {
         self.archive_ready.store(on, std::sync::atomic::Ordering::Release);
@@ -299,6 +311,13 @@ impl SharedRoutes {
     pub fn entries(&self) -> Vec<RouteEntry> {
         self.table().entries().cloned().map(|e| self.local(e)).collect()
     }
+}
+
+/// The span a count routed by `entry` carries when `spanned` ([`SharedRoutes::spanned_counts`]):
+/// the range's keys as the routes have them; before, none (the range cannot tell routes older
+/// than a split, as in the version before).
+pub fn count_span(spanned: bool, entry: &RouteEntry) -> Option<(Vec<u8>, Vec<u8>)> {
+    spanned.then(|| (entry.start.clone(), entry.end.clone()))
 }
 
 #[cfg(test)]
