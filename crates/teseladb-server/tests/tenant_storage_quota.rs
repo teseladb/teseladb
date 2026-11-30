@@ -87,6 +87,13 @@ fn code(r: &Document) -> Option<i32> {
     }
 }
 
+/// Whether `r` carries the `RetryableError` label.
+#[cfg(target_os = "linux")]
+fn retryable(r: &Document) -> bool {
+    matches!(r.get("errorLabels"), Some(Value::Array(labels))
+        if labels.iter().any(|l| l == &Value::from("RetryableError")))
+}
+
 #[cfg(target_os = "linux")]
 fn errmsg(r: &Document) -> String {
     match r.get("errmsg") {
@@ -252,13 +259,20 @@ fn the_objects_of_the_archive_count_in_the_storage_quota() {
         let n = usage(&nodes[0], "storageBytes");
         (n > 0).then_some(n)
     });
+    // The tenant's switch of the cold tier is off by default (FR-061, FR-079).
+    admin(&nodes[0], &["tenant", "limits", "acme", "--archive", "on"]);
     // A copy without release: the documents stay local and their objects are written too.
     let rule =
         Document::new().with("field", "t").with("afterSeconds", 0_i64).with("release", false);
-    until("the rule", || {
-        let r = c.run("app", Document::new().with("collMod", "ev").with("archive", rule.clone()));
-        ok(&r).then_some(())
+    let mut last = Document::new();
+    let set = (0..600).any(|_| {
+        last = c.run("app", Document::new().with("collMod", "ev").with("archive", rule.clone()));
+        ok(&last) || {
+            std::thread::sleep(Duration::from_millis(50));
+            false
+        }
     });
+    assert!(set, "the rule was refused for 30 s: {last:?}");
     let archived = until("the archive of the five documents", || {
         let r = c.run("app", Document::new().with("collStats", "ev"));
         let Some(Value::Document(a)) = r.get("archive") else { return None };
@@ -284,7 +298,8 @@ fn the_objects_of_the_archive_count_in_the_storage_quota() {
                 Value::Document(d) => Some(d.clone()),
                 _ => None,
             },
-            _ if !ok(&r) => Some(r),
+            // A retryable error (the node has not read the tenant's new limits yet) is tried again.
+            _ if !ok(&r) && !retryable(&r) => Some(r),
             _ => None,
         };
         first.or_else(|| {
