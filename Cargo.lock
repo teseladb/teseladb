@@ -448,6 +448,7 @@ dependencies = [
  "teseladb-meta",
  "teseladb-mql",
  "teseladb-multiraft",
+ "teseladb-objstore",
  "teseladb-raft",
  "teseladb-raftlog",
  "teseladb-range",

@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod client;
+pub mod local;
 pub mod multipart;
 pub mod retry;
 pub mod url;
