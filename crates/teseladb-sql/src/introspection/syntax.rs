@@ -19,8 +19,9 @@
 //!   `json_path_text(document, path)`;
 //! - a function in `FROM` is a derived table: `generate_series(a, b) AS i` gives a row per number, any other
 //!   function one row with its value, under the alias;
-//! - a statement over a table of the catalogue the node never has rows in ([`super::pg_catalog::ALWAYS_EMPTY`]) has
-//!   no rows: the subqueries it would compute per row become NULL (text), and so does a scalar subquery over one,
+//! - a statement over a table of the catalogue the node never has rows in ([`super::pg_catalog::ALWAYS_EMPTY`]),
+//!   written under `pg_catalog`, has no rows: the subqueries it would compute per row become NULL (text), and so
+//!   does a scalar subquery over one,
 //!   which is how psql's correlated subqueries of `\d` and of its policies and publications plan without being
 //!   decorrelated.
 //!
@@ -30,10 +31,10 @@
 use std::ops::ControlFlow;
 
 use teseladb_sqlparse::ast::{
-    AccessExpr, BinaryOperator, CastKind, DataType as SqlType, Expr, FunctionArg, FunctionArgExpr,
-    FunctionArguments, GroupByExpr, JoinOperator, ObjectName, ObjectNamePart, OrderByKind, Query,
-    Select, SelectItem, SetExpr, Statement, Subscript, TableFactor, TableWithJoins,
-    Value as SqlValue, visit_expressions, visit_expressions_mut,
+    AccessExpr, ArrayElemTypeDef, BinaryOperator, CastKind, DataType as SqlType, Expr, FunctionArg,
+    FunctionArgExpr, FunctionArguments, GroupByExpr, JoinOperator, ObjectName, ObjectNamePart,
+    OrderByKind, Query, Select, SelectItem, SetExpr, Statement, Subscript, TableFactor,
+    TableWithJoins, Value as SqlValue, visit_expressions, visit_expressions_mut,
 };
 use teseladb_sqlparse::dialect::Dialect;
 use teseladb_sqlparse::parser::Parser;
@@ -167,33 +168,99 @@ fn names_catalogue_table(name: &ObjectName) -> Option<String> {
     schema_ok.then_some(table)
 }
 
-/// Whether `factor` is a table of the catalogue that never has rows.
+/// Whether `factor` is a table of the catalogue that never has rows. Only under `pg_catalog`, as psql writes them:
+/// written alone, the name is first the session's database's own collection (a user's `pg_policy` has rows), and
+/// the catalogue's only when there is none ([`crate::catalog::StatementCatalog`]), which the text does not tell.
 fn is_empty_table(factor: &TableFactor) -> bool {
     match factor {
-        TableFactor::Table { name, args: None, .. } => {
+        TableFactor::Table { name, args: None, .. } if name.0.len() == 2 => {
             names_catalogue_table(name).is_some_and(|table| ALWAYS_EMPTY.contains(&table.as_str()))
         }
         _ => false,
     }
 }
 
-/// Whether the `FROM` of `select` has no rows: one of its tables, joined by an inner join or a comma, never has rows.
+/// Whether the `FROM` of `select` has no rows: one of its tables, joined by an inner join or a comma, never has rows,
+/// and no right or full join of the same item brings rows of another table without it.
 fn from_is_empty(from: &[TableWithJoins]) -> bool {
     from.iter().any(|item| {
-        is_empty_table(&item.relation)
-            || item.joins.iter().any(|join| {
-                matches!(
-                    join.join_operator,
-                    JoinOperator::Join(_) | JoinOperator::Inner(_) | JoinOperator::CrossJoin(_)
-                ) && is_empty_table(&join.relation)
-            })
+        let keeps_other_rows = item.joins.iter().any(|join| {
+            matches!(
+                join.join_operator,
+                JoinOperator::Right(_)
+                    | JoinOperator::RightOuter(_)
+                    | JoinOperator::FullOuter(_)
+                    | JoinOperator::RightSemi(_)
+                    | JoinOperator::RightAnti(_)
+                    | JoinOperator::OuterApply
+            )
+        });
+        !keeps_other_rows
+            && (is_empty_table(&item.relation)
+                || item.joins.iter().any(|join| {
+                    matches!(
+                        join.join_operator,
+                        JoinOperator::Join(_) | JoinOperator::Inner(_) | JoinOperator::CrossJoin(_)
+                    ) && is_empty_table(&join.relation)
+                }))
     })
 }
 
-/// Whether `query` is a single `SELECT` whose `FROM` has no rows.
+/// Whether `select` gives no rows because its `FROM` has none: without grouping, `HAVING` or an aggregate in its
+/// columns, which over no rows still give one row (`SELECT count(*) FROM empty` is `0`, not nothing).
+fn has_no_rows(select: &Select) -> bool {
+    from_is_empty(&select.from)
+        && select.having.is_none()
+        && matches!(&select.group_by,
+            GroupByExpr::Expressions(exprs, modifiers) if exprs.is_empty() && modifiers.is_empty())
+        && !select.projection.iter().any(|item| match item {
+            SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+                aggregates(expr)
+            }
+            _ => false,
+        })
+}
+
+/// Whether `expr` calls an aggregate outside its subqueries (theirs aggregate their own rows).
+fn aggregates(expr: &Expr) -> bool {
+    let mut outside = expr.clone();
+    let _ = visit_expressions_mut(&mut outside, |inner| {
+        match inner {
+            Expr::Subquery(_) | Expr::Exists { .. } => {
+                *inner = Expr::Value(SqlValue::Null.with_empty_span());
+            }
+            Expr::InSubquery { expr: needle, .. } => {
+                let needle = (**needle).clone();
+                *inner = needle;
+            }
+            _ => {}
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    let known = teseladb_sqlfn::aggregate::all_default_aggregate_functions();
+    visit_expressions(&outside, |inner| match inner {
+        Expr::Function(function)
+            if function.over.is_none()
+                && (function.filter.is_some()
+                    || !function.within_group.is_empty()
+                    || last_part(&function.name).is_some_and(|name| {
+                        known.iter().any(|aggregate| {
+                            aggregate.name() == name
+                                || aggregate.aliases().iter().any(|alias| *alias == name)
+                        })
+                    })) =>
+        {
+            ControlFlow::Break(())
+        }
+        _ => ControlFlow::Continue(()),
+    })
+    .is_break()
+}
+
+/// Whether `query` is a single `SELECT` that gives no rows because its `FROM` has none.
 fn reads_an_empty_table(query: &Query) -> bool {
     match query.body.as_ref() {
-        SetExpr::Select(select) => from_is_empty(&select.from),
+        SetExpr::Select(select) => has_no_rows(select),
         _ => false,
     }
 }
@@ -205,6 +272,38 @@ fn has_subquery(expr: &Expr) -> bool {
         _ => ControlFlow::Continue(()),
     })
     .is_break()
+}
+
+/// Whether `select` has nothing but its columns, its `FROM`, its `WHERE` and, when `distinct` allows it, `DISTINCT`:
+/// the rewrites that build a statement again from those parts would otherwise drop a clause and change its rows.
+fn only_columns_from_and_filter(select: &Select, distinct: bool) -> bool {
+    (distinct || select.distinct.is_none())
+        && select.optimizer_hints.is_empty()
+        && select.top.is_none()
+        && select.exclude.is_none()
+        && select.into.is_none()
+        && select.lateral_views.is_empty()
+        && select.prewhere.is_none()
+        && select.connect_by.is_empty()
+        && matches!(&select.group_by,
+            GroupByExpr::Expressions(exprs, modifiers) if exprs.is_empty() && modifiers.is_empty())
+        && select.cluster_by.is_empty()
+        && select.distribute_by.is_empty()
+        && select.sort_by.is_empty()
+        && select.having.is_none()
+        && select.named_window.is_empty()
+        && select.qualify.is_none()
+}
+
+/// Whether `query` has no clause around its body but `ORDER BY`, `LIMIT` and `OFFSET`.
+fn only_order_and_limit(query: &Query) -> bool {
+    query.with.is_none()
+        && query.fetch.is_none()
+        && query.locks.is_empty()
+        && query.for_clause.is_none()
+        && query.settings.is_none()
+        && query.format_clause.is_none()
+        && query.pipe_operators.is_empty()
 }
 
 /// `x [NOT] IN (SELECT e FROM <functions only>)` as `[NOT] array_has((SELECT array_agg(e) FROM ...), x)`: a set
@@ -222,7 +321,12 @@ fn constant_set(expr: &Expr) -> Option<Expr> {
             is_function_table(&item.relation)
                 && item.joins.iter().all(|join| is_function_table(&join.relation))
         });
-    if !reads_no_table || subquery.order_by.is_some() || subquery.limit_clause.is_some() {
+    if !reads_no_table
+        || subquery.order_by.is_some()
+        || subquery.limit_clause.is_some()
+        || !only_order_and_limit(subquery)
+        || !only_columns_from_and_filter(select, true)
+    {
         return None;
     }
     let [item] = select.projection.as_slice() else {
@@ -235,8 +339,17 @@ fn constant_set(expr: &Expr) -> Option<Expr> {
     let from = select.from.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
     let filter =
         select.selection.as_ref().map_or_else(String::new, |cond| format!(" WHERE {cond}"));
+    let set = format!("FROM {from}{filter}");
     let not = if *negated { "NOT " } else { "" };
-    parsed(&format!("{not}array_has((SELECT array_agg({element}) FROM {from}{filter}), {needle})"))
+    // `IN`'s three values: false over no rows (where array_agg is NULL), NULL for a NULL `x` or when `x` is not
+    // found and the set holds a NULL, else whether `x` is found; `NOT IN` is its negation.
+    parsed(&format!(
+        "{not}(CASE WHEN (SELECT count(*) {set}) = 0 THEN false \
+         WHEN ({needle}) IS NULL THEN NULL \
+         WHEN array_has((SELECT array_agg({element}) {set}), {needle}) THEN true \
+         WHEN (SELECT count(*) - count({element}) {set}) > 0 THEN NULL \
+         ELSE false END)"
+    ))
 }
 
 /// Whether `factor` is a derived table that reads no table: what [`derived_of`] makes of a function in `FROM`.
@@ -270,10 +383,7 @@ fn sorted_by_subquery(query: &Query) -> Option<Query> {
     let SetExpr::Select(select) = query.body.as_ref() else {
         return None;
     };
-    if query.with.is_some() || select.having.is_some() || select.distinct.is_some() {
-        return None;
-    }
-    if !matches!(&select.group_by, GroupByExpr::Expressions(exprs, _) if exprs.is_empty()) {
+    if !only_order_and_limit(query) || !only_columns_from_and_filter(select, false) {
         return None;
     }
     let names: Vec<String> = select
@@ -337,7 +447,7 @@ fn rewrite_body(body: &mut SetExpr) {
 /// A `SELECT` with its functions in `FROM` as derived tables and, when its `FROM` has no rows, its subqueries as
 /// NULL.
 fn rewrite_select(select: &mut Select) {
-    if from_is_empty(&select.from) {
+    if has_no_rows(select) {
         for item in &mut select.projection {
             let expr = match item {
                 SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => expr,
@@ -365,20 +475,33 @@ fn rewrite_select(select: &mut Select) {
 /// A function in `FROM` as the derived table it gives: `generate_series` a row per number, `unnest` a row per
 /// element, any other function one row with its value; the column takes the alias's name (or the function's).
 fn derived_of(factor: &TableFactor) -> Option<TableFactor> {
+    // `WITH ORDINALITY` adds a column, and `LATERAL` reads the tables before it: neither is this derived table.
     let (name, args, alias) = match factor {
-        TableFactor::Table { name, args: Some(args), alias, .. } => (name, &args.args, alias),
-        TableFactor::Function { name, args, alias, .. } => (name, args, alias),
+        TableFactor::Table { name, args: Some(args), alias, with_ordinality: false, .. } => {
+            (name, &args.args, alias)
+        }
+        TableFactor::Function { name, args, alias, lateral: false, with_ordinality: false } => {
+            (name, args, alias)
+        }
         _ => return None,
     };
     let function = last_part(name)?;
-    let alias = alias.as_ref().map_or_else(|| function.clone(), |alias| alias.name.to_string());
+    // `AS t(c)` names the table `t` and its column `c`; more than one column is not a function of one value.
+    let (alias, column) = match alias {
+        None => (function.clone(), function.clone()),
+        Some(alias) => match alias.columns.as_slice() {
+            [] => (alias.name.to_string(), alias.name.to_string()),
+            [column] => (alias.name.to_string(), column.name.to_string()),
+            _ => return None,
+        },
+    };
     let args = args.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
     let value = match function.as_str() {
         "generate_series" => format!("unnest(generate_series({args}))"),
         "unnest" => format!("unnest({args})"),
         _ => format!("{name}({args})"),
     };
-    let sql = format!("SELECT * FROM (SELECT {value} AS {alias}) AS {alias}");
+    let sql = format!("SELECT * FROM (SELECT {value} AS {column}) AS {alias}");
     let mut statements = Parser::parse_sql(&Dialect, &sql).ok()?;
     let Statement::Query(query) = statements.pop()? else {
         return None;
@@ -390,10 +513,17 @@ fn derived_of(factor: &TableFactor) -> Option<TableFactor> {
 }
 
 /// `array(SELECT e FROM ... WHERE ... ORDER BY ...)` as `(SELECT array_agg(e ORDER BY ...) FROM ... WHERE ...)`.
+/// Only that form: a `DISTINCT`, grouping or `LIMIT` would be lost in the aggregate.
 fn array_of(query: &Query) -> Option<Expr> {
     let SetExpr::Select(select) = query.body.as_ref() else {
         return None;
     };
+    if query.limit_clause.is_some()
+        || !only_order_and_limit(query)
+        || !only_columns_from_and_filter(select, false)
+    {
+        return None;
+    }
     let [item] = select.projection.as_slice() else {
         return None;
     };
@@ -471,7 +601,7 @@ fn by_number(inner: &Expr) -> bool {
 /// one of a document is decided on the plan, where its type is known ([`super::values::documents_as_text`]).
 fn cast(inner: &Expr, data_type: &SqlType) -> Option<Expr> {
     let (name, qualified) = match data_type {
-        SqlType::Array(_) => return Some(inner.clone()),
+        SqlType::Array(element) => return array_cast(inner, element, data_type),
         SqlType::Regclass => ("regclass".to_owned(), false),
         SqlType::Char(_) => ("char".to_owned(), false),
         SqlType::Custom(name, _) => (last_part(name)?, name.0.len() > 1),
@@ -500,6 +630,48 @@ fn cast(inner: &Expr, data_type: &SqlType) -> Option<Expr> {
     }
 }
 
+/// A cast to a list type. A text that writes a list (`'{1,2}'::int[]`) is that list, its elements cast as the type
+/// says; any other value keeps a cast whose elements are numbers, dates or booleans (the cast converts them), and
+/// drops one to a list of texts or of the catalogue's types, as its value already is that list.
+fn array_cast(inner: &Expr, element: &ArrayElemTypeDef, data_type: &SqlType) -> Option<Expr> {
+    let (ArrayElemTypeDef::AngleBracket(element)
+    | ArrayElemTypeDef::SquareBracket(element, _)
+    | ArrayElemTypeDef::Qualified(element, _)) = element;
+    let texts = matches!(
+        element.as_ref(),
+        SqlType::Text
+            | SqlType::TinyText
+            | SqlType::MediumText
+            | SqlType::LongText
+            | SqlType::String(_)
+            | SqlType::Char(_)
+            | SqlType::Character(_)
+            | SqlType::CharVarying(_)
+            | SqlType::CharacterVarying(_)
+            | SqlType::Varchar(_)
+            | SqlType::Nvarchar(_)
+            | SqlType::Custom(..)
+            | SqlType::Regclass
+    );
+    if let Some(list) = list_literal_of_texts(inner) {
+        return if texts { parsed(&list) } else { parsed(&format!("CAST({list} AS {data_type})")) };
+    }
+    texts.then(|| inner.clone())
+}
+
+/// A text that writes a list in the protocol's form (`'{1,2}'`) as the list of its elements as texts.
+fn list_literal_of_texts(expr: &Expr) -> Option<String> {
+    let Expr::Value(value) = expr else { return None };
+    let SqlValue::SingleQuotedString(text) = &value.value else { return None };
+    let inner = text.strip_prefix('{')?.strip_suffix('}')?;
+    let elements: Vec<String> = if inner.trim().is_empty() {
+        Vec::new()
+    } else {
+        inner.split(',').map(|element| quoted(element.trim())).collect()
+    };
+    Some(format!("make_array({})", elements.join(", ")))
+}
+
 /// A call of `name` (written `written`) with `args`, when it is one the introspection writes differently.
 fn call(written: &ObjectName, name: &str, args: &[FunctionArg]) -> Option<Expr> {
     let texts: Vec<String> = args.iter().map(ToString::to_string).collect();
@@ -511,16 +683,19 @@ fn call(written: &ObjectName, name: &str, args: &[FunctionArg]) -> Option<Expr> 
             | "has_any_column_privilege"
             | "has_database_privilege",
             3,
-        ) => with(&texts[1..]),
+        ) if names_the_sessions_user(&args[0]) => with(&texts[1..]),
         ("pg_get_expr", 3) => with(&texts[..2]),
         ("pg_get_constraintdef", 2) | ("pg_get_indexdef", 3) => with(&texts[..1]),
-        // The lists of the node start at 1; an empty list has no bounds.
-        ("array_lower", 2) => {
-            parsed(&format!("CASE WHEN array_length({0}, 1) > 0 THEN 1 END", texts[0]))
-        }
+        // The lists of the node start at 1 and have one dimension: an empty list, or another dimension, has no
+        // bounds.
+        ("array_lower", 2) => parsed(&format!(
+            "CASE WHEN ({1}) = 1 AND array_length({0}, 1) > 0 THEN 1 END",
+            texts[0], texts[1]
+        )),
         ("array_upper", 2) => parsed(&format!(
-            "CASE WHEN array_length({0}, 1) > 0 THEN CAST(array_length({0}, 1) AS BIGINT) END",
-            texts[0]
+            "CASE WHEN ({1}) = 1 AND array_length({0}, 1) > 0 \
+             THEN CAST(array_length({0}, 1) AS BIGINT) END",
+            texts[0], texts[1]
         )),
         ("_pg_expandarray", 1) if names_information_schema(written) => {
             parsed(&format!("unnest(pg_expandarray({}))", texts[0]))
@@ -528,6 +703,18 @@ fn call(written: &ObjectName, name: &str, args: &[FunctionArg]) -> Option<Expr> 
         ("format", n) if n >= 1 => format_call(args),
         _ => None,
     }
+}
+
+/// Whether `arg` names the session's user (`current_user`, `session_user`, `current_role`; `user` is already
+/// `current_user`): the node answers the privilege functions for that user only, so another user is not dropped.
+fn names_the_sessions_user(arg: &FunctionArg) -> bool {
+    let FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Function(function))) = arg else {
+        return false;
+    };
+    matches!(function.args, FunctionArguments::None)
+        && last_part(&function.name).is_some_and(|name| {
+            matches!(name.as_str(), "current_user" | "session_user" | "current_role")
+        })
 }
 
 /// Whether `name` is written alone or under `information_schema`.
@@ -646,6 +833,28 @@ mod tests {
     }
 
     #[test]
+    fn a_privilege_function_for_another_user_is_not_answered_for_the_sessions() {
+        let sql = "SELECT has_table_privilege('someone_else', 't', 'select')";
+        assert_eq!(normalized(sql), written(sql));
+        assert_eq!(
+            normalized("SELECT has_schema_privilege(session_user, 's', 'usage')"),
+            written("SELECT has_schema_privilege('s', 'usage')")
+        );
+    }
+
+    #[test]
+    fn the_bounds_of_a_list_are_those_of_its_only_dimension() {
+        assert_eq!(
+            normalized("SELECT array_lower(a, 1), array_upper(a, 2) FROM t"),
+            written(
+                "SELECT CASE WHEN (1) = 1 AND array_length(a, 1) > 0 THEN 1 END, \
+                 CASE WHEN (2) = 1 AND array_length(a, 1) > 0 \
+                 THEN CAST(array_length(a, 1) AS BIGINT) END FROM t"
+            )
+        );
+    }
+
+    #[test]
     fn format_is_the_concatenation_it_gives() {
         assert_eq!(
             normalized("SELECT FORMAT('\"%s\".\"%s\"', a, b)"),
@@ -659,6 +868,27 @@ mod tests {
     fn an_array_cast_is_dropped_and_user_is_the_sessions_user() {
         assert_eq!(normalized("SELECT array[$1]::text[]"), written("SELECT ARRAY[$1]"));
         assert_eq!(normalized("SELECT user"), written("SELECT current_user"));
+    }
+
+    #[test]
+    fn a_cast_to_a_list_of_numbers_converts_and_a_written_list_is_a_list() {
+        // The cast converts the elements: dropping it would leave texts, or the text itself.
+        let numbers = "SELECT CAST(a AS INT[]) FROM t";
+        assert_eq!(normalized(numbers), written(numbers));
+        assert_eq!(
+            normalized("SELECT '{1,2}'::int[], '{a,b}'::text[]"),
+            written("SELECT CAST(make_array('1', '2') AS INT[]), make_array('a', 'b')")
+        );
+    }
+
+    #[test]
+    fn a_function_in_from_keeps_its_column_alias_and_ordinality() {
+        assert_eq!(
+            normalized("SELECT n FROM generate_series(1, 2) AS g(n)"),
+            written("SELECT n FROM (SELECT unnest(generate_series(1, 2)) AS n) AS g")
+        );
+        let ordinality = "SELECT * FROM generate_series(1, 2) WITH ORDINALITY AS g(n, o)";
+        assert_eq!(normalized(ordinality), written(ordinality));
     }
 
     #[test]
@@ -682,9 +912,17 @@ mod tests {
                  string_to_array('a,b', ',') s) THEN true END"
             ),
             written(
-                "SELECT 1 FROM t WHERE CASE WHEN array_has((SELECT array_agg(trim(s[i])) FROM \
+                "SELECT 1 FROM t WHERE CASE WHEN (CASE \
+                 WHEN (SELECT count(*) FROM (SELECT unnest(generate_series(1, 2)) AS i) AS i, \
+                 (SELECT string_to_array('a,b', ',') AS s) AS s) = 0 THEN false \
+                 WHEN (x) IS NULL THEN NULL \
+                 WHEN array_has((SELECT array_agg(trim(s[i])) FROM \
                  (SELECT unnest(generate_series(1, 2)) AS i) AS i, \
-                 (SELECT string_to_array('a,b', ',') AS s) AS s), x) THEN true END"
+                 (SELECT string_to_array('a,b', ',') AS s) AS s), x) THEN true \
+                 WHEN (SELECT count(*) - count(trim(s[i])) FROM \
+                 (SELECT unnest(generate_series(1, 2)) AS i) AS i, \
+                 (SELECT string_to_array('a,b', ',') AS s) AS s) > 0 THEN NULL \
+                 ELSE false END) THEN true END"
             )
         );
         assert_eq!(
@@ -706,10 +944,86 @@ mod tests {
         );
         assert_eq!(
             normalized(
-                "SELECT p.polname, array(SELECT rolname FROM pg_roles WHERE oid = ANY(p.polroles)) FROM pg_policy p"
+                "SELECT p.polname, array(SELECT rolname FROM pg_roles WHERE oid = ANY(p.polroles)) FROM pg_catalog.pg_policy p"
             ),
-            written("SELECT p.polname, CAST(NULL AS TEXT) FROM pg_policy p")
+            written("SELECT p.polname, CAST(NULL AS TEXT) FROM pg_catalog.pg_policy p")
         );
+    }
+
+    #[test]
+    fn a_constant_not_in_set_keeps_the_three_values_of_not_in() {
+        // Over no rows `x NOT IN (...)` is true (array_agg would be NULL); with a NULL in the set and `x` not in it,
+        // NULL; for a NULL `x`, NULL. The CASE says each before array_has is asked.
+        let got = normalized(
+            "SELECT 1 FROM t WHERE a OR b NOT IN (SELECT s FROM \
+             (SELECT unnest(generate_series(1, 0)) AS s) AS s)",
+        );
+        let set = "FROM (SELECT unnest(generate_series(1, 0)) AS s) AS s";
+        assert_eq!(
+            got,
+            written(&format!(
+                "SELECT 1 FROM t WHERE a OR NOT (CASE WHEN (SELECT count(*) {set}) = 0 THEN false \
+                 WHEN (b) IS NULL THEN NULL WHEN array_has((SELECT array_agg(s) {set}), b) THEN true \
+                 WHEN (SELECT count(*) - count(s) {set}) > 0 THEN NULL ELSE false END)"
+            ))
+        );
+    }
+
+    #[test]
+    fn a_rewrite_that_would_drop_a_clause_leaves_the_statement_as_it_is() {
+        // `array(...)` with DISTINCT, grouping or LIMIT: array_agg would take every row.
+        for sql in [
+            "SELECT array(SELECT DISTINCT a FROM t)",
+            "SELECT array(SELECT a FROM t GROUP BY a)",
+            "SELECT array(SELECT a FROM t ORDER BY a LIMIT 3)",
+            "SELECT array(SELECT a FROM t ORDER BY a FETCH FIRST 3 ROWS ONLY)",
+            "SELECT array(WITH w AS (SELECT 1 AS a) SELECT a FROM w)",
+        ] {
+            assert_eq!(normalized(sql), written(sql), "{sql}");
+        }
+        // A sort by a subquery: FETCH FIRST and QUALIFY would be lost in the wrapping select.
+        for sql in [
+            "SELECT a AS x FROM t ORDER BY (SELECT 1) FETCH FIRST 1 ROWS ONLY",
+            "SELECT a AS x FROM t QUALIFY row_number() OVER (ORDER BY a) = 1 ORDER BY (SELECT 1)",
+        ] {
+            assert_eq!(normalized(sql), written(sql), "{sql}");
+        }
+        // A set that reads no table, grouped: the grouping would be lost in array_agg.
+        let grouped = "SELECT 1 FROM t WHERE CASE WHEN x IN (SELECT s FROM \
+                       (SELECT unnest(generate_series(1, 2)) AS s) AS s GROUP BY s HAVING count(*) > 1) \
+                       THEN true END";
+        assert_eq!(normalized(grouped), written(grouped));
+    }
+
+    #[test]
+    fn an_aggregate_or_an_outer_join_over_an_empty_catalogue_table_keeps_its_subqueries() {
+        // Over no rows, an aggregate still gives one row: `count(*)` is 0, not NULL.
+        let scalar = "SELECT a.k, (SELECT count(*) FROM pg_catalog.pg_inherits i WHERE i.inhrelid = a.k) FROM a";
+        assert_eq!(normalized(scalar), written(scalar));
+        let outer = "SELECT count(*), (SELECT max(x) FROM t) FROM pg_catalog.pg_policy p";
+        assert_eq!(normalized(outer), written(outer));
+        let filtered =
+            "SELECT (SELECT max(v) FILTER (WHERE v > 0) FROM pg_catalog.pg_enum e) FROM a";
+        assert_eq!(normalized(filtered), written(filtered));
+        // A right or full join brings the rows of the other table.
+        let right = "SELECT (SELECT 1 FROM t WHERE t.k = a.k) FROM pg_catalog.pg_policy p RIGHT JOIN a ON p.k = a.k";
+        assert_eq!(normalized(right), written(right));
+        let full = "SELECT (SELECT 1 FROM t WHERE t.k = a.k) FROM pg_catalog.pg_policy p FULL JOIN a ON p.k = a.k";
+        assert_eq!(normalized(full), written(full));
+        // An aggregate inside the subquery does not make the outer statement give a row.
+        assert_eq!(
+            normalized("SELECT (SELECT count(*) FROM t) FROM pg_catalog.pg_policy p"),
+            written("SELECT CAST(NULL AS TEXT) FROM pg_catalog.pg_policy p")
+        );
+    }
+
+    #[test]
+    fn a_table_named_like_an_empty_catalogue_table_without_its_schema_keeps_its_subqueries() {
+        // Written alone, `pg_policy` is first the session database's own collection, which may have rows.
+        let sql = "SELECT p.a, (SELECT max(x) FROM t WHERE t.k = p.k) FROM pg_policy p";
+        assert_eq!(normalized(sql), written(sql));
+        let scalar = "SELECT (SELECT d.v FROM pg_attrdef d WHERE d.k = a.k) FROM a";
+        assert_eq!(normalized(scalar), written(scalar));
     }
 
     #[test]
