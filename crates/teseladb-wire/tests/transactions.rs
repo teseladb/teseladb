@@ -394,6 +394,66 @@ fn a_statement_reaches_the_node_for_the_archive_and_the_sql_and_runs_no_sql_stat
     assert!(m.sql_interrupts.is_empty(), "no statement ran");
 }
 
+/// A statement's backend hands the node the checks of the running operation, the cluster's layout
+/// and version, its clock and its logins: none is answered with the trait's default inside a
+/// transaction (006 FR-012, D-153, 007 FR-027, 008 FR-013, 013 FR-025).
+#[test]
+fn a_statement_reaches_the_node_for_its_checks_layout_clock_and_logins() {
+    use teseladb_wire::commands::LdapLogin;
+    use teseladb_wire::commands::txn::run_in_txn;
+    let mut m = node();
+    m.ordered_ids = true;
+    m.fcv_limit = Some("8.0".to_owned());
+    m.committed = Some(Hlc { physical: 5, logical: 0 });
+    m.ldap = vec![("alice".to_owned(), b"pw".to_vec())];
+    m.sts = Some((200, Vec::new()));
+    let (asked, barriers) = (m.asked.get(), m.barriers);
+    let shared = std::mem::take(&mut m.shared);
+    let cmd = stmt(find(), 10, 1, true);
+    let f = fields("find", &cmd).unwrap().unwrap();
+    let r = run_in_txn(&mut m, &shared, ("find", DB, &cmd), f, |b| {
+        assert!(b.interrupted().is_ok());
+        assert!(b.ordered_ids().unwrap(), "the cluster's layout, not the hash bucket");
+        assert_eq!(b.fcv_limit().unwrap().as_deref(), Some("8.0"));
+        assert!(b.catalog_barrier().is_ok());
+        assert_eq!(b.last_commit(), Some(Hlc { physical: 5, logical: 0 }));
+        b.observe_mark(Hlc { physical: 7, logical: 0 });
+        assert_eq!(b.ldap_login("alice", b"pw").unwrap(), LdapLogin::LoggedIn);
+        let req = teseladb_auth::aws::StsRequest {
+            headers: Vec::new(),
+            body: teseladb_auth::aws::STS_BODY,
+        };
+        assert_eq!(b.aws_sts(&req).unwrap().0, 200);
+        None
+    });
+    assert_eq!(r, None);
+    m.shared = shared;
+    assert!(m.asked.get() > asked, "the node heard the operation's check");
+    assert_eq!(m.barriers, barriers + 1);
+    assert!(m.observed.contains(&Hlc { physical: 7, logical: 0 }));
+    assert_eq!(m.sts_requests.len(), 1);
+}
+
+/// A collection a transaction creates by writing takes the cluster's layout of its documents in
+/// `_id` order, as one created outside a transaction (D-153).
+#[test]
+fn a_collection_created_in_a_transaction_keeps_the_cluster_s_layout() {
+    let mut m = node();
+    m.ordered_ids = true;
+    assert!(ok(&run(&mut m, DB, stmt(insert_into("fresh", 1), 11, 1, true))));
+    assert!(ok(&run(&mut m, "admin", end("commitTransaction", 11, 1))));
+    assert_eq!(listed(&mut m, "fresh"), 1);
+    let ns = teseladb_meta::catalog::Namespace { db: DB.into(), coll: "fresh".into() };
+    let entry = m.collection(&ns).unwrap().expect("created");
+    let options = teseladb_bson::RawDoc::from_bytes(&entry.options).unwrap();
+    let options = Document::from(options);
+    assert_eq!(
+        options.get(teseladb_meta::catalog::ORDERED_IDS),
+        Some(&Value::Boolean(true)),
+        "{options:?}"
+    );
+}
+
 /// A commit whose answer is lost says so with `UnknownTransactionCommitResult`, and the driver's
 /// next commit gets the result.
 #[test]

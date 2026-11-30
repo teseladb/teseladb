@@ -2444,6 +2444,81 @@ impl Backend for TxnBackend<'_> {
     fn rotate_certificates(&mut self, message: Option<&str>) -> Result<(), CommandError> {
         self.inner.rotate_certificates(message)
     }
+
+    /// The operation's `maxTimeMS` and `killOp` stop a statement's work in memory, and the node
+    /// gives its shard back here (005 FR-035, 006 FR-012), inside a transaction as outside one.
+    fn interrupted(&self) -> Result<(), CommandError> {
+        self.inner.interrupted()
+    }
+
+    fn catalog_barrier(&mut self) -> Result<(), CommandError> {
+        self.inner.catalog_barrier()
+    }
+
+    fn fcv_limit(&mut self) -> Result<Option<String>, CommandError> {
+        self.inner.fcv_limit()
+    }
+
+    /// A collection a transaction creates takes the layout of the cluster, as one created outside
+    /// it (D-153).
+    fn ordered_ids(&mut self) -> Result<bool, CommandError> {
+        self.inner.ordered_ids()
+    }
+
+    fn audit_event(&mut self, atype: teseladb_auth::audit::AuditType, param: Document) {
+        self.inner.audit_event(atype, param);
+    }
+
+    fn set_deadline(&mut self, at_ms: Option<u64>) {
+        self.inner.set_deadline(at_ms);
+    }
+
+    fn observe_mark(&mut self, mark: Hlc) {
+        self.inner.observe_mark(mark);
+    }
+
+    fn last_commit(&self) -> Option<Hlc> {
+        self.inner.last_commit()
+    }
+
+    fn ldap_login(
+        &mut self,
+        user: &str,
+        password: &[u8],
+    ) -> Result<super::LdapLogin, CommandError> {
+        self.inner.ldap_login(user, password)
+    }
+
+    fn ldap_groups(&mut self, user: &str) -> Result<Option<Vec<RoleName>>, CommandError> {
+        self.inner.ldap_groups(user)
+    }
+
+    fn kerberos_keys(&self) -> Vec<teseladb_auth::kerberos::ServiceKey> {
+        self.inner.kerberos_keys()
+    }
+
+    fn oidc_providers(&self) -> teseladb_auth::oidc::Providers {
+        self.inner.oidc_providers()
+    }
+
+    fn oidc_keys(
+        &mut self,
+        issuer: &str,
+        refresh: bool,
+    ) -> Result<teseladb_auth::oidc::KeySet, CommandError> {
+        self.inner.oidc_keys(issuer, refresh)
+    }
+
+    fn aws_sts_url(&self) -> String {
+        self.inner.aws_sts_url()
+    }
+
+    fn aws_sts(
+        &mut self,
+        req: &teseladb_auth::aws::StsRequest,
+    ) -> Result<(u16, Vec<u8>), CommandError> {
+        self.inner.aws_sts(req)
+    }
 }
 
 #[cfg(test)]
