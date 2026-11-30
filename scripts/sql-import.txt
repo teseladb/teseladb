@@ -2,3 +2,6 @@
 plan-and-operators 7e7ae72a820e2bf87da1205b96639fba334ed2f7 56.0.0
 columns-and-file-format b391e5af7dff9f6909af45c01f7dddb68ba08c0f 60.1.0
 parser 85b1a6f2223bf95d98cf1bc504971abd191dc869 0.63.0
+# Later fixes of the parser's original ported by hand (025 FR-017, T216): the quoted word of a token and the hex,
+# byte and raw string literals written back with their quote doubled, and '._' after a word read across whitespace.
+parser-fixes 23f188212cf837e380d7b765e80435fe0e79f181 0.64.0

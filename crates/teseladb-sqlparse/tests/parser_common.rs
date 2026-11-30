@@ -8770,3 +8770,109 @@ fn parse_function_arg_call_chain_no_exponential_blowup() {
     rx.recv_timeout(Duration::from_secs(5))
         .expect("parser should reject this quickly, not loop exponentially");
 }
+
+#[test]
+fn test_byte_and_raw_string_quote_escaping() {
+    let generic = all_dialects();
+    generic.verified_stmt("SELECT B''''");
+    generic.verified_stmt("SELECT B'it''s'");
+    generic.verified_stmt("SELECT B\"\"\"\"");
+    generic.verified_stmt(r#"SELECT B"it""s""#);
+    generic.verified_stmt("SELECT R'it''s'");
+    generic.verified_stmt(r#"SELECT R"it""s""#);
+    generic.verified_stmt("SELECT COUNSELECT AS name, B''''");
+
+    let err = generic.parse_sql_statements("SELECT B'unterminated").unwrap_err();
+    assert_eq!(
+        ParserError::TokenizerError(
+            "Unterminated string literal at Line: 1, Column: 9".to_string()
+        ),
+        err
+    );
+}
+
+#[test]
+fn parse_bitstring_literal_escaping() {
+    all_dialects().verified_stmt("SELECT B''''");
+    all_dialects().verified_stmt("SELECT B'it''s'");
+}
+
+#[test]
+fn parse_hex_string_literal_display_escaping() {
+    all_dialects().verified_stmt("SELECT X''''");
+    all_dialects().verified_stmt("SELECT X'ab''cd'");
+    all_dialects().one_statement_parses_to("SELECT x'''' N", "SELECT X'''' AS N");
+}
+
+#[test]
+fn parse_period_underscore_after_whitespace() {
+    let dialects = all_dialects_where(|d| d.is_identifier_start('_'));
+    dialects.verified_stmt("SELECT t._a FROM t");
+    dialects.one_statement_parses_to("SELECT t ._a FROM t", "SELECT t._a FROM t");
+    dialects.one_statement_parses_to("SELECT t . _a FROM t", "SELECT t._a FROM t");
+
+    let no_expression =
+        || ParserError::ParserError("Expected: an expression, found: .".to_string());
+    for (sql, error) in [
+        ("SELECT ._abc", no_expression()),
+        ("SELECT ._123", no_expression()),
+        (
+            "SELECT 1 ._a",
+            ParserError::TokenizerError(
+                "Unexpected character '_' at Line: 1, Column: 10".to_string(),
+            ),
+        ),
+    ] {
+        assert_eq!(dialects.parse_sql_statements(sql), Err(error), "{sql}");
+    }
+}
+
+#[test]
+fn tokenize_long_whitespace_run_completes() {
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+    use teseladb_sqlparse::tokenizer::Tokenizer;
+
+    let request_id = "tokenize-long-whitespace-run";
+    let timeout = Duration::from_secs(5);
+    let sql = format!("SELECT{}t._a FROM t", " ".repeat(1024 * 1024));
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let result = Tokenizer::new(&Dialect, &sql).tokenize_with_location().map(drop);
+        let _ = tx.send((request_id, result));
+    });
+
+    let (response_id, result) =
+        rx.recv_timeout(timeout).expect("tokenizer exceeded the whitespace-run deadline");
+    assert_eq!(response_id, request_id);
+    result.expect("whitespace-separated qualified name should tokenize");
+}
+
+#[test]
+fn tokenize_long_whitespace_run_in_comment_hint_completes() {
+    use core::time::Duration;
+    use std::sync::mpsc;
+    use std::thread;
+    use teseladb_sqlparse::tokenizer::Tokenizer;
+
+    let request_id = "tokenize-long-whitespace-run-in-comment-hint";
+    let timeout = Duration::from_secs(5);
+    let sql = format!("SELECT /*!{}t ._a */ FROM t", " ".repeat(1024 * 1024));
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let result = Tokenizer::new(&Dialect, &sql).tokenize_with_location().map(drop);
+        let _ = tx.send((request_id, result));
+    });
+
+    let (response_id, result) =
+        rx.recv_timeout(timeout).expect("hint tokenizer exceeded the whitespace-run deadline");
+    assert_eq!(response_id, request_id);
+    result.expect("whitespace-separated qualified name in hint should tokenize");
+}
+
+#[test]
+fn parse_qualified_underscore_column_from_comment_hint() {
+    all_dialects()
+        .one_statement_parses_to("SELECT t /*!50110 ._col */ FROM t", "SELECT t._col FROM t");
+}
