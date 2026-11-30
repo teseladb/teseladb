@@ -355,6 +355,7 @@ name = "teseladb-rest"
 version = "0.1.0"
 dependencies = [
  "teseladb-bson",
+ "teseladb-columns",
  "teseladb-hash",
  "teseladb-http",
  "teseladb-json",

@@ -42,6 +42,18 @@ fn read_all(bytes: &[u8]) {
     }
 }
 
+/// The validation of an array refuses, without a panic, offsets that are not whole values.
+#[test]
+fn offsets_of_a_partial_value_are_an_error_of_the_validation() {
+    use teseladb_columns::buffer::Buffer;
+    use teseladb_columns::data::ArrayData;
+    use teseladb_columns::schema::DataType;
+    let offsets = Buffer::from(vec![0u8, 0, 0, 0, 1, 0, 0, 0, 7]);
+    let values = Buffer::from(b"a".to_vec());
+    let got = ArrayData::try_new(DataType::Utf8, 1, None, 0, vec![offsets, values], Vec::new());
+    assert!(got.is_err());
+}
+
 #[test]
 fn damaged_streams_give_a_batch_or_an_error() {
     let good = stream();
