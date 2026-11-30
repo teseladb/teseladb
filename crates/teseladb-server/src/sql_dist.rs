@@ -32,6 +32,7 @@ use teseladb_meta::catalog::Namespace;
 use teseladb_raftlog::Disk;
 use teseladb_range::read::ReadConcern;
 use teseladb_router::read_pref::{Coordinator, ReadPreference};
+use teseladb_router::table::RouteEntry;
 use teseladb_sql::catalog::TableName;
 use teseladb_sql::explain::AnalyzeCounters;
 use teseladb_sqlexec::budget::Budget;
@@ -137,6 +138,39 @@ pub struct Placement {
     /// Whether every node of the cluster reads chained keyed stages (025 FR-043, protocol 9): only then the cut
     /// opens stages fed by stages.
     stage_chains: bool,
+    /// Of a statement that reads the learners of non-voting nodes (025 FR-081): what places a leaf fragment whose
+    /// learner's node was lost on another learner of its tags (FR-055).
+    learners: Option<LearnerReads>,
+}
+
+/// What a statement that reads the learners of non-voting nodes (025 FR-081) asked, kept to place a leaf fragment
+/// whose learner's node was lost during it on another learner (FR-055), as its placement chose the first.
+#[derive(Debug, Clone)]
+struct LearnerReads {
+    pref: Option<ReadPreference>,
+    non_voting: Arc<Vec<NodeId>>,
+    tags: Arc<NodeTags>,
+}
+
+impl LearnerReads {
+    /// The learner of range `e` (its learners `learners`) that `usable` lets run a leaf fragment of a statement its
+    /// coordinator `me` runs; `None` when none is left.
+    fn node_for(
+        &self,
+        me: NodeId,
+        (e, learners): (&RouteEntry, &[NodeId]),
+        usable: impl Fn(NodeId) -> bool,
+    ) -> Option<NodeId> {
+        let own = self.tags.get(&me).map_or(&[][..], Vec::as_slice);
+        let ask = replica::LearnerAsk {
+            here: Coordinator { node: me, non_voting: self.non_voting.contains(&me), tags: own },
+            pref: self.pref.as_ref(),
+            linearizable: false,
+            non_voting: self.non_voting.as_slice(),
+            tags: &self.tags,
+        };
+        replica::learner_left(&ask, e, learners, usable)
+    }
 }
 
 impl Placement {
@@ -336,6 +370,12 @@ pub fn placement(backend: &mut ServerBackend, job: &SqlJob) -> Result<Placement,
         tags: &all_tags,
     };
     let learners = ask.applies().then_some(&ask);
+    // Kept to place a leaf whose learner is lost during the statement on another learner (FR-055).
+    let learner_reads = learners.map(|_| LearnerReads {
+        pref: pref.clone(),
+        non_voting: Arc::clone(&non_voting),
+        tags: Arc::clone(&all_tags),
+    });
     // `linearizable` reads the leaders whatever the preference (FR-081).
     let prefer = replica::replica_preference(pref.as_ref(), linearizable);
     let mut tables = BTreeMap::new();
@@ -403,6 +443,7 @@ pub fn placement(backend: &mut ServerBackend, job: &SqlJob) -> Result<Placement,
         routes: backend.routes().clone(),
         prefer: pref.filter(|_| replica.is_some()).map(|p| (p, Arc::clone(&all_tags))),
         stage_chains: backend.routes().stage_chains(),
+        learners: learner_reads,
     })
 }
 
@@ -488,6 +529,9 @@ struct Hub {
     starts: BTreeMap<u32, Vec<u8>>,
     /// With a read preference that reads replicas: the preference and the nodes' tags.
     prefer: Option<(ReadPreference, Arc<NodeTags>)>,
+    /// Of a statement that reads the learners of non-voting nodes: what places a leaf whose learner was lost on
+    /// another learner (025 FR-055, FR-081).
+    learners: Option<LearnerReads>,
     /// The fragments and partitions that ended well, with the counters their `SqlEnd` carried: `None` from a node
     /// that sends none (FR-039).
     ends: BTreeMap<u32, Option<RemoteCounters>>,
@@ -520,17 +564,28 @@ struct Retry<'a> {
     /// The node of each fragment's current attempt, the one that failed or was lost.
     senders: &'a BTreeMap<u32, NodeId>,
     prefer: Option<&'a (ReadPreference, Arc<NodeTags>)>,
+    /// Of a statement that reads learners (025 FR-081).
+    learners: Option<&'a LearnerReads>,
 }
 
 impl Retry<'_> {
-    /// The node that runs the next attempt of `fragment`. Of a statement that reads replicas (T074b): another replica
-    /// its preference picks, the leader only under `secondaryPreferred` or `nearest` when no replica is left
+    /// The node that runs the next attempt of `fragment`. Of a statement that reads the learners of non-voting nodes
+    /// (FR-081): another learner of its tags, when one is left. Of a statement that reads replicas (T074b): another
+    /// replica its preference picks, the leader only under `secondaryPreferred` or `nearest` when no replica is left
     /// ([`replica::retry_replica`]). Else its range's leader as the routing table knows it, or another of its
     /// voters. Never a node lost during the statement.
     fn node_for(&self, fragment: u32) -> Option<NodeId> {
         let entry = self.routes.lookup(self.starts.get(&fragment)?)?;
+        let failed = self.senders.get(&fragment).copied().unwrap_or(NodeId(0));
+        // Of a statement that reads learners: another learner of its tags, not the one that failed or a lost one.
+        if let Some(reads) = self.learners {
+            let learners = self.routes.learners(entry.group);
+            let usable = |node: NodeId| node != failed && !self.gone.contains(&node);
+            if let Some(node) = reads.node_for(self.me, (&entry, &learners), usable) {
+                return Some(node);
+            }
+        }
         if let Some((pref, tags)) = self.prefer {
-            let failed = self.senders.get(&fragment).copied().unwrap_or(NodeId(0));
             return replica::retry_replica(pref, &entry, (self.me, tags), self.gone, failed);
         }
         // The choice is the simulator's too (`teseladb_sqlexec::attempt_node`).
@@ -703,6 +758,7 @@ impl Hub {
             gone: &self.lost,
             senders: &self.senders,
             prefer: self.prefer.as_ref(),
+            learners: self.learners.as_ref(),
         };
         let leader_of = |fragment: u32| retry.node_for(fragment);
         let out = self.coordination.on_frame(from, &frame, &leader_of);
@@ -737,6 +793,7 @@ impl Hub {
                 gone: &self.lost,
                 senders: &self.senders,
                 prefer: self.prefer.as_ref(),
+                learners: self.learners.as_ref(),
             };
             let leader_of = |fragment: u32| retry.node_for(fragment);
             let out = self.coordination.node_down(node, &leader_of);
@@ -838,8 +895,8 @@ struct StageTree {
 }
 
 /// The fragments of the leaves of a keyed cut's last stage opened again, as pairs (old, new): fragment `k` of input
-/// `i` of `old` with fragment `k` of input `i` of `new`, which replaces it. A leaf reads the same ranges in every opening, so
-/// the dynamic filters the old one had hold for the new one.
+/// `i` of `old` with fragment `k` of input `i` of `new`, which replaces it. A leaf reads the same ranges in every
+/// opening, so the dynamic filters the old one had hold for the new one.
 fn replaced_fragments(
     old: &[std::ops::Range<u32>],
     new: &[std::ops::Range<u32>],
@@ -927,13 +984,22 @@ impl Hub {
         Ok(exchange)
     }
 
-    /// The node that runs a fragment of `range`: the one placed, or, when that one was lost during the statement, its
-    /// range's leader as the routing table knows it now, or another of its voters (FR-055).
+    /// The node that runs a fragment of `range`: the one placed, or, when that one was lost during the statement,
+    /// another learner of the statement's tags when it reads learners (FR-081), else its range's leader as the routing
+    /// table knows it now, or another of its voters (FR-055).
     fn range_node(&self, range: &RangePlace) -> Option<NodeId> {
         if !self.lost.contains(&range.node) {
             return Some(range.node);
         }
         let entry = self.routes.lookup(&range.start)?;
+        // Of a statement that reads learners: another learner of its tags before the leader (FR-081).
+        if let Some(reads) = &self.learners {
+            let learners = self.routes.learners(entry.group);
+            let usable = |node: NodeId| !self.lost.contains(&node);
+            if let Some(node) = reads.node_for(self.me, (&entry, &learners), usable) {
+                return Some(node);
+            }
+        }
         teseladb_sqlexec::attempt_node::next_attempt_node(
             entry.leader_hint,
             &entry.voters,
@@ -1798,6 +1864,7 @@ fn open_in(
         ends: BTreeMap::new(),
         filters: BTreeMap::new(),
         keyed_bounds: Vec::new(),
+        learners: placement.learners.clone(),
     }));
     let mut spread = Spread {
         local: scans,
