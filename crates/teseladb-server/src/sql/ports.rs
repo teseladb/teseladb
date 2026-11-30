@@ -1114,6 +1114,29 @@ mod tests {
     }
 
     #[test]
+    fn the_description_of_a_statement_with_repeated_aliases_names_its_columns_as_its_rows() {
+        // The BI port's `Describe` and Flight SQL's schema plan `describe_text` of the statement: its names are
+        // those the rows come with (`contracts/sql-command.md`, the suffix of a repeated name).
+        use teseladb_sql::catalog::StatementCatalog;
+        use teseladb_sql::session::{Answer, Session};
+        use teseladb_sql::vars::Vars;
+        let mut session = Session::new(Vars::new(Vec::new()).expect("no start values"));
+        let names = |session: &mut Session, sql: &str| -> Vec<String> {
+            let statement = session.analyse(sql).expect("analysed").remove(0);
+            match session.run(&statement, &StatementCatalog::new("shop"), &[]).expect(sql) {
+                Answer::Plan(plan) => {
+                    plan.schema().fields().iter().map(|f| f.name().clone()).collect()
+                }
+                other => panic!("{other:?}"),
+            }
+        };
+        let sql = "SELECT 1 AS n, 2 AS n, 3 AS m";
+        let described = names(&mut session, &describe_text(sql));
+        assert_eq!(described, ["n", "n_2", "m"]);
+        assert_eq!(described, names(&mut session, sql), "the rows' names");
+    }
+
+    #[test]
     fn a_query_is_described_by_a_limit_of_zero_rows() {
         assert!(is_query("  -- a comment\n (SELECT 1)"));
         assert!(is_query("with t as (select 1) select * from t"));
