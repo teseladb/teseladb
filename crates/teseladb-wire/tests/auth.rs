@@ -1446,3 +1446,127 @@ fn cluster_auth_mode_moves_one_step_at_a_time() {
     assert_eq!(r, error(2, "BadValue", msg));
     assert_eq!(field(&set(&mut m, &mut c, s("keyFile")), "was"), &s("undefined"));
 }
+
+/// A connection from `address` that requires authentication.
+fn conn_from(address: &str) -> Connection {
+    let mut c = conn(false);
+    c.auth.client_addr = Some(address.to_owned());
+    c
+}
+
+/// A whole SCRAM-SHA-256 login of `user` with `password` on a new connection from `address`: the answer to the
+/// proof, or to `saslStart` when that fails; and whether the connection signed in.
+fn scram_login(m: &mut Mem, address: &str, user: &str, password: &str) -> (Document, bool) {
+    let mut c = conn_from(address);
+    let mech = Mechanism::ScramSha256;
+    let prepared = mech.prepare_password(user, password, false).unwrap();
+    let (mut client, first) = ClientSession::start(mech, user, &prepared, "n0");
+    let cmd =
+        doc(&[(SASL_START, 1.into()), ("mechanism", s(mech.name())), ("payload", bin(&first))]);
+    let r = run(m, &mut c, ADMIN, cmd);
+    if r.get("ok") != Some(&Value::Double(1.0)) {
+        return (r, false);
+    }
+    let r = cont(m, &mut c, bin(&client.respond(&payload_bytes(&r)).unwrap()));
+    let signed = r.get("ok") == Some(&Value::Double(1.0));
+    (r, signed && !authenticated(m, &mut c).is_empty())
+}
+
+/// 013 (security review of 025, R4): a user that failed its password `MAX_FAILURES_PER_USER` times in the window
+/// is refused with the answer of a wrong password, right password or not, from any address; another user is not.
+#[test]
+fn a_user_past_its_failed_attempts_gets_the_wrong_password_answer_even_with_the_right_one() {
+    use teseladb_auth::throttle::MAX_FAILURES_PER_USER;
+    let mut m = node();
+    let failed = error(18, "AuthenticationFailed", "Authentication failed.");
+    for i in 0..MAX_FAILURES_PER_USER {
+        let (r, signed) = scram_login(&mut m, &format!("10.0.0.{i}:4000"), "both", "wrong");
+        assert_eq!((r, signed), (failed.clone(), false), "attempt {i}");
+    }
+    let (r, signed) = scram_login(&mut m, "10.9.9.9:4000", "both", PASSWORD);
+    assert_eq!((r, signed), (failed.clone(), false), "refused like a wrong password");
+    // Another user from the same address signs in.
+    let mut c = conn_from("10.9.9.9:4001");
+    let (mut client, r) = start(&mut m, &mut c, Mechanism::ScramSha1, "sha1", &[]);
+    let r = cont(&mut m, &mut c, bin(&client.respond(&payload_bytes(&r)).unwrap()));
+    client.verify(&payload_bytes(&r)).unwrap();
+    // Once the window ends the right password signs in again.
+    m.now += teseladb_auth::throttle::WINDOW_MS;
+    let (_, signed) = scram_login(&mut m, "10.9.9.9:4000", "both", PASSWORD);
+    assert!(signed);
+}
+
+/// 013 (R4): an address past its failed attempts is refused for every user, with the wrong password's answer; a
+/// connection from another address is not.
+#[test]
+fn an_address_past_its_failed_attempts_is_refused_for_every_user() {
+    use teseladb_auth::throttle::MAX_FAILURES_PER_ADDRESS;
+    let mut m = node();
+    let failed = error(18, "AuthenticationFailed", "Authentication failed.");
+    for i in 0..MAX_FAILURES_PER_ADDRESS {
+        let (r, _) = scram_login(&mut m, &format!("10.0.0.1:{}", 4000 + i), "both", "wrong");
+        assert_eq!(r, failed, "attempt {i}");
+    }
+    // `sha1` never failed, but its address did: every port of that address counts together.
+    let mut c = conn_from("10.0.0.1:5000");
+    let (mut client, r) = start(&mut m, &mut c, Mechanism::ScramSha1, "sha1", &[]);
+    let r = cont(&mut m, &mut c, bin(&client.respond(&payload_bytes(&r)).unwrap()));
+    assert_eq!(r, failed);
+    let mut c = conn_from("10.0.0.2:5000");
+    let (mut client, r) = start(&mut m, &mut c, Mechanism::ScramSha1, "sha1", &[]);
+    let r = cont(&mut m, &mut c, bin(&client.respond(&payload_bytes(&r)).unwrap()));
+    client.verify(&payload_bytes(&r)).unwrap();
+}
+
+/// 013 (R4): a right password forgets the user's failures, so a user who mistypes now and then is never refused.
+#[test]
+fn a_right_password_forgets_the_users_failures() {
+    use teseladb_auth::throttle::MAX_FAILURES_PER_USER;
+    let mut m = node();
+    for round in 0..3 {
+        for i in 0..MAX_FAILURES_PER_USER - 1 {
+            let address = format!("10.{round}.0.{i}:4000");
+            assert!(!scram_login(&mut m, &address, "both", "wrong").1);
+        }
+        let (r, signed) = scram_login(&mut m, &format!("10.{round}.1.1:4000"), "both", PASSWORD);
+        assert!(signed, "round {round}: {r:?}");
+    }
+}
+
+/// 013 (R4): PLAIN meets the same limit, with its own wrong-password answer, and the password is not checked.
+#[test]
+fn plain_past_the_failed_attempts_fails_as_a_wrong_password() {
+    use teseladb_auth::throttle::MAX_FAILURES_PER_USER;
+    let mut m = node();
+    let failed = error(18, "AuthenticationFailed", "Authentication failed.");
+    let start = |payload: &[u8]| {
+        doc(&[(SASL_START, 1.into()), ("mechanism", s("PLAIN")), ("payload", bin(payload))])
+    };
+    let plain_conn = || {
+        let mut c = conn_from("10.0.0.1:4000");
+        c.auth.mechanisms = vec![SaslMechanism::Plain, SaslMechanism::ScramSha256];
+        c
+    };
+    for i in 0..MAX_FAILURES_PER_USER {
+        let mut c = plain_conn();
+        assert_eq!(run(&mut m, &mut c, ADMIN, start(b"\0both\0wrong")), failed, "attempt {i}");
+    }
+    let mut c = plain_conn();
+    let pw = format!("\0both\0{PASSWORD}");
+    assert_eq!(run(&mut m, &mut c, ADMIN, start(pw.as_bytes())), failed);
+    assert!(authenticated(&mut m, &mut c).is_empty());
+}
+
+/// 013 (R4): a `saslStart` that names a user that does not exist is answered as before, at `saslStart`, and counts
+/// nothing: no password was verified, so nothing was guessed.
+#[test]
+fn an_unknown_user_fails_at_sasl_start_as_before_and_counts_nothing() {
+    use teseladb_auth::throttle::MAX_FAILURES_PER_ADDRESS;
+    let mut m = node();
+    for _ in 0..=MAX_FAILURES_PER_ADDRESS {
+        let (r, _) = scram_login(&mut m, "10.0.0.1:4000", "nobody", PASSWORD);
+        assert_eq!(r, error(18, "AuthenticationFailed", "Authentication failed."));
+    }
+    let (_, signed) = scram_login(&mut m, "10.0.0.1:4000", "both", PASSWORD);
+    assert!(signed, "no guess was verified, so the address was not counted");
+}

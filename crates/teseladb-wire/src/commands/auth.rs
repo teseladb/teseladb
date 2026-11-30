@@ -6,6 +6,9 @@
 //! deprecated since 5.0, answers as a command that does not exist (DV-014).
 
 use std::fmt;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use teseladb_auth::throttle::{self, FailedLogins};
 
 use teseladb_auth::sasl::{
     self, CONVERSATION_ID, Conversation, SERVER_NONCE_BYTES, SaslError, SaslMechanism, Step,
@@ -134,6 +137,9 @@ pub struct AuthState {
     /// `clusterAuthMode` lets a member's certificate log in as `__system`; set before each
     /// authentication command from the node's parameter.
     pub members_by_x509: bool,
+    /// The node's failed password attempts (`teseladb_auth::throttle`); set before each authentication command.
+    /// Without it nothing is limited.
+    pub failed_logins: Option<Arc<Mutex<FailedLogins>>>,
 }
 
 impl fmt::Debug for AuthState {
@@ -151,6 +157,37 @@ impl fmt::Debug for AuthState {
 }
 
 impl AuthState {
+    /// The address the limit of failed password attempts follows: the client's IP.
+    fn throttled_address(&self) -> Option<String> {
+        self.client_addr.as_deref().map(throttle::address_of)
+    }
+
+    /// Whether the limit of failed password attempts refuses a password of `name` from this connection at
+    /// `now_ms`: its user or its address failed too often in the window.
+    fn password_refused(&self, name: &UserName, now_ms: u64) -> bool {
+        let Some(t) = &self.failed_logins else { return false };
+        let key = throttle::user_key(&name.user, &name.db);
+        let address = self.throttled_address();
+        t.lock().unwrap_or_else(PoisonError::into_inner).refuses(
+            address.as_deref(),
+            Some(&key),
+            now_ms,
+        )
+    }
+
+    /// Records the check of a password of `name` at `now_ms`: a failure counts for the user and the address, a
+    /// success forgets the user's failures.
+    fn password_checked(&self, name: &UserName, ok: bool, now_ms: u64) {
+        let Some(t) = &self.failed_logins else { return };
+        let key = throttle::user_key(&name.user, &name.db);
+        let mut t = t.lock().unwrap_or_else(PoisonError::into_inner);
+        if ok {
+            t.succeeded(&key);
+        } else {
+            t.failed(self.throttled_address().as_deref(), Some(&key), now_ms);
+        }
+    }
+
     /// Whether the connection may run command `name` now.
     pub fn may_run(&self, name: &str) -> bool {
         !self.required || self.user.is_some() || allowed_unauthenticated(name)
@@ -481,12 +518,29 @@ fn sasl_continue<B: Backend + ?Sized>(
             return Err(no_state());
         }
     };
-    match conv.step(&bytes).map_err(|e| sasl_error(&e))? {
+    // The step that checks the proof: a user or an address past its failed attempts fails it as a wrong password
+    // does (`Authentication failed.` at `saslContinue`), right password or not, and without verifying it.
+    let now = backend.wall_ms();
+    let attempt = state.attempt.as_ref().map(|(name, _)| name.clone());
+    if let Some(name) = &attempt
+        && state.password_refused(name, now)
+    {
+        state.password_checked(name, false, now);
+        return Err(sasl_error(&SaslError::AuthenticationFailed));
+    }
+    let step = conv.step(&bytes);
+    if let (Some(name), Err(SaslError::AuthenticationFailed)) = (&attempt, &step) {
+        state.password_checked(name, false, now);
+    }
+    match step.map_err(|e| sasl_error(&e))? {
         Step::Continue(reply) => {
             state.conversation = Some((conv, as_string));
             Ok(conversation_reply(false, reply, as_string))
         }
         Step::Done { payload, user } => {
+            if let Some(name) = &attempt {
+                state.password_checked(name, true, now);
+            }
             admit(state, backend, user, conv_mechanism(&conv), None)?;
             Ok(conversation_reply(true, payload, as_string))
         }
@@ -765,14 +819,26 @@ fn plain_login<B: Backend + ?Sized>(
     let p = teseladb_auth::plain::parse(payload).map_err(|_| failed())?;
     let name = UserName::new(p.user.as_str(), db);
     state.attempt = Some((name.clone(), SaslMechanism::Plain.name().to_owned()));
+    // A user or an address past its failed attempts fails as a wrong password does, without the password being
+    // checked (nor sent to the LDAP server).
+    let now = backend.wall_ms();
+    if state.password_refused(&name, now) {
+        state.password_checked(&name, false, now);
+        return Err(failed());
+    }
     if db == EXTERNAL_DB {
-        return match backend.ldap_login(&p.user, &p.password)? {
-            LdapLogin::Authorized(roles) => Ok((name, Some(roles))),
-            LdapLogin::LoggedIn if login_user(backend, &name)?.is_some() => Ok((name, None)),
+        let answer = match backend.ldap_login(&p.user, &p.password)? {
+            LdapLogin::Authorized(roles) => Ok((name.clone(), Some(roles))),
+            LdapLogin::LoggedIn if login_user(backend, &name)?.is_some() => {
+                Ok((name.clone(), None))
+            }
             LdapLogin::LoggedIn | LdapLogin::Refused => Err(failed()),
         };
+        state.password_checked(&name, answer.is_ok(), now);
+        return answer;
     }
     let ok = login_user(backend, &name)?
         .is_some_and(|u| teseladb_auth::plain::check_local(&u, &p.password));
+    state.password_checked(&name, ok, now);
     if ok { Ok((name, None)) } else { Err(failed()) }
 }

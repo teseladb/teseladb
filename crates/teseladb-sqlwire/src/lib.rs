@@ -15,5 +15,4 @@ pub mod flight;
 pub mod messages;
 pub mod simple;
 pub mod startup;
-pub mod throttle;
 pub mod types;

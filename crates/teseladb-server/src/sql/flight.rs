@@ -548,7 +548,9 @@ fn answer(ctx: &Ctx, request: &Request) -> Answered {
     // An address past its failed attempts is refused before its credential is verified (FR-076).
     let address = ctx.caller.peer.ip().to_string();
     let now = crate::clock::wall_ms();
-    if ctx.node.auth && super::listener::failed_logins().refuses(&address, None, now) {
+    let refused = ctx.node.auth
+        && super::listener::with_failed_logins(&exec, |f| f.refuses(Some(&address), None, now));
+    if refused {
         return Answered::Failed(Status::new(
             Code::Unauthenticated,
             "too many failed attempts from this address: try again later",
@@ -559,7 +561,7 @@ fn answer(ctx: &Ctx, request: &Request) -> Answered {
     if let Err(r) = &login
         && counts_as_failed(r.status, presents_credential(request, &who))
     {
-        super::listener::failed_logins().failed(&address, None, now);
+        super::listener::with_failed_logins(&exec, |f| f.failed(Some(&address), None, now));
     }
     let login = login.and_then(|key| tenant_switch(&mut exec, Surface::Rest).map(|()| key));
     match login {

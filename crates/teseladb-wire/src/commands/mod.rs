@@ -1374,6 +1374,9 @@ pub struct NodeSessions {
     pub spill: Spill,
     /// The limiter of the node's new connections (006 FR-036).
     pub ingress: crate::ingress::Limiter,
+    /// The node's failed password attempts, by address and by user, shared by the drivers' port, the BI port and
+    /// Flight SQL (013, 025 FR-071): its own lock, so that a login never waits for this one.
+    pub failed_logins: std::sync::Arc<Mutex<teseladb_auth::throttle::FailedLogins>>,
 }
 
 /// What a node puts after the seconds of each ObjectId it makes (ObjectId specification): five
@@ -1420,6 +1423,7 @@ impl NodeSessions {
             search: search_ops::SearchIndexes::default(),
             spill: Spill::default(),
             ingress: crate::ingress::Limiter::default(),
+            failed_logins: std::sync::Arc::default(),
             status: status::StatusCounters::default(),
             hot: std::sync::Arc::default(),
             audit: None,

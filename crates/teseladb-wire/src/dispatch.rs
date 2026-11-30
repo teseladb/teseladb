@@ -111,7 +111,7 @@ pub fn dispatch_with<B: Backend + ?Sized>(
         Kind::Query => match cluster_time::check(&req.command, req.name(), node) {
             Ok(()) => {
                 if let Some((_, shared)) = &cmds {
-                    conn.auth.members_by_x509 = members_by_x509(shared);
+                    prepare_auth(conn, shared);
                 }
                 hello(conn, req, node, cmds.map(|(b, _)| b))
             }
@@ -659,7 +659,7 @@ fn run_command<B: Backend + ?Sized>(
         let Some((backend, shared)) = cmds else {
             return Ok(hello::<B>(conn, req, node, None));
         };
-        conn.auth.members_by_x509 = members_by_x509(shared);
+        prepare_auth(conn, shared);
         let action = hello(conn, req, node, Some(&mut *backend));
         count_hello_auth(shared, req, before.as_ref(), conn.auth.user.as_ref());
         if let (false, Some(metadata)) = (greeted, conn.hello.metadata.clone()) {
@@ -677,7 +677,7 @@ fn run_command<B: Backend + ?Sized>(
     }
     if let (Some((backend, shared)), true) = (cmds.as_mut(), auth::is_auth_command(name)) {
         let (before, started) = (conn.auth.user.clone(), backend.now_micros());
-        conn.auth.members_by_x509 = members_by_x509(shared);
+        prepare_auth(conn, shared);
         let r = auth::run(&mut conn.auth, &req.db, &req.command, &mut **backend);
         let micros = backend.now_micros().saturating_sub(started);
         count_authentication(shared, req, before.as_ref(), conn.auth.user.as_ref(), micros);
@@ -877,6 +877,14 @@ fn interrupted_find(e: CommandError, name: &str, db: &str, cmd: &Document) -> Co
 /// (013 FR-034).
 fn members_by_x509(shared: &Shared) -> bool {
     crate::commands::lock(shared).params.cluster_auth_mode.accepts_member_certificates()
+}
+
+/// What an authentication command reads of the node: whether a member's certificate logs in as `__system`, and the
+/// node's failed password attempts (013), so that `saslStart`, `saslContinue` and `speculativeAuthenticate` all
+/// meet the same limit.
+fn prepare_auth(conn: &mut Connection, shared: &Shared) {
+    conn.auth.members_by_x509 = members_by_x509(shared);
+    conn.auth.failed_logins = Some(crate::commands::lock(shared).failed_logins.clone());
 }
 
 fn hello<B: Backend + ?Sized>(

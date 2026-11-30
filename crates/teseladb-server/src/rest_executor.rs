@@ -101,6 +101,15 @@ impl NodeExecutor {
         })
     }
 
+    /// The node's failed password attempts, which the drivers' port, the BI port and Flight SQL share (013, 025
+    /// FR-071, FR-076).
+    #[must_use]
+    pub fn failed_logins(
+        &self,
+    ) -> std::sync::Arc<std::sync::Mutex<teseladb_auth::throttle::FailedLogins>> {
+        teseladb_wire::commands::lock(&self.shared).failed_logins.clone()
+    }
+
     /// The tenant and the name of the user the connection signed in as, if it did.
     #[must_use]
     pub fn signed_in(&self) -> Option<(u32, teseladb_auth::users::UserName)> {

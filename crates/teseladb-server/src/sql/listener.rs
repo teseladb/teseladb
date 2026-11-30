@@ -22,13 +22,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use teseladb::engine::core::future::{ExceptionPtr, Future};
 use teseladb::engine::core::iostream::{DataSink, DataSource};
 use teseladb::engine::net::api::{ConnectedSocket, ConnectedSocketInputStreamConfig};
+use teseladb_auth::throttle::{FailedLogins, user_key};
 use teseladb_crypto::HashAlgorithm;
 use teseladb_io::engine::accept::{AcceptConfig, Acceptor, MakeSide, Side, Taken};
 use teseladb_io::engine::tls_stream::{self, Sniff, TlsSession};
 use teseladb_sqlwire::cancel::CancelKey;
 use teseladb_sqlwire::connection::{Config, Connection, START_DEADLINE_MS, Step};
 use teseladb_sqlwire::errors::{SqlError, sqlstate};
-use teseladb_sqlwire::throttle::FailedLogins;
 use teseladb_tls::ServerConfig;
 use teseladb_x509::SignatureAlgorithm;
 
@@ -105,13 +105,15 @@ fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
-/// The failed password attempts of the node's ports of the SQL, by source address and by user, shared by the BI
-/// port and Flight SQL on every shard (FR-071, FR-076).
-static FAILED_LOGINS: Mutex<FailedLogins> = Mutex::new(FailedLogins::new());
-
-/// The node's failed password attempts.
-pub(crate) fn failed_logins() -> std::sync::MutexGuard<'static, FailedLogins> {
-    FAILED_LOGINS.lock().unwrap_or_else(PoisonError::into_inner)
+/// Runs `f` on the node's failed password attempts, by source address and by user, which the drivers' port, the BI
+/// port and Flight SQL share on every shard (013, FR-071, FR-076).
+pub(crate) fn with_failed_logins<T>(
+    exec: &NodeExecutor,
+    f: impl FnOnce(&mut FailedLogins) -> T,
+) -> T {
+    let table = exec.failed_logins();
+    let mut guard = table.lock().unwrap_or_else(PoisonError::into_inner);
+    f(&mut guard)
 }
 
 /// The open connections of the node's port of the BI tools, by key, for the cancellations (FR-025).
@@ -343,7 +345,7 @@ impl Session {
         let mut exec = exec.borrow_mut();
         exec.login_proven(&user, &db, true).map_err(|_| refused())?;
         // The password was right: the user's failed attempts are forgotten.
-        failed_logins().succeeded(&super::bi::login_key(&user, &db));
+        with_failed_logins(&exec, |f| f.succeeded(&user_key(&user, &db)));
         let Some((tenant, name)) = exec.signed_in() else { return Ok(()) };
         if tenant == 0 {
             return Ok(());
@@ -367,10 +369,12 @@ impl Session {
     /// address and the user in the limit of failed password attempts.
     fn failed(&mut self) {
         if let Some((user, db)) = self.engine.asked().cloned() {
-            let key = super::bi::login_key(&user, &db);
-            failed_logins().failed(self.engine.address(), Some(&key), crate::clock::wall_ms());
+            let key = user_key(&user, &db);
+            let (address, now) = (self.engine.address().to_owned(), crate::clock::wall_ms());
             let exec = self.engine.executor().clone();
-            let _ = exec.borrow_mut().login_proven(&user, &db, false);
+            let mut exec = exec.borrow_mut();
+            with_failed_logins(&exec, |f| f.failed(Some(&address), Some(&key), now));
+            let _ = exec.login_proven(&user, &db, false);
         }
     }
 

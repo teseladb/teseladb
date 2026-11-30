@@ -54,12 +54,6 @@ pub struct BiEngine {
     address: String,
 }
 
-/// The key of a user in the limit of failed password attempts: its name and its authentication database.
-#[must_use]
-pub fn login_key(user: &str, auth_source: &str) -> String {
-    format!("{user}@{auth_source}")
-}
-
 impl BiEngine {
     /// The engine of a connection from `address` that runs its commands with `exec`, in logical session `lsid`, cut
     /// by `cancel`.
@@ -158,9 +152,12 @@ impl Engine for BiEngine {
         self.asked = Some((user.to_owned(), auth_source.to_owned()));
         // An address or a user past its failed attempts gets the credentials of a user that does not exist: the
         // exchange goes on and fails with the same 28P01, right password or not, and tells nothing of the limit.
-        let key = login_key(user, auth_source);
+        let key = teseladb_auth::throttle::user_key(user, auth_source);
         let now = crate::clock::wall_ms();
-        if super::listener::failed_logins().refuses(&self.address, Some(&key), now) {
+        let refused = super::listener::with_failed_logins(&self.exec.borrow(), |f| {
+            f.refuses(Some(&self.address), Some(&key), now)
+        });
+        if refused {
             return None;
         }
         self.exec.borrow_mut().scram_credentials(user, auth_source)
