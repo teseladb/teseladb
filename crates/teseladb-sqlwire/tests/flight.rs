@@ -638,6 +638,33 @@ fn do_put_binds_the_parameters_a_prepared_statement_runs_with() {
     assert_eq!(engine.ran_with.last(), Some(&Vec::new()));
 }
 
+/// The JDBC drivers prepare with `?`: each one outside quotes is the node's `$1`, `$2`… in order, so the statement
+/// announces them and runs with the values bound by position.
+#[test]
+fn a_statement_prepared_with_question_marks_takes_its_parameters_in_order() {
+    let (mut service, mut engine) = (FlightService::default(), Engine::default());
+    let (handle, parameter_schema) =
+        prepare(&mut service, &mut engine, "SELECT n FROM t WHERE n = ? AND s = '?' AND s <> ?");
+    assert_eq!(schema_of_message(&parameter_schema).expect("schema").fields().len(), 2);
+    let values = RecordBatch::try_new(
+        Rc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Utf8, true),
+        ])),
+        vec![Rc::new(Int64Array::from(vec![1])), Rc::new(StringArray::from(vec!["x"]))],
+    )
+    .expect("a batch");
+    service.call("DoPut", &put_messages(&handle, &values), &mut engine).expect("bound");
+    let info = info_of(&mut service, &mut engine, &Command::PreparedStatementQuery { handle })
+        .expect("planned");
+    fetch(&mut service, &mut engine, &info);
+    assert_eq!(
+        engine.ran.last().map(String::as_str),
+        Some("SELECT n FROM t WHERE n = $1 AND s = '?' AND s <> $2")
+    );
+    assert_eq!(engine.ran_with.last(), Some(&vec![Value::Int64(1), Value::Utf8("x".into())]));
+}
+
 #[test]
 fn do_put_refuses_parameters_that_do_not_fit_their_statement() {
     let (mut service, mut engine) = (FlightService::default(), Engine::default());

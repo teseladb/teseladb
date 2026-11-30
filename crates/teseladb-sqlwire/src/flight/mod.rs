@@ -4,5 +4,6 @@
 
 pub mod catalog;
 pub mod messages;
+pub mod placeholders;
 pub mod proto;
 pub mod service;
