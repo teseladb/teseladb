@@ -34,8 +34,8 @@ impl RangeSm {
 
     /// Writes `versions` and the range's last mark as entry `ctx.index`, with the change of each
     /// collection's live documents the leader computed, if it did, and `intents`, the change of
-    /// the intents not resolved yet on keys of documents (007 FR-039), which goes in the same
-    /// local key as the counts.
+    /// the intents not resolved yet on keys of documents (007 FR-039), which goes in its own
+    /// eight-byte local key.
     fn write_txn_entry(
         &mut self,
         versions: Vec<VersionWrite<'_>>,
@@ -43,12 +43,12 @@ impl RangeSm {
         intents: i64,
         ctx: &ApplyCtx,
     ) -> Result<(), ApplyError> {
-        if intents != 0 {
-            self.intents_at = ctx.index;
-            let mut counts = crate::doc_count::Counts::clone(&self.counts);
-            counts.change_intents(intents, ctx.index);
-            self.counts = std::sync::Arc::new(counts);
-        }
+        // The intents change in place (no copy of the counts) and their own eight-byte key goes
+        // with the entry; once per entry, whatever its number of keys.
+        let intents_writes = match intents {
+            0 => Vec::new(),
+            delta => self.change_intents(delta, ctx.index),
+        };
         let (mark_key, mark) = (last_mark_key(self.range), encode_hlc(ctx.ts));
         let (live_key, live_value) =
             (live_key(self.range), live.unwrap_or(self.live).to_be_bytes());
@@ -63,14 +63,14 @@ impl RangeSm {
             Some(delta) => self.counts_change_write(ctx.index, delta),
             None => documents.then(|| self.counts_dirty_write(ctx.index)).flatten(),
         };
-        // The change of the intents alone moves no document: its local key goes all the same.
-        let counts = counts.or_else(|| {
-            (intents != 0).then(|| {
-                (super::local_key(self.range, super::COUNTS), self.counts_bytes(&self.counts))
-            })
-        });
         if let Some((key, value)) = &counts {
             versions.push(VersionWrite { key, ts: ctx.ts, kind: Kind::Put, value });
+        }
+        // A key once per entry: the counts' key written above, if any, holds the newest counts.
+        for (key, value) in &intents_writes {
+            if counts.as_ref().is_none_or(|(k, _)| k != key) {
+                versions.push(VersionWrite { key, ts: ctx.ts, kind: Kind::Put, value });
+            }
         }
         versions.push(VersionWrite { key: &mark_key, ts: ctx.ts, kind: Kind::Put, value: &mark });
         if live.is_some() {
