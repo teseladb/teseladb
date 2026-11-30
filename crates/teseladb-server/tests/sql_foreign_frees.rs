@@ -111,10 +111,8 @@ mod cases {
                     Step::NeedIo(IoRequest::SpillRead { file: SpillFile(self.file), chunk })
                 }
                 Some(IoResult::Bytes(bytes)) => {
-                    let values: Vec<i64> = bytes
-                        .chunks_exact(8)
-                        .map(|b| i64::from_le_bytes(b.try_into().unwrap_or([0; 8])))
-                        .collect();
+                    let values: Vec<i64> =
+                        bytes.as_chunks::<8>().0.iter().map(|b| i64::from_le_bytes(*b)).collect();
                     let batch: Batch = match RecordBatch::try_new(
                         schema(),
                         vec![Rc::new(Int64Array::from(values))],

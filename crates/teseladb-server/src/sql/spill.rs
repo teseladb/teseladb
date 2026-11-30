@@ -524,7 +524,7 @@ mod tests {
         let mut disk = MemDisk::new();
         let t = temp(None);
         let mut spill = SqlSpill::new(Some(Arc::clone(&t)));
-        let chunks = vec![b"first chunk".to_vec(), vec![9; SPILL_CHUNK_BYTES]];
+        let chunks = [b"first chunk".to_vec(), vec![9; SPILL_CHUNK_BYTES]];
         let request = IoRequest::SpillWrite { file: SpillFile(7), chunk: chunks[0].clone() };
         assert!(matches!(execute(&mut spill, &mut disk, request), IoResult::Written { .. }));
         let on_disk = names(&mut disk);
