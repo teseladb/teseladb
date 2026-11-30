@@ -395,6 +395,29 @@ fn show_of_a_variable_answers_its_value_in_one_column_named_by_it() {
     node.stop();
 }
 
+/// `DISCARD ALL`, which connection pools send when a connection goes back to them, takes the variables back to the
+/// values of the start, not to the node's defaults; `statement_timeout` set by the session holds its statements.
+#[test]
+fn discard_all_takes_the_variables_back_to_the_start_and_the_timeout_holds() {
+    let pki = pki();
+    let node = node(&pki, TlsMode::RequireTls, 1_000);
+    let mut bi = Bi::connect(node.sql_addrs()[0], &pki, true).unwrap();
+    assert!(signed_in(&bi.login(USER, PASSWORD)));
+    let set = bi.query("SET application_name = 'other'; SET statement_timeout = '30s'");
+    assert_eq!(sqlstate(&set), None, "{set:?}");
+    assert_eq!(rows(&bi.query("SHOW application_name")), vec![vec![Some("other".to_owned())]]);
+    // A statement under its 30 s runs as before.
+    let quick = bi.query("SELECT 1 AS a");
+    assert_eq!(rows(&quick), vec![vec![Some("1".to_owned())]], "{quick:?}");
+    let discarded = bi.query("DISCARD ALL");
+    assert_eq!(sqlstate(&discarded), None, "{discarded:?}");
+    let name = bi.query("SHOW application_name");
+    assert_eq!(rows(&name), vec![vec![Some("sql_listener".to_owned())]], "{name:?}");
+    let timeout = bi.query("SHOW statement_timeout");
+    assert_eq!(rows(&timeout), vec![vec![Some("0".to_owned())]], "{timeout:?}");
+    node.stop();
+}
+
 #[test]
 fn with_sql_off_a_statement_answers_feature_not_supported() {
     let pki = pki();
