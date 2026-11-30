@@ -1343,6 +1343,7 @@ struct LogicalScan {
 /// The scans of `plan` and of its subqueries.
 fn logical_scans(plan: &LogicalPlan) -> Vec<LogicalScan> {
     let mut scans = Vec::new();
+    // The visit fails only when its closure does, and this one always goes on.
     let _ = plan.apply_with_subqueries(|node| {
         if let LogicalPlan::TableScan(scan) = node {
             let table = scan.source.schema();
