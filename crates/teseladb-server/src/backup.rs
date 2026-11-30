@@ -53,6 +53,11 @@ pub const ARCHIVE_NOTE: &str = "archive";
 pub const ARCHIVE_NOTE_TEXT: &str = "the archive's objects stay in the cold tier and are not in \
      this backup: a cluster restored from it reads them there and never deletes them";
 
+/// What a refused restore of a backup with archive rules or manifests says: Group 0 takes it
+/// only when every node has `--archive-url` (025 FR-060, FR-068).
+pub const RESTORE_NEEDS_ARCHIVE_URL: &str = "the backup has archive rules or manifests, and a \
+     restore of them needs every node of the cluster started with --archive-url";
+
 /// The note of a backup of `catalog` on its archive (025 FR-068): the collections whose manifest
 /// it carries and their objects, which stay in the store; `None` without archive, so a backup
 /// without one is written as before.
@@ -406,7 +411,17 @@ pub fn run_op(a: &NodeAdmin, op: Op) -> Answer {
             }
         }
         Op::Finish { catalog } => {
-            a.group0(restore_catalog(&catalog)?)?;
+            let cmd = restore_catalog(&catalog)?;
+            let archive = matches!(
+                &cmd,
+                Group0Command::RestoreCatalog { catalog, .. }
+                    if teseladb_meta::group0::restores_archive(catalog)
+            );
+            // The only `InvalidOptions` a restore gets is the archive's (Group 0's `restore`).
+            a.group0(cmd).map_err(|e| match archive && e.message.contains("InvalidOptions") {
+                true => AdminError::bad(format!("{RESTORE_NEEDS_ARCHIVE_URL} ({})", e.message)),
+                false => e,
+            })?;
             Ok(Document::new().with("ok", 1.0))
         }
     }
