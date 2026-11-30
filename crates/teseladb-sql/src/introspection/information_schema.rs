@@ -18,7 +18,7 @@ const TABLES: [(&str, Kind); 4] = [
     ("table_type", Kind::Text),
 ];
 
-const COLUMNS: [(&str, Kind); 16] = [
+const COLUMNS: [(&str, Kind); 22] = [
     ("table_catalog", Kind::Text),
     ("table_schema", Kind::Text),
     ("table_name", Kind::Text),
@@ -35,6 +35,12 @@ const COLUMNS: [(&str, Kind); 16] = [
     ("udt_schema", Kind::Text),
     ("is_identity", Kind::Text),
     ("is_generated", Kind::Text),
+    ("character_octet_length", Kind::Int),
+    ("numeric_precision_radix", Kind::Int),
+    ("character_set_catalog", Kind::Text),
+    ("character_set_schema", Kind::Text),
+    ("character_set_name", Kind::Text),
+    ("collation_catalog", Kind::Text),
 ];
 
 const VIEWS: [(&str, Kind); 4] = [
@@ -111,7 +117,26 @@ fn column_row(
         PG_CATALOG.into(),
         "NO".into(),
         "NEVER".into(),
+        // character_octet_length: the node's texts have no length.
+        Cell::Null,
+        numeric_radix(pg.name),
+        // character_set_catalog, character_set_schema, character_set_name, collation_catalog: as the protocol's
+        // server leaves them.
+        Cell::Null,
+        Cell::Null,
+        Cell::Null,
+        Cell::Null,
     ]
+}
+
+/// The base of the precision of a numeric type, as `numeric_precision_radix` gives it: 2 for the integers and the
+/// floats, 10 for `numeric`, none for the rest.
+fn numeric_radix(type_name: &str) -> Cell {
+    match type_name {
+        "int2" | "int4" | "int8" | "float4" | "float8" => Cell::Int(2),
+        "numeric" => Cell::Int(10),
+        _ => Cell::Null,
+    }
 }
 
 /// The tables of `information_schema` for `visible`.
