@@ -59,6 +59,24 @@ Nada de lo que lanza sube cambios, crea etiquetas, abre PR ni despliega: las im�
 escuchan en la máquina. `scripts/tests/final_phase_test.sh` lo comprueba junto con el orden, los parámetros y la
 reanudación.
 
+### Cierres del SQL nativo: `sql-phase-close.sh`
+
+```
+scripts/sql-phase-close.sh phase2              # T092: cada cláusula del cierre de la fase 2, aprobada o no
+scripts/sql-phase-close.sh final               # T211 a T217
+scripts/sql-phase-close.sh all                 # los cinco cierres de fase y los siete finales
+scripts/sql-phase-close.sh T164 --left-out wide   # una pieza de FR-058 que empeora y se queda fuera
+```
+
+Lee los resultados que dejaron los trabajos largos y no lanza ninguno: las series de los corredores de
+`teseladb-compat` publicadas en `teseladb-runs` (`sql/reference`, `sql/series`, `sql/load`), las medidas de
+`out/sql/measures`, el informe de sqllogictest, los diferenciales de filas, planes y analizador, la última ejecución de
+`final-phase.sh` (simulador, fuzzing, cobertura, `ci.log`, `mutants.log`) y lo que se guarda a mano en
+`target/sql-close/` (`*.log` de las puertas, de Miri y de la trazabilidad, `cycle.txt` con la salida de `time -p` del
+ciclo, `battery-before.txt` y `battery-after.txt`). Imprime una fila por cláusula, `pass` o `FAIL`, y la que falla
+nombra la evidencia que falta y cómo obtenerla. Cada origen se cambia con su opción (`scripts/sql_phase_close.py`
+las lista). Sale con 0 si pasa todo, 1 si falla alguna cláusula y 2 con una invocación errónea.
+
 ## Imagen local del nodo: `release/local-image.sh`
 
 Construye desde esta copia una imagen del nodo para las pruebas de extremo a extremo de la plataforma, que necesitan
