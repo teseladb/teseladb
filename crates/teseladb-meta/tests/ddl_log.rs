@@ -290,3 +290,81 @@ fn a_dropped_database_drops_its_views_without_a_drop() {
     let last: Vec<_> = kinds(&sm.ddl).into_iter().skip(2).collect();
     assert_eq!(last, vec![(4, 0, "drop"), (4, 1, "dropDatabase")]);
 }
+
+/// A backup at a mark takes the catalog of that mark (007 FR-021): the log's changes above it
+/// undone. A collection dropped after the mark is back, so its documents at the mark are restored
+/// with it; one created after it is absent with its indexes; a rename and a modification after it
+/// are undone, an index ready after it is gone, a modified index has its specification of before;
+/// a mark the log no longer reaches is refused.
+#[test]
+fn the_catalog_at_a_mark_undoes_the_changes_above_it() {
+    use teseladb_bson::Document;
+    use teseladb_meta::ddl_log::{BelowHistory, catalog_at};
+    let spec = |name: &str| Document::new().with("name", name).to_bytes().unwrap();
+    let mut sm = cluster();
+    let kept = create(&mut sm, ns("db", "kept"), 1); // 2
+    let gone = create(&mut sm, ns("db", "gone"), 2); // 3
+    let moved = create(&mut sm, ns("db", "moved"), 3); // 4
+    let idx = |collection, name: &str| IndexCommand::Create {
+        collection,
+        name: name.into(),
+        spec: spec(name),
+        buckets: 0,
+    };
+    run(&mut sm, Group0Command::Indexes(idx(kept, "a_1"))); // 5
+    let a_1 = *sm.indexes.indexes.keys().max().unwrap();
+    let ready =
+        |id| Group0Command::Indexes(IndexCommand::SetState { id, state: IndexState::Ready });
+    run(&mut sm, ready(a_1)); // 6
+    let at = mark(6);
+    let before = (sm.catalog.clone(), sm.indexes.clone());
+
+    // After the mark.
+    catalog(&mut sm, CatalogCommand::Drop { ns: ns("db", "gone") }); // 7
+    let rename = CatalogCommand::Rename {
+        from: ns("db", "moved"),
+        to: ns("db", "there"),
+        drop_target: false,
+        uuid: [9; 16],
+    };
+    catalog(&mut sm, rename); // 8
+    let modify = CatalogCommand::Modify {
+        ns: ns("db", "kept"),
+        options: vec![5, 0, 0, 0, 0],
+        description: vec![5, 0, 0, 0, 0],
+    };
+    catalog(&mut sm, modify); // 9
+    let late = create(&mut sm, ns("other", "late"), 4); // 10
+    run(&mut sm, Group0Command::Indexes(idx(late, "l_1"))); // 11
+    let l_1 = *sm.indexes.indexes.keys().max().unwrap();
+    run(&mut sm, ready(l_1)); // 12
+    run(&mut sm, Group0Command::Indexes(idx(kept, "b_1"))); // 13
+    let b_1 = *sm.indexes.indexes.keys().max().unwrap();
+    run(&mut sm, ready(b_1)); // 14
+    let hidden = Document::new().with("name", "a_1").with("hidden", true).to_bytes().unwrap();
+    let set_spec = IndexCommand::SetSpec { id: a_1, spec: hidden.clone() };
+    run(&mut sm, Group0Command::Indexes(set_spec)); // 15
+    assert!(sm.catalog.get(&ns("db", "gone")).is_none());
+    assert!(sm.catalog.get(&ns("other", "late")).is_some());
+    assert_eq!(sm.indexes.indexes[&a_1].spec, hidden);
+
+    let (c, ix) = catalog_at(&sm.catalog, &sm.indexes, &sm.ddl, at).expect("in the history");
+    assert_eq!(c.collections, before.0.collections, "the collections of the mark");
+    assert_eq!(c.get(&ns("db", "gone")).map(|e| e.id), Some(gone), "dropped after: back");
+    assert!(!c.dropped.contains(&gone));
+    assert_eq!(c.get(&ns("db", "moved")).map(|e| e.id), Some(moved));
+    assert!(c.get(&ns("db", "there")).is_none() && c.get(&ns("other", "late")).is_none());
+    assert!(!c.databases().contains(&"other".to_owned()), "a database made after the mark");
+    assert_eq!(ix.indexes.keys().copied().collect::<Vec<_>>(), vec![a_1], "indexes of the mark");
+    assert_eq!(ix.indexes[&a_1].spec, before.1.indexes[&a_1].spec, "the spec of the mark");
+    // At the newest mark nothing is undone.
+    let (now, now_ix) = catalog_at(&sm.catalog, &sm.indexes, &sm.ddl, mark(15)).unwrap();
+    assert_eq!((now.collections, now_ix), (sm.catalog.collections.clone(), sm.indexes.clone()));
+    // A log that dropped changes above the mark no longer reaches it.
+    let mut short = (*sm.ddl).clone();
+    short.floor = mark(8);
+    assert_eq!(
+        catalog_at(&sm.catalog, &sm.indexes, &short, at),
+        Err(BelowHistory { floor: mark(8) })
+    );
+}

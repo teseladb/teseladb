@@ -53,6 +53,10 @@ pub const ARCHIVE_NOTE: &str = "archive";
 pub const ARCHIVE_NOTE_TEXT: &str = "the archive's objects stay in the cold tier and are not in \
      this backup: a cluster restored from it reads them there and never deletes them";
 
+/// What a backup at a mark says when the history of the catalog's changes no longer reaches it.
+pub const CATALOG_BELOW_HISTORY: &str = "the catalog's history of changes no longer reaches \
+     that mark: take the backup at a later mark";
+
 /// What a refused restore of a backup with archive rules or manifests says: Group 0 takes it
 /// only when every node has `--archive-url` (025 FR-060, FR-068).
 pub const RESTORE_NEEDS_ARCHIVE_URL: &str = "the backup has archive rules or manifests, and a \
@@ -345,8 +349,12 @@ pub fn run_op(a: &NodeAdmin, op: Op) -> Answer {
             let Some(view) = a.ask(0, NodeMsg::View).filter(|v| v.bootstrapped) else {
                 return Err(AdminError::unavailable("Group 0 did not answer"));
             };
-            let catalog = match a.ask(0, |tx| NodeMsg::Catalog(CatalogReq::Dump, tx)) {
+            // A backup at a given mark takes the catalog of that mark; one of now, the current.
+            let catalog = match a.ask(0, |tx| NodeMsg::Catalog(CatalogReq::Dump(at), tx)) {
                 Some(CatalogAnswer::Dump(d)) => d,
+                Some(CatalogAnswer::Refused(_)) => {
+                    return Err(AdminError::bad(CATALOG_BELOW_HISTORY));
+                }
                 _ => return Err(AdminError::unavailable("the catalog did not answer")),
             };
             let now = Hlc { physical: crate::clock::wall_ms(), logical: 0 };
