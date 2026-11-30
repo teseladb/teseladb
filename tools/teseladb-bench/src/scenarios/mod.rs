@@ -3,7 +3,7 @@
 //! `failover`; 006 adds `wire` and `crud`; 007 adds `follower-read`, `group0-limits`, `split`, `add-node`, `rebalance` and `noisy-tenant`; 008 adds `txn`, `txn-readers` and `contention`; 013 adds
 //! `tls-handshake` and `scram`; 010 adds `aggregate`, `sort` and `group-large`; 015 adds
 //! `timeseries`; 014 adds `changestream-lag`; 016 adds `js`; 017 adds `fle-query`; 012 adds
-//! `cores-curve` and `disk-usage`; 019 adds `rest`; 009 adds `prefetch`; 025 adds `sql` and `sql-kernels`; every specification
+//! `cores-curve` and `disk-usage`; 019 adds `rest`; 009 adds `prefetch`; 025 adds `sql`, `sql-kernels` and `spill`; every specification
 //! adds its own.
 
 pub mod bson;
@@ -36,6 +36,7 @@ pub mod reshard;
 pub mod rest;
 pub mod search;
 pub mod security;
+pub mod spill;
 pub mod sql;
 pub mod sql_kernels;
 pub mod timeseries;
@@ -190,6 +191,7 @@ pub fn run(args: &Args) -> Result<Report, String> {
         "aggregate" => query::run_aggregate(args),
         "sort" => query::run_sort(args),
         "group-large" => query::run_group_large(args),
+        "spill" => spill::run(args),
         "ingest" => ingest::run(args),
         "open-read" => open::read(args),
         "open-insert" => open::insert(args),
@@ -218,7 +220,7 @@ pub fn run(args: &Args) -> Result<Report, String> {
         }
         other => Err(format!(
             "unknown scenario: {other} (available: raftlog, raftlog-recover, deflate, bson, js, keys, lsm, lsm-sustained, lsm-compression, \
-             write, read, failover, follower-read, group0-limits, noisy-tenant, split, add-node, rebalance, reference, wire, crud, rest, index-write, index-read, index-build-load, aggregate, sort, group-large, fle-query, txn, txn-readers, contention, tls-handshake, scram, timeseries, changestream-lag, reshard, search-term, search-multi, search-phrase, search-fuzzy, search-visibility, vector-search (vector), cores-curve, disk-usage, ycsb-a … ycsb-f)"
+             write, read, failover, follower-read, group0-limits, noisy-tenant, split, add-node, rebalance, reference, wire, crud, rest, index-write, index-read, index-build-load, aggregate, sort, group-large, spill, fle-query, txn, txn-readers, contention, tls-handshake, scram, timeseries, changestream-lag, reshard, search-term, search-multi, search-phrase, search-fuzzy, search-visibility, vector-search (vector), cores-curve, disk-usage, ycsb-a … ycsb-f)"
         )),
     }
 }
