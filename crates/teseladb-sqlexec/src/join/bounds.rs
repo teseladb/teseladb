@@ -16,8 +16,14 @@ use teseladb_sqlplan::common::{Result, ScalarValue, SqlError};
 
 use super::{BuildSide, JoinType};
 
-/// The most distinct values of a build key column that travel as a list besides its bounds.
-pub const MOST_IN_VALUES: usize = 64;
+/// The most distinct values of a build key column that travel as a list besides its bounds: the original's
+/// `hash_join_inlist_pushdown_max_distinct_values`.
+pub const MOST_IN_VALUES: usize = 150;
+
+/// The most bytes the keys of a build side may take for its values to travel as lists: the original's
+/// `hash_join_inlist_pushdown_max_size`, which it weighs on the arrays of every key of the build side. Here every
+/// key that is not null weighs its bytes in the row format the join compares keys in (a 64-bit integer, 9).
+pub const MOST_IN_BYTES: usize = 128 * 1024;
 
 /// The bounds of one key column of a build side, for the column of the probe side it is compared with.
 #[derive(Debug, Clone, PartialEq)]
@@ -80,6 +86,8 @@ struct Column {
 pub struct BoundsTracker {
     names: Vec<String>,
     columns: Vec<Column>,
+    /// The bytes of the keys taken so far, every key column and every row ([`MOST_IN_BYTES`]).
+    bytes: usize,
 }
 
 impl BoundsTracker {
@@ -106,7 +114,7 @@ impl BoundsTracker {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(Self { names, columns })
+        Ok(Self { names, columns, bytes: 0 })
     }
 
     /// Takes the key columns `keys` of a batch of the build side, in the order of the tracker's columns.
@@ -122,6 +130,7 @@ impl BoundsTracker {
             let rows = column.converter.convert_columns(std::slice::from_ref(array))?;
             for index in (0..array.len()).filter(|&i| array.is_valid(i)) {
                 let row = rows.row(index);
+                self.bytes += row.data().len();
                 if column.low.as_ref().is_none_or(|low| row < low.row()) {
                     column.low = Some(row.owned());
                 }
@@ -137,6 +146,12 @@ impl BoundsTracker {
                         values.insert(row.owned());
                     }
                 }
+            }
+        }
+        // Keys past the original's size: the values travel no more, the bounds still do.
+        if self.bytes > MOST_IN_BYTES {
+            for column in &mut self.columns {
+                column.values = None;
             }
         }
         Ok(())
@@ -215,6 +230,64 @@ mod tests {
         assert_eq!(bounds[0].values, None);
         assert_eq!(bounds[0].low, Some(ScalarValue::Utf8(Some("k000".into()))));
         assert_eq!(bounds[0].high, Some(ScalarValue::Utf8(Some(format!("k{MOST_IN_VALUES:03}")))));
+        Ok(())
+    }
+
+    /// The original's limits: at most 150 distinct values, and keys of at most 128 KiB, whichever comes first.
+    #[test]
+    fn the_values_travel_up_to_150_distinct_keys_and_no_further() -> Result<()> {
+        let list = |distinct: i64| -> Result<Option<usize>> {
+            let mut tracker = BoundsTracker::try_new(vec!["k".into()], &[DataType::Int64])?;
+            // In two batches, each key twice: the distinct ones count.
+            let keys: Vec<i64> = (0..distinct).chain(0..distinct).collect();
+            let (first, second) = keys.split_at(keys.len() / 2);
+            tracker.add(&[Rc::new(Int64Array::from(first.to_vec())) as ArrayRef])?;
+            tracker.add(&[Rc::new(Int64Array::from(second.to_vec())) as ArrayRef])?;
+            Ok(tracker.bounds()?[0].values.as_ref().map(Vec::len))
+        };
+        assert_eq!(MOST_IN_VALUES, 150);
+        assert_eq!(list(149)?, Some(149));
+        assert_eq!(list(150)?, Some(150));
+        assert_eq!(list(151)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn the_values_travel_while_the_keys_weigh_at_most_128_kib() -> Result<()> {
+        assert_eq!(MOST_IN_BYTES, 128 * 1024);
+        // What one key weighs in the row format.
+        let converter = RowConverter::new(vec![SortField::new(DataType::Int64)])?;
+        let one: ArrayRef = Rc::new(Int64Array::from(vec![7]));
+        let each = converter.convert_columns(&[one])?.row(0).data().len();
+        let fit = MOST_IN_BYTES / each;
+        // Few distinct keys, many rows: the size decides. A null key weighs nothing.
+        let list = |rows: usize| -> Result<Option<Vec<ScalarValue>>> {
+            let mut tracker = BoundsTracker::try_new(vec!["k".into()], &[DataType::Int64])?;
+            let keys: Vec<Option<i64>> =
+                (0..rows).map(|i| i64::try_from(i % 3).ok()).chain([None, None]).collect();
+            for chunk in keys.chunks(4_096) {
+                tracker.add(&[Rc::new(Int64Array::from(chunk.to_vec())) as ArrayRef])?;
+            }
+            let bounds = tracker.bounds()?;
+            assert_eq!(
+                bounds[0].low,
+                Some(ScalarValue::Int64(Some(0))),
+                "the bounds always travel"
+            );
+            assert_eq!(bounds[0].high, Some(ScalarValue::Int64(Some(2))));
+            Ok(bounds[0].values.clone())
+        };
+        let three = (0..3).map(|v| ScalarValue::Int64(Some(v))).collect::<Vec<_>>();
+        assert_eq!(list(fit)?, Some(three));
+        assert_eq!(list(fit + 1)?, None);
+        // Two key columns weigh together, as the original weighs every key array of the build side.
+        let mut tracker = BoundsTracker::try_new(
+            vec!["a".into(), "b".into()],
+            &[DataType::Int64, DataType::Int64],
+        )?;
+        let half: ArrayRef = Rc::new(Int64Array::from(vec![1i64; fit / 2 + 1]));
+        tracker.add(&[Rc::clone(&half), half])?;
+        assert!(tracker.bounds()?.iter().all(|b| b.values.is_none()));
         Ok(())
     }
 
