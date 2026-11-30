@@ -525,7 +525,7 @@ fn drive(
     let mut spill = SqlSpill::new(temp);
     let answer = drive_spilling(root, env, (control, options), hub, (&mut spill, &mut disk));
     match disk.as_mut() {
-        Some(disk) => sql_spill::clear(&mut spill, disk.as_mut()),
+        Some(disk) => sql_spill::clear(&mut spill, &mut **disk),
         None => drop(spill.clear()),
     }
     answer
@@ -550,7 +550,7 @@ fn drive_spilling(
             if let IoRequest::SpillWrite { chunk, .. } = &request {
                 metrics::spilled(operator, chunk.len() as u64);
             }
-            sql_spill::execute_in(spill, disk.as_deref_mut(), request)
+            sql_spill::execute_in(&mut *spill, disk.as_deref_mut(), request)
         })?;
         metrics::step(operator, start.elapsed(), options.budget);
         match advanced {
