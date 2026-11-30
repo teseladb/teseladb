@@ -181,3 +181,45 @@ fn a_kill_of_an_operation_stops_its_calls_also_after_an_inner_one_on_its_thread_
     let e = g.database_mark("db").unwrap_err();
     assert_eq!(e.code.code, INTERRUPTED);
 }
+
+/// A statement of `SELECT 1`, with nothing to read.
+fn statement() -> teseladb_wire::commands::sql::SqlJob {
+    use teseladb_wire::commands::sql::{SqlJob, scan::Snapshot};
+    SqlJob {
+        statement: teseladb_sql::statement::Analysed::parse_all("SELECT 1").unwrap().remove(0),
+        database: "db".to_owned(),
+        session: None,
+        parameters: Vec::new(),
+        tables: Vec::new(),
+        now_micros: 0,
+        seed: 0,
+        params: teseladb_wire::commands::server_params::SqlParams::default(),
+        concern: teseladb_range::read::ReadConcern::Local,
+        reader: Box::new(Snapshot::default()),
+        explain: None,
+        introspection: None,
+        interrupt: None,
+    }
+}
+
+/// `killOp` of the operation of a `sql` command reaches its statement (025 FR-025): the statement carries the
+/// operation's flag, which the node's driver reads between two steps, and a killed operation runs no statement.
+#[test]
+fn a_statement_carries_the_flag_kill_op_raises_for_its_operation() {
+    let mut m = Mem::new();
+    let shared = Shared::default();
+    let id = teseladb_wire::commands::hot::of(&shared).ops.begin(op(None));
+    let flag = teseladb_wire::commands::hot::of(&shared).ops.cancel(id);
+    {
+        let mut g = Guarded::new(&mut m, &shared, id);
+        assert!(g.sql_run(statement()).is_ok());
+        assert!(teseladb_wire::commands::hot::of(&shared).ops.kill(id));
+        let e = g.sql_run(statement()).unwrap_err();
+        assert_eq!(e.code.code, INTERRUPTED);
+    }
+    teseladb_wire::commands::hot::of(&shared).ops.end(id);
+    assert_eq!(m.sql_interrupts.len(), 1, "a killed operation runs no statement");
+    let carried = m.sql_interrupts[0].as_ref().expect("the operation's flag");
+    assert!(std::sync::Arc::ptr_eq(carried, &flag.0));
+    assert!(carried.load(std::sync::atomic::Ordering::SeqCst), "raised by the kill");
+}

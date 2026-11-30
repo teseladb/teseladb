@@ -53,6 +53,13 @@ impl Control {
         Self { deadline, killed: Arc::default() }
     }
 
+    /// A statement that ends at `deadline`, if it has one, or once `killed` is raised: the flag `killOp` raises for
+    /// the command's operation (FR-025).
+    #[must_use]
+    pub fn with_killer(deadline: Option<Instant>, killed: Arc<AtomicBool>) -> Self {
+        Self { deadline, killed }
+    }
+
     /// What kills the statement from any thread: set it and the statement ends before its next step.
     #[must_use]
     pub fn killer(&self) -> Arc<AtomicBool> {

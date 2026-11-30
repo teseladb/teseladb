@@ -134,6 +134,9 @@ pub struct SqlJob {
     pub explain: Option<ExplainAsk>,
     /// What the user can list, when the statement reads the tables of the introspection or is a `SHOW`.
     pub introspection: Option<Visible>,
+    /// The flag `killOp` raises for the command's operation (FR-025): the statement ends with `Interrupted` (11601)
+    /// before its next step once it is raised. `None` for a statement outside an operation of the node.
+    pub interrupt: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// What the `explain` command asks of a statement (FR-037, FR-039).
@@ -485,6 +488,7 @@ fn prepare<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<SqlJob, CommandE
         reader,
         explain: None,
         introspection,
+        interrupt: None,
     })
 }
 
@@ -714,6 +718,13 @@ fn reply<B: Backend + ?Sized>(
 ///
 /// The statement's error with its code.
 pub fn run_job(job: SqlJob, runner: &mut dyn Runner) -> Result<SqlAnswer, CommandError> {
+    if job
+        .interrupt
+        .as_ref()
+        .is_some_and(|killed| killed.load(std::sync::atomic::Ordering::Acquire))
+    {
+        return Err(CommandError::new(crate::error::INTERRUPTED, "operation was interrupted"));
+    }
     let statement = &job.statement;
     let mut catalog = StatementCatalog::new(job.database.clone());
     let mut tables = BTreeMap::new();

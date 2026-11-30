@@ -1161,7 +1161,10 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         &mut self,
         job: crate::commands::sql::SqlJob,
     ) -> Result<crate::commands::sql::SqlAnswer, CommandError> {
-        self.inner.sql_run(job)
+        self.check()?;
+        // `killOp` of the operation reaches the statement between two of its steps (025 FR-025).
+        let interrupt = Some(std::sync::Arc::clone(&self.cancel.0));
+        self.inner.sql_run(crate::commands::sql::SqlJob { interrupt, ..job })
     }
 
     fn sql_reader(&mut self) -> Option<Box<dyn crate::commands::sql::scan::TableRead>> {

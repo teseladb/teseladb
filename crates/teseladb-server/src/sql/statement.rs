@@ -59,7 +59,12 @@ pub fn run(job: SqlJob, deadline: Option<Instant>) -> Result<SqlAnswer, CommandE
         return run_job(job, &mut PlainRunner);
     }
     let _permit = admission::acquire(limit, deadline).map_err(|e| command_error(&e))?;
-    let control = Control::new(deadline);
+    let control = match &job.interrupt {
+        Some(killed) => Control::with_killer(deadline, std::sync::Arc::clone(killed)),
+        None => Control::new(deadline),
+    };
+    // A `killOp` that came while the statement waited in the queue ends it before its first step.
+    control.check().map_err(|e| command_error(&e))?;
     let options = StepOptions::of(&job.params);
     #[expect(
         clippy::cast_precision_loss,
