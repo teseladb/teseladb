@@ -15,6 +15,8 @@ use std::rc::Rc;
 use teseladb_columns::account::MemoryAccount;
 use teseladb_columns::datatypes::SchemaRef;
 use teseladb_columns::record_batch::RecordBatch;
+use teseladb_columns::time::{DateTime, Utc};
+pub use teseladb_sqlfn::env::StatementEnv as FunctionEnv;
 use teseladb_sqlplan::common::SqlError;
 
 use crate::budget::Budget;
@@ -182,14 +184,12 @@ impl Inputs {
 }
 
 /// What a statement runs with, the same in every operator and every shard: none of it is read from the system.
+/// The instant, the seed and the zone are those the functions see (`teseladb_sqlfn::env`); the execution adds the
+/// memory account, the size of a batch, the limit of an operator and the files of the temporary store.
 #[derive(Debug, Clone)]
 pub struct StatementEnv {
-    /// The instant of the statement, in microseconds since the Unix epoch, as the node fixes `$$NOW`.
-    pub now_micros: i64,
-    /// The seed of the statement: of `random()` and of the hash of its tables and partitions.
-    pub seed: u64,
-    /// The time zone of the session.
-    pub time_zone: Rc<str>,
+    /// The instant, the seed and the zone of the statement, as the functions take them.
+    pub functions: FunctionEnv,
     /// The memory of the statement in this shard.
     pub memory: MemoryAccount,
     /// The rows of a batch.
@@ -200,17 +200,39 @@ pub struct StatementEnv {
 }
 
 impl StatementEnv {
-    /// The environment of a statement at `now_micros` with `seed`, its account and the batches of a reactor.
+    /// The environment of a statement at `now_micros` (microseconds since 1970, as the node fixes `$$NOW`) with
+    /// `seed`, in UTC, with its account and the batches of a reactor.
     pub fn new(now_micros: i64, seed: u64, memory: MemoryAccount) -> Self {
+        let instant = DateTime::<Utc>::from_timestamp_micros(now_micros)
+            .unwrap_or_else(|| DateTime::<Utc>::from_timestamp_nanos(0));
+        Self::with_functions(FunctionEnv::new(instant, seed, None), memory)
+    }
+
+    /// The environment of a statement whose functions see `functions`, with its account and the batches of a
+    /// reactor.
+    pub fn with_functions(functions: FunctionEnv, memory: MemoryAccount) -> Self {
         Self {
-            now_micros,
-            seed,
-            time_zone: Rc::from("UTC"),
+            functions,
             memory,
             batch_rows: REACTOR_BATCH_ROWS,
             operator_memory_limit: OPERATOR_MEMORY_LIMIT,
             next_spill_file: Rc::new(Cell::new(0)),
         }
+    }
+
+    /// The instant of the statement, in microseconds since 1970.
+    pub fn now_micros(&self) -> i64 {
+        self.functions.instant().timestamp_micros()
+    }
+
+    /// The seed of the statement: of `random()` and of the hash of its tables and partitions.
+    pub fn seed(&self) -> u64 {
+        self.functions.seed()
+    }
+
+    /// The time zone of the session, `None` for UTC.
+    pub fn time_zone(&self) -> Option<&str> {
+        self.functions.zone()
     }
 
     /// The same environment with batches of `rows` rows.
@@ -227,7 +249,11 @@ impl StatementEnv {
 
     /// The same environment in the time zone `zone`.
     pub fn with_time_zone(mut self, zone: &str) -> Self {
-        self.time_zone = Rc::from(zone);
+        self.functions = FunctionEnv::new(
+            self.functions.instant(),
+            self.functions.seed(),
+            Some(zone.to_owned()),
+        );
         self
     }
 
@@ -286,7 +312,8 @@ mod tests {
         assert_eq!(env.new_spill_file(), SpillFile(0));
         assert_eq!(copy.new_spill_file(), SpillFile(1));
         assert_eq!(env.batch_rows, 1);
-        assert_eq!(&*env.time_zone, "Europe/Madrid");
+        assert_eq!(env.time_zone(), Some("Europe/Madrid"));
+        assert_eq!((env.seed(), env.now_micros()), (7, 0));
         assert_eq!(env.with_operator_memory_limit(5).operator_memory_limit, 5);
     }
 }

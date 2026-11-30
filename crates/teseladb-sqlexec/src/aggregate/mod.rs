@@ -32,6 +32,7 @@ use crate::error;
 use crate::operator::{Batch, InputId, Inputs, Operator, SpillFile, StatementEnv, Step};
 use crate::physical_expr::PhysicalExpr;
 use crate::physical_expr::aggregate::AggregateFunctionExpr;
+use crate::physical_expr::aggregate::groups_accumulator::GroupsAccumulatorAdapter;
 use crate::spill::{ReadStep, SpillCodec, SpillReader, SpillWriter};
 
 const INPUT: InputId = InputId(0);
@@ -182,7 +183,7 @@ impl HashAggregate {
             accumulators: self
                 .aggregates
                 .iter()
-                .map(|aggregate| aggregate.create_groups_accumulator())
+                .map(|aggregate| groups_accumulator(aggregate))
                 .collect::<Result<Vec<_>>>()?,
             spilled: None,
         })
@@ -190,7 +191,7 @@ impl HashAggregate {
 
     fn start(&mut self, env: &StatementEnv) -> Result<()> {
         if self.keys.is_none() {
-            self.keys = Some(KeyRows::try_new(&self.key_types, env.seed)?);
+            self.keys = Some(KeyRows::try_new(&self.key_types, env.seed())?);
             self.partitions =
                 (0..self.fanout).map(|_| self.new_partition()).collect::<Result<Vec<_>>>()?;
         }
@@ -586,6 +587,16 @@ impl HashAggregate {
         }
         Ok(())
     }
+}
+
+/// The accumulator by groups of `aggregate`: its own when the function has one, and otherwise one accumulator of a
+/// group for each group, through the adapter, as the original does.
+fn groups_accumulator(aggregate: &Rc<AggregateFunctionExpr>) -> Result<Box<dyn GroupsAccumulator>> {
+    if aggregate.groups_accumulator_supported() {
+        return aggregate.create_groups_accumulator();
+    }
+    let factory = Rc::clone(aggregate);
+    Ok(Box::new(GroupsAccumulatorAdapter::new(move || factory.create_accumulator())))
 }
 
 /// The partition of a group whose keys hash to `hash`: by its top bits, which the table does not use for its slots.
