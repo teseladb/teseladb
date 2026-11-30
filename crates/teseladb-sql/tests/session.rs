@@ -77,6 +77,33 @@ fn an_alias_the_outer_select_repeats_takes_the_suffix_of_the_results_repeated_na
 }
 
 #[test]
+fn a_column_without_alias_the_outer_select_repeats_takes_the_same_suffix_in_every_branch() {
+    // psql's `\d` lists publications with `SELECT pubname, NULL, NULL ... UNION ...`: one rule for every repeated
+    // name of the result, with or without an alias, in each branch of a set operation.
+    let mut session = session();
+    let names = |session: &mut Session, sql: &str| -> Vec<String> {
+        let statement = one(session, sql);
+        let plan = plan_of(session.run(&statement, &catalog(), &[]).expect(sql));
+        plan.schema().fields().iter().map(|f| f.name().clone()).collect()
+    };
+    assert_eq!(
+        names(
+            &mut session,
+            "SELECT country, NULL, NULL FROM orders UNION SELECT country, NULL, NULL FROM orders"
+        ),
+        ["country", "NULL", "NULL_2"]
+    );
+    assert_eq!(
+        names(&mut session, "SELECT total, Total, total AS total_2 FROM orders"),
+        ["total", "total_3", "total_2"]
+    );
+    // Inside a subquery a repeated column is refused as the original refuses it.
+    let inner =
+        one(&mut session, "SELECT s.country FROM (SELECT country, country FROM orders) AS s");
+    assert!(session.run(&inner, &catalog(), &[]).is_err());
+}
+
+#[test]
 fn explain_and_a_prepared_statement_show_the_names_the_rows_of_repeated_aliases_take() {
     let mut session = session();
     for sql in [
