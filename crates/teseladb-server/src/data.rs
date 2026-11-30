@@ -916,6 +916,8 @@ impl DataCore {
         self.host.set_local_ids(ranges.local_ids);
         self.host.set_counted_resolutions(ranges.counted_resolutions);
         self.host.set_sized_counts(ranges.sized_counts);
+        // The column pieces every node reads (025 FR-056), unless a measurement run pinned them.
+        self.lsm.borrow_mut().set_column_pieces_by_versions(ranges.column_pieces);
         self.collections.clone_from(&ranges.collections);
         if let Some(ms) = ranges.history_ms {
             self.host.set_gc_ttl_ms(ms);
