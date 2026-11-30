@@ -17,8 +17,8 @@ use teseladb_wire::commands::sql::{
 };
 use teseladb_wire::error::{CommandError, INTERNAL_ERROR};
 
-use super::admission;
 use super::driver::{self, Control, StepOptions};
+use super::{admission, metrics};
 
 /// What runs a statement's parts on a reactor: the optimizer with a yield point after each rule, the operators from a
 /// coroutine of the SQL's group.
@@ -53,12 +53,21 @@ impl Runner for ReactorRunner {
 ///
 /// The statement's error with its code; `MaxTimeMSExpired` (50) when its time ends in the queue or between two steps.
 pub fn run(job: SqlJob, deadline: Option<Instant>) -> Result<SqlAnswer, CommandError> {
+    let answer = run_admitted(job, deadline);
+    metrics::finished(metrics::Port::Wire, answer.is_ok());
+    answer
+}
+
+/// [`run`], without counting how it ended.
+fn run_admitted(job: SqlJob, deadline: Option<Instant>) -> Result<SqlAnswer, CommandError> {
     let limit = admission::limit_of(&job.params);
     if !wait::in_engine_thread() {
         // A thread that is not the engine's (a command-line tool, a unit test) has no group to run in.
         return run_job(job, &mut PlainRunner);
     }
+    let queued = Instant::now();
     let _permit = admission::acquire(limit, deadline).map_err(|e| command_error(&e))?;
+    metrics::queue_wait(queued.elapsed());
     let control = match &job.interrupt {
         Some(killed) => Control::with_killer(deadline, std::sync::Arc::clone(killed)),
         None => Control::new(deadline),

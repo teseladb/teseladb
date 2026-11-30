@@ -1192,6 +1192,10 @@ impl<B: Backend + ?Sized> Backend for Guarded<'_, B> {
         self.inner.sql_place(params)
     }
 
+    fn sql_status(&mut self) -> Option<Document> {
+        self.inner.sql_status()
+    }
+
     fn scan_columns(
         &mut self,
         span: (&[u8], &[u8]),

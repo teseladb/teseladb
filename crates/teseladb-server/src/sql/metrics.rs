@@ -1,16 +1,135 @@
-//! What the native SQL counts (025 `contracts/options-metrics.md`): the statements of the node in the node's atomics,
-//! the steps of each shard in that shard's thread-locals, which nothing else writes. No metric holds the text of a
-//! statement, a value or a credential.
+//! What the native SQL counts (025 FR-086, `contracts/options-metrics.md`): the statements of the node in the node's
+//! atomics, the steps of each shard in that shard's thread-locals and in the node's histogram of that shard, which
+//! only that shard writes. [`render`] writes them for `/metrics` and [`status`] for `serverStatus`. No metric holds
+//! the text of a statement, a value or a credential.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+use teseladb_bson::Document;
 
 /// `teseladb_sql_statements_running`.
 static RUNNING: AtomicU64 = AtomicU64::new(0);
 /// `teseladb_sql_statements_queued`.
 static QUEUED: AtomicU64 = AtomicU64::new(0);
+
+/// The upper bounds, in microseconds, of the buckets of the histograms of the SQL; the last bucket is `+Inf`.
+pub const BUCKETS_MICROS: [u64; 8] = [50, 100, 200, 500, 1_000, 10_000, 100_000, 1_000_000];
+
+/// A histogram of durations, in microseconds, that any thread may add to.
+#[derive(Debug)]
+pub struct Histogram {
+    /// Each bucket's count, `+Inf` last; not cumulative.
+    buckets: [AtomicU64; BUCKETS_MICROS.len() + 1],
+    count: AtomicU64,
+    sum: AtomicU64,
+}
+
+impl Histogram {
+    /// An empty histogram.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            buckets: [const { AtomicU64::new(0) }; BUCKETS_MICROS.len() + 1],
+            count: AtomicU64::new(0),
+            sum: AtomicU64::new(0),
+        }
+    }
+
+    /// Adds one duration of `micros`.
+    pub fn observe(&self, micros: u64) {
+        let bucket = BUCKETS_MICROS
+            .iter()
+            .position(|&bound| micros <= bound)
+            .unwrap_or(BUCKETS_MICROS.len());
+        self.buckets[bucket].fetch_add(1, Ordering::Relaxed);
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.sum.fetch_add(micros, Ordering::Relaxed);
+    }
+
+    /// The durations added.
+    #[must_use]
+    pub fn count(&self) -> u64 {
+        self.count.load(Ordering::Relaxed)
+    }
+
+    /// Their sum, in microseconds.
+    #[must_use]
+    pub fn sum(&self) -> u64 {
+        self.sum.load(Ordering::Relaxed)
+    }
+
+    /// Writes its lines in the exposition format under `name`, with `labels` (`key="value"` pairs, or empty).
+    fn render(&self, out: &mut String, name: &str, labels: &str) {
+        let mut cumulative = 0;
+        let sep = if labels.is_empty() { "" } else { "," };
+        for (i, bound) in BUCKETS_MICROS.iter().enumerate() {
+            cumulative += self.buckets[i].load(Ordering::Relaxed);
+            let _ = writeln!(out, "{name}_bucket{{{labels}{sep}le=\"{bound}\"}} {cumulative}");
+        }
+        cumulative += self.buckets[BUCKETS_MICROS.len()].load(Ordering::Relaxed);
+        let _ = writeln!(out, "{name}_bucket{{{labels}{sep}le=\"+Inf\"}} {cumulative}");
+        let braces = if labels.is_empty() { String::new() } else { format!("{{{labels}}}") };
+        let _ = writeln!(out, "{name}_sum{braces} {}", self.sum());
+        let _ = writeln!(out, "{name}_count{braces} {}", self.count());
+    }
+}
+
+impl Default for Histogram {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The shards whose steps have a histogram of their own; a shard past them shares the last one.
+const SHARD_HISTOGRAMS: usize = 256;
+
+/// `teseladb_sql_step_micros{shard}`.
+static STEP_MICROS: [Histogram; SHARD_HISTOGRAMS] = [const { Histogram::new() }; SHARD_HISTOGRAMS];
+/// `teseladb_sql_queue_wait_micros`.
+static QUEUE_WAIT: Histogram = Histogram::new();
+/// `teseladb_sql_steps_over_budget_total{shard,operator}`: written only when a step passes its budget.
+static OVER_BUDGET: Mutex<BTreeMap<(u32, String), u64>> = Mutex::new(BTreeMap::new());
+/// `teseladb_sql_spill_bytes_total`.
+static SPILL_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// The port a statement came by (`teseladb_sql_statements_total{port}`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Port {
+    /// The `sql` command of the drivers' port.
+    Wire,
+    /// The REST interface.
+    Rest,
+    /// The MCP server.
+    Mcp,
+    /// The port of the BI tools.
+    Sql,
+    /// Flight SQL.
+    Flight,
+}
+
+impl Port {
+    const ALL: [Port; 5] = [Port::Wire, Port::Rest, Port::Mcp, Port::Sql, Port::Flight];
+
+    /// Its value of the label `port`.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Port::Wire => "wire",
+            Port::Rest => "rest",
+            Port::Mcp => "mcp",
+            Port::Sql => "sql",
+            Port::Flight => "flight",
+        }
+    }
+}
+
+/// `teseladb_sql_statements_total{port,result}`: by port, statements that ended well then those that failed.
+static FINISHED: [[AtomicU64; 2]; 5] = [const { [const { AtomicU64::new(0) }; 2] }; 5];
 
 /// The steps of one shard.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -37,14 +156,46 @@ thread_local! {
 
 /// Counts a step of `operator` that took `took`, over its budget when longer than `budget`.
 pub fn step(operator: &str, took: Duration, budget: Duration) {
+    let micros = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
+    let shard = teseladb_io::engine::wait::this_shard().unwrap_or(0);
+    let histogram = usize::try_from(shard).unwrap_or(usize::MAX).min(SHARD_HISTOGRAMS - 1);
+    STEP_MICROS[histogram].observe(micros);
+    let over = took > budget;
     STEPS.with(|s| {
         let mut s = s.borrow_mut();
         s.steps += 1;
-        s.micros = s.micros.saturating_add(u64::try_from(took.as_micros()).unwrap_or(u64::MAX));
-        if took > budget {
+        s.micros = s.micros.saturating_add(micros);
+        if over {
             *s.over_budget.entry(operator.to_owned()).or_default() += 1;
         }
     });
+    if over {
+        let mut all = OVER_BUDGET.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *all.entry((shard, operator.to_owned())).or_default() += 1;
+    }
+}
+
+/// Counts the wait of a statement in the node's queue.
+pub fn queue_wait(waited: Duration) {
+    QUEUE_WAIT.observe(u64::try_from(waited.as_micros()).unwrap_or(u64::MAX));
+}
+
+/// Counts a statement of `port` that ended, well or with an error.
+pub fn finished(port: Port, ok: bool) {
+    let i = Port::ALL.iter().position(|&p| p == port).unwrap_or(0);
+    FINISHED[i][usize::from(!ok)].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The statements of `port` that ended well, and those that failed.
+#[must_use]
+pub fn finished_of(port: Port) -> (u64, u64) {
+    let i = Port::ALL.iter().position(|&p| p == port).unwrap_or(0);
+    (FINISHED[i][0].load(Ordering::Relaxed), FINISHED[i][1].load(Ordering::Relaxed))
+}
+
+/// Counts `bytes` a statement spilled to its temporary store.
+pub fn spilled(bytes: u64) {
+    SPILL_BYTES.fetch_add(bytes, Ordering::Relaxed);
 }
 
 /// The steps of the calling shard.
@@ -63,6 +214,121 @@ pub fn running() -> u64 {
 #[must_use]
 pub fn queued() -> u64 {
     QUEUED.load(Ordering::Relaxed)
+}
+
+/// The counters of the reads of the statements' tables, from the scans of the command (`teseladb_sql_blocks_total`,
+/// `teseladb_sql_schema_mismatches_total`).
+fn reads() -> [(&'static str, u64); 2] {
+    use teseladb_wire::commands::sql::scan;
+    [("columns", scan::column_blocks_total()), ("pruned", scan::blocks_pruned_total())]
+}
+
+/// Writes the metrics of the SQL in the exposition format of `/metrics`.
+pub fn render(out: &mut String) {
+    let name = "teseladb_sql_statements_total";
+    let _ = writeln!(out, "# HELP {name} Statements of the SQL that ended, by port and result.");
+    let _ = writeln!(out, "# TYPE {name} counter");
+    for port in Port::ALL {
+        let (ok, failed) = finished_of(port);
+        let label = port.label();
+        let _ = writeln!(out, "{name}{{port=\"{label}\",result=\"ok\"}} {ok}");
+        let _ = writeln!(out, "{name}{{port=\"{label}\",result=\"error\"}} {failed}");
+    }
+    for (name, help, value) in [
+        (
+            "teseladb_sql_statements_running",
+            "Statements of the SQL running as coordinator.",
+            running(),
+        ),
+        (
+            "teseladb_sql_statements_queued",
+            "Statements of the SQL waiting in the node's queue.",
+            queued(),
+        ),
+    ] {
+        let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}");
+    }
+    let name = "teseladb_sql_queue_wait_micros";
+    let _ = writeln!(out, "# HELP {name} Wait of the statements in the node's queue.");
+    let _ = writeln!(out, "# TYPE {name} histogram");
+    QUEUE_WAIT.render(out, name, "");
+    let name = "teseladb_sql_step_micros";
+    let _ = writeln!(out, "# HELP {name} Duration of each step of the operators of the SQL.");
+    let _ = writeln!(out, "# TYPE {name} histogram");
+    for (shard, histogram) in STEP_MICROS.iter().enumerate() {
+        if histogram.count() > 0 {
+            histogram.render(out, name, &format!("shard=\"{shard}\""));
+        }
+    }
+    let name = "teseladb_sql_steps_over_budget_total";
+    let _ = writeln!(out, "# HELP {name} Steps that lasted longer than sqlStepBudgetMicros.");
+    let _ = writeln!(out, "# TYPE {name} counter");
+    let over = OVER_BUDGET.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    for ((shard, operator), n) in over {
+        let _ = writeln!(out, "{name}{{shard=\"{shard}\",operator=\"{operator}\"}} {n}");
+    }
+    let name = "teseladb_sql_spill_bytes_total";
+    let _ = writeln!(out, "# HELP {name} Bytes the statements spilled to their temporary stores.");
+    let _ = writeln!(out, "# TYPE {name} counter\n{name} {}", SPILL_BYTES.load(Ordering::Relaxed));
+    let name = "teseladb_sql_blocks_total";
+    let _ = writeln!(
+        out,
+        "# HELP {name} Blocks read as columns, and blocks ruled out by their zone maps."
+    );
+    let _ = writeln!(out, "# TYPE {name} counter");
+    for (kind, n) in reads() {
+        let _ = writeln!(out, "{name}{{kind=\"{kind}\"}} {n}");
+    }
+    let name = "teseladb_sql_schema_mismatches_total";
+    let _ = writeln!(out, "# HELP {name} Values that did not fit the type of their column.");
+    let mismatches = teseladb_wire::commands::sql::scan::schema_mismatches_total();
+    let _ = writeln!(out, "# TYPE {name} counter\n{name} {mismatches}");
+}
+
+/// The section `sql` of `serverStatus`: the same counters as [`render`], summed over shards and ports.
+#[must_use]
+pub fn status() -> Document {
+    let mut statements =
+        Document::new().with("running", count(running())).with("queued", count(queued()));
+    for port in Port::ALL {
+        let (ok, failed) = finished_of(port);
+        statements
+            .push(port.label(), Document::new().with("ok", count(ok)).with("error", count(failed)));
+    }
+    let (steps, step_micros) =
+        STEP_MICROS.iter().fold((0, 0), |(n, sum), h| (n + h.count(), sum + h.sum()));
+    let over: u64 =
+        OVER_BUDGET.lock().unwrap_or_else(std::sync::PoisonError::into_inner).values().sum();
+    let mut blocks = Document::new();
+    for (kind, n) in reads() {
+        blocks.push(kind, count(n));
+    }
+    Document::new()
+        .with("statements", statements)
+        .with(
+            "queueWait",
+            Document::new()
+                .with("count", count(QUEUE_WAIT.count()))
+                .with("micros", count(QUEUE_WAIT.sum())),
+        )
+        .with(
+            "steps",
+            Document::new()
+                .with("count", count(steps))
+                .with("micros", count(step_micros))
+                .with("overBudget", count(over)),
+        )
+        .with("spillBytes", count(SPILL_BYTES.load(Ordering::Relaxed)))
+        .with("blocks", blocks)
+        .with(
+            "schemaMismatches",
+            count(teseladb_wire::commands::sql::scan::schema_mismatches_total()),
+        )
+}
+
+/// A count as the int64 of a document; one past its range shows as the largest.
+fn count(n: u64) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
 }
 
 /// A gauge of the node moved by one, back when dropped.
@@ -88,5 +354,56 @@ impl Gauge {
 impl Drop for Gauge {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_histogram_writes_cumulative_buckets_its_sum_and_its_count() {
+        let h = Histogram::new();
+        for micros in [10, 150, 150, 2_000_000] {
+            h.observe(micros);
+        }
+        let mut out = String::new();
+        h.render(&mut out, "m", "shard=\"3\"");
+        assert!(out.lines().any(|l| l == "m_bucket{shard=\"3\",le=\"50\"} 1"), "{out}");
+        assert!(out.lines().any(|l| l == "m_bucket{shard=\"3\",le=\"200\"} 3"), "{out}");
+        assert!(out.lines().any(|l| l == "m_bucket{shard=\"3\",le=\"1000000\"} 3"), "{out}");
+        assert!(out.lines().any(|l| l == "m_bucket{shard=\"3\",le=\"+Inf\"} 4"), "{out}");
+        assert!(out.lines().any(|l| l == "m_sum{shard=\"3\"} 2000310"), "{out}");
+        assert!(out.lines().any(|l| l == "m_count{shard=\"3\"} 4"), "{out}");
+    }
+
+    #[test]
+    fn the_metrics_name_every_counter_of_the_contract_and_no_statement_text() {
+        finished(Port::Wire, true);
+        finished(Port::Wire, false);
+        step("Sort", Duration::from_millis(5), Duration::from_micros(200));
+        queue_wait(Duration::from_micros(70));
+        let mut out = String::new();
+        render(&mut out);
+        for name in [
+            "# TYPE teseladb_sql_statements_total counter",
+            "# TYPE teseladb_sql_statements_running gauge",
+            "# TYPE teseladb_sql_statements_queued gauge",
+            "# TYPE teseladb_sql_queue_wait_micros histogram",
+            "# TYPE teseladb_sql_step_micros histogram",
+            "# TYPE teseladb_sql_steps_over_budget_total counter",
+            "# TYPE teseladb_sql_spill_bytes_total counter",
+            "# TYPE teseladb_sql_blocks_total counter",
+            "# TYPE teseladb_sql_schema_mismatches_total counter",
+        ] {
+            assert!(out.lines().any(|l| l == name), "{name} in {out}");
+        }
+        assert!(
+            out.contains("teseladb_sql_statements_total{port=\"wire\",result=\"error\"}"),
+            "{out}"
+        );
+        assert!(out.contains("operator=\"Sort\""), "{out}");
+        let status = status();
+        assert!(status.get("statements").is_some() && status.get("steps").is_some(), "{status:?}");
     }
 }

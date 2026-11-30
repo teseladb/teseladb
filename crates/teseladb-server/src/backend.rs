@@ -2397,6 +2397,10 @@ impl Backend for ServerBackend {
         self.h.routes.sql_frames()
     }
 
+    fn sql_status(&mut self) -> Option<teseladb_bson::Document> {
+        Some(crate::sql::metrics::status())
+    }
+
     fn sql_place(
         &mut self,
         params: &teseladb_wire::commands::server_params::SqlParams,

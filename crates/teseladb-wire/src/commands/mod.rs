@@ -993,6 +993,11 @@ pub trait Backend {
     ) -> Result<Option<sql::SqlPlace>, CommandError> {
         Ok(None)
     }
+    /// The section `sql` of `serverStatus` (025 FR-086, `contracts/options-metrics.md`): the node's counters of its
+    /// statements, steps, spills and reads. `None` by default: a backend without a node reports none.
+    fn sql_status(&mut self) -> Option<Document> {
+        None
+    }
     /// What reads the tables of a statement of the native SQL from the thread the statement runs in (025 FR-030): a
     /// node gives a reader of its own, made for that thread, that reads the ranges' published views and their
     /// column blocks. `None` by default: the command reads the documents first, and the statement reads them.

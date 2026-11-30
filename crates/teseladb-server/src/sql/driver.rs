@@ -243,7 +243,10 @@ pub fn drive(
             match advanced {
                 Err(e) => return Ok(Err(e)),
                 Ok(Advance::Batch(batch)) => out.push(batch),
-                Ok(Advance::Done) => return Ok(Ok(out)),
+                Ok(Advance::Done) => {
+                    metrics::spilled(store.written_bytes);
+                    return Ok(Ok(out));
+                }
                 Ok(Advance::Stepped(_)) => {}
             }
             maybe_yield().await;

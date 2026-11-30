@@ -455,6 +455,12 @@ pub fn server_status<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Docume
             d.push(name, section);
         }
     }
+    // The node's native SQL (025 FR-086), on a node that runs it.
+    if shown(ctx.cmd, "sql")
+        && let Some(sql) = ctx.backend.sql_status()
+    {
+        d.push("sql", sql);
+    }
     d.push("ok", 1.0);
     Ok(d)
 }
