@@ -11,13 +11,19 @@
 //!   constraints, else `P<columns>` for a primary key and `U<columns>` for a unique key, joined by `;`);
 //! - `drop <name>`: a table the next queries no longer see;
 //! - `query <sql> <answer> <text> [<reason>]`: `OK` with the plan, or `ERR` with the error, as the original gives
-//!   them; `OWN-OK` or `OWN-ERR` with the node's own answer and the reason it differs on purpose.
+//!   them; `OWN-OK` or `OWN-ERR` with the node's own answer and the reason it differs on purpose;
+//! - `display <with schema> <graphviz> <pg-json>`: the other texts of the plan of the query before, as the original
+//!   writes them (the statements of our own and the compat corpus).
+//!
+//! Every plan the node makes is also checked against what holds without the original: a copy is equal and orders
+//! as equal, and each node built again from its expressions and inputs is the same node.
 //!
 //! Fields are separated by tabs; `\\`, `\n`, `\t` and `\r` stand for those characters, and `${name:X}` for the
 //! constant `X` of `teseladb-names` (the name of the function that casts by a type's name). Both sides fold the time
 //! functions with the statement time 2026-01-01T00:00:00Z, and the tables take every filter as a hint they do not
 //! apply (the original's tables in memory), so the plan keeps them.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::panic::AssertUnwindSafe;
 use std::rc::Rc;
@@ -29,11 +35,12 @@ use teseladb_sqlfn::{aggregate, scalar, window};
 use teseladb_sqlparse::dialect::Dialect;
 use teseladb_sqlparse::parser::Parser;
 use teseladb_sqlplan::common::config::ConfigOptions;
+use teseladb_sqlplan::common::tree_node::{TreeNode, TreeNodeRecursion};
 use teseladb_sqlplan::common::{Constraint, Constraints, Result, SqlError, TableReference};
 use teseladb_sqlplan::expr::planner::{ContextProvider, ExprPlanner};
 use teseladb_sqlplan::expr::registry::{FunctionRegistry, MemoryFunctionRegistry};
 use teseladb_sqlplan::expr::{
-    AggregateUDF, Expr, ScalarUDF, TableProviderFilterPushDown, TableSource, WindowUDF,
+    AggregateUDF, Expr, LogicalPlan, ScalarUDF, TableProviderFilterPushDown, TableSource, WindowUDF,
 };
 use teseladb_sqlplan::optimizer::evaluator::set_physical_expr_creator;
 use teseladb_sqlplan::optimizer::{Analyzer, Optimizer, OptimizerConfig, OptimizerContext};
@@ -241,8 +248,8 @@ impl ContextProvider for Catalogue {
     }
 }
 
-/// The node's answer to a query: its optimized plan as text, or its error.
-fn answer(catalogue: &Catalogue, sql: &str) -> Result<String> {
+/// The node's answer to a query: its optimized plan, or its error.
+fn answer(catalogue: &Catalogue, sql: &str) -> Result<LogicalPlan> {
     let mut statements = Parser::parse_sql(&Dialect, sql)?;
     let statement = statements.remove(0);
     let plan = SqlToRel::new(catalogue).sql_statement_to_plan(statement)?;
@@ -251,8 +258,47 @@ fn answer(catalogue: &Catalogue, sql: &str) -> Result<String> {
         .with_query_execution_start_time(start)
         .with_function_registry(Rc::clone(&catalogue.registry));
     let plan = Analyzer::new().execute_and_check(plan, &config.options(), |_, _| {})?;
-    let plan = Optimizer::new().optimize(plan, &config, |_, _| {})?;
-    Ok(plan.display_indent().to_string())
+    Optimizer::new().optimize(plan, &config, |_, _| {})
+}
+
+/// What holds of every plan the node makes, without the original: a copy is equal to it and orders as equal, and
+/// every node built again from its own expressions and inputs is the same node. Returns what does not hold.
+fn invariants(plan: &LogicalPlan, previous: Option<&LogicalPlan>) -> Option<String> {
+    let copy = plan.clone();
+    if copy != *plan {
+        return Some("a copy is not equal".to_owned());
+    }
+    // A plan holding a value without an order (a list of lists, as in the original) does not order at all.
+    let order = plan.partial_cmp(&copy);
+    if order.is_some_and(|o| o != Ordering::Equal) {
+        return Some(format!("a copy orders as {order:?}"));
+    }
+    if let Some(previous) = previous {
+        // Plans of two statements compare without failing; equal only if they are the same plan.
+        let order = plan.partial_cmp(previous);
+        if order == Some(Ordering::Equal) && plan != previous {
+            return Some("two different plans order as equal".to_owned());
+        }
+    }
+    let mut broken = None;
+    let walked = plan.apply(|node| {
+        let inputs = node.inputs().into_iter().cloned().collect();
+        // The same node: its text and its columns (the keys a projection derives may be found anew).
+        let same = |rebuilt: &LogicalPlan| {
+            rebuilt.display().to_string() == node.display().to_string()
+                && rebuilt.schema().fields() == node.schema().fields()
+        };
+        match node.with_new_exprs(node.expressions(), inputs) {
+            Ok(rebuilt) if same(&rebuilt) => {}
+            Ok(rebuilt) => broken = Some(format!("rebuilt differs: {}", rebuilt.display())),
+            Err(error) => broken = Some(format!("not rebuilt: {error}")),
+        }
+        Ok(if broken.is_some() { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+    });
+    if let Err(error) = walked {
+        return Some(error.to_string());
+    }
+    broken
 }
 
 #[test]
@@ -262,6 +308,7 @@ fn every_query_of_the_oracle_is_planned_as_the_original_plans_it() {
     let mut differences = Vec::new();
     let mut queries = 0;
     let mut hints = false;
+    let mut last: Option<LogicalPlan> = None;
     for (number, line) in teseladb_names::expand_static(ORACLE).lines().enumerate() {
         let fields: Vec<&str> = line.split('\t').collect();
         match fields[0] {
@@ -288,13 +335,43 @@ fn every_query_of_the_oracle_is_planned_as_the_original_plans_it() {
                 let sql = unescape(fields[1]);
                 let planned =
                     std::panic::catch_unwind(AssertUnwindSafe(|| answer(&catalogue, &sql)));
-                let (got_kind, got) = match planned {
-                    Ok(Ok(plan)) => ("OK", escape(&plan)),
+                let (got_kind, got) = match &planned {
+                    Ok(Ok(plan)) => ("OK", escape(&plan.display_indent().to_string())),
                     Ok(Err(error)) => ("ERR", escape(&error.to_string())),
                     Err(_) => ("PANIC", String::new()),
                 };
                 if kind.trim_start_matches("OWN-") != got_kind || got != expected {
                     differences.push(format!("DIFF\t{}\t{got_kind}\t{got}", number + 1));
+                }
+                let plan = match planned {
+                    Ok(Ok(plan)) => Some(plan),
+                    _ => None,
+                };
+                if let Some(plan) = &plan
+                    && let Some(broken) = invariants(plan, last.as_ref())
+                {
+                    differences.push(format!(
+                        "DIFF\t{}\tINVARIANT\t{}",
+                        number + 1,
+                        escape(&broken)
+                    ));
+                }
+                if plan.is_some() {
+                    last = plan;
+                }
+            }
+            "display" => {
+                // The other texts of the plan just made: with its schema, as graphviz, as pg-json.
+                let Some(plan) = &last else { panic!("display without a plan at {}", number + 1) };
+                let got = [
+                    escape(&plan.display_indent_schema().to_string()),
+                    escape(&plan.display_graphviz().to_string()),
+                    escape(&plan.display_pg_json().to_string()),
+                ];
+                for (i, text) in got.iter().enumerate() {
+                    if fields[i + 1] != text {
+                        differences.push(format!("DIFF\t{}\tDISPLAY{i}\t{text}", number + 1));
+                    }
                 }
             }
             other => panic!("unknown line {other:?} at {}", number + 1),
