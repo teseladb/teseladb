@@ -21,6 +21,7 @@ use teseladb_sqlwire::engine::{
 };
 use teseladb_sqlwire::errors::{SqlError, sqlstate};
 use teseladb_sqlwire::types::{ColumnType, Context, Value as BiValue, oid};
+use teseladb_wire::ops::{Interrupt, with_connection_interrupt};
 
 use super::ports::{
     self, Column, Cursor, Failure, NO_DATABASE, Started, bi_type, bi_value, bson_param,
@@ -34,6 +35,47 @@ const NOT_VARIABLES: [&str; 4] = ["user", "database", "options", "replication"];
 /// The error of a failed command, with the SQLSTATE of the contract.
 fn sql_error(f: &Failure) -> SqlError {
     SqlError::error(f.sqlstate(), f.message.clone())
+}
+
+/// Where in `sql` the error of `message` is, as the protocol's `P` field counts it (characters from 1), when the
+/// message gives its place: the parser ends its messages with ` at Line: <l>, Column: <c>`, both from 1.
+fn position_of(message: &str, sql: &str) -> Option<u32> {
+    let at = message.rfind("Line: ")?;
+    let (line, column) = message[at + "Line: ".len()..].split_once(", Column: ")?;
+    let line: usize = line.trim().parse().ok()?;
+    let digits: String = column.chars().take_while(char::is_ascii_digit).collect();
+    let column: usize = digits.parse().ok()?;
+    if line == 0 || column == 0 {
+        return None;
+    }
+    let before: usize = sql.split('\n').take(line - 1).map(|l| l.chars().count() + 1).sum();
+    // The place is in the text: its line exists and the column is in it or just past its end.
+    let in_text = sql.split('\n').nth(line - 1).is_some_and(|l| column <= l.chars().count() + 1);
+    in_text.then(|| u32::try_from(before + column).ok()).flatten()
+}
+
+/// The error of a failed command of statement `sql`, with its place in the text when it has one.
+fn sql_error_in(f: &Failure, sql: &str) -> SqlError {
+    let error = sql_error(f);
+    match position_of(&f.message, sql) {
+        Some(position) => error.at(position),
+        None => error,
+    }
+}
+
+/// The protocol's messages of a statement cut by its client and by its time.
+const CANCELLED_BY_USER: &str = "canceling statement due to user request";
+const CANCELLED_BY_TIMEOUT: &str = "canceling statement due to statement timeout";
+
+/// The error of a failed command of a statement that `cancel` may have cut: a cut one (`57014`) says, as the
+/// protocol does, whether its client cancelled it or its `statement_timeout` ended; the flag is lowered.
+fn statement_error(f: &Failure, cancel: &AtomicBool, sql: &str) -> SqlError {
+    if f.sqlstate() != sqlstate::QUERY_CANCELED {
+        return sql_error_in(f, sql);
+    }
+    let by_user = cancel.swap(false, Ordering::Relaxed);
+    let message = if by_user { CANCELLED_BY_USER } else { CANCELLED_BY_TIMEOUT };
+    SqlError::error(sqlstate::QUERY_CANCELED, message)
 }
 
 /// The engine of one connection.
@@ -124,7 +166,12 @@ impl BiEngine {
             command.push("maxTimeMS", i64::try_from(ms).unwrap_or(i64::MAX));
         }
         let mut exec = self.exec.borrow_mut();
-        ports::start(&mut *exec, Self::database(session), command)
+        // The connection's cancellation reaches the statement's operation, and so the statement between two of its
+        // steps, before its first rows too (FR-025).
+        let flag = Interrupt(self.cancel.clone());
+        with_connection_interrupt(&flag, || {
+            ports::start(&mut *exec, Self::database(session), command)
+        })
     }
 
     /// Reads the session's `statement_timeout` again, as `SET`, `RESET` or `DISCARD` may have changed it.
@@ -283,6 +330,8 @@ impl Engine for BiEngine {
         sql: &str,
         param_types: &[u32],
     ) -> Result<Description, SqlError> {
+        // A cancellation that came while nothing ran cuts nothing, the statements run to describe included.
+        self.cancel.store(false, Ordering::Relaxed);
         self.give_settings(session);
         self.drop_pending();
         // The count is the highest `$n` of the client's text: checked before anything of its size is made.
@@ -325,7 +374,7 @@ impl Engine for BiEngine {
             // Without its parameters it cannot run: its rows are described when it runs.
             return Ok(Description { param_types, columns: None });
         }
-        let started = self.run(session, sql, Vec::new()).map_err(|f| sql_error(&f))?;
+        let started = self.run(session, sql, Vec::new()).map_err(|f| sql_error_in(&f, sql))?;
         let columns = (!started.columns.is_empty()).then(|| announced(sql, &started.columns).0);
         self.pending = Some((sql.to_owned(), started));
         Ok(Description { param_types, columns })
@@ -363,7 +412,7 @@ impl Engine for BiEngine {
             sql,
             failed,
         );
-        let started = ran.map_err(|f| sql_error(&f))?;
+        let started = ran.map_err(|f| statement_error(&f, &self.cancel, sql))?;
         match variables_change(sql) {
             VariablesChange::None => {}
             // Back to the values of the start (contracts/bi-wire.md, "Limpieza"): those the start gave as `SET`.
@@ -386,6 +435,8 @@ impl Engine for BiEngine {
             types,
             skip,
             cancel: self.cancel.clone(),
+            // The statement's `statement_timeout` holds its later batches too, from when it was asked to run.
+            deadline_ms: self.timeout_ms.map(|t| crate::clock::wall_ms().saturating_add(t)),
         };
         Ok(Outcome::Rows { columns, rows: Box::new(rows) })
     }
@@ -406,6 +457,8 @@ struct CursorRows {
     /// The leading columns the port leaves out ([`announced`]).
     skip: usize,
     cancel: Arc<AtomicBool>,
+    /// When the statement's `statement_timeout` ends, in wall milliseconds; `None` without one.
+    deadline_ms: Option<u64>,
 }
 
 impl Rows for CursorRows {
@@ -413,14 +466,23 @@ impl Rows for CursorRows {
         let mut exec = self.exec.borrow_mut();
         if self.cancel.swap(false, Ordering::Relaxed) {
             self.cursor.close(&mut *exec);
-            return Some(Err(SqlError::error(
-                sqlstate::QUERY_CANCELED,
-                "canceling statement due to user request",
-            )));
+            return Some(Err(SqlError::error(sqlstate::QUERY_CANCELED, CANCELLED_BY_USER)));
+        }
+        // Each `getMore` has what is left of the statement's time; none left cuts it here.
+        if let Some(deadline) = self.deadline_ms {
+            let left = deadline.saturating_sub(crate::clock::wall_ms());
+            if left == 0 {
+                self.cursor.close(&mut *exec);
+                return Some(Err(SqlError::error(sqlstate::QUERY_CANCELED, CANCELLED_BY_TIMEOUT)));
+            }
+            self.cursor.set_max_time_ms(Some(left));
         }
         let executor: &mut dyn Executor = &mut *exec;
-        match self.cursor.next_row(executor)? {
-            Err(f) => Some(Err(sql_error(&f))),
+        let flag = Interrupt(self.cancel.clone());
+        let next = with_connection_interrupt(&flag, || self.cursor.next_row(executor));
+        match next? {
+            // An error of a later batch has no place in the text.
+            Err(f) => Some(Err(statement_error(&f, &self.cancel, ""))),
             Ok(row) => {
                 let values = row_values(&row, &self.columns)
                     .into_iter()
@@ -445,6 +507,27 @@ impl Drop for CursorRows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_place_of_an_error_is_counted_in_characters_from_one_over_the_lines() {
+        let message =
+            "sql parser error: Expected: an expression, found: FROM at Line: 1, Column: 8";
+        assert_eq!(position_of(message, "SELECT FROM t"), Some(8));
+        let message = "Expected: end of statement, found: x at Line: 2, Column: 3";
+        // `SELECT ñ` has 8 characters and its line end one more: the place is 9 + 3.
+        assert_eq!(position_of(message, "SELECT ñ\nWHx"), Some(12));
+        assert_eq!(position_of("table 'shop.x' not found", "SELECT * FROM x"), None);
+        assert_eq!(position_of("at Line: 3, Column: 1", "SELECT 1"), None, "no such line");
+        // Through the command's failure: the field `P` of the response.
+        let failure = Failure {
+            code: 9,
+            message: "Expected: an expression, found: FROM at Line: 1, Column: 8".to_owned(),
+            sql_state: None,
+            labels: Vec::new(),
+        };
+        let error = sql_error_in(&failure, "SELECT FROM t");
+        assert_eq!((error.code, error.position), ("42601", Some(8)));
+    }
 
     #[test]
     fn the_statements_that_change_variables_are_told_apart_from_the_rest() {

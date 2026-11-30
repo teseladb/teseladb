@@ -2322,7 +2322,11 @@ fn next_batch<B: Backend + ?Sized>(ctx: &mut Ctx<'_, B>) -> Result<Document, Com
     // `maxTimeMS` of a `getMore` is only the wait of a tailable `awaitData` cursor. The cursor
     // was taken: like the reference router 9.0.4, the error kills it (measured).
     let awaits = c.state.stream.is_some() || c.state.tail.as_ref().is_some_and(|t| t.await_data);
-    if max_time.is_some() && !awaits {
+    // A cursor of a statement of the SQL takes one too: the time its next batch may take, which the BI port gives
+    // from the session's `statement_timeout` so that it holds the whole statement (025 FR-077), not only its first
+    // batch. The command's deadline reaches the statement through the backend's.
+    let sql_cursor = coll == super::sql::CURSOR_COLLECTION;
+    if max_time.is_some() && !awaits && !sql_cursor {
         let msg = "maxTimeMS can only be used with getMore for tailable, awaitData cursors";
         return Err(CommandError::new(crate::error::BAD_VALUE, msg));
     }

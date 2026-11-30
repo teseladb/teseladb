@@ -239,6 +239,8 @@ pub struct Cursor {
     id: i64,
     buffered: VecDeque<Value>,
     batch: i64,
+    /// The `maxTimeMS` of the next `getMore`: the time the statement has left, when it has a limit.
+    max_time_ms: Option<u64>,
 }
 
 /// The cursor's id and batch of `reply` (`firstBatch` or `nextBatch`).
@@ -292,7 +294,7 @@ pub fn started(db: &str, reply: &Document) -> Result<Started, Failure> {
         return Err(f);
     }
     let (id, rows) = cursor_of(reply, "firstBatch");
-    let cursor = Cursor { db: db.to_owned(), id, buffered: rows.into(), batch: NEXT_BATCH };
+    let cursor = Cursor::new(db, id, rows);
     Ok(Started { columns: columns_of(reply), cursor })
 }
 
@@ -300,7 +302,18 @@ impl Cursor {
     /// A cursor of the rows of `batch` and then of cursor `id` of database `db`.
     #[must_use]
     pub fn new(db: &str, id: i64, batch: Vec<Value>) -> Cursor {
-        Cursor { db: db.to_owned(), id, buffered: batch.into(), batch: NEXT_BATCH }
+        Cursor {
+            db: db.to_owned(),
+            id,
+            buffered: batch.into(),
+            batch: NEXT_BATCH,
+            max_time_ms: None,
+        }
+    }
+
+    /// The time, in milliseconds, the statement has left for its next `getMore`; `None` for no limit.
+    pub fn set_max_time_ms(&mut self, ms: Option<u64>) {
+        self.max_time_ms = ms;
     }
 
     /// The cursor, asking for `batch` documents in each `getMore`.
@@ -369,10 +382,13 @@ impl Cursor {
     }
 
     fn more(&mut self, exec: &mut dyn Executor) -> Result<(), Failure> {
-        let get_more = Document::new()
+        let mut get_more = Document::new()
             .with("getMore", self.id)
             .with("collection", CURSOR_COLLECTION)
             .with("batchSize", self.batch);
+        if let Some(ms) = self.max_time_ms {
+            get_more.push("maxTimeMS", i64::try_from(ms.max(1)).unwrap_or(i64::MAX));
+        }
         let reply = exec.run(&self.db, get_more);
         if let Some(f) = Failure::of(&reply) {
             self.id = 0;
