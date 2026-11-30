@@ -78,6 +78,48 @@ fn grouping_sets_rollup_and_cube_give_one_row_per_group_of_each_set() {
 }
 
 #[test]
+fn a_grouping_set_written_twice_gives_its_groups_twice() {
+    let catalogue = Catalogue::operators();
+    let by_country = amounts_by(|e| (Some(e.country), None));
+    let mut expected = render(&by_country);
+    expected.extend(render(&by_country));
+    let sql = "SELECT country, NULL AS device, sum(qty) FROM events GROUP BY GROUPING SETS ((country), (country))";
+    assert_eq!(sorted(catalogue.rows(sql)), sorted(expected));
+}
+
+#[test]
+fn a_scalar_subquery_of_two_rows_fails_with_the_words_of_the_original() {
+    let catalogue = Catalogue::operators();
+    let error = catalogue
+        .run_with("SELECT (SELECT x FROM (VALUES (1), (2)) AS t(x))", None)
+        .expect_err("two rows");
+    assert_eq!(error.to_string(), "Execution error: Scalar subquery returned more than one row");
+}
+
+#[test]
+fn a_limit_or_an_offset_that_is_no_constant_is_refused_with_the_words_of_the_original() {
+    let catalogue = Catalogue::operators();
+    let limit = catalogue
+        .run_with("SELECT * FROM (VALUES (1), (2)) AS t(x) LIMIT (SELECT 1)", None)
+        .expect_err("a subquery as LIMIT");
+    assert!(
+        limit
+            .to_string()
+            .starts_with("This feature is not implemented: Unsupported LIMIT expression"),
+        "{limit}"
+    );
+    let offset = catalogue
+        .run_with("SELECT * FROM (VALUES (1), (2)) AS t(x) OFFSET (SELECT 1)", None)
+        .expect_err("a subquery as OFFSET");
+    assert!(
+        offset
+            .to_string()
+            .starts_with("This feature is not implemented: Unsupported OFFSET expression"),
+        "{offset}"
+    );
+}
+
+#[test]
 fn unnest_of_unnest_takes_apart_lists_of_lists_level_by_level() {
     let catalogue = Catalogue::operators();
     assert_eq!(catalogue.rows("SELECT unnest(unnest([[1, 2], [3]]))"), vec!["1", "2", "3"]);

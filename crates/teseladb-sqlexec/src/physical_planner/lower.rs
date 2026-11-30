@@ -841,11 +841,14 @@ impl Lowering<'_> {
     }
 
     fn limit(&self, limit: &Limit, ctx: &PhysicalPlanningContext) -> Result<PhysicalPlan> {
+        // The original's words, with the expression the clause has.
         let SkipType::Literal(skip) = limit.get_skip_type()? else {
-            return Err(SqlError::NotImplemented("an OFFSET that is not a constant".into()));
+            let skip = limit.skip.as_deref().map(ToString::to_string).unwrap_or_default();
+            return Err(SqlError::NotImplemented(format!("Unsupported OFFSET expression: {skip}")));
         };
         let FetchType::Literal(fetch) = limit.get_fetch_type()? else {
-            return Err(SqlError::NotImplemented("a LIMIT that is not a constant".into()));
+            let fetch = limit.fetch.as_deref().map(ToString::to_string).unwrap_or_default();
+            return Err(SqlError::NotImplemented(format!("Unsupported LIMIT expression: {fetch}")));
         };
         let mut input = self.lower(&limit.input, ctx)?;
         if let Some(fetch) = fetch {
