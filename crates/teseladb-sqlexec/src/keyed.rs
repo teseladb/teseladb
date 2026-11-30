@@ -31,8 +31,8 @@ use crate::aggregate::{AggregateMode, HashAggregate};
 use crate::driver::Node;
 use crate::error;
 use crate::fragment::{
-    ExprSpec, FragmentSpec, OutKind, OutSpec, PartialSpec, SPEC_VERSION, StatementSpec, array, bad,
-    boolean, document, get, int, string,
+    ExprSpec, FragmentSpec, MAX_BATCH_ROWS, OutKind, OutSpec, PartialSpec, SPEC_VERSION,
+    StatementSpec, array, bad, boolean, document, get, int, string,
 };
 use crate::fragment_expr::{NodeFunctions, physical_of, spec_of};
 use crate::fragment_plan::{aggregation_of, fragment_operators, read_schema};
@@ -298,7 +298,7 @@ impl StageSpec {
             _ => return Err(bad("kind of keyed stage")),
         };
         let batch_rows = u32_of(stage, "batchRows")?;
-        if batch_rows == 0 {
+        if batch_rows == 0 || batch_rows > MAX_BATCH_ROWS {
             return Err(bad("batchRows"));
         }
         Ok(Self {

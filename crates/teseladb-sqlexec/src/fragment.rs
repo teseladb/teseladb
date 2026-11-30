@@ -13,6 +13,11 @@ use crate::error;
 /// The version of the specification this node writes.
 pub const SPEC_VERSION: i32 = 1;
 
+/// The most rows of a batch a specification may ask for (`batchRows`, `sqlBatchRows`): the most `sqlBatchRows` takes
+/// (`setParameter`). A fragment reads that many documents a step, so a number from another node is bounded before
+/// any read.
+pub const MAX_BATCH_ROWS: u32 = 1 << 16;
+
 /// A literal of an expression.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Literal {
@@ -622,7 +627,7 @@ impl FragmentSpec {
         };
         let out = OutSpec::from_value(get(doc, "out")?)?;
         let batch_rows = u32::try_from(int(doc, "batchRows")?).map_err(|_| bad("batchRows"))?;
-        if batch_rows == 0 {
+        if batch_rows == 0 || batch_rows > MAX_BATCH_ROWS {
             return Err(bad("batchRows"));
         }
         let client_batch_rows = match doc.get("sqlBatchRows") {
@@ -632,7 +637,7 @@ impl FragmentSpec {
                 Some(
                     u32::try_from(rows)
                         .ok()
-                        .filter(|&rows| rows > 0)
+                        .filter(|&rows| rows > 0 && rows <= MAX_BATCH_ROWS)
                         .ok_or_else(|| bad("sqlBatchRows"))?,
                 )
             }

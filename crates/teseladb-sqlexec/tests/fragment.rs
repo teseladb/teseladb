@@ -159,6 +159,28 @@ fn the_batch_rows_the_client_set_travel_as_given_and_none_stays_none() {
 }
 
 #[test]
+fn batch_rows_past_what_sql_batch_rows_takes_refuse_the_specification() {
+    use teseladb_sqlexec::fragment::MAX_BATCH_ROWS;
+    // Before, any u32 was taken: a fragment then read up to four billion documents of its range in one step.
+    let mut spec = sample(None);
+    spec.batch_rows = MAX_BATCH_ROWS;
+    spec.client_batch_rows = Some(MAX_BATCH_ROWS);
+    FragmentSpec::decode(&spec.encode().expect("encodes")).expect("the most is taken");
+    for (rows, client) in [
+        (MAX_BATCH_ROWS + 1, None),
+        (u32::MAX, None),
+        (0, None),
+        (1024, Some(MAX_BATCH_ROWS + 1)),
+        (1024, Some(u32::MAX)),
+    ] {
+        let mut spec = sample(None);
+        spec.batch_rows = rows;
+        spec.client_batch_rows = client;
+        FragmentSpec::decode(&spec.encode().expect("encodes")).expect_err("refused");
+    }
+}
+
+#[test]
 fn a_function_the_node_does_not_know_refuses_the_fragment_with_command_not_supported() {
     let spec = sample(Some(aggregate()));
     let known = ["and", ">", "not", "is_null", "/", "sum", "count"];
