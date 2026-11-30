@@ -74,7 +74,7 @@ fn loaded(dir: &DataDir, cores: usize, fold_threads: usize) -> (Node, Client) {
     teseladb_server::sql::pieces::set_piece_bytes(PIECE_BYTES);
     let lsm = LsmConfig { memtable_bytes: MEMTABLE, keep_written: false, ..LsmConfig::default() };
     let cfg = NodeConfig {
-        cores: Some(cores),
+        cores: Some(u16::try_from(cores).expect("a core count")),
         data_dir: Some(dir.0.clone()),
         lsm,
         fold_threads: Some(fold_threads),

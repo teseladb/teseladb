@@ -3,6 +3,7 @@
 //! value from a changed backup file (not BSON, an unknown name, a value the command refuses,
 //! query settings that would make every `find` fail) is refused before anything changes.
 
+#[allow(dead_code, reason = "the shared helpers this test does not call")]
 mod common;
 
 use common::Mem;
