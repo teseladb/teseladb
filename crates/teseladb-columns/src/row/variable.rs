@@ -343,6 +343,8 @@ fn decode_binary_view_inner<const VALIDATE_UTF8: bool>(
 
     let null_sentinel = null_sentinel(options);
     let mut views = vec![0_u128; len];
+    // Whether every value starts on a character: see the check of UTF-8 below.
+    let mut starts_on_characters = true;
     for (i, row) in rows.iter_mut().enumerate() {
         let start_offset = values.len();
         let offset = decode_blocks(row, options, |b| values.extend_from_slice(b));
@@ -360,6 +362,9 @@ fn decode_binary_view_inner<const VALIDATE_UTF8: bool>(
             if options.descending {
                 val.iter_mut().for_each(|o| *o = !*o);
             }
+            if VALIDATE_UTF8 {
+                starts_on_characters &= val.first().is_none_or(|&byte| !is_utf8_continuation(byte));
+            }
 
             views[i] = make_view(val, 0, start_offset as u32);
 
@@ -374,13 +379,25 @@ fn decode_binary_view_inner<const VALIDATE_UTF8: bool>(
     }
 
     if VALIDATE_UTF8 {
+        // Each of the two buffers is checked whole, which is faster than value by value. The values laid one after
+        // another fill each buffer, so a whole that is UTF-8 is not enough: two values may each hold half of a
+        // character. A value of a buffer that is UTF-8 is UTF-8 itself when it starts on a character and so does the
+        // one after it, which is what the first byte of every value says.
+        assert!(starts_on_characters, "Encountered non UTF-8 data");
         std::str::from_utf8(&values).unwrap();
         std::str::from_utf8(&view_utf8_validation_buffer).unwrap();
     }
 
-    // SAFETY:
-    // Valid by construction above
+    // SAFETY: each view was made from its bytes, at the offset they have in `values`, the one buffer, and a
+    // long value is never truncated away; the mask has an item for each row. With `VALIDATE_UTF8` every value is
+    // UTF-8, checked above.
     Ok(unsafe { BinaryViewArray::new_unchecked(views.into(), [values.into()].into(), nulls) })
+}
+
+/// Whether a byte continues a character of UTF-8 rather than starting one.
+#[inline]
+fn is_utf8_continuation(byte: u8) -> bool {
+    byte & 0xC0 == 0x80
 }
 
 /// Decodes a binary view array from `rows` with the provided `options`
