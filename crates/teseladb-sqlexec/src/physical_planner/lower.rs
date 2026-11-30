@@ -702,8 +702,18 @@ impl Lowering<'_> {
         } else {
             left.plan.rows.max(right.plan.rows)
         };
+        // A semi or anti join without equality decides each left row with the whole right side: the nested loop,
+        // spread over the left side's partitions with the right side broadcast. A full join keeps the hash join
+        // with no key on one partition: its right rows without a match need every left row.
         let nested = left.keys.is_empty()
-            && matches!(kind, JoinType::Inner | JoinType::Left | JoinType::Right);
+            && matches!(
+                kind,
+                JoinType::Inner
+                    | JoinType::Left
+                    | JoinType::Right
+                    | JoinType::Semi
+                    | JoinType::Anti
+            );
         // The columns the logical join gives, by their place in the output of the operator.
         let mut columns: Vec<usize> = (0..left_width).collect();
         if !matches!(kind, JoinType::Semi | JoinType::Anti) {
@@ -732,7 +742,11 @@ impl Lowering<'_> {
                     rows,
                 )
             } else {
-                let schema = nested_schema(&left.plan.schema, &right.plan.schema);
+                let schema = if matches!(kind, JoinType::Semi | JoinType::Anti) {
+                    Rc::clone(&left.plan.schema)
+                } else {
+                    nested_schema(&left.plan.schema, &right.plan.schema)
+                };
                 node(
                     OperatorSpec::NestedLoopJoin { kind, filter },
                     vec![left.plan, right.plan],

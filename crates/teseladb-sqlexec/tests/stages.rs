@@ -135,6 +135,23 @@ fn an_equi_join_repartitions_both_sides_by_the_hash_of_their_keys() {
 }
 
 #[test]
+fn a_semi_or_anti_join_without_equality_is_spread_by_its_left_side_and_broadcasts_the_right() {
+    for sql in [
+        "SELECT count(*) FROM users AS u WHERE EXISTS (SELECT 1 FROM segments AS g WHERE u.score >= g.lo AND u.score < g.hi)",
+        "SELECT count(*) FROM users AS u WHERE NOT EXISTS (SELECT 1 FROM segments AS g WHERE u.score >= g.lo AND u.score < g.hi)",
+    ] {
+        let staged = staged(&catalogue(6, 1_000_000), sql, &cluster());
+        assert!(
+            staged.exchanges.iter().any(|exchange| exchange.kind == ExchangeKind::Broadcast),
+            "{sql}: {}",
+            explain(&staged)
+        );
+        assert!(names(leaf(&staged, "users")).contains(&"NestedLoopJoin"), "{}", explain(&staged));
+        assert_coordinator_only_gathers(&staged);
+    }
+}
+
+#[test]
 fn a_join_without_equality_broadcasts_its_right_side() {
     let staged = staged(
         &catalogue(6, 1_000_000),
