@@ -6,6 +6,7 @@
 
 use crate::aggregate::common::aggregate::groups_accumulator::prim_op::PrimitiveGroupsAccumulator;
 use crate::aggregate::common::aggregate::sum_distinct::DistinctSumAccumulator;
+use crate::aggregate::lane_sum::LaneSum;
 use crate::physical::expressions::{CastExpr, Column};
 use std::mem::{size_of, size_of_val};
 use teseladb_columns::array::{Array, ArrayRef, ArrowNativeTypeOp, ArrowNumericType, AsArray};
@@ -433,6 +434,9 @@ impl AggregateUDFImpl for Sum {
 /// This accumulator computes SUM incrementally
 struct SumAccumulator<T: ArrowNumericType> {
     sum: Option<T::Native>,
+    /// The sum of floating-point values, which does not depend on where the input was cut into batches (025
+    /// FR-007): `None` for the other types, whose wrapping sum is the same in any order.
+    floats: Option<LaneSum<T::Native>>,
     data_type: DataType,
 }
 
@@ -444,7 +448,8 @@ impl<T: ArrowNumericType> std::fmt::Debug for SumAccumulator<T> {
 
 impl<T: ArrowNumericType> SumAccumulator<T> {
     fn new(data_type: DataType) -> Self {
-        Self { sum: None, data_type }
+        let floats = data_type.is_floating().then(LaneSum::default);
+        Self { sum: None, floats, data_type }
     }
 }
 
@@ -455,6 +460,10 @@ impl<T: ArrowNumericType> Accumulator for SumAccumulator<T> {
 
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
         let values = values[0].as_primitive::<T>();
+        if let Some(floats) = &mut self.floats {
+            floats.add_array(values);
+            return Ok(());
+        }
         if let Some(x) = teseladb_columns::compute::sum(values) {
             let v = self.sum.get_or_insert_with(|| T::Native::usize_as(0));
             *v = v.add_wrapping(x);
@@ -467,7 +476,11 @@ impl<T: ArrowNumericType> Accumulator for SumAccumulator<T> {
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
-        ScalarValue::new_primitive::<T>(self.sum, &self.data_type)
+        let sum = match &self.floats {
+            Some(floats) => floats.total(),
+            None => self.sum,
+        };
+        ScalarValue::new_primitive::<T>(sum, &self.data_type)
     }
 
     fn size(&self) -> usize {
@@ -739,6 +752,38 @@ mod tests {
         acc.update_batch(&[values])?;
         assert_eq!(acc.evaluate()?, ScalarValue::Int64(None));
 
+        Ok(())
+    }
+
+    /// The sum of `values` given to one accumulator in batches cut at `cuts`.
+    fn float_sum_in_batches(values: &[f64], cuts: &[usize]) -> Result<ScalarValue> {
+        let mut acc = SumAccumulator::<Float64Type>::new(DataType::Float64);
+        let mut from = 0;
+        for &to in cuts.iter().chain(std::iter::once(&values.len())) {
+            let batch: ArrayRef =
+                Rc::new(teseladb_columns::array::Float64Array::from(values[from..to].to_vec()));
+            acc.update_batch(&[batch])?;
+            from = to;
+        }
+        acc.evaluate()
+    }
+
+    #[test]
+    fn a_sum_of_doubles_is_the_same_whatever_batches_its_input_came_in() -> Result<()> {
+        // Values of many magnitudes, whose sum changes with the order of its terms.
+        let values: Vec<f64> = (0..10_000_i32)
+            .map(|i| (f64::from((i * 37) % 101) - 50.5) * 10_f64.powi((i % 9) * 2))
+            .collect();
+        let whole = float_sum_in_batches(&values, &[])?;
+        // The rows a step's budget pays for, the batches of the client and those of a fold thread.
+        for cuts in [
+            (97..10_000).step_by(97).collect::<Vec<_>>(),
+            (1_000..10_000).step_by(1_000).collect(),
+            vec![1, 2, 3, 8_192],
+        ] {
+            assert_eq!(float_sum_in_batches(&values, &cuts)?, whole, "cut at {cuts:?}");
+        }
+        assert!(matches!(whole, ScalarValue::Float64(Some(_))));
         Ok(())
     }
 
