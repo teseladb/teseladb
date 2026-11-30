@@ -25,8 +25,8 @@ fn a_schema_is_the_columns_schema_it_holds() -> Result<()> {
     let schema = qualified()?;
     let by_ref: &SchemaRef = schema.as_ref();
     assert!(Rc::ptr_eq(by_ref, schema.inner()));
-    let arrow: &Schema = schema.as_ref();
-    assert_eq!(arrow.fields().len(), 2);
+    let of_columns: &Schema = schema.as_ref();
+    assert_eq!(of_columns.fields().len(), 2);
     let inner = Rc::clone(schema.inner());
     assert!(Rc::ptr_eq(&SchemaRef::from(schema), &inner));
     Ok(())
