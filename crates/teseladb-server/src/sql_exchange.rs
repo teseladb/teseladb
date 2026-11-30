@@ -39,8 +39,40 @@ pub const MAX_FRAME_ROWS_BYTES: usize = MAX_SQL_FRAME_LEN - 64;
 /// Frames of one statement that may wait for their endpoint on a node.
 pub const MAX_HELD_FRAMES: usize = 4096;
 
+/// Frames that may wait for their endpoint on a node, of all its statements together: the bound per statement does
+/// not bound frames of statements whose endpoints never come (a peer's frames for a statement that does not run here).
+pub const MAX_HELD_FRAMES_ON_NODE: usize = 16 * MAX_HELD_FRAMES;
+
+/// Bytes that may wait for their endpoints on a node (rows, filters, lists of pieces, and a fixed cost per frame).
+pub const MAX_HELD_BYTES_ON_NODE: usize = 256 << 20;
+
+/// What a waiting frame costs besides its variable bytes.
+const HELD_FRAME_COST: usize = 64;
+
 /// Statements whose end a node remembers, to drop their late frames.
 const ENDED_REMEMBERED: usize = 4096;
+
+/// The bytes a frame holds while it waits for its endpoint.
+fn held_size(frame: &SqlFrame) -> usize {
+    let span = |s: &teseladb_io::peer::KeySpan| s.start.len() + s.end.len();
+    HELD_FRAME_COST
+        + match frame {
+            SqlFrame::Fragment(f) => f.spec.len() + f.pieces.iter().map(span).sum::<usize>(),
+            SqlFrame::Batch(SqlBatch { body: SqlBatchBody::Rows(rows), .. }) => rows.len(),
+            SqlFrame::Batch(SqlBatch { body: SqlBatchBody::Pieces(pieces), .. }) => {
+                pieces.iter().map(|(_, s)| 4 + span(s)).sum()
+            }
+            SqlFrame::Credit { .. } => 0,
+            SqlFrame::Filter { column, filter, .. } => column.len() + filter.len(),
+            SqlFrame::End { reason, counters, .. } => {
+                counters.len()
+                    + match reason {
+                        teseladb_io::peer::SqlEndReason::Error { message, .. } => message.len(),
+                        _ => 0,
+                    }
+            }
+        }
+}
 
 /// The port's frame of `frame`, of `statement`, to `partition`.
 pub fn batch_to_wire(statement: u128, partition: u32, frame: &BatchFrame) -> SqlFrame {
@@ -171,8 +203,16 @@ pub enum Route {
 #[derive(Debug, Default)]
 pub struct Router {
     routes: HashMap<Endpoint, (u32, u64)>,
-    held: HashMap<Endpoint, Vec<(NodeId, SqlFrame)>>,
+    /// The frames waiting, by statement and endpoint.
+    held: HashMap<u128, HashMap<Endpoint, Vec<(NodeId, SqlFrame)>>>,
     held_of: HashMap<u128, usize>,
+    /// The statements with frames waiting, oldest first: when the node's bound is reached, the frames of the oldest
+    /// go first (a statement that never came to this node does not keep its frames for ever). It may name statements
+    /// that wait no more; they are skipped, and swept when they outnumber those that wait.
+    held_order: VecDeque<u128>,
+    /// Frames and bytes waiting, of every statement.
+    held_total: usize,
+    held_bytes: usize,
     ended: HashSet<u128>,
     ended_order: VecDeque<u128>,
     dropped: u64,
@@ -187,16 +227,76 @@ impl Router {
         mailbox: u64,
     ) -> Vec<(NodeId, SqlFrame)> {
         self.routes.insert(endpoint, (shard, mailbox));
-        let waited = self.held.remove(&endpoint).unwrap_or_default();
-        if !waited.is_empty()
-            && let Some(count) = self.held_of.get_mut(&endpoint.statement())
-        {
-            *count -= waited.len();
+        let statement = endpoint.statement();
+        let waited = match self.held.get_mut(&statement) {
+            Some(endpoints) => {
+                let waited = endpoints.remove(&endpoint).unwrap_or_default();
+                if endpoints.is_empty() {
+                    self.held.remove(&statement);
+                }
+                waited
+            }
+            None => Vec::new(),
+        };
+        self.released(statement, &waited);
+        waited
+    }
+
+    /// `frames` of `statement` wait no more.
+    fn released(&mut self, statement: u128, frames: &[(NodeId, SqlFrame)]) {
+        if frames.is_empty() {
+            return;
+        }
+        let bytes: usize = frames.iter().map(|(_, frame)| held_size(frame)).sum();
+        self.held_total = self.held_total.saturating_sub(frames.len());
+        self.held_bytes = self.held_bytes.saturating_sub(bytes);
+        if let Some(count) = self.held_of.get_mut(&statement) {
+            *count = count.saturating_sub(frames.len());
             if *count == 0 {
-                self.held_of.remove(&endpoint.statement());
+                self.held_of.remove(&statement);
             }
         }
-        waited
+    }
+
+    /// Drops every frame of `statement` that waits; gives how many there were.
+    fn drop_held(&mut self, statement: u128) -> usize {
+        let gone: Vec<(NodeId, SqlFrame)> = self
+            .held
+            .remove(&statement)
+            .into_iter()
+            .flat_map(|endpoints| endpoints.into_values())
+            .flatten()
+            .collect();
+        self.released(statement, &gone);
+        self.held_of.remove(&statement);
+        gone.len()
+    }
+
+    /// Makes room for a frame of `size` bytes of `statement` under the node's bounds, dropping the frames of the
+    /// statements that wait longest; `false` when the room would only come from `statement` itself.
+    fn room_for(&mut self, statement: u128, size: usize) -> bool {
+        let full = |router: &Router| {
+            router.held_total >= MAX_HELD_FRAMES_ON_NODE
+                || router.held_bytes.saturating_add(size) > MAX_HELD_BYTES_ON_NODE
+        };
+        while full(self) {
+            let Some(oldest) = self.held_order.pop_front() else { return false };
+            if oldest == statement && self.held_of.contains_key(&statement) {
+                self.held_order.push_front(oldest);
+                return false;
+            }
+            let gone = self.drop_held(oldest);
+            self.dropped += gone as u64;
+        }
+        true
+    }
+
+    /// Leaves in the order of waiting only the statements that wait, each once, at its oldest place.
+    fn sweep_order(&mut self) {
+        let mut seen = HashSet::new();
+        let held_of = &self.held_of;
+        self.held_order
+            .retain(|statement| held_of.contains_key(statement) && seen.insert(*statement));
     }
 
     /// `endpoint` reads no more from `mailbox` of `shard`. A route that another mailbox took since (the next attempt
@@ -211,8 +311,7 @@ impl Router {
     /// will be.
     pub fn forget(&mut self, statement: u128) {
         self.routes.retain(|endpoint, _| endpoint.statement() != statement);
-        self.held.retain(|endpoint, _| endpoint.statement() != statement);
-        self.held_of.remove(&statement);
+        self.drop_held(statement);
         if self.ended.insert(statement) {
             self.ended_order.push_back(statement);
             if self.ended_order.len() > ENDED_REMEMBERED
@@ -225,7 +324,12 @@ impl Router {
 
     /// Frames waiting for their endpoint.
     pub fn held_frames(&self) -> usize {
-        self.held_of.values().sum()
+        self.held_total
+    }
+
+    /// Bytes of the frames waiting for their endpoint, with the fixed cost of each.
+    pub fn held_bytes(&self) -> usize {
+        self.held_bytes
     }
 
     /// Frames dropped because their statement ended or too many waited.
@@ -302,13 +406,23 @@ impl Router {
         if let Some(&(shard, mailbox)) = self.routes.get(&endpoint) {
             return Route::To { shard, mailbox };
         }
-        let count = self.held_of.entry(statement).or_insert(0);
-        if *count >= MAX_HELD_FRAMES {
+        let count = self.held_of.get(&statement).copied().unwrap_or(0);
+        let size = held_size(&frame);
+        if count >= MAX_HELD_FRAMES || !self.room_for(statement, size) {
             self.dropped += 1;
             return Route::Dropped;
         }
-        *count += 1;
-        self.held.entry(endpoint).or_default().push((from, frame));
+        // `room_for` drops the frames of other statements only: this one's count stands.
+        self.held_of.insert(statement, count + 1);
+        if count == 0 {
+            self.held_order.push_back(statement);
+            if self.held_order.len() > 2 * self.held_of.len() + 64 {
+                self.sweep_order();
+            }
+        }
+        self.held_total += 1;
+        self.held_bytes += size;
+        self.held.entry(statement).or_default().entry(endpoint).or_default().push((from, frame));
         Route::Held
     }
 }

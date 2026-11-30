@@ -178,6 +178,57 @@ fn a_retry_on_the_same_node_keeps_its_route_when_the_old_attempts_inbox_goes() {
     assert_eq!(router.route(NodeId(3), end(Some(4))), Route::Held);
 }
 
+fn early_batch(statement: u128, bytes: usize) -> SqlFrame {
+    SqlFrame::Batch(SqlBatch {
+        statement,
+        exchange: 1,
+        sender: 0,
+        partition: 0,
+        attempt: 1,
+        piece: 0,
+        seq: 0,
+        last_of_piece: false,
+        last_of_sender: false,
+        body: SqlBatchBody::Rows(Bytes::copy_from_slice(&vec![0; bytes])),
+    })
+}
+
+#[test]
+fn frames_of_statements_that_never_come_to_the_node_wait_within_the_nodes_bounds() {
+    use teseladb_server::sql_exchange::{MAX_HELD_BYTES_ON_NODE, MAX_HELD_FRAMES_ON_NODE};
+    // Before, each statement could hold 4,096 frames and nothing bounded the statements: a peer that sent frames of
+    // made-up statements filled the node's memory, and they waited for ever.
+    let mut router = Router::default();
+    for statement in 0..(2 * MAX_HELD_FRAMES_ON_NODE as u128) {
+        router.route(NodeId(3), early_batch(statement, 16));
+        assert!(router.held_frames() <= MAX_HELD_FRAMES_ON_NODE);
+    }
+    let mut router = Router::default();
+    for statement in 0..1_000_u128 {
+        router.route(NodeId(3), early_batch(statement, 1 << 20));
+        assert!(router.held_bytes() <= MAX_HELD_BYTES_ON_NODE, "{}", router.held_bytes());
+    }
+    assert!(router.dropped_frames() > 0);
+}
+
+#[test]
+fn the_frames_that_wait_longest_go_first_and_a_new_statement_still_gets_its_early_frames() {
+    use teseladb_server::sql_exchange::MAX_HELD_FRAMES_ON_NODE;
+    let mut router = Router::default();
+    for statement in 0..(MAX_HELD_FRAMES_ON_NODE as u128) {
+        assert_eq!(router.route(NodeId(3), early_batch(statement, 0)), Route::Held);
+    }
+    let fresh = u128::MAX;
+    assert_eq!(router.route(NodeId(3), early_batch(fresh, 0)), Route::Held, "room made");
+    let receiver = |statement| Endpoint::Receiver { statement, exchange: 1, partition: 0 };
+    assert!(router.register(receiver(0), 0, 1).is_empty(), "the oldest went");
+    assert_eq!(router.register(receiver(fresh), 0, 2).len(), 1);
+    assert_eq!(router.register(receiver(1), 0, 3).len(), 1, "the next oldest stays");
+    assert_eq!(router.held_frames(), MAX_HELD_FRAMES_ON_NODE - 2);
+    router.forget(2);
+    assert_eq!(router.held_frames(), MAX_HELD_FRAMES_ON_NODE - 3);
+}
+
 #[test]
 fn a_statement_holds_a_bounded_number_of_early_frames() {
     let mut router = Router::default();
