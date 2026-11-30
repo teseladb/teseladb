@@ -31,6 +31,10 @@ pub mod sqlstate {
     pub const TOO_MANY_CONNECTIONS: &str = "53300";
     /// The start or the authentication took longer than they may.
     pub const CONNECTION_TIMEOUT: &str = "08006";
+    /// Past a limit of the protocol or of the connection: parameters, a row's bytes, prepared statements.
+    pub const PROGRAM_LIMIT_EXCEEDED: &str = "54000";
+    /// More columns than a message of the protocol can count.
+    pub const TOO_MANY_COLUMNS: &str = "54011";
 }
 
 /// How bad an error is.

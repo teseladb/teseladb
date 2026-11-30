@@ -10,19 +10,19 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use teseladb_bson::{Document, Value};
+use teseladb_bson::Document;
 use teseladb_columns::ipc::END_OF_STREAM;
 use teseladb_http::http1::Request;
 use teseladb_http::server::Response;
-use teseladb_rest::api::{Executor, header};
+use teseladb_rest::api::{
+    AFTER_CLUSTER_TIME, Executor, OPERATION_TIME, after_cluster_time, header, operation_time,
+};
 use teseladb_rest::commands::Shape;
 use teseladb_rest::media::{ARROW_STREAM, Format, decode, request_format, wants_arrow};
 use teseladb_rest::routes::BASE;
 use teseladb_wire::commands::sql::ARROW_FIELD;
 
-use super::ports::{
-    ARROW_FIRST_BATCH, ARROW_NEXT_BATCH, ArrowRows, Cursor, Started, arrow_bytes, started,
-};
+use super::ports::{ARROW_FIRST_BATCH, ARROW_NEXT_BATCH, Cursor, Started, arrow_bytes, started};
 use crate::rest_executor::NodeExecutor;
 
 /// Whether `request` asks `POST /v1/sql` for the Arrow stream.
@@ -65,33 +65,59 @@ pub struct ArrowStream {
     first: Vec<u8>,
 }
 
-/// Runs the statement of `request` for the Arrow stream: the head of the answer, and the stream of its rows; the
-/// answer of a request that does not run.
-pub fn open(exec: &mut NodeExecutor, request: &Request) -> (Response, Option<ArrowStream>) {
-    let problem = |e: teseladb_wire::error::CommandError| {
-        let reply = e.to_document();
-        (teseladb_rest::api::answer(reply, &Shape::Plain, Format::Relaxed, None), None)
-    };
+/// The database and the `sql` command asking for Arrow of `request`, with `TeselaDB-After-Cluster-Time` as the
+/// command's `readConcern.afterClusterTime`, as the route applies it to every read (the contract of HTTP and Flight
+/// of 025).
+///
+/// # Errors
+///
+/// `BadValue` for a body that does not read or a header that is not a `Timestamp`; the route's errors of a body.
+fn arrow_request(
+    request: &Request,
+) -> Result<(String, Document), teseladb_wire::error::CommandError> {
     let body = if request.body.is_empty() {
         Ok(Document::new())
     } else {
         request_format(header(request, "Content-Type")).and_then(|f| decode(&request.body, f))
     };
-    let body = match body {
+    let body = body.map_err(|e| {
+        teseladb_wire::error::CommandError::new(
+            teseladb_wire::error::BAD_VALUE,
+            format!("the body does not read: {e:?}"),
+        )
+    })?;
+    let (db, mut command) = arrow_command(&body)?;
+    if let Some(h) = header(request, AFTER_CLUSTER_TIME) {
+        after_cluster_time(&mut command, h)?;
+    }
+    Ok((db, command))
+}
+
+/// The fields of the head of the stream: its media type, `no-store`, and `TeselaDB-Operation-Time` with the
+/// statement's time from `reply`.
+fn stream_headers(reply: &Document) -> Vec<(String, String)> {
+    let mut headers = vec![
+        ("Content-Type".to_owned(), ARROW_STREAM.to_owned()),
+        ("Cache-Control".to_owned(), "no-store".to_owned()),
+    ];
+    if let Some(t) = operation_time(reply) {
+        headers.push((OPERATION_TIME.to_owned(), t));
+    }
+    headers
+}
+
+/// Runs the statement of `request` for the Arrow stream: the head of the answer, and the stream of its rows; the
+/// answer of a request that does not run.
+pub fn open(exec: &mut NodeExecutor, request: &Request) -> (Response, Option<ArrowStream>) {
+    let (db, command) = match arrow_request(request) {
         Ok(b) => b,
         Err(e) => {
-            let bad = teseladb_wire::error::CommandError::new(
-                teseladb_wire::error::BAD_VALUE,
-                format!("the body does not read: {e:?}"),
-            );
-            return problem(bad);
+            let reply = e.to_document();
+            return (teseladb_rest::api::answer(reply, &Shape::Plain, Format::Relaxed, None), None);
         }
     };
-    let (db, command) = match arrow_command(&body) {
-        Ok(b) => b,
-        Err(e) => return problem(e),
-    };
     let reply = exec.run(&db, command);
+    let headers = stream_headers(&reply);
     let Started { cursor, .. } = match started(&db, &reply) {
         Ok(s) => s,
         Err(_) => {
@@ -101,10 +127,6 @@ pub fn open(exec: &mut NodeExecutor, request: &Request) -> (Response, Option<Arr
     };
     let mut cursor = cursor.with_batch(ARROW_NEXT_BATCH);
     let first = arrow_bytes(&cursor.take_buffered());
-    let headers = vec![
-        ("Content-Type".to_owned(), ARROW_STREAM.to_owned()),
-        ("Cache-Control".to_owned(), "no-store".to_owned()),
-    ];
     let head = Response { status: 200, headers, body: Vec::new() };
     (head, Some(ArrowStream { cursor, first }))
 }
@@ -152,76 +174,48 @@ impl ArrowStream {
     }
 }
 
-/// The command's error of a port's failure, with its code, its name and its SQLSTATE.
-fn command_error_of(f: super::ports::Failure) -> teseladb_wire::error::CommandError {
-    let code = teseladb_wire::error::code(f.code).unwrap_or(teseladb_wire::error::INTERNAL_ERROR);
-    let mut e = teseladb_wire::error::CommandError::new(code, f.message);
-    if let Some(state) = f.sql_state {
-        e.extra.insert("sqlState", Value::from(state));
-    }
-    e
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use teseladb_bson::Value;
 
-impl NodeExecutor {
-    /// The batches of the statement of `command` on database `db` for the Arrow reply of `teseladb-rest`
-    /// ([`teseladb_rest::api::Executor::sql_batches`], FR-074): its cursor asked for Arrow and read whole, its batches
-    /// as the statement made them. The node's own path streams them ([`open`]); this one serves the whole answers of
-    /// the route.
-    ///
-    /// # Errors
-    ///
-    /// The statement's error, before any batch.
-    pub fn sql_arrow_batches(
-        &mut self,
-        db: &str,
-        command: Document,
-    ) -> Result<teseladb_rest::sql::SqlBatches, teseladb_wire::error::CommandError> {
-        let reply = self.run(db, as_arrow(&command));
-        let operation_time = reply.get("operationTime").cloned();
-        let Started { cursor, .. } = started(db, &reply).map_err(command_error_of)?;
-        let mut cursor = cursor.with_batch(ARROW_NEXT_BATCH);
-        let mut rows = ArrowRows::default();
-        let unreadable = |e: teseladb_columns::error::ArrowError| {
-            teseladb_wire::error::CommandError::new(
-                teseladb_wire::error::INTERNAL_ERROR,
-                e.to_string(),
-            )
-        };
-        // A first batch that does not read ends here: its cursor, and the statement it holds, go with it.
-        let mut batches = match rows.read(&cursor.take_buffered()) {
-            Ok(batches) => batches,
-            Err(e) => {
-                cursor.close(&mut *self);
-                return Err(unreadable(e));
-            }
-        };
-        let Some(schema) = rows.schema().cloned() else {
-            cursor.close(&mut *self);
-            return Err(teseladb_wire::error::CommandError::new(
-                teseladb_wire::error::INTERNAL_ERROR,
-                "the statement gave no schema",
-            ));
-        };
-        let mut failure = None;
-        while cursor.is_open() {
-            match cursor.next_batch(&mut *self) {
-                Ok(documents) => match rows.read(&documents) {
-                    Ok(more) => batches.extend(more),
-                    Err(e) => {
-                        failure = Some(unreadable(e));
-                        cursor.close(&mut *self);
-                    }
-                },
-                // The failed `getMore` ended the cursor.
-                Err(f) => failure = Some(command_error_of(f)),
-            }
-        }
-        let items: Vec<Result<teseladb_columns::array::RecordBatch, _>> =
-            batches.into_iter().map(Ok).chain(failure.map(Err)).collect();
-        Ok(teseladb_rest::sql::SqlBatches {
-            schema,
-            batches: Box::new(items.into_iter()),
-            operation_time,
-        })
+    fn post(body: &str, headers: &[(&str, &str)]) -> Request {
+        let mut r = Request::new("POST", "/v1/sql");
+        r.headers.push(("Content-Type".to_owned(), "application/json".to_owned()));
+        r.headers.push(("Accept".to_owned(), ARROW_STREAM.to_owned()));
+        r.headers.extend(headers.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())));
+        r.body = body.as_bytes().to_vec();
+        r
+    }
+
+    #[test]
+    fn the_stream_applies_after_cluster_time_as_the_routes_do() {
+        let ts = r#"{"$timestamp":{"t":10,"i":2}}"#;
+        let r = post(r#"{"sql":"SELECT 1","database":"shop"}"#, &[(AFTER_CLUSTER_TIME, ts)]);
+        let (db, command) = arrow_request(&r).expect("a command");
+        assert_eq!(db, "shop");
+        let concern = command.get("readConcern").and_then(Value::as_document).expect("readConcern");
+        let expected = Value::Timestamp { time: 10, increment: 2 };
+        assert_eq!(concern.get("afterClusterTime"), Some(&expected));
+        assert_eq!(command.get(ARROW_FIELD), Some(&Value::Boolean(true)));
+    }
+
+    #[test]
+    fn a_cluster_time_that_is_not_a_timestamp_is_a_bad_value_before_the_statement_runs() {
+        let r = post(r#"{"sql":"SELECT 1"}"#, &[(AFTER_CLUSTER_TIME, "yesterday")]);
+        let e = arrow_request(&r).expect_err("refused");
+        assert_eq!(e.code, teseladb_wire::error::BAD_VALUE);
+    }
+
+    #[test]
+    fn the_head_of_the_stream_carries_the_operation_time_of_the_statement() {
+        let time = Value::Timestamp { time: 7, increment: 1 };
+        let reply = Document::new().with("ok", 1.0).with("operationTime", time);
+        let headers = stream_headers(&reply);
+        let time = headers.iter().find(|(k, _)| k == OPERATION_TIME).map(|(_, v)| v.as_str());
+        assert_eq!(time, Some(r#"{"$timestamp":{"t":7,"i":1}}"#));
+        assert!(headers.contains(&("Cache-Control".to_owned(), "no-store".to_owned())));
+        let without = stream_headers(&Document::new().with("ok", 1.0));
+        assert!(!without.iter().any(|(k, _)| k == OPERATION_TIME));
     }
 }

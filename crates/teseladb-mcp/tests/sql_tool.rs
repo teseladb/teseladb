@@ -154,6 +154,39 @@ fn a_statement_that_is_not_a_read_is_refused_before_it_is_sent() {
 }
 
 #[test]
+fn comments_nested_or_not_cannot_hide_the_first_word() {
+    // The node's tokenizer nests block comments: what follows the first `*/` of a nested one is still comment.
+    for query in [
+        "/* /* */ SELECT */ DELETE FROM c",
+        "/* a /* b /* c */ SELECT */ SELECT */ DROP TABLE c",
+        "/* not closed SELECT 1",
+        "/* /* */ SELECT 1",
+        "-- SELECT\nDELETE FROM c",
+        "/* SELECT */ -- SELECT\n /**/ INSERT INTO c VALUES (1)",
+        "--",
+        "/**/",
+    ] {
+        let (out, ran) =
+            run(Vec::new(), LIMITS, &format!(r#"{{"database":"db","sql":{}}}"#, quote(query)));
+        assert!(out.is_err(), "{query}");
+        assert!(ran.is_empty(), "{query} was sent");
+    }
+    for query in [
+        "/* DELETE */ SELECT 1",
+        "/* /* DELETE */ DROP */ SELECT 1",
+        "-- DELETE\n/* x */  SELECT 1",
+        "/*a*//*b*/WITH x AS (SELECT 1) SELECT * FROM x",
+    ] {
+        let (out, _) = run(
+            vec![d(r#"{"cursor":{"id":0,"firstBatch":[]},"ok":1.0}"#)],
+            LIMITS,
+            &format!(r#"{{"database":"db","sql":{}}}"#, quote(query)),
+        );
+        assert!(out.is_ok(), "{query}");
+    }
+}
+
+#[test]
 fn the_parameters_go_with_the_statement() {
     let (out, ran) = run(
         vec![d(r#"{"cursor":{"id":0,"firstBatch":[]},"columns":[],"ok":1.0}"#)],

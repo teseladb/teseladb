@@ -85,6 +85,25 @@ fn a_table_the_user_may_not_read_answers_13_whether_it_exists_or_not() {
 }
 
 #[test]
+fn a_catalogue_name_tells_nothing_of_a_collection_of_that_name_the_user_may_not_read() {
+    let mut m = node();
+    let insert = json(r#"{"insert":"pg_secret","documents":[{"_id":1,"code":"x"}]}"#);
+    m.user_privileges = None;
+    assert_eq!(field(&m.run("shop", insert), "ok"), &Value::Double(1.0));
+    m.user_privileges = Some(vec![find_on("orders"), find_on("audit")]);
+    // The same answer whether `pg_secret` exists or not: the name is the catalogue's for this user.
+    let there = m.run("shop", sql("SELECT * FROM pg_secret"));
+    let not_there = m.run("shop", sql("SELECT * FROM pg_nothing"));
+    assert_eq!(there.get("ok"), not_there.get("ok"), "{there:?} / {not_there:?}");
+    assert_eq!(there.get("code"), not_there.get("code"), "{there:?} / {not_there:?}");
+    assert!(!format!("{there:?}").contains("\"x\""), "no row of the collection: {there:?}");
+    // A user who may read it reads the collection.
+    m.user_privileges = Some(vec![find_on("pg_secret")]);
+    let read = rows(&m.run("shop", sql("SELECT code FROM pg_secret")));
+    assert_eq!(strings(&read, "code"), ["x"]);
+}
+
+#[test]
 fn explain_asks_for_find_on_every_table_as_the_statement_does() {
     let mut m = node();
     assert_eq!(code(&m.run("shop", sql("EXPLAIN SELECT * FROM secret"))), 13);
