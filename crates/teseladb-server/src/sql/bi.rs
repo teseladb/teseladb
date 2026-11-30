@@ -126,7 +126,7 @@ fn announced_values(session: &SessionInfo) -> Vec<(String, String)> {
         ("application_name", application_name.as_str()),
         ("TimeZone", teseladb_sql::vars::DEFAULT_TIME_ZONE),
         ("DateStyle", "ISO, YMD"),
-        ("IntervalStyle", "postgres"),
+        ("IntervalStyle", teseladb_names::SQL_WIRE_INTERVAL_STYLE),
         ("standard_conforming_strings", "on"),
         ("integer_datetimes", "on"),
     ]
