@@ -44,6 +44,8 @@ pub struct ReleasedFile {
     pub window: (i64, i64),
     /// The committed mark its rows were read at: a read at or above it takes the file.
     pub mark: Hlc,
+    /// The object's bytes, as the manifest has them.
+    pub bytes: u64,
 }
 
 /// What a read of a collection needs of its manifest's released entries.
@@ -78,6 +80,7 @@ impl Released {
                 span: e.span.clone(),
                 window: e.window,
                 mark: e.mark,
+                bytes: e.bytes,
             })
             .collect();
         (!files.is_empty()).then(|| Released { field: state.field.clone(), bucketed, files })
@@ -347,6 +350,16 @@ pub trait ArchiveSides {
     ///
     /// [`unreachable_store`] when the store does not answer, [`damaged_file`] when the object does not read.
     fn file_rows(&mut self, file: &ReleasedFile) -> Result<FileRows, CommandError>;
+
+    /// Whether `file` may hold the row of `key`, as its Bloom filter says: a read of one key asks
+    /// it before it reads the file whole. By default every file may.
+    ///
+    /// # Errors
+    ///
+    /// As [`ArchiveSides::file_rows`].
+    fn may_hold(&mut self, _file: &ReleasedFile, _key: &[u8]) -> Result<bool, CommandError> {
+        Ok(true)
+    }
 }
 
 /// The retryable error of a read that needs a file the store does not give (FR-063): `HostUnreachable`, which
@@ -488,6 +501,10 @@ pub fn point(
     let files: Vec<&ReleasedFile> =
         released.visible(read).filter(|f| inside(&f.span, key)).collect();
     for file in files {
+        // Only a file whose Bloom filter admits the key is read (contracts/archive.md).
+        if !sides.may_hold(file, key)? {
+            continue;
+        }
         let rows = sides.file_rows(file)?;
         if let Ok(at) = rows.binary_search_by(|(k, _)| k.as_slice().cmp(key)) {
             return Ok(Some(rows[at].1.clone()));

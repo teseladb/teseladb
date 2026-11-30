@@ -107,6 +107,46 @@ impl ArchiveFiles {
         Ok(entries)
     }
 
+    /// Whether object `object`, of `len` bytes, may hold the row of `key`, as the Bloom filters
+    /// of its `_key` column say (`teseladb_sql::archive::file::may_hold_key`): only its footer and
+    /// filters are read, by ranges. A file whose rows the node keeps is searched instead, and a
+    /// sealed object (encryption at rest), whose ranges would need its chunks opened, is taken as
+    /// one that may.
+    ///
+    /// # Errors
+    ///
+    /// As [`ArchiveFiles::rows`].
+    pub fn may_hold(&self, object: &str, len: u64, key: &[u8]) -> Result<bool, CommandError> {
+        if kept(&self.kept).files.contains_key(object) || self.config.encryption.is_some() {
+            return Ok(true);
+        }
+        let c = &self.config;
+        let mut store = ArchiveStore::open(&c.url, c.insecure, c.fips)
+            .map_err(|_| unreachable_store(object, "the store does not open"))?;
+        // The store's error, kept apart from the file's so that each maps to its own code.
+        let mut failed: Option<String> = None;
+        let mut fetch = |r: std::ops::Range<u64>| {
+            let op = Op::Get { key: object.to_owned(), range: Some((r.start, r.end)) };
+            match store.run(op) {
+                Ok(Reply::Bytes(bytes)) => Ok(bytes),
+                Ok(_) => {
+                    failed = Some("the store answered no object".to_owned());
+                    Err(teseladb_sql::archive::ArchiveError::File("no object".into()))
+                }
+                Err(e) => {
+                    failed = Some(e.to_string());
+                    Err(teseladb_sql::archive::ArchiveError::File("the store".into()))
+                }
+            }
+        };
+        let found = teseladb_sql::archive::file::may_hold_key(len, key, &mut fetch);
+        match (found, failed) {
+            (Ok(may), _) => Ok(may),
+            (Err(_), Some(why)) => Err(unreachable_store(object, &why)),
+            (Err(e), None) => Err(damaged_file(object, &e.to_string())),
+        }
+    }
+
     /// The rows of object `object`, in key order.
     ///
     /// # Errors

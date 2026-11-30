@@ -282,6 +282,8 @@ struct Fake {
     local: BTreeMap<Vec<u8>, Vec<u8>>,
     files: BTreeMap<String, Vec<(Vec<u8>, Vec<u8>)>>,
     file_reads: Rc<RefCell<usize>>,
+    /// The keys the files' Bloom filters admit; `None`: the files have no filter.
+    admits: Option<Vec<Vec<u8>>>,
 }
 
 impl ArchiveSides for Fake {
@@ -302,6 +304,10 @@ impl ArchiveSides for Fake {
     fn file_rows(&mut self, file: &ReleasedFile) -> Result<FileRows, CommandError> {
         *self.file_reads.borrow_mut() += 1;
         Ok(std::sync::Arc::new(self.files[&file.object].clone()))
+    }
+
+    fn may_hold(&mut self, _file: &ReleasedFile, key: &[u8]) -> Result<bool, CommandError> {
+        Ok(self.admits.as_ref().is_none_or(|keys| keys.iter().any(|k| k == key)))
     }
 }
 
@@ -332,9 +338,10 @@ fn fake() -> (Fake, Released) {
             span: (key(0), Vec::new()),
             window: WINDOW,
             mark: Hlc { physical: 10, logical: 0 },
+            bytes: 1,
         }],
     };
-    (Fake { local, files, file_reads: Rc::default() }, released)
+    (Fake { local, files, file_reads: Rc::default(), admits: None }, released)
 }
 
 fn keys(rows: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
@@ -385,6 +392,18 @@ fn a_point_read_takes_the_local_document_first_and_a_file_only_without_one() {
     assert_eq!(point(&mut sides, &released, None, &key(7)).expect("point"), Some(dated(7)));
     assert_eq!(point(&mut sides, &released, None, &key(3)).expect("point"), Some(dated(3)));
     assert_eq!(point(&mut sides, &released, None, &key(50)).expect("point"), None);
+}
+
+#[test]
+fn a_point_read_reads_only_the_files_whose_bloom_filter_admits_its_key() {
+    let (mut sides, released) = fake();
+    let reads = Rc::clone(&sides.file_reads);
+    // The filter admits the keys the file holds, and none other.
+    sides.admits = Some(vec![key(1), key(3), key(5), key(7), key(9)]);
+    assert_eq!(point(&mut sides, &released, None, &key(50)).expect("point"), None);
+    assert_eq!(*reads.borrow(), 0, "a key the filter rules out reads no file");
+    assert_eq!(point(&mut sides, &released, None, &key(7)).expect("point"), Some(dated(7)));
+    assert_eq!(*reads.borrow(), 1, "a key it admits reads the file");
 }
 
 #[test]

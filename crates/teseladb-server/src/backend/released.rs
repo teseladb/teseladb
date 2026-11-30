@@ -62,6 +62,16 @@ impl ArchiveSides for Sides<'_, '_> {
             )),
         }
     }
+
+    fn may_hold(&mut self, file: &ReleasedFile, key: &[u8]) -> Result<bool, CommandError> {
+        match self.backend.h.routes.archive_files() {
+            Some(files) => files.may_hold(&file.object, file.bytes, key),
+            None => Err(archive_reads::unreachable_store(
+                &file.object,
+                "this node has no --archive-url",
+            )),
+        }
+    }
 }
 
 /// What a read of an index's entries in a collection with released windows needs (025 T157).

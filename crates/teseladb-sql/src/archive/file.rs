@@ -175,6 +175,12 @@ pub fn write_file(
         .set_data_page_row_count_limit(layout.page_rows.max(1))
         .set_write_batch_size(layout.page_rows.clamp(1, 1024))
         .set_column_bloom_filter_enabled(ColumnPath::from(ID_COLUMN), true)
+        .set_column_bloom_filter_enabled(ColumnPath::from(KEY_COLUMN), true)
+        // Every key of a row group is distinct: its filter is sized for them, not for the default.
+        .set_column_bloom_filter_ndv(
+            ColumnPath::from(KEY_COLUMN),
+            layout.row_group_rows.max(1) as u64,
+        )
         .set_column_bloom_filter_enabled(ColumnPath::from(header.field.as_str()), true)
         .set_key_value_metadata(Some(metadata))
         .build();
@@ -287,6 +293,60 @@ pub fn key_rows(bytes: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, ArchiveError> {
     }
     rows.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(rows)
+}
+
+/// Whether the file of `len` bytes may hold the row of key `key`, as the Bloom filters of its `_key` column say
+/// (025 FR-064, contracts/archive.md: «una lectura por `_id` … los ficheros liberados cuyo filtro de Bloom lo
+/// admite»): a read by `_id` that finds no local document asks this before it reads a file whole. It reads only the
+/// footer and the filters, each range through `fetch`. A file without such a filter (written before it had one) may
+/// hold any key.
+///
+/// # Errors
+///
+/// [`ArchiveError::File`] when the footer or a filter does not read, and `fetch`'s errors.
+pub fn may_hold_key(
+    len: u64,
+    key: &[u8],
+    fetch: &mut dyn FnMut(std::ops::Range<u64>) -> Result<Vec<u8>, ArchiveError>,
+) -> Result<bool, ArchiveError> {
+    use teseladb_parquet::reader::{Reader, Step};
+    let mut reader = Reader::new(len);
+    let metadata = loop {
+        match reader.metadata().map_err(file_error)? {
+            Step::Ready(metadata) => break metadata,
+            Step::Need(ranges) => feed(&mut reader, ranges, fetch)?,
+        }
+    };
+    let schema = metadata.file_metadata().schema_descr();
+    let Some(column) = (0..schema.num_columns()).find(|&i| schema.column(i).name() == KEY_COLUMN)
+    else {
+        return Ok(true);
+    };
+    for row_group in 0..metadata.num_row_groups() {
+        let found = loop {
+            match reader.may_contain(row_group, column, key).map_err(file_error)? {
+                Step::Ready(found) => break found,
+                Step::Need(ranges) => feed(&mut reader, ranges, fetch)?,
+            }
+        };
+        if found {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Reads `ranges` of the file through `fetch` and pushes them to `reader`.
+fn feed(
+    reader: &mut teseladb_parquet::reader::Reader,
+    ranges: Vec<std::ops::Range<u64>>,
+    fetch: &mut dyn FnMut(std::ops::Range<u64>) -> Result<Vec<u8>, ArchiveError>,
+) -> Result<(), ArchiveError> {
+    let data = ranges
+        .iter()
+        .map(|r| fetch(r.clone()).map(Bytes::from))
+        .collect::<Result<Vec<_>, ArchiveError>>()?;
+    reader.push(ranges, data).map_err(file_error)
 }
 
 /// Reads a whole file again and checks it: every page by its CRC, the checksum of its documents against its
