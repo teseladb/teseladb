@@ -902,6 +902,7 @@ own	crates/teseladb-parquet/src/writer.rs
 own	crates/teseladb-sqlexec/src/aggregate/groups.rs
 own	crates/teseladb-sqlexec/src/aggregate/limited.rs
 own	crates/teseladb-sqlexec/src/aggregate/mod.rs
+own	crates/teseladb-sqlexec/src/aggregate/spilled.rs
 own	crates/teseladb-sqlexec/src/aggregate/weigh.rs
 own	crates/teseladb-sqlexec/src/attempt_node.rs
 own	crates/teseladb-sqlexec/src/budget.rs
