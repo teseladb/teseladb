@@ -741,6 +741,7 @@ fn table_of_statement<B: Backend + ?Sized>(
     let schema = ctx.backend.sql_schema(entry.id);
     let kept = schema.as_ref().is_some_and(|e| e.schema.is_some());
     if super::query::reads_measurements(&entry, ctx.cmd)? {
+        pin_statement_mark(ctx.backend);
         let mut documents = Vec::new();
         super::query::for_each_doc(
             ctx.backend,
@@ -779,6 +780,22 @@ fn table_of_statement<B: Backend + ?Sized>(
     let fields = ctx.backend.field_numbers(entry.id);
     let data = TableData::Spans { spans, fields };
     Ok(SqlTable { name, collection: entry.id, schema, sample, data })
+}
+
+/// Fixes the statement's mark before the command reads the measurements of a time series (FR-023): the clock now,
+/// exactly there, when the read concern gives none. The measurements are read here, before the statement runs; with
+/// the mark fixed, they and the ranges of its other tables, which its fragments read later, are at the same mark (the
+/// node takes the command's read mark as the statement's).
+fn pin_statement_mark<B: Backend + ?Sized>(backend: &mut B) {
+    if backend.read_mark().is_some() {
+        return;
+    }
+    let at = backend.cluster_mark();
+    backend.set_read_mark(Some(teseladb_txn::causal::ReadMark {
+        at,
+        learned: false,
+        uncertain_to: None,
+    }));
 }
 
 /// The schema of a collection that has no record (FR-019): that of its validator's `$jsonSchema`, or a sample of its

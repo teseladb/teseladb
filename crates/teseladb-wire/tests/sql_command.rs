@@ -330,3 +330,21 @@ fn the_errors_carry_the_codes_of_the_contract() {
     assert_eq!(field(&r, "ok"), &Value::Double(1.0), "{r:?}");
     assert_eq!(code(&mut m, sql("SELECT 1")), 59, "the command does not exist");
 }
+
+/// FR-023 (lane R8): the measurements of a time series, which the command reads before the statement runs, are read
+/// at a mark fixed then, which the statement's other tables are read at too: not at the latest of each read.
+#[test]
+fn the_measurements_of_a_time_series_are_read_at_the_statements_fixed_mark() {
+    let mut m = Mem::new();
+    ok(&mut m, r#"{"create":"ts","timeseries":{"timeField":"t"}}"#);
+    ok(
+        &mut m,
+        r#"{"insert":"ts","documents":[
+            {"t":{"$date":"2026-11-30T10:00:00Z"},"v":{"$numberLong":"1"}},
+            {"t":{"$date":"2026-11-30T10:00:01Z"},"v":{"$numberLong":"2"}}]}"#,
+    );
+    m.scanned_at = None;
+    let r = ok(&mut m, r#"{"sql":"SELECT count(*) AS n FROM ts"}"#);
+    assert_eq!(batch(cursor(&r), "firstBatch")[0].get("n"), Some(&Value::Int64(2)), "{r:?}");
+    assert!(matches!(m.scanned_at, Some(Some(_))), "read at the latest: {:?}", m.scanned_at);
+}
