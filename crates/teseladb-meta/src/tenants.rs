@@ -95,7 +95,16 @@ pub struct TenantLimits {
     pub mcp_enabled: bool,
     /// The service user, if it has one.
     pub service_user: Option<ServiceUser>,
+    /// Whether the tenant's users may set archive rules (025 FR-079, `archiveEnabled`); off
+    /// unless support turns it on.
+    pub archive_enabled: bool,
 }
+
+/// The bit of the limits' last byte that says a service user follows (the byte was a `bool`
+/// before the archive switch, so limits without the switch are written as before).
+const HAS_SERVICE_USER: u8 = 1;
+/// The bit of the same byte with the archive switch (025 FR-079).
+const ARCHIVE_ENABLED: u8 = 2;
 
 impl Default for TenantLimits {
     fn default() -> Self {
@@ -113,6 +122,7 @@ impl Default for TenantLimits {
             http_enabled: true,
             mcp_enabled: true,
             service_user: None,
+            archive_enabled: false,
         }
     }
 }
@@ -120,6 +130,18 @@ impl Default for TenantLimits {
 impl TenantLimits {
     /// Writes the limits into an entry or a snapshot.
     pub fn encode(&self, e: &mut Encoder) {
+        self.encode_as(e, true);
+    }
+
+    /// [`TenantLimits::encode`], with the archive switch or without it (the formats before it).
+    pub fn encode_as(&self, e: &mut Encoder, archive: bool) {
+        let mut flags = 0;
+        if self.service_user.is_some() {
+            flags |= HAS_SERVICE_USER;
+        }
+        if archive && self.archive_enabled {
+            flags |= ARCHIVE_ENABLED;
+        }
         e.u64(self.storage_bytes)
             .u32(self.max_connections)
             .u32(self.ops_per_second)
@@ -132,7 +154,7 @@ impl TenantLimits {
             .u32(self.max_search_indexes)
             .bool(self.http_enabled)
             .bool(self.mcp_enabled)
-            .bool(self.service_user.is_some());
+            .u8(flags);
         if let Some(u) = &self.service_user {
             e.str(&u.user).str(&u.db);
         }
@@ -140,7 +162,7 @@ impl TenantLimits {
 
     /// Reads what [`TenantLimits::encode`] wrote.
     pub fn decode(d: &mut Decoder<'_>) -> Result<TenantLimits, DecodeError> {
-        Ok(TenantLimits {
+        let mut l = TenantLimits {
             storage_bytes: d.u64()?,
             max_connections: d.u32()?,
             ops_per_second: d.u32()?,
@@ -153,12 +175,19 @@ impl TenantLimits {
             max_search_indexes: d.u32()?,
             http_enabled: d.bool()?,
             mcp_enabled: d.bool()?,
-            service_user: if d.bool()? {
-                Some(ServiceUser { user: d.str()?.to_owned(), db: d.str()?.to_owned() })
-            } else {
-                None
-            },
-        })
+            ..TenantLimits::default()
+        };
+        let at = d.position();
+        let flags = d.u8()?;
+        if flags & !(HAS_SERVICE_USER | ARCHIVE_ENABLED) != 0 {
+            return Err(DecodeError::InvalidValue { offset: at });
+        }
+        l.archive_enabled = flags & ARCHIVE_ENABLED != 0;
+        if flags & HAS_SERVICE_USER != 0 {
+            l.service_user =
+                Some(ServiceUser { user: d.str()?.to_owned(), db: d.str()?.to_owned() });
+        }
+        Ok(l)
     }
 }
 
@@ -181,8 +210,8 @@ impl TenantState {
         cfg!(teseladb_bug = "suspend_ignored") || !self.suspended
     }
 
-    fn encode(&self, e: &mut Encoder) {
-        self.limits.encode(e);
+    fn encode(&self, e: &mut Encoder, archive: bool) {
+        self.limits.encode_as(e, archive);
         e.bool(self.suspended).var(self.allowed_sources.len() as u64);
         for s in &self.allowed_sources {
             e.str(s);
@@ -263,11 +292,16 @@ impl Tenants {
     /// Writes the table into Group 0's snapshot, with each tenant's state unless `with_state` is
     /// false (the format before it, 007 FR-030).
     pub fn encode_with(&self, e: &mut Encoder, with_state: bool) {
+        self.encode_as(e, with_state, true);
+    }
+
+    /// [`Tenants::encode_with`], with the archive switch or without it (formats before 23).
+    pub fn encode_as(&self, e: &mut Encoder, with_state: bool, archive: bool) {
         e.u32(self.last).var(self.names.len() as u64);
         for (id, n) in &self.names {
             e.u32(*id).str(n);
             if with_state {
-                self.states.get(id).cloned().unwrap_or_default().encode(e);
+                self.states.get(id).cloned().unwrap_or_default().encode(e, archive);
             }
         }
     }
@@ -303,8 +337,8 @@ impl crate::group0::Group0Sm {
         tenant: u32,
         change: impl FnOnce(&mut TenantState),
     ) -> Result<crate::group0::Group0Result, crate::group0::Group0Error> {
-        use crate::group0::{Group0Error, Group0Result, SNAPSHOT_VERSION};
-        if !crate::node_versions::all_run(self, SNAPSHOT_VERSION) {
+        use crate::group0::{Group0Error, Group0Result, SNAPSHOT_VERSION_WITHOUT_ARCHIVE};
+        if !crate::node_versions::all_run(self, SNAPSHOT_VERSION_WITHOUT_ARCHIVE) {
             return Err(Group0Error::NotEveryNodeRunsIt);
         }
         if tenant == DEFAULT_TENANT {

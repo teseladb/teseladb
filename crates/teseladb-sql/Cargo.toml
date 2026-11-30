@@ -1,0 +1,21 @@
+[package]
+name = "teseladb-sql"
+version = "0.1.0"
+description = "The SQL layer of the node: tables over the cluster's catalogue, their schemas, the sources of rows, sessions and their statements."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+teseladb-bson.workspace = true
+teseladb-columns = { path = "../teseladb-columns" }
+teseladb-hash.workspace = true
+teseladb-meta = { path = "../teseladb-meta" }
+teseladb-sqlexec = { path = "../teseladb-sqlexec" }
+teseladb-sqlfn = { path = "../teseladb-sqlfn" }
+teseladb-sqlparse = { path = "../teseladb-sqlparse" }
+teseladb-sqlplan = { path = "../teseladb-sqlplan" }
