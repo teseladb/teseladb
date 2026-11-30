@@ -9,7 +9,7 @@ use std::rc::Rc;
 use teseladb_columns::hash_table::HashMap;
 
 use teseladb_columns::datatypes::{DataType, SchemaRef};
-use teseladb_columns::record_batch::RecordBatch;
+use teseladb_columns::record_batch::{RecordBatch, RecordBatchOptions};
 use teseladb_sqlparse::dialect::Dialect;
 use teseladb_sqlparse::parser::Parser;
 use teseladb_sqlplan::common::config::ConfigOptions;
@@ -224,9 +224,11 @@ impl ScanFactory for Scans<'_> {
         let batches = batches
             .iter()
             .map(|batch| match &spec.projection {
-                Some(columns) => Ok(RecordBatch::try_new(
+                // A scan read only for its rows projects no column: the batch keeps its row count.
+                Some(columns) => Ok(RecordBatch::try_new_with_options(
                     Rc::clone(&spec.schema),
                     columns.iter().map(|&c| Rc::clone(batch.column(c))).collect(),
+                    &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
                 )?),
                 None => {
                     Ok(RecordBatch::try_new(Rc::clone(&spec.schema), batch.columns().to_vec())?)

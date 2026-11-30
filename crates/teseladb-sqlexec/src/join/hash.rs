@@ -523,7 +523,12 @@ impl HashJoin {
         let probe_rows = UInt32Array::from(pairs.iter().map(|(row, _)| *row).collect::<Vec<_>>());
         let probe_side = take_record_batch(probe, &probe_rows)?;
         if matches!(self.kind, JoinType::Semi | JoinType::Anti) {
-            return Ok(RecordBatch::try_new(self.schema.clone(), probe_side.columns().to_vec())?);
+            // A probe side without columns is given by its row count.
+            return Ok(RecordBatch::try_new_with_options(
+                self.schema.clone(),
+                probe_side.columns().to_vec(),
+                &RecordBatchOptions::new().with_row_count(Some(pairs.len())),
+            )?);
         }
         let build_schema = match self.build {
             BuildSide::Left => &self.left_schema,
@@ -984,6 +989,10 @@ fn build_columns(
     parts: &[Part],
     refs: impl Iterator<Item = Option<BuildRef>>,
 ) -> Result<Vec<ArrayRef>> {
+    // A build side without columns gives none (the batch takes its row count from the pairs).
+    if schema.fields().is_empty() {
+        return Ok(Vec::new());
+    }
     // One more source, of a single null row, stands for the missing build rows; its schema admits the nulls.
     let fields: Vec<FieldRef> = nullable(schema, true);
     let null_schema = Rc::new(Schema::new(fields));

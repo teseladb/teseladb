@@ -31,6 +31,7 @@ use teseladb_auth::privileges::Privilege;
 use teseladb_bson::{Decimal128, Document, Value};
 use teseladb_columns::array::{Array, AsArray, RecordBatch};
 use teseladb_columns::datatypes::{DataType, Schema, SchemaRef, TimeUnit};
+use teseladb_columns::record_batch::RecordBatchOptions;
 use teseladb_meta::catalog::Namespace;
 use teseladb_meta::sql_schema::{SqlSchemaEntry, SqlSchemaSource};
 use teseladb_sql::catalog::{StatementCatalog, TableName, schema_of};
@@ -1387,7 +1388,12 @@ impl ScanFactory for Scans<'_> {
                 Some(columns) => rows.project(columns)?,
                 None => rows.clone(),
             };
-            let batch = RecordBatch::try_new(Rc::clone(&spec.schema), read.columns().to_vec())?;
+            // A table read only for its rows projects no column: the batch keeps its row count.
+            let batch = RecordBatch::try_new_with_options(
+                Rc::clone(&spec.schema),
+                read.columns().to_vec(),
+                &RecordBatchOptions::new().with_row_count(Some(read.num_rows())),
+            )?;
             return Ok(Box::new(BatchSource::new(Rc::clone(&spec.schema), vec![batch])));
         }
         let (source, data) = self
