@@ -280,6 +280,11 @@ pub fn render(out: &mut String) {
             "Statements of the SQL waiting in the node's queue.",
             queued(),
         ),
+        (
+            "teseladb_sql_cursors_open",
+            "Cursors of the SQL open, each statement waiting stopped in a thread of the engine.",
+            super::cursor::open_statements(),
+        ),
     ] {
         let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}");
     }
@@ -461,6 +466,7 @@ mod tests {
             "# TYPE teseladb_sql_statements_total counter",
             "# TYPE teseladb_sql_statements_running gauge",
             "# TYPE teseladb_sql_statements_queued gauge",
+            "# TYPE teseladb_sql_cursors_open gauge",
             "# TYPE teseladb_sql_queue_wait_micros histogram",
             "# TYPE teseladb_sql_step_micros histogram",
             "# TYPE teseladb_sql_steps_over_budget_total counter",

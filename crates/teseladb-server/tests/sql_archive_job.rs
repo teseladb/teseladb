@@ -62,6 +62,10 @@ fn main() {
                 "a_restored_cluster_reads_the_original_objects_and_never_deletes_them",
                 a_restored_cluster_reads_the_original_objects_and_never_deletes_them,
             ),
+            (
+                "the_metrics_give_each_collection_s_archive_and_what_it_released",
+                the_metrics_give_each_collection_s_archive_and_what_it_released,
+            ),
         ],
         &[],
     );
@@ -722,4 +726,58 @@ fn a_restored_cluster_reads_the_original_objects_and_never_deletes_them() {
     drop(fresh);
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&out);
+}
+
+/// The sample `name{collection="app.<coll>"}` of the node's `/metrics` at `at`, or `None` while it has none.
+#[cfg(target_os = "linux")]
+fn collection_sample(at: &str, name: &str, coll: &str) -> Option<f64> {
+    use teseladb_server::admin_http::{Method, request};
+    let (status, body) = request(at, Method::Get, "/metrics", b"").ok()?;
+    assert_eq!(status, 200);
+    let prefix = format!("{name}{{collection=\"app.{coll}\"}} ");
+    String::from_utf8(body).ok()?.lines().find_map(|l| l.strip_prefix(&prefix)?.trim().parse().ok())
+}
+
+/// 025 FR-086 (`contracts/options-metrics.md`): the node's `/metrics` gives the archive of each collection with a
+/// manifest, labelled by its namespace: its files and bytes as `collStats.archive` gives them, the rows archived,
+/// the bytes released from local storage once the window is released, and the writes refused below the cut. The
+/// series the measures of the cold tier wait on (025 T162).
+#[cfg(target_os = "linux")]
+fn the_metrics_give_each_collection_s_archive_and_what_it_released() {
+    let dir = std::env::temp_dir().join(format!("teseladb-archive-metrics-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let node = node_on(&dir, true);
+    let at = node.admin_addr().expect("the administration port").to_string();
+    let mut c = Client::new(&node);
+    seed(&mut c, "metered");
+    assert_eq!(
+        collection_sample(&at, "teseladb_archive_rows_total", "metered"),
+        None,
+        "no manifest yet"
+    );
+    rule(&mut c, "metered", true);
+    let stats = archived(&mut c, "metered", 5);
+    released(&mut c, "metered");
+    let old = Document::new().with("_id", 60).with("t", Value::DateTime(JAN_2020));
+    let r = c.run(
+        "app",
+        Document::new().with("insert", "metered").with("documents", vec![Value::Document(old)]),
+    );
+    assert_eq!(write_error_code(&r), Some(Value::Int32(20)), "{r:?}");
+    let released_bytes = until("the released bytes in the metrics", || {
+        collection_sample(&at, "teseladb_archive_released_bytes_total", "metered")
+            .filter(|b| *b > 0.0)
+    });
+    assert_eq!(collection_sample(&at, "teseladb_archive_rows_total", "metered"), Some(5.0));
+    let files = collection_sample(&at, "teseladb_archive_files", "metered").expect("files");
+    let bytes = collection_sample(&at, "teseladb_archive_bytes", "metered").expect("bytes");
+    assert_eq!(files as i64, count(&stats, "files"), "{stats:?}");
+    assert_eq!(bytes as i64, count(&stats, "bytes"), "{stats:?}");
+    assert!(released_bytes <= bytes, "{released_bytes} released of {bytes}");
+    let refused =
+        collection_sample(&at, "teseladb_archive_frozen_writes_total", "metered").expect("refused");
+    assert!(refused >= 1.0, "the refused write was not counted: {refused}");
+    drop(node);
+    let _ = std::fs::remove_dir_all(&dir);
 }
