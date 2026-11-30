@@ -161,8 +161,9 @@ pub trait AdminBackend: Send + Sync {
     /// FR-030, FR-034, FR-035).
     fn tenant_state(&self, name: &str, op: crate::admin_tenant_state::StateOp) -> Answer;
     /// Runs a command of the API keys (`createApiKey`, `listApiKeys`, `revokeApiKey`, 019
-    /// FR-016) with the port's authority.
-    fn api_keys(&self, cmd: &Document) -> Answer;
+    /// FR-016) with the port's authority, audited with `caller`, the port's user (`None`: a node
+    /// of the cluster or without TLS).
+    fn api_keys(&self, cmd: &Document, caller: Option<&UserName>) -> Answer;
 }
 
 /// The built-in role whose privileges `/metrics` asks for (013 FR-017).
@@ -279,7 +280,7 @@ pub fn route_as(
             if let Some(answer) = crate::admin_tenants::route(path, req, b) {
                 return answer;
             }
-            if let Some(answer) = crate::admin_apikeys::route(path, req, b) {
+            if let Some(answer) = crate::admin_apikeys::route(path, req, b, caller) {
                 return answer;
             }
             if let Some(rest) = path.strip_prefix(RANGE) {
@@ -1471,8 +1472,8 @@ impl AdminBackend for NodeAdmin {
         crate::admin_tenants::create(self, name)
     }
 
-    fn api_keys(&self, cmd: &Document) -> Answer {
-        self.command(cmd)
+    fn api_keys(&self, cmd: &Document, caller: Option<&UserName>) -> Answer {
+        self.command_as(cmd, caller)
     }
 
     fn drop_tenant(&self, name: &str) -> Answer {
@@ -2460,7 +2461,8 @@ mod tests {
             self.callers.lock().unwrap().push(caller.map(|u| u.user.clone()));
             self.called(format!("backup {op:?}"))
         }
-        fn api_keys(&self, cmd: &Document) -> Answer {
+        fn api_keys(&self, cmd: &Document, caller: Option<&UserName>) -> Answer {
+            self.callers.lock().unwrap().push(caller.map(|u| u.user.clone()));
             self.called(format!("apikeys {}", cmd.iter().next().map_or("", |(k, _)| k)))
         }
         fn tenants(&self) -> Answer {
@@ -2745,6 +2747,26 @@ mod tests {
         assert_eq!(answer(&finish, &Caller::Member, &b).status, 200);
         let admin = Some("CN=admin".to_owned());
         assert_eq!(*b.callers.lock().unwrap(), vec![admin.clone(), admin, None, None]);
+    }
+
+    /// 025 lane R47: the API key commands of the port (list, create, revoke) reach the backend
+    /// with the certificate's user, which their audit events name.
+    #[test]
+    fn the_caller_goes_down_to_the_api_key_commands() {
+        let b = Fake::default();
+        let user = Caller::User("CN=admin".to_owned());
+        let list = req(Method::Get, crate::admin_apikeys::API_KEYS, "");
+        let revoke = req(Method::Post, "/admin/apiKeys/abc/revoke", "");
+        assert_eq!(answer(&list, &user, &b).status, 200);
+        assert_eq!(answer(&revoke, &user, &b).status, 200);
+        assert_eq!(answer(&list, &Caller::Open, &b).status, 200);
+        let admin = Some("CN=admin".to_owned());
+        assert_eq!(*b.callers.lock().unwrap(), vec![admin.clone(), admin, None]);
+        let calls = b.calls.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec!["apikeys listApiKeys", "apikeys revokeApiKey", "apikeys listApiKeys"]
+        );
     }
 
     /// 025 lane R47: a backup reads every document and a restore writes them and replaces the

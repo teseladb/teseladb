@@ -105,8 +105,15 @@ pub fn request(a: &ApiKeyAction) -> Result<(Method, String, String), String> {
     })
 }
 
-/// The route of the port for `path`, if it is one of the API keys'.
-pub fn route(path: &str, req: &HttpRequest, b: &dyn AdminBackend) -> Option<HttpResponse> {
+/// The route of the port for `path`, if it is one of the API keys', run for `caller` (the user
+/// of the client certificate, whom their audit events name; `None`: a node of the cluster or a
+/// node without TLS, 025 lane R47).
+pub fn route(
+    path: &str,
+    req: &HttpRequest,
+    b: &dyn AdminBackend,
+    caller: Option<&teseladb_auth::users::UserName>,
+) -> Option<HttpResponse> {
     if path == API_KEYS {
         return Some(match req.method {
             Method::Get => {
@@ -114,15 +121,15 @@ pub fn route(path: &str, req: &HttpRequest, b: &dyn AdminBackend) -> Option<Http
                 if let Some(u) = req.param("user") {
                     cmd.push("user", u);
                 }
-                json(b.api_keys(&cmd))
+                json(b.api_keys(&cmd, caller))
             }
-            Method::Post => json(create_command(req).and_then(|cmd| b.api_keys(&cmd))),
+            Method::Post => json(create_command(req).and_then(|cmd| b.api_keys(&cmd, caller))),
         });
     }
     let rest = path.strip_prefix(API_KEYS)?.strip_prefix('/')?;
     Some(match (req.method, rest.split_once('/')) {
         (Method::Post, Some((id, REVOKE))) => {
-            json(b.api_keys(&Document::new().with(REVOKE_API_KEY, id)))
+            json(b.api_keys(&Document::new().with(REVOKE_API_KEY, id), caller))
         }
         (Method::Get, _) => HttpResponse::text(405, ""),
         (Method::Post, _) => HttpResponse::text(404, ""),
