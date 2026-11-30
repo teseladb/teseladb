@@ -8,9 +8,12 @@ use std::rc::Rc;
 
 use archive_support as support;
 use teseladb_bson::{Document, Value};
+use teseladb_columns::array::{Array, BinaryArray};
 use teseladb_columns::datatypes::{DataType, Field, TimeUnit};
 use teseladb_parquet::bytes::Bytes;
-use teseladb_parquet::format::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use teseladb_parquet::format::arrow::arrow_reader::{
+    ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
+};
 use teseladb_parquet::format::basic::{
     Compression, ConvertedType, LogicalType, TimeUnit as ParquetTimeUnit, Type as PhysicalType,
 };
@@ -185,7 +188,14 @@ fn a_file_s_footer_says_what_other_readers_of_the_format_need() {
         ("country", PhysicalType::BYTE_ARRAY, string.clone(), ConvertedType::UTF8, Some(1), 0),
         ("address.city", PhysicalType::BYTE_ARRAY, string.clone(), ConvertedType::UTF8, Some(2), 0),
         ("tags.list.item", PhysicalType::BYTE_ARRAY, string, ConvertedType::UTF8, Some(3), 1),
-        ("_doc", PhysicalType::BYTE_ARRAY, None, ConvertedType::NONE, Some(0), 0),
+        (
+            "_doc",
+            PhysicalType::BYTE_ARRAY,
+            Some(LogicalType::Bson),
+            ConvertedType::BSON,
+            Some(0),
+            0,
+        ),
         ("_key", PhysicalType::BYTE_ARRAY, None, ConvertedType::NONE, Some(0), 0),
     ] {
         let column = descr.column(leaf(&metadata, path));
@@ -215,4 +225,43 @@ fn a_file_s_footer_says_what_other_readers_of_the_format_need() {
     let doc = metadata.row_group(0).column(leaf(&metadata, "_doc")).statistics().unwrap();
     assert!(doc.min_bytes_opt().is_some_and(|m| m.len() <= 64));
     assert!(!doc.max_is_exact());
+}
+
+#[test]
+fn the_documents_column_is_annotated_bson_and_read_back_as_its_bytes() {
+    let rows = support::rows(0..10);
+    let docs: Vec<Vec<u8>> = rows.iter().map(|r| r.doc.clone()).collect();
+    let written =
+        write_file(&support::table(true), &support::header(), rows, FileLayout::default()).unwrap();
+
+    // Raw footer: BSON in the logical type and in the old converted type.
+    let metadata = footer(&written.bytes);
+    let doc = metadata.file_metadata().schema_descr().column(column(&metadata, "_doc"));
+    assert_eq!(doc.logical_type_ref(), Some(&LogicalType::Bson));
+    assert_eq!(doc.converted_type(), ConvertedType::BSON);
+    // The node reads it as binary, with the stored schema and without it (as a reader of the format alone).
+    for skip in [false, true] {
+        let options = ArrowReaderOptions::new().with_skip_arrow_metadata(skip);
+        let builder = ParquetRecordBatchReaderBuilder::try_new_with_options(
+            Bytes::from(written.bytes.clone()),
+            options,
+        )
+        .unwrap();
+        let field = builder.schema().field_with_name("_doc").unwrap().clone();
+        assert_eq!(field.data_type(), &DataType::Binary, "skip {skip}");
+        let mut read = Vec::new();
+        for batch in builder.build().unwrap() {
+            let batch = batch.unwrap();
+            let column = batch.column_by_name("_doc").unwrap();
+            let values = column.as_any().downcast_ref::<BinaryArray>().unwrap();
+            read.extend(values.iter().map(|v| v.unwrap().to_vec()));
+        }
+        let mut expected = docs.clone();
+        expected.sort();
+        read.sort();
+        assert_eq!(read, expected, "skip {skip}");
+    }
+    // The archive's own reads take the documents as before.
+    let rows = key_rows(&written.bytes, Expected { rows: 10, checksum: written.checksum }).unwrap();
+    assert_eq!(rows.len(), 10);
 }
