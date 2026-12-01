@@ -46,6 +46,5 @@
 //! [parquet-geo-spec]: https://github.com/apache/parquet-format/blob/master/Geospatial.md
 //! [geo-types]: https://github.com/apache/parquet-format/blob/master/Geospatial.md#geospatial-types
 
-pub mod accumulator;
 pub mod bounding_box;
 pub mod statistics;

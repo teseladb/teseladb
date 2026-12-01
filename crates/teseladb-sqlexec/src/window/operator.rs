@@ -536,6 +536,7 @@ mod tests {
         let batch = batch();
         let mut whole =
             WindowOperator::try_new(Vec::new(), Vec::new(), batch.schema()).expect("an operator");
+        assert_eq!((whole.name(), whole.inputs(), whole.schema()), ("Window", 1, batch.schema()));
         whole.hold(batch.clone(), &env).expect("held");
 
         // The same rows held as the budget cuts them: ten slices of the same batch.

@@ -510,12 +510,14 @@ fn push_down_join(
     // Extract conjunctions from the JOIN's ON filter, if present.
     let on_filters = join.filter.take().map_or_else(Vec::new, split_conjunction_owned);
 
-    // Are there any new join predicates that can be inferred from the filter expressions?
-    let inferred_join_predicates = infer_join_predicates(&join, &predicates, &on_filters)?;
-
-    if on_filters.is_empty() && predicates.is_empty() && inferred_join_predicates.is_empty() {
+    // Predicates are only inferred from these two lists, so with both empty
+    // there is nothing to push.
+    if on_filters.is_empty() && predicates.is_empty() {
         return Ok(Transformed::no(LogicalPlan::Join(join)));
     }
+
+    // Are there any new join predicates that can be inferred from the filter expressions?
+    let inferred_join_predicates = infer_join_predicates(&join, &predicates, &on_filters)?;
 
     push_down_all_join(predicates, inferred_join_predicates, join, on_filters)
 }
@@ -1063,24 +1065,10 @@ impl OptimizerRule for PushDownFilter {
                 let potential_partition_keys = window
                     .window_expr
                     .iter()
-                    .map(|e| {
-                        match e {
-                            Expr::WindowFunction(window_func) => {
-                                extract_partition_keys(window_func)
-                            }
-                            Expr::Alias(alias) => {
-                                if let Expr::WindowFunction(window_func) = alias.expr.as_ref() {
-                                    extract_partition_keys(window_func)
-                                } else {
-                                    // window functions expressions are only Expr::WindowFunction
-                                    unreachable!()
-                                }
-                            }
-                            _ => {
-                                // window functions expressions are only Expr::WindowFunction
-                                unreachable!()
-                            }
-                        }
+                    .map(|e| match unalias(e) {
+                        Expr::WindowFunction(window_func) => extract_partition_keys(window_func),
+                        // `Window::try_new` only accepts window functions, aliased or not.
+                        _ => unreachable!("a window expression is a window function"),
                     })
                     // performs the set intersection of the partition keys of all window functions,
                     // returning only the common ones
@@ -4673,5 +4661,97 @@ mod tests {
             TableScan: test
         "
         )
+    }
+
+    #[test]
+    fn filter_stays_above_an_offset_without_fetch_and_drops_a_weaker_bound() -> Result<()> {
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .limit(1, None)?
+            .filter(col("a").gt(lit(1i64)).and(col("a").gt(lit(2i64))))?
+            .build()?;
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Filter: test.a > Int64(2)
+          Limit: skip=1, fetch=None
+            TableScan: test
+        "
+        )
+    }
+
+    #[test]
+    fn inner_join_keeps_a_correlated_predicate_over_both_sides_above_it() -> Result<()> {
+        let right = test_table_scan_with_name("test2")?;
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .join(
+                right,
+                JoinType::Inner,
+                (vec![Column::from_name("a")], vec![Column::from_name("a")]),
+                None,
+            )?
+            .filter(col("test.c").lt_eq(col("test2.b") + out_ref_col(DataType::UInt32, "outer.x")))?
+            .build()?;
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Filter: test.c <= test2.b + outer_ref(outer.x)
+          Inner Join: test.a = test2.a
+            TableScan: test
+            TableScan: test2
+        "
+        )
+    }
+
+    #[test]
+    fn filter_stays_above_an_extension_without_inputs() -> Result<()> {
+        let schema = Rc::clone(test_table_scan()?.schema());
+        let leaf =
+            LogicalPlan::Extension(Extension { node: Rc::new(NoopPlan { input: vec![], schema }) });
+        let plan = LogicalPlanBuilder::from(leaf)
+            .filter(col("a").gt(lit(1i64)).and(col("a").gt(lit(2i64))))?
+            .build()?;
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Filter: test.a > Int64(2)
+          NoopPlan
+        "
+        )
+    }
+
+    #[test]
+    fn filter_on_a_prevented_column_stays_above_the_extension() -> Result<()> {
+        let table_scan = test_table_scan()?;
+        let custom_plan = LogicalPlan::Extension(Extension {
+            node: Rc::new(NoopPlan {
+                input: vec![table_scan.clone()],
+                schema: Rc::clone(table_scan.schema()),
+            }),
+        });
+        let plan = LogicalPlanBuilder::from(custom_plan)
+            .filter(col("c").gt(lit(1i64)).and(col("c").gt(lit(2i64))))?
+            .build()?;
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Filter: test.c > Int64(2)
+          NoopPlan
+            TableScan: test
+        "
+        )
+    }
+
+    #[test]
+    fn a_subquery_correlated_on_other_columns_references_none_of_the_names() -> Result<()> {
+        let subquery = LogicalPlanBuilder::from(test_table_scan_with_name("sq")?)
+            .filter(out_ref_col(DataType::UInt32, "test.c").eq(col("sq.a")))?
+            .build()?;
+        let predicate = exists(Rc::new(subquery));
+        let mut names: HashSet<String> = HashSet::default();
+        names.insert("a".to_string());
+        assert!(!references_any_column(&predicate, &names));
+        names.insert("c".to_string());
+        assert!(references_any_column(&predicate, &names));
+        Ok(())
     }
 }

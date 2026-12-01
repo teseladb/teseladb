@@ -690,6 +690,193 @@ fn a_limit_over_a_window_sorts_only_the_rows_it_reads_as_the_original_limit_push
 }
 
 #[test]
+fn a_top_k_that_is_not_one_group_s_min_or_max_leaves_the_aggregation_unbounded() {
+    let catalogue = hits_catalogue();
+    for sql in [
+        // Two sort keys.
+        "SELECT UserID, max(EventTime) AS t FROM hits GROUP BY UserID ORDER BY t DESC, UserID LIMIT 10",
+        // A sort by a computed value of the aggregate.
+        "SELECT UserID, max(EventTime) + 1 AS t FROM hits GROUP BY UserID ORDER BY t DESC LIMIT 10",
+        // An aggregate with a filter.
+        "SELECT UserID, max(EventTime) FILTER (WHERE ResolutionWidth > 5) AS t FROM hits GROUP BY UserID \
+         ORDER BY t DESC LIMIT 10",
+        // Two groups.
+        "SELECT UserID, SearchPhrase, max(EventTime) AS t FROM hits GROUP BY UserID, SearchPhrase \
+         ORDER BY t DESC LIMIT 10",
+        // Two aggregates.
+        "SELECT UserID, max(EventTime) AS t, count(*) FROM hits GROUP BY UserID ORDER BY t DESC LIMIT 10",
+        // A sort by the group in a top-k of the group's maximum.
+        "SELECT UserID, max(EventTime) AS t FROM hits GROUP BY UserID ORDER BY UserID DESC LIMIT 10",
+    ] {
+        let plan = catalogue.physical(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert!(aggregates(&plan).iter().all(|spec| spec.limit.is_none()), "{sql}:\n{plan}");
+        assert_eq!(catalogue.rows(sql).len(), 10, "{sql}");
+    }
+    // The top-k of a grouped maximum gives what a sort of every group gives, cut.
+    let bounded =
+        "SELECT UserID, max(EventTime) AS t FROM hits GROUP BY UserID ORDER BY t DESC LIMIT 10";
+    let whole = "SELECT UserID, max(EventTime) AS t FROM hits GROUP BY UserID ORDER BY t DESC";
+    let all = catalogue.rows(whole);
+    assert_eq!(catalogue.rows(bounded), all[..10].to_vec());
+}
+
+#[test]
+fn a_limit_of_no_rows_bounds_no_distinct_aggregation_and_gives_no_rows() {
+    let catalogue = hits_catalogue();
+    let sql = "SELECT DISTINCT SearchPhrase FROM hits LIMIT 0";
+    let plan = catalogue.physical(sql).expect("a plan");
+    assert!(aggregates(&plan).iter().all(|spec| spec.limit.is_none()), "{plan}");
+    assert!(catalogue.rows(sql).is_empty());
+}
+
+#[test]
+fn a_limit_over_windows_keeps_the_rows_their_functions_read_past_it_or_every_row() {
+    let catalogue = hits_catalogue();
+    let frame = "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW";
+    let cases = [
+        // `lead` by 3 reads three rows past the limit.
+        (
+            format!(
+                "SELECT EventTime, lead(UserID, 3) OVER (ORDER BY EventTime {frame}), \
+                 row_number() OVER (ORDER BY EventTime {frame}) FROM hits LIMIT 10"
+            ),
+            Some(13),
+        ),
+        // `ntile` needs the whole partition.
+        (format!("SELECT EventTime, ntile(4) OVER (ORDER BY EventTime {frame}) FROM hits LIMIT 10"), None),
+        // A frame to the end of the partition.
+        (
+            "SELECT EventTime, sum(UserID) OVER (ORDER BY EventTime ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) \
+             FROM hits LIMIT 10"
+                .to_owned(),
+            None,
+        ),
+        // A `GROUPS` frame.
+        (
+            "SELECT EventTime, count(*) OVER (ORDER BY EventTime GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) \
+             FROM hits LIMIT 10"
+                .to_owned(),
+            None,
+        ),
+        // A limit under a projection over the windows.
+        (
+            format!(
+                "SELECT t + 1 FROM (SELECT EventTime AS t, sum(UserID) OVER (ORDER BY EventTime {frame}) AS s \
+                 FROM hits) AS w LIMIT 5"
+            ),
+            Some(5),
+        ),
+    ];
+    for (sql, fetch) in cases {
+        let plan = catalogue.physical(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(sort_fetches(&plan), vec![fetch], "{sql}:\n{plan}");
+        // The rows are those of the statement without the limit, cut.
+        let whole = sql.replace(" LIMIT 10", " ORDER BY 1").replace(" LIMIT 5", " ORDER BY 1");
+        let limit = if sql.ends_with("LIMIT 5") { 5 } else { 10 };
+        let rows = catalogue.rows(&sql);
+        assert_eq!(rows.len(), limit, "{sql}");
+        let all = catalogue.rows(&whole);
+        assert!(rows.iter().all(|row| all.contains(row)), "{sql}: {rows:?}");
+    }
+}
+
+/// The rows of `plan` over the tables of `catalogue`, as text.
+fn plan_rows(catalogue: &Catalogue, plan: &PhysicalPlan) -> Vec<String> {
+    use teseladb_sqlexec::driver::Driver;
+    let mut root = plan.instantiate(&mut sql::Scans(catalogue)).expect("operators");
+    text_rows(&Driver::with_units(&sql::env(), 97).run(&mut root).expect("rows"))
+}
+
+#[test]
+fn a_plan_counted_numbers_its_operators_inputs_first_and_its_root_gives_the_rows() {
+    use teseladb_sqlexec::driver::Driver;
+    let catalogue = Catalogue::operators();
+    let plan = catalogue.physical(AGGREGATE_FEW_GROUPS).expect("a plan");
+    let (mut root, stats) =
+        plan.instantiate_counted(&mut sql::Scans(&catalogue)).expect("operators");
+    let rows = Driver::with_units(&sql::env(), 97).run(&mut root).expect("rows");
+    let operators = plan.operators();
+    assert_eq!(operators.last().map(|op| op.name()), Some(plan.op.name()));
+    assert_eq!(operators.len(), stats.all().len(), "{plan}");
+    let given: usize = rows.iter().map(|batch| batch.num_rows()).sum();
+    assert_eq!(stats.get(operators.len() - 1).rows, given as u64);
+    assert_eq!(sorted(text_rows(&rows)), sorted(catalogue.rows(AGGREGATE_FEW_GROUPS)));
+}
+
+#[test]
+fn an_operator_whose_plan_lacks_its_input_is_an_internal_error() {
+    let catalogue = Catalogue::operators();
+    let plan = catalogue.physical("SELECT _id FROM events WHERE qty > 3").expect("a plan");
+    let mut filter = &plan;
+    while !matches!(filter.op, OperatorSpec::Filter { .. }) {
+        filter = filter.inputs.first().unwrap_or_else(|| panic!("a filter in\n{plan}"));
+    }
+    let alone = PhysicalPlan { inputs: Vec::new(), ..filter.clone() };
+    let error =
+        alone.instantiate_over(Vec::new(), &mut sql::Scans(&catalogue)).expect_err("no input");
+    assert!(
+        matches!(&error, teseladb_sqlplan::common::SqlError::Internal(m) if m == "Filter lacks its input 0"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_bound_that_does_not_apply_to_an_aggregation_leaves_it_whole() {
+    use teseladb_sqlexec::aggregate::AggregateMode;
+    use teseladb_sqlexec::physical_planner::AggregateLimit;
+    let catalogue = hits_catalogue();
+    let sql = "SELECT UserID, count(*) FROM hits GROUP BY UserID";
+    let plan = catalogue.physical(sql).expect("a plan");
+    let all = sorted(catalogue.rows(sql));
+    let top = AggregateLimit::TopK {
+        limit: 3,
+        options: teseladb_columns::compute::SortOptions { descending: true, nulls_first: false },
+    };
+    // A distinct limit over an aggregation with aggregates does not bound it: every group comes out.
+    let mut bounded = plan.clone();
+    let spec = aggregate_mut(&mut bounded);
+    spec.limit = Some(AggregateLimit::Distinct(3));
+    assert_eq!(sorted(plan_rows(&catalogue, &bounded)), all, "{bounded}");
+    // A top-k bounds an aggregation and its partial half, not its final half, which merges the candidates whole.
+    let mut final_half = plan.clone();
+    let spec = aggregate_mut(&mut final_half);
+    spec.limit = Some(top);
+    spec.mode = AggregateMode::Final;
+    let node = aggregate_mut_plan(&mut final_half).clone();
+    let built = node
+        .instantiate_over(vec![empty_node(&node)], &mut sql::Scans(&catalogue))
+        .expect("an operator");
+    assert_eq!(built.op().name(), "FinalAggregate", "{node}");
+}
+
+/// The first aggregation of `plan` from its root down.
+fn aggregate_mut_plan(plan: &mut PhysicalPlan) -> &mut PhysicalPlan {
+    if matches!(plan.op, OperatorSpec::Aggregate(_)) {
+        return plan;
+    }
+    aggregate_mut_plan(plan.inputs.first_mut().expect("an aggregation below"))
+}
+
+/// The specification of the first aggregation of `plan` from its root down.
+fn aggregate_mut(
+    plan: &mut PhysicalPlan,
+) -> &mut teseladb_sqlexec::physical_planner::AggregateSpec {
+    match &mut aggregate_mut_plan(plan).op {
+        OperatorSpec::Aggregate(spec) => spec,
+        _ => unreachable!("an aggregation"),
+    }
+}
+
+/// A node of no rows with the schema of the input of `plan`.
+fn empty_node(plan: &PhysicalPlan) -> teseladb_sqlexec::driver::Node {
+    let schema = std::rc::Rc::clone(&plan.inputs[0].schema);
+    teseladb_sqlexec::driver::Node::leaf(Box::new(teseladb_sqlexec::source::BatchSource::new(
+        schema,
+        Vec::new(),
+    )))
+}
+
+#[test]
 fn a_node_without_an_operator_gives_its_error() {
     let catalogue = Catalogue::operators();
     let recursive = "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3) SELECT n FROM t";

@@ -130,6 +130,53 @@ mod tests {
     use teseladb_columns::datatypes::{Field, Int32Type, Schema};
     use teseladb_columns::schema::Fields;
 
+    /// A map inside a nullable struct reads back row for row, its levels giving the struct's nulls, and a
+    /// selection that skips the first row skips it in the map too.
+    #[test]
+    fn a_map_in_a_nullable_struct_reads_back_with_rows_skipped() {
+        use crate::format::arrow::arrow_reader::{
+            ParquetRecordBatchReaderBuilder, RowSelection, RowSelector,
+        };
+        use teseladb_columns::array::{ArrayRef, StructArray};
+        use teseladb_columns::buffer::NullBuffer;
+
+        let mut builder =
+            MapBuilder::new(None, StringBuilder::new(), PrimitiveBuilder::<Int32Type>::new());
+        builder.keys().append_value("a");
+        builder.values().append_value(1);
+        builder.append(true).unwrap();
+        builder.append(false).unwrap();
+        builder.append(false).unwrap();
+        builder.keys().append_value("b");
+        builder.values().append_value(2);
+        builder.append(true).unwrap();
+        let map = builder.finish();
+        let map_field = Rc::new(Field::new("m", map.data_type().clone(), true));
+        let fields = Fields::from(vec![map_field]);
+        let structs = StructArray::new(
+            fields.clone(),
+            vec![Rc::new(map) as ArrayRef],
+            Some(NullBuffer::from(vec![true, false, true, true])),
+        );
+        let schema = Rc::new(Schema::new(vec![Field::new("s", ArrowType::Struct(fields), true)]));
+        let batch =
+            RecordBatch::try_new(schema.clone(), vec![Rc::new(structs) as ArrayRef]).unwrap();
+
+        let mut out = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut out, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let selection = RowSelection::from(vec![RowSelector::skip(1), RowSelector::select(3)]);
+        let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(out))
+            .unwrap()
+            .with_row_selection(selection)
+            .build()
+            .unwrap();
+        let read: Vec<RecordBatch> = reader.map(|b| b.unwrap()).collect();
+        assert_eq!(read, [batch.slice(1, 3)]);
+    }
+
     #[test]
     // This test writes a parquet file with the following data:
     // +--------------------------------------------------------+

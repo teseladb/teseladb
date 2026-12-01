@@ -100,7 +100,7 @@ fn the_bounds_of_a_cast_are_its_child_bounds_in_the_new_type() -> Result<()> {
 
 fn ordered(kind: &DataType) -> Result<ExprProperties> {
     Ok(ExprProperties::new_unknown()
-        .with_order(SortProperties::Ordering(SortOptions::default()))
+        .with_order(SortProperties::Ordered(SortOptions::default()))
         .with_range(Interval::make_unbounded(kind)?)
         .with_strictly_order_preserving(true))
 }
@@ -115,11 +115,11 @@ fn cast_properties(source: &DataType, to: DataType, safe: bool) -> Result<ExprPr
 fn a_cast_keeps_the_order_of_its_child_only_where_the_conversion_keeps_it() -> Result<()> {
     // Narrowing numbers keeps the order but not its strictness.
     let narrow = cast_properties(&DataType::Int64, DataType::Int8, false)?;
-    assert!(matches!(narrow.sort_properties, SortProperties::Ordering(_)));
+    assert!(matches!(narrow.sort_properties, SortProperties::Ordered(_)));
     assert!(!narrow.strictly_order_preserving);
     // Booleans as numbers keep their order.
     let boolean = cast_properties(&DataType::Boolean, DataType::Int32, false)?;
-    assert!(matches!(boolean.sort_properties, SortProperties::Ordering(_)));
+    assert!(matches!(boolean.sort_properties, SortProperties::Ordered(_)));
     // Numbers as texts do not.
     let text = cast_properties(&DataType::Int64, DataType::Utf8, false)?;
     assert!(matches!(text.sort_properties, SortProperties::Unordered));

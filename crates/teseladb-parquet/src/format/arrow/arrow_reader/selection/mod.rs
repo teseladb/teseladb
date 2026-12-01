@@ -1332,6 +1332,25 @@ mod tests {
         ]);
         assert_eq!(mask, equal);
         assert_eq!(equal, mask);
+
+        // A select run that starts where the mask's does but ends before it
+        let shorter = RowSelection::from(vec![
+            RowSelector::select(1),
+            RowSelector::skip(1),
+            RowSelector::select(1),
+            RowSelector::skip(1),
+        ]);
+        assert_ne!(mask, shorter);
+    }
+
+    /// A selection prints its selectors, or the length of its mask.
+    #[test]
+    fn a_selection_prints_its_selectors_or_its_mask_length() {
+        let selectors = RowSelection::from(vec![RowSelector::select(1), RowSelector::skip(2)]);
+        let printed = format!("{selectors:?}");
+        assert!(printed.starts_with("RowSelection { selectors: ["), "{printed}");
+        let mask = RowSelection::from_boolean_buffer(BooleanBuffer::from(vec![true, false]));
+        assert_eq!(format!("{mask:?}"), "RowSelection { mask_len: 2, .. }");
     }
 
     #[test]

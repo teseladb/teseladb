@@ -145,6 +145,29 @@ fn find_scans(plan: &PhysicalPlan, out: &mut Vec<teseladb_sqlexec::physical_plan
 }
 
 #[test]
+fn the_operators_of_a_scan_s_fragments_are_its_reader_and_the_filter_they_carry() {
+    use teseladb_sqlexec::leaf::scan_operators;
+    let catalogue = Catalogue::operators();
+    for (sql, filtered) in [
+        ("SELECT _id, qty FROM events WHERE qty > 6", true),
+        ("SELECT _id FROM events WHERE random() < 2", false),
+    ] {
+        let plan = catalogue.physical(sql).expect("planned");
+        let mut scans = Vec::new();
+        find_scans(&plan, &mut scans);
+        let [scan] = scans.as_slice() else { panic!("one scan in\n{plan}") };
+        let spec = scan_fragment(scan, "db.events", 1, 1024).expect("a fragment");
+        let operators = scan_operators(scan, &spec);
+        let names: Vec<&str> = operators.iter().map(OperatorSpec::name).collect();
+        let want: &[&str] = if filtered { &["Scan", "Filter"] } else { &["Scan"] };
+        assert_eq!(names, want, "{sql}");
+        // The reader does not filter: its filter is the next operator.
+        let OperatorSpec::Scan(reader) = &operators[0] else { panic!("{sql}") };
+        assert!(reader.filters.is_empty(), "{sql}");
+    }
+}
+
+#[test]
 fn a_filter_a_fragment_cannot_carry_stays_at_the_coordinator() {
     let catalogue = Catalogue::operators();
     let plan = catalogue.physical("SELECT _id FROM events WHERE random() < 2").expect("planned");
@@ -499,5 +522,88 @@ fn the_bounds_a_fragment_sends_are_its_states_and_explain_shows_the_leaves_that_
         let plan = catalogue.physical(sql).expect("planned");
         let staged = cut(&plan, &Cluster::new(vec![2, 2])).expect("cut");
         assert!(!explain(&staged).contains(EXPLAIN_BOUNDS_LINE), "{sql}\n{}", explain(&staged));
+    }
+}
+
+/// The error of the operators of `spec` over an empty reader of its columns.
+fn operators_error(spec: &FragmentSpec) -> teseladb_sqlplan::common::SqlError {
+    let config = Rc::new(ConfigOptions::default());
+    let reader = match read_schema(spec) {
+        Ok(schema) => Node::leaf(Box::new(BatchSource::new(schema, Vec::new()))),
+        Err(error) => return error,
+    };
+    match fragment_operators(spec, reader, &node_functions(), &config) {
+        Ok(_) => panic!("{spec:?} built"),
+        Err(error) => error,
+    }
+}
+
+#[test]
+fn a_fragment_from_another_node_with_what_its_operators_cannot_take_is_refused() {
+    use teseladb_sqlplan::common::SqlError;
+    let catalogue = Catalogue::operators();
+    let (_, grouped) =
+        spread_rows(&catalogue, "SELECT country, sum(qty) FROM events GROUP BY country", 2);
+    let (_, ordered) = spread_rows(&catalogue, "SELECT _id FROM events ORDER BY _id LIMIT 3", 2);
+    let (_, limited) = spread_rows(&catalogue, "SELECT _id FROM events LIMIT 3", 2);
+    let plan_error = |error: SqlError, message: &str| {
+        assert!(matches!(&error, SqlError::Plan(m) if m == message), "{error}");
+    };
+    let mut spec = grouped.cuts[0].clone();
+    spec.scan.types.pop();
+    plan_error(operators_error(&spec), "a fragment without the types of its columns");
+    let mut spec = grouped.cuts[0].clone();
+    spec.scan.types[0] = "NoSuchType".into();
+    plan_error(operators_error(&spec), "a fragment with a column of an unknown type NoSuchType");
+    let mut spec = limited.cuts[0].clone();
+    spec.scan.limit = Some(-1);
+    plan_error(operators_error(&spec), "a fragment with a negative limit");
+    let mut spec = ordered.cuts[0].clone();
+    let Some(PartialSpec::TopK { limit, .. }) = &mut spec.partial else { panic!("{spec:?}") };
+    *limit = -1;
+    plan_error(operators_error(&spec), "a fragment's top-k with a negative limit");
+    let mut spec = grouped.cuts[0].clone();
+    let Some(PartialSpec::Aggregate { aggregates, .. }) = &mut spec.partial else {
+        panic!("{spec:?}")
+    };
+    aggregates[0].function = "no_such_aggregate".into();
+    let error = operators_error(&spec);
+    assert_eq!(code_of(&error), Some(COMMAND_NOT_SUPPORTED), "{error}");
+}
+
+#[test]
+fn a_stage_that_is_not_a_leaf_has_no_fragment() {
+    let catalogue = Catalogue::operators();
+    let plan = catalogue.physical(STATEMENT).expect("planned");
+    let (staged, leaf) = leaf_of(&plan, vec![4, 4]);
+    let other = staged.stages.iter().position(|stage| stage.id != staged.stages[leaf].id);
+    let other = other.expect("a stage beside the leaf");
+    let error =
+        leaf_spec(&staged, &staged.stages[other], "db.events", 1, 512).expect_err("no leaf");
+    assert!(
+        matches!(&error, teseladb_sqlplan::common::SqlError::Internal(m) if m.ends_with("is not a leaf")),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_partial_top_of_no_groups_keeps_every_group_of_its_range() {
+    let catalogue = Catalogue::operators();
+    let sql = "SELECT country, max(qty) AS m FROM events GROUP BY country ORDER BY m DESC LIMIT 2";
+    let (rows, leaves) = spread_rows(&catalogue, sql, 2);
+    assert_eq!(rows, catalogue.rows(sql));
+    let bounded = leaves.cuts[0].clone();
+    let mut unbounded = bounded.clone();
+    let Some(PartialSpec::Aggregate { top: Some(top), .. }) = &mut unbounded.partial else {
+        panic!("a bounded partial aggregation: {bounded:?}")
+    };
+    top.limit = 0;
+    let countries = catalogue.rows("SELECT DISTINCT country FROM events").len();
+    for range in ranges_of(&bounded, 1) {
+        let some: usize =
+            run_fragment(&bounded, range.clone()).iter().map(RecordBatch::num_rows).sum();
+        let every: usize = run_fragment(&unbounded, range).iter().map(RecordBatch::num_rows).sum();
+        assert!(some <= 2, "{some} groups kept");
+        assert_eq!(every, countries);
     }
 }
