@@ -32,6 +32,7 @@ const STATEMENTS: &[&str] = &[
     "SELECT NOT CAST(qty AS BOOLEAN), TRY_CAST(device AS BIGINT) IS NULL, TRY_CAST(country AS INT) IS NOT NULL FROM events",
     "SELECT _id FROM events WHERE qty NOT IN (1, 3, 5, 7, 9, 11, 13) AND country IN ('ES', 'DE', 'FR', 'IT', 'PT', 'NL')",
     "SELECT DATE '2024-03-01', TIMESTAMP '2024-03-01 10:00:00', INTERVAL '3 days', 1.25::DECIMAL(5, 2), CAST(NULL AS BIGINT), qty & 3, qty | 8, qty << 1 FROM events",
+    "SELECT NULLIF(arrow_cast(country, 'Dictionary(Int32, Utf8)'), 'ES'), NULLIF(arrow_cast(device, 'Dictionary(Int32, Utf8)'), arrow_cast('tablet', 'Dictionary(Int32, Utf8)')) FROM events",
 ];
 
 /// Every expression of `plan` with the schema of the batches it is evaluated over.
@@ -205,6 +206,25 @@ fn a_literal_of_every_type_keeps_its_type_and_value() {
         }
     }
     assert!(literals >= 10, "{literals} literals");
+}
+
+/// The rows of a typed literal decode a dictionary as its values; the node that runs the fragment gets the dictionary
+/// back, so that a function the planner gave dictionary arguments (`nullif` over `arrow_cast(…, 'Dictionary(…)')`,
+/// sqllogictest `nullif.slt`) is not refused as taking them only after a cast.
+#[test]
+fn a_dictionary_literal_comes_back_as_a_dictionary() {
+    use teseladb_columns::datatypes::DataType;
+    use teseladb_sqlexec::fragment_expr::{literal_of_value, scalar_of};
+    for value in [
+        ScalarValue::Dictionary(
+            Box::new(DataType::Int32),
+            Box::new(ScalarValue::Utf8(Some("bar".into()))),
+        ),
+        ScalarValue::Dictionary(Box::new(DataType::Int8), Box::new(ScalarValue::Int64(Some(7)))),
+    ] {
+        let literal = literal_of_value(&value).expect("a literal");
+        assert_eq!(scalar_of(&literal).expect("a value"), value);
+    }
 }
 
 #[test]
