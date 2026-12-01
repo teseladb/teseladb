@@ -119,6 +119,7 @@ impl<O: ArrowNativeType> Deref for OffsetBufferBuilder<O> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
 
     #[test]

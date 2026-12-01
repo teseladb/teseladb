@@ -1212,6 +1212,7 @@ impl<const N: usize> FixedLexicographicalComparator<N> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::array::builder::{

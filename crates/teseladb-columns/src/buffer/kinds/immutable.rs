@@ -607,6 +607,7 @@ impl<T: ArrowNativeType> FromIterator<T> for Buffer {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::buffer::i256;
     use std::panic::{RefUnwindSafe, UnwindSafe};

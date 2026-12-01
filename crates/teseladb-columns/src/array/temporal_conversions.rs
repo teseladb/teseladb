@@ -341,6 +341,7 @@ pub fn as_duration<T: ArrowPrimitiveType>(v: i64) -> Option<Duration> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::array::temporal_conversions::{
         NANOSECONDS, date64_to_datetime, split_second, timestamp_ms_to_datetime,

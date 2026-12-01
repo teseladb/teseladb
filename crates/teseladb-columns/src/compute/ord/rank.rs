@@ -457,6 +457,7 @@ fn boolean_rank(array: &BooleanArray, options: SortOptions) -> Vec<u32> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::array::*;

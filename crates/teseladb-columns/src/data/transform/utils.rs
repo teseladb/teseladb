@@ -80,6 +80,7 @@ pub(super) unsafe fn get_last_offset<T: ArrowNativeType>(offset_buffer: &Mutable
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::buffer::MutableBuffer;
     use crate::data::transform::utils::try_extend_offsets;

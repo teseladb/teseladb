@@ -573,6 +573,7 @@ impl Index<&str> for StructArray {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

@@ -412,6 +412,7 @@ fn is_sequential_generic<const N: usize>(offsets: &[i32]) -> bool {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::{
         BoolValue, eq_scalar_inner, is_sequential_generic, union_extract, union_extract_by_id,

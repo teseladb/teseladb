@@ -306,6 +306,7 @@ pub(super) fn of_single(bits: u32) -> Decimal {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::buffer::bigint::oracle::BigInt;

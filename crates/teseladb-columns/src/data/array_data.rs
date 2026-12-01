@@ -2396,6 +2396,7 @@ pub(crate) fn get_fixed_size_binary_width(data_type: &DataType) -> usize {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::schema::UnionFields;
 

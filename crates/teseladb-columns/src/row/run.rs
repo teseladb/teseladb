@@ -155,6 +155,7 @@ pub unsafe fn decode<R: RunEndIndexType>(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::array::cast::AsArray;
     use crate::array::types::{Int16Type, Int32Type, Int64Type, RunEndIndexType};

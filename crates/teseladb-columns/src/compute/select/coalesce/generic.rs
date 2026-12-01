@@ -110,6 +110,7 @@ impl InProgressArray for GenericInProgressArray {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::array::Int32Array;

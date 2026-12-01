@@ -280,6 +280,7 @@ pub(super) fn float<T: Binary>(written: Written) -> Option<T> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::buffer::bigint::oracle::BigInt;

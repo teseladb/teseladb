@@ -378,6 +378,7 @@ pub type BinaryRunBuilder<K> = GenericByteRunBuilder<K, BinaryType>;
 pub type LargeBinaryRunBuilder<K> = GenericByteRunBuilder<K, LargeBinaryType>;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

@@ -1018,6 +1018,7 @@ fn print_long_array(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::array::cast::{as_union_array, downcast_array};

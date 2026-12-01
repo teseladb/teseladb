@@ -1694,6 +1694,7 @@ pub fn take_record_batch(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::buffer::{IntervalDayTime, IntervalMonthDayNano};

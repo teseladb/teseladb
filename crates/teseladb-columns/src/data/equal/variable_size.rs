@@ -96,6 +96,7 @@ pub(super) fn variable_sized_equal<T: ArrowNativeType + Integer>(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::buffer::Buffer;
     use crate::data::ArrayData;

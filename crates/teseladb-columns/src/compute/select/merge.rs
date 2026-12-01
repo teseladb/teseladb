@@ -299,6 +299,7 @@ pub fn merge(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::array::cast::AsArray;
     use crate::array::{Array, BooleanArray, Datum, Int32Array, Scalar, StringArray, UInt64Array};

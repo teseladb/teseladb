@@ -166,6 +166,7 @@ impl std::fmt::Debug for NullArray {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::array::{Int64Array, StructArray, make_array};

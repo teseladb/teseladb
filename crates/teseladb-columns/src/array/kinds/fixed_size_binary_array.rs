@@ -887,6 +887,7 @@ impl<'a> IntoIterator for &'a FixedSizeBinaryArray {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::array::RecordBatch;

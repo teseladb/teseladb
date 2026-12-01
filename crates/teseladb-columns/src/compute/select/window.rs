@@ -78,6 +78,7 @@ pub fn shift(array: &dyn Array, offset: i64) -> Result<ArrayRef, ArrowError> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::array::{Float64Array, Int32Array, Int32DictionaryArray};

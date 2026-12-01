@@ -904,6 +904,7 @@ impl<T: ByteViewType> ZipImpl for ByteViewScalarImpl<T> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod test {
     use super::*;
     use crate::array::types::Int32Type;

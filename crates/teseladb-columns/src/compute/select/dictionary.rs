@@ -357,6 +357,7 @@ fn masked_bytes<'a, T: ByteArrayType>(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

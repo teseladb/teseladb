@@ -85,6 +85,7 @@ impl InProgressArray for InProgressFixedSizeBinaryArray {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::array::{BooleanArray, FixedSizeBinaryArray};

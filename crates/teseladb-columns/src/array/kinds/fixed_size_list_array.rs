@@ -610,6 +610,7 @@ impl ArrayAccessor for &FixedSizeListArray {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::buffer::{BooleanBuffer, Buffer, bit_util};
     use crate::schema::Field;

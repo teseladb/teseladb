@@ -431,6 +431,7 @@ impl<T, const N: usize> std::ops::DerefMut for ArrayPlusOne<T, N> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::test_rand::StdRng;

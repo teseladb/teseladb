@@ -246,6 +246,7 @@ fn create_column(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::hash_table::HashMap;
     use std::fmt::Write;

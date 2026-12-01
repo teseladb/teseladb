@@ -639,6 +639,7 @@ impl From<MapArray> for ListArray {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::array::builder::{Int32Builder, MapBuilder, StringBuilder};
     use crate::array::cast::AsArray;

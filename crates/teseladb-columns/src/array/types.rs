@@ -1597,6 +1597,7 @@ impl ByteViewType for BinaryViewType {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::data::{BufferSpec, layout};

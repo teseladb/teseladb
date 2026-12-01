@@ -493,6 +493,7 @@ impl<O: ArrowNativeType> Default for OffsetBuffer<O> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 
