@@ -3208,4 +3208,56 @@ mod test {
         "#,
         )
     }
+
+    #[test]
+    fn a_cte_scan_takes_the_body_schema_unless_it_has_it_or_belongs_to_another_cte() -> Result<()> {
+        use crate::expr::{
+            MaterializedCte, MaterializedCteId, MaterializedCtePlan, MaterializedCteScan,
+        };
+        use crate::optimizer::analyzer::type_coercion::with_materialized_cte_scan_schema;
+
+        let id = MaterializedCteId::next();
+        let body_schema: DFSchemaRef = Rc::new(DFSchema::from_unqualified_fields(
+            vec![Field::new("a", DataType::Int64, true)].into(),
+            Metadata::new(),
+        )?);
+        let scan_schema = DFSchema::try_from_qualified_schema(
+            "c",
+            &Schema::new(vec![Field::new("a", DataType::Int64, false)]),
+        )?;
+        let scan = LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(
+            MaterializedCteScan::new(id, "c", Rc::new(scan_schema)),
+        ));
+
+        let coerced = with_materialized_cte_scan_schema(scan.clone(), id, &body_schema)?;
+        let LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(coerced_scan)) = &coerced else {
+            panic!("not a scan: {coerced}");
+        };
+        let (qualifier, field) = coerced_scan.schema.qualified_field(0);
+        assert_eq!(qualifier, Some(&TableReference::bare("c")));
+        assert!(field.is_nullable());
+
+        // A scan that already has the body's fields, or that reads another CTE, stays.
+        let same = Rc::clone(&coerced_scan.schema);
+        assert_eq!(with_materialized_cte_scan_schema(coerced.clone(), id, &same)?, coerced);
+        assert_eq!(
+            with_materialized_cte_scan_schema(
+                scan.clone(),
+                MaterializedCteId::next(),
+                &body_schema
+            )?,
+            scan
+        );
+
+        // A nested definition of the same CTE owns the scans below it.
+        let body = Rc::new(LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: false,
+            schema: Rc::clone(&body_schema),
+        }));
+        let nested = LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(
+            MaterializedCte::try_new(id, "c", body, Rc::new(scan))?,
+        ));
+        assert_eq!(with_materialized_cte_scan_schema(nested.clone(), id, &body_schema)?, nested);
+        Ok(())
+    }
 }
