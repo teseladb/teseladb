@@ -453,9 +453,10 @@ impl RangeHost {
         // looks at nothing more, and a process where no range ever had a cut does not even look up
         // the range's state (one load, MQLR row 12).
         // A purge of a dropped collection sees and deletes every document, released copies and documents below the
-        // cut alike (`Mutation::purges`).
-        let purges = matches!(&m.work, Work::Mutation(mutation) if mutation.purges());
-        let archive = match crate::archive::in_use() && !purges {
+        // cut alike (`Mutation::purges`). Asked only once some range had a cut: asking decodes a mutation sent as
+        // bytes, which a prepared insert never needs.
+        let purges = || matches!(&m.work, Work::Mutation(mutation) if mutation.purges());
+        let archive = match crate::archive::in_use() && !purges() {
             true => core
                 .state_machine(m.g)
                 .and_then(RangeState::shared_archive)
