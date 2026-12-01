@@ -52,6 +52,22 @@ use conditions::{
     without_key_conditions,
 };
 
+/// A value the scan's own state always holds where it is asked for: its absence is an internal error that names it,
+/// the one place such a state is told.
+trait OrInternal<T> {
+    /// The value, or an internal error naming `what` is missing.
+    fn or_internal(self, what: &str) -> Result<T, teseladb_sqlplan::common::SqlError>;
+}
+
+impl<T> OrInternal<T> for Option<T> {
+    fn or_internal(self, what: &str) -> Result<T, teseladb_sqlplan::common::SqlError> {
+        match self {
+            Some(value) => Ok(value),
+            None => Err(error::internal(format!("an archive scan without {what}"))),
+        }
+    }
+}
+
 /// What the pruning of a scan of the archive left out and read.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ArchiveScanStats {
@@ -463,7 +479,7 @@ impl ArchiveScan {
     }
 
     fn file(&self) -> Result<&FileRead, teseladb_sqlplan::common::SqlError> {
-        self.current.as_ref().ok_or_else(|| error::internal("an archive scan without its file"))
+        self.current.as_ref().or_internal("its file")
     }
 
     /// The next request of the ranges of `wanted`, or `None` once every range came; `metadata` when they are of the
@@ -490,9 +506,7 @@ impl ArchiveScan {
         wanted: Vec<Range<u64>>,
         metadata: bool,
     ) -> Result<Step, teseladb_sqlplan::common::SqlError> {
-        self.next_request(wanted, metadata)
-            .map(Step::NeedIo)
-            .ok_or_else(|| error::internal("an archive scan with no range to read"))
+        self.next_request(wanted, metadata).map(Step::NeedIo).or_internal("a range to read")
     }
 
     /// Takes the answer to the last request; the ranges and their bytes once all came.
@@ -761,12 +775,11 @@ impl ArchiveScan {
             })
             .collect();
         // A key the local part gives is taken from there (contracts/archive.md, «Lecturas»).
-        let mut held = self.local_held(key_column, &in_keys)?;
-        if cfg!(teseladb_bug = "archive_local_rewrite_loses") {
-            // Faulty variant (025 FR-064, lane SIM1): the file's row of a document written again locally over a
-            // released one is kept beside the local one; the simulator's `sql-archive` workload reads that key twice.
-            held.fill(false);
-        }
+        let held = self.local_held(key_column, &in_keys)?;
+        // Faulty variant (025 FR-064, lane SIM1): the file's row of a document written again locally over a
+        // released one is kept beside the local one; the simulator's `sql-archive` workload reads that key twice.
+        #[cfg(teseladb_bug = "archive_local_rewrite_loses")]
+        let held = vec![false; held.len()];
         let inside: BooleanArray = in_keys
             .iter()
             .zip(&held)
@@ -787,7 +800,7 @@ impl ArchiveScan {
                         doc.ok_or_else(|| error::data_corruption("a row without its document"))?;
                     decoder.push_row(doc).map_err(|e| error::data_corruption(e.to_string()))?;
                 }
-                Some(decoder.finish().map_err(|e| error::internal(e.to_string()))?)
+                Some(decoder.finish().map_err(error::internal)?)
             }
         };
         let mut columns: Vec<ArrayRef> = Vec::with_capacity(self.output.fields().len());
@@ -796,14 +809,13 @@ impl ArchiveScan {
                 Some(at) => decoded.as_ref().map(|d| Rc::clone(d.column(at))),
                 None => batch.column_by_name(field.name()).cloned(),
             };
-            columns.push(column.ok_or_else(|| error::internal("a column of the archive scan"))?);
+            columns.push(column.or_internal("a column of its output")?);
         }
         let options = teseladb_columns::array::RecordBatchOptions::new()
             .with_row_count(Some(batch.num_rows()));
         let all = RecordBatch::try_new_with_options(Rc::clone(&self.output), columns, &options)
-            .map_err(|e| error::internal(e.to_string()))?;
-        let kept =
-            filter_record_batch(&all, &inside).map_err(|e| error::internal(e.to_string()))?;
+            .map_err(error::internal)?;
+        let kept = filter_record_batch(&all, &inside).map_err(error::internal)?;
         Ok((kept.num_rows() > 0).then_some(kept))
     }
 
@@ -858,8 +870,7 @@ impl ArchiveScan {
                 }
                 Phase::KeyBloom { metadata, mut groups, mut checks } => {
                     if let Some((_, mut bytes)) = self.answer(input)? {
-                        let check =
-                            checks.pop_front().ok_or_else(|| error::internal("a key check"))?;
+                        let check = checks.pop_front().or_internal("the key check it asked for")?;
                         let filter = Sbbf::from_bytes(&bytes.remove(0)).map_err(corrupt)?;
                         // A local key the filter may hold sends the group to be read; none: answered.
                         if check.local.iter().any(|key| filter.check(key.as_slice())) {
@@ -893,7 +904,7 @@ impl ArchiveScan {
                 }
                 Phase::Bloom { metadata, mut groups, mut checks } => {
                     if let Some((_, mut bytes)) = self.answer(input)? {
-                        let check = checks.pop_front().ok_or_else(|| error::internal("a check"))?;
+                        let check = checks.pop_front().or_internal("the check it asked for")?;
                         let filter = Sbbf::from_bytes(&bytes.remove(0)).map_err(corrupt)?;
                         if !filter.check(check.value.as_slice()) && groups.contains(&check.group) {
                             groups.retain(|&g| g != check.group);
