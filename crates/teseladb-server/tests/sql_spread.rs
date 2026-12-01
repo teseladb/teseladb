@@ -350,15 +350,37 @@ fn a_node_that_runs_a_stage_falls_mid_statement_and_the_cut_opened_again_gives_t
             (rows(&mut c, &sql).as_ref() == Ok(&want)).then_some(())
         });
     }
-    // The cut's partitions span a held node: its ranges were cut and moved over the nodes after the load.
-    wait_spread(&mut c, TOP_CUSTOMERS, |cores| nodes_of(cores) >= 2);
     let reopened = sql_status(&mut c, "cutsReopened");
-    let port = first.client_port();
-    let statement = std::thread::spawn(move || rows(&mut Client::new(&port), TOP_CUSTOMERS));
-    // The statement runs and some node holds a partition that feeds the next stage: the cut cannot end before it.
-    let held = common::until("a feeding partition held", || {
-        others.iter().position(|node| sql_status(&mut Client::new(node), "partitionsHeld") > 0)
-    });
+    // The statement runs and some held node holds a partition that feeds the next stage: the cut cannot end before
+    // it. Only a stage that feeds another is held, and the cut is the one of the statement's start: the ranges still
+    // move between cores and nodes a while after the load, so a statement whose feeding partitions all ran on the
+    // first node gave its rows without any hold, and the test runs it again once a feeding stage spans two nodes.
+    let mut attempts = 0;
+    let (statement, held) = loop {
+        wait_feeding_spread(&mut c, TOP_CUSTOMERS);
+        let before: Vec<i64> = others
+            .iter()
+            .map(|node| sql_status(&mut Client::new(node), "partitionsHeld"))
+            .collect();
+        let port = first.client_port();
+        let statement = std::thread::spawn(move || rows(&mut Client::new(&port), TOP_CUSTOMERS));
+        let held = held_while(&statement, || {
+            others
+                .iter()
+                .zip(&before)
+                .position(|(node, was)| sql_status(&mut Client::new(node), "partitionsHeld") > *was)
+        });
+        if let Some(held) = held {
+            break (statement, held);
+        }
+        let got = statement.join().expect("the statement's thread");
+        assert_eq!(got, Ok(top_customers()), "a statement without a node lost");
+        attempts += 1;
+        assert!(
+            attempts < HOLD_ATTEMPTS,
+            "{attempts} statements ended without a held node holding a feeding partition"
+        );
+    };
     assert!(!statement.is_finished(), "the statement ended while a partition was held");
     others[held].kill();
     let got = statement.join().expect("the statement's thread");
@@ -478,6 +500,52 @@ fn wait_spread(c: &mut Client, sql: &str, spread: impl Fn(&[Value]) -> bool) {
             .any(|stage| spread(values(stage, "cores")))
             .then_some(())
     });
+}
+
+/// The statements the node-loss case runs, at most, before one holds a feeding partition on a node it may lose.
+#[cfg(target_os = "linux")]
+const HOLD_ATTEMPTS: usize = 5;
+
+/// Waits until `EXPLAIN` of `sql` shows a partitioned stage that feeds another partitioned stage (its number is the
+/// `from` of one of that stage's inputs) with partitions on two nodes or more: the stages held by
+/// `sql_stage::hold_feeding_partitions` are those, never the one that gives its rows to the coordinator.
+#[cfg(target_os = "linux")]
+fn wait_feeding_spread(c: &mut Client, sql: &str) {
+    common::until("a stage that feeds another spread over two nodes", || {
+        let r = explain(c, sql, "queryPlanner");
+        let stages = stages_running(&r, "partitioned");
+        let feeds = |stage: &Document| {
+            let number = stage.get("stage");
+            stages.iter().any(|next| {
+                values(next, "inputs").iter().any(|input| as_doc(input).get("from") == number)
+            })
+        };
+        stages
+            .iter()
+            .any(|stage| feeds(stage) && nodes_of(values(stage, "cores")) >= 2)
+            .then_some(())
+    });
+}
+
+/// What `held` finds while `statement` runs, asked again once it ended; `None` when it ended without.
+#[cfg(target_os = "linux")]
+fn held_while<T>(
+    statement: &std::thread::JoinHandle<T>,
+    mut held: impl FnMut() -> Option<usize>,
+) -> Option<usize> {
+    let deadline = Instant::now() + READY;
+    loop {
+        // Read before asking: a hold seen after the statement ended is still a hold of that statement.
+        let ended = statement.is_finished();
+        if let Some(index) = held() {
+            return Some(index);
+        }
+        if ended {
+            return None;
+        }
+        assert!(Instant::now() < deadline, "the statement neither ended nor held a partition");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// The distinct nodes among the partitions `cores` (each `{node, core}`) of an `EXPLAIN` stage.
