@@ -100,9 +100,48 @@ pub(crate) fn indented_list<T: fmt::Display>(f: &mut fmt::Formatter, items: &[T]
     Indent(DisplayCommaSeparated(items)).fmt(f)
 }
 
+/// The characters an operator token is made of: a prefix operator written right before one of them would make a
+/// longer operator or a comment.
+pub(crate) const OPERATOR_CHARS: &str = "+-*/<>=~!@%#^&|";
+
+/// The first char `value` displays, rendering only up to it.
+///
+/// The sink fails once it holds a char. Stopping there relies on every
+/// `Display` impl propagating the formatter's errors.
+pub(crate) fn first_char(value: &impl Display) -> Option<char> {
+    struct FirstChar(Option<char>);
+
+    impl Write for FirstChar {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            self.0 = self.0.or_else(|| s.chars().next());
+            match self.0 {
+                Some(_) => Err(fmt::Error),
+                None => Ok(()),
+            }
+        }
+    }
+
+    let mut first = FirstChar(None);
+    let _ = write!(first, "{value}");
+    first.0
+}
+
+/// Whether `value` is written starting with an operator character.
+pub(crate) fn starts_with_operator_char(value: &impl Display) -> bool {
+    first_char(value).is_some_and(|c| OPERATOR_CHARS.contains(c))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_char_of_a_value_is_read_without_writing_the_rest() {
+        assert_eq!(first_char(&"-56"), Some('-'));
+        assert_eq!(first_char(&""), None);
+        assert!(starts_with_operator_char(&"~ a"));
+        assert!(!starts_with_operator_char(&"cor0.col1"));
+    }
 
     #[test]
     fn test_indent() {

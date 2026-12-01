@@ -28,7 +28,7 @@ use core::{
 
 use core::ops::ControlFlow;
 
-use crate::display_utils::{Indent, NewLine};
+use crate::display_utils::{Indent, NewLine, starts_with_operator_char};
 use crate::{display_utils::SpaceOrNewline, tokenizer::Span};
 
 pub use self::data_type::{
@@ -1562,15 +1562,21 @@ impl fmt::Display for Expr {
                     if add_parens { ")" } else { "" },
                 )
             }
-            Expr::UnaryOp { op, expr } => {
-                if op == &UnaryOperator::PGPostfixFactorial {
-                    write!(f, "{expr}{op}")
-                } else if matches!(op, UnaryOperator::Not | UnaryOperator::QuestionPipe) {
+            Expr::UnaryOp { op, expr } => match op {
+                UnaryOperator::PGPostfixFactorial => write!(f, "{expr}{op}"),
+                UnaryOperator::Not | UnaryOperator::BitwiseNot | UnaryOperator::QuestionPipe => {
                     write!(f, "{op} {expr}")
-                } else {
-                    write!(f, "{op}{expr}")
                 }
-            }
+                UnaryOperator::Minus => {
+                    // Written before the check, so an enclosing check stops at this operator.
+                    write!(f, "{op}")?;
+                    if starts_with_operator_char(expr) {
+                        f.write_str(" ")?;
+                    }
+                    write!(f, "{expr}")
+                }
+                UnaryOperator::Plus => write!(f, "{op}{expr}"),
+            },
             Expr::Convert { is_try, expr, target_before_value, data_type, charset, styles } => {
                 write!(f, "{}CONVERT(", if *is_try { "TRY_" } else { "" })?;
                 if let Some(data_type) = data_type {
