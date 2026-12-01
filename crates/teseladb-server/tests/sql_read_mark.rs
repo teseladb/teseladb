@@ -168,14 +168,31 @@ fn a_statement_after_a_cluster_time_sees_the_writes_before_it() {
     node.stop();
 }
 
+/// How long the GC threshold takes to pass a mark once the history is one second: the window and a round of the
+/// threshold, which rises every second at most.
+#[cfg(target_os = "linux")]
+const HISTORY_SETTLE: Duration = Duration::from_secs(3);
+
+/// A mark after the database was made, which the history then leaves behind. A mark before the database was made
+/// (`Timestamp(1, 1)`) answers `MigrationConflict` (272) first, for SQL as for every read at a cluster time, as the
+/// reference router does (`txn_concern::causal_mark`).
 #[cfg(target_os = "linux")]
 fn a_statement_at_a_mark_below_the_history_answers_snapshot_too_old() {
     let node = loaded();
     let mut c = Client::new(&node);
-    let old = Value::Timestamp { time: 1, increment: 1 };
+    let r = insert_one(&mut c, "a", ROWS, false);
+    let old = r.get("operationTime").cloned().expect("the insert's operation time");
+    let window = Document::new().with("seconds", 1);
+    let set = Document::new().with("teselaHistoryRetention", window);
+    let r = c.run("admin", Document::new().with("setClusterParameter", set));
+    assert!(ok(&r), "{r:?}");
+    std::thread::sleep(HISTORY_SETTLE);
     let concern = Document::new().with("level", "snapshot").with("atClusterTime", old);
-    let r = run(&mut c, "SELECT count(*) AS n FROM a", Some(concern));
-    assert!(!ok(&r), "{r:?}");
+    // A round of the threshold may still be on its way: the statement is sent again until it fails, with 239.
+    let r = common::until("the threshold to pass the mark", || {
+        let r = run(&mut c, "SELECT count(*) AS n FROM a", Some(concern.clone()));
+        (!ok(&r)).then_some(r)
+    });
     assert_eq!(r.get("code"), Some(&Value::Int32(239)), "{r:?}");
     assert_eq!(r.get("codeName"), Some(&Value::String("SnapshotTooOld".into())), "{r:?}");
     node.stop();
