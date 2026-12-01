@@ -350,10 +350,13 @@ mod tests {
         let actual: Vec<i64> = indices.iter().map(|v| v.unwrap()).collect();
         assert_eq!(actual, [1, 1, 1, 1, 1]);
 
-        if let ReaderState::SingleRowGroup { remaining_rows, .. } = reader.state {
-            assert_eq!(remaining_rows, 2);
-        } else {
-            panic!("Expected SingleRowGroup state");
+        match reader.state {
+            ReaderState::SingleRowGroup { remaining_rows, .. } => {
+                assert_eq!(remaining_rows, 2);
+            }
+            _ => {
+                panic!("Expected SingleRowGroup state");
+            }
         }
     }
 }

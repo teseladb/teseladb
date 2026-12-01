@@ -311,7 +311,6 @@ brought	crates/teseladb-parquet/src/format/parquet_macros.rs
 brought	crates/teseladb-parquet/src/format/parquet_thrift.rs
 brought	crates/teseladb-parquet/src/format/schema/mod.rs
 brought	crates/teseladb-parquet/src/format/schema/parser.rs
-brought	crates/teseladb-parquet/src/format/schema/printer.rs
 brought	crates/teseladb-parquet/src/format/schema/types.rs
 brought	crates/teseladb-parquet/src/format/schema/visitor.rs
 brought	crates/teseladb-parquet/src/format/util/bit_pack.rs

@@ -35,9 +35,7 @@ use crate::format::arrow::array_reader::{ArrayReader, ArrayReaderBuilder};
 use crate::format::arrow::schema::{
     ParquetField, parquet_to_arrow_schema_and_fields, virtual_type::is_virtual_column,
 };
-use crate::format::arrow::{
-    FieldLevels, ProjectionMask, parquet_to_arrow_field_levels_with_virtual,
-};
+use crate::format::arrow::{ProjectionMask, parquet_to_arrow_field_levels_with_virtual};
 use crate::format::basic::{BloomFilterAlgorithm, BloomFilterCompression, BloomFilterHash};
 use crate::format::bloom_filter::{
     SBBF_HEADER_SIZE_ESTIMATE, Sbbf, chunk_read_bloom_filter_header_and_offset,
@@ -1698,28 +1696,6 @@ impl ParquetRecordBatchReader {
     /// See [`ParquetRecordBatchReaderBuilder`] for more options
     pub fn try_new<T: ChunkReader + 'static>(reader: T, batch_size: usize) -> Result<Self> {
         ParquetRecordBatchReaderBuilder::try_new(reader)?.with_batch_size(batch_size).build()
-    }
-
-    /// Create a new [`ParquetRecordBatchReader`] from the provided [`RowGroups`]
-    ///
-    /// Note: this is a low-level interface see [`ParquetRecordBatchReader::try_new`] for a
-    /// higher-level interface for reading parquet data from a file
-    pub fn try_new_with_row_groups(
-        levels: &FieldLevels,
-        row_groups: &dyn RowGroups,
-        batch_size: usize,
-        selection: Option<RowSelection>,
-    ) -> Result<Self> {
-        // note metrics are not supported in this API
-        let metrics = ArrowReaderMetrics::disabled();
-        let array_reader = ArrayReaderBuilder::new(row_groups, &metrics)
-            .with_batch_size(batch_size)
-            .with_parquet_metadata(row_groups.metadata())
-            .build_array_reader(levels.levels.as_ref(), &ProjectionMask::all())?;
-
-        let read_plan = ReadPlanBuilder::new(batch_size).with_selection(selection).build();
-
-        Ok(Self { array_reader, schema: Rc::new(Schema::new(levels.fields.clone())), read_plan })
     }
 
     /// Create a new [`ParquetRecordBatchReader`] that will read at most `batch_size` rows at

@@ -21,8 +21,7 @@ use std::cell::OnceCell;
 use std::rc::Rc;
 
 use crate::format::{
-    basic::LogicalType, errors::ParquetError, geospatial::statistics::GeospatialStatistics,
-    schema::types::ColumnDescPtr,
+    basic::LogicalType, geospatial::statistics::GeospatialStatistics, schema::types::ColumnDescPtr,
 };
 
 /// Create a new [`GeoStatsAccumulator`] instance if `descr` represents a Geometry or
@@ -45,22 +44,6 @@ pub fn try_new_geo_stats_accumulator(
             .get_or_init(|| Rc::new(DefaultGeoStatsAccumulatorFactory::default()))
             .new_accumulator(descr)
     }))
-}
-
-/// Initialize the global [`GeoStatsAccumulatorFactory`]
-///
-/// This may only be done once before any calls to [`try_new_geo_stats_accumulator`].
-/// Clients may use this to implement support for builds of the Parquet crate without
-/// geospatial support or to implement support for Geography bounding using external
-/// dependencies.
-pub fn init_geo_stats_accumulator_factory(
-    factory: Rc<dyn GeoStatsAccumulatorFactory>,
-) -> Result<(), ParquetError> {
-    if ACCUMULATOR_FACTORY.with(|cell| cell.set(factory)).is_err() {
-        Err(ParquetError::General("Global GeoStatsAccumulatorFactory already set".to_string()))
-    } else {
-        Ok(())
-    }
 }
 
 thread_local! {

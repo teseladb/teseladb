@@ -355,12 +355,6 @@ impl<'a, W: Write> ParquetMetaDataWriter<'a, W> {
         Self { buf, metadata, write_path_in_schema: true, preserve_page_index_locations: true }
     }
 
-    /// Set whether or not to write the `path_in_schema` field in the Thrift `ColumnMetaData`
-    /// struct.
-    pub fn with_write_path_in_schema(self, val: bool) -> Self {
-        Self { write_path_in_schema: val, ..self }
-    }
-
     /// Set whether or not to preserve the page index location metadata in the Thrift
     /// `ColumnMetaData` (defaults to `true`).
     ///

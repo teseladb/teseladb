@@ -3015,8 +3015,11 @@ mod test {
         let mut metadata_decoder = ParquetMetaDataPushDecoder::try_new(test_file_len()).unwrap();
         push_ranges_to_metadata_decoder(&mut metadata_decoder, vec![test_file_range()]);
         let metadata = metadata_decoder.try_decode().unwrap();
-        let DecodeResult::Data(metadata) = metadata else {
-            panic!("Expected metadata to be decoded successfully");
+        let metadata = match metadata {
+            DecodeResult::Data(metadata) => metadata,
+            _ => {
+                panic!("Expected metadata to be decoded successfully");
+            }
         };
         Rc::new(metadata)
     }
@@ -3066,8 +3069,11 @@ mod test {
             .with_offset_index_policy(PageIndexPolicy::Required);
         push_ranges_to_metadata_decoder(&mut metadata_decoder, vec![test_file_range()]);
         let metadata = metadata_decoder.try_decode().unwrap();
-        let DecodeResult::Data(metadata) = metadata else {
-            panic!("Expected metadata to be decoded successfully");
+        let metadata = match metadata {
+            DecodeResult::Data(metadata) => metadata,
+            _ => {
+                panic!("Expected metadata to be decoded successfully");
+            }
         };
         Rc::new(metadata)
     }
