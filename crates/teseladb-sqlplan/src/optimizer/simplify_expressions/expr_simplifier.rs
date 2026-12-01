@@ -2165,6 +2165,7 @@ fn simplify_right_is_one_case(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::common::{DFSchemaRef, ToDFSchema};

@@ -712,6 +712,7 @@ fn assert_valid_optimization(plan: &LogicalPlan, prev_schema: &Rc<DFSchema>) -> 
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use std::cell::Cell;
     use std::rc::Rc;

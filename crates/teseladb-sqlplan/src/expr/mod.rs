@@ -66,6 +66,7 @@ pub mod statistics {
 /// What the unit tests of the plan share: stubs of aggregate functions. Test code, kept under `tests/`, where the
 /// integration tests take it too.
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 #[path = "../../tests/support/function_stub.rs"]
 #[expect(missing_docs, reason = "test stubs, compiled only into the unit tests")]
 pub mod function_stub;

@@ -1086,6 +1086,7 @@ fn coerced_from<'a>(type_into: &'a DataType, type_from: &'a DataType) -> Option<
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::expr::{
         HigherOrderFunctionArgs, HigherOrderReturnFieldArgs, HigherOrderSignature,

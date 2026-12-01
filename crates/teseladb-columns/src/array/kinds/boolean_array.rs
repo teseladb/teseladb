@@ -890,6 +890,7 @@ impl From<BooleanBuffer> for BooleanArray {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

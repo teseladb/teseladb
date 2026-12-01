@@ -385,6 +385,7 @@ pub fn read_float<T: Float>(text: &[u8]) -> Option<T> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

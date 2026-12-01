@@ -249,6 +249,7 @@ pub fn build_extend(array: &ArrayData) -> Extend<'_> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::buffer::Buffer;

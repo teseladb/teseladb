@@ -1318,6 +1318,7 @@ pub fn apply_parent_nulls(col: &ArrayRef, parent_nulls: Option<&NullBuffer>) -> 
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::common::HashMap;
     use std::rc::Rc;

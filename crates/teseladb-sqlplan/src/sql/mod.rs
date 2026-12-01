@@ -26,6 +26,7 @@ mod select;
 mod set_expr;
 mod statement;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod test_functions;
 /// What the planner shares between its parts: names, values and the rewriting of `unnest`.
 pub mod utils;

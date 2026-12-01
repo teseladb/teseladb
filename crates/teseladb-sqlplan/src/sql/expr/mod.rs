@@ -1483,6 +1483,7 @@ fn plan_all_op(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use std::rc::Rc;
 

@@ -770,6 +770,7 @@ fn extract_expressions(expr: &Expr, result: &mut Vec<Expr>) {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod test {
 
     use std::iter;

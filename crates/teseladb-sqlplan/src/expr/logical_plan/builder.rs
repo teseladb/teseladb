@@ -2257,6 +2257,7 @@ pub fn unnest_with_options(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use std::vec;
 
