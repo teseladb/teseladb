@@ -18,7 +18,7 @@
 use crate::format::basic::Encoding;
 use crate::format::bloom_filter::Sbbf;
 use crate::format::column::writer::encoder::{
-    ColumnValueEncoder, DataPageValues, DictionaryPage, create_bloom_filter,
+    ColumnValueEncoder, DataPageValues, DictionaryPage, create_bloom_filter, is_geospatial,
 };
 use crate::format::column::writer::{compare_greater_byte_array_decimals, is_decimal_descr};
 use crate::format::data_type::{AsBytes, ByteArray, Int32Type};
@@ -28,8 +28,6 @@ use crate::format::errors::{ParquetError, Result};
 use crate::format::file::properties::{
     EnabledStatistics, ResolvedColumnProperties, WriterProperties, WriterVersion,
 };
-use crate::format::geospatial::accumulator::{GeoStatsAccumulator, try_new_geo_stats_accumulator};
-use crate::format::geospatial::statistics::GeospatialStatistics;
 use crate::format::schema::types::ColumnDescPtr;
 use crate::format::util::bit_util::num_required_bits;
 use crate::format::util::interner::{Interner, Storage};
@@ -406,7 +404,8 @@ pub struct ByteArrayEncoder {
     max_value: Option<ByteArray>,
     bloom_filter: Option<Sbbf>,
     bloom_filter_target_fpp: f64,
-    geo_stats_accumulator: Option<Box<dyn GeoStatsAccumulator>>,
+    /// A Geometry or Geography column, whose values have no sort order: no minimum or maximum is kept.
+    geospatial: bool,
     is_decimal: bool,
 }
 
@@ -435,8 +434,6 @@ impl ColumnValueEncoder for ByteArrayEncoder {
 
         let statistics_enabled = column_props.statistics_enabled;
 
-        let geo_stats_accumulator = try_new_geo_stats_accumulator(descr);
-
         let is_decimal = is_decimal_descr(descr.get_basic_info());
 
         Ok(Self {
@@ -447,7 +444,7 @@ impl ColumnValueEncoder for ByteArrayEncoder {
             dict_encoder: dictionary,
             min_value: None,
             max_value: None,
-            geo_stats_accumulator,
+            geospatial: is_geospatial(descr),
             is_decimal,
         })
     }
@@ -619,10 +616,6 @@ impl ColumnValueEncoder for ByteArrayEncoder {
             _ => self.fallback.flush_data_page(min_value, max_value),
         }
     }
-
-    fn flush_geospatial_statistics(&mut self) -> Option<Box<GeospatialStatistics>> {
-        self.geo_stats_accumulator.as_mut().map(|a| a.finish())?
-    }
 }
 
 /// Encodes the provided `values` and `indices` to `encoder`
@@ -635,10 +628,8 @@ where
     I: ExactSizeIterator<Item = usize> + Clone,
 {
     if encoder.statistics_enabled != EnabledStatistics::None {
-        if let Some(accumulator) = encoder.geo_stats_accumulator.as_mut() {
-            update_geo_stats_accumulator(accumulator.as_mut(), values, indices.clone());
-        } else if let Some((min, max)) =
-            compute_min_max(values, indices.clone(), encoder.is_decimal)
+        if !encoder.geospatial
+            && let Some((min, max)) = compute_min_max(values, indices.clone(), encoder.is_decimal)
         {
             // Compare before copying: `write_gather` runs once per
             // mini-batch, and a byte-budgeted mini-batch of large values can
@@ -806,21 +797,4 @@ where
         }
     }
     Some((min, max))
-}
-
-/// Updates geospatial statistics for the provided array and indices
-fn update_geo_stats_accumulator<T>(
-    bounder: &mut dyn GeoStatsAccumulator,
-    array: T,
-    valid: impl Iterator<Item = usize>,
-) where
-    T: ArrayAccessor,
-    T::Item: Copy + Ord + AsRef<[u8]>,
-{
-    if bounder.is_valid() {
-        for idx in valid {
-            let val = array.value(idx);
-            bounder.update_wkb(val.as_ref());
-        }
-    }
 }

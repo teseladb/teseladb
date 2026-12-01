@@ -270,12 +270,6 @@ impl FusedPredicate {
     }
 }
 
-impl Debug for FusedPredicate {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "FusedPredicate {{ {} predicates }}", self.predicates.len())
-    }
-}
-
 impl ArrowPredicate for FusedPredicate {
     fn projection(&self) -> &ProjectionMask {
         self.predicates[0].projection()

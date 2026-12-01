@@ -860,3 +860,26 @@ fn selected_rows_counts_selected_positions() {
     assert_eq!(counts, vec![0, 0, 2, 5, 5, 6, 7, 7]);
     assert_eq!(SelectedRows::new(None, 30).selected_before(30), 30);
 }
+
+/// A planned range measures its bytes, and two are equal by their bytes, row group, column and kind, whatever
+/// rows of the plan they serve.
+#[test]
+fn planned_ranges_measure_their_bytes_and_compare_by_their_public_fields() {
+    let range = PlannedRange {
+        range: 100..140,
+        row_group: 1,
+        column: 2,
+        kind: PageKind::Data,
+        first_row: 0,
+        last_row: 10,
+    };
+    assert_eq!(range.len(), 40);
+    assert!(!range.is_empty());
+    let other_rows = PlannedRange { first_row: 10, last_row: 20, ..range.clone() };
+    assert_eq!(range, other_rows);
+    assert_ne!(range, PlannedRange { range: 100..141, ..range.clone() });
+    assert_ne!(range, PlannedRange { row_group: 0, ..range.clone() });
+    assert_ne!(range, PlannedRange { column: 3, ..range.clone() });
+    assert_ne!(range, PlannedRange { kind: PageKind::Dictionary, ..range.clone() });
+    assert!(PlannedRange { range: 7..7, ..range }.is_empty());
+}
