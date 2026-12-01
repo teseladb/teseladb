@@ -277,7 +277,8 @@ fn changed_frames_are_kept_dropped_or_end_the_statement() {
                     x.frames.iter().flat_map(|by| by[partition].iter()).collect();
                 for frame in frames {
                     let given = if rng.random_bool(0.1) {
-                        changed(rng, frame, fuzz::pick(rng, &all))
+                        let to = fuzz::pick(rng, &all);
+                        changed(rng, frame, to)
                     } else if rng.random_bool(0.02) {
                         continue;
                     } else {

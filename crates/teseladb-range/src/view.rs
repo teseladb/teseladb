@@ -1505,13 +1505,13 @@ impl RangeView {
                     };
                     let seen = c.docs.saturating_sub(gone);
                     out.docs += seen as u64;
-                    if seen > 0 {
-                        if let (Some(b), Some(f)) = (out.bounds.as_mut(), field) {
-                            if gone > 0 {
-                                return None;
-                            }
-                            b.merge(&block.bounds(f)?);
+                    if seen > 0
+                        && let (Some(b), Some(f)) = (out.bounds.as_mut(), field)
+                    {
+                        if gone > 0 {
+                            return None;
                         }
+                        b.merge(&block.bounds(f)?);
                     }
                     lower.clone_from(&c.last);
                 }
