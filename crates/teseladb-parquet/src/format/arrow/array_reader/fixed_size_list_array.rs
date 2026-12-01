@@ -71,10 +71,6 @@ impl FixedSizeListArrayReader {
 }
 
 impl ArrayReader for FixedSizeListArrayReader {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-
     fn get_data_type(&self) -> &ArrowType {
         &self.data_type
     }

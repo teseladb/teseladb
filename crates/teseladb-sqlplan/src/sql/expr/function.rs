@@ -193,9 +193,6 @@ impl FunctionArgs {
     }
 }
 
-// Helper type for extracting WITHIN GROUP ordering and prepended args
-type WithinGroupExtraction = (Vec<SortExpr>, Vec<Expr>, Vec<Option<ArgumentName>>);
-
 impl<S: ContextProvider> SqlToRel<'_, S> {
     pub(super) fn sql_function_to_expr(
         &self,

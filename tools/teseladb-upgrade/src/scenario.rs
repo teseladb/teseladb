@@ -323,14 +323,9 @@ impl Run {
         self.check("every node writes column pieces (pinned)", Expect::Sql)?;
         self.write_many(Node(1), "cols", 3 * 4096)?;
         for node in nodes() {
-            Client::connect(addr(node), READY)?.ok(DB, Document::new().with("compact", "cols"))?;
+            Client::connect(addr(node), READY)?.ok(DB, compact("cols"))?;
         }
-        let down = || {
-            Document::new()
-                .with("setFeatureCompatibilityVersion", "8.3")
-                .with("confirm", true)
-                .with("maxTimeMS", 20_000)
-        };
+        let down = way_down_command;
         let mut admin = Client::connect(addr(Node(1)), READY)?;
         match admin.run("admin", down())? {
             Reply::Failed(CONFLICTING, _) => {}
@@ -365,6 +360,19 @@ enum Expect {
     NoSql,
     /// The statement's rows.
     Sql,
+}
+
+/// The way down to 8.3. Without a `maxTimeMS`: the command waits until the node's own deadline
+/// and answers `ConflictingOperationInProgress` while pieces are left, whereas a wait cut by the
+/// client's `maxTimeMS` answers `MaxTimeMSExpired` (50), as every command does.
+fn way_down_command() -> Document {
+    Document::new().with("setFeatureCompatibilityVersion", "8.3").with("confirm", true)
+}
+
+/// `compact` of `coll` on a node, forced: a node that leads ranges refuses it otherwise (code 20),
+/// and here every node has to rewrite its files.
+fn compact(coll: &str) -> Document {
+    Document::new().with("compact", coll).with("force", true)
 }
 
 /// The code the `sql` command is refused with, while some node runs 0.2.2, by a node that runs
@@ -433,6 +441,21 @@ mod tests {
         assert_eq!(refusal_of("0.2.2"), COMMAND_NOT_FOUND);
         assert_eq!(refusal_of("0.3.0"), COMMAND_NOT_SUPPORTED);
         assert_eq!(refusal_of("0.3.0+pieces"), COMMAND_NOT_SUPPORTED);
+    }
+
+    #[test]
+    fn the_way_down_runs_to_the_nodes_deadline_without_a_time_limit_of_its_own() {
+        let d = way_down_command();
+        assert_eq!(d.get("setFeatureCompatibilityVersion"), Some(&Value::from("8.3")));
+        assert_eq!(d.get("confirm"), Some(&Value::Boolean(true)));
+        assert_eq!(d.get("maxTimeMS"), None);
+    }
+
+    #[test]
+    fn the_compaction_is_forced_on_every_node_leaders_included() {
+        let c = compact("cols");
+        assert_eq!(c.get("compact"), Some(&Value::from("cols")));
+        assert_eq!(c.get("force"), Some(&Value::Boolean(true)));
     }
 
     #[test]

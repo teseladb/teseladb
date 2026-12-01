@@ -21,7 +21,6 @@ use crate::format::arrow::array_reader::row_group_cache::BatchID;
 use crate::format::arrow::array_reader::{ArrayReader, row_group_cache::RowGroupCache};
 use crate::format::arrow::arrow_reader::metrics::ArrowReaderMetrics;
 use crate::format::errors::Result;
-use std::any::Any;
 use std::cell::RefCell;
 use std::rc::Rc;
 use teseladb_columns::array::{ArrayRef, BooleanArray, new_empty_array};
@@ -195,10 +194,6 @@ impl CachedArrayReader {
 }
 
 impl ArrayReader for CachedArrayReader {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn get_data_type(&self) -> &ArrowType {
         self.inner.get_data_type()
     }
@@ -377,10 +372,6 @@ mod tests {
     }
 
     impl ArrayReader for MockArrayReader {
-        fn as_any(&self) -> &dyn Any {
-            self
-        }
-
         fn get_data_type(&self) -> &ArrowType {
             &self.data_type
         }

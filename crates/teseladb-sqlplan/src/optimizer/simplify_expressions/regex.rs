@@ -359,3 +359,36 @@ fn lower_alt(
 
     Some(accu.expect("at least two alts"))
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use super::*;
+    use crate::expr::col;
+
+    fn simplified(pattern: ScalarValue) -> Transformed<Expr> {
+        simplify_regex_expr(Box::new(col("a")), Operator::RegexMatch, Box::new(lit(pattern)))
+            .expect("a pattern that compiles")
+    }
+
+    fn text(pattern: &str) -> ScalarValue {
+        ScalarValue::Utf8(Some(pattern.to_string()))
+    }
+
+    #[test]
+    fn a_match_is_rewritten_only_when_its_pattern_is_literal_text_in_a_known_shape() {
+        assert!(!simplified(ScalarValue::Utf8(None)).transformed, "a null pattern");
+        for pattern in ["^.$", "^(foo|ba.)$", "^(a.)$"] {
+            assert!(!simplified(text(pattern)).transformed, "{pattern} is left as a match");
+        }
+        for pattern in ["^(foo|bar)$", "^(f%o|bar)$", "^(foo)$", "^foo$", "foo", "^foo", "foo$"] {
+            assert!(simplified(text(pattern)).transformed, "{pattern} is rewritten");
+        }
+        let in_list = simplified(text("^(foo|bar)$")).data;
+        assert!(matches!(in_list, Expr::InList(_)), "{in_list}");
+        let error =
+            simplify_regex_expr(Box::new(col("a")), Operator::RegexMatch, Box::new(lit(text("("))))
+                .expect_err("an unclosed group");
+        assert!(error.to_string().contains("Regular expression did not compile"), "{error}");
+    }
+}

@@ -21,7 +21,6 @@ use crate::format::column::page::PageIterator;
 use crate::format::data_type::DataType;
 use crate::format::errors::Result;
 use crate::format::schema::types::ColumnDescPtr;
-use std::any::Any;
 use std::rc::Rc;
 use teseladb_columns::array::ArrayRef;
 use teseladb_columns::buffer::ArrowNativeType;
@@ -74,10 +73,6 @@ where
     T: DataType,
     T::T: ArrowNativeType,
 {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     /// Returns data type of primitive array.
     fn get_data_type(&self) -> &ArrowType {
         &self.data_type

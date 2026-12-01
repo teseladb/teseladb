@@ -365,9 +365,8 @@ fn is_fixed_offset(tz: &str) -> bool {
 /// for propagating distinct counts or the ordering of subsequent sort keys.
 fn is_order_preserving_cast(source_type: &DataType, target_type: &DataType) -> bool {
     use teseladb_columns::datatypes::TimeUnit::*;
-    if source_type == target_type
-        || (source_type.is_numeric() || *source_type == Boolean) && target_type.is_numeric()
-    {
+    // Equal types never come here: `check_bigger_cast` admits them first.
+    if (source_type.is_numeric() || *source_type == Boolean) && target_type.is_numeric() {
         return true;
     }
     // Temporal casts are not generally monotonic: extracting time-of-day wraps

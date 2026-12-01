@@ -169,10 +169,8 @@ fn try_array_position_scalar(args: &[ColumnarValue]) -> Result<Option<ColumnarVa
     }
 }
 
+/// The path of a needle for each row; `try_array_position_scalar` has already checked the count of arguments.
 fn array_position_inner(args: &[ArrayRef]) -> Result<ArrayRef> {
-    if args.len() < 2 || args.len() > 3 {
-        return exec_err!("array_position expects two or three arguments");
-    }
     match &args[0].data_type() {
         List(_) => general_position_dispatch::<i32>(args),
         LargeList(_) => general_position_dispatch::<i64>(args),

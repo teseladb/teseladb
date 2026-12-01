@@ -29,8 +29,6 @@ use crate::format::errors::{ParquetError, Result};
 use crate::format::file::properties::{
     EnabledStatistics, ResolvedColumnProperties, WriterProperties,
 };
-use crate::format::geospatial::accumulator::{GeoStatsAccumulator, try_new_geo_stats_accumulator};
-use crate::format::geospatial::statistics::GeospatialStatistics;
 use crate::format::schema::types::ColumnDescPtr;
 
 /// A collection of [`ParquetValueType`] encoded by a [`ColumnValueEncoder`]
@@ -128,12 +126,10 @@ pub trait ColumnValueEncoder {
     /// `indices` rather than a contiguous range. Returns the number of
     /// `indices` that fit, not the maximum index value.
     fn count_values_within_byte_budget_gather(
-        _values: &Self::Values,
-        _indices: &[usize],
-        _byte_budget: usize,
-    ) -> Option<usize> {
-        None
-    }
+        values: &Self::Values,
+        indices: &[usize],
+        byte_budget: usize,
+    ) -> Option<usize>;
 
     /// Returns the number of buffered values
     fn num_values(&self) -> usize;
@@ -152,15 +148,13 @@ pub trait ColumnValueEncoder {
     /// Per encoding:
     /// * `DELTA_BYTE_ARRAY`: true. Each value is stored as the length of the
     ///   prefix it shares with its predecessor plus the remaining suffix.
-    /// * Everything else: false, the default. `PLAIN` and
+    /// * Everything else: false. `PLAIN` and
     ///   `DELTA_LENGTH_BYTE_ARRAY` store a value at the same cost wherever it
     ///   lands, and a dictionary outlives the pages that index into it, so no
     ///   page boundary makes a value more expensive.
     ///
     /// [`GenericColumnWriter::should_add_data_page`]: crate::format::column::writer::GenericColumnWriter::should_add_data_page
-    fn compresses_against_previous_value(&self) -> bool {
-        false
-    }
+    fn compresses_against_previous_value(&self) -> bool;
 
     /// Returns the estimated total memory usage of the encoder
     fn estimated_memory_size(&self) -> usize;
@@ -188,10 +182,15 @@ pub trait ColumnValueEncoder {
     /// will *not* be tracked by the bloom filter as it is empty since. This should be called once
     /// near the end of encoding.
     fn flush_bloom_filter(&mut self) -> Option<Sbbf>;
+}
 
-    /// Computes [`GeospatialStatistics`], if any, and resets internal state such that any internal
-    /// accumulator is prepared to accumulate statistics for the next column chunk.
-    fn flush_geospatial_statistics(&mut self) -> Option<Box<GeospatialStatistics>>;
+/// Whether `descr` is a Geometry or Geography column: their values have no sort order, so no minimum or
+/// maximum is kept for them, and the node writes no geospatial statistics.
+pub(crate) fn is_geospatial(descr: &ColumnDescPtr) -> bool {
+    matches!(
+        descr.logical_type_ref(),
+        Some(LogicalType::Geometry { .. } | LogicalType::Geography { .. })
+    )
 }
 
 pub struct ColumnValueEncoderImpl<T: DataType> {
@@ -206,7 +205,8 @@ pub struct ColumnValueEncoderImpl<T: DataType> {
     bloom_filter: Option<Sbbf>,
     bloom_filter_target_fpp: f64,
     variable_length_bytes: Option<i64>,
-    geo_stats_accumulator: Option<Box<dyn GeoStatsAccumulator>>,
+    /// See [`is_geospatial`].
+    geospatial: bool,
 }
 
 impl<T: DataType> ColumnValueEncoderImpl<T> {
@@ -220,10 +220,9 @@ impl<T: DataType> ColumnValueEncoderImpl<T> {
             // INTERVAL, Geometry, and Geography have undefined sort order, so don't write min/max stats for them
             && self.descr.converted_type() != ConvertedType::INTERVAL
         {
-            if let Some(accumulator) = self.geo_stats_accumulator.as_deref_mut() {
-                update_geo_stats_accumulator(accumulator, slice.iter());
-            } else if let Some((min, max, nan_count)) =
-                T::T::min_max(self.descr.get_basic_info(), slice)
+            if !self.geospatial
+                && let Some((min, max, nan_count)) =
+                    T::T::min_max(self.descr.get_basic_info(), slice)
             {
                 update_min(&self.descr, &min, &mut self.min_value);
                 update_max(&self.descr, &max, &mut self.max_value);
@@ -287,8 +286,6 @@ impl<T: DataType> ColumnValueEncoder for ColumnValueEncoderImpl<T> {
 
         let (bloom_filter, bloom_filter_target_fpp) = create_bloom_filter(column_props)?;
 
-        let geo_stats_accumulator = try_new_geo_stats_accumulator(descr);
-
         Ok(Self {
             encoder,
             dict_encoder,
@@ -301,7 +298,7 @@ impl<T: DataType> ColumnValueEncoder for ColumnValueEncoderImpl<T> {
             max_value: None,
             nan_count: None,
             variable_length_bytes: None,
-            geo_stats_accumulator,
+            geospatial: is_geospatial(descr),
         })
     }
 
@@ -431,10 +428,6 @@ impl<T: DataType> ColumnValueEncoder for ColumnValueEncoderImpl<T> {
             variable_length_bytes: self.variable_length_bytes.take(),
         })
     }
-
-    fn flush_geospatial_statistics(&mut self) -> Option<Box<GeospatialStatistics>> {
-        self.geo_stats_accumulator.as_mut().map(|a| a.finish())?
-    }
 }
 
 /// Creates a bloom filter sized for the column's configured NDV, returning the filter
@@ -447,18 +440,6 @@ pub(crate) fn create_bloom_filter(
             Ok((Some(Sbbf::new_with_ndv_fpp(bf_props.ndv(), bf_props.fpp())?), bf_props.fpp()))
         }
         None => Ok((None, 0.0)),
-    }
-}
-
-fn update_geo_stats_accumulator<'a, T, I>(bounder: &mut dyn GeoStatsAccumulator, iter: I)
-where
-    T: ParquetValueType + 'a,
-    I: Iterator<Item = &'a T>,
-{
-    if bounder.is_valid() {
-        for val in iter {
-            bounder.update_wkb(val.as_bytes());
-        }
     }
 }
 

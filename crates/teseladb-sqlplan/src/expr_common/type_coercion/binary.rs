@@ -61,7 +61,6 @@ pub struct BinaryTypeCoercer<'a> {
     session_time_zone: Option<&'a str>,
 
     lhs_spans: Spans,
-    op_spans: Spans,
     rhs_spans: Spans,
 }
 
@@ -75,7 +74,6 @@ impl<'a> BinaryTypeCoercer<'a> {
             rhs,
             session_time_zone: None,
             lhs_spans: Spans::new(),
-            op_spans: Spans::new(),
             rhs_spans: Spans::new(),
         }
     }

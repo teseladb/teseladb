@@ -11,9 +11,7 @@ use std::rc::Rc;
 
 use crate::expr::expr::{Alias, Sort, WildcardOptions, WindowFunctionParams};
 use crate::expr::expr_rewriter::strip_outer_reference;
-use crate::expr::{
-    BinaryExpr, Expr, ExprSchemable, Filter, GroupingSet, LogicalPlan, Operator, and,
-};
+use crate::expr::{BinaryExpr, Expr, ExprSchemable, GroupingSet, LogicalPlan, Operator};
 use crate::expr_common::signature::{Signature, TypeSignature};
 
 use crate::common::error::{
@@ -1248,24 +1246,6 @@ fn split_binary_owned_impl(expr: Expr, operator: Operator, mut exprs: Vec<Expr>)
             split_binary_owned_impl(*right, operator, exprs)
         }
         Expr::Alias(Alias { expr, .. }) => split_binary_owned_impl(*expr, operator, exprs),
-        other => {
-            exprs.push(other);
-            exprs
-        }
-    }
-}
-
-fn split_binary_impl<'a>(
-    expr: &'a Expr,
-    operator: Operator,
-    mut exprs: Vec<&'a Expr>,
-) -> Vec<&'a Expr> {
-    match expr {
-        Expr::BinaryExpr(BinaryExpr { right, op, left }) if *op == operator => {
-            let exprs = split_binary_impl(left, operator, exprs);
-            split_binary_impl(right, operator, exprs)
-        }
-        Expr::Alias(Alias { expr, .. }) => split_binary_impl(expr, operator, exprs),
         other => {
             exprs.push(other);
             exprs

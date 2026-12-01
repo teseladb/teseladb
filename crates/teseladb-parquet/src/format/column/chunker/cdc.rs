@@ -596,6 +596,18 @@ mod tests {
         assert!(ContentDefinedChunker::calculate_mask(100, 100, 0).is_err());
     }
 
+    /// A window so narrow that no bit of the hash is left, or a normalization that asks for more bits than a
+    /// hash has, is refused with the count of bits.
+    #[test]
+    fn a_mask_without_bits_or_with_more_than_a_hash_has_is_refused() {
+        let narrow = ContentDefinedChunker::calculate_mask(0, 1, 0).unwrap_err().to_string();
+        assert!(narrow.contains("got 0"), "{narrow}");
+        let wide = ContentDefinedChunker::calculate_mask(256 * 1024, 1024 * 1024, -60);
+        assert!(wide.unwrap_err().to_string().contains("got 75"));
+        assert!(ContentDefinedChunker::calculate_mask(256 * 1024, 1024 * 1024, 14).is_ok());
+        assert!(ContentDefinedChunker::calculate_mask(256 * 1024, 1024 * 1024, 15).is_err());
+    }
+
     #[test]
     fn test_non_nested_non_null_single_chunk() {
         let options = CdcOptions { min_chunk_size: 8, max_chunk_size: 1024, norm_level: 0 };
@@ -611,6 +623,21 @@ mod tests {
         assert_eq!(chunks[0].level_offset, 0);
         assert_eq!(chunks[0].value_offset, 0);
         assert_eq!(chunks[0].num_levels, 4);
+    }
+
+    /// No levels make no chunk, and a column of nulls only is chunked by its levels alone.
+    #[test]
+    fn no_levels_make_no_chunk_and_a_null_column_is_chunked_by_its_levels() {
+        let options = CdcOptions { min_chunk_size: 8, max_chunk_size: 1024, norm_level: 0 };
+        let mut chunker = ContentDefinedChunker::new(&make_desc(0, 0), &options).unwrap();
+        let chunks =
+            chunker.calculate(LevelDataRef::Absent, LevelDataRef::Absent, 0, |_, _| unreachable!());
+        assert!(chunks.is_empty());
+        let nulls = teseladb_columns::array::NullArray::new(3);
+        let chunks = chunker.get_arrow_chunks(LevelDataRef::Absent, LevelDataRef::Absent, &nulls);
+        let chunks = chunks.unwrap();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!((chunks[0].num_levels, chunks[0].num_values), (3, 3));
     }
 
     #[test]

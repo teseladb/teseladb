@@ -15,7 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::any::Any;
 use std::marker::PhantomData;
 use std::rc::Rc;
 
@@ -210,10 +209,6 @@ where
     K: BitPacking + Ord + ArrowNativeType,
     V: OffsetSizeTrait,
 {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn get_data_type(&self) -> &ArrowType {
         &self.data_type
     }

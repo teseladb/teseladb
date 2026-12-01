@@ -17,7 +17,6 @@
 
 use crate::format::arrow::array_reader::ArrayReader;
 use crate::format::errors::Result;
-use std::any::Any;
 use std::rc::Rc;
 use teseladb_columns::array::{ArrayRef, StructArray};
 use teseladb_columns::data::ArrayDataBuilder;
@@ -48,10 +47,6 @@ impl EmptyArrayReader {
 }
 
 impl ArrayReader for EmptyArrayReader {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn get_data_type(&self) -> &ArrowType {
         &self.data_type
     }
@@ -84,5 +79,32 @@ impl ArrayReader for EmptyArrayReader {
 
     fn get_rep_levels(&self) -> Option<&[i16]> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use teseladb_columns::array::Array;
+
+    /// The reader of a projection without columns counts rows only: skips and reads take from the rows left,
+    /// a batch is a struct of no columns with the rows read, and it has no levels.
+    #[test]
+    fn a_reader_without_columns_counts_rows_and_has_no_levels() {
+        let mut reader = make_empty_array_reader(10);
+        assert_eq!(reader.get_data_type(), &ArrowType::Struct(Fields::empty()));
+        assert_eq!(reader.skip_records(3).unwrap(), 3);
+        assert_eq!(reader.read_records(5).unwrap(), 5);
+        assert_eq!(reader.consume_batch().unwrap().len(), 5);
+        assert_eq!(reader.skip_records(10).unwrap(), 2, "only two rows were left");
+        assert_eq!(reader.read_records(4).unwrap(), 0);
+        assert!(reader.get_def_levels().is_none() && reader.get_rep_levels().is_none());
+    }
+
+    /// A reader that is not backed by a column of the schema has no definition level to give.
+    #[test]
+    #[should_panic(expected = "does not track definition levels")]
+    fn a_reader_without_columns_has_no_definition_level() {
+        let _ = make_empty_array_reader(1).max_def_level();
     }
 }

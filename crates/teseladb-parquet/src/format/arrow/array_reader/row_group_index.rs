@@ -18,7 +18,6 @@
 use crate::format::arrow::array_reader::ArrayReader;
 use crate::format::errors::{ParquetError, Result};
 use crate::format::file::metadata::{ParquetMetaData, RowGroupMetaData};
-use std::any::Any;
 use std::rc::Rc;
 use teseladb_columns::array::{ArrayRef, Int64Array};
 use teseladb_columns::hash_table::HashMap;
@@ -154,10 +153,6 @@ impl ArrayReader for RowGroupIndexReader {
         }
     }
 
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn get_data_type(&self) -> &DataType {
         &DataType::Int64
     }
@@ -241,6 +236,8 @@ mod tests {
         // 2 rows + 3 rows + 1 row
         let num_read = reader.read_records(6).unwrap();
         assert_eq!(num_read, 6);
+        // The indexes are a column of their own, not nested in the schema: no levels.
+        assert!(reader.get_def_levels().is_none() && reader.get_rep_levels().is_none());
 
         let array = reader.consume_batch().unwrap();
         let indices = array.as_any().downcast_ref::<Int64Array>().unwrap();

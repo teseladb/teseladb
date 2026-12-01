@@ -18,7 +18,6 @@
 use crate::format::arrow::array_reader::ArrayReader;
 use crate::format::errors::{ParquetError, Result};
 use crate::format::file::metadata::{ParquetMetaData, RowGroupMetaData};
-use std::any::Any;
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::rc::Rc;
@@ -138,10 +137,6 @@ impl ArrayReader for RowNumberReader {
             remaining -= (range.end - range.start) as usize;
         }
         Ok(num_records - remaining)
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 
     fn get_data_type(&self) -> &DataType {
@@ -266,6 +261,16 @@ mod tests {
 
         // Expected: row group 2 first (rows 4-5), then row group 0 (rows 0-1)
         assert_eq!(consume_row_numbers(&mut reader), vec![4, 5, 0, 1]);
+    }
+
+    /// Row numbers are a column of their own, not nested in the schema: they have no levels.
+    #[test]
+    fn row_numbers_have_no_levels() {
+        let metadata = create_test_parquet_metadata(vec![(0, 2)]);
+        let mut reader = reader_for_all(&metadata);
+        assert_eq!(reader.read_records(2).unwrap(), 2);
+        assert!(reader.get_def_levels().is_none() && reader.get_rep_levels().is_none());
+        assert_eq!(consume_row_numbers(&mut reader), vec![0, 1]);
     }
 
     #[test]

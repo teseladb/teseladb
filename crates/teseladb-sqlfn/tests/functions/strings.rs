@@ -163,3 +163,273 @@ fn substr_index_cuts_each_row_at_its_own_delimiter_and_count() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn trims_remove_the_characters_of_their_pattern_from_their_side() -> Result<()> {
+    let trims = [
+        (string::btrim(), ["hi", "ah", "a", "hi"]),
+        (string::ltrim(), ["hixx", "ahé", "axy", "hi  "]),
+        (string::rtrim(), ["xxhi", "éah", "xya", "  hi"]),
+    ];
+    for kind in &TEXT_KINDS {
+        for (function, expected) in &trims {
+            let name = function.name().to_string();
+            // A pattern for each row: one ASCII character, a non-ASCII one, several, and null.
+            let strings =
+                array(texts(kind, &[Some("xxhixx"), Some("éahé"), Some("xyaxy"), Some("x"), None]));
+            let patterns = array(texts(kind, &[Some("x"), Some("é"), Some("yx"), None, Some("x")]));
+            let found = call(function, vec![strings, patterns], 5)?;
+            let want: Vec<Option<&str>> =
+                vec![Some(expected[0]), Some(expected[1]), Some(expected[2]), None, None];
+            assert_eq!(rows(&found), texts(kind, &want), "{name} {kind}");
+            // Spaces by default.
+            let found = call(function, vec![array(texts(kind, &[Some("  hi  "), None]))], 2)?;
+            let spaced = match name.as_str() {
+                "btrim" => expected[3],
+                "ltrim" => "hi  ",
+                _ => "  hi",
+            };
+            assert_eq!(rows(&found), texts(kind, &[Some(spaced), None]), "{name} {kind}");
+            // A constant null pattern makes every row null.
+            let found = call(
+                function,
+                vec![
+                    array(texts(kind, &[Some("xhix"), Some("x")])),
+                    scalar(texts(kind, &[None]).remove(0)),
+                ],
+                2,
+            )?;
+            assert_eq!(rows(&found), texts(kind, &[None, None]), "{name} {kind}");
+        }
+    }
+    // Patterns of another length than the texts are refused.
+    let strings = ColumnarValue::Array(ScalarValue::iter_to_array(texts(
+        &TEXT_KINDS[0],
+        &[Some("a"), Some("b"), Some("c")],
+    ))?);
+    let patterns = ColumnarValue::Array(ScalarValue::iter_to_array(texts(
+        &TEXT_KINDS[0],
+        &[Some("a"), Some("b")],
+    ))?);
+    assert!(call(&string::btrim(), vec![strings, patterns], 3).is_err());
+    Ok(())
+}
+
+#[test]
+fn case_conversion_handles_letters_beyond_ascii_and_dictionaries() -> Result<()> {
+    let lower = string::lower();
+    let upper = string::upper();
+    for kind in &TEXT_KINDS {
+        let long = "ÁRBOL Y ΣΟΦΙΑ, A LONG MIXED VALUE";
+        let with_nulls = array(texts(kind, &[Some("ÑANDÚ"), None, Some(long), Some("ABC")]));
+        let found = call(&lower, vec![with_nulls], 4)?;
+        assert_eq!(
+            rows(&found),
+            texts(kind, &[Some("ñandú"), None, Some(&long.to_lowercase()), Some("abc")]),
+            "{kind}"
+        );
+        let without_nulls = array(texts(kind, &[Some("ñandú"), Some("abc")]));
+        let found = call(&upper, vec![without_nulls], 2)?;
+        assert_eq!(rows(&found), texts(kind, &[Some("ÑANDÚ"), Some("ABC")]), "{kind}");
+        let found = call(&upper, vec![array(texts(kind, &[Some("a long ascii value here")]))], 1)?;
+        assert_eq!(rows(&found), texts(kind, &[Some("A LONG ASCII VALUE HERE")]), "{kind}");
+    }
+    // A dictionary of texts converts its values.
+    let dictionary = ScalarValue::Dictionary(
+        Box::new(teseladb_columns::datatypes::DataType::Int32),
+        Box::new(text("Ñu")),
+    );
+    let found = call(&lower, vec![scalar(dictionary.clone())], 1)?;
+    assert_eq!(
+        rows(&found),
+        vec![ScalarValue::Dictionary(
+            Box::new(teseladb_columns::datatypes::DataType::Int32),
+            Box::new(text("ñu"))
+        )]
+    );
+    let found = call(&lower, vec![array(vec![dictionary.clone(), dictionary])], 2)?;
+    assert_eq!(rows(&found).len(), 2);
+    assert_eq!(
+        rows(&found)[1],
+        ScalarValue::Dictionary(
+            Box::new(teseladb_columns::datatypes::DataType::Int32),
+            Box::new(text("ñu"))
+        )
+    );
+    Ok(())
+}
+
+/// The texts of `rows`, whatever kind of text they are.
+fn plain(rows: Vec<ScalarValue>) -> Vec<Option<String>> {
+    rows.iter().map(|row| row.try_as_str().flatten().map(str::to_string)).collect()
+}
+
+#[test]
+fn overlay_places_a_text_over_characters_of_another() -> Result<()> {
+    let overlay = teseladb_sqlfn::scalar::core::overlay();
+    for kind in &TEXT_KINDS {
+        let strings = array(texts(
+            kind,
+            &[Some("Txxxxas"), Some("ñandú€x"), Some("abcdef"), None, Some("abc")],
+        ));
+        let placing = array(texts(kind, &[Some("hom"), Some("ab"), Some("X"), Some("q"), None]));
+        let from = ColumnarValue::Array(Rc::new(Int64Array::from(vec![2, 2, 3, 1, 1])));
+        let count = ColumnarValue::Array(Rc::new(Int64Array::from(vec![4, 3, -1, 1, 1])));
+        let found = call(&overlay, vec![strings, placing, from, count], 5)?;
+        let want = |v: &str| Some(v.to_string());
+        assert_eq!(
+            plain(rows(&found)),
+            vec![want("Thomas"), want("ñabú€x"), want("abXbcdef"), None, None],
+            "{kind}"
+        );
+        // Without a count, as many characters as the text placed.
+        let strings = array(texts(kind, &[Some("Txxxxas"), Some("ñandú")]));
+        let placing = array(texts(kind, &[Some("hom"), Some("éé")]));
+        let from = ColumnarValue::Array(Rc::new(Int64Array::from(vec![2, 1])));
+        let found = call(&overlay, vec![strings, placing, from], 2)?;
+        assert_eq!(plain(rows(&found)), vec![want("Thomxas"), want("éédú")], "{kind}");
+        // Positions start at one.
+        let found = call(
+            &overlay,
+            vec![
+                array(texts(kind, &[Some("abc")])),
+                array(texts(kind, &[Some("x")])),
+                ColumnarValue::Array(Rc::new(Int64Array::from(vec![0]))),
+            ],
+            1,
+        );
+        assert_error(found, "start position must be at least 1");
+    }
+    Ok(())
+}
+
+/// A case of the pads: string, length, fill, lpad, rpad.
+type PadCase =
+    (Option<&'static str>, i64, &'static str, Option<&'static str>, Option<&'static str>);
+
+#[test]
+fn pads_fill_or_cut_each_row_to_its_length() -> Result<()> {
+    let cases: [PadCase; 11] = [
+        (Some("hi"), 5, "xy", Some("xyxhi"), Some("hixyx")),
+        (Some("hello"), 3, "z", Some("hel"), Some("hel")),
+        (Some("ñu"), 4, "é", Some("ééñu"), Some("ñuéé")),
+        (Some("é"), 3, "", Some("é"), Some("é")),
+        (Some("ab"), 0, "x", Some(""), Some("")),
+        (None, 2, "x", None, None),
+        (Some("hi"), 4, "xyz", Some("xyhi"), Some("hixy")),
+        (Some("ab"), 5, "", Some("ab"), Some("ab")),
+        (Some("ñ"), 4, "éa", Some("éaéñ"), Some("ñéaé")),
+        (Some("ñandú"), 2, "x", Some("ña"), Some("ña")),
+        (Some("abc"), 3, "x", Some("abc"), Some("abc")),
+    ];
+    let lpad = unicode::lpad();
+    let rpad = unicode::rpad();
+    for kind in &TEXT_KINDS {
+        let strings: Vec<Option<&str>> = cases.iter().map(|case| case.0).collect();
+        let fills: Vec<Option<&str>> = cases.iter().map(|case| Some(case.2)).collect();
+        let lengths: Vec<i64> = cases.iter().map(|case| case.1).collect();
+        for (function, side) in [(&lpad, 3), (&rpad, 4)] {
+            let found = call(
+                function,
+                vec![
+                    array(texts(kind, &strings)),
+                    ColumnarValue::Array(Rc::new(Int64Array::from(lengths.clone()))),
+                    array(texts(kind, &fills)),
+                ],
+                cases.len(),
+            )?;
+            let expected: Vec<Option<String>> = cases
+                .iter()
+                .map(|case| if side == 3 { case.3 } else { case.4 }.map(str::to_string))
+                .collect();
+            assert_eq!(plain(rows(&found)), expected, "{} {kind}", function.name());
+        }
+        // A constant empty fill leaves a short text with letters beyond ASCII as it is.
+        let found = call(
+            &lpad,
+            vec![
+                array(texts(kind, &[Some("ñ")])),
+                scalar(int(5)),
+                scalar(texts(kind, &[Some("")]).remove(0)),
+            ],
+            1,
+        )?;
+        assert_eq!(plain(rows(&found)), vec![Some("ñ".to_string())], "{kind}");
+    }
+    Ok(())
+}
+
+fn some_bytes(value: &[u8]) -> Option<&[u8]> {
+    Some(value)
+}
+
+fn bytes_of(kind: &teseladb_columns::datatypes::DataType, value: Option<&[u8]>) -> ScalarValue {
+    use teseladb_columns::datatypes::DataType;
+    let value = value.map(<[u8]>::to_vec);
+    match kind {
+        DataType::Binary => ScalarValue::Binary(value),
+        DataType::LargeBinary => ScalarValue::LargeBinary(value),
+        _ => ScalarValue::BinaryView(value),
+    }
+}
+
+#[test]
+fn concat_joins_texts_and_bytes_skipping_nulls() -> Result<()> {
+    use teseladb_columns::datatypes::DataType;
+    let concat = string::concat();
+    // Values longer than a view holds inline.
+    let found = call(
+        &concat,
+        vec![
+            array(texts(&DataType::Utf8View, &[Some("abcdefgh"), None])),
+            array(texts(&DataType::Utf8View, &[Some("ijklmnop"), Some("x")])),
+        ],
+        2,
+    )?;
+    assert_eq!(rows(&found), texts(&DataType::Utf8View, &[Some("abcdefghijklmnop"), Some("x")]));
+    for kind in [DataType::Binary, DataType::LargeBinary, DataType::BinaryView] {
+        let with_null = array(vec![bytes_of(&kind, some_bytes(b"ab")), bytes_of(&kind, None)]);
+        let full =
+            array(vec![bytes_of(&kind, some_bytes(b"cd")), bytes_of(&kind, some_bytes(b"ef"))]);
+        let found = call(&concat, vec![with_null, full.clone()], 2)?;
+        assert_eq!(
+            rows(&found),
+            vec![bytes_of(&kind, some_bytes(b"abcd")), bytes_of(&kind, some_bytes(b"ef"))],
+            "{kind}"
+        );
+        let found = call(&concat, vec![full, scalar(bytes_of(&kind, some_bytes(b"!")))], 2)?;
+        assert_eq!(
+            rows(&found),
+            vec![bytes_of(&kind, some_bytes(b"cd!")), bytes_of(&kind, some_bytes(b"ef!"))],
+            "{kind}"
+        );
+        let found = crate::invoke(
+            &concat,
+            vec![
+                scalar(bytes_of(&kind, some_bytes(b"a"))),
+                scalar(bytes_of(&kind, some_bytes(b"b"))),
+            ],
+            1,
+        )?;
+        let ColumnarValue::Scalar(found) = found else { panic!("a scalar") };
+        assert_eq!(found, bytes_of(&kind, some_bytes(b"ab")), "{kind}");
+    }
+    // A number among texts is not a text.
+    assert!(
+        crate::invoke(&concat, vec![scalar(text("a")), scalar(ScalarValue::Int64(Some(5)))], 1)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn a_pad_with_lengths_for_each_row_takes_at_most_three_arguments() {
+    let rpad = unicode::rpad();
+    let four = vec![
+        array(texts(&TEXT_KINDS[0], &[Some("a")])),
+        ColumnarValue::Array(Rc::new(Int64Array::from(vec![3]))),
+        scalar(text("x")),
+        scalar(text("y")),
+    ];
+    assert_error(call(&rpad, four, 1), "rpad was called with 4 arguments");
+}

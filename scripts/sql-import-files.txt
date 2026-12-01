@@ -302,7 +302,6 @@ brought	crates/teseladb-parquet/src/format/file/reader.rs
 brought	crates/teseladb-parquet/src/format/file/serialized_reader.rs
 brought	crates/teseladb-parquet/src/format/file/statistics.rs
 brought	crates/teseladb-parquet/src/format/file/writer.rs
-brought	crates/teseladb-parquet/src/format/geospatial/accumulator.rs
 brought	crates/teseladb-parquet/src/format/geospatial/bounding_box.rs
 brought	crates/teseladb-parquet/src/format/geospatial/mod.rs
 brought	crates/teseladb-parquet/src/format/geospatial/statistics.rs
