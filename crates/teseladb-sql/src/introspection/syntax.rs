@@ -81,7 +81,16 @@ pub fn normalize_over(statement: &mut Statement, shadowed: &dyn Fn(&str) -> bool
         }
         ControlFlow::<()>::Continue(())
     });
-    if let Statement::Query(query) = statement {
+    // The query of an `EXPLAIN` is rewritten as the query alone is, so that what it plans is what would run.
+    let query = match statement {
+        Statement::Query(query) => Some(query),
+        Statement::Explain { statement: inner, .. } => match inner.as_mut() {
+            Statement::Query(query) => Some(query),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(query) = query {
         rewrite_query(query, &reads);
     }
 }
@@ -959,6 +968,19 @@ mod tests {
             "SELECT * FROM (SELECT value FROM generate_series(1, 100))",
         )
         .unwrap();
+        assert_eq!(analysed[0].tables("shop").unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn the_query_of_an_explain_is_normalized_as_the_query_alone() {
+        // array_has.slt explains a query whose common table expression reads a series.
+        let query =
+            "WITH test AS (SELECT i FROM generate_series(1, 10) AS t(i)) SELECT count(*) FROM test";
+        assert_eq!(
+            normalized(&format!("EXPLAIN {query}")),
+            format!("EXPLAIN {}", normalized(query))
+        );
+        let analysed = crate::statement::Analysed::parse_all(&format!("EXPLAIN {query}")).unwrap();
         assert_eq!(analysed[0].tables("shop").unwrap(), Vec::new());
     }
 
