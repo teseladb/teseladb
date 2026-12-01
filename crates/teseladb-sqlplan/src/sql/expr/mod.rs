@@ -9,9 +9,8 @@ use crate::expr::planner::{PlannerResult, RawBinaryExpr, RawDictionaryExpr, RawF
 use teseladb_columns::datatypes::{DataType, TimeUnit};
 use teseladb_sqlparse::ast::{
     AccessExpr, BinaryOperator, CastFormat, CastKind, CeilFloorKind, DataType as SQLDataType,
-    DateTimeField, DictionaryField, Expr as SQLExpr, JsonPath,
-    JsonPathElem, MapEntry, Spanned, StructField, Subscript, TrimWhereField, TypedString, Value,
-    ValueWithSpan,
+    DateTimeField, DictionaryField, Expr as SQLExpr, JsonPath, JsonPathElem, MapEntry, Spanned,
+    StructField, Subscript, TrimWhereField, TypedString, Value, ValueWithSpan,
 };
 use teseladb_sqlparse::ast::{Query, Visit, Visitor};
 

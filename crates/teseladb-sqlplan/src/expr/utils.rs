@@ -11,9 +11,7 @@ use std::rc::Rc;
 
 use crate::expr::expr::{Alias, Sort, WildcardOptions, WindowFunctionParams};
 use crate::expr::expr_rewriter::strip_outer_reference;
-use crate::expr::{
-    BinaryExpr, Expr, ExprSchemable, GroupingSet, LogicalPlan, Operator,
-};
+use crate::expr::{BinaryExpr, Expr, ExprSchemable, GroupingSet, LogicalPlan, Operator};
 use crate::expr_common::signature::{Signature, TypeSignature};
 
 use crate::common::error::{
