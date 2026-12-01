@@ -2488,4 +2488,96 @@ mod tests {
          |-- time64_nanoseconds: time64 (nullable = false)
         ");
     }
+
+    fn union_of(type_ids: Vec<i8>, types: Vec<DataType>) -> DataType {
+        let fields = types.into_iter().map(|t| Field::new("u", t, true)).collect::<Vec<_>>();
+        DataType::Union(
+            teseladb_columns::datatypes::UnionFields::try_new(type_ids, fields).unwrap(),
+            teseladb_columns::datatypes::UnionMode::Sparse,
+        )
+    }
+
+    fn map_of(fields: Vec<Field>) -> DataType {
+        DataType::Map(
+            Rc::new(Field::new("entries", DataType::Struct(Fields::from(fields)), false)),
+            false,
+        )
+    }
+
+    #[test]
+    fn nested_types_are_logically_and_semantically_equal_part_by_part() {
+        let dictionary = |key| DataType::Dictionary(Box::new(key), Box::new(DataType::Utf8));
+        let run_ends = |run_end| {
+            DataType::RunEndEncoded(
+                Rc::new(Field::new("r", run_end, false)),
+                Rc::new(Field::new("v", DataType::Utf8, true)),
+            )
+        };
+        let key_value =
+            |value| vec![Field::new("k", DataType::Utf8, false), Field::new("v", value, true)];
+        let int = || DataType::Int32;
+        let cases = [
+            // (left, right, logically equal, semantically equal)
+            (dictionary(DataType::Int8), dictionary(DataType::Int16), true, false),
+            (dictionary(DataType::Int8), dictionary(DataType::Int8), true, true),
+            (run_ends(DataType::Int32), run_ends(DataType::Int64), true, false),
+            (run_ends(DataType::Int32), run_ends(DataType::Int32), true, true),
+            (union_of(vec![0], vec![int()]), union_of(vec![0], vec![int()]), true, true),
+            (union_of(vec![0], vec![int()]), union_of(vec![1], vec![int()]), false, false),
+            (
+                union_of(vec![0], vec![int()]),
+                union_of(vec![0, 1], vec![int(), int()]),
+                false,
+                false,
+            ),
+            (map_of(key_value(int())), map_of(key_value(int())), true, true),
+            (map_of(key_value(int())), map_of(key_value(DataType::Int64)), false, false),
+            (
+                map_of(key_value(int())),
+                map_of(vec![Field::new("k", DataType::Utf8, false)]),
+                false,
+                false,
+            ),
+            (
+                DataType::Struct(Fields::from(vec![Field::new("a", int(), true)])),
+                DataType::Struct(Fields::empty()),
+                false,
+                false,
+            ),
+        ];
+        for (left, right, logical, semantic) in cases {
+            assert_eq!(
+                DFSchema::datatype_is_logically_equal(&left, &right),
+                logical,
+                "{left} {right}"
+            );
+            assert_eq!(
+                DFSchema::datatype_is_semantically_equal(&left, &right),
+                semantic,
+                "{left} {right}"
+            );
+        }
+    }
+
+    #[test]
+    fn equivalent_names_and_types_need_the_same_qualifiers_names_and_width() -> Result<()> {
+        let schema = |qualifier: &str, name: &str, data_type: DataType| {
+            DFSchema::try_from_qualified_schema(
+                qualifier,
+                &Schema::new(vec![Field::new(name, data_type, true)]),
+            )
+            .unwrap()
+        };
+        let base = schema("t", "a", DataType::Int32);
+        assert!(base.logically_equivalent_names_and_types(&schema("t", "a", DataType::Int32)));
+        assert!(!base.logically_equivalent_names_and_types(&schema("s", "a", DataType::Int32)));
+        assert!(!base.logically_equivalent_names_and_types(&schema("t", "b", DataType::Int32)));
+
+        let error = base.has_equivalent_names_and_types(&DFSchema::empty()).unwrap_err();
+        assert_contains!(error.to_string(), "the schema length are not same");
+        let error =
+            base.has_equivalent_names_and_types(&schema("t", "a", DataType::Utf8)).unwrap_err();
+        assert_contains!(error.to_string(), "Expected field 'a' with type Int32");
+        base.has_equivalent_names_and_types(&schema("s", "a", DataType::Int32))
+    }
 }
