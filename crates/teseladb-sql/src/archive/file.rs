@@ -252,7 +252,7 @@ pub fn write_file(
     }
     writer.close().map_err(file_error)?;
 
-    let (min, max) = bounds_of(&batch);
+    let (min, max) = with_document_bounds(&rows, bounds_of(&batch));
     Ok(WrittenFile {
         bytes,
         rows: rows.len() as u64,
@@ -378,6 +378,52 @@ fn bounds_of(batch: &RecordBatch) -> (Document, Document) {
         }
     }
     (min, max)
+}
+
+/// `(min, max)`, the bounds of a file's columns, with those of each top-level field of the documents `rows` that
+/// has none there: a field the table's schema does not name, and every field of a collection whose schema is not
+/// known yet (the archive job writes its files with the schema the catalogue holds, none before a SQL statement
+/// sampled one). Without them a filter on such a field never rules the file out (025 FR-067). A field whose values
+/// do not all compare (two kinds of value, a NaN, an array, a subdocument) gets none, and nulls are left out: no
+/// condition on a value meets them. When a document does not read, the bounds stay those of the columns.
+fn with_document_bounds(
+    rows: &[ArchiveRow],
+    (min, max): (Document, Document),
+) -> (Document, Document) {
+    use std::collections::BTreeMap;
+    use teseladb_bson::Value;
+
+    let widen = |(lo, hi): (Value, Value), value: Value| -> Option<(Value, Value)> {
+        let below = super::prune::order(&value, &lo)?;
+        let above = super::prune::order(&value, &hi)?;
+        Some(match (below.is_lt(), above.is_gt()) {
+            (true, _) => (value, hi),
+            (_, true) => (lo, value),
+            _ => (lo, hi),
+        })
+    };
+    let mut fields: BTreeMap<String, Option<(Value, Value)>> = BTreeMap::new();
+    for row in rows {
+        let Ok(doc) = RawDoc::from_bytes(&row.doc) else { return (min, max) };
+        for (name, raw) in doc.iter() {
+            if min.get(name).is_some() {
+                continue;
+            }
+            let value = Value::from(raw);
+            if matches!(value, Value::Null) {
+                continue;
+            }
+            let bounds = match fields.remove(name) {
+                None => widen((value.clone(), value.clone()), value),
+                Some(known) => known.and_then(|known| widen(known, value)),
+            };
+            fields.insert(name.to_owned(), bounds);
+        }
+    }
+    fields.into_iter().fold((min, max), |(min, max), (name, bounds)| match bounds {
+        Some((lo, hi)) => (min.with(name.as_str(), lo), max.with(name.as_str(), hi)),
+        None => (min, max),
+    })
 }
 
 /// What the manifest entry of a file says of its content, which a read checks before it trusts the file's rows.
