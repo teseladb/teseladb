@@ -9,7 +9,7 @@ use crate::expr::planner::{PlannerResult, RawBinaryExpr, RawDictionaryExpr, RawF
 use teseladb_columns::datatypes::{DataType, TimeUnit};
 use teseladb_sqlparse::ast::{
     AccessExpr, BinaryOperator, CastFormat, CastKind, CeilFloorKind, DataType as SQLDataType,
-    DateTimeField, DictionaryField, Expr as SQLExpr, ExprWithAlias as SQLExprWithAlias, JsonPath,
+    DateTimeField, DictionaryField, Expr as SQLExpr, JsonPath,
     JsonPathElem, MapEntry, Spanned, StructField, Subscript, TrimWhereField, TypedString, Value,
     ValueWithSpan,
 };
@@ -210,18 +210,6 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         Span::try_from_sqlparser_span(visitor.span.unwrap_or_else(|| expr.span()))
     }
 
-    pub(crate) fn sql_expr_to_logical_expr_with_alias(
-        &self,
-        sql: SQLExprWithAlias,
-        schema: &DFSchema,
-        planner_context: &mut PlannerContext,
-    ) -> Result<Expr> {
-        let mut expr = self.sql_expr_to_logical_expr(sql.expr, schema, planner_context)?;
-        if let Some(alias) = sql.alias {
-            expr = expr.alias(alias.value);
-        }
-        Ok(expr)
-    }
     pub(crate) fn sql_expr_to_logical_expr(
         &self,
         sql: SQLExpr,
@@ -1594,27 +1582,6 @@ mod tests {
     test_stack_overflow!(test_stack_overflow_2048, 2048);
     test_stack_overflow!(test_stack_overflow_4096, 4096);
     test_stack_overflow!(test_stack_overflow_8192, 8192);
-    #[test]
-    fn test_sql_to_expr_with_alias() {
-        let schema = DFSchema::empty();
-        let mut planner_context = PlannerContext::default();
-
-        let expr_str = "SUM(int_col) as sum_int_col";
-
-        let dialect = Dialect;
-        let mut parser = Parser::new(&dialect).try_with_sql(expr_str).unwrap();
-        let sql_expr = parser.parse_expr_with_alias().unwrap();
-
-        let context_provider = TestContextProvider::new();
-        let sql_to_rel = SqlToRel::new(&context_provider);
-
-        let expr = sql_to_rel
-            .sql_expr_to_logical_expr_with_alias(sql_expr, &schema, &mut planner_context)
-            .unwrap();
-
-        assert!(matches!(expr, Expr::Alias(_)));
-    }
-
     #[test]
     fn test_parse_numbers_with_underscores() {
         use crate::common::ScalarValue::*;
