@@ -3569,6 +3569,10 @@ impl<'a> Parser<'a> {
                 Keyword::GRAPHVIZ => Ok(AnalyzeFormat::GRAPHVIZ),
                 Keyword::JSON => Ok(AnalyzeFormat::JSON),
                 Keyword::TREE => Ok(AnalyzeFormat::TREE),
+                // Not a keyword: the original's reader takes the word `indent` as a format.
+                Keyword::NoKeyword if w.value.eq_ignore_ascii_case("indent") => {
+                    Ok(AnalyzeFormat::INDENT)
+                }
                 _ => self.expected("fileformat", next_token),
             },
             _ => self.expected("fileformat", next_token),

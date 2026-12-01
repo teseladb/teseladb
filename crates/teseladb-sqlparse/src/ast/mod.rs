@@ -2998,6 +2998,8 @@ pub enum AnalyzeFormat {
     JSON,
     /// Tree-style explain output.
     TREE,
+    /// The plan as indented text, the original's default format.
+    INDENT,
 }
 
 /// Optional type constraint for `IS JSON`.
@@ -3050,6 +3052,7 @@ impl fmt::Display for AnalyzeFormat {
             AnalyzeFormat::JSON => "JSON",
 
             AnalyzeFormat::TREE => "TREE",
+            AnalyzeFormat::INDENT => "INDENT",
         })
     }
 }
