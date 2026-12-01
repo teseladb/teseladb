@@ -252,8 +252,10 @@ fn null_keys_dealt_among_the_stretches_do_not_keep_a_heavy_key_from_its_chunks()
     // 10,000 build rows of key 7, which no split divides. The null keys dealt in turn among the stretches of each
     // split land beside them too: counted as divided, the heavy rows would be written again at every level until the
     // nulls run out, instead of being joined in chunks after the first split.
+    // The left side is past the limit too, so that every kind of join spills whichever side it builds; two of its
+    // rows have key 7.
     let left: Vec<Option<i64>> =
-        (0..500).map(|i| Some(if i % 5 == 0 { 7 } else { i + 100 })).collect();
+        (0..10_000).map(|i| Some(i + 100)).chain([Some(7), None, Some(7)]).collect();
     let heavy: Vec<Option<i64>> = std::iter::repeat_n(Some(7), 10_000).collect();
     let with_nulls: Vec<Option<i64>> =
         heavy.iter().copied().chain(std::iter::repeat_n(None, 400)).collect();
