@@ -419,7 +419,9 @@ pub(crate) fn decode_page(
     let buffer = match decompressor {
         Some(decompressor) if can_decompress => {
             let uncompressed_page_size = usize::try_from(page_header.uncompressed_page_size)?;
-            if offset > buffer.len() || offset > uncompressed_page_size {
+            // `offset` is at most `uncompressed_page_size`: the v2 check above refuses level
+            // lengths past it.
+            if offset > buffer.len() {
                 return Err(general_err!("Invalid page header"));
             }
             let decompressed_size = uncompressed_page_size - offset;
@@ -876,9 +878,10 @@ impl<R: ChunkReader> PageReader for SerializedPageReader<R> {
                         self.physical_type,
                         self.decompressor.as_mut(),
                     )?;
+                    // A page that is not a data page is the dictionary page.
                     if page.is_data_page() {
                         *page_index += 1;
-                    } else if page.is_dictionary_page() {
+                    } else {
                         *require_dictionary = false;
                     }
                     page
@@ -1236,6 +1239,39 @@ mod tests {
         let err =
             decode_page(page, Bytes::from(vec![0u8; 4]), Type::INT32, codec.as_mut()).unwrap_err();
         assert!(err.to_string().contains("Invalid page header"), "{err}");
+    }
+
+    /// A page whose CRC does not match its bytes is refused; a matching CRC lets it through to the
+    /// checks of its header.
+    #[test]
+    fn a_page_whose_crc_does_not_match_its_bytes_is_refused() {
+        let bytes = Bytes::from(vec![1u8, 2, 3, 4]);
+        let crc = teseladb_hash::crc32(&bytes);
+
+        let mut wrong = header(PageType::DATA_PAGE, 4);
+        wrong.crc = Some(crc.wrapping_add(1) as i32);
+        let err = decode_page(wrong, bytes.clone(), Type::INT32, None).unwrap_err();
+        assert!(err.to_string().contains("Page CRC checksum mismatch"), "{err}");
+
+        let mut right = header(PageType::DATA_PAGE, 4);
+        right.crc = Some(crc as i32);
+        let err = decode_page(right, bytes, Type::INT32, None).unwrap_err();
+        assert!(err.to_string().contains("Missing V1 data page header"), "{err}");
+    }
+
+    /// A page header longer than the bytes left, or a page size that is negative or past them, is an
+    /// invalid page header; sizes within them pass.
+    #[test]
+    fn page_header_and_page_sizes_are_checked_against_the_bytes_left() {
+        assert!(verify_page_header_len(8, 8).is_ok());
+        let err = verify_page_header_len(9, 8).unwrap_err().to_string();
+        assert!(err.contains("Invalid page header"), "{err}");
+
+        assert!(verify_page_size(8, 16, 8).is_ok());
+        for (compressed, uncompressed) in [(-1, 16), (9, 16), (8, -1)] {
+            let err = verify_page_size(compressed, uncompressed, 8).unwrap_err().to_string();
+            assert!(err.contains("Invalid page header"), "{compressed} {uncompressed}: {err}");
+        }
     }
 
     #[test]
