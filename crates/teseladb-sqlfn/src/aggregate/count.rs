@@ -433,7 +433,8 @@ impl AggregateUDFImpl for Count {
 
     fn create_sliding_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
         if args.is_distinct {
-            let acc = SlidingDistinctCountAccumulator::try_new(args.return_field.data_type())?;
+            // Its state is a list of the distinct values: of the argument's type, not the count's.
+            let acc = SlidingDistinctCountAccumulator::try_new(args.expr_fields[0].data_type())?;
             Ok(Box::new(acc))
         } else {
             let acc = CountAccumulator::new();
