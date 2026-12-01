@@ -395,16 +395,76 @@ fn drain(
     panic!("no end")
 }
 
-/// Security review R54: the keys a local side notes are held until the files are read, and every local document of
-/// the files' keys is noted. They are charged to the statement's account, which ends the statement past its limit
-/// instead of holding memory nothing counts; the charge goes back when the union drops.
+/// What a probe that merges with a local side in key order was asked: the most keys of one question, and whether
+/// every question came ascending and distinct.
+#[derive(Debug, Default)]
+struct Asked {
+    questions: usize,
+    most_keys: usize,
+    in_order: bool,
+}
+
+/// A local side of sorted keys asked as the node's probe asks it: a cursor walked forward over the keys of each
+/// question, holding nothing between two questions but the side itself (which stands for the range's documents).
+#[derive(Debug)]
+struct Merging {
+    side: Vec<Vec<u8>>,
+    asked: Rc<std::cell::RefCell<Asked>>,
+}
+
+impl teseladb_sql::archive::union::LocalProbe for Merging {
+    fn holds(&mut self, keys: &[&[u8]]) -> teseladb_sqlplan::common::Result<Vec<bool>> {
+        let mut asked = self.asked.borrow_mut();
+        asked.questions += 1;
+        asked.most_keys = asked.most_keys.max(keys.len());
+        asked.in_order &= keys.windows(2).all(|pair| pair[0] < pair[1]);
+        let mut at =
+            self.side.partition_point(|k| k.as_slice() < keys.first().copied().unwrap_or(&[]));
+        Ok(keys
+            .iter()
+            .map(|key| {
+                while self.side.get(at).is_some_and(|k| k.as_slice() < *key) {
+                    at += 1;
+                }
+                self.side.get(at).is_some_and(|k| k.as_slice() == *key)
+            })
+            .collect())
+    }
+
+    fn holds_between(&mut self, low: &[u8], high: &[u8]) -> teseladb_sqlplan::common::Result<bool> {
+        let first = self.side.partition_point(|k| k.as_slice() < low);
+        Ok(self.side.get(first).is_some_and(|k| k.as_slice() <= high))
+    }
+}
+
+/// The `_id`s of `batches`, sorted.
+fn sorted_ids(batches: &[RecordBatch]) -> Vec<i64> {
+    let mut ids: Vec<i64> = batches
+        .iter()
+        .flat_map(|b| {
+            let ids = column(b, "_id");
+            ids.as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec()
+        })
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// Security review R54: the union holds no set of the local side's keys. The files' rows are merged in key order with
+/// the local side, a batch at a time: on a range with many local documents (10,000 new ones besides two written over
+/// released ones), each question asks at most a batch's keys, ascending, and the rows are those of the union that
+/// held the local keys in a set (the same oracle: every file row but the two keys, and the local documents).
 #[test]
-fn the_keys_a_local_side_notes_are_charged_to_the_statement() {
-    use teseladb_sqlexec::operator::{Inputs, Operator, StatementEnv, Step};
+fn a_union_merges_the_files_rows_with_the_local_side_in_key_order_without_holding_its_keys() {
+    use teseladb_sql::archive::union::{ReleasedUnion, SortedKeys};
     let (_, bytes, rows) = archived();
     let read = whole_read(&bytes, rows);
+    let store = store_of(bytes);
     let projection = [0_usize, 2, 3];
-    let union_of = |keys: &teseladb_sql::archive::union::LocalKeys| {
+    let mut side: Vec<Vec<u8>> = (0..10_000).map(|i| key(1_000_000 + i)).collect();
+    side.extend([key(37), key(55)]);
+    side.sort_unstable();
+    let union_with = |probe: Box<dyn teseladb_sql::archive::union::LocalProbe>| {
         let local = local(&[37, 55]);
         let mut decoder = BatchDecoder::new(table(), Some(&projection));
         for (_, doc) in &local {
@@ -412,33 +472,31 @@ fn the_keys_a_local_side_notes_are_charged_to_the_statement() {
         }
         let side = decoder.finish().unwrap();
         let source = teseladb_sqlexec::source::BatchSource::new(side.schema(), vec![side]);
-        let archive = ArchiveScan::new(vec![read.clone()], table(), Some(&projection), None);
-        teseladb_sql::archive::union::ReleasedUnion::new(Box::new(source), Rc::clone(keys), archive)
+        let archive = ArchiveScan::new(vec![read.clone()], table(), Some(&projection), None)
+            .with_local_probe(probe);
+        ReleasedUnion::new(Box::new(source), archive)
     };
-    // Many keys noted, as a range of many local documents inside the files' keys notes them.
-    let many: Vec<Vec<u8>> = (0..10_000).map(|i| format!("key-{i:08}").into_bytes()).collect();
-    let noted: usize = many.iter().map(|k| k.capacity()).sum();
-    let keys: teseladb_sql::archive::union::LocalKeys = Rc::new(std::cell::RefCell::new(many));
-    let mut union = union_of(&keys);
-    let account = teseladb_columns::account::MemoryAccount::new(noted / 2);
-    let env = StatementEnv::new(0, 0, account.clone());
-    let mut inputs = Inputs::new(0);
-    let mut budget = teseladb_sqlexec::budget::Budget::new(1 << 20);
+    let asked = Rc::new(std::cell::RefCell::new(Asked { in_order: true, ..Asked::default() }));
 
-    let step = union.step(&mut budget, &mut inputs, &env);
+    let merged = drain(
+        union_with(Box::new(Merging { side: side.clone(), asked: Rc::clone(&asked) })),
+        &store,
+    );
+    let with_a_set = drain(union_with(Box::new(SortedKeys::new(side))), &store);
 
-    assert!(matches!(step, Step::Failed(_)), "past the statement's limit");
-    assert!(account.used() >= noted, "{} bytes charged for {noted}", account.used());
-    drop(union);
-    assert_eq!(account.used(), 0, "the charge goes back with the union");
-    // Within the limit the union reads as before, its keys charged.
-    let few: teseladb_sql::archive::union::LocalKeys =
-        Rc::new(std::cell::RefCell::new(vec![key(37), key(55)]));
-    let roomy = teseladb_columns::account::MemoryAccount::new(usize::MAX);
-    let env = StatementEnv::new(0, 0, roomy.clone());
-    let mut union = union_of(&few);
-    assert!(matches!(union.step(&mut budget, &mut inputs, &env), Step::Output(_)));
-    assert!(roomy.used() > 0, "the noted keys count");
+    assert_eq!(
+        sorted_ids(&merged),
+        sorted_ids(&with_a_set),
+        "the same rows as the union with a key set"
+    );
+    let asked = asked.borrow();
+    assert!(asked.questions > 0, "the files' rows were merged with the local side");
+    assert!(asked.in_order, "each question in key order");
+    assert!(
+        asked.most_keys <= rows as usize,
+        "a question asks a batch's keys, not the local side's"
+    );
+    assert!(asked.most_keys < 10_000, "never as many as the local documents");
 }
 
 #[test]
@@ -448,22 +506,19 @@ fn a_union_reads_the_local_side_then_the_files_without_the_keys_it_gave() {
     let store = store_of(bytes);
     let local = local(&[37, 55]);
     let projection = [0_usize, 2, 3];
-    // The local side: its documents, noting the keys it gives.
+    // The local side: its documents; the files' scan asks it for the keys it gives.
     let mut decoder = BatchDecoder::new(table(), Some(&projection));
     for (_, doc) in &local {
         decoder.push_row(doc).unwrap();
     }
     let side = decoder.finish().unwrap();
     let schema = side.schema();
-    let keys: teseladb_sql::archive::union::LocalKeys =
-        Rc::new(std::cell::RefCell::new(local.iter().map(|(i, _)| key(*i)).collect()));
+    let keys =
+        teseladb_sql::archive::union::SortedKeys::new(local.iter().map(|(i, _)| key(*i)).collect());
     let source = teseladb_sqlexec::source::BatchSource::new(schema, vec![side]);
-    let archive = ArchiveScan::new(vec![read.clone()], table(), Some(&projection), None);
-    let union = teseladb_sql::archive::union::ReleasedUnion::new(
-        Box::new(source),
-        Rc::clone(&keys),
-        archive,
-    );
+    let archive = ArchiveScan::new(vec![read.clone()], table(), Some(&projection), None)
+        .with_local_probe(Box::new(keys));
+    let union = teseladb_sql::archive::union::ReleasedUnion::new(Box::new(source), archive);
 
     let batches = drain(union, &store);
 
@@ -482,5 +537,4 @@ fn a_union_reads_the_local_side_then_the_files_without_the_keys_it_gave() {
     let scores: Vec<ArrayRef> = batches.iter().map(|b| column(b, "score")).collect();
     let count = ids.len() as u64;
     assert_eq!(answer_of(count, &totals, &scores), scanned(&store, &read, &local));
-    assert!(keys.borrow().is_empty(), "the keys went to the scan of the files");
 }
