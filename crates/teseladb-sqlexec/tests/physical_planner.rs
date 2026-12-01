@@ -690,6 +690,96 @@ fn a_limit_over_a_window_sorts_only_the_rows_it_reads_as_the_original_limit_push
 }
 
 #[test]
+fn a_top_k_that_is_not_one_group_s_min_or_max_leaves_the_aggregation_unbounded() {
+    let catalogue = hits_catalogue();
+    for sql in [
+        // Two sort keys.
+        "SELECT UserID, max(EventTime) AS t FROM hits GROUP BY UserID ORDER BY t DESC, UserID LIMIT 10",
+        // A sort by a computed value of the aggregate.
+        "SELECT UserID, max(EventTime) + 1 AS t FROM hits GROUP BY UserID ORDER BY t DESC LIMIT 10",
+        // An aggregate with a filter.
+        "SELECT UserID, max(EventTime) FILTER (WHERE ResolutionWidth > 5) AS t FROM hits GROUP BY UserID \
+         ORDER BY t DESC LIMIT 10",
+        // Two groups.
+        "SELECT UserID, SearchPhrase, max(EventTime) AS t FROM hits GROUP BY UserID, SearchPhrase \
+         ORDER BY t DESC LIMIT 10",
+        // Two aggregates.
+        "SELECT UserID, max(EventTime) AS t, count(*) FROM hits GROUP BY UserID ORDER BY t DESC LIMIT 10",
+        // A sort by the group in a top-k of the group's maximum.
+        "SELECT UserID, max(EventTime) AS t FROM hits GROUP BY UserID ORDER BY UserID DESC LIMIT 10",
+    ] {
+        let plan = catalogue.physical(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert!(aggregates(&plan).iter().all(|spec| spec.limit.is_none()), "{sql}:\n{plan}");
+        assert_eq!(catalogue.rows(sql).len(), 10, "{sql}");
+    }
+    // The top-k of a grouped maximum gives what a sort of every group gives, cut.
+    let bounded = "SELECT UserID, max(EventTime) AS t FROM hits GROUP BY UserID ORDER BY t DESC LIMIT 10";
+    let whole = "SELECT UserID, max(EventTime) AS t FROM hits GROUP BY UserID ORDER BY t DESC";
+    let all = catalogue.rows(whole);
+    assert_eq!(catalogue.rows(bounded), all[..10].to_vec());
+}
+
+#[test]
+fn a_limit_of_no_rows_bounds_no_distinct_aggregation_and_gives_no_rows() {
+    let catalogue = hits_catalogue();
+    let sql = "SELECT DISTINCT SearchPhrase FROM hits LIMIT 0";
+    let plan = catalogue.physical(sql).expect("a plan");
+    assert!(aggregates(&plan).iter().all(|spec| spec.limit.is_none()), "{plan}");
+    assert!(catalogue.rows(sql).is_empty());
+}
+
+#[test]
+fn a_limit_over_windows_keeps_the_rows_their_functions_read_past_it_or_every_row() {
+    let catalogue = hits_catalogue();
+    let frame = "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW";
+    let cases = [
+        // `lead` by 3 reads three rows past the limit.
+        (
+            format!(
+                "SELECT EventTime, lead(UserID, 3) OVER (ORDER BY EventTime {frame}), \
+                 row_number() OVER (ORDER BY EventTime {frame}) FROM hits LIMIT 10"
+            ),
+            Some(13),
+        ),
+        // `ntile` needs the whole partition.
+        (format!("SELECT EventTime, ntile(4) OVER (ORDER BY EventTime {frame}) FROM hits LIMIT 10"), None),
+        // A frame to the end of the partition.
+        (
+            "SELECT EventTime, sum(UserID) OVER (ORDER BY EventTime ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) \
+             FROM hits LIMIT 10"
+                .to_owned(),
+            None,
+        ),
+        // A `GROUPS` frame.
+        (
+            "SELECT EventTime, count(*) OVER (ORDER BY EventTime GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) \
+             FROM hits LIMIT 10"
+                .to_owned(),
+            None,
+        ),
+        // A limit under a projection over the windows.
+        (
+            format!(
+                "SELECT t + 1 FROM (SELECT EventTime AS t, sum(UserID) OVER (ORDER BY EventTime {frame}) AS s \
+                 FROM hits) AS w LIMIT 5"
+            ),
+            Some(5),
+        ),
+    ];
+    for (sql, fetch) in cases {
+        let plan = catalogue.physical(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(sort_fetches(&plan), vec![fetch], "{sql}:\n{plan}");
+        // The rows are those of the statement without the limit, cut.
+        let whole = sql.replace(" LIMIT 10", " ORDER BY 1").replace(" LIMIT 5", " ORDER BY 1");
+        let limit = if sql.ends_with("LIMIT 5") { 5 } else { 10 };
+        let rows = catalogue.rows(&sql);
+        assert_eq!(rows.len(), limit, "{sql}");
+        let all = catalogue.rows(&whole);
+        assert!(rows.iter().all(|row| all.contains(row)), "{sql}: {rows:?}");
+    }
+}
+
+#[test]
 fn a_node_without_an_operator_gives_its_error() {
     let catalogue = Catalogue::operators();
     let recursive = "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3) SELECT n FROM t";
