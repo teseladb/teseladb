@@ -3089,16 +3089,15 @@ mod tests {
         c.logic(1).routes = Some(routes.clone());
         c.run_until(|_| routes.sql_frames());
         let applied = |c: &mut Cluster| c.logic(1).group0().map(|sm| sm.applied);
-        // A tick in which Group 0 applied nothing: the flag a worker reads stays as it was put.
-        c.run_until(|c| {
-            let before = applied(c);
-            routes.publish_sql_frames(false);
-            c.step();
-            let idle = applied(c) == before;
-            idle && !routes.sql_frames()
-        });
+        // A sync at the index the flags were published at leaves the flag a worker reads as it was put. The syncs are
+        // called here, between two steps: a step whose Group 0 applies nothing is not certain while the node's own
+        // proposals (liveness, versions, ranges) go on, and a step's applies land after its tick's sync.
+        c.logic(1).sync_cluster_flags();
         let at = applied(&mut c);
         assert_eq!(c.logic(1).flags_at, at);
+        routes.publish_sql_frames(false);
+        c.logic(1).sync_cluster_flags();
+        assert!(!routes.sql_frames(), "a sync at the same index published the flags again");
         let (tx, rx) = channel();
         let set = CatalogReq::SetSetting { key: b"probe".to_vec(), value: b"1".to_vec() };
         let now = c.now;
