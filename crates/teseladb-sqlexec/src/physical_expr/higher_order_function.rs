@@ -472,7 +472,6 @@ mod tests {
     use crate::physical_expr::HigherOrderFunctionExpr;
     use crate::physical_expr::create_physical_expr;
     use crate::physical_expr::expressions::Column;
-    use crate::physical_expr::expressions::NoOp;
     use crate::physical_expr::expressions::lambda;
     use crate::physical_expr::expressions::not;
     use teseladb_columns::array::RecordBatchOptions;
@@ -659,15 +658,14 @@ mod tests {
 
         let hof = HigherOrderFunctionExpr::try_new_with_schema(
             fun,
-            vec![Rc::new(NoOp::new())],
+            vec![forty_two()],
             &Schema::empty(),
             Rc::new(ConfigOptions::new()),
         )
         .unwrap();
 
-        let result = Rc::new(hof)
-            .with_new_children(vec![lambda(["a"], Rc::new(NoOp::new())).unwrap()])
-            .unwrap_err();
+        let result =
+            Rc::new(hof).with_new_children(vec![lambda(["a"], forty_two()).unwrap()]).unwrap_err();
 
         assert_contains!(
             result.to_string(),
@@ -721,5 +719,193 @@ mod tests {
         // a + v; k's sentinel (-1000) must not leak into the result.
         let expected = Int32Array::from(vec![11, 22, 33]);
         assert_eq!(result.as_ref(), &expected);
+    }
+
+    fn forty_two() -> Rc<dyn PhysicalExpr> {
+        Rc::new(Literal::new(ScalarValue::Int32(Some(42))))
+    }
+
+    fn column_a() -> Rc<dyn PhysicalExpr> {
+        Rc::new(Column::new("a", 0))
+    }
+
+    fn column_a_schema() -> Schema {
+        Schema::new(vec![Field::new("a", DataType::Int32, true)])
+    }
+
+    fn three_rows() -> RecordBatch {
+        RecordBatch::try_new(
+            Rc::new(column_a_schema()),
+            vec![Rc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef],
+        )
+        .unwrap()
+    }
+
+    fn mock(volatility: Volatility) -> Rc<HigherOrderUDF> {
+        Rc::new(HigherOrderUDF::new_from_impl(MockHigherOrderUDF {
+            signature: HigherOrderSignature::variadic_any(volatility),
+        }))
+    }
+
+    fn mock_over(
+        fun: Rc<HigherOrderUDF>,
+        args: Vec<Rc<dyn PhysicalExpr>>,
+        config_options: ConfigOptions,
+    ) -> HigherOrderFunctionExpr {
+        HigherOrderFunctionExpr::try_new_with_schema(
+            fun,
+            args,
+            &column_a_schema(),
+            Rc::new(config_options),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn debug_sql_and_accessors_describe_the_call() {
+        let expr = mock_over(
+            mock(Volatility::Stable),
+            vec![column_a(), lambda(["v"], forty_two()).unwrap()],
+            ConfigOptions::new(),
+        );
+        let debug = format!("{expr:?}");
+        assert!(debug.contains("<FUNC>") && debug.contains("lambda_positions: [1]"), "{debug}");
+        assert_eq!(
+            teseladb_sqlplan::physical_common::physical_expr::fmt_sql(&expr).to_string(),
+            "mock_function(a, (v) -> 42)"
+        );
+        assert_eq!(expr.args().len(), 2);
+        assert_eq!(expr.return_type(), &DataType::Int32);
+        assert!(expr.nullable());
+        assert_eq!(expr.config_options().entries().len(), ConfigOptions::new().entries().len());
+    }
+
+    #[test]
+    fn calls_are_equal_when_function_arguments_and_options_are() {
+        use std::hash::BuildHasher;
+        let hasher = teseladb_hash::Keyed::new(0);
+
+        let fun = mock(Volatility::Stable);
+        let expr = mock_over(Rc::clone(&fun), vec![column_a()], ConfigOptions::new());
+        let same = mock_over(Rc::clone(&fun), vec![column_a()], ConfigOptions::new());
+        assert!(PartialEq::eq(&expr, &expr));
+        assert!(expr == same);
+        assert_eq!(hasher.hash_one(&expr), hasher.hash_one(&same));
+
+        assert!(
+            expr != mock_over(mock(Volatility::Volatile), vec![column_a()], ConfigOptions::new())
+        );
+        assert!(expr != mock_over(Rc::clone(&fun), vec![forty_two()], ConfigOptions::new()));
+        let mut zoned = ConfigOptions::new();
+        zoned.execution.time_zone = Some("UTC".parse().unwrap());
+        assert!(expr != mock_over(fun, vec![column_a()], zoned));
+    }
+
+    #[test]
+    fn new_children_must_keep_the_count_and_the_lambda_positions() {
+        let fun = mock(Volatility::Stable);
+        let expr = Rc::new(mock_over(
+            Rc::clone(&fun),
+            vec![lambda(["v"], forty_two()).unwrap()],
+            ConfigOptions::new(),
+        ));
+
+        let err = Rc::clone(&expr).with_new_children(vec![forty_two(), forty_two()]).unwrap_err();
+        assert_contains!(err.to_string(), "expects exactly 1 child, got 2");
+
+        let err = Rc::clone(&expr).with_new_children(vec![forty_two()]).unwrap_err();
+        assert_contains!(err.to_string(), "unable to unwrap lambda");
+
+        // A lambda inside another higher-order call is that call's, not this one's.
+        let nested: Rc<dyn PhysicalExpr> = Rc::clone(&expr) as Rc<dyn PhysicalExpr>;
+        let err = expr.with_new_children(vec![not(nested).unwrap()]).unwrap_err();
+        assert_contains!(err.to_string(), "unable to unwrap lambda");
+    }
+
+    #[test]
+    fn a_lambda_with_more_parameters_than_the_function_offers_is_an_error() {
+        let expr = mock_over(
+            mock(Volatility::Stable),
+            vec![lambda(["a", "b", "c"], forty_two()).unwrap()],
+            ConfigOptions::new(),
+        );
+        let err = expr.evaluate(&three_rows()).unwrap_err();
+        assert_contains!(
+            err.to_string(),
+            "lambda defined 3 params but higher-order function support only 2"
+        );
+    }
+
+    #[test]
+    fn more_lambdas_than_parameter_lists_is_an_error() {
+        let expr = mock_over(
+            mock(Volatility::Stable),
+            vec![lambda(["a"], forty_two()).unwrap(), lambda(["b"], forty_two()).unwrap()],
+            ConfigOptions::new(),
+        );
+        let err = expr.evaluate(&three_rows()).unwrap_err();
+        assert_contains!(
+            err.to_string(),
+            "mock_function invocation defined 2 but lambda_parameters returned only 1"
+        );
+    }
+
+    /// Gives an array of `rows` sevens whatever its arguments.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct FixedRowsHigherOrderUDF {
+        signature: HigherOrderSignature,
+        rows: usize,
+    }
+
+    impl HigherOrderUDFImpl for FixedRowsHigherOrderUDF {
+        fn name(&self) -> &str {
+            "fixed_rows"
+        }
+
+        fn signature(&self) -> &HigherOrderSignature {
+            &self.signature
+        }
+
+        fn lambda_parameters(
+            &self,
+            _step: usize,
+            _fields: &[ValueOrLambda<FieldRef, Option<FieldRef>>],
+        ) -> Result<LambdaParametersProgress> {
+            Ok(LambdaParametersProgress::Complete(vec![]))
+        }
+
+        fn return_field_from_args(&self, _args: HigherOrderReturnFieldArgs) -> Result<FieldRef> {
+            Ok(Rc::new(Field::new("", DataType::Int32, true)))
+        }
+
+        fn invoke_with_args(&self, _args: HigherOrderFunctionArgs) -> Result<ColumnarValue> {
+            Ok(ColumnarValue::Array(Rc::new(Int32Array::from(vec![7; self.rows]))))
+        }
+    }
+
+    fn fixed_rows(rows: usize, arg: Rc<dyn PhysicalExpr>) -> HigherOrderFunctionExpr {
+        let fun = Rc::new(HigherOrderUDF::new_from_impl(FixedRowsHigherOrderUDF {
+            signature: HigherOrderSignature::variadic_any(Volatility::Immutable),
+            rows,
+        }));
+        mock_over(fun, vec![arg], ConfigOptions::new())
+    }
+
+    #[test]
+    fn one_row_from_scalar_arguments_is_a_scalar_and_other_counts_are_errors() {
+        let ColumnarValue::Scalar(value) =
+            fixed_rows(1, forty_two()).evaluate(&three_rows()).unwrap()
+        else {
+            panic!("one row from scalar arguments is a scalar");
+        };
+        assert_eq!(value, ScalarValue::Int32(Some(7)));
+
+        for expr in [fixed_rows(1, column_a()), fixed_rows(2, forty_two())] {
+            let err = expr.evaluate(&three_rows()).unwrap_err();
+            assert_contains!(
+                err.to_string(),
+                "higher-order function fixed_rows returned a different number of rows than expected"
+            );
+        }
     }
 }
