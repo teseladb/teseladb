@@ -36,6 +36,8 @@ targets=(
   "teseladb-sqlexec exchange_fuzz"
   "teseladb-sqlexec fragment_fuzz"
   "teseladb-sqlexec stage_spec_fuzz"
+  "teseladb-sqlexec exchange_marks_fuzz"
+  "teseladb-sqlexec counters_fuzz"
   "teseladb-io sql_frames_fuzz"
   "teseladb-sql syntax_fuzz"
   "teseladb-sql vars_fuzz"
