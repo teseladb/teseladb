@@ -190,6 +190,52 @@ fn a_heavy_key_on_either_side_is_joined_in_chunks_without_passing_the_limit() {
     assert_joins_under_the_limit("heavy key", &left, &right);
 }
 
+/// A statement whose memory account fails past `limit` bytes, with the operators' own limit far above it.
+fn statement_limited(limit: usize) -> StatementEnv {
+    StatementEnv::new(
+        1_700_000_000_000_000,
+        42,
+        teseladb_columns::account::MemoryAccount::new(limit),
+    )
+}
+
+#[test]
+fn a_build_side_past_the_statements_limit_spills_and_gives_the_rows_of_a_run_without_a_limit() {
+    // The operator's limit (100 MB) is never reached: only the statement's limit makes the join spill.
+    let left: Vec<Option<i64>> = (0..20_000_i64).map(|i| Some(i * 7 % 15_000)).collect();
+    let right: Vec<Option<i64>> = (0..20_000_i64).map(|i| Some(i * 3 % 15_000)).collect();
+    let what = "statement limit";
+    let (whole, _) =
+        run(&env(), &mut join(JoinType::Inner, &left, &right, BuildSide::Right, false), None, what);
+    let tight = statement_limited(256 << 10);
+    for units in BUDGETS {
+        let (out, spilled) = run(
+            &tight,
+            &mut join(JoinType::Inner, &left, &right, BuildSide::Right, false),
+            units,
+            what,
+        );
+        assert!(spilled, "{units:?} units: nothing was spilled");
+        assert_eq!(pairs(&out, false), pairs(&whole, false), "{units:?} units");
+    }
+}
+
+#[test]
+fn a_statement_past_its_limit_with_nothing_left_to_spill_ends_with_146() {
+    // The statement's memory is taken by others: whatever the join spills, it stays past the limit.
+    let left: Vec<Option<i64>> = (0..2_000_i64).map(Some).collect();
+    let right: Vec<Option<i64>> = (0..2_000_i64).map(Some).collect();
+    let tight = statement_limited(64 << 10);
+    tight.memory.add(1 << 20);
+    let mut node = join(JoinType::Inner, &left, &right, BuildSide::Right, false);
+
+    let error = Driver::new(&tight, Budget::unlimited)
+        .run(&mut node)
+        .expect_err("past the statement's limit");
+
+    assert_eq!(teseladb_sqlexec::error::code_of(&error), Some(146), "{error}");
+}
+
 /// The bytes the join of `left` and `right`, building its right side under the limit [`LIMIT`], writes to the
 /// temporary store.
 fn spilled_bytes(left: &[Option<i64>], right: &[Option<i64>]) -> u64 {

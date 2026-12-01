@@ -12,7 +12,7 @@
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use teseladb_columns::account::Charge;
+use teseladb_columns::account::{Charge, MemoryError};
 use teseladb_columns::array::{Array, ArrayRef, BooleanArray, UInt32Array, new_null_array};
 use teseladb_columns::compute::select::coalesce::BatchCoalescer;
 use teseladb_columns::compute::{interleave_record_batch, take_record_batch};
@@ -449,6 +449,11 @@ impl HashJoin {
                                 ));
                             }
                         }
+                        // The statement's memory is weighed once a whole batch is in, as the aggregation weighs it:
+                        // what spills does not depend on where the budget cut the steps.
+                        if self.pending.is_none() {
+                            self.relieve_statement(env)?;
+                        }
                     } else if let Some(at) = self.probe(&slice, None, budget, None)? {
                         self.resume = Some((slice, None, at));
                     }
@@ -553,6 +558,26 @@ impl HashJoin {
     fn hold_outside(&mut self, env: &StatementEnv) {
         let bytes = self.outside_bytes();
         self.outside.hold(&env.memory, bytes);
+    }
+
+    /// Spills the largest partitions of the build side while the statement's memory is under pressure (FR-034), as
+    /// the aggregation, the sort and the window operator relieve it. Past the statement's limit with nothing left to
+    /// spill the statement ends with `ExceededMemoryLimit` (146); at the part's ceiling the join goes on, since
+    /// other statements give their memory back. Only the build side is weighed so: a spilled stretch read back holds
+    /// at most the operator's limit, and the rows the join gives are held by the operators that read them, which
+    /// splitting a stretch again would not give back.
+    fn relieve_statement(&mut self, env: &StatementEnv) -> Result<()> {
+        loop {
+            self.hold_outside(env);
+            let Err(pressure) = env.memory.check() else { return Ok(()) };
+            if self.spill_largest(env)? {
+                continue;
+            }
+            return match pressure {
+                refused @ MemoryError::StatementLimit { .. } => Err(error::from_memory(&refused)),
+                _ => Ok(()),
+            };
+        }
     }
 }
 
