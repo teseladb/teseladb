@@ -284,6 +284,8 @@ pub(crate) struct ArchivePlan {
     /// The backend of its local side once [`ArchivePlan::local_read`] or [`ArchivePlan::local_count`] made it: the
     /// probe of the files' scan reads with it after the local side.
     backend: Option<SharedBackend>,
+    /// The span of the fragment whose piece the plan reads: a row group inside it is answered whole by one piece.
+    fragment: (Vec<u8>, Vec<u8>),
 }
 
 /// The manifest of the collection of `spec`, from this node's catalogue.
@@ -363,7 +365,8 @@ pub(crate) fn archive_plan(
         return Ok(None);
     }
     let side = LocalSide { released };
-    Ok(Some(ArchivePlan { side, files, store, stored, pruned, backend: None }))
+    let fragment = (spec.scan.start.clone(), spec.scan.end.clone());
+    Ok(Some(ArchivePlan { side, files, store, stored, pruned, backend: None, fragment }))
 }
 
 impl ArchivePlan {
@@ -408,7 +411,7 @@ impl ArchivePlan {
     ) -> Box<dyn Operator> {
         let mut archive = ArchiveScan::new(self.files, Rc::clone(schema), None, prefilter);
         if let Some(statistics) = statistics {
-            archive = archive.with_statistics(statistics);
+            archive = archive.with_statistics(statistics).with_fragment_span(self.fragment.clone());
         }
         // The files' rows are merged in key order with the local side, which the probe reads after it: no key of it
         // is held (security review R54). Without the local side's backend no row of a file could be told apart from
