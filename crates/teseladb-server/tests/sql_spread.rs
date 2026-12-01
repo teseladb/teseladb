@@ -350,6 +350,8 @@ fn a_node_that_runs_a_stage_falls_mid_statement_and_the_cut_opened_again_gives_t
             (rows(&mut c, &sql).as_ref() == Ok(&want)).then_some(())
         });
     }
+    // The cut's partitions span a held node: its ranges were cut and moved over the nodes after the load.
+    wait_spread(&mut c, TOP_CUSTOMERS, |cores| nodes_of(cores) >= 2);
     let reopened = sql_status(&mut c, "cutsReopened");
     let port = first.client_port();
     let statement = std::thread::spawn(move || rows(&mut Client::new(&port), TOP_CUSTOMERS));
@@ -460,6 +462,33 @@ fn load(node: &impl ClientPort) {
         let r = c.run(DB, insert);
         assert!(ok(&r), "{r:?}");
     }
+    wait_spread(&mut c, MANY_GROUPS, |cores| cores.len() >= 2);
+}
+
+/// Waits until the cut of `sql` has a keyed stage whose partitions (`cores`, each `{node, core}`) pass `spread`.
+/// A collection's ranges are cut by partition and moved over the node's cores a moment after its load ("a range asks
+/// to be cut", "a range leaves this core" in the node's log), not as it is created: a statement right after the load
+/// reads one range on one core, its fragments run there and no keyed stage opens (no two cores hold its ranges).
+#[cfg(target_os = "linux")]
+fn wait_spread(c: &mut Client, sql: &str, spread: impl Fn(&[Value]) -> bool) {
+    common::until("the collection's ranges spread over the cores", || {
+        let r = explain(c, sql, "queryPlanner");
+        stages_running(&r, "partitioned")
+            .iter()
+            .any(|stage| spread(values(stage, "cores")))
+            .then_some(())
+    });
+}
+
+/// The distinct nodes among the partitions `cores` (each `{node, core}`) of an `EXPLAIN` stage.
+#[cfg(target_os = "linux")]
+fn nodes_of(cores: &[Value]) -> usize {
+    cores
+        .iter()
+        .filter_map(|core| as_doc(core).get("node").cloned())
+        .map(|node| format!("{node:?}"))
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
 }
 
 #[cfg(target_os = "linux")]

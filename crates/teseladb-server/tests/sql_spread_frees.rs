@@ -46,6 +46,15 @@ fn statements_spread_over_the_cores_of_a_node_free_no_memory_another_shard_owns(
             Document::new().with("insert", "events").with("documents", docs(from..from + 500));
         assert!(ok(&c.run(DB, insert)));
     }
+    // The collection's ranges are cut by partition and moved over the cores a moment after the load, not as it is
+    // created: until then a statement reads one range on one core. A keyed stage opens once two cores hold them.
+    common::until("the collection's ranges spread over the cores", || {
+        let keyed = teseladb_server::sql_dist::keyed_stages();
+        let sql = "SELECT _id % 97 AS g, count(*) AS n FROM events GROUP BY _id % 97";
+        let r = c.run(DB, Document::new().with("sql", sql).with("batchSize", 100_000));
+        assert!(ok(&r), "{sql}: {r:?}");
+        (teseladb_server::sql_dist::keyed_stages() > keyed).then_some(())
+    });
     let admin = node.admin_addr().expect("the admin port").to_string();
     let statements = [
         "SELECT count(*) AS n, sum(v) AS s FROM events",
