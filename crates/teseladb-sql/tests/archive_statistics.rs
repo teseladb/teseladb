@@ -416,6 +416,45 @@ fn a_row_group_across_two_pieces_of_a_fragment_is_answered_once_by_the_piece_of_
 }
 
 #[test]
+fn a_scan_with_a_filter_or_a_column_its_statistics_do_not_give_reads_every_row_group() {
+    let (_, bytes, rows) = archived();
+    let read = whole_read(&bytes, rows);
+    let store = store_of(bytes);
+    let read_rows =
+        |out: &archive_support::Run| out.batches.iter().map(|b| b.num_rows() as u64).sum::<u64>();
+    // A filter decides row by row: no row group is answered, and none counts as refused.
+    let filter = Document::new().with("total", Document::new().with("$gte", -1_000_000_i64));
+    let filtered = ArchiveScan::new(vec![read.clone()], table(), Some(&[2]), Some(filter))
+        .with_statistics(ArchiveStatistics::default());
+    let out = run(filtered, &store);
+    assert!(out.error.is_none(), "{:?}", out.error);
+    assert_eq!(out.stats.row_groups_answered, 0);
+    assert_eq!((out.stats.refused_rows, out.stats.refused_batch), (0, 0));
+    assert_eq!(read_rows(&out), rows);
+    // Statistics of no column for an output of one: each row group's answer has no batch, and it is read.
+    let counting_one = ArchiveScan::new(vec![read], table(), Some(&[2]), None)
+        .with_statistics(ArchiveStatistics::default());
+    let out = run(counting_one, &store);
+    assert!(out.error.is_none(), "{:?}", out.error);
+    assert_eq!((out.stats.row_groups_answered, out.stats.refused_batch), (0, 6));
+    assert_eq!(read_rows(&out), rows);
+}
+
+#[test]
+fn a_piece_of_a_fragment_without_an_end_answers_the_row_groups_from_its_start() {
+    let (_, bytes, rows) = archived();
+    let store = store_of(bytes.clone());
+    let read = FileRead { rows: Some(rows), ..read_of("f", bytes.len(), (b"k", b"")) };
+    let scan = ArchiveScan::new(vec![read], table(), Some(&[]), None)
+        .with_statistics(ArchiveStatistics::default())
+        .with_fragment_span((b"k".to_vec(), Vec::new()));
+    let out = run(scan, &store);
+    assert!(out.error.is_none(), "{:?}", out.error);
+    assert_eq!(out.stats.row_groups_answered, 6);
+    assert_eq!(out.batches.iter().map(|b| b.num_rows() as u64).sum::<u64>(), rows);
+}
+
+#[test]
 fn row_groups_a_read_takes_only_in_part_are_read() {
     let (_, bytes, rows) = archived();
     // The read's keys start inside row group 1 and end inside row group 4.
