@@ -18,7 +18,6 @@
 use crate::format::arrow::array_reader::ArrayReader;
 use crate::format::errors::{ParquetError, Result};
 use crate::format::file::metadata::{ParquetMetaData, RowGroupMetaData};
-use std::any::Any;
 use std::rc::Rc;
 use teseladb_columns::array::{ArrayRef, Int64Array};
 use teseladb_columns::hash_table::HashMap;
@@ -152,10 +151,6 @@ impl ArrayReader for RowGroupIndexReader {
                 Ok((remaining_indices.by_ref()).take(num_records).count())
             }
         }
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 
     fn get_data_type(&self) -> &DataType {

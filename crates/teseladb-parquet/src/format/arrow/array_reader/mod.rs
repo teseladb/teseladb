@@ -18,7 +18,6 @@
 //! Logic for reading into arrow arrays: [`ArrayReader`] and [`RowGroups`]
 
 use crate::format::errors::Result;
-use std::any::Any;
 use std::rc::Rc;
 use teseladb_columns::array::ArrayRef;
 use teseladb_columns::schema::DataType as ArrowType;
@@ -89,10 +88,6 @@ pub use struct_array::StructArrayReader;
 /// Data can either be read in batches using [`ArrayReader::next_batch`] or
 /// incrementally using [`ArrayReader::read_records`] and [`ArrayReader::skip_records`].
 pub trait ArrayReader {
-    // TODO: this function is never used, and the trait is not public. Perhaps this should be
-    // removed.
-    fn as_any(&self) -> &dyn Any;
-
     /// Returns the arrow type of this array reader.
     fn get_data_type(&self) -> &ArrowType;
 

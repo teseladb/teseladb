@@ -29,7 +29,6 @@ use crate::format::encodings::decoding::{Decoder, DeltaBitPackDecoder};
 use crate::format::errors::{ParquetError, Result};
 use crate::format::schema::types::ColumnDescPtr;
 use crate::format::util::utf8::check_valid_utf8;
-use std::any::Any;
 use teseladb_columns::array::{ArrayRef, builder::make_view};
 use teseladb_columns::buffer::Buffer;
 use teseladb_columns::data::ByteView;
@@ -96,10 +95,6 @@ impl ByteViewArrayReader {
 }
 
 impl ArrayReader for ByteViewArrayReader {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn get_data_type(&self) -> &ArrowType {
         &self.data_type
     }
