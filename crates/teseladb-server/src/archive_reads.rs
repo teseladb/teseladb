@@ -610,10 +610,10 @@ mod tests {
             .run(Op::Put { key: "c/1/pooled.parquet".into(), body: written.bytes.clone() })
             .unwrap();
         let files = ArchiveFiles::new(ArchiveConfig { url, ..ArchiveConfig::default() });
-        let stored = written.bytes.len() as u64;
+        let stored = Stored::of(&released("c/1/pooled.parquet", &written));
 
         for offset in 0..10_u64 {
-            let bytes = files.range("c/1/pooled.parquet", (offset, 4, stored), false).unwrap();
+            let bytes = files.range("c/1/pooled.parquet", (offset, 4), stored, false).unwrap();
             assert_eq!(bytes.len(), 4);
         }
         crate::archive_reads::forget();
