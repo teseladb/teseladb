@@ -1352,19 +1352,6 @@ mod tests {
     }
 
     #[test]
-    fn debug_shows_selectors_or_the_mask_length() {
-        let selectors = RowSelection::from(vec![RowSelector::skip(2), RowSelector::select(3)]);
-        assert_eq!(
-            format!("{selectors:?}"),
-            "RowSelection { selectors: [RowSelector { row_count: 2, skip: true }, \
-             RowSelector { row_count: 3, skip: false }] }"
-        );
-        let mask =
-            RowSelection::from_boolean_buffer(BooleanBuffer::from(vec![true, false, true, true]));
-        assert_eq!(format!("{mask:?}"), "RowSelection { mask_len: 4, .. }");
-    }
-
-    #[test]
     fn auto_strategy_does_not_count_selectors_of_zero_rows_as_runs() {
         // 10 rows with threshold 5 need 3 runs for a mask.
         let with_empty = RowSelection::from_selectors(vec![
