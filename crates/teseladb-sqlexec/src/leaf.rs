@@ -655,3 +655,42 @@ fn spread_join(
     let node = joined.instantiate_over(children, leaves)?;
     Ok((counted(node, &plan.op, counting), targets))
 }
+
+#[cfg(test)]
+mod tests {
+    use teseladb_columns::datatypes::{DataType, Field};
+    use teseladb_sqlfn::aggregate::sum::sum_udaf;
+
+    use super::*;
+    use crate::physical_expr::aggregate::AggregateExprBuilder;
+
+    #[test]
+    fn a_reversed_aggregate_is_refused_as_not_supported_and_a_plain_one_travels() -> Result<()> {
+        let schema: SchemaRef = Rc::new(Schema::new(vec![Field::new("v", DataType::Int64, true)]));
+        let value: Rc<dyn PhysicalExpr> = Rc::new(Column::new("v", 0));
+        let build = |reversed: bool| {
+            let builder = AggregateExprBuilder::new(sum_udaf(), vec![Rc::clone(&value)])
+                .schema(Rc::clone(&schema))
+                .alias("s");
+            let builder = if reversed { builder.reversed() } else { builder };
+            builder.build()
+        };
+        let error = aggregate_spec(&build(true)?, None, &schema).expect_err("reversed");
+        assert_eq!(crate::error::code_of(&error), Some(crate::error::COMMAND_NOT_SUPPORTED));
+        let plain = aggregate_spec(&build(false)?, None, &schema)?;
+        assert_eq!((plain.function.as_str(), plain.name.as_str()), ("sum", "s"));
+        assert_eq!(plain.args, vec![ExprSpec::Column("v".into())]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_column_a_projection_below_does_not_give_cannot_go_through_it() {
+        let below: Vec<(Rc<dyn PhysicalExpr>, String)> =
+            vec![(Rc::new(Column::new("a", 0)), "x".to_owned())];
+        let given: Rc<dyn PhysicalExpr> = Rc::new(Column::new("x", 0));
+        let missing: Rc<dyn PhysicalExpr> = Rc::new(Column::new("y", 1));
+        let through_given = through(&given, &below).expect("x is given");
+        assert_eq!(through_given.to_string(), "a@0");
+        assert!(through(&missing, &below).is_none());
+    }
+}

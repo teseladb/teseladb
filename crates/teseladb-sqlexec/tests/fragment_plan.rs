@@ -145,6 +145,29 @@ fn find_scans(plan: &PhysicalPlan, out: &mut Vec<teseladb_sqlexec::physical_plan
 }
 
 #[test]
+fn the_operators_of_a_scan_s_fragments_are_its_reader_and_the_filter_they_carry() {
+    use teseladb_sqlexec::leaf::scan_operators;
+    let catalogue = Catalogue::operators();
+    for (sql, filtered) in [
+        ("SELECT _id, qty FROM events WHERE qty > 6", true),
+        ("SELECT _id FROM events WHERE random() < 2", false),
+    ] {
+        let plan = catalogue.physical(sql).expect("planned");
+        let mut scans = Vec::new();
+        find_scans(&plan, &mut scans);
+        let [scan] = scans.as_slice() else { panic!("one scan in\n{plan}") };
+        let spec = scan_fragment(scan, "db.events", 1, 1024).expect("a fragment");
+        let operators = scan_operators(scan, &spec);
+        let names: Vec<&str> = operators.iter().map(OperatorSpec::name).collect();
+        let want: &[&str] = if filtered { &["Scan", "Filter"] } else { &["Scan"] };
+        assert_eq!(names, want, "{sql}");
+        // The reader does not filter: its filter is the next operator.
+        let OperatorSpec::Scan(reader) = &operators[0] else { panic!("{sql}") };
+        assert!(reader.filters.is_empty(), "{sql}");
+    }
+}
+
+#[test]
 fn a_filter_a_fragment_cannot_carry_stays_at_the_coordinator() {
     let catalogue = Catalogue::operators();
     let plan = catalogue.physical("SELECT _id FROM events WHERE random() < 2").expect("planned");
