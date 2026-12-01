@@ -402,3 +402,41 @@ pub(super) fn on_shard(out: PieceOut) -> PieceOut {
         other => other,
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use teseladb_columns::datatypes::{DataType, Field, Fields, Schema};
+
+    use super::*;
+
+    #[test]
+    fn column_blocks_serve_only_top_level_scalar_columns() {
+        let scalars = Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Utf8, true),
+        ]);
+        assert!(columns_serve(&scalars));
+        assert!(columns_serve(&Schema::empty()), "a count reads no column");
+        let whole =
+            Schema::new(vec![Field::new(teseladb_sql::schema::DOC_COLUMN, DataType::Binary, true)]);
+        assert!(!columns_serve(&whole), "the whole document");
+        let list =
+            Schema::new(vec![Field::new("l", DataType::new_list(DataType::Int64, true), true)]);
+        assert!(!columns_serve(&list));
+        let sub = Schema::new(vec![Field::new(
+            "s",
+            DataType::Struct(Fields::from(vec![Field::new("x", DataType::Int64, true)])),
+            true,
+        )]);
+        assert!(!columns_serve(&sub));
+    }
+
+    #[test]
+    fn a_piece_s_rows_come_to_the_shard_unchanged_and_other_outputs_pass_as_they_are() {
+        let rows = PieceOut::Rows { piece: 2, partition: 1, bytes: vec![1, 2, 3] };
+        assert_eq!(on_shard(rows.clone()), rows);
+        let done = PieceOut::Done { piece: 2, counters: Vec::new() };
+        assert_eq!(on_shard(done.clone()), done);
+    }
+}

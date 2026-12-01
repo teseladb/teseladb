@@ -3,7 +3,7 @@
 
 use super::*;
 
-fn coded_error(code: i32, message: String, retryable: bool) -> CodedError {
+pub(super) fn coded_error(code: i32, message: String, retryable: bool) -> CodedError {
     let name = match code {
         coded::MAX_TIME_MS_EXPIRED => "MaxTimeMSExpired",
         coded::INTERRUPTED => "Interrupted",

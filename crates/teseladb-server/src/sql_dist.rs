@@ -513,4 +513,123 @@ mod tests {
         let ranges = place.ranges(&TableReference::bare("t"));
         assert_eq!(ranges, vec![RangeInfo { id: 7, node: 2, rows: 1_234 }]);
     }
+
+    fn range(id: u64, node: u64, core: u16, start: &[u8]) -> RangePlace {
+        RangePlace { id, node: NodeId(node), core, start: start.to_vec(), end: Vec::new(), rows: 0 }
+    }
+
+    fn table(collection: &str, ranges: Vec<RangePlace>, archive: bool) -> TablePlace {
+        TablePlace {
+            collection: collection.into(),
+            schema_version: 3,
+            ranges,
+            statistics: true,
+            archive,
+            archive_statistics: false,
+        }
+    }
+
+    fn placement_of(tables: Vec<(&str, TablePlace)>) -> Placement {
+        Placement {
+            database: "db".into(),
+            tables: tables
+                .into_iter()
+                .map(|(name, place)| (TableName::resolve(&[name], "db").expect("a name"), place))
+                .collect(),
+            ..Placement::default()
+        }
+    }
+
+    #[test]
+    fn a_table_the_statement_does_not_place_has_no_ranges_and_no_place() {
+        let place = placement_of(vec![("t", table("db.t", vec![range(1, 1, 0, b"a")], false))]);
+        assert!(place.ranges(&TableReference::bare("other")).is_empty());
+        assert!(place.place_of(&TableReference::bare("other")).is_none());
+        assert!(place.place_of(&TableReference::bare("t")).is_some());
+    }
+
+    #[test]
+    fn a_table_without_ranges_is_read_by_the_coordinator() {
+        let place = placement_of(vec![("t", table("db.t", Vec::new(), false))]);
+        assert!(place.place_of(&TableReference::bare("t")).is_none());
+        assert!(place.ranges(&TableReference::bare("t")).is_empty());
+    }
+
+    #[test]
+    fn only_a_table_whose_collection_released_windows_reads_the_archive() {
+        let place = placement_of(vec![
+            ("t", table("db.t", vec![range(1, 1, 0, b"a")], true)),
+            ("u", table("db.u", vec![range(2, 1, 0, b"b")], false)),
+        ]);
+        let archived_name = TableName::resolve(&["t"], "db").expect("a name").collection;
+        let plain_name = TableName::resolve(&["u"], "db").expect("a name").collection;
+        assert!(place.archived(&archived_name));
+        assert!(!place.archived(&plain_name));
+        assert!(!place.archived("nothing"));
+    }
+
+    #[test]
+    fn each_range_a_statement_reads_gives_its_key_once() {
+        let place = placement_of(vec![
+            ("t", table("db.t", vec![range(7, 1, 0, b"k7"), range(8, 2, 0, b"k8")], false)),
+            ("u", table("db.u", vec![range(7, 1, 0, b"k7")], false)),
+        ]);
+        let mut keys = place.range_keys();
+        keys.sort();
+        assert_eq!(keys, vec![b"k7".to_vec(), b"k8".to_vec()]);
+        assert!(Placement::default().range_keys().is_empty());
+    }
+
+    #[test]
+    fn a_node_number_past_32_bits_saturates() {
+        assert_eq!(node_u32(NodeId(5)), 5);
+        assert_eq!(node_u32(NodeId(u64::MAX)), u32::MAX);
+    }
+
+    #[test]
+    fn a_leaf_stage_shows_its_ranges_without_their_counts() {
+        let place = table("db.t", vec![range(1, 4, 0, b"a"), range(2, 5, 1, b"m")], false);
+        let stage = leaf_stage(&place, Vec::new(), 10, 3);
+        assert_eq!(
+            stage.ranges,
+            vec![RangeInfo { id: 1, node: 4, rows: 0 }, RangeInfo { id: 2, node: 5, rows: 0 }]
+        );
+        assert_eq!((stage.first_fragment, stage.exchange), (10, 3));
+        assert!(stage.statistics);
+        assert_eq!(stage.collection, "db.t");
+    }
+
+    #[test]
+    fn the_error_after_the_retries_is_one_the_client_may_run_again() {
+        let error = retryable("three attempts".into());
+        let coded = teseladb_sqlexec::error::coded_of(&error).expect("coded");
+        assert!(coded.retryable);
+        assert_eq!(
+            (coded.code, coded.name),
+            (teseladb_sqlexec::error::INTERNAL_ERROR, "RetryableError")
+        );
+        assert_eq!(coded.message, "three attempts");
+    }
+
+    #[test]
+    fn partitions_of_several_lost_nodes_move_to_those_left_in_turn_from_the_first() {
+        let partitions = [(5, 0), (1, 0), (5, 1), (6, 0), (2, 3)];
+        let lost = BTreeSet::from([NodeId(5), NodeId(6)]);
+        assert_eq!(
+            moved_partitions(&partitions, &lost),
+            Some(vec![(1, 0), (1, 0), (2, 3), (1, 0), (2, 3)])
+        );
+        assert_eq!(moved_partitions(&[], &lost), None, "no partition at all");
+    }
+
+    #[test]
+    fn a_statement_without_a_deadline_never_ends_by_time_on_its_fragments() {
+        assert_eq!(deadline_ms(&Control::new(None)), u64::MAX);
+        let before = crate::clock::wall_ms();
+        let soon = deadline_ms(&Control::new(Some(Instant::now() + Duration::from_secs(10))));
+        let after = crate::clock::wall_ms();
+        assert!(soon >= before + 9_000 && soon <= after + 10_000, "{before} {soon} {after}");
+        let past = deadline_ms(&Control::new(Some(Instant::now())));
+        assert!(past <= crate::clock::wall_ms(), "a passed deadline is now");
+    }
 }
