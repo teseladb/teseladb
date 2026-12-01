@@ -84,6 +84,22 @@ pub fn replica_node(
     candidates(pref, &replicas).into_iter().find(|n| !(secondary && e.leader_hint == Some(*n)))
 }
 
+/// Route `e` as a statement of this node `me` places a leaf on replicas with it: a route without a leader hint whose
+/// range this node leads (`leads_here`, which the node knows locally and is asked only then) names this node its
+/// leader, so the preference never takes the leader's own replica as the nearest follower (FR-081: `secondary` never
+/// reads the leader). Any other route as it is.
+#[must_use]
+pub fn with_local_leader(
+    e: &RouteEntry,
+    me: NodeId,
+    leads_here: impl FnOnce() -> bool,
+) -> std::borrow::Cow<'_, RouteEntry> {
+    if e.leader_hint.is_none() && e.voters.contains(&me) && leads_here() {
+        return std::borrow::Cow::Owned(RouteEntry { leader_hint: Some(me), ..e.clone() });
+    }
+    std::borrow::Cow::Borrowed(e)
+}
+
 /// Where a leaf fragment of a statement with a read preference that reads replicas was placed, and why not on a
 /// follower when it was not ([`placement_of`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -326,6 +342,29 @@ mod tests {
         let unhinted = RouteEntry { leader_hint: None, ..entry(1) };
         assert_eq!(place(&unhinted, 1), ReplicaPlacement::NoLeaderHint);
         assert_eq!(place(&unhinted, 2), ReplicaPlacement::NoLeaderHint);
+        // The node knows it leads the range: the route takes it as the leader and the leaf goes to a follower on
+        // another node; a node that does not lead it keeps its own replica, and the question is not asked of a
+        // route with a hint.
+        let place_knowing = |e: &RouteEntry, me: u64, leads: bool| {
+            let e = with_local_leader(e, NodeId(me), || leads);
+            let chosen = replica_node(&pref(Mode::Secondary), &e, NodeId(me), &tags);
+            (chosen, placement_of(&e, NodeId(me), chosen))
+        };
+        assert_eq!(
+            place_knowing(&unhinted, 1, true),
+            (Some(NodeId(2)), ReplicaPlacement::Follower),
+            "the local replica leads: a follower elsewhere"
+        );
+        assert_eq!(
+            place_knowing(&unhinted, 2, false),
+            (Some(NodeId(2)), ReplicaPlacement::NoLeaderHint)
+        );
+        let asked = std::cell::Cell::new(false);
+        let _ = with_local_leader(&e, NodeId(2), || {
+            asked.set(true);
+            true
+        });
+        assert!(!asked.get(), "a route with a hint is taken as it is");
         let names: Vec<&str> = ReplicaPlacement::ALL.iter().map(|p| p.name()).collect();
         assert_eq!(names, ["local", "follower", "noFollower", "noLeaderHint"]);
     }
