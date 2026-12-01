@@ -615,7 +615,7 @@ mod tests {
         let mut cursor = MaskCursor {
             mask: BooleanBuffer::from(vec![true, false, false]),
             position: 0,
-            loaded_row_ranges: Some(Rc::new(LoadedRowRanges(vec![0..3]))),
+            loaded_row_ranges: Some(Rc::new(LoadedRowRanges(std::iter::once(0..3).collect()))),
         };
         let chunk = cursor.next_chunk(4).unwrap();
         assert_eq!((chunk.chunk_rows, chunk.selected_rows), (1, 1));
