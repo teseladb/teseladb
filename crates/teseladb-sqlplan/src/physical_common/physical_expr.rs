@@ -257,12 +257,13 @@ pub trait PhysicalExpr: Any + Display + Debug + DynEq + DynHash {
         let output_interval = self.evaluate_bounds(children_ranges_refs.as_slice())?;
         let dt = output_interval.data_type();
         if dt.eq(&DataType::Boolean) {
+            // The probability that the flag is true is a number: there is no one or zero of a boolean.
             let p = if output_interval.eq(&Interval::TRUE) {
-                ScalarValue::new_one(&dt)
+                ScalarValue::new_one(&DataType::Float64)
             } else if output_interval.eq(&Interval::FALSE) {
-                ScalarValue::new_zero(&dt)
+                ScalarValue::new_zero(&DataType::Float64)
             } else {
-                ScalarValue::try_from(&dt)
+                ScalarValue::try_from(&DataType::Float64)
             }?;
             Distribution::new_bernoulli(p)
         } else {
@@ -317,11 +318,11 @@ pub trait PhysicalExpr: Any + Display + Debug + DynEq + DynHash {
                     // We weren't able to narrow the range, preserve the old statistics.
                     Ok((*child).clone())
                 } else if new_interval.data_type().eq(&DataType::Boolean) {
-                    let dt = old_interval.data_type();
+                    // The probability that the flag is true is a number, as above.
                     let p = if new_interval.eq(&Interval::TRUE) {
-                        ScalarValue::new_one(&dt)
+                        ScalarValue::new_one(&DataType::Float64)
                     } else if new_interval.eq(&Interval::FALSE) {
-                        ScalarValue::new_zero(&dt)
+                        ScalarValue::new_zero(&DataType::Float64)
                     } else {
                         unreachable!("Given that we have a range reduction for a boolean interval, we should have certainty")
                     }?;
