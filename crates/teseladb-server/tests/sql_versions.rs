@@ -95,5 +95,10 @@ fn the_sql_frames_wait_until_every_node_speaks_protocol_8() {
     ]);
     assert!(!sql_frames(&sm), "a draining node still takes fragments");
     let sm = cluster(&[(1, Active, Some(older(8, FORMAT_ARCHIVE))), (2, Active, None)]);
-    assert!(sql_frames(&sm), "a node that recorded nothing yet runs this binary");
+    assert!(!sql_frames(&sm), "a node that recorded nothing yet may run an older build");
+    let sm = cluster(&[
+        (1, Active, Some(older(8, FORMAT_ARCHIVE))),
+        (2, Active, Some(older(8, FORMAT_ARCHIVE))),
+    ]);
+    assert!(sql_frames(&sm), "every node recorded protocol 8");
 }
