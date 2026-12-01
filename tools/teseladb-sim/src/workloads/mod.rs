@@ -10,6 +10,7 @@ pub mod authz_fence;
 mod carry;
 pub mod changestream;
 pub mod data_ship;
+mod idle_flush;
 pub mod indexes;
 pub mod kv;
 pub mod lsm;

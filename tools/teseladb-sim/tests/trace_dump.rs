@@ -2,9 +2,10 @@
 //! the test passes at once. `range-docs` seed 572 runs with the configuration of
 //! `a_retried_write_acknowledged_with_w1_names_no_predecessor` (`range_docs.rs`) and its trace goes
 //! to `<dir>/range_docs_572.trace`, with the notes of the replicas' state at the heal, every
-//! 250 ms after it and at the end, and of each snapshot transfer. `special-collections` seed 2
-//! goes to `<dir>/special_2.trace`, and the versions of the first range that each node holds when
-//! the counts check fails (the trace's `keys` notes) also to `<dir>/special_2.keys`.
+//! 250 ms after it and at the end, and of each snapshot transfer. `special-collections` seed 3
+//! (the one that fails with the default flags) goes to `<dir>/special_3.trace`, and the versions
+//! of the first range that each node holds when the counts check fails (the trace's `keys` notes)
+//! also to `<dir>/special_3.keys`.
 
 use std::cell::Cell;
 use std::path::Path;
@@ -53,11 +54,11 @@ fn the_traces_of_the_seeds_under_study_go_to_the_dump_directory() {
         trace: true,
         ..SimConfig::default()
     };
-    let r = run_workload(&special, 2, SpecialCollections::boxed(3, 2));
-    write_trace(dir, "special_2.trace", &r);
+    let r = run_workload(&special, 3, SpecialCollections::boxed(3, 2));
+    write_trace(dir, "special_3.trace", &r);
     let keys: Vec<&str> =
         lines(&r).iter().filter(|l| l.contains(KEYS_NOTE)).map(String::as_str).collect();
     let mut text = keys.join("\n");
     text.push('\n');
-    std::fs::write(dir.join("special_2.keys"), text).expect("the dump directory takes the keys");
+    std::fs::write(dir.join("special_3.keys"), text).expect("the dump directory takes the keys");
 }

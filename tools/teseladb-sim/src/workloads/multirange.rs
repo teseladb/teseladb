@@ -42,6 +42,7 @@ use crate::history::{History, OpKind, OpRecord, OpResult};
 use crate::node::{NodeOutput, NodeSm, SmKind};
 use crate::workloads::Workload;
 use crate::workloads::carry;
+use crate::workloads::idle_flush::IdleFlusher;
 use crate::world::{Event, World};
 
 /// The first range: it starts the space, so no merge ever absorbs it.
@@ -61,9 +62,6 @@ const RESIZE_EVERY: (u64, u64) = (200, 1200);
 const GIVE_UP: Nanos = Nanos::from_secs(3);
 const MAJORITY: WriteConcern = WriteConcern { w: W::Majority, j: true };
 const NEWEST: Hlc = Hlc { physical: u64::MAX, logical: u32::MAX };
-/// The memtable flushes once a node's ranges applied nothing for this long and one of them holds
-/// its log back, as the server's idle flush does: a snapshot past a split waits for it.
-const IDLE_FLUSH: Nanos = Nanos::from_secs(1);
 /// How long a replica waits for a snapshot that does not come before it asks for its range as its
 /// split left it (the server's `UNSERVED_FETCH`).
 const UNSERVED_FETCH: Nanos = Nanos::from_secs(2);
@@ -207,9 +205,8 @@ pub struct MultiRangeWorkload {
     stale: BTreeMap<(u32, GroupId), Nanos>,
     /// Since when each replica `(node, range)` has waited for a snapshot with none on its way.
     unserved: BTreeMap<(u32, GroupId), Nanos>,
-    /// By node: the sum of its ranges' applied indexes, since when, whether it flushed then, and
-    /// the mark of the waiting snapshots it flushed for.
-    idle: BTreeMap<u32, (u64, Nanos, bool, Option<u64>)>,
+    /// The server's idle flush of each node.
+    idle: IdleFlusher,
     /// Answers to requests this workload did not send, for the one built on it.
     pub(crate) foreign: Vec<(u32, ReqId, Result<Reply, RangeError>)>,
     /// By range, the index from which its replicas hold the bounds of the table: the index of a
@@ -256,7 +253,7 @@ impl MultiRangeWorkload {
             done: (0, 0, 0),
             overlaps: 0,
             overlapping: false,
-            idle: BTreeMap::new(),
+            idle: IdleFlusher::default(),
             unserved: BTreeMap::new(),
             stale: BTreeMap::new(),
             foreign: Vec::new(),
@@ -492,37 +489,11 @@ impl MultiRangeWorkload {
         (0..self.nodes).any(|n| self.sm(w, n, m.left).is_some_and(|sm| sm.abandoned() >= m.id))
     }
 
-    /// Flushes the memtable of `node` once its ranges applied nothing for [`IDLE_FLUSH`] and one
-    /// of them holds its log back, or at once (once per mark) while a snapshot someone waits for
-    /// is held back by the floor, as the server's `IdleFlush` does.
+    /// Flushes the memtable of `node` when the server's `IdleFlush` would ([`IdleFlusher`]): a
+    /// snapshot past a split waits for it.
     fn flush_idle(&mut self, w: &mut World, node: u32) {
         let core = self.core();
-        let now = w.now();
-        let Some(lsm) = w.nodes[node as usize].cores[core as usize].lsm.clone() else { return };
-        let Some(c) = w.cluster_core(node, core) else { return };
-        let ranges: Vec<GroupId> =
-            c.group_ids().into_iter().filter(|g| c.state_machine(*g).is_some()).collect();
-        let applied = ranges
-            .iter()
-            .filter_map(|g| c.state_machine(*g))
-            .map(StateMachine::applied_index)
-            .fold(0u64, u64::wrapping_add);
-        let awaits = c.snapshot_flush_mark();
-        let (seen, since, flushed, served) = self.idle.get(&node).copied().unwrap_or_default();
-        let for_snapshot = awaits.is_some() && awaits != served;
-        let held = ranges.iter().any(|g| lsm.borrow().release_floor(*g).is_some());
-        let (state, flush) = if applied != seen {
-            ((applied, now, false, awaits), for_snapshot)
-        } else if !flushed && held && now.saturating_since(since) >= IDLE_FLUSH {
-            ((applied, since, true, awaits), true)
-        } else {
-            ((applied, since, flushed, awaits), for_snapshot)
-        };
-        self.idle.insert(node, state);
-        if flush {
-            lsm.borrow_mut().flush();
-            w.pump(node, core);
-        }
+        self.idle.step(w, node, core);
     }
 
     fn act(&mut self, w: &mut World, client: u32) {
@@ -1334,7 +1305,7 @@ impl Workload for MultiRangeWorkload {
         self.hosts.remove(&node);
         // The server's idle flush starts again with the node: one done before the crash does not
         // count for the memtable the restart refills.
-        self.idle.remove(&node);
+        self.idle.forget(node);
         // A replica whose source crashed asks another one: its core does not ask again.
         let orphans: Vec<((u32, GroupId), u64)> = self
             .transfers
