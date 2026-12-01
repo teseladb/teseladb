@@ -416,6 +416,33 @@ fn pg_settings_shows_the_variables_the_session_set() {
 }
 
 #[test]
+fn a_cast_to_a_zoned_timestamp_folded_while_planning_is_the_instant_the_run_computes() {
+    let mut m = with_orders();
+    let at = Document::new().with("_id", 1).with("s", "2026-01-01 00:00");
+    let documents = Value::Array(vec![Value::Document(at)]);
+    let r = m.run("shop", Document::new().with("insert", "times").with("documents", documents));
+    assert_eq!(field(&r, "ok"), &Value::Double(1.0), "{r:?}");
+    // The literal is folded by the optimizer; the column's text is cast while the statement runs.
+    let read = "SELECT CAST('2026-01-01 00:00' AS TIMESTAMPTZ) AS folded, \
+                CAST(s AS TIMESTAMPTZ) AS executed FROM times";
+    let instants = |m: &mut Mem, cmd: Document| {
+        let r = m.run("shop", cmd);
+        assert_eq!(field(&r, "ok"), &Value::Double(1.0), "{r:?}");
+        let rows = batch(cursor(&r), "firstBatch");
+        let row = rows.first().expect("one row");
+        (field(row, "folded").clone(), field(row, "executed").clone())
+    };
+    let lsid = Document::new().with("id", Value::Binary { subtype: 4, bytes: vec![5; 16] });
+    let r = m.run("shop", sql("SET TIME ZONE 'Europe/Madrid'").with("lsid", lsid.clone()));
+    assert_eq!(field(&r, "ok"), &Value::Double(1.0), "{r:?}");
+    let (folded, executed) = instants(&mut m, sql(read).with("lsid", lsid));
+    assert_eq!(folded, executed, "planned and run in the session's zone");
+    // In another session's zone (the default) the same text is another instant.
+    let (in_utc, _) = instants(&mut m, sql(read));
+    assert_ne!(folded, in_utc, "midnight in Madrid is not midnight in UTC");
+}
+
+#[test]
 fn set_answers_an_empty_cursor_and_show_reads_the_variable() {
     let mut m = with_orders();
     let r = ok(&mut m, r#"{"sql":"SET TIME ZONE 'Europe/Madrid'"}"#);

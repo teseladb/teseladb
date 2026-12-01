@@ -375,7 +375,7 @@ pub(crate) struct SessionCatalog<'a> {
 }
 
 /// The planner's option of the session's time zone.
-const TIME_ZONE_OPTION: &str = "teseladb.execution.time_zone";
+pub const TIME_ZONE_OPTION: &str = "teseladb.execution.time_zone";
 
 impl<'a> SessionCatalog<'a> {
     /// `catalog` planned in a session whose time zone is `time_zone`, or with the catalogue's own options without one.
