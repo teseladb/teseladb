@@ -182,32 +182,52 @@ pub const IDLE_LINK: Duration = Duration::from_secs(15);
 /// The endpoint of a connection: its host, port and whether it runs under TLS.
 type Endpoint = (String, u16, bool);
 
+/// Idle connections to the store's endpoints, with when each went idle: at most [`MOST_IDLE_LINKS`] per endpoint,
+/// none kept past [`IDLE_LINK`]. The time is the caller's (the clock now, or a test's).
+struct IdlePool<L> {
+    idle: Vec<(Endpoint, L, Instant)>,
+}
+
+impl<L> IdlePool<L> {
+    const fn new() -> Self {
+        Self { idle: Vec::new() }
+    }
+
+    /// An idle connection to `endpoint` at `now`, the last kept; those idle for [`IDLE_LINK`] or more are dropped
+    /// first.
+    fn take(&mut self, endpoint: &Endpoint, now: Instant) -> Option<L> {
+        self.idle.retain(|(_, _, at)| now.saturating_duration_since(*at) < IDLE_LINK);
+        let at = self.idle.iter().rposition(|(e, _, _)| e == endpoint)?;
+        Some(self.idle.remove(at).1)
+    }
+
+    /// Keeps `link` to `endpoint`, idle from `now`, unless [`MOST_IDLE_LINKS`] to it are kept already (then it is
+    /// dropped, and with it its connection); whether it was kept.
+    fn keep(&mut self, endpoint: Endpoint, link: L, now: Instant) -> bool {
+        if self.idle.iter().filter(|(e, _, _)| *e == endpoint).count() >= MOST_IDLE_LINKS {
+            return false;
+        }
+        self.idle.push((endpoint, link, now));
+        true
+    }
+}
+
 thread_local! {
     /// The connections of this shard to the store's endpoints that answered their last request whole and may carry
-    /// another (HTTP/1.1 keep-alive), with when they went idle. A connection is a shard's: it is used again only on
-    /// the shard that opened it.
-    static IDLE_LINKS: std::cell::RefCell<Vec<(Endpoint, teseladb_io::engine::link::Link, Instant)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    /// another (HTTP/1.1 keep-alive). A connection is a shard's: it is used again only on the shard that opened it.
+    static IDLE_LINKS: std::cell::RefCell<IdlePool<teseladb_io::engine::link::Link>> =
+        const { std::cell::RefCell::new(IdlePool::new()) };
 }
 
-/// An idle connection of this shard to `endpoint`, the newest; those idle past [`IDLE_LINK`] are dropped first.
+/// An idle connection of this shard to `endpoint` ([`IdlePool::take`] at the clock now).
 fn take_idle(endpoint: &Endpoint) -> Option<teseladb_io::engine::link::Link> {
-    IDLE_LINKS.with(|idle| {
-        let mut idle = idle.borrow_mut();
-        let now = Instant::now();
-        idle.retain(|(_, _, at)| now.duration_since(*at) < IDLE_LINK);
-        let at = idle.iter().rposition(|(e, _, _)| e == endpoint)?;
-        Some(idle.swap_remove(at).1)
-    })
+    IDLE_LINKS.with(|idle| idle.borrow_mut().take(endpoint, Instant::now()))
 }
 
-/// Keeps `link` to `endpoint` for the next request, unless this shard already keeps [`MOST_IDLE_LINKS`] to it.
+/// Keeps `link` to `endpoint` for the next request ([`IdlePool::keep`] at the clock now).
 fn keep_idle(endpoint: Endpoint, link: teseladb_io::engine::link::Link) {
     IDLE_LINKS.with(|idle| {
-        let mut idle = idle.borrow_mut();
-        if idle.iter().filter(|(e, _, _)| *e == endpoint).count() < MOST_IDLE_LINKS {
-            idle.push((endpoint, link, Instant::now()));
-        }
+        idle.borrow_mut().keep(endpoint, link, Instant::now());
     });
 }
 
@@ -918,6 +938,40 @@ mod tests {
 
     fn accepted(count: &std::sync::atomic::AtomicUsize) -> usize {
         count.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Security review R54: a shard keeps at most four idle connections per endpoint, each for less than 15 s, read
+    /// with a clock the test moves.
+    #[test]
+    fn the_idle_connections_of_an_endpoint_are_four_at_most_and_last_under_fifteen_seconds() {
+        let mut pool: IdlePool<u32> = IdlePool::new();
+        let a: Endpoint = ("a.example".into(), 443, true);
+        let b: Endpoint = ("b.example".into(), 443, true);
+        let t0 = Instant::now();
+
+        let kept: Vec<bool> = (0..6).map(|i| pool.keep(a.clone(), i, t0)).collect();
+        assert_eq!(kept, [true, true, true, true, false, false], "four to one endpoint");
+        assert!(pool.keep(b.clone(), 99, t0), "another endpoint has its own four");
+        assert!(
+            !pool.keep(a.clone(), 7, t0 + Duration::from_secs(1)),
+            "still four, a second later"
+        );
+
+        // The last kept goes first; another endpoint's is never taken for it.
+        assert_eq!(pool.take(&a, t0), Some(3));
+        assert_eq!(pool.take(&b, t0), Some(99));
+        assert_eq!(pool.take(&b, t0), None);
+        // Room again once one was taken.
+        assert!(pool.keep(a.clone(), 8, t0 + Duration::from_secs(10)));
+
+        // Just under 15 s idle: still taken.
+        let almost = t0 + IDLE_LINK - Duration::from_millis(1);
+        assert_eq!(pool.take(&a, almost), Some(8));
+        // At 15 s the ones idle since t0 are gone; the one idle since t0 + 10 s would stay, but was taken.
+        assert_eq!(pool.take(&a, t0 + IDLE_LINK), None);
+        assert!(pool.idle.is_empty(), "expired connections are dropped, not kept");
+        assert_eq!(MOST_IDLE_LINKS, 4);
+        assert_eq!(IDLE_LINK, Duration::from_secs(15));
     }
 
     /// Security review R54: the ranged reads of a pooled store go on one connection kept alive, not one each.

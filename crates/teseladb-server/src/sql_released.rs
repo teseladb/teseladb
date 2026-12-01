@@ -332,7 +332,7 @@ impl ArchivePlan {
         Box::new(ArchiveFetch {
             union,
             inputs: Inputs::new(0),
-            store: self.store,
+            store: self.store as Arc<dyn RangeSource>,
             stored: self.stored,
             files_pruned: self.pruned,
             counted: false,
@@ -462,7 +462,7 @@ impl ArchivePlan {
         ArchiveFetch {
             union,
             inputs: Inputs::new(0),
-            store: Arc::clone(&self.store),
+            store: Arc::clone(&self.store) as Arc<dyn RangeSource>,
             stored: self.stored.clone(),
             files_pruned: files_pruned.unwrap_or(0),
             counted: files_pruned.is_none(),
@@ -663,7 +663,7 @@ impl Operator for LocalCount {
 struct ArchiveFetch {
     union: ReleasedUnion,
     inputs: Inputs,
-    store: Arc<ArchiveFiles>,
+    store: Arc<dyn RangeSource>,
     /// Each object in the store, by name: its bytes and checksum.
     stored: Vec<(String, Stored)>,
     /// The files ruled out by their manifest's bounds before any was opened.
@@ -677,6 +677,19 @@ struct ArchiveFetch {
 
 /// What a read of the store handed off gives.
 type ReadAnswer = std::result::Result<Vec<u8>, CommandError>;
+
+/// Where an [`ArchiveFetch`] reads the byte ranges of the files: the node's store ([`ArchiveFiles`]), or a store of
+/// the tests (a slow one).
+trait RangeSource: Send + Sync {
+    /// `len` bytes of the plain file of `object` from `offset`, as [`ArchiveFiles::range`] gives them.
+    fn range(&self, object: &str, at: (u64, u32), version: Stored, metadata: bool) -> ReadAnswer;
+}
+
+impl RangeSource for ArchiveFiles {
+    fn range(&self, object: &str, at: (u64, u32), version: Stored, metadata: bool) -> ReadAnswer {
+        ArchiveFiles::range(self, object, at, version, metadata)
+    }
+}
 
 /// Whether the caller is a task of a shard that is not an engine thread: it cannot park while the store answers, so
 /// it hands the read off and polls for it between its steps.
@@ -860,5 +873,154 @@ mod tests {
         assert_eq!(check.files_pruned, 0);
         assert!(!piece.counted, "the piece is counted once it ends");
         assert_eq!(piece.files_pruned, 3);
+    }
+
+    /// A store that answers each range after `delay`, from the bytes of one file.
+    struct Delayed {
+        bytes: Vec<u8>,
+        delay: std::time::Duration,
+    }
+
+    impl RangeSource for Delayed {
+        fn range(
+            &self,
+            _object: &str,
+            (offset, len): (u64, u32),
+            _: Stored,
+            _: bool,
+        ) -> ReadAnswer {
+            std::thread::sleep(self.delay);
+            let start = usize::try_from(offset).unwrap_or(usize::MAX).min(self.bytes.len());
+            let end = start.saturating_add(len as usize).min(self.bytes.len());
+            Ok(self.bytes[start..end].to_vec())
+        }
+    }
+
+    /// A file of `n` documents `{_id: i}` (keys `k·i`) and the schema of its table.
+    fn written(n: i32) -> teseladb_sql::archive::file::WrittenFile {
+        use teseladb_sql::archive::file::{ArchiveRow, FileHeader, FileLayout, write_file};
+        let rows = (0..n)
+            .map(|i| ArchiveRow {
+                key: vec![b'k', u8::try_from(i).unwrap_or(u8::MAX)],
+                doc: Document::new()
+                    .with("_id", teseladb_bson::Value::Int32(i))
+                    .to_bytes()
+                    .unwrap(),
+            })
+            .collect();
+        let header = FileHeader {
+            mark: Hlc { physical: 1, logical: 0 },
+            span: (b"k".to_vec(), Vec::new()),
+            collection: 1,
+            schema_version: 0,
+            field: "at".into(),
+        };
+        write_file(&table(), &header, rows, FileLayout::default()).unwrap()
+    }
+
+    /// The table of [`written`]'s files: the sampled table without fields, every column nullable.
+    fn table() -> SchemaRef {
+        use teseladb_sql::schema::{Source, SqlSchema};
+        let sampled = SqlSchema::new(Vec::new(), Source::Sampled).table_schema();
+        let fields: Vec<teseladb_columns::datatypes::Field> =
+            sampled.fields().iter().map(|f| f.as_ref().clone().with_nullable(true)).collect();
+        Rc::new(teseladb_columns::datatypes::Schema::new(fields))
+    }
+
+    /// Security review R54: a scan of a released file driven by a task of a shard that is not an engine thread (a
+    /// coroutine of the shard, as the statements' driver runs them) hands each read of a slow store off and yields
+    /// until it came: the shard runs other work posted to it meanwhile, and the scan gives every row of the file.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_scan_on_a_shards_task_hands_its_reads_of_a_slow_store_off() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+        use teseladb::engine::core::coroutine::make_coroutine;
+        use teseladb::engine::core::future::ExceptionPtr;
+        use teseladb::engine::core::reactor::internal_misc::run_in_background;
+        use teseladb::engine::coroutine::maybe_yield::maybe_yield;
+        use teseladb_io::engine::wait;
+
+        const DELAY: Duration = Duration::from_millis(200);
+        const LIMIT: Duration = Duration::from_secs(60);
+        let _engine = crate::outbound::test_engine::scoped();
+        let file = written(40);
+        let (bytes, rows, checksum) = (file.bytes.clone(), file.rows, file.checksum);
+        let (tx, done) = mpsc::sync_channel(1);
+        let posted = wait::post(
+            0,
+            Box::new(move || {
+                let len = bytes.len() as u64;
+                let read = FileRead {
+                    entry: 0,
+                    object: "f".into(),
+                    keys: (b"k".to_vec(), Vec::new()),
+                    window: (0, 1),
+                    file_mark: Hlc { physical: 1, logical: 0 },
+                    schema_version: 0,
+                    bytes: len,
+                    rows: Some(rows),
+                    checksum: Some(checksum),
+                };
+                let schema = table();
+                let local =
+                    teseladb_sqlexec::source::BatchSource::new(Rc::clone(&schema), Vec::new());
+                let scan = ArchiveScan::new(vec![read], Rc::clone(&schema), None, None);
+                let mut fetch = ArchiveFetch {
+                    union: ReleasedUnion::new(Box::new(local), scan),
+                    inputs: Inputs::new(0),
+                    store: Arc::new(Delayed { bytes, delay: DELAY }),
+                    stored: vec![("f".into(), Stored { bytes: len, checksum })],
+                    files_pruned: 0,
+                    // Not added to the process's counters.
+                    counted: true,
+                    pending: None,
+                };
+                run_in_background(make_coroutine(async move {
+                    let on_task = on_shard_task();
+                    let env = StatementEnv::new(
+                        0,
+                        0,
+                        teseladb_columns::account::MemoryAccount::new(usize::MAX),
+                    );
+                    let mut inputs = Inputs::new(0);
+                    let (mut given, mut yields) = (0_usize, 0_usize);
+                    let failed = loop {
+                        let mut budget = Budget::new(1 << 20);
+                        match fetch.step(&mut budget, &mut inputs, &env) {
+                            Step::Output(batch) => given += batch.num_rows(),
+                            Step::Done => break None,
+                            Step::Yield => {
+                                yields += 1;
+                                maybe_yield().await;
+                            }
+                            Step::Failed(e) => break Some(e.to_string()),
+                            _ => break Some("a scan without inputs asked for one".to_owned()),
+                        }
+                    };
+                    drop(tx.send((on_task, given, yields, failed)));
+                    Ok::<(), ExceptionPtr>(())
+                }));
+            }),
+        );
+        assert!(posted, "the engine runs");
+        std::thread::sleep(DELAY / 4);
+        // Another statement's work on the same shard while the store does not answer.
+        let (other_tx, other) = mpsc::sync_channel(1);
+        let asked = Instant::now();
+        assert!(wait::post(0, Box::new(move || drop(other_tx.send(Instant::now())))));
+        let ran = other.recv_timeout(LIMIT).expect("the shard ran other work");
+        assert!(
+            ran.duration_since(asked) < DELAY / 2,
+            "the shard ran other work while the store did not answer: {:?}",
+            ran.duration_since(asked)
+        );
+
+        let (on_task, given, yields, failed) = done.recv_timeout(LIMIT).expect("the scan ended");
+
+        assert!(on_task, "the scan ran on a task of the shard, not in an engine thread");
+        assert_eq!(failed, None);
+        assert_eq!(given, 40, "every row of the file");
+        assert!(yields > 0, "the scan yielded while its reads were away");
     }
 }
