@@ -137,7 +137,11 @@ fn column(kind: &DataType, values: &[Option<i64>]) -> ArrayRef {
 
 /// The values of the second argument: other values, nulls where the first one has them.
 fn second(values: &[Option<i64>]) -> Vec<Option<i64>> {
-    values.iter().enumerate().map(|(index, value)| value.map(|v| v * 2 + index as i64 % 3)).collect()
+    values
+        .iter()
+        .enumerate()
+        .map(|(index, value)| value.map(|v| v * 2 + index as i64 % 3))
+        .collect()
 }
 
 /// The arguments of `call` for each of the three parts.
@@ -148,9 +152,11 @@ fn parts(call: &Call) -> Vec<Vec<ArrayRef>> {
             call.types
                 .iter()
                 .enumerate()
-                .map(|(index, kind)| {
-                    if index == 0 { column(kind, part) } else { column(kind, &second(part)) }
-                })
+                .map(
+                    |(index, kind)| {
+                        if index == 0 { column(kind, part) } else { column(kind, &second(part)) }
+                    },
+                )
                 .collect()
         })
         .collect()
@@ -328,7 +334,8 @@ fn decimal() -> DataType {
 fn sums_and_averages_agree_however_their_rows_are_gathered() -> Result<()> {
     let sum = aggregate::sum::sum_udaf();
     let avg = aggregate::average::avg_udaf();
-    let mut calls = calls_of(&sum, &[DataType::Int64, DataType::UInt64, DataType::Float64, decimal()]);
+    let mut calls =
+        calls_of(&sum, &[DataType::Int64, DataType::UInt64, DataType::Float64, decimal()]);
     calls.extend(calls_of(&avg, &[DataType::Float64, decimal()]));
     for kind in [DataType::Int64, DataType::Float64, decimal()] {
         calls.push(Call::new(Rc::clone(&sum), &[kind], &[]).distinct());
@@ -411,7 +418,8 @@ fn bitwise_and_logical_aggregates_agree() -> Result<()> {
         }
         check(&Call::new(Rc::clone(&function), &[DataType::Int64], &[]).distinct())?;
     }
-    for function in [aggregate::bool_and_or::bool_and_udaf(), aggregate::bool_and_or::bool_or_udaf()]
+    for function in
+        [aggregate::bool_and_or::bool_and_udaf(), aggregate::bool_and_or::bool_or_udaf()]
     {
         check(&Call::new(function, &[DataType::Boolean], &[]))?;
     }
@@ -465,8 +473,7 @@ fn medians_and_percentiles_agree() -> Result<()> {
         ))?;
     }
     check(
-        &Call::new(percentile, &[DataType::Float64], &[ScalarValue::Float64(Some(0.5))])
-            .distinct(),
+        &Call::new(percentile, &[DataType::Float64], &[ScalarValue::Float64(Some(0.5))]).distinct(),
     )
 }
 

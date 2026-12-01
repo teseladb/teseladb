@@ -72,7 +72,12 @@ fn round_takes_integers_to_tens_half_away_from_zero() -> Result<()> {
         let rounded = call(&round, vec![values, places(-1)], 4)?;
         assert_eq!(
             rows(&rounded),
-            vec![as_type(20, kind), as_type(10, kind), as_type(0, kind), ScalarValue::try_from(kind)?],
+            vec![
+                as_type(20, kind),
+                as_type(10, kind),
+                as_type(0, kind),
+                ScalarValue::try_from(kind)?
+            ],
             "{kind}"
         );
         assert_eq!(round_scalar(as_type(15, kind), -1)?, as_type(20, kind), "{kind}");
@@ -112,7 +117,10 @@ fn round_refuses_an_integer_that_leaves_its_type() {
         call(&round, vec![array(vec![ScalarValue::UInt8(Some(255))]), places(-1)], 1),
         "Overflow while rounding UInt8",
     );
-    assert_error(round_scalar(ScalarValue::Int16(Some(32_767)), -1), "Overflow while rounding Int16");
+    assert_error(
+        round_scalar(ScalarValue::Int16(Some(32_767)), -1),
+        "Overflow while rounding Int16",
+    );
 }
 
 #[test]
@@ -131,12 +139,18 @@ fn round_takes_floats_to_their_places() -> Result<()> {
         ],
         2,
     )?;
-    assert_eq!(rows(&by_row), vec![ScalarValue::Float32(Some(2.0)), ScalarValue::Float32(Some(2.3))]);
+    assert_eq!(
+        rows(&by_row),
+        vec![ScalarValue::Float32(Some(2.0)), ScalarValue::Float32(Some(2.3))]
+    );
 
     // A null value, null places or an argument of no type give a null of the type of the result.
     assert_eq!(round_scalar(ScalarValue::Float64(None), 1)?, ScalarValue::Float64(None));
-    let null_places =
-        invoke(&round, vec![scalar(ScalarValue::Float64(Some(1.5))), scalar(ScalarValue::Int32(None))], 1)?;
+    let null_places = invoke(
+        &round,
+        vec![scalar(ScalarValue::Float64(Some(1.5))), scalar(ScalarValue::Int32(None))],
+        1,
+    )?;
     let ColumnarValue::Scalar(null_places) = null_places else { panic!("a scalar") };
     assert_eq!(null_places, ScalarValue::Float64(None));
     let untyped = invoke(&round, vec![scalar(ScalarValue::Null)], 1)?;
@@ -192,8 +206,8 @@ fn round_reads_literal_places_of_any_integer_type_that_fits() -> Result<()> {
 #[test]
 fn round_keeps_the_order_of_its_value_only_under_constant_places() -> Result<()> {
     let round = RoundFunc::new();
-    let ordered = ExprProperties::new_unknown()
-        .with_order(SortProperties::Ordered(SortOptions::default()));
+    let ordered =
+        ExprProperties::new_unknown().with_order(SortProperties::Ordered(SortOptions::default()));
     let constant = ExprProperties::new_unknown().with_order(SortProperties::Singleton);
     let unordered = ExprProperties::new_unknown();
     let order = SortProperties::Ordered(SortOptions::default());
@@ -206,7 +220,8 @@ fn round_keeps_the_order_of_its_value_only_under_constant_places() -> Result<()>
 #[test]
 fn round_takes_decimal_scalars_of_every_width_to_their_places() -> Result<()> {
     for (width, max) in WIDTHS {
-        let at = |value: i128, precision: u8, scale: i8| decimal(width, Some(value), precision, scale);
+        let at =
+            |value: i128, precision: u8, scale: i8| decimal(width, Some(value), precision, scale);
         // 12.345 to two places is 12.35, and -12.345 is -12.35.
         assert_eq!(round_scalar(at(12_345, 9, 3), 2)?, at(1_235, 9, 2), "{width}");
         assert_eq!(round_scalar(at(-12_345, 9, 3), 2)?, at(-1_235, 9, 2), "{width}");
@@ -225,10 +240,7 @@ fn round_takes_decimal_scalars_of_every_width_to_their_places() -> Result<()> {
     }
     for (width, max) in &WIDTHS[..3] {
         let nines = 10_i128.pow(u32::from(*max)) - 1;
-        assert_error(
-            round_scalar(decimal(*width, Some(nines), *max, 0), -1),
-            "Decimal overflow",
-        );
+        assert_error(round_scalar(decimal(*width, Some(nines), *max, 0), -1), "Decimal overflow");
     }
     Ok(())
 }
@@ -237,7 +249,8 @@ fn round_takes_decimal_scalars_of_every_width_to_their_places() -> Result<()> {
 fn round_takes_decimal_columns_of_every_width_to_their_places() -> Result<()> {
     let round = math::round();
     for (width, max) in WIDTHS {
-        let at = |value: Option<i128>, precision: u8, scale: i8| decimal(width, value, precision, scale);
+        let at =
+            |value: Option<i128>, precision: u8, scale: i8| decimal(width, value, precision, scale);
         // Places in a column keep the scale and add a digit of precision, up to the largest.
         let grown = 10.min(max);
         let by_row = call(
@@ -265,11 +278,7 @@ fn round_takes_decimal_columns_of_every_width_to_their_places() -> Result<()> {
     for (width, max) in &WIDTHS[..3] {
         let nines = 10_i128.pow(u32::from(*max)) - 1;
         assert_error(
-            call(
-                &round,
-                vec![array(vec![decimal(*width, Some(nines), *max, 0)]), places(-1)],
-                1,
-            ),
+            call(&round, vec![array(vec![decimal(*width, Some(nines), *max, 0)]), places(-1)], 1),
             "Decimal overflow",
         );
     }

@@ -71,9 +71,13 @@ fn the_helpers_of_the_window_and_array_packages_call_the_function_they_name() {
     assert!(shown(&window::expr_fn::cume_dist()).starts_with("cume_dist()"));
     assert!(shown(&window::expr_fn::ntile(lit(4_i64))).starts_with("ntile("));
     let filter = scalar::nested::array_filter::array_filter(col("a"), col("f"));
-    let Expr::HigherOrderFunction(call) = &filter else { panic!("a call of a higher order function") };
+    let Expr::HigherOrderFunction(call) = &filter else {
+        panic!("a call of a higher order function")
+    };
     assert_eq!(call.func.name(), "array_filter");
     let first = scalar::nested::array_first::array_first(col("a"), col("f"));
-    let Expr::HigherOrderFunction(call) = &first else { panic!("a call of a higher order function") };
+    let Expr::HigherOrderFunction(call) = &first else {
+        panic!("a call of a higher order function")
+    };
     assert_eq!(call.func.name(), "array_first");
 }

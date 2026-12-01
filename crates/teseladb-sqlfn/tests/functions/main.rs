@@ -9,6 +9,7 @@ use teseladb_sqlplan::common::config::ConfigOptions;
 use teseladb_sqlplan::common::{Result, ScalarValue};
 use teseladb_sqlplan::expr::{ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF};
 
+mod arrays;
 mod math;
 
 /// Calls `function` on `args` over `rows` rows; the result as an array.
@@ -34,8 +35,10 @@ pub fn invoke(
             ColumnarValue::Array(_) => None,
         })
         .collect();
-    let return_field = function
-        .return_field_from_args(ReturnFieldArgs { arg_fields: &arg_fields, scalar_arguments: &scalars })?;
+    let return_field = function.return_field_from_args(ReturnFieldArgs {
+        arg_fields: &arg_fields,
+        scalar_arguments: &scalars,
+    })?;
     function.invoke_with_args(ScalarFunctionArgs {
         args,
         arg_fields,

@@ -672,7 +672,14 @@ mod tests {
         )?;
         counts_and_merges(
             || Box::new(BoolArray256DistinctCountAccumulatorI8::default()),
-            Rc::new(Int8Array::from(vec![Some(-128), Some(127), None, Some(-1), Some(0), Some(-1)])),
+            Rc::new(Int8Array::from(vec![
+                Some(-128),
+                Some(127),
+                None,
+                Some(-1),
+                Some(0),
+                Some(-1),
+            ])),
             4,
         )?;
         counts_and_merges(
@@ -703,8 +710,13 @@ mod tests {
 
     #[test]
     fn the_boolean_accumulator_counts_at_most_two_values() -> Result<()> {
-        let make = || -> Box<dyn Accumulator> { Box::new(BooleanDistinctCountAccumulator::default()) };
-        counts_and_merges(make, Rc::new(BooleanArray::from(vec![Some(true), None, Some(true)])), 1)?;
+        let make =
+            || -> Box<dyn Accumulator> { Box::new(BooleanDistinctCountAccumulator::default()) };
+        counts_and_merges(
+            make,
+            Rc::new(BooleanArray::from(vec![Some(true), None, Some(true)])),
+            1,
+        )?;
         counts_and_merges(make, Rc::new(BooleanArray::from(vec![Some(false), Some(false)])), 1)?;
         counts_and_merges(make, Rc::new(BooleanArray::from(vec![Some(false), Some(true)])), 2)?;
 
