@@ -95,10 +95,7 @@ pub(super) fn extend_nulls_dense(
     let (child_index, null_type_id) = nullable_union_field(fields)?;
 
     // Extend type_ids buffer
-    mutable
-        .buffer1
-        .try_extend_from_slice(&vec![null_type_id; len])
-        .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
+    mutable.buffer1.try_extend_from_slice(&vec![null_type_id; len]).map_err(ArrowError::from)?;
 
     // Dense: point into a nullable child and extend its values with nulls.
     let child_offset = mutable.child_data[child_index].len();
@@ -116,10 +113,7 @@ pub(super) fn extend_nulls_sparse(
     let (_, null_type_id) = nullable_union_field(fields)?;
 
     // Extend type_ids buffer
-    mutable
-        .buffer1
-        .try_extend_from_slice(&vec![null_type_id; len])
-        .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
+    mutable.buffer1.try_extend_from_slice(&vec![null_type_id; len]).map_err(ArrowError::from)?;
 
     // Sparse: extend nulls in ALL children
     for child in &mut mutable.child_data {

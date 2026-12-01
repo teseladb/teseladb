@@ -48,6 +48,6 @@ pub(super) fn extend_nulls<T: ArrowNativeType>(
     mutable
         .buffer1
         .try_extend_zeros(len * size_of::<T>())
-        .map_err(|e| crate::schema::ArrowError::MemoryError(e.to_string()))?;
+        .map_err(crate::schema::ArrowError::from)?;
     Ok(())
 }
