@@ -181,6 +181,7 @@ fn open_in(
         keyed_bounds: Vec::new(),
         held: held::HeldCredits::default(),
         learners: placement.learners.clone(),
+        led_here: Arc::clone(&placement.led_here),
         aliases: BTreeMap::new(),
     }));
     let mut spread = Spread {

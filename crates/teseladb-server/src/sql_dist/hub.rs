@@ -21,6 +21,10 @@ impl Retry<'_> {
             }
         }
         if let Some((pref, tags)) = self.prefer {
+            // A range without a leader hint that this node leads, as its placement found: its leader is this node,
+            // whose replica a retry under `secondary` never takes (FR-081).
+            let entry =
+                replica::with_local_leader(&entry, self.me, || self.led_here.contains(&entry.group));
             return replica::retry_replica(pref, &entry, (self.me, tags), self.gone, failed);
         }
         // The choice is the simulator's too (`teseladb_sqlexec::attempt_node`).
@@ -223,6 +227,7 @@ impl Hub {
             senders: &self.senders,
             prefer: self.prefer.as_ref(),
             learners: self.learners.as_ref(),
+            led_here: &self.led_here,
         };
         let leader_of = |fragment: u32| retry.node_for(fragment);
         let out = self.coordination.on_frame(from, &frame, &leader_of);
@@ -258,6 +263,7 @@ impl Hub {
                 senders: &self.senders,
                 prefer: self.prefer.as_ref(),
                 learners: self.learners.as_ref(),
+                led_here: &self.led_here,
             };
             let leader_of = |fragment: u32| retry.node_for(fragment);
             let out = self.coordination.node_down(node, &leader_of);

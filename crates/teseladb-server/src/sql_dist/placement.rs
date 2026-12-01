@@ -145,12 +145,13 @@ fn table_of(reference: &TableReference, database: &str) -> Option<TableName> {
 /// The ranges of the keys `[start, end)` as `backend`'s routing table cuts them, each on its leader, or, with a read
 /// preference that reads replicas (T074b), on the replica the preference picks. A statement that came to a non-voting
 /// node or whose preference names tags (`learners`, 025 FR-081) reads, before any of those, the learner replica of a
-/// non-voting node of the tags where the range has one. `prefer` is [`replica::replica_preference`]'s.
+/// non-voting node of the tags where the range has one. `prefer` is [`replica::replica_preference`]'s. The ranges
+/// without a leader hint that this node found it leads go to `led`, for the retries of their fragments.
 fn ranges_of(
     backend: &ServerBackend,
     (me, learners, prefer): (NodeId, Option<&replica::LearnerAsk<'_>>, Option<&ReadPreference>),
-    start: &[u8],
-    end: &[u8],
+    (start, end): (&[u8], &[u8]),
+    led: &mut BTreeSet<GroupId>,
 ) -> Vec<RangePlace> {
     let mut out = Vec::new();
     let mut from = start.to_vec();
@@ -172,6 +173,9 @@ fn ranges_of(
                 // Without a leader hint the node asks itself whether it leads the range before it takes its own
                 // replica as a follower.
                 let entry = replica::with_local_leader(&entry, me, || backend.leads_locally(&entry));
+                if matches!(entry, std::borrow::Cow::Owned(_)) {
+                    led.insert(entry.group);
+                }
                 let chosen = replica::replica_node(pref, &entry, me, tags);
                 replica::note_placement(replica::placement_of(&entry, me, chosen));
                 chosen.unwrap_or(leader)
@@ -261,6 +265,8 @@ pub fn placement(backend: &mut ServerBackend, job: &SqlJob) -> Result<Placement,
     // `linearizable` reads the leaders whatever the preference (FR-081).
     let prefer = replica::replica_preference(pref.as_ref(), linearizable);
     let mut tables = BTreeMap::new();
+    // The ranges without a leader hint this node found it leads, for the retries of their leaves on replicas.
+    let mut led_here = BTreeSet::new();
     for table in &job.tables {
         // The measurements of a time series were read and unpacked by the command: no fragment reads its buckets.
         if matches!(table.data, TableData::Documents(_)) {
@@ -282,7 +288,9 @@ pub fn placement(backend: &mut ServerBackend, job: &SqlJob) -> Result<Placement,
             .unwrap_or_else(|| vec![(start, end)]);
         let mut ranges: Vec<RangePlace> = spans
             .iter()
-            .flat_map(|(start, end)| ranges_of(backend, (me, learners, prefer), start, end))
+            .flat_map(|(start, end)| {
+                ranges_of(backend, (me, learners, prefer), (start, end), &mut led_here)
+            })
             .collect();
         if counts_rows(job.tables.len()) {
             for range in &mut ranges {
@@ -338,6 +346,7 @@ pub fn placement(backend: &mut ServerBackend, job: &SqlJob) -> Result<Placement,
         prefer: pref.filter(|_| replica.is_some()).map(|p| (p, Arc::clone(&all_tags))),
         stage_chains: backend.routes().stage_chains(),
         learners: learner_reads,
+        led_here: Arc::new(led_here),
     })
 }
 
