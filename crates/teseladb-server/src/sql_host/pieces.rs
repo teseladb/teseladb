@@ -133,6 +133,16 @@ pub(super) fn piece_reader(
     let statistics = statistics.filter(|_| early.is_empty() && filters.is_empty());
     let mut parts: Vec<Value> =
         early.iter().filter_map(|f| f.prefilter(&schema)).map(Value::from).collect();
+    {
+        use crate::sql_filter_trace::{Step, note};
+        let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+        match filters.is_empty() {
+            true => note(Step::PieceWithoutFilters, 1),
+            false => note(Step::PieceWithFilters, 1),
+        }
+        note(Step::FilterNotOnScan, count(filters.len() - early.len()));
+        note(Step::NoPrefilter, count(early.len() - parts.len()));
+    }
     let prefilter = match parts.len() {
         0 => None,
         1 => match parts.pop() {
@@ -195,10 +205,17 @@ pub(super) fn piece_reader(
             fields,
         )
     };
+    use crate::sql_filter_trace::{Step, note};
     let scan = match open(&request, fields.clone()) {
-        Ok(scan) => scan,
+        Ok(scan) => {
+            if request.prefilter.is_some() {
+                note(Step::PrefilterOnScan, 1);
+            }
+            scan
+        }
         // A query filter the stored documents cannot take: the scan reads without it, and the filters drop the rows.
         Err(_) if request.prefilter.is_some() => {
+            note(Step::PrefilterRefused, 1);
             request.prefilter = None;
             open(&request, fields).map_err(from_command)?
         }

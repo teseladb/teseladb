@@ -198,7 +198,11 @@ fn check_joins(c: &mut Client) {
             break;
         }
     }
-    assert!(skipped, "the probe side's fragments ruled out no block");
+    assert!(
+        skipped,
+        "the probe side's fragments ruled out no block; the life of the dynamic filters:\n{}",
+        teseladb_server::sql_filter_trace::report()
+    );
     assert!(teseladb_server::sql_dist::filters_sent() > sent, "the join sent its bounds");
     // The same join with a key the scan does not read as it is: the filter applies to what the fragments send, and
     // the answer is the same.

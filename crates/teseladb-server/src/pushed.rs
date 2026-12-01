@@ -68,6 +68,16 @@ const FILTER_AT: u8 = 2;
 /// statements' marks ([`Work::FilterAt`], 025 FR-052).
 static CORE_BLOCKS_PRUNED: AtomicU64 = AtomicU64::new(0);
 
+/// Data blocks whose zone maps this node's cores checked against a SQL fragment's filter, ruled out or not.
+static CORE_BLOCKS_CHECKED: AtomicU64 = AtomicU64::new(0);
+
+/// The data blocks whose zone maps this node's cores checked against a SQL fragment's filter at its statement's
+/// mark ([`Work::FilterAt`]), since the node started: with [`core_blocks_pruned_total`], how many a filter could rule
+/// out and how many it did (`sql_filter_trace`).
+pub fn core_blocks_checked_total() -> u64 {
+    CORE_BLOCKS_CHECKED.load(Ordering::Relaxed)
+}
+
 /// The data blocks this node's cores passed over by the zone maps of a SQL fragment's filters, reading the parts at the
 /// statement's mark that the views did not serve, since the node started:
 /// `teseladb_sql_blocks_total{kind="core_pruned"}`. The blocks a view passes over count in `kind="pruned"` on the node
@@ -299,6 +309,7 @@ impl Work {
         let sent = std::rc::Rc::new(SentFilter::parse(filter, key)?);
         let prune: teseladb_range::push::BlockFilter =
             std::rc::Rc::new(move |zones: &dyn teseladb_keys::zone::Zones| {
+                CORE_BLOCKS_CHECKED.fetch_add(1, Ordering::Relaxed);
                 let may = sent.block_may_match(zones);
                 if !may {
                     CORE_BLOCKS_PRUNED.fetch_add(1, Ordering::Relaxed);

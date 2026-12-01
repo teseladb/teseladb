@@ -114,10 +114,18 @@ fn filters_to(hub: &Rc<RefCell<Hub>>, fragments: std::ops::Range<u32>) -> Bounds
 fn bounds_to(hub: &Rc<RefCell<Hub>>, fragments: std::ops::Range<u32>) -> BoundsSink {
     let hub = Rc::clone(hub);
     BoundsSink(Rc::new(move |bounds: &[KeyBounds]| {
+        use crate::sql_filter_trace::{Step, note};
+        note(Step::BoundsProduced, 1);
         // The join runs in the statement's driver, never inside a step of a receiver that holds the hub.
-        let Ok(mut hub) = hub.try_borrow_mut() else { return };
-        for filter in bounds.iter().filter_map(DynamicFilter::of_bounds) {
-            hub.send_filter(fragments.clone(), &filter);
+        let Ok(mut hub) = hub.try_borrow_mut() else {
+            note(Step::HubBusy, 1);
+            return;
+        };
+        for key in bounds {
+            match DynamicFilter::of_bounds(key) {
+                Some(filter) => hub.send_filter(fragments.clone(), &filter),
+                None => note(Step::BoundsUntravelled, 1),
+            }
         }
         hub.bounds_went(fragments.clone());
     }))

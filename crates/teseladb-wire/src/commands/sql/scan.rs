@@ -320,13 +320,48 @@ pub struct ScanStats {
     pruned: Cell<u64>,
 }
 
-/// Whether a block with zone maps `zones` may hold a row of `filter`; one that may not is counted as ruled out.
+/// Blocks whose zone maps the node's statements checked against their filters, ruled out or not.
+static BLOCKS_CHECKED: AtomicU64 = AtomicU64::new(0);
+/// Blocks checked and kept whose zone maps knew nothing of any field of the filter (no zone kept for it).
+static BLOCKS_ZONE_UNKNOWN: AtomicU64 = AtomicU64::new(0);
+/// Blocks checked and kept in which no version holds a field of the filter.
+static BLOCKS_FIELD_ABSENT: AtomicU64 = AtomicU64::new(0);
+
+/// The blocks whose zone maps the node's statements checked against their filters, since it started.
+pub fn blocks_checked_total() -> u64 {
+    BLOCKS_CHECKED.load(Ordering::Relaxed)
+}
+
+/// The blocks checked and kept because their zone maps knew nothing of the filter's fields, since the node started.
+pub fn blocks_zone_unknown_total() -> u64 {
+    BLOCKS_ZONE_UNKNOWN.load(Ordering::Relaxed)
+}
+
+/// The blocks checked and kept in which no version holds one of the filter's fields, since the node started.
+pub fn blocks_field_absent_total() -> u64 {
+    BLOCKS_FIELD_ABSENT.load(Ordering::Relaxed)
+}
+
+/// Whether a block with zone maps `zones` may hold a row of `filter`; one that may not is counted as ruled out, and one
+/// kept is counted by what its zones knew of the filter's fields.
 fn may_match(filter: Option<&StoredFilter>, zones: &dyn Zones, stats: &ScanStats) -> bool {
-    let may = filter.is_none_or(|f| f.block_may_match(zones));
+    let Some(filter) = filter else { return true };
+    BLOCKS_CHECKED.fetch_add(1, Ordering::Relaxed);
+    let may = filter.block_may_match(zones);
     if !may {
         count(&stats.pruned, &BLOCKS_PRUNED, 1);
+        return false;
     }
-    may
+    match filter.zone_knowledge(zones) {
+        super::super::query::ZoneKnowledge::Unknown => {
+            BLOCKS_ZONE_UNKNOWN.fetch_add(1, Ordering::Relaxed);
+        }
+        super::super::query::ZoneKnowledge::Absent => {
+            BLOCKS_FIELD_ABSENT.fetch_add(1, Ordering::Relaxed);
+        }
+        super::super::query::ZoneKnowledge::Known => {}
+    }
+    true
 }
 
 impl ScanStats {

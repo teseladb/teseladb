@@ -584,6 +584,52 @@ impl StoredFilter {
     pub(crate) fn block_may_match(&self, zones: &dyn teseladb_keys::zone::Zones) -> bool {
         teseladb_exec::zone::block_may_match(self.plan.filter.expr(), false, zones)
     }
+
+    /// What the zone maps `zones` of a block know of the top-level fields the filter names (025 FR-052, what a scan
+    /// counts of the blocks it kept).
+    pub(crate) fn zone_knowledge(&self, zones: &dyn teseladb_keys::zone::Zones) -> ZoneKnowledge {
+        let mut fields = Vec::new();
+        top_fields(self.plan.filter.expr(), &mut fields);
+        zone_knowledge_of(&fields, zones)
+    }
+}
+
+/// What a block's zone maps know of the fields of a filter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ZoneKnowledge {
+    /// No field of the filter has a zone in the block (or the filter names none).
+    Unknown,
+    /// No version of the block holds one of the filter's fields.
+    Absent,
+    /// The block keeps the bounds or values of a field of the filter.
+    Known,
+}
+
+/// The top-level fields a filter's conjunctions and disjunctions name.
+fn top_fields<'e>(expr: &'e teseladb_mql::Expr, out: &mut Vec<&'e str>) {
+    match expr {
+        teseladb_mql::Expr::And(items) | teseladb_mql::Expr::Or(items) => {
+            for item in items {
+                top_fields(item, out);
+            }
+        }
+        teseladb_mql::Expr::Field { path, .. } if !path.contains('.') => out.push(path.as_str()),
+        _ => {}
+    }
+}
+
+/// What `zones` know of `fields`: [`ZoneKnowledge::Absent`] when one is absent from the block, else
+/// [`ZoneKnowledge::Known`] when one has bounds, else [`ZoneKnowledge::Unknown`].
+fn zone_knowledge_of(fields: &[&str], zones: &dyn teseladb_keys::zone::Zones) -> ZoneKnowledge {
+    use teseladb_keys::zone::Bounds;
+    let known: Vec<Bounds<'_>> = fields.iter().map(|field| zones.field(field)).collect();
+    if known.iter().any(|b| matches!(b, Bounds::Absent)) {
+        ZoneKnowledge::Absent
+    } else if known.iter().any(|b| !matches!(b, Bounds::Unknown)) {
+        ZoneKnowledge::Known
+    } else {
+        ZoneKnowledge::Unknown
+    }
 }
 
 /// Whether `coll` is read through the measurements of its buckets for `cmd` (a time series without `rawData`).
