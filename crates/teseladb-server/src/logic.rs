@@ -252,6 +252,10 @@ enum JoinStep {
 
 type JoinReply = Sender<Result<JoinAccepted, String>>;
 
+/// What Group 0's ranges were built from: the index Group 0 had applied, and each `Meta2` range's
+/// group, applied index and seed.
+type RangesStamp = (u64, Vec<(GroupId, u64, bool)>);
+
 /// Logic of one core.
 pub struct NodeLogic {
     core: MultiRaftCore<CoreSm>,
@@ -343,6 +347,8 @@ pub struct NodeLogic {
     group0_ops: BTreeSet<OpId>,
     /// Group 0's ranges last given to the cores (core 0).
     sent_ranges: Option<Ranges>,
+    /// The index Group 0 had applied, and each `Meta2` range's, when `sent_ranges` was built.
+    ranges_stamp: Option<RangesStamp>,
     /// The catalog last published in the routes (H-017).
     published_catalog: Option<Arc<teseladb_meta::catalog::Catalog>>,
     /// The Group 0 index at which the settings were last looked at, and the settings published.
@@ -442,6 +448,7 @@ impl NodeLogic {
             zone: None,
             group0_ops: BTreeSet::new(),
             sent_ranges: None,
+            ranges_stamp: None,
             published_catalog: None,
             published_settings: (0, None),
             published_indexes: (0, None),
@@ -1211,8 +1218,19 @@ impl NodeLogic {
     /// (core 0).
     fn sync_desc(&mut self) {
         let copies = crate::meta2_ops::copies(&self.core);
+        // Group 0's ranges change only with an entry Group 0 or a `Meta2` range applies: built on
+        // every tick, they cost core 0, which leads Group 0, a copy of every descriptor and a read of
+        // every collection's options, ten times a second per hundred ranges (lane LOAD).
+        let stamp = self.group0().map(|sm| {
+            let meta2 = copies.iter().map(|m| (m.group, m.applied, m.seeded)).collect();
+            (sm.applied, meta2)
+        });
+        if stamp.is_some() && self.sent_ranges.is_some() && stamp == self.ranges_stamp {
+            return;
+        }
         let Some(ranges) = self.group0().map(|sm| Ranges::of_all(sm, &copies)) else { return };
         if self.sent_ranges.as_ref() == Some(&ranges) {
+            self.ranges_stamp = stamp;
             return;
         }
         if let Some(routes) = &self.routes {
@@ -1235,6 +1253,7 @@ impl NodeLogic {
             .count();
         if full == 0 {
             self.sent_ranges = Some(ranges);
+            self.ranges_stamp = stamp;
         }
     }
 

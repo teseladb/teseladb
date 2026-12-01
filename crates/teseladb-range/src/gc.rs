@@ -98,8 +98,8 @@ impl Periodic {
 
 impl RangeHost {
     /// Hands the LSM the threshold of each of this core's ranges that changed since the last time
-    /// (a `SetGcThreshold` applied, a snapshot restored, the first poll), one range at a time so
-    /// that the thresholds of the other keys stay; `true` if it handed any.
+    /// (a `SetGcThreshold` applied, a snapshot restored, the first poll), each over its own
+    /// intervals so that the thresholds of the other keys stay; `true` if it handed any.
     pub(crate) fn hand_gc_thresholds<S: StateMachine + RangeState>(
         &mut self,
         core: &MultiRaftCore<S>,
@@ -109,14 +109,18 @@ impl RangeHost {
             .keys()
             .filter_map(|g| Some((*g, core.state_machine(*g)?.gc_threshold())))
             .collect();
-        let handed = self.gc_handed.take().unwrap_or_default();
+        // A set: a list cost the square of the core's ranges on every poll.
+        let handed: std::collections::BTreeSet<(GroupId, Hlc)> =
+            self.gc_handed.take().unwrap_or_default().into_iter().collect();
         let mut lsm = self.lsm.borrow_mut();
-        let mut moved = false;
-        for (g, t) in marks.iter().filter(|m| !handed.contains(m)) {
-            let r = &self.ranges[g];
-            lsm.set_range_gc_threshold(&intervals(*g, &r.start, &r.end), *t);
-            moved = true;
-        }
+        // Handed together: the LSM works out the thresholds its compactions apply once.
+        let changed: Vec<_> = marks
+            .iter()
+            .filter(|m| !handed.contains(*m))
+            .map(|(g, t)| (intervals(*g, &self.ranges[g].start, &self.ranges[g].end).to_vec(), *t))
+            .collect();
+        let mut moved = !changed.is_empty();
+        lsm.set_range_gc_thresholds(&changed);
         // The windows each range released below its threshold (025 FR-065), when they changed:
         // a range without any hands nothing and costs a lookup.
         for g in self.ranges.keys() {

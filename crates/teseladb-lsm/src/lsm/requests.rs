@@ -14,6 +14,9 @@ use crate::ingest::{FileRef, IngestJob};
 use crate::jobs::Script;
 use crate::sst::reader::Table;
 
+/// A range's intervals and the GC threshold handed for them ([`Lsm::set_range_gc_thresholds`]).
+pub type RangeThreshold = (Vec<(Vec<u8>, Vec<u8>)>, Hlc);
+
 impl Lsm {
     /// Empties `intervals` of `range` so that its snapshot can be ingested (005 FR-012): once
     /// every frozen memtable is flushed, an edit takes the range's flushed index back to 0; then
@@ -64,6 +67,18 @@ impl Lsm {
     /// ingestion over the intervals of a clearing.
     pub fn set_range_gc_threshold(&mut self, intervals: &[(Vec<u8>, Vec<u8>)], threshold: Hlc) {
         self.gc_handed = self.gc_handed.with_intervals(intervals, threshold);
+        self.refresh_gc();
+    }
+
+    /// [`Lsm::set_range_gc_threshold`] for several ranges at once, each with its intervals and
+    /// threshold: the thresholds compactions apply are worked out once, not once per range.
+    pub fn set_range_gc_thresholds(&mut self, ranges: &[RangeThreshold]) {
+        if ranges.is_empty() {
+            return;
+        }
+        for (intervals, threshold) in ranges {
+            self.gc_handed = self.gc_handed.with_intervals(intervals, *threshold);
+        }
         self.refresh_gc();
     }
 
