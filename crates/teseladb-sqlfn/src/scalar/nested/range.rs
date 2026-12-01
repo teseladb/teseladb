@@ -524,7 +524,8 @@ fn generate_range_values(
                 None => break,
             }
         }
-    } else if step < 0 {
+    } else {
+        // The caller refuses a step of 0, so the step here is negative.
         let limit = if include_upper { stop } else { stop.saturating_add(1) };
         if start < limit {
             return Ok(());

@@ -421,3 +421,15 @@ fn concat_joins_texts_and_bytes_skipping_nulls() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn a_pad_with_lengths_for_each_row_takes_at_most_three_arguments() {
+    let rpad = unicode::rpad();
+    let four = vec![
+        array(texts(&TEXT_KINDS[0], &[Some("a")])),
+        ColumnarValue::Array(Rc::new(Int64Array::from(vec![3]))),
+        scalar(text("x")),
+        scalar(text("y")),
+    ];
+    assert_error(call(&rpad, four, 1), "rpad was called with 4 arguments");
+}

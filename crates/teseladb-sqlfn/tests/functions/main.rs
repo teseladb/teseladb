@@ -12,6 +12,7 @@ use teseladb_sqlplan::expr::{ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs,
 mod arrays;
 mod datetime;
 mod math;
+mod nested;
 mod regex;
 mod strings;
 
