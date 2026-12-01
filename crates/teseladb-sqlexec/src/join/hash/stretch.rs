@@ -15,7 +15,8 @@
 //! gives by whether it found a match (a semi or anti join that probes with its left rows, an outer join that keeps the
 //! probe rows) is decided across the chunks: each pass marks the rows that found one, and a last pass over the probe
 //! rows gives those that found none. So no input ends in `ExceededMemoryLimit` while the temporary store takes the
-//! files. The mark is one bit per probe row of the stretch, outside the operator's limit.
+//! files. The mark is one bit per probe row of the stretch, outside the operator's limit and charged to the statement
+//! with the join's other memory outside its buffers.
 
 use teseladb_columns::array::UInt32Array;
 use teseladb_columns::compute::take_record_batch;
@@ -109,6 +110,11 @@ impl ChunkProbe {
     /// A new pass starts at the first probe row.
     fn restart(&mut self) {
         self.base = 0;
+    }
+
+    /// The bytes the marks hold, which the join charges to the statement.
+    pub(super) fn bytes(&self) -> usize {
+        self.found.capacity() * std::mem::size_of::<u64>()
     }
 }
 

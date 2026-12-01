@@ -12,6 +12,7 @@
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+use teseladb_columns::account::Charge;
 use teseladb_columns::array::{Array, ArrayRef, BooleanArray, UInt32Array, new_null_array};
 use teseladb_columns::compute::select::coalesce::BatchCoalescer;
 use teseladb_columns::compute::{interleave_record_batch, take_record_batch};
@@ -116,6 +117,9 @@ pub struct HashJoin {
     /// Which probe rows of a stretch joined in chunks found a match in an earlier chunk, when the join gives probe
     /// rows by whether they found one.
     chunk_probe: Option<ChunkProbe>,
+    /// What the join holds outside the buffers of its batches (its key rows, tables, links and the bits of a
+    /// stretch joined in chunks), charged to the statement (FR-034).
+    outside: Charge,
     /// A probe batch whose walk stopped inside the chain of a row, the partition it probes (all, when `None`) and
     /// where it resumes.
     resume: Option<(RecordBatch, Option<usize>, Resume)>,
@@ -190,6 +194,7 @@ impl HashJoin {
             unmatchable: 0,
             stretches: VecDeque::new(),
             chunk_probe: None,
+            outside: Charge::default(),
             resume: None,
             bounds: None,
             kind,
@@ -516,7 +521,9 @@ struct Resume {
 
 impl Operator for HashJoin {
     fn step(&mut self, budget: &mut Budget, input: &mut Inputs, env: &StatementEnv) -> Step {
-        self.step_inner(budget, input, env).unwrap_or_else(Step::Failed)
+        let step = self.step_inner(budget, input, env).unwrap_or_else(Step::Failed);
+        self.hold_outside(env);
+        step
     }
 
     fn schema(&self) -> SchemaRef {
@@ -529,6 +536,23 @@ impl Operator for HashJoin {
 
     fn name(&self) -> &'static str {
         "HashJoin"
+    }
+}
+
+impl HashJoin {
+    /// The bytes the join holds outside the buffers of its batches: the key rows, tables and links of the partitions
+    /// in memory, and the bits of the probe rows of a stretch joined in chunks.
+    fn outside_bytes(&self) -> usize {
+        // `held` weighs each build row's place, link and mark at 16 bytes.
+        let parts = self.held().saturating_sub(self.buffers.memory_usage());
+        parts + self.chunk_probe.as_ref().map_or(0, ChunkProbe::bytes)
+    }
+
+    /// Charges the statement with what the join holds outside the buffers now (FR-034): the buffers are charged as
+    /// they are reserved, the rest is not.
+    fn hold_outside(&mut self, env: &StatementEnv) {
+        let bytes = self.outside_bytes();
+        self.outside.hold(&env.memory, bytes);
     }
 }
 
@@ -574,6 +598,45 @@ mod tests {
             join.take_part(index);
         }
         assert_eq!(join.buffers.memory_usage(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn the_tables_links_and_chunk_marks_of_a_join_are_charged_to_the_statement_and_given_back()
+    -> Result<()> {
+        let schema = Rc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let keys: ArrayRef = Rc::new(Int64Array::from_iter_values(0..10_000));
+        let batch = RecordBatch::try_new(Rc::clone(&schema), vec![keys]).expect("a batch");
+        let env = StatementEnv::new(0, 7, teseladb_columns::account::MemoryAccount::new(1 << 30));
+        let mut join = HashJoin::try_new(
+            JoinType::Anti,
+            Rc::clone(&schema),
+            Rc::clone(&schema),
+            vec![0],
+            vec![0],
+            BuildSide::Right,
+        )?;
+        join.keyed = Some(Keyed::new(42));
+        join.add_build(&batch)?;
+        let before = env.memory.used();
+
+        join.hold_outside(&env);
+        let tables = env.memory.used() - before;
+        // A stretch joined in chunks marks a million probe rows: one bit each.
+        let mut marks = ChunkProbe::default();
+        marks.mark(999_999, true);
+        join.chunk_probe = Some(marks);
+        join.hold_outside(&env);
+        let with_marks = env.memory.used() - before;
+
+        assert!(tables >= 10_000 * 16, "{tables} bytes charged for 10,000 build rows");
+        assert!(with_marks >= tables + 1_000_000 / 8, "{with_marks} bytes with the marks");
+        join.chunk_probe = None;
+        for index in 0..FANOUT {
+            join.take_part(index);
+        }
+        join.hold_outside(&env);
+        assert_eq!(env.memory.used(), before, "everything given back");
         Ok(())
     }
 }
