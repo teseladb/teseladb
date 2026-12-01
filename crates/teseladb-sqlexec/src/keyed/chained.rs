@@ -58,16 +58,12 @@ impl Building {
         self.names = names;
     }
 
-    /// Whether its chain ends with a reduction: nothing more goes after it.
-    fn reduced(&self) -> bool {
-        self.cut.stage.post.last().is_some_and(|step| step.partial.is_some())
-    }
+    // A reduction (`partial_aggregate`, `top_k`) is always the last step of a chain: `aggregate_stage` and
+    // `chained_cut` send or finish the stage right after it, and `stage_of` adds filters and projections only to a
+    // stage it just built. No step goes after a reduction.
 
     /// Its partitions also run the filter `predicate`, which gives `schema`.
     fn filter(&mut self, predicate: &Rc<dyn PhysicalExpr>, schema: &SchemaRef) -> Option<()> {
-        if self.reduced() {
-            return None;
-        }
         let step =
             post_step(&self.cut.schema, &self.names, Some(predicate), None, None, self.batch_rows)?;
         // A filter keeps the columns, their names and how its rows are spread.
@@ -82,9 +78,6 @@ impl Building {
         exprs: &[(Rc<dyn PhysicalExpr>, String)],
         schema: &SchemaRef,
     ) -> Option<()> {
-        if self.reduced() {
-            return None;
-        }
         let out = unique_names(schema);
         let step = post_step(
             &self.cut.schema,
@@ -106,9 +99,7 @@ impl Building {
 
     /// Its partitions also run the partial half of `aggregate`, whose states are `states`.
     fn partial_aggregate(&mut self, aggregate: &AggregateSpec, states: &SchemaRef) -> Option<()> {
-        if self.reduced() || aggregate.input_schema.fields().len() != self.names.len() {
-            return None;
-        }
+        // The aggregation's input is what the stage gives, whose columns `names` names one by one.
         // The aggregates name their columns by their place, under the names the partitions give them: a join of
         // two tables with an `_id` each, grouped by both (TPC-H Q18's shape), names each one alone.
         let renamed = named(aggregate.input_schema.fields().iter(), &self.names);
@@ -130,9 +121,6 @@ impl Building {
 
     /// Its partitions also keep only the first `fetch` rows by `exprs`; the coordinator merges them.
     fn top_k(&mut self, exprs: &[PhysicalSortExpr], fetch: usize) -> Option<()> {
-        if self.reduced() {
-            return None;
-        }
         let renamed = named(self.cut.schema.fields().iter(), &self.names);
         let order = exprs
             .iter()
