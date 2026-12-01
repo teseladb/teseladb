@@ -330,6 +330,17 @@ impl NodeProc {
         }
     }
 
+    /// Whether the node's SQL runs statements within `timeout` ([`Node::wait_sql_ready`]): right after a node starts
+    /// or joins, the `sql` command answers `CommandNotSupported` until every node recorded its versions (025 FR-056).
+    /// A zero `timeout` gives `false` without asking.
+    ///
+    /// [`Node::wait_sql_ready`]: crate::node::Node::wait_sql_ready
+    #[must_use]
+    pub fn wait_sql_ready(&self, timeout: Duration) -> bool {
+        !timeout.is_zero()
+            && self.ask(&format!("{} {}", super::SQL_READY, timeout.as_millis()), timeout) == "ok 1"
+    }
+
     fn ask_ready(&self, timeout: Duration) -> bool {
         self.ask(&format!("ready {}", timeout.as_millis()), timeout) == "ok 1"
     }

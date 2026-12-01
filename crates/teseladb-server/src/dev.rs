@@ -25,6 +25,26 @@ const LOOPBACK: Ipv4Addr = Ipv4Addr::LOCALHOST;
 /// Longest the founder takes to create the cluster.
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Longest every node of a new cluster takes until its SQL runs statements: the others joined and every node
+/// recorded its versions in Group 0 (025 FR-056).
+pub const SQL_READY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Waits until the SQL of every node of `nodes` runs statements, at most `timeout` for each: until then the `sql`
+/// command answers `CommandNotSupported`, so the cluster is not announced ready before.
+///
+/// # Errors
+///
+/// `NodeError::Join` naming the first node whose SQL was not ready in time.
+pub fn wait_sql_ready(nodes: &[NodeProc], timeout: Duration) -> Result<(), NodeError> {
+    match nodes.iter().find(|n| !n.wait_sql_ready(timeout)) {
+        None => Ok(()),
+        Some(n) => Err(NodeError::Join(format!(
+            "the SQL of node {} was not ready within {timeout:?}: versions not all recorded",
+            n.node_id().0
+        ))),
+    }
+}
+
 /// Starts the development cluster with `program` (the `teseladb` binary) as its nodes' processes;
 /// `seed` fixes the elections.
 pub fn start(program: &Path, o: &DevOpts, seed: Option<u64>) -> Result<Vec<NodeProc>, NodeError> {
@@ -216,6 +236,15 @@ pub fn run(
             return 1;
         }
     };
+    // The cluster is ready once its SQL is too: a statement sent on the ready lines does not get 115.
+    if let Err(e) = wait_sql_ready(&nodes, SQL_READY_TIMEOUT) {
+        let _ = writeln!(err, "teseladb: {e}");
+        for n in nodes {
+            n.stop();
+        }
+        signals.stop();
+        return 1;
+    }
     let ids: Vec<u64> = nodes.iter().map(|n| n.node_id().0).collect();
     for n in &nodes {
         let id = n.node_id();

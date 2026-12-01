@@ -4,7 +4,7 @@
 //!
 //! A node process writes one line to standard output once its ports are open (`member peer=…
 //! clients=… admin=… http=… cores=…`), or `error <kind> <message>` if it could not start, and then
-//! answers the requests of its standard input one line each ([`serve`]): `ready`, `id`, `view`,
+//! answers the requests of its standard input one line each ([`serve`]): `ready`, `sql-ready`, `id`, `view`,
 //! `status`, `range`, `ranges`, `put`, `get`, `token`. It stops when its standard input ends (its
 //! parent is gone) or on `SIGTERM`/`SIGINT`. Its log goes to standard error, which [`NodeProc`]
 //! sends to a file.
@@ -55,6 +55,8 @@ pub const PORTS: &str = "--ports";
 const MEMBER: &str = "member";
 /// The line a node process writes when it could not start.
 const ERROR: &str = "error";
+/// The request that waits until the node's SQL gates are open ([`Node::wait_sql_ready`]).
+const SQL_READY: &str = "sql-ready";
 /// An empty list or a missing value in a line.
 const NONE: &str = "-";
 /// Longest a node process takes to open its ports or say why it could not.
@@ -337,6 +339,9 @@ fn answer(node: &Node, line: &str) -> String {
     let ms = |w: Option<&&str>| w.and_then(|w| w.parse().ok()).map_or(ASK, Duration::from_millis);
     match words.as_slice() {
         ["ready", rest @ ..] => format!("ok {}", u8::from(node.wait_ready(ms(rest.first())))),
+        [SQL_READY, rest @ ..] => {
+            format!("ok {}", u8::from(node.wait_sql_ready(ms(rest.first()))))
+        }
         ["id"] => format!(
             "ok {} {} {}",
             node.node_id().0,
