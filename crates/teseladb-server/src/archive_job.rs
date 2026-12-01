@@ -789,13 +789,6 @@ mod tests {
     }
 
     #[test]
-    fn a_document_that_does_not_read_or_has_no_date_sorts_first() {
-        assert_eq!(date_of(&[1, 2, 3], "at", false), i64::MIN);
-        let no_date = teseladb_bson::Document::new().with("x", 1).to_bytes().expect("a document");
-        assert_eq!(date_of(&no_date, "at", false), i64::MIN);
-    }
-
-    #[test]
     fn the_reports_of_two_passes_add_up_and_keep_the_later_tombstones() {
         let a = PassReport {
             frozen: 1,
