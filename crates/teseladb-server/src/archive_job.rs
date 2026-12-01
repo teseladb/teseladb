@@ -16,8 +16,11 @@
 //!
 //! A pass decides from the replicated state alone, so a new owner resumes where the old one
 //! stopped; an object written by an owner that lost the range before proposing its entry is
-//! garbage the next pass deletes. The job of a range runs on one node: the one Group 0 wants as
-//! its leader, or its first voter.
+//! garbage the next pass deletes. The job of a range runs on one node: the one whose replica leads
+//! the range in Raft. The leader Group 0 wants, read from each node's routing table, was not one
+//! node: while the tables caught up two nodes took the same range, wrote objects of the same name
+//! at the same mark for two partitions of it and overwrote each other's (drivers' battery,
+//! 1-12-2026: checksum mismatches and failed uploads on a new cluster).
 
 mod window;
 
@@ -35,7 +38,6 @@ use teseladb_range::command::Command;
 use teseladb_router::table::RouteEntry;
 use teseladb_sql::archive::file::{self, ArchiveRow, FileHeader, FileLayout};
 use teseladb_sql::archive::job::{self, Next, PassInput};
-use teseladb_types::NodeId;
 use teseladb_wire::commands::Backend;
 use teseladb_wire::error::{CommandError, INTERNAL_ERROR};
 
@@ -182,11 +184,6 @@ impl std::fmt::Display for StepError {
 
 fn internal(what: impl std::fmt::Display) -> StepError {
     StepError::Command(CommandError::new(INTERNAL_ERROR, what.to_string()))
-}
-
-/// The node that runs the job of a range: the one Group 0 wants as its leader, or its first voter.
-pub fn owner(route: &RouteEntry) -> Option<NodeId> {
-    route.leader_hint.or_else(|| route.voters.first().copied())
 }
 
 /// The keys both spans hold (an empty end is no end); `None` when they share none.
@@ -429,7 +426,7 @@ impl ArchiveJob {
 
     /// Deletes the objects of the manifests that wait in the catalog's dropped ones (a dropped
     /// collection's, or one whose rule was taken away with `purge`: 025 FR-068, T158), on the
-    /// node that owns the range of the collection's first key, and removes each entry once its
+    /// node whose replica leads the range of the collection's first key, and removes each entry once its
     /// object is gone. A store that does not answer leaves the rest for a later pass. The node's
     /// kept rows of them are dropped after ([`crate::archive_reads::forget_objects`]). Objects of another
     /// cluster (a restored backup's) never reach these manifests.
@@ -448,7 +445,6 @@ impl ArchiveJob {
         use teseladb_wire::commands::parameters::{
             ARCHIVE_BACKUP_RETENTION, archive_backup_retention_ms,
         };
-        let me = backend.node_id();
         let dropped = backend.archive_dropped()?;
         self.dropped_seen.retain(|id, _| dropped.iter().any(|(d, _)| d == id));
         if dropped.is_empty() {
@@ -461,7 +457,7 @@ impl ArchiveJob {
         for (id, state) in dropped {
             let first = teseladb_keys::KeyBuilder::index_prefix(state.tenant, id, 0);
             let ra = backend.range_archive(first.as_bytes())?;
-            if owner(&ra.route) != Some(me) {
+            if !backend.leads(&ra.route) {
                 continue;
             }
             // The drop's own time, kept by Group 0; a manifest dropped before it kept one counts
@@ -522,14 +518,13 @@ impl ArchiveJob {
         (cluster, now_ms): (&str, i64),
         report: &mut PassReport,
     ) -> Result<(), StepError> {
-        let me = backend.node_id();
         let mut key = docs.0.clone();
         loop {
             let ra = backend.range_archive(&key)?;
             let range_end = ra.end.clone();
             let span = clip(&(ra.start.clone(), ra.end.clone()), &docs);
             if let Some(span) = span
-                && owner(&ra.route) == Some(me)
+                && backend.leads(&ra.route)
             {
                 self.range(
                     backend,
@@ -775,24 +770,6 @@ mod tests {
     }
 
     #[test]
-    fn the_job_of_a_range_runs_on_the_node_group0_wants_as_its_leader() {
-        let mut route = RouteEntry {
-            group: teseladb_types::GroupId(3),
-            start: vec![],
-            end: vec![],
-            core: 0,
-            voters: vec![NodeId(2), NodeId(5)],
-            generation: 0,
-            replica_epoch: 0,
-            leader_hint: None,
-            moved_ms: 0,
-        };
-        assert_eq!(owner(&route), Some(NodeId(2)));
-        route.leader_hint = Some(NodeId(5));
-        assert_eq!(owner(&route), Some(NodeId(5)));
-    }
-
-    #[test]
     fn spans_are_clipped_to_the_collections_documents() {
         let docs = (vec![1, 0], vec![1, 9]);
         assert_eq!(clip(&(vec![0], vec![]), &docs), Some(docs.clone()));
@@ -836,22 +813,6 @@ mod tests {
         assert_eq!(spans, vec![teseladb_wire::commands::query::documents_of(&single)]);
         let bad = collection(9, teseladb_bson::Document::new().with(PARTITIONS, 0_i32));
         assert!(partition_documents(&bad).is_err(), "a partition count outside 1 to 64");
-    }
-
-    #[test]
-    fn a_range_with_no_voter_and_no_leader_has_no_owner() {
-        let route = RouteEntry {
-            group: teseladb_types::GroupId(1),
-            start: vec![],
-            end: vec![],
-            core: 0,
-            voters: Vec::new(),
-            generation: 0,
-            replica_epoch: 0,
-            leader_hint: None,
-            moved_ms: 0,
-        };
-        assert_eq!(owner(&route), None);
     }
 
     #[test]
