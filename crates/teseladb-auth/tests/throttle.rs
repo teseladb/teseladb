@@ -114,6 +114,29 @@ fn the_addresses_of_one_ipv6_block_count_together() {
     assert!(!f.refuses(Some("10.0.0.8"), None, 1));
 }
 
+/// Text that is not an IPv6 address counts as itself, never for the `/64` of an address it resembles.
+#[test]
+fn text_that_is_not_an_ipv6_address_never_counts_for_a_block() {
+    for text in [
+        "1::2::3",
+        "1:::5",
+        ":1:0:0:0:0:0:0:9",
+        "1:0:0:0:0:0:0:9:",
+        "1:2:3:4:5:6:7:8::",
+        "+1::5",
+        "1::-5",
+    ] {
+        let mut f = FailedLogins::new();
+        for _ in 0..MAX_FAILURES_PER_ADDRESS {
+            f.failed(Some(text), None, 0);
+        }
+        assert!(f.refuses(Some(text), None, 1), "{text} counts as itself");
+        for address in ["1::5", "1::9", "1:2:3:4::1"] {
+            assert!(!f.refuses(Some(address), None, 1), "{text} counted for {address}");
+        }
+    }
+}
+
 #[test]
 fn every_connection_of_a_client_counts_for_its_ip() {
     assert_eq!(address_of("10.1.2.3:51000"), "10.1.2.3");

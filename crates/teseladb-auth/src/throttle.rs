@@ -112,16 +112,25 @@ fn ipv6_block(text: &str) -> Option<String> {
     {
         return Some(v4.to_owned());
     }
+    // Groups of one to four hex digits between single colons: an empty group (`1:::2`, a second `::`, a colon at
+    // either end) or a sign is not an address.
     let groups = |part: &str| -> Option<Vec<u16>> {
+        if part.is_empty() {
+            return Some(Vec::new());
+        }
         part.split(':')
-            .filter(|g| !g.is_empty())
-            .map(|g| if g.len() <= 4 { u16::from_str_radix(g, 16).ok() } else { None })
+            .map(|g| {
+                let digits =
+                    !g.is_empty() && g.len() <= 4 && g.bytes().all(|b| b.is_ascii_hexdigit());
+                if digits { u16::from_str_radix(g, 16).ok() } else { None }
+            })
             .collect()
     };
     let full: Vec<u16> = match text.split_once("::") {
         Some((head, tail)) => {
             let (head, tail) = (groups(head)?, groups(tail)?);
-            let missing = 8_usize.checked_sub(head.len() + tail.len())?;
+            // `::` stands for one group of zeros at least.
+            let missing = 8_usize.checked_sub(head.len() + tail.len()).filter(|&m| m > 0)?;
             head.into_iter().chain(std::iter::repeat_n(0, missing)).chain(tail).collect()
         }
         None => groups(text)?,
