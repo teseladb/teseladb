@@ -141,6 +141,25 @@ fn spread_cursor(nodes: &[NodeProc]) -> (usize, usize, Client, i64) {
 /// [`spread_cursor`] with the read preference `pref`, when given.
 #[cfg(target_os = "linux")]
 fn spread_cursor_with(nodes: &[NodeProc], pref: Option<&Document>) -> (usize, usize, Client, i64) {
+    // The ranges get their followers a while after the cluster forms (their snapshots carry the load): until a
+    // range's new replicas settle, its descriptor names them learners, a replica preference finds no follower and
+    // the fragment stays on the leader. Every node is tried again, round after round, until one sends fragments
+    // elsewhere.
+    let end = Instant::now() + READY * 2;
+    loop {
+        if let Some(found) = spread_round(nodes, pref) {
+            return found;
+        }
+        assert!(Instant::now() < end, "no node sent fragments to another node");
+    }
+}
+
+/// One round of [`spread_cursor_with`]: each node as coordinator, for a few seconds each.
+#[cfg(target_os = "linux")]
+fn spread_round(
+    nodes: &[NodeProc],
+    pref: Option<&Document>,
+) -> Option<(usize, usize, Client, i64)> {
     for coordinator in 0..nodes.len() {
         let mut c = Client::new(&nodes[coordinator]);
         for (name, value) in [("sqlExchangeCreditBytes", CREDIT), ("sqlBatchRows", 16)] {
@@ -162,7 +181,7 @@ fn spread_cursor_with(nodes: &[NodeProc], pref: Option<&Document>) -> (usize, us
                 .filter(|&i| i != coordinator)
                 .find(|&i| sql_status(&mut Client::new(&nodes[i]), "fragments") > 0);
             if let Some(remote) = remote {
-                return (coordinator, remote, c, id);
+                return Some((coordinator, remote, c, id));
             }
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -171,7 +190,7 @@ fn spread_cursor_with(nodes: &[NodeProc], pref: Option<&Document>) -> (usize, us
             .with("cursors", Value::Array(vec![Value::Int64(id)]));
         let _ = c.run(DB, kill);
     }
-    panic!("no node sent fragments to another node");
+    None
 }
 
 /// The rest of cursor `id`, read with `c`: the `_id`s of its rows and how many came, or the error that ended it.
