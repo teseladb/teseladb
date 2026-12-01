@@ -20,6 +20,12 @@ pub type Test = (&'static str, fn());
 /// A node configuration a test's processes take by name.
 pub type Recipe = (&'static str, fn(&NodeArgs) -> NodeConfig);
 
+/// The longest a test may run, its node's stop included: past it the test fails with its name, instead of keeping the
+/// gate waiting with no output.
+const TEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1_200);
+/// How often a running test is looked at.
+const LOOK: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// Options of the standard harness that take a value.
 const VALUE_OPTIONS: &[&str] =
     &["--test-threads", "--skip", "--format", "--color", "--logfile", "-Z", "--shuffle-seed"];
@@ -113,13 +119,40 @@ pub fn main(tests: &[Test], recipes: &[Recipe]) {
     std::process::exit(101);
 }
 
-/// Runs test `f` in a thread of this process; whether it passed.
+/// Runs test `f` in a thread of this process; whether it passed. A test still running after [`TEST_DEADLINE`] ends
+/// the process with its name: a thread cannot be stopped, and the process is the test's alone.
 fn in_a_thread(name: &str, f: fn()) -> bool {
-    thread::Builder::new().name(name.to_owned()).spawn(f).expect("a test thread").join().is_ok()
+    let test = thread::Builder::new().name(name.to_owned()).spawn(f).expect("a test thread");
+    let end = std::time::Instant::now() + TEST_DEADLINE;
+    while !test.is_finished() {
+        if std::time::Instant::now() >= end {
+            println!("test {name} ... FAILED: still running after {TEST_DEADLINE:?}");
+            std::process::exit(101);
+        }
+        thread::sleep(LOOK);
+    }
+    test.join().is_ok()
 }
 
-/// Runs test `name` alone in a process of its own, this binary with its name; whether it passed.
+/// Runs test `name` alone in a process of its own, this binary with its name; whether it passed. A process still
+/// running after [`TEST_DEADLINE`] is killed and the test failed.
 fn in_a_process(name: &str) -> bool {
     let exe = std::env::current_exe().expect("the test binary");
-    std::process::Command::new(exe).args(["--exact", name]).status().is_ok_and(|s| s.success())
+    let Ok(mut child) = std::process::Command::new(exe).args(["--exact", name]).spawn() else {
+        return false;
+    };
+    let end = std::time::Instant::now() + TEST_DEADLINE;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if std::time::Instant::now() < end => thread::sleep(LOOK),
+            Ok(None) => {
+                println!("test {name} ... killed: still running after {TEST_DEADLINE:?}");
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+            Err(_) => return false,
+        }
+    }
 }
