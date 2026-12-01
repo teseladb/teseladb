@@ -76,10 +76,22 @@ impl Writer {
     }
 }
 
+/// `DuplicateKey`.
+const DUPLICATE_KEY: i32 = 11000;
+
+/// Whether a refusal with `code` of the insert of a document says an earlier attempt wrote it: a
+/// node stopped or a connection dropped after the insert applied and before its reply, and the
+/// retry (`retried`) finds its `_id` taken. A duplicate at the first attempt is a failure.
+fn already_written(code: i32, retried: bool) -> bool {
+    retried && code == DUPLICATE_KEY
+}
+
 fn write_until(stop: &AtomicBool, up: &Mutex<BTreeMap<u8, SocketAddr>>, tally: &Tally, first: i64) {
     let mut clients: BTreeMap<u8, Client> = BTreeMap::new();
     let mut id = first;
     let mut turn = 0usize;
+    // Whether an attempt to insert `id` failed already, its outcome unknown.
+    let mut retried = false;
     while !stop.load(Ordering::Acquire) {
         let nodes: Vec<(u8, SocketAddr)> =
             up.lock().map(|u| u.iter().map(|(k, a)| (*k, *a)).collect()).unwrap_or_default();
@@ -106,9 +118,19 @@ fn write_until(stop: &AtomicBool, up: &Mutex<BTreeMap<u8, SocketAddr>>, tally: &
             Ok(Reply::Ok(_)) => {
                 tally.acked.fetch_add(1, Ordering::Relaxed);
                 id += 1;
+                retried = false;
             }
-            Ok(Reply::Failed(code, msg)) => fail(tally, node, format!("{code}: {msg}")),
+            Ok(Reply::Failed(code, _)) if already_written(code, retried) => {
+                tally.acked.fetch_add(1, Ordering::Relaxed);
+                id += 1;
+                retried = false;
+            }
+            Ok(Reply::Failed(code, msg)) => {
+                retried = true;
+                fail(tally, node, format!("{code}: {msg}"));
+            }
             Err(why) => {
+                retried = true;
                 clients.remove(&node);
                 fail(tally, node, why);
             }
@@ -218,6 +240,13 @@ mod tests {
         assert!(matches!(d.get("o"), Some(Value::Document(_))));
         let Some(Value::Document(wc)) = cmd.get("writeConcern") else { panic!() };
         assert_eq!(wc.get("w"), Some(&Value::from("majority")));
+    }
+
+    #[test]
+    fn a_retried_insert_found_written_counts_as_acknowledged_and_a_first_duplicate_fails() {
+        assert!(already_written(DUPLICATE_KEY, true));
+        assert!(!already_written(DUPLICATE_KEY, false));
+        assert!(!already_written(91, true));
     }
 
     #[test]
