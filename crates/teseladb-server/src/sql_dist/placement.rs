@@ -199,7 +199,17 @@ pub(super) fn counts_rows(tables: usize) -> bool {
 /// The live documents of collection `coll` (tenant and number) in `range`, from the counts its leader keeps; 0, which
 /// the planner reads as unknown, when the range cannot say them.
 fn range_rows(backend: &mut ServerBackend, coll: (u32, u32), range: &RangePlace) -> u64 {
-    match backend.doc_tally(coll, (range.start.as_slice(), range.end.as_slice())) {
+    // A collection spread over partitions (003 FR-012, D-186) keeps each partition's documents, and their counts,
+    // under the partition's own number: the range is asked for the number its keys carry.
+    let (tenant, first) = coll;
+    let number = crate::sql_host::number_of_key(&range.start)
+        .filter(|&n| {
+            n != first
+                && teseladb_wire::commands::Backend::partitions_at(backend, tenant, first)
+                    .is_some_and(|p| p.contains(n))
+        })
+        .unwrap_or(first);
+    match backend.doc_tally((tenant, number), (range.start.as_slice(), range.end.as_slice())) {
         Ok(Some((rows, _, _))) => rows,
         Ok(None) => 0,
         // Only the plan's estimate is lost: the statement reads the range all the same.
