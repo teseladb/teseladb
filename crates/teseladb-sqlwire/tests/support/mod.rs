@@ -42,6 +42,8 @@ pub struct FakeEngine {
     pub on_set: Vec<(String, String)>,
     /// The changes not yet taken by the connection.
     pub changed: Vec<(String, String)>,
+    /// Statements whose columns `describe` does not know (they are known when they run).
+    pub undescribed: Vec<String>,
 }
 
 pub fn credentials(password: &str) -> Credentials {
@@ -83,6 +85,9 @@ impl Engine for FakeEngine {
             return Ok(Description { param_types: param_types.to_vec(), columns: None });
         }
         let (columns, _) = self.results.get(sql).ok_or_else(|| unknown(sql))?;
+        if self.undescribed.iter().any(|s| s == sql) {
+            return Ok(Description { param_types: param_types.to_vec(), columns: None });
+        }
         let params = sql.matches('$').count();
         let types = (0..params)
             .map(|i| param_types.get(i).copied().filter(|t| *t != 0).unwrap_or(oid::INT8))

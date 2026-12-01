@@ -224,6 +224,37 @@ fn a_row_that_fails_ends_its_portal_and_the_portal_is_gone() {
 }
 
 #[test]
+fn a_short_list_of_formats_is_refused_when_the_columns_are_known_only_as_the_statement_runs() {
+    // Before, a statement `describe` gave no columns for was bound with any count of formats, and the columns past
+    // them went in text although the client asked for others.
+    let mut engine = FakeEngine::with_user(USER, "admin");
+    let sql = "SELECT a, b, c FROM w";
+    engine.results.insert(
+        sql.into(),
+        (
+            vec![int_column("a"), int_column("b"), int_column("c")],
+            vec![vec![Value::Int64(1), Value::Int64(2), Value::Int64(3)]],
+        ),
+    );
+    engine.undescribed.push(sql.into());
+    let mut h = Harness::ready(engine);
+    let bind = |result_formats: Vec<i16>| Frontend::Bind {
+        portal: String::new(),
+        statement: String::new(),
+        param_formats: vec![],
+        params: vec![],
+        result_formats,
+    };
+    let answer = h.send(&[parse("", sql), bind(vec![1, 0]), execute("", 0), Frontend::Sync]);
+    assert_eq!(answer[..2], [Backend::ParseComplete, Backend::BindComplete], "{answer:?}");
+    assert_eq!(sqlstate_of(&answer[2]), Some(sqlstate::PROTOCOL_VIOLATION), "{answer:?}");
+    assert_eq!(answer[3..], [Backend::ReadyForQuery(TxStatus::Idle)]);
+    // One per column binds and runs.
+    let answer = h.send(&[parse("", sql), bind(vec![1, 0, 0]), execute("", 0), Frontend::Sync]);
+    assert!(answer.iter().all(|m| sqlstate_of(m).is_none()), "{answer:?}");
+}
+
+#[test]
 fn each_column_is_sent_in_its_own_format_and_a_short_list_is_refused() {
     let mut engine = FakeEngine::with_user(USER, "admin");
     engine.results.insert(
