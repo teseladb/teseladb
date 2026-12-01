@@ -36,6 +36,20 @@ impl Trace {
         }
     }
 
+    /// Whether the lines are kept.
+    pub fn keeps(&self) -> bool {
+        self.lines.is_some()
+    }
+
+    /// Adds a line about the state of the run at `now`, when the lines are kept: a note for
+    /// whoever reads the trace, outside the hash and the events, so that a run with notes has the
+    /// trace hash of one without them.
+    pub fn note(&mut self, now: Nanos, text: &str) {
+        if let Some(lines) = &mut self.lines {
+            lines.push(format!("{:>14}         - note {text}", now.0));
+        }
+    }
+
     /// Recorded events.
     pub fn events(&self) -> u64 {
         self.events
@@ -80,5 +94,25 @@ mod tests {
         assert!(none.is_none());
         assert_eq!(lines.unwrap().len(), 2);
         assert_eq!(short_hex(&a).len(), 32);
+    }
+
+    #[test]
+    fn a_note_is_a_kept_line_outside_the_hash_and_the_events() {
+        let mut noted = Trace::new(true);
+        noted.record(Nanos(1), 1, "tick", 0, "a");
+        noted.note(Nanos(1), "n0 role=Leader");
+        assert!(noted.keeps());
+        assert_eq!(noted.events(), 1);
+        let mut plain = Trace::new(true);
+        plain.record(Nanos(1), 1, "tick", 0, "a");
+        let mut dropped = Trace::new(false);
+        dropped.note(Nanos(1), "never kept");
+        assert!(!dropped.keeps());
+        let (hash, lines) = noted.finish();
+        assert_eq!(hash, plain.finish().0, "notes leave the hash as it was");
+        let lines = lines.expect("kept");
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].ends_with("note n0 role=Leader"), "{lines:?}");
+        assert!(dropped.finish().1.is_none());
     }
 }
