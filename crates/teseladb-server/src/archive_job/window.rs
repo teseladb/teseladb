@@ -34,8 +34,8 @@ impl ArchiveJob {
             };
             let rows: Vec<ArchiveRow> =
                 rows.into_iter().map(|r| ArchiveRow { key: r.key, doc: r.doc }).collect();
-            let written = file::write_file(&schema, &header, rows, FileLayout::default())
-                .map_err(internal)?;
+            let written =
+                file::write_file(&schema, &header, rows, self.layout).map_err(internal)?;
             // The store puts its own prefix before every key.
             let seq = u32::try_from(sequence).unwrap_or(u32::MAX);
             // The stored bytes, sealed with the cluster's archive key on a node with encryption
