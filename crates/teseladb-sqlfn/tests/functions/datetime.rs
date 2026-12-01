@@ -302,3 +302,32 @@ fn date_trunc_cuts_at_the_local_midnight_of_a_named_zone() -> Result<()> {
     assert_eq!(rows(&column), vec![expected]);
     Ok(())
 }
+
+#[test]
+fn to_timestamp_refuses_texts_past_nanoseconds_and_formats_it_cannot_read() {
+    let to_timestamp = datetime::to_timestamp(&ConfigOptions::default());
+    let past = "have to be between 1677-09-21T00:12:44.0 and 2262-04-11T23:47:16.854775804";
+    assert_error(invoke(&to_timestamp, vec![scalar(text("3000-01-01T00:00:00"))], 1), past);
+    assert_error(
+        invoke(
+            &to_timestamp,
+            vec![scalar(text("3000-01-01 00:00:00")), scalar(text("%Y-%m-%d %H:%M:%S"))],
+            1,
+        ),
+        past,
+    );
+    // A zone at the end of the format with no space in the text, and a format of an hour alone.
+    assert_error(
+        invoke(&to_timestamp, vec![scalar(text("2020")), scalar(text("%Y %Z"))], 1),
+        "Error parsing timestamp from '2020'",
+    );
+    assert_error(
+        invoke(&to_timestamp, vec![scalar(text("10")), scalar(text("%H"))], 1),
+        "Error parsing timestamp from '10' using format '%H'",
+    );
+    // A constant text takes only constant formats.
+    assert_error(
+        invoke(&to_timestamp, vec![scalar(text("2020-01-01")), array(vec![text("%Y-%m-%d")])], 1),
+        "Unsupported data type",
+    );
+}

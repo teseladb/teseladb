@@ -240,10 +240,8 @@ fn apply_replace<O: OffsetSizeTrait>(
     // cannot appear inside a multi-byte UTF-8 sequence, so any multi-byte
     // sequences in `string` pass through unchanged and output stays valid
     // UTF-8.
-    if let (&[from_byte], &[to_byte]) = (from.as_bytes(), to.as_bytes())
-        && from_byte.is_ascii()
-        && to_byte.is_ascii()
-    {
+    // A text of one byte is always that one ASCII byte.
+    if let (&[from_byte], &[to_byte]) = (from.as_bytes(), to.as_bytes()) {
         return {
             builder.try_append_byte_map(
                 string.as_bytes(),

@@ -579,3 +579,47 @@ fn approximate_distinct_counts_agree_for_every_kind_of_value() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn string_agg_joins_distinct_values_and_takes_a_null_delimiter_as_empty() -> Result<()> {
+    let string_agg = aggregate::string_agg::string_agg_udaf();
+    let texts: ArrayRef = Rc::new(teseladb_columns::array::StringArray::from(vec![
+        Some("a"),
+        Some("b"),
+        Some("a"),
+        None,
+    ]));
+    let dash = ScalarValue::Utf8(Some("-".to_string()));
+    let distinct = Call::new(Rc::clone(&string_agg), &[DataType::Utf8], &[dash]).distinct();
+    assert!(!distinct.state_fields()?.is_empty());
+    assert_eq!(distinct.accumulator()?.evaluate()?, ScalarValue::LargeUtf8(None));
+    let mut accumulator = distinct.accumulator()?;
+    accumulator.update_batch(&[Rc::clone(&texts)])?;
+    assert!(accumulator.size() > 0);
+    let ScalarValue::LargeUtf8(Some(joined)) = accumulator.evaluate()? else {
+        panic!("a text from texts")
+    };
+    // The distinct values come in no promised order.
+    let mut parts: Vec<&str> = joined.split('-').collect();
+    parts.sort_unstable();
+    assert_eq!(parts, ["a", "b"]);
+
+    let no_delimiter = Call::new(string_agg, &[DataType::Utf8], &[ScalarValue::Utf8(None)]);
+    let mut accumulator = no_delimiter.accumulator()?;
+    accumulator.update_batch(&[texts])?;
+    assert_eq!(accumulator.evaluate()?, ScalarValue::LargeUtf8(Some("aba".to_string())));
+    Ok(())
+}
+
+#[test]
+fn a_sample_covariance_of_no_pairs_is_null_also_after_retracting_the_last_one() -> Result<()> {
+    let pair = [DataType::Float64, DataType::Float64];
+    let call = Call::new(aggregate::covariance::covar_samp_udaf(), &pair, &[]);
+    assert_eq!(call.accumulator()?.evaluate()?, ScalarValue::Float64(None));
+    let mut sliding = call.function.create_sliding_accumulator(call.args()?)?;
+    let one: ArrayRef = Rc::new(teseladb_columns::array::Float64Array::from(vec![1.0]));
+    sliding.update_batch(&[Rc::clone(&one), Rc::clone(&one)])?;
+    sliding.retract_batch(&[Rc::clone(&one), one])?;
+    assert_eq!(sliding.evaluate()?, ScalarValue::Float64(None));
+    Ok(())
+}
