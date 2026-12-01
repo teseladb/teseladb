@@ -8,11 +8,10 @@ use std::any::Any;
 use std::ops::Range;
 use std::rc::Rc;
 
+use crate::error::Invariant;
 use crate::physical_expr::PhysicalExpr;
 use crate::physical_expr::aggregate::AggregateFunctionExpr;
-use crate::physical_expr::window::window_expr::{
-    AggregateWindowExpr, WindowEvalContext, filter_array,
-};
+use crate::physical_expr::window::window_expr::{AggregateWindowExpr, filter_array};
 use crate::physical_expr::window::{PartitionBatches, PartitionWindowAggStates, WindowExpr};
 
 use teseladb_columns::array::ArrayRef;
@@ -20,7 +19,6 @@ use teseladb_columns::array::BooleanArray;
 use teseladb_columns::datatypes::FieldRef;
 use teseladb_columns::record_batch::RecordBatch;
 use teseladb_sqlplan::common::{Result, ScalarValue};
-use teseladb_sqlplan::exec_error;
 use teseladb_sqlplan::expr::{Accumulator, WindowFrame, WindowFrameBound, WindowFrameUnits};
 use teseladb_sqlplan::physical_common::sort_expr::PhysicalSortExpr;
 
@@ -30,7 +28,6 @@ use teseladb_sqlplan::physical_common::sort_expr::PhysicalSortExpr;
 #[derive(Debug)]
 pub struct PlainAggregateWindowExpr {
     aggregate: Rc<AggregateFunctionExpr>,
-    partition_by: Vec<Rc<dyn PhysicalExpr>>,
     order_by: Vec<PhysicalSortExpr>,
     window_frame: Rc<WindowFrame>,
     is_constant_in_partition: bool,
@@ -38,10 +35,10 @@ pub struct PlainAggregateWindowExpr {
 }
 
 impl PlainAggregateWindowExpr {
-    /// Create a new aggregate window function expression
+    /// Create a new aggregate window function expression. The window operator splits its input by the partition
+    /// keys, so the expression sees one partition at a time and keeps no keys of its own.
     pub fn new(
         aggregate: Rc<AggregateFunctionExpr>,
-        partition_by: &[Rc<dyn PhysicalExpr>],
         order_by: &[PhysicalSortExpr],
         window_frame: Rc<WindowFrame>,
         filter: Option<Rc<dyn PhysicalExpr>>,
@@ -50,7 +47,6 @@ impl PlainAggregateWindowExpr {
             Self::is_window_constant_in_partition(order_by, &window_frame);
         Self {
             aggregate,
-            partition_by: partition_by.to_vec(),
             order_by: order_by.to_vec(),
             window_frame,
             is_constant_in_partition,
@@ -105,9 +101,8 @@ impl WindowExpr for PlainAggregateWindowExpr {
         &self,
         partition_batches: &PartitionBatches,
         window_agg_state: &mut PartitionWindowAggStates,
-        eval_ctx: &WindowEvalContext<'_>,
     ) -> Result<()> {
-        self.aggregate_evaluate_stateful(partition_batches, window_agg_state, eval_ctx)?;
+        self.aggregate_evaluate_stateful(partition_batches, window_agg_state)?;
 
         // Update window frame range for each partition. As we know that
         // non-sliding aggregations will never call `retract_batch`, this value
@@ -117,17 +112,13 @@ impl WindowExpr for PlainAggregateWindowExpr {
         for partition_row in partition_batches.keys() {
             let window_state = window_agg_state
                 .get_mut(partition_row)
-                .ok_or_else(|| exec_error!("Cannot find state"))?;
+                .invariant("the window state of a partition")?;
             let state = &mut window_state.state;
             if self.window_frame.start_bound.is_unbounded() {
                 state.window_frame_range.start = state.window_frame_range.end.saturating_sub(1);
             }
         }
         Ok(())
-    }
-
-    fn partition_by(&self) -> &[Rc<dyn PhysicalExpr>] {
-        &self.partition_by
     }
 
     fn order_by(&self) -> &[PhysicalSortExpr] {

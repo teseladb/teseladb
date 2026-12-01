@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use super::{StandardWindowFunctionExpr, WindowExpr};
 use crate::physical_expr::PhysicalExpr;
-use crate::physical_expr::window::window_expr::{WindowEvalContext, WindowFn, get_orderby_values};
+use crate::physical_expr::window::window_expr::{WindowFn, get_orderby_values};
 use crate::physical_expr::window::{PartitionBatches, PartitionWindowAggStates, WindowState};
 
 use teseladb_columns::array::{ArrayRef, new_empty_array};
@@ -25,25 +25,18 @@ use teseladb_sqlplan::physical_common::sort_expr::PhysicalSortExpr;
 #[derive(Debug)]
 pub struct StandardWindowExpr {
     expr: Rc<dyn StandardWindowFunctionExpr>,
-    partition_by: Vec<Rc<dyn PhysicalExpr>>,
     order_by: Vec<PhysicalSortExpr>,
     window_frame: Rc<WindowFrame>,
 }
 
 impl StandardWindowExpr {
-    /// create a new standard window function expression
+    /// create a new standard window function expression, over one partition at a time
     pub fn new(
         expr: Rc<dyn StandardWindowFunctionExpr>,
-        partition_by: &[Rc<dyn PhysicalExpr>],
         order_by: &[PhysicalSortExpr],
         window_frame: Rc<WindowFrame>,
     ) -> Self {
-        Self {
-            expr,
-            partition_by: partition_by.to_vec(),
-            order_by: order_by.to_vec(),
-            window_frame,
-        }
+        Self { expr, order_by: order_by.to_vec(), window_frame }
     }
 
     /// Get StandardWindowFunction expr of StandardWindowExpr
@@ -68,10 +61,6 @@ impl WindowExpr for StandardWindowExpr {
 
     fn expressions(&self) -> Vec<Rc<dyn PhysicalExpr>> {
         self.expr.expressions()
-    }
-
-    fn partition_by(&self) -> &[Rc<dyn PhysicalExpr>] {
-        &self.partition_by
     }
 
     fn order_by(&self) -> &[PhysicalSortExpr] {
@@ -120,7 +109,6 @@ impl WindowExpr for StandardWindowExpr {
         &self,
         partition_batches: &PartitionBatches,
         window_agg_state: &mut PartitionWindowAggStates,
-        _eval_ctx: &WindowEvalContext<'_>,
     ) -> Result<()> {
         let field = self.expr.field()?;
         let out_type = field.data_type();

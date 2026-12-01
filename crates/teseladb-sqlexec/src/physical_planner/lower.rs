@@ -473,11 +473,6 @@ impl Lowering<'_> {
             .iter()
             .map(|arg| self.expr(arg, schema, ctx))
             .collect::<Result<Vec<_>>>()?;
-        let partition_by = params
-            .partition_by
-            .iter()
-            .map(|expr| self.expr(expr, schema, ctx))
-            .collect::<Result<Vec<_>>>()?;
         let order_by = create_physical_sort_exprs(&params.order_by, schema, &self.props, ctx)?;
         let filter =
             params.filter.as_ref().map(|filter| self.expr(filter, schema, ctx)).transpose()?;
@@ -487,7 +482,6 @@ impl Lowering<'_> {
             &function.fun,
             name,
             &args,
-            &partition_by,
             &order_by,
             Rc::new(params.window_frame.clone()),
             arrow(schema),

@@ -100,6 +100,26 @@ pub fn internal(message: impl fmt::Display) -> SqlError {
     coded(INTERNAL_ERROR, "InternalError", message.to_string(), false)
 }
 
+/// A value the order of an operator's steps guarantees, as its coalescer once it started or the state of a
+/// partition it just inserted: missing, it is a broken invariant that ends the statement with [`internal`].
+pub trait Invariant<T> {
+    /// The value, or [`internal`] naming what is missing.
+    ///
+    /// # Errors
+    ///
+    /// `InternalError` with `what` when the value is missing.
+    fn invariant(self, what: &str) -> Result<T, SqlError>;
+}
+
+impl<T> Invariant<T> for Option<T> {
+    fn invariant(self, what: &str) -> Result<T, SqlError> {
+        match self {
+            Some(value) => Ok(value),
+            None => Err(internal(what)),
+        }
+    }
+}
+
 /// The error a statement ends with after its retries, which the client may run again.
 pub fn retryable(message: impl fmt::Display) -> SqlError {
     coded(INTERNAL_ERROR, "RetryableError", message.to_string(), true)
@@ -171,6 +191,14 @@ mod tests {
         let other = SqlError::External(Box::new(std::io::Error::other("disk")));
         assert_eq!(code_of(&other), None);
         assert_eq!(code_of(&SqlError::Internal("x".into())), None);
+    }
+
+    #[test]
+    fn a_missing_invariant_is_an_internal_error_naming_what_is_missing() {
+        assert_eq!(Some(3).invariant("a value").ok(), Some(3));
+        let error = None::<u8>.invariant("no coalescer").expect_err("missing");
+        let coded = coded_of(&error).expect("coded");
+        assert_eq!((coded.code, coded.message.as_str()), (INTERNAL_ERROR, "no coalescer"));
     }
 
     #[test]
