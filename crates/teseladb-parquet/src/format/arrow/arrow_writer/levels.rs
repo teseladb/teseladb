@@ -1438,6 +1438,31 @@ mod tests {
         assert_eq!(levels, [expected]);
     }
 
+    /// An array is written under a field only when their nested shapes agree: the same struct children, list
+    /// item types, fixed sizes and map ordering; text and bytes may change representation.
+    #[test]
+    fn an_array_fits_a_field_only_when_their_nested_shapes_agree() {
+        let compatible = LevelInfoBuilder::types_compatible;
+        let int = |name: &str| Field::new(name, DataType::Int32, true);
+        let one = DataType::Struct(Fields::from(vec![int("a")]));
+        let two = DataType::Struct(Fields::from(vec![int("a"), int("b")]));
+        let texts = DataType::Struct(Fields::from(vec![Field::new("a", DataType::Utf8, true)]));
+        assert!(compatible(&one, &one));
+        assert!(!compatible(&one, &two), "a different number of children");
+        assert!(!compatible(&one, &texts), "a child of another type");
+        let item = Rc::new(int("item"));
+        let fixed = |n| DataType::FixedSizeList(item.clone(), n);
+        assert!(compatible(&fixed(2), &fixed(2)));
+        assert!(!compatible(&fixed(2), &fixed(3)), "another size");
+        let entries = Rc::new(Field::new("entries", one.clone(), false));
+        let map = |sorted| DataType::Map(entries.clone(), sorted);
+        assert!(compatible(&map(false), &map(false)));
+        assert!(!compatible(&map(false), &map(true)), "another ordering");
+        assert!(compatible(&DataType::LargeUtf8, &DataType::Utf8View));
+        assert!(compatible(&DataType::BinaryView, &DataType::Binary));
+        assert!(!compatible(&DataType::Utf8, &DataType::Binary));
+    }
+
     /// A list of no rows writes no level and no value.
     #[test]
     fn an_empty_list_writes_nothing() {
