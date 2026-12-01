@@ -32,7 +32,8 @@ const STATEMENTS: &[&str] = &[
     "SELECT NOT CAST(qty AS BOOLEAN), TRY_CAST(device AS BIGINT) IS NULL, TRY_CAST(country AS INT) IS NOT NULL FROM events",
     "SELECT _id FROM events WHERE qty NOT IN (1, 3, 5, 7, 9, 11, 13) AND country IN ('ES', 'DE', 'FR', 'IT', 'PT', 'NL')",
     "SELECT DATE '2024-03-01', TIMESTAMP '2024-03-01 10:00:00', INTERVAL '3 days', 1.25::DECIMAL(5, 2), CAST(NULL AS BIGINT), qty & 3, qty | 8, qty << 1 FROM events",
-    "SELECT NULLIF(arrow_cast(country, 'Dictionary(Int32, Utf8)'), 'ES'), NULLIF(arrow_cast(device, 'Dictionary(Int32, Utf8)'), arrow_cast('tablet', 'Dictionary(Int32, Utf8)')) FROM events",
+    // The cast by a type's name takes its name from `teseladb_names` (D-170).
+    "SELECT NULLIF(${name:SQL_FN_CAST_BY_TYPE_NAME}(country, 'Dictionary(Int32, Utf8)'), 'ES'), NULLIF(${name:SQL_FN_CAST_BY_TYPE_NAME}(device, 'Dictionary(Int32, Utf8)'), ${name:SQL_FN_CAST_BY_TYPE_NAME}('tablet', 'Dictionary(Int32, Utf8)')) FROM events",
 ];
 
 /// Every expression of `plan` with the schema of the batches it is evaluated over.
@@ -115,6 +116,7 @@ fn every_expression_the_planner_emits_comes_back_from_its_specification_the_same
     let mut evaluated = 0;
     let mut checked = 0;
     for sql in STATEMENTS {
+        let sql = &teseladb_names::expand(sql).expect("the statement's name marks");
         let plan = catalogue.physical(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
         let mut exprs = Vec::new();
         expressions(&plan, &mut exprs);
@@ -209,8 +211,8 @@ fn a_literal_of_every_type_keeps_its_type_and_value() {
 }
 
 /// The rows of a typed literal decode a dictionary as its values; the node that runs the fragment gets the dictionary
-/// back, so that a function the planner gave dictionary arguments (`nullif` over `arrow_cast(…, 'Dictionary(…)')`,
-/// sqllogictest `nullif.slt`) is not refused as taking them only after a cast.
+/// back, so that a function the planner gave dictionary arguments (`nullif` over the cast by a type's name to
+/// `'Dictionary(…)'`, sqllogictest `nullif.slt`) is not refused as taking them only after a cast.
 #[test]
 fn a_dictionary_literal_comes_back_as_a_dictionary() {
     use teseladb_columns::datatypes::DataType;

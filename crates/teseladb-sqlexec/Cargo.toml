@@ -21,4 +21,5 @@ teseladb-sqlparse = { path = "../teseladb-sqlparse" }
 teseladb-sqlplan = { path = "../teseladb-sqlplan" }
 
 [dev-dependencies]
+teseladb-names.workspace = true
 teseladb-sqltest = { path = "../teseladb-sqltest" }
