@@ -365,6 +365,16 @@ mod tests {
             true
         });
         assert!(!asked.get(), "a route with a hint is taken as it is");
+        // A retry of the leaf whose follower on node 2 failed: without the hint node 1, the leader, would take its own
+        // replica; knowing it leads, the retry goes to the other follower, and with none left to nobody (secondary).
+        let none = std::collections::BTreeSet::new();
+        let retry = |gone: &std::collections::BTreeSet<NodeId>, leads: bool| {
+            let e = with_local_leader(&unhinted, NodeId(1), || leads);
+            retry_replica(&pref(Mode::Secondary), &e, (NodeId(1), &tags), gone, NodeId(2))
+        };
+        assert_eq!(retry(&none, false), Some(NodeId(1)), "the gap: the leader's own replica");
+        assert_eq!(retry(&none, true), Some(NodeId(3)), "the other follower");
+        assert_eq!(retry(&std::collections::BTreeSet::from([NodeId(3)]), true), None);
         let names: Vec<&str> = ReplicaPlacement::ALL.iter().map(|p| p.name()).collect();
         assert_eq!(names, ["local", "follower", "noFollower", "noLeaderHint"]);
     }

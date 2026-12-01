@@ -165,6 +165,10 @@ pub struct Placement {
     /// Of a statement that reads the learners of non-voting nodes (025 FR-081): what places a leaf fragment whose
     /// learner's node was lost on another learner of its tags (FR-055).
     learners: Option<LearnerReads>,
+    /// The ranges whose route had no leader hint and whose leader this node found it is when it placed their leaves
+    /// on replicas (`replica::with_local_leader`): a retry of their leaves knows it too and never lands on this
+    /// leader under `secondary` (FR-081).
+    led_here: Arc<BTreeSet<GroupId>>,
 }
 
 /// What a statement that reads the learners of non-voting nodes (025 FR-081) asked, kept to place a leaf fragment
@@ -215,6 +219,8 @@ struct Hub {
     /// Of a statement that reads the learners of non-voting nodes: what places a leaf whose learner was lost on
     /// another learner (025 FR-055, FR-081).
     learners: Option<LearnerReads>,
+    /// The ranges without a leader hint this node leads, as its placement found ([`Placement`]'s).
+    led_here: Arc<BTreeSet<GroupId>>,
     /// The fragments and partitions that ended well, with the counters their `SqlEnd` carried: `None` from a node
     /// that sends none (FR-039).
     ends: BTreeMap<u32, Option<RemoteCounters>>,
@@ -255,6 +261,8 @@ struct Retry<'a> {
     prefer: Option<&'a (ReadPreference, Arc<NodeTags>)>,
     /// Of a statement that reads learners (025 FR-081).
     learners: Option<&'a LearnerReads>,
+    /// The ranges without a leader hint this node leads.
+    led_here: &'a BTreeSet<GroupId>,
 }
 
 /// What opens the fragments and partitions of a statement: its spread while the coordinator builds the plan, then its
