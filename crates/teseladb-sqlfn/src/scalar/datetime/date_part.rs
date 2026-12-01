@@ -903,4 +903,94 @@ mod tests {
             assert!(field.is_nullable());
         }
     }
+
+    fn scalar_of(value: ColumnarValue) -> ScalarValue {
+        let ColumnarValue::Scalar(value) = value else { panic!("a scalar for a scalar input") };
+        value
+    }
+
+    #[test]
+    fn the_epoch_of_seconds_and_microseconds_and_the_milliseconds_of_a_zoned_instant() {
+        let seconds = ColumnarValue::Scalar(ScalarValue::TimestampSecond(Some(90), None));
+        assert_eq!(
+            scalar_of(invoke_date_part("epoch", seconds, 1).unwrap()),
+            ScalarValue::Float64(Some(90.0))
+        );
+        let micros =
+            ColumnarValue::Scalar(ScalarValue::TimestampMicrosecond(Some(1_500_000), None));
+        assert_eq!(
+            scalar_of(invoke_date_part("epoch", micros, 1).unwrap()),
+            ScalarValue::Float64(Some(1.5))
+        );
+        // 00:01:01.250 UTC is second 1.250 of its minute in a zone of whole hours.
+        let zoned = ColumnarValue::Scalar(ScalarValue::TimestampMillisecond(
+            Some(61_250),
+            Some("+01:00".into()),
+        ));
+        assert_eq!(
+            scalar_of(invoke_date_part("millisecond", zoned, 1).unwrap()),
+            ScalarValue::Int32(Some(1_250))
+        );
+    }
+
+    fn invoke_with_part(part: ScalarValue) -> teseladb_sqlplan::common::Result<ColumnarValue> {
+        let value = ColumnarValue::Scalar(ScalarValue::Date32(Some(0)));
+        DatePartFunc::new().invoke_with_args(ScalarFunctionArgs {
+            args: vec![ColumnarValue::Scalar(part), value],
+            arg_fields: vec![
+                Field::new("a", DataType::Utf8View, false).into(),
+                Field::new("b", DataType::Date32, true).into(),
+            ],
+            number_rows: 1,
+            return_field: Field::new("f", DataType::Int32, true).into(),
+            config_options: Rc::new(ConfigOptions::default()),
+        })
+    }
+
+    #[test]
+    fn the_part_is_a_text_or_a_text_view_given_once() {
+        let year = invoke_with_part(ScalarValue::Utf8View(Some("year".to_string()))).unwrap();
+        assert_eq!(scalar_of(year), ScalarValue::Int32(Some(1970)));
+        let error = invoke_with_part(ScalarValue::LargeUtf8(Some("year".to_string())))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("First argument of `DATE_PART` must be non-null scalar Utf8"),
+            "{error}"
+        );
+
+        let arg_fields: Vec<FieldRef> = vec![
+            Field::new("a", DataType::Utf8, false).into(),
+            Field::new("b", DataType::Date32, true).into(),
+        ];
+        let empty = ScalarValue::from("");
+        let error = DatePartFunc::new()
+            .return_field_from_args(ReturnFieldArgs {
+                arg_fields: &arg_fields,
+                scalar_arguments: &[Some(&empty), None],
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("date_part requires non-empty constant string"), "{error}");
+    }
+
+    #[test]
+    fn the_preimage_of_a_year_needs_a_literal_year_within_the_calendar_and_the_type() {
+        use teseladb_sqlplan::expr::Expr;
+        use teseladb_sqlplan::expr::preimage::PreimageResult;
+        use teseladb_sqlplan::expr::simplify::SimplifyContext;
+
+        let function = DatePartFunc::new();
+        let info = SimplifyContext::default();
+        let instant = Expr::Literal(ScalarValue::TimestampNanosecond(Some(0), None), None);
+        let args = [Expr::Literal(ScalarValue::from("year"), None), instant.clone()];
+        let year = |value: i32| Expr::Literal(ScalarValue::Int32(Some(value)), None);
+        // A year that is not a literal, past the calendar, at its last year, or past nanosecond timestamps.
+        for literal in [instant, year(300_000), year(262_142), year(3_000)] {
+            let found = function.preimage(&args, &literal, &info).unwrap();
+            assert!(matches!(found, PreimageResult::None), "{literal}");
+        }
+        let found = function.preimage(&args, &year(2_000), &info).unwrap();
+        assert!(matches!(found, PreimageResult::Range { .. }));
+    }
 }

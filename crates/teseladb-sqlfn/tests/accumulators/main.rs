@@ -486,7 +486,8 @@ fn moments_of_one_and_two_columns_agree() -> Result<()> {
         aggregate::stddev::stddev_udaf(),
         aggregate::stddev::stddev_pop_udaf(),
     ] {
-        check(&Call::new(function, &[DataType::Float64], &[]))?;
+        check(&Call::new(Rc::clone(&function), &[DataType::Float64], &[]))?;
+        check(&Call::new(function, &[DataType::Float64], &[]).distinct())?;
     }
     let pair = [DataType::Float64, DataType::Float64];
     for function in [

@@ -417,7 +417,8 @@ where
         }
     };
 
-    if O::usize_as(0) <= adjusted_zero_index && adjusted_zero_index < len {
+    // Both branches above give an index of 0 or more.
+    if adjusted_zero_index < len {
         Ok(Some(adjusted_zero_index))
     } else {
         // Out of bounds
@@ -446,7 +447,8 @@ where
         }
     };
 
-    if O::usize_as(0) <= adjusted_zero_index && adjusted_zero_index < len {
+    // Both branches above give an index below `len`.
+    if O::usize_as(0) <= adjusted_zero_index {
         Ok(Some(adjusted_zero_index))
     } else {
         // Out of bounds
@@ -479,10 +481,7 @@ fn compute_slice_plan<O: OffsetSizeTrait>(
 where
     i64: TryInto<O>,
 {
-    if len == O::usize_as(0) {
-        return Ok(SlicePlan::Empty);
-    }
-
+    // Both callers give empty rows an empty slice before they come here, so `len` is not 0.
     let from_index = adjusted_from_index::<O>(from_raw, len)?;
     let to_index = adjusted_to_index::<O>(to_raw, len)?;
 

@@ -266,4 +266,51 @@ mod tests {
             assert_lazy_is_not_worse(distinct_values, accumulator.0.size(), pre_allocated.size());
         }
     }
+
+    /// Counts the distinct values of `rows` through a partial accumulator whose state `whole` merges, with no
+    /// columns and no states on the way, which change nothing.
+    fn count_through_state(
+        partial: &mut dyn Accumulator,
+        whole: &mut dyn Accumulator,
+        rows: ArrayRef,
+    ) -> teseladb_sqlplan::common::Result<ScalarValue> {
+        partial.update_batch(&[])?;
+        partial.update_batch(&[rows])?;
+        assert!(partial.size() > 0);
+        let state = partial.state()?;
+        let states: Vec<ArrayRef> = state
+            .iter()
+            .map(ScalarValue::to_array)
+            .collect::<teseladb_sqlplan::common::Result<_>>()?;
+        whole.merge_batch(&[])?;
+        whole.merge_batch(&states)?;
+        assert!(whole.size() > 0);
+        whole.evaluate()
+    }
+
+    #[test]
+    fn distinct_counts_of_texts_and_views_merge_their_states()
+    -> teseladb_sqlplan::common::Result<()> {
+        let texts: ArrayRef =
+            Rc::new(StringArray::from(vec![Some("a"), Some("b"), Some("a"), None]));
+        let found = count_through_state(
+            &mut BytesDistinctCountAccumulator::<i32>::new(OutputType::Utf8),
+            &mut BytesDistinctCountAccumulator::<i32>::new(OutputType::Utf8),
+            texts,
+        )?;
+        assert_eq!(found, ScalarValue::Int64(Some(2)));
+
+        let views: ArrayRef = Rc::new(StringViewArray::from(vec![
+            Some("a"),
+            Some("a value longer than twelve"),
+            Some("a"),
+        ]));
+        let found = count_through_state(
+            &mut BytesViewDistinctCountAccumulator::new(OutputType::Utf8View),
+            &mut BytesViewDistinctCountAccumulator::new(OutputType::Utf8View),
+            views,
+        )?;
+        assert_eq!(found, ScalarValue::Int64(Some(2)));
+        Ok(())
+    }
 }
