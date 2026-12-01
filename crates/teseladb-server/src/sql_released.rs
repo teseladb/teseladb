@@ -252,7 +252,7 @@ pub(crate) fn archive_plan(
                 continue;
             }
         }
-        let version = Stored::of(f);
+        let version = crate::archive_reads::stored_of(f);
         let bytes = store.plain_len(&f.object, version).map_err(from_command)?;
         stored.push((f.object.clone(), version));
         files.push(FileRead {

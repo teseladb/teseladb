@@ -46,6 +46,10 @@ macro_rules! variants {
 variants!(
     ("ack_before_fsync", "durability", Default, 1000),
     ("apply_uncommitted", "raft_safety", Default, 1000),
+    // The scan of a released window's files keeps the row of a document written again locally over a released one
+    // (025 FR-064, lane SIM1): the SQL reads of `sql-archive` give that key twice, the local one and the file's
+    // (`sql_equivalence`).
+    ("archive_local_rewrite_loses", "sql_equivalence", Default, 1000),
     // A read takes the archived files of windows released above its mark (025 T159): `sql-archive`
     // reads between a file's writing and its `Release` and gets the window's documents twice
     // (`sql_equivalence`).
@@ -257,6 +261,10 @@ variants!(
     // A sender loses the first batch of its second chunk (025 T115): the receiver of `sql-exchange`
     // sees a frame out of order.
     ("sql_exchange_loses_batch", "sql_equivalence", Default, 1000),
+    // A node's footer cache serves a range kept of an object's old version for its new one (025 FR-067, lane SIM1):
+    // `sql-archive` writes an object again under its name with the same length, and a SQL read on a node that kept
+    // its old footer finds a file that is not its manifest entry's (`sql_equivalence`).
+    ("sql_footer_cache_ignores_version", "sql_equivalence", Default, 1000),
     // The first fragment of a statement reads its range one tick after the statement's mark
     // (025 T083): `sql` runs the statement over a write the mark must hide, and `sql_equivalence`
     // finds rows other than those of the equivalent aggregation at the mark.
