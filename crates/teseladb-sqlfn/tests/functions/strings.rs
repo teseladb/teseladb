@@ -163,3 +163,98 @@ fn substr_index_cuts_each_row_at_its_own_delimiter_and_count() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn trims_remove_the_characters_of_their_pattern_from_their_side() -> Result<()> {
+    let trims = [
+        (string::btrim(), ["hi", "ah", "a", "hi"]),
+        (string::ltrim(), ["hixx", "ahé", "axy", "hi  "]),
+        (string::rtrim(), ["xxhi", "éah", "xya", "  hi"]),
+    ];
+    for kind in &TEXT_KINDS {
+        for (function, expected) in &trims {
+            let name = function.name().to_string();
+            // A pattern for each row: one ASCII character, a non-ASCII one, several, and null.
+            let strings =
+                array(texts(kind, &[Some("xxhixx"), Some("éahé"), Some("xyaxy"), Some("x"), None]));
+            let patterns = array(texts(kind, &[Some("x"), Some("é"), Some("yx"), None, Some("x")]));
+            let found = call(function, vec![strings, patterns], 5)?;
+            let want: Vec<Option<&str>> =
+                vec![Some(expected[0]), Some(expected[1]), Some(expected[2]), None, None];
+            assert_eq!(rows(&found), texts(kind, &want), "{name} {kind}");
+            // Spaces by default.
+            let found = call(function, vec![array(texts(kind, &[Some("  hi  "), None]))], 2)?;
+            let spaced = match name.as_str() {
+                "btrim" => expected[3],
+                "ltrim" => "hi  ",
+                _ => "  hi",
+            };
+            assert_eq!(rows(&found), texts(kind, &[Some(spaced), None]), "{name} {kind}");
+            // A constant null pattern makes every row null.
+            let found = call(
+                function,
+                vec![
+                    array(texts(kind, &[Some("xhix"), Some("x")])),
+                    scalar(texts(kind, &[None]).remove(0)),
+                ],
+                2,
+            )?;
+            assert_eq!(rows(&found), texts(kind, &[None, None]), "{name} {kind}");
+        }
+    }
+    // Patterns of another length than the texts are refused.
+    let strings = ColumnarValue::Array(ScalarValue::iter_to_array(texts(
+        &TEXT_KINDS[0],
+        &[Some("a"), Some("b"), Some("c")],
+    ))?);
+    let patterns = ColumnarValue::Array(ScalarValue::iter_to_array(texts(
+        &TEXT_KINDS[0],
+        &[Some("a"), Some("b")],
+    ))?);
+    assert!(call(&string::btrim(), vec![strings, patterns], 3).is_err());
+    Ok(())
+}
+
+#[test]
+fn case_conversion_handles_letters_beyond_ascii_and_dictionaries() -> Result<()> {
+    let lower = string::lower();
+    let upper = string::upper();
+    for kind in &TEXT_KINDS {
+        let long = "ÁRBOL Y ΣΟΦΙΑ, A LONG MIXED VALUE";
+        let with_nulls = array(texts(kind, &[Some("ÑANDÚ"), None, Some(long), Some("ABC")]));
+        let found = call(&lower, vec![with_nulls], 4)?;
+        assert_eq!(
+            rows(&found),
+            texts(kind, &[Some("ñandú"), None, Some(&long.to_lowercase()), Some("abc")]),
+            "{kind}"
+        );
+        let without_nulls = array(texts(kind, &[Some("ñandú"), Some("abc")]));
+        let found = call(&upper, vec![without_nulls], 2)?;
+        assert_eq!(rows(&found), texts(kind, &[Some("ÑANDÚ"), Some("ABC")]), "{kind}");
+        let found = call(&upper, vec![array(texts(kind, &[Some("a long ascii value here")]))], 1)?;
+        assert_eq!(rows(&found), texts(kind, &[Some("A LONG ASCII VALUE HERE")]), "{kind}");
+    }
+    // A dictionary of texts converts its values.
+    let dictionary = ScalarValue::Dictionary(
+        Box::new(teseladb_columns::datatypes::DataType::Int32),
+        Box::new(text("Ñu")),
+    );
+    let found = call(&lower, vec![scalar(dictionary.clone())], 1)?;
+    assert_eq!(
+        rows(&found),
+        vec![ScalarValue::Dictionary(
+            Box::new(teseladb_columns::datatypes::DataType::Int32),
+            Box::new(text("ñu"))
+        )]
+    );
+    let found = call(&lower, vec![array(vec![dictionary.clone(), dictionary])], 2)?;
+    assert_eq!(rows(&found).len(), 2);
+    assert_eq!(
+        rows(&found)[1],
+        ScalarValue::Dictionary(
+            Box::new(teseladb_columns::datatypes::DataType::Int32),
+            Box::new(text("ñu"))
+        )
+    );
+    Ok(())
+}

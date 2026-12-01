@@ -17,7 +17,6 @@
 
 use crate::format::arrow::array_reader::{ArrayReader, ListArrayReader, StructArrayReader};
 use crate::format::errors::Result;
-use std::any::Any;
 use std::rc::Rc;
 use teseladb_columns::array::{Array, ArrayRef, MapArray};
 use teseladb_columns::schema::DataType as ArrowType;
@@ -83,10 +82,6 @@ impl MapArrayReader {
 }
 
 impl ArrayReader for MapArrayReader {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn get_data_type(&self) -> &ArrowType {
         &self.data_type
     }

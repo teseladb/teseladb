@@ -23,13 +23,13 @@ use crate::physical_expr::window::{
 };
 use crate::physical_expr::{PhysicalExpr, PhysicalSortExpr};
 
-/// The window expression of `fun` named `name` over `args`, by `partition_by` and `order_by`, in `window_frame`.
+/// The window expression of `fun` named `name` over `args`, by `order_by`, in `window_frame`. The operator splits
+/// the rows by the partition keys, so the expression takes none.
 #[expect(clippy::too_many_arguments, reason = "the parts of a window function, as SQL writes them")]
 pub fn create_window_expr(
     fun: &WindowFunctionDefinition,
     name: String,
     args: &[Rc<dyn PhysicalExpr>],
-    partition_by: &[Rc<dyn PhysicalExpr>],
     order_by: &[PhysicalSortExpr],
     window_frame: Rc<WindowFrame>,
     input_schema: SchemaRef,
@@ -46,11 +46,10 @@ pub fn create_window_expr(
                 .with_distinct(distinct)
                 .build()
                 .map(Rc::new)?;
-            window_expr_from_aggregate_expr(partition_by, order_by, window_frame, aggregate, filter)
+            window_expr_from_aggregate_expr(order_by, window_frame, aggregate, filter)
         }
         WindowFunctionDefinition::WindowUDF(fun) => Rc::new(StandardWindowExpr::new(
             create_udwf_window_expr(fun, args, &input_schema, name, ignore_nulls)?,
-            partition_by,
             order_by,
             window_frame,
         )),
@@ -59,28 +58,15 @@ pub fn create_window_expr(
 
 /// An aggregate over a frame: sliding when the frame has a start that moves, plain when it only grows.
 fn window_expr_from_aggregate_expr(
-    partition_by: &[Rc<dyn PhysicalExpr>],
     order_by: &[PhysicalSortExpr],
     window_frame: Rc<WindowFrame>,
     aggregate: Rc<AggregateFunctionExpr>,
     filter: Option<Rc<dyn PhysicalExpr>>,
 ) -> Rc<dyn WindowExpr> {
     if window_frame.is_ever_expanding() {
-        Rc::new(PlainAggregateWindowExpr::new(
-            aggregate,
-            partition_by,
-            order_by,
-            window_frame,
-            filter,
-        ))
+        Rc::new(PlainAggregateWindowExpr::new(aggregate, order_by, window_frame, filter))
     } else {
-        Rc::new(SlidingAggregateWindowExpr::new(
-            aggregate,
-            partition_by,
-            order_by,
-            window_frame,
-            filter,
-        ))
+        Rc::new(SlidingAggregateWindowExpr::new(aggregate, order_by, window_frame, filter))
     }
 }
 

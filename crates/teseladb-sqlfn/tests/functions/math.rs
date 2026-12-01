@@ -6,7 +6,9 @@ use teseladb_columns::buffer::i256;
 use teseladb_columns::compute::SortOptions;
 use teseladb_columns::datatypes::{DataType, Field};
 use teseladb_sqlfn::scalar::math;
+use teseladb_sqlfn::scalar::math::gcd::GcdFunc;
 use teseladb_sqlfn::scalar::math::round::RoundFunc;
+use teseladb_sqlfn::scalar::math::trunc::TruncFunc;
 use teseladb_sqlplan::common::{Result, ScalarValue};
 use teseladb_sqlplan::expr::sort_properties::{ExprProperties, SortProperties};
 use teseladb_sqlplan::expr::{ColumnarValue, ReturnFieldArgs, ScalarUDFImpl};
@@ -160,6 +162,203 @@ fn iszero_tells_zero_from_the_rest_for_every_kind_of_number() -> Result<()> {
             assert_eq!(one, ScalarValue::Boolean(expected), "{what}");
         }
     }
+    Ok(())
+}
+
+fn ints(values: &[Option<i64>]) -> ColumnarValue {
+    array(values.iter().map(|value| ScalarValue::Int64(*value)).collect())
+}
+
+fn int_rows(values: &[Option<i64>]) -> Vec<ScalarValue> {
+    values.iter().map(|value| ScalarValue::Int64(*value)).collect()
+}
+
+#[test]
+fn gcd_of_integers_in_columns_and_constants() -> Result<()> {
+    let gcd = math::gcd();
+    let left = [Some(12), Some(-18), None, Some(0)];
+    let found = call(&gcd, vec![ints(&left), ints(&[Some(8), Some(12), Some(5), Some(0)])], 4)?;
+    assert_eq!(rows(&found), int_rows(&[Some(4), Some(6), None, Some(0)]));
+    let six = scalar(ScalarValue::Int64(Some(6)));
+    let found = call(&gcd, vec![ints(&left), six.clone()], 4)?;
+    assert_eq!(rows(&found), int_rows(&[Some(6), Some(6), None, Some(6)]));
+    let found = call(&gcd, vec![six, ints(&left)], 4)?;
+    assert_eq!(rows(&found), int_rows(&[Some(6), Some(6), None, Some(6)]));
+    // Zero and the least integer take the checked path.
+    let found = call(&gcd, vec![ints(&left), scalar(ScalarValue::Int64(Some(0)))], 4)?;
+    assert_eq!(rows(&found), int_rows(&[Some(12), Some(18), None, Some(0)]));
+    assert!(
+        call(&gcd, vec![ints(&[Some(i64::MIN)]), scalar(ScalarValue::Int64(Some(i64::MIN)))], 1)
+            .is_err(),
+        "the gcd of the least integer with itself does not fit"
+    );
+    let null = call(&gcd, vec![ints(&left), scalar(ScalarValue::Int64(None))], 4)?;
+    assert_eq!(rows(&null)[0], ScalarValue::Int64(None));
+    let two = invoke(
+        &gcd,
+        vec![scalar(ScalarValue::Int64(Some(12))), scalar(ScalarValue::Int64(Some(18)))],
+        1,
+    )?;
+    let ColumnarValue::Scalar(two) = two else { panic!("a scalar") };
+    assert_eq!(two, ScalarValue::Int64(Some(6)));
+    let with_null = invoke(
+        &gcd,
+        vec![scalar(ScalarValue::Int64(Some(12))), scalar(ScalarValue::Int64(None))],
+        1,
+    )?;
+    let ColumnarValue::Scalar(with_null) = with_null else { panic!("a scalar") };
+    assert_eq!(with_null, ScalarValue::Int64(None));
+    let three = vec![ints(&[Some(1)]), ints(&[Some(1)]), ints(&[Some(1)])];
+    assert!(invoke(&gcd, three, 1).is_err());
+    Ok(())
+}
+
+#[test]
+fn gcd_of_decimals_of_every_width_keeps_their_scale() -> Result<()> {
+    let gcd = math::gcd();
+    for (width, _) in WIDTHS {
+        let at = |value: Option<i128>| decimal(width, value, 9, 2);
+        let left = array(vec![at(Some(1_200)), at(Some(-1_800)), at(None)]);
+        let right = array(vec![at(Some(1_800)), at(Some(1_200)), at(Some(5))]);
+        let found = call(&gcd, vec![left, right], 3)?;
+        assert_eq!(rows(&found), vec![at(Some(600)), at(Some(600)), at(None)], "{width}");
+        let other = array(vec![decimal(width, Some(1), 9, 3)]);
+        assert!(call(&gcd, vec![array(vec![at(Some(1))]), other], 1).is_err(), "{width}");
+    }
+    let func = GcdFunc::new();
+    assert!(func.coerce_types(&[DataType::Decimal128(10, 2), DataType::Int64]).is_ok());
+    assert!(func.coerce_types(&[DataType::Decimal128(10, 2), DataType::Utf8]).is_err());
+    assert!(func.coerce_types(&[DataType::Float64, DataType::Float64]).is_err());
+    assert_eq!(
+        func.coerce_types(&[DataType::Null, DataType::Int32])?,
+        vec![DataType::Int64, DataType::Int64]
+    );
+    Ok(())
+}
+
+fn one_scalar(result: ColumnarValue) -> ScalarValue {
+    match result {
+        ColumnarValue::Scalar(value) => value,
+        ColumnarValue::Array(array) => {
+            ScalarValue::try_from_array(array.as_ref(), 0).expect("one row")
+        }
+    }
+}
+
+#[test]
+fn trunc_cuts_floats_and_decimals_to_their_places() -> Result<()> {
+    let trunc = math::trunc();
+    let p = |places: i64| scalar(ScalarValue::Int64(Some(places)));
+    // Scalars.
+    let f32_of = |v: f32| ScalarValue::Float32(Some(v));
+    assert_eq!(one_scalar(invoke(&trunc, vec![scalar(f32_of(1.789)), p(0)], 1)?), f32_of(1.0));
+    assert_eq!(one_scalar(invoke(&trunc, vec![scalar(f32_of(1.789)), p(1)], 1)?), f32_of(1.7));
+    // Columns with constant places, with places per row and without places.
+    let floats = array(vec![ScalarValue::Float64(Some(1.789)), ScalarValue::Float64(Some(-2.5))]);
+    let found = call(&trunc, vec![floats.clone(), p(2)], 2)?;
+    assert_eq!(
+        rows(&found),
+        vec![ScalarValue::Float64(Some(1.78)), ScalarValue::Float64(Some(-2.5))]
+    );
+    let per_row = array(vec![ScalarValue::Int64(Some(1)), ScalarValue::Int64(Some(0))]);
+    let found = call(&trunc, vec![floats, per_row.clone()], 2)?;
+    assert_eq!(
+        rows(&found),
+        vec![ScalarValue::Float64(Some(1.7)), ScalarValue::Float64(Some(-2.0))]
+    );
+    let floats32 = array(vec![f32_of(1.789), f32_of(-2.5)]);
+    assert_eq!(
+        rows(&call(&trunc, vec![floats32.clone(), p(1)], 2)?),
+        vec![f32_of(1.7), f32_of(-2.5)]
+    );
+    assert_eq!(
+        rows(&call(&trunc, vec![floats32.clone(), per_row], 2)?),
+        vec![f32_of(1.7), f32_of(-2.0)]
+    );
+    assert_eq!(rows(&call(&trunc, vec![floats32], 2)?), vec![f32_of(1.0), f32_of(-2.0)]);
+    // Decimals of every width: 12.345 to one place is 12.300.
+    for (width, _) in WIDTHS {
+        let value = decimal(width, Some(12_345), 9, 3);
+        let one = one_scalar(invoke(&trunc, vec![scalar(value.clone()), p(1)], 1)?);
+        assert_eq!(one, decimal(width, Some(12_300), 9, 3), "{width}");
+        let column = call(
+            &trunc,
+            vec![array(vec![value.clone()]), array(vec![ScalarValue::Int64(Some(1))])],
+            1,
+        )?;
+        assert_eq!(rows(&column), vec![decimal(width, Some(12_300), 9, 3)], "{width}");
+        let whole = call(&trunc, vec![array(vec![value])], 1)?;
+        assert_eq!(rows(&whole), vec![decimal(width, Some(12_000), 9, 3)], "{width}");
+    }
+    // Nulls give null; places of another type are refused.
+    let null_places =
+        invoke(&trunc, vec![scalar(f32_of(1.5)), scalar(ScalarValue::Int64(None))], 1)?;
+    assert_eq!(one_scalar(null_places), ScalarValue::Float32(None));
+    let null_value = invoke(&trunc, vec![scalar(ScalarValue::Float64(None)), p(1)], 1)?;
+    assert_eq!(one_scalar(null_value), ScalarValue::Float64(None));
+    assert_error(
+        invoke(&trunc, vec![scalar(f32_of(1.5)), scalar(ScalarValue::Int32(Some(1)))], 1),
+        "requires precision to be Int64",
+    );
+    assert!(TruncFunc::new().return_type(&[DataType::Utf8]).is_err());
+    let ordered =
+        ExprProperties::new_unknown().with_order(SortProperties::Ordered(SortOptions::default()));
+    let unordered = ExprProperties::new_unknown();
+    assert_eq!(
+        TruncFunc::new().output_ordering(&[ordered.clone(), unordered])?,
+        SortProperties::Unordered
+    );
+    assert_eq!(
+        TruncFunc::new().output_ordering(std::slice::from_ref(&ordered))?,
+        SortProperties::Ordered(SortOptions::default())
+    );
+    Ok(())
+}
+
+fn float_of(value: ScalarValue) -> f64 {
+    match value {
+        ScalarValue::Float64(Some(v)) => v,
+        other => panic!("a double, not {other:?}"),
+    }
+}
+
+#[test]
+fn log_of_decimals_is_exact_for_whole_powers_of_a_whole_base() -> Result<()> {
+    let log = math::log();
+    let base = |b: f64| scalar(ScalarValue::Float64(Some(b)));
+    for (width, _) in WIDTHS {
+        let at = |value: i128, scale: i8| decimal(width, Some(value), 9, scale);
+        let of = |b: f64, value: ScalarValue| -> Result<f64> {
+            Ok(float_of(rows(&call(&log, vec![base(b), array(vec![value])], 1)?).remove(0)))
+        };
+        // 8 is 2³ exactly; 10 is not a power of 2 and takes the floating point path.
+        assert_eq!(of(2.0, at(8, 0))?, 3.0, "{width}");
+        assert_eq!(of(2.0, at(10, 0))?, 10_f64.log(2.0), "{width}");
+        // A base that is not whole, a value with a scale, a negative value and zero.
+        assert_eq!(of(2.5, at(8, 0))?, 8_f64.log(2.5), "{width}");
+        assert_eq!(of(2.0, at(800, 2))?, 8_f64.log(2.0), "{width}");
+        assert!(of(2.0, at(-8, 0))?.is_nan(), "{width}");
+        assert_eq!(of(2.0, at(0, 0))?, f64::NEG_INFINITY, "{width}");
+    }
+    // A 256-bit value past the 128-bit range is read as a double.
+    let huge = i256::from_i128(10_i128.pow(30)) * i256::from_i128(10_i128.pow(10));
+    let value = ScalarValue::Decimal256(Some(huge), 76, 0);
+    let found = float_of(rows(&call(&log, vec![base(10.0), array(vec![value])], 1)?).remove(0));
+    assert!((found - 40.0).abs() < 1e-9, "{found}");
+    Ok(())
+}
+
+#[test]
+fn log_without_a_base_is_in_base_ten_and_null_with_a_null() -> Result<()> {
+    let log = math::log();
+    let found = call(&log, vec![array(vec![ScalarValue::Float32(Some(100.0))])], 1)?;
+    assert_eq!(rows(&found), vec![ScalarValue::Float32(Some(100_f32.log(10.0)))]);
+    let found = call(&log, vec![array(vec![ScalarValue::Float64(Some(1000.0))])], 1)?;
+    assert_eq!(rows(&found), vec![ScalarValue::Float64(Some(1000_f64.log(10.0)))]);
+    let null = invoke(&log, vec![scalar(ScalarValue::Null)], 1)?;
+    let ColumnarValue::Scalar(null) = null else { panic!("a scalar") };
+    assert!(null.is_null());
+    assert!(call(&log, vec![array(vec![ScalarValue::Utf8(Some("x".to_string()))])], 1).is_err());
     Ok(())
 }
 

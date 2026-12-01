@@ -18,7 +18,6 @@
 use crate::format::arrow::array_reader::ArrayReader;
 use crate::format::errors::ParquetError;
 use crate::format::errors::Result;
-use std::any::Any;
 use std::marker::PhantomData;
 use std::rc::Rc;
 use teseladb_columns::array::{
@@ -80,10 +79,6 @@ impl<OffsetSize: OffsetSizeTrait> ListArrayReader<OffsetSize> {
 
 /// Implementation of ListArrayReader.
 impl<OffsetSize: OffsetSizeTrait> ArrayReader for ListArrayReader<OffsetSize> {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     /// Returns data type.
     /// This must be a List.
     fn get_data_type(&self) -> &ArrowType {

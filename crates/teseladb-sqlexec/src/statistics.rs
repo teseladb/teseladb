@@ -292,3 +292,188 @@ pub const EXPLAIN_BOUNDS_LINE: &str = "statistics: min/max of each piece from th
 
 /// The line `EXPLAIN` gives a leaf stage whose fragments answer from statistics.
 pub const EXPLAIN_LINE: &str = "statistics: count(*) of each range at the statement's mark; a range that cannot give it is scanned";
+
+#[cfg(test)]
+mod tests {
+    use teseladb_columns::array::StringArray;
+    use teseladb_columns::datatypes::{Field, Schema};
+
+    use super::*;
+    use crate::fragment::{OrderSpec, OutKind, OutSpec, ScanSpec, StatementSpec};
+
+    fn column(name: &str) -> ExprSpec {
+        ExprSpec::Column(name.to_owned())
+    }
+
+    fn aggregate(function: &str, args: Vec<ExprSpec>) -> AggregateSpec {
+        AggregateSpec {
+            function: function.to_owned(),
+            args,
+            name: function.to_owned(),
+            distinct: false,
+            ignore_nulls: false,
+            order: Vec::new(),
+            filter: None,
+        }
+    }
+
+    /// The partial half of an aggregation of `aggregates` without groups, straight over a scan.
+    fn straight(aggregates: Vec<AggregateSpec>) -> FragmentSpec {
+        FragmentSpec {
+            statement: StatementSpec::default(),
+            scan: ScanSpec {
+                collection: "shop.orders".to_owned(),
+                schema_version: 1,
+                start: Vec::new(),
+                end: Vec::new(),
+                columns: vec!["total".to_owned(), "user".to_owned()],
+                types: Vec::new(),
+                limit: None,
+            },
+            filter: None,
+            project: Vec::new(),
+            partial: Some(PartialSpec::Aggregate { group_by: Vec::new(), aggregates, top: None }),
+            archive: false,
+            out: OutSpec { kind: OutKind::Gather, keys: Vec::new(), destinations: vec![(0, 0)] },
+            batch_rows: 8192,
+            client_batch_rows: None,
+            statistics: true,
+        }
+    }
+
+    fn count_star() -> AggregateSpec {
+        aggregate("count", vec![ExprSpec::Literal(Literal::Int64(1))])
+    }
+
+    #[test]
+    fn only_a_plain_count_of_literals_counts_rows() {
+        assert!(counts_only(&straight(vec![count_star()])));
+        let mut distinct = count_star();
+        distinct.distinct = true;
+        let mut ordered = count_star();
+        ordered.order =
+            vec![OrderSpec { expr: column("total"), descending: false, nulls_first: false }];
+        let mut filtered = count_star();
+        filtered.filter = Some(column("total"));
+        for not_a_count in [
+            distinct,
+            ordered,
+            filtered,
+            aggregate("count", vec![column("total")]),
+            aggregate("sum", vec![column("total")]),
+        ] {
+            assert!(!counts_only(&straight(vec![not_a_count])));
+        }
+        assert!(!counts_only(&straight(Vec::new())));
+    }
+
+    #[test]
+    fn a_count_over_anything_but_the_bare_scan_is_read() {
+        let mut grouped = straight(vec![count_star()]);
+        grouped.partial = Some(PartialSpec::Aggregate {
+            group_by: vec![("user".to_owned(), column("user"))],
+            aggregates: vec![count_star()],
+            top: None,
+        });
+        let mut filtered = straight(vec![count_star()]);
+        filtered.filter = Some(column("total"));
+        let mut projected = straight(vec![count_star()]);
+        projected.project = vec![("t".to_owned(), column("total"))];
+        let mut limited = straight(vec![count_star()]);
+        limited.scan.limit = Some(3);
+        let mut no_aggregation = straight(vec![count_star()]);
+        no_aggregation.partial = None;
+        for spec in [grouped, filtered, projected, limited, no_aggregation] {
+            assert!(!counts_only(&spec));
+            assert!(!from_statistics(&spec));
+            assert_eq!(bounds_only(&spec), None);
+        }
+    }
+
+    #[test]
+    fn only_plain_min_and_max_of_columns_give_bounds() {
+        let spec = straight(vec![
+            aggregate("min", vec![column("total")]),
+            aggregate("max", vec![column("total")]),
+        ]);
+        assert_eq!(
+            bounds_only(&spec),
+            Some(vec![
+                Bound { column: "total".to_owned(), greatest: false },
+                Bound { column: "total".to_owned(), greatest: true },
+            ])
+        );
+        assert!(from_statistics(&spec));
+        let mut distinct = aggregate("min", vec![column("total")]);
+        distinct.distinct = true;
+        for not_a_bound in [
+            distinct,
+            aggregate("min", vec![ExprSpec::Literal(Literal::Int64(1))]),
+            aggregate("avg", vec![column("total")]),
+        ] {
+            assert_eq!(bounds_only(&straight(vec![not_a_bound])), None);
+        }
+    }
+
+    #[test]
+    fn a_fragment_with_the_archive_answers_from_the_archive_s_statistics_only_when_let() {
+        let mut counts = straight(vec![count_star()]);
+        assert_eq!(archive_statistics(&counts), None, "no archive");
+        counts.archive = true;
+        assert!(!counts_only(&counts));
+        assert_eq!(archive_statistics(&counts), Some(ArchiveShape::Count));
+        assert_eq!(ArchiveShape::Count.columns(), Vec::<String>::new());
+        counts.statistics = false;
+        assert_eq!(archive_statistics(&counts), None, "not let");
+        assert_eq!(archive_shape(&counts), Some(ArchiveShape::Count));
+
+        let mut bounds = straight(vec![
+            aggregate("max", vec![column("user")]),
+            aggregate("min", vec![column("total")]),
+            aggregate("min", vec![column("user")]),
+        ]);
+        bounds.archive = true;
+        assert_eq!(bounds_only(&bounds), None);
+        let shape = archive_statistics(&bounds).expect("bounds");
+        assert_eq!(shape.columns(), vec!["user".to_owned(), "total".to_owned()]);
+
+        let mut sums = straight(vec![aggregate("sum", vec![column("total")])]);
+        sums.archive = true;
+        assert_eq!(archive_statistics(&sums), None);
+    }
+
+    #[test]
+    fn bound_states_take_one_value_of_each_state_s_type() -> Result<()> {
+        let schema: SchemaRef = Rc::new(Schema::new(vec![Field::new("m", DataType::Int64, true)]));
+        let one: ArrayRef = Rc::new(Int64Array::from(vec![7]));
+        assert_eq!(bound_states(&schema, vec![Rc::clone(&one)])?.num_rows(), 1);
+        for wrong in [
+            vec![],
+            vec![Rc::clone(&one), Rc::clone(&one)],
+            vec![Rc::new(Int64Array::from(vec![1, 2])) as ArrayRef],
+            vec![Rc::new(StringArray::from(vec!["x"])) as ArrayRef],
+        ] {
+            let err = bound_states(&schema, wrong).unwrap_err();
+            assert!(matches!(err, SqlError::Internal(ref m) if m.contains("not the states")));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn count_states_need_int64_states_and_a_count_that_fits() -> Result<()> {
+        let counts: SchemaRef = Rc::new(Schema::new(vec![Field::new("c", DataType::Int64, false)]));
+        let batch = count_states(&counts, 5)?;
+        assert_eq!(batch.column(0).as_ref(), &Int64Array::from(vec![5]));
+
+        let err = count_states(&counts, u64::MAX).unwrap_err();
+        assert!(
+            matches!(err, SqlError::Execution(ref m) if m == "a count past the largest integer")
+        );
+        let err = count_states(&Rc::new(Schema::empty()), 1).unwrap_err();
+        assert!(matches!(err, SqlError::Internal(ref m) if m == "a count without its state"));
+        let texts: SchemaRef = Rc::new(Schema::new(vec![Field::new("c", DataType::Utf8, false)]));
+        let err = count_states(&texts, 1).unwrap_err();
+        assert!(matches!(err, SqlError::Internal(ref m) if m == "a count state of type Utf8"));
+        Ok(())
+    }
+}

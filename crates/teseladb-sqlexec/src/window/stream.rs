@@ -13,12 +13,13 @@ use teseladb_columns::array::ArrayRef;
 use teseladb_columns::compute::concat_batches;
 use teseladb_columns::datatypes::SchemaRef;
 use teseladb_columns::record_batch::{RecordBatch, RecordBatchOptions};
+use teseladb_sqlplan::common::Result;
 use teseladb_sqlplan::common::ordered::IndexMap;
-use teseladb_sqlplan::common::{Result, SqlError};
 use teseladb_sqlplan::expr::window_state::PartitionBatchState;
 
+use crate::error::Invariant;
 use crate::physical_expr::window::{
-    PartitionBatches, PartitionKey, PartitionWindowAggStates, WindowEvalContext, WindowExpr,
+    PartitionBatches, PartitionKey, PartitionWindowAggStates, WindowExpr,
 };
 
 /// The open partition of a window operator whose expressions all use bounded memory.
@@ -58,18 +59,15 @@ impl PartitionStream {
         end: bool,
     ) -> Result<Option<RecordBatch>> {
         let key = key();
-        let partition = self
-            .batches
-            .get_mut(&key)
-            .ok_or_else(|| SqlError::Internal("a window stream without its partition".into()))?;
+        let partition =
+            self.batches.get_mut(&key).invariant("a window stream without its partition")?;
         if rows.num_rows() > 0 {
             partition.extend(rows)?;
             self.unanswered = concat_batches(&self.unanswered.schema(), [&self.unanswered, rows])?;
         }
         partition.is_end = end;
-        let context = WindowEvalContext::default();
         for (expr, state) in exprs.iter().zip(&mut self.states) {
-            expr.evaluate_stateful(&self.batches, state, &context)?;
+            expr.evaluate_stateful(&self.batches, state)?;
         }
         let out = self.answered()?;
         self.prune();

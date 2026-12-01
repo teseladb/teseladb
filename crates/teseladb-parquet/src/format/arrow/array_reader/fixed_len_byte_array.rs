@@ -30,7 +30,6 @@ use crate::format::column::reader::decoder::{
 };
 use crate::format::errors::{ParquetError, Result};
 use crate::format::schema::types::ColumnDescPtr;
-use std::any::Any;
 use std::ops::Range;
 use std::rc::Rc;
 use teseladb_columns::array::{
@@ -159,10 +158,6 @@ impl FixedLenByteArrayReader {
 }
 
 impl ArrayReader for FixedLenByteArrayReader {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn get_data_type(&self) -> &ArrowType {
         &self.data_type
     }

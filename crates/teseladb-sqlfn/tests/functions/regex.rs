@@ -7,6 +7,7 @@ use teseladb_columns::datatypes::{DataType, Int64Type};
 use teseladb_sqlfn::scalar::regex;
 use teseladb_sqlfn::scalar::regex::regexpcount::regexp_count_func;
 use teseladb_sqlplan::common::{Result, ScalarValue};
+use teseladb_sqlplan::expr::ScalarUDFImpl;
 
 use crate::{TEXT_KINDS, array, scalar, texts};
 
@@ -153,4 +154,122 @@ fn regexp_match_refuses_the_global_flag() {
         let flags = array(texts(kind, &[Some("g")]));
         assert!(crate::call(&matcher, vec![values, pattern, flags], 1).is_err(), "{kind}");
     }
+}
+
+fn text(value: &str) -> ScalarValue {
+    ScalarValue::Utf8(Some(value.to_string()))
+}
+
+/// The value inside a dictionary scalar, or the scalar itself.
+fn unwrapped(value: ScalarValue) -> ScalarValue {
+    match value {
+        ScalarValue::Dictionary(_, inner) => *inner,
+        other => other,
+    }
+}
+
+#[test]
+fn regexp_replace_extracts_a_group_of_an_anchored_pattern_directly() -> Result<()> {
+    let replace = regex::regexp_replace();
+    let host = r"^https?://(?:www\.)?([^/]+)/.*$";
+    let values = array(texts(
+        &DataType::Utf8,
+        &[
+            Some("https://www.example.com/path"),
+            Some("ftp://x/y"),
+            Some("https://a.com/b\nmore"),
+            None,
+        ],
+    ));
+    let found = crate::call(&replace, vec![values, scalar(text(host)), scalar(text(r"\1"))], 4)?;
+    assert_eq!(
+        crate::rows(&found),
+        texts(
+            &DataType::Utf8,
+            &[Some("example.com"), Some("ftp://x/y"), Some("https://a.com/b\nmore"), None]
+        )
+    );
+    // A group that takes no part in the match gives the empty text.
+    let found = crate::call(
+        &replace,
+        vec![array(vec![text("bcd")]), scalar(text("^(a)?b.*$")), scalar(text(r"\1"))],
+        1,
+    )?;
+    assert_eq!(crate::rows(&found), vec![text("")]);
+    // Patterns the direct path does not take: not anchored, without `.*$`, two groups.
+    for (pattern, expected) in [("(b)c.*$", "ab"), ("^a(b)c", "bd"), ("^(a)(b).*$", "a")] {
+        let found = crate::call(
+            &replace,
+            vec![array(vec![text("abcd")]), scalar(text(pattern)), scalar(text(r"\1"))],
+            1,
+        )?;
+        assert_eq!(crate::rows(&found), vec![text(expected)], "{pattern}");
+    }
+    Ok(())
+}
+
+#[test]
+fn regexp_replace_with_every_argument_per_row() -> Result<()> {
+    let replace = regex::regexp_replace();
+    for kind in &TEXT_KINDS {
+        let column = |values: &[Option<&str>]| array(texts(kind, values));
+        let found = crate::call(
+            &replace,
+            vec![
+                column(&[Some("Abca"), Some("abca"), Some("abc"), None]),
+                column(&[Some("a"), Some("a"), Some("(z)"), Some("a")]),
+                column(&[Some("x"), Some("x"), Some(r"\1"), Some("x")]),
+                column(&[Some("i"), Some("g"), Some(""), Some("g")]),
+            ],
+            4,
+        )?;
+        assert_eq!(
+            crate::rows(&found),
+            texts(kind, &[Some("xbca"), Some("xbcx"), Some("abc"), None]),
+            "{kind}"
+        );
+        let found = crate::call(
+            &replace,
+            vec![
+                column(&[Some("abca"), None]),
+                column(&[Some("a"), Some("a")]),
+                column(&[Some("x"), Some("x")]),
+            ],
+            2,
+        )?;
+        assert_eq!(crate::rows(&found), texts(kind, &[Some("xbca"), None]), "{kind}");
+    }
+    Ok(())
+}
+
+#[test]
+fn regexp_replace_keeps_dictionaries() -> Result<()> {
+    use teseladb_columns::array::{DictionaryArray, Int32Array, StringArray};
+    use teseladb_columns::datatypes::Int32Type;
+    let replace = regex::regexp_replace();
+    // A dictionary with more values than rows, as a filtered batch has.
+    let dictionary = DictionaryArray::<Int32Type>::try_new(
+        Int32Array::from(vec![0]),
+        Rc::new(StringArray::from(vec!["abc", "zzz"])),
+    )?;
+    let dictionary = crate::ColumnarValue::Array(Rc::new(dictionary));
+    let found =
+        crate::call(&replace, vec![dictionary.clone(), scalar(text("a")), scalar(text("x"))], 1)?;
+    assert_eq!(unwrapped(crate::rows(&found).remove(0)), text("xbc"));
+    // With a pattern per row the dictionary is read as its values.
+    let found =
+        crate::call(&replace, vec![dictionary, array(vec![text("a")]), scalar(text("x"))], 1)?;
+    assert_eq!(unwrapped(crate::rows(&found).remove(0)), text("xbc"));
+    let one = ScalarValue::Dictionary(Box::new(DataType::Int32), Box::new(text("abc")));
+    let found =
+        crate::invoke(&replace, vec![scalar(one), scalar(text("a")), scalar(text("x"))], 1)?;
+    let crate::ColumnarValue::Scalar(found) = found else { panic!("a scalar") };
+    assert_eq!(unwrapped(found), text("xbc"));
+    let coerced = regex::regexpreplace::RegexpReplaceFunc::new().coerce_types(&[
+        DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Int64)),
+        DataType::Utf8,
+        DataType::Utf8,
+    ])?;
+    assert_eq!(coerced, vec![DataType::Utf8View; 3]);
+    Ok(())
 }

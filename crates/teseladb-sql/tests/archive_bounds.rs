@@ -78,15 +78,15 @@ fn a_row_group_is_answered_whole_only_inside_the_read_and_without_a_key_held_aga
     let builder =
         ParquetRecordBatchReaderBuilder::try_new(Bytes::from(file.bytes.clone())).unwrap();
     let (metadata, file_schema) = (builder.metadata(), builder.schema());
-    let columns = vec!["total".to_owned()];
+    let columns = ["total".to_owned()];
     let all = read_of("o", file.bytes.len(), (b"k", b""));
     // Group 0 holds the keys of documents 0 to 29: a key held again past them leaves it whole.
-    let later = vec![key(50)];
+    let later = [key(50)];
     let answer = group_answer(metadata, file_schema, 0, &all, &columns, &later).expect("whole");
     assert_eq!((answer.group, answer.rows, answer.bounds.len()), (0, 30, 1));
     assert_eq!(group_unanswered(metadata, file_schema, 0, &all, &columns, &later), None);
     // A key held again inside it sends it to be read.
-    let inside = vec![key(10)];
+    let inside = [key(10)];
     assert!(group_answer(metadata, file_schema, 0, &all, &columns, &inside).is_none());
     assert_eq!(
         group_unanswered(metadata, file_schema, 0, &all, &columns, &inside),
@@ -105,7 +105,7 @@ fn a_row_group_is_answered_whole_only_inside_the_read_and_without_a_key_held_aga
         Some(Unanswered::KeyStatistics)
     );
     // A column whose bounds are not exact for its type: the documents.
-    let documents = vec!["_doc".to_owned()];
+    let documents = ["_doc".to_owned()];
     assert_eq!(
         group_unanswered(metadata, file_schema, 0, &all, &documents, &[]),
         Some(Unanswered::Inexact)

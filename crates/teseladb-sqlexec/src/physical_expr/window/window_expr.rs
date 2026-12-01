@@ -10,8 +10,7 @@ use std::rc::Rc;
 use crate::physical_expr::PhysicalExpr;
 
 use teseladb_columns::array::BooleanArray;
-use teseladb_columns::array::{Array, ArrayRef, make_comparator, new_empty_array};
-use teseladb_columns::compute::SortOptions;
+use teseladb_columns::array::{Array, ArrayRef, new_empty_array};
 use teseladb_columns::compute::filter as arrow_filter;
 use teseladb_columns::compute::kernels::sort::SortColumn;
 use teseladb_columns::datatypes::FieldRef;
@@ -19,7 +18,7 @@ use teseladb_columns::record_batch::RecordBatch;
 use teseladb_sqlplan::common::cast::as_boolean_array;
 use teseladb_sqlplan::common::{Result, ScalarValue};
 use teseladb_sqlplan::expr::window_state::{
-    PartitionBatchState, WindowAggState, WindowFrameContext, WindowFrameStateGroups,
+    PartitionBatchState, WindowAggState, WindowFrameContext,
 };
 use teseladb_sqlplan::expr::{Accumulator, PartitionEvaluator, WindowFrame, WindowFrameBound};
 use teseladb_sqlplan::physical_common::sort_expr::PhysicalSortExpr;
@@ -80,18 +79,11 @@ pub trait WindowExpr: Debug {
 
     /// Evaluate the window function against the batch. This function facilitates
     /// stateful, bounded-memory implementations.
-    ///
-    /// `eval_ctx` carries stream-level (cross-partition) information; see
-    /// [`WindowEvalContext`].
     fn evaluate_stateful(
         &self,
         partition_batches: &PartitionBatches,
         window_agg_state: &mut PartitionWindowAggStates,
-        eval_ctx: &WindowEvalContext<'_>,
     ) -> Result<()>;
-
-    /// Expressions that's from the window function's partition by clause, empty if absent
-    fn partition_by(&self) -> &[Rc<dyn PhysicalExpr>];
 
     /// Expressions that's from the window function's order by clause, empty if absent
     fn order_by(&self) -> &[PhysicalSortExpr];
@@ -144,7 +136,6 @@ pub trait AggregateWindowExpr: WindowExpr {
         self.get_result_column(
             &mut accumulator,
             batch,
-            None,
             &mut last_range,
             &mut window_frame_ctx,
             0,
@@ -158,18 +149,9 @@ pub trait AggregateWindowExpr: WindowExpr {
         &self,
         partition_batches: &PartitionBatches,
         window_agg_state: &mut PartitionWindowAggStates,
-        eval_ctx: &WindowEvalContext<'_>,
     ) -> Result<()> {
         let field = self.field()?;
         let out_type = field.data_type();
-        // Every partition consults the same most recent input row, so its
-        // ORDER BY values can be evaluated once, outside the per-partition
-        // loop.
-        let most_recent_row_order_bys = eval_ctx
-            .most_recent_row
-            .map(|batch| self.order_by_columns(batch))
-            .transpose()?
-            .map(get_orderby_values);
         for (partition_row, partition_batch_state) in partition_batches.iter() {
             if !window_agg_state.contains_key(partition_row) {
                 let accumulator = self.get_accumulator()?;
@@ -205,7 +187,6 @@ pub trait AggregateWindowExpr: WindowExpr {
             let out_col = self.get_result_column(
                 accumulator,
                 record_batch,
-                most_recent_row_order_bys.as_deref(),
                 // Start search from the last range
                 &mut state.window_frame_range,
                 window_frame_ctx,
@@ -223,8 +204,6 @@ pub trait AggregateWindowExpr: WindowExpr {
     /// # Arguments
     /// * `accumulator`: The accumulator to use for the calculation.
     /// * `record_batch`: batch belonging to the current partition (see [`PartitionBatchState`]).
-    /// * `most_recent_row_order_bys`: ORDER BY values of the most recent input
-    ///   row, if available (see [`WindowExpr::evaluate_stateful`]).
     /// * `last_range`: The last range of rows that were processed (see [`WindowAggState`]).
     /// * `window_frame_ctx`: Details about the window frame (see [`WindowFrameContext`]).
     /// * `idx`: The index of the current row in the record batch.
@@ -233,7 +212,6 @@ pub trait AggregateWindowExpr: WindowExpr {
         &self,
         accumulator: &mut Box<dyn Accumulator>,
         record_batch: &RecordBatch,
-        most_recent_row_order_bys: Option<&[ArrayRef]>,
         last_range: &mut Range<usize>,
         window_frame_ctx: &mut WindowFrameContext,
         mut idx: usize,
@@ -278,10 +256,6 @@ pub trait AggregateWindowExpr: WindowExpr {
         let length = values[0].len();
         let mut row_wise_results: Vec<ScalarValue> = Vec::with_capacity(length.saturating_sub(idx));
         let is_causal = self.get_window_frame().is_causal();
-        // These ordering arrays do not change during this evaluation. Compare
-        // their last/most-recent rows lazily once, since comparator setup can
-        // scan entire dictionary arrays to compute logical nulls.
-        let mut row_ahead = None;
         while idx < length {
             // Start search from the last_range. This squeezes searched range.
             let cur_range =
@@ -290,14 +264,7 @@ pub trait AggregateWindowExpr: WindowExpr {
             if cur_range.end == length
                 && !is_causal
                 && not_end
-                && !is_end_bound_safe(
-                    window_frame_ctx,
-                    &order_bys,
-                    most_recent_row_order_bys,
-                    self.order_by(),
-                    idx,
-                    &mut row_ahead,
-                )?
+                && !is_end_bound_safe(window_frame_ctx, self.order_by())?
             {
                 break;
             }
@@ -334,57 +301,29 @@ pub(crate) fn filter_arrays(arrays: &[ArrayRef], mask: &BooleanArray) -> Result<
     arrays.iter().map(|arr| filter_array(arr, mask)).collect()
 }
 
-/// Determines whether the end bound calculation for a window frame context is
-/// safe, meaning that the end bound stays the same, regardless of future data,
-/// based on the current sort expressions and ORDER BY columns. This function
-/// delegates work to specific functions for each frame type.
-///
-/// # Parameters
-///
-/// * `window_frame_ctx`: The context of the window frame being evaluated.
-/// * `order_bys`: A slice of `ArrayRef` representing the ORDER BY columns.
-/// * `most_recent_order_bys`: An optional reference to the most recent ORDER BY
-///   columns.
-/// * `sort_exprs`: Defines the lexicographical ordering in question.
-/// * `idx`: The current index in the window frame.
-/// * `row_ahead`: The last/most-recent row comparison, reused within one evaluation.
-///
-/// # Returns
-///
-/// A `Result` which is `Ok(true)` if the end bound is safe, `Ok(false)` otherwise.
+/// Whether the end of the frame of the current row stays where it is whatever rows come later, so the row can be
+/// answered before its partition ends. The operator gives an expression no row past the batches of a partition, so
+/// a `RANGE` frame, or a `GROUPS` frame ending at or after the current row's group, may still grow: only `ROWS`
+/// frames ending at or before the current row and `GROUPS` frames ending in groups before it are safe.
 pub(crate) fn is_end_bound_safe(
     window_frame_ctx: &WindowFrameContext,
-    order_bys: &[ArrayRef],
-    most_recent_order_bys: Option<&[ArrayRef]>,
     sort_exprs: &[PhysicalSortExpr],
-    idx: usize,
-    row_ahead: &mut Option<bool>,
 ) -> Result<bool> {
     if sort_exprs.is_empty() {
-        // Early return if no sort expressions are present:
         return Ok(false);
     }
-
     match window_frame_ctx {
         WindowFrameContext::Rows(window_frame) => {
             is_end_bound_safe_for_rows(&window_frame.end_bound)
         }
-        WindowFrameContext::Range { window_frame, .. } => is_end_bound_safe_for_range(
-            &window_frame.end_bound,
-            &order_bys[0],
-            most_recent_order_bys.map(|items| &items[0]),
-            &sort_exprs[0].options,
-            idx,
-            row_ahead,
-        ),
-        WindowFrameContext::Groups { window_frame, state } => is_end_bound_safe_for_groups(
-            &window_frame.end_bound,
-            state,
-            &order_bys[0],
-            most_recent_order_bys.map(|items| &items[0]),
-            &sort_exprs[0].options,
-            row_ahead,
-        ),
+        WindowFrameContext::Range { .. } => Ok(false),
+        WindowFrameContext::Groups { window_frame, .. } => match &window_frame.end_bound {
+            WindowFrameBound::Preceding(value) => {
+                let zero = ScalarValue::new_zero(&value.data_type())?;
+                Ok(!value.eq(&zero))
+            }
+            _ => Ok(false),
+        },
     }
 }
 
@@ -409,131 +348,13 @@ fn is_end_bound_safe_for_rows(end_bound: &WindowFrameBound) -> Result<bool> {
     }
 }
 
-/// For row-based window frames, determines whether the end bound calculation
-/// is safe by comparing it against specific values (zero, current row). It uses
-/// the `is_row_ahead` helper function to determine if the current row is ahead
-/// of the most recent row based on the ORDER BY column and sorting options.
-///
-/// # Parameters
-///
-/// * `end_bound`: Reference to the window frame bound in question.
-/// * `orderby_col`: Reference to the column used for ordering.
-/// * `most_recent_ob_col`: Optional reference to the most recent order-by column.
-/// * `sort_options`: The sorting options used in the window frame.
-/// * `idx`: The current index in the window frame.
-///
-/// # Returns
-///
-/// A `Result` indicating whether the end bound is safe for range-based window frames.
-fn is_end_bound_safe_for_range(
-    end_bound: &WindowFrameBound,
-    orderby_col: &ArrayRef,
-    most_recent_ob_col: Option<&ArrayRef>,
-    sort_options: &SortOptions,
-    idx: usize,
-    row_ahead: &mut Option<bool>,
-) -> Result<bool> {
-    match end_bound {
-        // A frame ending in `N PRECEDING` can only reach the end of the buffer
-        // when the current row's frame ends at its last peer, as for a NULL or
-        // NaN ORDER BY value, so it is safe once a row past its peers arrives.
-        WindowFrameBound::Preceding(_) | WindowFrameBound::CurrentRow => {
-            is_row_ahead(orderby_col, most_recent_ob_col, sort_options, row_ahead)
-        }
-        WindowFrameBound::Following(delta) => {
-            let Some(most_recent_ob_col) = most_recent_ob_col else {
-                return Ok(false);
-            };
-            let most_recent_row_value = ScalarValue::try_from_array(most_recent_ob_col, 0)?;
-            let current_row_value = ScalarValue::try_from_array(orderby_col, idx)?;
-
-            if sort_options.descending {
-                current_row_value.sub(delta).map(|value| value > most_recent_row_value)
-            } else {
-                current_row_value.add(delta).map(|value| most_recent_row_value > value)
-            }
-        }
-    }
-}
-
-/// For group-based window frames, determines whether the end bound calculation
-/// is safe by considering the group offset and whether the current row is ahead
-/// of the most recent row in terms of sorting. It checks if the end bound is
-/// within the bounds of the current group based on group end indices.
-///
-/// # Parameters
-///
-/// * `end_bound`: Reference to the window frame bound in question.
-/// * `state`: The state of the window frame for group calculations.
-/// * `orderby_col`: Reference to the column used for ordering.
-/// * `most_recent_ob_col`: Optional reference to the most recent order-by column.
-/// * `sort_options`: The sorting options used in the window frame.
-///
-/// # Returns
-///
-/// A `Result` indicating whether the end bound is safe for group-based window frames.
-fn is_end_bound_safe_for_groups(
-    end_bound: &WindowFrameBound,
-    state: &WindowFrameStateGroups,
-    orderby_col: &ArrayRef,
-    most_recent_ob_col: Option<&ArrayRef>,
-    sort_options: &SortOptions,
-    row_ahead: &mut Option<bool>,
-) -> Result<bool> {
-    match end_bound {
-        WindowFrameBound::Preceding(value) => {
-            let zero = ScalarValue::new_zero(&value.data_type())?;
-            if value.eq(&zero) {
-                is_row_ahead(orderby_col, most_recent_ob_col, sort_options, row_ahead)
-            } else {
-                Ok(true)
-            }
-        }
-        WindowFrameBound::CurrentRow => {
-            is_row_ahead(orderby_col, most_recent_ob_col, sort_options, row_ahead)
-        }
-        WindowFrameBound::Following(ScalarValue::UInt64(Some(offset))) => {
-            let delta = state.group_end_indices.len() - state.current_group_idx;
-            if delta == (*offset as usize) + 1 {
-                is_row_ahead(orderby_col, most_recent_ob_col, sort_options, row_ahead)
-            } else {
-                Ok(false)
-            }
-        }
-        _ => Ok(false),
-    }
-}
-
-/// Checks whether the most recent input row is ahead of the partition's last row.
-/// Both arrays stay unchanged during one evaluation, so reuse the comparison.
-fn is_row_ahead(
-    old_col: &ArrayRef,
-    current_col: Option<&ArrayRef>,
-    sort_options: &SortOptions,
-    row_ahead: &mut Option<bool>,
-) -> Result<bool> {
-    if let Some(ahead) = *row_ahead {
-        return Ok(ahead);
-    }
-    let Some(current_col) = current_col else {
-        return Ok(false);
-    };
-    if old_col.is_empty() || current_col.is_empty() {
-        return Ok(false);
-    }
-    let cmp = make_comparator(old_col.as_ref(), current_col.as_ref(), *sort_options)?;
-    let ahead = cmp(old_col.len() - 1, 0).is_lt();
-    *row_ahead = Some(ahead);
-    Ok(ahead)
-}
-
 /// Get order by expression results inside `order_by_columns`.
 pub(crate) fn get_orderby_values(order_by_columns: Vec<SortColumn>) -> Vec<ArrayRef> {
     order_by_columns.into_iter().map(|s| s.values).collect()
 }
 
 /// State for incrementally evaluating a window function
-/// within a partition, created by [`WindowExpr::create_window_fn`].
+/// within a partition, created by [`WindowExpr::evaluate_stateful`] for each partition it meets.
 #[derive(Debug)]
 pub enum WindowFn {
     /// A "normal" window function, such as `lead` or `lag`, evaluated via a
@@ -550,26 +371,6 @@ pub enum WindowFn {
 /// For instance, if window frame is `OVER(PARTITION BY a,b)`,
 /// PartitionKey would consist of unique `[a,b]` pairs
 pub type PartitionKey = Vec<ScalarValue>;
-
-/// Stream-level context passed to [`WindowExpr::evaluate_stateful`].
-///
-/// This carries information that spans all partitions of the input, as
-/// opposed to the per-partition state in [`PartitionBatches`] and
-/// [`PartitionWindowAggStates`]. It is `non_exhaustive` so that fields can
-/// be added without breaking implementors; construct it with
-/// [`Default::default`] and the `with_*` builder methods.
-#[derive(Debug, Clone, Copy, Default)]
-#[non_exhaustive]
-pub struct WindowEvalContext<'a> {
-    /// A single-row batch containing the most recent input row, whichever
-    /// partition that row belongs to. It is `Some` only when the input is
-    /// ordered by the first ORDER BY column across partitions (`Linear`
-    /// mode), in which case no future input row -- in any partition -- can
-    /// precede it in that column; implementations can use this bound to
-    /// decide whether pending window frames can be finalized before their
-    /// partition receives more data.
-    pub most_recent_row: Option<&'a RecordBatch>,
-}
 
 #[derive(Debug)]
 /// The state of a window expression in one partition: how far it went and its function.
@@ -631,13 +432,46 @@ pub type PartitionBatches = IndexMap<PartitionKey, PartitionBatchState>;
 mod tests {
     use std::rc::Rc;
 
-    use crate::physical_expr::window::window_expr::{WindowFn, WindowState, is_row_ahead};
+    use crate::physical_expr::expressions::Column;
+    use crate::physical_expr::window::window_expr::{WindowFn, WindowState, is_end_bound_safe};
 
-    use teseladb_columns::array::{ArrayRef, Float64Array};
+    use teseladb_columns::array::ArrayRef;
     use teseladb_columns::compute::SortOptions;
     use teseladb_columns::datatypes::DataType;
     use teseladb_sqlplan::common::{Result, ScalarValue};
-    use teseladb_sqlplan::expr::{Accumulator, window_state::WindowAggState};
+    use teseladb_sqlplan::expr::window_state::WindowFrameContext;
+    use teseladb_sqlplan::expr::{
+        Accumulator, WindowFrame, WindowFrameBound, WindowFrameUnits, window_state::WindowAggState,
+    };
+    use teseladb_sqlplan::physical_common::sort_expr::PhysicalSortExpr;
+
+    /// Whether the frame from the start of the partition to `end`, in `units`, ordered by `order`, is safe.
+    fn safe(units: WindowFrameUnits, end: WindowFrameBound, order: &[PhysicalSortExpr]) -> bool {
+        let start = WindowFrameBound::Preceding(ScalarValue::UInt64(None));
+        let frame = Rc::new(WindowFrame::new_bounds(units, start, end));
+        let context = WindowFrameContext::new(frame, vec![SortOptions::default()]);
+        is_end_bound_safe(&context, order).expect("a frame of integers")
+    }
+
+    #[test]
+    fn rows_frames_up_to_the_current_row_and_groups_frames_before_it_are_safe() {
+        let order = [PhysicalSortExpr::new_default(Rc::new(Column::new("a", 0)))];
+        let offset = |n| ScalarValue::UInt64(Some(n));
+        let cases = [
+            (WindowFrameUnits::Rows, WindowFrameBound::CurrentRow, true),
+            (WindowFrameUnits::Rows, WindowFrameBound::Following(offset(0)), true),
+            (WindowFrameUnits::Rows, WindowFrameBound::Following(offset(2)), false),
+            (WindowFrameUnits::Rows, WindowFrameBound::Preceding(offset(1)), true),
+            (WindowFrameUnits::Range, WindowFrameBound::CurrentRow, false),
+            (WindowFrameUnits::Groups, WindowFrameBound::Preceding(offset(1)), true),
+            (WindowFrameUnits::Groups, WindowFrameBound::Preceding(offset(0)), false),
+            (WindowFrameUnits::Groups, WindowFrameBound::CurrentRow, false),
+        ];
+        for (units, end, expected) in cases {
+            assert_eq!(safe(units, end.clone(), &order), expected, "{units} to {end}");
+        }
+        assert!(!safe(WindowFrameUnits::Rows, WindowFrameBound::CurrentRow, &[]), "no order");
+    }
 
     /// Minimal [`Accumulator`] whose `state()` records how many times it was
     /// called by returning the count as its single state element. Any second
@@ -686,29 +520,6 @@ mod tests {
         assert!(ws.published, "published must flip on successful publish");
         let err = ws.aggregate_state().unwrap_err().to_string();
         assert!(err.contains("called more than once"), "expected second-call error, got: {err}");
-        Ok(())
-    }
-
-    #[test]
-    fn test_is_row_ahead() -> Result<()> {
-        let old_values: ArrayRef = Rc::new(Float64Array::from(vec![5.0, 7.0, 8.0, 9., 10.]));
-
-        let new_values1: ArrayRef = Rc::new(Float64Array::from(vec![11.0]));
-        let new_values2: ArrayRef = Rc::new(Float64Array::from(vec![10.0]));
-
-        assert!(is_row_ahead(
-            &old_values,
-            Some(&new_values1),
-            &SortOptions { descending: false, nulls_first: false },
-            &mut None,
-        )?);
-        assert!(!is_row_ahead(
-            &old_values,
-            Some(&new_values2),
-            &SortOptions { descending: false, nulls_first: false },
-            &mut None,
-        )?);
-
         Ok(())
     }
 }

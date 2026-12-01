@@ -18,7 +18,6 @@
 use crate::format::arrow::array_reader::ArrayReader;
 use crate::format::arrow::record_reader::definition_levels::build_filtered_validity_bitmap;
 use crate::format::errors::{ParquetError, Result};
-use std::any::Any;
 use std::rc::Rc;
 use teseladb_columns::array::{Array, ArrayRef, StructArray, builder::BooleanBufferBuilder};
 use teseladb_columns::buffer::NullBuffer;
@@ -59,10 +58,6 @@ impl StructArrayReader {
 }
 
 impl ArrayReader for StructArrayReader {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     /// Returns data type.
     /// This must be a struct.
     fn get_data_type(&self) -> &ArrowType {
