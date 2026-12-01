@@ -806,18 +806,19 @@ fn a_plan_counted_numbers_its_operators_inputs_first_and_its_root_gives_the_rows
 #[test]
 fn an_operator_whose_plan_lacks_its_input_is_an_internal_error() {
     let catalogue = Catalogue::operators();
-    let plan = catalogue.physical("SELECT _id FROM events WHERE qty > 3").expect("a plan");
-    let mut filter = &plan;
-    while !matches!(filter.op, OperatorSpec::Filter { .. }) {
-        filter = filter.inputs.first().unwrap_or_else(|| panic!("a filter in\n{plan}"));
+    let plan = catalogue.physical("SELECT qty + 1 FROM events").expect("a plan");
+    let mut projection = &plan;
+    while !matches!(projection.op, OperatorSpec::Projection { .. }) {
+        projection = projection.inputs.first().unwrap_or_else(|| panic!("a projection in\n{plan}"));
     }
-    let alone = PhysicalPlan { inputs: Vec::new(), ..filter.clone() };
+    let alone = PhysicalPlan { inputs: Vec::new(), ..projection.clone() };
+    let lacks = |error: &teseladb_sqlplan::common::SqlError| matches!(error, teseladb_sqlplan::common::SqlError::Internal(m) if m == "Projection lacks its input 0");
     let error =
         alone.instantiate_over(Vec::new(), &mut sql::Scans(&catalogue)).expect_err("no input");
-    assert!(
-        matches!(&error, teseladb_sqlplan::common::SqlError::Internal(m) if m == "Filter lacks its input 0"),
-        "{error}"
-    );
+    assert!(lacks(&error), "{error}");
+    // The cut into stages refuses it the same.
+    let error = cut(&alone, &cluster()).expect_err("no input");
+    assert!(lacks(&error), "{error}");
 }
 
 #[test]

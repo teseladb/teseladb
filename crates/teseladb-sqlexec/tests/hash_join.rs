@@ -315,6 +315,31 @@ fn a_join_with_keys_of_another_count_on_each_side_is_refused_by_the_plan() {
 }
 
 #[test]
+fn a_join_condition_that_gives_no_booleans_fails_the_join_naming_its_type() {
+    let condition = teseladb_sqlexec::physical_expr::expressions::lit(7_i64);
+    let op = HashJoin::try_new(
+        JoinType::Inner,
+        side_schema("l"),
+        side_schema("r"),
+        vec![0],
+        vec![0],
+        BuildSide::Right,
+    )
+    .expect("a join")
+    .with_filter(Some(condition));
+    let mut node = Node::new(
+        Box::new(op),
+        vec![side("l", &keys(10, 5, false), 4), side("r", &keys(10, 5, false), 4)],
+    );
+    let env = env();
+    let error = Driver::with_units(&env, 97).run(&mut node).expect_err("no booleans");
+    assert!(
+        matches!(&error, teseladb_sqlplan::common::SqlError::Internal(m) if m == "a join condition gave Int64"),
+        "{error}"
+    );
+}
+
+#[test]
 fn empty_batches_on_either_side_change_nothing_of_the_join() {
     use teseladb_sqlexec::operator::Operator;
     let left = keys(40, 9, true);

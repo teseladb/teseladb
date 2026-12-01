@@ -34,7 +34,9 @@ use teseladb_sqlplan::expr::{
     ColumnarValue, HigherOrderFunctionArgs, HigherOrderReturnFieldArgs, HigherOrderUDF,
     LambdaArgument, LambdaParametersProgress, ValueOrLambda, Volatility,
 };
-use teseladb_sqlplan::{exec_err, internal_err, internal_error, plan_err, plan_error};
+use teseladb_sqlplan::{exec_err, internal_err, plan_err, plan_error};
+
+use crate::error::Invariant;
 
 /// Per-argument classification cached at construction time.
 ///
@@ -285,9 +287,9 @@ impl PhysicalExpr for HigherOrderFunctionExpr {
             .zip(&self.slots)
             .map(|(arg, slot)| match slot {
                 ArgSlot::Lambda(lambda) => {
-                    let lambda_params = lambda_parameters.next().ok_or_else(|| {
-                        internal_error!("params len should have been checked above")
-                    })?;
+                    // `resolve_lambda_parameters` gives one list of parameters for each lambda.
+                    let lambda_params =
+                        lambda_parameters.next().invariant("the parameters of a lambda")?;
 
                     if lambda.params().len() > lambda_params.len() {
                         return exec_err!(
