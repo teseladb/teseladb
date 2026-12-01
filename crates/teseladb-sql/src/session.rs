@@ -21,7 +21,7 @@ use teseladb_sqlplan::expr::{LogicalPlan, ShowKind, Statement as PlanStatement};
 use teseladb_sqlplan::sql::planner::{ParserOptions, SqlToRel};
 use teseladb_sqlplan::sql::scope::StatementKind;
 
-use crate::catalog::StatementCatalog;
+use crate::catalog::{SessionCatalog, StatementCatalog};
 use crate::cursor::Cursor;
 use crate::statement::{Analysed, Prepared, scalars_of};
 use crate::vars::{Vars, canonical_name};
@@ -94,7 +94,7 @@ impl Session {
             | StatementKind::Explain
             | StatementKind::Show
             | StatementKind::Set => {
-                let plan = plan_of(statement, catalog)?;
+                let plan = plan_of(statement, catalog, Some(self.vars.time_zone()))?;
                 self.answer(plan, params)
             }
         }
@@ -134,7 +134,7 @@ impl Session {
         let analysed = statements.remove(0);
         let plan = match analysed.kind() {
             StatementKind::Query | StatementKind::Explain | StatementKind::Show => {
-                Some(plan_of(&analysed, catalog)?)
+                Some(plan_of(&analysed, catalog, Some(self.vars.time_zone()))?)
             }
             StatementKind::Set | StatementKind::Transaction | StatementKind::Cleanup => None,
         };
@@ -163,7 +163,7 @@ impl Session {
                     }
                     StatementKind::Set => {
                         // A SET plans without tables: planning it is reading its name and its value.
-                        let plan = plan_of(analysed, &StatementCatalog::new(""))?;
+                        let plan = plan_of(analysed, &StatementCatalog::new(""), None)?;
                         self.answer(plan, params)
                     }
                     kind => Ok(Answer::Accepted(kind)),
@@ -316,27 +316,34 @@ pub fn parameter_types(
 ) -> PlanResult<Vec<Option<DataType>>> {
     match statement.kind() {
         StatementKind::Query | StatementKind::Explain | StatementKind::Show => {
-            let plan = plan_of(statement, catalog)?;
+            // The types of the parameters do not depend on the session's time zone.
+            let plan = plan_of(statement, catalog, None)?;
             Ok(crate::statement::by_number(plan.get_parameter_types()?))
         }
         StatementKind::Set | StatementKind::Transaction | StatementKind::Cleanup => Ok(Vec::new()),
     }
 }
 
-/// The plan of a statement over the tables of `catalog`.
+/// The plan of a statement over the tables of `catalog`, in a session whose time zone is `time_zone` (`now()` is a
+/// timestamp in it, FR-077; without one, the catalogue's options).
 /// A name of the catalogue written without schema is first the session database's collection of that name, as
 /// `catalog` resolves it, so the statement's rewrites take it as that collection's.
-fn plan_of(statement: &Analysed, catalog: &StatementCatalog) -> PlanResult<LogicalPlan> {
+fn plan_of(
+    statement: &Analysed,
+    catalog: &StatementCatalog,
+    time_zone: Option<&str>,
+) -> PlanResult<LogicalPlan> {
+    let session_catalog = SessionCatalog::new(catalog, time_zone)?;
     // A statement that reads only the protocol's catalogue folds its unquoted names to lower case, as the protocol
     // does: its tools write `TABLE_NAME AS ...` in a subquery and read it back as `result.table_name` (Metabase's
     // primary keys). A statement over collections keeps the case of its names (FR-018).
     let tables = statement.tables(catalog.database())?;
     let folds = !tables.is_empty() && tables.iter().all(|table| catalog.is_catalogue_table(table));
-    let options =
-        ParserOptions::from(&catalog.options().sql_parser).with_enable_ident_normalization(folds);
+    let options = ParserOptions::from(&session_catalog.options().sql_parser)
+        .with_enable_ident_normalization(folds);
     let statement =
         statement.statement_over(&|table| catalog.shadows_catalogue(table)).into_owned();
-    let plan = SqlToRel::new_with_options(catalog, options)
+    let plan = SqlToRel::new_with_options(&session_catalog, options)
         .sql_statement_to_plan(unique_aliases(statement, folds))?;
     // A cast to text of a document or a list, which the cast kernel cannot do, is written as JSON text.
     crate::introspection::values::documents_as_text(plan)
