@@ -43,6 +43,7 @@ use super::FileRead;
 use super::bounds::{GroupAnswer, group_answer};
 use super::file::{KEY_COLUMN, value_at};
 use super::prune::{Bounds, prune};
+use super::union::{LocalProbe, SortedKeys};
 use crate::schema::DOC_COLUMN;
 use crate::source::BatchDecoder;
 
@@ -161,9 +162,10 @@ pub struct ArchiveScan {
     statistics: Option<ArchiveStatistics>,
     /// The batches that stand for the answered row groups, given before the rows read.
     answers: VecDeque<RecordBatch>,
-    /// The keys, in order, the local part of the read holds ([`ArchiveScan::set_local_keys`]): their rows in the
-    /// files are left out, since the read takes those keys from the local part.
-    local_keys: Vec<Vec<u8>>,
+    /// The local part of the read, asked for the keys of each batch of rows in key order
+    /// ([`ArchiveScan::with_local_probe`]): their rows in the files are left out, since the read takes those keys
+    /// from the local part.
+    local: Option<Box<dyn LocalProbe>>,
     /// The spans `[from, to]` the keys of the local part lie between, when only they are known.
     local_spans: Vec<(Vec<u8>, Vec<u8>)>,
     /// Set by a scan that only checks its files against `local_spans`.
@@ -175,15 +177,62 @@ impl ArchiveScan {
     /// released one): the read takes them from there (contracts/archive.md, «Lecturas»: a key in both is taken
     /// once, the local one). A row group that may hold one of them is never answered from its statistics. Set
     /// before the scan opens its first file.
-    pub fn set_local_keys(&mut self, mut keys: Vec<Vec<u8>>) {
-        keys.sort_unstable();
-        keys.dedup();
-        if let Some(statistics) = self.statistics.as_mut() {
-            statistics.rewritten.extend(keys.iter().cloned());
-            statistics.rewritten.sort_unstable();
-            statistics.rewritten.dedup();
+    pub fn set_local_keys(&mut self, keys: Vec<Vec<u8>>) {
+        self.local = Some(Box::new(SortedKeys::new(keys)));
+    }
+
+    /// The scan with `probe` as its read's local part: each batch of rows of a file is merged in key order with it
+    /// and the rows of the keys it gives are left out, and a row group that may hold one of them is never answered
+    /// from its statistics. No key of the local part is held between two batches.
+    #[must_use]
+    pub fn with_local_probe(mut self, probe: Box<dyn LocalProbe>) -> Self {
+        self.local = Some(probe);
+        self
+    }
+
+    /// Whether the local part gives a key between the bounds `keys` of [`KEY_COLUMN`] of a row group the scan would
+    /// answer from its statistics; a row group without such bounds may hold one. Only asked when the row group could
+    /// be answered at all.
+    fn local_in_group(
+        &mut self,
+        keys: &Bounds,
+    ) -> Result<bool, teseladb_sqlplan::common::SqlError> {
+        if self.statistics.is_none() || self.prefilter.is_some() {
+            return Ok(false);
         }
-        self.local_keys = keys;
+        let Some(probe) = self.local.as_mut() else { return Ok(false) };
+        match (keys.min.get(KEY_COLUMN), keys.max.get(KEY_COLUMN)) {
+            (Some(Value::Binary { bytes: lo, .. }), Some(Value::Binary { bytes: hi, .. })) => {
+                probe.holds_between(lo, hi)
+            }
+            _ => Ok(true),
+        }
+    }
+
+    /// For each row of a batch whose keys are `keys`, whether the local part gives its key; only the rows `inside`
+    /// the read's keys are asked for. The batch's keys are sorted and asked for once each: what the merge of the
+    /// batch with the local part in key order holds is the batch's keys alone.
+    fn local_held(
+        &mut self,
+        keys: &BinaryArray,
+        inside: &[Option<bool>],
+    ) -> Result<Vec<bool>, teseladb_sqlplan::common::SqlError> {
+        let Some(probe) = self.local.as_mut() else { return Ok(vec![false; keys.len()]) };
+        let asked = |i: usize| inside.get(i).copied().flatten() == Some(true);
+        let mut distinct: Vec<&[u8]> =
+            (0..keys.len()).filter(|&i| asked(i)).map(|i| keys.value(i)).collect();
+        distinct.sort_unstable();
+        distinct.dedup();
+        if distinct.is_empty() {
+            return Ok(vec![false; keys.len()]);
+        }
+        let found = probe.holds(&distinct)?;
+        if found.len() != distinct.len() {
+            return Err(error::internal("the local part answered another number of keys"));
+        }
+        Ok((0..keys.len())
+            .map(|i| asked(i) && distinct.binary_search(&keys.value(i)).is_ok_and(|at| found[at]))
+            .collect())
     }
 
     /// The batch that stands for the answered row group `answer` under the fragment's aggregate, of the scan's
@@ -269,7 +318,7 @@ impl ArchiveScan {
             decoded: DecodedBytes::default(),
             statistics: None,
             answers: VecDeque::new(),
-            local_keys: Vec::new(),
+            local: None,
             local_spans: Vec::new(),
             blocked: None,
         }
@@ -356,7 +405,7 @@ impl ArchiveScan {
                 if self.crosses_local(&keys) {
                     blocked.set(true);
                 }
-            } else if self.crosses_local(&keys) {
+            } else if self.crosses_local(&keys) || self.local_in_group(&keys)? {
                 groups.push(group);
             } else if let Some((answer, batch)) = self
                 .answered(&metadata, &schema, group)
@@ -529,7 +578,7 @@ impl ArchiveScan {
     /// The output batch of a batch of the file: the asked columns, those the file lacks from the documents, and only
     /// the rows of the read's keys.
     fn output_of(
-        &self,
+        &mut self,
         batch: &RecordBatch,
     ) -> Result<Option<RecordBatch>, teseladb_sqlplan::common::SqlError> {
         let keys = self.file()?.keys.clone();
@@ -539,15 +588,20 @@ impl ArchiveScan {
             .ok_or_else(|| {
                 error::data_corruption("an archive file without the keys of its rows")
             })?;
-        let inside: BooleanArray = key_column
+        let in_keys: Vec<Option<bool>> = key_column
             .iter()
             .map(|key| {
                 key.map(|key| {
-                    key >= keys.0.as_slice()
-                        && (keys.1.is_empty() || key < keys.1.as_slice())
-                        && self.local_keys.binary_search_by(|k| k.as_slice().cmp(key)).is_err()
+                    key >= keys.0.as_slice() && (keys.1.is_empty() || key < keys.1.as_slice())
                 })
             })
+            .collect();
+        // A key the local part gives is taken from there (contracts/archive.md, «Lecturas»).
+        let held = self.local_held(key_column, &in_keys)?;
+        let inside: BooleanArray = in_keys
+            .iter()
+            .zip(&held)
+            .map(|(inside, held)| inside.map(|inside| inside && !held))
             .collect();
         let decoded = match self.from_docs.is_empty() {
             true => None,

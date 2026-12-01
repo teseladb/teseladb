@@ -23,7 +23,7 @@ use teseladb_io::peer::KeySpan;
 use teseladb_keys::Hlc;
 use teseladb_range::archive::Span;
 use teseladb_range::read::ReadConcern;
-use teseladb_sql::archive::union::{LocalKeys, ReleasedUnion};
+use teseladb_sql::archive::union::ReleasedUnion;
 use teseladb_sql::archive::{ArchiveScan, ArchiveStatistics, FileRead};
 use teseladb_sqlexec::budget::Budget;
 use teseladb_sqlexec::fragment::FragmentSpec;
@@ -83,36 +83,99 @@ fn clip(a: &Span, (start, end): (&[u8], &[u8])) -> Option<Span> {
     (to.is_empty() || from < to).then_some((from, to))
 }
 
-fn inside(span: &Span, key: &[u8]) -> bool {
-    span.0.as_slice() <= key && (span.1.is_empty() || key < span.1.as_slice())
-}
+/// The local documents a probe of the files' rows reads at a time.
+const PROBE_ROWS: usize = 1_024;
 
-/// The local side of a read of a range with released windows: what it hides and the keys it notes.
+/// The backend a plan's local side reads with, shared with the probe of its files' scan, which reads after it.
+type SharedBackend = Rc<RefCell<ServerBackend>>;
+
+/// The local side of a read of a range with released windows: what it hides.
 #[derive(Debug, Clone)]
 pub(crate) struct LocalSide {
     released: Released,
-    /// The keys of the files the read takes: a local document there is noted.
-    spans: Vec<Span>,
-    keys: LocalKeys,
 }
 
 impl LocalSide {
-    /// The local documents of `[start, end)`, at most `limit` read, the released ones hidden, noting the keys of
-    /// those a file the read takes may hold; and where the span goes on.
+    /// The local documents of `[start, end)`, at most `limit` read, the released ones hidden; and where the span
+    /// goes on.
     fn read(
         &self,
-        backend: &mut ServerBackend,
+        backend: &SharedBackend,
         span: (&[u8], &[u8], usize),
         concern: ReadConcern,
     ) -> std::result::Result<(Rows, usize, Option<Vec<u8>>), CommandError> {
-        let (rows, examined, next) = backend.sql_local_side(&self.released, span, concern)?;
-        let mut keys = self.keys.borrow_mut();
-        keys.extend(
-            rows.iter()
-                .filter(|(k, _)| self.spans.iter().any(|s| inside(s, k)))
-                .map(|(k, _)| k.clone()),
-        );
-        Ok((rows, examined, next))
+        backend.borrow_mut().sql_local_side(&self.released, span, concern)
+    }
+}
+
+/// The local side as the scan of the files asks it, in key order, which keys it gives (security review R54): each
+/// question reads the local documents between the keys asked, a chunk of [`PROBE_ROWS`] at a time, skipping ahead to
+/// the next key asked; nothing is held between two questions.
+#[derive(Debug)]
+struct BackendProbe {
+    backend: SharedBackend,
+    side: LocalSide,
+}
+
+impl BackendProbe {
+    /// The keys of the local documents the side gives from `from` until `end` (excluded), a chunk at a time, each
+    /// given to `seen` in order until it answers `false`, with where the next chunk would start.
+    fn walk(
+        &self,
+        mut from: Vec<u8>,
+        end: &[u8],
+        seen: &mut dyn FnMut(&[u8]) -> Option<Vec<u8>>,
+    ) -> Result<()> {
+        loop {
+            let (rows, _, next) = self
+                .side
+                .read(&self.backend, (&from, end, PROBE_ROWS), ReadConcern::Local)
+                .map_err(from_command)?;
+            let mut skip_to: Option<Vec<u8>> = None;
+            for (key, _) in &rows {
+                match seen(key) {
+                    Some(target) => skip_to = Some(target),
+                    None => return Ok(()),
+                }
+            }
+            let Some(next) = next else { return Ok(()) };
+            // On from where the chunk ended, or from the next key asked when that is further.
+            from = match skip_to {
+                Some(target) if target > next => target,
+                _ => next,
+            };
+        }
+    }
+}
+
+impl teseladb_sql::archive::union::LocalProbe for BackendProbe {
+    fn holds(&mut self, keys: &[&[u8]]) -> Result<Vec<bool>> {
+        let mut found = vec![false; keys.len()];
+        let (Some(first), Some(last)) = (keys.first(), keys.last()) else { return Ok(found) };
+        let end = [*last, &[0_u8][..]].concat();
+        let mut at = 0;
+        self.walk(first.to_vec(), &end, &mut |key| {
+            while at < keys.len() && keys[at] < key {
+                at += 1;
+            }
+            if at < keys.len() && keys[at] == key {
+                found[at] = true;
+                at += 1;
+            }
+            // Past the last key asked: done; else on from the next one.
+            keys.get(at).map(|next| next.to_vec())
+        })?;
+        Ok(found)
+    }
+
+    fn holds_between(&mut self, low: &[u8], high: &[u8]) -> Result<bool> {
+        let end = [high, &[0_u8][..]].concat();
+        let mut any = false;
+        self.walk(low.to_vec(), &end, &mut |_| {
+            any = true;
+            None
+        })?;
+        Ok(any)
     }
 }
 
@@ -126,6 +189,9 @@ pub(crate) struct ArchivePlan {
     stored: Vec<(String, u64)>,
     /// The files the read takes that `prefilter` ruled out by their manifest's bounds, unopened.
     pruned: u64,
+    /// The backend of its local side once [`ArchivePlan::local_read`] or [`ArchivePlan::local_count`] made it: the
+    /// probe of the files' scan reads with it after the local side.
+    backend: Option<SharedBackend>,
 }
 
 /// The manifest of the collection of `spec`, from this node's catalogue.
@@ -203,26 +269,30 @@ pub(crate) fn archive_plan(
     if files.is_empty() && pruned == 0 {
         return Ok(None);
     }
-    let spans = files.iter().map(|f| f.keys.clone()).collect();
-    let side = LocalSide { released, spans, keys: Rc::new(RefCell::new(Vec::new())) };
-    Ok(Some(ArchivePlan { side, files, store, stored, pruned }))
+    let side = LocalSide { released };
+    Ok(Some(ArchivePlan { side, files, store, stored, pruned, backend: None }))
 }
 
 impl ArchivePlan {
     /// The reader of the local documents of `[start, end)` this plan's local side gives, as a statement's table
-    /// read.
-    pub(crate) fn local_read(&self, backend: ServerBackend) -> LocalRead {
+    /// read. The plan keeps `backend` for the probe of its files.
+    pub(crate) fn local_read(&mut self, backend: ServerBackend) -> LocalRead {
+        let backend = Rc::new(RefCell::new(backend));
+        self.backend = Some(Rc::clone(&backend));
         LocalRead { backend, side: self.side.clone() }
     }
 
     /// The reader of the local documents of a fragment that reads no column (a `count(*)`): batches of their rows.
+    /// The plan keeps `backend` for the probe of its files.
     pub(crate) fn local_count(
-        &self,
+        &mut self,
         backend: ServerBackend,
         schema: SchemaRef,
         span: &KeySpan,
         rows: usize,
     ) -> LocalCount {
+        let backend = Rc::new(RefCell::new(backend));
+        self.backend = Some(Rc::clone(&backend));
         LocalCount {
             backend,
             side: self.side.clone(),
@@ -247,7 +317,17 @@ impl ArchivePlan {
         if let Some(statistics) = statistics {
             archive = archive.with_statistics(statistics);
         }
-        let union = ReleasedUnion::new(local, Rc::clone(&self.side.keys), archive);
+        // The files' rows are merged in key order with the local side, which the probe reads after it: no key of it
+        // is held (security review R54). Without the local side's backend no row of a file could be told apart from
+        // a local one: the read fails rather than give a key twice.
+        let Some(backend) = self.backend else {
+            let missing =
+                teseladb_sqlexec::error::internal("the files of a read without its local side");
+            return Box::new(Failing { schema: Rc::clone(schema), error: Some(missing) });
+        };
+        let probe = BackendProbe { backend, side: self.side.clone() };
+        let archive = archive.with_local_probe(Box::new(probe));
+        let union = ReleasedUnion::new(local, archive);
         Box::new(ArchiveFetch {
             union,
             inputs: Inputs::new(0),
@@ -338,15 +418,13 @@ impl ArchivePlan {
         let check = ArchiveScan::new(self.files.clone(), Rc::clone(schema), None, None)
             .with_local_spans(spans.clone())
             .check_only(Rc::clone(&blocked));
-        let keys: LocalKeys = Rc::new(RefCell::new(Vec::new()));
         // The check prunes the same row groups the piece then prunes again: only the piece's are counted.
-        let check = self.fetch(ReleasedUnion::new(nothing(), Rc::clone(&keys), check), None);
+        let check = self.fetch(ReleasedUnion::new(nothing(), check), None);
         let scan = ArchiveScan::new(self.files.clone(), Rc::clone(schema), None, None)
             .with_statistics(statistics)
             .with_local_spans(spans);
         let source = teseladb_sqlexec::source::BatchSource::new(Rc::clone(schema), local);
-        let answered =
-            self.fetch(ReleasedUnion::new(Box::new(source), keys, scan), Some(self.pruned));
+        let answered = self.fetch(ReleasedUnion::new(Box::new(source), scan), Some(self.pruned));
         Box::new(StatisticsFirst {
             check,
             blocked,
@@ -438,9 +516,37 @@ impl Operator for StatisticsFirst {
     }
 }
 
+/// An operator that fails with its error at its first step.
+#[derive(Debug)]
+struct Failing {
+    schema: SchemaRef,
+    error: Option<teseladb_sqlplan::common::SqlError>,
+}
+
+impl Operator for Failing {
+    fn step(&mut self, _budget: &mut Budget, _input: &mut Inputs, _env: &StatementEnv) -> Step {
+        match self.error.take() {
+            Some(error) => Step::Failed(error),
+            None => Step::Done,
+        }
+    }
+
+    fn schema(&self) -> SchemaRef {
+        Rc::clone(&self.schema)
+    }
+
+    fn inputs(&self) -> usize {
+        0
+    }
+
+    fn name(&self) -> &'static str {
+        "RangeScan"
+    }
+}
+
 /// The local side of a read as a statement's table read: its documents, after the scan's filter.
 pub(crate) struct LocalRead {
-    backend: ServerBackend,
+    backend: SharedBackend,
     side: LocalSide,
 }
 
@@ -459,7 +565,7 @@ impl TableRead for LocalRead {
     ) -> std::result::Result<Part, CommandError> {
         let (start, end) = ask.span;
         let (rows, examined, next) =
-            self.side.read(&mut self.backend, (start, end, ask.examine), ask.concern)?;
+            self.side.read(&self.backend, (start, end, ask.examine), ask.concern)?;
         let mut pieces = Vec::with_capacity(rows.len());
         for chunk in rows.chunks(SCAN_BATCH) {
             let docs: Vec<&[u8]> = chunk.iter().map(|(_, d)| d.as_slice()).collect();
@@ -476,7 +582,7 @@ impl TableRead for LocalRead {
 
 /// The local side of a read of no column: batches of as many rows as it gives, without columns.
 pub(crate) struct LocalCount {
-    backend: ServerBackend,
+    backend: SharedBackend,
     side: LocalSide,
     schema: SchemaRef,
     next: Option<Vec<u8>>,
@@ -493,8 +599,7 @@ impl std::fmt::Debug for LocalCount {
 impl Operator for LocalCount {
     fn step(&mut self, budget: &mut Budget, _input: &mut Inputs, _env: &StatementEnv) -> Step {
         let Some(from) = self.next.take() else { return Step::Done };
-        let read =
-            self.side.read(&mut self.backend, (&from, &self.end, self.rows), ReadConcern::Local);
+        let read = self.side.read(&self.backend, (&from, &self.end, self.rows), ReadConcern::Local);
         let (rows, examined, next) = match read {
             Ok(read) => read,
             Err(error) => return Step::Failed(from_command(error)),
@@ -652,37 +757,22 @@ mod tests {
         assert_eq!(within(&span(b"x", b""), b"a", b"c"), None);
     }
 
-    #[test]
-    fn a_key_is_inside_from_the_start_up_to_but_not_at_the_end() {
-        let s = span(b"c", b"f");
-        assert!(inside(&s, b"c"));
-        assert!(inside(&s, b"e\xff"));
-        assert!(!inside(&s, b"f"));
-        assert!(!inside(&s, b"b"));
-        let open = span(b"c", b"");
-        assert!(inside(&open, b"\xff\xff"), "an empty end is no end");
-        assert!(!inside(&open, b"a"));
-    }
-
     fn plan() -> ArchivePlan {
         let released = Released { field: "t".into(), bucketed: false, files: Vec::new() };
         ArchivePlan {
-            side: LocalSide {
-                released,
-                spans: Vec::new(),
-                keys: Rc::new(RefCell::new(Vec::new())),
-            },
+            side: LocalSide { released },
             files: Vec::new(),
             store: Arc::new(ArchiveFiles::new(crate::archive_job::ArchiveConfig::default())),
             stored: Vec::new(),
             pruned: 3,
+            backend: None,
         }
     }
 
     fn union(schema: &SchemaRef) -> ReleasedUnion {
         let local = teseladb_sqlexec::source::BatchSource::new(Rc::clone(schema), Vec::new());
         let scan = ArchiveScan::new(Vec::new(), Rc::clone(schema), None, None);
-        ReleasedUnion::new(Box::new(local), Rc::new(RefCell::new(Vec::new())), scan)
+        ReleasedUnion::new(Box::new(local), scan)
     }
 
     /// The check of the footers that comes before a piece answered from statistics prunes the same row groups the

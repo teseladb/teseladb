@@ -109,7 +109,7 @@ pub(super) fn piece_reader(
     if schema.fields().is_empty() {
         // A range whose collection released windows: its local side, then the files the read takes (025 FR-064).
         // No column is read, so no filter rules out a file.
-        if let Some(plan) = crate::sql_released::archive_plan(&mut backend, spec, span, None)? {
+        if let Some(mut plan) = crate::sql_released::archive_plan(&mut backend, spec, span, None)? {
             // A count: the local part from the blocks of the range when they can give it (025 T240).
             let local = statistics
                 .as_ref()
@@ -168,14 +168,14 @@ pub(super) fn piece_reader(
             (a, b) => a.or(b),
         }
     };
-    let archive =
+    let mut archive =
         crate::sql_released::archive_plan(&mut backend, spec, span, archive_prefilter.as_ref())?;
     // `min` and `max` without a filter: the local part from the blocks of the range when they can give them.
     let local_statistics = match (&archive, &statistics, &archive_prefilter) {
         (Some(plan), Some(_), None) => plan.local_statistics(&mut backend, span, &schema),
         _ => None,
     };
-    let reader: Rc<RefCell<dyn TableRead>> = match &archive {
+    let reader: Rc<RefCell<dyn TableRead>> = match &mut archive {
         Some(plan) => Rc::new(RefCell::new(plan.local_read(backend))),
         None => Rc::new(RefCell::new(BackendRead(backend))),
     };
