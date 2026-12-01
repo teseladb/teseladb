@@ -2127,6 +2127,10 @@ impl Node {
         if let Some(p) = self.replica_port.take() {
             p.stop();
         }
+        // A command still running keeps its connection's task, and so the stop of the clients' port, waiting: a SQL
+        // statement whose fragments never answer (a test that held them and failed before it let them go) waited
+        // forever. Every operation is marked killed first and stops at its next step, as `killOp` stops it.
+        interrupt_operations(&self.sessions);
         if let Some(c) = self.client.take() {
             c.stop();
         }
@@ -2171,6 +2175,15 @@ impl Node {
 impl Drop for Node {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+/// Marks every operation of `sessions` in progress for interruption, as `killOp` does: a stopping node waits for no
+/// command that would otherwise run on, such as a statement waiting for fragments.
+fn interrupt_operations(sessions: &Shared) {
+    let hot = teseladb_wire::commands::hot::of(sessions);
+    for (id, _) in hot.ops.snapshot() {
+        hot.ops.kill(id);
     }
 }
 

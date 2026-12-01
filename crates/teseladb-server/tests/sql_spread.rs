@@ -607,22 +607,27 @@ fn a_write_committed_after_the_statements_mark_is_seen_by_no_fragment() {
     assert!(node.wait_sql_ready(READY), "the SQL gates of the node never opened");
     load(&node);
     let port = node.client_port();
-    teseladb_server::sql_host::hold_fragments();
-    let counted = std::thread::spawn(move || {
-        rows(&mut Client::new(&port), "SELECT count(*) AS n FROM events")
+    // Let go on every way out: a statement left waiting for held fragments kept the node's stop waiting.
+    let held = common::HeldFragments::hold();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(rows(&mut Client::new(&port), "SELECT count(*) AS n FROM events"));
     });
     // The statement chose its mark and sent its fragments, which wait here before they read.
     let end = Instant::now() + READY;
     while teseladb_server::sql_host::fragments_held() == 0 {
-        assert!(Instant::now() < end, "no fragment of the statement came");
+        assert!(Instant::now() < end, "no fragment of the statement came within {READY:?}");
         std::thread::sleep(Duration::from_millis(10));
     }
     let mut c = Client::new(&node);
     let insert = Document::new().with("insert", "events").with("documents", docs(ROWS..ROWS + 1));
     let r = c.run(DB, insert);
     assert!(ok(&r), "{r:?}");
-    teseladb_server::sql_host::release_fragments();
-    let got = counted.join().expect("the statement's thread");
+    drop(held);
+    let waited = READY + READY;
+    let got = rx.recv_timeout(waited).unwrap_or_else(|e| {
+        panic!("the held statement gave no answer within {waited:?}: {e}")
+    });
     assert_eq!(got, Ok(vec![Document::new().with("n", Value::Int64(i64::from(ROWS)))]));
     // A statement after the write sees it.
     let after = rows(&mut c, "SELECT count(*) AS n FROM events");

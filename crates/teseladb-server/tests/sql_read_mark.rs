@@ -12,7 +12,7 @@ mod procs;
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
-use common::{Client, ClientPort, READY, batch, config, docs, ok};
+use common::{Client, ClientPort, HeldFragments, READY, batch, config, docs, ok};
 #[cfg(target_os = "linux")]
 use teseladb_bson::{Document, Value};
 #[cfg(target_os = "linux")]
@@ -111,18 +111,31 @@ fn every_table_of_a_statement_is_read_at_its_one_mark() {
     let node = loaded();
     let port = node.client_port();
     let sql = "SELECT count(*) AS n FROM a JOIN b ON a._id = b._id";
-    teseladb_server::sql_host::hold_fragments();
-    let counted = std::thread::spawn(move || count(&run(&mut Client::new(&port), sql, None)));
+    let held = HeldFragments::hold();
+    // The statement has a deadline: one that never ends answers MaxTimeMSExpired instead of waiting.
+    let limit = i64::try_from(READY.as_millis()).unwrap_or(i64::MAX);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let cmd =
+            Document::new().with("sql", sql).with("batchSize", 100_000).with("maxTimeMS", limit);
+        let _ = tx.send(Client::new(&port).run(DB, cmd));
+    });
     let end = Instant::now() + READY;
     while teseladb_server::sql_host::fragments_held() == 0 {
-        assert!(Instant::now() < end, "no fragment of the statement came");
+        assert!(Instant::now() < end, "no fragment of the statement came within {READY:?}");
         std::thread::sleep(Duration::from_millis(10));
     }
     let mut c = Client::new(&node);
     insert_one(&mut c, "a", ROWS, false);
     insert_one(&mut c, "b", ROWS, false);
-    teseladb_server::sql_host::release_fragments();
-    assert_eq!(counted.join().expect("the statement's thread"), Some(i64::from(ROWS)));
+    drop(held);
+    // At most the statement's deadline and a margin: past it the test fails, saying so, rather than waiting.
+    let waited = READY + READY;
+    let reply = rx.recv_timeout(waited).unwrap_or_else(|e| {
+        panic!("the held statement gave no answer within {waited:?}: {e}")
+    });
+    assert!(ok(&reply), "the held statement: {reply:?}");
+    assert_eq!(count(&reply), Some(i64::from(ROWS)), "{reply:?}");
     assert_eq!(count(&run(&mut c, sql, None)), Some(i64::from(ROWS) + 1));
     node.stop();
 }
