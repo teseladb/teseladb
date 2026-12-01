@@ -437,6 +437,7 @@ pub fn parquet_column<'a>(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod test {
     use crate::bytes::Bytes;
     use crate::format::arrow::ArrowWriter;

@@ -154,6 +154,7 @@ make_timestamp_literal!(u16, UInt16, "literal expression containing a u16");
 make_timestamp_literal!(u32, UInt32, "literal expression containing a u32");
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod test {
     use std::num::NonZeroU32;
 

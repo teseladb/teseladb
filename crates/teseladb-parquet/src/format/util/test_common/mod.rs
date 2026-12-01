@@ -18,10 +18,13 @@
 pub mod page_util;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 pub mod file_util;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 pub mod rand_gen;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 pub mod random_array;

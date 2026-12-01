@@ -166,6 +166,7 @@ impl_to_hashable_key!(@float | f32 => u32);
 impl_to_hashable_key!(@float | f64 => u64);
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::ToHashableKey;
     use teseladb_columns::array::downcast_primitive;

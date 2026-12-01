@@ -429,6 +429,7 @@ pub type PartitionWindowAggStates = IndexMap<PartitionKey, WindowState>;
 pub type PartitionBatches = IndexMap<PartitionKey, PartitionBatchState>;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use std::rc::Rc;
 

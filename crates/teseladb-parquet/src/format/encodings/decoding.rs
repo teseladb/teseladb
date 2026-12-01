@@ -1228,6 +1228,7 @@ impl<T: DataType> Decoder<T> for DeltaByteArrayDecoder<T> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::{super::encoding::*, *};
 

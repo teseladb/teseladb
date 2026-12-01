@@ -292,6 +292,7 @@ impl Operator for NestedLoopJoin {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use teseladb_columns::account::MemoryAccount;
     use teseladb_columns::array::Int64Array;

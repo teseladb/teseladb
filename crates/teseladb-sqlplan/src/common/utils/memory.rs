@@ -776,6 +776,7 @@ impl BufferIdMap {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use std::mem::size_of;
 

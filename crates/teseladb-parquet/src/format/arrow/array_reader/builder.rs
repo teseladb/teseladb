@@ -597,6 +597,7 @@ impl<'a> ArrayReaderBuilder<'a> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::format::arrow::schema::parquet_to_arrow_schema_and_fields;

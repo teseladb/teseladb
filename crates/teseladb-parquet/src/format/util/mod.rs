@@ -23,6 +23,7 @@ pub(crate) mod prefix;
 
 pub mod push_buffers;
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 pub(crate) mod test_common;
 pub mod utf8;
 

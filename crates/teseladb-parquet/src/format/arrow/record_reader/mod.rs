@@ -405,6 +405,7 @@ fn packed_null_mask(descr: &ColumnDescPtr) -> bool {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use std::rc::Rc;
 

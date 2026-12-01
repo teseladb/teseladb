@@ -390,6 +390,7 @@ pub fn evaluate_expressions_to_arrays<'a>(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
 
     use crate::common::cast::{as_boolean_array, as_int32_array};

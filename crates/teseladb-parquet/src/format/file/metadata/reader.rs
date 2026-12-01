@@ -855,6 +855,7 @@ fn dictionary_page_byte_range(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::format::file::reader::Length;

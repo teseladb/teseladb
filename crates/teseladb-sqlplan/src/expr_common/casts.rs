@@ -911,6 +911,7 @@ fn try_cast_binary(lit_value: &ScalarValue, target_type: &DataType) -> Option<Sc
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use std::rc::Rc;

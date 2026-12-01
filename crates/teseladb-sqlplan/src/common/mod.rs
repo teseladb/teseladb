@@ -151,6 +151,7 @@ pub mod __private {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use std::any::{type_name, type_name_of_val};
     use std::rc::Rc;

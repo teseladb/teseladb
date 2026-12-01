@@ -294,6 +294,7 @@ pub const EXPLAIN_BOUNDS_LINE: &str = "statistics: min/max of each piece from th
 pub const EXPLAIN_LINE: &str = "statistics: count(*) of each range at the statement's mark; a range that cannot give it is scanned";
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use teseladb_columns::array::StringArray;
     use teseladb_columns::datatypes::{Field, Schema};

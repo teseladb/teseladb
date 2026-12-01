@@ -135,6 +135,7 @@ pub(super) fn instantiate_fixed_size_binary_filter(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use teseladb_columns::array::{DictionaryArray, Int8Array, StringArray};
     use teseladb_columns::buffer::{Buffer, MutableBuffer, NullBuffer};

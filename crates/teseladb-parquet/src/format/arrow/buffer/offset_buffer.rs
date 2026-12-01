@@ -200,6 +200,7 @@ impl<I: OffsetSizeTrait> ValuesBuffer for OffsetBuffer<I> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use teseladb_columns::array::{Array, LargeStringArray, StringArray};

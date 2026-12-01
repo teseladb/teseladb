@@ -1033,6 +1033,7 @@ pub fn add_possible_columns_to_diag(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod test {
     use super::*;
 

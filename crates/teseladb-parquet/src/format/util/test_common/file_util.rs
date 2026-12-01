@@ -21,6 +21,7 @@
 pub use files::*;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod files {
     use std::cell::Cell;
     use std::{fs, path::PathBuf};

@@ -148,6 +148,7 @@
 // would bloat the API and hide intent. Extra memory is a worthwhile tradeoff.
 #![allow(clippy::large_enum_variant)]
 #![forbid(unsafe_code)]
+#![cfg_attr(coverage, feature(coverage_attribute))]
 #![forbid(clippy::unreachable)]
 #![forbid(missing_docs)]
 

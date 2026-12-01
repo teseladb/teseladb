@@ -579,6 +579,7 @@ impl HashJoin {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use teseladb_columns::array::{AsArray, Int64Array, StringViewArray};
 

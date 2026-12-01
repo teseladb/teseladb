@@ -69,6 +69,7 @@ fn get_node_number(plan: &LogicalPlan) -> NonZeroUsize {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use std::rc::Rc;
 

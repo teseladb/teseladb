@@ -463,6 +463,7 @@ pub fn in_list(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::physical_expr::expressions::{binary, case, col, lit, try_cast};

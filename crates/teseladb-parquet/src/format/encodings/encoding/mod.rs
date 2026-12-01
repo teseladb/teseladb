@@ -953,6 +953,7 @@ impl<T: DataType> Encoder<T> for DeltaByteArrayEncoder<T> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

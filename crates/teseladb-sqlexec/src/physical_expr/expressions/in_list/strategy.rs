@@ -101,6 +101,7 @@ fn flatten_dictionary_haystack(mut in_array: ArrayRef) -> Result<ArrayRef> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use std::rc::Rc;
 

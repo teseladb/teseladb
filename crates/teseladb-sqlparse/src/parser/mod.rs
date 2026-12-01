@@ -8179,6 +8179,7 @@ impl Word {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::test_utils::all_dialects;
 
@@ -8239,6 +8240,7 @@ mod tests {
     }
 
     #[cfg(test)]
+    #[cfg_attr(coverage, coverage(off))]
     mod test_parse_data_type {
         use crate::ast::{
             CharLengthUnits, CharacterLength, DataType, ExactNumberInfo, ObjectName, TimezoneInfo,

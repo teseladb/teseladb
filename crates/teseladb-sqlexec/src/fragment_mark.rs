@@ -14,6 +14,7 @@ pub fn fragment_read_mark<M>(statement: M, index: usize, next: impl FnOnce(M) ->
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::fragment_read_mark;
 

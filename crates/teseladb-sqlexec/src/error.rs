@@ -157,6 +157,7 @@ pub fn code_of(error: &SqlError) -> Option<i32> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

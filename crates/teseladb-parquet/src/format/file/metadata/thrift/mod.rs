@@ -1569,6 +1569,7 @@ use crate::format::geospatial::bounding_box::BoundingBox as RustBoundingBox;
 write_thrift_field!(RustBoundingBox, FieldType::Struct);
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 pub(crate) mod tests {
     use crate::format::basic::{Encoding, PageType, Type as PhysicalType};
     use crate::format::errors::Result;

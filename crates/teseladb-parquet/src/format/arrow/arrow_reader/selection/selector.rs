@@ -135,6 +135,7 @@ pub(super) fn limit_selectors(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::format::arrow::arrow_reader::selection::RowSelection;

@@ -63,6 +63,7 @@ pub fn sign_extend_be<const N: usize>(b: &[u8]) -> [u8; N] {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::format::util::test_common::rand_gen::rng;

@@ -1201,6 +1201,7 @@ impl Spanned for comments::CommentWithSpan {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 pub mod tests {
     use crate::ast::Value;
     use crate::dialect::Dialect;

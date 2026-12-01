@@ -175,6 +175,7 @@ pub fn not(arg: Rc<dyn PhysicalExpr>) -> Result<Rc<dyn PhysicalExpr>> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
 
     use super::*;

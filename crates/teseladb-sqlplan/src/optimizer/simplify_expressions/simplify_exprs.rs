@@ -209,6 +209,7 @@ fn aggregate_output_exprs(group_expr: &[Expr]) -> Result<Vec<Expr>> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use std::ops::Not;
 

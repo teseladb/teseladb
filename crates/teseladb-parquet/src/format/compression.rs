@@ -473,6 +473,7 @@ impl Codec for LZ4HadoopCodec {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

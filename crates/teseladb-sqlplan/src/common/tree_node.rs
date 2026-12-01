@@ -1230,6 +1230,7 @@ impl<T: ConcreteTreeNode> TreeNode for T {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 pub(crate) mod tests {
     use crate::common::HashMap;
     use std::fmt::Display;

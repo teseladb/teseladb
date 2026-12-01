@@ -249,6 +249,7 @@ impl ParquetMetaDataOptions {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::bytes::Bytes;
 

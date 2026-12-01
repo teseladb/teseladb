@@ -586,6 +586,7 @@ pub(crate) fn range_for_page_index(
 // These tests use the arrow writer to create a parquet file in memory
 // so they need the arrow feature and the test feature
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::bytes::Bytes;

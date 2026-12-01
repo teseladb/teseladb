@@ -585,6 +585,7 @@ impl ByteArrayDecoderDictionary {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::format::arrow::array_reader::test_util::{byte_array_all_encodings, utf8_column};

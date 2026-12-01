@@ -1579,6 +1579,7 @@ impl OffsetIndexBuilder {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::format::basic::{PageType, SortOrder};

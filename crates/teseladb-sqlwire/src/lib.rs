@@ -3,6 +3,7 @@
 //! bytes it receives and sends the bytes it writes; the TLS, the socket, the clock and the random bits stay in the
 //! server, and the statements run in its [`engine::Engine`].
 #![forbid(unsafe_code)]
+#![cfg_attr(coverage, feature(coverage_attribute))]
 #![deny(missing_docs)]
 
 pub mod auth;

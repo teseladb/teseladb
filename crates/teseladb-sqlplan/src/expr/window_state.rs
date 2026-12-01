@@ -750,6 +750,7 @@ fn check_equality(current: &[ScalarValue], target: &[ScalarValue]) -> Result<boo
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

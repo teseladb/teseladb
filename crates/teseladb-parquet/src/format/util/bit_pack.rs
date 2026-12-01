@@ -230,6 +230,7 @@ pack!(pack32, pack32_blocks, u32, 4, 32);
 pack!(pack64, pack64_blocks, u64, 8, 64);
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

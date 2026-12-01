@@ -48,6 +48,7 @@ mod row_number;
 mod struct_array;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 pub(crate) mod test_util;
 
 // Note that this crate is public under the `experimental` feature flag.

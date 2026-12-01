@@ -2111,6 +2111,7 @@ fn take_char_from_hex_digits(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::test_utils::all_dialects;

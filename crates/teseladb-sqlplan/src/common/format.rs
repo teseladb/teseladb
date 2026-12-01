@@ -577,6 +577,7 @@ fn adjust_timing(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod explain_options_tests {
     use super::*;
     use teseladb_sqlparse::ast::Ident;

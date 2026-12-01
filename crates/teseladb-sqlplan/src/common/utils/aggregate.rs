@@ -51,6 +51,7 @@ pub(crate) fn precision_add(lhs: &mut Precision<ScalarValue>, rhs: &Precision<Sc
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 
