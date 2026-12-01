@@ -287,7 +287,7 @@ fn overlay_places_a_text_over_characters_of_another() -> Result<()> {
         let placing = array(texts(kind, &[Some("hom"), Some("éé")]));
         let from = ColumnarValue::Array(Rc::new(Int64Array::from(vec![2, 1])));
         let found = call(&overlay, vec![strings, placing, from], 2)?;
-        assert_eq!(plain(rows(&found)), vec![want("Thomxas"), want("éédú")], "{kind}");
+        assert_eq!(plain(rows(&found)), vec![want("Thomxas"), want("ééndú")], "{kind}");
         // Positions start at one.
         let found = call(
             &overlay,

@@ -511,7 +511,7 @@ fn array_positions_scalar<O: OffsetSizeTrait>(
     if num_rows == 0 {
         return Ok(Rc::new(ListArray::try_new(
             Rc::new(Field::new_list_field(UInt64, true)),
-            OffsetBuffer::new_zeroed(1),
+            OffsetBuffer::new_zeroed(0),
             Rc::new(UInt64Array::from(Vec::<u64>::new())),
             None,
         )?));
