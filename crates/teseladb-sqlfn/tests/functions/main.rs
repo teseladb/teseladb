@@ -4,13 +4,15 @@
 use std::rc::Rc;
 
 use teseladb_columns::array::{Array, ArrayRef};
-use teseladb_columns::datatypes::Field;
+use teseladb_columns::datatypes::{DataType, Field};
 use teseladb_sqlplan::common::config::ConfigOptions;
 use teseladb_sqlplan::common::{Result, ScalarValue};
 use teseladb_sqlplan::expr::{ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF};
 
 mod arrays;
+mod datetime;
 mod math;
+mod strings;
 
 /// Calls `function` on `args` over `rows` rows; the result as an array.
 pub fn call(function: &ScalarUDF, args: Vec<ColumnarValue>, rows: usize) -> Result<ArrayRef> {
@@ -64,6 +66,19 @@ pub fn scalar(value: ScalarValue) -> ColumnarValue {
 pub fn array(values: Vec<ScalarValue>) -> ColumnarValue {
     ColumnarValue::Array(ScalarValue::iter_to_array(values).expect("values of one type"))
 }
+
+/// Texts of `kind` (`Utf8`, `LargeUtf8` or `Utf8View`), a `None` being a null.
+pub fn texts(kind: &DataType, values: &[Option<&str>]) -> Vec<ScalarValue> {
+    values
+        .iter()
+        .map(|value| {
+            ScalarValue::Utf8(value.map(str::to_string)).cast_to(kind).expect("a text of the type")
+        })
+        .collect()
+}
+
+/// The three kinds of text.
+pub const TEXT_KINDS: [DataType; 3] = [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View];
 
 /// Asserts that `result` failed with a message that contains `text`.
 pub fn assert_error<T: std::fmt::Debug>(result: Result<T>, text: &str) {
