@@ -337,7 +337,7 @@ fn plan_of(statement: &Analysed, catalog: &StatementCatalog) -> PlanResult<Logic
     let statement =
         statement.statement_over(&|table| catalog.shadows_catalogue(table)).into_owned();
     let plan = SqlToRel::new_with_options(catalog, options)
-        .sql_statement_to_plan(unique_aliases(statement))?;
+        .sql_statement_to_plan(unique_aliases(statement, folds))?;
     // A cast to text of a document or a list, which the cast kernel cannot do, is written as JSON text.
     crate::introspection::values::documents_as_text(plan)
 }
@@ -346,23 +346,24 @@ fn plan_of(statement: &Analysed, catalog: &StatementCatalog) -> PlanResult<Logic
 /// unique as a result's columns are (`contracts/sql-command.md`): the second `n` is `n_2`, the third `n_3`. The
 /// result is the statement's own, so two columns may share a name there as the contract says; the original refuses
 /// `SELECT 1 AS n, 2 AS n` and `SELECT NULL, NULL`, because its projection and the schemas above it require unique
-/// names, and a subquery or a view still does. A name compares as the planner normalizes it: lower case unless it is
-/// quoted.
+/// names, and a subquery or a view still does. A name compares as the planner of the statement normalizes it: with
+/// `folds` (a statement over the catalogue alone) an unquoted name in lower case, so `n` and `N` repeat; otherwise as
+/// written, so `n` and `N` are two names (FR-018).
 ///
 /// The same names wherever the statement's result is shown: under `EXPLAIN` and `EXPLAIN ANALYZE` (the explained
 /// statement), and through a `SELECT * FROM (statement) AS name` that only passes the rows on, which is how the BI
 /// port's `Describe` and Flight SQL's schema of a statement read its columns without its rows
 /// (`teseladb_server::sql::ports::describe_text`), so the names they declare are those of the rows.
-fn unique_aliases(mut statement: Statement) -> Statement {
-    rename_repeated(&mut statement);
+fn unique_aliases(mut statement: Statement, folds: bool) -> Statement {
+    rename_repeated(&mut statement, folds);
     statement
 }
 
 /// [`unique_aliases`] of `statement`, in place.
-fn rename_repeated(statement: &mut Statement) {
+fn rename_repeated(statement: &mut Statement, folds: bool) {
     match statement {
-        Statement::Query(query) => rename_in_query(query),
-        Statement::Explain { statement, .. } => rename_repeated(statement),
+        Statement::Query(query) => rename_in_query(query, folds),
+        Statement::Explain { statement, .. } => rename_repeated(statement, folds),
         _ => {}
     }
 }
@@ -387,21 +388,21 @@ fn passed_through(select: &mut Select) -> Option<&mut Query> {
 /// [`unique_aliases`] of the result of `query`: of its `SELECT`, or of each `SELECT` of its set operation (`UNION`
 /// and the others take their names from the first, and each branch's projection needs its own names unique, as
 /// psql's `\d` lists publications with `SELECT pubname, NULL, NULL ... UNION ...`).
-fn rename_in_query(query: &mut Query) {
-    rename_in_body(query.body.as_mut());
+fn rename_in_query(query: &mut Query, folds: bool) {
+    rename_in_body(query.body.as_mut(), folds);
 }
 
 /// [`unique_aliases`] of the result of `body`.
-fn rename_in_body(body: &mut SetExpr) {
+fn rename_in_body(body: &mut SetExpr, folds: bool) {
     match body {
         SetExpr::Select(select) => match passed_through(select) {
-            Some(inner) => rename_in_query(inner),
-            None => rename_in_select(select),
+            Some(inner) => rename_in_query(inner, folds),
+            None => rename_in_select(select, folds),
         },
-        SetExpr::Query(query) => rename_in_query(query),
+        SetExpr::Query(query) => rename_in_query(query, folds),
         SetExpr::SetOperation { left, right, .. } => {
-            rename_in_body(left);
-            rename_in_body(right);
+            rename_in_body(left, folds);
+            rename_in_body(right, folds);
         }
         _ => {}
     }
@@ -410,9 +411,10 @@ fn rename_in_body(body: &mut SetExpr) {
 /// The columns of `select` whose names repeat an earlier one's, named as the contract names a result's repeated
 /// columns: the second `n` is `n_2`, the third `n_3` (the next free number when a column already has that name). A
 /// column's name is its alias, or the text of its expression when it has none (`NULL`, `a`), compared as the
-/// planner normalizes a name: lower case unless quoted. A column given by a wildcard keeps the planner's refusal.
-fn rename_in_select(select: &mut Select) {
-    let names: Vec<Option<String>> = select.projection.iter().map(column_name).collect();
+/// statement's planner normalizes a name ([`column_name`]). A column given by a wildcard keeps the planner's refusal.
+fn rename_in_select(select: &mut Select, folds: bool) {
+    let names: Vec<Option<String>> =
+        select.projection.iter().map(|item| column_name(item, folds)).collect();
     let mut taken: Vec<String> = names.iter().flatten().cloned().collect();
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
     for (item, name) in select.projection.iter_mut().zip(names) {
@@ -438,11 +440,12 @@ fn rename_in_select(select: &mut Select) {
     }
 }
 
-/// The name the result gives `item`, as the planner normalizes it; `None` for a wildcard.
-fn column_name(item: &SelectItem) -> Option<String> {
+/// The name the result gives `item`, as the statement's planner normalizes it: an unquoted name in lower case when it
+/// `folds`, as written otherwise; `None` for a wildcard.
+fn column_name(item: &SelectItem, folds: bool) -> Option<String> {
     let folded = |ident: &Ident| match ident.quote_style {
-        Some(_) => ident.value.clone(),
-        None => ident.value.to_lowercase(),
+        None if folds => ident.value.to_lowercase(),
+        _ => ident.value.clone(),
     };
     match item {
         SelectItem::ExprWithAlias { alias, .. } => Some(folded(alias)),
