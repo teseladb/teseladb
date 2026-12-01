@@ -93,6 +93,9 @@ pub struct BiEngine {
     /// The user and authentication database the last start asked credentials for: what a failed authentication
     /// records.
     asked: Option<(String, String)>,
+    /// Whether the user of [`BiEngine::asked`] exists with SCRAM-SHA-256 credentials: only such a user's failures
+    /// count for it in the limit of failed password attempts, so that made-up names take no room there.
+    asked_exists: bool,
     /// The client's address (its IP, without the port), which the limit of failed password attempts follows.
     address: String,
     /// The session's `statement_timeout`, sent as the `maxTimeMS` of each statement; `None` without one. Read again
@@ -153,6 +156,7 @@ impl BiEngine {
             settings_given: false,
             pending: None,
             asked: None,
+            asked_exists: false,
             address,
             timeout_ms: None,
             reported: Vec::new(),
@@ -176,6 +180,12 @@ impl BiEngine {
     #[must_use]
     pub fn asked(&self) -> Option<&(String, String)> {
         self.asked.as_ref()
+    }
+
+    /// Whether the user the start asked for exists with SCRAM-SHA-256 credentials.
+    #[must_use]
+    pub fn asked_exists(&self) -> bool {
+        self.asked_exists
     }
 
     fn database(session: &SessionInfo) -> &str {
@@ -384,6 +394,8 @@ fn announced(sql: &str, columns: &[Column]) -> (Vec<BiColumn>, usize, usize) {
 impl Engine for BiEngine {
     fn credentials(&mut self, user: &str, auth_source: &str) -> Option<Credentials> {
         self.asked = Some((user.to_owned(), auth_source.to_owned()));
+        let credentials = self.exec.borrow_mut().scram_credentials(user, auth_source);
+        self.asked_exists = credentials.is_some();
         // An address or a user past its failed attempts gets the credentials of a user that does not exist: the
         // exchange goes on and fails with the same 28P01, right password or not, and tells nothing of the limit.
         let key = teseladb_auth::throttle::user_key(user, auth_source);
@@ -394,7 +406,7 @@ impl Engine for BiEngine {
         if refused {
             return None;
         }
-        self.exec.borrow_mut().scram_credentials(user, auth_source)
+        credentials
     }
 
     fn describe(

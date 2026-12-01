@@ -197,6 +197,7 @@ pub(crate) fn archive_plan(
             schema_version: 0,
             bytes,
             rows: Some(f.rows),
+            checksum: Some(f.checksum),
         });
     }
     if files.is_empty() && pruned == 0 {

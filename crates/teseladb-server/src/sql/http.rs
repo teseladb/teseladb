@@ -165,7 +165,7 @@ impl ArrowStream {
                     Ok(documents) => return Some(arrow_bytes(&documents)),
                     // Cut without the marker: the client sees a stream that ended short, and the node's log why.
                     Err(failure) => {
-                        let why = format!("{} ({})", failure.message, failure.code);
+                        let why = cut_reason(failure.code);
                         crate::log::defer_failure(
                             crate::log::Level::Warn,
                             "An Arrow stream of the HTTP port was cut",
@@ -180,10 +180,25 @@ impl ArrowStream {
     }
 }
 
+/// What the node's log says of an Arrow stream cut by its statement's failure: the failure's code alone. The message
+/// of a statement's failure may quote the values it read or the statement's literals (a cast that failed names its
+/// value), which the log does not keep whatever `redactClientLogData` says (security review R54).
+fn cut_reason(code: impl std::fmt::Display) -> String {
+    format!("the statement failed with code {code}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use teseladb_bson::Value;
+
+    /// Security review R54: the log line of a cut stream names the failure's code, never its message.
+    #[test]
+    fn a_cut_stream_logs_its_failures_code_without_its_message() {
+        let why = cut_reason(241);
+        assert_eq!(why, "the statement failed with code 241");
+        assert!(!why.contains("secret"));
+    }
 
     fn post(body: &str, headers: &[(&str, &str)]) -> Request {
         let mut r = Request::new("POST", "/v1/sql");

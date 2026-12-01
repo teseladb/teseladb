@@ -86,6 +86,7 @@ pub fn read_of(object: &str, bytes: usize, keys: (&[u8], &[u8])) -> FileRead {
         schema_version: 1,
         bytes: bytes as u64,
         rows: None,
+        checksum: None,
     }
 }
 

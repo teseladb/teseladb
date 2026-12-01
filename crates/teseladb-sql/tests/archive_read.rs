@@ -103,6 +103,7 @@ fn a_read_takes_the_files_of_the_windows_released_at_or_below_its_mark() {
                 schema_version: 3,
                 bytes: 1001,
                 rows: Some(0),
+                checksum: None,
             },
             FileRead {
                 entry: 2,
@@ -113,6 +114,7 @@ fn a_read_takes_the_files_of_the_windows_released_at_or_below_its_mark() {
                 schema_version: 3,
                 bytes: 1002,
                 rows: Some(0),
+                checksum: None,
             },
         ]
     );
@@ -204,6 +206,34 @@ fn the_rows_read_from_a_file_are_those_the_cluster_gave_for_its_window_at_the_fi
     );
     assert_eq!(file.rows, 300);
     assert_eq!(check_file(&file.bytes, file.checksum), Ok(300));
+}
+
+/// Security review R54: a read by byte ranges cannot sum the documents, but it checks that the object's footer names
+/// the checksum of its manifest entry before it gives any row; another file under the entry's name fails with 347
+/// instead of giving its rows.
+#[test]
+fn a_ranged_read_of_an_object_that_is_not_its_manifest_entrys_file_fails_with_347() {
+    let schema = support::table(true);
+    let file = support::written(&schema, 0..300, 64, 16);
+    let other = support::written(&schema, 1_000..1_010, 64, 16);
+    let store = HashMap::from([
+        ("f1".to_owned(), file.bytes.clone()),
+        ("f2".to_owned(), other.bytes.clone()),
+    ]);
+    let read = |object: &str, bytes: usize| FileRead {
+        checksum: Some(file.checksum),
+        ..support::read_of(object, bytes, (b"k", b"l"))
+    };
+    let scan = |read: FileRead| ArchiveScan::new(vec![read], Rc::clone(&schema), None, None);
+
+    let right = support::run(scan(read("f1", file.bytes.len())), &store);
+    let swapped = support::run(scan(read("f2", other.bytes.len())), &store);
+
+    assert_eq!(right.error, None);
+    assert_eq!(support::ids(&right.batches), (0..300).collect::<Vec<_>>());
+    let error = swapped.error.expect("another file under the entry's name fails");
+    assert!(error.contains("not the file of its manifest entry"), "{error}");
+    assert!(swapped.batches.is_empty(), "none of its rows");
 }
 
 #[test]

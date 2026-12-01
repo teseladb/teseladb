@@ -48,6 +48,11 @@ pub struct FileRead {
     /// answers row groups of the file from their statistics only when the row groups of its footer add up to them
     /// (never without them).
     pub rows: Option<u64>,
+    /// The checksum of the file's documents, as its manifest entry says it; `None` when the reader does not know it.
+    /// A scan by byte ranges cannot sum the documents it does not read, so it checks that the footer names this
+    /// checksum before it gives any row: an object that is not the entry's file fails with 347 instead of giving
+    /// other rows (contracts/archive.md, «Objetos»; security review R54).
+    pub checksum: Option<u64>,
 }
 
 /// Why the files of a read cannot be listed.
@@ -129,6 +134,8 @@ pub fn files_to_read(
                 schema_version: entry.schema_version,
                 bytes: entry.bytes,
                 rows: Some(entry.rows),
+                // The reader that has the store checks the object (the node's: `sql_released`).
+                checksum: None,
             });
         }
     }
@@ -148,6 +155,7 @@ pub fn files_to_read(
             schema_version: entry.schema_version,
             bytes: entry.bytes,
             rows: Some(entry.rows),
+            checksum: None,
         });
     }
     files.extend(restored);
