@@ -153,6 +153,9 @@ impl DynamicFilter {
         let high = doc.get("hi").map(from_value).transpose()?;
         let values = match doc.get("in") {
             None => None,
+            // No node writes more values than a join keeps (MOST_IN_VALUES): a longer list is not a filter, and
+            // each of its values would become a literal of the predicate of every batch the fragment sends.
+            Some(Value::Array(values)) if values.len() > MOST_IN_VALUES => return Err(bad("list")),
             Some(Value::Array(values)) => {
                 Some(values.iter().map(from_value).collect::<Result<_>>()?)
             }
@@ -405,5 +408,24 @@ impl DynamicFilter {
             .downcast_ref::<BooleanArray>()
             .ok_or_else(|| SqlError::Internal("a dynamic filter gave no booleans".into()))?;
         Ok(filter_record_batch(batch, mask)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_values(count: usize) -> DynamicFilter {
+        let values = (0..count).map(|v| Literal::Int64(v as i64)).collect();
+        DynamicFilter { column: "k".into(), low: None, high: None, values: Some(values) }
+    }
+
+    #[test]
+    fn a_list_longer_than_any_node_writes_is_refused_and_the_longest_one_reads() {
+        let longest = with_values(MOST_IN_VALUES);
+        let bytes = longest.encode().expect("encodes");
+        assert_eq!(DynamicFilter::decode("k", &bytes).expect("reads"), longest);
+        let longer = with_values(MOST_IN_VALUES + 1).encode().expect("encodes");
+        DynamicFilter::decode("k", &longer).expect_err("refused");
     }
 }
