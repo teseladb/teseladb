@@ -162,6 +162,9 @@ pub struct RawNode {
     /// The permanent learners the host knows of (sorted): nodes started with `--non-voting`,
     /// whose replicas are never promoted, never stand and never give a vote (025 FR-080).
     permanent: Vec<NodeId>,
+    /// A committed configuration change whose entry did not decode was handed out: the
+    /// configuration past it is unknown, and nothing more is handed out to apply.
+    conf_unknown: bool,
 }
 
 impl RawNode {
@@ -210,6 +213,7 @@ impl RawNode {
             awaiting_snapshot: false,
             log_floor: 0,
             permanent: Vec::new(),
+            conf_unknown: false,
             reads: Vec::new(),
             read_states: Vec::new(),
             msgs: Vec::new(),
@@ -1432,8 +1436,9 @@ impl RawNode {
     }
 
     fn apply_upto(&self) -> u64 {
-        // A state machine that waits for a snapshot takes nothing until it has it.
-        if self.awaiting_snapshot {
+        // A state machine that waits for a snapshot takes nothing until it has it, nor one past
+        // a configuration change that did not decode.
+        if self.awaiting_snapshot || self.conf_unknown {
             return self.log.handed_apply;
         }
         let upto = self.log.committed.min(self.log.persisted);
@@ -1474,6 +1479,7 @@ impl RawNode {
         let entries_to_persist = self.log.take_unpersisted();
         let mut committed = Vec::new();
         let mut apply_gap = None;
+        let mut undecodable_conf_change = None;
         let upto = self.apply_upto();
         if self.log.handed_apply < upto {
             let from = self.log.handed_apply + 1;
@@ -1488,10 +1494,17 @@ impl RawNode {
                 }
             };
             self.log.handed_apply = committed.last().map_or(self.log.handed_apply, |e| e.index);
-            for e in &committed {
-                if e.kind == EntryKind::ConfChange {
-                    self.apply_conf_change(e, store, rng);
-                }
+            // A committed change that does not decode cannot be applied, and its group cannot
+            // know its configuration past it: nothing past it is handed out, and the caller is
+            // told which entry it is.
+            let bad = committed.iter().position(|e| {
+                e.kind == EntryKind::ConfChange && !self.apply_conf_change(e, store, rng)
+            });
+            if let Some(at) = bad {
+                committed.truncate(at + 1);
+                self.log.handed_apply = committed[at].index;
+                self.conf_unknown = true;
+                undecodable_conf_change = Some(committed[at].index);
             }
         }
         let messages = core::mem::take(&mut self.msgs);
@@ -1510,25 +1523,27 @@ impl RawNode {
             messages_after_persist,
             committed,
             apply_gap,
+            undecodable_conf_change,
             read_states: core::mem::take(&mut self.read_states),
             soft_state,
         }
     }
 
-    fn apply_conf_change(&mut self, e: &Entry, store: &dyn LogStore, rng: &mut Rng) {
+    /// Applies a committed configuration change; `false` if its entry does not decode.
+    fn apply_conf_change(&mut self, e: &Entry, store: &dyn LogStore, rng: &mut Rng) -> bool {
         let Ok(cc) = ConfChange::from_bytes(&e.data) else {
-            return;
+            return false;
         };
         // On recovery a change already included in the initial configuration may arrive: it is ignored.
         let Ok(next) = cc.apply(&self.conf) else {
-            return;
+            return true;
         };
         self.conf = next;
         if self.role == Role::Leader {
             if !self.conf.is_voter(self.id) {
                 // The leader removed itself.
                 self.become_follower(self.term, NodeId(0), rng);
-                return;
+                return true;
             }
             let last = self.log.last_index(store);
             self.prs.retain(|n, _| self.conf.is_voter(*n) || self.conf.is_learner(*n));
@@ -1545,6 +1560,7 @@ impl RawNode {
         } else {
             self.role = self.follower_role();
         }
+        true
     }
 
     /// The caller persisted `Ready` `number` with entries up to (`last_index`, `last_term`).

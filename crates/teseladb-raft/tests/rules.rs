@@ -267,25 +267,51 @@ fn proposal_limits_and_leader_only_operations() {
     assert!(node.raw.ready(&node.store, &mut net.rng).read_states.is_empty());
 }
 
+/// A configuration change of a node outside the group (already applied before a restart, or
+/// that changes nothing) is handed out and changes nothing.
 #[test]
-fn invalid_conf_change_entries_are_skipped() {
-    // A follower with unreadable or inapplicable configuration entries skips them when applying.
+fn inapplicable_conf_change_entries_are_skipped() {
     let hs = HardState { term: 1, vote: NodeId(0), commit: 0 };
     let mut n = One::new(1, &[1, 2], &[], &[], hs, cfg);
     let mut m = msg(MessageType::AppendReq, 2, 1, 1);
-    let bad = Entry { index: 1, term: 1, kind: EntryKind::ConfChange, data: Bytes::from("x") };
-    let useless = Entry {
-        index: 2,
+    let useless = |index| Entry {
+        index,
         term: 1,
         kind: EntryKind::ConfChange,
         data: Bytes::from_vec(ConfChange { kind: ConfChangeKind::Remove, node: id(9) }.to_bytes()),
     };
-    m.entries = vec![bad, useless];
+    m.entries = vec![useless(1), useless(2)];
     m.commit = 2;
     let rd = n.step(m);
     assert_eq!(rd.entries_to_persist.len(), 2);
     let rd2 = n.ready();
     assert_eq!(rd.committed.len() + rd2.committed.len(), 2);
+    assert_eq!((rd.undecodable_conf_change, rd2.undecodable_conf_change), (None, None));
+    assert_eq!(n.raw.conf().voters, vec![id(1), id(2)]);
+}
+
+/// A committed configuration change whose entry does not decode is never skipped: it is the
+/// last entry handed out, the `Ready` names it, and nothing past it is handed out afterwards,
+/// since the configuration past it is unknown.
+#[test]
+fn an_undecodable_conf_change_is_reported_and_nothing_past_it_is_handed_out() {
+    let hs = HardState { term: 1, vote: NodeId(0), commit: 0 };
+    let mut n = One::new(1, &[1, 2], &[], &[], hs, cfg);
+    let mut m = msg(MessageType::AppendReq, 2, 1, 1);
+    let bad = Entry { index: 1, term: 1, kind: EntryKind::ConfChange, data: Bytes::from("x") };
+    let after = Entry { index: 2, term: 1, kind: EntryKind::Normal, data: Bytes::from("w") };
+    m.entries = vec![bad, after];
+    m.commit = 2;
+    let rd = n.step(m);
+    let rd2 = n.ready();
+    let handed: Vec<u64> = rd.committed.iter().chain(&rd2.committed).map(|e| e.index).collect();
+    assert_eq!(handed, vec![1], "nothing past the change");
+    let named = rd.undecodable_conf_change.or(rd2.undecodable_conf_change);
+    assert_eq!(named, Some(1));
+    let rd3 = n.ready();
+    assert!(rd3.committed.is_empty());
+    assert_eq!(rd3.undecodable_conf_change, None, "named once");
+    assert_eq!(n.raw.apply_progress(), (1, 1), "entry 2 is committed and never due");
     assert_eq!(n.raw.conf().voters, vec![id(1), id(2)]);
 }
 

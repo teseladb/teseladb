@@ -375,3 +375,40 @@ fn an_open_group_is_retired_with_its_log() {
     assert_eq!(core.take_durable(), vec![Durable::Removed(G)]);
     assert!(core.status(G).is_none() && core.store().group(G).is_none());
 }
+
+/// A committed configuration change whose entry does not decode stops the follower's group with
+/// the reason, as an entry it cannot apply does, instead of being skipped while the group goes
+/// on with a configuration it can no longer know.
+#[test]
+fn a_committed_conf_change_that_does_not_decode_stops_the_group() {
+    let mut c = Cluster::new(3);
+    let l = c.elect();
+    c.ticks(5);
+    let f = c.others(l)[0];
+    c.isolate(f);
+    let core = &mut c.nodes.get_mut(&f).unwrap().core;
+    let _ = core.take_stops();
+    let st = core.status(G).unwrap();
+    let last = st.last_index;
+    let last_term = core.store().group(G).unwrap().term(last).unwrap();
+    let term = st.hard_state.term;
+    let mut m = Message::new(MessageType::AppendReq, l, f, term);
+    m.index = last;
+    m.log_term = last_term;
+    m.commit = last + 1;
+    m.entries = vec![teseladb_raft::Entry {
+        index: last + 1,
+        term,
+        kind: teseladb_raft::EntryKind::ConfChange,
+        data: teseladb_types::Bytes::from("not a change"),
+    }];
+    let now = c.now;
+    let frame = PeerFrame::Raft { wall_ms: 0, hlc: NO_HLC, msgs: vec![(G, m)] };
+    c.nodes.get_mut(&f).unwrap().core.on_peer_message(l, frame, now);
+    c.ticks(5);
+    let stops = c.nodes.get_mut(&f).unwrap().core.take_stops();
+    assert_eq!(stops.len(), 1, "{stops:?}");
+    assert_eq!(stops[0].0, G);
+    assert!(stops[0].1.contains("could not be decoded"), "{}", stops[0].1);
+    assert_eq!(c.nodes[&f].core.status(G).unwrap().hard_state.commit, last + 1);
+}

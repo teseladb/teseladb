@@ -1927,6 +1927,13 @@ impl<S: StateMachine> MultiRaftCore<S> {
             if self.groups[&g].sm.halted() {
                 break;
             }
+            // A configuration change this version cannot read: the group stops instead of
+            // guessing its configuration, as for any other entry it cannot apply.
+            if rd.undecodable_conf_change == Some(e.index) {
+                let why = format!("configuration change {} could not be decoded", e.index);
+                self.stop(g, why);
+                return;
+            }
             if !self.apply(g, e) {
                 return;
             }

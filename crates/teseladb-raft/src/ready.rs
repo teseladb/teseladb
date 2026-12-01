@@ -60,6 +60,9 @@ pub struct Ready {
     /// The entries due for application could not be read from the store (`committed` is then
     /// empty): the group has to stop.
     pub apply_gap: Option<ApplyGap>,
+    /// The index of a committed configuration change whose entry does not decode: it is the
+    /// last of `committed`, nothing past it is handed out, and the group has to stop.
+    pub undecodable_conf_change: Option<u64>,
     /// `ReadIndex` reads that are ready.
     pub read_states: Vec<ReadState>,
     /// Change of role or leader.
