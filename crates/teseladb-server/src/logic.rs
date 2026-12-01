@@ -3085,6 +3085,25 @@ mod tests {
         let mut c = Cluster::new();
         c.found();
         c.run_until(|c| c.logic(1).view().bootstrapped);
+        // The founder of this harness does not know itself and records no versions, and a node without a record keeps
+        // the SQL frames' gate shut: its record goes to Group 0 as a node's own would.
+        let record = |c: &mut Cluster, set: CatalogReq| {
+            let (tx, rx) = channel();
+            let now = c.now;
+            c.logic(1).on_message(NodeMsg::Catalog(set, tx), now);
+            let mut answered = None;
+            c.run_until(|_| {
+                answered = rx.try_recv().ok();
+                answered.is_some()
+            });
+            answered
+        };
+        let versions = CatalogReq::SetSetting {
+            key: crate::node_versions::key(NodeId(1)),
+            value: crate::node_versions::ours(),
+        };
+        let answered = record(&mut c, versions);
+        assert!(matches!(answered, Some(CatalogAnswer::Done(_))), "{answered:?}");
         let routes = SharedRoutes::default();
         c.logic(1).routes = Some(routes.clone());
         c.run_until(|_| routes.sql_frames());
@@ -3098,15 +3117,8 @@ mod tests {
         routes.publish_sql_frames(false);
         c.logic(1).sync_cluster_flags();
         assert!(!routes.sql_frames(), "a sync at the same index published the flags again");
-        let (tx, rx) = channel();
         let set = CatalogReq::SetSetting { key: b"probe".to_vec(), value: b"1".to_vec() };
-        let now = c.now;
-        c.logic(1).on_message(NodeMsg::Catalog(set, tx), now);
-        let mut answered = None;
-        c.run_until(|_| {
-            answered = rx.try_recv().ok();
-            answered.is_some()
-        });
+        let answered = record(&mut c, set);
         assert!(matches!(answered, Some(CatalogAnswer::Done(_))), "{answered:?}");
         c.run_until(|_| routes.sql_frames());
     }
