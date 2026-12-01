@@ -186,4 +186,16 @@ mod tests {
 
         Ok(())
     }
+
+    #[test]
+    fn is_not_null_hashes_like_its_argument() -> Result<()> {
+        use std::hash::BuildHasher;
+        let hasher = teseladb_hash::Keyed::new(0);
+        let schema = Schema::new(vec![Field::new("a", DataType::Utf8, true)]);
+        let expr = IsNotNullExpr::new(col("a", &schema)?);
+        let same = IsNotNullExpr::new(col("a", &schema)?);
+        assert!(expr == same);
+        assert_eq!(hasher.hash_one(&expr), hasher.hash_one(&same));
+        Ok(())
+    }
 }

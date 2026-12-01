@@ -3287,4 +3287,54 @@ mod tests {
 
         Ok(())
     }
+
+    /// `CASE a WHEN 1 THEN 'one' WHEN 2 THEN 'two' END`, evaluated by its lookup table.
+    fn lookup_case(schema: &Schema) -> Result<CaseExpr> {
+        let when_then: Vec<WhenThen> = vec![(lit(1i32), lit("one")), (lit(2i32), lit("two"))];
+        let expr = CaseExpr::try_new(Some(col("a", schema)?), when_then, None)?;
+        assert!(matches!(expr.eval_method, EvalMethod::WithExprScalarLookupTable { .. }));
+        Ok(expr)
+    }
+
+    #[test]
+    fn lookup_cases_compare_and_hash_by_their_branches() -> Result<()> {
+        use std::hash::BuildHasher;
+        let hasher = teseladb_hash::Keyed::new(0);
+        let schema = Schema::new(vec![Field::new("a", DataType::Int32, true)]);
+        let case = lookup_case(&schema)?;
+        let same = lookup_case(&schema)?;
+        assert!(case == same);
+        assert_eq!(hasher.hash_one(&case), hasher.hash_one(&same));
+        Ok(())
+    }
+
+    #[test]
+    fn only_structs_of_several_arrays_and_sparse_unions_hold_several_arrays() {
+        use teseladb_columns::datatypes::UnionFields;
+        let int = Rc::new(Field::new("i", DataType::Int32, true));
+        let pair = DataType::Struct(
+            vec![Rc::clone(&int), Rc::new(Field::new("j", DataType::Int32, true))].into(),
+        );
+        assert!(multiple_arrays(&pair));
+        assert!(multiple_arrays(&DataType::Struct(
+            vec![Rc::new(Field::new("p", pair, true))].into()
+        )));
+        assert!(!multiple_arrays(&DataType::Struct(vec![Rc::clone(&int)].into())));
+        let union: UnionFields = [(0, Rc::clone(&int))].into_iter().collect();
+        assert!(multiple_arrays(&DataType::Union(union.clone(), UnionMode::Sparse)));
+        assert!(!multiple_arrays(&DataType::Union(union, UnionMode::Dense)));
+        assert!(!multiple_arrays(&DataType::Int32));
+    }
+
+    #[test]
+    fn a_partial_result_index_shows_its_value_and_refuses_the_reserved_one() {
+        assert_eq!(format!("{:?}", PartialResultIndex::none()), "null");
+        assert_eq!(format!("{:?}", PartialResultIndex::zero()), "0");
+        assert_eq!(PartialResultIndex::zero().index(), Some(0));
+        assert_eq!(PartialResultIndex::none().index(), None);
+        for reserved in [NONE_VALUE as usize, usize::MAX] {
+            let err = PartialResultIndex::try_new(reserved).unwrap_err();
+            assert!(err.to_string().contains("Partial result index exceeds limit"), "{err}");
+        }
+    }
 }

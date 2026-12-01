@@ -511,4 +511,19 @@ mod tests {
 
         Ok(())
     }
+
+    #[test]
+    fn negatives_follow_their_argument() -> Result<()> {
+        use std::hash::BuildHasher;
+        let hasher = teseladb_hash::Keyed::new(0);
+        let a: Rc<dyn PhysicalExpr> = Rc::new(Column::new("a", 0));
+        let b: Rc<dyn PhysicalExpr> = Rc::new(Column::new("b", 1));
+        let expr = NegativeExpr::new(Rc::clone(&a));
+        assert!(expr == NegativeExpr::new(Rc::clone(&a)));
+        assert!(expr != NegativeExpr::new(Rc::clone(&b)));
+        assert_eq!(hasher.hash_one(&expr), hasher.hash_one(NegativeExpr::new(Rc::clone(&a))));
+        let renewed = Rc::new(expr).with_new_children(vec![b])?;
+        assert_eq!(renewed.to_string(), "(- b@1)");
+        Ok(())
+    }
 }
