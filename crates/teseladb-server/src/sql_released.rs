@@ -690,7 +690,7 @@ mod tests {
                 keys: Rc::new(RefCell::new(Vec::new())),
             },
             files: Vec::new(),
-            store: Arc::new(ArchiveFiles::new(crate::archive_job::ArchiveConfig::default())),
+            store: ArchiveFiles::new(crate::archive_job::ArchiveConfig::default()),
             stored: Vec::new(),
             pruned: 3,
         }

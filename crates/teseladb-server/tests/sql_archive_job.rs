@@ -251,6 +251,13 @@ fn node_on(dir: &std::path::Path, admin: bool) -> Node {
     node
 }
 
+/// Drops what the reads of this process kept of the store in `dir`, and only of it: the tests that run beside this
+/// one, each with a store of its own, keep theirs.
+#[cfg(target_os = "linux")]
+fn forget(dir: &std::path::Path) {
+    teseladb_server::archive_reads::forget_store(&format!("file://{}", dir.display()));
+}
+
 /// Five documents dated in January 2020, one without the field and one whose field is text.
 #[cfg(target_os = "linux")]
 fn seed(c: &mut Client, coll: &str) {
@@ -476,7 +483,7 @@ fn the_reads_of_a_released_window_take_its_files() {
     let away = dir.with_extension("away");
     std::fs::rename(&dir, &away).unwrap();
     // `collStats` above already read the files: the node kept their rows.
-    teseladb_server::archive_reads::forget();
+    forget(&dir);
     let r = c.run("app", Document::new().with("find", "events"));
     assert_eq!(code(&r), Some(Value::Int32(6)), "{r:?}");
     let by_id = Document::new().with("_id", 2);
@@ -520,7 +527,7 @@ fn the_reads_of_a_released_window_take_its_files() {
     for object in objects(&dir) {
         std::fs::remove_file(&object).unwrap();
     }
-    teseladb_server::archive_reads::forget();
+    forget(&dir);
     let r = c.run("app", Document::new().with("find", "events"));
     assert_eq!(code(&r), Some(Value::Int32(347)), "{r:?}");
     drop(node);
@@ -626,7 +633,7 @@ fn a_released_time_series_freezes_and_hides_its_buckets_by_their_last_measuremen
     // The released buckets are read from the files: without the store their read fails.
     let away = dir.with_extension("away");
     std::fs::rename(&dir, &away).unwrap();
-    teseladb_server::archive_reads::forget();
+    forget(&dir);
     let r = c.run("app", Document::new().with("find", "ts"));
     assert_eq!(code(&r), Some(Value::Int32(6)), "{r:?}");
     std::fs::rename(&away, &dir).unwrap();
@@ -735,7 +742,7 @@ fn an_index_plan_over_a_released_window_takes_the_entries_of_its_files() {
     );
     let away = dir.with_extension("away");
     std::fs::rename(&dir, &away).unwrap();
-    teseladb_server::archive_reads::forget();
+    forget(&dir);
     let r = c.run("app", dated());
     assert_eq!(code(&r), Some(Value::Int32(6)), "{r:?}");
     std::fs::rename(&away, &dir).unwrap();
@@ -919,7 +926,7 @@ fn a_restored_cluster_reads_the_original_objects_and_never_deletes_them() {
     // The released documents are read from the original's objects: without the store they fail.
     let away = dir.with_extension("away");
     std::fs::rename(&dir, &away).unwrap();
-    teseladb_server::archive_reads::forget();
+    forget(&dir);
     let by_id =
         Document::new().with("find", "events").with("filter", Document::new().with("_id", 2));
     let r = c.run("app", by_id.clone());
