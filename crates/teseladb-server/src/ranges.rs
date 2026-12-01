@@ -1667,15 +1667,13 @@ mod tests {
             let lsm = o.lsm.clone();
             m.step(&mut o.core, &mut o.host, &mut o.r, &lsm, o.now)
         };
-        // Neither cold nor small enough by the left range's bytes: the vacant right one goes all
-        // the same.
+        // Neither cold nor small by the merge size (here none is): the vacant and empty right
+        // range goes all the same.
         let mut m = Merges::new(ME, 0, Nanos::from_secs(600));
-        let mut none = Merges::new(ME, 1, Nanos::from_secs(600));
         let intent = |out: &[Group0Command]| {
             out.contains(&Group0Command::MergeRanges { left: G, right: GroupId(2) })
         };
-        assert!(!intent(&ask(&mut o, &mut m)), "a right range of 0 bytes is not below 0");
-        assert!(intent(&ask(&mut o, &mut none)));
+        assert!(intent(&ask(&mut o, &mut m)));
         // A right range that holds a live collection waits to be cold, as before.
         let live = [(0, Partitions::single(10)), (0, Partitions::single(14))];
         let occupied_too = Occupied::of(live.into_iter(), &BTreeSet::new());

@@ -98,6 +98,13 @@ fn range_sm(core: &MultiRaftCore<CoreSm>, g: GroupId) -> Option<&RangeSm> {
     core.state_machine(g).and_then(CoreSm::range)
 }
 
+/// Whether range `g` of this core holds no live document: a range of the data space whose keys no
+/// collection of the catalog has may still hold keys written outside the catalog (a test's), which
+/// merge only as any other range does.
+fn empty(core: &MultiRaftCore<CoreSm>, g: GroupId) -> bool {
+    range_sm(core, g).is_some_and(|sm| sm.live_bytes() == 0)
+}
+
 /// Whether this node's replica of `right` is frozen for `merge` with its data on disk, and no
 /// read outside the core can still take a mark through a view of it (005 FR-028).
 pub fn ready(
@@ -318,10 +325,11 @@ impl Merges {
                 .is_some_and(|(_, since)| now.saturating_since(*since) >= self.cold_for)
         };
         let (l, r) = (d.group, right.group);
-        // A vacant right range (its collections dropped and purged) takes no more writes: it goes
-        // at once into its neighbour, whatever that one holds, which does not grow.
-        let wanted = if replicas.vacant(right) {
-            settled(d) && small(right)
+        // A vacant right range (its collections dropped and purged, nothing live left) takes no
+        // more writes: it goes at once into its neighbour, whatever that one holds, which does not
+        // grow.
+        let wanted = if replicas.vacant(right) && empty(core, right.group) {
+            settled(d) && settled(right)
         } else {
             small(d) && small(right) && cold(l) && cold(r)
         };
@@ -356,8 +364,7 @@ impl Merges {
         else {
             return;
         };
-        let small = range_sm(core, g).is_some_and(|sm| sm.live_bytes() < self.merge_bytes);
-        if paired && small && target != d.core && self.may(g, Act::Move, now) {
+        if paired && empty(core, g) && target != d.core && self.may(g, Act::Move, now) {
             replicas.note_asked_move(g, target);
             out.push(Group0Command::RelocateRange { group: g, core: target });
         }
