@@ -181,23 +181,15 @@ fn select(rng: &mut StdRng) -> String {
     sql
 }
 
-/// A statement of the grammar: a query, or a change whose expressions the rewrites visit as well.
+/// A statement of the grammar: one the node runs (025 FR-022, D-200: a query, `EXPLAIN` of one). A statement of
+/// writing or of definition is refused by the analyser before any rewrite (`teseladb-sqlparse` tests
+/// `not_supported.rs`), so the grammar draws none.
 fn statement(rng: &mut StdRng) -> String {
     match rng.random_range(0..6u8) {
         0 => format!("{} UNION ALL {}", select(rng), select(rng)),
-        1 => format!(
-            "UPDATE {} SET a = {} WHERE {}",
-            fuzz::pick(rng, &TABLES),
-            expr(rng, DEPTH),
-            expr(rng, DEPTH)
-        ),
-        2 => format!("DELETE FROM {} WHERE {}", fuzz::pick(rng, &TABLES), expr(rng, DEPTH)),
-        3 => format!(
-            "INSERT INTO {} (a, b) VALUES ({}, {})",
-            fuzz::pick(rng, &TABLES),
-            expr(rng, DEPTH),
-            expr(rng, DEPTH)
-        ),
+        1 => format!("EXPLAIN {}", select(rng)),
+        2 => format!("WITH w AS ({}) SELECT * FROM w", select(rng)),
+        3 => format!("SELECT * FROM ({}) AS d WHERE {}", select(rng), expr(rng, DEPTH)),
         _ => {
             let mut sql = select(rng);
             // Sorted by columns or positions only: a subquery in `ORDER BY` is one of the rewrites' forms.
