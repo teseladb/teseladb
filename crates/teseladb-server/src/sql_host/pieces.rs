@@ -318,7 +318,7 @@ pub(super) fn piece_count(
 const NUMBER_AT: usize = 5;
 
 /// The collection number of data key `key`; `None` for a key outside the data.
-fn number_of_key(key: &[u8]) -> Option<u32> {
+pub(crate) fn number_of_key(key: &[u8]) -> Option<u32> {
     if key.first() != Some(&teseladb_keys::space::DATA) {
         return None;
     }

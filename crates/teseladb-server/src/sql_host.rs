@@ -77,6 +77,7 @@ use crate::sql_fragments::{
     span_within,
 };
 
+pub(crate) use pieces::number_of_key;
 use pieces::{on_shard, piece_count, piece_reader, statistics_piece};
 use reader::{mark_is_set, read_mark_at, table_of};
 
