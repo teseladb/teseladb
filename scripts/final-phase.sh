@@ -67,7 +67,8 @@ teseladb-sql:syntax_fuzz teseladb-sql:vars_fuzz teseladb-sqlwire:placeholders_fu
 teseladb-auth:throttle_fuzz teseladb-tls:alpn_fuzz teseladb-meta:archive_fuzz teseladb-meta:restore_fuzz
 teseladb-range:counts_fuzz teseladb-server:lib:flight_auth::fuzz teseladb-server:lib:backup::fuzz
 teseladb-sqlexec:stage_spec_fuzz teseladb-sqlexec:exchange_marks_fuzz teseladb-sqlexec:counters_fuzz teseladb-server:sql_filters_fuzz
-teseladb-parquet:sealed_chunks_fuzz teseladb-sql:archive_nans_fuzz"
+teseladb-parquet:sealed_chunks_fuzz teseladb-sql:archive_nans_fuzz
+teseladb-server:store_response_fuzz"
 FUZZ_DONE="teseladb-wire:fuzz teseladb-io:peer:frames_survive_mutated_bytes teseladb-x509:fuzz
 teseladb-tls:fuzz teseladb-auth:fuzz teseladb-server:lib:tokens_and_sealed_answers_survive_mutations"
 
