@@ -5,11 +5,19 @@
 //! (each name holds its range, mark and sequence), so the node keeps the rows it read, up to [`CACHE_BYTES`]; a
 //! store that does not answer fails the read that needed the file with `HostUnreachable`, which drivers retry,
 //! and names the object and the store's error, never a credential.
+//!
+//! Every operation on the store leaves the core (security review R54): from an engine thread (a command's, a SQL
+//! fragment's) it runs on one of the process's threads that are not shards while the engine thread parks
+//! ([`teseladb_io::engine::wait::off_shard`]), so a slow store holds that statement alone, never the core's other
+//! work; any other thread that is not a shard runs it itself. The node keeps up to [`MOST_IDLE_STORES`] opened stores
+//! (their TLS client, the system's authorities read once and their credentials) and reuses them, instead of opening
+//! one for each range a scan reads.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use teseladb_objstore::client::{Op, Reply};
+use teseladb_objstore::client::{ObjError, Op, Reply};
 use teseladb_wire::archive_reads::{
     FileEntries, FileRows, ReleasedFile, damaged_file, unreachable_store,
 };
@@ -117,12 +125,42 @@ impl Footers {
 /// The seal of an object as the node opened it: `None` for an object in clear.
 type Seal = Option<Arc<teseladb_parquet::crypt::Opened>>;
 
+/// The most opened stores the node keeps between two operations: one per operation running at once, up to this.
+pub const MOST_IDLE_STORES: usize = 8;
+
+/// What one operation on the store gave: the store to keep, whether it was opened for it, and the store's reply.
+type Ran = (Option<ArchiveStore>, bool, Result<Reply, ObjError>);
+
+/// Runs `op` on `store`, or on a store of `url` opened for it (`insecure`, `fips` as the node's).
+fn run_on(store: Option<ArchiveStore>, (url, insecure, fips): (&str, bool, bool), op: Op) -> Ran {
+    let (mut store, opened) = match store {
+        Some(store) => (store, false),
+        None => match ArchiveStore::open(url, insecure, fips) {
+            Ok(store) => (store, true),
+            Err(_) => {
+                let failed = ObjError::Transient("the store does not open".to_owned());
+                return (None, false, Err(failed));
+            }
+        },
+    };
+    let reply = store.run(op);
+    (Some(store), opened, reply)
+}
+
 /// The store of the reads of released windows and the files they took.
 pub struct ArchiveFiles {
     config: ArchiveConfig,
     kept: Mutex<Kept>,
     footers: Mutex<Footers>,
     seals: Mutex<HashMap<String, Seal>>,
+    /// Opened stores between two operations, at most [`MOST_IDLE_STORES`].
+    idle: Mutex<Vec<ArchiveStore>>,
+    /// The stores opened since the node started.
+    opened: AtomicU64,
+}
+
+fn lock_idle(m: &Mutex<Vec<ArchiveStore>>) -> std::sync::MutexGuard<'_, Vec<ArchiveStore>> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn lock(m: &Mutex<Kept>) -> std::sync::MutexGuard<'_, Kept> {
@@ -155,7 +193,44 @@ impl ArchiveFiles {
             kept: Mutex::new(Kept::default()),
             footers: Mutex::new(Footers::default()),
             seals: Mutex::new(HashMap::new()),
+            idle: Mutex::new(Vec::new()),
+            opened: AtomicU64::new(0),
         }
+    }
+
+    /// The stores this node opened for its reads since it started: one per operation running at once, not one per
+    /// operation.
+    #[must_use]
+    pub fn stores_opened(&self) -> u64 {
+        self.opened.load(Ordering::Relaxed)
+    }
+
+    /// Runs `op` on a store of the node's pool (opened when none is idle), off the core: from an engine thread on a
+    /// thread that is not a shard while the engine thread parks, from a thread that is not a shard itself. A task of
+    /// a shard that is not an engine thread cannot wait, and runs it as before, on the core.
+    fn run_op(&self, op: Op) -> Result<Reply, ObjError> {
+        use teseladb_io::engine::wait;
+        let idle = lock_idle(&self.idle).pop();
+        let c = &self.config;
+        let (url, insecure, fips) = (c.url.clone(), c.insecure, c.fips);
+        let shard_task = wait::this_shard().is_some() && !wait::in_engine_thread();
+        let (store, opened, reply) = if shard_task {
+            run_on(idle, (&url, insecure, fips), op)
+        } else {
+            wait::off_shard(move || run_on(idle, (&url, insecure, fips), op)).map_err(|e| {
+                ObjError::Transient(format!("the store's operation did not run off the core: {e}"))
+            })?
+        };
+        if opened {
+            self.opened.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(store) = store {
+            let mut idle = lock_idle(&self.idle);
+            if idle.len() < MOST_IDLE_STORES {
+                idle.push(store);
+            }
+        }
+        reply
     }
 
     /// Whether this node encrypts at rest without a PKI to share the archive keys with the other
@@ -220,14 +295,11 @@ impl ArchiveFiles {
         if kept(&self.kept).files.contains_key(object) {
             return Ok(true);
         }
-        let c = &self.config;
-        let mut store = ArchiveStore::open(&c.url, c.insecure, c.fips)
-            .map_err(|_| unreachable_store(object, "the store does not open"))?;
         // The store's error, kept apart from the file's so that each maps to its own code.
         let mut failed: Option<CommandError> = None;
         let mut fetch = |r: std::ops::Range<u64>| {
             let op = Op::Get { key: object.to_owned(), range: Some((r.start, r.end)) };
-            match store.run(op) {
+            match self.run_op(op) {
                 Ok(Reply::Bytes(bytes)) => Ok(bytes),
                 Ok(Reply::Missing) => {
                     failed = Some(missing_object(object));
@@ -263,10 +335,7 @@ impl ArchiveFiles {
 
     /// The bytes `[start, end)` of object `object` as the store has them.
     fn stored_range(&self, object: &str, start: u64, end: u64) -> Result<Vec<u8>, CommandError> {
-        let c = &self.config;
-        let mut store = ArchiveStore::open(&c.url, c.insecure, c.fips)
-            .map_err(|_| unreachable_store(object, "the store does not open"))?;
-        match store.run(Op::Get { key: object.to_owned(), range: Some((start, end)) }) {
+        match self.run_op(Op::Get { key: object.to_owned(), range: Some((start, end)) }) {
             Ok(Reply::Bytes(bytes)) => Ok(bytes),
             Ok(Reply::Missing) => Err(missing_object(object)),
             Ok(_) => Err(unreachable_store(object, "the store answered wrong")),
@@ -395,9 +464,7 @@ impl ArchiveFiles {
             return Ok(Arc::clone(rows));
         }
         let c = &self.config;
-        let mut store = ArchiveStore::open(&c.url, c.insecure, c.fips)
-            .map_err(|_| unreachable_store(object, "the store does not open"))?;
-        let bytes = match store.run(Op::Get { key: object.to_owned(), range: None }) {
+        let bytes = match self.run_op(Op::Get { key: object.to_owned(), range: None }) {
             Ok(Reply::Bytes(bytes)) => bytes,
             // The manifest names it and the store answers that it does not have it: lost, not
             // a store that does not answer (decision of 30-11-2026).
@@ -480,6 +547,35 @@ mod tests {
             rows: written.rows,
             checksum: written.checksum,
         }
+    }
+
+    /// Security review R54: the reads of a node take an opened store from its pool, not one each: the ranges of a
+    /// scan and a whole file read one after another open the store once.
+    #[test]
+    fn the_reads_of_a_node_reuse_one_opened_store() {
+        let dir = std::env::temp_dir()
+            .join(format!("teseladb-archive-reads-pool-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let url = format!("file://{}", dir.display());
+        let mut store = ArchiveStore::open(&url, false, false).unwrap();
+        let written = file(5);
+        store
+            .run(Op::Put { key: "c/1/pooled.parquet".into(), body: written.bytes.clone() })
+            .unwrap();
+        let files = ArchiveFiles::new(ArchiveConfig { url, ..ArchiveConfig::default() });
+        let stored = written.bytes.len() as u64;
+
+        for offset in 0..10_u64 {
+            let bytes = files.range("c/1/pooled.parquet", (offset, 4, stored), false).unwrap();
+            assert_eq!(bytes.len(), 4);
+        }
+        crate::archive_reads::forget();
+        let rows = files.rows(&released("c/1/pooled.parquet", &written)).unwrap();
+
+        assert_eq!(rows.len(), 5);
+        assert_eq!(files.stores_opened(), 1, "one store for every read, one after another");
+        assert!(lock_idle(&files.idle).len() <= MOST_IDLE_STORES);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// contracts/archive.md, «Objetos» and «Lecturas»: the node checks an object against its
