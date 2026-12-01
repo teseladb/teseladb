@@ -725,4 +725,32 @@ mod tests {
             .collect();
         assert!(!has_high_byte_view_key_collision_rate(&distinct));
     }
+
+    #[test]
+    fn long_views_of_few_shared_prefixes_rank_by_their_cached_keys_as_strings_do() {
+        for missing in [None, Some("pelican long value")] {
+            let values = vec![
+                Some("aardvark long value one"),
+                Some("abcdefghijklmnop-x"),
+                missing,
+                Some("zebra long value 3"),
+                Some("abcdefghijklmnop-y"),
+                Some("mongoose long value"),
+                Some("aardvark long value one"),
+                Some("kiwi long value 77"),
+            ];
+            let view = StringViewArray::from(values.clone());
+            assert!(!view.data_buffers().is_empty());
+            assert!(!has_high_byte_view_key_collision_rate(&view));
+            assert_same_rank(&view, &StringArray::from(values));
+        }
+    }
+
+    #[test]
+    fn rank_refuses_a_type_it_cannot_order() {
+        let error = rank(&NullArray::new(2), None).unwrap_err().to_string();
+        assert!(error.contains("Null not supported in rank"), "{error}");
+        assert!(!can_rank(&DataType::Null));
+        assert!(can_rank(&DataType::Utf8View));
+    }
 }
