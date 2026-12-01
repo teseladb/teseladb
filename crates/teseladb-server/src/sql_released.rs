@@ -180,6 +180,27 @@ impl teseladb_sql::archive::union::LocalProbe for BackendProbe {
         })?;
         Ok(any)
     }
+
+    fn keys_between(
+        &mut self,
+        low: &[u8],
+        high: &[u8],
+        most: usize,
+    ) -> Result<Option<Vec<Vec<u8>>>> {
+        let end = [high, &[0_u8][..]].concat();
+        let mut found: Vec<Vec<u8>> = Vec::new();
+        let mut over = false;
+        self.walk(low.to_vec(), &end, &mut |key| {
+            if found.len() == most {
+                over = true;
+                return None;
+            }
+            found.push(key.to_vec());
+            // On to the next local key: none is skipped.
+            Some(Vec::new())
+        })?;
+        Ok((!over).then_some(found))
+    }
 }
 
 /// The files a fragment's piece reads beside its range, and the local side that goes with them.

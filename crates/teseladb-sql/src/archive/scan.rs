@@ -98,10 +98,29 @@ enum Phase {
     Footer(Box<ParquetMetaDataPushDecoder>),
     /// The Bloom filters of the current file's row groups, then its rows.
     Bloom { metadata: Rc<ParquetMetaData>, groups: Vec<usize>, checks: VecDeque<BloomCheck> },
+    /// The Bloom filters of `_key` of the row groups that could be answered from their statistics but have local
+    /// keys between their least and greatest key, then the [`Phase::Bloom`] of the groups to read.
+    KeyBloom { metadata: Rc<ParquetMetaData>, groups: Vec<usize>, checks: VecDeque<KeyCheck> },
     /// The rows of the current file.
     Rows(Box<ParquetPushDecoder>),
     /// No more rows.
     Done,
+}
+
+/// The most local keys between a row group's least and greatest key checked against its `_key` Bloom filter; past
+/// them the group is read.
+const MOST_LOCAL_KEYS: usize = 4_096;
+
+/// A row group that stands answered from its statistics unless its Bloom filter of `_key` may hold one of the local
+/// keys between its least and greatest key.
+#[derive(Debug)]
+struct KeyCheck {
+    /// The byte range of the group's filter.
+    range: Range<u64>,
+    /// The local keys between its bounds.
+    local: Vec<Vec<u8>>,
+    answer: GroupAnswer,
+    batch: RecordBatch,
 }
 
 /// A value a row group must be able to hold, by the Bloom filter of a column.
@@ -385,6 +404,7 @@ impl ArchiveScan {
             .map_err(corrupt)?;
         let schema = Rc::clone(reader.schema());
         let mut groups = Vec::new();
+        let mut key_checks = VecDeque::new();
         for group in 0..metadata.num_row_groups() {
             let keys = group_bounds(&metadata, &schema, group, &[KEY_COLUMN])?;
             let fields = filter_fields(self.prefilter.as_ref());
@@ -400,22 +420,59 @@ impl ArchiveScan {
             };
             if !(keys_meet && filter_meets) {
                 self.stats.row_groups_pruned += 1;
-            } else if answer.is_some() && self.local_in_group(&keys)? {
-                // A local key inside its least and greatest key (one question to the local side): the row group is
-                // read, its rows of the keys the local side gives left out.
-                groups.push(group);
             } else if let Some((answer, batch)) = answer {
-                self.stats.row_groups_answered += 1;
-                self.answers.push_back(batch);
-                if let Some(statistics) = &self.statistics {
-                    statistics.answered.borrow_mut().push(answer);
+                if !self.local_in_group(&keys)? {
+                    self.answer_group(answer, batch);
+                } else if let Some(check) = self.key_check(&metadata, &keys, (answer, batch))? {
+                    // Local keys lie between its least and greatest key: in a regular collection they always do
+                    // (a key starts with the bucket of its `_id`). Its `_key` Bloom filter says whether it may
+                    // hold one of them.
+                    key_checks.push_back(check);
+                } else {
+                    // Too many local keys inside, or no filter: it is read, its rows of the keys the local side
+                    // gives left out.
+                    groups.push(group);
                 }
             } else {
                 groups.push(group);
             }
         }
+        if !key_checks.is_empty() {
+            return Ok(Phase::KeyBloom { metadata, groups, checks: key_checks });
+        }
         let checks = bloom_checks(&metadata, &schema, &groups, self.prefilter.as_ref());
         Ok(Phase::Bloom { metadata, groups, checks: checks.into() })
+    }
+
+    /// The row group of `answer` answered from its statistics, standing as `batch`.
+    fn answer_group(&mut self, answer: GroupAnswer, batch: RecordBatch) {
+        self.stats.row_groups_answered += 1;
+        self.answers.push_back(batch);
+        if let Some(statistics) = &self.statistics {
+            statistics.answered.borrow_mut().push(answer);
+        }
+    }
+
+    /// The check of a row group that could be answered from its statistics but has local keys between its least and
+    /// greatest key `keys`: those keys (at most [`MOST_LOCAL_KEYS`]) against the group's Bloom filter of
+    /// [`KEY_COLUMN`]. `None` when there are more, or the group has no such filter: it is read.
+    fn key_check(
+        &mut self,
+        metadata: &ParquetMetaData,
+        keys: &Bounds,
+        (answer, batch): (GroupAnswer, RecordBatch),
+    ) -> Result<Option<KeyCheck>, teseladb_sqlplan::common::SqlError> {
+        let (Some(Value::Binary { bytes: lo, .. }), Some(Value::Binary { bytes: hi, .. })) =
+            (keys.min.get(KEY_COLUMN), keys.max.get(KEY_COLUMN))
+        else {
+            return Ok(None);
+        };
+        let Some(range) = conditions::key_filter_range(metadata, answer.group) else {
+            return Ok(None);
+        };
+        let Some(probe) = self.local.as_mut() else { return Ok(None) };
+        let Some(local) = probe.keys_between(lo, hi, MOST_LOCAL_KEYS)? else { return Ok(None) };
+        Ok(Some(KeyCheck { range, local, answer, batch }))
     }
 
     /// The decoder of the rows of the row groups left after the Bloom filters.
@@ -650,6 +707,41 @@ impl ArchiveScan {
                         DecodeResult::Data(metadata) => self.phase = self.plan(metadata)?,
                         DecodeResult::Finished => {
                             return Err(error::data_corruption("an archive file without metadata"));
+                        }
+                    }
+                }
+                Phase::KeyBloom { metadata, mut groups, mut checks } => {
+                    if let Some((_, mut bytes)) = self.answer(input)? {
+                        let check =
+                            checks.pop_front().ok_or_else(|| error::internal("a key check"))?;
+                        let filter = Sbbf::from_bytes(&bytes.remove(0)).map_err(corrupt)?;
+                        // A local key the filter may hold sends the group to be read; none: answered.
+                        if check.local.iter().any(|key| filter.check(key.as_slice())) {
+                            groups.push(check.answer.group);
+                        } else {
+                            self.answer_group(check.answer, check.batch);
+                        }
+                    }
+                    match checks.front() {
+                        Some(check) => {
+                            // Kept with the footer: a row group's Bloom filter never changes.
+                            let request = self.next_request(vec![check.range.clone()], true);
+                            self.phase = Phase::KeyBloom { metadata, groups, checks };
+                            return Ok(Step::NeedIo(
+                                request.ok_or_else(|| error::internal("no range"))?,
+                            ));
+                        }
+                        None => {
+                            groups.sort_unstable();
+                            let reader = ArrowReaderMetadata::try_new(
+                                Rc::clone(&metadata),
+                                ArrowReaderOptions::new(),
+                            )
+                            .map_err(corrupt)?;
+                            let schema = Rc::clone(reader.schema());
+                            let checks =
+                                bloom_checks(&metadata, &schema, &groups, self.prefilter.as_ref());
+                            self.phase = Phase::Bloom { metadata, groups, checks: checks.into() };
                         }
                     }
                 }
