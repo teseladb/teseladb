@@ -317,6 +317,9 @@ pub(super) fn piece_count(
 /// Bytes of `01 · tenant` before a data key's collection number.
 const NUMBER_AT: usize = 5;
 
+/// A collection (tenant and number) and the keys of its documents.
+type Documents = ((u32, u32), (Vec<u8>, Vec<u8>));
+
 /// The collection number of data key `key`; `None` for a key outside the data.
 pub(crate) fn number_of_key(key: &[u8]) -> Option<u32> {
     if key.first() != Some(&teseladb_keys::space::DATA) {
@@ -330,11 +333,7 @@ pub(crate) fn number_of_key(key: &[u8]) -> Option<u32> {
 /// collection's first number `first` as the catalogue gives them, or, for a collection spread over partitions (003
 /// FR-012, D-186) and a piece of another partition, that partition's number and documents. A range keeps the count of
 /// each partition's documents under the partition's own number, so the first number's would count none of them.
-fn partition_documents(
-    backend: &mut ServerBackend,
-    first: ((u32, u32), (Vec<u8>, Vec<u8>)),
-    start: &[u8],
-) -> ((u32, u32), (Vec<u8>, Vec<u8>)) {
+fn partition_documents(backend: &mut ServerBackend, first: Documents, start: &[u8]) -> Documents {
     let ((tenant, number), _) = first;
     let partition = number_of_key(start).filter(|&n| {
         n != number && backend.partitions_at(tenant, number).is_some_and(|p| p.contains(n))
