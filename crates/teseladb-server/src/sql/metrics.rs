@@ -549,6 +549,17 @@ pub fn status() -> Document {
         // coordinator: what a statement that ended must not leave behind (025 FR-025).
         .with("cursors", count(super::cursor::open_statements()))
         .with("fragments", count(crate::sql_host::fragments_running()))
+        // The leaf fragments this node ran since it started, and those of its fragments and partitions that ended
+        // with an error, with the last error: a fragment that ended at once shows here, not in `fragments`.
+        .with("fragmentsRun", count(crate::sql_host::fragments_run().0))
+        .with("fragmentErrors", {
+            let (n, last) = crate::sql_fragments::fragment_errors();
+            let d = Document::new().with("count", count(n));
+            match last {
+                Some((code, message)) => d.with("lastCode", code).with("lastMessage", message),
+                None => d,
+            }
+        })
         // The pieces read away from their fragment, by where they read: this node's replicas (a statement whose read
         // preference reads replicas, T074b) or the leaders (FR-045).
         .with("piecesAway", {

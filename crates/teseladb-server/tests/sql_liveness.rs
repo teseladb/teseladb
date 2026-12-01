@@ -165,7 +165,14 @@ fn placements(nodes: &[NodeProc]) -> String {
     for (i, node) in nodes.iter().enumerate() {
         let r = Client::new(node).run("admin", Document::new().with("serverStatus", 1));
         let placed = match r.get("sql") {
-            Some(Value::Document(sql)) => format!("{:?}", sql.get("replicaPlacement")),
+            // Where its statements placed their leaves, the leaves it ran for any coordinator and how many of them
+            // ended with an error (a leaf placed here that ended at once never shows in `fragments`).
+            Some(Value::Document(sql)) => format!(
+                "placed {:?}, ran {:?}, errors {:?}",
+                sql.get("replicaPlacement"),
+                sql.get("fragmentsRun"),
+                sql.get("fragmentErrors")
+            ),
             other => format!("no sql: {other:?}"),
         };
         let routes: Vec<String> = node
