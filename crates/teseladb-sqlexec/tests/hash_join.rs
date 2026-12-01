@@ -298,16 +298,16 @@ fn a_null_aware_anti_join_refuses_to_build_its_left_side() {
 
 #[test]
 fn a_join_with_keys_of_another_count_on_each_side_is_refused_by_the_plan() {
-    let error = HashJoin::try_new(
+    let Err(error) = HashJoin::try_new(
         JoinType::Inner,
         side_schema("l"),
         side_schema("r"),
         vec![0, 1],
         vec![0],
         BuildSide::Right,
-    )
-    .err()
-    .expect("refused");
+    ) else {
+        panic!("a join with keys of another count on each side was planned");
+    };
     assert!(
         matches!(&error, teseladb_sqlplan::common::SqlError::Plan(m) if m.contains("as many keys")),
         "{error}"
