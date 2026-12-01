@@ -1313,6 +1313,11 @@ mod tests {
                 Op::Piece { node, file, offset, data, .. } => {
                     let mut rec = self.received.borrow_mut();
                     let buf = rec.entry((node.0 as i64, file)).or_default();
+                    // A piece at offset 0 starts the file again: a test that restores twice into
+                    // this node sends every file again from its start.
+                    if offset == 0 {
+                        buf.clear();
+                    }
                     assert_eq!(buf.len() as u64, offset);
                     buf.extend_from_slice(&data);
                     Document::new().with("ok", 1)
