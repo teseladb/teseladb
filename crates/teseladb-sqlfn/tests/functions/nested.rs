@@ -6,6 +6,8 @@ use std::rc::Rc;
 use teseladb_columns::array::{Array, ArrayRef, AsArray, Int64Array, ListArray};
 use teseladb_columns::buffer::{NullBuffer, OffsetBuffer};
 use teseladb_columns::datatypes::{DataType, Field, Int64Type, IntervalMonthDayNano};
+use teseladb_sqlfn::scalar::nested::extract::{array_element_udf, array_slice_udf};
+use teseladb_sqlfn::scalar::nested::map::{map, map_udf};
 use teseladb_sqlfn::scalar::nested::position::{array_position_udf, array_positions_udf};
 use teseladb_sqlfn::scalar::nested::range::{gen_series_udf, range_udf};
 use teseladb_sqlfn::scalar::nested::string::{array_to_string_udf, string_to_array_udf};
@@ -348,4 +350,85 @@ fn a_series_of_dates_ends_at_the_last_date_there_is() -> Result<()> {
     )?;
     assert_eq!(list_rows(&found), vec![Some(vec![ScalarValue::Date32(Some(LAST_DAY))])]);
     Ok(())
+}
+
+fn list_of(values: &[ScalarValue], kind: &DataType) -> ColumnarValue {
+    scalar(ScalarValue::List(ScalarValue::new_list(values, kind, true)))
+}
+
+#[test]
+fn a_constant_map_refuses_null_and_repeated_keys() {
+    let map = map_udf();
+    let values = || list_of(&[int(10), int(20)], &DataType::Int64);
+    let null_key = list_of(&[int(1), ScalarValue::Int64(None)], &DataType::Int64);
+    assert_error(invoke(&map, vec![null_key, values()], 1), "map key cannot be null");
+    let repeated = list_of(&[int(1), int(1)], &DataType::Int64);
+    assert_error(
+        invoke(&map, vec![repeated, values()], 1),
+        "map key must be unique, duplicate key found: 1",
+    );
+    let null_bytes = list_of(
+        &[ScalarValue::Binary(Some(b"a".to_vec())), ScalarValue::Binary(None)],
+        &DataType::Binary,
+    );
+    assert_error(invoke(&map, vec![null_bytes, values()], 1), "map key cannot be null");
+}
+
+#[test]
+fn a_map_of_columns_keeps_null_rows_and_needs_values_for_each_row() -> Result<()> {
+    let map = map_udf();
+    let nulls = || int_lists(vec![None, None]);
+    let found = call(&map, vec![column(nulls()), column(nulls())], 2)?;
+    assert_eq!(found.len(), 2);
+    assert_eq!(found.null_count(), 2);
+
+    let keys = int_lists(vec![Some(vec![Some(1)]), Some(vec![Some(2)])]);
+    let values = int_lists(vec![Some(vec![Some(10)]), None]);
+    assert_error(
+        call(&map, vec![column(keys), column(values)], 2),
+        "map requires key and value lists to have the same length",
+    );
+    Ok(())
+}
+
+#[test]
+fn the_map_expression_calls_the_map_function() {
+    use teseladb_sqlplan::expr::Expr;
+    let built = map(vec![Expr::Literal(int(1), None)], vec![Expr::Literal(int(2), None)]);
+    let Expr::ScalarFunction(function) = built else { panic!("a call of a function") };
+    assert_eq!(function.name(), "map");
+    assert_eq!(function.args.len(), 2);
+}
+
+const PAST_32_BITS: i64 = 3_000_000_000;
+
+fn indexes(values: &[i64]) -> ColumnarValue {
+    column(Rc::new(Int64Array::from(values.to_vec())))
+}
+
+#[test]
+fn array_element_refuses_an_index_past_the_offsets_of_a_list() {
+    let lists = column(int_lists(vec![Some(vec![Some(1), Some(2)])]));
+    assert_error(
+        call(&array_element_udf(), vec![lists, indexes(&[PAST_32_BITS])], 1),
+        "array_element got invalid index: 3000000000",
+    );
+}
+
+#[test]
+fn array_slice_refuses_indexes_and_strides_past_the_offsets_of_a_list() {
+    let slice = array_slice_udf();
+    let lists = || column(int_lists(vec![Some(vec![Some(1), Some(2)])]));
+    assert_error(
+        invoke(&slice, vec![lists(), indexes(&[1])], 1),
+        "array_slice needs three or four arguments",
+    );
+    for (from, to) in [(PAST_32_BITS, 2), (-PAST_32_BITS, 2), (1, PAST_32_BITS), (1, -PAST_32_BITS)]
+    {
+        let found = call(&slice, vec![lists(), indexes(&[from]), indexes(&[to])], 1);
+        assert_error(found, "array_slice got invalid index");
+    }
+    let found =
+        call(&slice, vec![lists(), indexes(&[1]), indexes(&[2]), indexes(&[PAST_32_BITS])], 1);
+    assert_error(found, "array_slice got invalid stride: 3000000000");
 }

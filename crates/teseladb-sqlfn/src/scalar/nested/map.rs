@@ -247,10 +247,9 @@ fn make_map_batch_internal(
         return exec_err!("map requires key and value lists to have the same length");
     }
 
-    // Use the array path (make_map_array_internal) in these cases:
-    // 1. Not const evaluation (!can_evaluate_to_const) - allows scalar elimination optimization
-    // 2. NULL maps present (keys.null_count() > 0) - fast path doesn't handle NULL list elements
-    if !can_evaluate_to_const || keys.null_count() > 0 {
+    // Use the array path (make_map_array_internal) when the arguments are not constant. Constant keys come here
+    // already checked by `validate_map_keys`, so they hold no null.
+    if !can_evaluate_to_const {
         return match data_type {
             DataType::LargeList(..) => make_map_array_internal::<i64>(keys, values),
             DataType::List(..) => make_map_array_internal::<i32>(keys, values),
@@ -288,13 +287,9 @@ fn make_map_batch_internal(
         .add_buffer(entry_offsets_buffer)
         .add_child_data(entry_struct.to_data())
         .build()?;
-    let map_array = Rc::new(MapArray::from(map_data));
+    let map_array = MapArray::from(map_data);
 
-    Ok(if can_evaluate_to_const {
-        ColumnarValue::Scalar(ScalarValue::try_from_array(map_array.as_ref(), 0)?)
-    } else {
-        ColumnarValue::Array(map_array)
-    })
+    Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(&map_array, 0)?))
 }
 
 /// The SQL function `map`.
@@ -581,10 +576,8 @@ fn build_map_array(
             teseladb_columns::array::new_empty_array(value_type),
         )
     } else {
+        // The keys of every row were checked for nulls by `validate_map_keys_for_data_type`.
         let flattened_keys = teseladb_columns::compute::concat(key_array_vec.as_ref())?;
-        if flattened_keys.null_count() > 0 {
-            return exec_err!("keys cannot be null");
-        }
         let flattened_values = teseladb_columns::compute::concat(value_array_vec.as_ref())?;
         (flattened_keys, flattened_values)
     };

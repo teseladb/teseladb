@@ -465,6 +465,96 @@ mod tests {
     use teseladb_columns::buffer::OffsetBuffer;
     use teseladb_columns::datatypes::{DataType, Field, Int32Type};
 
+    fn int_lists(rows: Vec<Option<Vec<Option<i32>>>>) -> ArrayRef {
+        Rc::new(ListArray::from_iter_primitive::<Int32Type, _, _>(rows))
+    }
+
+    fn order(text: &str) -> ArrayRef {
+        Rc::new(StringArray::from(vec![text]))
+    }
+
+    #[test]
+    fn array_sort_takes_one_to_three_arguments_and_a_null_order_gives_nulls()
+    -> teseladb_sqlplan::common::Result<()> {
+        let list = int_lists(vec![Some(vec![Some(2), Some(1)])]);
+        let none = super::array_sort_inner(&[]).expect_err("no arguments");
+        assert!(none.to_string().contains("array_sort expects one to three arguments"), "{none}");
+        let four = [Rc::clone(&list), order("ASC"), order("NULLS FIRST"), order("ASC")];
+        let four = super::array_sort_inner(&four).expect_err("four arguments");
+        assert!(four.to_string().contains("array_sort expects one to three arguments"), "{four}");
+
+        let null_order: ArrayRef = Rc::new(StringArray::from(vec![None::<&str>]));
+        let sorted = super::array_sort_inner(&[list, null_order])?;
+        assert_eq!(sorted.len(), 1);
+        assert!(sorted.is_null(0));
+        Ok(())
+    }
+
+    #[test]
+    fn array_sort_of_numbers_skips_null_lists_and_places_nulls_where_asked()
+    -> teseladb_sqlplan::common::Result<()> {
+        // A null list among lists without null elements.
+        let lists = int_lists(vec![Some(vec![Some(3), Some(1)]), None, Some(vec![Some(2)])]);
+        let sorted = super::array_sort_inner(&[lists, order("DESC")])?;
+        let expected = int_lists(vec![Some(vec![Some(3), Some(1)]), None, Some(vec![Some(2)])]);
+        assert_eq!(&sorted, &expected);
+
+        // A row without nulls next to a row with one, nulls first.
+        let lists = int_lists(vec![Some(vec![Some(3), Some(1)]), Some(vec![None, Some(2)])]);
+        let sorted = super::array_sort_inner(&[lists, order("ASC"), order("NULLS FIRST")])?;
+        let expected = int_lists(vec![Some(vec![Some(1), Some(3)]), Some(vec![None, Some(2)])]);
+        assert_eq!(&sorted, &expected);
+
+        // A validity buffer without nulls takes the path without nulls.
+        let values: ArrayRef = Rc::new(Int32Array::new(
+            vec![2, 1].into(),
+            Some(teseladb_columns::buffer::NullBuffer::from(vec![true, true])),
+        ));
+        let field = Rc::new(Field::new_list_field(DataType::Int32, true));
+        let lists: ArrayRef =
+            Rc::new(ListArray::new(field, OffsetBuffer::new(vec![0_i32, 2].into()), values, None));
+        let sorted = super::array_sort_inner(&[lists])?;
+        assert_eq!(&sorted, &int_lists(vec![Some(vec![Some(1), Some(2)])]));
+        Ok(())
+    }
+
+    #[test]
+    fn array_sort_of_texts_skips_null_lists_and_short_rows_and_takes_large_lists()
+    -> teseladb_sqlplan::common::Result<()> {
+        use teseladb_columns::array::builder::GenericListBuilder;
+        use teseladb_columns::array::{GenericListArray, OffsetSizeTrait, StringBuilder};
+
+        fn texts<O: OffsetSizeTrait>(rows: &[Option<&[&str]>]) -> ArrayRef {
+            let mut builder = GenericListBuilder::<O, _>::new(StringBuilder::new());
+            for row in rows {
+                match row {
+                    Some(values) => {
+                        for value in *values {
+                            builder.values().append_value(value);
+                        }
+                        builder.append(true);
+                    }
+                    None => builder.append(false),
+                }
+            }
+            Rc::new(builder.finish())
+        }
+        fn check<O: OffsetSizeTrait>() -> teseladb_sqlplan::common::Result<()> {
+            let input = texts::<O>(&[Some(&["b", "a"]), None, Some(&["z"]), Some(&[])]);
+            let sorted = super::array_sort_inner(&[input])?;
+            let expected = texts::<O>(&[Some(&["a", "b"]), None, Some(&["z"]), Some(&[])]);
+            assert_eq!(&sorted, &expected);
+            // Only null and empty lists: nothing to take.
+            let input = texts::<O>(&[None, Some(&[])]);
+            let sorted = super::array_sort_inner(&[Rc::clone(&input)])?;
+            assert_eq!(&sorted, &input);
+            assert!(sorted.as_any().downcast_ref::<GenericListArray<O>>().is_some());
+            Ok(())
+        }
+        check::<i32>()?;
+        check::<i64>()
+    }
+
     #[test]
     fn test_sliced_list() -> teseladb_sqlplan::common::Result<()> {
         crate::scalar::nested::utils::tests::check_sliced_list_behavior(|input| {
