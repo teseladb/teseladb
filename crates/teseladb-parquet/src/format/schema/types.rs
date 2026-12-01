@@ -1134,8 +1134,7 @@ impl SchemaDescriptor {
     pub fn new(tp: TypePtr) -> Self {
         const INIT_SCHEMA_DEPTH: usize = 16;
         assert!(tp.is_group(), "SchemaDescriptor should take a GroupType");
-        // unwrap should be safe since we just asserted tp is a group
-        let n_leaves = num_leaves(&tp).unwrap();
+        let n_leaves = num_leaves(&tp);
         let mut leaves = Vec::with_capacity(n_leaves);
         let mut leaf_to_base = Vec::with_capacity(n_leaves);
         let mut path = Vec::with_capacity(INIT_SCHEMA_DEPTH);
@@ -1238,16 +1237,14 @@ pub(crate) fn count_nodes(tp: &TypePtr, n_nodes: &mut usize) {
     }
 }
 
-// do a quick walk of the tree to get proper sizing for SchemaDescriptor arrays
-fn num_leaves(tp: &TypePtr) -> Result<usize> {
-    if !tp.is_group() {
-        return Err(general_err!("Root schema must be Group type"));
-    }
+// do a quick walk of the tree to get proper sizing for SchemaDescriptor arrays; its one caller has
+// asserted that the root is a group.
+fn num_leaves(tp: &TypePtr) -> usize {
     let mut n_leaves = 0usize;
     for f in tp.get_fields() {
         count_leaves(f, &mut n_leaves);
     }
-    Ok(n_leaves)
+    n_leaves
 }
 
 fn count_leaves(tp: &TypePtr, n_leaves: &mut usize) {
@@ -1353,10 +1350,7 @@ pub(crate) fn parquet_schema_from_array(elements: Vec<SchemaElement<'_>>) -> Res
         ));
     }
 
-    if !schema_nodes[0].is_group() {
-        return Err(general_err!("Expected root node to be a group type"));
-    }
-
+    // The root, the element at index 0, is always built as a group by `schema_from_array_helper`.
     Ok(schema_nodes.remove(0))
 }
 
@@ -1416,20 +1410,13 @@ fn schema_from_array_helper(
                     .with_id(field_id);
                 Ok((index + 1, Rc::new(builder.build()?)))
             } else {
-                let mut builder = Type::group_type_builder(element.name)
+                // An element without children is the root only when the schema is empty, which returned
+                // above: this group is never the root, so it takes the element's repetition.
+                let builder = Type::group_type_builder(element.name)
                     .with_converted_type(converted_type)
                     .with_logical_type(logical_type)
-                    .with_id(field_id);
-                if !is_root_node {
-                    // Sometimes parquet-cpp and parquet-mr set repetition level REQUIRED or
-                    // REPEATED for root node.
-                    //
-                    // We only set repetition for group types that are not top-level message
-                    // type. According to parquet-format:
-                    //   Root of the schema does not have a repetition_type.
-                    //   All other types must have one.
-                    builder = builder.with_repetition(repetition);
-                }
+                    .with_id(field_id)
+                    .with_repetition(repetition);
                 Ok((index + 1, Rc::new(builder.build().unwrap())))
             }
         }
@@ -2702,5 +2689,132 @@ mod tests {
         }];
         let result = parquet_schema_from_array(elements);
         assert!(result.unwrap_err().to_string().contains("Integer overflow"));
+    }
+
+    fn element<'a>(
+        name: &'a str,
+        r#type: Option<PhysicalType>,
+        repetition_type: Option<Repetition>,
+        num_children: Option<i32>,
+    ) -> SchemaElement<'a> {
+        SchemaElement {
+            r#type,
+            type_length: None,
+            repetition_type,
+            name,
+            num_children,
+            converted_type: None,
+            scale: None,
+            precision: None,
+            field_id: None,
+            logical_type: None,
+        }
+    }
+
+    /// A footer's schema whose root names more children than there are elements, a column without repetition,
+    /// a nested group without repetition or an integer of a width the format has not is refused; a non-root
+    /// element with neither a type nor children is an empty group with its repetition.
+    #[test]
+    fn a_footer_schema_that_does_not_describe_a_tree_is_refused() {
+        let root = |children| element("schema", None, None, Some(children));
+        let int = |name, repetition| element(name, Some(PhysicalType::INT32), repetition, None);
+
+        let missing = vec![root(2), int("a", Some(Repetition::REQUIRED))];
+        let err = parquet_schema_from_array(missing).unwrap_err().to_string();
+        assert!(err.contains("Index out of bound"), "{err}");
+
+        let no_repetition = vec![root(1), int("a", None)];
+        let err = parquet_schema_from_array(no_repetition).unwrap_err().to_string();
+        assert!(err.contains("Repetition level must be defined for a primitive type"), "{err}");
+
+        let group_without =
+            vec![root(1), element("g", None, None, Some(1)), int("a", Some(Repetition::OPTIONAL))];
+        let err = parquet_schema_from_array(group_without).unwrap_err().to_string();
+        assert!(err.contains("must be defined for non-root types"), "{err}");
+
+        let mut odd = int("a", Some(Repetition::REQUIRED));
+        odd.logical_type = Some(LogicalType::integer(12, true));
+        let err = parquet_schema_from_array(vec![root(1), odd]).unwrap_err().to_string();
+        assert!(err.contains("Bit width must be 8, 16, 32, or 64"), "{err}");
+
+        let empty_group = vec![root(1), element("g", None, Some(Repetition::OPTIONAL), None)];
+        let schema = parquet_schema_from_array(empty_group).unwrap();
+        let group = &schema.get_fields()[0];
+        assert!(group.is_group() && group.get_fields().is_empty());
+        assert_eq!(group.get_basic_info().repetition(), Repetition::OPTIONAL);
+    }
+
+    /// A column whose logical type contradicts its converted type, its physical type or its precision is refused
+    /// with the reason; an enumeration over bytes is taken.
+    #[test]
+    fn a_column_whose_annotations_contradict_each_other_is_refused() {
+        let build = |physical, logical: LogicalType, converted, precision: i32, scale: i32| {
+            Type::primitive_type_builder("c", physical)
+                .with_repetition(Repetition::OPTIONAL)
+                .with_logical_type(Some(logical))
+                .with_converted_type(converted)
+                .with_precision(precision)
+                .with_scale(scale)
+                .build()
+        };
+        let cases = [
+            (
+                build(PhysicalType::INT32, LogicalType::Date, ConvertedType::UTF8, -1, -1),
+                "is incompatible with converted type",
+            ),
+            (
+                build(PhysicalType::INT64, LogicalType::decimal(2, 9), ConvertedType::NONE, 10, 2),
+                "precision 9 must match self.precision 10",
+            ),
+            (
+                build(
+                    PhysicalType::INT64,
+                    LogicalType::time(false, TimeUnit::MILLIS),
+                    ConvertedType::NONE,
+                    -1,
+                    -1,
+                ),
+                "Cannot use millisecond unit on INT64",
+            ),
+            (
+                build(
+                    PhysicalType::INT32,
+                    LogicalType::integer(64, true),
+                    ConvertedType::NONE,
+                    -1,
+                    -1,
+                ),
+                "Cannot annotate",
+            ),
+        ];
+        for (result, expected) in cases {
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains(expected), "{expected}: {err}");
+        }
+        let enumeration = Type::primitive_type_builder("e", PhysicalType::BYTE_ARRAY)
+            .with_repetition(Repetition::OPTIONAL)
+            .with_converted_type(ConvertedType::ENUM)
+            .build();
+        assert_eq!(enumeration.unwrap().get_basic_info().converted_type(), ConvertedType::ENUM);
+    }
+
+    /// A group contains another only field by field with the same names, repetitions and physical types; a
+    /// primitive is neither a list nor a group with one repeated child.
+    #[test]
+    fn a_type_contains_another_only_with_the_same_shape() {
+        let schema = parse_message_type(
+            "message m { OPTIONAL INT32 a; OPTIONAL group g { REPEATED INT32 x; OPTIONAL INT32 y; } }",
+        )
+        .unwrap();
+        let primitive = &schema.get_fields()[0];
+        let group = &schema.get_fields()[1];
+        assert!(!primitive.check_contains(group), "a primitive does not contain a group");
+        assert!(!group.check_contains(primitive), "a group does not contain a primitive");
+        assert!(group.check_contains(group));
+        assert!(!primitive.is_list() && !primitive.has_single_repeated_child());
+        assert!(!group.has_single_repeated_child(), "two children");
+        let one =
+            parse_message_type("message m { OPTIONAL group g { OPTIONAL INT32 x; } }").unwrap();
+        assert!(!one.get_fields()[0].has_single_repeated_child(), "a child that is not repeated");
     }
 }
