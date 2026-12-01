@@ -1,0 +1,528 @@
+//! Every aggregate function over every kind of value it takes (025 FR-012, FR-032): one accumulator over all the
+//! rows, the merge of the partial states of one accumulator per part, a sliding accumulator that retracts the first
+//! part, and the accumulator of groups (in one batch, emitting the first group apart, merging partial states, with a
+//! filter and from the state of each row) all give the same values.
+
+use std::rc::Rc;
+
+use teseladb_columns::array::{Array, ArrayRef, BooleanArray, Int64Array, UInt32Array};
+use teseladb_columns::compute::{cast, concat, take};
+use teseladb_columns::datatypes::{DataType, Field, FieldRef, Schema};
+use teseladb_sqlfn::aggregate;
+use teseladb_sqlfn::physical::PhysicalExpr;
+use teseladb_sqlfn::physical::expressions::{Column, Literal};
+use teseladb_sqlplan::common::{Result, ScalarValue};
+use teseladb_sqlplan::expr::{Accumulator, AggregateUDF, EmitTo, GroupSelection};
+use teseladb_sqlplan::function_args::aggregate::accumulator::{AccumulatorArgs, StateFieldsArgs};
+
+/// The groups of the rows: row `r` is in group `r % GROUPS`.
+const GROUPS: usize = 3;
+
+/// The values of the first argument, in three parts, with nulls and repeated values.
+const PARTS: [&[Option<i64>]; 3] = [
+    &[Some(3), Some(1), None, Some(4), Some(1)],
+    &[Some(5), Some(9), Some(2), None],
+    &[Some(6), Some(5), Some(3), Some(5), Some(0)],
+];
+
+/// A call of an aggregate function: its arguments are columns, then literals.
+struct Call {
+    function: Rc<AggregateUDF>,
+    types: Vec<DataType>,
+    schema: Schema,
+    fields: Vec<FieldRef>,
+    exprs: Vec<Rc<dyn PhysicalExpr>>,
+    distinct: bool,
+    ignore_nulls: bool,
+}
+
+impl Call {
+    fn new(function: Rc<AggregateUDF>, types: &[DataType], literals: &[ScalarValue]) -> Self {
+        let mut fields: Vec<FieldRef> = types
+            .iter()
+            .enumerate()
+            .map(|(index, kind)| Rc::new(Field::new(format!("c{index}"), kind.clone(), true)))
+            .collect();
+        let mut exprs: Vec<Rc<dyn PhysicalExpr>> = fields
+            .iter()
+            .enumerate()
+            .map(|(index, field)| Rc::new(Column::new(field.name(), index)) as Rc<dyn PhysicalExpr>)
+            .collect();
+        for (index, literal) in literals.iter().enumerate() {
+            fields.push(Rc::new(Field::new(format!("l{index}"), literal.data_type(), true)));
+            exprs.push(Rc::new(Literal::new(literal.clone())));
+        }
+        let schema = Schema::new(
+            fields.iter().take(types.len()).map(|f| f.as_ref().clone()).collect::<Vec<_>>(),
+        );
+        Self {
+            function,
+            types: types.to_vec(),
+            schema,
+            fields,
+            exprs,
+            distinct: false,
+            ignore_nulls: false,
+        }
+    }
+
+    fn distinct(self) -> Self {
+        Self { distinct: true, ..self }
+    }
+
+    fn ignoring_nulls(self) -> Self {
+        Self { ignore_nulls: true, ..self }
+    }
+
+    fn what(&self) -> String {
+        format!(
+            "{}{}{}({:?})",
+            self.function.name(),
+            if self.distinct { " distinct" } else { "" },
+            if self.ignore_nulls { " ignoring nulls" } else { "" },
+            self.types
+        )
+    }
+
+    fn args(&self) -> Result<AccumulatorArgs<'_>> {
+        Ok(AccumulatorArgs {
+            return_field: self.function.return_field(&self.fields)?,
+            schema: &self.schema,
+            ignore_nulls: self.ignore_nulls,
+            order_bys: &[],
+            is_reversed: false,
+            name: self.function.name(),
+            is_distinct: self.distinct,
+            exprs: &self.exprs,
+            expr_fields: &self.fields,
+        })
+    }
+
+    fn state_fields(&self) -> Result<Vec<FieldRef>> {
+        self.function.state_fields(StateFieldsArgs {
+            name: self.function.name(),
+            input_fields: &self.fields,
+            return_field: self.function.return_field(&self.fields)?,
+            ordering_fields: &[],
+            is_distinct: self.distinct,
+        })
+    }
+
+    fn accumulator(&self) -> Result<Box<dyn Accumulator>> {
+        self.function.accumulator(self.args()?)
+    }
+
+    /// The value of one accumulator over `columns`.
+    fn value_of(&self, columns: &[ArrayRef]) -> Result<ScalarValue> {
+        let mut accumulator = self.accumulator()?;
+        accumulator.update_batch(columns)?;
+        accumulator.evaluate()
+    }
+}
+
+/// `values` as a column of `kind`.
+fn column(kind: &DataType, values: &[Option<i64>]) -> ArrayRef {
+    let ints: ArrayRef = Rc::new(Int64Array::from(values.to_vec()));
+    let through = match kind {
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => Some(DataType::Utf8),
+        DataType::Date32 => Some(DataType::Int32),
+        _ => None,
+    };
+    let ints = match through {
+        Some(step) => cast(ints.as_ref(), &step).expect("a cast of integers"),
+        None => ints,
+    };
+    cast(ints.as_ref(), kind).expect("a cast of integers")
+}
+
+/// The values of the second argument: other values, nulls where the first one has them.
+fn second(values: &[Option<i64>]) -> Vec<Option<i64>> {
+    values
+        .iter()
+        .enumerate()
+        .map(|(index, value)| value.map(|v| v * 2 + index as i64 % 3))
+        .collect()
+}
+
+/// The arguments of `call` for each of the three parts.
+fn parts(call: &Call) -> Vec<Vec<ArrayRef>> {
+    PARTS
+        .iter()
+        .map(|part| {
+            call.types
+                .iter()
+                .enumerate()
+                .map(
+                    |(index, kind)| {
+                        if index == 0 { column(kind, part) } else { column(kind, &second(part)) }
+                    },
+                )
+                .collect()
+        })
+        .collect()
+}
+
+fn arrays(state: &[ScalarValue]) -> Result<Vec<ArrayRef>> {
+    state.iter().map(ScalarValue::to_array).collect()
+}
+
+fn assert_same(left: &ScalarValue, right: &ScalarValue, what: &str) {
+    match (left, right) {
+        (ScalarValue::Float64(Some(a)), ScalarValue::Float64(Some(b))) => {
+            assert!((a - b).abs() <= 1e-9 * a.abs().max(1.0), "{what}: {a} and {b}");
+        }
+        _ => assert_eq!(left, right, "{what}"),
+    }
+}
+
+fn assert_groups(values: &ArrayRef, expected: &[ScalarValue], what: &str) -> Result<()> {
+    assert_eq!(values.len(), expected.len(), "{what}: the number of groups");
+    for (index, expected) in expected.iter().enumerate() {
+        assert_same(&ScalarValue::try_from_array(values.as_ref(), index)?, expected, what);
+    }
+    Ok(())
+}
+
+/// Checks one call: whole against merged, sliding, and the accumulator of groups.
+fn check(call: &Call) -> Result<()> {
+    let what = call.what();
+    let parts = parts(call);
+    let mut whole = call.accumulator()?;
+    let mut merged = call.accumulator()?;
+    for part in &parts {
+        whole.update_batch(part)?;
+        let mut partial = call.accumulator()?;
+        partial.update_batch(part)?;
+        let state = partial.state()?;
+        assert_eq!(call.state_fields()?.len(), state.len(), "{what}: the fields of its state");
+        merged.merge_batch(&arrays(&state)?)?;
+    }
+    assert!(whole.size() > 0 && merged.size() > 0, "{what}: its size");
+    let expected = whole.evaluate()?;
+    assert_same(&merged.evaluate()?, &expected, &what);
+
+    // Some functions have no sliding form for some kinds (a distinct sum of anything but integers).
+    let sliding = call.function.create_sliding_accumulator(call.args()?);
+    if let Ok(mut sliding) = sliding
+        && sliding.supports_retract_batch()
+    {
+        for part in &parts {
+            sliding.update_batch(part)?;
+        }
+        sliding.retract_batch(&parts[0])?;
+        let mut rest = call.accumulator()?;
+        for part in &parts[1..] {
+            rest.update_batch(part)?;
+        }
+        assert_same(&sliding.evaluate()?, &rest.evaluate()?, &format!("{what} sliding"));
+    }
+
+    if call.function.groups_accumulator_supported(call.args()?) {
+        check_groups(call, &parts, &what)?;
+    }
+    Ok(())
+}
+
+/// The value of each group over the rows that `keep` keeps.
+fn per_group(
+    call: &Call,
+    columns: &[ArrayRef],
+    keep: impl Fn(usize) -> bool,
+) -> Result<Vec<ScalarValue>> {
+    let rows = columns[0].len();
+    (0..GROUPS)
+        .map(|group| {
+            let indices: Vec<u32> = (0..rows)
+                .filter(|&row| row % GROUPS == group && keep(row))
+                .map(|row| u32::try_from(row).expect("few rows"))
+                .collect();
+            let indices = UInt32Array::from(indices);
+            let taken: Vec<ArrayRef> = columns
+                .iter()
+                .map(|column| take(column.as_ref(), &indices, None).expect("rows of the group"))
+                .collect();
+            call.value_of(&taken)
+        })
+        .collect()
+}
+
+fn check_groups(call: &Call, parts: &[Vec<ArrayRef>], what: &str) -> Result<()> {
+    let columns: Vec<ArrayRef> = (0..parts[0].len())
+        .map(|index| {
+            let pieces: Vec<&dyn Array> = parts.iter().map(|part| part[index].as_ref()).collect();
+            concat(&pieces).expect("parts of one type")
+        })
+        .collect();
+    let rows = columns[0].len();
+    let groups: Vec<usize> = (0..rows).map(|row| row % GROUPS).collect();
+    let expected = per_group(call, &columns, |_| true)?;
+    let made = || call.function.create_groups_accumulator(call.args()?);
+
+    let mut one = made()?;
+    one.update_batch(&columns, &groups, None, GROUPS)?;
+    assert!(one.size() > 0, "{what}: the size of its groups");
+    if one.supports_evaluate_preserving() {
+        assert_groups(&one.evaluate_preserving(GroupSelection::all(GROUPS))?, &expected, what)?;
+    }
+    if one.supports_state_preserving() {
+        let kept = one.state_preserving(GroupSelection::all(GROUPS))?;
+        let mut from_kept = made()?;
+        from_kept.merge_batch(&kept, &[0, 1, 2], GROUPS)?;
+        assert_groups(&from_kept.evaluate(EmitTo::All)?, &expected, what)?;
+    }
+    assert_groups(&one.evaluate(EmitTo::All)?, &expected, what)?;
+
+    let mut first = made()?;
+    first.update_batch(&columns, &groups, None, GROUPS)?;
+    assert_groups(&first.evaluate(EmitTo::First(1))?, &expected[..1], what)?;
+    assert_groups(&first.evaluate(EmitTo::All)?, &expected[1..], what)?;
+
+    let mut first_state = made()?;
+    first_state.update_batch(&columns, &groups, None, GROUPS)?;
+    let head = first_state.state(EmitTo::First(1))?;
+    let tail = first_state.state(EmitTo::All)?;
+    let mut from_parts = made()?;
+    from_parts.merge_batch(&head, &[0], GROUPS)?;
+    from_parts.merge_batch(&tail, &[1, 2], GROUPS)?;
+    assert_groups(&from_parts.evaluate(EmitTo::All)?, &expected, what)?;
+
+    let mut merged = made()?;
+    let mut offset = 0;
+    for part in parts {
+        let len = part[0].len();
+        let mut partial = made()?;
+        partial.update_batch(part, &groups[offset..offset + len], None, GROUPS)?;
+        merged.merge_batch(&partial.state(EmitTo::All)?, &[0, 1, 2], GROUPS)?;
+        offset += len;
+    }
+    assert_groups(&merged.evaluate(EmitTo::All)?, &expected, what)?;
+
+    // A filter leaves out the odd rows.
+    let filter = BooleanArray::from((0..rows).map(|row| row % 2 == 0).collect::<Vec<_>>());
+    let filtered = per_group(call, &columns, |row| row % 2 == 0)?;
+    let mut with_filter = made()?;
+    with_filter.update_batch(&columns, &groups, Some(&filter), GROUPS)?;
+    assert_groups(&with_filter.evaluate(EmitTo::All)?, &filtered, &format!("{what} filtered"))?;
+
+    // The state of each row on its own, merged under its group.
+    let converter = made()?;
+    if let Ok(states) = converter.convert_to_state(&columns, None) {
+        let mut from_rows = made()?;
+        from_rows.merge_batch(&states, &groups, GROUPS)?;
+        assert_groups(&from_rows.evaluate(EmitTo::All)?, &expected, &format!("{what} by row"))?;
+        let states = converter.convert_to_state(&columns, Some(&filter))?;
+        let mut from_rows = made()?;
+        from_rows.merge_batch(&states, &groups, GROUPS)?;
+        assert_groups(
+            &from_rows.evaluate(EmitTo::All)?,
+            &filtered,
+            &format!("{what} by row filtered"),
+        )?;
+    }
+    Ok(())
+}
+
+fn calls_of(function: &Rc<AggregateUDF>, kinds: &[DataType]) -> Vec<Call> {
+    kinds.iter().map(|kind| Call::new(Rc::clone(function), &[kind.clone()], &[])).collect()
+}
+
+fn decimal() -> DataType {
+    DataType::Decimal128(10, 2)
+}
+
+#[test]
+fn sums_and_averages_agree_however_their_rows_are_gathered() -> Result<()> {
+    let sum = aggregate::sum::sum_udaf();
+    let avg = aggregate::average::avg_udaf();
+    let mut calls =
+        calls_of(&sum, &[DataType::Int64, DataType::UInt64, DataType::Float64, decimal()]);
+    calls.extend(calls_of(&avg, &[DataType::Float64, decimal()]));
+    for kind in [DataType::Int64, DataType::Float64, decimal()] {
+        calls.push(Call::new(Rc::clone(&sum), &[kind], &[]).distinct());
+    }
+    for kind in [DataType::Float64, decimal()] {
+        calls.push(Call::new(Rc::clone(&avg), &[kind], &[]).distinct());
+    }
+    for call in &calls {
+        check(call)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn extremes_agree_for_every_kind_of_value() -> Result<()> {
+    let kinds = [
+        DataType::Int64,
+        DataType::Int8,
+        DataType::UInt8,
+        DataType::Float64,
+        DataType::Utf8,
+        DataType::LargeUtf8,
+        DataType::Utf8View,
+        DataType::Binary,
+        DataType::LargeBinary,
+        DataType::BinaryView,
+        DataType::Boolean,
+        DataType::Date32,
+        decimal(),
+    ];
+    for function in [aggregate::min_max::min_udaf(), aggregate::min_max::max_udaf()] {
+        for call in calls_of(&function, &kinds) {
+            check(&call)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn counts_agree_with_and_without_distinct_for_every_kind_of_value() -> Result<()> {
+    let count = aggregate::count::count_udaf();
+    check(&Call::new(Rc::clone(&count), &[DataType::Int64], &[]))?;
+    let kinds = [
+        DataType::Int8,
+        DataType::Int16,
+        DataType::Int32,
+        DataType::Int64,
+        DataType::UInt8,
+        DataType::UInt16,
+        DataType::UInt32,
+        DataType::UInt64,
+        DataType::Float32,
+        DataType::Float64,
+        DataType::Utf8,
+        DataType::LargeUtf8,
+        DataType::Utf8View,
+        DataType::Binary,
+        DataType::LargeBinary,
+        DataType::BinaryView,
+        DataType::Boolean,
+        DataType::Date32,
+        decimal(),
+    ];
+    for kind in kinds {
+        check(&Call::new(Rc::clone(&count), &[kind], &[]).distinct())?;
+    }
+    Ok(())
+}
+
+#[test]
+fn bitwise_and_logical_aggregates_agree() -> Result<()> {
+    let integers = [DataType::Int64, DataType::Int32, DataType::UInt8, DataType::UInt64];
+    for function in [
+        aggregate::bit_and_or_xor::bit_and_udaf(),
+        aggregate::bit_and_or_xor::bit_or_udaf(),
+        aggregate::bit_and_or_xor::bit_xor_udaf(),
+    ] {
+        for call in calls_of(&function, &integers) {
+            check(&call)?;
+        }
+        check(&Call::new(Rc::clone(&function), &[DataType::Int64], &[]).distinct())?;
+    }
+    for function in
+        [aggregate::bool_and_or::bool_and_udaf(), aggregate::bool_and_or::bool_or_udaf()]
+    {
+        check(&Call::new(function, &[DataType::Boolean], &[]))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn moments_of_one_and_two_columns_agree() -> Result<()> {
+    for function in [
+        aggregate::variance::var_samp_udaf(),
+        aggregate::variance::var_pop_udaf(),
+        aggregate::stddev::stddev_udaf(),
+        aggregate::stddev::stddev_pop_udaf(),
+    ] {
+        check(&Call::new(function, &[DataType::Float64], &[]))?;
+    }
+    let pair = [DataType::Float64, DataType::Float64];
+    for function in [
+        aggregate::covariance::covar_samp_udaf(),
+        aggregate::covariance::covar_pop_udaf(),
+        aggregate::correlation::corr_udaf(),
+        aggregate::regr::regr_slope_udaf(),
+        aggregate::regr::regr_intercept_udaf(),
+        aggregate::regr::regr_count_udaf(),
+        aggregate::regr::regr_r2_udaf(),
+        aggregate::regr::regr_avgx_udaf(),
+        aggregate::regr::regr_avgy_udaf(),
+        aggregate::regr::regr_sxx_udaf(),
+        aggregate::regr::regr_syy_udaf(),
+        aggregate::regr::regr_sxy_udaf(),
+    ] {
+        check(&Call::new(function, &pair, &[]))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn medians_and_percentiles_agree() -> Result<()> {
+    let median = aggregate::median::median_udaf();
+    for call in calls_of(&median, &[DataType::Int64, DataType::Float64, decimal()]) {
+        check(&call)?;
+    }
+    check(&Call::new(Rc::clone(&median), &[DataType::Int64], &[]).distinct())?;
+    check(&Call::new(Rc::clone(&median), &[DataType::Float64], &[]).distinct())?;
+    let percentile = aggregate::percentile_cont::percentile_cont_udaf();
+    for fraction in [0.0, 0.25, 1.0] {
+        check(&Call::new(
+            Rc::clone(&percentile),
+            &[DataType::Float64],
+            &[ScalarValue::Float64(Some(fraction))],
+        ))?;
+    }
+    check(
+        &Call::new(percentile, &[DataType::Float64], &[ScalarValue::Float64(Some(0.5))]).distinct(),
+    )
+}
+
+#[test]
+fn values_kept_in_the_order_of_the_rows_agree() -> Result<()> {
+    for function in [
+        aggregate::first_last::first_value_udaf(),
+        aggregate::first_last::last_value_udaf(),
+        aggregate::any_value::any_value_udaf(),
+        aggregate::array_agg::array_agg_udaf(),
+    ] {
+        for kind in [DataType::Int64, DataType::Utf8] {
+            check(&Call::new(Rc::clone(&function), &[kind.clone()], &[]))?;
+            check(&Call::new(Rc::clone(&function), &[kind], &[]).ignoring_nulls())?;
+        }
+    }
+    let nth = aggregate::nth_value::nth_value_udaf();
+    for n in [1_i64, 2, -1] {
+        check(&Call::new(Rc::clone(&nth), &[DataType::Int64], &[ScalarValue::Int64(Some(n))]))?;
+    }
+    let string_agg = aggregate::string_agg::string_agg_udaf();
+    for kind in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
+        check(&Call::new(
+            Rc::clone(&string_agg),
+            &[kind],
+            &[ScalarValue::Utf8(Some(", ".to_string()))],
+        ))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn approximate_distinct_counts_agree_for_every_kind_of_value() -> Result<()> {
+    let approx = aggregate::approx_distinct::approx_distinct_udaf();
+    let kinds = [
+        DataType::Int64,
+        DataType::UInt8,
+        DataType::Int16,
+        DataType::UInt32,
+        DataType::Utf8,
+        DataType::LargeUtf8,
+        DataType::Utf8View,
+        DataType::Binary,
+        DataType::LargeBinary,
+        DataType::BinaryView,
+        DataType::Boolean,
+    ];
+    for call in calls_of(&approx, &kinds) {
+        check(&call)?;
+    }
+    Ok(())
+}
