@@ -38,9 +38,9 @@ pub struct SharedRoutes {
     tags: Published<NodeTags>,
     /// The nodes Group 0 holds as non-voting and not removed (025 FR-080).
     non_voting: Published<Vec<NodeId>>,
-    /// The learner replicas of each range that has one, which the table of the drivers leaves out: the leaf
-    /// fragments of a statement read those of the non-voting nodes (025 FR-081).
-    learners: Published<BTreeMap<GroupId, Vec<NodeId>>>,
+    /// The replicas of each range with their roles in Group 0's descriptor, from which [`SharedRoutes::learners`]
+    /// takes the learners: the leaf fragments of a statement read those of the non-voting nodes (025 FR-081).
+    learners: Published<BTreeMap<GroupId, Vec<(NodeId, ReplicaRole)>>>,
     /// Which cores of the node hold each range: a range on its way to another core is sent to
     /// the core that holds it (007 FR-011).
     hosting: Hosting,
@@ -134,13 +134,15 @@ impl SharedRoutes {
         let mut t = RouteTable::default();
         t.refresh_ranges(ranges.iter());
         replace(&self.table, Arc::new(t));
-        replace(&self.learners, Arc::new(learners_of(ranges)));
+        replace(&self.learners, Arc::new(replicas_of(ranges)));
     }
 
     /// The nodes with a learner replica of range `g` (025 FR-081): a non-voting node's permanent one, or a node's
     /// on its way to vote.
     pub fn learners(&self, g: GroupId) -> Vec<NodeId> {
-        read(&self.learners).get(&g).cloned().unwrap_or_default()
+        let replicas = read(&self.learners);
+        let Some(replicas) = replicas.get(&g) else { return Vec::new() };
+        learners_among(replicas, &self.non_voting())
     }
 
     /// The range that holds `key` and the core of this node that holds it, from the table and
@@ -453,19 +455,20 @@ impl SharedRoutes {
     }
 }
 
-/// The learner replicas of each of `ranges` that has one (025 FR-081).
-fn learners_of(ranges: &[RangeDesc]) -> BTreeMap<GroupId, Vec<NodeId>> {
-    ranges
+/// The replicas of each of `ranges`, with their roles in its descriptor.
+fn replicas_of(ranges: &[RangeDesc]) -> BTreeMap<GroupId, Vec<(NodeId, ReplicaRole)>> {
+    ranges.iter().map(|d| (d.group, d.replicas.clone())).collect()
+}
+
+/// The learners among `replicas` (025 FR-081): a replica the descriptor holds as a learner (a node on its way to
+/// vote, or a non-voting node's before its change settled), and every replica on a node of `non_voting`. Once a
+/// change of the range's replicas settles, its descriptor holds every replica as a voter, though the replica of a
+/// non-voting node stays a learner in the range's configuration and never votes.
+fn learners_among(replicas: &[(NodeId, ReplicaRole)], non_voting: &[NodeId]) -> Vec<NodeId> {
+    replicas
         .iter()
-        .filter_map(|d| {
-            let learners: Vec<NodeId> = d
-                .replicas
-                .iter()
-                .filter(|(_, role)| *role == ReplicaRole::Learner)
-                .map(|(node, _)| *node)
-                .collect();
-            (!learners.is_empty()).then_some((d.group, learners))
-        })
+        .filter(|(node, role)| *role == ReplicaRole::Learner || non_voting.contains(node))
+        .map(|(node, _)| *node)
         .collect()
 }
 
@@ -525,6 +528,24 @@ mod tests {
         catalog.archive.clear();
         routes.publish_catalog(Arc::new(catalog));
         assert!(!routes.any_released(), "a catalog without them turns the flag off again");
+    }
+
+    /// FR-081: the replica of a non-voting node stays a learner of the range once its change settled and the
+    /// descriptor names it as a voter.
+    #[test]
+    fn a_non_voting_node_s_replica_is_a_learner_before_and_after_its_change_settles() {
+        let routes = SharedRoutes::default();
+        let with = |role| RangeDesc {
+            replicas: vec![(NodeId(1), ReplicaRole::Voter), (NodeId(4), role)],
+            ..range(1, &[1], &[3])
+        };
+        routes.publish(&[with(ReplicaRole::Learner)]);
+        assert_eq!(routes.learners(GroupId(1)), vec![NodeId(4)], "while its change settles");
+        routes.publish(&[with(ReplicaRole::Voter)]);
+        assert!(routes.learners(GroupId(1)).is_empty(), "a voting node's replica votes");
+        routes.publish_non_voting(vec![NodeId(4)]);
+        assert_eq!(routes.learners(GroupId(1)), vec![NodeId(4)], "settled, on a non-voting node");
+        assert!(routes.learners(GroupId(2)).is_empty(), "no such range");
     }
 
     #[test]

@@ -41,6 +41,8 @@ impl ServerBackend {
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CommandError> {
         let me = self.h.node;
         let tags = self.h.routes.tags();
+        // A non-voting node's replica is a learner, also where a settled descriptor names it among the voters.
+        let votes = !self.h.routes.non_voting().contains(&me);
         let mut rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         let mut from = start.to_vec();
         while from.as_slice() < end && rows.len() < limit {
@@ -52,7 +54,8 @@ impl ServerBackend {
                 false => e.end.clone(),
             };
             let build = |e: &RouteEntry, _| {
-                replica_scan((me, tags.as_ref()), e, (from.clone(), stop(e), left), at, leader_ok)
+                let here = (me, votes, tags.as_ref());
+                replica_scan(here, e, (from.clone(), stop(e), left), at, leader_ok)
             };
             match self.data(&from, true, build)? {
                 (e, RemoteReply::Rows(more)) => {
@@ -73,8 +76,9 @@ impl ServerBackend {
 /// fragment on `me` for the preference's tags, which a node with the same tags matches too), the first of them that
 /// closed it serving it; then on the range's leader when `leader_ok` (the candidates of 007's follower scan, with the
 /// statement's mark). When none serves, the caller asks again until one has closed it or the statement's time ends.
+/// `votes`: `me` is not a non-voting node.
 pub(crate) fn replica_scan(
-    (me, tags): (NodeId, &NodeTags),
+    (me, votes, tags): (NodeId, bool, &NodeTags),
     e: &RouteEntry,
     (start, end, limit): (Vec<u8>, Vec<u8>, u32),
     at: Hlc,
@@ -82,8 +86,9 @@ pub(crate) fn replica_scan(
 ) -> RemoteReq {
     let tags_of = |n: &NodeId| tags.get(n).map_or(&[][..], Vec::as_slice);
     let mut nodes = vec![(me, leader_ok)];
-    // A learner of a non-voting node waits for its own closed mark (025 FR-081): only a voting follower passes on.
-    if e.voters.contains(&me) {
+    // A learner of a non-voting node waits for its own closed mark (025 FR-081): only a voting follower passes on. A
+    // settled descriptor names a non-voting node's replica among the voters, so the node's own flag decides.
+    if votes && e.voters.contains(&me) {
         nodes.extend(
             e.voters
                 .iter()
@@ -144,7 +149,7 @@ mod tests {
     fn a_secondary_fragment_reads_its_own_replica_then_the_other_followers_never_the_leader() {
         let at = Hlc { physical: 9, logical: 1 };
         let none = NodeTags::new();
-        let r = replica_scan((NodeId(2), &none), &entry(Some(1)), span(), at, false);
+        let r = replica_scan((NodeId(2), true, &none), &entry(Some(1)), span(), at, false);
         assert_eq!(nodes(&r), vec![(NodeId(2), false), (NodeId(3), false)]);
     }
 
@@ -156,10 +161,10 @@ mod tests {
         let mut tags = NodeTags::new();
         tags.insert(NodeId(2), dc("east"));
         tags.insert(NodeId(3), dc("west"));
-        let r = replica_scan((NodeId(2), &tags), &entry(Some(1)), span(), at, false);
+        let r = replica_scan((NodeId(2), true, &tags), &entry(Some(1)), span(), at, false);
         assert_eq!(nodes(&r), vec![(NodeId(2), false)]);
         tags.insert(NodeId(3), dc("east"));
-        let r = replica_scan((NodeId(2), &tags), &entry(Some(1)), span(), at, false);
+        let r = replica_scan((NodeId(2), true, &tags), &entry(Some(1)), span(), at, false);
         assert_eq!(nodes(&r), vec![(NodeId(2), false), (NodeId(3), false)]);
     }
 
@@ -168,7 +173,21 @@ mod tests {
     fn a_learner_fragment_reads_only_its_own_replica() {
         let at = Hlc { physical: 9, logical: 1 };
         let none = NodeTags::new();
-        let r = replica_scan((NodeId(4), &none), &entry(Some(1)), span(), at, false);
+        let r = replica_scan((NodeId(4), false, &none), &entry(Some(1)), span(), at, false);
+        assert_eq!(nodes(&r), vec![(NodeId(4), false)]);
+    }
+
+    /// FR-081: once a change of the range's replicas settled, its descriptor names the non-voting node's replica
+    /// among the voters; the learner still waits for its own closed mark.
+    #[test]
+    fn a_learner_named_among_the_voters_of_a_settled_range_reads_only_its_own_replica() {
+        let at = Hlc { physical: 9, logical: 1 };
+        let none = NodeTags::new();
+        let settled = RouteEntry {
+            voters: vec![NodeId(1), NodeId(2), NodeId(3), NodeId(4)],
+            ..entry(Some(1))
+        };
+        let r = replica_scan((NodeId(4), false, &none), &settled, span(), at, false);
         assert_eq!(nodes(&r), vec![(NodeId(4), false)]);
     }
 
@@ -177,10 +196,10 @@ mod tests {
     {
         let at = Hlc { physical: 9, logical: 1 };
         let none = NodeTags::new();
-        let r = replica_scan((NodeId(2), &none), &entry(Some(1)), span(), at, true);
+        let r = replica_scan((NodeId(2), true, &none), &entry(Some(1)), span(), at, true);
         assert_eq!(nodes(&r), vec![(NodeId(2), true), (NodeId(3), true), (NodeId(1), true)]);
         // A node that leads the range serves it first.
-        let r = replica_scan((NodeId(1), &none), &entry(Some(1)), span(), at, true);
+        let r = replica_scan((NodeId(1), true, &none), &entry(Some(1)), span(), at, true);
         assert_eq!(nodes(&r), vec![(NodeId(1), true), (NodeId(2), true), (NodeId(3), true)]);
     }
 }
