@@ -445,7 +445,7 @@ pub fn key_rows(bytes: &[u8], expected: Expected) -> Result<Vec<(Vec<u8>, Vec<u8
 }
 
 /// The checksum a file's metadata holds ([`META_CHECKSUM`]).
-fn stored_checksum(metadata: Option<&Vec<KeyValue>>) -> Result<u64, ArchiveError> {
+pub(crate) fn stored_checksum(metadata: Option<&Vec<KeyValue>>) -> Result<u64, ArchiveError> {
     metadata
         .and_then(|kv| kv.iter().find(|kv| kv.key == META_CHECKSUM))
         .and_then(|kv| kv.value.as_deref())

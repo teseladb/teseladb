@@ -311,6 +311,18 @@ impl ArchiveScan {
     ) -> Result<Phase, teseladb_sqlplan::common::SqlError> {
         let metadata = Rc::new(metadata);
         let file = self.file()?.clone();
+        // The object must be the manifest entry's file before any of its rows or statistics is taken: by ranges the
+        // documents cannot be summed, but the footer names the checksum the file was written with.
+        if let Some(expected) = file.checksum {
+            let stored =
+                super::file::stored_checksum(metadata.file_metadata().key_value_metadata()).ok();
+            if stored != Some(expected) {
+                return Err(error::data_corruption(format!(
+                    "the archived object {} is not the file of its manifest entry",
+                    file.object
+                )));
+            }
+        }
         let reader = ArrowReaderMetadata::try_new(Rc::clone(&metadata), ArrowReaderOptions::new())
             .map_err(corrupt)?;
         let schema = Rc::clone(reader.schema());
