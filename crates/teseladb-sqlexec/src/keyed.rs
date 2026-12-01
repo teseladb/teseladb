@@ -45,6 +45,7 @@
 
 mod chained;
 mod cut;
+pub mod opening;
 mod run;
 mod spec;
 

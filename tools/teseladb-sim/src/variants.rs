@@ -46,6 +46,10 @@ macro_rules! variants {
 variants!(
     ("ack_before_fsync", "durability", Default, 1000),
     ("apply_uncommitted", "raft_safety", Default, 1000),
+    // The scan of a released window's files keeps the row of a document written again locally over a released one
+    // (025 FR-064, lane SIM1): the SQL reads of `sql-archive` give that key twice, the local one and the file's
+    // (`sql_equivalence`).
+    ("archive_local_rewrite_loses", "sql_equivalence", Default, 1000),
     // A read takes the archived files of windows released above its mark (025 T159): `sql-archive`
     // reads between a file's writing and its `Release` and gets the window's documents twice
     // (`sql_equivalence`).
@@ -250,6 +254,13 @@ variants!(
     // A receiver builds again a chunk it took from an earlier attempt (025 T115): `sql-exchange`
     // kills attempts in the middle and the retried chunks come twice, other rows than one core's.
     ("sql_chunk_applied_twice", "sql_equivalence", Default, 1000),
+    // The last partition never gets the end of a chunk it got rows of (025 FR-046, lane SIM1): its receiver of
+    // `sql-exchange` stays short of those rows, or hears its sender end with a chunk not whole (`sql_equivalence`).
+    ("sql_chunk_end_skipped", "sql_equivalence", Default, 1000),
+    // The hash join loses the marks of the chunks before at each pass over a chunked stretch's probe rows (025
+    // FR-034, lane SIM1): `sql-exchange`'s joins of heavy keys under a few KiB give a semi join's rows once per chunk,
+    // and outer and anti joins' matched rows as unmatched (`sql_equivalence`).
+    ("sql_chunk_unmatched_bit_lost", "sql_equivalence", Default, 1000),
     // A leader keeps the last view it built while no statement asks for closed marks (025 FR-023,
     // MQLR row 4): after a quiet spell longer than the demand's span, `sql`'s first statement takes
     // the view's old closed mark as current and misses a write the range answered during the spell.
@@ -257,6 +268,10 @@ variants!(
     // A sender loses the first batch of its second chunk (025 T115): the receiver of `sql-exchange`
     // sees a frame out of order.
     ("sql_exchange_loses_batch", "sql_equivalence", Default, 1000),
+    // A node's footer cache serves a range kept of an object's old version for its new one (025 FR-067, lane SIM1):
+    // `sql-archive` writes an object again under its name with the same length, and a SQL read on a node that kept
+    // its old footer finds a file that is not its manifest entry's (`sql_equivalence`).
+    ("sql_footer_cache_ignores_version", "sql_equivalence", Default, 1000),
     // The first fragment of a statement reads its range one tick after the statement's mark
     // (025 T083): `sql` runs the statement over a write the mark must hide, and `sql_equivalence`
     // finds rows other than those of the equivalent aggregation at the mark.
@@ -265,12 +280,19 @@ variants!(
     // `sql-exchange` loses coordinators in the middle of exchanges, and once every live node noticed, the senders,
     // credit and partitions the statement still holds there are a leak (`sql_resources`).
     ("sql_fragment_outlives_coordinator", "sql_resources", Default, 1000),
+    // A gate of the SQL frames or of chained stages counts a node that recorded no protocol as reading it (025
+    // FR-056, lane SIM1): `sql-exchange`'s clusters with a node of the build before that just joined send it a fragment
+    // or a chained stage it does not read (`sql_equivalence`).
+    ("sql_gate_counts_unrecorded_nodes", "sql_equivalence", Default, 1000),
     // A `linearizable` statement reads at the coordinator's clock (025 FR-081, lane R8): `sql` confirms writes on
     // leaders whose clocks run ahead, and the statement misses them.
     ("sql_linearizable_at_coordinator_clock", "sql_equivalence", Default, 1000),
     // The closed mark of the views is taken below a write they answered or a commit of the session (025 FR-023,
     // lane H): `sql`'s statement misses a write answered before it began.
     ("sql_mark_below_answered_write", "sql_equivalence", Default, 1000),
+    // A cut of keyed stages opens bottom-up (025 FR-043, lane SIM1): the first frames of `sql-exchange`'s leaves and
+    // lower stages reach their node before the partitions they go to listen (`sql_equivalence`).
+    ("sql_open_bottom_up", "sql_equivalence", Default, 1000),
     // The partial half of a top-k aggregation keeps one candidate fewer than its limit (lane R7): `sql-exchange`'s
     // final half misses a group.
     ("sql_partial_topk_drops_candidate", "sql_equivalence", Default, 1000),

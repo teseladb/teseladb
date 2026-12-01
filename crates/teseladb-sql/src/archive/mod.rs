@@ -15,6 +15,7 @@
 
 pub mod bounds;
 pub mod file;
+pub mod footers;
 pub mod job;
 mod prune;
 mod scan;

@@ -53,6 +53,27 @@
 //!   send to it through the network as leaves do (by hash, to the partition of their own place, or everywhere), and
 //!   the build side of `NOT IN` sends its null keys and a row of each batch to every partition. The other turns cut
 //!   as a cluster with a node of the build before. Variant `sql_chained_stage_loses_partition`.
+//!
+//! Lane SIM1 added:
+//!
+//! - the protocol gates (025 FR-043, FR-056): each turn's cluster may hold a node of the build before that just
+//!   joined (it speaks protocol 7 or 8 and may not have recorded it yet) and a node of this build that just started
+//!   (nothing recorded yet). The gates are the node's rule (`teseladb_sqlexec::gates`): a statement is refused unless
+//!   every node recorded the SQL frames, and the cut is the build before's unless every node recorded chained stages.
+//!   A fragment or partition sent to a node that does not read it is a violation. Variant
+//!   `sql_gate_counts_unrecorded_nodes`.
+//! - chunk ends only where rows went (FR-046): a partition that gets the end of a chunk of an attempt it got no row of
+//!   is a violation, and one that misses the end of a chunk it got rows of stays short of them. Variant
+//!   `sql_chunk_end_skipped`.
+//! - cuts of keyed stages opened top-down (`keyed::opening::opening_order`, the coordinator's): each cut, numbered as
+//!   the coordinator numbers it, is opened against the nodes' routers, and a sender's first frame that reaches its
+//!   node before its receiver listens is a violation. Some cuts are opened again (FR-055) without a node of their
+//!   partitions that fell before any row reached the coordinator: its partitions move in turn to those left
+//!   (`keyed::opening::moved_partitions`), with stage-to-stage exchanges, and nothing more runs on it. Variant
+//!   `sql_open_bottom_up`.
+//! - a share of hash joins under tiny limits (module `join_spill`).
+
+mod join_spill;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -70,6 +91,8 @@ use teseladb_sqlexec::exchange::{
 use teseladb_sqlexec::fragment::{ExprSpec, FragmentSpec, OutKind, OutSpec};
 use teseladb_sqlexec::fragment_expr::node_functions;
 use teseladb_sqlexec::fragment_plan::{fragment_operators, read_schema};
+use teseladb_sqlexec::gates::every_node_at_least;
+use teseladb_sqlexec::keyed::opening::{Feed, OpenStep, Shape, moved_partitions, opening_order};
 use teseladb_sqlexec::keyed::{
     KeyedCut, KeyedInput, input_schema, resolve_local, resolve_stage_local, stage_operators,
 };
@@ -129,6 +152,18 @@ const CHAINS: f64 = 0.7;
 const CHAINED_SHARE: f64 = 0.35;
 /// The chance that a row of `d` has no group: the build side of `NOT IN` then holds a null key.
 const NULL_GROUP: f64 = 0.15;
+/// The share of client turns that run a hash join under a tiny limit ([`join_spill`]) instead of a statement.
+const JOIN_SPILL: f64 = 0.12;
+/// The protocols of the SQL frames and of chained keyed stages (`teseladb_io::peer`).
+const SQL_FRAMES: u16 = 8;
+const STAGE_CHAINS: u16 = 9;
+/// The chance that a node of the build before just joined the turn's cluster (protocol 7 or 8), and that a node of
+/// this build just started; either may not have recorded its versions in Group 0 yet.
+const OLD_JOINED: f64 = 0.15;
+const JUST_STARTED: f64 = 0.2;
+/// The chance that a node running partitions of a keyed cut falls before any row of the cut reached the coordinator,
+/// which then opens the whole cut again on the partitions left (FR-055).
+const REOPEN: f64 = 0.25;
 /// Statements whose plan has keyed stages fed by keyed stages when the cluster reads them (025 FR-043): an
 /// aggregation over a join, a join over an aggregation, and `NOT IN` (a null-aware anti join spread by key, its build
 /// side's null keys sent to every partition).
@@ -167,6 +202,11 @@ pub struct SqlExchange {
     orphaned: u64,
     /// What the exchanges went through, over every statement.
     seen: Seen,
+    /// Hash joins run under a tiny limit against the same join without one ([`join_spill`]), and those that spilled.
+    joins_checked: u64,
+    joins_spilled: u64,
+    /// Statements refused because a node did not record that it reads the SQL frames.
+    refused: u64,
     /// The first violation.
     failed: Option<Violation>,
 }
@@ -206,7 +246,16 @@ impl SqlExchange {
         } else {
             statement(w).sql
         };
-        let chains = w.rng.chance(CHAINS);
+        // The gates read what each node recorded in Group 0 (`teseladb_sqlexec::gates`, the node's own rule); a turn
+        // whose cluster does not read the SQL frames refuses the statement, and one whose cluster does not read
+        // chained stages cuts as a cluster with a node of the build before.
+        let versions = Versions::draw(w, nodes);
+        if !every_node_at_least(versions.recorded.iter().copied(), SQL_FRAMES) {
+            self.refused += 1;
+            return;
+        }
+        let chains = w.rng.chance(CHAINS)
+            && every_node_at_least(versions.recorded.iter().copied(), STAGE_CHAINS);
         let analyze = w.rng.chance(ANALYZE);
         let partitions = w.rng.range(2, 5) as u32;
         let chunk_rows = w.rng.range(1, 4) as usize;
@@ -246,6 +295,8 @@ impl SqlExchange {
             now,
             analyze,
             chains,
+            old: versions.old,
+            lost_node: None,
             next_exchange: 0,
             next_sender: 0,
             outcome: None,
@@ -283,6 +334,39 @@ impl SqlExchange {
                 }
             }
         }
+    }
+}
+
+/// What the nodes of a turn's cluster speak and what they recorded of it in Group 0.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Versions {
+    /// The protocol each node recorded, `None` for one that recorded nothing yet.
+    recorded: Vec<Option<u16>>,
+    /// A node of the build before that joined, and the protocol it really speaks.
+    old: Option<(u32, u16)>,
+}
+
+impl Versions {
+    /// The cluster of `nodes` nodes of a turn: every node of this build recorded its protocol, but now and then a
+    /// node of the build before just joined (it may have recorded its own protocol or nothing yet) and a node of this
+    /// build just started (nothing recorded yet). The coordinator's node is of this build.
+    fn draw(w: &mut World, nodes: u32) -> Versions {
+        let count = nodes.max(1) as usize;
+        let mut recorded = vec![Some(STAGE_CHAINS); count];
+        let mut old = None;
+        if count > 1 && w.rng.chance(OLD_JOINED) {
+            let node = 1 + w.rng.below(count - 1);
+            let real = if w.rng.chance(0.5) { SQL_FRAMES } else { SQL_FRAMES - 1 };
+            recorded[node] = w.rng.chance(0.5).then_some(real);
+            old = Some((node as u32, real));
+        }
+        if w.rng.chance(JUST_STARTED) {
+            let node = w.rng.below(count);
+            if old.is_none_or(|(o, _)| o as usize != node) {
+                recorded[node] = None;
+            }
+        }
+        Versions { recorded, old }
     }
 }
 
@@ -355,6 +439,11 @@ struct Spread<'a> {
     analyze: bool,
     /// Every node of the turn's cluster reads chained keyed stages.
     chains: bool,
+    /// A node of the build before in the turn's cluster, and the protocol it speaks: it must never be sent what it
+    /// does not read.
+    old: Option<(u32, u16)>,
+    /// The node a keyed cut was opened again without (it fell): nothing more runs there.
+    lost_node: Option<u32>,
     next_exchange: u32,
     next_sender: u32,
     outcome: Option<Outcome>,
@@ -390,10 +479,18 @@ struct Seen {
     chained: u64,
     /// Exchanges whose senders sent the build side of `NOT IN` by key, null keys to every partition.
     null_aware: u64,
+    /// Chunk-end marks that reached a partition, each after rows of its chunk there.
+    chunk_marks: u64,
+    /// Cuts of keyed stages whose opening order was checked, and cuts opened again without a fallen node.
+    openings: u64,
+    reopened: u64,
 }
 
 impl Seen {
     fn add(&mut self, other: &Seen) {
+        self.chunk_marks += other.chunk_marks;
+        self.openings += other.openings;
+        self.reopened += other.reopened;
         self.retries += other.retries;
         self.late_frames += other.late_frames;
         self.overtaken += other.overtaken;
@@ -485,6 +582,8 @@ struct Flow {
     newest: BTreeMap<(usize, u32), u8>,
     /// The order of the last batch frame that reached each partition.
     last_arrival: BTreeMap<usize, u64>,
+    /// The chunks of each attempt of each sender a partition got rows of, by (sender, attempt, partition, chunk).
+    rows_of: BTreeSet<(u32, u8, usize, u32)>,
     runs: Vec<Running>,
 }
 
@@ -622,6 +721,20 @@ impl Spread<'_> {
     /// sending as its spec's `out` says, a local exchange to the partition of its own place). What each partition
     /// gives, in chunks, with the schema it gives.
     fn run_stage(&mut self, cut: &KeyedCut) -> SqlResult<(Vec<Vec<RecordBatch>>, SchemaRef)> {
+        // A partition's specification goes to its node: one of the build before reads stages over leaves that send to
+        // the coordinator (protocol 8), never a chained one (protocol 9, `CHAINED_SPEC_VERSION`).
+        if let Some((old, real)) = self.old
+            && cut.partitions.iter().any(|&(node, _)| node == old)
+        {
+            let chained = cut.inputs.iter().any(|input| matches!(input, KeyedInput::Stage(_)))
+                || cut.stage.out.kind != OutKind::Gather
+                || !cut.stage.post.is_empty();
+            if real < SQL_FRAMES || (chained && real < STAGE_CHAINS) {
+                return self.fail_with(Outcome::Broken(format!(
+                    "a keyed stage (chained: {chained}) was opened on node {old}, which speaks protocol {real}"
+                )));
+            }
+        }
         let partitions = cut.partitions.len();
         let mut stage = cut.stage.clone();
         let functions = node_functions();
@@ -732,7 +845,7 @@ impl Spread<'_> {
             .map(|index| Running {
                 sender: first + index,
                 attempt: 0,
-                node: index % self.nodes,
+                node: self.first_node(index),
                 out: None,
                 next_chunk: 0,
                 finished: false,
@@ -741,12 +854,14 @@ impl Spread<'_> {
                 done: false,
             })
             .collect();
+        // A node a cut was opened again without fell before this exchange: the statement lost it.
+        let fallen: BTreeSet<u32> = self.lost_node.into_iter().collect();
         let mut flow = Flow {
             exchange,
             first,
             kinds,
-            lost: BTreeSet::new(),
-            dead: BTreeSet::new(),
+            lost: fallen.clone(),
+            dead: fallen,
             coordinator_lost: false,
             released: BTreeSet::new(),
             schema: Rc::clone(schema),
@@ -758,6 +873,7 @@ impl Spread<'_> {
             lines: BTreeMap::new(),
             newest: BTreeMap::new(),
             last_arrival: BTreeMap::new(),
+            rows_of: BTreeSet::new(),
             runs,
         };
         if self.w.rng.chance(COORDINATOR_LOSS) {
@@ -843,6 +959,17 @@ impl Spread<'_> {
             };
             flow.runs[index].node = node;
             self.seen.retries += 1;
+        }
+        // The fragment's frame goes to its node: one of the build before must read the SQL frames.
+        if let Some((old, real)) = self.old
+            && old == flow.runs[index].node
+            && real < SQL_FRAMES
+        {
+            return Err(Outcome::Broken(format!(
+                "sender {} of exchange {} sent to node {old}, which speaks protocol {real} and does not read the \
+                 SQL frames",
+                flow.runs[index].sender, flow.exchange
+            )));
         }
         let run = &mut flow.runs[index];
         run.attempt += 1;
@@ -1088,6 +1215,20 @@ impl Spread<'_> {
             return Ok(());
         }
         let sender = frame.sender;
+        // A chunk's end goes only where rows of the chunk went (FR-046): its line brings the rows before it.
+        let chunk = (sender, frame.attempt, partition, frame.chunk);
+        if !frame.bytes.is_empty() {
+            flow.rows_of.insert(chunk);
+        } else if frame.last_of_chunk && !frame.last_of_sender {
+            if !flow.rows_of.contains(&chunk) {
+                return Err(Outcome::Broken(format!(
+                    "partition {partition} of exchange {} got the end of chunk {} of sender {sender} (attempt {}) \
+                     without any of its rows",
+                    flow.exchange, frame.chunk, frame.attempt
+                )));
+            }
+            self.seen.chunk_marks += 1;
+        }
         if let Some(index) = flow.index(sender)
             && frame.attempt < flow.runs[index].attempt
         {
@@ -1240,6 +1381,32 @@ impl LeafFactory for Spread<'_> {
     }
 
     fn gather_keyed(&mut self, cut: &KeyedCut) -> SqlResult<Box<dyn Operator>> {
+        if let Err(detail) = self.check_opening(cut) {
+            return self.fail_with(Outcome::Broken(detail));
+        }
+        // A node of the cut's partitions falls before any of its rows reached the coordinator: the cut opens again,
+        // with fresh numbers, on the partitions left; nothing of the first opening counts.
+        let reopened = match self.w.rng.chance(REOPEN) {
+            true => self.reopen_cut(cut),
+            false => None,
+        };
+        let Some((moved, lost)) = reopened else { return self.gather_cut(cut) };
+        self.seen.reopened += 1;
+        if let Err(detail) = self.check_opening(&moved) {
+            return self.fail_with(Outcome::Broken(detail));
+        }
+        let partitions = std::mem::replace(&mut self.partitions, moved.partitions.clone());
+        self.lost_node = Some(lost);
+        let gathered = self.gather_cut(&moved);
+        self.partitions = partitions;
+        self.lost_node = None;
+        gathered
+    }
+}
+
+impl Spread<'_> {
+    /// Runs the keyed cut `cut` and gathers what its last stage gives at the coordinator.
+    fn gather_cut(&mut self, cut: &KeyedCut) -> SqlResult<Box<dyn Operator>> {
         let (given, _) = self.run_stage(cut)?;
         let given: Vec<Vec<RecordBatch>> = given
             .iter()
@@ -1256,6 +1423,116 @@ impl LeafFactory for Spread<'_> {
                 Ok(Box::new(BatchSource::new(Rc::clone(&cut.schema), parts.remove(0))))
             }
             Err(outcome) => self.fail_with(outcome),
+        }
+    }
+
+    /// The node the first attempt of the sender at `index` runs on: its range's, or, when that node fell, another
+    /// (the range's leader now).
+    fn first_node(&self, index: u32) -> u32 {
+        let nodes = self.nodes.max(1);
+        let node = index % nodes;
+        match self.lost_node {
+            Some(lost) if lost == node && nodes > 1 => (node + 1) % nodes,
+            _ => node,
+        }
+    }
+
+    /// `cut` opened again without a node of its partitions other than the coordinator's, which fell: its partitions
+    /// there moved in turn to those left (`keyed::opening::moved_partitions`, the coordinator's own), and that node.
+    fn reopen_cut(&mut self, cut: &KeyedCut) -> Option<(KeyedCut, u32)> {
+        let candidates: BTreeSet<u32> =
+            cut.partitions.iter().map(|&(node, _)| node).filter(|&node| node != 0).collect();
+        let candidates: Vec<u32> = candidates.into_iter().collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        let lost = candidates[self.w.rng.below(candidates.len())];
+        let moved = moved_partitions(&cut.partitions, |node| node == lost)?;
+        Some((cut.on_partitions(&moved), lost))
+    }
+
+    /// The numbers of the keyed stage `cut`, sending through `out`, as the coordinator gives them
+    /// (`Hub::number`): an exchange for each input in turn (a stage below numbered first), the fragments of each leaf
+    /// (one per range of its table), then its partitions.
+    fn shape_of(&self, cut: &KeyedCut, out: u32, next: &mut (u32, u32)) -> Shape {
+        let partitions = u32::try_from(cut.partitions.len()).unwrap_or(u32::MAX);
+        let mut inputs = Vec::with_capacity(cut.inputs.len());
+        for input in &cut.inputs {
+            let exchange = next.0;
+            next.0 += 1;
+            match input {
+                KeyedInput::Leaf(leaf) => {
+                    let ranges = self.tables.get(leaf.scan.table.table()).map_or(0, Vec::len);
+                    let senders = u32::try_from(ranges).unwrap_or(u32::MAX);
+                    let first = next.1;
+                    next.1 += senders;
+                    inputs.push((exchange, Feed::Leaf { first, senders }));
+                }
+                KeyedInput::Stage(below) => {
+                    let shape = self.shape_of(below, exchange, next);
+                    inputs.push((exchange, Feed::Stage(shape)));
+                }
+            }
+        }
+        let first_partition = next.1;
+        next.1 += partitions;
+        Shape { first_partition, partitions, out, inputs }
+    }
+
+    /// Opens `cut` in the coordinator's order (`keyed::opening::opening_order`) against the routers of the nodes: each
+    /// opening's receivers listen at once, and each sender it opens sends its first frame at once to every partition
+    /// it sends to. A first frame whose receiver does not listen yet waits on its node, which keeps only a few of a
+    /// statement and drops the rest: none may wait.
+    fn check_opening(&mut self, cut: &KeyedCut) -> Result<(), String> {
+        // Exchange 0 gathers at the coordinator, which listens before it opens anything.
+        let shape = self.shape_of(cut, 0, &mut (1, 0));
+        let mut stages: BTreeMap<u32, (Vec<u32>, u32)> = BTreeMap::new();
+        let mut receivers: BTreeMap<u32, u32> = BTreeMap::from([(0, 1)]);
+        collect_shape(&shape, &mut stages, &mut receivers);
+        let mut listening: BTreeSet<(u32, u32)> = BTreeSet::from([(0, 0)]);
+        let mut waited = 0;
+        for step in opening_order(&shape) {
+            let (senders, exchange) = match step {
+                OpenStep::Partitions { first, count } => {
+                    let (receives, out) = stages
+                        .get(&first)
+                        .cloned()
+                        .ok_or_else(|| format!("keyed stage {first} opened without its numbers"))?;
+                    for partition in 0..count {
+                        listening.extend(receives.iter().map(|&exchange| (exchange, partition)));
+                    }
+                    (count, out)
+                }
+                OpenStep::Leaves { count, exchange, .. } => (count, exchange),
+            };
+            let to = receivers.get(&exchange).copied().unwrap_or(0);
+            for _ in 0..senders {
+                waited += (0..to).filter(|&p| !listening.contains(&(exchange, p))).count();
+            }
+        }
+        self.seen.openings += 1;
+        if waited > 0 {
+            return Err(format!(
+                "{waited} first frames of a keyed cut reached their node before their receiver listened"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// By the first partition of each stage of `shape`: the exchanges it receives through and the one it sends through;
+/// and by exchange, how many partitions receive through it.
+fn collect_shape(
+    shape: &Shape,
+    stages: &mut BTreeMap<u32, (Vec<u32>, u32)>,
+    receivers: &mut BTreeMap<u32, u32>,
+) {
+    let receives = shape.inputs.iter().map(|(exchange, _)| *exchange).collect();
+    stages.insert(shape.first_partition, (receives, shape.out));
+    for (exchange, feed) in &shape.inputs {
+        receivers.insert(*exchange, shape.partitions);
+        if let Feed::Stage(below) = feed {
+            collect_shape(below, stages, receivers);
         }
     }
 }
@@ -1277,7 +1554,11 @@ impl Workload for SqlExchange {
 
     fn on_client(&mut self, w: &mut World, client: u32) {
         if self.failed.is_none() {
-            self.turn(w);
+            if w.rng.chance(JOIN_SPILL) {
+                self.join_spill(w);
+            } else {
+                self.turn(w);
+            }
         }
         Self::next_turn(w, client);
     }
@@ -1350,7 +1631,24 @@ mod tests {
         // spread by key with its build side's null keys sent everywhere.
         assert!(spread.seen.chained > 0, "{:?}", spread.seen);
         assert!(spread.seen.null_aware > 0, "{:?}", spread.seen);
+        // Chunk ends reached only partitions that got rows of their chunk, cuts opened top-down without a frame that
+        // waited, some opened again without a fallen node, and clusters with a node that recorded no protocol refused.
+        assert!(spread.seen.chunk_marks > 0 && spread.seen.openings > 0, "{:?}", spread.seen);
+        assert!(spread.seen.reopened > 0, "{:?}", spread.seen);
+        assert!(spread.refused > 0, "{}", spread.refused);
         assert_eq!(spread.finish(&mut w), Ok(()));
+    }
+
+    #[test]
+    fn a_node_of_the_build_before_that_recorded_nothing_keeps_both_gates_shut() {
+        let old = Versions {
+            recorded: vec![Some(STAGE_CHAINS), None, Some(STAGE_CHAINS)],
+            old: Some((1, 7)),
+        };
+        assert!(!every_node_at_least(old.recorded.iter().copied(), SQL_FRAMES));
+        let recorded = Versions { recorded: vec![Some(9), Some(8), Some(9)], old: Some((1, 8)) };
+        assert!(every_node_at_least(recorded.recorded.iter().copied(), SQL_FRAMES));
+        assert!(!every_node_at_least(recorded.recorded.iter().copied(), STAGE_CHAINS));
     }
 
     #[test]
@@ -1382,9 +1680,9 @@ mod tests {
             spread.turn(&mut w);
         }
         assert_eq!(spread.failed, None);
-        // Every statement is checked, ends retryably (its nodes died three times in a row) or lost its coordinator;
-        // none breaks.
-        assert_eq!(spread.checked + spread.retried_out + spread.orphaned, 100);
+        // Every statement is checked, ends retryably (its nodes died three times in a row), lost its coordinator or was
+        // refused by a cluster with a node that did not record the SQL frames; none breaks.
+        assert_eq!(spread.checked + spread.retried_out + spread.orphaned + spread.refused, 100);
         assert!(spread.checked > spread.retried_out, "{} {}", spread.checked, spread.retried_out);
     }
 

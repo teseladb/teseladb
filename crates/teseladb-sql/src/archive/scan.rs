@@ -597,7 +597,12 @@ impl ArchiveScan {
             })
             .collect();
         // A key the local part gives is taken from there (contracts/archive.md, «Lecturas»).
-        let held = self.local_held(key_column, &in_keys)?;
+        let mut held = self.local_held(key_column, &in_keys)?;
+        if cfg!(teseladb_bug = "archive_local_rewrite_loses") {
+            // Faulty variant (025 FR-064, lane SIM1): the file's row of a document written again locally over a
+            // released one is kept beside the local one; the simulator's `sql-archive` workload reads that key twice.
+            held.fill(false);
+        }
         let inside: BooleanArray = in_keys
             .iter()
             .zip(&held)

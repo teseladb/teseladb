@@ -314,17 +314,19 @@ pub fn stage_chains(sm: &Group0Sm) -> bool {
 /// does not pass: what it speaks is not known (a node of an older build may have joined), and a gate of the SQL
 /// frames opens only once every node said it reads them. A node records its versions on its first ticks with Group 0,
 /// so the gate stays shut only for that moment after a node starts or joins.
+/// The rule itself is `teseladb_sqlexec::gates::every_node_at_least`, which the simulator's `sql-exchange` workload runs
+/// too.
 fn protocols_at_least(sm: &Group0Sm, least: u16) -> bool {
-    sm.nodes.values().filter(|n| n.state != NodeState::Removed).all(|n| {
-        sm.settings.get(&key(n.id)).is_some_and(|v| {
-            let version = match RawDoc::from_bytes(v).ok().and_then(|d| d.get(PROTOCOL)) {
+    let recorded = sm.nodes.values().filter(|n| n.state != NodeState::Removed).map(|n| {
+        sm.settings.get(&key(n.id)).map(|v| {
+            match RawDoc::from_bytes(v).ok().and_then(|d| d.get(PROTOCOL)) {
                 Some(teseladb_bson::RawValue::Int64(p)) => u16::try_from(p).unwrap_or(0),
                 Some(teseladb_bson::RawValue::Int32(p)) => u16::try_from(p).unwrap_or(0),
                 _ => 0,
-            };
-            version >= least
+            }
         })
-    })
+    });
+    teseladb_sqlexec::gates::every_node_at_least(recorded, least)
 }
 
 /// The highest feature compatibility version every node that is not removed runs, if one runs

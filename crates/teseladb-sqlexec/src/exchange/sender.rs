@@ -286,6 +286,12 @@ impl ExchangeSender {
             if !self.outlets[partition].seq.contains_key(&chunk) {
                 continue;
             }
+            if cfg!(teseladb_bug = "sql_chunk_end_skipped") && partition + 1 == self.outlets.len() {
+                // Faulty variant (025 FR-046, lane SIM1): the last partition never gets the mark of a chunk it got
+                // rows of; the simulator's `sql-exchange` workload finds its receiver short of those rows.
+                self.outlets[partition].seq.remove(&chunk);
+                continue;
+            }
             self.frame(partition, chunk, Vec::new(), true, false);
             // The chunk is closed on this outlet: its sequence is not needed any more.
             self.outlets[partition].seq.remove(&chunk);

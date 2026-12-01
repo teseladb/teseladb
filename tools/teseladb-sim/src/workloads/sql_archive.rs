@@ -8,13 +8,20 @@
 //!   too);
 //! - a `Freeze` that raises the cut;
 //! - the archive job of the next window `[low, high)` under the cut: the documents of the window read at a mark are
-//!   written as an object to the store, the manifest takes its entry, and the range's `Release` notes the window at a
-//!   later mark (the store may be down: then the job writes nothing and tries again later);
+//!   written as an archive file (`teseladb_sql::archive::file::write_file`, the node's own writer) to the store, the
+//!   manifest takes its entry, and the range's `Release` notes the window at a later mark (the store may be down: then
+//!   the job writes nothing and tries again later);
 //! - the store going down or up;
+//! - a document written again locally over a released one, with a date above every cut (as an insert of its `_id`
+//!   with a date of now), and a delete of a local document: a document written again and deleted shows its file's
+//!   row again, as the MQL reads show it;
+//! - an object written again under its name (a store restored, a job that ran twice): the same documents, other
+//!   bytes, the manifest entry naming the new version;
 //! - a read of keys at a mark drawn from the whole history, before and after each `Release`: the local documents the
 //!   range does not hide (`Archive::hides`) and the rows of the files the read takes (`files_to_read`), filtered by
-//!   each file's keys. It must give each document visible at the mark once, with its version at the mark: the rows
-//!   the cluster gave (SC-010), checked by `sql_equivalence`.
+//!   each file's keys, a key the local side gives taken from there. It must give each document visible at the mark
+//!   once, with its version at the mark: the rows the cluster gave (SC-010), checked by `sql_equivalence`;
+//! - a SQL read of the same (lane SIM1, module `sql_reads`): see there.
 //!
 //! The faulty variant `archive_read_before_release` reads the files of windows released above the mark too: a read
 //! between a file's writing and its `Release` gets the window's documents twice.
@@ -38,15 +45,25 @@
 //! by the leader's look at the old version: a leader whose flag is down then fails the run. The real flag is checked
 //! to be up after every `Freeze` and every reopening that read a cut.
 
-use std::collections::BTreeMap;
+mod sql_reads;
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+
+use teseladb_bson::{Document, RawDoc, RawValue, Value};
+use teseladb_columns::datatypes::{DataType, Field, SchemaRef, TimeUnit};
 use teseladb_hlc::Hlc;
 use teseladb_meta::archive::{ArchiveRule, ArchiveState, ManifestEntry};
 use teseladb_meta::archive_keys::ArchiveKeys;
 use teseladb_objstore::client::{Op, Reply};
 use teseladb_raftlog::Completions;
 use teseladb_range::archive::{Archive, FIRST, Released, Span};
+use teseladb_sql::archive::file::{
+    ArchiveRow, Expected, FileHeader, FileLayout, WrittenFile, key_rows, write_file,
+};
 use teseladb_sql::archive::files_to_read;
+use teseladb_sql::archive::footers::FooterCache;
+use teseladb_sql::schema::{Source, SqlSchema};
 use teseladb_types::{Nanos, NodeId};
 
 use crate::checkers::Violation;
@@ -71,16 +88,23 @@ const KEY_LEN: usize = 32;
 /// The master keys the nodes start with, and the one of the cluster's PKI, which wraps the shared form.
 const MASTERS: [u64; NODES] = [0x0011_2233, 0x4455_6677, 0x8899_aabb];
 const PKI: u64 = 0x5157_0066;
+/// The bytes of the field `pad` of an archived document: random bytes, which a rewrite of the object draws again.
+const PAD: usize = 16;
+/// The tries at writing an object again with the same length (its footer then sits at the same offsets).
+const REWRITE_TRIES: usize = 32;
+/// The bytes of footers each node keeps for its SQL reads (small, so that some go out).
+const FOOTER_BYTES: usize = 256 * 1024;
 
 /// The keys a node took, by id.
 type Rings = BTreeMap<u16, [u8; KEY_LEN]>;
 
-/// A version of a document: the mark it was written at, its date and its number.
+/// A version of a document: the mark it was written at, its date and its number, or its delete.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Version {
     mark: u64,
     date: i64,
     n: i64,
+    deleted: bool,
 }
 
 /// A document as a read gives it: its key, date and number.
@@ -90,7 +114,9 @@ type Row = (Vec<u8>, i64, i64);
 #[derive(Debug)]
 pub struct SqlArchive {
     /// The versions of each document, oldest first.
-    docs: std::collections::BTreeMap<Vec<u8>, Vec<Version>>,
+    docs: BTreeMap<Vec<u8>, Vec<Version>>,
+    /// The version of each document a released file holds, with the mark of its window's `Release`.
+    released_rows: BTreeMap<Vec<u8>, (u64, Version)>,
     archive: Archive,
     manifest: ArchiveState,
     store: MemStore,
@@ -118,13 +144,22 @@ pub struct SqlArchive {
     in_use: [bool; NODES],
     /// Updates that would move a frozen document above the cut, refused by the leader's look at the old version.
     moves_refused: u64,
+    /// Documents written again over released ones, deletes, and objects written again with the same length.
+    rewrites: u64,
+    deletes: u64,
+    objects_rewritten: u64,
+    /// The footers each node keeps for its SQL reads (`teseladb_sql::archive::footers`), lost when it restarts.
+    footers: Vec<FooterCache<Rc<Vec<u8>>>>,
+    /// What the SQL reads went through.
+    sql: sql_reads::SqlSeen,
     failed: Option<Violation>,
 }
 
 impl Default for SqlArchive {
     fn default() -> SqlArchive {
         SqlArchive {
-            docs: std::collections::BTreeMap::new(),
+            docs: BTreeMap::new(),
+            released_rows: BTreeMap::new(),
             archive: Archive::default(),
             manifest: ArchiveState {
                 rule: Some(rule()),
@@ -146,6 +181,11 @@ impl Default for SqlArchive {
             old_key_reads: 0,
             in_use: [false; NODES],
             moves_refused: 0,
+            rewrites: 0,
+            deletes: 0,
+            objects_rewritten: 0,
+            footers: (0..NODES).map(|_| FooterCache::new(FOOTER_BYTES)).collect(),
+            sql: sql_reads::SqlSeen::default(),
             failed: None,
         }
     }
@@ -199,6 +239,9 @@ fn object_pad(key: &[u8; KEY_LEN], len: usize) -> Vec<u8> {
     pad(u64::from_le_bytes(seed), len)
 }
 
+/// The bytes a seal adds to its file: the id of its key.
+const SEAL_BYTES: u64 = 2;
+
 /// `plain` sealed with archive key `id`: the id, then the bytes under the key's pad.
 fn seal(id: u16, key: &[u8; KEY_LEN], plain: &[u8]) -> Vec<u8> {
     let mut out = id.to_be_bytes().to_vec();
@@ -231,6 +274,14 @@ fn key_of(i: u64) -> Vec<u8> {
     format!("k{i:04}").into_bytes()
 }
 
+/// The `_id` of the document of key `key`.
+fn id_of(key: &[u8]) -> i64 {
+    std::str::from_utf8(key.get(1..).unwrap_or_default())
+        .ok()
+        .and_then(|digits| digits.parse().ok())
+        .unwrap_or(-1)
+}
+
 fn hlc(mark: u64) -> Hlc {
     Hlc { physical: mark, logical: 0 }
 }
@@ -239,35 +290,68 @@ fn inside(span: &Span, key: &[u8]) -> bool {
     span.0.as_slice() <= key && (span.1.is_empty() || key < span.1.as_slice())
 }
 
-/// The version of a document a read at `mark` sees.
+/// The version of a document a read at `mark` sees locally, before the range hides it: none once deleted.
 fn visible(versions: &[Version], mark: u64) -> Option<Version> {
-    versions.iter().rev().find(|v| v.mark <= mark).copied()
+    versions.iter().rev().find(|v| v.mark <= mark).copied().filter(|v| !v.deleted)
 }
 
-/// The rows of an archived file: one line per document, `key,date,number`.
-fn encode(rows: &[Row]) -> Vec<u8> {
-    let mut out = String::new();
-    for (key, date, n) in rows {
-        out.push_str(&format!("{},{date},{n}\n", String::from_utf8_lossy(key)));
+/// The collection's table as the SQL sees it: `_id`, the rule's date, the number (and `_doc`).
+fn table() -> SchemaRef {
+    let fields = vec![
+        Field::new("_id", DataType::Int64, false),
+        Field::new(FIELD, DataType::Timestamp(TimeUnit::Millisecond, None), true),
+        Field::new("n", DataType::Int64, true),
+    ];
+    Rc::new(SqlSchema::new(fields, Source::Declared).table_schema())
+}
+
+/// The document of `_id` `id` with date `date`, number `n` and the bytes `pad`.
+fn document(id: i64, date: i64, n: i64, pad: &[u8]) -> Result<Vec<u8>, String> {
+    Document::new()
+        .with("_id", id)
+        .with(FIELD, Value::DateTime(date))
+        .with("n", n)
+        .with("pad", Value::Binary { subtype: 0, bytes: pad.to_vec() })
+        .to_bytes()
+        .map_err(|e| format!("a document: {e:?}"))
+}
+
+/// The date and number of an archived document.
+fn date_and_number(doc: &[u8]) -> Result<(i64, i64), String> {
+    let raw = RawDoc::from_bytes(doc).map_err(|e| format!("an archived document: {e:?}"))?;
+    match (raw.get(FIELD), raw.get("n")) {
+        (Some(RawValue::DateTime(date)), Some(RawValue::Int64(n))) => Ok((date, n)),
+        other => Err(format!("an archived document without its date and number: {other:?}")),
     }
-    out.into_bytes()
 }
 
-/// The rows [`encode`] wrote.
-fn decode(bytes: &[u8]) -> Result<Vec<Row>, String> {
-    let text = std::str::from_utf8(bytes).map_err(|e| format!("an archived file: {e}"))?;
-    text.lines()
-        .map(|line| {
-            let mut parts = line.split(',');
-            let (Some(key), Some(date), Some(n), None) =
-                (parts.next(), parts.next(), parts.next(), parts.next())
-            else {
-                return Err(format!("an archived row: {line}"));
-            };
-            let number = |s: &str| s.parse::<i64>().map_err(|e| format!("{line}: {e}"));
-            Ok((key.as_bytes().to_vec(), number(date)?, number(n)?))
-        })
-        .collect()
+/// How the archive file of entry `entry` is cut into row groups and pages: small, and not the same for every file.
+fn layout_of(entry: u64) -> FileLayout {
+    FileLayout { row_group_rows: 2 + (entry % 4) as usize, page_rows: 2 }
+}
+
+/// The archive file of `rows` (key, date, number) read at `mark`, each document with a pad drawn from `w`.
+fn archive_file(
+    w: &mut World,
+    rows: &[Row],
+    mark: u64,
+    layout: FileLayout,
+) -> Result<WrittenFile, String> {
+    let mut archived = Vec::with_capacity(rows.len());
+    for (key, date, n) in rows {
+        let mut bytes = [0u8; PAD];
+        w.rng.fill(&mut bytes);
+        archived
+            .push(ArchiveRow { key: key.clone(), doc: document(id_of(key), *date, *n, &bytes)? });
+    }
+    let header = FileHeader {
+        mark: hlc(mark),
+        span: collection(),
+        collection: 1,
+        schema_version: 0,
+        field: FIELD.into(),
+    };
+    write_file(&table(), &header, archived, layout).map_err(|e| format!("an archive file: {e}"))
 }
 
 impl SqlArchive {
@@ -289,16 +373,20 @@ impl SqlArchive {
 
     fn turn(&mut self, w: &mut World) {
         match w.rng.range(0, 100) {
-            0..=44 => self.write(w),
-            45..=52 => self.freeze(),
-            53..=67 => self.release(w),
-            68..=71 => {
+            0..=39 => self.write(w),
+            40..=47 => self.freeze(),
+            48..=61 => self.release(w),
+            62..=64 => {
                 self.down = !self.down;
                 self.store.set_down(self.down);
             }
-            72..=74 => self.rotate(w),
-            75..=76 => self.rebuild(w),
-            _ => self.read(w),
+            65..=66 => self.rotate(w),
+            67..=68 => self.rebuild(w),
+            69..=71 => self.rewrite_released(w),
+            72..=73 => self.delete(w),
+            74..=75 => self.rewrite_object(w),
+            76..=87 => self.read(w),
+            _ => self.sql_read(w),
         }
     }
 
@@ -378,9 +466,11 @@ impl SqlArchive {
     }
 
     /// Node `node`'s process starts again (MQLR row 12): it has noted no cut until it opens the range, whose archive
-    /// state it reads with the node's own `Archive::decode` (a range with a cut notes it there, as a snapshot does).
+    /// state it reads with the node's own `Archive::decode` (a range with a cut notes it there, as a snapshot does),
+    /// and it keeps no footer of its SQL reads.
     fn reopen(&mut self, node: usize) {
         self.in_use[node] = false;
+        self.footers[node] = FooterCache::new(FOOTER_BYTES);
         match Archive::decode(&self.archive.encode()) {
             Ok(reopened) if reopened != self.archive => {
                 self.fail(format!(
@@ -400,12 +490,14 @@ impl SqlArchive {
         }
     }
 
-    /// A write of a document, refused below the cut.
+    /// A write of a document, refused below the cut. A new document's date follows its key (as dates of ids that
+    /// grow with time), so the files' row groups hold neighbouring keys.
     fn write(&mut self, w: &mut World) {
-        let key = key_of(w.rng.range(0, KEYS));
+        let index = w.rng.range(0, KEYS);
+        let key = key_of(index);
         let date = match self.docs.get(&key).and_then(|versions| versions.last()) {
             Some(version) => version.date,
-            None => w.rng.range(0, DATES) as i64,
+            None => (index * (DATES / KEYS) + w.rng.range(0, DATES / KEYS)) as i64,
         };
         if let Some(cut) = self.cut.filter(|&cut| date < cut) {
             // Half the updates of a frozen document would move it above the cut: the replicas' check of the new
@@ -425,7 +517,61 @@ impl SqlArchive {
         }
         self.tick += 1;
         let n = w.rng.range(0, 1_000) as i64;
-        self.docs.entry(key).or_default().push(Version { mark: self.tick, date, n });
+        self.docs.entry(key).or_default().push(Version {
+            mark: self.tick,
+            date,
+            n,
+            deleted: false,
+        });
+    }
+
+    /// A document of a released window written again locally, with a date above every cut (an insert of its `_id`
+    /// with a date of now): both local and in a file, the local one wins.
+    fn rewrite_released(&mut self, w: &mut World) {
+        let read = hlc(self.tick);
+        let candidates: Vec<Vec<u8>> = self
+            .released_rows
+            .keys()
+            .filter(|key| {
+                let latest = self.docs.get(*key).and_then(|versions| versions.last());
+                latest.is_some_and(|v| v.deleted || self.archive.hides(key, v.date, read))
+            })
+            .cloned()
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        let key = candidates[w.rng.below(candidates.len())].clone();
+        self.tick += 1;
+        let date = (DATES + w.rng.range(0, 100)) as i64;
+        let n = w.rng.range(0, 1_000) as i64;
+        self.docs.entry(key).or_default().push(Version {
+            mark: self.tick,
+            date,
+            n,
+            deleted: false,
+        });
+        self.rewrites += 1;
+    }
+
+    /// A delete of a local document the cut does not freeze.
+    fn delete(&mut self, w: &mut World) {
+        let cut = self.cut.unwrap_or(i64::MIN);
+        let candidates: Vec<Vec<u8>> = self
+            .docs
+            .iter()
+            .filter(|(_, versions)| versions.last().is_some_and(|v| !v.deleted && v.date >= cut))
+            .map(|(key, _)| key.clone())
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        let key = candidates[w.rng.below(candidates.len())].clone();
+        let Some(date) = self.docs.get(&key).and_then(|v| v.last()).map(|v| v.date) else { return };
+        self.tick += 1;
+        let gone = Version { mark: self.tick, date, n: 0, deleted: true };
+        self.docs.entry(key).or_default().push(gone);
+        self.deletes += 1;
     }
 
     /// A `Freeze` that raises the cut.
@@ -469,10 +615,14 @@ impl SqlArchive {
             .map(|(key, v)| (key, v.date, v.n))
             .collect();
         let id = self.manifest.next_entry.max(1);
-        let object = format!("archive/c/{id}.rows");
+        let object = format!("archive/c/{id}.parquet.sealed");
+        let written = match archive_file(w, &rows, file_mark, layout_of(id)) {
+            Ok(written) => written,
+            Err(error) => return self.fail(error),
+        };
         // The job runs on a drawn node and seals the object with the cluster's current key.
         let node = w.rng.below(NODES);
-        let body = match self.seal_on(w, node, &encode(&rows)) {
+        let body = match self.seal_on(w, node, &written.bytes) {
             Ok(body) => body,
             Err(error) => return self.fail(error),
         };
@@ -493,8 +643,11 @@ impl SqlArchive {
                 window: (low, high),
                 mark: hlc(file_mark),
                 applied_at: hlc(self.tick),
-                rows: rows.len() as u64,
+                rows: written.rows,
                 bytes,
+                checksum: written.checksum,
+                min: written.min,
+                max: written.max,
                 released: true,
                 ..ManifestEntry::default()
             },
@@ -513,20 +666,101 @@ impl SqlArchive {
                 self.archive = archive;
                 self.released_to = high;
                 self.releases += 1;
+                for (key, date, n) in rows {
+                    let version = Version { mark: file_mark, date, n, deleted: false };
+                    self.released_rows.insert(key, (self.tick, version));
+                }
             }
             Err(refusal) => self.fail(format!("a Release of [{low}, {high}) refused: {refusal:?}")),
         }
     }
 
+    /// A released object written again under its name with the same documents and the same length (a store restored,
+    /// a job that ran twice): only their pads differ, so its checksum does, and its manifest entry names the new
+    /// version. Its footer sits at the same offsets as the old one's.
+    fn rewrite_object(&mut self, w: &mut World) {
+        if self.down || self.manifest.entries.is_empty() {
+            return;
+        }
+        let ids: Vec<u64> = self.manifest.entries.keys().copied().collect();
+        let id = ids[w.rng.below(ids.len())];
+        let Some(entry) = self.manifest.entries.get(&id).cloned() else { return };
+        let node = w.rng.below(NODES);
+        let rows = match self.object_rows(node, &entry) {
+            Ok(Some(rows)) => rows,
+            Ok(None) => return,
+            Err(error) => return self.fail(error),
+        };
+        let plain_len = entry.bytes.saturating_sub(SEAL_BYTES);
+        let mut again = None;
+        for _ in 0..REWRITE_TRIES {
+            match archive_file(w, &rows, entry.mark.physical, layout_of(id)) {
+                Ok(written)
+                    if written.bytes.len() as u64 == plain_len
+                        && written.checksum != entry.checksum =>
+                {
+                    again = Some(written);
+                    break;
+                }
+                Ok(_) => {}
+                Err(error) => return self.fail(error),
+            }
+        }
+        let Some(written) = again else { return };
+        let body = match self.seal_on(w, node, &written.bytes) {
+            Ok(body) => body,
+            Err(error) => return self.fail(error),
+        };
+        if body.len() as u64 != entry.bytes {
+            return;
+        }
+        if self.store.apply(&Op::Put { key: entry.object.clone(), body }).is_err() {
+            return;
+        }
+        if let Some(kept) = self.manifest.entries.get_mut(&id) {
+            kept.checksum = written.checksum;
+        }
+        self.objects_rewritten += 1;
+    }
+
+    /// The rows (key, date, number) of the object of `entry`, read on node `node` and checked against the entry;
+    /// `None` when the store is down.
+    fn object_rows(
+        &mut self,
+        node: usize,
+        entry: &ManifestEntry,
+    ) -> Result<Option<Vec<Row>>, String> {
+        let bytes = match self.store.apply(&Op::Get { key: entry.object.clone(), range: None }) {
+            Ok(Reply::Bytes(bytes)) => bytes,
+            Ok(other) => {
+                return Err(format!(
+                    "the object {} of entry {}: {other:?}",
+                    entry.object, entry.id
+                ));
+            }
+            Err(_) => return Ok(None),
+        };
+        let rings = self.take(node)?;
+        // Every released file opens on every node, whatever key sealed it and whatever master key the node has.
+        let (sealed_with, plain) = open(&rings, &bytes).map_err(|error| {
+            format!("the object {} of entry {} on node {node}: {error}", entry.object, entry.id)
+        })?;
+        if sealed_with < self.keys.current {
+            self.old_key_reads += 1;
+        }
+        let expected = Expected { rows: entry.rows, checksum: entry.checksum };
+        let rows = key_rows(&plain, expected)
+            .map_err(|e| format!("the object {} of entry {}: {e}", entry.object, entry.id))?;
+        rows.into_iter()
+            .map(|(key, doc)| date_and_number(&doc).map(|(date, n)| (key, date, n)))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
+    }
+
     /// A read of keys at a mark drawn from the whole history.
     fn read(&mut self, w: &mut World) {
         let mark = w.rng.range(0, self.tick + 1);
-        let first = w.rng.range(0, KEYS);
-        let last = w.rng.range(first, KEYS + 1);
-        let scan: Span = (
-            key_of(first),
-            if last == KEYS { collection().1 } else { key_of(last.max(first + 1)) },
-        );
+        let scan = draw_scan(w);
         let node = w.rng.below(NODES);
         match self.rows_at(mark, mark, &scan, node) {
             Ok(Some(got)) => {
@@ -540,9 +774,21 @@ impl SqlArchive {
         }
     }
 
+    /// The documents of `scan` a read at `mark` gives locally: the visible ones the range does not hide.
+    fn local_at(&self, mark: u64, scan: &Span) -> Vec<Row> {
+        let read = hlc(mark);
+        self.docs
+            .iter()
+            .filter(|(key, _)| inside(scan, key))
+            .filter_map(|(key, versions)| visible(versions, mark).map(|v| (key, v)))
+            .filter(|(key, v)| !self.archive.hides(key, v.date, read))
+            .map(|(key, v)| (key.clone(), v.date, v.n))
+            .collect()
+    }
+
     /// What a read of `scan` at `mark` on node `node` gives: the local documents not hidden and the rows of the files
     /// released at or below `files_at` (the read's own mark, but for the tests of a faulty read), each opened with
-    /// the key it names; `None` when the store is down.
+    /// the key it names, without the keys the local side gives; `None` when the store is down.
     fn rows_at(
         &mut self,
         mark: u64,
@@ -550,56 +796,58 @@ impl SqlArchive {
         scan: &Span,
         node: usize,
     ) -> Result<Option<Vec<Row>>, String> {
-        let read = hlc(mark);
-        let mut rows: Vec<Row> = self
-            .docs
-            .iter()
-            .filter(|(key, _)| inside(scan, key))
-            .filter_map(|(key, versions)| visible(versions, mark).map(|v| (key, v)))
-            .filter(|(key, v)| !self.archive.hides(key, v.date, read))
-            .map(|(key, v)| (key.clone(), v.date, v.n))
-            .collect();
+        let mut rows = self.local_at(mark, scan);
+        let local: BTreeSet<Vec<u8>> = rows.iter().map(|(key, _, _)| key.clone()).collect();
         let files =
             files_to_read(Some(&rule()), &self.archive, &self.manifest, hlc(files_at), scan)
                 .map_err(|error| format!("the files of a read at {mark}: {error}"))?;
-        let rings = if files.is_empty() { Rings::new() } else { self.take(node)? };
         for file in files {
-            let bytes = match self.store.apply(&Op::Get { key: file.object.clone(), range: None }) {
-                Ok(Reply::Bytes(bytes)) => bytes,
-                Ok(other) => {
-                    return Err(format!(
-                        "the object {} of entry {}: {other:?}",
-                        file.object, file.entry
-                    ));
-                }
+            let entry = self
+                .manifest
+                .entries
+                .get(&file.entry)
+                .cloned()
+                .ok_or_else(|| format!("no manifest entry {}", file.entry))?;
+            let Some(file_rows) = self.object_rows(node, &entry)? else {
                 // An outage: the read fails with an error worth a retry.
-                Err(_) => return Ok(None),
+                return Ok(None);
             };
-            // Every released file opens on every node, whatever key sealed it and whatever master key the node has.
-            let (sealed_with, plain) = open(&rings, &bytes).map_err(|error| {
-                format!(
-                    "the object {} of entry {} on node {node}: {error}",
-                    file.object, file.entry
-                )
-            })?;
-            if sealed_with < self.keys.current {
-                self.old_key_reads += 1;
-            }
-            rows.extend(decode(&plain)?.into_iter().filter(|(key, _, _)| inside(&file.keys, key)));
+            rows.extend(
+                file_rows
+                    .into_iter()
+                    .filter(|(key, _, _)| inside(&file.keys, key) && !local.contains(key)),
+            );
         }
         Ok(Some(rows))
     }
 
-    /// The documents of `scan` the cluster gives at `mark`, each once.
+    /// The documents of `scan` the cluster gives at `mark`, each once: the local version when the range does not hide
+    /// it, else the version a file released at or below the mark holds (a document written again and deleted shows
+    /// its file's row again).
     fn want(&self, mark: u64, scan: &Span) -> Vec<Row> {
+        let read = hlc(mark);
         self.docs
             .iter()
             .filter(|(key, _)| inside(scan, key))
             .filter_map(|(key, versions)| {
-                visible(versions, mark).map(|v| (key.clone(), v.date, v.n))
+                let local =
+                    visible(versions, mark).filter(|v| !self.archive.hides(key, v.date, read));
+                let released = self
+                    .released_rows
+                    .get(key)
+                    .filter(|(released_at, _)| *released_at <= mark)
+                    .map(|(_, v)| *v);
+                local.or(released).map(|v| (key.clone(), v.date, v.n))
             })
             .collect()
     }
+}
+
+/// The keys of a read: from a drawn key to a drawn key or the collection's end.
+fn draw_scan(w: &mut World) -> Span {
+    let first = w.rng.range(0, KEYS);
+    let last = w.rng.range(first, KEYS + 1);
+    (key_of(first), if last == KEYS { collection().1 } else { key_of(last.max(first + 1)) })
 }
 
 /// Whether a read gave the documents the cluster gives, each once.
@@ -660,12 +908,13 @@ impl Workload for SqlArchive {
         if let Some(v) = self.failed.clone() {
             return Err(v);
         }
-        if self.reads == 0 {
+        if self.reads == 0 || self.sql.checked == 0 {
             return Err(Violation::liveness(
                 CHECKER,
                 format!(
-                    "no read of the archive was checked ({} stopped by the store's outage)",
-                    self.retried
+                    "no read of the archive was checked ({} reads and {} SQL reads; {} and {} stopped by the \
+                     store's outage or a node)",
+                    self.reads, self.sql.checked, self.retried, self.sql.retried
                 ),
             ));
         }
@@ -697,6 +946,13 @@ mod tests {
         );
         assert!(archive.old_key_reads > 0, "{}", archive.old_key_reads);
         assert!(archive.moves_refused > 0, "{}", archive.moves_refused);
+        // Documents were written again over released ones and deleted.
+        assert!(
+            archive.rewrites > 0 && archive.deletes > 0,
+            "{} {}",
+            archive.rewrites,
+            archive.deletes
+        );
         assert_eq!(archive.finish(&mut w), Ok(()));
     }
 
@@ -712,16 +968,23 @@ mod tests {
         assert_eq!(archive.failed, None);
     }
 
-    #[test]
-    fn a_file_read_before_its_release_gives_the_documents_of_its_window_twice() {
-        let mut w = World::new(11, 1, 1, false);
+    /// Ten documents dated `0, 10, ..., 90`, a `Freeze` to 100.
+    fn frozen() -> SqlArchive {
         let mut archive = SqlArchive::default();
         for i in 0..10 {
             archive.tick += 1;
-            let version = Version { mark: archive.tick, date: (i * 10) as i64, n: i as i64 };
+            let version =
+                Version { mark: archive.tick, date: (i * 10) as i64, n: i as i64, deleted: false };
             archive.docs.insert(key_of(i), vec![version]);
         }
         archive.freeze();
+        archive
+    }
+
+    #[test]
+    fn a_file_read_before_its_release_gives_the_documents_of_its_window_twice() {
+        let mut w = World::new(11, 1, 1, false);
+        let mut archive = frozen();
         let before_release = archive.tick + 1;
         archive.release(&mut w);
         assert_eq!(archive.releases, 1);
@@ -741,6 +1004,45 @@ mod tests {
         let at = archive.tick;
         let after = archive.rows_at(at, at, &scan, 2).expect("rows").expect("up");
         assert_eq!(check(after, archive.want(at, &scan), at, &scan), Ok(()));
+    }
+
+    #[test]
+    fn a_document_written_again_over_a_released_one_wins_and_once_deleted_shows_its_file_row_again()
+    {
+        let mut w = World::new(17, 1, 1, false);
+        let mut archive = frozen();
+        while archive.releases == 0 || archive.released_to < 100 {
+            archive.release(&mut w);
+        }
+        let scan = collection();
+        let released_at = archive.tick;
+        archive.rewrite_released(&mut w);
+        assert_eq!(archive.rewrites, 1);
+        let rewritten_at = archive.tick;
+        let (key, rewrite) = archive
+            .docs
+            .iter()
+            .find(|(_, versions)| versions.len() == 2)
+            .map(|(key, versions)| (key.clone(), versions[1]))
+            .expect("a document written again");
+        let at = archive.rows_at(rewritten_at, rewritten_at, &scan, 0).expect("rows").expect("up");
+        assert_eq!(
+            check(at.clone(), archive.want(rewritten_at, &scan), rewritten_at, &scan),
+            Ok(())
+        );
+        assert!(at.contains(&(key.clone(), rewrite.date, rewrite.n)), "the local one wins");
+        // Deleted: the file's row shows again.
+        archive.tick += 1;
+        let gone = Version { mark: archive.tick, date: rewrite.date, n: 0, deleted: true };
+        archive.docs.entry(key.clone()).or_default().push(gone);
+        let deleted_at = archive.tick;
+        let after = archive.rows_at(deleted_at, deleted_at, &scan, 1).expect("rows").expect("up");
+        assert_eq!(
+            check(after.clone(), archive.want(deleted_at, &scan), deleted_at, &scan),
+            Ok(())
+        );
+        assert!(after.iter().any(|(k, date, _)| *k == key && *date < 100), "the file's row");
+        assert!(released_at < rewritten_at);
     }
 
     #[test]
@@ -778,5 +1080,12 @@ mod tests {
         assert_eq!(unwrap(MASTERS[0], &wrap(MASTERS[0], &key)), Some(key));
         assert_eq!(unwrap(MASTERS[1], &wrap(MASTERS[0], &key)), None);
         assert_eq!(unwrap(PKI, &[]), None);
+    }
+
+    #[test]
+    fn an_archived_document_reads_back_its_date_and_number() {
+        let doc = document(12, 340, -5, &[9; PAD]).expect("a document");
+        assert_eq!(date_and_number(&doc), Ok((340, -5)));
+        assert_eq!(id_of(&key_of(12)), 12);
     }
 }

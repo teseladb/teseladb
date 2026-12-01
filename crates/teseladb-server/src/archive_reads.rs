@@ -112,87 +112,22 @@ const MOST_OPENED: usize = 4096;
 /// An object of the store as its manifest entry names it: its bytes in the store and the checksum of its documents.
 /// An object written again under the same name (a store restored, a job that ran twice) has another checksum or
 /// length, so nothing kept of the old one is taken for it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Stored {
-    /// The object's bytes in the store: a sealed object is longer than its file.
-    pub bytes: u64,
-    /// The checksum of its documents, as the manifest has it.
-    pub checksum: u64,
-}
+pub use teseladb_sql::archive::footers::ObjectVersion as Stored;
 
-impl Stored {
-    /// The object of `file`, a manifest's released entry.
-    #[must_use]
-    pub fn of(file: &ReleasedFile) -> Stored {
-        Stored { bytes: file.bytes, checksum: file.checksum }
-    }
+/// The object of `file`, a manifest's released entry.
+#[must_use]
+pub fn stored_of(file: &ReleasedFile) -> Stored {
+    Stored { bytes: file.bytes, checksum: file.checksum }
 }
-
-/// The key of a kept range: the object, which of its versions, where the range starts and its length.
-type FooterKey = (String, Stored, u64, u32);
 
 /// The byte ranges of files' footers and page indexes the node read, by object and version, offset and length,
-/// least recently used first out.
-#[derive(Default)]
-struct Footers {
-    ranges: HashMap<FooterKey, (Arc<Vec<u8>>, u64)>,
-    bytes: usize,
-    tick: u64,
-    hits: u64,
-    misses: u64,
-}
+/// least recently used first out past [`FOOTER_CACHE_BYTES`] (`teseladb_sql::archive::footers`, which the
+/// simulator's `sql-archive` workload runs too).
+type Footers = teseladb_sql::archive::footers::FooterCache<Arc<Vec<u8>>>;
 
-impl Footers {
-    fn get(&mut self, key: &FooterKey) -> Option<Arc<Vec<u8>>> {
-        self.tick += 1;
-        let tick = self.tick;
-        match self.ranges.get_mut(key) {
-            Some((bytes, used)) => {
-                *used = tick;
-                self.hits += 1;
-                Some(Arc::clone(bytes))
-            }
-            None => {
-                self.misses += 1;
-                None
-            }
-        }
-    }
-
-    fn put(&mut self, key: FooterKey, bytes: Arc<Vec<u8>>) {
-        if bytes.len() > FOOTER_CACHE_BYTES {
-            return;
-        }
-        self.tick += 1;
-        self.bytes += bytes.len();
-        if let Some((old, _)) = self.ranges.insert(key, (bytes, self.tick)) {
-            self.bytes -= old.len();
-        }
-        while self.bytes > FOOTER_CACHE_BYTES {
-            let Some(oldest) =
-                self.ranges.iter().min_by_key(|(_, (_, used))| *used).map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            if let Some((gone, _)) = self.ranges.remove(&oldest) {
-                self.bytes -= gone.len();
-            }
-        }
-    }
-
-    /// Drops the ranges of the objects `forgotten` says. The counters of hits and misses go on: `serverStatus`
-    /// shows them since the process started.
-    fn drop_objects(&mut self, forgotten: impl Fn(&str) -> bool) {
-        let mut freed = 0;
-        self.ranges.retain(|(object, ..), (bytes, _)| {
-            let keep = !forgotten(object);
-            if !keep {
-                freed += bytes.len();
-            }
-            keep
-        });
-        self.bytes = self.bytes.saturating_sub(freed);
-    }
+/// An empty cache of footers of [`FOOTER_CACHE_BYTES`].
+fn footers() -> Footers {
+    Footers::new(FOOTER_CACHE_BYTES)
 }
 
 /// The seal of an object as the node opened it: `None` for an object in clear.
@@ -268,7 +203,7 @@ impl ArchiveFiles {
         let files = Arc::new(ArchiveFiles {
             config,
             kept: Mutex::new(Kept::default()),
-            footers: Mutex::new(Footers::default()),
+            footers: Mutex::new(footers()),
             seals: Mutex::new(Seals::default()),
             idle: Mutex::new(Vec::new()),
             opened: AtomicU64::new(0),
@@ -540,11 +475,11 @@ impl ArchiveFiles {
         let f = lock_footers(&self.footers);
         let n = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
         teseladb_bson::Document::new()
-            .with("entries", n(f.ranges.len() as u64))
-            .with("bytes", n(f.bytes as u64))
-            .with("limitBytes", n(FOOTER_CACHE_BYTES as u64))
-            .with("hits", n(f.hits))
-            .with("misses", n(f.misses))
+            .with("entries", n(f.entries() as u64))
+            .with("bytes", n(f.bytes() as u64))
+            .with("limitBytes", n(f.limit() as u64))
+            .with("hits", n(f.hits()))
+            .with("misses", n(f.misses()))
     }
 
     /// The rows of the object of `file`, in key order, once the object is checked against the
@@ -660,7 +595,7 @@ mod tests {
             .unwrap();
         let files =
             ArchiveFiles::new(ArchiveConfig { url: url.clone(), ..ArchiveConfig::default() });
-        let stored = Stored::of(&released("c/1/pooled.parquet", &written));
+        let stored = stored_of(&released("c/1/pooled.parquet", &written));
 
         for offset in 0..10_u64 {
             let bytes = files.range("c/1/pooled.parquet", (offset, 4), stored, false).unwrap();
@@ -812,14 +747,14 @@ mod tests {
             }
         }
         let kept = |files: &ArchiveFiles, object: &str| {
-            lock_footers(&files.footers).ranges.contains_key(&(object.to_owned(), version, 0, 1))
+            lock_footers(&files.footers).contains(&(object.to_owned(), version, 0, 1))
         };
 
         forget_objects(&a, &["x".to_owned()]);
 
         assert!(!kept(&one, "x") && kept(&one, "y"), "only the object forgotten");
         assert!(kept(&two, "x") && kept(&two, "y"), "another store keeps its own");
-        assert_eq!(lock_footers(&one.footers).bytes, 1);
+        assert_eq!(lock_footers(&one.footers).bytes(), 1);
 
         forget_store(&a);
 
@@ -829,7 +764,7 @@ mod tests {
 
     #[test]
     fn a_footer_dropped_keeps_the_counters_of_hits_and_misses() {
-        let mut footers = Footers::default();
+        let mut footers = footers();
         let key = (String::from("o"), Stored { bytes: 1, checksum: 1 }, 0_u64, 1_u32);
         footers.put(key.clone(), Arc::new(vec![1]));
         assert!(footers.get(&key).is_some());
@@ -837,12 +772,12 @@ mod tests {
         footers.drop_objects(|_| true);
 
         assert!(footers.get(&key).is_none());
-        assert_eq!((footers.hits, footers.misses, footers.bytes), (1, 1, 0));
+        assert_eq!((footers.hits(), footers.misses(), footers.bytes()), (1, 1, 0));
     }
 
     #[test]
     fn the_footers_kept_go_least_recently_used_first_past_their_bytes() {
-        let mut footers = Footers::default();
+        let mut footers = footers();
         let third = FOOTER_CACHE_BYTES / 3 + 1;
         let key = |n: u64| (format!("o{n}"), Stored { bytes: n, checksum: n }, n, 1_u32);
         footers.put(key(1), Arc::new(vec![1; third]));
@@ -850,10 +785,10 @@ mod tests {
         // The first is used again: the second is the least recently used.
         assert!(footers.get(&key(1)).is_some());
         footers.put(key(3), Arc::new(vec![3; third]));
-        assert!(footers.bytes <= FOOTER_CACHE_BYTES);
+        assert!(footers.bytes() <= FOOTER_CACHE_BYTES);
         assert!(footers.get(&key(2)).is_none(), "the least recently used went out");
         assert!(footers.get(&key(1)).is_some() && footers.get(&key(3)).is_some());
-        assert_eq!((footers.hits, footers.misses), (3, 1));
+        assert_eq!((footers.hits(), footers.misses()), (3, 1));
         // A range larger than the whole cache is not kept.
         footers.put(key(4), Arc::new(vec![4; FOOTER_CACHE_BYTES + 1]));
         assert!(footers.get(&key(4)).is_none());

@@ -920,6 +920,7 @@ own	crates/teseladb-sqlexec/src/fragment.rs
 own	crates/teseladb-sqlexec/src/fragment_expr.rs
 own	crates/teseladb-sqlexec/src/fragment_mark.rs
 own	crates/teseladb-sqlexec/src/fragment_plan.rs
+own	crates/teseladb-sqlexec/src/gates.rs
 own	crates/teseladb-sqlexec/src/join/bounds.rs
 own	crates/teseladb-sqlexec/src/join/hash.rs
 own	crates/teseladb-sqlexec/src/join/hash/build.rs
@@ -930,6 +931,7 @@ own	crates/teseladb-sqlexec/src/join/nested_loop.rs
 own	crates/teseladb-sqlexec/src/keyed.rs
 own	crates/teseladb-sqlexec/src/keyed/chained.rs
 own	crates/teseladb-sqlexec/src/keyed/cut.rs
+own	crates/teseladb-sqlexec/src/keyed/opening.rs
 own	crates/teseladb-sqlexec/src/keyed/run.rs
 own	crates/teseladb-sqlexec/src/keyed/spec.rs
 own	crates/teseladb-sqlexec/src/leaf.rs
