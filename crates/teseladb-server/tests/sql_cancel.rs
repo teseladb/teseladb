@@ -187,8 +187,11 @@ fn killing_the_cursor_halfway_ends_its_statement(c: &mut Client) {
 
 #[cfg(target_os = "linux")]
 fn an_error_halfway_ends_the_statement_and_its_cursor(c: &mut Client) {
-    // `v` is 15,000 at the 1,501st row: the division fails in a later batch, not in the first.
-    let text = "SELECT 1 / (v - 15000) AS x FROM orders";
+    // `v` is 15,000 at the 1,501st row in the order of `v`: the division fails in a later batch, not in the first.
+    // The division is above the sort, so it runs at the coordinator batch by batch as the cursor is read: a
+    // projection right over the table runs in the range's fragment, which reads its whole piece before the first
+    // batch, and would fail there.
+    let text = "SELECT 1 / (v - 15000) AS x FROM (SELECT v FROM orders ORDER BY v LIMIT 5000) s";
     let r = c.run("shop", Document::new().with("sql", text).with("batchSize", 1));
     let (mut id, _) = cursor_of(&r, "firstBatch");
     let failed = loop {
