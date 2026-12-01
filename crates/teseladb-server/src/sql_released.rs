@@ -34,7 +34,7 @@ use teseladb_wire::commands::sql::scan::{Part, ReadAsk, SqlPiece, TableRead};
 use teseladb_wire::commands::{Keep, SCAN_BATCH};
 use teseladb_wire::error::CommandError;
 
-use crate::archive_reads::ArchiveFiles;
+use crate::archive_reads::{ArchiveFiles, Stored};
 use crate::backend::ServerBackend;
 use crate::sql_host::from_command;
 
@@ -122,8 +122,8 @@ pub(crate) struct ArchivePlan {
     side: LocalSide,
     files: Vec<FileRead>,
     store: Arc<ArchiveFiles>,
-    /// The bytes of each file's object in the store, by its name: a sealed object is longer than its file.
-    stored: Vec<(String, u64)>,
+    /// Each file's object in the store, by its name: its bytes (a sealed object is longer than its file) and checksum.
+    stored: Vec<(String, Stored)>,
     /// The files the read takes that `prefilter` ruled out by their manifest's bounds, unopened.
     pruned: u64,
 }
@@ -168,7 +168,7 @@ pub(crate) fn archive_plan(
     };
     let read: Option<Hlc> = backend.sql_read_mark();
     let mut files: Vec<FileRead> = Vec::new();
-    let mut stored: Vec<(String, u64)> = Vec::new();
+    let mut stored: Vec<(String, Stored)> = Vec::new();
     let mut taken: Vec<(Span, (i64, i64))> = Vec::new();
     let mut pruned = 0;
     for f in released.visible(read) {
@@ -186,8 +186,9 @@ pub(crate) fn archive_plan(
                 continue;
             }
         }
-        let bytes = store.plain_len(&f.object, f.bytes).map_err(from_command)?;
-        stored.push((f.object.clone(), f.bytes));
+        let version = Stored::of(f);
+        let bytes = store.plain_len(&f.object, version).map_err(from_command)?;
+        stored.push((f.object.clone(), version));
         files.push(FileRead {
             entry: entry.map_or(0, |e| e.id),
             object: f.object.clone(),
@@ -539,8 +540,8 @@ struct ArchiveFetch {
     union: ReleasedUnion,
     inputs: Inputs,
     store: Arc<ArchiveFiles>,
-    /// The bytes of each object in the store, by name.
-    stored: Vec<(String, u64)>,
+    /// Each object in the store, by name: its bytes and checksum.
+    stored: Vec<(String, Stored)>,
     /// The files ruled out by their manifest's bounds before any was opened.
     files_pruned: u64,
     /// Whether its row groups were added to [`archive_row_groups`].
@@ -580,7 +581,7 @@ impl Operator for ArchiveFetch {
                             "a read of {file}, which the fragment does not take"
                         )));
                     };
-                    match self.store.range(&file, (offset, len, stored), metadata) {
+                    match self.store.range(&file, (offset, len), stored, metadata) {
                         Ok(bytes) => self.inputs.complete_io(IoResult::Bytes(bytes)),
                         Err(error) => return Step::Failed(from_command(error)),
                     }
