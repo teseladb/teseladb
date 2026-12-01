@@ -202,6 +202,17 @@ fn a_mark_join_with_a_condition_beside_its_equalities_or_null_aware_over_several
     let not_beside = format!("id NOT IN (SELECT i.id FROM {inner} WHERE i.grp >= o.grp)");
     assert_eq!(query(&format!("({not_beside}) IS NULL")), vec!["b", "d", "g"]);
     assert_eq!(query(&format!("({not_beside}) IS TRUE")), vec!["e", "z"]);
+    // The same NOT IN alone in the filter is a null-aware anti join, which keeps the rows whose NOT IN is true.
+    let anti = |condition: &str| {
+        sorted(catalogue.rows(&format!("SELECT v FROM {outer} WHERE {condition}")))
+    };
+    assert_eq!(anti(&correlated), vec!["e", "z"]);
+    assert_eq!(anti(&not_beside), vec!["e", "z"]);
+    let tuple =
+        "(id, grp) NOT IN (SELECT i.id, i.grp FROM (VALUES (1, 1), (2, NULL)) AS i(id, grp))";
+    // A tuple is unknown only when no pair of its values tells it apart from a row and one of them is null: (1, 1)
+    // matches a, (NULL, 1) is unknown against (1, 1), and (2, 1) and (NULL, 2) against (2, NULL).
+    assert_eq!(anti(tuple), vec!["b", "c", "e", "z"]);
 }
 
 #[test]

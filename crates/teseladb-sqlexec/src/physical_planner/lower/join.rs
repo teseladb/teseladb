@@ -65,6 +65,55 @@ fn nested_schema(left: &Schema, right: &Schema) -> SchemaRef {
     join_schema(JoinType::Left, left, right)
 }
 
+/// The join of `left` with the right side of `join` on `on` and `filter`, of `kind`, comparing keys as `join` does
+/// and not null-aware: a part of a mark or null-aware join lowered by parts.
+fn part(
+    join: &Join,
+    left: Rc<LogicalPlan>,
+    on: Vec<(Expr, Expr)>,
+    filter: Option<Expr>,
+    kind: LogicalJoinType,
+) -> Result<LogicalPlan> {
+    Ok(LogicalPlan::Join(Join::try_new(
+        left,
+        Rc::clone(&join.right),
+        on,
+        filter,
+        kind,
+        JoinConstraint::On,
+        join.null_equality,
+        false,
+    )?))
+}
+
+/// The scope equalities of a null-aware `join` and the condition under which a right row of the same scope leaves a
+/// left row without a match unknown: the join's condition holds, no pair of `NOT IN` values tells the two apart and
+/// one of those values is null. The first `null_aware_value_keys` equalities (one when unset) are the values.
+fn unknown_condition(join: &Join) -> (Vec<(Expr, Expr)>, Option<Expr>) {
+    let values = join.null_aware_value_keys.max(1).min(join.on.len());
+    let (value_keys, scope) = join.on.split_at(values);
+    let undecided =
+        value_keys.iter().map(|(left, right)| left.clone().eq(right.clone()).is_not_false());
+    let has_null = disjunction(
+        value_keys.iter().map(|(left, right)| left.clone().is_null().or(right.clone().is_null())),
+    );
+    let condition = conjunction(join.filter.clone().into_iter().chain(undecided).chain(has_null));
+    (scope.to_vec(), condition)
+}
+
+/// A join lowered by parts reads its left side once per part, so a left side whose expressions give other values
+/// each time it is read keeps no operator.
+fn refuse_volatile_left(join: &Join) -> Result<()> {
+    if has_volatile(&join.left)? {
+        return Err(SqlError::NotImplemented(
+            "a mark join, or a null-aware anti join, with a condition beside its equalities or over several keys, \
+             over a side whose expressions give other values each time it is read has no operator"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// `mark` named as the mark column of `join`, with its qualifier: a mark join over another keeps the other's mark
 /// under its own qualifier, so an unqualified name would make the two ambiguous.
 fn mark_column(join: &Join, mark: Expr) -> Expr {
@@ -236,29 +285,7 @@ impl Lowering<'_> {
     /// The left side is read once per part, so a side whose expressions give other values each time keeps no
     /// operator.
     fn mark_by_parts(&self, join: &Join, ctx: &PhysicalPlanningContext) -> Result<PhysicalPlan> {
-        if has_volatile(&join.left)? {
-            return Err(SqlError::NotImplemented(
-                "a mark join with a condition beside its equalities, or null-aware over several keys, over a side \
-                 whose expressions give other values each time it is read has no operator"
-                    .to_owned(),
-            ));
-        }
-        let part = |left: Rc<LogicalPlan>,
-                    on: Vec<(Expr, Expr)>,
-                    filter: Option<Expr>,
-                    kind: LogicalJoinType|
-         -> Result<LogicalPlan> {
-            Ok(LogicalPlan::Join(Join::try_new(
-                left,
-                Rc::clone(&join.right),
-                on,
-                filter,
-                kind,
-                JoinConstraint::On,
-                join.null_equality,
-                false,
-            )?))
-        };
+        refuse_volatile_left(join)?;
         let columns: Vec<Expr> = join.left.schema().columns().into_iter().map(col).collect();
         let marked = |plan: LogicalPlan, mark: Expr| -> Result<LogicalPlan> {
             let mut output = columns.clone();
@@ -267,35 +294,31 @@ impl Lowering<'_> {
         };
         let (on, filter) = (join.on.clone(), join.filter.clone());
         let matched = marked(
-            part(Rc::clone(&join.left), on.clone(), filter.clone(), LogicalJoinType::LeftSemi)?,
+            part(
+                join,
+                Rc::clone(&join.left),
+                on.clone(),
+                filter.clone(),
+                LogicalJoinType::LeftSemi,
+            )?,
             lit(true),
         )?;
-        let unmatched =
-            part(Rc::clone(&join.left), on.clone(), filter.clone(), LogicalJoinType::LeftAnti)?;
+        let unmatched = part(join, Rc::clone(&join.left), on, filter, LogicalJoinType::LeftAnti)?;
         let rest = if join.null_aware {
-            let values = join.null_aware_value_keys.max(1).min(on.len());
-            let (value_keys, scope) = on.split_at(values);
-            let undecided = value_keys
-                .iter()
-                .map(|(left, right)| left.clone().eq(right.clone()).is_not_false());
-            let has_null = disjunction(
-                value_keys
-                    .iter()
-                    .map(|(left, right)| left.clone().is_null().or(right.clone().is_null())),
-            );
-            let condition = conjunction(filter.into_iter().chain(undecided).chain(has_null));
+            let (scope, condition) = unknown_condition(join);
             let unmatched = Rc::new(unmatched);
             let unknown = marked(
                 part(
+                    join,
                     Rc::clone(&unmatched),
-                    scope.to_vec(),
+                    scope.clone(),
                     condition.clone(),
                     LogicalJoinType::LeftSemi,
                 )?,
                 lit(ScalarValue::Boolean(None)),
             )?;
             let decided = marked(
-                part(unmatched, scope.to_vec(), condition, LogicalJoinType::LeftAnti)?,
+                part(join, unmatched, scope, condition, LogicalJoinType::LeftAnti)?,
                 lit(false),
             )?;
             LogicalPlanBuilder::from(unknown).union(decided)?.build()?
@@ -306,9 +329,36 @@ impl Lowering<'_> {
         self.lower(&plan, ctx)
     }
 
+    /// A null-aware anti join the hash join's null-aware mode does not give: over several keys or with a condition
+    /// beside its equalities. It keeps the left rows whose `NOT IN` is true: those no right row matches, less those
+    /// a right row of their scope leaves unknown (see [`Self::mark_by_parts`]).
+    fn null_aware_anti_by_parts(
+        &self,
+        join: &Join,
+        ctx: &PhysicalPlanningContext,
+    ) -> Result<PhysicalPlan> {
+        refuse_volatile_left(join)?;
+        let unmatched = part(
+            join,
+            Rc::clone(&join.left),
+            join.on.clone(),
+            join.filter.clone(),
+            LogicalJoinType::LeftAnti,
+        )?;
+        let (scope, condition) = unknown_condition(join);
+        let plan = part(join, Rc::new(unmatched), scope, condition, LogicalJoinType::LeftAnti)?;
+        self.lower(&plan, ctx)
+    }
+
     pub(super) fn join(&self, join: &Join, ctx: &PhysicalPlanningContext) -> Result<PhysicalPlan> {
         if join.join_type == LogicalJoinType::LeftMark {
             return self.mark(join, ctx);
+        }
+        if join.null_aware
+            && join.join_type == LogicalJoinType::LeftAnti
+            && (join.on.len() != 1 || join.filter.is_some())
+        {
+            return self.null_aware_anti_by_parts(join, ctx);
         }
         let (kind, swap) = join_kind(join.join_type)?;
         let left = self.lower(&join.left, ctx)?;
