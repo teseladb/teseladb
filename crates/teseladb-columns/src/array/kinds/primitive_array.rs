@@ -1682,95 +1682,23 @@ impl<T: DecimalType + ArrowPrimitiveType> PrimitiveArray<T> {
 
     /// Returns the decimal precision of this array
     pub fn precision(&self) -> u8 {
-        match T::BYTE_LENGTH {
-            4 => {
-                if let DataType::Decimal32(p, _) = self.data_type() {
-                    *p
-                } else {
-                    unreachable!(
-                        "Decimal32Array datatype is not DataType::Decimal32 but {}",
-                        self.data_type()
-                    )
-                }
-            }
-            8 => {
-                if let DataType::Decimal64(p, _) = self.data_type() {
-                    *p
-                } else {
-                    unreachable!(
-                        "Decimal64Array datatype is not DataType::Decimal64 but {}",
-                        self.data_type()
-                    )
-                }
-            }
-            16 => {
-                if let DataType::Decimal128(p, _) = self.data_type() {
-                    *p
-                } else {
-                    unreachable!(
-                        "Decimal128Array datatype is not DataType::Decimal128 but {}",
-                        self.data_type()
-                    )
-                }
-            }
-            32 => {
-                if let DataType::Decimal256(p, _) = self.data_type() {
-                    *p
-                } else {
-                    unreachable!(
-                        "Decimal256Array datatype is not DataType::Decimal256 but {}",
-                        self.data_type()
-                    )
-                }
-            }
-            other => unreachable!("Unsupported byte length for decimal array {}", other),
-        }
+        self.precision_and_scale().0
     }
 
     /// Returns the decimal scale of this array
     pub fn scale(&self) -> i8 {
-        match T::BYTE_LENGTH {
-            4 => {
-                if let DataType::Decimal32(_, s) = self.data_type() {
-                    *s
-                } else {
-                    unreachable!(
-                        "Decimal32Array datatype is not DataType::Decimal32 but {}",
-                        self.data_type()
-                    )
-                }
-            }
-            8 => {
-                if let DataType::Decimal64(_, s) = self.data_type() {
-                    *s
-                } else {
-                    unreachable!(
-                        "Decimal64Array datatype is not DataType::Decimal64 but {}",
-                        self.data_type()
-                    )
-                }
-            }
-            16 => {
-                if let DataType::Decimal128(_, s) = self.data_type() {
-                    *s
-                } else {
-                    unreachable!(
-                        "Decimal128Array datatype is not DataType::Decimal128 but {}",
-                        self.data_type()
-                    )
-                }
-            }
-            32 => {
-                if let DataType::Decimal256(_, s) = self.data_type() {
-                    *s
-                } else {
-                    unreachable!(
-                        "Decimal256Array datatype is not DataType::Decimal256 but {}",
-                        self.data_type()
-                    )
-                }
-            }
-            other => unreachable!("Unsupported byte length for decimal array {}", other),
+        self.precision_and_scale().1
+    }
+
+    /// The precision and the scale of the decimal type, which every constructor checks to be the
+    /// type of `T`.
+    fn precision_and_scale(&self) -> (u8, i8) {
+        match self.data_type() {
+            DataType::Decimal32(precision, scale)
+            | DataType::Decimal64(precision, scale)
+            | DataType::Decimal128(precision, scale)
+            | DataType::Decimal256(precision, scale) => (*precision, *scale),
+            other => unreachable!("a decimal array has a decimal type, not {other}"),
         }
     }
 }
@@ -1786,6 +1714,64 @@ mod tests {
     use crate::array::cast::downcast_array;
     use crate::buffer::{IntervalDayTime, IntervalMonthDayNano};
     use crate::schema::TimeUnit;
+
+    #[test]
+    fn a_primitive_array_reads_values_through_indices_and_keeps_given_nulls() {
+        let nulls = Some(NullBuffer::from(vec![true, false, true]));
+        let array = Int32Array::from_iter_values_with_nulls([7, 8, 9], nulls.clone());
+        assert_eq!(array, Int32Array::from(vec![Some(7), None, Some(9)]));
+        // SAFETY: three values and three null bits.
+        let unchecked = unsafe { Int32Array::new_unchecked(vec![7, 8, 9].into(), nulls) };
+        assert_eq!(unchecked, array);
+        // SAFETY: every index is under the length 3.
+        let taken: Vec<_> =
+            unsafe { array.take_iter_unchecked([Some(2), None, Some(0)].into_iter()) }.collect();
+        assert_eq!(taken, [Some(9), None, Some(7)]);
+
+        let mut sized = array.clone();
+        sized.shrink_to_fit();
+        assert_eq!(sized, array);
+    }
+
+    #[test]
+    fn try_unary_mut_maps_in_place_stops_at_an_error_and_returns_a_shared_array() {
+        let doubled = Int32Array::from(vec![Some(1), None, Some(3)])
+            .try_unary_mut(|v| v.checked_mul(2).ok_or("overflow"));
+        assert_eq!(doubled, Ok(Ok(Int32Array::from(vec![Some(2), None, Some(6)]))));
+
+        let overflow = Int32Array::from(vec![1, i32::MAX])
+            .try_unary_mut(|v| v.checked_mul(2).ok_or("overflow"));
+        assert_eq!(overflow, Ok(Err("overflow")));
+
+        let shared = Int32Array::from(vec![1, 2]);
+        let kept = shared.clone();
+        let refused = shared.try_unary_mut(|v| Ok::<_, &str>(v + 1));
+        assert_eq!(refused, Err(kept));
+    }
+
+    #[test]
+    fn a_duration_value_reads_as_a_time_delta() {
+        let durations = DurationSecondArray::from(vec![90]);
+        assert_eq!(durations.value_as_duration(0).map(|d| d.num_seconds()), Some(90));
+    }
+
+    #[test]
+    fn decimal_values_are_validated_against_a_precision() {
+        let decimals =
+            Decimal32Array::from(vec![Some(12345), None]).with_precision_and_scale(9, 2).unwrap();
+        assert_eq!((decimals.precision(), decimals.scale()), (9, 2));
+        assert!(decimals.validate_decimal_precision(5).is_ok());
+        let error = decimals.validate_decimal_precision(1).unwrap_err().to_string();
+        assert!(error.contains("Decimal precision 1 is less than scale 2"), "{error}");
+        assert!(decimals.validate_decimal_precision(4).is_err());
+
+        let wide = Decimal256Array::from(vec![i256::from_i128(5)])
+            .with_precision_and_scale(40, -3)
+            .unwrap();
+        assert_eq!((wide.precision(), wide.scale()), (40, -3));
+        let narrow = Decimal64Array::from(vec![5]).with_precision_and_scale(18, 4).unwrap();
+        assert_eq!((narrow.precision(), narrow.scale()), (18, 4));
+    }
 
     #[test]
     fn test_primitive_array_from_vec() {
