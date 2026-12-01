@@ -32,7 +32,7 @@ use crate::common::{
 };
 use crate::expr_common::placement::ExpressionPlacement;
 use crate::function_args::window::field::WindowUDFFieldArgs;
-use teseladb_columns::datatypes::{DataType, Field, FieldRef, Metadata};
+use teseladb_columns::datatypes::{DataType, FieldRef, Metadata};
 pub use teseladb_sqlparse::ast::{
     ExceptSelectItem, ExcludeSelectItem, IlikeSelectItem, RenameSelectItem, ReplaceSelectElement,
 };
@@ -4420,8 +4420,8 @@ mod normalize_eq_tests {
         let (cube, rollup) = (cube(vec![col("a")]), rollup(vec![col("a")]));
         assert_eq!(cube.schema_name().to_string(), "CUBE (a)");
         assert_eq!(rollup.schema_name().to_string(), "ROLLUP (a)");
-        let schema =
-            teseladb_columns::datatypes::Schema::new(vec![Field::new("a", DataType::Int32, true)]);
+        use teseladb_columns::datatypes::{Field, Schema};
+        let schema = Schema::new(vec![Field::new("a", DataType::Int32, true)]);
         // Two columns of one projection must have different names: with one name, the plan is refused.
         let plan = crate::expr::logical_plan::table_scan(Some("t"), &schema, None)?
             .project(vec![cube, rollup])?
