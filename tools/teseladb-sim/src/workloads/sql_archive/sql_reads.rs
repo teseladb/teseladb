@@ -449,6 +449,8 @@ impl SqlArchive {
 #[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
+    // `finish` is the workload's end of run, a method of the trait.
+    use crate::workloads::Workload;
 
     /// A statement on node `node` that runs to its end.
     fn calm(node: usize) -> Statement {
