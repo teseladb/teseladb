@@ -232,10 +232,11 @@ pub fn prepare_shard() {
 }
 
 /// A point between two parts of a statement's analysis or planning: the engine thread gives the core back if the
-/// engine asks for it.
+/// engine asks for it. Off a reactor (a fold thread, a test) the point is only counted: `running_in_thread` asserts the
+/// engine's thread machinery was set up on the calling OS thread, which only a reactor does.
 pub fn yield_point() {
     YIELD_POINTS.set(YIELD_POINTS.get() + 1);
-    if Thread::running_in_thread() {
+    if teseladb::engine::core::reactor::engine_is_ready() && Thread::running_in_thread() {
         Thread::maybe_yield();
     }
 }
