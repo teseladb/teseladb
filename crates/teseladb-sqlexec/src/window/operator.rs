@@ -550,4 +550,55 @@ mod tests {
         assert_eq!(sliced.held.memory_usage(), whole.held.memory_usage());
         assert!(sliced.spill.is_none());
     }
+
+    #[test]
+    fn a_partition_over_the_limit_that_cannot_be_spilled_ends_with_146() {
+        use teseladb_sqlfn::aggregate::sum::sum_udaf;
+        use teseladb_sqlplan::common::ScalarValue;
+        use teseladb_sqlplan::expr::{
+            WindowFrame, WindowFrameBound, WindowFrameUnits, WindowFunctionDefinition,
+        };
+
+        use crate::driver::{Driver, Node};
+        use crate::physical_expr::PhysicalSortExpr;
+        use crate::physical_expr::expressions::Column;
+        use crate::source::BatchSource;
+        use crate::window::expr::create_window_expr;
+
+        let batch = batch();
+        let schema = batch.schema();
+        // A range frame by an offset over two order keys: no pass of a spilled partition knows where it starts, so
+        // the partition is held whole, and the frame reaches its end, so it is not streamed.
+        let order = [
+            PhysicalSortExpr::new_default(Rc::new(Column::new("n", 0))),
+            PhysicalSortExpr::new_default(Rc::new(Column::new("s", 1))),
+        ];
+        let frame = Rc::new(WindowFrame::new_bounds(
+            WindowFrameUnits::Range,
+            WindowFrameBound::Preceding(ScalarValue::Int64(Some(1))),
+            WindowFrameBound::Following(ScalarValue::Int64(None)),
+        ));
+        let value: Rc<dyn PhysicalExpr> = Rc::new(Column::new("n", 0));
+        let sum = create_window_expr(
+            &WindowFunctionDefinition::AggregateUDF(sum_udaf()),
+            "total".to_owned(),
+            &[value],
+            &order,
+            frame,
+            Rc::clone(&schema),
+            false,
+            false,
+            None,
+        )
+        .expect("a window expression");
+        let operator = WindowOperator::try_new(vec![sum], Vec::new(), Rc::clone(&schema))
+            .expect("an operator");
+        assert!(!operator.can_spill && !operator.streaming);
+        let source = Node::leaf(Box::new(BatchSource::new(Rc::clone(&schema), vec![batch])));
+        let mut root = Node::new(Box::new(operator), vec![source]);
+        let env = StatementEnv::new(1_700_000_000_000_000, 42, MemoryAccount::new(1 << 34))
+            .with_operator_memory_limit(1024);
+        let error = Driver::with_units(&env, 97).run(&mut root).expect_err("past the limit");
+        assert_eq!(error::code_of(&error), Some(error::EXCEEDED_MEMORY_LIMIT), "{error}");
+    }
 }
