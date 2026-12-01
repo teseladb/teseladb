@@ -71,6 +71,7 @@ enum Act {
     GiveUp,
     End,
     Flush,
+    Move,
 }
 
 /// The merges of one core.
@@ -180,6 +181,7 @@ impl Merges {
         for d in &led {
             self.right_side(core, host, replicas, d, now);
             self.left_side(core, host, replicas, (d, &lsm.borrow()), now, &mut out);
+            self.vacate(core, replicas, d, now, &mut out);
         }
         out
     }
@@ -292,20 +294,23 @@ impl Merges {
         if self.off {
             return;
         }
-        let Some(right) = replicas.descs().find(|r| !d.end.is_empty() && r.start == d.end) else {
+        let Some(right) = replicas.starting_at(&d.end).filter(|_| !d.end.is_empty()) else {
             return;
         };
         let free = |r: &RangeDesc| !r.settling && r.pending_split.is_none();
-        let paired = right.replicas == d.replicas && free(d) && free(right);
+        // Group 0 merges only two ranges on the same core: a vacant one moves first.
+        let paired = right.replicas == d.replicas && right.core == d.core && free(d) && free(right);
         let in_merge =
             replicas.absorbing(right.group).is_some() || replicas.merging(right.group).is_some();
         if !paired || in_merge || !replicas.is_open(right.group) {
             return;
         }
-        // Small, with the bounds Group 0 has (no cut or merge waiting for Group 0).
+        // With the bounds Group 0 has (no cut or merge waiting for Group 0), and small.
+        let settled =
+            |r: &RangeDesc| range_sm(core, r.group).is_some_and(|sm| sm.bounds().1 == r.end);
         let small = |r: &RangeDesc| {
-            range_sm(core, r.group)
-                .is_some_and(|sm| sm.live_bytes() < self.merge_bytes && sm.bounds().1 == r.end)
+            settled(r)
+                && range_sm(core, r.group).is_some_and(|sm| sm.live_bytes() < self.merge_bytes)
         };
         let cold = |g: GroupId| {
             self.writes
@@ -313,14 +318,56 @@ impl Merges {
                 .is_some_and(|(_, since)| now.saturating_since(*since) >= self.cold_for)
         };
         let (l, r) = (d.group, right.group);
-        if small(d) && small(right) && cold(l) && cold(r) && self.may(l, Act::Intent, now) {
+        // A vacant right range (its collections dropped and purged) takes no more writes: it goes
+        // at once into its neighbour, whatever that one holds, which does not grow.
+        let wanted = if replicas.vacant(right) {
+            settled(d) && small(right)
+        } else {
+            small(d) && small(right) && cold(l) && cold(r)
+        };
+        if wanted && self.may(l, Act::Intent, now) {
             out.push(Group0Command::MergeRanges { left: l, right: r });
+        }
+    }
+
+    /// A vacant range this core leads ([`Replicas::vacant`]) whose left neighbour runs on another
+    /// core of the node moves to that core, where the neighbour's leader merges it at once: the
+    /// partitions of a dropped collection were spread over the cores (D-186), and ranges on two
+    /// cores never merge (lane LOAD).
+    fn vacate(
+        &mut self,
+        core: &MultiRaftCore<CoreSm>,
+        replicas: &mut Replicas,
+        d: &RangeDesc,
+        now: Nanos,
+        out: &mut Vec<Group0Command>,
+    ) {
+        let g = d.group;
+        let busy = d.settling
+            || d.pending_split.is_some()
+            || replicas.moving(g)
+            || replicas.merging(g).is_some()
+            || replicas.absorbing(g).is_some();
+        if self.off || busy || !replicas.vacant(d) {
+            return;
+        }
+        let Some((paired, target)) =
+            replicas.left_neighbour(d).map(|(l, core)| (l.replicas == d.replicas, core))
+        else {
+            return;
+        };
+        let small = range_sm(core, g).is_some_and(|sm| sm.live_bytes() < self.merge_bytes);
+        if paired && small && target != d.core && self.may(g, Act::Move, now) {
+            replicas.note_asked_move(g, target);
+            out.push(Group0Command::RelocateRange { group: g, core: target });
         }
     }
 
     /// Follows the last write of each open range.
     fn track(&mut self, core: &MultiRaftCore<CoreSm>, replicas: &Replicas, now: Nanos) {
-        let open: Vec<GroupId> =
+        // A set: with hundreds of ranges on a core, the look-up of each in a list took the square
+        // of their number on every poll.
+        let open: BTreeSet<GroupId> =
             replicas.descs().map(|d| d.group).filter(|g| replicas.is_open(*g)).collect();
         self.writes.retain(|g, _| open.contains(g));
         let marks: Vec<(GroupId, teseladb_hlc::Hlc)> = open

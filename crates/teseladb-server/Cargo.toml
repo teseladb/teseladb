@@ -190,6 +190,11 @@ harness = false
 name = "sql_statement"
 harness = false
 
+# Its own `main`: databases created and dropped one after another on one node free their ranges (D4).
+[[test]]
+name = "drops_free_ranges"
+harness = false
+
 # Its own `main`: the cursor of the `sql` command reading its statement as it is asked, on a running node (D4).
 [[test]]
 name = "sql_cancel"
