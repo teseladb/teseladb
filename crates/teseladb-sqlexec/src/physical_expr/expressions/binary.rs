@@ -6354,4 +6354,169 @@ mod tests {
 
         Ok(())
     }
+
+    #[test]
+    fn binary_expressions_are_equal_only_in_every_part() {
+        use std::hash::BuildHasher;
+        let hasher = teseladb_hash::Keyed::new(0);
+        let (a, b): (Rc<dyn PhysicalExpr>, Rc<dyn PhysicalExpr>) =
+            (Rc::new(Column::new("a", 0)), Rc::new(Column::new("b", 1)));
+        let make = |left: &Rc<dyn PhysicalExpr>, op, right: &Rc<dyn PhysicalExpr>| {
+            BinaryExpr::new(Rc::clone(left), op, Rc::clone(right))
+        };
+        let sum = make(&a, Operator::Plus, &b);
+        assert!(sum == make(&a, Operator::Plus, &b));
+        assert_eq!(hasher.hash_one(&sum), hasher.hash_one(make(&a, Operator::Plus, &b)));
+        assert!(sum != make(&b, Operator::Plus, &b));
+        assert!(sum != make(&a, Operator::Minus, &b));
+        assert!(sum != make(&a, Operator::Plus, &a));
+        assert!(sum != make(&a, Operator::Plus, &b).with_fail_on_overflow(true));
+    }
+
+    #[test]
+    fn a_date_column_and_a_date_value_subtract_to_days_either_way() -> Result<()> {
+        let dates =
+            ColumnarValue::Array(Rc::new(Date32Array::from(vec![Some(10), None, Some(20)])));
+        let fifth = ColumnarValue::Scalar(ScalarValue::Date32(Some(5)));
+
+        let ColumnarValue::Array(after) = apply_date_subtraction(&dates, &fifth)? else {
+            panic!("a column minus a value is a column");
+        };
+        assert_eq!(after.as_ref(), &Int64Array::from(vec![Some(5), None, Some(15)]));
+        let ColumnarValue::Array(before) = apply_date_subtraction(&fifth, &dates)? else {
+            panic!("a value minus a column is a column");
+        };
+        assert_eq!(before.as_ref(), &Int64Array::from(vec![Some(-5), None, Some(-15)]));
+
+        let no_date = ColumnarValue::Scalar(ScalarValue::Date32(None));
+        assert!(matches!(
+            apply_date_subtraction(&no_date, &dates)?,
+            ColumnarValue::Scalar(ScalarValue::Int64(None))
+        ));
+        let ColumnarValue::Scalar(days) = apply_date_subtraction(
+            &ColumnarValue::Scalar(ScalarValue::Date64(Some(3 * MILLIS_PER_DAY))),
+            &ColumnarValue::Scalar(ScalarValue::Date64(Some(MILLIS_PER_DAY))),
+        )?
+        else {
+            panic!("two values give a value");
+        };
+        assert_eq!(days, ScalarValue::Int64(Some(2)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_date_value_of_the_other_width_is_an_internal_error() {
+        let dates32 = ColumnarValue::Array(Rc::new(Date32Array::from(vec![Some(1)])));
+        let wide = ColumnarValue::Scalar(ScalarValue::Date64(Some(1)));
+        let err = subtract_date_to_days::<Date32Type>(&dates32, &wide, |l, r| l - r).unwrap_err();
+        assert_contains!(err.to_string(), "Date32 date scalar expected, got: Date64");
+
+        let dates64 = ColumnarValue::Array(Rc::new(Date64Array::from(vec![Some(1)])));
+        let narrow = ColumnarValue::Scalar(ScalarValue::Date32(Some(1)));
+        let err = subtract_date_to_days::<Date64Type>(&dates64, &narrow, |l, r| l - r).unwrap_err();
+        assert_contains!(err.to_string(), "Date64 date scalar expected, got: Date32");
+    }
+
+    #[test]
+    fn a_time_plus_an_interval_wraps_around_midnight_for_columns_and_values() -> Result<()> {
+        let hour = 3_600_000_000_000_i64;
+        let two_hours = IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 2 * hour };
+        let times =
+            ColumnarValue::Array(Rc::new(Time64NanosecondArray::from(vec![Some(23 * hour), None])));
+        let intervals = ColumnarValue::Array(Rc::new(IntervalMonthDayNanoArray::from(vec![
+            Some(two_hours),
+            Some(two_hours),
+        ])));
+        let interval = ColumnarValue::Scalar(ScalarValue::IntervalMonthDayNano(Some(two_hours)));
+
+        let expected = Time64NanosecondArray::from(vec![Some(hour), None]);
+        for (lhs, rhs) in [(&times, &intervals), (&times, &interval), (&intervals, &times)] {
+            let ColumnarValue::Array(sum) = apply_time_interval(lhs, rhs, false)? else {
+                panic!("a time column plus an interval is a column");
+            };
+            assert_eq!(sum.as_ref(), &expected);
+        }
+
+        let eleven_pm = ColumnarValue::Scalar(ScalarValue::Time64Nanosecond(Some(23 * hour)));
+        let ColumnarValue::Array(sums) = apply_time_interval(&eleven_pm, &intervals, false)? else {
+            panic!("a time plus a column of intervals is a column");
+        };
+        assert_eq!(sums.as_ref(), &Time64NanosecondArray::from(vec![hour, hour]));
+
+        let no_interval = ColumnarValue::Scalar(ScalarValue::IntervalMonthDayNano(None));
+        assert!(matches!(
+            apply_time_interval(&times, &no_interval, false)?,
+            ColumnarValue::Scalar(ScalarValue::Time64Nanosecond(None))
+        ));
+        let no_time = ColumnarValue::Scalar(ScalarValue::Time64Nanosecond(None));
+        assert!(matches!(
+            apply_time_interval(&no_time, &intervals, true)?,
+            ColumnarValue::Scalar(ScalarValue::Time64Nanosecond(None))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_certain_conjunction_or_disjunction_narrows_its_operands() -> Result<()> {
+        let (yes, no, maybe) = (Interval::TRUE, Interval::FALSE, Interval::TRUE_OR_FALSE);
+        let and = BinaryExpr::new(lit(true), Operator::And, lit(true));
+        let or = BinaryExpr::new(lit(true), Operator::Or, lit(true));
+        let cases = [
+            // a AND b is true: both are true, unless one is false.
+            (&and, &yes, &maybe, &maybe, Some(vec![yes.clone(), yes.clone()])),
+            (&and, &yes, &no, &maybe, None),
+            (&and, &yes, &maybe, &no, None),
+            // a AND b is false: the uncertain one beside a true one is false.
+            (&and, &no, &yes, &maybe, Some(vec![yes.clone(), no.clone()])),
+            (&and, &no, &maybe, &yes, Some(vec![no.clone(), yes.clone()])),
+            (&and, &no, &maybe, &maybe, Some(vec![])),
+            (&and, &no, &yes, &yes, Some(vec![])),
+            (&and, &no, &no, &no, Some(vec![])),
+            (&and, &maybe, &maybe, &maybe, Some(vec![])),
+            // a OR b is false: both are false, unless one is true.
+            (&or, &no, &maybe, &maybe, Some(vec![no.clone(), no.clone()])),
+            (&or, &no, &yes, &maybe, None),
+            (&or, &no, &maybe, &yes, None),
+            // a OR b is true: the uncertain one beside a false one is true.
+            (&or, &yes, &no, &maybe, Some(vec![no.clone(), yes.clone()])),
+            (&or, &yes, &maybe, &no, Some(vec![yes.clone(), no.clone()])),
+            (&or, &yes, &maybe, &maybe, Some(vec![])),
+            (&or, &yes, &no, &no, Some(vec![])),
+            (&or, &yes, &yes, &yes, Some(vec![])),
+            (&or, &maybe, &maybe, &maybe, Some(vec![])),
+        ];
+        for (expr, parent, left, right, expected) in cases {
+            assert_eq!(
+                expr.propagate_constraints(parent, &[left, right])?,
+                expected,
+                "{expr} = {parent} over {left} and {right}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[expect(deprecated)]
+    fn statistics_of_sums_of_gaussians_and_of_logic_on_bernoullis() -> Result<()> {
+        let sum = BinaryExpr::new(lit(1.0f64), Operator::Plus, lit(1.0f64));
+        let one = Distribution::new_gaussian(ScalarValue::from(1.0), ScalarValue::from(1.0))?;
+        let two = Distribution::new_gaussian(ScalarValue::from(2.0), ScalarValue::from(3.0))?;
+        assert_eq!(
+            sum.evaluate_statistics(&[&one, &two])?,
+            Distribution::new_gaussian(ScalarValue::from(3.0), ScalarValue::from(4.0))?
+        );
+
+        let and = BinaryExpr::new(lit(true), Operator::And, lit(true));
+        let half = Distribution::new_bernoulli(ScalarValue::from(0.5))?;
+        assert_eq!(
+            and.evaluate_statistics(&[&half, &half])?,
+            Distribution::new_bernoulli(ScalarValue::from(0.25))?
+        );
+        let err = and.evaluate_statistics(&[&one, &half]).unwrap_err();
+        assert_contains!(
+            err.to_string(),
+            "Logical operators are only compatible with `Bernoulli` distributions"
+        );
+        Ok(())
+    }
 }
