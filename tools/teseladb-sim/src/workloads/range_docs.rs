@@ -57,6 +57,7 @@ use crate::checkers::{Violation, durability, linearizable, liveness};
 use crate::history::{CAS_MISMATCH, History, OpKind, OpRecord, OpResult};
 use crate::node::{NodeOutput, SmKind};
 use crate::workloads::Workload;
+use crate::workloads::idle_flush::IdleFlusher;
 use crate::world::{Event, World};
 
 /// The range.
@@ -328,6 +329,8 @@ pub struct RangeDocsWorkload {
     edge_docs: (Nanos, Vec<u64>),
     /// When the next note of the replicas' state goes into a kept trace, after the heal.
     next_note: Nanos,
+    /// The server's idle flush of each node.
+    idle: IdleFlusher,
 }
 
 /// How often a kept trace notes the replicas' state after the heal.
@@ -421,6 +424,7 @@ impl RangeDocsWorkload {
             outside: None,
             edge_docs: (Nanos::ZERO, Vec::new()),
             next_note: Nanos::ZERO,
+            idle: IdleFlusher::default(),
         }
     }
 
@@ -1492,6 +1496,12 @@ impl Workload for RangeDocsWorkload {
     fn on_client(&mut self, w: &mut World, client: u32) {
         if client == 0 {
             self.check(w);
+            for node in 0..self.nodes {
+                if w.nodes[node as usize].alive && self.idle.step(w, node, self.core) {
+                    let now = w.now();
+                    w.trace.note(now, &format!("n{node} flushes its memtable (idle flush)"));
+                }
+            }
             if self.heal_at.is_some() && w.now() >= self.next_note {
                 self.next_note = w.now() + NOTE_EVERY;
                 self.note_state(w, "after the heal");
@@ -1536,6 +1546,7 @@ impl Workload for RangeDocsWorkload {
             o.caches.remove(&node);
         }
         self.hosts.remove(&node);
+        self.idle.forget(node);
         // An export for it that its source is still writing goes once written.
         if let Some((_, Transfer::Exporting { leader, exports, dir, .. })) =
             self.transfers.remove(&node)
