@@ -673,9 +673,7 @@ impl RangeView {
     ) -> bool {
         let servable = matches!(concern, ReadConcern::Local | ReadConcern::Majority)
             && docs > 0
-            && self.start.as_slice() <= start
-            && start <= end
-            && end <= self.end.as_slice();
+            && holds_part((self.start.as_slice(), self.end.as_slice()), (start, end));
         if !servable {
             Decline::Other.count();
             return false;
@@ -1268,7 +1266,7 @@ impl RangeView {
     /// one without blocks enough.
     #[must_use]
     pub fn cuts(&self, from: &[u8], stop: &[u8], pieces: usize) -> Vec<Vec<u8>> {
-        let held = self.start.as_slice() <= from && from < stop && stop <= self.end.as_slice();
+        let held = holds_span((self.start.as_slice(), self.end.as_slice()), (from, stop));
         match held {
             true => self.lsm.view().cuts(from, stop, pieces),
             false => Vec::new(),
@@ -1279,7 +1277,7 @@ impl RangeView {
     /// version its core published last (025 FR-045); 0 for a span the range does not hold.
     #[must_use]
     pub fn bytes_over(&self, from: &[u8], stop: &[u8]) -> u64 {
-        let held = self.start.as_slice() <= from && from < stop && stop <= self.end.as_slice();
+        let held = holds_span((self.start.as_slice(), self.end.as_slice()), (from, stop));
         match held {
             true => self.lsm.view().bytes_over(from, stop),
             false => 0,
@@ -1596,6 +1594,19 @@ fn clip<'a>(span: (&'a [u8], &'a [u8]), docs: (&'a [u8], &'a [u8])) -> (&'a [u8]
     }
 }
 
+/// Whether the range `[start, end)`, an empty end being past every key, holds the span `[from, stop)`, one that ends
+/// at a key: the last range of a node holds the collections at its end, whose spans end at a key of their own (025
+/// FR-045, the pieces of a fragment).
+fn holds_span((start, end): (&[u8], &[u8]), (from, stop): (&[u8], &[u8])) -> bool {
+    start <= from && from < stop && (end.is_empty() || stop <= end)
+}
+
+/// Whether the range `[start, end)`, an empty end being past every key, holds the part `[from, stop)` of a read at a
+/// mark, which may be empty (`from == stop`) and ends at a key.
+fn holds_part((start, end): (&[u8], &[u8]), (from, stop): (&[u8], &[u8])) -> bool {
+    start <= from && from <= stop && (end.is_empty() || stop <= end)
+}
+
 /// A scan of the shared LSM in either direction.
 enum Either {
     /// Boxed: a scan in key order is more than twice a backward one.
@@ -1691,5 +1702,44 @@ impl RangeViews {
     pub(crate) fn take_closed_ask(&self) -> bool {
         self.closed_asked.load(Ordering::Relaxed)
             && self.closed_asked.swap(false, Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod span_tests {
+    use super::{holds_part, holds_span};
+
+    /// 025 FR-045: the last range of a node, whose end is empty, holds the spans of the collections at its end. It held
+    /// none: the pieces of every fragment over it were one, planned before a join's bounds came, so its probe side
+    /// never ruled out a block (sql_join_filters).
+    #[test]
+    fn a_range_with_an_open_end_holds_the_spans_after_its_start() {
+        let last = (&b"\x01m"[..], &b""[..]);
+        assert!(holds_span(last, (b"\x01p\x00", b"\x01p\x01")));
+        assert!(holds_span(last, (b"\x01m", b"\xff")));
+        assert!(!holds_span(last, (b"\x01a", b"\x01p")), "it starts before the range");
+        assert!(!holds_span(last, (b"\x01p", b"\x01p")), "an empty span is no span of pieces");
+        let whole = (&b""[..], &b""[..]);
+        assert!(holds_span(whole, (b"\x01a", b"\x01b")));
+    }
+
+    #[test]
+    fn a_range_with_an_end_holds_only_the_spans_inside_it() {
+        let middle = (&b"\x01c"[..], &b"\x01m"[..]);
+        assert!(holds_span(middle, (b"\x01c", b"\x01m")));
+        assert!(holds_span(middle, (b"\x01d", b"\x01e")));
+        assert!(!holds_span(middle, (b"\x01d", b"\x01n")), "it ends past the range");
+        assert!(!holds_span(middle, (b"\x01a", b"\x01d")));
+    }
+
+    /// The views serve a SQL fragment's part at its mark in the last range too, an empty part included.
+    #[test]
+    fn a_part_at_a_mark_in_the_last_range_is_held_and_may_be_empty() {
+        let last = (&b"\x01m"[..], &b""[..]);
+        assert!(holds_part(last, (b"\x01p", b"\x01q")));
+        assert!(holds_part(last, (b"\x01p", b"\x01p")), "an empty part");
+        assert!(!holds_part(last, (b"\x01q", b"\x01p")), "a part that ends before it starts");
+        assert!(!holds_part((b"\x01c", b"\x01m"), (b"\x01d", b"\x01n")));
     }
 }
