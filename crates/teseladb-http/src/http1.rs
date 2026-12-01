@@ -308,6 +308,13 @@ impl ResponseReader {
         r
     }
 
+    /// The bytes the reader took past the end of the response it gave: none on a connection that answers one
+    /// request at a time, which may then carry the next one.
+    #[must_use]
+    pub fn leftover(&self) -> usize {
+        self.buf.len()
+    }
+
     /// The connection closed: the response if its body ends there.
     ///
     /// # Errors

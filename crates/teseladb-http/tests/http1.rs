@@ -38,6 +38,19 @@ fn requests_carry_their_framing() {
     }
 }
 
+/// A connection kept open carries the next request only when the reader took nothing past the response it gave.
+#[test]
+fn a_reader_tells_the_bytes_it_took_past_its_response() {
+    let mut whole = ResponseReader::new(Limits::default());
+    assert!(whole.feed(OK_LEN).expect("feed succeeds").is_some());
+    assert_eq!(whole.leftover(), 0);
+    let mut more = ResponseReader::new(Limits::default());
+    let mut two = OK_LEN.to_vec();
+    two.extend_from_slice(b"HTTP/1.1");
+    assert!(more.feed(&two).expect("feed succeeds").is_some());
+    assert_eq!(more.leftover(), b"HTTP/1.1".len());
+}
+
 #[test]
 fn a_response_with_a_length_reads_in_any_pieces() {
     let whole = read_all(OK_LEN).expect("read_all succeeds").expect("the value is present");
