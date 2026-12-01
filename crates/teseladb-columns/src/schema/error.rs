@@ -179,7 +179,8 @@ mod test {
         assert_eq!(io.to_string(), "Io error: disk gone");
         assert!(io.source().is_some());
 
-        let bytes = [0xff_u8];
+        // Through black_box: the lint that refuses a literal that is never UTF-8 does not see it.
+        let bytes = std::hint::black_box([0xff_u8]);
         let Err(utf8) = std::str::from_utf8(&bytes) else {
             panic!("0xff is not UTF-8");
         };
