@@ -136,17 +136,23 @@ impl ServerBackend {
     /// beside the files of the cold tier, and with `field` the bounds of its values among them, from the column
     /// blocks of the view of the range of `start` this node leads (025 T240,
     /// [`teseladb_range::view::RangeView::visible_at`]): without those whose rule field `rule` is a date of a
-    /// window of `hidden`. `None` when the view cannot give them (the caller reads the span).
+    /// window of `hidden`. `Err` with why when the view cannot give them (the caller reads the span); `None` in it:
+    /// this node leads no view of the range.
     pub(crate) fn range_visible_at(
         &mut self,
         (start, end): (&[u8], &[u8]),
         (rule, hidden): (&str, &[teseladb_range::view::HiddenWindow]),
         field: Option<&str>,
         at: Hlc,
-    ) -> Option<teseladb_range::view::Visible> {
-        let entry = self.h.routes.lookup(start)?;
+    ) -> Result<teseladb_range::view::Visible, Option<teseladb_range::view::Unseen>> {
+        let entry = self.h.routes.lookup(start).ok_or(None)?;
         let core = usize::from(entry.core);
-        let view = unviewed(self.h.views.get(core).and_then(|v| v.get(entry.group)))?;
+        let views = self.h.views.get(core);
+        // As a scan at a fixed mark: the views of the core are asked to close above what they applied.
+        if let Some(v) = views {
+            v.ask_closed();
+        }
+        let view = unviewed(views.and_then(|v| v.get(entry.group))).ok_or(None)?;
         if self.outside.caches.len() <= core {
             self.outside.caches.resize_with(core + 1, ViewCache::default);
         }
@@ -162,7 +168,8 @@ impl ServerBackend {
             wait::yield_if_asked();
             block(files, dir, need).is_some_and(|b| view.lsm().supply(need, &b).is_ok())
         };
-        view.visible_at(&mut caches[core], (start, end), (rule, hidden), field, at, now, supply)
+        view.visible_at_why(&mut caches[core], (start, end), (rule, hidden), field, at, now, supply)
+            .map_err(Some)
     }
 
     /// As [`ServerBackend::scan_outside`] in key order, over at most `examine` documents of the

@@ -56,6 +56,54 @@ pub fn local_parts_from_blocks() -> u64 {
     STATISTICS_LOCAL.load(Ordering::Relaxed)
 }
 
+/// Why the local part of a piece was read rather than answered from the blocks of its range (025 T240).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalUnseen {
+    /// The fragment reads at no fixed mark.
+    NoReadMark,
+    /// This node leads no view of the range.
+    NoView,
+    /// The view's reason ([`teseladb_range::view::Unseen`]).
+    View(teseladb_range::view::Unseen),
+    /// A column's bounds that give no `min` and `max` of its type.
+    MinMax,
+    /// The batches did not make.
+    Batch,
+}
+
+/// The reasons of the server's side, before the view's.
+const LOCAL_OWN: [&str; 4] = ["noReadMark", "noView", "minMax", "batch"];
+const LOCAL_REASONS: usize = LOCAL_OWN.len() + teseladb_range::view::Unseen::ALL.len();
+static LOCAL_UNSEEN: [AtomicU64; LOCAL_REASONS] = [const { AtomicU64::new(0) }; LOCAL_REASONS];
+
+impl LocalUnseen {
+    fn index(self) -> usize {
+        match self {
+            LocalUnseen::NoReadMark => 0,
+            LocalUnseen::NoView => 1,
+            LocalUnseen::MinMax => 2,
+            LocalUnseen::Batch => 3,
+            LocalUnseen::View(why) => {
+                let at = teseladb_range::view::Unseen::ALL.iter().position(|w| *w == why);
+                LOCAL_OWN.len() + at.unwrap_or(0)
+            }
+        }
+    }
+}
+
+/// The local parts of pieces this process read rather than answered from the blocks of their range, by reason
+/// (025 T240); only the reasons counted at least once.
+#[must_use]
+pub fn local_parts_refused() -> Vec<(&'static str, u64)> {
+    let names =
+        LOCAL_OWN.iter().copied().chain(teseladb_range::view::Unseen::ALL.iter().map(|w| w.name()));
+    names
+        .zip(LOCAL_UNSEEN.iter())
+        .map(|(name, n)| (name, n.load(Ordering::Relaxed)))
+        .filter(|(_, n)| *n > 0)
+        .collect()
+}
+
 /// The archived files the SQL fragments of this process left out by their manifest's bounds without opening them
 /// (025 FR-067).
 #[must_use]
@@ -498,25 +546,49 @@ impl ArchivePlan {
         schema: &SchemaRef,
         batch_rows: usize,
     ) -> Option<LocalStatistics> {
-        let read = backend.sql_read_mark()?;
+        let answer = self.local_statistics_why(backend, span, schema, batch_rows);
+        if let Err(why) = &answer {
+            LOCAL_UNSEEN[why.index()].fetch_add(1, Ordering::Relaxed);
+        }
+        answer.ok()
+    }
+
+    /// [`ArchivePlan::local_statistics`], with why the local part is read when it is.
+    fn local_statistics_why(
+        &self,
+        backend: &mut ServerBackend,
+        span: &KeySpan,
+        schema: &SchemaRef,
+        batch_rows: usize,
+    ) -> Result<LocalStatistics, LocalUnseen> {
+        let read = backend.sql_read_mark().ok_or(LocalUnseen::NoReadMark)?;
         let (rule, hidden) = self.hidden(read);
         let keys = (span.start.as_slice(), span.end.as_slice());
         let ask = (rule.as_str(), hidden.as_slice());
+        let unseen = |why: Option<teseladb_range::view::Unseen>| match why {
+            Some(why) => LocalUnseen::View(why),
+            None => LocalUnseen::NoView,
+        };
         if schema.fields().is_empty() {
-            let seen = backend.range_visible_at(keys, ask, None, read)?;
-            let docs = usize::try_from(seen.docs).ok()?;
-            return rows_without_columns(schema, docs, batch_rows);
+            let seen = backend.range_visible_at(keys, ask, None, read).map_err(unseen)?;
+            let docs = usize::try_from(seen.docs).map_err(|_| LocalUnseen::Batch)?;
+            return rows_without_columns(schema, docs, batch_rows).ok_or(LocalUnseen::Batch);
         }
         let mut columns: Vec<teseladb_columns::array::ArrayRef> = Vec::new();
         for field in schema.fields() {
-            let seen = backend.range_visible_at(keys, ask, Some(field.name()), read)?;
-            let (lo, hi) = teseladb_sql::source::bounds::min_max(field.data_type(), &seen.bounds?)?;
-            columns.push(teseladb_columns::compute::concat(&[&*lo, &*hi]).ok()?);
+            let seen =
+                backend.range_visible_at(keys, ask, Some(field.name()), read).map_err(unseen)?;
+            let bounds = seen.bounds.ok_or(LocalUnseen::MinMax)?;
+            let (lo, hi) = teseladb_sql::source::bounds::min_max(field.data_type(), &bounds)
+                .ok_or(LocalUnseen::MinMax)?;
+            let both =
+                teseladb_columns::compute::concat(&[&*lo, &*hi]).map_err(|_| LocalUnseen::Batch)?;
+            columns.push(both);
         }
         let batch =
             teseladb_columns::record_batch::RecordBatch::try_new(Rc::clone(schema), columns)
-                .ok()?;
-        Some(vec![batch])
+                .map_err(|_| LocalUnseen::Batch)?;
+        Ok(vec![batch])
     }
 
     /// The piece answered from statistics on both sides (025 T240): the local part as `local` (from

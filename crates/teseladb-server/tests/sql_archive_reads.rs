@@ -349,7 +349,12 @@ fn sql_equals_mql(c: &mut Client) {
 #[cfg(target_os = "linux")]
 fn sql_over_released_windows_reads_what_the_mql_reads_read() {
     let store = Store::new("one");
-    let mut cfg: NodeConfig = config(Vec::new());
+    // On files: the statement's threads read the column blocks their cache lacks from the node's files (T240), which
+    // a node whose disks are in memory has none of. The bounds of the blocks pinned, as a measurement run pins them
+    // (FR-059), so that `min` and `max` are answered from them too.
+    let data = Store::new("one-data");
+    let mut cfg: NodeConfig = NodeConfig { data_dir: Some(data.0.clone()), ..config(Vec::new()) };
+    cfg.lsm = cfg.lsm.with_column_pieces_from(Some("bounds"));
     if let Some(c) = cfg.client.as_mut() {
         c.archive = Some(ArchiveConfig {
             url: format!("file://{}", store.0.display()),
@@ -357,7 +362,8 @@ fn sql_over_released_windows_reads_what_the_mql_reads_read() {
             ..ArchiveConfig::default()
         });
     }
-    let node = Node::start(cfg, DiskPlace::Memory, None).unwrap();
+    let lock = teseladb_server::node::lock_dir(&data.0).expect("locks the directory");
+    let node = Node::start(cfg, DiskPlace::Files(data.0.clone()), Some(lock)).unwrap();
     assert!(node.wait_ready(READY));
     let mut c = Client::new(&node);
     wait_sql_ready_with(&mut c);
@@ -432,9 +438,23 @@ fn sql_over_released_windows_reads_what_the_mql_reads_read() {
     let local_before = teseladb_server::sql_released::local_parts_from_blocks();
     let (read_before, answered_before, _) = teseladb_server::sql_released::archive_row_groups();
     sql_equals_mql(&mut c);
+    // The views close above what they applied once a statement asks (FR-023): a count read before they did is read
+    // from the range, so the count is asked again, its answer still the MQL count's, for at most 10 s.
+    for _ in 0..100 {
+        if teseladb_server::sql_released::local_parts_from_blocks() > local_before {
+            break;
+        }
+        let counted = sql(&mut c, "SELECT count(*) AS n FROM events").remove(0);
+        let r = c.run("app", Document::new().with("count", "events"));
+        assert_eq!(int(counted.get("n")), int(r.get("n")), "count(*) as the MQL count");
+        std::thread::sleep(Duration::from_millis(100));
+    }
     assert!(
         teseladb_server::sql_released::local_parts_from_blocks() > local_before,
-        "no local part answered from its blocks"
+        "no local part answered from its blocks; local parts read by reason: {:?}; statistics refused by \
+         reason: {:?}",
+        teseladb_server::sql_released::local_parts_refused(),
+        teseladb_server::sql_released::statistics_refused()
     );
     let (read_after, answered_after, _) = teseladb_server::sql_released::archive_row_groups();
     assert!(answered_after > answered_before, "no row group answered beside the blocks");

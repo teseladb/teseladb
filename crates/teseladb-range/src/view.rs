@@ -1460,21 +1460,49 @@ impl RangeView {
     pub fn visible_at(
         &self,
         cache: &mut ViewCache,
+        span: (&[u8], &[u8]),
+        ask: (&str, &[HiddenWindow]),
+        field: Option<&str>,
+        at: Hlc,
+        now: impl FnOnce() -> Nanos,
+        supply: impl FnMut(&BlockNeed) -> bool,
+    ) -> Option<Visible> {
+        self.visible_at_why(cache, span, ask, field, at, now, supply).ok()
+    }
+
+    /// [`RangeView::visible_at`], with why the view cannot give the documents when it cannot.
+    ///
+    /// # Errors
+    ///
+    /// [`Unseen`]: the reason the caller reads the span.
+    #[allow(clippy::too_many_arguments)]
+    pub fn visible_at_why(
+        &self,
+        cache: &mut ViewCache,
         (start, end): (&[u8], &[u8]),
         (rule, hidden): (&str, &[HiddenWindow]),
         field: Option<&str>,
         at: Hlc,
         now: impl FnOnce() -> Nanos,
         mut supply: impl FnMut(&BlockNeed) -> bool,
-    ) -> Option<Visible> {
+    ) -> Result<Visible, Unseen> {
         let servable = self.start.as_slice() <= start
             && start <= end
             && (self.end.is_empty() || end <= self.end.as_slice());
-        if !servable || at > self.closed || at < self.gc_floor {
-            return None;
+        if !servable {
+            return Err(Unseen::Span);
         }
-        if self.lacks_resolution() || self.gone(now) {
-            return None;
+        if at > self.closed {
+            return Err(Unseen::AboveClosed);
+        }
+        if at < self.gc_floor {
+            return Err(Unseen::BelowHistory);
+        }
+        if self.lacks_resolution() {
+            return Err(Unseen::Resolution);
+        }
+        if self.gone(now) {
+            return Err(Unseen::Gone);
         }
         // The rule's field as the column blocks name a path into subdocuments.
         let steps: Vec<&str> = rule.split('.').collect();
@@ -1498,10 +1526,11 @@ impl RangeView {
                         true => 0,
                         false => {
                             if !near.iter().all(|w| w.holds(&lower) && w.holds(&c.last)) {
-                                return None;
+                                return Err(Unseen::WindowInPart);
                             }
                             block
-                                .cells(&rule_column)?
+                                .cells(&rule_column)
+                                .ok_or(Unseen::NoRuleColumn)?
                                 .flatten()
                                 .filter(|v| match v {
                                     teseladb_bson::RawValue::DateTime(d) => {
@@ -1518,21 +1547,21 @@ impl RangeView {
                         && let (Some(b), Some(f)) = (out.bounds.as_mut(), field)
                     {
                         if gone > 0 {
-                            return None;
+                            return Err(Unseen::HiddenWithBounds);
                         }
-                        b.merge(&block.bounds(f)?);
+                        b.merge(&block.bounds(f).ok_or(Unseen::NoFieldBounds)?);
                     }
                     lower.clone_from(&c.last);
                 }
                 SharedColumnStep::Step(SharedStep::Item(i)) if i.kind == Kind::Intent => {
-                    return None;
+                    return Err(Unseen::Intent);
                 }
                 SharedColumnStep::Step(SharedStep::Item(i)) => {
                     let Some((t, v)) = split_value(&i.value) else { continue };
                     if t != teseladb_lsm::DOCUMENT_VALUE {
                         continue;
                     }
-                    let doc = teseladb_keys::stored::raw(v).ok()?;
+                    let doc = teseladb_keys::stored::raw(v).map_err(|_| Unseen::Document)?;
                     let date = crate::archive::date_of(doc, rule);
                     let gone = date.is_some_and(|d| {
                         hidden.iter().any(|w| w.holds(&i.key) && w.low <= d && d < w.high)
@@ -1549,10 +1578,85 @@ impl RangeView {
                 }
                 SharedColumnStep::Step(SharedStep::Done) => break,
                 SharedColumnStep::Step(SharedStep::Need(need)) if supply(&need) => {}
-                SharedColumnStep::Step(SharedStep::Need(_) | SharedStep::Failed(_)) => return None,
+                SharedColumnStep::Step(SharedStep::Need(_)) => return Err(Unseen::Unsupplied),
+                SharedColumnStep::Step(SharedStep::Failed(_)) => return Err(Unseen::Failed),
             }
         }
-        (!self.lacks_resolution()).then_some(out)
+        match self.lacks_resolution() {
+            true => Err(Unseen::Resolution),
+            false => Ok(out),
+        }
+    }
+}
+
+/// Why [`RangeView::visible_at_why`] cannot give the documents a read sees beside the cold tier (025 T240); the
+/// caller reads the span.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unseen {
+    /// The span is not inside the view's range.
+    Span,
+    /// The mark is above the view's closed mark.
+    AboveClosed,
+    /// The mark is below the history the view keeps.
+    BelowHistory,
+    /// A resolution of intents is under way.
+    Resolution,
+    /// The view is too old.
+    Gone,
+    /// A block a window of the cold tier reaches only in part.
+    WindowInPart,
+    /// A block a window reaches without a column of the rule's field.
+    NoRuleColumn,
+    /// A block that hides some of its documents when a field's bounds are asked.
+    HiddenWithBounds,
+    /// A block without the bounds of the field asked.
+    NoFieldBounds,
+    /// An intent in the span.
+    Intent,
+    /// A document that does not read.
+    Document,
+    /// A block missing from the cache that could not be read.
+    Unsupplied,
+    /// The scan failed.
+    Failed,
+}
+
+impl Unseen {
+    /// Every reason, in the order [`Unseen::name`] and a counter of each follow.
+    pub const ALL: [Unseen; 13] = [
+        Unseen::Span,
+        Unseen::AboveClosed,
+        Unseen::BelowHistory,
+        Unseen::Resolution,
+        Unseen::Gone,
+        Unseen::WindowInPart,
+        Unseen::NoRuleColumn,
+        Unseen::HiddenWithBounds,
+        Unseen::NoFieldBounds,
+        Unseen::Intent,
+        Unseen::Document,
+        Unseen::Unsupplied,
+        Unseen::Failed,
+    ];
+
+    /// The reason's name.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Unseen::Span => "span",
+            Unseen::AboveClosed => "aboveClosed",
+            Unseen::BelowHistory => "belowHistory",
+            Unseen::Resolution => "resolution",
+            Unseen::Gone => "gone",
+            Unseen::WindowInPart => "windowInPart",
+            Unseen::NoRuleColumn => "noRuleColumn",
+            Unseen::HiddenWithBounds => "hiddenWithBounds",
+            Unseen::NoFieldBounds => "noFieldBounds",
+            Unseen::Intent => "intent",
+            Unseen::Document => "document",
+            Unseen::Unsupplied => "unsupplied",
+            Unseen::Failed => "failed",
+        }
     }
 }
 
