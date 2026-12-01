@@ -2,6 +2,7 @@
 //! state machine with one entry, `step`, that takes a budget of work and gives batches, asks for input, asks for a
 //! disk operation or ends. No operator does I/O, reads the clock, starts a thread or shares anything between threads.
 #![forbid(unsafe_code)]
+#![cfg_attr(coverage, feature(coverage_attribute))]
 
 pub mod aggregate;
 pub mod attempt_node;

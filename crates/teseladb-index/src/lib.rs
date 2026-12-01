@@ -2,6 +2,7 @@
 //! key format of 003, the geometry of geographic indexes and queries, and the index-document
 //! verification of `validate`.
 #![forbid(unsafe_code)]
+#![cfg_attr(coverage, feature(coverage_attribute))]
 
 pub mod build;
 pub mod delta;
