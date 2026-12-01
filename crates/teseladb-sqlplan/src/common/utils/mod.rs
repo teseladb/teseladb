@@ -1181,9 +1181,9 @@ fn truncate_list_nulls<O: OffsetSizeTrait>(
 }
 
 /// If `array` is a list or a map, returns a new array of the same length as it's inner values
-/// where each value is the 1-based index of the sublist it's contained. Example:
+/// where each value is the 0-based index of the sublist it's contained. Example:
 ///
-/// `[[1], [2, 3], [4, 5, 6]] =>  [1, 2, 2, 3, 3, 3]`
+/// `[[1], [2, 3], [4, 5, 6]] =>  [0, 1, 1, 2, 2, 2]`
 ///
 /// Otherwise returns an error
 pub fn list_values_row_number(array: &dyn Array) -> Result<ArrayRef> {
@@ -1194,12 +1194,13 @@ pub fn list_values_row_number(array: &dyn Array) -> Result<ArrayRef> {
         DataType::LargeList(_) => Ok(Rc::new(variable_size_list_values_row_number::<Int64Type>(
             array.as_list().offsets(),
         ))),
-        DataType::ListView(_) => Ok(Rc::new(variable_size_list_values_row_number::<Int32Type>(
-            array.as_list_view().offsets(),
+        // A list view has one offset per row and no closing one: its rows are counted by their sizes.
+        DataType::ListView(_) => Ok(Rc::new(list_view_values_row_number::<Int32Type>(
+            array.as_list_view::<i32>().sizes(),
         ))),
-        DataType::LargeListView(_) => Ok(Rc::new(
-            variable_size_list_values_row_number::<Int64Type>(array.as_list_view().offsets()),
-        )),
+        DataType::LargeListView(_) => Ok(Rc::new(list_view_values_row_number::<Int64Type>(
+            array.as_list_view::<i64>().sizes(),
+        ))),
         DataType::FixedSizeList(_, _) => {
             let fixed_size_list = array.as_fixed_size_list();
 
@@ -1228,6 +1229,16 @@ fn variable_size_list_values_row_number<T: ArrowPrimitiveType>(
         rows_number.extend(repeat_n(T::Native::usize_as(i), len));
     }
 
+    PrimitiveArray::new(rows_number.into(), None)
+}
+
+/// Sizes [1, 2, 3] -> [0, 1, 1, 2, 2, 2]
+fn list_view_values_row_number<T: ArrowPrimitiveType>(sizes: &[T::Native]) -> PrimitiveArray<T> {
+    let total = sizes.iter().map(|size| size.as_usize()).sum();
+    let mut rows_number = Vec::with_capacity(total);
+    for (i, size) in sizes.iter().enumerate() {
+        rows_number.extend(repeat_n(T::Native::usize_as(i), size.as_usize()));
+    }
     PrimitiveArray::new(rows_number.into(), None)
 }
 

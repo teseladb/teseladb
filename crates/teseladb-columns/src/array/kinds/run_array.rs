@@ -147,8 +147,9 @@ impl<R: RunEndIndexType> RunArray<R> {
             )));
         }
 
-        // 2. run_ends must not contain null values.
-        if run_ends.nulls().is_some() {
+        // 2. run_ends must not contain null values. A mask that marks none (as a safe cast leaves) holds no null:
+        // only the values are kept below.
+        if run_ends.null_count() > 0 {
             return Err(ArrowError::InvalidArgumentError(
                 "Found null values in run_ends array. The run_ends array should not have null values."
                     .to_string(),

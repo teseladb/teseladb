@@ -10,9 +10,12 @@ use teseladb_sqlplan::common::{Result, ScalarValue};
 use teseladb_sqlplan::expr::{ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF};
 
 mod arrays;
+mod codes;
 mod datetime;
+mod joined;
 mod math;
 mod nested;
+mod positions;
 mod regex;
 mod strings;
 

@@ -1817,10 +1817,19 @@ impl ScalarValue {
                 Box::new(ScalarValue::new_default(value_field.data_type())?),
             )),
 
-            // Map types
-            DataType::Map(field, _) => Ok(ScalarValue::Map(Rc::new(MapArray::from(
-                ArrayData::new_empty(field.data_type()),
-            )))),
+            // Map types: one row holding an empty map. The field is the map's entries, a struct, so the map is
+            // built around empty entries rather than from the entries' empty data.
+            DataType::Map(field, sorted) => {
+                let entries = new_empty_array(field.data_type()).as_struct().clone();
+                let offsets = teseladb_columns::buffer::OffsetBuffer::new_zeroed(1);
+                Ok(ScalarValue::Map(Rc::new(MapArray::try_new(
+                    Rc::clone(field),
+                    offsets,
+                    entries,
+                    None,
+                    *sorted,
+                )?)))
+            }
 
             // Union types - return first variant with default value
             DataType::Union(fields, mode) => {
