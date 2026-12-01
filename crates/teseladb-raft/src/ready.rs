@@ -2,6 +2,7 @@
 
 use teseladb_types::{Nanos, NodeId};
 
+use crate::log::LogGap;
 use crate::message::{Entry, HardState, Message, Snapshot};
 use crate::raft::Role;
 
@@ -23,6 +24,20 @@ pub struct ReadState {
     pub index: u64,
 }
 
+/// Committed entries the store no longer gives although they were never handed out for
+/// application: a snapshot saved past them compacted them, or their data was shed. The group
+/// cannot apply anything past them; the caller stops it rather than letting it commit without
+/// applying.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ApplyGap {
+    /// First entry that was due for application.
+    pub from: u64,
+    /// Last entry that was due.
+    pub upto: u64,
+    /// What the store answered.
+    pub gap: LogGap,
+}
+
 /// Actions the caller has to execute.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Ready {
@@ -42,6 +57,9 @@ pub struct Ready {
     pub messages_after_persist: Vec<Message>,
     /// Committed entries to apply, in order.
     pub committed: Vec<Entry>,
+    /// The entries due for application could not be read from the store (`committed` is then
+    /// empty): the group has to stop.
+    pub apply_gap: Option<ApplyGap>,
     /// `ReadIndex` reads that are ready.
     pub read_states: Vec<ReadState>,
     /// Change of role or leader.

@@ -1910,6 +1910,16 @@ impl<S: StateMachine> MultiRaftCore<S> {
         if !ok {
             return;
         }
+        // Committed entries the log no longer has, never applied: the group could only commit
+        // without applying, so it stops as for any other entry it cannot apply.
+        if let Some(gap) = rd.apply_gap {
+            let why = format!(
+                "entries {} to {} are committed, not applied and gone from the log ({:?})",
+                gap.from, gap.upto, gap.gap
+            );
+            self.stop(g, why);
+            return;
+        }
         let mut last = None;
         for e in &rd.committed {
             // A halted state machine is handed nothing more (007 FR-011): the entries stay in the

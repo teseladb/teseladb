@@ -6,9 +6,9 @@ mod common;
 
 use common::*;
 use teseladb_raft::{
-    ConfChange, ConfChangeKind, ConfState, Entry, EntryKind, HardState, LogStore, MemLogStore,
-    Message, MessageType, NodeId, ProposeError, RaftConfig, RawNode, Ready, Role, Snapshot,
-    SnapshotMeta, StepError,
+    ApplyGap, ConfChange, ConfChangeKind, ConfState, Entry, EntryKind, HardState, LogGap, LogStore,
+    MemLogStore, Message, MessageType, NodeId, ProposeError, RaftConfig, RawNode, Ready, Role,
+    Snapshot, SnapshotMeta, StepError,
 };
 use teseladb_types::{Bytes, GroupId, Nanos, Rng};
 
@@ -517,4 +517,32 @@ fn a_leader_cut_off_keeps_the_role_for_a_while_without_its_lease() {
     c.ticks(cfg(1).step_down_ticks);
     c.ready();
     assert_ne!(c.raw.status(&c.store).role, Role::Leader);
+}
+
+/// A store compacted past committed entries that were never handed out for application (a
+/// snapshot saved past them) gives them no more: the `Ready` says so instead of handing out
+/// nothing, which left the group committing without applying (seed 574 of the simulator's
+/// `range-docs`). Nothing past the gap is handed out.
+#[test]
+fn committed_entries_the_store_no_longer_has_are_reported_not_skipped() {
+    let hs = HardState { term: 1, vote: NodeId(0), commit: 3 };
+    let mut n = One::new(1, &[1], &[], &[1, 1, 1], hs, cfg);
+    assert_eq!(n.raw.apply_progress(), (0, 3), "three entries due, none handed out");
+    n.store.compact(SnapshotMeta { index: 2, term: 1, conf: n.raw.conf().clone() });
+    let rd = n.raw.ready(&n.store, &mut n.rng);
+    assert!(rd.committed.is_empty());
+    assert_eq!(rd.apply_gap, Some(ApplyGap { from: 1, upto: 3, gap: LogGap::Compacted }));
+    assert_eq!(n.raw.apply_progress(), (0, 3), "nothing handed out past the gap");
+    assert_eq!(n.raw.applied(), 0);
+}
+
+/// Entries the store has are handed out with no gap reported.
+#[test]
+fn committed_entries_the_store_has_report_no_gap() {
+    let hs = HardState { term: 1, vote: NodeId(0), commit: 3 };
+    let mut n = One::new(1, &[1], &[], &[1, 1, 1], hs, cfg);
+    let rd = n.ready();
+    assert_eq!(rd.committed.iter().map(|e| e.index).collect::<Vec<_>>(), vec![1, 2, 3]);
+    assert_eq!(rd.apply_gap, None);
+    assert_eq!(n.raw.applied(), 3);
 }

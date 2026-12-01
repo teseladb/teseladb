@@ -21,5 +21,5 @@ pub use message::{
     DecodeError, Entry, EntryKind, HardState, Message, MessageType, Snapshot, SnapshotMeta,
 };
 pub use raft::{ProposalId, ProposeError, RawNode, Role, StepError};
-pub use ready::{ReadState, Ready, SoftState, Status};
+pub use ready::{ApplyGap, ReadState, Ready, SoftState, Status};
 pub use teseladb_types::{GroupId, NodeId};
