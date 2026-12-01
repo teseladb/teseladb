@@ -8,8 +8,7 @@
 //!   too);
 //! - a `Freeze` that raises the cut;
 //! - the archive job of the next window `[low, high)` under the cut: the documents of the window read at a mark are
-//!   written as an archive file (`teseladb_sql::archive::file::write_file_plain`, the node's own writer with every
-//!   value plain, so that an object written again keeps its length) to the store, the
+//!   written as an archive file (`teseladb_sql::archive::file::write_file`, the node's own writer) to the store, the
 //!   manifest takes its entry, and the range's `Release` notes the window at a later mark (the store may be down: then
 //!   the job writes nothing and tries again later);
 //! - the store going down or up;
@@ -61,7 +60,7 @@ use teseladb_objstore::client::{Op, Reply};
 use teseladb_raftlog::Completions;
 use teseladb_range::archive::{Archive, FIRST, Released, Span};
 use teseladb_sql::archive::file::{
-    ArchiveRow, Expected, FileHeader, FileLayout, WrittenFile, key_rows, write_file_plain,
+    ArchiveRow, Expected, FileHeader, FileLayout, WrittenFile, key_rows, write_file,
 };
 use teseladb_sql::archive::files_to_read;
 use teseladb_sql::archive::footers::FooterCache;
@@ -90,9 +89,8 @@ const KEY_LEN: usize = 32;
 /// The master keys the nodes start with, and the one of the cluster's PKI, which wraps the shared form.
 const MASTERS: [u64; NODES] = [0x0011_2233, 0x4455_6677, 0x8899_aabb];
 const PKI: u64 = 0x5157_0066;
-/// The bytes of the field `pad` of an archived document: random bytes, which a rewrite of the object draws again
-/// (every archived document has a pad of this length, so a rewrite changes no value's length). With it a document
-/// has 62 bytes, under the 64 the format's column index truncates its bounds to.
+/// The bytes of the field `pad` of an archived document: random bytes, which a rewrite of the object draws again, of
+/// a length drawn up to twice this.
 const PAD: usize = 12;
 /// The bytes of footers each node keeps for its SQL reads (small, so that some go out).
 const FOOTER_BYTES: usize = 256 * 1024;
@@ -146,7 +144,7 @@ pub struct SqlArchive {
     in_use: [bool; NODES],
     /// Updates that would move a frozen document above the cut, refused by the leader's look at the old version.
     moves_refused: u64,
-    /// Documents written again over released ones, deletes, and objects written again with the same length.
+    /// Documents written again over released ones, deletes, and objects written again under their name.
     rewrites: u64,
     deletes: u64,
     objects_rewritten: u64,
@@ -343,10 +341,7 @@ fn draw_pads(w: &mut World, count: usize, len: usize) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// The archive file of `rows` (key, date, number) read at `mark`, document `i` with the pad `pads[i]`, written plain
-/// (`write_file_plain`: no dictionary, no compression, the checksum with all its digits). Every value of a document
-/// has a fixed width (integers, a date, a pad of [`PAD`] bytes), so the file's length depends only on its rows' count
-/// and layout: an object written again with other pads has the same length by construction, and other documents.
+/// The archive file of `rows` (key, date, number) read at `mark`, document `i` with the pad `pads[i]`.
 fn archive_file(
     rows: &[Row],
     mark: u64,
@@ -365,8 +360,7 @@ fn archive_file(
         schema_version: 0,
         field: FIELD.into(),
     };
-    write_file_plain(&table(), &header, archived, layout)
-        .map_err(|e| format!("an archive file: {e}"))
+    write_file(&table(), &header, archived, layout).map_err(|e| format!("an archive file: {e}"))
 }
 
 impl SqlArchive {
@@ -691,51 +685,53 @@ impl SqlArchive {
         }
     }
 
-    /// A released object written again under its name with the same documents and the same length (a store restored,
-    /// a job that ran twice): only their pads differ, so its checksum and the statistics of its documents do, and its
-    /// manifest entry names the new version. The file is plain with values of fixed width ([`archive_file`]), so its
-    /// footer sits at the same offsets as the old one's by construction.
+    /// A drawn released object written again under its name, on a drawn node, with pads of a drawn length.
     fn rewrite_object(&mut self, w: &mut World) {
         if self.down || self.manifest.entries.is_empty() {
             return;
         }
         let ids: Vec<u64> = self.manifest.entries.keys().copied().collect();
         let id = ids[w.rng.below(ids.len())];
-        let Some(entry) = self.manifest.entries.get(&id).cloned() else { return };
         let node = w.rng.below(NODES);
-        let rows = match self.object_rows(node, &entry) {
-            Ok(Some(rows)) if !rows.is_empty() => rows,
-            // An object without documents has no value to change.
-            Ok(_) => return,
-            Err(error) => return self.fail(error),
-        };
-        let pads = draw_pads(w, rows.len(), PAD);
-        let written = match archive_file(&rows, entry.mark.physical, layout_of(id), &pads) {
-            Ok(written) => written,
-            Err(error) => return self.fail(error),
-        };
-        if written.bytes.len() as u64 != entry.bytes.saturating_sub(SEAL_BYTES) {
-            return self.fail(format!(
-                "the object {} written again with other pads has {} bytes, not its {}",
-                entry.object,
-                written.bytes.len(),
-                entry.bytes.saturating_sub(SEAL_BYTES)
-            ));
+        let pad_len = w.rng.range(1, 2 * PAD as u64 + 1) as usize;
+        if let Err(error) = self.rewrite_entry(w, id, node, pad_len) {
+            self.fail(error);
         }
+    }
+
+    /// The object of entry `id` written again under its name on node `node` with the same documents (a store
+    /// restored, a job that ran twice), but pads of `pad_len` random bytes: its checksum, its length and the statistics
+    /// of its documents change, and its manifest entry names the new version. Whether it was written (not when the
+    /// store is down or the object has no document).
+    fn rewrite_entry(
+        &mut self,
+        w: &mut World,
+        id: u64,
+        node: usize,
+        pad_len: usize,
+    ) -> Result<bool, String> {
+        let Some(entry) = self.manifest.entries.get(&id).cloned() else { return Ok(false) };
+        let rows = match self.object_rows(node, &entry)? {
+            Some(rows) if !rows.is_empty() => rows,
+            // The store is down, or an object without documents has no value to change.
+            _ => return Ok(false),
+        };
+        let pads = draw_pads(w, rows.len(), pad_len);
+        let written = archive_file(&rows, entry.mark.physical, layout_of(id), &pads)?;
         if written.checksum == entry.checksum {
-            return;
+            return Ok(false);
         }
-        let body = match self.seal_on(w, node, &written.bytes) {
-            Ok(body) => body,
-            Err(error) => return self.fail(error),
-        };
+        let body = self.seal_on(w, node, &written.bytes)?;
+        let bytes = body.len() as u64;
         if self.store.apply(&Op::Put { key: entry.object.clone(), body }).is_err() {
-            return;
+            return Ok(false);
         }
         if let Some(kept) = self.manifest.entries.get_mut(&id) {
             kept.checksum = written.checksum;
+            kept.bytes = bytes;
         }
         self.objects_rewritten += 1;
+        Ok(true)
     }
 
     /// The rows (key, date, number) of the object of `entry`, read on node `node` and checked against the entry;
@@ -1100,25 +1096,23 @@ mod tests {
     }
 
     #[test]
-    fn an_object_written_again_has_its_old_length_by_construction_with_other_documents() {
+    fn an_object_written_again_with_other_pads_reads_the_same_dates_and_numbers() {
         let mut w = World::new(41, 1, 1, false);
         for count in [1_u64, 7, 30] {
             let rows: Vec<Row> =
                 (0..count).map(|i| (key_of(i), (i * 25) as i64, (i * 13 % 1_000) as i64)).collect();
             let layout = layout_of(count);
-            // Pads of every kind: random, the least and the greatest bytes (the documents' statistics move).
             let first = archive_file(&rows, 50, layout, &draw_pads(&mut w, rows.len(), PAD))
                 .expect("a file");
             let others = [
-                draw_pads(&mut w, rows.len(), PAD),
+                draw_pads(&mut w, rows.len(), 2 * PAD),
                 vec![vec![0x00; PAD]; rows.len()],
-                vec![vec![0xff; PAD]; rows.len()],
+                vec![vec![0xff; 1]; rows.len()],
             ];
             for pads in others {
                 let again = archive_file(&rows, 50, layout, &pads).expect("a file");
 
-                assert_eq!(again.bytes.len(), first.bytes.len(), "{count} rows");
-                assert_ne!(again.checksum, first.checksum, "other documents");
+                assert_ne!(again.checksum, first.checksum, "{count} rows: other documents");
                 assert_ne!(again.bytes, first.bytes);
                 // It reads as its manifest entry names it, with the same dates and numbers.
                 let expected = Expected { rows: again.rows, checksum: again.checksum };

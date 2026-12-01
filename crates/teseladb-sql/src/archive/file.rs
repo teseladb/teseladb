@@ -190,34 +190,8 @@ pub fn file_schema(schema: &Schema) -> SchemaRef {
 pub fn write_file(
     schema: &SchemaRef,
     header: &FileHeader,
-    rows: Vec<ArchiveRow>,
-    layout: FileLayout,
-) -> Result<WrittenFile, ArchiveError> {
-    write(schema, header, rows, layout, false)
-}
-
-/// The file [`write_file`] writes, but with every value plain: no dictionary, no compression, and the checksum in its
-/// metadata with all its 20 digits. Its length then depends only on the schema, the layout and the lengths of the
-/// values: two files of the same rows whose documents differ only in bytes of fixed-width values (an integer, a
-/// binary of one length) have the same length and other checksums. The simulator writes its archive objects so, to
-/// write one again under its name with its footer at the same offsets (025 FR-067, lane SIM1); a reader reads it as
-/// any other file.
-pub fn write_file_plain(
-    schema: &SchemaRef,
-    header: &FileHeader,
-    rows: Vec<ArchiveRow>,
-    layout: FileLayout,
-) -> Result<WrittenFile, ArchiveError> {
-    write(schema, header, rows, layout, true)
-}
-
-/// [`write_file`], or [`write_file_plain`] when `plain`.
-fn write(
-    schema: &SchemaRef,
-    header: &FileHeader,
     mut rows: Vec<ArchiveRow>,
     layout: FileLayout,
-    plain: bool,
 ) -> Result<WrittenFile, ArchiveError> {
     rows.sort_by_cached_key(|row| order_of(row, &header.field));
     let mut decoder = BatchDecoder::new(Rc::clone(schema), None);
@@ -241,18 +215,11 @@ fn write(
         KeyValue::new(META_SPAN.into(), format!("{}-{}", hex(&header.span.0), hex(&header.span.1))),
         KeyValue::new(META_COLLECTION.into(), header.collection.to_string()),
         KeyValue::new(META_SCHEMA_VERSION.into(), header.schema_version.to_string()),
-        KeyValue::new(
-            META_CHECKSUM.into(),
-            if plain { format!("{sum:020}") } else { sum.to_string() },
-        ),
+        KeyValue::new(META_CHECKSUM.into(), sum.to_string()),
     ];
-    let builder = WriterProperties::builder().set_created_by(CREATED_BY.to_owned());
-    let builder = if plain {
-        builder.set_compression(Compression::UNCOMPRESSED).set_dictionary_enabled(false)
-    } else {
-        builder.set_compression(Compression::ZSTD(ZstdLevel::default()))
-    };
-    let props = builder
+    let props = WriterProperties::builder()
+        .set_created_by(CREATED_BY.to_owned())
+        .set_compression(Compression::ZSTD(ZstdLevel::default()))
         .set_statistics_enabled(EnabledStatistics::Page)
         .set_max_row_group_row_count(Some(layout.row_group_rows.max(1)))
         .set_max_row_group_bytes(Some(MAX_ROW_GROUP_BYTES))

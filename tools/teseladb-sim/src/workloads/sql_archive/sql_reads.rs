@@ -495,17 +495,27 @@ mod tests {
         let first = archive.sql_statement(&mut w, (archive.tick, &scan), mode, calm(0), false);
         archive.check_sql(first, (archive.tick, &scan), mode);
         assert!(archive.footers[0].entries() > 0);
-        for _ in 0..200 {
-            if archive.objects_rewritten > 0 {
+        // An object with documents written again with pads four times as long: another length, another checksum.
+        let ids: Vec<u64> = archive.manifest.entries.keys().copied().collect();
+        let mut rewritten = None;
+        for id in ids {
+            let before = archive.manifest.entries[&id].bytes;
+            if archive.rewrite_entry(&mut w, id, 1, 4 * super::super::PAD).expect("written again") {
+                rewritten = Some((before, archive.manifest.entries[&id].bytes));
                 break;
             }
-            archive.rewrite_object(&mut w);
         }
-        assert!(archive.objects_rewritten > 0, "an object written again with its length");
-        // The same node reads the new version: the footer of the old one is not taken.
+        let (before, after) = rewritten.expect("an object with documents written again");
+        assert_ne!(before, after, "the object's new version has another length");
+        // The same node reads the new version. The correct cache never takes the footer kept of the old one; the faulty
+        // variant, which keeps ranges by name and place from the end, serves the old footer and the read fails.
         let again = archive.sql_statement(&mut w, (archive.tick, &scan), mode, calm(0), false);
         archive.check_sql(again, (archive.tick, &scan), mode);
-        assert_eq!(archive.failed, None);
+        if cfg!(teseladb_bug = "sql_footer_cache_ignores_version") {
+            assert!(archive.failed.is_some(), "the old footer was served for the new version");
+        } else {
+            assert_eq!(archive.failed, None);
+        }
     }
 
     #[test]
