@@ -5,14 +5,19 @@
 
 use std::rc::Rc;
 
-use teseladb_columns::array::{Array, ArrayRef, BooleanArray, Int64Array, UInt32Array};
+use teseladb_columns::array::{
+    Array, ArrayRef, BooleanArray, Int64Array, StructArray, UInt32Array,
+};
 use teseladb_columns::compute::{cast, concat, take};
 use teseladb_columns::datatypes::{DataType, Field, FieldRef, Schema};
 use teseladb_sqlfn::aggregate;
+use teseladb_sqlfn::aggregate::common::aggregate::groups_accumulator::GroupsAccumulatorAdapter;
 use teseladb_sqlfn::physical::PhysicalExpr;
 use teseladb_sqlfn::physical::expressions::{Column, Literal};
 use teseladb_sqlplan::common::{Result, ScalarValue};
-use teseladb_sqlplan::expr::{Accumulator, AggregateUDF, EmitTo, GroupSelection};
+use teseladb_sqlplan::expr::{
+    Accumulator, AggregateUDF, EmitTo, GroupSelection, GroupsAccumulator,
+};
 use teseladb_sqlplan::function_args::aggregate::accumulator::{AccumulatorArgs, StateFieldsArgs};
 
 /// The groups of the rows: row `r` is in group `r % GROUPS`.
@@ -123,6 +128,13 @@ impl Call {
 /// `values` as a column of `kind`.
 fn column(kind: &DataType, values: &[Option<i64>]) -> ArrayRef {
     let ints: ArrayRef = Rc::new(Int64Array::from(values.to_vec()));
+    if let DataType::Struct(fields) = kind {
+        // A struct of one integer field, null where the integer is.
+        let nulls = ints.nulls().cloned();
+        return Rc::new(
+            StructArray::try_new(fields.clone(), vec![ints], nulls).expect("a struct of one field"),
+        );
+    }
     let through = match kind {
         DataType::Binary | DataType::LargeBinary | DataType::BinaryView => Some(DataType::Utf8),
         DataType::Date32 => Some(DataType::Int32),
@@ -218,9 +230,35 @@ fn check(call: &Call) -> Result<()> {
     }
 
     if call.function.groups_accumulator_supported(call.args()?) {
-        check_groups(call, &parts, &what)?;
+        let native = || call.function.create_groups_accumulator(call.args()?);
+        check_groups(call, &parts, &what, &native)?;
     }
-    Ok(())
+    // The adapter keeps one accumulator per group for the functions without groups of their own.
+    let factory = factory(call);
+    let adapter = || -> Result<Box<dyn GroupsAccumulator>> {
+        Ok(Box::new(GroupsAccumulatorAdapter::new(factory.clone())))
+    };
+    check_groups(call, &parts, &format!("{what} adapted"), &adapter)
+}
+
+/// A maker of accumulators of `call` that owns what it needs, as the adapter keeps it.
+fn factory(call: &Call) -> impl Fn() -> Result<Box<dyn Accumulator>> + Clone + 'static {
+    let function = Rc::clone(&call.function);
+    let (schema, fields, exprs) = (call.schema.clone(), call.fields.clone(), call.exprs.clone());
+    let (distinct, ignore_nulls) = (call.distinct, call.ignore_nulls);
+    move || {
+        function.accumulator(AccumulatorArgs {
+            return_field: function.return_field(&fields)?,
+            schema: &schema,
+            ignore_nulls,
+            order_bys: &[],
+            is_reversed: false,
+            name: function.name(),
+            is_distinct: distinct,
+            exprs: &exprs,
+            expr_fields: &fields,
+        })
+    }
 }
 
 /// The value of each group over the rows that `keep` keeps.
@@ -246,7 +284,12 @@ fn per_group(
         .collect()
 }
 
-fn check_groups(call: &Call, parts: &[Vec<ArrayRef>], what: &str) -> Result<()> {
+fn check_groups(
+    call: &Call,
+    parts: &[Vec<ArrayRef>],
+    what: &str,
+    made: &dyn Fn() -> Result<Box<dyn GroupsAccumulator>>,
+) -> Result<()> {
     let columns: Vec<ArrayRef> = (0..parts[0].len())
         .map(|index| {
             let pieces: Vec<&dyn Array> = parts.iter().map(|part| part[index].as_ref()).collect();
@@ -256,11 +299,12 @@ fn check_groups(call: &Call, parts: &[Vec<ArrayRef>], what: &str) -> Result<()> 
     let rows = columns[0].len();
     let groups: Vec<usize> = (0..rows).map(|row| row % GROUPS).collect();
     let expected = per_group(call, &columns, |_| true)?;
-    let made = || call.function.create_groups_accumulator(call.args()?);
 
     let mut one = made()?;
     one.update_batch(&columns, &groups, None, GROUPS)?;
     assert!(one.size() > 0, "{what}: the size of its groups");
+    // Releasing spare capacity keeps the groups.
+    one.shrink_to_fit();
     if one.supports_evaluate_preserving() {
         assert_groups(&one.evaluate_preserving(GroupSelection::all(GROUPS))?, &expected, what)?;
     }
@@ -306,6 +350,10 @@ fn check_groups(call: &Call, parts: &[Vec<ArrayRef>], what: &str) -> Result<()> 
 
     // The state of each row on its own, merged under its group.
     let converter = made()?;
+    let no_rows: Vec<ArrayRef> = columns.iter().map(|column| column.slice(0, 0)).collect();
+    if let Ok(states) = converter.convert_to_state(&no_rows, None) {
+        assert!(states.iter().all(|state| state.is_empty()), "{what}: no rows, no states");
+    }
     if let Ok(states) = converter.convert_to_state(&columns, None) {
         let mut from_rows = made()?;
         from_rows.merge_batch(&states, &groups, GROUPS)?;
@@ -365,6 +413,7 @@ fn extremes_agree_for_every_kind_of_value() -> Result<()> {
         DataType::Boolean,
         DataType::Date32,
         decimal(),
+        DataType::Struct(vec![Field::new("v", DataType::Int64, true)].into()),
     ];
     for function in [aggregate::min_max::min_udaf(), aggregate::min_max::max_udaf()] {
         for call in calls_of(&function, &kinds) {
