@@ -57,19 +57,39 @@ fn main() {
                 a_secondary_statement_whose_replica_was_killed_reads_another_replica_at_its_mark,
             ),
         ],
-        &[("node", |a| config(a.join.clone()))],
+        &[
+            ("node", |a| config(a.join.clone())),
+            // A node whose leaves on its replica for another node's coordinator wait `holdReplicaMs` before they end
+            // (test seam): a kill of the node lands in the middle of the leaf, however short its read.
+            ("held", |a| {
+                let hold = a.param("holdReplicaMs").and_then(|ms| ms.parse().ok()).unwrap_or(0);
+                teseladb_server::sql_host::hold_replica_leaves(Duration::from_millis(hold));
+                config(a.join.clone())
+            }),
+        ],
     );
 }
+
+/// How long a held node's replica leaves wait before they end: long enough for the test to see one and kill its node,
+/// short enough that the leaf run again on a held replica delays the statement only by it.
+#[cfg(target_os = "linux")]
+const HOLD_REPLICA: &str = "holdReplicaMs=5000";
 
 /// Three nodes, `ROWS` documents in a collection over their ranges.
 #[cfg(target_os = "linux")]
 fn cluster() -> Vec<NodeProc> {
-    let first = start_self("node", &[], None, &[]);
+    cluster_of("node", &[])
+}
+
+/// [`cluster`] of nodes of `recipe` with `params`.
+#[cfg(target_os = "linux")]
+fn cluster_of(recipe: &str, params: &[&str]) -> Vec<NodeProc> {
+    let first = start_self(recipe, &[], None, params);
     assert!(first.wait_ready(READY), "the first node did not start");
     let seed = vec![first.peer_addr().to_string()];
     let mut nodes = vec![first];
     for _ in 0..2 {
-        let p = start_self("node", &seed, None, &[]);
+        let p = start_self(recipe, &seed, None, params);
         assert!(p.wait_ready(READY), "a node did not join");
         nodes.push(p);
     }
@@ -168,9 +188,10 @@ fn placements(nodes: &[NodeProc]) -> String {
             // Where its statements placed their leaves, the leaves it ran for any coordinator and how many of them
             // ended with an error (a leaf placed here that ended at once never shows in `fragments`).
             Some(Value::Document(sql)) => format!(
-                "placed {:?}, ran {:?}, errors {:?}",
+                "placed {:?}, ran {:?} ({:?} for other nodes), errors {:?}",
                 sql.get("replicaPlacement"),
                 sql.get("fragmentsRun"),
+                sql.get("fragmentsFromOtherNodes"),
                 sql.get("fragmentErrors")
             ),
             other => format!("no sql: {other:?}"),
@@ -204,15 +225,21 @@ fn spread_round(
         if let Some(pref) = pref {
             command.push("$readPreference", Value::Document(pref.clone()));
         }
+        let from_others =
+            |i: usize| sql_status(&mut Client::new(&nodes[i]), "fragmentsFromOtherNodes");
+        let before: Vec<i64> = (0..nodes.len()).map(from_others).collect();
         let r = c.run(DB, command);
         assert!(ok(&r), "{r:?}");
         let id = cursor_id(&r);
         assert_ne!(id, 0, "the result is larger than its first batch");
         let end = Instant::now() + Duration::from_secs(5);
         while Instant::now() < end {
+            // A leaf on a replica may read its part and end between two looks: under a replica preference, a node
+            // that ran a leaf for this coordinator since the statement began counts too (no other statement runs).
+            let ran_one = |i: usize| pref.is_some() && from_others(i) > before[i];
             let remote = (0..nodes.len())
                 .filter(|&i| i != coordinator)
-                .find(|&i| sql_status(&mut Client::new(&nodes[i]), "fragments") > 0);
+                .find(|&i| sql_status(&mut Client::new(&nodes[i]), "fragments") > 0 || ran_one(i));
             if let Some(remote) = remote {
                 return Some((coordinator, remote, c, id));
             }
@@ -262,16 +289,22 @@ fn read_rest(c: &mut Client, mut id: i64) -> Result<(usize, BTreeSet<String>), D
 /// follower of its range, at the statement's mark, never on the leader: its rows are every row once.
 #[cfg(target_os = "linux")]
 fn a_secondary_statement_whose_replica_was_killed_reads_another_replica_at_its_mark() {
-    let mut nodes = cluster();
+    // Every node holds its replica leaves for other nodes' coordinators before they end: the kill below always lands
+    // in the middle of the leaf, which its coordinator must run again on another replica.
+    let mut nodes = cluster_of("held", &[HOLD_REPLICA]);
     // The statement's mark trails the clock by the leaders' lag: the load is under it after the lag.
     std::thread::sleep(Duration::from_millis(teseladb_server::sql::replica::REPLICA_LAG_MS + 500));
     let secondary = Document::new().with("mode", "secondary");
     let (_coordinator, remote, mut c, id) = spread_cursor_with(&nodes, Some(&secondary));
+    let retries = sql_status(&mut c, "fragmentRetries");
     nodes[remote].kill();
     let (read, ids) = read_rest(&mut c, id).expect("the other replica reads the fragment");
     let rows = usize::try_from(ROWS).expect("rows");
     // The first batch's row and the rest, each once.
     assert_eq!((read + 1, ids.len() + 1), (rows, rows));
+    // The leaf of the killed replica was run again, on another replica.
+    let after = sql_status(&mut c, "fragmentRetries");
+    assert!(after > retries, "no leaf was run again: {retries} -> {after}");
     until("the statement to let go of its cursor and its place", || {
         (sql_status(&mut c, "cursors") == 0 && running(&mut c) == 0).then_some(())
     });
