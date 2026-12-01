@@ -2457,7 +2457,7 @@ mod tests {
             ArrayData::builder(DataType::Int32)
                 .len(1)
                 .add_buffer(Buffer::from_slice_ref([1i32]))
-                .nulls(Some(NullBuffer::from(vec![true, true]))),
+                .nulls(Some(NullBuffer::from(vec![true, false]))),
             "null buffer incorrect size",
         );
         refused(
