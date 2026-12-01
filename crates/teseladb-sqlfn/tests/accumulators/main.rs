@@ -9,7 +9,7 @@ use teseladb_columns::array::{
     Array, ArrayRef, BooleanArray, Int64Array, StructArray, UInt32Array,
 };
 use teseladb_columns::compute::{cast, concat, take};
-use teseladb_columns::datatypes::{DataType, Field, FieldRef, Schema};
+use teseladb_columns::datatypes::{DataType, Field, FieldRef, Schema, TimeUnit};
 use teseladb_sqlfn::aggregate;
 use teseladb_sqlfn::aggregate::common::aggregate::groups_accumulator::GroupsAccumulatorAdapter;
 use teseladb_sqlfn::physical::PhysicalExpr;
@@ -137,7 +137,7 @@ fn column(kind: &DataType, values: &[Option<i64>]) -> ArrayRef {
     }
     let through = match kind {
         DataType::Binary | DataType::LargeBinary | DataType::BinaryView => Some(DataType::Utf8),
-        DataType::Date32 => Some(DataType::Int32),
+        DataType::Date32 | DataType::Time32(_) => Some(DataType::Int32),
         _ => None,
     };
     let ints = match through {
@@ -581,6 +581,33 @@ fn values_kept_in_the_order_of_the_rows_agree() -> Result<()> {
         for kind in [DataType::Int64, DataType::Utf8] {
             check(&Call::new(Rc::clone(&function), std::slice::from_ref(&kind), &[]))?;
             check(&Call::new(Rc::clone(&function), &[kind], &[]).ignoring_nulls())?;
+        }
+    }
+    // The first and last values keep a column of each primitive kind.
+    let kinds = [
+        DataType::Int8,
+        DataType::Int16,
+        DataType::UInt8,
+        DataType::UInt16,
+        DataType::UInt32,
+        DataType::Float32,
+        DataType::Decimal32(5, 1),
+        DataType::Decimal64(12, 2),
+        DataType::Decimal256(40, 3),
+        DataType::Timestamp(TimeUnit::Second, None),
+        DataType::Timestamp(TimeUnit::Millisecond, None),
+        DataType::Timestamp(TimeUnit::Microsecond, None),
+        DataType::Date64,
+        DataType::Time32(TimeUnit::Second),
+        DataType::Time32(TimeUnit::Millisecond),
+        DataType::Time64(TimeUnit::Microsecond),
+        DataType::Time64(TimeUnit::Nanosecond),
+    ];
+    for function in
+        [aggregate::first_last::first_value_udaf(), aggregate::first_last::last_value_udaf()]
+    {
+        for call in calls_of(&function, &kinds) {
+            check(&call)?;
         }
     }
     let nth = aggregate::nth_value::nth_value_udaf();
