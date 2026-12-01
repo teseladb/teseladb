@@ -54,13 +54,17 @@ const READY: Duration = Duration::from_secs(30);
 const READY_LINE: &str = "ready node_id=";
 
 /// The options of `teseladb start` every node of these tests takes. Several nodes on one machine:
-/// none opens the HTTP port of 019.
+/// none opens the HTTP port of 019 nor the SQL ports of 025 (27300 and 27310 by default).
 #[cfg(target_os = "linux")]
 const START: &[&str] = &[
     "start",
     "--admin-listen",
     "127.0.0.1:0",
     "--http-port",
+    "0",
+    "--sql-port",
+    "0",
+    "--flight-port",
     "0",
     "--insecure",
     "--cores",

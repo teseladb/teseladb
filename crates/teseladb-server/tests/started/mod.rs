@@ -87,8 +87,11 @@ pub fn start_with(data: &Path, log: &Path, extra: &[&str]) -> Started {
         log.to_str().unwrap(),
     ]
     .iter()
-    // Several nodes on one machine: none opens the HTTP port of 019 unless `extra` names one.
+    // Several nodes on one machine: none opens the HTTP port of 019 nor the SQL ports of 025
+    // (27300 and 27310 by default) unless `extra` names one.
     .chain(if extra.contains(&"--http-port") { &[][..] } else { &["--http-port", "0"][..] })
+    .chain(if extra.contains(&"--sql-port") { &[][..] } else { &["--sql-port", "0"][..] })
+    .chain(if extra.contains(&"--flight-port") { &[][..] } else { &["--flight-port", "0"][..] })
     .chain(extra)
     .map(|s| s.to_string())
     .collect();

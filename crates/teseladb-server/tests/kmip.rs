@@ -537,10 +537,15 @@ fn start(f: &Fixture, log: &std::path::Path, extra: &[&str]) -> std::process::Ch
         "--peer-listen",
         "127.0.0.1:0",
         // A node of this machine may hold the default administration (27200) and HTTP (27080)
-        // ports: this test needs neither on a known port, nor the REST API.
+        // ports: this test needs neither on a known port, nor the REST API, nor the SQL ports
+        // of 025 (27300 and 27310).
         "--admin-listen",
         "127.0.0.1:0",
         "--http-port",
+        "0",
+        "--sql-port",
+        "0",
+        "--flight-port",
         "0",
         "--enableEncryption",
         "--kmipServerName",
