@@ -278,7 +278,7 @@ impl LeafFactory for Planned<'_> {
 }
 
 impl Planned<'_> {
-    /// Records the keyed stage `cut`, sending through `out`, after what feeds it, numbered as [`Hub::open_tree`]
+    /// Records the keyed stage `cut`, sending through `out`, after what feeds it, numbered as [`Hub::number`]
     /// numbers them: its number.
     pub(super) fn keyed(&mut self, cut: &KeyedCut, out: u32) -> Result<StageId> {
         let placement = self.placement;
