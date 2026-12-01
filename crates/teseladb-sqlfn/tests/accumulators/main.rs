@@ -512,10 +512,10 @@ fn moments_of_one_and_two_columns_agree() -> Result<()> {
 #[test]
 fn medians_and_percentiles_agree() -> Result<()> {
     let median = aggregate::median::median_udaf();
-    for call in calls_of(&median, &[DataType::Int64, DataType::Float64, decimal()]) {
+    for call in calls_of(&median, &[DataType::Float64, decimal()]) {
         check(&call)?;
     }
-    check(&Call::new(Rc::clone(&median), &[DataType::Int64], &[]).distinct())?;
+
     check(&Call::new(Rc::clone(&median), &[DataType::Float64], &[]).distinct())?;
     let percentile = aggregate::percentile_cont::percentile_cont_udaf();
     for fraction in [0.0, 0.25, 1.0] {

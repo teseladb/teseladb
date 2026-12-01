@@ -1149,7 +1149,7 @@ mod tests {
             // Beside a list column: a number.
             "SELECT 1 FROM pg_catalog.pg_constraint WHERE conkey = 5",
             // A function over a subquery other than `array`.
-            "SELECT exists_in(SELECT 1)",
+            "SELECT exists_in((SELECT 1))",
             // `format` without arguments, or whose text is not a literal text.
             "SELECT format()",
             "SELECT format(1, a) FROM t",

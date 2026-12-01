@@ -591,7 +591,14 @@ fn a_partial_top_of_no_groups_keeps_every_group_of_its_range() {
     let catalogue = Catalogue::operators();
     let sql = "SELECT country, max(qty) AS m FROM events GROUP BY country ORDER BY m DESC LIMIT 2";
     let (rows, leaves) = spread_rows(&catalogue, sql, 2);
-    assert_eq!(rows, catalogue.rows(sql));
+    // Countries tied on the maximum may come in either order: the maxima must be the statement's, and each row a
+    // group of the table.
+    let maxima = |rows: &[String]| -> Vec<String> {
+        rows.iter().map(|row| row.rsplit('|').next().unwrap_or_default().to_owned()).collect()
+    };
+    assert_eq!(maxima(&rows), maxima(&catalogue.rows(sql)));
+    let groups = catalogue.rows("SELECT country, max(qty) AS m FROM events GROUP BY country");
+    assert!(rows.iter().all(|row| groups.contains(row)), "{rows:?}");
     let bounded = leaves.cuts[0].clone();
     let mut unbounded = bounded.clone();
     let Some(PartialSpec::Aggregate { top: Some(top), .. }) = &mut unbounded.partial else {

@@ -1531,7 +1531,10 @@ mod tests {
         assert_eq!(aliased.signature(), reduce.signature());
         assert!(aliased.inner().as_ref().dyn_eq(aliased.inner().as_ref()));
         assert_eq!(aliased.schema_name(&[col("a")])?, reduce.schema_name(&[col("a")])?);
-        assert!(!aliased.clear_null_values() && !aliased.short_circuits());
+        assert_eq!(
+            (aliased.clear_null_values(), aliased.short_circuits()),
+            (reduce.clear_null_values(), reduce.short_circuits())
+        );
         assert_eq!(aliased.conditional_arguments(&[col("a")]), None);
         assert!(aliased.coerce_value_types(&[DataType::Int32]).is_err());
         assert_eq!(aliased.coerce_values_for_lambdas(&[])?, None);
