@@ -661,7 +661,11 @@ mod tests {
             join.take_part(index);
         }
         join.hold_outside(&env);
-        assert_eq!(env.memory.used(), before, "everything given back");
+        // The partitions taken leave an empty table each, which still holds its first block.
+        let empty: usize = join.parts.iter().map(|part| part.table.allocated_bytes()).sum();
+        assert_eq!(env.memory.used() - before, empty, "the rows' tables and marks given back");
+        drop(join);
+        assert_eq!(env.memory.used(), before, "everything given back once the join is dropped");
         Ok(())
     }
 }
