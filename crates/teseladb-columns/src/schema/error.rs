@@ -172,4 +172,62 @@ mod test {
 
         assert!(matches!(source, ArrowError::DivideByZero));
     }
+
+    #[test]
+    fn errors_of_input_output_and_of_text_become_errors_of_the_columns() {
+        let io = ArrowError::from(std::io::Error::other("disk gone"));
+        assert_eq!(io.to_string(), "Io error: disk gone");
+        assert!(io.source().is_some());
+
+        let bytes = [0xff_u8];
+        let Err(utf8) = std::str::from_utf8(&bytes) else {
+            panic!("0xff is not UTF-8");
+        };
+        assert!(ArrowError::from(utf8).to_string().starts_with("Parser error: invalid utf-8"));
+        let Err(owned) = String::from_utf8(bytes.to_vec()) else {
+            panic!("0xff is not UTF-8");
+        };
+        assert!(ArrowError::from(owned).to_string().starts_with("Parser error: invalid utf-8"));
+
+        // A writer that refuses every byte keeps its buffered bytes when it is unwrapped.
+        struct Refusing;
+        impl Write for Refusing {
+            fn write(&mut self, _bytes: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("refused"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut buffered = std::io::BufWriter::new(Refusing);
+        buffered.write_all(b"x").expect("the buffer takes one byte");
+        let Err(into_inner) = buffered.into_inner() else {
+            panic!("the writer refuses the byte");
+        };
+        assert_eq!(ArrowError::from(into_inner).to_string(), "Io error: refused");
+    }
+
+    #[test]
+    fn every_error_says_what_kind_it_is() {
+        let shown = [
+            (ArrowError::NotYetImplemented("a".into()), "Not yet implemented: a"),
+            (ArrowError::MemoryError("a".into()), "Memory error: a"),
+            (ArrowError::SchemaError("a".into()), "Schema error: a"),
+            (ArrowError::ArithmeticOverflow("a".into()), "Arithmetic overflow: a"),
+            (ArrowError::DivideByZero, "Divide by zero error"),
+            (ArrowError::AvroError("a".into()), "Avro error: a"),
+            (ArrowError::CsvError("a".into()), "Csv error: a"),
+            (ArrowError::JsonError("a".into()), "Json error: a"),
+            (ArrowError::IpcError("a".into()), "Ipc error: a"),
+            (ArrowError::ParquetError("a".into()), "Parquet argument error: a"),
+            (ArrowError::CDataInterface("a".into()), "C Data interface error: a"),
+            (ArrowError::DictionaryKeyOverflowError, "Dictionary key bigger than the key type"),
+            (ArrowError::RunEndIndexOverflowError, "Run end index bigger than the run-end type"),
+            (ArrowError::OffsetOverflowError(7), "Offset overflow error: 7"),
+        ];
+        for (error, text) in shown {
+            assert_eq!(error.to_string(), text);
+            assert!(error.source().is_none(), "{text}");
+        }
+    }
 }
