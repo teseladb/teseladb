@@ -789,9 +789,6 @@ impl PullUpCorrelatedExpr {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        if grouping_sets.is_empty() {
-            return GroupingSetsPullUp::NoColumnsToAdd;
-        }
 
         // The same columns `collect_missing_exprs` appends: the correlated columns
         // and the columns of a pulled up HAVING, minus the ones `group_expr`
@@ -1322,9 +1319,12 @@ fn filter_exprs_evaluation_result_on_empty_batch(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
-    use crate::expr::{col, out_ref_col};
+    use crate::expr::{ExprFunctionExt, col, out_ref_col};
+    use crate::optimizer::test::functions::row_number_udwf;
+    use crate::optimizer::test::test_table_scan;
     use teseladb_columns::datatypes::DataType;
 
     #[test]
@@ -1352,6 +1352,182 @@ mod tests {
             build_join_filter(filters, [&column, &column], "sq")?,
             Some(col("sq.a").eq(col("t.a")).and(col("t.a").gt(lit(1))))
         );
+        Ok(())
+    }
+
+    fn outer_a() -> Expr {
+        out_ref_col(DataType::UInt32, "outer.a")
+    }
+
+    fn grouping_sets_aggregate(sets: Vec<Vec<Expr>>) -> Result<Aggregate> {
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .aggregate(
+                vec![Expr::GroupingSet(GroupingSet::GroupingSets(sets))],
+                Vec::<Expr>::new(),
+            )?
+            .build()?;
+        let LogicalPlan::Aggregate(aggregate) = plan else {
+            panic!("the builder made no aggregate");
+        };
+        Ok(aggregate)
+    }
+
+    #[test]
+    fn the_default_pull_up_starts_as_a_new_one() {
+        let pull_up = PullUpCorrelatedExpr::default();
+        assert!(pull_up.can_pull_up);
+        assert!(!pull_up.exists_sub_query);
+        assert!(!pull_up.need_handle_count_bug);
+        assert!(pull_up.join_filters.is_empty());
+        assert_eq!(pull_up.in_predicate_opt, None);
+        assert_eq!(pull_up.pull_up_having_expr, None);
+    }
+
+    #[test]
+    fn a_pulled_up_having_column_missing_from_a_set_extends_the_sets() -> Result<()> {
+        let aggregate = grouping_sets_aggregate(vec![vec![col("test.a"), col("test.b")]])?;
+        let mut pull_up = PullUpCorrelatedExpr::new();
+        let correlated = BTreeSet::from([Column::from("test.a")]);
+        assert_eq!(
+            pull_up.grouping_sets_pull_up_outcome(&aggregate, &correlated),
+            GroupingSetsPullUp::NoColumnsToAdd
+        );
+
+        pull_up.pull_up_having_expr =
+            Some(Expr::Column(Column::new_unqualified("c")).gt(lit(1u32)));
+        assert_eq!(
+            pull_up.grouping_sets_pull_up_outcome(&aggregate, &correlated),
+            GroupingSetsPullUp::SafeToExtend
+        );
+
+        pull_up
+            .column_refs_above
+            .push(BTreeSet::from([Column::new_unqualified(Aggregate::INTERNAL_GROUPING_ID)]));
+        assert_eq!(
+            pull_up.grouping_sets_pull_up_outcome(&aggregate, &correlated),
+            GroupingSetsPullUp::Unsafe
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn missing_expressions_keep_one_copy_of_a_repeated_expression() -> Result<()> {
+        let plan = test_table_scan()?;
+        let mut pull_up = PullUpCorrelatedExpr::new();
+        let exprs = pull_up.collect_missing_exprs(
+            &[col("test.a"), col("test.a")],
+            &BTreeSet::from([Column::from("test.b")]),
+            plan.schema(),
+        )?;
+        assert_eq!(exprs, vec![col("test.a"), col("test.b")]);
+        Ok(())
+    }
+
+    #[test]
+    fn partitioning_a_window_adds_only_the_columns_it_lacks() -> Result<()> {
+        let window = row_number_udwf().call(vec![]).partition_by(vec![col("test.a")]).build()?;
+        let cols = BTreeSet::from([Column::from("test.a"), Column::from("test.b")]);
+        let expected = row_number_udwf()
+            .call(vec![])
+            .partition_by(vec![col("test.a"), col("test.b")])
+            .build()?;
+        assert_eq!(add_partition_by(&window.clone().alias("rn"), &cols), expected.alias("rn"));
+        assert_eq!(add_partition_by(&col("test.a"), &cols), col("test.a"));
+
+        let only_a = BTreeSet::from([Column::from("test.a")]);
+        assert!(partitions_by_all(&window.clone().alias("rn"), &only_a));
+        assert!(!partitions_by_all(&window, &cols));
+        assert!(!partitions_by_all(&col("test.a"), &only_a));
+        Ok(())
+    }
+
+    #[test]
+    fn an_equality_on_a_column_the_schema_lacks_is_not_partitionable() -> Result<()> {
+        let equality = col("test.a").eq(outer_a());
+        assert!(!is_partitionable_equality(&equality, &DFSchema::empty()));
+        let plan = test_table_scan()?;
+        assert!(is_partitionable_equality(&equality, plan.schema()));
+        assert!(!is_partitionable_equality(&col("test.a").gt(outer_a()), plan.schema()));
+        Ok(())
+    }
+
+    #[test]
+    fn an_in_predicate_drops_the_join_filter_with_its_operands_swapped() -> Result<()> {
+        let filters = vec![col("sq.a").eq(col("test.a")), col("test.b").eq(col("sq.b"))];
+        let in_predicate = col("test.a").eq(col("sq.a"));
+        assert_eq!(
+            remove_duplicated_filter(filters, &in_predicate)?,
+            vec![col("test.b").eq(col("sq.b"))]
+        );
+
+        let err = remove_duplicated_filter(vec![], &col("test.a").lt(col("sq.a"))).unwrap_err();
+        assert!(err.to_string().contains("in_predicate must use a commutative operator"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_filter_false_on_an_empty_input_keeps_the_counts_below() -> Result<()> {
+        let plan = test_table_scan()?;
+        let mut input_map = HashMap::with_hasher(crate::common::DefaultHashBuilder::default());
+        input_map.insert("count(*)".to_string(), lit(0i64));
+        let filter = Expr::Column(Column::new_unqualified("count(*)"))
+            .gt(lit(1i64))
+            .and(col("test.b").gt(lit(2u32)));
+        let mut result_map = HashMap::with_hasher(crate::common::DefaultHashBuilder::default());
+        let pulled_up = filter_exprs_evaluation_result_on_empty_batch(
+            &filter,
+            Rc::clone(plan.schema()),
+            &input_map,
+            &mut result_map,
+        )?;
+        assert_eq!(pulled_up, None);
+        assert_eq!(result_map.get("count(*)"), Some(&lit(0i64)));
+        Ok(())
+    }
+
+    #[test]
+    fn correlated_filter_columns_skip_the_uncorrelated_conjuncts() -> Result<()> {
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .filter(col("test.a").eq(outer_a()).and(col("test.b").gt(lit(1u32))))?
+            .build()?;
+        assert_eq!(correlated_filter_columns(&plan), vec![Column::from("test.a")]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_repeated_correlated_filter_becomes_one_join_filter() -> Result<()> {
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .filter(col("test.a").eq(outer_a()))?
+            .filter(col("test.a").eq(outer_a()))?
+            .build()?;
+        let mut pull_up = PullUpCorrelatedExpr::new();
+        let rewritten = plan.rewrite(&mut pull_up)?;
+        assert!(pull_up.can_pull_up);
+        assert_eq!(pull_up.join_filters, vec![col("test.a").eq(outer_a())]);
+        assert_eq!(pull_up.correlated_filters, vec![col("test.a").eq(outer_a())]);
+        assert_eq!(rewritten.data, test_table_scan()?);
+        Ok(())
+    }
+
+    #[test]
+    fn distinct_on_stops_the_pull_up_only_over_a_correlated_filter() -> Result<()> {
+        let correlated = LogicalPlanBuilder::from(test_table_scan()?)
+            .filter(col("test.a").eq(outer_a()))?
+            .distinct_on(vec![col("test.a")], vec![col("test.b")], None)?
+            .build()?;
+        let mut pull_up = PullUpCorrelatedExpr::new();
+        let rewritten = correlated.clone().rewrite(&mut pull_up)?;
+        assert!(!pull_up.can_pull_up);
+        assert!(!rewritten.transformed);
+        assert_eq!(rewritten.data, correlated);
+
+        let local = LogicalPlanBuilder::from(test_table_scan()?)
+            .distinct_on(vec![col("test.a")], vec![col("test.b")], None)?
+            .build()?;
+        let mut pull_up = PullUpCorrelatedExpr::new();
+        let rewritten = local.clone().rewrite(&mut pull_up)?;
+        assert!(pull_up.can_pull_up);
+        assert!(!rewritten.transformed);
         Ok(())
     }
 }
