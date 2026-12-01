@@ -277,10 +277,18 @@ impl ExchangeSender {
         }
     }
 
-    /// Chunk `chunk` ended: every partition gets its mark, also those that got no row of it.
+    /// Chunk `chunk` ended: each partition that got rows of it gets its mark, which makes the chunk whole there. A
+    /// partition that got none gets no frame: its receiver keeps nothing of a chunk without rows (every attempt sends
+    /// the same rows), and the end of the sender ([`ExchangeSender::finish`]) still reaches every partition. A local
+    /// exchange, whose rows all go to one partition, so sends nothing per batch to the others.
     pub fn end_chunk(&mut self, chunk: u32) {
         for partition in 0..self.outlets.len() {
+            if !self.outlets[partition].seq.contains_key(&chunk) {
+                continue;
+            }
             self.frame(partition, chunk, Vec::new(), true, false);
+            // The chunk is closed on this outlet: its sequence is not needed any more.
+            self.outlets[partition].seq.remove(&chunk);
         }
     }
 
