@@ -24,7 +24,8 @@
 //! - a SQL read of the same (lane SIM1, module `sql_reads`): see there.
 //!
 //! The faulty variant `archive_read_before_release` reads the files of windows released above the mark too: a read
-//! between a file's writing and its `Release` gets the window's documents twice.
+//! below a window's `Release` gets the documents its mark does not see yet (those it sees locally win over the
+//! files' rows, as the node's union takes them, so they do not come twice).
 //!
 //! The objects are sealed with the cluster's archive keys (025 FR-066, lane R5), as encryption at rest does: Group 0
 //! keeps each key only wrapped (`teseladb_meta::archive_keys::ArchiveKeys`, the node's own code), with the master key
@@ -93,8 +94,11 @@ const PAD: usize = 16;
 /// A rewrite of an object gives its documents pads of half [`PAD`] and puts the bytes left to its length in the pad
 /// of its first document, of at most this many bytes.
 const CARRIER: usize = 4096;
-/// The writings a rewrite takes to reach its length: each moves the first document's pad by what is left.
-const LENGTH_STEPS: usize = 12;
+/// The carrier's bytes of the writing that measures what a byte of it adds to the file.
+const SLOPE_BYTES: usize = 64;
+/// How far from its aim the carrier's length is tried, and the random contents it is tried with.
+const LENGTH_WINDOW: i64 = 16;
+const CONTENTS: usize = 6;
 /// The bytes of footers each node keeps for its SQL reads (small, so that some go out).
 const FOOTER_BYTES: usize = 256 * 1024;
 
@@ -348,9 +352,15 @@ fn draw_pads(w: &mut World, count: usize, len: usize) -> Vec<Vec<u8>> {
 }
 
 /// The archive file of `rows` read at `mark`, cut by `layout`, written to exactly `length` bytes with pads drawn from
-/// `w`: every document gets a pad of half [`PAD`] random bytes, and the first one carries the bytes left, set from
-/// the length the last writing missed by (the pads are random, so the format's compression keeps them almost byte for
-/// byte). `None` without a row to carry them, or when the length is not reached in [`LENGTH_STEPS`] writings.
+/// `w`: every document gets a pad of half [`PAD`] random bytes, and the first one carries the bytes left.
+///
+/// A byte more in the carrier is not a byte more in the file: the carrier may be the least or the greatest document,
+/// whose bytes the statistics of the page, of the column and of its index repeat, and the format's compression and
+/// the checksum's digits in the footer move the length by a byte or two. So the carrier's length is aimed at by the
+/// slope two writings measure (an empty carrier and one of [`SLOPE_BYTES`]), then every length within
+/// [`LENGTH_WINDOW`] of the aim is tried, nearest first, with each of [`CONTENTS`] random contents of the carrier,
+/// whose compression and checksum fill the lengths a slope above one skips. At most `2 + CONTENTS × (2 ×
+/// LENGTH_WINDOW + 1)` writings. `None` without a row to carry the bytes, or when none reaches the length.
 fn written_to_length(
     w: &mut World,
     rows: &[Row],
@@ -361,20 +371,33 @@ fn written_to_length(
         return Ok(None);
     }
     let mut pads = draw_pads(w, rows.len(), PAD / 2);
-    let pool = draw_pads(w, 1, CARRIER).remove(0);
+    let pools = draw_pads(w, CONTENTS, CARRIER);
     let target = i64::try_from(length).unwrap_or(i64::MAX);
-    let mut carried = (PAD / 2) as i64;
-    for _ in 0..LENGTH_STEPS {
-        let Some(carrier) = usize::try_from(carried).ok().and_then(|len| pool.get(..len)) else {
-            return Ok(None);
-        };
+    let length_with = |pads: &mut Vec<Vec<u8>>, carrier: &[u8]| {
         pads[0] = carrier.to_vec();
-        let written = archive_file(rows, mark, layout, &pads)?;
-        let missed = target - written.bytes.len() as i64;
-        if missed == 0 {
-            return Ok(Some(written));
+        archive_file(rows, mark, layout, pads)
+    };
+    let empty = length_with(&mut pads, &[])?;
+    let measured = length_with(&mut pads, &pools[0][..SLOPE_BYTES])?;
+    if empty.bytes.len() as i64 == target {
+        return Ok(Some(empty));
+    }
+    let slope =
+        ((measured.bytes.len() as f64 - empty.bytes.len() as f64) / SLOPE_BYTES as f64).max(0.5);
+    let aim = ((target - empty.bytes.len() as i64) as f64 / slope).round() as i64;
+    for pool in &pools {
+        for step in 0..=2 * LENGTH_WINDOW {
+            // The aim, then one above, one below, two above...
+            let offset = if step % 2 == 1 { step / 2 + 1 } else { -(step / 2) };
+            let Some(carrier) = usize::try_from(aim + offset).ok().and_then(|len| pool.get(..len))
+            else {
+                continue;
+            };
+            let written = length_with(&mut pads, carrier)?;
+            if written.bytes.len() as i64 == target {
+                return Ok(Some(written));
+            }
         }
-        carried += missed;
     }
     Ok(None)
 }
@@ -1024,24 +1047,26 @@ mod tests {
     }
 
     #[test]
-    fn a_file_read_before_its_release_gives_the_documents_of_its_window_twice() {
+    fn a_file_read_before_its_release_gives_documents_its_mark_does_not_see() {
         let mut w = World::new(11, 1, 1, false);
         let mut archive = frozen();
-        let before_release = archive.tick + 1;
-        archive.release(&mut w);
-        assert_eq!(archive.releases, 1);
+        // Documents 0..=4 were written at marks 1..=5, documents 5..=9 after; every window is released after them.
+        let early = 5;
+        while archive.released_to < 100 {
+            archive.release(&mut w);
+        }
         let scan = collection();
-        // The read's own mark: the window is not released yet, its local documents are read and the file is not.
-        let right =
-            archive.rows_at(before_release, before_release, &scan, 0).expect("rows").expect("up");
-        assert_eq!(
-            check(right, archive.want(before_release, &scan), before_release, &scan),
-            Ok(())
-        );
-        // The faulty read takes the file released above its mark: its window comes twice.
-        let faulty =
-            archive.rows_at(before_release, archive.tick, &scan, 1).expect("rows").expect("up");
-        assert!(check(faulty, archive.want(before_release, &scan), before_release, &scan).is_err());
+        // The read's own mark: no window is released yet, its local documents are read and no file is.
+        let right = archive.rows_at(early, early, &scan, 0).expect("rows").expect("up");
+        assert_eq!(check(right, archive.want(early, &scan), early, &scan), Ok(()));
+        // The faulty read takes the files released above its mark. The documents it sees locally are taken from
+        // there (a key the local side gives wins, as the node's union does), so they do not come twice; but the
+        // files also hold documents 5..=9, written after the mark: they come.
+        let faulty = archive.rows_at(early, archive.tick, &scan, 1).expect("rows").expect("up");
+        let extra: Vec<i64> =
+            faulty.iter().map(|(key, _, _)| id_of(key)).filter(|&id| id > 4).collect();
+        assert_eq!(extra, vec![5, 6, 7, 8, 9]);
+        assert!(check(faulty, archive.want(early, &scan), early, &scan).is_err());
         // At the Release's mark the local documents are hidden and the file gives them once.
         let at = archive.tick;
         let after = archive.rows_at(at, at, &scan, 2).expect("rows").expect("up");
