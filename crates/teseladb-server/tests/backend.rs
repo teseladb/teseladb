@@ -246,7 +246,9 @@ fn a_range_that_keeps_refusing_a_key_fails_the_request_fast_with_the_range_and_i
     let e = refusing().scan(&start, &end, 10, ReadConcern::Local).unwrap_err();
     let took = began.elapsed();
     assert!(took < OUT_OF_RANGE_WAIT + Duration::from_secs(2), "it waited {took:?}");
-    assert_eq!(e.code.code, 1, "{e:?}");
+    // `StaleConfig`, which a driver and a SQL coordinator send again.
+    assert_eq!(e.code.code, 13_388, "{e:?}");
+    assert!(e.labels.contains(&"RetryableError"), "{e:?}");
     assert!(e.errmsg.contains("range 1 "), "{}", e.errmsg);
     assert!(e.errmsg.contains("collection number 41"), "{}", e.errmsg);
     // A count of the collection's documents in the range gives up as fast: the caller reads them instead.
