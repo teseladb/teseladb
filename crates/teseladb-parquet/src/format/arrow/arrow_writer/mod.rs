@@ -1938,6 +1938,48 @@ mod tests {
         statistics::Statistics,
     };
 
+    /// The writer, driven as a [`RecordBatchWriter`], flushes a row group on demand, takes metadata after its
+    /// rows and bytes written through it between row groups, and the file reads back whole with the metadata;
+    /// the bytes it has handed to its sink are there once it syncs.
+    #[test]
+    fn a_writer_driven_as_a_batch_writer_reads_back_with_its_metadata_and_padding() {
+        let schema = Rc::new(Schema::new(vec![Field::new("n", DataType::Int32, false)]));
+        let batch = |values: Vec<i32>| {
+            RecordBatch::try_new(schema.clone(), vec![Rc::new(Int32Array::from(values))]).unwrap()
+        };
+        let mut out = Vec::new();
+        {
+            let mut writer = ArrowWriter::try_new(&mut out, schema.clone(), None).unwrap();
+            assert!(format!("{writer:?}").starts_with("ArrowWriter"));
+            RecordBatchWriter::write(&mut writer, &batch(vec![1, 2, 3])).unwrap();
+            assert!(writer.flushed_row_groups().is_empty());
+            writer.flush().unwrap();
+            assert_eq!(writer.flushed_row_groups().len(), 1);
+            writer.write_all(&[0u8; 7]).unwrap();
+            writer.sync().unwrap();
+            let handed = writer.inner().len();
+            assert!(handed > 7, "the magic, a row group and the padding");
+            assert_eq!(writer.inner_mut().len(), handed);
+            writer.append_key_value_metadata(KeyValue::new("k".to_string(), "v".to_string()));
+            RecordBatchWriter::write(&mut writer, &batch(vec![4, 5])).unwrap();
+            RecordBatchWriter::close(writer).unwrap();
+        }
+        let file = Bytes::from(out);
+        let reader = SerializedFileReader::new(file.clone()).unwrap();
+        let metadata = reader.metadata();
+        assert_eq!(metadata.num_row_groups(), 2);
+        let kv = metadata.file_metadata().key_value_metadata().unwrap();
+        assert!(kv.iter().any(|kv| kv.key == "k" && kv.value.as_deref() == Some("v")));
+        let read: Vec<i32> = ParquetRecordBatchReader::try_new(file, 16)
+            .unwrap()
+            .flat_map(|b| {
+                let b = b.unwrap();
+                b.column(0).as_primitive::<Int32Type>().values().to_vec()
+            })
+            .collect();
+        assert_eq!(read, [1, 2, 3, 4, 5]);
+    }
+
     /// A [`PageStore`] that allocates *sparse, non-contiguous* handles and keeps
     /// blobs in a `HashMap` — nothing like the default `Vec<Bytes>`. Used to
     /// prove the writer relies only on the opaque-handle contract and never on
