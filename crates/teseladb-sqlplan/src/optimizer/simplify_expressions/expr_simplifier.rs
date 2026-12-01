@@ -1606,9 +1606,8 @@ impl TreeNodeRewriter for Simplifier<'_> {
 
             // null in (x, y, z) --> null
             // null not in (x, y, z) --> null
-            Expr::InList(InList { expr, list, negated: _ })
-                if is_null(expr.as_ref()) && !list.is_empty() =>
-            {
+            // The arm above took the empty list.
+            Expr::InList(InList { expr, list: _, negated: _ }) if is_null(expr.as_ref()) => {
                 Transformed::yes(lit_bool_null())
             }
 
@@ -1616,9 +1615,12 @@ impl TreeNodeRewriter for Simplifier<'_> {
             Expr::InList(InList { expr, mut list, negated })
                 if list.len() == 1 && matches!(list.first(), Some(Expr::ScalarSubquery { .. })) =>
             {
-                let Expr::ScalarSubquery(subquery) = list.remove(0) else { unreachable!() };
-
-                Transformed::yes(Expr::InSubquery(InSubquery::new(expr, subquery, negated)))
+                match list.remove(0) {
+                    Expr::ScalarSubquery(subquery) => {
+                        Transformed::yes(Expr::InSubquery(InSubquery::new(expr, subquery, negated)))
+                    }
+                    _ => unreachable!("the guard matched a scalar subquery"),
+                }
             }
 
             // Combine multiple OR expressions into a single IN list expression if possible
@@ -1670,13 +1672,7 @@ impl TreeNodeRewriter for Simplifier<'_> {
                 match (*left, *right) {
                     (Expr::InList(l1), Expr::InList(l2)) => {
                         let simplified = inlist_intersection(l1.clone(), &l2, false)?;
-                        if let Some(simplified) =
-                            simplify_inlist_set_operation(info, &l1, &l2, simplified)?
-                        {
-                            Transformed::yes(simplified)
-                        } else {
-                            Transformed::no(Expr::InList(l1).and(Expr::InList(l2)))
-                        }
+                        Transformed::yes(simplify_inlist_set_operation(info, &l1, simplified)?)
                     }
                     // Matched previously once
                     _ => unreachable!(),
@@ -1702,13 +1698,7 @@ impl TreeNodeRewriter for Simplifier<'_> {
                 match (*left, *right) {
                     (Expr::InList(l1), Expr::InList(l2)) => {
                         let simplified = inlist_except(l1.clone(), &l2)?;
-                        if let Some(simplified) =
-                            simplify_inlist_set_operation(info, &l1, &l2, simplified)?
-                        {
-                            Transformed::yes(simplified)
-                        } else {
-                            Transformed::no(Expr::InList(l1).and(Expr::InList(l2)))
-                        }
+                        Transformed::yes(simplify_inlist_set_operation(info, &l1, simplified)?)
                     }
                     // Matched previously once
                     _ => unreachable!(),
@@ -1721,14 +1711,8 @@ impl TreeNodeRewriter for Simplifier<'_> {
             {
                 match (*left, *right) {
                     (Expr::InList(l1), Expr::InList(l2)) => {
-                        let simplified = inlist_except(l2.clone(), &l1)?;
-                        if let Some(simplified) =
-                            simplify_inlist_set_operation(info, &l1, &l2, simplified)?
-                        {
-                            Transformed::yes(simplified)
-                        } else {
-                            Transformed::no(Expr::InList(l1).and(Expr::InList(l2)))
-                        }
+                        let simplified = inlist_except(l2, &l1)?;
+                        Transformed::yes(simplify_inlist_set_operation(info, &l1, simplified)?)
                     }
                     // Matched previously once
                     _ => unreachable!(),
@@ -1742,13 +1726,7 @@ impl TreeNodeRewriter for Simplifier<'_> {
                 match (*left, *right) {
                     (Expr::InList(l1), Expr::InList(l2)) => {
                         let simplified = inlist_intersection(l1.clone(), &l2, true)?;
-                        if let Some(simplified) =
-                            simplify_inlist_set_operation(info, &l1, &l2, simplified)?
-                        {
-                            Transformed::yes(simplified)
-                        } else {
-                            Transformed::no(Expr::InList(l1).or(Expr::InList(l2)))
-                        }
+                        Transformed::yes(simplify_inlist_set_operation(info, &l1, simplified)?)
                     }
                     // Matched previously once
                     _ => unreachable!(),
@@ -1808,14 +1786,12 @@ impl TreeNodeRewriter for Simplifier<'_> {
                     get_preimage(left.as_ref(), right.as_ref(), info)?
                 {
                     rewrite_with_preimage(*interval, op, expr)?
-                } else if let Some(swapped) = op.swap() {
-                    if let PreimageResult::Range { interval, expr } =
-                        get_preimage(right.as_ref(), left.as_ref(), info)?
-                    {
-                        rewrite_with_preimage(*interval, swapped, expr)?
-                    } else {
-                        Transformed::no(Expr::BinaryExpr(BinaryExpr { left, op, right }))
-                    }
+                } else if let PreimageResult::Range { interval, expr } =
+                    get_preimage(right.as_ref(), left.as_ref(), info)?
+                {
+                    // Every comparison accepted above has a swapped form.
+                    let swapped = op.swap().expect("a comparison swaps its operands");
+                    rewrite_with_preimage(*interval, swapped, expr)?
                 } else {
                     Transformed::no(Expr::BinaryExpr(BinaryExpr { left, op, right }))
                 }
@@ -1845,10 +1821,10 @@ impl TreeNodeRewriter for Simplifier<'_> {
                     });
                 }
 
-                if let Some(rewritten) = rewritten {
-                    Transformed::yes(rewritten)
-                } else {
-                    Transformed::no(Expr::InList(InList { expr, list, negated }))
+                // An empty list was answered above, so the loop ran at least once.
+                match rewritten {
+                    Some(rewritten) => Transformed::yes(rewritten),
+                    None => Transformed::no(Expr::InList(InList { expr, list, negated })),
                 }
             }
 
@@ -2086,31 +2062,26 @@ fn inlist_except(mut l1: InList, l2: &InList) -> Result<Expr> {
 }
 
 /// Set algebra on `IN` lists is only sound if nullable list items are not
-/// discarded. When the tested expression is nullable, preserve the NULL branch
+/// discarded. Every caller first checks with
+/// [`inlists_have_set_comparable_literals`] that both lists hold only non-null
+/// literals. When the tested expression is nullable, preserve the NULL branch
 /// of an otherwise constant result explicitly.
 fn simplify_inlist_set_operation(
     info: &SimplifyContext,
     left: &InList,
-    right: &InList,
     result: Expr,
-) -> Result<Option<Expr>> {
-    for item in left.list.iter().chain(&right.list) {
-        if info.nullable(item)? {
-            return Ok(None);
-        }
-    }
-
+) -> Result<Expr> {
     if !is_true(&result) && !is_false(&result) {
-        return Ok(Some(result));
+        return Ok(result);
     }
 
-    Ok(Some(if !info.nullable(left.expr.as_ref())? {
+    Ok(if !info.nullable(left.expr.as_ref())? {
         result
     } else if is_true(&result) {
         Expr::IsNotNull(left.expr.clone()).or(lit_bool_null())
     } else {
         Expr::IsNull(left.expr.clone()).and(lit_bool_null())
-    }))
+    })
 }
 
 /// Conservatively checks the inputs whose evaluation can change when lowering
@@ -4546,18 +4517,10 @@ mod tests {
     #[test]
     fn simplify_inlist_set_operation_propagates_nullability_errors() {
         let info = SimplifyContext::builder().with_schema(expr_test_schema()).build();
-        let valid = InList { expr: Box::new(col("c1")), list: vec![lit("a")], negated: false };
-
-        let invalid_list_item =
-            InList { expr: Box::new(col("c1")), list: vec![col("missing")], negated: false };
-        let error = simplify_inlist_set_operation(&info, &invalid_list_item, &valid, lit(false))
-            .unwrap_err();
-        assert_contains!(error.to_string(), "No field named missing");
-
         let invalid_tested_expr =
             InList { expr: Box::new(col("missing")), list: vec![lit("a")], negated: false };
-        let error = simplify_inlist_set_operation(&info, &invalid_tested_expr, &valid, lit(false))
-            .unwrap_err();
+        let error =
+            simplify_inlist_set_operation(&info, &invalid_tested_expr, lit(false)).unwrap_err();
         assert_contains!(error.to_string(), "No field named missing");
     }
 
@@ -4565,11 +4528,31 @@ mod tests {
     fn simplify_inlist_set_operation_preserves_null_result() {
         let info = SimplifyContext::builder().with_schema(expr_test_schema()).build();
         let left = InList { expr: Box::new(col("c1")), list: vec![lit("a")], negated: false };
-        let right = InList { expr: Box::new(col("c1")), list: vec![lit("b")], negated: false };
 
         assert_eq!(
-            simplify_inlist_set_operation(&info, &left, &right, lit_bool_null()).unwrap(),
-            Some(lit_bool_null())
+            simplify_inlist_set_operation(&info, &left, lit_bool_null()).unwrap(),
+            lit_bool_null()
+        );
+    }
+
+    #[test]
+    fn simplify_inlist_set_operation_keeps_the_null_of_a_nullable_tested_expression() {
+        let info = SimplifyContext::builder().with_schema(expr_test_schema()).build();
+        let nullable = InList { expr: Box::new(col("c1")), list: vec![lit("a")], negated: false };
+        let non_null =
+            InList { expr: Box::new(col("c1_non_null")), list: vec![lit("a")], negated: false };
+
+        assert_eq!(
+            simplify_inlist_set_operation(&info, &nullable, lit(true)).unwrap(),
+            col("c1").is_not_null().or(lit_bool_null())
+        );
+        assert_eq!(
+            simplify_inlist_set_operation(&info, &nullable, lit(false)).unwrap(),
+            col("c1").is_null().and(lit_bool_null())
+        );
+        assert_eq!(
+            simplify_inlist_set_operation(&info, &non_null, lit(false)).unwrap(),
+            lit(false)
         );
     }
 
@@ -5388,5 +5371,132 @@ mod tests {
         // The cast should remain unchanged since the struct array is empty (0-row)
         let result = simplifier.simplify(expr.clone()).unwrap();
         assert_eq!(result, expr, "Struct cast with empty (0-row) array should remain unchanged");
+    }
+
+    /// One step of the algebraic rules over `expr`, without the other passes.
+    fn simplify_once(expr: Expr) -> Result<Transformed<Expr>> {
+        let info = SimplifyContext::builder().with_schema(expr_test_schema()).build();
+        Simplifier::new(&info).f_up(expr)
+    }
+
+    fn assert_unchanged_by_one_step(expr: Expr) {
+        let result = simplify_once(expr.clone()).unwrap();
+        assert!(!result.transformed, "{expr} changed to {}", result.data);
+        assert_eq!(result.data, expr);
+    }
+
+    #[test]
+    fn one_cycle_is_enough_when_the_maximum_is_one() -> Result<()> {
+        let simplifier =
+            ExprSimplifier::new(SimplifyContext::builder().with_schema(expr_test_schema()).build())
+                .with_max_cycles(1);
+        let (simplified, cycles) =
+            simplifier.simplify_with_cycle_count_transformed(col("c3_non_null").is_not_null())?;
+        assert_eq!(simplified.data, lit(true));
+        assert_eq!(cycles, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_boolean_literal_compared_with_a_number_is_left_alone() {
+        assert_unchanged_by_one_step(lit(true).eq(col("c3")));
+        assert_unchanged_by_one_step(col("c3").eq(lit(true)));
+        assert_unchanged_by_one_step(lit(false).not_eq(col("c3")));
+        assert_unchanged_by_one_step(col("c3").not_eq(lit(false)));
+    }
+
+    #[test]
+    fn a_nullable_value_with_its_negation_is_left_alone() {
+        assert_unchanged_by_one_step(col("c2").or(col("c2").not()));
+        assert_unchanged_by_one_step(col("c2").not().or(col("c2")));
+        assert_unchanged_by_one_step(col("c2").not().and(col("c2")));
+    }
+
+    #[test]
+    fn a_value_beside_a_combination_holding_it_is_absorbed() -> Result<()> {
+        let result = simplify_once(col("c2").or(col("c2").or(col("c2_non_null"))))?;
+        assert!(result.transformed);
+        assert_eq!(result.data, col("c2").or(col("c2_non_null")));
+
+        let result = simplify_once(col("c2").and(col("c2").and(col("c2_non_null"))))?;
+        assert!(result.transformed);
+        assert_eq!(result.data, col("c2").and(col("c2_non_null")));
+        Ok(())
+    }
+
+    #[test]
+    fn a_bitwise_combination_on_the_left_absorbs_into_its_operand() -> Result<()> {
+        let less_than_three = col("c2_non_null").lt(lit(3));
+        let expr = bitwise_and(
+            bitwise_or(less_than_three.clone(), col("c1_non_null")),
+            less_than_three.clone(),
+        );
+        assert_eq!(simplify_once(expr)?.data, less_than_three);
+
+        let expr = bitwise_or(
+            bitwise_and(less_than_three.clone(), col("c1_non_null")),
+            less_than_three.clone(),
+        );
+        assert_eq!(simplify_once(expr)?.data, less_than_three);
+        Ok(())
+    }
+
+    #[test]
+    fn a_case_without_branches_is_left_alone() {
+        assert_unchanged_by_one_step(Expr::Case(Case {
+            expr: None,
+            when_then_expr: vec![],
+            else_expr: Some(Box::new(lit(true))),
+        }));
+    }
+
+    #[test]
+    fn a_case_with_mostly_true_branches_becomes_a_negated_case() -> Result<()> {
+        let whens = ["c2", "c2_non_null", "c2"];
+        let case = Expr::Case(Case {
+            expr: None,
+            when_then_expr: whens
+                .iter()
+                .map(|name| (Box::new(col(*name)), Box::new(lit(true))))
+                .collect(),
+            else_expr: Some(Box::new(lit(false))),
+        });
+        let expected = Expr::Case(Case {
+            expr: None,
+            when_then_expr: whens
+                .iter()
+                .map(|name| (Box::new(col(*name)), Box::new(lit(true).not())))
+                .collect(),
+            else_expr: Some(Box::new(lit(false).not())),
+        })
+        .not();
+        let result = simplify_once(case)?;
+        assert!(result.transformed);
+        assert_eq!(result.data, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn in_lists_with_a_column_among_the_items_are_not_combined() {
+        assert_unchanged_by_one_step(
+            in_list(col("c3"), vec![lit(1i64), col("c3_non_null")], false).and(in_list(
+                col("c3"),
+                vec![lit(1i64)],
+                false,
+            )),
+        );
+    }
+
+    #[test]
+    fn a_regex_pattern_that_is_not_a_text_literal_is_within_the_budget() {
+        assert!(regex_is_within_planning_budget(&Operator::RegexMatch, &col("c1")));
+        assert!(regex_is_within_planning_budget(&Operator::RegexIMatch, &lit(5i64)));
+    }
+
+    #[test]
+    fn runs_of_wildcards_collapse_to_one() {
+        assert_eq!(collapse_wildcards("a%%b%%%"), "a%b%");
+        assert_eq!(collapse_wildcards("%"), "%");
+        assert_eq!(collapse_wildcards("abc"), "abc");
     }
 }
