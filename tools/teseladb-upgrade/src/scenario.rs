@@ -33,6 +33,10 @@ pub struct Config {
 
 /// `CommandNotSupported`: the `sql` command while a node of 0.2.2 runs.
 const COMMAND_NOT_SUPPORTED: i32 = 115;
+/// `CommandNotFound`: the `sql` command on a node of 0.2.2, which has no such command.
+const COMMAND_NOT_FOUND: i32 = 59;
+/// The label of a node that runs the published 0.2.2.
+const OLD_LABEL: &str = "0.2.2";
 /// `ConflictingOperationInProgress`: the way down while some node holds column pieces.
 const CONFLICTING: i32 = 117;
 /// A node's start, a join or an election.
@@ -251,12 +255,17 @@ impl Run {
         let statement = || Document::new().with("sql", "SELECT count(*) AS n FROM fixed");
         let mut c = Client::connect(addr(node), READY)?;
         match sql {
-            Expect::NoSql => match c.run(DB, statement())? {
-                Reply::Failed(COMMAND_NOT_SUPPORTED, _) => Ok(()),
-                other => {
-                    Err(format!("node {}: sql answered {other:?} before 0.3.0 everywhere", node.0))
+            Expect::NoSql => {
+                let label = self.images.get(&node.0).copied().unwrap_or(OLD_LABEL);
+                let want = refusal_of(label);
+                match c.run(DB, statement())? {
+                    Reply::Failed(code, _) if code == want => Ok(()),
+                    other => Err(format!(
+                        "node {} ({label}): sql answered {other:?} before 0.3.0 everywhere, not {want}",
+                        node.0
+                    )),
                 }
-            },
+            }
             Expect::Sql => {
                 // The nodes' records of their versions reach Group 0 a moment after they start.
                 let until = Instant::now() + READY;
@@ -327,6 +336,12 @@ enum Expect {
     Sql,
 }
 
+/// The code the `sql` command is refused with, while some node runs 0.2.2, by a node that runs
+/// the image of `label`: 0.2.2 does not know the command; the new binary refuses it.
+fn refusal_of(label: &str) -> i32 {
+    if label == OLD_LABEL { COMMAND_NOT_FOUND } else { COMMAND_NOT_SUPPORTED }
+}
+
 /// Whether the reply `d` of the count holds `want` rows counted.
 fn count_is(d: &Document, want: i64, node: Node) -> Result<(), String> {
     let rows = match d.get("cursor") {
@@ -380,6 +395,13 @@ mod tests {
         assert!(count_is(&reply, 1000, Node(1)).is_ok());
         assert!(count_is(&reply, 999, Node(1)).is_err());
         assert!(count_is(&Document::new(), 1000, Node(1)).is_err());
+    }
+
+    #[test]
+    fn a_node_of_0_2_2_does_not_know_the_sql_and_a_new_one_refuses_it_until_all_run_it() {
+        assert_eq!(refusal_of("0.2.2"), COMMAND_NOT_FOUND);
+        assert_eq!(refusal_of("0.3.0"), COMMAND_NOT_SUPPORTED);
+        assert_eq!(refusal_of("0.3.0+pieces"), COMMAND_NOT_SUPPORTED);
     }
 
     #[test]
