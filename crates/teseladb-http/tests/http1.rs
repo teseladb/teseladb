@@ -52,6 +52,24 @@ fn a_reader_tells_the_bytes_it_took_past_its_response() {
 }
 
 #[test]
+fn a_chunk_size_of_anything_but_hex_digits_is_refused() {
+    for size in ["+5", "-5", "", " 5", "0x5", "5g"] {
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{size}\r\nhello\r\n0\r\n\r\n"
+        );
+        assert_eq!(
+            read_all(response.as_bytes()),
+            Err(HttpError::Malformed("chunk size")),
+            "{size:?}"
+        );
+    }
+    // Digits of either case, an extension and blanks after them read.
+    let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;x=y \r\nhello\r\nA \r\n0123456789\r\n0\r\n\r\n";
+    let read = read_all(response).expect("reads").expect("whole");
+    assert_eq!(read.body, b"hello0123456789");
+}
+
+#[test]
 fn a_response_with_a_length_reads_in_any_pieces() {
     let whole = read_all(OK_LEN).expect("read_all succeeds").expect("the value is present");
     assert_eq!((whole.status, whole.reason.as_str()), (200, "OK"));
