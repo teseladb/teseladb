@@ -71,8 +71,9 @@ pub struct ArchiveScanStats {
     /// manifest's (or the manifest names none), the group is not taken whole or its statistics are not exact, its
     /// answer is not of the output's types, or the local side may hold one of its keys.
     pub refused_rows: usize,
-    /// See [`ArchiveScanStats::refused_rows`].
-    pub refused_group: usize,
+    /// See [`ArchiveScanStats::refused_rows`]: not taken whole, by the step of
+    /// [`super::bounds::group_unanswered`] (its key statistics, its span, its keys, an inexact column).
+    pub refused_group: [usize; 4],
     /// See [`ArchiveScanStats::refused_rows`].
     pub refused_batch: usize,
     /// See [`ArchiveScanStats::refused_rows`].
@@ -372,19 +373,57 @@ impl ArchiveScan {
     }
 
     /// Counts why a row group of a scan with statistics and no filter was read instead of answered.
-    fn note_refused(&mut self, metadata: &ParquetMetaData, answer: Option<&GroupAnswer>) {
-        if self.statistics.is_none() || self.prefilter.is_some() {
-            return;
+    fn note_refused(
+        &mut self,
+        (metadata, schema, group): (&ParquetMetaData, &Schema, usize),
+        answer: Option<&GroupAnswer>,
+    ) {
+        /// Where the refusal is counted.
+        enum Counted {
+            Rows,
+            Batch,
+            Group(usize),
         }
-        let rows: Option<u64> = metadata
-            .row_groups()
-            .iter()
-            .try_fold(0_u64, |sum, g| sum.checked_add(u64::try_from(g.num_rows()).ok()?));
-        let file_rows = self.current.as_ref().and_then(|f| f.rows);
-        match answer {
-            _ if rows.is_none() || rows != file_rows => self.stats.refused_rows += 1,
-            None => self.stats.refused_group += 1,
-            Some(_) => self.stats.refused_batch += 1,
+        let counted = {
+            let Some(statistics) = self.statistics.as_ref().filter(|_| self.prefilter.is_none())
+            else {
+                return;
+            };
+            let rows: Option<u64> = metadata
+                .row_groups()
+                .iter()
+                .try_fold(0_u64, |sum, g| sum.checked_add(u64::try_from(g.num_rows()).ok()?));
+            let Some(file) = self.current.as_ref() else { return };
+            if rows.is_none() || rows != file.rows {
+                Counted::Rows
+            } else if answer.is_some() {
+                Counted::Batch
+            } else {
+                // As `answered` decides it: against the fragment's span when the scan reads one of its pieces.
+                let read = match &self.fragment {
+                    Some(span) => FileRead { keys: span.clone(), ..file.clone() },
+                    None => file.clone(),
+                };
+                let why = super::bounds::group_unanswered(
+                    metadata,
+                    schema,
+                    group,
+                    &read,
+                    &statistics.columns,
+                    &statistics.rewritten,
+                );
+                Counted::Group(match why {
+                    Some(super::bounds::Unanswered::KeyStatistics) | None => 0,
+                    Some(super::bounds::Unanswered::Span) => 1,
+                    Some(super::bounds::Unanswered::Keys) => 2,
+                    Some(super::bounds::Unanswered::Inexact) => 3,
+                })
+            }
+        };
+        match counted {
+            Counted::Rows => self.stats.refused_rows += 1,
+            Counted::Batch => self.stats.refused_batch += 1,
+            Counted::Group(at) => self.stats.refused_group[at] += 1,
         }
     }
     /// A scan of `files` of a table with `table` (`_id` first, `_doc` last) for the columns `projection` (indexes
@@ -498,7 +537,10 @@ impl ArchiveScan {
                     let found = self.answered(&metadata, &schema, group);
                     let batch = found.as_ref().and_then(|answer| self.answer_batch(answer));
                     if batch.is_none() {
-                        self.note_refused(&metadata, found.as_ref());
+                        self.note_refused(
+                            (metadata.as_ref(), schema.as_ref(), group),
+                            found.as_ref(),
+                        );
                     }
                     found.zip(batch)
                 }

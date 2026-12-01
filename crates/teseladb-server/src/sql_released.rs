@@ -92,8 +92,14 @@ pub enum Refused {
     DynamicFilters,
     /// A row group's footer rows do not add up to its manifest entry's rows.
     Rows,
-    /// A row group is not taken whole by the read, or its statistics are not exact.
-    Group,
+    /// A row group's `_key` column has no statistics, or no least or greatest key.
+    GroupKeyStatistics,
+    /// A row group's keys do not all lie inside the read's (the fragment's span).
+    GroupSpan,
+    /// A row group's `_key` column counts nulls, or a key the local part holds again lies between its bounds.
+    GroupKeys,
+    /// A column's least or greatest value in a row group is not exact.
+    GroupInexact,
     /// A row group's answer is not of the output's types.
     Batch,
     /// The local side may hold a key of the row group (or too many local keys lie inside it).
@@ -107,7 +113,7 @@ pub enum Refused {
 
 impl Refused {
     /// Every reason, in the order of [`statistics_refused`].
-    pub const ALL: [Refused; 12] = [
+    pub const ALL: [Refused; 15] = [
         Refused::NotLetByCoordinator,
         Refused::NoMark,
         Refused::Replica,
@@ -115,7 +121,10 @@ impl Refused {
         Refused::Columns,
         Refused::DynamicFilters,
         Refused::Rows,
-        Refused::Group,
+        Refused::GroupKeyStatistics,
+        Refused::GroupSpan,
+        Refused::GroupKeys,
+        Refused::GroupInexact,
         Refused::Batch,
         Refused::Local,
         Refused::Placement,
@@ -124,7 +133,7 @@ impl Refused {
 }
 
 /// The refusals of this process, by [`Refused`] in order.
-static REFUSED: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+static REFUSED: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
 
 /// Counts `why` and gives `None`, for a caller that returns no statistics.
 pub(crate) fn refuse<T>(why: Refused) -> Option<T> {
@@ -711,7 +720,11 @@ impl ArchiveFetch {
         GROUPS_PRUNED.fetch_add(pruned as u64, Ordering::Relaxed);
         FILES_PRUNED.fetch_add(self.files_pruned, Ordering::Relaxed);
         note_refused(Refused::Rows, stats.refused_rows as u64);
-        note_refused(Refused::Group, stats.refused_group as u64);
+        let [keys, span, held, inexact] = stats.refused_group;
+        note_refused(Refused::GroupKeyStatistics, keys as u64);
+        note_refused(Refused::GroupSpan, span as u64);
+        note_refused(Refused::GroupKeys, held as u64);
+        note_refused(Refused::GroupInexact, inexact as u64);
         note_refused(Refused::Batch, stats.refused_batch as u64);
         note_refused(Refused::Local, stats.refused_local as u64);
     }

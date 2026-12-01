@@ -364,18 +364,28 @@ fn sql_over_released_windows_reads_what_the_mql_reads_read() {
     seed(&mut c);
     rule(&mut c);
     released(&mut c);
-    write_over(&mut c);
 
-    let (read_before, answered_before, _) = teseladb_server::sql_released::archive_row_groups();
-    sql_equals_mql(&mut c);
-    let (read_after, answered_after, _) = teseladb_server::sql_released::archive_row_groups();
-    assert!(read_after > read_before, "the fragments read row groups of the files");
-    // `count(*)`, `min` and `max` take the row groups no local key reaches from their statistics.
+    // `count(*)`, `min` and `max` take the row groups that hold no local key from their statistics. Before any
+    // document is written again over a released one, the local documents are the new ones, which no file holds.
+    let (_, answered_before, _) = teseladb_server::sql_released::archive_row_groups();
+    let counted = sql(&mut c, "SELECT count(*) AS n FROM events").remove(0);
+    let r = c.run("app", Document::new().with("count", "events"));
+    assert_eq!(int(counted.get("n")), int(r.get("n")), "count(*) as the MQL count");
+    let (_, answered_after, _) = teseladb_server::sql_released::archive_row_groups();
     assert!(
         answered_after > answered_before,
         "no row group answered from its statistics; refused by reason: {:?}",
         teseladb_server::sql_released::statistics_refused()
     );
+
+    // Written again over released documents: a row group that holds one of them is read (the local document wins),
+    // and the answers stay the MQL reads'. The few released documents may sit in one row group, so nothing more is
+    // asked of the statistics here.
+    write_over(&mut c);
+    let (read_before, _, _) = teseladb_server::sql_released::archive_row_groups();
+    sql_equals_mql(&mut c);
+    let (read_after, _, _) = teseladb_server::sql_released::archive_row_groups();
+    assert!(read_after > read_before, "the fragments read row groups of the files");
 
     // FR-067: a filter no file's manifest bounds can meet opens no file; the answer is still the MQL read's (the
     // local documents only), and EXPLAIN ANALYZE counts the files left out.
