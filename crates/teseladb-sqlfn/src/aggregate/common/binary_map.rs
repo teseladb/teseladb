@@ -1262,4 +1262,63 @@ mod tests {
             arr
         }
     }
+
+    #[test]
+    fn keys_are_copied_in_the_order_asked_and_a_null_stays_null() -> Result<()> {
+        for binary in [false, true] {
+            let output_type = if binary { OutputType::Binary } else { OutputType::Utf8 };
+            let mut map = ArrowBytesMap::<i32, ()>::new(output_type);
+            let rows: Vec<Option<&str>> =
+                vec![Some("short"), None, Some("a value longer than a word")];
+            let values: ArrayRef = if binary {
+                Rc::new(BinaryArray::from(
+                    rows.iter().map(|row| row.map(str::as_bytes)).collect::<Vec<_>>(),
+                ))
+            } else {
+                Rc::new(StringArray::from(rows.clone()))
+            };
+            map.insert_if_new(&values, |_| (), |_| ());
+            let keys = map.keys([2, 1, 0, 2])?;
+            let found: Vec<Option<Vec<u8>>> = if binary {
+                keys.as_binary::<i32>().iter().map(|v| v.map(<[u8]>::to_vec)).collect()
+            } else {
+                keys.as_string::<i32>().iter().map(|v| v.map(|s| s.as_bytes().to_vec())).collect()
+            };
+            let expected: Vec<Option<Vec<u8>>> = [rows[2], rows[1], rows[0], rows[2]]
+                .iter()
+                .map(|v| v.map(|s| s.as_bytes().to_vec()))
+                .collect();
+            assert_eq!(found, expected);
+
+            let error = map.keys([3]).expect_err("an index past the keys");
+            assert!(
+                error.to_string().contains("Key index 3 is out of bounds for 3 keys"),
+                "{error}"
+            );
+            assert!(format!("{map:?}").contains("ArrowBytesMap"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_set_is_empty_until_it_holds_a_value_or_a_null() {
+        let mut set = ArrowBytesSet::<i32>::new(OutputType::Utf8);
+        assert!(set.is_empty());
+        set.insert(&(Rc::new(StringArray::from(vec![None::<&str>])) as ArrayRef));
+        assert!(!set.is_empty());
+        set.insert(&(Rc::new(StringArray::from(vec!["x"])) as ArrayRef));
+        assert!(!set.is_empty());
+    }
+
+    #[test]
+    fn many_distinct_short_and_long_values_are_each_found_once() {
+        let values: Vec<String> = (0..4096)
+            .map(|n| if n % 2 == 0 { format!("{n}") } else { format!("a longer value {n}") })
+            .collect();
+        let array: ArrayRef = Rc::new(StringArray::from(values));
+        let mut set = ArrowBytesSet::<i32>::new(OutputType::Utf8);
+        set.insert(&array);
+        set.insert(&array);
+        assert_eq!(set.len(), 4096);
+    }
 }
