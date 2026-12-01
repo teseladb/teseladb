@@ -24,7 +24,9 @@ NINE = ("teseladb-sqlparse", "teseladb-sqlplan", "teseladb-columns", "teseladb-s
         "teseladb-parquet", "teseladb-objstore", "teseladb-sql", "teseladb-sqlwire")
 BROUGHT = NINE[:6]
 VARIANTS = ("sql_fragment_other_mark", "sql_exchange_loses_batch", "sql_receiver_ignores_credit",
-            "sql_chunk_applied_twice", "archive_read_before_release", "learner_counts")
+            "sql_chunk_applied_twice", "archive_read_before_release", "learner_counts",
+            "archive_local_rewrite_loses", "sql_footer_cache_ignores_version", "sql_chunk_unmatched_bit_lost",
+            "sql_chunk_end_skipped", "sql_gate_counts_unrecorded_nodes", "sql_open_bottom_up")
 STAMP = "20261201-1000"
 CORES = (1, 2, 4, 8)
 

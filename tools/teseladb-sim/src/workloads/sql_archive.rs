@@ -90,8 +90,11 @@ const MASTERS: [u64; NODES] = [0x0011_2233, 0x4455_6677, 0x8899_aabb];
 const PKI: u64 = 0x5157_0066;
 /// The bytes of the field `pad` of an archived document: random bytes, which a rewrite of the object draws again.
 const PAD: usize = 16;
-/// The tries at writing an object again with the same length (its footer then sits at the same offsets).
-const REWRITE_TRIES: usize = 32;
+/// A rewrite of an object gives its documents pads of half [`PAD`] and puts the bytes left to its length in the pad
+/// of its first document, of at most this many bytes.
+const CARRIER: usize = 4096;
+/// The writings a rewrite takes to reach its length: each moves the first document's pad by what is left.
+const LENGTH_STEPS: usize = 12;
 /// The bytes of footers each node keeps for its SQL reads (small, so that some go out).
 const FOOTER_BYTES: usize = 256 * 1024;
 
@@ -148,6 +151,8 @@ pub struct SqlArchive {
     rewrites: u64,
     deletes: u64,
     objects_rewritten: u64,
+    /// Rewrites of an object that did not reach its length (or had no document to carry the bytes left).
+    rewrites_missed: u64,
     /// The footers each node keeps for its SQL reads (`teseladb_sql::archive::footers`), lost when it restarts.
     footers: Vec<FooterCache<Rc<Vec<u8>>>>,
     /// What the SQL reads went through.
@@ -184,6 +189,7 @@ impl Default for SqlArchive {
             rewrites: 0,
             deletes: 0,
             objects_rewritten: 0,
+            rewrites_missed: 0,
             footers: (0..NODES).map(|_| FooterCache::new(FOOTER_BYTES)).collect(),
             sql: sql_reads::SqlSeen::default(),
             failed: None,
@@ -330,19 +336,60 @@ fn layout_of(entry: u64) -> FileLayout {
     FileLayout { row_group_rows: 2 + (entry % 4) as usize, page_rows: 2 }
 }
 
-/// The archive file of `rows` (key, date, number) read at `mark`, each document with a pad drawn from `w`.
-fn archive_file(
+/// `count` pads of `len` random bytes each, drawn from `w`.
+fn draw_pads(w: &mut World, count: usize, len: usize) -> Vec<Vec<u8>> {
+    (0..count)
+        .map(|_| {
+            let mut pad = vec![0u8; len];
+            w.rng.fill(&mut pad);
+            pad
+        })
+        .collect()
+}
+
+/// The archive file of `rows` read at `mark`, cut by `layout`, written to exactly `length` bytes with pads drawn from
+/// `w`: every document gets a pad of half [`PAD`] random bytes, and the first one carries the bytes left, set from
+/// the length the last writing missed by (the pads are random, so the format's compression keeps them almost byte for
+/// byte). `None` without a row to carry them, or when the length is not reached in [`LENGTH_STEPS`] writings.
+fn written_to_length(
     w: &mut World,
+    rows: &[Row],
+    (mark, layout): (u64, FileLayout),
+    length: u64,
+) -> Result<Option<WrittenFile>, String> {
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let mut pads = draw_pads(w, rows.len(), PAD / 2);
+    let pool = draw_pads(w, 1, CARRIER).remove(0);
+    let target = i64::try_from(length).unwrap_or(i64::MAX);
+    let mut carried = (PAD / 2) as i64;
+    for _ in 0..LENGTH_STEPS {
+        let Some(carrier) = usize::try_from(carried).ok().and_then(|len| pool.get(..len)) else {
+            return Ok(None);
+        };
+        pads[0] = carrier.to_vec();
+        let written = archive_file(rows, mark, layout, &pads)?;
+        let missed = target - written.bytes.len() as i64;
+        if missed == 0 {
+            return Ok(Some(written));
+        }
+        carried += missed;
+    }
+    Ok(None)
+}
+
+/// The archive file of `rows` (key, date, number) read at `mark`, document `i` with the pad `pads[i]`.
+fn archive_file(
     rows: &[Row],
     mark: u64,
     layout: FileLayout,
+    pads: &[Vec<u8>],
 ) -> Result<WrittenFile, String> {
     let mut archived = Vec::with_capacity(rows.len());
-    for (key, date, n) in rows {
-        let mut bytes = [0u8; PAD];
-        w.rng.fill(&mut bytes);
-        archived
-            .push(ArchiveRow { key: key.clone(), doc: document(id_of(key), *date, *n, &bytes)? });
+    for (i, (key, date, n)) in rows.iter().enumerate() {
+        let pad = pads.get(i).map_or(&[][..], Vec::as_slice);
+        archived.push(ArchiveRow { key: key.clone(), doc: document(id_of(key), *date, *n, pad)? });
     }
     let header = FileHeader {
         mark: hlc(mark),
@@ -616,7 +663,8 @@ impl SqlArchive {
             .collect();
         let id = self.manifest.next_entry.max(1);
         let object = format!("archive/c/{id}.parquet.sealed");
-        let written = match archive_file(w, &rows, file_mark, layout_of(id)) {
+        let pads = draw_pads(w, rows.len(), PAD);
+        let written = match archive_file(&rows, file_mark, layout_of(id), &pads) {
             Ok(written) => written,
             Err(error) => return self.fail(error),
         };
@@ -691,22 +739,16 @@ impl SqlArchive {
             Ok(None) => return,
             Err(error) => return self.fail(error),
         };
-        let plain_len = entry.bytes.saturating_sub(SEAL_BYTES);
-        let mut again = None;
-        for _ in 0..REWRITE_TRIES {
-            match archive_file(w, &rows, entry.mark.physical, layout_of(id)) {
-                Ok(written)
-                    if written.bytes.len() as u64 == plain_len
-                        && written.checksum != entry.checksum =>
-                {
-                    again = Some(written);
-                    break;
+        let target = entry.bytes.saturating_sub(SEAL_BYTES);
+        let written =
+            match written_to_length(w, &rows, (entry.mark.physical, layout_of(id)), target) {
+                Ok(Some(written)) if written.checksum != entry.checksum => written,
+                Ok(_) => {
+                    self.rewrites_missed += 1;
+                    return;
                 }
-                Ok(_) => {}
                 Err(error) => return self.fail(error),
-            }
-        }
-        let Some(written) = again else { return };
+            };
         let body = match self.seal_on(w, node, &written.bytes) {
             Ok(body) => body,
             Err(error) => return self.fail(error),
@@ -1080,6 +1122,27 @@ mod tests {
         assert_eq!(unwrap(MASTERS[0], &wrap(MASTERS[0], &key)), Some(key));
         assert_eq!(unwrap(MASTERS[1], &wrap(MASTERS[0], &key)), None);
         assert_eq!(unwrap(PKI, &[]), None);
+    }
+
+    #[test]
+    fn an_object_written_again_reaches_its_old_length_with_other_documents() {
+        let mut w = World::new(41, 1, 1, false);
+        for count in [1_u64, 7, 30] {
+            let rows: Vec<Row> =
+                (0..count).map(|i| (key_of(i), (i * 25) as i64, (i * 13 % 1_000) as i64)).collect();
+            let layout = layout_of(count);
+            let pads = draw_pads(&mut w, rows.len(), PAD);
+            let old = archive_file(&rows, 50, layout, &pads).expect("a file");
+
+            let again = written_to_length(&mut w, &rows, (50, layout), old.bytes.len() as u64)
+                .expect("written")
+                .expect("its length reached");
+
+            assert_eq!(again.bytes.len(), old.bytes.len(), "{count} rows");
+            assert_ne!(again.checksum, old.checksum, "other documents");
+            assert_eq!(again.rows, old.rows);
+        }
+        assert_eq!(written_to_length(&mut w, &[], (50, layout_of(1)), 100), Ok(None));
     }
 
     #[test]
