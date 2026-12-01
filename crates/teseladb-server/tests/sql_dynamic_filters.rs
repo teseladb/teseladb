@@ -106,6 +106,48 @@ fn a_filter_that_reaches_a_fragment_drops_the_rows_it_still_reads_and_goes_to_it
     assert_eq!(planned.last(), Some(&vec![bound]), "the last piece's scan has it");
 }
 
+/// 025 FR-052: a fragment whose range is one piece plans it as it opens, before any bound can come (sql_join_filters
+/// on a node: every fragment's filter came with no piece left to plan). The piece being read takes a filter that comes
+/// after its planning at its next step, so its scan rules out the blocks it has left; the rows it still sends are
+/// those the filter keeps.
+#[test]
+fn a_piece_planned_before_a_filter_takes_it_at_its_next_step() {
+    let mut host = Host::new(10_000, 10_000);
+    let mut fragment =
+        FragmentRun::open(COORDINATOR, frame(&spec(OutKind::Gather, 1), 0), &mut host)
+            .expect("opened");
+    assert_eq!(fragment.pieces().len(), 1, "the range is one piece");
+    let mut exchange = Exchange::new(1, 1);
+    exchange.open(&mut fragment);
+    assert_eq!(run(&mut fragment, &mut host, &mut exchange, 10), None);
+    let planned = host.planned.borrow().clone();
+    assert_eq!(planned, vec![Vec::<DynamicFilter>::new()], "planned before the filter");
+    let steps_before = host.live_steps.borrow().len();
+    assert!(steps_before > 0 && host.live_steps.borrow().iter().all(|&n| n == 0));
+    let before = exchange.numbers();
+    let bound = filter("n", None, Some(Literal::Int64(4_999)));
+    let frame = SqlFrame::Filter {
+        statement: STATEMENT,
+        fragment: 0,
+        column: "n".into(),
+        filter: bound.encode().expect("encoded"),
+    };
+    fragment.on_frame(&frame).expect("taken");
+    let progress = run(&mut fragment, &mut host, &mut exchange, 100_000);
+    assert_eq!(progress, Some(Progress::Ended(Outcome::Done)));
+    // No piece was planned again: the one being read saw the filter from its next step on.
+    assert_eq!(host.planned.borrow().len(), 1);
+    let steps = host.live_steps.borrow();
+    assert!(steps.len() > steps_before, "the piece went on after the filter");
+    assert!(steps[steps_before..].iter().all(|&n| n == 1), "{steps:?}");
+    let after = exchange.numbers();
+    assert!(after.iter().all(|&n| n <= 4_999), "nothing over the bound after it came");
+    let mut all = before;
+    all.extend(after);
+    all.sort_unstable();
+    assert_eq!(all, (0..5_000).collect::<Vec<_>>());
+}
+
 /// FR-039, FR-052: under `EXPLAIN ANALYZE`, the rows of a fragment's top operator are those it sent: what a dynamic
 /// filter that came while a piece was read drops after the operators does not count.
 #[test]

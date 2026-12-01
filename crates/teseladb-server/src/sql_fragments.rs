@@ -78,6 +78,19 @@ pub trait FragmentHost {
         mark: Hlc,
         filters: &[DynamicFilter],
     ) -> Result<Node>;
+    /// [`FragmentHost::piece_plan`] with the fragment's filters as they are now and as they come: a filter the
+    /// fragment takes while the piece is read reaches the piece's scan at its next step (025 FR-052). By default the
+    /// piece is planned with the filters of now only.
+    fn piece_plan_live(
+        &mut self,
+        spec: &FragmentSpec,
+        piece: &KeySpan,
+        mark: Hlc,
+        live: &crate::sql_filters::SharedFilters,
+    ) -> Result<Node> {
+        let filters = live.borrow().filters().to_vec();
+        self.piece_plan(spec, piece, mark, &filters)
+    }
     /// Hands `piece` to the node's common queue of pieces (FR-045, 012 FR-039): a fold thread, when the node has
     /// them, or the first reactor that is free reads it and gives what it reads back through
     /// [`FragmentRun::on_piece`]. `Err` with the piece when the queue takes none: the fragment reads it where it runs,
@@ -410,6 +423,8 @@ pub struct FragmentRun {
     announced: bool,
     finished: bool,
     filters: Vec<DynamicFilter>,
+    /// The same filters, shared with the piece it reads here: one that comes while the piece is read reaches its scan.
+    live: crate::sql_filters::SharedFilters,
     store: Box<dyn FragmentSpill>,
     ended: Option<Outcome>,
     /// The pieces in the node's queue or being read away, by number: the first is the one whose rows go on now.

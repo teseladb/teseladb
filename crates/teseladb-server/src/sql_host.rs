@@ -456,6 +456,8 @@ struct EarlyFiltered {
     /// The range's scan, and with released windows the scan of their files after it (`crate::sql_released`).
     scan: Box<dyn Operator>,
     filters: Vec<DynamicFilter>,
+    /// For a piece read where its fragment runs: the fragment's filters as they come, which it takes at its next step.
+    live: Option<pieces::LivePiece>,
 }
 
 /// What a fragment needs of this node.
