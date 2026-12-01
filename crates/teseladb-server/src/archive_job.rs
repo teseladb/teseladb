@@ -965,4 +965,78 @@ mod tests {
         assert_eq!(clip(&(vec![1, 5], vec![]), &docs), Some((vec![1, 5], vec![1, 9])));
         assert_eq!(clip(&(vec![2], vec![3]), &docs), None);
     }
+
+    #[test]
+    fn spans_open_at_their_end_clip_to_the_other_s_end_and_touching_spans_share_nothing() {
+        let open = (vec![1], vec![]);
+        assert_eq!(clip(&open, &(vec![0], vec![])), Some((vec![1], vec![])), "both open");
+        assert_eq!(clip(&(vec![0], vec![5]), &open), Some((vec![1], vec![5])));
+        assert_eq!(clip(&(vec![0], vec![1]), &(vec![1], vec![2])), None, "they only touch");
+        assert_eq!(clip(&(vec![3], vec![3]), &(vec![0], vec![])), None, "an empty span");
+    }
+
+    #[test]
+    fn a_range_with_no_voter_and_no_leader_has_no_owner() {
+        let route = RouteEntry {
+            group: teseladb_types::GroupId(1),
+            start: vec![],
+            end: vec![],
+            core: 0,
+            voters: Vec::new(),
+            generation: 0,
+            replica_epoch: 0,
+            leader_hint: None,
+            moved_ms: 0,
+        };
+        assert_eq!(owner(&route), None);
+    }
+
+    #[test]
+    fn a_document_larger_than_a_file_is_one_file_alone() {
+        let parts = cut_by_dates(vec![read(2, 500), read(4, 10)], (0, 10), 100);
+        let windows: Vec<(i64, i64)> = parts.iter().map(|(w, _)| *w).collect();
+        assert_eq!(windows, [(0, 4), (4, 10)]);
+        // Documents of one date are never cut apart, whatever their size.
+        let same = cut_by_dates(vec![read(2, 80), read(2, 80), read(2, 80)], (0, 10), 100);
+        assert_eq!(same.len(), 1);
+        assert_eq!(same[0].1.len(), 3);
+    }
+
+    #[test]
+    fn a_document_that_does_not_read_or_has_no_date_sorts_first() {
+        assert_eq!(date_of(&[1, 2, 3], "at", false), i64::MIN);
+        let no_date = teseladb_bson::Document::new().with("x", 1).to_bytes().expect("a document");
+        assert_eq!(date_of(&no_date, "at", false), i64::MIN);
+    }
+
+    #[test]
+    fn the_reports_of_two_passes_add_up_and_keep_the_later_tombstones() {
+        let a = PassReport {
+            frozen: 1,
+            files: 2,
+            rows: 3,
+            bytes: 4,
+            tombstones: 9,
+            ..PassReport::default()
+        };
+        let b = PassReport {
+            frozen: 10,
+            files: 20,
+            rows: 30,
+            bytes: 40,
+            tombstones: 1,
+            ..PassReport::default()
+        };
+        let sum = add(&a, &b);
+        assert_eq!((sum.frozen, sum.files, sum.rows, sum.bytes), (11, 22, 33, 44));
+        assert_eq!(sum.tombstones, 1, "a count of now, not a sum");
+    }
+
+    #[test]
+    fn a_step_error_reads_as_its_code_name_and_message() {
+        let error = internal("the manifest is gone");
+        assert_eq!(error.to_string(), "InternalError: the manifest is gone");
+        let from: StepError = CommandError::new(INTERNAL_ERROR, "x").into();
+        assert!(matches!(from, StepError::Command(_)));
+    }
 }
