@@ -177,6 +177,66 @@ fn the_nodes_announce_their_clients_address() {
     nodes.into_iter().for_each(|n| assert!(n.stop().success()));
 }
 
+/// One command `cmd` to the clients' port at `addr`, its reply.
+fn command(addr: std::net::SocketAddr, cmd: teseladb_bson::Document) -> teseladb_bson::Document {
+    use std::io::{Read, Write};
+    use teseladb_bson::{Document, RawDoc};
+    use teseladb_wire::msg::{HEADER_LEN, OpMsg};
+    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let bytes = OpMsg::encode(1, 0, 0, &cmd.with("$db", "admin").to_bytes().unwrap());
+    s.write_all(&bytes).unwrap();
+    let mut h = [0u8; HEADER_LEN];
+    s.read_exact(&mut h).unwrap();
+    let len = i32::from_le_bytes([h[0], h[1], h[2], h[3]]) as usize;
+    let mut rest = vec![0u8; len - HEADER_LEN];
+    s.read_exact(&mut rest).unwrap();
+    // flags (4) and the section kind (1), then the body.
+    Document::from(RawDoc::from_bytes(&rest[5..]).unwrap())
+}
+
+/// Lane E2 (025 FR-056): `teseladb dev` announces its cluster once the SQL of every node runs statements, as a node
+/// that just joined keeps the gates of the SQL shut until it recorded its versions. Right after the wait, the first
+/// statement on each node runs, with no retry.
+#[test]
+fn every_node_of_the_dev_cluster_runs_sql_once_the_cluster_is_announced() {
+    use teseladb_bson::{Document, Value};
+    let nodes = dev::start(
+        teseladb(),
+        &DevOpts { nodes: 3, cores: 1, port: 0, test_commands: false },
+        Some(5),
+    )
+    .expect("dev cluster");
+    dev::wait_sql_ready(&nodes, dev::SQL_READY_TIMEOUT).expect("the SQL of every node");
+    for n in &nodes {
+        let r = command(n.client_addrs()[0], Document::new().with("sql", "SELECT 1 AS one"));
+        assert_eq!(r.get("ok"), Some(&Value::Double(1.0)), "node {}: {r:?}", n.node_id().0);
+        let status = command(n.client_addrs()[0], Document::new().with("serverStatus", 1));
+        let Some(Value::Document(sql)) = status.get("sql") else { panic!("{status:?}") };
+        assert_eq!(sql.get("ready"), Some(&Value::Boolean(true)), "node {}", n.node_id().0);
+    }
+    nodes.into_iter().for_each(|n| assert!(n.stop().success()));
+}
+
+/// A cluster whose SQL is not ready in time fails with the node it waited for; no time is no wait.
+#[test]
+fn a_cluster_whose_sql_is_not_ready_in_time_names_the_node() {
+    let nodes = dev::start(
+        teseladb(),
+        &DevOpts { nodes: 1, cores: 1, port: 0, test_commands: false },
+        None,
+    )
+    .expect("dev cluster");
+    match dev::wait_sql_ready(&nodes, Duration::ZERO) {
+        Err(e) => assert_eq!(
+            e.to_string(),
+            "the SQL of node 1 was not ready within 0ns: versions not all recorded"
+        ),
+        Ok(()) => panic!("ready in no time"),
+    }
+    nodes.into_iter().for_each(|n| assert!(n.stop().success()));
+}
+
 /// A node after the first one that cannot start stops the ones already started and fails the
 /// cluster with its error: node 2 of a cluster on base port P takes P + 1, which another process
 /// holds, while the first node alone starts on P.
