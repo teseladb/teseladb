@@ -1,6 +1,7 @@
 //! 025 FR-036, SC-015, T116: a batch is freed on the shard that reserved it, also when SQL statements send batches
 //! between the cores of a node (leaf fragments on the cores of their ranges, keyed stages on the cores of the cut,
-//! the gather at the coordinator): the engine's counter of frees of memory no shard owns does not grow.
+//! the gather at the coordinator): the engine's counter of frees of memory no shard owns does not grow past what the
+//! test's own reads of the counters cost.
 #![cfg(target_os = "linux")]
 
 mod common;
@@ -18,6 +19,9 @@ const DB: &str = "frees";
 
 /// How long the node's ranges stay where they are, with no cut and no move between cores, before the count starts.
 const QUIET: Duration = Duration::from_secs(2);
+
+/// Windows of two reads of `/metrics` with no command between them, which measure what one read costs.
+const IDLE_WINDOWS: usize = 3;
 
 /// Per shard, from one read of the node's `/metrics`: `teseladb_engine_memory_foreign_frees` (frees of memory no shard
 /// owns) and `teseladb_engine_memory_system_allocations` (allocations a shard's pool could not serve, from libc).
@@ -123,12 +127,25 @@ fn statements_spread_over_the_cores_of_a_node_free_no_memory_another_shard_owns(
     wait_quiet();
     let (fragments, _) = teseladb_server::sql_host::fragments_run();
     let work_before = range_work();
+    // A read of `/metrics` frees memory no shard owns by itself, whatever ran before it: the test's thread hands the
+    // request to shard 0 (`admin_http::request` waits on the process's engine through `shard_client::block_on`), and
+    // the closure, its strings and the engine's work item, made with libc on this thread, are freed there; the port's
+    // handler measures the machine off the shard (`wait::off_shard`), whose answer comes back from an offload thread
+    // the same way. At e43dabc45 one window of 20 statements counted 5 such frees, at bf3c84e0e each window of 5
+    // statements counted 5: the cost of the read between two windows, not of the statements. Windows with no command
+    // between two reads measure it first.
+    let mut seen = snapshot(&admin);
+    let mut idle = Vec::new();
+    for _ in 0..IDLE_WINDOWS {
+        let now = snapshot(&admin);
+        idle.push(delta(&seen.0, &now.0));
+        seen = now;
+    }
+    let read_cost = idle.iter().map(|freed| sum(freed)).fold(f64::INFINITY, f64::min);
     // Each statement in its own window of five runs, so a free tells which statement made it; with the shards'
     // allocations the engine's pool could not serve beside it (taken from libc on the shard itself, freed there: a
-    // foreign free without any thread off the shards).
-    // One read of `/metrics` between two windows, so each window holds the cost of one read, as the test always did.
+    // foreign free without any thread off the shards). One read of `/metrics` closes each window, as in the idle ones.
     let mut windows = Vec::new();
-    let mut seen = snapshot(&admin);
     for sql in statements {
         for _ in 0..5 {
             let r = c.run(DB, Document::new().with("sql", sql).with("batchSize", 100_000));
@@ -143,14 +160,16 @@ fn statements_spread_over_the_cores_of_a_node_free_no_memory_another_shard_owns(
     let (ran, cores) = teseladb_server::sql_host::fragments_run();
     assert!(ran > fragments, "no fragment ran");
     assert!(cores.count_ones() >= 2, "the fragments ran on the cores {cores:#b} only");
-    let total: f64 = windows.iter().map(|(_, freed, _)| sum(freed)).sum();
-    // On a failure: for each statement, what each shard freed of no shard's memory and what each shard took from
-    // libc meanwhile; and whether ranges were cut or moved (frees during a move are the move's).
+    // What the statements freed of no shard's memory: each window's frees past the cost of its read.
+    let total: f64 = windows.iter().map(|(_, freed, _)| (sum(freed) - read_cost).max(0.0)).sum();
+    // On a failure: what a read cost in each idle window, for each statement what each shard freed of no shard's
+    // memory and what each shard took from libc meanwhile; and whether ranges were cut or moved (frees during a move
+    // are the move's).
     assert!(
         total.abs() < f64::EPSILON,
-        "{total} frees of memory no shard owns while SQL ran; by statement (frees by shard, libc allocations by \
-         shard): {windows:#?}; range work (moves begun and ended, split steps) before {work_before:?} and after \
-         {work_after:?}"
+        "{total} frees of memory no shard owns while SQL ran, past the {read_cost} of each read of `/metrics` \
+         (idle windows, frees by shard: {idle:#?}); by statement (frees by shard, libc allocations by shard): \
+         {windows:#?}; range work (moves begun and ended, split steps) before {work_before:?} and after {work_after:?}"
     );
     node.stop();
 }
