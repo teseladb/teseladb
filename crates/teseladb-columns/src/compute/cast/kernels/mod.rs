@@ -93,36 +93,6 @@ const F64_EXACT_INT_LIMIT: f64 = 9_007_199_254_740_992.0;
 /// Integers below 2^24 convert to an `f32` exactly.
 const F32_EXACT_INT_LIMIT: f64 = 16_777_216.0;
 
-/// Lossy conversion from decimal to float.
-///
-/// Returns the `f64` nearest to the decimal's exact value, rounding once, for any
-/// scale that fits in an `i8` -- as every Arrow decimal's does.
-///
-/// Conversion is lossy and follows standard floating point semantics. Values
-/// that exceed the representable range become `INFINITY` or `-INFINITY` without
-/// returning an error.
-#[inline(always)]
-pub fn single_decimal_to_float_lossy<D, F>(f: &F, x: D::Native, scale: i32) -> f64
-where
-    D: DecimalType,
-    F: Fn(D::Native) -> f64,
-{
-    let unscaled = f(x);
-    // Both operands are exact in this range, so this rounds once. A negative scale
-    // multiplies, since `10^-scale` is the exact power of ten there.
-    if (-22..=22).contains(&scale) && unscaled.abs() < F64_EXACT_INT_LIMIT {
-        return if scale >= 0 {
-            unscaled / 10_f64.powi(scale)
-        } else {
-            unscaled * 10_f64.powi(-scale)
-        };
-    }
-    match i8::try_from(scale) {
-        Ok(scale) => decimal_to_f64_rounded_once::<D>(x, scale, unscaled),
-        Err(_) => unscaled / 10_f64.powi(scale),
-    }
-}
-
 /// Rounds once for the values the arithmetic cannot convert exactly, by parsing
 /// the decimal's own text.
 #[cold]
@@ -132,7 +102,7 @@ fn decimal_to_f64_rounded_once<D: DecimalType>(x: D::Native, scale: i8, unscaled
     // The fallback is there to keep that from being a panic, not because it runs.
     D::format_decimal(x, u8::MAX, scale)
         .parse::<f64>()
-        .unwrap_or_else(|_| unscaled / 10_f64.powi(scale.into()))
+        .unwrap_or(unscaled / 10_f64.powi(scale.into()))
 }
 
 /// As [`decimal_to_f64_rounded_once`], but narrowing to `f32` in one step.
@@ -145,7 +115,7 @@ fn decimal_to_f32_rounded_once<D: DecimalType>(x: D::Native, scale: i8, unscaled
     // Unreachable, as in [`decimal_to_f64_rounded_once`].
     D::format_decimal(x, u8::MAX, scale)
         .parse::<f32>()
-        .unwrap_or_else(|_| unscaled as f32 / 10_f32.powi(scale.into()))
+        .unwrap_or(unscaled as f32 / 10_f32.powi(scale.into()))
 }
 
 /// Casts a decimal array to `Float64`, rounding each value once.
@@ -10434,23 +10404,6 @@ mod tests {
         assert_eq!(as_f64.as_primitive::<Float64Type>().value(0), 1e-76);
     }
 
-    #[test]
-    fn test_single_decimal_to_float_lossy_scale_outside_i8() {
-        // `format_decimal` takes an `i8` scale; narrowing 128 into one wraps it to
-        // -128 and turns 1e-128 into 1e128. The edges of the `i8` range still round
-        // once, and anything past them falls back to the division.
-        let as_float = |x: i128| x as f64;
-        let lossy =
-            |scale: i32| single_decimal_to_float_lossy::<Decimal128Type, _>(&as_float, 1, scale);
-        for scale in [i8::MAX, i8::MIN] {
-            let text = Decimal128Type::format_decimal(1, u8::MAX, scale);
-            assert_eq!(lossy(scale.into()), text.parse::<f64>().unwrap(), "scale={scale}");
-        }
-        for scale in [128, -129] {
-            assert_eq!(lossy(scale), 1.0 / 10_f64.powi(scale), "scale={scale}");
-        }
-    }
-
     // Keeping only `MAX_PRECISION` digits would scale the result by ten.
     #[test]
     fn test_cast_decimal_to_float_keeps_digits_beyond_declared_precision() {
@@ -10491,5 +10444,92 @@ mod tests {
                 "{text} at precision {precision} -> Float32"
             );
         }
+    }
+
+    fn map_with_key(key: DataType) -> DataType {
+        let entries = Struct(Fields::from(vec![
+            Field::new("key", key, false),
+            Field::new("value", Int32, true),
+        ]));
+        Map(Rc::new(Field::new("entries", entries, false)), false)
+    }
+
+    #[test]
+    fn can_cast_types_reads_lists_of_one_maps_structs_and_booleans() {
+        let one_int = FixedSizeList(Rc::new(Field::new_list_field(Int32, true)), 1);
+        assert!(can_cast_types(&one_int, &Int64));
+        assert!(can_cast_types(&Boolean, &Float64));
+        assert!(can_cast_types(&map_with_key(Utf8), &map_with_key(LargeUtf8)));
+        assert!(!can_cast_types(&map_with_key(Utf8), &map_with_key(Struct(Fields::empty()))));
+        let one_field = Struct(Fields::from(vec![Field::new("a", Int32, true)]));
+        let two_fields =
+            Struct(Fields::from(vec![Field::new("a", Int32, true), Field::new("b", Int32, true)]));
+        assert!(!can_cast_types(&one_field, &two_fields));
+    }
+
+    #[test]
+    fn a_list_of_one_value_casts_to_its_values_and_wider_lists_do_not() {
+        let one_int = FixedSizeListArray::from_iter_primitive::<Int32Type, _, _>(
+            [Some([Some(4)]), None, Some([Some(-1)])],
+            1,
+        );
+        let ints = cast(&one_int, &Int64).unwrap();
+        assert_eq!(
+            ints.as_primitive::<Int64Type>(),
+            &Int64Array::from(vec![Some(4), None, Some(-1)])
+        );
+
+        let pairs = FixedSizeListArray::from_iter_primitive::<Int32Type, _, _>(
+            [Some([Some(4), Some(5)])],
+            2,
+        );
+        assert!(!can_cast_types(pairs.data_type(), &Int32));
+        assert!(cast(&pairs, &Int32).is_err());
+        let to_pairs = FixedSizeList(Rc::new(Field::new_list_field(Int32, true)), 2);
+        assert!(!can_cast_types(&Int32, &to_pairs));
+        assert!(cast(&Int32Array::from(vec![1]), &to_pairs).is_err());
+    }
+
+    #[test]
+    fn integers_to_a_decimal_of_negative_scale_drop_their_last_digits() {
+        let values = Int64Array::from(vec![12345, 5, 120]);
+        let target = Decimal32(2, -1);
+        let safe = cast(&values, &target).unwrap();
+        let expected = Decimal32Array::from(vec![None, Some(0), Some(12)])
+            .with_precision_and_scale(2, -1)
+            .unwrap();
+        assert_eq!(safe.as_primitive::<Decimal32Type>(), &expected);
+
+        let strict = CastOptions { safe: false, ..Default::default() };
+        assert!(cast_with_options(&values, &target, &strict).is_err());
+
+        let huge = Int64Array::from(vec![i64::MAX]);
+        let error = cast_with_options(&huge, &Decimal32(9, -1), &strict).unwrap_err().to_string();
+        assert!(error.contains("Overflowing on 9223372036854775807"), "{error}");
+        let safe_huge = cast(&huge, &Decimal32(9, -1)).unwrap();
+        assert!(safe_huge.is_null(0));
+
+        // 10^5 is past every i8, so every i8 divided by it is zero.
+        let small = Int8Array::from(vec![100, -100]);
+        let zeros = cast(&small, &Decimal32(9, -5)).unwrap();
+        let expected = Decimal32Array::from(vec![0, 0]).with_precision_and_scale(9, -5).unwrap();
+        assert_eq!(zeros.as_primitive::<Decimal32Type>(), &expected);
+    }
+
+    #[test]
+    fn a_date_does_not_cast_to_a_decimal() {
+        assert!(!can_cast_types(&Date32, &Decimal32(9, 0)));
+        assert!(cast(&Date32Array::from(vec![1]), &Decimal32(9, 0)).is_err());
+        assert!(cast(&Date32Array::from(vec![1]), &Decimal64(18, 0)).is_err());
+    }
+
+    #[test]
+    fn milliseconds_of_a_day_cast_to_whole_seconds_toward_zero() {
+        let millis = Time32MillisecondArray::from(vec![1500, 2999, 0]);
+        let seconds = cast(&millis, &Time32(TimeUnit::Second)).unwrap();
+        assert_eq!(
+            seconds.as_primitive::<Time32SecondType>(),
+            &Time32SecondArray::from(vec![1, 2, 0])
+        );
     }
 }
