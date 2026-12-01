@@ -423,6 +423,20 @@ fn concat_joins_texts_and_bytes_skipping_nulls() -> Result<()> {
 }
 
 #[test]
+fn replace_reads_bytes_as_text_and_a_null_constant_gives_null_rows() -> Result<()> {
+    let replace = string::replace();
+    let bytes = array(vec![ScalarValue::Binary(Some(b"abcb".to_vec()))]);
+    let found = call(&replace, vec![bytes, scalar(text("b")), scalar(text("x"))], 1)?;
+    assert_eq!(plain(rows(&found)), vec![Some("axcx".to_string())]);
+
+    let strings = array(vec![text("abc"), text("b")]);
+    let found =
+        call(&replace, vec![strings, scalar(ScalarValue::Utf8(None)), scalar(text("x"))], 2)?;
+    assert_eq!(plain(rows(&found)), vec![None, None]);
+    Ok(())
+}
+
+#[test]
 fn a_pad_with_lengths_for_each_row_takes_at_most_three_arguments() {
     let rpad = unicode::rpad();
     let four = vec![

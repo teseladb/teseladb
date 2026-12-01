@@ -240,6 +240,38 @@ fn array_position_and_positions_with_a_needle_for_each_row() -> Result<()> {
 }
 
 #[test]
+fn array_position_and_positions_refuse_a_needle_of_another_type() {
+    let haystack = || column(int_lists(vec![Some(vec![Some(1)])]));
+    assert_error(
+        call(&array_position_udf(), vec![haystack(), scalar(text(Some("1")))], 1),
+        "array_position received incompatible types",
+    );
+    let nulls = column(Rc::new(teseladb_columns::array::NullArray::new(1)));
+    assert_error(
+        call(&array_positions_udf(), vec![haystack(), nulls], 1),
+        "compare_element_to_list received incompatible types",
+    );
+}
+
+#[test]
+fn array_positions_finds_large_lists_inside_a_list() -> Result<()> {
+    let large = |values: &[i64]| {
+        let values: Vec<ScalarValue> = values.iter().map(|v| int(*v)).collect();
+        ScalarValue::LargeList(ScalarValue::new_large_list(&values, &DataType::Int64))
+    };
+    let item = large(&[]).data_type();
+    let haystack =
+        ScalarValue::List(ScalarValue::new_list(&[large(&[1, 2]), large(&[3])], &item, true));
+    let found = call(
+        &array_positions_udf(),
+        vec![column(haystack.to_array()?), column(large(&[3]).to_array()?)],
+        1,
+    )?;
+    assert_eq!(list_rows(&found), vec![Some(positions(&[Some(2)]))]);
+    Ok(())
+}
+
+#[test]
 fn array_position_takes_two_or_three_arguments() {
     let position = array_position_udf();
     let haystack = || column(int_lists(vec![Some(vec![Some(1)])]));
