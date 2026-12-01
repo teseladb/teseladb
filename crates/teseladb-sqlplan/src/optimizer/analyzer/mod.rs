@@ -76,11 +76,6 @@ impl Analyzer {
         Self { function_rewrites: vec![], rules }
     }
 
-    /// Add a function rewrite rule
-    pub fn add_function_rewrite(&mut self, rewrite: Rc<dyn FunctionRewrite>) {
-        self.function_rewrites.push(rewrite);
-    }
-
     /// return the list of function rewrites in this analyzer
     pub fn function_rewrites(&self) -> &[Rc<dyn FunctionRewrite>] {
         &self.function_rewrites

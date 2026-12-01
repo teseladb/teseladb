@@ -88,21 +88,6 @@ impl ExecutionProps {
         &*self
     }
 
-    /// Registers a variable provider, returning the existing provider, if any
-    pub fn add_var_provider(
-        &mut self,
-        var_type: VarType,
-        provider: Rc<dyn VarProvider>,
-    ) -> Option<Rc<dyn VarProvider>> {
-        let mut var_providers = self.var_providers.take().unwrap_or_default();
-
-        let old_provider = var_providers.insert(var_type, provider);
-
-        self.var_providers = Some(var_providers);
-
-        old_provider
-    }
-
     /// Returns the provider for the `var_type`, if any
     #[expect(clippy::needless_pass_by_value)]
     pub fn get_var_provider(&self, var_type: VarType) -> Option<Rc<dyn VarProvider>> {

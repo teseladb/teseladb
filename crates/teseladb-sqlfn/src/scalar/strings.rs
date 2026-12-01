@@ -1393,6 +1393,7 @@ pub(crate) fn widest_string_type(types: &[DataType]) -> DataType {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::scalar::binaries::{

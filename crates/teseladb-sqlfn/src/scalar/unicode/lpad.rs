@@ -74,6 +74,7 @@ impl ScalarUDFImpl for LPadFunc {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::scalar::unicode::lpad::LPadFunc;
     use crate::scalar::utils::test::test_function;

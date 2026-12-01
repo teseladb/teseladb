@@ -526,9 +526,7 @@ impl<T: ByteArrayType> BytesScalarImpl<T> {
         );
 
         let mut bytes = MutableBuffer::with_capacity(0);
-        bytes
-            .try_repeat_slice_n_times(value, number_of_true)
-            .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
+        bytes.try_repeat_slice_n_times(value, number_of_true).map_err(ArrowError::from)?;
 
         let bytes = Buffer::from(bytes);
 
@@ -551,9 +549,7 @@ impl<T: ByteArrayType> BytesScalarImpl<T> {
             OffsetBuffer::<T::Offset>::from_repeated_length(value_length, number_of_values);
 
         let mut bytes = MutableBuffer::with_capacity(0);
-        bytes
-            .try_repeat_slice_n_times(value, number_of_values)
-            .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
+        bytes.try_repeat_slice_n_times(value, number_of_values).map_err(ArrowError::from)?;
         let bytes = Buffer::from(bytes);
 
         Ok((bytes, offsets))
@@ -609,7 +605,7 @@ impl<T: ByteArrayType> BytesScalarImpl<T> {
                 // Push false value `repeat_count` times
                 mutable
                     .try_repeat_slice_n_times(falsy_val, false_repeat_count)
-                    .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
+                    .map_err(ArrowError::from)?;
 
                 let start_offset = current_offset;
                 current_offset += falsy_len * false_repeat_count;
@@ -623,7 +619,7 @@ impl<T: ByteArrayType> BytesScalarImpl<T> {
             // fill with truthy values
             mutable
                 .try_repeat_slice_n_times(truthy_val, true_repeat_count)
-                .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
+                .map_err(ArrowError::from)?;
 
             let start_offset = current_offset;
             current_offset += truthy_len * true_repeat_count;
@@ -640,7 +636,7 @@ impl<T: ByteArrayType> BytesScalarImpl<T> {
             // Copy the first item from the 'falsy' array into the output buffer.
             mutable
                 .try_repeat_slice_n_times(falsy_val, false_repeat_count)
-                .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
+                .map_err(ArrowError::from)?;
 
             let start_offset = current_offset;
             current_offset += falsy_len * false_repeat_count;
@@ -824,7 +820,7 @@ impl<T: ByteViewType> ByteViewScalarImpl<T> {
                                     view_falsy.to_byte_slice(),
                                     false_repeat_count,
                                 )
-                                .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
+                                .map_err(ArrowError::from)?;
                         }
                         let true_repeat_count = end - start;
                         mutable
@@ -832,7 +828,7 @@ impl<T: ByteViewType> ByteViewScalarImpl<T> {
                                 truthy_view.to_byte_slice(),
                                 true_repeat_count,
                             )
-                            .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
+                            .map_err(ArrowError::from)?;
                         filled = end;
                         Ok(())
                     },
@@ -842,7 +838,7 @@ impl<T: ByteViewType> ByteViewScalarImpl<T> {
                     let false_repeat_count = predicate.len() - filled;
                     mutable
                         .try_repeat_slice_n_times(view_falsy.to_byte_slice(), false_repeat_count)
-                        .map_err(|e| ArrowError::MemoryError(e.to_string()))?;
+                        .map_err(ArrowError::from)?;
                 }
 
                 let bytes = Buffer::from(mutable);

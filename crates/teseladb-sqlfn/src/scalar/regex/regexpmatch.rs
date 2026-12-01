@@ -248,6 +248,7 @@ pub fn regexp_match(args: &[ArrayRef]) -> Result<ArrayRef> {
     }
 }
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::scalar::regex::regexpmatch::regexp_match;
     use std::rc::Rc;

@@ -537,6 +537,7 @@ impl<S: ValueState> FirstLastGroupsAccumulator<S> {
 
     // should be used in test only
     #[cfg(test)]
+    #[cfg_attr(coverage, coverage(off))]
     fn compute_size_of_orderings(&self) -> usize {
         self.orderings.iter().map(ScalarValue::size_of_vec).sum::<usize>()
     }
@@ -1519,6 +1520,7 @@ fn convert_to_sort_cols(arrs: &[ArrayRef], sort_exprs: &LexOrdering) -> Vec<Sort
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use std::iter::repeat_with;
 

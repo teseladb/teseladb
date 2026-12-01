@@ -425,6 +425,7 @@ impl fmt::Display for BigInt {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::BigInt;
 

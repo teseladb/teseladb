@@ -213,6 +213,7 @@ pub(crate) fn evaluate_single_list_predicate(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use std::rc::Rc;
 
@@ -309,6 +310,7 @@ mod tests {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 pub(crate) mod test_utils {
     use std::rc::Rc;
 

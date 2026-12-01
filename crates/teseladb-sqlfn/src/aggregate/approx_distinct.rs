@@ -933,6 +933,7 @@ fn is_hll_groups_type(data_type: &DataType) -> bool {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use std::hash::BuildHasher;

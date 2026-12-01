@@ -148,6 +148,30 @@ fn each_database_and_relation_takes_its_identifiers_in_order() {
 }
 
 #[test]
+fn the_index_column_of_a_text_id_has_the_default_collation_and_of_a_number_none() {
+    let numbers =
+        relation("counts", RelationKind::Table, vec![Field::new("_id", DataType::Int64, false)]);
+    let mut visible = visible();
+    visible.databases[0].relations.push(numbers);
+    let tables = catalog_tables(&visible, &Vars::default());
+    let classes = table(&tables, "pg_catalog", "pg_class");
+    let oid_of = |name: &str| {
+        let names = texts(&classes, "relname");
+        let at = names.iter().position(|n| n.as_deref() == Some(name)).expect(name);
+        ints(&classes, "oid")[at].expect("an oid")
+    };
+    let attributes = table(&tables, "pg_catalog", "pg_attribute");
+    let collation_of = |index: i64| {
+        let relids = ints(&attributes, "attrelid");
+        let at = relids.iter().position(|r| *r == Some(index)).expect("the index's column");
+        assert_eq!(texts(&attributes, "attname")[at].as_deref(), Some("_id"));
+        ints(&attributes, "attcollation")[at].expect("a collation")
+    };
+    assert_ne!(collation_of(oid_of("events_pkey")), 0, "a text has the default collation");
+    assert_eq!(collation_of(oid_of("counts_pkey")), 0, "a number has none");
+}
+
+#[test]
 fn the_builder_takes_every_kind_and_leaves_a_cell_of_another_kind_null() {
     let columns = [("t", Kind::Text), ("i", Kind::Int), ("b", Kind::Bool), ("f", Kind::Float)];
     let rows = vec![

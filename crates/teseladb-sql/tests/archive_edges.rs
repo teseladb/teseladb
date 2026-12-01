@@ -3,6 +3,8 @@
 //! whose field is not where a date would be, every comparison of the manifest's bounds, and files that are not the
 //! archive's.
 
+mod archive_support;
+
 use std::rc::Rc;
 
 use teseladb_bson::{Document, Value};
@@ -279,6 +281,72 @@ fn bytes_that_are_not_a_file_of_the_format_fail_as_a_file_error() {
     assert!(matches!(may_hold_key(64, b"k", &mut fetch), Err(ArchiveError::File(_))));
 }
 
+/// A file of the format with `columns` and the archive's checksum `checksum` in its metadata.
+fn file_with(columns: Vec<(&str, teseladb_columns::array::ArrayRef)>, checksum: u64) -> Vec<u8> {
+    use teseladb_parquet::format::file::metadata::KeyValue;
+    use teseladb_parquet::format::file::properties::WriterProperties;
+    use teseladb_sql::archive::file::META_CHECKSUM;
+    let batch = RecordBatch::try_from_iter(columns).expect("a batch");
+    let props = WriterProperties::builder()
+        .set_key_value_metadata(Some(vec![KeyValue::new(
+            META_CHECKSUM.to_owned(),
+            checksum.to_string(),
+        )]))
+        .build();
+    let mut bytes = Vec::new();
+    let mut writer =
+        ArrowWriter::try_new(&mut bytes, batch.schema(), Some(props)).expect("a writer");
+    writer.write(&batch).expect("written");
+    writer.close().expect("closed");
+    bytes
+}
+
+fn binaries(values: Vec<Option<&[u8]>>) -> teseladb_columns::array::ArrayRef {
+    Rc::new(teseladb_columns::array::BinaryArray::from(values))
+}
+
+#[test]
+fn a_file_with_the_checksum_but_not_the_keys_or_documents_of_the_archive_fails() {
+    let numbers: teseladb_columns::array::ArrayRef = Rc::new(Int64Array::from(vec![1_i64, 2, 3]));
+    let err = check_file(&file_with(vec![("n", numbers)], 0), 0).expect_err("no documents");
+    assert!(err.to_string().contains("no documents"), "{err}");
+    let docs_only = file_with(vec![("_doc", binaries(vec![Some(b"a".as_slice())]))], 0);
+    let err = key_rows(&docs_only, Expected { rows: 1, checksum: 0 }).expect_err("no keys");
+    assert!(err.to_string().contains("no column _key"), "{err}");
+    // A row without its key.
+    let keyless = file_with(
+        vec![
+            ("_key", binaries(vec![Some(b"k1".as_slice()), None])),
+            ("_doc", binaries(vec![Some(b"a".as_slice()), Some(b"b".as_slice())])),
+        ],
+        0,
+    );
+    let err = key_rows(&keyless, Expected { rows: 2, checksum: 0 }).expect_err("a row without key");
+    assert!(err.to_string().contains("without its key"), "{err}");
+}
+
+#[test]
+fn a_file_whose_documents_are_not_those_its_metadata_sums_fails_its_checksum() {
+    let file = file_with(
+        vec![
+            ("_key", binaries(vec![Some(b"k1".as_slice())])),
+            ("_doc", binaries(vec![Some(b"a".as_slice())])),
+        ],
+        7,
+    );
+    // The documents sum to another number than the metadata's 7, whatever the entry expects.
+    let found = teseladb_sql::archive::file::checksum([b"a".as_slice()]);
+    assert_ne!(found, 7);
+    assert!(matches!(
+        check_file(&file, found),
+        Err(ArchiveError::Checksum { expected, found: got }) if expected == found && got == found
+    ));
+    assert!(matches!(
+        key_rows(&file, Expected { rows: 1, checksum: found }),
+        Err(ArchiveError::Checksum { .. })
+    ));
+}
+
 #[test]
 fn a_file_without_the_archive_s_checksum_or_keys_is_told_apart() {
     let file = foreign_file();
@@ -292,4 +360,152 @@ fn a_file_without_the_archive_s_checksum_or_keys_is_told_apart() {
         Ok(true),
         "a file without a key column may hold any key"
     );
+}
+
+/// The error a scan of `bytes` as object `o` of `table`, for the columns `projection`, ends with.
+fn scan_error(bytes: Vec<u8>, table: Schema, projection: &[usize]) -> String {
+    use archive_support::{read_of, run};
+    use teseladb_sql::archive::ArchiveScan;
+    let read = read_of("o", bytes.len(), (b"", b""));
+    let store = std::collections::HashMap::from([("o".to_owned(), bytes)]);
+    let scan = ArchiveScan::new(vec![read], Rc::new(table), Some(projection), None);
+    run(scan, &store).error.expect("the scan fails")
+}
+
+fn ids(values: Vec<i64>) -> teseladb_columns::array::ArrayRef {
+    Rc::new(Int64Array::from(values))
+}
+
+fn document_bytes(total: i64) -> Vec<u8> {
+    Document::new().with("total", total).to_bytes().unwrap()
+}
+
+fn table_of(fields: Vec<(&str, DataType, bool)>) -> Schema {
+    Schema::new(
+        fields
+            .into_iter()
+            .map(|(name, t, nullable)| Field::new(name, t, nullable))
+            .collect::<Vec<_>>(),
+    )
+}
+
+#[test]
+fn a_scan_of_a_file_without_the_archive_s_keys_or_documents_fails_as_corrupt() {
+    let doc = document_bytes(5);
+    // No `_key`: the rows cannot be cut to the read's keys.
+    let keyless =
+        file_with(vec![("_id", ids(vec![1])), ("_doc", binaries(vec![Some(doc.as_slice())]))], 0);
+    let table = || {
+        table_of(vec![
+            ("_id", DataType::Int64, true),
+            ("total", DataType::Int64, true),
+            ("_doc", DataType::Binary, false),
+        ])
+    };
+    let error = scan_error(keyless, table(), &[0]);
+    assert!(error.contains("without the keys of its rows"), "{error}");
+    // No `_doc`, and a column the file lacks, which only the documents give.
+    let docless =
+        file_with(vec![("_key", binaries(vec![Some(b"k".as_slice())])), ("_id", ids(vec![1]))], 0);
+    let error = scan_error(docless, table(), &[0, 1]);
+    assert!(error.contains("without its documents"), "{error}");
+}
+
+#[test]
+fn a_scan_of_a_row_whose_document_is_missing_or_not_bson_fails_as_corrupt() {
+    let table =
+        || table_of(vec![("_id", DataType::Int64, true), ("_doc", DataType::Binary, false)]);
+    let key = || binaries(vec![Some(b"k".as_slice())]);
+    let missing = file_with(vec![("_key", key()), ("_doc", binaries(vec![None]))], 0);
+    let error = scan_error(missing, table(), &[0]);
+    assert!(error.contains("a row without its document"), "{error}");
+    let garbage =
+        file_with(vec![("_key", key()), ("_doc", binaries(vec![Some(b"xx".as_slice())]))], 0);
+    let error = scan_error(garbage, table(), &[0]);
+    assert!(error.contains("not BSON"), "{error}");
+}
+
+#[test]
+fn documents_without_a_value_for_a_column_that_holds_no_null_fail_the_scan() {
+    // `_id` comes from the documents, which have none, into a column that may not be NULL.
+    let doc = document_bytes(5);
+    let file = file_with(
+        vec![
+            ("_key", binaries(vec![Some(b"k".as_slice())])),
+            ("_doc", binaries(vec![Some(doc.as_slice())])),
+        ],
+        0,
+    );
+    let table = table_of(vec![("_id", DataType::Int64, false), ("_doc", DataType::Binary, false)]);
+    let error = scan_error(file, table, &[0]);
+    assert!(error.contains("do not make a batch"), "{error}");
+}
+
+/// A valid file of the archive whose bytes `corrupt` changes.
+fn corrupted(corrupt: impl Fn(&mut Vec<u8>)) -> Vec<u8> {
+    let mut bytes = archive_support::written(&archive_support::table(true), 0..20, 10, 5).bytes;
+    corrupt(&mut bytes);
+    bytes
+}
+
+#[test]
+fn a_file_whose_magic_footer_length_or_metadata_is_corrupt_fails_every_read() {
+    let wrecks: [(&str, Vec<u8>); 3] = [
+        (
+            "magic",
+            corrupted(|b| {
+                let end = b.len();
+                b[end - 4..].copy_from_slice(b"XXXX");
+            }),
+        ),
+        (
+            "footer length",
+            corrupted(|b| {
+                let end = b.len();
+                b[end - 8..end - 4].copy_from_slice(&u32::MAX.to_le_bytes());
+            }),
+        ),
+        (
+            "metadata",
+            corrupted(|b| {
+                let end = b.len();
+                let len = u32::from_le_bytes(b[end - 8..end - 4].try_into().unwrap()) as usize;
+                let start = end - 8 - len;
+                b[start..end - 8].fill(0xff);
+            }),
+        ),
+    ];
+    let table = archive_support::table(true);
+    for (what, bytes) in wrecks {
+        assert!(matches!(check_file(&bytes, 0), Err(ArchiveError::File(_))), "{what}");
+        assert!(
+            matches!(
+                key_rows(&bytes, Expected { rows: 20, checksum: 0 }),
+                Err(ArchiveError::File(_))
+            ),
+            "{what}"
+        );
+        let mut fetch = |r: std::ops::Range<u64>| {
+            let end = (r.end as usize).min(bytes.len());
+            Ok::<_, ArchiveError>(bytes[(r.start as usize).min(end)..end].to_vec())
+        };
+        assert!(may_hold_key(bytes.len() as u64, b"k", &mut fetch).is_err(), "{what}");
+        let error = scan_error(bytes.clone(), table.as_ref().clone(), &[0]);
+        assert!(error.contains("does not read"), "{what}: {error}");
+    }
+}
+
+#[test]
+fn a_file_that_is_not_the_one_its_manifest_entry_names_is_not_read() {
+    use archive_support::{read_of, run};
+    use teseladb_sql::archive::{ArchiveScan, FileRead};
+    let file = archive_support::written(&archive_support::table(true), 0..20, 10, 5);
+    let read = FileRead {
+        checksum: Some(file.checksum.wrapping_add(1)),
+        ..read_of("o", file.bytes.len(), (b"", b""))
+    };
+    let store = std::collections::HashMap::from([("o".to_owned(), file.bytes)]);
+    let scan = ArchiveScan::new(vec![read], archive_support::table(true), Some(&[0]), None);
+    let error = run(scan, &store).error.expect("refused");
+    assert!(error.contains("not the file of its manifest entry"), "{error}");
 }

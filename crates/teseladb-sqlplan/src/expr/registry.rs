@@ -7,7 +7,6 @@
 use crate::common::HashSet;
 use crate::common::error::{_not_impl_err as not_impl_err, _plan_error as plan_error};
 use crate::common::{HashMap, Result};
-use crate::expr::expr_rewriter::FunctionRewrite;
 use crate::expr::higher_order_function::HigherOrderUDF;
 use crate::expr::planner::ExprPlanner;
 use crate::expr::{AggregateUDF, ScalarUDF, WindowUDF};
@@ -88,18 +87,6 @@ pub trait FunctionRegistry {
         not_impl_err!("Deregistering ScalarUDF")
     }
 
-    /// Deregisters a [`HigherOrderUDF`], returning the implementation that was
-    /// deregistered.
-    ///
-    /// Returns an error (the default) if the function can not be deregistered,
-    /// for example if the registry is read only.
-    fn deregister_higher_order_function(
-        &mut self,
-        _name: &str,
-    ) -> Result<Option<Rc<HigherOrderUDF>>> {
-        not_impl_err!("Deregistering HigherOrderUDF")
-    }
-
     /// Deregisters a [`AggregateUDF`], returning the implementation that was
     /// deregistered.
     ///
@@ -118,24 +105,8 @@ pub trait FunctionRegistry {
         not_impl_err!("Deregistering WindowUDF")
     }
 
-    /// Registers a new [`FunctionRewrite`] with the registry.
-    ///
-    /// `FunctionRewrite` rules are used to rewrite certain / operators in the
-    /// logical plan to function calls.  For example `a || b` might be written to
-    /// `array_concat(a, b)`.
-    ///
-    /// This allows the behavior of operators to be customized by the user.
-    fn register_function_rewrite(&mut self, _rewrite: Rc<dyn FunctionRewrite>) -> Result<()> {
-        not_impl_err!("Registering FunctionRewrite")
-    }
-
     /// Set of all registered [`ExprPlanner`]s
     fn expr_planners(&self) -> Vec<Rc<dyn ExprPlanner>>;
-
-    /// Registers a new [`ExprPlanner`] with the registry.
-    fn register_expr_planner(&mut self, _expr_planner: Rc<dyn ExprPlanner>) -> Result<()> {
-        not_impl_err!("Registering ExprPlanner")
-    }
 }
 
 /// A  [`FunctionRegistry`] that uses in memory [`HashMap`]s

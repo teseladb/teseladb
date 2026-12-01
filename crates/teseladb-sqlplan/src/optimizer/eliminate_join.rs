@@ -593,6 +593,7 @@ fn side_unique_on_join<'a>(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::assert_optimized_plan_eq_snapshot;
     use crate::common::tree_node::Transformed;

@@ -159,9 +159,6 @@ impl<T: ByteArrayType> GenericByteArray<T> {
         values: Buffer,
         nulls: Option<NullBuffer>,
     ) -> Self {
-        if false {
-            return Self::new(offsets, values, nulls);
-        }
         Self { data_type: T::DATA_TYPE, value_offsets: offsets, value_data: values, nulls }
     }
 

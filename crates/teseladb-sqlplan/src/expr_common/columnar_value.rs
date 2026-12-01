@@ -17,7 +17,7 @@ use std::fmt;
 use std::rc::Rc;
 use teseladb_columns::{
     array::{
-        Array, ArrayRef, Date32Array, Date64Array, NullArray, TimestampMicrosecondArray,
+        Array, ArrayRef, Date32Array, Date64Array, TimestampMicrosecondArray,
         TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray,
     },
     compute::{CastOptions, kernels, max, min},
@@ -211,12 +211,6 @@ impl ColumnarValue {
             }
             ColumnarValue::Scalar(scalar) => scalar.to_array_of_size(num_rows),
         }
-    }
-
-    /// Null columnar values are implemented as a null array in order to pass batch
-    /// num_rows
-    pub fn create_null_array(num_rows: usize) -> Self {
-        ColumnarValue::Array(Rc::new(NullArray::new(num_rows)))
     }
 
     /// Converts  [`ColumnarValue`]s to [`ArrayRef`]s with the same length.
@@ -415,6 +409,7 @@ impl fmt::Display for ColumnarValue {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use teseladb_columns::{

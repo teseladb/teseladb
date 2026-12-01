@@ -299,16 +299,6 @@ impl UnionArray {
         child.slice(value_offset, 1)
     }
 
-    /// Returns the names of the types in the union.
-    pub fn type_names(&self) -> Vec<&str> {
-        match self.data_type() {
-            DataType::Union(fields, _) => {
-                fields.iter().map(|(_, f)| f.name().as_str()).collect::<Vec<&str>>()
-            }
-            _ => unreachable!("Union array's data type is not a union!"),
-        }
-    }
-
     /// Returns the [`UnionFields`] for the union.
     pub fn fields(&self) -> &UnionFields {
         match self.data_type() {

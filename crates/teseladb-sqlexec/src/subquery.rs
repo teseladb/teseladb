@@ -103,3 +103,98 @@ impl Operator for ScalarSubqueries {
         "ScalarSubqueries"
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use teseladb_columns::account::MemoryAccount;
+    use teseladb_columns::array::{ArrayRef, Int64Array};
+    use teseladb_columns::datatypes::{Field, Schema};
+    use teseladb_columns::record_batch::RecordBatch;
+
+    use super::*;
+
+    fn env() -> StatementEnv {
+        StatementEnv::new(0, 0, MemoryAccount::new(usize::MAX))
+    }
+
+    fn schema(columns: usize) -> SchemaRef {
+        Rc::new(Schema::new(
+            (0..columns)
+                .map(|column| Field::new(format!("c{column}"), DataType::Int64, true))
+                .collect::<Vec<_>>(),
+        ))
+    }
+
+    /// A batch of `columns` columns, each with `values`.
+    fn batch(columns: usize, values: &[i64]) -> RecordBatch {
+        let arrays =
+            (0..columns).map(|_| Rc::new(Int64Array::from(values.to_vec())) as ArrayRef).collect();
+        RecordBatch::try_new(schema(columns), arrays).expect("a batch")
+    }
+
+    fn one_subquery() -> (ScalarSubqueries, ScalarSubqueryResults) {
+        let results = ScalarSubqueryResults::new(1);
+        let op = ScalarSubqueries::new(schema(1), results.clone(), vec![DataType::Int64]);
+        (op, results)
+    }
+
+    #[test]
+    fn the_value_of_a_subquery_skips_empty_batches_and_the_plan_follows() {
+        let (mut op, results) = one_subquery();
+        assert_eq!((op.inputs(), op.name(), op.schema()), (2, "ScalarSubqueries", schema(1)));
+        let mut input = Inputs::new(2);
+        assert!(matches!(
+            op.step(&mut Budget::unlimited(), &mut input, &env()),
+            Step::NeedInput(InputId(0))
+        ));
+        assert!(matches!(op.step(&mut Budget::new(0), &mut input, &env()), Step::Yield));
+
+        input.push(InputId(0), batch(1, &[]));
+        input.push(InputId(0), batch(1, &[42]));
+        input.finish(InputId(0));
+        input.push(InputId(1), batch(1, &[1, 2]));
+        input.finish(InputId(1));
+        assert!(matches!(
+            op.step(&mut Budget::unlimited(), &mut input, &env()),
+            Step::Output(ref batch) if batch.num_rows() == 2
+        ));
+        assert_eq!(results.get(SubqueryIndex::new(0)), Some(ScalarValue::Int64(Some(42))));
+        assert!(matches!(op.step(&mut Budget::unlimited(), &mut input, &env()), Step::Done));
+    }
+
+    #[test]
+    fn a_subquery_of_two_columns_or_two_rows_fails() {
+        let (mut op, _) = one_subquery();
+        let mut input = Inputs::new(2);
+        input.push(InputId(0), batch(2, &[1]));
+        assert!(matches!(
+            op.step(&mut Budget::unlimited(), &mut input, &env()),
+            Step::Failed(SqlError::Plan(ref m)) if m == "a scalar subquery gives one column, not 2"
+        ));
+
+        for batches in [vec![batch(1, &[1, 2])], vec![batch(1, &[1]), batch(1, &[2])]] {
+            let (mut op, _) = one_subquery();
+            let mut input = Inputs::new(2);
+            for batch in batches {
+                input.push(InputId(0), batch);
+            }
+            assert!(matches!(
+                op.step(&mut Budget::unlimited(), &mut input, &env()),
+                Step::Failed(SqlError::Execution(ref m))
+                    if m == "Scalar subquery returned more than one row"
+            ));
+        }
+    }
+
+    #[test]
+    fn a_subquery_without_rows_is_a_null_of_its_type() {
+        let (mut op, results) = one_subquery();
+        let mut input = Inputs::new(2);
+        input.finish(InputId(0));
+        input.finish(InputId(1));
+        assert!(matches!(op.step(&mut Budget::unlimited(), &mut input, &env()), Step::Done));
+        assert_eq!(results.get(SubqueryIndex::new(0)), Some(ScalarValue::Int64(None)));
+    }
+}

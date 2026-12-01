@@ -142,12 +142,6 @@ impl ArrayMin {
     }
 }
 
-impl Default for ArrayMin {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl ArrayMin {
     fn new() -> Self {
         Self { signature: Signature::array(Volatility::Immutable) }

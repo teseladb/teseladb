@@ -589,6 +589,7 @@ pub(crate) fn needs_norm_scale(sum_of_squares: f64, len: usize) -> bool {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 pub(crate) mod tests {
     use super::*;
     use teseladb_columns::array::ListArray;

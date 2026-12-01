@@ -271,3 +271,88 @@ impl Signed for teseladb_columns::buffer::i256 {
         *self > Self::ZERO
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use super::{Float, Signed};
+    use teseladb_columns::buffer::i256;
+
+    /// What the trait gives for `x` and `y`, through the trait and not the type's own methods.
+    fn through_trait<T: Float>(x: T, y: T) -> Vec<T> {
+        vec![
+            x.floor(),
+            x.ceil(),
+            x.round(),
+            x.trunc(),
+            x.fract(),
+            x.abs(),
+            x.signum(),
+            x.powi(2),
+            x.powf(y),
+            x.abs().sqrt(),
+            x.abs().ln(),
+            x.abs().log(y),
+            x.abs().log2(),
+            x.abs().log10(),
+            x.max(y),
+            x.min(y),
+        ]
+    }
+
+    #[test]
+    fn the_float_trait_gives_what_the_type_gives() {
+        let (x, y) = (-2.75_f64, 2.0_f64);
+        let expected = vec![
+            x.floor(),
+            x.ceil(),
+            x.round(),
+            x.trunc(),
+            x.fract(),
+            x.abs(),
+            x.signum(),
+            x.powi(2),
+            x.powf(y),
+            x.abs().sqrt(),
+            x.abs().ln(),
+            x.abs().log(y),
+            x.abs().log2(),
+            x.abs().log10(),
+            x.max(y),
+            x.min(y),
+        ];
+        assert_eq!(through_trait(x, y), expected);
+        let (a, b) = (-2.75_f32, 2.0_f32);
+        assert_eq!(through_trait(a, b)[0], a.floor());
+        fn constants<T: Float>() -> (T, T, T, T, T, T, T) {
+            (
+                T::nan(),
+                T::infinity(),
+                T::neg_infinity(),
+                T::epsilon(),
+                T::max_value(),
+                T::min_value(),
+                T::one(),
+            )
+        }
+        let (nan, inf, neg_inf, eps, max, min, one) = constants::<f64>();
+        assert!(Float::is_nan(nan) && !Float::is_finite(nan));
+        assert!(Float::is_infinite(inf) && Float::is_sign_positive(inf));
+        assert!(Float::is_sign_negative(neg_inf));
+        assert_eq!((eps, max, min, one), (f64::EPSILON, f64::MAX, f64::MIN, 1.0));
+        let (nan, inf, ..) = constants::<f32>();
+        assert!(Float::is_nan(nan) && Float::is_infinite(inf));
+    }
+
+    fn signs<T: Signed + Copy>(value: T) -> (T, bool, bool) {
+        (Signed::abs(&value), Signed::is_negative(&value), Signed::is_positive(&value))
+    }
+
+    #[test]
+    fn the_signed_trait_gives_the_sign_and_magnitude() {
+        assert_eq!(signs(-5_i8), (5, true, false));
+        assert_eq!(signs(7_i64), (7, false, true));
+        assert_eq!(signs(i256::from_i128(-9)), (i256::from_i128(9), true, false));
+        assert_eq!(signs(i256::ZERO), (i256::ZERO, false, false));
+    }
+}

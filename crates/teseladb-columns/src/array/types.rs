@@ -889,21 +889,6 @@ impl Date32Type {
     ///
     /// * `i` - The Date32Type to convert
     ///
-    /// # Panics
-    ///
-    /// Panics on overflow
-    #[deprecated(since = "58.0.0", note = "Use to_naive_date_opt instead.")]
-    pub fn to_naive_date(i: <Date32Type as ArrowPrimitiveType>::Native) -> NaiveDate {
-        Self::to_naive_date_opt(i)
-            .unwrap_or_else(|| panic!("Date32Type::to_naive_date overflowed for date: {i}"))
-    }
-
-    /// Converts an arrow Date32Type into a teseladb_columns::time::NaiveDate
-    ///
-    /// # Arguments
-    ///
-    /// * `i` - The Date32Type to convert
-    ///
     /// Returns `Some(NaiveDate)` if it fits, `None` otherwise.
     pub fn to_naive_date_opt(i: <Date32Type as ArrowPrimitiveType>::Native) -> Option<NaiveDate> {
         let epoch = NaiveDate::default();
@@ -919,29 +904,6 @@ impl Date32Type {
     pub fn from_naive_date(d: NaiveDate) -> <Date32Type as ArrowPrimitiveType>::Native {
         let epoch = NaiveDate::default();
         d.sub(epoch).num_days() as <Date32Type as ArrowPrimitiveType>::Native
-    }
-
-    /// Adds the given IntervalYearMonthType to an arrow Date32Type
-    ///
-    /// # Arguments
-    ///
-    /// * `date` - The date on which to perform the operation
-    /// * `delta` - The interval to add
-    ///
-    /// # Panics
-    ///
-    /// Panics on overflow
-    #[deprecated(
-        since = "58.0.0",
-        note = "Use `add_year_months_opt` instead, which returns an Option to handle overflow."
-    )]
-    pub fn add_year_months(
-        date: <Date32Type as ArrowPrimitiveType>::Native,
-        delta: <IntervalYearMonthType as ArrowPrimitiveType>::Native,
-    ) -> <Date32Type as ArrowPrimitiveType>::Native {
-        Self::add_year_months_opt(date, delta).unwrap_or_else(|| {
-            panic!("Date32Type::add_year_months overflowed for date: {date}, delta: {delta}")
-        })
     }
 
     /// Adds the given IntervalYearMonthType to an arrow Date32Type
@@ -969,29 +931,6 @@ impl Date32Type {
     /// * `date` - The date on which to perform the operation
     /// * `delta` - The interval to add
     ///
-    /// # Panics
-    ///
-    /// Panics on overflow
-    #[deprecated(
-        since = "58.0.0",
-        note = "Use `add_day_time_opt` instead, which returns an Option to handle overflow."
-    )]
-    pub fn add_day_time(
-        date: <Date32Type as ArrowPrimitiveType>::Native,
-        delta: <IntervalDayTimeType as ArrowPrimitiveType>::Native,
-    ) -> <Date32Type as ArrowPrimitiveType>::Native {
-        Self::add_day_time_opt(date, delta).unwrap_or_else(|| {
-            panic!("Date32Type::add_day_time overflowed for date: {date}, delta: {delta:?}")
-        })
-    }
-
-    /// Adds the given IntervalDayTimeType to an arrow Date32Type
-    ///
-    /// # Arguments
-    ///
-    /// * `date` - The date on which to perform the operation
-    /// * `delta` - The interval to add
-    ///
     /// Returns `Some(Date32Type)` if it fits, `None` otherwise.
     pub fn add_day_time_opt(
         date: <Date32Type as ArrowPrimitiveType>::Native,
@@ -1002,29 +941,6 @@ impl Date32Type {
         let res = res.checked_add_signed(Duration::try_days(days as i64)?)?;
         let res = res.checked_add_signed(Duration::try_milliseconds(ms as i64)?)?;
         Some(Date32Type::from_naive_date(res))
-    }
-
-    /// Adds the given IntervalMonthDayNanoType to an arrow Date32Type
-    ///
-    /// # Arguments
-    ///
-    /// * `date` - The date on which to perform the operation
-    /// * `delta` - The interval to add
-    ///
-    /// # Panics
-    ///
-    /// Panics on overflow
-    #[deprecated(
-        since = "58.0.0",
-        note = "Use `add_month_day_nano_opt` instead, which returns an Option to handle overflow."
-    )]
-    pub fn add_month_day_nano(
-        date: <Date32Type as ArrowPrimitiveType>::Native,
-        delta: <IntervalMonthDayNanoType as ArrowPrimitiveType>::Native,
-    ) -> <Date32Type as ArrowPrimitiveType>::Native {
-        Self::add_month_day_nano_opt(date, delta).unwrap_or_else(|| {
-            panic!("Date32Type::add_month_day_nano overflowed for date: {date}, delta: {delta:?}")
-        })
     }
 
     /// Adds the given IntervalMonthDayNanoType to an arrow Date32Type
@@ -1054,29 +970,6 @@ impl Date32Type {
     /// * `date` - The date on which to perform the operation
     /// * `delta` - The interval to subtract
     ///
-    /// # Panics
-    ///
-    /// Panics on overflow
-    #[deprecated(
-        since = "58.0.0",
-        note = "Use `subtract_year_months_opt` instead, which returns an Option to handle overflow."
-    )]
-    pub fn subtract_year_months(
-        date: <Date32Type as ArrowPrimitiveType>::Native,
-        delta: <IntervalYearMonthType as ArrowPrimitiveType>::Native,
-    ) -> <Date32Type as ArrowPrimitiveType>::Native {
-        Self::subtract_year_months_opt(date, delta).unwrap_or_else(|| {
-            panic!("Date32Type::subtract_year_months overflowed for date: {date}, delta: {delta}")
-        })
-    }
-
-    /// Subtract the given IntervalYearMonthType to an arrow Date32Type
-    ///
-    /// # Arguments
-    ///
-    /// * `date` - The date on which to perform the operation
-    /// * `delta` - The interval to subtract
-    ///
     /// Returns `Some(Date32Type)` if it fits, `None` otherwise.
     pub fn subtract_year_months_opt(
         date: <Date32Type as ArrowPrimitiveType>::Native,
@@ -1086,29 +979,6 @@ impl Date32Type {
         let months = IntervalYearMonthType::to_months(-delta);
         let posterior = add_months_date(prior, months)?;
         Some(Date32Type::from_naive_date(posterior))
-    }
-
-    /// Subtract the given IntervalDayTimeType to an arrow Date32Type
-    ///
-    /// # Arguments
-    ///
-    /// * `date` - The date on which to perform the operation
-    /// * `delta` - The interval to subtract
-    ///
-    /// # Panics
-    ///
-    /// Panics on overflow
-    #[deprecated(
-        since = "58.0.0",
-        note = "Use `subtract_day_time_opt` instead, which returns an Option to handle overflow."
-    )]
-    pub fn subtract_day_time(
-        date: <Date32Type as ArrowPrimitiveType>::Native,
-        delta: <IntervalDayTimeType as ArrowPrimitiveType>::Native,
-    ) -> <Date32Type as ArrowPrimitiveType>::Native {
-        Self::subtract_day_time_opt(date, delta).unwrap_or_else(|| {
-            panic!("Date32Type::subtract_day_time overflowed for date: {date}, delta: {delta:?}")
-        })
     }
 
     /// Subtract the given IntervalDayTimeType to an arrow Date32Type
@@ -1128,31 +998,6 @@ impl Date32Type {
         let res = res.checked_sub_signed(Duration::try_days(days as i64)?)?;
         let res = res.checked_sub_signed(Duration::try_milliseconds(ms as i64)?)?;
         Some(Date32Type::from_naive_date(res))
-    }
-
-    /// Subtract the given IntervalMonthDayNanoType to an arrow Date32Type
-    ///
-    /// # Arguments
-    ///
-    /// * `date` - The date on which to perform the operation
-    /// * `delta` - The interval to subtract
-    ///
-    /// # Panics
-    ///
-    /// Panics on overflow
-    #[deprecated(
-        since = "58.0.0",
-        note = "Use `subtract_month_day_nano_opt` instead, which returns an Option to handle overflow."
-    )]
-    pub fn subtract_month_day_nano(
-        date: <Date32Type as ArrowPrimitiveType>::Native,
-        delta: <IntervalMonthDayNanoType as ArrowPrimitiveType>::Native,
-    ) -> <Date32Type as ArrowPrimitiveType>::Native {
-        Self::subtract_month_day_nano_opt(date, delta).unwrap_or_else(|| {
-            panic!(
-                "Date32Type::subtract_month_day_nano overflowed for date: {date}, delta: {delta:?}",
-            )
-        })
     }
 
     /// Subtract the given IntervalMonthDayNanoType to an arrow Date32Type
@@ -1928,6 +1773,39 @@ mod tests {
         let ts_usec = TimestampMicrosecondType::from_naive_datetime(naive, Some(&tz)).unwrap();
         let recovered = as_datetime_with_timezone::<TimestampMicrosecondType>(ts_usec, tz).unwrap();
         assert_eq!(recovered.naive_local(), naive);
+    }
+
+    #[test]
+    #[expect(
+        deprecated,
+        reason = "make_value is the older name of from_naive_datetime without a zone"
+    )]
+    fn a_timestamp_made_from_a_date_and_time_in_utc_counts_its_unit_since_the_epoch() {
+        use crate::time::{NaiveDate, NaiveTime};
+
+        let date = NaiveDate::from_ymd_opt(2021, 1, 1).unwrap();
+        let time = NaiveTime::from_hms_milli_opt(12, 0, 0, 250).unwrap();
+        let naive = NaiveDateTime::new(date, time);
+        assert_eq!(TimestampSecondType::make_value(naive), Some(1_609_502_400));
+        assert_eq!(TimestampMillisecondType::make_value(naive), Some(1_609_502_400_250));
+        assert_eq!(TimestampMicrosecondType::make_value(naive), Some(1_609_502_400_250_000));
+        assert_eq!(TimestampNanosecondType::make_value(naive), Some(1_609_502_400_250_000_000));
+    }
+
+    #[test]
+    fn a_date_of_days_takes_and_gives_back_intervals_of_each_kind() {
+        let date = Date32Type::from_naive_date(NaiveDate::from_ymd_opt(2024, 1, 31).unwrap());
+        let month = IntervalYearMonthType::make_value(0, 1);
+        let feb_29 = Date32Type::from_naive_date(NaiveDate::from_ymd_opt(2024, 2, 29).unwrap());
+        assert_eq!(Date32Type::add_year_months_opt(date, month), Some(feb_29));
+        assert_eq!(Date32Type::subtract_year_months_opt(feb_29, month), Some(feb_29 - 31));
+        let two_days = IntervalDayTimeType::make_value(2, 0);
+        assert_eq!(Date32Type::add_day_time_opt(date, two_days), Some(date + 2));
+        assert_eq!(Date32Type::subtract_day_time_opt(date, two_days), Some(date - 2));
+        let one_month_one_day = IntervalMonthDayNanoType::make_value(1, 1, 0);
+        assert_eq!(Date32Type::add_month_day_nano_opt(date, one_month_one_day), Some(feb_29 + 1));
+        assert_eq!(Date32Type::to_naive_date_opt(i32::MAX), None);
+        assert_eq!(Date32Type::add_year_months_opt(i32::MAX, month), None);
     }
 
     #[test]

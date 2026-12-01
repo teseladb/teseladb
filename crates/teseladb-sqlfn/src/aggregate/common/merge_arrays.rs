@@ -175,6 +175,7 @@ pub fn merge_ordered_arrays(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

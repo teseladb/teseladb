@@ -103,8 +103,10 @@ Al final comprueba que la imagen dice la versión pedida. `scripts/tests/local_i
 
 Actualiza nodo a nodo, en Docker, un clúster de tres nodos de la 0.2.2 publicada al binario de esta copia (025 FR-056)
 con `tools/teseladb-upgrade`: carga MQL de fondo durante toda la prueba; tras cada paso, en reposo, cada nodo mide su
-bucle cerrado (inserción, lectura por `_id`, recuento y `$group`) sin un fallo y sin bajar de `--min-ratio` de su
-línea base, y ningún nodo registra que un rango o Group 0 se paró. A mitad, un nodo de la 0.2.2 caído se pone al día
+bucle cerrado (inserción, lectura por `_id`, recuento y `$group`) sin un fallo y sin bajar de `--min-ratio` de la
+línea base, comparada puesto a puesto (el nodo más rápido con el más rápido de la línea base, y así), porque el nodo
+que lidera los rangos hace el doble de vueltas que uno que reenvía y los líderes cambian con cada reinicio; un paso por
+debajo se mide hasta tres veces, con una pausa, por si un nodo recién arrancado aún se pone al día. Ningún nodo registra que un rango o Group 0 se paró. A mitad, un nodo de la 0.2.2 caído se pone al día
 con una instantánea de un líder nuevo, y un nodo ya actualizado vuelve a la 0.2.2 mientras otro sigue en ella. El
 comando `sql` responde 115 hasta que todos corren el binario nuevo, y luego cuenta lo que escribió la 0.2.2. Al final,
 con piezas de columnas fijadas en todos los nodos, bajar `featureCompatibilityVersion` responde 117 y, reiniciados

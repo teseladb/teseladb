@@ -552,14 +552,6 @@ impl SqlError {
         Self::Diagnostic(Box::new(diagnostic), Box::new(self))
     }
 
-    /// Wraps the error with contextual information intended for end users.
-    /// Takes a function that inspects the error and returns the diagnostic to
-    /// wrap it with.
-    pub fn with_diagnostic_fn<F: FnOnce(&SqlError) -> Diagnostic>(self, f: F) -> Self {
-        let diagnostic = f(&self);
-        self.with_diagnostic(diagnostic)
-    }
-
     /// Gets the [`Diagnostic`] associated with the error, if any. If there is
     /// more than one, only the outermost [`Diagnostic`] is returned.
     pub fn diagnostic(&self) -> Option<&Diagnostic> {

@@ -248,6 +248,7 @@ fn fixed_size_array_reverse(array: &FixedSizeListArray) -> Result<ArrayRef> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::scalar::nested::reverse::{fixed_size_array_reverse, list_view_reverse};
     use std::rc::Rc;

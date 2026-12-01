@@ -8,6 +8,7 @@
 use std::collections::VecDeque;
 
 use teseladb_columns::array::ArrayRef;
+use teseladb_columns::compute::cast;
 use teseladb_columns::datatypes::SchemaRef;
 use teseladb_columns::record_batch::{RecordBatch, RecordBatchOptions};
 use teseladb_columns::row::{RowConverter, SortField};
@@ -82,8 +83,21 @@ impl SpillCodec {
     /// The batch of `rows`, each the bytes of one row.
     fn decode_rows(&self, rows: &[&[u8]]) -> Result<RecordBatch> {
         let parser = self.converter.parser();
-        let columns: Vec<ArrayRef> =
+        let decoded: Vec<ArrayRef> =
             self.converter.convert_rows(rows.iter().map(|bytes| parser.parse(bytes)))?;
+        // The row format gives a dictionary back as its values, also inside a list or a struct: such a column is
+        // made the schema's type again, the one the operators after the exchange or the spill were planned with.
+        let columns = decoded
+            .into_iter()
+            .zip(self.schema.fields().iter())
+            .map(|(column, field)| {
+                if column.data_type() == field.data_type() {
+                    Ok(column)
+                } else {
+                    Ok(cast(column.as_ref(), field.data_type())?)
+                }
+            })
+            .collect::<Result<Vec<ArrayRef>>>()?;
         let options = RecordBatchOptions::new().with_row_count(Some(rows.len()));
         Ok(RecordBatch::try_new_with_options(self.schema.clone(), columns, &options)?)
     }
@@ -400,6 +414,38 @@ mod tests {
         }
         let out = read_all(&mut SpillReader::new(SpillFile(9), chunks), &codec, &mut store);
         assert_eq!(out.iter().map(RecordBatch::num_rows).sum::<usize>(), 5_000);
+        assert_eq!(store.open_files(), 0);
+    }
+
+    /// The row format gives a dictionary back as its values: the codec gives the batch its schema's types back, so a
+    /// column cast to a dictionary in a fragment reaches the coordinator as one (sqllogictest aggregate.slt:7369,
+    /// nullif.slt and dictionary.slt against a node).
+    #[test]
+    fn a_dictionary_column_comes_back_as_a_dictionary() {
+        use teseladb_columns::array::{Array, DictionaryArray, ListArray};
+        use teseladb_columns::datatypes::Int32Type;
+        let words: DictionaryArray<Int32Type> =
+            vec![Some("foo"), None, Some("bar"), Some("foo")].into_iter().collect();
+        let lists =
+            teseladb_columns::compute::cast(
+                &ListArray::from_iter_primitive::<teseladb_columns::datatypes::Int32Type, _, _>(
+                    vec![Some(vec![Some(1), Some(2)]), None, Some(vec![]), Some(vec![Some(3)])],
+                ),
+                &DataType::List(Rc::new(Field::new_list_field(
+                    DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Int32)),
+                    true,
+                ))),
+            )
+            .expect("a list of dictionaries");
+        let schema = Rc::new(Schema::new(vec![
+            Field::new("d", words.data_type().clone(), true),
+            Field::new("l", lists.data_type().clone(), true),
+        ]));
+        let original = RecordBatch::try_new(schema, vec![Rc::new(words), lists]).expect("a batch");
+        let (out, store) = round_trip(&original);
+        let back = teseladb_columns::compute::concat_batches(&original.schema(), &out)
+            .expect("batches of the schema");
+        assert_eq!(back, original);
         assert_eq!(store.open_files(), 0);
     }
 

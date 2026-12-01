@@ -4,50 +4,11 @@
 
 //! Utility functions for the interval arithmetic library
 
-use std::rc::Rc;
-
-use crate::physical_expr::{
-    PhysicalExpr,
-    expressions::{BinaryExpr, CastExpr, Column, Literal, NegativeExpr},
-};
-
 use teseladb_columns::array::types::{IntervalDayTime, IntervalMonthDayNano};
-use teseladb_columns::datatypes::{DataType, SchemaRef};
 use teseladb_sqlplan::common::{Result, ScalarValue};
 use teseladb_sqlplan::expr::Operator;
 use teseladb_sqlplan::expr::interval_arithmetic::Interval;
 use teseladb_sqlplan::internal_err;
-
-/// Indicates whether interval arithmetic is supported for the given expression.
-/// Currently, we do not support all [`PhysicalExpr`]s for interval calculations.
-/// We do not support every type of [`Operator`]s either. Over time, this check
-/// will relax as more types of `PhysicalExpr`s and `Operator`s are supported.
-/// Currently, [`CastExpr`], [`NegativeExpr`], [`BinaryExpr`], [`Column`] and [`Literal`] are supported.
-pub fn check_support(expr: &Rc<dyn PhysicalExpr>, schema: &SchemaRef) -> bool {
-    if let Some(binary_expr) = expr.downcast_ref::<BinaryExpr>() {
-        is_operator_supported(binary_expr.op())
-            && check_support(binary_expr.left(), schema)
-            && check_support(binary_expr.right(), schema)
-    } else if let Some(column) = expr.downcast_ref::<Column>() {
-        if let Ok(field) = schema.field_with_name(column.name()) {
-            is_datatype_supported(field.data_type())
-        } else {
-            false
-        }
-    } else if let Some(literal) = expr.downcast_ref::<Literal>() {
-        if let Ok(dt) = literal.data_type(schema) { is_datatype_supported(&dt) } else { false }
-    } else if let Some(cast) = expr.downcast_ref::<CastExpr>() {
-        // The cast target type must itself be one we can reason about. Casting
-        // interval endpoints to a type with a different ordering (e.g. integers
-        // to strings) does not preserve the interval, so such expressions are
-        // left unanalyzed rather than producing bogus bounds.
-        is_datatype_supported(cast.cast_type()) && check_support(cast.expr(), schema)
-    } else if let Some(negative) = expr.downcast_ref::<NegativeExpr>() {
-        check_support(negative.arg(), schema)
-    } else {
-        false
-    }
-}
 
 // This function returns the inverse operator of the given operator.
 /// The operator that undoes an arithmetic operator: `+` for `-` and `-` for `+`.
@@ -59,43 +20,6 @@ pub fn get_inverse_op(op: Operator) -> Result<Operator> {
         Operator::Divide => Ok(Operator::Multiply),
         _ => internal_err!("Interval arithmetic does not support the operator {}", op),
     }
-}
-
-/// Indicates whether interval arithmetic is supported for the given operator.
-pub fn is_operator_supported(op: &Operator) -> bool {
-    matches!(
-        op,
-        &Operator::Plus
-            | &Operator::Minus
-            | &Operator::And
-            | &Operator::Gt
-            | &Operator::GtEq
-            | &Operator::Lt
-            | &Operator::LtEq
-            | &Operator::Eq
-            | &Operator::Multiply
-            | &Operator::Divide
-    )
-}
-
-/// Indicates whether interval arithmetic is supported for the given data type.
-pub fn is_datatype_supported(data_type: &DataType) -> bool {
-    matches!(
-        data_type,
-        &DataType::Int64
-            | &DataType::Int32
-            | &DataType::Int16
-            | &DataType::Int8
-            | &DataType::UInt64
-            | &DataType::UInt32
-            | &DataType::UInt16
-            | &DataType::UInt8
-            | &DataType::Float64
-            | &DataType::Float32
-            | &DataType::Date32
-            | &DataType::Date64
-            | &DataType::Timestamp(_, _)
-    )
 }
 
 /// Converts an [`Interval`] of time intervals to one of `Duration`s, if applicable. Otherwise, returns [`None`].
@@ -174,5 +98,76 @@ fn interval_dt_to_duration_ms(dt: &IntervalDayTime) -> Result<i64> {
         Ok(dt.milliseconds as i64)
     } else {
         internal_err!("The interval cannot have a non-zero day value for duration convertibility")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn between(lower: ScalarValue, upper: ScalarValue) -> Interval {
+        Interval::try_new(lower, upper).expect("ordered bounds")
+    }
+
+    fn point(value: ScalarValue) -> Interval {
+        between(value.clone(), value)
+    }
+
+    #[test]
+    fn the_inverse_of_each_arithmetic_operator_undoes_it() {
+        for (op, inverse) in [
+            (Operator::Plus, Operator::Minus),
+            (Operator::Minus, Operator::Plus),
+            (Operator::Multiply, Operator::Divide),
+            (Operator::Divide, Operator::Multiply),
+        ] {
+            assert_eq!(get_inverse_op(op).expect("an arithmetic operator"), inverse);
+        }
+        let err = get_inverse_op(Operator::Modulo).expect_err("modulo has no inverse");
+        assert!(err.to_string().contains("does not support the operator"), "{err}");
+    }
+
+    #[test]
+    fn durations_of_every_unit_become_time_intervals() {
+        for (duration, interval) in [
+            (ScalarValue::DurationNanosecond(Some(5)), ScalarValue::new_interval_mdn(0, 0, 5)),
+            (ScalarValue::DurationMicrosecond(Some(5)), ScalarValue::new_interval_mdn(0, 0, 5_000)),
+            (ScalarValue::DurationMillisecond(Some(5)), ScalarValue::new_interval_dt(0, 5)),
+            (ScalarValue::DurationSecond(Some(5)), ScalarValue::new_interval_dt(0, 5_000)),
+        ] {
+            assert_eq!(convert_duration_type_to_interval(&point(duration)), Some(point(interval)));
+        }
+        let numbers = between(ScalarValue::Int64(Some(1)), ScalarValue::Int64(Some(2)));
+        assert_eq!(convert_duration_type_to_interval(&numbers), None);
+    }
+
+    #[test]
+    fn only_time_intervals_without_months_or_days_become_durations() {
+        let nanos =
+            between(ScalarValue::new_interval_mdn(0, 0, 7), ScalarValue::new_interval_mdn(0, 0, 9));
+        assert_eq!(
+            convert_interval_type_to_duration(&nanos),
+            Some(between(
+                ScalarValue::DurationNanosecond(Some(7)),
+                ScalarValue::DurationNanosecond(Some(9))
+            ))
+        );
+        let millis =
+            between(ScalarValue::new_interval_dt(0, 7), ScalarValue::new_interval_dt(0, 9));
+        assert_eq!(
+            convert_interval_type_to_duration(&millis),
+            Some(between(
+                ScalarValue::DurationMillisecond(Some(7)),
+                ScalarValue::DurationMillisecond(Some(9))
+            ))
+        );
+        for calendar in [
+            point(ScalarValue::new_interval_mdn(1, 0, 0)),
+            point(ScalarValue::new_interval_mdn(0, 1, 0)),
+            point(ScalarValue::new_interval_dt(1, 0)),
+            between(ScalarValue::Int64(Some(1)), ScalarValue::Int64(Some(2))),
+        ] {
+            assert_eq!(convert_interval_type_to_duration(&calendar), None, "{calendar}");
+        }
     }
 }

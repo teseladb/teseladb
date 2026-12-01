@@ -3004,16 +3004,6 @@ impl TableScanBuilder {
         self
     }
 
-    /// Set the statistics requests for the scan. See
-    /// [`TableScan::statistics_requests`].
-    pub fn with_statistics_requests(
-        mut self,
-        statistics_requests: BTreeSet<StatisticsRequest>,
-    ) -> Self {
-        self.statistics_requests = Box::new(statistics_requests);
-        self
-    }
-
     /// Build the [`TableScan`], deriving its `projected_schema` from the
     /// source schema and projection.
     pub fn build(self) -> Result<TableScan> {
@@ -4985,6 +4975,7 @@ fn get_unnested_columns(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::common::Constraints;
@@ -6826,6 +6817,114 @@ mod tests {
         assert_eq!(join.schema.fields().len(), 4);
         assert_eq!(join.schema.index_of_column(&Column::from_qualified_name("t2.id"))?, 2);
         assert!(join.schema.field(2).is_nullable());
+        Ok(())
+    }
+
+    #[test]
+    fn an_asof_join_refuses_conditions_that_do_not_order_or_belong_to_their_side() -> Result<()> {
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("ts", DataType::Int64, false),
+            Field::new("tags", DataType::new_list(DataType::Int32, true), true),
+        ]);
+        let left = Rc::new(table_scan(Some("t1"), &schema, None)?.build()?);
+        let right = Rc::new(table_scan(Some("t2"), &schema, None)?.build()?);
+        let refused = |on: Vec<(Expr, Expr)>, matching: AsOfMatch, constraint, expected: &str| {
+            let error =
+                AsOfJoin::try_new(Rc::clone(&left), Rc::clone(&right), on, matching, constraint)
+                    .expect_err(expected);
+            assert!(error.to_string().contains(expected), "{error} does not say {expected:?}");
+        };
+        let ts = || AsOfMatch::new(col("t1.ts"), Operator::GtEq, col("t2.ts"));
+        refused(
+            vec![],
+            AsOfMatch::new(col("t1.ts"), Operator::Eq, col("t2.ts")),
+            JoinConstraint::On,
+            "requires <, <=, >, or >=",
+        );
+        refused(
+            vec![],
+            AsOfMatch::new(lit(1i64), Operator::Lt, col("t2.ts")),
+            JoinConstraint::On,
+            "must reference its input",
+        );
+        refused(
+            vec![],
+            AsOfMatch::new(col("t2.ts"), Operator::Lt, col("t2.ts")),
+            JoinConstraint::On,
+            "outside its input",
+        );
+        refused(
+            vec![],
+            AsOfMatch::new(col("t1.tags"), Operator::Lt, col("t2.ts")),
+            JoinConstraint::On,
+            "incompatible types",
+        );
+        refused(
+            vec![(col("t1.id"), col("t2.tags"))],
+            ts(),
+            JoinConstraint::On,
+            "equality expressions have incompatible types",
+        );
+        refused(
+            vec![(col("t1.id") + lit(1), col("t2.id"))],
+            ts(),
+            JoinConstraint::Using,
+            "USING keys must be columns",
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_join_over_projected_inputs_keeps_the_original_join_and_qualifies_its_sides() -> Result<()>
+    {
+        let schema = Schema::new(vec![Field::new("id", DataType::Int32, false)]);
+        let left = Rc::new(table_scan(Some("t1"), &schema, None)?.build()?);
+        let right = Rc::new(table_scan(Some("t2"), &schema, None)?.build()?);
+        let keys = || {
+            (vec![Column::from_qualified_name("t1.id")], vec![Column::from_qualified_name("t2.id")])
+        };
+        for join_type in
+            [JoinType::Inner, JoinType::Left, JoinType::Right, JoinType::Full, JoinType::LeftSemi]
+        {
+            let original = LogicalPlan::Join(Join::try_new(
+                Rc::clone(&left),
+                Rc::clone(&right),
+                vec![(col("t1.id"), col("t2.id"))],
+                None,
+                join_type,
+                JoinConstraint::On,
+                NullEquality::NullEqualsNothing,
+                false,
+            )?);
+            let (join, _requalified) = Join::try_new_with_project_input(
+                &original,
+                Rc::clone(&left),
+                Rc::clone(&right),
+                keys(),
+            )?;
+            assert_eq!((join.join_type, join.on.len()), (join_type, 1));
+        }
+        let error =
+            Join::try_new_with_project_input(&left, Rc::clone(&left), Rc::clone(&right), keys())
+                .expect_err("a scan is not a join");
+        assert!(error.to_string().contains("Could not create join with project input"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_subquery_is_never_normalized_but_compares_its_outer_references_when_normalized()
+    -> Result<()> {
+        let schema = Schema::new(vec![Field::new("id", DataType::Int32, false)]);
+        let plan = Rc::new(table_scan(Some("t1"), &schema, None)?.build()?);
+        let subquery = |outer: &str| Subquery {
+            subquery: Rc::clone(&plan),
+            outer_ref_columns: vec![col(outer)],
+            spans: Spans::new(),
+        };
+        assert!(!subquery("a").can_normalize());
+        assert!(subquery("a").normalize_eq(&subquery("a")));
+        assert!(!subquery("a").normalize_eq(&subquery("b")));
         Ok(())
     }
 

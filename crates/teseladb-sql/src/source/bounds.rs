@@ -224,6 +224,15 @@ mod tests {
         // Numbers in a text column become their text: their order is not the text's.
         let (_, b) = decoded(&[Value::Int32(10), Value::Int32(9)], &DataType::Utf8);
         assert!(min_max(&DataType::Utf8, &b).is_none());
+        // So do doubles, a NaN and decimals, each alone among strings.
+        let strings = Some(("a".to_owned(), "b".to_owned()));
+        for bounds in [
+            Bounds { doubles: Some((1.0, 2.0)), strings: strings.clone(), ..Bounds::default() },
+            Bounds { nan: true, strings: strings.clone(), ..Bounds::default() },
+            Bounds { decimals: true, strings: strings.clone(), ..Bounds::default() },
+        ] {
+            assert!(min_max(&DataType::Utf8, &bounds).is_none(), "{bounds:?}");
+        }
         // A NaN marked without its bits (bounds of an earlier writer), a decimal under doubles.
         let earlier = Bounds { nan: true, doubles: Some((1.0, 2.0)), ..Bounds::default() };
         assert!(min_max(&DataType::Float64, &earlier).is_none());

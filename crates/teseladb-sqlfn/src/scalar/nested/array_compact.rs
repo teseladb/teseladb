@@ -262,6 +262,7 @@ fn copy_byte_spans<S: OffsetSizeTrait, T: ByteArrayType<Offset = S>>(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use teseladb_columns::array::{

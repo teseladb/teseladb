@@ -52,6 +52,22 @@ use conditions::{
     without_key_conditions,
 };
 
+/// A value the scan's own state always holds where it is asked for: its absence is an internal error that names it,
+/// the one place such a state is told.
+trait OrInternal<T> {
+    /// The value, or an internal error naming `what` is missing.
+    fn or_internal(self, what: &str) -> Result<T, teseladb_sqlplan::common::SqlError>;
+}
+
+impl<T> OrInternal<T> for Option<T> {
+    fn or_internal(self, what: &str) -> Result<T, teseladb_sqlplan::common::SqlError> {
+        match self {
+            Some(value) => Ok(value),
+            None => Err(error::internal(format!("an archive scan without {what}"))),
+        }
+    }
+}
+
 /// What the pruning of a scan of the archive left out and read.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ArchiveScanStats {
@@ -463,7 +479,7 @@ impl ArchiveScan {
     }
 
     fn file(&self) -> Result<&FileRead, teseladb_sqlplan::common::SqlError> {
-        self.current.as_ref().ok_or_else(|| error::internal("an archive scan without its file"))
+        self.current.as_ref().or_internal("its file")
     }
 
     /// The next request of the ranges of `wanted`, or `None` once every range came; `metadata` when they are of the
@@ -481,6 +497,16 @@ impl ArchiveScan {
             len: u32::try_from(range.end - range.start).unwrap_or(u32::MAX),
             metadata,
         })
+    }
+
+    /// The step that asks for the next range of `wanted` ([`ArchiveScan::next_request`]). Asked only while a file is
+    /// open and a range is still to come.
+    fn need(
+        &mut self,
+        wanted: Vec<Range<u64>>,
+        metadata: bool,
+    ) -> Result<Step, teseladb_sqlplan::common::SqlError> {
+        self.next_request(wanted, metadata).map(Step::NeedIo).or_internal("a range to read")
     }
 
     /// Takes the answer to the last request; the ranges and their bytes once all came.
@@ -749,12 +775,11 @@ impl ArchiveScan {
             })
             .collect();
         // A key the local part gives is taken from there (contracts/archive.md, «Lecturas»).
-        let mut held = self.local_held(key_column, &in_keys)?;
-        if cfg!(teseladb_bug = "archive_local_rewrite_loses") {
-            // Faulty variant (025 FR-064, lane SIM1): the file's row of a document written again locally over a
-            // released one is kept beside the local one; the simulator's `sql-archive` workload reads that key twice.
-            held.fill(false);
-        }
+        let held = self.local_held(key_column, &in_keys)?;
+        // Faulty variant (025 FR-064, lane SIM1): the file's row of a document written again locally over a
+        // released one is kept beside the local one; the simulator's `sql-archive` workload reads that key twice.
+        #[cfg(teseladb_bug = "archive_local_rewrite_loses")]
+        let held = vec![false; held.len()];
         let inside: BooleanArray = in_keys
             .iter()
             .zip(&held)
@@ -775,7 +800,7 @@ impl ArchiveScan {
                         doc.ok_or_else(|| error::data_corruption("a row without its document"))?;
                     decoder.push_row(doc).map_err(|e| error::data_corruption(e.to_string()))?;
                 }
-                Some(decoder.finish().map_err(|e| error::internal(e.to_string()))?)
+                Some(decoder.finish().map_err(error::internal)?)
             }
         };
         let mut columns: Vec<ArrayRef> = Vec::with_capacity(self.output.fields().len());
@@ -784,14 +809,13 @@ impl ArchiveScan {
                 Some(at) => decoded.as_ref().map(|d| Rc::clone(d.column(at))),
                 None => batch.column_by_name(field.name()).cloned(),
             };
-            columns.push(column.ok_or_else(|| error::internal("a column of the archive scan"))?);
+            columns.push(column.or_internal("a column of its output")?);
         }
         let options = teseladb_columns::array::RecordBatchOptions::new()
             .with_row_count(Some(batch.num_rows()));
         let all = RecordBatch::try_new_with_options(Rc::clone(&self.output), columns, &options)
-            .map_err(|e| error::internal(e.to_string()))?;
-        let kept =
-            filter_record_batch(&all, &inside).map_err(|e| error::internal(e.to_string()))?;
+            .map_err(error::internal)?;
+        let kept = filter_record_batch(&all, &inside).map_err(error::internal)?;
         Ok((kept.num_rows() > 0).then_some(kept))
     }
 
@@ -828,19 +852,15 @@ impl ArchiveScan {
                         decoder.push_ranges(ranges, bytes).map_err(corrupt)?;
                     }
                     if !self.fetch.wanted.is_empty() {
-                        let request = self.next_request(Vec::new(), true);
+                        let step = self.need(Vec::new(), true)?;
                         self.phase = Phase::Footer(decoder);
-                        return Ok(Step::NeedIo(
-                            request.ok_or_else(|| error::internal("no range"))?,
-                        ));
+                        return Ok(step);
                     }
                     match decoder.try_decode().map_err(corrupt)? {
                         DecodeResult::NeedsData(ranges) => {
-                            let request = self.next_request(ranges, true);
+                            let step = self.need(ranges, true)?;
                             self.phase = Phase::Footer(decoder);
-                            return Ok(Step::NeedIo(
-                                request.ok_or_else(|| error::internal("an empty request"))?,
-                            ));
+                            return Ok(step);
                         }
                         DecodeResult::Data(metadata) => self.phase = self.plan(metadata)?,
                         DecodeResult::Finished => {
@@ -850,8 +870,7 @@ impl ArchiveScan {
                 }
                 Phase::KeyBloom { metadata, mut groups, mut checks } => {
                     if let Some((_, mut bytes)) = self.answer(input)? {
-                        let check =
-                            checks.pop_front().ok_or_else(|| error::internal("a key check"))?;
+                        let check = checks.pop_front().or_internal("the key check it asked for")?;
                         let filter = Sbbf::from_bytes(&bytes.remove(0)).map_err(corrupt)?;
                         // A local key the filter may hold sends the group to be read; none: answered.
                         if check.local.iter().any(|key| filter.check(key.as_slice())) {
@@ -864,11 +883,10 @@ impl ArchiveScan {
                     match checks.front() {
                         Some(check) => {
                             // Kept with the footer: a row group's Bloom filter never changes.
-                            let request = self.next_request(vec![check.range.clone()], true);
+                            let range = check.range.clone();
+                            let step = self.need(vec![range], true)?;
                             self.phase = Phase::KeyBloom { metadata, groups, checks };
-                            return Ok(Step::NeedIo(
-                                request.ok_or_else(|| error::internal("no range"))?,
-                            ));
+                            return Ok(step);
                         }
                         None => {
                             groups.sort_unstable();
@@ -886,7 +904,7 @@ impl ArchiveScan {
                 }
                 Phase::Bloom { metadata, mut groups, mut checks } => {
                     if let Some((_, mut bytes)) = self.answer(input)? {
-                        let check = checks.pop_front().ok_or_else(|| error::internal("a check"))?;
+                        let check = checks.pop_front().or_internal("the check it asked for")?;
                         let filter = Sbbf::from_bytes(&bytes.remove(0)).map_err(corrupt)?;
                         if !filter.check(check.value.as_slice()) && groups.contains(&check.group) {
                             groups.retain(|&g| g != check.group);
@@ -897,11 +915,10 @@ impl ArchiveScan {
                     match checks.front() {
                         Some(check) => {
                             // A row group's Bloom filter is kept with the footer: it never changes either.
-                            let request = self.next_request(vec![check.range.clone()], true);
+                            let range = check.range.clone();
+                            let step = self.need(vec![range], true)?;
                             self.phase = Phase::Bloom { metadata, groups, checks };
-                            return Ok(Step::NeedIo(
-                                request.ok_or_else(|| error::internal("no range"))?,
-                            ));
+                            return Ok(step);
                         }
                         None => self.phase = self.rows(metadata, groups)?,
                     }
@@ -911,19 +928,15 @@ impl ArchiveScan {
                         decoder.push_ranges(ranges, bytes).map_err(corrupt)?;
                     }
                     if !self.fetch.wanted.is_empty() {
-                        let request = self.next_request(Vec::new(), false);
+                        let step = self.need(Vec::new(), false)?;
                         self.phase = Phase::Rows(decoder);
-                        return Ok(Step::NeedIo(
-                            request.ok_or_else(|| error::internal("no range"))?,
-                        ));
+                        return Ok(step);
                     }
                     match decoder.try_decode().map_err(corrupt)? {
                         DecodeResult::NeedsData(ranges) => {
-                            let request = self.next_request(ranges, false);
+                            let step = self.need(ranges, false)?;
                             self.phase = Phase::Rows(decoder);
-                            return Ok(Step::NeedIo(
-                                request.ok_or_else(|| error::internal("an empty request"))?,
-                            ));
+                            return Ok(step);
                         }
                         DecodeResult::Data(batch) => {
                             self.phase = Phase::Rows(decoder);
@@ -968,11 +981,163 @@ impl Operator for ArchiveScan {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use teseladb_columns::array::{AsArray, StringViewArray};
     use teseladb_columns::datatypes::{DataType, Field};
 
     use super::*;
+
+    fn condition(field: &str, op: &str, value: i64) -> Document {
+        Document::new().with(field, Document::new().with(op, value))
+    }
+
+    fn table() -> SchemaRef {
+        Rc::new(Schema::new(vec![
+            Field::new("_id", DataType::Int64, true),
+            Field::new("total", DataType::Int64, true),
+            Field::new(DOC_COLUMN, DataType::Binary, false),
+        ]))
+    }
+
+    /// A local part that answers another number of keys than it was asked for.
+    #[derive(Debug)]
+    struct Miscounting;
+
+    impl LocalProbe for Miscounting {
+        fn holds(
+            &mut self,
+            _keys: &[&[u8]],
+        ) -> Result<Vec<bool>, teseladb_sqlplan::common::SqlError> {
+            Ok(Vec::new())
+        }
+
+        fn holds_between(
+            &mut self,
+            _low: &[u8],
+            _high: &[u8],
+        ) -> Result<bool, teseladb_sqlplan::common::SqlError> {
+            Ok(true)
+        }
+
+        fn keys_between(
+            &mut self,
+            _low: &[u8],
+            _high: &[u8],
+            _most: usize,
+        ) -> Result<Option<Vec<Vec<u8>>>, teseladb_sqlplan::common::SqlError> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn the_filter_loses_its_conditions_on_the_key_column_only() {
+        let key = condition(KEY_COLUMN, "$gt", 1);
+        let total = condition("total", "$gt", 2);
+        let and = |parts: Vec<Document>| {
+            Document::new().with("$and", parts.into_iter().map(Value::from).collect::<Vec<_>>())
+        };
+        // A conjunct on the key is dropped; one left is the filter, none is no filter.
+        assert_eq!(
+            without_key_conditions(and(vec![key.clone(), total.clone()])),
+            Some(total.clone())
+        );
+        assert_eq!(without_key_conditions(and(vec![key.clone()])), None);
+        let two = and(vec![total.clone(), condition("n", "$lt", 3)]);
+        assert_eq!(without_key_conditions(two.clone()), Some(two));
+        // `$and` beside another condition is one filter: kept whole unless it names the key.
+        let beside = and(vec![total.clone()]).with("n", Document::new().with("$lt", 3_i64));
+        assert_eq!(without_key_conditions(beside.clone()), Some(beside));
+        let or = Document::new().with("$or", vec![Value::from(key), Value::Int32(1)]);
+        assert_eq!(without_key_conditions(or), None);
+        assert_eq!(without_key_conditions(total.clone()), Some(total));
+    }
+
+    #[test]
+    fn the_fields_of_a_filter_are_its_top_level_names_once() {
+        let filter = Document::new()
+            .with(
+                "$or",
+                vec![
+                    Value::Int32(1),
+                    Value::from(condition("a", "$eq", 1)),
+                    Value::from(condition("a", "$eq", 2)),
+                ],
+            )
+            .with("$expr", true)
+            .with("b", 1_i64);
+        assert_eq!(filter_fields(Some(&filter)), vec!["a".to_owned(), "b".to_owned()]);
+        assert!(filter_fields(None).is_empty());
+    }
+
+    #[test]
+    fn only_a_conjunction_of_conditions_on_fields_is_taken_field_by_field() {
+        let a = condition("a", "$gt", 1);
+        let both = Document::new()
+            .with("$and", vec![Value::from(a.clone()), Value::from(condition("b", "$lt", 2))]);
+        let fields = per_field(&both).expect("a conjunction");
+        assert_eq!(fields.iter().map(|(f, _)| f.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(fields[0].1, a);
+        assert_eq!(per_field(&Document::new().with("$expr", Document::new())), None);
+        assert_eq!(per_field(&Document::new().with("$and", vec![Value::Int32(1)])), None);
+        assert_eq!(per_field(&Document::new().with("a", 1_i64)), None);
+    }
+
+    #[test]
+    fn a_row_group_without_binary_key_bounds_may_hold_any_key() {
+        let keys = (b"b".to_vec(), b"d".to_vec());
+        assert!(key_bounds_meet(&Bounds::default(), &keys));
+        let binary = |bytes: &[u8]| Value::Binary { subtype: 0, bytes: bytes.to_vec() };
+        let bounds = |lo: &[u8], hi: &[u8]| Bounds {
+            min: Document::new().with(KEY_COLUMN, binary(lo)),
+            max: Document::new().with(KEY_COLUMN, binary(hi)),
+        };
+        assert!(key_bounds_meet(&bounds(b"a", b"c"), &keys));
+        assert!(!key_bounds_meet(&bounds(b"d", b"e"), &keys), "the end is not in the keys");
+        assert!(!key_bounds_meet(&bounds(b"a", b"a"), &keys));
+        assert!(key_bounds_meet(&bounds(b"x", b"z"), &(b"b".to_vec(), Vec::new())));
+        assert_eq!(bound_doc("a", None), Document::new());
+    }
+
+    #[test]
+    fn an_archive_scan_is_an_operator_without_inputs_of_its_projection() {
+        let scan = ArchiveScan::new(Vec::new(), table(), Some(&[1]), None);
+        assert_eq!(scan.name(), "ArchiveScan");
+        assert_eq!(scan.inputs(), 0);
+        assert_eq!(scan.schema().fields().len(), 1);
+        assert_eq!(scan.schema().field(0).name(), "total");
+        assert_eq!(scan.stats(), ArchiveScanStats::default());
+        assert!(scan.file().is_err(), "no file is open");
+    }
+
+    #[test]
+    fn a_local_part_that_miscounts_its_keys_fails_the_scan() {
+        let mut scan = ArchiveScan::new(Vec::new(), table(), None, None)
+            .with_local_probe(Box::new(Miscounting));
+        let keys = BinaryArray::from_iter_values([b"a".as_slice(), b"b".as_slice()]);
+        let error = scan.local_held(&keys, &[Some(true), Some(true)]).unwrap_err();
+        assert!(error.to_string().contains("another number of keys"), "{error}");
+        // No row inside the read's keys: nothing is asked.
+        assert_eq!(scan.local_held(&keys, &[Some(false), None]).unwrap(), vec![false, false]);
+    }
+
+    #[test]
+    fn a_scan_without_statistics_or_with_a_filter_answers_no_row_group() {
+        let keys = Bounds::default();
+        let mut plain = ArchiveScan::new(Vec::new(), table(), None, None)
+            .with_local_probe(Box::new(Miscounting));
+        assert!(!plain.local_in_group(&keys).unwrap());
+        let mut filtered =
+            ArchiveScan::new(Vec::new(), table(), None, Some(condition("total", "$gt", 1)))
+                .with_local_probe(Box::new(Miscounting))
+                .with_statistics(ArchiveStatistics::default());
+        assert!(!filtered.local_in_group(&keys).unwrap());
+        // With statistics, no filter and keys without binary bounds, the local part may hold one.
+        let mut answering = ArchiveScan::new(Vec::new(), table(), None, None)
+            .with_local_probe(Box::new(Miscounting))
+            .with_statistics(ArchiveStatistics::default());
+        assert!(answering.local_in_group(&keys).unwrap());
+    }
 
     #[test]
     fn decoded_batches_that_share_view_data_pay_for_it_once() {

@@ -203,3 +203,72 @@ pub fn by_number(
     }
     out
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use teseladb_columns::datatypes::{DataType, Field, Schema};
+    use teseladb_sqlplan::sql::planner::SqlToRel;
+
+    use super::*;
+    use crate::catalog::StatementCatalog;
+
+    #[test]
+    fn a_decimal_text_gives_its_digits_and_scale_or_nothing_past_38_digits() {
+        assert_eq!(decimal_digits("12.50"), Some((1250, 2)));
+        assert_eq!(decimal_digits("1.2E+3"), Some((1200, 0)));
+        assert_eq!(decimal_digits("-0.5"), Some((-5, 1)));
+        assert_eq!(decimal_digits("+7"), Some((7, 0)));
+        // No digits, a character that is not one, too many digits or too large a scale.
+        assert_eq!(decimal_digits("."), None);
+        assert_eq!(decimal_digits("1x"), None);
+        assert_eq!(decimal_digits("1E+38"), None);
+        assert_eq!(decimal_digits("1E-39"), None);
+        assert_eq!(decimal_digits("1Ex"), None);
+    }
+
+    #[test]
+    fn a_decimal_parameter_that_is_not_a_number_is_refused() {
+        let nan = Value::Decimal128(teseladb_bson::Decimal128::nan());
+        let error = scalar_of(&nan).unwrap_err();
+        assert!(error.to_string().contains("is not a decimal of 38 digits"), "{error}");
+        let ok = Value::Decimal128("-1.25".parse().unwrap());
+        assert_eq!(
+            scalar_of(&ok).unwrap(),
+            ScalarValue::Decimal128(Some(-125), DECIMAL_PRECISION, 2)
+        );
+    }
+
+    #[test]
+    fn a_text_that_does_not_parse_is_a_syntax_error() {
+        let error = Analysed::parse_all("SELEC 1").unwrap_err();
+        assert!(matches!(error, SqlError::SQL(..)), "{error}");
+    }
+
+    #[test]
+    fn a_prepared_statement_without_a_plan_or_with_conflicting_parameters_has_no_types() {
+        let analysed = Analysed::parse_all("SELECT 1").unwrap().remove(0);
+        let prepared = Prepared::new(analysed.clone(), None);
+        assert!(prepared.plan().is_none());
+        assert_eq!(prepared.analysed().statement(), analysed.statement());
+        assert!(prepared.param_types().is_empty());
+
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Utf8, true),
+        ]);
+        let catalog =
+            StatementCatalog::new("shop").with_table(TableName::new("shop", "t"), &schema);
+        let plan_of = |sql: &str| {
+            let analysed = Analysed::parse_all(sql).unwrap().remove(0);
+            let plan = SqlToRel::new(&catalog).sql_statement_to_plan(analysed.statement().clone());
+            Prepared::new(analysed, Some(plan.unwrap()))
+        };
+        assert_eq!(
+            plan_of("SELECT a FROM t WHERE a = $1 AND b = $2").param_types(),
+            vec![Some(DataType::Int64), Some(DataType::Utf8)]
+        );
+        // `$1` compared with a number and with a text has two types: none is told.
+        assert!(plan_of("SELECT a FROM t WHERE a = $1 AND b = $1").param_types().is_empty());
+    }
+}

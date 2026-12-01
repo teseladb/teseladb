@@ -325,10 +325,6 @@ impl<K: ArrowDictionaryKeyType> DictionaryArray<K> {
     ///
     /// Safe provided [`Self::try_new`] would not return an error
     pub unsafe fn new_unchecked(keys: PrimitiveArray<K>, values: ArrayRef) -> Self {
-        if false {
-            return Self::new(keys, values);
-        }
-
         let data_type = DataType::Dictionary(
             Box::new(keys.data_type().clone()),
             Box::new(values.data_type().clone()),
@@ -1027,6 +1023,60 @@ mod tests {
     use crate::array::cast::as_dictionary_array;
     use crate::array::{Decimal128Array, Int8Array, Int16Array, Int32Array, RunArray, UInt8Array};
     use crate::buffer::{Buffer, ToByteSlice};
+
+    #[test]
+    fn a_typed_dictionary_answers_as_the_dictionary_it_borrows() {
+        let values = StringArray::from(vec![Some("a"), None]);
+        let keys = Int8Array::from(vec![Some(0), Some(1), None]);
+        let dictionary = DictionaryArray::new(keys, Rc::new(values));
+        let typed = dictionary.downcast_dict::<StringArray>().expect("string values");
+        let copy = typed;
+        assert_eq!(format!("{copy:?}"), format!("TypedDictionaryArray({dictionary:?})\n"));
+        assert_eq!(typed.to_data(), dictionary.to_data());
+        assert_eq!(typed.data_type(), dictionary.data_type());
+        assert_eq!(typed.slice(1, 2).len(), 2);
+        assert_eq!((typed.len(), typed.is_empty(), typed.offset()), (3, false, 0));
+        assert_eq!(typed.nulls().map(|n| n.null_count()), Some(1));
+        assert_eq!(typed.logical_nulls().map(|n| n.null_count()), Some(2));
+        assert_eq!(typed.logical_null_count(), 2);
+        assert!(typed.is_nullable());
+        assert_eq!(typed.get_buffer_memory_size(), dictionary.get_buffer_memory_size());
+        assert_eq!(typed.get_array_memory_size(), dictionary.get_array_memory_size());
+        assert!(typed.as_any().is::<DictionaryArray<Int8Type>>());
+        assert_eq!(typed.into_data(), dictionary.to_data());
+    }
+
+    #[test]
+    fn a_dictionary_comes_apart_shrinks_and_refuses_a_primitive_builder_of_strings() {
+        let keys = Int8Array::from(vec![0, 0]);
+        let values: ArrayRef = Rc::new(StringArray::from(vec!["x"]));
+        // SAFETY: both keys are an index of the one value.
+        let mut dictionary = unsafe { DictionaryArray::new_unchecked(keys.clone(), values) };
+        assert!(!dictionary.is_ordered());
+        Array::shrink_to_fit(&mut dictionary);
+        assert_eq!(Array::offset(&dictionary), 0);
+        let empty = DictionaryArray::new(
+            Int8Array::from(Vec::<i8>::new()),
+            Rc::new(Int8Array::from(vec![1])),
+        );
+        assert!(!empty.is_nullable());
+        let refused = dictionary.clone().into_primitive_dict_builder::<Int8Type>().unwrap_err();
+        assert_eq!(refused, dictionary);
+        let (parts_keys, parts_values) = dictionary.into_parts();
+        assert_eq!((parts_keys, parts_values.len()), (keys, 1));
+    }
+
+    #[test]
+    #[should_panic(expected = "DictionaryArray must have Dictionary data type.")]
+    fn array_data_of_another_type_is_not_a_dictionary() {
+        let builder = ArrayData::builder(DataType::Int8)
+            .len(0)
+            .add_buffer(Buffer::from(&b""[..]))
+            .add_child_data(Int8Array::from(vec![1]).into_data());
+        // SAFETY: the data is never read as a dictionary; the conversion refuses its type first.
+        let data = unsafe { builder.build_unchecked() };
+        let _ = Int8DictionaryArray::from(data);
+    }
 
     #[test]
     fn test_dictionary_array() {

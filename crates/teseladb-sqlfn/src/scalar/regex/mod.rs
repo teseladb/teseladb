@@ -139,6 +139,7 @@ pub(crate) fn start_to_byte_offset(value: &str, start: i64) -> Option<usize> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::start_to_byte_offset;
 

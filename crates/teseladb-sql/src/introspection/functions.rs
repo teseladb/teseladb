@@ -426,3 +426,123 @@ pub fn functions(visible: &Visible, vars: &Vars, facts: &SessionFacts) -> Vec<Rc
     ]);
     out
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use teseladb_columns::datatypes::{Field, Schema};
+    use teseladb_sqlplan::common::config::ConfigOptions;
+    use teseladb_sqlplan::expr::ScalarFunctionArgs;
+
+    use super::*;
+    use crate::introspection::{Relation, RelationKind, VisibleDatabase};
+
+    /// `function` called with `args` over as many rows as the first array has, or one.
+    fn call(function: &ScalarUDF, args: Vec<ColumnarValue>) -> PlanResult<ColumnarValue> {
+        let number_rows = rows(&args).unwrap_or(1);
+        function.invoke_with_args(ScalarFunctionArgs {
+            args,
+            arg_fields: Vec::new(),
+            number_rows,
+            return_field: Rc::new(Field::new("out", DataType::Utf8, true)),
+            config_options: Rc::new(ConfigOptions::default()),
+        })
+    }
+
+    fn texts(values: &[Option<&str>]) -> ColumnarValue {
+        ColumnarValue::Array(Rc::new(StringArray::from(values.to_vec())))
+    }
+
+    fn ints(values: &[Option<i64>]) -> ColumnarValue {
+        ColumnarValue::Array(Rc::new(Int64Array::from(values.to_vec())))
+    }
+
+    fn visible() -> Visible {
+        let schema = Rc::new(Schema::new(vec![Field::new(ID_COLUMN, DataType::Int64, true)]));
+        Visible {
+            user: "ana".into(),
+            current_database: "shop".into(),
+            databases: vec![VisibleDatabase {
+                name: "shop".into(),
+                relations: vec![Relation {
+                    name: "orders".into(),
+                    kind: RelationKind::Table,
+                    schema,
+                }],
+            }],
+        }
+    }
+
+    #[test]
+    fn an_identifier_is_quoted_unless_it_is_plain_lower_case() {
+        assert_eq!(quote_ident("orders_2"), "orders_2");
+        assert_eq!(quote_ident(""), "\"\"");
+        assert_eq!(quote_ident("2nd"), "\"2nd\"");
+        assert_eq!(quote_ident("Big"), "\"Big\"");
+        assert_eq!(quote_ident("a\"b"), "\"a\"\"b\"");
+    }
+
+    #[test]
+    fn a_qualified_name_splits_at_its_dots_outside_quotes() {
+        assert_eq!(identifier_parts(" Shop.\"Big \"\"x\"\".y\" "), vec!["shop", "Big \"x\".y"]);
+        assert_eq!(identifier_parts("a"), vec!["a"]);
+    }
+
+    #[test]
+    fn a_function_given_a_value_of_another_type_or_none_is_refused() {
+        let message = |result: PlanResult<ColumnarValue>| result.unwrap_err().to_string();
+        let to_text = int_to_text("int_fn", |n| Some(n.to_string()));
+        assert!(message(call(&to_text, vec![texts(&[Some("a")])])).contains("int_fn was given"));
+        assert!(message(call(&to_text, Vec::new())).contains("int_fn was given"));
+        let to_int = text_to_int("text_fn", |_| Some(1));
+        assert!(message(call(&to_int, vec![ints(&[Some(1)])])).contains("text_fn was given"));
+        assert!(message(call(&to_int, Vec::new())).contains("text_fn was given"));
+        let same = text_to_text("same_fn", |t| Some(t.to_owned()));
+        assert!(message(call(&same, vec![ints(&[Some(1)])])).contains("same_fn was given"));
+        assert!(message(call(&same, Vec::new())).contains("same_fn was given"));
+        let parse = parse_ident();
+        assert!(message(call(&parse, vec![ints(&[Some(1)])])).contains("parse_ident was given"));
+        assert!(message(call(&parse, Vec::new())).contains("parse_ident was given"));
+        let format = format_type();
+        assert!(message(call(&format, vec![texts(&[Some("a")])])).contains("identifier of a type"));
+        assert!(message(call(&format, Vec::new())).contains("takes two arguments"));
+    }
+
+    #[test]
+    fn a_relation_or_schema_without_a_name_is_written_as_its_number() {
+        let functions = naming_functions(&visible(), "shop");
+        let by_name = |name: &str| functions.iter().find(|f| f.name() == name).unwrap();
+        let out = call(
+            by_name("regclass_name"),
+            vec![ints(&[Some(999_999), Some(pg_catalog::PG_CLASS_OID), None])],
+        )
+        .unwrap();
+        let ColumnarValue::Array(out) = out else { panic!("an array") };
+        let out = out.as_any().downcast_ref::<StringArray>().unwrap();
+        assert_eq!(out.value(0), "999999");
+        assert!(out.is_null(2));
+        let out = call(
+            by_name("regnamespace_name"),
+            vec![ints(&[Some(pg_catalog::PG_CATALOG_OID), Some(77)])],
+        )
+        .unwrap();
+        let ColumnarValue::Array(out) = out else { panic!("an array") };
+        let out = out.as_any().downcast_ref::<StringArray>().unwrap();
+        assert_eq!((out.value(0), out.value(1)), (PG_CATALOG, "77"));
+    }
+
+    #[test]
+    fn a_relation_written_as_text_is_found_by_number_name_or_qualified_name() {
+        let visible = visible();
+        let names = Names::of(&visible, "shop");
+        let orders = names.oid_of("orders", "shop").expect("the session's relation");
+        assert_eq!(names.oid_of("shop.orders", "other"), Some(orders));
+        assert_eq!(names.oid_of(" 42 ", "shop"), Some(42));
+        assert_eq!(names.oid_of("pg_class", "shop"), Some(pg_catalog::PG_CLASS_OID));
+        assert_eq!(names.oid_of("pg_catalog.pg_class", "shop"), Some(pg_catalog::PG_CLASS_OID));
+        assert_eq!(names.oid_of("pg_catalog.pg_type", "shop"), None);
+        assert_eq!(names.oid_of("other.pg_class", "shop"), None);
+        assert_eq!(names.oid_of("missing", "shop"), None);
+        assert_eq!(names.oid_of("a.b.c", "shop"), None);
+    }
+}

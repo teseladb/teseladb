@@ -165,5 +165,6 @@ mod tests {
         let mut input = Inputs::new(0);
         assert!(matches!(union.step(&mut Budget::unlimited(), &mut input, &env()), Step::Done));
         assert_eq!((union.inputs(), union.name()), (0, "Union"));
+        assert_eq!(union.schema(), union_schema());
     }
 }

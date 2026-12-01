@@ -744,6 +744,7 @@ pub fn get_tanh_doc() -> &'static Documentation {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use teseladb_columns::compute::SortOptions;
 

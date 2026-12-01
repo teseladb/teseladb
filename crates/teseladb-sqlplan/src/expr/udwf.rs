@@ -546,6 +546,7 @@ impl WindowUDFImpl for AliasedWindowUDFImpl {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod test {
     use crate::common::Result;
     use crate::expr::{LimitEffect, PartitionEvaluator, WindowUDF, WindowUDFImpl};

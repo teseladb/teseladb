@@ -309,6 +309,7 @@ where
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::{BoundOperation, alter_fp_rounding_mode, next_down, next_up};
     use crate::common::ScalarValue;

@@ -103,11 +103,6 @@ pub trait TableSource: Any {
     fn get_logical_plan(&'_ self) -> Option<Cow<'_, LogicalPlan>> {
         None
     }
-
-    /// Get the default value for a column, if available.
-    fn get_column_default(&self, _column: &str) -> Option<&Expr> {
-        None
-    }
 }
 
 impl dyn TableSource {

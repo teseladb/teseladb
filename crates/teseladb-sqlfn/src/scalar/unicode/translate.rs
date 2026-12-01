@@ -400,6 +400,7 @@ fn apply_translate_table<B: BulkNullStringArrayBuilder>(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use std::rc::Rc;
 

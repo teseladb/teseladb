@@ -31,8 +31,7 @@ use teseladb_sqlplan::expr::interval_arithmetic::Interval;
 use teseladb_sqlplan::expr::sort_properties::ExprProperties;
 use teseladb_sqlplan::expr::type_coercion::functions::fields_with_udf;
 use teseladb_sqlplan::expr::{
-    ColumnarValue, ExpressionPlacement, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl, Volatility,
+    ColumnarValue, ExpressionPlacement, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, Volatility,
 };
 use teseladb_sqlplan::internal_err;
 
@@ -153,20 +152,6 @@ impl ScalarFunctionExpr {
             .map(|argument| argument.downcast_ref::<Literal>().map(Literal::value))
             .collect::<Vec<_>>();
         Ok(self.fun.supports_range_key_locality_analysis(&argument_types, &literal_arguments))
-    }
-
-    /// Given an arbitrary PhysicalExpr attempt to downcast it to a ScalarFunctionExpr
-    /// and verify that its inner function is of type T.
-    /// If the downcast fails, or the function is not of type T, returns `None`.
-    /// Otherwise returns `Some(ScalarFunctionExpr)`.
-    pub fn try_downcast_func<T>(expr: &dyn PhysicalExpr) -> Option<&ScalarFunctionExpr>
-    where
-        T: ScalarUDFImpl,
-    {
-        match expr.downcast_ref::<ScalarFunctionExpr>() {
-            Some(scalar_expr) if scalar_expr.fun().inner().is::<T>() => Some(scalar_expr),
-            _ => None,
-        }
     }
 }
 
@@ -345,6 +330,7 @@ impl PhysicalExpr for ScalarFunctionExpr {
 mod tests {
     use super::*;
     use crate::physical_expr::expressions::Column;
+    use teseladb_columns::array::{ArrayRef, Int32Array};
     use teseladb_columns::datatypes::{Field, IntervalUnit, TimeUnit};
     use teseladb_sqlplan::expr::sort_properties::SortProperties;
     use teseladb_sqlplan::expr::{ScalarUDFImpl, Signature};
@@ -734,5 +720,164 @@ mod tests {
             SortProperties::Unordered
         );
         Ok(())
+    }
+
+    /// Gives an array of `rows` sevens whatever its input.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct FixedRowsUDF {
+        signature: Signature,
+        rows: usize,
+    }
+
+    impl ScalarUDFImpl for FixedRowsUDF {
+        fn name(&self) -> &str {
+            "fixed_rows"
+        }
+
+        fn signature(&self) -> &Signature {
+            &self.signature
+        }
+
+        fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+            Ok(DataType::Int32)
+        }
+
+        fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+            Ok(ColumnarValue::Array(Rc::new(Int32Array::from(vec![7; self.rows]))))
+        }
+    }
+
+    fn column_a_schema() -> Schema {
+        Schema::new(vec![Field::new("a", DataType::Int32, true)])
+    }
+
+    fn fixed_rows_expr(rows: usize, args: Vec<Rc<dyn PhysicalExpr>>) -> ScalarFunctionExpr {
+        let signature = if args.is_empty() {
+            Signature::exact(vec![], Volatility::Immutable)
+        } else {
+            Signature::any(args.len(), Volatility::Immutable)
+        };
+        ScalarFunctionExpr::try_new(
+            Rc::new(ScalarUDF::from(FixedRowsUDF { signature, rows })),
+            args,
+            &column_a_schema(),
+            Rc::new(ConfigOptions::default()),
+        )
+        .unwrap()
+    }
+
+    fn column_a() -> Rc<dyn PhysicalExpr> {
+        Rc::new(Column::new("a", 0))
+    }
+
+    fn five() -> Rc<dyn PhysicalExpr> {
+        Rc::new(Literal::new(ScalarValue::Int32(Some(5))))
+    }
+
+    fn three_rows() -> RecordBatch {
+        RecordBatch::try_new(
+            Rc::new(column_a_schema()),
+            vec![Rc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn one_row_from_scalar_arguments_is_a_scalar() -> Result<()> {
+        let ColumnarValue::Scalar(value) =
+            fixed_rows_expr(1, vec![five()]).evaluate(&three_rows())?
+        else {
+            panic!("one row from scalar arguments is a scalar");
+        };
+        assert_eq!(value, ScalarValue::Int32(Some(7)));
+
+        let ColumnarValue::Array(array) =
+            fixed_rows_expr(3, vec![column_a()]).evaluate(&three_rows())?
+        else {
+            panic!("as many rows as the batch is an array");
+        };
+        assert_eq!(array.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn a_function_giving_another_number_of_rows_is_an_internal_error() {
+        for expr in [
+            fixed_rows_expr(1, vec![column_a()]),
+            fixed_rows_expr(1, vec![]),
+            fixed_rows_expr(2, vec![five()]),
+        ] {
+            let err = expr.evaluate(&three_rows()).unwrap_err();
+            assert!(
+                err.to_string().contains("returned a different number of rows than expected"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn debug_hides_the_function_and_sql_lists_the_arguments() {
+        let expr = fixed_rows_expr(3, vec![column_a(), five()]);
+        let debug = format!("{expr:?}");
+        assert!(debug.contains("ScalarFunctionExpr") && debug.contains("<FUNC>"), "{debug}");
+        assert!(debug.contains("fixed_rows"), "{debug}");
+        assert_eq!(
+            teseladb_sqlplan::physical_common::physical_expr::fmt_sql(&expr).to_string(),
+            "fixed_rows(a, 5)"
+        );
+        assert_eq!(expr.placement(), ExpressionPlacement::KeepInPlace);
+    }
+
+    #[test]
+    fn nullability_follows_the_return_field() -> Result<()> {
+        let expr = fixed_rows_expr(3, vec![column_a()]);
+        assert!(expr.nullable());
+        let expr = expr.with_nullable(false);
+        assert!(!expr.nullable());
+        assert!(!PhysicalExpr::nullable(&expr, &column_a_schema())?);
+        Ok(())
+    }
+
+    #[test]
+    fn the_default_constraint_propagation_leaves_children_alone() -> Result<()> {
+        let expr = fixed_rows_expr(3, vec![column_a()]);
+        let bounds = Interval::make::<i32>(Some(0), Some(10))?;
+        assert_eq!(expr.propagate_constraints(&bounds, &[&bounds])?, Some(vec![]));
+        Ok(())
+    }
+
+    #[test]
+    fn functions_are_equal_when_every_part_is() {
+        use std::hash::BuildHasher;
+        let hasher = teseladb_hash::Keyed::new(0);
+
+        let expr = fixed_rows_expr(3, vec![column_a()]);
+        let same = fixed_rows_expr(3, vec![column_a()]);
+        assert!(PartialEq::eq(&expr, &expr));
+        assert!(expr == same);
+        assert_eq!(hasher.hash_one(&expr), hasher.hash_one(&same));
+
+        let renamed = ScalarFunctionExpr::new(
+            "renamed",
+            Rc::clone(&expr.fun),
+            expr.args.clone(),
+            Rc::clone(&expr.return_field),
+            Rc::clone(&expr.config_options),
+        );
+        assert!(expr != renamed);
+        assert!(expr != fixed_rows_expr(2, vec![column_a()]));
+        assert!(expr != fixed_rows_expr(3, vec![five()]));
+        assert!(expr != fixed_rows_expr(3, vec![column_a()]).with_nullable(false));
+
+        let mut config = ConfigOptions::default();
+        config.execution.time_zone = Some("UTC".parse().unwrap());
+        let configured = ScalarFunctionExpr::new(
+            expr.name(),
+            Rc::clone(&expr.fun),
+            expr.args.clone(),
+            Rc::clone(&expr.return_field),
+            Rc::new(config),
+        );
+        assert!(expr != configured);
     }
 }

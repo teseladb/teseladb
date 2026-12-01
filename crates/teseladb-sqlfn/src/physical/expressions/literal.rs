@@ -128,6 +128,7 @@ pub fn lit<T: teseladb_sqlplan::expr::Literal>(value: T) -> Rc<dyn PhysicalExpr>
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

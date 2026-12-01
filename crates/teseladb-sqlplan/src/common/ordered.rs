@@ -420,6 +420,7 @@ impl<'a, T> IntoIterator for &'a IndexSet<T> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

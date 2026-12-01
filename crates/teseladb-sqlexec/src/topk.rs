@@ -330,6 +330,7 @@ mod tests {
         };
 
         let mut whole = TopK::try_new(by_n(), Rc::clone(&schema), 1_000).expect("a top-k");
+        assert_eq!((whole.name(), whole.inputs(), whole.schema()), ("TopK", 1, Rc::clone(&schema)));
         whole.batches.insert(0, (batch.clone(), 1_000));
         // The same rows as the budget cuts them: ten slices of the same batch.
         let mut sliced = TopK::try_new(by_n(), Rc::clone(&schema), 1_000).expect("a top-k");

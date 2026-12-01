@@ -156,9 +156,6 @@ impl FixedSizeListArray {
         nulls: Option<NullBuffer>,
         len: usize,
     ) -> Self {
-        if false {
-            return Self::try_new_with_length(field, size, values, nulls, len).unwrap();
-        }
         Self {
             data_type: DataType::FixedSizeList(field, size),
             values,

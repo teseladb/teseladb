@@ -11,11 +11,9 @@ use std::rc::Rc;
 use crate::physical_expr::PhysicalExpr;
 use crate::physical_expr::aggregate::AggregateFunctionExpr;
 use crate::physical_expr::window::window_expr::{
-    AggregateWindowExpr, WindowEvalContext, WindowFn, filter_array,
+    AggregateWindowExpr, WindowEvalContext, filter_array,
 };
-use crate::physical_expr::window::{
-    PartitionBatches, PartitionWindowAggStates, SlidingAggregateWindowExpr, WindowExpr,
-};
+use crate::physical_expr::window::{PartitionBatches, PartitionWindowAggStates, WindowExpr};
 
 use teseladb_columns::array::ArrayRef;
 use teseladb_columns::array::BooleanArray;
@@ -25,50 +23,6 @@ use teseladb_sqlplan::common::{Result, ScalarValue};
 use teseladb_sqlplan::exec_error;
 use teseladb_sqlplan::expr::{Accumulator, WindowFrame, WindowFrameBound, WindowFrameUnits};
 use teseladb_sqlplan::physical_common::sort_expr::PhysicalSortExpr;
-
-/// Reverses an aggregate-backed window expression.
-///
-/// Shared by [`PlainAggregateWindowExpr::get_reverse_expr`] and
-/// [`SlidingAggregateWindowExpr::get_reverse_expr`], which are otherwise
-/// identical. The reversed frame decides which of the two variants is produced:
-/// an ever-expanding frame can be evaluated by the plain (accumulating) variant,
-/// anything else needs the sliding variant.
-///
-/// The aggregate is reversed with
-/// [`AggregateFunctionExpr::reverse_expr_preserving_name`] so that the window's
-/// output field name is unchanged -- the window exec's schema is derived from
-/// [`WindowExpr::field`], and parent plan nodes reference those columns by name.
-pub(crate) fn reverse_aggregate_window_expr(
-    aggregate: &AggregateFunctionExpr,
-    partition_by: &[Rc<dyn PhysicalExpr>],
-    order_by: &[PhysicalSortExpr],
-    window_frame: &WindowFrame,
-    filter: Option<&Rc<dyn PhysicalExpr>>,
-) -> Option<Rc<dyn WindowExpr>> {
-    aggregate.reverse_expr_preserving_name().map(|reverse_expr| {
-        let reverse_expr = Rc::new(reverse_expr);
-        let reverse_order_by = order_by.iter().map(|e| e.reverse()).collect::<Vec<_>>();
-        let reverse_window_frame = Rc::new(window_frame.reverse());
-        let filter = filter.cloned();
-        if reverse_window_frame.is_ever_expanding() {
-            Rc::new(PlainAggregateWindowExpr::new(
-                reverse_expr,
-                partition_by,
-                &reverse_order_by,
-                reverse_window_frame,
-                filter,
-            )) as _
-        } else {
-            Rc::new(SlidingAggregateWindowExpr::new(
-                reverse_expr,
-                partition_by,
-                &reverse_order_by,
-                reverse_window_frame,
-                filter,
-            )) as _
-        }
-    })
-}
 
 /// A window expr that takes the form of an aggregate function.
 ///
@@ -102,11 +56,6 @@ impl PlainAggregateWindowExpr {
             is_constant_in_partition,
             filter,
         }
-    }
-
-    /// Get aggregate expr of AggregateWindowExpr
-    pub fn get_aggregate_expr(&self) -> &AggregateFunctionExpr {
-        &self.aggregate
     }
 
     // Returns true if every row in the partition has the same window frame. This allows
@@ -189,22 +138,8 @@ impl WindowExpr for PlainAggregateWindowExpr {
         &self.window_frame
     }
 
-    fn get_reverse_expr(&self) -> Option<Rc<dyn WindowExpr>> {
-        reverse_aggregate_window_expr(
-            &self.aggregate,
-            &self.partition_by,
-            &self.order_by,
-            &self.window_frame,
-            self.filter.as_ref(),
-        )
-    }
-
     fn uses_bounded_memory(&self) -> bool {
         !self.window_frame.end_bound.is_unbounded()
-    }
-
-    fn create_window_fn(&self) -> Result<WindowFn> {
-        Ok(WindowFn::Aggregate(self.get_accumulator()?))
     }
 }
 

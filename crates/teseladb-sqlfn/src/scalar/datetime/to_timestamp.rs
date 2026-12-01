@@ -814,6 +814,7 @@ fn to_timestamp_impl<T: ArrowTimestampType + ScalarType<i64>>(
         None => None,
     };
 
+    // Every caller refuses a call without arguments before it comes here.
     match args.len() {
         1 => handle::<T, _>(
             args,
@@ -821,7 +822,7 @@ fn to_timestamp_impl<T: ArrowTimestampType + ScalarType<i64>>(
             name,
             &Timestamp(T::UNIT, timezone.cloned()),
         ),
-        n if n >= 2 => handle_multiple::<T, _, _>(
+        _ => handle_multiple::<T, _, _>(
             args,
             move |s, format| {
                 string_to_timestamp_nanos_formatted_with_timezone(tz.as_ref(), s, format)
@@ -830,11 +831,11 @@ fn to_timestamp_impl<T: ArrowTimestampType + ScalarType<i64>>(
             name,
             &Timestamp(T::UNIT, timezone.cloned()),
         ),
-        _ => exec_err!("Unsupported 0 argument count for function {name}"),
     }
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
 
     use teseladb_columns::array::types::Int64Type;

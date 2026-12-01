@@ -255,6 +255,53 @@ fn only_documents_whose_field_is_a_date_of_the_window_are_archived() {
         .to_bytes()
         .unwrap();
     assert!(in_window(&nested, "meta.at", window), "a dotted path");
+    assert!(!in_window(&doc(Value::DateTime(5 * DAY_MS)), "createdAt", window), "before it");
+    // A step of the path that is not a subdocument, or a path that ends at one.
+    let flat = Document::new().with("meta", 3_i64).to_bytes().unwrap();
+    assert!(!in_window(&flat, "meta.at", window));
+    assert!(!in_window(&nested, "meta", window));
+    assert!(!in_window(&[1, 2, 3], "createdAt", window), "not a document");
+}
+
+#[test]
+fn a_window_inside_one_already_covered_adds_nothing() {
+    let (rule, range) = (rule(false), Archive::default());
+    let inside = manifest(vec![
+        entry(1, (FIRST, 80 * DAY_MS), false),
+        entry(2, (10 * DAY_MS, 20 * DAY_MS), false),
+    ]);
+    assert_eq!(
+        next_step(&input(&rule, &inside, &range, NOW)),
+        Next::Archive { window: (80 * DAY_MS, 90 * DAY_MS) }
+    );
+}
+
+#[test]
+fn the_entries_of_another_span_are_neither_released_nor_removed() {
+    let rule = rule(true);
+    let other = |e: ManifestEntry| ManifestEntry { span: (b"x".to_vec(), b"y".to_vec()), ..e };
+    let entries = manifest(vec![
+        other(entry(1, (FIRST, 90 * DAY_MS), true)),
+        other(entry(2, (FIRST, 90 * DAY_MS), false)),
+        entry(3, (FIRST, 90 * DAY_MS), false),
+        entry(4, (FIRST, 90 * DAY_MS), true),
+    ]);
+    let released = Archive::default()
+        .freeze(&span(), "createdAt", 90 * DAY_MS)
+        .unwrap()
+        .release(
+            &span(),
+            Released {
+                span: span(),
+                low: FIRST,
+                high: 90 * DAY_MS,
+                entry: 4,
+                mark: Hlc { physical: 5, logical: 0 },
+                indexes_cleared: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(next_step(&input(&rule, &entries, &released, NOW)), Next::Remove { entry: 3 });
 }
 
 #[test]

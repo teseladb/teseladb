@@ -650,6 +650,7 @@ impl<T: PartialOrd> MovingMin<T> {
     /// Creates a new `MovingMin` to keep track of the minimum in a sliding window with
     /// `capacity` allocated slots.
     #[cfg(test)]
+    #[cfg_attr(coverage, coverage(off))]
     #[inline]
     pub fn with_capacity(capacity: usize) -> Self {
         Self { deque: VecDeque::with_capacity(capacity), push_seq: 0, pop_seq: 0 }
@@ -700,6 +701,7 @@ impl<T: PartialOrd> MovingMin<T> {
 
     /// Returns the number of elements stored in the sliding window.
     #[cfg(test)]
+    #[cfg_attr(coverage, coverage(off))]
     pub fn len(&self) -> usize {
         (self.push_seq - self.pop_seq) as usize
     }
@@ -760,6 +762,7 @@ impl<T: PartialOrd> MovingMax<T> {
     /// Creates a new `MovingMax` to keep track of the maximum in a sliding window with
     /// `capacity` allocated slots.
     #[cfg(test)]
+    #[cfg_attr(coverage, coverage(off))]
     #[inline]
     pub fn with_capacity(capacity: usize) -> Self {
         Self { deque: VecDeque::with_capacity(capacity), push_seq: 0, pop_seq: 0 }
@@ -809,6 +812,7 @@ impl<T: PartialOrd> MovingMax<T> {
 
     /// Returns the number of elements stored in the sliding window.
     #[cfg(test)]
+    #[cfg_attr(coverage, coverage(off))]
     pub fn len(&self) -> usize {
         (self.push_seq - self.pop_seq) as usize
     }
@@ -847,6 +851,7 @@ make_udaf_expr_and_func!(
 pub use crate::aggregate::common::min_max::{MaxAccumulator, MinAccumulator};
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use std::rc::Rc;

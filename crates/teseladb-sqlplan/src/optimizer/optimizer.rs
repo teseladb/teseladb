@@ -194,13 +194,6 @@ impl OptimizerContext {
         self
     }
 
-    /// Clear the query execution start time. When `None`, time-dependent
-    /// functions like `now()` will not be simplified during optimization.
-    pub fn without_query_execution_start_time(mut self) -> Self {
-        self.query_execution_start_time = None;
-        self
-    }
-
     /// Specify whether the optimizer should skip rules that produce
     /// errors, or fail the query
     pub fn with_skip_failing_rules(mut self, b: bool) -> Self {
@@ -712,6 +705,7 @@ fn assert_valid_optimization(plan: &LogicalPlan, prev_schema: &Rc<DFSchema>) -> 
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use std::cell::Cell;
     use std::rc::Rc;

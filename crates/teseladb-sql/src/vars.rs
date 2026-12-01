@@ -26,6 +26,13 @@ pub const STATEMENT_TIMEOUT: &str = "statement_timeout";
 /// The time zone of a session that set none.
 pub const DEFAULT_TIME_ZONE: &str = "UTC";
 
+/// The statement timeout of a session that set none: no limit.
+const DEFAULT_STATEMENT_TIMEOUT: &str = "0";
+
+/// The variables with an effect, each with its default: [`Vars::all`] always lists them.
+const WITH_EFFECT: [(&str, &str); 2] =
+    [(STATEMENT_TIMEOUT, DEFAULT_STATEMENT_TIMEOUT), (TIME_ZONE, DEFAULT_TIME_ZONE)];
+
 /// The other names of the time zone: the protocol's, `SET TIME ZONE`'s and the planner's option.
 const TIME_ZONE_NAMES: [&str; 4] =
     ["time zone", "time.zone", "teseladb.execution.time_zone", "timezone"];
@@ -172,10 +179,8 @@ impl Vars {
     pub fn all(&self) -> Vec<(&str, &str)> {
         let mut all: BTreeMap<&str, &str> =
             self.values.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
-        for name in [STATEMENT_TIMEOUT, TIME_ZONE] {
-            if let Some(default) = default_of(name) {
-                all.entry(name).or_insert(default);
-            }
+        for (name, default) in WITH_EFFECT {
+            all.entry(name).or_insert(default);
         }
         all.into_iter().collect()
     }
@@ -230,9 +235,5 @@ const PROTOCOL_SETTINGS: [(&str, &str); 11] = [
 
 /// The value of a variable that was not set: the default of one with an effect, or what the protocol reports.
 fn default_of(name: &str) -> Option<&'static str> {
-    match name {
-        TIME_ZONE => Some(DEFAULT_TIME_ZONE),
-        STATEMENT_TIMEOUT => Some("0"),
-        _ => PROTOCOL_SETTINGS.iter().find(|(n, _)| *n == name).map(|(_, v)| *v),
-    }
+    WITH_EFFECT.iter().chain(PROTOCOL_SETTINGS.iter()).find(|(n, _)| *n == name).map(|(_, v)| *v)
 }

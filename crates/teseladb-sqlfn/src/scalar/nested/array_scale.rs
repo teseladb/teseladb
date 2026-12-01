@@ -194,6 +194,7 @@ fn general_array_scale<O: OffsetSizeTrait>(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

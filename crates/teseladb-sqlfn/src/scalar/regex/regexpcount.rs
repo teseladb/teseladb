@@ -523,6 +523,7 @@ fn count_matches(value: Option<&str>, pattern: &Regex, start: Option<i64>) -> Re
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use teseladb_columns::array::{GenericStringArray, StringViewArray};

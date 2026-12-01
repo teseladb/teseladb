@@ -1208,6 +1208,7 @@ impl ScalarUDFImpl for AliasedScalarUDFImpl {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::expr_common::signature::Volatility;

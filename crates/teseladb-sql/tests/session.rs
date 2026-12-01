@@ -454,3 +454,97 @@ fn a_piece_that_ends_where_a_batch_ends_gives_the_batch_whole() {
     assert_eq!(values(&rest), vec![2]);
     assert_eq!(values(&cursor.next_rows(5)), vec![3, 4]);
 }
+
+#[test]
+fn an_open_cursor_is_found_by_its_id_to_change() {
+    let mut session = session();
+    let schema = numbers(0, 0).schema();
+    session.open_cursor(Cursor::new(9, schema, vec![numbers(0, 4)]));
+    let cursor = session.cursor_mut(9).expect("open");
+    assert_eq!(values(&cursor.next_rows(3)), vec![0, 1, 2]);
+    assert_eq!(values(&session.get_more(9, 5).expect("open").0), vec![3]);
+    assert!(session.cursor_mut(9).is_none());
+    assert!(session.cursor_mut(10).is_none());
+}
+
+#[test]
+fn a_prepared_text_must_hold_one_statement() {
+    let mut session = session();
+    let error = session.prepare("two", "SELECT 1; SELECT 2", &catalog()).unwrap_err();
+    assert!(error.to_string().contains("one statement, not 2"), "{error}");
+    assert!(session.prepared("two").is_none());
+}
+
+#[test]
+fn a_prepared_set_runs_as_a_set_and_a_prepared_set_transaction_keeps_its_level() {
+    let mut session = session();
+    session.prepare("name", "SET application_name = 'grafana'", &catalog()).unwrap();
+    assert!(session.prepared("name").unwrap().plan().is_none());
+    assert!(matches!(session.execute("name", &[]), Ok(Answer::Set)));
+    assert_eq!(session.vars().get("application_name"), Some("grafana"));
+
+    let level = "SET TRANSACTION READ ONLY, ISOLATION LEVEL SERIALIZABLE";
+    session.prepare("level", level, &catalog()).unwrap();
+    assert!(matches!(session.execute("level", &[]), Ok(Answer::Set)));
+    assert_eq!(
+        shown(run(&mut session, "SHOW TRANSACTION ISOLATION LEVEL")),
+        vec![("transaction_isolation".to_owned(), "serializable".to_owned())]
+    );
+    // A mode that is not a level changes nothing.
+    assert!(matches!(run(&mut session, "SET TRANSACTION READ WRITE"), Answer::Set));
+    assert_eq!(session.vars().get("transaction_isolation"), Some("serializable"));
+
+    session.prepare("begin", "BEGIN", &catalog()).unwrap();
+    assert!(matches!(
+        session.execute("begin", &[]),
+        Ok(Answer::Accepted(StatementKind::Transaction))
+    ));
+    let error = session.execute("missing", &[]).unwrap_err();
+    assert!(error.to_string().contains("\"missing\" does not exist"), "{error}");
+}
+
+#[test]
+fn deallocate_all_closes_every_prepared_statement_and_a_quoted_all_is_a_name() {
+    let mut session = session();
+    session.prepare("a", "SELECT 1", &catalog()).unwrap();
+    session.prepare("b", "SELECT 2", &catalog()).unwrap();
+    let quoted = one(&mut session, "DEALLOCATE \"all\"");
+    let error = session.run(&quoted, &catalog(), &[]).unwrap_err();
+    assert!(error.to_string().contains("prepared statement \"all\" does not exist"), "{error}");
+    assert!(session.prepared("a").is_some());
+    assert!(matches!(run(&mut session, "DEALLOCATE ALL"), Answer::Cleaned));
+    assert!(session.prepared("a").is_none() && session.prepared("b").is_none());
+    session.prepare("c", "SELECT 3", &catalog()).unwrap();
+    assert!(matches!(run(&mut session, "DISCARD PLANS"), Answer::Cleaned));
+    assert!(session.prepared("c").is_none());
+}
+
+#[test]
+fn a_select_of_all_columns_with_a_filter_or_a_join_names_its_own_columns() {
+    let mut session = session();
+    let names = |session: &mut Session, sql: &str| result_names(session, &catalog(), sql);
+    // Passed through: the inner query's repeated names take their suffix.
+    assert_eq!(
+        names(&mut session, "SELECT * FROM (SELECT 1 AS n, 2 AS n) AS t"),
+        vec!["n".to_owned(), "n_2".to_owned()]
+    );
+    // A filter or a join: the outer SELECT's wildcard is not renamed, so the planner refuses the repeated names.
+    let filtered = one(&mut session, "SELECT * FROM (SELECT 1 AS n, 2 AS n) AS t WHERE true");
+    assert!(session.run(&filtered, &catalog(), &[]).is_err());
+    let grouped = one(&mut session, "SELECT * FROM (SELECT 1 AS n, 2 AS n) AS t HAVING true");
+    assert!(session.run(&grouped, &catalog(), &[]).is_err());
+    let joined = one(
+        &mut session,
+        "SELECT * FROM (SELECT 1 AS n, 2 AS n) AS t CROSS JOIN (SELECT 3 AS m) AS u",
+    );
+    assert!(session.run(&joined, &catalog(), &[]).is_err());
+}
+
+#[test]
+fn a_set_of_sessions_is_empty_until_one_starts() {
+    let mut sessions = teseladb_sql::session::Sessions::default();
+    assert!(sessions.is_empty());
+    sessions.get_or_start(teseladb_sql::session::SessionKey::Connection(1), Vars::default);
+    assert!(!sessions.is_empty());
+    assert_eq!(sessions.len(), 1);
+}

@@ -264,6 +264,7 @@ fn to_char_array(args: &[ColumnarValue]) -> Result<ColumnarValue> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::scalar::datetime::to_char::ToCharFunc;
     use std::rc::Rc;

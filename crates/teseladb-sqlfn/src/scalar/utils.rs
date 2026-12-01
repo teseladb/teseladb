@@ -494,6 +494,7 @@ impl<'a> RowScanner<'a> {
 
 /// What the tests of the scalar functions share: the macro that calls a function and checks its result.
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 pub mod test {
     /// $FUNC ScalarUDFImpl to test
     /// $ARGS arguments (vec) to pass to function
@@ -746,6 +747,7 @@ pub mod test {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod map_lookup_tests {
     use super::*;
     use teseladb_columns::array::{

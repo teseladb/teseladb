@@ -543,6 +543,65 @@ mod tests {
     use std::fmt::Write as _;
     use std::io::Write as _;
 
+    #[test]
+    fn a_byte_builder_reports_its_capacities_and_lets_its_nulls_be_rewritten() {
+        let mut builder = GenericStringBuilder::<i32>::with_capacity(4, 64);
+        assert!(builder.values_capacity() >= 64);
+        assert!(builder.offsets_capacity() >= 5);
+        assert_eq!(builder.validity_slice_mut(), None);
+        builder.append_value("a");
+        builder.append_null();
+        assert!(builder.validity_capacity() >= 1);
+        // The null of the second row becomes valid by setting its bit.
+        let bits = builder.validity_slice_mut().expect("a null materialises the bitmap");
+        bits[0] |= 0b10;
+        let array = builder.finish();
+        assert_eq!(array.null_count(), 0);
+        assert_eq!(array.value(1), "");
+    }
+
+    #[test]
+    fn a_byte_builder_works_behind_its_traits() {
+        let mut builder: Box<dyn ArrayBuilder> = Box::new(GenericBinaryBuilder::<i64>::new());
+        builder
+            .as_any_mut()
+            .downcast_mut::<GenericBinaryBuilder<i64>>()
+            .expect("it is a binary builder")
+            .append_value(b"xy");
+        assert_eq!(builder.len(), 1);
+        let any = builder.into_box_any();
+        let concrete = any.downcast::<GenericBinaryBuilder<i64>>().expect("it is a binary builder");
+        let text = format!("{concrete:?}");
+        assert!(text.starts_with("LargeBinaryBuilder"), "{text}");
+
+        fn fill_strings<B: StringLikeArrayBuilder>() -> ArrayRef {
+            let mut builder = B::with_capacity(2);
+            builder.append_value("x");
+            builder.append_null();
+            assert!(B::type_name().contains("Builder"));
+            ArrayBuilder::finish(&mut builder)
+        }
+        fn fill_binaries<B: BinaryLikeArrayBuilder>() -> ArrayRef {
+            let mut builder = B::with_capacity(2);
+            builder.append_value(b"x");
+            builder.append_null();
+            assert!(B::type_name().contains("Builder"));
+            ArrayBuilder::finish(&mut builder)
+        }
+        for array in [
+            fill_strings::<GenericStringBuilder<i32>>(),
+            fill_binaries::<GenericBinaryBuilder<i32>>(),
+        ] {
+            assert_eq!((array.len(), array.null_count()), (2, 1));
+        }
+
+        let mut binary = GenericBinaryBuilder::<i32>::new();
+        binary.write_all(b"ab").unwrap();
+        binary.flush().unwrap();
+        binary.append_value(b"c");
+        assert_eq!(binary.finish().value(0), b"abc");
+    }
+
     fn _test_generic_binary_builder<O: OffsetSizeTrait>() {
         let mut builder = GenericBinaryBuilder::<O>::new();
 

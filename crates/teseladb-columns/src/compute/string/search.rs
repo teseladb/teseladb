@@ -614,6 +614,7 @@ pub(crate) fn find_any_of_three(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::{
         Finder, Prepared, find, find_any_of_three, find_byte, rare_pair, same_bytes, spread_over,
