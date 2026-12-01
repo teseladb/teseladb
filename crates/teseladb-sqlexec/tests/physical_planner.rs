@@ -258,6 +258,24 @@ fn a_dictionary_column_is_grouped_filtered_and_given_as_its_values() {
 }
 
 #[test]
+fn the_empty_grouping_set_gives_its_row_even_without_input_rows() {
+    let catalogue = Catalogue::operators();
+    let t = "(VALUES (1), (2), (2)) AS t(x)";
+    let empty = |grouping: &str| {
+        sorted(catalogue.rows(&format!(
+            "SELECT sum(x), count(*), count(x) FROM {t} WHERE x > 5 GROUP BY {grouping}"
+        )))
+    };
+    assert_eq!(empty("GROUPING SETS (())"), vec!["NULL|0|0"]);
+    assert_eq!(empty("ROLLUP(x)"), vec!["NULL|0|0"]);
+    assert_eq!(empty("GROUPING SETS ((x), (), ())"), vec!["NULL|0|0", "NULL|0|0"]);
+    assert_eq!(empty("GROUPING SETS ((x))"), Vec::<String>::new());
+    // With rows, the empty set's row counts them all, and no other row is added.
+    let rollup = format!("SELECT x, count(*), sum(x) FROM {t} GROUP BY ROLLUP(x)");
+    assert_eq!(sorted(catalogue.rows(&rollup)), vec!["1|1|1", "2|2|4", "NULL|3|5"]);
+}
+
+#[test]
 fn two_mark_joins_one_over_the_other_each_keep_their_own_mark() {
     let catalogue = Catalogue::operators();
     let vals = "(SELECT * FROM (VALUES (1), (2), (NULL)) AS t(x))";
