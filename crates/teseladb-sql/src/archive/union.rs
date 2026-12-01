@@ -32,6 +32,19 @@ pub trait LocalProbe: std::fmt::Debug {
     ///
     /// The local side does not read.
     fn holds_between(&mut self, low: &[u8], high: &[u8]) -> Result<bool>;
+
+    /// The keys of the local side's documents in `[low, high]`, both included, in order, when there are at most
+    /// `most` of them; `None` when there are more.
+    ///
+    /// # Errors
+    ///
+    /// The local side does not read.
+    fn keys_between(
+        &mut self,
+        low: &[u8],
+        high: &[u8],
+        most: usize,
+    ) -> Result<Option<Vec<Vec<u8>>>>;
 }
 
 /// A local side whose keys are known, ascending and distinct: the probe of a local side read whole beforehand (the
@@ -60,6 +73,22 @@ impl LocalProbe for SortedKeys {
     fn holds_between(&mut self, low: &[u8], high: &[u8]) -> Result<bool> {
         let first = self.0.partition_point(|k| k.as_slice() < low);
         Ok(self.0.get(first).is_some_and(|k| k.as_slice() <= high))
+    }
+
+    fn keys_between(
+        &mut self,
+        low: &[u8],
+        high: &[u8],
+        most: usize,
+    ) -> Result<Option<Vec<Vec<u8>>>> {
+        let first = self.0.partition_point(|k| k.as_slice() < low);
+        let found: Vec<Vec<u8>> = self.0[first..]
+            .iter()
+            .take_while(|k| k.as_slice() <= high)
+            .take(most.saturating_add(1))
+            .cloned()
+            .collect();
+        Ok((found.len() <= most).then_some(found))
     }
 }
 

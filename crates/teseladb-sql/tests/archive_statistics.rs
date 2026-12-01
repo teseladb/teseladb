@@ -361,21 +361,25 @@ fn local_keys_between_the_row_groups_leave_every_row_group_answered_from_its_sta
 }
 
 #[test]
-fn a_row_group_with_a_local_key_between_its_bounds_is_read_and_the_others_answered() {
+fn row_groups_whose_bounds_hold_local_keys_they_do_not_hold_are_answered_through_their_key_filter()
+{
     let (_, bytes, rows) = archived();
     let read = whole_read(&bytes, rows);
     let store = store_of(bytes);
     let local = local(&[]);
-    // One local key inside row group 2 (keys 40..=59), the others between row groups.
-    let keys = interleaved(&[19, 45, 59, 79, 99, 119, 19, 39, 79, 99]);
+    // As in a regular collection (a key starts with the bucket of its `_id`), the local keys lie inside every row
+    // group's least and greatest key, and none is a key of the file. Before the groups' `_key` Bloom filters were
+    // asked, every group was read and none answered (a node's reads answered none).
+    let keys = interleaved(&[5, 25, 45, 65, 85, 105, 15, 35, 55, 75]);
     let keys: Vec<Vec<u8>> =
         keys.iter().enumerate().map(|(i, k)| [k.clone(), vec![b'0' + i as u8]].concat()).collect();
 
     let (answer, answered, read_groups) = from_statistics_at(&store, &read, &local, keys);
 
-    assert_eq!(read_groups, 1, "the row group with a local key inside is read");
-    assert!(answered.iter().all(|a| a.group != 2));
-    assert_eq!(answered.len(), 5);
+    // A filter's false positive reads a group: never a wrong answer. With filters sized for their 20 keys, most
+    // groups are answered.
+    assert!(answered.len() >= 4, "{} of 6 row groups answered", answered.len());
+    assert_eq!(answered.len() + read_groups, 6);
     assert_eq!(answer, scanned(&store, &read, &local), "the same as the full read");
     assert_eq!(answer.0, 130);
 }
@@ -511,6 +515,16 @@ impl teseladb_sql::archive::union::LocalProbe for Merging {
     fn holds_between(&mut self, low: &[u8], high: &[u8]) -> teseladb_sqlplan::common::Result<bool> {
         let first = self.side.partition_point(|k| k.as_slice() < low);
         Ok(self.side.get(first).is_some_and(|k| k.as_slice() <= high))
+    }
+
+    fn keys_between(
+        &mut self,
+        low: &[u8],
+        high: &[u8],
+        most: usize,
+    ) -> teseladb_sqlplan::common::Result<Option<Vec<Vec<u8>>>> {
+        let mut sorted = teseladb_sql::archive::union::SortedKeys::new(self.side.clone());
+        teseladb_sql::archive::union::LocalProbe::keys_between(&mut sorted, low, high, most)
     }
 }
 

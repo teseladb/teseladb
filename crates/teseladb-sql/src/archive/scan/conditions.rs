@@ -181,6 +181,17 @@ pub(super) fn bloom_checks(
     checks
 }
 
+/// The byte range of the Bloom filter of [`KEY_COLUMN`] in row group `group`, when the file wrote one.
+pub(super) fn key_filter_range(metadata: &ParquetMetaData, group: usize) -> Option<Range<u64>> {
+    let descr = metadata.file_metadata().schema_descr();
+    let column =
+        (0..descr.num_columns()).find(|&c| descr.column(c).path().parts() == [KEY_COLUMN])?;
+    let chunk = metadata.row_group(group).column(column);
+    let offset = u64::try_from(chunk.bloom_filter_offset()?).ok()?;
+    let length = u64::try_from(chunk.bloom_filter_length()?).ok()?;
+    Some(offset..offset + length)
+}
+
 /// The bytes the format hashes for `value` in a column of `physical` type, when the value has exactly that type's
 /// meaning; `None` makes no check.
 fn hashed_bytes(physical: PhysicalType, value: &Value) -> Option<Vec<u8>> {
