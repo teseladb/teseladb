@@ -173,19 +173,19 @@ fn two_in_flight(c: &mut Core) -> u64 {
     before + 1
 }
 
-/// Committed entries the log no longer has, never handed out for application, stop the group
-/// with the reason instead of leaving it committing without applying. Here the log shed the
-/// data of the second of two entries in flight while the first was applied, because the state
-/// machine reported entries past it as applied.
+/// A state machine that reports entries past the last one it applied (reopened over storage
+/// that holds them) has the log shed only up to the entry Raft applied: the second of two
+/// entries in flight, in the log while the first was applied, keeps its data until Raft hands
+/// it out, and the group applies both. Shed up to the state machine's index, the log lost it
+/// and the group stopped (before the stop, it committed without applying).
 #[test]
-fn a_group_whose_log_lost_entries_it_never_applied_stops() {
+fn the_log_sheds_no_entry_raft_has_still_to_hand_out() {
     let mut c = Core::open_ahead(2);
     let first = two_in_flight(&mut c);
-    assert_eq!(c.applied(), first, "the second entry was never applied");
+    assert_eq!(c.applied(), first + 1, "both entries were applied");
     let stops = c.core.take_stops();
-    assert_eq!(stops.len(), 1, "{stops:?}");
-    assert_eq!(stops[0].0, A);
-    assert!(stops[0].1.contains("gone from the log"), "{}", stops[0].1);
+    assert!(stops.is_empty(), "{stops:?}");
+    assert_eq!(c.write(), first + 2, "the group goes on applying");
 }
 
 #[test]
