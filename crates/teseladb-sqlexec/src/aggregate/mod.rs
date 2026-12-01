@@ -31,7 +31,7 @@ use teseladb_columns::compute::select::coalesce::BatchCoalescer;
 use teseladb_columns::compute::take;
 use teseladb_columns::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use teseladb_columns::record_batch::{RecordBatch, RecordBatchOptions};
-use teseladb_sqlplan::common::{Result, SqlError};
+use teseladb_sqlplan::common::Result;
 use teseladb_sqlplan::expr::{EmitTo, GroupsAccumulator};
 
 use self::groups::{GroupTable, KeyRows};
@@ -39,6 +39,7 @@ use self::weigh::{StateWeight, TakenBytes, is_variable, state_weight};
 use crate::budget::Budget;
 use crate::cut::{rows_bytes, rows_within};
 use crate::error;
+use crate::error::Invariant;
 use crate::operator::{Batch, InputId, Inputs, Operator, SpillFile, StatementEnv, Step};
 use crate::physical_expr::PhysicalExpr;
 use crate::physical_expr::aggregate::AggregateFunctionExpr;
@@ -311,7 +312,7 @@ impl HashAggregate {
     }
 
     fn keys(&self) -> Result<&KeyRows> {
-        self.keys.as_ref().ok_or_else(|| SqlError::Internal("aggregation not started".into()))
+        self.keys.as_ref().invariant("aggregation not started")
     }
 
     fn held(&self) -> usize {
@@ -372,10 +373,7 @@ impl HashAggregate {
                 .collect::<Result<Vec<_>>>()?
         };
         let mut hashes = std::mem::take(&mut self.hashes);
-        let keys = self
-            .keys
-            .as_ref()
-            .ok_or_else(|| SqlError::Internal("aggregation not started".into()))?;
+        let keys = self.keys.as_ref().invariant("aggregation not started")?;
         let key_rows = keys.rows(&key_columns, &mut hashes)?;
         let arguments = (0..self.aggregates.len())
             .map(|index| {
@@ -444,10 +442,7 @@ impl HashAggregate {
     /// The keys of every group of partition `part` with its values or its states. Emitting everything resets the
     /// accumulators, as their contract says, so the partition is left empty.
     fn take(&mut self, part: usize, values: bool) -> Result<RecordBatch> {
-        let keys = self
-            .keys
-            .as_ref()
-            .ok_or_else(|| SqlError::Internal("aggregation not started".into()))?;
+        let keys = self.keys.as_ref().invariant("aggregation not started")?;
         let partition = &mut self.partitions[part];
         let rows = partition.groups.len();
         partition.taken = TakenBytes::default();
@@ -483,10 +478,7 @@ impl HashAggregate {
         from: usize,
         count: usize,
     ) -> Result<RecordBatch> {
-        let keys = self
-            .keys
-            .as_ref()
-            .ok_or_else(|| SqlError::Internal("aggregation not started".into()))?;
+        let keys = self.keys.as_ref().invariant("aggregation not started")?;
         let partition = &mut self.partitions[part];
         let total = partition.groups.len();
         let count = count.min(total - from);

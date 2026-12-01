@@ -9,6 +9,7 @@ use teseladb_columns::datatypes::SchemaRef;
 use super::{AggregateLimit, AggregateSpec, OperatorSpec, PhysicalPlan, ScanSpec};
 use crate::aggregate::{AggregateMode, DistinctLimit, HashAggregate, TopKAggregate};
 use crate::driver::{Node, PlanStats};
+use crate::error::Invariant;
 use crate::expand::Expand;
 use crate::filter::Filter;
 use crate::join::{HashJoin, NestedLoopJoin};
@@ -246,10 +247,8 @@ impl PhysicalPlan {
             )?),
             OperatorSpec::Unnest(spec) => {
                 if spec.lists.iter().any(|&(_, depth)| depth != 1) {
-                    let child = children
-                        .into_iter()
-                        .next()
-                        .ok_or_else(|| SqlError::Internal("an UNNEST lacks its input".into()))?;
+                    let child =
+                        children.into_iter().next().invariant("an UNNEST lacks its input")?;
                     return plan_levels(spec, &input(0)?.schema, child);
                 }
                 Box::new(Unnest::new(
