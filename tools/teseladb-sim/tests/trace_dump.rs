@@ -1,7 +1,7 @@
 //! Traces of two seeds under study, written only when `TESELADB_SIM_DUMP=<dir>` is set; without it
-//! the test passes at once. `range-docs` seed 572 runs with the configuration of
-//! `a_retried_write_acknowledged_with_w1_names_no_predecessor` (`range_docs.rs`) and its trace goes
-//! to `<dir>/range_docs_572.trace`, with the notes of the replicas' state at the heal, every
+//! the test passes at once. `range-docs` seed `TESELADB_SIM_SEED` (574 when unset) runs with the
+//! configuration of `a_retried_write_acknowledged_with_w1_names_no_predecessor` (`range_docs.rs`)
+//! and its trace goes to `<dir>/range_docs_<seed>.trace`, with the notes of the replicas' state at the heal, every
 //! 250 ms after it and at the end, and of each snapshot transfer. `special-collections` seed 3
 //! (the one that fails with the default flags) goes to `<dir>/special_3.trace`, and the versions
 //! of the first range that each node holds when the counts check fails (the trace's `keys` notes)
@@ -18,6 +18,8 @@ use teseladb_sim::{SeedResult, SimConfig, run_workload};
 
 /// Twice the default fault rate, as in `range_docs.rs`.
 const DOUBLE_FAULTS: u32 = 200;
+/// The `range-docs` seed traced when `TESELADB_SIM_SEED` names none.
+const RANGE_DOCS_SEED: u64 = 574;
 /// What marks the lines of the keys among the trace's notes.
 const KEYS_NOTE: &str = " note keys ";
 
@@ -45,8 +47,12 @@ fn the_traces_of_the_seeds_under_study_go_to_the_dump_directory() {
         trace: true,
         ..SimConfig::default()
     };
-    let r = run_workload(&range_docs, 572, RangeDocsWorkload::counting(3, 2, stats));
-    write_trace(dir, "range_docs_572.trace", &r);
+    let seed = std::env::var("TESELADB_SIM_SEED")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(RANGE_DOCS_SEED);
+    let r = run_workload(&range_docs, seed, RangeDocsWorkload::counting(3, 2, stats));
+    write_trace(dir, &format!("range_docs_{seed}.trace"), &r);
 
     let special = SimConfig {
         workload: "special-collections".into(),
