@@ -50,6 +50,7 @@ targets=(
   "teseladb-range counts_fuzz"
   "teseladb-server lib:flight_auth::fuzz"
   "teseladb-server lib:backup::fuzz"
+  "teseladb-server sql_filters_fuzz"
 )
 # The crates that build only on Linux (023 FR-007).
 linux_only=" teseladb-io teseladb-server "
