@@ -880,6 +880,7 @@ pub fn compute_variance(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::{
         BernoulliDistribution, Distribution, GaussianDistribution, UniformDistribution,
@@ -1513,6 +1514,82 @@ mod tests {
         ];
 
         all_ops.into_iter().collect()
+    }
+
+    fn float(value: f64) -> ScalarValue {
+        ScalarValue::Float64(Some(value))
+    }
+
+    #[test]
+    fn each_distribution_reports_the_type_of_its_parameters() -> Result<()> {
+        let float_type = DataType::Float64;
+        let range = Interval::make(Some(0.0_f64), Some(1.0_f64))?;
+        for distribution in [
+            Distribution::new_uniform(Interval::make(Some(0_i64), Some(4_i64))?)?,
+            Distribution::new_exponential(float(2.0), float(1.0), true)?,
+            Distribution::new_gaussian(float(0.0), float(1.0))?,
+            Distribution::new_bernoulli(float(0.5))?,
+            Distribution::new_generic(float(0.5), float(0.5), float(0.1), range)?,
+        ] {
+            let expected = if matches!(distribution, Distribution::Uniform(_)) {
+                DataType::Int64
+            } else {
+                float_type.clone()
+            };
+            assert_eq!(distribution.data_type(), expected, "{distribution:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn statistics_are_computed_only_in_numeric_types() -> Result<()> {
+        let error = Distribution::target_type(&[
+            &ScalarValue::Utf8(Some("a".to_string())),
+            &ScalarValue::Int32(Some(1)),
+        ])
+        .unwrap_err();
+        assert!(error.to_string().contains("only evaluate statistics for numeric types"));
+        assert_eq!(Distribution::target_type(&[&ScalarValue::Null])?, DataType::Null);
+        Ok(())
+    }
+
+    #[test]
+    fn an_exponential_with_a_negative_tail_lies_below_its_offset() -> Result<()> {
+        let Distribution::Exponential(negative) =
+            Distribution::new_exponential(float(2.0), float(1.0), false)?
+        else {
+            panic!("not an exponential distribution");
+        };
+        assert_eq!(negative.mean()?, float(0.5));
+        assert_eq!(negative.median()?, float(1.0 - std::f64::consts::LN_2 / 2.0));
+        assert_eq!(negative.range()?, Interval::try_new(ScalarValue::Float64(None), float(1.0))?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_gaussian_has_no_bounds() -> Result<()> {
+        let Distribution::Gaussian(gaussian) = Distribution::new_gaussian(float(0.0), float(1.0))?
+        else {
+            panic!("not a gaussian distribution");
+        };
+        assert_eq!(gaussian.range()?, Interval::make_unbounded(&DataType::Float64)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_bernoulli_ranges_over_the_flags_its_probability_allows() -> Result<()> {
+        let bernoulli = |p| match Distribution::new_bernoulli(p) {
+            Ok(Distribution::Bernoulli(bernoulli)) => bernoulli,
+            other => panic!("not a bernoulli distribution: {other:?}"),
+        };
+        assert_eq!(bernoulli(float(0.0)).range(), Interval::FALSE);
+        assert_eq!(bernoulli(float(1.0)).range(), Interval::TRUE);
+        assert_eq!(bernoulli(float(0.5)).range(), Interval::TRUE_OR_FALSE);
+        let unknown = bernoulli(ScalarValue::Float64(None));
+        assert_eq!(unknown.range(), Interval::TRUE_OR_FALSE);
+        assert_eq!(unknown.median()?, ScalarValue::Float64(None));
+        assert_eq!(unknown.variance()?, ScalarValue::Float64(None));
+        Ok(())
     }
 }
 
