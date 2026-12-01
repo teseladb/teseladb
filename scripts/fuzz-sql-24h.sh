@@ -45,6 +45,7 @@ targets=(
   "teseladb-sql archive_nans_fuzz"
   "teseladb-sqlwire placeholders_fuzz"
   "teseladb-sqlwire negotiation_fuzz"
+  "teseladb-sqlwire bind_formats_fuzz"
   "teseladb-auth throttle_fuzz"
   "teseladb-auth throttle_ipv6_fuzz"
   "teseladb-tls alpn_fuzz"
