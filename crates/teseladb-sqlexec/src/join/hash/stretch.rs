@@ -112,6 +112,13 @@ impl ChunkProbe {
     /// A new pass starts at the first probe row.
     fn restart(&mut self) {
         self.base = 0;
+        if cfg!(teseladb_bug = "sql_chunk_unmatched_bit_lost") {
+            // Faulty variant (025 FR-034, lane SIM1): the marks of the chunks before are lost at each pass, so a probe
+            // row matched in an earlier chunk counts as unmatched (or as a first match again); the simulator's
+            // `sql-exchange` workload joins heavy keys in chunks under tiny limits and finds rows other than one
+            // core's without a limit.
+            self.found.clear();
+        }
     }
 
     /// The bytes the marks hold, which the join charges to the statement.

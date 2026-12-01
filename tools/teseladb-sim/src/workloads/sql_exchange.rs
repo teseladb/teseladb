@@ -54,6 +54,8 @@
 //!   the build side of `NOT IN` sends its null keys and a row of each batch to every partition. The other turns cut
 //!   as a cluster with a node of the build before. Variant `sql_chained_stage_loses_partition`.
 
+mod join_spill;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -129,6 +131,8 @@ const CHAINS: f64 = 0.7;
 const CHAINED_SHARE: f64 = 0.35;
 /// The chance that a row of `d` has no group: the build side of `NOT IN` then holds a null key.
 const NULL_GROUP: f64 = 0.15;
+/// The share of client turns that run a hash join under a tiny limit ([`join_spill`]) instead of a statement.
+const JOIN_SPILL: f64 = 0.12;
 /// Statements whose plan has keyed stages fed by keyed stages when the cluster reads them (025 FR-043): an
 /// aggregation over a join, a join over an aggregation, and `NOT IN` (a null-aware anti join spread by key, its build
 /// side's null keys sent to every partition).
@@ -167,6 +171,9 @@ pub struct SqlExchange {
     orphaned: u64,
     /// What the exchanges went through, over every statement.
     seen: Seen,
+    /// Hash joins run under a tiny limit against the same join without one ([`join_spill`]), and those that spilled.
+    joins_checked: u64,
+    joins_spilled: u64,
     /// The first violation.
     failed: Option<Violation>,
 }
@@ -1277,7 +1284,11 @@ impl Workload for SqlExchange {
 
     fn on_client(&mut self, w: &mut World, client: u32) {
         if self.failed.is_none() {
-            self.turn(w);
+            if w.rng.chance(JOIN_SPILL) {
+                self.join_spill(w);
+            } else {
+                self.turn(w);
+            }
         }
         Self::next_turn(w, client);
     }

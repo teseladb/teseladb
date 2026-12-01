@@ -254,6 +254,10 @@ variants!(
     // A receiver builds again a chunk it took from an earlier attempt (025 T115): `sql-exchange`
     // kills attempts in the middle and the retried chunks come twice, other rows than one core's.
     ("sql_chunk_applied_twice", "sql_equivalence", Default, 1000),
+    // The hash join loses the marks of the chunks before at each pass over a chunked stretch's probe rows (025
+    // FR-034, lane SIM1): `sql-exchange`'s joins of heavy keys under a few KiB give a semi join's rows once per chunk,
+    // and outer and anti joins' matched rows as unmatched (`sql_equivalence`).
+    ("sql_chunk_unmatched_bit_lost", "sql_equivalence", Default, 1000),
     // A leader keeps the last view it built while no statement asks for closed marks (025 FR-023,
     // MQLR row 4): after a quiet spell longer than the demand's span, `sql`'s first statement takes
     // the view's old closed mark as current and misses a write the range answered during the spell.
