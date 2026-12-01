@@ -116,10 +116,9 @@ pub(super) fn piece_reader(
                 .and_then(|_| plan.local_statistics(&mut backend, span, &schema, rows));
             let read = Box::new(plan.local_count(backend, Rc::clone(&schema), span, rows));
             return Ok(match (local, statistics) {
-                (Some(local), Some(stats)) => {
-                    let fallback = plan.clone().union(read, &schema, None, Some(stats.clone()));
-                    plan.statistics_first(local, &schema, stats, fallback)
-                }
+                // The local part stands as its count; the files' row groups with no local key inside are answered
+                // from their statistics, the others read without the keys the local side gives.
+                (Some(local), Some(stats)) => plan.statistics_first(local, &schema, stats),
                 (_, statistics) => plan.union(read, &schema, None, statistics),
             });
         }
@@ -204,10 +203,7 @@ pub(super) fn piece_reader(
     };
     let scan: Box<dyn Operator> = Box::new(scan.of_table(&table.0, &table.1));
     let scan = match (archive, local_statistics, statistics) {
-        (Some(plan), Some(local), Some(stats)) => {
-            let fallback = plan.clone().union(scan, &schema, None, Some(stats.clone()));
-            plan.statistics_first(local, &schema, stats, fallback)
-        }
+        (Some(plan), Some(local), Some(stats)) => plan.statistics_first(local, &schema, stats),
         (Some(plan), _, statistics) => plan.union(scan, &schema, archive_prefilter, statistics),
         (None, _, _) => scan,
     };

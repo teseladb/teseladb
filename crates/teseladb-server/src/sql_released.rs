@@ -38,9 +38,8 @@ use crate::archive_reads::{ArchiveFiles, Stored};
 use crate::backend::ServerBackend;
 use crate::sql_host::from_command;
 
-/// What the local part answers from its column blocks: the batches that stand for its count and bounds, and the key
-/// spans its documents lie between.
-type LocalStatistics = (Vec<teseladb_columns::record_batch::RecordBatch>, Vec<(Vec<u8>, Vec<u8>)>);
+/// What the local part answers from its column blocks: the batches that stand for its count and bounds.
+type LocalStatistics = Vec<teseladb_columns::record_batch::RecordBatch>;
 
 /// Row groups of released files the fragments of this node read, answered from their statistics and pruned, since
 /// the process started.
@@ -387,9 +386,10 @@ impl ArchivePlan {
 
     /// The local part of a piece of a fragment that gives only a count, or only `min` and `max` of the columns of
     /// `schema`, from the blocks of its range (025 T240, `RangeView::visible_at`): the batches that stand for it
-    /// under the fragment's partial aggregate (its rows without columns, or each column's least and greatest value),
-    /// and the spans its keys lie between. The rows of a count come in batches of at most `batch_rows` rows, as
-    /// every batch of the statement (`sqlBatchRows`, FR-029). `None`: the local part is read.
+    /// under the fragment's partial aggregate (its rows without columns, or each column's least and greatest value).
+    /// The rows of a count come in batches of at most `batch_rows` rows, as every batch of the statement
+    /// (`sqlBatchRows`, FR-029). The copies of released documents are not counted (`visible_at` hides them), so
+    /// the answer does not depend on how the local keys interleave with the files'. `None`: the local part is read.
     pub(crate) fn local_statistics(
         &self,
         backend: &mut ServerBackend,
@@ -404,138 +404,36 @@ impl ArchivePlan {
         if schema.fields().is_empty() {
             let seen = backend.range_visible_at(keys, ask, None, read)?;
             let docs = usize::try_from(seen.docs).ok()?;
-            return Some((rows_without_columns(schema, docs, batch_rows)?, seen.keys));
+            return rows_without_columns(schema, docs, batch_rows);
         }
         let mut columns: Vec<teseladb_columns::array::ArrayRef> = Vec::new();
-        let mut spans = None;
         for field in schema.fields() {
             let seen = backend.range_visible_at(keys, ask, Some(field.name()), read)?;
             let (lo, hi) = teseladb_sql::source::bounds::min_max(field.data_type(), &seen.bounds?)?;
             columns.push(teseladb_columns::compute::concat(&[&*lo, &*hi]).ok()?);
-            spans.get_or_insert(seen.keys);
         }
         let batch =
             teseladb_columns::record_batch::RecordBatch::try_new(Rc::clone(schema), columns)
                 .ok()?;
-        Some((vec![batch], spans.unwrap_or_default()))
+        Some(vec![batch])
     }
 
     /// The piece answered from statistics on both sides (025 T240): the local part as `local` (from
-    /// [`ArchivePlan::local_statistics`], whose keys lie between `spans`), then the files with their row groups
-    /// taken whole answered from their statistics, once a check of their footers found no row group the read takes
-    /// that may hold a key of the local part; when one may, the piece is read by `fallback` instead (the plan's
-    /// [`ArchivePlan::union`]). The footers the check reads are kept by the node: the files' scan does not read them
-    /// again.
+    /// [`ArchivePlan::local_statistics`]), then the files, each row group the read takes whole answered from its
+    /// statistics when the local side gives no key inside its least and greatest key (one question to the local
+    /// side per row group, [`LocalProbe::holds_between`](teseladb_sql::archive::union::LocalProbe)); a row group
+    /// with a local key inside is read and merged with the local side as [`ArchivePlan::union`] merges it, its rows
+    /// of keys the local side gives left out, since `local` already stands for them. How the local keys interleave
+    /// with the files' (documents' keys start with the bucket of their `_id`) does not matter.
     pub(crate) fn statistics_first(
         self,
-        (local, spans): (Vec<teseladb_columns::record_batch::RecordBatch>, Vec<(Vec<u8>, Vec<u8>)>),
+        local: LocalStatistics,
         schema: &SchemaRef,
         statistics: ArchiveStatistics,
-        fallback: Box<dyn Operator>,
     ) -> Box<dyn Operator> {
-        let blocked = Rc::new(std::cell::Cell::new(false));
-        let nothing = || -> Box<dyn Operator> {
-            Box::new(teseladb_sqlexec::source::BatchSource::new(Rc::clone(schema), Vec::new()))
-        };
-        let check = ArchiveScan::new(self.files.clone(), Rc::clone(schema), None, None)
-            .with_local_spans(spans.clone())
-            .check_only(Rc::clone(&blocked));
-        // The check prunes the same row groups the piece then prunes again: only the piece's are counted.
-        let check = self.fetch(ReleasedUnion::new(nothing(), check), None);
-        let scan = ArchiveScan::new(self.files.clone(), Rc::clone(schema), None, None)
-            .with_statistics(statistics)
-            .with_local_spans(spans);
+        STATISTICS_LOCAL.fetch_add(1, Ordering::Relaxed);
         let source = teseladb_sqlexec::source::BatchSource::new(Rc::clone(schema), local);
-        let answered = self.fetch(ReleasedUnion::new(Box::new(source), scan), Some(self.pruned));
-        Box::new(StatisticsFirst {
-            check,
-            blocked,
-            answered: Some(answered),
-            fallback: Some(fallback),
-            running: None,
-        })
-    }
-
-    /// `union` with its files' reads answered from the plan's store; its row groups and `files_pruned` are added to
-    /// the process's counters ([`archive_row_groups`], [`archive_files_pruned`]), none when `files_pruned` is `None`.
-    fn fetch(&self, union: ReleasedUnion, files_pruned: Option<u64>) -> Box<dyn Operator> {
-        Box::new(self.archive_fetch(union, files_pruned))
-    }
-
-    fn archive_fetch(&self, union: ReleasedUnion, files_pruned: Option<u64>) -> ArchiveFetch {
-        ArchiveFetch {
-            union,
-            inputs: Inputs::new(0),
-            store: Arc::clone(&self.store) as Arc<dyn RangeSource>,
-            stored: self.stored.clone(),
-            files_pruned: files_pruned.unwrap_or(0),
-            counted: files_pruned.is_none(),
-            pending: None,
-        }
-    }
-}
-
-/// [`ArchivePlan::statistics_first`]: a check of the files' footers, then the piece answered from statistics, or
-/// read when the check found a row group that may hold a local key.
-struct StatisticsFirst {
-    check: Box<dyn Operator>,
-    blocked: Rc<std::cell::Cell<bool>>,
-    answered: Option<Box<dyn Operator>>,
-    fallback: Option<Box<dyn Operator>>,
-    running: Option<Box<dyn Operator>>,
-}
-
-impl std::fmt::Debug for StatisticsFirst {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StatisticsFirst")
-            .field("blocked", &self.blocked.get())
-            .finish_non_exhaustive()
-    }
-}
-
-impl Operator for StatisticsFirst {
-    fn step(&mut self, budget: &mut Budget, input: &mut Inputs, env: &StatementEnv) -> Step {
-        if self.running.is_none() {
-            match self.check.step(budget, input, env) {
-                Step::Done => {
-                    self.running = match self.blocked.get() {
-                        true => self.fallback.take(),
-                        false => {
-                            STATISTICS_LOCAL.fetch_add(1, Ordering::Relaxed);
-                            self.answered.take()
-                        }
-                    };
-                    return Step::Yield;
-                }
-                // The check gives no row.
-                Step::Output(_) => return Step::Yield,
-                other => return other,
-            }
-        }
-        match self.running.as_mut() {
-            Some(running) => running.step(budget, input, env),
-            None => Step::Done,
-        }
-    }
-
-    fn schema(&self) -> SchemaRef {
-        self.check.schema()
-    }
-
-    fn inputs(&self) -> usize {
-        0
-    }
-
-    fn name(&self) -> &'static str {
-        "RangeScan"
-    }
-
-    fn blocks_pruned(&self) -> u64 {
-        self.running.as_ref().map_or(0, |r| r.blocks_pruned())
-    }
-
-    fn files_pruned(&self) -> u64 {
-        self.running.as_ref().map_or(0, |r| r.files_pruned())
+        self.union(Box::new(source), schema, None, Some(statistics))
     }
 }
 
@@ -832,24 +730,6 @@ mod tests {
         assert_eq!(within(&span(b"x", b""), b"a", b"c"), None);
     }
 
-    fn plan() -> ArchivePlan {
-        let released = Released { field: "t".into(), bucketed: false, files: Vec::new() };
-        ArchivePlan {
-            side: LocalSide { released },
-            files: Vec::new(),
-            store: ArchiveFiles::new(crate::archive_job::ArchiveConfig::default()),
-            stored: Vec::new(),
-            pruned: 3,
-            backend: None,
-        }
-    }
-
-    fn union(schema: &SchemaRef) -> ReleasedUnion {
-        let local = teseladb_sqlexec::source::BatchSource::new(Rc::clone(schema), Vec::new());
-        let scan = ArchiveScan::new(Vec::new(), Rc::clone(schema), None, None);
-        ReleasedUnion::new(Box::new(local), scan)
-    }
-
     /// The rows that stand for a local count come in batches of at most the statement's rows (FR-029).
     #[test]
     fn the_rows_of_a_local_count_come_in_batches_of_at_most_the_statements_rows() {
@@ -861,22 +741,6 @@ mod tests {
         assert_eq!(sizes, vec![1_024, 1_024, 452]);
         assert!(rows_without_columns(&schema, 0, 1_024).expect("none").is_empty());
         assert_eq!(rows_without_columns(&schema, 3, 0).expect("batches").len(), 3);
-    }
-
-    /// The check of the footers that comes before a piece answered from statistics prunes the same row groups the
-    /// piece prunes again: only the piece adds its row groups and its files to the process's counters.
-    #[test]
-    fn the_check_of_the_footers_adds_nothing_to_the_counters_and_the_piece_adds_its_own() {
-        let plan = plan();
-        let schema: SchemaRef = Rc::new(teseladb_columns::datatypes::Schema::empty());
-
-        let check = plan.archive_fetch(union(&schema), None);
-        let piece = plan.archive_fetch(union(&schema), Some(plan.pruned));
-
-        assert!(check.counted, "the check is never counted");
-        assert_eq!(check.files_pruned, 0);
-        assert!(!piece.counted, "the piece is counted once it ends");
-        assert_eq!(piece.files_pruned, 3);
     }
 
     /// A store that answers each range after `delay`, from the bytes of one file.
