@@ -892,3 +892,31 @@ fn a_node_without_an_operator_gives_its_error() {
             .expect_err("EXPLAIN is the statement's, not an operator");
     assert!(error.to_string().contains("Explain"), "{error}");
 }
+
+#[test]
+fn an_empty_relation_of_one_row_gives_one_row_of_nulls_of_its_columns() {
+    use teseladb_columns::datatypes::{DataType, Field, Schema};
+    use teseladb_sqlexec::physical_planner::create_physical_plan_without_ranges;
+    use teseladb_sqlplan::common::DFSchema;
+    use teseladb_sqlplan::expr::{EmptyRelation, LogicalPlan};
+    let catalogue = Catalogue::operators();
+    // Through SQL the placeholder row has no column.
+    assert_eq!(catalogue.rows("SELECT 1"), vec!["1"]);
+    assert_eq!(catalogue.rows("SELECT 1 WHERE true"), vec!["1"]);
+    assert!(catalogue.rows("SELECT 1 WHERE false").is_empty());
+    // A placeholder row with columns gives a null in each.
+    let schema = Schema::new(vec![
+        Field::new("a", DataType::Int64, true),
+        Field::new("b", DataType::Utf8, true),
+    ]);
+    let empty = |produce_one_row: bool| {
+        let schema = std::rc::Rc::new(DFSchema::try_from(schema.clone()).expect("a schema"));
+        LogicalPlan::EmptyRelation(EmptyRelation { produce_one_row, schema })
+    };
+    let plan = create_physical_plan_without_ranges(&empty(true)).expect("a plan");
+    assert_eq!(plan.rows, 1);
+    assert_eq!(plan_rows(&catalogue, &plan), vec!["NULL|NULL"]);
+    let plan = create_physical_plan_without_ranges(&empty(false)).expect("a plan");
+    assert_eq!(plan.rows, 0);
+    assert!(plan_rows(&catalogue, &plan).is_empty());
+}
