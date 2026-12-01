@@ -135,6 +135,12 @@ impl Failure {
         })
     }
 
+    /// Whether it is an error worth retrying as a conflict (`RetryableError`): a tenant past its limits carries that
+    /// label too, for the drivers' backpressure, but the ports answer it as a limit (53300, `RESOURCE_EXHAUSTED`).
+    fn is_retryable_conflict(&self) -> bool {
+        self.code != code::RATE_LIMIT && self.labels.iter().any(|l| l == RETRYABLE)
+    }
+
     /// The SQLSTATE the port of the BI tools gives it (`contracts/sql-command.md`, "Errores"): the one the command
     /// named, else the one of its code.
     #[must_use]
@@ -144,7 +150,7 @@ impl Failure {
         {
             return known;
         }
-        if self.labels.iter().any(|l| l == RETRYABLE) {
+        if self.is_retryable_conflict() {
             return "40001";
         }
         match self.code {
@@ -176,7 +182,7 @@ impl Failure {
     /// The status of gRPC Flight SQL gives it (the contract of the HTTP and Flight SQL ports).
     #[must_use]
     pub fn grpc(&self) -> Code {
-        if self.labels.iter().any(|l| l == RETRYABLE) {
+        if self.is_retryable_conflict() {
             return Code::Unavailable;
         }
         match self.code {
@@ -683,6 +689,23 @@ mod tests {
         let f = Failure::of(&retry).unwrap();
         assert_eq!((f.sqlstate(), f.grpc()), ("40001", Code::Unavailable));
         assert!(Failure::of(&Document::new().with("ok", 1.0)).is_none());
+    }
+
+    /// A tenant past its limits gets 462 with the labels the drivers retry (`RetryableError` among them); the BI port
+    /// and Flight SQL still answer it as a limit, 53300 and `RESOURCE_EXHAUSTED`, not as a conflict to retry.
+    #[test]
+    fn a_tenant_past_its_limit_is_answered_as_a_limit_though_its_error_is_retryable() {
+        let labels = Value::Array(vec![
+            Value::from("SystemOverloadedError"),
+            Value::from("RetryableError"),
+        ]);
+        let reply = Document::new()
+            .with("ok", 0.0)
+            .with("errmsg", "the tenant is over its limit of commands per second on this node")
+            .with("code", code::RATE_LIMIT)
+            .with("errorLabels", labels);
+        let f = Failure::of(&reply).unwrap();
+        assert_eq!((f.sqlstate(), f.grpc()), ("53300", Code::ResourceExhausted));
     }
 
     /// A `SET` of a value with a NUL is refused by the session's variables; through the SQL command the BI port
