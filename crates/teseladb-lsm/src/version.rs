@@ -70,12 +70,25 @@ impl Version {
     }
 
     pub(crate) fn cuts(&self, start: &[u8], end: &[u8], pieces: usize) -> Vec<Vec<u8>> {
-        let widest = self
-            .tables()
-            .map(|t| (t.blocks_over(start, end), t))
-            .max_by_key(|(blocks, _)| blocks.len())
-            .filter(|(blocks, _)| pieces > 1 && blocks.len() >= pieces);
+        self.cuts_of(start, end, pieces, false)
+    }
+
+    /// [`Version::cuts`], except that when the widest file has fewer blocks in the interval than `pieces` (the
+    /// interval's bytes spread over many files, as a load of small flushes leaves them) it is cut at each of its
+    /// blocks: as many pieces as that file can give, not one (025 FR-045, the pieces of a SQL fragment).
+    pub(crate) fn cuts_at_most(&self, start: &[u8], end: &[u8], pieces: usize) -> Vec<Vec<u8>> {
+        self.cuts_of(start, end, pieces, true)
+    }
+
+    fn cuts_of(&self, start: &[u8], end: &[u8], pieces: usize, at_most: bool) -> Vec<Vec<u8>> {
+        // The file with the most blocks in the interval sets the cuts.
+        let widest =
+            self.tables().map(|t| (t.blocks_over(start, end), t)).max_by_key(|(b, _)| b.len());
         let Some((blocks, t)) = widest else { return Vec::new() };
+        let pieces = if at_most { pieces.min(blocks.len()) } else { pieces };
+        if pieces < 2 || blocks.len() < pieces {
+            return Vec::new();
+        }
         let mut cuts: Vec<Vec<u8>> = Vec::with_capacity(pieces - 1);
         for i in 1..pieces {
             let last = t.block_span(blocks.start + i * blocks.len() / pieces).0;

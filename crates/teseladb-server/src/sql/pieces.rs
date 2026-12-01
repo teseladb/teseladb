@@ -68,12 +68,68 @@ pub fn spans(start: &[u8], end: &[u8], cuts: &[Vec<u8>]) -> Vec<KeySpan> {
 /// pieces of at most [`MAX_PIECE_BYTES`] of them; one piece without a view or with fewer bytes.
 pub fn pieces_of(view: Option<&RangeView>, start: &[u8], end: &[u8]) -> Vec<KeySpan> {
     let whole = || vec![KeySpan { start: start.to_vec(), end: end.to_vec() }];
-    let Some(view) = view else { return whole() };
-    let count = piece_count(view.bytes_over(start, end));
+    let Some(view) = view else {
+        note_cut(Cut::NoView, 1);
+        return whole();
+    };
+    let bytes = view.bytes_over(start, end);
+    note_cut(Cut::Bytes, bytes);
+    if bytes == 0 {
+        note_cut(Cut::NoBlocks, 1);
+    }
+    let count = piece_count(bytes);
+    note_cut(Cut::Asked, u64::try_from(count).unwrap_or(u64::MAX));
     if count < 2 {
+        note_cut(Cut::Small, 1);
         return whole();
     }
-    spans(start, end, &view.cuts(start, end, count))
+    // At most one piece per block of the file with the most blocks in the span: a span whose bytes are spread over
+    // many small files is still cut (it was one piece when that file had fewer blocks than pieces asked).
+    let cuts = view.cuts_at_most(start, end, count);
+    if cuts.is_empty() {
+        note_cut(Cut::NoCut, 1);
+    }
+    let pieces = spans(start, end, &cuts);
+    note_cut(Cut::Made, u64::try_from(pieces.len()).unwrap_or(u64::MAX));
+    pieces
+}
+
+/// What [`pieces_of`] decided, counted over this process: why a span stayed one piece, and the bytes, pieces asked
+/// and pieces made of the spans it cut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cut {
+    /// A span without a published view: one piece.
+    NoView,
+    /// Bytes of data blocks over the spans with a view.
+    Bytes,
+    /// A span with a view and no data block in it (its documents in the memtable, or a span the range does not hold).
+    NoBlocks,
+    /// Pieces asked for by the bytes ([`piece_count`]).
+    Asked,
+    /// A span with fewer bytes than two pieces: one piece.
+    Small,
+    /// A span asked for pieces whose blocks gave no cut: one piece.
+    NoCut,
+    /// Pieces made.
+    Made,
+}
+
+impl Cut {
+    /// Every count, in the order of [`cut_counts`].
+    pub const ALL: [Cut; 7] =
+        [Cut::NoView, Cut::Bytes, Cut::NoBlocks, Cut::Asked, Cut::Small, Cut::NoCut, Cut::Made];
+}
+
+static CUTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+fn note_cut(what: Cut, n: u64) {
+    CUTS[what as usize].fetch_add(n, Ordering::Relaxed);
+}
+
+/// What [`pieces_of`] decided since the process started, in the order of [`Cut::ALL`].
+#[must_use]
+pub fn cut_counts() -> Vec<(Cut, u64)> {
+    Cut::ALL.iter().map(|&c| (c, CUTS[c as usize].load(Ordering::Relaxed))).collect()
 }
 
 #[cfg(test)]
@@ -122,7 +178,12 @@ mod tests {
 
     #[test]
     fn a_span_without_a_published_view_is_one_piece() {
+        let no_view = |counts: Vec<(super::Cut, u64)>| {
+            counts.into_iter().find(|(c, _)| *c == super::Cut::NoView).map_or(0, |(_, n)| n)
+        };
+        let before = no_view(super::cut_counts());
         let pieces = super::pieces_of(None, b"a", b"m");
+        assert!(no_view(super::cut_counts()) > before, "counted as a span without a view");
         assert_eq!(pieces, vec![KeySpan { start: b"a".to_vec(), end: b"m".to_vec() }]);
         let open = super::pieces_of(None, b"", b"");
         assert_eq!(open, vec![KeySpan { start: Vec::new(), end: Vec::new() }]);

@@ -109,6 +109,9 @@ pub fn report() -> String {
     ] {
         out.push_str(&format!("{name}: {n}\n"));
     }
+    for (cut, n) in crate::sql::pieces::cut_counts() {
+        out.push_str(&format!("Pieces{cut:?}: {n}\n"));
+    }
     out
 }
 
