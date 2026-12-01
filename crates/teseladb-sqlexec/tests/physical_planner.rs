@@ -713,7 +713,8 @@ fn a_top_k_that_is_not_one_group_s_min_or_max_leaves_the_aggregation_unbounded()
         assert_eq!(catalogue.rows(sql).len(), 10, "{sql}");
     }
     // The top-k of a grouped maximum gives what a sort of every group gives, cut.
-    let bounded = "SELECT UserID, max(EventTime) AS t FROM hits GROUP BY UserID ORDER BY t DESC LIMIT 10";
+    let bounded =
+        "SELECT UserID, max(EventTime) AS t FROM hits GROUP BY UserID ORDER BY t DESC LIMIT 10";
     let whole = "SELECT UserID, max(EventTime) AS t FROM hits GROUP BY UserID ORDER BY t DESC";
     let all = catalogue.rows(whole);
     assert_eq!(catalogue.rows(bounded), all[..10].to_vec());

@@ -517,3 +517,128 @@ impl StepStats {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use teseladb_columns::account::MemoryAccount;
+    use teseladb_columns::array::{ArrayRef, Int64Array};
+    use teseladb_columns::datatypes::{DataType, Field, Schema, SchemaRef};
+    use teseladb_columns::record_batch::RecordBatch;
+
+    use super::*;
+    use crate::filter::Filter;
+    use crate::operator::SpillFile;
+    use crate::physical_expr::expressions::lit;
+    use crate::source::BatchSource;
+
+    fn env() -> StatementEnv {
+        StatementEnv::new(0, 0, MemoryAccount::new(usize::MAX))
+    }
+
+    fn schema() -> SchemaRef {
+        Rc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]))
+    }
+
+    /// A filter that keeps every row over a source of `rows` rows.
+    fn tree(rows: i64) -> Node {
+        let values: ArrayRef = Rc::new(Int64Array::from_iter_values(0..rows));
+        let batch = RecordBatch::try_new(schema(), vec![values]).expect("a batch");
+        let source = Node::leaf(Box::new(BatchSource::new(schema(), vec![batch])));
+        Node::new(Box::new(Filter::new(lit(true), schema())), vec![source])
+    }
+
+    #[test]
+    fn a_stepper_names_the_operator_whose_turn_it_is_and_charges_the_time_of_the_last_step()
+    -> Result<()> {
+        let stats = Rc::new(PlanStats::default());
+        let mut root = tree(3).counted(&stats, 0);
+        let mut stepper = Stepper::new();
+        assert_eq!(stepper.operator(&root), "Filter");
+        let mut no_io = |request: IoRequest| -> IoResult { panic!("no disk: {request:?}") };
+        let advance = stepper.advance(&mut root, &env(), &mut Budget::unlimited(), &mut no_io)?;
+        assert!(matches!(advance, Advance::Stepped(StepKind::NeedInput)), "{advance:?}");
+        // The filter stepped and asked for its input: the source steps next.
+        stepper.charge(&root, 5);
+        assert_eq!(stepper.operator(&root), "BatchSource");
+        assert_eq!(stats.get(0).time_micros, 5);
+        assert_eq!(stats.get(7), OperatorStats::default());
+        Ok(())
+    }
+
+    #[test]
+    fn counting_each_node_keeps_the_numbers_of_the_nodes_already_counted() {
+        let stats = Rc::new(PlanStats::default());
+        let mut root = tree(2).counted_each(&stats);
+        let mut driver = Driver::with_units(&env(), u64::MAX);
+        let rows: usize =
+            driver.run(&mut root).expect("rows").iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows, 2);
+        // The source is operator 0 and the filter 1; counting again numbers nothing new.
+        let all = stats.all();
+        assert_eq!(all.len(), 2);
+        assert_eq!((all[0].rows, all[1].rows), (2, 2));
+        let again = Rc::new(PlanStats::default());
+        let _ = tree(1).counted(&again, 4).counted_each(&again);
+        assert!(format!("{driver:?}").starts_with("Driver"));
+    }
+
+    /// An operator without inputs that asks for its third.
+    #[derive(Debug)]
+    struct AsksForAMissingInput;
+
+    impl Operator for AsksForAMissingInput {
+        fn step(&mut self, _budget: &mut Budget, _input: &mut Inputs, _env: &StatementEnv) -> Step {
+            Step::NeedInput(InputId(3))
+        }
+
+        fn schema(&self) -> SchemaRef {
+            schema()
+        }
+
+        fn inputs(&self) -> usize {
+            0
+        }
+
+        fn name(&self) -> &'static str {
+            "AsksForAMissingInput"
+        }
+    }
+
+    #[test]
+    fn an_operator_that_asks_for_an_input_it_does_not_have_fails_the_statement() {
+        let mut root = Node::leaf(Box::new(AsksForAMissingInput));
+        let error = Driver::with_units(&env(), 10).run(&mut root).expect_err("no input 3");
+        assert!(
+            matches!(&error, SqlError::Internal(m) if m == "AsksForAMissingInput asked for input 3 it does not have"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn the_store_in_memory_refuses_oversized_chunks_missing_chunks_and_archive_reads() {
+        let mut store = MemorySpillStore::default();
+        let file = SpillFile(1);
+        let big = IoRequest::SpillWrite { file, chunk: vec![0; SPILL_CHUNK_BYTES + 1] };
+        assert!(matches!(store.execute(big), IoResult::Failed { code: error::INTERNAL_ERROR, .. }));
+        let missing = IoRequest::SpillRead { file, chunk: 2 };
+        assert!(matches!(
+            store.execute(missing),
+            IoResult::Failed { code: error::INTERNAL_ERROR, .. }
+        ));
+        let archive =
+            IoRequest::ArchiveRead { file: "f".into(), offset: 0, len: 1, metadata: false };
+        assert!(matches!(
+            store.execute(archive),
+            IoResult::Failed { code: error::INTERNAL_ERROR, .. }
+        ));
+    }
+
+    #[test]
+    fn a_step_that_spends_more_than_its_budget_on_several_rows_is_counted_over_budget() {
+        let mut stats = StepStats::default();
+        let mut budget = Budget::new(1);
+        budget.charge(5, 1 << 20);
+        stats.count(&budget, StepKind::Output);
+        assert_eq!((stats.over_budget, stats.steps, stats.most_rows), (1, 1, 5));
+    }
+}
