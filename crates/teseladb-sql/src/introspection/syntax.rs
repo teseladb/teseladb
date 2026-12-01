@@ -735,9 +735,11 @@ mod tests {
     fn the_shadowable_tables_are_the_bare_names_a_rewrite_reads_as_the_catalogues() {
         let tables =
             |sql: &str| shadowable_tables(&Parser::parse_sql(&Dialect, sql).unwrap().remove(0));
+        // `pg_class` has boolean columns, which a text beside them is read as (`relhasindex = 't'`); a name under
+        // `pg_catalog` is never a collection.
         assert_eq!(
             tables("SELECT 1 FROM pg_index i, pg_constraint c, pg_catalog.pg_policy p, pg_class r"),
-            vec!["pg_constraint".to_owned(), "pg_index".to_owned()]
+            vec!["pg_class".to_owned(), "pg_constraint".to_owned(), "pg_index".to_owned()]
         );
         assert!(tables("SELECT 1 FROM orders").is_empty());
     }
