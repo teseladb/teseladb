@@ -103,8 +103,12 @@ pub struct Run {
 }
 
 /// Runs `scan` to its end, answering its reads from `store`.
-pub fn run(mut scan: ArchiveScan, store: &HashMap<String, Vec<u8>>) -> Run {
-    let env = StatementEnv::new(0, 0, MemoryAccount::new(usize::MAX));
+pub fn run(scan: ArchiveScan, store: &HashMap<String, Vec<u8>>) -> Run {
+    run_in(scan, store, &StatementEnv::new(0, 0, MemoryAccount::new(usize::MAX)))
+}
+
+/// Runs `scan` to its end in `env`, answering its reads from `store`.
+pub fn run_in(mut scan: ArchiveScan, store: &HashMap<String, Vec<u8>>, env: &StatementEnv) -> Run {
     let mut inputs = Inputs::new(0);
     let mut out = Run {
         batches: Vec::new(),
@@ -114,7 +118,7 @@ pub fn run(mut scan: ArchiveScan, store: &HashMap<String, Vec<u8>>) -> Run {
     };
     for _ in 0..1_000_000 {
         let mut budget = Budget::new(1 << 20);
-        match scan.step(&mut budget, &mut inputs, &env) {
+        match scan.step(&mut budget, &mut inputs, env) {
             Step::Output(batch) => out.batches.push(batch),
             Step::NeedIo(IoRequest::ArchiveRead { file, offset, len, .. }) => {
                 out.requests.push((file.to_string(), offset, len));

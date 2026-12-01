@@ -113,7 +113,7 @@ pub(super) fn piece_reader(
             // A count: the local part from the blocks of the range when they can give it (025 T240).
             let local = statistics
                 .as_ref()
-                .and_then(|_| plan.local_statistics(&mut backend, span, &schema));
+                .and_then(|_| plan.local_statistics(&mut backend, span, &schema, rows));
             let read = Box::new(plan.local_count(backend, Rc::clone(&schema), span, rows));
             return Ok(match (local, statistics) {
                 (Some(local), Some(stats)) => {
@@ -172,7 +172,7 @@ pub(super) fn piece_reader(
         crate::sql_released::archive_plan(&mut backend, spec, span, archive_prefilter.as_ref())?;
     // `min` and `max` without a filter: the local part from the blocks of the range when they can give them.
     let local_statistics = match (&archive, &statistics, &archive_prefilter) {
-        (Some(plan), Some(_), None) => plan.local_statistics(&mut backend, span, &schema),
+        (Some(plan), Some(_), None) => plan.local_statistics(&mut backend, span, &schema, rows),
         _ => None,
     };
     let reader: Rc<RefCell<dyn TableRead>> = match &mut archive {

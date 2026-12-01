@@ -22,7 +22,7 @@ use teseladb_sql::source::BatchDecoder;
 use teseladb_sql::source::bounds::min_max;
 use teseladb_sqlexec::statistics::{ArchiveShape, Bound};
 
-use archive_support::{header, key, read_of, run};
+use archive_support::{header, key, read_of, run, run_in};
 
 /// Rows of a row group of the files of these tests.
 const GROUP: usize = 20;
@@ -241,6 +241,28 @@ fn a_read_whose_files_lie_inside_its_keys_answers_every_row_group_from_its_stati
     assert_eq!(answered.iter().map(|a| a.rows).sum::<u64>(), rows);
     assert_eq!(answer, scanned(&store, &read, &local));
     assert_eq!(answer.0, 130);
+}
+
+#[test]
+fn the_rows_that_stand_for_an_answered_row_group_come_in_batches_of_at_most_the_statements_rows() {
+    let (_, bytes, rows) = archived();
+    let read = whole_read(&bytes, rows);
+    let store = store_of(bytes);
+    let env = teseladb_sqlexec::operator::StatementEnv::new(
+        0,
+        0,
+        teseladb_columns::account::MemoryAccount::new(usize::MAX),
+    )
+    .with_batch_rows(7);
+    let counting = ArchiveScan::new(vec![read], table(), Some(&[]), None)
+        .with_statistics(ArchiveStatistics::default());
+
+    let out = run_in(counting, &store, &env);
+
+    assert!(out.error.is_none(), "{:?}", out.error);
+    assert_eq!(out.stats.row_groups_answered, 6, "every row group answered");
+    assert!(out.batches.iter().all(|b| b.num_rows() <= 7), "a batch over the statement's rows");
+    assert_eq!(out.batches.iter().map(|b| b.num_rows() as u64).sum::<u64>(), rows);
 }
 
 #[test]
