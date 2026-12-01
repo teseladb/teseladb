@@ -295,7 +295,11 @@ impl ArchiveFiles {
 
     /// Runs `op` on a store of the node's pool (opened when none is idle), off the core: from an engine thread on a
     /// thread that is not a shard while the engine thread parks, from a thread that is not a shard itself. A task of
-    /// a shard that is not an engine thread cannot wait, and runs it as before, on the core.
+    /// a shard that is not an engine thread cannot wait for anything in a call that returns its answer: the SQL
+    /// scans hand their reads off before they come here (`sql_released::ArchiveFetch`, which yields until the
+    /// offloaded read resolves); the MQL reads of released windows are synchronous calls of the command's backend,
+    /// which run in engine threads, and a shard's task that still calls one runs it here, on the core (a bucket's
+    /// request then fails: the engine's connections refuse a task of a shard, `outbound::ON_SHARD`).
     fn run_op(&self, op: Op) -> Result<Reply, ObjError> {
         use teseladb_io::engine::wait;
         let idle = lock_idle(&self.idle).pop();
