@@ -39,11 +39,8 @@ pub(crate) fn get_scalar_value_from_args(
     })
 }
 
+/// The value of a non-null integer literal as an unsigned integer; its one caller, `ntile`, refuses a null first.
 pub(crate) fn get_unsigned_integer(value: &ScalarValue) -> Result<u64> {
-    if value.is_null() {
-        return Ok(0);
-    }
-
     if !value.data_type().is_integer() {
         return exec_err!("Expected an integer value");
     }
