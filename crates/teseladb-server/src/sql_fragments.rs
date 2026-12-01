@@ -373,12 +373,33 @@ pub fn statement_seed(statement: u128) -> u64 {
 /// The `SqlEnd` of `fragment` of `statement` for `error`.
 pub fn end_frame(statement: u128, fragment: u32, error: &SqlError) -> SqlFrame {
     let code = code_of(error).unwrap_or(coded::INTERNAL_ERROR);
+    note_fragment_error(code, error);
     SqlFrame::End {
         statement,
         fragment: Some(fragment),
         reason: SqlEndReason::Error { code, message: error.to_string() },
         counters: Bytes::default(),
     }
+}
+
+/// Fragments and partitions of this node that ended with an error, since the node started.
+static FRAGMENT_ERRORS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The code and message of the last of them.
+static LAST_FRAGMENT_ERROR: std::sync::Mutex<Option<(i32, String)>> = std::sync::Mutex::new(None);
+
+fn note_fragment_error(code: i32, error: &SqlError) {
+    FRAGMENT_ERRORS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut last = LAST_FRAGMENT_ERROR.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    *last = Some((code, error.to_string()));
+}
+
+/// How many fragments and partitions of this node ended with an error since it started, and the code and message of
+/// the last one (`serverStatus.sql.fragmentErrors`): a leaf that a coordinator placed here and that ended at once
+/// shows here, where `serverStatus.sql.fragments`, which counts those running, never sees it.
+pub fn fragment_errors() -> (u64, Option<(i32, String)>) {
+    let last = LAST_FRAGMENT_ERROR.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    (FRAGMENT_ERRORS.load(std::sync::atomic::Ordering::Relaxed), last)
 }
 
 /// The mark one logical tick after `mark`: the first a write committed after it can have.
@@ -538,6 +559,22 @@ mod tests {
     use teseladb_columns::datatypes::{DataType, Field, Schema};
 
     use super::*;
+
+    #[test]
+    fn a_fragment_that_ends_with_an_error_is_counted_with_its_code_and_message() {
+        let (before, _) = fragment_errors();
+        let error = SqlError::Internal("the replica refused the mark".into());
+        let frame = end_frame(7, 3, &error);
+        assert!(matches!(frame, SqlFrame::End { fragment: Some(3), .. }), "{frame:?}");
+        let (after, last) = fragment_errors();
+        // Other tests of this binary may end fragments meanwhile: at least this one counted.
+        assert!(after > before, "{before} -> {after}");
+        let (code, message) = last.expect("a last error");
+        if after == before + 1 {
+            assert_eq!(code, coded::INTERNAL_ERROR);
+            assert!(message.contains("the replica refused the mark"), "{message}");
+        }
+    }
 
     fn out(kind: OutKind, keys: Vec<ExprSpec>) -> OutSpec {
         OutSpec { kind, keys, destinations: Vec::new() }
