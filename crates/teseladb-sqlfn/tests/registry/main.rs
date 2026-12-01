@@ -67,6 +67,36 @@ fn the_helpers_of_the_scalar_packages_call_the_function_they_name() {
 }
 
 #[test]
+fn the_helpers_of_regular_expressions_pass_only_the_arguments_given() {
+    use scalar::regex::expr_fn;
+    let c = |name: &str| Some(col(name));
+    let cases = [
+        (expr_fn::regexp_count(col("v"), col("r"), None, None), "regexp_count(v, r)"),
+        (expr_fn::regexp_count(col("v"), col("r"), c("s"), c("f")), "regexp_count(v, r, s, f)"),
+        (expr_fn::regexp_match(col("v"), col("r"), None), "regexp_match(v, r)"),
+        (expr_fn::regexp_match(col("v"), col("r"), c("f")), "regexp_match(v, r, f)"),
+        (expr_fn::regexp_like(col("v"), col("r"), None), "regexp_like(v, r)"),
+        (expr_fn::regexp_like(col("v"), col("r"), c("f")), "regexp_like(v, r, f)"),
+        (expr_fn::regexp_replace(col("v"), col("r"), col("t"), None), "regexp_replace(v, r, t)"),
+        (
+            expr_fn::regexp_replace(col("v"), col("r"), col("t"), c("f")),
+            "regexp_replace(v, r, t, f)",
+        ),
+        (
+            expr_fn::regexp_instr(col("v"), col("r"), None, None, None, None, None),
+            "regexp_instr(v, r)",
+        ),
+        (
+            expr_fn::regexp_instr(col("v"), col("r"), c("s"), c("n"), c("e"), c("f"), c("x")),
+            "regexp_instr(v, r, s, n, e, f, x)",
+        ),
+    ];
+    for (expr, expected) in cases {
+        assert_eq!(shown(&expr), expected);
+    }
+}
+
+#[test]
 fn the_helpers_of_the_window_and_array_packages_call_the_function_they_name() {
     assert!(shown(&window::expr_fn::cume_dist()).starts_with("cume_dist()"));
     assert!(shown(&window::expr_fn::ntile(lit(4_i64))).starts_with("ntile("));
