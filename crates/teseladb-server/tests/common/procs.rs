@@ -119,6 +119,43 @@ pub fn main(tests: &[Test], recipes: &[Recipe]) {
     std::process::exit(101);
 }
 
+/// What the kernel says of each thread of process `pid`, for a test that never ended: its name, its state (`R`
+/// running, `S` sleeping…), where it sleeps (`wchan`), its system call (`syscall`: its number and arguments, or
+/// `running`) read twice 200 ms apart (a thread that runs without a system call between them spins), and its CPU
+/// time. No user stack: a thread's stack is read only from inside it (a signal its engine threads block), which this
+/// harness does not do; `perf top -t <tid>` or a debugger reads it.
+fn threads_of(pid: u32) -> String {
+    let read = |tid: &str, what: &str| {
+        std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/{what}"))
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default()
+    };
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return format!("the threads of {pid} do not read");
+    };
+    let tids: Vec<String> =
+        tasks.flatten().map(|t| t.file_name().to_string_lossy().into_owned()).collect();
+    let first: Vec<String> = tids.iter().map(|t| read(t, "syscall")).collect();
+    thread::sleep(std::time::Duration::from_millis(200));
+    let mut out = format!("threads of process {pid}:\n");
+    for (tid, before) in tids.iter().zip(first) {
+        // `stat`: pid (comm) state ... utime stime: the fields after the name's closing parenthesis.
+        let stat = read(tid, "stat");
+        let rest: Vec<&str> =
+            stat.rsplit_once(')').map_or(Vec::new(), |(_, r)| r.split_whitespace().collect());
+        let state = rest.first().copied().unwrap_or("?");
+        let (utime, stime) =
+            (rest.get(11).copied().unwrap_or("?"), rest.get(12).copied().unwrap_or("?"));
+        out.push_str(&format!(
+            "  {tid} {:<16} state {state} wchan {:<24} utime {utime} stime {stime} syscall [{before}] then [{}]\n",
+            read(tid, "comm"),
+            read(tid, "wchan"),
+            read(tid, "syscall"),
+        ));
+    }
+    out
+}
+
 /// Runs test `f` in a thread of this process; whether it passed. A test still running after [`TEST_DEADLINE`] ends
 /// the process with its name: a thread cannot be stopped, and the process is the test's alone.
 fn in_a_thread(name: &str, f: fn()) -> bool {
@@ -127,6 +164,7 @@ fn in_a_thread(name: &str, f: fn()) -> bool {
     while !test.is_finished() {
         if std::time::Instant::now() >= end {
             println!("test {name} ... FAILED: still running after {TEST_DEADLINE:?}");
+            eprintln!("{}", threads_of(std::process::id()));
             std::process::exit(101);
         }
         thread::sleep(LOOK);
@@ -148,6 +186,7 @@ fn in_a_process(name: &str) -> bool {
             Ok(None) if std::time::Instant::now() < end => thread::sleep(LOOK),
             Ok(None) => {
                 println!("test {name} ... killed: still running after {TEST_DEADLINE:?}");
+                eprintln!("{}", threads_of(child.id()));
                 let _ = child.kill();
                 let _ = child.wait();
                 return false;
