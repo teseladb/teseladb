@@ -163,6 +163,25 @@ pub fn wait_sql_ready_all<N: ClientPort>(nodes: &[N]) {
     }
 }
 
+/// The fragments [`teseladb_server::sql_host::hold_fragments`] holds, let go when this drops: a test that fails while
+/// it holds them leaves no statement waiting for them (lane E2: the stop of the node then waited for that statement,
+/// 50 minutes without a word).
+pub struct HeldFragments;
+
+impl HeldFragments {
+    /// Holds the fragments that reach this process's node from now on.
+    pub fn hold() -> HeldFragments {
+        teseladb_server::sql_host::hold_fragments();
+        HeldFragments
+    }
+}
+
+impl Drop for HeldFragments {
+    fn drop(&mut self) {
+        teseladb_server::sql_host::release_fragments();
+    }
+}
+
 /// A node's data directory under the system's temporary one, removed when the test ends.
 pub struct DataDir(pub std::path::PathBuf);
 
