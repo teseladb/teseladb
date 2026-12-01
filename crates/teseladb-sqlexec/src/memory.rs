@@ -366,9 +366,12 @@ mod tests {
 
     fn catalogue() -> MemoryCatalogue {
         let schema = Rc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
-        MemoryCatalogue::default()
-            .with_table("t", Rc::clone(&schema), vec![], vec![])
-            .with_table("b", schema, vec![], vec![])
+        MemoryCatalogue::default().with_table("t", Rc::clone(&schema), vec![], vec![]).with_table(
+            "b",
+            schema,
+            vec![],
+            vec![],
+        )
     }
 
     /// The error of planning `sql` outside a statement and inside one: both must be the same.
