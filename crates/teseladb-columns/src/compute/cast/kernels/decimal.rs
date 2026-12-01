@@ -509,34 +509,6 @@ where
     Ok(Rc::new(array.with_precision_and_scale(output_precision, output_scale)?))
 }
 
-/// Parses the given string as a decimal with the given scale, returning the
-/// unscaled representation in the decimal type's native integer (e.g. `i32`
-/// for `Decimal32Type`, `i256` for `Decimal256Type`).
-///
-/// Returns an error if the input is not a valid decimal string, or if the
-/// scaled and rounded value does not fit the maximum precision of the decimal
-/// type. The caller is responsible for validating the result against any
-/// smaller target precision.
-#[deprecated(since = "60.0.0", note = "Use `crate::compute::cast::parse::parse_decimal` instead")]
-pub fn parse_string_to_decimal_native<T: DecimalType>(
-    value_str: &str,
-    scale: usize,
-) -> Result<T::Native, ArrowError> {
-    let overflow = || {
-        ArrowError::InvalidArgumentError(format!(
-            "Cannot convert {value_str} to {}: Overflow",
-            T::PREFIX
-        ))
-    };
-    let scale = i8::try_from(scale).map_err(|_| overflow())?;
-    parse_decimal_checked::<T>(value_str, T::MAX_PRECISION, scale).map_err(|e| match e {
-        DecimalParseError::InvalidFormat => {
-            ArrowError::InvalidArgumentError(format!("Invalid decimal format: {value_str:?}"))
-        }
-        DecimalParseError::Overflow => overflow(),
-    })
-}
-
 pub(crate) fn generic_string_to_decimal_cast<'a, T, S>(
     from: &'a S,
     precision: u8,
@@ -941,29 +913,6 @@ mod tests {
         assert_eq!(single_float_to_decimal::<Decimal32Type>(999_999_999.0, 1.0), Some(999_999_999),);
         assert_eq!(single_float_to_decimal::<Decimal32Type>(12.345, 100.0), Some(1235));
         assert_eq!(single_float_to_decimal::<Decimal32Type>(f64::MAX, 1.0), None);
-    }
-
-    #[test]
-    #[expect(deprecated)]
-    fn test_parse_string_to_decimal_native() {
-        assert_eq!(parse_string_to_decimal_native::<Decimal128Type>("123.456", 2).unwrap(), 12346);
-        // The value is checked against the maximum precision of the type, not
-        // against any target precision
-        assert_eq!(
-            parse_string_to_decimal_native::<Decimal128Type>(&"9".repeat(38), 0).unwrap(),
-            10_i128.pow(38) - 1
-        );
-        assert!(
-            parse_string_to_decimal_native::<Decimal128Type>(&i128::MAX.to_string(), 0).is_err()
-        );
-        assert_eq!(
-            parse_string_to_decimal_native::<Decimal128Type>("abc", 2).unwrap_err().to_string(),
-            "Invalid argument error: Invalid decimal format: \"abc\""
-        );
-        assert_eq!(
-            parse_string_to_decimal_native::<Decimal32Type>("1", 10).unwrap_err().to_string(),
-            "Invalid argument error: Cannot convert 1 to Decimal32: Overflow"
-        );
     }
 
     #[test]

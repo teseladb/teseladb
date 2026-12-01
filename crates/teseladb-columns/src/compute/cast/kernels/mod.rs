@@ -83,9 +83,9 @@ use crate::data::transform::MutableArrayData;
 use crate::num::{NumCast, ToPrimitive, cast::AsPrimitive};
 use crate::schema::*;
 
-pub use decimal::{DecimalCast, float_to_decimal, float_to_decimal_opt, rescale_decimal};
 #[expect(deprecated)]
-pub use decimal::{parse_string_to_decimal_native, single_float_to_decimal};
+pub use decimal::single_float_to_decimal;
+pub use decimal::{DecimalCast, float_to_decimal, float_to_decimal_opt, rescale_decimal};
 pub use string::cast_single_string_to_boolean_default;
 
 /// Integers below 2^53 convert to an `f64` exactly.
@@ -10554,6 +10554,27 @@ mod tests {
 
         let strict = CastOptions { safe: false, ..Default::default() };
         assert!(cast_with_options(&dictionary, &Utf8View, &strict).is_err());
+    }
+
+    #[test]
+    fn decimals_cast_to_wider_and_narrower_native_types() {
+        let narrow = Decimal32Array::from(vec![123, -5]).with_precision_and_scale(5, 2).unwrap();
+        let wider = cast(&narrow, &Decimal64(10, 4)).unwrap();
+        let expected =
+            Decimal64Array::from(vec![12300, -500]).with_precision_and_scale(10, 4).unwrap();
+        assert_eq!(wider.as_primitive::<Decimal64Type>(), &expected);
+
+        let wide = Decimal256Array::from(vec![i256::from_i128(12345), i256::from_i128(-7)])
+            .with_precision_and_scale(20, 2)
+            .unwrap();
+        // One digit fewer rounds half away from zero.
+        let to_32 = cast(&wide, &Decimal32(9, 1)).unwrap();
+        let expected = Decimal32Array::from(vec![1235, -1]).with_precision_and_scale(9, 1).unwrap();
+        assert_eq!(to_32.as_primitive::<Decimal32Type>(), &expected);
+        let to_64 = cast(&wide, &Decimal64(18, 2)).unwrap();
+        let expected =
+            Decimal64Array::from(vec![12345, -7]).with_precision_and_scale(18, 2).unwrap();
+        assert_eq!(to_64.as_primitive::<Decimal64Type>(), &expected);
     }
 
     fn int_item() -> FieldRef {
