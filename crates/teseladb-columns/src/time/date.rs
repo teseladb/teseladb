@@ -529,3 +529,49 @@ impl Datelike for NaiveDate {
         NaiveDate::num_days_from_ce(self)
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use super::{Datelike, Day, NaiveDate};
+
+    /// The day number of a date of the calendar.
+    fn number(year: i32, month: u32, day: u32) -> i64 {
+        let date = NaiveDate::from_ymd_opt(year, month, day).expect("a date of the calendar");
+        i64::from(date.to_epoch_days())
+    }
+
+    fn number_of(day: Option<Day>) -> Option<i64> {
+        day.map(|day| day.0)
+    }
+
+    #[test]
+    fn a_day_moves_to_another_year_month_or_day_only_when_the_calendar_has_it() {
+        let leap_day = Day(number(2024, 2, 29));
+        assert_eq!(number_of(leap_day.with_year(2028)), Some(number(2028, 2, 29)));
+        assert_eq!(number_of(leap_day.with_year(2023)), None);
+        assert_eq!(number_of(leap_day.with_month(3)), Some(number(2024, 3, 29)));
+        assert_eq!(number_of(leap_day.with_month(0)), None);
+        assert_eq!(number_of(leap_day.with_month(13)), None);
+        assert_eq!(number_of(leap_day.with_day(1)), Some(number(2024, 2, 1)));
+        assert_eq!(number_of(leap_day.with_day(0)), None);
+        assert_eq!(number_of(leap_day.with_day(30)), None);
+        assert_eq!(number_of(leap_day.with_month0(0)), Some(number(2024, 1, 29)));
+        assert_eq!(number_of(leap_day.with_day0(u32::MAX)), None);
+    }
+
+    #[test]
+    fn a_day_moves_to_another_day_of_its_year_only_when_the_year_has_it() {
+        let common_year = Day(number(2023, 6, 1));
+        assert_eq!(number_of(common_year.with_ordinal(1)), Some(number(2023, 1, 1)));
+        assert_eq!(number_of(common_year.with_ordinal(365)), Some(number(2023, 12, 31)));
+        assert_eq!(number_of(common_year.with_ordinal(366)), None);
+        assert_eq!(number_of(common_year.with_ordinal(0)), None);
+    }
+
+    #[test]
+    fn a_day_counts_its_days_from_the_common_era() {
+        assert_eq!(Day(0).num_days_from_ce(), NaiveDate::EPOCH.num_days_from_ce());
+        assert_eq!(Day(number(1, 1, 1)).num_days_from_ce(), 1);
+    }
+}
