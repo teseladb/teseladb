@@ -569,7 +569,8 @@ mod tests {
     fn counting_each_node_keeps_the_numbers_of_the_nodes_already_counted() {
         let stats = Rc::new(PlanStats::default());
         let mut root = tree(2).counted_each(&stats);
-        let mut driver = Driver::with_units(&env(), u64::MAX);
+        let env = env();
+        let mut driver = Driver::with_units(&env, u64::MAX);
         let rows: usize =
             driver.run(&mut root).expect("rows").iter().map(RecordBatch::num_rows).sum();
         assert_eq!(rows, 2);
