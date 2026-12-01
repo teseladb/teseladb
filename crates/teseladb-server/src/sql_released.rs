@@ -74,6 +74,74 @@ pub fn archive_row_groups() -> (u64, u64, u64) {
     )
 }
 
+/// Why a piece of a fragment over released windows, or a row group of its files, was not answered from statistics
+/// (025 T240): what a node's test prints when no row group is answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// The coordinator did not let the fragment answer from statistics (`FragmentSpec::statistics`).
+    NotLetByCoordinator,
+    /// The piece reads at no mark.
+    NoMark,
+    /// The piece reads a replica.
+    Replica,
+    /// The fragment is not only a count, or only `min` and `max`, without filter, projection or limit.
+    Shape,
+    /// The fragment reads a column its `min` and `max` do not name.
+    Columns,
+    /// A dynamic filter applies to the piece.
+    DynamicFilters,
+    /// A row group's footer rows do not add up to its manifest entry's rows.
+    Rows,
+    /// A row group is not taken whole by the read, or its statistics are not exact.
+    Group,
+    /// A row group's answer is not of the output's types.
+    Batch,
+    /// The local side may hold a key of the row group (or too many local keys lie inside it).
+    Local,
+    /// On the coordinator: the statement may not answer from statistics (a client's mark, a read concern or a read
+    /// of replicas, or a transaction of this node not resolved over the collection).
+    Placement,
+    /// On the coordinator: the fragment's shape after planning is not one statistics answer.
+    CoordinatorShape,
+}
+
+impl Refused {
+    /// Every reason, in the order of [`statistics_refused`].
+    pub const ALL: [Refused; 12] = [
+        Refused::NotLetByCoordinator,
+        Refused::NoMark,
+        Refused::Replica,
+        Refused::Shape,
+        Refused::Columns,
+        Refused::DynamicFilters,
+        Refused::Rows,
+        Refused::Group,
+        Refused::Batch,
+        Refused::Local,
+        Refused::Placement,
+        Refused::CoordinatorShape,
+    ];
+}
+
+/// The refusals of this process, by [`Refused`] in order.
+static REFUSED: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+
+/// Counts `why` and gives `None`, for a caller that returns no statistics.
+pub(crate) fn refuse<T>(why: Refused) -> Option<T> {
+    note_refused(why, 1);
+    None
+}
+
+fn note_refused(why: Refused, n: u64) {
+    REFUSED[why as usize].fetch_add(n, Ordering::Relaxed);
+}
+
+/// What this process refused to answer from the statistics of released files, by reason, since it started.
+#[must_use]
+pub fn statistics_refused() -> Vec<(Refused, u64)> {
+    Refused::ALL.iter().map(|&r| (r, REFUSED[r as usize].load(Ordering::Relaxed))).collect()
+}
+
 /// `a` and `b` together, `None` when they share no key; an empty end is no end.
 fn clip(a: &Span, (start, end): (&[u8], &[u8])) -> Option<Span> {
     let from = if a.0.as_slice() >= start { a.0.clone() } else { start.to_vec() };
@@ -639,6 +707,10 @@ impl ArchiveFetch {
         let pruned = stats.row_groups_pruned + stats.row_groups_bloom;
         GROUPS_PRUNED.fetch_add(pruned as u64, Ordering::Relaxed);
         FILES_PRUNED.fetch_add(self.files_pruned, Ordering::Relaxed);
+        note_refused(Refused::Rows, stats.refused_rows as u64);
+        note_refused(Refused::Group, stats.refused_group as u64);
+        note_refused(Refused::Batch, stats.refused_batch as u64);
+        note_refused(Refused::Local, stats.refused_local as u64);
     }
 }
 

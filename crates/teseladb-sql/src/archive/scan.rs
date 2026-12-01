@@ -67,6 +67,16 @@ pub struct ArchiveScanStats {
     pub pages_pruned: usize,
     /// Row groups answered from their statistics instead of read ([`ArchiveStatistics`]).
     pub row_groups_answered: usize,
+    /// Row groups a scan with statistics read instead of answering, by why: the footer's rows do not add up to the
+    /// manifest's (or the manifest names none), the group is not taken whole or its statistics are not exact, its
+    /// answer is not of the output's types, or the local side may hold one of its keys.
+    pub refused_rows: usize,
+    /// See [`ArchiveScanStats::refused_rows`].
+    pub refused_group: usize,
+    /// See [`ArchiveScanStats::refused_rows`].
+    pub refused_batch: usize,
+    /// See [`ArchiveScanStats::refused_rows`].
+    pub refused_local: usize,
     /// Bytes asked for.
     pub bytes_read: u64,
 }
@@ -307,6 +317,23 @@ impl ArchiveScan {
         }
         group_answer(metadata, schema, group, file, &statistics.columns, &statistics.rewritten)
     }
+
+    /// Counts why a row group of a scan with statistics and no filter was read instead of answered.
+    fn note_refused(&mut self, metadata: &ParquetMetaData, answer: Option<&GroupAnswer>) {
+        if self.statistics.is_none() || self.prefilter.is_some() {
+            return;
+        }
+        let rows: Option<u64> = metadata
+            .row_groups()
+            .iter()
+            .try_fold(0_u64, |sum, g| sum.checked_add(u64::try_from(g.num_rows()).ok()?));
+        let file_rows = self.current.as_ref().and_then(|f| f.rows);
+        match answer {
+            _ if rows.is_none() || rows != file_rows => self.stats.refused_rows += 1,
+            None => self.stats.refused_group += 1,
+            Some(_) => self.stats.refused_batch += 1,
+        }
+    }
     /// A scan of `files` of a table with `table` (`_id` first, `_doc` last) for the columns `projection` (indexes
     /// into it; none is all), which may skip what `prefilter` (the scan's filter on the documents) rules out.
     pub fn new(
@@ -413,9 +440,14 @@ impl ArchiveScan {
             let keys_meet = key_bounds_meet(&keys, &file.keys);
             let filter_meets = self.prefilter.as_ref().is_none_or(|f| prune(f, &bounds));
             let answer = match keys_meet && filter_meets {
-                true => self
-                    .answered(&metadata, &schema, group)
-                    .and_then(|answer| self.answer_batch(&answer).map(|batch| (answer, batch))),
+                true => {
+                    let found = self.answered(&metadata, &schema, group);
+                    let batch = found.as_ref().and_then(|answer| self.answer_batch(answer));
+                    if batch.is_none() {
+                        self.note_refused(&metadata, found.as_ref());
+                    }
+                    found.zip(batch)
+                }
                 false => None,
             };
             if !(keys_meet && filter_meets) {
@@ -431,6 +463,7 @@ impl ArchiveScan {
                 } else {
                     // Too many local keys inside, or no filter: it is read, its rows of the keys the local side
                     // gives left out.
+                    self.stats.refused_local += 1;
                     groups.push(group);
                 }
             } else {
@@ -717,6 +750,7 @@ impl ArchiveScan {
                         let filter = Sbbf::from_bytes(&bytes.remove(0)).map_err(corrupt)?;
                         // A local key the filter may hold sends the group to be read; none: answered.
                         if check.local.iter().any(|key| filter.check(key.as_slice())) {
+                            self.stats.refused_local += 1;
                             groups.push(check.answer.group);
                         } else {
                             self.answer_group(check.answer, check.batch);

@@ -105,7 +105,10 @@ pub(super) fn piece_reader(
     let schema = read_schema(spec)?;
     let table = table_of(spec);
     let statistics = archive_statistics_of(spec, &schema, backend.sql_read_mark().is_some())
-        .filter(|_| filters.is_empty());
+        .and_then(|s| match filters.is_empty() {
+            true => Some(s),
+            false => crate::sql_released::refuse(crate::sql_released::Refused::DynamicFilters),
+        });
     if schema.fields().is_empty() {
         // A range whose collection released windows: its local side, then the files the read takes (025 FR-064).
         // No column is read, so no filter rules out a file.
@@ -219,13 +222,28 @@ fn archive_statistics_of(
     schema: &SchemaRef,
     at_mark: bool,
 ) -> Option<teseladb_sql::archive::ArchiveStatistics> {
-    if !at_mark || spec.statement.replica.is_some() {
+    use crate::sql_released::{Refused, refuse};
+    if !spec.archive {
         return None;
     }
-    let shape = teseladb_sqlexec::statistics::archive_statistics(spec)?;
+    if !spec.statistics {
+        return refuse(Refused::NotLetByCoordinator);
+    }
+    if !at_mark {
+        return refuse(Refused::NoMark);
+    }
+    if spec.statement.replica.is_some() {
+        return refuse(Refused::Replica);
+    }
+    let Some(shape) = teseladb_sqlexec::statistics::archive_statistics(spec) else {
+        return refuse(Refused::Shape);
+    };
     let columns = shape.columns();
     let fits = schema.fields().iter().all(|field| columns.contains(field.name()));
-    fits.then(|| teseladb_sql::archive::ArchiveStatistics {
+    if !fits {
+        return refuse(Refused::Columns);
+    }
+    Some(teseladb_sql::archive::ArchiveStatistics {
         columns,
         ..teseladb_sql::archive::ArchiveStatistics::default()
     })

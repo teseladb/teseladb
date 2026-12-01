@@ -97,8 +97,13 @@ impl Hub {
                         || teseladb_sqlexec::statistics::bounds_only(&fragment).is_some())
             }
             true => {
-                place.archive_statistics
-                    && teseladb_sqlexec::statistics::archive_shape(&fragment).is_some()
+                use crate::sql_released::{Refused, refuse};
+                let shape = teseladb_sqlexec::statistics::archive_shape(&fragment).is_some();
+                match (place.archive_statistics, shape) {
+                    (true, true) => true,
+                    (false, _) => refuse::<()>(Refused::Placement).is_some(),
+                    (true, false) => refuse::<()>(Refused::CoordinatorShape).is_some(),
+                }
             }
         };
         // A probe side of a join with a broadcast build side sends to the partition on its own core.
