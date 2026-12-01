@@ -264,7 +264,12 @@ impl LevelInfoBuilder {
                 Self::try_new(field, parent_ctx, &flat)
             }
             DataType::Struct(_) => {
-                let DataType::Struct(children) = field.data_type() else { unreachable!() };
+                // `types_compatible` passed and the field's type is logical (no dictionary or run ends), so
+                // a struct array has a struct field.
+                let children = match field.data_type() {
+                    DataType::Struct(children) => children,
+                    other => unreachable!("a struct array of field type {other}"),
+                };
                 let array = array.as_struct();
                 let def_level = match is_nullable {
                     true => parent_ctx.def_level + 1,
@@ -287,14 +292,15 @@ impl LevelInfoBuilder {
             | DataType::FixedSizeList(_, _)
             | DataType::ListView(_)
             | DataType::LargeListView(_) => {
-                let (DataType::List(child)
-                | DataType::LargeList(child)
-                | DataType::Map(child, _)
-                | DataType::FixedSizeList(child, _)
-                | DataType::ListView(child)
-                | DataType::LargeListView(child)) = field.data_type()
-                else {
-                    unreachable!()
+                // As for structs, a list array has a field of the same list type.
+                let child = match field.data_type() {
+                    DataType::List(child)
+                    | DataType::LargeList(child)
+                    | DataType::Map(child, _)
+                    | DataType::FixedSizeList(child, _)
+                    | DataType::ListView(child)
+                    | DataType::LargeListView(child) => child,
+                    other => unreachable!("a list array of field type {other}"),
                 };
                 let def_level = match is_nullable {
                     true => parent_ctx.def_level + 2,
@@ -1291,6 +1297,24 @@ mod tests {
     use teseladb_columns::compute::cast::display::array_value_to_string;
     use teseladb_columns::data::{ArrayData, ArrayDataBuilder};
     use teseladb_columns::schema::{Fields, Schema};
+
+    /// A dictionary whose values are a struct, in a required field, is written as the struct its keys pick:
+    /// one leaf per struct field, with the values in key order.
+    #[test]
+    fn a_dictionary_of_structs_is_written_as_the_structs_its_keys_pick() {
+        let child = Rc::new(Field::new("a", DataType::Int32, false));
+        let values =
+            StructArray::from(vec![(child, Rc::new(Int32Array::from(vec![10, 20])) as ArrayRef)]);
+        let keys = Int32Array::from(vec![1, 0, 1]);
+        let dictionary = DictionaryArray::<Int32Type>::try_new(keys, Rc::new(values)).unwrap();
+        let field = Field::new("d", dictionary.data_type().clone(), false);
+        let array: ArrayRef = Rc::new(dictionary);
+        let levels = calculate_array_levels(&array, &field).unwrap();
+        assert_eq!(levels.len(), 1);
+        assert_eq!(levels[0].non_null_indices(), [0, 1, 2]);
+        let leaf = levels[0].array().as_primitive::<Int32Type>();
+        assert_eq!(leaf.values().to_vec(), [20, 10, 20]);
+    }
 
     #[test]
     fn test_calculate_array_levels_twitter_example() {
