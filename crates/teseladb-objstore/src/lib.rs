@@ -4,6 +4,7 @@
 //! the connection, its TLS and the clock are the caller's (`teseladb-io` through the server),
 //! so nothing here opens a socket or a file or reads the time (025 FR-006).
 #![forbid(unsafe_code)]
+#![cfg_attr(coverage, feature(coverage_attribute))]
 
 pub mod client;
 pub mod local;
