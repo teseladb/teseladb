@@ -371,7 +371,11 @@ fn sql_over_released_windows_reads_what_the_mql_reads_read() {
     let (read_after, answered_after, _) = teseladb_server::sql_released::archive_row_groups();
     assert!(read_after > read_before, "the fragments read row groups of the files");
     // `count(*)`, `min` and `max` take the row groups no local key reaches from their statistics.
-    assert!(answered_after > answered_before, "no row group answered from its statistics");
+    assert!(
+        answered_after > answered_before,
+        "no row group answered from its statistics; refused by reason: {:?}",
+        teseladb_server::sql_released::statistics_refused()
+    );
 
     // FR-067: a filter no file's manifest bounds can meet opens no file; the answer is still the MQL read's (the
     // local documents only), and EXPLAIN ANALYZE counts the files left out.
