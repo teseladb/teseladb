@@ -2162,7 +2162,12 @@ mod tests {
                 .unwrap();
             let decoded = get_arrow_schema_from_metadata(encoded).unwrap();
             let DataType::Map(entries, _) = decoded.field(0).data_type() else { unreachable!() };
-            let DataType::Struct(fields) = entries.data_type() else { unreachable!() };
+            let fields = match entries.data_type() {
+                DataType::Struct(fields) => fields,
+                _ => {
+                    unreachable!()
+                }
+            };
             assert!(!fields[0].is_nullable());
             assert!(fields[1].is_nullable());
             if let DataType::Struct(members) = fields[0].data_type() {
@@ -2257,8 +2262,11 @@ mod tests {
             .as_deref()
             .unwrap();
         let decoded = get_arrow_schema_from_metadata(encoded).unwrap();
-        let DataType::Struct(children) = decoded.field(0).data_type() else {
-            panic!("nested dictionary not erased")
+        let children = match decoded.field(0).data_type() {
+            DataType::Struct(children) => children,
+            _ => {
+                panic!("nested dictionary not erased")
+            }
         };
         assert_eq!(children[0].name(), "child");
         assert_eq!(children[0].data_type(), &DataType::Int32);

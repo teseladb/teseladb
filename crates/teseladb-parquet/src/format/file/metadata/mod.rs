@@ -1655,8 +1655,11 @@ mod tests {
         let row_group_meta = RowGroupMetaData::builder(schema_descr).build();
 
         assert!(row_group_meta.is_err());
-        if let Err(e) = row_group_meta {
-            assert_eq!(format!("{e}"), "Parquet error: Column length mismatch: 2 != 0");
+        match row_group_meta {
+            Err(e) => {
+                assert_eq!(format!("{e}"), "Parquet error: Column length mismatch: 2 != 0");
+            }
+            Ok(_) => panic!("expected an error"),
         }
     }
 
@@ -1955,8 +1958,11 @@ mod tests {
         column_index.append(false, vec![1u8], vec![2u8, 3u8], 4, None);
         let column_index = column_index.build().unwrap();
         {
-            let ColumnIndexMetaData::BOOLEAN(_) = column_index else {
-                panic!("wrong type of column index")
+            let _ = match column_index {
+                ColumnIndexMetaData::BOOLEAN(_) => _,
+                _ => {
+                    panic!("wrong type of column index")
+                }
             };
         }
 

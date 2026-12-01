@@ -812,8 +812,11 @@ mod tests {
 
         let converted = convert_schema(&schema, ProjectionMask::all(), None)?.unwrap();
 
-        let DataType::Struct(schema_fields) = &converted.arrow_type else {
-            panic!("Expected struct from convert_schema");
+        let schema_fields = match &converted.arrow_type {
+            DataType::Struct(schema_fields) => schema_fields,
+            _ => {
+                panic!("Expected struct from convert_schema");
+            }
         };
 
         // Should be able to convert the same thing
@@ -837,8 +840,11 @@ mod tests {
 
         let converted = convert_schema(&schema, ProjectionMask::all(), None)?.unwrap();
 
-        let DataType::Struct(schema_fields) = &converted.arrow_type else {
-            panic!("Expected struct from convert_schema");
+        let schema_fields = match &converted.arrow_type {
+            DataType::Struct(schema_fields) => schema_fields,
+            _ => {
+                panic!("Expected struct from convert_schema");
+            }
         };
 
         assert_eq!(schema_fields, &expected_fields);
@@ -1112,8 +1118,11 @@ mod tests {
 
         let converted = convert_schema(&schema, ProjectionMask::all(), None)?.unwrap();
 
-        let DataType::Struct(schema_fields) = &converted.arrow_type else {
-            panic!("Expected struct from convert_schema");
+        let schema_fields = match &converted.arrow_type {
+            DataType::Struct(schema_fields) => schema_fields,
+            _ => {
+                panic!("Expected struct from convert_schema");
+            }
         };
 
         assert_eq!(schema_fields.len(), 1);
@@ -1150,8 +1159,11 @@ mod tests {
 
         let converted = convert_schema(&schema, ProjectionMask::all(), None)?.unwrap();
 
-        let DataType::Struct(schema_fields) = &converted.arrow_type else {
-            panic!("Expected struct from convert_schema");
+        let schema_fields = match &converted.arrow_type {
+            DataType::Struct(schema_fields) => schema_fields,
+            _ => {
+                panic!("Expected struct from convert_schema");
+            }
         };
 
         assert_eq!(schema_fields.len(), 1);
@@ -1208,8 +1220,11 @@ mod tests {
 
         let converted = convert_schema(&schema, ProjectionMask::all(), None)?.unwrap();
 
-        let DataType::Struct(schema_fields) = &converted.arrow_type else {
-            panic!("Expected struct from convert_schema");
+        let schema_fields = match &converted.arrow_type {
+            DataType::Struct(schema_fields) => schema_fields,
+            _ => {
+                panic!("Expected struct from convert_schema");
+            }
         };
 
         assert_eq!(schema_fields.len(), 1);
@@ -1293,8 +1308,11 @@ mod tests {
 
         let converted = convert_schema(&schema, ProjectionMask::all(), None)?.unwrap();
 
-        let DataType::Struct(schema_fields) = &converted.arrow_type else {
-            panic!("Expected struct from convert_schema");
+        let schema_fields = match &converted.arrow_type {
+            DataType::Struct(schema_fields) => schema_fields,
+            _ => {
+                panic!("Expected struct from convert_schema");
+            }
         };
 
         assert_eq!(schema_fields.len(), 1);
@@ -1330,8 +1348,11 @@ message schema {
 
         let converted = convert_schema(&schema, ProjectionMask::all(), None)?.unwrap();
 
-        let DataType::Struct(schema_fields) = &converted.arrow_type else {
-            panic!("Expected struct from convert_schema");
+        let schema_fields = match &converted.arrow_type {
+            DataType::Struct(schema_fields) => schema_fields,
+            _ => {
+                panic!("Expected struct from convert_schema");
+            }
         };
 
         assert_eq!(schema_fields.len(), 1);

@@ -106,8 +106,11 @@ fn row_group_plan_replaces_local_configuration() {
     plan.set_row_group_selections(vec![RowGroupSelection::new(0, None)]);
     plan.set_row_group_selections(vec![RowGroupSelection::new(1, None)]);
 
-    let RowGroupPlan::PerRowGroup(row_groups) = plan else {
-        panic!("expected per-row-group plan");
+    let row_groups = match plan {
+        RowGroupPlan::PerRowGroup(row_groups) => row_groups,
+        _ => {
+            panic!("expected per-row-group plan");
+        }
     };
     assert_eq!(row_groups, vec![RowGroupSelection::new(1, None)]);
 }

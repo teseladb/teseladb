@@ -1545,11 +1545,14 @@ mod tests {
             .with_logical_type(Some(LogicalType::integer(8, true)))
             .build();
         assert!(result.is_err());
-        if let Err(e) = result {
-            assert_eq!(
-                format!("{e}"),
-                "Parquet error: Cannot annotate Integer(IntType { bit_width: 8, is_signed: true }) from INT64 for field 'foo'"
-            );
+        match result {
+            Err(e) => {
+                assert_eq!(
+                    format!("{e}"),
+                    "Parquet error: Cannot annotate Integer(IntType { bit_width: 8, is_signed: true }) from INT64 for field 'foo'"
+                );
+            }
+            Ok(_) => panic!("expected an error"),
         }
 
         // Test illegal inputs with converted type
@@ -1558,11 +1561,14 @@ mod tests {
             .with_converted_type(ConvertedType::BSON)
             .build();
         assert!(result.is_err());
-        if let Err(e) = result {
-            assert_eq!(
-                format!("{e}"),
-                "Parquet error: BSON cannot annotate field 'foo' because it is not a BYTE_ARRAY field"
-            );
+        match result {
+            Err(e) => {
+                assert_eq!(
+                    format!("{e}"),
+                    "Parquet error: BSON cannot annotate field 'foo' because it is not a BYTE_ARRAY field"
+                );
+            }
+            Ok(_) => panic!("expected an error"),
         }
 
         result = Type::primitive_type_builder("foo", PhysicalType::INT96)
@@ -1572,11 +1578,14 @@ mod tests {
             .with_scale(-1)
             .build();
         assert!(result.is_err());
-        if let Err(e) = result {
-            assert_eq!(
-                format!("{e}"),
-                "Parquet error: DECIMAL can only annotate INT32, INT64, BYTE_ARRAY and FIXED_LEN_BYTE_ARRAY"
-            );
+        match result {
+            Err(e) => {
+                assert_eq!(
+                    format!("{e}"),
+                    "Parquet error: DECIMAL can only annotate INT32, INT64, BYTE_ARRAY and FIXED_LEN_BYTE_ARRAY"
+                );
+            }
+            Ok(_) => panic!("expected an error"),
         }
 
         result = Type::primitive_type_builder("foo", PhysicalType::BYTE_ARRAY)
@@ -1586,11 +1595,14 @@ mod tests {
             .with_scale(-1)
             .build();
         assert!(result.is_err());
-        if let Err(e) = result {
-            assert_eq!(
-                format!("{e}"),
-                "Parquet error: DECIMAL logical type scale 32 must match self.scale -1 for field 'foo'"
-            );
+        match result {
+            Err(e) => {
+                assert_eq!(
+                    format!("{e}"),
+                    "Parquet error: DECIMAL logical type scale 32 must match self.scale -1 for field 'foo'"
+                );
+            }
+            Ok(_) => panic!("expected an error"),
         }
 
         result = Type::primitive_type_builder("foo", PhysicalType::BYTE_ARRAY)
@@ -1600,8 +1612,11 @@ mod tests {
             .with_scale(-1)
             .build();
         assert!(result.is_err());
-        if let Err(e) = result {
-            assert_eq!(format!("{e}"), "Parquet error: Invalid DECIMAL precision: -1");
+        match result {
+            Err(e) => {
+                assert_eq!(format!("{e}"), "Parquet error: Invalid DECIMAL precision: -1");
+            }
+            Ok(_) => panic!("expected an error"),
         }
 
         result = Type::primitive_type_builder("foo", PhysicalType::BYTE_ARRAY)
@@ -1611,8 +1626,11 @@ mod tests {
             .with_scale(-1)
             .build();
         assert!(result.is_err());
-        if let Err(e) = result {
-            assert_eq!(format!("{e}"), "Parquet error: Invalid DECIMAL precision: 0");
+        match result {
+            Err(e) => {
+                assert_eq!(format!("{e}"), "Parquet error: Invalid DECIMAL precision: 0");
+            }
+            Ok(_) => panic!("expected an error"),
         }
 
         result = Type::primitive_type_builder("foo", PhysicalType::BYTE_ARRAY)
@@ -1622,8 +1640,11 @@ mod tests {
             .with_scale(-1)
             .build();
         assert!(result.is_err());
-        if let Err(e) = result {
-            assert_eq!(format!("{e}"), "Parquet error: Invalid DECIMAL scale: -1");
+        match result {
+            Err(e) => {
+                assert_eq!(format!("{e}"), "Parquet error: Invalid DECIMAL scale: -1");
+            }
+            Ok(_) => panic!("expected an error"),
         }
 
         result = Type::primitive_type_builder("foo", PhysicalType::BYTE_ARRAY)
@@ -1633,11 +1654,14 @@ mod tests {
             .with_scale(2)
             .build();
         assert!(result.is_err());
-        if let Err(e) = result {
-            assert_eq!(
-                format!("{e}"),
-                "Parquet error: Invalid DECIMAL: scale (2) cannot be greater than precision (1)"
-            );
+        match result {
+            Err(e) => {
+                assert_eq!(
+                    format!("{e}"),
+                    "Parquet error: Invalid DECIMAL: scale (2) cannot be greater than precision (1)"
+                );
+            }
+            Ok(_) => panic!("expected an error"),
         }
 
         // It is OK if precision == scale
@@ -1656,11 +1680,14 @@ mod tests {
             .with_scale(2)
             .build();
         assert!(result.is_err());
-        if let Err(e) = result {
-            assert_eq!(
-                format!("{e}"),
-                "Parquet error: Cannot represent INT32 as DECIMAL with precision 18"
-            );
+        match result {
+            Err(e) => {
+                assert_eq!(
+                    format!("{e}"),
+                    "Parquet error: Cannot represent INT32 as DECIMAL with precision 18"
+                );
+            }
+            Ok(_) => panic!("expected an error"),
         }
 
         result = Type::primitive_type_builder("foo", PhysicalType::INT64)
@@ -1670,11 +1697,14 @@ mod tests {
             .with_scale(2)
             .build();
         assert!(result.is_err());
-        if let Err(e) = result {
-            assert_eq!(
-                format!("{e}"),
-                "Parquet error: Cannot represent INT64 as DECIMAL with precision 32"
-            );
+        match result {
+            Err(e) => {
+                assert_eq!(
+                    format!("{e}"),
+                    "Parquet error: Cannot represent INT64 as DECIMAL with precision 32"
+                );
+            }
+            Ok(_) => panic!("expected an error"),
         }
 
         result = Type::primitive_type_builder("foo", PhysicalType::FIXED_LEN_BYTE_ARRAY)
@@ -1685,11 +1715,14 @@ mod tests {
             .with_scale(2)
             .build();
         assert!(result.is_err());
-        if let Err(e) = result {
-            assert_eq!(
-                format!("{e}"),
-                "Parquet error: Cannot represent FIXED_LEN_BYTE_ARRAY as DECIMAL with length 5 and precision 12. The max precision can only be 11"
-            );
+        match result {
+            Err(e) => {
+                assert_eq!(
+                    format!("{e}"),
+                    "Parquet error: Cannot represent FIXED_LEN_BYTE_ARRAY as DECIMAL with length 5 and precision 12. The max precision can only be 11"
+                );
+            }
+            Ok(_) => panic!("expected an error"),
         }
 
         result = Type::primitive_type_builder("foo", PhysicalType::INT64)
@@ -1697,11 +1730,14 @@ mod tests {
             .with_converted_type(ConvertedType::UINT_8)
             .build();
         assert!(result.is_err());
-        if let Err(e) = result {
-            assert_eq!(
-                format!("{e}"),
-                "Parquet error: UINT_8 cannot annotate field 'foo' because it is not a INT32 field"
-            );
+        match result {
+            Err(e) => {
+                assert_eq!(
+                    format!("{e}"),
+                    "Parquet error: UINT_8 cannot annotate field 'foo' because it is not a INT32 field"
+                );
+            }
+            Ok(_) => panic!("expected an error"),
         }
 
         result = Type::primitive_type_builder("foo", PhysicalType::INT32)
@@ -1709,11 +1745,14 @@ mod tests {
             .with_converted_type(ConvertedType::TIME_MICROS)
             .build();
         assert!(result.is_err());
-        if let Err(e) = result {
-            assert_eq!(
-                format!("{e}"),
-                "Parquet error: TIME_MICROS cannot annotate field 'foo' because it is not a INT64 field"
-            );
+        match result {
+            Err(e) => {
+                assert_eq!(
+                    format!("{e}"),
+                    "Parquet error: TIME_MICROS cannot annotate field 'foo' because it is not a INT64 field"
+                );
+            }
+            Ok(_) => panic!("expected an error"),
         }
 
         result = Type::primitive_type_builder("foo", PhysicalType::BYTE_ARRAY)
@@ -1721,11 +1760,14 @@ mod tests {
             .with_converted_type(ConvertedType::INTERVAL)
             .build();
         assert!(result.is_err());
-        if let Err(e) = result {
-            assert_eq!(
-                format!("{e}"),
-                "Parquet error: INTERVAL cannot annotate field 'foo' because it is not a FIXED_LEN_BYTE_ARRAY(12) field"
-            );
+        match result {
+            Err(e) => {
+                assert_eq!(
+                    format!("{e}"),
+                    "Parquet error: INTERVAL cannot annotate field 'foo' because it is not a FIXED_LEN_BYTE_ARRAY(12) field"
+                );
+            }
+            Ok(_) => panic!("expected an error"),
         }
 
         result = Type::primitive_type_builder("foo", PhysicalType::FIXED_LEN_BYTE_ARRAY)
@@ -1734,11 +1776,14 @@ mod tests {
             .with_length(1)
             .build();
         assert!(result.is_err());
-        if let Err(e) = result {
-            assert_eq!(
-                format!("{e}"),
-                "Parquet error: INTERVAL cannot annotate field 'foo' because it is not a FIXED_LEN_BYTE_ARRAY(12) field"
-            );
+        match result {
+            Err(e) => {
+                assert_eq!(
+                    format!("{e}"),
+                    "Parquet error: INTERVAL cannot annotate field 'foo' because it is not a FIXED_LEN_BYTE_ARRAY(12) field"
+                );
+            }
+            Ok(_) => panic!("expected an error"),
         }
 
         result = Type::primitive_type_builder("foo", PhysicalType::INT32)
@@ -1746,11 +1791,14 @@ mod tests {
             .with_converted_type(ConvertedType::ENUM)
             .build();
         assert!(result.is_err());
-        if let Err(e) = result {
-            assert_eq!(
-                format!("{e}"),
-                "Parquet error: ENUM cannot annotate field 'foo' because it is not a BYTE_ARRAY field"
-            );
+        match result {
+            Err(e) => {
+                assert_eq!(
+                    format!("{e}"),
+                    "Parquet error: ENUM cannot annotate field 'foo' because it is not a BYTE_ARRAY field"
+                );
+            }
+            Ok(_) => panic!("expected an error"),
         }
 
         result = Type::primitive_type_builder("foo", PhysicalType::INT32)
@@ -1758,11 +1806,14 @@ mod tests {
             .with_converted_type(ConvertedType::MAP)
             .build();
         assert!(result.is_err());
-        if let Err(e) = result {
-            assert_eq!(
-                format!("{e}"),
-                "Parquet error: MAP cannot be applied to primitive field 'foo'"
-            );
+        match result {
+            Err(e) => {
+                assert_eq!(
+                    format!("{e}"),
+                    "Parquet error: MAP cannot be applied to primitive field 'foo'"
+                );
+            }
+            Ok(_) => panic!("expected an error"),
         }
 
         result = Type::primitive_type_builder("foo", PhysicalType::FIXED_LEN_BYTE_ARRAY)
@@ -1771,11 +1822,14 @@ mod tests {
             .with_length(-1)
             .build();
         assert!(result.is_err());
-        if let Err(e) = result {
-            assert_eq!(
-                format!("{e}"),
-                "Parquet error: Invalid FIXED_LEN_BYTE_ARRAY length: -1 for field 'foo'"
-            );
+        match result {
+            Err(e) => {
+                assert_eq!(
+                    format!("{e}"),
+                    "Parquet error: Invalid FIXED_LEN_BYTE_ARRAY length: -1 for field 'foo'"
+                );
+            }
+            Ok(_) => panic!("expected an error"),
         }
 
         result = Type::primitive_type_builder("foo", PhysicalType::FIXED_LEN_BYTE_ARRAY)
@@ -1792,11 +1846,14 @@ mod tests {
             .with_length(2)
             .build();
         assert!(result.is_err());
-        if let Err(e) = result {
-            assert_eq!(
-                format!("{e}"),
-                "Parquet error: Cannot annotate Float16 from FLOAT for field 'foo'"
-            );
+        match result {
+            Err(e) => {
+                assert_eq!(
+                    format!("{e}"),
+                    "Parquet error: Cannot annotate Float16 from FLOAT for field 'foo'"
+                );
+            }
+            Ok(_) => panic!("expected an error"),
         }
 
         // Must have length 2
@@ -1806,11 +1863,14 @@ mod tests {
             .with_length(4)
             .build();
         assert!(result.is_err());
-        if let Err(e) = result {
-            assert_eq!(
-                format!("{e}"),
-                "Parquet error: FLOAT16 cannot annotate field 'foo' because it is not a FIXED_LEN_BYTE_ARRAY(2) field"
-            );
+        match result {
+            Err(e) => {
+                assert_eq!(
+                    format!("{e}"),
+                    "Parquet error: FLOAT16 cannot annotate field 'foo' because it is not a FIXED_LEN_BYTE_ARRAY(2) field"
+                );
+            }
+            Ok(_) => panic!("expected an error"),
         }
 
         // Must have length 16
@@ -1820,11 +1880,14 @@ mod tests {
             .with_length(15)
             .build();
         assert!(result.is_err());
-        if let Err(e) = result {
-            assert_eq!(
-                format!("{e}"),
-                "Parquet error: UUID cannot annotate field 'foo' because it is not a FIXED_LEN_BYTE_ARRAY(16) field"
-            );
+        match result {
+            Err(e) => {
+                assert_eq!(
+                    format!("{e}"),
+                    "Parquet error: UUID cannot annotate field 'foo' because it is not a FIXED_LEN_BYTE_ARRAY(16) field"
+                );
+            }
+            Ok(_) => panic!("expected an error"),
         }
 
         // test unknown logical types are ok
@@ -2342,8 +2405,11 @@ mod tests {
         let schema = Rc::new(schema);
         let thrift_schema = schema_to_buf(&schema);
         assert!(thrift_schema.is_err());
-        if let Err(e) = thrift_schema {
-            assert_eq!(format!("{e}"), "Parquet error: Root schema must be Group type");
+        match thrift_schema {
+            Err(e) => {
+                assert_eq!(format!("{e}"), "Parquet error: Root schema must be Group type");
+            }
+            Ok(_) => panic!("expected an error"),
         }
     }
 

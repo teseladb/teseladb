@@ -2887,10 +2887,13 @@ mod tests {
                 {
                     let row_group_reader =
                         file_reader.get_row_group(ri).expect("Unable to read row group");
-                    if let Some(sbbf) = row_group_reader.get_column_bloom_filter(column_index) {
-                        bloom_filters.push(sbbf.clone());
-                    } else {
-                        panic!("No bloom filter for column named {file_column} found");
+                    match row_group_reader.get_column_bloom_filter(column_index) {
+                        Some(sbbf) => {
+                            bloom_filters.push(sbbf.clone());
+                        }
+                        _ => {
+                            panic!("No bloom filter for column named {file_column} found");
+                        }
                     }
                 } else {
                     panic!("No column named {file_column} found");
@@ -2957,29 +2960,33 @@ mod tests {
                 assert!(column.column_index_length().is_some());
             }
         }
-        if let Some(page_index) = file_meta_data.page_index() {
-            for rg in 0..file_meta_data.num_row_groups() {
-                for col in 0..file_meta_data.row_group(rg).num_columns() {
-                    let idx = page_index.column_index(rg, col).expect("column index should exist");
-                    assert!(idx.nan_counts().is_some());
-                    let ColumnIndexMetaData::DOUBLE(float_idx) = idx else {
-                        panic!("expected double statistics")
-                    };
-                    for i in 0..idx.num_pages() as usize {
-                        assert_eq!(float_idx.nan_count(i), Some(10));
-                        assert_eq!(
-                            f64::NAN.total_cmp(float_idx.min_value(i).unwrap()),
-                            Ordering::Equal
-                        );
-                        assert_eq!(
-                            f64::NAN.total_cmp(float_idx.max_value(i).unwrap()),
-                            Ordering::Equal
-                        );
+        match file_meta_data.page_index() {
+            Some(page_index) => {
+                for rg in 0..file_meta_data.num_row_groups() {
+                    for col in 0..file_meta_data.row_group(rg).num_columns() {
+                        let idx =
+                            page_index.column_index(rg, col).expect("column index should exist");
+                        assert!(idx.nan_counts().is_some());
+                        let ColumnIndexMetaData::DOUBLE(float_idx) = idx else {
+                            panic!("expected double statistics")
+                        };
+                        for i in 0..idx.num_pages() as usize {
+                            assert_eq!(float_idx.nan_count(i), Some(10));
+                            assert_eq!(
+                                f64::NAN.total_cmp(float_idx.min_value(i).unwrap()),
+                                Ordering::Equal
+                            );
+                            assert_eq!(
+                                f64::NAN.total_cmp(float_idx.max_value(i).unwrap()),
+                                Ordering::Equal
+                            );
+                        }
                     }
                 }
             }
-        } else {
-            panic!("page index should be present");
+            _ => {
+                panic!("page index should be present");
+            }
         }
     }
 
@@ -3369,11 +3376,20 @@ mod tests {
                 row_offset += column.num_values() as usize;
 
                 let stats = column.statistics().unwrap();
-                if let Statistics::Int32(stats) = stats {
-                    assert_eq!(*stats.min_opt().unwrap() as u32, *src_slice.iter().min().unwrap());
-                    assert_eq!(*stats.max_opt().unwrap() as u32, *src_slice.iter().max().unwrap());
-                } else {
-                    panic!("Statistics::Int32 missing")
+                match stats {
+                    Statistics::Int32(stats) => {
+                        assert_eq!(
+                            *stats.min_opt().unwrap() as u32,
+                            *src_slice.iter().min().unwrap()
+                        );
+                        assert_eq!(
+                            *stats.max_opt().unwrap() as u32,
+                            *src_slice.iter().max().unwrap()
+                        );
+                    }
+                    _ => {
+                        panic!("Statistics::Int32 missing")
+                    }
                 }
             }
         }
@@ -3409,11 +3425,20 @@ mod tests {
                 row_offset += column.num_values() as usize;
 
                 let stats = column.statistics().unwrap();
-                if let Statistics::Int64(stats) = stats {
-                    assert_eq!(*stats.min_opt().unwrap() as u64, *src_slice.iter().min().unwrap());
-                    assert_eq!(*stats.max_opt().unwrap() as u64, *src_slice.iter().max().unwrap());
-                } else {
-                    panic!("Statistics::Int64 missing")
+                match stats {
+                    Statistics::Int64(stats) => {
+                        assert_eq!(
+                            *stats.min_opt().unwrap() as u64,
+                            *src_slice.iter().min().unwrap()
+                        );
+                        assert_eq!(
+                            *stats.max_opt().unwrap() as u64,
+                            *src_slice.iter().max().unwrap()
+                        );
+                    }
+                    _ => {
+                        panic!("Statistics::Int64 missing")
+                    }
                 }
             }
         }
@@ -3742,14 +3767,17 @@ mod tests {
         let b_col = row_group.metadata().column(1);
 
         // Column chunk of column "a" should have chunk level statistics
-        if let Statistics::ByteArray(byte_array_stats) = a_col.statistics().unwrap() {
-            let min = byte_array_stats.min_opt().unwrap();
-            let max = byte_array_stats.max_opt().unwrap();
+        match a_col.statistics().unwrap() {
+            Statistics::ByteArray(byte_array_stats) => {
+                let min = byte_array_stats.min_opt().unwrap();
+                let max = byte_array_stats.max_opt().unwrap();
 
-            assert_eq!(min.as_bytes(), b"a");
-            assert_eq!(max.as_bytes(), b"d");
-        } else {
-            panic!("expecting Statistics::ByteArray");
+                assert_eq!(min.as_bytes(), b"a");
+                assert_eq!(max.as_bytes(), b"d");
+            }
+            _ => {
+                panic!("expecting Statistics::ByteArray");
+            }
         }
 
         // The column chunk for column "b" shouldn't have statistics
@@ -3808,14 +3836,17 @@ mod tests {
         let b_col = row_group.metadata().column(1);
 
         // Column chunk of column "a" should have chunk level statistics
-        if let Statistics::ByteArray(byte_array_stats) = a_col.statistics().unwrap() {
-            let min = byte_array_stats.min_opt().unwrap();
-            let max = byte_array_stats.max_opt().unwrap();
+        match a_col.statistics().unwrap() {
+            Statistics::ByteArray(byte_array_stats) => {
+                let min = byte_array_stats.min_opt().unwrap();
+                let max = byte_array_stats.max_opt().unwrap();
 
-            assert_eq!(min.as_bytes(), b"a");
-            assert_eq!(max.as_bytes(), b"d");
-        } else {
-            panic!("expecting Statistics::ByteArray");
+                assert_eq!(min.as_bytes(), b"a");
+                assert_eq!(max.as_bytes(), b"d");
+            }
+            _ => {
+                panic!("expecting Statistics::ByteArray");
+            }
         }
 
         // The column chunk for column "b"  shouldn't have statistics

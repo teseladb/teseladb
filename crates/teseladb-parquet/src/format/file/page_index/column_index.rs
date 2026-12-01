@@ -718,7 +718,12 @@ mod tests {
         assert_eq!(index.repetition_level_histogram(1), Some(&[3i64, 4][..]));
         assert_eq!(index.definition_level_histogram(0), Some(&[5i64, 6][..]));
         assert!(!index.is_null_page(0) && index.is_null_page(1));
-        let ColumnIndexMetaData::DOUBLE(doubles) = &index else { unreachable!() };
+        let doubles = match &index {
+            ColumnIndexMetaData::DOUBLE(doubles) => doubles,
+            _ => {
+                unreachable!()
+            }
+        };
         assert_eq!(doubles.max_values(), &[9.0, 0.0]);
     }
 
