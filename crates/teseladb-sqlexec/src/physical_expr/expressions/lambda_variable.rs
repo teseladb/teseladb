@@ -120,10 +120,65 @@ impl PhysicalExpr for LambdaVariable {
     }
 }
 
-/// Create a lambda variable expression
-pub fn lambda_variable(name: &str, schema: &Schema) -> Result<Rc<dyn PhysicalExpr>> {
-    let index = schema.index_of(name)?;
-    let field = Rc::clone(&schema.fields()[index]);
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    Ok(Rc::new(LambdaVariable::new(index, field)))
+    use teseladb_columns::array::{ArrayRef, Int32Array};
+    use teseladb_columns::datatypes::Field;
+
+    fn field(name: &str, data_type: DataType) -> FieldRef {
+        Rc::new(Field::new(name, data_type, true))
+    }
+
+    fn batch_of_v() -> RecordBatch {
+        RecordBatch::try_new(
+            Rc::new(Schema::new(vec![Field::new("v", DataType::Int32, true)])),
+            vec![Rc::new(Int32Array::from(vec![1, 2])) as ArrayRef],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_variable_reads_its_column_when_the_field_matches() -> Result<()> {
+        let v = LambdaVariable::new(0, field("v", DataType::Int32));
+        let ColumnarValue::Array(values) = v.evaluate(&batch_of_v())? else {
+            panic!("a variable is a column");
+        };
+        assert_eq!(values.as_ref(), &Int32Array::from(vec![1, 2]));
+        assert_eq!(v.return_field(&Schema::empty())?, field("v", DataType::Int32));
+        assert_eq!(
+            teseladb_sqlplan::physical_common::physical_expr::fmt_sql(&v).to_string(),
+            "v@0"
+        );
+        let renewed = Rc::new(v).with_new_children(vec![])?;
+        assert_eq!(renewed.to_string(), "v@0");
+        Ok(())
+    }
+
+    #[test]
+    fn a_variable_past_the_columns_or_of_another_field_is_an_error() {
+        let past = LambdaVariable::new(3, field("v", DataType::Int32));
+        let err = past.evaluate(&batch_of_v()).unwrap_err();
+        assert!(err.to_string().contains("at index 3 (zero-based) but batch only has 1 columns"));
+        assert!(err.to_string().contains(r#"["v"]"#), "{err}");
+
+        let other = LambdaVariable::new(0, field("v", DataType::Int64));
+        let err = other.evaluate(&batch_of_v()).unwrap_err();
+        assert!(err.to_string().contains("doesn't match batch field"), "{err}");
+    }
+
+    #[test]
+    fn variables_are_equal_with_the_same_index_and_field() {
+        use std::hash::BuildHasher;
+        let hasher = teseladb_hash::Keyed::new(0);
+        let v = LambdaVariable::new(0, field("v", DataType::Int32));
+        assert!(v == LambdaVariable::new(0, field("v", DataType::Int32)));
+        assert_eq!(
+            hasher.hash_one(&v),
+            hasher.hash_one(LambdaVariable::new(0, field("v", DataType::Int32)))
+        );
+        assert!(v != LambdaVariable::new(1, field("v", DataType::Int32)));
+        assert!(v != LambdaVariable::new(0, field("w", DataType::Int32)));
+    }
 }
