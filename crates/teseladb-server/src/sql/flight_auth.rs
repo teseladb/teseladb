@@ -62,6 +62,38 @@ pub(super) fn password_matches(credentials: &Credentials, password: &str) -> boo
     teseladb_crypto::ct::ct_eq(&derived.stored_key, &credentials.stored_key)
 }
 
+/// Credentials that match no password, with the iterations a user's take by default: what a password is checked
+/// against when there is no user's to check it against.
+fn decoy_credentials() -> Credentials {
+    let mechanism = Mechanism::ScramSha256;
+    Credentials {
+        iterations: mechanism.default_iterations(),
+        salt: vec![0; mechanism.salt_len()],
+        stored_key: Vec::new(),
+        server_key: Vec::new(),
+    }
+}
+
+/// Whether `password` is that of the user whose SCRAM-SHA-256 credentials are `credentials`. Without them (no such
+/// user, or an attempt refused by the limit) the password is still derived, against [`decoy_credentials`], and
+/// matches nothing: the answer takes as long either way, so its time does not tell whether the user exists (security
+/// review R54).
+pub(super) fn password_proves(credentials: Option<&Credentials>, password: &str) -> bool {
+    match credentials {
+        Some(credentials) => password_matches(credentials, password),
+        None => {
+            std::hint::black_box(password_matches(&decoy_credentials(), password));
+            false
+        }
+    }
+}
+
+/// The answer of a `Handshake` whose user and password do not sign in, whatever the reason: a wrong password, a user
+/// that does not exist, or an address or user past its failed attempts, which the answer does not tell apart.
+pub(super) fn handshake_refused() -> Status {
+    Status::new(Code::Unauthenticated, "Authentication failed.")
+}
+
 /// The token of `authorization: Bearer <token>` when it is one of `Handshake`'s ([`TOKEN_PREFIX`]).
 pub(super) fn handshake_token(request: &Request) -> Option<&str> {
     let value = teseladb_rest::api::header(request, "authorization")?;
@@ -244,6 +276,27 @@ mod tests {
         assert!(password_matches(&credentials, "pencil"));
         assert!(!password_matches(&credentials, "pencil2"));
         assert!(!password_matches(&credentials, ""));
+    }
+
+    /// Security review R54: without a user's credentials (no such user, or an attempt the limit refuses) the password
+    /// is derived all the same, against credentials of the default iterations, and proves nothing; the answer is a
+    /// wrong password's.
+    #[test]
+    fn a_password_without_credentials_is_derived_as_a_users_and_proves_nothing() {
+        let decoy = decoy_credentials();
+        assert_eq!(decoy.iterations, Mechanism::ScramSha256.default_iterations());
+        assert_eq!(decoy.salt.len(), Mechanism::ScramSha256.salt_len());
+        assert!(!password_proves(None, "pencil"));
+        assert!(!password_proves(None, ""));
+        let prepared =
+            Mechanism::ScramSha256.prepare_password("", "pencil", true).expect("prepared");
+        let credentials =
+            Credentials::derive(Mechanism::ScramSha256, &prepared, b"salty-salt", 4_096);
+        assert!(password_proves(Some(&credentials), "pencil"));
+        assert!(!password_proves(Some(&credentials), "pencil2"));
+        let refused = handshake_refused();
+        assert_eq!(refused.code, Code::Unauthenticated);
+        assert_eq!(refused.message, "Authentication failed.");
     }
 
     /// A token signs in only on the connection that holds it, until it expires; a connection keeps a bounded number.
