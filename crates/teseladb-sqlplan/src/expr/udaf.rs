@@ -1032,17 +1032,6 @@ impl<'a> UdafSchemaNameBuilder<'a> {
     }
 }
 
-/// Encapsulates default implementation of [`AggregateUDFImpl::schema_name`].
-#[deprecated(since = "56.0.0", note = "use `UdafSchemaNameBuilder` instead")]
-pub fn udaf_default_schema_name<F: AggregateUDFImpl + ?Sized>(
-    func: &F,
-    params: &AggregateFunctionParams,
-) -> Result<String> {
-    UdafSchemaNameBuilder::new(func.name(), params)
-        .with_supports_within_group_clause(func.supports_within_group_clause())
-        .build()
-}
-
 /// Builds the default implementation of [`AggregateUDFImpl::human_display`].
 ///
 /// # Example
@@ -1105,15 +1094,6 @@ impl<'a> UdafHumanDisplayBuilder<'a> {
 
         Ok(schema_name)
     }
-}
-
-/// Encapsulates default implementation of [`AggregateUDFImpl::human_display`].
-#[deprecated(since = "56.0.0", note = "use `UdafHumanDisplayBuilder` instead")]
-pub fn udaf_default_human_display<F: AggregateUDFImpl + ?Sized>(
-    func: &F,
-    params: &AggregateFunctionParams,
-) -> Result<String> {
-    UdafHumanDisplayBuilder::new(func.name(), params).build()
 }
 
 /// Builds the default implementation of [`AggregateUDFImpl::window_function_schema_name`].
@@ -1206,15 +1186,6 @@ impl<'a> UdafWindowFunctionSchemaNameBuilder<'a> {
     }
 }
 
-/// Encapsulates default implementation of [`AggregateUDFImpl::window_function_schema_name`].
-#[deprecated(since = "56.0.0", note = "use `UdafWindowFunctionSchemaNameBuilder` instead")]
-pub fn udaf_default_window_function_schema_name<F: AggregateUDFImpl + ?Sized>(
-    func: &F,
-    params: &WindowFunctionParams,
-) -> Result<String> {
-    UdafWindowFunctionSchemaNameBuilder::new(func.name(), params).build()
-}
-
 /// Builds the default implementation of [`AggregateUDFImpl::display_name`].
 ///
 /// # Example
@@ -1277,15 +1248,6 @@ impl<'a> UdafDisplayNameBuilder<'a> {
 
         Ok(display_name)
     }
-}
-
-/// Encapsulates default implementation of [`AggregateUDFImpl::display_name`].
-#[deprecated(since = "56.0.0", note = "use `UdafDisplayNameBuilder` instead")]
-pub fn udaf_default_display_name<F: AggregateUDFImpl + ?Sized>(
-    func: &F,
-    params: &AggregateFunctionParams,
-) -> Result<String> {
-    UdafDisplayNameBuilder::new(func.name(), params).build()
 }
 
 /// Builds the default implementation of [`AggregateUDFImpl::window_function_display_name`].
@@ -1371,15 +1333,6 @@ impl<'a> UdafWindowFunctionDisplayNameBuilder<'a> {
 
         Ok(display_name)
     }
-}
-
-/// Encapsulates default implementation of [`AggregateUDFImpl::window_function_display_name`].
-#[deprecated(since = "56.0.0", note = "use `UdafWindowFunctionDisplayNameBuilder` instead")]
-pub fn udaf_default_window_function_display_name<F: AggregateUDFImpl + ?Sized>(
-    func: &F,
-    params: &WindowFunctionParams,
-) -> Result<String> {
-    UdafWindowFunctionDisplayNameBuilder::new(func.name(), params).build()
 }
 
 /// Encapsulates default implementation of [`AggregateUDFImpl::return_field`].
