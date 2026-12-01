@@ -211,3 +211,50 @@ fn a_filter_through_or_prunes_row_groups_but_keeps_every_row_that_meets_it() {
     let ids = support::ids(&run.batches);
     assert!(expected(600, |i| i / 10 < 5 || i / 10 >= 55).iter().all(|i| ids.contains(i)));
 }
+
+/// Documents 0 to 19 of `support::document`, with `mixed` a number but in document 3 (a text), and `sparse` null in
+/// the even documents and `i` in the odd ones.
+fn varied_rows() -> Vec<teseladb_sql::archive::file::ArchiveRow> {
+    (0..20_i64)
+        .map(|i| {
+            let bytes = support::document(i);
+            let mut doc = Document::from(teseladb_bson::RawDoc::from_bytes(&bytes).unwrap());
+            doc.push("mixed", if i == 3 { Value::from("x") } else { Value::from(i) });
+            doc.push("sparse", if i % 2 == 0 { Value::Null } else { Value::from(i) });
+            teseladb_sql::archive::file::ArchiveRow {
+                key: support::key(i),
+                doc: doc.to_bytes().unwrap(),
+            }
+        })
+        .collect()
+}
+
+fn entry_bounds(schema: &teseladb_columns::datatypes::SchemaRef) -> Bounds {
+    let layout = teseladb_sql::archive::file::FileLayout::default();
+    let written =
+        teseladb_sql::archive::file::write_file(schema, &support::header(), varied_rows(), layout)
+            .unwrap();
+    Bounds::from_entry(&written.min, &written.max)
+}
+
+#[test]
+fn a_file_of_a_collection_without_a_schema_is_ruled_out_by_the_bounds_of_its_documents_fields() {
+    // The archive job writes with the schema the catalogue holds: none before a SQL statement sampled one.
+    let schema = Rc::new(SqlSchema::new(Vec::new(), Source::Sampled).table_schema());
+    let file = entry_bounds(&schema);
+    assert!(!prune(&condition("total", "$gte", 5_000_i64), &file), "{file:?}");
+    assert!(prune(&condition("total", "$gte", 50_i64), &file));
+    assert!(!prune(&condition("country", "$eq", "IT"), &file));
+    assert!(prune(&condition("country", "$eq", "FR"), &file));
+    assert!(!prune(&condition("sparse", "$gt", 19_i64), &file), "nulls are left out");
+    assert!(prune(&condition("sparse", "$eq", 19_i64), &file));
+    assert!(prune(&condition("mixed", "$gt", 1_000_i64), &file), "two kinds of value: no bounds");
+}
+
+#[test]
+fn a_field_the_table_has_no_column_for_is_bounded_by_the_documents() {
+    let file = entry_bounds(&support::table(false));
+    assert!(!prune(&condition("total", "$gt", 99_i64), &file), "the column's bounds");
+    assert!(!prune(&condition("country", "$lt", "ES"), &file), "{file:?}");
+    assert!(prune(&condition("country", "$lte", "ES"), &file));
+}
