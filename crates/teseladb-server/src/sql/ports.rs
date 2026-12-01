@@ -695,13 +695,12 @@ mod tests {
     /// and Flight SQL still answer it as a limit, 53300 and `RESOURCE_EXHAUSTED`, not as a conflict to retry.
     #[test]
     fn a_tenant_past_its_limit_is_answered_as_a_limit_though_its_error_is_retryable() {
-        let labels =
-            Value::Array(vec![Value::from("SystemOverloadedError"), Value::from("RetryableError")]);
+        let labels = vec![Value::from("SystemOverloadedError"), Value::from("RetryableError")];
         let reply = Document::new()
             .with("ok", 0.0)
             .with("errmsg", "the tenant is over its limit of commands per second on this node")
             .with("code", code::RATE_LIMIT)
-            .with("errorLabels", labels);
+            .with("errorLabels", Value::Array(labels));
         let f = Failure::of(&reply).unwrap();
         assert_eq!((f.sqlstate(), f.grpc()), ("53300", Code::ResourceExhausted));
     }

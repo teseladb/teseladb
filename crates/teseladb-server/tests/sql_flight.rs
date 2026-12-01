@@ -360,8 +360,8 @@ fn a_prepared_statement_runs_with_the_parameters_do_put_binds() {
     assert_eq!(schema_of_message(&dataset_schema).unwrap().field(0).name(), "_id");
     let announced = schema_of_message(&parameter_schema).unwrap();
     assert_eq!(announced.fields().len(), 1);
-    // The plan infers `$1` from `_id`, a column of Int64 (FR-020: int32 and int64 are Int64): a driver binds it as
-    // that type, not as text.
+    // The plan infers `$1` from `_id`, a column of Int64 (FR-020: int32 and int64 are
+    // Int64): a driver binds it as that type, not as text.
     assert_eq!(announced.field(0).data_type(), &DataType::Int64, "{announced:?}");
     let values = RecordBatch::try_new(
         std::rc::Rc::new(Schema::new(vec![Field::new("from", DataType::Int64, true)])),
