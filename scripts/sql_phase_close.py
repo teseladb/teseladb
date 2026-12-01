@@ -374,6 +374,22 @@ def check_pieces(ev, pieces=PIECES):
     return True, ", ".join(notes)
 
 
+# The server's tests that read released windows through SQL and compare their rows with the cluster's MQL reads at
+# the same mark (025 T150-T158): their Linux run must have passed.
+ARCHIVE_TESTS = ("sql_archive_reads", "sql_archive_job")
+
+
+def check_archive_tests(ev):
+    text = ev.logs_text()
+    failed = [t for t in ARCHIVE_TESTS if re.search(rf"^FAILED: {t}-", text, re.MULTILINE)]
+    passed = [t for t in ARCHIVE_TESTS if re.search(rf"^{t}-\w+: test result: ok", text, re.MULTILINE)]
+    if failed or len(passed) < len(ARCHIVE_TESTS):
+        absent = [t for t in ARCHIVE_TESTS if t not in passed and t not in failed]
+        problems = [f"{t} failed" for t in failed] + [f"no passing run of {t}" for t in absent]
+        return False, "; ".join(problems) + " (scripts/test-linux.sh teseladb-server, its log in --log)"
+    return True, "the archive gives the cluster's rows at its mark: " + ", ".join(passed) + " passed on Linux"
+
+
 def check_archive_rows(ev):
     sid, series = ev.series(rf"t162-{STAMP}-archive-sf\d+")
     if series is None:
@@ -712,7 +728,7 @@ def development_clauses(ev):
         ("T124", "the whole sqllogictest in scope (SC-003)", lambda: check_slt(ev)),
         ("T124", f"{PHASE_SEEDS} seeds with the exchange (FR-088)",
          lambda: check_sim(ev, ("sql", "sql-exchange"), PHASE_SEEDS)),
-        ("T164", "the archive equals the cluster, real node (SC-010)", lambda: check_archive_rows(ev)),
+        ("T164", "the archive equals the cluster, real node (SC-010)", lambda: check_archive_tests(ev)),
         ("T164", f"{PHASE_SEEDS} seeds of the archive (SC-010)", lambda: check_sim(ev, ("sql-archive",), PHASE_SEEDS)),
         ("T211", "24 h of fuzzing per target (FR-092)", lambda: check_fuzz(ev)),
         ("T212", "coverage of the nine crates (FR-013)", lambda: check_coverage(ev, NINE_CRATES)),
@@ -752,6 +768,8 @@ def campaign_clauses(ev):
          lambda piece_row=(task, piece): check_pieces(ev, (piece_row,)))
         for task, piece in PIECES
     ] + [
+        ("T162", "T164", "ClickBench and a query over the archive equal the cluster's rows (SC-010)",
+         lambda: check_archive_rows(ev)),
         ("T163", "T164", "the load with the archive's work not worse (FR-100)",
          lambda: check_load(ev, "T163", "sql/bench/runners/t163.sh")),
         ("T215", "T215", "the corpus against the reference, 1-8 cores (SC-004)", lambda: check_corpus(ev)),
@@ -770,7 +788,7 @@ def clauses(ev):
 
 
 DEVELOPMENT = ["T013", "T044", "T092", "T124", "T164", "T211", "T212", "T213", "T214", "T216", "T217"]
-CAMPAIGN = ["T005", "T042", "T087", "T088", "T089", "T118", "T119", "T121", "T123", "T127", "T129", "T131", "T163",
+CAMPAIGN = ["T005", "T042", "T087", "T088", "T089", "T118", "T119", "T121", "T123", "T127", "T129", "T131", "T162", "T163",
             "T215"]
 ALIASES = {"phase0": ["T013"], "phase1": ["T044"], "phase2": ["T092"], "phase3": ["T124"], "phase4": ["T164"],
            "final": ["T211", "T212", "T213", "T214", "T216", "T217"], "development": DEVELOPMENT,

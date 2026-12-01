@@ -139,7 +139,7 @@ fixtures "$WORK/close-ok"
 out=$(scripts/sql-phase-close.sh all "${close_args[@]}" 2>&1) && rc=0 || rc=$?
 check "every closure passes with every result there (exit $rc)" "$rc" "$out"
 check "the table has a row for each clause, all passed" \
-  "$(yes_if test "$(grep -cE '^T[0-9]{3} +pass ' <<<"$out")" = 40)" "$out"
+  "$(yes_if test "$(grep -cE '^T[0-9]{3} +pass ' <<<"$out")" = 41)" "$out"
 check "the table names no failure" "$(yes_if test -z "$(grep -E '^T[0-9]{3} +FAIL ' <<<"$out" || true)")" "$out"
 for closure in T013 T044 T092 T124 T164 T211 T212 T213 T214 T216 T217 \
   T005 T042 T087 T088 T089 T118 T119 T121 T123 T127 T129 T131 T163 T215; do
@@ -162,8 +162,8 @@ check "development names no campaign task" \
 check "development names no measurement clause" \
   "$(yes_if test -z "$(grep -E 'reference published|equal or better|not worse|scale with|volume:|R12:|cycle under|research.md:|a non-voting node|node at rest'<<<"$out" || true)")" "$out"
 out=$(scripts/sql-phase-close.sh campaign "${close_args[@]}" 2>&1) && rc=0 || rc=$?
-check "campaign takes the 19 closing criteria of the campaign (exit $rc)" \
-  "$(yes_if test "$rc" = 0 -a "$(grep -cE '^T[0-9]{3} +pass ' <<<"$out")" = 19)" "$out"
+check "campaign takes the 20 closing criteria of the campaign (exit $rc)" \
+  "$(yes_if test "$rc" = 0 -a "$(grep -cE '^T[0-9]{3} +pass ' <<<"$out")" = 20)" "$out"
 check "campaign names no closure of tasks.md as its task" \
   "$(yes_if test -z "$(grep -E '^T(013|044|092|124|164|21[1-46-7]) ' <<<"$out" || true)")" "$out"
 while IFS='|' read -r task origin text; do
@@ -202,7 +202,7 @@ check "the development closes without the campaign's measures (exit $rc)" "$rc" 
 out=$(scripts/sql-phase-close.sh campaign "${close_args[@]}" 2>&1) && rc=0 || rc=$?
 check "the campaign fails without its measures (exit $rc)" "$(yes_if test "$rc" = 1)" "$out"
 check "without measures no campaign criterion passes" \
-  "$(yes_if test "$(grep -cE '^T[0-9]{3} +FAIL ' <<<"$out")" = 19)" "$out"
+  "$(yes_if test "$(grep -cE '^T[0-9]{3} +FAIL ' <<<"$out")" = 20)" "$out"
 out=$(scripts/sql-phase-close.sh T999 "${close_args[@]}" 2>&1) && rc=0 || rc=$?
 check "an unknown closure is a usage error (exit $rc)" "$(yes_if test "$rc" = 2)" "$out"
 out=$(scripts/sql-phase-close.sh T164 --left-out cheese "${close_args[@]}" 2>&1) && rc=0 || rc=$?
@@ -213,7 +213,7 @@ out=$(scripts/sql-phase-close.sh all --runs "$WORK/none" --compat "$WORK/none" -
   --final-run "$WORK/none" --evidence "$WORK/none" --sim "$WORK/none" --fuzz "$WORK/none" \
   --coverage "$WORK/none/report.txt" --log "$WORK/none/x.log" --code "$WORK/none" 2>&1) && rc=0 || rc=$?
 check "without results every closure fails (exit $rc)" "$(yes_if test "$rc" = 1)" "$out"
-check "without results no clause passes" "$(yes_if test "$(grep -cE '^T[0-9]{3} +FAIL ' <<<"$out")" = 40)" "$out"
+check "without results no clause passes" "$(yes_if test "$(grep -cE '^T[0-9]{3} +FAIL ' <<<"$out")" = 41)" "$out"
 check "a missing result is named as missing" "$(yes_if grep -q 'missing: ' <<<"$out")" "$out"
 
 # One piece broken: <break> <closure> <text its row names>.

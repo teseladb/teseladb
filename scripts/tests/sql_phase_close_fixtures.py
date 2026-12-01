@@ -126,12 +126,12 @@ def compat(d, broken):
 
 def runs(d, broken):
     sql = d / "runs/sql"
-    # The archive against the cluster (T164) reads the rows of t162's series, which the development needs.
+    if broken("no-measures"):
+        return ["--runs", str(d / "runs")]
+    # The campaign's archive against the cluster (T162) reads the rows of t162's series.
     write_json(sql / f"series/t162-{STAMP}-archive-sf1.json",
                series(f"t162-{STAMP}-archive-sf1", [comparison("archived", "control", n, ("tpch_q1",))
                                                     for n in CORES], entries=("reference", "control", "archived")))
-    if broken("no-measures"):
-        return ["--runs", str(d / "runs")]
     for group, scale in (("operators", "s1"), ("tpch", "sf1"), ("tpch", "sf10"), ("clickbench", "hits")):
         for n in CORES:
             if broken("reference-c8") and (group, n) == ("operators", 8):
@@ -205,8 +205,12 @@ def code_side(d, broken):
     gates = "".join(f"{g}: OK\n" for g in ("check-deps", "check-product-names", "check-sql-import", "check-engine"))
     gates += "".join(f"miri-columns: {s} {'FAILED' if broken('miri-failed') and i == 0 else 'OK'}\n"
                      for i, s in enumerate(stretches))
+    # The server's archive tests on Linux, as scripts/test-linux.sh prints each binary's result.
+    archive = "FAILED: sql_archive_reads-0a1b\n" if broken("archive-test-failed") else (
+        "sql_archive_reads-0a1b: test result: ok. 2 passed; 0 failed; 0 ignored\n")
+    gates += archive + "sql_archive_job-2c3d: test result: ok. 13 passed; 0 failed; 0 ignored\n"
     write(d / "logs/gates.log", gates)
-    mutants = "".join(f"detected  {v} (12 s): FAIL seed=3 workload=sql step=1 checker=sql_equivalence detail=x\n"
+    mutants ="".join(f"detected  {v} (12 s): FAIL seed=3 workload=sql step=1 checker=sql_equivalence detail=x\n"
                       for v in VARIANTS if not (broken("mutant-undetected") and v == "learner_counts"))
     if broken("mutant-undetected"):
         mutants += "NOT DETECTED learner_counts in 1000 seeds\n"
