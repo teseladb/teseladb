@@ -2939,6 +2939,11 @@ impl Backend for ServerBackend {
         }
         let ask = (concern, at);
         let read = self.scan_pieces_outside(span, examine, ask, filter, Arc::clone(want));
+        // A part at a statement's mark that a view served counts as the document parts do
+        // (`view_reads_at_mark`): a fragment that reads columns is served by the views too.
+        if at.is_some() && read.is_some() {
+            VIEW_READS_AT_MARK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         Ok(read.map(crate::sql::scan::part_of))
     }
 
