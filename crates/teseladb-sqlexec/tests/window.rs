@@ -328,6 +328,35 @@ fn no_window_function_of_the_node_holds_its_partition_past_the_memory_of_the_ope
 }
 
 #[test]
+fn spilled_partitions_read_back_in_batches_of_a_few_rows_give_the_rows_of_a_run_without_a_limit() {
+    // One kilobyte of operator memory and batches of seven rows: every partition spills, comes back in many small
+    // batches, and its values wait in queues sliced across them. Two peer groups of over a thousand rows (qty / 5)
+    // follow each other, so the end of one large group leads to the end of the next.
+    let catalogue = Catalogue::operators();
+    let tiny = env().with_operator_memory_limit(1024).with_batch_rows(7);
+    let statements = [
+        "SELECT _id, cume_dist() OVER (ORDER BY qty / 5), percent_rank() OVER (ORDER BY qty / 5), \
+         sum(qty) OVER (ORDER BY qty / 5 RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM events",
+        "SELECT _id, count(*) OVER (ORDER BY qty GROUPS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING), \
+         ntile(7) OVER (ORDER BY _id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), \
+         sum(qty) OVER (ORDER BY _id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM events",
+        "SELECT _id, first_value(_id) OVER (ORDER BY qty RANGE BETWEEN 1 PRECEDING AND UNBOUNDED FOLLOWING), \
+         nth_value(_id, 3) OVER (ORDER BY _id ROWS BETWEEN 2 FOLLOWING AND UNBOUNDED FOLLOWING), \
+         last_value(_id) OVER (PARTITION BY country ORDER BY _id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) \
+         FROM events",
+    ];
+    for sql in statements {
+        let (expected, _) = catalogue.run_in(sql, None, &env()).expect("a run without a limit");
+        let expected = sorted(text_rows(&expected));
+        for units in [Some(1), Some(13), None] {
+            let (out, stats) = catalogue.run_in(sql, units, &tiny).expect("spilled");
+            assert!(stats.io_requests > 0, "{sql}, {units:?}: the partitions are spilled");
+            assert_eq!(sorted(text_rows(&out)), expected, "{sql}, {units:?}");
+        }
+    }
+}
+
+#[test]
 fn partitions_of_one_row_spilled_give_their_empty_frames_and_their_ranks_as_held() {
     // An operator with no memory spills every partition, even of one row: a percent rank of zero, a frame that
     // starts past the only row (the aggregate's empty value, NULL for a pick), and the last value of the row itself.
