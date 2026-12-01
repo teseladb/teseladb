@@ -1125,9 +1125,12 @@ impl Group0Sm {
         if version > SNAPSHOT_VERSION_WITHOUT_CHANGELOG {
             sm.changelog = Changelog::decode(&mut d)?;
         }
-        if version > SNAPSHOT_VERSION_WITHOUT_DDL {
-            sm.ddl = Box::new(DdlLog::decode(&mut d)?);
-        }
+        // Without the catalog's changes the history at a mark is unknown until the first entry
+        // this copy applies, rather than complete from the beginning.
+        sm.ddl = Box::new(match version > SNAPSHOT_VERSION_WITHOUT_DDL {
+            true => DdlLog::decode(&mut d)?,
+            false => DdlLog::unknown(),
+        });
         if version > SNAPSHOT_VERSION_WITHOUT_TENANTS {
             let state = version > SNAPSHOT_VERSION_WITHOUT_TENANT_STATE;
             sm.tenants = Box::new(Tenants::decode_with(&mut d, state)?);
@@ -1264,9 +1267,16 @@ impl StateMachine for Group0Sm {
         let cmd = Group0Command::decode(payload).map_err(|e| ApplyError(format!("{e:?}")))?;
         self.applied = ctx.index;
         // The first mark this copy sees after a snapshot that did not know its marks: the
-        // history of the users and roles starts there (025 lane R47).
+        // history of the users and roles starts there (025 lane R47), and so does that of the
+        // catalog's changes when the snapshot did not carry it (their floors were unknown).
         if self.ddl.applied_mark.is_none() {
-            self.security_log.floor = self.security_log.floor.max(ctx.ts);
+            self.security_log.floor = match self.security_log.floor_unknown() {
+                true => ctx.ts,
+                false => self.security_log.floor.max(ctx.ts),
+            };
+            if self.ddl.floor_unknown() {
+                self.ddl.floor = ctx.ts;
+            }
         }
         self.ddl.applied_mark = self.ddl.applied_mark.max(Some(ctx.ts));
         self.cluster_time_ms = self.cluster_time_ms.max(ctx.ts.physical);
