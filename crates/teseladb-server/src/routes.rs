@@ -132,6 +132,7 @@ impl SharedRoutes {
     /// Replaces the table with one built from Group 0's descriptors.
     pub fn publish(&self, ranges: &[RangeDesc]) {
         let mut t = RouteTable::default();
+        t.set_non_voting(read(&self.non_voting).to_vec());
         t.refresh_ranges(ranges.iter());
         replace(&self.table, Arc::new(t));
         replace(&self.learners, Arc::new(replicas_of(ranges)));
@@ -201,6 +202,10 @@ impl SharedRoutes {
 
     /// Replaces the non-voting nodes with `nodes` (025 FR-080).
     pub fn publish_non_voting(&self, nodes: Vec<NodeId>) {
+        // The table already published lists their replicas among no range's voters from now on either.
+        let mut t = RouteTable::clone(&read(&self.table));
+        t.set_non_voting(nodes.clone());
+        replace(&self.table, Arc::new(t));
         replace(&self.non_voting, Arc::new(nodes));
     }
 
@@ -543,9 +548,14 @@ mod tests {
         assert_eq!(routes.learners(GroupId(1)), vec![NodeId(4)], "while its change settles");
         routes.publish(&[with(ReplicaRole::Voter)]);
         assert!(routes.learners(GroupId(1)).is_empty(), "a voting node's replica votes");
+        assert_eq!(routes.lookup(&[1]).map(|e| e.voters), Some(vec![NodeId(1), NodeId(4)]));
         routes.publish_non_voting(vec![NodeId(4)]);
         assert_eq!(routes.learners(GroupId(1)), vec![NodeId(4)], "settled, on a non-voting node");
         assert!(routes.learners(GroupId(2)).is_empty(), "no such range");
+        // Nor is it a voter of the table already published, or of one published later (FR-080).
+        assert_eq!(routes.lookup(&[1]).map(|e| e.voters), Some(vec![NodeId(1)]));
+        routes.publish(&[with(ReplicaRole::Voter)]);
+        assert_eq!(routes.lookup(&[1]).map(|e| e.voters), Some(vec![NodeId(1)]));
     }
 
     #[test]
