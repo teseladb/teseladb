@@ -32,6 +32,7 @@ targets=(
   "teseladb-sqlwire flight_fuzz"
   "teseladb-parquet format_fuzz"
   "teseladb-parquet reader_fuzz"
+  "teseladb-parquet sealed_chunks_fuzz"
   "teseladb-columns ipc_fuzz"
   "teseladb-sqlexec exchange_fuzz"
   "teseladb-sqlexec fragment_fuzz"
