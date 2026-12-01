@@ -160,17 +160,43 @@ fn a_group_that_keeps_its_entries_holds_them_though_it_is_alone() {
 /// Proposes two entries to a group whose state machine reports `ahead` more than it applied,
 /// the second written to the log before the first is applied, then runs the core for a while;
 /// the index of the first.
+///
+/// The disk runs one operation at a time, with ticks only when none waits, and the ordering
+/// the test needs is checked, not assumed: the first entry is applied on its own while the log
+/// already holds the second, which is not applied yet. Were both written by the same
+/// operation, they would be applied together and the shedding never tried.
 fn two_in_flight(c: &mut Core) -> u64 {
     let before = c.write();
+    let first = before + 1;
     assert!(c.core.propose(A, &[7; WRITE], c.now).is_ok(), "the leader takes the first");
-    let op = c.core.poll_io(c.now).expect("the first entry goes to disk");
+    let mut op = Some(c.core.poll_io(c.now).expect("the first entry goes to disk"));
     assert!(c.core.propose(A, &[8; WRITE], c.now).is_ok(), "the leader takes the second");
-    let done = c.disk.execute(op);
-    c.core.on_io_done(done, c.now);
+    let mut alone = false;
+    for _ in 0..500 {
+        match op.take().or_else(|| c.core.poll_io(c.now)) {
+            Some(io) => {
+                let done = c.disk.execute(io);
+                c.core.on_io_done(done, c.now);
+            }
+            None => {
+                c.now = c.now + TICK;
+                c.core.on_tick(c.now, WALL0 + c.now.as_millis());
+            }
+        }
+        let _ = c.core.drain_actions();
+        if c.applied() > before {
+            let last = c.core.store().group(A).unwrap().last_index();
+            assert_eq!(c.applied(), first, "the second entry was applied with the first");
+            assert!(last > first, "the log did not hold the second entry yet");
+            alone = true;
+            break;
+        }
+    }
+    assert!(alone, "the first entry was never applied");
     for _ in 0..50 {
         c.tick();
     }
-    before + 1
+    first
 }
 
 /// A state machine that reports entries past the last one it applied (reopened over storage
