@@ -2241,6 +2241,7 @@ where
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::array::{Int64Array, RunArray, StringArray};

@@ -574,6 +574,7 @@ where
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::array::{Array, BinaryArray, StringArray};
     use crate::buffer::{Buffer, NullBuffer, OffsetBuffer};

@@ -262,6 +262,7 @@ impl<T: ArrowNativeType> PartialEq<ScalarBuffer<T>> for Vec<T> {
 impl<T: ArrowNativeType + Eq> Eq for ScalarBuffer<T> {}
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use std::{ptr::NonNull, rc::Rc};
 

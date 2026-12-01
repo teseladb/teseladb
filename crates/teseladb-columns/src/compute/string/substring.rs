@@ -468,6 +468,7 @@ fn fixed_size_binary_substring(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::buffer::BooleanBuffer;

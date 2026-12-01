@@ -1335,6 +1335,7 @@ pub fn array_value_to_string(column: &dyn Array, row: usize) -> Result<String, A
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::array::builder::StringRunBuilder;

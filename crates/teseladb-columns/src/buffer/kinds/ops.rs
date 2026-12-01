@@ -233,6 +233,7 @@ pub fn buffer_bin_and_not(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

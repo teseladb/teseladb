@@ -237,6 +237,7 @@ fn contains_like_pattern(pattern: &str) -> bool {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

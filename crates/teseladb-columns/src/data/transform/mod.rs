@@ -917,6 +917,7 @@ impl<'a> MutableArrayData<'a> {
 // See arrow/tests/array_transform.rs for tests of transform functionality
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod test {
     use super::*;
     use crate::schema::Field;

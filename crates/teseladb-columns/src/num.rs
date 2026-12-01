@@ -108,6 +108,7 @@ macro_rules! integer {
 integer!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize);
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::{
         CheckedAdd, CheckedMul, CheckedSub, Integer, ToPrimitive, WrappingShl, WrappingShr,

@@ -937,6 +937,7 @@ fn without_nulls_selected(type_ids_chunk: &[i8], without_nulls_ids: &[i8]) -> u6
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::hash_table::HashSet;

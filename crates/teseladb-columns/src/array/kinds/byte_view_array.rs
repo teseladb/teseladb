@@ -1211,6 +1211,7 @@ impl From<Vec<Option<String>>> for StringViewArray {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::array::builder::{BinaryViewBuilder, StringViewBuilder};
     use crate::array::types::BinaryViewType;

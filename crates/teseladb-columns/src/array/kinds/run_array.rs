@@ -812,6 +812,7 @@ impl<R: RunEndIndexType> AnyRunEndArray for RunArray<R> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::test_rand::{SliceRandom, rng};
 

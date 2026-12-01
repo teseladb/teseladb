@@ -244,6 +244,7 @@ impl Extend<Option<bool>> for BooleanBuilder {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::array::Array;

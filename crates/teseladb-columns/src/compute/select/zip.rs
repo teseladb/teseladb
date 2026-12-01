@@ -904,6 +904,7 @@ impl<T: ByteViewType> ZipImpl for ByteViewScalarImpl<T> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod test {
     use super::*;
     use crate::array::types::Int32Type;
@@ -1764,5 +1765,142 @@ mod test {
         let actual = out.as_binary_view();
         let expected = BinaryViewArray::from_iter_values([b"x".as_slice(), &[0xFFu8; 12]]);
         assert_eq!(actual, &expected);
+    }
+
+    /// An array of any length that says it is a scalar, as no [`Scalar`] can be.
+    struct WideScalar(Int32Array);
+
+    impl Datum for WideScalar {
+        fn get(&self) -> (&dyn Array, bool) {
+            (&self.0, true)
+        }
+    }
+
+    fn zip_error(mask: &BooleanArray, truthy: &dyn Datum, falsy: &dyn Datum) -> String {
+        let Err(error) = zip(mask, truthy, falsy) else {
+            panic!("zip must refuse its arguments");
+        };
+        error.to_string()
+    }
+
+    fn zipper_error(truthy: &dyn Datum, falsy: &dyn Datum) -> String {
+        let Err(error) = ScalarZipper::try_new(truthy, falsy) else {
+            panic!("the zipper must refuse its scalars");
+        };
+        error.to_string()
+    }
+
+    #[test]
+    fn zip_refuses_arguments_of_other_types_or_lengths() {
+        let mask = BooleanArray::from(vec![true, false]);
+        let ints = Int32Array::from(vec![1, 2]);
+        let strings = StringArray::from(vec!["a", "b"]);
+        let short = Int32Array::from(vec![1]);
+        let wide = WideScalar(Int32Array::from(vec![1, 2]));
+        let one = Scalar::new(Int32Array::from(vec![7]));
+
+        let same_type = "arguments need to have the same data type";
+        let same_length = "all arrays should have the same length";
+        let one_element = "scalar arrays must have 1 element";
+        assert!(zip_error(&mask, &ints, &strings).contains(same_type));
+        assert!(zip_error(&mask, &short, &ints).contains(same_length));
+        assert!(zip_error(&mask, &ints, &short).contains(same_length));
+        assert!(zip_error(&mask, &wide, &ints).contains(one_element));
+        assert!(zip_error(&mask, &ints, &wide).contains(one_element));
+        assert!(zip_error(&mask, &wide, &one).contains(one_element));
+        assert!(zip_error(&mask, &one, &wide).contains(one_element));
+    }
+
+    #[test]
+    fn the_scalar_zipper_refuses_what_is_not_two_scalars_of_one_type() {
+        let int = Scalar::new(Int32Array::from(vec![1]));
+        let string = Scalar::new(StringArray::from(vec!["a"]));
+        let array = Int32Array::from(vec![1]);
+        let wide = WideScalar(Int32Array::from(vec![1, 2]));
+
+        assert!(zipper_error(&int, &string).contains("arguments need to have the same data type"));
+        assert!(zipper_error(&array, &int).contains("only scalar arrays are supported"));
+        assert!(zipper_error(&int, &array).contains("only scalar arrays are supported"));
+        assert!(zipper_error(&wide, &int).contains("scalar arrays must have 1 element"));
+        assert!(zipper_error(&int, &wide).contains("scalar arrays must have 1 element"));
+    }
+
+    #[test]
+    fn the_scalar_zipper_shows_the_two_values_it_chooses_between() {
+        let int = ScalarZipper::try_new(
+            &Scalar::new(Int32Array::from(vec![1])),
+            &Scalar::new(Int32Array::new_null(1)),
+        )
+        .unwrap();
+        let shown = format!("{int:?}");
+        assert!(shown.contains("PrimitiveScalarImpl"), "{shown}");
+        assert!(shown.contains("truthy: Some(1)"), "{shown}");
+        assert!(shown.contains("falsy: None"), "{shown}");
+
+        let bytes = ScalarZipper::try_new(
+            &Scalar::new(BinaryArray::from_iter_values([b"ab".as_slice()])),
+            &Scalar::new(BinaryArray::from_iter_values([b"c".as_slice()])),
+        )
+        .unwrap();
+        let shown = format!("{bytes:?}");
+        assert!(shown.contains("BytesScalarImpl"), "{shown}");
+        assert!(shown.contains("truthy: Some([97, 98])"), "{shown}");
+
+        let views = ScalarZipper::try_new(
+            &Scalar::new(StringViewArray::new_null(1)),
+            &Scalar::new(StringViewArray::new_null(1)),
+        )
+        .unwrap();
+        let shown = format!("{views:?}");
+        assert!(shown.contains("ByteViewScalarImpl"), "{shown}");
+        assert!(shown.contains("truthy: None"), "{shown}");
+
+        let list = ListArray::from_iter_primitive::<Int32Type, _, _>([Some([Some(1)])]);
+        let fallback = ScalarZipper::try_new(&Scalar::new(&list), &Scalar::new(&list)).unwrap();
+        let shown = format!("{fallback:?}");
+        assert!(shown.contains("FallbackImpl"), "{shown}");
+    }
+
+    #[test]
+    fn a_view_scalar_beside_a_null_one_under_a_mask_of_no_true_is_all_null() {
+        let truthy = Scalar::new(StringViewArray::from(vec!["a string longer than twelve bytes"]));
+        let falsy = Scalar::new(StringViewArray::new_null(1));
+        let mask = BooleanArray::from(vec![false, false, false]);
+        let out = zip(&mask, &truthy, &falsy).unwrap();
+        out.to_data().validate_full().unwrap();
+        let expected = StringViewArray::from_iter(vec![None::<String>, None, None]);
+        assert_eq!(out.as_string_view(), &expected);
+        assert!(out.as_string_view().data_buffers().is_empty());
+    }
+
+    #[test]
+    fn a_byte_scalar_beside_a_null_one_under_a_mask_of_no_true_is_all_null() {
+        let truthy = Scalar::new(StringArray::from(vec!["hello"]));
+        let falsy = Scalar::new(StringArray::new_null(1));
+        let mask = BooleanArray::from(vec![Some(false), None]);
+        let out = zip(&mask, &truthy, &falsy).unwrap();
+        out.to_data().validate_full().unwrap();
+        let expected = StringArray::from(vec![None::<&str>, None]);
+        assert_eq!(out.as_string::<i32>(), &expected);
+    }
+
+    #[test]
+    fn a_list_scalar_fills_the_gaps_between_the_true_rows_of_an_array() {
+        let truthy = ListArray::from_iter_primitive::<Int32Type, _, _>([
+            Some([Some(1)]),
+            Some([Some(2)]),
+            Some([Some(3)]),
+            Some([Some(4)]),
+        ]);
+        let falsy_list = ListArray::from_iter_primitive::<Int32Type, _, _>([Some([None])]);
+        let mask = BooleanArray::from(vec![false, true, false, false]);
+        let out = zip(&mask, &truthy, &Scalar::new(&falsy_list)).unwrap();
+        let expected = ListArray::from_iter_primitive::<Int32Type, _, _>([
+            Some([None]),
+            Some([Some(2)]),
+            Some([None]),
+            Some([None]),
+        ]);
+        assert_eq!(out.as_list::<i32>(), &expected);
     }
 }

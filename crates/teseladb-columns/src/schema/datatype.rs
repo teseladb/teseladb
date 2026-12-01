@@ -889,6 +889,7 @@ pub const DECIMAL64_DEFAULT_SCALE: i8 = 6;
 pub const DECIMAL_DEFAULT_SCALE: i8 = 10;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

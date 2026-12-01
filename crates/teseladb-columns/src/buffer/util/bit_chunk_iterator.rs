@@ -426,6 +426,7 @@ impl ExactSizeIterator for BitChunkIterator<'_> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::test_rand::rng;
 

@@ -153,6 +153,7 @@ fn divide_and_round(div: i256) -> impl Fn(i256) -> i256 {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::compute::arith::numeric::mul;

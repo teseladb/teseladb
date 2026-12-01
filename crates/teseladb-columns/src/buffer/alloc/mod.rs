@@ -57,6 +57,7 @@ impl Debug for Deallocation {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::buffer::alloc::Deallocation;
 

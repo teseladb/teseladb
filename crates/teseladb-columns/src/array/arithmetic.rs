@@ -461,6 +461,7 @@ native_type_float_op!(f32, 0., 1., f32::from_bits(-1_i32 as _), f32::from_bits(i
 native_type_float_op!(f64, 0., 1., f64::from_bits(-1_i64 as _), f64::from_bits(i64::MAX as _));
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

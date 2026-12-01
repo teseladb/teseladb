@@ -387,6 +387,7 @@ impl<T: ArrowNativeType> FromIterator<T> for BufferBuilder<T> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use std::mem;

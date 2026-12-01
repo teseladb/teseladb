@@ -117,6 +117,7 @@ fn equals_kernel((n, h): (&u8, &u8)) -> bool {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::BinaryPredicate;
 

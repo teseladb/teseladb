@@ -1247,6 +1247,7 @@ fn filter_list_view<OffsetType: OffsetSizeTrait>(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::array::cast::as_run_array;

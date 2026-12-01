@@ -141,6 +141,7 @@ pub fn union_extract_by_type(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::array::*;

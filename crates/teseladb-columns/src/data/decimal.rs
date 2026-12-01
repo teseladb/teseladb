@@ -1221,6 +1221,7 @@ fn write_decimal_str(f: &mut dyn Write, value_str: &str, scale: i8) -> std::fmt:
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 

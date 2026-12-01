@@ -665,6 +665,7 @@ pub fn concat_batches<'a>(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::array::builder::{

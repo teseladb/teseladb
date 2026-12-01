@@ -1694,6 +1694,7 @@ fn not_interval_amount(c: char) -> bool {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::array::temporal_conversions::date32_to_datetime;

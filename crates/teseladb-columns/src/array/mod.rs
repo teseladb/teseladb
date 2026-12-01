@@ -279,6 +279,7 @@ pub use crate::{
 };
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::array::builder::*;
 

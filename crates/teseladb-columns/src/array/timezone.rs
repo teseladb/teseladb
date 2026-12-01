@@ -203,6 +203,7 @@ mod private {
     }
 
     #[cfg(test)]
+    #[cfg_attr(coverage, coverage(off))]
     mod tests {
         use super::*;
         use crate::time::{NaiveDate, Timelike, Utc};
@@ -460,6 +461,7 @@ impl GapInfo {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::time::{NaiveDate, Offset, TimeZone};

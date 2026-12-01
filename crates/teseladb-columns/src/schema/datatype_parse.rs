@@ -1001,6 +1001,7 @@ impl Display for Token {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod test {
     use super::*;
 

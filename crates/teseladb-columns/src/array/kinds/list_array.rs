@@ -697,6 +697,7 @@ pub type ListArray = GenericListArray<i32>;
 pub type LargeListArray = GenericListArray<i64>;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::array::builder::{

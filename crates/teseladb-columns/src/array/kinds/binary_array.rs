@@ -197,6 +197,7 @@ pub type BinaryArray = GenericBinaryArray<i32>;
 pub type LargeBinaryArray = GenericBinaryArray<i64>;
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use crate::array::{ListArray, StringArray};

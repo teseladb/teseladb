@@ -354,6 +354,7 @@ pub fn is_not_null(input: &dyn Array) -> Result<BooleanArray, ArrowError> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use crate::buffer::ScalarBuffer;
     use crate::schema::{DataType, Field, UnionFields};
