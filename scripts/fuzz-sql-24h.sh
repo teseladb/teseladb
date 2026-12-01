@@ -42,6 +42,7 @@ targets=(
   "teseladb-io sql_frames_fuzz"
   "teseladb-sql syntax_fuzz"
   "teseladb-sql vars_fuzz"
+  "teseladb-sql archive_nans_fuzz"
   "teseladb-sqlwire placeholders_fuzz"
   "teseladb-sqlwire negotiation_fuzz"
   "teseladb-auth throttle_fuzz"
