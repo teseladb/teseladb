@@ -1361,6 +1361,18 @@ impl Mutation for Bound {
     ) -> Result<Outcome, MutationError> {
         self.evaluate(latch, current, Some(ts))?.finish(ts)
     }
+
+    /// The internal deletes that remove a collection gone from the catalog (the purge of `drop` and of a capped
+    /// collection's rule, `unlogged`): a release cut and released windows do not hold them back.
+    fn purges(&self) -> bool {
+        match &self.mutation {
+            DocMutation::Delete { filter, multi: true, rules, .. } => {
+                rules.unlogged && filter.is_empty()
+            }
+            DocMutation::Erase { rules } => rules.unlogged,
+            _ => false,
+        }
+    }
 }
 
 /// The refusal of an evaluation without the mark of its write that needs it ([`Bound::evaluate`]).
@@ -1669,6 +1681,10 @@ impl Mutation for Sent {
             Some(p) => p.evaluation.clone().finish(ts),
             None => self.bound()?.eval_with(latch, current, ts),
         }
+    }
+
+    fn purges(&self) -> bool {
+        self.bound().is_ok_and(Bound::purges)
     }
 
     fn reads(&self, outcome: &Outcome) -> Vec<Vec<u8>> {

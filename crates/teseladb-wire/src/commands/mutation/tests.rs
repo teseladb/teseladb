@@ -56,3 +56,31 @@ fn fields_read_once_answer_as_the_document_does() {
         assert_eq!(fields.get(k), raw.get(k), "{k}");
     }
 }
+
+/// The purge of a dropped collection (an internal delete of every document, `unlogged`) is the only write a range
+/// lets past a release cut and through released windows (`Mutation::purges`, 025 FR-065, FR-068); a client's delete,
+/// even of every document, is not one.
+#[test]
+fn only_the_purge_of_a_dropped_collection_passes_a_release_cut() {
+    use teseladb_range::host::Mutation;
+
+    use super::{Bound, DocMutation, Image, Rules};
+    let delete = |unlogged: bool, filter: Document| Bound {
+        mutation: DocMutation::Delete {
+            filter,
+            multi: true,
+            image: Image::None,
+            rules: Rules { unlogged, ..Rules::default() },
+        },
+        keys: vec![b"k".to_vec()],
+    };
+
+    assert!(delete(true, Document::new()).purges(), "drop's purge");
+    let erase = Bound {
+        mutation: DocMutation::Erase { rules: Rules { unlogged: true, ..Rules::default() } },
+        keys: vec![b"k".to_vec()],
+    };
+    assert!(erase.purges(), "a capped collection's purge");
+    assert!(!delete(false, Document::new()).purges(), "a client's delete of every document");
+    assert!(!delete(true, Document::new().with("a", 1)).purges(), "a filtered internal delete");
+}

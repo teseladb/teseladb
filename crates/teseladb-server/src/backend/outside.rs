@@ -85,6 +85,10 @@ impl Mutation for LazyBound<'_> {
     fn reads(&self, outcome: &Outcome) -> Vec<Vec<u8>> {
         self.get().map_or_else(|_| Vec::new(), |b| b.reads(outcome))
     }
+
+    fn purges(&self) -> bool {
+        self.get().is_ok_and(|b| b.purges())
+    }
 }
 
 /// Blocks one read may read from their files before it goes to the core instead.
