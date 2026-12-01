@@ -228,6 +228,12 @@ fn check(call: &Call) -> Result<()> {
             rest.update_batch(part)?;
         }
         assert_same(&sliding.evaluate()?, &rest.evaluate()?, &format!("{what} sliding"));
+        // The state of a sliding accumulator merged into a fresh one gives its value.
+        assert!(sliding.size() > 0, "{what}: the size of the sliding one");
+        let state = arrays(&sliding.state()?)?;
+        let mut from_state = call.function.create_sliding_accumulator(call.args()?)?;
+        from_state.merge_batch(&state)?;
+        assert_same(&from_state.evaluate()?, &rest.evaluate()?, &format!("{what} sliding state"));
     }
 
     if call.function.groups_accumulator_supported(call.args()?) {

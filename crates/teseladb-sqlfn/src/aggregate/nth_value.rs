@@ -11,6 +11,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use teseladb_columns::array::{ArrayRef, AsArray, StructArray, new_empty_array};
+use teseladb_columns::compute::{SortColumn, SortOptions, lexsort_to_indices};
 use teseladb_columns::datatypes::{DataType, Field, FieldRef, Fields};
 
 use crate::aggregate::common::merge_arrays::merge_ordered_arrays;
@@ -367,33 +368,59 @@ impl NthValueAccumulator {
 }
 
 impl Accumulator for NthValueAccumulator {
-    /// Updates its state with the `values`. Assumes data in the `values` satisfies the required
-    /// ordering for the accumulator (across consecutive batches, not just batch-wise).
+    /// Updates its state with the `values`, in any order: the rows of the batch are sorted by the ordering columns
+    /// and merged with the ones kept, of which it keeps the `n` first (or last, for a negative `n`). The node does
+    /// not sort the input of an aggregate by its `ORDER BY`, so the accumulator does it.
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        if values.is_empty() {
+        let batch_len = values.first().map_or(0, |column| column.len());
+        if batch_len == 0 {
             return Ok(());
         }
-
         let n_required = self.n.unsigned_abs() as usize;
         let from_start = self.n > 0;
-        if from_start {
-            // direction is from start
-            let n_remaining = n_required.saturating_sub(self.values.len());
-            let batch_len = values[0].len();
-            self.append_new_data(values, 0..n_remaining.min(batch_len))?;
+        let options: Vec<SortOptions> =
+            self.ordering_req.iter().map(|sort_expr| sort_expr.options).collect();
+        let columns: Vec<SortColumn> = values[2..]
+            .iter()
+            .zip(&options)
+            .map(|(column, options)| SortColumn {
+                values: Rc::clone(column),
+                options: Some(*options),
+            })
+            .collect();
+        // From the start only the first `n` rows of the batch can be kept; from the end, the last `n`.
+        let limit = from_start.then_some(n_required.min(batch_len));
+        let sorted = lexsort_to_indices(&columns, limit)?;
+        let kept = if from_start {
+            sorted.values().to_vec()
         } else {
-            // direction is from end
-            let batch_len = values[0].len();
-            let new_count = n_required.min(batch_len);
-            let retain_count = n_required - new_count;
-            let start_offset = self.values.len().saturating_sub(retain_count);
-            if start_offset > 0 {
-                self.values.drain(0..start_offset);
-                self.ordering_values.drain(0..start_offset);
-            }
-            self.append_new_data(values, batch_len - new_count..batch_len)?;
-        }
+            sorted.values()[batch_len - n_required.min(batch_len)..].to_vec()
+        };
 
+        let kept_values = std::mem::take(&mut self.values);
+        let kept_orderings = std::mem::take(&mut self.ordering_values);
+        for index in kept {
+            self.append_new_data(values, index as usize..index as usize + 1)?;
+        }
+        let batch_values = std::mem::take(&mut self.values);
+        let batch_orderings = std::mem::take(&mut self.ordering_values);
+        let (merged, merged_orderings) = merge_ordered_arrays(
+            &mut [kept_values, batch_values],
+            &mut [kept_orderings, batch_orderings],
+            &options,
+        )?;
+        let (mut merged, mut merged_orderings): (VecDeque<_>, VecDeque<_>) =
+            (merged.into(), merged_orderings.into());
+        if from_start {
+            merged.truncate(n_required);
+            merged_orderings.truncate(n_required);
+        } else {
+            let extra = merged.len().saturating_sub(n_required);
+            merged.drain(..extra);
+            merged_orderings.drain(..extra);
+        }
+        self.values = merged;
+        self.ordering_values = merged_orderings;
         Ok(())
     }
 
