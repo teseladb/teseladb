@@ -65,3 +65,60 @@ fn the_bounds_of_a_row_group_from_the_statistics_are_those_of_its_rows() {
     assert!(row_group_min_max(metadata, file_schema, metadata.num_row_groups(), "total").is_none());
     assert!(row_group_min_max(metadata, file_schema, 0, "absent").is_none());
 }
+
+/// 025 T240: a row group is answered from its statistics only when the read takes all its keys and the local part
+/// holds none of them again; otherwise the step that refuses it says why.
+#[test]
+fn a_row_group_is_answered_whole_only_inside_the_read_and_without_a_key_held_again() {
+    use archive_support::{key, read_of};
+    use teseladb_sql::archive::bounds::{Unanswered, group_answer, group_unanswered};
+
+    let schema = table(true);
+    let file = written(&schema, 0..100, 30, 10);
+    let builder =
+        ParquetRecordBatchReaderBuilder::try_new(Bytes::from(file.bytes.clone())).unwrap();
+    let (metadata, file_schema) = (builder.metadata(), builder.schema());
+    let columns = vec!["total".to_owned()];
+    let all = read_of("o", file.bytes.len(), (b"k", b""));
+    // Group 0 holds the keys of documents 0 to 29: a key held again past them leaves it whole.
+    let later = vec![key(50)];
+    let answer = group_answer(metadata, file_schema, 0, &all, &columns, &later).expect("whole");
+    assert_eq!((answer.group, answer.rows, answer.bounds.len()), (0, 30, 1));
+    assert_eq!(group_unanswered(metadata, file_schema, 0, &all, &columns, &later), None);
+    // A key held again inside it sends it to be read.
+    let inside = vec![key(10)];
+    assert!(group_answer(metadata, file_schema, 0, &all, &columns, &inside).is_none());
+    assert_eq!(
+        group_unanswered(metadata, file_schema, 0, &all, &columns, &inside),
+        Some(Unanswered::Keys)
+    );
+    // A read that starts inside it, or a group past the file's.
+    let from_40 = read_of("o", file.bytes.len(), (&key(40), b""));
+    assert_eq!(
+        group_unanswered(metadata, file_schema, 0, &from_40, &columns, &[]),
+        Some(Unanswered::Span)
+    );
+    let past = metadata.num_row_groups();
+    assert!(group_answer(metadata, file_schema, past, &all, &columns, &[]).is_none());
+    assert_eq!(
+        group_unanswered(metadata, file_schema, past, &all, &columns, &[]),
+        Some(Unanswered::KeyStatistics)
+    );
+    // A column whose bounds are not exact for its type: the documents.
+    let documents = vec!["_doc".to_owned()];
+    assert_eq!(
+        group_unanswered(metadata, file_schema, 0, &all, &documents, &[]),
+        Some(Unanswered::Inexact)
+    );
+}
+
+#[test]
+fn the_states_of_an_answer_without_a_column_its_aggregates_name_are_refused() {
+    use teseladb_sql::archive::bounds::{GroupAnswer, group_states};
+    use teseladb_sqlexec::statistics::{ArchiveShape, Bound};
+
+    let answer = GroupAnswer { group: 0, rows: 3, bounds: Vec::new() };
+    let shape = ArchiveShape::Bounds(vec![Bound { column: "total".into(), greatest: true }]);
+    let error = group_states(&table(true), &shape, &answer).unwrap_err();
+    assert!(error.to_string().contains("without a column"), "{error}");
+}

@@ -622,6 +622,56 @@ fn a_union_merges_the_files_rows_with_the_local_side_in_key_order_without_holdin
 }
 
 #[test]
+fn a_union_is_a_range_scan_of_the_local_schema_that_tells_what_its_files_read() {
+    use teseladb_sqlexec::operator::{Inputs, IoRequest, IoResult, Operator, StatementEnv, Step};
+    let (_, bytes, rows) = archived();
+    let read = whole_read(&bytes, rows);
+    let store = store_of(bytes);
+    let projection = [0_usize, 2, 3];
+    let mut decoder = BatchDecoder::new(table(), Some(&projection));
+    for (_, doc) in &local(&[37]) {
+        decoder.push_row(doc).unwrap();
+    }
+    let side = decoder.finish().unwrap();
+    let schema = side.schema();
+    let source = teseladb_sqlexec::source::BatchSource::new(Rc::clone(&schema), vec![side]);
+    let archive = ArchiveScan::new(vec![read], table(), Some(&projection), None)
+        .with_local_probe(Box::new(teseladb_sql::archive::union::SortedKeys::new(vec![key(37)])));
+    let mut union = teseladb_sql::archive::union::ReleasedUnion::new(Box::new(source), archive);
+    assert_eq!(union.name(), "RangeScan");
+    assert_eq!(union.inputs(), 0);
+    assert_eq!(union.schema(), schema);
+    assert_eq!(union.blocks_pruned(), 0, "the local side ruled out no block");
+    assert_eq!(union.archive_stats().files, 0, "nothing read yet");
+
+    let env = StatementEnv::new(0, 0, teseladb_columns::account::MemoryAccount::new(usize::MAX));
+    let mut inputs = Inputs::new(0);
+    let mut ids = Vec::new();
+    loop {
+        let mut budget = teseladb_sqlexec::budget::Budget::new(1 << 20);
+        match union.step(&mut budget, &mut inputs, &env) {
+            Step::Output(batch) => {
+                let column = column(&batch, "_id");
+                ids.extend(column.as_any().downcast_ref::<Int64Array>().unwrap().values().iter());
+            }
+            Step::NeedIo(IoRequest::ArchiveRead { file, offset, len, .. }) => {
+                let bytes = &store[file.as_ref()];
+                let end = (offset as usize + len as usize).min(bytes.len());
+                inputs.complete_io(IoResult::Bytes(bytes[offset as usize..end].to_vec()));
+            }
+            Step::Done => break,
+            Step::Yield => {}
+            Step::Failed(e) => panic!("{e}"),
+            _ => panic!("an operator without inputs asked for one"),
+        }
+    }
+    assert_eq!(ids.iter().filter(|id| **id == 37).count(), 1, "37 once, the local one");
+    let stats = union.archive_stats();
+    assert_eq!(stats.files, 1);
+    assert!(stats.row_groups_read > 0, "{stats:?}");
+}
+
+#[test]
 fn a_union_reads_the_local_side_then_the_files_without_the_keys_it_gave() {
     let (_, bytes, rows) = archived();
     let read = whole_read(&bytes, rows);
